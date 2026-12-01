@@ -13464,6 +13464,63 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         }
         return XXEMUL_STATUS_OK;
     }
+    if (strcmp(name, "SystemParametersInfoA") == 0 || strcmp(name, "SystemParametersInfoW") == 0) {
+        /* VCL TScreen/TForm init reads NONCLIENTMETRICS/WORKAREA/ICONMETRICS.
+         * The generic zero return left the caller's buffer uninitialized and
+         * drove Delphi GUI init into a corrupted state. Return success and
+         * fill the documented structures with plausible defaults. */
+        uint32_t action = (uint32_t)arg[0];
+        uint64_t pv = arg[2];
+        if (pv != 0u && action == 0x29u) { /* SPI_GETNONCLIENTMETRICS */
+            uint8_t buf[344];
+            uint32_t cb = 344u;
+            uint64_t want;
+            int32_t vals[10];
+            memset(buf, 0, sizeof(buf));
+            vals[0] = 1; vals[1] = 16; vals[2] = 16; vals[3] = 23; vals[4] = 23;
+            vals[5] = 16; vals[6] = 16; vals[7] = 19; vals[8] = 19; vals[9] = 0;
+            memcpy(buf + 4, vals, sizeof(vals));
+            if (win_load(process, pv, 4u, &want) && want >= 4u && want < cb) cb = (uint32_t)want;
+            if (!win_write(process, pv, buf, cb)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        } else if (pv != 0u && action == 0x30u) { /* SPI_GETWORKAREA */
+            int32_t rc[4];
+            rc[0] = 0; rc[1] = 0; rc[2] = 1280; rc[3] = 1024;
+            if (!win_write(process, pv, rc, sizeof(rc))) return XXEMUL_STATUS_ADDRESS_FAULT;
+        } else if (pv != 0u && action == 0x2du) { /* SPI_GETICONMETRICS */
+            uint8_t buf[76];
+            uint32_t cb = 76u;
+            uint64_t want;
+            memset(buf, 0, sizeof(buf));
+            buf[8] = 43; /* iHorzSpacing */
+            buf[12] = 43; /* iVertSpacing */
+            if (win_load(process, pv, 4u, &want) && want >= 4u && want < cb) cb = (uint32_t)want;
+            if (!win_write(process, pv, buf, cb)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        }
+        *result = 1u;
+        return XXEMUL_STATUS_OK;
+    }
+    if (strcmp(name, "InitializeFlatSB") == 0) {
+        /* Flat scrollbars are available: VCL's TForm init keys its scrollbar
+         * setup off this result; the generic zero return derailed it. */
+        *result = 1u;
+        return XXEMUL_STATUS_OK;
+    }
+    if (win_prefix(name, "FlatSB_")) {
+        if (strcmp(name, "FlatSB_GetScrollPos") == 0) {
+            *result = 0u;
+        } else if (strcmp(name, "FlatSB_GetScrollInfo") == 0 && arg[2] != 0u) {
+            uint8_t buf[28];
+            uint32_t cb = 28u;
+            uint64_t want;
+            memset(buf, 0, sizeof(buf));
+            if (win_load(process, arg[2], 4u, &want) && want >= 4u && want < cb) cb = (uint32_t)want;
+            if (!win_write(process, arg[2], buf, cb)) return XXEMUL_STATUS_ADDRESS_FAULT;
+            *result = 1u;
+        } else {
+            *result = 1u;
+        }
+        return XXEMUL_STATUS_OK;
+    }
     if (strcmp(name, "ShellExecuteExW") == 0 || strcmp(name, "SHFileOperationW") == 0) {
         *result = 0u;
         return XXEMUL_STATUS_OK;
