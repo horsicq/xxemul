@@ -9,6 +9,33 @@ static int wide_cpu(const xxemul *e)
     return e->cpu_id == CDISASM_MOS65XX_CPU_65816 || e->cpu_id == CDISASM_MOS65XX_CPU_65802;
 }
 
+void xxemul_mos65xx_normalize_state(const xxemul *e, xxemul_mos65xx_state *r)
+{
+    if (wide_cpu(e)) {
+        r->e = r->e != 0;
+        if (r->e) {
+            r->p |= MF | XF;
+            r->sp = (uint16_t)(0x100 | (r->sp & 255));
+        }
+        if (r->p & XF) { r->x &= 255; r->y &= 255; }
+        /* The high accumulator byte survives 8-bit accumulator mode. */
+        return;
+    }
+    r->a &= 255;
+    r->x &= 255;
+    r->y &= 255;
+    r->e = 1;
+    /* B is supplied on a status push, never stored in the flag latch. */
+    r->p &= (uint8_t)~XF;
+    if (e->cpu_id == CDISASM_MOS65XX_CPU_65CE02) return;
+    if (e->cpu_id == CDISASM_MOS65XX_CPU_HUC6280) {
+        r->sp = (uint16_t)(0x2100 | (r->sp & 255));
+    } else {
+        r->p |= MF;
+        r->sp = (uint16_t)(0x100 | (r->sp & 255));
+    }
+}
+
 void xxemul_mos65xx_init(xxemul *e, uint64_t entry, uint64_t stack_top)
 {
     (void)stack_top;
@@ -33,7 +60,7 @@ static xxemul_status decode(xxemul *e, cdisasm_mos65xx_instruction *ins)
         if (!(e->mos65xx.p & MF)) flags.bitmap[0] |= CDISASM_MOS65XX_DECODE_M16;
         if (!(e->mos65xx.p & XF)) flags.bitmap[0] |= CDISASM_MOS65XX_DECODE_X16;
     }
-    if (cdisasm_mos65xx_decode(xxemul_decode_cpu(e), e->decode_mode, bytes, n, pc, &flags, ins))
+    if (cdisasm_mos65xx_decode(e->cpu_id, e->decode_mode, bytes, n, pc, &flags, ins))
         return XXEMUL_STATUS_OK;
     return retro_decode_error(e, pc, n, ins->status);
 }
@@ -41,9 +68,7 @@ static xxemul_status decode(xxemul *e, cdisasm_mos65xx_instruction *ins)
 size_t xxemul_mos65xx_format_current(xxemul *e, char *out, size_t size)
 {
     cdisasm_mos65xx_instruction ins;
-    char text[512];
-    size_t length = decode(e, &ins) == XXEMUL_STATUS_OK ? cdisasm_mos65xx_format(&ins, 0, text, sizeof(text)) : 0;
-    return retro_format_text(text, length, out, size);
+    return decode(e, &ins) == XXEMUL_STATUS_OK ? cdisasm_mos65xx_format(&ins, 0, out, size) : 0;
 }
 
 static void flag(xxemul_mos65xx_state *r, unsigned bit, int value)
@@ -258,7 +283,7 @@ static xxemul_status jump_target(xxemul *e, const xxemul_mos65xx_state *r,
     if (o->address_mode == CDISASM_MOS65XX_AM_IND) {
         addr = o->raw;
         next = (uint16_t)(addr + 1);
-        if (xxemul_decode_cpu(e) == CDISASM_MOS65XX_CPU_6502) next = (addr & 0xff00) | (uint8_t)(addr + 1);
+        if (e->cpu_id == CDISASM_MOS65XX_CPU_6502) next = (addr & 0xff00) | (uint8_t)(addr + 1);
     } else if (o->address_mode == CDISASM_MOS65XX_AM_ABSINDX) {
         addr = bank | (uint16_t)(o->raw + r->x);
         next = bank | (uint16_t)(addr + 1);
@@ -343,11 +368,7 @@ static xxemul_status execute(xxemul *e, xxemul_mos65xx_state *r, const cdisasm_m
             flag(r, C, old_e);
         } else if (name[0] == 'r') r->p &= (uint8_t)~o->raw;
         else r->p |= (uint8_t)o->raw;
-        if (r->e) {
-            r->p |= MF | XF;
-            r->sp = (uint16_t)(0x100 | (r->sp & 0xff));
-        }
-        if (r->p & XF) { r->x &= 0xff; r->y &= 0xff; }
+        xxemul_mos65xx_normalize_state(e, r);
     } else if (!strcmp(name, "jam") || !strcmp(name, "stp")) {
         return XXEMUL_STATUS_HALTED;
     } else if (strcmp(name, "nop") || ins->operand_count) {

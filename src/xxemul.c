@@ -160,6 +160,8 @@ xxemul *xxemul_create_cpu(const xxemul_config *config, uint32_t cpu_id, xxemul_s
         *status = XXEMUL_STATUS_INVALID_ARGUMENT;
     }
     if (!config || !cpu_id) return NULL;
+    /* Older cdisasm catalogs still resolve the retired undocumented profiles. */
+    if (cpu_id == (CDISASM_CPU_GROUP_MOS65XX | 1u) || cpu_id == (CDISASM_CPU_GROUP_Z80 | 1u)) return NULL;
     resolved = *config;
     if (!resolved.arch) resolved.arch = xxemul_cpu_arch(cpu_id);
     if (!resolved.mode) resolved.mode = xxemul_default_cpu_mode(cpu_id);
@@ -866,14 +868,8 @@ xxemul_status xxemul_run(xxemul *emulator, uint64_t instruction_limit, uint64_t 
     return XXEMUL_STATUS_LIMIT_REACHED;
 }
 
-size_t xxemul_format_current(xxemul *emulator, char *buffer, size_t buffer_size)
+static size_t xxemul_format_instruction(xxemul *emulator, char *buffer, size_t buffer_size)
 {
-    if (buffer != NULL && buffer_size > 0) {
-        buffer[0] = '\0';
-    }
-    if (emulator == NULL || emulator->halted) {
-        return 0;
-    }
     switch (emulator->arch) {
         case XXEMUL_ARCH_PPC: return xxemul_ppc_format_current(emulator, buffer, buffer_size);
         case XXEMUL_ARCH_SPU: return xxemul_spu_format_current(emulator, buffer, buffer_size);
@@ -889,6 +885,24 @@ size_t xxemul_format_current(xxemul *emulator, char *buffer, size_t buffer_size)
         return emulator->mode == XXEMUL_MODE_MIPS64 || emulator->mode == XXEMUL_MODE_MIPS64_BE ? xxemul_mips64_format_current(emulator, buffer, buffer_size)
                                                                                                : xxemul_mips_format_current(emulator, buffer, buffer_size);
     return xxemul_arm_format_current(emulator, buffer, buffer_size);
+}
+
+size_t xxemul_format_current(xxemul *emulator, char *buffer, size_t buffer_size)
+{
+    char text[512];
+    size_t length;
+    if (buffer && buffer_size) buffer[0] = '\0';
+    if (!emulator || emulator->halted) return 0;
+    if (buffer && buffer_size >= sizeof(text)) return xxemul_format_instruction(emulator, buffer, buffer_size);
+    /* Some architecture formatters require room for the complete instruction.
+     * Preserve the public size-query and truncated-output contract for all CPUs. */
+    length = xxemul_format_instruction(emulator, text, sizeof(text));
+    if (buffer && buffer_size) {
+        size_t used = length < buffer_size ? length : buffer_size - 1;
+        memcpy(buffer, text, used);
+        buffer[used] = '\0';
+    }
+    return length;
 }
 
 xxemul_status xxemul_set_output_callback(xxemul *emulator, xxemul_output_callback callback, void *context)

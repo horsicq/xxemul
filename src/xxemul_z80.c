@@ -44,7 +44,7 @@ static xxemul_status decode(xxemul *e, cdisasm_z80_instruction *ins)
     size_t available = xxemul_fetch_bytes(e, e->z80.pc, bytes, limit);
     if (available == before_wrap && available < sizeof(bytes))
         available += xxemul_fetch_bytes(e, physical(e, 0), bytes + available, sizeof(bytes) - available);
-    if (available && cdisasm_z80_decode(xxemul_decode_cpu(e), e->decode_mode, bytes, available, pc, &e->decode_flags, ins))
+    if (available && cdisasm_z80_decode(e->cpu_id, e->decode_mode, bytes, available, pc, &e->decode_flags, ins))
         return XXEMUL_STATUS_OK;
     if (available && ins->status != CDISASM_STATUS_TRUNCATED) return XXEMUL_STATUS_DECODE_ERROR;
     if (e->in_step) {

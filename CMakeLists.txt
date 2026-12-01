@@ -591,6 +591,13 @@ if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests)
         xxemul::xxemul cdisasm::cdisasm xxfclib::xxfclib)
     add_test(NAME xxemul_tests COMMAND xxemul_tests)
 
+    if(TARGET xxemul_cli)
+        add_test(NAME xxemul_cli_6502_default COMMAND xxemul_cli 6502 0 02)
+        add_test(NAME xxemul_cli_z80_undocumented COMMAND xxemul_cli --undocumented z80 0 cb 30 76)
+        add_test(NAME xxemul_cli_z80_no_undocumented COMMAND xxemul_cli --no-undocumented z80 0 cb 30 76)
+        set_tests_properties(xxemul_cli_z80_no_undocumented PROPERTIES PASS_REGULAR_EXPRESSION "stop: decode error")
+    endif()
+
     foreach(test_case IN ITEMS cpu_profiles mips_profiles m68k_profiles ppc_execution spu_execution retro_mos65xx z80_execution retro_m680x)
         add_executable(xxemul_${test_case}_tests tests/test_${test_case}.c)
         target_compile_features(xxemul_${test_case}_tests PRIVATE c_std_11)

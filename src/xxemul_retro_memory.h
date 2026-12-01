@@ -48,13 +48,4 @@ static inline xxemul_status retro_access(xxemul *e, uint32_t addr, uint32_t next
     return status;
 }
 
-static inline size_t retro_format_text(const char *text, size_t length, char *out, size_t size)
-{
-    if (out && size) {
-        size_t n = length < size - 1 ? length : size - 1;
-        memcpy(out, text, n);
-        out[n] = '\0';
-    }
-    return length;
-}
 #endif

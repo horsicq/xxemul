@@ -41,7 +41,7 @@ static xxemul_status decode(xxemul *e, cdisasm_m680x_instruction *ins)
     uint8_t bytes[CDISASM_M680X_MAX_LENGTH];
     uint16_t pc = e->m680x.pc;
     size_t n = retro_fetch(e, pc, bytes, sizeof(bytes));
-    if (cdisasm_m680x_decode(xxemul_decode_cpu(e), e->decode_mode, bytes, n, pc, &e->decode_flags, ins))
+    if (cdisasm_m680x_decode(e->cpu_id, e->decode_mode, bytes, n, pc, &e->decode_flags, ins))
         return XXEMUL_STATUS_OK;
     return retro_decode_error(e, pc, n, ins->status);
 }
@@ -49,9 +49,7 @@ static xxemul_status decode(xxemul *e, cdisasm_m680x_instruction *ins)
 size_t xxemul_m680x_format_current(xxemul *e, char *out, size_t size)
 {
     cdisasm_m680x_instruction ins;
-    char text[512];
-    size_t n = decode(e, &ins) == XXEMUL_STATUS_OK ? cdisasm_m680x_format(&ins, 0, text, sizeof(text)) : 0;
-    return retro_format_text(text, n, out, size);
+    return decode(e, &ins) == XXEMUL_STATUS_OK ? cdisasm_m680x_format(&ins, 0, out, size) : 0;
 }
 
 static xxemul_status memory(xxemul *e, uint16_t address, unsigned width, unsigned *value, int write)

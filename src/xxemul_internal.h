@@ -214,7 +214,6 @@ struct xxemul {
 };
 
 cdisasm_cpu_id xxemul_default_cpu(xxemul_arch arch);
-cdisasm_cpu_id xxemul_decode_cpu(const xxemul *emulator);
 uint64_t xxemul_spu_stack_address(const xxemul *emulator);
 uint64_t xxemul_z80_stack_address(const xxemul *emulator);
 int xxemul_mips_has_classic_semantics(const xxemul *e, const cdisasm_mips_instruction *instruction);

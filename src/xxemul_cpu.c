@@ -62,6 +62,15 @@ xxemul_mode xxemul_default_cpu_mode(cdisasm_cpu_id cpu)
     return 0;
 }
 
+static uint64_t retro_undocumented_mask(xxemul_arch arch)
+{
+    switch (arch) {
+        case XXEMUL_ARCH_MOS65XX: return CDISASM_MOS65XX_DECODE_UNDOCUMENTED;
+        case XXEMUL_ARCH_Z80: return CDISASM_Z80_DECODE_UNDOCUMENTED;
+        default: return 0;
+    }
+}
+
 int xxemul_cpu_configure(xxemul *e, cdisasm_cpu_id cpu)
 {
     cdisasm_decode_flags available;
@@ -94,13 +103,8 @@ int xxemul_cpu_configure(xxemul *e, cdisasm_cpu_id cpu)
                 e->decode_flags.bitmap[0] = CDISASM_PPC_DECODE_VLE;
             }
             break;
-        case XXEMUL_ARCH_MOS65XX:
-            if (cpu == CDISASM_MOS65XX_CPU_6502_UNDOC) e->decode_flags.bitmap[0] = CDISASM_MOS65XX_DECODE_UNDOCUMENTED;
-            break;
-        case XXEMUL_ARCH_Z80:
-            if (cpu == CDISASM_Z80_CPU_Z80_UNDOC) e->decode_flags.bitmap[0] = CDISASM_Z80_DECODE_UNDOCUMENTED;
-            break;
     }
+    e->decode_flags.bitmap[0] |= available.bitmap[0] & retro_undocumented_mask(e->arch);
     return 1;
 }
 
@@ -109,25 +113,24 @@ uint32_t xxemul_get_cpu(const xxemul *e)
     return e ? e->cpu_id : CDISASM_CPU_UNKNOWN;
 }
 
-cdisasm_cpu_id xxemul_decode_cpu(const xxemul *e)
-{
-    if (e->cpu_id == CDISASM_MOS65XX_CPU_6502_UNDOC) return CDISASM_MOS65XX_CPU_6502;
-    if (e->cpu_id == CDISASM_Z80_CPU_Z80_UNDOC) return CDISASM_Z80_CPU_Z80;
-    return e->cpu_id;
-}
-
 xxemul_status xxemul_set_undocumented_opcodes(xxemul *e, int enabled)
 {
     uint64_t mask;
     if (!e) return XXEMUL_STATUS_INVALID_ARGUMENT;
-    if (e->arch == XXEMUL_ARCH_X86) return xxemul_set_x86_undocumented_opcodes(e, enabled);
-    switch (xxemul_decode_cpu(e)) {
-        case CDISASM_MOS65XX_CPU_6502: mask = CDISASM_MOS65XX_DECODE_UNDOCUMENTED; break;
-        case CDISASM_Z80_CPU_Z80: mask = CDISASM_Z80_DECODE_UNDOCUMENTED; break;
-        default: return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if (e->arch == XXEMUL_ARCH_X86) {
+        xxemul_status status = xxemul_set_x86_undocumented_opcodes(e, enabled);
+        return status == XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION ? XXEMUL_STATUS_OK : status;
     }
-    if (enabled) e->decode_flags.bitmap[0] |= mask;
-    else e->decode_flags.bitmap[0] &= ~mask;
+    mask = retro_undocumented_mask(e->arch);
+    if (!mask) return XXEMUL_STATUS_OK;
+    if (enabled) {
+        cdisasm_decode_flags available;
+        if (cdisasm_cpu_decode_flag_mask(e->cpu_id, e->decode_mode, &available) != CDISASM_STATUS_OK)
+            return XXEMUL_STATUS_INVALID_ARGUMENT;
+        e->decode_flags.bitmap[0] |= available.bitmap[0] & mask;
+    } else {
+        e->decode_flags.bitmap[0] &= ~mask;
+    }
     return XXEMUL_STATUS_OK;
 }
 

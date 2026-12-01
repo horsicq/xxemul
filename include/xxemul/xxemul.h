@@ -230,7 +230,9 @@ XXEMUL_API xxemul *xxemul_create(const xxemul_config *config, xxemul_status *sta
  * select the family and its default execution mode for that CPU. */
 XXEMUL_API xxemul *xxemul_create_cpu(const xxemul_config *config, uint32_t cpu_id, xxemul_status *status);
 XXEMUL_API uint32_t xxemul_get_cpu(const xxemul *emulator);
-/** Controls undocumented opcodes on an x86, NMOS 6502 or Z80 instance. */
+/** All CPU profiles enable their available undocumented opcodes by default.
+ * Pass zero to disable them for formatting and execution, or nonzero to enable.
+ * Both settings succeed on profiles with no separate undocumented opcode set. */
 XXEMUL_API xxemul_status xxemul_set_undocumented_opcodes(xxemul *emulator, int enabled);
 
 /** Loads an explicitly selected executable format into owned memory. */

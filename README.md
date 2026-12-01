@@ -26,10 +26,12 @@ program loads 42 into A and halts.
 build/xxemul_cli z80 0x1000 3e 2a 76
 ```
 
-Use `xxemul_set_undocumented_opcodes(emulator, enabled)` for x86, the
-NMOS 6502 and the original Z80. New 6502 and Z80 instances start with the
-option off. The legacy undocumented profiles enable it initially, as do
-x86 profiles that advertise the option. Instruction coverage varies by
-profile. See the [execution coverage](docs/DETAILS.md#native-cpu-profiles).
+Every CPU profile enables its available undocumented opcodes by default.
+Call `xxemul_set_undocumented_opcodes(emulator, 0)` to disable them for
+formatting and execution, or pass `1` to enable them again.
+On the CLI, pass `--no-undocumented` or `--undocumented` before the CPU
+name or image command (`--image`, `--run`, or `--dos`). Both settings work
+across all profiles and affect instructions the decoder marks as undocumented.
+See the [execution coverage](docs/DETAILS.md#native-cpu-profiles).
 
 License: [MIT](LICENSE).
