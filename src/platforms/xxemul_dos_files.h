@@ -13,6 +13,8 @@
  * A failed start preserves the current session. Destroying the emulator stops it. */
 xxemul_status xxemul_dos_files_start(xxemul *emulator, const char *workdir, const char *guest_exe_name, size_t argc, const char *const *argv);
 void xxemul_dos_files_stop(xxemul *emulator);
+/* Initialize the two unopened PSP FCBs from offsets into its command tail. */
+void xxemul_dos_init_default_fcbs(xxemul *emulator, const uint16_t tail_offsets[2]);
 
 /* Internal INT 21h handle-service entry point. */
 xxemul_status xxemul_dos_files_interrupt(xxemul *emulator, uint8_t function);

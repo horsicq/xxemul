@@ -209,6 +209,7 @@ struct xxemul {
     uint8_t dos_irq0_pending;
     uint8_t dos_irq0_in_service;
     uint8_t dos_irq0_shadow;
+    uint8_t dos_no_8087;
     uint64_t dos_call_next_ip;
     uint8_t dos_context_transfer;
     xxemul_dpmi_callback dos_dpmi_callbacks[XXEMUL_DPMI_CALLBACK_SLOTS];
@@ -282,6 +283,7 @@ int xxemul_dpmi_try_transition(xxemul *emulator, xxemul_step_info *info, xxemul_
 int xxemul_dpmi_prepare(xxemul *emulator);
 uint32_t xxemul_dos_physical(const xxemul *emulator, uint16_t segment, uint16_t offset);
 void xxemul_video_clear(xxemul *emulator);
+void xxemul_video_scroll_text(xxemul *emulator, uint16_t upper_left, uint16_t lower_right, unsigned lines, uint8_t attribute, int down);
 void xxemul_video_putc(xxemul *emulator, uint8_t character);
 void xxemul_video_putc_stream(xxemul *emulator, int stream, uint8_t character);
 xxemul_status xxemul_video_set_mode(xxemul *emulator, uint8_t mode);

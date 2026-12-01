@@ -1195,7 +1195,8 @@ static xxemul_status xxemul_x86_write_operand(xxemul *emulator, const cdisasm_x8
     return xxemul_x86_write_operand_tracked(emulator, instruction, operand, next_ip, value, NULL);
 }
 
-static xxemul_status xxemul_x86_decode_current_tracked(xxemul *emulator, cdisasm_x86_instruction *instruction, uint32_t *page_fault_error)
+static xxemul_status xxemul_x86_decode_current_tracked(xxemul *emulator, cdisasm_x86_instruction *instruction, uint32_t *page_fault_error,
+                                                      cdisasm_x86_reg_id *xlat_segment)
 {
     uint8_t code[15];
     uint64_t fetch_address;
@@ -1217,6 +1218,8 @@ static xxemul_status xxemul_x86_decode_current_tracked(xxemul *emulator, cdisasm
     }
     emulator->x86_fetching = 0;
     if (available == 0u) return XXEMUL_STATUS_ADDRESS_FAULT;
+    /* With no external coprocessor, WAIT retires before a following ESC. */
+    if (emulator->dos_no_8087 && (emulator->dos_cr0 & 1u) == 0u && code[0] == 0x9bu) available = 1u;
     if (emulator->x86_decode_cache == NULL) {
         emulator->x86_decode_cache = (xxemul_x86_decode_cache_entry *)xx_mem_calloc(XXEMUL_X86_DECODE_CACHE_SIZE, sizeof(*emulator->x86_decode_cache));
     }
@@ -1227,7 +1230,7 @@ static xxemul_status xxemul_x86_decode_current_tracked(xxemul *emulator, cdisasm
             cache_entry->available == available && memcmp(&cache_entry->decode_flags, &emulator->decode_flags, sizeof(cache_entry->decode_flags)) == 0 &&
             memcmp(cache_entry->code, code, available) == 0) {
             *instruction = cache_entry->instruction;
-            return XXEMUL_STATUS_OK;
+            goto decoded;
         }
     }
     /* cdisasm owns opcode recognition, prefix legality and instruction size
@@ -1255,12 +1258,28 @@ static xxemul_status xxemul_x86_decode_current_tracked(xxemul *emulator, cdisasm
         cache_entry->instruction = *instruction;
         cache_entry->valid = 1u;
     }
+decoded:
+    /* XLAT has no explicit operand in cdisasm. Its implicit memory lookup
+     * still uses the last segment prefix in the decoded instruction. */
+    if (xlat_segment && (instruction->opcode_flags & CDISASM_PREFIX_SEGMENT) != 0u && instruction->name_id == CDISASM_X86_NAME_XLATB) {
+        for (size_t i = 0; i < instruction->encoding.prefix_size; ++i) {
+            switch (code[i]) {
+                case 0x26u: *xlat_segment = CDISASM_X86_REG_ES; break;
+                case 0x2eu: *xlat_segment = CDISASM_X86_REG_CS; break;
+                case 0x36u: *xlat_segment = CDISASM_X86_REG_SS; break;
+                case 0x3eu: *xlat_segment = CDISASM_X86_REG_DS; break;
+                case 0x64u: *xlat_segment = CDISASM_X86_REG_FS; break;
+                case 0x65u: *xlat_segment = CDISASM_X86_REG_GS; break;
+                default: break;
+            }
+        }
+    }
     return XXEMUL_STATUS_OK;
 }
 
 static xxemul_status xxemul_x86_decode_current(xxemul *emulator, cdisasm_x86_instruction *instruction)
 {
-    return xxemul_x86_decode_current_tracked(emulator, instruction, NULL);
+    return xxemul_x86_decode_current_tracked(emulator, instruction, NULL, NULL);
 }
 
 static xxemul_status xxemul_x86_push_width_tracked(xxemul *emulator, uint64_t value, uint8_t size, uint32_t *page_fault_error)
@@ -2167,11 +2186,8 @@ static int xxemul_x87_fmulp_extended(xxemul *emulator, const cdisasm_x86_instruc
     if (round_up) emulator->x87_status |= 0x0200u;
     if (inexact) {
         emulator->x87_status |= 0x0020u;
-        if (!(emulator->x87_control & 0x0020u)) {
-            emulator->x87_status |= 0x8080u;
-            *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            return 1;
-        }
+        /* A precision exception writes the rounded result and becomes pending. */
+        if (!(emulator->x87_control & 0x0020u)) emulator->x87_status |= 0x8080u;
     }
     for (unsigned byte = 0; byte < 8u; ++byte) left[byte] = (uint8_t)(significand >> (byte * 8u));
     left[8] = (uint8_t)exponent;
@@ -2775,6 +2791,7 @@ static int xxemul_x87_numeric_instruction(const cdisasm_x86_instruction *i)
 xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
 {
     cdisasm_x86_instruction instruction;
+    cdisasm_x86_reg_id xlat_segment = CDISASM_X86_REG_DS;
     uint64_t current_ip = emulator->x86.ip;
     uint64_t next_ip;
     uint64_t left;
@@ -2802,7 +2819,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         return status;
     }
 #endif
-    status = xxemul_x86_decode_current_tracked(emulator, &instruction, &page_fault_error);
+    status = xxemul_x86_decode_current_tracked(emulator, &instruction, &page_fault_error, &xlat_segment);
     if (status != XXEMUL_STATUS_OK) {
 #if XXEMUL_ENABLE_MSDOS
         if (status == XXEMUL_STATUS_DECODE_ERROR && instruction.last_error_id == CDISASM_STATUS_INVALID_INSTRUCTION && emulator->dos_mode &&
@@ -2884,6 +2901,20 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 ((o->reg >= CDISASM_X86_REG_CR0 && o->reg <= CDISASM_X86_REG_CR8) || (o->reg >= CDISASM_X86_REG_DR0 && o->reg <= CDISASM_X86_REG_DR7)))
                 return xxemul_x86_windows_fault(emulator, UINT32_C(0xc0000096));
         }
+    }
+    if (emulator->dos_no_8087 && (emulator->dos_cr0 & 1u) == 0u &&
+        (instruction.name_id == CDISASM_X86_NAME_WAIT || cdisasm_instruction_has_x86_group(&instruction, CDISASM_X86_GROUP_X87))) {
+        status = XXEMUL_STATUS_OK;
+        for (unsigned index = 0; index < instruction.operand_count; ++index) {
+            if (instruction.opcode[index].type == CDISASM_OPERAND_MEMORY) {
+                cdisasm_x86_operand operand = instruction.opcode[index];
+                /* The 8086 reads a word to put the operand address on the bus. */
+                operand.size = 2u;
+                status = xxemul_x86_read_operand(emulator, &instruction, &operand, next_ip, &left);
+                break;
+            }
+        }
+        goto instruction_complete;
     }
     if (xxemul_mmx_instruction(&instruction)) {
         status = xxemul_mmx_execute(emulator, &instruction, next_ip, &page_fault_error);
@@ -5085,15 +5116,17 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, emulator->dos_cr0 | 0x10u);
             break;
         case CDISASM_X86_NAME_XLATB: {
-            uint8_t address_size = xxemul_x86_mode_size(emulator);
             uint64_t address;
             uint64_t value;
 
-            if ((instruction.opcode_flags & CDISASM_PREFIX_ADDRESS_SIZE) != 0u) address_size = emulator->mode == XXEMUL_MODE_X86_16 ? 4u : 2u;
-            address = (emulator->x86.gpr[XXEMUL_X86_RBX] + (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX]) & xxemul_mask_for_size(address_size);
+            address = (emulator->x86.gpr[XXEMUL_X86_RBX] + (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX]) & xxemul_x86_operand_address_mask(emulator, &instruction);
             if (emulator->dos_mode) {
-                status = xxemul_x86_dos_address(emulator, XXEMUL_X86_DS, address, 1u, &address);
+                status = xxemul_x86_dos_address(emulator, (uint8_t)(xlat_segment - CDISASM_X86_REG_ES), address, 1u, &address);
                 if (status != XXEMUL_STATUS_OK) break;
+            } else {
+                cdisasm_x86_operand memory = {0};
+                memory.segment_reg = xlat_segment;
+                address = xxemul_x86_flat_segment_address(emulator, &memory, address);
             }
             page_fault_error = UINT32_MAX;
             status = xxemul_x86_guest_load_integer_tracked(emulator, address, 1u, &value, &page_fault_error);

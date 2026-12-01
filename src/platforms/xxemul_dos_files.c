@@ -1087,7 +1087,7 @@ static uint16_t dos_seek(xxemul *emulator, dos_session *session)
     return 0u;
 }
 
-static int dos_tail(uint8_t tail[128], size_t argc, const char *const *argv)
+static int dos_tail(uint8_t tail[128], uint16_t fcb_offsets[2], size_t argc, const char *const *argv)
 {
     size_t length = 0u;
     size_t argument;
@@ -1108,6 +1108,7 @@ static int dos_tail(uint8_t tail[128], size_t argc, const char *const *argv)
             return 0;
         }
         tail[++length] = ' ';
+        if (argument < 2u) fcb_offsets[argument] = (uint16_t)(0x81u + length);
         if (quote) {
             tail[++length] = '"';
         }
@@ -1120,6 +1121,8 @@ static int dos_tail(uint8_t tail[128], size_t argc, const char *const *argv)
     }
     tail[0] = (uint8_t)length;
     tail[length + 1u] = 0x0du;
+    for (argument = argc; argument < 2u; ++argument)
+        fcb_offsets[argument] = (uint16_t)(0x81u + length);
     return 1;
 }
 
@@ -1157,6 +1160,7 @@ static int dos_environment(uint8_t environment[512], const char *guest_exe_name)
 
 xxemul_status xxemul_dos_files_start(xxemul *emulator, const char *workdir, const char *guest_exe_name, size_t argc, const char *const *argv)
 {
+    uint16_t fcb_offsets[2];
     dos_session *session;
     uint8_t tail[128];
     uint8_t environment[512];
@@ -1173,7 +1177,7 @@ xxemul_status xxemul_dos_files_start(xxemul *emulator, const char *workdir, cons
         free(session);
         return XXEMUL_STATUS_IO_ERROR;
     }
-    if (!dos_environment(environment, guest_exe_name) || !dos_tail(tail, argc, argv)) {
+    if (!dos_environment(environment, guest_exe_name) || !dos_tail(tail, fcb_offsets, argc, argv)) {
         free(session);
         return XXEMUL_STATUS_INVALID_ARGUMENT;
     }
@@ -1181,6 +1185,7 @@ xxemul_status xxemul_dos_files_start(xxemul *emulator, const char *workdir, cons
     psp = emulator->region_data + xxemul_dos_linear(emulator->psp_segment, 0u);
     memcpy(emulator->region_data + 0x7000u, environment, sizeof(environment));
     memcpy(psp + 0x80u, tail, sizeof(tail));
+    xxemul_dos_init_default_fcbs(emulator, fcb_offsets);
     psp[0x2cu] = 0x00u;
     psp[0x2du] = 0x07u;
     session->emulator = emulator;

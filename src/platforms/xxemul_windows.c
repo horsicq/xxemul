@@ -14051,6 +14051,7 @@ static xxemul_status win_seh_invoke(xxemul_windows *process, win_seh_frame *fram
 {
     xxemul *e = process->emulator;
     uint8_t width = win_word_size(e);
+
     unsigned index;
     xxemul_status status = xxemul_windows_context_restore(e, frame->saved_context, xxemul_windows_context_size(e));
     if (status != XXEMUL_STATUS_OK) return status;

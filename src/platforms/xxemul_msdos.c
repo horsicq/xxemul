@@ -116,6 +116,21 @@ static xxemul_status xxemul_dos_parse_fcb(xxemul *emulator)
     return XXEMUL_STATUS_OK;
 }
 
+void xxemul_dos_init_default_fcbs(xxemul *emulator, const uint16_t tail_offsets[2])
+{
+    /* Reuse DOS's filename parser and retain the guest's entry registers. */
+    xxemul_x86_state entry = emulator->x86;
+    emulator->x86.segment[XXEMUL_X86_DS] = emulator->psp_segment;
+    emulator->x86.segment[XXEMUL_X86_ES] = emulator->psp_segment;
+    for (unsigned index = 0; index < 2u; ++index) {
+        emulator->x86.gpr[XXEMUL_X86_RAX] = 1u;
+        emulator->x86.gpr[XXEMUL_X86_RSI] = tail_offsets[index];
+        emulator->x86.gpr[XXEMUL_X86_RDI] = 0x5cu + index * 16u;
+        (void)xxemul_dos_parse_fcb(emulator);
+    }
+    emulator->x86 = entry;
+}
+
 static int xxemul_dos_local_time(struct tm *result)
 {
     time_t now = time(NULL);

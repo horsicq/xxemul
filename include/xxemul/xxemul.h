@@ -302,6 +302,11 @@ XXEMUL_API xxemul_status xxemul_dos_get_exit_code(const xxemul *emulator, uint8_
 /** Enqueue an ASCII key for INT 16h; scan code is returned in AH. */
 XXEMUL_API xxemul_status xxemul_dos_push_key(xxemul *emulator, uint8_t ascii, uint8_t scan_code);
 XXEMUL_API xxemul_status xxemul_dos_set_output_callback(xxemul *emulator, xxemul_dos_output_callback callback, void *context);
+/** Configure a real-mode DOS guest after process initialization. A nonzero
+ * value models an absent external 8087. WAIT completes immediately, and x87
+ * ESC memory operands perform the CPU's word read without a coprocessor
+ * result. Zero restores x87 emulation. */
+XXEMUL_API xxemul_status xxemul_dos_set_no_8087(xxemul *emulator, int disabled);
 /** Render 0xAARRGGBB pixels into rows of stride_pixels uint32_t values. */
 XXEMUL_API xxemul_status xxemul_display_render(xxemul *emulator, uint32_t *pixels, size_t stride_pixels);
 /** Rasterize 80x25 interleaved character and VGA attribute bytes to 640x480 ARGB. */

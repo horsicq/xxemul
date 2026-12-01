@@ -242,6 +242,16 @@ xxemul_status xxemul_dos_set_output_callback(xxemul *emulator, xxemul_dos_output
     return XXEMUL_STATUS_OK;
 }
 
+xxemul_status xxemul_dos_set_no_8087(xxemul *emulator, int disabled)
+{
+    if (!XXEMUL_ENABLE_MSDOS || emulator == NULL || !emulator->dos_mode || emulator->mode != XXEMUL_MODE_X86_16 ||
+        (emulator->dos_cr0 & 1u) != 0u || emulator->in_step) {
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    }
+    emulator->dos_no_8087 = disabled != 0;
+    return XXEMUL_STATUS_OK;
+}
+
 xxemul *xxemul_create_dos_file(xxemul_dos_format format, const char *path, xxemul_status *status)
 {
     if (status != NULL) {

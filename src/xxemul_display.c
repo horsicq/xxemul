@@ -268,6 +268,37 @@ void xxemul_video_putc(xxemul *emulator, uint8_t character)
     xxemul_video_putc_stream(emulator, 1, character);
 }
 
+void xxemul_video_scroll_text(xxemul *emulator, uint16_t upper_left, uint16_t lower_right, unsigned lines, uint8_t attribute, int down)
+{
+    uint8_t *text = emulator->region_data + XXEMUL_TEXT_BASE;
+    size_t top = upper_left >> 8u;
+    size_t left = upper_left & 0xffu;
+    size_t bottom = lower_right >> 8u;
+    size_t right = lower_right & 0xffu;
+    size_t height, width;
+
+    if (bottom >= XXEMUL_TEXT_ROWS) bottom = XXEMUL_TEXT_ROWS - 1u;
+    if (right >= XXEMUL_TEXT_COLUMNS) right = XXEMUL_TEXT_COLUMNS - 1u;
+    if (top > bottom || left > right) return;
+    height = bottom - top + 1u;
+    width = right - left + 1u;
+    if (!lines || lines > height) lines = (unsigned)height;
+
+    for (size_t step = 0u; step < height; ++step) {
+        size_t row = down ? bottom - step : top + step;
+        uint8_t *destination = text + (row * XXEMUL_TEXT_COLUMNS + left) * 2u;
+        if (step + lines < height) {
+            size_t source = down ? row - lines : row + lines;
+            xx_mem_move(destination, text + (source * XXEMUL_TEXT_COLUMNS + left) * 2u, width * 2u);
+        } else {
+            for (size_t column = 0u; column < width; ++column) {
+                destination[column * 2u] = ' ';
+                destination[column * 2u + 1u] = attribute;
+            }
+        }
+    }
+}
+
 void xxemul_video_putc_stream(xxemul *emulator, int stream, uint8_t character)
 {
     uint8_t *text = emulator->region_data + XXEMUL_TEXT_BASE;
@@ -301,11 +332,7 @@ void xxemul_video_putc_stream(xxemul *emulator, int stream, uint8_t character)
         ++emulator->cursor_row;
     }
     if (emulator->cursor_row >= XXEMUL_TEXT_ROWS) {
-        xx_mem_move(text, text + XXEMUL_TEXT_COLUMNS * 2u, (XXEMUL_TEXT_ROWS - 1u) * XXEMUL_TEXT_COLUMNS * 2u);
-        for (cell = (XXEMUL_TEXT_ROWS - 1u) * XXEMUL_TEXT_COLUMNS; cell < XXEMUL_TEXT_ROWS * XXEMUL_TEXT_COLUMNS; ++cell) {
-            text[cell * 2u] = ' ';
-            text[cell * 2u + 1u] = emulator->text_attribute;
-        }
+        xxemul_video_scroll_text(emulator, 0u, (XXEMUL_TEXT_ROWS - 1u) << 8u | (XXEMUL_TEXT_COLUMNS - 1u), 1u, emulator->text_attribute, 0);
         emulator->cursor_row = XXEMUL_TEXT_ROWS - 1u;
     }
 }

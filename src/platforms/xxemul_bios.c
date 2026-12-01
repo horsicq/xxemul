@@ -6,6 +6,8 @@
 #include <string.h>
 
 #define XXEMUL_VGA_TEXT_BASE 0xb8000u
+#define XXEMUL_BIOS_RESET_STUB_OFFSET 0x0150u
+#define XXEMUL_BIOS_RESET_VECTOR_ADDRESS 0xffff0u
 
 /* One deterministic PIT period per4096 completed guest instructions. The
  * hardware request is distinct from the BDA counter maintained by BIOS INT8.
@@ -25,13 +27,18 @@ static void bios_iret_vector(uint8_t *memory, unsigned vector, uint16_t offset)
     uint8_t *entry = memory + vector * 4u;
     entry[0] = (uint8_t)offset;
     entry[1] = (uint8_t)(offset >> 8u);
-    entry[2] = (uint8_t)XXEMUL_DOS_ROM_SEGMENT;
+    entry[2] = (uint8_t)(XXEMUL_DOS_ROM_SEGMENT & 0xffu);
     entry[3] = (uint8_t)(XXEMUL_DOS_ROM_SEGMENT >> 8u);
     memory[(XXEMUL_DOS_ROM_SEGMENT << 4u) + offset] = 0xcfu;
 }
 
 void xxemul_bios_initialize_vectors(xxemul *emulator)
 {
+    /* DOS utilities use the reset jump, date, and model byte to identify an
+     * IBM PC compatible. The ROM has no boot code, so its reset entry halts. */
+    static const uint8_t reset_vector[] = {
+        0xeau, (uint8_t)(XXEMUL_BIOS_RESET_STUB_OFFSET & 0xffu), (uint8_t)(XXEMUL_BIOS_RESET_STUB_OFFSET >> 8u),
+        (uint8_t)(XXEMUL_DOS_ROM_SEGMENT & 0xffu), (uint8_t)(XXEMUL_DOS_ROM_SEGMENT >> 8u), '0', '8', '/', '1', '2', '/', '8', '1', 0x00u, 0xffu, 0x55u};
     uint8_t *memory = emulator->region_data;
     /* A guest can save these entries through the IVT and chain to them. */
     bios_iret_vector(memory, 0x21u, XXEMUL_DOS_INT21_THUNK_OFFSET);
@@ -42,6 +49,8 @@ void xxemul_bios_initialize_vectors(xxemul *emulator)
      * vectors share a plain IRET entry for callers that save or chain them. */
     bios_iret_vector(memory, 0x09u, 0x0140u);
     bios_iret_vector(memory, 0x1bu, 0x0140u);
+    memory[(XXEMUL_DOS_ROM_SEGMENT << 4u) + XXEMUL_BIOS_RESET_STUB_OFFSET] = 0xf4u;
+    memcpy(memory + XXEMUL_BIOS_RESET_VECTOR_ADDRESS, reset_vector, sizeof(reset_vector));
 }
 
 void xxemul_bios_initialize_timer(xxemul *emulator)
@@ -149,6 +158,13 @@ static xxemul_status xxemul_bios_video(xxemul *emulator)
         case 0x03u:
             xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, (uint16_t)(((uint16_t)emulator->cursor_row << 8) | emulator->cursor_column));
             xxemul_x86_set_reg16(emulator, XXEMUL_X86_RCX, 0x0607u);
+            return XXEMUL_STATUS_OK;
+        case 0x06u:
+        case 0x07u:
+            if (emulator->video_mode == 0x03u) {
+                xxemul_video_scroll_text(emulator, (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX], (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX],
+                                         (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX], (uint8_t)(emulator->x86.gpr[XXEMUL_X86_RBX] >> 8u), function == 0x07u);
+            }
             return XXEMUL_STATUS_OK;
         case 0x09u:
         case 0x0au:
