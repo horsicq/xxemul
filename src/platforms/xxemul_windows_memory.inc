@@ -39,7 +39,7 @@ static int win_memory_api(xxemul_windows *p,const char *name,const uint64_t *arg
     if(win_equal(name,"VirtualAlloc")){
         uint64_t address,rounded;size_t first,last,i;uint32_t error=87u,protect=(uint32_t)arg[3],flags=(uint32_t)arg[2];win_allocation *entry;
         if(!win_memory_protect_valid(protect,&error)){p->last_error=error;return 1;}
-        if(flags!=0x1000u&&flags!=0x2000u&&flags!=0x3000u){p->last_error=50u;return 1;}
+        flags&=~0x100000u;if(flags!=0x1000u&&flags!=0x2000u&&flags!=0x3000u){p->last_error=50u;return 1;}
         if(!arg[1]||arg[1]>UINT64_MAX-4095u){p->last_error=87u;return 1;}
         if(arg[0]){
             if(flags!=0x1000u){p->last_error=50u;return 1;}
