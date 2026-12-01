@@ -1,0 +1,24 @@
+/* Copyright (c) 2026 hors<horsicq@gmail.com> */
+
+#ifndef XXEMUL_CONFIG_H
+#define XXEMUL_CONFIG_H
+
+#cmakedefine01 XXEMUL_ENABLE_X86
+#cmakedefine01 XXEMUL_ENABLE_ARM
+#cmakedefine01 XXEMUL_ENABLE_MIPS
+#cmakedefine01 XXEMUL_ENABLE_M68K
+#cmakedefine01 XXEMUL_ENABLE_PPC
+#cmakedefine01 XXEMUL_ENABLE_SPU
+#cmakedefine01 XXEMUL_ENABLE_MOS65XX
+#cmakedefine01 XXEMUL_ENABLE_Z80
+#cmakedefine01 XXEMUL_ENABLE_M680X
+#cmakedefine01 XXEMUL_ENABLE_MSDOS
+#cmakedefine01 XXEMUL_ENABLE_WINDOWS
+#cmakedefine01 XXEMUL_ENABLE_ELF
+#cmakedefine01 XXEMUL_ENABLE_DARWIN
+#cmakedefine01 XXEMUL_ENABLE_AMIGAOS
+#cmakedefine01 XXEMUL_ENABLE_DEX
+#cmakedefine01 XXEMUL_ENABLE_DOTNET
+#cmakedefine01 XXEMUL_ENABLE_CPM
+
+#endif
