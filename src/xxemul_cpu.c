@@ -1,0 +1,225 @@
+/* Copyright (c) 2026 hors<horsicq@gmail.com> */
+
+#include "xxemul_internal.h"
+
+/* In order of preference for a profile without an explicit mode. */
+static const struct {
+    xxemul_arch arch;
+    xxemul_mode mode;
+    uint32_t decode_mode;
+} cpu_modes[] = {
+    {XXEMUL_ARCH_X86, XXEMUL_MODE_X86_64, 64}, {XXEMUL_ARCH_X86, XXEMUL_MODE_X86_32, 32}, {XXEMUL_ARCH_X86, XXEMUL_MODE_X86_16, 16},
+    {XXEMUL_ARCH_ARM, XXEMUL_MODE_ARM_A64, CDISASM_ARM_MODE_A64}, {XXEMUL_ARCH_ARM, XXEMUL_MODE_ARM_A32, CDISASM_ARM_MODE_A32},
+    {XXEMUL_ARCH_ARM, XXEMUL_MODE_ARM_T32, CDISASM_ARM_MODE_T32},
+    {XXEMUL_ARCH_MIPS, XXEMUL_MODE_MIPS64, 64}, {XXEMUL_ARCH_MIPS, XXEMUL_MODE_MIPS32, 32},
+    {XXEMUL_ARCH_MIPS, XXEMUL_MODE_MIPS64_BE, 64}, {XXEMUL_ARCH_MIPS, XXEMUL_MODE_MIPS32_BE, 32},
+    {XXEMUL_ARCH_M68K, XXEMUL_MODE_M68K, 0},
+    {XXEMUL_ARCH_PPC, XXEMUL_MODE_PPC64_BE, 64}, {XXEMUL_ARCH_PPC, XXEMUL_MODE_PPC32_BE, 32},
+    {XXEMUL_ARCH_PPC, XXEMUL_MODE_PPC64_LE, 64}, {XXEMUL_ARCH_PPC, XXEMUL_MODE_PPC32_LE, 32},
+    {XXEMUL_ARCH_PPC, XXEMUL_MODE_PPC32_VLE, 32},
+    {XXEMUL_ARCH_SPU, XXEMUL_MODE_SPU_32, 32},
+    {XXEMUL_ARCH_MOS65XX, XXEMUL_MODE_MOS65XX_16, 16}, {XXEMUL_ARCH_MOS65XX, XXEMUL_MODE_MOS65XX_24, 24},
+    {XXEMUL_ARCH_Z80, XXEMUL_MODE_Z80_16, 16}, {XXEMUL_ARCH_Z80, XXEMUL_MODE_Z80_24, 24},
+    {XXEMUL_ARCH_M680X, XXEMUL_MODE_M680X_16, 16}
+};
+
+static const cdisasm_cpu_id default_cpus[] = {
+    CDISASM_CPU_UNKNOWN, CDISASM_CPU_X86, CDISASM_ARM_CPU_ANY, CDISASM_MIPS_CPU_ANY, CDISASM_M68K_CPU_68000,
+    CDISASM_PPC_CPU_PPC32, CDISASM_SPU_CPU_SPU, CDISASM_MOS65XX_CPU_6502, CDISASM_Z80_CPU_Z80, CDISASM_M680X_CPU_6800
+};
+
+cdisasm_cpu_id xxemul_default_cpu(xxemul_arch arch)
+{
+    return arch < sizeof(default_cpus) / sizeof(default_cpus[0]) ? default_cpus[arch] : CDISASM_CPU_UNKNOWN;
+}
+
+xxemul_arch xxemul_cpu_arch(cdisasm_cpu_id cpu)
+{
+    xxemul_arch arch;
+    for (arch = 1; arch < sizeof(default_cpus) / sizeof(default_cpus[0]); ++arch) {
+        if (CDISASM_CPU_GROUP_OF(cpu) == CDISASM_CPU_GROUP_OF(default_cpus[arch])) return arch;
+    }
+    return 0;
+}
+
+static int ppc_vle_default(cdisasm_cpu_id cpu)
+{
+    return cpu == CDISASM_PPC_CPU_VLE || cpu == CDISASM_PPC_CPU_E200Z0 || cpu == CDISASM_PPC_CPU_E200Z0H ||
+           cpu == CDISASM_PPC_CPU_E200Z425BN3 || cpu == CDISASM_PPC_CPU_E200Z710N3;
+}
+
+xxemul_mode xxemul_default_cpu_mode(cdisasm_cpu_id cpu)
+{
+    const xxemul_arch arch = xxemul_cpu_arch(cpu);
+    cdisasm_decode_flags available;
+    size_t i;
+    if (ppc_vle_default(cpu)) return XXEMUL_MODE_PPC32_VLE;
+    if (cpu == CDISASM_Z80_CPU_EZ80_ADL) return XXEMUL_MODE_Z80_24;
+    for (i = 0; i < sizeof(cpu_modes) / sizeof(cpu_modes[0]); ++i) {
+        if (arch == cpu_modes[i].arch &&
+            cdisasm_cpu_decode_flag_mask(cpu, cpu_modes[i].decode_mode, &available) == CDISASM_STATUS_OK) return cpu_modes[i].mode;
+    }
+    return 0;
+}
+
+int xxemul_cpu_configure(xxemul *e, cdisasm_cpu_id cpu)
+{
+    cdisasm_decode_flags available;
+    size_t i;
+    if (!cpu || xxemul_cpu_arch(cpu) != e->arch) return 0;
+    for (i = 0; i < sizeof(cpu_modes) / sizeof(cpu_modes[0]); ++i) {
+        if (e->mode == cpu_modes[i].mode && e->arch == cpu_modes[i].arch) break;
+    }
+    if (i == sizeof(cpu_modes) / sizeof(cpu_modes[0])) return 0;
+    if (ppc_vle_default(cpu) && e->mode == XXEMUL_MODE_PPC32_BE) e->mode = XXEMUL_MODE_PPC32_VLE;
+    e->cpu_id = cpu;
+    e->decode_mode = cpu_modes[i].decode_mode;
+    if (cdisasm_cpu_decode_flag_mask(cpu, e->decode_mode, &available) != CDISASM_STATUS_OK) return 0;
+    switch (e->arch) {
+        case XXEMUL_ARCH_X86:
+            e->decode_flags = available;
+            break;
+        case XXEMUL_ARCH_MIPS:
+            if (cpu == CDISASM_MIPS_CPU_ANY)
+                e->decode_flags.bitmap[0] = e->decode_mode == 64 ? CDISASM_MIPS_DECODE_FLAG_ISA_64R2 : CDISASM_MIPS_DECODE_FLAG_ISA_32R2;
+            if (e->mode == XXEMUL_MODE_MIPS32_BE || e->mode == XXEMUL_MODE_MIPS64_BE)
+                e->decode_flags.bitmap[0] |= CDISASM_MIPS_DECODE_FLAG_BIG_ENDIAN;
+            break;
+        case XXEMUL_ARCH_PPC:
+            if (e->mode == XXEMUL_MODE_PPC32_LE || e->mode == XXEMUL_MODE_PPC64_LE) {
+                if (ppc_vle_default(cpu)) return 0;
+                e->decode_flags.bitmap[0] = CDISASM_PPC_DECODE_LITTLE_ENDIAN;
+            } else if (ppc_vle_default(cpu) || e->mode == XXEMUL_MODE_PPC32_VLE) {
+                if (!(available.bitmap[0] & CDISASM_PPC_DECODE_VLE)) return 0;
+                e->decode_flags.bitmap[0] = CDISASM_PPC_DECODE_VLE;
+            }
+            break;
+        case XXEMUL_ARCH_MOS65XX:
+            if (cpu == CDISASM_MOS65XX_CPU_6502_UNDOC) e->decode_flags.bitmap[0] = CDISASM_MOS65XX_DECODE_UNDOCUMENTED;
+            break;
+        case XXEMUL_ARCH_Z80:
+            if (cpu == CDISASM_Z80_CPU_Z80_UNDOC) e->decode_flags.bitmap[0] = CDISASM_Z80_DECODE_UNDOCUMENTED;
+            break;
+    }
+    return 1;
+}
+
+uint32_t xxemul_get_cpu(const xxemul *e)
+{
+    return e ? e->cpu_id : CDISASM_CPU_UNKNOWN;
+}
+
+cdisasm_cpu_id xxemul_decode_cpu(const xxemul *e)
+{
+    if (e->cpu_id == CDISASM_MOS65XX_CPU_6502_UNDOC) return CDISASM_MOS65XX_CPU_6502;
+    if (e->cpu_id == CDISASM_Z80_CPU_Z80_UNDOC) return CDISASM_Z80_CPU_Z80;
+    return e->cpu_id;
+}
+
+xxemul_status xxemul_set_undocumented_opcodes(xxemul *e, int enabled)
+{
+    uint64_t mask;
+    if (!e) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (e->arch == XXEMUL_ARCH_X86) return xxemul_set_x86_undocumented_opcodes(e, enabled);
+    switch (xxemul_decode_cpu(e)) {
+        case CDISASM_MOS65XX_CPU_6502: mask = CDISASM_MOS65XX_DECODE_UNDOCUMENTED; break;
+        case CDISASM_Z80_CPU_Z80: mask = CDISASM_Z80_DECODE_UNDOCUMENTED; break;
+        default: return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    }
+    if (enabled) e->decode_flags.bitmap[0] |= mask;
+    else e->decode_flags.bitmap[0] &= ~mask;
+    return XXEMUL_STATUS_OK;
+}
+
+size_t xxemul_fetch_bytes(xxemul *e, uint64_t pc, uint8_t *buffer, size_t limit)
+{
+    size_t available;
+    if (pc < e->region_address || pc - e->region_address >= e->region_size) return 0;
+    available = e->region_size - (size_t)(pc - e->region_address);
+    if (limit > available) limit = available;
+    return xxemul_read_memory(e, pc, buffer, limit) == XXEMUL_STATUS_OK ? limit : 0;
+}
+
+xxemul_status xxemul_get_ppc_state(const xxemul *e, xxemul_ppc_state *state)
+{
+    if (!e || !state || e->arch != XXEMUL_ARCH_PPC) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    *state = e->ppc;
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_set_ppc_state(xxemul *e, const xxemul_ppc_state *state)
+{
+    if (!e || !state || e->arch != XXEMUL_ARCH_PPC) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if ((state->pc & ((e->decode_flags.bitmap[0] & CDISASM_PPC_DECODE_VLE) ? 1u : 3u)) || (e->decode_mode == 32 && state->pc > UINT32_MAX))
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    e->ppc = *state;
+    e->halted = 0;
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_get_spu_state(const xxemul *e, xxemul_spu_state *state)
+{
+    if (!e || !state || e->arch != XXEMUL_ARCH_SPU) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    *state = e->spu;
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_set_spu_state(xxemul *e, const xxemul_spu_state *state)
+{
+    if (!e || !state || e->arch != XXEMUL_ARCH_SPU) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (state->pc > UINT32_C(0x3fffc) || (state->pc & 3u))
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    e->spu = *state;
+    e->halted = 0;
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_get_mos65xx_state(const xxemul *e, xxemul_mos65xx_state *state)
+{
+    if (!e || !state || e->arch != XXEMUL_ARCH_MOS65XX) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    *state = e->mos65xx;
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_set_mos65xx_state(xxemul *e, const xxemul_mos65xx_state *state)
+{
+    if (!e || !state || e->arch != XXEMUL_ARCH_MOS65XX) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (state->pc > (e->decode_mode == 24 ? UINT32_C(0xffffff) : UINT16_MAX))
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    e->mos65xx = *state;
+    xxemul_mos65xx_normalize_state(e, &e->mos65xx);
+    e->halted = 0;
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_get_z80_state(const xxemul *e, xxemul_z80_state *state)
+{
+    if (!e || !state || e->arch != XXEMUL_ARCH_Z80) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    *state = e->z80;
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_set_z80_state(xxemul *e, const xxemul_z80_state *state)
+{
+    if (!e || !state || e->arch != XXEMUL_ARCH_Z80) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (state->pc > UINT32_C(0xffffff) || (e->decode_mode == 16 && (state->pc >> 16) != ((e->cpu_id == CDISASM_Z80_CPU_EZ80 || e->cpu_id == CDISASM_Z80_CPU_EZ80_ADL) ? state->mbase : 0u)))
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    e->z80 = *state;
+    e->halted = 0;
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_get_m680x_state(const xxemul *e, xxemul_m680x_state *state)
+{
+    if (!e || !state || e->arch != XXEMUL_ARCH_M680X) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    *state = e->m680x;
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_set_m680x_state(xxemul *e, const xxemul_m680x_state *state)
+{
+    if (!e || !state || e->arch != XXEMUL_ARCH_M680X) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    e->m680x = *state;
+    e->halted = 0;
+    return XXEMUL_STATUS_OK;
+}
