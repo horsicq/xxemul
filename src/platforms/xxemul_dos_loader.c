@@ -11,11 +11,6 @@
 #define XXEMUL_DOS_INT21_THUNK_PHYSICAL 0xf0100u
 #define XXEMUL_DOS_INT10_THUNK_PHYSICAL 0xf0110u
 
-uint32_t xxemul_dos_linear(uint16_t segment, uint16_t offset)
-{
-    return (((uint32_t)segment << 4) + offset) & 0xfffffu;
-}
-
 uint32_t xxemul_dos_physical(const xxemul *emulator, uint16_t segment, uint16_t offset)
 {
     uint32_t address = ((uint32_t)segment << 4) + offset;
@@ -43,11 +38,6 @@ static void xxemul_dos_make_psp(xxemul *emulator)
     psp[0x51] = 0x21u;
     psp[0x52] = 0xcbu;
     psp[0x81] = 0x0du;
-}
-
-xxemul *xxemul_create_dos(xxemul_dos_format format, const void *image, size_t image_size, xxemul_status *status)
-{
-    return xxemul_create_dos_at(format, image, image_size, 0, status);
 }
 
 xxemul *xxemul_create_dos_at(xxemul_dos_format format, const void *image, size_t image_size, uint64_t image_base, xxemul_status *status)
@@ -132,50 +122,4 @@ xxemul *xxemul_create_dos_at(xxemul_dos_format format, const void *image, size_t
         *status = XXEMUL_STATUS_OK;
     }
     return emulator;
-}
-
-xxemul_status xxemul_dos_get_exit_code(const xxemul *emulator, uint8_t *exit_code)
-{
-    if (emulator == NULL || !emulator->dos_mode || exit_code == NULL) {
-        return XXEMUL_STATUS_INVALID_ARGUMENT;
-    }
-    *exit_code = emulator->exit_code;
-    return XXEMUL_STATUS_OK;
-}
-
-xxemul_status xxemul_dos_push_key(xxemul *emulator, uint8_t ascii, uint8_t scan_code)
-{
-    uint8_t tail;
-
-    if (emulator == NULL || !emulator->dos_mode) {
-        return XXEMUL_STATUS_INVALID_ARGUMENT;
-    }
-    if (emulator->key_count == 32u) {
-        return XXEMUL_STATUS_LIMIT_REACHED;
-    }
-    tail = (uint8_t)((emulator->key_head + emulator->key_count) % 32u);
-    emulator->key_queue[tail] = (uint16_t)(ascii | ((uint16_t)scan_code << 8));
-    ++emulator->key_count;
-    return XXEMUL_STATUS_OK;
-}
-
-xxemul_status xxemul_dos_set_output_callback(xxemul *emulator, xxemul_dos_output_callback callback, void *context)
-{
-    if (emulator == NULL || !emulator->dos_mode) {
-        return XXEMUL_STATUS_INVALID_ARGUMENT;
-    }
-    emulator->output_callback = callback;
-    emulator->output_context = context;
-    return XXEMUL_STATUS_OK;
-}
-
-xxemul *xxemul_create_dos_file(xxemul_dos_format format, const char *path, xxemul_status *status)
-{
-    if (status != NULL) {
-        *status = XXEMUL_STATUS_INVALID_ARGUMENT;
-    }
-    if (path == NULL || (format != XXEMUL_DOS_COM && format != XXEMUL_DOS_MZ)) {
-        return NULL;
-    }
-    return xxemul_create_image_file(format == XXEMUL_DOS_COM ? XXEMUL_IMAGE_COM : XXEMUL_IMAGE_MZ, path, status);
 }

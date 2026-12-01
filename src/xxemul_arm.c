@@ -2,9 +2,15 @@
 
 #include "xxemul_internal.h"
 #include "xxemul_arm_auth.h"
+#if XXEMUL_ENABLE_DARWIN
 #include "platforms/xxemul_darwin.h"
+#endif
+#if XXEMUL_ENABLE_ELF
 #include "platforms/xxemul_linux.h"
+#endif
+#if XXEMUL_ENABLE_WINDOWS
 #include "platforms/xxemul_windows.h"
+#endif
 
 #include <stddef.h>
 #include <stdint.h>
@@ -572,8 +578,10 @@ static xxemul_status xxemul_arm_decode_current(xxemul *emulator, cdisasm_arm_ins
         }
     }
     emulator->x86_fetching = 0u;
+#if XXEMUL_ENABLE_WINDOWS
     if (emulator->windows && emulator->in_step && decoded_size && !xxemul_windows_memory_access(emulator->windows, emulator->arm.pc, decoded_size, 8u, 1))
         return XXEMUL_STATUS_ADDRESS_FAULT;
+#endif
     return decoded_size == 0u ? XXEMUL_STATUS_DECODE_ERROR : XXEMUL_STATUS_OK;
 }
 
@@ -1691,17 +1699,20 @@ xxemul_status xxemul_arm_step(xxemul *emulator, xxemul_step_info *info)
                 break;
             case CDISASM_ARM_NAME_NOP: status = XXEMUL_STATUS_OK; break;
             case CDISASM_ARM_NAME_SVC:
-                if (emulator->linux_process != NULL && instruction.operand_count == 1u && instruction.operand[0].type == CDISASM_OPERAND_IMMEDIATE &&
-                    instruction.operand[0].imm == 0) {
-                    /* ARM EABI uses r7, AArch64 uses x8; both return in r0/x0. */
+                status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                if (instruction.operand_count != 1u || instruction.operand[0].type != CDISASM_OPERAND_IMMEDIATE) break;
+#if XXEMUL_ENABLE_ELF
+                if (emulator->linux_process != NULL && instruction.operand[0].imm == 0) {
+                    /* ARM EABI uses r7, AArch64 uses x8. */
                     status = xxemul_linux_dispatch(emulator->linux_process);
                     if (status == XXEMUL_STATUS_HALTED) emulator->halted = 1;
-                } else {
-                    status = emulator->mode == XXEMUL_MODE_ARM_A64 && emulator->darwin != NULL && instruction.operand_count == 1u &&
-                                     instruction.operand[0].type == CDISASM_OPERAND_IMMEDIATE
-                                 ? xxemul_darwin_handle_svc(emulator->darwin, instruction.operand[0].imm)
-                                 : XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                    break;
                 }
+#endif
+#if XXEMUL_ENABLE_DARWIN
+                if (emulator->mode == XXEMUL_MODE_ARM_A64 && emulator->darwin != NULL)
+                    status = xxemul_darwin_handle_svc(emulator->darwin, instruction.operand[0].imm);
+#endif
                 break;
             case CDISASM_ARM_NAME_BKPT:
             case CDISASM_ARM_NAME_BRK:
@@ -1719,6 +1730,7 @@ xxemul_status xxemul_arm_step(xxemul *emulator, xxemul_step_info *info)
                 emulator->halted = 1;
                 status = XXEMUL_STATUS_HALTED;
                 break;
+#if XXEMUL_ENABLE_WINDOWS
             case CDISASM_ARM_NAME_MRC:
             case CDISASM_ARM_NAME_MCR:
                 /* CP15 TPIDRURW: Windows ARM32's NtCurrentTeb intrinsic. The
@@ -1741,6 +1753,7 @@ xxemul_status xxemul_arm_step(xxemul *emulator, xxemul_step_info *info)
                     }
                 }
                 break;
+#endif
             case CDISASM_ARM_NAME_UDF:
                 if (emulator->windows) emulator->windows_exception_code = UINT32_C(0xc000001d);
                 status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;

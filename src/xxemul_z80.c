@@ -302,6 +302,58 @@ static xxemul_status bit_operation(xxemul *e, const cdisasm_z80_instruction *ins
     return status;
 }
 
+/* Repeat one transfer or comparison per emulator step, as the CPU can
+ * resume the instruction between bytes. */
+static xxemul_status block_memory(xxemul *e, unsigned op, uint32_t *next)
+{
+    const unsigned decrement = (op & 8) != 0;
+    const unsigned compare = op & 1;
+    const unsigned count = (e->z80.bc - 1) & 0xffffu;
+    const unsigned f = flags(e);
+    uint32_t byte;
+    unsigned result, xy, new_flags;
+    xxemul_status status = memory(e, e->z80.hl, 1, &byte, 0);
+    if (status != XXEMUL_STATUS_OK) return status;
+    if (compare) {
+        result = (e->z80.a - byte) & 0xffu;
+        new_flags = (f & FC) | FN | (szxy(result) & (FS | FZ)) | ((e->z80.a ^ byte ^ result) & FH);
+        xy = result - ((new_flags & FH) != 0);
+    } else {
+        status = memory(e, e->z80.de, 1, &byte, 1);
+        if (status != XXEMUL_STATUS_OK) return status;
+        e->z80.de = (e->z80.de + (decrement ? -1 : 1)) & 0xffffu;
+        new_flags = f & (FS | FZ | FC);
+        xy = e->z80.a + byte;
+    }
+    e->z80.hl = (e->z80.hl + (decrement ? -1 : 1)) & 0xffffu;
+    e->z80.bc = count;
+    if ((op & 0x10) && count && (!compare || !(new_flags & FZ))) {
+        *next = e->z80.pc & 0xffffu;
+        set_flags(e, new_flags | FP | ((*next >> 8) & (FX | FY)));
+    } else {
+        set_flags(e, new_flags | (count ? FP : 0) | (xy & FX) | ((xy & 2) << 4));
+    }
+    return XXEMUL_STATUS_OK;
+}
+
+static void decimal_adjust(xxemul *e)
+{
+    unsigned f = flags(e);
+    const unsigned a = e->z80.a;
+    const int sm83 = e->cpu_id == CDISASM_Z80_CPU_SM83;
+    const int subtract = !intel(e) && (f & FN);
+    const int test_digits = !sm83 || !subtract;
+    const unsigned carry = (f & FC) || (test_digits && a > 0x99) ? FC : 0;
+    unsigned correction = (f & FH) || (test_digits && (a & 15) > 9) ? 6 : 0;
+    unsigned result;
+    if (carry) correction += 0x60;
+    result = (subtract ? a - correction : a + correction) & 0xffu;
+    f = szxy(result) | parity(result) | carry | (subtract ? FN : 0);
+    if (!sm83) f |= (a ^ result) & FH;
+    e->z80.a = (uint8_t)result;
+    set_flags(e, f);
+}
+
 static xxemul_status execute(xxemul *e, const cdisasm_z80_instruction *ins, uint32_t *next)
 {
     const cdisasm_z80_form *form = &cdisasm_z80_forms()[ins->form_id];
@@ -317,6 +369,53 @@ static xxemul_status execute(xxemul *e, const cdisasm_z80_instruction *ins, uint
         return bit_operation(e, ins, form);
     if (IS("nop")) return XXEMUL_STATUS_OK;
     if (IS("halt") || IS("stop") || IS("slp")) return XXEMUL_STATUS_HALTED;
+    if (IS("daa")) {
+        decimal_adjust(e);
+        return XXEMUL_STATUS_OK;
+    }
+    if (IS("ex")) {
+        if (dst->reg == CDISASM_Z80_REG_AF && src->reg == CDISASM_Z80_REG_AF_ALT) {
+            v = ((unsigned)e->z80.a << 8) | e->z80.f;
+            e->z80.a = (uint8_t)(e->z80_af_alt >> 8);
+            e->z80.f = (uint8_t)e->z80_af_alt;
+            e->z80_af_alt = (uint16_t)v;
+            return XXEMUL_STATUS_OK;
+        }
+        size = operand_size(e, src);
+        TRY(access_operand(e, dst, size, &v, 0));
+        TRY(access_operand(e, src, size, &other, 0));
+        TRY(access_operand(e, dst, size, &other, 1));
+        return access_operand(e, src, size, &v, 1);
+    }
+    if (IS("exx")) {
+        v = e->z80.bc;
+        e->z80.bc = e->z80_bc_alt;
+        e->z80_bc_alt = v;
+        v = e->z80.de;
+        e->z80.de = e->z80_de_alt;
+        e->z80_de_alt = v;
+        v = e->z80.hl;
+        e->z80.hl = e->z80_hl_alt;
+        e->z80_hl_alt = v;
+        return XXEMUL_STATUS_OK;
+    }
+    if (e->decode_mode == 16 && form->page == CDISASM_Z80_PAGE_ED && (op & 0xe6) == 0xa0)
+        return block_memory(e, op, next);
+    if (IS("rld") || IS("rrd")) {
+        const unsigned a = e->z80.a;
+        TRY(memory(e, e->z80.hl, 1, &v, 0));
+        if (IS("rld")) {
+            other = (v << 4) | (a & 15);
+            result = (a & 0xf0) | (v >> 4);
+        } else {
+            other = ((a & 15) << 4) | (v >> 4);
+            result = (a & 0xf0) | (v & 15);
+        }
+        TRY(memory(e, e->z80.hl, 1, &other, 1));
+        e->z80.a = (uint8_t)result;
+        set_flags(e, (f & FC) | szxy(result) | parity(result));
+        return XXEMUL_STATUS_OK;
+    }
     if (IS("mlt")) {
         TRY(access_operand(e, dst, 2, &v, 0));
         v = (v & 255) * ((v >> 8) & 255);
@@ -356,6 +455,22 @@ static xxemul_status execute(xxemul *e, const cdisasm_z80_instruction *ins, uint
         }
         set_flags(e, f);
         return access_operand(e, dst, operand_size(e, dst), &result, 1);
+    }
+    if (form->page == CDISASM_Z80_PAGE_ED && (IS("adc") || IS("sbc"))) {
+        const unsigned mask = word_mask(e);
+        const unsigned shift = mask == 0xffffffu ? 16 : 8;
+        const unsigned sign = 0x80u << shift;
+        const unsigned carry = f & FC;
+        const int subtract = IS("sbc");
+        size = operand_size(e, dst);
+        TRY(access_operand(e, dst, size, &v, 0));
+        TRY(access_operand(e, src, size, &other, 0));
+        result = subtract ? v - other - carry : v + other + carry;
+        f = ((result >> shift) & (FS | FX | FY)) | (!(result & mask) ? FZ : 0) |
+            (((v ^ other ^ result) & (sign >> 3)) ? FH : 0) | (result & (mask + 1) ? FC : 0) |
+            (((subtract ? v ^ other : ~(v ^ other)) & (v ^ result) & sign) ? FP : 0) | (subtract ? FN : 0);
+        set_flags(e, f);
+        return access_operand(e, dst, size, &result, 1);
     }
     if (form->page != CDISASM_Z80_PAGE_ED && ((op >= 0x80 && op <= 0xbf) || (op & 0xc7) == 0xc6))
         return accumulator(e, ins, (op >> 3) & 7);

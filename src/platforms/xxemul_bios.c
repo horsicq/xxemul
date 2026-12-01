@@ -6,7 +6,6 @@
 #include <string.h>
 
 #define XXEMUL_VGA_TEXT_BASE 0xb8000u
-#define XXEMUL_VGA_GRAPHICS_BASE 0xa0000u
 
 /* One deterministic PIT period per4096 completed guest instructions. The
  * hardware request is distinct from the BDA counter maintained by BIOS INT8.
@@ -97,6 +96,7 @@ static void xxemul_bios_set_ax(xxemul *emulator, uint16_t value)
 static xxemul_status xxemul_bios_video(xxemul *emulator)
 {
     uint8_t function = xxemul_bios_ah(emulator);
+    xxemul_status status;
     uint16_t count;
     uint16_t index;
     uint16_t x;
@@ -106,15 +106,10 @@ static xxemul_status xxemul_bios_video(xxemul *emulator)
 
     switch (function) {
         case 0x00u:
-            if ((uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX] != 0x03u && (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX] != 0x13u) {
-                return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            }
-            emulator->video_mode = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
-            emulator->cursor_row = 0u;
-            emulator->cursor_column = 0u;
-            xxemul_video_clear(emulator);
+            status = xxemul_video_set_mode(emulator, (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX]);
+            if (status != XXEMUL_STATUS_OK) return status;
             emulator->region_data[0x449u] = emulator->video_mode;
-            emulator->region_data[0x44au] = emulator->video_mode == 0x03u ? 80u : 40u;
+            emulator->region_data[0x44au] = emulator->video_mode == 0x13u ? 40u : 80u;
             emulator->region_data[0x44bu] = 0u;
             return XXEMUL_STATUS_OK;
         case 0x02u:
@@ -148,24 +143,17 @@ static xxemul_status xxemul_bios_video(xxemul *emulator)
             return XXEMUL_STATUS_OK;
         case 0x0cu:
         case 0x0du:
-            if (emulator->video_mode != 0x13u) {
-                return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            }
             x = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX];
             y = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
-            if (x >= 320u || y >= 200u) {
-                return XXEMUL_STATUS_ADDRESS_FAULT;
+            character = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
+            status = xxemul_video_pixel(emulator, x, y, &character, function == 0x0cu);
+            if (status == XXEMUL_STATUS_OK && function == 0x0du) {
+                emulator->x86.gpr[XXEMUL_X86_RAX] = (emulator->x86.gpr[XXEMUL_X86_RAX] & ~UINT64_C(0xff)) | character;
             }
-            if (function == 0x0cu) {
-                emulator->region_data[XXEMUL_VGA_GRAPHICS_BASE + (size_t)y * 320u + x] = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
-            } else {
-                emulator->x86.gpr[XXEMUL_X86_RAX] =
-                    (emulator->x86.gpr[XXEMUL_X86_RAX] & 0xff00u) | emulator->region_data[XXEMUL_VGA_GRAPHICS_BASE + (size_t)y * 320u + x];
-            }
-            return XXEMUL_STATUS_OK;
+            return status;
         case 0x0eu: xxemul_video_putc(emulator, (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX]); return XXEMUL_STATUS_OK;
         case 0x0fu:
-            xxemul_bios_set_ax(emulator, (uint16_t)((emulator->video_mode == 0x03u ? 80u : 40u) << 8) | emulator->video_mode);
+            xxemul_bios_set_ax(emulator, (uint16_t)((emulator->video_mode == 0x13u ? 40u : 80u) << 8) | emulator->video_mode);
             emulator->x86.gpr[XXEMUL_X86_RBX] &= 0x00ffu;
             return XXEMUL_STATUS_OK;
         default:

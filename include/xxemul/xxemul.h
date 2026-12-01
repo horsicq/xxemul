@@ -3,6 +3,8 @@
 #ifndef XXEMUL_XXEMUL_H
 #define XXEMUL_XXEMUL_H
 
+#include <xxemul/xxemul_config.h>
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -302,6 +304,8 @@ XXEMUL_API xxemul_status xxemul_dos_push_key(xxemul *emulator, uint8_t ascii, ui
 XXEMUL_API xxemul_status xxemul_dos_set_output_callback(xxemul *emulator, xxemul_dos_output_callback callback, void *context);
 /** Render 0xAARRGGBB pixels into rows of stride_pixels uint32_t values. */
 XXEMUL_API xxemul_status xxemul_display_render(xxemul *emulator, uint32_t *pixels, size_t stride_pixels);
+/** Rasterize 80x25 interleaved character and VGA attribute bytes to 640x480 ARGB. */
+XXEMUL_API xxemul_status xxemul_display_render_text(const uint8_t *cells, uint32_t *pixels, size_t stride_pixels);
 XXEMUL_API uint8_t xxemul_display_get_mode(const xxemul *emulator);
 
 XXEMUL_API xxemul_arch xxemul_get_arch(const xxemul *emulator);

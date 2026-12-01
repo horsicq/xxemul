@@ -2,7 +2,7 @@
 
 #include "xxemul_amigaos.h"
 #include "xxemul_internal.h"
-#include "xxemul_dos_files.h"
+#include "xxemul_host_path.h"
 
 #include <errno.h>
 #include <inttypes.h>

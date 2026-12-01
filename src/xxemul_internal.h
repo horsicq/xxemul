@@ -19,6 +19,7 @@ typedef struct xxemul_linux_process xxemul_linux_process;
 typedef struct xxemul_darwin xxemul_darwin;
 typedef struct xxemul_elf_shared xxemul_elf_shared;
 typedef struct xxemul_x86_decode_cache_entry xxemul_x86_decode_cache_entry;
+typedef struct xxemul_vga_planar xxemul_vga_planar;
 
 typedef struct xxemul_x86_segment_cache {
     uint32_t base;
@@ -72,6 +73,8 @@ struct xxemul {
         xxemul_z80_state z80;
         xxemul_m680x_state m680x;
     };
+    uint32_t z80_bc_alt, z80_de_alt, z80_hl_alt;
+    uint16_t z80_af_alt;
     xxemul_x86_decode_cache_entry *x86_decode_cache;
     uint64_t region_address;
     size_t region_size;
@@ -88,6 +91,7 @@ struct xxemul {
     uint16_t dos_dta_offset;
     uint8_t exit_code;
     uint8_t video_mode;
+    xxemul_vga_planar *vga_planar;
     uint8_t cursor_row;
     uint8_t cursor_column;
     uint8_t text_attribute;
@@ -216,8 +220,10 @@ struct xxemul {
 cdisasm_cpu_id xxemul_default_cpu(xxemul_arch arch);
 uint64_t xxemul_spu_stack_address(const xxemul *emulator);
 uint64_t xxemul_z80_stack_address(const xxemul *emulator);
+#if XXEMUL_ENABLE_MIPS
 int xxemul_mips_has_classic_semantics(const xxemul *e, const cdisasm_mips_instruction *instruction);
 int xxemul_mips_nano_profile(const xxemul *emulator);
+#endif
 xxemul_arch xxemul_cpu_arch(cdisasm_cpu_id cpu);
 xxemul_mode xxemul_default_cpu_mode(cdisasm_cpu_id cpu);
 int xxemul_cpu_configure(xxemul *emulator, cdisasm_cpu_id cpu);
@@ -269,6 +275,11 @@ int xxemul_dpmi_prepare(xxemul *emulator);
 uint32_t xxemul_dos_physical(const xxemul *emulator, uint16_t segment, uint16_t offset);
 void xxemul_video_clear(xxemul *emulator);
 void xxemul_video_putc(xxemul *emulator, uint8_t character);
+xxemul_status xxemul_video_set_mode(xxemul *emulator, uint8_t mode);
+xxemul_status xxemul_video_pixel(xxemul *emulator, unsigned x, unsigned y, uint8_t *color, int writing);
+int xxemul_vga_planar_transfer(xxemul *emulator, uint32_t physical, void *buffer, size_t size, int writing);
+int xxemul_vga_planar_in(const xxemul *emulator, uint16_t port, uint8_t *value);
+int xxemul_vga_planar_out(xxemul *emulator, uint16_t port, uint8_t value);
 /* Deliver guest console bytes to the stream callback; returns 0 when none. */
 int xxemul_emit_output(xxemul *emulator, int stream, const void *bytes, size_t size);
 

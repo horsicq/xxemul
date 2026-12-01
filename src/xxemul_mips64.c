@@ -1,7 +1,9 @@
 /* Copyright (c) 2026 hors<horsicq@gmail.com> */
 
 #include "xxemul_internal.h"
+#if XXEMUL_ENABLE_ELF
 #include "platforms/xxemul_linux.h"
+#endif
 
 #include <limits.h>
 #include <string.h>
@@ -146,6 +148,7 @@ xxemul_status xxemul_mips64_step(xxemul *e, xxemul_step_info *info)
                     if (b) r.gpr[rd] = a;
                     break;
                 case 12:
+#if XXEMUL_ENABLE_ELF
                     if (!e->linux_process) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
                     r.pc = next;
                     e->mips64 = r;
@@ -158,6 +161,9 @@ xxemul_status xxemul_mips64_step(xxemul *e, xxemul_step_info *info)
                     e->mips64.gpr[0] = 0;
                     if (info) info->next_address = e->mips64.pc;
                     return status;
+#else
+                    return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+#endif
                 case 13:
                     r.pc = next;
                     e->mips64 = r;

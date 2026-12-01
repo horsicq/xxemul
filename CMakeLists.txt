@@ -21,10 +21,19 @@ if(IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/tools")
     set(_xxemul_has_tools ON)
 endif()
 
+include(cmake/xxemul_profiles.cmake)
+
 option(BUILD_SHARED_LIBS "Build xxemul as a shared library" OFF)
+if(BUILD_SHARED_LIBS)
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+endif()
 if(_xxemul_has_tools)
     option(XXEMUL_BUILD_CLI "Build the flat-region command-line runner" ON)
-    option(XXEMUL_BUILD_VIEWER "Build the DOS display viewer" ON)
+    if(XXEMUL_ENABLE_MSDOS AND XXEMUL_ENABLE_X86)
+        xxemul_auto_option(XXEMUL_BUILD_VIEWER "Build the DOS display viewer" ${_xxemul_full_profile})
+    else()
+        set(XXEMUL_BUILD_VIEWER OFF)
+    endif()
 else()
     set(XXEMUL_BUILD_CLI OFF)
     set(XXEMUL_BUILD_VIEWER OFF)
@@ -35,8 +44,15 @@ else()
     set(XXEMUL_BUILD_TESTS OFF)
 endif()
 option(XXEMUL_USE_SYSTEM_CDISASM "Use an installed cdisasm package" OFF)
-option(XXEMUL_ENABLE_DEX "Build the APK loader and Dalvik interpreter" ON)
+xxemul_auto_option(XXEMUL_ENABLE_DEX "Build the APK loader and Dalvik interpreter" ${_xxemul_full_profile})
 option(XXEMUL_ENABLE_DOTNET "Build the managed PE loader and CIL interpreter" OFF)
+option(XXEMUL_ENABLE_CPM "Build the CP/M 2.2 transient program runtime" OFF)
+if(XXEMUL_ENABLE_CPM)
+    if(NOT XXEMUL_ENABLE_Z80)
+        message(FATAL_ERROR "XXEMUL_ENABLE_CPM requires the z80 architecture")
+    endif()
+    enable_language(CXX)
+endif()
 option(XXEMUL_CDISASM_EXTRA_OPCODES "Enable cdisasm's generated extra opcode catalog" ON)
 set(XXEMUL_VIEWER_BACKEND "auto" CACHE STRING "Viewer backend: auto, win32, or sdl2")
 set_property(CACHE XXEMUL_VIEWER_BACKEND PROPERTY STRINGS auto win32 sdl2)
@@ -56,27 +72,24 @@ set(XXEMUL_UPX_FIXTURE_DIR
 
 if(NOT TARGET cdisasm::cdisasm)
     if(XXEMUL_USE_SYSTEM_CDISASM)
-        find_package(cdisasm CONFIG REQUIRED COMPONENTS x86 arm mips m68k ppc spu mos65xx z80 m680x format)
+        find_package(cdisasm CONFIG REQUIRED COMPONENTS ${_xxemul_architectures} format)
+        set(XXEMUL_CDISASM_EXTRA_OPCODES ${cdisasm_USE_EXTRA_OPCODES})
     else()
         if(NOT EXISTS "${XXEMUL_CDISASM_SOURCE_DIR}/CMakeLists.txt")
             message(FATAL_ERROR "cdisasm was not found at ${XXEMUL_CDISASM_SOURCE_DIR}")
         endif()
-        set(CDISASM_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-        set(CDISASM_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-        set(CDISASM_BUILD_FUZZERS OFF CACHE BOOL "" FORCE)
-        set(CDISASM_BUILD_PACKAGE_TESTS OFF CACHE BOOL "" FORCE)
-        set(CDISASM_VERIFY_GENERATED OFF CACHE BOOL "" FORCE)
-        set(USE_ARCH_X86 ON CACHE BOOL "" FORCE)
-        set(USE_ARCH_ARM ON CACHE BOOL "" FORCE)
-        set(USE_ARCH_MIPS ON CACHE BOOL "" FORCE)
-        set(USE_ARCH_M68K ON CACHE BOOL "" FORCE)
-        set(USE_ARCH_PPC ON CACHE BOOL "" FORCE)
-        set(USE_ARCH_SPU ON CACHE BOOL "" FORCE)
-        set(USE_ARCH_MOS65XX ON CACHE BOOL "" FORCE)
-        set(USE_ARCH_Z80 ON CACHE BOOL "" FORCE)
-        set(USE_ARCH_M680X ON CACHE BOOL "" FORCE)
-        set(USE_DISASM_FORMAT ON CACHE BOOL "" FORCE)
-        set(USE_EXTRA_OPCODES ${XXEMUL_CDISASM_EXTRA_OPCODES} CACHE BOOL "" FORCE)
+        set(CDISASM_BUILD_SHARED_LIBS OFF)
+        set(CDISASM_BUILD_EXAMPLES OFF)
+        set(CDISASM_BUILD_FUZZERS OFF)
+        set(CDISASM_BUILD_PACKAGE_TESTS OFF)
+        set(CDISASM_VERIFY_GENERATED OFF)
+        foreach(_family IN LISTS _xxemul_known_architectures)
+            string(TOUPPER "${_family}" _upper)
+            set(USE_ARCH_${_upper} ${XXEMUL_ENABLE_${_upper}})
+        endforeach()
+        set(USE_ARCH_EBPF OFF)
+        set(USE_DISASM_FORMAT ON)
+        set(USE_EXTRA_OPCODES ${XXEMUL_CDISASM_EXTRA_OPCODES})
         set(_xxemul_build_testing "${BUILD_TESTING}")
         set(BUILD_TESTING OFF)
         add_subdirectory(
@@ -88,25 +101,47 @@ if(NOT TARGET cdisasm::cdisasm)
     endif()
 endif()
 
-if(NOT TARGET xxfclib::xxfclib)
+foreach(_component IN LISTS _xxemul_architectures ITEMS format)
+    if(NOT TARGET cdisasm::cdisasm_${_component})
+        message(FATAL_ERROR "xxemul requires the cdisasm ${_component} component for this build")
+    endif()
+endforeach()
+
+function(_xxemul_add_xxfclib)
     if(NOT EXISTS "${XXEMUL_XXFCLIB_SOURCE_DIR}/CMakeLists.txt")
         message(FATAL_ERROR "xxfclib was not found at ${XXEMUL_XXFCLIB_SOURCE_DIR}")
     endif()
-    set(XXFC_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-    set(XXFC_BUILD_SAMPLES OFF CACHE BOOL "" FORCE)
-    add_subdirectory(
-        "${XXEMUL_XXFCLIB_SOURCE_DIR}"
-        "${CMAKE_CURRENT_BINARY_DIR}/_deps/xxfclib"
-        EXCLUDE_FROM_ALL)
+    set(XXFC_BUILD_TESTS OFF)
+    set(XXFC_BUILD_SAMPLES OFF)
+    if(NOT DEFINED XXFC_BUILD_PROFILE)
+        if(_xxemul_full_profile)
+            set(XXFC_BUILD_PROFILE full)
+        else()
+            set(XXFC_BUILD_PROFILE native_emul)
+        endif()
+    endif()
+    if(XXFC_BUILD_PROFILE STREQUAL "native_emul")
+        set(XXFC_EMUL_READERS "${_xxemul_platforms}")
+        set(XXFC_EMUL_DEX ${XXEMUL_ENABLE_DEX})
+        set(XXFC_EMUL_DOTNET ${XXEMUL_ENABLE_DOTNET})
+        set(BUILD_SHARED_LIBS OFF)
+    endif()
+    add_subdirectory("${XXEMUL_XXFCLIB_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/_deps/xxfclib" EXCLUDE_FROM_ALL)
+endfunction()
+if(NOT TARGET xxfclib::xxfclib)
+    _xxemul_add_xxfclib()
 endif()
 
-if((XXEMUL_ENABLE_DEX OR XXEMUL_ENABLE_DOTNET) AND NOT TARGET xxbyte::xxbyte)
+function(_xxemul_add_xxbyte)
     if(NOT EXISTS "${XXEMUL_XXBYTE_SOURCE_DIR}/CMakeLists.txt")
         message(FATAL_ERROR "xxbyte was not found at ${XXEMUL_XXBYTE_SOURCE_DIR}")
     endif()
-    set(XXBYTE_BUILD_CLI OFF CACHE BOOL "" FORCE)
-    set(XXBYTE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-    set(XXBYTE_INSTALL OFF CACHE BOOL "" FORCE)
+    set(XXBYTE_BUILD_CLI OFF)
+    set(XXBYTE_BUILD_TESTS OFF)
+    set(XXBYTE_INSTALL OFF)
+    if(NOT _xxemul_full_profile)
+        set(BUILD_SHARED_LIBS OFF)
+    endif()
     set(XXBYTE_FAMILIES "")
     if(XXEMUL_ENABLE_DEX)
         list(APPEND XXBYTE_FAMILIES DEX)
@@ -116,6 +151,9 @@ if((XXEMUL_ENABLE_DEX OR XXEMUL_ENABLE_DOTNET) AND NOT TARGET xxbyte::xxbyte)
     endif()
     add_subdirectory("${XXEMUL_XXBYTE_SOURCE_DIR}"
         "${CMAKE_CURRENT_BINARY_DIR}/_deps/xxbyte" EXCLUDE_FROM_ALL)
+endfunction()
+if((XXEMUL_ENABLE_DEX OR XXEMUL_ENABLE_DOTNET) AND NOT TARGET xxbyte::xxbyte)
+    _xxemul_add_xxbyte()
 endif()
 
 add_library(xxemul
@@ -123,54 +161,48 @@ add_library(xxemul
     src/xxemul_internal.h
     src/xxemul.c
     src/xxemul_cpu.c
-    src/xxemul_ppc.c
-    src/xxemul_spu.c
-    src/xxemul_mos65xx.c
-    src/xxemul_z80.c
-    src/xxemul_m680x.c
     src/xxemul_status.c
-    src/xxemul_x86.c
-    src/xxemul_arm.c
-    src/xxemul_m68k.c
-    src/xxemul_mips.c
-    src/xxemul_mips64.c
-    src/xxemul_arm_simd.h
-    src/xxemul_arm_auth.h
-    src/xxemul_arm_auth_exec.h
     src/xxemul_display.c
-    src/xxemul_image.c
-    src/formats/xxemul_pe.c
-    src/formats/xxemul_elf.c
-    src/formats/xxemul_macho.c
-    src/formats/xxemul_macho_fixups.h
-    src/formats/xxemul_amigahunk.c
-    src/platforms/xxemul_amigaos.c
-    src/platforms/xxemul_amigaos.h
-    src/formats/xxemul_com.c
-    src/formats/xxemul_msdos_exe.c
-    src/platforms/xxemul_dos_loader.c
-    src/platforms/xxemul_msdos.c
-    src/platforms/xxemul_dos_files.c
-    src/platforms/xxemul_bios.c
-    src/platforms/xxemul_dpmi.c
-    src/platforms/xxemul_windows.c
-    src/platforms/xxemul_windows_context.c
-    src/platforms/xxemul_windows_process_structures.c
-    src/platforms/xxemul_windows_unwind64.c
-    src/platforms/xxemul_windows_unwind_arm.c
-    src/platforms/xxemul_linux.c
-    src/platforms/xxemul_darwin.c
-    src/platforms/xxemul_darwin.h
-    src/platforms/xxemul_darwin_posix.c
-    src/platforms/xxemul_darwin_posix.h
-    src/platforms/xxemul_darwin_archive.c
-    src/platforms/xxemul_darwin_archive.h
-    src/platforms/xxemul_darwin_zlib.c
-    src/platforms/xxemul_darwin_zlib.h
-    src/platforms/xxemul_darwin_bzip2.c
-    src/platforms/xxemul_darwin_bzip2.h
-)
+    src/xxemul_image.c)
+foreach(_arch IN LISTS _xxemul_architectures)
+    target_sources(xxemul PRIVATE src/xxemul_${_arch}.c)
+endforeach()
+if(XXEMUL_ENABLE_MIPS)
+    target_sources(xxemul PRIVATE src/xxemul_mips64.c)
+endif()
+if(XXEMUL_ENABLE_MSDOS OR XXEMUL_ENABLE_AMIGAOS)
+    target_sources(xxemul PRIVATE src/platforms/xxemul_host_path.c)
+endif()
+if(XXEMUL_ENABLE_MSDOS)
+    target_sources(xxemul PRIVATE
+        src/formats/xxemul_com.c src/formats/xxemul_msdos_exe.c
+        src/platforms/xxemul_dos_loader.c src/platforms/xxemul_msdos.c
+        src/platforms/xxemul_dos_files.c src/platforms/xxemul_bios.c src/platforms/xxemul_dpmi.c)
+endif()
+if(XXEMUL_ENABLE_X86 OR XXEMUL_ENABLE_WINDOWS)
+    target_sources(xxemul PRIVATE src/platforms/xxemul_windows_context.c)
+endif()
+if(XXEMUL_ENABLE_WINDOWS)
+    target_sources(xxemul PRIVATE
+        src/formats/xxemul_pe.c src/platforms/xxemul_windows.c
+        src/platforms/xxemul_windows_process_structures.c
+        src/platforms/xxemul_windows_unwind64.c src/platforms/xxemul_windows_unwind_arm.c)
+endif()
+if(XXEMUL_ENABLE_ELF)
+    target_sources(xxemul PRIVATE src/formats/xxemul_elf.c src/platforms/xxemul_linux.c)
+endif()
+if(XXEMUL_ENABLE_DARWIN)
+    target_sources(xxemul PRIVATE src/formats/xxemul_macho.c
+        src/platforms/xxemul_darwin.c src/platforms/xxemul_darwin_posix.c
+        src/platforms/xxemul_darwin_archive.c src/platforms/xxemul_darwin_zlib.c src/platforms/xxemul_darwin_bzip2.c)
+endif()
+if(XXEMUL_ENABLE_AMIGAOS)
+    target_sources(xxemul PRIVATE src/formats/xxemul_amigahunk.c src/platforms/xxemul_amigaos.c)
+endif()
 add_library(xxemul::xxemul ALIAS xxemul)
+if(XXEMUL_ENABLE_WINDOWS AND XXEMUL_ENABLE_X86)
+    set_property(TARGET xxemul PROPERTY XXEMUL_HAS_WINDOWS_BRIDGE ON)
+endif()
 
 if(XXEMUL_ENABLE_DEX)
     target_sources(xxemul PRIVATE
@@ -184,9 +216,6 @@ if(XXEMUL_ENABLE_DEX)
     if(UNIX)
         target_link_libraries(xxemul PRIVATE m)
     endif()
-    target_compile_definitions(xxemul PUBLIC XXEMUL_ENABLE_DEX=1)
-else()
-    target_compile_definitions(xxemul PUBLIC XXEMUL_ENABLE_DEX=0)
 endif()
 
 if(XXEMUL_ENABLE_DOTNET)
@@ -202,11 +231,9 @@ if(XXEMUL_ENABLE_DOTNET)
     if(UNIX)
         target_link_libraries(xxemul PRIVATE m)
     endif()
-    target_compile_definitions(xxemul PUBLIC XXEMUL_ENABLE_DOTNET=1)
-else()
-    target_compile_definitions(xxemul PUBLIC XXEMUL_ENABLE_DOTNET=0)
 endif()
 
+configure_file(cmake/xxemul_config.h.in generated/xxemul/xxemul_config.h @ONLY)
 target_compile_features(xxemul PUBLIC c_std_11)
 set_target_properties(xxemul PROPERTIES
     C_STANDARD 11
@@ -218,6 +245,7 @@ set_target_properties(xxemul PROPERTIES
 target_compile_definitions(xxemul PRIVATE XXEMUL_BUILDING_LIBRARY)
 target_include_directories(xxemul
     PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/generated>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     PRIVATE
@@ -238,6 +266,21 @@ if(MSVC)
     target_compile_options(xxemul PRIVATE /W4 /permissive-)
 else()
     target_compile_options(xxemul PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+if(XXEMUL_ENABLE_CPM)
+    add_library(xxemul_cpm STATIC
+        include/xxemul/xxemul_cpm.h
+        src/platforms/xxemul_cpm.cpp
+        src/platforms/xxemul_cpm_internal.h)
+    add_library(xxemul::cpm ALIAS xxemul_cpm)
+    target_compile_features(xxemul_cpm PRIVATE cxx_std_17)
+    target_link_libraries(xxemul_cpm PUBLIC xxemul::xxemul PRIVATE cdisasm::cdisasm xxfclib::xxfclib)
+    if(MSVC)
+        target_compile_options(xxemul_cpm PRIVATE /W4 /permissive-)
+    else()
+        target_compile_options(xxemul_cpm PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
 endif()
 
 if(XXEMUL_BUILD_CLI)
@@ -297,6 +340,16 @@ if(XXEMUL_BUILD_VIEWER)
 endif()
 
 if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests)
+    add_executable(xxemul_build_profile_tests tests/test_build_profile.c)
+    target_link_libraries(xxemul_build_profile_tests PRIVATE xxemul::xxemul)
+    add_test(NAME xxemul_build_profile_tests COMMAND xxemul_build_profile_tests)
+endif()
+
+if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests AND (NOT _xxemul_full_profile OR NOT XXEMUL_CDISASM_EXTRA_OPCODES))
+    include(cmake/xxemul_profile_tests.cmake)
+endif()
+
+if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests AND _xxemul_full_profile AND XXEMUL_CDISASM_EXTRA_OPCODES)
     foreach(component seh seh_arm restore_records process_structures process_structures_unit unwind64 unwind_arm context)
         if((component STREQUAL "seh" OR component STREQUAL "seh_arm" OR component STREQUAL "restore_records" OR component STREQUAL "process_structures") OR NOT (WIN32 AND BUILD_SHARED_LIBS))
             add_executable(xxemul_windows_${component}_tests tests/test_windows_${component}.c)
@@ -393,6 +446,9 @@ if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests)
     target_link_libraries(xxemul_dos_bios_clock_tests PRIVATE xxemul::xxemul)
     add_test(NAME xxemul_dos_bios_clock_tests COMMAND xxemul_dos_bios_clock_tests)
     set_tests_properties(xxemul_dos_bios_clock_tests PROPERTIES TIMEOUT 30)
+    add_executable(xxemul_dos_vga_tests tests/test_dos_vga.c)
+    target_link_libraries(xxemul_dos_vga_tests PRIVATE xxemul::xxemul)
+    add_test(NAME xxemul_dos_vga_tests COMMAND xxemul_dos_vga_tests)
     add_executable(xxemul_dos_file_services_tests tests/test_dos_file_services.c)
     target_link_libraries(xxemul_dos_file_services_tests PRIVATE xxemul::xxemul)
     file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/dos-file-services-run")
@@ -804,7 +860,7 @@ if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND XXEMUL_ENABLE_DOTNET)
     xxemul_add_dotnet_tests()
 endif()
 
-if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING AND
+if(PROJECT_IS_TOP_LEVEL AND XXEMUL_BUILD_TESTS AND BUILD_TESTING AND XXEMUL_ENABLE_ARM AND XXEMUL_ENABLE_X86 AND
    IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/private_tests")
     add_subdirectory(private_tests)
 endif()
@@ -814,7 +870,13 @@ install(TARGETS xxemul
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
+if(TARGET xxemul_cpm)
+    install(TARGETS xxemul_cpm ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+endif()
 if(TARGET xxemul_viewer)
     install(TARGETS xxemul_viewer RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
-install(DIRECTORY include/xxemul DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(DIRECTORY include/xxemul DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    FILES_MATCHING PATTERN "*.h" PATTERN "*conflicted copy*" EXCLUDE PATTERN "xxemul_config.h" EXCLUDE)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/generated/xxemul/xxemul_config.h"
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/xxemul")

@@ -1,9 +1,13 @@
 /* Copyright (c) 2026 hors<horsicq@gmail.com> */
 
 #include "xxemul_internal.h"
+#if XXEMUL_ENABLE_WINDOWS
 #include "platforms/xxemul_windows.h"
+#endif
 #include "platforms/xxemul_windows_context.h"
+#if XXEMUL_ENABLE_ELF
 #include "platforms/xxemul_linux.h"
+#endif
 
 #include <math.h>
 #include <stddef.h>
@@ -181,14 +185,17 @@ fault:
 
 static xxemul_status xxemul_x86_guest_memory_tracked(xxemul *emulator, uint64_t address, void *buffer, size_t size, int writing, uint32_t *page_fault_error)
 {
+#if XXEMUL_ENABLE_MSDOS
     size_t done = 0u;
     int system_access = writing & XXEMUL_X86_ACCESS_SYSTEM;
+#endif
 
     writing &= 1;
     if (page_fault_error != NULL) *page_fault_error = UINT32_MAX;
     if (emulator->memory_hook != NULL && emulator->in_step && !emulator->x86_fetching && size != 0u) {
         emulator->memory_hook(emulator->memory_hook_context, address, size, writing);
     }
+#if XXEMUL_ENABLE_MSDOS
     if (!emulator->dos_mode) {
         return writing ? xxemul_write_memory(emulator, address, buffer, size) : xxemul_read_memory(emulator, address, buffer, size);
     }
@@ -223,8 +230,10 @@ static xxemul_status xxemul_x86_guest_memory_tracked(xxemul *emulator, uint64_t 
         if (chunk > size - done) chunk = size - done;
         status = xxemul_x86_dos_translate(emulator, linear, writing | system_access, &physical, page_fault_error);
         if (status != XXEMUL_STATUS_OK) return status;
-        status = writing ? xxemul_write_memory(emulator, physical, (const uint8_t *)buffer + done, chunk)
-                         : xxemul_read_memory(emulator, physical, (uint8_t *)buffer + done, chunk);
+        if (!emulator->vga_planar || !xxemul_vga_planar_transfer(emulator, physical, (uint8_t *)buffer + done, chunk, writing)) {
+            status = writing ? xxemul_write_memory(emulator, physical, (const uint8_t *)buffer + done, chunk)
+                             : xxemul_read_memory(emulator, physical, (uint8_t *)buffer + done, chunk);
+        }
         if (status != XXEMUL_STATUS_OK) {
             emulator->dos_cr2 = linear;
             return status;
@@ -232,6 +241,9 @@ static xxemul_status xxemul_x86_guest_memory_tracked(xxemul *emulator, uint64_t 
         done += chunk;
     }
     return XXEMUL_STATUS_OK;
+#else
+    return writing ? xxemul_write_memory(emulator, address, buffer, size) : xxemul_read_memory(emulator, address, buffer, size);
+#endif
 }
 
 static xxemul_status xxemul_x86_guest_memory(xxemul *emulator, uint64_t address, void *buffer, size_t size, int writing)
@@ -403,10 +415,12 @@ static xxemul_status xxemul_x86_dos_preflight_write_access(xxemul *emulator, uin
     return XXEMUL_STATUS_OK;
 }
 
+#if XXEMUL_ENABLE_MSDOS
 static xxemul_status xxemul_x86_dos_preflight_write(xxemul *emulator, uint32_t address, size_t size)
 {
     return xxemul_x86_dos_preflight_write_access(emulator, address, size, 0);
 }
+#endif
 
 static int xxemul_x86_dos_task_segment_valid(uint8_t segment_index, uint16_t selector, const xxemul_x86_segment_cache *cache, uint8_t cpl)
 {
@@ -572,6 +586,7 @@ static xxemul_status xxemul_x86_dos_stack_address(const xxemul_x86_segment_cache
     return XXEMUL_STATUS_OK;
 }
 
+#if XXEMUL_ENABLE_MSDOS
 static xxemul_status xxemul_x86_dos_host_thunk(xxemul *emulator, uint8_t vector)
 {
     uint64_t flags_address;
@@ -632,6 +647,7 @@ static xxemul_status xxemul_x86_dpmi_host_thunk(xxemul *emulator, uint8_t vector
     flags = (flags & ~result_mask) | (emulator->x86.flags & result_mask);
     return xxemul_x86_guest_store_integer(emulator, address, width, flags);
 }
+#endif
 
 /* Delivery kinds for xxemul_x86_dos_interrupt_gate. A CPU exception or an
  * external interrupt skips the gate DPL check; only #DF, #TS, #NP, #SS, #GP,
@@ -744,6 +760,7 @@ static xxemul_status xxemul_x86_dos_interrupt_gate(xxemul *emulator, uint8_t vec
     return XXEMUL_STATUS_OK;
 }
 
+#if XXEMUL_ENABLE_MSDOS
 static xxemul_status xxemul_x86_dos_protected_iret(xxemul *emulator, uint8_t width, uint64_t *target_ip)
 {
     uint8_t frame[20];
@@ -814,6 +831,7 @@ static xxemul_status xxemul_x86_dos_protected_iret(xxemul *emulator, uint8_t wid
     *target_ip = return_offset;
     return XXEMUL_STATUS_OK;
 }
+#endif
 
 static int xxemul_x86_register_view_get(cdisasm_x86_reg_id register_id, xxemul_x86_register_view *view)
 {
@@ -1081,11 +1099,9 @@ static uint64_t xxemul_x86_flat_segment_address(xxemul *emulator, const cdisasm_
 {
     if (operand->segment_reg == CDISASM_X86_REG_FS || operand->segment_reg == CDISASM_X86_REG_GS) {
         uint8_t segment_index = (uint8_t)(operand->segment_reg - CDISASM_X86_REG_ES);
-        if (emulator->windows != NULL) {
-            offset += xxemul_windows_segment_base(emulator->windows, segment_index);
-        } else if (emulator->linux_process != NULL) {
-            offset += xxemul_linux_segment_base(emulator->linux_process, segment_index, emulator->x86.segment[segment_index]);
-        }
+        uint64_t base = 0;
+        (void)xxemul_x86_get_segment_base(emulator, segment_index, &base);
+        offset += base;
     }
     return offset;
 }
@@ -1347,6 +1363,7 @@ static xxemul_status xxemul_x86_dos_fault_interrupt(xxemul *emulator, uint8_t ve
     }
 }
 
+#if XXEMUL_ENABLE_MSDOS
 xxemul_status xxemul_x86_dos_dispatch_irq0(xxemul *emulator, xxemul_step_info *info)
 {
     uint8_t vector;
@@ -1390,6 +1407,7 @@ xxemul_status xxemul_x86_dos_dispatch_irq0(xxemul *emulator, xxemul_step_info *i
     if (info) info->next_address = (uint64_t)emulator->dos_segments[XXEMUL_X86_CS].base + target;
     return XXEMUL_STATUS_OK;
 }
+#endif
 
 static void xxemul_x86_multiply_u64(uint64_t left, uint64_t right, uint64_t *low, uint64_t *high)
 {
@@ -1716,6 +1734,7 @@ static xxemul_status xxemul_x86_dos_page_fault(xxemul *emulator, xxemul_status s
     return status;
 }
 
+#if XXEMUL_ENABLE_MSDOS
 xxemul_status xxemul_x86_dispatch_pending_page_fault(xxemul *emulator, xxemul_step_info *info, uint64_t fault_ip)
 {
     uint64_t fault_address;
@@ -1741,6 +1760,7 @@ xxemul_status xxemul_x86_dispatch_pending_page_fault(xxemul *emulator, xxemul_st
     }
     return XXEMUL_STATUS_OK;
 }
+#endif
 
 static xxemul_status xxemul_x86_dos_stack_fault(xxemul *emulator, xxemul_status status, uint32_t page_fault_error, uint64_t original_sp, uint64_t current_ip,
                                                 uint64_t *next_ip)
@@ -2612,6 +2632,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
     xxemul_status status;
 
     emulator->dos_pending_page_fault_error = UINT32_MAX;
+#if XXEMUL_ENABLE_MSDOS
     if (xxemul_dpmi_try_transition(emulator, info, &status)) return status;
     if (emulator->dos_mode && emulator->dos_dpmi_prepared && (emulator->dos_cr0 & 1u) == 0u && emulator->x86.segment[XXEMUL_X86_CS] == 0xf000u && current_ip == 0x0200u) {
         status = xxemul_dpmi_enter(emulator);
@@ -2623,8 +2644,10 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         }
         return status;
     }
+#endif
     status = xxemul_x86_decode_current_tracked(emulator, &instruction, &page_fault_error);
     if (status != XXEMUL_STATUS_OK) {
+#if XXEMUL_ENABLE_MSDOS
         if (status == XXEMUL_STATUS_DECODE_ERROR && instruction.last_error_id == CDISASM_STATUS_INVALID_INSTRUCTION && emulator->dos_mode &&
             (emulator->dos_cr0 & 1u) == 0u) {
             uint64_t fault_address = emulator->dos_segments[XXEMUL_X86_CS].valid
@@ -2659,19 +2682,20 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             }
             return XXEMUL_STATUS_OK;
         }
+#endif
+
         if (emulator->windows && status == XXEMUL_STATUS_DECODE_ERROR && instruction.last_error_id == CDISASM_STATUS_INVALID_INSTRUCTION)
             emulator->windows_exception_code = UINT32_C(0xc000001d);
         return status;
     }
+#if XXEMUL_ENABLE_WINDOWS
     if (emulator->windows && !xxemul_windows_memory_access(emulator->windows, current_ip, instruction.opcode_size, 8u, 1)) return XXEMUL_STATUS_ADDRESS_FAULT;
+#endif
     emulator->dos_pending_page_fault_error = UINT32_MAX;
     next_ip = (current_ip + instruction.opcode_size) & xxemul_x86_address_mask(emulator);
     if (emulator->dos_mode) emulator->dos_call_next_ip = next_ip;
     if (info != NULL) {
-        info->address = emulator->dos_mode ? emulator->dos_segments[XXEMUL_X86_CS].valid
-                                                 ? (uint64_t)emulator->dos_segments[XXEMUL_X86_CS].base + current_ip
-                                                 : xxemul_dos_physical(emulator, emulator->x86.segment[XXEMUL_X86_CS], (uint16_t)current_ip)
-                                           : current_ip;
+        (void)xxemul_x86_linear_address(emulator, XXEMUL_X86_CS, current_ip, &info->address);
         info->next_address = info->address;
         info->size = instruction.opcode_size;
         info->instruction_id = instruction.name_id;
@@ -2769,6 +2793,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             break;
         case CDISASM_X86_NAME_IN:
         case CDISASM_X86_NAME_OUT: {
+#if XXEMUL_ENABLE_MSDOS
             uint16_t port;
             uint8_t value;
             if (!emulator->dos_mode || instruction.operand_count != 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
@@ -2792,6 +2817,12 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     in_result = status_cycle[emulator->dos_vga_retrace++ & 3u];
                 } else if (port == 0x40u || port == 0x41u || port == 0x42u) {
                     in_result = ++emulator->dos_pit_counter;
+                } else if (xxemul_vga_planar_in(emulator, port, &value)) {
+                    in_result = value;
+                    if (instruction.opcode[0].size >= 2u) {
+                        if (!xxemul_vga_planar_in(emulator, (uint16_t)(port + 1u), &value)) value = 0xffu;
+                        in_result |= (uint64_t)value << 8u;
+                    }
                 } else {
                     /* Unknown port: return 0xff for byte, 0xffff for word. */
                     in_result = instruction.opcode[0].size == 1u ? 0xffu : 0xffffu;
@@ -2852,12 +2883,19 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                         emulator->dos_port_92 = (uint8_t)((emulator->dos_port_92 & ~2u) | (value & 2u));
                         emulator->dos_kbc_command = 0u;
                     }
+                } else if (xxemul_vga_planar_out(emulator, port, value)) {
+                    if (instruction.opcode[1].size >= 2u) {
+                        xxemul_vga_planar_out(emulator, (uint16_t)(port + 1u), (uint8_t)(right >> 8u));
+                    }
                 } else {
                     /* Ignore writes to unknown ports. */
                     (void)value;
                 }
             }
             break;
+#else
+            return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+#endif
         }
         case CDISASM_X86_NAME_INSB:
         case CDISASM_X86_NAME_INSW:
@@ -3005,6 +3043,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 }
                 break;
             }
+#if XXEMUL_ENABLE_MSDOS
             if (!emulator->dos_mode) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             if ((emulator->x86.flags & XXEMUL_X86_FLAG_OF) != 0u) {
                 uint64_t offset = 0u, segment = 0u;
@@ -3019,6 +3058,9 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 status = XXEMUL_STATUS_OK;
             }
             break;
+#else
+            return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+#endif
         case CDISASM_X86_NAME_RDTSC:
             if ((instruction.opcode_flags & CDISASM_PREFIX_LOCK) != 0u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             /* RDTSC always writes the full EDX:EAX pair, independently of
@@ -4727,6 +4769,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 status = XXEMUL_STATUS_BREAKPOINT;
                 break;
             }
+#if XXEMUL_ENABLE_MSDOS
             /* In DOS mode, INT 3 goes through the IVT like any other interrupt.
                If the IVT entry is zero (no handler installed), treat as NOP. */
             if (emulator->dos_mode && (emulator->dos_cr0 & 1u) != 0u) {
@@ -4763,22 +4806,33 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     break;
                 }
             }
+#endif
+
+            status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+#if XXEMUL_ENABLE_ELF
             if (emulator->linux_process != NULL && right == 0x80u) {
                 status = xxemul_linux_dispatch(emulator->linux_process);
                 if (status == XXEMUL_STATUS_HALTED) emulator->halted = 1;
-            } else if (emulator->windows != NULL && right == 0x29u) {
+                break;
+            }
+#endif
+#if XXEMUL_ENABLE_WINDOWS
+            if (emulator->windows != NULL && right == 0x29u) {
                 fprintf(stderr, "[xxemul] Windows __fastfail (code 0x%llx)\n", (unsigned long long)emulator->x86.gpr[XXEMUL_X86_RCX]);
                 status = XXEMUL_STATUS_HALTED;
                 emulator->halted = 1;
-            } else if (emulator->dos_mode) {
+                break;
+            }
+#endif
+#if XXEMUL_ENABLE_MSDOS
+            if (emulator->dos_mode)
                 status = (right == 0x20u || right == 0x21u || right == 0x29u) ? xxemul_msdos_interrupt(emulator, (uint8_t)right)
                                                                               : xxemul_bios_interrupt(emulator, (uint8_t)right);
-            } else {
-                status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            }
+#endif
             break;
         case CDISASM_X86_NAME_IRET:
         case CDISASM_X86_NAME_IRETD:
+#if XXEMUL_ENABLE_MSDOS
             if (!emulator->dos_mode) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             if ((emulator->dos_cr0 & 1u) != 0u) {
                 size = instruction.name_id == CDISASM_X86_NAME_IRETD ? 4u : 2u;
@@ -4810,7 +4864,11 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             emulator->x86.flags = (uint16_t)right | UINT64_C(2);
             next_ip = (uint16_t)target;
             break;
+#else
+            return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+#endif
         case CDISASM_X86_NAME_SYSCALL:
+#if XXEMUL_ENABLE_ELF
             if (emulator->linux_process == NULL || emulator->mode != XXEMUL_MODE_X86_64) {
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             }
@@ -4819,6 +4877,9 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             status = xxemul_linux_dispatch(emulator->linux_process);
             if (status == XXEMUL_STATUS_HALTED) emulator->halted = 1;
             break;
+#else
+            return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+#endif
         case CDISASM_X86_NAME_SMSW:
             if (!emulator->dos_mode || instruction.operand_count < 1u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, emulator->dos_cr0 | 0x10u);
@@ -5351,12 +5412,10 @@ instruction_complete:
         emulator->x86.ip = next_ip;
         emulator->x86.flags |= UINT64_C(2);
         if (info != NULL) {
-            info->next_address = emulator->dos_mode ? emulator->dos_segments[XXEMUL_X86_CS].valid
-                                                          ? (uint64_t)emulator->dos_segments[XXEMUL_X86_CS].base + next_ip
-                                                          : xxemul_dos_physical(emulator, emulator->x86.segment[XXEMUL_X86_CS], (uint16_t)next_ip)
-                                                    : next_ip;
+            (void)xxemul_x86_linear_address(emulator, XXEMUL_X86_CS, next_ip, &info->next_address);
         }
     }
+#if XXEMUL_ENABLE_MSDOS
     if (status == XXEMUL_STATUS_OK && emulator->dos_mode && (emulator->x86.flags & XXEMUL_X86_FLAG_TF) != 0u && instruction.name_id != CDISASM_X86_NAME_POPF &&
         instruction.name_id != CDISASM_X86_NAME_POPFD && instruction.name_id != CDISASM_X86_NAME_IRET && instruction.name_id != CDISASM_X86_NAME_IRETD) {
         uint64_t int1_offset = 0u, int1_segment = 0u;
@@ -5392,6 +5451,7 @@ instruction_complete:
             }
         }
     }
+#endif
     return status;
 }
 

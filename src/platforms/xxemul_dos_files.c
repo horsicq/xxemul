@@ -6,6 +6,7 @@
 #endif
 
 #include "xxemul_dos_files.h"
+#include "xxemul_host_path.h"
 #include "xxemul_internal.h"
 
 #include <ctype.h>
@@ -254,152 +255,6 @@ static int dos_guest_name(xxemul *emulator, char *buffer, size_t capacity)
     return dos_guest_name_at(emulator, (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX], buffer, capacity);
 }
 
-#if !defined(_WIN32)
-static int dos_case_equal(const char *left, const char *right)
-{
-    while (*left != '\0' && *right != '\0') {
-        if (tolower((unsigned char)*left) != tolower((unsigned char)*right)) {
-            return 0;
-        }
-        ++left;
-        ++right;
-    }
-    return *left == *right;
-}
-
-static int dos_find_case_name(const char *directory, const char *requested, char *actual, size_t capacity)
-{
-    DIR *dir = opendir(directory);
-    struct dirent *entry;
-    int found = 0;
-
-    if (dir == NULL) {
-        return 0;
-    }
-    while ((entry = readdir(dir)) != NULL) {
-        size_t length = strlen(entry->d_name);
-        if (length < capacity && dos_case_equal(entry->d_name, requested)) {
-            memcpy(actual, entry->d_name, length + 1u);
-            found = 1;
-            if (strcmp(actual, requested) == 0) {
-                break;
-            }
-        }
-    }
-    closedir(dir);
-    return found;
-}
-#endif
-
-static int dos_path_kind(const char *path)
-{
-#if defined(_WIN32)
-    DWORD attributes = GetFileAttributesA(path);
-    if (attributes == INVALID_FILE_ATTRIBUTES) {
-        return 0;
-    }
-    if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
-        return -1;
-    }
-    return (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0u ? 2 : 1;
-#else
-    struct stat info;
-    if (lstat(path, &info) != 0) {
-        return 0;
-    }
-    if (S_ISLNK(info.st_mode)) {
-        return -1;
-    }
-    if (S_ISDIR(info.st_mode)) {
-        return 2;
-    }
-    return S_ISREG(info.st_mode) ? 1 : -1;
-#endif
-}
-
-/* Resolve DOS paths component by component; no symlink or reparse point may
- * redirect an xxfclib open outside the configured workspace. */
-uint16_t xxemul_host_resolve(const char *root, const char *guest, char *host, size_t capacity, int creating)
-{
-    const char *cursor = guest;
-    size_t used = strlen(root);
-    int components = 0;
-
-    /* Mode 2 resolves an existing directory for bounded FindFirst searches. */
-    int directory = creating == 2;
-    if (used == 0u || used + 1u >= capacity) {
-        return 3u;
-    }
-    memcpy(host, root, used + 1u);
-    if (isalpha((unsigned char)cursor[0]) && cursor[1] == ':') {
-        cursor += 2;
-    }
-    while (*cursor == '/' || *cursor == '\\') {
-        ++cursor;
-    }
-    while (*cursor != '\0') {
-        char component[DOS_MAX_GUEST_PATH];
-        size_t length = 0u;
-        size_t parent_length;
-        int kind;
-        int last;
-
-        while (*cursor != '\0' && *cursor != '/' && *cursor != '\\') {
-            unsigned char c = (unsigned char)*cursor++;
-            if (c < 32u || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' || length + 1u >= sizeof(component)) {
-                return 3u;
-            }
-            component[length++] = (char)c;
-        }
-        component[length] = '\0';
-        while (*cursor == '/' || *cursor == '\\') {
-            ++cursor;
-        }
-        if (length == 0u || strcmp(component, ".") == 0) {
-            continue;
-        }
-        if (strcmp(component, "..") == 0) {
-            return 3u;
-        }
-        last = *cursor == '\0';
-        parent_length = used;
-#if !defined(_WIN32)
-        {
-            char actual[DOS_MAX_GUEST_PATH];
-            if (dos_find_case_name(host, component, actual, sizeof(actual))) {
-                memcpy(component, actual, strlen(actual) + 1u);
-                length = strlen(component);
-            }
-        }
-#endif
-        if (used + 1u + length >= capacity) {
-            return 3u;
-        }
-        host[used++] = '/';
-        memcpy(host + used, component, length + 1u);
-        used += length;
-        kind = dos_path_kind(host);
-        if (!last && kind == 0) {
-            return 3u;
-        }
-        if (kind < 0 || (!last && kind != 2) || (last && (directory ? kind != 2 : kind == 2))) {
-            return 5u;
-        }
-        if (last && kind == 0 && !creating) {
-            return 2u;
-        }
-        if (last && kind == 0 && creating) {
-            host[parent_length] = '\0';
-            if (dos_path_kind(host) != 2) {
-                return 3u;
-            }
-            host[parent_length] = '/';
-        }
-        ++components;
-    }
-    return components != 0 || directory ? 0u : 3u;
-}
-
 static uint16_t dos_resolve(const dos_session *session, const char *guest, char *host, size_t capacity, int creating)
 {
     return xxemul_host_resolve(session->root, guest, host, capacity, creating);
@@ -500,7 +355,7 @@ static uint16_t dos_open_extended(xxemul *emulator, dos_session *session)
     if (error != 0u) {
         return error;
     }
-    existing = dos_path_kind(host) == 1;
+    existing = xxemul_host_path_kind(host) == 1;
     if (existing) {
         if ((action & 3u) == 0u) {
             return 80u;
@@ -588,7 +443,7 @@ static uint16_t dos_create_temporary(xxemul *emulator, dos_session *session)
         if (count < 0 || count >= (int)sizeof(guest)) return 3u;
         error = dos_resolve(session, guest, host, sizeof(host), 1);
         if (error) return error;
-        if (dos_path_kind(host) != 0) continue;
+        if (xxemul_host_path_kind(host) != 0) continue;
         if (attributes & 6u) {
             dos_temp_attributes *p;
             size_t entries = 0u;
@@ -646,7 +501,7 @@ static uint16_t dos_create_new(xxemul *emulator, dos_session *session)
     if (attributes & ~0x27u) return 5u;
     error = dos_resolve(session, guest, host, sizeof(host), 1);
     if (error) return error;
-    if (dos_path_kind(host) != 0) return 80u;
+    if (xxemul_host_path_kind(host) != 0) return 80u;
     if (attributes & 6u) {
         dos_temp_attributes *p;
         size_t entries = 0u;
@@ -960,7 +815,7 @@ static uint16_t dos_search_add(const dos_session *session, dos_search *search, c
     for (i = 0; i < 11u; ++i)
         if (pattern[i] != '?' && pattern[i] != fields[i]) return 0u;
     if (snprintf(host, sizeof(host), "%s/%s", directory, name) >= (int)sizeof(host)) return 0u;
-    if (dos_path_kind(host) <= 0 || !dos_metadata(session, host, &metadata)) return 0u;
+    if (xxemul_host_path_kind(host) <= 0 || !dos_metadata(session, host, &metadata)) return 0u;
     /* A broad mask such as 00FFh includes normal files. Only a volume-only
      * search (ignoring readonly/archive/device bits) excludes them. */
     if ((metadata.attributes & (2u | 4u | 0x10u) & ~attributes) != 0u || (((attributes & 0xffu) & ~(1u | 0x20u | 0x40u)) == 8u)) return 0u;
@@ -1080,7 +935,7 @@ static uint16_t dos_rename_file(xxemul *emulator, dos_session *session)
     if (error) return error;
     error = dos_resolve(session, destination, new_path, sizeof(new_path), 1);
     if (error) return error;
-    if (dos_path_kind(new_path) != 0) return 5u;
+    if (xxemul_host_path_kind(new_path) != 0) return 5u;
     tables[0] = session->handles;
     for (level = 0; level < session->depth; ++level) tables[level + 1u] = session->parents[level].handles;
     for (level = 0; level <= session->depth && !error; ++level)
@@ -1198,34 +1053,6 @@ static uint16_t dos_seek(xxemul *emulator, dos_session *session)
     xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, (uint16_t)(position >> 16));
     dos_result(emulator, (uint16_t)position, 0);
     return 0u;
-}
-
-int xxemul_host_root_path(char *root, size_t capacity, const char *workdir)
-{
-#if defined(_WIN32)
-    DWORD attributes;
-    if (_fullpath(root, workdir, capacity) == NULL) {
-        return 0;
-    }
-    attributes = GetFileAttributesA(root);
-    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0u && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0u;
-#else
-    struct stat info;
-    char *resolved = realpath(workdir, NULL);
-    size_t length;
-
-    if (resolved == NULL) {
-        return 0;
-    }
-    length = strlen(resolved);
-    if (length >= capacity) {
-        free(resolved);
-        return 0;
-    }
-    memcpy(root, resolved, length + 1u);
-    free(resolved);
-    return stat(root, &info) == 0 && S_ISDIR(info.st_mode);
-#endif
 }
 
 static int dos_tail(uint8_t tail[128], size_t argc, const char *const *argv)

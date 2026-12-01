@@ -61,6 +61,22 @@ xxemul *xxemul_image_allocate(xxemul_arch arch, xxemul_mode mode, uint64_t base,
     return emulator;
 }
 
+static int image_format_enabled(xxemul_image_format format)
+{
+    switch (format) {
+        case XXEMUL_IMAGE_COM:
+        case XXEMUL_IMAGE_MZ: return XXEMUL_ENABLE_MSDOS;
+        case XXEMUL_IMAGE_PE32:
+        case XXEMUL_IMAGE_PE64: return XXEMUL_ENABLE_WINDOWS;
+        case XXEMUL_IMAGE_ELF32:
+        case XXEMUL_IMAGE_ELF64: return XXEMUL_ENABLE_ELF;
+        case XXEMUL_IMAGE_MACHO32:
+        case XXEMUL_IMAGE_MACHO64: return XXEMUL_ENABLE_DARWIN;
+        case XXEMUL_IMAGE_AMIGA_HUNK: return XXEMUL_ENABLE_AMIGAOS;
+        default: return 0;
+    }
+}
+
 xxemul *xxemul_create_image(xxemul_image_format format, const void *image, size_t image_size, xxemul_status *status)
 {
     return xxemul_create_image_at(format, image, image_size, 0, status);
@@ -80,12 +96,16 @@ xxemul *xxemul_create_image_at(xxemul_image_format format, const void *image, si
         if (format == XXEMUL_IMAGE_AMIGA_HUNK && image != NULL && image_size == 0u) *status = XXEMUL_STATUS_INVALID_IMAGE;
         return NULL;
     }
+    if (!image_format_enabled(format)) {
+        *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+        return NULL;
+    }
     if (image_base != 0 && format != XXEMUL_IMAGE_PE32 && format != XXEMUL_IMAGE_PE64 && format != XXEMUL_IMAGE_COM && format != XXEMUL_IMAGE_MZ &&
         format != XXEMUL_IMAGE_ELF32 && format != XXEMUL_IMAGE_ELF64 && format != XXEMUL_IMAGE_AMIGA_HUNK) {
         *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
         return NULL;
     }
-    if (format == XXEMUL_IMAGE_COM || format == XXEMUL_IMAGE_MZ) {
+    if (XXEMUL_ENABLE_MSDOS && (format == XXEMUL_IMAGE_COM || format == XXEMUL_IMAGE_MZ)) {
         return xxemul_create_dos_at((xxemul_dos_format)format, image, image_size, image_base, status);
     }
     io = xx_io_mem_open_ro(image, image_size);
@@ -94,12 +114,22 @@ xxemul *xxemul_create_image_at(xxemul_image_format format, const void *image, si
         return NULL;
     }
     switch (format) {
+#if XXEMUL_ENABLE_AMIGAOS
         case XXEMUL_IMAGE_AMIGA_HUNK: emulator = xxemul_load_amigahunk(image, image_size, image_base, status); break;
+#endif
+#if XXEMUL_ENABLE_WINDOWS
         case XXEMUL_IMAGE_PE32:
         case XXEMUL_IMAGE_PE64: emulator = xxemul_load_pe(format, (const uint8_t *)image, image_size, io, image_base, status); break;
+#endif
+#if XXEMUL_ENABLE_ELF
         case XXEMUL_IMAGE_ELF32:
         case XXEMUL_IMAGE_ELF64: emulator = xxemul_load_elf(format, (const uint8_t *)image, image_size, io, image_base, status); break;
-        default: emulator = xxemul_load_macho(format, (const uint8_t *)image, image_size, io, status); break;
+#endif
+#if XXEMUL_ENABLE_DARWIN
+        case XXEMUL_IMAGE_MACHO32:
+        case XXEMUL_IMAGE_MACHO64: emulator = xxemul_load_macho(format, (const uint8_t *)image, image_size, io, status); break;
+#endif
+        default: *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE; emulator = NULL; break;
     }
     xx_io_close(io);
     return emulator;
@@ -123,6 +153,10 @@ xxemul *xxemul_create_image_file_at(xxemul_image_format format, const char *path
     }
     *status = XXEMUL_STATUS_INVALID_ARGUMENT;
     if (path == NULL || format < XXEMUL_IMAGE_COM || format > XXEMUL_IMAGE_AMIGA_HUNK) {
+        return NULL;
+    }
+    if (!image_format_enabled(format)) {
+        *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
         return NULL;
     }
     if (image_base != 0 && format != XXEMUL_IMAGE_PE32 && format != XXEMUL_IMAGE_PE64 && format != XXEMUL_IMAGE_COM && format != XXEMUL_IMAGE_MZ &&
@@ -157,4 +191,64 @@ xxemul *xxemul_create_image_file_at(xxemul_image_format format, const char *path
     emulator = xxemul_create_image_at(format, image, (size_t)size, image_base, status);
     xx_mem_free(image);
     return emulator;
+}
+
+uint32_t xxemul_dos_linear(uint16_t segment, uint16_t offset)
+{
+    return (((uint32_t)segment << 4) + offset) & 0xfffffu;
+}
+
+xxemul *xxemul_create_dos(xxemul_dos_format format, const void *image, size_t image_size, xxemul_status *status)
+{
+    if (format != XXEMUL_DOS_COM && format != XXEMUL_DOS_MZ) {
+        if (status) *status = XXEMUL_STATUS_INVALID_ARGUMENT;
+        return NULL;
+    }
+    return xxemul_create_image((xxemul_image_format)format, image, image_size, status);
+}
+
+xxemul_status xxemul_dos_get_exit_code(const xxemul *emulator, uint8_t *exit_code)
+{
+    if (!XXEMUL_ENABLE_MSDOS || emulator == NULL || !emulator->dos_mode || exit_code == NULL) {
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    }
+    *exit_code = emulator->exit_code;
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_dos_push_key(xxemul *emulator, uint8_t ascii, uint8_t scan_code)
+{
+    uint8_t tail;
+
+    if (!XXEMUL_ENABLE_MSDOS || emulator == NULL || !emulator->dos_mode) {
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    }
+    if (emulator->key_count == 32u) {
+        return XXEMUL_STATUS_LIMIT_REACHED;
+    }
+    tail = (uint8_t)((emulator->key_head + emulator->key_count) % 32u);
+    emulator->key_queue[tail] = (uint16_t)(ascii | ((uint16_t)scan_code << 8));
+    ++emulator->key_count;
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_dos_set_output_callback(xxemul *emulator, xxemul_dos_output_callback callback, void *context)
+{
+    if (!XXEMUL_ENABLE_MSDOS || emulator == NULL || !emulator->dos_mode) {
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    }
+    emulator->output_callback = callback;
+    emulator->output_context = context;
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul *xxemul_create_dos_file(xxemul_dos_format format, const char *path, xxemul_status *status)
+{
+    if (status != NULL) {
+        *status = XXEMUL_STATUS_INVALID_ARGUMENT;
+    }
+    if (path == NULL || (format != XXEMUL_DOS_COM && format != XXEMUL_DOS_MZ)) {
+        return NULL;
+    }
+    return xxemul_create_image_file(format == XXEMUL_DOS_COM ? XXEMUL_IMAGE_COM : XXEMUL_IMAGE_MZ, path, status);
 }

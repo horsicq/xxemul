@@ -15,6 +15,37 @@ cmake -S . -B build
 cmake --build build --config Release
 ```
 
+Choose native CPU families with `XXEMUL_ARCHITECTURES` and guest systems with
+`XXEMUL_PLATFORMS`. Both accept `all` or a comma-separated list. CPU choices
+are `x86`, `arm`, `mips`, `m68k`, `ppc`, `spu`, `mos65xx`, `z80` and `m680x`.
+Platform choices are `msdos`, `windows`, `elf` (Linux and FreeBSD), `darwin`
+(Mach-O) and `amigaos`. The default `all` selects the guest systems supported
+by the chosen CPUs. Use `none` for flat-memory execution only.
+
+For x86 with DOS COM and MZ loading, configure a separate build directory.
+Add `-DXXEMUL_BUILD_VIEWER=ON` to include the optional DOS display viewer.
+
+```sh
+cmake -S . -B build-dos -DXXEMUL_ARCHITECTURES=x86 -DXXEMUL_PLATFORMS=msdos
+cmake --build build-dos
+ctest --test-dir build-dos --output-on-failure
+```
+
+CP/M 2.2 support is available through the optional `xxemul_cpm` library.
+Set `XXEMUL_ENABLE_CPM=ON` with the Z80 architecture enabled and link
+`xxemul::cpm`. The library uses C++17 internally and exposes a C API in
+`<xxemul/xxemul_cpm.h>`. It loads CP/M COM programs for the Z80 or 8080,
+handles console I/O, and maps drive A to a host working directory. Embedded
+CMake builds should enable C and C++ in the parent project before adding
+the component.
+
+`XXEMUL_ENABLE_DEX=AUTO` includes Dalvik in full builds and omits it in
+reduced builds. Set `XXEMUL_ENABLE_DEX=ON` or `OFF` to keep that choice
+when switching profiles. CIL is available with `XXEMUL_ENABLE_DOTNET=ON`. The generated and
+installed `<xxemul/xxemul_config.h>` publishes each selected architecture,
+platform and interpreter as a numeric `XXEMUL_ENABLE_*` macro. For example,
+`#if XXEMUL_ENABLE_X86 && XXEMUL_ENABLE_MSDOS` tests for DOS on x86.
+
 Pass a public `CDISASM_*_CPU_*` ID (or an x86 `CDISASM_CPU_*` ID) to
 `xxemul_create_cpu(&config, cpu_id, &status)`. Zero-initializing `config.arch`
 and `config.mode` selects the family and default mode for that profile.

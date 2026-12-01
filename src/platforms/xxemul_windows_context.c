@@ -31,6 +31,7 @@ static void put(uint8_t *p, unsigned n, uint64_t value)
     for (i = 0; i < n; ++i) p[i] = (uint8_t)(value >> (i * 8u));
 }
 
+#if XXEMUL_ENABLE_WINDOWS
 size_t xxemul_windows_context_size(const xxemul *e)
 {
     if (!e) return 0;
@@ -58,6 +59,7 @@ static xxemul_status flags_valid(const xxemul *e, uint32_t flags)
     if (flags & ~(all | UINT32_C(0xd8000000))) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     return XXEMUL_STATUS_OK;
 }
+#endif
 
 static void fp_load(const xxemul *e, win_fp_context *fp)
 {
@@ -297,7 +299,7 @@ static xxemul_status decode_fx(win_fp_context *fp, const uint8_t *in, unsigned x
 xxemul_status xxemul_windows_fxsave(const xxemul *e, uint8_t bytes[512])
 {
     win_fp_context fp;
-    if (!e || !bytes || e->arch != XXEMUL_ARCH_X86 || !xxemul_windows_context_size(e)) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!e || !bytes || e->arch != XXEMUL_ARCH_X86 || (e->mode != XXEMUL_MODE_X86_32 && e->mode != XXEMUL_MODE_X86_64)) return XXEMUL_STATUS_INVALID_ARGUMENT;
     fp_load(e, &fp);
     encode_fx(&fp, bytes, e->mode == XXEMUL_MODE_X86_64 ? 16u : 8u);
     return XXEMUL_STATUS_OK;
@@ -307,7 +309,7 @@ xxemul_status xxemul_windows_fxrstor(xxemul *e, const uint8_t bytes[512])
 {
     win_fp_context fp;
     xxemul_status status;
-    if (!e || !bytes || e->arch != XXEMUL_ARCH_X86 || !xxemul_windows_context_size(e)) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!e || !bytes || e->arch != XXEMUL_ARCH_X86 || (e->mode != XXEMUL_MODE_X86_32 && e->mode != XXEMUL_MODE_X86_64)) return XXEMUL_STATUS_INVALID_ARGUMENT;
     fp_load(e, &fp);
     status = decode_fx(&fp, bytes, e->mode == XXEMUL_MODE_X86_64 ? 16u : 8u);
     if (status == XXEMUL_STATUS_OK) fp_store(e, &fp);
@@ -354,6 +356,7 @@ xxemul_status xxemul_x87_legacy_restore(xxemul *e, const uint8_t *bytes, size_t 
     return XXEMUL_STATUS_OK;
 }
 
+#if XXEMUL_ENABLE_WINDOWS
 xxemul_status xxemul_windows_context_capture(const xxemul *e, const xxemul_x86_state *override_cpu, uint8_t *bytes, size_t size, uint32_t flags)
 {
     static const uint8_t integer32[6] = {7, 6, 3, 2, 1, 0};
@@ -663,3 +666,4 @@ xxemul_status xxemul_windows_context_restore(xxemul *e, const uint8_t *bytes, si
     }
     return status;
 }
+#endif
