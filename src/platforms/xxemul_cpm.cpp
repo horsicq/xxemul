@@ -17,9 +17,10 @@ namespace fs = std::filesystem;
 
 constexpr uint16_t programEntry = 0x0100;
 constexpr uint16_t dmaDefault = 0x0080;
-constexpr uint16_t bdosEntry = 0xf000;
-constexpr uint16_t allocationVector = 0xf100;
-constexpr uint16_t diskParameterBlock = 0xf300;
+constexpr uint16_t bdosEntry = 0xf100;
+constexpr uint16_t allocationVector = 0xf200;
+constexpr uint16_t diskParameterBlock = 0xf400;
+constexpr uint16_t directoryBuffer = 0xf500;
 constexpr uint16_t biosTable = 0xfe00;
 constexpr uint16_t biosHandlers = 0xfe40;
 constexpr unsigned biosCallCount = 17;
@@ -144,7 +145,11 @@ bool CpmMachine::load(const fs::path &program, const fs::path &drive, const std:
     // 26 sectors per track, 2 KiB blocks, 8 MiB disk, 128 directory entries.
     constexpr std::array<uint8_t, 15> dpb{26, 0, 4, 15, 0, 0xff, 0x0f, 127, 0, 0xc0, 0, 0, 0, 0, 0};
     write(diskParameterBlock, dpb.data(), dpb.size());
-    constexpr std::array<uint8_t, 16> dph{0, 0, 0, 0, 0, 0, 0, 0, 0, 0xf4, 0, 0xf3, 0, 0, 0, 0xf1};
+    constexpr std::array<uint8_t, 16> dph{
+        0, 0, 0, 0, 0, 0, 0, 0,
+        directoryBuffer & 0xff, directoryBuffer >> 8,
+        diskParameterBlock & 0xff, diskParameterBlock >> 8,
+        0, 0, allocationVector & 0xff, allocationVector >> 8};
     write(diskParameterBlock + 16, dph.data(), dph.size());
 
     std::string tail;
@@ -234,9 +239,8 @@ CpmMachine::Result CpmMachine::fail(std::string message)
     return Result::Error;
 }
 
-CpmMachine::Result CpmMachine::exit(int code)
+CpmMachine::Result CpmMachine::exit()
 {
-    exitCode_ = code;
     exited_ = true;
     return Result::Exited;
 }
@@ -380,6 +384,15 @@ CpmMachine::Result CpmMachine::bdos(xxemul_z80_state &registers)
         break;
     case 37:
         if (parameter & 1) readOnly_ = false;
+        break;
+    case 45: // Error mode affects physical disk errors; a directory mount returns logical file statuses only.
+        break;
+    case 102: // The CP/M 2.2 directory has no CP/M Plus timestamp or password record.
+        result = fileError;
+        break;
+    case 108: // CP/M Plus program return code, used by some CP/M 2.2-compatible compilers.
+        if (parameter == 0xffff) result = static_cast<uint16_t>(exitCode_);
+        else exitCode_ = parameter;
         break;
     default:
         return fail("Unsupported CP/M BDOS function " + std::to_string(function));

@@ -45,6 +45,12 @@ typedef struct xxemul_dpmi_memory_block {
 #define XXEMUL_DPMI_CALLBACK_SLOTS 16u
 #define XXEMUL_DPMI_TRANSITIONS 8u
 
+#define XXEMUL_DOS_ROM_SEGMENT 0xf000u
+#define XXEMUL_DOS_INT21_THUNK_OFFSET 0x0100u
+#define XXEMUL_DOS_INT10_THUNK_OFFSET 0x0110u
+#define XXEMUL_DOS_INT16_THUNK_OFFSET 0x0120u
+#define XXEMUL_DOS_INT2F_THUNK_OFFSET 0x0130u
+
 typedef struct xxemul_dpmi_callback {
     uint32_t procedure_offset, packet_offset;
     uint16_t procedure_selector, packet_selector, stack_alias;
@@ -75,6 +81,7 @@ struct xxemul {
     };
     uint32_t z80_bc_alt, z80_de_alt, z80_hl_alt;
     uint16_t z80_af_alt;
+    uint8_t z80_i, z80_r, z80_iff1, z80_iff2;
     xxemul_x86_decode_cache_entry *x86_decode_cache;
     uint64_t region_address;
     size_t region_size;
@@ -265,6 +272,7 @@ xxemul_status xxemul_msdos_interrupt(xxemul *emulator, uint8_t vector);
 xxemul_status xxemul_bios_interrupt(xxemul *emulator, uint8_t vector);
 void xxemul_bios_advance_clock(xxemul *emulator);
 void xxemul_bios_initialize_timer(xxemul *emulator);
+void xxemul_bios_initialize_vectors(xxemul *emulator);
 int xxemul_bios_timer_is_default(const xxemul *emulator);
 void xxemul_bios_service_timer(xxemul *emulator);
 xxemul_status xxemul_dpmi_enter(xxemul *emulator);
@@ -275,6 +283,7 @@ int xxemul_dpmi_prepare(xxemul *emulator);
 uint32_t xxemul_dos_physical(const xxemul *emulator, uint16_t segment, uint16_t offset);
 void xxemul_video_clear(xxemul *emulator);
 void xxemul_video_putc(xxemul *emulator, uint8_t character);
+void xxemul_video_putc_stream(xxemul *emulator, int stream, uint8_t character);
 xxemul_status xxemul_video_set_mode(xxemul *emulator, uint8_t mode);
 xxemul_status xxemul_video_pixel(xxemul *emulator, unsigned x, unsigned y, uint8_t *color, int writing);
 int xxemul_vga_planar_transfer(xxemul *emulator, uint32_t physical, void *buffer, size_t size, int writing);

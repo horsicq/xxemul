@@ -20,6 +20,30 @@ static const uint8_t bios_timer_code[] = {
     0x00u, 0x18u, 0x72u, 0x1bu, 0x77u, 0x08u, 0x81u, 0x3eu, 0x6cu, 0x00u, 0xb0u, 0x00u, 0x72u, 0x11u, 0xc7u, 0x06u, 0x6cu, 0x00u, 0x00u, 0x00u, 0xc7u,
     0x06u, 0x6eu, 0x00u, 0x00u, 0x00u, 0xc6u, 0x06u, 0x70u, 0x00u, 0x01u, 0xcdu, 0x1cu, 0xb0u, 0x20u, 0xe6u, 0x20u, 0x1fu, 0x58u, 0xcfu};
 
+static void bios_iret_vector(uint8_t *memory, unsigned vector, uint16_t offset)
+{
+    uint8_t *entry = memory + vector * 4u;
+    entry[0] = (uint8_t)offset;
+    entry[1] = (uint8_t)(offset >> 8u);
+    entry[2] = (uint8_t)XXEMUL_DOS_ROM_SEGMENT;
+    entry[3] = (uint8_t)(XXEMUL_DOS_ROM_SEGMENT >> 8u);
+    memory[(XXEMUL_DOS_ROM_SEGMENT << 4u) + offset] = 0xcfu;
+}
+
+void xxemul_bios_initialize_vectors(xxemul *emulator)
+{
+    uint8_t *memory = emulator->region_data;
+    /* A guest can save these entries through the IVT and chain to them. */
+    bios_iret_vector(memory, 0x21u, XXEMUL_DOS_INT21_THUNK_OFFSET);
+    bios_iret_vector(memory, 0x10u, XXEMUL_DOS_INT10_THUNK_OFFSET);
+    bios_iret_vector(memory, 0x16u, XXEMUL_DOS_INT16_THUNK_OFFSET);
+    bios_iret_vector(memory, 0x2fu, XXEMUL_DOS_INT2F_THUNK_OFFSET);
+    /* Host input is queued directly, so the inactive IRQ1 and Ctrl-Break
+     * vectors share a plain IRET entry for callers that save or chain them. */
+    bios_iret_vector(memory, 0x09u, 0x0140u);
+    bios_iret_vector(memory, 0x1bu, 0x0140u);
+}
+
 void xxemul_bios_initialize_timer(xxemul *emulator)
 {
     uint8_t *memory = emulator->region_data;
@@ -168,6 +192,7 @@ static xxemul_status xxemul_bios_keyboard(xxemul *emulator)
 
     switch (function) {
         case 0x00u:
+        case 0x10u:
             if (emulator->key_count == 0u) {
                 return XXEMUL_STATUS_INPUT_REQUIRED;
             }
@@ -177,6 +202,7 @@ static xxemul_status xxemul_bios_keyboard(xxemul *emulator)
             xxemul_bios_set_ax(emulator, key);
             return XXEMUL_STATUS_OK;
         case 0x01u:
+        case 0x11u:
             if (emulator->key_count == 0u) {
                 emulator->x86.flags |= UINT64_C(0x40);
             } else {
@@ -184,7 +210,8 @@ static xxemul_status xxemul_bios_keyboard(xxemul *emulator)
                 xxemul_bios_set_ax(emulator, emulator->key_queue[emulator->key_head]);
             }
             return XXEMUL_STATUS_OK;
-        case 0x02u: xxemul_bios_set_ax(emulator, 0u); return XXEMUL_STATUS_OK;
+        case 0x02u:
+        case 0x12u: xxemul_bios_set_ax(emulator, 0u); return XXEMUL_STATUS_OK;
         default:
             /* Unknown keyboard sub-function: ignore. */
             return XXEMUL_STATUS_OK;

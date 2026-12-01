@@ -396,7 +396,8 @@ static xxemul_status xxemul_dos_write_handle(xxemul *emulator)
         return XXEMUL_STATUS_OK;
     }
     for (index = 0u; index < count; ++index) {
-        xxemul_video_putc(emulator, emulator->region_data[xxemul_dos_linear(segment, (uint16_t)(offset + index))]);
+        uint8_t character = emulator->region_data[xxemul_dos_linear(segment, (uint16_t)(offset + index))];
+        xxemul_video_putc_stream(emulator, handle, character);
     }
     xxemul_dos_set_ax(emulator, count);
     emulator->x86.flags &= ~XXEMUL_DOS_CF;
@@ -650,6 +651,9 @@ xxemul_status xxemul_msdos_interrupt(xxemul *emulator, uint8_t vector)
             xxemul_dos_write_word(entry + 2u, emulator->x86.segment[XXEMUL_X86_DS]);
             break;
         }
+        case 0x0fu:
+        case 0x10u:
+        case 0x27u: return xxemul_dos_files_interrupt(emulator, function);
         case 0x29u: return xxemul_dos_parse_fcb(emulator);
         case 0x2fu:
             emulator->x86.segment[XXEMUL_X86_ES] = emulator->dos_dta_segment;
@@ -725,6 +729,7 @@ xxemul_status xxemul_msdos_interrupt(xxemul *emulator, uint8_t vector)
         case 0x57u:
         case 0x5au:
         case 0x5bu:
+        case 0x67u:
         case 0x6cu: return xxemul_dos_files_interrupt(emulator, function);
         case 0x40u: return (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX] <= 2u ? xxemul_dos_write_handle(emulator) : xxemul_dos_files_interrupt(emulator, function);
         case 0x50u: emulator->psp_segment = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX]; break;

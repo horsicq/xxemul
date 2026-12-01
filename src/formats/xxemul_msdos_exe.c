@@ -18,10 +18,12 @@ int xxemul_load_msdos_exe(xxemul *emulator, const uint8_t *image, size_t image_s
     size_t header_size;
     size_t declared_size;
     size_t body_size;
+    size_t present_body_size;
     size_t relocation_count;
     size_t relocation_offset;
     size_t index;
     size_t file_declared_size;
+    size_t final_page_start;
     size_t body_paragraphs;
     uint32_t block_end;
     uint32_t available_extra;
@@ -49,18 +51,28 @@ int xxemul_load_msdos_exe(xxemul *emulator, const uint8_t *image, size_t image_s
     if (xx_msdos_get_pages_in_file(&msdos) == 0u || xx_msdos_get_bytes_on_last_page(&msdos) > 512u) {
         goto done;
     }
-    file_declared_size =
-        ((size_t)xx_msdos_get_pages_in_file(&msdos) - 1u) * 512u + (xx_msdos_get_bytes_on_last_page(&msdos) == 0u ? 512u : xx_msdos_get_bytes_on_last_page(&msdos));
+    final_page_start = ((size_t)xx_msdos_get_pages_in_file(&msdos) - 1u) * 512u;
+    file_declared_size = final_page_start + (xx_msdos_get_bytes_on_last_page(&msdos) == 0u ? 512u : xx_msdos_get_bytes_on_last_page(&msdos));
     /* Some DOS producers spell a complete final page as 512 instead of 0.
      * Honor that measured DOS extent rather than mapping an overlay as code. */
     if (xx_msdos_get_bytes_on_last_page(&msdos) == 512u) declared_size = file_declared_size;
+    if (file_declared_size > image_size) {
+        /* Certain DOS linkers omit trailing zero padding from a partial final
+         * page. Keep the declared memory extent and load the bytes present. */
+        if (final_page_start == 0u || image_size <= final_page_start) goto done;
+        declared_size = file_declared_size;
+    } else if (declared_size > image_size) {
+        goto done;
+    }
     relocation_count = xx_msdos_get_relocations(&msdos);
     relocation_offset = xx_msdos_get_reloc_offset(&msdos);
-    if (file_declared_size > image_size || header_size < 28u || header_size > declared_size || declared_size > image_size ||
+    if (header_size < 28u || header_size > declared_size || header_size > image_size ||
         (relocation_count && (relocation_offset > header_size || relocation_count > (header_size - relocation_offset) / 4u))) {
         goto done;
     }
     body_size = declared_size - header_size;
+    present_body_size = (declared_size < image_size ? declared_size : image_size) - header_size;
+    if (present_body_size < body_size && (size_t)xx_msdos_get_cs(&msdos) * 16u + xx_msdos_get_ip(&msdos) >= present_body_size) goto done;
     if (body_size == 0u || load_address + body_size > XXEMUL_DOS_CONVENTIONAL_END ||
         ((uint32_t)xx_msdos_get_minalloc(&msdos) << 4) > XXEMUL_DOS_CONVENTIONAL_END - load_address - body_size) {
         goto done;
@@ -85,11 +97,12 @@ int xxemul_load_msdos_exe(xxemul *emulator, const uint8_t *image, size_t image_s
     for (index = 0u; index < relocation_count; ++index) {
         const uint8_t *entry = image + relocation_offset + index * 4u;
         size_t position = (size_t)xxemul_dos_word(entry + 2u) * 16u + xxemul_dos_word(entry);
-        if (position > body_size || body_size - position < 2u) {
+        if (position > present_body_size || present_body_size - position < 2u) {
             goto done;
         }
     }
-    xx_mem_copy(emulator->region_data + load_address, image + header_size, body_size);
+    xx_mem_copy(emulator->region_data + load_address, image + header_size, present_body_size);
+    if (present_body_size < body_size) xx_mem_zero(emulator->region_data + load_address + present_body_size, body_size - present_body_size);
     for (index = 0u; index < relocation_count; ++index) {
         const uint8_t *entry = image + relocation_offset + index * 4u;
         uint8_t *target = emulator->region_data + load_address + (size_t)xxemul_dos_word(entry + 2u) * 16u + xxemul_dos_word(entry);

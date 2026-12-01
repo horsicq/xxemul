@@ -43,6 +43,9 @@
 #define DOS_LOL_OFFSET 0x0002u
 #define DOS_JFT_SEGMENT 0x0730u
 #define DOS_MAX_PROCESS_DEPTH 8u
+#define DOS_MAX_FCB_FILES 16u
+#define DOS_FCB_SIZE 37u
+#define DOS_FCB_TOKEN_OFFSET 24u
 
 typedef struct dos_handle {
     xx_io_device *device;
@@ -60,6 +63,12 @@ typedef struct dos_search {
     size_t next_record;
     struct dos_search *next;
 } dos_search;
+
+typedef struct dos_fcb_file {
+    xx_io_device *device;
+    uint32_t token;
+    unsigned process_depth;
+} dos_fcb_file;
 
 typedef struct dos_temp_attributes {
     char path[DOS_MAX_PATH];
@@ -84,6 +93,8 @@ typedef struct dos_session {
     xxemul *emulator;
     char root[DOS_MAX_PATH];
     dos_handle handles[DOS_MAX_HANDLES];
+    dos_fcb_file fcb_files[DOS_MAX_FCB_FILES];
+    uint32_t next_fcb_token;
     uint16_t allocation_strategy;
     dos_search *searches;
     dos_temp_attributes *temp_attributes;
@@ -179,6 +190,18 @@ static int dos_drop_handle(dos_session *session, unsigned handle)
     return xx_io_close(device);
 }
 
+static void dos_close_fcb_files(dos_session *session, unsigned depth)
+{
+    size_t index;
+    for (index = 0; index < DOS_MAX_FCB_FILES; ++index) {
+        dos_fcb_file *file = &session->fcb_files[index];
+        if (file->device && file->process_depth >= depth) {
+            xx_io_close(file->device);
+            file->device = NULL;
+        }
+    }
+}
+
 static uint16_t dos_free_sft(const dos_session *session)
 {
     unsigned index, i, level;
@@ -230,6 +253,13 @@ static uint32_t dos_jft_address(const xxemul *emulator, uint16_t handle)
     return xxemul_dos_linear(segment, (uint16_t)(offset + handle));
 }
 
+static uint16_t dos_jft_count(const xxemul *emulator)
+{
+    const uint8_t *psp = emulator->region_data + ((uint32_t)emulator->psp_segment << 4u);
+    uint16_t count = (uint16_t)(psp[0x32] | ((uint16_t)psp[0x33] << 8u));
+    return count < DOS_MAX_HANDLES ? count : DOS_MAX_HANDLES;
+}
+
 static int dos_guest_name_segment(xxemul *emulator, uint16_t segment, uint16_t offset, char *buffer, size_t capacity)
 {
     size_t index;
@@ -269,6 +299,7 @@ static uint16_t dos_open_file_path(xxemul *emulator, dos_session *session, const
     char *saved_path;
     uint16_t error;
     uint16_t handle;
+    uint16_t handle_count;
     uint16_t sft;
     const char *mode;
 
@@ -282,12 +313,13 @@ static uint16_t dos_open_file_path(xxemul *emulator, dos_session *session, const
     if (error != 0u) {
         return error;
     }
-    for (handle = 5u; handle < DOS_MAX_HANDLES; ++handle) {
+    handle_count = dos_jft_count(emulator);
+    for (handle = 5u; handle < handle_count; ++handle) {
         if (session->handles[handle].device == NULL) {
             break;
         }
     }
-    if (handle == DOS_MAX_HANDLES) {
+    if (handle >= handle_count) {
         return 4u;
     }
     sft = dos_free_sft(session);
@@ -1178,6 +1210,7 @@ void xxemul_dos_files_stop(xxemul *emulator)
     if (session == NULL) {
         return;
     }
+    dos_close_fcb_files(session, 0u);
     for (;;) {
         for (index = 5u; index < DOS_MAX_HANDLES; ++index) dos_drop_handle(session, (unsigned)index);
         if (!session->depth) break;
@@ -1410,6 +1443,136 @@ static void dos_real_read(xxemul *emulator, uint16_t segment, uint16_t offset, v
     for (i = 0; i < size; ++i) p[i] = emulator->region_data[xxemul_dos_physical(emulator, segment, (uint16_t)(offset + i))];
 }
 
+static void dos_real_write(xxemul *emulator, uint16_t segment, uint16_t offset, const uint8_t *input, size_t size)
+{
+    for (size_t i = 0; i < size; ++i)
+        emulator->region_data[xxemul_dos_physical(emulator, segment, (uint16_t)(offset + i))] = input[i];
+}
+
+static dos_fcb_file *dos_fcb_find(dos_session *session, const uint8_t *fcb)
+{
+    uint32_t token = (uint32_t)dos_word(fcb + DOS_FCB_TOKEN_OFFSET) | ((uint32_t)dos_word(fcb + DOS_FCB_TOKEN_OFFSET + 2u) << 16u);
+    if (!token) return NULL;
+    for (size_t index = 0; index < DOS_MAX_FCB_FILES; ++index) {
+        dos_fcb_file *file = &session->fcb_files[index];
+        if (file->device && file->token == token && file->process_depth == session->depth) return file;
+    }
+    return NULL;
+}
+
+static int dos_fcb_filename(const uint8_t *fcb, char *guest)
+{
+    size_t length = 0;
+    if (fcb[0] != 0u && fcb[0] != 3u) return 0;
+    for (size_t index = 1u; index < 12u; ++index) {
+        uint8_t c = fcb[index];
+        if (index == 9u) {
+            if (!length) return 0;
+            if (c != ' ') guest[length++] = '.';
+        }
+        if (c == ' ') continue;
+        if (c < ' ' || strchr("/\\:.*?<>|\"", c)) return 0;
+        guest[length++] = (char)c;
+    }
+    guest[length] = '\0';
+    return 1;
+}
+
+static uint8_t dos_fcb_open(dos_session *session, uint8_t *fcb)
+{
+    char guest[13], host[DOS_MAX_PATH];
+    dos_file_metadata metadata;
+    dos_fcb_file *file = dos_fcb_find(session, fcb);
+    xx_io_device *device;
+    if (!dos_fcb_filename(fcb, guest) || dos_resolve(session, guest, host, sizeof(host), 0) ||
+        !dos_metadata(session, host, &metadata) || (metadata.attributes & 0x10u)) return 0xffu;
+    if (!file) {
+        size_t index;
+        for (index = 0; index < DOS_MAX_FCB_FILES && session->fcb_files[index].device; ++index) {}
+        if (index == DOS_MAX_FCB_FILES) return 0xffu;
+        file = &session->fcb_files[index];
+    }
+    device = xx_io_file_open(host, "rb");
+    if (!device) return 0xffu;
+    if (file->device) xx_io_close(file->device);
+    file->device = device;
+    if (++session->next_fcb_token == 0u) ++session->next_fcb_token;
+    file->token = session->next_fcb_token;
+    file->process_depth = session->depth;
+    fcb[0] = 3u; /* C:, the workdir-backed DOS drive */
+    xxemul_dos_write_word(fcb + 12u, 0u);
+    xxemul_dos_write_word(fcb + 14u, 128u);
+    xxemul_dos_write_word(fcb + 16u, (uint16_t)metadata.size);
+    xxemul_dos_write_word(fcb + 18u, (uint16_t)(metadata.size >> 16u));
+    xxemul_dos_write_word(fcb + 20u, metadata.date);
+    xxemul_dos_write_word(fcb + 22u, metadata.time);
+    memset(fcb + DOS_FCB_TOKEN_OFFSET, 0, 8u);
+    xxemul_dos_write_word(fcb + DOS_FCB_TOKEN_OFFSET, (uint16_t)file->token);
+    xxemul_dos_write_word(fcb + DOS_FCB_TOKEN_OFFSET + 2u, (uint16_t)(file->token >> 16u));
+    return 0u;
+}
+
+static uint8_t dos_fcb_read_block(xxemul *emulator, xx_io_device *file, uint8_t *fcb)
+{
+    uint16_t offset = emulator->dos_dta_offset;
+    uint16_t count = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX];
+    uint16_t record_size = dos_word(fcb + 14u);
+    uint32_t wanted = (uint32_t)count * record_size;
+    uint32_t record = (uint32_t)dos_word(fcb + 33u) | ((uint32_t)fcb[35] << 16u);
+    uint8_t *buffer;
+    ssize_t transferred;
+    if (!count) return 0u;
+    if (!record_size || wanted > 0x10000u - (unsigned)offset) return 2u;
+    if (record_size < 64u) record |= (uint32_t)fcb[36] << 24u;
+    if (xx_io_seek64(file, (int64_t)record * record_size, SEEK_SET) != 0) {
+        xxemul_x86_set_reg16(emulator, XXEMUL_X86_RCX, 0u);
+        return 1u;
+    }
+    buffer = (uint8_t *)calloc(wanted, 1u);
+    if (!buffer) return 1u;
+    transferred = xx_io_read(file, buffer, wanted);
+    count = transferred > 0 ? (uint16_t)(((uint32_t)transferred + record_size - 1u) / record_size) : 0u;
+    dos_real_write(emulator, emulator->dos_dta_segment, offset, buffer, (uint32_t)count * record_size);
+    free(buffer);
+    record += count;
+    xxemul_dos_write_word(fcb + 12u, (uint16_t)(record / 128u));
+    fcb[32] = (uint8_t)(record % 128u);
+    xxemul_dos_write_word(fcb + 33u, (uint16_t)record);
+    fcb[35] = (uint8_t)(record >> 16u);
+    if (record_size < 64u) fcb[36] = (uint8_t)(record >> 24u);
+    xxemul_x86_set_reg16(emulator, XXEMUL_X86_RCX, count);
+    if (transferred == (ssize_t)wanted) return 0u;
+    return transferred > 0 && (uint32_t)transferred % record_size ? 3u : 1u;
+}
+
+/* FCB services use their own byte result in AL and leave CF alone. The
+ * retained file is opened read-only through the ordinary DOS workdir path. */
+static uint8_t dos_fcb_interrupt(xxemul *emulator, dos_session *session, uint8_t function)
+{
+    uint8_t fcb[DOS_FCB_SIZE];
+    uint8_t result;
+    uint16_t segment = emulator->x86.segment[XXEMUL_X86_DS];
+    uint16_t offset = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
+    if (!session) return function == 0x27u ? 1u : 0xffu;
+    dos_real_read(emulator, segment, offset, fcb, 1u);
+    if (fcb[0] == 0xffu) offset = (uint16_t)(offset + 7u); /* Extended FCB header. */
+    dos_real_read(emulator, segment, offset, fcb, sizeof(fcb));
+    if (function == 0x0fu) {
+        result = dos_fcb_open(session, fcb);
+        if (result != 0u) return result;
+    } else {
+        dos_fcb_file *file = dos_fcb_find(session, fcb);
+        if (!file) return function == 0x27u ? 1u : 0xffu;
+        if (function == 0x10u) {
+            result = xx_io_close(file->device) == 0 ? 0u : 0xffu;
+            file->device = NULL;
+            memset(fcb + DOS_FCB_TOKEN_OFFSET, 0, 4u);
+        } else result = dos_fcb_read_block(emulator, file->device, fcb);
+    }
+    dos_real_write(emulator, segment, offset, fcb, sizeof(fcb));
+    return result;
+}
+
 static uint16_t dos_child_read(dos_session *session, const char *name, char *host, dos_child_image *image)
 {
     xx_io_device *file;
@@ -1506,7 +1669,6 @@ static void dos_process_handles(xxemul *emulator, dos_session *session)
         if (i < 20u) psp[0x18u + i] = value;
         dos_sft_fill(emulator, session, (uint16_t)i);
     }
-    xxemul_dos_write_word(psp + 0x32u, DOS_MAX_HANDLES);
 }
 
 static void dos_process_segments(xxemul *emulator)
@@ -1698,6 +1860,7 @@ xxemul_status xxemul_dos_files_exec(xxemul *emulator)
         xxemul_dos_write_word(psp + 2u, (uint16_t)(child + allocation));
         xxemul_dos_write_word(psp + 0x16u, parent.psp);
         xxemul_dos_write_word(psp + 0x2cu, env_block);
+        xxemul_dos_write_word(psp + 0x32u, DOS_MAX_HANDLES);
         xxemul_dos_write_word(psp + 0x34u, 0u);
         xxemul_dos_write_word(psp + 0x36u, (uint16_t)(env_block + (env_size + 15u) / 16u));
         memcpy(psp + 0x0au, parent.vectors, 12u);
@@ -1803,6 +1966,7 @@ int xxemul_dos_files_return_to_parent(xxemul *emulator, uint8_t code, xxemul_sta
         segment = next;
     }
     for (i = 5u; i < DOS_MAX_HANDLES; ++i) dos_drop_handle(session, i);
+    dos_close_fcb_files(session, session->depth);
     while (session->searches) {
         dos_search *search = session->searches;
         session->searches = search->next;
@@ -1872,6 +2036,14 @@ xxemul_status xxemul_dos_files_interrupt(xxemul *emulator, uint8_t function)
     dos_lock();
     session = dos_find(emulator);
     switch (function) {
+        case 0x0fu:
+        case 0x10u:
+        case 0x27u: {
+            uint8_t result = dos_fcb_interrupt(emulator, session, function);
+            emulator->x86.gpr[XXEMUL_X86_RAX] = (emulator->x86.gpr[XXEMUL_X86_RAX] & ~UINT64_C(0xff)) | result;
+            error = 0u;
+            break;
+        }
         case 0x44u: {
             uint8_t subfunction = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
             uint16_t handle = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX];
@@ -1946,6 +2118,29 @@ xxemul_status xxemul_dos_files_interrupt(xxemul *emulator, uint8_t function)
         case 0x4eu: error = dos_find_first(emulator, session); break;
         case 0x4fu: error = dos_find_next(emulator, session); break;
         case 0x56u: error = dos_rename_file(emulator, session); break;
+        case 0x67u: {
+            uint16_t count = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX];
+            uint16_t handle;
+            uint8_t *psp = emulator->region_data + ((uint32_t)emulator->psp_segment << 4u);
+            if (count > DOS_MAX_HANDLES) {
+                error = 8u;
+                break;
+            }
+            if (count < 20u) count = 20u;
+            /* The backing JFT already has DOS_MAX_HANDLES entries. Shrinking it
+             * cannot discard a live handle. */
+            for (handle = count; session && handle < DOS_MAX_HANDLES; ++handle) {
+                if (session->handles[handle].device) break;
+            }
+            if (session && handle < DOS_MAX_HANDLES) {
+                error = 4u;
+                break;
+            }
+            xxemul_dos_write_word(psp + 0x32u, count);
+            dos_result(emulator, 0u, 0);
+            error = 0u;
+            break;
+        }
         default: dos_unlock(); return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     }
     if (error != 0u) {

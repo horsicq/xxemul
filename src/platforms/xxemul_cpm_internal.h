@@ -36,7 +36,7 @@ private:
     Result returnToGuest(xxemul_z80_state &registers);
     Result readLine(uint16_t address);
     Result fail(std::string message);
-    Result exit(int code = 0);
+    Result exit();
     bool read(uint16_t address, void *bytes, size_t size) const;
     bool write(uint16_t address, const void *bytes, size_t size) const;
     uint8_t takeKey();

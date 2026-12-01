@@ -121,6 +121,8 @@ static xxemul_status reg_access(xxemul *e, unsigned reg, uint32_t *value, int wr
     unsigned shift;
     if (reg == CDISASM_Z80_REG_A) byte = &e->z80.a;
     if (reg == CDISASM_Z80_REG_F) byte = &e->z80.f;
+    if (reg == CDISASM_Z80_REG_I) byte = &e->z80_i;
+    if (reg == CDISASM_Z80_REG_R) byte = &e->z80_r;
     if (reg == CDISASM_Z80_REG_MB && e->decode_mode == 24) byte = &e->z80.mbase;
     if (byte) {
         if (write) *byte = (uint8_t)*value;
@@ -369,6 +371,17 @@ static xxemul_status execute(xxemul *e, const cdisasm_z80_instruction *ins, uint
         return bit_operation(e, ins, form);
     if (IS("nop")) return XXEMUL_STATUS_OK;
     if (IS("halt") || IS("stop") || IS("slp")) return XXEMUL_STATUS_HALTED;
+    if (IS("di") || IS("ei")) {
+        e->z80_iff1 = e->z80_iff2 = (uint8_t)IS("ei");
+        return XXEMUL_STATUS_OK;
+    }
+    if (IS("neg")) {
+        v = e->z80.a;
+        result = 0u - v;
+        set_flags(e, arithmetic_flags(e, 0, v, result, 1));
+        e->z80.a = (uint8_t)result;
+        return XXEMUL_STATUS_OK;
+    }
     if (IS("daa")) {
         decimal_adjust(e);
         return XXEMUL_STATUS_OK;
@@ -432,6 +445,8 @@ static xxemul_status execute(xxemul *e, const cdisasm_z80_instruction *ins, uint
         size = dst->type == CDISASM_Z80_OP_REGISTER ? operand_size(e, dst) :
                src->type == CDISASM_Z80_OP_REGISTER ? operand_size(e, src) : operand_size(e, dst);
         TRY(access_operand(e, src, size, &v, 0));
+        if (dst->reg == CDISASM_Z80_REG_A && (src->reg == CDISASM_Z80_REG_I || src->reg == CDISASM_Z80_REG_R))
+            set_flags(e, (f & FC) | szxy(v) | (e->z80_iff2 ? FP : 0));
         return access_operand(e, dst, size, &v, 1);
     }
     if (IS("inc") || IS("dec")) {
@@ -489,6 +504,12 @@ static xxemul_status execute(xxemul *e, const cdisasm_z80_instruction *ins, uint
         if (v) *next = (uint32_t)dst->target;
         return XXEMUL_STATUS_OK;
     }
+    if (IS("retn") || IS("reti")) {
+        TRY(stack(e, &v, 0));
+        e->z80_iff1 = e->cpu_id == CDISASM_Z80_CPU_SM83 ? 1 : e->z80_iff2;
+        *next = v;
+        return XXEMUL_STATUS_OK;
+    }
     if (IS("jr") || IS("jp") || IS("ret") || IS("call") || IS("rst")) {
         const cdisasm_z80_operand *target = dst;
         if (dst->type == CDISASM_Z80_OP_CONDITION) {
@@ -536,6 +557,7 @@ xxemul_status xxemul_z80_step(xxemul *e, xxemul_step_info *info)
 {
     cdisasm_z80_instruction ins;
     xxemul_z80_state before = e->z80;
+    uint8_t refresh_before = e->z80_r;
     xxemul_status status = decode(e, &ins);
     uint32_t next;
     if (info) info->address = info->next_address = before.pc;
@@ -545,6 +567,13 @@ xxemul_status xxemul_z80_step(xxemul *e, xxemul_step_info *info)
         info->instruction_id = ins.name_id;
     }
     next = (before.pc + ins.length) & word_mask(e);
+    if (!intel(e) && e->cpu_id != CDISASM_Z80_CPU_SM83) {
+        const cdisasm_z80_form *form = &cdisasm_z80_forms()[ins.form_id];
+        unsigned fetches = form->opcode_count + (ins.length - form->length);
+        /* DD/FD CB reads the final opcode without an M1 refresh. */
+        if (form->page == CDISASM_Z80_PAGE_DDCB || form->page == CDISASM_Z80_PAGE_FDCB) --fetches;
+        e->z80_r = (uint8_t)((refresh_before & 0x80) | ((refresh_before + fetches) & 0x7f));
+    }
     status = execute(e, &ins, &next);
     if (status == XXEMUL_STATUS_OK || status == XXEMUL_STATUS_HALTED) {
         e->z80.pc = physical(e, next);
@@ -552,6 +581,7 @@ xxemul_status xxemul_z80_step(xxemul *e, xxemul_step_info *info)
         if (status == XXEMUL_STATUS_HALTED) e->halted = 1;
     } else {
         e->z80 = before;
+        e->z80_r = refresh_before;
     }
     return status;
 }

@@ -8,8 +8,6 @@
 #define XXEMUL_DOS_MEMORY_SIZE 0x2200000u
 #define XXEMUL_DOS_PSP_SEGMENT 0x0814u
 #define XXEMUL_DOS_CONVENTIONAL_END 0xa000u
-#define XXEMUL_DOS_INT21_THUNK_PHYSICAL 0xf0100u
-#define XXEMUL_DOS_INT10_THUNK_PHYSICAL 0xf0110u
 
 uint32_t xxemul_dos_physical(const xxemul *emulator, uint16_t segment, uint16_t offset)
 {
@@ -82,17 +80,7 @@ xxemul *xxemul_create_dos_at(xxemul_dos_format format, const void *image, size_t
     xxemul_dos_make_psp(emulator);
     xxemul_dos_files_initialize_kernel(emulator);
     xxemul_bios_initialize_timer(emulator);
-    /* Real-mode DPMI interrupt simulation reads the IVT directly. */
-    emulator->region_data[0x21u * 4u] = 0x00u;
-    emulator->region_data[0x21u * 4u + 1u] = 0x01u;
-    emulator->region_data[0x21u * 4u + 2u] = 0x00u;
-    emulator->region_data[0x21u * 4u + 3u] = 0xf0u;
-    emulator->region_data[XXEMUL_DOS_INT21_THUNK_PHYSICAL] = 0xcfu;
-    emulator->region_data[0x10u * 4u] = 0x10u;
-    emulator->region_data[0x10u * 4u + 1u] = 0x01u;
-    emulator->region_data[0x10u * 4u + 2u] = 0x00u;
-    emulator->region_data[0x10u * 4u + 3u] = 0xf0u;
-    emulator->region_data[XXEMUL_DOS_INT10_THUNK_PHYSICAL] = 0xcfu;
+    xxemul_bios_initialize_vectors(emulator);
     emulator->region_data[0x449u] = 3u;
     emulator->region_data[0x44au] = 80u;
     emulator->region_data[0x410u] = 0x21u;

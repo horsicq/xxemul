@@ -265,13 +265,16 @@ void xxemul_video_clear(xxemul *emulator)
 
 void xxemul_video_putc(xxemul *emulator, uint8_t character)
 {
+    xxemul_video_putc_stream(emulator, 1, character);
+}
+
+void xxemul_video_putc_stream(xxemul *emulator, int stream, uint8_t character)
+{
     uint8_t *text = emulator->region_data + XXEMUL_TEXT_BASE;
     size_t cell;
     size_t column;
 
-    if (xxemul_emit_output(emulator, 1, &character, 1u)) {
-        /* delivered to the stream callback */
-    } else if (emulator->output_callback != NULL) {
+    if (!xxemul_emit_output(emulator, stream, &character, 1u) && emulator->output_callback != NULL) {
         emulator->output_callback(emulator->output_context, character);
     }
     if (character == '\r') {
