@@ -6,6 +6,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "xxemul_ppc_state.h"
+#include "xxemul_spu_state.h"
+#include "xxemul_mos65xx_state.h"
+#include "xxemul_z80_state.h"
+#include "xxemul_m680x_state.h"
+
 #if defined(_WIN32) || defined(__CYGWIN__)
 #if defined(XXEMUL_STATIC)
 #define XXEMUL_API
@@ -29,6 +35,11 @@ typedef uint32_t xxemul_arch;
 #define XXEMUL_ARCH_ARM UINT32_C(2)
 #define XXEMUL_ARCH_MIPS UINT32_C(3)
 #define XXEMUL_ARCH_M68K UINT32_C(4)
+#define XXEMUL_ARCH_PPC UINT32_C(5)
+#define XXEMUL_ARCH_SPU UINT32_C(6)
+#define XXEMUL_ARCH_MOS65XX UINT32_C(7)
+#define XXEMUL_ARCH_Z80 UINT32_C(8)
+#define XXEMUL_ARCH_M680X UINT32_C(9)
 
 typedef uint32_t xxemul_mode;
 #define XXEMUL_MODE_X86_16 UINT32_C(16)
@@ -44,6 +55,18 @@ typedef uint32_t xxemul_mode;
 #define XXEMUL_MODE_MIPS64_LE XXEMUL_MODE_MIPS64
 #define XXEMUL_MODE_MIPS64_BE UINT32_C(0x204)
 #define XXEMUL_MODE_M68K_68000 UINT32_C(0x301)
+#define XXEMUL_MODE_M68K XXEMUL_MODE_M68K_68000
+#define XXEMUL_MODE_PPC32_BE UINT32_C(0x401)
+#define XXEMUL_MODE_PPC32_LE UINT32_C(0x402)
+#define XXEMUL_MODE_PPC64_BE UINT32_C(0x403)
+#define XXEMUL_MODE_PPC64_LE UINT32_C(0x404)
+#define XXEMUL_MODE_PPC32_VLE UINT32_C(0x405)
+#define XXEMUL_MODE_SPU_32 UINT32_C(0x501)
+#define XXEMUL_MODE_MOS65XX_16 UINT32_C(0x601)
+#define XXEMUL_MODE_MOS65XX_24 UINT32_C(0x602)
+#define XXEMUL_MODE_Z80_16 UINT32_C(0x701)
+#define XXEMUL_MODE_Z80_24 UINT32_C(0x702)
+#define XXEMUL_MODE_M680X_16 UINT32_C(0x801)
 
 typedef uint32_t xxemul_status;
 #define XXEMUL_STATUS_OK UINT32_C(0)
@@ -177,8 +200,8 @@ typedef struct xxemul_m68k_state {
  * Configuration for the initial flat-region backend.
  *
  * The emulator owns a zero-filled region_size-byte copy, places code_size
- * bytes at its beginning, starts at entry_address, and initializes the stack
- * pointer to the aligned end of the same region.
+ * bytes at its beginning and starts at entry_address. Stack initialization
+ * follows the architecture, including fixed stack pages on early processors.
  * M68K requires a region fitting in 32 bits and an even entry address; A7
  * starts at the even-aligned region end (modulo 2^32), in user mode (SR=0).
  */
@@ -203,6 +226,13 @@ typedef struct xxemul_step_info {
 typedef void (*xxemul_dos_output_callback)(void *context, uint8_t byte);
 
 XXEMUL_API xxemul *xxemul_create(const xxemul_config *config, xxemul_status *status);
+/** Create a flat-memory emulator bound to a cdisasm CPU ID. Zero arch and mode
+ * select the family and its default execution mode for that CPU. */
+XXEMUL_API xxemul *xxemul_create_cpu(const xxemul_config *config, uint32_t cpu_id, xxemul_status *status);
+XXEMUL_API uint32_t xxemul_get_cpu(const xxemul *emulator);
+/** Controls undocumented opcodes on an x86, NMOS 6502 or Z80 instance. */
+XXEMUL_API xxemul_status xxemul_set_undocumented_opcodes(xxemul *emulator, int enabled);
+
 /** Loads an explicitly selected executable format into owned memory. */
 XXEMUL_API xxemul *xxemul_create_image(xxemul_image_format format, const void *image, size_t image_size, xxemul_status *status);
 XXEMUL_API xxemul *xxemul_create_image_file(xxemul_image_format format, const char *path, xxemul_status *status);
@@ -284,6 +314,21 @@ XXEMUL_API xxemul_status xxemul_write_memory(xxemul *emulator, uint64_t address,
 
 XXEMUL_API xxemul_status xxemul_get_x86_state(const xxemul *emulator, xxemul_x86_state *state);
 XXEMUL_API xxemul_status xxemul_set_x86_state(xxemul *emulator, const xxemul_x86_state *state);
+/** Controls decoding of undocumented x86 opcodes for formatting and execution.
+ * Enabled by default when supported. Pass zero to disable or nonzero to enable.
+ * Enabling returns XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION if the decoder lacks
+ * this option. A NULL or non-x86 emulator returns XXEMUL_STATUS_INVALID_ARGUMENT. */
+XXEMUL_API xxemul_status xxemul_set_x86_undocumented_opcodes(xxemul *emulator, int enabled);
+XXEMUL_API xxemul_status xxemul_get_ppc_state(const xxemul *emulator, xxemul_ppc_state *state);
+XXEMUL_API xxemul_status xxemul_set_ppc_state(xxemul *emulator, const xxemul_ppc_state *state);
+XXEMUL_API xxemul_status xxemul_get_spu_state(const xxemul *emulator, xxemul_spu_state *state);
+XXEMUL_API xxemul_status xxemul_set_spu_state(xxemul *emulator, const xxemul_spu_state *state);
+XXEMUL_API xxemul_status xxemul_get_mos65xx_state(const xxemul *emulator, xxemul_mos65xx_state *state);
+XXEMUL_API xxemul_status xxemul_set_mos65xx_state(xxemul *emulator, const xxemul_mos65xx_state *state);
+XXEMUL_API xxemul_status xxemul_get_z80_state(const xxemul *emulator, xxemul_z80_state *state);
+XXEMUL_API xxemul_status xxemul_set_z80_state(xxemul *emulator, const xxemul_z80_state *state);
+XXEMUL_API xxemul_status xxemul_get_m680x_state(const xxemul *emulator, xxemul_m680x_state *state);
+XXEMUL_API xxemul_status xxemul_set_m680x_state(xxemul *emulator, const xxemul_m680x_state *state);
 XXEMUL_API xxemul_status xxemul_get_arm_state(const xxemul *emulator, xxemul_arm_state *state);
 XXEMUL_API xxemul_status xxemul_set_arm_state(xxemul *emulator, const xxemul_arm_state *state);
 XXEMUL_API xxemul_status xxemul_get_mips_state(const xxemul *emulator, xxemul_mips_state *state);

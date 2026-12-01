@@ -62,7 +62,16 @@ typedef struct xxemul_dpmi_transition {
 struct xxemul {
     xxemul_arch arch;
     xxemul_mode mode;
-    cdisasm_x86_decode_flags x86_decode_flags;
+    cdisasm_cpu_id cpu_id;
+    uint32_t decode_mode;
+    cdisasm_decode_flags decode_flags;
+    union {
+        xxemul_ppc_state ppc;
+        xxemul_spu_state spu;
+        xxemul_mos65xx_state mos65xx;
+        xxemul_z80_state z80;
+        xxemul_m680x_state m680x;
+    };
     xxemul_x86_decode_cache_entry *x86_decode_cache;
     uint64_t region_address;
     size_t region_size;
@@ -203,6 +212,33 @@ struct xxemul {
     int mips64_reservation_valid;
     unsigned mips64_reservation_size;
 };
+
+cdisasm_cpu_id xxemul_default_cpu(xxemul_arch arch);
+cdisasm_cpu_id xxemul_decode_cpu(const xxemul *emulator);
+uint64_t xxemul_spu_stack_address(const xxemul *emulator);
+uint64_t xxemul_z80_stack_address(const xxemul *emulator);
+int xxemul_mips_has_classic_semantics(const xxemul *e, const cdisasm_mips_instruction *instruction);
+int xxemul_mips_nano_profile(const xxemul *emulator);
+xxemul_arch xxemul_cpu_arch(cdisasm_cpu_id cpu);
+xxemul_mode xxemul_default_cpu_mode(cdisasm_cpu_id cpu);
+int xxemul_cpu_configure(xxemul *emulator, cdisasm_cpu_id cpu);
+size_t xxemul_fetch_bytes(xxemul *emulator, uint64_t pc, uint8_t *buffer, size_t limit);
+void xxemul_ppc_init(xxemul *emulator, uint64_t entry, uint64_t stack_top);
+xxemul_status xxemul_ppc_step(xxemul *emulator, xxemul_step_info *info);
+size_t xxemul_ppc_format_current(xxemul *emulator, char *buffer, size_t size);
+void xxemul_spu_init(xxemul *emulator, uint64_t entry, uint64_t stack_top);
+xxemul_status xxemul_spu_step(xxemul *emulator, xxemul_step_info *info);
+size_t xxemul_spu_format_current(xxemul *emulator, char *buffer, size_t size);
+void xxemul_mos65xx_normalize_state(const xxemul *emulator, xxemul_mos65xx_state *state);
+void xxemul_mos65xx_init(xxemul *emulator, uint64_t entry, uint64_t stack_top);
+xxemul_status xxemul_mos65xx_step(xxemul *emulator, xxemul_step_info *info);
+size_t xxemul_mos65xx_format_current(xxemul *emulator, char *buffer, size_t size);
+void xxemul_z80_init(xxemul *emulator, uint64_t entry, uint64_t stack_top);
+xxemul_status xxemul_z80_step(xxemul *emulator, xxemul_step_info *info);
+size_t xxemul_z80_format_current(xxemul *emulator, char *buffer, size_t size);
+void xxemul_m680x_init(xxemul *emulator, uint64_t entry, uint64_t stack_top);
+xxemul_status xxemul_m680x_step(xxemul *emulator, xxemul_step_info *info);
+size_t xxemul_m680x_format_current(xxemul *emulator, char *buffer, size_t size);
 
 xxemul *xxemul_create_empty(xxemul_arch arch, xxemul_mode mode, uint64_t region_address, size_t region_size, xxemul_status *status);
 

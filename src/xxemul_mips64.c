@@ -11,13 +11,11 @@
 static xxemul_status m64_decode(xxemul *e, cdisasm_mips_instruction *instruction)
 {
     uint8_t code[4];
-    cdisasm_mips_decode_flags flags = CDISASM_DECODE_FLAGS_INITIALIZER(CDISASM_MIPS_DECODE_FLAG_ISA_64R2);
     xxemul_status status;
     if (e->mips64.pc & 3u) return XXEMUL_STATUS_ADDRESS_FAULT;
     status = xxemul_read_memory(e, e->mips64.pc, code, sizeof(code));
     if (status != XXEMUL_STATUS_OK) return status;
-    if (e->mode == XXEMUL_MODE_MIPS64_BE) flags.bitmap[0] |= CDISASM_MIPS_DECODE_FLAG_BIG_ENDIAN;
-    return cdisasm_mips_decode(CDISASM_MIPS_CPU_ANY, CDISASM_MIPS_MODE_64, code, sizeof(code), e->mips64.pc, &flags, instruction) == 4u ? XXEMUL_STATUS_OK
+    return cdisasm_mips_decode(e->cpu_id, CDISASM_MIPS_MODE_64, code, sizeof(code), e->mips64.pc, &e->decode_flags, instruction) == 4u ? XXEMUL_STATUS_OK
                                                                                                                                         : XXEMUL_STATUS_DECODE_ERROR;
 }
 
@@ -90,6 +88,7 @@ xxemul_status xxemul_mips64_step(xxemul *e, xxemul_step_info *info)
     unsigned size;
     status = m64_decode(e, &decoded);
     if (status != XXEMUL_STATUS_OK) return status;
+    if (!xxemul_mips_has_classic_semantics(e, &decoded)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     instruction = decoded.raw_instruction;
     pc = e->mips64.pc;
     delayed = e->mips64_delay_pending;

@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 
 project(xxemul
     VERSION 0.1.0
-    DESCRIPTION "Pure C x86, ARM, Dalvik and .NET CIL instruction emulator"
+    DESCRIPTION "C11 multi-architecture instruction emulator"
     LANGUAGES C
 )
 
@@ -56,7 +56,7 @@ set(XXEMUL_UPX_FIXTURE_DIR
 
 if(NOT TARGET cdisasm::cdisasm)
     if(XXEMUL_USE_SYSTEM_CDISASM)
-        find_package(cdisasm CONFIG REQUIRED)
+        find_package(cdisasm CONFIG REQUIRED COMPONENTS x86 arm mips m68k ppc spu mos65xx z80 m680x format)
     else()
         if(NOT EXISTS "${XXEMUL_CDISASM_SOURCE_DIR}/CMakeLists.txt")
             message(FATAL_ERROR "cdisasm was not found at ${XXEMUL_CDISASM_SOURCE_DIR}")
@@ -70,6 +70,11 @@ if(NOT TARGET cdisasm::cdisasm)
         set(USE_ARCH_ARM ON CACHE BOOL "" FORCE)
         set(USE_ARCH_MIPS ON CACHE BOOL "" FORCE)
         set(USE_ARCH_M68K ON CACHE BOOL "" FORCE)
+        set(USE_ARCH_PPC ON CACHE BOOL "" FORCE)
+        set(USE_ARCH_SPU ON CACHE BOOL "" FORCE)
+        set(USE_ARCH_MOS65XX ON CACHE BOOL "" FORCE)
+        set(USE_ARCH_Z80 ON CACHE BOOL "" FORCE)
+        set(USE_ARCH_M680X ON CACHE BOOL "" FORCE)
         set(USE_DISASM_FORMAT ON CACHE BOOL "" FORCE)
         set(USE_EXTRA_OPCODES ${XXEMUL_CDISASM_EXTRA_OPCODES} CACHE BOOL "" FORCE)
         set(_xxemul_build_testing "${BUILD_TESTING}")
@@ -117,6 +122,12 @@ add_library(xxemul
     include/xxemul/xxemul.h
     src/xxemul_internal.h
     src/xxemul.c
+    src/xxemul_cpu.c
+    src/xxemul_ppc.c
+    src/xxemul_spu.c
+    src/xxemul_mos65xx.c
+    src/xxemul_z80.c
+    src/xxemul_m680x.c
     src/xxemul_status.c
     src/xxemul_x86.c
     src/xxemul_arm.c
@@ -232,7 +243,7 @@ endif()
 if(XXEMUL_BUILD_CLI)
     add_executable(xxemul_cli tools/xxemul_cli.c)
     target_compile_features(xxemul_cli PRIVATE c_std_11)
-    target_link_libraries(xxemul_cli PRIVATE xxemul::xxemul)
+    target_link_libraries(xxemul_cli PRIVATE xxemul::xxemul cdisasm::cdisasm)
 endif()
 
 if(XXEMUL_BUILD_VIEWER)
@@ -579,6 +590,14 @@ if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests)
     target_link_libraries(xxemul_tests PRIVATE
         xxemul::xxemul cdisasm::cdisasm xxfclib::xxfclib)
     add_test(NAME xxemul_tests COMMAND xxemul_tests)
+
+    foreach(test_case IN ITEMS cpu_profiles mips_profiles m68k_profiles ppc_execution spu_execution retro_mos65xx z80_execution retro_m680x)
+        add_executable(xxemul_${test_case}_tests tests/test_${test_case}.c)
+        target_compile_features(xxemul_${test_case}_tests PRIVATE c_std_11)
+        target_link_libraries(xxemul_${test_case}_tests PRIVATE xxemul::xxemul cdisasm::cdisasm)
+        add_test(NAME xxemul_${test_case}_tests COMMAND xxemul_${test_case}_tests)
+    endforeach()
+
     add_executable(xxemul_elf_shared_tests tests/test_elf_shared.c)
     target_compile_features(xxemul_elf_shared_tests PRIVATE c_std_11)
     target_link_libraries(xxemul_elf_shared_tests PRIVATE xxemul::xxemul)

@@ -1200,7 +1200,7 @@ static xxemul_status xxemul_x86_decode_current_tracked(xxemul *emulator, cdisasm
         size_t slot = (size_t)((emulator->x86.ip ^ fetch_address ^ (emulator->x86.ip >> 12u)) & (XXEMUL_X86_DECODE_CACHE_SIZE - 1u));
         cache_entry = &emulator->x86_decode_cache[slot];
         if (cache_entry->valid && cache_entry->mode == emulator->mode && cache_entry->ip == emulator->x86.ip && cache_entry->fetch_address == fetch_address &&
-            cache_entry->available == available && memcmp(&cache_entry->decode_flags, &emulator->x86_decode_flags, sizeof(cache_entry->decode_flags)) == 0 &&
+            cache_entry->available == available && memcmp(&cache_entry->decode_flags, &emulator->decode_flags, sizeof(cache_entry->decode_flags)) == 0 &&
             memcmp(cache_entry->code, code, available) == 0) {
             *instruction = cache_entry->instruction;
             return XXEMUL_STATUS_OK;
@@ -1209,7 +1209,7 @@ static xxemul_status xxemul_x86_decode_current_tracked(xxemul *emulator, cdisasm
     /* cdisasm owns opcode recognition, prefix legality and instruction size
      * in all three modes. Never manufacture metadata or retry a different
      * byte stream after the decoder rejects the original instruction. */
-    decoded_size = cdisasm_x86_decode(CDISASM_CPU_X86, xxemul_x86_cdisasm_mode(emulator), code, available, emulator->x86.ip, &emulator->x86_decode_flags, instruction);
+    decoded_size = cdisasm_x86_decode(emulator->cpu_id, xxemul_x86_cdisasm_mode(emulator), code, available, emulator->x86.ip, &emulator->decode_flags, instruction);
     if (decoded_size == 0u) {
         if (emulator->dos_mode && page_fault_error != NULL && available < sizeof(code)) {
             uint32_t missing_page_error = UINT32_MAX;
@@ -1225,7 +1225,7 @@ static xxemul_status xxemul_x86_decode_current_tracked(xxemul *emulator, cdisasm
         cache_entry->ip = emulator->x86.ip;
         cache_entry->fetch_address = fetch_address;
         cache_entry->mode = emulator->mode;
-        cache_entry->decode_flags = emulator->x86_decode_flags;
+        cache_entry->decode_flags = emulator->decode_flags;
         cache_entry->available = (uint8_t)available;
         memcpy(cache_entry->code, code, available);
         cache_entry->instruction = *instruction;

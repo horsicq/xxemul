@@ -2,6 +2,7 @@
 
 #include "xxemul_internal.h"
 #include "platforms/xxemul_linux.h"
+#include <cdisasm/cdisasm_mips_v2.h>
 
 #include <limits.h>
 #include <string.h>
@@ -11,14 +12,58 @@
 static xxemul_status mips_decode(xxemul *e, cdisasm_mips_instruction *instruction)
 {
     uint8_t code[4];
-    cdisasm_mips_decode_flags flags = CDISASM_DECODE_FLAGS_INITIALIZER(CDISASM_MIPS_DECODE_FLAG_ISA_32R2);
     xxemul_status status;
     if (e->mips.pc & 3u) return XXEMUL_STATUS_ADDRESS_FAULT;
     status = xxemul_read_memory(e, e->mips.pc, code, sizeof(code));
     if (status != XXEMUL_STATUS_OK) return status;
-    if (e->mode == XXEMUL_MODE_MIPS32_BE) flags.bitmap[0] |= CDISASM_MIPS_DECODE_FLAG_BIG_ENDIAN;
-    return cdisasm_mips_decode(CDISASM_MIPS_CPU_ANY, CDISASM_MIPS_MODE_32, code, sizeof(code), e->mips.pc, &flags, instruction) == 4u ? XXEMUL_STATUS_OK
+    return cdisasm_mips_decode(e->cpu_id, CDISASM_MIPS_MODE_32, code, sizeof(code), e->mips.pc, &e->decode_flags, instruction) == 4u ? XXEMUL_STATUS_OK
                                                                                                                                       : XXEMUL_STATUS_DECODE_ERROR;
+}
+
+int xxemul_mips_nano_profile(const xxemul *e)
+{
+    return e->cpu_id == CDISASM_MIPS_CPU_I7200 || e->cpu_id == CDISASM_MIPS_CPU_I7200_DSP;
+}
+
+/* The fixed-width executors below interpret R2 fields. A named CPU can give
+ * the same word different registers, control flow, or a new operation. */
+int xxemul_mips_has_classic_semantics(const xxemul *e, const cdisasm_mips_instruction *selected)
+{
+    cdisasm_mips_instruction baseline;
+    cdisasm_mips_decode_flags flags = CDISASM_MIPS_DECODE_FLAGS_NONE_INITIALIZER;
+    uint8_t bytes[4];
+    unsigned i;
+    if (e->cpu_id == CDISASM_MIPS_CPU_ANY) return 1;
+    /* R2000/R3000 GPR loads retire after one intervening instruction.
+     * The classic engine currently models only interlocked GPR loads. */
+    if (selected->revision == CDISASM_MIPS_REVISION_I &&
+        (selected->raw_instruction >> 26) >= 32 && (selected->raw_instruction >> 26) <= 38) return 0;
+    flags.bitmap[0] = CDISASM_MIPS_DECODE_FLAG_EXPLICIT_FAMILIES |
+        (e->decode_mode == 64 ? CDISASM_MIPS_DECODE_FLAG_ISA_64R2 : CDISASM_MIPS_DECODE_FLAG_ISA_32R2) |
+        (e->decode_flags.bitmap[0] & CDISASM_MIPS_DECODE_FLAG_BIG_ENDIAN);
+    for (i = 0; i < 4; ++i) {
+        unsigned shift = (flags.bitmap[0] & CDISASM_MIPS_DECODE_FLAG_BIG_ENDIAN) ? 3 - i : i;
+        bytes[i] = (uint8_t)(selected->raw_instruction >> (shift * 8));
+    }
+    return cdisasm_mips_decode(CDISASM_MIPS_CPU_ANY, e->decode_mode, bytes, sizeof(bytes), selected->address, &flags, &baseline) == 4 &&
+           selected->form_id == baseline.form_id && selected->name_id == baseline.name_id &&
+           ((selected->instruction_flags ^ baseline.instruction_flags) & ~CDISASM_MIPS_INSTRUCTION_FLAG_FPR32) == 0 &&
+           selected->operand_count == baseline.operand_count &&
+           memcmp(selected->operand, baseline.operand, selected->operand_count * sizeof(selected->operand[0])) == 0;
+}
+
+static xxemul_status nano_decode(xxemul *e, cdisasm_mips_instruction_v2 *decoded)
+{
+    uint8_t bytes[CDISASM_MIPS_V2_MAX_INSTRUCTION_SIZE];
+    cdisasm_mips_decode_flags flags = e->decode_flags;
+    size_t available;
+    if (e->mips.pc & 1u) return XXEMUL_STATUS_ADDRESS_FAULT;
+    available = xxemul_fetch_bytes(e, e->mips.pc, bytes, sizeof(bytes));
+    if (!available) return XXEMUL_STATUS_ADDRESS_FAULT;
+    flags.bitmap[0] |= CDISASM_MIPS_DECODE_FLAG_NANOMIPS;
+    if (cdisasm_mips_decode_v2(e->cpu_id, CDISASM_MIPS_MODE_32, bytes, available, e->mips.pc, &flags, decoded))
+        return XXEMUL_STATUS_OK;
+    return decoded->instruction.last_error_id == CDISASM_STATUS_TRUNCATED ? XXEMUL_STATUS_ADDRESS_FAULT : XXEMUL_STATUS_DECODE_ERROR;
 }
 
 static xxemul_status mips_load(xxemul *e, uint32_t address, unsigned size, uint32_t *value)
@@ -54,6 +99,131 @@ static xxemul_status mips_store(xxemul *e, uint32_t address, unsigned size, uint
     return status;
 }
 
+static int gpr_index(cdisasm_mips_reg_id reg)
+{
+    return reg >= CDISASM_MIPS_REG_GPR0 && reg <= CDISASM_MIPS_REG_GPR31 ? reg - CDISASM_MIPS_REG_GPR0 : -1;
+}
+
+static int nano_value(const xxemul_mips_state *r, const cdisasm_mips_operand *op, uint32_t *value)
+{
+    if (op->type == CDISASM_OPERAND_IMMEDIATE) {
+        *value = (uint32_t)op->imm;
+        return 1;
+    }
+    if (op->type == CDISASM_OPERAND_REGISTER) {
+        int index = gpr_index(op->reg);
+        if (index >= 0) {
+            *value = r->gpr[index];
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static xxemul_status nano_step(xxemul *e, xxemul_step_info *info)
+{
+    cdisasm_mips_instruction_v2 decoded;
+    const cdisasm_mips_instruction *ins = &decoded.instruction;
+    const cdisasm_mips_operand *op = ins->operand;
+    xxemul_mips_state r = e->mips;
+    xxemul_status status = nano_decode(e, &decoded);
+    uint32_t a = 0, b = 0, result = 0, next;
+    int dst, write = 0;
+    if (info) info->address = info->next_address = r.pc;
+    if (status != XXEMUL_STATUS_OK) return status;
+    next = r.pc + ins->opcode_size;
+    if (info) {
+        info->size = ins->opcode_size;
+        info->instruction_id = ins->name_id;
+    }
+    r.gpr[0] = 0;
+    dst = gpr_index(op[0].reg);
+#define VALUE(n,v) do { if ((n) >= ins->operand_count || !nano_value(&r, &op[n], &(v))) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION; } while (0)
+    switch (ins->name_id) {
+    case CDISASM_MIPS_NAME_NOP: case CDISASM_MIPS_NAME_SYNC: case CDISASM_MIPS_NAME_EHB: break;
+    case CDISASM_MIPS_NAME_BREAK:
+        status = e->debug_traps ? XXEMUL_STATUS_BREAKPOINT : XXEMUL_STATUS_HALTED;
+        if (status == XXEMUL_STATUS_HALTED) e->halted = 1;
+        break;
+    case CDISASM_MIPS_NAME_MOVE: case CDISASM_MIPS_NAME_LI: case CDISASM_MIPS_NAME_LI_48:
+    case CDISASM_MIPS_NAME_ADDIUPC: case CDISASM_MIPS_NAME_LAPC_H:
+        VALUE(1, result);
+        write = 1;
+        break;
+    case CDISASM_MIPS_NAME_ADDU: case CDISASM_MIPS_NAME_ADDIU: case CDISASM_MIPS_NAME_ADDIU_32:
+    case CDISASM_MIPS_NAME_ADDIU_48: case CDISASM_MIPS_NAME_SUBU:
+    case CDISASM_MIPS_NAME_AND: case CDISASM_MIPS_NAME_ANDI: case CDISASM_MIPS_NAME_OR: case CDISASM_MIPS_NAME_ORI:
+    case CDISASM_MIPS_NAME_XOR: case CDISASM_MIPS_NAME_XORI:
+        VALUE(1, a); VALUE(2, b);
+        switch (ins->name_id) {
+        case CDISASM_MIPS_NAME_AND: case CDISASM_MIPS_NAME_ANDI: result = a & b; break;
+        case CDISASM_MIPS_NAME_OR: case CDISASM_MIPS_NAME_ORI: result = a | b; break;
+        case CDISASM_MIPS_NAME_XOR: case CDISASM_MIPS_NAME_XORI: result = a ^ b; break;
+        case CDISASM_MIPS_NAME_SUBU: result = a - b; break;
+        default: result = a + b; break;
+        }
+        write = 1;
+        break;
+    case CDISASM_MIPS_NAME_LB: case CDISASM_MIPS_NAME_LBU: case CDISASM_MIPS_NAME_LH: case CDISASM_MIPS_NAME_LHU:
+    case CDISASM_MIPS_NAME_LW: case CDISASM_MIPS_NAME_LWXS:
+    case CDISASM_MIPS_NAME_SB: case CDISASM_MIPS_NAME_SH: case CDISASM_MIPS_NAME_SW: {
+        int base = gpr_index(op[1].base_reg), index = gpr_index(op[1].index_reg);
+        unsigned size = op[1].size;
+        uint32_t address;
+        if (ins->operand_count != 2 || dst < 0 || op[1].type != CDISASM_OPERAND_MEMORY || base < 0 ||
+            (size != 1 && size != 2 && size != 4) || (op[1].index_reg && index < 0) || op[1].detail.index_shift > 3)
+            return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        address = r.gpr[base] + (uint32_t)op[1].imm;
+        if (index >= 0) address += r.gpr[index] << op[1].detail.index_shift;
+        if (address & (size - 1)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        if (ins->name_id == CDISASM_MIPS_NAME_SB || ins->name_id == CDISASM_MIPS_NAME_SH || ins->name_id == CDISASM_MIPS_NAME_SW) {
+            status = mips_store(e, address, size, r.gpr[dst]);
+        } else {
+            status = mips_load(e, address, size, &result);
+            if (ins->name_id == CDISASM_MIPS_NAME_LB) result = (uint32_t)(int32_t)(int8_t)result;
+            if (ins->name_id == CDISASM_MIPS_NAME_LH) result = (uint32_t)(int32_t)(int16_t)result;
+            write = 1;
+        }
+        if (status != XXEMUL_STATUS_OK) return status;
+        break;
+    }
+    case CDISASM_MIPS_NAME_BALC:
+        r.gpr[31] = next;
+        /* fall through */
+    case CDISASM_MIPS_NAME_BC:
+        next = (uint32_t)ins->branch_target;
+        break;
+    case CDISASM_MIPS_NAME_BEQC: case CDISASM_MIPS_NAME_BNEC:
+        VALUE(0, a); VALUE(1, b);
+        if ((a == b) == (ins->name_id == CDISASM_MIPS_NAME_BEQC)) next = (uint32_t)ins->branch_target;
+        break;
+    case CDISASM_MIPS_NAME_BEQZC: case CDISASM_MIPS_NAME_BNEZC:
+        VALUE(0, a);
+        if ((a == 0) == (ins->name_id == CDISASM_MIPS_NAME_BEQZC)) next = (uint32_t)ins->branch_target;
+        break;
+    case CDISASM_MIPS_NAME_JRC:
+        VALUE(0, next);
+        break;
+    case CDISASM_MIPS_NAME_JALRC: case CDISASM_MIPS_NAME_JALRC_HB:
+        VALUE(1, a);
+        result = next;
+        next = a;
+        write = 1;
+        break;
+    default: return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    }
+#undef VALUE
+    if (write) {
+        if (dst < 0) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        r.gpr[dst] = result;
+    }
+    r.gpr[0] = 0;
+    r.pc = next;
+    e->mips = r;
+    if (info) info->next_address = next;
+    return status;
+}
+
 static uint32_t mips_ror(uint32_t value, unsigned shift)
 {
     shift &= 31u;
@@ -80,8 +250,10 @@ xxemul_status xxemul_mips_step(xxemul *e, xxemul_step_info *info)
     uint32_t op, rs, rt, rd, sa, fn, imm;
     int delayed, branch = 0, taken, likely = 0;
     unsigned size;
+    if (xxemul_mips_nano_profile(e)) return nano_step(e, info);
     status = mips_decode(e, &decoded);
     if (status != XXEMUL_STATUS_OK) return status;
+    if (!xxemul_mips_has_classic_semantics(e, &decoded)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     instruction = decoded.raw_instruction;
     pc = e->mips.pc;
     delayed = e->mips_delay_pending;
@@ -358,6 +530,11 @@ xxemul_status xxemul_mips_step(xxemul *e, xxemul_step_info *info)
 size_t xxemul_mips_format_current(xxemul *e, char *buffer, size_t size)
 {
     cdisasm_mips_instruction instruction;
+    if (xxemul_mips_nano_profile(e)) {
+        cdisasm_mips_instruction_v2 decoded;
+        if (nano_decode(e, &decoded) != XXEMUL_STATUS_OK) return 0;
+        return cdisasm_mips_format_v2(&decoded, 0, buffer, size);
+    }
     if (mips_decode(e, &instruction) != XXEMUL_STATUS_OK) return 0;
     return cdisasm_mips_format(&instruction, 0, buffer, size);
 }

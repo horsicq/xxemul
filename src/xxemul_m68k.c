@@ -19,6 +19,11 @@
 #define T XXEMUL_M68K_SR_T
 #define SR_MASK UINT16_C(0xa71f)
 
+static int original_frames(const xxemul *e)
+{
+    return e->cpu_id == CDISASM_M68K_CPU_68000 || e->cpu_id == CDISASM_M68K_CPU_68008;
+}
+
 static void sync_sp(xxemul_m68k_state *r)
 {
     if (r->sr & S) r->ssp = r->a[7];
@@ -75,11 +80,23 @@ static xxemul_status fault(xxemul *e, uint32_t address, unsigned access)
     return XXEMUL_STATUS_ADDRESS_FAULT;
 }
 
+static xxemul_status data_alignment(xxemul *e, uint32_t address, unsigned size, unsigned access)
+{
+    uint64_t features;
+    if (size == 1 || !(address & 1u)) return XXEMUL_STATUS_OK;
+    features = cdisasm_m68k_cpu_features(e->cpu_id);
+    if (features & CDISASM_M68K_FEATURE_FULLEA) return XXEMUL_STATUS_OK; /* 68020 and later */
+    if (features & CDISASM_M68K_FEATURE_CF) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    return fault(e, address, access);
+}
+
 static xxemul_status load(xxemul *e, uint32_t address, unsigned size, uint32_t *value)
 {
     uint8_t bytes[4];
     unsigned i;
-    if ((size > 1 && (address & 1u)) || (uint64_t)address + size > UINT64_C(0x100000000) || xxemul_read_memory(e, address, bytes, size) != XXEMUL_STATUS_OK)
+    xxemul_status status = data_alignment(e, address, size, 1);
+    if (status != XXEMUL_STATUS_OK) return status;
+    if ((uint64_t)address + size > UINT64_C(0x100000000) || xxemul_read_memory(e, address, bytes, size) != XXEMUL_STATUS_OK)
         return fault(e, address, 1);
     *value = 0;
     for (i = 0; i < size; ++i) *value = (*value << 8) | bytes[i];
@@ -91,7 +108,9 @@ static xxemul_status store_value(xxemul *e, uint32_t address, unsigned size, uin
 {
     uint8_t bytes[4];
     unsigned i;
-    if ((size > 1 && (address & 1u)) || (uint64_t)address + size > UINT64_C(0x100000000)) return fault(e, address, 2);
+    xxemul_status status = data_alignment(e, address, size, 2);
+    if (status != XXEMUL_STATUS_OK) return status;
+    if ((uint64_t)address + size > UINT64_C(0x100000000)) return fault(e, address, 2);
     for (i = 0; i < size; ++i) bytes[i] = (uint8_t)(value >> ((size - 1u - i) * 8u));
     if (xxemul_write_memory(e, address, bytes, size) != XXEMUL_STATUS_OK) return fault(e, address, 2);
     if (e->memory_hook && e->in_step) e->memory_hook(e->memory_hook_context, address, size, 1);
@@ -108,10 +127,10 @@ static xxemul_status decode(xxemul *e, cdisasm_m68k_instruction *ins)
     if (available > sizeof(bytes)) available = sizeof(bytes);
     if (available < 2 || xxemul_read_memory(e, pc, bytes, available) != XXEMUL_STATUS_OK) return fault(e, pc, 8);
     memset(ins, 0, sizeof(*ins));
-    if (cdisasm_m68k_decode(CDISASM_M68K_CPU_68000, 0, bytes, available, pc, NULL, ins)) return XXEMUL_STATUS_OK;
+    if (cdisasm_m68k_decode(e->cpu_id, 0, bytes, available, pc, NULL, ins)) return XXEMUL_STATUS_OK;
     /* Distinguish a valid instruction with missing extension words from an
      * illegal encoding. Padding is used only for this length probe. */
-    if (available < sizeof(bytes) && cdisasm_m68k_decode(CDISASM_M68K_CPU_68000, 0, bytes, sizeof(bytes), pc, NULL, ins))
+    if (available < sizeof(bytes) && cdisasm_m68k_decode(e->cpu_id, 0, bytes, sizeof(bytes), pc, NULL, ins))
         return fault(e, pc + (uint32_t)(available & ~(size_t)1), 8);
     memset(ins, 0, sizeof(*ins));
     ins->opcode = (uint16_t)((bytes[0] << 8) | bytes[1]);
@@ -169,7 +188,7 @@ static operand_ref resolve(xxemul_m68k_state *r, const cdisasm_m68k_operand *op,
         case CDISASM_M68K_EA_PC_INDEX:
             index = op->reg2 < 8 ? r->d[op->reg2] : r->a[op->reg2 - 8];
             if (op->index_size == 2) index = sext(index, 2);
-            ref.address = (mode == CDISASM_M68K_EA_INDEX ? r->a[op->reg] : op->ext_address) + (uint32_t)op->disp + index;
+            ref.address = (mode == CDISASM_M68K_EA_INDEX ? r->a[op->reg] : op->ext_address) + (uint32_t)op->disp + index * op->scale;
             break;
         case CDISASM_M68K_EA_ABS_W: ref.address = sext((uint32_t)op->imm, 2); break;
         case CDISASM_M68K_EA_ABS_L:
@@ -288,6 +307,9 @@ static xxemul_status exception(xxemul *e, unsigned vector, uint16_t opcode, uint
     xxemul_status fallback = vector == 4 ? XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION : vector == 3 ? XXEMUL_STATUS_ADDRESS_FAULT : XXEMUL_STATUS_HALTED;
     e->m68k_exception_vector = vector;
     e->m68k_exception_opcode = opcode;
+    /* Later CPUs push a format/vector word and use different bus fault
+     * frames and vector bases. Never enter a handler with a 68000 frame. */
+    if (!original_frames(e)) return vector == 3 ? XXEMUL_STATUS_ADDRESS_FAULT : XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     /* An absent table/zero vector is a host-visible stop, not a recursive
      * fault while trying to read an unmapped vector table. */
     if (e->region_address != 0 || xxemul_read_memory(e, vector * 4u, bytes, 4) != XXEMUL_STATUS_OK) goto unhandled;
@@ -509,9 +531,9 @@ static xxemul_status execute(xxemul *e, const cdisasm_m68k_instruction *ins, uin
         TRY(write_ref(e, src, b));
         return XXEMUL_STATUS_OK;
     }
-    if (IS("swap") || IS("ext")) {
+    if (IS("swap") || IS("ext") || IS("extb")) {
         DEST(0, IS("swap") ? 4 : size);
-        result = IS("swap") ? (b << 16) | (b >> 16) : sext(b, size == 2 ? 1 : 2);
+        result = IS("swap") ? (b << 16) | (b >> 16) : sext(b, size == 2 || IS("extb") ? 1 : 2);
         WRITE(result);
         logic_flags(r, result, dst.size);
         return XXEMUL_STATUS_OK;
@@ -591,7 +613,8 @@ static xxemul_status execute(xxemul *e, const cdisasm_m68k_instruction *ins, uin
     }
     if (IS("clr") || IS("tst") || IS("tas") || IS("not") || IS("neg") || IS("negx")) {
         /* MC68000 CLR performs a read bus cycle even though it discards data. */
-        DEST(0, size);
+        if (IS("clr") && !original_frames(e)) dst = resolve(r, &ops[0], size, 1);
+        else DEST(0, size);
         if (IS("neg") || IS("negx")) result = arithmetic(r, 0, b, size, 1, IS("negx"), 0);
         else {
             result = IS("clr") ? 0 : IS("not") ? ~b : b;
@@ -635,13 +658,50 @@ static xxemul_status execute(xxemul *e, const cdisasm_m68k_instruction *ins, uin
 #undef WRITE
 }
 
+/* Several extensions reuse a 68000 opcode (bitfields versus shifts, TRAPcc
+ * versus Scc) or mnemonic (long multiply and divide). Only share execution
+ * after matching a form understood by the interpreter. */
+static int shared_form(const cdisasm_m68k_instruction *ins)
+{
+    const char *name = cdisasm_m68k_name(ins->name_id);
+    unsigned i;
+    if (!strcmp(name, "rte") || !strcmp(name, "stop")) return 0;
+    for (i = 0; i < ins->operand_count; ++i) {
+        const cdisasm_m68k_operand *op = &ins->operand[i];
+        if (op->type == CDISASM_M68K_OP_SR || (op->ext_flags & CDISASM_M68K_EXT_FULL)) return 0;
+        if (op->type == CDISASM_M68K_OP_EA && op->ea_mode == CDISASM_M68K_EA_PREDEC && !strcmp(name, "movem") &&
+            (ins->operand[0].value & (1u << (8u + op->reg)))) return 0;
+        /* Leave ColdFire byte-sized stack adjustments to a ColdFire implementation. */
+        if ((ins->features & CDISASM_M68K_FEATURE_CF) && ins->size == 'b' && op->reg == 7 &&
+            (op->ea_mode == CDISASM_M68K_EA_POSTINC || op->ea_mode == CDISASM_M68K_EA_PREDEC)) return 0;
+    }
+    if (!strcmp(name, "extb") || ((ins->opcode & 0xf000u) == 0x6000u && ins->size == 'l') ||
+        (ins->opcode & 0xffc0u) == 0x42c0u) return 1; /* MOVE from CCR */
+    if (!(ins->features & CDISASM_M68K_FEATURE_CF))
+        return !(ins->features & ~(uint64_t)(CDISASM_M68K_FEATURE_BASE | CDISASM_M68K_FEATURE_MOVEP));
+    /* ColdFire has a separate form table, including encodings shared with
+     * classic integer instructions and others with entirely new meanings. */
+    {
+        cdisasm_m68k_instruction classic;
+        if (!cdisasm_m68k_decode(CDISASM_M68K_CPU_68000, 0, ins->bytes, ins->length, ins->address, NULL, &classic) ||
+            classic.name_id != ins->name_id || classic.size != ins->size || classic.length != ins->length ||
+            classic.operand_count != ins->operand_count) return 0;
+        for (i = 0; i < ins->operand_count; ++i)
+            if (classic.operand[i].type != ins->operand[i].type) return 0;
+        return 1;
+    }
+}
+
 xxemul_status xxemul_m68k_step(xxemul *e, xxemul_step_info *info)
 {
     cdisasm_m68k_instruction ins;
     uint32_t pc = e->m68k.pc, next, fault_pc = pc;
     uint16_t initial_sr = e->m68k.sr;
+    int later_cpu = !original_frames(e);
+    xxemul_m68k_state before;
     xxemul_status status;
     unsigned trap_vector = 0;
+    if (later_cpu) before = e->m68k;
     e->m68k_exception_vector = 0;
     e->fault_address_valid = 0;
     memset(&ins, 0, sizeof(ins));
@@ -657,6 +717,10 @@ xxemul_status xxemul_m68k_step(xxemul *e, xxemul_step_info *info)
         goto address_error;
     }
     fault_pc = next;
+    if (later_cpu) {
+        if (status != XXEMUL_STATUS_OK) { status = XXEMUL_STATUS_DECODE_ERROR; goto finish; }
+        if ((initial_sr & T) || !shared_form(&ins)) { status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION; goto finish; }
+    }
     if ((ins.opcode & 0xf000u) == 0xa000u) trap_vector = 10;
     else if ((ins.opcode & 0xf000u) == 0xf000u) trap_vector = 11;
     else if ((ins.opcode & 0xfff0u) == 0x4e40u) trap_vector = 32u + (ins.opcode & 15u);
@@ -690,6 +754,7 @@ address_error:
      * after consumed instruction words, or the failing fetch address. */
     status = exception(e, 3, ins.opcode, fault_pc);
 finish:
+    if (later_cpu && (status == XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION || status == XXEMUL_STATUS_ADDRESS_FAULT)) e->m68k = before;
     sync_sp(&e->m68k);
     if (info) info->next_address = e->m68k.pc;
     return status;

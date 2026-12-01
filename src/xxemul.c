@@ -23,19 +23,6 @@ int xxemul_emit_output(xxemul *emulator, int stream, const void *bytes, size_t s
     return 1;
 }
 
-static int xxemul_mode_matches_arch(xxemul_arch arch, xxemul_mode mode)
-{
-    if (arch == XXEMUL_ARCH_X86) {
-        return mode == XXEMUL_MODE_X86_16 || mode == XXEMUL_MODE_X86_32 || mode == XXEMUL_MODE_X86_64;
-    }
-    if (arch == XXEMUL_ARCH_ARM) {
-        return mode == XXEMUL_MODE_ARM_A32 || mode == XXEMUL_MODE_ARM_T32 || mode == XXEMUL_MODE_ARM_A64;
-    }
-    if (arch == XXEMUL_ARCH_M68K) return mode == XXEMUL_MODE_M68K_68000;
-    if (arch == XXEMUL_ARCH_MIPS) return mode == XXEMUL_MODE_MIPS32 || mode == XXEMUL_MODE_MIPS32_BE || mode == XXEMUL_MODE_MIPS64 || mode == XXEMUL_MODE_MIPS64_BE;
-    return 0;
-}
-
 static int xxemul_region_contains(const xxemul *emulator, uint64_t address, size_t size, size_t *offset)
 {
     uint64_t relative;
@@ -56,7 +43,7 @@ static int xxemul_region_contains(const xxemul *emulator, uint64_t address, size
     return 1;
 }
 
-static int xxemul_config_addressable(const xxemul_config *config)
+static int xxemul_config_addressable(const xxemul_config *config, cdisasm_cpu_id cpu)
 {
     uint64_t last_address;
 
@@ -64,19 +51,42 @@ static int xxemul_config_addressable(const xxemul_config *config)
         return 0;
     }
     last_address = config->region_address + (uint64_t)(config->region_size - 1);
-    if ((config->mode == XXEMUL_MODE_X86_16 && last_address > UINT16_MAX) ||
-        ((config->mode == XXEMUL_MODE_X86_32 || config->mode == XXEMUL_MODE_ARM_A32 || config->mode == XXEMUL_MODE_ARM_T32 || config->mode == XXEMUL_MODE_MIPS32 ||
-          config->mode == XXEMUL_MODE_MIPS32_BE || config->mode == XXEMUL_MODE_M68K_68000) &&
-         last_address > UINT32_MAX)) {
-        return 0;
+    switch (config->mode) {
+        case XXEMUL_MODE_X86_16: case XXEMUL_MODE_MOS65XX_16: case XXEMUL_MODE_M680X_16:
+            if (last_address > UINT16_MAX) return 0;
+            break;
+        case XXEMUL_MODE_Z80_16:
+            if (cpu != CDISASM_Z80_CPU_EZ80 && cpu != CDISASM_Z80_CPU_EZ80_ADL) {
+                if (last_address > UINT16_MAX) return 0;
+                break;
+            }
+            /* eZ80 MBASE selects the physical 64 KiB window in short mode. */
+            /* fall through */
+        case XXEMUL_MODE_MOS65XX_24: case XXEMUL_MODE_Z80_24:
+            if (last_address > UINT32_C(0xffffff)) return 0;
+            break;
+        case XXEMUL_MODE_SPU_32:
+            if (last_address > UINT32_C(0x3ffff)) return 0;
+            break;
+        case XXEMUL_MODE_X86_32: case XXEMUL_MODE_ARM_A32: case XXEMUL_MODE_ARM_T32: case XXEMUL_MODE_MIPS32:
+        case XXEMUL_MODE_MIPS32_BE: case XXEMUL_MODE_M68K: case XXEMUL_MODE_PPC32_BE: case XXEMUL_MODE_PPC32_LE: case XXEMUL_MODE_PPC32_VLE:
+            if (last_address > UINT32_MAX) return 0;
+            break;
     }
     return config->entry_address >= config->region_address && config->entry_address <= last_address;
 }
 
-xxemul *xxemul_create_empty(xxemul_arch arch, xxemul_mode mode, uint64_t region_address, size_t region_size, xxemul_status *status)
+static xxemul *xxemul_allocate_cpu(xxemul_arch arch, xxemul_mode mode, cdisasm_cpu_id cpu, uint64_t region_address, size_t region_size, xxemul_status *status)
 {
     xxemul *emulator;
 
+#if !USE_EXTRA_OPCODES
+    /* Both I7200 profiles execute exclusively from the optional nanoMIPS catalog. */
+    if (cpu == CDISASM_MIPS_CPU_I7200 || cpu == CDISASM_MIPS_CPU_I7200_DSP) {
+        if (status) *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        return NULL;
+    }
+#endif
     emulator = (xxemul *)xx_mem_calloc(1, sizeof(*emulator));
     if (emulator == NULL) {
         if (status != NULL) {
@@ -94,16 +104,15 @@ xxemul *xxemul_create_empty(xxemul_arch arch, xxemul_mode mode, uint64_t region_
     }
     emulator->arch = arch;
     emulator->mode = mode;
+    if (!xxemul_cpu_configure(emulator, cpu)) {
+        xx_mem_free(emulator->region_data);
+        xx_mem_free(emulator);
+        if (status != NULL) *status = XXEMUL_STATUS_INVALID_ARGUMENT;
+        return NULL;
+    }
     if (arch == XXEMUL_ARCH_X86) {
-        cdisasm_x86_mode decode_mode = mode == XXEMUL_MODE_X86_16 ? CDISASM_X86_MODE_16 : mode == XXEMUL_MODE_X86_32 ? CDISASM_X86_MODE_32 : CDISASM_X86_MODE_64;
         emulator->dos_pic_master_offset = 8u;
         emulator->dos_pic_slave_offset = 0x70u;
-        if (cdisasm_x86_cpu_decode_flag_mask(CDISASM_CPU_X86, decode_mode, &emulator->x86_decode_flags) != CDISASM_STATUS_OK) {
-            xx_mem_free(emulator->region_data);
-            xx_mem_free(emulator);
-            if (status != NULL) *status = XXEMUL_STATUS_INVALID_ARGUMENT;
-            return NULL;
-        }
     }
     emulator->region_address = region_address;
     emulator->region_size = region_size;
@@ -121,37 +130,79 @@ xxemul *xxemul_create_empty(xxemul_arch arch, xxemul_mode mode, uint64_t region_
     return emulator;
 }
 
+xxemul *xxemul_create_empty(xxemul_arch arch, xxemul_mode mode, uint64_t region_address, size_t region_size, xxemul_status *status)
+{
+    return xxemul_allocate_cpu(arch, mode, xxemul_default_cpu(arch), region_address, region_size, status);
+}
+
 xxemul *xxemul_create(const xxemul_config *config, xxemul_status *status)
 {
+    cdisasm_cpu_id cpu = config ? xxemul_default_cpu(config->arch) : CDISASM_CPU_UNKNOWN;
+    if (config && cpu) {
+        switch (config->mode) {
+            case XXEMUL_MODE_PPC64_BE: case XXEMUL_MODE_PPC64_LE: cpu = CDISASM_PPC_CPU_PPC64; break;
+            case XXEMUL_MODE_PPC32_VLE: cpu = CDISASM_PPC_CPU_VLE; break;
+            case XXEMUL_MODE_MOS65XX_24: cpu = CDISASM_MOS65XX_CPU_65816; break;
+            case XXEMUL_MODE_Z80_24: cpu = CDISASM_Z80_CPU_EZ80_ADL; break;
+        }
+    }
+    return xxemul_create_cpu(config, cpu, status);
+}
+
+xxemul *xxemul_create_cpu(const xxemul_config *config, uint32_t cpu_id, xxemul_status *status)
+{
     xxemul *emulator;
+    xxemul_config resolved;
     size_t stack_alignment;
     uint64_t stack_top;
 
     if (status != NULL) {
         *status = XXEMUL_STATUS_INVALID_ARGUMENT;
     }
-    if (config == NULL || !xxemul_mode_matches_arch(config->arch, config->mode) || config->code == NULL || config->code_size == 0 ||
-        config->region_size < config->code_size || config->region_size > (size_t)LONG_MAX || !xxemul_config_addressable(config)) {
+    if (!config || !cpu_id) return NULL;
+    resolved = *config;
+    if (!resolved.arch) resolved.arch = xxemul_cpu_arch(cpu_id);
+    if (!resolved.mode) resolved.mode = xxemul_default_cpu_mode(cpu_id);
+    config = &resolved;
+    if (!config->mode || config->arch != xxemul_cpu_arch(cpu_id) || config->code == NULL || config->code_size == 0 ||
+        config->region_size < config->code_size || config->region_size > (size_t)LONG_MAX || !xxemul_config_addressable(config, cpu_id)) {
         return NULL;
     }
-    if ((config->mode == XXEMUL_MODE_ARM_A32 || config->mode == XXEMUL_MODE_ARM_A64 || config->arch == XXEMUL_ARCH_MIPS) && (config->entry_address & UINT64_C(3)) != 0) {
+    if ((config->mode == XXEMUL_MODE_ARM_A32 || config->mode == XXEMUL_MODE_ARM_A64) && (config->entry_address & UINT64_C(3)) != 0) {
         return NULL;
     }
     if ((config->mode == XXEMUL_MODE_ARM_T32 || config->arch == XXEMUL_ARCH_M68K) && (config->entry_address & UINT64_C(1)) != 0) {
         return NULL;
     }
-    emulator = xxemul_create_empty(config->arch, config->mode, config->region_address, config->region_size, status);
+    emulator = xxemul_allocate_cpu(config->arch, config->mode, cpu_id, config->region_address, config->region_size, status);
     if (emulator == NULL) {
         return NULL;
     }
+    if (config->arch == XXEMUL_ARCH_PPC || config->arch == XXEMUL_ARCH_SPU || config->arch == XXEMUL_ARCH_MIPS) {
+        unsigned alignment = 4;
+        if ((config->arch == XXEMUL_ARCH_PPC && (emulator->decode_flags.bitmap[0] & CDISASM_PPC_DECODE_VLE)) ||
+            xxemul_mips_nano_profile(emulator)) alignment = 2;
+        if (config->entry_address % alignment) {
+            xxemul_destroy(emulator);
+            if (status) *status = XXEMUL_STATUS_INVALID_ARGUMENT;
+            return NULL;
+        }
+    }
     xx_mem_copy(emulator->region_data, config->code, config->code_size);
 
+    stack_top = config->region_address + (uint64_t)config->region_size;
+    switch (config->arch) {
+        case XXEMUL_ARCH_PPC: xxemul_ppc_init(emulator, config->entry_address, stack_top); return emulator;
+        case XXEMUL_ARCH_SPU: xxemul_spu_init(emulator, config->entry_address, stack_top); return emulator;
+        case XXEMUL_ARCH_MOS65XX: xxemul_mos65xx_init(emulator, config->entry_address, stack_top); return emulator;
+        case XXEMUL_ARCH_Z80: xxemul_z80_init(emulator, config->entry_address, stack_top); return emulator;
+        case XXEMUL_ARCH_M680X: xxemul_m680x_init(emulator, config->entry_address, stack_top); return emulator;
+    }
     stack_alignment = config->arch == XXEMUL_ARCH_ARM || config->mode == XXEMUL_MODE_MIPS64 || config->mode == XXEMUL_MODE_MIPS64_BE
                           ? 16u
                           : (config->arch == XXEMUL_ARCH_MIPS
                                  ? 8u
                                  : ((config->mode == XXEMUL_MODE_X86_16 || config->arch == XXEMUL_ARCH_M68K) ? 2u : (config->mode == XXEMUL_MODE_X86_32 ? 4u : 8u)));
-    stack_top = config->region_address + (uint64_t)config->region_size;
     stack_top &= ~((uint64_t)stack_alignment - UINT64_C(1));
 
     if (config->arch == XXEMUL_ARCH_X86) {
@@ -394,6 +445,10 @@ xxemul *xxemul_create_exec_successor(xxemul *emulator, xxemul_status *status)
         successor->memory_hook = emulator->memory_hook;
         successor->memory_hook_context = emulator->memory_hook_context;
         successor->debug_traps = emulator->debug_traps;
+        if (emulator->arch == XXEMUL_ARCH_X86 && successor->arch == XXEMUL_ARCH_X86 &&
+            !cdisasm_decode_flags_test_bit(&emulator->decode_flags, CDISASM_X86_DECODE_BIT_UNDOCUMENTED)) {
+            xxemul_set_x86_undocumented_opcodes(successor, 0);
+        }
         xxemul_linux_set_output(successor->linux_process, xxemul_linux_output_bridge, successor);
     }
     if (successor->linux_process == NULL) {
@@ -576,6 +631,24 @@ xxemul_status xxemul_set_x86_state(xxemul *emulator, const xxemul_x86_state *sta
     return XXEMUL_STATUS_OK;
 }
 
+xxemul_status xxemul_set_x86_undocumented_opcodes(xxemul *emulator, int enabled)
+{
+    if (emulator == NULL || emulator->arch != XXEMUL_ARCH_X86) {
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    }
+    if (enabled) {
+        cdisasm_x86_decode_flags available;
+        if (cdisasm_x86_cpu_decode_flag_mask(emulator->cpu_id, emulator->mode, &available) != CDISASM_STATUS_OK ||
+            !cdisasm_decode_flags_test_bit(&available, CDISASM_X86_DECODE_BIT_UNDOCUMENTED)) {
+            return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        }
+        cdisasm_decode_flags_set_bit(&emulator->decode_flags, CDISASM_X86_DECODE_BIT_UNDOCUMENTED);
+    } else {
+        cdisasm_decode_flags_clear_bit(&emulator->decode_flags, CDISASM_X86_DECODE_BIT_UNDOCUMENTED);
+    }
+    return XXEMUL_STATUS_OK;
+}
+
 xxemul_status xxemul_get_arm_state(const xxemul *emulator, xxemul_arm_state *state)
 {
     if (emulator == NULL || state == NULL || emulator->arch != XXEMUL_ARCH_ARM) {
@@ -607,7 +680,7 @@ xxemul_status xxemul_get_mips_state(const xxemul *emulator, xxemul_mips_state *s
 xxemul_status xxemul_set_mips_state(xxemul *emulator, const xxemul_mips_state *state)
 {
     if (emulator == NULL || state == NULL || emulator->arch != XXEMUL_ARCH_MIPS || (emulator->mode != XXEMUL_MODE_MIPS32 && emulator->mode != XXEMUL_MODE_MIPS32_BE) ||
-        (state->pc & 3u))
+        (state->pc & (xxemul_mips_nano_profile(emulator) ? 1u : 3u)))
         return XXEMUL_STATUS_INVALID_ARGUMENT;
     if (emulator->mips.pc != state->pc) emulator->mips_delay_pending = 0;
     emulator->mips = *state;
@@ -683,6 +756,13 @@ static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info)
     }
     if (emulator->halted) {
         return XXEMUL_STATUS_HALTED;
+    }
+    switch (emulator->arch) {
+        case XXEMUL_ARCH_PPC: return xxemul_ppc_step(emulator, info);
+        case XXEMUL_ARCH_SPU: return xxemul_spu_step(emulator, info);
+        case XXEMUL_ARCH_MOS65XX: return xxemul_mos65xx_step(emulator, info);
+        case XXEMUL_ARCH_Z80: return xxemul_z80_step(emulator, info);
+        case XXEMUL_ARCH_M680X: return xxemul_m680x_step(emulator, info);
     }
     if (emulator->elf_primary != NULL && xxemul_elf_primary_try_step(emulator, info, &status)) return status;
     if (emulator->windows) {
@@ -794,6 +874,13 @@ size_t xxemul_format_current(xxemul *emulator, char *buffer, size_t buffer_size)
     if (emulator == NULL || emulator->halted) {
         return 0;
     }
+    switch (emulator->arch) {
+        case XXEMUL_ARCH_PPC: return xxemul_ppc_format_current(emulator, buffer, buffer_size);
+        case XXEMUL_ARCH_SPU: return xxemul_spu_format_current(emulator, buffer, buffer_size);
+        case XXEMUL_ARCH_MOS65XX: return xxemul_mos65xx_format_current(emulator, buffer, buffer_size);
+        case XXEMUL_ARCH_Z80: return xxemul_z80_format_current(emulator, buffer, buffer_size);
+        case XXEMUL_ARCH_M680X: return xxemul_m680x_format_current(emulator, buffer, buffer_size);
+    }
     if (emulator->arch == XXEMUL_ARCH_X86) {
         return xxemul_x86_format_current(emulator, buffer, buffer_size);
     }
@@ -862,6 +949,13 @@ xxemul_status xxemul_get_current_address(const xxemul *emulator, uint64_t *addre
     if (emulator == NULL || address == NULL) {
         return XXEMUL_STATUS_INVALID_ARGUMENT;
     }
+    switch (emulator->arch) {
+        case XXEMUL_ARCH_PPC: *address = emulator->ppc.pc; return XXEMUL_STATUS_OK;
+        case XXEMUL_ARCH_SPU: *address = emulator->spu.pc; return XXEMUL_STATUS_OK;
+        case XXEMUL_ARCH_MOS65XX: *address = emulator->mos65xx.pc; return XXEMUL_STATUS_OK;
+        case XXEMUL_ARCH_Z80: *address = emulator->z80.pc; return XXEMUL_STATUS_OK;
+        case XXEMUL_ARCH_M680X: *address = emulator->m680x.pc; return XXEMUL_STATUS_OK;
+    }
     if (emulator->arch == XXEMUL_ARCH_ARM) {
         *address = emulator->arm.pc;
         return XXEMUL_STATUS_OK;
@@ -880,8 +974,15 @@ xxemul_status xxemul_get_current_address(const xxemul *emulator, uint64_t *addre
 xxemul_status xxemul_get_stack_address(const xxemul *emulator, uint64_t *address)
 {
     uint64_t mask, offset;
-    if (emulator == NULL || address == NULL || !xxemul_mode_matches_arch(emulator->arch, emulator->mode)) {
+    if (emulator == NULL || address == NULL) {
         return XXEMUL_STATUS_INVALID_ARGUMENT;
+    }
+    switch (emulator->arch) {
+        case XXEMUL_ARCH_PPC: *address = emulator->ppc.gpr[1] & (emulator->decode_mode == 64 ? UINT64_MAX : UINT32_MAX); return XXEMUL_STATUS_OK;
+        case XXEMUL_ARCH_SPU: *address = xxemul_spu_stack_address(emulator); return XXEMUL_STATUS_OK;
+        case XXEMUL_ARCH_MOS65XX: *address = emulator->mos65xx.sp; return XXEMUL_STATUS_OK;
+        case XXEMUL_ARCH_Z80: *address = xxemul_z80_stack_address(emulator); return XXEMUL_STATUS_OK;
+        case XXEMUL_ARCH_M680X: *address = emulator->m680x.sp; return XXEMUL_STATUS_OK;
     }
     if (emulator->arch == XXEMUL_ARCH_ARM) {
         *address = emulator->arm.sp & (emulator->mode == XXEMUL_MODE_ARM_A64 ? UINT64_MAX : UINT32_MAX);

@@ -555,13 +555,13 @@ static xxemul_status xxemul_arm_decode_current(xxemul *emulator, cdisasm_arm_ins
     }
     if (emulator->mode == XXEMUL_MODE_ARM_T32 && (xxemul_arm_itstate(emulator) & 15u))
         flags.bitmap[CDISASM_ARM_DECODE_FLAGS_OPTION_BITMAP] |= CDISASM_ARM_DECODE_OPTION_IN_IT_BLOCK;
-    decoded_size = cdisasm_arm_decode(CDISASM_ARM_CPU_ANY, xxemul_arm_cdisasm_mode(emulator), code, available, emulator->arm.pc, &flags, instruction);
+    decoded_size = cdisasm_arm_decode(emulator->cpu_id, xxemul_arm_cdisasm_mode(emulator), code, available, emulator->arm.pc, &flags, instruction);
     if (decoded_size == 0u && emulator->mode == XXEMUL_MODE_ARM_A32) {
         uint32_t word = (uint32_t)code[0] | ((uint32_t)code[1] << 8u) | ((uint32_t)code[2] << 16u) | ((uint32_t)code[3] << 24u);
         if ((word & UINT32_C(0x0f7f0ff0)) == UINT32_C(0x010f00d0)) {
             /* Legacy ESIL accepts LDRD [PC,Rm]; decode via R0, then restore PC. */
             code[2] &= 0xf0u;
-            decoded_size = cdisasm_arm_decode(CDISASM_ARM_CPU_ANY, CDISASM_ARM_MODE_A32, code, available, emulator->arm.pc, &flags, instruction);
+            decoded_size = cdisasm_arm_decode(emulator->cpu_id, CDISASM_ARM_MODE_A32, code, available, emulator->arm.pc, &flags, instruction);
             if (decoded_size == 4u && instruction->name_id == CDISASM_ARM_NAME_LDRD && instruction->operand_count == 3u &&
                 instruction->operand[2].type == CDISASM_OPERAND_MEMORY) {
                 instruction->raw_instruction = word;
