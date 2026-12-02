@@ -170,7 +170,11 @@ static xxemul_status win_window_wait_resume(xxemul_windows *p,xxemul_step_info *
     if(got){p->emulator->x86=w->caller;p->emulator->x86.gpr[XXEMUL_X86_RAX]=value;w->active=0;t->blocked=0;if(info)info->next_address=w->caller.ip;return XXEMUL_STATUS_OK;}
     {win_handle *e=win_handle_at(p,w->event);size_t i;int others=0;if(e)e->signaled=0;
      for(i=0;i<WIN_MAX_THREADS;i++)if(i!=p->thread_current&&p->threads[i].active&&!p->threads[i].suspended)others=1;
-     if(!others)return XXEMUL_STATUS_INPUT_REQUIRED;
+     if(!others){ /* Headless quit fallback: no other runnable thread, resume the
+     wait as if WM_QUIT arrived so GetMessage-style loops terminate cleanly. */
+      w->active=0;t->blocked=0;p->emulator->x86=w->caller;
+      p->emulator->x86.gpr[XXEMUL_X86_RAX]=0u;if(info)info->next_address=w->caller.ip;
+      return XXEMUL_STATUS_OK;}
      t->blocked=2;t->deadline=UINT64_MAX;t->wait_count=1;t->wait_handles[0]=w->event;t->wait_all=0;
      return win_thread_yield(p,info);}
 }

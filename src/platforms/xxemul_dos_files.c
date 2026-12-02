@@ -1483,22 +1483,33 @@ static int dos_fcb_filename(const uint8_t *fcb, char *guest)
     return 1;
 }
 
-static uint8_t dos_fcb_open(dos_session *session, uint8_t *fcb)
+static void dos_fcb_set_file_size(uint8_t *fcb, uint32_t size)
+{
+    xxemul_dos_write_word(fcb + 16u, (uint16_t)size);
+    xxemul_dos_write_word(fcb + 18u, (uint16_t)(size >> 16u));
+}
+
+static uint8_t dos_fcb_open(dos_session *session, uint8_t *fcb, int creating)
 {
     char guest[13], host[DOS_MAX_PATH];
     dos_file_metadata metadata;
     dos_fcb_file *file = dos_fcb_find(session, fcb);
     xx_io_device *device;
-    if (!dos_fcb_filename(fcb, guest) || dos_resolve(session, guest, host, sizeof(host), 0) ||
-        !dos_metadata(session, host, &metadata) || (metadata.attributes & 0x10u)) return 0xffu;
+    if (!dos_fcb_filename(fcb, guest) || dos_resolve(session, guest, host, sizeof(host), creating)) return 0xffu;
+    if (!creating && (!dos_metadata(session, host, &metadata) || (metadata.attributes & 0x10u))) return 0xffu;
     if (!file) {
         size_t index;
         for (index = 0; index < DOS_MAX_FCB_FILES && session->fcb_files[index].device; ++index) {}
         if (index == DOS_MAX_FCB_FILES) return 0xffu;
         file = &session->fcb_files[index];
     }
-    device = xx_io_file_open(host, "rb");
+    device = xx_io_file_open(host, creating ? "w+b" : "r+b");
+    if (!device && !creating) device = xx_io_file_open(host, "rb");
     if (!device) return 0xffu;
+    if (creating) {
+        dos_forget_temp_attributes(session, host);
+        if (!dos_metadata(session, host, &metadata)) memset(&metadata, 0, sizeof(metadata));
+    }
     if (file->device) xx_io_close(file->device);
     file->device = device;
     if (++session->next_fcb_token == 0u) ++session->next_fcb_token;
@@ -1507,8 +1518,7 @@ static uint8_t dos_fcb_open(dos_session *session, uint8_t *fcb)
     fcb[0] = 3u; /* C:, the workdir-backed DOS drive */
     xxemul_dos_write_word(fcb + 12u, 0u);
     xxemul_dos_write_word(fcb + 14u, 128u);
-    xxemul_dos_write_word(fcb + 16u, (uint16_t)metadata.size);
-    xxemul_dos_write_word(fcb + 18u, (uint16_t)(metadata.size >> 16u));
+    dos_fcb_set_file_size(fcb, (uint32_t)metadata.size);
     xxemul_dos_write_word(fcb + 20u, metadata.date);
     xxemul_dos_write_word(fcb + 22u, metadata.time);
     memset(fcb + DOS_FCB_TOKEN_OFFSET, 0, 8u);
@@ -1517,62 +1527,108 @@ static uint8_t dos_fcb_open(dos_session *session, uint8_t *fcb)
     return 0u;
 }
 
-static uint8_t dos_fcb_read_block(xxemul *emulator, xx_io_device *file, uint8_t *fcb)
+static uint8_t dos_fcb_delete(dos_session *session, const uint8_t *fcb)
 {
+    char guest[13], host[DOS_MAX_PATH];
+    dos_file_metadata metadata;
+    if (!dos_fcb_filename(fcb, guest) || dos_resolve(session, guest, host, sizeof(host), 0) ||
+        !dos_metadata(session, host, &metadata) || (metadata.attributes & 0x11u) || remove(host) != 0) return 0xffu;
+    dos_forget_temp_attributes(session, host);
+    return 0u;
+}
+
+static void dos_fcb_set_current_record(uint8_t *fcb, uint32_t record)
+{
+    xxemul_dos_write_word(fcb + 12u, (uint16_t)(record / 128u));
+    fcb[32] = (uint8_t)(record % 128u);
+}
+
+static uint8_t dos_fcb_transfer(xxemul *emulator, xx_io_device *file, uint8_t *fcb, uint8_t function)
+{
+    int block = function == 0x27u || function == 0x28u;
+    int writing = function == 0x22u || function == 0x28u;
     uint16_t offset = emulator->dos_dta_offset;
-    uint16_t count = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX];
+    uint16_t count = block ? (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX] : 1u;
     uint16_t record_size = dos_word(fcb + 14u);
     uint32_t wanted = (uint32_t)count * record_size;
     uint32_t record = (uint32_t)dos_word(fcb + 33u) | ((uint32_t)fcb[35] << 16u);
+    int64_t position;
     uint8_t *buffer;
     ssize_t transferred;
-    if (!count) return 0u;
+
+    if (!count && !writing) return 0u;
     if (!record_size || wanted > 0x10000u - (unsigned)offset) return 2u;
     if (record_size < 64u) record |= (uint32_t)fcb[36] << 24u;
-    if (xx_io_seek64(file, (int64_t)record * record_size, SEEK_SET) != 0) {
-        xxemul_x86_set_reg16(emulator, XXEMUL_X86_RCX, 0u);
+    position = (int64_t)record * record_size;
+    if (!block) dos_fcb_set_current_record(fcb, record);
+    if ((writing && (position > DOS_MAX_FILE_SIZE || wanted > DOS_MAX_FILE_SIZE - (uint64_t)position)) ||
+        xx_io_seek64(file, position, SEEK_SET) != 0) {
+        if (block) xxemul_x86_set_reg16(emulator, XXEMUL_X86_RCX, 0u);
         return 1u;
     }
+    if (!count) {
+        /* AH=28h with CX=0 sets the file length to the requested position. */
+        if (xx_io_resize(file, position) != 0) return 1u;
+        dos_fcb_set_file_size(fcb, (uint32_t)position);
+        dos_fcb_set_current_record(fcb, record);
+        return 0u;
+    }
     buffer = (uint8_t *)calloc(wanted, 1u);
-    if (!buffer) return 1u;
-    transferred = xx_io_read(file, buffer, wanted);
-    count = transferred > 0 ? (uint16_t)(((uint32_t)transferred + record_size - 1u) / record_size) : 0u;
-    dos_real_write(emulator, emulator->dos_dta_segment, offset, buffer, (uint32_t)count * record_size);
+    if (!buffer) {
+        if (block) xxemul_x86_set_reg16(emulator, XXEMUL_X86_RCX, 0u);
+        return 1u;
+    }
+    if (writing) {
+        dos_real_read(emulator, emulator->dos_dta_segment, offset, buffer, wanted);
+        transferred = xx_io_write(file, buffer, wanted);
+        count = transferred > 0 ? (uint16_t)((uint32_t)transferred / record_size) : 0u;
+        if (transferred > 0) {
+            uint32_t end = (uint32_t)(position + transferred);
+            uint32_t size = (uint32_t)dos_word(fcb + 16u) | ((uint32_t)dos_word(fcb + 18u) << 16u);
+            if (end > size) dos_fcb_set_file_size(fcb, end);
+        }
+    } else {
+        transferred = xx_io_read(file, buffer, wanted);
+        count = transferred > 0 ? (uint16_t)(((uint32_t)transferred + record_size - 1u) / record_size) : 0u;
+        dos_real_write(emulator, emulator->dos_dta_segment, offset, buffer, (uint32_t)count * record_size);
+    }
     free(buffer);
-    record += count;
-    xxemul_dos_write_word(fcb + 12u, (uint16_t)(record / 128u));
-    fcb[32] = (uint8_t)(record % 128u);
-    xxemul_dos_write_word(fcb + 33u, (uint16_t)record);
-    fcb[35] = (uint8_t)(record >> 16u);
-    if (record_size < 64u) fcb[36] = (uint8_t)(record >> 24u);
-    xxemul_x86_set_reg16(emulator, XXEMUL_X86_RCX, count);
+    if (block) {
+        record += count;
+        dos_fcb_set_current_record(fcb, record);
+        xxemul_dos_write_word(fcb + 33u, (uint16_t)record);
+        fcb[35] = (uint8_t)(record >> 16u);
+        if (record_size < 64u) fcb[36] = (uint8_t)(record >> 24u);
+        xxemul_x86_set_reg16(emulator, XXEMUL_X86_RCX, count);
+    }
     if (transferred == (ssize_t)wanted) return 0u;
-    return transferred > 0 && (uint32_t)transferred % record_size ? 3u : 1u;
+    return !writing && transferred > 0 && (uint32_t)transferred % record_size ? 3u : 1u;
 }
 
-/* FCB services use their own byte result in AL and leave CF alone. The
- * retained file is opened read-only through the ordinary DOS workdir path. */
+/* FCB services return their status in AL and leave CF alone. */
 static uint8_t dos_fcb_interrupt(xxemul *emulator, dos_session *session, uint8_t function)
 {
     uint8_t fcb[DOS_FCB_SIZE];
     uint8_t result;
+    uint8_t missing = function == 0x21u || function == 0x22u || function == 0x27u || function == 0x28u ? 1u : 0xffu;
     uint16_t segment = emulator->x86.segment[XXEMUL_X86_DS];
     uint16_t offset = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
-    if (!session) return function == 0x27u ? 1u : 0xffu;
+    if (!session) return missing;
     dos_real_read(emulator, segment, offset, fcb, 1u);
     if (fcb[0] == 0xffu) offset = (uint16_t)(offset + 7u); /* Extended FCB header. */
     dos_real_read(emulator, segment, offset, fcb, sizeof(fcb));
-    if (function == 0x0fu) {
-        result = dos_fcb_open(session, fcb);
+    if (function == 0x13u) return dos_fcb_delete(session, fcb);
+    if (function == 0x0fu || function == 0x16u) {
+        result = dos_fcb_open(session, fcb, function == 0x16u);
         if (result != 0u) return result;
     } else {
         dos_fcb_file *file = dos_fcb_find(session, fcb);
-        if (!file) return function == 0x27u ? 1u : 0xffu;
+        if (!file) return missing;
         if (function == 0x10u) {
             result = xx_io_close(file->device) == 0 ? 0u : 0xffu;
             file->device = NULL;
             memset(fcb + DOS_FCB_TOKEN_OFFSET, 0, 4u);
-        } else result = dos_fcb_read_block(emulator, file->device, fcb);
+        } else result = dos_fcb_transfer(emulator, file->device, fcb, function);
     }
     dos_real_write(emulator, segment, offset, fcb, sizeof(fcb));
     return result;
@@ -1729,16 +1785,9 @@ xxemul_status xxemul_dos_files_exec(xxemul *emulator)
     dos_real_read(emulator, emulator->x86.segment[XXEMUL_X86_ES], (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX], block, sizeof(block));
     command_offset = dos_word(block + 2u);
     command_segment = dos_word(block + 4u);
-    dos_real_read(emulator, command_segment, command_offset, tail, 1u);
-    if (tail[0] > 126u) {
-        error = 10u;
-        goto fail;
-    }
-    dos_real_read(emulator, command_segment, command_offset, tail, (size_t)tail[0] + 2u);
-    if (tail[tail[0] + 1u] != '\r') {
-        error = 10u;
-        goto fail;
-    }
+    /* DOS EXEC copies the caller's full command buffer into the child PSP.
+     * The child can interpret an application-specific tail. */
+    dos_real_read(emulator, command_segment, command_offset, tail, sizeof(tail));
     for (i = 0; i < 2u; ++i) {
         uint16_t offset = dos_word(block + 6u + i * 4u), segment = dos_word(block + 8u + i * 4u);
         if (offset || segment) dos_real_read(emulator, segment, offset, fcb + i * 16u, 16u);
@@ -1943,14 +1992,7 @@ int xxemul_dos_files_return_to_parent(xxemul *emulator, uint8_t code, xxemul_sta
         *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         return 1;
     }
-    parent = &session->parents[session->depth - 1u];
     dos_real_read(emulator, emulator->psp_segment, 0x0au, vectors, sizeof(vectors));
-    /* A custom termination trampoline needs its own calling convention and
-     * is outside the bounded normal EXEC/return path. Reject before cleanup. */
-    if (dos_word(vectors) != (uint16_t)parent->state.ip || dos_word(vectors + 2u) != parent->state.segment[XXEMUL_X86_CS]) {
-        *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-        return 1;
-    }
     /* Validate the complete chain before freeing any child-owned block. */
     for (;;) {
         uint8_t *mcb = emulator->region_data + ((uint32_t)segment << 4u);
@@ -1994,6 +2036,10 @@ int xxemul_dos_files_return_to_parent(xxemul *emulator, uint8_t code, xxemul_sta
     emulator->x86 = parent->state;
     emulator->mode = parent->mode;
     memcpy(emulator->dos_segments, parent->segments, sizeof(parent->segments));
+    /* DOS restores the parent context, then transfers to the child's saved INT 22h address. */
+    emulator->x86.ip = dos_word(vectors);
+    emulator->x86.segment[XXEMUL_X86_CS] = dos_word(vectors + 2u);
+    emulator->dos_segments[XXEMUL_X86_CS].base = (uint32_t)emulator->x86.segment[XXEMUL_X86_CS] << 4u;
     emulator->psp_segment = parent->psp;
     emulator->dos_dta_segment = parent->dta_segment;
     emulator->dos_dta_offset = parent->dta_offset;
@@ -2043,7 +2089,12 @@ xxemul_status xxemul_dos_files_interrupt(xxemul *emulator, uint8_t function)
     switch (function) {
         case 0x0fu:
         case 0x10u:
-        case 0x27u: {
+        case 0x13u:
+        case 0x16u:
+        case 0x21u:
+        case 0x22u:
+        case 0x27u:
+        case 0x28u: {
             uint8_t result = dos_fcb_interrupt(emulator, session, function);
             emulator->x86.gpr[XXEMUL_X86_RAX] = (emulator->x86.gpr[XXEMUL_X86_RAX] & ~UINT64_C(0xff)) | result;
             error = 0u;

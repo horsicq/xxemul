@@ -668,7 +668,12 @@ xxemul_status xxemul_msdos_interrupt(xxemul *emulator, uint8_t vector)
         }
         case 0x0fu:
         case 0x10u:
-        case 0x27u: return xxemul_dos_files_interrupt(emulator, function);
+        case 0x13u:
+        case 0x16u:
+        case 0x21u:
+        case 0x22u:
+        case 0x27u:
+        case 0x28u: return xxemul_dos_files_interrupt(emulator, function);
         case 0x29u: return xxemul_dos_parse_fcb(emulator);
         case 0x2fu:
             emulator->x86.segment[XXEMUL_X86_ES] = emulator->dos_dta_segment;

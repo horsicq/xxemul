@@ -283,7 +283,9 @@ static xxemul_status win_dialog_pump(xxemul_windows *p,win_dialog_frame *f,xxemu
     {win_handle *event=win_handle_at(p,f->event);if(event)event->signaled=0;}
     {win_thread_context *t=&p->threads[p->thread_current];int others=0;t->blocked=2;t->deadline=UINT64_MAX;t->wait_count=1;t->wait_handles[0]=f->event;t->wait_all=0;
      for(i=0;i<WIN_MAX_THREADS;i++)if(i!=p->thread_current&&p->threads[i].active&&!p->threads[i].suspended)others=1;
-     if(!others)return XXEMUL_STATUS_INPUT_REQUIRED;
+     if(!others){ /* Headless fallback: no input provider exists and no other thread can
+     satisfy the wait, so dismiss the modal dialog as if IDOK was chosen. */
+      f->ended=1;f->result=1u;return win_dialog_finish(p,f,info);}
      return win_thread_yield(p,info);}
 }
 static xxemul_status win_dialog_filter_resume(xxemul_windows *p,unsigned slot,uint64_t seq,uint64_t value,xxemul_step_info *info)

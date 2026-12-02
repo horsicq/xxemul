@@ -39,6 +39,39 @@ static int win_dll_host_path(xxemul_windows *process,const char *name,char *host
     length=strlen(guest);
     {const char *base=guest,*p;for(p=guest;*p;++p)if(*p=='/'||*p=='\\')base=p+1;
      if (!strchr(base,'.')) {if(length+5u>sizeof(guest))return 0;memcpy(guest+length,".dll",5u);}}
+    /* Windows searches the application directory before anything else for
+     * dependent-DLL names. Bare names must also resolve beside the image. */
+    {int bare=1;const char *bp;
+     for(bp=guest;*bp;++bp)if(*bp=='/'||*bp=='\\'){bare=0;break;}
+     if(bare&&process->program_path[0]){
+         char directory[2048],candidate[2048];char *slash;size_t di;
+         if(win_copy(directory,sizeof(directory),process->program_path)){
+             for(di=0;directory[di];++di)if(directory[di]=='\\')directory[di]='/';
+             slash=strrchr(directory,'/');
+             if(slash){
+                 *slash=0;
+#if defined(_WIN32)
+                 if(snprintf(candidate,sizeof(candidate),"%s\\%s",directory,guest)<(int)sizeof(candidate)){
+                     DWORD attributes=GetFileAttributesA(candidate);
+                     if(attributes!=INVALID_FILE_ATTRIBUTES&&!(attributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))
+                         return win_copy(host,capacity,candidate);}
+#else
+                 {struct stat probe;
+                  if(snprintf(candidate,sizeof(candidate),"%s/%s",directory,guest)<(int)sizeof(candidate)&&
+                     stat(candidate,&probe)==0&&S_ISREG(probe.st_mode))
+                      return win_copy(host,capacity,candidate);}
+                 {DIR *dir;struct dirent *item;struct stat info;
+                  dir=opendir(directory);
+                  if(dir){
+                      while((item=readdir(dir))!=NULL){
+                          if(!win_equal(item->d_name,guest))continue;
+                          if(snprintf(candidate,sizeof(candidate),"%s/%s",directory,item->d_name)>=(int)sizeof(candidate))break;
+                          if(lstat(candidate,&info)==0&&S_ISREG(info.st_mode)){closedir(dir);return win_copy(host,capacity,candidate);}
+                          break;}
+                      closedir(dir);}}
+#endif
+             }}}
+    }
     if (!win_guest_path(process,guest,host,capacity)) return 0;
 #if defined(_WIN32)
     {DWORD attributes=GetFileAttributesA(host);
