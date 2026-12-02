@@ -11,6 +11,7 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#include <xxemul/xxemul_audio.h>
 
 static void xxemul_linux_output_bridge(void *context, int descriptor, const void *bytes, size_t size)
 {
@@ -121,6 +122,7 @@ static xxemul *xxemul_allocate_cpu(xxemul_arch arch, xxemul_mode mode, cdisasm_c
     if (arch == XXEMUL_ARCH_X86) {
         emulator->dos_pic_master_offset = 8u;
         emulator->dos_pic_slave_offset = 0x70u;
+        emulator->dos_pit_clocks_per_instruction = XXEMUL_DOS_AUDIO_CLOCKS_PER_INSTRUCTION;
     }
     emulator->region_address = region_address;
     emulator->region_size = region_size;
@@ -141,6 +143,16 @@ static xxemul *xxemul_allocate_cpu(xxemul_arch arch, xxemul_mode mode, cdisasm_c
 xxemul *xxemul_create_empty(xxemul_arch arch, xxemul_mode mode, uint64_t region_address, size_t region_size, xxemul_status *status)
 {
     return xxemul_allocate_cpu(arch, mode, xxemul_default_cpu(arch), region_address, region_size, status);
+}
+
+xxemul_status xxemul_dos_set_clock_quantum(xxemul *emulator, unsigned pit_clocks_per_instruction)
+{
+    if (!emulator || !emulator->dos_mode || emulator->in_step ||
+        pit_clocks_per_instruction < XXEMUL_DOS_AUDIO_HIGH_RATE_CLOCKS_PER_INSTRUCTION ||
+        pit_clocks_per_instruction > XXEMUL_DOS_AUDIO_CLOCKS_PER_INSTRUCTION)
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    emulator->dos_pit_clocks_per_instruction = pit_clocks_per_instruction;
+    return XXEMUL_STATUS_OK;
 }
 
 xxemul *xxemul_create(const xxemul_config *config, xxemul_status *status)
@@ -835,7 +847,13 @@ xxemul_status xxemul_step(xxemul *emulator, xxemul_step_info *info)
         xxemul_bios_advance_clock(emulator);
         /* The dispatcher owns shared interrupt eligibility. Protected DPMI
          * clients use its bounded default-BIOS virtual timer service. */
-        status = xxemul_x86_dos_dispatch_irq0(emulator, info);
+        status = xxemul_x86_dos_dispatch_irqs(emulator, info, 1, NULL);
+    } else if (XXEMUL_ENABLE_MSDOS && status == XXEMUL_STATUS_INPUT_REQUIRED && emulator->dos_mode && emulator->dos_irq1_pending) {
+        /* A BIOS/DOS input call can block at its opcode while a guest INT09
+         * hook is responsible for making the pending key visible to it. */
+        int entered = 0;
+        xxemul_status interrupt_status = xxemul_x86_dos_dispatch_irqs(emulator, info, 0, &entered);
+        if (entered || interrupt_status != XXEMUL_STATUS_OK) status = interrupt_status;
     }
     emulator->in_step = 0;
     return status;

@@ -618,6 +618,8 @@ struct xxemul_windows {
     int32_t thread_priority;
     uint64_t process_affinity;
     uint64_t unhandled_filter;
+    uint64_t process_return; /* kernel32-internal primary return address (0 = legacy runtime thunk) */
+    uint64_t tick_clock; /* emulated-instruction clock feeding GetTickCount/timeGetTime */
     uint64_t tls_values[WIN_MAX_TLS_SLOTS];
     uint32_t tls_count;
     uint8_t tls_allocated[WIN_MAX_TLS_SLOTS], structures_ready, process_initialized, loader_lock_held;
@@ -1687,6 +1689,37 @@ static const char *const win_extra_export_names[] = {
     "_localtime64",
     "_lock_file",
     "_lseeki64",
+    "_mbscat",
+    "_mbschr",
+    "_mbscmp",
+    "_mbscpy",
+    "_mbsdec",
+    "_mbsdup",
+    "_mbsicmp",
+    "_mbsicoll",
+    "_mbsinc",
+    "_mbslen",
+    "_mbslwr",
+    "_mbsnbcmp",
+    "_mbsnbcpy",
+    "_mbsnbicmp",
+    "_mbsnbset",
+    "_mbsncat",
+    "_mbsncmp",
+    "_mbsncpy",
+    "_mbsnextc",
+    "_mbsnicmp",
+    "_mbsninc",
+    "_mbsnset",
+    "_mbspbrk",
+    "_mbsrchr",
+    "_mbsrev",
+    "_mbsset",
+    "_mbsspn",
+    "_mbsspnp",
+    "_mbsstr",
+    "_mbstok",
+    "_mbsupr",
     "_onexit",
     "_open",
     "_read",
@@ -1804,7 +1837,22 @@ static const char *const win_extra_export_names[] = {
     "GetSystemWindowsDirectoryW",
 };
 
-static const char *const win_crt_names[] = {"_controlfp",
+static const char *const win_crt_names[] = {"_mbscmp",
+                                            "_mbsicmp",
+                                            "_mbsnicmp",
+                                            "_mbsncmp",
+                                            "_mbschr",
+                                            "_mbsrchr",
+                                            "_mbspbrk",
+                                            "_mbsstr",
+                                            "_mbstok",
+                                            "_mbslen",
+                                            "_mbscat",
+                                            "_mbscpy",
+                                            "_mbsncpy",
+                                            "_mbslwr",
+                                            "_mbsupr",
+                                            "_controlfp",
                                             "_except_handler3",
                                             "_except_handler4_common",
                                             "_CxxThrowException",
@@ -3010,6 +3058,18 @@ static int win_explicit_module(const char *module)
         if (win_profile_module_equal(module, win_explicit_exports[i].module)) return 1;
     return 0;
 }
+static int win_ordinal_export_module(const char *module)
+{
+    /* Real libraries whose exports are ordinal-addressed by callers.
+     * MFC42/MFC42U are the canonical case; keep the list explicit so generic
+     * modeled DLLs (psapi etc.) stay named-only per generic_ordinal_case. */
+    static const char *const modules[] = {"mfc42.dll", "mfc42u.dll"};
+    size_t i;
+    for (i = 0u; i < sizeof(modules) / sizeof(modules[0]); ++i)
+        if (win_profile_module_equal(module, modules[i])) return 1;
+    return 0;
+}
+
 static int win_strict_exports_module(const char *module)
 {
     size_t i;
@@ -3688,7 +3748,26 @@ static int win_prepare_runtime(xxemul_windows *process, const char *const *argum
         uint64_t initial_sp = stack_top - (word_size == 8u ? 40u : 4u);
         int is_dll = process->image_is_dll;
         if (is_dll && word_size == 4u) initial_sp = stack_top - 16u;
-        if (!win_store(process, initial_sp, (uint8_t)word_size, process->runtime_base + WIN_PROCESS_RETURN_OFFSET)) return 0;
+        {
+            /* Faithful thread-start frame: the primary return address lands
+             * inside kernel32's synthetic image (the BaseThreadInitThunk
+             * caller equivalent) so protector stubs that locate a module by
+             * scanning DOWN from the entry return address find kernel32's
+             * self-consistent PE header instead of falling through to their
+             * own image (UPX Lock 1.0 class, 2026-12-02). Falls back to the
+             * runtime thunk when kernel32 is not loaded. The per-step hook
+             * recognizes process->process_return as well. */
+            uint64_t return_address = process->runtime_base + WIN_PROCESS_RETURN_OFFSET;
+            process->process_return = 0u;
+            if (word_size == 4u) {
+                win_module *k32 = win_find_module(process, "kernel32.dll", 0);
+                if (k32 && k32->live && k32->image_size) {
+                    process->process_return = k32->base + 0x400u;
+                    return_address = process->process_return;
+                }
+            }
+            if (!win_store(process, initial_sp, (uint8_t)word_size, return_address)) return 0;
+        }
         if (is_dll) {
             if (word_size == 8u) {
                 emulator->x86.gpr[XXEMUL_X86_RCX] = process->image_base;
@@ -3699,6 +3778,15 @@ static int win_prepare_runtime(xxemul_windows *process, const char *const *argum
                 return 0;
         }
         emulator->x86.gpr[XXEMUL_X86_RSP] = initial_sp;
+        if (word_size == 4u) {
+            /* Faithful thread-start EBP: on real Windows the entry point runs
+             * with EBP = BaseProcessStart's frame pointer, so protector stubs
+             * that probe [entry_ebp+0xc] expect a mapped stack slot holding a
+             * kernel32 return address (FishPE 1.02/1.16/1.17 class, 2026-12-02).
+             * Alias that slot to the stored return address; a zero EBP turns
+             * the probe into a NULL-deref that walks off the SEH chain. */
+            emulator->x86.gpr[XXEMUL_X86_RBP] = initial_sp - 0xcu;
+        }
     }
     return win_process_initialize_structures(process);
 }
@@ -9880,6 +9968,19 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
             const char *ordinal_name = win_oleaut32_ordinal_name((uint16_t)arg[1]);
             if (ordinal_name != NULL) *result = win_resolve(process, module, ordinal_name);
         }
+        if (module != NULL && *result == 0 && arg[1] > 0 && arg[1] < 0x10000u && win_ordinal_export_module(module)) {
+            /* Libraries that genuinely export by ordinal (MFC42 is the
+             * canonical one) resolve unknown ordinals to a lazy thunk, same
+             * standing as unknown names: their runtime ordinal importers
+             * store the address straight into an IAT and call it (UPX Lock
+             * 1.0 exits when its MFC42!#2976 import comes back NULL). Generic
+             * modeled DLLs keep returning NULL - they have no ordinal table. */
+            if (win_find_module(process, module, 1) != NULL) {
+                char ordinal_label[16];
+                snprintf(ordinal_label, sizeof(ordinal_label), "#%u", (unsigned)(uint16_t)arg[1]);
+                *result = win_resolve(process, module, ordinal_label);
+            }
+        }
         if (*result == 0) process->last_error = 127u;
         return XXEMUL_STATUS_OK;
     }
@@ -12142,10 +12243,16 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "GetTickCount") == 0 || strcmp(name, "GetTickCount64") == 0 || strcmp(name, "timeGetTime") == 0) {
-        process->scheduler_tick += 10u;
-        process->virtual_tick = (uint32_t)process->scheduler_tick;
-        *result = strcmp(name, "GetTickCount64") == 0 ? process->scheduler_tick : process->virtual_tick;
-        if (word_size == 4u && strcmp(name, "GetTickCount64") == 0) process->emulator->x86.gpr[XXEMUL_X86_RDX] = (uint32_t)(process->scheduler_tick >> 32u);
+        /* Windows exposes a coarse (~10-16 ms) wall clock: two calls issued
+         * back to back return the same value, and protectors rely on that
+         * (UPX Lock 1.0 silently exits when two consecutive reads differ).
+         * Report a clock advanced by emulated instructions (tick_clock in
+         * xxemul_windows_try_step), never by the API call itself; the
+         * scheduler keeps scheduler_tick for thread deadlines. */
+        uint64_t clock = 1000u + process->tick_clock / 1000u; /* ~1 tick unit per 1000 emulated instructions (~Windows 10-16 ms granularity) */
+        process->virtual_tick = (uint32_t)clock;
+        *result = strcmp(name, "GetTickCount64") == 0 ? clock : process->virtual_tick;
+        if (word_size == 4u && strcmp(name, "GetTickCount64") == 0) process->emulator->x86.gpr[XXEMUL_X86_RDX] = (uint32_t)(clock >> 32u);
         return XXEMUL_STATUS_OK;
     }
 
@@ -15701,6 +15808,7 @@ static xxemul_status win_thread_yield(xxemul_windows *process, xxemul_step_info 
     }
     ++process->scheduler_tick;
     process->virtual_tick = (uint32_t)process->scheduler_tick;
+    process->tick_clock += 1000u; /* one logical millisecond per scheduling quantum */
     for (;;) {
         uint64_t earliest = UINT64_MAX;
         int active = 0;
@@ -15757,6 +15865,8 @@ static xxemul_status win_thread_yield(xxemul_windows *process, xxemul_step_info 
             return XXEMUL_STATUS_OK;
         }
         if (earliest == UINT64_MAX) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        if (earliest > process->scheduler_tick)
+            process->tick_clock += (earliest - process->scheduler_tick) * 1000u; /* waited time passes on the passive clock too */
         process->scheduler_tick = earliest;
         process->virtual_tick = (uint32_t)earliest;
     }
@@ -15862,6 +15972,7 @@ int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
     int wait_single = 0, wait_multiple = 0;
 
     if (process == NULL || status == NULL) return 0;
+    ++process->tick_clock; /* deterministic instruction clock for GetTickCount */
     *status = win_loader_lock_sync(process);
     if (*status != XXEMUL_STATUS_OK) return 1;
     if (!process->process_initialized && !process->startup_pending && !process->dll_depth &&
@@ -15959,7 +16070,7 @@ int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
         *status = win_seh_return(process, info);
         return 1;
     }
-    if (ip == process->runtime_base + WIN_PROCESS_RETURN_OFFSET) {
+    if (ip == process->runtime_base + WIN_PROCESS_RETURN_OFFSET || (process->process_return && ip == process->process_return)) {
         if (process->main_dll_slot && process->main_dll_complete) {
             process->emulator->halted = 1u;
             process->emulator->exit_code = (uint8_t)process->exit_code;

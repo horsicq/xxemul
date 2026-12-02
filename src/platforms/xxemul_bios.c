@@ -9,11 +9,13 @@
 #define XXEMUL_BIOS_RESET_STUB_OFFSET 0x0150u
 #define XXEMUL_BIOS_RESET_VECTOR_ADDRESS 0xffff0u
 
-/* One deterministic PIT period per4096 completed guest instructions. The
- * hardware request is distinct from the BDA counter maintained by BIOS INT8.
+/* The BIOS PIT divisor gives one period per 4096 completed guest instructions
+ * at the default clock quantum.
+ * Hardware requests are distinct from the BDA counter maintained by BIOS INT8.
  * Reserved F000:0A00/0A80 do not overlap the DOS/DPMI host/callback thunks. */
 #define XXEMUL_BIOS_TIMER_PHYSICAL 0xf0a00u
 #define XXEMUL_BIOS_USER_TIMER_PHYSICAL 0xf0a80u
+#define XXEMUL_BIOS_PIT_RELOAD 65536u
 static const uint8_t bios_timer_code[] = {
     /* STI; save AX/DS; DS=40h; increment 32-bit BDA tick; midnight latch;
      * INT1C; PIC EOI; restore DS/AX; IRET. All real-mode execution is guest
@@ -47,10 +49,9 @@ void xxemul_bios_initialize_vectors(xxemul *emulator)
     bios_iret_vector(memory, 0x15u, XXEMUL_DOS_INT15_THUNK_OFFSET);
     bios_iret_vector(memory, 0x16u, XXEMUL_DOS_INT16_THUNK_OFFSET);
     bios_iret_vector(memory, 0x2fu, XXEMUL_DOS_INT2F_THUNK_OFFSET);
-    /* Host input is queued directly, so the inactive IRQ1 and Ctrl-Break
-     * vectors share a plain IRET entry for callers that save or chain them. */
-    bios_iret_vector(memory, 0x09u, 0x0140u);
-    bios_iret_vector(memory, 0x1bu, 0x0140u);
+    /* A guest hardware hook can chain to the saved BIOS keyboard entry. */
+    bios_iret_vector(memory, 0x09u, XXEMUL_DOS_INT09_THUNK_OFFSET);
+    bios_iret_vector(memory, 0x1bu, 0x0180u);
     memory[(XXEMUL_DOS_ROM_SEGMENT << 4u) + XXEMUL_BIOS_RESET_STUB_OFFSET] = 0xf4u;
     memcpy(memory + XXEMUL_BIOS_RESET_VECTOR_ADDRESS, reset_vector, sizeof(reset_vector));
 }
@@ -58,6 +59,8 @@ void xxemul_bios_initialize_vectors(xxemul *emulator)
 void xxemul_bios_initialize_timer(xxemul *emulator)
 {
     uint8_t *memory = emulator->region_data;
+    emulator->dos_pit0 = (xxemul_pit0){.reload = XXEMUL_BIOS_PIT_RELOAD, .clocks_left = XXEMUL_BIOS_PIT_RELOAD / 2u,
+                                       .mode = 3u, .access = 3u, .output_high = 1u, .write_enabled = 1u};
     memcpy(memory + XXEMUL_BIOS_TIMER_PHYSICAL, bios_timer_code, sizeof(bios_timer_code));
     memory[XXEMUL_BIOS_USER_TIMER_PHYSICAL] = 0xcfu;
     memory[8u * 4u] = 0x00u;
@@ -111,11 +114,94 @@ void xxemul_bios_service_timer(xxemul *emulator)
 void xxemul_bios_advance_clock(xxemul *emulator)
 {
     if (!emulator->dos_mode || emulator->region_address != 0u || emulator->region_size <= 0x470u) return;
-    if (++emulator->dos_timer_instructions < 0x1000u) return;
-    emulator->dos_timer_instructions = 0;
-    /* The8259 coalesces requests while masked, IF-clear or in service.
-     * Only the real BIOS ISR or eligible default DPMI host service updates BDA. */
-    emulator->dos_irq0_pending = 1u;
+    xxemul_pit0 *timer = &emulator->dos_pit0;
+    if (!timer->clocks_left) return; /* Awaiting the complete initial count. */
+    uint32_t clocks = emulator->dos_pit_clocks_per_instruction;
+    while (clocks >= timer->clocks_left) {
+        clocks -= timer->clocks_left;
+        if (timer->mode == 3u) timer->output_high ^= 1u;
+        if (timer->next_reload) {
+            timer->reload = timer->next_reload;
+            timer->next_reload = 0;
+        }
+        /* Mode 2 pulses low for the final clock. Mode 3 switches at each half
+         * period, with an extra high clock for odd counts. Mode 2 rising edges
+         * are handled at the whole-period boundary. */
+        timer->clocks_left = timer->mode == 3u ? (timer->reload + timer->output_high) / 2u : timer->reload;
+        if (timer->output_high) {
+            /* The 8259 coalesces requests while masked, IF-clear or in service. */
+            emulator->dos_irq0_pending = 1u;
+        }
+    }
+    timer->clocks_left -= clocks;
+}
+
+static uint16_t pit0_count(const xxemul_pit0 *timer)
+{
+    uint32_t count = timer->clocks_left;
+    if (timer->mode == 3u && count) {
+        if (timer->output_high && (timer->reload & 1u)) --count;
+        count *= 2u;
+    }
+    return (uint16_t)count;
+}
+
+int xxemul_dos_pit0_in(xxemul *emulator, uint16_t port, uint8_t *value)
+{
+    if (port != 0x40u) return 0;
+    xxemul_pit0 *timer = &emulator->dos_pit0;
+    uint16_t count = timer->latch_valid ? timer->latched_count : pit0_count(timer);
+    *value = (uint8_t)((timer->access == 2u || timer->read_high) ? count >> 8u : count);
+    if (timer->access == 3u && !timer->read_high) timer->read_high = 1u;
+    else timer->read_high = timer->latch_valid = 0u;
+    return 1;
+}
+
+int xxemul_dos_pit0_out(xxemul *emulator, uint16_t port, uint8_t value)
+{
+    xxemul_pit0 *timer = &emulator->dos_pit0;
+    if (port == 0x43u && (value & 0xc0u) == 0) {
+        uint8_t access = (uint8_t)((value >> 4u) & 3u);
+        if (!access) {
+            if (!timer->latch_valid) {
+                timer->latched_count = pit0_count(timer);
+                timer->latch_valid = 1u;
+                timer->read_high = 0u;
+            }
+            return 1;
+        }
+        uint8_t mode = (uint8_t)((value >> 1u) & 7u);
+        if (mode >= 6u) mode = (uint8_t)(mode - 4u);
+        /* Keep the established timer running for control words outside the
+         * binary periodic subset. Their writes must not change its divisor. */
+        timer->write_enabled = (value & 1u) == 0 && (mode == 2u || mode == 3u);
+        if (timer->write_enabled) {
+            timer->access = access;
+            timer->mode = mode;
+            timer->output_high = 1u;
+            timer->clocks_left = timer->next_reload = 0u;
+            timer->write_high = timer->read_high = timer->latch_valid = 0u;
+        }
+        return 1;
+    }
+    if (port != 0x40u) return 0;
+    if (!timer->write_enabled) return 1;
+    if (timer->access == 3u && !timer->write_high) {
+        timer->write_low = value;
+        timer->write_high = 1u;
+        return 1;
+    }
+    uint32_t count = timer->access == 1u ? value : (uint32_t)value << 8u;
+    if (timer->access == 3u) count |= timer->write_low;
+    timer->write_high = 0u;
+    if (!count) count = XXEMUL_BIOS_PIT_RELOAD;
+    if (count == 1u) count = 2u; /* A count of 1 is invalid in modes 2 and 3. */
+    if (timer->clocks_left) timer->next_reload = count;
+    else {
+        timer->reload = count;
+        timer->clocks_left = timer->mode == 3u ? (count + 1u) / 2u : count;
+    }
+    return 1;
 }
 
 static uint8_t xxemul_bios_ah(const xxemul *emulator)
@@ -325,7 +411,11 @@ xxemul_status xxemul_bios_interrupt(xxemul *emulator, uint8_t vector)
                 uint32_t ticks = ((uint32_t)(uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX] << 16u) | (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
                 bios_store_ticks(emulator, ticks % 0x1800b0u);
                 emulator->region_data[0x470u] = 0;
-                emulator->dos_timer_instructions = 0;
+                if (emulator->dos_pit0.reload == XXEMUL_BIOS_PIT_RELOAD && !emulator->dos_pit0.next_reload &&
+                    emulator->dos_pit0.mode == 3u && emulator->dos_pit0.clocks_left) {
+                    emulator->dos_pit0.output_high = 1u;
+                    emulator->dos_pit0.clocks_left = XXEMUL_BIOS_PIT_RELOAD / 2u;
+                }
                 emulator->x86.flags &= ~UINT64_C(1);
                 return XXEMUL_STATUS_OK;
             }

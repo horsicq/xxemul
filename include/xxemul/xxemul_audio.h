@@ -9,7 +9,16 @@ extern "C" {
 #endif
 
 enum { XXEMUL_AUDIO_SAMPLE_RATE = 48000, XXEMUL_AUDIO_CHANNELS = 1 };
-enum { XXEMUL_DOS_AUDIO_PIT_HZ = 1193182, XXEMUL_DOS_AUDIO_CLOCKS_PER_INSTRUCTION = 16 };
+enum {
+    XXEMUL_DOS_AUDIO_PIT_HZ = 1193182,
+    XXEMUL_DOS_AUDIO_CLOCKS_PER_INSTRUCTION = 16,
+    XXEMUL_DOS_AUDIO_HIGH_RATE_CLOCKS_PER_INSTRUCTION = 1
+};
+
+/* Set the PIT clocks advanced per instruction for an active DOS guest.
+ * Valid values are 1 to 16, with a default of 16. Use a smaller quantum
+ * for a high-rate timer interrupt, and pace live playback to the same quantum. */
+XXEMUL_API xxemul_status xxemul_dos_set_clock_quantum(xxemul *emulator, unsigned pit_clocks_per_instruction);
 
 /* A session supplies signed, 16-bit mono PCM. The caller drains it from the
  * emulation thread. On overflow the queue retains the most recent frames.

@@ -37,6 +37,21 @@ typedef struct xxemul_pc_speaker {
     uint8_t write_low;
 } xxemul_pc_speaker;
 
+typedef struct xxemul_pit0 {
+    uint32_t reload;
+    uint32_t next_reload;
+    uint32_t clocks_left;
+    uint16_t latched_count;
+    uint8_t mode;
+    uint8_t access;
+    uint8_t output_high;
+    uint8_t write_enabled;
+    uint8_t write_low;
+    uint8_t write_high;
+    uint8_t read_high;
+    uint8_t latch_valid;
+} xxemul_pit0;
+
 typedef struct xxemul_x86_segment_cache {
     uint32_t base;
     uint32_t limit;
@@ -70,6 +85,7 @@ typedef struct xxemul_dpmi_memory_block {
 #define XXEMUL_DOS_INT10_THUNK_OFFSET 0x0110u
 #define XXEMUL_DOS_INT16_THUNK_OFFSET 0x0120u
 #define XXEMUL_DOS_INT2F_THUNK_OFFSET 0x0130u
+#define XXEMUL_DOS_INT09_THUNK_OFFSET 0x0140u
 #define XXEMUL_DOS_INT15_THUNK_OFFSET 0x0160u
 #define XXEMUL_DOS_INT33_THUNK_OFFSET 0x0170u
 
@@ -88,13 +104,28 @@ typedef struct xxemul_dpmi_transition {
     uint8_t kind, callback, resume_host, vector, real_port92, real_kbc;
 } xxemul_dpmi_transition;
 
+#define XXEMUL_DOS_KBC_QUEUE_CAPACITY 512u
+typedef struct xxemul_kbc_byte {
+    uint16_t bios_key;
+    uint8_t scan;
+} xxemul_kbc_byte;
+
+typedef struct xxemul_dos_keyboard {
+    xxemul_kbc_byte queue[XXEMUL_DOS_KBC_QUEUE_CAPACITY];
+    uint16_t head, count, break_reserve;
+    uint16_t make_slot, make_usage;
+    uint16_t irq_bios_key;
+    uint8_t held[32];
+    uint8_t irq_data_read;
+} xxemul_dos_keyboard;
+
 typedef struct xxemul_dos_mouse_button {
     uint16_t presses, releases;
     uint16_t press_x, press_y, release_x, release_y;
 } xxemul_dos_mouse_button;
 
 typedef struct xxemul_dos_mouse {
-    uint16_t x, y, min_x, min_y, max_x, max_y;
+    uint16_t x, y, min_x, min_y, max_x, max_y, default_max_y;
     int16_t motion_x, motion_y, visibility;
     uint8_t enabled, video_mode, buttons;
     xxemul_dos_mouse_button button[3];
@@ -216,19 +247,22 @@ struct xxemul {
     uint8_t dos_kbc_command;
     uint8_t dos_kbc_data;
     uint8_t dos_kbc_data_ready;
+    xxemul_dos_keyboard dos_keyboard;
     uint8_t dos_pic_master_mask;
     uint8_t dos_pic_slave_mask;
     uint8_t dos_pic_master_stage;
     uint8_t dos_pic_slave_stage;
     uint8_t dos_pic_master_icw4;
+    uint8_t dos_pic_master_read_isr;
     uint8_t dos_pic_slave_icw4;
     uint8_t dos_pic_master_offset;
     uint8_t dos_pic_slave_offset;
     uint8_t dos_vga_retrace;
     uint8_t dos_pit_counter;
+    uint32_t dos_pit_clocks_per_instruction;
+    xxemul_pit0 dos_pit0;
     xxemul_pc_speaker pc_speaker;
     xxemul_audio_state *audio;
-    uint32_t dos_timer_instructions;
     uint32_t dos_cr0;
     uint32_t dos_cr2;
     uint32_t dos_pending_page_fault_error;
@@ -256,7 +290,9 @@ struct xxemul {
     uint8_t dos_dpmi_client32;
     uint8_t dos_irq0_pending;
     uint8_t dos_irq0_in_service;
-    uint8_t dos_irq0_shadow;
+    uint8_t dos_irq1_pending;
+    uint8_t dos_irq1_in_service;
+    uint8_t dos_irq_shadow;
     uint8_t dos_no_8087;
     uint64_t dos_call_next_ip;
     uint8_t dos_context_transfer;
@@ -320,6 +356,9 @@ xxemul *xxemul_create_dos_at(xxemul_dos_format format, const void *image, size_t
 
 xxemul_status xxemul_msdos_interrupt(xxemul *emulator, uint8_t vector);
 xxemul_status xxemul_bios_interrupt(xxemul *emulator, uint8_t vector);
+uint8_t xxemul_dos_keyboard_port_read(xxemul *emulator);
+void xxemul_dos_keyboard_irq_enter(xxemul *emulator);
+void xxemul_dos_keyboard_irq_chain(xxemul *emulator);
 static inline int xxemul_video_is_text(uint8_t mode)
 {
     return mode == 0x02u || mode == 0x03u;
@@ -328,6 +367,8 @@ xxemul_status xxemul_dos_mouse_interrupt(xxemul *emulator);
 void xxemul_dos_mouse_cursor(xxemul *emulator, xxemul_video_cursor *cursor);
 xxemul_status xxemul_x86_dos_read_segment(xxemul *emulator, uint8_t segment, uint32_t offset, void *buffer, uint8_t size);
 void xxemul_bios_advance_clock(xxemul *emulator);
+int xxemul_dos_pit0_in(xxemul *emulator, uint16_t port, uint8_t *value);
+int xxemul_dos_pit0_out(xxemul *emulator, uint16_t port, uint8_t value);
 void xxemul_dos_audio_step(xxemul *emulator);
 int xxemul_dos_speaker_in(xxemul *emulator, uint16_t port, uint8_t *value);
 void xxemul_dos_speaker_out(xxemul *emulator, uint16_t port, uint8_t value);
@@ -346,6 +387,8 @@ void xxemul_video_scroll_text(xxemul *emulator, uint16_t upper_left, uint16_t lo
 void xxemul_video_putc(xxemul *emulator, uint8_t character);
 void xxemul_video_putc_stream(xxemul *emulator, int stream, uint8_t character);
 xxemul_status xxemul_video_set_mode(xxemul *emulator, uint8_t mode);
+void xxemul_dos_video_dimensions(const xxemul *emulator, unsigned *width, unsigned *height);
+void xxemul_vga_reset_attribute_index(xxemul *emulator);
 xxemul_status xxemul_video_pixel(xxemul *emulator, unsigned x, unsigned y, uint8_t *color, int writing);
 int xxemul_vga_planar_transfer(xxemul *emulator, uint32_t physical, void *buffer, size_t size, int writing);
 int xxemul_vga_port_in(xxemul *emulator, uint16_t port, uint8_t *value);
@@ -362,7 +405,7 @@ xxemul_status xxemul_store_integer(xxemul *emulator, uint64_t address, uint8_t s
 
 xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info);
 xxemul_status xxemul_x86_dispatch_pending_page_fault(xxemul *emulator, xxemul_step_info *info, uint64_t fault_ip);
-xxemul_status xxemul_x86_dos_dispatch_irq0(xxemul *emulator, xxemul_step_info *info);
+xxemul_status xxemul_x86_dos_dispatch_irqs(xxemul *emulator, xxemul_step_info *info, int completed, int *entered);
 size_t xxemul_x86_format_current(xxemul *emulator, char *buffer, size_t buffer_size);
 
 xxemul_status xxemul_arm_step(xxemul *emulator, xxemul_step_info *info);

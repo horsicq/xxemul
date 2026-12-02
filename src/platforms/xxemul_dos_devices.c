@@ -27,6 +27,156 @@ static uint8_t get_scan(unsigned key)
     return key < sizeof(keyboard_scan) ? keyboard_scan[key] : 0;
 }
 
+static int keyboard_hooked(const xxemul *emulator)
+{
+    static const uint8_t bios_vector[] = {XXEMUL_DOS_INT09_THUNK_OFFSET & 0xffu, XXEMUL_DOS_INT09_THUNK_OFFSET >> 8u, 0x00, 0xf0};
+    static const uint8_t empty_vector[4] = {0};
+    const uint8_t *entry = emulator->region_data + ((unsigned)emulator->dos_pic_master_offset + 1u) * 4u;
+    return memcmp(entry, bios_vector, sizeof(bios_vector)) && memcmp(entry, empty_vector, sizeof(empty_vector));
+}
+
+static unsigned keyboard_scan_bytes(unsigned key, int pressed, uint8_t bytes[6])
+{
+    uint8_t code = get_scan(key);
+    int extended = (key >= 0x49u && key <= 0x52u) || key == 0x54u || key == 0x58u;
+    switch (key) {
+        case 0x39u: code = 0x3au; break;
+        case 0x44u: code = 0x57u; break;
+        case 0x45u: code = 0x58u; break;
+        case 0x46u:
+            bytes[0] = bytes[2] = 0xe0u;
+            bytes[1] = pressed ? 0x2au : 0xb7u;
+            bytes[3] = pressed ? 0x37u : 0xaau;
+            return 4u;
+        case 0x47u: code = 0x46u; break;
+        case 0x48u: {
+            static const uint8_t pause[] = {0xe1, 0x1d, 0x45, 0xe1, 0x9d, 0xc5};
+            if (!pressed) return 0;
+            memcpy(bytes, pause, sizeof(pause));
+            return sizeof(pause);
+        }
+        case 0x53u: code = 0x45u; break;
+        case 0x65u: code = 0x5du; extended = 1; break;
+        case 0xe0u: case 0xe4u: code = 0x1du; extended = key == 0xe4u; break;
+        case 0xe1u: code = 0x2au; break;
+        case 0xe5u: code = 0x36u; break;
+        case 0xe2u: case 0xe6u: code = 0x38u; extended = key == 0xe6u; break;
+        case 0xe3u: code = 0x5bu; extended = 1; break;
+        case 0xe7u: code = 0x5cu; extended = 1; break;
+        default: break;
+    }
+    if (!code) return 0;
+    if (extended) bytes[0] = 0xe0u;
+    bytes[extended] = pressed ? code : (uint8_t)(code | 0x80u);
+    return extended ? 2u : 1u;
+}
+
+static int keyboard_raw_held(const xxemul_dos_keyboard *keyboard, unsigned key)
+{
+    return key < 256u && (keyboard->held[key >> 3u] & (1u << (key & 7u))) != 0u;
+}
+
+static xxemul_status keyboard_queue_raw(xxemul *emulator, unsigned key, int pressed)
+{
+    xxemul_dos_keyboard *keyboard = &emulator->dos_keyboard;
+    uint8_t bytes[6];
+    unsigned reserve = keyboard->break_reserve, length;
+    int held = keyboard_raw_held(keyboard, key);
+    if (key >= 256u || (!pressed && !held)) return XXEMUL_STATUS_OK;
+    if (pressed && !held) reserve += keyboard_scan_bytes(key, 0, bytes);
+    length = keyboard_scan_bytes(key, pressed, bytes);
+    if (!length) return XXEMUL_STATUS_OK;
+    if (!pressed) reserve -= length;
+    if (keyboard->count + length + reserve > XXEMUL_DOS_KBC_QUEUE_CAPACITY) return XXEMUL_STATUS_LIMIT_REACHED;
+
+    /* A make reserves space for its entire release sequence, including E0.
+     * Masked interrupts or host auto-repeat cannot strand a held guest key. */
+    if (key != 0x48u) {
+        uint8_t mask = (uint8_t)(1u << (key & 7u));
+        if (pressed) keyboard->held[key >> 3u] |= mask;
+        else keyboard->held[key >> 3u] &= (uint8_t)~mask;
+    }
+    keyboard->break_reserve = (uint16_t)reserve;
+    if (!keyboard->count) emulator->dos_irq1_pending = 1u;
+    unsigned tail = 0;
+    for (unsigned i = 0; i < length; ++i) {
+        tail = (keyboard->head + (unsigned)keyboard->count) % XXEMUL_DOS_KBC_QUEUE_CAPACITY;
+        keyboard->queue[tail] = (xxemul_kbc_byte){0, bytes[i]};
+        ++keyboard->count;
+    }
+    if (pressed) {
+        keyboard->make_slot = (uint16_t)(tail + 1u);
+        keyboard->make_usage = (uint16_t)key;
+    }
+    return XXEMUL_STATUS_OK;
+}
+
+uint8_t xxemul_dos_keyboard_port_read(xxemul *emulator)
+{
+    xxemul_dos_keyboard *keyboard = &emulator->dos_keyboard;
+    if (emulator->dos_kbc_data_ready) {
+        emulator->dos_kbc_data_ready = 0u;
+        return emulator->dos_kbc_data;
+    }
+    if (!keyboard->count) return 0;
+    uint8_t scan = keyboard->queue[keyboard->head].scan;
+    if (keyboard->make_slot == keyboard->head + 1u) keyboard->make_slot = 0u;
+    keyboard->head = (uint16_t)((keyboard->head + 1u) % XXEMUL_DOS_KBC_QUEUE_CAPACITY);
+    --keyboard->count;
+    if (emulator->dos_irq1_in_service) keyboard->irq_data_read = 1u;
+    emulator->dos_irq1_pending = keyboard->count != 0u;
+    return scan;
+}
+
+void xxemul_dos_keyboard_irq_enter(xxemul *emulator)
+{
+    xxemul_dos_keyboard *keyboard = &emulator->dos_keyboard;
+    keyboard->irq_data_read = 0u;
+    keyboard->irq_bios_key = keyboard->count ? keyboard->queue[keyboard->head].bios_key : 0u;
+}
+
+void xxemul_dos_keyboard_irq_chain(xxemul *emulator)
+{
+    xxemul_dos_keyboard *keyboard = &emulator->dos_keyboard;
+    if (!emulator->dos_irq1_in_service) return;
+    if (!keyboard->irq_data_read) (void)xxemul_dos_keyboard_port_read(emulator);
+    if (keyboard->irq_bios_key) {
+        /* The BIOS discards a key when its cooked input buffer is full. */
+        (void)xxemul_dos_push_key(emulator, (uint8_t)keyboard->irq_bios_key, (uint8_t)(keyboard->irq_bios_key >> 8u));
+    }
+    emulator->dos_irq1_in_service = 0u;
+}
+
+static void keyboard_reset_raw(xxemul *emulator)
+{
+    for (unsigned key = 0; key < 256u; ++key)
+        if (keyboard_raw_held(&emulator->dos_keyboard, key)) (void)keyboard_queue_raw(emulator, key, 0);
+    emulator->dos_keyboard.make_slot = 0u;
+}
+
+static void keyboard_store_raw_bios(xxemul *emulator, unsigned key, uint8_t ascii, uint8_t scan)
+{
+    xxemul_dos_keyboard *keyboard = &emulator->dos_keyboard;
+    if (keyboard->make_slot && (!key || key == keyboard->make_usage))
+        keyboard->queue[keyboard->make_slot - 1u].bios_key = (uint16_t)((uint16_t)scan << 8u) | ascii;
+}
+
+static uint8_t keyboard_plain_ascii(unsigned key, unsigned modifiers)
+{
+    const int shift = (modifiers & XXEMUL_MOD_SHIFT) != 0;
+    if (key >= 0x04u && key <= 0x1du) {
+        const int upper = shift != ((modifiers & XXEMUL_MOD_CAPS_LOCK) != 0);
+        return (uint8_t)((upper ? 'A' : 'a') + key - 0x04u);
+    }
+    if (key >= 0x1eu && key <= 0x27u)
+        return (uint8_t)(shift ? "!@#$%^&*()"[key - 0x1eu] : "1234567890"[key - 0x1eu]);
+    if (key >= 0x2cu && key <= 0x38u)
+        return (uint8_t)(shift ? " _+{}||:\"~<>?"[key - 0x2cu] : " -=[]\\\\;'`,./"[key - 0x2cu]);
+    if (key >= 0x54u && key <= 0x57u) return (uint8_t)"/*-+"[key - 0x54u];
+    if (key >= 0x59u && key <= 0x63u) return (uint8_t)"1234567890."[key - 0x59u];
+    return key == 0x67u ? '=' : 0;
+}
+
 static uint8_t ascii_scan(uint8_t ascii)
 {
     static const char digits[] = "1234567890", shifted_digits[] = "!@#$%^&*()";
@@ -67,6 +217,11 @@ static xxemul_status keyboard_key(xxemul *emulator, const xxemul_input_event *ev
 {
     unsigned key = event->key, modifiers = event->modifiers;
     uint8_t scan = get_scan(key), ascii = 0;
+    int raw = keyboard_hooked(emulator);
+    if (raw || (!event->pressed && keyboard_raw_held(&emulator->dos_keyboard, key))) {
+        xxemul_status status = keyboard_queue_raw(emulator, key, event->pressed);
+        if (status != XXEMUL_STATUS_OK) return status;
+    }
     keyboard_modifiers(emulator, key, event->pressed, modifiers);
     if (!event->pressed) {
         if (scan == emulator->dos_key_hint) emulator->dos_key_hint = 0;
@@ -95,8 +250,13 @@ static xxemul_status keyboard_key(xxemul *emulator, const xxemul_input_event *ev
             ascii = (uint8_t)(key - 3u);
         } else {
             emulator->dos_key_hint = scan;
+            if (raw) keyboard_store_raw_bios(emulator, key, keyboard_plain_ascii(key, modifiers), scan);
             return XXEMUL_STATUS_OK;
         }
+    }
+    if (raw) {
+        keyboard_store_raw_bios(emulator, key, ascii, scan);
+        return XXEMUL_STATUS_OK;
     }
     return xxemul_dos_push_key(emulator, ascii, scan);
 }
@@ -115,6 +275,11 @@ static xxemul_status keyboard_text(xxemul *emulator, const xxemul_input_event *e
         }
     }
     scan = event->key ? get_scan(event->key) : emulator->dos_key_hint;
+    if (keyboard_hooked(emulator)) {
+        keyboard_store_raw_bios(emulator, event->key, ascii, scan ? scan : ascii_scan(ascii));
+        emulator->dos_key_hint = 0;
+        return XXEMUL_STATUS_OK;
+    }
     xxemul_status status = xxemul_dos_push_key(emulator, ascii, scan ? scan : ascii_scan(ascii));
     if (status == XXEMUL_STATUS_OK) emulator->dos_key_hint = 0;
     return status;
@@ -122,7 +287,9 @@ static xxemul_status keyboard_text(xxemul *emulator, const xxemul_input_event *e
 
 static uint16_t mouse_max_y(const xxemul *emulator)
 {
-    return emulator->video_mode == 0x12u ? 479u : 199u;
+    unsigned width, height;
+    xxemul_dos_video_dimensions(emulator, &width, &height);
+    return xxemul_video_is_text(emulator->video_mode) ? 199u : (uint16_t)(height - 1u);
 }
 
 static uint16_t clamp_position(int64_t position, uint16_t low, uint16_t high)
@@ -133,11 +300,19 @@ static uint16_t clamp_position(int64_t position, uint16_t low, uint16_t high)
 static void mouse_check_mode(xxemul *emulator)
 {
     xxemul_dos_mouse *mouse = &emulator->dos_mouse;
-    if (mouse->video_mode == emulator->video_mode) return;
+    const uint16_t max_y = mouse_max_y(emulator);
+    if (mouse->video_mode == emulator->video_mode) {
+        /* Direct CRTC writes can change the raster while BIOS mode stays 13h. */
+        if (!mouse->min_y && mouse->max_y == mouse->default_max_y)
+            mouse->max_y = max_y;
+        mouse->default_max_y = max_y;
+        mouse->y = clamp_position(mouse->y, mouse->min_y, mouse->max_y);
+        return;
+    }
     mouse->video_mode = emulator->video_mode;
     mouse->min_x = mouse->min_y = 0;
     mouse->max_x = 639u;
-    mouse->max_y = mouse_max_y(emulator);
+    mouse->max_y = mouse->default_max_y = max_y;
     mouse->x = (uint16_t)((mouse->max_x + 1u) / 2u);
     mouse->y = (uint16_t)((mouse->max_y + 1u) / 2u);
 }
@@ -183,10 +358,12 @@ static void mouse_move(xxemul *emulator, const xxemul_input_event *event)
     const int text = xxemul_video_is_text(emulator->video_mode);
     int64_t x = event->x, y = event->y;
     if (event->type == XXEMUL_INPUT_POINTER_ABSOLUTE) {
-        x = clamp_position(x, 0, mode13 ? 319u : 639u);
-        y = clamp_position(y, 0, mode13 ? 199u : 479u);
-        x = x * (mode13 ? 2 : 1) - mouse->x;
-        y = (text ? y * 200 / 480 : y) - mouse->y;
+        unsigned width, height;
+        xxemul_dos_video_dimensions(emulator, &width, &height);
+        x = clamp_position(x, 0, (uint16_t)(width - 1u));
+        y = clamp_position(y, 0, (uint16_t)(height - 1u));
+        x = x * 640 / width - mouse->x;
+        y = (text ? y * 200 / height : y) - mouse->y;
     } else {
         x *= mode13 ? 2 : 1;
     }
@@ -222,6 +399,7 @@ xxemul_status xxemul_dos_device_input(xxemul *emulator, const xxemul_input_event
         case XXEMUL_INPUT_KEY: return keyboard_key(emulator, event);
         case XXEMUL_INPUT_TEXT: return keyboard_text(emulator, event);
         case XXEMUL_INPUT_RESET:
+            keyboard_reset_raw(emulator);
             emulator->dos_hid_modifiers = emulator->dos_key_hint = 0;
             emulator->region_data[0x417u] &= 0xf0u;
             emulator->region_data[0x418u] &= 0xfcu;
@@ -253,8 +431,10 @@ void xxemul_dos_mouse_cursor(xxemul *emulator, xxemul_video_cursor *cursor)
     mouse_check_mode(emulator);
     const int text = xxemul_video_is_text(emulator->video_mode);
     if (!text) *cursor = mouse->shape;
-    cursor->x = emulator->video_mode == 0x13u ? mouse->x / 2u : mouse->x;
-    cursor->y = text ? mouse->y * 480 / 200 : mouse->y;
+    unsigned width, height;
+    xxemul_dos_video_dimensions(emulator, &width, &height);
+    cursor->x = (int32_t)((uint32_t)mouse->x * width / 640u);
+    cursor->y = text ? (int32_t)((uint32_t)mouse->y * height / 200u) : mouse->y;
     cursor->visible = 1;
 }
 
@@ -323,21 +503,24 @@ xxemul_status xxemul_dos_mouse_interrupt(xxemul *emulator)
             }
             break;
         case 0x0005u:
-        case 0x0006u:
-            if (!mouse->enabled || bx >= 3u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        case 0x0006u: {
+            if (!mouse->enabled) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            /* Some callers poll only AX and leave BX unspecified. */
+            xxemul_dos_mouse_button *button = &mouse->button[bx < 3u ? bx : 2u];
             mouse_output(emulator, XXEMUL_X86_RAX, mouse->buttons);
             if (function == 0x0005u) {
-                mouse_output(emulator, XXEMUL_X86_RBX, mouse->button[bx].presses);
-                mouse_output(emulator, XXEMUL_X86_RCX, mouse->button[bx].press_x);
-                mouse_output(emulator, XXEMUL_X86_RDX, mouse->button[bx].press_y);
-                mouse->button[bx].presses = 0;
+                mouse_output(emulator, XXEMUL_X86_RBX, button->presses);
+                mouse_output(emulator, XXEMUL_X86_RCX, button->press_x);
+                mouse_output(emulator, XXEMUL_X86_RDX, button->press_y);
+                button->presses = 0;
             } else {
-                mouse_output(emulator, XXEMUL_X86_RBX, mouse->button[bx].releases);
-                mouse_output(emulator, XXEMUL_X86_RCX, mouse->button[bx].release_x);
-                mouse_output(emulator, XXEMUL_X86_RDX, mouse->button[bx].release_y);
-                mouse->button[bx].releases = 0;
+                mouse_output(emulator, XXEMUL_X86_RBX, button->releases);
+                mouse_output(emulator, XXEMUL_X86_RCX, button->release_x);
+                mouse_output(emulator, XXEMUL_X86_RDX, button->release_y);
+                button->releases = 0;
             }
             break;
+        }
         case 0x0007u:
             if (mouse->enabled) set_mouse_range(&mouse->min_x, &mouse->max_x, &mouse->x, cx, dx);
             break;

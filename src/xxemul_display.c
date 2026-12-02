@@ -11,16 +11,29 @@
 #define XXEMUL_TEXT_ROWS 25u
 #define XXEMUL_TEXT_CELL_HEIGHT 19u
 #define XXEMUL_VGA_PLANAR_MODE 0x12u
+#define XXEMUL_VGA_256_MODE 0x13u
 #define XXEMUL_VGA_PLANE_SIZE 0x10000u
+#define XXEMUL_VGA_CHAIN4 0x08u
 
 struct xxemul_vga_planar {
     uint8_t planes[4][XXEMUL_VGA_PLANE_SIZE];
     uint8_t latch[4];
     uint8_t sequencer[5];
     uint8_t graphics[9];
+    uint8_t crtc[0x19];
+    uint8_t attribute[0x15];
     uint8_t sequencer_index;
     uint8_t graphics_index;
+    uint8_t crtc_index;
+    uint8_t attribute_index, attribute_data;
+    uint8_t miscellaneous;
 };
+
+typedef struct xxemul_vga_scanout {
+    unsigned width, height;
+    unsigned stride, start, split_row;
+    unsigned pan, hud_pan, byte_pan;
+} xxemul_vga_scanout;
 
 static const uint32_t xxemul_vga_colors[16] = {0xff000000u, 0xff0000aau, 0xff00aa00u, 0xff00aaaau, 0xffaa0000u, 0xffaa00aau, 0xffaa5500u, 0xffaaaaaau,
                                                0xff555555u, 0xff5555ffu, 0xff55ff55u, 0xff55ffffu, 0xffff5555u, 0xffff55ffu, 0xffffff55u, 0xffffffffu};
@@ -97,11 +110,84 @@ static uint32_t palette_color(const xxemul *emulator, uint8_t index)
     return dac->initialized ? dac->colors[index & dac->mask] : xxemul_graphics_color(index);
 }
 
+static int unchained_256(const xxemul *emulator)
+{
+    return emulator->video_mode == XXEMUL_VGA_256_MODE && emulator->vga_planar &&
+           !(emulator->vga_planar->sequencer[4] & XXEMUL_VGA_CHAIN4);
+}
+
+static void synchronize_vram(xxemul *emulator, int to_planes)
+{
+    uint8_t *linear = emulator->region_data + XXEMUL_GRAPHICS_BASE;
+    for (unsigned index = 0; index < XXEMUL_VGA_PLANE_SIZE; ++index) {
+        uint8_t *plane_byte = &emulator->vga_planar->planes[index & 3u][index >> 2u];
+        if (to_planes) *plane_byte = linear[index];
+        else linear[index] = *plane_byte;
+    }
+}
+
+static xxemul_vga_scanout scanout_256(const xxemul_vga_planar *vga)
+{
+    const uint8_t *crtc = vga->crtc;
+    const unsigned vertical_end = crtc[0x12] | ((crtc[0x07] & 0x02u) << 7u) | ((crtc[0x07] & 0x40u) << 3u);
+    const unsigned line_compare = crtc[0x18] | ((crtc[0x07] & 0x10u) << 4u) | ((crtc[0x09] & 0x40u) << 3u);
+    const unsigned scanline_repeat = ((crtc[0x09] & 0x1fu) + 1u) * ((crtc[0x09] & 0x80u) ? 2u : 1u);
+    const unsigned address_unit = (crtc[0x14] & 0x40u) ? 4u : (crtc[0x17] & 0x40u) ? 1u : 2u;
+    const unsigned pan = (vga->attribute[0x13] & 0x07u) >> 1u;
+
+    /* Each character-clock group shifts four indexed pels. Display enable
+     * limits visible width independently of the address counter's pitch. */
+    return (xxemul_vga_scanout){
+        .width = ((unsigned)crtc[0x01] + 1u) * 4u,
+        .height = (vertical_end + scanline_repeat) / scanline_repeat,
+        .stride = crtc[0x13] * 2u * address_unit,
+        .start = (((unsigned)crtc[0x0c] << 8u) | crtc[0x0d]) * address_unit,
+        .split_row = (line_compare + scanline_repeat) / scanline_repeat,
+        .pan = pan,
+        .hud_pan = vga->attribute[0x10] & 0x20u ? 0u : pan,
+        .byte_pan = (crtc[0x08] >> 5u) & 3u
+    };
+}
+
+static uint8_t *scanout_256_pixel(xxemul_vga_planar *vga, const xxemul_vga_scanout *scanout, unsigned x, unsigned y)
+{
+    unsigned row_address;
+    if (y < scanout->split_row) {
+        row_address = scanout->start + y * scanout->stride + scanout->byte_pan;
+        x += scanout->pan;
+    } else {
+        row_address = (y - scanout->split_row) * scanout->stride;
+        x += scanout->hud_pan;
+    }
+    return &vga->planes[x & 3u][(row_address + (x >> 2u)) & (XXEMUL_VGA_PLANE_SIZE - 1u)];
+}
+
+void xxemul_dos_video_dimensions(const xxemul *emulator, unsigned *width, unsigned *height)
+{
+    if (unchained_256(emulator)) {
+        const xxemul_vga_scanout scanout = scanout_256(emulator->vga_planar);
+        *width = scanout.width;
+        *height = scanout.height;
+    } else if (emulator->video_mode == XXEMUL_VGA_256_MODE) {
+        *width = 320u;
+        *height = 200u;
+    } else {
+        *width = XXEMUL_DISPLAY_WIDTH;
+        *height = XXEMUL_DISPLAY_HEIGHT;
+    }
+}
+
 xxemul_status xxemul_video_set_mode(xxemul *emulator, uint8_t selection)
 {
     uint8_t mode = selection & 0x7fu;
-    if (!xxemul_video_is_text(mode) && mode != XXEMUL_VGA_PLANAR_MODE && mode != 0x13u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    if (mode == XXEMUL_VGA_PLANAR_MODE) {
+    int was_planar = emulator->video_mode == XXEMUL_VGA_PLANAR_MODE || unchained_256(emulator);
+    if (!xxemul_video_is_text(mode) && mode != XXEMUL_VGA_PLANAR_MODE && mode != XXEMUL_VGA_256_MODE) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if (mode == XXEMUL_VGA_PLANAR_MODE || mode == XXEMUL_VGA_256_MODE) {
+        /* Defaults are the 400-line 256-color scanout with two scans per row.
+         * Mode X programs change these registers after selecting BIOS mode 13h. */
+        static const uint8_t vga_256_crtc[0x19] = {0x5f, 0x4f, 0x50, 0x82, 0x54, 0x80, 0xbf, 0x1f,
+                                                   0x00, 0x41, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                                   0x9c, 0x8e, 0x8f, 0x28, 0x40, 0x96, 0xb9, 0xa3, 0xff};
         xxemul_vga_planar *vga = emulator->vga_planar;
         if (!vga) {
             vga = xx_mem_calloc(1u, sizeof(*vga));
@@ -111,6 +197,8 @@ xxemul_status xxemul_video_set_mode(xxemul *emulator, uint8_t selection)
         xx_mem_zero(vga->latch, sizeof(vga->latch));
         xx_mem_zero(vga->sequencer, sizeof(vga->sequencer));
         xx_mem_zero(vga->graphics, sizeof(vga->graphics));
+        xx_mem_zero(vga->attribute, sizeof(vga->attribute));
+        xx_mem_zero(vga->crtc, sizeof(vga->crtc));
         vga->sequencer[0] = 3u;
         vga->sequencer[1] = 1u;
         vga->sequencer[2] = 0x0fu;
@@ -120,6 +208,20 @@ xxemul_status xxemul_video_set_mode(xxemul *emulator, uint8_t selection)
         vga->graphics[8] = 0xffu;
         vga->sequencer_index = 0u;
         vga->graphics_index = 0u;
+        vga->crtc_index = 0u;
+        vga->attribute_index = 0u;
+        vga->attribute_data = 0u;
+        vga->miscellaneous = 0x63u;
+        if (mode == XXEMUL_VGA_256_MODE) {
+            vga->sequencer[4] |= XXEMUL_VGA_CHAIN4;
+            vga->graphics[5] = 0x40u;
+            vga->attribute[0x10] = 0x41u;
+            memcpy(vga->crtc, vga_256_crtc, sizeof(vga_256_crtc));
+        }
+        if (selection & 0x80u) {
+            if (mode == XXEMUL_VGA_256_MODE && was_planar) synchronize_vram(emulator, 0);
+            if (mode == XXEMUL_VGA_PLANAR_MODE && emulator->video_mode == XXEMUL_VGA_256_MODE && !was_planar) synchronize_vram(emulator, 1);
+        }
     }
     emulator->video_mode = mode;
     emulator->vga_dac.initialized = 0;
@@ -159,10 +261,16 @@ xxemul_status xxemul_video_pixel(xxemul *emulator, unsigned x, unsigned y, uint8
                 else *byte = (uint8_t)((*byte & ~mask) | bit);
             }
         }
-    } else if (emulator->video_mode == 0x13u) {
+    } else if (emulator->video_mode == XXEMUL_VGA_256_MODE) {
         uint8_t *pixel;
-        if (x >= 320u || y >= 200u) return XXEMUL_STATUS_ADDRESS_FAULT;
-        pixel = emulator->region_data + XXEMUL_GRAPHICS_BASE + y * 320u + x;
+        if (unchained_256(emulator)) {
+            const xxemul_vga_scanout scanout = scanout_256(emulator->vga_planar);
+            if (x >= scanout.width || y >= scanout.height) return XXEMUL_STATUS_ADDRESS_FAULT;
+            pixel = scanout_256_pixel(emulator->vga_planar, &scanout, x, y);
+        } else {
+            if (x >= 320u || y >= 200u) return XXEMUL_STATUS_ADDRESS_FAULT;
+            pixel = emulator->region_data + XXEMUL_GRAPHICS_BASE + y * 320u + x;
+        }
         if (writing) *pixel = *color;
         else *color = *pixel;
     } else {
@@ -221,7 +329,8 @@ int xxemul_vga_planar_transfer(xxemul *emulator, uint32_t physical, void *buffer
     uint8_t *bytes = buffer;
     size_t i;
     size_t offset;
-    if (emulator->video_mode != XXEMUL_VGA_PLANAR_MODE || physical < XXEMUL_GRAPHICS_BASE || physical >= XXEMUL_GRAPHICS_BASE + XXEMUL_VGA_PLANE_SIZE) return 0;
+    if ((emulator->video_mode != XXEMUL_VGA_PLANAR_MODE && !unchained_256(emulator)) ||
+        physical < XXEMUL_GRAPHICS_BASE || physical >= XXEMUL_GRAPHICS_BASE + XXEMUL_VGA_PLANE_SIZE) return 0;
     offset = physical - XXEMUL_GRAPHICS_BASE;
     if (size > XXEMUL_VGA_PLANE_SIZE - offset) return 0;
     for (i = 0u; i < size; ++i) {
@@ -231,15 +340,32 @@ int xxemul_vga_planar_transfer(xxemul *emulator, uint32_t physical, void *buffer
     return 1;
 }
 
-static uint8_t *planar_register(xxemul_vga_planar *vga, uint16_t port)
+static uint8_t *indexed_register(xxemul_vga_planar *vga, uint16_t port)
 {
     switch (port) {
+        case 0x3c0u: return &vga->attribute_index;
+        case 0x3c1u: return (vga->attribute_index & 0x1fu) < sizeof(vga->attribute) ? &vga->attribute[vga->attribute_index & 0x1fu] : NULL;
         case 0x3c4u: return &vga->sequencer_index;
         case 0x3c5u: return vga->sequencer_index < sizeof(vga->sequencer) ? &vga->sequencer[vga->sequencer_index] : NULL;
+        case 0x3ccu: return &vga->miscellaneous;
         case 0x3ceu: return &vga->graphics_index;
         case 0x3cfu: return vga->graphics_index < sizeof(vga->graphics) ? &vga->graphics[vga->graphics_index] : NULL;
+        case 0x3b4u:
+        case 0x3d4u: return &vga->crtc_index;
+        case 0x3b5u:
+        case 0x3d5u: return vga->crtc_index < sizeof(vga->crtc) ? &vga->crtc[vga->crtc_index] : NULL;
         default: return NULL;
     }
+}
+
+void xxemul_vga_reset_attribute_index(xxemul *emulator)
+{
+    if (emulator->vga_planar) emulator->vga_planar->attribute_data = 0;
+}
+
+static xxemul_vga_planar *graphics_vga(xxemul *emulator)
+{
+    return emulator->video_mode == XXEMUL_VGA_PLANAR_MODE || emulator->video_mode == XXEMUL_VGA_256_MODE ? emulator->vga_planar : NULL;
 }
 
 static void advance_dac(uint8_t *index, uint8_t *channel)
@@ -265,8 +391,9 @@ int xxemul_vga_port_in(xxemul *emulator, uint16_t port, uint8_t *value)
         }
         return 1;
     }
-    if (emulator->video_mode != XXEMUL_VGA_PLANAR_MODE) return 0;
-    reg = planar_register(emulator->vga_planar, port);
+    xxemul_vga_planar *vga = graphics_vga(emulator);
+    if (!vga) return 0;
+    reg = indexed_register(vga, port);
     if (!reg) return 0;
     *value = *reg;
     return 1;
@@ -298,11 +425,37 @@ int xxemul_vga_port_out(xxemul *emulator, uint16_t port, uint8_t value)
         }
         return 1;
     }
-    if (emulator->video_mode != XXEMUL_VGA_PLANAR_MODE) return 0;
-    reg = planar_register(emulator->vga_planar, port);
+    xxemul_vga_planar *vga = graphics_vga(emulator);
+    if (!vga) return 0;
+    if (port == 0x3c0u) {
+        if (vga->attribute_data) {
+            unsigned index = vga->attribute_index & 0x1fu;
+            if (index < sizeof(vga->attribute)) vga->attribute[index] = value;
+        } else {
+            vga->attribute_index = value & 0x3fu;
+        }
+        vga->attribute_data ^= 1u;
+        return 1;
+    }
+    if (port == 0x3c2u) {
+        vga->miscellaneous = value;
+        return 1;
+    }
+    if (port == 0x3c1u || port == 0x3ccu) return 0;
+    reg = indexed_register(vga, port);
     if (!reg) return 0;
     if (port == 0x3c4u) value &= 7u;
     if (port == 0x3ceu) value &= 0x0fu;
+    if (port == 0x3d4u || port == 0x3b4u) value &= 0x1fu;
+    if ((port == 0x3d5u || port == 0x3b5u) && vga->crtc_index <= 7u && (vga->crtc[0x11] & 0x80u)) {
+        /* Line Compare bit 8 remains writable while timing is protected. */
+        if (vga->crtc_index == 7u) *reg = (uint8_t)((*reg & ~0x10u) | (value & 0x10u));
+        return 1;
+    }
+    if (port == 0x3c5u && vga->sequencer_index == 4u && emulator->video_mode == XXEMUL_VGA_256_MODE &&
+        ((*reg ^ value) & XXEMUL_VGA_CHAIN4)) {
+        synchronize_vram(emulator, (*reg & XXEMUL_VGA_CHAIN4) != 0);
+    }
     *reg = value;
     return 1;
 }
@@ -315,8 +468,9 @@ void xxemul_video_clear(xxemul *emulator)
         xx_mem_zero(emulator->vga_planar->planes, sizeof(emulator->vga_planar->planes));
         return;
     }
-    if (emulator->video_mode == 0x13u) {
-        xx_mem_zero(emulator->region_data + XXEMUL_GRAPHICS_BASE, 320u * 200u);
+    if (emulator->video_mode == XXEMUL_VGA_256_MODE) {
+        xx_mem_zero(emulator->region_data + XXEMUL_GRAPHICS_BASE, XXEMUL_VGA_PLANE_SIZE);
+        if (emulator->vga_planar) xx_mem_zero(emulator->vga_planar->planes, sizeof(emulator->vga_planar->planes));
         return;
     }
     for (cell = 0u; cell < XXEMUL_TEXT_COLUMNS * XXEMUL_TEXT_ROWS; ++cell) {
@@ -424,7 +578,19 @@ xxemul_status xxemul_display_render(xxemul *emulator, uint32_t *pixels, size_t s
         }
         return XXEMUL_STATUS_OK;
     }
-    if (emulator->video_mode == 0x13u) {
+    if (unchained_256(emulator)) {
+        xxemul_vga_planar *vga = emulator->vga_planar;
+        const xxemul_vga_scanout scanout = scanout_256(vga);
+        for (y = 0u; y < XXEMUL_DISPLAY_HEIGHT; ++y) {
+            unsigned source_y = (unsigned)y * scanout.height / XXEMUL_DISPLAY_HEIGHT;
+            for (x = 0u; x < XXEMUL_DISPLAY_WIDTH; ++x) {
+                unsigned source_x = (unsigned)x * scanout.width / XXEMUL_DISPLAY_WIDTH;
+                pixels[y * stride_pixels + x] = palette_color(emulator, *scanout_256_pixel(vga, &scanout, source_x, source_y));
+            }
+        }
+        return XXEMUL_STATUS_OK;
+    }
+    if (emulator->video_mode == XXEMUL_VGA_256_MODE) {
         video = emulator->region_data + XXEMUL_GRAPHICS_BASE;
         for (y = 0u; y < XXEMUL_DISPLAY_HEIGHT; ++y) {
             size_t source_y = y * 200u / XXEMUL_DISPLAY_HEIGHT;
@@ -597,12 +763,27 @@ xxemul_status xxemul_dos_publish_video(xxemul *emulator, xxemul_devices *devices
             frame.stride = XXEMUL_TEXT_COLUMNS * 2u;
             frame.pixels = emulator->region_data + XXEMUL_TEXT_BASE;
             break;
-        case 0x13u:
+        case XXEMUL_VGA_256_MODE:
             frame.format = XXEMUL_VIDEO_INDEX8;
-            frame.width = 320u;
-            frame.height = 200u;
+            if (unchained_256(emulator)) {
+                xxemul_vga_planar *vga = emulator->vga_planar;
+                const xxemul_vga_scanout scanout = scanout_256(vga);
+                uint8_t *scratch = xxemul_devices_video_scratch(devices, (size_t)scanout.width * scanout.height);
+                if (!scratch) return XXEMUL_STATUS_OUT_OF_MEMORY;
+                frame.width = scanout.width;
+                frame.height = scanout.height;
+                frame.pixels = scratch;
+                for (unsigned y = 0u; y < scanout.height; ++y) {
+                    for (unsigned x = 0u; x < scanout.width; ++x) {
+                        scratch[(size_t)y * scanout.width + x] = *scanout_256_pixel(vga, &scanout, x, y);
+                    }
+                }
+            } else {
+                frame.width = 320u;
+                frame.height = 200u;
+                frame.pixels = emulator->region_data + XXEMUL_GRAPHICS_BASE;
+            }
             frame.stride = frame.width;
-            frame.pixels = emulator->region_data + XXEMUL_GRAPHICS_BASE;
             frame.palette_count = 256u;
             break;
         case XXEMUL_VGA_PLANAR_MODE: {

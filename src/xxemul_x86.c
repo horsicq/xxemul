@@ -405,7 +405,7 @@ static xxemul_status xxemul_x86_load_dos_segment(xxemul *emulator, uint8_t segme
     if (status != XXEMUL_STATUS_OK) return status;
     emulator->x86.segment[segment_index] = selector;
     emulator->dos_segments[segment_index] = cache;
-    if (segment_index == XXEMUL_X86_SS && (emulator->dos_cr0 & 1u) == 0u && emulator->in_step) emulator->dos_irq0_shadow = 1u;
+    if (segment_index == XXEMUL_X86_SS && (emulator->dos_cr0 & 1u) == 0u && emulator->in_step) emulator->dos_irq_shadow = 1u;
     if (segment_index == XXEMUL_X86_CS) {
         emulator->mode = (cache.flags & 4u) != 0u ? XXEMUL_MODE_X86_32 : XXEMUL_MODE_X86_16;
     }
@@ -1252,7 +1252,9 @@ static xxemul_status xxemul_x86_decode_current_tracked(xxemul *emulator, cdisasm
         emulator->x86_decode_cache = (xxemul_x86_decode_cache_entry *)xx_mem_calloc(XXEMUL_X86_DECODE_CACHE_SIZE, sizeof(*emulator->x86_decode_cache));
     }
     if (emulator->x86_decode_cache != NULL) {
-        size_t slot = (size_t)((emulator->x86.ip ^ fetch_address ^ (emulator->x86.ip >> 12u)) & (XXEMUL_X86_DECODE_CACHE_SIZE - 1u));
+        /* The fetch address already contains IP. Mixing in its low bits again
+         * aliases adjacent instructions, including both sides of tight loops. */
+        size_t slot = (size_t)((fetch_address ^ (fetch_address >> 12u)) & (XXEMUL_X86_DECODE_CACHE_SIZE - 1u));
         cache_entry = &emulator->x86_decode_cache[slot];
         if (cache_entry->valid && cache_entry->mode == emulator->mode && cache_entry->ip == emulator->x86.ip && cache_entry->fetch_address == fetch_address &&
             cache_entry->available == available && memcmp(&cache_entry->decode_flags, &emulator->decode_flags, sizeof(cache_entry->decode_flags)) == 0 &&
@@ -1464,47 +1466,76 @@ static xxemul_status xxemul_x86_dos_fault_interrupt(xxemul *emulator, uint8_t ve
 }
 
 #if XXEMUL_ENABLE_MSDOS
-xxemul_status xxemul_x86_dos_dispatch_irq0(xxemul *emulator, xxemul_step_info *info)
+static uint8_t xxemul_x86_dos_pic_irr(const xxemul *emulator)
 {
-    uint8_t vector;
-    uint64_t offset, segment, target;
-    xxemul_status status;
+    return (uint8_t)(emulator->dos_irq0_pending | (emulator->dos_irq1_pending << 1u));
+}
 
+static uint8_t xxemul_x86_dos_pic_isr(const xxemul *emulator)
+{
+    return (uint8_t)(emulator->dos_irq0_in_service | (emulator->dos_irq1_in_service << 1u));
+}
+
+static void xxemul_x86_dos_pic_eoi(xxemul *emulator, uint8_t value)
+{
+    /* Fixed priority. A non-specific EOI clears the highest active line. */
+    unsigned irq = value & 0x40u ? value & 7u : emulator->dos_irq0_in_service ? 0u : 1u;
+    if (irq == 0u) emulator->dos_irq0_in_service = 0u;
+    else if (irq == 1u) emulator->dos_irq1_in_service = 0u;
+}
+
+xxemul_status xxemul_x86_dos_dispatch_irqs(xxemul *emulator, xxemul_step_info *info, int completed, int *entered)
+{
     if (!emulator || !emulator->dos_mode || emulator->arch != XXEMUL_ARCH_X86) return XXEMUL_STATUS_INVALID_ARGUMENT;
     /* STI and a successful SS load inhibit interrupts until the following
      * instruction has completed. This runs after each completed instruction. */
-    if (emulator->dos_irq0_shadow) {
-        --emulator->dos_irq0_shadow;
+    if (entered) *entered = 0;
+    if (emulator->dos_irq_shadow) {
+        if (completed) --emulator->dos_irq_shadow;
         return XXEMUL_STATUS_OK;
     }
-    if (!emulator->dos_irq0_pending || emulator->dos_irq0_in_service || (emulator->dos_pic_master_mask & 1u) || !(emulator->x86.flags & XXEMUL_X86_FLAG_IF))
+    if (!(emulator->x86.flags & XXEMUL_X86_FLAG_IF) || emulator->dos_irq0_in_service) return XXEMUL_STATUS_OK;
+    unsigned pending = xxemul_x86_dos_pic_irr(emulator) & ~emulator->dos_pic_master_mask;
+    unsigned irq;
+    if (pending & 1u) irq = 0u;
+    else if ((pending & 2u) && !emulator->dos_irq1_in_service && !emulator->dos_kbc_data_ready) irq = 1u;
+    else return XXEMUL_STATUS_OK;
+
+    uint8_t *request = irq == 0u ? &emulator->dos_irq0_pending : &emulator->dos_irq1_pending;
+    uint8_t *in_service = irq == 0u ? &emulator->dos_irq0_in_service : &emulator->dos_irq1_in_service;
+    if (irq == 1u && !emulator->dos_keyboard.count) {
+        *request = 0u;
         return XXEMUL_STATUS_OK;
+    }
     if ((emulator->dos_cr0 & 1u) != 0u) {
         /* No protected hardware IRQ frame is manufactured. The DPMI host
          * services only its unchanged default real-mode BIOS timer; a custom
          * real handler keeps its request pending until real-mode delivery. */
-        if (xxemul_bios_timer_is_default(emulator)) {
+        if (irq == 0u && completed && xxemul_bios_timer_is_default(emulator)) {
             xxemul_bios_service_timer(emulator);
-            emulator->dos_irq0_pending = 0u;
+            *request = 0u;
         }
         return XXEMUL_STATUS_OK;
     }
-    vector = emulator->dos_pic_master_offset;
-    status = xxemul_load_integer(emulator, (uint64_t)vector * 4u, 2u, &offset);
+    uint8_t vector = (uint8_t)(emulator->dos_pic_master_offset + irq);
+    uint64_t offset, segment, target;
+    xxemul_status status = xxemul_load_integer(emulator, (uint64_t)vector * 4u, 2u, &offset);
     if (status != XXEMUL_STATUS_OK) return status;
     status = xxemul_load_integer(emulator, (uint64_t)vector * 4u + 2u, 2u, &segment);
     if (status != XXEMUL_STATUS_OK) return status;
-    /* An absent vector has no BIOS handler to update the BDA clock. */
+    /* An absent vector cannot deliver a pending interrupt to the guest. */
     if (!offset && !segment) {
-        emulator->dos_irq0_pending = 0u;
+        *request = 0u;
         return XXEMUL_STATUS_OK;
     }
     status = xxemul_x86_dos_fault_interrupt(emulator, vector, emulator->x86.ip, &target);
     if (status != XXEMUL_STATUS_OK) return status;
     emulator->x86.ip = target;
-    emulator->dos_irq0_pending = 0u;
-    emulator->dos_irq0_in_service = 1u;
+    *request = 0u;
+    *in_service = 1u;
+    if (irq == 1u) xxemul_dos_keyboard_irq_enter(emulator);
     if (info) info->next_address = (uint64_t)emulator->dos_segments[XXEMUL_X86_CS].base + target;
+    if (entered) *entered = 1;
     return XXEMUL_STATUS_OK;
 }
 #endif
@@ -3363,21 +3394,22 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             if (instruction.name_id == CDISASM_X86_NAME_IN) {
                 uint64_t in_result = 0u;
                 if (port == 0x92u) in_result = emulator->dos_port_92;
-                else if (port == 0x20u || port == 0xa0u) in_result = 0u;
+                else if (port == 0x20u) in_result = emulator->dos_pic_master_read_isr ? xxemul_x86_dos_pic_isr(emulator) : xxemul_x86_dos_pic_irr(emulator);
+                else if (port == 0xa0u) in_result = 0u;
                 else if (port == 0x21u) in_result = emulator->dos_pic_master_mask;
                 else if (port == 0xa1u) in_result = emulator->dos_pic_slave_mask;
-                else if (port == 0x64u) in_result = emulator->dos_kbc_data_ready ? 1u : 0u;
+                else if (port == 0x64u) in_result = emulator->dos_kbc_data_ready || emulator->dos_keyboard.count ? 1u : 0u;
                 else if (port == 0x60u) {
-                    in_result = emulator->dos_kbc_data_ready ? emulator->dos_kbc_data : 0u;
-                    emulator->dos_kbc_data_ready = 0u;
+                    in_result = xxemul_dos_keyboard_port_read(emulator);
                 } else if (port == 0x3dau || port == 0x3bau) {
                     /* DOS text drivers poll display-disable bit zero as
                      * well as vertical retrace bit three. */
                     static const uint8_t status_cycle[4] = {0u, 1u, 0u, 9u};
+                    xxemul_vga_reset_attribute_index(emulator);
                     in_result = status_cycle[emulator->dos_vga_retrace++ & 3u];
-                } else if (xxemul_dos_speaker_in(emulator, port, &value)) {
+                } else if (xxemul_dos_pit0_in(emulator, port, &value) || xxemul_dos_speaker_in(emulator, port, &value)) {
                     in_result = value;
-                } else if (port == 0x40u || port == 0x41u || port == 0x42u) {
+                } else if (port == 0x41u || port == 0x42u) {
                     in_result = ++emulator->dos_pit_counter;
                 } else if (xxemul_vga_port_in(emulator, port, &value)) {
                     in_result = value;
@@ -3425,10 +3457,13 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                         uint8_t *icw4 = port == 0x20u ? &emulator->dos_pic_master_icw4 : &emulator->dos_pic_slave_icw4;
                         *stage = 1u;
                         *icw4 = value & 1u;
-                        if (port == 0x20u) emulator->dos_irq0_in_service = 0u;
-                    } else if (port == 0x20u && (value & 0x20u) != 0u && ((value & 0x40u) == 0u || (value & 7u) == 0u)) {
-                        /* Non-specific EOI, or specific EOI for IRQ0. */
-                        emulator->dos_irq0_in_service = 0u;
+                        if (port == 0x20u) {
+                            emulator->dos_irq0_in_service = emulator->dos_irq1_in_service = 0u;
+                            emulator->dos_pic_master_read_isr = 0u;
+                        }
+                    } else if (port == 0x20u) {
+                        if (value & 0x20u) xxemul_x86_dos_pic_eoi(emulator, value);
+                        else if ((value & 0x0au) == 0x0au) emulator->dos_pic_master_read_isr = value & 1u;
                     }
                 } else if (port == 0x64u) {
                     if (value == 0xd0u) {
@@ -3449,7 +3484,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     if (instruction.opcode[1].size >= 2u) {
                         xxemul_vga_port_out(emulator, (uint16_t)(port + 1u), (uint8_t)(right >> 8u));
                     }
-                } else {
+                } else if (!xxemul_dos_pit0_out(emulator, port, value)) {
                     xxemul_dos_speaker_out(emulator, port, value);
                 }
             }
@@ -5308,7 +5343,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             break;
         case CDISASM_X86_NAME_STI:
             emulator->x86.flags |= XXEMUL_X86_FLAG_IF;
-            if (emulator->dos_mode && (emulator->dos_cr0 & 1u) == 0u) emulator->dos_irq0_shadow = 1u;
+            if (emulator->dos_mode && (emulator->dos_cr0 & 1u) == 0u) emulator->dos_irq_shadow = 1u;
             status = XXEMUL_STATUS_OK;
             break;
         case CDISASM_X86_NAME_CLD:
@@ -5566,6 +5601,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 break;
             }
             if (emulator->x86.segment[XXEMUL_X86_CS] == XXEMUL_DOS_ROM_SEGMENT) {
+                if (current_ip == XXEMUL_DOS_INT09_THUNK_OFFSET) xxemul_dos_keyboard_irq_chain(emulator);
                 uint8_t vector = xxemul_x86_dos_rom_vector(current_ip);
                 if (vector) {
                     status = xxemul_x86_dos_host_thunk(emulator, vector);

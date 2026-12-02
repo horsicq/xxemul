@@ -8,7 +8,6 @@
 enum {
     AUDIO_CAPACITY = 8192,
     PIT_HZ = XXEMUL_DOS_AUDIO_PIT_HZ,
-    PIT_CLOCKS_PER_INSTRUCTION = XXEMUL_DOS_AUDIO_CLOCKS_PER_INSTRUCTION,
     SPEAKER_LEVEL = 8192
 };
 
@@ -17,6 +16,8 @@ struct xxemul_audio_state {
     size_t read_position;
     size_t length;
     uint32_t sample_fraction;
+    uint32_t pulse_fraction;
+    int32_t pulse_dc;
 };
 
 struct xxemul_audio_wav {
@@ -66,9 +67,26 @@ static void push_sample(xxemul_audio_state *audio, int16_t sample)
 
 static bool speaker_high(const xxemul_pc_speaker *speaker, uint32_t phase)
 {
+    if (speaker->mode == 0u && speaker->access) return speaker->reload && phase >= speaker->reload;
     if (!speaker->reload || !(speaker->flags & 1u)) return true;
     if (speaker->mode == 2u) return phase != speaker->reload - 1u;
     return phase < (speaker->reload + 1u) / 2u;
+}
+
+static uint32_t speaker_advance_phase(const xxemul_pc_speaker *speaker, uint64_t clocks)
+{
+    uint64_t position = speaker->phase + clocks;
+    if (speaker->mode != 0u) return (uint32_t)(position % speaker->reload);
+    if (position < speaker->reload) return (uint32_t)position;
+    /* OUT stays high after terminal count while the counter rolls over. */
+    return speaker->reload + (uint16_t)(position - speaker->reload);
+}
+
+static uint32_t pulse_overlap(uint64_t left, uint64_t right, uint64_t start, uint64_t stop)
+{
+    if (left < start) left = start;
+    if (right > stop) right = stop;
+    return right > left ? (uint32_t)(right - left) : 0u;
 }
 
 static void advance_speaker(xxemul *emulator, uint64_t clocks)
@@ -76,39 +94,67 @@ static void advance_speaker(xxemul *emulator, uint64_t clocks)
     xxemul_pc_speaker *speaker = &emulator->pc_speaker;
     xxemul_audio_state *audio = emulator->audio;
     uint32_t start = speaker->phase;
-    bool clock_speaker = speaker->reload != 0 && (speaker->flags & 1u) != 0;
-    if (clock_speaker) speaker->phase = (uint32_t)((start + clocks) % speaker->reload);
+    bool clock_speaker = speaker->reload && (speaker->flags & 1u);
+    bool speaker_enabled = (speaker->flags & 2u) != 0;
+    if (clock_speaker) speaker->phase = speaker_advance_phase(speaker, clocks);
     if (!audio) return;
 
-    uint64_t scaled = clocks * XXEMUL_AUDIO_SAMPLE_RATE + audio->sample_fraction;
+    uint64_t begin = audio->sample_fraction;
+    uint64_t scaled = clocks * XXEMUL_AUDIO_SAMPLE_RATE + begin;
     uint64_t frames = scaled / PIT_HZ;
     /* Offline capture normally drains each instruction batch. A long idle
      * period can skip obsolete samples without losing oscillator phase. */
     uint64_t first = frames > AUDIO_CAPACITY ? frames - AUDIO_CAPACITY + 1u : 1u;
-    for (uint64_t frame = first; frame <= frames; ++frame) {
-        int16_t sample = 0;
-        if (clock_speaker && (speaker->flags & 2u)) {
-            uint64_t offset = (frame * PIT_HZ - audio->sample_fraction + XXEMUL_AUDIO_SAMPLE_RATE - 1u) / XXEMUL_AUDIO_SAMPLE_RATE;
-            uint32_t phase = (uint32_t)((start + offset) % speaker->reload);
-            sample = speaker_high(speaker, phase) ? SPEAKER_LEVEL : -SPEAKER_LEVEL;
+    if (speaker->mode == 0u && speaker->access) {
+        uint64_t low_clocks = 0;
+        if (speaker_enabled && !speaker_high(speaker, start)) {
+            low_clocks = clocks;
+            if (clock_speaker && low_clocks > speaker->reload - start)
+                low_clocks = speaker->reload - start;
         }
-        push_sample(audio, sample);
+        uint64_t stop = begin + low_clocks * XXEMUL_AUDIO_SAMPLE_RATE;
+        /* Integrate pulse width across the PCM sample interval so short
+         * pulses still contribute. Remove the speaker's DC offset. */
+        for (uint64_t frame = first; frame <= frames; ++frame) {
+            uint64_t end = frame * PIT_HZ;
+            uint32_t low = pulse_overlap(end - PIT_HZ, end, begin, stop);
+            if (frame == 1u) low += audio->pulse_fraction;
+            int32_t level = -(int32_t)((uint64_t)low * SPEAKER_LEVEL * 256u / PIT_HZ);
+            int32_t ac = level - audio->pulse_dc;
+            audio->pulse_dc += ac / 256;
+            push_sample(audio, (int16_t)(ac / 256));
+        }
+        uint32_t low = pulse_overlap(frames * PIT_HZ, scaled, begin, stop);
+        audio->pulse_fraction = frames ? low : audio->pulse_fraction + low;
+    } else {
+        audio->pulse_fraction = 0;
+        audio->pulse_dc = 0;
+        for (uint64_t frame = first; frame <= frames; ++frame) {
+            int16_t sample = 0;
+            if (clock_speaker && speaker_enabled) {
+                uint64_t offset = (frame * PIT_HZ - begin + XXEMUL_AUDIO_SAMPLE_RATE - 1u) / XXEMUL_AUDIO_SAMPLE_RATE;
+                uint32_t phase = (uint32_t)((start + offset) % speaker->reload);
+                sample = speaker_high(speaker, phase) ? SPEAKER_LEVEL : -SPEAKER_LEVEL;
+            }
+            push_sample(audio, sample);
+        }
     }
     audio->sample_fraction = (uint32_t)(scaled % PIT_HZ);
 }
 
 void xxemul_dos_audio_step(xxemul *emulator)
 {
-    advance_speaker(emulator, PIT_CLOCKS_PER_INSTRUCTION);
+    advance_speaker(emulator, emulator->dos_pit_clocks_per_instruction);
 }
 
 void xxemul_audio_idle(xxemul *emulator, size_t instruction_quanta)
 {
     if (!emulator || !emulator->dos_mode || emulator->in_step) return;
     /* Keep intermediate arithmetic in range even with adversarial callers. */
-    const uint64_t max_quanta = (UINT64_MAX / XXEMUL_AUDIO_SAMPLE_RATE - PIT_HZ) / PIT_CLOCKS_PER_INSTRUCTION;
+    const uint32_t quantum = emulator->dos_pit_clocks_per_instruction;
+    const uint64_t max_quanta = (UINT64_MAX / XXEMUL_AUDIO_SAMPLE_RATE - PIT_HZ) / quantum;
     if (instruction_quanta > max_quanta) instruction_quanta = (size_t)max_quanta;
-    advance_speaker(emulator, (uint64_t)instruction_quanta * PIT_CLOCKS_PER_INSTRUCTION);
+    advance_speaker(emulator, (uint64_t)instruction_quanta * quantum);
 }
 
 int xxemul_dos_speaker_in(xxemul *emulator, uint16_t port, uint8_t *value)
@@ -130,7 +176,7 @@ void xxemul_dos_speaker_out(xxemul *emulator, uint16_t port, uint8_t value)
 {
     xxemul_pc_speaker *speaker = &emulator->pc_speaker;
     if (port == 0x61u) {
-        if (!(speaker->flags & 1u) && (value & 1u)) speaker->phase = 0;
+        if (speaker->mode != 0u && !(speaker->flags & 1u) && (value & 1u)) speaker->phase = 0;
         speaker->flags = (uint8_t)(value & 0x0fu);
         return;
     }
@@ -147,7 +193,7 @@ void xxemul_dos_speaker_out(xxemul *emulator, uint16_t port, uint8_t value)
         uint8_t mode = (uint8_t)((value >> 1u) & 7u);
         if (mode >= 6u) mode = (uint8_t)(mode - 4u);
         speaker->mode = mode;
-        speaker->access = (mode == 2u || mode == 3u) && !(value & 1u) ? access : 0u;
+        speaker->access = (mode == 0u || mode == 2u || mode == 3u) && !(value & 1u) ? access : 0u;
         speaker->phase = speaker->reload = 0;
         speaker->latch_valid = speaker->read_high = speaker->write_high = 0;
         return;
