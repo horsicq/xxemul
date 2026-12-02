@@ -238,6 +238,7 @@ xxemul_status xxemul_dpmi_reflect_interrupt(xxemul *emulator, uint8_t vector)
     if (vector == 0x21u || vector == 0x10u || vector == 0x1au || vector == 0x33u) {
         uint16_t ip = dpmi_u16(emulator->region_data + vector * 4u), cs = dpmi_u16(emulator->region_data + vector * 4u + 2u);
         int original = vector == 0x21u ? cs == 0xf000u && ip == 0x100u : vector == 0x10u ? cs == 0xf000u && ip == 0x110u : !cs && !ip;
+        if (vector == 0x33u && cs == XXEMUL_DOS_ROM_SEGMENT && ip == XXEMUL_DOS_INT33_THUNK_OFFSET) original = 1;
         if (!original) return dpmi_begin_reflection(emulator, vector);
     }
     switch (vector) {

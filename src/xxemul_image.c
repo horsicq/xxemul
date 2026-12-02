@@ -73,6 +73,7 @@ static int image_format_enabled(xxemul_image_format format)
         case XXEMUL_IMAGE_MACHO32:
         case XXEMUL_IMAGE_MACHO64: return XXEMUL_ENABLE_DARWIN;
         case XXEMUL_IMAGE_AMIGA_HUNK: return XXEMUL_ENABLE_AMIGAOS;
+        case XXEMUL_IMAGE_OS2_LX: return XXEMUL_ENABLE_OS2;
         default: return 0;
     }
 }
@@ -92,7 +93,7 @@ xxemul *xxemul_create_image_at(xxemul_image_format format, const void *image, si
         status = &local_status;
     }
     *status = XXEMUL_STATUS_INVALID_ARGUMENT;
-    if (format < XXEMUL_IMAGE_COM || format > XXEMUL_IMAGE_AMIGA_HUNK || image == NULL || image_size == 0u || image_size > (size_t)LONG_MAX) {
+    if (format < XXEMUL_IMAGE_COM || format > XXEMUL_IMAGE_OS2_LX || image == NULL || image_size == 0u || image_size > (size_t)LONG_MAX) {
         if (format == XXEMUL_IMAGE_AMIGA_HUNK && image != NULL && image_size == 0u) *status = XXEMUL_STATUS_INVALID_IMAGE;
         return NULL;
     }
@@ -114,6 +115,9 @@ xxemul *xxemul_create_image_at(xxemul_image_format format, const void *image, si
         return NULL;
     }
     switch (format) {
+#if XXEMUL_ENABLE_OS2
+        case XXEMUL_IMAGE_OS2_LX: emulator = xxemul_load_os2_lx((const uint8_t *)image, image_size, io, status); break;
+#endif
 #if XXEMUL_ENABLE_AMIGAOS
         case XXEMUL_IMAGE_AMIGA_HUNK: emulator = xxemul_load_amigahunk(image, image_size, image_base, status); break;
 #endif
@@ -152,7 +156,7 @@ xxemul *xxemul_create_image_file_at(xxemul_image_format format, const char *path
         status = &local_status;
     }
     *status = XXEMUL_STATUS_INVALID_ARGUMENT;
-    if (path == NULL || format < XXEMUL_IMAGE_COM || format > XXEMUL_IMAGE_AMIGA_HUNK) {
+    if (path == NULL || format < XXEMUL_IMAGE_COM || format > XXEMUL_IMAGE_OS2_LX) {
         return NULL;
     }
     if (!image_format_enabled(format)) {

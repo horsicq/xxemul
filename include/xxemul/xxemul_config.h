@@ -46,6 +46,9 @@
 #ifndef XXEMUL_ENABLE_AMIGAOS
 #define XXEMUL_ENABLE_AMIGAOS 1
 #endif
+#ifndef XXEMUL_ENABLE_OS2
+#define XXEMUL_ENABLE_OS2 0
+#endif
 #ifndef XXEMUL_ENABLE_DEX
 #define XXEMUL_ENABLE_DEX 0
 #endif

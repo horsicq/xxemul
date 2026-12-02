@@ -1,6 +1,7 @@
 /* Bounded guest window lifecycle. Callbacks run through the normal instruction
  * engine; queued input never substitutes a branch or a callback result. */
 static xxemul_status win_thread_yield(xxemul_windows *, xxemul_step_info *);
+static win_gui_object *win_device_target(xxemul_windows *process);
 static uint64_t win_window_handle(xxemul_windows *p, const win_gui_object *o)
 { return UINT64_C(0x10000) + (uint64_t)(o - p->gui_objects); }
 static win_gui_object *win_window_at(xxemul_windows *p, uint64_t h)
@@ -170,6 +171,10 @@ static xxemul_status win_window_wait_resume(xxemul_windows *p,xxemul_step_info *
     if(got){p->emulator->x86=w->caller;p->emulator->x86.gpr[XXEMUL_X86_RAX]=value;w->active=0;t->blocked=0;if(info)info->next_address=w->caller.ip;return XXEMUL_STATUS_OK;}
     {win_handle *e=win_handle_at(p,w->event);size_t i;int others=0;if(e)e->signaled=0;
      for(i=0;i<WIN_MAX_THREADS;i++)if(i!=p->thread_current&&p->threads[i].active&&!p->threads[i].suspended)others=1;
+     if(!others&&p->device_enabled&&win_device_target(p)){
+      if(info)info->next_address=p->emulator->x86.ip;
+      return XXEMUL_STATUS_INPUT_REQUIRED;
+     }
      if(!others){ /* Headless quit fallback: no other runnable thread, resume the
      wait as if WM_QUIT arrived so GetMessage-style loops terminate cleanly. */
       w->active=0;t->blocked=0;p->emulator->x86=w->caller;
@@ -630,7 +635,13 @@ static int win_window_call(xxemul_windows *p,const char *name,const uint64_t *ar
         f=win_window_request(p,h,3u);if(f){f->message=msg;f->wparam=wp;f->lparam=lp;}return 1;
     }
     if(win_equal(name,"TranslateMessage")){
-        uint64_t msg;if(!win_load(p,arg[0]+(width==8u?8u:4u),4u,&msg)){*status=XXEMUL_STATUS_ADDRESS_FAULT;return 1;}if(msg>=0x100u&&msg<=0x109u)*status=XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;return 1;
+        uint64_t msg;if(!win_load(p,arg[0]+(width==8u?8u:4u),4u,&msg)){*status=XXEMUL_STATUS_ADDRESS_FAULT;return 1;}
+        if(msg>=0x100u&&msg<=0x109u){
+            /* The display input adapter queues committed text separately. */
+            if(p->device_enabled)*result=msg==0x100u||msg==0x101u||msg==0x104u||msg==0x105u;
+            else *status=XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        }
+        return 1;
     }
     if(win_equal(name,"CreateMenu")||win_equal(name,"CreatePopupMenu")){*result=win_gui_new(p,WIN_GUI_MENU,0u);if(!*result)p->last_error=8u;return 1;}
     if(win_equal(name,"AppendMenuA")||win_equal(name,"AppendMenuW")){

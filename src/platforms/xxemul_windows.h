@@ -4,6 +4,7 @@
 #define XXEMUL_WINDOWS_H
 
 #include "xxemul/xxemul.h"
+#include "xxemul/xxemul_devices.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -32,6 +33,9 @@ int xxemul_windows_try_arm_exception(xxemul_windows *process, const xxemul_arm_s
 uint64_t xxemul_windows_segment_base(const xxemul_windows *process, uint8_t segment_index);
 uint64_t xxemul_windows_teb_address(const xxemul_windows *process);
 uint32_t xxemul_windows_exit_code(const xxemul_windows *process);
+void xxemul_windows_device_enable(xxemul_windows *process);
+xxemul_status xxemul_windows_device_frame(xxemul_windows *process, xxemul_devices *devices);
+xxemul_status xxemul_windows_device_event(xxemul_windows *process, const xxemul_input_event *event);
 /* Guest access policy; debugger/loader reads remain privileged. access is
  * Windows AV parameter 0(read),1(write),8(execute). */
 int xxemul_windows_memory_access(xxemul_windows *, uint64_t, uint64_t, unsigned, int);

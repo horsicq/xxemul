@@ -161,21 +161,24 @@ add_library(xxemul
     src/xxemul.c
     src/xxemul_cpu.c
     src/xxemul_status.c
+    src/xxemul_audio.c
     src/xxemul_display.c
     src/xxemul_image.c)
+target_sources(xxemul PRIVATE include/xxemul/xxemul_devices.h src/xxemul_devices.c)
 foreach(_arch IN LISTS _xxemul_architectures)
     target_sources(xxemul PRIVATE src/xxemul_${_arch}.c)
 endforeach()
 if(XXEMUL_ENABLE_MIPS)
     target_sources(xxemul PRIVATE src/xxemul_mips64.c)
 endif()
-if(XXEMUL_ENABLE_MSDOS OR XXEMUL_ENABLE_AMIGAOS)
+if(XXEMUL_ENABLE_MSDOS OR XXEMUL_ENABLE_AMIGAOS OR XXEMUL_ENABLE_OS2)
     target_sources(xxemul PRIVATE src/platforms/xxemul_host_path.c)
 endif()
 if(XXEMUL_ENABLE_MSDOS)
     target_sources(xxemul PRIVATE
         src/formats/xxemul_com.c src/formats/xxemul_msdos_exe.c
         src/platforms/xxemul_dos_loader.c src/platforms/xxemul_msdos.c
+        src/platforms/xxemul_dos_devices.c
         src/platforms/xxemul_dos_files.c src/platforms/xxemul_bios.c src/platforms/xxemul_dpmi.c)
 endif()
 if(XXEMUL_ENABLE_X86 OR XXEMUL_ENABLE_WINDOWS)
@@ -197,6 +200,9 @@ if(XXEMUL_ENABLE_DARWIN)
 endif()
 if(XXEMUL_ENABLE_AMIGAOS)
     target_sources(xxemul PRIVATE src/formats/xxemul_amigahunk.c src/platforms/xxemul_amigaos.c)
+endif()
+if(XXEMUL_ENABLE_OS2)
+    target_sources(xxemul PRIVATE src/formats/xxemul_os2_lx.c src/platforms/xxemul_os2.c)
 endif()
 add_library(xxemul::xxemul ALIAS xxemul)
 if(XXEMUL_ENABLE_WINDOWS AND XXEMUL_ENABLE_X86)
@@ -339,9 +345,27 @@ if(XXEMUL_BUILD_VIEWER)
 endif()
 
 if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests)
+    add_executable(xxemul_devices_tests tests/test_devices.c)
+    target_link_libraries(xxemul_devices_tests PRIVATE xxemul::xxemul)
+    add_test(NAME xxemul_devices COMMAND xxemul_devices_tests)
     add_executable(xxemul_build_profile_tests tests/test_build_profile.c)
     target_link_libraries(xxemul_build_profile_tests PRIVATE xxemul::xxemul)
     add_test(NAME xxemul_build_profile_tests COMMAND xxemul_build_profile_tests)
+endif()
+
+if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests AND XXEMUL_ENABLE_OS2)
+    add_executable(xxemul_os2_lx_tests tests/test_os2_lx.c)
+    target_link_libraries(xxemul_os2_lx_tests PRIVATE xxemul::xxemul)
+    add_test(NAME xxemul_os2_lx_tests COMMAND xxemul_os2_lx_tests)
+endif()
+
+if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests AND XXEMUL_ENABLE_MSDOS)
+    add_executable(xxemul_dos_audio_tests tests/test_dos_audio.c)
+    target_link_libraries(xxemul_dos_audio_tests PRIVATE xxemul::xxemul)
+    add_test(NAME xxemul_dos_audio_tests COMMAND xxemul_dos_audio_tests)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/dos-audio-run")
+    set_tests_properties(xxemul_dos_audio_tests PROPERTIES TIMEOUT 30
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/dos-audio-run")
 endif()
 
 if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests AND (NOT _xxemul_full_profile OR NOT XXEMUL_CDISASM_EXTRA_OPCODES))

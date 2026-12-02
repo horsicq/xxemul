@@ -46,6 +46,11 @@ typedef void (*xxemul_dex_trace_callback)(void *context, const xxemul_dex_method
  * checked first. */
 typedef int (*xxemul_dex_assignability_callback)(void *context, const char *source_descriptor, const char *destination_descriptor);
 
+/** Optionally model reads of external static fields. Return a failure status
+ * for unknown fields. Values are Dalvik words, wide words, or references as
+ * specified by the field descriptor. */
+typedef xxemul_status (*xxemul_dex_static_field_callback)(void *context, const char *owner, const char *name, const char *descriptor, uint64_t *value);
+
 typedef struct xxemul_dex_vm_config {
     /** Zero selects 100000 instructions per invocation. Includes callees
      * and class initializers. */
@@ -63,6 +68,8 @@ typedef struct xxemul_dex_vm_config {
     void *assignability_context;
     xxemul_dex_intercept_callback intercept_callback;
     void *intercept_context;
+    xxemul_dex_static_field_callback static_field_callback;
+    void *static_field_context;
 } xxemul_dex_vm_config;
 
 typedef struct xxemul_dex_result {
@@ -82,6 +89,13 @@ XXEMUL_API xxemul_dex_vm *xxemul_dex_vm_create(const xxemul_dex_program *program
 XXEMUL_API void xxemul_dex_vm_destroy(xxemul_dex_vm *vm);
 XXEMUL_API xxemul_status xxemul_dex_vm_invoke(xxemul_dex_vm *vm, size_t method_index, const uint32_t *argument_words, size_t argument_word_count,
                                               xxemul_dex_result *result);
+/** An explicit nonzero instruction limit applies to this invocation only.
+ * Zero uses the configured default, as in xxemul_dex_vm_invoke. */
+XXEMUL_API xxemul_status xxemul_dex_vm_invoke_with_limit(xxemul_dex_vm *vm, size_t method_index, const uint32_t *argument_words, size_t argument_word_count,
+                                                         uint64_t instruction_limit, xxemul_dex_result *result);
+/** Look up a defined virtual method on a class or its DEX superclasses.
+ * Returns SIZE_MAX if absent. Defined native or abstract methods may have no code. */
+XXEMUL_API size_t xxemul_dex_vm_find_virtual_method(const xxemul_dex_vm *vm, const char *class_descriptor, const char *name, const char *prototype);
 
 /** Allocate a zero-initialized instance for an explicit host service or
  * entry receiver. Does not run its constructor. References are opaque
@@ -90,6 +104,10 @@ XXEMUL_API xxemul_status xxemul_dex_vm_new_object(xxemul_dex_vm *vm, const char 
 /** Copy bytes into a VM-owned [B array, charged to the VM heap budget. NULL
  * data is valid only for an empty array. Clears reference on failure. */
 XXEMUL_API xxemul_status xxemul_dex_vm_new_byte_array(xxemul_dex_vm *vm, const uint8_t *data, size_t size, uint32_t *reference);
+/** Copy NUL-terminated UTF-8 strings into a VM-owned String[] charged
+ * to the heap budget. A NULL element denotes a Java null, and values may be
+ * NULL when count is zero. Clears reference on failure. */
+XXEMUL_API xxemul_status xxemul_dex_vm_new_string_array(xxemul_dex_vm *vm, const char *const *values, size_t count, uint32_t *reference);
 /** Byte-array access copies bytes without exposing VM storage. Null/invalid
  * handles and out-of-bounds ranges return ADDRESS_FAULT; other object types
  * return INVALID_ARGUMENT. Empty transfers permit NULL data. */

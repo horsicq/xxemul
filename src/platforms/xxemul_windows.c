@@ -681,6 +681,12 @@ struct xxemul_windows {
     win_global_atoms *global_atoms;
     win_gui_object gui_objects[WIN_GUI_OBJECTS];
     uint64_t gui_generation;
+    uint64_t device_window, device_generation;
+    uint32_t *device_pixels;
+    size_t device_pixel_capacity;
+    int32_t device_x, device_y;
+    uint16_t device_modifiers;
+    uint8_t device_enabled, device_buttons, device_keys[256];
     win_hook_state hooks;
     win_gui_class gui_classes[WIN_GUI_CLASSES];
     uint32_t gui_class_sequence;
@@ -3892,6 +3898,7 @@ void xxemul_windows_destroy(xxemul_windows *process)
      * still needs a live owner pointer. Root registries are stored here. */
     if (process->tree_owner) process->process_tree = NULL;
     free(process->memory_pages);
+    free(process->device_pixels);
     for (i = 0u; i < WIN_GUI_DIALOGS; ++i) free(process->dialogs[i].plan);
     for (i = 0u; i < WIN_GUI_OBJECTS; ++i) {
         win_window_properties_release(process, &process->gui_objects[i]);
@@ -16492,3 +16499,5 @@ xxemul_status xxemul_windows_post_input(xxemul_windows *process, uint64_t window
     if (xxemul_windows_invoke_native(process, &call, &result) != XXEMUL_STATUS_OK) return result.status;
     return result.value ? XXEMUL_STATUS_OK : XXEMUL_STATUS_INVALID_ARGUMENT;
 }
+
+#include "xxemul_windows_devices.inc"

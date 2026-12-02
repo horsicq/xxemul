@@ -20,6 +20,7 @@ const char *xxemul_status_string(xxemul_status status)
         case XXEMUL_STATUS_INPUT_REQUIRED: return "keyboard input required";
         case XXEMUL_STATUS_UNSUPPORTED_IMAGE: return "unsupported executable image";
         case XXEMUL_STATUS_BREAKPOINT: return "breakpoint";
+        case XXEMUL_STATUS_UNSUPPORTED_SEGMENTED_IMAGE: return "16-bit LX entries and segmented LX fixups are unsupported";
         default: return "unknown status";
     }
 }

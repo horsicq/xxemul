@@ -1,13 +1,15 @@
 /* Copyright (c) 2026 hors<horsicq@gmail.com> */
 
 #include "xxemul_internal.h"
+#include "xxemul_devices_internal.h"
+
+#include <string.h>
 
 #define XXEMUL_TEXT_BASE 0xb8000u
 #define XXEMUL_GRAPHICS_BASE 0xa0000u
 #define XXEMUL_TEXT_COLUMNS 80u
 #define XXEMUL_TEXT_ROWS 25u
 #define XXEMUL_TEXT_CELL_HEIGHT 19u
-#define XXEMUL_TEXT_TOP ((XXEMUL_DISPLAY_HEIGHT - XXEMUL_TEXT_ROWS * XXEMUL_TEXT_CELL_HEIGHT) / 2u)
 #define XXEMUL_VGA_PLANAR_MODE 0x12u
 #define XXEMUL_VGA_PLANE_SIZE 0x10000u
 
@@ -79,10 +81,26 @@ static uint32_t xxemul_graphics_color(uint8_t index)
     return 0xff000000u | ((uint32_t)red << 16) | ((uint32_t)green << 8) | blue;
 }
 
+static xxemul_vga_dac *vga_dac(xxemul *emulator)
+{
+    xxemul_vga_dac *dac = &emulator->vga_dac;
+    if (!dac->initialized) {
+        *dac = (xxemul_vga_dac){.initialized = 1, .mask = 0xffu};
+        for (unsigned i = 0; i < 256u; ++i) dac->colors[i] = xxemul_graphics_color((uint8_t)i);
+    }
+    return dac;
+}
+
+static uint32_t palette_color(const xxemul *emulator, uint8_t index)
+{
+    const xxemul_vga_dac *dac = &emulator->vga_dac;
+    return dac->initialized ? dac->colors[index & dac->mask] : xxemul_graphics_color(index);
+}
+
 xxemul_status xxemul_video_set_mode(xxemul *emulator, uint8_t selection)
 {
     uint8_t mode = selection & 0x7fu;
-    if (mode != 0x03u && mode != XXEMUL_VGA_PLANAR_MODE && mode != 0x13u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if (!xxemul_video_is_text(mode) && mode != XXEMUL_VGA_PLANAR_MODE && mode != 0x13u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     if (mode == XXEMUL_VGA_PLANAR_MODE) {
         xxemul_vga_planar *vga = emulator->vga_planar;
         if (!vga) {
@@ -104,6 +122,7 @@ xxemul_status xxemul_video_set_mode(xxemul *emulator, uint8_t selection)
         vga->graphics_index = 0u;
     }
     emulator->video_mode = mode;
+    emulator->vga_dac.initialized = 0;
     emulator->cursor_row = 0u;
     emulator->cursor_column = 0u;
     if (!(selection & 0x80u)) xxemul_video_clear(emulator);
@@ -223,9 +242,29 @@ static uint8_t *planar_register(xxemul_vga_planar *vga, uint16_t port)
     }
 }
 
-int xxemul_vga_planar_in(const xxemul *emulator, uint16_t port, uint8_t *value)
+static void advance_dac(uint8_t *index, uint8_t *channel)
+{
+    if (++*channel == 3u) {
+        *channel = 0;
+        ++*index;
+    }
+}
+
+int xxemul_vga_port_in(xxemul *emulator, uint16_t port, uint8_t *value)
 {
     const uint8_t *reg;
+    if (port >= 0x3c6u && port <= 0x3c9u) {
+        xxemul_vga_dac *dac = vga_dac(emulator);
+        if (port == 0x3c6u) *value = dac->mask;
+        if (port == 0x3c7u) *value = dac->reading ? 3u : 0u;
+        if (port == 0x3c8u) *value = dac->write_index;
+        if (port == 0x3c9u) {
+            unsigned component = (dac->colors[dac->read_index] >> (16u - 8u * dac->read_channel)) & 0xffu;
+            *value = (uint8_t)((component * 63u + 127u) / 255u);
+            advance_dac(&dac->read_index, &dac->read_channel);
+        }
+        return 1;
+    }
     if (emulator->video_mode != XXEMUL_VGA_PLANAR_MODE) return 0;
     reg = planar_register(emulator->vga_planar, port);
     if (!reg) return 0;
@@ -233,9 +272,32 @@ int xxemul_vga_planar_in(const xxemul *emulator, uint16_t port, uint8_t *value)
     return 1;
 }
 
-int xxemul_vga_planar_out(xxemul *emulator, uint16_t port, uint8_t value)
+int xxemul_vga_port_out(xxemul *emulator, uint16_t port, uint8_t value)
 {
     uint8_t *reg;
+    if (port >= 0x3c6u && port <= 0x3c9u) {
+        xxemul_vga_dac *dac = vga_dac(emulator);
+        if (port == 0x3c6u) dac->mask = value;
+        if (port == 0x3c7u) {
+            dac->read_index = value;
+            dac->read_channel = 0;
+            dac->reading = 1;
+        }
+        if (port == 0x3c8u) {
+            dac->write_index = value;
+            dac->write_channel = 0;
+            dac->reading = 0;
+        }
+        if (port == 0x3c9u) {
+            unsigned shift = 16u - 8u * dac->write_channel;
+            uint32_t *color = &dac->colors[dac->write_index];
+            uint32_t component = value & 0x3fu;
+            component = (component << 2u) | (component >> 4u);
+            *color = (*color & ~(UINT32_C(0xff) << shift)) | (component << shift);
+            advance_dac(&dac->write_index, &dac->write_channel);
+        }
+        return 1;
+    }
     if (emulator->video_mode != XXEMUL_VGA_PLANAR_MODE) return 0;
     reg = planar_register(emulator->vga_planar, port);
     if (!reg) return 0;
@@ -357,7 +419,7 @@ xxemul_status xxemul_display_render(xxemul *emulator, uint32_t *pixels, size_t s
             for (x = 0u; x < XXEMUL_DISPLAY_WIDTH; ++x) {
                 size_t offset = y * (XXEMUL_DISPLAY_WIDTH / 8u) + x / 8u;
                 uint8_t mask = (uint8_t)(0x80u >> (x & 7u));
-                pixels[y * stride_pixels + x] = xxemul_vga_colors[planar_pixel(emulator->vga_planar, offset, mask)];
+                pixels[y * stride_pixels + x] = palette_color(emulator, planar_pixel(emulator->vga_planar, offset, mask));
             }
         }
         return XXEMUL_STATUS_OK;
@@ -367,7 +429,7 @@ xxemul_status xxemul_display_render(xxemul *emulator, uint32_t *pixels, size_t s
         for (y = 0u; y < XXEMUL_DISPLAY_HEIGHT; ++y) {
             size_t source_y = y * 200u / XXEMUL_DISPLAY_HEIGHT;
             for (x = 0u; x < XXEMUL_DISPLAY_WIDTH; ++x) {
-                pixels[y * stride_pixels + x] = xxemul_graphics_color(video[source_y * 320u + x / 2u]);
+                pixels[y * stride_pixels + x] = palette_color(emulator, video[source_y * 320u + x / 2u]);
             }
         }
         return XXEMUL_STATUS_OK;
@@ -377,37 +439,197 @@ xxemul_status xxemul_display_render(xxemul *emulator, uint32_t *pixels, size_t s
 
 xxemul_status xxemul_display_render_text(const uint8_t *cells, uint32_t *pixels, size_t stride_pixels)
 {
-    size_t x;
-    size_t y;
-    if (!cells || !pixels || stride_pixels < XXEMUL_DISPLAY_WIDTH || stride_pixels > SIZE_MAX / sizeof(*pixels) / XXEMUL_DISPLAY_HEIGHT) {
-        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    const xxemul_video_frame frame = {
+        .format = XXEMUL_VIDEO_TEXT_VGA,
+        .width = XXEMUL_TEXT_COLUMNS, .height = XXEMUL_TEXT_ROWS,
+        .stride = XXEMUL_TEXT_COLUMNS * 2u, .pixels = cells
+    };
+    return xxemul_video_render_argb(&frame, pixels, stride_pixels, NULL, NULL);
+}
+
+static int text_pixel(uint8_t character, unsigned x, unsigned y)
+{
+#define BOX(n, e, s, w) (((n) << 6) | ((e) << 4) | ((s) << 2) | (w))
+    static const uint8_t connections[] = {
+        BOX(1,0,1,0), BOX(1,0,1,1), BOX(1,0,1,2), BOX(2,0,2,1), BOX(0,0,2,1),
+        BOX(0,0,1,2), BOX(2,0,2,2), BOX(2,0,2,0), BOX(0,0,2,2), BOX(2,0,0,2),
+        BOX(2,0,0,1), BOX(1,0,0,2), BOX(0,0,1,1), BOX(1,1,0,0), BOX(1,1,0,1),
+        BOX(0,1,1,1), BOX(1,1,1,0), BOX(0,1,0,1), BOX(1,1,1,1), BOX(1,2,1,0),
+        BOX(2,1,2,0), BOX(2,2,0,0), BOX(0,2,2,0), BOX(2,2,0,2), BOX(0,2,2,2),
+        BOX(2,2,2,0), BOX(0,2,0,2), BOX(2,2,2,2), BOX(1,2,0,2), BOX(2,1,0,1),
+        BOX(0,2,1,2), BOX(0,1,2,1), BOX(2,1,0,0), BOX(1,2,0,0), BOX(0,2,1,0),
+        BOX(0,1,2,0), BOX(2,1,2,1), BOX(1,2,1,2), BOX(1,0,0,1), BOX(0,1,1,0)
+    };
+#undef BOX
+    const unsigned center_y = XXEMUL_TEXT_CELL_HEIGHT / 2u;
+    if (character >= 0xb3u && character <= 0xdau) {
+        const unsigned sides = connections[character - 0xb3u];
+        const unsigned north = sides >> 6u, east = (sides >> 4u) & 3u;
+        const unsigned south = (sides >> 2u) & 3u, west = sides & 3u;
+        const unsigned vertical = x == 3u ? 1u : (x == 2u || x == 4u) ? 2u : 0u;
+        const unsigned horizontal = y == center_y ? 1u : (y + 1u == center_y || y == center_y + 1u) ? 2u : 0u;
+        return (vertical && ((vertical == north && y <= center_y + (east == 2u || west == 2u)) ||
+                             (vertical == south && y + (east == 2u || west == 2u) >= center_y))) ||
+               (horizontal && ((horizontal == west && x <= 3u + (north == 2u || south == 2u)) ||
+                               (horizontal == east && x + (north == 2u || south == 2u) >= 3u)));
     }
-    for (y = 0u; y < XXEMUL_DISPLAY_HEIGHT; ++y) {
-        for (x = 0u; x < XXEMUL_DISPLAY_WIDTH; ++x) {
+
+    switch (character) {
+    case 0xb0: return (x & 1u) == 0u && (y & 1u) == 0u;
+    case 0xb1: return ((x + y) & 1u) == 0u;
+    case 0xb2: return (x & 1u) != 0u || (y & 1u) != 0u;
+    case 0xdb: return 1;
+    case 0xdc: return y >= center_y;
+    case 0xdd: return x < 4u;
+    case 0xde: return x >= 4u;
+    case 0xdf: return y < center_y;
+    default:
+        if (character < 32u || character > 126u) character = '?';
+        if (x < 1u || x > 5u || y < 2u || y >= 17u) return 0;
+        return (xxemul_font[character - 32u][(y - 2u) * 7u / 15u] & (1u << (5u - x))) != 0u;
+    }
+}
+
+static void render_text(const xxemul_video_frame *frame, uint32_t *pixels, size_t stride, unsigned width, unsigned height)
+{
+    const uint8_t *cells = frame->pixels;
+    unsigned cell_height = frame->height * XXEMUL_TEXT_CELL_HEIGHT;
+    unsigned top = (height - cell_height) / 2u;
+    for (unsigned y = 0; y < height; ++y) {
+        uint32_t *row = pixels + y * stride;
+        for (unsigned x = 0; x < width; ++x) {
             uint32_t color = xxemul_vga_colors[0];
-            if (y >= XXEMUL_TEXT_TOP && y < XXEMUL_TEXT_TOP + XXEMUL_TEXT_ROWS * XXEMUL_TEXT_CELL_HEIGHT) {
-                size_t cell_y = (y - XXEMUL_TEXT_TOP) / XXEMUL_TEXT_CELL_HEIGHT;
-                size_t cell_x = x / 8u;
-                size_t cell = (cell_y * 80u + cell_x) * 2u;
+            if (y >= top && y < top + cell_height) {
+                unsigned text_y = y - top;
+                size_t cell = (text_y / XXEMUL_TEXT_CELL_HEIGHT) * frame->stride + (x / 8u) * 2u;
                 uint8_t character = cells[cell];
                 uint8_t attribute = cells[cell + 1u];
-                size_t local_x = x % 8u;
-                size_t local_y = (y - XXEMUL_TEXT_TOP) % XXEMUL_TEXT_CELL_HEIGHT;
-                uint8_t glyph_row;
+                unsigned local_x = x % 8u;
+                unsigned local_y = text_y % XXEMUL_TEXT_CELL_HEIGHT;
 
-                color = xxemul_vga_colors[(attribute >> 4) & 7u];
-                if (character < 32u || character > 126u) {
-                    character = '?';
-                }
-                if (local_x >= 1u && local_x <= 5u && local_y >= 2u && local_y < 17u) {
-                    glyph_row = xxemul_font[character - 32u][(local_y - 2u) * 7u / 15u];
-                    if ((glyph_row & (1u << (5u - local_x))) != 0u) {
-                        color = xxemul_vga_colors[attribute & 15u];
-                    }
-                }
+                unsigned index = text_pixel(character, local_x, local_y) ? attribute & 15u : (attribute >> 4) & 7u;
+                color = xxemul_vga_colors[index];
             }
-            pixels[y * stride_pixels + x] = color;
+            row[x] = color;
         }
     }
+}
+
+static void render_cursor(const xxemul_video_cursor *cursor, uint32_t *pixels, size_t stride, unsigned width, unsigned height)
+{
+    static const char shape[][10] = {
+        "X        ", "XX       ", "XOX      ", "XOOX     ", "XOOOX    ", "XOOOOX   ", "XOOOOOX  ",
+        "XOOOOOOX ", "XOOOOXXXX", "XOOXOX   ", "XOX XOX  ", "XX  XOX  ", "X    XX  "
+    };
+    const int64_t origin_x = (int64_t)cursor->x - cursor->hotspot_x;
+    const int64_t origin_y = (int64_t)cursor->y - cursor->hotspot_y;
+    if (cursor->shape == XXEMUL_VIDEO_CURSOR_MONO_MASKS) {
+        for (unsigned y = 0; y < 16u; ++y) {
+            int64_t row = origin_y + y;
+            if (row < 0 || row >= height) continue;
+            for (unsigned x = 0; x < 16u; ++x) {
+                const int64_t column = origin_x + x;
+                if (column < 0 || column >= width) continue;
+                const uint16_t bit = (uint16_t)(0x8000u >> x);
+                const int keep = (cursor->and_mask[y] & bit) != 0;
+                const int invert = (cursor->xor_mask[y] & bit) != 0;
+                uint32_t *pixel = pixels + (size_t)row * stride + (size_t)column;
+                if (!keep) *pixel = invert ? 0xffffffffu : 0xff000000u;
+                else if (invert) *pixel ^= 0x00ffffffu;
+            }
+        }
+        return;
+    }
+    for (unsigned y = 0; y < sizeof(shape) / sizeof(*shape); ++y) {
+        int64_t row = origin_y + y;
+        if (row < 0 || row >= height) continue;
+        for (unsigned x = 0; x < sizeof(*shape) - 1u; ++x) {
+            int64_t column = origin_x + x;
+            if (column < 0 || column >= width || shape[y][x] == ' ') continue;
+            pixels[(size_t)row * stride + (size_t)column] = shape[y][x] == 'X' ? 0xff000000u : 0xffffffffu;
+        }
+    }
+}
+
+xxemul_status xxemul_video_render_argb(const xxemul_video_frame *frame, uint32_t *pixels, size_t stride,
+                                      unsigned *out_width, unsigned *out_height)
+{
+    unsigned width, height;
+    const uint8_t *source;
+    if (!pixels || xxemul_video_frame_output_size(frame, &width, &height) != XXEMUL_STATUS_OK || !xxemul_video_row_bytes(frame) ||
+        stride < width || stride > SIZE_MAX / sizeof(uint32_t) / height) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    source = frame->pixels;
+    switch (frame->format) {
+        case XXEMUL_VIDEO_TEXT_VGA:
+            render_text(frame, pixels, stride, width, height);
+            break;
+        case XXEMUL_VIDEO_INDEX8:
+            for (unsigned y = 0; y < height; ++y) {
+                for (unsigned x = 0; x < width; ++x) {
+                    unsigned index = source[y * frame->stride + x];
+                    pixels[y * stride + x] = index < frame->palette_count ? frame->palette[index] : 0xff000000u;
+                }
+            }
+            break;
+        case XXEMUL_VIDEO_ARGB32:
+            for (unsigned y = 0; y < height; ++y) {
+                memmove(pixels + y * stride, source + y * frame->stride, width * sizeof(uint32_t));
+            }
+            break;
+    }
+    if (frame->cursor.visible) render_cursor(&frame->cursor, pixels, stride, width, height);
+    if (out_width) *out_width = width;
+    if (out_height) *out_height = height;
     return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_dos_publish_video(xxemul *emulator, xxemul_devices *devices)
+{
+    xxemul_video_frame frame = {.aspect_width = 4, .aspect_height = 3};
+    uint32_t palette[256];
+    if (!XXEMUL_ENABLE_MSDOS || !emulator || !emulator->dos_mode || emulator->in_step || !devices) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    switch (emulator->video_mode) {
+        case 0x02u:
+        case 0x03u:
+            frame.format = XXEMUL_VIDEO_TEXT_VGA;
+            frame.width = XXEMUL_TEXT_COLUMNS;
+            frame.height = XXEMUL_TEXT_ROWS;
+            frame.stride = XXEMUL_TEXT_COLUMNS * 2u;
+            frame.pixels = emulator->region_data + XXEMUL_TEXT_BASE;
+            break;
+        case 0x13u:
+            frame.format = XXEMUL_VIDEO_INDEX8;
+            frame.width = 320u;
+            frame.height = 200u;
+            frame.stride = frame.width;
+            frame.pixels = emulator->region_data + XXEMUL_GRAPHICS_BASE;
+            frame.palette_count = 256u;
+            break;
+        case XXEMUL_VGA_PLANAR_MODE: {
+            uint8_t *scratch = xxemul_devices_video_scratch(devices, XXEMUL_DISPLAY_WIDTH * XXEMUL_DISPLAY_HEIGHT);
+            if (!scratch) return XXEMUL_STATUS_OUT_OF_MEMORY;
+            frame.format = XXEMUL_VIDEO_INDEX8;
+            frame.width = XXEMUL_DISPLAY_WIDTH;
+            frame.height = XXEMUL_DISPLAY_HEIGHT;
+            frame.stride = frame.width;
+            frame.pixels = scratch;
+            frame.palette_count = 16u;
+            for (unsigned y = 0; y < frame.height; ++y) {
+                for (unsigned x = 0; x < frame.width; ++x) {
+                    size_t offset = y * (frame.width / 8u) + x / 8u;
+                    scratch[y * frame.width + x] = planar_pixel(emulator->vga_planar, offset, (uint8_t)(0x80u >> (x & 7u)));
+                }
+            }
+            break;
+        }
+        default: return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    }
+    if (frame.palette_count) {
+        for (unsigned i = 0; i < frame.palette_count; ++i) palette[i] = palette_color(emulator, (uint8_t)i);
+        frame.palette = palette;
+    }
+#if XXEMUL_ENABLE_MSDOS
+    xxemul_dos_mouse_cursor(emulator, &frame.cursor);
+#endif
+    return xxemul_devices_publish_frame(devices, &frame);
 }

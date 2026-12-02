@@ -86,6 +86,7 @@ typedef uint32_t xxemul_status;
 /** A guest debug trap (including M68K ILLEGAL) executed while debug traps
  * are enabled. The instruction pointer is already past the instruction. */
 #define XXEMUL_STATUS_BREAKPOINT UINT32_C(12)
+#define XXEMUL_STATUS_UNSUPPORTED_SEGMENTED_IMAGE UINT32_C(13)
 
 #define XXEMUL_DISPLAY_WIDTH 640u
 #define XXEMUL_DISPLAY_HEIGHT 480u
@@ -104,6 +105,7 @@ typedef uint32_t xxemul_image_format;
 #define XXEMUL_IMAGE_MACHO32 UINT32_C(7)
 #define XXEMUL_IMAGE_MACHO64 UINT32_C(8)
 #define XXEMUL_IMAGE_AMIGA_HUNK UINT32_C(9)
+#define XXEMUL_IMAGE_OS2_LX UINT32_C(10)
 
 enum {
     XXEMUL_X86_ES = 0,
@@ -301,6 +303,8 @@ XXEMUL_API uint32_t xxemul_dos_linear(uint16_t segment, uint16_t offset);
 XXEMUL_API xxemul_status xxemul_dos_get_exit_code(const xxemul *emulator, uint8_t *exit_code);
 /** Enqueue an ASCII key for INT 16h; scan code is returned in AH. */
 XXEMUL_API xxemul_status xxemul_dos_push_key(xxemul *emulator, uint8_t ascii, uint8_t scan_code);
+/** Enqueue one byte for the OS/2 process console. */
+XXEMUL_API xxemul_status xxemul_os2_push_key(xxemul *emulator, uint8_t ascii);
 XXEMUL_API xxemul_status xxemul_dos_set_output_callback(xxemul *emulator, xxemul_dos_output_callback callback, void *context);
 /** Configure a real-mode DOS guest after process initialization. A nonzero
  * value models an absent external 8087. WAIT completes immediately, and x87

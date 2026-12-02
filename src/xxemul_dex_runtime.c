@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define DEX_ACC_PRIVATE 2u
 #define DEX_ACC_STATIC 8u
 #define DEX_NO_INDEX UINT32_MAX
 
@@ -43,6 +44,7 @@ typedef struct dex_object {
     uint64_t *elements;
     size_t length;
     unsigned kind; /* 0 instance, 1 array, 2 string, 3 class */
+    unsigned owns_string;
     dex_property *properties;
 } dex_object;
 
@@ -65,6 +67,7 @@ struct xxemul_dex_vm {
     uint32_t type_visit;
     dex_code_cache *code_cache;
     xxemul_dex_result *result;
+    uint64_t instruction_limit;
     xxemul_status allocation_status;
     uint32_t depth;
     uint32_t initialization_depth;
@@ -127,6 +130,20 @@ static void *heap_alloc(xxemul_dex_vm *vm, size_t size)
 static dex_object *get_object(const xxemul_dex_vm *vm, uint32_t reference)
 {
     return reference && reference <= vm->object_count ? vm->objects[reference - 1] : NULL;
+}
+
+static void free_object(dex_object *object)
+{
+    dex_property *property = object->properties;
+    while (property) {
+        dex_property *next = property->next;
+        free(property);
+        property = next;
+    }
+    if (object->owns_string) free((void *)object->string);
+    free(object->descriptor);
+    free(object->elements);
+    free(object);
 }
 
 static xxemul_status allocate_object(xxemul_dex_vm *vm, const char *descriptor, unsigned kind, size_t length, uint32_t *reference)
@@ -208,6 +225,92 @@ xxemul_status xxemul_dex_vm_new_byte_array(xxemul_dex_vm *vm, const uint8_t *dat
     return XXEMUL_STATUS_OK;
 }
 
+static unsigned supplementary_utf8(const unsigned char *text, size_t length, uint32_t *value)
+{
+    uint32_t code;
+    if (length < 4 || text[0] < 0xf0 || text[0] > 0xf4 || (text[1] & 0xc0) != 0x80 || (text[2] & 0xc0) != 0x80 || (text[3] & 0xc0) != 0x80) return 0;
+    code = ((uint32_t)(text[0] & 7) << 18) | ((uint32_t)(text[1] & 0x3f) << 12) | ((uint32_t)(text[2] & 0x3f) << 6) | (text[3] & 0x3f);
+    if (code < 0x10000 || code > 0x10ffff) return 0;
+    *value = code - 0x10000;
+    return 4;
+}
+
+static char *copy_utf8_as_mutf8(xxemul_dex_vm *vm, const char *text)
+{
+    const unsigned char *input = (const unsigned char *)text;
+    size_t i, length = strlen(text), size = length + 1;
+    unsigned char *copy, *output;
+    uint32_t code;
+    for (i = 0; i < length; ++i) {
+        if (!supplementary_utf8(input + i, length - i, &code)) continue;
+        if (size > SIZE_MAX - 2) {
+            vm->allocation_status = XXEMUL_STATUS_LIMIT_REACHED;
+            return NULL;
+        }
+        size += 2;
+        i += 3;
+    }
+    copy = (unsigned char *)heap_alloc(vm, size);
+    if (!copy) return NULL;
+    output = copy;
+    for (i = 0; i < length;) {
+        if (supplementary_utf8(input + i, length - i, &code)) {
+            *output++ = 0xed;
+            *output++ = (unsigned char)(0xa0 | (code >> 16));
+            *output++ = (unsigned char)(0x80 | ((code >> 10) & 0x3f));
+            *output++ = 0xed;
+            *output++ = (unsigned char)(0xb0 | ((code >> 6) & 0x0f));
+            *output++ = (unsigned char)(0x80 | (code & 0x3f));
+            i += 4;
+        } else {
+            *output++ = input[i++];
+        }
+    }
+    *output = '\0';
+    return (char *)copy;
+}
+
+xxemul_status xxemul_dex_vm_new_string_array(xxemul_dex_vm *vm, const char *const *values, size_t count, uint32_t *reference)
+{
+    uint32_t array_reference;
+    size_t initial_count, initial_capacity, initial_bytes, i;
+    dex_object *array;
+    xxemul_status status;
+    if (reference) *reference = 0;
+    if (!vm || !reference || (count && !values)) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (count > INT32_MAX || count > SIZE_MAX / sizeof(uint64_t)) return XXEMUL_STATUS_LIMIT_REACHED;
+    initial_count = vm->object_count;
+    initial_capacity = vm->object_capacity;
+    initial_bytes = vm->heap_bytes;
+    status = allocate_object(vm, "[Ljava/lang/String;", 1, count, &array_reference);
+    if (status != XXEMUL_STATUS_OK) return status;
+    array = get_object(vm, array_reference);
+    for (i = 0; i < count; ++i) {
+        uint32_t string_reference;
+        char *copy;
+        dex_object *string;
+        if (!values[i]) continue;
+        status = allocate_object(vm, "Ljava/lang/String;", 2, 0, &string_reference);
+        if (status != XXEMUL_STATUS_OK) break;
+        copy = copy_utf8_as_mutf8(vm, values[i]);
+        if (!copy) {
+            status = vm->allocation_status;
+            break;
+        }
+        string = get_object(vm, string_reference);
+        string->string = copy;
+        string->owns_string = 1;
+        array->elements[i] = string_reference;
+    }
+    if (status != XXEMUL_STATUS_OK) {
+        while (vm->object_count > initial_count) free_object(vm->objects[--vm->object_count]);
+        vm->heap_bytes = initial_bytes + (vm->object_capacity - initial_capacity) * sizeof(*vm->objects);
+        return status;
+    }
+    *reference = array_reference;
+    return XXEMUL_STATUS_OK;
+}
+
 static xxemul_status get_byte_array(const xxemul_dex_vm *vm, uint32_t reference, dex_object **array)
 {
     dex_object *object;
@@ -262,7 +365,7 @@ static xxemul_status intern_string(xxemul_dex_vm *vm, const char *string, uint32
     xxemul_status status;
     for (i = 0; i < vm->object_count; ++i) {
         dex_object *object = vm->objects[i];
-        if (object->kind == 2 && !strcmp(object->string, string)) {
+        if (object->kind == 2 && !object->owns_string && !strcmp(object->string, string)) {
             *reference = (uint32_t)(i + 1);
             return XXEMUL_STATUS_OK;
         }
@@ -287,7 +390,7 @@ static int read_uleb(const xxemul_dex_file *file, size_t *offset, uint32_t *valu
     return 0;
 }
 
-static dex_class *find_class(xxemul_dex_vm *vm, const char *descriptor)
+static dex_class *find_class(const xxemul_dex_vm *vm, const char *descriptor)
 {
     size_t i;
     for (i = 0; i < vm->class_count; ++i)
@@ -629,18 +732,7 @@ void xxemul_dex_vm_destroy(xxemul_dex_vm *vm)
 {
     size_t i;
     if (!vm) return;
-    for (i = 0; i < vm->object_count; ++i) {
-        dex_object *object = vm->objects[i];
-        dex_property *property = object->properties;
-        while (property) {
-            dex_property *next = property->next;
-            free(property);
-            property = next;
-        }
-        free(object->descriptor);
-        free(object->elements);
-        free(object);
-    }
+    for (i = 0; i < vm->object_count; ++i) free_object(vm->objects[i]);
     if (vm->code_cache)
         for (i = 0; i < vm->program->method_count; ++i) free(vm->code_cache[i].boundaries);
     free(vm->code_cache);
@@ -674,7 +766,7 @@ static xxemul_status validate_host_return(xxemul_dex_vm *vm, const xxemul_dex_me
 static xxemul_status execute_method(xxemul_dex_vm *vm, size_t method_index, const uint32_t *arguments, size_t argument_count, int static_call,
                                     xxemul_dex_value *return_value);
 
-static size_t find_implementation(xxemul_dex_vm *vm, const char *owner, const char *name, const char *prototype, int search_superclasses)
+static size_t find_implementation(const xxemul_dex_vm *vm, const char *owner, const char *name, const char *prototype, int search_superclasses)
 {
     size_t depth;
     for (depth = 0; owner && depth <= vm->class_count; ++depth) {
@@ -687,6 +779,19 @@ static size_t find_implementation(xxemul_dex_vm *vm, const char *owner, const ch
         if (!search_superclasses) break;
         class_info = find_class(vm, owner);
         owner = class_info ? class_info->superclass : NULL;
+    }
+    return SIZE_MAX;
+}
+
+size_t xxemul_dex_vm_find_virtual_method(const xxemul_dex_vm *vm, const char *class_descriptor, const char *name, const char *prototype)
+{
+    size_t depth;
+    if (!vm || !name || !prototype || name[0] == '<') return SIZE_MAX;
+    for (depth = 0; class_descriptor && depth <= vm->class_count; ++depth) {
+        const dex_class *class_info = find_class(vm, class_descriptor);
+        size_t method = find_implementation(vm, class_descriptor, name, prototype, 0);
+        if (method != SIZE_MAX && !(vm->program->methods[method].info.access_flags & (DEX_ACC_PRIVATE | DEX_ACC_STATIC))) return method;
+        class_descriptor = class_info ? class_info->superclass : NULL;
     }
     return SIZE_MAX;
 }
@@ -878,8 +983,25 @@ static xxemul_status access_field(xxemul_dex_vm *vm, const xxemul_dex_method *me
     if (field_id >= file->header.field_ids_size) return vm_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "invalid field index %u", field_id);
     field = &vm->fields[vm->field_bases[method->info.dex_index] + field_id];
     field = &vm->fields[field->canonical];
-    if (!field->declared)
-        return vm_fail(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "external field is not implemented: %s->%s:%s", field->owner, field->name, field->type);
+    if (!field->declared) {
+        if (!is_static || write || !vm->config.static_field_callback)
+            return vm_fail(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "external field is not implemented: %s->%s:%s", field->owner, field->name, field->type);
+        if (!field_access_matches(field->type, kind))
+            return vm_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "field access type mismatch: %s->%s:%s", field->owner, field->name, field->type);
+        *value = 0;
+        status = vm->config.static_field_callback(vm->config.static_field_context, field->owner, field->name, field->type, value);
+        if (status != XXEMUL_STATUS_OK)
+            return vm_fail(vm, status, "external field is not implemented: %s->%s:%s", field->owner, field->name, field->type);
+        if (kind == 2 && *value) {
+            dex_object *object;
+            if (*value > UINT32_MAX || !(object = get_object(vm, (uint32_t)*value)))
+                return vm_fail(vm, XXEMUL_STATUS_ADDRESS_FAULT, "external field callback returned invalid object reference");
+            status = require_assignable(vm, object->descriptor, field->type, "external field value");
+            if (status != XXEMUL_STATUS_OK) return status;
+        }
+        *value = narrow_value(*value, kind);
+        return XXEMUL_STATUS_OK;
+    }
     if ((is_static != 0) != ((field->flags & DEX_ACC_STATIC) != 0) || !field_access_matches(field->type, kind))
         return vm_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "field access type mismatch: %s->%s:%s", field->owner, field->name, field->type);
     if (write && kind == 2 && *value) {
@@ -1100,7 +1222,7 @@ static xxemul_status execute_body(xxemul_dex_vm *vm, size_t method_index, uint32
         uint64_t value = 0;
         vm->result->method_index = method_index;
         vm->result->pc = pc;
-        if (vm->result->instructions >= vm->config.max_instructions) return vm_fail(vm, XXEMUL_STATUS_LIMIT_REACHED, "instruction limit reached");
+        if (vm->result->instructions >= vm->instruction_limit) return vm_fail(vm, XXEMUL_STATUS_LIMIT_REACHED, "instruction limit reached");
         if (vm->code_cache[method_index].boundaries[pc / 2] != 1) return vm_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "attempted to execute a DEX payload");
         if (xxbyte_decode(XXBYTE_FAMILY_DEX, file->version, method->code + pc, code_size - pc, pc, &instruction) != XXBYTE_STATUS_OK)
             return vm_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "DEX instruction decode failed");
@@ -1541,7 +1663,8 @@ finished:
     return status;
 }
 
-xxemul_status xxemul_dex_vm_invoke(xxemul_dex_vm *vm, size_t method_index, const uint32_t *argument_words, size_t argument_word_count, xxemul_dex_result *result)
+xxemul_status xxemul_dex_vm_invoke_with_limit(xxemul_dex_vm *vm, size_t method_index, const uint32_t *argument_words, size_t argument_word_count,
+                                              uint64_t instruction_limit, xxemul_dex_result *result)
 {
     xxemul_dex_value value = {0, XXEMUL_DEX_VALUE_VOID};
     xxemul_status status;
@@ -1555,6 +1678,7 @@ xxemul_status xxemul_dex_vm_invoke(xxemul_dex_vm *vm, size_t method_index, const
     }
     vm->running = 1;
     vm->result = result;
+    vm->instruction_limit = instruction_limit ? instruction_limit : vm->config.max_instructions;
     vm->depth = 0;
     status = execute_method(vm, method_index, argument_words, argument_word_count, (vm->program->methods[method_index].info.access_flags & DEX_ACC_STATIC) != 0, &value);
     result->status = status;
@@ -1566,4 +1690,9 @@ xxemul_status xxemul_dex_vm_invoke(xxemul_dex_vm *vm, size_t method_index, const
     vm->result = NULL;
     vm->running = 0;
     return status;
+}
+
+xxemul_status xxemul_dex_vm_invoke(xxemul_dex_vm *vm, size_t method_index, const uint32_t *argument_words, size_t argument_word_count, xxemul_dex_result *result)
+{
+    return xxemul_dex_vm_invoke_with_limit(vm, method_index, argument_words, argument_word_count, 0, result);
 }

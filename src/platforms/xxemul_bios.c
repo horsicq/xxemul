@@ -163,14 +163,14 @@ static xxemul_status xxemul_bios_video(xxemul *emulator)
             return XXEMUL_STATUS_OK;
         case 0x06u:
         case 0x07u:
-            if (emulator->video_mode == 0x03u) {
+            if (xxemul_video_is_text(emulator->video_mode)) {
                 xxemul_video_scroll_text(emulator, (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX], (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX],
                                          (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX], (uint8_t)(emulator->x86.gpr[XXEMUL_X86_RBX] >> 8u), function == 0x07u);
             }
             return XXEMUL_STATUS_OK;
         case 0x09u:
         case 0x0au:
-            if (emulator->video_mode != 0x03u) {
+            if (!xxemul_video_is_text(emulator->video_mode)) {
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             }
             character = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
@@ -196,7 +196,7 @@ static xxemul_status xxemul_bios_video(xxemul *emulator)
         case 0x0eu: xxemul_video_putc(emulator, (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX]); return XXEMUL_STATUS_OK;
         case 0x0fu:
             xxemul_bios_set_ax(emulator, (uint16_t)((emulator->video_mode == 0x13u ? 40u : 80u) << 8) | emulator->video_mode);
-            emulator->x86.gpr[XXEMUL_X86_RBX] &= 0x00ffu;
+            emulator->x86.gpr[XXEMUL_X86_RBX] &= ~UINT64_C(0xff00);
             return XXEMUL_STATUS_OK;
         default:
             /* Unknown video sub-function: ignore silently. */
@@ -229,7 +229,14 @@ static xxemul_status xxemul_bios_keyboard(xxemul *emulator)
             }
             return XXEMUL_STATUS_OK;
         case 0x02u:
-        case 0x12u: xxemul_bios_set_ax(emulator, 0u); return XXEMUL_STATUS_OK;
+            xxemul_bios_set_ax(emulator, (uint16_t)((emulator->x86.gpr[XXEMUL_X86_RAX] & 0xff00u) | emulator->region_data[0x417u]));
+            return XXEMUL_STATUS_OK;
+        case 0x12u: {
+            uint16_t extended = (uint16_t)((emulator->region_data[0x418u] & 3u) | ((emulator->dos_hid_modifiers & 0x10u) >> 2u) |
+                                           ((emulator->dos_hid_modifiers & 0x40u) >> 3u));
+            xxemul_bios_set_ax(emulator, (uint16_t)((extended << 8u) | emulator->region_data[0x417u]));
+            return XXEMUL_STATUS_OK;
+        }
         default:
             /* Unknown keyboard sub-function: ignore. */
             return XXEMUL_STATUS_OK;
@@ -326,35 +333,7 @@ xxemul_status xxemul_bios_interrupt(xxemul *emulator, uint8_t vector)
         case 0x2fu: return xxemul_bios_multiplex(emulator);
         case 0x31u: return xxemul_bios_dpmi(emulator);
         case 0x67u: xxemul_bios_set_ax(emulator, 0x8f00u); return XXEMUL_STATUS_OK;
-        case 0x33u:
-            if ((uint16_t)emulator->x86.gpr[XXEMUL_X86_RAX] == 0u) {
-                xxemul_bios_set_ax(emulator, 0u);
-                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, 0u);
-                return XXEMUL_STATUS_OK;
-            }
-            if ((uint16_t)emulator->x86.gpr[XXEMUL_X86_RAX] == 3u) {
-                /* No pointing device supplies movement or button events. */
-                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, 0u);
-                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RCX, 0u);
-                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, 0u);
-                return XXEMUL_STATUS_OK;
-            }
-            if ((uint16_t)emulator->x86.gpr[XXEMUL_X86_RAX] == 0x1du && (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX] == 0u) {
-                /* The absent cursor has only the default display page. */
-                return XXEMUL_STATUS_OK;
-            }
-            if ((uint16_t)emulator->x86.gpr[XXEMUL_X86_RAX] == 0x1eu) {
-                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, 0u);
-                return XXEMUL_STATUS_OK;
-            }
-            if ((uint16_t)emulator->x86.gpr[XXEMUL_X86_RAX] == 1u || (uint16_t)emulator->x86.gpr[XXEMUL_X86_RAX] == 2u ||
-                (uint16_t)emulator->x86.gpr[XXEMUL_X86_RAX] == 4u || (uint16_t)emulator->x86.gpr[XXEMUL_X86_RAX] == 7u ||
-                (uint16_t)emulator->x86.gpr[XXEMUL_X86_RAX] == 8u) {
-                /* Visibility/range setters have no return values. This
-                 * host exposes an absent mouse, so there is no cursor. */
-                return XXEMUL_STATUS_OK;
-            }
-            return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        case 0x33u: return xxemul_dos_mouse_interrupt(emulator);
         case 0x04u:
             /* INT 4: overflow (triggered by INTO). Treat as NOP. */
             return XXEMUL_STATUS_OK;
