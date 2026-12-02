@@ -44,6 +44,8 @@ typedef struct xxemul_dpmi_memory_block {
 #define XXEMUL_DPMI_STACK_SELECTOR 0x0ff0u
 #define XXEMUL_DPMI_CALLBACK_SLOTS 16u
 #define XXEMUL_DPMI_TRANSITIONS 8u
+#define XXEMUL_DPMI_HEAP_BASE UINT32_C(0x200000)
+#define XXEMUL_DPMI_HEAP_DEFAULT_LIMIT UINT32_C(0x1200000)
 
 #define XXEMUL_DOS_ROM_SEGMENT 0xf000u
 #define XXEMUL_DOS_INT21_THUNK_OFFSET 0x0100u
@@ -198,6 +200,7 @@ struct xxemul {
     uint16_t dos_tr_selector;
     uint16_t dos_ldtr_selector;
     uint16_t dos_dpmi_next_selector;
+    uint32_t dos_dpmi_heap_limit;
     uint32_t dos_dpmi_heap_next;
     uint32_t dos_dpmi_next_memory_handle;
     xxemul_dpmi_memory_block dos_dpmi_memory[128];

@@ -281,7 +281,7 @@ XXEMUL_API xxemul_status xxemul_start_process(xxemul *emulator, xxemul_image_for
                                               const char *const *argv);
 /** Set one explicit guest variable after process start. The name must be
  * nonempty and contain no '='; an empty value is allowed. Does not read the
- * host environment. Currently supported only for Windows guests. */
+ * host environment. Supported for Windows and the initial DOS process. */
 XXEMUL_API xxemul_status xxemul_set_guest_environment(xxemul *emulator, const char *name, const char *value);
 /** Create a replacement emulator after a Linux memfd exec; caller owns both. */
 XXEMUL_API xxemul *xxemul_create_exec_successor(xxemul *emulator, xxemul_status *status);
@@ -307,6 +307,8 @@ XXEMUL_API xxemul_status xxemul_dos_set_output_callback(xxemul *emulator, xxemul
  * ESC memory operands perform the CPU's word read without a coprocessor
  * result. Zero restores x87 emulation. */
 XXEMUL_API xxemul_status xxemul_dos_set_no_8087(xxemul *emulator, int disabled);
+/* Set the DPMI heap size in MiB before a DOS guest enters DPMI. The default is 16 MiB. */
+XXEMUL_API xxemul_status xxemul_dos_set_dpmi_memory(xxemul *emulator, uint32_t mib);
 /** Render 0xAARRGGBB pixels into rows of stride_pixels uint32_t values. */
 XXEMUL_API xxemul_status xxemul_display_render(xxemul *emulator, uint32_t *pixels, size_t stride_pixels);
 /** Rasterize 80x25 interleaved character and VGA attribute bytes to 640x480 ARGB. */

@@ -252,6 +252,21 @@ xxemul_status xxemul_dos_set_no_8087(xxemul *emulator, int disabled)
     return XXEMUL_STATUS_OK;
 }
 
+xxemul_status xxemul_dos_set_dpmi_memory(xxemul *emulator, uint32_t mib)
+{
+    const uint32_t mib_bytes = UINT32_C(1024) * 1024u;
+    uint32_t limit;
+    if (!XXEMUL_ENABLE_MSDOS || !emulator || !emulator->dos_mode || emulator->mode != XXEMUL_MODE_X86_16 ||
+        (emulator->dos_cr0 & 1u) || emulator->dos_dpmi_next_selector || emulator->in_step ||
+        !mib || mib > (UINT32_MAX - XXEMUL_DPMI_HEAP_BASE) / mib_bytes) {
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    }
+    limit = XXEMUL_DPMI_HEAP_BASE + mib * mib_bytes;
+    if (limit > emulator->region_size) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    emulator->dos_dpmi_heap_limit = limit;
+    return XXEMUL_STATUS_OK;
+}
+
 xxemul *xxemul_create_dos_file(xxemul_dos_format format, const char *path, xxemul_status *status)
 {
     if (status != NULL) {

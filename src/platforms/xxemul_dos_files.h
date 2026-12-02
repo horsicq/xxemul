@@ -11,7 +11,8 @@
 /* Call after creating a DOS image and before stepping it. argv excludes argv[0].
  * The DOS drive is rooted at workdir; the executable must also be staged there.
  * A failed start preserves the current session. Destroying the emulator stops it. */
-xxemul_status xxemul_dos_files_start(xxemul *emulator, const char *workdir, const char *guest_exe_name, size_t argc, const char *const *argv);
+xxemul_status xxemul_dos_files_start(xxemul *emulator, const char *workdir, const char *program_path, size_t argc, const char *const *argv);
+xxemul_status xxemul_dos_set_guest_environment(xxemul *emulator, const char *name, const char *value);
 void xxemul_dos_files_stop(xxemul *emulator);
 /* Initialize the two unopened PSP FCBs from offsets into its command tail. */
 void xxemul_dos_init_default_fcbs(xxemul *emulator, const uint16_t tail_offsets[2]);

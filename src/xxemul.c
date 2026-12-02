@@ -394,12 +394,7 @@ xxemul_status xxemul_start_process(xxemul *emulator, xxemul_image_format format,
         return XXEMUL_STATUS_OK;
     }
     if (XXEMUL_ENABLE_MSDOS && (format == XXEMUL_IMAGE_COM || format == XXEMUL_IMAGE_MZ)) {
-        const char *basename = program_path;
-        const char *cursor;
-        for (cursor = program_path; *cursor != '\0'; ++cursor) {
-            if (*cursor == '/' || *cursor == '\\') basename = cursor + 1;
-        }
-        return xxemul_dos_files_start(emulator, working_directory, basename, (size_t)argc - (argc > 0 ? 1u : 0u), argc > 0 ? argv + 1 : NULL);
+        return xxemul_dos_files_start(emulator, working_directory, program_path, (size_t)argc - (argc > 0 ? 1u : 0u), argc > 0 ? argv + 1 : NULL);
     }
     return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
 }
@@ -409,6 +404,7 @@ xxemul_status xxemul_set_guest_environment(xxemul *emulator, const char *name, c
     if (emulator == NULL || name == NULL || name[0] == '\0' || strchr(name, '=') != NULL || value == NULL) {
         return XXEMUL_STATUS_INVALID_ARGUMENT;
     }
+    if (XXEMUL_ENABLE_MSDOS && emulator->dos_mode) return xxemul_dos_set_guest_environment(emulator, name, value);
     if (!XXEMUL_ENABLE_WINDOWS || emulator->windows == NULL) {
         return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
     }

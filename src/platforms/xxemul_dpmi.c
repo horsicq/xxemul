@@ -6,8 +6,6 @@
 #include <string.h>
 
 #define DPMI_GDT_BASE 0x100000u
-#define DPMI_HEAP_BASE 0x200000u
-#define DPMI_HEAP_LIMIT 0x1200000u
 #define DPMI_CF UINT64_C(1)
 #define DPMI_CALLBACK_FIRST 0x1000u
 #define DPMI_CALLBACK_RETURN 0x0800u
@@ -20,6 +18,11 @@
 #define DPMI_REFLECTION_PACKET_BASE 0x112000u
 
 static xxemul_status dpmi_begin_reflection(xxemul *emulator, uint8_t vector);
+
+static uint32_t dpmi_heap_limit(const xxemul *emulator)
+{
+    return emulator->dos_dpmi_heap_limit ? emulator->dos_dpmi_heap_limit : XXEMUL_DPMI_HEAP_DEFAULT_LIMIT;
+}
 
 static uint16_t dpmi_u16(const uint8_t *bytes)
 {
@@ -444,10 +447,10 @@ static xxemul_status dpmi_free_dos(xxemul *emulator)
 
 static uint32_t dpmi_find_memory(xxemul *emulator, uint32_t size, const xxemul_dpmi_memory_block *ignore)
 {
-    uint32_t base = DPMI_HEAP_BASE, next;
+    uint32_t base = XXEMUL_DPMI_HEAP_BASE, next, limit = dpmi_heap_limit(emulator);
     unsigned i;
-    if (size > DPMI_HEAP_LIMIT - DPMI_HEAP_BASE) return 0u;
-    while (base <= DPMI_HEAP_LIMIT - size) {
+    if (size > limit - XXEMUL_DPMI_HEAP_BASE) return 0u;
+    while (base <= limit - size) {
         next = base;
         for (i = 0u; i < 128u; ++i) {
             const xxemul_dpmi_memory_block *block = emulator->dos_dpmi_memory + i;
@@ -462,13 +465,13 @@ static uint32_t dpmi_find_memory(xxemul *emulator, uint32_t size, const xxemul_d
 
 static uint32_t dpmi_largest_free_memory(xxemul *emulator)
 {
-    uint32_t at = DPMI_HEAP_BASE, largest = 0u;
+    uint32_t at = XXEMUL_DPMI_HEAP_BASE, largest = 0u, limit = dpmi_heap_limit(emulator);
     unsigned i, active = 0u;
     for (i = 0u; i < 128u; ++i)
         if (emulator->dos_dpmi_memory[i].handle) ++active;
     if (active == 128u) return 0u; /* no handle remains for another allocation */
-    while (at < DPMI_HEAP_LIMIT) {
-        uint32_t next = DPMI_HEAP_LIMIT, after = DPMI_HEAP_LIMIT;
+    while (at < limit) {
+        uint32_t next = limit, after = limit;
         for (i = 0u; i < 128u; ++i) {
             const xxemul_dpmi_memory_block *block = emulator->dos_dpmi_memory + i;
             if (block->handle && block->base >= at && block->base < next) {
@@ -498,7 +501,7 @@ static uint32_t dpmi_new_memory_handle(xxemul *emulator)
 static void dpmi_update_heap_end(xxemul *emulator)
 {
     unsigned i;
-    emulator->dos_dpmi_heap_next = DPMI_HEAP_BASE;
+    emulator->dos_dpmi_heap_next = XXEMUL_DPMI_HEAP_BASE;
     for (i = 0u; i < 128u; ++i) {
         const xxemul_dpmi_memory_block *block = emulator->dos_dpmi_memory + i;
         if (block->handle && block->base + block->size > emulator->dos_dpmi_heap_next) emulator->dos_dpmi_heap_next = block->base + block->size;
@@ -510,7 +513,7 @@ static xxemul_status dpmi_memory(xxemul *emulator, uint16_t function)
     uint32_t handle = ((uint32_t)(uint16_t)emulator->x86.gpr[XXEMUL_X86_RSI] << 16u) | (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDI];
     uint32_t size = ((uint32_t)(uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX] << 16u) | (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX];
     xxemul_dpmi_memory_block *block = NULL;
-    uint32_t base, error = 0u;
+    uint32_t base, error = 0u, limit = dpmi_heap_limit(emulator);
     unsigned i;
 
     if (function != 0x0501u) {
@@ -533,7 +536,7 @@ static xxemul_status dpmi_memory(xxemul *emulator, uint16_t function)
         error = 0x8021u;
         goto failed;
     }
-    if (size > DPMI_HEAP_LIMIT - DPMI_HEAP_BASE) {
+    if (size > limit - XXEMUL_DPMI_HEAP_BASE) {
         error = 0x8012u;
         goto failed;
     }
@@ -551,7 +554,7 @@ static xxemul_status dpmi_memory(xxemul *emulator, uint16_t function)
     }
     /* Preserve the old address for a shrink or an unfragmented in-place grow. */
     base = 0u;
-    if (block->handle && block->base <= DPMI_HEAP_LIMIT - size) {
+    if (block->handle && block->base <= limit - size) {
         base = block->base;
         for (i = 0u; i < 128u; ++i) {
             const xxemul_dpmi_memory_block *other = emulator->dos_dpmi_memory + i;
@@ -679,7 +682,7 @@ xxemul_status xxemul_dpmi_enter(xxemul *emulator)
     uint8_t *psp;
 
     if (xxemul_dos_files_child_active(emulator)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    if (emulator->region_size < DPMI_HEAP_LIMIT || frame > emulator->region_size || emulator->region_size - frame < 4u) return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (emulator->region_size < dpmi_heap_limit(emulator) || frame > emulator->region_size || emulator->region_size - frame < 4u) return XXEMUL_STATUS_ADDRESS_FAULT;
     return_ip = dpmi_u16(emulator->region_data + frame);
     return_segment = dpmi_u16(emulator->region_data + frame + 2u);
     data_segment = emulator->x86.segment[XXEMUL_X86_DS];
@@ -689,7 +692,7 @@ xxemul_status xxemul_dpmi_enter(xxemul *emulator)
     emulator->dos_gdtr_base = DPMI_GDT_BASE;
     emulator->dos_gdtr_limit = 0xfffu;
     emulator->dos_dpmi_next_selector = 0x28u;
-    emulator->dos_dpmi_heap_next = DPMI_HEAP_BASE;
+    emulator->dos_dpmi_heap_next = XXEMUL_DPMI_HEAP_BASE;
     emulator->dos_dpmi_next_memory_handle = 1u;
     memset(emulator->dos_dpmi_memory, 0, sizeof(emulator->dos_dpmi_memory));
     dpmi_initialize_vectors(emulator);

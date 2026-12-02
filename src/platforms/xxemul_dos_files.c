@@ -46,6 +46,10 @@
 #define DOS_MAX_FCB_FILES 16u
 #define DOS_FCB_SIZE 37u
 #define DOS_FCB_TOKEN_OFFSET 24u
+#define DOS_INITIAL_ENV_ADDRESS 0x7000u
+#define DOS_INITIAL_ENV_SIZE 512u
+
+static uint16_t dos_word(const uint8_t *p);
 
 typedef struct dos_handle {
     xx_io_device *device;
@@ -1126,47 +1130,74 @@ static int dos_tail(uint8_t tail[128], uint16_t fcb_offsets[2], size_t argc, con
     return 1;
 }
 
-static int dos_environment(uint8_t environment[512], const char *guest_exe_name)
+static const char *dos_initial_program_name(const char *root, const char *program_path, char relative[DOS_MAX_GUEST_PATH])
 {
-    const char *base = guest_exe_name;
+    char parent[DOS_MAX_PATH], absolute[DOS_MAX_PATH];
+    const char *base = program_path;
     const char *cursor;
-    size_t length;
+    size_t root_length = strlen(root);
+    size_t parent_length;
+    int written;
+
+    for (cursor = program_path; *cursor != '\0'; ++cursor) {
+        if (*cursor == '/' || *cursor == '\\') base = cursor + 1;
+    }
+    parent_length = (size_t)(base - program_path);
+    if (parent_length == 0u || parent_length >= sizeof(parent)) return base;
+    memcpy(parent, program_path, parent_length);
+    parent[parent_length] = '\0';
+    if (!xxemul_host_root_path(absolute, sizeof(absolute), parent)) return base;
+    while (root_length && (root[root_length - 1u] == '/' || root[root_length - 1u] == '\\')) {
+        --root_length;
+    }
+#if defined(_WIN32)
+    if (_strnicmp(absolute, root, root_length) != 0) return base;
+#else
+    if (strncmp(absolute, root, root_length) != 0) return base;
+#endif
+    if (absolute[root_length] != '/' && absolute[root_length] != '\\') return base;
+    cursor = absolute + root_length + 1u;
+    parent_length = strlen(cursor);
+    while (parent_length && (cursor[parent_length - 1u] == '/' || cursor[parent_length - 1u] == '\\')) {
+        --parent_length;
+    }
+    if (!parent_length) return base;
+    written = snprintf(relative, DOS_MAX_GUEST_PATH, "%.*s/%s", (int)parent_length, cursor, base);
+    return written >= 0 && (size_t)written < DOS_MAX_GUEST_PATH - 3u ? relative : base;
+}
+
+static int dos_environment(uint8_t environment[DOS_INITIAL_ENV_SIZE], const char *guest_exe_name)
+{
+    size_t length = strlen(guest_exe_name);
     size_t index;
 
-    for (cursor = guest_exe_name; *cursor != '\0'; ++cursor) {
-        if (*cursor == '/' || *cursor == '\\') {
-            base = cursor + 1;
-        }
-    }
-    length = strlen(base);
-    if (length == 0u || length > 200u) {
-        return 0;
-    }
-    memset(environment, 0, 512u);
+    if (length == 0u || length >= DOS_MAX_GUEST_PATH - 3u) return 0;
+    memset(environment, 0, DOS_INITIAL_ENV_SIZE);
     memcpy(environment, "PATH=C:\\\0", 9u);
     environment[10] = 1u;
     environment[12] = 'C';
     environment[13] = ':';
     environment[14] = '\\';
     for (index = 0u; index < length; ++index) {
-        unsigned char c = (unsigned char)base[index];
-        if (c < 32u || c == ':' || c == '\\') {
+        unsigned char c = (unsigned char)guest_exe_name[index];
+        if (c < 32u || c == ':') {
             return 0;
         }
-        environment[15u + index] = (uint8_t)toupper(c);
+        environment[15u + index] = c == '/' ? '\\' : (uint8_t)toupper(c);
     }
     return 1;
 }
 
-xxemul_status xxemul_dos_files_start(xxemul *emulator, const char *workdir, const char *guest_exe_name, size_t argc, const char *const *argv)
+xxemul_status xxemul_dos_files_start(xxemul *emulator, const char *workdir, const char *program_path, size_t argc, const char *const *argv)
 {
     uint16_t fcb_offsets[2];
     dos_session *session;
     uint8_t tail[128];
-    uint8_t environment[512];
+    uint8_t environment[DOS_INITIAL_ENV_SIZE];
     uint8_t *psp;
+    char relative[DOS_MAX_GUEST_PATH];
 
-    if (emulator == NULL || !emulator->dos_mode || workdir == NULL || guest_exe_name == NULL || (argc != 0u && argv == NULL)) {
+    if (emulator == NULL || !emulator->dos_mode || workdir == NULL || program_path == NULL || (argc != 0u && argv == NULL)) {
         return XXEMUL_STATUS_INVALID_ARGUMENT;
     }
     session = (dos_session *)calloc(1u, sizeof(*session));
@@ -1177,13 +1208,13 @@ xxemul_status xxemul_dos_files_start(xxemul *emulator, const char *workdir, cons
         free(session);
         return XXEMUL_STATUS_IO_ERROR;
     }
-    if (!dos_environment(environment, guest_exe_name) || !dos_tail(tail, fcb_offsets, argc, argv)) {
+    if (!dos_environment(environment, dos_initial_program_name(session->root, program_path, relative)) || !dos_tail(tail, fcb_offsets, argc, argv)) {
         free(session);
         return XXEMUL_STATUS_INVALID_ARGUMENT;
     }
     xxemul_dos_files_stop(emulator);
     psp = emulator->region_data + xxemul_dos_linear(emulator->psp_segment, 0u);
-    memcpy(emulator->region_data + 0x7000u, environment, sizeof(environment));
+    memcpy(emulator->region_data + DOS_INITIAL_ENV_ADDRESS, environment, sizeof(environment));
     memcpy(psp + 0x80u, tail, sizeof(tail));
     xxemul_dos_init_default_fcbs(emulator, fcb_offsets);
     psp[0x2cu] = 0x00u;
@@ -1194,6 +1225,49 @@ xxemul_status xxemul_dos_files_start(xxemul *emulator, const char *workdir, cons
     session->next = dos_sessions;
     dos_sessions = session;
     dos_unlock();
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_dos_set_guest_environment(xxemul *emulator, const char *name, const char *value)
+{
+    const uint8_t *psp = emulator->region_data + xxemul_dos_linear(emulator->psp_segment, 0u);
+    uint8_t *environment = emulator->region_data + DOS_INITIAL_ENV_ADDRESS;
+    uint8_t updated[DOS_INITIAL_ENV_SIZE] = {0};
+    size_t read = 0u, written = 0u;
+    size_t name_length = strlen(name), value_length = strlen(value);
+    const uint8_t *exe_end;
+    size_t tail_length;
+
+    if (dos_word(psp + 0x2cu) != DOS_INITIAL_ENV_ADDRESS / 16u ||
+        name_length >= DOS_INITIAL_ENV_SIZE || value_length >= DOS_INITIAL_ENV_SIZE ||
+        strpbrk(name, "\r\n") || strpbrk(value, "\r\n")) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    while (read < sizeof(updated) && environment[read]) {
+        const uint8_t *end = memchr(environment + read, 0, sizeof(updated) - read);
+        size_t length, matched = 0u;
+        if (!end) return XXEMUL_STATUS_INVALID_ARGUMENT;
+        length = (size_t)(end - environment) - read;
+        while (matched < name_length && matched < length &&
+               toupper(environment[read + matched]) == toupper((unsigned char)name[matched])) ++matched;
+        if (matched != name_length || matched >= length || environment[read + matched] != '=') {
+            memcpy(updated + written, environment + read, length + 1u);
+            written += length + 1u;
+        }
+        read += length + 1u;
+    }
+    /* Extra NUL, one trailing string, and the ASCIIZ executable name. */
+    if (read + 3u >= sizeof(updated) || environment[read + 1u] != 1u || environment[read + 2u] != 0u)
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    exe_end = memchr(environment + read + 3u, 0, sizeof(updated) - read - 3u);
+    if (!exe_end) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    tail_length = (size_t)(exe_end - (environment + read)) + 1u;
+    if (written + name_length + value_length + 2u + tail_length > sizeof(updated)) return XXEMUL_STATUS_LIMIT_REACHED;
+
+    for (size_t index = 0u; index < name_length; ++index) updated[written++] = (uint8_t)toupper((unsigned char)name[index]);
+    updated[written++] = '=';
+    memcpy(updated + written, value, value_length + 1u);
+    written += value_length + 1u;
+    memcpy(updated + written, environment + read, tail_length);
+    memcpy(environment, updated, sizeof(updated));
     return XXEMUL_STATUS_OK;
 }
 
@@ -1634,7 +1708,7 @@ static uint8_t dos_fcb_interrupt(xxemul *emulator, dos_session *session, uint8_t
     return result;
 }
 
-static uint16_t dos_child_read(dos_session *session, const char *name, char *host, dos_child_image *image)
+static uint16_t dos_child_read(dos_session *session, const char *name, char *host, dos_child_image *image, int overlay)
 {
     xx_io_device *file;
     int64_t size;
@@ -1675,7 +1749,7 @@ static uint16_t dos_child_read(dos_session *session, const char *name, char *hos
         const uint8_t *p = image->bytes;
         uint16_t pages = dos_word(p + 4u), last = dos_word(p + 2u);
         size_t declared;
-        if (!pages || last > 512u || dos_word(p + 26u)) return 11u;
+        if (!pages || last > 512u || (!overlay && dos_word(p + 26u))) return 11u;
         declared = ((size_t)pages - 1u) * 512u + (last ? last : 512u);
         image->header = (size_t)dos_word(p + 8u) * 16u;
         image->relocations = dos_word(p + 6u);
@@ -1685,7 +1759,7 @@ static uint16_t dos_child_read(dos_session *session, const char *name, char *hos
             return 11u;
         image->body = declared - image->header;
         if (image->body > 0x90000u) return 8u;
-        if (image->header >= 64u) {
+        if (!overlay && image->header >= 64u) {
             uint32_t other = (uint32_t)dos_word(p + 60u) | ((uint32_t)dos_word(p + 62u) << 16u);
             if (other <= image->size && image->size - other >= 2u && ((p[other] == 'P' && p[other + 1u] == 'E') || (p[other] == 'N' && p[other + 1u] == 'E'))) return 11u;
         }
@@ -1701,6 +1775,28 @@ static uint16_t dos_child_read(dos_session *session, const char *name, char *hos
             if (site >= image->body || image->body - site < 2u) return 11u;
         }
     }
+    return 0u;
+}
+
+static void dos_image_copy(const dos_child_image *image, uint8_t *destination, uint16_t relocation)
+{
+    memcpy(destination, image->bytes + image->header, image->body);
+    for (size_t i = 0u; i < image->relocations; ++i) {
+        const uint8_t *entry = image->bytes + image->table + i * 4u;
+        uint8_t *at = destination + (size_t)dos_word(entry + 2u) * 16u + dos_word(entry);
+        xxemul_dos_write_word(at, (uint16_t)(dos_word(at) + relocation));
+    }
+}
+
+/* AL=03h loads at the caller's segment, with no PSP or process transfer. */
+static uint16_t dos_load_overlay(xxemul *emulator, const dos_child_image *image)
+{
+    uint8_t parameters[4];
+    uint32_t destination;
+    dos_real_read(emulator, emulator->x86.segment[XXEMUL_X86_ES], (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX], parameters, sizeof(parameters));
+    destination = (uint32_t)dos_word(parameters) << 4u;
+    if (destination >= 0xa0000u || image->body > 0xa0000u - destination) return 8u;
+    dos_image_copy(image, emulator->region_data + destination, dos_word(parameters + 2u));
     return 0u;
 }
 
@@ -1758,16 +1854,18 @@ xxemul_status xxemul_dos_files_exec(xxemul *emulator)
     size_t env_size = 0, env_capacity = 0x8000u + DOS_MAX_GUEST_PATH + 4u, i;
     uint32_t minimum, maximum, body_paragraphs;
     xxemul_x86_state state;
+    uint8_t function;
 
     if (!emulator || !emulator->dos_mode) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    function = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
     dos_lock();
     session = dos_find(emulator);
     dos_unlock();
-    if (!session || (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX] || (emulator->dos_cr0 & 1u) || emulator->mode != XXEMUL_MODE_X86_16) {
+    if (!session || (function != 0u && function != 3u) || (emulator->dos_cr0 & 1u) || emulator->mode != XXEMUL_MODE_X86_16) {
         dos_result(emulator, 1u, 1);
         return XXEMUL_STATUS_OK;
     }
-    if (session->depth >= DOS_MAX_PROCESS_DEPTH) {
+    if (function == 0u && session->depth >= DOS_MAX_PROCESS_DEPTH) {
         dos_result(emulator, 8u, 1);
         return XXEMUL_STATUS_OK;
     }
@@ -1780,7 +1878,13 @@ xxemul_status xxemul_dos_files_exec(xxemul *emulator)
         dos_result(emulator, 3u, 1);
         return XXEMUL_STATUS_OK;
     }
-    error = dos_child_read(session, name, host, &image);
+    error = dos_child_read(session, name, host, &image, function == 3u);
+    if (function == 3u) {
+        if (!error) error = dos_load_overlay(emulator, &image);
+        free(image.bytes);
+        dos_result(emulator, error, error != 0u);
+        return XXEMUL_STATUS_OK;
+    }
     if (error) goto fail;
     dos_real_read(emulator, emulator->x86.segment[XXEMUL_X86_ES], (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX], block, sizeof(block));
     command_offset = dos_word(block + 2u);
@@ -1927,14 +2031,8 @@ xxemul_status xxemul_dos_files_exec(xxemul *emulator)
         memcpy(psp + 0x80u, tail, sizeof(tail));
         memcpy(psp + 0x5cu, fcb, sizeof(fcb));
         memcpy(emulator->region_data + ((uint32_t)env_block << 4u), environment, env_size);
-        memcpy(body, image.bytes + image.header, image.body);
-        if (image.mz)
-            for (i = 0; i < image.relocations; ++i) {
-                const uint8_t *entry = image.bytes + image.table + i * 4u;
-                uint8_t *at = body + (size_t)dos_word(entry + 2u) * 16u + dos_word(entry);
-                xxemul_dos_write_word(at, (uint16_t)(dos_word(at) + load));
-            }
-        else xxemul_dos_write_word(psp + (uint16_t)state.gpr[XXEMUL_X86_RSP], 0u);
+        dos_image_copy(&image, body, load);
+        if (!image.mz) xxemul_dos_write_word(psp + (uint16_t)state.gpr[XXEMUL_X86_RSP], 0u);
         xxemul_dos_write_word(emulator->region_data + (((uint32_t)child - 1u) << 4u) + 1u, child);
         xxemul_dos_write_word(emulator->region_data + (((uint32_t)env_block - 1u) << 4u) + 1u, child);
     }
