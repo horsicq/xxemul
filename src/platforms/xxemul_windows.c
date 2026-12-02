@@ -1032,6 +1032,7 @@ static int win_image_string(xxemul_windows *process, uint64_t rva, char *output,
     return 0;
 }
 
+static int win_trace_enabled(void);
 static const char *const win_export_names[] = {"LoadLibraryA",
                                                "LoadLibraryW",
                                                "LoadLibraryExA",
@@ -4565,6 +4566,7 @@ static win_module *win_find_module(xxemul_windows *process, const char *name, in
         for (i = 0u; i < process->module_count; ++i)
             if (process->modules[i].live && !process->modules[i].real && win_equal(process->modules[i].name, "kernel32.dll")) module->base += WIN_MODULE_STRIDE;
     }
+    if (win_trace_enabled()) fprintf(stderr, "WINTRACE-MOD create name=%s base=0x%llx count=%u\n", module->name, (unsigned long long)module->base, (unsigned)process->module_count);
     module->building = 1u;
     module->live = 1u;
     ++process->module_count;
@@ -9659,6 +9661,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
             return XXEMUL_STATUS_OK;
         }
         module = win_find_module(process, text, 0);
+        if (win_trace_enabled()) fprintf(stderr, "WINTRACE-MOD lookup api=%s text='%s' found=%s base=0x%llx\n", name, text, module ? module->name : "(null)", module ? (unsigned long long)module->base : 0ull);
         if (!loading) {
             if (module) *result = module->base;
             else process->last_error = 126u;
@@ -13888,6 +13891,10 @@ static void win_seh_step_info(xxemul_windows *process, xxemul_step_info *info, u
 static xxemul_status win_seh_terminate(xxemul_windows *process, uint32_t code)
 {
     size_t index;
+    if (xxemul_windows_trace_active()) {
+        fprintf(stderr, "WINTRACE-DUMP terminate code=%08x\n", code);
+        xxemul_windows_trace_dump();
+    }
     process->exit_code = code;
     process->emulator->exit_code = (uint8_t)code;
     process->emulator->halted = 1u;
@@ -14091,6 +14098,9 @@ static xxemul_status win_seh_invoke(xxemul_windows *process, win_seh_frame *fram
             !win_store(process, frame->dispatcher + 8u, 4u, frame->registration) || !win_store(process, win_current_teb(process), 4u, frame->dispatcher))
             return XXEMUL_STATUS_ADDRESS_FAULT;
     }
+    if (xxemul_windows_trace_active())
+        fprintf(stderr, "WINTRACE-SEH invoke kind=%u handler=%08llx depth=%u frame_kind=%u\n",
+                kind, (unsigned long long)handler, process->seh_depth, frame->kind);
     e->halted = 0u;
     return XXEMUL_STATUS_OK;
 }
@@ -14136,11 +14146,76 @@ static int win_seh_arena(xxemul_windows *process, win_seh_frame *frame, uint64_t
     return 1;
 }
 
+
+/* --- diagnostic instruction ring (env-gated via XXEMUL_WIN_TRACE) -------- */
+#define WIN_TRACE_RING_SIZE 8192u
+
+typedef struct win_trace_entry {
+    uint64_t ip, sp, ax, bx, cx, dx, si, di, bp;
+    uint8_t bytes[8];
+} win_trace_entry;
+
+static win_trace_entry win_trace_ring[WIN_TRACE_RING_SIZE];
+static size_t win_trace_pos;
+static int win_trace_state = -1;
+
+static int win_trace_enabled(void)
+{
+    if (win_trace_state < 0) win_trace_state = getenv("XXEMUL_WIN_TRACE") != NULL;
+    return win_trace_state;
+}
+
+int xxemul_windows_trace_active(void)
+{
+    return win_trace_enabled();
+}
+
+void xxemul_windows_trace_record(xxemul *emulator)
+{
+    win_trace_entry *entry;
+    if (!win_trace_enabled() || !emulator || emulator->arch != XXEMUL_ARCH_X86) return;
+    entry = &win_trace_ring[win_trace_pos];
+    win_trace_pos = (win_trace_pos + 1u) % WIN_TRACE_RING_SIZE;
+    entry->ip = emulator->x86.ip;
+    entry->sp = emulator->x86.gpr[XXEMUL_X86_RSP];
+    entry->ax = emulator->x86.gpr[XXEMUL_X86_RAX];
+    entry->bx = emulator->x86.gpr[XXEMUL_X86_RBX];
+    entry->cx = emulator->x86.gpr[XXEMUL_X86_RCX];
+    entry->dx = emulator->x86.gpr[XXEMUL_X86_RDX];
+    entry->si = emulator->x86.gpr[XXEMUL_X86_RSI];
+    entry->di = emulator->x86.gpr[XXEMUL_X86_RDI];
+    entry->bp = emulator->x86.gpr[XXEMUL_X86_RBP];
+    memset(entry->bytes, 0, sizeof(entry->bytes));
+    (void)xxemul_read_memory(emulator, entry->ip, entry->bytes, sizeof(entry->bytes));
+}
+
+void xxemul_windows_trace_dump(void)
+{
+    size_t index, count = WIN_TRACE_RING_SIZE;
+    if (!win_trace_enabled()) return;
+    if (win_trace_pos < count) count = win_trace_pos;
+    for (index = 0; index < count; ++index) {
+        const win_trace_entry *entry = &win_trace_ring[(win_trace_pos + WIN_TRACE_RING_SIZE - count + index) % WIN_TRACE_RING_SIZE];
+        fprintf(stderr,
+                "WINTRACE ip=%08llx sp=%08llx ax=%08llx bx=%08llx cx=%08llx dx=%08llx si=%08llx di=%08llx bp=%08llx b=%02x%02x%02x%02x%02x%02x%02x%02x\n",
+                (unsigned long long)entry->ip, (unsigned long long)entry->sp, (unsigned long long)entry->ax,
+                (unsigned long long)entry->bx, (unsigned long long)entry->cx, (unsigned long long)entry->dx,
+                (unsigned long long)entry->si, (unsigned long long)entry->di, (unsigned long long)entry->bp,
+                entry->bytes[0], entry->bytes[1], entry->bytes[2], entry->bytes[3],
+                entry->bytes[4], entry->bytes[5], entry->bytes[6], entry->bytes[7]);
+    }
+    fflush(stderr);
+}
+
 static xxemul_status win_seh_begin(xxemul_windows *process, const xxemul_x86_state *cpu, const xxemul_arm_state *arm, uint32_t code, uint32_t flags, uint64_t address,
                                    uint64_t linked, unsigned count, const uint64_t *parameters, xxemul_status original, int first_chance)
 {
     win_seh_frame *frame;
     unsigned index;
+    if (xxemul_windows_trace_active()) {
+        fprintf(stderr, "WINTRACE-DUMP seh-begin code=%08x addr=%llx depth=%u orig=%d\n", code, (unsigned long long)address, process->seh_depth, (int)original);
+        xxemul_windows_trace_dump();
+    }
     if (process->seh_depth >= WIN_MAX_SEH_DEPTH) return win_seh_terminate(process, 0xc00000fdu);
     frame = &process->seh_frames[process->seh_depth];
     memset(frame, 0, sizeof(*frame));
@@ -14431,6 +14506,13 @@ static xxemul_status win_seh_next(xxemul_windows *process, win_seh_frame *frame)
                     frame->phase = WIN_SEH_UNHANDLED;
                     continue;
                 }
+                if (xxemul_windows_trace_active()) {
+                    uint64_t dbg_next = 0, dbg_handler = 0;
+                    int dbg_ok = win_seh_x86_registration(process, frame->registration, &dbg_next, &dbg_handler);
+                    fprintf(stderr, "WINTRACE-SEH walk reg=%08llx ok=%d next=%08llx handler=%08llx searched=%u\n",
+                            (unsigned long long)frame->registration, dbg_ok,
+                            (unsigned long long)dbg_next, (unsigned long long)dbg_handler, frame->searched);
+                }
                 if (++frame->searched > WIN_MAX_SEH_SEARCH || !win_seh_x86_registration(process, frame->registration, &next, &handler))
                     return win_seh_secondary(process, frame, 0xc0000028u);
                 frame->next_registration = next;
@@ -14627,6 +14709,11 @@ static xxemul_status win_seh_return(xxemul_windows *process, xxemul_step_info *i
     if (!process->seh_depth) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     frame = &process->seh_frames[process->seh_depth - 1u];
     result = (uint32_t)(process->emulator->arch == XXEMUL_ARCH_ARM ? process->emulator->arm.gpr[0] : process->emulator->x86.gpr[XXEMUL_X86_RAX]);
+    if (xxemul_windows_trace_active())
+        fprintf(stderr, "WINTRACE-SEH return call_kind=%u result=%08x depth=%u frame_kind=%u eip=%08llx esp=%08llx\n",
+                frame->call_kind, result, process->seh_depth, frame->kind,
+                (unsigned long long)win_seh_ip(process),
+                (unsigned long long)(process->emulator->arch == XXEMUL_ARCH_ARM ? process->emulator->arm.sp : process->emulator->x86.gpr[XXEMUL_X86_RSP]));
     if (win_seh_crt_return(process, frame, result, &status)) {
         win_seh_step_info(process, info, previous_ip);
         return status;

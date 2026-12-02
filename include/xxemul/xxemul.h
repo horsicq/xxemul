@@ -393,6 +393,9 @@ XXEMUL_API xxemul_status xxemul_set_debug_traps(xxemul *emulator, int enabled);
  * probes/debugging. Explicit software exception APIs and existing active handlers still run normally.
  * This does not turn an unhandled exception into successful execution. */
 XXEMUL_API xxemul_status xxemul_set_windows_fault_dispatch(xxemul *emulator, int enabled);
+XXEMUL_API void xxemul_windows_trace_record(xxemul *emulator);
+XXEMUL_API int xxemul_windows_trace_active(void);
+XXEMUL_API void xxemul_windows_trace_dump(void);
 /** Opt-in native-required DLL names. Empty selection preserves the modeled
  * policy. Names are copied before process start; missing selected files never
  * fall back to synthetic modules. PE32/PE64 x86 only; no live policy changes. */
