@@ -34,15 +34,17 @@ static void bios_iret_vector(uint8_t *memory, unsigned vector, uint16_t offset)
 
 void xxemul_bios_initialize_vectors(xxemul *emulator)
 {
-    /* DOS utilities use the reset jump, date, and model byte to identify an
-     * IBM PC compatible. The ROM has no boot code, so its reset entry halts. */
+    /* DOS extenders read the model byte to choose an A20 control method.
+     * Identify the emulated 8042 and cascaded PICs as PC/AT compatible.
+     * The synthetic ROM has no boot code, so its reset entry halts. */
     static const uint8_t reset_vector[] = {
         0xeau, (uint8_t)(XXEMUL_BIOS_RESET_STUB_OFFSET & 0xffu), (uint8_t)(XXEMUL_BIOS_RESET_STUB_OFFSET >> 8u),
-        (uint8_t)(XXEMUL_DOS_ROM_SEGMENT & 0xffu), (uint8_t)(XXEMUL_DOS_ROM_SEGMENT >> 8u), '0', '8', '/', '1', '2', '/', '8', '1', 0x00u, 0xffu, 0x55u};
+        (uint8_t)(XXEMUL_DOS_ROM_SEGMENT & 0xffu), (uint8_t)(XXEMUL_DOS_ROM_SEGMENT >> 8u), '1', '1', '/', '1', '5', '/', '8', '5', 0x00u, 0xfcu, 0x55u};
     uint8_t *memory = emulator->region_data;
     /* A guest can save these entries through the IVT and chain to them. */
     bios_iret_vector(memory, 0x21u, XXEMUL_DOS_INT21_THUNK_OFFSET);
     bios_iret_vector(memory, 0x10u, XXEMUL_DOS_INT10_THUNK_OFFSET);
+    bios_iret_vector(memory, 0x15u, XXEMUL_DOS_INT15_THUNK_OFFSET);
     bios_iret_vector(memory, 0x16u, XXEMUL_DOS_INT16_THUNK_OFFSET);
     bios_iret_vector(memory, 0x2fu, XXEMUL_DOS_INT2F_THUNK_OFFSET);
     /* Host input is queued directly, so the inactive IRQ1 and Ctrl-Break
@@ -271,6 +273,21 @@ static xxemul_status xxemul_bios_dpmi(xxemul *emulator)
     return XXEMUL_STATUS_OK;
 }
 
+static uint16_t xxemul_bios_extended_memory(const xxemul *emulator)
+{
+    const uint64_t extended_start = 0x100000u;
+    const uint64_t at_limit_kib = 0x3c00u;
+    uint64_t end = emulator->region_size;
+    uint64_t available_kib;
+
+    /* A running DPMI client and its host already own extended memory. */
+    if (emulator->dos_dpmi_next_selector || emulator->region_address != 0u) return 0u;
+    if (emulator->dos_dpmi_heap_limit && end > emulator->dos_dpmi_heap_limit) end = emulator->dos_dpmi_heap_limit;
+    if (end <= extended_start) return 0u;
+    available_kib = (end - extended_start) / 1024u;
+    return (uint16_t)(available_kib < at_limit_kib ? available_kib : at_limit_kib);
+}
+
 xxemul_status xxemul_bios_interrupt(xxemul *emulator, uint8_t vector)
 {
     switch (vector) {
@@ -280,7 +297,7 @@ xxemul_status xxemul_bios_interrupt(xxemul *emulator, uint8_t vector)
         case 0x16u: return xxemul_bios_keyboard(emulator);
         case 0x15u:
             if (xxemul_bios_ah(emulator) == 0x88u) {
-                xxemul_bios_set_ax(emulator, 0u);
+                xxemul_bios_set_ax(emulator, xxemul_bios_extended_memory(emulator));
                 emulator->x86.flags &= ~UINT64_C(1);
                 return XXEMUL_STATUS_OK;
             }

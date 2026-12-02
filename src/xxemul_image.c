@@ -258,11 +258,17 @@ xxemul_status xxemul_dos_set_dpmi_memory(xxemul *emulator, uint32_t mib)
     uint32_t limit;
     if (!XXEMUL_ENABLE_MSDOS || !emulator || !emulator->dos_mode || emulator->mode != XXEMUL_MODE_X86_16 ||
         (emulator->dos_cr0 & 1u) || emulator->dos_dpmi_next_selector || emulator->in_step ||
-        !mib || mib > (UINT32_MAX - XXEMUL_DPMI_HEAP_BASE) / mib_bytes) {
+        !mib || mib > (XXEMUL_IMAGE_MAX_REGION_SIZE - XXEMUL_DPMI_HEAP_BASE) / mib_bytes) {
         return XXEMUL_STATUS_INVALID_ARGUMENT;
     }
     limit = XXEMUL_DPMI_HEAP_BASE + mib * mib_bytes;
-    if (limit > emulator->region_size) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (limit > emulator->region_size) {
+        uint8_t *region = (uint8_t *)xx_mem_realloc(emulator->region_data, limit);
+        if (!region) return XXEMUL_STATUS_OUT_OF_MEMORY;
+        memset(region + emulator->region_size, 0, limit - emulator->region_size);
+        emulator->region_data = region;
+        emulator->region_size = limit;
+    }
     emulator->dos_dpmi_heap_limit = limit;
     return XXEMUL_STATUS_OK;
 }

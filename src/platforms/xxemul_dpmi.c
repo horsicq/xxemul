@@ -6,16 +6,26 @@
 #include <string.h>
 
 #define DPMI_GDT_BASE 0x100000u
+#define DPMI_LDT_BASE 0x113000u
+#define DPMI_LDT_SIZE (16u * 8u)
+#define DPMI_LDT_SELECTOR 0x0fe8u
+#define DPMI_CLIENT_CODE 0xfbu
+#define DPMI_CLIENT_DATA 0xf3u
 #define DPMI_CF UINT64_C(1)
 #define DPMI_CALLBACK_FIRST 0x1000u
 #define DPMI_CALLBACK_RETURN 0x0800u
 #define DPMI_REAL_RETURN 0x0900u
+#define DPMI_STATE_REAL 0x0b00u
+#define DPMI_STATE_PROTECTED 0x0b10u
+#define DPMI_RAW_TO_REAL 0x0b20u
+#define DPMI_RAW_TO_PROTECTED 0x0b30u
 #define DPMI_CALLBACK_STACK_BASE 0x102000u
 #define DPMI_REAL_STACK_BASE 0xe0000u
 #define DPMI_TRANSITION_SIMULATE 1u
 #define DPMI_TRANSITION_CALLBACK 2u
 #define DPMI_TRANSITION_REFLECT 3u
 #define DPMI_REFLECTION_PACKET_BASE 0x112000u
+#define DPMI_REAL_PROCEDURE 0x100u
 
 static xxemul_status dpmi_begin_reflection(xxemul *emulator, uint8_t vector);
 
@@ -48,9 +58,14 @@ static void dpmi_put_u32(uint8_t *bytes, uint32_t value)
     bytes[3] = (uint8_t)(value >> 24u);
 }
 
+static uint8_t *dpmi_table_descriptor(xxemul *emulator, uint16_t selector)
+{
+    return emulator->region_data + ((selector & 4u) ? DPMI_LDT_BASE : DPMI_GDT_BASE) + (selector & ~7u);
+}
+
 static void dpmi_descriptor(xxemul *emulator, uint16_t selector, uint32_t base, uint32_t limit, uint8_t access, uint8_t flags)
 {
-    uint8_t *bytes = emulator->region_data + DPMI_GDT_BASE + selector;
+    uint8_t *bytes = dpmi_table_descriptor(emulator, selector);
     uint32_t encoded_limit = limit;
 
     if (limit > 0xfffffu) {
@@ -79,7 +94,7 @@ static int dpmi_callback_owns_selector(const xxemul *emulator, uint16_t selector
 {
     unsigned slot;
     for (slot = 0u; slot < XXEMUL_DPMI_CALLBACK_SLOTS; ++slot)
-        if (emulator->dos_dpmi_callbacks[slot].procedure_selector && emulator->dos_dpmi_callbacks[slot].stack_alias == selector) return 1;
+        if (emulator->dos_dpmi_callbacks[slot].procedure_selector && (emulator->dos_dpmi_callbacks[slot].stack_alias & ~3u) == (selector & ~3u)) return 1;
     return 0;
 }
 
@@ -105,10 +120,15 @@ static void dpmi_descriptors_used(xxemul *emulator, uint16_t first, uint16_t cou
 static uint8_t *dpmi_client_descriptor(xxemul *emulator, uint16_t selector)
 {
     uint8_t *descriptor;
-    if (selector < 8u || selector == XXEMUL_DPMI_HOST_SELECTOR || selector == XXEMUL_DPMI_STACK_SELECTOR || selector >= emulator->dos_dpmi_next_selector ||
-        (selector & 7u) != 0u)
-        return NULL;
-    descriptor = emulator->region_data + DPMI_GDT_BASE + selector;
+    selector &= (uint16_t)~3u;
+    if (selector & 4u) {
+        if (selector >= DPMI_LDT_SIZE) return NULL;
+        descriptor = emulator->region_data + DPMI_LDT_BASE + (selector & ~7u);
+    } else {
+        if (selector < 8u || selector == DPMI_LDT_SELECTOR || selector == (XXEMUL_DPMI_HOST_SELECTOR & ~3u) || selector == (XXEMUL_DPMI_STACK_SELECTOR & ~3u) ||
+            selector >= emulator->dos_dpmi_next_selector) return NULL;
+        descriptor = emulator->region_data + DPMI_GDT_BASE + selector;
+    }
     return descriptor[5] ? descriptor : NULL;
 }
 
@@ -126,16 +146,28 @@ static uint32_t dpmi_descriptor_limit(const uint8_t *descriptor)
 static void dpmi_refresh_descriptor(xxemul *emulator, uint16_t selector, const uint8_t *descriptor)
 {
     unsigned i;
+    /* A DPMI 0.9 client may update its code descriptor before a far transfer. */
     for (i = 0u; i < XXEMUL_X86_SEGMENT_COUNT; ++i)
-        if (emulator->x86.segment[i] == selector)
-            dpmi_cache(emulator, i, selector, dpmi_descriptor_base(descriptor), dpmi_descriptor_limit(descriptor), descriptor[5], descriptor[6] >> 4u);
+        if (i != XXEMUL_X86_CS && (emulator->x86.segment[i] & ~3u) == (selector & ~3u))
+            dpmi_cache(emulator, i, emulator->x86.segment[i], dpmi_descriptor_base(descriptor), dpmi_descriptor_limit(descriptor), descriptor[5], descriptor[6] >> 4u);
 }
 
 static void dpmi_initialize_vectors(xxemul *emulator)
 {
     unsigned vector;
-    dpmi_descriptor(emulator, XXEMUL_DPMI_HOST_SELECTOR, XXEMUL_DPMI_HOST_CODE_BASE, 0xfffu, 0x9bu, 0u);
-    dpmi_descriptor(emulator, XXEMUL_DPMI_STACK_SELECTOR, DPMI_CALLBACK_STACK_BASE, 0xffffu, 0x93u, emulator->dos_dpmi_client32 ? 4u : 0u);
+    dpmi_descriptor(emulator, XXEMUL_DPMI_HOST_SELECTOR, XXEMUL_DPMI_HOST_CODE_BASE, 0xfffu, DPMI_CLIENT_CODE, 0u);
+    dpmi_descriptor(emulator, XXEMUL_DPMI_STACK_SELECTOR, DPMI_CALLBACK_STACK_BASE, 0xffffu, DPMI_CLIENT_DATA, emulator->dos_dpmi_client32 ? 4u : 0u);
+    /* Keep the first 16 LDT entries available for fixed-selector clients. */
+    memset(emulator->region_data + DPMI_LDT_BASE, 0, DPMI_LDT_SIZE);
+    dpmi_descriptor(emulator, DPMI_LDT_SELECTOR, DPMI_LDT_BASE, DPMI_LDT_SIZE - 1u, 0x82u, 0u);
+    emulator->dos_ldtr_selector = DPMI_LDT_SELECTOR;
+    emulator->dos_ldtr_base = DPMI_LDT_BASE;
+    emulator->dos_ldtr_limit = DPMI_LDT_SIZE - 1u;
+    /* This host has no separate dormant mode context to save. Both state
+     * procedures are callable FAR returns, using the client's pointer width. */
+    emulator->region_data[XXEMUL_DPMI_HOST_CODE_BASE + DPMI_STATE_REAL] = 0xcbu;
+    emulator->region_data[XXEMUL_DPMI_HOST_CODE_BASE + DPMI_STATE_PROTECTED] = emulator->dos_dpmi_client32 ? 0x66u : 0xcbu;
+    emulator->region_data[XXEMUL_DPMI_HOST_CODE_BASE + DPMI_STATE_PROTECTED + 1u] = 0xcbu;
     emulator->dos_idtr_base = XXEMUL_DPMI_IDT_BASE;
     emulator->dos_idtr_limit = 256u * 8u - 1u;
     for (vector = 0u; vector < 256u; ++vector) {
@@ -145,7 +177,7 @@ static void dpmi_initialize_vectors(xxemul *emulator)
         memset(gate, 0, 8u);
         dpmi_put_u16(gate, offset);
         dpmi_put_u16(gate + 2u, XXEMUL_DPMI_HOST_SELECTOR);
-        gate[5] = emulator->dos_dpmi_client32 ? 0x8eu : 0x86u;
+        gate[5] = (uint8_t)(XXEMUL_DPMI_GATE_DPL | (emulator->dos_dpmi_client32 ? 0x8eu : 0x86u));
         /* An old vector is a callable protected entry, including when a
          * handler chains with PUSHF[D]/CALL FAR rather than another INT. */
         memset(code, 0xcc, 4u);
@@ -178,7 +210,7 @@ static xxemul_status dpmi_protected_vector(xxemul *emulator, int setting)
     }
     selector = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX];
     offset = emulator->dos_dpmi_client32 ? (uint32_t)emulator->x86.gpr[XXEMUL_X86_RDX] : (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
-    descriptor = selector == XXEMUL_DPMI_HOST_SELECTOR ? emulator->region_data + DPMI_GDT_BASE + selector : dpmi_client_descriptor(emulator, selector);
+    descriptor = selector == XXEMUL_DPMI_HOST_SELECTOR ? dpmi_table_descriptor(emulator, selector) : dpmi_client_descriptor(emulator, selector);
     if (!descriptor || (descriptor[5] & 0x98u) != 0x98u || (descriptor[6] & 0x20u) || ((descriptor[5] >> 5u) & 3u) != (emulator->x86.segment[XXEMUL_X86_CS] & 3u) ||
         (selector & 3u) != (emulator->x86.segment[XXEMUL_X86_CS] & 3u) || offset > dpmi_descriptor_limit(descriptor))
         goto invalid;
@@ -188,7 +220,7 @@ static xxemul_status dpmi_protected_vector(xxemul *emulator, int setting)
     dpmi_put_u16(gate, (uint16_t)offset);
     dpmi_put_u16(gate + 2u, selector);
     gate[4] = 0u;
-    gate[5] = emulator->dos_dpmi_client32 ? 0x8eu : 0x86u;
+    gate[5] = (uint8_t)(XXEMUL_DPMI_GATE_DPL | (emulator->dos_dpmi_client32 ? 0x8eu : 0x86u));
     dpmi_put_u16(gate + 6u, emulator->dos_dpmi_client32 ? (uint16_t)(offset >> 16u) : 0u);
     return XXEMUL_STATUS_OK;
 invalid:
@@ -213,6 +245,10 @@ xxemul_status xxemul_dpmi_reflect_interrupt(xxemul *emulator, uint8_t vector)
         case 0x1au:
         case 0x33u: return xxemul_bios_interrupt(emulator, vector);
         case 0x21u: return xxemul_msdos_interrupt(emulator, vector);
+        case 0x2fu:
+            if ((uint16_t)emulator->x86.gpr[XXEMUL_X86_RAX] != 0x1686u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 0u); /* DPMI client is in protected mode. */
+            return XXEMUL_STATUS_OK;
         case 0x31u: return xxemul_dpmi_interrupt(emulator);
         default: return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     }
@@ -234,11 +270,11 @@ static uint8_t *dpmi_descriptor_buffer(xxemul *emulator, int writing, size_t siz
 
 static uint8_t *dpmi_pointer(xxemul *emulator, uint16_t selector, uint32_t offset, size_t size, int code)
 {
-    uint8_t *d = selector == XXEMUL_DPMI_HOST_SELECTOR || selector == XXEMUL_DPMI_STACK_SELECTOR ? emulator->region_data + DPMI_GDT_BASE + selector
+    uint8_t *d = selector == XXEMUL_DPMI_HOST_SELECTOR || selector == XXEMUL_DPMI_STACK_SELECTOR ? dpmi_table_descriptor(emulator, selector)
                                                                                                  : dpmi_client_descriptor(emulator, selector);
     uint32_t limit, upper;
     uint64_t address;
-    if (!d || !size || (d[5] & 0x90u) != 0x90u || (d[6] & 0x20u) || ((d[5] >> 5u) & 3u) != 0u || (selector & 3u)) return NULL;
+    if (!d || !size || (d[5] & 0xf0u) != 0xf0u || (d[6] & 0x20u)) return NULL;
     if (code ? !(d[5] & 8u) : ((d[5] & 0x0au) != 2u)) return NULL;
     limit = dpmi_descriptor_limit(d);
     upper = (d[6] & 0x40u) ? UINT32_MAX : UINT16_MAX;
@@ -252,7 +288,7 @@ static uint8_t *dpmi_pointer(xxemul *emulator, uint16_t selector, uint32_t offse
 
 static void dpmi_load_selector(xxemul *emulator, unsigned index, uint16_t selector)
 {
-    const uint8_t *d = emulator->region_data + DPMI_GDT_BASE + selector;
+    const uint8_t *d = dpmi_table_descriptor(emulator, selector);
     dpmi_cache(emulator, index, selector, dpmi_descriptor_base(d), dpmi_descriptor_limit(d), d[5], d[6] >> 4u);
 }
 
@@ -312,13 +348,13 @@ static xxemul_status dpmi_callback_allocate(xxemul *emulator)
         emulator->x86.flags |= DPMI_CF;
         return XXEMUL_STATUS_OK;
     }
-    dpmi_descriptor(emulator, alias, 0u, 0xffffu, 0x93u, 0u);
+    dpmi_descriptor(emulator, alias, 0u, 0xffffu, DPMI_CLIENT_DATA, 0u);
     dpmi_descriptors_used(emulator, alias, 1u);
     emulator->dos_dpmi_callbacks[slot].procedure_selector = procedure;
     emulator->dos_dpmi_callbacks[slot].procedure_offset = offset;
     emulator->dos_dpmi_callbacks[slot].packet_selector = packet;
     emulator->dos_dpmi_callbacks[slot].packet_offset = packet_offset;
-    emulator->dos_dpmi_callbacks[slot].stack_alias = alias;
+    emulator->dos_dpmi_callbacks[slot].stack_alias = alias | XXEMUL_DPMI_CLIENT_RPL;
     xxemul_x86_set_reg16(emulator, XXEMUL_X86_RCX, 0xf000u);
     xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, DPMI_CALLBACK_FIRST + slot * 16u);
     return XXEMUL_STATUS_OK;
@@ -331,7 +367,7 @@ static xxemul_status dpmi_callback_free(xxemul *emulator)
     if (segment == 0xf000u && offset >= DPMI_CALLBACK_FIRST && (offset - DPMI_CALLBACK_FIRST) % 16u == 0u && slot < XXEMUL_DPMI_CALLBACK_SLOTS &&
         emulator->dos_dpmi_callbacks[slot].procedure_selector && !emulator->dos_dpmi_callbacks[slot].active) {
         uint16_t alias = emulator->dos_dpmi_callbacks[slot].stack_alias;
-        memset(emulator->region_data + DPMI_GDT_BASE + alias, 0, 8u);
+        memset(dpmi_table_descriptor(emulator, alias), 0, 8u);
         memset(emulator->dos_dpmi_callbacks + slot, 0, sizeof(emulator->dos_dpmi_callbacks[slot]));
         return XXEMUL_STATUS_OK;
     }
@@ -395,13 +431,13 @@ static xxemul_status dpmi_allocate_dos(xxemul *emulator)
     for (i = 0u; i < count; ++i) {
         uint32_t remaining = (uint32_t)paragraphs * 16u - i * 0x10000u;
         uint32_t limit = (i == 0u || remaining < 0x10000u) ? remaining - 1u : 0xffffu;
-        dpmi_descriptor(emulator, (uint16_t)(selector + i * 8u), ((uint32_t)segment << 4u) + i * 0x10000u, limit, 0x93u, emulator->dos_dpmi_client32 ? 4u : 0u);
+        dpmi_descriptor(emulator, (uint16_t)(selector + i * 8u), ((uint32_t)segment << 4u) + i * 0x10000u, limit, DPMI_CLIENT_DATA, emulator->dos_dpmi_client32 ? 4u : 0u);
     }
     dpmi_descriptors_used(emulator, selector, count);
     emulator->dos_dpmi_dos_segment[selector / 8u] = segment;
     emulator->dos_dpmi_dos_descriptors[selector / 8u] = (uint8_t)count;
     xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, segment);
-    xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, selector);
+    xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, selector | XXEMUL_DPMI_CLIENT_RPL);
     emulator->x86.flags &= ~DPMI_CF;
     return XXEMUL_STATUS_OK;
 }
@@ -409,7 +445,7 @@ static xxemul_status dpmi_allocate_dos(xxemul *emulator)
 static xxemul_status dpmi_free_dos(xxemul *emulator)
 {
     xxemul_x86_state saved = emulator->x86;
-    uint16_t selector = (uint16_t)saved.gpr[XXEMUL_X86_RDX];
+    uint16_t selector = (uint16_t)saved.gpr[XXEMUL_X86_RDX] & (uint16_t)~3u;
     uint16_t segment, count, error;
     unsigned i;
     xxemul_status status;
@@ -435,7 +471,7 @@ static xxemul_status dpmi_free_dos(xxemul *emulator)
     emulator->dos_dpmi_dos_segment[selector / 8u] = 0u;
     emulator->dos_dpmi_dos_descriptors[selector / 8u] = 0u;
     for (i = 0u; i < XXEMUL_X86_SEGMENT_COUNT; ++i) {
-        uint16_t current = emulator->x86.segment[i];
+        uint16_t current = emulator->x86.segment[i] & (uint16_t)~3u;
         if (current >= selector && current < selector + count * 8u) {
             emulator->x86.segment[i] = 0u;
             emulator->dos_segments[i].valid = 0u;
@@ -697,24 +733,24 @@ xxemul_status xxemul_dpmi_enter(xxemul *emulator)
     memset(emulator->dos_dpmi_memory, 0, sizeof(emulator->dos_dpmi_memory));
     dpmi_initialize_vectors(emulator);
 
-    dpmi_descriptor(emulator, 0x08u, (uint32_t)return_segment << 4u, 0xffffu, 0x9bu, 0u);
-    dpmi_descriptor(emulator, 0x10u, (uint32_t)stack_segment << 4u, 0xffffu, 0x93u, emulator->dos_dpmi_client32 ? 4u : 0u);
-    dpmi_descriptor(emulator, 0x18u, (uint32_t)data_segment << 4u, 0xffffu, 0x93u, emulator->dos_dpmi_client32 ? 4u : 0u);
-    dpmi_descriptor(emulator, 0x20u, (uint32_t)emulator->psp_segment << 4u, 0xffu, 0x93u, 0u);
+    dpmi_descriptor(emulator, 0x08u, (uint32_t)return_segment << 4u, 0xffffu, DPMI_CLIENT_CODE, 0u);
+    dpmi_descriptor(emulator, 0x10u, (uint32_t)stack_segment << 4u, 0xffffu, DPMI_CLIENT_DATA, emulator->dos_dpmi_client32 ? 4u : 0u);
+    dpmi_descriptor(emulator, 0x18u, (uint32_t)data_segment << 4u, 0xffffu, DPMI_CLIENT_DATA, emulator->dos_dpmi_client32 ? 4u : 0u);
+    dpmi_descriptor(emulator, 0x20u, (uint32_t)emulator->psp_segment << 4u, 0xffu, DPMI_CLIENT_DATA, 0u);
     if (environment) {
         /* PSP:2C is a selector after the initial DPMI mode switch. */
-        dpmi_descriptor(emulator, 0x28u, (uint32_t)environment << 4u, 0xffffu, 0x93u, emulator->dos_dpmi_client32 ? 4u : 0u);
-        dpmi_put_u16(psp + 0x2cu, 0x28u);
+        dpmi_descriptor(emulator, 0x28u, (uint32_t)environment << 4u, 0xffffu, DPMI_CLIENT_DATA, emulator->dos_dpmi_client32 ? 4u : 0u);
+        dpmi_put_u16(psp + 0x2cu, 0x28u | XXEMUL_DPMI_CLIENT_RPL);
         emulator->dos_dpmi_next_selector = 0x30u;
     }
     /* The DPMI host owns the transition to extended-memory addressing. */
     emulator->dos_port_92 |= 2u;
     emulator->dos_kbc_output |= 2u;
     emulator->dos_cr0 |= 1u;
-    dpmi_cache(emulator, XXEMUL_X86_CS, 0x08u, (uint32_t)return_segment << 4u, 0xffffu, 0x9bu, 0u);
-    dpmi_cache(emulator, XXEMUL_X86_SS, 0x10u, (uint32_t)stack_segment << 4u, 0xffffu, 0x93u, emulator->dos_dpmi_client32 ? 4u : 0u);
-    dpmi_cache(emulator, XXEMUL_X86_DS, 0x18u, (uint32_t)data_segment << 4u, 0xffffu, 0x93u, emulator->dos_dpmi_client32 ? 4u : 0u);
-    dpmi_cache(emulator, XXEMUL_X86_ES, 0x20u, (uint32_t)emulator->psp_segment << 4u, 0xffu, 0x93u, 0u);
+    dpmi_load_selector(emulator, XXEMUL_X86_CS, 0x08u | XXEMUL_DPMI_CLIENT_RPL);
+    dpmi_load_selector(emulator, XXEMUL_X86_SS, 0x10u | XXEMUL_DPMI_CLIENT_RPL);
+    dpmi_load_selector(emulator, XXEMUL_X86_DS, 0x18u | XXEMUL_DPMI_CLIENT_RPL);
+    dpmi_load_selector(emulator, XXEMUL_X86_ES, 0x20u | XXEMUL_DPMI_CLIENT_RPL);
     emulator->x86.segment[XXEMUL_X86_FS] = 0u;
     emulator->x86.segment[XXEMUL_X86_GS] = 0u;
     memset(emulator->dos_segments + XXEMUL_X86_FS, 0, sizeof(emulator->dos_segments[XXEMUL_X86_FS]));
@@ -725,18 +761,24 @@ xxemul_status xxemul_dpmi_enter(xxemul *emulator)
     return XXEMUL_STATUS_OK;
 }
 
-static xxemul_status dpmi_begin_real_interrupt(xxemul *emulator, uint8_t vector, uint8_t *packet, uint8_t kind)
+static xxemul_status dpmi_begin_real_interrupt(xxemul *emulator, uint16_t vector, uint8_t *packet, uint8_t kind)
 {
     uint16_t words = kind == DPMI_TRANSITION_SIMULATE ? (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX] : 0u;
     uint16_t real_ss = dpmi_u16(packet + 0x30u), real_sp = dpmi_u16(packet + 0x2eu);
-    uint16_t ip = dpmi_u16(emulator->region_data + vector * 4u), cs = dpmi_u16(emulator->region_data + vector * 4u + 2u);
+    const uint8_t *entry = vector == DPMI_REAL_PROCEDURE ? packet + 0x2au : emulator->region_data + vector * 4u;
+    uint16_t ip = dpmi_u16(entry), cs = dpmi_u16(entry + 2u);
     xxemul_dpmi_transition *t;
     uint8_t parameters[256], frame[6];
     uint32_t protected_sp, protected_mask;
     const xxemul_x86_segment_cache *ss = emulator->dos_segments + XXEMUL_X86_SS;
     int resume_host = emulator->x86.segment[XXEMUL_X86_CS] == XXEMUL_DPMI_HOST_SELECTOR &&
                       emulator->x86.ip == XXEMUL_DPMI_HOST_VECTOR_BASE + (kind == DPMI_TRANSITION_SIMULATE ? 0x31u : (uint32_t)vector) * 4u;
-    if (!cs && !ip) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if (!cs && !ip) {
+        if (vector != DPMI_REAL_PROCEDURE) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 0x8021u);
+        emulator->x86.flags |= DPMI_CF;
+        return XXEMUL_STATUS_OK;
+    }
     if ((emulator->dos_cr0 & UINT32_C(0x80000000)) || emulator->dos_dpmi_transition_depth >= XXEMUL_DPMI_TRANSITIONS) {
         /* A reflected hardware/software interrupt is not an INT 31h call: an
          * AX=8012h/CF result would look like the real handler's output. */
@@ -764,7 +806,7 @@ static xxemul_status dpmi_begin_real_interrupt(xxemul *emulator, uint8_t vector,
     memset(t, 0, sizeof(*t));
     t->kind = kind;
     t->resume_host = (uint8_t)resume_host;
-    t->vector = kind == DPMI_TRANSITION_SIMULATE ? 0x31u : vector;
+    t->vector = kind == DPMI_TRANSITION_SIMULATE ? 0x31u : (uint8_t)vector;
     t->state = emulator->x86;
     t->state.ip = resume_host ? emulator->x86.ip : emulator->dos_call_next_ip;
     memcpy(t->segments, emulator->dos_segments, sizeof(t->segments));
@@ -837,7 +879,7 @@ static xxemul_status dpmi_finish_reflection(xxemul *emulator, const xxemul_dpmi_
         }
         for (selector = 8u; selector < emulator->dos_dpmi_next_selector; selector += 8u) {
             const uint8_t *d = emulator->region_data + DPMI_GDT_BASE + selector;
-            if (!dpmi_callback_owns_selector(emulator, selector) && (d[5] & 0xfeu) == 0x92u && dpmi_descriptor_base(d) == base && dpmi_descriptor_limit(d) >= 0xffffu)
+            if (!dpmi_callback_owns_selector(emulator, selector) && (d[5] & 0xfeu) == (DPMI_CLIENT_DATA & 0xfeu) && dpmi_descriptor_base(d) == base && dpmi_descriptor_limit(d) >= 0xffffu)
                 break;
         }
         if (selector == emulator->dos_dpmi_next_selector) {
@@ -847,11 +889,11 @@ static xxemul_status dpmi_finish_reflection(xxemul *emulator, const xxemul_dpmi_
                 emulator->dos_dpmi_next_selector = old_next;
                 return XXEMUL_STATUS_OUT_OF_MEMORY;
             }
-            dpmi_descriptor(emulator, selector, base, 0xffffu, 0x93u, emulator->dos_dpmi_client32 ? 4u : 0u);
+            dpmi_descriptor(emulator, selector, base, 0xffffu, DPMI_CLIENT_DATA, emulator->dos_dpmi_client32 ? 4u : 0u);
             dpmi_descriptors_used(emulator, selector, 1u);
             allocated[count++] = selector;
         }
-        selectors[i] = selector;
+        selectors[i] = selector | XXEMUL_DPMI_CLIENT_RPL;
     }
     emulator->x86 = t->state;
     memcpy(emulator->dos_segments, t->segments, sizeof(t->segments));
@@ -894,7 +936,7 @@ static xxemul_status dpmi_callback_enter(xxemul *emulator, unsigned slot)
     t->real_port92 = emulator->dos_port_92;
     t->real_kbc = emulator->dos_kbc_output;
     dpmi_packet_save(emulator, packet);
-    dpmi_descriptor(emulator, c->stack_alias, (uint32_t)real_ss << 4u, 0xffffu, 0x93u, 0u);
+    dpmi_descriptor(emulator, c->stack_alias, (uint32_t)real_ss << 4u, 0xffffu, DPMI_CLIENT_DATA, 0u);
     if (width == 4u) {
         dpmi_put_u32(stack, DPMI_CALLBACK_RETURN);
         dpmi_put_u32(stack + 4u, XXEMUL_DPMI_HOST_SELECTOR);
@@ -925,6 +967,69 @@ static xxemul_status dpmi_callback_enter(xxemul *emulator, unsigned slot)
     return XXEMUL_STATUS_OK;
 }
 
+static int dpmi_raw_protected_segment(xxemul *emulator, unsigned index, uint16_t selector, xxemul_x86_segment_cache *cache)
+{
+    const uint8_t *d;
+    memset(cache, 0, sizeof(*cache));
+    if (!selector) return index == XXEMUL_X86_DS || index == XXEMUL_X86_ES;
+    d = selector == XXEMUL_DPMI_HOST_SELECTOR || selector == XXEMUL_DPMI_STACK_SELECTOR
+            ? dpmi_table_descriptor(emulator, selector) : dpmi_client_descriptor(emulator, selector);
+    if (!d || (d[5] & 0xf0u) != 0xf0u || (d[6] & 0x20u)) return 0;
+    if (index == XXEMUL_X86_CS ? !(d[5] & 8u) :
+        index == XXEMUL_X86_SS ? (d[5] & 0x0au) != 2u : (d[5] & 0x0au) == 8u) return 0;
+    cache->base = dpmi_descriptor_base(d);
+    cache->limit = dpmi_descriptor_limit(d);
+    cache->access = d[5];
+    cache->flags = d[6] >> 4u;
+    cache->valid = 1u;
+    return 1;
+}
+
+static xxemul_status dpmi_raw_mode_switch(xxemul *emulator, int protected_mode)
+{
+    static const unsigned segments[] = {XXEMUL_X86_DS, XXEMUL_X86_ES, XXEMUL_X86_SS, XXEMUL_X86_CS};
+    static const unsigned registers[] = {XXEMUL_X86_RAX, XXEMUL_X86_RCX, XXEMUL_X86_RDX, XXEMUL_X86_RSI};
+    xxemul_x86_segment_cache cache[XXEMUL_X86_SEGMENT_COUNT] = {{0}};
+    uint16_t selectors[XXEMUL_X86_SEGMENT_COUNT] = {0};
+    uint32_t mask = protected_mode && emulator->dos_dpmi_client32 ? UINT32_MAX : UINT16_MAX;
+    uint32_t ip = (uint32_t)emulator->x86.gpr[XXEMUL_X86_RDI] & mask;
+    uint32_t sp = (uint32_t)emulator->x86.gpr[XXEMUL_X86_RBX] & mask;
+    unsigned i;
+
+    if (emulator->dos_cr0 & UINT32_C(0x80000000)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    for (i = 0u; i < sizeof(segments) / sizeof(segments[0]); ++i) {
+        unsigned index = segments[i];
+        uint16_t selector = (uint16_t)emulator->x86.gpr[registers[i]];
+        selectors[index] = selector;
+        if (protected_mode) {
+            if (!dpmi_raw_protected_segment(emulator, index, selector, cache + index)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        } else {
+            cache[index].base = (uint32_t)selector << 4u;
+            cache[index].limit = UINT16_MAX;
+            cache[index].access = index == XXEMUL_X86_CS ? 0x9bu : 0x93u;
+            cache[index].valid = 1u;
+        }
+    }
+    if (protected_mode) {
+        const xxemul_x86_segment_cache *code = cache + XXEMUL_X86_CS;
+        if (ip > code->limit || (uint64_t)code->base + ip >= emulator->region_size) return XXEMUL_STATUS_ADDRESS_FAULT;
+        emulator->dos_cr0 |= 1u;
+        emulator->dos_port_92 |= 2u;
+        emulator->dos_kbc_output |= 2u;
+    } else {
+        cache[XXEMUL_X86_FS].limit = cache[XXEMUL_X86_GS].limit = UINT16_MAX;
+        cache[XXEMUL_X86_FS].access = cache[XXEMUL_X86_GS].access = 0x93u;
+        cache[XXEMUL_X86_FS].valid = cache[XXEMUL_X86_GS].valid = 1u;
+        emulator->dos_cr0 &= ~UINT32_C(1);
+    }
+    memcpy(emulator->dos_segments, cache, sizeof(cache));
+    memcpy(emulator->x86.segment, selectors, sizeof(selectors));
+    emulator->mode = (cache[XXEMUL_X86_CS].flags & 4u) ? XXEMUL_MODE_X86_32 : XXEMUL_MODE_X86_16;
+    emulator->x86.gpr[XXEMUL_X86_RSP] = sp;
+    emulator->x86.ip = ip;
+    return XXEMUL_STATUS_OK;
+}
+
 int xxemul_dpmi_try_transition(xxemul *emulator, xxemul_step_info *info, xxemul_status *status)
 {
     uint64_t address;
@@ -933,7 +1038,11 @@ int xxemul_dpmi_try_transition(xxemul *emulator, xxemul_step_info *info, xxemul_
     uint8_t *packet;
     if (!emulator->dos_mode || !emulator->dos_dpmi_next_selector) return 0;
     address = (uint64_t)emulator->dos_segments[XXEMUL_X86_CS].base + ip;
-    if (!(emulator->dos_cr0 & 1u) && emulator->x86.segment[XXEMUL_X86_CS] == 0xf000u && ip >= DPMI_CALLBACK_FIRST &&
+    if (!(emulator->dos_cr0 & 1u) && emulator->x86.segment[XXEMUL_X86_CS] == 0xf000u && ip == DPMI_RAW_TO_PROTECTED) {
+        *status = dpmi_raw_mode_switch(emulator, 1);
+    } else if ((emulator->dos_cr0 & 1u) && emulator->x86.segment[XXEMUL_X86_CS] == XXEMUL_DPMI_HOST_SELECTOR && ip == DPMI_RAW_TO_REAL) {
+        *status = dpmi_raw_mode_switch(emulator, 0);
+    } else if (!(emulator->dos_cr0 & 1u) && emulator->x86.segment[XXEMUL_X86_CS] == 0xf000u && ip >= DPMI_CALLBACK_FIRST &&
         ip < DPMI_CALLBACK_FIRST + XXEMUL_DPMI_CALLBACK_SLOTS * 16u && (ip - DPMI_CALLBACK_FIRST) % 16u == 0u) {
         *status = dpmi_callback_enter(emulator, (ip - DPMI_CALLBACK_FIRST) / 16u);
     } else if ((emulator->dos_cr0 & 1u) && emulator->x86.segment[XXEMUL_X86_CS] == XXEMUL_DPMI_HOST_SELECTOR && ip == DPMI_CALLBACK_RETURN) {
@@ -1052,11 +1161,30 @@ xxemul_status xxemul_dpmi_interrupt(xxemul *emulator)
             uint16_t count = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX], i;
             selector = dpmi_find_descriptors(emulator, count);
             if (selector == 0u) break;
-            for (i = 0u; i < count; ++i) dpmi_descriptor(emulator, (uint16_t)(selector + i * 8u), 0u, 0xffffu, 0x93u, 0u);
+            for (i = 0u; i < count; ++i) dpmi_descriptor(emulator, (uint16_t)(selector + i * 8u), 0u, 0xffffu, DPMI_CLIENT_DATA, 0u);
             dpmi_descriptors_used(emulator, selector, count);
-            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, selector);
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, selector | XXEMUL_DPMI_CLIENT_RPL);
             return XXEMUL_STATUS_OK;
         }
+        case 0x0003u:
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 8u);
+            return XXEMUL_STATUS_OK;
+        case 0x0001u:
+            descriptor = dpmi_client_descriptor(emulator, selector);
+            if (!descriptor || dpmi_callback_owns_selector(emulator, selector) || (selector & ~3u) == (emulator->x86.segment[XXEMUL_X86_CS] & ~3u) ||
+                (selector & ~3u) == (emulator->x86.segment[XXEMUL_X86_SS] & ~3u) || (!(selector & 4u) && emulator->dos_dpmi_dos_descriptors[selector / 8u])) {
+                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 0x8022u);
+                emulator->x86.flags |= DPMI_CF;
+                return XXEMUL_STATUS_OK;
+            }
+            memset(descriptor, 0, 8u);
+            for (unsigned index = 0u; index < XXEMUL_X86_SEGMENT_COUNT; ++index) {
+                if ((emulator->x86.segment[index] & ~3u) == (selector & ~3u)) {
+                    emulator->x86.segment[index] = 0u;
+                    memset(emulator->dos_segments + index, 0, sizeof(emulator->dos_segments[index]));
+                }
+            }
+            return XXEMUL_STATUS_OK;
         case 0x0006u:
             descriptor = dpmi_client_descriptor(emulator, selector);
             if (descriptor == NULL) {
@@ -1076,10 +1204,8 @@ xxemul_status xxemul_dpmi_interrupt(xxemul *emulator)
                 emulator->x86.flags |= DPMI_CF;
                 return XXEMUL_STATUS_OK;
             }
-            if (selector < 8u || selector == XXEMUL_DPMI_HOST_SELECTOR || selector == XXEMUL_DPMI_STACK_SELECTOR || selector >= emulator->dos_dpmi_next_selector ||
-                (selector & 7u) != 0u || emulator->region_data[DPMI_GDT_BASE + selector + 5u] == 0u)
-                break;
-            descriptor = emulator->region_data + DPMI_GDT_BASE + selector;
+            descriptor = dpmi_client_descriptor(emulator, selector);
+            if (!descriptor) break;
             if (function == 0x0007u) {
                 uint32_t base = ((uint32_t)(uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX] << 16u) | (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
                 dpmi_put_u16(descriptor + 2u, (uint16_t)base);
@@ -1092,6 +1218,11 @@ xxemul_status xxemul_dpmi_interrupt(xxemul *emulator)
                 descriptor[6] = (uint8_t)((descriptor[6] & 0x70u) | (limit > 0xfffffu ? 0x80u : 0u) | ((encoded >> 16u) & 15u));
             } else {
                 uint16_t rights = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX];
+                if (((rights >> 5u) & 3u) != (emulator->x86.segment[XXEMUL_X86_CS] & 3u)) {
+                    xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 0x8021u);
+                    emulator->x86.flags |= DPMI_CF;
+                    return XXEMUL_STATUS_OK;
+                }
                 descriptor[5] = (uint8_t)rights;
                 descriptor[6] = (uint8_t)((descriptor[6] & 15u) | ((rights >> 8u) & 0xf0u));
             }
@@ -1099,8 +1230,8 @@ xxemul_status xxemul_dpmi_interrupt(xxemul *emulator)
             return XXEMUL_STATUS_OK;
         case 0x000au: {
             uint16_t alias;
-            if (selector < 8u || selector == XXEMUL_DPMI_HOST_SELECTOR || selector == XXEMUL_DPMI_STACK_SELECTOR || selector >= emulator->dos_dpmi_next_selector ||
-                (selector & 7u) != 0u || (emulator->region_data[DPMI_GDT_BASE + selector + 5u] & 0x90u) != 0x90u) {
+            const uint8_t *source = dpmi_client_descriptor(emulator, selector);
+            if (!source || (source[5] & 0x90u) != 0x90u) {
                 xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 0x8022u);
                 emulator->x86.flags |= DPMI_CF;
                 return XXEMUL_STATUS_OK;
@@ -1112,10 +1243,10 @@ xxemul_status xxemul_dpmi_interrupt(xxemul *emulator)
                 return XXEMUL_STATUS_OK;
             }
             descriptor = emulator->region_data + DPMI_GDT_BASE + alias;
-            memcpy(descriptor, emulator->region_data + DPMI_GDT_BASE + selector, 8u);
+            memcpy(descriptor, source, 8u);
             descriptor[5] = (uint8_t)((descriptor[5] & 0xf0u) | 3u); /* writable data alias */
             dpmi_descriptors_used(emulator, alias, 1u);
-            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, alias);
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, alias | XXEMUL_DPMI_CLIENT_RPL);
             return XXEMUL_STATUS_OK;
         }
         case 0x000bu:
@@ -1158,6 +1289,15 @@ xxemul_status xxemul_dpmi_interrupt(xxemul *emulator)
             dpmi_refresh_descriptor(emulator, selector, descriptor);
             return XXEMUL_STATUS_OK;
         }
+        case 0x000du:
+            if (!(selector & 4u) || (selector & ~3u) >= DPMI_LDT_SIZE) {
+                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 0x8022u);
+                emulator->x86.flags |= DPMI_CF;
+            } else if (dpmi_client_descriptor(emulator, selector)) {
+                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 0x8011u);
+                emulator->x86.flags |= DPMI_CF;
+            } else dpmi_descriptor(emulator, selector, 0u, 0xffffu, DPMI_CLIENT_DATA, 0u);
+            return XXEMUL_STATUS_OK;
         case 0x0500u: {
             uint8_t *buffer = dpmi_descriptor_buffer(emulator, 1, 0x30u);
             if (!buffer) {
@@ -1191,8 +1331,25 @@ xxemul_status xxemul_dpmi_interrupt(xxemul *emulator)
             return XXEMUL_STATUS_OK;
         }
         case 0x0300u: return dpmi_simulate_interrupt(emulator);
+        case 0x0302u: {
+            uint8_t *packet = dpmi_descriptor_buffer(emulator, 1, 0x32u);
+            if (!packet) return XXEMUL_STATUS_ADDRESS_FAULT;
+            return dpmi_begin_real_interrupt(emulator, DPMI_REAL_PROCEDURE, packet, DPMI_TRANSITION_SIMULATE);
+        }
         case 0x0303u: return dpmi_callback_allocate(emulator);
         case 0x0304u: return dpmi_callback_free(emulator);
+        case 0x0305u:
+        case 0x0306u: {
+            uint16_t real = function == 0x0305u ? DPMI_STATE_REAL : DPMI_RAW_TO_PROTECTED;
+            uint16_t protected_offset = function == 0x0305u ? DPMI_STATE_PROTECTED : DPMI_RAW_TO_REAL;
+            if (function == 0x0305u) xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 0u);
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, 0xf000u);
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RCX, real);
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RSI, XXEMUL_DPMI_HOST_SELECTOR);
+            if (emulator->dos_dpmi_client32) emulator->x86.gpr[XXEMUL_X86_RDI] = protected_offset;
+            else xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDI, protected_offset);
+            return XXEMUL_STATUS_OK;
+        }
         case 0x0400u:
             xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 0x005au);
             xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, 3u); /* 386 host, real reflection, resident/no virtual memory */

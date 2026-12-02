@@ -37,11 +37,13 @@ typedef struct xxemul_dpmi_memory_block {
 
 /* Host-owned DPMI interrupt entries use actual protected code and IDT gates.
  * Keep the descriptor outside the client allocator's ordinary low selectors. */
-#define XXEMUL_DPMI_HOST_SELECTOR 0x0ff8u
+#define XXEMUL_DPMI_CLIENT_RPL 3u
+#define XXEMUL_DPMI_GATE_DPL 0x60u
+#define XXEMUL_DPMI_HOST_SELECTOR (0x0ff8u | XXEMUL_DPMI_CLIENT_RPL)
 #define XXEMUL_DPMI_HOST_CODE_BASE 0x0f0000u
 #define XXEMUL_DPMI_HOST_VECTOR_BASE 0x0400u
 #define XXEMUL_DPMI_IDT_BASE 0x101000u
-#define XXEMUL_DPMI_STACK_SELECTOR 0x0ff0u
+#define XXEMUL_DPMI_STACK_SELECTOR (0x0ff0u | XXEMUL_DPMI_CLIENT_RPL)
 #define XXEMUL_DPMI_CALLBACK_SLOTS 16u
 #define XXEMUL_DPMI_TRANSITIONS 8u
 #define XXEMUL_DPMI_HEAP_BASE UINT32_C(0x200000)
@@ -52,6 +54,7 @@ typedef struct xxemul_dpmi_memory_block {
 #define XXEMUL_DOS_INT10_THUNK_OFFSET 0x0110u
 #define XXEMUL_DOS_INT16_THUNK_OFFSET 0x0120u
 #define XXEMUL_DOS_INT2F_THUNK_OFFSET 0x0130u
+#define XXEMUL_DOS_INT15_THUNK_OFFSET 0x0160u
 
 typedef struct xxemul_dpmi_callback {
     uint32_t procedure_offset, packet_offset;
@@ -269,6 +272,7 @@ xxemul_status xxemul_elf_primary_after_step(xxemul *emulator, xxemul_status stat
 const char *xxemul_elf_primary_error(const xxemul *emulator);
 xxemul *xxemul_load_macho(xxemul_image_format format, const uint8_t *image, size_t image_size, xx_io_device *io, xxemul_status *status);
 int xxemul_load_com(xxemul *emulator, const uint8_t *image, size_t image_size, xx_io_device *io);
+int xxemul_dos_is_ne_family_executable(const uint8_t *image, size_t image_size, size_t ne_offset);
 int xxemul_load_msdos_exe(xxemul *emulator, const uint8_t *image, size_t image_size, xx_io_device *io);
 xxemul *xxemul_create_dos_at(xxemul_dos_format format, const void *image, size_t image_size, uint64_t image_base, xxemul_status *status);
 

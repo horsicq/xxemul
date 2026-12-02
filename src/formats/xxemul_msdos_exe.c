@@ -4,12 +4,45 @@
 
 #include <xxfclib/formats/executable/msdos/xx_msdos.h>
 
+#include <string.h>
+
 #define XXEMUL_DOS_CONVENTIONAL_END 0xa0000u
 #define XXEMUL_DOS_CONVENTIONAL_END_SEGMENT 0xa000u
 
 static uint16_t xxemul_dos_word(const uint8_t *data)
 {
     return (uint16_t)((uint16_t)data[0] | ((uint16_t)data[1] << 8));
+}
+
+int xxemul_dos_is_ne_family_executable(const uint8_t *image, size_t image_size, size_t ne_offset)
+{
+    static const char dos_version_check[] = "\xb4\x30\xcd\x21\x86\xe0\x2e\xa3";
+    static const char dos_version_branch[] = "\x3d\x00\x02\x73\x1b\xb8";
+    static const char dos_version_error[] = "\x8e\xd8\xbe\x70\x00\x8b\x1c\x46\x46\xc7\x00\x24"
+                                            "\x00\x8b\xd6\xb4\x09\xcd\x21\x06\x33\xc0\x50\xcb";
+    size_t entry;
+    const uint8_t *ne;
+    const uint8_t *startup;
+
+    if (image_size < 0x40u || xxemul_dos_word(image + 24u) != 0x40u ||
+        ne_offset < 0x40u || ne_offset > image_size || image_size - ne_offset < 0x40u) {
+        return 0;
+    }
+    ne = image + ne_offset;
+    if (ne[0] != 'N' || ne[1] != 'E' || ne[0x36u] != 1u || (xxemul_dos_word(ne + 0x0cu) & 0x8000u)) {
+        return 0;
+    }
+    entry = (size_t)xxemul_dos_word(image + 8u) * 16u + (size_t)xxemul_dos_word(image + 22u) * 16u +
+            xxemul_dos_word(image + 20u);
+    if (entry > ne_offset || ne_offset - entry < 18u + sizeof(dos_version_error) - 1u) {
+        return 0;
+    }
+    /* Microsoft's BIND runtime starts with a DOS version check. The two
+     * absolute offsets between these byte sequences vary with its layout. */
+    startup = image + entry;
+    return memcmp(startup, dos_version_check, sizeof(dos_version_check) - 1u) == 0 &&
+           memcmp(startup + 10u, dos_version_branch, sizeof(dos_version_branch) - 1u) == 0 &&
+           memcmp(startup + 18u, dos_version_error, sizeof(dos_version_error) - 1u) == 0;
 }
 
 int xxemul_load_msdos_exe(xxemul *emulator, const uint8_t *image, size_t image_size, xx_io_device *io)
@@ -39,12 +72,13 @@ int xxemul_load_msdos_exe(xxemul *emulator, const uint8_t *image, size_t image_s
         goto done;
     }
     if (xx_msdos_has_pe_header(&msdos)) {
-        /* LE/LX DOS extenders execute the real-mode MZ loader first. PE and
-         * NE images still belong to their separate execution environments. */
+        /* LE/LX extenders and Family API executables enter their real-mode MZ loader. */
         int64_t offset = xx_msdos_get_pe_offset(&msdos);
-        if (offset < 0 || (uint64_t)offset > image_size || image_size - (size_t)offset < 2u || image[offset] != 'L' ||
-            (image[offset + 1] != 'E' && image[offset + 1] != 'X'))
+        if (offset < 0 || (uint64_t)offset > image_size || image_size - (size_t)offset < 2u) goto done;
+        if (!(image[offset] == 'L' && (image[offset + 1] == 'E' || image[offset + 1] == 'X')) &&
+            !xxemul_dos_is_ne_family_executable(image, image_size, (size_t)offset)) {
             goto done;
+        }
     }
     header_size = (size_t)xx_msdos_get_header_size(&msdos) * 16u;
     declared_size = (size_t)msdos.format.format_size;

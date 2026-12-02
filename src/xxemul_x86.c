@@ -90,6 +90,20 @@ static uint64_t xxemul_x86_stack_mask(const xxemul *emulator)
     return xxemul_x86_address_mask(emulator);
 }
 
+static int xxemul_x86_dos_segment_contains(const xxemul_x86_segment_cache *segment, uint64_t offset, size_t size)
+{
+    uint64_t upper = segment->limit;
+
+    if (size == 0u || segment->access == 0u) return 0;
+    /* For expand-down data, the descriptor limit is the last invalid
+     * offset below the segment and D/B selects its upper bound. */
+    if ((segment->access & 0x1cu) == 0x14u) {
+        if (offset <= upper) return 0;
+        upper = (segment->flags & 4u) != 0u ? UINT32_MAX : UINT16_MAX;
+    }
+    return offset <= upper && size - 1u <= upper - offset;
+}
+
 static xxemul_status xxemul_x86_dos_address(const xxemul *emulator, uint8_t segment_index, uint64_t offset, uint8_t size, uint64_t *address)
 {
     const xxemul_x86_segment_cache *segment = &emulator->dos_segments[segment_index];
@@ -97,9 +111,8 @@ static xxemul_status xxemul_x86_dos_address(const xxemul *emulator, uint8_t segm
     uint64_t linear;
 
     if (segment->valid) {
-        uint64_t limit = segment->limit;
         base = segment->base;
-        if (size == 0u || offset > limit || size - 1u > limit - offset || segment->access == 0u) {
+        if (!xxemul_x86_dos_segment_contains(segment, offset, size)) {
             return XXEMUL_STATUS_ADDRESS_FAULT;
         }
     } else {
@@ -577,7 +590,7 @@ restore_cr3:
 
 static xxemul_status xxemul_x86_dos_stack_address(const xxemul_x86_segment_cache *cache, uint32_t offset, size_t size, uint32_t *linear)
 {
-    if (!cache->valid || cache->access == 0u || size == 0u || offset > cache->limit || size - 1u > cache->limit - offset) return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (!cache->valid || !xxemul_x86_dos_segment_contains(cache, offset, size)) return XXEMUL_STATUS_ADDRESS_FAULT;
     *linear = cache->base + offset;
     return XXEMUL_STATUS_OK;
 }
@@ -588,6 +601,7 @@ static uint8_t xxemul_x86_dos_rom_vector(uint64_t offset)
     switch (offset) {
         case XXEMUL_DOS_INT21_THUNK_OFFSET: return 0x21u;
         case XXEMUL_DOS_INT10_THUNK_OFFSET: return 0x10u;
+        case XXEMUL_DOS_INT15_THUNK_OFFSET: return 0x15u;
         case XXEMUL_DOS_INT16_THUNK_OFFSET: return 0x16u;
         case XXEMUL_DOS_INT2F_THUNK_OFFSET: return 0x2fu;
         default: return 0u;
@@ -629,7 +643,7 @@ static int xxemul_x86_dpmi_default_vector(xxemul *emulator, uint8_t vector)
         xxemul_x86_guest_memory(emulator, (uint64_t)emulator->dos_idtr_base + at, gate, sizeof(gate), XXEMUL_X86_ACCESS_SYSTEM) != XXEMUL_STATUS_OK)
         return 0;
     return xxemul_x86_dos_u16(gate + 2u) == XXEMUL_DPMI_HOST_SELECTOR && xxemul_x86_dos_u16(gate) == XXEMUL_DPMI_HOST_VECTOR_BASE + (uint32_t)vector * 4u &&
-           gate[4] == 0u && gate[5] == (emulator->dos_dpmi_client32 ? 0x8eu : 0x86u) && xxemul_x86_dos_u16(gate + 6u) == 0u;
+           gate[4] == 0u && gate[5] == (XXEMUL_DPMI_GATE_DPL | (emulator->dos_dpmi_client32 ? 0x8eu : 0x86u)) && xxemul_x86_dos_u16(gate + 6u) == 0u;
 }
 
 static xxemul_status xxemul_x86_dpmi_host_thunk(xxemul *emulator, uint8_t vector, uint8_t width)
@@ -763,7 +777,10 @@ static xxemul_status xxemul_x86_dos_interrupt_gate(xxemul *emulator, uint8_t vec
     emulator->x86.segment[XXEMUL_X86_CS] = (uint16_t)((code_selector & ~3u) | new_cpl);
     emulator->dos_segments[XXEMUL_X86_CS] = code_cache;
     emulator->mode = (code_cache.flags & 4u) != 0u ? XXEMUL_MODE_X86_32 : XXEMUL_MODE_X86_16;
-    emulator->x86.flags &= ~(XXEMUL_X86_FLAG_IF | XXEMUL_X86_FLAG_TF | XXEMUL_X86_FLAG_NT | XXEMUL_X86_FLAG_RF);
+    emulator->x86.flags &= ~(XXEMUL_X86_FLAG_TF | XXEMUL_X86_FLAG_NT | XXEMUL_X86_FLAG_RF);
+    /* DPMI 0.9 preserves the client's virtual IF on software INT 08h-FFh. */
+    if (!emulator->dos_dpmi_next_selector || hardware_fault || vector < 8u)
+        emulator->x86.flags &= ~XXEMUL_X86_FLAG_IF;
     *target_ip = code_offset;
     return XXEMUL_STATUS_OK;
 }
@@ -1329,6 +1346,51 @@ static xxemul_status xxemul_x86_pop_width(xxemul *emulator, uint64_t *value, uin
 {
     return xxemul_x86_pop_width_tracked(emulator, value, size, NULL);
 }
+
+#if XXEMUL_ENABLE_MSDOS
+static xxemul_status xxemul_x86_dos_outer_retf(xxemul *emulator, uint16_t cs, uint64_t ip, uint8_t width, uint16_t discard, uint32_t *page_fault_error)
+{
+    uint8_t new_cpl = cs & 3u;
+    uint8_t dpl;
+    uint64_t sp, ss, mask;
+    xxemul_x86_segment_cache code, stack;
+    xxemul_status status;
+
+    status = xxemul_x86_decode_dos_segment(emulator, XXEMUL_X86_CS, cs, emulator->dos_ldtr_selector, emulator->dos_ldtr_base, emulator->dos_ldtr_limit, &code);
+    if (status != XXEMUL_STATUS_OK) return status;
+    dpl = (code.access >> 5u) & 3u;
+    if (((code.access & 4u) != 0u ? dpl > new_cpl : dpl != new_cpl) || ip > code.limit) return XXEMUL_STATUS_ADDRESS_FAULT;
+
+    /* A call gate's copied parameters precede the saved caller stack.
+     * The instruction also discards those parameters on the restored stack. */
+    emulator->x86.gpr[XXEMUL_X86_RSP] = (emulator->x86.gpr[XXEMUL_X86_RSP] + discard) & xxemul_x86_stack_mask(emulator);
+    status = xxemul_x86_pop_width_tracked(emulator, &sp, width, page_fault_error);
+    if (status == XXEMUL_STATUS_OK) status = xxemul_x86_pop_width_tracked(emulator, &ss, width, page_fault_error);
+    if (status != XXEMUL_STATUS_OK) return status;
+    status = xxemul_x86_decode_dos_segment(emulator, XXEMUL_X86_SS, (uint16_t)ss, emulator->dos_ldtr_selector, emulator->dos_ldtr_base,
+                                           emulator->dos_ldtr_limit, &stack);
+    if (status != XXEMUL_STATUS_OK) return status;
+    if ((ss & 3u) != new_cpl || ((stack.access >> 5u) & 3u) != new_cpl) return XXEMUL_STATUS_ADDRESS_FAULT;
+
+    mask = (stack.flags & 4u) != 0u ? UINT32_MAX : UINT16_MAX;
+    emulator->x86.gpr[XXEMUL_X86_RSP] = (sp & ~mask) | ((sp + discard) & mask);
+    emulator->x86.segment[XXEMUL_X86_CS] = cs;
+    emulator->dos_segments[XXEMUL_X86_CS] = code;
+    emulator->x86.segment[XXEMUL_X86_SS] = (uint16_t)ss;
+    emulator->dos_segments[XXEMUL_X86_SS] = stack;
+    emulator->mode = (code.flags & 4u) != 0u ? XXEMUL_MODE_X86_32 : XXEMUL_MODE_X86_16;
+    for (unsigned index = 0u; index < XXEMUL_X86_SEGMENT_COUNT; ++index) {
+        xxemul_x86_segment_cache *segment = emulator->dos_segments + index;
+        if (index == XXEMUL_X86_CS || index == XXEMUL_X86_SS) continue;
+        if (((segment->access >> 5u) & 3u) < new_cpl && (segment->access & 0x0cu) != 0x0cu) {
+            *segment = (xxemul_x86_segment_cache){0};
+            segment->valid = 1u;
+            emulator->x86.segment[index] = 0u;
+        }
+    }
+    return XXEMUL_STATUS_OK;
+}
+#endif
 
 static xxemul_status xxemul_x86_push(xxemul *emulator, uint64_t value)
 {
@@ -2102,10 +2164,94 @@ static uint64_t xxemul_x87_raw_significand(const uint8_t raw[10])
     return significand;
 }
 
-static xxemul_status xxemul_x87_quiet_compare(xxemul *emulator, const cdisasm_x86_instruction *instruction)
+static int xxemul_x87_store_ieee(xxemul *emulator, const cdisasm_x86_instruction *instruction, uint64_t next_ip,
+                                 uint32_t *page_fault_error, xxemul_status *status)
+{
+    const cdisasm_opcode *operand = &instruction->opcode[0];
+    if (instruction->operand_count != 1u || operand->type != CDISASM_OPERAND_MEMORY ||
+        (operand->size != 4u && operand->size != 8u)) return 0;
+
+    unsigned top = emulator->x87_top;
+    unsigned tag = (emulator->x87_tags >> (top * 2u)) & 3u;
+    const uint8_t *raw = emulator->x87_raw[top];
+    uint64_t significand = xxemul_x87_raw_significand(raw);
+    unsigned extended_exponent = raw[8] | ((raw[9] & 0x7fu) << 8u);
+    if (extended_exponent ? extended_exponent == 0x7fffu || tag != 0u || !(significand >> 63u)
+                          : tag != 1u || significand != 0u) return 0;
+    if (emulator->x87_status & (uint16_t)~emulator->x87_control & 0x003fu) {
+        *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        return 1;
+    }
+
+    unsigned negative = raw[9] >> 7u;
+    unsigned rounding = (emulator->x87_control >> 10u) & 3u;
+    unsigned fraction_bits = operand->size == 4u ? 23u : 52u;
+    int exponent_limit = operand->size == 4u ? 255 : 2047;
+    uint64_t leading = UINT64_C(1) << fraction_bits;
+    uint64_t mantissa = 0u;
+    int exponent = 0;
+    uint16_t exceptions = 0u;
+    int round_up = 0;
+    if (extended_exponent) {
+        exponent = (int)extended_exponent - 0x3fff + (exponent_limit >> 1);
+        unsigned discard = 63u - fraction_bits;
+        if (exponent <= 0) discard += (unsigned)(1 - exponent);
+        uint64_t tail = significand;
+        uint64_t half = 0u;
+        if (discard < 64u) {
+            mantissa = significand >> discard;
+            tail = significand & ((UINT64_C(1) << discard) - 1u);
+            half = UINT64_C(1) << (discard - 1u);
+        } else if (discard == 64u) half = UINT64_C(1) << 63u;
+        if (tail) {
+            round_up = rounding == 0u ? half && (tail > half || (tail == half && (mantissa & 1u))) :
+                       (rounding == 1u && negative) || (rounding == 2u && !negative);
+            if (round_up) ++mantissa;
+            exceptions = 0x0020u; /* PE */
+        }
+        if (exponent <= 0) {
+            exponent = mantissa == leading ? 1 : 0;
+            if (tail && !exponent) exceptions |= 0x0010u;
+        } else if (mantissa == (leading << 1u)) {
+            mantissa >>= 1u;
+            ++exponent;
+        }
+        if (exponent >= exponent_limit) {
+            round_up = rounding == 0u || (rounding == 1u && negative) || (rounding == 2u && !negative);
+            exponent = round_up ? exponent_limit : exponent_limit - 1;
+            mantissa = round_up ? 0u : leading - 1u;
+            exceptions = 0x0028u; /* OE and PE */
+        }
+    }
+
+    uint16_t unmasked = exceptions & (uint16_t)~emulator->x87_control & 0x003fu;
+    uint16_t new_status = (emulator->x87_status & UINT16_C(0xfdff)) | exceptions;
+    if (round_up) new_status |= 0x0200u;
+    if (unmasked) new_status |= 0x8080u;
+    if (unmasked & 0x0018u) {
+        emulator->x87_status = new_status;
+        *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        return 1;
+    }
+    uint64_t bits = ((uint64_t)negative << (operand->size * 8u - 1u)) |
+                    ((uint64_t)exponent << fraction_bits) | (mantissa & (leading - 1u));
+    *status = xxemul_x86_write_operand_tracked(emulator, instruction, operand, next_ip, bits, page_fault_error);
+    if (*status != XXEMUL_STATUS_OK) return 1;
+    emulator->x87_status = new_status;
+    if (instruction->name_id == CDISASM_X86_NAME_FSTP) {
+        emulator->x87_tags |= (uint16_t)(3u << (top * 2u));
+        emulator->x87_top = (uint8_t)((top + 1u) & 7u);
+        emulator->x87_depth = 0u;
+    }
+    return 1;
+}
+
+static xxemul_status xxemul_x87_compare_stack(xxemul *emulator, const cdisasm_x86_instruction *instruction)
 {
     unsigned top = emulator->x87_top;
     unsigned source = (top + 1u) & 7u;
+    int ordered = instruction->name_id == CDISASM_X86_NAME_FCOMPP;
+    int pop_pair = ordered || instruction->name_id == CDISASM_X86_NAME_FUCOMPP;
     uint64_t significands[2];
     unsigned exponents[2];
     unsigned signs[2];
@@ -2113,7 +2259,7 @@ static xxemul_status xxemul_x87_quiet_compare(xxemul *emulator, const cdisasm_x8
     uint16_t exceptions = 0u;
     int unordered = 0;
 
-    if (instruction->operand_count) {
+    if (!pop_pair && instruction->operand_count) {
         const cdisasm_opcode *operand = &instruction->opcode[0];
         if (instruction->operand_count != 1u || operand->type != CDISASM_OPERAND_REGISTER ||
             operand->reg < CDISASM_X86_REG_ST0 || operand->reg > CDISASM_X86_REG_ST7)
@@ -2139,7 +2285,7 @@ static xxemul_status xxemul_x87_quiet_compare(xxemul *emulator, const cdisasm_x8
                 exceptions |= 1u;
             } else if (exponent == 0x7fffu && significand != (UINT64_C(1) << 63u)) {
                 unordered = 1;
-                if (!(significand & (UINT64_C(1) << 62u))) exceptions |= 1u;
+                if (ordered || !(significand & (UINT64_C(1) << 62u))) exceptions |= 1u;
             } else if (!exponent && significand && !(significand >> 63u)) {
                 exceptions |= 2u;
             }
@@ -2164,9 +2310,13 @@ static xxemul_status xxemul_x87_quiet_compare(xxemul *emulator, const cdisasm_x8
         return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     }
     emulator->x87_status = (emulator->x87_status & UINT16_C(0xb8ff)) | conditions;
-    if (instruction->name_id == CDISASM_X86_NAME_FUCOMP) {
+    if (pop_pair || instruction->name_id == CDISASM_X86_NAME_FUCOMP) {
         emulator->x87_tags |= (uint16_t)(3u << (top * 2u));
         emulator->x87_top = (uint8_t)((top + 1u) & 7u);
+        if (pop_pair) {
+            emulator->x87_tags |= (uint16_t)(3u << (source * 2u));
+            emulator->x87_top = (uint8_t)((top + 2u) & 7u);
+        }
         emulator->x87_depth = 0u;
     }
     return XXEMUL_STATUS_OK;
@@ -2265,7 +2415,7 @@ static uint64_t xxemul_x87_multiply_significands(uint64_t left, uint64_t right, 
 
 /* Operate on canonical normal values and signed zero without the binary64
  * bridge. Keep the existing path for operand/result classes outside this slice. */
-static int xxemul_x87_fmulp_extended(xxemul *emulator, const cdisasm_x86_instruction *instruction, xxemul_status *status)
+static int xxemul_x87_binary_pop_extended(xxemul *emulator, const cdisasm_x86_instruction *instruction, xxemul_status *status)
 {
     static const unsigned precisions[] = {24u, 0u, 53u, 64u};
     unsigned precision = precisions[(emulator->x87_control >> 8u) & 3u];
@@ -2295,12 +2445,56 @@ static int xxemul_x87_fmulp_extended(xxemul *emulator, const cdisasm_x86_instruc
 
     unsigned sign = (left[9] ^ right[9]) & 0x80u;
     uint64_t significand = 0;
+    uint64_t high = 0;
+    uint64_t low = 0;
     int exponent = 0;
     int inexact = 0;
     int round_up = 0;
-    if (left_exponent && right_exponent) {
-        uint64_t low;
-        uint64_t high = xxemul_x87_multiply_significands(left_significand, right_significand, &low);
+    unsigned rounding = (emulator->x87_control >> 10u) & 3u;
+    if (instruction->name_id == CDISASM_X86_NAME_FADDP) {
+        int left_larger = left_exponent > right_exponent || (left_exponent == right_exponent && left_significand >= right_significand);
+        uint64_t larger = left_larger ? left_significand : right_significand;
+        uint64_t smaller = left_larger ? right_significand : left_significand;
+        uint64_t aligned = 0u;
+        exponent = (int)(left_larger ? left_exponent : right_exponent);
+        unsigned distance = (unsigned)exponent - (left_larger ? right_exponent : left_exponent);
+        int subtract = sign != 0u;
+        sign = (left_larger ? left[9] : right[9]) & 0x80u;
+
+        /* Align the smaller significand and retain its discarded tail for rounding. */
+        if (!distance) aligned = smaller;
+        else if (distance < 64u) {
+            aligned = smaller >> distance;
+            low = smaller << (64u - distance);
+        } else if (distance == 64u) low = smaller;
+        else if (distance < 128u) {
+            unsigned shift = distance - 64u;
+            low = (smaller >> shift) | ((smaller << (64u - shift)) != 0u);
+        } else low = smaller != 0u;
+
+        if (subtract) {
+            high = larger - aligned - (low != 0u);
+            low = 0u - low;
+            if (!high && !low) {
+                exponent = 0;
+                sign = rounding == 1u ? 0x80u : 0u;
+            } else {
+                while (!(high >> 63u)) {
+                    high = (high << 1u) | (low >> 63u);
+                    low <<= 1u;
+                    --exponent;
+                }
+            }
+        } else {
+            high = larger + aligned;
+            if (high < larger) {
+                low = (high << 63u) | (low >> 1u) | (low & 1u);
+                high = (UINT64_C(1) << 63u) | (high >> 1u);
+                ++exponent;
+            }
+        }
+    } else if (left_exponent && right_exponent) {
+        high = xxemul_x87_multiply_significands(left_significand, right_significand, &low);
         exponent = (int)left_exponent + (int)right_exponent - 0x3fff;
         if (high >> 63u) {
             ++exponent;
@@ -2309,10 +2503,12 @@ static int xxemul_x87_fmulp_extended(xxemul *emulator, const cdisasm_x86_instruc
             low <<= 1u;
         }
 
+    }
+
+    if (high) {
         unsigned discard = 64u - precision;
         uint64_t unit = UINT64_C(1) << discard;
         uint64_t fraction = high & (unit - 1u);
-        unsigned rounding = (emulator->x87_control >> 10u) & 3u;
         significand = high - fraction;
         inexact = fraction != 0u || low != 0u;
         if (rounding == 0u) {
@@ -2333,7 +2529,7 @@ static int xxemul_x87_fmulp_extended(xxemul *emulator, const cdisasm_x86_instruc
         if (exponent <= 0 || exponent >= 0x7fff) return 0;
     }
 
-    emulator->x87_status &= (uint16_t)~0x0200u;
+    emulator->x87_status &= UINT16_C(0xfdff);
     if (round_up) emulator->x87_status |= 0x0200u;
     if (inexact) {
         emulator->x87_status |= 0x0020u;
@@ -2898,8 +3094,6 @@ static int xxemul_x87_numeric_instruction(const cdisasm_x86_instruction *i)
     switch (i->name_id) {
         case CDISASM_X86_NAME_FCOM:
         case CDISASM_X86_NAME_FCOMP:
-        case CDISASM_X86_NAME_FUCOMPP:
-        case CDISASM_X86_NAME_FCOMPP:
         case CDISASM_X86_NAME_FIADD:
         case CDISASM_X86_NAME_FIMUL:
         case CDISASM_X86_NAME_FISUB:
@@ -3073,8 +3267,14 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         status = xxemul_x86_dos_page_fault(emulator, status, page_fault_error, current_ip, &next_ip);
         goto instruction_complete;
     }
-    if (instruction.name_id == CDISASM_X86_NAME_FMULP && xxemul_x87_fmulp_extended(emulator, &instruction, &status))
+    if ((instruction.name_id == CDISASM_X86_NAME_FADDP || instruction.name_id == CDISASM_X86_NAME_FMULP) &&
+        xxemul_x87_binary_pop_extended(emulator, &instruction, &status))
         goto instruction_complete;
+    if ((instruction.name_id == CDISASM_X86_NAME_FST || instruction.name_id == CDISASM_X86_NAME_FSTP) &&
+        xxemul_x87_store_ieee(emulator, &instruction, next_ip, &page_fault_error, &status)) {
+        status = xxemul_x86_dos_page_fault(emulator, status, page_fault_error, current_ip, &next_ip);
+        goto instruction_complete;
+    }
     numeric_x87 = xxemul_x87_numeric_instruction(&instruction);
     if (numeric_x87) {
         status = xxemul_x87_prepare_numeric(emulator);
@@ -4069,15 +4269,15 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             break;
         case CDISASM_X86_NAME_FUCOM:
         case CDISASM_X86_NAME_FUCOMP:
-            status = xxemul_x87_quiet_compare(emulator, &instruction);
+        case CDISASM_X86_NAME_FUCOMPP:
+        case CDISASM_X86_NAME_FCOMPP:
+            status = xxemul_x87_compare_stack(emulator, &instruction);
             break;
         case CDISASM_X86_NAME_FCOM:
-        case CDISASM_X86_NAME_FCOMP:
-        case CDISASM_X86_NAME_FUCOMPP:
-        case CDISASM_X86_NAME_FCOMPP: {
+        case CDISASM_X86_NAME_FCOMP: {
             double st0 = emulator->x87_depth > 0u ? emulator->x87_stack[0] : 0.0;
             double cmp_val = 0.0;
-            if (instruction.name_id == CDISASM_X86_NAME_FUCOMPP || instruction.name_id == CDISASM_X86_NAME_FCOMPP || instruction.operand_count == 0u) {
+            if (instruction.operand_count == 0u) {
                 cmp_val = emulator->x87_depth > 1u ? emulator->x87_stack[1] : 0.0;
             } else {
                 page_fault_error = UINT32_MAX;
@@ -4090,7 +4290,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             emulator->x87_status &= UINT16_C(0xb8ff);
             if (st0 != st0 || cmp_val != cmp_val) {
                 emulator->x87_status |= 0x4500u;
-                if (instruction.name_id == CDISASM_X86_NAME_FCOMPP || instruction.name_id == CDISASM_X86_NAME_FCOMP) emulator->x87_status |= 0x0001u;
+                if (instruction.name_id == CDISASM_X86_NAME_FCOMP) emulator->x87_status |= 0x0001u;
             } else if (st0 < cmp_val) {
                 emulator->x87_status |= 0x0100u;
             } else if (st0 == cmp_val) {
@@ -4098,9 +4298,6 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             }
             if (instruction.name_id == CDISASM_X86_NAME_FCOMP) {
                 status = xxemul_x87_pop(emulator);
-            } else if (instruction.name_id == CDISASM_X86_NAME_FUCOMPP || instruction.name_id == CDISASM_X86_NAME_FCOMPP) {
-                status = xxemul_x87_pop(emulator);
-                if (status == XXEMUL_STATUS_OK) status = xxemul_x87_pop(emulator);
             } else {
                 status = XXEMUL_STATUS_OK;
             }
@@ -4111,6 +4308,28 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip,
                                               (emulator->x87_status & UINT16_C(0xc7ff)) | ((uint16_t)emulator->x87_top << 11u));
             break;
+        case CDISASM_X86_NAME_FXAM: {
+            unsigned top = emulator->x87_top;
+            const uint8_t *raw = emulator->x87_raw[top];
+            uint64_t significand = xxemul_x87_raw_significand(raw);
+            const uint64_t integer_bit = UINT64_C(1) << 63u;
+            unsigned exponent = raw[8] | ((raw[9] & 0x7fu) << 8u);
+            uint16_t conditions = (raw[9] & 0x80u) ? 0x0200u : 0u;
+
+            if (instruction.operand_count || (emulator->x87_status & (uint16_t)~emulator->x87_control & 0x003fu))
+                return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (((emulator->x87_tags >> (top * 2u)) & 3u) == 3u) {
+                conditions |= 0x4100u; /* Empty. */
+            } else if (!exponent) {
+                conditions |= significand ? 0x4400u : 0x4000u; /* Denormal or zero. */
+            } else if (significand & integer_bit) {
+                if (exponent != 0x7fffu) conditions |= 0x0400u; /* Normal. */
+                else conditions |= significand == integer_bit ? 0x0500u : 0x0100u; /* Infinity or NaN. */
+            }
+            emulator->x87_status = (emulator->x87_status & UINT16_C(0xb8ff)) | conditions;
+            status = XXEMUL_STATUS_OK;
+            break;
+        }
         case CDISASM_X86_NAME_FTST: {
             unsigned top = emulator->x87_top;
             const uint8_t *raw = emulator->x87_raw[top];
@@ -4546,6 +4765,9 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             break;
         case CDISASM_X86_NAME_NOP:
         case CDISASM_X86_NAME_FNOP:
+        /* Later x87 units enter protected mode automatically. */
+        case CDISASM_X86_NAME_FSETPM:
+        case CDISASM_X86_NAME_FNSETPM:
         case CDISASM_X86_NAME_ENDBR32:
         case CDISASM_X86_NAME_ENDBR64:
         case CDISASM_X86_NAME_PAUSE:
@@ -5239,7 +5461,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 if (status != XXEMUL_STATUS_OK) return status;
                 status = xxemul_load_integer(emulator, right * 4u + 2u, 2u, &vector_segment);
                 if (status != XXEMUL_STATUS_OK) return status;
-                if ((right == 0x21u || right == 0x16u || right == 0x2fu) && vector_segment == XXEMUL_DOS_ROM_SEGMENT &&
+                if ((right == 0x21u || right == 0x15u || right == 0x16u || right == 0x2fu) && vector_segment == XXEMUL_DOS_ROM_SEGMENT &&
                     xxemul_x86_dos_rom_vector(vector_offset) == right) {
                     status = right == 0x21u ? xxemul_msdos_interrupt(emulator, 0x21u) : xxemul_bios_interrupt(emulator, (uint8_t)right);
                     break;
@@ -5298,7 +5520,28 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 status = xxemul_x86_dos_protected_iret(emulator, size, &next_ip);
                 break;
             }
-            if (instruction.name_id == CDISASM_X86_NAME_IRETD) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (instruction.name_id == CDISASM_X86_NAME_IRETD) {
+                uint64_t frame[3], saved_sp = emulator->x86.gpr[XXEMUL_X86_RSP];
+                for (unsigned index = 0u; index < 3u; ++index) {
+                    status = xxemul_x86_pop_width(emulator, frame + index, 4u);
+                    if (status != XXEMUL_STATUS_OK) {
+                        emulator->x86.gpr[XXEMUL_X86_RSP] = saved_sp;
+                        return status;
+                    }
+                }
+                if (frame[0] > UINT16_MAX) {
+                    emulator->x86.gpr[XXEMUL_X86_RSP] = saved_sp;
+                    return XXEMUL_STATUS_ADDRESS_FAULT;
+                }
+                status = xxemul_x86_load_dos_segment(emulator, XXEMUL_X86_CS, (uint16_t)frame[1]);
+                if (status != XXEMUL_STATUS_OK) {
+                    emulator->x86.gpr[XXEMUL_X86_RSP] = saved_sp;
+                    return status;
+                }
+                emulator->x86.flags = (frame[2] & UINT64_C(0x257fd5)) | (emulator->x86.flags & UINT64_C(0x1a0000)) | UINT64_C(2);
+                next_ip = frame[0];
+                break;
+            }
             if (emulator->x86.segment[XXEMUL_X86_CS] == XXEMUL_DOS_ROM_SEGMENT) {
                 uint8_t vector = xxemul_x86_dos_rom_vector(current_ip);
                 if (vector) {
@@ -5462,6 +5705,30 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             if (!emulator->dos_mode) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             emulator->dos_cr0 &= ~UINT32_C(8);
             status = XXEMUL_STATUS_OK;
+            break;
+        case CDISASM_X86_NAME_LLDT:
+            if (!emulator->dos_mode || (emulator->dos_cr0 & 1u) == 0u || (emulator->x86.segment[XXEMUL_X86_CS] & 3u) != 0u ||
+                (emulator->x86.flags & XXEMUL_X86_FLAG_VM) != 0u || instruction.operand_count != 1u ||
+                (instruction.opcode_flags & CDISASM_PREFIX_LOCK) != 0u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[0], next_ip, &right);
+            if (status != XXEMUL_STATUS_OK) return status;
+            {
+                uint16_t selector = (uint16_t)right;
+                uint32_t base = 0u, limit = 0u;
+                if ((selector & ~3u) != 0u) {
+                    uint8_t descriptor[8];
+                    uint32_t address;
+                    if ((selector & 4u) != 0u) return XXEMUL_STATUS_ADDRESS_FAULT;
+                    status = xxemul_x86_dos_read_descriptor(emulator, selector, 0u, 0u, 0u, descriptor, &address);
+                    if (status != XXEMUL_STATUS_OK) return status;
+                    if ((descriptor[5] & 0x9fu) != 0x82u) return XXEMUL_STATUS_ADDRESS_FAULT;
+                    base = xxemul_x86_dos_descriptor_base(descriptor);
+                    limit = xxemul_x86_dos_descriptor_limit(descriptor);
+                } else selector = 0u;
+                emulator->dos_ldtr_selector = selector;
+                emulator->dos_ldtr_base = base;
+                emulator->dos_ldtr_limit = limit;
+            }
             break;
         case CDISASM_X86_NAME_LTR:
             if (!emulator->dos_mode || (emulator->dos_cr0 & 1u) == 0u || (emulator->x86.segment[XXEMUL_X86_CS] & 3u) != 0u || instruction.operand_count != 1u)
@@ -5732,14 +5999,22 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             break;
         case CDISASM_X86_NAME_RET:
         case CDISASM_X86_NAME_RET_NEAR:
-        case CDISASM_X86_NAME_RETF:
+        case CDISASM_X86_NAME_RETF: {
+            uint64_t discard = 0u;
             original_sp = emulator->x86.gpr[XXEMUL_X86_RSP];
             size = xxemul_x86_mode_size(emulator);
             if ((instruction.opcode_flags & CDISASM_PREFIX_OPERAND_SIZE) != 0u && emulator->mode != XXEMUL_MODE_X86_64) size = size == 2u ? 4u : 2u;
             page_fault_error = UINT32_MAX;
-            status = xxemul_x86_pop_width_tracked(emulator, &target, size, &page_fault_error);
+            if (instruction.operand_count != 0u) status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[0], next_ip, &discard);
+            if (status == XXEMUL_STATUS_OK) status = xxemul_x86_pop_width_tracked(emulator, &target, size, &page_fault_error);
             if (status == XXEMUL_STATUS_OK && instruction.name_id == CDISASM_X86_NAME_RETF) {
                 status = xxemul_x86_pop_width_tracked(emulator, &right, size, &page_fault_error);
+#if XXEMUL_ENABLE_MSDOS
+                if (status == XXEMUL_STATUS_OK && emulator->dos_mode && (emulator->dos_cr0 & 1u) != 0u && (right & 3u) > (emulator->x86.segment[XXEMUL_X86_CS] & 3u)) {
+                    status = xxemul_x86_dos_outer_retf(emulator, (uint16_t)right, target, size, (uint16_t)discard, &page_fault_error);
+                    discard = 0u;
+                } else
+#endif
                 if (status == XXEMUL_STATUS_OK) {
                     if (emulator->dos_mode) {
                         status = xxemul_x86_load_dos_segment(emulator, XXEMUL_X86_CS, (uint16_t)right);
@@ -5748,16 +6023,15 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     }
                 }
             }
-            if (status == XXEMUL_STATUS_OK && instruction.operand_count != 0u) {
-                status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[0], next_ip, &right);
-                if (status == XXEMUL_STATUS_OK)
-                    emulator->x86.gpr[XXEMUL_X86_RSP] = (emulator->x86.gpr[XXEMUL_X86_RSP] + (uint16_t)right) & xxemul_x86_stack_mask(emulator);
+            if (status == XXEMUL_STATUS_OK && discard != 0u) {
+                emulator->x86.gpr[XXEMUL_X86_RSP] = (emulator->x86.gpr[XXEMUL_X86_RSP] + (uint16_t)discard) & xxemul_x86_stack_mask(emulator);
             }
             if (status == XXEMUL_STATUS_OK) {
                 next_ip = target & xxemul_x86_address_mask(emulator);
             }
             status = xxemul_x86_dos_stack_fault(emulator, status, page_fault_error, original_sp, current_ip, &next_ip);
             break;
+        }
         case CDISASM_X86_NAME_JMP:
             page_fault_error = UINT32_MAX;
             status = xxemul_x86_branch_target_tracked(emulator, &instruction, next_ip, &target, &page_fault_error);

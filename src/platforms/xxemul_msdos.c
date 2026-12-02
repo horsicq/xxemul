@@ -709,7 +709,8 @@ xxemul_status xxemul_msdos_interrupt(xxemul *emulator, uint8_t vector)
             xxemul_dos_result(emulator, 8u, 0);
             return XXEMUL_STATUS_OK;
         }
-        case 0x44u: return xxemul_dos_files_interrupt(emulator, function);
+        case 0x44u:
+        case 0x45u: return xxemul_dos_files_interrupt(emulator, function);
         case 0x47u: {
             uint8_t drive = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RDX];
             uint32_t buffer = xxemul_dos_linear(emulator->x86.segment[XXEMUL_X86_DS], (uint16_t)emulator->x86.gpr[XXEMUL_X86_RSI]);
