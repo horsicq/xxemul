@@ -171,7 +171,7 @@ endforeach()
 if(XXEMUL_ENABLE_MIPS)
     target_sources(xxemul PRIVATE src/xxemul_mips64.c)
 endif()
-if(XXEMUL_ENABLE_MSDOS OR XXEMUL_ENABLE_AMIGAOS)
+if(XXEMUL_ENABLE_MSDOS OR XXEMUL_ENABLE_AMIGAOS OR XXEMUL_ENABLE_OS2)
     target_sources(xxemul PRIVATE src/platforms/xxemul_host_path.c)
 endif()
 if(XXEMUL_ENABLE_MSDOS)
@@ -182,13 +182,13 @@ if(XXEMUL_ENABLE_MSDOS)
         src/platforms/xxemul_dos_devices.c)
 endif()
 if(XXEMUL_ENABLE_X86 OR XXEMUL_ENABLE_WINDOWS)
-    target_sources(xxemul PRIVATE src/platforms/xxemul_windows_context.c)
+    target_sources(xxemul PRIVATE src/platforms/windows/xxemul_windows_context.c)
 endif()
 if(XXEMUL_ENABLE_WINDOWS)
     target_sources(xxemul PRIVATE
-        src/formats/xxemul_pe.c src/platforms/xxemul_windows.c
-        src/platforms/xxemul_windows_process_structures.c
-        src/platforms/xxemul_windows_unwind64.c src/platforms/xxemul_windows_unwind_arm.c)
+        src/platforms/windows/xxemul_pe.c src/platforms/windows/xxemul_windows.c
+        src/platforms/windows/xxemul_windows_process_structures.c
+        src/platforms/windows/xxemul_windows_unwind64.c src/platforms/windows/xxemul_windows_unwind_arm.c)
 endif()
 if(XXEMUL_ENABLE_ELF)
     target_sources(xxemul PRIVATE src/formats/xxemul_elf.c src/platforms/xxemul_linux.c)
@@ -200,6 +200,9 @@ if(XXEMUL_ENABLE_DARWIN)
 endif()
 if(XXEMUL_ENABLE_AMIGAOS)
     target_sources(xxemul PRIVATE src/formats/xxemul_amigahunk.c src/platforms/xxemul_amigaos.c)
+endif()
+if(XXEMUL_ENABLE_OS2)
+    target_sources(xxemul PRIVATE src/formats/xxemul_os2_lx.c src/platforms/xxemul_os2.c)
 endif()
 add_library(xxemul::xxemul ALIAS xxemul)
 if(XXEMUL_ENABLE_WINDOWS AND XXEMUL_ENABLE_X86)
@@ -859,7 +862,7 @@ if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests AND _xxemul_full_p
     if(EXISTS "${XXEMUL_UPX_FIXTURE_DIR}/upx-5.2.1-win32/upx.exe"
         AND EXISTS "${XXEMUL_UPX_FIXTURE_DIR}/upx-5.2.1-win64/upx.exe")
         add_executable(xxemul_upx_windows_tests tests/test_upx_windows.c)
-        target_include_directories(xxemul_upx_windows_tests PRIVATE src/platforms)
+        target_include_directories(xxemul_upx_windows_tests PRIVATE src/platforms/windows)
         target_link_libraries(xxemul_upx_windows_tests PRIVATE xxemul::xxemul)
         add_test(NAME xxemul_upx_windows_tests COMMAND xxemul_upx_windows_tests
             "${XXEMUL_UPX_FIXTURE_DIR}/upx-5.2.1-win32/upx.exe"

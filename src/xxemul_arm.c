@@ -9,7 +9,7 @@
 #include "platforms/xxemul_linux.h"
 #endif
 #if XXEMUL_ENABLE_WINDOWS
-#include "platforms/xxemul_windows.h"
+#include "platforms/windows/xxemul_windows.h"
 #endif
 
 #include <stddef.h>

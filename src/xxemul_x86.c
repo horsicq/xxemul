@@ -2,9 +2,9 @@
 
 #include "xxemul_internal.h"
 #if XXEMUL_ENABLE_WINDOWS
-#include "platforms/xxemul_windows.h"
+#include "platforms/windows/xxemul_windows.h"
 #endif
-#include "platforms/xxemul_windows_context.h"
+#include "platforms/windows/xxemul_windows_context.h"
 #if XXEMUL_ENABLE_ELF
 #include "platforms/xxemul_linux.h"
 #endif

@@ -1,7 +1,7 @@
 /* Copyright (c) 2026 hors<horsicq@gmail.com> */
 
 #include "xxemul_internal.h"
-#include "platforms/xxemul_windows.h"
+#include "platforms/windows/xxemul_windows.h"
 #include "platforms/xxemul_linux.h"
 #include "platforms/xxemul_amigaos.h"
 #include "platforms/xxemul_darwin.h"
