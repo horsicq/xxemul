@@ -14130,7 +14130,7 @@ static int win_seh_x86_registration(xxemul_windows *process, uint64_t address, u
         !win_load(process, win_current_teb(process) + 8u, 4u, &low) || high < low || high - low < 8u || address < low || address > high - 8u ||
         !win_load(process, address, 4u, next) || !win_load(process, address + 4u, 4u, handler))
         return 0;
-    return *next == UINT32_MAX || (*next > address && !(*next & 3u));
+    return *next == UINT32_MAX || !(*next & 3u);
 }
 
 static xxemul_status win_seh_lookup64(xxemul_windows *process, uint64_t pc, uint64_t *image_base, xxemul_windows_runtime_function64 *function)
