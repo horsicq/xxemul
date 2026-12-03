@@ -1,4 +1,4 @@
-/* Bounded headless dialogs. Templates are retained before callbacks; children
+/* Bounded guest dialogs. Templates are retained before callbacks; children
  * become visible to guest APIs only as their real creation phase starts. */
 struct win_dialog_plan {
     win_gui_object items[65], font;
@@ -12,6 +12,7 @@ static xxemul_status win_dialog_create_next(xxemul_windows *,win_dialog_frame *,
 static xxemul_status win_dialog_invoke(xxemul_windows *,win_dialog_frame *,xxemul_step_info *);
 static xxemul_status win_dialog_return(xxemul_windows *,int,xxemul_step_info *);
 static xxemul_status win_dialog_pump(xxemul_windows *,win_dialog_frame *,xxemul_step_info *);
+static void win_object_set_focus(xxemul_windows *, win_gui_object *);
 static int win_dialog_contains(xxemul_windows *p,uint64_t root,uint64_t handle)
 {
     unsigned depth=0;
@@ -30,11 +31,38 @@ static win_dialog_frame *win_dialog_current(xxemul_windows *p)
     for(i=0;i<WIN_GUI_DIALOGS;i++)if(p->dialogs[i].active&&p->dialogs[i].owner_id==id&&(!best||p->dialogs[i].sequence>best->sequence))best=&p->dialogs[i];
     return best;
 }
+
+static win_dialog_frame *win_dialog_visible_waiter(xxemul_windows *p)
+{
+    win_dialog_frame *best = NULL;
+    if (!p->device_enabled) return NULL;
+    for (unsigned i = 0; i < WIN_GUI_DIALOGS; ++i) {
+        win_dialog_frame *dialog = &p->dialogs[i];
+        if (!dialog->active || dialog->modeless || dialog->ended || dialog->phase != 3 ||
+            (best && best->sequence >= dialog->sequence)) continue;
+        const win_gui_object *root = win_hwnd_at(p, dialog->handle);
+        if (root && root->visible && root->generation == dialog->root_generation) best = dialog;
+    }
+    return best;
+}
+
+static int32_t win_dialog_units(int32_t value, int scale, int divisor)
+{
+    int32_t scaled = value * scale;
+    return (scaled < 0 ? scaled - divisor / 2 : scaled + divisor / 2) / divisor;
+}
+
 static int win_dialog_rect(win_dialog_reader *r,win_gui_object *o)
 {
     uint64_t v;int32_t *parts[]={&o->x,&o->y,&o->width,&o->height};unsigned i;
     for(i=0;i<4;i++){if(!win_dialog_value(r,2,&v))return 0;*parts[i]=(int16_t)v;}
-    return o->width>=0&&o->height>=0;
+    if (o->width < 0 || o->height < 0) return 0;
+    /* Supply a fixed modeled dialog font metric to both guest layout and rendering. */
+    o->x = win_dialog_units(o->x, 7, 4);
+    o->y = win_dialog_units(o->y, 15, 8);
+    o->width = win_dialog_units(o->width, 7, 4);
+    o->height = win_dialog_units(o->height, 15, 8);
+    return 1;
 }
 static win_dialog_plan *win_dialog_parse(xxemul_windows *p,uint64_t address,uint32_t size,xxemul_status *status)
 {
@@ -60,6 +88,10 @@ static win_dialog_plan *win_dialog_parse(xxemul_windows *p,uint64_t address,uint
     if(count>64||!win_dialog_rect(&r,o)||!win_dialog_string(&r,menu,256,&ordinal)||menu[0]||ordinal||
        !win_dialog_string(&r,class_name,256,&ordinal)||class_name[0]||ordinal||!win_dialog_string(&r,o->text,256,NULL))goto bad;
     o->class_ordinal=0x8002;{static const uint16_t name[]={'#','3','2','7','7','0',0};memcpy(o->class_name,name,sizeof(name));}
+    if (o->style & 0x0800u) { /* DS_CENTER */
+        o->x = (640 - o->width) / 2;
+        o->y = (480 - o->height) / 2;
+    }
     if(style&0x40u){
         uint64_t points,weight=400,italic=0,charset=1;
         if(!win_dialog_value(&r,2,&points))goto bad;
@@ -223,6 +255,7 @@ static xxemul_status win_dialog_create_next(xxemul_windows *p,win_dialog_frame *
     }else{o->font=win_gui_at(p,f->handle)->font;}
     o->procedure=win_resolve_entry(p,"user32.dll",o->kind==WIN_GUI_DIALOG?(f->wide?"DefDlgProcW":"DefDlgProcA"):(f->wide?"DefWindowProcW":"DefWindowProcA"),NULL);
     if(!o->procedure)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if (o->kind == WIN_GUI_CONTROL) o->stock_procedure = o->procedure;
     f->current_handle=h;f->current_generation=o->generation;f->phase=0;f->create_phase=0;
     f->data=win_heap_alloc(p,1536+plan->creation_size[plan->next]);if(!f->data)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;win_find_allocation(p,f->data)->heap_owner=UINT64_MAX;
     status=win_dialog_cs(p,f,o);if(status!=XXEMUL_STATUS_OK)return status;
@@ -256,6 +289,17 @@ static xxemul_status win_dialog_return(xxemul_windows *p,int waited,xxemul_step_
         ++f->plan->next;return win_dialog_create_next(p,f,info);
     }
     if(f->phase==1){f->phase=0;return win_dialog_create_next(p,f,info);}
+    if (f->phase == 2) {
+        win_gui_object *root = win_hwnd_at(p, f->handle);
+        if (!f->modeless) {
+            root->visible = 1u;
+            root->style |= 0x10000000u;
+        }
+        if (p->device_enabled && (uint32_t)value && root->visible) {
+            win_gui_object *focus = win_hwnd_at(p, win_gui_initial_focus(p, f->handle));
+            if (focus && focus->visible) win_object_set_focus(p, focus);
+        }
+    }
     if(f->modeless)return win_dialog_finish(p,f,info);
     return win_dialog_pump(p,f,info);
 }
@@ -283,8 +327,13 @@ static xxemul_status win_dialog_pump(xxemul_windows *p,win_dialog_frame *f,xxemu
     {win_handle *event=win_handle_at(p,f->event);if(event)event->signaled=0;}
     {win_thread_context *t=&p->threads[p->thread_current];int others=0;t->blocked=2;t->deadline=UINT64_MAX;t->wait_count=1;t->wait_handles[0]=f->event;t->wait_all=0;
      for(i=0;i<WIN_MAX_THREADS;i++)if(i!=p->thread_current&&p->threads[i].active&&!p->threads[i].suspended)others=1;
-     if(!others){ /* Headless fallback: no input provider exists and no other thread can
-     satisfy the wait, so dismiss the modal dialog as if IDOK was chosen. */
+     if(!others){
+      const win_gui_object *root = win_hwnd_at(p, f->handle);
+      if (p->device_enabled && root && root->visible) {
+          if (info) info->next_address = e->x86.ip;
+          return XXEMUL_STATUS_INPUT_REQUIRED;
+      }
+      /* Headless fallback when no other thread can satisfy the modal wait. */
       f->ended=1;f->result=1u;return win_dialog_finish(p,f,info);}
      return win_thread_yield(p,info);}
 }
@@ -305,8 +354,9 @@ static xxemul_status win_dialog_filter_resume(xxemul_windows *p,unsigned slot,ui
 }
 static int win_dialog_api(xxemul_windows *p,const char *name,const uint64_t *arg,uint64_t *result,xxemul_status *status)
 {
-    int modeless=win_equal(name,"CreateDialogIndirectParamA")||win_equal(name,"CreateDialogIndirectParamW");
-    int indirect=modeless||win_equal(name,"DialogBoxIndirectParamA")||win_equal(name,"DialogBoxIndirectParamW");
+    int modeless_indirect = win_equal(name,"CreateDialogIndirectParamA") || win_equal(name,"CreateDialogIndirectParamW");
+    int modeless = modeless_indirect || win_equal(name,"CreateDialogParamA") || win_equal(name,"CreateDialogParamW");
+    int indirect = modeless_indirect || win_equal(name,"DialogBoxIndirectParamA") || win_equal(name,"DialogBoxIndirectParamW");
     if(win_equal(name,"DefDlgProcA")||win_equal(name,"DefDlgProcW")){
         win_gui_object *o=win_hwnd_at(p,arg[0]);win_window_frame *wf;uint32_t message=(uint32_t)arg[1];uint64_t fallback=message==0x81?1:0;
         *status=XXEMUL_STATUS_OK;if(!o||o->kind!=WIN_GUI_DIALOG){p->last_error=1400;return 1;}
@@ -321,19 +371,70 @@ static int win_dialog_api(xxemul_windows *p,const char *name,const uint64_t *arg
         wf->fixed_result=(uint8_t)!(message==0x110||message==0x39||message==0x2e||message==0x2f||message==0x37||(message>=0x132&&message<=0x138));
         return 1;
     }
-    if(!indirect&&!win_equal(name,"DialogBoxParamA")&&!win_equal(name,"DialogBoxParamW"))return 0;
-    {uint64_t address=arg[1],event=0;uint32_t size=0x10000;unsigned slot;win_dialog_plan *plan;win_dialog_frame *f;
-     *status=XXEMUL_STATUS_OK;*result=modeless?0:(win_word_size(p->emulator)==8?UINT64_MAX:UINT32_MAX);
-     if(p->emulator->arch!=XXEMUL_ARCH_X86){*status=XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;return 1;}
-     if(arg[2]&&!win_hwnd_at(p,arg[2])){p->last_error=1400;*result=0;return 1;}
-     if(!arg[3]||!win_memory_span(p,arg[3],1)){p->last_error=87;return 1;}
-     if(!indirect){if(arg[0]&&arg[0]!=p->image_base){p->last_error=1812;return 1;}if(arg[1]>0xffff){*status=XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;return 1;}if(!win_gui_resource(p,5,(unsigned)arg[1],&address,&size)){p->last_error=1814;return 1;}}
-     *status=win_cbt_event_supported(p,3,win_suffix(name,"W"));if(*status!=XXEMUL_STATUS_OK)return 1;
-     for(slot=0;slot<WIN_GUI_DIALOGS&&p->dialogs[slot].active;slot++){}if(slot==WIN_GUI_DIALOGS){p->last_error=8;return 1;}
-     plan=win_dialog_parse(p,address,size,status);if(!plan)return 1;plan->instance=arg[0]?arg[0]:p->image_base;plan->parent=arg[2];
-     if(!modeless){event=win_create_sync(p,WIN_HANDLE_EVENT,1,0,0);if(!event){free(plan);p->last_error=8;return 1;}}
-     f=&p->dialogs[slot];memset(f,0,sizeof(*f));f->active=1;f->plan=plan;f->event=event;f->procedure=arg[3];f->parameter=arg[4];f->modeless=(uint8_t)modeless;f->wide=(uint8_t)win_suffix(name,"W");f->owner_id=p->threads[p->thread_current].id;f->sequence=++p->dialog_sequence;p->dialog_pending=slot+1;
-     return 1;}
+    if (!modeless && !indirect && !win_equal(name,"DialogBoxParamA") && !win_equal(name,"DialogBoxParamW")) return 0;
+
+    uint64_t address = arg[1], instance = arg[0] ? arg[0] : p->image_base, event = 0;
+    uint32_t size = 0x10000u;
+    int wide = win_suffix(name,"W");
+    *status = XXEMUL_STATUS_OK;
+    *result = modeless ? 0u : (win_word_size(p->emulator) == 8 ? UINT64_MAX : UINT32_MAX);
+    if (p->emulator->arch != XXEMUL_ARCH_X86) {
+        *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        return 1;
+    }
+    if (arg[2] && !win_hwnd_at(p, arg[2])) {
+        p->last_error = 1400u;
+        *result = 0u;
+        return 1;
+    }
+    if (!arg[3] || !win_memory_span(p, arg[3], 1)) {
+        p->last_error = 87u;
+        return 1;
+    }
+    if (!indirect) {
+        win_resource_key type = {.id = 5u}, template_name;
+        win_resource_image image;
+        uint32_t entry;
+        if (!win_resource_key_read(p, arg[1], wide, &template_name)) {
+            p->last_error = 998u;
+            return 1;
+        }
+        if (!win_resource_lookup(p, arg[0], &type, &template_name, 0, 0u, &image, &entry, &address, &size)) return 1;
+        instance = image.base;
+    }
+    *status = win_cbt_event_supported(p, 3, wide);
+    if (*status != XXEMUL_STATUS_OK) return 1;
+    unsigned slot;
+    for (slot = 0; slot < WIN_GUI_DIALOGS && p->dialogs[slot].active; ++slot) {}
+    if (slot == WIN_GUI_DIALOGS || p->dialog_sequence == UINT64_MAX) {
+        p->last_error = 8u;
+        return 1;
+    }
+    win_dialog_plan *plan = win_dialog_parse(p, address, size, status);
+    if (!plan) return 1;
+    plan->instance = instance;
+    plan->parent = arg[2];
+    if (!modeless) {
+        event = win_create_sync(p, WIN_HANDLE_EVENT, 1, 0, 0);
+        if (!event) {
+            free(plan);
+            p->last_error = 8u;
+            return 1;
+        }
+    }
+    win_dialog_frame *frame = &p->dialogs[slot];
+    memset(frame, 0, sizeof(*frame));
+    frame->active = 1u;
+    frame->plan = plan;
+    frame->event = event;
+    frame->procedure = arg[3];
+    frame->parameter = arg[4];
+    frame->modeless = (uint8_t)modeless;
+    frame->wide = (uint8_t)wide;
+    frame->owner_id = p->threads[p->thread_current].id;
+    frame->sequence = ++p->dialog_sequence;
+    p->dialog_pending = slot + 1u;
+    return 1;
 }
 static xxemul_status win_cbt_creator_resume(xxemul_windows *p,unsigned kind,unsigned slot,uint64_t seq,uint64_t value,xxemul_step_info *info)
 {

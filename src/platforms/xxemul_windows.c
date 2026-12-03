@@ -442,7 +442,7 @@ typedef struct win_menu_item {
 typedef struct win_gui_object {
     uint64_t parent, font, icon[2], resource;
     uint64_t generation, dialog_proc, dialog_result;
-    uint64_t procedure, instance, menu, extra, user_data, window_region, canvas;
+    uint64_t procedure, stock_procedure, instance, menu, extra, user_data, window_region, canvas;
     win_menu_item *menu_items;
     win_window_property *properties;
     win_region_rect *region_rects;
@@ -453,7 +453,11 @@ typedef struct win_gui_object {
     int32_t position, minimum, maximum, increment;
     uint16_t text[256], class_name[256], class_ordinal;
     uint8_t logfont[92], kind, active, wide, destroying, visible, dialog_ended;
+    uint8_t host_managed;
 } win_gui_object;
+typedef struct win_object_origin {
+    int64_t x, y;
+} win_object_origin;
 typedef struct win_gui_class {
     uint64_t procedure, instance, icon, small_icon, cursor, brush, strings, menu_atom;
     uint32_t style, class_extra, window_extra;
@@ -478,6 +482,12 @@ typedef struct win_window_wait {
     uint32_t quit_code;
     uint8_t active, quit_pending, wait_only;
 } win_window_wait;
+typedef struct win_message_box {
+    uint64_t handle, generation, sequence, body, buttons[4], close_button;
+    uint32_t flags, result;
+    int32_t pointer_x, pointer_y;
+    uint8_t count, focus, pressed;
+} win_message_box;
 typedef struct win_dialog_plan win_dialog_plan;
 typedef struct win_dialog_frame {
     xxemul_x86_state caller;
@@ -683,6 +693,9 @@ struct xxemul_windows {
     win_global_atoms *global_atoms;
     win_gui_object gui_objects[WIN_GUI_OBJECTS];
     uint64_t gui_generation;
+    uint64_t gui_uuid_namespace;
+    uint64_t gui_input_focus, gui_input_focus_generation;
+    uint64_t gui_pressed_control, gui_pressed_generation;
     uint64_t device_window, device_generation;
     uint32_t *device_pixels;
     size_t device_pixel_capacity;
@@ -694,6 +707,7 @@ struct xxemul_windows {
     uint32_t gui_class_sequence;
     win_window_frame window_frames[WIN_WINDOW_FRAMES];
     win_window_wait window_waits[WIN_MAX_THREADS];
+    win_message_box message_boxes[WIN_MAX_THREADS];
     win_window_message window_messages[WIN_WINDOW_MESSAGES];
     size_t window_message_count;
     uint64_t window_sequence;
@@ -2113,7 +2127,9 @@ static uint8_t win_argument_count(const char *name)
     if (win_equal(name, "GetProcessId") || win_equal(name, "GetThreadId")) return 1u;
     if (win_equal(name, "SetTimer")) return 4u;
     if (win_equal(name, "MoveWindow")) return 6u;
-    if (win_equal(name, "DialogBoxParamA") || win_equal(name, "DialogBoxParamW") || win_equal(name, "SendDlgItemMessageA") || win_equal(name, "SendDlgItemMessageW"))
+    if (win_equal(name, "DialogBoxParamA") || win_equal(name, "DialogBoxParamW") ||
+        win_equal(name, "CreateDialogParamA") || win_equal(name, "CreateDialogParamW") ||
+        win_equal(name, "SendDlgItemMessageA") || win_equal(name, "SendDlgItemMessageW"))
         return 5u;
     if (win_equal(name, "SendMessageA") || win_equal(name, "SendMessageW") || win_equal(name, "GetDlgItemTextA") || win_equal(name, "GetDlgItemTextW")) return 4u;
     if (win_equal(name, "GetObjectA") || win_equal(name, "GetObjectW") || win_equal(name, "SetDlgItemTextA") || win_equal(name, "SetDlgItemTextW") ||
@@ -2361,6 +2377,25 @@ static const char *win_data_symbol(const xxemul_windows *process, uint64_t addre
 static size_t win_api_index(const xxemul_windows *process, uint64_t address)
 {
     size_t i;
+    /* x64 stubs written with 32-bit-typed API pointers (MPress 2.x) destroy
+     * the upper half of a thunk address with 32-bit register writes and call
+     * the truncated alias. Modeled modules may sit above 4 GB, so dispatch
+     * the low-32 alias as the same API; the windows step hook runs before
+     * any instruction fetch, so the alias never needs mapped memory. */
+    if (process->emulator->mode == XXEMUL_MODE_X86_64 && address <= UINT32_MAX) {
+        for (i = 0u; i < process->module_count; ++i) {
+            const win_module *module = &process->modules[i];
+            uint64_t first, offset;
+            size_t index;
+            if (!module->live || module->real) continue;
+            first = (module->base + WIN_MODULE_THUNK_RVA) & UINT32_MAX;
+            if (address < first) continue;
+            offset = address - first;
+            if (offset >= (uint64_t)module->api_count * WIN_THUNK_STRIDE || offset % WIN_THUNK_STRIDE) continue;
+            index = module->api_indices[offset / WIN_THUNK_STRIDE];
+            if (index < process->api_count && (process->apis[index].address & UINT32_MAX) == address) return index;
+        }
+    }
     if (address < process->runtime_base + WIN_MODULE_OFFSET) return SIZE_MAX;
     for (i = 0u; i < process->module_count; ++i) {
         const win_module *module = &process->modules[i];
@@ -2375,6 +2410,11 @@ static size_t win_api_index(const xxemul_windows *process, uint64_t address)
         if (index < process->api_count && process->apis[index].address == address) return index;
     }
     return SIZE_MAX;
+}
+
+int xxemul_windows_is_api_thunk(xxemul_windows *process, uint64_t address)
+{
+    return process != NULL && win_api_index(process, address) != SIZE_MAX;
 }
 
 /* Explicit export identities are evidence-backed and module-scoped.  An
@@ -2978,6 +3018,7 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"user32.dll", "SetDlgItemInt"},
     {"user32.dll", "CheckMenuRadioItem"},
     {"user32.dll", "HideCaret"},
+    {"user32.dll", "CreateDialogParamA"},
     {"user32.dll", "CreateDialogParamW"},
     {"user32.dll", "CheckDlgButton"},
     {"user32.dll", "LoadAcceleratorsW"},
@@ -6439,7 +6480,6 @@ static uint64_t win_file_write(xxemul_windows *process, uint64_t handle, uint64_
     return result < 0 ? 0u : 1u;
 }
 
-#if !defined(_WIN32)
 static size_t win_encode_utf8(uint32_t scalar, uint8_t *output)
 {
     if (scalar < 0x80u) {
@@ -6463,8 +6503,6 @@ static size_t win_encode_utf8(uint32_t scalar, uint8_t *output)
     output[3] = (uint8_t)(0x80u | (scalar & 0x3fu));
     return 4u;
 }
-#endif
-
 static uint64_t win_console_write_w(xxemul_windows *process, uint64_t handle, uint64_t buffer, uint64_t count, uint64_t chars_written)
 {
     uint16_t *chars;
@@ -8749,7 +8787,8 @@ static uint64_t win_gui_initial_focus(xxemul_windows *process, uint64_t parent)
     size_t i;
     for (i = 0u; i < WIN_GUI_OBJECTS; ++i) {
         win_gui_object *object = &process->gui_objects[i];
-        if (object->active && object->kind == WIN_GUI_CONTROL && object->parent == parent && (object->style & 0x10000u) && !(object->style & 0x08000000u))
+        if (object->active && object->visible && object->kind == WIN_GUI_CONTROL && object->parent == parent &&
+            (object->style & 0x10000u) && !(object->style & 0x08000000u))
             return UINT64_C(0x10000) + i;
     }
     return 0u;
@@ -11147,6 +11186,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
             const win_hook_record *hook = &process->hooks.records[index];
             if (hook->allocated && hook->enabled && hook->owner_id == process->threads[process->thread_current].id) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         }
+        if (process->device_enabled) return win_message_box_begin(process, arg, wide);
         if (!win_guest_string(process, arg[1], message, sizeof(message), wide) || !win_guest_string(process, arg[2], caption, sizeof(caption), wide))
             return XXEMUL_STATUS_ADDRESS_FAULT;
         snprintf(line, sizeof(line), "[MessageBox] %s: %s\n", caption, message);
@@ -15864,7 +15904,22 @@ static xxemul_status win_thread_yield(xxemul_windows *process, xxemul_step_info 
             if (info) info->next_address = process->emulator->x86.ip;
             return XXEMUL_STATUS_OK;
         }
-        if (earliest == UINT64_MAX) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        if (earliest == UINT64_MAX) {
+            win_message_box *box = win_message_box_current(process);
+            unsigned slot;
+            if (box) slot = (unsigned)(box - process->message_boxes);
+            else {
+                win_dialog_frame *dialog = win_dialog_visible_waiter(process);
+                if (!dialog) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                for (slot = 0; slot < WIN_MAX_THREADS && process->threads[slot].id != dialog->owner_id; ++slot) {}
+                if (slot == WIN_MAX_THREADS) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            }
+            if (!process->threads[slot].active || process->threads[slot].suspended) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            process->thread_current = slot;
+            win_thread_restore(process, &process->threads[process->thread_current]);
+            if (info) info->next_address = win_seh_ip(process);
+            return XXEMUL_STATUS_INPUT_REQUIRED;
+        }
         if (earliest > process->scheduler_tick)
             process->tick_clock += (earliest - process->scheduler_tick) * 1000u; /* waited time passes on the passive clock too */
         process->scheduler_tick = earliest;
@@ -15881,6 +15936,7 @@ static void win_thread_end(xxemul_windows *process, size_t slot, uint32_t code)
     {
         size_t n;
         win_window_wait *w = &process->window_waits[slot];
+        win_message_box_discard(process, &process->message_boxes[slot]);
         if (w->event) (void)win_close_handle(process, w->event);
         memset(w, 0, sizeof(*w));
         for (n = 0; n < WIN_WINDOW_FRAMES; n++)
@@ -15895,6 +15951,9 @@ static void win_thread_end(xxemul_windows *process, size_t slot, uint32_t code)
         for (n = 0; n < WIN_GUI_OBJECTS; n++)
             if (process->gui_objects[n].active && process->gui_objects[n].kind == WIN_GUI_DIALOG && process->gui_objects[n].owner_id == thread->id)
                 win_gui_discard(process, UINT64_C(0x10000) + n);
+        for (n = 0; n < WIN_GUI_OBJECTS; n++)
+            if (process->gui_objects[n].active && process->gui_objects[n].kind == WIN_GUI_CONTROL && process->gui_objects[n].owner_id == thread->id)
+                win_window_release(process, UINT64_C(0x10000) + n);
         for (n = 0; n < WIN_GUI_OBJECTS; n++) {
             win_gui_object *dc = &process->gui_objects[n];
             if (dc->active && dc->kind == WIN_GUI_DC && dc->owner_id == thread->id) {
@@ -16612,3 +16671,4 @@ xxemul_status xxemul_windows_post_input(xxemul_windows *process, uint64_t window
 }
 
 #include "xxemul_windows_devices.inc"
+#include "xxemul_windows_objects.inc"

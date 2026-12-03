@@ -116,6 +116,77 @@ XXEMUL_API xxemul_status xxemul_windows_enable_display(xxemul *emulator);
 XXEMUL_API xxemul_status xxemul_windows_publish_video(xxemul *emulator, xxemul_devices *devices);
 XXEMUL_API xxemul_status xxemul_windows_device_input(xxemul *emulator, const xxemul_input_event *event);
 
+typedef enum xxemul_windows_gui_role {
+    XXEMUL_WINDOWS_GUI_ROLE_WINDOW,
+    XXEMUL_WINDOWS_GUI_ROLE_DIALOG,
+    XXEMUL_WINDOWS_GUI_ROLE_BUTTON,
+    XXEMUL_WINDOWS_GUI_ROLE_EDIT,
+    XXEMUL_WINDOWS_GUI_ROLE_LABEL,
+    XXEMUL_WINDOWS_GUI_ROLE_LIST,
+    XXEMUL_WINDOWS_GUI_ROLE_COMBO,
+    XXEMUL_WINDOWS_GUI_ROLE_CHECKBOX,
+    XXEMUL_WINDOWS_GUI_ROLE_RADIO,
+    XXEMUL_WINDOWS_GUI_ROLE_GROUP,
+    XXEMUL_WINDOWS_GUI_ROLE_SCROLLBAR,
+    XXEMUL_WINDOWS_GUI_ROLE_CONTROL
+} xxemul_windows_gui_role;
+
+enum {
+    XXEMUL_WINDOWS_GUI_UUID_SIZE = 37,
+    XXEMUL_WINDOWS_GUI_TITLE_SIZE = 256,
+    XXEMUL_WINDOWS_GUI_CLASS_SIZE = 64,
+    XXEMUL_WINDOWS_GUI_VISIBLE = 1u << 0,
+    XXEMUL_WINDOWS_GUI_ENABLED = 1u << 1,
+    XXEMUL_WINDOWS_GUI_FOCUSED = 1u << 2,
+    XXEMUL_WINDOWS_GUI_ACTIVE = 1u << 3,
+    XXEMUL_WINDOWS_GUI_HOST_MANAGED = 1u << 4
+};
+
+typedef struct xxemul_windows_gui_object {
+    char uuid[XXEMUL_WINDOWS_GUI_UUID_SIZE];
+    char parent_uuid[XXEMUL_WINDOWS_GUI_UUID_SIZE]; /* Empty for an unowned top-level object. */
+    char title[XXEMUL_WINDOWS_GUI_TITLE_SIZE];     /* UTF-8 window or control text. */
+    char class_name[XXEMUL_WINDOWS_GUI_CLASS_SIZE]; /* UTF-8 Win32 class name. */
+    xxemul_windows_gui_role role;
+    uint32_t flags, control_id;
+    int32_t x, y, width, height; /* Unclipped bounds in guest raster pixels. */
+} xxemul_windows_gui_object;
+
+/* Copy all live modeled windows, dialogs and controls. Query the count with
+ * out == NULL and capacity == 0. Insufficient capacity only updates *count.
+ * UUIDs are stable for object lifetimes and do not identify recycled handles.
+ * Bounds are relative to the displayed raster, or to the guest desktop if no
+ * window is displayed. ACTIVE marks the displayed window and its descendants.
+ * Use the same guest/front-end thread, between guest instructions. */
+XXEMUL_API xxemul_status xxemul_windows_gui_snapshot(xxemul *emulator, xxemul_windows_gui_object *out, size_t capacity, size_t *count);
+
+/* A null UUID uses normal display routing. For an explicit UUID, absolute
+ * motion uses the same coordinates as the snapshot. Mouse buttons use the
+ * current pointer position. A stale UUID is invalid. Activate invokes a
+ * modal button or sends a left click to the center of the target bounds. */
+XXEMUL_API xxemul_status xxemul_windows_gui_input(xxemul *emulator, const char *uuid, const xxemul_input_event *event);
+XXEMUL_API xxemul_status xxemul_windows_gui_activate(xxemul *emulator, const char *uuid);
+
+typedef struct xxemul_windows_gui_create_options {
+    const char *parent_uuid;
+    const char *title; /* Optional UTF-8, at most XXEMUL_WINDOWS_GUI_TITLE_SIZE - 1 bytes. */
+    xxemul_windows_gui_role role;
+    uint32_t flags, control_id; /* Initial VISIBLE and/or ENABLED state. */
+    int32_t x, y, width, height; /* Guest desktop pixels for windows/dialogs, parent-client pixels for controls. */
+} xxemul_windows_gui_create_options;
+
+/* Create a modeled guest object and write its lifetime UUID. Window and dialog
+ * roles are top-level and may specify an owner. Control roles require a
+ * parent UUID. Width and height must be positive. Created dialogs are
+ * modeless and the operation does not run guest window procedures. */
+XXEMUL_API xxemul_status xxemul_windows_gui_create(xxemul *emulator, const xxemul_windows_gui_create_options *options,
+                                                 char uuid[XXEMUL_WINDOWS_GUI_UUID_SIZE]);
+
+/* Destroy a host-created object and its host-created descendants. Objects
+ * containing guest-created descendants require the guest's destruction path.
+ * The old UUIDs become invalid. Both operations run between instructions. */
+XXEMUL_API xxemul_status xxemul_windows_gui_destroy(xxemul *emulator, const char *uuid);
+
 #ifdef __cplusplus
 }
 #endif

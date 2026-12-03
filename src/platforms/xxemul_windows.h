@@ -24,6 +24,10 @@ void xxemul_windows_destroy(xxemul_windows *process);
 /* Call before normal x86/ARM instruction decoding. A nonzero return means
  * the guest PC was a synthetic Windows API thunk and status is authoritative. */
 int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxemul_status *status);
+/* A synthetic API thunk address (including a truncated x64 alias) dispatches
+ * before any instruction fetch, so the fetch-permission pre-check must treat
+ * it as executable even when no guest memory backs the address. */
+int xxemul_windows_is_api_thunk(xxemul_windows *process, uint64_t address);
 /* Dispatch guest x86 SEH/VEH faults; debugger-owned breakpoints are stopped
  * by the adapters before instruction execution and never enter this path. */
 int xxemul_windows_try_exception(xxemul_windows *process, const xxemul_x86_state *before, xxemul_status status, xxemul_step_info *info);
@@ -36,6 +40,12 @@ uint32_t xxemul_windows_exit_code(const xxemul_windows *process);
 void xxemul_windows_device_enable(xxemul_windows *process);
 xxemul_status xxemul_windows_device_frame(xxemul_windows *process, xxemul_devices *devices);
 xxemul_status xxemul_windows_device_event(xxemul_windows *process, const xxemul_input_event *event);
+xxemul_status xxemul_windows_object_snapshot(xxemul_windows *process, xxemul_windows_gui_object *out, size_t capacity, size_t *count);
+xxemul_status xxemul_windows_object_event(xxemul_windows *process, const char *uuid, const xxemul_input_event *event);
+xxemul_status xxemul_windows_object_activate(xxemul_windows *process, const char *uuid);
+xxemul_status xxemul_windows_object_create(xxemul_windows *process, const xxemul_windows_gui_create_options *options,
+                                          char uuid[XXEMUL_WINDOWS_GUI_UUID_SIZE]);
+xxemul_status xxemul_windows_object_destroy(xxemul_windows *process, const char *uuid);
 /* Guest access policy; debugger/loader reads remain privileged. access is
  * Windows AV parameter 0(read),1(write),8(execute). */
 int xxemul_windows_memory_access(xxemul_windows *, uint64_t, uint64_t, unsigned, int);

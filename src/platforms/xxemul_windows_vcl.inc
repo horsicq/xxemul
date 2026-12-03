@@ -312,7 +312,10 @@ static int win_vcl_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
             break;
             case 80:case 81:*result=1u;
             break;
-            default:*status=XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            /* Win32 never fails GetSystemMetrics: indices this fixed
+             * profile does not model read as zero instead of aborting the
+             * guest (mPack 0.0.2 queries SM_CXMENUSIZE during init). */
+            default:*result=0u;
             break;
         }
         return 1;

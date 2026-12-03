@@ -338,6 +338,56 @@ xxemul_status xxemul_windows_device_input(xxemul *emulator, const xxemul_input_e
     return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
 }
 
+xxemul_status xxemul_windows_gui_snapshot(xxemul *emulator, xxemul_windows_gui_object *out, size_t capacity, size_t *count)
+{
+    if (!count) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    *count = 0;
+    if (!emulator || (!out && capacity) || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
+#if XXEMUL_ENABLE_WINDOWS
+    if (emulator->windows) return xxemul_windows_object_snapshot(emulator->windows, out, capacity, count);
+#endif
+    return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+}
+
+xxemul_status xxemul_windows_gui_input(xxemul *emulator, const char *uuid, const xxemul_input_event *event)
+{
+    if (!emulator || !event || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
+#if XXEMUL_ENABLE_WINDOWS
+    if (emulator->windows) return xxemul_windows_object_event(emulator->windows, uuid, event);
+#else
+    (void)uuid;
+#endif
+    return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+}
+
+xxemul_status xxemul_windows_gui_activate(xxemul *emulator, const char *uuid)
+{
+    if (!emulator || !uuid || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
+#if XXEMUL_ENABLE_WINDOWS
+    if (emulator->windows) return xxemul_windows_object_activate(emulator->windows, uuid);
+#endif
+    return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+}
+
+xxemul_status xxemul_windows_gui_create(xxemul *emulator, const xxemul_windows_gui_create_options *options,
+                                       char uuid[XXEMUL_WINDOWS_GUI_UUID_SIZE])
+{
+    if (!emulator || !options || !uuid || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
+#if XXEMUL_ENABLE_WINDOWS
+    if (emulator->windows) return xxemul_windows_object_create(emulator->windows, options, uuid);
+#endif
+    return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+}
+
+xxemul_status xxemul_windows_gui_destroy(xxemul *emulator, const char *uuid)
+{
+    if (!emulator || !uuid || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
+#if XXEMUL_ENABLE_WINDOWS
+    if (emulator->windows) return xxemul_windows_object_destroy(emulator->windows, uuid);
+#endif
+    return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+}
+
 static xxemul_status xxemul_windows_native_name(const char *name, char out[XXEMUL_WINDOWS_NATIVE_DLL_NAME_CAPACITY])
 {
     size_t i, length;
@@ -908,7 +958,8 @@ static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info)
         emulator->fault_address_valid = 0;
         emulator->windows_exception_code = 0;
         if (!xxemul_windows_memory_access(emulator->windows, emulator->arch == XXEMUL_ARCH_X86 ? emulator->x86.ip : emulator->arm.pc,
-                                          emulator->arch == XXEMUL_ARCH_X86 ? 1u : (emulator->mode == XXEMUL_MODE_ARM_T32 ? 2u : 4u), 8u, 1)) {
+                                          emulator->arch == XXEMUL_ARCH_X86 ? 1u : (emulator->mode == XXEMUL_MODE_ARM_T32 ? 2u : 4u), 8u, 1) &&
+            !xxemul_windows_is_api_thunk(emulator->windows, emulator->arch == XXEMUL_ARCH_X86 ? emulator->x86.ip : emulator->arm.pc)) {
             status = XXEMUL_STATUS_ADDRESS_FAULT;
             if (emulator->windows_fault_dispatch && emulator->arch == XXEMUL_ARCH_X86 && xxemul_windows_try_exception(emulator->windows, &api_before, status, info))
                 return XXEMUL_STATUS_OK;

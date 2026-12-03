@@ -7,11 +7,33 @@ static win_gui_class *win_gui_object_class(xxemul_windows *p,const win_gui_objec
         return &p->gui_classes[i];
     return NULL;
 }
+
+typedef struct win_gui_stock_class {
+    const char *name;
+    uint16_t ordinal;
+} win_gui_stock_class;
+
+static const win_gui_stock_class *win_gui_stock_class_find(const uint16_t *name)
+{
+    static const win_gui_stock_class classes[] = {
+        {"Button", 0x80u}, {"Edit", 0x81u}, {"Static", 0x82u},
+        {"ListBox", 0x83u}, {"ScrollBar", 0x84u}, {"ComboBox", 0x85u}
+    };
+    for (size_t i = 0; i < sizeof(classes) / sizeof(classes[0]); ++i) {
+        uint16_t class_name[10] = {0};
+        for (size_t j = 0; classes[i].name[j]; ++j) class_name[j] = (uint8_t)classes[i].name[j];
+        if (win_reg_name_equal(name, class_name)) return &classes[i];
+    }
+    return NULL;
+}
+
 static win_gui_class *win_gui_class_find(xxemul_windows *process, uint64_t instance,
-                                       uint64_t selector, int wide, uint32_t *error)
+                                       uint64_t selector, int wide, uint32_t *error,
+                                       const win_gui_stock_class **stock)
 {
     uint16_t name[256]; size_t i; int atom = selector && selector <= 0xffffu;
     *error = 1411u;
+    if (stock) *stock = NULL;
     if (!atom) {
         uint32_t read_error = win_reg_name(process, selector, wide, name, 256u, 0);
         if (read_error || !name[0]) { *error = read_error == 998u ? 998u : 87u; return NULL; }
@@ -21,6 +43,7 @@ static win_gui_class *win_gui_class_find(xxemul_windows *process, uint64_t insta
         if (!c->active || (c->instance != instance && !(c->style & 0x4000u))) continue;
         if (atom ? c->atom == (uint16_t)selector : win_reg_name_equal(c->name, name)) return c;
     }
+    if (stock && !atom) *stock = win_gui_stock_class_find(name);
     return NULL;
 }
 
@@ -98,7 +121,7 @@ static int win_gui_class_call(xxemul_windows *process, const char *api,
     if (win_equal(api, "GetClassInfoA") || win_equal(api, "GetClassInfoW") ||
         win_equal(api, "GetClassInfoExA") || win_equal(api, "GetClassInfoExW")) {
         uint8_t output[80] = {0}; uint64_t fields[6], caller_size;
-        c = win_gui_class_find(process, arg[0], arg[1], wide, &error);
+        c = win_gui_class_find(process, arg[0], arg[1], wide, &error, NULL);
         if (!c) { process->last_error = error; return 1; }
         if (!win_memory_span(process, arg[2], size)) { process->last_error = 998u; return 1; }
         if (extended && (!win_load(process, arg[2], 4u, &caller_size) || caller_size != size)) {
@@ -123,7 +146,7 @@ static int win_gui_class_call(xxemul_windows *process, const char *api,
         *result = 1u; return 1;
     }
     if (win_equal(api, "UnregisterClassA") || win_equal(api, "UnregisterClassW")) {
-        c = win_gui_class_find(process, arg[1], arg[0], wide, &error);
+        c = win_gui_class_find(process, arg[1], arg[0], wide, &error, NULL);
         if (!c) { process->last_error = error; return 1; }
         if (c->instance != arg[1]) { process->last_error = 1411u; return 1; }
         for (i = 0u; i < WIN_GUI_OBJECTS; ++i)

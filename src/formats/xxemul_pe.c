@@ -148,8 +148,17 @@ xxemul *xxemul_load_pe(xxemul_image_format format, const uint8_t *image, size_t 
     if (base > UINT64_MAX - pe.entry_point_rva) goto done;
     entry = base + pe.entry_point_rva;
     if (!xxemul_pe_machine_mode(xx_pe_get_machine(&pe), format, &entry, &arch, &mode)) {
-        *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
-        goto done;
+        /* Some packers scribble the COFF machine word (NsPack 3.6's
+         * GlobalPtr.exe is x64 code carrying machine 0x0200). The
+         * optional-header magic already fixes the execution width, so
+         * honor it instead of refusing the image. */
+        if ((format == XXEMUL_IMAGE_PE32 || format == XXEMUL_IMAGE_PE64) && xx_pe_is_64(&pe) == (format == XXEMUL_IMAGE_PE64)) {
+            arch = XXEMUL_ARCH_X86;
+            mode = format == XXEMUL_IMAGE_PE64 ? XXEMUL_MODE_X86_64 : XXEMUL_MODE_X86_32;
+        } else {
+            *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+            goto done;
+        }
     }
     for (index = 0u; index < xx_pe_get_number_of_sections(&pe); ++index) {
         const xx_pe_section *section = xx_pe_get_section(&pe, index);
