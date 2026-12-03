@@ -420,6 +420,13 @@ XXEMUL_API xxemul_status xxemul_set_windows_native_dlls(xxemul *emulator, const 
  * does not probe manifests or an assembly store. Enable/unset before process
  * start only. PE32/PE64 x86 EXEs; DLL-as-main and other architectures unsupported. */
 XXEMUL_API xxemul_status xxemul_set_windows_activation_context(xxemul *emulator, int enabled);
+/** Attach an opt-in Windows guest registry INI. Call after xxemul_start_process
+ * and before running the guest. The UTF-8 path is resolved from the host working
+ * directory and copied. An existing snapshot is loaded. A missing file starts
+ * empty and is created on the first persistent registry change. Guest processes
+ * in this session share the registry. Only one session may write the same file
+ * at a time. Without this option the registry is kept in memory. */
+XXEMUL_API xxemul_status xxemul_windows_set_registry_file(xxemul *emulator, const char *path);
 /** Linear address of the next instruction (CS base applied in DOS modes). */
 XXEMUL_API xxemul_status xxemul_get_current_address(const xxemul *emulator, uint64_t *address);
 /** Address of the current stack pointer, without reading guest memory.

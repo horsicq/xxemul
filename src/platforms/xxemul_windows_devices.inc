@@ -1,8 +1,14 @@
 void xxemul_windows_device_enable(xxemul_windows *process)
 {
     process->device_enabled = 1;
+    for (size_t i = 0; i < WIN_MAX_CHILDREN; ++i) {
+        win_child_process *child = &process->children[i];
+        if (child->active && child->emulator && child->emulator->windows)
+            xxemul_windows_device_enable(child->emulator->windows);
+    }
 }
 
+static xxemul_windows *win_object_display_process(xxemul_windows *);
 static win_object_origin win_object_desktop_position(xxemul_windows *, win_gui_object *);
 static uint32_t win_object_flags(xxemul_windows *, win_gui_object *, const win_gui_object *);
 static xxemul_windows_gui_role win_object_role(const win_gui_object *, const char *);
@@ -108,6 +114,7 @@ static xxemul_windows_gui_role win_device_role(const win_gui_object *object)
 
 xxemul_status xxemul_windows_device_frame(xxemul_windows *process, xxemul_devices *devices)
 {
+    process = win_object_display_process(process);
     if (!process->device_enabled) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     if (win_message_box_current(process)) return win_message_box_publish(process, devices);
     win_gui_object *window = win_device_target(process);
@@ -395,7 +402,7 @@ static win_gui_object *win_device_default_button(xxemul_windows *process, win_gu
     return fallback;
 }
 
-xxemul_status xxemul_windows_device_event(xxemul_windows *process, const xxemul_input_event *event)
+static xxemul_status win_device_event_local(xxemul_windows *process, const xxemul_input_event *event)
 {
     if (!process->device_enabled) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     if (win_message_box_input(process, event)) return XXEMUL_STATUS_OK;
@@ -454,4 +461,9 @@ xxemul_status xxemul_windows_device_event(xxemul_windows *process, const xxemul_
     if (!target->procedure && !target->dialog_proc) return XXEMUL_STATUS_OK;
     win_object_origin position = win_object_desktop_position(process, target);
     return win_device_event_for(process, target, event, position.x - origin.x, position.y - origin.y, origin.x, origin.y);
+}
+
+xxemul_status xxemul_windows_device_event(xxemul_windows *process, const xxemul_input_event *event)
+{
+    return xxemul_windows_object_event(process, NULL, event);
 }

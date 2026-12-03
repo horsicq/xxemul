@@ -132,3 +132,188 @@ static xxemul_status win_current_directory_call(xxemul_windows *process, const c
     *result = length;
     return XXEMUL_STATUS_OK;
 }
+
+#define WIN_FULL_PATH_CAPACITY 32768u
+
+static int win_full_path_separator(uint16_t c)
+{
+    return c == '\\' || c == '/';
+}
+
+static uint16_t win_full_path_drive(uint16_t c)
+{
+    if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
+    return c >= 'A' && c <= 'Z' ? c : 0u;
+}
+
+static size_t win_full_path_normalize(const char *directory, const uint16_t *input, size_t count,
+                                      uint16_t *output, size_t *file_part)
+{
+    uint16_t cwd_drive = win_full_path_drive((uint8_t)directory[0]);
+    uint16_t drive = win_full_path_drive(input[0]);
+    size_t i = 0u, length = 0u, root = 3u, root_components = 0u;
+    int use_current_directory = 1;
+
+    if (!cwd_drive) cwd_drive = 'C';
+    if (count >= 2u && input[1] == ':' && drive) {
+        i = 2u;
+        if (i < count && win_full_path_separator(input[i])) {
+            drive = input[0];
+            use_current_directory = 0;
+        } else {
+            use_current_directory = drive == cwd_drive;
+        }
+    } else if (win_full_path_separator(input[0])) {
+        drive = cwd_drive;
+        use_current_directory = 0;
+        i = 1u;
+        if (count >= 2u && win_full_path_separator(input[1])) {
+            output[length++] = '\\';
+            output[length++] = '\\';
+            root = i = 2u;
+            root_components = 2u;
+            if (count >= 4u && (input[2] == '.' || input[2] == '?') && win_full_path_separator(input[3])) {
+                output[length++] = input[2];
+                output[length++] = '\\';
+                root = i = 4u;
+                root_components = 0u;
+                if (count >= 7u && win_full_path_drive(input[4]) && input[5] == ':' &&
+                    win_full_path_separator(input[6])) {
+                    output[length++] = input[4];
+                    output[length++] = ':';
+                    output[length++] = '\\';
+                    root = i = 7u;
+                }
+            }
+        }
+    }
+    if (!length && use_current_directory && directory[0]) {
+        while (directory[length]) {
+            output[length] = win_reg_ansi((uint8_t)directory[length]);
+            ++length;
+        }
+    }
+    if (!length) {
+        output[length++] = drive ? drive : cwd_drive;
+        output[length++] = ':';
+        output[length++] = '\\';
+    }
+    while (i < count) {
+        size_t start, size;
+        while (i < count && win_full_path_separator(input[i])) ++i;
+        if (i == count) break;
+        start = i;
+        while (i < count && !win_full_path_separator(input[i])) ++i;
+        size = i - start;
+        if (!root_components) {
+            if (size == 1u && input[start] == '.') continue;
+            if (size == 2u && input[start] == '.' && input[start + 1u] == '.') {
+                while (length > root && output[length - 1u] != '\\') --length;
+                if (length > root) --length;
+                continue;
+            }
+            if (i == count) {
+                while (size && (input[start + size - 1u] == ' ' || input[start + size - 1u] == '.')) --size;
+                if (!size) continue;
+            } else if (size > 1u && input[i - 1u] == '.' && input[i - 2u] != '.') {
+                --size;
+            }
+        }
+        if (output[length - 1u] != '\\') {
+            if (length == WIN_FULL_PATH_CAPACITY - 1u) return 0u;
+            output[length++] = '\\';
+        }
+        if (size >= WIN_FULL_PATH_CAPACITY - length) return 0u;
+        memcpy(output + length, input + start, size * sizeof(*output));
+        length += size;
+        if (root_components) {
+            root = length;
+            --root_components;
+        }
+    }
+    if (win_full_path_separator(input[count - 1u]) && output[length - 1u] != '\\') {
+        if (length == WIN_FULL_PATH_CAPACITY - 1u) return 0u;
+        output[length++] = '\\';
+    }
+    output[length] = 0u;
+    if (length > root && output[length - 1u] != '\\') {
+        *file_part = length;
+        while (*file_part > root && output[*file_part - 1u] != '\\') --*file_part;
+    }
+    return length;
+}
+
+static xxemul_status win_full_path_name_call(xxemul_windows *process, const char *name,
+                                           const uint64_t *arg, uint64_t *result)
+{
+    unsigned width = win_suffix(name, "W") ? 2u : 1u;
+    unsigned word_size = win_word_size(process->emulator);
+    uint32_t capacity = (uint32_t)arg[1];
+    size_t count = 0u, length = 0u, file_part = 0u, i;
+    uint16_t *input, *output;
+    xxemul_status status = XXEMUL_STATUS_OK;
+
+    *result = 0u;
+    if (!arg[0]) {
+        process->last_error = 123u;
+        return XXEMUL_STATUS_OK;
+    }
+    input = (uint16_t *)malloc(2u * WIN_FULL_PATH_CAPACITY * sizeof(*input));
+    if (!input) {
+        process->last_error = 8u;
+        return XXEMUL_STATUS_OK;
+    }
+    output = input + WIN_FULL_PATH_CAPACITY;
+    for (; count < WIN_FULL_PATH_CAPACITY; ++count) {
+        uint64_t unit, offset = count * width;
+        if (arg[0] > UINT64_MAX - offset || !win_load(process, arg[0] + offset, width, &unit)) {
+            process->last_error = 998u;
+            goto done;
+        }
+        if (!unit) break;
+        input[count] = width == 2u ? (uint16_t)unit : win_reg_ansi((uint8_t)unit);
+    }
+    if (count == WIN_FULL_PATH_CAPACITY) {
+        process->last_error = 206u;
+        goto done;
+    }
+    while (count && input[count - 1u] == ' ') --count;
+    if (count) length = win_full_path_normalize(process->guest_directory, input, count, output, &file_part);
+    if (!length) {
+        if (width == 2u && arg[3] && win_memory_span(process, arg[3], word_size))
+            win_store(process, arg[3], word_size, 0u);
+        process->last_error = count ? 206u : 123u;
+        goto done;
+    }
+    if (capacity <= length) {
+        if (width == 2u) {
+            if (capacity && arg[2] && win_memory_span(process, arg[2], width))
+                win_store(process, arg[2], width, 0u);
+            if (arg[3] && win_memory_span(process, arg[3], word_size))
+                win_store(process, arg[3], word_size, 0u);
+        }
+        *result = length + 1u;
+        goto done;
+    }
+    if (!arg[2] || !win_memory_span(process, arg[2], (length + 1u) * width) ||
+        (arg[3] && !win_memory_span(process, arg[3], word_size))) {
+        process->last_error = 998u;
+        goto done;
+    }
+    for (i = 0u; i <= length; ++i) {
+        if (!win_store(process, arg[2] + i * width, width, width == 2u ? output[i] : win_reg_unansi(output[i]))) {
+            status = XXEMUL_STATUS_ADDRESS_FAULT;
+            goto done;
+        }
+    }
+    if (arg[3] && !win_store(process, arg[3], word_size, file_part ? arg[2] + file_part * width : 0u)) {
+        status = XXEMUL_STATUS_ADDRESS_FAULT;
+        goto done;
+    }
+    *result = length;
+
+done:
+    free(input);
+    return status;
+}
+

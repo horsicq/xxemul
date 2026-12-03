@@ -1,4 +1,6 @@
 /* Owned DDB storage for the headless display profile, without a renderer. */
+#define WIN_GDI_SYSTEM_FONT_HEIGHT 16u
+
 static uint32_t win_gdi_u32(const uint8_t *b)
 {
     return (uint32_t)b[0]|((uint32_t)b[1]<<8)|((uint32_t)b[2]<<16)|((uint32_t)b[3]<<24);
@@ -64,7 +66,7 @@ static uint64_t win_gdi_default_font(xxemul_windows *p)
     o=win_gui_at(p,h);
     o->id=13u;
     o->style=1u;
-    win_put32(o->logfont,16u);
+    win_put32(o->logfont,WIN_GDI_SYSTEM_FONT_HEIGHT);
     o->logfont[23]=1u;
     for(i=0;i<sizeof(name);i++)o->text[i]=(uint8_t)name[i];
     return h;
@@ -88,11 +90,80 @@ static void win_gdi_pixel_store(xxemul_windows *p,win_gui_object *o,int32_t x,in
     }
     else win_put32(row+(size_t)x*4u,value);
 }
+
+static uint64_t win_gdi_text_extent(xxemul_windows *p, const uint64_t *arg, int wide)
+{
+    const win_gui_object *dc = win_gui_at(p, arg[0]);
+    if (!dc || dc->kind != WIN_GUI_DC) {
+        p->last_error = 6u;
+        return 0u;
+    }
+    int32_t count = (int32_t)arg[2];
+    unsigned unit = wide ? 2u : 1u;
+    if (count < 0 || (uint32_t)count > WIN_MAX_IO / unit || (count && !arg[1]) || !arg[3]) {
+        p->last_error = 87u;
+        return 0u;
+    }
+    size_t bytes = (size_t)count * unit;
+    if ((bytes && (!win_memory_span(p, arg[1], bytes) || !xxemul_windows_memory_access(p, arg[1], bytes, 0u, 0))) ||
+        !win_memory_span(p, arg[3], 8u) || !xxemul_windows_memory_access(p, arg[3], 8u, 1u, 0)) {
+        p->last_error = 998u;
+        return 0u;
+    }
+
+    uint32_t glyphs = (uint32_t)count;
+    if (wide && count) {
+        const uint8_t *text = p->emulator->region_data + (size_t)(arg[1] - p->emulator->region_address);
+        for (size_t i = 0u; i + 2u < bytes; i += 2u) {
+            uint16_t high = win_le16(text + i), low = win_le16(text + i + 2u);
+            if (high >= 0xd800u && high <= 0xdbffu && low >= 0xdc00u && low <= 0xdfffu) {
+                --glyphs;
+                i += 2u;
+            }
+        }
+    }
+
+    const win_gui_object *font = win_gui_at(p, dc->font);
+    int64_t height = 0, advance = 0;
+    if (font && font->kind == WIN_GUI_FONT) {
+        height = (int32_t)win_le32(font->logfont);
+        advance = (int32_t)win_le32(font->logfont + 4u);
+    }
+    /* A negative LOGFONT height specifies character height. Approximate the
+     * extra cell leading in the same logical units as the modeled font. */
+    if (height < 0) {
+        height = -height;
+        height += (height + 2) / 5;
+    }
+    if (!height) height = WIN_GDI_SYSTEM_FONT_HEIGHT;
+    if (advance < 0) advance = -advance;
+    if (!advance) advance = (height + 1) / 2;
+    uint64_t width = (uint64_t)advance * glyphs;
+    if (count && (width > INT32_MAX || height > INT32_MAX)) {
+        p->last_error = 534u;
+        return 0u;
+    }
+
+    uint8_t size[8];
+    win_put32(size, (uint32_t)width);
+    win_put32(size + 4u, count ? (uint32_t)height : 0u);
+    if (!win_write(p, arg[3], size, sizeof(size))) {
+        p->last_error = 998u;
+        return 0u;
+    }
+    return 1u;
+}
+
 #include "xxemul_windows_stretch_dib.inc"
 static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,uint64_t *result,xxemul_status *status)
 {
     win_gui_object *o;
     uint8_t width=win_word_size(p->emulator);
+    if (win_equal(name, "GetTextExtentPointA") || win_equal(name, "GetTextExtentPointW") ||
+        win_equal(name, "GetTextExtentPoint32A") || win_equal(name, "GetTextExtentPoint32W")) {
+        *result = win_gdi_text_extent(p, arg, win_suffix(name, "W"));
+        return 1;
+    }
     *status=XXEMUL_STATUS_OK;
     if(win_equal(name,"StretchDIBits"))return win_stretch_dib(p,arg,result,status);
     if(win_equal(name,"CreateIcon")){

@@ -82,8 +82,32 @@ static int win_children_runnable(const xxemul_windows *process)
     size_t i;
     for(i=0u;i<WIN_MAX_CHILDREN;++i) {
         const win_child_process *child=&process->children[i];
-        if(child->active && !child->failure && (win_child_threads_runnable(child) ||
+        if(child->active && !child->failure && ((!child->input_waiting && win_child_threads_runnable(child)) ||
            (child->emulator && child->emulator->windows && win_children_runnable(child->emulator->windows)))) return 1;
+    }
+    return 0;
+}
+
+static int win_children_need_input(const xxemul_windows *process)
+{
+    for (size_t i = 0; i < WIN_MAX_CHILDREN; ++i) {
+        const win_child_process *child = &process->children[i];
+        if (!child->active || child->failure || !child->emulator || !child->emulator->windows) continue;
+        if ((!child->finished && child->input_waiting) || win_children_need_input(child->emulator->windows)) return 1;
+    }
+    return 0;
+}
+
+static int win_child_resume_input(xxemul_windows *process, const xxemul_windows *target)
+{
+    if (process == target) return 1;
+    for (size_t i = 0; i < WIN_MAX_CHILDREN; ++i) {
+        win_child_process *child = &process->children[i];
+        if (!child->active || !child->emulator || !child->emulator->windows) continue;
+        if (win_child_resume_input(child->emulator->windows, target)) {
+            child->input_waiting = 0;
+            return 1;
+        }
     }
     return 0;
 }
@@ -96,12 +120,13 @@ static xxemul_status win_children_pump(xxemul_windows *process, unsigned quantum
         unsigned n;
         if(!child->active) continue;
         if(child->failure) return child->failure;
-        if(child->finished) {
+        if(child->finished || child->input_waiting) {
             if(child->emulator && child->emulator->windows) {
                 xxemul_status nested=win_children_pump(child->emulator->windows,quantum);
                 if(nested!=XXEMUL_STATUS_OK) return nested;
             }
-            if(!win_child_referenced(process,i) && (!child->emulator || !win_children_runnable(child->emulator->windows)))
+            if(child->finished && !win_child_referenced(process,i) &&
+               (!child->emulator || (!win_children_runnable(child->emulator->windows) && !win_children_need_input(child->emulator->windows))))
                 win_child_discard(process,child);
             continue;
         }
@@ -116,6 +141,10 @@ static xxemul_status win_children_pump(xxemul_windows *process, unsigned quantum
             status=xxemul_step(child->emulator,NULL);
             if(status==XXEMUL_STATUS_HALTED && child->emulator->windows->process_terminated) {
                 win_child_finish(child,xxemul_windows_exit_code(child->emulator->windows));
+                break;
+            }
+            if(status==XXEMUL_STATUS_INPUT_REQUIRED) {
+                child->input_waiting=1u;
                 break;
             }
             if(status!=XXEMUL_STATUS_OK) {
@@ -275,7 +304,8 @@ static xxemul_status win_create_process(xxemul_windows *process, const uint64_t 
     format=win_le16(header+24u)==0x20bu?XXEMUL_IMAGE_PE64:XXEMUL_IMAGE_PE32;xx_io_close(file);
     for(slot=0u;slot<WIN_MAX_CHILDREN;++slot) {
         child=&process->children[slot];
-        if(child->active&&child->finished&&!win_child_referenced(process,slot)&&!win_children_runnable(child->emulator->windows))win_child_discard(process,child);
+        if(child->active&&child->finished&&!win_child_referenced(process,slot)&&!win_children_runnable(child->emulator->windows)&&
+           !win_children_need_input(child->emulator->windows))win_child_discard(process,child);
         if(!child->active)break;
     }
     process_slot=thread_slot=WIN_MAX_HANDLES;
@@ -307,6 +337,7 @@ static xxemul_status win_create_process(xxemul_windows *process, const uint64_t 
     status=xxemul_start_process(emulator,format,host,process->working_directory,(int)argc,argv);
     if(status!=XXEMUL_STATUS_OK) {xxemul_destroy(emulator);process->last_error=193u;return XXEMUL_STATUS_OK;}
     child_process=emulator->windows;
+    child_process->device_enabled=process->device_enabled;
     child_process->startup_flags=(uint32_t)startup_flags;
     if(startup_flags&1u) {
         (void)win_load(process,arg[8]+(width==8u?64u:48u),2u,&value);

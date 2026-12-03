@@ -19,6 +19,7 @@ xxemul_windows *xxemul_windows_create(xxemul *emulator, const char *program_path
 /* Names and values are borrowed for this call; the process owns any stored
  * guest environment data. */
 xxemul_status xxemul_windows_set_environment(xxemul_windows *process, const char *name, const char *value);
+xxemul_status xxemul_windows_attach_registry_file(xxemul_windows *process, const char *path);
 void xxemul_windows_destroy(xxemul_windows *process);
 
 /* Call before normal x86/ARM instruction decoding. A nonzero return means

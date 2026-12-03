@@ -515,6 +515,13 @@ xxemul_status xxemul_dos_mount_drive(xxemul *emulator, char drive, const char *h
     return xxemul_dos_files_mount(emulator, drive, host_directory);
 }
 
+xxemul_status xxemul_windows_set_registry_file(xxemul *emulator, const char *path)
+{
+    if (!emulator || !path || !*path || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!XXEMUL_ENABLE_WINDOWS || !emulator->windows) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    return xxemul_windows_attach_registry_file(emulator->windows, path);
+}
+
 xxemul_status xxemul_set_guest_environment(xxemul *emulator, const char *name, const char *value)
 {
     if (emulator == NULL || name == NULL || name[0] == '\0' || strchr(name, '=') != NULL || value == NULL) {

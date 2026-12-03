@@ -510,6 +510,59 @@ static int win_window_post(xxemul_windows *p,uint64_t h,uint32_t msg,uint64_t wp
     win_dialog_signal_message(p,h);
     return 1;
 }
+
+static uint64_t win_window_focus_handle(xxemul_windows *p)
+{
+    win_gui_object *object = win_hwnd_at(p, p->gui_input_focus);
+    return object && !object->destroying && object->generation == p->gui_input_focus_generation &&
+           object->owner_id == p->threads[p->thread_current].id ? p->gui_input_focus : 0u;
+}
+
+static uint64_t win_window_focus_root(xxemul_windows *p, uint64_t handle)
+{
+    for (size_t depth = 0u; handle && depth < WIN_GUI_OBJECTS; ++depth) {
+        win_gui_object *object = win_hwnd_at(p, handle);
+        if (!object) break;
+        if (!(object->style & 0x40000000u)) return handle; /* WS_CHILD */
+        handle = object->parent;
+    }
+    return 0u;
+}
+
+static int win_window_set_focus(xxemul_windows *p, uint64_t handle)
+{
+    uint64_t previous = win_window_focus_handle(p);
+    win_gui_object *object = handle ? win_hwnd_at(p, handle) : NULL;
+    if (handle && (!object || object->destroying || object->owner_id != p->threads[p->thread_current].id)) {
+        p->last_error = 1400u;
+        return 0;
+    }
+    if (object && (object->style & 0x08000000u)) { /* WS_DISABLED */
+        p->last_error = 5u;
+        return 0;
+    }
+    if (handle == previous) return 1;
+    uint64_t old_root = win_window_focus_root(p, previous), new_root = win_window_focus_root(p, handle);
+    int activate = new_root && new_root != old_root;
+    size_t messages = (previous != 0u) + (handle != 0u) + (activate ? 1u + (old_root != 0u) : 0u);
+    if (messages > WIN_WINDOW_MESSAGES - p->window_message_count) {
+        p->last_error = 1816u;
+        return 0;
+    }
+    p->gui_input_focus = handle;
+    p->gui_input_focus_generation = object ? object->generation : 0u;
+    if (activate && old_root) (void)win_window_post(p, old_root, 0x0006u, 0u, new_root); /* WM_ACTIVATE / WA_INACTIVE */
+    if (activate) (void)win_window_post(p, new_root, 0x0006u, 1u, old_root); /* WM_ACTIVATE / WA_ACTIVE */
+    if (previous) (void)win_window_post(p, previous, 0x0008u, handle, 0u); /* WM_KILLFOCUS */
+    if (handle) (void)win_window_post(p, handle, 0x0007u, previous, 0u); /* WM_SETFOCUS */
+    return 1;
+}
+
+static int win_window_show_activates(uint32_t command)
+{
+    return command == 1u || command == 3u || command == 5u || command == 9u || command == 10u;
+}
+
 static xxemul_status win_dialog_default_message(xxemul_windows *p,uint64_t handle,uint64_t generation,
     uint32_t message,uint64_t wp,uint64_t lp,int wide,uint64_t *result)
 {
@@ -986,6 +1039,90 @@ static xxemul_status win_window_return(xxemul_windows *p,xxemul_step_info *info)
     finished:
     return win_window_finish_result(p,f,result,info);
 }
+static win_gui_object *win_window_button_capture(xxemul_windows *process)
+{
+    win_gui_object *button = win_hwnd_at(process, process->gui_pressed_control);
+    return button && !button->destroying && button->generation == process->gui_pressed_generation ? button : NULL;
+}
+
+static int win_window_button_contains(const win_gui_object *button, uint64_t lparam)
+{
+    int x = (int16_t)(uint16_t)lparam;
+    int y = (int16_t)(uint16_t)(lparam >> 16u);
+    return x >= 0 && y >= 0 && x < button->width && y < button->height;
+}
+
+static int win_window_button_try_step(xxemul_windows *process, xxemul_step_info *info, xxemul_status *status)
+{
+    xxemul *emulator = process->emulator;
+    uint64_t ip = emulator->x86.ip;
+    int wide = ip == process->runtime_base + WIN_BUTTON_PROC_W_OFFSET;
+    if (!wide && ip != process->runtime_base + WIN_BUTTON_PROC_A_OFFSET) return 0;
+
+    uint64_t handle, message, lparam, return_address;
+    unsigned width = win_word_size(emulator);
+    *status = XXEMUL_STATUS_ADDRESS_FAULT;
+    if (!win_get_arg(process, 0u, &handle) || !win_get_arg(process, 1u, &message) ||
+        !win_get_arg(process, 3u, &lparam) ||
+        !win_load(process, emulator->x86.gpr[XXEMUL_X86_RSP], width, &return_address)) return 1;
+
+    win_window_frame *notification = NULL;
+    win_gui_object *button = win_hwnd_at(process, handle);
+    if (button && button->owner_id != process->threads[process->thread_current].id) button = NULL;
+    win_gui_object *captured = win_window_button_capture(process);
+    switch ((uint32_t)message) {
+    case 0x0201u: /* WM_LBUTTONDOWN */
+        if (button && !button->destroying && !(button->style & 0x08000000u) &&
+            win_window_button_contains(button, lparam)) {
+            process->gui_pressed_control = handle;
+            process->gui_pressed_generation = button->generation;
+            (void)win_window_set_focus(process, handle);
+        }
+        break;
+    case 0x0202u: /* WM_LBUTTONUP */
+        if (button && button == captured) {
+            process->gui_pressed_control = 0u;
+            win_gui_object *parent = win_hwnd_at(process, button->parent);
+            if (parent && !parent->destroying && parent->procedure && parent->owner_id == button->owner_id &&
+                !(button->style & 0x08000000u) && win_window_button_contains(button, lparam)) {
+                notification = win_window_request(process, button->parent, 3u);
+                if (notification) {
+                    notification->message = 0x0111u; /* WM_COMMAND with BN_CLICKED */
+                    notification->wparam = button->id & 0xffffu;
+                    notification->lparam = handle;
+                    notification->fixed_result = 1u;
+                    notification->result = 0u;
+                }
+            }
+        }
+        break;
+    case 0x001fu: /* WM_CANCELMODE */
+    case 0x0215u: /* WM_CAPTURECHANGED */
+        if (button && button == captured) process->gui_pressed_control = 0u;
+        break;
+    default: {
+        uint64_t fallback = win_resolve_entry(process, "user32.dll", wide ? "DefWindowProcW" : "DefWindowProcA", NULL);
+        if (!fallback) return 1;
+        emulator->x86.ip = fallback;
+        if (info) info->next_address = fallback;
+        *status = XXEMUL_STATUS_OK;
+        return 1;
+    }
+    }
+
+    emulator->x86.ip = return_address;
+    emulator->x86.gpr[XXEMUL_X86_RSP] += width == 8u ? 8u : 20u;
+    emulator->x86.gpr[XXEMUL_X86_RAX] = 0u;
+    if (info) info->next_address = return_address;
+    *status = XXEMUL_STATUS_OK;
+    if (notification) {
+        process->window_pending = 0u;
+        notification->caller = emulator->x86;
+        *status = win_window_invoke(process, notification, info);
+    }
+    return 1;
+}
+
 static int win_window_call(xxemul_windows *p,const char *name,const uint64_t *arg,uint64_t *result,xxemul_status *status)
 {
     uint8_t width=win_word_size(p->emulator);win_gui_object *o;win_window_frame *f;size_t i;
@@ -1017,7 +1154,8 @@ static int win_window_call(xxemul_windows *p,const char *name,const uint64_t *ar
         if (stock && child && !arg[8]) {p->last_error=1406u;return 1;}
         int procedure_wide = c ? c->wide : wide;
         *status=win_cbt_event_supported(p,3,procedure_wide);if(*status!=XXEMUL_STATUS_OK)return 1;
-        uint64_t procedure = c ? c->procedure : win_resolve_entry(p, "user32.dll", wide ? "DefWindowProcW" : "DefWindowProcA", NULL);
+        uint64_t procedure = c ? c->procedure : (stock->ordinal == 0x80u ? win_gui_stock_button_procedure(p, wide) :
+            win_resolve_entry(p, "user32.dll", wide ? "DefWindowProcW" : "DefWindowProcA", NULL));
         if (!procedure) {p->last_error=8u;return 1;}
         h=win_gui_new(p,stock && child ? WIN_GUI_CONTROL : WIN_GUI_WINDOW,arg[8]);if(!h){p->last_error=8u;return 1;}o=win_hwnd_at(p,h);
         if(!win_gui_text(p,arg[2],wide,o->text)){memset(o,0,sizeof(*o));*status=XXEMUL_STATUS_ADDRESS_FAULT;return 1;}
@@ -1065,10 +1203,31 @@ static int win_window_call(xxemul_windows *p,const char *name,const uint64_t *ar
             return (*status=win_gui_message(p,arg[0],(uint32_t)arg[1],arg[2],arg[3],win_suffix(name,"W"),result)),1;
         return 1;
     }
+    if(win_equal(name,"GetFocus")){*result=win_window_focus_handle(p);return 1;}
+    if(win_equal(name,"GetCapture")){
+        o=win_window_button_capture(p);
+        if(o&&o->owner_id==p->threads[p->thread_current].id)*result=win_window_handle(p,o);
+        return 1;
+    }
+    if(win_equal(name,"SetFocus")){
+        uint64_t previous=win_window_focus_handle(p);
+        if(win_window_set_focus(p,arg[0]))*result=previous;
+        return 1;
+    }
     if(win_equal(name,"ShowWindow")||win_equal(name,"UpdateWindow")){
         o=win_hwnd_at(p,arg[0]);if(!o){p->last_error=1400u;return 1;}*result=win_equal(name,"ShowWindow")?o->visible:1u;
         if(win_equal(name,"ShowWindow")){*status=win_cbt_event_supported(p,5,o->wide);if(*status!=XXEMUL_STATUS_OK)return 1;}
-        if(win_equal(name,"ShowWindow")){int visible=(uint32_t)arg[1]!=0u;if(visible==o->visible)return 1;o->visible=(uint8_t)visible;if(visible)o->style|=0x10000000u;else o->style&=~0x10000000u;}
+        if(win_equal(name,"ShowWindow")){
+            uint32_t command=(uint32_t)arg[1];
+            uint64_t focused=win_window_focus_handle(p);
+            int visible=command!=0u, changed=visible!=o->visible;
+            o->visible=(uint8_t)visible;
+            if(visible)o->style|=0x10000000u;else o->style&=~0x10000000u;
+            if(visible&&o->width>0&&o->height>0&&!(o->style&0x48000000u)&&win_window_show_activates(command)&&
+               win_window_focus_root(p,focused)!=arg[0]) (void)win_window_set_focus(p,arg[0]);
+            else if(!visible&&(focused==arg[0]||win_window_focus_root(p,focused)==arg[0])) (void)win_window_set_focus(p,0u);
+            if(!changed)return 1;
+        }
         f=win_window_request(p,arg[0],3u);if(f){f->message=win_equal(name,"ShowWindow")?0x18u:0xfu;f->wparam=win_equal(name,"ShowWindow")?o->visible:0;f->fixed_result=1;f->result=*result;}return 1;
     }
     if(win_equal(name,"PostMessageA")||win_equal(name,"PostMessageW")){*result=win_window_post(p,arg[0],(uint32_t)arg[1],arg[2],arg[3]);return 1;}

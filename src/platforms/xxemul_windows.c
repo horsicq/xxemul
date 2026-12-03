@@ -117,6 +117,7 @@
 #define WIN_MAX_QSORT_DEPTH 8u
 #define WIN_MAX_QSORT_ELEMENTS 65536u
 
+#define WIN_REG_ROOTS 7u
 #define WIN_REG_KEYS 128u
 #define WIN_REG_VALUES 256u
 #define WIN_REG_HANDLES 128u
@@ -127,6 +128,7 @@
 typedef struct win_reg_key {
     uint32_t parent;
     uint16_t name[WIN_REG_NAME];
+    uint8_t volatile_key;
 } win_reg_key;
 typedef struct win_reg_handle {
     uint32_t id, key, access;
@@ -137,6 +139,14 @@ typedef struct win_reg_value {
     uint8_t *data;
     size_t size;
 } win_reg_value;
+
+typedef struct win_registry {
+    win_reg_key keys[WIN_REG_KEYS];
+    win_reg_value values[WIN_REG_VALUES];
+    size_t key_count, value_count, bytes;
+} win_registry;
+
+typedef struct win_registry_file win_registry_file;
 
 typedef struct win_api {
     char module[48];
@@ -556,7 +566,8 @@ typedef struct win_thread_context {
     size_t initterm_depth;
     uint64_t deadline, wait_handles[WIN_MAX_HANDLES];
     size_t wait_count;
-    uint8_t active, blocked, wait_all, handle_bound, notify_started, detaching;
+    uint32_t wait_message_mask;
+    uint8_t active, blocked, wait_all, wait_messages, handle_bound, notify_started, detaching;
 } win_thread_context;
 
 #define WIN_MAX_CHILDREN 8u
@@ -583,7 +594,7 @@ typedef struct win_child_process {
     uint32_t process_id, thread_id, exit_code, suspended;
     uint64_t steps;
     xxemul_status failure;
-    uint8_t active, finished;
+    uint8_t active, finished, input_waiting;
 } win_child_process;
 
 typedef struct win_actctx_state win_actctx_state;
@@ -646,10 +657,9 @@ struct xxemul_windows {
     uint8_t console_cursor_size;
     uint8_t console_cursor_visible;
     win_console_cell console_cells[WIN_CONSOLE_WIDTH * WIN_CONSOLE_HEIGHT];
-    win_reg_key registry_keys[WIN_REG_KEYS];
-    win_reg_value registry_values[WIN_REG_VALUES];
+    win_registry registry;
+    win_registry_file *registry_file;
     win_reg_handle registry_handles[WIN_REG_HANDLES];
-    size_t registry_key_count, registry_value_count, registry_bytes;
     uint32_t registry_next_handle, temp_counter;
     char program_path[1024];
     char working_directory[1024];
@@ -746,6 +756,7 @@ static void win_runtime_abandon_process(xxemul_windows *p)
 static void win_children_destroy(xxemul_windows *process);
 static xxemul_status win_children_pump(xxemul_windows *process, unsigned quantum);
 static int win_children_runnable(const xxemul_windows *process);
+static int win_children_need_input(const xxemul_windows *process);
 static win_child_process *win_child_at(xxemul_windows *process, const win_handle *handle);
 static int win_set_guest_directory(xxemul_windows *process, const char *guest);
 static xxemul_status win_thread_yield(xxemul_windows *process, xxemul_step_info *info);
@@ -1243,6 +1254,8 @@ static const char *const win_export_names[] = {"LoadLibraryA",
                                                "CharToOemA",
                                                "OemToCharA",
                                                "SetSuspendState",
+                                               "SHGetPathFromIDList",
+                                               "SHGetPathFromIDListA",
                                                "SHGetPathFromIDListW",
                                                "SHGetMalloc",
                                                "ShellExecuteExW",
@@ -2174,6 +2187,9 @@ static uint8_t win_argument_count(const char *name)
     if (win_equal(name, "RegCreateKeyExA") || win_equal(name, "RegCreateKeyExW")) return 9u;
     if (win_equal(name, "RegSetValueExA") || win_equal(name, "RegSetValueExW")) return 6u;
     if (win_equal(name, "GetTempPathA") || win_equal(name, "GetTempPathW")) return 2u;
+    if (win_equal(name, "GetLogicalDrives")) return 0u;
+    if (win_equal(name, "GetDiskFreeSpaceA") || win_equal(name, "GetDiskFreeSpaceW")) return 5u;
+    if (win_equal(name, "GetDiskFreeSpaceExA") || win_equal(name, "GetDiskFreeSpaceExW")) return 4u;
     if (win_equal(name, "GetTempFileNameA") || win_equal(name, "GetTempFileNameW")) return 4u;
     if (win_equal(name, "DeleteFileA") || win_equal(name, "DeleteFileW")) return 1u;
     if (win_equal(name, "lstrlenA") || win_equal(name, "lstrlenW")) return 1u;
@@ -2213,7 +2229,8 @@ static uint8_t win_argument_count(const char *name)
         win_equal(name, "CreateSemaphoreA") || win_equal(name, "RaiseException") || win_equal(name, "WaitForMultipleObjects") || win_equal(name, "GetFileTime") ||
         win_equal(name, "SetFileTime") || win_equal(name, "HeapReAlloc") || win_equal(name, "SetFilePointer") || win_equal(name, "SetFilePointerEx") ||
         win_equal(name, "_sopen") || win_equal(name, "_lseeki64") || win_equal(name, "CreatePipe") || win_equal(name, "EnumCalendarInfoA") ||
-        win_equal(name, "EnumResourceNamesA") || win_equal(name, "FindResourceExA") || win_equal(name, "GetFullPathNameW") || win_equal(name, "GetLocaleInfoA") ||
+        win_equal(name, "EnumResourceNamesA") || win_equal(name, "FindResourceExA") || win_equal(name, "GetFullPathNameA") ||
+        win_equal(name, "GetFullPathNameW") || win_equal(name, "GetLocaleInfoA") ||
         win_equal(name, "GetLocaleInfoW") || win_equal(name, "ReadConsoleInputA") || win_equal(name, "WriteConsoleInputA") || win_equal(name, "RtlUnwind") ||
         win_equal(name, "MessageBoxA") || win_equal(name, "GetFileVersionInfoA") || win_equal(name, "SleepConditionVariableSRW") ||
         win_equal(name, "GetDiskFreeSpaceExW") || win_equal(name, "GetStringTypeW") || win_equal(name, "LoadStringW") || win_equal(name, "LoadStringA") ||
@@ -2545,6 +2562,7 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"gdi32.dll", "GetStockObject"},
     {"gdi32.dll", "GetTextColor"},
     {"gdi32.dll", "GetTextExtentPointA"},
+    {"gdi32.dll", "GetTextExtentPointW"},
     {"gdi32.dll", "GetTextMetricsA"},
     {"gdi32.dll", "GetViewportExtEx"},
     {"gdi32.dll", "GetWindowExtEx"},
@@ -2873,6 +2891,7 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"user32.dll", "MoveWindow"},
     {"user32.dll", "OffsetRect"},
     {"user32.dll", "OpenClipboard"},
+    {"user32.dll", "MsgWaitForMultipleObjects"},
     {"user32.dll", "PeekMessageA"},
     {"user32.dll", "PostMessageA"},
     {"user32.dll", "PostQuitMessage"},
@@ -2951,6 +2970,7 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"gdi32.dll", "GetPaletteEntries"},
     {"gdi32.dll", "GetSystemPaletteEntries"},
     {"gdi32.dll", "GetTextExtentPoint32A"},
+    {"gdi32.dll", "GetTextExtentPoint32W"},
     {"gdi32.dll", "GetViewportOrgEx"},
     {"gdi32.dll", "GetWinMetaFileBits"},
     {"gdi32.dll", "GetWindowOrgEx"},
@@ -2965,6 +2985,8 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"gdi32.dll", "SetPixel"},
     {"gdi32.dll", "SetWinMetaFileBits"},
     {"kernel32.dll", "GetDiskFreeSpaceA"},
+    {"kernel32.dll", "GetDiskFreeSpaceW"},
+    {"kernel32.dll", "GetLogicalDrives"},
     {"kernel32.dll", "GetStringTypeExA"},
     {"kernel32.dll", "InterlockedExchange"},
     {"user32.dll", "ActivateKeyboardLayout"},
@@ -3687,8 +3709,10 @@ static int win_prepare_runtime(xxemul_windows *process, const char *const *argum
     process->iob_address = process->runtime_base + 0x1f0000u;
     process->argv_address = process->runtime_base + WIN_CRT_ARGV_OFFSET;
     process->envp_address = process->runtime_base + WIN_CRT_ENVP_OFFSET;
-    memcpy(process->environment_data, "PATH=.\0", 8u);
-    process->environment_size = 8u;
+    /* The guest root is writable and maps to the configured working directory. */
+    static const char environment[] = "PATH=.\0TEMP=C:\\\0TMP=C:\\\0";
+    memcpy(process->environment_data, environment, sizeof(environment));
+    process->environment_size = sizeof(environment);
     if (argument_count >= 0x800u / word_size - 1u) return 0;
     process->argc = (uint32_t)(argument_count + 1u);
     if (!win_write(process, process->command_line_a, command_line, length + 1u) || !win_write_wide(process, process->command_line_w, command_line, 2048u) ||
@@ -3873,7 +3897,7 @@ xxemul_windows *xxemul_windows_create(xxemul *emulator, const char *program_path
     process->image_base = emulator->region_address;
     process->virtual_tick = 1000u;
     process->scheduler_tick = 1000u;
-    process->registry_key_count = 7u;
+    process->registry.key_count = WIN_REG_ROOTS;
     process->registry_next_handle = 0x10000u;
     process->random_state = 1u;
     process->image_size = image_size;
@@ -4017,6 +4041,8 @@ static int win_mapping_flush(xxemul_windows *process, win_handle *mapping, uint6
 
 static void win_window_properties_release(xxemul_windows *, win_gui_object *);
 static void win_window_release(xxemul_windows *, uint64_t);
+static void win_registry_file_close(win_registry_file *file);
+
 void xxemul_windows_destroy(xxemul_windows *process)
 {
     size_t i;
@@ -4042,7 +4068,8 @@ void xxemul_windows_destroy(xxemul_windows *process)
         free(process->handles[i].snapshot);
         free(process->handles[i].mapping_data);
     }
-    for (i = 0u; i < process->registry_value_count; ++i) free(process->registry_values[i].data);
+    for (i = 0u; i < process->registry.value_count; ++i) free(process->registry.values[i].data);
+    win_registry_file_close(process->registry_file);
     for (i = 0u; i < process->module_count; ++i) {
         win_tls_release_image(process, &process->modules[i].tls);
         free(process->modules[i].canonical_file);
@@ -4964,7 +4991,6 @@ static int win_guest_path(xxemul_windows *process, const char *guest, char *host
 #include "xxemul_windows_fls.inc"
 #include "xxemul_windows_dll.inc"
 
-/* Process-local registry: no host registry, preloaded license data, or persistence. */
 static int win_memory_span(const xxemul_windows *process, uint64_t address, uint64_t count)
 {
     uint64_t base = process->emulator->region_address, size = process->emulator->region_size;
@@ -4996,6 +5022,8 @@ static uint8_t win_reg_unansi(uint16_t c)
 }
 
 #include "xxemul_windows_environment.inc"
+#include "xxemul_windows_drive_space.inc"
+#include "xxemul_windows_shell_folders.inc"
 
 static uint32_t win_reg_name(xxemul_windows *process, uint64_t address, int wide, uint16_t *name, size_t capacity, int optional)
 {
@@ -5019,6 +5047,28 @@ static int win_reg_name_equal(const uint16_t *a, const uint16_t *b)
         if (win_reg_fold(*a++) != win_reg_fold(*b++)) return 0;
     }
     return *a == *b;
+}
+
+#include "xxemul_windows_registry_ini.inc"
+#include "xxemul_windows_registry_file.inc"
+
+xxemul_status xxemul_windows_attach_registry_file(xxemul_windows *process, const char *path)
+{
+    if (process->registry_file || process->process_tree || process->registry.key_count != WIN_REG_ROOTS ||
+        process->registry.value_count || process->registry_next_handle != 0x10000u)
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+
+    win_registry *loaded = (win_registry *)calloc(1u, sizeof(*loaded));
+    if (!loaded) return XXEMUL_STATUS_OUT_OF_MEMORY;
+    loaded->key_count = WIN_REG_ROOTS;
+    xxemul_status status = win_registry_file_open(path, loaded, &process->registry_file);
+    if (status == XXEMUL_STATUS_OK) {
+        process->registry = *loaded;
+    } else {
+        for (size_t i = 0u; i < loaded->value_count; ++i) free(loaded->values[i].data);
+    }
+    free(loaded);
+    return status;
 }
 
 /* Registered messages live for the modeled session (one process tree),
@@ -5100,8 +5150,51 @@ static int win_reg_key_for_handle(xxemul_windows *process, uint64_t h, uint32_t 
     return -1;
 }
 
+static uint32_t win_registry_find_path(win_registry *registry, const uint16_t *path, int create, int volatile_key, int *key)
+{
+    size_t at = 0u, depth = 0u;
+    while (path[at]) {
+        uint16_t component[WIN_REG_NAME];
+        size_t length = 0u, next;
+        if (++depth > 32u) return 206u;
+        while (path[at] && path[at] != '\\') {
+            if (length + 1u >= WIN_REG_NAME) return 206u;
+            component[length++] = path[at++];
+        }
+        if (!length) return 87u;
+        component[length] = 0u;
+        if (path[at] == '\\' && !path[++at]) return 87u;
+
+        for (next = WIN_REG_ROOTS; next < registry->key_count; ++next) {
+            win_reg_key *candidate = &registry->keys[next];
+            if (candidate->parent == (uint32_t)*key && win_reg_name_equal(candidate->name, component)) break;
+        }
+        if (next == registry->key_count) {
+            if (!create) return 2u;
+            if (next == WIN_REG_KEYS) return 8u;
+            win_reg_key *added = &registry->keys[next];
+            added->parent = (uint32_t)*key;
+            added->volatile_key = (uint8_t)(volatile_key || registry->keys[*key].volatile_key);
+            memcpy(added->name, component, (length + 1u) * sizeof(uint16_t));
+            ++registry->key_count;
+        }
+        *key = (int)next;
+    }
+    return 0u;
+}
+
+static uint32_t win_registry_commit(const xxemul_windows *owner)
+{
+    xxemul_status status = win_registry_file_save(owner->registry_file, &owner->registry);
+    if (status == XXEMUL_STATUS_OK) return 0u;
+    return status == XXEMUL_STATUS_OUT_OF_MEMORY ? 8u : 1016u; /* ERROR_REGISTRY_IO_FAILED */
+}
+
 static uint32_t win_registry_call(xxemul_windows *process, const char *name, const uint64_t *arg)
 {
+    xxemul_windows *owner = process->process_tree ? process->process_tree->root : process;
+    if (!owner->registry_file) owner = process;
+    win_registry *registry = &owner->registry;
     int wide = win_suffix(name, "W"), key;
     uint16_t value_name[WIN_REG_NAME] = {0}, path[WIN_REG_PATH];
     size_t i, slot;
@@ -5131,10 +5224,10 @@ static uint32_t win_registry_call(xxemul_windows *process, const char *name, con
         return 6u;
     }
     if (win_prefix(name, "RegCreateKeyEx") || win_prefix(name, "RegOpenKeyEx")) {
-        int create = win_prefix(name, "RegCreateKeyEx"), existed = 1;
+        int create = win_prefix(name, "RegCreateKeyEx");
         uint64_t output = arg[create ? 7u : 4u], disposition = create ? arg[8] : 0u;
         uint32_t access = (uint32_t)arg[create ? 5u : 3u];
-        size_t at = 0u, depth = 0u;
+        size_t old_count = registry->key_count;
         key = win_reg_key_for_handle(process, arg[0], 0u);
         if (key < 0) return 6u;
         if (arg[2] != 0u || (create && (arg[4] & ~UINT64_C(1)) != 0u)) return 87u;
@@ -5145,41 +5238,18 @@ static uint32_t win_registry_call(xxemul_windows *process, const char *name, con
         for (slot = 0u; slot < WIN_REG_HANDLES && process->registry_handles[slot].id; ++slot) {
         }
         if (slot == WIN_REG_HANDLES || process->registry_next_handle == UINT32_MAX) return 8u;
-        while (path[at]) {
-            uint16_t component[WIN_REG_NAME];
-            size_t length = 0u, next;
-            if (++depth > 32u) return 206u;
-            while (path[at] && path[at] != '\\') {
-                if (length + 1u >= WIN_REG_NAME) return 206u;
-                component[length++] = path[at++];
-            }
-            if (!length) return 87u;
-            component[length] = 0u;
-            if (path[at] == '\\') {
-                ++at;
-                if (!path[at]) return 87u;
-            }
-            for (next = 7u; next < process->registry_key_count; ++next) {
-                win_reg_key *candidate = &process->registry_keys[next];
-                if (candidate->parent == (uint32_t)key && win_reg_name_equal(candidate->name, component)) break;
-            }
-            if (next == process->registry_key_count) {
-                win_reg_key *added;
-                if (!create) return 2u;
-                if (next == WIN_REG_KEYS) return 8u;
-                added = &process->registry_keys[next];
-                added->parent = (uint32_t)key;
-                memcpy(added->name, component, (length + 1u) * sizeof(uint16_t));
-                ++process->registry_key_count;
-                existed = 0;
-            } else if (!path[at]) existed = 1;
-            key = (int)next;
+        error = win_registry_find_path(registry, path, create, create && (arg[4] & 1u), &key);
+        if (!error && owner->registry_file && registry->key_count != old_count && !registry->keys[key].volatile_key)
+            error = win_registry_commit(owner);
+        if (error) {
+            registry->key_count = old_count;
+            return error;
         }
         process->registry_handles[slot].id = ++process->registry_next_handle;
         process->registry_handles[slot].key = (uint32_t)key;
         process->registry_handles[slot].access = access;
         (void)win_store(process, output, win_word_size(process->emulator), process->registry_handles[slot].id);
-        if (disposition) (void)win_store(process, disposition, 4u, existed ? 2u : 1u);
+        if (disposition) (void)win_store(process, disposition, 4u, registry->key_count == old_count ? 2u : 1u);
         return 0u;
     }
     key = win_reg_key_for_handle(process, arg[0], win_prefix(name, "RegSetValueEx") ? 2u : 1u);
@@ -5187,13 +5257,13 @@ static uint32_t win_registry_call(xxemul_windows *process, const char *name, con
     if (arg[2] != 0u) return 87u;
     error = win_reg_name(process, arg[1], wide, value_name, WIN_REG_NAME, 1);
     if (error) return error;
-    for (slot = 0u; slot < process->registry_value_count; ++slot) {
-        win_reg_value *value = &process->registry_values[slot];
+    for (slot = 0u; slot < registry->value_count; ++slot) {
+        win_reg_value *value = &registry->values[slot];
         if (value->key == (uint32_t)key && win_reg_name_equal(value->name, value_name)) break;
     }
     if (win_prefix(name, "RegSetValueEx")) {
         uint32_t type = (uint32_t)arg[3], size = (uint32_t)arg[5];
-        size_t stored_size = size, old_size = slot < process->registry_value_count ? process->registry_values[slot].size : 0u;
+        size_t stored_size = size, old_size = slot < registry->value_count ? registry->values[slot].size : 0u;
         int string = type == 1u || type == 2u || type == 7u;
         uint8_t *data;
         win_reg_value *value;
@@ -5201,7 +5271,7 @@ static uint32_t win_registry_call(xxemul_windows *process, const char *name, con
         if (size && !win_memory_span(process, arg[4], size)) return 998u;
         if (string && wide && (size & 1u)) return 87u;
         if (string && !wide) stored_size *= 2u;
-        if (slot == WIN_REG_VALUES || stored_size > WIN_REG_DATA || process->registry_bytes - old_size > WIN_REG_TOTAL - stored_size) return 8u;
+        if (slot == WIN_REG_VALUES || stored_size > WIN_REG_DATA || registry->bytes - old_size > WIN_REG_TOTAL - stored_size) return 8u;
         data = (uint8_t *)malloc(stored_size ? stored_size : 1u);
         if (!data) return 8u;
         if (string && !wide) {
@@ -5217,21 +5287,34 @@ static uint32_t win_registry_call(xxemul_windows *process, const char *name, con
             free(data);
             return 998u;
         }
-        value = &process->registry_values[slot];
-        if (slot == process->registry_value_count) {
-            ++process->registry_value_count;
+        value = &registry->values[slot];
+        win_reg_value previous = *value;
+        int added = slot == registry->value_count;
+        if (added) {
+            ++registry->value_count;
             value->key = (uint32_t)key;
             memcpy(value->name, value_name, sizeof(value_name));
-        } else free(value->data);
+        }
         value->data = data;
         value->size = stored_size;
         value->type = type;
-        process->registry_bytes = process->registry_bytes - old_size + stored_size;
+        registry->bytes = registry->bytes - old_size + stored_size;
+        if (owner->registry_file && !registry->keys[key].volatile_key) {
+            error = win_registry_commit(owner);
+            if (error) {
+                *value = previous;
+                registry->value_count -= added;
+                registry->bytes = registry->bytes - stored_size + old_size;
+                free(data);
+                return error;
+            }
+        }
+        free(previous.data);
         return 0u;
     }
-    if (slot == process->registry_value_count) return 2u;
+    if (slot == registry->value_count) return 2u;
     {
-        win_reg_value *value = &process->registry_values[slot];
+        win_reg_value *value = &registry->values[slot];
         size_t required = value->size;
         int convert = !wide && (value->type == 1u || value->type == 2u || value->type == 7u);
         uint64_t capacity = 0u;
@@ -5410,6 +5493,39 @@ static xxemul_status win_temp_call(xxemul_windows *process, const char *name, co
         }
         process->last_error = 80u;
     }
+    return XXEMUL_STATUS_OK;
+}
+
+static xxemul_status win_change_host_directory(xxemul_windows *process, const char *name, const uint64_t *arg, uint64_t *result)
+{
+    char guest[1024], host[2048], root[2048];
+    int removing = win_prefix(name, "RemoveDirectory");
+    *result = 0u;
+    if (!arg[0] || !win_guest_string(process, arg[0], guest, sizeof(guest), win_suffix(name, "W"))) {
+        process->last_error = arg[0] ? 998u : 3u;
+        return XXEMUL_STATUS_OK;
+    }
+    if (!win_guest_path(process, guest, host, sizeof(host)) || !win_working_root(process, root, sizeof(root))) {
+        process->last_error = 3u;
+        return XXEMUL_STATUS_OK;
+    }
+    size_t root_length = strlen(root);
+    while (root_length > 1u && root[root_length - 1u] == '/') root[--root_length] = '\0';
+    if (win_equal(root, host)) {
+        process->last_error = removing ? 5u : 183u;
+        return XXEMUL_STATUS_OK;
+    }
+
+#if defined(_WIN32)
+    if (removing ? RemoveDirectoryA(host) : CreateDirectoryA(host, NULL)) *result = 1u;
+    else process->last_error = (uint32_t)GetLastError();
+#else
+    if ((removing ? rmdir(host) : mkdir(host, 0700)) == 0) *result = 1u;
+    else if (errno == EEXIST) process->last_error = removing ? 145u : 183u;
+    else if (errno == ENOTEMPTY) process->last_error = 145u;
+    else if (errno == ENOTDIR && removing) process->last_error = 267u;
+    else process->last_error = win_temp_error(errno);
+#endif
     return XXEMUL_STATUS_OK;
 }
 
@@ -6321,6 +6437,55 @@ static void win_sync_consume(win_handle *entry)
 {
     if (entry->kind == WIN_HANDLE_EVENT && !entry->manual_reset) entry->signaled = 0u;
     else if (entry->kind == WIN_HANDLE_SEMAPHORE) --entry->semaphore_count;
+}
+
+static uint32_t win_wait_message_category(uint32_t message)
+{
+    /* Queued Win32 messages have the same readiness categories as the
+     * modeled window input paths. Synchronous SendMessage is not queued. */
+    if (message >= 0x0100u && message <= 0x0109u) return 0x0001u; /* QS_KEY */
+    if (message == 0x0200u || message == 0x00a0u) return 0x0002u; /* QS_MOUSEMOVE */
+    if ((message >= 0x0201u && message <= 0x020eu) || (message >= 0x00a1u && message <= 0x00adu)) return 0x0004u; /* QS_MOUSEBUTTON */
+    if (message == 0x0113u) return 0x0010u; /* QS_TIMER */
+    if (message == 0x000fu) return 0x0020u; /* QS_PAINT */
+    if (message == 0x0312u) return 0x0080u; /* QS_HOTKEY */
+    if (message == 0x00ffu) return 0x0400u; /* QS_RAWINPUT */
+    return 0x0108u; /* QS_POSTMESSAGE | QS_ALLPOSTMESSAGE */
+}
+
+static int win_wait_messages_ready(const xxemul_windows *process, size_t slot, uint32_t mask)
+{
+    const win_window_wait *wait = &process->window_waits[slot];
+    uint32_t owner = process->threads[slot].id;
+    if (!mask || wait->generation == wait->observed) return 0;
+    if (wait->quit_pending && (mask & win_wait_message_category(0x0012u))) return 1;
+    for (size_t i = 0u; i < process->window_message_count; ++i) {
+        const win_window_message *message = &process->window_messages[i];
+        if (message->owner_id == owner && (mask & win_wait_message_category(message->message))) return 1;
+    }
+    return 0;
+}
+
+static int win_wait_objects_ready(xxemul_windows *process, win_handle *const *entries, size_t count, int wait_all, int wait_messages,
+                                  size_t slot, uint32_t message_mask, uint64_t *result)
+{
+    if (wait_all) {
+        for (size_t i = 0u; i < count; ++i)
+            if (!win_sync_ready(process, entries[i])) return 0;
+        if (wait_messages && !win_wait_messages_ready(process, slot, message_mask)) return 0;
+        for (size_t i = 0u; i < count; ++i) win_sync_consume(entries[i]);
+        *result = 0u;
+        return 1;
+    }
+    for (size_t i = 0u; i < count; ++i) {
+        if (!win_sync_ready(process, entries[i])) continue;
+        win_sync_consume(entries[i]);
+        *result = i;
+        return 1;
+    }
+    if (!wait_messages || !win_wait_messages_ready(process, slot, message_mask)) return 0;
+    *result = count;
+    return 1;
 }
 
 static win_critical_section *win_critical_at(xxemul_windows *process, uint64_t address)
@@ -11655,50 +11820,34 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         }
         return XXEMUL_STATUS_OK;
     }
-    if (strcmp(name, "WaitForMultipleObjects") == 0) {
+    if (strcmp(name, "WaitForMultipleObjects") == 0 || strcmp(name, "MsgWaitForMultipleObjects") == 0) {
         win_handle *entries[WIN_MAX_HANDLES];
-        uint64_t handle;
+        int messages = strcmp(name, "MsgWaitForMultipleObjects") == 0;
         uint32_t count = (uint32_t)arg[0];
-        uint32_t index, earlier;
-        int all_ready = 1;
-        if (count == 0u || count > WIN_MAX_HANDLES || arg[1] == 0u) {
+        if ((!messages && count == 0u) || count > WIN_MAX_HANDLES - (unsigned)messages || (count && !arg[1])) {
             *result = UINT32_MAX;
             process->last_error = 87u;
             return XXEMUL_STATUS_OK;
         }
-        for (index = 0; index < count; ++index) {
-            if (!win_load(process, arg[1] + (uint64_t)index * word_size, word_size, &handle)) return XXEMUL_STATUS_ADDRESS_FAULT;
-            entries[index] = win_handle_at(process, handle);
-            if (entries[index] == NULL || entries[index]->kind == WIN_HANDLE_FILE) {
+        for (uint32_t i = 0u; i < count; ++i) {
+            uint64_t handle;
+            if (!win_load(process, arg[1] + (uint64_t)i * word_size, word_size, &handle)) return XXEMUL_STATUS_ADDRESS_FAULT;
+            entries[i] = win_handle_at(process, handle);
+            if (!entries[i] || entries[i]->kind == WIN_HANDLE_FILE) {
                 *result = UINT32_MAX;
                 process->last_error = 6u;
                 return XXEMUL_STATUS_OK;
             }
-            for (earlier = 0; earlier < index; ++earlier) {
-                if (entries[earlier] == entries[index]) {
-                    *result = UINT32_MAX;
-                    process->last_error = 87u;
-                    return XXEMUL_STATUS_OK;
-                }
+            for (uint32_t earlier = 0u; earlier < i; ++earlier) {
+                if (entries[earlier] != entries[i]) continue;
+                *result = UINT32_MAX;
+                process->last_error = 87u;
+                return XXEMUL_STATUS_OK;
             }
-            if (!win_sync_ready(process, entries[index])) all_ready = 0;
         }
-        if (arg[2] != 0u) {
-            if (all_ready) {
-                for (index = 0; index < count; ++index) win_sync_consume(entries[index]);
-                *result = 0u;
-            } else if ((uint32_t)arg[3] == UINT32_MAX) {
-                return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            } else *result = 0x102u;
-        } else {
-            for (index = 0; index < count; ++index) {
-                if (win_sync_ready(process, entries[index])) {
-                    win_sync_consume(entries[index]);
-                    *result = index;
-                    return XXEMUL_STATUS_OK;
-                }
-            }
-            if ((uint32_t)arg[3] == UINT32_MAX) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        if (!win_wait_objects_ready(process, entries, count, arg[2] != 0u, messages, process->thread_current,
+                                    messages ? (uint32_t)arg[4] : 0u, result)) {
+            if (!messages && (uint32_t)arg[3] == UINT32_MAX) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             *result = 0x102u;
         }
         return XXEMUL_STATUS_OK;
@@ -11727,6 +11876,9 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         *result = length;
         return XXEMUL_STATUS_OK;
     }
+    if (strcmp(name, "CreateDirectoryA") == 0 || strcmp(name, "CreateDirectoryW") == 0 ||
+        strcmp(name, "RemoveDirectoryA") == 0 || strcmp(name, "RemoveDirectoryW") == 0)
+        return win_change_host_directory(process, name, arg, result);
     if (strcmp(name, "GetTempPathA") == 0 || strcmp(name, "GetTempPathW") == 0 || strcmp(name, "GetTempFileNameA") == 0 || strcmp(name, "GetTempFileNameW") == 0)
         return win_temp_call(process, name, arg, result);
     if (strcmp(name, "DeleteFileA") == 0 || strcmp(name, "DeleteFileW") == 0) {
@@ -12631,7 +12783,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         *result = 1252u;
         return XXEMUL_STATUS_OK;
     }
-    if (strcmp(name, "GetUserDefaultLCID") == 0 || strcmp(name, "GetThreadLocale") == 0) {
+    if (strcmp(name, "GetUserDefaultLCID") == 0 || strcmp(name, "GetSystemDefaultLCID") == 0 || strcmp(name, "GetThreadLocale") == 0) {
         *result = 0x0409u;
         return XXEMUL_STATUS_OK;
     }
@@ -13278,18 +13430,10 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         }
         return XXEMUL_STATUS_OK;
     }
-    if (strcmp(name, "GetDriveTypeW") == 0 || strcmp(name, "GetDriveTypeA") == 0) {
-        *result = 3u;
-        return XXEMUL_STATUS_OK;
-    }
-    if (strcmp(name, "GetDiskFreeSpaceExW") == 0 || strcmp(name, "GetDiskFreeSpaceExA") == 0) {
-        uint64_t bytes = 100ULL * 1024ULL * 1024ULL * 1024ULL;
-        if (arg[1] != 0) win_store(process, arg[1], 8u, bytes);
-        if (arg[2] != 0) win_store(process, arg[2], 8u, bytes * 2u);
-        if (arg[3] != 0) win_store(process, arg[3], 8u, bytes);
-        *result = 1u;
-        return XXEMUL_STATUS_OK;
-    }
+    if (win_equal(name, "GetLogicalDrives") || win_equal(name, "GetDriveTypeA") || win_equal(name, "GetDriveTypeW") ||
+        win_equal(name, "GetDiskFreeSpaceA") || win_equal(name, "GetDiskFreeSpaceW") || win_equal(name, "GetDiskFreeSpaceExA") ||
+        win_equal(name, "GetDiskFreeSpaceExW"))
+        return win_drive_space_call(process, name, arg, result);
     if (strcmp(name, "GetVolumeInformationW") == 0) {
         static const uint16_t fs_name[] = {'N', 'T', 'F', 'S', 0};
         if (arg[3] != 0) win_store(process, arg[3], 4u, 0x12345678u);
@@ -13299,22 +13443,8 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         *result = 1u;
         return XXEMUL_STATUS_OK;
     }
-    if (strcmp(name, "GetFullPathNameW") == 0) {
-        uint64_t len = 0;
-        uint64_t last_slash = 0;
-        for (;; ++len) {
-            uint64_t w = 0;
-            if (!win_load(process, arg[0] + len * 2u, 2u, &w)) break;
-            if (w == '\\' || w == '/') last_slash = len + 1u;
-            if (arg[2] != 0 && len < arg[1]) win_store(process, arg[2] + len * 2u, 2u, w);
-            if (w == 0) break;
-        }
-        if (arg[3] != 0 && arg[2] != 0 && last_slash > 0) {
-            win_store(process, arg[3], word_size, arg[2] + last_slash * 2u);
-        }
-        *result = (uint32_t)len;
-        return XXEMUL_STATUS_OK;
-    }
+    if (strcmp(name, "GetFullPathNameA") == 0 || strcmp(name, "GetFullPathNameW") == 0)
+        return win_full_path_name_call(process, name, arg, result);
     if (strcmp(name, "GetLongPathNameW") == 0 || strcmp(name, "GetShortPathNameW") == 0 || strcmp(name, "ExpandEnvironmentStringsW") == 0) {
         uint64_t len = 0;
         for (;; ++len) {
@@ -13582,48 +13712,10 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         *result = 1u;
         return XXEMUL_STATUS_OK;
     }
-    if (strcmp(name, "SHGetMalloc") == 0) {
-        uint64_t obj = process->runtime_base + WIN_SHELL_MALLOC_OFFSET;
-        uint64_t vtbl = process->runtime_base + WIN_SHELL_MALLOC_OFFSET + 8u;
-        uint64_t stub = process->runtime_base + WIN_SHELL_MALLOC_OFFSET + 0x80u;
-        size_t i;
-        word_size = (uint8_t)(win_word_size(process->emulator));
-        if (word_size == 8u) {
-            uint8_t ret_code[3] = {0x31, 0xc0, 0xc3}; /* xor eax, eax; ret */
-            win_write(process, stub, ret_code, sizeof(ret_code));
-        } else {
-            uint8_t ret_code[4] = {0x31, 0xc0, 0xc2, 0x08}; /* xor eax, eax; ret 8 */
-            win_write(process, stub, ret_code, sizeof(ret_code));
-        }
-        for (i = 0; i < 10; ++i) {
-            win_store(process, vtbl + i * word_size, word_size, stub);
-        }
-        win_store(process, obj, word_size, vtbl);
-        if (arg[0] != 0u) {
-            if (!win_store(process, arg[0], word_size, obj)) return XXEMUL_STATUS_ADDRESS_FAULT;
-        }
-        *result = 0u; /* S_OK */
-        return XXEMUL_STATUS_OK;
-    }
-    if (strcmp(name, "SHGetSpecialFolderLocation") == 0) {
-        if (arg[2] != 0u) {
-            uint64_t dummy_pidl = process->runtime_base + WIN_SHELL_MALLOC_OFFSET + 0x90u;
-            if (!win_store(process, arg[2], win_word_size(process->emulator), dummy_pidl)) return XXEMUL_STATUS_ADDRESS_FAULT;
-        }
-        *result = 0u; /* S_OK */
-        return XXEMUL_STATUS_OK;
-    }
-    if (strcmp(name, "SHGetPathFromIDListW") == 0) {
-        const char *appdata = getenv("APPDATA");
-        if (appdata == NULL || appdata[0] == '\0') {
-            appdata = "C:\\Users\\Default\\AppData\\Roaming";
-        }
-        if (arg[1] != 0u) {
-            if (!win_write_wide(process, arg[1], appdata, 260u)) return XXEMUL_STATUS_ADDRESS_FAULT;
-        }
-        *result = 1u; /* TRUE */
-        return XXEMUL_STATUS_OK;
-    }
+    if (strcmp(name, "SHGetMalloc") == 0 || strcmp(name, "SHGetSpecialFolderLocation") == 0 ||
+        strcmp(name, "SHGetPathFromIDList") == 0 || strcmp(name, "SHGetPathFromIDListA") == 0 ||
+        strcmp(name, "SHGetPathFromIDListW") == 0)
+        return win_shell_folders_call(process, name, arg, result);
     if (strcmp(name, "LoadStringW") == 0 || strcmp(name, "LoadStringA") == 0) {
         int wide = strcmp(name, "LoadStringW") == 0;
         uint32_t uid = (uint32_t)arg[1];
@@ -14000,6 +14092,8 @@ static int win_arm_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
                 thread->deadline = timeout == UINT32_MAX ? UINT64_MAX : process->scheduler_tick + timeout;
                 thread->wait_count = wait_single ? 1u : (size_t)arguments[0];
                 thread->wait_all = (uint8_t)(wait_multiple && arguments[2]);
+                thread->wait_messages = 0u;
+                thread->wait_message_mask = 0u;
                 for (i = 0; i < thread->wait_count; ++i) {
                     if (wait_single) thread->wait_handles[i] = arguments[0];
                     else (void)win_load(process, arguments[1] + i * word_size, word_size, &thread->wait_handles[i]);
@@ -15805,31 +15899,28 @@ static xxemul_status win_thread_create(xxemul_windows *process, const uint64_t *
     return XXEMUL_STATUS_OK;
 }
 
-static int win_thread_wait_ready(xxemul_windows *process, win_thread_context *thread, uint64_t *value)
+static int win_thread_wait_ready(xxemul_windows *process, size_t slot, uint64_t *value)
 {
+    const win_thread_context *thread = &process->threads[slot];
     win_handle *entries[WIN_MAX_HANDLES];
-    size_t i;
-    int all = 1;
-    for (i = 0u; i < thread->wait_count; ++i) {
+    for (size_t i = 0u; i < thread->wait_count; ++i) {
         entries[i] = win_handle_at(process, thread->wait_handles[i]);
         if (!entries[i] || entries[i]->kind == WIN_HANDLE_FILE) {
             *value = UINT32_MAX;
             return 1;
         }
-        if (!win_sync_ready(process, entries[i])) all = 0;
     }
-    if (thread->wait_all && all) {
-        for (i = 0u; i < thread->wait_count; ++i) win_sync_consume(entries[i]);
-        *value = 0u;
-        return 1;
+    return win_wait_objects_ready(process, entries, thread->wait_count, thread->wait_all, thread->wait_messages, slot,
+                                  thread->wait_message_mask, value);
+}
+
+static int win_thread_needs_message_input(const xxemul_windows *process)
+{
+    if (!process->device_enabled || process->emulator->arch != XXEMUL_ARCH_X86) return 0;
+    for (size_t i = 0u; i < WIN_MAX_THREADS; ++i) {
+        const win_thread_context *thread = &process->threads[i];
+        if (thread->active && !thread->suspended && thread->blocked == 2u && thread->wait_messages && thread->wait_message_mask) return 1;
     }
-    if (!thread->wait_all)
-        for (i = 0u; i < thread->wait_count; ++i)
-            if (win_sync_ready(process, entries[i])) {
-                win_sync_consume(entries[i]);
-                *value = i;
-                return 1;
-            }
     return 0;
 }
 
@@ -15867,7 +15958,7 @@ static xxemul_status win_thread_yield(xxemul_windows *process, xxemul_step_info 
                     thread->blocked = 0u;
                 }
             }
-            if (thread->blocked == 2u && win_thread_wait_ready(process, thread, &value)) {
+            if (thread->blocked == 2u && win_thread_wait_ready(process, i, &value)) {
                 thread->cpu.gpr[XXEMUL_X86_RAX] = value;
                 thread->arm_cpu.gpr[0] = value;
                 thread->blocked = 0u;
@@ -15898,11 +15989,17 @@ static xxemul_status win_thread_yield(xxemul_windows *process, xxemul_step_info 
                 return XXEMUL_STATUS_OK;
             }
         }
-        if (win_children_runnable(process)) {
-            process->child_waiting = 1u;
-            process->emulator->x86.ip = process->runtime_base + WIN_CHILD_WAIT_OFFSET;
-            if (info) info->next_address = process->emulator->x86.ip;
-            return XXEMUL_STATUS_OK;
+        {
+            int runnable_child = win_children_runnable(process);
+            int input_needed = earliest == UINT64_MAX &&
+                               (win_children_need_input(process) || win_thread_needs_message_input(process));
+            if (runnable_child || input_needed) {
+                /* Recheck the saved wait after a child quantum or host input. */
+                process->child_waiting = 1u;
+                process->emulator->x86.ip = process->runtime_base + WIN_CHILD_WAIT_OFFSET;
+                if (info) info->next_address = process->emulator->x86.ip;
+                return runnable_child ? XXEMUL_STATUS_OK : XXEMUL_STATUS_INPUT_REQUIRED;
+            }
         }
         if (earliest == UINT64_MAX) {
             win_message_box *box = win_message_box_current(process);
@@ -16028,7 +16125,7 @@ int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
     win_api *api;
     xxemul_status call_status;
     uint32_t wait_timeout = 0u;
-    int wait_single = 0, wait_multiple = 0;
+    int wait_single = 0, wait_multiple = 0, wait_messages = 0;
 
     if (process == NULL || status == NULL) return 0;
     ++process->tick_clock; /* deterministic instruction clock for GetTickCount */
@@ -16161,6 +16258,7 @@ int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
         *status = win_qsort_continue(process, ip, info);
         return 1;
     }
+    if (win_window_button_try_step(process, info, status)) return 1;
     index = win_api_index(process, ip);
     if (index == SIZE_MAX) return 0;
     api = &process->apis[index];
@@ -16257,7 +16355,8 @@ int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
         return 1;
     }
     wait_single = strcmp(api->name, "WaitForSingleObject") == 0;
-    wait_multiple = strcmp(api->name, "WaitForMultipleObjects") == 0;
+    wait_messages = strcmp(api->name, "MsgWaitForMultipleObjects") == 0;
+    wait_multiple = wait_messages || strcmp(api->name, "WaitForMultipleObjects") == 0;
     if (wait_single || wait_multiple) {
         unsigned timeout_index = wait_single ? 1u : 3u;
         wait_timeout = (uint32_t)arguments[timeout_index];
@@ -16364,6 +16463,8 @@ int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
                 thread->deadline = wait_timeout == UINT32_MAX ? UINT64_MAX : process->scheduler_tick + wait_timeout;
                 thread->wait_count = wait_single ? 1u : (size_t)arguments[0];
                 thread->wait_all = (uint8_t)(!wait_single && arguments[2]);
+                thread->wait_messages = (uint8_t)wait_messages;
+                thread->wait_message_mask = wait_messages ? (uint32_t)arguments[4] : 0u;
                 for (index = 0u; index < thread->wait_count; ++index) {
                     if (wait_single) thread->wait_handles[index] = arguments[0];
                     else (void)win_load(process, arguments[1] + index * word_size, word_size, &thread->wait_handles[index]);

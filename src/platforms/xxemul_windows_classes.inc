@@ -13,6 +13,36 @@ typedef struct win_gui_stock_class {
     uint16_t ordinal;
 } win_gui_stock_class;
 
+/* Private guest WndProc addresses, outside the modeled USER32 export table. */
+#define WIN_BUTTON_PROC_A_OFFSET UINT64_C(0x8e40)
+#define WIN_BUTTON_PROC_W_OFFSET UINT64_C(0x8e50)
+#define WIN_BUTTON_CLASS_NAME_OFFSET UINT64_C(0x8e60)
+_Static_assert(WIN_BUTTON_PROC_A_OFFSET >= 0x85a0u &&
+               WIN_BUTTON_CLASS_NAME_OFFSET + 24u <= WIN_CBT_RETURN_OFFSET,
+               "Button class storage must fit in the reserved runtime region");
+
+static uint64_t win_gui_stock_button_procedure(const xxemul_windows *process, int wide)
+{
+    return process->runtime_base + (wide ? WIN_BUTTON_PROC_W_OFFSET : WIN_BUTTON_PROC_A_OFFSET);
+}
+
+static int win_gui_stock_button_info(xxemul_windows *process, uint64_t instance, int wide, win_gui_class *value)
+{
+    static const uint8_t names[] = {
+        'B', 'u', 't', 't', 'o', 'n', 0, 0,
+        'B', 0, 'u', 0, 't', 0, 't', 0, 'o', 0, 'n', 0, 0, 0
+    };
+    uint64_t address = process->runtime_base + WIN_BUTTON_CLASS_NAME_OFFSET;
+    if (!win_write(process, address, names, sizeof(names))) return 0;
+    memset(value, 0, sizeof(*value));
+    value->style = 0x408bu; /* CS_GLOBALCLASS | CS_PARENTDC | CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW */
+    value->procedure = win_gui_stock_button_procedure(process, wide);
+    value->window_extra = win_word_size(process->emulator);
+    value->instance = instance;
+    value->strings = address;
+    return 1;
+}
+
 static const win_gui_stock_class *win_gui_stock_class_find(const uint16_t *name)
 {
     static const win_gui_stock_class classes[] = {
@@ -121,19 +151,28 @@ static int win_gui_class_call(xxemul_windows *process, const char *api,
     if (win_equal(api, "GetClassInfoA") || win_equal(api, "GetClassInfoW") ||
         win_equal(api, "GetClassInfoExA") || win_equal(api, "GetClassInfoExW")) {
         uint8_t output[80] = {0}; uint64_t fields[6], caller_size;
-        c = win_gui_class_find(process, arg[0], arg[1], wide, &error, NULL);
-        if (!c) { process->last_error = error; return 1; }
+        win_gui_class stock_info;
+        const win_gui_stock_class *stock;
+        c = win_gui_class_find(process, arg[0], arg[1], wide, &error, &stock);
+        if (!c && (!stock || stock->ordinal != 0x80u || process->emulator->arch != XXEMUL_ARCH_X86)) {
+            process->last_error = error; return 1;
+        }
         if (!win_memory_span(process, arg[2], size)) { process->last_error = 998u; return 1; }
         if (extended && (!win_load(process, arg[2], 4u, &caller_size) || caller_size != size)) {
             process->last_error = 87u; return 1;
         }
+        if (!c && !win_gui_stock_button_info(process, arg[0], wide, &stock_info)) {
+            process->last_error = 998u; return 1;
+        }
+        int system_button = c == NULL;
+        if (system_button) c = &stock_info;
         if (extended) { win_put32(output, size); win_put32(output + 4u, c->style); }
         else win_put32(output, c->style);
         if (width == 8u) win_put64(output + proc_offset, c->procedure); else win_put32(output + proc_offset, (uint32_t)c->procedure);
         win_put32(output + extra_offset, c->class_extra); win_put32(output + extra_offset + 4u, c->window_extra);
         fields[0] = c->instance; fields[1] = c->icon; fields[2] = c->cursor; fields[3] = c->brush;
         fields[4] = c->menu_named ? c->strings + (wide ? 1024u : 768u) : c->menu_atom;
-        fields[5] = c->strings + (wide ? 256u : 0u);
+        fields[5] = c->strings + (wide ? (system_button ? 8u : 256u) : 0u);
         for (i = 0u; i < 6u; ++i) {
             if (width == 8u) win_put64(output + instance_offset + i * width, fields[i]);
             else win_put32(output + instance_offset + i * width, (uint32_t)fields[i]);

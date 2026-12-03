@@ -33,6 +33,12 @@ static uint8_t win_import_argument_count(const char *name)
         {"DrawTextExW", 6u}, /* user32.dll:443 */
         {"DrawTextW", 5u}, /* user32.dll:444 */
         {"EnableScrollBar", 3u}, /* user32.dll:458 */
+        {"EnumFontsA", 4u}, /* gdi32.dll */
+        {"EnumFontsW", 4u}, /* gdi32.dll */
+        {"OpenSCManagerA", 3u}, /* advapi32.dll */
+        {"OpenSCManagerW", 3u}, /* advapi32.dll */
+        {"SHGetPathFromIDList", 2u}, /* legacy shell32.dll ANSI export */
+        {"SHGetPathFromIDListA", 2u}, /* shell32.dll */
         {"EnumChildWindows", 3u}, /* user32.dll:468 */
         {"EnumThreadWindows", 3u}, /* user32.dll:486 */
         {"FillRect", 3u}, /* user32.dll:495 */
@@ -60,6 +66,7 @@ static uint8_t win_import_argument_count(const char *name)
         {"GetScrollInfo", 3u}, /* user32.dll:667 */
         {"GetSystemMenu", 2u}, /* user32.dll:677 */
         {"GetSystemPaletteEntries", 4u}, /* gdi32.dll:447 */
+        {"GetTextExtentPoint32A", 4u}, /* gdi32.dll */
         {"GetTextExtentPoint32W", 4u}, /* gdi32.dll:459 */
         {"GetTextMetricsW", 2u}, /* gdi32.dll:467 */
         {"GetWindowLongW", 2u}, /* user32.dll:712 */
@@ -241,6 +248,7 @@ static uint8_t win_import_argument_count(const char *name)
         {"GetTabbedTextExtentA", 5u}, /* user32.dll:680 */
         {"GetTextColor", 1u}, /* gdi32.dll:453 */
         {"GetTextExtentPointA", 4u}, /* gdi32.dll:460 */
+        {"GetTextExtentPointW", 4u}, /* gdi32.dll */
         {"GetTextMetricsA", 2u}, /* gdi32.dll:466 */
         {"GetTimeZoneInformation", 1u}, /* kernel32.dll:895 */
         {"GetTopWindow", 1u}, /* user32.dll:688 */

@@ -131,21 +131,56 @@ static win_object_origin win_object_raster_origin(xxemul_windows *process, const
     return origin;
 }
 
-xxemul_status xxemul_windows_object_snapshot(xxemul_windows *process, xxemul_windows_gui_object *out, size_t capacity, size_t *count)
+static xxemul_windows *win_object_child_process(const win_child_process *child)
 {
-    for (size_t i = 0; i < WIN_GUI_OBJECTS; ++i) if (win_object_live(&process->gui_objects[i])) ++*count;
-    if (!out) return XXEMUL_STATUS_OK;
-    if (capacity < *count) return XXEMUL_STATUS_LIMIT_REACHED;
+    return child->active && child->emulator ? child->emulator->windows : NULL;
+}
 
-    win_message_box *box = win_message_box_current(process);
-    win_gui_object *root = win_object_display_root(process, box);
-    win_object_origin origin = win_object_raster_origin(process, box, root);
+static void win_object_select_display(xxemul_windows *process, xxemul_windows **selected, int *selected_modal)
+{
+    if (process->device_enabled && !process->process_terminated) {
+        const win_message_box *box = win_message_box_current(process);
+        if (win_object_display_root(process, box)) {
+            int modal = box != NULL || win_device_modal_dialog(process) != NULL;
+            if (!*selected || modal > *selected_modal ||
+                (modal == *selected_modal && process->process_id > (*selected)->process_id)) {
+                *selected = process;
+                *selected_modal = modal;
+            }
+        }
+    }
+    for (size_t i = 0; i < WIN_MAX_CHILDREN; ++i) {
+        xxemul_windows *child = win_object_child_process(&process->children[i]);
+        if (child) win_object_select_display(child, selected, selected_modal);
+    }
+}
+
+static xxemul_windows *win_object_display_process(xxemul_windows *process)
+{
+    xxemul_windows *selected = NULL;
+    int modal = 0;
+    win_object_select_display(process, &selected, &modal);
+    return selected ? selected : process;
+}
+
+static win_object_origin win_object_process_origin(xxemul_windows *process)
+{
+    const win_message_box *box = win_message_box_current(process);
+    return win_object_raster_origin(process, box, win_object_display_root(process, box));
+}
+
+static void win_object_snapshot_local(xxemul_windows *process, xxemul_windows *display,
+                                      win_object_origin origin, xxemul_windows_gui_object *out, size_t *index)
+{
+    const win_message_box *box = out && process == display ? win_message_box_current(process) : NULL;
+    win_gui_object *root = out && process == display ? win_object_display_root(process, box) : NULL;
     uint64_t focus = box && box->focus < box->count ? box->buttons[box->focus] : process->gui_input_focus;
-    size_t index = 0;
     for (size_t i = 0; i < WIN_GUI_OBJECTS; ++i) {
         win_gui_object *object = &process->gui_objects[i];
         if (!win_object_live(object)) continue;
-        xxemul_windows_gui_object *entry = &out[index++];
+        size_t slot = (*index)++;
+        if (!out) continue;
+        xxemul_windows_gui_object *entry = &out[slot];
         memset(entry, 0, sizeof(*entry));
         win_object_uuid(process, object, entry->uuid);
         win_gui_object *parent = win_hwnd_at(process, object->parent);
@@ -154,7 +189,7 @@ xxemul_status xxemul_windows_object_snapshot(xxemul_windows *process, xxemul_win
         win_object_utf8(entry->class_name, sizeof(entry->class_name), object->class_name);
         entry->role = win_object_role(object, entry->class_name);
         entry->flags = win_object_flags(process, object, root);
-        if (focus == win_window_handle(process, object) && (box || process->gui_input_focus_generation == object->generation))
+        if (process == display && focus == win_window_handle(process, object) && (box || process->gui_input_focus_generation == object->generation))
             entry->flags |= XXEMUL_WINDOWS_GUI_FOCUSED;
         entry->control_id = object->id;
         win_object_origin position = win_object_desktop_position(process, object);
@@ -163,6 +198,30 @@ xxemul_status xxemul_windows_object_snapshot(xxemul_windows *process, xxemul_win
         entry->width = object->width;
         entry->height = object->height;
     }
+}
+
+static void win_object_snapshot_tree(xxemul_windows *process, xxemul_windows *display, win_object_origin origin,
+                                     xxemul_windows_gui_object *out, size_t *index, int include_process)
+{
+    if (include_process) win_object_snapshot_local(process, display, origin, out, index);
+    for (size_t i = 0; i < WIN_MAX_CHILDREN; ++i) {
+        win_child_process *slot = &process->children[i];
+        xxemul_windows *child = win_object_child_process(slot);
+        if (child) win_object_snapshot_tree(child, display, origin, out, index, !slot->finished);
+    }
+}
+
+xxemul_status xxemul_windows_object_snapshot(xxemul_windows *process, xxemul_windows_gui_object *out, size_t capacity, size_t *count)
+{
+    size_t index = 0;
+    win_object_snapshot_tree(process, NULL, (win_object_origin){0}, NULL, &index, 1);
+    *count = index;
+    if (!out) return XXEMUL_STATUS_OK;
+    if (capacity < *count) return XXEMUL_STATUS_LIMIT_REACHED;
+
+    xxemul_windows *display = win_object_display_process(process);
+    index = 0;
+    win_object_snapshot_tree(process, display, win_object_process_origin(display), out, &index, 1);
     return XXEMUL_STATUS_OK;
 }
 
@@ -176,6 +235,18 @@ static win_gui_object *win_object_from_uuid(xxemul_windows *process, const char 
             win_object_uuid(process, object, identifier);
             if (win_equal(identifier, uuid)) return object;
         }
+    }
+    return NULL;
+}
+
+static xxemul_windows *win_object_process_from_uuid(xxemul_windows *process, const char *uuid, win_gui_object **object)
+{
+    if (!process->process_terminated && (*object = win_object_from_uuid(process, uuid))) return process;
+    for (size_t i = 0; i < WIN_MAX_CHILDREN; ++i) {
+        xxemul_windows *child = win_object_child_process(&process->children[i]);
+        if (!child) continue;
+        xxemul_windows *owner = win_object_process_from_uuid(child, uuid, object);
+        if (owner) return owner;
     }
     return NULL;
 }
@@ -298,16 +369,15 @@ static int win_object_can_input(xxemul_windows *process, win_gui_object *object)
     return object && (win_object_flags(process, object, NULL) & needed) == needed;
 }
 
-xxemul_status xxemul_windows_object_event(xxemul_windows *process, const char *uuid, const xxemul_input_event *event)
+static xxemul_status win_object_event_local(xxemul_windows *process, win_gui_object *object, const xxemul_input_event *event)
 {
     if (process->native_call_active || (unsigned)event->type > XXEMUL_INPUT_RESET) return XXEMUL_STATUS_INVALID_ARGUMENT;
     if (event->type == XXEMUL_INPUT_TEXT && (event->codepoint > 0x10ffffu || (event->codepoint >= 0xd800u && event->codepoint <= 0xdfffu)))
         return XXEMUL_STATUS_INVALID_ARGUMENT;
-    if (!uuid) {
+    if (!object) {
         if (event->type == XXEMUL_INPUT_RESET) process->gui_pressed_control = 0;
-        return xxemul_windows_device_event(process, event);
+        return win_device_event_local(process, event);
     }
-    win_gui_object *object = win_object_from_uuid(process, uuid);
     if (!win_object_can_input(process, object)) return XXEMUL_STATUS_INVALID_ARGUMENT;
     win_message_box *box = win_message_box_current(process);
     win_gui_object *root = win_object_display_root(process, box);
@@ -346,10 +416,9 @@ xxemul_status xxemul_windows_object_event(xxemul_windows *process, const char *u
     return status;
 }
 
-xxemul_status xxemul_windows_object_activate(xxemul_windows *process, const char *uuid)
+static xxemul_status win_object_activate_local(xxemul_windows *process, win_gui_object *object)
 {
     if (process->native_call_active) return XXEMUL_STATUS_INVALID_ARGUMENT;
-    win_gui_object *object = win_object_from_uuid(process, uuid);
     if (!win_object_can_input(process, object)) return XXEMUL_STATUS_INVALID_ARGUMENT;
     win_message_box *box = win_message_box_current(process);
     if (box) {
@@ -388,6 +457,35 @@ xxemul_status xxemul_windows_object_activate(xxemul_windows *process, const char
     (void)win_device_event_for(process, object, &event, position.x - origin.x, position.y - origin.y, origin.x, origin.y);
     win_object_set_focus(process, object);
     return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_windows_object_event(xxemul_windows *session, const char *uuid, const xxemul_input_event *event)
+{
+    win_gui_object *object = NULL;
+    xxemul_windows *display = win_object_display_process(session);
+    xxemul_windows *process = uuid ? win_object_process_from_uuid(session, uuid, &object) : display;
+    if (!process) return XXEMUL_STATUS_INVALID_ARGUMENT;
+
+    xxemul_input_event local = *event;
+    if (process != display && event->type == XXEMUL_INPUT_POINTER_ABSOLUTE) {
+        win_object_origin source = win_object_process_origin(display);
+        win_object_origin target = win_object_process_origin(process);
+        local.x = win_object_coordinate((int64_t)local.x + source.x - target.x);
+        local.y = win_object_coordinate((int64_t)local.y + source.y - target.y);
+    }
+    xxemul_status status = win_object_event_local(process, object, &local);
+    if (status == XXEMUL_STATUS_OK) (void)win_child_resume_input(session, process);
+    return status;
+}
+
+xxemul_status xxemul_windows_object_activate(xxemul_windows *session, const char *uuid)
+{
+    win_gui_object *object = NULL;
+    xxemul_windows *process = win_object_process_from_uuid(session, uuid, &object);
+    if (!process) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    xxemul_status status = win_object_activate_local(process, object);
+    if (status == XXEMUL_STATUS_OK) (void)win_child_resume_input(session, process);
+    return status;
 }
 
 typedef struct win_create_class {
