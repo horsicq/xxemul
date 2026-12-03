@@ -9,9 +9,11 @@
 #include <stdint.h>
 
 /* Call after creating a DOS image and before stepping it. argv excludes argv[0].
- * The DOS drive is rooted at workdir; the executable must also be staged there.
+ * C: is rooted at workdir, or at the program's directory if workdir is empty.
  * A failed start preserves the current session. Destroying the emulator stops it. */
 xxemul_status xxemul_dos_files_start(xxemul *emulator, const char *workdir, const char *program_path, size_t argc, const char *const *argv);
+xxemul_status xxemul_dos_files_mount(xxemul *emulator, char drive, const char *host_directory);
+uint16_t xxemul_dos_files_truename(xxemul *emulator, const char *guest, char *result, size_t capacity, size_t *result_size);
 xxemul_status xxemul_dos_set_guest_environment(xxemul *emulator, const char *name, const char *value);
 void xxemul_dos_files_stop(xxemul *emulator);
 /* Initialize the two unopened PSP FCBs from offsets into its command tail. */
@@ -34,13 +36,14 @@ int xxemul_dos_files_list_of_lists(xxemul *emulator, uint16_t *segment, uint16_t
 uint16_t xxemul_dos_files_allocation_strategy(xxemul *emulator);
 int xxemul_dos_files_set_allocation_strategy(xxemul *emulator, uint16_t strategy);
 
-/* Returns 4 KiB cluster counts for the current workdir-backed C: drive. */
-int xxemul_dos_files_drive_space(xxemul *emulator, uint16_t *available, uint16_t *total);
+/* Returns 4 KiB cluster counts. DOS drive numbers are one-based; 0 is default. */
+int xxemul_dos_files_drive_space(xxemul *emulator, uint8_t drive, uint16_t *available, uint16_t *total);
 
 /* Same-emulator real-mode EXEC/termination. A successful transfer is consumed
  * by the x86 instruction step, so debugger hooks observe every child step. */
 xxemul_status xxemul_dos_files_exec(xxemul *emulator);
 int xxemul_dos_files_return_to_parent(xxemul *emulator, uint8_t code, xxemul_status *status);
+int xxemul_dos_files_return_resident(xxemul *emulator, uint8_t code, uint16_t paragraphs, xxemul_status *status);
 uint16_t xxemul_dos_files_child_status(xxemul *emulator);
 uint16_t xxemul_dos_files_mcb_head(const xxemul *emulator);
 int xxemul_dos_files_child_active(xxemul *emulator);

@@ -1103,14 +1103,15 @@ int xxemul_dpmi_try_transition(xxemul *emulator, xxemul_step_info *info, xxemul_
 
 static xxemul_status dpmi_simulate_interrupt(xxemul *emulator)
 {
-    uint16_t vector = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX];
+    /* BL selects the interrupt. WDOSX sets a reserved flag in BH. */
+    uint8_t vector = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RBX];
     uint8_t *frame;
     xxemul_x86_state saved;
     xxemul_status status;
 
     frame = dpmi_descriptor_buffer(emulator, 1, 0x32u);
     if (!frame) return XXEMUL_STATUS_ADDRESS_FAULT;
-    if (vector > 0xffu || (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX] > 128u) {
+    if ((uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX] > 128u) {
         xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 0x8021u);
         emulator->x86.flags |= DPMI_CF;
         return XXEMUL_STATUS_OK;
@@ -1118,7 +1119,7 @@ static xxemul_status dpmi_simulate_interrupt(xxemul *emulator)
     {
         uint16_t ip = dpmi_u16(emulator->region_data + vector * 4u), cs = dpmi_u16(emulator->region_data + vector * 4u + 2u);
         if ((uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX] || !((vector == 0x21u && cs == 0xf000u && ip == 0x100u) || (vector == 0x10u && cs == 0xf000u && ip == 0x110u)))
-            return dpmi_begin_real_interrupt(emulator, (uint8_t)vector, frame, DPMI_TRANSITION_SIMULATE);
+            return dpmi_begin_real_interrupt(emulator, vector, frame, DPMI_TRANSITION_SIMULATE);
     }
     saved = emulator->x86;
     emulator->x86.gpr[XXEMUL_X86_RDI] = dpmi_u32(frame);

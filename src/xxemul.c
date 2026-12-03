@@ -462,7 +462,9 @@ xxemul_status xxemul_start_process(xxemul *emulator, xxemul_image_format format,
 {
     xxemul_status status = XXEMUL_STATUS_INVALID_ARGUMENT;
 
-    if (emulator == NULL || program_path == NULL || working_directory == NULL || argc < 0 || (argc > 0 && argv == NULL) || emulator->windows != NULL ||
+    if (emulator == NULL || program_path == NULL ||
+        (working_directory == NULL && format != XXEMUL_IMAGE_COM && format != XXEMUL_IMAGE_MZ) ||
+        argc < 0 || (argc > 0 && argv == NULL) || emulator->windows != NULL ||
         emulator->linux_process != NULL || emulator->amigaos != NULL) {
         return status;
     }
@@ -504,6 +506,13 @@ xxemul_status xxemul_start_process(xxemul *emulator, xxemul_image_format format,
         return xxemul_dos_files_start(emulator, working_directory, program_path, (size_t)argc - (argc > 0 ? 1u : 0u), argc > 0 ? argv + 1 : NULL);
     }
     return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+}
+
+xxemul_status xxemul_dos_mount_drive(xxemul *emulator, char drive, const char *host_directory)
+{
+    if (!emulator || !host_directory || !*host_directory || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!XXEMUL_ENABLE_MSDOS || !emulator->dos_mode) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    return xxemul_dos_files_mount(emulator, drive, host_directory);
 }
 
 xxemul_status xxemul_set_guest_environment(xxemul *emulator, const char *name, const char *value)

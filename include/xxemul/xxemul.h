@@ -281,6 +281,13 @@ XXEMUL_API xxemul *xxemul_create_dos_file(xxemul_dos_format format, const char *
  * it does not run dyld, arbitrary host libraries, or host subprocesses. */
 XXEMUL_API xxemul_status xxemul_start_process(xxemul *emulator, xxemul_image_format format, const char *program_path, const char *working_directory, int argc,
                                               const char *const *argv);
+
+/* Expose an existing trusted host directory as a writable DOS drive D through
+ * Z. Call after starting the DOS process, between guest instructions. Drive
+ * letters are case-insensitive, and an existing mapping cannot be replaced.
+ * DOS C: uses the explicit working directory or the program's directory when
+ * working_directory is NULL or empty. Mappings last for the DOS session. */
+XXEMUL_API xxemul_status xxemul_dos_mount_drive(xxemul *emulator, char drive, const char *host_directory);
 /** Set one explicit guest variable after process start. The name must be
  * nonempty and contain no '='; an empty value is allowed. Does not read the
  * host environment. Supported for Windows and the initial DOS process. */

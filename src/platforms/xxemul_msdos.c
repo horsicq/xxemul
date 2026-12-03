@@ -436,74 +436,14 @@ static xxemul_status xxemul_dos_read_key(xxemul *emulator, int echo)
     return XXEMUL_STATUS_OK;
 }
 
-static int xxemul_dos_path_separator(uint8_t character)
-{
-    return character == '/' || character == '\\';
-}
-
-static uint16_t xxemul_dos_canonicalize_path(const uint8_t source[128], uint8_t result[128], size_t *result_size)
-{
-    size_t cursor = 0u;
-    size_t used = 3u;
-
-    if (source[0] == 0u) return 2u;
-    if (xxemul_dos_path_separator(source[0]) && xxemul_dos_path_separator(source[1])) return 3u;
-    if (source[1] == ':') {
-        uint8_t drive = source[0];
-
-        if (drive >= 'a' && drive <= 'z') drive -= 'a' - 'A';
-        if (drive != 'C') return 3u;
-        cursor = 2u;
-        if (source[cursor] == 0u) return 2u;
-    }
-    result[0] = 'C';
-    result[1] = ':';
-    result[2] = '\\';
-    while (source[cursor] != 0u) {
-        size_t begin;
-        size_t length;
-        size_t index;
-
-        while (xxemul_dos_path_separator(source[cursor])) ++cursor;
-        if (source[cursor] == 0u) break;
-        begin = cursor;
-        while (source[cursor] != 0u && !xxemul_dos_path_separator(source[cursor])) ++cursor;
-        length = cursor - begin;
-        if (length == 1u && source[begin] == '.') continue;
-        if (length == 2u && source[begin] == '.' && source[begin + 1u] == '.') {
-            if (used == 3u) return 3u;
-            while (used > 3u && result[used - 1u] != '\\') --used;
-            if (used > 3u) --used;
-            continue;
-        }
-        if (used > 3u) {
-            if (used + 1u >= XXEMUL_DOS_TRUENAME_SIZE) return 3u;
-            result[used++] = '\\';
-        }
-        if (length >= XXEMUL_DOS_TRUENAME_SIZE - used) return 3u;
-        for (index = 0u; index < length; ++index) {
-            uint8_t character = source[begin + index];
-
-            if (character < 32u || character == 127u || character == ':' || character == '*' || character == '?' || character == '"' || character == '<' ||
-                character == '>' || character == '|')
-                return 3u;
-            if (character >= 'a' && character <= 'z') character -= 'a' - 'A';
-            result[used++] = character;
-        }
-    }
-    result[used] = 0u;
-    *result_size = used + 1u;
-    return 0u;
-}
-
 static xxemul_status xxemul_dos_truename(xxemul *emulator)
 {
     uint16_t input_segment = emulator->x86.segment[XXEMUL_X86_DS];
     uint16_t input_offset = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RSI];
     uint16_t output_segment = emulator->x86.segment[XXEMUL_X86_ES];
     uint16_t output_offset = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDI];
-    uint8_t source[128];
-    uint8_t result[128];
+    uint8_t source[XXEMUL_DOS_TRUENAME_SIZE];
+    uint8_t result[XXEMUL_DOS_TRUENAME_SIZE];
     uint8_t probe;
     size_t source_size;
     size_t result_size;
@@ -523,7 +463,7 @@ static xxemul_status xxemul_dos_truename(xxemul *emulator)
         xxemul_dos_result(emulator, 3u, 1);
         return XXEMUL_STATUS_OK;
     }
-    error = xxemul_dos_canonicalize_path(source, result, &result_size);
+    error = xxemul_dos_files_truename(emulator, (const char *)source, (char *)result, sizeof(result), &result_size);
     if (error != 0u) {
         xxemul_dos_result(emulator, error, 1);
         return XXEMUL_STATUS_OK;
@@ -558,6 +498,13 @@ xxemul_status xxemul_msdos_interrupt(xxemul *emulator, uint8_t vector)
         if (xxemul_dos_files_return_to_parent(emulator, 0u, &status)) return status;
         emulator->exit_code = 0u;
         emulator->halted = 1;
+        return XXEMUL_STATUS_HALTED;
+    }
+    if (vector == 0x27u) {
+        uint16_t paragraphs = (uint16_t)(((uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX] + 15u) / 16u);
+        if (xxemul_dos_files_return_resident(emulator, 0u, paragraphs, &status)) return status;
+        emulator->exit_code = 0u;
+        emulator->halted = 1u;
         return XXEMUL_STATUS_HALTED;
     }
     if (vector == 0x29u) {
@@ -653,12 +600,10 @@ xxemul_status xxemul_msdos_interrupt(xxemul *emulator, uint8_t vector)
             xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, ((seconds % 60u) << 8u) | (hundredths % 100u));
             break;
         }
-        case 0x19u: emulator->x86.gpr[XXEMUL_X86_RAX] = (emulator->x86.gpr[XXEMUL_X86_RAX] & ~UINT64_C(0xff)) | 2u; break;
         case 0x1au:
             emulator->dos_dta_segment = emulator->x86.segment[XXEMUL_X86_DS];
             emulator->dos_dta_offset = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
             break;
-        case 0x0eu: emulator->x86.gpr[XXEMUL_X86_RAX] = (emulator->x86.gpr[XXEMUL_X86_RAX] & ~UINT64_C(0xff)) | 26u; break;
         case 0x25u: {
             uint8_t interrupt = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
             uint8_t *entry = emulator->region_data + (size_t)interrupt * 4u;
@@ -666,6 +611,10 @@ xxemul_status xxemul_msdos_interrupt(xxemul *emulator, uint8_t vector)
             xxemul_dos_write_word(entry + 2u, emulator->x86.segment[XXEMUL_X86_DS]);
             break;
         }
+        case 0x0eu:
+        case 0x19u:
+        case 0x3bu:
+        case 0x47u:
         case 0x0fu:
         case 0x10u:
         case 0x13u:
@@ -699,7 +648,7 @@ xxemul_status xxemul_msdos_interrupt(xxemul *emulator, uint8_t vector)
             uint16_t available;
             uint16_t total;
 
-            if ((drive != 0u && drive != 3u) || !xxemul_dos_files_drive_space(emulator, &available, &total)) {
+            if (!xxemul_dos_files_drive_space(emulator, drive, &available, &total)) {
                 xxemul_dos_result(emulator, UINT16_MAX, 0);
                 return XXEMUL_STATUS_OK;
             }
@@ -711,17 +660,6 @@ xxemul_status xxemul_msdos_interrupt(xxemul *emulator, uint8_t vector)
         }
         case 0x44u:
         case 0x45u: return xxemul_dos_files_interrupt(emulator, function);
-        case 0x47u: {
-            uint8_t drive = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RDX];
-            uint32_t buffer = xxemul_dos_linear(emulator->x86.segment[XXEMUL_X86_DS], (uint16_t)emulator->x86.gpr[XXEMUL_X86_RSI]);
-            uint8_t empty = 0u;
-            if (drive != 0u && drive != 3u) {
-                xxemul_dos_result(emulator, 15u, 1);
-                return XXEMUL_STATUS_OK;
-            }
-            if (xxemul_write_memory(emulator, buffer, &empty, 1u) != XXEMUL_STATUS_OK) return XXEMUL_STATUS_ADDRESS_FAULT;
-            break;
-        }
         case 0x48u: return xxemul_dos_memory_allocate(emulator);
         case 0x58u:
             if ((uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX] == 0u) {
@@ -773,15 +711,11 @@ xxemul_status xxemul_msdos_interrupt(xxemul *emulator, uint8_t vector)
             break;
         }
         case 0x31u:
-            /* Terminate and stay resident */
-            if (xxemul_dos_files_child_active(emulator)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (xxemul_dos_files_return_resident(emulator, (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX],
+                                                (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX], &status)) return status;
             emulator->exit_code = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
             emulator->halted = 1;
             return XXEMUL_STATUS_HALTED;
-        case 0x3bu:
-            /* Change directory: succeed silently */
-            emulator->x86.flags &= ~XXEMUL_DOS_CF;
-            return XXEMUL_STATUS_OK;
         case 0x4du:
             /* Get return code of subprogram */
             xxemul_dos_set_ax(emulator, xxemul_dos_files_child_status(emulator));

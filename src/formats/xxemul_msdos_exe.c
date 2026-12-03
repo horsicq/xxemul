@@ -57,6 +57,7 @@ int xxemul_load_msdos_exe(xxemul *emulator, const uint8_t *image, size_t image_s
     size_t index;
     size_t file_declared_size;
     size_t final_page_start;
+    size_t resident_end;
     size_t body_paragraphs;
     uint32_t block_end;
     uint32_t available_extra;
@@ -87,8 +88,7 @@ int xxemul_load_msdos_exe(xxemul *emulator, const uint8_t *image, size_t image_s
     }
     final_page_start = ((size_t)xx_msdos_get_pages_in_file(&msdos) - 1u) * 512u;
     file_declared_size = final_page_start + (xx_msdos_get_bytes_on_last_page(&msdos) == 0u ? 512u : xx_msdos_get_bytes_on_last_page(&msdos));
-    /* Some DOS producers spell a complete final page as 512 instead of 0.
-     * Honor that measured DOS extent rather than mapping an overlay as code. */
+    /* Some DOS producers spell a complete final page as 512 instead of 0. */
     if (xx_msdos_get_bytes_on_last_page(&msdos) == 512u) declared_size = file_declared_size;
     if (file_declared_size > image_size) {
         /* Certain DOS linkers omit trailing zero padding from a partial final
@@ -104,8 +104,13 @@ int xxemul_load_msdos_exe(xxemul *emulator, const uint8_t *image, size_t image_s
         (relocation_count && (relocation_offset > header_size || relocation_count > (header_size - relocation_offset) / 4u))) {
         goto done;
     }
+    /* DOS reads the bytes present in the last resident page. Some compilers
+     * underestimate the final byte count even when that page holds code. */
+    resident_end = final_page_start + 512u;
+    if (resident_end > image_size) resident_end = image_size;
+    if (resident_end > declared_size) declared_size = resident_end;
     body_size = declared_size - header_size;
-    present_body_size = (declared_size < image_size ? declared_size : image_size) - header_size;
+    present_body_size = resident_end - header_size;
     if (present_body_size < body_size && (size_t)xx_msdos_get_cs(&msdos) * 16u + xx_msdos_get_ip(&msdos) >= present_body_size) goto done;
     if (body_size == 0u || load_address + body_size > XXEMUL_DOS_CONVENTIONAL_END ||
         ((uint32_t)xx_msdos_get_minalloc(&msdos) << 4) > XXEMUL_DOS_CONVENTIONAL_END - load_address - body_size) {

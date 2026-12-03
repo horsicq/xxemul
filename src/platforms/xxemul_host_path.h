@@ -5,11 +5,20 @@
 #include <stddef.h>
 #include <stdint.h>
 
+struct xx_io_device;
+
 /* Shared host path confinement: canonical root; reject symlinks/reparse points
  * and parent traversal, resolve existing components case-insensitively. */
 int xxemul_host_root_path(char *root, size_t capacity, const char *workdir);
+/* Windows DOS front ends also accept UTF-8 host paths. Return native bytes. */
+int xxemul_host_dos_root_path(char *root, size_t capacity, const char *workdir);
 uint16_t xxemul_host_resolve(const char *root, const char *guest, char *host, size_t capacity, int creating);
 
 int xxemul_host_path_kind(const char *path);
+
+/* Use the resolver's native filename encoding for operations on resolved paths. */
+struct xx_io_device *xxemul_host_file_open(const char *path, const char *mode);
+int xxemul_host_file_remove(const char *path);
+int xxemul_host_file_rename(const char *source, const char *destination);
 
 #endif

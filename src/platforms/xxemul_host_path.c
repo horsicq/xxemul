@@ -4,10 +4,15 @@
 #endif
 #include "xxemul_host_path.h"
 
+#include <xxfclib/io/xx_io.h>
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #if defined(_WIN32)
+#include <wchar.h>
 #include <windows.h>
 #else
 #include <dirent.h>
@@ -16,7 +21,48 @@
 
 #define XXEMUL_HOST_COMPONENT_SIZE 260u
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+static wchar_t *native_path_with_codepage(const char *path, wchar_t *buffer, size_t capacity, UINT codepage)
+{
+    DWORD flags = codepage == CP_UTF8 || (codepage == CP_ACP && GetACP() == CP_UTF8) ? MB_ERR_INVALID_CHARS : 0u;
+    int count = MultiByteToWideChar(codepage, flags, path, -1, NULL, 0);
+    if (count <= 0) {
+        errno = EINVAL;
+        return NULL;
+    }
+    wchar_t *wide = (size_t)count <= capacity ? buffer : malloc((size_t)count * sizeof(*wide));
+    if (!wide) return NULL;
+    if (MultiByteToWideChar(codepage, flags, path, -1, wide, count) == count) return wide;
+    if (wide != buffer) free(wide);
+    errno = EINVAL;
+    return NULL;
+}
+
+static wchar_t *native_path(const char *path, wchar_t *buffer, size_t capacity)
+{
+    return native_path_with_codepage(path, buffer, capacity, CP_ACP);
+}
+
+static int host_special_name(const char *component, size_t length)
+{
+    static const wchar_t *const devices[] = {L"CON", L"PRN", L"AUX", L"NUL", L"CONIN$", L"CONOUT$"};
+    wchar_t name[XXEMUL_HOST_COMPONENT_SIZE];
+    wchar_t digit;
+    size_t stem;
+
+    /* Win32 may trim or reinterpret these names before opening them. */
+    if (component[length - 1u] == '.' || component[length - 1u] == ' ') return 1;
+    if (!MultiByteToWideChar(CP_ACP, 0, component, -1, name, XXEMUL_HOST_COMPONENT_SIZE)) return 1;
+    stem = wcscspn(name, L".");
+    while (stem && name[stem - 1u] == L' ') --stem;
+    for (size_t i = 0u; i < sizeof(devices) / sizeof(devices[0]); ++i)
+        if (CompareStringOrdinal(name, (int)stem, devices[i], -1, TRUE) == CSTR_EQUAL) return 1;
+    if (stem != 4u) return 0;
+    digit = name[3];
+    return ((digit >= L'1' && digit <= L'9') || digit == 0x00b9u || digit == 0x00b2u || digit == 0x00b3u) &&
+           (CompareStringOrdinal(name, 3, L"COM", 3, TRUE) == CSTR_EQUAL || CompareStringOrdinal(name, 3, L"LPT", 3, TRUE) == CSTR_EQUAL);
+}
+#else
 static int case_equal(const char *left, const char *right)
 {
     while (*left != '\0' && *right != '\0') {
@@ -56,11 +102,16 @@ static int find_case_name(const char *directory, const char *requested, char *ac
 int xxemul_host_path_kind(const char *path)
 {
 #if defined(_WIN32)
-    DWORD attributes = GetFileAttributesA(path);
+    wchar_t buffer[MAX_PATH];
+    wchar_t *wide = native_path(path, buffer, MAX_PATH);
+    if (!wide) return -1;
+    DWORD attributes = GetFileAttributesW(wide);
+    DWORD error = attributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
+    if (wide != buffer) free(wide);
     if (attributes == INVALID_FILE_ATTRIBUTES) {
-        return 0;
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? 0 : -1;
     }
-    if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+    if ((attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)) != 0u) {
         return -1;
     }
     return (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0u ? 2 : 1;
@@ -92,6 +143,7 @@ uint16_t xxemul_host_resolve(const char *root, const char *guest, char *host, si
     if (used == 0u || used + 1u >= capacity) {
         return 3u;
     }
+    if (xxemul_host_path_kind(root) != 2) return 3u;
     memcpy(host, root, used + 1u);
     if (isalpha((unsigned char)cursor[0]) && cursor[1] == ':') {
         cursor += 2;
@@ -123,6 +175,9 @@ uint16_t xxemul_host_resolve(const char *root, const char *guest, char *host, si
         if (strcmp(component, "..") == 0) {
             return 3u;
         }
+#if defined(_WIN32)
+        if (host_special_name(component, length)) return 5u;
+#endif
         last = *cursor == '\0';
         parent_length = used;
 #if !defined(_WIN32)
@@ -162,15 +217,34 @@ uint16_t xxemul_host_resolve(const char *root, const char *guest, char *host, si
     return components != 0 || directory ? 0u : 3u;
 }
 
+#if defined(_WIN32)
+static int host_root_path_windows(char *root, size_t capacity, const char *workdir, UINT codepage)
+{
+    wchar_t buffer[MAX_PATH];
+    wchar_t *wide = native_path_with_codepage(workdir, buffer, MAX_PATH, codepage);
+    if (!wide) return 0;
+    wchar_t *absolute = _wfullpath(NULL, wide, 0u);
+    if (wide != buffer) free(wide);
+    if (!absolute) return 0;
+    size_t length = wcslen(absolute);
+    while (length > 3u && (absolute[length - 1u] == L'\\' || absolute[length - 1u] == L'/')) absolute[--length] = L'\0';
+
+    int capacity_bytes = capacity > INT_MAX ? INT_MAX : (int)capacity;
+    int matches = 0;
+    if (capacity_bytes && WideCharToMultiByte(CP_ACP, 0, absolute, -1, root, capacity_bytes, NULL, NULL)) {
+        wide = native_path(root, buffer, MAX_PATH);
+        matches = wide && wcscmp(absolute, wide) == 0;
+        if (wide != buffer) free(wide);
+    }
+    free(absolute);
+    return matches && xxemul_host_path_kind(root) == 2;
+}
+#endif
+
 int xxemul_host_root_path(char *root, size_t capacity, const char *workdir)
 {
 #if defined(_WIN32)
-    DWORD attributes;
-    if (_fullpath(root, workdir, capacity) == NULL) {
-        return 0;
-    }
-    attributes = GetFileAttributesA(root);
-    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0u && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0u;
+    return host_root_path_windows(root, capacity, workdir, CP_ACP);
 #else
     struct stat info;
     char *resolved = realpath(workdir, NULL);
@@ -187,5 +261,61 @@ int xxemul_host_root_path(char *root, size_t capacity, const char *workdir)
     memcpy(root, resolved, length + 1u);
     free(resolved);
     return stat(root, &info) == 0 && S_ISDIR(info.st_mode);
+#endif
+}
+
+int xxemul_host_dos_root_path(char *root, size_t capacity, const char *workdir)
+{
+#if defined(_WIN32)
+    /* A valid UTF-8 spelling identifies one directory, even if it is missing
+     * or cannot be represented in the native code page used by DOS services. */
+    UINT codepage = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, workdir, -1, NULL, 0) ? CP_UTF8 : CP_ACP;
+    return host_root_path_windows(root, capacity, workdir, codepage);
+#else
+    return xxemul_host_root_path(root, capacity, workdir);
+#endif
+}
+
+int xxemul_host_file_remove(const char *path)
+{
+#if defined(_WIN32)
+    wchar_t buffer[MAX_PATH];
+    wchar_t *wide = native_path(path, buffer, MAX_PATH);
+    if (!wide) return -1;
+    int result = _wremove(wide);
+    if (wide != buffer) free(wide);
+    return result;
+#else
+    return remove(path);
+#endif
+}
+
+int xxemul_host_file_rename(const char *source, const char *destination)
+{
+#if defined(_WIN32)
+    wchar_t old_buffer[MAX_PATH], new_buffer[MAX_PATH];
+    wchar_t *old_path = native_path(source, old_buffer, MAX_PATH);
+    if (!old_path) return -1;
+    wchar_t *new_path = native_path(destination, new_buffer, MAX_PATH);
+    int result = new_path ? _wrename(old_path, new_path) : -1;
+    if (new_path != new_buffer) free(new_path);
+    if (old_path != old_buffer) free(old_path);
+    return result;
+#else
+    return rename(source, destination);
+#endif
+}
+
+struct xx_io_device *xxemul_host_file_open(const char *path, const char *mode)
+{
+#if defined(_WIN32)
+    wchar_t buffer[MAX_PATH];
+    wchar_t *wide = native_path(path, buffer, MAX_PATH);
+    if (!wide) return NULL;
+    xx_io_device *device = xx_io_file_open_w(wide, mode);
+    if (wide != buffer) free(wide);
+    return device;
+#else
+    return xx_io_file_open(path, mode);
 #endif
 }
