@@ -131,7 +131,11 @@ static win_dialog_plan *win_dialog_parse(xxemul_windows *p,uint64_t address,uint
             o->class_name[j]=0;
         }else{
             char name[256];for(j=0;j<255&&o->class_name[j];j++){if(o->class_name[j]>127)goto bad;name[j]=(char)o->class_name[j];}name[j]=0;
-            if(!win_equal(name,"msctls_progress32")&&!win_equal(name,"static")&&!win_equal(name,"button")&&!win_equal(name,"edit")&&!win_equal(name,"listbox")&&!win_equal(name,"scrollbar")&&!win_equal(name,"combobox"))goto bad;
+            if (!win_equal(name, "msctls_progress32") && !win_equal(name, "SysListView32") &&
+                !win_equal(name, "SysTreeView32") && !win_equal(name, "RichEdit20A") &&
+                !win_equal(name, "RichEdit20W") && !win_equal(name, "static") &&
+                !win_equal(name, "button") && !win_equal(name, "edit") && !win_equal(name, "listbox") &&
+                !win_equal(name, "scrollbar") && !win_equal(name, "combobox")) goto bad;
         }
     }
     return plan;

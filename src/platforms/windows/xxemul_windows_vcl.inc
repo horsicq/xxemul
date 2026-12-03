@@ -1,3 +1,5 @@
+static win_object_origin win_object_desktop_position(xxemul_windows *process, win_gui_object *object);
+
 /* Window state/subclassing profile. Stored values are guest pointers; callback
  * execution uses the same asynchronous guest engine as creation/destruction. */
 static int win_vcl_call(xxemul_windows *p,const char *name,const uint64_t *arg,uint64_t *result,xxemul_status *status)
@@ -10,6 +12,102 @@ static int win_vcl_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
     *status=XXEMUL_STATUS_OK;
     if(win_equal(name,"IsWindow")){
         *result=win_hwnd_at(p,arg[0])!=NULL;
+        return 1;
+    }
+    if (win_equal(name, "CheckRadioButton")) {
+        o = win_hwnd_at(p, arg[0]);
+        if (!o || o->destroying) {
+            p->last_error = 1400u;
+            return 1;
+        }
+        int32_t first = (int32_t)arg[1], last = (int32_t)arg[2], selected = (int32_t)arg[3];
+        /* Stock controls accept BM_SETCHECK directly. Validate the complete
+         * range first, so an unsupported subclass leaves the group intact. */
+        for (size_t j = 0u; j < WIN_GUI_OBJECTS; ++j) {
+            win_gui_object *child = &p->gui_objects[j];
+            int32_t id = (int32_t)child->id;
+            if (!child->active || child->destroying || child->parent != arg[0] ||
+                !(child->style & 0x40000000u) || id < first || id > last) continue;
+            if (child->dialog_proc || (child->procedure && child->procedure != child->stock_procedure)) {
+                *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                return 1;
+            }
+        }
+        for (size_t j = 0u; j < WIN_GUI_OBJECTS; ++j) {
+            win_gui_object *child = &p->gui_objects[j];
+            int32_t id = (int32_t)child->id;
+            if (child->active && child->parent == arg[0] && (child->style & 0x40000000u) && id >= first && id <= last)
+                win_window_button_set_check(child, id == selected);
+        }
+        *result = 1u;
+        return 1;
+    }
+    int set_check = win_equal(name, "CheckDlgButton");
+    int get_check = win_equal(name, "IsDlgButtonChecked");
+    int send_check = (win_equal(name, "SendDlgItemMessageA") || win_equal(name, "SendDlgItemMessageW")) &&
+        ((uint32_t)arg[2] == 0x00f0u || (uint32_t)arg[2] == 0x00f1u || (uint32_t)arg[2] == 0x00f5u);
+    if (set_check || get_check || send_check) {
+        uint64_t child = win_gui_child(p, arg[0], (uint32_t)arg[1]);
+        uint32_t message = set_check ? 0x00f1u : get_check ? 0x00f0u : (uint32_t)arg[2];
+        uint64_t check = set_check ? arg[2] : send_check ? arg[3] : 0u;
+        o = win_hwnd_at(p, child);
+        if (!o) {
+            p->last_error = win_hwnd_at(p, arg[0]) ? 1421u : 1400u;
+            return 1;
+        }
+        /* An ordinary stock button stores state directly. Let a subclass
+         * receive its own message, just as it does through SendMessage. */
+        if (o->procedure && (o->procedure != o->stock_procedure || message == 0x00f5u)) {
+            if (p->emulator->arch != XXEMUL_ARCH_X86 || o->owner_id != p->threads[p->thread_current].id) {
+                *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                return 1;
+            }
+            win_window_frame *frame = win_window_request(p, child, 3u);
+            if (frame) {
+                frame->message = message;
+                frame->wparam = check;
+                frame->lparam = send_check ? arg[4] : 0u;
+                frame->fixed_result = frame->result = set_check;
+            }
+        } else {
+            (void)win_window_button_message(o, message, check, result);
+            if (set_check) *result = 1u;
+        }
+        return 1;
+    }
+    if (win_equal(name, "EnableWindow") || win_equal(name, "IsWindowEnabled")) {
+        o = win_hwnd_at(p, arg[0]);
+        if (!o || o->destroying) {
+            p->last_error = 1400u;
+            return 1;
+        }
+        int was_disabled = (o->style & 0x08000000u) != 0u;
+        if (win_equal(name, "IsWindowEnabled")) {
+            *result = !was_disabled;
+            return 1;
+        }
+        int enable = (uint32_t)arg[1] != 0u;
+        *result = was_disabled;
+        if (enable && !was_disabled) return 1;
+
+        if (o->procedure && p->emulator->arch == XXEMUL_ARCH_X86 &&
+            o->owner_id == p->threads[p->thread_current].id) {
+            win_window_frame *frame = win_window_request(p, arg[0], enable ? 3u : WIN_WINDOW_DISABLE_OPERATION);
+            if (!frame) {
+                *result = 0u;
+                return 1;
+            }
+            frame->fixed_result = 1u;
+            frame->result = *result;
+            frame->message = enable ? 0x000au : 0x001fu; /* WM_ENABLE / WM_CANCELMODE */
+            frame->wparam = enable;
+            if (enable) o->style &= ~0x08000000u;
+        } else {
+            if (!enable && o->procedure) (void)win_window_post(p, arg[0], 0x001fu, 0u, 0u);
+            if (enable) o->style &= ~0x08000000u;
+            else win_window_disable_state(p, o);
+            if (o->procedure && enable == was_disabled) (void)win_window_post(p, arg[0], 0x000au, enable, 0u);
+        }
         return 1;
     }
     if(win_equal(name,"VariantClear")){
@@ -61,6 +159,19 @@ static int win_vcl_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
         *result=o->parent;
         return 1;
     }
+    if (win_equal(name, "GetWindowThreadProcessId")) {
+        o = win_hwnd_at(p, arg[0]);
+        if (!o) {
+            p->last_error = 1400u;
+            return 1;
+        }
+        if (arg[1] && !win_store(p, arg[1], 4u, p->process_id)) {
+            *status = XXEMUL_STATUS_ADDRESS_FAULT;
+            return 1;
+        }
+        *result = o->owner_id;
+        return 1;
+    }
     if(win_equal(name,"MulDiv")){
         int64_t a=(int32_t)arg[0],b=(int32_t)arg[1],den=(int32_t)arg[2],product=a*b;
         uint64_t magnitude,divisor,rounded;
@@ -78,6 +189,34 @@ static int win_vcl_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
         else *result=(uint32_t)(negative?-(int64_t)rounded:(int64_t)rounded);
         return 1;
     }
+    if (win_equal(name, "ClientToScreen") || win_equal(name, "ScreenToClient")) {
+        uint8_t point[8];
+        o = win_hwnd_at(p, arg[0]);
+        if (!o) {
+            p->last_error = 1400u;
+            return 1;
+        }
+        if (!win_read(p, arg[1], point, sizeof(point))) {
+            *status = XXEMUL_STATUS_ADDRESS_FAULT;
+            return 1;
+        }
+        win_object_origin position = win_object_desktop_position(p, o);
+        int direction = win_equal(name, "ClientToScreen") ? 1 : -1;
+        int64_t x = (int32_t)win_le32(point) + position.x * direction;
+        int64_t y = (int32_t)win_le32(point + 4u) + position.y * direction;
+        if (x < INT32_MIN || x > INT32_MAX || y < INT32_MIN || y > INT32_MAX) {
+            p->last_error = 87u;
+            return 1;
+        }
+        win_put32(point, (uint32_t)x);
+        win_put32(point + 4u, (uint32_t)y);
+        if (!win_write(p, arg[1], point, sizeof(point))) {
+            *status = XXEMUL_STATUS_ADDRESS_FAULT;
+            return 1;
+        }
+        *result = 1u;
+        return 1;
+    }
     if(win_equal(name,"GetWindowRect")||win_equal(name,"GetClientRect")){
         uint8_t rect[16];
         int64_t x=0,y=0,right,bottom;
@@ -86,19 +225,10 @@ static int win_vcl_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
             p->last_error=1400u;
             return 1;
         }
-        if(win_equal(name,"GetWindowRect")){
-            win_gui_object *parent=o;
-            unsigned depth=0;
-            while(parent){
-                x+=parent->x;
-                y+=parent->y;
-                if(!parent->parent)break;
-                parent=win_hwnd_at(p,parent->parent);
-                if(++depth>WIN_GUI_OBJECTS){
-                    p->last_error=87u;
-                    return 1;
-                }
-            }
+        if (win_equal(name, "GetWindowRect")) {
+            win_object_origin position = win_object_desktop_position(p, o);
+            x = position.x;
+            y = position.y;
         }
         right=x+o->width;
         bottom=y+o->height;
@@ -156,6 +286,23 @@ static int win_vcl_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
             return 1;
         }
         *result=1;
+        return 1;
+    }
+    if (win_equal(name, "MonitorFromRect")) {
+        uint8_t rect[16];
+        uint32_t flags = (uint32_t)arg[1];
+        if (flags > 2u) {
+            p->last_error = 87u;
+            return 1;
+        }
+        if (!win_read(p, arg[0], rect, sizeof(rect))) {
+            *status = XXEMUL_STATUS_ADDRESS_FAULT;
+            return 1;
+        }
+        int32_t left = (int32_t)win_le32(rect), top = (int32_t)win_le32(rect + 4u);
+        int32_t right = (int32_t)win_le32(rect + 8u), bottom = (int32_t)win_le32(rect + 12u);
+        if (flags || (left < right && top < bottom && left < 640 && top < 480 && right > 0 && bottom > 0))
+            *result = UINT64_C(0x40000001);
         return 1;
     }
     if(win_equal(name,"MonitorFromWindow")){
@@ -594,8 +741,11 @@ static int win_vcl_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
         win_window_frame *f;
         o=win_hwnd_at(p,arg[0]);
         if(!o)return 0;
-        if(p->emulator->arch!=XXEMUL_ARCH_X86||o->owner_id!=p->threads[p->thread_current].id){
-            *status=XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        uint32_t sender = p->threads[p->thread_current].id;
+        int cross_thread = o->owner_id != sender;
+        if (p->emulator->arch != XXEMUL_ARCH_X86 ||
+            (cross_thread && (!o->procedure || !win_window_can_receive_send(p, win_window_thread_slot(p, o->owner_id), arg[0])))) {
+            *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             return 1;
         }
         f=win_window_request(p,arg[0],3u);
@@ -603,6 +753,11 @@ static int win_vcl_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
             f->message=(uint32_t)arg[1];
             f->wparam=arg[2];
             f->lparam=arg[3];
+            if (cross_thread) {
+                f->sender_id = sender;
+                f->owner_id = o->owner_id;
+                f->waiting_receiver = 1u;
+            }
         }
         return 1;
     }

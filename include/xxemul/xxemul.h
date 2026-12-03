@@ -106,6 +106,7 @@ typedef uint32_t xxemul_image_format;
 #define XXEMUL_IMAGE_MACHO64 UINT32_C(8)
 #define XXEMUL_IMAGE_AMIGA_HUNK UINT32_C(9)
 #define XXEMUL_IMAGE_OS2_LX UINT32_C(10)
+#define XXEMUL_IMAGE_WINDOWS_NE UINT32_C(11)
 
 enum {
     XXEMUL_X86_ES = 0,
@@ -425,8 +426,13 @@ XXEMUL_API xxemul_status xxemul_set_windows_activation_context(xxemul *emulator,
  * directory and copied. An existing snapshot is loaded. A missing file starts
  * empty and is created on the first persistent registry change. Guest processes
  * in this session share the registry. Only one session may write the same file
- * at a time. Without this option the registry is kept in memory. */
+ * at a time. Pass NULL to share an in-memory registry without opening a file. */
 XXEMUL_API xxemul_status xxemul_windows_set_registry_file(xxemul *emulator, const char *path);
+/** Save the shared Windows session registry as Registry.ini in an existing
+ * guest C: directory. The UTF-8 destination must stay inside the guest working
+ * directory. This also exports an empty registry and preserves an existing
+ * destination, except when it is this session's attached registry file. */
+XXEMUL_API xxemul_status xxemul_windows_export_registry(xxemul *emulator, const char *guest_directory);
 /** Linear address of the next instruction (CS base applied in DOS modes). */
 XXEMUL_API xxemul_status xxemul_get_current_address(const xxemul *emulator, uint64_t *address);
 /** Address of the current stack pointer, without reading guest memory.

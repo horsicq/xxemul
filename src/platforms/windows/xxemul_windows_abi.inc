@@ -10,6 +10,30 @@ static uint8_t win_import_argument_count(const char *name)
         {"SetProcessDEPPolicy", 1u}, /* kernel32.dll */
         {"SetSearchPathMode", 1u}, /* kernel32.dll */
 
+        /* Dynamically resolved during Win32 setup and user interface startup. */
+        {"ChangeWindowMessageFilterEx", 4u}, /* user32.dll */
+        {"CheckDlgButton", 3u}, /* user32.dll */
+        {"CheckRadioButton", 4u}, /* user32.dll */
+        {"IsDlgButtonChecked", 2u}, /* user32.dll */
+        {"ExtractIconA", 3u}, /* shell32.dll */
+        {"ExtractIconW", 3u}, /* shell32.dll */
+        {"GetComputerNameA", 2u}, /* kernel32.dll */
+        {"GetComputerNameW", 2u}, /* kernel32.dll */
+        {"GetSystemWow64DirectoryA", 2u}, /* kernel32.dll */
+        {"GetSystemWow64DirectoryW", 2u}, /* kernel32.dll */
+        {"GetUserNameA", 2u}, /* advapi32.dll */
+        {"GetUserNameW", 2u}, /* advapi32.dll */
+        {"SendNotifyMessageA", 4u}, /* user32.dll */
+        {"SendNotifyMessageW", 4u}, /* user32.dll */
+        {"SHAutoComplete", 2u}, /* shlwapi.dll */
+        {"SHGetFileInfoA", 5u}, /* shell32.dll */
+        {"SHGetFileInfoW", 5u}, /* shell32.dll */
+        {"SHGetKnownFolderPath", 4u}, /* shell32.dll */
+        {"SHPathPrepareForWriteA", 4u}, /* shell32.dll */
+        {"SHPathPrepareForWriteW", 4u}, /* shell32.dll */
+        {"ShutdownBlockReasonCreate", 2u}, /* user32.dll */
+        {"ShutdownBlockReasonDestroy", 1u}, /* user32.dll */
+
         /* Seven additional primary signatures use whitespace before(. */
         {"FlatSB_GetScrollInfo", 3u}, /* comctl32.dll:130 */
         {"FlatSB_GetScrollPos", 2u}, /* comctl32.dll:131 */
@@ -266,6 +290,7 @@ static uint8_t win_import_argument_count(const char *name)
         {"GetWindowLongA", 2u}, /* user32.dll:709 */
         {"GetWindowRect", 2u}, /* user32.dll:719 */
         {"GetWindowTextLengthA", 1u}, /* user32.dll:724 */
+        {"GetWindowTextLengthW", 1u}, /* user32.dll */
         {"GlobalAddAtomA", 1u}, /* kernel32.dll:923 */
         {"GlobalDeleteAtom", 1u}, /* kernel32.dll:927 */
         {"GlobalFlags", 1u}, /* kernel32.dll:931 */
@@ -293,6 +318,7 @@ static uint8_t win_import_argument_count(const char *name)
         {"LoadAcceleratorsA", 2u}, /* user32.dll:815 */
         {"LoadCursorA", 2u}, /* user32.dll:819 */
         {"LoadImageA", 6u}, /* user32.dll:825 */
+        {"LoadImageW", 6u}, /* user32.dll */
         {"LoadMenuA", 2u}, /* user32.dll:831 */
         {"LocalLock", 1u}, /* kernel32.dll:1093 */
         {"LocalUnlock", 1u}, /* kernel32.dll:1097 */
@@ -393,8 +419,11 @@ static uint8_t win_import_argument_count(const char *name)
         {"WritePrinter", 4u}, /* winspool.drv:188 */
         {"WritePrivateProfileStringA", 4u}, /* kernel32.dll:1682 */
         {"lstrcatA", 2u}, /* kernel32.dll:1709 */
+        {"lstrcatW", 2u}, /* kernel32.dll */
         {"lstrcmpA", 2u}, /* kernel32.dll:1712 */
         {"lstrcpyA", 2u}, /* kernel32.dll:1718 */
+        {"wcscmp", 2u}, /* msvcrt.dll */
+        {"_beginthreadex", 6u}, /* msvcrt.dll */
     };
     size_t i;
     for (i = 0u; i < sizeof(imports) / sizeof(imports[0]); ++i)

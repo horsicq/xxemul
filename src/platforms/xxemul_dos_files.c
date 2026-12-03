@@ -25,7 +25,6 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
-#include <sys/statvfs.h>
 #endif
 
 #define DOS_MAX_HANDLES 64u
@@ -38,6 +37,7 @@
 #define DOS_MAX_SEARCH_RESULTS 4096u
 #define DOS_MAX_SEARCHES 16u
 #define DOS_CF UINT64_C(1)
+#define DOS_NULL_DEVICE_INFO 0x80c4u
 #define DOS_SFT_SEGMENT 0x0600u
 #define DOS_SFT_TABLE_PARAGRAPHS 0x0040u
 #define DOS_SFT_ENTRIES_PER_TABLE 16u
@@ -394,16 +394,26 @@ static uint16_t dos_resolve(const dos_session *session, const char *guest, char 
 
 static void dos_sft_update(xxemul *emulator, const dos_session *session, uint16_t handle);
 
+static int dos_is_null_device(const char *relative)
+{
+    const char *separator = strrchr(relative, '\\');
+    const char *name = separator ? separator + 1u : relative;
+
+    return tolower((unsigned char)name[0]) == 'n' && tolower((unsigned char)name[1]) == 'u' &&
+           tolower((unsigned char)name[2]) == 'l' && (name[3] == '\0' || name[3] == '.');
+}
+
 static uint16_t dos_open_file_path(xxemul *emulator, dos_session *session, const char *guest, uint8_t access, int creating)
 {
-    char host[DOS_MAX_PATH];
+    char host[DOS_MAX_PATH], relative[DOS_MAX_GUEST_PATH];
     xx_io_device *device;
-    char *saved_path;
+    char *saved_path = NULL;
     uint16_t error;
     uint16_t handle;
     uint16_t sft;
     unsigned drive;
     const char *mode;
+    int null_device;
 
     if (session == NULL) {
         return 3u;
@@ -411,24 +421,33 @@ static uint16_t dos_open_file_path(xxemul *emulator, dos_session *session, const
     if (access > 2u) {
         return 12u;
     }
-    error = dos_resolve_drive(session, guest, host, sizeof(host), creating, &drive);
-    if (error != 0u) {
-        return error;
+    error = dos_drive_path(session, guest, &drive, relative, sizeof(relative));
+    if (error) return error;
+    null_device = dos_is_null_device(relative);
+    if (null_device && creating == 3) return 80u;
+    if (!null_device) {
+        error = xxemul_host_resolve(session->drives[drive].root, relative, host, sizeof(host), creating);
+        if (error) return error;
     }
     handle = dos_free_handle(emulator, session);
     if (handle == DOS_MAX_HANDLES) return 4u;
     sft = dos_free_sft(session);
     if (sft == DOS_MAX_HANDLES) return 4u;
-    saved_path = (char *)malloc(strlen(host) + 1u);
-    if (saved_path == NULL) {
-        return 8u;
-    }
-    memcpy(saved_path, host, strlen(host) + 1u);
-    mode = creating == 3 ? "w+bx" : creating ? "w+b" : access == 0u ? "rb" : "r+b";
-    device = xxemul_host_file_open(host, mode);
-    if (device == NULL) {
-        free(saved_path);
-        return errno == ENOENT ? 2u : errno == EMFILE ? 4u : creating == 3 && errno == EEXIST ? 80u : 5u;
+    if (null_device) {
+        /* An empty memory device gives NUL the usual handle lifetime without
+         * opening a host filename. The missing host path marks it as a sink. */
+        device = xx_io_mem_open_ro("", 0u);
+        if (!device) return 8u;
+    } else {
+        saved_path = (char *)malloc(strlen(host) + 1u);
+        if (!saved_path) return 8u;
+        memcpy(saved_path, host, strlen(host) + 1u);
+        mode = creating == 3 ? "w+bx" : creating ? "w+b" : access == 0u ? "rb" : "r+b";
+        device = xxemul_host_file_open(host, mode);
+        if (!device) {
+            free(saved_path);
+            return errno == ENOENT ? 2u : errno == EMFILE ? 4u : creating == 3 && errno == EEXIST ? 80u : 5u;
+        }
     }
     session->handles[handle].device = device;
     session->handles[handle].access = creating ? 2u : access;
@@ -437,7 +456,7 @@ static uint16_t dos_open_file_path(xxemul *emulator, dos_session *session, const
     session->handles[handle].sft = (uint8_t)sft;
     session->handles[handle].drive = (uint8_t)drive;
     session->handles[handle].owner = emulator->psp_segment;
-    if (creating) dos_forget_temp_attributes(session, host);
+    if (creating && !null_device) dos_forget_temp_attributes(session, host);
     dos_set_jft_entry(emulator, handle, (uint8_t)sft);
     dos_sft_update(emulator, session, handle);
     dos_result(emulator, handle, 0);
@@ -472,10 +491,12 @@ static uint16_t dos_duplicate_file(xxemul *emulator, dos_session *session)
     /* A new job-table entry refers to the same system file and cursor.
      * Each handle owns its path string, as with EXEC inheritance. */
     duplicate = session->handles[source];
-    path_size = strlen(duplicate.host_path) + 1u;
-    duplicate.host_path = (char *)malloc(path_size);
-    if (!duplicate.host_path) return 8u;
-    memcpy(duplicate.host_path, session->handles[source].host_path, path_size);
+    if (duplicate.host_path) {
+        path_size = strlen(duplicate.host_path) + 1u;
+        duplicate.host_path = (char *)malloc(path_size);
+        if (!duplicate.host_path) return 8u;
+        memcpy(duplicate.host_path, session->handles[source].host_path, path_size);
+    }
     session->handles[destination] = duplicate;
     dos_set_jft_entry(emulator, destination, duplicate.sft);
     dos_sft_update(emulator, session, destination);
@@ -485,13 +506,14 @@ static uint16_t dos_duplicate_file(xxemul *emulator, dos_session *session)
 
 static uint16_t dos_open_extended(xxemul *emulator, dos_session *session)
 {
-    char guest[DOS_MAX_GUEST_PATH];
+    char guest[DOS_MAX_GUEST_PATH], relative[DOS_MAX_GUEST_PATH];
     char host[DOS_MAX_PATH];
     uint16_t action = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
     uint8_t access = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RBX] & 7u;
     uint8_t no_inherit = (emulator->x86.gpr[XXEMUL_X86_RBX] & 0x80u) != 0u;
     uint16_t error;
     uint16_t result_action;
+    unsigned drive;
     int existing;
     int creating;
 
@@ -501,11 +523,14 @@ static uint16_t dos_open_extended(xxemul *emulator, dos_session *session)
     if (session == NULL || !dos_guest_name_at(emulator, (uint16_t)emulator->x86.gpr[XXEMUL_X86_RSI], guest, sizeof(guest))) {
         return 3u;
     }
-    error = dos_resolve(session, guest, host, sizeof(host), 1);
-    if (error != 0u) {
-        return error;
+    error = dos_drive_path(session, guest, &drive, relative, sizeof(relative));
+    if (error) return error;
+    existing = dos_is_null_device(relative);
+    if (!existing) {
+        error = xxemul_host_resolve(session->drives[drive].root, relative, host, sizeof(host), 1);
+        if (error) return error;
+        existing = xxemul_host_path_kind(host) == 1;
     }
-    existing = xxemul_host_path_kind(host) == 1;
     if (existing) {
         if ((action & 3u) == 0u) {
             return 80u;
@@ -785,13 +810,16 @@ static void dos_sft_fill(xxemul *emulator, const dos_session *session, uint16_t 
                 if (!file) file = &session->parents[level].handles[index];
                 ++references;
             }
-    if (file == NULL || file->host_path == NULL) {
-        return;
-    }
+    if (!file) return;
     xxemul_dos_write_word(entry, (uint16_t)references);
     xxemul_dos_write_word(entry + 2u, file->access);
-    xxemul_dos_write_word(entry + 5u, file->drive);
     xxemul_dos_write_word(entry + 0x31u, file->owner);
+    if (!file->host_path) {
+        xxemul_dos_write_word(entry + 5u, DOS_NULL_DEVICE_INFO);
+        memcpy(entry + 0x20u, "NUL        ", 11u);
+        return;
+    }
+    xxemul_dos_write_word(entry + 5u, file->drive);
     have_metadata = dos_metadata(session, file->host_path, &metadata);
     if (have_metadata) {
         entry[4u] = (uint8_t)metadata.attributes;
@@ -885,7 +913,7 @@ static uint16_t dos_file_attributes(xxemul *emulator, const dos_session *session
 
     if (session == NULL || !dos_guest_name(emulator, guest, sizeof(guest))) return 3u;
     if ((uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX] != 0u) return 1u;
-    error = dos_resolve(session, guest, host, sizeof(host), 0);
+    error = dos_resolve(session, guest, host, sizeof(host), XXEMUL_HOST_RESOLVE_ENTRY);
     if (error != 0u) return error;
     if (!dos_metadata(session, host, &metadata)) return 5u;
     emulator->x86.gpr[XXEMUL_X86_RCX] = (emulator->x86.gpr[XXEMUL_X86_RCX] & ~UINT64_C(0xffff)) | metadata.attributes;
@@ -917,38 +945,6 @@ static uint16_t dos_delete_file(xxemul *emulator, dos_session *session)
 /* Expand the DOS 8.3 wildcard fields, including '?' matching padded spaces.
  * A bare '*' is the traditional '*.*'; names requiring synthesized LFN aliases
  * are deliberately excluded from this short-name service. */
-static int dos_short_pattern(const char *name, uint8_t fields[11], int pattern)
-{
-    unsigned field = 0u, index = 0u;
-    int star = 0;
-    if (!*name || !strcmp(name, ".") || !strcmp(name, "..")) return 0;
-    memset(fields, ' ', 11u);
-    if (pattern && !strcmp(name, "*")) {
-        memset(fields, '?', 11u);
-        return 1;
-    }
-    for (; *name; ++name) {
-        unsigned char c = (unsigned char)*name;
-        if (c == '.') {
-            if (field != 0u) return 0;
-            field = 8u;
-            index = 0u;
-            star = 0;
-            continue;
-        }
-        if (c <= 32u || strchr("\\/:\"<>|", c)) return 0;
-        if (c == '*' && pattern) {
-            while (index < (field ? 3u : 8u)) fields[field + index++] = '?';
-            star = 1;
-            continue;
-        }
-        if (star) continue;
-        if ((!pattern && (c == '*' || c == '?')) || index >= (field ? 3u : 8u)) return 0;
-        fields[field + index++] = (uint8_t)toupper(c);
-    }
-    return fields[0] != ' ';
-}
-
 static int dos_search_compare(const void *a, const void *b)
 {
     return strcmp((const char *)a + 0x1eu, (const char *)b + 0x1eu);
@@ -961,7 +957,7 @@ static uint16_t dos_search_add(const dos_session *session, dos_search *search, c
     char host[DOS_MAX_PATH];
     uint8_t(*grown)[43];
     size_t i;
-    if (!dos_short_pattern(name, fields, 0)) return 0u;
+    if (!xxemul_host_dos_short_pattern(name, fields, 0)) return 0u;
     for (i = 0; i < 11u; ++i)
         if (pattern[i] != '?' && pattern[i] != fields[i]) return 0u;
     if (snprintf(host, sizeof(host), "%s/%s", directory, name) >= (int)sizeof(host)) return 0u;
@@ -1020,7 +1016,7 @@ static uint16_t dos_find_first(xxemul *emulator, dos_session *session)
     name = guest;
     for (cursor = guest; *cursor; ++cursor)
         if (*cursor == '/' || *cursor == '\\' || *cursor == ':') name = cursor + 1;
-    if (!dos_short_pattern(name, pattern, 1)) return 3u;
+    if (!xxemul_host_dos_short_pattern(name, pattern, 1)) return 3u;
     if (name == guest) error = dos_resolve(session, "", directory, sizeof(directory), 2);
     else {
         *name = '\0';
@@ -1136,6 +1132,10 @@ static uint16_t dos_transfer(xxemul *emulator, dos_session *session, int writing
     if ((writing && session->handles[handle].access == 0u) || (!writing && session->handles[handle].access == 1u)) {
         return 5u;
     }
+    if (!session->handles[handle].host_path) {
+        dos_result(emulator, writing ? count : 0u, 0);
+        return 0u;
+    }
     if (count == 0u) {
         if (writing) {
             int64_t current = xx_io_tell(session->handles[handle].device);
@@ -1192,6 +1192,11 @@ static uint16_t dos_seek(xxemul *emulator, dos_session *session)
     }
     if (origin > 2u) {
         return 1u;
+    }
+    if (!session->handles[handle].host_path) {
+        xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, 0u);
+        dos_result(emulator, 0u, 0);
+        return 0u;
     }
     device = session->handles[handle].device;
     if (xx_io_seek64(device, offset, origin == 0u ? SEEK_SET : origin == 1u ? SEEK_CUR : SEEK_END) != 0) {
@@ -1636,12 +1641,6 @@ int xxemul_dos_files_set_allocation_strategy(xxemul *emulator, uint16_t strategy
     return success;
 }
 
-static uint16_t dos_cluster_count(uint64_t bytes)
-{
-    uint64_t clusters = bytes / 4096u;
-    return (uint16_t)(clusters > UINT16_MAX ? UINT16_MAX : clusters);
-}
-
 static unsigned dos_service_drive(const dos_session *session, uint8_t one_based_drive)
 {
     if (one_based_drive) return one_based_drive - 1u;
@@ -1650,52 +1649,12 @@ static unsigned dos_service_drive(const dos_session *session, uint8_t one_based_
 
 int xxemul_dos_files_drive_space(xxemul *emulator, uint8_t one_based_drive, uint16_t *available, uint16_t *total)
 {
-    dos_session *session;
-    uint64_t available_bytes = 0u;
-    uint64_t total_bytes = 0u;
-    int success = 0;
-
-    if (available == NULL || total == NULL) {
-        return 0;
-    }
     dos_lock();
-    session = dos_find(emulator);
+    const dos_session *session = dos_find(emulator);
     unsigned drive = dos_service_drive(session, one_based_drive);
-    if (session && dos_drive_mounted(session, drive)) {
-        const char *root = session->drives[drive].root;
-#if defined(_WIN32)
-        ULARGE_INTEGER available_size;
-        ULARGE_INTEGER total_size;
-
-        if (GetDiskFreeSpaceExA(root, &available_size, &total_size, NULL)) {
-            available_bytes = available_size.QuadPart;
-            total_bytes = total_size.QuadPart;
-            success = 1;
-        }
-#else
-        struct statvfs info;
-
-        if (statvfs(root, &info) == 0) {
-            uint64_t unit = info.f_frsize != 0u ? (uint64_t)info.f_frsize : (uint64_t)info.f_bsize;
-            uint64_t blocks = (uint64_t)info.f_blocks;
-            uint64_t free_blocks = (uint64_t)info.f_bavail;
-
-            total_bytes = unit != 0u && blocks > UINT64_MAX / unit ? UINT64_MAX : blocks * unit;
-            available_bytes = unit != 0u && free_blocks > UINT64_MAX / unit ? UINT64_MAX : free_blocks * unit;
-            success = 1;
-        }
-#endif
-    }
+    int success = session && dos_drive_mounted(session, drive) && xxemul_host_dos_drive_space(session->drives[drive].root, available, total);
     dos_unlock();
-    if (!success) {
-        return 0;
-    }
-    *total = dos_cluster_count(total_bytes);
-    *available = dos_cluster_count(available_bytes);
-    if (*available > *total) {
-        *available = *total;
-    }
-    return 1;
+    return success;
 }
 
 typedef struct dos_child_image {
@@ -2425,6 +2384,19 @@ int xxemul_dos_files_child_active(xxemul *emulator)
     return active;
 }
 
+static uint16_t dos_make_directory(xxemul *emulator, const dos_session *session)
+{
+    char guest[DOS_MAX_GUEST_PATH], host[DOS_MAX_PATH];
+    uint16_t error;
+
+    if (!dos_guest_name(emulator, guest, sizeof(guest))) return 3u;
+    error = dos_resolve(session, guest, host, sizeof(host), 1);
+    if (error) return error;
+    if (xxemul_host_directory_create(host) != 0) return errno == ENOENT ? 3u : 5u;
+    dos_result(emulator, 0u, 0);
+    return 0u;
+}
+
 static uint16_t dos_change_directory(xxemul *emulator, dos_session *session)
 {
     char guest[DOS_MAX_GUEST_PATH], host[DOS_MAX_PATH], relative[DOS_CURRENT_DIRECTORY_SIZE];
@@ -2477,6 +2449,7 @@ xxemul_status xxemul_dos_files_interrupt(xxemul *emulator, uint8_t function)
             error = 0u;
             break;
         }
+        case 0x39u: error = dos_make_directory(emulator, session); break;
         case 0x3bu: error = dos_change_directory(emulator, session); break;
         case 0x47u: error = dos_get_current_directory(emulator, session); break;
         case 0x0fu:
@@ -2512,7 +2485,8 @@ xxemul_status xxemul_dos_files_interrupt(xxemul *emulator, uint8_t function)
                 emulator->x86.flags &= ~DOS_CF;
                 error = 0u;
             } else if (session != NULL && handle >= 5u && handle < DOS_MAX_HANDLES && session->handles[handle].device != NULL) {
-                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, session->handles[handle].drive);
+                const dos_handle *file = &session->handles[handle];
+                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, file->host_path ? file->drive : DOS_NULL_DEVICE_INFO);
                 emulator->x86.flags &= ~DOS_CF;
                 error = 0u;
             } else {
@@ -2527,6 +2501,8 @@ xxemul_status xxemul_dos_files_interrupt(xxemul *emulator, uint8_t function)
 
             if (session == NULL || handle < 5u || handle >= DOS_MAX_HANDLES || session->handles[handle].device == NULL) {
                 error = 6u;
+            } else if (!session->handles[handle].host_path) {
+                error = 1u;
             } else if (subfunction == 0u && dos_metadata(session, session->handles[handle].host_path, &metadata)) {
                 xxemul_x86_set_reg16(emulator, XXEMUL_X86_RCX, metadata.time);
                 xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, metadata.date);

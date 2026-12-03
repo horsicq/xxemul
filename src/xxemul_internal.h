@@ -19,6 +19,7 @@ typedef struct xxemul_windows xxemul_windows;
 typedef struct xxemul_linux_process xxemul_linux_process;
 typedef struct xxemul_darwin xxemul_darwin;
 typedef struct xxemul_os2 xxemul_os2;
+typedef struct xxemul_win16 xxemul_win16;
 typedef struct xxemul_elf_shared xxemul_elf_shared;
 typedef struct xxemul_x86_decode_cache_entry xxemul_x86_decode_cache_entry;
 typedef struct xxemul_vga_planar xxemul_vga_planar;
@@ -164,6 +165,7 @@ struct xxemul {
     xxemul_linux_process *linux_process;
     xxemul_darwin *darwin;
     xxemul_os2 *os2;
+    xxemul_win16 *win16;
     int halted;
     int dos_mode;
     uint16_t psp_segment;

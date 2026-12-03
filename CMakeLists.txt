@@ -171,7 +171,7 @@ endforeach()
 if(XXEMUL_ENABLE_MIPS)
     target_sources(xxemul PRIVATE src/xxemul_mips64.c)
 endif()
-if(XXEMUL_ENABLE_MSDOS OR XXEMUL_ENABLE_AMIGAOS OR XXEMUL_ENABLE_OS2)
+if(XXEMUL_ENABLE_MSDOS OR XXEMUL_ENABLE_AMIGAOS OR XXEMUL_ENABLE_OS2 OR XXEMUL_ENABLE_WIN16)
     target_sources(xxemul PRIVATE src/platforms/xxemul_host_path.c)
 endif()
 if(XXEMUL_ENABLE_MSDOS)
@@ -203,6 +203,14 @@ if(XXEMUL_ENABLE_AMIGAOS)
 endif()
 if(XXEMUL_ENABLE_OS2)
     target_sources(xxemul PRIVATE src/formats/xxemul_os2_lx.c src/platforms/xxemul_os2.c)
+endif()
+if(XXEMUL_ENABLE_WIN16)
+    target_sources(xxemul PRIVATE src/formats/xxemul_win16_ne.c
+        src/platforms/xxemul_win16.c src/platforms/xxemul_win16_exec.c
+        src/platforms/xxemul_win16_find.c src/platforms/xxemul_win16_resources.c
+        src/platforms/xxemul_win16_dialogs.c src/platforms/xxemul_win16_messages.c
+        src/platforms/xxemul_win16_gdi.c
+        src/platforms/xxemul_win16_format.c src/platforms/xxemul_win16_profiles.c)
 endif()
 add_library(xxemul::xxemul ALIAS xxemul)
 if(XXEMUL_ENABLE_WINDOWS AND XXEMUL_ENABLE_X86)

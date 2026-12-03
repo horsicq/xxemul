@@ -139,7 +139,7 @@ xxemul *xxemul_load_pe(xxemul_image_format format, const uint8_t *image, size_t 
     xx_pe_init(&pe, io, 0);
     *status = XXEMUL_STATUS_INVALID_IMAGE;
     if (!xx_pe_handle_base_info(&pe.format, NULL) || xx_pe_is_64(&pe) != (format == XXEMUL_IMAGE_PE64) || pe.size_of_image == 0u ||
-        pe.size_of_headers > pe.size_of_image || pe.size_of_headers > image_size || pe.entry_point_rva >= pe.size_of_image ||
+        pe.size_of_headers > pe.size_of_image || pe.entry_point_rva >= pe.size_of_image ||
         pe.image_base > UINT64_MAX - pe.entry_point_rva) {
         goto done;
     }
@@ -177,7 +177,10 @@ xxemul *xxemul_load_pe(xxemul_image_format format, const uint8_t *image, size_t 
     if (emulator == NULL) {
         goto done;
     }
-    xx_mem_copy(emulator->region_data, image, pe.size_of_headers);
+    /* Packers such as NeoLite 2.0 declare a SizeOfHeaders larger than the
+     * file (stub-less headers, sections rebuilt at runtime). Clamp the copy
+     * like truncated section raws below; image memory is zero-initialized. */
+    xx_mem_copy(emulator->region_data, image, pe.size_of_headers > image_size ? image_size : pe.size_of_headers);
     for (index = 0u; index < xx_pe_get_number_of_sections(&pe); ++index) {
         const xx_pe_section *section = xx_pe_get_section(&pe, index);
 

@@ -1,6 +1,7 @@
 /* Copyright (c) 2026 hors<horsicq@gmail.com> */
 
 #include "xxemul_internal.h"
+#include "platforms/xxemul_win16.h"
 
 #include <limits.h>
 
@@ -74,6 +75,7 @@ static int image_format_enabled(xxemul_image_format format)
         case XXEMUL_IMAGE_MACHO64: return XXEMUL_ENABLE_DARWIN;
         case XXEMUL_IMAGE_AMIGA_HUNK: return XXEMUL_ENABLE_AMIGAOS;
         case XXEMUL_IMAGE_OS2_LX: return XXEMUL_ENABLE_OS2;
+        case XXEMUL_IMAGE_WINDOWS_NE: return XXEMUL_ENABLE_WIN16;
         default: return 0;
     }
 }
@@ -93,7 +95,7 @@ xxemul *xxemul_create_image_at(xxemul_image_format format, const void *image, si
         status = &local_status;
     }
     *status = XXEMUL_STATUS_INVALID_ARGUMENT;
-    if (format < XXEMUL_IMAGE_COM || format > XXEMUL_IMAGE_OS2_LX || image == NULL || image_size == 0u || image_size > (size_t)LONG_MAX) {
+    if (format < XXEMUL_IMAGE_COM || format > XXEMUL_IMAGE_WINDOWS_NE || image == NULL || image_size == 0u || image_size > (size_t)LONG_MAX) {
         if (format == XXEMUL_IMAGE_AMIGA_HUNK && image != NULL && image_size == 0u) *status = XXEMUL_STATUS_INVALID_IMAGE;
         return NULL;
     }
@@ -109,6 +111,9 @@ xxemul *xxemul_create_image_at(xxemul_image_format format, const void *image, si
     if (XXEMUL_ENABLE_MSDOS && (format == XXEMUL_IMAGE_COM || format == XXEMUL_IMAGE_MZ)) {
         return xxemul_create_dos_at((xxemul_dos_format)format, image, image_size, image_base, status);
     }
+#if XXEMUL_ENABLE_WIN16
+    if (format == XXEMUL_IMAGE_WINDOWS_NE) return xxemul_load_win16_ne(image, image_size, status);
+#endif
     io = xx_io_mem_open_ro(image, image_size);
     if (io == NULL) {
         *status = XXEMUL_STATUS_OUT_OF_MEMORY;
@@ -156,7 +161,7 @@ xxemul *xxemul_create_image_file_at(xxemul_image_format format, const char *path
         status = &local_status;
     }
     *status = XXEMUL_STATUS_INVALID_ARGUMENT;
-    if (path == NULL || format < XXEMUL_IMAGE_COM || format > XXEMUL_IMAGE_OS2_LX) {
+    if (path == NULL || format < XXEMUL_IMAGE_COM || format > XXEMUL_IMAGE_WINDOWS_NE) {
         return NULL;
     }
     if (!image_format_enabled(format)) {

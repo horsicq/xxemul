@@ -243,7 +243,8 @@ failed:
     return status;
 }
 
-static xxemul_status win_registry_file_save(const win_registry_file *file, const win_registry *registry)
+static xxemul_status win_registry_file_write(const win_registry_native_path *path, const win_registry *registry,
+                                            int allow_replace)
 {
 #if defined(_WIN32)
     const unsigned long pid = GetCurrentProcessId();
@@ -253,7 +254,7 @@ static xxemul_status win_registry_file_save(const win_registry_file *file, const
     for (unsigned attempt = 0; attempt < 64u; ++attempt) {
         char suffix[48];
         snprintf(suffix, sizeof(suffix), ".tmp-%lu-%u", pid, attempt);
-        win_registry_native_path *stage = win_registry_file_suffix(file->path, suffix);
+        win_registry_native_path *stage = win_registry_file_suffix(path, suffix);
         if (!stage) return XXEMUL_STATUS_OUT_OF_MEMORY;
 #if defined(_WIN32)
         xx_io_device *output = xx_io_file_open_w(stage, "wbx");
@@ -275,13 +276,14 @@ static xxemul_status win_registry_file_save(const win_registry_file *file, const
         status = win_registry_write_ini(registry, output);
         if (xx_io_close(output) != 0 && status == XXEMUL_STATUS_OK) status = XXEMUL_STATUS_IO_ERROR;
         if (status == XXEMUL_STATUS_OK) {
-            int kind = win_registry_file_kind(file->path);
+            int kind = win_registry_file_kind(path);
+            int replace = allow_replace && kind == WIN_REGISTRY_PATH_REGULAR;
 #if defined(_WIN32)
             if (kind == WIN_REGISTRY_PATH_INVALID ||
-                !xx_io_file_replace_w(stage, file->path, kind == WIN_REGISTRY_PATH_REGULAR))
+                !xx_io_file_replace_w(stage, path, replace))
 #else
             if (kind == WIN_REGISTRY_PATH_INVALID ||
-                !xx_io_file_replace_a(stage, file->path, kind == WIN_REGISTRY_PATH_REGULAR))
+                !xx_io_file_replace_a(stage, path, replace))
 #endif
                 status = XXEMUL_STATUS_IO_ERROR;
         }
@@ -296,4 +298,54 @@ static xxemul_status win_registry_file_save(const win_registry_file *file, const
         return status;
     }
     return XXEMUL_STATUS_IO_ERROR;
+}
+
+static xxemul_status win_registry_file_save(const win_registry_file *file, const win_registry *registry)
+{
+    return win_registry_file_write(file->path, registry, 1);
+}
+
+xxemul_status xxemul_windows_export_registry_file(xxemul_windows *process, const char *guest_directory)
+{
+    static const char suffix[] = "/Registry.ini";
+    char guest[1024], host[2048];
+    if (!process->registry_shared || tolower((unsigned char)guest_directory[0]) != 'c' || guest_directory[1] != ':' ||
+        (guest_directory[2] != '/' && guest_directory[2] != '\\'))
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+
+    /* Pass a guest-root-relative path so it cannot be recognized as a host
+       working-directory alias. Reject ambiguous Windows path components. */
+    const char *directory = guest_directory + 3u;
+    directory += strspn(directory, "/\\");
+    size_t length = strlen(directory);
+    if (length > sizeof(guest) - sizeof(suffix) - 1u || strpbrk(directory, ":*?\"<>|"))
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    for (const char *component = directory; *component;) {
+        size_t count = strcspn(component, "/\\");
+        if (count && (component[count - 1u] == '.' || component[count - 1u] == ' '))
+            return XXEMUL_STATUS_INVALID_ARGUMENT;
+        component += count;
+        if (*component) ++component;
+    }
+    guest[0] = '/';
+    memcpy(guest + 1u, directory, length);
+    size_t separator = !length || directory[length - 1u] == '/' || directory[length - 1u] == '\\';
+    memcpy(guest + 1u + length, suffix + separator, sizeof(suffix) - separator);
+    if (!win_guest_path(process, guest, host, sizeof(host))) return XXEMUL_STATUS_IO_ERROR;
+
+    xxemul_status status = XXEMUL_STATUS_INVALID_ARGUMENT;
+    win_registry_native_path *target = win_registry_file_absolute(host, &status);
+    if (!target) return status;
+    const win_registry_native_path *attached = process->registry_file ? process->registry_file->path : NULL;
+#if defined(_WIN32)
+    int same = attached && CompareStringOrdinal(target, -1, attached, -1, TRUE) == CSTR_EQUAL;
+#else
+    int same = attached && strcmp(target, attached) == 0;
+#endif
+    if (same && win_registry_file_kind(target) == WIN_REGISTRY_PATH_REGULAR)
+        status = XXEMUL_STATUS_OK;
+    else
+        status = win_registry_file_write(target, &process->registry, 0);
+    free(target);
+    return status;
 }

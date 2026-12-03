@@ -84,6 +84,29 @@ static xxemul_status win_shell_folders_call(xxemul_windows *process, const char 
         return XXEMUL_STATUS_OK;
     }
 
+    if (win_equal(name, "SHGetFolderPathA") || win_equal(name, "SHGetFolderPathW")) {
+        const char *path = "";
+        int wide = win_suffix(name, "W");
+        unsigned width = wide ? 2u : 1u;
+        uint32_t csidl = (uint32_t)arg[1] & ~UINT32_C(0x4000); /* CSIDL_FLAG_DONT_VERIFY */
+        size_t length;
+        if (arg[3] <= 1u) { /* Current and default folders share the same guest paths. */
+            for (i = 0u; i < WIN_SHELL_FOLDER_COUNT; ++i) {
+                if (win_shell_folders[i].csidl == csidl) {
+                    path = win_shell_folders[i].path;
+                    break;
+                }
+            }
+        }
+        length = strlen(path) + 1u;
+        *result = 0x80004003u; /* E_POINTER */
+        if (!arg[4] || !win_memory_span(process, arg[4], length * width)) return XXEMUL_STATUS_OK;
+        if (wide ? !win_write_wide(process, arg[4], path, length) : !win_write(process, arg[4], path, length))
+            return XXEMUL_STATUS_ADDRESS_FAULT;
+        *result = *path ? 0u : 0x80070057u; /* S_OK / E_INVALIDARG */
+        return XXEMUL_STATUS_OK;
+    }
+
     /* The unsuffixed Shell32 export uses the ANSI buffer. */
     {
         int wide = win_suffix(name, "W");

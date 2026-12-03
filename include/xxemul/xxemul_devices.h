@@ -139,7 +139,11 @@ enum {
     XXEMUL_WINDOWS_GUI_ENABLED = 1u << 1,
     XXEMUL_WINDOWS_GUI_FOCUSED = 1u << 2,
     XXEMUL_WINDOWS_GUI_ACTIVE = 1u << 3,
-    XXEMUL_WINDOWS_GUI_HOST_MANAGED = 1u << 4
+    XXEMUL_WINDOWS_GUI_HOST_MANAGED = 1u << 4,
+    XXEMUL_WINDOWS_GUI_DEFAULT_BUTTON = 1u << 5,
+    XXEMUL_WINDOWS_GUI_HAS_CHECK_STATE = 1u << 6, /* Stock checkbox/radio exposes BST_* state. */
+    XXEMUL_WINDOWS_GUI_CHECKED = 1u << 7,
+    XXEMUL_WINDOWS_GUI_INDETERMINATE = 1u << 8
 };
 
 typedef struct xxemul_windows_gui_object {

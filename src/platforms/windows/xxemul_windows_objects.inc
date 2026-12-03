@@ -189,6 +189,15 @@ static void win_object_snapshot_local(xxemul_windows *process, xxemul_windows *d
         win_object_utf8(entry->class_name, sizeof(entry->class_name), object->class_name);
         entry->role = win_object_role(object, entry->class_name);
         entry->flags = win_object_flags(process, object, root);
+        if (win_device_stock_control(object) && win_window_button_check_limit(object)) {
+            entry->flags |= XXEMUL_WINDOWS_GUI_HAS_CHECK_STATE;
+            if (object->button_check_state == 1u) entry->flags |= XXEMUL_WINDOWS_GUI_CHECKED;
+            if (object->button_check_state == 2u) entry->flags |= XXEMUL_WINDOWS_GUI_INDETERMINATE;
+        }
+        if ((object->style & 0x0fu) == 1u &&
+            (entry->role == XXEMUL_WINDOWS_GUI_ROLE_BUTTON || win_equal(entry->class_name, "TButton") ||
+             win_equal(entry->class_name, "TNewButton")))
+            entry->flags |= XXEMUL_WINDOWS_GUI_DEFAULT_BUTTON;
         if (process == display && focus == win_window_handle(process, object) && (box || process->gui_input_focus_generation == object->generation))
             entry->flags |= XXEMUL_WINDOWS_GUI_FOCUSED;
         entry->control_id = object->id;
@@ -324,6 +333,7 @@ static xxemul_status win_object_notify_button(xxemul_windows *process, win_gui_o
     /* WM_COMMAND with BN_CLICKED reaches the modeled parent dialog procedure. */
     if (!win_window_post(process, object->parent, 0x111u, object->id & 0xffffu, win_window_handle(process, object)))
         return XXEMUL_STATUS_INVALID_ARGUMENT;
+    win_window_button_auto_check(process, object);
     win_object_set_focus(process, object);
     return XXEMUL_STATUS_OK;
 }

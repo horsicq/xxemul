@@ -613,6 +613,7 @@ xxemul_status xxemul_msdos_interrupt(xxemul *emulator, uint8_t vector)
         }
         case 0x0eu:
         case 0x19u:
+        case 0x39u:
         case 0x3bu:
         case 0x47u:
         case 0x0fu:

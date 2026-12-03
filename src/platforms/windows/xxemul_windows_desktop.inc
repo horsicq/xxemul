@@ -141,7 +141,9 @@ static void win_paint_control(win_painter *painter, win_gui_object *object, win_
         const win_paint_rect marker = {area.left + 2, top, area.left + 14, top + 12};
         win_paint_fill(painter, marker, pressed ? 0xff246078u : 0xfffbfdfeu);
         win_paint_frame(painter, marker, edge);
-        if (object->position) win_paint_fill(painter, win_paint_inset(marker, 3), 0xff246078u);
+        if (object->button_check_state == 1u) win_paint_fill(painter, win_paint_inset(marker, 3), 0xff246078u);
+        else if (object->button_check_state == 2u)
+            win_paint_fill(painter, (win_paint_rect){marker.left + 3, top + 5, marker.right - 3, top + 7}, 0xff246078u);
         area.left += 16;
         break;
     }

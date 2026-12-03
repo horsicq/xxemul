@@ -91,6 +91,27 @@ static void win_gdi_pixel_store(xxemul_windows *p,win_gui_object *o,int32_t x,in
     else win_put32(row+(size_t)x*4u,value);
 }
 
+static void win_gdi_font_measure(const win_gui_object *font, int64_t *height, int64_t *advance, int64_t *leading)
+{
+    *height = 0;
+    *advance = 0;
+    *leading = 0;
+    if (font && font->kind == WIN_GUI_FONT) {
+        *height = (int32_t)win_le32(font->logfont);
+        *advance = (int32_t)win_le32(font->logfont + 4u);
+    }
+    /* A negative LOGFONT height specifies character height. Approximate the
+     * extra cell leading in the same logical units as the modeled font. */
+    if (*height < 0) {
+        *height = -*height;
+        *leading = (*height + 2) / 5;
+        *height += *leading;
+    }
+    if (!*height) *height = WIN_GDI_SYSTEM_FONT_HEIGHT;
+    if (*advance < 0) *advance = -*advance;
+    if (!*advance) *advance = (*height + 1) / 2;
+}
+
 static uint64_t win_gdi_text_extent(xxemul_windows *p, const uint64_t *arg, int wide)
 {
     const win_gui_object *dc = win_gui_at(p, arg[0]);
@@ -124,20 +145,8 @@ static uint64_t win_gdi_text_extent(xxemul_windows *p, const uint64_t *arg, int 
     }
 
     const win_gui_object *font = win_gui_at(p, dc->font);
-    int64_t height = 0, advance = 0;
-    if (font && font->kind == WIN_GUI_FONT) {
-        height = (int32_t)win_le32(font->logfont);
-        advance = (int32_t)win_le32(font->logfont + 4u);
-    }
-    /* A negative LOGFONT height specifies character height. Approximate the
-     * extra cell leading in the same logical units as the modeled font. */
-    if (height < 0) {
-        height = -height;
-        height += (height + 2) / 5;
-    }
-    if (!height) height = WIN_GDI_SYSTEM_FONT_HEIGHT;
-    if (advance < 0) advance = -advance;
-    if (!advance) advance = (height + 1) / 2;
+    int64_t height, advance, leading;
+    win_gdi_font_measure(font, &height, &advance, &leading);
     uint64_t width = (uint64_t)advance * glyphs;
     if (count && (width > INT32_MAX || height > INT32_MAX)) {
         p->last_error = 534u;
@@ -154,6 +163,58 @@ static uint64_t win_gdi_text_extent(xxemul_windows *p, const uint64_t *arg, int 
     return 1u;
 }
 
+static uint64_t win_gdi_text_metrics(xxemul_windows *p, const uint64_t *arg, int wide)
+{
+    const win_gui_object *dc = win_gui_at(p, arg[0]);
+    if (!dc || dc->kind != WIN_GUI_DC) {
+        p->last_error = 6u;
+        return 0u;
+    }
+    uint8_t bytes[60] = {0};
+    size_t size = wide ? sizeof(bytes) : 56u;
+    if (!arg[1] || !win_memory_span(p, arg[1], size) || !xxemul_windows_memory_access(p, arg[1], size, 1u, 0)) {
+        p->last_error = 998u;
+        return 0u;
+    }
+    const win_gui_object *font = win_gui_at(p, dc->font);
+    int64_t height, advance, leading;
+    win_gdi_font_measure(font, &height, &advance, &leading);
+    if (height > INT32_MAX || advance > INT32_MAX) {
+        p->last_error = 534u;
+        return 0u;
+    }
+
+    uint32_t descent = (uint32_t)height / 4u;
+    uint32_t weight = font && font->kind == WIN_GUI_FONT ? win_le32(font->logfont + 16u) : 0u;
+    win_put32(bytes, (uint32_t)height);
+    win_put32(bytes + 4u, (uint32_t)height - descent);
+    win_put32(bytes + 8u, descent);
+    win_put32(bytes + 12u, (uint32_t)leading);
+    win_put32(bytes + 20u, (uint32_t)advance);
+    win_put32(bytes + 24u, (uint32_t)advance);
+    win_put32(bytes + 28u, weight ? weight : 400u);
+    win_put32(bytes + 36u, 96u);
+    win_put32(bytes + 40u, 96u);
+    unsigned unit = wide ? 2u : 1u;
+    bytes[44u] = ' ';
+    bytes[44u + unit] = '~';
+    bytes[44u + 2u * unit] = '?';
+    bytes[44u + 3u * unit] = ' ';
+    unsigned attributes = 44u + 4u * unit;
+    bytes[attributes + 4u] = 1u; /* DEFAULT_CHARSET */
+    if (font && font->kind == WIN_GUI_FONT) {
+        bytes[attributes] = font->logfont[20u];
+        bytes[attributes + 1u] = font->logfont[21u];
+        bytes[attributes + 2u] = font->logfont[22u];
+        bytes[attributes + 4u] = font->logfont[23u];
+    }
+    if (!win_write(p, arg[1], bytes, size)) {
+        p->last_error = 998u;
+        return 0u;
+    }
+    return 1u;
+}
+
 #include "xxemul_windows_stretch_dib.inc"
 static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,uint64_t *result,xxemul_status *status)
 {
@@ -162,6 +223,10 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
     if (win_equal(name, "GetTextExtentPointA") || win_equal(name, "GetTextExtentPointW") ||
         win_equal(name, "GetTextExtentPoint32A") || win_equal(name, "GetTextExtentPoint32W")) {
         *result = win_gdi_text_extent(p, arg, win_suffix(name, "W"));
+        return 1;
+    }
+    if (win_equal(name, "GetTextMetricsA") || win_equal(name, "GetTextMetricsW")) {
+        *result = win_gdi_text_metrics(p, arg, win_suffix(name, "W"));
         return 1;
     }
     *status=XXEMUL_STATUS_OK;

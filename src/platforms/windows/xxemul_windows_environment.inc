@@ -77,7 +77,7 @@ static xxemul_status win_environment_call(xxemul_windows *process, const char *n
     size_t offset = 0u, length, i;
     *result = 0u;
     if (!win_environment_text(process, arg[0], wide, key, sizeof(key))) return XXEMUL_STATUS_OK;
-    if (!key[0] || strchr(key, '=')) { process->last_error = 87u; return XXEMUL_STATUS_OK; }
+    if (!key[0] || win_environment_separator(key)) { process->last_error = 87u; return XXEMUL_STATUS_OK; }
     if (win_prefix(name, "SetEnvironmentVariable")) {
         xxemul_status status;
         if (arg[1] && !win_environment_text(process, arg[1], wide, value, sizeof(value))) return XXEMUL_STATUS_OK;
@@ -89,7 +89,7 @@ static xxemul_status win_environment_call(xxemul_windows *process, const char *n
     while (offset + 1u < process->environment_size && process->environment_data[offset]) {
         const char *entry = process->environment_data + offset;
         if (win_environment_match(entry, key)) {
-            const char *contents = strchr(entry, '=') + 1u;
+            const char *contents = entry + strlen(key) + 1u;
             length = strlen(contents);
             if ((uint32_t)arg[2] <= length) { *result = length + 1u; return XXEMUL_STATUS_OK; }
             if (!arg[1] || !win_memory_span(process, arg[1], (length + 1u) * (wide ? 2u : 1u))) {

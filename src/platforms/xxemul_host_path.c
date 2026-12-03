@@ -12,11 +12,13 @@
 #include <stdlib.h>
 #include <string.h>
 #if defined(_WIN32)
+#include <direct.h>
 #include <wchar.h>
 #include <windows.h>
 #else
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #endif
 
 #define XXEMUL_HOST_COMPONENT_SIZE 260u
@@ -99,6 +101,38 @@ static int find_case_name(const char *directory, const char *requested, char *ac
 }
 #endif
 
+int xxemul_host_dos_short_pattern(const char *name, uint8_t fields[11], int pattern)
+{
+    unsigned field = 0u, index = 0u;
+    int star = 0;
+    if (!*name || !strcmp(name, ".") || !strcmp(name, "..")) return 0;
+    memset(fields, ' ', 11u);
+    if (pattern && !strcmp(name, "*")) {
+        memset(fields, '?', 11u);
+        return 1;
+    }
+    for (; *name; ++name) {
+        unsigned char c = (unsigned char)*name;
+        if (c == '.') {
+            if (field != 0u) return 0;
+            field = 8u;
+            index = 0u;
+            star = 0;
+            continue;
+        }
+        if (c <= 32u || strchr("\\/:\"<>|", c)) return 0;
+        if (c == '*' && pattern) {
+            while (index < (field ? 3u : 8u)) fields[field + index++] = '?';
+            star = 1;
+            continue;
+        }
+        if (star) continue;
+        if ((!pattern && (c == '*' || c == '?')) || index >= (field ? 3u : 8u)) return 0;
+        fields[field + index++] = (uint8_t)toupper(c);
+    }
+    return fields[0] != ' ';
+}
+
 int xxemul_host_path_kind(const char *path)
 {
 #if defined(_WIN32)
@@ -140,6 +174,7 @@ uint16_t xxemul_host_resolve(const char *root, const char *guest, char *host, si
 
     /* Mode 2 resolves an existing directory for bounded FindFirst searches. */
     int directory = creating == 2;
+    int existing_entry = creating == XXEMUL_HOST_RESOLVE_ENTRY;
     if (used == 0u || used + 1u >= capacity) {
         return 3u;
     }
@@ -199,10 +234,10 @@ uint16_t xxemul_host_resolve(const char *root, const char *guest, char *host, si
         if (!last && kind == 0) {
             return 3u;
         }
-        if (kind < 0 || (!last && kind != 2) || (last && (directory ? kind != 2 : kind == 2))) {
+        if (kind < 0 || (!last && kind != 2) || (last && (directory ? kind != 2 : !existing_entry && kind == 2))) {
             return 5u;
         }
-        if (last && kind == 0 && !creating) {
+        if (last && kind == 0 && (!creating || existing_entry)) {
             return 2u;
         }
         if (last && kind == 0 && creating) {
@@ -290,6 +325,20 @@ int xxemul_host_file_remove(const char *path)
 #endif
 }
 
+int xxemul_host_directory_create(const char *path)
+{
+#if defined(_WIN32)
+    wchar_t buffer[MAX_PATH];
+    wchar_t *wide = native_path(path, buffer, MAX_PATH);
+    if (!wide) return -1;
+    int result = _wmkdir(wide);
+    if (wide != buffer) free(wide);
+    return result;
+#else
+    return mkdir(path, 0700);
+#endif
+}
+
 int xxemul_host_file_rename(const char *source, const char *destination)
 {
 #if defined(_WIN32)
@@ -318,4 +367,67 @@ struct xx_io_device *xxemul_host_file_open(const char *path, const char *mode)
 #else
     return xx_io_file_open(path, mode);
 #endif
+}
+
+int xxemul_host_file_dos_attributes(const char *path, uint16_t *attributes, int set)
+{
+    const unsigned writable = 0x27u;
+    if (!path || !attributes || (set && (*attributes & ~writable))) return 0;
+#if defined(_WIN32)
+    wchar_t buffer[MAX_PATH];
+    wchar_t *wide = native_path(path, buffer, MAX_PATH);
+    if (!wide) return 0;
+    DWORD native = GetFileAttributesW(wide);
+    int ok = native != INVALID_FILE_ATTRIBUTES && (native & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)) == 0u;
+    if (ok && set) {
+        DWORD selected = (native & (FILE_ATTRIBUTE_TEMPORARY | FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED)) | *attributes;
+        ok = SetFileAttributesW(wide, selected ? selected : FILE_ATTRIBUTE_NORMAL) != 0;
+    } else if (ok) {
+        *attributes = (uint16_t)(native & (writable | FILE_ATTRIBUTE_DIRECTORY));
+    }
+    if (wide != buffer) free(wide);
+    return ok;
+#else
+    struct stat info;
+    if (lstat(path, &info) != 0 || (!S_ISDIR(info.st_mode) && !S_ISREG(info.st_mode))) return 0;
+    unsigned flags = S_ISDIR(info.st_mode) ? 0x10u : 0x20u;
+    const char *base = strrchr(path, '/');
+    if ((base ? base + 1 : path)[0] == '.') flags |= 2u;
+    if (!(info.st_mode & (S_IWUSR | S_IWGRP | S_IWOTH))) flags |= 1u;
+    if (set) {
+        if ((*attributes & 6u) != (flags & 6u)) return 0;
+        mode_t mode = *attributes & 1u ? info.st_mode & ~(mode_t)(S_IWUSR | S_IWGRP | S_IWOTH) : info.st_mode | S_IWUSR;
+        return chmod(path, mode) == 0;
+    }
+    *attributes = (uint16_t)flags;
+    return 1;
+#endif
+}
+
+int xxemul_host_dos_drive_space(const char *root, uint16_t *available, uint16_t *total)
+{
+    uint64_t total_bytes, available_bytes;
+    if (!root || !available || !total) return 0;
+#if defined(_WIN32)
+    wchar_t buffer[MAX_PATH];
+    wchar_t *wide = native_path(root, buffer, MAX_PATH);
+    ULARGE_INTEGER available_size, total_size;
+    if (!wide) return 0;
+    int ok = GetDiskFreeSpaceExW(wide, &available_size, &total_size, NULL) != 0;
+    if (wide != buffer) free(wide);
+    if (!ok) return 0;
+    available_bytes = available_size.QuadPart;
+    total_bytes = total_size.QuadPart;
+#else
+    struct statvfs info;
+    if (statvfs(root, &info) != 0) return 0;
+    uint64_t unit = info.f_frsize != 0u ? (uint64_t)info.f_frsize : (uint64_t)info.f_bsize;
+    uint64_t blocks = (uint64_t)info.f_blocks, free_blocks = (uint64_t)info.f_bavail;
+    total_bytes = unit && blocks > UINT64_MAX / unit ? UINT64_MAX : blocks * unit;
+    available_bytes = unit && free_blocks > UINT64_MAX / unit ? UINT64_MAX : free_blocks * unit;
+#endif
+    uint64_t total_clusters = total_bytes / 4096u, available_clusters = available_bytes / 4096u;
+    *total = (uint16_t)(total_clusters > UINT16_MAX ? UINT16_MAX : total_clusters);
+    *available = (uint16_t)(available_clusters > *total ? *total : available_clusters);
+    return 1;
 }

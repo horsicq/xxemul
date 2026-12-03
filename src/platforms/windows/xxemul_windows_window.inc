@@ -2,6 +2,10 @@
  * engine; queued input never substitutes a branch or a callback result. */
 static xxemul_status win_thread_yield(xxemul_windows *, xxemul_step_info *);
 static win_gui_object *win_device_target(xxemul_windows *process);
+static int win_device_contains(xxemul_windows *process, win_gui_object *root, win_gui_object *object);
+static int win_dialog_contains(xxemul_windows *p, uint64_t root, uint64_t handle);
+#define WIN_WINDOW_DISABLE_OPERATION 9u
+#define WIN_WINDOW_SEND_WAIT_STATE 4u
 static uint64_t win_window_handle(xxemul_windows *p, const win_gui_object *o)
 { return UINT64_C(0x10000) + (uint64_t)(o - p->gui_objects); }
 static win_gui_object *win_window_at(xxemul_windows *p, uint64_t h)
@@ -19,7 +23,7 @@ static win_gui_object *win_window_frame_object(xxemul_windows *p,const win_windo
 static win_window_frame *win_window_current(xxemul_windows *p)
 {
     win_window_frame *f=NULL; size_t i; uint32_t id=p->threads[p->thread_current].id;
-    for(i=0;i<WIN_WINDOW_FRAMES;i++)if(p->window_frames[i].active&&p->window_frames[i].owner_id==id&&(!f||p->window_frames[i].sequence>f->sequence))f=&p->window_frames[i];
+    for(i=0;i<WIN_WINDOW_FRAMES;i++)if(p->window_frames[i].active&&!p->window_frames[i].waiting_receiver&&p->window_frames[i].owner_id==id&&(!f||p->window_frames[i].sequence>f->sequence))f=&p->window_frames[i];
     return f;
 }
 static win_window_frame *win_window_request(xxemul_windows *p,uint64_t h,unsigned operation)
@@ -489,13 +493,50 @@ static xxemul_status win_window_cbt_apply(xxemul_windows *p,win_gui_object *o,ui
     memcpy(o->text,title,sizeof(title));
     return XXEMUL_STATUS_OK;
 }
+static unsigned win_window_thread_slot(const xxemul_windows *p, uint32_t id)
+{
+    for (unsigned i = 0u; i < WIN_MAX_THREADS; ++i)
+        if (p->threads[i].active && p->threads[i].id == id) return i;
+    return WIN_MAX_THREADS;
+}
+
+static int win_window_can_receive_send(xxemul_windows *p, unsigned slot, uint64_t handle)
+{
+    if (slot >= WIN_MAX_THREADS) return 0;
+    const win_thread_context *thread = &p->threads[slot];
+    uint64_t ip = thread->cpu.ip;
+    if (thread->suspended || (thread->blocked &&
+        ip != p->runtime_base + WIN_DIALOG_WAIT_OFFSET && ip != p->runtime_base + WIN_WINDOW_WAIT_OFFSET)) return 0;
+    const win_window_wait *wait = &p->window_waits[slot];
+    if (wait->active && !wait->quit_pending) return 1;
+    for (size_t i = 0u; i < WIN_GUI_DIALOGS; ++i) {
+        const win_dialog_frame *dialog = &p->dialogs[i];
+        if (dialog->active && !dialog->modeless && !dialog->ended && dialog->owner_id == thread->id &&
+            win_dialog_contains(p, dialog->handle, handle)) return 1;
+    }
+    return 0;
+}
+
+static void win_window_complete_send(xxemul_windows *p, uint32_t sender_id, uint64_t result, uint32_t error)
+{
+    unsigned slot = win_window_thread_slot(p, sender_id);
+    if (slot >= WIN_MAX_THREADS) return;
+    win_thread_context *sender = &p->threads[slot];
+    if (sender->blocked != WIN_WINDOW_SEND_WAIT_STATE) return;
+    sender->cpu.gpr[XXEMUL_X86_RAX] = win_word_size(p->emulator) == 8u ? result : (uint32_t)result;
+    if (error) sender->last_error = error;
+    sender->blocked = 0u;
+}
+
 static xxemul_status win_window_finish_result(xxemul_windows *p,win_window_frame *f,uint64_t result,xxemul_step_info *info)
 {
     xxemul_x86_state caller=f->caller;uint8_t width=win_word_size(p->emulator);
+    uint32_t sender_id = f->sender_id;
     if(f->data){win_allocation *a=win_find_allocation(p,f->data);if(a)a->active=0;}
     (void)win_store(p,win_current_teb(p)+(width==8u?0x68u:0x34u),4u,p->last_error);
     memset(f,0,sizeof(*f));p->emulator->x86=caller;
-    p->emulator->x86.gpr[0]=width==8u?result:(uint32_t)result;
+    if (sender_id) win_window_complete_send(p, sender_id, result, 0u);
+    else p->emulator->x86.gpr[0]=width==8u?result:(uint32_t)result;
     if(info)info->next_address=caller.ip;
     return XXEMUL_STATUS_OK;
 }
@@ -556,6 +597,16 @@ static int win_window_set_focus(xxemul_windows *p, uint64_t handle)
     if (previous) (void)win_window_post(p, previous, 0x0008u, handle, 0u); /* WM_KILLFOCUS */
     if (handle) (void)win_window_post(p, handle, 0x0007u, previous, 0u); /* WM_SETFOCUS */
     return 1;
+}
+
+static void win_window_disable_state(xxemul_windows *p, win_gui_object *window)
+{
+    window->style |= 0x08000000u; /* WS_DISABLED */
+    win_gui_object *focused = win_hwnd_at(p, win_window_focus_handle(p));
+    if (win_device_contains(p, window, focused)) (void)win_window_set_focus(p, 0u);
+    win_gui_object *captured = win_hwnd_at(p, p->gui_pressed_control);
+    if (captured && captured->generation == p->gui_pressed_generation &&
+        win_device_contains(p, window, captured)) p->gui_pressed_control = 0u;
 }
 
 static int win_window_show_activates(uint32_t command)
@@ -926,7 +977,21 @@ static xxemul_status win_window_return(xxemul_windows *p,xxemul_step_info *info)
         if(e->x86.gpr[r]!=f->caller.gpr[r])return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     }
     if(width==8u&&memcmp(e->x86.xmm[6],f->caller.xmm[6],10u*16u))return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    if(f->operation==7u){
+    if (f->operation == WIN_WINDOW_DISABLE_OPERATION) {
+        win_gui_object *window = win_window_frame_object(p, f);
+        if (!f->phase && window && !window->destroying) {
+            int changed = !(window->style & 0x08000000u);
+            win_window_disable_state(p, window);
+            if (changed && window->procedure) {
+                f->phase = 1u;
+                f->procedure = window->procedure;
+                f->message = 0x000au; /* WM_ENABLE, wParam FALSE */
+                return win_window_invoke(p, f, info);
+            }
+        }
+        result = f->result;
+    }
+    else if(f->operation==7u){
         /* The region transfer is committed before notification. A callback may
          * replace it or destroy the window; the outer frame never reinstalls it. */
         if(!f->phase&&win_window_at(p,f->handle)){
@@ -1039,6 +1104,104 @@ static xxemul_status win_window_return(xxemul_windows *p,xxemul_step_info *info)
     finished:
     return win_window_finish_result(p,f,result,info);
 }
+static int win_window_stock_button(const win_gui_object *object)
+{
+    static const uint16_t name[] = {'B', 'u', 't', 't', 'o', 'n', 0};
+    return object && !object->destroying &&
+        (object->class_ordinal == 0x80u ||
+         (!object->class_ordinal && win_reg_name_equal(object->class_name, name)));
+}
+
+static unsigned win_window_button_check_limit(const win_gui_object *button)
+{
+    if (!win_window_stock_button(button)) return 0u;
+    switch (button->style & 0x0fu) {
+    case 2u: case 3u: case 4u: case 9u:
+        return 1u; /* BS_CHECKBOX, BS_AUTOCHECKBOX, BS_RADIOBUTTON, BS_AUTORADIOBUTTON */
+    case 5u: case 6u:
+        return 2u; /* BS_3STATE, BS_AUTO3STATE */
+    default:
+        return 0u;
+    }
+}
+
+static void win_window_button_set_check(win_gui_object *button, uint64_t check)
+{
+    unsigned limit = win_window_button_check_limit(button);
+    if (!limit) return;
+    button->button_check_state = (uint8_t)(check < limit ? check : limit);
+    unsigned type = button->style & 0x0fu;
+    if (type == 4u || type == 9u) {
+        if (button->button_check_state) button->style |= 0x00010000u; /* WS_TABSTOP */
+        else button->style &= ~0x00010000u;
+    }
+}
+
+static int win_window_button_group_peer(const win_gui_object *button, const win_gui_object *peer)
+{
+    return peer->active && !peer->destroying && (peer->style & 0x40000000u) && peer->parent == button->parent;
+}
+
+static void win_window_button_auto_check(xxemul_windows *process, win_gui_object *button)
+{
+    unsigned type = button->style & 0x0fu;
+    if (type == 3u || type == 6u) {
+        win_window_button_set_check(button, (button->button_check_state + 1u) % (type == 3u ? 2u : 3u));
+        return;
+    }
+    if (type != 9u || !win_window_stock_button(button)) return;
+    uint64_t first = 0u, end = UINT64_MAX;
+    /* Creation order is the modeled sibling tab order. WS_GROUP starts the
+     * next group even when its first control is not a radio button. */
+    for (size_t i = 0; i < WIN_GUI_OBJECTS; ++i) {
+        win_gui_object *peer = &process->gui_objects[i];
+        if (!win_window_button_group_peer(button, peer) || !(peer->style & 0x00020000u)) continue;
+        if (peer->generation <= button->generation && peer->generation > first) first = peer->generation;
+        if (peer->generation > button->generation && peer->generation < end) end = peer->generation;
+    }
+    for (size_t i = 0; i < WIN_GUI_OBJECTS; ++i) {
+        win_gui_object *peer = &process->gui_objects[i];
+        unsigned peer_type = peer->style & 0x0fu;
+        if (peer != button && win_window_button_group_peer(button, peer) &&
+            peer->generation >= first && peer->generation < end && (peer_type == 4u || peer_type == 9u))
+            win_window_button_set_check(peer, 0u);
+    }
+    win_window_button_set_check(button, 1u);
+}
+
+static int win_window_button_message(win_gui_object *button, uint32_t message, uint64_t wparam, uint64_t *result)
+{
+    if (!win_window_stock_button(button)) return 0;
+    if (message == 0x00f0u) { /* BM_GETCHECK */
+        *result = win_window_button_check_limit(button) ? button->button_check_state : 0u;
+        return 1;
+    }
+    if (message == 0x00f1u) { /* BM_SETCHECK */
+        win_window_button_set_check(button, wparam);
+        *result = 0u;
+        return 1;
+    }
+    return 0;
+}
+
+static win_window_frame *win_window_button_notify(xxemul_windows *process, win_gui_object *button)
+{
+    /* A registered guest subclass can delegate to the stock Button procedure. */
+    if (!button || button->destroying || (button->style & 0x08000000u)) return NULL;
+    win_window_button_auto_check(process, button);
+    win_gui_object *parent = win_hwnd_at(process, button->parent);
+    if (!parent || parent->destroying || !parent->procedure || parent->owner_id != button->owner_id) return NULL;
+    win_window_frame *notification = win_window_request(process, button->parent, 3u);
+    if (notification) {
+        notification->message = 0x0111u; /* WM_COMMAND with BN_CLICKED */
+        notification->wparam = button->id & 0xffffu;
+        notification->lparam = win_window_handle(process, button);
+        notification->fixed_result = 1u;
+        notification->result = 0u;
+    }
+    return notification;
+}
+
 static win_gui_object *win_window_button_capture(xxemul_windows *process)
 {
     win_gui_object *button = win_hwnd_at(process, process->gui_pressed_control);
@@ -1082,18 +1245,7 @@ static int win_window_button_try_step(xxemul_windows *process, xxemul_step_info 
     case 0x0202u: /* WM_LBUTTONUP */
         if (button && button == captured) {
             process->gui_pressed_control = 0u;
-            win_gui_object *parent = win_hwnd_at(process, button->parent);
-            if (parent && !parent->destroying && parent->procedure && parent->owner_id == button->owner_id &&
-                !(button->style & 0x08000000u) && win_window_button_contains(button, lparam)) {
-                notification = win_window_request(process, button->parent, 3u);
-                if (notification) {
-                    notification->message = 0x0111u; /* WM_COMMAND with BN_CLICKED */
-                    notification->wparam = button->id & 0xffffu;
-                    notification->lparam = handle;
-                    notification->fixed_result = 1u;
-                    notification->result = 0u;
-                }
-            }
+            if (win_window_button_contains(button, lparam)) notification = win_window_button_notify(process, button);
         }
         break;
     case 0x001fu: /* WM_CANCELMODE */
@@ -1197,7 +1349,13 @@ static int win_window_call(xxemul_windows *p,const char *name,const uint64_t *ar
         if((flags&3u)!=3u){f=win_window_request(p,arg[0],6u);if(f){f->result=flags;f->phase=(flags&2u)?1u:0u;}}return 1;
     }
     if(win_prefix(name,"DefWindowProc")){
-        o=win_hwnd_at(p,arg[0]);if(!o){p->last_error=1400u;return 1;}if((uint32_t)arg[1]==0x81u)*result=1u;
+        o=win_hwnd_at(p,arg[0]);if(!o){p->last_error=1400u;return 1;}
+        if (win_window_button_message(o, (uint32_t)arg[1], arg[2], result)) return 1;
+        if ((uint32_t)arg[1] == 0x00f5u && win_window_stock_button(o)) { /* BM_CLICK */
+            (void)win_window_button_notify(p, o);
+            return 1;
+        }
+        if((uint32_t)arg[1]==0x81u)*result=1u;
         else if((uint32_t)arg[1]==0xcu||(uint32_t)arg[1]==0xdu||(uint32_t)arg[1]==0xeu||
                 (o->stock_procedure && ((uint32_t)arg[1]==0x30u||(uint32_t)arg[1]==0x31u)))
             return (*status=win_gui_message(p,arg[0],(uint32_t)arg[1],arg[2],arg[3],win_suffix(name,"W"),result)),1;
