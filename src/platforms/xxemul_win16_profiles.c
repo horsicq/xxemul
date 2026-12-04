@@ -49,7 +49,8 @@ static int equals_ignore_case(const char *left, const char *right)
     return *left == *right;
 }
 
-static size_t read_profile_value(char *contents, const char *section, const char *key, const char *fallback, uint8_t *target, size_t capacity)
+static size_t read_profile_value(char *contents, const char *section, const char *key, const char *fallback,
+                                 uint8_t *target, size_t capacity, int *found)
 {
     int active = 0, enumerate = !section || !key;
     size_t used = 0;
@@ -73,6 +74,7 @@ static size_t read_profile_value(char *contents, const char *section, const char
                 *separator = '\0';
                 name = trim(line);
                 if (key && equals_ignore_case(name, key)) {
+                    if (found) *found = 1;
                     char *text = trim(separator + 1u);
                     size_t length = strlen(text);
                     if (length >= 2u && ((text[0] == '"' && text[length - 1u] == '"') || (text[0] == '\'' && text[length - 1u] == '\''))) {
@@ -126,7 +128,50 @@ xxemul_status win16_read_profile_string(const xxemul_win16 *process, const uint8
     char *contents = NULL;
     xxemul_status status = read_profile_file(process, name, &contents);
     if (status != XXEMUL_STATUS_OK) return status;
-    *value = (uint32_t)read_profile_value(contents, section, key, fallback, target, capacity);
+    *value = (uint32_t)read_profile_value(contents, section, key, fallback, target, capacity, NULL);
     free(contents);
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_status win16_read_profile_integer(const xxemul_win16 *process, const uint8_t *args, uint32_t *value)
+{
+    uint32_t name_ptr = win16_u32(args), key_ptr = win16_u32(args + 6u), section_ptr = win16_u32(args + 10u);
+    const char *name = name_ptr ? win16_guest_string(process, name_ptr, NULL) : "WIN.INI";
+    const char *key = key_ptr ? win16_guest_string(process, key_ptr, NULL) : NULL;
+    const char *section = section_ptr ? win16_guest_string(process, section_ptr, NULL) : NULL;
+    if (!name || (key_ptr && !key) || (section_ptr && !section)) return XXEMUL_STATUS_ADDRESS_FAULT;
+
+    *value = win16_u16(args + 4u);
+    if (!section || !key) return XXEMUL_STATUS_OK;
+    char *contents = NULL;
+    xxemul_status status = read_profile_file(process, name, &contents);
+    if (status != XXEMUL_STATUS_OK) return status;
+    uint8_t text[64];
+    int found = 0;
+    read_profile_value(contents, section, key, "", text, sizeof(text), &found);
+    free(contents);
+    if (!found) return XXEMUL_STATUS_OK;
+
+    const char *digits = (const char *)text;
+    while (isspace((unsigned char)*digits)) ++digits;
+    int negative = *digits == '-';
+    if (*digits == '-' || *digits == '+') ++digits;
+    unsigned base = 10u;
+    if (*digits == '0') {
+        switch (tolower((unsigned char)digits[1])) {
+            case 'x': base = 16u; break;
+            case 'o': base = 8u; break;
+            case 'b': base = 2u; break;
+        }
+        if (base != 10u) digits += 2u;
+    }
+    uint16_t number = 0u;
+    while (*digits) {
+        unsigned c = (unsigned)tolower((unsigned char)*digits++);
+        unsigned digit = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10u : 16u;
+        if (digit >= base) break;
+        number = (uint16_t)(number * base + digit);
+    }
+    *value = negative ? (uint16_t)(0u - number) : number;
     return XXEMUL_STATUS_OK;
 }

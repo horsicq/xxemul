@@ -2,18 +2,28 @@
 #include "xxemul_win16_gdi.h"
 #include "xxemul_win16_dialogs.h"
 #include <stdlib.h>
+#include <string.h>
 
 enum {
     FIRST_DC_HANDLE = 0x0700,
     DESKTOP_WINDOW = 0x0101,
+    OWNED_DISPLAY_DC = UINT16_MAX,
     STOCK_WHITE_BRUSH = WIN16_STOCK_OBJECT_FIRST,
     STOCK_BLACK_PEN = WIN16_STOCK_OBJECT_FIRST + 7,
     STOCK_SYSTEM_FONT = WIN16_STOCK_OBJECT_FIRST + 13,
     SELECT_OBJECT = 45,
+    CREATE_DC = 53,
+    DELETE_DC = 68,
+    GET_DEVICE_CAPS = 80,
     GET_TEXT_EXTENT = 91,
+    GET_TEXT_METRICS = 93,
     LP_TO_DP = 99,
+    HORZRES = 8,
+    VERTRES = 10,
     CELL_WIDTH = 8,
-    CELL_HEIGHT = 16
+    CELL_HEIGHT = 16,
+    CELL_ASCENT = 12,
+    TEXT_METRIC_SIZE = 31
 };
 
 struct win16_invalid_window {
@@ -36,24 +46,53 @@ static win16_dc *get_dc_slot(xxemul_win16 *process, uint16_t handle)
     return dc->font ? dc : NULL;
 }
 
-uint16_t win16_get_dc(xxemul_win16 *process, uint16_t window)
+static int live_dc(const xxemul_win16 *process, const win16_dc *dc)
 {
-    if (!valid_window(process, window)) return 0u;
+    return dc && dc->font && (dc->window == OWNED_DISPLAY_DC || valid_window(process, dc->window));
+}
+
+static uint16_t allocate_dc(xxemul_win16 *process, uint16_t window)
+{
     for (unsigned index = 0; index < WIN16_DC_COUNT; ++index) {
         win16_dc *dc = &process->device_contexts[index];
-        if (dc->font && valid_window(process, dc->window)) continue;
+        if (live_dc(process, dc)) continue;
         *dc = (win16_dc){window, STOCK_WHITE_BRUSH, STOCK_BLACK_PEN, STOCK_SYSTEM_FONT};
         return (uint16_t)(FIRST_DC_HANDLE + index);
     }
     return 0u;
 }
 
+uint16_t win16_get_dc(xxemul_win16 *process, uint16_t window)
+{
+    return valid_window(process, window) ? allocate_dc(process, window) : 0u;
+}
+
 uint16_t win16_release_dc(xxemul_win16 *process, uint16_t window, uint16_t handle)
 {
     win16_dc *dc = get_dc_slot(process, handle);
-    if (!dc || dc->window != window) return 0u;
+    if (!dc || dc->window != window || window == OWNED_DISPLAY_DC) return 0u;
     *dc = (win16_dc){0};
     return 1u;
+}
+
+static int is_display_driver(const char *driver)
+{
+    const char *expected = "DISPLAY";
+    while (*expected && (*driver == *expected || *driver == *expected + ('a' - 'A'))) {
+        ++driver;
+        ++expected;
+    }
+    return !*driver && !*expected;
+}
+
+static xxemul_status create_display_dc(xxemul_win16 *process, const uint8_t *args, uint32_t *value)
+{
+    uint32_t driver_address = win16_u32(args + 12u);
+    if (!driver_address || win16_u32(args + 8u) || win16_u32(args + 4u) || win16_u32(args)) return XXEMUL_STATUS_OK;
+    const char *driver = win16_guest_string(process, driver_address, NULL);
+    if (!driver) return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (is_display_driver(driver)) *value = allocate_dc(process, OWNED_DISPLAY_DC);
+    return XXEMUL_STATUS_OK;
 }
 
 static uint16_t select_object(const xxemul_win16 *process, win16_dc *dc, uint16_t object)
@@ -75,17 +114,55 @@ static uint16_t select_object(const xxemul_win16 *process, win16_dc *dc, uint16_
     return previous;
 }
 
+static xxemul_status get_text_metrics(xxemul_win16 *process, uint32_t address, uint32_t *value)
+{
+    uint8_t *metrics = win16_guest_pointer(process, address, TEXT_METRIC_SIZE, 1);
+    if (!metrics) return XXEMUL_STATUS_ADDRESS_FAULT;
+    memset(metrics, 0, TEXT_METRIC_SIZE);
+    win16_put16(metrics, CELL_HEIGHT);
+    win16_put16(metrics + 2u, CELL_ASCENT);
+    win16_put16(metrics + 4u, CELL_HEIGHT - CELL_ASCENT);
+    win16_put16(metrics + 10u, CELL_WIDTH);
+    win16_put16(metrics + 12u, CELL_WIDTH);
+    win16_put16(metrics + 14u, 400u); /* Normal font weight. */
+    metrics[19] = ' ';
+    metrics[20] = 0xffu;
+    metrics[21] = '?';
+    metrics[22] = ' ';
+    metrics[23] = 0x30u; /* Fixed-pitch raster font in the modern family. */
+    win16_put16(metrics + 27u, 96u);
+    win16_put16(metrics + 29u, 96u);
+    *value = 1u;
+    return XXEMUL_STATUS_OK;
+}
+
 xxemul_status win16_gdi_dc_api(xxemul_win16 *process, uint16_t ordinal, const uint8_t *args, uint32_t *value)
 {
-    unsigned handle_offset = ordinal == SELECT_OBJECT ? 2u : 6u;
-    win16_dc *dc = get_dc_slot(process, win16_u16(args + handle_offset));
     *value = 0u;
-    if (!dc || !valid_window(process, dc->window)) return XXEMUL_STATUS_OK;
+    if (ordinal == CREATE_DC) return create_display_dc(process, args, value);
+    unsigned handle_offset = 6u;
+    if (ordinal == SELECT_OBJECT || ordinal == GET_DEVICE_CAPS) handle_offset = 2u;
+    if (ordinal == DELETE_DC) handle_offset = 0u;
+    if (ordinal == GET_TEXT_METRICS) handle_offset = 4u;
+    win16_dc *dc = get_dc_slot(process, win16_u16(args + handle_offset));
+    if (!live_dc(process, dc)) return XXEMUL_STATUS_OK;
+
+    if (ordinal == DELETE_DC) {
+        if (dc->window == OWNED_DISPLAY_DC) { *dc = (win16_dc){0}; *value = 1u; }
+        return XXEMUL_STATUS_OK;
+    }
+    if (ordinal == GET_DEVICE_CAPS) {
+        uint16_t cap = win16_u16(args);
+        if (cap == HORZRES) *value = WIN16_SCREEN_WIDTH;
+        if (cap == VERTRES) *value = WIN16_SCREEN_HEIGHT;
+        return XXEMUL_STATUS_OK;
+    }
 
     if (ordinal == SELECT_OBJECT) {
         *value = select_object(process, dc, win16_u16(args));
         return XXEMUL_STATUS_OK;
     }
+    if (ordinal == GET_TEXT_METRICS) return get_text_metrics(process, win16_u32(args), value);
 
     int16_t count = (int16_t)win16_u16(args);
     if (count < 0) return XXEMUL_STATUS_OK;
@@ -130,7 +207,7 @@ static void discard_invalid_window(xxemul_win16 *process, uint16_t handle)
 
 xxemul_status win16_invalidate_rect(xxemul_win16 *process, uint16_t window, uint32_t rect_address, int erase)
 {
-    int32_t rect[4] = {0, 0, 640, 480};
+    int32_t rect[4] = {0, 0, WIN16_SCREEN_WIDTH, WIN16_SCREEN_HEIGHT};
     if (!window) window = DESKTOP_WINDOW;
     if (window == process->window_handle) {
         rect[2] = process->window_width;

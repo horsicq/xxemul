@@ -271,6 +271,10 @@ target_link_libraries(xxemul
         ${CMAKE_DL_LIBS}
 )
 
+if(WIN32 AND XXEMUL_ENABLE_WINDOWS)
+    target_link_libraries(xxemul PRIVATE bcrypt)
+endif()
+
 if(NOT BUILD_SHARED_LIBS)
     target_compile_definitions(xxemul PUBLIC XXEMUL_STATIC)
 endif()

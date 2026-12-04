@@ -1280,8 +1280,20 @@ static const char *const win_export_names[] = {"LoadLibraryA",
                                                "GetShortPathNameW"};
 
 static const char *const win_extra_export_names[] = {
+    "?_type_info_dtor_internal_method@type_info@@QEAAXXZ",
+    "?terminate@@YAXXZ",
+    "CharToOemW",
+    "CloseServiceHandle",
+    "CoCreateInstance",
+    "ControlService",
+    "CreateErrorInfo",
+    "CreateServiceA",
+    "CreateToolbarEx",
     "DefDlgProcA",
     "DefDlgProcW",
+    "DefFrameProcW",
+    "DefMDIChildProcW",
+    "DeleteService",
     "DialogBoxIndirectParamA",
     "DialogBoxIndirectParamW",
     "CreateDialogIndirectParamW",
@@ -1289,17 +1301,91 @@ static const char *const win_extra_export_names[] = {
     "CallMsgFilterW",
     "CreateRectRgn",
     "CombineRgn",
+    "DrawTextExW",
+    "EnumChildWindows",
+    "EnumFontFamiliesExA",
+    "EnumFontsA",
+    "ExtCreatePen",
+    "FindWindowExW",
+    "FlatSB_GetScrollInfo",
+    "FlatSB_GetScrollPos",
+    "FlatSB_SetScrollInfo",
+    "FlatSB_SetScrollPos",
+    "FlatSB_SetScrollProp",
+    "FrameRgn",
+    "GetActiveObject",
+    "GetDiskFreeSpaceW",
+    "GetErrorInfo",
+    "GetFileVersionInfoSizeW",
+    "GetFileVersionInfoW",
+    "GetKeyNameTextW",
+    "GetKeyboardLayoutNameW",
+    "GetLogicalDrives",
+    "GetMenuItemInfoW",
+    "GetMenuStringW",
     "GetRgnBox",
     "GetRegionData",
+    "GetTextExtentPoint32W",
+    "GetTextMetricsW",
+    "HeapCompact",
+    "ImageList_SetImageCount",
+    "InitializeFlatSB",
+    "InsertMenuItemW",
+    "InsertMenuW",
+    "InterlockedCompareExchange",
+    "InterlockedExchangeAdd",
+    "InvalidateRgn",
+    "IsCharAlphaA",
+    "IsCharAlphaNumericA",
+    "IsDlgButtonChecked",
+    "LoadBitmapW",
+    "LoadKeyboardLayoutW",
+    "MapVirtualKeyW",
+    "MsgWaitForMultipleObjects",
+    "MsgWaitForMultipleObjectsEx",
+    "OpenSCManagerA",
+    "OpenServiceA",
+    "PolyPolyline",
+    "ProgIDFromCLSID",
     "PtInRegion",
     "GetWindowRgn",
     "AlphaBlend",
     "AddVectoredContinueHandler",
+    "RegFlushKey",
+    "RegisterClipboardFormatW",
     "RemoveVectoredContinueHandler",
+    "RtlMoveMemory",
+    "RtlUnwind2",
+    "RtlZeroMemory",
+    "ScrollWindowEx",
+    "SearchPathA",
+    "SetErrorInfo",
+    "SetKeyboardState",
+    "SetMenuItemInfoW",
+    "SetWindowsHookExW",
+    "SignalObjectAndWait",
+    "StartServiceA",
+    "SysStringByteLen",
     "UnhandledExceptionFilter",
     "RtlRaiseException",
     "RtlRaiseStatus",
     "NtRaiseException",
+    "UnionRect",
+    "UnrealizeObject",
+    "VarBoolFromStr",
+    "VarBstrFromBool",
+    "VarBstrFromCy",
+    "VarBstrFromDate",
+    "VarCyFromStr",
+    "VarDateFromStr",
+    "VarI4FromStr",
+    "VarNeg",
+    "VarNot",
+    "VarR8FromStr",
+    "VariantCopyInd",
+    "VerQueryValueW",
+    "VirtualQueryEx",
+    "WaitForMultipleObjectsEx",
     "ZwRaiseException",
     "NtContinue",
     "ZwContinue",
@@ -1858,6 +1944,8 @@ static const char *const win_extra_export_names[] = {
     "_CorExeMain",
 #endif
     "GetNativeSystemInfo",
+    "RegCreateKeyA",
+    "RegCreateKeyW",
     "RegOpenKeyA",
     "RegOpenKeyW",
     "GetSystemDirectoryA",
@@ -2269,7 +2357,8 @@ static uint8_t win_argument_count(const char *name)
         win_equal(name, "FileTimeToDosDateTime") || win_equal(name, "DosDateTimeToFileTime") || win_equal(name, "GetShortPathNameA") || win_equal(name, "OpenThread") ||
         win_equal(name, "SafeArrayCreate") || win_equal(name, "SafeArrayGetElement") || win_equal(name, "SafeArrayGetLBound") || win_equal(name, "SafeArrayGetUBound") ||
         win_equal(name, "SafeArrayPtrOfIndex") || win_equal(name, "SafeArrayPutElement") || win_equal(name, "GetWindowTextA") || win_equal(name, "OemToCharBuffA") ||
-        win_equal(name, "fseek") || win_equal(name, "RegOpenKeyA") || win_equal(name, "RegOpenKeyW"))
+        win_equal(name, "fseek") || win_equal(name, "RegOpenKeyA") || win_equal(name, "RegOpenKeyW") ||
+        win_equal(name, "RegCreateKeyA") || win_equal(name, "RegCreateKeyW"))
         return 3u;
     if (win_equal(name, "GetProcAddress") || win_equal(name, "AddVectoredExceptionHandler") || win_equal(name, "WaitForSingleObject") ||
         win_equal(name, "GetCurrentDirectoryA") || win_equal(name, "GetCurrentDirectoryW") || win_equal(name, "GetFileSize") || win_equal(name, "GetFileSizeEx") ||
@@ -2502,6 +2591,8 @@ typedef struct win_catalogue_export {
 static const win_catalogue_export win_catalogue_exports[] = {
     {"ntdll.dll", "RtlDecompressBuffer"},
     {"advapi32.dll", "RegCloseKey"},
+    {"advapi32.dll", "RegCreateKeyA"},
+    {"advapi32.dll", "RegCreateKeyW"},
     {"advapi32.dll", "RegCreateKeyExA"},
     {"advapi32.dll", "RegOpenKeyExA"},
     {"advapi32.dll", "RegQueryValueExA"},
@@ -3086,6 +3177,64 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"user32.dll", "LoadCursorW"},
     {"user32.dll", "GetProcessDefaultLayout"},
     {"user32.dll", "IsDialogMessageW"},
+    /* 2026-12-04: runtime GetProcAddress coverage (UPX Lock class) */
+    {"advapi32.dll", "CloseServiceHandle"},
+    {"advapi32.dll", "ControlService"},
+    {"advapi32.dll", "CreateServiceA"},
+    {"advapi32.dll", "DeleteService"},
+    {"advapi32.dll", "OpenSCManagerA"},
+    {"advapi32.dll", "OpenServiceA"},
+    {"advapi32.dll", "StartServiceA"},
+    {"comctl32.dll", "CreateToolbarEx"},
+    {"comctl32.dll", "FlatSB_GetScrollInfo"},
+    {"comctl32.dll", "FlatSB_GetScrollPos"},
+    {"comctl32.dll", "FlatSB_SetScrollInfo"},
+    {"comctl32.dll", "FlatSB_SetScrollPos"},
+    {"comctl32.dll", "FlatSB_SetScrollProp"},
+    {"comctl32.dll", "ImageList_SetImageCount"},
+    {"comctl32.dll", "InitializeFlatSB"},
+    {"gdi32.dll", "EnumFontFamiliesExA"},
+    {"gdi32.dll", "EnumFontsA"},
+    {"gdi32.dll", "ExtCreatePen"},
+    {"gdi32.dll", "FrameRgn"},
+    {"gdi32.dll", "PolyPolyline"},
+    {"gdi32.dll", "UnrealizeObject"},
+    {"msvcrt.dll", "?_type_info_dtor_internal_method@type_info@@QEAAXXZ"},
+    {"msvcrt.dll", "?terminate@@YAXXZ"},
+    {"ole32.dll", "ProgIDFromCLSID"},
+    {"oleaut32.dll", "CreateErrorInfo"},
+    {"oleaut32.dll", "GetActiveObject"},
+    {"oleaut32.dll", "GetErrorInfo"},
+    {"oleaut32.dll", "SetErrorInfo"},
+    {"oleaut32.dll", "VarBoolFromStr"},
+    {"oleaut32.dll", "VarBstrFromBool"},
+    {"oleaut32.dll", "VarBstrFromCy"},
+    {"oleaut32.dll", "VarBstrFromDate"},
+    {"oleaut32.dll", "VarCyFromStr"},
+    {"oleaut32.dll", "VarDateFromStr"},
+    {"oleaut32.dll", "VarI4FromStr"},
+    {"oleaut32.dll", "VarNeg"},
+    {"oleaut32.dll", "VarNot"},
+    {"oleaut32.dll", "VarR8FromStr"},
+    {"user32.dll", "DefFrameProcW"},
+    {"user32.dll", "DefMDIChildProcW"},
+    {"user32.dll", "DrawTextExW"},
+    {"user32.dll", "EnumChildWindows"},
+    {"user32.dll", "FindWindowExW"},
+    {"user32.dll", "GetMenuItemInfoW"},
+    {"user32.dll", "GetMenuStringW"},
+    {"user32.dll", "InsertMenuItemW"},
+    {"user32.dll", "InsertMenuW"},
+    {"user32.dll", "InvalidateRgn"},
+    {"user32.dll", "IsCharAlphaA"},
+    {"user32.dll", "IsCharAlphaNumericA"},
+    {"user32.dll", "LoadBitmapW"},
+    {"user32.dll", "LoadKeyboardLayoutW"},
+    {"user32.dll", "MapVirtualKeyW"},
+    {"user32.dll", "ScrollWindowEx"},
+    {"user32.dll", "SetKeyboardState"},
+    {"user32.dll", "SetMenuItemInfoW"},
+    {"user32.dll", "UnionRect"},
 };
 static int win_profile_module_equal(const char *module, const char *canonical)
 {
@@ -5248,6 +5397,18 @@ static uint32_t win_registry_call(xxemul_windows *process, const char *name, con
     uint16_t value_name[WIN_REG_NAME] = {0}, path[WIN_REG_PATH];
     size_t i, slot;
     uint32_t error;
+    if (strcmp(name, "RegCreateKeyA") == 0 || strcmp(name, "RegCreateKeyW") == 0) {
+        if (win_reg_root(arg[0]) >= 0) {
+            uint64_t first = 0u;
+            if (arg[1] && !win_load(process, arg[1], (uint8_t)(wide ? 2u : 1u), &first)) return 998u;
+            if (!first) {
+                if (!arg[2]) return 87u;
+                return win_store(process, arg[2], win_word_size(process->emulator), arg[0]) ? 0u : 998u;
+            }
+        }
+        uint64_t expanded[9] = {arg[0], arg[1], 0u, 0u, 0u, 0xf003fu, 0u, arg[2], 0u};
+        return win_registry_call(process, wide ? "RegCreateKeyExW" : "RegCreateKeyExA", expanded);
+    }
     if (strcmp(name, "RegOpenKeyA") == 0 || strcmp(name, "RegOpenKeyW") == 0) {
         uint64_t first = 0u;
         uint64_t expanded[5] = {arg[0], arg[1], 0u, 0xf003fu, arg[2]};
@@ -12077,7 +12238,8 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         }
         return XXEMUL_STATUS_OK;
     }
-    if (strcmp(name, "RegCreateKeyExA") == 0 || strcmp(name, "RegCreateKeyExW") == 0 || strcmp(name, "RegOpenKeyA") == 0 || strcmp(name, "RegOpenKeyW") == 0 ||
+    if (strcmp(name, "RegCreateKeyA") == 0 || strcmp(name, "RegCreateKeyW") == 0 || strcmp(name, "RegCreateKeyExA") == 0 || strcmp(name, "RegCreateKeyExW") == 0 ||
+        strcmp(name, "RegOpenKeyA") == 0 || strcmp(name, "RegOpenKeyW") == 0 ||
         strcmp(name, "RegOpenKeyExA") == 0 || strcmp(name, "RegOpenKeyExW") == 0 || strcmp(name, "RegQueryValueExA") == 0 || strcmp(name, "RegQueryValueExW") == 0 ||
         strcmp(name, "RegSetValueExA") == 0 || strcmp(name, "RegSetValueExW") == 0 || strcmp(name, "RegCloseKey") == 0) {
         *result = win_registry_call(process, name, arg);

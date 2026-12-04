@@ -88,6 +88,8 @@ struct xxemul_win16 {
     uint8_t selector_aliases[WIN16_GDT_SLOTS];
     uint8_t proc_thunks[WIN16_PROC_THUNK_COUNT];
     struct win16_property *window_properties;
+    struct win16_local_block *local_blocks;
+    uint16_t heap_start;
 };
 
 xxemul *xxemul_load_win16_ne(const uint8_t *image, size_t size, xxemul_status *status);
@@ -107,6 +109,7 @@ void win16_clear_window_properties(xxemul_win16 *process);
 void win16_clear_window_state_for(xxemul_win16 *process, uint16_t handle);
 xxemul_status win16_format_guest(const xxemul_win16 *process, uint32_t destination, uint32_t format, uint32_t arguments, uint32_t *value);
 xxemul_status win16_read_profile_string(const xxemul_win16 *process, const uint8_t *args, uint32_t *value);
+xxemul_status win16_read_profile_integer(const xxemul_win16 *process, const uint8_t *args, uint32_t *value);
 
 uint16_t win16_selector(unsigned slot);
 uint8_t *win16_slot_memory(const xxemul_win16 *process, unsigned slot);

@@ -290,7 +290,8 @@ xxemul *xxemul_load_win16_ne(const uint8_t *image, size_t size, xxemul_status *s
     }
     if (sp < 4u) goto fail;
     process->stack_top = sp;
-    process->local_next = data_segment ? (uint16_t)(ne.segment[data_segment - 1u].allocated - heap) : 0u;
+    process->heap_start = process->local_next =
+        data_segment ? (uint16_t)(ne.segment[data_segment - 1u].allocated - heap) : 0u;
     process->heap_limit = data_segment && heap ? (uint16_t)(ne.segment[data_segment - 1u].allocated - 1u) : 0u;
     const unsigned stack_slot = ss ? image_slot(ss) : WIN16_STACK_SLOT;
     if (!win16_load_register(process, XXEMUL_X86_CS, win16_selector(image_slot(cs))) ||

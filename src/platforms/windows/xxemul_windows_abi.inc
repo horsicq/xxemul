@@ -7,8 +7,21 @@ static uint8_t win_import_argument_count(const char *name)
     static const struct { const char *name; uint8_t count; } imports[] = {
         /* One-DWORD WINAPI calls dynamically resolved by Win32 installers. */
         {"SetDefaultDllDirectories", 1u}, /* kernel32.dll */
+        {"SetUserObjectInformationW", 4u}, /* user32.dll */
+        {"InitializeSecurityDescriptor", 2u}, /* advapi32.dll */
+        {"OpenThreadToken", 4u}, /* advapi32.dll */
+        {"CreateWellKnownSid", 4u}, /* advapi32.dll */
+        {"SetEntriesInAclW", 4u}, /* advapi32.dll */
         {"SetProcessDEPPolicy", 1u}, /* kernel32.dll */
         {"SetSearchPathMode", 1u}, /* kernel32.dll */
+        {"CreateMutexA", 3u}, /* kernel32.dll */
+        {"CreateMutexW", 3u}, /* kernel32.dll */
+        {"ReleaseMutex", 1u}, /* kernel32.dll */
+        {"NdrDllGetClassObject", 6u}, /* rpcrt4.dll */
+        {"StringFromGUID2", 3u}, /* ole32.dll */
+        {"StringFromCLSID", 2u}, /* ole32.dll */
+        {"StringFromIID", 2u}, /* ole32.dll */
+        {"VariantChangeType", 4u}, /* oleaut32.dll */
 
         /* Dynamically resolved during Win32 setup and user interface startup. */
         {"ChangeWindowMessageFilterEx", 4u}, /* user32.dll */
