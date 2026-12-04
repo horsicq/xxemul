@@ -1,0 +1,123 @@
+/* The process token describes a modeled local account, independent of the host. */
+static const uint8_t win_guest_account_sid[] = {
+    1u, 5u, 0u, 0u, 0u, 0u, 0u, 5u,
+    21u, 0u, 0u, 0u, 1u, 0u, 0u, 0u, 1u, 0u, 0u, 0u, 1u, 0u, 0u, 0u, 0xe8u, 0x03u, 0u, 0u
+};
+/* BUILTIN Users (S-1-5-32-545). */
+static const uint8_t win_guest_users_sid[] = {1u, 2u, 0u, 0u, 0u, 0u, 0u, 5u, 32u, 0u, 0u, 0u, 0x21u, 2u, 0u, 0u};
+#define WIN_ALLOCATED_SID_OWNER (UINT64_MAX - 4u)
+
+static xxemul_status win_account_get_name(xxemul_windows *process, const uint64_t *arg, int user, int wide, uint64_t *result)
+{
+    const char *name = user ? "Default" : "CXEMUL";
+    size_t size = strlen(name) + 1u;
+    uint8_t bytes[16] = {0};
+    uint64_t capacity;
+    if (!arg[1] || !win_load(process, arg[1], 4u, &capacity)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (!arg[0] || capacity < size) {
+        if (!win_store(process, arg[1], 4u, size)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        process->last_error = user ? 122u : 111u;
+        return XXEMUL_STATUS_OK;
+    }
+    if (wide) for (size_t i = 0u; i < size; ++i) bytes[i * 2u] = (uint8_t)name[i];
+    if (!win_write(process, arg[0], wide ? (const void *)bytes : (const void *)name, wide ? size * 2u : size) ||
+        !win_store(process, arg[1], 4u, user ? size : size - 1u)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    *result = 1u;
+    return XXEMUL_STATUS_OK;
+}
+
+static xxemul_status win_account_token_information(xxemul_windows *process, const uint64_t *arg, uint64_t *result)
+{
+    uint8_t width = win_word_size(process->emulator);
+    int groups = arg[1] == 2u;
+    size_t entry = groups ? width : 0u;
+    size_t header_size = entry + 2u * width;
+    const uint8_t *sid = groups ? win_guest_users_sid : win_guest_account_sid;
+    size_t sid_size = groups ? sizeof(win_guest_users_sid) : sizeof(win_guest_account_sid);
+    size_t size = header_size + sid_size;
+    if (!arg[4] || !win_store(process, arg[4], 4u, size)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (!arg[2] || arg[3] < size) {
+        process->last_error = 122u; /* ERROR_INSUFFICIENT_BUFFER */
+        return XXEMUL_STATUS_OK;
+    }
+    if (!xxemul_windows_memory_access(process, arg[2], size, 1u, 0) ||
+        (groups && !win_store(process, arg[2], width, 1u)) ||
+        !win_store(process, arg[2] + entry, width, arg[2] + header_size) ||
+        !win_store(process, arg[2] + entry + width, width, groups ? 7u : 0u) ||
+        !win_write(process, arg[2] + header_size, sid, sid_size))
+        return XXEMUL_STATUS_ADDRESS_FAULT;
+    *result = 1u;
+    return XXEMUL_STATUS_OK;
+}
+
+static xxemul_status win_account_sid_allocate(xxemul_windows *process, const uint64_t *arg, uint64_t *result)
+{
+    uint8_t sid[40] = {1u};
+    uint8_t width = win_word_size(process->emulator);
+    if (arg[1] > 8u) {
+        process->last_error = 87u;
+        return XXEMUL_STATUS_OK;
+    }
+    if (!win_read(process, arg[0], sid + 2u, 6u) || !xxemul_windows_memory_access(process, arg[10], width, 1u, 0))
+        return XXEMUL_STATUS_ADDRESS_FAULT;
+    sid[1] = (uint8_t)arg[1];
+    for (unsigned i = 0u; i < sid[1]; ++i) win_put32(sid + 8u + 4u * i, (uint32_t)arg[2u + i]);
+    size_t size = 8u + 4u * sid[1];
+    uint64_t address = win_heap_alloc(process, size);
+    if (!address) {
+        process->last_error = 8u;
+        return XXEMUL_STATUS_OK;
+    }
+    win_allocation *allocation = win_find_allocation(process, address);
+    allocation->heap_owner = WIN_ALLOCATED_SID_OWNER;
+    if (!win_write(process, address, sid, size) || !win_store(process, arg[10], width, address)) {
+        allocation->active = 0u;
+        return XXEMUL_STATUS_ADDRESS_FAULT;
+    }
+    *result = 1u;
+    return XXEMUL_STATUS_OK;
+}
+
+static xxemul_status win_account_sid_equal(xxemul_windows *process, const uint64_t *arg, uint64_t *result)
+{
+    uint8_t first[68], second[68];
+    if (!arg[0] || !arg[1]) return XXEMUL_STATUS_OK;
+    if (!win_read(process, arg[0], first, 8u) || !win_read(process, arg[1], second, 8u)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (first[0] != 1u || second[0] != 1u || first[1] > 15u || memcmp(first, second, 8u)) return XXEMUL_STATUS_OK;
+    size_t size = 4u * first[1];
+    if (size && (!win_read(process, arg[0] + 8u, first + 8u, size) || !win_read(process, arg[1] + 8u, second + 8u, size)))
+        return XXEMUL_STATUS_ADDRESS_FAULT;
+    *result = memcmp(first + 8u, second + 8u, size) == 0;
+    return XXEMUL_STATUS_OK;
+}
+
+static xxemul_status win_account_lookup_sid(xxemul_windows *process, const uint64_t *arg, int wide, uint64_t *result)
+{
+    static const char name[] = "Default", domain[] = "CXEMUL";
+    static const uint8_t wide_name[] = {'D', 0, 'e', 0, 'f', 0, 'a', 0, 'u', 0, 'l', 0, 't', 0, 0, 0};
+    static const uint8_t wide_domain[] = {'C', 0, 'X', 0, 'E', 0, 'M', 0, 'U', 0, 'L', 0, 0, 0};
+    uint8_t sid[sizeof(win_guest_account_sid)];
+    uint64_t name_capacity, domain_capacity;
+    if (!arg[1] || !win_read(process, arg[1], sid, 8u) ||
+        !win_load(process, arg[3], 4u, &name_capacity) || !win_load(process, arg[5], 4u, &domain_capacity))
+        return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (sid[1] == win_guest_account_sid[1] && !win_read(process, arg[1] + 8u, sid + 8u, sizeof(sid) - 8u))
+        return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (arg[0] || sid[1] != win_guest_account_sid[1] || memcmp(sid, win_guest_account_sid, sizeof(sid))) {
+        process->last_error = 1332u; /* ERROR_NONE_MAPPED */
+        return XXEMUL_STATUS_OK;
+    }
+    if (!arg[2] || !arg[4] || name_capacity < sizeof(name) || domain_capacity < sizeof(domain)) {
+        if (!win_store(process, arg[3], 4u, sizeof(name)) || !win_store(process, arg[5], 4u, sizeof(domain)))
+            return XXEMUL_STATUS_ADDRESS_FAULT;
+        process->last_error = 122u;
+        return XXEMUL_STATUS_OK;
+    }
+    if (!win_write(process, arg[2], wide ? (const void *)wide_name : (const void *)name, wide ? sizeof(wide_name) : sizeof(name)) ||
+        !win_write(process, arg[4], wide ? (const void *)wide_domain : (const void *)domain, wide ? sizeof(wide_domain) : sizeof(domain)) ||
+        !win_store(process, arg[3], 4u, sizeof(name) - 1u) || !win_store(process, arg[5], 4u, sizeof(domain) - 1u) ||
+        !win_store(process, arg[6], 4u, 1u)) /* SidTypeUser */
+        return XXEMUL_STATUS_ADDRESS_FAULT;
+    *result = 1u;
+    return XXEMUL_STATUS_OK;
+}
