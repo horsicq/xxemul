@@ -253,6 +253,22 @@ uint16_t xxemul_host_resolve(const char *root, const char *guest, char *host, si
 }
 
 #if defined(_WIN32)
+static int host_native_bytes(const wchar_t *path, char *out, size_t capacity)
+{
+    int capacity_bytes = capacity > INT_MAX ? INT_MAX : (int)capacity;
+    if (!capacity_bytes || !WideCharToMultiByte(CP_ACP, 0, path, -1, out, capacity_bytes, NULL, NULL)) return 0;
+    wchar_t buffer[MAX_PATH];
+    wchar_t *roundtrip = native_path(out, buffer, MAX_PATH);
+    int matches = roundtrip && wcscmp(path, roundtrip) == 0;
+    if (roundtrip != buffer) free(roundtrip);
+    return matches;
+}
+
+static UINT host_dos_input_codepage(const char *path)
+{
+    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0) ? CP_UTF8 : CP_ACP;
+}
+
 static int host_root_path_windows(char *root, size_t capacity, const char *workdir, UINT codepage)
 {
     wchar_t buffer[MAX_PATH];
@@ -264,13 +280,7 @@ static int host_root_path_windows(char *root, size_t capacity, const char *workd
     size_t length = wcslen(absolute);
     while (length > 3u && (absolute[length - 1u] == L'\\' || absolute[length - 1u] == L'/')) absolute[--length] = L'\0';
 
-    int capacity_bytes = capacity > INT_MAX ? INT_MAX : (int)capacity;
-    int matches = 0;
-    if (capacity_bytes && WideCharToMultiByte(CP_ACP, 0, absolute, -1, root, capacity_bytes, NULL, NULL)) {
-        wide = native_path(root, buffer, MAX_PATH);
-        matches = wide && wcscmp(absolute, wide) == 0;
-        if (wide != buffer) free(wide);
-    }
+    int matches = host_native_bytes(absolute, root, capacity);
     free(absolute);
     return matches && xxemul_host_path_kind(root) == 2;
 }
@@ -304,10 +314,26 @@ int xxemul_host_dos_root_path(char *root, size_t capacity, const char *workdir)
 #if defined(_WIN32)
     /* A valid UTF-8 spelling identifies one directory, even if it is missing
      * or cannot be represented in the native code page used by DOS services. */
-    UINT codepage = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, workdir, -1, NULL, 0) ? CP_UTF8 : CP_ACP;
-    return host_root_path_windows(root, capacity, workdir, codepage);
+    return host_root_path_windows(root, capacity, workdir, host_dos_input_codepage(workdir));
 #else
     return xxemul_host_root_path(root, capacity, workdir);
+#endif
+}
+
+int xxemul_host_dos_filename(char *target, size_t capacity, const char *name)
+{
+#if defined(_WIN32)
+    wchar_t buffer[MAX_PATH];
+    wchar_t *wide = native_path_with_codepage(name, buffer, MAX_PATH, host_dos_input_codepage(name));
+    if (!wide) return 0;
+    int matches = host_native_bytes(wide, target, capacity);
+    if (wide != buffer) free(wide);
+    return matches;
+#else
+    size_t length = strlen(name);
+    if (length >= capacity) return 0;
+    memcpy(target, name, length + 1u);
+    return 1;
 #endif
 }
 

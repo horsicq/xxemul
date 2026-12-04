@@ -97,7 +97,8 @@ static int compare_records(const void *left, const void *right)
     return strcmp((const char *)left + 0x1e, (const char *)right + 0x1e);
 }
 
-static uint16_t collect_entries(win16_search *search, const char *directory, const uint8_t pattern[11], uint16_t attributes)
+static uint16_t collect_entries(const xxemul_win16 *process, win16_search *search, const char *directory,
+                                const uint8_t pattern[11], uint16_t attributes)
 {
     uint16_t error = 0u;
     char host[4096];
@@ -108,11 +109,12 @@ static uint16_t collect_entries(win16_search *search, const char *directory, con
     if (handle == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND ? 18u : 3u;
     do {
         uint16_t flags = (uint16_t)(info.dwFileAttributes & 0x37u);
-        if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || !matches_entry(info.cFileName, pattern, flags, attributes)) continue;
+        const char *name = win16_directory_entry_name(process, directory, info.cFileName);
+        if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || !matches_entry(name, pattern, flags, attributes)) continue;
         FILETIME local;
         uint16_t date = 0u, clock = 0u;
         if (FileTimeToLocalFileTime(&info.ftLastWriteTime, &local)) FileTimeToDosDateTime(&local, &date, &clock);
-        error = append_result(search, info.cFileName, flags, clock, date, info.nFileSizeHigh ? UINT32_MAX : info.nFileSizeLow);
+        error = append_result(search, name, flags, clock, date, info.nFileSizeHigh ? UINT32_MAX : info.nFileSizeLow);
     } while (!error && FindNextFileA(handle, &info));
     if (!error && GetLastError() != ERROR_NO_MORE_FILES) error = 5u;
     FindClose(handle);
@@ -128,7 +130,8 @@ static uint16_t collect_entries(win16_search *search, const char *directory, con
         uint16_t flags = S_ISDIR(info.st_mode) ? 0x10u : 0x20u;
         if (!(info.st_mode & S_IWUSR)) flags |= 1u;
         if (entry->d_name[0] == '.') flags |= 2u;
-        if (!matches_entry(entry->d_name, pattern, flags, attributes)) continue;
+        const char *name = win16_directory_entry_name(process, directory, entry->d_name);
+        if (!matches_entry(name, pattern, flags, attributes)) continue;
         struct tm local;
         uint16_t date = 0u, clock = 0u;
         if (localtime_r(&info.st_mtime, &local) && local.tm_year >= 80 && local.tm_year <= 207) {
@@ -136,7 +139,7 @@ static uint16_t collect_entries(win16_search *search, const char *directory, con
             clock = (uint16_t)((local.tm_hour << 11) | (local.tm_min << 5) | (local.tm_sec / 2));
         }
         uint32_t size = (uint64_t)info.st_size > UINT32_MAX ? UINT32_MAX : (uint32_t)info.st_size;
-        error = append_result(search, entry->d_name, flags, clock, date, size);
+        error = append_result(search, name, flags, clock, date, size);
     }
     closedir(handle);
 #endif
@@ -171,7 +174,7 @@ uint16_t win16_find_first(xxemul_win16 *process, const char *path, uint16_t attr
     win16_search *search = calloc(1, sizeof(*search));
     if (!search) return 8u;
     search->dta = dta;
-    error = collect_entries(search, directory, pattern, attributes);
+    error = collect_entries(process, search, directory, pattern, attributes);
     if (error || !search->count) {
         discard_search(&search);
         return error ? error : 18u;

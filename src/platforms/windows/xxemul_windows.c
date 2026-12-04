@@ -1761,6 +1761,7 @@ static const char *const win_extra_export_names[] = {
     "_set_app_type",
     "_set_invalid_parameter_handler",
     "_set_new_mode",
+    "_setmbcp",
     "_setmode",
     "_sopen",
     "_stat64",

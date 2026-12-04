@@ -49,6 +49,8 @@ struct xxemul_win16 {
     xx_io_device *files[WIN16_MAX_FILES];
     char workdir[4096];
     char image_path[260];
+    char image_long_path[260];
+    const struct xxemul_win16 *parent_task;
     char error[512];
     char module_name[256];
     uint8_t segment_locks[WIN16_GDT_SLOTS];
@@ -97,6 +99,7 @@ uint16_t xxemul_win16_exec_child(xxemul_win16 *process, const char *command, uin
 int xxemul_win16_step_child(xxemul_win16 *process, xxemul_status *status);
 xxemul_win16 *xxemul_win16_focused_task(const xxemul *emulator);
 uint16_t win16_resolve_path(const xxemul_win16 *process, const char *path, char *host, size_t capacity, int mode);
+const char *win16_directory_entry_name(const xxemul_win16 *process, const char *host_directory, const char *name);
 uint16_t win16_find_first(xxemul_win16 *process, const char *path, uint16_t attrs, uint32_t dta, uint8_t record[43]);
 uint16_t win16_find_next(xxemul_win16 *process, uint32_t dta, uint8_t record[43]);
 void win16_find_destroy(xxemul_win16 *process);

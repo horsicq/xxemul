@@ -91,20 +91,6 @@ static void set_command_tail(xxemul_win16 *task, const char *tail)
     task->command_offset = length ? 0x81u : 0x80u;
 }
 
-static void set_image_path(xxemul_win16 *task, const char *path)
-{
-    memcpy(task->image_path, path, strlen(path) + 1);
-    uint8_t *environment = win16_slot_memory(task, WIN16_ENV_SLOT);
-    size_t end = 0;
-    while (end + 4 + sizeof(task->image_path) <= WIN16_SEGMENT_SIZE) {
-        if (!environment[end] && !environment[end + 1]) {
-            memcpy(environment + end + 4, path, strlen(path) + 1);
-            break;
-        }
-        ++end;
-    }
-}
-
 uint16_t xxemul_win16_exec_child(xxemul_win16 *parent, const char *command, uint16_t show)
 {
     if (!command) return WIN16_EXEC_BAD_FORMAT;
@@ -123,6 +109,7 @@ uint16_t xxemul_win16_exec_child(xxemul_win16 *parent, const char *command, uint
     xxemul *child = open_child_image(resolved, &error);
     if (!child) return error;
 
+    child->win16->parent_task = parent;
     const char *argv[] = {program};
     xxemul_status status = xxemul_start_process(child, XXEMUL_IMAGE_WINDOWS_NE, program, parent->workdir, 1, argv);
     if (status != XXEMUL_STATUS_OK) {
@@ -134,7 +121,6 @@ uint16_t xxemul_win16_exec_child(xxemul_win16 *parent, const char *command, uint
     child->win16->task_depth = (uint16_t)(parent->task_depth + 1);
     child->win16->show_command = show;
     set_command_tail(child->win16, tail);
-    set_image_path(child->win16, program);
     parent->child = child;
     return win16_selector(child->win16->instance_slot);
 }

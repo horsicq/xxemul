@@ -367,13 +367,146 @@ static uint32_t tick_count(xxemul_win16 *process)
     return (uint32_t)process->clock_elapsed_ms;
 }
 
+static int dos_separator(char character)
+{
+    return character == '\\' || character == '/';
+}
+
+static const char *path_basename(const char *path)
+{
+    const char *base = path;
+    for (const char *p = path; *p; ++p) if (dos_separator(*p) || *p == ':') base = p + 1;
+    return base;
+}
+
+static const xxemul_win16 *image_alias_owner(const xxemul_win16 *process, const char *path)
+{
+    for (; process; process = process->parent_task) {
+        if (*process->image_long_path && equal_name(process->image_path, path)) return process;
+    }
+    return NULL;
+}
+
+static const char *mounted_path_suffix(const xxemul_win16 *process, const char *host_path)
+{
+    const char *relative = host_path + strlen(process->workdir);
+    while (dos_separator(*relative)) ++relative;
+    return relative;
+}
+
+static unsigned host_name_character(char c)
+{
+    if (dos_separator(c)) return '\\';
+#ifdef _WIN32
+    return upper((uint8_t)c);
+#else
+    return (uint8_t)c;
+#endif
+}
+
+const char *win16_directory_entry_name(const xxemul_win16 *process, const char *host_directory, const char *name)
+{
+    const char *directory = mounted_path_suffix(process, host_directory);
+    const size_t length = strlen(directory);
+    for (; process; process = process->parent_task) {
+        if (!*process->image_long_path) continue;
+        const char *path = process->image_long_path + 3u;
+        const char *base = path_basename(path);
+        const size_t prefix = (size_t)(base - path);
+        if ((prefix ? prefix - 1u : 0u) != length) continue;
+#ifdef _WIN32
+        if (!equal_name(base, name)) continue;
+#else
+        if (strcmp(base, name) != 0) continue;
+#endif
+        size_t i = 0;
+        while (i < length && host_name_character(path[i]) == host_name_character(directory[i])) ++i;
+        if (i == length) return path_basename(process->image_path);
+    }
+    return name;
+}
+
+static size_t short_name_part(char *out, size_t capacity, const char *first, const char *end)
+{
+    size_t length = 0;
+    while (first != end && length + 1u < capacity) {
+        unsigned c = upper((uint8_t)*first++);
+        if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || strchr("_$!#%&-{}()@'`^~", (int)c))
+            out[length++] = (char)c;
+    }
+    out[length] = '\0';
+    return length;
+}
+
+static void set_image_path(xxemul_win16 *process, const char *path)
+{
+    memcpy(process->image_path, path, strlen(path) + 1u);
+    process->image_long_path[0] = '\0';
+    const char *base = path_basename(path);
+    uint8_t fields[11];
+    if (xxemul_host_dos_short_pattern(base, fields, 0) && !strpbrk(base, "+,;=[]")) return;
+
+    char host[sizeof(process->workdir)];
+    if (xxemul_host_resolve(process->workdir, path, host, sizeof(host), 0)) return;
+    const char *relative = mounted_path_suffix(process, host);
+    size_t relative_length = strlen(relative);
+    char long_path[sizeof(process->image_path)] = "C:\\";
+    if (relative_length >= sizeof(long_path) - 3u) return;
+    for (size_t i = 0; i <= relative_length; ++i) long_path[3u + i] = dos_separator(relative[i]) ? '\\' : relative[i];
+    for (const xxemul_win16 *parent = process->parent_task; parent; parent = parent->parent_task) {
+#ifdef _WIN32
+        if (equal_name(parent->image_long_path, long_path)) {
+#else
+        if (strcmp(parent->image_long_path, long_path) == 0) {
+#endif
+            memcpy(process->image_path, parent->image_path, strlen(parent->image_path) + 1u);
+            return;
+        }
+    }
+
+    const char *end = base + strlen(base);
+    const char *dot = strrchr(base, '.');
+    char stem[7], extension[4];
+    size_t stem_length = short_name_part(stem, sizeof(stem), base, dot ? dot : end);
+    if (!stem_length) { memcpy(stem, "_", 2u); stem_length = 1u; }
+    short_name_part(extension, sizeof(extension), dot ? dot + 1u : end, end);
+
+    char candidate[sizeof(process->image_path)];
+    size_t directory_length = (size_t)(base - path), capacity = sizeof(candidate) - directory_length;
+    memcpy(candidate, path, directory_length);
+    /* Reserve a guest name for this executable without creating an entry on the host. */
+    for (unsigned index = 1; index <= 9999u; ++index) {
+        int prefix_limit = index < 10u ? 6 : index < 100u ? 5 : index < 1000u ? 4 : 3;
+        int prefix = stem_length < (size_t)prefix_limit ? (int)stem_length : prefix_limit;
+        int length = snprintf(candidate + directory_length, capacity, "%.*s~%u%s%s", prefix, stem, index,
+                              *extension ? "." : "", extension);
+        if (length < 0 || (size_t)length >= capacity) return;
+        if (image_alias_owner(process->parent_task, candidate) ||
+            xxemul_host_resolve(process->workdir, candidate, host, sizeof(host), XXEMUL_HOST_RESOLVE_ENTRY) != 2u) continue;
+
+        memcpy(process->image_long_path, long_path, strlen(long_path) + 1u);
+        memcpy(process->image_path, candidate, directory_length + (size_t)length + 1u);
+        return;
+    }
+}
+
 xxemul_status xxemul_win16_start(xxemul_win16 *process, const char *path, const char *workdir, int argc, const char *const *argv)
 {
-    if (process->started || !xxemul_host_dos_root_path(process->workdir, sizeof(process->workdir), workdir)) return XXEMUL_STATUS_INVALID_ARGUMENT;
-    const char *base = path;
-    for (const char *p = path; *p; ++p) if (*p == '/' || *p == '\\') base = p + 1;
-    if (!*base || strlen(base) + 4u > sizeof(process->image_path)) return XXEMUL_STATUS_INVALID_ARGUMENT;
-    snprintf(process->image_path, sizeof(process->image_path), "C:\\%s", base);
+    if (process->started) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (process->parent_task) {
+        if (strlen(path) >= sizeof(process->image_path)) return XXEMUL_STATUS_INVALID_ARGUMENT;
+        memcpy(process->workdir, process->parent_task->workdir, strlen(process->parent_task->workdir) + 1u);
+        set_image_path(process, path);
+    } else {
+        if (!xxemul_host_dos_root_path(process->workdir, sizeof(process->workdir), workdir)) return XXEMUL_STATUS_INVALID_ARGUMENT;
+        const char *base = path_basename(path);
+        char guest_path[sizeof(process->image_path)];
+        char native_base[sizeof(guest_path) - 3u];
+        if (xxemul_host_dos_filename(native_base, sizeof(native_base), base)) base = native_base;
+        if (!*base || strlen(base) + 4u > sizeof(guest_path)) return XXEMUL_STATUS_INVALID_ARGUMENT;
+        snprintf(guest_path, sizeof(guest_path), "C:\\%s", base);
+        set_image_path(process, guest_path);
+    }
 
     uint8_t *psp = win16_slot_memory(process, WIN16_PSP_SLOT);
     uint8_t *environment = win16_slot_memory(process, WIN16_ENV_SLOT);
@@ -475,11 +608,6 @@ static xxemul_status api_return(xxemul_win16 *process, const uint8_t *frame, uns
     return XXEMUL_STATUS_OK;
 }
 
-static int dos_separator(char character)
-{
-    return character == '\\' || character == '/';
-}
-
 static uint16_t normalize_path(const xxemul_win16 *process, const char *path, char *normalized, size_t capacity)
 {
     if (!process->started || !path || !*path) return 3u;
@@ -521,7 +649,9 @@ uint16_t win16_resolve_path(const xxemul_win16 *process, const char *path, char 
 {
     char normalized[263] = "C:\\";
     uint16_t error = normalize_path(process, path, normalized + 3u, sizeof(normalized) - 3u);
-    return error ? error : xxemul_host_resolve(process->workdir, normalized, host, capacity, mode);
+    if (error) return error;
+    const xxemul_win16 *owner = image_alias_owner(process, normalized);
+    return xxemul_host_resolve(process->workdir, owner ? owner->image_long_path : normalized, host, capacity, mode);
 }
 
 static uint16_t make_guest_directory(const xxemul_win16 *process, const char *path)
@@ -588,12 +718,13 @@ static uint16_t module_handle(const xxemul_win16 *process, uint32_t address)
     }
     const char *name = guest_string(process, address, NULL);
     if (!name) return 0u;
-    const char *base = name;
-    for (const char *p = name; *p; ++p) if (*p == '\\' || *p == '/' || *p == ':') base = p + 1;
+    const char *base = path_basename(name);
     if (equal_name(base, "KERNEL") || equal_name(base, "KERNEL.EXE") || equal_name(base, "KRNL386.EXE") || equal_name(base, "KRNL286.EXE")) return KERNEL_MODULE;
     if (equal_name(base, "USER") || equal_name(base, "USER.EXE")) return USER_MODULE;
     if (equal_name(base, "GDI") || equal_name(base, "GDI.EXE")) return GDI_MODULE;
-    if (equal_name(base, process->image_path + 3u) || (*process->module_name && equal_name(base, process->module_name))) return instance;
+    if (equal_name(base, path_basename(process->image_path)) ||
+        (*process->image_long_path && equal_name(base, path_basename(process->image_long_path))) ||
+        (*process->module_name && equal_name(base, process->module_name))) return instance;
     return 0u;
 }
 
