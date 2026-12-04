@@ -75,6 +75,24 @@ static xxemul_status win_drive_space_call(xxemul_windows *process, const char *n
     int drive_type = win_prefix(name, "GetDriveType");
 
     *result = 0u;
+    if (win_prefix(name, "GetLogicalDriveStrings")) {
+        static const uint8_t drives_a[] = {'C', ':', '\\', 0, 0};
+        static const uint8_t drives_w[] = {'C', 0, ':', 0, '\\', 0, 0, 0, 0, 0};
+        int wide = win_suffix(name, "W");
+        error = win_drive_root_status(process, 'C');
+        if (error) process->last_error = error;
+        else if ((uint32_t)arg[0] < sizeof(drives_a)) *result = sizeof(drives_a);
+        else {
+            size_t bytes = wide ? sizeof(drives_w) : sizeof(drives_a);
+            if (!win_memory_span(process, arg[1], bytes) ||
+                !xxemul_windows_memory_access(process, arg[1], bytes, 1u, 0))
+                process->last_error = 998u;
+            else if (!win_write(process, arg[1], wide ? drives_w : drives_a, bytes))
+                return XXEMUL_STATUS_ADDRESS_FAULT;
+            else *result = sizeof(drives_a) - 1u;
+        }
+        return XXEMUL_STATUS_OK;
+    }
     if (strcmp(name, "GetLogicalDrives") == 0) {
         error = win_drive_root_status(process, 'C');
         if (error) process->last_error = error;

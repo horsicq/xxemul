@@ -23,7 +23,9 @@ typedef struct win16_dialog_template {
     win16_dialog_control controls[255];
 } win16_dialog_template;
 
-/* Index dialog, string, icon and group-icon resources. */
+enum { WIN16_RT_BITMAP = 2 };
+
+/* Index bitmap, dialog, string, icon and group-icon resources. */
 xxemul_status xxemul_win16_resources_read(const uint8_t *image, size_t size, size_t ne_offset, win16_resources **out);
 void xxemul_win16_resources_free(win16_resources *resources);
 xxemul_status xxemul_win16_resources_dialog(const win16_resources *resources, uint16_t id, win16_dialog_template *out);

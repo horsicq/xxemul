@@ -9,6 +9,8 @@
 #include <string.h>
 #include <time.h>
 
+enum { WIN16_WINDOWS_VERSION_AX = 0x0a03u };
+
 enum win16_api {
     API_RESOURCE_DIALOG, API_WINDOW_CLASS, API_POST_MESSAGE, API_TRANSLATE_MESSAGE, API_DISPATCH_MESSAGE,
     API_EXIT, API_FATAL_EXIT, API_VERSION, API_INIT_TASK, API_WAIT_EVENT,
@@ -19,7 +21,7 @@ enum win16_api {
     API_LOCAL_INIT, API_LOCAL_ALLOC, API_LOCAL_FREE, API_LOCAL_LOCK, API_LOCAL_UNLOCK,
     API_STRING_LEN, API_STRING_COPY, API_STRING_APPEND, API_HUGE_MOVE, API_DEBUG_OUT, API_SET_ERROR_MODE,
     API_GET_CURRENT_TASK, API_DOS_CALL, API_MODULE_HANDLE, API_PROC_ADDRESS, API_LOCK_SEGMENT, API_UNLOCK_SEGMENT,
-    API_GLOBAL_REALLOC, API_STRING_COMPARE, API_STRING_COMPARE_INSENSITIVE, API_LOAD_ICON, API_LOAD_STRING,
+    API_GLOBAL_REALLOC, API_STRING_COMPARE, API_STRING_COMPARE_INSENSITIVE, API_LOAD_ICON, API_LOAD_BITMAP, API_LOAD_STRING,
     API_CREATE_DIALOG, API_UPDATE_WINDOW, API_DESTROY_WINDOW, API_SHOW_WINDOW,
     API_WINDOW_RECT, API_CLIENT_RECT, API_MOVE_WINDOW, API_SET_WINDOW_POS, API_SYSTEM_METRICS,
     API_DESKTOP_WINDOW, API_LOAD_CURSOR, API_STOCK_OBJECT, API_SYSTEM_COLOR, API_CREATE_SOLID_BRUSH, API_SET_CURSOR,
@@ -151,6 +153,7 @@ static const win16_api_entry known_apis[] = {
     {"USER", "SetWindowLong", 136, 8, API_WINDOW_CLASS},
     {"USER", "LoadCursor", 173, 6, API_LOAD_CURSOR},
     {"USER", "LoadIcon", 174, 6, API_LOAD_ICON},
+    {"USER", "LoadBitmap", 175, 6, API_LOAD_BITMAP},
     {"USER", "LoadString", 176, 10, API_LOAD_STRING},
     {"USER", "GetSystemMetrics", 179, 2, API_SYSTEM_METRICS},
     {"USER", "GetSysColor", 180, 2, API_SYSTEM_COLOR},
@@ -169,11 +172,13 @@ static const win16_api_entry known_apis[] = {
     {"KEYBOARD", "AnsiToOem", 5, 8, API_ANSI_TO_OEM},
     {"KEYBOARD", "OemToAnsi", 6, 8, API_OEM_TO_ANSI},
     {"GDI", "SelectObject", 45, 4, API_GDI_DC},
+    {"GDI", "CreateCompatibleDC", 52, 2, API_GDI_DC},
     {"GDI", "CreateDC", 53, 16, API_GDI_DC},
     {"GDI", "CreateSolidBrush", 66, 4, API_CREATE_SOLID_BRUSH},
     {"GDI", "DeleteDC", 68, 2, API_GDI_DC},
     {"GDI", "DeleteObject", 69, 2, API_DELETE_OBJECT},
     {"GDI", "GetDeviceCaps", 80, 4, API_GDI_DC},
+    {"GDI", "GetObject", 82, 8, API_GDI_DC},
     {"GDI", "GetStockObject", 87, 2, API_STOCK_OBJECT},
     {"GDI", "GetTextExtent", 91, 8, API_GDI_DC},
     {"GDI", "GetTextMetrics", 93, 6, API_GDI_DC},
@@ -954,26 +959,53 @@ static void free_proc_instance(xxemul_win16 *process, uint32_t thunk)
     memset(win16_slot_memory(process, WIN16_GATE_SLOT) + offset, 0xcc, WIN16_PROC_THUNK_SIZE);
 }
 
-static int dos_clock(uint16_t action, uint16_t *ax, uint16_t *cx, uint16_t *dx)
+static int local_clock(struct tm *local, long *nanoseconds)
 {
     struct timespec now;
-    struct tm local;
     if (timespec_get(&now, TIME_UTC) != TIME_UTC) return 0;
     time_t timestamp = now.tv_sec;
 #if defined(_WIN32)
-    if (localtime_s(&local, &timestamp)) return 0;
+    if (localtime_s(local, &timestamp)) return 0;
 #else
-    if (!localtime_r(&timestamp, &local)) return 0;
+    if (!localtime_r(&timestamp, local)) return 0;
 #endif
+    *nanoseconds = now.tv_nsec;
+    return 1;
+}
+
+static int dos_clock(uint16_t action, uint16_t *ax, uint16_t *cx, uint16_t *dx)
+{
+    struct tm local;
+    long nanoseconds;
+    if (!local_clock(&local, &nanoseconds)) return 0;
     if (action == 0x2au) {
         *ax = (uint16_t)((*ax & 0xff00u) | (unsigned)local.tm_wday);
         *cx = (uint16_t)(1900 + local.tm_year);
         *dx = (uint16_t)(((unsigned)(1 + local.tm_mon) << 8u) | (unsigned)local.tm_mday);
     } else {
         *cx = (uint16_t)(((unsigned)local.tm_hour << 8u) | (unsigned)local.tm_min);
-        *dx = (uint16_t)(((unsigned)local.tm_sec << 8u) | (unsigned)(now.tv_nsec / 10000000L));
+        *dx = (uint16_t)(((unsigned)local.tm_sec << 8u) | (unsigned)(nanoseconds / 10000000L));
     }
     return 1;
+}
+
+static xxemul_status bios_clock_read(xxemul_win16 *process, xxemul_x86_state *state)
+{
+    struct tm local;
+    long nanoseconds;
+    if (!local_clock(&local, &nanoseconds)) return XXEMUL_STATUS_IO_ERROR;
+    uint32_t day = ((uint32_t)(local.tm_year + 1900) << 9u) | (uint32_t)local.tm_yday;
+    unsigned midnight = process->bios_clock_day && day > process->bios_clock_day;
+    process->bios_clock_day = day;
+    uint64_t seconds = (uint64_t)local.tm_hour * 3600u + (uint64_t)local.tm_min * 60u + (uint64_t)local.tm_sec;
+    uint64_t ms = seconds * 1000u + (uint64_t)nanoseconds / 1000000u;
+    if (ms >= UINT64_C(86400000)) ms = UINT64_C(86399999);
+    uint32_t ticks = (uint32_t)(ms * UINT64_C(0x1800b0) / UINT64_C(86400000));
+    set_register(process, XXEMUL_X86_RAX, (uint16_t)midnight);
+    set_register(process, XXEMUL_X86_RCX, (uint16_t)(ticks >> 16u));
+    set_register(process, XXEMUL_X86_RDX, (uint16_t)ticks);
+    state->flags &= ~UINT64_C(1);
+    return XXEMUL_STATUS_OK;
 }
 
 static xxemul_status dos_service(xxemul_win16 *process)
@@ -1460,7 +1492,7 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
     switch (api->api) {
         case API_EXIT: return finish_task(process, 0u);
         case API_FATAL_EXIT: return finish_task(process, win16_u16(args));
-        case API_VERSION: result = UINT32_C(0x06160a03); large = 1; break;
+        case API_VERSION: result = UINT32_C(0x06160000) | WIN16_WINDOWS_VERSION_AX; large = 1; break;
         case API_EXE_VERSION: result = 0x030au; break;
         case API_INIT_TASK: {
             uint16_t low = process->stack_top > process->stack_size ? process->stack_top - process->stack_size : 0u;
@@ -1591,6 +1623,7 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
             break;
         case API_GET_PROP: case API_SET_PROP: case API_REMOVE_PROP: result = window_property(process, api->api, args); break;
         case API_LOAD_ICON: result = load_icon(process, win16_u16(args + 4u), win16_u32(args)); break;
+        case API_LOAD_BITMAP: result = win16_load_bitmap(process, win16_u16(args + 4u), win16_u32(args)); break;
         case API_LOAD_CURSOR: {
             uint32_t name = win16_u32(args);
             if (!win16_u16(args + 4u) && ((name >= 32512u && name <= 32516u) || (name >= 32640u && name <= 32646u))) result = 0x0280u + name - 32512u;
@@ -1635,6 +1668,7 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
                 }
             } else if (handle >= WIN16_STOCK_OBJECT_FIRST && handle <= WIN16_STOCK_OBJECT_FIRST + 16u &&
                        handle != WIN16_STOCK_OBJECT_FIRST + 9u) result = 1u;
+            else result = win16_delete_bitmap(process, handle);
             break;
         }
         case API_LOAD_STRING: {
@@ -2004,14 +2038,31 @@ int xxemul_win16_try_step(xxemul_win16 *process, xxemul_status *status)
         if (instruction && instruction[0] == 0xcdu) {
             switch (instruction[1]) {
                 case 0x10u:
-                    if ((uint8_t)(state->gpr[XXEMUL_X86_RAX] >> 8u) != 0x0fu) return 0;
-                    /* The Win16 desktop uses VGA mode 12h with 80 columns and one page. */
-                    state->gpr[XXEMUL_X86_RAX] = (state->gpr[XXEMUL_X86_RAX] & ~UINT64_C(0xffff)) | (80u << 8u) | 0x12u;
-                    state->gpr[XXEMUL_X86_RBX] &= ~UINT64_C(0xff00);
+                    if ((uint8_t)(state->gpr[XXEMUL_X86_RAX] >> 8u) == 0x0fu) {
+                        /* The Win16 desktop uses VGA mode 12h with 80 columns and one page. */
+                        state->gpr[XXEMUL_X86_RAX] = (state->gpr[XXEMUL_X86_RAX] & ~UINT64_C(0xffff)) | (80u << 8u) | 0x12u;
+                        state->gpr[XXEMUL_X86_RBX] &= ~UINT64_C(0xff00);
+                    } else if ((uint8_t)(state->gpr[XXEMUL_X86_RAX] >> 8u) == 0x12u &&
+                               (uint8_t)state->gpr[XXEMUL_X86_RBX] == 0x10u) {
+                        /* EGA configuration for the color VGA desktop: 256 KiB,
+                           no feature bits, and the enhanced color switch setting. */
+                        state->gpr[XXEMUL_X86_RBX] = (state->gpr[XXEMUL_X86_RBX] & ~UINT64_C(0xffff)) | 0x0003u;
+                        state->gpr[XXEMUL_X86_RCX] = (state->gpr[XXEMUL_X86_RCX] & ~UINT64_C(0xffff)) | 0x0009u;
+                    } else return 0;
                     *status = XXEMUL_STATUS_OK;
+                    break;
+                case 0x1au:
+                    if ((uint8_t)(state->gpr[XXEMUL_X86_RAX] >> 8u) != 0u) return 0;
+                    *status = bios_clock_read(process, state);
                     break;
                 case 0x20u: *status = finish_task(process, 0u); break;
                 case 0x21u: *status = dos_service(process); break;
+                case 0x2fu:
+                    if ((uint16_t)state->gpr[XXEMUL_X86_RAX] != 0x1600u) return 0;
+                    /* Enhanced-mode installation check: major in AL, minor in AH. */
+                    set_register(process, XXEMUL_X86_RAX, WIN16_WINDOWS_VERSION_AX);
+                    *status = XXEMUL_STATUS_OK;
+                    break;
                 default: return 0;
             }
             if (*status == XXEMUL_STATUS_OK) state->ip = (uint16_t)(state->ip + 2u);

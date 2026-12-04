@@ -215,6 +215,41 @@ static uint64_t win_gdi_text_metrics(xxemul_windows *p, const uint64_t *arg, int
     return 1u;
 }
 
+static uint64_t win_gdi_text_face(xxemul_windows *p, const uint64_t *arg, int wide)
+{
+    static const uint16_t default_face[] = {'S', 'y', 's', 't', 'e', 'm', 0};
+    const win_gui_object *dc = win_gui_at(p, arg[0]);
+    if (!dc || dc->kind != WIN_GUI_DC) {
+        p->last_error = 6u;
+        return 0u;
+    }
+    const win_gui_object *font = win_gui_at(p, dc->font);
+    const uint16_t *face = font && font->kind == WIN_GUI_FONT && font->text[0] ? font->text : default_face;
+    size_t length = 0u;
+    while (length < 31u && face[length]) ++length;
+    if (!arg[2]) return length + 1u;
+
+    const int32_t capacity = (int32_t)arg[1];
+    if (capacity <= 0) {
+        p->last_error = 87u;
+        return 0u;
+    }
+    if (length >= (uint32_t)capacity) length = (uint32_t)capacity - 1u;
+    uint8_t bytes[64] = {0};
+    for (size_t i = 0u; i < length; ++i) {
+        if (wide) win_put16(bytes + i * 2u, face[i]);
+        else bytes[i] = win_reg_unansi(face[i]);
+    }
+    const size_t size = (length + 1u) * (wide ? 2u : 1u);
+    if (!win_memory_span(p, arg[2], size) || !xxemul_windows_memory_access(p, arg[2], size, 1u, 0) ||
+        !win_write(p, arg[2], bytes, size)) {
+        p->last_error = 998u;
+        return 0u;
+    }
+    /* GetTextFaceW includes the written terminator in its return value. */
+    return length + (wide ? 1u : 0u);
+}
+
 #include "xxemul_windows_stretch_dib.inc"
 static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,uint64_t *result,xxemul_status *status)
 {
@@ -227,6 +262,10 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
     }
     if (win_equal(name, "GetTextMetricsA") || win_equal(name, "GetTextMetricsW")) {
         *result = win_gdi_text_metrics(p, arg, win_suffix(name, "W"));
+        return 1;
+    }
+    if (win_equal(name, "GetTextFaceA") || win_equal(name, "GetTextFaceW")) {
+        *result = win_gdi_text_face(p, arg, win_suffix(name, "W"));
         return 1;
     }
     *status=XXEMUL_STATUS_OK;

@@ -1162,35 +1162,85 @@ static win_allocation *win_allocation_append(xxemul_windows *process)
     return win_allocation_at(process, index);
 }
 
+static void win_heap_coalesce(xxemul_windows *process)
+{
+    /* Merge runs of adjacent inactive heap blocks into their lowest
+     * neighbor. Growing-buffer realloc loops otherwise defeat the best-fit
+     * reuse below: every dead block is slightly smaller than the next
+     * request, so the cursor bumps forever (observed: unnamed Scrambler
+     * 2.1.1 Delphi chunk loop, ~4700 HeapReAllocs, tens of MB for a 400 KB
+     * payload). Absorbed records are neutralized (address/capacity zero),
+     * never removed: callers may hold win_allocation pointers into the
+     * record array across win_heap_alloc calls. */
+    size_t i, j;
+    for (i = 0u; i < process->allocation_count; ++i) {
+        win_allocation *a = win_allocation_at(process, i);
+        if (a->active || a->virtual_memory || a->capacity == 0u || a->address == 0u) continue;
+        for (;;) {
+            uint64_t end = a->address + a->capacity;
+            win_allocation *hit = NULL;
+            for (j = 0u; j < process->allocation_count; ++j) {
+                win_allocation *b = win_allocation_at(process, j);
+                if (j == i || b->active || b->virtual_memory || b->capacity == 0u || b->address == 0u) continue;
+                if (b->address == end) {
+                    hit = b;
+                    break;
+                }
+            }
+            if (hit == NULL) break;
+            a->capacity += hit->capacity;
+            hit->address = 0u;
+            hit->capacity = 0u;
+            hit->size = 0u;
+            hit->heap_owner = 0u;
+        }
+    }
+}
+
 static uint64_t win_heap_alloc(xxemul_windows *process, uint64_t size)
 {
     uint64_t result, rounded;
     win_allocation *free_slot = NULL;
+    win_allocation *neutral_slot = NULL;
+    win_allocation *recycle = NULL;
     win_allocation *best = NULL;
     size_t index;
+    unsigned attempt;
     if (size == 0) size = 1;
     if (size > UINT64_MAX - 15u) return 0;
     rounded = (size + 15u) & ~UINT64_C(15);
-    for (index = 0u; index < process->allocation_count; ++index) {
-        win_allocation *entry = win_allocation_at(process, index);
-        if (entry->active) continue;
-        if (free_slot == NULL) free_slot = entry;
-        if (entry->capacity >= rounded && (best == NULL || entry->capacity < best->capacity)) {
-            best = entry;
-            if (entry->capacity == rounded) break;
+    for (attempt = 0u; attempt < 2u; ++attempt) {
+        best = NULL;
+        for (index = 0u; index < process->allocation_count; ++index) {
+            win_allocation *entry = win_allocation_at(process, index);
+            if (entry->active) continue;
+            if (entry->capacity == 0u) {
+                /* Neutralized by win_heap_coalesce: safe slot to overwrite. */
+                if (neutral_slot == NULL) neutral_slot = entry;
+                continue;
+            }
+            if (recycle == NULL || entry->capacity < recycle->capacity) recycle = entry;
+            if (entry->capacity >= rounded && (best == NULL || entry->capacity < best->capacity)) best = entry;
         }
-    }
-    if (best != NULL) {
-        best->active = 1u;
-        best->size = size;
-        best->heap_owner = 0x400u;
-        best->virtual_memory = 0u;
-        return best->address;
+        if (best != NULL) {
+            best->active = 1u;
+            best->size = size;
+            best->heap_owner = 0x400u;
+            best->virtual_memory = 0u;
+            return best->address;
+        }
+        if (attempt == 0u) win_heap_coalesce(process);
     }
     if (rounded > process->heap_limit - process->heap_cursor) return 0;
-    if (free_slot == NULL) {
+    /* Never recycle a live-descriptor dead block's slot here: the recorded
+     * dead run is what win_heap_coalesce needs to see. Only neutralized
+     * slots or fresh records may be sacrificed; if the record store itself
+     * cannot grow, the smallest dead block is the last resort. */
+    if (neutral_slot != NULL) free_slot = neutral_slot;
+    else {
         free_slot = win_allocation_append(process);
-        if (!free_slot) return 0;
+        if (free_slot == NULL) free_slot = recycle;
+        if (free_slot == NULL) return 0;
     }
     result = process->heap_cursor;
     process->heap_cursor += rounded;
@@ -2427,6 +2477,7 @@ static uint8_t win_argument_count(const char *name)
     if (win_equal(name, "GetThreadPreferredUILanguages")) return 4u;
     if (win_equal(name, "GetUserDefaultUILanguage") || win_equal(name, "GetSystemDefaultUILanguage") || win_equal(name, "GetThreadUILanguage")) return 0u;
     if (win_equal(name, "GetLogicalDrives")) return 0u;
+    if (win_equal(name, "GetLogicalDriveStringsA") || win_equal(name, "GetLogicalDriveStringsW")) return 2u;
     if (win_equal(name, "GetDiskFreeSpaceA") || win_equal(name, "GetDiskFreeSpaceW")) return 5u;
     if (win_equal(name, "GetDiskFreeSpaceExA") || win_equal(name, "GetDiskFreeSpaceExW")) return 4u;
     if (win_equal(name, "GetTempFileNameA") || win_equal(name, "GetTempFileNameW")) return 4u;
@@ -2858,6 +2909,8 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"gdi32.dll", "GetTextColor"},
     {"gdi32.dll", "GetTextExtentPointA"},
     {"gdi32.dll", "GetTextExtentPointW"},
+    {"gdi32.dll", "GetTextFaceA"},
+    {"gdi32.dll", "GetTextFaceW"},
     {"gdi32.dll", "GetTextMetricsA"},
     {"gdi32.dll", "GetTextMetricsW"},
     {"gdi32.dll", "GetViewportExtEx"},
@@ -3321,6 +3374,8 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"kernel32.dll", "GetDiskFreeSpaceA"},
     {"kernel32.dll", "GetDiskFreeSpaceW"},
     {"kernel32.dll", "GetLogicalDrives"},
+    {"kernel32.dll", "GetLogicalDriveStringsA"},
+    {"kernel32.dll", "GetLogicalDriveStringsW"},
     {"kernel32.dll", "GetStringTypeExA"},
     {"kernel32.dll", "InterlockedExchange"},
     {"user32.dll", "ActivateKeyboardLayout"},
@@ -14566,7 +14621,8 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         }
         return XXEMUL_STATUS_OK;
     }
-    if (win_equal(name, "GetLogicalDrives") || win_equal(name, "GetDriveTypeA") || win_equal(name, "GetDriveTypeW") ||
+    if (win_equal(name, "GetLogicalDrives") || win_equal(name, "GetLogicalDriveStringsA") || win_equal(name, "GetLogicalDriveStringsW") ||
+        win_equal(name, "GetDriveTypeA") || win_equal(name, "GetDriveTypeW") ||
         win_equal(name, "GetDiskFreeSpaceA") || win_equal(name, "GetDiskFreeSpaceW") || win_equal(name, "GetDiskFreeSpaceExA") ||
         win_equal(name, "GetDiskFreeSpaceExW"))
         return win_drive_space_call(process, name, arg, result);
@@ -14745,6 +14801,23 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
             *result = arg[0];
         }
         return XXEMUL_STATUS_OK;
+    }
+    if (win_equal(name, "CharLowerA")) {
+        if (arg[0] < 0x10000u) {
+            *result = win_reg_unansi(win_reg_fold(win_reg_ansi((uint8_t)arg[0])));
+            return XXEMUL_STATUS_OK;
+        }
+        for (size_t offset = 0u; offset < WIN_MAX_IO; ++offset) {
+            uint64_t value;
+            if (!win_load(process, arg[0] + offset, 1u, &value)) return XXEMUL_STATUS_ADDRESS_FAULT;
+            if (value == 0u) {
+                *result = arg[0];
+                return XXEMUL_STATUS_OK;
+            }
+            uint8_t lower = win_reg_unansi(win_reg_fold(win_reg_ansi((uint8_t)value)));
+            if (lower != value && !win_store(process, arg[0] + offset, 1u, lower)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        }
+        return XXEMUL_STATUS_LIMIT_REACHED;
     }
     if (strcmp(name, "OemToCharBuffW") == 0 || strcmp(name, "CharToOemBuffW") == 0 || strcmp(name, "CharToOemBuffA") == 0 || strcmp(name, "OemToCharBuffA") == 0) {
         int is_w = win_suffix(name, "W");

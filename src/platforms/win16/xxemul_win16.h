@@ -67,9 +67,11 @@ struct xxemul_win16 {
     uint16_t solid_brushes_in_use;
     uint32_t solid_brush_colors[16];
     win16_dc device_contexts[WIN16_DC_COUNT];
+    win16_bitmap bitmaps[WIN16_BITMAP_COUNT];
     struct win16_invalid_window *invalid_windows;
     uint16_t current_cursor;
     uint64_t clock_start_ms, clock_elapsed_ms;
+    uint32_t bios_clock_day;
     xxemul *child;
     uint16_t task_depth, show_command;
     char cwd[260];

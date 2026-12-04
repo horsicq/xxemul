@@ -9,7 +9,7 @@ static int win_missing_unsuffixed_export(const char *module, const char *name)
         "FindResource", "FindResourceEx", "FormatMessage", "FreeEnvironmentStrings",
         "GetCommandLine", "GetCurrentDirectory", "GetDateFormat", "GetDiskFreeSpace",
         "GetDiskFreeSpaceEx", "GetDriveType", "GetEnvironmentVariable", "GetFileAttributes",
-        "GetLocaleInfo", "GetModuleFileName", "GetModuleHandle", "GetModuleHandleEx",
+        "GetLocaleInfo", "GetLogicalDriveStrings", "GetModuleFileName", "GetModuleHandle", "GetModuleHandleEx",
         "GetPrivateProfileInt", "GetPrivateProfileSection", "GetPrivateProfileSectionNames",
         "GetPrivateProfileString", "GetShortPathName", "GetStartupInfo", "GetStringType",
         "GetSystemDirectory", "GetTempFileName", "GetTempPath", "GetTimeFormat", "GetVersionEx",
@@ -32,7 +32,7 @@ static int win_missing_unsuffixed_export(const char *module, const char *name)
     };
     static const char *const gdi32[] = {
         "AddFontResource", "CreateDC", "CreateFontIndirect", "CreateIC", "EnumFontFamiliesEx",
-        "GetObject", "GetTextExtentPoint", "GetTextExtentPoint32", "GetTextMetrics",
+        "GetObject", "GetTextExtentPoint", "GetTextExtentPoint32", "GetTextFace", "GetTextMetrics",
         "RemoveFontResource", "TextOut", NULL
     };
     const char *const *aliases;

@@ -6,15 +6,20 @@
 
 enum {
     FIRST_DC_HANDLE = 0x0700,
+    FIRST_BITMAP_HANDLE = 0x0800,
+    STOCK_MONO_BITMAP = FIRST_BITMAP_HANDLE - 1,
     DESKTOP_WINDOW = 0x0101,
     OWNED_DISPLAY_DC = UINT16_MAX,
+    MEMORY_DC = UINT16_MAX - 1,
     STOCK_WHITE_BRUSH = WIN16_STOCK_OBJECT_FIRST,
     STOCK_BLACK_PEN = WIN16_STOCK_OBJECT_FIRST + 7,
     STOCK_SYSTEM_FONT = WIN16_STOCK_OBJECT_FIRST + 13,
     SELECT_OBJECT = 45,
+    CREATE_COMPATIBLE_DC = 52,
     CREATE_DC = 53,
     DELETE_DC = 68,
     GET_DEVICE_CAPS = 80,
+    GET_OBJECT = 82,
     GET_TEXT_EXTENT = 91,
     GET_TEXT_METRICS = 93,
     LP_TO_DP = 99,
@@ -48,7 +53,7 @@ static win16_dc *get_dc_slot(xxemul_win16 *process, uint16_t handle)
 
 static int live_dc(const xxemul_win16 *process, const win16_dc *dc)
 {
-    return dc && dc->font && (dc->window == OWNED_DISPLAY_DC || valid_window(process, dc->window));
+    return dc && dc->font && (dc->window == OWNED_DISPLAY_DC || dc->window == MEMORY_DC || valid_window(process, dc->window));
 }
 
 static uint16_t allocate_dc(xxemul_win16 *process, uint16_t window)
@@ -56,7 +61,8 @@ static uint16_t allocate_dc(xxemul_win16 *process, uint16_t window)
     for (unsigned index = 0; index < WIN16_DC_COUNT; ++index) {
         win16_dc *dc = &process->device_contexts[index];
         if (live_dc(process, dc)) continue;
-        *dc = (win16_dc){window, STOCK_WHITE_BRUSH, STOCK_BLACK_PEN, STOCK_SYSTEM_FONT};
+        uint16_t bitmap = window == MEMORY_DC ? STOCK_MONO_BITMAP : 0u;
+        *dc = (win16_dc){window, STOCK_WHITE_BRUSH, STOCK_BLACK_PEN, STOCK_SYSTEM_FONT, bitmap};
         return (uint16_t)(FIRST_DC_HANDLE + index);
     }
     return 0u;
@@ -70,9 +76,118 @@ uint16_t win16_get_dc(xxemul_win16 *process, uint16_t window)
 uint16_t win16_release_dc(xxemul_win16 *process, uint16_t window, uint16_t handle)
 {
     win16_dc *dc = get_dc_slot(process, handle);
-    if (!dc || dc->window != window || window == OWNED_DISPLAY_DC) return 0u;
+    if (!dc || dc->window != window || window == OWNED_DISPLAY_DC || window == MEMORY_DC) return 0u;
     *dc = (win16_dc){0};
     return 1u;
+}
+
+static int parse_bitmap(const uint8_t *dib, size_t length, win16_bitmap *bitmap)
+{
+    if (length < 12u) return 0;
+    uint32_t header = win16_u32(dib);
+    int32_t width, height;
+    uint16_t planes, depth;
+    uint32_t colors = 0u;
+    size_t color_size;
+    if (header == 12u) {
+        width = win16_u16(dib + 4u);
+        height = win16_u16(dib + 6u);
+        planes = win16_u16(dib + 8u);
+        depth = win16_u16(dib + 10u);
+        if (depth != 1u && depth != 4u && depth != 8u && depth != 24u) return 0;
+        color_size = 3u;
+    } else if (header == 40u && length >= header && !win16_u32(dib + 16u)) {
+        width = (int32_t)win16_u32(dib + 4u);
+        height = (int32_t)win16_u32(dib + 8u);
+        planes = win16_u16(dib + 12u);
+        depth = win16_u16(dib + 14u);
+        colors = win16_u32(dib + 32u);
+        if (depth != 1u && depth != 4u && depth != 8u && depth != 16u && depth != 24u && depth != 32u) return 0;
+        color_size = 4u;
+    } else return 0;
+
+    if (planes != 1u || width <= 0 || width > INT16_MAX || !height || height < -INT16_MAX || height > INT16_MAX) return 0;
+    if (depth <= 8u) {
+        uint32_t maximum_colors = 1u << depth;
+        if (colors > maximum_colors) return 0;
+        if (!colors) colors = maximum_colors;
+    }
+    if (colors > (length - header) / color_size) return 0;
+    size_t available = length - header - (size_t)colors * color_size;
+    size_t stride = ((size_t)width * depth + 31u) / 32u * 4u;
+    unsigned rows = (unsigned)(height < 0 ? -height : height);
+    if (rows > available / stride || ((unsigned)width * depth + 15u) / 16u * 2u > INT16_MAX) return 0;
+    *bitmap = (win16_bitmap){dib, (uint16_t)width, (uint16_t)rows, depth};
+    return 1;
+}
+
+uint16_t win16_load_bitmap(xxemul_win16 *process, uint16_t instance, uint32_t name)
+{
+    if (instance != win16_selector(process->instance_slot) || process->resource_status != XXEMUL_STATUS_OK) return 0u;
+    const uint8_t *dib;
+    size_t length;
+    xxemul_status status;
+    if (name >> 16u) {
+        const char *text = win16_guest_string(process, name, NULL);
+        if (!text) return 0u;
+        status = xxemul_win16_resources_named_slice(process->resources, WIN16_RT_BITMAP, text, &dib, &length);
+    } else status = xxemul_win16_resources_slice(process->resources, WIN16_RT_BITMAP, (uint16_t)name, &dib, &length);
+    win16_bitmap bitmap;
+    if (status != XXEMUL_STATUS_OK || !parse_bitmap(dib, length, &bitmap)) return 0u;
+    /* Each call creates its own GDI object while the task owns the immutable resource bytes. */
+    for (unsigned index = 0; index < WIN16_BITMAP_COUNT; ++index) {
+        if (process->bitmaps[index].dib) continue;
+        process->bitmaps[index] = bitmap;
+        return (uint16_t)(FIRST_BITMAP_HANDLE + index);
+    }
+    return 0u;
+}
+
+static const win16_bitmap *get_bitmap(const xxemul_win16 *process, uint16_t handle)
+{
+    static const win16_bitmap stock = {NULL, 1u, 1u, 1u};
+    if (handle == STOCK_MONO_BITMAP) return &stock;
+    if (handle < FIRST_BITMAP_HANDLE || handle >= FIRST_BITMAP_HANDLE + WIN16_BITMAP_COUNT) return NULL;
+    const win16_bitmap *bitmap = &process->bitmaps[handle - FIRST_BITMAP_HANDLE];
+    return bitmap->dib ? bitmap : NULL;
+}
+
+static int bitmap_selected(const xxemul_win16 *process, const win16_dc *except, uint16_t handle)
+{
+    for (unsigned index = 0; index < WIN16_DC_COUNT; ++index) {
+        const win16_dc *dc = &process->device_contexts[index];
+        if (dc != except && dc->bitmap == handle) return 1;
+    }
+    return 0;
+}
+
+uint16_t win16_delete_bitmap(xxemul_win16 *process, uint16_t handle)
+{
+    if (handle == STOCK_MONO_BITMAP) return 1u;
+    if (!get_bitmap(process, handle) || bitmap_selected(process, NULL, handle)) return 0u;
+    process->bitmaps[handle - FIRST_BITMAP_HANDLE] = (win16_bitmap){0};
+    return 1u;
+}
+
+static xxemul_status get_bitmap_object(xxemul_win16 *process, const uint8_t *args, uint32_t *value)
+{
+    enum { BITMAP16_SIZE = 14 };
+    const win16_bitmap *bitmap = get_bitmap(process, win16_u16(args + 6u));
+    if (!bitmap) return XXEMUL_STATUS_OK;
+    uint32_t address = win16_u32(args);
+    if (address) {
+        if ((int16_t)win16_u16(args + 4u) < BITMAP16_SIZE) return XXEMUL_STATUS_OK;
+        uint8_t *out = win16_guest_pointer(process, address, BITMAP16_SIZE, 1);
+        if (!out) return XXEMUL_STATUS_ADDRESS_FAULT;
+        memset(out, 0, BITMAP16_SIZE);
+        win16_put16(out + 2u, bitmap->width);
+        win16_put16(out + 4u, bitmap->height);
+        win16_put16(out + 6u, (uint16_t)(((unsigned)bitmap->width * bitmap->depth + 15u) / 16u * 2u));
+        out[8] = 1u;
+        out[9] = (uint8_t)bitmap->depth;
+    }
+    *value = BITMAP16_SIZE;
+    return XXEMUL_STATUS_OK;
 }
 
 static int is_display_driver(const char *driver)
@@ -107,6 +222,9 @@ static uint16_t select_object(const xxemul_win16 *process, win16_dc *dc, uint16_
                object < WIN16_SOLID_BRUSH_FIRST + sizeof(process->solid_brush_colors) / sizeof(*process->solid_brush_colors)) {
         unsigned index = object - WIN16_SOLID_BRUSH_FIRST;
         if (process->solid_brushes_in_use & (1u << index)) selection = &dc->brush;
+    } else if (dc->window == MEMORY_DC && get_bitmap(process, object) &&
+               (object == STOCK_MONO_BITMAP || !bitmap_selected(process, dc, object))) {
+        selection = &dc->bitmap;
     }
     if (!selection) return 0u;
     uint16_t previous = *selection;
@@ -140,6 +258,12 @@ xxemul_status win16_gdi_dc_api(xxemul_win16 *process, uint16_t ordinal, const ui
 {
     *value = 0u;
     if (ordinal == CREATE_DC) return create_display_dc(process, args, value);
+    if (ordinal == CREATE_COMPATIBLE_DC) {
+        uint16_t source = win16_u16(args);
+        if (!source || live_dc(process, get_dc_slot(process, source))) *value = allocate_dc(process, MEMORY_DC);
+        return XXEMUL_STATUS_OK;
+    }
+    if (ordinal == GET_OBJECT) return get_bitmap_object(process, args, value);
     unsigned handle_offset = 6u;
     if (ordinal == SELECT_OBJECT || ordinal == GET_DEVICE_CAPS) handle_offset = 2u;
     if (ordinal == DELETE_DC) handle_offset = 0u;
@@ -148,7 +272,10 @@ xxemul_status win16_gdi_dc_api(xxemul_win16 *process, uint16_t ordinal, const ui
     if (!live_dc(process, dc)) return XXEMUL_STATUS_OK;
 
     if (ordinal == DELETE_DC) {
-        if (dc->window == OWNED_DISPLAY_DC) { *dc = (win16_dc){0}; *value = 1u; }
+        if (dc->window == OWNED_DISPLAY_DC || dc->window == MEMORY_DC) {
+            *dc = (win16_dc){0};
+            *value = 1u;
+        }
         return XXEMUL_STATUS_OK;
     }
     if (ordinal == GET_DEVICE_CAPS) {

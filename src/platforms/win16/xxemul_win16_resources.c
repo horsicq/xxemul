@@ -80,7 +80,7 @@ static xxemul_status collect_resources(const uint8_t *image, size_t size, resour
         if (!entry) break;
         if (!(type & 0x8000u)) continue;
         type &= 0x7fffu;
-        if (type != RT_DIALOG && type != RT_STRING && type != RT_ICON && type != RT_GROUP_ICON) continue;
+        if (type != WIN16_RT_BITMAP && type != RT_DIALOG && type != RT_STRING && type != RT_ICON && type != RT_GROUP_ICON) continue;
         for (unsigned i = 0; i < count; ++i, entry += RESOURCE_ENTRY_SIZE) {
             uint16_t id = read_word(entry + 6);
             int named = !(id & 0x8000u);

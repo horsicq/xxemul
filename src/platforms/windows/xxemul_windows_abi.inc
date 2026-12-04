@@ -130,6 +130,8 @@ static uint8_t win_import_argument_count(const char *name)
         {"GetSystemPaletteEntries", 4u}, /* gdi32.dll:447 */
         {"GetTextExtentPoint32A", 4u}, /* gdi32.dll */
         {"GetTextExtentPoint32W", 4u}, /* gdi32.dll:459 */
+        {"GetTextFaceA", 3u}, /* gdi32.dll */
+        {"GetTextFaceW", 3u}, /* gdi32.dll */
         {"GetTextMetricsW", 2u}, /* gdi32.dll:467 */
         {"GetWindowLongW", 2u}, /* user32.dll:712 */
         {"GetWindowOrgEx", 2u}, /* gdi32.dll:473 */
