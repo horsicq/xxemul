@@ -21,25 +21,22 @@ static int win_vcl_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
             return 1;
         }
         int32_t first = (int32_t)arg[1], last = (int32_t)arg[2], selected = (int32_t)arg[3];
-        /* Stock controls accept BM_SETCHECK directly. Validate the complete
-         * range first, so an unsupported subclass leaves the group intact. */
+        uint32_t owner = p->threads[p->thread_current].id;
         for (size_t j = 0u; j < WIN_GUI_OBJECTS; ++j) {
             win_gui_object *child = &p->gui_objects[j];
-            int32_t id = (int32_t)child->id;
-            if (!child->active || child->destroying || child->parent != arg[0] ||
-                !(child->style & 0x40000000u) || id < first || id > last) continue;
-            if (child->dialog_proc || (child->procedure && child->procedure != child->stock_procedure)) {
+            if (win_window_radio_member(p, arg[0], child, first, last) &&
+                win_window_radio_callback(child) && child->owner_id != owner) {
                 *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
                 return 1;
             }
         }
-        for (size_t j = 0u; j < WIN_GUI_OBJECTS; ++j) {
-            win_gui_object *child = &p->gui_objects[j];
-            int32_t id = (int32_t)child->id;
-            if (child->active && child->parent == arg[0] && (child->style & 0x40000000u) && id >= first && id <= last)
-                win_window_button_set_check(child, id == selected);
+        win_window_frame *frame = win_window_request(p, arg[0], WIN_WINDOW_CHECK_RADIO_OPERATION);
+        if (frame) {
+            frame->radio_first = first;
+            frame->radio_last = last;
+            frame->radio_selected = selected;
+            frame->radio_generation = p->gui_generation;
         }
-        *result = 1u;
         return 1;
     }
     int set_check = win_equal(name, "CheckDlgButton");
@@ -109,46 +106,6 @@ static int win_vcl_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
             if (o->procedure && enable == was_disabled) (void)win_window_post(p, arg[0], 0x000au, enable, 0u);
         }
         return 1;
-    }
-    if(win_equal(name,"VariantClear")){
-        uint8_t variant[24],empty[2]={
-            0
-        };
-        uint16_t type;
-        size_t amount=width==8u?24u:16u;
-        if(!arg[0]){
-            *result=UINT32_C(0x80070057);
-            return 1;
-        }
-        if(!win_read(p,arg[0],variant,amount)){
-            *status=XXEMUL_STATUS_ADDRESS_FAULT;
-            return 1;
-        }
-        type=(uint16_t)(variant[0]|((uint16_t)variant[1]<<8));
-        switch(type){
-            case 0:case 1:case 2:case 3:case 4:case 5:case 6:case 7:case 10:case 11:case 14:
-            case 16:case 17:case 18:case 19:case 20:case 21:case 22:case 23:
-            /* Non-owning scalar values require only the documented vt reset;
-                         * preserve every reserved/union byte and do not inspect payloads. */
-            if(!win_write(p,arg[0],empty,sizeof(empty))){
-                *status=XXEMUL_STATUS_ADDRESS_FAULT;
-                return 1;
-            }
-            return 1;
-            case 8:case 9:case 13:case 36:*status=XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            return 1;
-            default:
-            if(type&0x9000u){
-                *result=UINT32_C(0x80020008);
-                return 1;
-            }
-            if(type&0x6000u){
-                *status=XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-                return 1;
-            }
-            *result=UINT32_C(0x80020008);
-            return 1;
-        }
     }
     if(win_equal(name,"GetParent")){
         o=win_hwnd_at(p,arg[0]);

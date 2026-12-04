@@ -1,7 +1,7 @@
 /* Copyright (c) 2026 hors<horsicq@gmail.com> */
 
 #include "xxemul_internal.h"
-#include "platforms/xxemul_win16.h"
+#include "platforms/win16/xxemul_win16.h"
 
 #include <limits.h>
 

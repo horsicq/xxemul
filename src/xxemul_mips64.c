@@ -2,7 +2,7 @@
 
 #include "xxemul_internal.h"
 #if XXEMUL_ENABLE_ELF
-#include "platforms/xxemul_linux.h"
+#include "platforms/linux/xxemul_linux.h"
 #endif
 
 #include <limits.h>

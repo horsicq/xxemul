@@ -6,7 +6,7 @@
 #endif
 #include "platforms/windows/xxemul_windows_context.h"
 #if XXEMUL_ENABLE_ELF
-#include "platforms/xxemul_linux.h"
+#include "platforms/linux/xxemul_linux.h"
 #endif
 
 #include <math.h>

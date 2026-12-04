@@ -3,10 +3,10 @@
 #include "xxemul_internal.h"
 #include "xxemul_arm_auth.h"
 #if XXEMUL_ENABLE_DARWIN
-#include "platforms/xxemul_darwin.h"
+#include "platforms/darwin/xxemul_darwin.h"
 #endif
 #if XXEMUL_ENABLE_ELF
-#include "platforms/xxemul_linux.h"
+#include "platforms/linux/xxemul_linux.h"
 #endif
 #if XXEMUL_ENABLE_WINDOWS
 #include "platforms/windows/xxemul_windows.h"

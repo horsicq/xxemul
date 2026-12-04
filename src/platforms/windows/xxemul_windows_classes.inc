@@ -43,16 +43,29 @@ static int win_gui_stock_button_info(xxemul_windows *process, uint64_t instance,
     return 1;
 }
 
-static const win_gui_stock_class *win_gui_stock_class_find(const uint16_t *name)
+static const win_gui_stock_class *win_gui_stock_class_find(xxemul_windows *process, const uint16_t *name)
 {
     static const win_gui_stock_class classes[] = {
         {"Button", 0x80u}, {"Edit", 0x81u}, {"Static", 0x82u},
-        {"ListBox", 0x83u}, {"ScrollBar", 0x84u}, {"ComboBox", 0x85u}
+        {"ListBox", 0x83u}, {"ScrollBar", 0x84u}, {"ComboBox", 0x85u},
+        {"RichEdit", 0u}
     };
     for (size_t i = 0; i < sizeof(classes) / sizeof(classes[0]); ++i) {
         uint16_t class_name[10] = {0};
         for (size_t j = 0; classes[i].name[j]; ++j) class_name[j] = (uint8_t)classes[i].name[j];
-        if (win_reg_name_equal(name, class_name)) return &classes[i];
+        if (win_reg_name_equal(name, class_name) && (classes[i].ordinal || win_find_module(process, "riched32.dll", 0)))
+            return &classes[i];
+    }
+    return NULL;
+}
+
+static win_gui_class *win_gui_registered_class(xxemul_windows *process, uint64_t instance,
+                                              uint16_t atom, const uint16_t *name)
+{
+    for (size_t i = 0u; i < WIN_GUI_CLASSES; ++i) {
+        win_gui_class *c = &process->gui_classes[i];
+        if (!c->active || (c->instance != instance && !(c->style & 0x4000u))) continue;
+        if (atom ? c->atom == atom : win_reg_name_equal(c->name, name)) return c;
     }
     return NULL;
 }
@@ -61,19 +74,16 @@ static win_gui_class *win_gui_class_find(xxemul_windows *process, uint64_t insta
                                        uint64_t selector, int wide, uint32_t *error,
                                        const win_gui_stock_class **stock)
 {
-    uint16_t name[256]; size_t i; int atom = selector && selector <= 0xffffu;
+    uint16_t name[256]; uint16_t atom = selector <= 0xffffu ? (uint16_t)selector : 0u;
     *error = 1411u;
     if (stock) *stock = NULL;
     if (!atom) {
         uint32_t read_error = win_reg_name(process, selector, wide, name, 256u, 0);
         if (read_error || !name[0]) { *error = read_error == 998u ? 998u : 87u; return NULL; }
     }
-    for (i = 0u; i < WIN_GUI_CLASSES; ++i) {
-        win_gui_class *c = &process->gui_classes[i];
-        if (!c->active || (c->instance != instance && !(c->style & 0x4000u))) continue;
-        if (atom ? c->atom == (uint16_t)selector : win_reg_name_equal(c->name, name)) return c;
-    }
-    if (stock && !atom) *stock = win_gui_stock_class_find(name);
+    win_gui_class *c = win_gui_registered_class(process, instance, atom, name);
+    if (c) return c;
+    if (stock && !atom) *stock = win_gui_stock_class_find(process, name);
     return NULL;
 }
 
@@ -108,7 +118,8 @@ static int win_gui_class_call(xxemul_windows *process, const char *api,
             if (!win_load(process, arg[0] + instance_offset + i * width, width, &fields[i])) {
                 process->last_error = 998u; return 1;
             }
-        value.instance = fields[0]; value.icon = fields[1]; value.cursor = fields[2]; value.brush = fields[3]; menu = fields[4];
+        value.instance = fields[0] ? fields[0] : process->image_base;
+        value.icon = fields[1]; value.cursor = fields[2]; value.brush = fields[3]; menu = fields[4];
         if (extended && !win_load(process, arg[0] + instance_offset + 6u * width, width, &value.small_icon)) {
             process->last_error = 998u; return 1;
         }
@@ -185,9 +196,10 @@ static int win_gui_class_call(xxemul_windows *process, const char *api,
         *result = 1u; return 1;
     }
     if (win_equal(api, "UnregisterClassA") || win_equal(api, "UnregisterClassW")) {
-        c = win_gui_class_find(process, arg[1], arg[0], wide, &error, NULL);
+        uint64_t instance = arg[1] ? arg[1] : process->image_base;
+        c = win_gui_class_find(process, instance, arg[0], wide, &error, NULL);
         if (!c) { process->last_error = error; return 1; }
-        if (c->instance != arg[1]) { process->last_error = 1411u; return 1; }
+        if (c->instance != instance) { process->last_error = 1411u; return 1; }
         for (i = 0u; i < WIN_GUI_OBJECTS; ++i)
             if (process->gui_objects[i].active && process->gui_objects[i].class_ordinal == c->atom) {
                 process->last_error = 1412u; return 1;

@@ -51,7 +51,7 @@ static int win_dll_host_path(xxemul_windows *process,const char *name,char *host
              if(slash){
                  *slash=0;
 #if defined(_WIN32)
-                 if(snprintf(candidate,sizeof(candidate),"%s\\%s",directory,guest)<(int)sizeof(candidate)){
+                 if(snprintf(candidate,sizeof(candidate),"%s/%s",directory,guest)<(int)sizeof(candidate)){
                      DWORD attributes=GetFileAttributesA(candidate);
                      if(attributes!=INVALID_FILE_ATTRIBUTES&&!(attributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))
                          return win_copy(host,capacity,candidate);}
@@ -196,6 +196,17 @@ static uint32_t win_dll_delay_validate(const uint8_t *raw,size_t length,uint32_t
     }
     return 193u; /* Descriptor array must terminate inside its declared directory. */
 }
+/* Real images use API-set names as contracts. Bind them to the modeled
+ * implementation rather than building duplicate export tables for each set. */
+static const char *win_dll_api_set_host(const char *contract)
+{
+    if (win_prefix(contract, "api-ms-win-crt-")) return "ucrtbase.dll";
+    if (win_prefix(contract, "api-ms-win-core-rtlsupport-")) return "ntdll.dll";
+    if (win_prefix(contract, "api-ms-win-core-com-")) return "ole32.dll";
+    if (win_prefix(contract, "api-ms-win-core-")) return "kernel32.dll";
+    return contract;
+}
+
 static uint64_t win_dll_load(xxemul_windows *process,const char *name,uint32_t flags)
 {
     char host[2048];FILE *file;long length;uint8_t *raw=NULL;xxemul *mapped=NULL;
@@ -269,8 +280,10 @@ static uint64_t win_dll_load(xxemul_windows *process,const char *name,uint32_t f
                 dep=win_find_module(process,dependency,0);
                 /* The classifier excludes explicitly native-required names;
                  * those retain this normal real-DLL ownership/rollback path. */
-                if(!dep){if(win_loadable_module(process,dependency))dep=win_find_module(process,dependency,1);
-                    else{uint64_t handle=win_dll_load(process,dependency,0u);dep=win_dll_at(process,handle);}}
+                if(!dep){
+                    const char *target = win_native_required(process, dependency) ? dependency : win_dll_api_set_host(dependency);
+                    if(win_loadable_module(process,target))dep=win_find_module(process,target,1);
+                    else{uint64_t handle=win_dll_load(process,target,0u);dep=win_dll_at(process,handle);}}
                 else if(dep->real && !dep->init_order && !dep->data_only){process->last_error=120u;goto module_failed;}
                 else if(dep->real && !(module->dependencies&(UINT32_C(1)<<(size_t)(dep-process->modules)))){
                     if(dep->references==UINT32_MAX-1u)goto module_failed;
@@ -288,7 +301,11 @@ static uint64_t win_dll_load(xxemul_windows *process,const char *name,uint32_t f
                         (raw_symbol & (width == 8u ? UINT64_C(0x8000000000000000) : UINT64_C(0x80000000))))
                         address = win_resolve_ordinal(process, dep->name, (uint16_t)(raw_symbol & 0xffffu));
                     else address=dep->real?win_dll_export(process,dep,function,0u,(raw_symbol&(width==8u?UINT64_C(0x8000000000000000):UINT64_C(0x80000000)))!=0u):win_resolve(process,dep->name,function);
-                    if(!address||!win_store(process,base+destination,width,address))goto module_failed;
+                    if(!address){
+                        if(!process->last_error)process->last_error=127u;
+                        goto module_failed;
+                    }
+                    if(!win_store(process,base+destination,width,address))goto module_failed;
                 }
                 if(symbol==4096u)goto module_failed;
                 cursor+=20u;

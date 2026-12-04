@@ -2,12 +2,12 @@
 
 #include "xxemul_internal.h"
 #include "platforms/windows/xxemul_windows.h"
-#include "platforms/xxemul_linux.h"
-#include "platforms/xxemul_amigaos.h"
-#include "platforms/xxemul_darwin.h"
-#include "platforms/xxemul_dos_files.h"
+#include "platforms/linux/xxemul_linux.h"
+#include "platforms/amigaos/xxemul_amigaos.h"
+#include "platforms/darwin/xxemul_darwin.h"
+#include "platforms/msdos/xxemul_dos_files.h"
 #include "platforms/xxemul_os2.h"
-#include "platforms/xxemul_win16.h"
+#include "platforms/win16/xxemul_win16.h"
 
 #include <limits.h>
 #include <stdlib.h>
@@ -555,6 +555,14 @@ xxemul_status xxemul_windows_set_registry_file(xxemul *emulator, const char *pat
     return xxemul_windows_attach_registry_file(emulator->windows, path);
 }
 
+xxemul_status xxemul_windows_set_guest_administrator(xxemul *emulator, int enabled)
+{
+    if (!emulator || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!XXEMUL_ENABLE_WINDOWS || !emulator->windows) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    emulator->windows_guest_administrator = enabled != 0;
+    return XXEMUL_STATUS_OK;
+}
+
 xxemul_status xxemul_windows_export_registry(xxemul *emulator, const char *guest_directory)
 {
     if (!emulator || !guest_directory || !*guest_directory || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
@@ -953,6 +961,8 @@ xxemul_status xxemul_step(xxemul *emulator, xxemul_step_info *info)
     emulator->in_step = 1;
     status = xxemul_step_inner(emulator, info);
     if (XXEMUL_ENABLE_ELF) status = xxemul_elf_primary_after_step(emulator, status);
+    if (XXEMUL_ENABLE_WINDOWS && emulator->windows != NULL && status == XXEMUL_STATUS_HALTED)
+        status = xxemul_windows_after_exit(emulator->windows);
     emulator->x86_fetching = 0;
     if (XXEMUL_ENABLE_MSDOS && status == XXEMUL_STATUS_OK && emulator->dos_mode && !emulator->win16) {
         if (emulator->audio || emulator->pc_speaker.reload) xxemul_dos_audio_step(emulator);

@@ -12,6 +12,10 @@ static uint8_t win_import_argument_count(const char *name)
         {"OpenThreadToken", 4u}, /* advapi32.dll */
         {"CreateWellKnownSid", 4u}, /* advapi32.dll */
         {"SetEntriesInAclW", 4u}, /* advapi32.dll */
+        {"SetSecurityDescriptorDacl", 4u}, /* advapi32.dll */
+        {"SetSecurityDescriptorOwner", 3u}, /* advapi32.dll */
+        {"SetSecurityDescriptorGroup", 3u}, /* advapi32.dll */
+        {"CoInitializeSecurity", 9u}, /* ole32.dll */
         {"SetProcessDEPPolicy", 1u}, /* kernel32.dll */
         {"SetSearchPathMode", 1u}, /* kernel32.dll */
         {"CreateMutexA", 3u}, /* kernel32.dll */
@@ -20,8 +24,24 @@ static uint8_t win_import_argument_count(const char *name)
         {"NdrDllGetClassObject", 6u}, /* rpcrt4.dll */
         {"StringFromGUID2", 3u}, /* ole32.dll */
         {"StringFromCLSID", 2u}, /* ole32.dll */
+        {"ProgIDFromCLSID", 2u}, /* ole32.dll */
         {"StringFromIID", 2u}, /* ole32.dll */
+        {"IIDFromString", 2u}, /* ole32.dll */
         {"VariantChangeType", 4u}, /* oleaut32.dll */
+        {"DispGetParam", 5u}, /* oleaut32.dll */
+        {"SetErrorInfo", 2u}, /* oleaut32.dll */
+        {"CreateErrorInfo", 1u}, /* oleaut32.dll */
+        {"CoMarshalInterThreadInterfaceInStream", 3u}, /* ole32.dll */
+        {"CoGetInterfaceAndReleaseStream", 3u}, /* ole32.dll */
+        {"EnumSystemLocalesW", 2u}, /* kernel32.dll */
+        {"VariantCopyInd", 2u}, /* oleaut32.dll */
+        {"SafeArrayDestroy", 1u}, /* oleaut32.dll */
+        {"SafeArrayGetDim", 1u}, /* oleaut32.dll */
+        {"SafeArrayGetElemsize", 1u}, /* oleaut32.dll */
+        {"SafeArrayGetVartype", 2u}, /* oleaut32.dll */
+        {"SafeArrayLock", 1u}, /* oleaut32.dll */
+        {"SafeArrayUnlock", 1u}, /* oleaut32.dll */
+        {"SafeArrayCopy", 2u}, /* oleaut32.dll */
 
         /* Dynamically resolved during Win32 setup and user interface startup. */
         {"ChangeWindowMessageFilterEx", 4u}, /* user32.dll */
@@ -191,6 +211,7 @@ static uint8_t win_import_argument_count(const char *name)
         {"CoRegisterMessageFilter", 2u}, /* ole32.dll:73 */
         {"CoRevokeClassObject", 1u}, /* ole32.dll:81 */
         {"CoTaskMemAlloc", 1u}, /* ole32.dll:88 */
+        {"GetHGlobalFromStream", 2u}, /* ole32.dll */
         {"CopyAcceleratorTableA", 3u}, /* user32.dll:310 */
         {"CopyRect", 2u}, /* user32.dll:314 */
         {"CreateBitmap", 5u}, /* gdi32.dll:53 */
@@ -414,7 +435,9 @@ static uint8_t win_import_argument_count(const char *name)
         {"StartPage", 1u}, /* gdi32.dll:640 */
         {"StartPagePrinter", 1u}, /* winspool.drv:184 */
         {"StgCreateDocfileOnILockBytes", 4u}, /* ole32.dll:273 */
+        {"StgCreateDocfile", 4u}, /* ole32.dll */
         {"StgOpenStorageOnILockBytes", 6u}, /* ole32.dll:285 */
+        {"StgOpenStorage", 6u}, /* ole32.dll */
         {"StretchDIBits", 13u}, /* gdi32.dll:642 */
         {"SystemParametersInfoA", 4u}, /* user32.dll:1150 */
         {"TabbedTextOutA", 8u}, /* user32.dll:1153 */

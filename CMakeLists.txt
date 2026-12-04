@@ -176,10 +176,10 @@ if(XXEMUL_ENABLE_MSDOS OR XXEMUL_ENABLE_AMIGAOS OR XXEMUL_ENABLE_OS2 OR XXEMUL_E
 endif()
 if(XXEMUL_ENABLE_MSDOS)
     target_sources(xxemul PRIVATE
-        src/formats/xxemul_com.c src/formats/xxemul_msdos_exe.c
-        src/platforms/xxemul_dos_loader.c src/platforms/xxemul_msdos.c
-        src/platforms/xxemul_dos_files.c src/platforms/xxemul_bios.c src/platforms/xxemul_dpmi.c
-        src/platforms/xxemul_dos_devices.c)
+        src/platforms/msdos/xxemul_com.c src/platforms/msdos/xxemul_msdos_exe.c
+        src/platforms/msdos/xxemul_dos_loader.c src/platforms/msdos/xxemul_msdos.c
+        src/platforms/msdos/xxemul_dos_files.c src/platforms/msdos/xxemul_bios.c src/platforms/msdos/xxemul_dpmi.c
+        src/platforms/msdos/xxemul_dos_devices.c)
 endif()
 if(XXEMUL_ENABLE_X86 OR XXEMUL_ENABLE_WINDOWS)
     target_sources(xxemul PRIVATE src/platforms/windows/xxemul_windows_context.c)
@@ -191,26 +191,26 @@ if(XXEMUL_ENABLE_WINDOWS)
         src/platforms/windows/xxemul_windows_unwind64.c src/platforms/windows/xxemul_windows_unwind_arm.c)
 endif()
 if(XXEMUL_ENABLE_ELF)
-    target_sources(xxemul PRIVATE src/formats/xxemul_elf.c src/platforms/xxemul_linux.c)
+    target_sources(xxemul PRIVATE src/formats/xxemul_elf.c src/platforms/linux/xxemul_linux.c)
 endif()
 if(XXEMUL_ENABLE_DARWIN)
-    target_sources(xxemul PRIVATE src/formats/xxemul_macho.c
-        src/platforms/xxemul_darwin.c src/platforms/xxemul_darwin_posix.c
-        src/platforms/xxemul_darwin_archive.c src/platforms/xxemul_darwin_zlib.c src/platforms/xxemul_darwin_bzip2.c)
+    target_sources(xxemul PRIVATE src/platforms/darwin/xxemul_macho.c
+        src/platforms/darwin/xxemul_darwin.c src/platforms/darwin/xxemul_darwin_posix.c
+        src/platforms/darwin/xxemul_darwin_archive.c src/platforms/darwin/xxemul_darwin_zlib.c src/platforms/darwin/xxemul_darwin_bzip2.c)
 endif()
 if(XXEMUL_ENABLE_AMIGAOS)
-    target_sources(xxemul PRIVATE src/formats/xxemul_amigahunk.c src/platforms/xxemul_amigaos.c)
+    target_sources(xxemul PRIVATE src/platforms/amigaos/xxemul_amigahunk.c src/platforms/amigaos/xxemul_amigaos.c)
 endif()
 if(XXEMUL_ENABLE_OS2)
     target_sources(xxemul PRIVATE src/formats/xxemul_os2_lx.c src/platforms/xxemul_os2.c)
 endif()
 if(XXEMUL_ENABLE_WIN16)
-    target_sources(xxemul PRIVATE src/formats/xxemul_win16_ne.c
-        src/platforms/xxemul_win16.c src/platforms/xxemul_win16_exec.c
-        src/platforms/xxemul_win16_find.c src/platforms/xxemul_win16_resources.c
-        src/platforms/xxemul_win16_dialogs.c src/platforms/xxemul_win16_messages.c
-        src/platforms/xxemul_win16_gdi.c
-        src/platforms/xxemul_win16_format.c src/platforms/xxemul_win16_profiles.c)
+    target_sources(xxemul PRIVATE src/platforms/win16/xxemul_win16_ne.c
+        src/platforms/win16/xxemul_win16.c src/platforms/win16/xxemul_win16_exec.c
+        src/platforms/win16/xxemul_win16_find.c src/platforms/win16/xxemul_win16_resources.c
+        src/platforms/win16/xxemul_win16_dialogs.c src/platforms/win16/xxemul_win16_messages.c
+        src/platforms/win16/xxemul_win16_gdi.c
+        src/platforms/win16/xxemul_win16_format.c src/platforms/win16/xxemul_win16_profiles.c)
 endif()
 add_library(xxemul::xxemul ALIAS xxemul)
 if(XXEMUL_ENABLE_WINDOWS AND XXEMUL_ENABLE_X86)
@@ -272,7 +272,7 @@ target_link_libraries(xxemul
 )
 
 if(WIN32 AND XXEMUL_ENABLE_WINDOWS)
-    target_link_libraries(xxemul PRIVATE bcrypt)
+    target_link_libraries(xxemul PRIVATE bcrypt ole32 oleaut32)
 endif()
 
 if(NOT BUILD_SHARED_LIBS)

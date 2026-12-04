@@ -1,5 +1,5 @@
-/* Same-filesystem no-overwrite rename. Parent directories remain anchored by
- * no-follow descriptors until the host rename commits. */
+/* Guest-local rename. POSIX parent directories remain anchored by no-follow
+ * descriptors until the host rename commits. */
 static int win_move_path_matches(const char *path,const char *from,int directory)
 {
     size_t length=strlen(from);
@@ -69,7 +69,7 @@ static uint32_t win_move_error(int code)
     return win_commit_error(code);
 }
 #endif
-static uint32_t win_move_file(xxemul_windows *process,const char *source,const char *destination)
+static uint32_t win_move_file(xxemul_windows *process,const char *source,const char *destination,uint32_t flags)
 {
     char from[2048],to[2048];int directory=0;
     if(!*source||!*destination)return 3u;
@@ -82,7 +82,7 @@ static uint32_t win_move_file(xxemul_windows *process,const char *source,const c
         if(attributes&FILE_ATTRIBUTE_REPARSE_POINT)return 5u;
         directory=(attributes&FILE_ATTRIBUTE_DIRECTORY)!=0u;
         if(!win_move_paths_fit(process,from,to,directory))return 206u;
-        if(!MoveFileA(from,to))return (uint32_t)GetLastError();
+        if(!MoveFileExA(from,to,(DWORD)flags))return (uint32_t)GetLastError();
     }
 #else
     {
@@ -94,9 +94,15 @@ static uint32_t win_move_file(xxemul_windows *process,const char *source,const c
         if(fstatat(from_parent,from_leaf,&original,AT_SYMLINK_NOFOLLOW)){error=win_move_error(errno);goto done;}
         if(!S_ISREG(original.st_mode)&&!S_ISDIR(original.st_mode)){error=5u;goto done;}
         directory=S_ISDIR(original.st_mode);
-        if(!fstatat(to_parent,to_leaf,&target,AT_SYMLINK_NOFOLLOW)){error=183u;goto done;}
-        if(errno!=ENOENT){error=win_move_error(errno);goto done;}
+        if(!fstatat(to_parent,to_leaf,&target,AT_SYMLINK_NOFOLLOW)){
+            if(!(flags&1u)){error=183u;goto done;}
+            if(directory||!S_ISREG(target.st_mode)){error=5u;goto done;}
+        }else if(errno!=ENOENT){error=win_move_error(errno);goto done;}
         if(!win_move_paths_fit(process,from,to,directory)){error=206u;goto done;}
+        if(flags&1u){
+            if(renameat(from_parent,from_leaf,to_parent,to_leaf))error=win_move_error(errno);
+            goto done;
+        }
 #if defined(__linux__) && defined(SYS_renameat2)
         if(syscall(SYS_renameat2,from_parent,from_leaf,to_parent,to_leaf,1u))error=win_move_error(errno);
 #elif defined(__APPLE__) && defined(RENAME_EXCL)

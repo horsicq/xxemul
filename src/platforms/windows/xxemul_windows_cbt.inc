@@ -46,7 +46,8 @@ static xxemul_status win_hook_snapshot(xxemul_windows *p, int id, int code,
         const win_hook_record *h = &p->hooks.records[i];
         unsigned at;
         if (!h->allocated || !h->enabled || h->owner_id != owner || h->id != id) continue;
-        if ((id == 5 && code != 3 && code != 4) || h->wide != (uint8_t)!!wide)
+        if ((id == 5 && code != 0 && code != 3 && code != 4 && code != 5) ||
+            (h->wide != (uint8_t)!!wide && !(id == 5 && (code == 0 || code == 5))))
             return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         at = n++;
         while (at && p->hooks.records[tokens[at - 1u].slot].sequence < h->sequence) {

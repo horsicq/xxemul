@@ -50,13 +50,11 @@ static int win_child_threads_runnable(const win_child_process *child)
     return 0;
 }
 
-static void win_child_finish(win_child_process *child, uint32_t code)
+static void win_release_process_handles(xxemul_windows *process)
 {
-    xxemul_windows *process=child->emulator->windows;
-    size_t i;
-    /* End the guest process's kernel-object ownership before signaling the
-     * parent. The retained process/thread objects only carry exit information. */
-    for(i=0u;i<WIN_MAX_HANDLES;++i) {
+    if (process->process_handles_closed) return;
+    process->process_handles_closed = 1u;
+    for (size_t i = 0u; i < WIN_MAX_HANDLES; ++i) {
         win_handle *entry=&process->handles[i];
         if(entry->kind==WIN_HANDLE_MAPPING && entry->view_address)
             (void)win_mapping_flush(process,entry,entry->view_address,0u);
@@ -64,6 +62,14 @@ static void win_child_finish(win_child_process *child, uint32_t code)
         win_find_destroy(entry->find);free(entry->snapshot);free(entry->mapping_data);
     }
     memset(process->handles,0,sizeof(process->handles));
+}
+
+static void win_child_finish(win_child_process *child, uint32_t code)
+{
+    xxemul_windows *process=child->emulator->windows;
+    size_t i;
+    /* Release kernel objects before the parent observes a signaled child. */
+    win_release_process_handles(process);
     for(i=0u;i<WIN_MAX_THREADS;++i) {
         win_actctx_abandon_thread(process,process->threads[i].id);
         win_tls_thread_release(process,&process->threads[i]);
@@ -120,7 +126,7 @@ static xxemul_status win_children_pump(xxemul_windows *process, unsigned quantum
         unsigned n;
         if(!child->active) continue;
         if(child->failure) return child->failure;
-        if(child->finished || child->input_waiting) {
+        if(child->finished || child->input_waiting || !win_child_threads_runnable(child)) {
             if(child->emulator && child->emulator->windows) {
                 xxemul_status nested=win_children_pump(child->emulator->windows,quantum);
                 if(nested!=XXEMUL_STATUS_OK) return nested;
@@ -130,7 +136,6 @@ static xxemul_status win_children_pump(xxemul_windows *process, unsigned quantum
                 win_child_discard(process,child);
             continue;
         }
-        if(!win_child_threads_runnable(child)) continue;
         if(child->emulator->windows->threads[child->emulator->windows->thread_current].suspended) {
             xxemul_status switched=win_thread_yield(child->emulator->windows,NULL);
             if(switched!=XXEMUL_STATUS_OK){child->failure=switched;return switched;}
@@ -156,6 +161,19 @@ static xxemul_status win_children_pump(xxemul_windows *process, unsigned quantum
         }
     }
     return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_windows_after_exit(xxemul_windows *process)
+{
+    /* A launcher can exit as soon as it starts the installer. Keep the
+     * session available to its guest descendants until they exit as well. */
+    if (!process->process_terminated || !process->tree_owner) return XXEMUL_STATUS_HALTED;
+    win_release_process_handles(process);
+    xxemul_status status = win_children_pump(process, 0x1000u);
+    if (status != XXEMUL_STATUS_OK) return status;
+    if (win_children_runnable(process)) return XXEMUL_STATUS_OK;
+    if (win_children_need_input(process)) return XXEMUL_STATUS_INPUT_REQUIRED;
+    return XXEMUL_STATUS_HALTED;
 }
 
 static int win_child_arguments(const char *command, char *storage, size_t capacity, const char **argv, size_t *argc)
@@ -265,7 +283,8 @@ static xxemul_status win_create_process(xxemul_windows *process, const uint64_t 
     if(!arg[9] || !win_memory_span(process,arg[9],width*2u+8u) || !arg[8] ||
        !win_load(process,arg[8],4u,&startup_size) || startup_size!=(width==8u?104u:68u) ||
        !win_memory_span(process,arg[8],startup_size)) { process->last_error=998u;return XXEMUL_STATUS_OK; }
-    if(flags&~UINT64_C(0x08000404)) { process->last_error=50u;return XXEMUL_STATUS_OK; }
+    /* Explicit NORMAL_PRIORITY_CLASS uses the same guest scheduler as default priority. */
+    if(flags&~UINT64_C(0x08000424)) { process->last_error=50u;return XXEMUL_STATUS_OK; }
     if(!win_child_security(process,arg[2],&process_inherit) || !win_child_security(process,arg[3],&thread_inherit))return XXEMUL_STATUS_OK;
     if(!win_load(process,arg[8]+(width==8u?60u:44u),4u,&startup_flags)) { process->last_error=998u;return XXEMUL_STATUS_OK; }
     if(startup_flags&~UINT64_C(0x101)) { process->last_error=50u;return XXEMUL_STATUS_OK; }
@@ -336,6 +355,7 @@ static xxemul_status win_create_process(xxemul_windows *process, const uint64_t 
     }
     status=xxemul_start_process(emulator,format,host,process->working_directory,(int)argc,argv);
     if(status!=XXEMUL_STATUS_OK) {xxemul_destroy(emulator);process->last_error=193u;return XXEMUL_STATUS_OK;}
+    emulator->windows_guest_administrator=process->emulator->windows_guest_administrator;
     child_process=emulator->windows;
     child_process->device_enabled=process->device_enabled;
     child_process->startup_flags=(uint32_t)startup_flags;

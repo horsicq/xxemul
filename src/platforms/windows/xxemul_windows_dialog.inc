@@ -64,7 +64,7 @@ static int win_dialog_rect(win_dialog_reader *r,win_gui_object *o)
     o->height = win_dialog_units(o->height, 15, 8);
     return 1;
 }
-static win_dialog_plan *win_dialog_parse(xxemul_windows *p,uint64_t address,uint32_t size,xxemul_status *status)
+static win_dialog_plan *win_dialog_parse(xxemul_windows *p,uint64_t address,uint32_t size,uint64_t instance,xxemul_status *status)
 {
     win_dialog_reader r={p,address,address+size,XXEMUL_STATUS_OK};
     win_dialog_plan *plan=NULL;win_gui_object *o;uint64_t v,signature,extended,style,count;
@@ -130,12 +130,18 @@ static win_dialog_plan *win_dialog_parse(xxemul_windows *p,uint64_t address,uint
             for(j=0;builtin[o->class_ordinal-0x80][j];j++)o->class_name[j]=(uint8_t)builtin[o->class_ordinal-0x80][j];
             o->class_name[j]=0;
         }else{
+            win_gui_class *registered = win_gui_registered_class(p, instance, 0u, o->class_name);
+            if (registered) {
+                o->class_ordinal = registered->atom;
+                continue;
+            }
             char name[256];for(j=0;j<255&&o->class_name[j];j++){if(o->class_name[j]>127)goto bad;name[j]=(char)o->class_name[j];}name[j]=0;
             if (!win_equal(name, "msctls_progress32") && !win_equal(name, "SysListView32") &&
-                !win_equal(name, "SysTreeView32") && !win_equal(name, "RichEdit20A") &&
+                !win_equal(name, "SysTreeView32") && !win_equal(name, "SysAnimate32") && !win_equal(name, "RichEdit20A") &&
                 !win_equal(name, "RichEdit20W") && !win_equal(name, "static") &&
                 !win_equal(name, "button") && !win_equal(name, "edit") && !win_equal(name, "listbox") &&
-                !win_equal(name, "scrollbar") && !win_equal(name, "combobox")) goto bad;
+                !win_equal(name, "scrollbar") && !win_equal(name, "combobox") &&
+                !(win_equal(name, "RichEdit") && win_find_module(p, "riched32.dll", 0))) goto bad;
         }
     }
     return plan;
@@ -184,7 +190,7 @@ static xxemul_status win_dialog_cs(xxemul_windows *p,win_dialog_frame *f,win_gui
     else{win_put32(raw+off,(uint32_t)title);win_put32(raw+off+w,(uint32_t)cls);win_put32(raw+96,(uint32_t)f->data);}
     win_put32(raw+off+2*w,o->ex_style);
     for(i=0;i<256;i++){
-        if(f->wide){win_put16(raw+128+i*2,o->class_name[i]);win_put16(raw+640+i*2,o->text[i]);}
+        if(o->wide){win_put16(raw+128+i*2,o->class_name[i]);win_put16(raw+640+i*2,o->text[i]);}
         else{raw[128+i]=win_reg_unansi(o->class_name[i]);raw[640+i]=win_reg_unansi(o->text[i]);}
     }
     memcpy(f->create_initial,raw,w==8?80:48);
@@ -226,7 +232,7 @@ static xxemul_status win_dialog_cbt_resume(xxemul_windows *p,unsigned slot,uint6
     if(!win_load(p,f->data+96,win_word_size(p->emulator),&cs)||!win_load(p,f->data+96+win_word_size(p->emulator),win_word_size(p->emulator),&after))return XXEMUL_STATUS_ADDRESS_FAULT;
     if(cs!=f->data||after)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     if(!win_write(p,f->data+80,rect,sizeof(rect)))return XXEMUL_STATUS_ADDRESS_FAULT;
-    status=win_window_cbt_apply(p,o,f->data,f->create_initial,f->wide);if(status!=XXEMUL_STATUS_OK)return status;
+    status=win_window_cbt_apply(p,o,f->data,f->create_initial,o->wide);if(status!=XXEMUL_STATUS_OK)return status;
     win_put32(rect,(uint32_t)o->x);win_put32(rect+4,(uint32_t)o->y);win_put32(rect+8,(uint32_t)o->x+(uint32_t)o->width);win_put32(rect+12,(uint32_t)o->y+(uint32_t)o->height);
     if(!win_write(p,f->data+80,rect,sizeof(rect)))return XXEMUL_STATUS_ADDRESS_FAULT;
     f->create_phase=1;return win_dialog_invoke(p,f,info);
@@ -248,8 +254,16 @@ static xxemul_status win_dialog_create_next(xxemul_windows *p,win_dialog_frame *
         if(plan->has_font&&!f->font_sent){f->font_sent=1;win_dialog_data_release(p,f);f->phase=1;return win_dialog_invoke(p,f,info);}
     }
     if(plan->next>=plan->count){win_dialog_data_release(p,f);f->phase=2;return win_dialog_invoke(p,f,info);}
-    status=win_cbt_event_supported(p,3,f->wide);if(status!=XXEMUL_STATUS_OK)return status;
-    win_dialog_data_release(p,f);o=&plan->items[plan->next];h=win_gui_new(p,o->kind,plan->next?f->handle:plan->parent);if(!h)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    o=&plan->items[plan->next];
+    win_gui_class *registered = win_gui_object_class(p, o);
+    if (o->class_ordinal >= 0xc000u && !registered) {
+        p->last_error = 1411u;
+        f->ended = 1u;
+        f->result = f->modeless ? 0u : (win_word_size(p->emulator) == 8 ? UINT64_MAX : UINT32_MAX);
+        return win_dialog_finish(p, f, info);
+    }
+    status=win_cbt_event_supported(p,3,registered?registered->wide:f->wide);if(status!=XXEMUL_STATUS_OK)return status;
+    win_dialog_data_release(p,f);h=win_gui_new(p,o->kind,plan->next?f->handle:plan->parent);if(!h)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     o=win_gui_at(p,h);g=o->generation;*o=plan->items[plan->next];o->generation=g;o->active=1;o->wide=f->wide;o->owner_id=f->owner_id;o->instance=plan->instance;o->parent=plan->next?f->handle:plan->parent;o->visible=(o->style&0x10000000u)!=0;
     if(!plan->next){
         f->handle=h;f->root_generation=o->generation;o->dialog_proc=0;
@@ -257,13 +271,32 @@ static xxemul_status win_dialog_create_next(xxemul_windows *p,win_dialog_frame *
         {uint8_t raw[64]={0};if(win_word_size(p->emulator)==8)win_put64(raw+8,o->dialog_proc);else win_put32(raw+4,(uint32_t)o->dialog_proc);if(!win_write(p,o->extra,raw,64))return XXEMUL_STATUS_ADDRESS_FAULT;}
         if(plan->has_font){uint64_t font=win_gui_new(p,WIN_GUI_FONT,h);win_gui_object *fo=win_gui_at(p,font);if(!fo)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;g=fo->generation;*fo=plan->font;fo->generation=g;fo->parent=h;fo->active=1;o->font=font;}
     }else{o->font=win_gui_at(p,f->handle)->font;}
-    o->procedure=win_resolve_entry(p,"user32.dll",o->kind==WIN_GUI_DIALOG?(f->wide?"DefDlgProcW":"DefDlgProcA"):(f->wide?"DefWindowProcW":"DefWindowProcA"),NULL);
+    if (registered) {
+        o->procedure = registered->procedure;
+        o->class_style = registered->style;
+        o->wide = registered->wide;
+        memcpy(o->class_name, registered->name, sizeof(o->class_name));
+        if (registered->window_extra) {
+            o->extra = win_heap_alloc(p, registered->window_extra);
+            if (!o->extra) {
+                win_gui_discard_owned(p, h, g);
+                p->last_error = 8u;
+                f->ended = 1u;
+                f->result = f->modeless ? 0u : (win_word_size(p->emulator) == 8 ? UINT64_MAX : UINT32_MAX);
+                return win_dialog_finish(p, f, info);
+            }
+            memset(p->emulator->region_data + (size_t)(o->extra - p->emulator->region_address), 0, registered->window_extra);
+            win_find_allocation(p, o->extra)->heap_owner = UINT64_MAX;
+        }
+    } else {
+        o->procedure=win_resolve_entry(p,"user32.dll",o->kind==WIN_GUI_DIALOG?(f->wide?"DefDlgProcW":"DefDlgProcA"):(f->wide?"DefWindowProcW":"DefWindowProcA"),NULL);
+        if (o->kind == WIN_GUI_CONTROL) o->stock_procedure = o->procedure;
+    }
     if(!o->procedure)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    if (o->kind == WIN_GUI_CONTROL) o->stock_procedure = o->procedure;
     f->current_handle=h;f->current_generation=o->generation;f->phase=0;f->create_phase=0;
     f->data=win_heap_alloc(p,1536+plan->creation_size[plan->next]);if(!f->data)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;win_find_allocation(p,f->data)->heap_owner=UINT64_MAX;
     status=win_dialog_cs(p,f,o);if(status!=XXEMUL_STATUS_OK)return status;
-    return win_cbt_begin(p,3,h,f->data+96,f->wide,2,(unsigned)(f-p->dialogs),f->sequence,info);
+    return win_cbt_begin(p,3,h,f->data+96,o->wide,2,(unsigned)(f-p->dialogs),f->sequence,info);
 }
 static xxemul_status win_dialog_return(xxemul_windows *p,int waited,xxemul_step_info *info)
 {
@@ -405,6 +438,14 @@ static int win_dialog_api(xxemul_windows *p,const char *name,const uint64_t *arg
         }
         if (!win_resource_lookup(p, arg[0], &type, &template_name, 0, 0u, &image, &entry, &address, &size)) return 1;
         instance = image.base;
+    } else {
+        /* Win32 callers can use a LoadResource result in place of its
+         * template pointer. Resolve only live, loaded guest resources. */
+        const win_resource_record *resource = win_resource_at(p, address, 1);
+        if (resource) {
+            address = resource->address;
+            size = resource->size;
+        }
     }
     *status = win_cbt_event_supported(p, 3, wide);
     if (*status != XXEMUL_STATUS_OK) return 1;
@@ -414,7 +455,7 @@ static int win_dialog_api(xxemul_windows *p,const char *name,const uint64_t *arg
         p->last_error = 8u;
         return 1;
     }
-    win_dialog_plan *plan = win_dialog_parse(p, address, size, status);
+    win_dialog_plan *plan = win_dialog_parse(p, address, size, instance, status);
     if (!plan) return 1;
     plan->instance = instance;
     plan->parent = arg[2];

@@ -4,20 +4,29 @@ static const struct {
     const char *path;
 } win_shell_folders[] = {
     {0x02u, "C:\\Users\\Default\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs"},
+    {0x05u, "C:\\Users\\Default\\Documents"},
     {0x07u, "C:\\Users\\Default\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"},
     {0x09u, "C:\\Users\\Default\\AppData\\Roaming\\Microsoft\\Windows\\SendTo"},
     {0x0bu, "C:\\Users\\Default\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu"},
     {0x10u, "C:\\Users\\Default\\Desktop"},
+    {0x14u, "C:\\Windows\\Fonts"},
+    {0x16u, "C:\\ProgramData\\Microsoft\\Windows\\Start Menu"},
+    {0x17u, "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs"},
+    {0x18u, "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"},
+    {0x19u, "C:\\Users\\Public\\Desktop"},
     {0x1au, "C:\\Users\\Default\\AppData\\Roaming"},
+    {0x1cu, "C:\\Users\\Default\\AppData\\Local"},
+    {0x23u, "C:\\ProgramData"},
 };
 
 #define WIN_SHELL_PIDLS_OFFSET (WIN_SHELL_MALLOC_OFFSET + 0x50u)
-#define WIN_SHELL_MALLOC_THUNKS (WIN_SHELL_MALLOC_OFFSET + 0x80u)
+#define WIN_SHELL_MALLOC_THUNKS (WIN_SHELL_MALLOC_OFFSET + 0xd0u)
 #define WIN_SHELL_FOLDER_COUNT (sizeof(win_shell_folders) / sizeof(win_shell_folders[0]))
 
 _Static_assert(WIN_SHELL_PIDLS_OFFSET + WIN_SHELL_FOLDER_COUNT * 8u <= WIN_SHELL_MALLOC_THUNKS,
                "Shell PIDL slots must fit between the allocator vtable and thunks");
-_Static_assert(WIN_SHELL_MALLOC_THUNKS + 4u * 8u <= 0x85a0u, "Shell allocator thunks must fit in the reserved region");
+_Static_assert(WIN_SHELL_MALLOC_THUNKS + 4u * 8u <= WIN_RPC_PROXY_VTABLE_OFFSET,
+               "Shell allocator thunks must fit before the RPC proxy factory");
 
 static uint64_t win_shell_folder_pidl(const xxemul_windows *process, size_t index)
 {

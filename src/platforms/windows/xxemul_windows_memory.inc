@@ -54,10 +54,11 @@ static int win_memory_api(xxemul_windows *p,const char *name,const uint64_t *arg
             *result=base+(uint64_t)first*4096u;return 1;
         }
         rounded=(arg[1]+4095u)&~UINT64_C(4095);address=(p->heap_cursor+65535u)&~UINT64_C(65535);
-        if(address<p->heap_cursor||address>p->heap_limit||rounded>p->heap_limit-address||p->allocation_count>=WIN_MAX_ALLOCATIONS){p->last_error=8u;return 1;}
+        if(address<p->heap_cursor||address>p->heap_limit||rounded>p->heap_limit-address){p->last_error=8u;return 1;}
+        entry=win_allocation_append(p);if(!entry){p->last_error=8u;return 1;}
         first=(size_t)((address-base)/4096u);last=first+(size_t)(rounded/4096u);
         if(flags&0x1000u)memset(p->emulator->region_data+(size_t)(address-base),0,(size_t)rounded);
-        entry=&p->allocations[p->allocation_count++];memset(entry,0,sizeof(*entry));entry->address=address;entry->size=arg[1];entry->capacity=rounded;entry->heap_owner=UINT64_MAX;entry->active=1u;entry->virtual_memory=1u;
+        entry->address=address;entry->size=arg[1];entry->capacity=rounded;entry->heap_owner=UINT64_MAX;entry->active=1u;entry->virtual_memory=1u;
         p->heap_cursor=address+rounded;
         for(i=first;i<last;i++){win_memory_page*m=&p->memory_pages[i];m->allocation=address;m->initial_protect=protect;m->state=(flags&0x1000u)?0x1000u:0x2000u;m->protect=(flags&0x1000u)?protect:0u;m->type=0x20000u;}
         *result=address;return 1;

@@ -305,6 +305,30 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
         *result=1u;
         return 1;
     }
+    if (win_equal(name, "CreateICA") || win_equal(name, "CreateICW")) {
+        char driver[32];
+        uint64_t selector = arg[0] ? arg[0] : arg[1];
+        if (!selector || !win_guest_string(p, selector, driver, sizeof(driver), win_suffix(name, "W"))) {
+            p->last_error = 87u;
+            return 1;
+        }
+        if (!win_equal(driver, "DISPLAY") || arg[3]) {
+            p->last_error = 50u;
+            return 1;
+        }
+        uint64_t handle = win_gui_new(p, WIN_GUI_DC, 0u);
+        if (!handle) {
+            p->last_error = 8u;
+            return 1;
+        }
+        o = win_gui_at(p, handle);
+        o->owner_id = p->threads[p->thread_current].id;
+        o->style = 2u; /* Device information context. */
+        o->icon[0] = 0xffffffu;
+        o->id = 2u;
+        *result = handle;
+        return 1;
+    }
     if(win_equal(name,"CreateCompatibleDC")){
         uint64_t h,bm;
         if(arg[0]){

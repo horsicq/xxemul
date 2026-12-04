@@ -310,6 +310,7 @@ static xxemul_status win_device_edit_event(xxemul_windows *process, win_gui_obje
             text[1] = (uint16_t)(0xdc00u + ((scalar - 0x10000u) & 0x3ffu));
             units = 2u;
         }
+        if (object->edit_limit && start + units > object->edit_limit) return XXEMUL_STATUS_OK;
         if (start >= capacity - units) return XXEMUL_STATUS_INVALID_ARGUMENT;
     }
     win_gui_object *parent = win_hwnd_at(process, object->parent);

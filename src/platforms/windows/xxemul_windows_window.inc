@@ -4,7 +4,12 @@ static xxemul_status win_thread_yield(xxemul_windows *, xxemul_step_info *);
 static win_gui_object *win_device_target(xxemul_windows *process);
 static int win_device_contains(xxemul_windows *process, win_gui_object *root, win_gui_object *object);
 static int win_dialog_contains(xxemul_windows *p, uint64_t root, uint64_t handle);
+static void win_window_button_set_check(win_gui_object *button, uint64_t check);
 #define WIN_WINDOW_DISABLE_OPERATION 9u
+#define WIN_WINDOW_CHECK_RADIO_OPERATION 10u
+#define WIN_WINDOW_ENUMERATE_OPERATION 11u
+#define WIN_WINDOW_SHOW_OPERATION 12u
+#define WIN_WINDOW_POSITION_HOOK_OPERATION 13u
 #define WIN_WINDOW_SEND_WAIT_STATE 4u
 static uint64_t win_window_handle(xxemul_windows *p, const win_gui_object *o)
 { return UINT64_C(0x10000) + (uint64_t)(o - p->gui_objects); }
@@ -29,11 +34,12 @@ static win_window_frame *win_window_current(xxemul_windows *p)
 static win_window_frame *win_window_request(xxemul_windows *p,uint64_t h,unsigned operation)
 {
     size_t i; win_gui_object *o=win_hwnd_at(p,h); win_window_frame *f;
-    if(!o)return NULL;
+    if(!o&&(h||operation!=WIN_WINDOW_ENUMERATE_OPERATION))return NULL;
     if(p->window_sequence==UINT64_MAX){p->last_error=8u;return NULL;}
     for(i=0;i<WIN_WINDOW_FRAMES&&p->window_frames[i].active;i++){}
     if(i==WIN_WINDOW_FRAMES){p->last_error=8u;return NULL;}
-    f=&p->window_frames[i];memset(f,0,sizeof(*f));f->active=1;f->operation=(uint8_t)operation;f->handle=h;f->procedure=o->procedure;f->object_generation=o->generation;
+    f=&p->window_frames[i];memset(f,0,sizeof(*f));f->active=1;f->operation=(uint8_t)operation;f->handle=h;
+    if(o){f->procedure=o->procedure;f->object_generation=o->generation;}
     f->owner_id=p->threads[p->thread_current].id;f->sequence=++p->window_sequence;p->window_pending=(unsigned)i+1u;return f;
 }
 static void win_menu_release(xxemul_windows *p,uint64_t h,unsigned depth)
@@ -51,6 +57,7 @@ static void win_window_release(xxemul_windows *p,uint64_t h)
     a=win_find_allocation(p,o->extra);if(a)a->active=0;
     {size_t dc;for(dc=0;dc<WIN_GUI_OBJECTS;dc++){win_gui_object *d=&p->gui_objects[dc];if(d->active&&d->kind==WIN_GUI_DC&&d->parent==h)memset(d,0,sizeof(*d));}}
     win_window_properties_release(p,o);
+    free(o->listbox_items);
     memset(o,0,sizeof(*o));
     for(i=0;i<WIN_GUI_OBJECTS;i++){
         win_gui_object *font=&p->gui_objects[i];
@@ -614,6 +621,37 @@ static int win_window_show_activates(uint32_t command)
     return command == 1u || command == 3u || command == 5u || command == 9u || command == 10u;
 }
 
+static int win_window_show_needs_activation(xxemul_windows *process, uint64_t handle, const win_gui_object *window, uint32_t command)
+{
+    return window->width > 0 && window->height > 0 && !(window->style & 0x48000000u) && win_window_show_activates(command) &&
+           win_window_focus_root(process, win_window_focus_handle(process)) != handle;
+}
+
+static int win_window_current_thread_cbt(const xxemul_windows *process)
+{
+    uint32_t owner = process->threads[process->thread_current].id;
+    for (size_t i = 0u; i < WIN_HOOK_SLOTS; ++i) {
+        const win_hook_record *hook = &process->hooks.records[i];
+        if (hook->allocated && hook->enabled && hook->id == 5 && hook->owner_id == owner) return 1;
+    }
+    return 0;
+}
+
+static int win_window_show_state(xxemul_windows *process, uint64_t handle, win_gui_object *window, uint32_t command, int activate)
+{
+    int visible = command != 0u;
+    int changed = visible != window->visible;
+    uint64_t focus = win_window_focus_handle(process);
+    window->visible = (uint8_t)visible;
+    if (visible) window->style |= 0x10000000u;
+    else window->style &= ~0x10000000u;
+    if (activate && win_window_show_needs_activation(process, handle, window, command))
+        (void)win_window_set_focus(process, handle);
+    else if (!visible && (focus == handle || win_window_focus_root(process, focus) == handle))
+        (void)win_window_set_focus(process, 0u);
+    return changed;
+}
+
 static xxemul_status win_dialog_default_message(xxemul_windows *p,uint64_t handle,uint64_t generation,
     uint32_t message,uint64_t wp,uint64_t lp,int wide,uint64_t *result)
 {
@@ -723,10 +761,36 @@ static xxemul_status win_window_wait_resume(xxemul_windows *p,xxemul_step_info *
 }
 static xxemul_status win_window_position_supported(xxemul_windows *p,uint32_t flags,int wide)
 {
-    /* A visibility-only request needs no move/size, Z-order or activation CBT
-     * event. Other forms retain the existing current-thread hook boundary. */
-    if(flags==0x17u||flags==0x57u||flags==0x97u)return XXEMUL_STATUS_OK;
+    if ((flags & 3u) == 3u) return XXEMUL_STATUS_OK;
     return win_cbt_event_supported(p,0,wide);
+}
+
+static int win_window_position_rect(xxemul_windows *process, win_window_frame *frame, uint64_t address, int read)
+{
+    uint8_t bytes[16];
+    uint64_t position = frame->data + 2u * win_word_size(process->emulator);
+    if (read) {
+        if (!win_read(process, address, bytes, sizeof(bytes))) return 0;
+        int64_t width = (int64_t)(int32_t)win_le32(bytes + 8u) - (int32_t)win_le32(bytes);
+        int64_t height = (int64_t)(int32_t)win_le32(bytes + 12u) - (int32_t)win_le32(bytes + 4u);
+        if (width < 0 || width > INT32_MAX || height < 0 || height > INT32_MAX) {
+            process->last_error = 87u;
+            return 0;
+        }
+        win_put32(bytes + 8u, (uint32_t)width);
+        win_put32(bytes + 12u, (uint32_t)height);
+        return win_write(process, position, bytes, sizeof(bytes));
+    }
+    if (!win_read(process, position, bytes, sizeof(bytes))) return 0;
+    int64_t right = (int64_t)(int32_t)win_le32(bytes) + (int32_t)win_le32(bytes + 8u);
+    int64_t bottom = (int64_t)(int32_t)win_le32(bytes + 4u) + (int32_t)win_le32(bytes + 12u);
+    if (right < INT32_MIN || right > INT32_MAX || bottom < INT32_MIN || bottom > INT32_MAX) {
+        process->last_error = 87u;
+        return 0;
+    }
+    win_put32(bytes + 8u, (uint32_t)right);
+    win_put32(bytes + 12u, (uint32_t)bottom);
+    return win_write(process, address, bytes, sizeof(bytes));
 }
 static int win_window_position_apply(xxemul_windows *p,win_window_frame *f)
 {
@@ -778,12 +842,100 @@ static int win_window_position_apply(xxemul_windows *p,win_window_frame *f)
     p->last_error=998u;
     return 0;
 }
+static int win_window_radio_member(xxemul_windows *p, uint64_t root, const win_gui_object *child, int32_t first, int32_t last)
+{
+    int32_t id = (int32_t)child->id;
+    return child->active && !child->destroying && (child->style & 0x40000000u) &&
+           id >= first && id <= last && win_dialog_contains(p, root, child->parent);
+}
+
+static int win_window_radio_callback(const win_gui_object *child)
+{
+    return child->procedure && (child->dialog_proc || child->procedure != child->stock_procedure);
+}
+
+static uint64_t win_window_enumerate_next(xxemul_windows *process, win_window_frame *frame)
+{
+    if (frame->handle && !win_window_frame_object(process, frame)) return 0u;
+    while (frame->enumeration_next < WIN_GUI_OBJECTS) {
+        uint64_t handle = UINT64_C(0x10000) + frame->enumeration_next++;
+        win_gui_object *window = win_hwnd_at(process, handle);
+        if (!window || window->destroying || window->generation > frame->enumeration_generation) continue;
+        if (!frame->handle && !(window->style & 0x40000000u)) return handle;
+        for (size_t depth = 0u; frame->handle && window && (window->style & 0x40000000u) && depth < WIN_GUI_OBJECTS; ++depth) {
+            if (window->parent == frame->handle) return handle;
+            window = win_hwnd_at(process, window->parent);
+        }
+    }
+    return 0u;
+}
+
 static xxemul_status win_window_invoke(xxemul_windows *p,win_window_frame *f,xxemul_step_info *info)
 {
     xxemul *e=p->emulator;
     uint8_t width=win_word_size(e);
     uint64_t sp=(f->caller.gpr[XXEMUL_X86_RSP]&~UINT64_C(15))-(width==8u?40u:32u);
     uint64_t msg=f->message,wp=f->wparam,lp=f->lparam,callback_handle=f->handle;
+    if (f->operation == WIN_WINDOW_POSITION_HOOK_OPERATION) {
+        uint64_t rectangle = f->data + (width == 8u ? 40u : 28u);
+        if (!win_window_frame_object(p, f) || !win_window_position_rect(p, f, rectangle, 0))
+            return win_window_finish_result(p, f, 0u, info);
+        f->cbt_state = 1u;
+        xxemul_status status = win_cbt_begin(p, 0, f->handle, rectangle, f->cbt_wide,
+                                           WIN_HOOK_RESUME_WINDOW, (unsigned)(f - p->window_frames), f->sequence, info);
+        if (status != XXEMUL_STATUS_OK && f->active && f->operation == WIN_WINDOW_POSITION_HOOK_OPERATION)
+            win_window_finish_result(p, f, 0u, info);
+        return status;
+    }
+    if (f->operation == WIN_WINDOW_SHOW_OPERATION) {
+        win_gui_object *window = win_window_frame_object(p, f);
+        if (!window) return win_window_finish_result(p, f, f->result, info);
+        uint8_t activation[16] = {0};
+        uint64_t old_active = win_window_focus_root(p, win_window_focus_handle(p));
+        if (width == 8u) win_put64(activation + 8u, old_active);
+        else win_put32(activation + 4u, (uint32_t)old_active);
+        f->data = win_heap_alloc(p, width * 2u);
+        if (!f->data) return win_window_finish_result(p, f, f->result, info);
+        win_find_allocation(p, f->data)->heap_owner = UINT64_MAX;
+        if (!win_write(p, f->data, activation, width * 2u)) {
+            win_window_finish_result(p, f, f->result, info);
+            return XXEMUL_STATUS_ADDRESS_FAULT;
+        }
+        f->cbt_state = 1u;
+        xxemul_status status = win_cbt_begin(p, 5, f->handle, f->data, f->cbt_wide,
+                                           WIN_HOOK_RESUME_WINDOW, (unsigned)(f - p->window_frames), f->sequence, info);
+        if (status != XXEMUL_STATUS_OK && f->active && f->operation == WIN_WINDOW_SHOW_OPERATION)
+            win_window_finish_result(p, f, f->result, info);
+        return status;
+    }
+    int enumerating = f->operation == WIN_WINDOW_ENUMERATE_OPERATION;
+    if (enumerating) {
+        callback_handle = win_window_enumerate_next(p, f);
+        if (!callback_handle) return win_window_finish_result(p, f, 1u, info);
+        msg = f->lparam; /* WNDENUMPROC(HWND, LPARAM) */
+    }
+    if (f->operation == WIN_WINDOW_CHECK_RADIO_OPERATION) {
+        win_gui_object *root = win_window_frame_object(p, f);
+        if (!root || root->destroying) return win_window_finish_result(p, f, 1u, info);
+        callback_handle = 0u;
+        while (f->radio_next < WIN_GUI_OBJECTS) {
+            win_gui_object *child = &p->gui_objects[f->radio_next++];
+            if (child->generation > f->radio_generation ||
+                !win_window_radio_member(p, f->handle, child, f->radio_first, f->radio_last)) continue;
+            wp = (int32_t)child->id == f->radio_selected;
+            if (!win_window_radio_callback(child)) {
+                win_window_button_set_check(child, wp);
+                continue;
+            }
+            if (child->owner_id != f->owner_id) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            callback_handle = win_window_handle(p, child);
+            f->procedure = child->procedure;
+            break;
+        }
+        if (!callback_handle) return win_window_finish_result(p, f, 1u, info);
+        msg = 0x00f1u; /* BM_SETCHECK */
+        lp = 0u;
+    }
     if((f->operation==1u||f->operation==2u)&&!f->cbt_state){
         win_gui_object *o=win_window_frame_object(p,f);xxemul_status status;
         unsigned code=f->operation==1u?3u:4u;
@@ -846,7 +998,8 @@ static xxemul_status win_window_invoke(xxemul_windows *p,win_window_frame *f,xxe
         e->x86.gpr[8]=wp;
         e->x86.gpr[9]=lp;
     }
-    else if(!win_store(p,sp+4u,4u,callback_handle)||!win_store(p,sp+8u,4u,msg)||!win_store(p,sp+12u,4u,wp)||!win_store(p,sp+16u,4u,lp))return XXEMUL_STATUS_ADDRESS_FAULT;
+    else if(!win_store(p,sp+4u,4u,callback_handle)||!win_store(p,sp+8u,4u,msg)||
+            (!enumerating&&(!win_store(p,sp+12u,4u,wp)||!win_store(p,sp+16u,4u,lp))))return XXEMUL_STATUS_ADDRESS_FAULT;
     f->call_sp=sp;
     e->x86.gpr[4]=sp;
     e->x86.ip=f->procedure;
@@ -927,8 +1080,32 @@ static xxemul_status win_window_cbt_resume(xxemul_windows *p,unsigned slot,uint6
     if(slot>=WIN_WINDOW_FRAMES)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     f=&p->window_frames[slot];
     if(!f->active||f->sequence!=sequence||f->owner_id!=p->threads[p->thread_current].id||
-       f->cbt_state!=1u||(f->operation!=1u&&f->operation!=2u))return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+       f->cbt_state!=1u)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     o=win_window_frame_object(p,f);f->cbt_state=2u;
+    if (f->operation == WIN_WINDOW_POSITION_HOOK_OPERATION) {
+        uint64_t flags;
+        if (value || !o) return win_window_finish_result(p, f, 0u, info);
+        if (!win_load(p, f->data + 2u * width + 16u, 4u, &flags)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        if (!win_window_position_rect(p, f, f->data + (width == 8u ? 40u : 28u), 1))
+            return win_window_finish_result(p, f, 0u, info);
+        f->operation = 5u;
+        if (flags & 0x400u) { /* SWP_NOSENDCHANGING */
+            if (!win_window_position_apply(p, f)) return win_window_finish_result(p, f, 0u, info);
+            f->phase = 1u;
+        }
+        return win_window_invoke(p, f, info);
+    }
+    if (f->operation == WIN_WINDOW_SHOW_OPERATION) {
+        if (!o || !win_window_show_state(p, f->handle, o, (uint32_t)f->wparam, !value))
+            return win_window_finish_result(p, f, f->result, info);
+        f->operation = 3u;
+        f->procedure = o->procedure;
+        f->message = 0x18u; /* WM_SHOWWINDOW */
+        f->wparam = o->visible;
+        f->fixed_result = 1u;
+        return win_window_invoke(p, f, info);
+    }
+    if(f->operation!=1u&&f->operation!=2u)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     if(f->operation==1u){
         uint64_t pcs,insert;uint8_t rectangle[16]={0};
         if(!o)return win_window_finish_result(p,f,0u,info);
@@ -971,12 +1148,15 @@ static xxemul_status win_window_return(xxemul_windows *p,xxemul_step_info *info)
         if(!win_window_frame_object(p,f))return win_window_finish_result(p,f,f->result,info);
         return win_window_destroy_next(p,f,info);
     }
-    if(!f||e->x86.gpr[4]!=f->call_sp+(width==8u?8u:20u))return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if(!f||e->x86.gpr[4]!=f->call_sp+(width==8u?8u:f->operation==WIN_WINDOW_ENUMERATE_OPERATION?12u:20u))return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     for(i=0;i<(width==8u?8u:4u);i++){
         unsigned r=width==8u?nv64[i]:nv32[i];
         if(e->x86.gpr[r]!=f->caller.gpr[r])return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     }
     if(width==8u&&memcmp(e->x86.xmm[6],f->caller.xmm[6],10u*16u))return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if (f->operation == WIN_WINDOW_ENUMERATE_OPERATION)
+        return (uint32_t)value ? win_window_invoke(p, f, info) : win_window_finish_result(p, f, 0u, info);
+    if (f->operation == WIN_WINDOW_CHECK_RADIO_OPERATION) return win_window_invoke(p, f, info);
     if (f->operation == WIN_WINDOW_DISABLE_OPERATION) {
         win_gui_object *window = win_window_frame_object(p, f);
         if (!f->phase && window && !window->destroying) {
@@ -1184,6 +1364,133 @@ static int win_window_button_message(win_gui_object *button, uint32_t message, u
     return 0;
 }
 
+static int win_listbox_text_order(const uint16_t *left, const uint16_t *right)
+{
+    for (; win_reg_fold(*left) == win_reg_fold(*right); ++left, ++right)
+        if (!*left) return 0;
+    return (int)win_reg_fold(*left) - (int)win_reg_fold(*right);
+}
+
+static int win_window_listbox_message(xxemul_windows *process, win_gui_object *list, const uint64_t *arg,
+                                      int wide, uint64_t *result, xxemul_status *status)
+{
+    static const uint16_t name[] = {'L', 'i', 's', 't', 'B', 'o', 'x', 0};
+    if (list->class_ordinal != 0x83u && (list->class_ordinal || !win_reg_name_equal(list->class_name, name))) return 0;
+
+    uint32_t message = (uint32_t)arg[1];
+    uint32_t index = (uint32_t)arg[2];
+    int has_strings = !(list->style & 0x30u) || (list->style & 0x40u);
+    switch (message) {
+    case 0x0180u: /* LB_ADDSTRING */
+    case 0x0181u: { /* LB_INSERTSTRING */
+        win_listbox_item item = {0};
+        if (has_strings) {
+            xxemul_status read = win_gui_read_text_value(process, arg[3], wide, 256u, item.text);
+            if (read != XXEMUL_STATUS_OK) {
+                if (read == XXEMUL_STATUS_ADDRESS_FAULT) *status = read;
+                *result = UINT64_MAX - 1u; /* LB_ERRSPACE */
+                return 1;
+            }
+        } else if (!(list->style & 0x2000u)) { /* LBS_NODATA */
+            item.data = arg[3];
+        }
+        if (message == 0x0180u || index == UINT32_MAX) index = list->listbox_count;
+        if (index > list->listbox_count) {
+            *result = UINT64_MAX; /* LB_ERR */
+            return 1;
+        }
+        if (message == 0x0180u && has_strings && (list->style & 2u)) { /* LBS_SORT */
+            index = 0u;
+            while (index < list->listbox_count && win_listbox_text_order(item.text, list->listbox_items[index].text) >= 0) ++index;
+        }
+        if (list->listbox_count == list->listbox_capacity) {
+            const uint32_t max_items = 4096u;
+            uint32_t capacity = list->listbox_capacity ? 2u * list->listbox_capacity : 16u;
+            win_listbox_item *items = capacity <= max_items ? realloc(list->listbox_items, capacity * sizeof(*items)) : NULL;
+            if (!items) {
+                *result = UINT64_MAX - 1u;
+                return 1;
+            }
+            list->listbox_items = items;
+            list->listbox_capacity = capacity;
+        }
+        if (index < list->listbox_count)
+            memmove(&list->listbox_items[index + 1u], &list->listbox_items[index],
+                    (list->listbox_count - index) * sizeof(item));
+        list->listbox_items[index] = item;
+        ++list->listbox_count;
+        *result = index;
+        return 1;
+    }
+    case 0x0182u: /* LB_DELETESTRING */
+        *result = UINT64_MAX;
+        if (index < list->listbox_count) {
+            --list->listbox_count;
+            if (index < list->listbox_count)
+                memmove(&list->listbox_items[index], &list->listbox_items[index + 1u],
+                        (list->listbox_count - index) * sizeof(*list->listbox_items));
+            *result = list->listbox_count;
+        }
+        return 1;
+    case 0x0184u: /* LB_RESETCONTENT */
+        list->listbox_count = 0u;
+        *result = 0u;
+        return 1;
+    case 0x0185u: { /* LB_SETSEL */
+        uint32_t selected = (uint32_t)arg[3];
+        *result = UINT64_MAX;
+        if (!(list->style & 0x0808u)) return 1; /* LBS_EXTENDEDSEL | LBS_MULTIPLESEL */
+        if (selected == UINT32_MAX) {
+            for (size_t i = 0u; i < list->listbox_count; ++i) list->listbox_items[i].selected = (uint8_t)(arg[2] != 0u);
+        } else {
+            if (selected >= list->listbox_count) return 1;
+            list->listbox_items[selected].selected = (uint8_t)(arg[2] != 0u);
+        }
+        *result = 0u;
+        return 1;
+    }
+    case 0x0187u: /* LB_GETSEL */
+        *result = index < list->listbox_count ? list->listbox_items[index].selected : UINT64_MAX;
+        return 1;
+    case 0x0189u: /* LB_GETTEXT */
+    case 0x018au: /* LB_GETTEXTLEN */
+        *result = UINT64_MAX;
+        if (index >= list->listbox_count) return 1;
+        if (!has_strings) {
+            uint8_t width = win_word_size(process->emulator);
+            if (message == 0x0189u && !win_store(process, arg[3], width, list->listbox_items[index].data))
+                *status = XXEMUL_STATUS_ADDRESS_FAULT;
+            *result = width;
+        } else if (message == 0x0189u) {
+            *status = win_gui_write_text(process, list->listbox_items[index].text, arg[3], 256u, wide, result);
+        } else {
+            for (*result = 0u; list->listbox_items[index].text[*result]; ++*result) {}
+        }
+        return 1;
+    case 0x018bu: /* LB_GETCOUNT */
+        *result = list->listbox_count;
+        return 1;
+    case 0x01a2u: { /* LB_FINDSTRINGEXACT */
+        uint16_t pattern[256];
+        *result = UINT64_MAX;
+        if (!has_strings || (index != UINT32_MAX && index >= list->listbox_count)) return 1;
+        xxemul_status read = win_gui_read_text_value(process, arg[3], wide, 256u, pattern);
+        if (read == XXEMUL_STATUS_ADDRESS_FAULT) *status = read;
+        if (read != XXEMUL_STATUS_OK) return 1;
+        for (size_t i = 0u; i < list->listbox_count; ++i) {
+            if (++index >= list->listbox_count) index = 0u;
+            if (win_listbox_text_order(pattern, list->listbox_items[index].text) == 0) {
+                *result = index;
+                break;
+            }
+        }
+        return 1;
+    }
+    default:
+        return 0;
+    }
+}
+
 static win_window_frame *win_window_button_notify(xxemul_windows *process, win_gui_object *button)
 {
     /* A registered guest subclass can delegate to the stock Button procedure. */
@@ -1278,7 +1585,41 @@ static int win_window_button_try_step(xxemul_windows *process, xxemul_step_info 
 static int win_window_call(xxemul_windows *p,const char *name,const uint64_t *arg,uint64_t *result,xxemul_status *status)
 {
     uint8_t width=win_word_size(p->emulator);win_gui_object *o;win_window_frame *f;size_t i;
+    if (win_equal(name, "CopyRect") || win_equal(name, "SetRectEmpty")) {
+        uint8_t rectangle[16] = {0};
+        if ((win_equal(name, "CopyRect") && !win_read(p, arg[1], rectangle, sizeof(rectangle))) ||
+            !win_write(p, arg[0], rectangle, sizeof(rectangle))) {
+            *status = XXEMUL_STATUS_ADDRESS_FAULT;
+            return 1;
+        }
+        *result = 1u;
+        return 1;
+    }
     *status=XXEMUL_STATUS_OK;
+    if (win_equal(name, "EnumChildWindows") || win_equal(name, "EnumWindows")) {
+        int child = win_equal(name, "EnumChildWindows");
+        uint64_t parent = child ? arg[0] : 0u;
+        uint64_t callback = arg[child];
+        if (parent && !win_hwnd_at(p, parent)) {
+            p->last_error = 1400u;
+            return 1;
+        }
+        if (!callback) {
+            p->last_error = 87u;
+            return 1;
+        }
+        if (p->emulator->arch != XXEMUL_ARCH_X86) {
+            *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            return 1;
+        }
+        f = win_window_request(p, parent, WIN_WINDOW_ENUMERATE_OPERATION);
+        if (f) {
+            f->procedure = callback;
+            f->lparam = arg[child + 1];
+            f->enumeration_generation = p->gui_generation;
+        }
+        return 1;
+    }
     if(win_equal(name,"SetWindowPos")){
         uint32_t flags=(uint32_t)arg[6];uint8_t pos[40]={0};unsigned off=width*2u;o=win_hwnd_at(p,arg[0]);
         if(!o||o->owner_id!=p->threads[p->thread_current].id){p->last_error=1400u;return 1;}
@@ -1287,16 +1628,20 @@ static int win_window_call(xxemul_windows *p,const char *name,const uint64_t *ar
         /* Stored geometry/visibility and callbacks are supported; activation,
          * Z-order and repaint scheduling remain outside the headless profile. */
         if(!(flags&4u)&&arg[1]&&arg[1]!=1u&&arg[1]!=(width==8u?UINT64_MAX:UINT32_MAX)&&arg[1]!=(width==8u?UINT64_MAX-1u:UINT32_MAX-1u)&&!win_hwnd_at(p,arg[1])){p->last_error=1400u;return 1;}
-        f=win_window_request(p,arg[0],5u);if(!f)return 1;f->data=win_heap_alloc(p,width==8u?40u:28u);if(!f->data){memset(f,0,sizeof(*f));p->window_pending=0;p->last_error=8u;return 1;}win_find_allocation(p,f->data)->heap_owner=UINT64_MAX;
+        int hook = (flags & 3u) != 3u && win_window_current_thread_cbt(p);
+        f=win_window_request(p,arg[0],hook?WIN_WINDOW_POSITION_HOOK_OPERATION:5u);if(!f)return 1;
+        f->cbt_wide = o->wide;
+        f->data=win_heap_alloc(p,(width==8u?40u:28u)+(hook?16u:0u));if(!f->data){memset(f,0,sizeof(*f));p->window_pending=0;p->last_error=8u;return 1;}win_find_allocation(p,f->data)->heap_owner=UINT64_MAX;
         if(width==8u){win_put64(pos,arg[0]);win_put64(pos+8u,arg[1]);}else{win_put32(pos,(uint32_t)arg[0]);win_put32(pos+4u,(uint32_t)arg[1]);}
         win_put32(pos+off,(uint32_t)(flags&2u?o->x:(int32_t)arg[2]));win_put32(pos+off+4u,(uint32_t)(flags&2u?o->y:(int32_t)arg[3]));win_put32(pos+off+8u,(uint32_t)(flags&1u?o->width:(int32_t)arg[4]));win_put32(pos+off+12u,(uint32_t)(flags&1u?o->height:(int32_t)arg[5]));win_put32(pos+off+16u,flags);
         if(!win_write(p,f->data,pos,width==8u?40u:28u)){win_find_allocation(p,f->data)->active=0;memset(f,0,sizeof(*f));p->window_pending=0;*status=XXEMUL_STATUS_ADDRESS_FAULT;return 1;}
-        if(flags&0x400u){if(!win_window_position_apply(p,f)){win_find_allocation(p,f->data)->active=0;memset(f,0,sizeof(*f));p->window_pending=0;return 1;}f->phase=1;}return 1;
+        if(!hook&&(flags&0x400u)){if(!win_window_position_apply(p,f)){win_find_allocation(p,f->data)->active=0;memset(f,0,sizeof(*f));p->window_pending=0;return 1;}f->phase=1;}return 1;
     }
     if(win_equal(name,"CreateWindowExA")||win_equal(name,"CreateWindowExW")){
         uint32_t error;int wide=win_suffix(name,"W");uint64_t h;uint8_t cs[112]={0};unsigned off;
         const win_gui_stock_class *stock;
-        win_gui_class *c = win_gui_class_find(p, arg[10], arg[1], wide, &error, &stock);
+        uint64_t class_instance = arg[10] ? arg[10] : p->image_base;
+        win_gui_class *c = win_gui_class_find(p, class_instance, arg[1], wide, &error, &stock);
         if (!c && !stock) {p->last_error=error;return 1;}
         if(arg[8]&&!win_hwnd_at(p,arg[8])){p->last_error=1400u;return 1;}
         if(arg[8]&&win_hwnd_at(p,arg[8])->owner_id!=p->threads[p->thread_current].id){*status=XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;return 1;}
@@ -1351,6 +1696,7 @@ static int win_window_call(xxemul_windows *p,const char *name,const uint64_t *ar
     if(win_prefix(name,"DefWindowProc")){
         o=win_hwnd_at(p,arg[0]);if(!o){p->last_error=1400u;return 1;}
         if (win_window_button_message(o, (uint32_t)arg[1], arg[2], result)) return 1;
+        if (win_window_listbox_message(p, o, arg, win_suffix(name, "W"), result, status)) return 1;
         if ((uint32_t)arg[1] == 0x00f5u && win_window_stock_button(o)) { /* BM_CLICK */
             (void)win_window_button_notify(p, o);
             return 1;
@@ -1374,17 +1720,20 @@ static int win_window_call(xxemul_windows *p,const char *name,const uint64_t *ar
     }
     if(win_equal(name,"ShowWindow")||win_equal(name,"UpdateWindow")){
         o=win_hwnd_at(p,arg[0]);if(!o){p->last_error=1400u;return 1;}*result=win_equal(name,"ShowWindow")?o->visible:1u;
-        if(win_equal(name,"ShowWindow")){*status=win_cbt_event_supported(p,5,o->wide);if(*status!=XXEMUL_STATUS_OK)return 1;}
         if(win_equal(name,"ShowWindow")){
             uint32_t command=(uint32_t)arg[1];
-            uint64_t focused=win_window_focus_handle(p);
-            int visible=command!=0u, changed=visible!=o->visible;
-            o->visible=(uint8_t)visible;
-            if(visible)o->style|=0x10000000u;else o->style&=~0x10000000u;
-            if(visible&&o->width>0&&o->height>0&&!(o->style&0x48000000u)&&win_window_show_activates(command)&&
-               win_window_focus_root(p,focused)!=arg[0]) (void)win_window_set_focus(p,arg[0]);
-            else if(!visible&&(focused==arg[0]||win_window_focus_root(p,focused)==arg[0])) (void)win_window_set_focus(p,0u);
-            if(!changed)return 1;
+            if (win_window_show_needs_activation(p, arg[0], o, command) && win_window_current_thread_cbt(p)) {
+                *status = win_cbt_event_supported(p, 5, o->wide);
+                if (*status != XXEMUL_STATUS_OK) return 1;
+                f = win_window_request(p, arg[0], WIN_WINDOW_SHOW_OPERATION);
+                if (f) {
+                    f->wparam = command;
+                    f->result = *result;
+                    f->cbt_wide = o->wide;
+                }
+                return 1;
+            }
+            if (!win_window_show_state(p, arg[0], o, command, 1)) return 1;
         }
         f=win_window_request(p,arg[0],3u);if(f){f->message=win_equal(name,"ShowWindow")?0x18u:0xfu;f->wparam=win_equal(name,"ShowWindow")?o->visible:0;f->fixed_result=1;f->result=*result;}return 1;
     }

@@ -71,7 +71,8 @@ static xxemul_windows_gui_role win_object_role(const win_gui_object *object, con
         default: return XXEMUL_WINDOWS_GUI_ROLE_BUTTON;
         }
     }
-    if (win_equal(class_name, "Edit")) return XXEMUL_WINDOWS_GUI_ROLE_EDIT;
+    if (win_equal(class_name, "Edit") || win_equal(class_name, "RichEdit") ||
+        win_equal(class_name, "RichEdit20A") || win_equal(class_name, "RichEdit20W")) return XXEMUL_WINDOWS_GUI_ROLE_EDIT;
     if (win_equal(class_name, "Static")) return XXEMUL_WINDOWS_GUI_ROLE_LABEL;
     if (win_equal(class_name, "ListBox")) return XXEMUL_WINDOWS_GUI_ROLE_LIST;
     if (win_equal(class_name, "ComboBox")) return XXEMUL_WINDOWS_GUI_ROLE_COMBO;
