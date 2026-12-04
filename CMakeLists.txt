@@ -202,7 +202,7 @@ if(XXEMUL_ENABLE_AMIGAOS)
     target_sources(xxemul PRIVATE src/platforms/amigaos/xxemul_amigahunk.c src/platforms/amigaos/xxemul_amigaos.c)
 endif()
 if(XXEMUL_ENABLE_OS2)
-    target_sources(xxemul PRIVATE src/formats/xxemul_os2_lx.c src/platforms/xxemul_os2.c)
+    target_sources(xxemul PRIVATE src/platforms/os2/xxemul_os2_lx.c src/platforms/os2/xxemul_os2.c)
 endif()
 if(XXEMUL_ENABLE_WIN16)
     target_sources(xxemul PRIVATE src/platforms/win16/xxemul_win16_ne.c
@@ -288,8 +288,8 @@ endif()
 if(XXEMUL_ENABLE_CPM)
     add_library(xxemul_cpm STATIC
         include/xxemul/xxemul_cpm.h
-        src/platforms/xxemul_cpm.cpp
-        src/platforms/xxemul_cpm_internal.h)
+        src/platforms/cpm/xxemul_cpm.cpp
+        src/platforms/cpm/xxemul_cpm_internal.h)
     add_library(xxemul::cpm ALIAS xxemul_cpm)
     target_compile_features(xxemul_cpm PRIVATE cxx_std_17)
     target_link_libraries(xxemul_cpm PUBLIC xxemul::xxemul PRIVATE cdisasm::cdisasm xxfclib::xxfclib)

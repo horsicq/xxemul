@@ -428,6 +428,10 @@ XXEMUL_API xxemul_status xxemul_set_windows_activation_context(xxemul *emulator,
  * in this session share the registry. Only one session may write the same file
  * at a time. Pass NULL to share an in-memory registry without opening a file. */
 XXEMUL_API xxemul_status xxemul_windows_set_registry_file(xxemul *emulator, const char *path);
+/** Select the modeled Windows guest administrator account profile before
+ * executing the guest. The standard profile is the default. Windows child
+ * processes inherit the profile. Host privileges are unaffected. */
+XXEMUL_API xxemul_status xxemul_windows_set_guest_administrator(xxemul *emulator, int enabled);
 /** Save the shared Windows session registry as Registry.ini in an existing
  * guest C: directory. The UTF-8 destination must stay inside the guest working
  * directory. This also exports an empty registry and preserves an existing

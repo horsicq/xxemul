@@ -6,7 +6,7 @@
 #include "platforms/amigaos/xxemul_amigaos.h"
 #include "platforms/darwin/xxemul_darwin.h"
 #include "platforms/msdos/xxemul_dos_files.h"
-#include "platforms/xxemul_os2.h"
+#include "platforms/os2/xxemul_os2.h"
 #include "platforms/win16/xxemul_win16.h"
 
 #include <limits.h>

@@ -194,6 +194,7 @@ struct xxemul {
     int x86_rep_partial;
     int debug_traps;
     int windows_fault_dispatch;
+    int windows_guest_administrator;
     uint8_t windows_native_dll_count;
     uint8_t windows_native_policy_locked;
     uint8_t windows_default_actctx;

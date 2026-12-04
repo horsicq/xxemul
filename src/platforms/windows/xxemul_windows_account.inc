@@ -5,6 +5,8 @@ static const uint8_t win_guest_account_sid[] = {
 };
 /* BUILTIN Users (S-1-5-32-545). */
 static const uint8_t win_guest_users_sid[] = {1u, 2u, 0u, 0u, 0u, 0u, 0u, 5u, 32u, 0u, 0u, 0u, 0x21u, 2u, 0u, 0u};
+/* BUILTIN Administrators (S-1-5-32-544). */
+static const uint8_t win_guest_administrators_sid[] = {1u, 2u, 0u, 0u, 0u, 0u, 0u, 5u, 32u, 0u, 0u, 0u, 0x20u, 2u, 0u, 0u};
 #define WIN_ALLOCATED_SID_OWNER (UINT64_MAX - 4u)
 
 static xxemul_status win_account_get_name(xxemul_windows *process, const uint64_t *arg, int user, int wide, uint64_t *result)
@@ -28,24 +30,34 @@ static xxemul_status win_account_get_name(xxemul_windows *process, const uint64_
 
 static xxemul_status win_account_token_information(xxemul_windows *process, const uint64_t *arg, uint64_t *result)
 {
-    uint8_t width = win_word_size(process->emulator);
-    int groups = arg[1] == 2u;
-    size_t entry = groups ? width : 0u;
-    size_t header_size = entry + 2u * width;
-    const uint8_t *sid = groups ? win_guest_users_sid : win_guest_account_sid;
-    size_t sid_size = groups ? sizeof(win_guest_users_sid) : sizeof(win_guest_account_sid);
-    size_t size = header_size + sid_size;
+    const uint8_t width = win_word_size(process->emulator);
+    const int administrator = process->emulator->windows_guest_administrator;
+    const int groups = arg[1] == 2u;
+    const int elevation = arg[1] == 20u;
+    const size_t count = groups && administrator ? 2u : 1u;
+    const size_t sid_size = groups ? sizeof(win_guest_users_sid) : sizeof(win_guest_account_sid);
+    const size_t entries_offset = groups ? width : 0u;
+    const size_t sid_offset = entries_offset + 2u * width * count;
+    const size_t size = elevation ? 4u : sid_offset + sid_size * count;
     if (!arg[4] || !win_store(process, arg[4], 4u, size)) return XXEMUL_STATUS_ADDRESS_FAULT;
     if (!arg[2] || arg[3] < size) {
         process->last_error = 122u; /* ERROR_INSUFFICIENT_BUFFER */
         return XXEMUL_STATUS_OK;
     }
-    if (!xxemul_windows_memory_access(process, arg[2], size, 1u, 0) ||
-        (groups && !win_store(process, arg[2], width, 1u)) ||
-        !win_store(process, arg[2] + entry, width, arg[2] + header_size) ||
-        !win_store(process, arg[2] + entry + width, width, groups ? 7u : 0u) ||
-        !win_write(process, arg[2] + header_size, sid, sid_size))
-        return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (!xxemul_windows_memory_access(process, arg[2], size, 1u, 0)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (elevation) {
+        if (!win_store(process, arg[2], 4u, (uint32_t)administrator)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    } else {
+        const uint8_t *sids[] = {groups ? win_guest_users_sid : win_guest_account_sid, win_guest_administrators_sid};
+        if (groups && !win_store(process, arg[2], width, count)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        for (size_t i = 0u; i < count; ++i) {
+            const uint64_t entry = arg[2] + entries_offset + 2u * width * i;
+            const uint64_t address = arg[2] + sid_offset + sid_size * i;
+            if (!win_store(process, entry, width, address) ||
+                !win_store(process, entry + width, width, groups ? 7u : 0u) ||
+                !win_write(process, address, sids[i], sid_size)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        }
+    }
     *result = 1u;
     return XXEMUL_STATUS_OK;
 }
