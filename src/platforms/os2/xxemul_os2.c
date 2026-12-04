@@ -1,0 +1,1001 @@
+/* SPDX-License-Identifier: MIT */
+
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "xxemul_os2.h"
+#include "../../xxemul_internal.h"
+#include "../xxemul_host_path.h"
+
+#include <limits.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+#define OS2_THUNK_OFFSET 0x100u
+#define OS2_THUNK_STRIDE 4u
+#define OS2_TIB_OFFSET 0x4000u
+#define OS2_TIB2_OFFSET 0x4040u
+#define OS2_PIB_OFFSET 0x4080u
+#define OS2_ENV_OFFSET 0x4100u
+#define OS2_HEAP_OFFSET 0x10000u
+#define OS2_PAGE_SIZE 4096u
+#define OS2_IMPORT_LIMIT ((OS2_TIB_OFFSET - OS2_THUNK_OFFSET) / OS2_THUNK_STRIDE)
+#define OS2_MODULE_HANDLE 1u
+#define OS2_DOSCALLS_HANDLE 2u
+#define OS2_NLS_HANDLE 3u
+#define OS2_HANDLE_COUNT 64u
+#define OS2_PATH_MAX 260u
+
+enum {
+    OS2_OK = 0, OS2_INVALID_FUNCTION = 1, OS2_INVALID_HANDLE = 6, OS2_TOO_MANY_OPEN_FILES = 4,
+    OS2_ACCESS_DENIED = 5, OS2_NOT_ENOUGH_MEMORY = 8, OS2_INVALID_DRIVE = 15, OS2_NO_MORE_FILES = 18,
+    OS2_WRITE_FAULT = 29, OS2_READ_FAULT = 30, OS2_NOT_SUPPORTED = 50, OS2_FILE_EXISTS = 80,
+    OS2_INVALID_PARAMETER = 87, OS2_BUFFER_OVERFLOW = 111, OS2_INVALID_LEVEL = 124, OS2_MODULE_NOT_FOUND = 126, OS2_PROCEDURE_NOT_FOUND = 127,
+    OS2_ENVVAR_NOT_FOUND = 203, OS2_INVALID_ADDRESS = 487,
+    OS2_PAG_COMMIT = 0x10, OS2_PAG_DECOMMIT = 0x20, OS2_PAG_BASE = 0x10000, OS2_PAG_FREE = 0x4000
+};
+
+typedef struct os2_api {
+    uint16_t ordinal;
+    uint8_t arguments;
+    const char *name;
+} os2_api;
+
+/* Open Watcom bseord.h names the DOSCALLS 32-bit ordinal table. */
+static const os2_api os2_apis[] = {
+    {209, 1, "DosSetMaxFH"}, {212, 1, "DosError"}, {223, 4, "DosQueryPathInfo"}, {224, 3, "DosQueryHType"},
+    {227, 2, "DosScanEnv"}, {229, 1, "DosSleep"}, {230, 1, "DosGetDateTime"}, {232, 0, "DosEnterCritSec"},
+    {233, 0, "DosExitCritSec"}, {234, 2, "DosExit"}, {254, 1, "DosResetBuffer"}, {256, 4, "DosSetFilePtr"},
+    {257, 1, "DosClose"}, {260, 2, "DosDupHandle"}, {272, 2, "DosSetFileSize"}, {273, 8, "DosOpen"},
+    {274, 3, "DosQueryCurrentDir"}, {275, 2, "DosQueryCurrentDisk"}, {276, 2, "DosQueryFHState"},
+    {279, 4, "DosQueryFileInfo"}, {281, 4, "DosRead"}, {282, 4, "DosWrite"}, {291, 3, "DosQueryCp"},
+    {299, 3, "DosAllocMem"}, {304, 1, "DosFreeMem"}, {305, 3, "DosSetMem"}, {306, 3, "DosQueryMem"},
+    {312, 2, "DosGetInfoBlocks"}, {319, 2, "DosQueryModuleHandle"}, {320, 3, "DosQueryModuleName"}, {321, 4, "DosQueryProcAddr"},
+    {348, 4, "DosQuerySysInfo"}, {354, 1, "DosSetExceptionHandler"}, {355, 1, "DosUnsetExceptionHandler"},
+    {382, 2, "DosSetRelMaxFH"}
+};
+static const os2_api os2_query_dbcs_env = {6, 3, "DosQueryDBCSEnv"};
+
+typedef struct os2_imported {
+    const os2_api *api;
+    char *label;
+} os2_imported;
+
+typedef struct os2_file {
+    xx_io_device *io;
+    unsigned references;
+    unsigned access;
+    int stream;
+} os2_file;
+
+typedef struct os2_block {
+    uint32_t base, size, flags;
+} os2_block;
+
+struct xxemul_os2 {
+    xxemul *emulator;
+    uint32_t arena, stack_begin, stack_top, heap_end;
+    int started, executed, exit_code;
+    char working_directory[4096];
+    char module_path[OS2_PATH_MAX];
+    char command[8192];
+    size_t module_length, command_length;
+    char error[560];
+    os2_imported *imports;
+    unsigned import_count, import_capacity;
+    os2_file files[OS2_HANDLE_COUNT];
+    uint8_t handles[OS2_HANDLE_COUNT];
+    uint32_t handle_limit;
+    os2_block blocks[128];
+    uint64_t elapsed_ms;
+    uint8_t input_line[4096];
+    size_t input_length;
+};
+
+static unsigned os2_lower(unsigned c)
+{
+    return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
+}
+
+static int os2_equal_n(const char *left, const char *right, size_t count)
+{
+    for (size_t i = 0; i < count; ++i) {
+        if (os2_lower((unsigned char)left[i]) != os2_lower((unsigned char)right[i])) return 0;
+    }
+    return 1;
+}
+
+static int os2_equal(const char *left, const char *right)
+{
+    size_t length = strlen(left);
+    return length == strlen(right) && os2_equal_n(left, right, length);
+}
+
+static uint8_t *os2_memory(const xxemul_os2 *process, uint32_t address, size_t size)
+{
+    xxemul *emulator = process->emulator;
+    uint64_t relative;
+    if (address == 0u || address < emulator->region_address) return NULL;
+    relative = address - emulator->region_address;
+    if (relative > emulator->region_size || size > emulator->region_size - (size_t)relative) return NULL;
+    return emulator->region_data + (size_t)relative;
+}
+
+static const char *os2_string(const xxemul_os2 *process, uint32_t address, size_t maximum)
+{
+    const uint8_t *start = os2_memory(process, address, 1u);
+    size_t available;
+    if (!start) return NULL;
+    available = process->emulator->region_size - (size_t)(address - process->emulator->region_address);
+    if (available > maximum) available = maximum;
+    return memchr(start, 0, available) ? (const char *)start : NULL;
+}
+
+static uint32_t os2_get32(const uint8_t *bytes)
+{
+    return (uint32_t)bytes[0] | (uint32_t)bytes[1] << 8u | (uint32_t)bytes[2] << 16u | (uint32_t)bytes[3] << 24u;
+}
+
+static void os2_put32(uint8_t *bytes, uint32_t value)
+{
+    for (size_t i = 0; i < 4u; ++i) bytes[i] = (uint8_t)(value >> (i * 8u));
+}
+
+xxemul_status xxemul_os2_attach(xxemul *emulator, uint32_t arena_address, uint32_t stack_bottom)
+{
+    xxemul_os2 *process;
+    uint64_t top, memory_end;
+    if (!emulator || emulator->os2 || emulator->arch != XXEMUL_ARCH_X86 || emulator->mode != XXEMUL_MODE_X86_32) {
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    }
+    top = emulator->x86.gpr[XXEMUL_X86_RSP];
+    memory_end = emulator->region_address + emulator->region_size;
+    if (arena_address < emulator->region_address || (arena_address & (OS2_PAGE_SIZE - 1u)) != 0u ||
+        memory_end > UINT32_MAX || (uint64_t)arena_address + OS2_HEAP_OFFSET >= memory_end ||
+        stack_bottom < emulator->region_address || top > arena_address || top < (uint64_t)stack_bottom + 20u) return XXEMUL_STATUS_INVALID_IMAGE;
+    process = (xxemul_os2 *)xx_mem_calloc(1u, sizeof(*process));
+    if (!process) return XXEMUL_STATUS_OUT_OF_MEMORY;
+    process->emulator = emulator;
+    process->arena = arena_address;
+    process->stack_begin = stack_bottom;
+    process->stack_top = (uint32_t)top;
+    process->heap_end = (uint32_t)memory_end & ~(OS2_PAGE_SIZE - 1u);
+    process->exit_code = -1;
+    process->handle_limit = OS2_HANDLE_COUNT;
+    for (unsigned i = 0; i < 3u; ++i) {
+        process->files[i].references = 1u;
+        process->files[i].access = i == 0u ? 0u : 1u;
+        process->files[i].stream = (int)i;
+        process->handles[i] = (uint8_t)(i + 1u);
+    }
+    emulator->os2 = process;
+    return XXEMUL_STATUS_OK;
+}
+
+void xxemul_os2_destroy(xxemul_os2 *process)
+{
+    if (!process) return;
+    for (unsigned i = 0; i < process->import_count; ++i) xx_mem_free(process->imports[i].label);
+    for (unsigned i = 0; i < OS2_HANDLE_COUNT; ++i) if (process->files[i].io) xx_io_close(process->files[i].io);
+    xx_mem_free(process->imports);
+    xx_mem_free(process);
+}
+
+static const os2_api *os2_lookup_api(const char *module, const char *name, uint16_t ordinal)
+{
+    if (os2_equal(module, "DOSCALLS") || os2_equal(module, "DOSCALLS.DLL")) {
+        for (size_t i = 0; i < sizeof(os2_apis) / sizeof(os2_apis[0]); ++i) {
+            if (name ? os2_equal(name, os2_apis[i].name) : ordinal == os2_apis[i].ordinal) {
+                return os2_apis + i;
+            }
+        }
+    } else if ((os2_equal(module, "NLS") || os2_equal(module, "NLS.DLL")) &&
+               (name ? os2_equal(name, os2_query_dbcs_env.name) : ordinal == os2_query_dbcs_env.ordinal)) {
+        return &os2_query_dbcs_env;
+    }
+    return NULL;
+}
+
+xxemul_status xxemul_os2_import(xxemul *emulator, const char *module, const char *name, uint16_t ordinal, uint32_t *target)
+{
+    xxemul_os2 *process;
+    const os2_api *api;
+    char label[540];
+    char *saved;
+    int length;
+    if (!emulator || !emulator->os2 || !module || !target) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    process = emulator->os2;
+    api = os2_lookup_api(module, name, ordinal);
+    if (api || name) length = snprintf(label, sizeof(label), "%s!%s", module, api ? api->name : name);
+    else length = snprintf(label, sizeof(label), "%s!#%u", module, (unsigned)ordinal);
+    if (length < 0 || (size_t)length >= sizeof(label)) return XXEMUL_STATUS_INVALID_IMAGE;
+    for (unsigned i = 0; i < process->import_count; ++i) {
+        if (os2_equal(process->imports[i].label, label)) {
+            *target = process->arena + OS2_THUNK_OFFSET + i * OS2_THUNK_STRIDE;
+            return XXEMUL_STATUS_OK;
+        }
+    }
+    if (process->import_count >= OS2_IMPORT_LIMIT) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    if (process->import_count == process->import_capacity) {
+        unsigned capacity = process->import_capacity ? process->import_capacity * 2u : 32u;
+        os2_imported *imports = (os2_imported *)xx_mem_realloc(process->imports, capacity * sizeof(*imports));
+        if (!imports) return XXEMUL_STATUS_OUT_OF_MEMORY;
+        process->imports = imports;
+        process->import_capacity = capacity;
+    }
+    saved = (char *)xx_mem_alloc((size_t)length + 1u);
+    if (!saved) return XXEMUL_STATUS_OUT_OF_MEMORY;
+    memcpy(saved, label, (size_t)length + 1u);
+    *target = process->arena + OS2_THUNK_OFFSET + process->import_count * OS2_THUNK_STRIDE;
+    process->imports[process->import_count++] = (os2_imported){api, saved};
+    return XXEMUL_STATUS_OK;
+}
+
+static int os2_command_arg(char *output, size_t capacity, size_t *used, const char *argument)
+{
+    int quoted = !*argument || strpbrk(argument, " \t\"") != NULL;
+    size_t end = *used;
+    if (end != 0u) {
+        if (end + 1u >= capacity) return 0;
+        output[end++] = ' ';
+    }
+    if (quoted) {
+        if (end + 1u >= capacity) return 0;
+        output[end++] = '"';
+    }
+    while (*argument) {
+        size_t slashes = 0;
+        while (*argument == '\\') {
+            ++argument;
+            ++slashes;
+        }
+        if (*argument == '"' || (quoted && !*argument)) {
+            if (slashes > capacity) return 0;
+            slashes *= 2u;
+            if (*argument == '"') ++slashes;
+        }
+        if (slashes >= capacity - end) return 0;
+        memset(output + end, '\\', slashes);
+        end += slashes;
+        if (*argument) {
+            if (end + 1u >= capacity) return 0;
+            output[end++] = *argument++;
+        }
+    }
+    if (quoted) {
+        if (end + 1u >= capacity) return 0;
+        output[end++] = '"';
+    }
+    output[end] = '\0';
+    *used = end;
+    return 1;
+}
+
+static void os2_publish_parameters(xxemul_os2 *process, size_t environment_length)
+{
+    uint32_t env = process->arena + OS2_ENV_OFFSET;
+    size_t position = environment_length ? environment_length + 1u : 2u;
+    uint32_t command = env + (uint32_t)(position + process->module_length);
+    uint8_t *table = os2_memory(process, env, OS2_HEAP_OFFSET - OS2_ENV_OFFSET);
+    table[position - 1u] = 0u;
+    memcpy(table + position, process->module_path, process->module_length);
+    memcpy(table + position + process->module_length, process->command, process->command_length);
+    os2_put32(os2_memory(process, process->arena + OS2_PIB_OFFSET + 12u, 4u), command);
+    os2_put32(os2_memory(process, process->stack_top - 4u, 4u), command);
+}
+
+static int os2_watcom_entry_frame(const xxemul_os2 *process)
+{
+    static const char identification[] = "Open Watcom C/C++32 Run-Time system.";
+    static const uint8_t prologue[] = {0x55u, 0x89u, 0xe5u};
+    static const uint8_t load_environment[] = {0x8bu, 0x4du, 0x0cu};
+    static const uint8_t load_command_and_module[] = {0x8bu, 0x45u, 0x10u, 0x8bu, 0x5du, 0x04u, 0x50u};
+    uint32_t entry_address = (uint32_t)process->emulator->x86.ip;
+    const uint8_t *entry = os2_memory(process, entry_address, 9u + sizeof(identification) - 1u);
+    const uint8_t *startup;
+
+    /* Open Watcom's verified static RTL jumps over its version record to a
+     * non-returning entry that reads HMODULE, env and command one slot earlier.
+     * Keep the IBM startup frame for executables without both signatures. */
+    if (!entry || entry[0] != 0xe9u || memcmp(entry + 9u, identification, sizeof(identification) - 1u) != 0) return 0;
+    startup = os2_memory(process, entry_address + 5u + os2_get32(entry + 1u), 0x42u + sizeof(load_command_and_module));
+    return startup && memcmp(startup, prologue, sizeof(prologue)) == 0 &&
+           memcmp(startup + 0x3au, load_environment, sizeof(load_environment)) == 0 &&
+           memcmp(startup + 0x42u, load_command_and_module, sizeof(load_command_and_module)) == 0;
+}
+
+xxemul_status xxemul_os2_start(xxemul_os2 *process, const char *program, const char *workdir, int argc, const char *const *argv)
+{
+    xxemul *emulator = process->emulator;
+    uint32_t arena = process->arena;
+    uint8_t *tib = os2_memory(process, arena + OS2_TIB_OFFSET, 24u);
+    uint8_t *tib2 = os2_memory(process, arena + OS2_TIB2_OFFSET, 16u);
+    uint8_t *pib = os2_memory(process, arena + OS2_PIB_OFFSET, 28u);
+    uint8_t *frame = os2_memory(process, process->stack_top - 20u, 20u);
+    unsigned frame_size;
+    const char *base = program;
+    size_t name_length, command_name_length, used = 0;
+
+    if (process->started) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!xxemul_host_root_path(process->working_directory, sizeof(process->working_directory), workdir)) {
+        snprintf(process->error, sizeof(process->error), "Invalid OS/2 working directory");
+        return XXEMUL_STATUS_IO_ERROR;
+    }
+    for (const char *p = program; *p; ++p) if (*p == '\\' || *p == '/') base = p + 1;
+    name_length = strlen(base);
+    if (name_length == 0u || name_length + 4u > sizeof(process->module_path)) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    memcpy(process->module_path, "C:\\", 3u);
+    memcpy(process->module_path + 3u, base, name_length + 1u);
+    process->module_length = name_length + 4u;
+    command_name_length = name_length + 1u;
+    memcpy(process->command, base, command_name_length);
+    process->command[command_name_length] = '\0';
+    for (int i = 1; i < argc; ++i) {
+        if (!argv[i] || !os2_command_arg(process->command + command_name_length, sizeof(process->command) - command_name_length, &used, argv[i])) {
+            snprintf(process->error, sizeof(process->error), "OS/2 command line exceeds its guest buffer");
+            return XXEMUL_STATUS_INVALID_ARGUMENT;
+        }
+    }
+    process->command_length = command_name_length + used + 1u;
+    os2_put32(tib, UINT32_MAX); /* Empty exception-registration chain. */
+    os2_put32(tib + 4u, process->stack_begin);
+    os2_put32(tib + 8u, process->stack_top);
+    os2_put32(tib + 12u, arena + OS2_TIB2_OFFSET);
+    os2_put32(tib + 16u, 20u);
+    os2_put32(tib + 20u, 1u);
+    os2_put32(tib2, 1u);
+    os2_put32(tib2 + 8u, 20u);
+    os2_put32(pib, 1u);
+    os2_put32(pib + 8u, OS2_MODULE_HANDLE);
+    os2_put32(pib + 16u, arena + OS2_ENV_OFFSET);
+    os2_put32(pib + 24u, 2u); /* Windowable VIO session. */
+    frame_size = os2_watcom_entry_frame(process) ? 16u : 20u;
+    os2_put32(frame, arena);
+    os2_put32(frame + 4u, OS2_MODULE_HANDLE);
+    os2_put32(frame + 8u, 0u);
+    os2_put32(frame + 12u, arena + OS2_ENV_OFFSET);
+    os2_publish_parameters(process, 0u);
+    emulator->x86.segment[XXEMUL_X86_CS] = 0x1bu;
+    emulator->x86.segment[XXEMUL_X86_DS] = 0x23u;
+    emulator->x86.segment[XXEMUL_X86_ES] = 0x23u;
+    emulator->x86.segment[XXEMUL_X86_SS] = 0x23u;
+    emulator->x86.segment[XXEMUL_X86_FS] = 0x150bu;
+    emulator->x86.segment[XXEMUL_X86_GS] = 0u;
+    emulator->x86.gpr[XXEMUL_X86_RSP] = process->stack_top - frame_size;
+    process->started = 1;
+    process->error[0] = '\0';
+    return XXEMUL_STATUS_OK;
+}
+
+static os2_file *os2_handle(xxemul_os2 *process, uint32_t handle)
+{
+    return handle < process->handle_limit && process->handles[handle] ? process->files + process->handles[handle] - 1u : NULL;
+}
+
+static int os2_new_handle(xxemul_os2 *process)
+{
+    for (unsigned i = 0; i < process->handle_limit; ++i) if (!process->handles[i]) return (int)i;
+    return -1;
+}
+
+static unsigned os2_close(xxemul_os2 *process, uint32_t handle)
+{
+    os2_file *file = os2_handle(process, handle);
+    if (!file) return OS2_INVALID_HANDLE;
+    process->handles[handle] = 0u;
+    if (--file->references == 0u && file->io) {
+        int rc = xx_io_close(file->io);
+        file->io = NULL;
+        if (rc != 0) return OS2_WRITE_FAULT;
+    }
+    return OS2_OK;
+}
+
+static unsigned os2_file_limit(xxemul_os2 *process, uint32_t limit)
+{
+    if (limit < 3u || limit > OS2_HANDLE_COUNT) return OS2_INVALID_PARAMETER;
+    if (limit < process->handle_limit) {
+        for (unsigned i = limit; i < process->handle_limit; ++i) if (process->handles[i]) return OS2_ACCESS_DENIED;
+    }
+    process->handle_limit = limit;
+    return OS2_OK;
+}
+
+static unsigned os2_dup(xxemul_os2 *process, uint32_t handle, uint32_t destination)
+{
+    uint8_t *target = os2_memory(process, destination, 4u);
+    os2_file *file = os2_handle(process, handle);
+    uint32_t number;
+    if (!file) return OS2_INVALID_HANDLE;
+    if (!target) return OS2_INVALID_ADDRESS;
+    number = os2_get32(target);
+    if (number == UINT32_MAX) {
+        int vacant = os2_new_handle(process);
+        if (vacant < 0) return OS2_TOO_MANY_OPEN_FILES;
+        number = (uint32_t)vacant;
+    }
+    if (number >= process->handle_limit) return OS2_INVALID_HANDLE;
+    if (number != handle) {
+        if (os2_handle(process, number)) (void)os2_close(process, number);
+        process->handles[number] = process->handles[handle];
+        ++file->references;
+    }
+    os2_put32(target, number);
+    return OS2_OK;
+}
+
+static unsigned os2_file_path(xxemul_os2 *process, uint32_t guest, char *host, size_t capacity, int creating)
+{
+    const char *path = os2_string(process, guest, OS2_PATH_MAX);
+    const char *component;
+    if (!path) return OS2_INVALID_ADDRESS;
+    if (path[0] && path[1] == ':' && os2_lower((unsigned char)path[0]) != 'c') return OS2_INVALID_DRIVE;
+    component = path[0] && path[1] == ':' ? path + 2 : path;
+    while (*component) {
+        size_t length, stem;
+        while (*component == '\\' || *component == '/') ++component;
+        if (!*component) break;
+        length = strcspn(component, "\\/");
+        stem = strcspn(component, ".\\/");
+        /* Windows treats these components as devices, even with extensions. */
+        if ((length > 1u && component[length - 1u] == '.') || component[length - 1u] == ' ' ||
+            (stem == 3u && (os2_equal_n(component, "con", 3u) || os2_equal_n(component, "nul", 3u) ||
+                           os2_equal_n(component, "prn", 3u) || os2_equal_n(component, "aux", 3u))) ||
+            (stem == 4u && (os2_equal_n(component, "com", 3u) || os2_equal_n(component, "lpt", 3u)) &&
+             component[3] >= '0' && component[3] <= '9')) return OS2_ACCESS_DENIED;
+        component += length;
+    }
+    return xxemul_host_resolve(process->working_directory, path, host, capacity, creating);
+}
+
+static unsigned os2_open(xxemul_os2 *process, const uint32_t *args)
+{
+    char host[4096];
+    uint8_t *handle = os2_memory(process, args[1], 4u);
+    uint8_t *action_out = os2_memory(process, args[2], 4u);
+    unsigned permissions = args[6] & 3u;
+    unsigned exists_action = args[5] & 0x0fu;
+    unsigned action, rc;
+    int number;
+    xx_io_device *io;
+    const char *mode;
+
+    if (!handle || !action_out) return OS2_INVALID_ADDRESS;
+    if (permissions > 2u || exists_action > 2u || (args[5] & ~0x1fu)) return OS2_INVALID_PARAMETER;
+    if (args[7] != 0u) return OS2_NOT_SUPPORTED; /* Extended attributes. */
+    number = os2_new_handle(process);
+    if (number < 0) return OS2_TOO_MANY_OPEN_FILES;
+    rc = os2_file_path(process, args[0], host, sizeof(host), (args[5] & 0x10u) != 0u);
+    if (rc != OS2_OK) return rc;
+    if (xxemul_host_path_kind(host) == 1) {
+        if (!exists_action) return OS2_FILE_EXISTS;
+        if (exists_action == 2u && permissions == 0u) return OS2_ACCESS_DENIED;
+        action = exists_action == 2u ? 3u : 1u;
+        mode = exists_action == 2u ? "w+b" : permissions == 0u ? "rb" : "r+b";
+    } else {
+        if (!(args[5] & 0x10u)) return 2u; /* ERROR_FILE_NOT_FOUND. */
+        action = 2u;
+        mode = "w+b";
+    }
+    io = xx_io_file_open(host, mode);
+    if (!io) return OS2_ACCESS_DENIED;
+    if (action != 1u && args[3] != 0u && xx_io_resize(io, args[3]) != 0) {
+        xx_io_close(io);
+        return OS2_WRITE_FAULT;
+    }
+    for (unsigned i = 0; i < OS2_HANDLE_COUNT; ++i) {
+        if (process->files[i].references == 0u) {
+            process->files[i] = (os2_file){io, 1u, permissions, -1};
+            process->handles[number] = (uint8_t)(i + 1u);
+            os2_put32(handle, (uint32_t)number);
+            os2_put32(action_out, action);
+            return OS2_OK;
+        }
+    }
+    xx_io_close(io);
+    return OS2_TOO_MANY_OPEN_FILES;
+}
+
+static unsigned os2_transfer(xxemul_os2 *process, const uint32_t *args, int writing, xxemul_status *status)
+{
+    xxemul *emulator = process->emulator;
+    os2_file *file = os2_handle(process, args[0]);
+    uint8_t *buffer = args[2] ? os2_memory(process, args[1], args[2]) : NULL;
+    uint8_t *actual = os2_memory(process, args[3], 4u);
+    ssize_t transferred = 0;
+    if (!file) return OS2_INVALID_HANDLE;
+    if (!actual || (args[2] && !buffer)) return OS2_INVALID_ADDRESS;
+    if ((writing && file->access == 0u) || (!writing && file->access == 1u)) return OS2_ACCESS_DENIED;
+    if (args[2] && file->io) {
+        transferred = writing ? xx_io_write(file->io, buffer, args[2]) : xx_io_read(file->io, buffer, args[2]);
+        if (transferred < 0) return writing ? OS2_WRITE_FAULT : OS2_READ_FAULT;
+    } else if (args[2] && writing) {
+        if (xxemul_emit_output(emulator, file->stream, buffer, args[2])) transferred = args[2];
+        else transferred = (ssize_t)fwrite(buffer, 1u, args[2], file->stream == 2 ? stderr : stdout);
+    } else if (args[2]) {
+        size_t count = sizeof(emulator->key_queue) / sizeof(emulator->key_queue[0]);
+        size_t limit = args[2] < sizeof(process->input_line) ? args[2] : sizeof(process->input_line);
+        int newline = 0;
+        while (emulator->key_count && process->input_length < limit && !newline) {
+            uint8_t byte = (uint8_t)emulator->key_queue[emulator->key_head];
+            process->input_line[process->input_length++] = byte;
+            emulator->key_head = (uint8_t)((emulator->key_head + 1u) % count);
+            --emulator->key_count;
+            newline = byte == '\r' || byte == '\n';
+        }
+        if (!newline && process->input_length < limit) {
+            *status = XXEMUL_STATUS_INPUT_REQUIRED;
+            return OS2_OK;
+        }
+        if (limit > process->input_length) limit = process->input_length;
+        memcpy(buffer, process->input_line, limit);
+        process->input_length -= limit;
+        if (process->input_length) memmove(process->input_line, process->input_line + limit, process->input_length);
+        transferred = (ssize_t)limit;
+    }
+    os2_put32(actual, (uint32_t)transferred);
+    return OS2_OK;
+}
+
+static unsigned os2_query_file(xxemul_os2 *process, xx_io_device *io, uint32_t level, uint32_t output, uint32_t capacity)
+{
+    uint8_t *buffer;
+    int64_t file_size;
+    if (level != 1u) return OS2_INVALID_LEVEL;
+    if (capacity < 24u) return OS2_BUFFER_OVERFLOW;
+    buffer = os2_memory(process, output, 24u);
+    if (!buffer) return OS2_INVALID_ADDRESS;
+    file_size = xx_io_size(io);
+    if (file_size < 0 || file_size > UINT32_MAX) return OS2_INVALID_FUNCTION;
+    memset(buffer, 0, 24u);
+    os2_put32(buffer + 12u, (uint32_t)file_size);
+    os2_put32(buffer + 16u, (uint32_t)file_size);
+    return OS2_OK;
+}
+
+static unsigned os2_scan_environment(xxemul_os2 *process, uint32_t entry, uint32_t address)
+{
+    const char *name = os2_string(process, entry, 4096u);
+    uint8_t *found = os2_memory(process, address, 4u);
+    uint32_t offset = OS2_ENV_OFFSET;
+    size_t name_length;
+    if (!name || !found) return OS2_INVALID_ADDRESS;
+    name_length = strlen(name);
+    while (offset < OS2_HEAP_OFFSET) {
+        const char *item = os2_string(process, process->arena + offset, OS2_HEAP_OFFSET - offset);
+        size_t length;
+        if (!item || !*item) break;
+        length = strlen(item);
+        if (length > name_length && item[name_length] == '=' && os2_equal_n(item, name, name_length)) {
+            os2_put32(found, process->arena + offset + (uint32_t)name_length + 1u);
+            return OS2_OK;
+        }
+        offset += (uint32_t)length + 1u;
+    }
+    return OS2_ENVVAR_NOT_FOUND;
+}
+
+static unsigned os2_allocate(xxemul_os2 *process, const uint32_t *args)
+{
+    uint8_t *pointer = os2_memory(process, args[0], 4u);
+    os2_block *slot = NULL;
+    uint32_t next = process->arena + OS2_HEAP_OFFSET;
+    uint32_t size;
+    int overlap;
+    if (!pointer) return OS2_INVALID_ADDRESS;
+    if (!args[1] || args[1] > UINT32_MAX - (OS2_PAGE_SIZE - 1u)) return OS2_INVALID_PARAMETER;
+    size = (args[1] + OS2_PAGE_SIZE - 1u) & ~(OS2_PAGE_SIZE - 1u);
+
+    do {
+        overlap = 0;
+        for (size_t i = 0; i < sizeof(process->blocks) / sizeof(process->blocks[0]); ++i) {
+            os2_block *block = process->blocks + i;
+            if (!block->size) {
+                if (!slot) slot = block;
+            } else if (next < block->base + block->size && (uint64_t)next + size > block->base) {
+                next = block->base + block->size;
+                overlap = 1;
+            }
+        }
+    } while (overlap);
+    if (slot == NULL || next >= process->heap_end || size > process->heap_end - next) return OS2_NOT_ENOUGH_MEMORY;
+    *slot = (os2_block){next, size, args[2] & 0x17u};
+    memset(os2_memory(process, next, size), 0, size);
+    os2_put32(pointer, next);
+    return OS2_OK;
+}
+
+static unsigned os2_memory_info(xxemul_os2 *process, unsigned ordinal, const uint32_t *args)
+{
+    os2_block *found = NULL;
+    uint32_t next = process->heap_end;
+    uint32_t page = args[0] & ~(OS2_PAGE_SIZE - 1u);
+    for (size_t i = 0; i < sizeof(process->blocks) / sizeof(process->blocks[0]); ++i) {
+        os2_block *block = process->blocks + i;
+        if (block->size && page >= block->base && page - block->base < block->size) {
+            found = block;
+            break;
+        }
+        if (block->size && page < block->base && block->base < next) next = block->base;
+    }
+    if (ordinal == 306u) { /* DosQueryMem */
+        uint8_t *size = os2_memory(process, args[1], 4u), *flags = os2_memory(process, args[2], 4u);
+        uint32_t requested, available = next - page;
+        uint32_t state = OS2_PAG_FREE;
+        if (!size || !flags) return OS2_INVALID_ADDRESS;
+        if (!os2_memory(process, args[0], 1u)) return OS2_INVALID_ADDRESS;
+        if (found) {
+            available = found->base + found->size - page;
+            state = found->flags;
+            if (page == found->base) state |= OS2_PAG_BASE;
+        } else if (page < process->arena + OS2_HEAP_OFFSET) {
+            available = process->arena + OS2_HEAP_OFFSET - page;
+            state = OS2_PAG_COMMIT | 7u;
+        }
+        requested = os2_get32(size);
+        os2_put32(size, available < requested ? available : requested);
+        os2_put32(flags, state);
+        return OS2_OK;
+    }
+    if (!found || args[0] != found->base) return OS2_INVALID_ADDRESS;
+    if (ordinal == 304u) { /* DosFreeMem */
+        memset(os2_memory(process, found->base, found->size), 0, found->size);
+        *found = (os2_block){0};
+        return OS2_OK;
+    }
+    if (!args[1] || args[1] > found->size || found->size - args[1] >= OS2_PAGE_SIZE) return OS2_NOT_SUPPORTED;
+    if (args[2] & OS2_PAG_DECOMMIT) {
+        found->flags &= ~OS2_PAG_COMMIT;
+        memset(os2_memory(process, found->base, found->size), 0, found->size);
+    } else {
+        found->flags = (found->flags & OS2_PAG_COMMIT) | (args[2] & 0x17u);
+    }
+    return OS2_OK;
+}
+
+static unsigned os2_query_system(xxemul_os2 *process, const uint32_t *args)
+{
+    uint64_t now = (uint64_t)time(NULL);
+    uint32_t memory = (uint32_t)process->emulator->region_size;
+    uint32_t values[] = {
+        OS2_PATH_MAX, 1u, 0u, 0u, 3u, 0u, 3u, 30u, 100u, OS2_PAGE_SIZE,
+        20u, 40u, 0u, (uint32_t)process->elapsed_ms, (uint32_t)now, (uint32_t)(now >> 32u),
+        memory, memory, memory, memory, 0u, 32u, 255u, 1u, 1u, 1u, memory, 0u, 1u, 512u, 0u
+    };
+    uint32_t first = args[0], last = args[1];
+    size_t size;
+    uint8_t *output;
+    if (first < 1u || last < first || last > sizeof(values) / sizeof(values[0])) return OS2_INVALID_PARAMETER;
+    size = (size_t)(last - first + 1u) * 4u;
+    if (args[3] < size) return OS2_BUFFER_OVERFLOW;
+    output = os2_memory(process, args[2], size);
+    if (!output) return OS2_INVALID_ADDRESS;
+    for (uint32_t i = first; i <= last; ++i) os2_put32(output + (i - first) * 4u, values[i - 1u]);
+    return OS2_OK;
+}
+
+static unsigned os2_datetime(xxemul_os2 *process, uint32_t address)
+{
+    uint8_t *output = os2_memory(process, address, 12u);
+    time_t now = time(NULL);
+    struct tm value;
+    unsigned year;
+    if (!output) return OS2_INVALID_ADDRESS;
+#if defined(_WIN32)
+    if (localtime_s(&value, &now) != 0) return OS2_INVALID_FUNCTION;
+#else
+    if (localtime_r(&now, &value) == NULL) return OS2_INVALID_FUNCTION;
+#endif
+    year = (unsigned)(value.tm_year + 1900);
+    output[0] = (uint8_t)value.tm_hour;
+    output[1] = (uint8_t)value.tm_min;
+    output[2] = (uint8_t)value.tm_sec;
+    output[3] = 0u;
+    output[4] = (uint8_t)value.tm_mday;
+    output[5] = (uint8_t)(value.tm_mon + 1);
+    output[6] = (uint8_t)year;
+    output[7] = (uint8_t)(year >> 8u);
+    output[8] = output[9] = UINT8_MAX; /* Unknown timezone. */
+    output[10] = (uint8_t)value.tm_wday;
+    output[11] = 0u;
+    return OS2_OK;
+}
+
+static unsigned os2_api_call(xxemul_os2 *process, unsigned ordinal, const uint32_t *args, xxemul_status *status)
+{
+    uint8_t *output, *other;
+    os2_file *file;
+    switch (ordinal) {
+        case 6: /* NLS DosQueryDBCSEnv: configured single-byte OEM code page. */
+            if (args[0] < 2u) return OS2_BUFFER_OVERFLOW;
+            output = os2_memory(process, args[2], args[0]);
+            if (!output || !os2_memory(process, args[1], 8u)) return OS2_INVALID_ADDRESS;
+            memset(output, 0, args[0]);
+            return OS2_OK;
+        case 209: return os2_file_limit(process, args[0]);
+        case 212: /* No popup delivery for console processes. */
+        case 232: /* One guest thread only. */
+        case 233: return OS2_OK;
+        case 223: {
+            char path[4096];
+            xx_io_device *io;
+            unsigned rc = os2_file_path(process, args[0], path, sizeof(path), 0);
+            if (rc != OS2_OK) return rc;
+            io = xx_io_file_open(path, "rb");
+            if (!io) return OS2_ACCESS_DENIED;
+            rc = os2_query_file(process, io, args[1], args[2], args[3]);
+            xx_io_close(io);
+            return rc;
+        }
+        case 224:
+            file = os2_handle(process, args[0]);
+            if (!file) return OS2_INVALID_HANDLE;
+            output = os2_memory(process, args[1], 4u);
+            other = os2_memory(process, args[2], 4u);
+            if (!output || !other) return OS2_INVALID_ADDRESS;
+            os2_put32(output, file->io ? 0u : 1u);
+            os2_put32(other, file->io ? 0u : 0x80u);
+            return OS2_OK;
+        case 227: return os2_scan_environment(process, args[0], args[1]);
+        case 229:
+            process->elapsed_ms += args[0];
+            return OS2_OK;
+        case 230: return os2_datetime(process, args[0]);
+        case 234:
+            process->exit_code = (int)args[1];
+            *status = XXEMUL_STATUS_HALTED;
+            return OS2_OK;
+        case 254:
+            file = os2_handle(process, args[0]);
+            if (!file) return OS2_INVALID_HANDLE;
+            return !file->io || xx_io_seek64(file->io, 0, SEEK_CUR) == 0 ? OS2_OK : OS2_WRITE_FAULT;
+        case 256: {
+            int64_t cursor;
+            file = os2_handle(process, args[0]);
+            if (!file || !file->io) return OS2_INVALID_HANDLE;
+            output = os2_memory(process, args[3], 4u);
+            if (!output) return OS2_INVALID_ADDRESS;
+            if (args[2] > 2u) return OS2_INVALID_PARAMETER;
+            cursor = args[2] == 0u ? 0 : args[2] == 1u ? xx_io_tell(file->io) : xx_io_size(file->io);
+            if (cursor < 0 || cursor > UINT32_MAX) return OS2_INVALID_FUNCTION;
+            cursor += (int32_t)args[1];
+            if (cursor < 0 || cursor > UINT32_MAX || xx_io_seek64(file->io, cursor, SEEK_SET) != 0) return OS2_INVALID_FUNCTION;
+            os2_put32(output, (uint32_t)cursor);
+            return OS2_OK;
+        }
+        case 257: return os2_close(process, args[0]);
+        case 260: return os2_dup(process, args[0], args[1]);
+        case 272:
+            file = os2_handle(process, args[0]);
+            if (!file || !file->io) return OS2_INVALID_HANDLE;
+            if (file->access == 0u) return OS2_ACCESS_DENIED;
+            return xx_io_resize(file->io, args[1]) == 0 ? OS2_OK : OS2_WRITE_FAULT;
+        case 273: return os2_open(process, args);
+        case 274:
+            if (args[0] != 0u && args[0] != 3u) return OS2_INVALID_DRIVE;
+            other = os2_memory(process, args[2], 4u);
+            if (!other) return OS2_INVALID_ADDRESS;
+            if (!os2_get32(other)) {
+                os2_put32(other, 1u);
+                return OS2_BUFFER_OVERFLOW;
+            }
+            output = os2_memory(process, args[1], 1u);
+            if (!output) return OS2_INVALID_ADDRESS;
+            *output = 0u;
+            os2_put32(other, 0u);
+            return OS2_OK;
+        case 275:
+            output = os2_memory(process, args[0], 4u);
+            other = os2_memory(process, args[1], 4u);
+            if (!output || !other) return OS2_INVALID_ADDRESS;
+            os2_put32(output, 3u);
+            os2_put32(other, 4u);
+            return OS2_OK;
+        case 276:
+            file = os2_handle(process, args[0]);
+            if (!file) return OS2_INVALID_HANDLE;
+            output = os2_memory(process, args[1], 4u);
+            if (!output) return OS2_INVALID_ADDRESS;
+            os2_put32(output, file->access);
+            return OS2_OK;
+        case 279:
+            file = os2_handle(process, args[0]);
+            if (!file || !file->io) return OS2_INVALID_HANDLE;
+            return os2_query_file(process, file->io, args[1], args[2], args[3]);
+        case 281: return os2_transfer(process, args, 0, status);
+        case 282: return os2_transfer(process, args, 1, status);
+        case 291: {
+            uint32_t count = args[0] >= 8u ? 8u : 4u;
+            if (args[0] < 4u) return OS2_BUFFER_OVERFLOW;
+            output = os2_memory(process, args[1], count);
+            other = os2_memory(process, args[2], 4u);
+            if (!output || !other) return OS2_INVALID_ADDRESS;
+            os2_put32(output, 437u);
+            if (count > 4u) os2_put32(output + 4u, 437u);
+            os2_put32(other, count);
+            return OS2_OK;
+        }
+        case 299: return os2_allocate(process, args);
+        case 304:
+        case 305:
+        case 306: return os2_memory_info(process, ordinal, args);
+        case 312:
+            output = args[0] ? os2_memory(process, args[0], 4u) : NULL;
+            other = args[1] ? os2_memory(process, args[1], 4u) : NULL;
+            if ((args[0] && !output) || (args[1] && !other)) return OS2_INVALID_ADDRESS;
+            if (output) os2_put32(output, process->arena + OS2_TIB_OFFSET);
+            if (other) os2_put32(other, process->arena + OS2_PIB_OFFSET);
+            return OS2_OK;
+        case 319: {
+            const char *name = os2_string(process, args[0], OS2_PATH_MAX);
+            output = os2_memory(process, args[1], 4u);
+            if (!name || !output) return OS2_INVALID_ADDRESS;
+            if (os2_equal(name, "DOSCALLS") || os2_equal(name, "DOSCALLS.DLL")) os2_put32(output, OS2_DOSCALLS_HANDLE);
+            else if (os2_equal(name, "NLS") || os2_equal(name, "NLS.DLL")) os2_put32(output, OS2_NLS_HANDLE);
+            else if (os2_equal(name, process->module_path) || os2_equal(name, process->module_path + 3u)) os2_put32(output, OS2_MODULE_HANDLE);
+            else return OS2_MODULE_NOT_FOUND;
+            return OS2_OK;
+        }
+        case 320: {
+            const char *name = args[0] == OS2_MODULE_HANDLE ? process->module_path : args[0] == OS2_DOSCALLS_HANDLE ? "C:\\OS2\\DLL\\DOSCALLS.DLL" :
+                               args[0] == OS2_NLS_HANDLE ? "C:\\OS2\\DLL\\NLS.DLL" : NULL;
+            size_t length;
+            if (!name) return OS2_INVALID_HANDLE;
+            length = strlen(name) + 1u;
+            if (length > args[1]) return OS2_BUFFER_OVERFLOW;
+            output = os2_memory(process, args[2], length);
+            if (!output) return OS2_INVALID_ADDRESS;
+            memcpy(output, name, length);
+            return OS2_OK;
+        }
+        case 321: {
+            const char *module = args[0] == OS2_DOSCALLS_HANDLE ? "DOSCALLS" : args[0] == OS2_NLS_HANDLE ? "NLS" : NULL;
+            const char *name = args[1] == 0u ? os2_string(process, args[2], 256u) : NULL;
+            uint32_t target;
+            if (!module) return args[0] == OS2_MODULE_HANDLE ? OS2_PROCEDURE_NOT_FOUND : OS2_INVALID_HANDLE;
+            output = os2_memory(process, args[3], 4u);
+            if (!output || (args[1] == 0u && !name)) return OS2_INVALID_ADDRESS;
+            if (args[1] > UINT16_MAX || !os2_lookup_api(module, name, (uint16_t)args[1])) return OS2_PROCEDURE_NOT_FOUND;
+            if (xxemul_os2_import(process->emulator, module, name, (uint16_t)args[1], &target) != XXEMUL_STATUS_OK) return OS2_NOT_ENOUGH_MEMORY;
+            os2_put32(output, target);
+            return OS2_OK;
+        }
+        case 348: return os2_query_system(process, args);
+        case 354:
+        case 355:
+            output = os2_memory(process, args[0], 8u);
+            if (!output) return OS2_INVALID_ADDRESS;
+            other = os2_memory(process, process->arena + OS2_TIB_OFFSET, 4u);
+            if (ordinal == 354u) {
+                os2_put32(output, os2_get32(other));
+                os2_put32(other, args[0]);
+            } else {
+                if (os2_get32(other) != args[0]) return OS2_INVALID_PARAMETER;
+                os2_put32(other, os2_get32(output));
+            }
+            return OS2_OK;
+        case 382: {
+            int32_t change;
+            int64_t target;
+            uint32_t original = process->handle_limit;
+            unsigned rc;
+            output = os2_memory(process, args[0], 4u);
+            other = os2_memory(process, args[1], 4u);
+            if (!output || !other) return OS2_INVALID_ADDRESS;
+            change = (int32_t)os2_get32(output);
+            target = (int64_t)original + change;
+            if (target < 3) target = 3;
+            if (target > OS2_HANDLE_COUNT) target = OS2_HANDLE_COUNT;
+            rc = os2_file_limit(process, (uint32_t)target);
+            if (rc != OS2_OK) return rc;
+            os2_put32(output, process->handle_limit - original);
+            os2_put32(other, process->handle_limit);
+            return OS2_OK;
+        }
+    }
+    return OS2_INVALID_FUNCTION;
+}
+
+static const os2_imported *os2_find_thunk(const xxemul_os2 *process, uint64_t address)
+{
+    uint32_t start = process->arena + OS2_THUNK_OFFSET;
+    uint64_t offset;
+    if (address < start) return NULL;
+    offset = address - start;
+    if (offset >= process->import_count * OS2_THUNK_STRIDE || offset % OS2_THUNK_STRIDE != 0u) return NULL;
+    return process->imports + offset / OS2_THUNK_STRIDE;
+}
+
+int xxemul_os2_try_step(xxemul_os2 *process, xxemul_step_info *info, xxemul_status *status)
+{
+    xxemul *emulator = process->emulator;
+    uint64_t ip = emulator->x86.ip;
+    const os2_imported *thunk;
+    uint32_t sp, return_ip, arguments[8], result;
+    const uint8_t *stack;
+
+    if (!process->started) {
+        snprintf(process->error, sizeof(process->error), "Start the OS/2 process before execution");
+        *status = XXEMUL_STATUS_INVALID_ARGUMENT;
+        return 1;
+    }
+    process->executed = 1;
+    if (ip == process->arena) {
+        process->exit_code = (int)(uint32_t)emulator->x86.gpr[XXEMUL_X86_RAX];
+        *status = XXEMUL_STATUS_HALTED;
+        if (info) info->address = info->next_address = ip;
+        return 1;
+    }
+    thunk = os2_find_thunk(process, ip);
+    if (!thunk) return 0;
+    if (info) info->address = info->next_address = ip;
+    if (!thunk->api) {
+        snprintf(process->error, sizeof(process->error), "Unsupported OS/2 import %s", thunk->label);
+        *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        return 1;
+    }
+    sp = (uint32_t)emulator->x86.gpr[XXEMUL_X86_RSP];
+    stack = os2_memory(process, sp, (thunk->api->arguments + 1u) * 4u);
+    if (!stack || sp > UINT32_MAX - 4u) {
+        *status = XXEMUL_STATUS_ADDRESS_FAULT;
+        return 1;
+    }
+    return_ip = os2_get32(stack);
+    for (unsigned i = 0; i < thunk->api->arguments; ++i) arguments[i] = os2_get32(stack + (i + 1u) * 4u);
+    *status = XXEMUL_STATUS_OK;
+    result = os2_api_call(process, thunk->api->ordinal, arguments, status);
+    if (*status != XXEMUL_STATUS_INPUT_REQUIRED) {
+        /* OS/2 _System is caller-cleanup, like cdecl. */
+        emulator->x86.gpr[XXEMUL_X86_RSP] = sp + 4u;
+        emulator->x86.gpr[XXEMUL_X86_RAX] = result;
+        if (*status != XXEMUL_STATUS_HALTED) emulator->x86.ip = return_ip;
+        if (info) {
+            info->size = 1u;
+            info->next_address = emulator->x86.ip;
+        }
+    }
+    return 1;
+}
+
+uint32_t xxemul_os2_tib(const xxemul_os2 *process) { return process->arena + OS2_TIB_OFFSET; }
+int xxemul_os2_exit_code(const xxemul_os2 *process) { return process->exit_code; }
+const char *xxemul_os2_error(const xxemul_os2 *process) { return process->error[0] ? process->error : NULL; }
+
+const char *xxemul_os2_symbol(const xxemul_os2 *process, uint64_t address)
+{
+    const os2_imported *thunk = os2_find_thunk(process, address);
+    if (address == process->arena) return "OS/2 process return";
+    return thunk ? thunk->label : NULL;
+}
+
+xxemul_status xxemul_os2_set_environment(xxemul_os2 *process, const char *name, const char *value)
+{
+    size_t name_length = strlen(name), value_length = strlen(value);
+    size_t capacity = OS2_HEAP_OFFSET - OS2_ENV_OFFSET - process->module_length - process->command_length;
+    uint8_t *table = os2_memory(process, process->arena + OS2_ENV_OFFSET, capacity);
+    size_t end = 0u, previous = SIZE_MAX, previous_length = 0u;
+    if (!process->started || process->executed || name_length > capacity - 3u || value_length > capacity - 3u - name_length) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    while (end < capacity && table[end]) {
+        const uint8_t *terminator = (const uint8_t *)memchr(table + end, 0, capacity - end);
+        size_t length;
+        if (!terminator) return XXEMUL_STATUS_INVALID_ARGUMENT;
+        length = (size_t)(terminator - (table + end));
+        if (length > name_length && table[end + name_length] == '=' && os2_equal_n((const char *)table + end, name, name_length)) {
+            previous = end;
+            previous_length = length + 1u;
+        }
+        end += length + 1u;
+    }
+    if (end == capacity || name_length + value_length + 3u > capacity - end + previous_length) return XXEMUL_STATUS_OUT_OF_MEMORY;
+    if (previous != SIZE_MAX) {
+        memmove(table + previous, table + previous + previous_length, end - previous - previous_length + 1u);
+        end -= previous_length;
+    }
+    memcpy(table + end, name, name_length);
+    table[end + name_length] = '=';
+    memcpy(table + end + name_length + 1u, value, value_length + 1u);
+    os2_publish_parameters(process, end + name_length + value_length + 2u);
+    return XXEMUL_STATUS_OK;
+}
