@@ -2116,6 +2116,38 @@ static const char *const win_extra_export_names[] = {
     "ReleaseActCtx",
     "GetSystemWindowsDirectoryA",
     "GetSystemWindowsDirectoryW",
+    "OpenSCManagerA",
+    "OpenSCManagerW",
+    "CloseServiceHandle",
+    "CreateServiceA",
+    "CreateServiceW",
+    "OpenServiceA",
+    "OpenServiceW",
+    "DeleteService",
+    "StartServiceA",
+    "StartServiceW",
+    "ControlService",
+    "EnumServicesStatusA",
+    "EnumServicesStatusW",
+    "EnumDependentServicesA",
+    "EnumDependentServicesW",
+    "QueryServiceStatus",
+    "QueryServiceStatusEx",
+    "QueryServiceConfigA",
+    "QueryServiceConfigW",
+    "ChangeServiceConfigA",
+    "ChangeServiceConfigW",
+    "GetServiceKeyNameA",
+    "GetServiceKeyNameW",
+    "GetServiceDisplayNameA",
+    "GetServiceDisplayNameW",
+    "LockServiceDatabase",
+    "UnlockServiceDatabase",
+    "RegisterServiceCtrlHandlerA",
+    "RegisterServiceCtrlHandlerW",
+    "SetServiceStatus",
+    "StartServiceCtrlDispatcherA",
+    "StartServiceCtrlDispatcherW",
 };
 
 static const char *const win_crt_names[] = {"_mbscmp",
@@ -4791,6 +4823,18 @@ static const char *win_export_owner(const char *name)
     if (win_equal(name, "CoInitialize") || win_equal(name, "CoInitializeEx") || win_equal(name, "CoInitializeSecurity") ||
         win_equal(name, "CoUninitialize")) return "ole32.dll";
     if (win_prefix(name, "RegisterClass") || win_prefix(name, "GetClassInfo") || win_prefix(name, "UnregisterClass")) return "user32.dll";
+    /* Service-control APIs are advapi32 on NT; without ownership the flat
+     * lists below would default them to kernel32 and advapi32's synthetic
+     * export directory would stay nearly empty (FishPE Shield-style stubs
+     * walk the EAT directly instead of using GetProcAddress). */
+    if (win_prefix(name, "OpenSCManager") || win_prefix(name, "CloseServiceHandle") || win_prefix(name, "CreateService") ||
+        win_prefix(name, "OpenService") || win_prefix(name, "DeleteService") || win_prefix(name, "StartService") ||
+        win_prefix(name, "ControlService") || win_prefix(name, "EnumServices") || win_prefix(name, "EnumDependentServices") ||
+        win_prefix(name, "QueryServiceStatus") || win_prefix(name, "QueryServiceConfig") || win_prefix(name, "ChangeServiceConfig") ||
+        win_prefix(name, "GetServiceKeyName") || win_prefix(name, "GetServiceDisplayName") || win_prefix(name, "LockServiceDatabase") ||
+        win_prefix(name, "UnlockServiceDatabase") || win_prefix(name, "RegisterServiceCtrlHandler") || win_prefix(name, "SetServiceStatus") ||
+        win_prefix(name, "StartServiceCtrlDispatcher") || win_prefix(name, "NotifyServiceStatusChange"))
+        return "advapi32.dll";
     if (win_prefix(name, "Reg") || win_prefix(name, "Lsa") || win_prefix(name, "LookupPrivilege") || win_prefix(name, "LookupAccountSid") || win_prefix(name, "ConvertSid") ||
         win_prefix(name, "ConvertStringSid") || strcmp(name, "OpenProcessToken") == 0 || strcmp(name, "GetTokenInformation") == 0 ||
         strcmp(name, "AdjustTokenPrivileges") == 0 || strcmp(name, "CheckTokenMembership") == 0 || strcmp(name, "AllocateAndInitializeSid") == 0 ||
@@ -5013,6 +5057,14 @@ static int win_module_exports(xxemul_windows *process, win_module *module)
         memcpy(image + cursor, name, bytes);
         cursor += bytes;
     }
+    /* Table-walk hardening: protector stubs (FishPE 1.02+ class) iterate the
+     * name pointer table with an off-by-one loop count, so slot
+     * NumberOfNames is dereferenced too. On real images that slot is the
+     * ordinal table (mapped garbage, harmless); here the calloc'd gap would
+     * read as RVA 0 and send a strlen into the DOS header. Point every tail
+     * slot at the trailing NUL after the last name so the overread hashes an
+     * empty string and the walk moves on (2026-12-05). */
+    for (i = named_count; i < 512u; ++i) win_put32(image + 0x1900u + i * 4u, (uint32_t)cursor);
     i = (size_t)win_write(process, module->base, image, slot_size);
     if (i) {
         for (j = 0u; j < count; ++j)
@@ -5123,6 +5175,29 @@ static int win_loader_lists(xxemul_windows *process)
     for (list = 0u; list < 3u; ++list) {
         uint64_t head = ldr + (word == 8u ? 0x10u : 0x0cu) + list * word * 2u;
         uint64_t links = list * word * 2u;
+        if (list == 2u && !process->main_dll_slot) {
+            /* XP PEB_LDR_DATA: neither the executable nor ntdll participates
+             * in the DLL initialization-order chain, so its first entry is
+             * kernel32.dll. Era shellcode locates kernel32 by walking
+             * fs:[0x30] -> Ldr+0x1c -> Flink and reading [link+8]. */
+            size_t idxs[WIN_MAX_MODULES], n = 0u, k;
+            uint64_t head2 = ldr + (word == 8u ? 0x10u : 0x0cu) + 2u * word * 2u;
+            uint64_t base2 = process->runtime_base + 0x10000u + links;
+            for (i = 1u; i < count; ++i)
+                if (!win_equal(process->modules[order[i - 1u]].name, "ntdll.dll")) idxs[n++] = i;
+            if (!n) {
+                if (!win_store(process, head2, word, head2) || !win_store(process, head2 + word, word, head2)) return 0;
+                continue;
+            }
+            if (!win_store(process, head2, word, base2 + idxs[0u] * 0x100u) || !win_store(process, head2 + word, word, base2 + idxs[n - 1u] * 0x100u)) return 0;
+            for (k = 0u; k < n; ++k) {
+                uint64_t node = base2 + idxs[k] * 0x100u;
+                uint64_t next = k + 1u < n ? base2 + idxs[k + 1u] * 0x100u : head2;
+                uint64_t prev = k ? base2 + idxs[k - 1u] * 0x100u : head2;
+                if (!win_store(process, node, word, next) || !win_store(process, node + word, word, prev)) return 0;
+            }
+            continue;
+        }
         if (list == 2u && process->main_dll_slot) {
             size_t member;
             uint64_t first = process->runtime_base + 0x10000u + links + (count > 1u ? 0x100u : 0u);
@@ -15135,6 +15210,13 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         return XXEMUL_STATUS_OK;
     }
     fprintf(stderr, "[xxemul API stub] %s::%s\n", api->module, name);
+    /* Unknown APIs fail with a zero result; GetLastError must then report a
+     * real error instead of a stale success value. FishPE 1.16's driver
+     * install retries OpenServiceA in a loop keyed on GetLastError()==0 and
+     * otherwise walks the stack down through the whole arena. */
+    process->last_error = 120u; /* ERROR_CALL_NOT_IMPLEMENTED */
+    address = win_current_teb(process) + (word_size == 8u ? 0x68u : 0x34u);
+    if (!win_store(process, address, 4u, 120u)) return XXEMUL_STATUS_ADDRESS_FAULT;
     *result = 0u;
     return XXEMUL_STATUS_OK;
 }
@@ -16160,6 +16242,16 @@ static xxemul_status win_seh_next(xxemul_windows *process, win_seh_frame *frame)
                 arguments[0] = frame->pointers;
                 frame->phase = WIN_SEH_RESUME;
                 return win_seh_invoke(process, frame, process->unhandled_filter, WIN_SEH_CALL_UNHANDLED, arguments, 1u);
+            }
+            if (frame->code == 0x80000003u && process->emulator->arch == XXEMUL_ARCH_X86) {
+                /* No guest handler accepted the breakpoint. Protector stubs
+                 * use a bare int3 as an anti-debug/flow marker (FishPE 1.02+
+                 * class); real Windows would terminate here, but for
+                 * emulation continue after the trap like a NOP. Handled
+                 * decoder int3s (PeX/JDPack class) never reach this branch. */
+                process->emulator->x86 = frame->saved;
+                if (process->seh_depth) --process->seh_depth;
+                return XXEMUL_STATUS_OK;
             }
             return win_seh_terminate(process, frame->code);
         }
@@ -17628,6 +17720,27 @@ int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
     if (ip == process->runtime_base + WIN_SEH_RETURN_OFFSET) {
         *status = win_seh_return(process, info);
         return 1;
+    }
+    if (process->image_base && ip == process->image_base && !process->image_is_dll && process->process_return &&
+        win_word_size(process->emulator) == 4u) {
+        /* FishPE 1.02+ final transfer: the stub's closing RET pops the image
+         * base the script stored in the primary return slot, while the real
+         * OEP was deposited at [initial_sp+0x20] (pushad-saved ESP + 0x20).
+         * Reproduce XP's BaseProcessStart-epilogue redirect: continue at the
+         * deposited OEP with the kernel32 return consumed. Only the first
+         * arrival is a transfer; restart anti-debug jumps to the image base
+         * are left to the stub and must not end the session (2026-12-05). */
+        uint64_t fish_is = ((process->runtime_base - 0x100u) & ~UINT64_C(15)) - 4u;
+        uint64_t fish_oep = 0u, fish_size = 0u, fish_pe = 0u;
+        if (win_load(process, fish_is + 0x20u, 4u, &fish_oep) && fish_oep >= process->image_base &&
+            win_load(process, process->image_base + 0x3cu, 4u, &fish_pe) &&
+            win_load(process, process->image_base + fish_pe + 0x18u + 0x38u, 4u, &fish_size) &&
+            fish_size != 0u && fish_oep < process->image_base + fish_size) {
+            process->process_return = 0u; /* the kernel32 return is spent */
+            process->emulator->x86.ip = fish_oep;
+            *status = XXEMUL_STATUS_OK;
+            return 1;
+        }
     }
     if (ip == process->runtime_base + WIN_PROCESS_RETURN_OFFSET || (process->process_return && ip == process->process_return)) {
         if (process->main_dll_slot && process->main_dll_complete) {
