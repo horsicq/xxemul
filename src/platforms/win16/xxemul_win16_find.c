@@ -17,13 +17,13 @@
 #include <time.h>
 #endif
 
-enum { DTA_RECORD_SIZE = 43, SEARCH_LIMIT = 16, RESULT_LIMIT = 4096 };
+enum { DTA_RECORD_SIZE = 43, DTA_SEARCH_MARKER = 0x31534657, SEARCH_LIMIT = 16, RESULT_LIMIT = 4096 };
 
 typedef struct win16_search {
     struct win16_search *next;
     uint8_t (*records)[DTA_RECORD_SIZE];
-    size_t count, capacity, index;
-    uint32_t dta;
+    size_t count, capacity;
+    uint32_t id;
 } win16_search;
 
 static void discard_search(win16_search **link)
@@ -39,24 +39,33 @@ void win16_find_destroy(xxemul_win16 *process)
     while (process->searches) discard_search(&process->searches);
 }
 
-static win16_search **find_search(xxemul_win16 *process, uint32_t dta)
+static void write_result(const win16_search *search, size_t index, uint8_t record[DTA_RECORD_SIZE])
 {
-    win16_search **link = &process->searches;
-    while (*link && (*link)->dta != dta) link = &(*link)->next;
-    return link;
+    memcpy(record, search->records[index], DTA_RECORD_SIZE);
+    /* DOS stores private continuation data in the first 21 DTA bytes. Guests may copy that data. */
+    if (search->id) {
+        win16_put32(record, DTA_SEARCH_MARKER);
+        win16_put32(record + 4u, search->id);
+        win16_put16(record + 8u, (uint16_t)(index + 1u));
+    }
 }
 
-uint16_t win16_find_next(xxemul_win16 *process, uint32_t dta, uint8_t record[DTA_RECORD_SIZE])
+uint16_t win16_find_next(xxemul_win16 *process, uint8_t record[DTA_RECORD_SIZE])
 {
     if (!record) return 5u;
-    win16_search **link = find_search(process, dta);
-    if (!*link) return 18u;
+    if (win16_u32(record) != DTA_SEARCH_MARKER) return 18u;
+    uint32_t id = win16_u32(record + 4u);
+    size_t index = win16_u16(record + 8u);
+    win16_search **link = &process->searches;
+    while (*link && (*link)->id != id) link = &(*link)->next;
     win16_search *search = *link;
-    if (search->index == search->count) {
-        discard_search(link);
-        return 18u;
+    if (!search || index >= search->count) return 18u;
+    if (link != &process->searches) {
+        *link = search->next;
+        search->next = process->searches;
+        process->searches = search;
     }
-    memcpy(record, search->records[search->index++], DTA_RECORD_SIZE);
+    write_result(search, index, record);
     return 0u;
 }
 
@@ -97,7 +106,7 @@ static int compare_records(const void *left, const void *right)
     return strcmp((const char *)left + 0x1e, (const char *)right + 0x1e);
 }
 
-static uint16_t collect_entries(const xxemul_win16 *process, win16_search *search, const char *directory,
+static uint16_t collect_entries(const xxemul_win16 *process, win16_search *search, unsigned drive, const char *directory,
                                 const uint8_t pattern[11], uint16_t attributes)
 {
     uint16_t error = 0u;
@@ -109,7 +118,7 @@ static uint16_t collect_entries(const xxemul_win16 *process, win16_search *searc
     if (handle == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND ? 18u : 3u;
     do {
         uint16_t flags = (uint16_t)(info.dwFileAttributes & 0x37u);
-        const char *name = win16_directory_entry_name(process, directory, info.cFileName);
+        const char *name = win16_directory_entry_name(process, drive, directory, info.cFileName);
         if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || !matches_entry(name, pattern, flags, attributes)) continue;
         FILETIME local;
         uint16_t date = 0u, clock = 0u;
@@ -130,7 +139,7 @@ static uint16_t collect_entries(const xxemul_win16 *process, win16_search *searc
         uint16_t flags = S_ISDIR(info.st_mode) ? 0x10u : 0x20u;
         if (!(info.st_mode & S_IWUSR)) flags |= 1u;
         if (entry->d_name[0] == '.') flags |= 2u;
-        const char *name = win16_directory_entry_name(process, directory, entry->d_name);
+        const char *name = win16_directory_entry_name(process, drive, directory, entry->d_name);
         if (!matches_entry(name, pattern, flags, attributes)) continue;
         struct tm local;
         uint16_t date = 0u, clock = 0u;
@@ -146,16 +155,10 @@ static uint16_t collect_entries(const xxemul_win16 *process, win16_search *searc
     return error;
 }
 
-uint16_t win16_find_first(xxemul_win16 *process, const char *path, uint16_t attributes, uint32_t dta,
-                         uint8_t record[DTA_RECORD_SIZE])
+uint16_t win16_find_first(xxemul_win16 *process, const char *path, uint16_t attributes, uint8_t record[DTA_RECORD_SIZE])
 {
     if (!record) return 5u;
-    win16_search **link = find_search(process, dta);
-    if (*link) discard_search(link);
     if (!path || !*path) return 3u;
-    unsigned active = 0;
-    for (const win16_search *search = process->searches; search; search = search->next) ++active;
-    if (active >= SEARCH_LIMIT) return 8u;
 
     const char *name = path;
     for (const char *p = path; *p; ++p) if (*p == '\\' || *p == '/' || *p == ':') name = p + 1;
@@ -168,19 +171,33 @@ uint16_t win16_find_first(xxemul_win16 *process, const char *path, uint16_t attr
         memcpy(parent, path, length);
         parent[length] = '\0';
     }
-    char directory[4096];
-    uint16_t error = win16_resolve_path(process, parent, directory, sizeof(directory), 2);
+    char directory[4096], absolute[WIN16_PATH_SIZE + 3u];
+    uint16_t error = win16_absolute_path(process, parent, absolute, sizeof(absolute));
+    if (!error) error = win16_resolve_path(process, absolute, directory, sizeof(directory), 2);
     if (error) return error;
     win16_search *search = calloc(1, sizeof(*search));
     if (!search) return 8u;
-    search->dta = dta;
-    error = collect_entries(process, search, directory, pattern, attributes);
+    error = collect_entries(process, search, (unsigned)(absolute[0] - 'A'), directory, pattern, attributes);
     if (error || !search->count) {
         discard_search(&search);
         return error ? error : 18u;
     }
     qsort(search->records, search->count, sizeof(*search->records), compare_records);
+    if (search->count == 1u) {
+        write_result(search, 0u, record);
+        discard_search(&search);
+        return 0u;
+    }
+    if (++process->search_generation == 0u) {
+        win16_find_destroy(process);
+        process->search_generation = 1u;
+    }
+    search->id = process->search_generation;
     search->next = process->searches;
     process->searches = search;
-    return win16_find_next(process, dta, record);
+    win16_search **oldest = &process->searches;
+    for (unsigned i = 0; i < SEARCH_LIMIT && *oldest; ++i) oldest = &(*oldest)->next;
+    if (*oldest) discard_search(oldest);
+    write_result(search, 0u, record);
+    return 0u;
 }

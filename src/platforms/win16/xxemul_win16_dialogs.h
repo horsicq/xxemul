@@ -8,6 +8,7 @@ enum { WIN16_RESOURCE_CALLBACK_GATE = 0xfff8, WIN16_WINDOW_CALLBACK_GATE = 0xfff
 
 uint8_t *win16_guest_pointer(const xxemul_win16 *process, uint32_t address, size_t count, int writing);
 const char *win16_guest_string(const xxemul_win16 *process, uint32_t address, size_t *length);
+const uint8_t *win16_global_bytes(const xxemul_win16 *process, uint16_t handle, size_t *length);
 xxemul_status win16_resource_dialog_api(xxemul_win16 *process, uint16_t ordinal, const uint8_t *args,
                                         uint32_t *value, int *callback);
 xxemul_status win16_resource_dialog_callback(xxemul_win16 *process);

@@ -8,6 +8,9 @@
 extern "C" {
 #endif
 
+/* Mount a trusted host directory as a fixed Win16 drive D through Z before starting the guest. */
+XXEMUL_API xxemul_status xxemul_win16_mount_drive(xxemul *emulator, char drive, const char *host_directory);
+
 typedef struct xxemul_win16_dialog {
     uint32_t buttons; /* Bit 1 for IDOK, bit 2 for IDCANCEL, etc. */
     uint16_t default_button;
@@ -36,8 +39,13 @@ typedef struct xxemul_win16_dialog_control {
 /* The active resource dialog and its control state. MessageBox takes precedence. */
 XXEMUL_API int xxemul_win16_get_resource_dialog(const xxemul *emulator, xxemul_win16_resource_dialog *dialog);
 XXEMUL_API int xxemul_win16_get_dialog_control(const xxemul *emulator, uint16_t index, xxemul_win16_dialog_control *control);
+/* A control's client raster uses ARGB32 with transparent undrawn pixels. The view is valid until the guest runs again. */
+XXEMUL_API const uint32_t *xxemul_win16_get_control_pixels(const xxemul *emulator, uint16_t index,
+                                                          unsigned *width, unsigned *height);
 XXEMUL_API xxemul_status xxemul_win16_dialog_click(xxemul *emulator, uint16_t id);
 XXEMUL_API xxemul_status xxemul_win16_dialog_set_text(xxemul *emulator, uint16_t id, const char *text);
+/* Select the unique matching listbox row, keeping other selections in a multiselect list. */
+XXEMUL_API xxemul_status xxemul_win16_dialog_select(xxemul *emulator, uint16_t id, const char *text);
 
 #ifdef __cplusplus
 }

@@ -176,7 +176,7 @@ static int parse_control(resource_input *input, win16_dialog_control *control)
     return take(input, control->extra_size) != NULL;
 }
 
-static xxemul_status parse_dialog(const uint8_t *bytes, size_t length, win16_dialog_template *out)
+xxemul_status xxemul_win16_parse_dialog(const uint8_t *bytes, size_t length, win16_dialog_template *out)
 {
     resource_input input = {bytes, length};
     const uint8_t *header = take(&input, 13);
@@ -207,7 +207,7 @@ xxemul_status xxemul_win16_resources_dialog(const win16_resources *resources, ui
     const uint8_t *bytes;
     size_t length;
     xxemul_status status = xxemul_win16_resources_slice(resources, RT_DIALOG, id, &bytes, &length);
-    return status == XXEMUL_STATUS_OK ? parse_dialog(bytes, length, out) : status;
+    return status == XXEMUL_STATUS_OK ? xxemul_win16_parse_dialog(bytes, length, out) : status;
 }
 
 xxemul_status xxemul_win16_resources_dialog_named(const win16_resources *resources, const char *name, win16_dialog_template *out)
@@ -216,7 +216,7 @@ xxemul_status xxemul_win16_resources_dialog_named(const win16_resources *resourc
     const uint8_t *bytes;
     size_t length;
     xxemul_status status = xxemul_win16_resources_named_slice(resources, RT_DIALOG, name, &bytes, &length);
-    return status == XXEMUL_STATUS_OK ? parse_dialog(bytes, length, out) : status;
+    return status == XXEMUL_STATUS_OK ? xxemul_win16_parse_dialog(bytes, length, out) : status;
 }
 
 xxemul_status xxemul_win16_resources_slice(const win16_resources *resources, uint16_t type, uint16_t id,

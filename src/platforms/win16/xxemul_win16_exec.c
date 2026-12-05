@@ -95,29 +95,23 @@ uint16_t xxemul_win16_exec_child(xxemul_win16 *parent, const char *command, uint
 {
     if (!command) return WIN16_EXEC_BAD_FORMAT;
     if (parent->child || parent->task_depth >= WIN16_EXEC_CHILD_LIMIT) return WIN16_EXEC_NO_MEMORY;
-    char program[sizeof(parent->image_path)], resolved[sizeof(parent->workdir)];
+    char program[sizeof(parent->image_path)], guest_path[sizeof(parent->image_path)], resolved[sizeof(parent->workdir)];
     const char *tail;
     if (!split_command(command, program, sizeof(program), &tail)) return WIN16_EXEC_BAD_FORMAT;
-    uint16_t error = win16_resolve_path(parent, program, resolved, sizeof(resolved), 0);
+    uint16_t error = win16_absolute_path(parent, program, guest_path, sizeof(guest_path));
+    if (!error) error = win16_resolve_path(parent, guest_path, resolved, sizeof(resolved), 0);
     if (error) return error;
-    const char *relative = resolved + strlen(parent->workdir);
-    while (path_separator(*relative)) ++relative;
-    size_t length = strlen(relative);
-    if (!length || length + 4 > sizeof(program)) return WIN16_EXEC_BAD_FORMAT;
-    memcpy(program, "C:\\", 3);
-    for (size_t i = 0; i <= length; ++i) program[3 + i] = relative[i] == '/' ? '\\' : relative[i];
     xxemul *child = open_child_image(resolved, &error);
     if (!child) return error;
 
     child->win16->parent_task = parent;
-    const char *argv[] = {program};
-    xxemul_status status = xxemul_start_process(child, XXEMUL_IMAGE_WINDOWS_NE, program, parent->workdir, 1, argv);
+    const char *argv[] = {guest_path};
+    xxemul_status status = xxemul_start_process(child, XXEMUL_IMAGE_WINDOWS_NE, guest_path, parent->workdir, 1, argv);
     if (status != XXEMUL_STATUS_OK) {
         xxemul_destroy(child);
         return start_error(status);
     }
     xxemul_set_output_callback(child, parent->cpu->stream_output, parent->cpu->stream_output_context);
-    memcpy(child->win16->cwd, parent->cwd, strlen(parent->cwd) + 1);
     child->win16->task_depth = (uint16_t)(parent->task_depth + 1);
     child->win16->show_command = show;
     set_command_tail(child->win16, tail);

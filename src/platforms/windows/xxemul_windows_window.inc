@@ -577,6 +577,15 @@ static uint64_t win_window_focus_root(xxemul_windows *p, uint64_t handle)
     return 0u;
 }
 
+static win_gui_object *win_window_focus_edit(xxemul_windows *p, win_gui_object *object)
+{
+    static const uint16_t edit[] = {'E', 'd', 'i', 't', 0};
+    if (!object || (object->class_ordinal != 0x81u &&
+        (object->class_ordinal || !win_reg_name_equal(object->class_name, edit)))) return NULL;
+    win_gui_object *parent = win_hwnd_at(p, object->parent);
+    return parent && !parent->destroying ? object : NULL;
+}
+
 static int win_window_set_focus(xxemul_windows *p, uint64_t handle)
 {
     uint64_t previous = win_window_focus_handle(p);
@@ -592,7 +601,10 @@ static int win_window_set_focus(xxemul_windows *p, uint64_t handle)
     if (handle == previous) return 1;
     uint64_t old_root = win_window_focus_root(p, previous), new_root = win_window_focus_root(p, handle);
     int activate = new_root && new_root != old_root;
-    size_t messages = (previous != 0u) + (handle != 0u) + (activate ? 1u + (old_root != 0u) : 0u);
+    win_gui_object *old_edit = win_window_focus_edit(p, win_hwnd_at(p, previous));
+    win_gui_object *new_edit = win_window_focus_edit(p, object);
+    size_t messages = (previous != 0u) + (handle != 0u) + (activate ? 1u + (old_root != 0u) : 0u) +
+                      (old_edit != NULL) + (new_edit != NULL);
     if (messages > WIN_WINDOW_MESSAGES - p->window_message_count) {
         p->last_error = 1816u;
         return 0;
@@ -602,7 +614,9 @@ static int win_window_set_focus(xxemul_windows *p, uint64_t handle)
     if (activate && old_root) (void)win_window_post(p, old_root, 0x0006u, 0u, new_root); /* WM_ACTIVATE / WA_INACTIVE */
     if (activate) (void)win_window_post(p, new_root, 0x0006u, 1u, old_root); /* WM_ACTIVATE / WA_ACTIVE */
     if (previous) (void)win_window_post(p, previous, 0x0008u, handle, 0u); /* WM_KILLFOCUS */
+    if (old_edit) (void)win_window_post(p, old_edit->parent, 0x0111u, 0x02000000u | (old_edit->id & 0xffffu), previous); /* EN_KILLFOCUS */
     if (handle) (void)win_window_post(p, handle, 0x0007u, previous, 0u); /* WM_SETFOCUS */
+    if (new_edit) (void)win_window_post(p, new_edit->parent, 0x0111u, 0x01000000u | (new_edit->id & 0xffffu), handle); /* EN_SETFOCUS */
     return 1;
 }
 

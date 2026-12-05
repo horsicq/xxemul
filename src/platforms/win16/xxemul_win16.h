@@ -24,7 +24,10 @@ enum {
     WIN16_PROC_THUNK_COUNT = 128,
     WIN16_UNHOOKED_EMS_GATE = 0xff00,
     WIN16_CALLBACK_GATE = 0xfffc,
-    WIN16_MAX_FILES = 32
+    WIN16_MAX_FILES = 32,
+    WIN16_BOOT_DRIVE = 'C' - 'A',
+    WIN16_DRIVE_COUNT = 26,
+    WIN16_PATH_SIZE = 260
 };
 
 typedef struct win16_import {
@@ -52,7 +55,9 @@ struct xxemul_win16 {
     char workdir[4096];
     char image_path[260];
     char image_long_path[260];
-    const struct xxemul_win16 *parent_task;
+    struct xxemul_win16 *parent_task;
+    struct win16_atom *global_atoms;
+    size_t global_atom_capacity;
     char error[512];
     char module_name[256];
     uint8_t segment_locks[WIN16_GDT_SLOTS];
@@ -63,23 +68,35 @@ struct xxemul_win16 {
     uint32_t window_procedure;
     int32_t window_x, window_y, window_width, window_height;
     uint16_t window_handle;
-    const uint8_t *icon_resources[16];
+    struct {
+        const uint8_t *resource;
+        uint32_t references;
+    } module_icons[16];
+    uint32_t system_icon_references[6];
     uint16_t callback_sp, callback_result;
     uint8_t window_visible, callback_active, callback_arg_bytes;
     uint16_t solid_brushes_in_use;
     uint32_t solid_brush_colors[16];
     win16_dc device_contexts[WIN16_DC_COUNT];
     win16_bitmap bitmaps[WIN16_BITMAP_COUNT];
+    win16_pen pens[WIN16_PEN_COUNT];
+    struct win16_palette *palettes[WIN16_PALETTE_COUNT];
+    uint32_t display_palette[WIN16_PALETTE_ENTRIES];
+    uint16_t display_palette_count;
     struct win16_invalid_window *invalid_windows;
+    struct win16_window_pixels *window_pixels;
+    size_t window_pixel_count;
     uint16_t current_cursor;
     uint64_t clock_start_ms, clock_elapsed_ms;
     uint32_t bios_clock_day;
     uint8_t cmos_index;
     xxemul *child;
     uint16_t task_depth, show_command;
-    char cwd[260];
+    char *drive_roots[WIN16_DRIVE_COUNT];
+    char cwd[WIN16_DRIVE_COUNT][WIN16_PATH_SIZE];
+    uint8_t current_drive;
     struct win16_search *searches;
-    uint32_t dta;
+    uint32_t dta, search_generation;
     struct win16_resource_dialog *resource_dialog;
     struct win16_window_class *window_classes;
     struct win16_child_window *child_windows;
@@ -87,7 +104,7 @@ struct xxemul_win16 {
     struct win16_window_call *window_calls;
     uint16_t next_window_class;
     uint16_t window_extra_size;
-    uint16_t window_focus;
+    uint16_t window_focus, window_active;
     uint8_t window_extra[256];
     uint32_t window_style, window_extended_style, window_user_data;
     uint8_t selector_aliases[WIN16_GDT_SLOTS];
@@ -107,9 +124,10 @@ uint16_t xxemul_win16_exec_child(xxemul_win16 *process, const char *command, uin
 int xxemul_win16_step_child(xxemul_win16 *process, xxemul_status *status);
 xxemul_win16 *xxemul_win16_focused_task(const xxemul *emulator);
 uint16_t win16_resolve_path(const xxemul_win16 *process, const char *path, char *host, size_t capacity, int mode);
-const char *win16_directory_entry_name(const xxemul_win16 *process, const char *host_directory, const char *name);
-uint16_t win16_find_first(xxemul_win16 *process, const char *path, uint16_t attrs, uint32_t dta, uint8_t record[43]);
-uint16_t win16_find_next(xxemul_win16 *process, uint32_t dta, uint8_t record[43]);
+uint16_t win16_absolute_path(const xxemul_win16 *process, const char *path, char *absolute, size_t capacity);
+const char *win16_directory_entry_name(const xxemul_win16 *process, unsigned drive, const char *host_directory, const char *name);
+uint16_t win16_find_first(xxemul_win16 *process, const char *path, uint16_t attrs, uint8_t record[43]);
+uint16_t win16_find_next(xxemul_win16 *process, uint8_t record[43]);
 void win16_find_destroy(xxemul_win16 *process);
 void win16_clear_window_properties(xxemul_win16 *process);
 void win16_clear_window_state_for(xxemul_win16 *process, uint16_t handle);

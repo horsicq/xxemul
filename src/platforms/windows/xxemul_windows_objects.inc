@@ -308,6 +308,10 @@ static xxemul_status win_object_modal_event(xxemul_windows *process, win_message
 
 static void win_object_set_focus(xxemul_windows *process, win_gui_object *object)
 {
+    if (object->owner_id == process->threads[process->thread_current].id) {
+        (void)win_window_set_focus(process, win_window_handle(process, object));
+        return;
+    }
     process->gui_input_focus = win_window_handle(process, object);
     process->gui_input_focus_generation = object->generation;
 }
@@ -330,12 +334,12 @@ static int win_object_stock_button(const win_gui_object *object)
 static xxemul_status win_object_notify_button(xxemul_windows *process, win_gui_object *object)
 {
     if (!win_object_live(win_hwnd_at(process, object->parent))) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    win_object_set_focus(process, object);
     if (process->window_message_count == WIN_WINDOW_MESSAGES) return XXEMUL_STATUS_LIMIT_REACHED;
     /* WM_COMMAND with BN_CLICKED reaches the modeled parent dialog procedure. */
     if (!win_window_post(process, object->parent, 0x111u, object->id & 0xffffu, win_window_handle(process, object)))
         return XXEMUL_STATUS_INVALID_ARGUMENT;
     win_window_button_auto_check(process, object);
-    win_object_set_focus(process, object);
     return XXEMUL_STATUS_OK;
 }
 
@@ -448,6 +452,7 @@ static xxemul_status win_object_activate_local(xxemul_windows *process, win_gui_
     if (win_device_stock_control(object) || (!object->procedure && !object->dialog_proc) ||
         object->width <= 0 || object->height <= 0)
         return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    win_object_set_focus(process, object);
     if (process->window_message_count > WIN_WINDOW_MESSAGES - 3u) return XXEMUL_STATUS_LIMIT_REACHED;
 
     win_gui_object *root = win_object_display_root(process, NULL);
@@ -466,7 +471,6 @@ static xxemul_status win_object_activate_local(xxemul_windows *process, win_gui_
     (void)win_device_event_for(process, object, &event, position.x - origin.x, position.y - origin.y, origin.x, origin.y);
     event.pressed = 0u;
     (void)win_device_event_for(process, object, &event, position.x - origin.x, position.y - origin.y, origin.x, origin.y);
-    win_object_set_focus(process, object);
     return XXEMUL_STATUS_OK;
 }
 

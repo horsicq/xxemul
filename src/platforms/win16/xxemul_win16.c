@@ -14,24 +14,25 @@ enum { WIN16_WINDOWS_VERSION_AX = 0x0a03u };
 enum win16_api {
     API_RESOURCE_DIALOG, API_WINDOW_CLASS, API_POST_MESSAGE, API_TRANSLATE_MESSAGE, API_DISPATCH_MESSAGE,
     API_EXIT, API_FATAL_EXIT, API_VERSION, API_INIT_TASK, API_WAIT_EVENT,
-    API_INIT_APP, API_MESSAGE_BOX, API_POST_QUIT, API_GET_MESSAGE,
+    API_INIT_APP, API_MESSAGE_BOX, API_MESSAGE_BEEP, API_POST_QUIT, API_GET_MESSAGE,
     API_MODULE_NAME, API_DOS_ENV, API_WIN_FLAGS, API_EXE_VERSION,
     API_FILE_OPEN, API_FILE_CREATE, API_FILE_CLOSE, API_FILE_READ, API_FILE_WRITE, API_FILE_SEEK, API_HUGE_FILE_READ, API_HUGE_FILE_WRITE, API_OPEN_FILE,
     API_GLOBAL_ALLOC, API_GLOBAL_FREE, API_GLOBAL_LOCK, API_GLOBAL_UNLOCK, API_GLOBAL_SIZE,
     API_LOCAL_INIT, API_LOCAL_ALLOC, API_LOCAL_FREE, API_LOCAL_LOCK, API_LOCAL_UNLOCK,
     API_STRING_LEN, API_STRING_COPY, API_STRING_APPEND, API_HUGE_MOVE, API_DEBUG_OUT, API_SET_ERROR_MODE,
     API_GET_CURRENT_TASK, API_DOS_CALL, API_MODULE_HANDLE, API_PROC_ADDRESS, API_LOCK_SEGMENT, API_UNLOCK_SEGMENT,
-    API_GLOBAL_REALLOC, API_STRING_COMPARE, API_STRING_COMPARE_INSENSITIVE, API_LOAD_ICON, API_LOAD_BITMAP, API_LOAD_STRING,
+    API_GLOBAL_REALLOC, API_STRING_COMPARE, API_STRING_COMPARE_INSENSITIVE, API_LOAD_ICON, API_DESTROY_ICON, API_LOAD_BITMAP, API_LOAD_STRING,
     API_CREATE_DIALOG, API_UPDATE_WINDOW, API_DESTROY_WINDOW, API_SHOW_WINDOW,
-    API_WINDOW_RECT, API_CLIENT_RECT, API_SET_RECT, API_MOVE_WINDOW, API_SET_WINDOW_POS, API_SYSTEM_METRICS,
+    API_WINDOW_RECT, API_CLIENT_RECT, API_SET_RECT, API_DRAW_TEXT, API_MOVE_WINDOW, API_SET_WINDOW_POS,
+    API_SYSTEM_METRICS, API_DIALOG_BASE_UNITS,
     API_DESKTOP_WINDOW, API_LOAD_CURSOR, API_STOCK_OBJECT, API_SYSTEM_COLOR, API_CREATE_SOLID_BRUSH, API_SET_CURSOR,
     API_WINDOWS_DIRECTORY, API_SYSTEM_DIRECTORY, API_TICK_COUNT, API_ANSI_TO_OEM, API_OEM_TO_ANSI, API_WIN_EXEC,
     API_GLOBAL_HANDLE, API_GLOBAL_COMPACT, API_ANSI_UPPER,
     API_ALLOC_SELECTOR, API_FREE_SELECTOR, API_PRESTO_CHANGO_SELECTOR, API_ALLOC_DATA_ALIAS, API_ALLOC_CODE_ALIAS,
     API_LOAD_LIBRARY, API_FREE_LIBRARY, API_MAKE_PROC_INSTANCE, API_FREE_PROC_INSTANCE, API_DRIVE_TYPE, API_PEEK_MESSAGE,
     API_SET_PROP, API_GET_PROP, API_REMOVE_PROP, API_IS_ICONIC, API_IS_ZOOMED, API_IS_WINDOW, API_IS_WINDOW_VISIBLE,
-    API_DELETE_OBJECT, API_WVSPRINTF, API_GET_DC, API_RELEASE_DC, API_GDI_DC, API_INVALIDATE_RECT,
-    API_PRIVATE_PROFILE_STRING, API_PRIVATE_PROFILE_INTEGER
+    API_DELETE_OBJECT, API_WVSPRINTF, API_GET_DC, API_RELEASE_DC, API_GDI_DC, API_INVALIDATE_RECT, API_GET_UPDATE_RECT, API_PAINT_WINDOW,
+    API_PRIVATE_PROFILE_STRING, API_PRIVATE_PROFILE_INTEGER, API_GLOBAL_ATOM, API_SHELL_REGISTRY_KEY
 };
 
 typedef struct win16_api_entry {
@@ -120,6 +121,8 @@ static const win16_api_entry known_apis[] = {
     {"USER", "GetWindowText", 36, 8, API_RESOURCE_DIALOG},
     {"USER", "SetWindowText", 37, 6, API_RESOURCE_DIALOG},
     {"USER", "GetWindowTextLength", 38, 2, API_RESOURCE_DIALOG},
+    {"USER", "BeginPaint", 39, 6, API_PAINT_WINDOW},
+    {"USER", "EndPaint", 40, 6, API_PAINT_WINDOW},
     {"USER", "CreateWindow", 41, 30, API_WINDOW_CLASS},
     {"USER", "ShowWindow", 42, 4, API_SHOW_WINDOW},
     {"USER", "GetParent", 46, 2, API_RESOURCE_DIALOG},
@@ -128,10 +131,13 @@ static const win16_api_entry known_apis[] = {
     {"USER", "DestroyWindow", 53, 2, API_DESTROY_WINDOW},
     {"USER", "MoveWindow", 56, 12, API_MOVE_WINDOW},
     {"USER", "RegisterClass", 57, 4, API_WINDOW_CLASS},
+    {"USER", "SetActiveWindow", 59, 2, API_RESOURCE_DIALOG},
+    {"USER", "GetActiveWindow", 60, 0, API_RESOURCE_DIALOG},
     {"USER", "GetDC", 66, 2, API_GET_DC},
     {"USER", "ReleaseDC", 68, 4, API_RELEASE_DC},
     {"USER", "SetCursor", 69, 2, API_SET_CURSOR},
     {"USER", "SetRect", 72, 12, API_SET_RECT},
+    {"USER", "DrawText", 85, 14, API_DRAW_TEXT},
     {"USER", "DialogBox", 87, 12, API_RESOURCE_DIALOG},
     {"USER", "EndDialog", 88, 4, API_RESOURCE_DIALOG},
     {"USER", "CreateDialog", 89, 12, API_CREATE_DIALOG},
@@ -139,6 +145,7 @@ static const win16_api_entry known_apis[] = {
     {"USER", "SetDlgItemText", 92, 8, API_RESOURCE_DIALOG},
     {"USER", "GetDlgItemText", 93, 10, API_RESOURCE_DIALOG},
     {"USER", "SendDlgItemMessage", 101, 12, API_RESOURCE_DIALOG},
+    {"USER", "MessageBeep", 104, 2, API_MESSAGE_BEEP},
     {"USER", "DefWindowProc", 107, 10, API_WINDOW_CLASS},
     {"USER", "GetMessage", 108, 10, API_GET_MESSAGE},
     {"USER", "PeekMessage", 109, 12, API_PEEK_MESSAGE},
@@ -159,23 +166,43 @@ static const win16_api_entry known_apis[] = {
     {"USER", "LoadString", 176, 10, API_LOAD_STRING},
     {"USER", "GetSystemMetrics", 179, 2, API_SYSTEM_METRICS},
     {"USER", "GetSysColor", 180, 2, API_SYSTEM_COLOR},
+    {"USER", "GetUpdateRect", 190, 8, API_GET_UPDATE_RECT},
     {"USER", "SetWindowPos", 232, 14, API_SET_WINDOW_POS},
     {"USER", "IsZoomed", 272, 2, API_IS_ZOOMED},
     {"USER", "DialogBoxParam", 239, 16, API_RESOURCE_DIALOG},
+    {"USER", "DialogBoxIndirectParam", 240, 14, API_RESOURCE_DIALOG},
     {"USER", "CreateDialogParam", 241, 16, API_RESOURCE_DIALOG},
+    {"USER", "GetDialogBaseUnits", 243, 0, API_DIALOG_BASE_UNITS},
+    {"USER", "GlobalAddAtom", 268, 4, API_GLOBAL_ATOM},
+    {"USER", "GlobalDeleteAtom", 269, 2, API_GLOBAL_ATOM},
+    {"USER", "GlobalFindAtom", 270, 4, API_GLOBAL_ATOM},
+    {"USER", "GlobalGetAtomName", 271, 8, API_GLOBAL_ATOM},
+    {"USER", "GetDlgCtrlID", 277, 2, API_RESOURCE_DIALOG},
+    {"USER", "SelectPalette", 282, 6, API_GDI_DC},
+    {"USER", "RealizePalette", 283, 2, API_GDI_DC},
     {"USER", "GetDesktopWindow", 286, 0, API_DESKTOP_WINDOW},
     {"USER", "GetClassInfo", 404, 10, API_WINDOW_CLASS},
     {"USER", "_wsprintf", 420, 0, API_WVSPRINTF},
     {"USER", "wvsprintf", 421, 12, API_WVSPRINTF},
     {"USER", "CreateWindowEx", 452, 34, API_WINDOW_CLASS},
+    {"USER", "DestroyIcon", 457, 2, API_DESTROY_ICON},
     {"USER", "AnsiUpper", 431, 4, API_ANSI_UPPER},
     {"USER", "lstrcmp", 430, 8, API_STRING_COMPARE},
     {"USER", "lstrcmpi", 471, 8, API_STRING_COMPARE_INSENSITIVE},
+    {"SHELL", "RegOpenKey", 1, 12, API_SHELL_REGISTRY_KEY},
+    {"SHELL", "RegCreateKey", 2, 12, API_SHELL_REGISTRY_KEY},
+    {"SHELL", "RegCloseKey", 3, 4, API_SHELL_REGISTRY_KEY},
+    {"SHELL", "RegSetValue", 5, 20, API_SHELL_REGISTRY_KEY},
+    {"SHELL", "RegQueryValue", 6, 16, API_SHELL_REGISTRY_KEY},
     {"KEYBOARD", "AnsiToOem", 5, 8, API_ANSI_TO_OEM},
     {"KEYBOARD", "OemToAnsi", 6, 8, API_OEM_TO_ANSI},
+    {"GDI", "LineTo", 19, 6, API_GDI_DC},
+    {"GDI", "MoveTo", 20, 6, API_GDI_DC},
+    {"GDI", "Rectangle", 27, 10, API_GDI_DC},
     {"GDI", "SelectObject", 45, 4, API_GDI_DC},
     {"GDI", "CreateCompatibleDC", 52, 2, API_GDI_DC},
     {"GDI", "CreateDC", 53, 16, API_GDI_DC},
+    {"GDI", "CreatePen", 61, 8, API_GDI_DC},
     {"GDI", "CreateSolidBrush", 66, 4, API_CREATE_SOLID_BRUSH},
     {"GDI", "DeleteDC", 68, 2, API_GDI_DC},
     {"GDI", "DeleteObject", 69, 2, API_DELETE_OBJECT},
@@ -184,7 +211,12 @@ static const win16_api_entry known_apis[] = {
     {"GDI", "GetStockObject", 87, 2, API_STOCK_OBJECT},
     {"GDI", "GetTextExtent", 91, 8, API_GDI_DC},
     {"GDI", "GetTextMetrics", 93, 6, API_GDI_DC},
-    {"GDI", "LPtoDP", 99, 8, API_GDI_DC}
+    {"GDI", "LPtoDP", 99, 8, API_GDI_DC},
+    {"GDI", "CreatePalette", 360, 4, API_GDI_DC},
+    {"GDI", "GDISelectPalette", 361, 6, API_GDI_DC},
+    {"GDI", "GDIRealizePalette", 362, 2, API_GDI_DC},
+    {"GDI", "GetPaletteEntries", 363, 10, API_GDI_DC},
+    {"GDI", "UpdateColors", 366, 2, API_GDI_DC}
 };
 
 static unsigned upper(unsigned c)
@@ -363,6 +395,11 @@ struct win16_local_block {
     uint16_t address, size;
 };
 
+struct win16_atom {
+    char *name;
+    uint32_t references;
+};
+
 void xxemul_win16_destroy(xxemul_win16 *process)
 {
     if (!process) return;
@@ -372,12 +409,15 @@ void xxemul_win16_destroy(xxemul_win16 *process)
     win16_resource_dialog_destroy(process);
     win16_window_classes_destroy(process);
     win16_gdi_destroy(process);
+    for (size_t i = 0; i < process->global_atom_capacity; ++i) free(process->global_atoms[i].name);
+    free(process->global_atoms);
     while (process->local_blocks) {
         struct win16_local_block *block = process->local_blocks;
         process->local_blocks = block->next;
         free(block);
     }
     for (unsigned i = 0; i < WIN16_MAX_FILES; ++i) if (process->files[i]) xx_io_close(process->files[i]);
+    for (unsigned i = WIN16_BOOT_DRIVE + 1u; i < WIN16_DRIVE_COUNT; ++i) free(process->drive_roots[i]);
     xxemul_win16_resources_free(process->resources);
     free(process->imports);
     free(process);
@@ -418,9 +458,37 @@ static const xxemul_win16 *image_alias_owner(const xxemul_win16 *process, const 
     return NULL;
 }
 
-static const char *mounted_path_suffix(const xxemul_win16 *process, const char *host_path)
+static const char *drive_root(const xxemul_win16 *process, unsigned drive)
 {
-    const char *relative = host_path + strlen(process->workdir);
+    if (drive < WIN16_BOOT_DRIVE || drive >= WIN16_DRIVE_COUNT) return NULL;
+    if (drive == WIN16_BOOT_DRIVE) return *process->workdir ? process->workdir : NULL;
+    while (process->parent_task) process = process->parent_task;
+    return process->drive_roots[drive];
+}
+
+xxemul_status xxemul_win16_mount_drive(xxemul *emulator, char drive, const char *host_directory)
+{
+    if (!emulator || !host_directory || !*host_directory || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    xxemul_win16 *process = emulator->win16;
+    if (!process) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    unsigned letter = upper((uint8_t)drive);
+    if (process->started || process->parent_task || letter < 'D' || letter > 'Z' || process->drive_roots[letter - 'A'])
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    char normalized[sizeof(process->workdir)];
+    if (!xxemul_host_dos_root_path(normalized, sizeof(normalized), host_directory)) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    size_t length = strlen(normalized) + 1u;
+    char *root = malloc(length);
+    if (!root) return XXEMUL_STATUS_OUT_OF_MEMORY;
+    memcpy(root, normalized, length);
+    process->drive_roots[letter - 'A'] = root;
+    return XXEMUL_STATUS_OK;
+}
+
+static const char *mounted_path_suffix(const char *root, const char *host_path)
+{
+    size_t length = strlen(root);
+    if (strncmp(root, host_path, length) || (host_path[length] && !dos_separator(host_path[length]))) return NULL;
+    const char *relative = host_path + length;
     while (dos_separator(*relative)) ++relative;
     return relative;
 }
@@ -435,12 +503,14 @@ static unsigned host_name_character(char c)
 #endif
 }
 
-const char *win16_directory_entry_name(const xxemul_win16 *process, const char *host_directory, const char *name)
+const char *win16_directory_entry_name(const xxemul_win16 *process, unsigned drive, const char *host_directory, const char *name)
 {
-    const char *directory = mounted_path_suffix(process, host_directory);
+    const char *root = drive_root(process, drive);
+    const char *directory = root ? mounted_path_suffix(root, host_directory) : NULL;
+    if (!directory) return name;
     const size_t length = strlen(directory);
     for (; process; process = process->parent_task) {
-        if (!*process->image_long_path) continue;
+        if (process->image_long_path[0] != (char)('A' + drive)) continue;
         const char *path = process->image_long_path + 3u;
         const char *base = path_basename(path);
         const size_t prefix = (size_t)(base - path);
@@ -478,11 +548,14 @@ static void set_image_path(xxemul_win16 *process, const char *path)
     if (xxemul_host_dos_short_pattern(base, fields, 0) && !strpbrk(base, "+,;=[]")) return;
 
     char host[sizeof(process->workdir)];
-    if (xxemul_host_resolve(process->workdir, path, host, sizeof(host), 0)) return;
-    const char *relative = mounted_path_suffix(process, host);
+    const char *root = drive_root(process, upper((uint8_t)path[0]) - 'A');
+    if (!root || xxemul_host_resolve(root, path, host, sizeof(host), 0)) return;
+    const char *relative = mounted_path_suffix(root, host);
+    if (!relative) return;
     size_t relative_length = strlen(relative);
-    char long_path[sizeof(process->image_path)] = "C:\\";
+    char long_path[sizeof(process->image_path)];
     if (relative_length >= sizeof(long_path) - 3u) return;
+    memcpy(long_path, path, 3u);
     for (size_t i = 0; i <= relative_length; ++i) long_path[3u + i] = dos_separator(relative[i]) ? '\\' : relative[i];
     for (const xxemul_win16 *parent = process->parent_task; parent; parent = parent->parent_task) {
 #ifdef _WIN32
@@ -513,7 +586,7 @@ static void set_image_path(xxemul_win16 *process, const char *path)
                               *extension ? "." : "", extension);
         if (length < 0 || (size_t)length >= capacity) return;
         if (image_alias_owner(process->parent_task, candidate) ||
-            xxemul_host_resolve(process->workdir, candidate, host, sizeof(host), XXEMUL_HOST_RESOLVE_ENTRY) != 2u) continue;
+            xxemul_host_resolve(root, candidate, host, sizeof(host), XXEMUL_HOST_RESOLVE_ENTRY) != 2u) continue;
 
         memcpy(process->image_long_path, long_path, strlen(long_path) + 1u);
         memcpy(process->image_path, candidate, directory_length + (size_t)length + 1u);
@@ -527,9 +600,12 @@ xxemul_status xxemul_win16_start(xxemul_win16 *process, const char *path, const 
     if (process->parent_task) {
         if (strlen(path) >= sizeof(process->image_path)) return XXEMUL_STATUS_INVALID_ARGUMENT;
         memcpy(process->workdir, process->parent_task->workdir, strlen(process->parent_task->workdir) + 1u);
+        memcpy(process->cwd, process->parent_task->cwd, sizeof(process->cwd));
+        process->current_drive = process->parent_task->current_drive;
         set_image_path(process, path);
     } else {
         if (!xxemul_host_dos_root_path(process->workdir, sizeof(process->workdir), workdir)) return XXEMUL_STATUS_INVALID_ARGUMENT;
+        process->current_drive = WIN16_BOOT_DRIVE;
         const char *base = path_basename(path);
         char guest_path[sizeof(process->image_path)];
         char native_base[sizeof(guest_path) - 3u];
@@ -639,21 +715,28 @@ static xxemul_status api_return(xxemul_win16 *process, const uint8_t *frame, uns
     return XXEMUL_STATUS_OK;
 }
 
-static uint16_t normalize_path(const xxemul_win16 *process, const char *path, char *normalized, size_t capacity)
+uint16_t win16_absolute_path(const xxemul_win16 *process, const char *path, char *absolute, size_t capacity)
 {
-    if (!process->started || !path || !*path) return 3u;
+    if (!process->started || !path || !*path || capacity < 4u) return 3u;
+    unsigned drive = process->current_drive;
     if (path[1] == ':') {
-        if (upper((uint8_t)path[0]) != 'C') return 15u;
+        drive = upper((uint8_t)path[0]) - 'A';
         path += 2;
     } else if (dos_separator(path[0]) && dos_separator(path[1])) return 5u;
+    if (!drive_root(process, drive)) return 15u;
+    absolute[0] = (char)('A' + drive);
+    absolute[1] = ':';
+    absolute[2] = '\\';
+    char *normalized = absolute + 3u;
+    capacity -= 3u;
 
     size_t used = 0u;
     if (dos_separator(*path)) {
         while (dos_separator(*path)) ++path;
     } else {
-        used = strlen(process->cwd);
+        used = strlen(process->cwd[drive]);
         if (used >= capacity) return 3u;
-        memcpy(normalized, process->cwd, used);
+        memcpy(normalized, process->cwd[drive], used);
     }
     while (*path) {
         const char *component = path;
@@ -676,13 +759,18 @@ static uint16_t normalize_path(const xxemul_win16 *process, const char *path, ch
     return 0u;
 }
 
+static uint16_t resolve_absolute_path(const xxemul_win16 *process, const char *normalized, char *host, size_t capacity, int mode)
+{
+    const xxemul_win16 *owner = image_alias_owner(process, normalized);
+    return xxemul_host_resolve(drive_root(process, (unsigned)(normalized[0] - 'A')),
+                               owner ? owner->image_long_path : normalized, host, capacity, mode);
+}
+
 uint16_t win16_resolve_path(const xxemul_win16 *process, const char *path, char *host, size_t capacity, int mode)
 {
-    char normalized[263] = "C:\\";
-    uint16_t error = normalize_path(process, path, normalized + 3u, sizeof(normalized) - 3u);
-    if (error) return error;
-    const xxemul_win16 *owner = image_alias_owner(process, normalized);
-    return xxemul_host_resolve(process->workdir, owner ? owner->image_long_path : normalized, host, capacity, mode);
+    char normalized[WIN16_PATH_SIZE + 3u];
+    uint16_t error = win16_absolute_path(process, path, normalized, sizeof(normalized));
+    return error ? error : resolve_absolute_path(process, normalized, host, capacity, mode);
 }
 
 static uint16_t make_guest_directory(const xxemul_win16 *process, const char *path)
@@ -693,25 +781,31 @@ static uint16_t make_guest_directory(const xxemul_win16 *process, const char *pa
     return xxemul_host_directory_create(host) == 0 ? 0u : 5u;
 }
 
-static uint16_t open_host_file(xxemul_win16 *process, const char *path, const char *access)
+static uint16_t open_host_file(xxemul_win16 *process, const char *path, const char *access, uint16_t *error)
 {
     for (unsigned i = 3; i < WIN16_MAX_FILES; ++i) {
         if (!process->files[i]) {
             process->files[i] = xxemul_host_file_open(path, access);
+            *error = process->files[i] ? 0u : 5u;
             return process->files[i] ? (uint16_t)i : UINT16_MAX;
         }
     }
+    *error = 4u;
     return UINT16_MAX;
 }
 
-static uint16_t open_file(xxemul_win16 *process, uint32_t name, uint16_t mode, int create)
+static uint16_t open_file(xxemul_win16 *process, uint32_t name, uint16_t mode, int create, uint16_t *error)
 {
     const char *guest = guest_string(process, name, NULL);
     char path[4096];
-    if (win16_resolve_path(process, guest, path, sizeof(path), create) != 0u) return UINT16_MAX;
+    *error = win16_resolve_path(process, guest, path, sizeof(path), create);
+    if (*error) return UINT16_MAX;
+    if ((!create && (mode & 3u) == 3u) || (create && (mode & ~UINT16_C(0x20)))) {
+        *error = create ? 5u : 12u;
+        return UINT16_MAX;
+    }
     const char *access = create ? "w+b" : (mode & 3u) == 0u ? "rb" : "r+b";
-    if ((!create && (mode & 3u) == 3u) || (create && (mode & ~UINT16_C(0x20)))) return UINT16_MAX;
-    return open_host_file(process, path, access);
+    return open_host_file(process, path, access, error);
 }
 
 static uint16_t close_file(xxemul_win16 *process, uint16_t handle)
@@ -733,20 +827,22 @@ static xxemul_status legacy_open_file(xxemul_win16 *process, const uint8_t *args
     if (!ofs || !name) return XXEMUL_STATUS_ADDRESS_FAULT;
 
     uint16_t style = win16_u16(args);
-    char path[PATH_LENGTH] = "C:\\", host[4096];
-    uint16_t error = normalize_path(process, name, path + 3u, sizeof(path) - 3u);
+    char path[PATH_LENGTH], host[4096];
+    uint16_t error = win16_absolute_path(process, name, path, sizeof(path));
     memset(ofs, 0, OFSTRUCT_SIZE);
     ofs[0] = OFSTRUCT_SIZE;
     if (!error) {
         ofs[1] = 1u;
         memcpy(ofs + OFSTRUCT_PATH, path, strlen(path) + 1u);
         if (style & ~UINT16_C(0x4073) || (style & 3u) == 3u) error = 1u;
-        else error = win16_resolve_path(process, path, host, sizeof(host), 0);
+        else error = resolve_absolute_path(process, path, host, sizeof(host), 0);
     }
     if (!error) {
-        uint16_t handle = open_host_file(process, host, (style & 3u) ? "r+b" : "rb");
-        if (handle == UINT16_MAX || ((style & OF_EXIST) && close_file(process, handle) == UINT16_MAX)) error = 5u;
-        else *value = handle;
+        uint16_t handle = open_host_file(process, host, (style & 3u) ? "r+b" : "rb", &error);
+        if (!error) {
+            if ((style & OF_EXIST) && close_file(process, handle) == UINT16_MAX) error = 5u;
+            else *value = handle;
+        }
     }
     win16_put16(ofs + 2u, error);
     return XXEMUL_STATUS_OK;
@@ -801,6 +897,104 @@ struct win16_property {
     char name[256];
 };
 
+enum { WIN16_ADD_ATOM = 268, WIN16_DELETE_ATOM = 269, WIN16_GET_ATOM_NAME = 271,
+       WIN16_STRING_ATOM_BASE = 0xc000, WIN16_STRING_ATOM_COUNT = 0x4000 };
+
+static xxemul_win16 *desktop_task(xxemul_win16 *process)
+{
+    while (process->parent_task) process = process->parent_task;
+    return process;
+}
+
+static struct win16_atom *global_atom_entry(xxemul_win16 *owner, uint16_t atom)
+{
+    if (atom < WIN16_STRING_ATOM_BASE) return NULL;
+    size_t index = (size_t)(atom - WIN16_STRING_ATOM_BASE);
+    if (index >= owner->global_atom_capacity || !owner->global_atoms[index].name) return NULL;
+    return &owner->global_atoms[index];
+}
+
+static xxemul_status global_atom_api(xxemul_win16 *process, uint16_t ordinal, const uint8_t *args, uint32_t *value)
+{
+    xxemul_win16 *owner = desktop_task(process);
+    if (ordinal == WIN16_DELETE_ATOM) {
+        struct win16_atom *entry = global_atom_entry(owner, win16_u16(args));
+        if (entry && !--entry->references) {
+            free(entry->name);
+            *entry = (struct win16_atom){0};
+        }
+        return XXEMUL_STATUS_OK;
+    }
+    if (ordinal == WIN16_GET_ATOM_NAME) {
+        int16_t capacity = (int16_t)win16_u16(args);
+        uint16_t atom = win16_u16(args + 6u);
+        if (!atom || capacity <= 0) return XXEMUL_STATUS_OK;
+        char number[8];
+        const char *name = NULL;
+        if (atom < WIN16_STRING_ATOM_BASE) {
+            snprintf(number, sizeof(number), "#%u", (unsigned)atom);
+            name = number;
+        } else {
+            struct win16_atom *entry = global_atom_entry(owner, atom);
+            if (entry) name = entry->name;
+        }
+        if (!name) return XXEMUL_STATUS_OK;
+        size_t length = strlen(name);
+        if (length >= (size_t)capacity) length = (size_t)capacity - 1u;
+        uint8_t *output = win16_guest_pointer(process, win16_u32(args + 2u), length + 1u, 1);
+        if (!output) return XXEMUL_STATUS_ADDRESS_FAULT;
+        memcpy(output, name, length);
+        output[length] = 0;
+        *value = (uint32_t)length;
+        return XXEMUL_STATUS_OK;
+    }
+
+    uint32_t address = win16_u32(args);
+    if (!(address >> 16u)) {
+        if (address < WIN16_STRING_ATOM_BASE) *value = address;
+        return XXEMUL_STATUS_OK;
+    }
+    size_t length;
+    const char *name = guest_string(process, address, &length);
+    if (!name) return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (!length || length > 255u) return XXEMUL_STATUS_OK;
+    if (*name == '#' && length > 1u && strspn(name + 1u, "0123456789") == length - 1u) {
+        unsigned long integer = strtoul(name + 1u, NULL, 10);
+        if (integer < WIN16_STRING_ATOM_BASE) *value = (uint32_t)integer;
+        return XXEMUL_STATUS_OK;
+    }
+
+    size_t free_slot = owner->global_atom_capacity;
+    for (size_t i = 0; i < owner->global_atom_capacity; ++i) {
+        struct win16_atom *entry = &owner->global_atoms[i];
+        if (!entry->name) {
+            if (free_slot == owner->global_atom_capacity) free_slot = i;
+        } else if (equal_name(entry->name, name)) {
+            if (ordinal == WIN16_ADD_ATOM) {
+                if (entry->references == UINT32_MAX) return XXEMUL_STATUS_OK;
+                ++entry->references;
+            }
+            *value = (uint32_t)(WIN16_STRING_ATOM_BASE + i);
+            return XXEMUL_STATUS_OK;
+        }
+    }
+    if (ordinal != WIN16_ADD_ATOM || free_slot == WIN16_STRING_ATOM_COUNT) return XXEMUL_STATUS_OK;
+    if (free_slot == owner->global_atom_capacity) {
+        size_t capacity = free_slot ? free_slot * 2u : 16u;
+        struct win16_atom *table = realloc(owner->global_atoms, capacity * sizeof(*table));
+        if (!table) return XXEMUL_STATUS_OK;
+        memset(table + free_slot, 0, (capacity - free_slot) * sizeof(*table));
+        owner->global_atoms = table;
+        owner->global_atom_capacity = capacity;
+    }
+    char *copy = malloc(length + 1u);
+    if (!copy) return XXEMUL_STATUS_OK;
+    memcpy(copy, name, length + 1u);
+    owner->global_atoms[free_slot] = (struct win16_atom){copy, 1u};
+    *value = (uint32_t)(WIN16_STRING_ATOM_BASE + free_slot);
+    return XXEMUL_STATUS_OK;
+}
+
 void win16_clear_window_properties(xxemul_win16 *process)
 {
     while (process->window_properties) {
@@ -812,6 +1006,7 @@ void win16_clear_window_properties(xxemul_win16 *process)
 
 void win16_clear_window_state_for(xxemul_win16 *process, uint16_t handle)
 {
+    if (process->window_active == handle) process->window_active = 0u;
     win16_gdi_discard_window(process, handle);
     struct win16_property **link = &process->window_properties;
     while (*link) {
@@ -1049,8 +1244,15 @@ static xxemul_status dos_service(xxemul_win16 *process)
     uint16_t result = 0u, error = 5u;
     switch (action) {
         case 0x00: return finish_task(process, 0u);
-        case 0x0e: result = (uint16_t)((ax & 0xff00u) | 3u); break; /* C is the only mounted drive. */
-        case 0x19: result = 2u; break;
+        case 0x0e: {
+            unsigned drive = (uint8_t)dx;
+            if (drive_root(process, drive)) process->current_drive = (uint8_t)drive;
+            unsigned limit = WIN16_DRIVE_COUNT;
+            while (limit > WIN16_BOOT_DRIVE + 1u && !drive_root(process, limit - 1u)) --limit;
+            result = (uint16_t)((ax & 0xff00u) | limit);
+            break;
+        }
+        case 0x19: result = process->current_drive; break;
         case 0x1a:
             if (!pointer_at(process, ds_dx, 1u, 1)) return XXEMUL_STATUS_ADDRESS_FAULT;
             process->dta = ds_dx;
@@ -1074,6 +1276,14 @@ static xxemul_status dos_service(xxemul_win16 *process)
             result = ax;
             break;
         case 0x30: result = 0x1606u; set_register(process, XXEMUL_X86_RBX, 0u); break;
+        case 0x33:
+            if ((uint8_t)ax != 5u) {
+                snprintf(process->error, sizeof(process->error), "Unsupported Win16 DOS service AX=%04X", (unsigned)ax);
+                return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            }
+            set_register(process, XXEMUL_X86_RDX, (uint16_t)((dx & 0xff00u) | 3u)); /* C is the boot drive. */
+            result = ax;
+            break;
         case 0x35: {
             uint32_t vector = process->dos_vectors[ax & 0xffu];
             /* EMS detection reads the vector segment at offset 0Ah for a driver signature. */
@@ -1084,9 +1294,10 @@ static xxemul_status dos_service(xxemul_win16 *process)
             break;
         }
         case 0x36: {
-            unsigned drive = dx & 0xffu;
+            unsigned drive = (uint8_t)dx ? (unsigned)(uint8_t)dx - 1u : process->current_drive;
+            const char *root = drive_root(process, drive);
             uint16_t available, total;
-            if ((drive && drive != 3u) || !xxemul_host_dos_drive_space(process->workdir, &available, &total)) {
+            if (!root || !xxemul_host_dos_drive_space(root, &available, &total)) {
                 result = UINT16_MAX;
                 error = 0u;
                 break;
@@ -1103,15 +1314,15 @@ static xxemul_status dos_service(xxemul_win16 *process)
             break;
         case 0x3b: {
             const char *directory = guest_string(process, ds_dx, NULL);
-            char host[4096], normalized[sizeof(process->cwd)];
-            error = win16_resolve_path(process, directory, host, sizeof(host), 2);
-            if (!error) error = normalize_path(process, directory, normalized, sizeof(normalized));
+            char host[4096], normalized[WIN16_PATH_SIZE + 3u];
+            error = win16_absolute_path(process, directory, normalized, sizeof(normalized));
+            if (!error) error = resolve_absolute_path(process, normalized, host, sizeof(host), 2);
             if (error) result = UINT16_MAX;
-            else memcpy(process->cwd, normalized, strlen(normalized) + 1u);
+            else memcpy(process->cwd[normalized[0] - 'A'], normalized + 3u, strlen(normalized + 3u) + 1u);
             break;
         }
-        case 0x3c: result = open_file(process, ds_dx, cx, 1); break;
-        case 0x3d: error = 2u; result = open_file(process, ds_dx, ax & 0xffu, 0); break;
+        case 0x3c: result = open_file(process, ds_dx, cx, 1, &error); break;
+        case 0x3d: result = open_file(process, ds_dx, ax & 0xffu, 0, &error); break;
         case 0x3e: error = 6u; result = close_file(process, bx); break;
         case 0x3f: result = (uint16_t)file_transfer(process, bx, ds_dx, cx, 0); break;
         case 0x40: result = (uint16_t)file_transfer(process, bx, ds_dx, cx, 1); break;
@@ -1148,19 +1359,20 @@ static xxemul_status dos_service(xxemul_win16 *process)
                 else if (bx < WIN16_MAX_FILES && process->files[bx]) set_register(process, XXEMUL_X86_RDX, 2u);
                 else { error = 6u; result = UINT16_MAX; }
             } else if (subfunction == 8u || subfunction == 9u) {
-                unsigned drive = bx & 0xffu;
-                if (drive && drive != 3u) { error = 15u; result = UINT16_MAX; }
+                unsigned drive = (uint8_t)bx ? (unsigned)(uint8_t)bx - 1u : process->current_drive;
+                if (!drive_root(process, drive)) { error = 15u; result = UINT16_MAX; }
                 else if (subfunction == 8u) result = 1u;
                 else set_register(process, XXEMUL_X86_RDX, 0u);
             } else { error = 1u; result = UINT16_MAX; }
             break;
         }
         case 0x47: {
-            if ((dx & 0xffu) && (dx & 0xffu) != 3u) { error = 15u; result = UINT16_MAX; break; }
-            size_t length = strlen(process->cwd) + 1u;
+            unsigned drive = (uint8_t)dx ? (unsigned)(uint8_t)dx - 1u : process->current_drive;
+            if (!drive_root(process, drive)) { error = 15u; result = UINT16_MAX; break; }
+            size_t length = strlen(process->cwd[drive]) + 1u;
             uint8_t *target = pointer_at(process, far_pointer(state->segment[XXEMUL_X86_DS], (uint16_t)state->gpr[XXEMUL_X86_RSI]), length, 1);
             if (!target) return XXEMUL_STATUS_ADDRESS_FAULT;
-            memcpy(target, process->cwd, length);
+            memcpy(target, process->cwd[drive], length);
             result = 0x0100u;
             break;
         }
@@ -1168,8 +1380,8 @@ static xxemul_status dos_service(xxemul_win16 *process)
         case 0x4e: case 0x4f: {
             uint8_t *dta = pointer_at(process, process->dta, 43u, 1);
             if (!dta) return XXEMUL_STATUS_ADDRESS_FAULT;
-            error = action == 0x4eu ? win16_find_first(process, guest_string(process, ds_dx, NULL), cx, process->dta, dta) :
-                    win16_find_next(process, process->dta, dta);
+            error = action == 0x4eu ? win16_find_first(process, guest_string(process, ds_dx, NULL), cx, dta) :
+                    win16_find_next(process, dta);
             result = error ? UINT16_MAX : 0u;
             break;
         }
@@ -1177,8 +1389,12 @@ static xxemul_status dos_service(xxemul_win16 *process)
         case 0x56: {
             uint32_t es_di = far_pointer(state->segment[XXEMUL_X86_ES], (uint16_t)state->gpr[XXEMUL_X86_RDI]);
             char source[4096], target[4096];
-            error = win16_resolve_path(process, guest_string(process, ds_dx, NULL), source, sizeof(source), 0);
-            if (!error) error = win16_resolve_path(process, guest_string(process, es_di, NULL), target, sizeof(target), 1);
+            char source_path[WIN16_PATH_SIZE + 3u], target_path[WIN16_PATH_SIZE + 3u];
+            error = win16_absolute_path(process, guest_string(process, ds_dx, NULL), source_path, sizeof(source_path));
+            if (!error) error = resolve_absolute_path(process, source_path, source, sizeof(source), 0);
+            if (!error) error = win16_absolute_path(process, guest_string(process, es_di, NULL), target_path, sizeof(target_path));
+            if (!error && source_path[0] != target_path[0]) error = 17u;
+            if (!error) error = resolve_absolute_path(process, target_path, target, sizeof(target), 1);
             if (!error && (xxemul_host_path_kind(target) != 0 || xxemul_host_file_rename(source, target) != 0)) error = 5u;
             result = error ? UINT16_MAX : 0u;
             break;
@@ -1302,6 +1518,14 @@ static uint16_t global_alloc(xxemul_win16 *process, uint32_t size)
     memset(win16_slot_memory(process, slot), 0, size);
     win16_set_descriptor(process, slot, size, 0);
     return win16_selector(slot);
+}
+
+const uint8_t *win16_global_bytes(const xxemul_win16 *process, uint16_t handle, size_t *length)
+{
+    const uint8_t *descriptor = alias_selector(process, handle) ? NULL : get_descriptor(process, handle);
+    if (!descriptor || process->segment_locks[handle >> 3u] == UINT8_MAX) return NULL;
+    *length = 1u + win16_u16(descriptor);
+    return pointer_at(process, far_pointer(handle, 0u), *length, 0);
 }
 
 static uint16_t global_realloc(xxemul_win16 *process, uint16_t handle, uint32_t size, uint16_t flags);
@@ -1437,9 +1661,16 @@ static xxemul_status create_dialog(xxemul_win16 *process, const uint8_t *args, u
     return XXEMUL_STATUS_OK;
 }
 
+enum { WIN16_MODULE_ICON_BASE = 0x0200, WIN16_SYSTEM_ICON_BASE = 0x0220, WIN16_SYSTEM_ICON_FIRST_ID = 32512 };
+
 static uint16_t load_icon(xxemul_win16 *process, uint16_t handle, uint32_t name)
 {
-    if (!handle && name >= 32512u && name <= 32517u) return (uint16_t)(0x0220u + name - 32512u);
+    if (!handle && name >= WIN16_SYSTEM_ICON_FIRST_ID) {
+        uint32_t index = name - WIN16_SYSTEM_ICON_FIRST_ID;
+        if (index >= sizeof(process->system_icon_references) / sizeof(process->system_icon_references[0])) return 0u;
+        if (process->system_icon_references[index] != UINT32_MAX) ++process->system_icon_references[index];
+        return (uint16_t)(WIN16_SYSTEM_ICON_BASE + index);
+    }
     if (handle != win16_selector(process->instance_slot) || process->resource_status != XXEMUL_STATUS_OK) return 0u;
     const uint8_t *bytes;
     size_t length;
@@ -1450,13 +1681,32 @@ static uint16_t load_icon(xxemul_win16 *process, uint16_t handle, uint32_t name)
         status = xxemul_win16_resources_named_slice(process->resources, 14u, text, &bytes, &length);
     } else status = xxemul_win16_resources_slice(process->resources, 14u, (uint16_t)name, &bytes, &length);
     if (status != XXEMUL_STATUS_OK || length < 6u || win16_u16(bytes) || win16_u16(bytes + 2u) != 1u || !win16_u16(bytes + 4u)) return 0u;
-    for (unsigned i = 0; i < sizeof(process->icon_resources) / sizeof(process->icon_resources[0]); ++i) {
-        if (!process->icon_resources[i] || process->icon_resources[i] == bytes) {
-            process->icon_resources[i] = bytes;
-            return (uint16_t)(0x0200u + i);
+    for (unsigned i = 0; i < sizeof(process->module_icons) / sizeof(process->module_icons[0]); ++i) {
+        if (!process->module_icons[i].resource || process->module_icons[i].resource == bytes) {
+            process->module_icons[i].resource = bytes;
+            if (process->module_icons[i].references != UINT32_MAX) ++process->module_icons[i].references;
+            return (uint16_t)(WIN16_MODULE_ICON_BASE + i);
         }
     }
     return 0u;
+}
+
+static uint16_t destroy_icon(xxemul_win16 *process, uint16_t icon)
+{
+    uint32_t *references;
+    if (icon >= WIN16_SYSTEM_ICON_BASE) {
+        unsigned index = icon - WIN16_SYSTEM_ICON_BASE;
+        if (index >= sizeof(process->system_icon_references) / sizeof(process->system_icon_references[0])) return 0u;
+        references = &process->system_icon_references[index];
+    } else {
+        if (icon < WIN16_MODULE_ICON_BASE) return 0u;
+        unsigned index = icon - WIN16_MODULE_ICON_BASE;
+        if (index >= sizeof(process->module_icons) / sizeof(process->module_icons[0]) || !process->module_icons[index].resource) return 0u;
+        references = &process->module_icons[index].references;
+    }
+    /* A shared icon remains cached until its module is unloaded. */
+    if (*references) --*references;
+    return *references == 0u;
 }
 
 static uint16_t screen_metric(uint16_t index)
@@ -1485,7 +1735,7 @@ static uint32_t system_color(uint16_t index)
 
 static uint16_t create_solid_brush(xxemul_win16 *process, uint32_t color)
 {
-    if (color > 0xffffffu) return 0u;
+    if (color > 0xffffffu && (color >> 24u) != 1u && (color >> 24u) != 2u) return 0u;
     for (unsigned index = 0; index < sizeof(process->solid_brush_colors) / sizeof(*process->solid_brush_colors); ++index) {
         uint16_t bit = (uint16_t)(1u << index);
         if (!(process->solid_brushes_in_use & bit)) {
@@ -1566,6 +1816,10 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
             if (status != XXEMUL_STATUS_OK) return status;
             break;
         }
+        case API_MESSAGE_BEEP:
+            /* Win16 has no guest system sound output. Complete this void alert silently. */
+            result = (uint16_t)process->cpu->x86.gpr[XXEMUL_X86_RAX];
+            break;
         case API_POST_QUIT: process->quitting = 1u; process->quit_code = win16_u16(args); break;
         case API_TICK_COUNT: result = tick_count(process); large = 1; break;
         case API_WINDOW_CLASS: {
@@ -1584,6 +1838,12 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
             break;
         }
         case API_CREATE_DIALOG: {
+            if ((win16_u32(args + 6u) >> 16u) || win16_u16(args + 4u) || process->window_handle || process->resource_dialog) {
+                int callback = 0;
+                xxemul_status status = win16_resource_dialog_api(process, api->ordinal, args, &result, &callback);
+                if (status != XXEMUL_STATUS_OK || callback) return status;
+                break;
+            }
             xxemul_status status = create_dialog(process, args, &result);
             if (status != XXEMUL_STATUS_OK || process->callback_active) return status;
             break;
@@ -1592,6 +1852,11 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
         case API_INVALIDATE_RECT: {
             xxemul_status status = win16_invalidate_rect(process, win16_u16(args + 6u), win16_u32(args + 2u),
                                                         win16_u16(args) != 0u);
+            if (status != XXEMUL_STATUS_OK) return status;
+            break;
+        }
+        case API_GET_UPDATE_RECT: {
+            xxemul_status status = win16_get_update_rect(process, win16_u16(args + 6u), win16_u32(args + 2u), &result);
             if (status != XXEMUL_STATUS_OK) return status;
             break;
         }
@@ -1621,6 +1886,11 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
                 win16_put16(target + 2u * index, win16_u16(args + 6u - 2u * index));
             break;
         }
+        case API_DRAW_TEXT: {
+            xxemul_status status = win16_draw_text(process, args, &result);
+            if (status != XXEMUL_STATUS_OK) return status;
+            break;
+        }
         case API_MOVE_WINDOW: case API_SET_WINDOW_POS: {
             uint16_t handle = win16_u16(args + (api->api == API_MOVE_WINDOW ? 10u : 12u));
             uint16_t flags = api->api == API_SET_WINDOW_POS ? win16_u16(args) : 0u;
@@ -1644,6 +1914,7 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
             break;
         }
         case API_SYSTEM_METRICS: result = screen_metric(win16_u16(args)); break;
+        case API_DIALOG_BASE_UNITS: result = (uint32_t)WIN16_FONT_HEIGHT << 16u | WIN16_FONT_WIDTH; large = 1; break;
         case API_SYSTEM_COLOR: result = system_color(win16_u16(args)); large = 1; break;
         case API_DESKTOP_WINDOW: result = 0x0101u; break;
         case API_SHOW_WINDOW:
@@ -1671,7 +1942,23 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
             } else result = win16_resource_window_destroy(process, win16_u16(args));
             break;
         case API_GET_PROP: case API_SET_PROP: case API_REMOVE_PROP: result = window_property(process, api->api, args); break;
+        case API_GLOBAL_ATOM: {
+            xxemul_status status = global_atom_api(process, api->ordinal, args, &result);
+            if (status != XXEMUL_STATUS_OK) return status;
+            break;
+        }
+        case API_SHELL_REGISTRY_KEY:
+            /* The Windows 3.1 registration database defines HKEY_CLASSES_ROOT (1) only. */
+            large = 1;
+            if (win16_u32(args + api->bytes - 4u) == 1u) {
+                if (api->ordinal == 3u) break; /* The predefined root remains open. */
+                snprintf(process->error, sizeof(process->error), "Win16 class registration database is unavailable");
+                return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            }
+            result = 2u; /* ERROR_BADKEY */
+            break;
         case API_LOAD_ICON: result = load_icon(process, win16_u16(args + 4u), win16_u32(args)); break;
+        case API_DESTROY_ICON: result = destroy_icon(process, win16_u16(args)); break;
         case API_LOAD_BITMAP: result = win16_load_bitmap(process, win16_u16(args + 4u), win16_u32(args)); break;
         case API_LOAD_CURSOR: {
             uint32_t name = win16_u32(args);
@@ -1697,10 +1984,15 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
         }
         case API_GET_DC: result = win16_get_dc(process, win16_u16(args)); break;
         case API_RELEASE_DC: result = win16_release_dc(process, win16_u16(args + 2u), win16_u16(args)); break;
+        case API_PAINT_WINDOW: {
+            xxemul_status status = win16_paint_window(process, win16_u16(args + 4u), win16_u32(args), api->ordinal == 39u, &result);
+            if (status != XXEMUL_STATUS_OK) return status;
+            break;
+        }
         case API_GDI_DC: {
             xxemul_status status = win16_gdi_dc_api(process, api->ordinal, args, &result);
             if (status != XXEMUL_STATUS_OK) return status;
-            large = api->ordinal == 91u;
+            large = api->ordinal == 20u || api->ordinal == 91u;
             break;
         }
         case API_CREATE_SOLID_BRUSH: result = create_solid_brush(process, win16_u32(args)); break;
@@ -1717,6 +2009,10 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
                 }
             } else if (handle >= WIN16_STOCK_OBJECT_FIRST && handle <= WIN16_STOCK_OBJECT_FIRST + 16u &&
                        handle != WIN16_STOCK_OBJECT_FIRST + 9u) result = 1u;
+            else if (handle >= WIN16_PEN_FIRST && handle < WIN16_PEN_FIRST + WIN16_PEN_COUNT)
+                result = win16_delete_pen(process, handle);
+            else if (handle >= WIN16_PALETTE_FIRST && handle < WIN16_PALETTE_FIRST + WIN16_PALETTE_COUNT)
+                result = win16_delete_palette(process, handle);
             else result = win16_delete_bitmap(process, handle);
             break;
         }
@@ -1826,7 +2122,11 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
         }
         case API_DOS_ENV: result = far_pointer(win16_selector(WIN16_ENV_SLOT), 0u); large = 1; break;
         case API_WIN_FLAGS: result = 0x25u; large = 1; break;
-        case API_DRIVE_TYPE: result = win16_u16(args) < 26u ? (win16_u16(args) == 2u ? 3u : 1u) : 0u; break;
+        case API_DRIVE_TYPE: {
+            unsigned drive = win16_u16(args);
+            result = drive < WIN16_DRIVE_COUNT ? (drive_root(process, drive) ? 3u : 1u) : 0u;
+            break;
+        }
         case API_WINDOWS_DIRECTORY: case API_SYSTEM_DIRECTORY: {
             const char *path = api->api == API_WINDOWS_DIRECTORY ? "C:\\WINDOWS" : "C:\\WINDOWS\\SYSTEM";
             size_t length = strlen(path);
@@ -1870,7 +2170,11 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
             }
             break;
         }
-        case API_FILE_CREATE: case API_FILE_OPEN: result = open_file(process, win16_u32(args + 2u), win16_u16(args), api->api == API_FILE_CREATE); break;
+        case API_FILE_CREATE: case API_FILE_OPEN: {
+            uint16_t error;
+            result = open_file(process, win16_u32(args + 2u), win16_u16(args), api->api == API_FILE_CREATE, &error);
+            break;
+        }
         case API_OPEN_FILE: {
             xxemul_status status = legacy_open_file(process, args, &result);
             if (status != XXEMUL_STATUS_OK) return status;

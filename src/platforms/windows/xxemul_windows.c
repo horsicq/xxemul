@@ -289,8 +289,11 @@ typedef struct win_allocation {
     uint64_t size;
     uint64_t capacity;
     uint64_t heap_owner;
+    uint64_t global_data;
+    uint64_t global_handle;
     uint8_t active;
     uint8_t virtual_memory;
+    uint8_t global_locks;
 } win_allocation;
 
 typedef struct win_allocation_block {
@@ -1223,10 +1226,8 @@ static uint64_t win_heap_alloc(xxemul_windows *process, uint64_t size)
             if (entry->capacity >= rounded && (best == NULL || entry->capacity < best->capacity)) best = entry;
         }
         if (best != NULL) {
-            best->active = 1u;
-            best->size = size;
-            best->heap_owner = 0x400u;
-            best->virtual_memory = 0u;
+            *best = (win_allocation){.address = best->address, .size = size, .capacity = best->capacity,
+                                     .heap_owner = 0x400u, .active = 1u};
             return best->address;
         }
         if (attempt == 0u) win_heap_coalesce(process);
@@ -1244,12 +1245,7 @@ static uint64_t win_heap_alloc(xxemul_windows *process, uint64_t size)
     }
     result = process->heap_cursor;
     process->heap_cursor += rounded;
-    free_slot->address = result;
-    free_slot->size = size;
-    free_slot->capacity = rounded;
-    free_slot->heap_owner = 0x400u;
-    free_slot->active = 1u;
-    free_slot->virtual_memory = 0u;
+    *free_slot = (win_allocation){.address = result, .size = size, .capacity = rounded, .heap_owner = 0x400u, .active = 1u};
     return result;
 }
 
@@ -1261,6 +1257,52 @@ static win_allocation *win_find_allocation(xxemul_windows *process, uint64_t add
         if (allocation->active && allocation->address == address) return allocation;
     }
     return NULL;
+}
+
+static win_allocation *win_global_block(xxemul_windows *process, uint64_t handle)
+{
+    win_allocation *allocation = win_find_allocation(process, handle);
+    if (!allocation || allocation->global_handle) return NULL;
+    return allocation->global_data ? win_find_allocation(process, allocation->global_data) : allocation;
+}
+
+static uint64_t win_global_alloc(xxemul_windows *process, uint64_t size, uint32_t flags)
+{
+    uint64_t address = win_heap_alloc(process, size);
+    if (!address) return 0u;
+    win_allocation *allocation = win_find_allocation(process, address);
+    if (flags & 0x40u) {
+        memset(process->emulator->region_data + (size_t)(address - process->emulator->region_address), 0, (size_t)allocation->size);
+    }
+    if (!(flags & 2u)) return address;
+    uint64_t handle = win_heap_alloc(process, 1u);
+    if (!handle) {
+        allocation->active = 0u;
+        return 0u;
+    }
+    win_allocation *descriptor = win_find_allocation(process, handle);
+    descriptor->heap_owner = UINT64_MAX;
+    descriptor->global_data = address;
+    allocation->global_handle = handle;
+    allocation->size = size;
+    return handle;
+}
+
+static uint64_t win_global_replace(xxemul_windows *process, win_allocation *previous, uint64_t address)
+{
+    uint64_t handle = previous->global_handle;
+    if (handle) {
+        win_find_allocation(process, handle)->global_data = address;
+        win_find_allocation(process, address)->global_handle = handle;
+    }
+    previous->active = 0u;
+    return handle ? handle : address;
+}
+
+static void win_global_release(xxemul_windows *process, win_allocation *allocation)
+{
+    if (allocation->global_handle) win_find_allocation(process, allocation->global_handle)->active = 0u;
+    allocation->active = 0u;
 }
 
 static int win_image_rva(xxemul_windows *process, uint64_t rva, size_t size, const uint8_t **bytes)
@@ -1697,6 +1739,8 @@ static const char *const win_extra_export_names[] = {
     "FindWindowW",
     "EndDialog",
     "GetDlgItem",
+    "GetDialogBaseUnits",
+    "GetDlgCtrlID",
     "SetWindowTextA",
     "SetWindowTextW",
     "SetDlgItemTextA",
@@ -1743,6 +1787,7 @@ static const char *const win_extra_export_names[] = {
     "GetPrivateProfileStringW",
     "WritePrivateProfileStringA",
     "LoadBitmapA",
+    "LoadBitmapW",
     "DialogBoxParamA",
     "CreateFileMappingA",
     "CreateFileMappingW",
@@ -2486,7 +2531,7 @@ static uint8_t win_argument_count(const char *name)
         win_equal(name, "GetPrivateProfileSectionA") || win_equal(name, "GetPrivateProfileSectionW")) return 4u;
     if (win_equal(name, "GetPrivateProfileSectionNamesA") || win_equal(name, "GetPrivateProfileSectionNamesW")) return 3u;
     if (win_equal(name, "GetPrivateProfileStringA") || win_equal(name, "GetPrivateProfileStringW")) return 6u;
-    if (win_equal(name, "LoadBitmapA")) return 2u;
+    if (win_equal(name, "LoadBitmapA") || win_equal(name, "LoadBitmapW")) return 2u;
     if (win_equal(name, "DialogBoxParamA")) return 5u;
     if (win_equal(name, "_controlfp")) return 2u;
     if (win_equal(name, "_except_handler3")) return 4u;
@@ -3248,6 +3293,7 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"user32.dll", "GetCursorPos"},
     {"user32.dll", "GetDC"},
     {"user32.dll", "GetDesktopWindow"},
+    {"user32.dll", "GetDialogBaseUnits"},
     {"user32.dll", "GetDlgCtrlID"},
     {"user32.dll", "GetDlgItem"},
     {"user32.dll", "GetFocus"},
@@ -3297,6 +3343,7 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"user32.dll", "KillTimer"},
     {"user32.dll", "LoadAcceleratorsA"},
     {"user32.dll", "LoadBitmapA"},
+    {"user32.dll", "LoadBitmapW"},
     {"user32.dll", "LoadCursorA"},
     {"user32.dll", "LoadIconA"},
     {"user32.dll", "LoadImageA"},
@@ -4805,14 +4852,14 @@ static const char *win_export_owner(const char *name)
     if (win_equal(name, "GetWindowsDirectoryA") || win_equal(name, "GetWindowsDirectoryW")) return "kernel32.dll";
     if (win_equal(name, "CheckSumMappedFile")) return "imagehlp.dll";
     if (win_equal(name, "SetTimer") || win_equal(name, "MoveWindow")) return "user32.dll";
-    if (win_prefix(name, "DialogBox") || win_prefix(name, "EndDialog") || win_prefix(name, "GetDlgItem") || win_prefix(name, "SetDlgItem") ||
+    if (win_equal(name, "GetDialogBaseUnits") || win_equal(name, "GetDlgCtrlID") || win_prefix(name, "DialogBox") || win_prefix(name, "EndDialog") || win_prefix(name, "GetDlgItem") || win_prefix(name, "SetDlgItem") ||
         win_prefix(name, "SendDlgItem") || win_prefix(name, "SendMessage") || win_prefix(name, "LoadIcon"))
         return "user32.dll";
     if (win_prefix(name, "CreateFont") || win_equal(name, "GetObjectA") || win_equal(name, "GetObjectW") || win_equal(name, "DeleteObject")) return "gdi32.dll";
     if (win_equal(name, "InitCommonControls") || win_equal(name, "InitCommonControlsEx")) return "comctl32.dll";
     if (win_equal(name, "_lcreat") || win_equal(name, "_lwrite")) return "kernel32.dll";
     if (win_equal(name, "_lopen") || win_equal(name, "_lread") || win_equal(name, "_lclose") || win_equal(name, "_llseek")) return "kernel32.dll";
-    if (win_equal(name, "LoadBitmapA") || win_equal(name, "DialogBoxParamA")) return "user32.dll";
+    if (win_equal(name, "LoadBitmapA") || win_equal(name, "LoadBitmapW") || win_equal(name, "DialogBoxParamA")) return "user32.dll";
     if (win_equal(name, "KillTimer") || win_equal(name, "wsprintfA") || win_equal(name, "wsprintfW") || win_equal(name, "wvsprintfA") || win_equal(name, "wvsprintfW"))
         return "user32.dll";
     if (win_equal(name, "timeGetTime")) return "winmm.dll";
@@ -5416,19 +5463,23 @@ static int win_guest_path(xxemul_windows *process, const char *guest, char *host
      * pass a drive-qualified guest string straight to the host filesystem. */
     if (!strncmp(relative, root, root_length) && (!relative[root_length] || relative[root_length] == '/')) suffix += root_length;
     else if (!strncmp(relative, working, working_length) && (!relative[working_length] || relative[working_length] == '/')) suffix += working_length;
-    else if (relative[0] && relative[1] == ':') {
-        if (tolower((unsigned char)relative[0]) != 'c' || relative[2] != '/') return 0;
-        suffix += 2u;
-    } else if (relative[0] == '/' && relative[1] == '/') return 0;
-    else if (relative[0] != '/' && strlen(process->guest_directory) > 3u) {
-        size_t cwd_length = strlen(process->guest_directory + 3u);
-        if (cwd_length + strlen(relative) + 2u > sizeof(combined)) return 0;
-        memcpy(combined, process->guest_directory + 3u, cwd_length);
-        combined[cwd_length] = '/';
-        memcpy(combined + cwd_length + 1u, relative, strlen(relative) + 1u);
-        for (i = 0u; combined[i]; ++i)
-            if (combined[i] == '\\') combined[i] = '/';
-        suffix = combined;
+    else {
+        if (relative[0] == '/' && relative[1] == '/') return 0;
+        if (relative[1] == ':') {
+            if (tolower((unsigned char)relative[0]) != 'c') return 0;
+            suffix += 2u;
+        }
+        if (*suffix != '/' && strlen(process->guest_directory) > 3u) {
+            size_t cwd_length = strlen(process->guest_directory + 3u);
+            size_t suffix_length = strlen(suffix);
+            if (cwd_length + suffix_length + 2u > sizeof(combined)) return 0;
+            memcpy(combined, process->guest_directory + 3u, cwd_length);
+            combined[cwd_length] = '/';
+            memcpy(combined + cwd_length + 1u, suffix, suffix_length + 1u);
+            for (i = 0u; combined[i]; ++i)
+                if (combined[i] == '\\') combined[i] = '/';
+            suffix = combined;
+        }
     }
     while (*suffix == '/') ++suffix;
     length = strlen(suffix);
@@ -5874,13 +5925,13 @@ static uint32_t win_temp_error(int error)
     return 31u;
 }
 
-static uint32_t win_temp_create(xxemul_windows *process, const char *guest)
+static uint32_t win_create_empty_file(xxemul_windows *process, const char *guest, uint32_t attributes)
 {
     char host[2048];
     if (!win_guest_path(process, guest, host, sizeof(host))) return 3u;
 #if defined(_WIN32)
     {
-        HANDLE file = CreateFileA(host, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        HANDLE file = CreateFileA(host, GENERIC_WRITE, 0, NULL, CREATE_NEW, attributes | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
         if (file == INVALID_HANDLE_VALUE) return (uint32_t)GetLastError();
         CloseHandle(file);
         return 0u;
@@ -5890,6 +5941,7 @@ static uint32_t win_temp_create(xxemul_windows *process, const char *guest)
         char root[2048], relative[2048], *part, *next;
         size_t length;
         int directory, file, saved;
+        (void)attributes;
         if (!win_working_root(process, root, sizeof(root))) return 3u;
         length = strlen(root);
         if (strncmp(host, root, length) || host[length] != '/' || !win_copy(relative, sizeof(relative), host + length + 1u)) return 3u;
@@ -6011,7 +6063,7 @@ static xxemul_status win_temp_call(xxemul_windows *process, const char *name, co
                     return XXEMUL_STATUS_OK;
                 }
                 error = 0u;
-            } else error = win_temp_create(process, output);
+            } else error = win_create_empty_file(process, output, 0x100u); /* FILE_ATTRIBUTE_TEMPORARY */
             if (!error) {
                 if (wide) (void)win_write_wide(process, arg[3], output, 260u);
                 else (void)win_write(process, arg[3], output, strlen(output) + 1u);
@@ -6441,8 +6493,7 @@ static uint64_t win_file_open(xxemul_windows *process, const char *guest_path, u
             mode = writable ? "r+b" : "rb";
             break;
         case 4u: /* OPEN_ALWAYS */
-            if (!exists && !writable) goto fail;
-            mode = exists ? (writable ? "r+b" : "rb") : "w+b";
+            mode = writable ? "r+b" : "rb";
             break;
         case 5u: /* TRUNCATE_EXISTING */
             if (!exists || !writable) goto fail;
@@ -6463,6 +6514,15 @@ static uint64_t win_file_open(xxemul_windows *process, const char *guest_path, u
         process->last_error = 4u;
         return WIN_INVALID_HANDLE;
     }
+    if (disposition == 4u && !exists) {
+        /* Create exclusively, then open with the caller's requested stream access. */
+        uint32_t error = win_create_empty_file(process, guest_path, 0x80u); /* FILE_ATTRIBUTE_NORMAL */
+        if (error == 80u || error == 183u) exists = 1;
+        else if (error) {
+            process->last_error = error;
+            return WIN_INVALID_HANDLE;
+        }
+    }
     io = xx_io_file_open(host_path, mode);
     if (io == NULL) goto fail;
     memset(&process->handles[i], 0, sizeof(process->handles[i]));
@@ -6473,7 +6533,7 @@ static uint64_t win_file_open(xxemul_windows *process, const char *guest_path, u
     process->handles[i].references = 1u;
     process->handles[i].root_slot = (uint16_t)i;
     process->handles[i].in_use = 1u;
-    process->last_error = 0u;
+    process->last_error = disposition == 4u && exists ? 183u : 0u;
     return 0x100u + i;
 fail:
     process->last_error = exists ? 5u : 2u;
@@ -7177,7 +7237,8 @@ static uint64_t win_file_write(xxemul_windows *process, uint64_t handle, uint64_
     if (bytes_written != 0 && !win_store(process, bytes_written, 4u, 0)) return 0;
     {
         win_handle *file = win_handle_at(process, handle);
-        if (file && file->module_file_data) {
+        if (file && file->kind == WIN_HANDLE_FILE && (file->module_file_data ||
+            (file->file_path[0] && !(file->file_access & 0x40000000u)))) {
             process->last_error = 5u;
             return 0;
         }
@@ -9208,6 +9269,10 @@ static xxemul_status win_find_first(xxemul_windows *process, const uint64_t *arg
             directory[count] = 0;
             if (count == 2u && directory[1] == ':') strcat(directory, "/");
         }
+    } else if (length >= 2u && guest[1] == ':') {
+        memcpy(directory, guest, 2u);
+        directory[2] = 0;
+        pattern = guest + 2u;
     } else {
         strcpy(directory, ".");
         pattern = guest;
@@ -9676,7 +9741,7 @@ static int win_dialog_value(win_dialog_reader *reader, unsigned width, uint64_t 
     reader->at += width;
     return 1;
 }
-static int win_dialog_string(win_dialog_reader *reader, uint16_t *text, size_t capacity, uint16_t *ordinal)
+static int win_dialog_string(win_dialog_reader *reader, uint16_t *text, size_t capacity, uint16_t *ordinal, int allow_long)
 {
     uint64_t value;
     size_t used = 0u;
@@ -9689,12 +9754,16 @@ static int win_dialog_string(win_dialog_reader *reader, uint16_t *text, size_t c
         return 1;
     }
     for (;;) {
-        if (text && used + 1u < capacity) {
+        if (used + 1u < capacity) {
             text[used] = (uint16_t)value;
             text[used + 1u] = 0u;
+        } else if (used + 1u == capacity && used && text[used - 1u] >= 0xd800u && text[used - 1u] <= 0xdbffu) {
+            text[used - 1u] = 0u;
         }
         if (!value) return 1;
-        if (++used >= 256u || !win_dialog_value(reader, 2u, &value)) return 0;
+        /* Text controls retain the visible prefix. Consume the remaining
+         * template text so it cannot change the location of later fields. */
+        if ((++used >= capacity && !allow_long) || !win_dialog_value(reader, 2u, &value)) return 0;
     }
 }
 static void win_gui_discard_owned(xxemul_windows *process, uint64_t root, uint64_t generation)
@@ -10761,6 +10830,16 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         }
         (void)win_window_post(process, arg[0], 0, 0, 0);
         *result = 1;
+        return XXEMUL_STATUS_OK;
+    }
+    if (strcmp(name, "GetDialogBaseUnits") == 0) {
+        *result = (WIN_DIALOG_BASE_Y << 16u) | WIN_DIALOG_BASE_X;
+        return XXEMUL_STATUS_OK;
+    }
+    if (strcmp(name, "GetDlgCtrlID") == 0) {
+        const win_gui_object *control = win_hwnd_at(process, arg[0]);
+        if (control) *result = control->id;
+        else process->last_error = 1400u; /* ERROR_INVALID_WINDOW_HANDLE */
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "GetDlgItem") == 0) {
@@ -12502,9 +12581,9 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         *result = length;
         return XXEMUL_STATUS_OK;
     }
-    if (strcmp(name, "LoadBitmapA") == 0 || strcmp(name, "DialogBoxParamA") == 0) {
-        process->last_error = 120u; /* ERROR_CALL_NOT_IMPLEMENTED: no GDI/dialog model. */
-        if (strcmp(name, "DialogBoxParamA") == 0) *result = UINT64_MAX;
+    if (strcmp(name, "DialogBoxParamA") == 0) {
+        process->last_error = 120u; /* ERROR_CALL_NOT_IMPLEMENTED */
+        *result = UINT64_MAX;
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "MessageBoxA") == 0 || strcmp(name, "MessageBoxW") == 0) {
@@ -13559,56 +13638,74 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "LocalAlloc") == 0 || strcmp(name, "GlobalAlloc") == 0) {
-        *result = win_heap_alloc(process, arg[1]);
+        *result = win_equal(name, "GlobalAlloc") ? win_global_alloc(process, arg[1], (uint32_t)arg[0])
+                                                : win_heap_alloc(process, arg[1]);
         if (*result == 0) process->last_error = 8u;
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "LocalFree") == 0 || strcmp(name, "GlobalFree") == 0) {
-        win_allocation *allocation = win_find_allocation(process, arg[0]);
+        int global = win_equal(name, "GlobalFree");
+        win_allocation *allocation = global ? win_global_block(process, arg[0]) : win_find_allocation(process, arg[0]);
         if (allocation && allocation->heap_owner == UINT64_MAX) {
             *result = arg[0];
             process->last_error = 6u;
             return XXEMUL_STATUS_OK;
         }
-        if (allocation != NULL) allocation->active = 0u;
+        if (allocation && global) win_global_release(process, allocation);
+        else if (allocation) allocation->active = 0u;
         *result = 0;
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "GlobalHandle") == 0) {
         win_allocation *allocation = win_find_allocation(process, arg[0]);
-        if (allocation) *result = allocation->address;
+        if (allocation) *result = allocation->global_handle ? allocation->global_handle : allocation->address;
         else process->last_error = 6u;
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "GlobalSize") == 0) {
-        win_allocation *allocation = win_find_allocation(process, arg[0]);
+        win_allocation *allocation = win_global_block(process, arg[0]);
         if (allocation) *result = allocation->size;
         else process->last_error = 6u;
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "GlobalReAlloc") == 0 || strcmp(name, "LocalReAlloc") == 0) {
-        win_allocation *allocation = win_find_allocation(process, arg[0]);
+        int global = win_equal(name, "GlobalReAlloc");
+        win_allocation *allocation = global ? win_global_block(process, arg[0]) : win_find_allocation(process, arg[0]);
         if (allocation && allocation->heap_owner == UINT64_MAX) {
             process->last_error = 6u;
             return XXEMUL_STATUS_OK;
         }
         if (allocation) {
-            if ((arg[2] & 0x80u) || arg[1] <= allocation->size) {
-                if (!(arg[2] & 0x80u)) allocation->size = arg[1];
-                *result = allocation->address;
+            uint64_t old_size = allocation->size, address = allocation->address;
+            uint64_t region_base = process->emulator->region_address;
+            if (arg[2] & 0x80u) {
+                *result = arg[0];
+            } else if (arg[1] <= (global ? allocation->capacity : old_size)) {
+                if (global && (arg[2] & 0x40u) && arg[1] > old_size)
+                    memset(process->emulator->region_data + (size_t)(address - region_base + old_size), 0, (size_t)(arg[1] - old_size));
+                allocation->size = arg[1];
+                *result = arg[0];
             } else {
-                uint64_t old_size = allocation->size;
-                if (!xxemul_windows_memory_access(process, arg[0], old_size, 0u, 1)) return XXEMUL_STATUS_ADDRESS_FAULT;
-                *result = win_heap_alloc(process, arg[1]);
-                if (*result) {
-                    uint64_t region_base = process->emulator->region_address;
-                    if (!xxemul_windows_memory_access(process, *result, old_size, 1u, 1)) {
-                        win_find_allocation(process, *result)->active = 0u;
+                win_allocation *descriptor = allocation->global_handle ? win_find_allocation(process, allocation->global_handle) : NULL;
+                if (global && descriptor && descriptor->global_locks && !(arg[2] & 2u)) {
+                    process->last_error = 8u;
+                    return XXEMUL_STATUS_OK;
+                }
+                if (old_size && !xxemul_windows_memory_access(process, address, old_size, 0u, 1)) return XXEMUL_STATUS_ADDRESS_FAULT;
+                uint64_t replacement = win_heap_alloc(process, arg[1]);
+                if (replacement) {
+                    if (old_size && !xxemul_windows_memory_access(process, replacement, old_size, 1u, 1)) {
+                        win_find_allocation(process, replacement)->active = 0u;
                         return XXEMUL_STATUS_ADDRESS_FAULT;
                     }
-                    memcpy(process->emulator->region_data + (size_t)(*result - region_base), process->emulator->region_data + (size_t)(arg[0] - region_base),
-                           (size_t)old_size);
-                    allocation->active = 0u;
+                    uint8_t *new_bytes = process->emulator->region_data + (size_t)(replacement - region_base);
+                    memcpy(new_bytes, process->emulator->region_data + (size_t)(address - region_base), (size_t)old_size);
+                    if (global && (arg[2] & 0x40u)) memset(new_bytes + old_size, 0, (size_t)(arg[1] - old_size));
+                    if (global) *result = win_global_replace(process, allocation, replacement);
+                    else {
+                        allocation->active = 0u;
+                        *result = replacement;
+                    }
                 }
             }
         }
@@ -13616,11 +13713,23 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "GlobalLock") == 0) {
-        *result = arg[0];
+        win_allocation *allocation = win_global_block(process, arg[0]);
+        if (!allocation) process->last_error = 6u;
+        else if (!allocation->size) process->last_error = 157u; /* ERROR_DISCARDED */
+        else {
+            win_allocation *descriptor = allocation->global_handle ? win_find_allocation(process, allocation->global_handle) : NULL;
+            if (descriptor && descriptor->global_locks != UINT8_MAX) ++descriptor->global_locks;
+            *result = allocation->address;
+        }
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "GlobalUnlock") == 0) {
-        *result = 0;
+        win_allocation *descriptor = win_find_allocation(process, arg[0]);
+        if (!descriptor || descriptor->global_handle) process->last_error = 6u;
+        else if (descriptor->global_data && descriptor->global_locks) {
+            *result = --descriptor->global_locks != 0u;
+            if (!*result) process->last_error = 0u;
+        } else process->last_error = 158u; /* ERROR_NOT_LOCKED */
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "GetCurrentDirectoryA") == 0 || strcmp(name, "GetCurrentDirectoryW") == 0 || strcmp(name, "SetCurrentDirectoryA") == 0 ||

@@ -2,7 +2,7 @@
 
 static win_allocation *win_storage_memory_block(xxemul_windows *process, uint64_t handle)
 {
-    win_allocation *allocation = win_find_allocation(process, handle);
+    win_allocation *allocation = win_global_block(process, handle);
     return allocation && !allocation->virtual_memory && allocation->heap_owner == 0x400u ? allocation : NULL;
 }
 
@@ -11,7 +11,7 @@ static void win_storage_memory_release(xxemul_windows *process, win_storage_memo
     if (--memory->references) return;
     if (memory->marshal_token) win_apartment_stream_released(process, memory->marshal_token);
     win_allocation *allocation = memory->owns ? win_storage_memory_block(process, memory->handle) : NULL;
-    if (allocation) allocation->active = 0u;
+    if (allocation) win_global_release(process, allocation);
     free(memory);
 }
 
@@ -25,12 +25,11 @@ static HRESULT win_storage_create_memory(xxemul_windows *process, const uint64_t
     win_storage_memory *memory = calloc(1u, sizeof(*memory));
     if (!memory) return E_OUTOFMEMORY;
     if (!handle) {
-        handle = win_heap_alloc(process, 1u);
+        handle = win_global_alloc(process, 0u, 2u);
         if (!handle) {
             free(memory);
             return E_OUTOFMEMORY;
         }
-        win_find_allocation(process, handle)->size = 0u;
     }
     memory->handle = handle;
     memory->references = 1u;
@@ -51,19 +50,18 @@ static HRESULT win_storage_memory_resize(xxemul_windows *process, win_storage_me
         return S_OK;
     }
     if (size <= allocation->capacity) {
-        if (win_crt_fill(process, memory->handle + old_size, 0u, size - old_size) != XXEMUL_STATUS_OK) return STG_E_INVALIDPOINTER;
+        if (win_crt_fill(process, allocation->address + old_size, 0u, size - old_size) != XXEMUL_STATUS_OK) return STG_E_INVALIDPOINTER;
         allocation->size = size;
         return S_OK;
     }
     uint64_t replacement = win_heap_alloc(process, size);
     if (!replacement) return STG_E_MEDIUMFULL;
-    if (win_crt_copy(process, replacement, memory->handle, old_size) != XXEMUL_STATUS_OK ||
+    if (win_crt_copy(process, replacement, allocation->address, old_size) != XXEMUL_STATUS_OK ||
         win_crt_fill(process, replacement + old_size, 0u, size - old_size) != XXEMUL_STATUS_OK) {
         win_find_allocation(process, replacement)->active = 0u;
         return STG_E_INVALIDPOINTER;
     }
-    allocation->active = 0u;
-    memory->handle = replacement;
+    memory->handle = win_global_replace(process, allocation, replacement);
     return S_OK;
 }
 
@@ -81,15 +79,16 @@ static HRESULT win_storage_memory_transfer(xxemul_windows *process, win_storage_
     if (reading) {
         uint64_t available = position < allocation->size ? allocation->size - position : 0u;
         if (transferred > available) transferred = available;
-        if (transferred && win_crt_copy(process, buffer, object->memory->handle + position, transferred) != XXEMUL_STATUS_OK)
+        if (transferred && win_crt_copy(process, buffer, allocation->address + position, transferred) != XXEMUL_STATUS_OK)
             return STG_E_INVALIDPOINTER;
     } else {
         if (position > WIN_MAX_IO - requested) return STG_E_MEDIUMFULL;
         if (position + requested > allocation->size) {
             HRESULT status = win_storage_memory_resize(process, object->memory, position + requested);
             if (FAILED(status)) return status;
+            allocation = win_storage_memory_block(process, object->memory->handle);
         }
-        if (requested && win_crt_copy(process, object->memory->handle + position, buffer, requested) != XXEMUL_STATUS_OK)
+        if (requested && win_crt_copy(process, allocation->address + position, buffer, requested) != XXEMUL_STATUS_OK)
             return STG_E_INVALIDPOINTER;
     }
     if (count && !win_store(process, count, 4u, transferred)) return STG_E_INVALIDPOINTER;

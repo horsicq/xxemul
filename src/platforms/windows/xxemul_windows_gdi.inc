@@ -91,6 +91,89 @@ static void win_gdi_pixel_store(xxemul_windows *p,win_gui_object *o,int32_t x,in
     else win_put32(row+(size_t)x*4u,value);
 }
 
+static uint64_t win_gdi_load_bitmap(xxemul_windows *p, uint64_t module, uint64_t name, int wide)
+{
+    const win_resource_key type = {.id = 2u}; /* RT_BITMAP */
+    win_resource_key key;
+    win_resource_image image;
+    uint32_t entry, size;
+    uint64_t address;
+    if (!module) {
+        p->last_error = 1814u; /* OEM bitmaps are outside the guest resource tree. */
+        return 0u;
+    }
+    if (!win_resource_key_read(p, name, wide, &key)) {
+        p->last_error = 998u;
+        return 0u;
+    }
+    if (!win_resource_lookup(p, module, &type, &key, 0, 0u, &image, &entry, &address, &size)) return 0u;
+    if (size < 4u) goto malformed;
+    if (!win_memory_span(p, address, size) || !xxemul_windows_memory_access(p, address, size, 0u, 0)) {
+        p->last_error = 998u;
+        return 0u;
+    }
+    const uint8_t *dib = p->emulator->region_data + (size_t)(address - p->emulator->region_address);
+    if (win_le32(dib) != 40u) {
+        p->last_error = 50u; /* ERROR_NOT_SUPPORTED */
+        return 0u;
+    }
+    if (size < 40u) goto malformed;
+    const int32_t width = (int32_t)win_le32(dib + 4u), height = (int32_t)win_le32(dib + 8u);
+    const unsigned depth = win_le16(dib + 14u);
+    if (width <= 0 || !height || height == INT32_MIN || win_le16(dib + 12u) != 1u) goto malformed;
+    if (win_le32(dib + 16u) || (depth != 1u && depth != 4u && depth != 8u &&
+        depth != 16u && depth != 24u && depth != 32u)) {
+        p->last_error = 50u;
+        return 0u;
+    }
+    const int32_t rows = height < 0 ? -height : height;
+    if (width > 8192 || rows > 8192) {
+        p->last_error = 8u;
+        return 0u;
+    }
+    uint32_t colors = win_le32(dib + 32u);
+    if (depth <= 8u) {
+        if (!colors) colors = 1u << depth;
+        if (colors > (1u << depth)) goto malformed;
+    }
+    const uint64_t pixel_offset = 40u + (uint64_t)colors * 4u;
+    const uint32_t source_stride = ((uint32_t)width * depth + 31u) / 32u * 4u;
+    if (pixel_offset + (uint64_t)source_stride * (uint32_t)rows > size) goto malformed;
+
+    uint64_t handle = win_gdi_bitmap(p, width, rows, 32u);
+    if (!handle) return 0u;
+    win_gui_object *bitmap = win_gui_at(p, handle);
+    const uint8_t *palette = dib + 40u, *source = dib + (size_t)pixel_offset;
+    for (int32_t y = 0; y < rows; ++y) {
+        const uint8_t *row = source + (size_t)(height < 0 ? y : rows - 1 - y) * source_stride;
+        for (int32_t x = 0; x < width; ++x) {
+            uint32_t pixel;
+            if (depth <= 8u) {
+                const unsigned bit = (uint32_t)x * depth;
+                const unsigned index = (row[bit / 8u] >> (8u - depth - (bit & 7u))) & ((1u << depth) - 1u);
+                if (index >= colors) {
+                    win_find_allocation(p, bitmap->resource)->active = 0u;
+                    memset(bitmap, 0, sizeof(*bitmap));
+                    goto malformed;
+                }
+                pixel = win_le32(palette + index * 4u);
+            } else if (depth == 16u) {
+                const uint16_t rgb = win_le16(row + (size_t)x * 2u);
+                const unsigned red = (rgb >> 10u) & 31u, green = (rgb >> 5u) & 31u, blue = rgb & 31u;
+                pixel = ((red * 255u / 31u) << 16u) | ((green * 255u / 31u) << 8u) | (blue * 255u / 31u);
+            } else {
+                const uint8_t *rgb = row + (size_t)x * (depth / 8u);
+                pixel = rgb[0] | ((uint32_t)rgb[1] << 8u) | ((uint32_t)rgb[2] << 16u);
+            }
+            win_gdi_pixel_store(p, bitmap, x, y, pixel & 0x00ffffffu);
+        }
+    }
+    return handle;
+malformed:
+    p->last_error = 87u; /* ERROR_INVALID_PARAMETER */
+    return 0u;
+}
+
 static void win_gdi_font_measure(const win_gui_object *font, int64_t *height, int64_t *advance, int64_t *leading)
 {
     *height = 0;
@@ -269,6 +352,10 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
         return 1;
     }
     *status=XXEMUL_STATUS_OK;
+    if (win_equal(name, "LoadBitmapA") || win_equal(name, "LoadBitmapW")) {
+        *result = win_gdi_load_bitmap(p, arg[0], arg[1], win_suffix(name, "W"));
+        return 1;
+    }
     if(win_equal(name,"StretchDIBits"))return win_stretch_dib(p,arg,result,status);
     if(win_equal(name,"CreateIcon")){
         int32_t cx=(int32_t)arg[1],cy=(int32_t)arg[2];

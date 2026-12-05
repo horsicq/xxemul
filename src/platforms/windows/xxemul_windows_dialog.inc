@@ -46,6 +46,8 @@ static win_dialog_frame *win_dialog_visible_waiter(xxemul_windows *p)
     return best;
 }
 
+enum { WIN_DIALOG_BASE_X = 7, WIN_DIALOG_BASE_Y = 15 };
+
 static int32_t win_dialog_units(int32_t value, int scale, int divisor)
 {
     int32_t scaled = value * scale;
@@ -58,10 +60,10 @@ static int win_dialog_rect(win_dialog_reader *r,win_gui_object *o)
     for(i=0;i<4;i++){if(!win_dialog_value(r,2,&v))return 0;*parts[i]=(int16_t)v;}
     if (o->width < 0 || o->height < 0) return 0;
     /* Supply a fixed modeled dialog font metric to both guest layout and rendering. */
-    o->x = win_dialog_units(o->x, 7, 4);
-    o->y = win_dialog_units(o->y, 15, 8);
-    o->width = win_dialog_units(o->width, 7, 4);
-    o->height = win_dialog_units(o->height, 15, 8);
+    o->x = win_dialog_units(o->x, WIN_DIALOG_BASE_X, 4);
+    o->y = win_dialog_units(o->y, WIN_DIALOG_BASE_Y, 8);
+    o->width = win_dialog_units(o->width, WIN_DIALOG_BASE_X, 4);
+    o->height = win_dialog_units(o->height, WIN_DIALOG_BASE_Y, 8);
     return 1;
 }
 static win_dialog_plan *win_dialog_parse(xxemul_windows *p,uint64_t address,uint32_t size,uint64_t instance,xxemul_status *status)
@@ -85,8 +87,8 @@ static win_dialog_plan *win_dialog_parse(xxemul_windows *p,uint64_t address,uint
         if(!win_dialog_value(&r,2,&count))goto bad;
     }
     o->style=(uint32_t)style;plan->count=(unsigned)count+1u;
-    if(count>64||!win_dialog_rect(&r,o)||!win_dialog_string(&r,menu,256,&ordinal)||menu[0]||ordinal||
-       !win_dialog_string(&r,class_name,256,&ordinal)||class_name[0]||ordinal||!win_dialog_string(&r,o->text,256,NULL))goto bad;
+    if(count>64||!win_dialog_rect(&r,o)||!win_dialog_string(&r,menu,256,&ordinal,0)||menu[0]||ordinal||
+       !win_dialog_string(&r,class_name,256,&ordinal,0)||class_name[0]||ordinal||!win_dialog_string(&r,o->text,256,NULL,1))goto bad;
     o->class_ordinal=0x8002;{static const uint16_t name[]={'#','3','2','7','7','0',0};memcpy(o->class_name,name,sizeof(name));}
     if (o->style & 0x0800u) { /* DS_CENTER */
         o->x = (640 - o->width) / 2;
@@ -96,7 +98,7 @@ static win_dialog_plan *win_dialog_parse(xxemul_windows *p,uint64_t address,uint
         uint64_t points,weight=400,italic=0,charset=1;
         if(!win_dialog_value(&r,2,&points))goto bad;
         if(extended&&(!win_dialog_value(&r,2,&weight)||!win_dialog_value(&r,1,&italic)||!win_dialog_value(&r,1,&charset)))goto bad;
-        if(!win_dialog_string(&r,face,256,NULL))goto bad;
+        if(!win_dialog_string(&r,face,256,NULL,0))goto bad;
         plan->has_font=1;plan->font.kind=WIN_GUI_FONT;
         win_put32(plan->font.logfont,(uint32_t)(-(int32_t)((points*4+1)/3)));win_put32(plan->font.logfont+16,(uint32_t)weight);
         plan->font.logfont[20]=(uint8_t)italic;plan->font.logfont[23]=(uint8_t)charset;
@@ -113,7 +115,7 @@ static win_dialog_plan *win_dialog_parse(xxemul_windows *p,uint64_t address,uint
         o->style=(uint32_t)style;
         if(!win_dialog_rect(&r,o)||!win_dialog_value(&r,extended?4:2,&v))goto bad;
         o->id=(uint32_t)v;
-        if(!win_dialog_string(&r,o->class_name,256,&o->class_ordinal)||!win_dialog_string(&r,o->text,256,NULL)||!win_dialog_value(&r,2,&v))goto bad;
+        if(!win_dialog_string(&r,o->class_name,256,&o->class_ordinal,0)||!win_dialog_string(&r,o->text,256,NULL,1)||!win_dialog_value(&r,2,&v))goto bad;
         if(v){
             uint64_t payload=v,total,limit=win_word_size(p->emulator)==4?UINT32_MAX:UINT64_MAX;
             if(!extended){if(v<2)goto bad;payload-=2;}
@@ -289,7 +291,10 @@ static xxemul_status win_dialog_create_next(xxemul_windows *p,win_dialog_frame *
             win_find_allocation(p, o->extra)->heap_owner = UINT64_MAX;
         }
     } else {
-        o->procedure=win_resolve_entry(p,"user32.dll",o->kind==WIN_GUI_DIALOG?(f->wide?"DefDlgProcW":"DefDlgProcA"):(f->wide?"DefWindowProcW":"DefWindowProcA"),NULL);
+        if (o->kind == WIN_GUI_CONTROL && win_window_stock_button(o))
+            o->procedure = win_gui_stock_button_procedure(p, f->wide);
+        else
+            o->procedure=win_resolve_entry(p,"user32.dll",o->kind==WIN_GUI_DIALOG?(f->wide?"DefDlgProcW":"DefDlgProcA"):(f->wide?"DefWindowProcW":"DefWindowProcA"),NULL);
         if (o->kind == WIN_GUI_CONTROL) o->stock_procedure = o->procedure;
     }
     if(!o->procedure)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
