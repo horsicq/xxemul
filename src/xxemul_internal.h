@@ -359,6 +359,15 @@ xxemul *xxemul_create_dos_at(xxemul_dos_format format, const void *image, size_t
 
 xxemul_status xxemul_msdos_interrupt(xxemul *emulator, uint8_t vector);
 xxemul_status xxemul_bios_interrupt(xxemul *emulator, uint8_t vector);
+/* INT 15h/AH=88h reports contiguous KiB from 1 MiB up to the AT's 16 MiB limit. */
+static inline uint16_t xxemul_bios_extended_memory_kib(uint64_t memory_end)
+{
+    const uint64_t extended_start = 0x100000u;
+    const uint64_t at_limit_kib = 0x3c00u;
+    if (memory_end <= extended_start) return 0u;
+    uint64_t available_kib = (memory_end - extended_start) / 1024u;
+    return (uint16_t)(available_kib < at_limit_kib ? available_kib : at_limit_kib);
+}
 uint8_t xxemul_dos_keyboard_port_read(xxemul *emulator);
 void xxemul_dos_keyboard_irq_enter(xxemul *emulator);
 void xxemul_dos_keyboard_irq_chain(xxemul *emulator);

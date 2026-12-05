@@ -8,6 +8,9 @@
 #if XXEMUL_ENABLE_ELF
 #include "platforms/linux/xxemul_linux.h"
 #endif
+#if XXEMUL_ENABLE_WIN16
+#include "platforms/win16/xxemul_win16.h"
+#endif
 
 #include <math.h>
 #include <stddef.h>
@@ -3384,14 +3387,30 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             break;
         case CDISASM_X86_NAME_IN:
         case CDISASM_X86_NAME_OUT: {
-#if XXEMUL_ENABLE_MSDOS
+#if XXEMUL_ENABLE_MSDOS || XXEMUL_ENABLE_WIN16
             uint16_t port;
             uint8_t value;
-            if (!emulator->dos_mode || instruction.operand_count != 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[instruction.name_id == CDISASM_X86_NAME_IN ? 1u : 0u], next_ip, &right);
+            int input = instruction.name_id == CDISASM_X86_NAME_IN;
+            if ((!emulator->dos_mode && !emulator->win16) || instruction.operand_count != 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[input ? 1u : 0u], next_ip, &right);
             if (status != XXEMUL_STATUS_OK) return status;
             port = (uint16_t)right;
-            if (instruction.name_id == CDISASM_X86_NAME_IN) {
+#if XXEMUL_ENABLE_WIN16
+            if (emulator->win16) {
+                if (instruction.opcode[input ? 0u : 1u].size != 1u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                value = 0u;
+                if (!input) {
+                    status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[1], next_ip, &right);
+                    if (status != XXEMUL_STATUS_OK) return status;
+                    value = (uint8_t)right;
+                }
+                if (!xxemul_win16_cmos_io(emulator->win16, port, input, &value)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                if (input) status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, value);
+                break;
+            }
+#endif
+#if XXEMUL_ENABLE_MSDOS
+            if (input) {
                 uint64_t in_result = 0u;
                 if (port == 0x92u) in_result = emulator->dos_port_92;
                 else if (port == 0x20u) in_result = emulator->dos_pic_master_read_isr ? xxemul_x86_dos_pic_isr(emulator) : xxemul_x86_dos_pic_irr(emulator);
@@ -3489,6 +3508,9 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 }
             }
             break;
+#else
+            return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+#endif
 #else
             return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
 #endif

@@ -23,7 +23,7 @@ enum win16_api {
     API_GET_CURRENT_TASK, API_DOS_CALL, API_MODULE_HANDLE, API_PROC_ADDRESS, API_LOCK_SEGMENT, API_UNLOCK_SEGMENT,
     API_GLOBAL_REALLOC, API_STRING_COMPARE, API_STRING_COMPARE_INSENSITIVE, API_LOAD_ICON, API_LOAD_BITMAP, API_LOAD_STRING,
     API_CREATE_DIALOG, API_UPDATE_WINDOW, API_DESTROY_WINDOW, API_SHOW_WINDOW,
-    API_WINDOW_RECT, API_CLIENT_RECT, API_MOVE_WINDOW, API_SET_WINDOW_POS, API_SYSTEM_METRICS,
+    API_WINDOW_RECT, API_CLIENT_RECT, API_SET_RECT, API_MOVE_WINDOW, API_SET_WINDOW_POS, API_SYSTEM_METRICS,
     API_DESKTOP_WINDOW, API_LOAD_CURSOR, API_STOCK_OBJECT, API_SYSTEM_COLOR, API_CREATE_SOLID_BRUSH, API_SET_CURSOR,
     API_WINDOWS_DIRECTORY, API_SYSTEM_DIRECTORY, API_TICK_COUNT, API_ANSI_TO_OEM, API_OEM_TO_ANSI, API_WIN_EXEC,
     API_GLOBAL_HANDLE, API_GLOBAL_COMPACT, API_ANSI_UPPER,
@@ -122,6 +122,7 @@ static const win16_api_entry known_apis[] = {
     {"USER", "GetWindowTextLength", 38, 2, API_RESOURCE_DIALOG},
     {"USER", "CreateWindow", 41, 30, API_WINDOW_CLASS},
     {"USER", "ShowWindow", 42, 4, API_SHOW_WINDOW},
+    {"USER", "GetParent", 46, 2, API_RESOURCE_DIALOG},
     {"USER", "IsWindow", 47, 2, API_IS_WINDOW},
     {"USER", "IsWindowVisible", 49, 2, API_IS_WINDOW_VISIBLE},
     {"USER", "DestroyWindow", 53, 2, API_DESTROY_WINDOW},
@@ -130,6 +131,7 @@ static const win16_api_entry known_apis[] = {
     {"USER", "GetDC", 66, 2, API_GET_DC},
     {"USER", "ReleaseDC", 68, 4, API_RELEASE_DC},
     {"USER", "SetCursor", 69, 2, API_SET_CURSOR},
+    {"USER", "SetRect", 72, 12, API_SET_RECT},
     {"USER", "DialogBox", 87, 12, API_RESOURCE_DIALOG},
     {"USER", "EndDialog", 88, 4, API_RESOURCE_DIALOG},
     {"USER", "CreateDialog", 89, 12, API_CREATE_DIALOG},
@@ -1008,6 +1010,36 @@ static xxemul_status bios_clock_read(xxemul_win16 *process, xxemul_x86_state *st
     return XXEMUL_STATUS_OK;
 }
 
+int xxemul_win16_cmos_io(xxemul_win16 *process, uint16_t port, int input, uint8_t *value)
+{
+    if (!input && port == 0x70u) {
+        /* Bit 7 is the NMI mask, outside the CMOS register address. */
+        process->cmos_index = *value & 0x7fu;
+        return 1;
+    }
+    if (!input || port != 0x71u || (process->cmos_index != 0x17u && process->cmos_index != 0x18u)) return 0;
+    uint16_t extended_kib = xxemul_bios_extended_memory_kib(process->cpu->region_size);
+    *value = process->cmos_index == 0x17u ? (uint8_t)extended_kib : (uint8_t)(extended_kib >> 8u);
+    return 1;
+}
+
+static void dos_extended_error(xxemul_win16 *process, uint16_t cx)
+{
+    uint16_t class_action;
+    uint8_t locus = 1u; /* Unknown. */
+    switch (process->dos_error) {
+        case 0u: class_action = 0u; locus = 0u; break;
+        case 1u: case 6u: class_action = 0x0704u; break; /* Application error, abort. */
+        case 2u: case 3u: case 15u: case 18u:
+            class_action = 0x0803u; locus = 2u; break; /* Not found, ask user, disk. */
+        case 5u: class_action = 0x0303u; break; /* Authorization, ask user. */
+        case 8u: class_action = 0x0104u; locus = 5u; break; /* Out of resources, abort, memory. */
+        default: class_action = 0x0d04u; break; /* Unknown error, abort. */
+    }
+    set_register(process, XXEMUL_X86_RBX, class_action);
+    set_register(process, XXEMUL_X86_RCX, (uint16_t)((uint16_t)locus << 8u) | (cx & 0x00ffu));
+}
+
 static xxemul_status dos_service(xxemul_win16 *process)
 {
     xxemul_x86_state *state = &process->cpu->x86;
@@ -1044,6 +1076,9 @@ static xxemul_status dos_service(xxemul_win16 *process)
         case 0x30: result = 0x1606u; set_register(process, XXEMUL_X86_RBX, 0u); break;
         case 0x35: {
             uint32_t vector = process->dos_vectors[ax & 0xffu];
+            /* EMS detection reads the vector segment at offset 0Ah for a driver signature. */
+            if (!vector && (uint8_t)ax == 0x67u)
+                vector = far_pointer(win16_selector(WIN16_GATE_SLOT), WIN16_UNHOOKED_EMS_GATE);
             if (!win16_load_register(process, XXEMUL_X86_ES, (uint16_t)(vector >> 16u))) return XXEMUL_STATUS_ADDRESS_FAULT;
             set_register(process, XXEMUL_X86_RBX, (uint16_t)vector);
             break;
@@ -1161,6 +1196,11 @@ static xxemul_status dos_service(xxemul_win16 *process)
             result = error ? UINT16_MAX : 0u;
             break;
         }
+        case 0x59:
+            /* The DOS handler accepts this query without consulting AL or BX. */
+            dos_extended_error(process, cx);
+            result = process->dos_error;
+            break;
         case 0x68: {
             xx_io_device *file = bx < WIN16_MAX_FILES ? process->files[bx] : NULL;
             if (!file) { error = 6u; result = UINT16_MAX; }
@@ -1172,8 +1212,10 @@ static xxemul_status dos_service(xxemul_win16 *process)
             snprintf(process->error, sizeof(process->error), "Unsupported Win16 DOS service AH=%02X", (unsigned)action);
             return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     }
-    state->flags = (state->flags & ~UINT64_C(1)) | (result == UINT16_MAX && error ? 1u : 0u);
-    set_register(process, XXEMUL_X86_RAX, result == UINT16_MAX && error ? error : result);
+    int failed = result == UINT16_MAX && error;
+    if (action != 0x59u) process->dos_error = failed ? error : 0u;
+    state->flags = (state->flags & ~UINT64_C(1)) | (failed ? 1u : 0u);
+    set_register(process, XXEMUL_X86_RAX, failed ? error : result);
     return XXEMUL_STATUS_OK;
 }
 
@@ -1570,6 +1612,13 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
             if (!target) return XXEMUL_STATUS_ADDRESS_FAULT;
             for (unsigned index = 0; index < 4u; ++index) win16_put16(target + 2u * index, (uint16_t)rect[index]);
             result = 1u;
+            break;
+        }
+        case API_SET_RECT: {
+            uint8_t *target = pointer_at(process, win16_u32(args + 8u), 8u, 1);
+            if (!target) return XXEMUL_STATUS_ADDRESS_FAULT;
+            for (unsigned index = 0; index < 4u; ++index)
+                win16_put16(target + 2u * index, win16_u16(args + 6u - 2u * index));
             break;
         }
         case API_MOVE_WINDOW: case API_SET_WINDOW_POS: {
@@ -1999,6 +2048,12 @@ int xxemul_win16_try_step(xxemul_win16 *process, xxemul_status *status)
     if (state->segment[XXEMUL_X86_CS] == win16_selector(WIN16_GATE_SLOT)) {
         size_t offset = (size_t)state->ip;
         if (!offset) { *status = finish_task(process, (uint16_t)state->gpr[XXEMUL_X86_RAX]); return 1; }
+        if (offset == WIN16_UNHOOKED_EMS_GATE) {
+            const uint8_t *frame = stack_frame(process, 6u);
+            *status = frame ? api_return(process, frame, 2u, (uint16_t)state->gpr[XXEMUL_X86_RAX], 0, 0) : XXEMUL_STATUS_ADDRESS_FAULT;
+            if (*status == XXEMUL_STATUS_OK) state->flags = (state->flags & ~UINT64_C(0xffff)) | win16_u16(frame + 4u) | 2u;
+            return 1;
+        }
         if (offset == WIN16_RESOURCE_CALLBACK_GATE) { *status = win16_resource_dialog_callback(process); return 1; }
         if (offset == WIN16_WINDOW_CALLBACK_GATE) { *status = win16_window_callback(process); return 1; }
         if (offset == WIN16_WINDOW_CALL_GATE) { *status = win16_window_call_return(process); return 1; }
@@ -2051,6 +2106,21 @@ int xxemul_win16_try_step(xxemul_win16 *process, xxemul_status *status)
                     } else return 0;
                     *status = XXEMUL_STATUS_OK;
                     break;
+                case 0x11u:
+                    /* VGA profile with no optional BIOS peripherals. */
+                    set_register(process, XXEMUL_X86_RAX, 0u);
+                    *status = XXEMUL_STATUS_OK;
+                    break;
+                case 0x12u:
+                    set_register(process, XXEMUL_X86_RAX, 640u);
+                    *status = XXEMUL_STATUS_OK;
+                    break;
+                case 0x15u:
+                    if ((uint8_t)(state->gpr[XXEMUL_X86_RAX] >> 8u) != 0x88u) return 0;
+                    set_register(process, XXEMUL_X86_RAX, xxemul_bios_extended_memory_kib(process->cpu->region_size));
+                    state->flags &= ~UINT64_C(1);
+                    *status = XXEMUL_STATUS_OK;
+                    break;
                 case 0x1au:
                     if ((uint8_t)(state->gpr[XXEMUL_X86_RAX] >> 8u) != 0u) return 0;
                     *status = bios_clock_read(process, state);
@@ -2058,9 +2128,17 @@ int xxemul_win16_try_step(xxemul_win16 *process, xxemul_status *status)
                 case 0x20u: *status = finish_task(process, 0u); break;
                 case 0x21u: *status = dos_service(process); break;
                 case 0x2fu:
-                    if ((uint16_t)state->gpr[XXEMUL_X86_RAX] != 0x1600u) return 0;
-                    /* Enhanced-mode installation check: major in AL, minor in AH. */
-                    set_register(process, XXEMUL_X86_RAX, WIN16_WINDOWS_VERSION_AX);
+                    switch ((uint16_t)state->gpr[XXEMUL_X86_RAX]) {
+                        case 0x1500u:
+                            /* No CD-ROM redirector is installed. Preserve the probe's BX=0. */
+                            if ((uint16_t)state->gpr[XXEMUL_X86_RBX] != 0u) return 0;
+                            break;
+                        case 0x1600u:
+                            /* Enhanced-mode installation check: major in AL, minor in AH. */
+                            set_register(process, XXEMUL_X86_RAX, WIN16_WINDOWS_VERSION_AX);
+                            break;
+                        default: return 0;
+                    }
                     *status = XXEMUL_STATUS_OK;
                     break;
                 default: return 0;

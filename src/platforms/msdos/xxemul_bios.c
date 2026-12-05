@@ -368,17 +368,12 @@ static xxemul_status xxemul_bios_dpmi(xxemul *emulator)
 
 static uint16_t xxemul_bios_extended_memory(const xxemul *emulator)
 {
-    const uint64_t extended_start = 0x100000u;
-    const uint64_t at_limit_kib = 0x3c00u;
     uint64_t end = emulator->region_size;
-    uint64_t available_kib;
 
     /* A running DPMI client and its host already own extended memory. */
     if (emulator->dos_dpmi_next_selector || emulator->region_address != 0u) return 0u;
     if (emulator->dos_dpmi_heap_limit && end > emulator->dos_dpmi_heap_limit) end = emulator->dos_dpmi_heap_limit;
-    if (end <= extended_start) return 0u;
-    available_kib = (end - extended_start) / 1024u;
-    return (uint16_t)(available_kib < at_limit_kib ? available_kib : at_limit_kib);
+    return xxemul_bios_extended_memory_kib(end);
 }
 
 xxemul_status xxemul_bios_interrupt(xxemul *emulator, uint8_t vector)

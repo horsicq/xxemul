@@ -264,6 +264,7 @@ xxemul *xxemul_load_win16_ne(const uint8_t *image, size_t size, xxemul_status *s
     cpu->dos_gdtr_limit = WIN16_GDT_SLOTS * 8u - 1u;
     win16_set_descriptor(process, WIN16_GATE_SLOT, WIN16_SEGMENT_SIZE, 1);
     memset(win16_slot_memory(process, WIN16_GATE_SLOT), 0xcc, WIN16_SEGMENT_SIZE);
+    win16_slot_memory(process, WIN16_GATE_SLOT)[WIN16_UNHOOKED_EMS_GATE] = 0xcfu; /* IRET */
     win16_set_descriptor(process, WIN16_PSP_SLOT, 256u, 0);
     win16_set_descriptor(process, WIN16_ENV_SLOT, 1024u, 0);
     win16_set_descriptor(process, WIN16_STACK_SLOT, WIN16_SEGMENT_SIZE, 0);

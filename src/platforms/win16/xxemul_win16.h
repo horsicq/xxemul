@@ -22,6 +22,7 @@ enum {
     WIN16_PROC_THUNK_BASE = 0xf000,
     WIN16_PROC_THUNK_SIZE = 8,
     WIN16_PROC_THUNK_COUNT = 128,
+    WIN16_UNHOOKED_EMS_GATE = 0xff00,
     WIN16_CALLBACK_GATE = 0xfffc,
     WIN16_MAX_FILES = 32
 };
@@ -40,6 +41,7 @@ struct xxemul_win16 {
     unsigned first_dynamic_slot, instance_slot;
     uint16_t stack_top, stack_size, heap_limit, local_next, command_offset;
     uint16_t quit_code;
+    uint16_t dos_error;
     uint8_t quitting, started, dialog_pending, initial_event;
     win16_message_queue messages;
     uint16_t error_mode;
@@ -72,6 +74,7 @@ struct xxemul_win16 {
     uint16_t current_cursor;
     uint64_t clock_start_ms, clock_elapsed_ms;
     uint32_t bios_clock_day;
+    uint8_t cmos_index;
     xxemul *child;
     uint16_t task_depth, show_command;
     char cwd[260];
@@ -98,6 +101,7 @@ xxemul *xxemul_load_win16_ne(const uint8_t *image, size_t size, xxemul_status *s
 void xxemul_win16_destroy(xxemul_win16 *process);
 xxemul_status xxemul_win16_start(xxemul_win16 *process, const char *path, const char *workdir, int argc, const char *const *argv);
 int xxemul_win16_try_step(xxemul_win16 *process, xxemul_status *status);
+int xxemul_win16_cmos_io(xxemul_win16 *process, uint16_t port, int input, uint8_t *value);
 const char *xxemul_win16_symbol(const xxemul_win16 *process, uint64_t address);
 uint16_t xxemul_win16_exec_child(xxemul_win16 *process, const char *command, uint16_t show);
 int xxemul_win16_step_child(xxemul_win16 *process, xxemul_status *status);

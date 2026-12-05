@@ -10,7 +10,7 @@ enum {
     SET_DLG_ITEM_TEXT = 92, GET_DLG_ITEM_TEXT = 93, DIALOG_BOX_PARAM = 239, CREATE_DIALOG_PARAM = 241,
     SET_FOCUS = 22, GET_FOCUS = 23, ENABLE_WINDOW = 34, IS_WINDOW_ENABLED = 35,
     GET_WINDOW_TEXT = 36, SET_WINDOW_TEXT = 37, GET_WINDOW_TEXT_LENGTH = 38,
-    SEND_DLG_ITEM_MESSAGE = 101, SEND_MESSAGE = 111,
+    GET_PARENT = 46, SEND_DLG_ITEM_MESSAGE = 101, SEND_MESSAGE = 111,
     WM_COMMAND = 0x0111, WM_INITDIALOG = 0x0110,
     MAX_MODAL_DIALOGS = 8, FIRST_MODAL_HWND = 0x1000, HWND_STRIDE = 0x0100
 };
@@ -939,6 +939,20 @@ xxemul_status win16_resource_dialog_api(xxemul_win16 *process, uint16_t ordinal,
         size_t capacity;
         const char *text = window_text(process, win16_u16(args), &capacity);
         if (text) *value = (uint32_t)strlen(text);
+        return XXEMUL_STATUS_OK;
+    }
+    if (ordinal == GET_PARENT) {
+        uint16_t handle = win16_u16(args);
+        unsigned index;
+        const struct win16_resource_dialog *dialog = control_by_handle(process, handle, &index);
+        if (dialog) *value = dialog->handle;
+        else if ((dialog = dialog_by_handle(process, handle)) != NULL) {
+            if (dialog->owner != DESKTOP_WINDOW) *value = dialog->owner;
+        } else {
+            const struct win16_child_window *window = child_window(process, handle);
+            if (window && (window->style & UINT32_C(0x40000000))) *value = window->parent;
+            else if (window && (window->style & UINT32_C(0x80000000)) && window->parent != DESKTOP_WINDOW) *value = window->parent;
+        }
         return XXEMUL_STATUS_OK;
     }
     if (ordinal == SEND_DLG_ITEM_MESSAGE) {
