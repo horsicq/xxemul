@@ -9,7 +9,7 @@
 
 enum {
     WIN16_EXEC_FILE_NOT_FOUND = 2, WIN16_EXEC_NO_MEMORY = 8, WIN16_EXEC_BAD_FORMAT = 11,
-    WIN16_EXEC_CHILD_LIMIT = 4, WIN16_EXEC_IMAGE_LIMIT = 64 * 1024 * 1024,
+    WIN16_EXEC_IMAGE_LIMIT = 64 * 1024 * 1024,
     WIN16_EXEC_COMMAND_LIMIT = 126
 };
 
@@ -86,8 +86,11 @@ static void set_command_tail(xxemul_win16 *task, const char *tail)
 static uint16_t start_child(xxemul_win16 *parent, const char *file, const char *tail,
                             const char *directory, uint16_t show)
 {
-    if (parent->child || parent->task_depth >= WIN16_EXEC_CHILD_LIMIT) return WIN16_EXEC_NO_MEMORY;
+    if (parent->child || parent->task_depth >= WIN16_MAX_TASK_DEPTH) return WIN16_EXEC_NO_MEMORY;
     if (strlen(tail) > WIN16_EXEC_COMMAND_LIMIT || strpbrk(tail, "\r\n")) return WIN16_EXEC_BAD_FORMAT;
+    xxemul_win16 *root = parent;
+    while (root->parent_task) root = root->parent_task;
+    if (root->next_task_module > WIN16_LAST_TASK_MODULE) return WIN16_EXEC_NO_MEMORY;
 
     const char *base = file;
     for (const char *p = file; *p; ++p) if (path_separator(*p) || *p == ':') base = p + 1;
@@ -118,14 +121,16 @@ static uint16_t start_child(xxemul_win16 *parent, const char *file, const char *
         memcpy(child->win16->cwd[drive], directory + 3u, strlen(directory + 3u) + 1u);
     }
     set_command_tail(child->win16, tail);
+    /* Each child has its own selector table. The returned module handle identifies the task to its caller. */
+    child->win16->task_module = root->next_task_module++;
     parent->child = child;
-    return win16_selector(child->win16->instance_slot);
+    return child->win16->task_module;
 }
 
 uint16_t xxemul_win16_exec_child(xxemul_win16 *parent, const char *command, uint16_t show)
 {
     if (!command) return WIN16_EXEC_BAD_FORMAT;
-    if (parent->child || parent->task_depth >= WIN16_EXEC_CHILD_LIMIT) return WIN16_EXEC_NO_MEMORY;
+    if (parent->child || parent->task_depth >= WIN16_MAX_TASK_DEPTH) return WIN16_EXEC_NO_MEMORY;
     char file[WIN16_PATH_SIZE];
     const char *tail;
     if (!split_command(command, file, sizeof(file), &tail)) return WIN16_EXEC_BAD_FORMAT;

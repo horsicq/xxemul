@@ -19,6 +19,7 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <unistd.h>
 #endif
 
 #define XXEMUL_HOST_COMPONENT_SIZE 260u
@@ -362,6 +363,20 @@ int xxemul_host_directory_create(const char *path)
     return result;
 #else
     return mkdir(path, 0700);
+#endif
+}
+
+int xxemul_host_directory_remove(const char *path)
+{
+#if defined(_WIN32)
+    wchar_t buffer[MAX_PATH];
+    wchar_t *wide = native_path(path, buffer, MAX_PATH);
+    if (!wide) return -1;
+    int result = _wrmdir(wide);
+    if (wide != buffer) free(wide);
+    return result;
+#else
+    return rmdir(path);
 #endif
 }
 

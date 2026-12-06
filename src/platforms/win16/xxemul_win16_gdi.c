@@ -37,6 +37,7 @@ enum {
     REALIZE_PALETTE = 362,
     GET_PALETTE_ENTRIES = 363,
     UPDATE_COLORS = 366,
+    CREATE_DIBITMAP = 442,
     HORZRES = 8,
     VERTRES = 10,
     CELL_ASCENT = 12,
@@ -142,7 +143,12 @@ uint16_t win16_release_dc(xxemul_win16 *process, uint16_t window, uint16_t handl
     return 1u;
 }
 
-static int parse_bitmap(const uint8_t *dib, size_t length, win16_bitmap *bitmap)
+typedef struct win16_dib_layout {
+    uint16_t width, height, depth;
+    size_t header_size, color_size, colors, pixel_bytes;
+} win16_dib_layout;
+
+static int parse_bitmap_header(const uint8_t *dib, size_t length, win16_dib_layout *layout)
 {
     if (length < 12u) return 0;
     uint32_t header = win16_u32(dib);
@@ -173,13 +179,22 @@ static int parse_bitmap(const uint8_t *dib, size_t length, win16_bitmap *bitmap)
         if (colors > maximum_colors) return 0;
         if (!colors) colors = maximum_colors;
     }
-    if (colors > (length - header) / color_size) return 0;
-    size_t available = length - header - (size_t)colors * color_size;
     size_t stride = ((size_t)width * depth + 31u) / 32u * 4u;
     unsigned rows = (unsigned)(height < 0 ? -height : height);
-    if (rows > available / stride || ((unsigned)width * depth + 15u) / 16u * 2u > INT16_MAX) return 0;
-    *bitmap = (win16_bitmap){dib, (uint16_t)width, (uint16_t)rows, depth};
+    if (((unsigned)width * depth + 15u) / 16u * 2u > INT16_MAX || rows > SIZE_MAX / stride) return 0;
+    *layout = (win16_dib_layout){(uint16_t)width, (uint16_t)rows, depth, header, color_size, colors, rows * stride};
     return 1;
+}
+
+static uint16_t store_bitmap(xxemul_win16 *process, const win16_dib_layout *layout,
+                             const uint8_t *dib, uint8_t *owned_dib)
+{
+    for (unsigned index = 0; index < WIN16_BITMAP_COUNT; ++index) {
+        if (process->bitmaps[index].dib) continue;
+        process->bitmaps[index] = (win16_bitmap){dib, owned_dib, layout->width, layout->height, layout->depth};
+        return (uint16_t)(FIRST_BITMAP_HANDLE + index);
+    }
+    return 0u;
 }
 
 uint16_t win16_load_bitmap(xxemul_win16 *process, uint16_t instance, uint32_t name)
@@ -193,20 +208,18 @@ uint16_t win16_load_bitmap(xxemul_win16 *process, uint16_t instance, uint32_t na
         if (!text) return 0u;
         status = xxemul_win16_resources_named_slice(process->resources, WIN16_RT_BITMAP, text, &dib, &length);
     } else status = xxemul_win16_resources_slice(process->resources, WIN16_RT_BITMAP, (uint16_t)name, &dib, &length);
-    win16_bitmap bitmap;
-    if (status != XXEMUL_STATUS_OK || !parse_bitmap(dib, length, &bitmap)) return 0u;
+    win16_dib_layout layout;
+    if (status != XXEMUL_STATUS_OK || !parse_bitmap_header(dib, length, &layout) ||
+        layout.colors > (length - layout.header_size) / layout.color_size) return 0u;
+    size_t prefix = layout.header_size + layout.colors * layout.color_size;
+    if (layout.pixel_bytes > length - prefix) return 0u;
     /* Each call creates its own GDI object while the task owns the immutable resource bytes. */
-    for (unsigned index = 0; index < WIN16_BITMAP_COUNT; ++index) {
-        if (process->bitmaps[index].dib) continue;
-        process->bitmaps[index] = bitmap;
-        return (uint16_t)(FIRST_BITMAP_HANDLE + index);
-    }
-    return 0u;
+    return store_bitmap(process, &layout, dib, NULL);
 }
 
 static const win16_bitmap *get_bitmap(const xxemul_win16 *process, uint16_t handle)
 {
-    static const win16_bitmap stock = {NULL, 1u, 1u, 1u};
+    static const win16_bitmap stock = {.width = 1u, .height = 1u, .depth = 1u};
     if (handle == STOCK_MONO_BITMAP) return &stock;
     if (handle < FIRST_BITMAP_HANDLE || handle >= FIRST_BITMAP_HANDLE + WIN16_BITMAP_COUNT) return NULL;
     const win16_bitmap *bitmap = &process->bitmaps[handle - FIRST_BITMAP_HANDLE];
@@ -226,7 +239,9 @@ uint16_t win16_delete_bitmap(xxemul_win16 *process, uint16_t handle)
 {
     if (handle == STOCK_MONO_BITMAP) return 1u;
     if (!get_bitmap(process, handle) || bitmap_selected(process, NULL, handle)) return 0u;
-    process->bitmaps[handle - FIRST_BITMAP_HANDLE] = (win16_bitmap){0};
+    win16_bitmap *bitmap = &process->bitmaps[handle - FIRST_BITMAP_HANDLE];
+    free(bitmap->owned_dib);
+    *bitmap = (win16_bitmap){0};
     return 1u;
 }
 
@@ -574,6 +589,84 @@ static uint32_t resolve_palette_entry(const xxemul_win16 *process, uint32_t entr
     return index < count ? system[index] : 0u;
 }
 
+static const uint8_t *guest_bitmap_header(const xxemul_win16 *process, uint32_t address, size_t *length)
+{
+    const uint8_t *header = win16_guest_pointer(process, address, 4u, 0);
+    if (!header) return NULL;
+    uint32_t size = win16_u32(header);
+    *length = size == 12u || size == 40u ? size : 4u;
+    return win16_guest_pointer(process, address, *length, 0);
+}
+
+static xxemul_status create_dibitmap(xxemul_win16 *process, const uint8_t *args, uint32_t *value)
+{
+    enum { CBM_INIT = 4, DIB_RGB_COLORS = 0, DIB_PAL_COLORS = 1 };
+    uint16_t color_use = win16_u16(args);
+    uint32_t info_address = win16_u32(args + 2u), bits_address = win16_u32(args + 6u);
+    uint32_t flags = win16_u32(args + 10u), header_address = win16_u32(args + 14u);
+    const win16_dc *dc = get_dc_slot(process, win16_u16(args + 18u));
+    if (!live_dc(process, dc) || !header_address || (flags & ~(uint32_t)CBM_INIT) || color_use > DIB_PAL_COLORS)
+        return XXEMUL_STATUS_OK;
+
+    size_t header_length;
+    const uint8_t *header = guest_bitmap_header(process, header_address, &header_length);
+    if (!header) return XXEMUL_STATUS_ADDRESS_FAULT;
+    win16_dib_layout layout;
+    if (!parse_bitmap_header(header, header_length, &layout)) return XXEMUL_STATUS_OK;
+
+    const uint8_t *info = header, *bits = NULL;
+    const uint32_t *palette = NULL;
+    unsigned palette_count = 0u;
+    size_t source_color_size = layout.color_size;
+    if (flags & CBM_INIT) {
+        if (!info_address || !bits_address) return XXEMUL_STATUS_OK;
+        size_t info_length;
+        info = guest_bitmap_header(process, info_address, &info_length);
+        if (!info) return XXEMUL_STATUS_ADDRESS_FAULT;
+        win16_dib_layout source;
+        if (!parse_bitmap_header(info, info_length, &source) ||
+            source.width != layout.width || source.height != layout.height) return XXEMUL_STATUS_OK;
+        layout = source;
+        source_color_size = color_use == DIB_RGB_COLORS ? layout.color_size : 2u;
+        if (layout.colors > (WIN16_SEGMENT_SIZE - layout.header_size) / source_color_size)
+            return XXEMUL_STATUS_ADDRESS_FAULT;
+        info = win16_guest_pointer(process, info_address, layout.header_size + layout.colors * source_color_size, 0);
+        bits = win16_guest_pointer(process, bits_address, layout.pixel_bytes, 0);
+        if (!info || !bits) return XXEMUL_STATUS_ADDRESS_FAULT;
+        if (color_use == DIB_PAL_COLORS && layout.colors) {
+            palette = palette_entries(process, dc->palette, &palette_count);
+            if (!palette) return XXEMUL_STATUS_OK;
+        }
+    }
+
+    size_t capacity = process->cpu->region_size;
+    if (capacity < layout.header_size || layout.colors > (capacity - layout.header_size) / layout.color_size)
+        return XXEMUL_STATUS_OK;
+    size_t prefix = layout.header_size + layout.colors * layout.color_size;
+    if (layout.pixel_bytes > capacity - prefix) return XXEMUL_STATUS_OK;
+    uint8_t *dib = calloc(1u, prefix + layout.pixel_bytes);
+    if (!dib) return XXEMUL_STATUS_OUT_OF_MEMORY;
+    memcpy(dib, info, layout.header_size);
+    if (bits) {
+        const uint8_t *colors = info + layout.header_size;
+        uint8_t *table = dib + layout.header_size;
+        if (palette) {
+            for (size_t i = 0; i < layout.colors; ++i) {
+                uint16_t index = win16_u16(colors + i * source_color_size);
+                if (index >= palette_count) { free(dib); return XXEMUL_STATUS_OK; }
+                uint32_t color = resolve_palette_entry(process, palette[index]);
+                table[i * layout.color_size] = (uint8_t)(color >> 16u);
+                table[i * layout.color_size + 1u] = (uint8_t)(color >> 8u);
+                table[i * layout.color_size + 2u] = (uint8_t)color;
+            }
+        } else memcpy(table, colors, layout.colors * layout.color_size);
+        memcpy(dib + prefix, bits, layout.pixel_bytes);
+    }
+    *value = store_bitmap(process, &layout, dib, dib);
+    if (!*value) free(dib);
+    return XXEMUL_STATUS_OK;
+}
+
 static uint32_t dc_color_argb(const xxemul_win16 *process, const win16_dc *dc, uint32_t color)
 {
     unsigned type = color >> 24u;
@@ -776,6 +869,7 @@ xxemul_status win16_gdi_dc_api(xxemul_win16 *process, uint16_t ordinal, const ui
     if (ordinal == CREATE_FONT) return create_font(process, args, value);
     if (ordinal == CREATE_PEN) { *value = create_pen(process, args); return XXEMUL_STATUS_OK; }
     if (ordinal == CREATE_PALETTE) return create_palette(process, win16_u32(args), value);
+    if (ordinal == CREATE_DIBITMAP) return create_dibitmap(process, args, value);
     if (ordinal == GET_PALETTE_ENTRIES) return get_palette_entries(process, args, value);
     if (ordinal == CREATE_COMPATIBLE_DC) {
         uint16_t source = win16_u16(args);
@@ -992,4 +1086,5 @@ void win16_gdi_destroy(xxemul_win16 *process)
     while (process->invalid_windows) discard_invalid_window(process, process->invalid_windows->handle);
     while (process->window_pixels) discard_window_pixels(process, &process->window_pixels);
     for (unsigned i = 0; i < WIN16_PALETTE_COUNT; ++i) free(process->palettes[i]);
+    for (unsigned i = 0; i < WIN16_BITMAP_COUNT; ++i) free(process->bitmaps[i].owned_dib);
 }

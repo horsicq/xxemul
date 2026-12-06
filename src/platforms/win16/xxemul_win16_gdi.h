@@ -31,6 +31,7 @@ typedef struct win16_dc {
 
 typedef struct win16_bitmap {
     const uint8_t *dib;
+    uint8_t *owned_dib;
     uint16_t width, height, depth;
 } win16_bitmap;
 

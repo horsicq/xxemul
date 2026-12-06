@@ -4,6 +4,7 @@
 
 #include "xxemul_internal.h"
 #include "xxemul_win16_gdi.h"
+#include "xxemul_win16_library.h"
 #include "xxemul_win16_messages.h"
 #include "xxemul_win16_resources.h"
 #include <xxemul/xxemul_win16.h>
@@ -28,7 +29,13 @@ enum {
     WIN16_MAX_FILES = 32,
     WIN16_BOOT_DRIVE = 'C' - 'A',
     WIN16_DRIVE_COUNT = 26,
-    WIN16_PATH_SIZE = 260
+    WIN16_PATH_SIZE = 260,
+    WIN16_MAX_TASK_DEPTH = 4,
+    WIN16_TASK_WINDOW_SPAN = 0x1800,
+    WIN16_MAIN_WINDOW = 0x0100,
+    WIN16_FIRST_TASK_MODULE = WIN16_GDT_SLOTS * 8,
+    WIN16_LAST_TASK_MODULE = 0x7fff,
+    WIN16_FIRST_CHILD_TASK = 0x8000
 };
 
 typedef struct win16_import {
@@ -59,13 +66,18 @@ struct xxemul_win16 {
     struct xxemul_win16 *parent_task;
     struct win16_atom *global_atoms;
     size_t global_atom_capacity;
+    char **registered_window_messages;
+    size_t registered_window_message_count, registered_window_message_capacity;
     char error[512];
     char module_name[256];
     uint8_t segment_locks[WIN16_GDT_SLOTS];
+    uint8_t discarded_globals[WIN16_DYNAMIC_SEGMENTS];
     uint32_t dos_vectors[256];
     uint32_t x87_exception_handler;
     win16_resources *resources;
     xxemul_status resource_status;
+    win16_library *libraries;
+    struct win16_library_init *library_initialization;
     struct {
         uint16_t resource, references, segments, owner;
     } loaded_resources[WIN16_DYNAMIC_SEGMENTS];
@@ -83,6 +95,8 @@ struct xxemul_win16 {
     } module_icons[16];
     uint32_t system_icon_references[6];
     uint16_t callback_sp, callback_result;
+    uint16_t window_destroy_sp, window_destroy_ss;
+    uint8_t window_destroy_stage;
     uint8_t window_visible, callback_active, callback_arg_bytes;
     uint16_t solid_brushes_in_use;
     uint32_t solid_brush_colors[16];
@@ -102,6 +116,7 @@ struct xxemul_win16 {
     uint8_t cmos_index;
     xxemul *child;
     uint16_t task_depth, show_command;
+    uint16_t task_module, next_task_module;
     char *drive_roots[WIN16_DRIVE_COUNT];
     char cwd[WIN16_DRIVE_COUNT][WIN16_PATH_SIZE];
     uint8_t current_drive;
@@ -112,6 +127,9 @@ struct xxemul_win16 {
     struct win16_child_window *child_windows;
     struct win16_window_creation *window_creation;
     struct win16_window_call *window_calls;
+    struct win16_hook *hooks;
+    struct win16_hook_call *hook_calls;
+    uint32_t next_hook;
     uint16_t next_window_class;
     uint16_t window_extra_size;
     uint16_t window_focus, window_active;
@@ -121,7 +139,7 @@ struct xxemul_win16 {
     uint8_t proc_thunks[WIN16_PROC_THUNK_COUNT];
     struct win16_property *window_properties;
     struct win16_local_block *local_blocks;
-    uint16_t heap_start;
+    uint16_t heap_start, next_local_handle;
 };
 
 xxemul *xxemul_load_win16_ne(const uint8_t *image, size_t size, xxemul_status *status);
@@ -153,9 +171,19 @@ xxemul_status win16_read_profile_integer(const xxemul_win16 *process, const uint
 xxemul_status win16_write_profile_string(const xxemul_win16 *process, const uint8_t *args, uint32_t *value);
 
 uint16_t win16_selector(unsigned slot);
+uint16_t win16_task_handle(const xxemul_win16 *process);
+
+/* Preserve the root task's existing handles and keep concurrent tasks' HWNDs distinct. */
+static inline uint16_t win16_task_window(const xxemul_win16 *process, uint16_t local_handle)
+{
+    return (uint16_t)(process->task_depth * WIN16_TASK_WINDOW_SPAN + local_handle);
+}
+
+int win16_dynamic_slot_available(const xxemul_win16 *process, unsigned slot);
 uint8_t *win16_slot_memory(const xxemul_win16 *process, unsigned slot);
 void win16_set_descriptor(xxemul_win16 *process, unsigned slot, uint32_t size, int code);
 int win16_load_register(xxemul_win16 *process, unsigned reg, uint16_t selector);
+int win16_guest_code(const xxemul_win16 *process, uint32_t address);
 int win16_bind_import(xxemul_win16 *process, const char *module, const char *name, uint16_t ordinal, uint16_t *selector, uint16_t *offset);
 
 static inline uint16_t win16_u16(const uint8_t *bytes)

@@ -11,22 +11,27 @@ enum {
     NE_ITERATED = 0x0008,
     NE_RELOCATIONS = 0x0100,
     NE_32BIT_SEGMENT = 0x2000,
-    NE_UNSUPPORTED_MODULE = 0xa810 /* DLL, linker error, self-loading, or Win32 */
+    NE_MULTIPLE_DATA = 0x0002,
+    NE_LIBRARY = 0x8000,
+    NE_UNSUPPORTED_MODULE = 0x2810, /* Linker error, self-loading, or Win32. */
+    NE_ORDINAL_COUNT = 65536
 };
 
 typedef struct ne_segment {
     uint32_t minimum, length, allocated;
     uint16_t flags;
-    size_t file_offset;
+    size_t file_offset, initialized;
 } ne_segment;
 
 typedef struct ne_image {
     const uint8_t *bytes;
     size_t size, header, names, names_end, modules;
     size_t entry_table, entries_end;
-    unsigned segment_count, module_count;
+    unsigned segment_count, module_count, first_slot, cs, ss, data_segment;
+    uint16_t ip, sp, heap, stack;
     ne_segment segment[NE_MAX_SEGMENTS];
     uint32_t *entries;
+    uint8_t *entry_flags;
 } ne_image;
 
 static int within(size_t total, size_t offset, size_t count)
@@ -34,9 +39,9 @@ static int within(size_t total, size_t offset, size_t count)
     return offset <= total && count <= total - offset;
 }
 
-static unsigned image_slot(unsigned segment)
+static unsigned image_slot(const ne_image *ne, unsigned segment)
 {
-    return WIN16_FIRST_IMAGE_SLOT + segment - 1u;
+    return ne->first_slot + segment - 1u;
 }
 
 static int read_name(const ne_image *ne, uint16_t offset, char *out, size_t capacity)
@@ -57,7 +62,7 @@ static int read_entries(ne_image *ne)
     while (at < ne->entries_end) {
         unsigned count = ne->bytes[at++];
         if (!count) return 1;
-        if (at >= ne->entries_end || count > 65536u - ordinal) return 0;
+        if (at >= ne->entries_end || count > NE_ORDINAL_COUNT - ordinal) return 0;
         unsigned fixed = ne->bytes[at++];
         if (!fixed) {
             ordinal += count;
@@ -70,6 +75,7 @@ static int read_entries(ne_image *ne)
             uint16_t offset = win16_u16(ne->bytes + at + (fixed == 0xffu ? 4u : 1u));
             if (!segment || segment > ne->segment_count || offset >= ne->segment[segment - 1u].allocated) return 0;
             ne->entries[ordinal] = (uint32_t)segment << 16u | offset;
+            if (ne->entry_flags) ne->entry_flags[ordinal] = ne->bytes[at];
         }
     }
     return 1;
@@ -103,7 +109,7 @@ static int resolve_target(xxemul_win16 *process, const ne_image *ne, const uint8
             second = (uint16_t)target;
         }
         if (!segment || segment > ne->segment_count || second >= ne->segment[segment - 1u].allocated) return 0;
-        *selector = win16_selector(image_slot(segment));
+        *selector = win16_selector(image_slot(ne, segment));
         *offset = second;
         return 1;
     }
@@ -154,7 +160,7 @@ static xxemul_status relocate_segment(xxemul_win16 *process, const ne_image *ne,
     unsigned count = win16_u16(ne->bytes + at);
     at += 2u;
     if (!within(ne->size, at, count * 8u)) return XXEMUL_STATUS_INVALID_IMAGE;
-    uint8_t *data = win16_slot_memory(process, image_slot(index + 1u));
+    uint8_t *data = win16_slot_memory(process, image_slot(ne, index + 1u));
     for (unsigned i = 0; i < count; ++i, at += 8u) {
         const uint8_t *record = ne->bytes + at;
         if ((record[1] & 3u) == 3u) {
@@ -177,8 +183,9 @@ static xxemul_status relocate_segment(xxemul_win16 *process, const ne_image *ne,
         }
         if (!resolve_target(process, ne, record, &selector, &offset)) return XXEMUL_STATUS_INVALID_IMAGE;
         do {
-            size_t need = !additive && width < 2u ? 2u : width;
-            if (!*budget || !within(initialized, source, need)) return XXEMUL_STATUS_INVALID_IMAGE;
+            /* A chain link is stored in the image. Its relocated value may extend into the zero-filled segment tail. */
+            if (!*budget || !within(segment->allocated, source, width) ||
+                (!additive && !within(initialized, source, 2u))) return XXEMUL_STATUS_INVALID_IMAGE;
             --*budget;
             uint8_t *place = data + source;
             uint16_t next = additive ? 0xffffu : win16_u16(place);
@@ -204,43 +211,44 @@ static xxemul_status relocate_segment(xxemul_win16 *process, const ne_image *ne,
     return XXEMUL_STATUS_OK;
 }
 
-xxemul *xxemul_load_win16_ne(const uint8_t *image, size_t size, xxemul_status *status)
+static xxemul_status read_image(ne_image *ne, const uint8_t *image, size_t size, int library)
 {
-    ne_image ne = {0};
-    xxemul *cpu = NULL;
-    xxemul_win16 *process = NULL;
-    *status = XXEMUL_STATUS_INVALID_IMAGE;
-    if (size < 64u || memcmp(image, "MZ", 2u)) return NULL;
-    ne.header = win16_u32(image + 0x3cu);
-    if (ne.header < 64u || !within(size, ne.header, NE_HEADER_SIZE) || memcmp(image + ne.header, "NE", 2u)) return NULL;
-    const uint8_t *header = image + ne.header;
-    if (header[0x36u] != 2u || (win16_u16(header + 0x0cu) & NE_UNSUPPORTED_MODULE)) {
-        *status = XXEMUL_STATUS_UNSUPPORTED_SEGMENTED_IMAGE;
-        return NULL;
-    }
-    ne.bytes = image;
-    ne.size = size;
-    ne.segment_count = win16_u16(header + 0x1cu);
-    ne.module_count = win16_u16(header + 0x1eu);
-    size_t segment_table = ne.header + win16_u16(header + 0x22u);
-    ne.modules = ne.header + win16_u16(header + 0x28u);
-    ne.names = ne.header + win16_u16(header + 0x2au);
-    ne.entry_table = ne.header + win16_u16(header + 4u);
+    if (size < 64u || memcmp(image, "MZ", 2u)) return XXEMUL_STATUS_INVALID_IMAGE;
+    ne->header = win16_u32(image + 0x3cu);
+    if (ne->header < 64u || !within(size, ne->header, NE_HEADER_SIZE) || memcmp(image + ne->header, "NE", 2u))
+        return XXEMUL_STATUS_INVALID_IMAGE;
+    const uint8_t *header = image + ne->header;
+    uint16_t flags = win16_u16(header + 0x0cu);
+    if (header[0x36u] != 2u || (flags & NE_UNSUPPORTED_MODULE) || !!(flags & NE_LIBRARY) != library ||
+        (library && (flags & NE_MULTIPLE_DATA))) return XXEMUL_STATUS_UNSUPPORTED_SEGMENTED_IMAGE;
+    ne->bytes = image;
+    ne->size = size;
+    ne->segment_count = win16_u16(header + 0x1cu);
+    ne->module_count = win16_u16(header + 0x1eu);
+    size_t segment_table = ne->header + win16_u16(header + 0x22u);
+    ne->modules = ne->header + win16_u16(header + 0x28u);
+    ne->names = ne->header + win16_u16(header + 0x2au);
+    ne->entry_table = ne->header + win16_u16(header + 4u);
     uint16_t entry_length = win16_u16(header + 6u);
-    ne.entries_end = ne.entry_table + entry_length;
-    size_t names_end = ne.entry_table > ne.names ? ne.entry_table : size;
+    ne->entries_end = ne->entry_table + entry_length;
+    size_t names_end = ne->entry_table > ne->names ? ne->entry_table : size;
     unsigned shift = win16_u16(header + 0x32u);
     if (!shift) shift = 9u;
-    unsigned data_segment = win16_u16(header + 0x0eu), cs = win16_u16(header + 0x16u), ss = win16_u16(header + 0x1au);
-    uint16_t ip = win16_u16(header + 0x14u), sp = win16_u16(header + 0x18u);
-    uint16_t heap = win16_u16(header + 0x10u), stack = win16_u16(header + 0x12u);
-    if (!ss) ss = data_segment;
-    if (!ne.segment_count || ne.segment_count > NE_MAX_SEGMENTS || !cs || cs > ne.segment_count || ss > ne.segment_count ||
-        data_segment > ne.segment_count || shift > 16u || segment_table < ne.header + NE_HEADER_SIZE ||
-        !within(size, segment_table, ne.segment_count * 8u) || !within(size, ne.modules, ne.module_count * 2u) ||
-        !within(size, ne.entry_table, entry_length) || ne.names > size) return NULL;
-    for (unsigned i = 0; i < ne.segment_count; ++i) {
-        ne_segment *segment = &ne.segment[i];
+    ne->data_segment = win16_u16(header + 0x0eu);
+    ne->cs = win16_u16(header + 0x16u);
+    ne->ss = win16_u16(header + 0x1au);
+    ne->ip = win16_u16(header + 0x14u);
+    ne->sp = win16_u16(header + 0x18u);
+    ne->heap = win16_u16(header + 0x10u);
+    ne->stack = win16_u16(header + 0x12u);
+    if (!library && !ne->ss) ne->ss = ne->data_segment;
+    if (!ne->segment_count || ne->segment_count > NE_MAX_SEGMENTS || ne->cs > ne->segment_count || ne->ss > ne->segment_count ||
+        (!ne->cs && (!library || ne->ip)) || (library && (ne->ss || ne->sp || ne->stack || (!ne->data_segment && ne->heap))) ||
+        ne->data_segment > ne->segment_count || shift > 16u || segment_table < ne->header + NE_HEADER_SIZE ||
+        !within(size, segment_table, ne->segment_count * 8u) || !within(size, ne->modules, ne->module_count * 2u) ||
+        !within(size, ne->entry_table, entry_length) || ne->names > size) return XXEMUL_STATUS_INVALID_IMAGE;
+    for (unsigned i = 0; i < ne->segment_count; ++i) {
+        ne_segment *segment = &ne->segment[i];
         const uint8_t *record = image + segment_table + i * 8u;
         segment->minimum = win16_u16(record + 6u);
         if (!segment->minimum) segment->minimum = WIN16_SEGMENT_SIZE;
@@ -249,28 +257,227 @@ xxemul *xxemul_load_win16_ne(const uint8_t *image, size_t size, xxemul_status *s
         if (segment->file_offset) {
             segment->length = win16_u16(record + 2u);
             if (!segment->length) segment->length = segment->minimum;
-            if (!within(size, segment->file_offset, segment->length)) return NULL;
+            if (!within(size, segment->file_offset, segment->length)) return XXEMUL_STATUS_INVALID_IMAGE;
             if (segment->file_offset < names_end) names_end = segment->file_offset;
-        } else if (segment->flags & (NE_ITERATED | NE_RELOCATIONS)) return NULL;
-        if (segment->flags & NE_32BIT_SEGMENT) {
-            *status = XXEMUL_STATUS_UNSUPPORTED_SEGMENTED_IMAGE;
-            return NULL;
-        }
+        } else if (segment->flags & (NE_ITERATED | NE_RELOCATIONS)) return XXEMUL_STATUS_INVALID_IMAGE;
+        if (segment->flags & NE_32BIT_SEGMENT) return XXEMUL_STATUS_UNSUPPORTED_SEGMENTED_IMAGE;
         segment->allocated = segment->minimum;
         if (!(segment->flags & NE_ITERATED) && segment->length > segment->allocated) segment->allocated = segment->length;
-        if (i + 1u == ss) {
-            if (!sp && segment->allocated + stack > WIN16_SEGMENT_SIZE) return NULL;
-            if (sp > segment->allocated) segment->allocated = sp;
-            else if (!sp) segment->allocated += stack;
+        if (i + 1u == ne->ss) {
+            if (!ne->sp && segment->allocated + ne->stack > WIN16_SEGMENT_SIZE) return XXEMUL_STATUS_INVALID_IMAGE;
+            if (ne->sp > segment->allocated) segment->allocated = ne->sp;
+            else if (!ne->sp) segment->allocated += ne->stack;
         }
-        if (i + 1u == data_segment) segment->allocated += heap;
-        if (segment->allocated > WIN16_SEGMENT_SIZE) return NULL;
+        if (i + 1u == ne->data_segment) segment->allocated += ne->heap;
+        if (segment->allocated > WIN16_SEGMENT_SIZE) return XXEMUL_STATUS_INVALID_IMAGE;
     }
-    ne.names_end = names_end;
-    if ((ne.module_count && ne.names >= ne.names_end) || (ne.segment[cs - 1u].flags & NE_DATA) ||
-        ip >= ne.segment[cs - 1u].allocated || (ss && !(ne.segment[ss - 1u].flags & NE_DATA)) ||
-        (data_segment && !(ne.segment[data_segment - 1u].flags & NE_DATA))) return NULL;
-    ne.entries = calloc(65536u, sizeof(*ne.entries));
+    ne->names_end = names_end;
+    if ((ne->module_count && ne->names >= ne->names_end) ||
+        (ne->cs && ((ne->segment[ne->cs - 1u].flags & NE_DATA) || ne->ip >= ne->segment[ne->cs - 1u].allocated)) ||
+        (ne->ss && !(ne->segment[ne->ss - 1u].flags & NE_DATA)) ||
+        (ne->data_segment && !(ne->segment[ne->data_segment - 1u].flags & NE_DATA))) return XXEMUL_STATUS_INVALID_IMAGE;
+    return XXEMUL_STATUS_OK;
+}
+
+static xxemul_status map_segments(xxemul_win16 *process, ne_image *ne)
+{
+    for (unsigned i = 0; i < ne->segment_count; ++i) {
+        ne_segment *segment = &ne->segment[i];
+        unsigned slot = image_slot(ne, i + 1u);
+        win16_set_descriptor(process, slot, segment->allocated, !(segment->flags & NE_DATA));
+        uint8_t *destination = win16_slot_memory(process, slot);
+        memset(destination, 0, segment->allocated);
+        if (!segment->file_offset) continue;
+        const uint8_t *source = ne->bytes + segment->file_offset;
+        segment->initialized = segment->length;
+        if (segment->flags & NE_ITERATED) {
+            if (!unpack_iterations(destination, segment->allocated, source, segment->length, &segment->initialized))
+                return XXEMUL_STATUS_INVALID_IMAGE;
+        } else memcpy(destination, source, segment->length);
+    }
+    return XXEMUL_STATUS_OK;
+}
+
+static xxemul_status apply_relocations(xxemul_win16 *process, const ne_image *ne)
+{
+    size_t budget = (size_t)ne->segment_count * WIN16_SEGMENT_SIZE;
+    for (unsigned i = 0; i < ne->segment_count; ++i) {
+        const ne_segment *segment = &ne->segment[i];
+        if (segment->flags & NE_RELOCATIONS) {
+            xxemul_status status = relocate_segment(process, ne, i, segment->initialized, &budget);
+            if (status != XXEMUL_STATUS_OK) return status;
+        }
+    }
+    return XXEMUL_STATUS_OK;
+}
+
+static unsigned free_library_slots(const xxemul_win16 *process, unsigned count)
+{
+    unsigned available = 0;
+    unsigned end = process->first_dynamic_slot + WIN16_DYNAMIC_SEGMENTS;
+    for (unsigned slot = process->first_dynamic_slot; slot < end; ++slot) {
+        if (!win16_dynamic_slot_available(process, slot)) available = 0;
+        else if (++available == count) return slot + 1u - count;
+    }
+    return 0;
+}
+
+static xxemul_status read_library_names(const ne_image *ne, win16_library *library, size_t at, size_t end, int resident)
+{
+    if (at >= end || end > ne->size) return XXEMUL_STATUS_INVALID_IMAGE;
+    int module_name = resident;
+    while (at < end) {
+        unsigned length = ne->bytes[at++];
+        if (!length) return module_name ? XXEMUL_STATUS_INVALID_IMAGE : XXEMUL_STATUS_OK;
+        if (!within(end, at, length + 2u) || memchr(ne->bytes + at, 0, length)) return XXEMUL_STATUS_INVALID_IMAGE;
+        uint16_t ordinal = win16_u16(ne->bytes + at + length);
+        if (module_name) {
+            if (ordinal || length >= sizeof(library->name)) return XXEMUL_STATUS_INVALID_IMAGE;
+            memcpy(library->name, ne->bytes + at, length);
+            library->name[length] = 0;
+            module_name = 0;
+        } else if (ordinal) {
+            if (!ne->entries[ordinal]) return XXEMUL_STATUS_INVALID_IMAGE;
+            if (ne->entry_flags[ordinal] & 1u) {
+                win16_library_export_name *entry = malloc(sizeof(*entry));
+                if (!entry) return XXEMUL_STATUS_OUT_OF_MEMORY;
+                memcpy(entry->name, ne->bytes + at, length);
+                entry->name[length] = 0;
+                entry->ordinal = ordinal;
+                entry->next = library->export_names;
+                library->export_names = entry;
+            }
+        }
+        at += length + 2u;
+    }
+    return XXEMUL_STATUS_INVALID_IMAGE;
+}
+
+static void fix_library_prologues(xxemul_win16 *process, const ne_image *ne, uint16_t data_selector)
+{
+    if (!data_selector) return;
+    for (unsigned ordinal = 1u; ordinal < NE_ORDINAL_COUNT; ++ordinal) {
+        uint32_t entry = ne->entries[ordinal];
+        if (!entry || !(ne->entry_flags[ordinal] & 2u)) continue;
+        unsigned segment = entry >> 16u;
+        uint16_t offset = (uint16_t)entry;
+        const ne_segment *section = &ne->segment[segment - 1u];
+        if ((section->flags & NE_DATA) || !within(section->initialized, offset, 3u)) continue;
+        uint8_t *code = win16_slot_memory(process, image_slot(ne, segment)) + offset;
+        /* The linker marks an export that needs the library's shared DGROUP.
+           Replace MOV AX,DS / NOP or PUSH DS / POP AX / NOP by MOV AX,DGROUP. */
+        uint16_t first = win16_u16(code);
+        if (code[2] == 0x90u && (first == 0xd88cu || first == 0x581eu)) {
+            code[0] = 0xb8u;
+            win16_put16(code + 1u, data_selector);
+        }
+    }
+}
+
+void win16_ne_unmap_library(xxemul_win16 *process, win16_library *library)
+{
+    for (unsigned i = 0; i < library->segment_count; ++i) {
+        unsigned slot = library->first_slot + i;
+        win16_set_descriptor(process, slot, 0u, 0);
+        memset(win16_slot_memory(process, slot), 0, WIN16_SEGMENT_SIZE);
+    }
+    library->first_slot = library->segment_count = 0u;
+    library->data_selector = library->init_selector = library->init_ip = 0u;
+    library->heap_size = library->heap_start = library->heap_limit = 0u;
+    while (library->export_names) {
+        win16_library_export_name *entry = library->export_names;
+        library->export_names = entry->next;
+        free(entry);
+    }
+    free(library->exports);
+    library->exports = NULL;
+    xxemul_win16_resources_free(library->resources);
+    library->resources = NULL;
+}
+
+xxemul_status win16_ne_map_library(xxemul_win16 *process, const uint8_t *image, size_t size, win16_library *library)
+{
+    if (!process || !image || !library || library->segment_count || library->exports || library->export_names || library->resources)
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    ne_image ne = {0};
+    xxemul_status status = read_image(&ne, image, size, 1);
+    if (status != XXEMUL_STATUS_OK) return status;
+    ne.first_slot = free_library_slots(process, ne.segment_count);
+    if (!ne.first_slot) return XXEMUL_STATUS_OUT_OF_MEMORY;
+
+    const uint8_t *header = image + ne.header;
+    const size_t resident = ne.header + win16_u16(header + 0x26u);
+    const size_t nonresident = win16_u32(header + 0x2cu);
+    const size_t nonresident_size = win16_u16(header + 0x20u);
+    size_t import_count = process->import_count;
+    ne.entries = calloc(NE_ORDINAL_COUNT, sizeof(*ne.entries));
+    ne.entry_flags = calloc(NE_ORDINAL_COUNT, sizeof(*ne.entry_flags));
+    status = XXEMUL_STATUS_OUT_OF_MEMORY;
+    if (!ne.entries || !ne.entry_flags) goto fail;
+    status = XXEMUL_STATUS_INVALID_IMAGE;
+    if (!read_entries(&ne) || resident < ne.header + NE_HEADER_SIZE ||
+        !within(size, nonresident, nonresident_size)) goto fail;
+    status = read_library_names(&ne, library, resident, ne.modules, 1);
+    if (status != XXEMUL_STATUS_OK) goto fail;
+    if (nonresident_size) {
+        status = read_library_names(&ne, library, nonresident, nonresident + nonresident_size, 0);
+        if (status != XXEMUL_STATUS_OK) goto fail;
+    }
+    status = xxemul_win16_resources_read(image, size, ne.header, &library->resources);
+    if (status != XXEMUL_STATUS_OK) goto fail;
+
+    library->first_slot = ne.first_slot;
+    library->segment_count = ne.segment_count;
+    if (ne.data_segment) {
+        library->data_selector = win16_selector(image_slot(&ne, ne.data_segment));
+        library->heap_size = ne.heap;
+        if (ne.heap) {
+            uint32_t allocated = ne.segment[ne.data_segment - 1u].allocated;
+            library->heap_start = (uint16_t)(allocated - ne.heap);
+            library->heap_limit = (uint16_t)(allocated - 1u);
+        }
+    }
+    if (ne.cs) {
+        library->init_selector = win16_selector(image_slot(&ne, ne.cs));
+        library->init_ip = ne.ip;
+    }
+    status = map_segments(process, &ne);
+    if (status != XXEMUL_STATUS_OK) goto fail;
+    fix_library_prologues(process, &ne, library->data_selector);
+    status = apply_relocations(process, &ne);
+    if (status != XXEMUL_STATUS_OK) goto fail;
+    for (unsigned ordinal = 1u; ordinal < NE_ORDINAL_COUNT; ++ordinal) {
+        uint32_t entry = ne.entries[ordinal];
+        ne.entries[ordinal] = (entry && (ne.entry_flags[ordinal] & 1u)) ?
+            (uint32_t)win16_selector(image_slot(&ne, entry >> 16u)) << 16u | (uint16_t)entry : 0u;
+    }
+    library->exports = ne.entries;
+    free(ne.entry_flags);
+    return XXEMUL_STATUS_OK;
+
+fail:
+    process->import_count = import_count;
+    free(ne.entries);
+    free(ne.entry_flags);
+    win16_ne_unmap_library(process, library);
+    library->name[0] = 0;
+    return status;
+}
+
+xxemul *xxemul_load_win16_ne(const uint8_t *image, size_t size, xxemul_status *status)
+{
+    ne_image ne = {0};
+    xxemul *cpu = NULL;
+    xxemul_win16 *process = NULL;
+    *status = read_image(&ne, image, size, 0);
+    if (*status != XXEMUL_STATUS_OK) return NULL;
+    *status = XXEMUL_STATUS_INVALID_IMAGE;
+    ne.first_slot = WIN16_FIRST_IMAGE_SLOT;
+    const uint8_t *header = image + ne.header;
+    const unsigned data_segment = ne.data_segment, cs = ne.cs, ss = ne.ss;
+    const uint16_t ip = ne.ip, heap = ne.heap, stack = ne.stack;
+    uint16_t sp = ne.sp;
+    ne.entries = calloc(NE_ORDINAL_COUNT, sizeof(*ne.entries));
     if (!ne.entries) { *status = XXEMUL_STATUS_OUT_OF_MEMORY; return NULL; }
     if (!read_entries(&ne)) goto fail;
     unsigned dynamic = WIN16_FIRST_IMAGE_SLOT + ne.segment_count;
@@ -282,7 +489,7 @@ xxemul *xxemul_load_win16_ne(const uint8_t *image, size_t size, xxemul_status *s
     cpu->win16 = process;
     process->cpu = cpu;
     process->first_dynamic_slot = dynamic;
-    process->instance_slot = data_segment ? image_slot(data_segment) : WIN16_STACK_SLOT;
+    process->instance_slot = data_segment ? image_slot(&ne, data_segment) : WIN16_STACK_SLOT;
     process->resource_status = xxemul_win16_resources_read(image, size, ne.header, &process->resources);
     if (process->resource_status == XXEMUL_STATUS_OUT_OF_MEMORY) { *status = process->resource_status; goto fail; }
     size_t names = ne.header + win16_u16(header + 0x26u);
@@ -304,22 +511,11 @@ xxemul *xxemul_load_win16_ne(const uint8_t *image, size_t size, xxemul_status *s
     win16_set_descriptor(process, WIN16_PSP_SLOT, 256u, 0);
     win16_set_descriptor(process, WIN16_ENV_SLOT, 1024u, 0);
     win16_set_descriptor(process, WIN16_STACK_SLOT, WIN16_SEGMENT_SIZE, 0);
-    size_t budget = (size_t)ne.segment_count * WIN16_SEGMENT_SIZE;
+    *status = map_segments(process, &ne);
+    if (*status != XXEMUL_STATUS_OK) goto fail;
+    *status = apply_relocations(process, &ne);
+    if (*status != XXEMUL_STATUS_OK) goto fail;
     *status = XXEMUL_STATUS_INVALID_IMAGE;
-    for (unsigned i = 0; i < ne.segment_count; ++i) {
-        const ne_segment *segment = &ne.segment[i];
-        win16_set_descriptor(process, image_slot(i + 1u), segment->allocated, !(segment->flags & NE_DATA));
-        if (!segment->file_offset) continue;
-        uint8_t *destination = win16_slot_memory(process, image_slot(i + 1u));
-        size_t initialized = segment->length;
-        if (segment->flags & NE_ITERATED) {
-            if (!unpack_iterations(destination, segment->allocated, image + segment->file_offset, segment->length, &initialized)) goto fail;
-        } else memcpy(destination, image + segment->file_offset, segment->length);
-        if (segment->flags & NE_RELOCATIONS) {
-            xxemul_status relocated = relocate_segment(process, &ne, i, initialized, &budget);
-            if (relocated != XXEMUL_STATUS_OK) { *status = relocated; goto fail; }
-        }
-    }
     if (!sp) {
         uint32_t top = ss ? ne.segment[ss - 1u].allocated - (ss == data_segment ? heap : 0u) : 0xfffcu;
         sp = (uint16_t)(top & ~UINT32_C(1));
@@ -330,8 +526,8 @@ xxemul *xxemul_load_win16_ne(const uint8_t *image, size_t size, xxemul_status *s
     process->heap_start = process->local_next =
         data_segment ? (uint16_t)(ne.segment[data_segment - 1u].allocated - heap) : 0u;
     process->heap_limit = data_segment && heap ? (uint16_t)(ne.segment[data_segment - 1u].allocated - 1u) : 0u;
-    const unsigned stack_slot = ss ? image_slot(ss) : WIN16_STACK_SLOT;
-    if (!win16_load_register(process, XXEMUL_X86_CS, win16_selector(image_slot(cs))) ||
+    const unsigned stack_slot = ss ? image_slot(&ne, ss) : WIN16_STACK_SLOT;
+    if (!win16_load_register(process, XXEMUL_X86_CS, win16_selector(image_slot(&ne, cs))) ||
         !win16_load_register(process, XXEMUL_X86_SS, win16_selector(stack_slot)) ||
         !win16_load_register(process, XXEMUL_X86_DS, win16_selector(process->instance_slot)) ||
         !win16_load_register(process, XXEMUL_X86_ES, win16_selector(WIN16_PSP_SLOT)) ||

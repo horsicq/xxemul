@@ -207,6 +207,8 @@ endif()
 if(XXEMUL_ENABLE_WIN16)
     target_sources(xxemul PRIVATE src/platforms/win16/xxemul_win16_ne.c
         src/platforms/win16/xxemul_win16.c src/platforms/win16/xxemul_win16_exec.c
+        src/platforms/win16/xxemul_win16_library.c
+        src/platforms/win16/xxemul_win16_hooks.c
         src/platforms/win16/xxemul_win16_find.c src/platforms/win16/xxemul_win16_resources.c
         src/platforms/win16/xxemul_win16_dialogs.c src/platforms/win16/xxemul_win16_messages.c
         src/platforms/win16/xxemul_win16_gdi.c

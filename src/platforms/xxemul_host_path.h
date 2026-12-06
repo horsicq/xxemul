@@ -24,6 +24,7 @@ int xxemul_host_path_kind(const char *path);
 struct xx_io_device *xxemul_host_file_open(const char *path, const char *mode);
 int xxemul_host_file_remove(const char *path);
 int xxemul_host_directory_create(const char *path);
+int xxemul_host_directory_remove(const char *path);
 int xxemul_host_file_rename(const char *source, const char *destination);
 int xxemul_host_file_replace(const char *source, const char *destination, int overwrite);
 int xxemul_host_file_dos_attributes(const char *path, uint16_t *attributes, int set);
