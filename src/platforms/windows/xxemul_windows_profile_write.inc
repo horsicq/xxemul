@@ -1,12 +1,5 @@
 /* ANSI private-profile updates stay in the guest filesystem. */
-static int win_profile_name_equal(const char *begin, const char *end, const char *name)
-{
-    while (begin < end && (*begin == ' ' || *begin == '\t')) ++begin;
-    while (begin < end && (end[-1] == ' ' || end[-1] == '\t')) --end;
-    for (; begin < end && *name; ++begin, ++name)
-        if (tolower((unsigned char)*begin) != tolower((unsigned char)*name)) return 0;
-    return begin == end && !*name;
-}
+#include "../xxemul_profile_edit.h"
 
 static int win_profile_replace(const char *path, const char *data, size_t size)
 {
@@ -37,8 +30,7 @@ static xxemul_status win_private_profile_write(xxemul_windows *process, const ui
 {
     char guest[1024], path[2048], section[256], key[256];
     char *value = NULL, *contents = NULL, *output = NULL;
-    const char *text;
-    size_t value_length = 0u, length, section_start, section_end, key_start, key_end, start, end, size;
+    size_t value_length = 0u, size;
     xxemul_status status = XXEMUL_STATUS_OK;
 
     if (!arg[0] && !arg[1] && !arg[2]) return XXEMUL_STATUS_OK; /* No cached profile state. */
@@ -67,64 +59,16 @@ static xxemul_status win_private_profile_write(xxemul_windows *process, const ui
     }
     status = win_profile_load(process, arg[3], 0, &contents);
     if (status != XXEMUL_STATUS_OK || (!contents && process->last_error != 2u)) goto done;
-    text = contents ? contents : "";
-    length = strlen(text);
-    section_start = section_end = key_start = key_end = length;
-    for (size_t offset = 0u; offset < length;) {
-        size_t next = offset + strcspn(text + offset, "\n");
-        const char *line = text + offset, *limit = text + next;
-        next += next < length;
-        while (line < limit && (*line == ' ' || *line == '\t')) ++line;
-        while (line < limit && (limit[-1] == '\r' || limit[-1] == ' ' || limit[-1] == '\t')) --limit;
-        if (limit - line >= 2 && *line == '[' && limit[-1] == ']') {
-            if (section_start != length) {
-                section_end = offset;
-                break;
-            }
-            if (win_profile_name_equal(line + 1, limit - 1, section)) section_start = offset;
-        } else if (arg[1] && section_start != length && key_start == length && line < limit && *line != ';' && *line != '#') {
-            const char *equals = memchr(line, '=', (size_t)(limit - line));
-            if (equals && win_profile_name_equal(line, equals, key)) {
-                key_start = offset;
-                key_end = next;
-            }
-        }
-        offset = next;
+    switch (xxemul_profile_edit_text(contents ? contents : "", section, arg[1] ? key : NULL,
+                                    value, WIN_PROFILE_MAX, &output, &size)) {
+        case XXEMUL_PROFILE_UNCHANGED: *result = 1u; break;
+        case XXEMUL_PROFILE_TOO_LARGE: process->last_error = 112u; break;
+        case XXEMUL_PROFILE_NO_MEMORY: status = XXEMUL_STATUS_OUT_OF_MEMORY; break;
+        case XXEMUL_PROFILE_CHANGED:
+            if (win_profile_replace(path, output, size)) *result = 1u;
+            else process->last_error = 5u;
+            break;
     }
-    if (!value && (section_start == length || (arg[1] && key_start == length))) {
-        *result = 1u;
-        goto done;
-    }
-    if (!arg[1]) {
-        start = section_start;
-        end = section_end;
-    } else if (key_start != length) {
-        start = key_start;
-        end = key_end;
-    } else {
-        start = end = section_end;
-    }
-    size = length - (end - start);
-    if (value && start && text[start - 1u] != '\n') size += 2u;
-    if (value && section_start == length) size += strlen(section) + 4u;
-    if (value) size += strlen(key) + value_length + 3u;
-    if (size > WIN_PROFILE_MAX) {
-        process->last_error = 112u;
-        goto done;
-    }
-    output = (char *)malloc(size + 1u);
-    if (!output) {
-        status = XXEMUL_STATUS_OUT_OF_MEMORY;
-        goto done;
-    }
-    memcpy(output, text, start);
-    size_t at = start;
-    if (value && start && text[start - 1u] != '\n') at += (size_t)snprintf(output + at, size + 1u - at, "\r\n");
-    if (value && section_start == length) at += (size_t)snprintf(output + at, size + 1u - at, "[%s]\r\n", section);
-    if (value) at += (size_t)snprintf(output + at, size + 1u - at, "%s=%s\r\n", key, value);
-    memcpy(output + at, text + end, length - end);
-    if (win_profile_replace(path, output, size)) *result = 1u;
-    else process->last_error = 5u;
 done:
     free(value);
     free(contents);

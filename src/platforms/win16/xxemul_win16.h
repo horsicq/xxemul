@@ -18,6 +18,7 @@ enum {
     WIN16_STACK_SLOT = 4,
     WIN16_FIRST_IMAGE_SLOT = 5,
     WIN16_DYNAMIC_SEGMENTS = 32,
+    WIN16_X87_WAIT_INTERRUPT = 0x3d,
     WIN16_GATE_STRIDE = 4,
     WIN16_PROC_THUNK_BASE = 0xf000,
     WIN16_PROC_THUNK_SIZE = 8,
@@ -62,12 +63,20 @@ struct xxemul_win16 {
     char module_name[256];
     uint8_t segment_locks[WIN16_GDT_SLOTS];
     uint32_t dos_vectors[256];
+    uint32_t x87_exception_handler;
     win16_resources *resources;
     xxemul_status resource_status;
+    struct {
+        uint16_t resource, references, segments, owner;
+    } loaded_resources[WIN16_DYNAMIC_SEGMENTS];
     xxemul_win16_dialog window;
     uint32_t window_procedure;
     int32_t window_x, window_y, window_width, window_height;
     uint16_t window_handle;
+    const struct win16_window_class *window_class;
+    char window_dialog_class[64];
+    uint16_t system_menu_handle, next_system_menu;
+    uint8_t system_menu_items[7];
     struct {
         const uint8_t *resource;
         uint32_t references;
@@ -81,6 +90,7 @@ struct xxemul_win16 {
     win16_bitmap bitmaps[WIN16_BITMAP_COUNT];
     win16_pen pens[WIN16_PEN_COUNT];
     struct win16_palette *palettes[WIN16_PALETTE_COUNT];
+    win16_font fonts[WIN16_FONT_COUNT];
     uint32_t display_palette[WIN16_PALETTE_ENTRIES];
     uint16_t display_palette_count;
     struct win16_invalid_window *invalid_windows;
@@ -121,19 +131,26 @@ int xxemul_win16_try_step(xxemul_win16 *process, xxemul_status *status);
 int xxemul_win16_cmos_io(xxemul_win16 *process, uint16_t port, int input, uint8_t *value);
 const char *xxemul_win16_symbol(const xxemul_win16 *process, uint64_t address);
 uint16_t xxemul_win16_exec_child(xxemul_win16 *process, const char *command, uint16_t show);
+uint16_t win16_shell_execute(xxemul_win16 *process, const char *file, const char *parameters, const char *directory,
+                            uint16_t show);
 int xxemul_win16_step_child(xxemul_win16 *process, xxemul_status *status);
 xxemul_win16 *xxemul_win16_focused_task(const xxemul *emulator);
 uint16_t win16_resolve_path(const xxemul_win16 *process, const char *path, char *host, size_t capacity, int mode);
 uint16_t win16_absolute_path(const xxemul_win16 *process, const char *path, char *absolute, size_t capacity);
+uint16_t win16_absolute_path_from(const xxemul_win16 *process, const char *path, const char *directory,
+                                 char *absolute, size_t capacity);
 const char *win16_directory_entry_name(const xxemul_win16 *process, unsigned drive, const char *host_directory, const char *name);
 uint16_t win16_find_first(xxemul_win16 *process, const char *path, uint16_t attrs, uint8_t record[43]);
 uint16_t win16_find_next(xxemul_win16 *process, uint8_t record[43]);
+uint16_t win16_find_visit(const xxemul_win16 *process, const char *path, uint16_t attrs,
+                          uint16_t (*visit)(void *, const char *, uint8_t), void *context);
 void win16_find_destroy(xxemul_win16 *process);
 void win16_clear_window_properties(xxemul_win16 *process);
 void win16_clear_window_state_for(xxemul_win16 *process, uint16_t handle);
 xxemul_status win16_format_guest(const xxemul_win16 *process, uint32_t destination, uint32_t format, uint32_t arguments, uint32_t *value);
 xxemul_status win16_read_profile_string(const xxemul_win16 *process, const uint8_t *args, uint32_t *value);
 xxemul_status win16_read_profile_integer(const xxemul_win16 *process, const uint8_t *args, uint32_t *value);
+xxemul_status win16_write_profile_string(const xxemul_win16 *process, const uint8_t *args, uint32_t *value);
 
 uint16_t win16_selector(unsigned slot);
 uint8_t *win16_slot_memory(const xxemul_win16 *process, unsigned slot);

@@ -66,6 +66,9 @@
 /* Per-worker TEBs occupy the reserved gap after modeled DLLs, before CRT data. */
 #define WIN_THREAD_TEB_OFFSET UINT64_C(0x1b0000)
 #define WIN_THREAD_TEB_STRIDE UINT64_C(0x2000)
+/* Main-thread stack reserve: match the 1 MB default of real Windows; 256 KB
+ * is exhausted by deep protector sleds (eXPressor 1.5) before they reach OEP. */
+#define WIN_MAIN_STACK_RESERVE UINT64_C(0x100000)
 #if WIN_THREAD_TEB_OFFSET + WIN_MAX_THREADS * WIN_THREAD_TEB_STRIDE > 0x1f0000u
 #error Worker TEB reservation overlaps the Windows CRT runtime data
 #endif
@@ -81,7 +84,11 @@
 #define WIN_MAX_HANDLES 64u
 #define WIN_ALLOCATION_BLOCK_SIZE 256u
 #define WIN_MAX_VECTORED_HANDLERS 64u
-#define WIN_MAX_SEH_DEPTH 32u
+/* eXPressor 1.5/1.6 (and likely other SEH-sled protectors) legitimately nest
+ * exception dispatches via per-trampoline handlers chained on the emulated
+ * stack; 32 concurrent dispatches is reachable mid-unpack, so keep room for
+ * deep but bounded nesting. */
+#define WIN_MAX_SEH_DEPTH 256u
 #define WIN_MAX_SEH_SEARCH 1024u
 #define WIN_SEH_NESTED_OFFSET UINT64_C(0x8f10)
 #define WIN_SEH_CALLBACK_PENDING ((xxemul_status)0x7fff0001)
@@ -4249,14 +4256,14 @@ static int win_prepare_runtime(xxemul_windows *process, const char *const *argum
     if (!win_loader_lists(process)) return 0;
 
     process->threads[0].stack_base = process->runtime_base;
-    process->threads[0].stack_limit = process->runtime_base - 0x40000u;
+    process->threads[0].stack_limit = process->runtime_base - WIN_MAIN_STACK_RESERVE;
     process->threads[0].seh_head = word_size == 4u ? UINT32_MAX : UINT64_MAX;
     if (!win_bootstrap_seh(process, &process->threads[0])) return 0;
 
     if (word_size == 4u) {
         if (!win_store(process, win_current_teb(process), 4u, process->threads[0].seh_head) ||
             !win_store(process, process->runtime_base + 0x04u, 4u, process->runtime_base) ||
-            !win_store(process, process->runtime_base + 0x08u, 4u, process->runtime_base - 0x40000u) ||
+            !win_store(process, process->runtime_base + 0x08u, 4u, process->runtime_base - WIN_MAIN_STACK_RESERVE) ||
             !win_store(process, process->runtime_base + 0x18u, 4u, process->runtime_base) ||
             !win_store(process, process->runtime_base + 0x2cu, 4u, process->threads[0].tls_array) || !win_store(process, process->runtime_base + 0x30u, 4u, peb) ||
             !win_store(process, peb + 0x08u, 4u, process->image_base) || !win_store(process, peb + 0x10u, 4u, params) ||
@@ -4266,7 +4273,7 @@ static int win_prepare_runtime(xxemul_windows *process, const char *const *argum
         if (emulator->arch == XXEMUL_ARCH_X86) emulator->x86.segment[XXEMUL_X86_FS] = 0x53u;
     } else {
         if (!win_store(process, process->runtime_base + 0x08u, 8u, process->runtime_base) ||
-            !win_store(process, process->runtime_base + 0x10u, 8u, process->runtime_base - 0x40000u) ||
+            !win_store(process, process->runtime_base + 0x10u, 8u, process->runtime_base - WIN_MAIN_STACK_RESERVE) ||
             !win_store(process, process->runtime_base + 0x30u, 8u, process->runtime_base) ||
             !win_store(process, process->runtime_base + 0x58u, 8u, process->threads[0].tls_array) || !win_store(process, process->runtime_base + 0x60u, 8u, peb) ||
             !win_store(process, peb + 0x10u, 8u, process->image_base) || !win_store(process, peb + 0x20u, 8u, params) ||
@@ -4422,7 +4429,7 @@ xxemul_windows *xxemul_windows_create(xxemul *emulator, const char *program_path
     (void)win_store(process, process->runtime_base + (win_word_size(emulator) == 8u ? 0x40u : 0x20u), win_word_size(emulator), 1u);
     (void)win_store(process, process->runtime_base + (win_word_size(emulator) == 8u ? 0x48u : 0x24u), win_word_size(emulator), 1u);
     process->heap_cursor = (emulator->region_address + image_size + 15u) & ~UINT64_C(15);
-    process->heap_limit = process->runtime_base - 0x40000u;
+    process->heap_limit = process->runtime_base - WIN_MAIN_STACK_RESERVE;
     process->console_attributes = 7u;
     process->process_affinity = 1u;
     process->console_input_mode = 7u;
@@ -11162,10 +11169,9 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
             flags = (uint32_t)arg[2];
         }
         if (module && !module->real) {
-            if (flags) {
-                process->last_error = 120u;
-                return XXEMUL_STATUS_OK;
-            }
+            /* Synthetic in-memory module: search-path flags (e.g. the Delphi
+             * RTL's LOAD_WITH_ALTERED_SEARCH_PATH) have no meaning here;
+             * accept and ignore them instead of failing the load. */
             *result = module->base;
             return XXEMUL_STATUS_OK;
         }
@@ -11178,7 +11184,9 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
             return XXEMUL_STATUS_OK;
         }
         *result = win_dll_load(process, text, flags);
-        if (!*result && process->last_error == 126u && win_loadable_module(process, text)) *result = win_module_handle(process, text);
+        /* Synthetic modules have no host file: route both "not found" (126)
+         * and "flags not supported" (120) into the synthetic catalogue. */
+        if (!*result && (process->last_error == 126u || process->last_error == 120u) && win_loadable_module(process, text)) *result = win_module_handle(process, text);
         if (*result) {
             module = win_dll_at(process, *result);
             if (module && module->real && !module->initialized) {
@@ -15795,9 +15803,26 @@ static uint64_t win_seh_next_vectored(xxemul_windows *process, win_seh_frame *fr
 
 static int win_seh_x86_registration(xxemul_windows *process, uint64_t address, uint64_t *next, uint64_t *handler)
 {
-    uint64_t low, high;
-    if (!address || address == UINT32_MAX || (address & 3u) || !win_load(process, win_current_teb(process) + 4u, 4u, &high) ||
-        !win_load(process, win_current_teb(process) + 8u, 4u, &low) || high < low || high - low < 8u || address < low || address > high - 8u ||
+    uint64_t low, high, bottom;
+    win_thread_context *thread;
+    /* Registration-record alignment is deliberately NOT validated here:
+     * Yoda Crypter 1.3 / Yoda Protector 1.0b (and their yC stub class) install
+     * the final exception record at an esp that is only 2 mod 4 (a 66-prefixed
+     * 'pop word ptr fs:[ebx]' plus 'add esp,4' in the stub), and the
+     * contemporary Windows chain walk this stub targets accepts misaligned
+     * records as long as the slots themselves are readable and in-stack. The
+     * bounds and readability checks below still apply. */
+    if (!address || address == UINT32_MAX || !win_load(process, win_current_teb(process) + 4u, 4u, &high) ||
+        !win_load(process, win_current_teb(process) + 8u, 4u, &low))
+        return 0;
+    /* The engine does not model guard-page growth of StackLimit; protector
+     * sleds legitimately place registration records between the committed
+     * limit and the reserved allocation bottom, so bound the chain walk by
+     * the reserved stack region. The record reads below still enforce that
+     * the memory is actually mapped. */
+    thread = &process->threads[process->thread_current];
+    bottom = thread->stack_allocation && thread->stack_allocation < low ? thread->stack_allocation : (low >= 0x40000u ? low - 0x40000u : 0u);
+    if (high < bottom || high - bottom < 8u || address < bottom || address > high - 8u ||
         !win_load(process, address, 4u, next) || !win_load(process, address + 4u, 4u, handler))
         return 0;
     return *next == UINT32_MAX || !(*next & 3u);
@@ -16035,6 +16060,13 @@ static xxemul_status win_seh_begin(xxemul_windows *process, const xxemul_x86_sta
 static xxemul_status win_seh_secondary(xxemul_windows *process, win_seh_frame *frame, uint32_t code)
 {
     uint64_t record = frame->record;
+    /* A secondary failure raised while a secondary dispatch is already on top
+     * of the stack means the exception machinery itself keeps faulting (the
+     * classic case is a registration chain the engine cannot walk). Real
+     * Windows terminates the process at this point instead of recursing
+     * forever, so mirror that and never nest secondary dispatches. */
+    if (process->seh_depth && process->seh_frames[process->seh_depth - 1u].original_status == XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION)
+        return win_seh_terminate(process, code);
     return win_seh_begin(process, &process->emulator->x86, &process->emulator->arm, code, 1u, win_seh_ip(process), record, 0u, NULL,
                          XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, 1);
 }

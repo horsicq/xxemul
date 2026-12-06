@@ -17,6 +17,9 @@ enum {
     WIN16_PEN_COUNT = 16,
     WIN16_PALETTE_FIRST = 0x0540,
     WIN16_PALETTE_COUNT = 16,
+    WIN16_FONT_FIRST = 0x0560,
+    WIN16_FONT_COUNT = 32,
+    WIN16_LOGFONT_SIZE = 50,
     WIN16_PALETTE_ENTRIES = 256
 };
 
@@ -37,10 +40,16 @@ typedef struct win16_pen {
     uint8_t active, hollow;
 } win16_pen;
 
+typedef struct win16_font {
+    uint8_t logfont[WIN16_LOGFONT_SIZE];
+    uint8_t active;
+} win16_font;
+
 uint16_t win16_load_bitmap(xxemul_win16 *process, uint16_t instance, uint32_t name);
 uint16_t win16_delete_bitmap(xxemul_win16 *process, uint16_t handle);
 uint16_t win16_delete_pen(xxemul_win16 *process, uint16_t handle);
 uint16_t win16_delete_palette(xxemul_win16 *process, uint16_t handle);
+uint16_t win16_delete_font(xxemul_win16 *process, uint16_t handle);
 uint16_t win16_get_dc(xxemul_win16 *process, uint16_t window);
 uint16_t win16_release_dc(xxemul_win16 *process, uint16_t window, uint16_t handle);
 xxemul_status win16_gdi_dc_api(xxemul_win16 *process, uint16_t ordinal, const uint8_t *args, uint32_t *value);

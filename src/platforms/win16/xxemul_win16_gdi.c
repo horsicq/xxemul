@@ -22,6 +22,7 @@ enum {
     SELECT_OBJECT = 45,
     CREATE_COMPATIBLE_DC = 52,
     CREATE_DC = 53,
+    CREATE_FONT = 56,
     CREATE_PEN = 61,
     DELETE_DC = 68,
     GET_DEVICE_CAPS = 80,
@@ -270,6 +271,65 @@ static xxemul_status create_display_dc(xxemul_win16 *process, const uint8_t *arg
     return XXEMUL_STATUS_OK;
 }
 
+static const win16_font *get_font(const xxemul_win16 *process, uint16_t handle)
+{
+    if (handle < WIN16_FONT_FIRST || handle >= WIN16_FONT_FIRST + WIN16_FONT_COUNT) return NULL;
+    const win16_font *font = &process->fonts[handle - WIN16_FONT_FIRST];
+    return font->active ? font : NULL;
+}
+
+static xxemul_status create_font(xxemul_win16 *process, const uint8_t *args, uint32_t *value)
+{
+    enum { FACE_OFFSET = 18, FACE_CAPACITY = WIN16_LOGFONT_SIZE - FACE_OFFSET };
+    uint32_t face_address = win16_u32(args);
+    size_t face_length = 0;
+    const char *face = NULL;
+    if (face_address) {
+        face = win16_guest_string(process, face_address, &face_length);
+        if (!face) return XXEMUL_STATUS_ADDRESS_FAULT;
+        if (face_length >= FACE_CAPACITY) face_length = FACE_CAPACITY - 1u;
+    }
+
+    for (unsigned index = 0; index < WIN16_FONT_COUNT; ++index) {
+        win16_font *font = &process->fonts[index];
+        if (font->active) continue;
+        /* Pascal pushes the face pointer last. The LOGFONT stores the five signed
+         * words first, followed by the low bytes of the eight word-sized flags. */
+        for (unsigned field = 0; field < 5u; ++field)
+            win16_put16(font->logfont + 2u * field, win16_u16(args + 28u - 2u * field));
+        for (unsigned field = 0; field < 8u; ++field)
+            font->logfont[10u + field] = args[18u - 2u * field];
+        if (face_length) memcpy(font->logfont + FACE_OFFSET, face, face_length);
+        font->active = 1u;
+        *value = WIN16_FONT_FIRST + index;
+        break;
+    }
+    return XXEMUL_STATUS_OK;
+}
+
+static xxemul_status get_font_object(xxemul_win16 *process, const win16_font *font, const uint8_t *args, uint32_t *value)
+{
+    uint32_t address = win16_u32(args);
+    if (address) {
+        if ((int16_t)win16_u16(args + 4u) < WIN16_LOGFONT_SIZE) return XXEMUL_STATUS_OK;
+        uint8_t *out = win16_guest_pointer(process, address, WIN16_LOGFONT_SIZE, 1);
+        if (!out) return XXEMUL_STATUS_ADDRESS_FAULT;
+        memcpy(out, font->logfont, WIN16_LOGFONT_SIZE);
+    }
+    *value = WIN16_LOGFONT_SIZE;
+    return XXEMUL_STATUS_OK;
+}
+
+uint16_t win16_delete_font(xxemul_win16 *process, uint16_t handle)
+{
+    if (!get_font(process, handle)) return 0u;
+    for (unsigned index = 0; index < WIN16_DC_COUNT; ++index) {
+        if (process->device_contexts[index].font == handle) return 0u;
+    }
+    process->fonts[handle - WIN16_FONT_FIRST] = (win16_font){0};
+    return 1u;
+}
+
 static uint16_t select_object(const xxemul_win16 *process, win16_dc *dc, uint16_t object)
 {
     uint16_t *selection = NULL;
@@ -285,6 +345,8 @@ static uint16_t select_object(const xxemul_win16 *process, win16_dc *dc, uint16_
     } else if (object >= WIN16_PEN_FIRST && object < WIN16_PEN_FIRST + WIN16_PEN_COUNT &&
                process->pens[object - WIN16_PEN_FIRST].active) {
         selection = &dc->pen;
+    } else if (get_font(process, object)) {
+        selection = &dc->font;
     } else if (dc->window == MEMORY_DC && get_bitmap(process, object) &&
                (object == STOCK_MONO_BITMAP || !bitmap_selected(process, dc, object))) {
         selection = &dc->bitmap;
@@ -711,6 +773,7 @@ xxemul_status win16_gdi_dc_api(xxemul_win16 *process, uint16_t ordinal, const ui
 {
     *value = 0u;
     if (ordinal == CREATE_DC) return create_display_dc(process, args, value);
+    if (ordinal == CREATE_FONT) return create_font(process, args, value);
     if (ordinal == CREATE_PEN) { *value = create_pen(process, args); return XXEMUL_STATUS_OK; }
     if (ordinal == CREATE_PALETTE) return create_palette(process, win16_u32(args), value);
     if (ordinal == GET_PALETTE_ENTRIES) return get_palette_entries(process, args, value);
@@ -719,7 +782,10 @@ xxemul_status win16_gdi_dc_api(xxemul_win16 *process, uint16_t ordinal, const ui
         if (!source || live_dc(process, get_dc_slot(process, source))) *value = allocate_dc(process, MEMORY_DC);
         return XXEMUL_STATUS_OK;
     }
-    if (ordinal == GET_OBJECT) return get_bitmap_object(process, args, value);
+    if (ordinal == GET_OBJECT) {
+        const win16_font *font = get_font(process, win16_u16(args + 6u));
+        return font ? get_font_object(process, font, args, value) : get_bitmap_object(process, args, value);
+    }
     unsigned handle_offset = 6u;
     if (ordinal == DRAW_RECTANGLE) handle_offset = 8u;
     if (ordinal == LINE_TO || ordinal == MOVE_TO) handle_offset = 4u;

@@ -3168,7 +3168,19 @@ static int xxemul_x87_numeric_instruction(const cdisasm_x86_instruction *i)
         case CDISASM_X86_NAME_FDIVRP:
         case CDISASM_X86_NAME_FLD:
         case CDISASM_X86_NAME_FRNDINT:
+        case CDISASM_X86_NAME_FPREM:
+        case CDISASM_X86_NAME_FPREM1:
         case CDISASM_X86_NAME_FYL2X:
+        case CDISASM_X86_NAME_FYL2XP1:
+        case CDISASM_X86_NAME_FSQRT:
+        case CDISASM_X86_NAME_FSINCOS:
+        case CDISASM_X86_NAME_FSCALE:
+        case CDISASM_X86_NAME_FSIN:
+        case CDISASM_X86_NAME_FCOS:
+        case CDISASM_X86_NAME_F2XM1:
+        case CDISASM_X86_NAME_FPTAN:
+        case CDISASM_X86_NAME_FPATAN:
+        case CDISASM_X86_NAME_FXTRACT:
         case CDISASM_X86_NAME_FLD1:
         case CDISASM_X86_NAME_FLDZ:
         case CDISASM_X86_NAME_FLDPI:
@@ -3184,6 +3196,17 @@ static int xxemul_x87_numeric_instruction(const cdisasm_x86_instruction *i)
         case CDISASM_X86_NAME_FSTP: return 1;
         default: return 0;
     }
+}
+
+void xxemul_x86_reset_x87(xxemul *emulator)
+{
+    memset(emulator->x87_stack, 0, sizeof(emulator->x87_stack));
+    memset(emulator->x87_int_val, 0, sizeof(emulator->x87_int_val));
+    memset(emulator->x87_is_int, 0, sizeof(emulator->x87_is_int));
+    emulator->x87_depth = emulator->x87_top = 0u;
+    emulator->x87_tags = UINT16_C(0xffff);
+    emulator->x87_control = 0x037fu;
+    emulator->x87_status = 0u;
 }
 
 xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
@@ -4192,6 +4215,12 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             emulator->x87_status &= (uint16_t)~0x0200u;
             status = XXEMUL_STATUS_OK;
             break;
+        case CDISASM_X86_NAME_FDECSTP:
+            if (instruction.operand_count != 0u || (emulator->x87_status & (uint16_t)~emulator->x87_control & 0x003fu)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            emulator->x87_top = (uint8_t)((emulator->x87_top + 7u) & 7u);
+            emulator->x87_status &= (uint16_t)~0x0200u;
+            status = XXEMUL_STATUS_OK;
+            break;
         case CDISASM_X86_NAME_FDISI:
         case CDISASM_X86_NAME_FNDISI:
         case CDISASM_X86_NAME_FDISI8087_NOP:
@@ -4203,14 +4232,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             break;
         case CDISASM_X86_NAME_FNINIT:
         case CDISASM_X86_NAME_FINIT:
-            memset(emulator->x87_stack, 0, sizeof(emulator->x87_stack));
-            memset(emulator->x87_int_val, 0, sizeof(emulator->x87_int_val));
-            memset(emulator->x87_is_int, 0, sizeof(emulator->x87_is_int));
-            emulator->x87_depth = 0u;
-            emulator->x87_top = 0u;
-            emulator->x87_tags = UINT16_C(0xffff);
-            emulator->x87_control = 0x037fu;
-            emulator->x87_status = 0u;
+            xxemul_x86_reset_x87(emulator);
             status = XXEMUL_STATUS_OK;
             break;
         case CDISASM_X86_NAME_FNCLEX:
@@ -4244,15 +4266,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 } else {
                     status = xxemul_x87_legacy_save(emulator, legacy, size);
                     if (status == XXEMUL_STATUS_OK) status = xxemul_x86_guest_memory_tracked(emulator, target, legacy, size, 1, &page_fault_error);
-                    if (status == XXEMUL_STATUS_OK) {
-                        memset(emulator->x87_stack, 0, sizeof(emulator->x87_stack));
-                        memset(emulator->x87_int_val, 0, sizeof(emulator->x87_int_val));
-                        memset(emulator->x87_is_int, 0, sizeof(emulator->x87_is_int));
-                        emulator->x87_depth = emulator->x87_top = 0u;
-                        emulator->x87_tags = UINT16_C(0xffff);
-                        emulator->x87_control = 0x037fu;
-                        emulator->x87_status = 0u;
-                    }
+                    if (status == XXEMUL_STATUS_OK) xxemul_x86_reset_x87(emulator);
                 }
                 status = xxemul_x86_dos_page_fault(emulator, status, page_fault_error, current_ip, &next_ip);
             }
@@ -4717,11 +4731,13 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             break;
         case CDISASM_X86_NAME_FCHS:
         case CDISASM_X86_NAME_FABS:
-            if (instruction.operand_count != 0u || ((emulator->x87_tags >> (emulator->x87_top * 2u)) & 3u) == 3u ||
-                (emulator->x87_status & (uint16_t)~emulator->x87_control & 0x003fu))
+            /* Tolerate junk on an empty register file (packer sleds). */
+            if (instruction.operand_count != 0u || (emulator->x87_status & (uint16_t)~emulator->x87_control & 0x003fu))
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            if (instruction.name_id == CDISASM_X86_NAME_FCHS) emulator->x87_raw[emulator->x87_top][9] ^= 0x80u;
-            else emulator->x87_raw[emulator->x87_top][9] &= 0x7fu;
+            if (((emulator->x87_tags >> (emulator->x87_top * 2u)) & 3u) != 3u) {
+                if (instruction.name_id == CDISASM_X86_NAME_FCHS) emulator->x87_raw[emulator->x87_top][9] ^= 0x80u;
+                else emulator->x87_raw[emulator->x87_top][9] &= 0x7fu;
+            }
             status = XXEMUL_STATUS_OK;
             break;
         case CDISASM_X86_NAME_FYL2X: {
@@ -4761,11 +4777,12 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             break;
         }
         case CDISASM_X86_NAME_FRNDINT:
-            if (instruction.operand_count != 0u || emulator->x87_depth == 0u ||
+            /* Tolerate junk on an empty register file (packer sleds). */
+            if (instruction.operand_count != 0u ||
                 (emulator->x87_status & (uint16_t)~emulator->x87_control & 0x003fu))
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             emulator->x87_status &= (uint16_t)~0x0200u;
-            if (!emulator->x87_is_int[0] && isfinite(emulator->x87_stack[0])) {
+            if (emulator->x87_depth > 0u && !emulator->x87_is_int[0] && isfinite(emulator->x87_stack[0])) {
                 double value = emulator->x87_stack[0];
                 double rounded = xxemul_x87_round_integral(value, emulator->x87_control);
                 if (rounded != value) {
@@ -4775,6 +4792,115 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 }
             }
             status = XXEMUL_STATUS_OK;
+            break;
+        case CDISASM_X86_NAME_FPREM:
+        case CDISASM_X86_NAME_FPREM1:
+            /* Partial remainder. When the true quotient is representable
+             * the reduction completes (C2=0); the modeled core only needs
+             * the complete-reduction path. Packers interleave FPREM as
+             * junk on an empty/invalid register file (after FNINIT), so
+             * an underflowed stack is a no-op rather than an error. */
+            if (instruction.operand_count != 0u ||
+                (emulator->x87_status & (uint16_t)~emulator->x87_control & 0x003fu))
+                return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            emulator->x87_status &= (uint16_t)~0x0200u;
+            if (emulator->x87_depth >= 2u && !emulator->x87_is_int[0] && !emulator->x87_is_int[1] &&
+                isfinite(emulator->x87_stack[0]) && isfinite(emulator->x87_stack[1])) {
+                double dividend = emulator->x87_stack[0];
+                double divisor = emulator->x87_stack[1];
+                if (divisor != 0.0) {
+                    double quotient = dividend / divisor;
+                    if (fabs(quotient) < 9007199254740992.0 /* 2^53 */) {
+                        emulator->x87_stack[0] = fmod(dividend, divisor);
+                        emulator->x87_status &= (uint16_t)~0x4100u; /* C2=0 (complete), C0=0 */
+                        emulator->x87_status &= (uint16_t)~0x4000u; /* C3=0 */
+                    } else {
+                        emulator->x87_status |= 0x0400u; /* C2=1: reduction incomplete */
+                    }
+                }
+            }
+            status = XXEMUL_STATUS_OK;
+            break;
+        case CDISASM_X86_NAME_F2XM1:
+        case CDISASM_X86_NAME_FPTAN:
+        case CDISASM_X86_NAME_FPATAN:
+        case CDISASM_X86_NAME_FXTRACT:
+        case CDISASM_X86_NAME_FYL2XP1:
+        case CDISASM_X86_NAME_FSQRT:
+        case CDISASM_X86_NAME_FSINCOS:
+        case CDISASM_X86_NAME_FSCALE:
+        case CDISASM_X86_NAME_FSIN:
+        case CDISASM_X86_NAME_FCOS:
+            /* Junk-tolerant unary x87 ops. Packer sleds interleave these on
+             * an empty register file (after FNINIT): an underflowed stack is
+             * a no-op rather than an error; real operands get real math. */
+            if (instruction.operand_count != 0u || (emulator->x87_status & (uint16_t)~emulator->x87_control & 0x003fu))
+                return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            emulator->x87_status &= (uint16_t)~0x0200u;
+            status = XXEMUL_STATUS_OK;
+            if (emulator->x87_depth >= 1u && !emulator->x87_is_int[0]) {
+                double v = emulator->x87_stack[0];
+                switch (instruction.name_id) {
+                    case CDISASM_X86_NAME_FSQRT:
+                        emulator->x87_stack[0] = sqrt(v);
+                        emulator->x87_is_int[0] = 0u;
+                        break;
+                    case CDISASM_X86_NAME_FSIN:
+                        emulator->x87_stack[0] = sin(v);
+                        emulator->x87_is_int[0] = 0u;
+                        break;
+                    case CDISASM_X86_NAME_FCOS:
+                        emulator->x87_stack[0] = cos(v);
+                        emulator->x87_is_int[0] = 0u;
+                        break;
+                    case CDISASM_X86_NAME_F2XM1:
+                        emulator->x87_stack[0] = pow(2.0, v) - 1.0;
+                        emulator->x87_is_int[0] = 0u;
+                        break;
+                    case CDISASM_X86_NAME_FPTAN:
+                        emulator->x87_stack[0] = tan(v);
+                        emulator->x87_is_int[0] = 0u;
+                        if (emulator->x87_depth < 8u) status = xxemul_x87_push(emulator, 1.0);
+                        break;
+                    case CDISASM_X86_NAME_FSINCOS:
+                        emulator->x87_stack[0] = sin(v);
+                        emulator->x87_is_int[0] = 0u;
+                        if (emulator->x87_depth < 8u) status = xxemul_x87_push(emulator, cos(v));
+                        break;
+                    case CDISASM_X86_NAME_FXTRACT: {
+                        int exponent = 0;
+                        double mantissa = frexp(v, &exponent);
+                        emulator->x87_stack[0] = (double)exponent;
+                        emulator->x87_is_int[0] = 0u;
+                        if (emulator->x87_depth < 8u) status = xxemul_x87_push(emulator, mantissa);
+                        break;
+                    }
+                    case CDISASM_X86_NAME_FSCALE: {
+                        if (emulator->x87_depth >= 2u && !emulator->x87_is_int[1]) {
+                            double raw = emulator->x87_stack[1];
+                            long scale = raw >= 4096.0 ? 4096 : raw <= -4096.0 ? -4096 : (long)raw;
+                            emulator->x87_stack[0] = scalbn(emulator->x87_stack[0], (int)scale);
+                        }
+                        break;
+                    }
+                    case CDISASM_X86_NAME_FYL2XP1:
+                    case CDISASM_X86_NAME_FPATAN:
+                        if (emulator->x87_depth >= 2u && !emulator->x87_is_int[1]) {
+                            if (instruction.name_id == CDISASM_X86_NAME_FPATAN) {
+                                emulator->x87_stack[1] = atan2(emulator->x87_stack[1], v);
+                                emulator->x87_is_int[1] = 0u;
+                            } else {
+                                double arg = v + 1.0;
+                                emulator->x87_stack[1] = arg > 0.0 ? emulator->x87_stack[1] * log(arg) * 1.4426950408889634 : -NAN;
+                                emulator->x87_is_int[1] = 0u;
+                            }
+                            status = xxemul_x87_pop(emulator);
+                        }
+                        break;
+                    default:
+                        break;
+                }
+            }
             break;
         case CDISASM_X86_NAME_FBSTP:
             page_fault_error = UINT32_MAX;
@@ -4798,11 +4924,16 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 if (status != XXEMUL_STATUS_OK) status = xxemul_x86_dos_page_fault(emulator, status, page_fault_error, current_ip, &next_ip);
                 break;
             }
-            if (instruction.operand_count != 1u || emulator->x87_depth == 0u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (instruction.operand_count != 1u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             if (instruction.opcode[0].type == CDISASM_OPERAND_REGISTER && instruction.opcode[0].reg >= CDISASM_X86_REG_ST0 &&
                 instruction.opcode[0].reg <= CDISASM_X86_REG_ST7) {
                 size_t reg_index = (size_t)(instruction.opcode[0].reg - CDISASM_X86_REG_ST0);
-                if (reg_index >= emulator->x87_depth) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                /* Register-form FST/FSTP used as sled junk: an empty stack is a no-op. */
+                if (emulator->x87_depth == 0u) {
+                    status = XXEMUL_STATUS_OK;
+                    break;
+                }
+                if (reg_index >= emulator->x87_depth) emulator->x87_depth = reg_index + 1u;
                 emulator->x87_stack[reg_index] = emulator->x87_stack[0];
                 emulator->x87_int_val[reg_index] = emulator->x87_int_val[0];
                 emulator->x87_is_int[reg_index] = emulator->x87_is_int[0];

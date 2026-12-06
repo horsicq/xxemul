@@ -6,6 +6,7 @@
 
 #include "xxemul_internal.h"
 #include "xxemul_dos_files.h"
+#include "../xxemul_dos_fcb.h"
 
 #include <string.h>
 #include <time.h>
@@ -17,102 +18,39 @@
 
 static void xxemul_dos_set_ax(xxemul *emulator, uint16_t value);
 
-/* MS-DOS 4 FCB.ASM MakeFcb/CharType: blanks are always skipped;
- * option bit zero additionally skips one nonblank separator. */
-static int xxemul_dos_fcb_separator(uint8_t c)
-{
-    return c == ':' || c == '<' || c == '|' || c == '>' || c == '+' || c == '=' || c == ';' || c == ',';
-}
+struct dos_fcb_input {
+    xxemul *emulator;
+    uint16_t segment, offset;
+};
 
-static int xxemul_dos_fcb_terminator(uint8_t c)
+static xxemul_status read_dos_fcb_byte(void *context, size_t offset, uint8_t *byte)
 {
-    return c <= ' ' || c == '.' || c == '"' || c == '/' || c == '\\' || c == '[' || c == ']' || xxemul_dos_fcb_separator(c);
-}
-
-static xxemul_status xxemul_dos_fcb_peek(xxemul *emulator, uint16_t si, size_t consumed, uint8_t *c)
-{
-    if (consumed >= 0x10000u) return XXEMUL_STATUS_ADDRESS_FAULT;
-    return xxemul_read_memory(emulator, xxemul_dos_physical(emulator, emulator->x86.segment[XXEMUL_X86_DS], si), c, 1u);
+    struct dos_fcb_input *input = context;
+    if (offset >= 0x10000u) return XXEMUL_STATUS_ADDRESS_FAULT;
+    uint64_t address = xxemul_dos_physical(input->emulator, input->segment, (uint16_t)(input->offset + offset));
+    return xxemul_read_memory(input->emulator, address, byte, 1u);
 }
 
 static xxemul_status xxemul_dos_parse_fcb(xxemul *emulator)
 {
-    uint8_t fcb[16], c, options = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX], result = 0;
-    uint16_t si = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RSI];
-    uint16_t di = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDI];
-    uint16_t es = emulator->x86.segment[XXEMUL_X86_ES];
-    size_t consumed = 0, i;
-    unsigned field;
-    xxemul_status status;
-
-    for (i = 0; i < sizeof(fcb); ++i) {
-        status = xxemul_read_memory(emulator, xxemul_dos_physical(emulator, es, (uint16_t)(di + i)), fcb + i, 1u);
+    xxemul_x86_state *state = &emulator->x86;
+    struct dos_fcb_input input = {emulator, state->segment[XXEMUL_X86_DS], (uint16_t)state->gpr[XXEMUL_X86_RSI]};
+    uint16_t di = (uint16_t)state->gpr[XXEMUL_X86_RDI];
+    uint16_t es = state->segment[XXEMUL_X86_ES];
+    uint8_t fcb[16], result;
+    size_t consumed;
+    for (size_t i = 0u; i < sizeof(fcb); ++i) {
+        xxemul_status status = xxemul_read_memory(emulator, xxemul_dos_physical(emulator, es, (uint16_t)(di + i)), fcb + i, 1u);
         if (status != XXEMUL_STATUS_OK) return status;
     }
-    if (!(options & 2u)) fcb[0] = 0;
-    if (!(options & 4u)) memset(fcb + 1u, ' ', 8u);
-    if (!(options & 8u)) memset(fcb + 9u, ' ', 3u);
-    memset(fcb + 12u, 0, 4u);
-    /* Skip whitespace, optionally one separator, then whitespace again. */
-    for (field = 0; field < 2u; ++field) {
-        for (;;) {
-            status = xxemul_dos_fcb_peek(emulator, si, consumed, &c);
-            if (status != XXEMUL_STATUS_OK) return status;
-            if (c != ' ' && c != '\t') break;
-            ++si;
-            ++consumed;
-        }
-        if (field || !(options & 1u) || !xxemul_dos_fcb_separator(c)) break;
-        ++si;
-        ++consumed;
-    }
-    /* A drive prefix is consumed even when its identifier is invalid. */
-    if (!xxemul_dos_fcb_terminator(c)) {
-        uint8_t next;
-        status = xxemul_dos_fcb_peek(emulator, (uint16_t)(si + 1u), consumed + 1u, &next);
-        if (status != XXEMUL_STATUS_OK) return status;
-        if (next == ':') {
-            if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
-            fcb[0] = (uint8_t)(c - '@');
-            if (c < 'A' || c > 'Z') result = 0xffu;
-            si += 2u;
-            consumed += 2u;
-        }
-    }
-    for (field = 0; field < 2u; ++field) {
-        size_t filled = 0, width = field ? 3u : 8u, offset = field ? 9u : 1u;
-        int present = 0;
-        for (;;) {
-            status = xxemul_dos_fcb_peek(emulator, si, consumed, &c);
-            if (status != XXEMUL_STATUS_OK) return status;
-            if (xxemul_dos_fcb_terminator(c)) break;
-            present = 1;
-            ++si;
-            ++consumed;
-            if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
-            if (filled >= width) continue; /* DOS consumes overlong fields. */
-            if (c == '*') {
-                memset(fcb + offset + filled, '?', width - filled);
-                filled = width;
-                if (result != 0xffu) result = 1u;
-            } else {
-                fcb[offset + filled++] = c;
-                if (c == '?' && result != 0xffu) result = 1u;
-            }
-        }
-        /* A present field replaces its preserved default in full. The dot
-         * explicitly replaces even an empty extension with blanks. */
-        if (present || field) memset(fcb + offset + filled, ' ', width - filled);
-        if (field || c != '.') break;
-        ++si;
-        ++consumed;
-    }
-    for (i = 0; i < sizeof(fcb); ++i) {
+    xxemul_status status = xxemul_dos_fcb_parse(read_dos_fcb_byte, &input, (uint8_t)state->gpr[XXEMUL_X86_RAX], fcb, &consumed, &result);
+    if (status != XXEMUL_STATUS_OK) return status;
+    for (size_t i = 0u; i < sizeof(fcb); ++i) {
         status = xxemul_write_memory(emulator, xxemul_dos_physical(emulator, es, (uint16_t)(di + i)), fcb + i, 1u);
         if (status != XXEMUL_STATUS_OK) return status;
     }
-    emulator->x86.gpr[XXEMUL_X86_RSI] = (emulator->x86.gpr[XXEMUL_X86_RSI] & ~UINT64_C(0xffff)) | si;
-    emulator->x86.gpr[XXEMUL_X86_RAX] = (emulator->x86.gpr[XXEMUL_X86_RAX] & ~UINT64_C(0xff)) | result;
+    state->gpr[XXEMUL_X86_RSI] = (state->gpr[XXEMUL_X86_RSI] & ~UINT64_C(0xffff)) | (uint16_t)(input.offset + consumed);
+    state->gpr[XXEMUL_X86_RAX] = (state->gpr[XXEMUL_X86_RAX] & ~UINT64_C(0xff)) | result;
     return XXEMUL_STATUS_OK;
 }
 

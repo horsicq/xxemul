@@ -116,6 +116,36 @@ static int resolve_target(xxemul_win16 *process, const ne_image *ne, const uint8
     return win16_bind_import(process, module, name, type == 1u ? second : 0u, selector, offset);
 }
 
+static xxemul_status relocate_x87(uint8_t *data, size_t initialized, const uint8_t *record)
+{
+    enum { NE_X87_UNPREFIXED = 5, NE_X87_WAIT = 6 };
+    static const uint8_t override_prefix[] = {0x3e, 0x36, 0x2e, 0x26}; /* DS, SS, CS, ES. */
+    const uint16_t fixup = win16_u16(record + 4u);
+    const uint16_t source = win16_u16(record + 2u);
+    if ((record[0] & 0x7fu) != 5u || record[1] != 7u || win16_u16(record + 6u) ||
+        !fixup || fixup > NE_X87_WAIT) return XXEMUL_STATUS_UNSUPPORTED_SEGMENTED_IMAGE;
+    const size_t width = fixup == NE_X87_WAIT ? 2u : fixup == NE_X87_UNPREFIXED ? 3u : 4u;
+    if (!within(initialized, source, width)) return XXEMUL_STATUS_INVALID_IMAGE;
+    uint8_t *place = data + source;
+
+    /* Windows 3.1 SDK §13.1.2. The CPU emulates an installed coprocessor,
+       so ordinary ESC instructions keep their hardware encoding. A dedicated
+       NOP/FWAIT pair still becomes the WIN87EM exception poll (INT 3Dh). */
+    if (fixup == NE_X87_WAIT) {
+        if (place[0] != 0x90u || place[1] != 0x9bu) return XXEMUL_STATUS_INVALID_IMAGE;
+        place[0] = 0xcdu;
+        place[1] = WIN16_X87_WAIT_INTERRUPT;
+    } else {
+        uint8_t opcode = place[1];
+        if (fixup < NE_X87_UNPREFIXED) {
+            if (place[1] != override_prefix[fixup - 1u]) return XXEMUL_STATUS_INVALID_IMAGE;
+            opcode = place[2];
+        }
+        if (place[0] != 0x9bu || opcode < 0xd8u || opcode > 0xdfu) return XXEMUL_STATUS_INVALID_IMAGE;
+    }
+    return XXEMUL_STATUS_OK;
+}
+
 static xxemul_status relocate_segment(xxemul_win16 *process, const ne_image *ne, unsigned index, size_t initialized, size_t *budget)
 {
     const ne_segment *segment = &ne->segment[index];
@@ -127,6 +157,13 @@ static xxemul_status relocate_segment(xxemul_win16 *process, const ne_image *ne,
     uint8_t *data = win16_slot_memory(process, image_slot(index + 1u));
     for (unsigned i = 0; i < count; ++i, at += 8u) {
         const uint8_t *record = ne->bytes + at;
+        if ((record[1] & 3u) == 3u) {
+            if (!*budget) return XXEMUL_STATUS_INVALID_IMAGE;
+            --*budget;
+            xxemul_status status = relocate_x87(data, initialized, record);
+            if (status != XXEMUL_STATUS_OK) return status;
+            continue;
+        }
         unsigned type = record[0] & 0x7fu;
         int additive = (record[1] & 4u) != 0u;
         uint16_t source = win16_u16(record + 2u), selector, offset;
@@ -138,7 +175,6 @@ static xxemul_status relocate_segment(xxemul_win16 *process, const ne_image *ne,
             case 11u: width = 6u; break;
             default: return XXEMUL_STATUS_UNSUPPORTED_SEGMENTED_IMAGE;
         }
-        if ((record[1] & 3u) == 3u) return XXEMUL_STATUS_UNSUPPORTED_SEGMENTED_IMAGE;
         if (!resolve_target(process, ne, record, &selector, &offset)) return XXEMUL_STATUS_INVALID_IMAGE;
         do {
             size_t need = !additive && width < 2u ? 2u : width;

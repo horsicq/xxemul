@@ -34,16 +34,8 @@ static int split_command(const char *command, char *path, size_t capacity, const
     if (!length || length >= capacity || (quoted && *command != '"')) return 0;
     if (quoted && *++command && !command_space(*command)) return 0;
     while (command_space(*command)) ++command;
-    if (strlen(command) > WIN16_EXEC_COMMAND_LIMIT || strpbrk(command, "\r\n")) return 0;
     memcpy(path, start, length);
     path[length] = '\0';
-    const char *base = path;
-    for (const char *p = path; *p; ++p) if (path_separator(*p) || *p == ':') base = p + 1;
-    if (!*base) return 0;
-    if (!strchr(base, '.')) {
-        if (length + sizeof(".EXE") > capacity) return 0;
-        memcpy(path + length, ".EXE", sizeof(".EXE"));
-    }
     *tail = command;
     return 1;
 }
@@ -91,14 +83,20 @@ static void set_command_tail(xxemul_win16 *task, const char *tail)
     task->command_offset = length ? 0x81u : 0x80u;
 }
 
-uint16_t xxemul_win16_exec_child(xxemul_win16 *parent, const char *command, uint16_t show)
+static uint16_t start_child(xxemul_win16 *parent, const char *file, const char *tail,
+                            const char *directory, uint16_t show)
 {
-    if (!command) return WIN16_EXEC_BAD_FORMAT;
     if (parent->child || parent->task_depth >= WIN16_EXEC_CHILD_LIMIT) return WIN16_EXEC_NO_MEMORY;
-    char program[sizeof(parent->image_path)], guest_path[sizeof(parent->image_path)], resolved[sizeof(parent->workdir)];
-    const char *tail;
-    if (!split_command(command, program, sizeof(program), &tail)) return WIN16_EXEC_BAD_FORMAT;
-    uint16_t error = win16_absolute_path(parent, program, guest_path, sizeof(guest_path));
+    if (strlen(tail) > WIN16_EXEC_COMMAND_LIMIT || strpbrk(tail, "\r\n")) return WIN16_EXEC_BAD_FORMAT;
+
+    const char *base = file;
+    for (const char *p = file; *p; ++p) if (path_separator(*p) || *p == ':') base = p + 1;
+    if (!*base) return WIN16_EXEC_BAD_FORMAT;
+    char program[WIN16_PATH_SIZE], guest_path[WIN16_PATH_SIZE], resolved[sizeof(parent->workdir)];
+    int program_length = snprintf(program, sizeof(program), "%s%s", file, strchr(base, '.') ? "" : ".EXE");
+    if (program_length < 0 || (size_t)program_length >= sizeof(program)) return WIN16_EXEC_BAD_FORMAT;
+
+    uint16_t error = win16_absolute_path_from(parent, program, directory, guest_path, sizeof(guest_path));
     if (!error) error = win16_resolve_path(parent, guest_path, resolved, sizeof(resolved), 0);
     if (error) return error;
     xxemul *child = open_child_image(resolved, &error);
@@ -114,9 +112,37 @@ uint16_t xxemul_win16_exec_child(xxemul_win16 *parent, const char *command, uint
     xxemul_set_output_callback(child, parent->cpu->stream_output, parent->cpu->stream_output_context);
     child->win16->task_depth = (uint16_t)(parent->task_depth + 1);
     child->win16->show_command = show;
+    if (directory) {
+        unsigned drive = (unsigned)(directory[0] - 'A');
+        child->win16->current_drive = (uint8_t)drive;
+        memcpy(child->win16->cwd[drive], directory + 3u, strlen(directory + 3u) + 1u);
+    }
     set_command_tail(child->win16, tail);
     parent->child = child;
     return win16_selector(child->win16->instance_slot);
+}
+
+uint16_t xxemul_win16_exec_child(xxemul_win16 *parent, const char *command, uint16_t show)
+{
+    if (!command) return WIN16_EXEC_BAD_FORMAT;
+    if (parent->child || parent->task_depth >= WIN16_EXEC_CHILD_LIMIT) return WIN16_EXEC_NO_MEMORY;
+    char file[WIN16_PATH_SIZE];
+    const char *tail;
+    if (!split_command(command, file, sizeof(file), &tail)) return WIN16_EXEC_BAD_FORMAT;
+    return start_child(parent, file, tail, NULL, show);
+}
+
+uint16_t win16_shell_execute(xxemul_win16 *parent, const char *file, const char *parameters, const char *directory,
+                            uint16_t show)
+{
+    if (!*file) return WIN16_EXEC_FILE_NOT_FOUND;
+    char guest_directory[WIN16_PATH_SIZE], resolved[sizeof(parent->workdir)];
+    if (!*directory) return start_child(parent, file, parameters, NULL, show);
+
+    uint16_t error = win16_absolute_path(parent, directory, guest_directory, sizeof(guest_directory));
+    if (!error) error = win16_resolve_path(parent, guest_directory, resolved, sizeof(resolved), 2);
+    if (error) return error;
+    return start_child(parent, file, parameters, guest_directory, show);
 }
 
 xxemul_win16 *xxemul_win16_focused_task(const xxemul *emulator)

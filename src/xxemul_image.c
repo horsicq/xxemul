@@ -4,6 +4,7 @@
 #include "platforms/win16/xxemul_win16.h"
 
 #include <limits.h>
+#include <string.h>
 
 #define XXEMUL_IMAGE_STACK_SIZE (1024u * 1024u)
 #define XXEMUL_PE_ARENA_SIZE (32u * 1024u * 1024u)

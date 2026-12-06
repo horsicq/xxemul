@@ -155,9 +155,8 @@ static uint16_t collect_entries(const xxemul_win16 *process, win16_search *searc
     return error;
 }
 
-uint16_t win16_find_first(xxemul_win16 *process, const char *path, uint16_t attributes, uint8_t record[DTA_RECORD_SIZE])
+static uint16_t collect_search(const xxemul_win16 *process, const char *path, uint16_t attributes, win16_search **found)
 {
-    if (!record) return 5u;
     if (!path || !*path) return 3u;
 
     const char *name = path;
@@ -183,6 +182,28 @@ uint16_t win16_find_first(xxemul_win16 *process, const char *path, uint16_t attr
         return error ? error : 18u;
     }
     qsort(search->records, search->count, sizeof(*search->records), compare_records);
+    *found = search;
+    return 0u;
+}
+
+uint16_t win16_find_visit(const xxemul_win16 *process, const char *path, uint16_t attributes,
+                          uint16_t (*visit)(void *, const char *, uint8_t), void *context)
+{
+    win16_search *search;
+    uint16_t error = collect_search(process, path, attributes, &search);
+    if (error) return error;
+    for (size_t i = 0u; i < search->count && !error; ++i)
+        error = visit(context, (const char *)search->records[i] + 0x1eu, search->records[i][0x15u]);
+    discard_search(&search);
+    return error;
+}
+
+uint16_t win16_find_first(xxemul_win16 *process, const char *path, uint16_t attributes, uint8_t record[DTA_RECORD_SIZE])
+{
+    if (!record) return 5u;
+    win16_search *search;
+    uint16_t error = collect_search(process, path, attributes, &search);
+    if (error) return error;
     if (search->count == 1u) {
         write_result(search, 0u, record);
         discard_search(&search);

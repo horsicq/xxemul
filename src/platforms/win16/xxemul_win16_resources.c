@@ -8,15 +8,17 @@ enum { RT_ICON = 3, RT_DIALOG = 5, RT_STRING = 6, RT_GROUP_ICON = 14, DS_SETFONT
        RESOURCE_TYPE_SIZE = 8, RESOURCE_ENTRY_SIZE = 12 };
 
 typedef struct win16_resource {
-    uint8_t *data;
+    const uint8_t *data;
     size_t size;
+    uint32_t offset;
     uint16_t type, id;
-    char *name;
+    char *type_name, *name;
 } win16_resource;
 
 struct win16_resources {
     win16_resource *entries;
     size_t count;
+    uint8_t *image;
 };
 
 typedef struct resource_input {
@@ -65,8 +67,25 @@ static int take_name(resource_input *input, uint16_t *id, char *name, size_t cap
     return take_string(input, name, capacity);
 }
 
+static int resource_name(const uint8_t *table, size_t length, uint16_t index)
+{
+    if (index >= length) return 0;
+    size_t count = table[index];
+    return count && count < length - index && !memchr(table + index + 1u, 0, count);
+}
+
+static char *copy_resource_name(const uint8_t *table, uint16_t index)
+{
+    size_t count = table[index];
+    char *name = malloc(count + 1u);
+    if (!name) return NULL;
+    memcpy(name, table + index + 1u, count);
+    name[count] = '\0';
+    return name;
+}
+
 static xxemul_status collect_resources(const uint8_t *image, size_t size, resource_input directory,
-                                       unsigned shift, win16_resources *resources, size_t *needed)
+                                       unsigned shift, win16_resources *resources)
 {
     const uint8_t *table = directory.data - 2;
     const size_t table_length = directory.left + 2;
@@ -78,41 +97,23 @@ static xxemul_status collect_resources(const uint8_t *image, size_t size, resour
         unsigned count = read_word(group + 2);
         const uint8_t *entry = take(&directory, (size_t)count * RESOURCE_ENTRY_SIZE);
         if (!entry) break;
-        if (!(type & 0x8000u)) continue;
-        type &= 0x7fffu;
-        if (type != WIN16_RT_BITMAP && type != RT_DIALOG && type != RT_STRING && type != RT_ICON && type != RT_GROUP_ICON) continue;
+        int named_type = !(type & 0x8000u);
+        if (named_type && !resource_name(table, table_length, type)) return XXEMUL_STATUS_INVALID_IMAGE;
         for (unsigned i = 0; i < count; ++i, entry += RESOURCE_ENTRY_SIZE) {
             uint16_t id = read_word(entry + 6);
             int named = !(id & 0x8000u);
-            size_t name_length = 0;
-            if (named) {
-                if (id >= table_length) return XXEMUL_STATUS_INVALID_IMAGE;
-                name_length = table[id];
-                if (!name_length || name_length > table_length - id - 1 || memchr(table + id + 1, 0, name_length))
-                    return XXEMUL_STATUS_INVALID_IMAGE;
-            }
+            if (named && !resource_name(table, table_length, id)) return XXEMUL_STATUS_INVALID_IMAGE;
             size_t offset = (size_t)read_word(entry) << shift;
             size_t length = (size_t)read_word(entry + 2) << shift;
             if (!length || offset > size || length > size - offset) return XXEMUL_STATUS_INVALID_IMAGE;
-            if (resources) {
-                win16_resource *resource = &resources->entries[resources->count++];
-                if (named) {
-                    resource->name = malloc(name_length + 1);
-                    if (!resource->name) return XXEMUL_STATUS_OUT_OF_MEMORY;
-                    memcpy(resource->name, table + id + 1, name_length);
-                    resource->name[name_length] = '\0';
-                }
-                resource->data = malloc(length);
-                if (!resource->data) return XXEMUL_STATUS_OUT_OF_MEMORY;
-                memcpy(resource->data, image + offset, length);
-                resource->size = length;
-                resource->type = type;
-                resource->id = id & 0x7fffu;
-            } else {
-                /* Repeated or overlapping ranges may otherwise amplify one image indefinitely. */
-                if (length > size - *needed) return XXEMUL_STATUS_INVALID_IMAGE;
-                *needed += length;
-            }
+            win16_resource *resource = &resources->entries[resources->count++];
+            if (named_type && !(resource->type_name = copy_resource_name(table, type))) return XXEMUL_STATUS_OUT_OF_MEMORY;
+            if (named && !(resource->name = copy_resource_name(table, id))) return XXEMUL_STATUS_OUT_OF_MEMORY;
+            resource->data = image + offset;
+            resource->offset = (uint32_t)offset;
+            resource->size = length;
+            resource->type = type & 0x7fffu;
+            resource->id = id & 0x7fffu;
         }
     }
     return XXEMUL_STATUS_INVALID_IMAGE;
@@ -122,10 +123,11 @@ void xxemul_win16_resources_free(win16_resources *resources)
 {
     if (!resources) return;
     for (size_t i = 0; i < resources->count; ++i) {
-        free(resources->entries[i].data);
+        free(resources->entries[i].type_name);
         free(resources->entries[i].name);
     }
     free(resources->entries);
+    free(resources->image);
     free(resources);
 }
 
@@ -138,19 +140,19 @@ xxemul_status xxemul_win16_resources_read(const uint8_t *image, size_t size, siz
     unsigned limit = read_word(image + ne_offset + 0x26);
     if (!first || first == limit) return XXEMUL_STATUS_OK;
     if (first < 64 || limit <= first || limit > size - ne_offset || limit - first < 4) return XXEMUL_STATUS_INVALID_IMAGE;
-    const uint8_t *table = image + ne_offset + first;
-    unsigned shift = read_word(table);
+    unsigned shift = read_word(image + ne_offset + first);
     if (shift > 16) return XXEMUL_STATUS_INVALID_IMAGE;
-    resource_input directory = {table + 2, limit - first - 2};
-    size_t needed = 0;
-    xxemul_status status = collect_resources(image, size, directory, shift, NULL, &needed);
-    if (status != XXEMUL_STATUS_OK || !needed) return status;
-
     win16_resources *resources = calloc(1, sizeof(*resources));
     if (!resources) return XXEMUL_STATUS_OUT_OF_MEMORY;
-    resources->entries = calloc(directory.left / RESOURCE_ENTRY_SIZE, sizeof(*resources->entries));
-    if (!resources->entries) status = XXEMUL_STATUS_OUT_OF_MEMORY;
-    else status = collect_resources(image, size, directory, shift, resources, NULL);
+    size_t directory_size = limit - first - 2u;
+    resources->image = malloc(size);
+    resources->entries = calloc(directory_size / RESOURCE_ENTRY_SIZE + 1u, sizeof(*resources->entries));
+    xxemul_status status = XXEMUL_STATUS_OUT_OF_MEMORY;
+    if (resources->image && resources->entries) {
+        memcpy(resources->image, image, size);
+        resource_input directory = {resources->image + ne_offset + first + 2u, directory_size};
+        status = collect_resources(resources->image, size, directory, shift, resources);
+    }
     if (status != XXEMUL_STATUS_OK) {
         xxemul_win16_resources_free(resources);
         return status;
@@ -225,7 +227,7 @@ xxemul_status xxemul_win16_resources_slice(const win16_resources *resources, uin
     if (!resources || !bytes || !length) return XXEMUL_STATUS_INVALID_ARGUMENT;
     for (size_t i = 0; i < resources->count; ++i) {
         const win16_resource *resource = &resources->entries[i];
-        if (resource->type == type && !resource->name && resource->id == id) {
+        if (!resource->type_name && resource->type == type && !resource->name && resource->id == id) {
             *bytes = resource->data;
             *length = resource->size;
             return XXEMUL_STATUS_OK;
@@ -245,13 +247,41 @@ static int equal_name(const char *a, const char *b)
     return !*a && !*b;
 }
 
+static int resource_key(uint16_t actual, const char *actual_name, uint16_t wanted, const char *wanted_name)
+{
+    if (wanted_name) return actual_name && equal_name(actual_name, wanted_name);
+    return !actual_name && actual == wanted;
+}
+
+uint16_t win16_resource_find(const win16_resources *resources, uint16_t type, const char *type_name,
+                            uint16_t id, const char *name)
+{
+    if (!resources) return 0u;
+    for (size_t i = 0; i < resources->count; ++i) {
+        const win16_resource *resource = &resources->entries[i];
+        if (resource_key(resource->type, resource->type_name, type, type_name) &&
+            resource_key(resource->id, resource->name, id, name))
+            return (uint16_t)(i + 1u);
+    }
+    return 0u;
+}
+
+const uint8_t *win16_resource_data(const win16_resources *resources, uint16_t handle, size_t *length, uint32_t *offset)
+{
+    if (!resources || !handle || handle > resources->count) return NULL;
+    const win16_resource *resource = &resources->entries[handle - 1u];
+    if (length) *length = resource->size;
+    if (offset) *offset = resource->offset;
+    return resource->data;
+}
+
 xxemul_status xxemul_win16_resources_named_slice(const win16_resources *resources, uint16_t type, const char *name,
                                                const uint8_t **bytes, size_t *length)
 {
     if (!resources || !name || !bytes || !length) return XXEMUL_STATUS_INVALID_ARGUMENT;
     for (size_t i = 0; i < resources->count; ++i) {
         const win16_resource *resource = &resources->entries[i];
-        if (resource->type == type && resource->name && equal_name(resource->name, name)) {
+        if (!resource->type_name && resource->type == type && resource->name && equal_name(resource->name, name)) {
             *bytes = resource->data;
             *length = resource->size;
             return XXEMUL_STATUS_OK;

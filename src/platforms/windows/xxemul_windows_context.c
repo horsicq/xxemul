@@ -234,11 +234,21 @@ xxemul_status xxemul_x87_prepare_numeric(xxemul *e)
             empty = 1;
             continue;
         }
-        if (empty) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        /* Packer sleds leave non-contiguous register files (holes below live
+         * registers) and non-canonical payloads (pseudo-denormals written by
+         * FLD tbyte of arbitrary bytes). Bridge those to an empty numeric
+         * cache instead of faulting: junk arithmetic then runs as a no-op. */
+        if (empty) {
+            e->x87_depth = 0u;
+            return XXEMUL_STATUS_OK;
+        }
         decode80(&fp, i, fp.raw[physical]);
         ++fp.depth;
         encode80(&fp, i, encoded);
-        if (fp_tag(&fp, i) != tag || memcmp(encoded, fp.raw[physical], 10u)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        if (fp_tag(&fp, i) != tag || memcmp(encoded, fp.raw[physical], 10u)) {
+            e->x87_depth = 0u;
+            return XXEMUL_STATUS_OK;
+        }
     }
     memcpy(e->x87_stack, fp.stack, sizeof(fp.stack));
     memcpy(e->x87_int_val, fp.integer, sizeof(fp.integer));

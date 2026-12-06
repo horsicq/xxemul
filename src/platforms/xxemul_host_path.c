@@ -395,6 +395,21 @@ struct xx_io_device *xxemul_host_file_open(const char *path, const char *mode)
 #endif
 }
 
+int xxemul_host_file_replace(const char *source, const char *destination, int overwrite)
+{
+#if defined(_WIN32)
+    wchar_t source_buffer[MAX_PATH], destination_buffer[MAX_PATH];
+    wchar_t *wide_source = native_path(source, source_buffer, MAX_PATH);
+    wchar_t *wide_destination = native_path(destination, destination_buffer, MAX_PATH);
+    int replaced = wide_source && wide_destination && xx_io_file_replace_w(wide_source, wide_destination, overwrite != 0);
+    if (wide_source != source_buffer) free(wide_source);
+    if (wide_destination != destination_buffer) free(wide_destination);
+    return replaced;
+#else
+    return xx_io_file_replace_a(source, destination, overwrite != 0);
+#endif
+}
+
 int xxemul_host_file_dos_attributes(const char *path, uint16_t *attributes, int set)
 {
     const unsigned writable = 0x27u;

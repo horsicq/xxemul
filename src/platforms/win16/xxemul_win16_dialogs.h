@@ -23,6 +23,7 @@ int win16_resource_window_rect(const xxemul_win16 *process, uint16_t handle, int
 int win16_resource_window_move(xxemul_win16 *process, uint16_t handle, uint16_t flags,
                                int16_t x, int16_t y, int16_t width, int16_t height);
 xxemul_status win16_window_api(xxemul_win16 *process, uint16_t ordinal, const uint8_t *args, uint32_t *value, int *callback);
+xxemul_status win16_show_window(xxemul_win16 *process, uint16_t handle, uint16_t command, uint32_t *value, int *callback);
 xxemul_status win16_window_callback(xxemul_win16 *process);
 xxemul_status win16_window_call_return(xxemul_win16 *process);
 xxemul_status win16_dispatch_message(xxemul_win16 *process, uint16_t handle, uint16_t message,
