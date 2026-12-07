@@ -1,22 +1,34 @@
 static win_object_origin win_object_desktop_position(xxemul_windows *process, win_gui_object *object);
 
-static uint64_t win_vcl_get_dc(xxemul_windows *process, uint64_t window, xxemul_status *status)
+/* Reserve an HWND outside the guest window object slots for the screen surface. */
+#define WIN_DESKTOP_HWND (UINT64_C(0x10000) + WIN_GUI_OBJECTS)
+
+static uint64_t win_vcl_get_dc(xxemul_windows *process, uint64_t window, int whole_window)
 {
+    uint64_t *retained_handle = NULL;
+    uint16_t class_atom = 0u;
+    if (window == WIN_DESKTOP_HWND) window = 0u;
     win_gui_object *object = win_hwnd_at(process, window);
     if (window && !object) {
         process->last_error = 1400u;
         return 0u;
     }
-    if (object) {
-        for (size_t i = 0; i < WIN_GUI_CLASSES; ++i) {
-            const win_gui_class *window_class = &process->gui_classes[i];
-            if (!window_class->active || window_class->atom != object->class_ordinal) continue;
-            if (window_class->style & 0x60u) {
-                *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-                return 0u;
-            }
-            break;
+    /* GetWindowDC always acquires a common DC. Only client DCs are retained. */
+    if (object && !whole_window) {
+        win_gui_class *window_class = win_gui_object_class(process, object);
+        if (window_class && (window_class->style & 0x20u)) {
+            retained_handle = &object->client_dc; /* CS_OWNDC */
+        } else if (window_class && (window_class->style & 0x40u)) {
+            retained_handle = &window_class->client_dc; /* CS_CLASSDC */
+            class_atom = window_class->atom;
         }
+    }
+    if (retained_handle && *retained_handle) {
+        win_gui_object *dc = win_gui_at(process, *retained_handle);
+        if (dc->parent != window) win_gui_reset_dc_paint(dc);
+        dc->parent = window;
+        dc->owner_id = process->threads[process->thread_current].id;
+        return *retained_handle;
     }
     uint64_t handle = win_gui_new(process, WIN_GUI_DC, window);
     win_gui_object *dc = win_gui_at(process, handle);
@@ -27,14 +39,30 @@ static uint64_t win_vcl_get_dc(xxemul_windows *process, uint64_t window, xxemul_
     dc->owner_id = process->threads[process->thread_current].id;
     dc->icon[0] = 0xffffffu;
     dc->id = 2u;
+    if (retained_handle) {
+        dc->persistent_dc = 1u;
+        dc->dc_class_atom = class_atom;
+        *retained_handle = handle;
+    }
     return handle;
 }
 
 static int win_vcl_release_dc(xxemul_windows *process, uint64_t window, uint64_t handle, int painting)
 {
     win_gui_object *dc = win_gui_at(process, handle);
-    if (!dc || dc->kind != WIN_GUI_DC || dc->style || dc->parent != window ||
-        dc->owner_id != process->threads[process->thread_current].id || painting != (dc->user_data != 0u)) return 0;
+    if (window == WIN_DESKTOP_HWND) window = 0u;
+    if (!dc || dc->kind != WIN_GUI_DC || dc->style || dc->owner_id != process->threads[process->thread_current].id) return 0;
+    if (dc->persistent_dc) {
+        if (painting) {
+            if (dc->parent != window || !dc->user_data) return 0;
+            win_gui_reset_dc_paint(dc);
+        } else if (dc->dc_class_atom) {
+            win_gui_object *object = win_hwnd_at(process, window);
+            if (!object || object->class_ordinal != dc->dc_class_atom) return 0;
+        } else if (dc->parent != window) return 0;
+        return 1;
+    }
+    if (dc->parent != window || painting != (dc->user_data != 0u)) return 0;
     win_gui_release_dc(process, dc);
     return 1;
 }
@@ -50,7 +78,7 @@ static int win_vcl_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
     int32_t index;
     *status=XXEMUL_STATUS_OK;
     if(win_equal(name,"IsWindow")){
-        *result=win_hwnd_at(p,arg[0])!=NULL;
+        *result=arg[0] == WIN_DESKTOP_HWND || win_hwnd_at(p,arg[0])!=NULL;
         return 1;
     }
     if (win_equal(name, "CheckRadioButton")) {
@@ -463,8 +491,12 @@ static int win_vcl_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
         }
         return 1;
     }
-    if (win_equal(name, "GetDC")) {
-        *result = win_vcl_get_dc(p, arg[0], status);
+    if (win_equal(name, "GetDesktopWindow")) {
+        *result = WIN_DESKTOP_HWND;
+        return 1;
+    }
+    if (win_equal(name, "GetDC") || win_equal(name, "GetWindowDC")) {
+        *result = win_vcl_get_dc(p, arg[0], win_equal(name, "GetWindowDC"));
         return 1;
     }
     if (win_equal(name, "ReleaseDC")) {
@@ -477,19 +509,28 @@ static int win_vcl_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
             p->last_error = 1400u;
             return 1;
         }
-        uint64_t handle = win_vcl_get_dc(p, arg[0], status);
+        uint64_t handle = win_vcl_get_dc(p, arg[0], 0);
         if (!handle) return 1;
         uint8_t paint[72] = {0};
         if (width == 8u) win_put64(paint, handle);
         else win_put32(paint, (uint32_t)handle);
-        /* UpdateWindow repaints the modeled client area as one region. */
-        win_put32(paint + width + 12u, (uint32_t)o->width);
-        win_put32(paint + width + 16u, (uint32_t)o->height);
-        win_gui_at(p, handle)->user_data = 1u;
+        win_region_rect area = o->paint_pending ? o->paint_rect : (win_region_rect){0, 0, o->width, o->height};
+        win_put32(paint + width, o->paint_erase);
+        win_put32(paint + width + 4u, (uint32_t)area.left);
+        win_put32(paint + width + 8u, (uint32_t)area.top);
+        win_put32(paint + width + 12u, (uint32_t)area.right);
+        win_put32(paint + width + 16u, (uint32_t)area.bottom);
+        win_gui_object *dc = win_gui_at(p, handle);
+        dc->user_data = 1u;
+        dc->paint_pending = o->paint_pending;
+        dc->paint_rect = area;
         if (!win_write(p, arg[1], paint, width == 8u ? 72u : 64u)) {
             (void)win_vcl_release_dc(p, arg[0], handle, 1);
             *status = XXEMUL_STATUS_ADDRESS_FAULT;
-        } else *result = handle;
+        } else {
+            win_window_validate_paint(p, o);
+            *result = handle;
+        }
         return 1;
     }
     if (win_equal(name, "EndPaint")) {

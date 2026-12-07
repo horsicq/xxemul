@@ -1,5 +1,6 @@
 /* Owned DDB storage for the headless display profile, without a renderer. */
 #define WIN_GDI_SYSTEM_FONT_HEIGHT 16u
+#define WIN_GDI_OWNED_DISPLAY_DC 3u
 
 static uint32_t win_gdi_u32(const uint8_t *b)
 {
@@ -283,6 +284,17 @@ static unsigned win_gdi_palette_index(const win_dib_section *section, uint32_t c
     return best;
 }
 
+static void win_gdi_store_rgb(uint8_t *pixel, unsigned depth, uint32_t color)
+{
+    if (depth == 16u) {
+        win_put16(pixel, (uint16_t)(((color >> 9u) & 0x7c00u) | ((color >> 6u) & 0x03e0u) | ((color >> 3u) & 31u)));
+    } else if (depth == 24u) {
+        pixel[0] = (uint8_t)color;
+        pixel[1] = (uint8_t)(color >> 8u);
+        pixel[2] = (uint8_t)(color >> 16u);
+    } else win_put32(pixel, color);
+}
+
 static void win_gdi_pixel_store(xxemul_windows *p,win_gui_object *o,int32_t x,int32_t y,uint32_t value)
 {
     uint8_t *row=win_gdi_bitmap_row(p,o,y);
@@ -294,13 +306,98 @@ static void win_gdi_pixel_store(xxemul_windows *p,win_gui_object *o,int32_t x,in
         return;
     }
     uint8_t *pixel=row+(size_t)x*(o->style/8u);
-    if (o->style==16u) {
-        win_put16(pixel,(uint16_t)(((value>>9u)&0x7c00u)|((value>>6u)&0x03e0u)|((value>>3u)&0x001fu)));
-    } else if (o->style==24u) {
-        pixel[0]=(uint8_t)value;
-        pixel[1]=(uint8_t)(value>>8u);
-        pixel[2]=(uint8_t)(value>>16u);
-    } else win_put32(pixel,value);
+    win_gdi_store_rgb(pixel, o->style, value);
+}
+
+static uint64_t win_gdi_get_dibits(xxemul_windows *p, const uint64_t *arg)
+{
+    const win_gui_object *dc = win_gui_at(p, arg[0]);
+    win_gui_object *bitmap = win_gui_at(p, arg[1]);
+    const win_gui_object *selection = bitmap ? win_gui_at(p, bitmap->parent) : NULL;
+    if (!dc || dc->kind != WIN_GUI_DC || !bitmap || bitmap->kind != WIN_GUI_BITMAP ||
+        (selection && selection->kind == WIN_GUI_DC)) {
+        p->last_error = 87u;
+        return 0u;
+    }
+    uint8_t info[40u + 256u * 4u] = {0};
+    if (!arg[5] || !win_read(p, arg[5], info, 4u)) {
+        p->last_error = 998u;
+        return 0u;
+    }
+    if (win_le32(info) != 40u || (uint32_t)arg[6] != 0u) {
+        p->last_error = 50u;
+        return 0u;
+    }
+    if (!win_read(p, arg[5], info, 40u)) {
+        p->last_error = 998u;
+        return 0u;
+    }
+    unsigned requested = win_le16(info + 14u);
+    unsigned depth = requested ? requested : bitmap->style;
+    int top_down = requested && (int32_t)win_le32(info + 8u) < 0;
+    if ((arg[4] && (!requested || win_le16(info + 12u) != 1u)) ||
+        (depth != 1u && depth != 4u && depth != 8u && depth != 16u && depth != 24u && depth != 32u)) {
+        p->last_error = 87u;
+        return 0u;
+    }
+    if ((requested && win_le32(info + 16u)) || (depth <= 8u && depth != bitmap->style)) {
+        p->last_error = 50u;
+        return 0u;
+    }
+
+    size_t width = (size_t)bitmap->width, height = (size_t)bitmap->height;
+    size_t stride = ((width * depth + 31u) / 32u) * 4u;
+    size_t image_size = stride * height;
+    if (image_size > 16u * 1024u * 1024u) {
+        p->last_error = 8u;
+        return 0u;
+    }
+    size_t count = 0u, first = (uint32_t)arg[2];
+    if (arg[4] && first < height) {
+        count = (uint32_t)arg[3];
+        if (count > height - first) count = height - first;
+    }
+    size_t palette_count = 0u;
+    if (requested && depth <= 8u)
+        palette_count = bitmap->dib_section ? bitmap->dib_section->color_count : 2u;
+    size_t info_size = 40u + palette_count * 4u;
+    size_t pixels_size = count * stride;
+    if (!win_memory_span(p, arg[5], info_size) || !xxemul_windows_memory_access(p, arg[5], info_size, 1u, 0) ||
+        (pixels_size && (!win_memory_span(p, arg[4], pixels_size) || !xxemul_windows_memory_access(p, arg[4], pixels_size, 1u, 0)))) {
+        p->last_error = 998u;
+        return 0u;
+    }
+
+    uint8_t *pixels = pixels_size ? (uint8_t *)calloc(1u, pixels_size) : NULL;
+    if (pixels_size && !pixels) {
+        p->last_error = 8u;
+        return 0u;
+    }
+    /* A scan index is relative to the bitmap's bottom. The requested DIB
+       orientation determines the order of the selected scan lines. */
+    for (size_t y = 0u; y < count; ++y) {
+        int32_t source_y = (int32_t)(top_down ? height - first - count + y : height - first - 1u - y);
+        uint8_t *out = pixels + y * stride;
+        if (depth == bitmap->style) memcpy(out, win_gdi_bitmap_row(p, bitmap, source_y), (width * depth + 7u) / 8u);
+        else for (size_t x = 0u; x < width; ++x)
+            win_gdi_store_rgb(out + x * (depth / 8u), depth, win_gdi_pixel(p, bitmap, (int32_t)x, source_y));
+    }
+    memset(info + 4u, 0, info_size - 4u);
+    win_put32(info + 4u, (uint32_t)width);
+    win_put32(info + 8u, (uint32_t)(top_down ? -(int32_t)height : (int32_t)height));
+    win_put16(info + 12u, 1u);
+    win_put16(info + 14u, (uint16_t)depth);
+    win_put32(info + 20u, (uint32_t)image_size);
+    win_put32(info + 32u, (uint32_t)palette_count);
+    for (size_t i = 0u; i < palette_count; ++i)
+        win_put32(info + 40u + i * 4u, bitmap->dib_section ? bitmap->dib_section->colors[i] : (i ? 0x00ffffffu : 0u));
+    int written = win_write(p, arg[5], info, info_size) && (!pixels_size || win_write(p, arg[4], pixels, pixels_size));
+    free(pixels);
+    if (!written) {
+        p->last_error = 998u;
+        return 0u;
+    }
+    return arg[4] ? count : 1u;
 }
 
 static uint64_t win_gdi_load_bitmap(xxemul_windows *p, uint64_t module, uint64_t name, int wide)
@@ -710,6 +807,17 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
         *result = win_gdi_char_widths(p, arg);
         return 1;
     }
+    if (win_equal(name, "GetDIBits")) {
+        *result = win_gdi_get_dibits(p, arg);
+        return 1;
+    }
+    if (win_equal(name, "GetFontData")) {
+        o = win_gui_at(p, arg[0]);
+        if (!o || o->kind != WIN_GUI_DC) p->last_error = 6u;
+        /* The guest fonts use the modeled raster glyphs and have no sfnt tables. */
+        *result = UINT32_MAX; /* GDI_ERROR */
+        return 1;
+    }
     if (win_equal(name, "GetTextMetricsA") || win_equal(name, "GetTextMetricsW")) {
         *result = win_gdi_text_metrics(p, arg, win_suffix(name, "W"));
         return 1;
@@ -888,7 +996,7 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
         *result=1u;
         return 1;
     }
-    if (win_equal(name, "CreateICA") || win_equal(name, "CreateICW")) {
+    if (win_equal(name, "CreateDCA") || win_equal(name, "CreateICA") || win_equal(name, "CreateICW")) {
         char driver[32];
         uint64_t selector = arg[0] ? arg[0] : arg[1];
         if (!selector || !win_guest_string(p, selector, driver, sizeof(driver), win_suffix(name, "W"))) {
@@ -906,7 +1014,7 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
         }
         o = win_gui_at(p, handle);
         o->owner_id = p->threads[p->thread_current].id;
-        o->style = 2u; /* Device information context. */
+        o->style = win_equal(name, "CreateDCA") ? WIN_GDI_OWNED_DISPLAY_DC : 2u;
         o->icon[0] = 0xffffffu;
         o->id = 2u;
         *result = handle;
@@ -939,11 +1047,11 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
     }
     if(win_equal(name,"DeleteDC")){
         o=win_gui_at(p,arg[0]);
-        if(!o||o->kind!=WIN_GUI_DC||!o->style||o->owner_id!=p->threads[p->thread_current].id){
+        if(!o||o->kind!=WIN_GUI_DC||(!o->style&&!o->persistent_dc)||o->owner_id!=p->threads[p->thread_current].id){
             p->last_error=6u;
             return 1;
         }
-        win_gui_release_dc(p, o);
+        if (!o->persistent_dc) win_gui_release_dc(p, o);
         *result=1;
         return 1;
     }
@@ -1055,7 +1163,7 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
             cx=cy=1;
             bpp=1u;
         }
-        else if(o->style){
+        else if(o->style && o->style != WIN_GDI_OWNED_DISPLAY_DC){
             win_gui_object *bm=win_gui_at(p,o->resource);
             if(!bm||bm->kind!=WIN_GUI_BITMAP){
                 p->last_error=6u;
@@ -1079,7 +1187,8 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
             return 1;
         }
         if(obj->kind==WIN_GUI_BITMAP){
-            if(!o->style||(!obj->id&&((obj->parent&&obj->parent!=arg[0])||win_gdi_saved_selection(p,arg[1],o)))){
+            if(!o->style||o->style==WIN_GDI_OWNED_DISPLAY_DC||
+               (!obj->id&&((obj->parent&&obj->parent!=arg[0])||win_gdi_saved_selection(p,arg[1],o)))){
                 p->last_error=87u;
                 return 1;
             }
@@ -1205,7 +1314,7 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
             return 1;
         }
         const uint32_t *screen = NULL;
-        if (!source_dc->style && !source_dc->parent) {
+        if ((!source_dc->style || source_dc->style == WIN_GDI_OWNED_DISPLAY_DC) && !source_dc->parent) {
             if (win_compose_desktop(p) != XXEMUL_STATUS_OK) {
                 p->last_error = 8u;
                 return 1;

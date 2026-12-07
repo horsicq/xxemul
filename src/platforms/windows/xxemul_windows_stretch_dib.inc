@@ -25,8 +25,12 @@ static win_gui_object *win_gdi_surface(xxemul_windows *p,win_gui_object *dc,xxem
     win_gui_object *window,*bitmap,*old;
     uint64_t h;
     if(dc->owner_id!=p->threads[p->thread_current].id){p->last_error=6u;return NULL;}
-    if(dc->style){bitmap=win_gui_at(p,dc->resource);return bitmap&&bitmap->kind==WIN_GUI_BITMAP?bitmap:NULL;}
-    if (!dc->parent) return win_gdi_desktop_surface(p);
+    if(dc->style&&dc->style!=WIN_GDI_OWNED_DISPLAY_DC){bitmap=win_gui_at(p,dc->resource);return bitmap&&bitmap->kind==WIN_GUI_BITMAP?bitmap:NULL;}
+    if (!dc->parent) {
+        if (!dc->persistent_dc) return win_gdi_desktop_surface(p);
+        p->last_error = 6u;
+        return NULL;
+    }
     window=win_hwnd_at(p,dc->parent);
     if(!window){*status=XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;return NULL;}
     old=win_gui_at(p,window->canvas);
@@ -45,8 +49,10 @@ static win_gui_object *win_gdi_surface(xxemul_windows *p,win_gui_object *dc,xxem
 static int win_gdi_clip(xxemul_windows *p,const win_gui_object *dc,int32_t x,int32_t y)
 {
     const win_gui_object *window,*region;
-    if(dc->style)return 1;
-    if (!dc->parent) return x >= 0 && x < WIN_DESKTOP_WIDTH && y >= 0 && y < WIN_DESKTOP_HEIGHT;
+    if (dc->paint_pending && (x < dc->paint_rect.left || x >= dc->paint_rect.right ||
+                             y < dc->paint_rect.top || y >= dc->paint_rect.bottom)) return 0;
+    if(dc->style&&dc->style!=WIN_GDI_OWNED_DISPLAY_DC)return 1;
+    if (!dc->parent) return !dc->persistent_dc && x >= 0 && x < WIN_DESKTOP_WIDTH && y >= 0 && y < WIN_DESKTOP_HEIGHT;
     window=win_hwnd_at(p,dc->parent);if(!window)return 0;
     region=win_gui_at(p,window->window_region);if(!region)return 1;
     for(uint32_t i=0;i<region->region_count;i++){

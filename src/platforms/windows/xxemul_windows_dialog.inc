@@ -361,7 +361,8 @@ static xxemul_status win_dialog_pump(xxemul_windows *p,win_dialog_frame *f,xxemu
         win_window_message message=p->window_messages[i];uint8_t raw[48]={0};win_gui_object *o;
         if(message.owner_id!=owner||!win_dialog_contains(p,f->handle,message.handle))continue;
         {xxemul_status status=win_msgfilter_event_supported(p,0,f->wide);if(status!=XXEMUL_STATUS_OK)return status;}
-        memmove(&p->window_messages[i],&p->window_messages[i+1],(--p->window_message_count-i)*sizeof(p->window_messages[0]));
+        if (!message.paint_update)
+            memmove(&p->window_messages[i],&p->window_messages[i+1],(--p->window_message_count-i)*sizeof(p->window_messages[0]));
         o=win_hwnd_at(p,message.handle);if(!o||(message.generation&&o->generation!=message.generation)){i=(unsigned)-1;continue;}
         f->message_handle=message.handle;f->message_generation=o->generation;f->message_id=message.message;f->message_wparam=message.wparam;f->message_lparam=message.lparam;
         if(!f->filter_data){f->filter_data=win_heap_alloc(p,64);if(!f->filter_data)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;win_find_allocation(p,f->filter_data)->heap_owner=UINT64_MAX;}
@@ -411,7 +412,10 @@ static int win_dialog_api(xxemul_windows *p,const char *name,const uint64_t *arg
         if(message==0x83||message==1){*result=fallback;return 1;}
         if(!o->dialog_proc){
             if(message==0x10||message==0x30||message==0x31)*status=win_dialog_default_message(p,arg[0],o->generation,message,arg[2],arg[3],win_suffix(name,"W"),result);
-            else *result=fallback;
+            else {
+                if (message == 0x000fu) win_window_validate_paint(p, o);
+                *result=fallback;
+            }
             return 1;
         }
         if(!win_store(p,o->extra,win_word_size(p->emulator),0)){*status=XXEMUL_STATUS_ADDRESS_FAULT;return 1;}

@@ -1,14 +1,14 @@
-/* Private finite current-thread hook state. Included after win_api and before
- * struct xxemul_windows; Root adds `win_hook_state hooks;` to that structure. */
+/* State for thread-local Windows hooks and their guest callbacks. */
 #define WIN_HOOK_SLOTS 64u
 #define WIN_HOOK_EVENTS 16u
 #define WIN_HOOK_CALLS 128u
 #define WIN_HOOK_HANDLE_BASE UINT64_C(0xcb000000)
 #define WIN_HOOK_HANDLE_LIMIT UINT64_C(0x00ffffff)
 enum { WIN_HOOK_RESUME_API = 0u, WIN_HOOK_RESUME_WINDOW = 1u,
-       WIN_HOOK_RESUME_DIALOG = 2u, WIN_HOOK_RESUME_MODAL_FILTER = 3u };
+       WIN_HOOK_RESUME_DIALOG = 2u, WIN_HOOK_RESUME_MODAL_FILTER = 3u,
+       WIN_HOOK_RESUME_MESSAGE = 4u };
 enum { WIN_HOOK_PENDING_NONE = 0u, WIN_HOOK_PENDING_NEXT = 1u,
-       WIN_HOOK_PENDING_FILTER = 2u };
+       WIN_HOOK_PENDING_FILTER = 2u, WIN_HOOK_PENDING_MESSAGE = 3u };
 
 typedef struct win_hook_record {
     uint64_t handle, procedure, generation, sequence;
@@ -61,11 +61,13 @@ static xxemul_status win_cbt_begin(xxemul_windows *, int, uint64_t, uint64_t,
 static xxemul_status win_msgfilter_begin(xxemul_windows *, int, uint64_t,
                                         uint64_t, int, unsigned, unsigned,
                                         uint64_t, xxemul_step_info *);
+static xxemul_status win_getmessage_hook(xxemul_windows *, uint64_t, int, xxemul_step_info *);
+static void win_getmessage_hook_pending(xxemul_windows *, uint64_t, int);
 static xxemul_status win_cbt_return(xxemul_windows *, xxemul_step_info *);
 static xxemul_status win_cbt_event_supported(xxemul_windows *, int, int);
 static xxemul_status win_msgfilter_event_supported(xxemul_windows *, int, int);
 static void win_cbt_abandon_thread(xxemul_windows *, uint32_t);
-/* Root-owned, called only after restoring the saved creator's actual CPU. */
+/* Continue a window operation after restoring the caller's guest registers. */
 static xxemul_status win_cbt_creator_resume(xxemul_windows *, unsigned, unsigned,
                                            uint64_t, uint64_t,
                                            xxemul_step_info *);

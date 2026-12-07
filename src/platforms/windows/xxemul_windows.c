@@ -40,6 +40,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <wchar.h>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -506,7 +507,9 @@ enum {
     WIN_GUI_BRUSH = 10,
     WIN_GUI_IMAGE_LIST = 11,
     WIN_GUI_NOTIFICATION_ICON = 12,
-    WIN_GUI_PALETTE = 13
+    WIN_GUI_PALETTE = 13,
+    WIN_GUI_CURSOR = 14,
+    WIN_GUI_DEFERRED_POSITION = 15
 };
 #define WIN_REGION_MAX_RECTS 4096u
 typedef struct win_region_rect {
@@ -538,6 +541,7 @@ typedef struct win_gdi_dc_state {
     int32_t x, y;
     uint32_t background_mode;
 } win_gdi_dc_state;
+typedef struct win_deferred_window_batch win_deferred_window_batch;
 typedef struct win_gui_object {
     uint64_t parent, font, brush, icon[2], resource;
     uint64_t palette, realized_palette;
@@ -550,7 +554,10 @@ typedef struct win_gui_object {
     win_dib_section *dib_section;
     uint32_t *palette_entries;
     win_gdi_dc_state *dc_states;
+    win_deferred_window_batch *deferred_window_batch;
     size_t dc_state_count, dc_state_capacity;
+    uint64_t client_dc;
+    win_region_rect paint_rect;
     win_window_property *properties;
     win_region_rect *region_rects;
     uint32_t region_count;
@@ -562,15 +569,17 @@ typedef struct win_gui_object {
     int32_t x, y, width, height;
     uint32_t id, style, resource_size, class_style;
     int32_t position, minimum, maximum, increment;
-    uint16_t text[256], class_name[256], class_ordinal;
+    uint16_t text[256], class_name[256], class_ordinal, dc_class_atom;
     uint8_t logfont[92], kind, active, wide, destroying, visible, dialog_ended;
-    uint8_t host_managed, button_check_state, delegates_button;
+    uint8_t host_managed, button_check_state, delegates_button, paint_pending, paint_erase;
+    uint8_t persistent_dc;
 } win_gui_object;
 typedef struct win_object_origin {
     int64_t x, y;
 } win_object_origin;
 typedef struct win_gui_class {
     uint64_t procedure, instance, icon, small_icon, cursor, brush, strings, menu_atom;
+    uint64_t client_dc;
     uint32_t style, class_extra, window_extra;
     uint16_t name[256], atom;
     uint8_t active, wide, menu_named;
@@ -580,6 +589,7 @@ typedef struct win_window_frame {
     uint64_t handle, procedure, data, call_sp, message, wparam, lparam, sequence, result;
     uint32_t owner_id, sender_id;
     uint64_t object_generation;
+    uint64_t deferred_position;
     uint64_t enumeration_generation;
     size_t enumeration_next;
     uint64_t radio_generation;
@@ -591,6 +601,7 @@ typedef struct win_window_frame {
 typedef struct win_window_message {
     uint64_t handle, wparam, lparam, generation;
     uint32_t message, owner_id, time;
+    uint8_t paint_update;
 } win_window_message;
 typedef struct win_window_wait {
     xxemul_x86_state caller;
@@ -728,6 +739,7 @@ typedef struct win_thread_context {
     uint32_t wait_message_mask;
     uint8_t active, blocked, wait_all, wait_messages, native_wait, handle_bound, notify_started, detaching;
     uint8_t crt_autoclose_handle;
+    uint64_t cursor;
 } win_thread_context;
 
 #define WIN_MAX_CHILDREN 8u
@@ -1663,6 +1675,7 @@ static const char *const win_extra_export_names[] = {
     "CallMsgFilterA",
     "CallMsgFilterW",
     "CreateRectRgn",
+    "CreateRectRgnIndirect",
     "CombineRgn",
     "GetRgnBox",
     "GetRegionData",
@@ -2117,6 +2130,7 @@ static const char *const win_extra_export_names[] = {
     "_fileno",
     "_fmode",
     "_fseeki64",
+    "_fstat",
     "_fstat64",
     "_fstati64",
     "_ftelli64",
@@ -2127,6 +2141,7 @@ static const char *const win_extra_export_names[] = {
     "_initterm",
     "_isatty",
     "_isctype",
+    "_isnan",
     "_localtime64",
     "_lock_file",
     "_lseeki64",
@@ -2182,6 +2197,7 @@ static const char *const win_extra_export_names[] = {
     "_unlink",
     "_unlock_file",
     "_waccess",
+    "_wcsdup",
     "_wfopen",
     "_write",
     "_wstat64",
@@ -2266,9 +2282,13 @@ static const char *const win_extra_export_names[] = {
     "ungetc",
     "vfprintf",
     "wcrtomb",
+    "wcschr",
     "wcscmp",
+    "wcscpy",
     "wcslen",
+    "wcsncpy",
     "wcsnlen",
+    "wcsstr",
 #if XXEMUL_ENABLE_DOTNET
     "_CorExeMain",
 #endif
@@ -2341,6 +2361,7 @@ static const char *const win_crt_names[] = {"_mbscmp",
                                             "_mbsupr",
                                             "_controlfp",
                                             "_control87",
+                                            "_isnan",
                                             "_clearfp",
                                             "_CIpow",
                                             "ldexp",
@@ -2385,6 +2406,7 @@ static const char *const win_crt_names[] = {"_mbscmp",
                                             "_cexit",
                                             "_endthreadex",
                                             "_errno",
+                                            "_fstat",
                                             "_fstati64",
                                             "_fstat64",
                                             "_get_osfhandle",
@@ -2436,6 +2458,7 @@ static const char *const win_crt_names[] = {"_mbscmp",
                                             "mktime",
                                             "printf",
                                             "sprintf",
+                                            "swprintf",
     "sscanf",
                                             "vsprintf",
                                             "bsearch",
@@ -2466,6 +2489,10 @@ static const char *const win_crt_names[] = {"_mbscmp",
                                             "wcstombs",
                                             "wcstoul",
                                             "wcschr",
+                                            "wcscpy",
+                                            "wcsncpy",
+                                            "wcsstr",
+                                            "_wcsdup",
                                             "_wcsrev",
                                             "strcat",
                                             "??1type_info@@UAE@XZ",
@@ -2505,6 +2532,8 @@ static int win_crt_api(const char *name)
 
 static uint8_t win_argument_count(const char *name)
 {
+    if (win_equal(name, "_isnan")) return 1u;
+    if (win_equal(name, "ImmAssociateContext")) return 2u;
     if (win_equal(name, "_setjmp3") || win_equal(name, "longjmp")) return 2u;
     if (win_equal(name, "DragAcceptFiles")) return 2u;
     if (win_equal(name, "_beginthread")) return 3u;
@@ -2519,6 +2548,9 @@ static uint8_t win_argument_count(const char *name)
     if (win_equal(name, "FDIDestroy")) return 1u;
     if (strcmp(name, "??2@YAPAXI@Z") == 0 || strcmp(name, "??3@YAXPAX@Z") == 0) return 1u;
     if (win_equal(name, "strcat") || win_equal(name, "_strcmpi")) return 2u;
+    if (win_equal(name, "_wcsdup")) return 1u;
+    if (win_equal(name, "wcschr") || win_equal(name, "wcscpy") || win_equal(name, "wcsstr")) return 2u;
+    if (win_equal(name, "wcsncpy")) return 3u;
     if (win_equal(name, "LookupAccountSidA") || win_equal(name, "LookupAccountSidW")) return 7u;
     if (win_equal(name, "GetUserNameA") || win_equal(name, "GetUserNameW") || win_equal(name, "GetComputerNameA") || win_equal(name, "GetComputerNameW"))
         return 2u;
@@ -2530,7 +2562,7 @@ static uint8_t win_argument_count(const char *name)
     if (!strcmp(name, "_strupr")) return 1u;
     if (!strcmp(name, "_lseek")) return 3u;
     if (!strcmp(name, "_mkdir")) return 1u;
-    if (!strcmp(name, "_stat")) return 2u;
+    if (!strcmp(name, "_stat") || !strcmp(name, "_fstat")) return 2u;
     if (!strcmp(name, "RtlDecompressBuffer")) return 6u;
     if (win_equal(name, "FindActCtxSectionStringA") || win_equal(name, "FindActCtxSectionStringW") || win_equal(name, "FindActCtxSectionGuid")) return 5u;
     if (win_equal(name, "GetCurrentActCtx") || win_equal(name, "AddRefActCtx") || win_equal(name, "ReleaseActCtx") || win_equal(name, "CreateActCtxA") ||
@@ -2662,8 +2694,10 @@ static uint8_t win_argument_count(const char *name)
     if (win_equal(name, "GetClassInfoA") || win_equal(name, "GetClassInfoW")) return 3u;
     if (win_equal(name, "GetClassInfoExA") || win_equal(name, "GetClassInfoExW")) return 3u;
     if (win_equal(name, "UnregisterClassA") || win_equal(name, "UnregisterClassW")) return 2u;
-    if (win_equal(name, "GetProcessVersion") || win_equal(name, "GetDC") || win_equal(name, "CreatePalette")) return 1u;
+    if (win_equal(name, "GetDesktopWindow")) return 0u;
+    if (win_equal(name, "GetProcessVersion") || win_equal(name, "GetDC") || win_equal(name, "GetWindowDC") || win_equal(name, "CreatePalette")) return 1u;
     if (win_equal(name, "GetDeviceCaps") || win_equal(name, "ReleaseDC")) return 2u;
+    if (win_equal(name, "GetFontData")) return 5u;
     if (win_equal(name, "CreateICA") || win_equal(name, "CreateICW")) return 4u;
     if (win_equal(name, "DisableThreadLibraryCalls")) return 1u;
     if (win_equal(name, "lstrcmpi") || win_equal(name, "lstrcmpiA") || win_equal(name, "lstrcmpiW")) return 2u;
@@ -2752,7 +2786,7 @@ static uint8_t win_argument_count(const char *name)
     if (win_equal(name, "lstrlenA") || win_equal(name, "lstrlenW")) return 1u;
     if (win_equal(name, "HeapValidate")) return 3u;
     if (win_equal(name, "wvsprintfA") || win_equal(name, "wvsprintfW") || win_equal(name, "vsprintf") || win_equal(name, "vfprintf")) return 3u;
-    if (win_equal(name, "sprintf") || win_equal(name, "fprintf")) return 2u;
+    if (win_equal(name, "sprintf") || win_equal(name, "swprintf") || win_equal(name, "fprintf")) return 2u;
     if (win_equal(name, "printf")) return 1u;
     if (win_equal(name, "NtSetInformationThread") || win_equal(name, "ZwSetInformationThread") || win_equal(name, "VirtualFreeEx")) return 4u;
     if (win_equal(name, "VirtualProtectEx") || win_equal(name, "VirtualAllocEx")) return 5u;
@@ -3060,6 +3094,7 @@ static const win_export_spec win_explicit_exports[] = {{"crtdll.dll", "__GetMain
                                                        {"cabinet.dll", "FDIDestroy", 23u, 0u, 1u},
                                                        {"user32.dll", "GetWindowRgn", 0u, 0u, 0u},
                                                        {"gdi32.dll", "CreateRectRgn", 0u, 0u, 0u},
+                                                       {"gdi32.dll", "CreateRectRgnIndirect", 0u, 0u, 0u},
                                                        {"gdi32.dll", "CombineRgn", 0u, 0u, 0u},
                                                        {"gdi32.dll", "GetRgnBox", 0u, 0u, 0u},
                                                        {"gdi32.dll", "GetRegionData", 0u, 0u, 0u},
@@ -3232,6 +3267,7 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"gdi32.dll", "GetDIBits"},
     {"gdi32.dll", "GetDeviceCaps"},
     {"gdi32.dll", "GetEnhMetaFileA"},
+    {"gdi32.dll", "GetFontData"},
     {"gdi32.dll", "GetMapMode"},
     {"gdi32.dll", "GetObjectA"},
     {"gdi32.dll", "GetPixel"},
@@ -3707,6 +3743,7 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"user32.dll", "UnpackDDElParam"},
     {"user32.dll", "UpdateWindow"},
     {"user32.dll", "ValidateRect"},
+    {"user32.dll", "ValidateRgn"},
     {"user32.dll", "WaitMessage"},
     {"user32.dll", "WinHelpA"},
     {"user32.dll", "WindowFromPoint"},
@@ -3717,6 +3754,7 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"winmm.dll", "timeBeginPeriod"},
     {"winmm.dll", "timeEndPeriod"},
     {"msacm32.dll", "acmStreamOpen"},
+    {"imm32.dll", "ImmAssociateContext"},
     {"winspool.drv", "ClosePrinter"},
     {"winspool.drv", "DocumentPropertiesA"},
     {"winspool.drv", "EndDocPrinter"},
@@ -4001,6 +4039,7 @@ static uint64_t win_resolve_entry(xxemul_windows *process, const char *module, c
         (win_equal(name, "VerSetConditionMask") || win_equal(name, "VerifyVersionInfoA") || win_equal(name, "VerifyVersionInfoW")))
         api->argument_count = 4u; /* The 64-bit condition mask occupies two stack words. */
     if (process->emulator->mode == XXEMUL_MODE_X86_64 && strcmp(name, "_lseeki64") == 0) api->argument_count = 3u;
+    if (process->emulator->mode == XXEMUL_MODE_X86_32 && strcmp(name, "_isnan") == 0) api->argument_count = 2u; /* One double in two stack words. */
     if (process->emulator->mode == XXEMUL_MODE_X86_64 && strcmp(name, "_chsize_s") == 0) api->argument_count = 2u;
     api->caller_cleans = (uint8_t)(is_crt || win_equal(name, "wsprintfA") || win_equal(name, "wsprintfW") || win_equal(module, "cabinet.dll"));
     address = mapped->base + WIN_MODULE_THUNK_RVA + mapped->api_count * WIN_THUNK_STRIDE;
@@ -4925,6 +4964,7 @@ void xxemul_windows_destroy(xxemul_windows *process)
         free(process->gui_objects[i].dib_section);
         free(process->gui_objects[i].palette_entries);
         free(process->gui_objects[i].dc_states);
+        free(process->gui_objects[i].deferred_window_batch);
         free(process->gui_objects[i].region_rects);
     }
     for (i = 0; i < WIN_MAX_HANDLES; ++i) {
@@ -8416,8 +8456,46 @@ typedef enum win_crt_stat_layout {
     WIN_CRT_STAT_MSVCRT32
 } win_crt_stat_layout;
 
+typedef struct win_crt_stat32_values {
+    uint16_t device;
+    uint16_t mode;
+    uint16_t links;
+    int64_t size;
+    int64_t access;
+    int64_t modification;
+    int64_t creation;
+} win_crt_stat32_values;
+
+static xxemul_status win_crt_store_stat32(xxemul_windows *process, uint64_t output, win_crt_stat_layout layout,
+                                         const win_crt_stat32_values *values, uint64_t *result)
+{
+    /* CRTDLL uses 16-bit device fields. MSVCRT's legacy stat32 uses 32-bit fields. */
+    const int wide_device = layout == WIN_CRT_STAT_MSVCRT32;
+    const size_t size_offset = wide_device ? 20u : 16u;
+    const size_t mode_offset = wide_device ? 6u : 4u;
+    uint8_t record[36] = {0};
+    if (values->size > INT32_MAX) {
+        *result = UINT32_MAX;
+        return win_crt_errno(process, 132u);
+    }
+    if (wide_device) {
+        win_put32(record, values->device);
+        win_put32(record + 16u, values->device);
+    } else {
+        win_put16(record, values->device);
+        win_put16(record + 12u, values->device);
+    }
+    win_put16(record + mode_offset, values->mode);
+    win_put16(record + mode_offset + 2u, values->links);
+    win_put32(record + size_offset, (uint32_t)values->size);
+    win_put32(record + size_offset + 4u, (uint32_t)values->access);
+    win_put32(record + size_offset + 8u, (uint32_t)values->modification);
+    win_put32(record + size_offset + 12u, (uint32_t)values->creation);
+    return win_write(process, output, record, size_offset + 16u) ? XXEMUL_STATUS_OK : XXEMUL_STATUS_ADDRESS_FAULT;
+}
+
 static xxemul_status win_crt_store_stat(xxemul_windows *process, const char *host_path, uint64_t output, uint8_t time_size,
-                                       win_crt_stat_layout layout, uint16_t drive, uint64_t *result)
+                                       win_crt_stat_layout layout, uint16_t drive, xx_io_device *descriptor, uint64_t *result)
 {
     uint8_t zero[56] = {0};
 #if defined(_WIN32)
@@ -8434,29 +8512,20 @@ static xxemul_status win_crt_store_stat(xxemul_windows *process, const char *hos
         return win_crt_errno(process, errno == EACCES ? 13u : 2u);
     }
     if (layout != WIN_CRT_STAT_EXTENDED) {
-        /* CRTDLL uses 16-bit device fields. MSVCRT's legacy stat32 uses 32-bit fields. */
-        const int wide_device = layout == WIN_CRT_STAT_MSVCRT32;
-        const size_t size_offset = wide_device ? 20u : 16u;
-        const size_t mode_offset = wide_device ? 6u : 4u;
-        uint8_t record[36] = {0};
-        if (attributes.st_size > INT32_MAX) {
+        win_crt_stat32_values values = {
+            drive, (uint16_t)attributes.st_mode, (uint16_t)attributes.st_nlink, attributes.st_size,
+            attributes.st_atime, attributes.st_mtime, attributes.st_ctime
+        };
+        if (descriptor != NULL) {
+            /* The open descriptor supplies size and cannot infer executable mode from its name. */
+            values.size = xx_io_total_size(descriptor);
+            values.mode = (uint16_t)(0x8124u | ((values.mode & 0x80u) != 0u ? 0x92u : 0u));
+        }
+        if (values.size < 0) {
             *result = UINT32_MAX;
-            return win_crt_errno(process, 132u);
+            return win_crt_errno(process, 5u);
         }
-        if (wide_device) {
-            win_put32(record, drive);
-            win_put32(record + 16u, drive);
-        } else {
-            win_put16(record, drive);
-            win_put16(record + 12u, drive);
-        }
-        win_put16(record + mode_offset, (uint16_t)attributes.st_mode);
-        win_put16(record + mode_offset + 2u, (uint16_t)attributes.st_nlink);
-        win_put32(record + size_offset, (uint32_t)attributes.st_size);
-        win_put32(record + size_offset + 4u, (uint32_t)attributes.st_atime);
-        win_put32(record + size_offset + 8u, (uint32_t)attributes.st_mtime);
-        win_put32(record + size_offset + 12u, (uint32_t)attributes.st_ctime);
-        return win_write(process, output, record, size_offset + 16u) ? XXEMUL_STATUS_OK : XXEMUL_STATUS_ADDRESS_FAULT;
+        return win_crt_store_stat32(process, output, layout, &values, result);
     }
     if (!win_write(process, output, zero, time_size == 8u ? 56u : 48u) || !win_store(process, output + 6u, 2u, (uint16_t)attributes.st_mode) ||
         !win_store(process, output + 8u, 2u, (uint16_t)attributes.st_nlink) || !win_store(process, output + 24u, 8u, (uint64_t)attributes.st_size) ||
@@ -8505,6 +8574,31 @@ static xxemul_status win_crt_string_length(xxemul_windows *process, uint64_t add
         if (ch == 0u) return XXEMUL_STATUS_OK;
     }
     return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+}
+
+static xxemul_status win_crt_read_wide_string(xxemul_windows *process, uint64_t address, wchar_t **text)
+{
+    uint64_t length;
+    wchar_t *units;
+    uint8_t bytes[4096];
+    xxemul_status status = win_crt_string_length(process, address, 2u, &length);
+    if (status != XXEMUL_STATUS_OK) return status;
+    units = (wchar_t *)malloc(((size_t)length + 1u) * sizeof(*units));
+    if (units == NULL) return XXEMUL_STATUS_OUT_OF_MEMORY;
+    /* Preserve UTF-16 code units, including surrogate pairs, on hosts with 32-bit wchar_t. */
+    for (size_t offset = 0u; offset < (size_t)length;) {
+        size_t count = (size_t)length - offset;
+        if (count > sizeof(bytes) / 2u) count = sizeof(bytes) / 2u;
+        if (!win_read(process, address + 2u * offset, bytes, 2u * count)) {
+            free(units);
+            return XXEMUL_STATUS_ADDRESS_FAULT;
+        }
+        for (size_t i = 0u; i < count; ++i) units[offset + i] = (wchar_t)win_le16(bytes + 2u * i);
+        offset += count;
+    }
+    units[length] = 0;
+    *text = units;
+    return XXEMUL_STATUS_OK;
 }
 
 static xxemul_status win_crt_compare_strings(xxemul_windows *process, uint64_t left, uint64_t right, uint64_t limit, int folded, uint64_t *result)
@@ -10171,6 +10265,12 @@ static void win_gui_release_dc(xxemul_windows *process, win_gui_object *dc)
     free(dc->dc_states);
     memset(dc, 0, sizeof(*dc));
 }
+static void win_gui_reset_dc_paint(win_gui_object *dc)
+{
+    dc->user_data = 0u;
+    dc->paint_pending = 0u;
+    dc->paint_rect = (win_region_rect){0};
+}
 static uint64_t win_gui_new(xxemul_windows *process, uint8_t kind, uint64_t parent)
 {
     size_t i;
@@ -10268,7 +10368,9 @@ static void win_gui_discard_owned(xxemul_windows *process, uint64_t root, uint64
         if (marked[i] && process->gui_objects[i].active) {
             o = &process->gui_objects[i];
             if (o->kind == WIN_GUI_WINDOW || o->kind == WIN_GUI_DIALOG || o->kind == WIN_GUI_CONTROL) win_window_release(process, 0x10000 + i);
-            else if (o->kind == WIN_GUI_DC) win_gui_release_dc(process, o);
+            else if (o->kind == WIN_GUI_DC) {
+                if (!o->persistent_dc) win_gui_release_dc(process, o);
+            }
             else {
                 free(o->menu_items);
                 free(o->region_rects);
@@ -10887,6 +10989,13 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
     int wide;
 
     *result = 0;
+    if (win_equal(api->module, "imm32.dll") && win_equal(name, "ImmAssociateContext")) {
+        /* Guest windows receive committed text directly and have no IME
+         * context to detach. A null association leaves that state intact. */
+        if (!win_hwnd_at(process, arg[0])) process->last_error = 1400u; /* ERROR_INVALID_WINDOW_HANDLE */
+        else if (arg[1]) process->last_error = 6u; /* ERROR_INVALID_HANDLE */
+        return XXEMUL_STATUS_OK;
+    }
     /* WinEvent notification is void and has no callbacks when the guest has
      * no accessibility hook registrations. Preserve the caller's last error. */
     if (win_equal(api->module, "user32.dll") && win_equal(name, "NotifyWinEvent")) return XXEMUL_STATUS_OK;
@@ -11491,6 +11600,39 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         *result = 1u;
         return XXEMUL_STATUS_OK;
     }
+    if (win_equal(name, "LoadCursorA") || win_equal(name, "LoadCursorW")) {
+        const uint64_t id = arg[1];
+        const int standard = (id >= 32512u && id <= 32516u) || (id >= 32640u && id <= 32646u) ||
+                             (id >= 32648u && id <= 32651u) || id == 32671u || id == 32672u;
+        if (arg[0] || !standard) {
+            process->last_error = 1814u; /* ERROR_RESOURCE_NAME_NOT_FOUND */
+            return XXEMUL_STATUS_OK;
+        }
+        for (size_t slot = 0u; slot < WIN_GUI_OBJECTS; ++slot) {
+            const win_gui_object *object = &process->gui_objects[slot];
+            if (object->active && object->kind == WIN_GUI_CURSOR && object->id == id) {
+                *result = UINT64_C(0x10000) + slot;
+                return XXEMUL_STATUS_OK;
+            }
+        }
+        *result = win_gui_new(process, WIN_GUI_CURSOR, 0u);
+        if (*result) win_gui_at(process, *result)->id = (uint32_t)id;
+        else process->last_error = 8u; /* ERROR_NOT_ENOUGH_MEMORY */
+        return XXEMUL_STATUS_OK;
+    }
+    if (win_equal(name, "GetCursor") || win_equal(name, "SetCursor")) {
+        win_thread_context *thread = &process->threads[process->thread_current];
+        if (win_equal(name, "SetCursor")) {
+            const win_gui_object *cursor = win_gui_at(process, arg[0]);
+            if (arg[0] && (!cursor || cursor->kind != WIN_GUI_CURSOR)) {
+                process->last_error = 1402u; /* ERROR_INVALID_CURSOR_HANDLE */
+                return XXEMUL_STATUS_OK;
+            }
+            *result = thread->cursor;
+            thread->cursor = arg[0];
+        } else *result = thread->cursor;
+        return XXEMUL_STATUS_OK;
+    }
     if (strcmp(name, "LoadIconA") == 0 || strcmp(name, "LoadIconW") == 0) {
         uint64_t group, kind, count, id, image, handle;
         uint32_t group_size, image_size;
@@ -11958,7 +12100,8 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
          * exception call must remain explicit, never a fabricated disposition. */
         return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     }
-    if (strcmp(name, "_control87") == 0 || strcmp(name, "_clearfp") == 0 || strcmp(name, "_CIpow") == 0 || strcmp(name, "ldexp") == 0 ||
+    if (strcmp(name, "_isnan") == 0 || strcmp(name, "_control87") == 0 || strcmp(name, "_clearfp") == 0 ||
+        strcmp(name, "_CIpow") == 0 || strcmp(name, "ldexp") == 0 ||
         strcmp(name, "floor") == 0 || strcmp(name, "_ftol") == 0)
         return win_crt_fp_call(process, name, arg, result);
     if (strcmp(name, "_controlfp") == 0) {
@@ -12098,9 +12241,10 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "sscanf") == 0) return win_scan_sscanf(process, arg[0], arg[1], result);
-    if (strcmp(name, "sprintf") == 0 || strcmp(name, "vsprintf") == 0 || strcmp(name, "wsprintfA") == 0 || strcmp(name, "wsprintfW") == 0 ||
+    if (strcmp(name, "sprintf") == 0 || strcmp(name, "swprintf") == 0 || strcmp(name, "vsprintf") == 0 ||
+        strcmp(name, "wsprintfA") == 0 || strcmp(name, "wsprintfW") == 0 ||
         strcmp(name, "wvsprintfA") == 0 || strcmp(name, "wvsprintfW") == 0) {
-        int wide = win_suffix(name, "W");
+        int wide = win_suffix(name, "W") || win_equal(name, "swprintf");
         int valist = strcmp(name, "vsprintf") == 0 || win_prefix(name, "wvsprintf");
         win_format_args arguments = {valist ? arg[2] : 0u, 2u, !valist};
         /* wsprintfA/W and wvsprintfA/W write at most 1024 characters (bytes
@@ -12464,7 +12608,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
             *result = UINT32_MAX;
             return win_crt_errno(process, 2u);
         }
-        return win_crt_store_stat(process, host_path, arg[1], 8u, WIN_CRT_STAT_EXTENDED, 0u, result);
+        return win_crt_store_stat(process, host_path, arg[1], 8u, WIN_CRT_STAT_EXTENDED, 0u, NULL, result);
     }
     if (strcmp(name, "_waccess") == 0) {
         char host_path[2048];
@@ -12945,7 +13089,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         win_crt_stat_layout layout = WIN_CRT_STAT_EXTENDED;
         if (stat32) layout = win_equal(api->module, "crtdll.dll") ? WIN_CRT_STAT_CRTDLL : WIN_CRT_STAT_MSVCRT32;
         uint16_t drive = (uint16_t)((text[0] && text[1] == ':' && isalpha((unsigned char)text[0])) ? toupper((unsigned char)text[0]) - 'A' : 2u);
-        return win_crt_store_stat(process, host_path, arg[1], strcmp(name, "_stat64") == 0 ? 8u : word_size, layout, drive, result);
+        return win_crt_store_stat(process, host_path, arg[1], strcmp(name, "_stat64") == 0 ? 8u : word_size, layout, drive, NULL, result);
     }
     if (strcmp(name, "_unlink") == 0) {
         char host_path[2048];
@@ -12984,14 +13128,28 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         }
         return XXEMUL_STATUS_OK;
     }
-    if (strcmp(name, "_fstati64") == 0 || strcmp(name, "_fstat64") == 0) {
+    int fstat32 = word_size == 4u && win_equal(api->module, "msvcrt.dll") && strcmp(name, "_fstat") == 0;
+    if (fstat32 || strcmp(name, "_fstati64") == 0 || strcmp(name, "_fstat64") == 0) {
         uint64_t handle = win_crt_handle(process, arg[0]);
         win_handle *entry = win_handle_at(process, handle);
+        if (fstat32 && arg[1] == 0u) {
+            *result = UINT32_MAX;
+            return win_crt_errno(process, 22u);
+        }
+        if (fstat32 && handle >= 0x10u && handle <= 0x12u) {
+            const win_crt_stat32_values terminal = {(uint16_t)(handle - 0x10u), 0x2000u, 1u, 0, 0, 0, 0};
+            return win_crt_store_stat32(process, arg[1], WIN_CRT_STAT_MSVCRT32, &terminal, result);
+        }
+        if (fstat32 && entry && entry->module_file_data != NULL) {
+            const win_crt_stat32_values module = {0u, 0x8124u, 1u, xx_io_total_size(entry->io), 0, 0, 0};
+            return win_crt_store_stat32(process, arg[1], WIN_CRT_STAT_MSVCRT32, &module, result);
+        }
         if (entry == NULL || entry->kind != WIN_HANDLE_FILE) {
             *result = UINT32_MAX;
             return win_crt_errno(process, 9u);
         }
-        return win_crt_store_stat(process, entry->file_path, arg[1], strcmp(name, "_fstat64") == 0 ? 8u : word_size, WIN_CRT_STAT_EXTENDED, 0u, result);
+        return win_crt_store_stat(process, entry->file_path, arg[1], strcmp(name, "_fstat64") == 0 ? 8u : word_size,
+                                  fstat32 ? WIN_CRT_STAT_MSVCRT32 : WIN_CRT_STAT_EXTENDED, 0u, fstat32 ? entry->io : NULL, result);
     }
     if (strcmp(name, "__lconv_init") == 0) return XXEMUL_STATUS_OK;
     if (strcmp(name, "___lc_codepage_func") == 0) {
@@ -15373,25 +15531,35 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         }
         return XXEMUL_STATUS_OK;
     }
-    if (strcmp(name, "strcpy") == 0 || strcmp(name, "_strdup") == 0) {
+    if (strcmp(name, "strcpy") == 0 || strcmp(name, "_strdup") == 0 || strcmp(name, "wcscpy") == 0 || strcmp(name, "_wcsdup") == 0) {
+        int duplicate = name[0] == '_';
+        uint8_t width = name[duplicate ? 1u : 0u] == 'w' ? 2u : 1u;
+        uint64_t source = arg[duplicate ? 0u : 1u];
         uint64_t length;
-        xxemul_status string_status = win_crt_string_length(process, arg[strcmp(name, "_strdup") == 0 ? 0u : 1u], 1u, &length);
+        xxemul_status string_status;
+        if (duplicate && width == 2u && source == 0u) return XXEMUL_STATUS_OK;
+        string_status = win_crt_string_length(process, source, width, &length);
         if (string_status != XXEMUL_STATUS_OK) return string_status;
-        if (strcmp(name, "_strdup") == 0) {
-            *result = win_heap_alloc(process, length + 1u);
+        length = (length + 1u) * width;
+        if (duplicate) {
+            *result = win_heap_alloc(process, length);
             if (*result == 0u) return win_crt_errno(process, 12u);
-            return win_crt_copy(process, *result, arg[0], length + 1u);
+            string_status = win_crt_copy(process, *result, source, length);
+            if (string_status != XXEMUL_STATUS_OK) win_find_allocation(process, *result)->active = 0u;
+            return string_status;
         }
         *result = arg[0];
-        return win_crt_copy(process, arg[0], arg[1], length + 1u);
+        return win_crt_copy(process, arg[0], source, length);
     }
-    if (strcmp(name, "strncpy") == 0) {
-        uint64_t index, character;
-        if (arg[2] > WIN_MAX_IO) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-        for (index = 0u; index < arg[2]; ++index) {
-            if (!win_load(process, arg[1] + index, 1u, &character) || !win_store(process, arg[0] + index, 1u, character)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (strcmp(name, "strncpy") == 0 || strcmp(name, "wcsncpy") == 0) {
+        uint8_t width = name[0] == 'w' ? 2u : 1u;
+        uint64_t total, offset, character;
+        if (arg[2] > WIN_MAX_IO / width) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        total = arg[2] * width;
+        for (offset = 0u; offset < total; offset += width) {
+            if (!win_load(process, arg[1] + offset, width, &character) || !win_store(process, arg[0] + offset, width, character)) return XXEMUL_STATUS_ADDRESS_FAULT;
             if (character == 0u) {
-                xxemul_status fill_status = win_crt_fill(process, arg[0] + index + 1u, 0u, arg[2] - index - 1u);
+                xxemul_status fill_status = win_crt_fill(process, arg[0] + offset + width, 0u, total - offset - width);
                 if (fill_status != XXEMUL_STATUS_OK) return fill_status;
                 break;
             }
@@ -15399,17 +15567,37 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         *result = arg[0];
         return XXEMUL_STATUS_OK;
     }
-    if (strcmp(name, "strchr") == 0 || strcmp(name, "strrchr") == 0) {
-        uint64_t index, ch;
-        for (index = 0u; index < WIN_MAX_IO; ++index) {
-            if (!win_load(process, arg[0] + index, 1u, &ch)) return XXEMUL_STATUS_ADDRESS_FAULT;
-            if (ch == (uint8_t)arg[1]) {
-                *result = arg[0] + index;
-                if (strcmp(name, "strchr") == 0) return XXEMUL_STATUS_OK;
+    if (strcmp(name, "strchr") == 0 || strcmp(name, "strrchr") == 0 || strcmp(name, "wcschr") == 0) {
+        int last = strcmp(name, "strrchr") == 0;
+        uint8_t width = name[0] == 'w' ? 2u : 1u;
+        uint16_t sought = width == 2u ? (uint16_t)arg[1] : (uint8_t)arg[1];
+        uint64_t offset, ch;
+        for (offset = 0u; offset < WIN_MAX_IO; offset += width) {
+            if (!win_load(process, arg[0] + offset, width, &ch)) return XXEMUL_STATUS_ADDRESS_FAULT;
+            if (ch == sought) {
+                *result = arg[0] + offset;
+                if (!last) return XXEMUL_STATUS_OK;
             }
             if (ch == 0u) return XXEMUL_STATUS_OK;
         }
         return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    }
+    if (strcmp(name, "wcsstr") == 0) {
+        wchar_t *haystack = NULL, *needle = NULL;
+        xxemul_status status = win_crt_read_wide_string(process, arg[1], &needle);
+        if (status != XXEMUL_STATUS_OK) return status;
+        if (needle[0] == 0) {
+            *result = arg[0];
+        } else {
+            status = win_crt_read_wide_string(process, arg[0], &haystack);
+            if (status == XXEMUL_STATUS_OK) {
+                const wchar_t *match = wcsstr(haystack, needle);
+                if (match != NULL) *result = arg[0] + 2u * (size_t)(match - haystack);
+            }
+        }
+        free(haystack);
+        free(needle);
+        return status;
     }
     if (strcmp(name, "strstr") == 0 || strcmp(name, "strcspn") == 0) {
         char *left = NULL, *right = NULL;
@@ -16725,16 +16913,16 @@ static int win_seh_arena(xxemul_windows *process, win_seh_frame *frame, uint64_t
 }
 
 
-/* --- diagnostic instruction ring (env-gated via XXEMUL_WIN_TRACE) -------- */
+/* --- recent guest API calls (env-gated via XXEMUL_WIN_TRACE) ------------- */
 #define WIN_TRACE_RING_SIZE 8192u
 
 typedef struct win_trace_entry {
-    uint64_t ip, sp, ax, bx, cx, dx, si, di, bp;
-    uint8_t bytes[8];
+    const xxemul *emulator;
+    uint64_t ip, sp, ax;
 } win_trace_entry;
 
 static win_trace_entry win_trace_ring[WIN_TRACE_RING_SIZE];
-static size_t win_trace_pos;
+static size_t win_trace_pos, win_trace_count;
 static int win_trace_state = -1;
 
 static int win_trace_enabled(void)
@@ -16754,28 +16942,31 @@ void xxemul_windows_trace_record(xxemul *emulator)
     if (!win_trace_enabled() || !emulator || emulator->arch != XXEMUL_ARCH_X86) return;
     entry = &win_trace_ring[win_trace_pos];
     win_trace_pos = (win_trace_pos + 1u) % WIN_TRACE_RING_SIZE;
+    if (win_trace_count < WIN_TRACE_RING_SIZE) ++win_trace_count;
+    entry->emulator = emulator;
     entry->ip = emulator->x86.ip;
     entry->sp = emulator->x86.gpr[XXEMUL_X86_RSP];
     entry->ax = emulator->x86.gpr[XXEMUL_X86_RAX];
-    entry->bx = emulator->x86.gpr[XXEMUL_X86_RBX];
-    entry->cx = emulator->x86.gpr[XXEMUL_X86_RCX];
-    entry->dx = emulator->x86.gpr[XXEMUL_X86_RDX];
-    entry->si = emulator->x86.gpr[XXEMUL_X86_RSI];
-    entry->di = emulator->x86.gpr[XXEMUL_X86_RDI];
-    entry->bp = emulator->x86.gpr[XXEMUL_X86_RBP];
-    memset(entry->bytes, 0, sizeof(entry->bytes));
-    (void)xxemul_read_memory(emulator, entry->ip, entry->bytes, sizeof(entry->bytes));
 }
 
 void xxemul_windows_trace_dump(void)
 {
-    size_t index, count = WIN_TRACE_RING_SIZE;
     if (!win_trace_enabled()) return;
-    if (win_trace_pos < count) count = win_trace_pos;
-    for (index = 0; index < count; ++index) {
-        const win_trace_entry *entry = &win_trace_ring[(win_trace_pos + WIN_TRACE_RING_SIZE - count + index) % WIN_TRACE_RING_SIZE];
-    }
     fflush(stderr);
+}
+
+static void win_trace_exception_tail(xxemul *emulator)
+{
+    unsigned printed = 0u;
+    for (size_t age = 1u; age <= win_trace_count && printed < 8u; ++age) {
+        const win_trace_entry *entry = &win_trace_ring[(win_trace_pos + WIN_TRACE_RING_SIZE - age) % WIN_TRACE_RING_SIZE];
+        if (entry->emulator != emulator) continue;
+        const char *thunk = xxemul_windows_thunk_qualified_name(emulator, entry->ip);
+        fprintf(stderr, "[xxemul previous guest API] %s ip=%llx sp=%llx ax=%llx\n",
+                thunk ? thunk : "", (unsigned long long)entry->ip,
+                (unsigned long long)entry->sp, (unsigned long long)entry->ax);
+        ++printed;
+    }
 }
 
 static xxemul_status win_seh_begin(xxemul_windows *process, const xxemul_x86_state *cpu, const xxemul_arm_state *arm, uint32_t code, uint32_t flags, uint64_t address,
@@ -16784,6 +16975,16 @@ static xxemul_status win_seh_begin(xxemul_windows *process, const xxemul_x86_sta
     win_seh_frame *frame;
     unsigned index;
     if (xxemul_windows_trace_active()) {
+        uint64_t base = 0u;
+        const char *image = NULL;
+        if (win_image_owner_base(process, address, &base) == XXEMUL_STATUS_OK && base)
+            image = base == process->image_base ? process->guest_program_path : win_module_name(process, base);
+        fprintf(stderr, "[xxemul exception] code=%08x ip=%llx image=%s rva=%llx access=%llu target=%llx\n",
+                (unsigned)code, (unsigned long long)address, image ? image : "",
+                (unsigned long long)(address - base),
+                (unsigned long long)(parameters && count ? parameters[0] : 0u),
+                (unsigned long long)(parameters && count >= 2u ? parameters[1] : 0u));
+        win_trace_exception_tail(process->emulator);
         xxemul_windows_trace_dump();
     }
     if (process->seh_depth >= WIN_MAX_SEH_DEPTH) return win_seh_terminate(process, 0xc00000fdu);
@@ -18480,7 +18681,10 @@ static void win_thread_end(xxemul_windows *process, size_t slot, uint32_t code)
                 win_window_release(process, UINT64_C(0x10000) + n);
         for (n = 0; n < WIN_GUI_OBJECTS; n++) {
             win_gui_object *dc = &process->gui_objects[n];
-            if (dc->active && dc->kind == WIN_GUI_DC && dc->owner_id == thread->id) win_gui_release_dc(process, dc);
+            if (dc->active && dc->kind == WIN_GUI_DC && !dc->persistent_dc && dc->owner_id == thread->id)
+                win_gui_release_dc(process, dc);
+            if (dc->active && dc->kind == WIN_GUI_DEFERRED_POSITION && dc->owner_id == thread->id)
+                win_window_release_deferred(dc);
         }
     }
     {
@@ -18731,6 +18935,7 @@ int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
     index = win_api_index(process, ip);
     if (index == SIZE_MAX) return 0;
     api = &process->apis[index];
+    xxemul_windows_trace_record(process->emulator);
     if (api->address == ip) {
         const win64_service *service = win64_service_export(process, api->module, api->name);
         /* Existing API entry points already share their implementation with

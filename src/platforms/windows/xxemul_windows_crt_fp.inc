@@ -141,7 +141,16 @@ static xxemul_status win_crt_fp_math(xxemul_windows *process, const char *name, 
 static xxemul_status win_crt_fp_call(xxemul_windows *process, const char *name, const uint64_t *arguments, uint64_t *result)
 {
     xxemul *emulator = process->emulator;
-    if (emulator->arch != XXEMUL_ARCH_X86 || win_word_size(emulator) != 4u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if (emulator->arch != XXEMUL_ARCH_X86) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if (strcmp(name, "_isnan") == 0) {
+        const uint64_t bits = win_word_size(emulator) == 8u ? win_le64(emulator->x86.xmm[0])
+            : ((uint64_t)(uint32_t)arguments[1] << 32u) | (uint32_t)arguments[0];
+        /* Classify by encoding even for signaling NaNs, without floating-point side effects. */
+        *result = (bits & UINT64_C(0x7ff0000000000000)) == UINT64_C(0x7ff0000000000000) &&
+                  (bits & UINT64_C(0x000fffffffffffff)) != 0u;
+        return XXEMUL_STATUS_OK;
+    }
+    if (win_word_size(emulator) != 4u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     if (strcmp(name, "_control87") == 0) {
         *result = win_crt_control87(emulator, (uint32_t)arguments[0], (uint32_t)arguments[1]);
         return XXEMUL_STATUS_OK;

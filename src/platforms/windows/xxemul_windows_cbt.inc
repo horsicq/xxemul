@@ -1,4 +1,4 @@
-/* Finite current-thread WH_CBT/WH_MSGFILTER chains. Every callback executes as
+/* Finite current-thread WH_CBT, WH_MSGFILTER, and WH_GETMESSAGE chains. Every callback executes as
  * guest code. Snapshot membership is fixed per event; eligibility is rechecked
  * before each invocation. CallNext owns a separate saved caller and position. */
 static uint32_t win_hook_owner(const xxemul_windows *p)
@@ -41,13 +41,13 @@ static xxemul_status win_hook_snapshot(xxemul_windows *p, int id, int code,
 {
     unsigned i, n = 0u;
     uint32_t owner = win_hook_owner(p);
-    if (id != 5 && id != -1) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if (id != 5 && id != -1 && id != 3) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     for (i = 0u; i < WIN_HOOK_SLOTS; ++i) {
         const win_hook_record *h = &p->hooks.records[i];
         unsigned at;
         if (!h->allocated || !h->enabled || h->owner_id != owner || h->id != id) continue;
         if ((id == 5 && code != 0 && code != 3 && code != 4 && code != 5) ||
-            (h->wide != (uint8_t)!!wide && !(id == 5 && (code == 0 || code == 5))))
+            (h->wide != (uint8_t)!!wide && id != 3 && !(id == 5 && (code == 0 || code == 5))))
             return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         at = n++;
         while (at && p->hooks.records[tokens[at - 1u].slot].sequence < h->sequence) {
@@ -154,9 +154,10 @@ static xxemul_status win_hook_finish(xxemul_windows *p, win_hook_call *c,
     emu->x86 = caller;
     emu->x87_control = control;
     emu->x86_mxcsr = mxcsr;
+    if (info) { memset(info, 0, sizeof(*info)); info->address = caller.ip; info->next_address = caller.ip; }
+    if (root && resume_kind == WIN_HOOK_RESUME_MESSAGE) return XXEMUL_STATUS_OK;
     if (win_word_size(emu) == 4u) value = (uint32_t)value;
     emu->x86.gpr[XXEMUL_X86_RAX] = root && resume_kind == WIN_HOOK_RESUME_API ? !!value : value;
-    if (info) { memset(info, 0, sizeof(*info)); info->address = caller.ip; info->next_address = caller.ip; }
     if (root && resume_kind != WIN_HOOK_RESUME_API)
         return win_cbt_creator_resume(p, resume_kind, creator_slot, creator_sequence, value, info);
     return XXEMUL_STATUS_OK;
@@ -225,6 +226,7 @@ static xxemul_status win_hook_begin(xxemul_windows *p, int id, int code,
     status = win_hook_snapshot(p, id, code, wide, tokens, &count);
     if (status != XXEMUL_STATUS_OK) return status;
     if (!count) {
+        if (kind == WIN_HOOK_RESUME_MESSAGE) return XXEMUL_STATUS_OK;
         if (kind != WIN_HOOK_RESUME_API) return win_cbt_creator_resume(p, kind, slot, sequence, 0u, info);
         p->emulator->x86.gpr[XXEMUL_X86_RAX] = 0u;
         if (info) info->next_address = p->emulator->x86.ip;
@@ -265,6 +267,27 @@ static xxemul_status win_msgfilter_begin(xxemul_windows *p, int code, uint64_t w
                                         unsigned slot, uint64_t sequence,
                                         xxemul_step_info *info)
 { return win_hook_begin(p, -1, code, wp, lp, wide, kind, slot, sequence, info); }
+
+static xxemul_status win_getmessage_hook(xxemul_windows *p, uint64_t message, int remove, xxemul_step_info *info)
+{
+    /* WH_GETMESSAGE has the same MSG structure in ANSI and Unicode calls. */
+    return win_hook_begin(p, 3, 0, (uint64_t)!!remove, message, 0, WIN_HOOK_RESUME_MESSAGE, 0u, 0u, info);
+}
+
+static void win_getmessage_hook_pending(xxemul_windows *p, uint64_t message, int remove)
+{
+    win_hook_pending *pending = &p->hooks.pending[p->thread_current];
+    uint32_t owner = win_hook_owner(p);
+    for (unsigned i = 0u; i < WIN_HOOK_SLOTS; ++i) {
+        const win_hook_record *hook = &p->hooks.records[i];
+        if (!hook->enabled || hook->owner_id != owner || hook->id != 3) continue;
+        pending->owner_id = owner;
+        pending->kind = WIN_HOOK_PENDING_MESSAGE;
+        pending->lparam = message;
+        pending->wparam = (uint64_t)!!remove;
+        return;
+    }
+}
 
 static xxemul_status win_cbt_return(xxemul_windows *p, xxemul_step_info *info)
 {
@@ -314,6 +337,8 @@ static xxemul_status win_cbt_api_continue(xxemul_windows *p, xxemul_step_info *i
     if (pending.kind == WIN_HOOK_PENDING_FILTER)
         return win_msgfilter_begin(p, pending.code, 0u, pending.lparam, pending.wide,
                                     WIN_HOOK_RESUME_API, 0u, 0u, info);
+    if (pending.kind == WIN_HOOK_PENDING_MESSAGE)
+        return win_getmessage_hook(p, pending.lparam, (int)pending.wparam, info);
     if (pending.kind != WIN_HOOK_PENDING_NEXT || pending.call_slot >= WIN_HOOK_CALLS)
         return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     c = &p->hooks.calls[pending.call_slot];
@@ -345,7 +370,7 @@ static int win_cbt_api(xxemul_windows *p, const win_api *api, const uint64_t *a,
         uint64_t procedure = width == 4u ? (uint32_t)a[1] : a[1];
         int32_t id = (int32_t)a[0];
         if (!procedure) { p->last_error = 87u; return 1; }
-        if ((id != 5 && id != -1) || a[2] || !(uint32_t)a[3] || (uint32_t)a[3] != owner) {
+        if ((id != 5 && id != -1 && id != 3) || a[2] || !(uint32_t)a[3] || (uint32_t)a[3] != owner) {
             *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION; return 1;
         }
         if (!win_memory_span(p, procedure, 1u)) { p->last_error = 998u; return 1; }

@@ -122,9 +122,19 @@ static int win_region_call(xxemul_windows *p,const char *name,const uint64_t *ar
         if(region->region_count){copy=(win_region_rect*)malloc(region->region_count*sizeof(*copy));if(!copy){p->last_error=8u;return 1;}memcpy(copy,region->region_rects,region->region_count*sizeof(*copy));}
         free(o->region_rects);o->region_rects=copy;o->region_count=region->region_count;*result=win_region_type(o);return 1;
     }
-    if(win_equal(name,"CreateRectRgn")){
+    if(win_equal(name,"CreateRectRgn")||win_equal(name,"CreateRectRgnIndirect")){
         int32_t v[4];uint64_t handle;win_region_rect *r=NULL;
-        for(unsigned i=0;i<4u;i++){v[i]=(int32_t)arg[i];if(v[i]<-INT32_C(67108864)||v[i]>INT32_C(67108863)){p->last_error=87u;return 1;}}
+        if (win_equal(name, "CreateRectRgnIndirect")) {
+            uint8_t bytes[16];
+            if (!arg[0] || !win_read(p, arg[0], bytes, sizeof(bytes))) {
+                p->last_error = 998u;
+                return 1;
+            }
+            for (size_t i = 0u; i < 4u; ++i) v[i] = (int32_t)win_le32(bytes + i * 4u);
+        } else {
+            for (size_t i = 0u; i < 4u; ++i) v[i] = (int32_t)arg[i];
+        }
+        for(unsigned i=0;i<4u;i++){if(v[i]<-INT32_C(67108864)||v[i]>INT32_C(67108863)){p->last_error=87u;return 1;}}
         if(v[0]>v[2]){int32_t t=v[0];v[0]=v[2];v[2]=t;}if(v[1]>v[3]){int32_t t=v[1];v[1]=v[3];v[3]=t;}
         if(v[0]!=v[2]&&v[1]!=v[3]){r=(win_region_rect *)malloc(sizeof(*r));if(!r){p->last_error=8u;return 1;}*r=(win_region_rect){v[0],v[1],v[2],v[3]};}
         handle=win_gui_new(p,WIN_GUI_REGION,0u);if(!handle){free(r);p->last_error=8u;return 1;}

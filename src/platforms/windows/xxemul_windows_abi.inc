@@ -76,6 +76,32 @@ static uint8_t win_import_argument_count(const char *name)
         {"InterlockedCompareExchange", 3u}, /* kernel32.dll:986 */
         {"InterlockedExchangeAdd", 2u}, /* kernel32.dll:990 */
 
+        /* WinAWT imports verified against the x86 Windows SDK import libraries. */
+        {"Arc", 9u}, /* gdi32.dll */
+        {"BeginPath", 1u}, /* gdi32.dll */
+        {"EndPath", 1u}, /* gdi32.dll */
+        {"ExtSelectClipRgn", 3u}, /* gdi32.dll */
+        {"ExtTextOutW", 8u}, /* gdi32.dll */
+        {"FillPath", 1u}, /* gdi32.dll */
+        {"GetClipRgn", 2u}, /* gdi32.dll */
+        {"GetNearestPaletteIndex", 2u}, /* gdi32.dll */
+        {"OffsetClipRgn", 3u}, /* gdi32.dll */
+        {"OffsetWindowOrgEx", 4u}, /* gdi32.dll */
+        {"Pie", 9u}, /* gdi32.dll */
+        {"Polygon", 3u}, /* gdi32.dll */
+        {"Polyline", 3u}, /* gdi32.dll */
+        {"RoundRect", 7u}, /* gdi32.dll */
+        {"SetRectRgn", 5u}, /* gdi32.dll */
+        {"TextOutW", 5u}, /* gdi32.dll */
+        {"CreateIconIndirect", 1u}, /* user32.dll */
+        {"DrawCaption", 4u}, /* user32.dll */
+        {"DrawFocusRect", 2u}, /* user32.dll */
+        {"InvalidateRgn", 3u}, /* user32.dll */
+        {"MapVirtualKeyA", 2u}, /* user32.dll */
+        {"ScrollDC", 7u}, /* user32.dll */
+        {"SetMenuItemInfoA", 4u}, /* user32.dll */
+        {"ToAscii", 5u}, /* user32.dll */
+
         /* Additional imported signatures: primary Wine evidence in
          * Packer_11_Research_20261104/FSG/native/abi_audit.json. */
         {"ActivateKeyboardLayout", 2u}, /* user32.dll:219 */
@@ -87,6 +113,7 @@ static uint8_t win_import_argument_count(const char *name)
         {"CreateHalftonePalette", 1u}, /* gdi32.dll:80 */
         {"CreateIcon", 7u}, /* user32.dll:330 */
         {"CreateRectRgn", 4u}, /* gdi32.dll:94 */
+        {"CreateRectRgnIndirect", 1u},
         {"DefFrameProcW", 5u}, /* user32.dll:385 */
         {"DefMDIChildProcW", 4u}, /* user32.dll:387 */
         {"DeleteMenu", 3u}, /* user32.dll:393 */
@@ -460,6 +487,7 @@ static uint8_t win_import_argument_count(const char *name)
         {"UnpackDDElParam", 4u}, /* user32.dll:1176 */
         {"UpdateWindow", 1u}, /* user32.dll:1193 */
         {"ValidateRect", 2u}, /* user32.dll:1205 */
+        {"ValidateRgn", 2u},
         {"WinHelpA", 4u}, /* user32.dll:1219 */
         {"WriteConsoleA", 5u}, /* kernel32.dll:1666 */
         {"WritePrinter", 4u}, /* winspool.drv:188 */
