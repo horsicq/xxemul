@@ -49,6 +49,14 @@ static win_gui_object *win_gdi_surface(xxemul_windows *p,win_gui_object *dc,xxem
 static int win_gdi_clip(xxemul_windows *p,const win_gui_object *dc,int32_t x,int32_t y)
 {
     const win_gui_object *window,*region;
+    if (dc->clip_region) {
+        uint32_t i;
+        for (i = 0u; i < dc->clip_region->count; ++i) {
+            const win_region_rect *r = &dc->clip_region->rects[i];
+            if (x >= r->left && x < r->right && y >= r->top && y < r->bottom) break;
+        }
+        if (i == dc->clip_region->count) return 0;
+    }
     if (dc->paint_pending && (x < dc->paint_rect.left || x >= dc->paint_rect.right ||
                              y < dc->paint_rect.top || y >= dc->paint_rect.bottom)) return 0;
     if(dc->style&&dc->style!=WIN_GDI_OWNED_DISPLAY_DC)return 1;

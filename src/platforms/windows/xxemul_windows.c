@@ -509,7 +509,8 @@ enum {
     WIN_GUI_NOTIFICATION_ICON = 12,
     WIN_GUI_PALETTE = 13,
     WIN_GUI_CURSOR = 14,
-    WIN_GUI_DEFERRED_POSITION = 15
+    WIN_GUI_DEFERRED_POSITION = 15,
+    WIN_GUI_PEN = 16
 };
 #define WIN_REGION_MAX_RECTS 4096u
 typedef struct win_region_rect {
@@ -536,14 +537,21 @@ typedef struct win_dib_section {
     uint32_t colors[256];
     unsigned color_count;
 } win_dib_section;
+typedef struct win_gdi_clip_region {
+    uint32_t references, count;
+    win_region_rect rects[];
+} win_gdi_clip_region;
 typedef struct win_gdi_dc_state {
     uint64_t bitmap, font, brush, palette, realized_palette, colors[2];
+    uint64_t pen;
     int32_t x, y;
     uint32_t background_mode;
+    win_gdi_clip_region *clip_region;
 } win_gdi_dc_state;
 typedef struct win_deferred_window_batch win_deferred_window_batch;
 typedef struct win_gui_object {
     uint64_t parent, font, brush, icon[2], resource;
+    uint64_t pen;
     uint64_t palette, realized_palette;
     uint64_t generation, dialog_proc, dialog_result;
     uint64_t procedure, stock_procedure, instance, menu, extra, user_data, window_region, canvas;
@@ -558,6 +566,7 @@ typedef struct win_gui_object {
     size_t dc_state_count, dc_state_capacity;
     uint64_t client_dc;
     win_region_rect paint_rect;
+    win_gdi_clip_region *clip_region;
     win_window_property *properties;
     win_region_rect *region_rects;
     uint32_t region_count;
@@ -574,6 +583,17 @@ typedef struct win_gui_object {
     uint8_t host_managed, button_check_state, delegates_button, paint_pending, paint_erase;
     uint8_t persistent_dc;
 } win_gui_object;
+static void win_gdi_release_clip(win_gdi_clip_region *clip)
+{
+    if (clip && !--clip->references) free(clip);
+}
+static void win_gui_free_dc_states(win_gui_object *object)
+{
+    for (size_t i = 0u; i < object->dc_state_count; ++i)
+        win_gdi_release_clip(object->dc_states[i].clip_region);
+    free(object->dc_states);
+    win_gdi_release_clip(object->clip_region);
+}
 typedef struct win_object_origin {
     int64_t x, y;
 } win_object_origin;
@@ -4963,7 +4983,7 @@ void xxemul_windows_destroy(xxemul_windows *process)
         free(process->gui_objects[i].tree_view);
         free(process->gui_objects[i].dib_section);
         free(process->gui_objects[i].palette_entries);
-        free(process->gui_objects[i].dc_states);
+        win_gui_free_dc_states(&process->gui_objects[i]);
         free(process->gui_objects[i].deferred_window_batch);
         free(process->gui_objects[i].region_rects);
     }
@@ -10262,7 +10282,7 @@ static void win_gui_release_dc(xxemul_windows *process, win_gui_object *dc)
 {
     win_gui_object *bitmap = dc->style == 1u ? win_gui_at(process, dc->resource) : NULL;
     if (bitmap && bitmap->kind == WIN_GUI_BITMAP && !bitmap->id) bitmap->parent = 0u;
-    free(dc->dc_states);
+    win_gui_free_dc_states(dc);
     memset(dc, 0, sizeof(*dc));
 }
 static void win_gui_reset_dc_paint(win_gui_object *dc)
@@ -18487,12 +18507,19 @@ static int win_thread_wait_ready(xxemul_windows *process, size_t slot, uint64_t 
                                   thread->wait_message_mask, value);
 }
 
-static int win_thread_needs_message_input(const xxemul_windows *process)
+static int win_thread_needs_message_input(xxemul_windows *process)
 {
     if (!process->device_enabled || process->emulator->arch != XXEMUL_ARCH_X86) return 0;
+    const uint64_t window_wait_ip = process->runtime_base + WIN_WINDOW_WAIT_OFFSET;
     for (size_t i = 0u; i < WIN_MAX_THREADS; ++i) {
         const win_thread_context *thread = &process->threads[i];
-        if (thread->active && !thread->suspended && thread->blocked == 2u && thread->wait_messages && thread->wait_message_mask) return 1;
+        if (!thread->active || thread->suspended || thread->blocked != 2u) continue;
+        if (thread->wait_messages && thread->wait_message_mask) return 1;
+        /* GetMessage and WaitMessage use a private event, so their callers
+         * can stay blocked after the last runnable worker exits. */
+        const win_window_wait *wait = &process->window_waits[i];
+        if (thread->cpu.ip == window_wait_ip && wait->active && !process->message_boxes[i].handle &&
+            win_device_target(process)) return 1;
     }
     return 0;
 }

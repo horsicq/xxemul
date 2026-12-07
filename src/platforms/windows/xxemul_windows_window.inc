@@ -2069,6 +2069,22 @@ static int win_window_call(xxemul_windows *p,const char *name,const uint64_t *ar
 {
     uint8_t width=win_word_size(p->emulator);win_gui_object *o;win_window_frame *f;size_t i;
     *status=XXEMUL_STATUS_OK;
+    if (win_equal(name, "OffsetRect")) {
+        uint8_t rectangle[16];
+        uint32_t dx = (uint32_t)arg[1], dy = (uint32_t)arg[2];
+        if (!arg[0]) return 1;
+        if (!win_read(p, arg[0], rectangle, sizeof(rectangle))) {
+            *status = XXEMUL_STATUS_ADDRESS_FAULT;
+            return 1;
+        }
+        win_put32(rectangle, win_le32(rectangle) + dx);
+        win_put32(rectangle + 4u, win_le32(rectangle + 4u) + dy);
+        win_put32(rectangle + 8u, win_le32(rectangle + 8u) + dx);
+        win_put32(rectangle + 12u, win_le32(rectangle + 12u) + dy);
+        if (!win_write(p, arg[0], rectangle, sizeof(rectangle))) *status = XXEMUL_STATUS_ADDRESS_FAULT;
+        else *result = 1u;
+        return 1;
+    }
     if (win_equal(name, "PtInRect")) {
         uint8_t rectangle[16];
         int32_t x = (int32_t)arg[1];

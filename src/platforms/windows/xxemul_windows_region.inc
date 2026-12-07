@@ -88,10 +88,78 @@ failed:
 }
 static void win_region_put_rect(uint8_t *bytes,const win_region_rect *r)
 {win_put32(bytes,(uint32_t)r->left);win_put32(bytes+4u,(uint32_t)r->top);win_put32(bytes+8u,(uint32_t)r->right);win_put32(bytes+12u,(uint32_t)r->bottom);}
+
+static int win_region_make_rect(xxemul_windows *process, const int32_t v[4], win_region_rect **result)
+{
+    *result = NULL;
+    for (size_t i = 0u; i < 4u; ++i) {
+        if (v[i] < -INT32_C(67108864) || v[i] > INT32_C(67108863)) {
+            process->last_error = 87u;
+            return 0;
+        }
+    }
+    if (v[0] == v[2] || v[1] == v[3]) return 1;
+    win_region_rect *rect = (win_region_rect *)malloc(sizeof(*rect));
+    if (!rect) {
+        process->last_error = 8u;
+        return 0;
+    }
+    *rect = (win_region_rect){v[0] < v[2] ? v[0] : v[2], v[1] < v[3] ? v[1] : v[3],
+                             v[0] < v[2] ? v[2] : v[0], v[1] < v[3] ? v[3] : v[1]};
+    *result = rect;
+    return 1;
+}
+
+static uint32_t win_region_select_clip(xxemul_windows *process, uint64_t dc_handle, uint64_t region_handle)
+{
+    win_gui_object *dc = win_gui_at(process, dc_handle);
+    win_gui_object *region = win_region_at(process, region_handle);
+    win_gdi_clip_region *clip = NULL;
+    if (!dc || dc->kind != WIN_GUI_DC || dc->owner_id != process->threads[process->thread_current].id ||
+        (region_handle && !region)) {
+        process->last_error = 6u;
+        return 0u;
+    }
+    if (region) {
+        size_t bytes = region->region_count * sizeof(*region->region_rects);
+        clip = (win_gdi_clip_region *)malloc(sizeof(*clip) + bytes);
+        if (!clip) {
+            process->last_error = 8u;
+            return 0u;
+        }
+        clip->references = 1u;
+        clip->count = region->region_count;
+        if (bytes) memcpy(clip->rects, region->region_rects, bytes);
+    }
+    win_gdi_release_clip(dc->clip_region);
+    dc->clip_region = clip;
+    return region ? win_region_type(region) : 2u; /* SIMPLEREGION */
+}
+
 static int win_region_call(xxemul_windows *p,const char *name,const uint64_t *arg,uint64_t *result,xxemul_status *status)
 {
     win_gui_object *o;
     *status=XXEMUL_STATUS_OK;
+    if (win_equal(name, "SelectClipRgn")) {
+        *result = win_region_select_clip(p, arg[0], arg[1]);
+        return 1;
+    }
+    if (win_equal(name, "SetRectRgn")) {
+        win_region_rect *rect;
+        int32_t coordinates[4];
+        o = win_region_at(p, arg[0]);
+        if (!o) {
+            p->last_error = 6u;
+            return 1;
+        }
+        for (size_t i = 0u; i < 4u; ++i) coordinates[i] = (int32_t)arg[i + 1u];
+        if (!win_region_make_rect(p, coordinates, &rect)) return 1;
+        free(o->region_rects);
+        o->region_rects = rect;
+        o->region_count = rect ? 1u : 0u;
+        *result = 1u;
+        return 1;
+    }
     if(win_equal(name,"SetWindowRgn")){
         win_gui_object *window=win_window_at(p,arg[0]),*region=NULL,*old;
         win_window_frame *frame;uint8_t pos[40]={0};uint8_t width=win_word_size(p->emulator);unsigned off=width*2u;
@@ -134,9 +202,7 @@ static int win_region_call(xxemul_windows *p,const char *name,const uint64_t *ar
         } else {
             for (size_t i = 0u; i < 4u; ++i) v[i] = (int32_t)arg[i];
         }
-        for(unsigned i=0;i<4u;i++){if(v[i]<-INT32_C(67108864)||v[i]>INT32_C(67108863)){p->last_error=87u;return 1;}}
-        if(v[0]>v[2]){int32_t t=v[0];v[0]=v[2];v[2]=t;}if(v[1]>v[3]){int32_t t=v[1];v[1]=v[3];v[3]=t;}
-        if(v[0]!=v[2]&&v[1]!=v[3]){r=(win_region_rect *)malloc(sizeof(*r));if(!r){p->last_error=8u;return 1;}*r=(win_region_rect){v[0],v[1],v[2],v[3]};}
+        if (!win_region_make_rect(p, v, &r)) return 1;
         handle=win_gui_new(p,WIN_GUI_REGION,0u);if(!handle){free(r);p->last_error=8u;return 1;}
         o=win_region_at(p,handle);o->region_rects=r;o->region_count=r?1u:0u;*result=handle;return 1;
     }
