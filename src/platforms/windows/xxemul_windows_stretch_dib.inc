@@ -1,11 +1,32 @@
 /* Bounded 8-bit RGB DIB conversion and integer enlargement. Window DC pixels
  * belong to an engine-owned backing bitmap, not a host desktop or renderer. */
+enum { WIN_DESKTOP_WIDTH = 640, WIN_DESKTOP_HEIGHT = 480 };
+#define WIN_DESKTOP_BACKGROUND UINT32_C(0xff324753)
+
+static xxemul_status win_compose_desktop(xxemul_windows *process);
+
+static win_gui_object *win_gdi_desktop_surface(xxemul_windows *process)
+{
+    win_gui_object *bitmap = win_gui_at(process, process->desktop_bitmap);
+    if (bitmap) return bitmap;
+    process->desktop_bitmap = win_gdi_bitmap(process, WIN_DESKTOP_WIDTH, WIN_DESKTOP_HEIGHT, 32u);
+    bitmap = win_gui_at(process, process->desktop_bitmap);
+    if (!bitmap) return NULL;
+    for (int32_t y = 0; y < WIN_DESKTOP_HEIGHT; ++y) {
+        uint8_t *row = win_gdi_bitmap_row(process, bitmap, y);
+        for (size_t x = 0; x < WIN_DESKTOP_WIDTH; ++x)
+            win_put32(row + x * 4u, WIN_DESKTOP_BACKGROUND & UINT32_C(0x00ffffff));
+    }
+    return bitmap;
+}
+
 static win_gui_object *win_gdi_surface(xxemul_windows *p,win_gui_object *dc,xxemul_status *status)
 {
     win_gui_object *window,*bitmap,*old;
     uint64_t h;
     if(dc->owner_id!=p->threads[p->thread_current].id){p->last_error=6u;return NULL;}
     if(dc->style){bitmap=win_gui_at(p,dc->resource);return bitmap&&bitmap->kind==WIN_GUI_BITMAP?bitmap:NULL;}
+    if (!dc->parent) return win_gdi_desktop_surface(p);
     window=win_hwnd_at(p,dc->parent);
     if(!window){*status=XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;return NULL;}
     old=win_gui_at(p,window->canvas);
@@ -25,6 +46,7 @@ static int win_gdi_clip(xxemul_windows *p,const win_gui_object *dc,int32_t x,int
 {
     const win_gui_object *window,*region;
     if(dc->style)return 1;
+    if (!dc->parent) return x >= 0 && x < WIN_DESKTOP_WIDTH && y >= 0 && y < WIN_DESKTOP_HEIGHT;
     window=win_hwnd_at(p,dc->parent);if(!window)return 0;
     region=win_gui_at(p,window->window_region);if(!region)return 1;
     for(uint32_t i=0;i<region->region_count;i++){

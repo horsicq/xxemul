@@ -27,7 +27,7 @@ typedef struct win_apartment_interface {
 
 typedef struct win_apartment_call {
     xxemul_x86_state saved;
-    uint64_t saved_handles[WIN_MAX_HANDLES];
+    uint64_t saved_handles[WIN_MAX_WAIT_HANDLES];
     uint64_t saved_deadline;
     size_t saved_wait_count;
     uint32_t saved_message_mask;

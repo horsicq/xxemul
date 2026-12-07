@@ -166,7 +166,7 @@ static xxemul_status win_dialog_finish(xxemul_windows *p,win_dialog_frame *f,xxe
             if(tree<=0)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             wf=win_window_request(p,f->handle,2);if(!wf)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             p->window_pending=0;wf->caller=f->caller;wf->caller.ip=p->runtime_base+WIN_DIALOG_RETURN_OFFSET;
-            wf->cbt_wide=o->wide;wf->phase=win_window_notifies_parent(p,o)?0:1;wf->result=1;
+            wf->cbt_wide=o->wide;wf->phase=WIN_WINDOW_DESTROY_OWNED_PHASE;wf->result=1;
             f->teardown_slot=(uint32_t)(wf-p->window_frames);f->teardown_sequence=wf->sequence;
             f->phase=5;f->teardown=1;f->invoking=0;
             return win_window_invoke(p,wf,info);

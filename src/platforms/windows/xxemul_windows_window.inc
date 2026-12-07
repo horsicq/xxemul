@@ -11,6 +11,7 @@ static void win_window_button_set_check(win_gui_object *button, uint64_t check);
 #define WIN_WINDOW_SHOW_OPERATION 12u
 #define WIN_WINDOW_POSITION_HOOK_OPERATION 13u
 #define WIN_WINDOW_SEND_WAIT_STATE 4u
+#define WIN_WINDOW_DESTROY_OWNED_PHASE 4u
 static uint64_t win_window_handle(xxemul_windows *p, const win_gui_object *o)
 { return UINT64_C(0x10000) + (uint64_t)(o - p->gui_objects); }
 static win_gui_object *win_window_at(xxemul_windows *p, uint64_t h)
@@ -55,7 +56,10 @@ static void win_window_release(xxemul_windows *p,uint64_t h)
     if(o->canvas){win_gui_object *b=win_gui_at(p,o->canvas);if(b&&b->kind==WIN_GUI_BITMAP){win_allocation *a=win_find_allocation(p,b->resource);if(a)a->active=0;memset(b,0,sizeof(*b));}}
     if(o->window_region){win_gui_object *r=win_gui_at(p,o->window_region);if(r&&r->kind==WIN_GUI_REGION){free(r->region_rects);memset(r,0,sizeof(*r));}}
     a=win_find_allocation(p,o->extra);if(a)a->active=0;
-    {size_t dc;for(dc=0;dc<WIN_GUI_OBJECTS;dc++){win_gui_object *d=&p->gui_objects[dc];if(d->active&&d->kind==WIN_GUI_DC&&d->parent==h)memset(d,0,sizeof(*d));}}
+    for (size_t dc = 0; dc < WIN_GUI_OBJECTS; ++dc) {
+        win_gui_object *d = &p->gui_objects[dc];
+        if (d->active && d->kind == WIN_GUI_DC && d->parent == h) win_gui_release_dc(p, d);
+    }
     win_window_properties_release(p,o);
     free(o->listbox_items);
     free(o->tab_items);
@@ -944,6 +948,7 @@ static uint64_t win_window_enumerate_next(xxemul_windows *process, win_window_fr
     return 0u;
 }
 
+static xxemul_status win_window_destroy_next(xxemul_windows *, win_window_frame *, xxemul_step_info *);
 static xxemul_status win_window_invoke(xxemul_windows *p,win_window_frame *f,xxemul_step_info *info)
 {
     xxemul *e=p->emulator;
@@ -1027,6 +1032,8 @@ static xxemul_status win_window_invoke(xxemul_windows *p,win_window_frame *f,xxe
         }
         return status;
     }
+    if (f->operation == 2u && f->phase == WIN_WINDOW_DESTROY_OWNED_PHASE)
+        return win_window_destroy_next(p, f, info);
     if(f->operation==1u||f->operation==2u||f->operation==5u||f->operation==6u||f->operation==7u){
         win_gui_object *live=win_window_frame_object(p,f);
         if(!live)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
@@ -1098,32 +1105,35 @@ static xxemul_status win_window_destroy_next(xxemul_windows *p,win_window_frame 
 {
     size_t i;
     win_window_frame *child;
-    win_gui_object *object;
-    if(!win_window_frame_object(p,parent))return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    win_gui_object *object, *root = win_window_frame_object(p, parent);
+    int owned = parent->phase == WIN_WINDOW_DESTROY_OWNED_PHASE;
+    if (!root) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     for(i=0;i<WIN_GUI_OBJECTS;i++){
         object=&p->gui_objects[i];
         if(!object->active||(object->kind!=WIN_GUI_WINDOW&&object->kind!=WIN_GUI_DIALOG&&object->kind!=WIN_GUI_CONTROL)||object->parent!=parent->handle)continue;
+        int owned_window = (object->style & 0x40000000u) == 0u;
+        if (owned != owned_window) continue;
         if(object->destroying||++parent->message>WIN_GUI_OBJECTS)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         child=win_window_request(p,UINT64_C(0x10000)+i,2u);
         if(!child)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         p->window_pending=0;
-        parent->phase=2u;
+        if (!owned) parent->phase = 2u;
         object->destroying=1;
-        child->phase=win_window_notifies_parent(p,object)?0u:1u;
+        child->phase=WIN_WINDOW_DESTROY_OWNED_PHASE;
         child->result=1u;
         child->cbt_state=2u; /* Implicit children do not repeat explicit DestroyWindow's CBT4. */
         child->caller=parent->caller;
         child->caller.ip=p->runtime_base+WIN_WINDOW_RETURN_OFFSET;
         return win_window_invoke(p,child,info);
     }
-    parent->phase=3u;
+    if (owned) parent->phase = win_window_notifies_parent(p, root) ? 0u : 1u;
+    else parent->phase = 3u;
     return win_window_invoke(p,parent,info);
 }
 /* Validate the bounded synchronous child tree before any destroy callback.
- * Cross-thread or owned top-level attachments, and starting a new ancestor
- * destruction from an independently destroying/creating child, are explicit
- * unsupported arrangements. Reentry into an already destroying ancestor is
- * harmless and handled by DestroyWindow's existing guard. */
+ * Owned top-level windows are destroyed before their owner's WM_DESTROY.
+ * Children still receive destruction after their parent's WM_DESTROY.
+ * Reentry into an already destroying ancestor uses DestroyWindow's guard. */
 static int win_window_destroy_tree_check(xxemul_windows *p,uint64_t handle,const win_window_frame *exclude)
 {
     size_t i,j;
@@ -1140,7 +1150,7 @@ static int win_window_destroy_tree_check(xxemul_windows *p,uint64_t handle,const
             ++depth;
         }
         if(!ancestor||ancestor->parent!=handle)continue;
-        if(!(o->style&0x40000000u)||o->owner_id!=owner||o->destroying)return -1;
+        if(o->owner_id!=owner||o->destroying)return -1;
         for(j=0;j<WIN_WINDOW_FRAMES;j++)if(p->window_frames[j].active&&p->window_frames[j].handle==child&&p->window_frames[j].operation==1u)return -1;
         if(depth+2u>max_depth)max_depth=depth+2u;
     }
@@ -1200,7 +1210,7 @@ static xxemul_status win_window_cbt_resume(xxemul_windows *p,unsigned slot,uint6
         if(tree<0)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         if(!tree){p->last_error=8u;return win_window_finish_result(p,f,0u,info);}
         o->destroying=1u;
-        f->phase=win_window_notifies_parent(p,o)?0u:1u;
+        f->phase=WIN_WINDOW_DESTROY_OWNED_PHASE;
     }
     return win_window_invoke(p,f,info);
 }
@@ -1217,7 +1227,7 @@ static xxemul_status win_window_return(xxemul_windows *p,xxemul_step_info *info)
     ,nv64[]={
         3,5,6,7,12,13,14,15
     };
-    if(f&&f->operation==2u&&f->phase==2u){
+    if(f&&f->operation==2u&&(f->phase==2u||f->phase==WIN_WINDOW_DESTROY_OWNED_PHASE)){
         if(e->x86.gpr[4]!=f->caller.gpr[4])return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         if(!win_window_frame_object(p,f))return win_window_finish_result(p,f,f->result,info);
         return win_window_destroy_next(p,f,info);
@@ -1849,7 +1859,7 @@ static int win_window_call(xxemul_windows *p,const char *name,const uint64_t *ar
         if(o->destroying){*result=1;return 1;}
         {int tree=win_window_destroy_tree(p,arg[0]);if(tree<0){*status=XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;return 1;}if(!tree){p->last_error=8u;return 1;}}
         *status=win_cbt_event_supported(p,4,o->wide);if(*status!=XXEMUL_STATUS_OK)return 1;
-        f=win_window_request(p,arg[0],2u);if(f){f->cbt_wide=o->wide;f->phase=win_window_notifies_parent(p,o)?0u:1u;f->result=win_equal(name,"DestroyWindow")?1u:0u;*result=f->result;}return 1;
+        f=win_window_request(p,arg[0],2u);if(f){f->cbt_wide=o->wide;f->phase=WIN_WINDOW_DESTROY_OWNED_PHASE;f->result=win_equal(name,"DestroyWindow")?1u:0u;*result=f->result;}return 1;
     }
     if(win_prefix(name,"DefWindowProc")&&(uint32_t)arg[1]==0x47u){
         uint64_t flags;o=win_hwnd_at(p,arg[0]);if(!o){p->last_error=1400u;return 1;}

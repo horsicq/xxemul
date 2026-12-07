@@ -32,6 +32,49 @@
 
 #define XXEMUL_X86_DECODE_CACHE_SIZE 4096u
 
+static const uint8_t xxemul_x86_aes_sbox[256] = {
+    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+};
+
+static uint8_t xxemul_x86_aes_xtime(uint8_t value)
+{
+    return (uint8_t)((value << 1u) ^ ((value & 0x80u) ? 0x1bu : 0u));
+}
+
+static void xxemul_x86_aes_round(const uint8_t state[16], const uint8_t key[16], int last, uint8_t result[16])
+{
+    unsigned column, row;
+    for (column = 0u; column < 4u; ++column) {
+        uint8_t shifted[4];
+        for (row = 0u; row < 4u; ++row)
+            shifted[row] = xxemul_x86_aes_sbox[state[4u * ((column + row) & 3u) + row]];
+        if (!last) {
+            uint8_t sum = shifted[0] ^ shifted[1] ^ shifted[2] ^ shifted[3];
+            uint8_t first = shifted[0];
+            for (row = 0u; row < 3u; ++row)
+                shifted[row] ^= sum ^ xxemul_x86_aes_xtime(shifted[row] ^ shifted[row + 1u]);
+            shifted[3] ^= sum ^ xxemul_x86_aes_xtime(shifted[3] ^ first);
+        }
+        for (row = 0u; row < 4u; ++row)
+            result[4u * column + row] = shifted[row] ^ key[4u * column + row];
+    }
+}
+
 struct xxemul_x86_decode_cache_entry {
     uint64_t ip;
     uint64_t fetch_address;
@@ -2704,6 +2747,14 @@ static xxemul_status xxemul_x86_simd_binary(xxemul *emulator, const cdisasm_x86_
     }
 
     switch (instruction->name_id) {
+        case CDISASM_X86_NAME_PACKUSWB:
+            for (i = 0u; i < 16u; ++i) {
+                const uint8_t *source = i < 8u ? op1 : op2;
+                unsigned offset = (unsigned)(i % 8u) * 2u;
+                if (source[offset + 1u] & 0x80u) res[i] = 0u;
+                else res[i] = source[offset + 1u] ? UINT8_MAX : source[offset];
+            }
+            break;
         case CDISASM_X86_NAME_PXOR:
         case CDISASM_X86_NAME_VPXOR:
         case CDISASM_X86_NAME_XORPS:
@@ -3989,6 +4040,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_VPUNPCKLQDQ:
         case CDISASM_X86_NAME_PUNPCKHQDQ:
         case CDISASM_X86_NAME_VPUNPCKHQDQ: status = xxemul_x86_simd_binary(emulator, &instruction, next_ip); break;
+        case CDISASM_X86_NAME_PACKUSWB: status = xxemul_x86_simd_binary(emulator, &instruction, next_ip); break;
         case CDISASM_X86_NAME_PTEST:
         case CDISASM_X86_NAME_VPTEST: {
             uint8_t op1[16], op2[16];
@@ -4123,6 +4175,95 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 status = xxemul_x86_write_xmm_operand(emulator, &instruction, &instruction.opcode[0], next_ip, dest);
             }
             break;
+        case CDISASM_X86_NAME_PSLLW:
+        case CDISASM_X86_NAME_PSLLD:
+        case CDISASM_X86_NAME_PSLLQ:
+        case CDISASM_X86_NAME_PSRLW:
+        case CDISASM_X86_NAME_PSRLD:
+        case CDISASM_X86_NAME_PSRLQ:
+        case CDISASM_X86_NAME_PSRAW:
+        case CDISASM_X86_NAME_PSRAD: {
+            uint8_t source[16], result[16] = {0};
+            const cdisasm_x86_operand *count = &instruction.opcode[1];
+            unsigned lane_size = 2u;
+            int shift_left = instruction.name_id == CDISASM_X86_NAME_PSLLW || instruction.name_id == CDISASM_X86_NAME_PSLLD ||
+                             instruction.name_id == CDISASM_X86_NAME_PSLLQ;
+            int arithmetic = instruction.name_id == CDISASM_X86_NAME_PSRAW || instruction.name_id == CDISASM_X86_NAME_PSRAD;
+            if (instruction.operand_count != 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            status = xxemul_x86_read_xmm_operand(emulator, &instruction, &instruction.opcode[0], next_ip, source);
+            if (status != XXEMUL_STATUS_OK) break;
+            if (count->type == CDISASM_OPERAND_IMMEDIATE) {
+                right = count->imm;
+            } else {
+                uint8_t count_bytes[16];
+                status = xxemul_x86_read_xmm_operand(emulator, &instruction, count, next_ip, count_bytes);
+                if (status != XXEMUL_STATUS_OK) break;
+                right = 0u;
+                for (unsigned i = 0u; i < 8u; ++i) right |= (uint64_t)count_bytes[i] << (8u * i);
+            }
+            if (instruction.name_id == CDISASM_X86_NAME_PSLLD || instruction.name_id == CDISASM_X86_NAME_PSRLD ||
+                instruction.name_id == CDISASM_X86_NAME_PSRAD) lane_size = 4u;
+            if (instruction.name_id == CDISASM_X86_NAME_PSLLQ || instruction.name_id == CDISASM_X86_NAME_PSRLQ) lane_size = 8u;
+            if (right < lane_size * 8u || arithmetic) {
+                for (unsigned i = 0u; i < 16u; i += lane_size) {
+                    uint64_t lane = 0u;
+                    unsigned bits = lane_size * 8u;
+                    unsigned shift = (unsigned)(right < bits ? right : bits - 1u);
+                    for (unsigned j = 0u; j < lane_size; ++j) lane |= (uint64_t)source[i + j] << (8u * j);
+                    if (shift_left) lane <<= shift;
+                    else {
+                        if (arithmetic && (source[i + lane_size - 1u] & 0x80u)) lane |= UINT64_MAX << bits;
+                        lane >>= shift;
+                    }
+                    for (unsigned j = 0u; j < lane_size; ++j) result[i + j] = (uint8_t)(lane >> (8u * j));
+                }
+            }
+            status = xxemul_x86_write_xmm_operand(emulator, &instruction, &instruction.opcode[0], next_ip, result);
+        } break;
+        case CDISASM_X86_NAME_PSLLDQ:
+        case CDISASM_X86_NAME_PSRLDQ: {
+            uint8_t source[16], result[16] = {0};
+            if (instruction.operand_count != 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            status = xxemul_x86_read_xmm_operand(emulator, &instruction, &instruction.opcode[0], next_ip, source);
+            if (status != XXEMUL_STATUS_OK) break;
+            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[1], next_ip, &right);
+            if (status != XXEMUL_STATUS_OK) break;
+            if (right < sizeof(result)) {
+                size_t count = (size_t)right;
+                if (instruction.name_id == CDISASM_X86_NAME_PSLLDQ) memcpy(result + count, source, sizeof(result) - count);
+                else memcpy(result, source + count, sizeof(result) - count);
+            }
+            status = xxemul_x86_write_xmm_operand(emulator, &instruction, &instruction.opcode[0], next_ip, result);
+        } break;
+        case CDISASM_X86_NAME_AESKEYGENASSIST: {
+            uint8_t source[16], result[16];
+            unsigned pair, row;
+            if (instruction.operand_count != 3u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            status = xxemul_x86_read_xmm_operand(emulator, &instruction, &instruction.opcode[1], next_ip, source);
+            if (status != XXEMUL_STATUS_OK) break;
+            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[2], next_ip, &right);
+            if (status != XXEMUL_STATUS_OK) break;
+            /* The odd source words produce SubWord and RotWord(SubWord) pairs. */
+            for (pair = 0u; pair < 16u; pair += 8u) {
+                for (row = 0u; row < 4u; ++row)
+                    result[pair + row] = xxemul_x86_aes_sbox[source[pair + 4u + row]];
+                for (row = 0u; row < 4u; ++row)
+                    result[pair + 4u + row] = result[pair + ((row + 1u) & 3u)];
+                result[pair + 4u] ^= (uint8_t)right;
+            }
+            status = xxemul_x86_write_xmm_operand(emulator, &instruction, &instruction.opcode[0], next_ip, result);
+        } break;
+        case CDISASM_X86_NAME_AESENC:
+        case CDISASM_X86_NAME_AESENCLAST: {
+            uint8_t state[16], key[16], result[16];
+            if (instruction.operand_count != 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            status = xxemul_x86_read_xmm_operand(emulator, &instruction, &instruction.opcode[0], next_ip, state);
+            if (status != XXEMUL_STATUS_OK) break;
+            status = xxemul_x86_read_xmm_operand(emulator, &instruction, &instruction.opcode[1], next_ip, key);
+            if (status != XXEMUL_STATUS_OK) break;
+            xxemul_x86_aes_round(state, key, instruction.name_id == CDISASM_X86_NAME_AESENCLAST, result);
+            status = xxemul_x86_write_xmm_operand(emulator, &instruction, &instruction.opcode[0], next_ip, result);
+        } break;
         case CDISASM_X86_NAME_PSHUFB:
             if (instruction.operand_count != 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             {
@@ -4163,6 +4304,21 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 }
             }
             break;
+        case CDISASM_X86_NAME_MOVDDUP: {
+            uint8_t result[16];
+            const cdisasm_x86_operand *source = &instruction.opcode[1];
+            if (instruction.operand_count != 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (source->type == CDISASM_OPERAND_MEMORY && source->size == 8u) {
+                status = xxemul_x86_read_operand(emulator, &instruction, source, next_ip, &right);
+                if (status != XXEMUL_STATUS_OK) break;
+                memcpy(result, &right, 8u);
+            } else {
+                status = xxemul_x86_read_xmm_operand(emulator, &instruction, source, next_ip, result);
+                if (status != XXEMUL_STATUS_OK) break;
+            }
+            memcpy(result + 8u, result, 8u);
+            status = xxemul_x86_write_xmm_operand(emulator, &instruction, &instruction.opcode[0], next_ip, result);
+        } break;
         case CDISASM_X86_NAME_MOVSS:
         case CDISASM_X86_NAME_MOVSD:
             if (instruction.name_id == CDISASM_X86_NAME_MOVSD && instruction.operand_count == 2u && instruction.opcode[0].type == CDISASM_OPERAND_MEMORY &&
@@ -5777,8 +5933,15 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
 #endif
         case CDISASM_X86_NAME_SYSCALL:
+            if (emulator->mode != XXEMUL_MODE_X86_64) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+#if XXEMUL_ENABLE_WINDOWS
+            if (emulator->windows) {
+                status = xxemul_windows_syscall(emulator->windows, &next_ip, info);
+                break;
+            }
+#endif
 #if XXEMUL_ENABLE_ELF
-            if (emulator->linux_process == NULL || emulator->mode != XXEMUL_MODE_X86_64) {
+            if (emulator->linux_process == NULL) {
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             }
             emulator->x86.gpr[XXEMUL_X86_RCX] = next_ip;

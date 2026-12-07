@@ -35,7 +35,7 @@ static int win_vcl_release_dc(xxemul_windows *process, uint64_t window, uint64_t
     win_gui_object *dc = win_gui_at(process, handle);
     if (!dc || dc->kind != WIN_GUI_DC || dc->style || dc->parent != window ||
         dc->owner_id != process->threads[process->thread_current].id || painting != (dc->user_data != 0u)) return 0;
-    memset(dc, 0, sizeof(*dc));
+    win_gui_release_dc(process, dc);
     return 1;
 }
 

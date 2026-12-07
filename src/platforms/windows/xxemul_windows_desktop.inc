@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* Model-owned fallback for windows without a guest-rendered client surface. */
-enum { WIN_DESKTOP_WIDTH = 640, WIN_DESKTOP_HEIGHT = 480, WIN_GLYPH_WIDTH = 8, WIN_GLYPH_HEIGHT = 19,
-       WIN_GLYPH_FIRST = 32, WIN_GLYPH_COUNT = 95 };
+enum { WIN_GLYPH_WIDTH = 8, WIN_GLYPH_HEIGHT = 19, WIN_GLYPH_FIRST = 32, WIN_GLYPH_COUNT = 95 };
 
 typedef struct win_paint_rect {
     int64_t left, top, right, bottom;
@@ -223,8 +222,7 @@ static void win_paint_children(win_painter *painter, const win_gui_object *paren
     }
 }
 
-static xxemul_status win_device_paint(xxemul_windows *process, xxemul_devices *devices,
-                                      win_gui_object *root, win_gui_object *root_bitmap)
+static xxemul_status win_device_compose(xxemul_windows *process, win_gui_object *root, win_gui_object *root_bitmap)
 {
     const unsigned width = root_bitmap ? (unsigned)root_bitmap->width : WIN_DESKTOP_WIDTH;
     const unsigned height = root_bitmap ? (unsigned)root_bitmap->height : WIN_DESKTOP_HEIGHT;
@@ -246,7 +244,10 @@ static xxemul_status win_device_paint(xxemul_windows *process, xxemul_devices *d
     xxemul_status status = xxemul_video_render_argb(&font, glyphs, WIN_GLYPH_COUNT * WIN_GLYPH_WIDTH, NULL, NULL);
     if (status != XXEMUL_STATUS_OK) return status;
     win_painter painter = {.process = process, .clip = {0, 0, width, height}, .stride = width, .glyphs = glyphs};
-    win_device_raster_origin(process, root, &painter.origin.x, &painter.origin.y);
+    if (root_bitmap) {
+        painter.origin.x = root->x;
+        painter.origin.y = root->y;
+    }
     for (size_t i = 0; i < WIN_GUI_OBJECTS; ++i) {
         win_gui_object *object = &process->gui_objects[i];
         if (!object->active || (object->kind != WIN_GUI_WINDOW && object->kind != WIN_GUI_DIALOG && object->kind != WIN_GUI_CONTROL) ||
@@ -262,13 +263,30 @@ static xxemul_status win_device_paint(xxemul_windows *process, xxemul_devices *d
         win_paint_bitmap(&painter, painter.clip, root_bitmap);
         win_paint_children(&painter, root);
     } else {
-        win_paint_fill(&painter, painter.clip, 0xff324753u);
+        win_gui_object *background = win_gui_at(process, process->desktop_bitmap);
+        if (background) win_paint_bitmap(&painter, painter.clip, background);
+        else win_paint_fill(&painter, painter.clip, WIN_DESKTOP_BACKGROUND);
         for (size_t i = 0; i < painter.count; ++i) {
             win_gui_object *window = painter.ordered[i];
             if (window != root && win_device_top_level(window)) win_paint_object(&painter, window, 0);
         }
-        win_paint_object(&painter, root, 1);
+        if (root) win_paint_object(&painter, root, 1);
     }
+    return XXEMUL_STATUS_OK;
+}
+
+static xxemul_status win_compose_desktop(xxemul_windows *process)
+{
+    return win_device_compose(process, win_device_target(process), NULL);
+}
+
+static xxemul_status win_device_paint(xxemul_windows *process, xxemul_devices *devices,
+                                      win_gui_object *root, win_gui_object *root_bitmap)
+{
+    xxemul_status status = win_device_compose(process, root, root_bitmap);
+    if (status != XXEMUL_STATUS_OK) return status;
+    const unsigned width = root_bitmap ? (unsigned)root_bitmap->width : WIN_DESKTOP_WIDTH;
+    const unsigned height = root_bitmap ? (unsigned)root_bitmap->height : WIN_DESKTOP_HEIGHT;
     const xxemul_video_frame frame = {.format = XXEMUL_VIDEO_ARGB32, .width = width, .height = height,
         .stride = (size_t)width * sizeof(uint32_t), .pixels = process->device_pixels};
     return xxemul_devices_publish_frame(devices, &frame);

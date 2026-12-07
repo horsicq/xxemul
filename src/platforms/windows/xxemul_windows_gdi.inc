@@ -458,6 +458,31 @@ static uint64_t win_gdi_text_extent(xxemul_windows *p, const uint64_t *arg, int 
     return 1u;
 }
 
+static uint64_t win_gdi_char_widths(xxemul_windows *p, const uint64_t *arg)
+{
+    const win_gui_object *dc = win_gui_at(p, arg[0]);
+    uint32_t first = (uint32_t)arg[1], last = (uint32_t)arg[2];
+    if (!dc || dc->kind != WIN_GUI_DC || first > last || last > UINT8_MAX) {
+        p->last_error = 87u;
+        return 0u;
+    }
+    int64_t height, advance, leading;
+    win_gdi_font_measure(win_gui_at(p, dc->font), &height, &advance, &leading);
+    if (advance > INT32_MAX) {
+        p->last_error = 534u;
+        return 0u;
+    }
+
+    uint8_t widths[256u * 4u];
+    size_t count = (size_t)last - first + 1u;
+    for (size_t i = 0u; i < count; ++i) win_put32(widths + i * 4u, (uint32_t)advance);
+    if (!arg[3] || !win_write(p, arg[3], widths, count * 4u)) {
+        p->last_error = 998u;
+        return 0u;
+    }
+    return 1u;
+}
+
 static int win_gdi_build_text_metrics(const win_gui_object *font, int wide, uint8_t bytes[60])
 {
     int64_t height, advance, leading;
@@ -605,6 +630,73 @@ static uint64_t win_gdi_icon_resource(xxemul_windows *process, const uint64_t *a
     return handle;
 }
 
+static int win_gdi_saved_selection(const xxemul_windows *p, uint64_t object, const win_gui_object *exclude)
+{
+    for (size_t i = 0u; i < WIN_GUI_OBJECTS; ++i) {
+        const win_gui_object *dc = &p->gui_objects[i];
+        if (!dc->active || dc->kind != WIN_GUI_DC || dc == exclude) continue;
+        for (size_t j = 0u; j < dc->dc_state_count; ++j) {
+            const win_gdi_dc_state *state = &dc->dc_states[j];
+            if (state->bitmap == object || state->font == object || state->brush == object ||
+                state->palette == object || state->realized_palette == object) return 1;
+        }
+    }
+    return 0;
+}
+
+static unsigned win_gdi_save_dc(xxemul_windows *p, win_gui_object *dc)
+{
+    const size_t limit = 1024u;
+    if (dc->dc_state_count == dc->dc_state_capacity) {
+        if (dc->dc_state_count == limit) {
+            p->last_error = 8u;
+            return 0u;
+        }
+        size_t capacity = dc->dc_state_capacity ? dc->dc_state_capacity * 2u : 4u;
+        win_gdi_dc_state *states = (win_gdi_dc_state *)realloc(dc->dc_states, capacity * sizeof(*states));
+        if (!states) {
+            p->last_error = 8u;
+            return 0u;
+        }
+        dc->dc_states = states;
+        dc->dc_state_capacity = capacity;
+    }
+    dc->dc_states[dc->dc_state_count++] = (win_gdi_dc_state){
+        .bitmap = dc->resource, .font = dc->font, .brush = dc->brush,
+        .palette = dc->palette, .realized_palette = dc->realized_palette,
+        .colors = {dc->icon[0], dc->icon[1]}, .x = dc->x, .y = dc->y, .background_mode = dc->id
+    };
+    return (unsigned)dc->dc_state_count;
+}
+
+static int win_gdi_restore_dc(xxemul_windows *p, win_gui_object *dc, uint64_t handle, int32_t saved)
+{
+    int64_t index = saved < 0 ? (int64_t)dc->dc_state_count + saved : (int64_t)saved - 1;
+    if (index < 0 || (uint64_t)index >= dc->dc_state_count) {
+        p->last_error = 87u;
+        return 0;
+    }
+    const win_gdi_dc_state *state = &dc->dc_states[index];
+    if (dc->style == 1u && dc->resource != state->bitmap) {
+        win_gui_object *old = win_gui_at(p, dc->resource);
+        win_gui_object *restored = win_gui_at(p, state->bitmap);
+        if (old && !old->id) old->parent = 0u;
+        if (restored && !restored->id) restored->parent = handle;
+    }
+    dc->resource = state->bitmap;
+    dc->font = state->font;
+    dc->brush = state->brush;
+    dc->palette = state->palette;
+    dc->realized_palette = state->realized_palette;
+    dc->icon[0] = state->colors[0];
+    dc->icon[1] = state->colors[1];
+    dc->x = state->x;
+    dc->y = state->y;
+    dc->id = state->background_mode;
+    dc->dc_state_count = (size_t)index;
+    return 1;
+}
+
 static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,uint64_t *result,xxemul_status *status)
 {
     win_gui_object *o;
@@ -612,6 +704,10 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
     if (win_equal(name, "GetTextExtentPointA") || win_equal(name, "GetTextExtentPointW") ||
         win_equal(name, "GetTextExtentPoint32A") || win_equal(name, "GetTextExtentPoint32W")) {
         *result = win_gdi_text_extent(p, arg, win_suffix(name, "W"));
+        return 1;
+    }
+    if (win_equal(name, "GetCharWidthA")) {
+        *result = win_gdi_char_widths(p, arg);
         return 1;
     }
     if (win_equal(name, "GetTextMetricsA") || win_equal(name, "GetTextMetricsW")) {
@@ -623,6 +719,15 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
         return 1;
     }
     *status=XXEMUL_STATUS_OK;
+    if (win_equal(name, "SaveDC") || win_equal(name, "RestoreDC")) {
+        o = win_gui_at(p, arg[0]);
+        if (!o || o->kind != WIN_GUI_DC || o->owner_id != p->threads[p->thread_current].id) {
+            p->last_error = 6u;
+            return 1;
+        }
+        *result = win_equal(name, "SaveDC") ? win_gdi_save_dc(p, o) : (uint64_t)win_gdi_restore_dc(p, o, arg[0], (int32_t)arg[1]);
+        return 1;
+    }
     if (win_equal(name, "MoveToEx") || win_equal(name, "GetCurrentPositionEx")) {
         int move = win_equal(name, "MoveToEx");
         uint64_t point = arg[move ? 3u : 1u];
@@ -833,15 +938,12 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
         return 1;
     }
     if(win_equal(name,"DeleteDC")){
-        win_gui_object *bm;
         o=win_gui_at(p,arg[0]);
         if(!o||o->kind!=WIN_GUI_DC||!o->style||o->owner_id!=p->threads[p->thread_current].id){
             p->last_error=6u;
             return 1;
         }
-        bm=win_gui_at(p,o->resource);
-        if(bm&&bm->kind==WIN_GUI_BITMAP&&!bm->id)bm->parent=0;
-        memset(o,0,sizeof(*o));
+        win_gui_release_dc(p, o);
         *result=1;
         return 1;
     }
@@ -977,7 +1079,7 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
             return 1;
         }
         if(obj->kind==WIN_GUI_BITMAP){
-            if(!o->style||(obj->parent&&obj->parent!=arg[0]&&!obj->id)){
+            if(!o->style||(!obj->id&&((obj->parent&&obj->parent!=arg[0])||win_gdi_saved_selection(p,arg[1],o)))){
                 p->last_error=87u;
                 return 1;
             }
@@ -1102,6 +1204,14 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
             p->last_error=8u;
             return 1;
         }
+        const uint32_t *screen = NULL;
+        if (!source_dc->style && !source_dc->parent) {
+            if (win_compose_desktop(p) != XXEMUL_STATUS_OK) {
+                p->last_error = 8u;
+                return 1;
+            }
+            screen = p->device_pixels;
+        }
         copy=(uint32_t*)malloc((size_t)cx*(uint32_t)cy*sizeof(*copy));
         if(!copy){
             p->last_error=8u;
@@ -1111,7 +1221,8 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
             int32_t source_y=sy+(source_height==cy?row:(int32_t)((int64_t)row*source_height/cy));
             for(int32_t col=0;col<cx;col++){
                 int32_t source_x=sx+(source_width==cx?col:(int32_t)((int64_t)col*source_width/cx));
-                uint32_t pixel=win_gdi_pixel(p,src,source_x,source_y);
+                uint32_t pixel = screen ? screen[(size_t)source_y * WIN_DESKTOP_WIDTH + (size_t)source_x] & UINT32_C(0x00ffffff) :
+                                          win_gdi_pixel(p,src,source_x,source_y);
                 if(src->style==1u&&!src->dib_section&&dst->style>1u)pixel=win_gdi_rgb((uint32_t)(pixel?o->icon[0]:o->icon[1]));
                 else if(src->style>1u&&dst->style==1u&&!dst->dib_section)pixel=(pixel&0xffffffu)==win_gdi_rgb((uint32_t)source_dc->icon[0])?0xffffffu:0u;
                 copy[(size_t)row*(uint32_t)cx+col]=pixel;
@@ -1360,6 +1471,10 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
     }
     if(win_equal(name,"DeleteObject")){
         o=win_gui_at(p,arg[0]);
+        if (o && win_gdi_saved_selection(p, arg[0], NULL)) {
+            p->last_error = 170u;
+            return 1;
+        }
         if (o && o->kind == WIN_GUI_PALETTE) {
             if (!o->id) {
                 for (size_t i = 0u; i < WIN_GUI_OBJECTS; ++i) {

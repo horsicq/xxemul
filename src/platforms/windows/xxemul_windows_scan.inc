@@ -5,11 +5,36 @@ static int win_scan_space(char character)
     return character == ' ' || (character >= '\t' && character <= '\r');
 }
 
+static const char *win_scan_set(const char *directive, uint8_t accepted[256])
+{
+    int inverted = *directive == '^';
+    const unsigned char *item = (const unsigned char *)directive + inverted;
+    if (*item == ']') accepted[*item++] = 1u;
+    while (*item && *item != ']') {
+        unsigned first = *item++;
+        unsigned last = first;
+        if (*item == '-' && item[1] && item[1] != ']') {
+            last = item[1];
+            item += 2;
+            if (first > last) {
+                unsigned swap = first;
+                first = last;
+                last = swap;
+            }
+        }
+        for (unsigned value = first; value <= last; ++value) accepted[value] = 1u;
+    }
+    if (*item != ']') return NULL;
+    if (inverted)
+        for (unsigned value = 0u; value < 256u; ++value) accepted[value] ^= 1u;
+    return (const char *)item + 1u;
+}
+
 static xxemul_status win_scan_input(xxemul_windows *process, char *source, size_t input_size, const char *directive, uint64_t *result)
 {
     char *text = source;
     unsigned assigned = 0u;
-    int exhausted = 0;
+    int exhausted = 0, converted = 0;
     win_format_args arguments = {0u, 2u, 1};
     while (*directive) {
         if (win_scan_space(*directive)) {
@@ -52,18 +77,27 @@ static xxemul_status win_scan_input(xxemul_windows *process, char *source, size_
         char conversion = *directive;
         if (!conversion) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         ++directive;
-        if (conversion != 'c' && conversion != 'n') while (win_scan_space(*text)) ++text;
+        uint8_t accepted[256];
+        int scan_set = conversion == '[';
+        if (scan_set) {
+            if (text_modifier) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            memset(accepted, 0, sizeof(accepted));
+            directive = win_scan_set(directive, accepted);
+            if (!directive) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        }
+        if (conversion != 'c' && conversion != 'n' && !scan_set) while (win_scan_space(*text)) ++text;
         if (conversion != 'n' && !*text) {
             exhausted = 1;
             break;
         }
         size_t length = 0u;
         uint64_t value = 0u;
-        int string = conversion == 's', characters = conversion == 'c';
+        int string = conversion == 's' || scan_set, characters = conversion == 'c';
         if (string || characters) {
             if (text_modifier) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             if (!limit) limit = characters ? 1u : input_size;
-            while (length < limit && text[length] && (characters || !win_scan_space(text[length]))) ++length;
+            while (length < limit && text[length] &&
+                   (scan_set ? accepted[(unsigned char)text[length]] : characters || !win_scan_space(text[length]))) ++length;
             if (!length || (characters && length < limit)) {
                 exhausted = characters;
                 break;
@@ -100,10 +134,11 @@ static xxemul_status win_scan_input(xxemul_windows *process, char *source, size_
             } else if (!win_store(process, output, amount, value)) return XXEMUL_STATUS_ADDRESS_FAULT;
             if (conversion != 'n') ++assigned;
         }
+        converted = 1;
         text += length;
     }
     *result = assigned;
-    if (!assigned && exhausted) *result = UINT32_MAX;
+    if (!converted && exhausted) *result = UINT32_MAX;
     return XXEMUL_STATUS_OK;
 }
 

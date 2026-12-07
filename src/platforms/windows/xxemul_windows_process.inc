@@ -157,8 +157,11 @@ static xxemul_status win_children_pump(xxemul_windows *process, unsigned quantum
                  * successful process exit. Preserve it as an execution error. */
                 child->failure=status==XXEMUL_STATUS_HALTED?XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION:status;
                 if (win_trace_enabled()) {
-                    fprintf(stderr, "[xxemul child failure] pid=%u step=%llu ip=%llx status=%d\n", child->process_id,
-                            (unsigned long long)child->steps, (unsigned long long)win_seh_ip(child->emulator->windows), (int)child->failure);
+                    uint64_t ip = win_seh_ip(child->emulator->windows);
+                    const char *thunk = xxemul_windows_thunk_qualified_name(child->emulator, ip);
+                    fprintf(stderr, "[xxemul child failure] pid=%u step=%llu ip=%llx status=%d%s%s\n", child->process_id,
+                            (unsigned long long)child->steps, (unsigned long long)ip, (int)child->failure,
+                            thunk ? " api=" : "", thunk ? thunk : "");
                 }
                 return child->failure;
             }

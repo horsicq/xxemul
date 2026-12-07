@@ -127,7 +127,7 @@ xxemul_status xxemul_windows_device_frame(xxemul_windows *process, xxemul_device
     if (!process->device_enabled) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     if (win_message_box_current(process)) return win_message_box_publish(process, devices);
     win_gui_object *window = win_device_target(process);
-    if (!window) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if (!window && !process->desktop_bitmap) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     return win_device_paint(process, devices, window, win_device_window_raster(process, window));
 }
 
