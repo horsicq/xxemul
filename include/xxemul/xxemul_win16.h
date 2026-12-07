@@ -8,6 +8,14 @@
 extern "C" {
 #endif
 
+typedef enum xxemul_win16_profile {
+    XXEMUL_WIN16_PROFILE_WIN31,
+    XXEMUL_WIN16_PROFILE_WIN95
+} xxemul_win16_profile;
+
+/* Select the Windows and DOS version responses before starting a Win16 guest. */
+XXEMUL_API xxemul_status xxemul_win16_set_profile(xxemul *emulator, xxemul_win16_profile profile);
+
 /* Mount a trusted host directory as a fixed Win16 drive D through Z before starting the guest. */
 XXEMUL_API xxemul_status xxemul_win16_mount_drive(xxemul *emulator, char drive, const char *host_directory);
 

@@ -95,6 +95,8 @@ static uint8_t win_import_argument_count(const char *name)
         {"DrawTextExW", 6u}, /* user32.dll:443 */
         {"DrawTextW", 5u}, /* user32.dll:444 */
         {"EnableScrollBar", 3u}, /* user32.dll:458 */
+        {"EnumFontFamiliesA", 4u}, /* gdi32.dll */
+        {"EnumFontFamiliesW", 4u}, /* gdi32.dll */
         {"EnumFontsA", 4u}, /* gdi32.dll */
         {"EnumFontsW", 4u}, /* gdi32.dll */
         {"OpenSCManagerA", 3u}, /* advapi32.dll */

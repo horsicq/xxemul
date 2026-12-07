@@ -106,6 +106,7 @@ static uint16_t start_child(xxemul_win16 *parent, const char *file, const char *
     if (!child) return error;
 
     child->win16->parent_task = parent;
+    child->win16->profile = parent->profile;
     const char *argv[] = {guest_path};
     xxemul_status status = xxemul_start_process(child, XXEMUL_IMAGE_WINDOWS_NE, guest_path, parent->workdir, 1, argv);
     if (status != XXEMUL_STATUS_OK) {

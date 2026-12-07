@@ -186,12 +186,13 @@ static uint64_t win_gdi_default_bitmap(xxemul_windows *p)
     if(h)win_gui_at(p,h)->id=21u;
     return h;
 }
+static const uint16_t win_gdi_system_face[] = {'S', 'y', 's', 't', 'e', 'm', 0};
+
 static uint64_t win_gdi_default_font(xxemul_windows *p)
 {
     size_t i;
     uint64_t h;
     win_gui_object *o;
-    static const char name[]="System";
     for(i=0;i<WIN_GUI_OBJECTS;i++)if(p->gui_objects[i].active&&p->gui_objects[i].kind==WIN_GUI_FONT&&p->gui_objects[i].id==13u&&p->gui_objects[i].style==1u)return 0x10000u+i;
     h=win_gui_new(p,WIN_GUI_FONT,0u);
     if(!h){
@@ -203,7 +204,7 @@ static uint64_t win_gdi_default_font(xxemul_windows *p)
     o->style=1u;
     win_put32(o->logfont,WIN_GDI_SYSTEM_FONT_HEIGHT);
     o->logfont[23]=1u;
-    for(i=0;i<sizeof(name);i++)o->text[i]=(uint8_t)name[i];
+    memcpy(o->text, win_gdi_system_face, sizeof(win_gdi_system_face));
     return h;
 }
 static uint32_t win_gdi_rgb(uint32_t colorref)
@@ -457,26 +458,11 @@ static uint64_t win_gdi_text_extent(xxemul_windows *p, const uint64_t *arg, int 
     return 1u;
 }
 
-static uint64_t win_gdi_text_metrics(xxemul_windows *p, const uint64_t *arg, int wide)
+static int win_gdi_build_text_metrics(const win_gui_object *font, int wide, uint8_t bytes[60])
 {
-    const win_gui_object *dc = win_gui_at(p, arg[0]);
-    if (!dc || dc->kind != WIN_GUI_DC) {
-        p->last_error = 6u;
-        return 0u;
-    }
-    uint8_t bytes[60] = {0};
-    size_t size = wide ? sizeof(bytes) : 56u;
-    if (!arg[1] || !win_memory_span(p, arg[1], size) || !xxemul_windows_memory_access(p, arg[1], size, 1u, 0)) {
-        p->last_error = 998u;
-        return 0u;
-    }
-    const win_gui_object *font = win_gui_at(p, dc->font);
     int64_t height, advance, leading;
     win_gdi_font_measure(font, &height, &advance, &leading);
-    if (height > INT32_MAX || advance > INT32_MAX) {
-        p->last_error = 534u;
-        return 0u;
-    }
+    if (height > INT32_MAX || advance > INT32_MAX) return 0;
 
     uint32_t descent = (uint32_t)height / 4u;
     uint32_t weight = font && font->kind == WIN_GUI_FONT ? win_le32(font->logfont + 16u) : 0u;
@@ -502,6 +488,26 @@ static uint64_t win_gdi_text_metrics(xxemul_windows *p, const uint64_t *arg, int
         bytes[attributes + 2u] = font->logfont[22u];
         bytes[attributes + 4u] = font->logfont[23u];
     }
+    return 1;
+}
+
+static uint64_t win_gdi_text_metrics(xxemul_windows *p, const uint64_t *arg, int wide)
+{
+    const win_gui_object *dc = win_gui_at(p, arg[0]);
+    if (!dc || dc->kind != WIN_GUI_DC) {
+        p->last_error = 6u;
+        return 0u;
+    }
+    uint8_t bytes[60] = {0};
+    size_t size = wide ? sizeof(bytes) : 56u;
+    if (!arg[1] || !win_memory_span(p, arg[1], size) || !xxemul_windows_memory_access(p, arg[1], size, 1u, 0)) {
+        p->last_error = 998u;
+        return 0u;
+    }
+    if (!win_gdi_build_text_metrics(win_gui_at(p, dc->font), wide, bytes)) {
+        p->last_error = 534u;
+        return 0u;
+    }
     if (!win_write(p, arg[1], bytes, size)) {
         p->last_error = 998u;
         return 0u;
@@ -511,14 +517,13 @@ static uint64_t win_gdi_text_metrics(xxemul_windows *p, const uint64_t *arg, int
 
 static uint64_t win_gdi_text_face(xxemul_windows *p, const uint64_t *arg, int wide)
 {
-    static const uint16_t default_face[] = {'S', 'y', 's', 't', 'e', 'm', 0};
     const win_gui_object *dc = win_gui_at(p, arg[0]);
     if (!dc || dc->kind != WIN_GUI_DC) {
         p->last_error = 6u;
         return 0u;
     }
     const win_gui_object *font = win_gui_at(p, dc->font);
-    const uint16_t *face = font && font->kind == WIN_GUI_FONT && font->text[0] ? font->text : default_face;
+    const uint16_t *face = font && font->kind == WIN_GUI_FONT && font->text[0] ? font->text : win_gdi_system_face;
     size_t length = 0u;
     while (length < 31u && face[length]) ++length;
     if (!arg[2]) return length + 1u;
@@ -1070,7 +1075,8 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
             p->last_error=6u;
             return 1;
         }
-        if(rop!=0xcc0020u&&rop!=0x8800c6u&&rop!=0xee0086u&&rop!=0x660046u&&rop!=0x330008u&&rop!=0x1100a6u&&rop!=0x42u&&rop!=0xff0062u&&rop!=0xe20746u){
+        if(rop!=0xcc0020u&&rop!=0x8800c6u&&rop!=0xee0086u&&rop!=0x660046u&&rop!=0x330008u&&
+           rop!=0x1100a6u&&rop!=0x42u&&rop!=0xff0062u&&rop!=0xe20746u&&rop!=0xca0749u){
             if (win_trace_enabled()) fprintf(stderr, "[xxemul bitmap transfer] unimplemented raster operation %08x\n", rop);
             *status=XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             return 1;
@@ -1079,7 +1085,7 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
         if(!dst)return 1;
         src=win_gdi_surface(p,source_dc,status);
         if(!src)return 1;
-        if (rop == 0xe20746u) {
+        if (rop == 0xe20746u || rop == 0xca0749u) {
             const win_gui_object *brush = win_gui_at(p, o->brush);
             pattern = brush ? win_gdi_rgb(brush->id) : 0x00ffffffu;
         }
@@ -1127,6 +1133,8 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
                 case 0x1100a6u:v=~(a|b);
                 break;
                 case 0xe20746u:v=(a&pattern)|(~a&b); /* DSPDxax */
+                break;
+                case 0xca0749u:v=(a&pattern)|(b&~pattern); /* DPSDxax */
                 break;
                 case 0x42u:v=0;
                 break;

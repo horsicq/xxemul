@@ -17,7 +17,15 @@
 #include <string.h>
 #include <time.h>
 
-enum { WIN16_WINDOWS_VERSION_AX = 0x0a03u, WIN16_WINDOWS_FLAGS = 0x0425u };
+enum { WIN16_WINDOWS_FLAGS = 0x0425u };
+
+static const struct {
+    uint32_t windows_version;
+    uint16_t dos_version, enhanced_mode_version;
+} win16_versions[] = {
+    [XXEMUL_WIN16_PROFILE_WIN31] = {UINT32_C(0x06160a03), 0x1606u, 0x0a03u},
+    [XXEMUL_WIN16_PROFILE_WIN95] = {UINT32_C(0x07005f03), 0x0007u, 0x0004u},
+};
 
 enum win16_api {
     API_RESOURCE_DIALOG, API_WINDOW_CLASS, API_CAPTURE, API_POST_MESSAGE, API_TRANSLATE_MESSAGE, API_DISPATCH_MESSAGE,
@@ -681,6 +689,17 @@ static const char *drive_root(const xxemul_win16 *process, unsigned drive)
     if (drive == WIN16_BOOT_DRIVE) return *process->workdir ? process->workdir : NULL;
     while (process->parent_task) process = process->parent_task;
     return process->drive_roots[drive];
+}
+
+xxemul_status xxemul_win16_set_profile(xxemul *emulator, xxemul_win16_profile profile)
+{
+    if (!emulator || emulator->in_step || (profile != XXEMUL_WIN16_PROFILE_WIN31 && profile != XXEMUL_WIN16_PROFILE_WIN95))
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    xxemul_win16 *process = emulator->win16;
+    if (!process) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    if (process->started || process->parent_task) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    process->profile = profile;
+    return XXEMUL_STATUS_OK;
 }
 
 xxemul_status xxemul_win16_mount_drive(xxemul *emulator, char drive, const char *host_directory)
@@ -1859,7 +1878,7 @@ static xxemul_status dos_service(xxemul_win16 *process)
             set_register(process, XXEMUL_X86_RBX, (uint16_t)process->dta);
             result = ax;
             break;
-        case 0x30: result = 0x1606u; set_register(process, XXEMUL_X86_RBX, 0u); break;
+        case 0x30: result = win16_versions[process->profile].dos_version; set_register(process, XXEMUL_X86_RBX, 0u); break;
         case 0x33:
             if ((uint8_t)ax != 5u) {
                 snprintf(process->error, sizeof(process->error), "Unsupported Win16 DOS service AX=%04X", (unsigned)ax);
@@ -2783,7 +2802,7 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
     switch (api->api) {
         case API_EXIT: return finish_task(process, 0u);
         case API_FATAL_EXIT: return finish_task(process, win16_u16(args));
-        case API_VERSION: result = UINT32_C(0x06160000) | WIN16_WINDOWS_VERSION_AX; large = 1; break;
+        case API_VERSION: result = win16_versions[process->profile].windows_version; large = 1; break;
         case API_EXE_VERSION: result = 0x030au; break;
         case API_FILE_VERSION_SIZE: case API_FILE_VERSION_INFO: {
             xxemul_status status = win16_file_version(process, args, api->api == API_FILE_VERSION_SIZE, &result);
@@ -3984,7 +4003,7 @@ int xxemul_win16_try_step(xxemul_win16 *process, xxemul_status *status)
                             break;
                         case 0x1600u:
                             /* Enhanced-mode installation check: major in AL, minor in AH. */
-                            set_register(process, XXEMUL_X86_RAX, WIN16_WINDOWS_VERSION_AX);
+                            set_register(process, XXEMUL_X86_RAX, win16_versions[process->profile].enhanced_mode_version);
                             break;
                         case 0x1684u:
                             /* No virtual device exports an API entry point. */

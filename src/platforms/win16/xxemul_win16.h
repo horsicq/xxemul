@@ -67,6 +67,7 @@ struct win16_window_destruction {
 
 struct xxemul_win16 {
     xxemul *cpu;
+    xxemul_win16_profile profile;
     win16_import *imports;
     size_t import_count, import_capacity;
     unsigned first_dynamic_slot, instance_slot;

@@ -111,6 +111,8 @@
 #define WIN_VARIANT_REF_DEPTH 4u
 #define WIN_LOCALE_ENUM_RETURN_OFFSET UINT64_C(0x8b80)
 #define WIN_FDI_RETURN_OFFSET UINT64_C(0x8ec0)
+#define WIN_FONT_ENUM_RETURN_OFFSET UINT64_C(0x8ed0)
+#define WIN_FONT_ENUM_DEPTH 4u
 #define WIN_SETUP_QUEUE_RETURN_OFFSET UINT64_C(0x8eb0)
 #define WIN_LOCALE_ENUM_DEPTH 4u
 #define WIN_IMAGE_LIST_READ_RETURN_OFFSET UINT64_C(0x8b90)
@@ -647,6 +649,8 @@ typedef struct win_locale_enum_frame {
     uint32_t mxcsr;
 } win_locale_enum_frame;
 
+typedef win_locale_enum_frame win_font_enum_frame;
+
 typedef struct win_image_list_read_frame {
     xxemul_x86_state caller;
     uint64_t return_ip, call_sp, stream, method, color, mask;
@@ -695,6 +699,8 @@ typedef struct win_thread_context {
     size_t variant_reference_depth;
     win_locale_enum_frame locale_enums[WIN_LOCALE_ENUM_DEPTH];
     size_t locale_enum_depth;
+    win_font_enum_frame font_enums[WIN_FONT_ENUM_DEPTH];
+    size_t font_enum_depth;
     win_image_list_read_frame image_list_reads[WIN_IMAGE_LIST_READ_DEPTH];
     size_t image_list_read_depth;
     uint64_t deadline, wait_handles[WIN_MAX_HANDLES];
@@ -3150,6 +3156,10 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"gdi32.dll", "Ellipse"},
     {"gdi32.dll", "EndDoc"},
     {"gdi32.dll", "EndPage"},
+    {"gdi32.dll", "EnumFontFamiliesA"},
+    {"gdi32.dll", "EnumFontFamiliesW"},
+    {"gdi32.dll", "EnumFontsA"},
+    {"gdi32.dll", "EnumFontsW"},
     {"gdi32.dll", "Escape"},
     {"gdi32.dll", "ExcludeClipRect"},
     {"gdi32.dll", "ExtFloodFill"},
@@ -6780,6 +6790,7 @@ static uint64_t win_file_open(xxemul_windows *process, const char *guest_path, u
     size_t i;
     int exists;
     int writable = (access & 0x40000000u) != 0u;
+    int readable = (access & 0x80000000u) != 0u;
     if (!win_guest_path(process, guest_path, host_path, sizeof(host_path))) {
         process->last_error = 3u;
         return WIN_INVALID_HANDLE;
@@ -6787,11 +6798,15 @@ static uint64_t win_file_open(xxemul_windows *process, const char *guest_path, u
     exists = xx_io_file_exists_a(host_path);
     switch (disposition) {
         case 1u: /* CREATE_NEW */
-            if (exists || !writable) goto fail;
-            mode = "w+b";
+            if (exists) {
+                process->last_error = 80u;
+                return WIN_INVALID_HANDLE;
+            }
+            if (!writable && !readable) goto fail;
+            mode = writable ? "r+b" : "rb";
             break;
         case 2u: /* CREATE_ALWAYS */
-            if (!writable) goto fail;
+            if (!writable && !readable) goto fail;
             mode = "w+b";
             break;
         case 3u: /* OPEN_EXISTING */
@@ -6802,16 +6817,21 @@ static uint64_t win_file_open(xxemul_windows *process, const char *guest_path, u
             mode = writable ? "r+b" : "rb";
             break;
         case 5u: /* TRUNCATE_EXISTING */
-            if (!exists || !writable) goto fail;
+            if (!writable) {
+                process->last_error = 87u;
+                return WIN_INVALID_HANDLE;
+            }
+            if (!exists) goto fail;
             mode = "w+b";
             break;
         default: process->last_error = 87u; return WIN_INVALID_HANDLE;
     }
-    if (!writable && win_equal(host_path, process->program_path)) {
+    if (win_equal(host_path, process->program_path)) {
+        if (writable || disposition == 1u || disposition == 2u || disposition == 5u) {
+            process->last_error = 5u;
+            return WIN_INVALID_HANDLE;
+        }
         mode = "rb";
-    } else if (win_equal(host_path, process->program_path)) {
-        process->last_error = 5u;
-        return WIN_INVALID_HANDLE;
     }
     for (i = 0; i < WIN_MAX_HANDLES; ++i) {
         if (!process->handles[i].in_use) break;
@@ -6820,16 +6840,21 @@ static uint64_t win_file_open(xxemul_windows *process, const char *guest_path, u
         process->last_error = 4u;
         return WIN_INVALID_HANDLE;
     }
-    if (disposition == 4u && !exists) {
+    if (disposition == 1u || (disposition == 4u && !exists)) {
         /* Create exclusively, then open with the caller's requested stream access. */
         uint32_t error = win_create_empty_file(process, guest_path, 0x80u); /* FILE_ATTRIBUTE_NORMAL */
-        if (error == 80u || error == 183u) exists = 1;
+        if (disposition == 4u && (error == 80u || error == 183u)) exists = 1;
         else if (error) {
             process->last_error = error;
             return WIN_INVALID_HANDLE;
         }
     }
     io = xx_io_file_open(host_path, mode);
+    /* A CreateFile caller may truncate during open while requesting a read-only handle. */
+    if (io && disposition == 2u && !writable) {
+        xx_io_close(io);
+        io = xx_io_file_open(host_path, "rb");
+    }
     if (io == NULL) goto fail;
     memset(&process->handles[i], 0, sizeof(process->handles[i]));
     process->handles[i].io = io;
@@ -6839,7 +6864,7 @@ static uint64_t win_file_open(xxemul_windows *process, const char *guest_path, u
     process->handles[i].references = 1u;
     process->handles[i].root_slot = (uint16_t)i;
     process->handles[i].in_use = 1u;
-    process->last_error = disposition == 4u && exists ? 183u : 0u;
+    process->last_error = (disposition == 2u || disposition == 4u) && exists ? 183u : 0u;
     return 0x100u + i;
 fail:
     process->last_error = exists ? 5u : 2u;
@@ -10145,6 +10170,7 @@ static void win_dialog_signal_message(xxemul_windows *, uint64_t);
 #include "xxemul_windows_vcl.inc"
 #include "xxemul_windows_region.inc"
 #include "xxemul_windows_gdi.inc"
+#include "xxemul_windows_font_enum.inc"
 #include "xxemul_windows_cbt.inc"
 #include "xxemul_windows_dialog.inc"
 
@@ -14086,21 +14112,19 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "LocalAlloc") == 0 || strcmp(name, "GlobalAlloc") == 0) {
-        *result = win_equal(name, "GlobalAlloc") ? win_global_alloc(process, arg[1], (uint32_t)arg[0])
-                                                : win_heap_alloc(process, arg[1]);
+        /* Local and global memory use the same fixed and movable handle model. */
+        *result = win_global_alloc(process, arg[1], (uint32_t)arg[0]);
         if (*result == 0) process->last_error = 8u;
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "LocalFree") == 0 || strcmp(name, "GlobalFree") == 0) {
-        int global = win_equal(name, "GlobalFree");
-        win_allocation *allocation = global ? win_global_block(process, arg[0]) : win_find_allocation(process, arg[0]);
+        win_allocation *allocation = win_global_block(process, arg[0]);
         if (allocation && allocation->heap_owner == UINT64_MAX) {
             *result = arg[0];
             process->last_error = 6u;
             return XXEMUL_STATUS_OK;
         }
-        if (allocation && global) win_global_release(process, allocation);
-        else if (allocation) allocation->active = 0u;
+        if (allocation) win_global_release(process, allocation);
         *result = 0;
         return XXEMUL_STATUS_OK;
     }
@@ -14117,8 +14141,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "GlobalReAlloc") == 0 || strcmp(name, "LocalReAlloc") == 0) {
-        int global = win_equal(name, "GlobalReAlloc");
-        win_allocation *allocation = global ? win_global_block(process, arg[0]) : win_find_allocation(process, arg[0]);
+        win_allocation *allocation = win_global_block(process, arg[0]);
         if (allocation && allocation->heap_owner == UINT64_MAX) {
             process->last_error = 6u;
             return XXEMUL_STATUS_OK;
@@ -14128,14 +14151,14 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
             uint64_t region_base = process->emulator->region_address;
             if (arg[2] & 0x80u) {
                 *result = arg[0];
-            } else if (arg[1] <= (global ? allocation->capacity : old_size)) {
-                if (global && (arg[2] & 0x40u) && arg[1] > old_size)
+            } else if (arg[1] <= allocation->capacity) {
+                if ((arg[2] & 0x40u) && arg[1] > old_size)
                     memset(process->emulator->region_data + (size_t)(address - region_base + old_size), 0, (size_t)(arg[1] - old_size));
                 allocation->size = arg[1];
                 *result = arg[0];
             } else {
                 win_allocation *descriptor = allocation->global_handle ? win_find_allocation(process, allocation->global_handle) : NULL;
-                if (global && descriptor && descriptor->global_locks && !(arg[2] & 2u)) {
+                if (descriptor && descriptor->global_locks && !(arg[2] & 2u)) {
                     process->last_error = 8u;
                     return XXEMUL_STATUS_OK;
                 }
@@ -14148,19 +14171,15 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
                     }
                     uint8_t *new_bytes = process->emulator->region_data + (size_t)(replacement - region_base);
                     memcpy(new_bytes, process->emulator->region_data + (size_t)(address - region_base), (size_t)old_size);
-                    if (global && (arg[2] & 0x40u)) memset(new_bytes + old_size, 0, (size_t)(arg[1] - old_size));
-                    if (global) *result = win_global_replace(process, allocation, replacement);
-                    else {
-                        allocation->active = 0u;
-                        *result = replacement;
-                    }
+                    if (arg[2] & 0x40u) memset(new_bytes + old_size, 0, (size_t)(arg[1] - old_size));
+                    *result = win_global_replace(process, allocation, replacement);
                 }
             }
         }
         if (!*result) process->last_error = allocation ? 8u : 6u;
         return XXEMUL_STATUS_OK;
     }
-    if (strcmp(name, "GlobalLock") == 0) {
+    if (strcmp(name, "GlobalLock") == 0 || strcmp(name, "LocalLock") == 0) {
         win_allocation *allocation = win_global_block(process, arg[0]);
         if (!allocation) process->last_error = 6u;
         else if (!allocation->size) process->last_error = 157u; /* ERROR_DISCARDED */
@@ -14171,7 +14190,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         }
         return XXEMUL_STATUS_OK;
     }
-    if (strcmp(name, "GlobalUnlock") == 0) {
+    if (strcmp(name, "GlobalUnlock") == 0 || strcmp(name, "LocalUnlock") == 0) {
         win_allocation *descriptor = win_find_allocation(process, arg[0]);
         if (!descriptor || descriptor->global_handle) process->last_error = 6u;
         else if (descriptor->global_data && descriptor->global_locks) {
@@ -18262,6 +18281,7 @@ int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
     ip = process->emulator->x86.ip;
     if (win_variant_reference_try_step(process, ip, info, status)) return 1;
     if (win_locale_enum_try_step(process, ip, info, status)) return 1;
+    if (win_font_enum_try_step(process, ip, info, status)) return 1;
     if (win_fdi_try_step(process, ip, info, status)) return 1;
     if (win_setup_queue_try_step(process, ip, info, status)) return 1;
     if (win_image_list_read_step(process, ip, info, status)) return 1;
@@ -18453,6 +18473,7 @@ int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
     if (win_exception_api(process, api, arguments, return_address, info, status)) return 1;
     if (win_variant_reference_api(process, api, arguments, return_address, info, status)) return 1;
     if (win_locale_enum_api(process, api, arguments, return_address, info, status)) return 1;
+    if (win_font_enum_api(process, api, arguments, return_address, info, status)) return 1;
     if (win_fdi_api(process, api, arguments, return_address, info, status)) return 1;
     if (win_setup_queue_api(process, api, arguments, return_address, info, status)) return 1;
     if (win_image_list_read_api(process, api, arguments, return_address, info, status)) return 1;
