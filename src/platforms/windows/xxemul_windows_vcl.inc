@@ -1,5 +1,44 @@
 static win_object_origin win_object_desktop_position(xxemul_windows *process, win_gui_object *object);
 
+static uint64_t win_vcl_get_dc(xxemul_windows *process, uint64_t window, xxemul_status *status)
+{
+    win_gui_object *object = win_hwnd_at(process, window);
+    if (window && !object) {
+        process->last_error = 1400u;
+        return 0u;
+    }
+    if (object) {
+        for (size_t i = 0; i < WIN_GUI_CLASSES; ++i) {
+            const win_gui_class *window_class = &process->gui_classes[i];
+            if (!window_class->active || window_class->atom != object->class_ordinal) continue;
+            if (window_class->style & 0x60u) {
+                *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                return 0u;
+            }
+            break;
+        }
+    }
+    uint64_t handle = win_gui_new(process, WIN_GUI_DC, window);
+    win_gui_object *dc = win_gui_at(process, handle);
+    if (!dc) {
+        process->last_error = 8u;
+        return 0u;
+    }
+    dc->owner_id = process->threads[process->thread_current].id;
+    dc->icon[0] = 0xffffffu;
+    dc->id = 2u;
+    return handle;
+}
+
+static int win_vcl_release_dc(xxemul_windows *process, uint64_t window, uint64_t handle, int painting)
+{
+    win_gui_object *dc = win_gui_at(process, handle);
+    if (!dc || dc->kind != WIN_GUI_DC || dc->style || dc->parent != window ||
+        dc->owner_id != process->threads[process->thread_current].id || painting != (dc->user_data != 0u)) return 0;
+    memset(dc, 0, sizeof(*dc));
+    return 1;
+}
+
 /* Window state/subclassing profile. Stored values are guest pointers; callback
  * execution uses the same asynchronous guest engine as creation/destruction. */
 static int win_vcl_call(xxemul_windows *p,const char *name,const uint64_t *arg,uint64_t *result,xxemul_status *status)
@@ -424,42 +463,39 @@ static int win_vcl_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
         }
         return 1;
     }
-    if(win_equal(name,"GetDC")){
-        uint64_t h;
-        win_gui_class *c=NULL;
-        o=arg[0]?win_hwnd_at(p,arg[0]):NULL;
-        if(arg[0]&&!o){
-            p->last_error=1400u;
-            return 1;
-        }
-        if(o){
-            for(i=0;i<WIN_GUI_CLASSES;i++)if(p->gui_classes[i].active&&p->gui_classes[i].atom==o->class_ordinal){
-                c=&p->gui_classes[i];
-                break;
-            }
-            /* Class/private DC attribute persistence is outside this common-DC profile. */
-            if(c&&(c->style&0x60u)){
-                *status=XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-                return 1;
-            }
-        }
-        h=win_gui_new(p,WIN_GUI_DC,arg[0]);
-        if(!h){
-            p->last_error=8u;
-            return 1;
-        }
-        o=win_gui_at(p,h);
-        o->owner_id=p->threads[p->thread_current].id;
-        o->icon[0]=0xffffffu;
-        o->id=2u;
-        *result=h;
+    if (win_equal(name, "GetDC")) {
+        *result = win_vcl_get_dc(p, arg[0], status);
         return 1;
     }
-    if(win_equal(name,"ReleaseDC")){
-        o=win_gui_at(p,arg[1]);
-        if(!o||o->kind!=WIN_GUI_DC||o->style||o->parent!=arg[0]||o->owner_id!=p->threads[p->thread_current].id)return 1;
-        memset(o,0,sizeof(*o));
-        *result=1;
+    if (win_equal(name, "ReleaseDC")) {
+        *result = win_vcl_release_dc(p, arg[0], arg[1], 0);
+        return 1;
+    }
+    if (win_equal(name, "BeginPaint")) {
+        o = win_hwnd_at(p, arg[0]);
+        if (!o) {
+            p->last_error = 1400u;
+            return 1;
+        }
+        uint64_t handle = win_vcl_get_dc(p, arg[0], status);
+        if (!handle) return 1;
+        uint8_t paint[72] = {0};
+        if (width == 8u) win_put64(paint, handle);
+        else win_put32(paint, (uint32_t)handle);
+        /* UpdateWindow repaints the modeled client area as one region. */
+        win_put32(paint + width + 12u, (uint32_t)o->width);
+        win_put32(paint + width + 16u, (uint32_t)o->height);
+        win_gui_at(p, handle)->user_data = 1u;
+        if (!win_write(p, arg[1], paint, width == 8u ? 72u : 64u)) {
+            (void)win_vcl_release_dc(p, arg[0], handle, 1);
+            *status = XXEMUL_STATUS_ADDRESS_FAULT;
+        } else *result = handle;
+        return 1;
+    }
+    if (win_equal(name, "EndPaint")) {
+        uint64_t handle;
+        if (!win_load(p, arg[1], width, &handle)) *status = XXEMUL_STATUS_ADDRESS_FAULT;
+        else *result = win_vcl_release_dc(p, arg[0], handle, 1);
         return 1;
     }
     if(win_equal(name,"GetDeviceCaps")){

@@ -2097,7 +2097,7 @@ static xxemul_status xxemul_x86_string(xxemul *emulator, const cdisasm_x86_instr
     return XXEMUL_STATUS_OK;
 }
 
-static xxemul_status xxemul_x87_push(xxemul *emulator, double value)
+xxemul_status xxemul_x87_push(xxemul *emulator, double value)
 {
     size_t index;
     if (emulator->x87_depth == 8u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
@@ -2132,7 +2132,7 @@ static xxemul_status xxemul_x87_push_int(xxemul *emulator, uint64_t int_val, uin
     return XXEMUL_STATUS_OK;
 }
 
-static xxemul_status xxemul_x87_pop(xxemul *emulator)
+xxemul_status xxemul_x87_pop(xxemul *emulator)
 {
     size_t index;
     if (emulator->x87_depth == 0u) {

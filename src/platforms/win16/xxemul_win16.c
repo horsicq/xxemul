@@ -1,4 +1,8 @@
 /* SPDX-License-Identifier: MIT */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "xxemul_win16.h"
 #include "../xxemul_dos_fcb.h"
 #include "platforms/xxemul_host_path.h"
@@ -232,6 +236,8 @@ static const win16_api_entry known_apis[] = {
     {"USER", "SetWindowWord", 134, 6, API_WINDOW_CLASS},
     {"USER", "GetWindowLong", 135, 4, API_WINDOW_CLASS},
     {"USER", "SetWindowLong", 136, 8, API_WINDOW_CLASS},
+    /* Win16 registers clipboard formats and window messages in the same USER atom table. */
+    {"USER", "RegisterClipboardFormat", 145, 4, API_REGISTER_WINDOW_MESSAGE},
     {"USER", "EnableMenuItem", 155, 6, API_SYSTEM_MENU},
     {"USER", "GetSystemMenu", 156, 4, API_SYSTEM_MENU},
     {"USER", "GetMenuString", 161, 12, API_SYSTEM_MENU},
@@ -313,6 +319,8 @@ static const win16_api_entry known_apis[] = {
     {"DDEML", "DdeConnect", 7, 16, API_DDE},
     {"DDEML", "DdeDisconnect", 8, 4, API_DDE},
     {"DDEML", "DdeClientTransaction", 11, 28, API_DDE},
+    {"DDEML", "DdeCreateDataHandle", 14, 24, API_DDE},
+    {"DDEML", "DdeFreeDataHandle", 19, 4, API_DDE},
     {"DDEML", "DdeGetLastError", 20, 4, API_DDE},
     {"DDEML", "DdeCreateStringHandle", 21, 10, API_DDE},
     {"DDEML", "DdeFreeStringHandle", 22, 8, API_DDE},
@@ -619,7 +627,7 @@ void xxemul_win16_destroy(xxemul_win16 *process)
     for (size_t i = 0; i < process->registered_window_message_count; ++i) free(process->registered_window_messages[i]);
     free(process->registered_window_messages);
     free(process->broadcasts.entries);
-    free(process->dde);
+    win16_dde_release(process);
     win16_destroy_local_blocks(&process->local_blocks);
     win16_libraries_destroy(process);
     for (unsigned i = 0; i < WIN16_MAX_FILES; ++i) if (process->files[i]) xx_io_close(process->files[i]);

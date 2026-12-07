@@ -221,9 +221,23 @@ static xxemul_status win_variant_change_type(xxemul_windows *process, const uint
 {
     xxemul_status status = win_variant_change_type_portable(process, args, result);
 #if defined(_WIN32)
-    if (status == XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION) return win_variant_change_type_native(process, args, result);
+    if (status == XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION) return win_variant_change_type_native(process, args, WIN_DEFAULT_LANGID, result);
 #endif
     return status;
+}
+
+static xxemul_status win_variant_change_type_ex(xxemul_windows *process, const uint64_t *args, uint64_t *result)
+{
+    const uint64_t compact[] = {args[0], args[1], args[3], args[4]};
+#if defined(_WIN32)
+    if (compact[0] && compact[1]) {
+        uint32_t locale = (uint32_t)args[2];
+        if (locale == LOCALE_USER_DEFAULT || locale == LOCALE_SYSTEM_DEFAULT) locale = WIN_DEFAULT_LANGID;
+        xxemul_status status = win_variant_change_type_native(process, compact, locale, result);
+        if (status != XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION) return status;
+    }
+#endif
+    return win_variant_change_type_portable(process, compact, result);
 }
 
 static xxemul_status win_disp_get_param(xxemul_windows *process, const uint64_t *args, uint64_t *result)

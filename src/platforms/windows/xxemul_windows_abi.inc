@@ -144,13 +144,18 @@ static uint8_t win_import_argument_count(const char *name)
         {"ImageList_DragLeave", 1u}, /* comctl32.dll:149 */
         {"ImageList_DragMove", 2u}, /* comctl32.dll:150 */
         {"ImageList_DragShowNolock", 1u}, /* comctl32.dll:151 */
+        {"ImageList_Draw", 6u}, /* comctl32.dll */
         {"ImageList_DrawEx", 10u}, /* comctl32.dll:153 */
         {"ImageList_GetBkColor", 1u}, /* comctl32.dll:157 */
         {"ImageList_GetDragImage", 2u}, /* comctl32.dll:158 */
         {"ImageList_GetIconSize", 3u}, /* comctl32.dll:161 */
         {"ImageList_GetImageCount", 1u}, /* comctl32.dll:162 */
+        {"ImageList_LoadImage", 7u}, /* comctl32.dll legacy ANSI export */
+        {"ImageList_LoadImageA", 7u}, /* comctl32.dll */
+        {"ImageList_LoadImageW", 7u}, /* comctl32.dll */
         {"ImageList_Read", 1u}, /* comctl32.dll:169 */
         {"ImageList_Remove", 2u}, /* comctl32.dll:170 */
+        {"ImageList_ReplaceIcon", 3u}, /* comctl32.dll */
         {"ImageList_SetBkColor", 2u}, /* comctl32.dll:173 */
         {"ImageList_SetIconSize", 3u}, /* comctl32.dll:177 */
         {"ImageList_SetImageCount", 2u}, /* comctl32.dll:178 */

@@ -97,13 +97,26 @@ static int build_app_path(const xxemul_win16 *process, const char *file, char *p
     return length > 0 && (size_t)length < capacity;
 }
 
+static int find_system_library(const xxemul_win16 *process, const char *name,
+                               char *guest, size_t guest_size, char *host, size_t host_size)
+{
+    static const char *const paths[] = {"C:\\WINDOWS\\SYSTEM\\", "C:\\WINDOWS\\", "C:\\"};
+    for (size_t i = 0; i < sizeof(paths) / sizeof(*paths); ++i) {
+        int length = snprintf(guest, guest_size, "%s%s", paths[i], name);
+        if (length > 0 && (size_t)length < guest_size && !win16_resolve_path(process, guest, host, host_size, 0))
+            return 1;
+    }
+    return 0;
+}
+
 static xxemul_status read_library(xxemul_win16 *process, const char *module, win16_library **result, int *found)
 {
     char file[sizeof(process->libraries->name) + sizeof(".DLL")];
     if (snprintf(file, sizeof(file), "%s.DLL", module) >= (int)sizeof(file)) return XXEMUL_STATUS_OK;
     char guest[WIN16_PATH_SIZE], host[sizeof(process->workdir)];
-    if (!build_app_path(process, file, guest, sizeof(guest)) ||
-        win16_resolve_path(process, guest, host, sizeof(host), 0)) return XXEMUL_STATUS_OK;
+    if ((!build_app_path(process, file, guest, sizeof(guest)) ||
+         win16_resolve_path(process, guest, host, sizeof(host), 0)) &&
+        !find_system_library(process, file, guest, sizeof(guest), host, sizeof(host))) return XXEMUL_STATUS_OK;
     *found = 1;
     return map_library(process, guest, host, result);
 }
@@ -214,11 +227,7 @@ static uint16_t resolve_library(const xxemul_win16 *process, const char *request
     if (build_app_path(process, requested, guest, guest_size) &&
         !win16_resolve_path(process, guest, host, host_size, 0)) return 0u;
 
-    static const char *const paths[] = {"C:\\WINDOWS\\SYSTEM\\", "C:\\WINDOWS\\", "C:\\"};
-    for (size_t i = 0; i < sizeof(paths) / sizeof(*paths); ++i) {
-        int length = snprintf(guest, guest_size, "%s%s", paths[i], requested);
-        if (length > 0 && (size_t)length < guest_size && !win16_resolve_path(process, guest, host, host_size, 0)) return 0u;
-    }
+    if (find_system_library(process, requested, guest, guest_size, host, host_size)) return 0u;
     return error;
 }
 

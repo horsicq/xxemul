@@ -54,7 +54,7 @@ static xxemul_status read_profile_file(const xxemul_win16 *process, const char *
     return load_profile_file(host, contents, NULL);
 }
 
-static int publish_profile_file(const char *host, const char *output, size_t size, int overwrite)
+int win16_publish_guest_file(const char *host, const void *output, size_t size, int overwrite)
 {
     char stage[4120];
     for (unsigned attempt = 0u; attempt < 64u; ++attempt) {
@@ -154,6 +154,16 @@ static size_t read_profile_value(char *contents, const char *section, const char
     return length;
 }
 
+size_t win16_profile_value(const xxemul_win16 *process, const char *name, const char *section,
+                           const char *key, char *target, size_t capacity)
+{
+    char *contents = NULL;
+    if (!capacity || read_profile_file(process, name, &contents) != XXEMUL_STATUS_OK) return 0u;
+    size_t length = read_profile_value(contents, section, key, "", (uint8_t *)target, capacity, NULL);
+    free(contents);
+    return length;
+}
+
 xxemul_status win16_read_profile_string(const xxemul_win16 *process, const uint8_t *args, uint32_t *value)
 {
     size_t capacity = win16_u16(args + 4u);
@@ -217,17 +227,9 @@ xxemul_status win16_read_profile_integer(const xxemul_win16 *process, const uint
     return XXEMUL_STATUS_OK;
 }
 
-xxemul_status win16_write_profile_string(const xxemul_win16 *process, const uint8_t *args, uint32_t *value)
+xxemul_status win16_set_profile_value(const xxemul_win16 *process, const char *name, const char *section,
+                                      const char *key, const char *text, uint32_t *value)
 {
-    uint32_t name_ptr = win16_u32(args), text_ptr = win16_u32(args + 4u);
-    uint32_t key_ptr = win16_u32(args + 8u), section_ptr = win16_u32(args + 12u);
-    /* A null section can only flush the native profile cache. These files are written directly. */
-    if (!section_ptr || (!key_ptr && text_ptr)) return XXEMUL_STATUS_OK;
-    const char *name = name_ptr ? win16_guest_string(process, name_ptr, NULL) : "WIN.INI";
-    const char *text = text_ptr ? win16_guest_string(process, text_ptr, NULL) : NULL;
-    const char *key = key_ptr ? win16_guest_string(process, key_ptr, NULL) : NULL;
-    const char *section = win16_guest_string(process, section_ptr, NULL);
-    if (!name || !section || (text_ptr && !text) || (key_ptr && !key)) return XXEMUL_STATUS_ADDRESS_FAULT;
     if (!*section || strpbrk(section, "\r\n[]") || (key && (!*key || strpbrk(key, "\r\n="))) ||
         (text && strpbrk(text, "\r\n"))) return XXEMUL_STATUS_OK;
 
@@ -253,8 +255,22 @@ xxemul_status win16_write_profile_string(const xxemul_win16 *process, const uint
     if (edit == XXEMUL_PROFILE_CHANGED) {
         uint16_t attributes = 0u;
         if (!kind || (xxemul_host_file_dos_attributes(host, &attributes, 0) && !(attributes & 1u)))
-            *value = publish_profile_file(host, output, size, kind == 1) ? 1u : 0u;
+            *value = win16_publish_guest_file(host, output, size, kind == 1) ? 1u : 0u;
         free(output);
     }
     return XXEMUL_STATUS_OK;
+}
+
+xxemul_status win16_write_profile_string(const xxemul_win16 *process, const uint8_t *args, uint32_t *value)
+{
+    uint32_t name_ptr = win16_u32(args), text_ptr = win16_u32(args + 4u);
+    uint32_t key_ptr = win16_u32(args + 8u), section_ptr = win16_u32(args + 12u);
+    /* A null section can only flush the native profile cache. These files are written directly. */
+    if (!section_ptr || (!key_ptr && text_ptr)) return XXEMUL_STATUS_OK;
+    const char *name = name_ptr ? win16_guest_string(process, name_ptr, NULL) : "WIN.INI";
+    const char *text = text_ptr ? win16_guest_string(process, text_ptr, NULL) : NULL;
+    const char *key = key_ptr ? win16_guest_string(process, key_ptr, NULL) : NULL;
+    const char *section = win16_guest_string(process, section_ptr, NULL);
+    if (!name || !section || (text_ptr && !text) || (key_ptr && !key)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    return win16_set_profile_value(process, name, section, key, text, value);
 }

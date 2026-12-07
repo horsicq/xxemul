@@ -214,6 +214,7 @@ if(XXEMUL_ENABLE_WIN16)
         src/platforms/win16/xxemul_win16_library.c
         src/platforms/win16/xxemul_win16_menu.c
         src/platforms/win16/xxemul_win16_dde.c
+        src/platforms/win16/xxemul_win16_progman.c
         src/platforms/win16/xxemul_win16_hooks.c
         src/platforms/win16/xxemul_win16_find.c src/platforms/win16/xxemul_win16_resources.c
         src/platforms/win16/xxemul_win16_dialogs.c src/platforms/win16/xxemul_win16_messages.c

@@ -49,7 +49,7 @@ static xxemul_status win_variant_native_input(xxemul_windows *process, uint64_t 
     return XXEMUL_STATUS_OK;
 }
 
-static xxemul_status win_variant_change_type_native(xxemul_windows *process, const uint64_t *args, uint64_t *result)
+static xxemul_status win_variant_change_type_native(xxemul_windows *process, const uint64_t *args, uint32_t locale, uint64_t *result)
 {
     const uint8_t width = win_word_size(process->emulator);
     const size_t size = width == 8u ? 24u : 16u;
@@ -67,7 +67,7 @@ static xxemul_status win_variant_change_type_native(xxemul_windows *process, con
         }
         return status;
     }
-    HRESULT converted_status = VariantChangeTypeEx(&converted, &source, WIN_DEFAULT_LANGID, (USHORT)args[2], target);
+    HRESULT converted_status = VariantChangeTypeEx(&converted, &source, locale, (USHORT)args[2], target);
     VariantClear(&source);
     if (FAILED(converted_status)) {
         VariantClear(&converted);

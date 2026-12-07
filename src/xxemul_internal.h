@@ -418,6 +418,8 @@ xxemul_status xxemul_load_integer(xxemul *emulator, uint64_t address, uint8_t si
 xxemul_status xxemul_store_integer(xxemul *emulator, uint64_t address, uint8_t size, uint64_t value);
 
 xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info);
+xxemul_status xxemul_x87_push(xxemul *emulator, double value);
+xxemul_status xxemul_x87_pop(xxemul *emulator);
 void xxemul_x86_reset_x87(xxemul *emulator);
 xxemul_status xxemul_x86_dispatch_pending_page_fault(xxemul *emulator, xxemul_step_info *info, uint64_t fault_ip);
 xxemul_status xxemul_x86_dos_dispatch_irqs(xxemul *emulator, xxemul_step_info *info, int completed, int *entered);

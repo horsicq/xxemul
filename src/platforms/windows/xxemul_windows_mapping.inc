@@ -24,6 +24,7 @@ static int win_mapping_flush(xxemul_windows *process, win_handle *mapping, uint6
 
 static uint64_t win_mapping_create(xxemul_windows *process, const char *api_name, const uint64_t *arg)
 {
+    enum { section_commit = 0x08000000u, section_no_cache = 0x10000000u };
     uint64_t size = ((uint64_t)(uint32_t)arg[3] << 32u) | (uint32_t)arg[4];
     uint32_t protect = (uint32_t)arg[2] & 0xffu;
     uint32_t extra = (uint32_t)arg[2] & ~0xffu;
@@ -51,7 +52,11 @@ static uint64_t win_mapping_create(xxemul_windows *process, const char *api_name
         process->last_error = handle ? 183u : 4u;
         return handle;
     }
-    if (extra != 0u && extra != 0x8000000u) { process->last_error = 50u; return 0; }
+    /* Section storage lives in a guest buffer, so bypassing the platform cache needs no additional work. */
+    if (extra != 0u && extra != section_commit && extra != (section_commit | section_no_cache)) {
+        process->last_error = 50u;
+        return 0;
+    }
     if (protect != 2u && protect != 4u && protect != 8u && protect != 0x20u && protect != 0x40u && protect != 0x80u) {
         process->last_error = 87u; return 0;
     }

@@ -15,6 +15,7 @@ struct win_setup_inf {
     char *data;
     win_setup_inf_line *lines;
     uint32_t count, handle;
+    char source_directory[2048];
     win_setup_inf *appended;
     win_setup_inf_directory directories[WIN_INF_DIRECTORY_LIMIT];
 };
@@ -114,6 +115,8 @@ static int win_setup_inf_decode(char *data, size_t size)
 static win_setup_inf *win_setup_inf_load(xxemul_windows *process, const char *guest, unsigned *error_line)
 {
     char path[2048];
+    char resolved_guest[2048];
+    if (!win_copy(resolved_guest, sizeof(resolved_guest), guest)) { process->last_error = 206u; return NULL; }
     xx_io_device *file = NULL;
     if (!strpbrk(guest, "\\/:")) {
         static const char *const locations[] = {"C:\\Windows\\Inf", "C:\\Windows\\System32"};
@@ -122,7 +125,10 @@ static win_setup_inf *win_setup_inf_load(xxemul_windows *process, const char *gu
             int length = snprintf(full, sizeof(full), "%s\\%s", locations[i], guest);
             if (length >= 0 && (size_t)length < sizeof(full) && win_guest_path(process, full, path, sizeof(path)))
                 file = xx_io_file_open(path, "rb");
-            if (file) break;
+            if (file) {
+                (void)win_copy(resolved_guest, sizeof(resolved_guest), full);
+                break;
+            }
         }
     }
     if (!file) {
@@ -144,7 +150,13 @@ static win_setup_inf *win_setup_inf_load(xxemul_windows *process, const char *gu
                  win_setup_inf_parse(inf, error_line)) process->last_error = 0u;
     }
     xx_io_close(file);
-    if (!process->last_error) return inf;
+    if (!process->last_error) {
+        char *end = resolved_guest + strlen(resolved_guest);
+        while (end > resolved_guest && end[-1] != '\\' && end[-1] != '/') --end;
+        *end = 0;
+        (void)win_copy(inf->source_directory, sizeof(inf->source_directory), resolved_guest);
+        return inf;
+    }
     win_setup_inf_destroy(inf);
     return NULL;
 }
@@ -442,20 +454,21 @@ static xxemul_status win_setup_inf_call(xxemul_windows *process, const char *nam
         if (inf) { process->setup_inf[slot] = NULL; win_setup_inf_destroy(inf); }
         return XXEMUL_STATUS_OK;
     }
-    if (win_equal(name, "SetupFindFirstLineA") || win_equal(name, "SetupGetLineCountA")) {
+    if (win_equal(name, "SetupFindFirstLineA") || win_equal(name, "SetupGetLineCountA") || win_equal(name, "SetupGetLineByIndexA")) {
         win_setup_inf *inf = win_setup_inf_at(process, args[0], NULL);
         int count_only = win_equal(name, "SetupGetLineCountA");
+        int by_index = win_equal(name, "SetupGetLineByIndexA");
         char section[256], key[256] = {0};
         if (count_only) *result = UINT32_MAX;
         if (!inf) { process->last_error = 6u; return XXEMUL_STATUS_OK; }
         if (!win_guest_string(process, args[1], section, sizeof(section), 0) ||
-            (!count_only && args[2] && !win_guest_string(process, args[2], key, sizeof(key), 0))) return XXEMUL_STATUS_ADDRESS_FAULT;
+            (!count_only && !by_index && args[2] && !win_guest_string(process, args[2], key, sizeof(key), 0))) return XXEMUL_STATUS_ADDRESS_FAULT;
         uint32_t count = 0u;
         for (uint32_t i = 0u; i < inf->count; ++i) {
             const win_setup_inf_line *line = &inf->lines[i];
             if (!win_equal(section, line->section)) continue;
             if (count_only) ++count;
-            else if (!args[2] || (line->key && win_equal(line->key, key))) {
+            else if (by_index ? count++ == (uint32_t)args[2] : (!args[2] || (line->key && win_equal(line->key, key)))) {
                 if (!win_setup_inf_write_context(process, args[3], inf, i)) return XXEMUL_STATUS_ADDRESS_FAULT;
                 *result = 1u;
                 return XXEMUL_STATUS_OK;

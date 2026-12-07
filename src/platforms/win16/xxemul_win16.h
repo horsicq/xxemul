@@ -228,12 +228,25 @@ void win16_unload_module_cursors(xxemul_win16 *process, uint16_t module);
 void win16_unload_module_resources(xxemul_win16 *process, uint16_t module);
 const win16_resources *win16_module_resources(const xxemul_win16 *process, uint16_t module);
 xxemul_status win16_dde_api(xxemul_win16 *process, unsigned ordinal, const uint8_t *args, uint32_t *result);
+void win16_dde_release(xxemul_win16 *process);
 xxemul_status win16_file_version(const xxemul_win16 *process, const uint8_t *args, int size_only, uint32_t *result);
 xxemul_status win16_query_version(const xxemul_win16 *process, const uint8_t *args, uint32_t *result);
 xxemul_status win16_format_guest(const xxemul_win16 *process, uint32_t destination, uint32_t format, uint32_t arguments, uint32_t *value);
 xxemul_status win16_read_profile_string(const xxemul_win16 *process, const uint8_t *args, uint32_t *value);
 xxemul_status win16_read_profile_integer(const xxemul_win16 *process, const uint8_t *args, uint32_t *value);
 xxemul_status win16_write_profile_string(const xxemul_win16 *process, const uint8_t *args, uint32_t *value);
+size_t win16_profile_value(const xxemul_win16 *process, const char *name, const char *section,
+                           const char *key, char *target, size_t capacity);
+xxemul_status win16_set_profile_value(const xxemul_win16 *process, const char *name, const char *section,
+                                      const char *key, const char *text, uint32_t *value);
+int win16_publish_guest_file(const char *host, const void *contents, size_t size, int overwrite);
+struct win16_progman_state {
+    char active_group[WIN16_PATH_SIZE];
+    uint16_t replace_x, replace_y;
+    uint8_t replacing;
+};
+int win16_progman_execute(xxemul_win16 *process, struct win16_progman_state *state,
+                         const char *command, size_t length);
 
 uint16_t win16_selector(unsigned slot);
 uint16_t win16_task_handle(const xxemul_win16 *process);

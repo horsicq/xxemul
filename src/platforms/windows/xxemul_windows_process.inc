@@ -282,7 +282,7 @@ static xxemul_status win_start_guest_process(xxemul_windows *process, const uint
     uint64_t startup_size,startup_flags=1u,value,flags=legacy?0u:(uint32_t)arg[5];
     uint16_t startup_show=0u;
     xxemul *emulator=NULL;xxemul_windows *child_process;xxemul_status status;
-    win_child_process *child;xx_io_device *file;uint8_t dos[64],header[26];uint32_t nt;xxemul_image_format format;
+    win_child_process *child;xxemul_image_format format=XXEMUL_IMAGE_PE32;
     *result=0u;
     if(process->emulator->arch!=XXEMUL_ARCH_X86 || process->process_depth>=4u) { process->last_error=50u;return XXEMUL_STATUS_OK; }
     if(legacy) {
@@ -319,22 +319,33 @@ static xxemul_status win_start_guest_process(xxemul_windows *process, const uint
     }
     if(!win_child_arguments(command,storage,sizeof(storage),argv,&argc)) { process->last_error=87u;return XXEMUL_STATUS_OK; }
     if(!application[0] && !win_copy(application,sizeof(application),argv[0])) { process->last_error=206u;return XXEMUL_STATUS_OK; }
-    if(!win_child_program(process,application,host,sizeof(host))) { process->last_error=2u;return XXEMUL_STATUS_OK; }
+    int builtin_rundll32=0;
+    if(!win_child_program(process,application,host,sizeof(host))) {
+        if(!win_rundll32_builtin_path(application) ||
+           !win_guest_path(process,"C:\\Windows\\System32\\rundll32.exe",host,sizeof(host))) {
+            process->last_error=2u;return XXEMUL_STATUS_OK;
+        }
+        builtin_rundll32=!xx_io_file_exists_a(host);
+    }
     if(!legacy && arg[7]) {
         if(!win_guest_string(process,arg[7],cwd,sizeof(cwd),wide)) { process->last_error=998u;return XXEMUL_STATUS_OK; }
     } else if(!win_copy(cwd,sizeof(cwd),process->guest_directory)) { process->last_error=206u;return XXEMUL_STATUS_OK; }
-    file=xx_io_file_open(host,"rb");
-    if(!file) { process->last_error=2u;return XXEMUL_STATUS_OK; }
-    if(xx_io_read(file,dos,sizeof(dos))!=(ssize_t)sizeof(dos) || dos[0]!='M'||dos[1]!='Z') {xx_io_close(file);process->last_error=193u;return XXEMUL_STATUS_OK;}
-    nt=win_le32(dos+60u);
-    if(nt>UINT32_C(0x100000) || xx_io_seek64(file,nt,SEEK_SET)!=0 ||
-       xx_io_read(file,header,sizeof(header))!=(ssize_t)sizeof(header) || memcmp(header,"PE\0\0",4u) ||
-       (win_le16(header+22u)&0x2000u) ||
-       !((win_le16(header+4u)==0x14cu&&win_le16(header+24u)==0x10bu)||
-         (win_le16(header+4u)==0x8664u&&win_le16(header+24u)==0x20bu))) {
-        xx_io_close(file);process->last_error=193u;return XXEMUL_STATUS_OK;
+    if(!builtin_rundll32) {
+        uint8_t dos[64],header[26];uint32_t nt;
+        xx_io_device *file=xx_io_file_open(host,"rb");
+        if(!file) { process->last_error=2u;return XXEMUL_STATUS_OK; }
+        if(xx_io_read(file,dos,sizeof(dos))!=(ssize_t)sizeof(dos) || dos[0]!='M'||dos[1]!='Z') {xx_io_close(file);process->last_error=193u;return XXEMUL_STATUS_OK;}
+        nt=win_le32(dos+60u);
+        if(nt>UINT32_C(0x100000) || xx_io_seek64(file,nt,SEEK_SET)!=0 ||
+           xx_io_read(file,header,sizeof(header))!=(ssize_t)sizeof(header) || memcmp(header,"PE\0\0",4u) ||
+           (win_le16(header+22u)&0x2000u) ||
+           !((win_le16(header+4u)==0x14cu&&win_le16(header+24u)==0x10bu)||
+             (win_le16(header+4u)==0x8664u&&win_le16(header+24u)==0x20bu))) {
+            xx_io_close(file);process->last_error=193u;return XXEMUL_STATUS_OK;
+        }
+        format=win_le16(header+24u)==0x20bu?XXEMUL_IMAGE_PE64:XXEMUL_IMAGE_PE32;
+        xx_io_close(file);
     }
-    format=win_le16(header+24u)==0x20bu?XXEMUL_IMAGE_PE64:XXEMUL_IMAGE_PE32;xx_io_close(file);
     for(slot=0u;slot<WIN_MAX_CHILDREN;++slot) {
         child=&process->children[slot];
         if(child->active&&child->finished&&!win_child_referenced(process,slot)&&!win_children_runnable(child->emulator->windows)&&
@@ -352,8 +363,13 @@ static xxemul_status win_start_guest_process(xxemul_windows *process, const uint
         process->process_tree->next_id=process->next_thread_id>0x1000u?process->next_thread_id:0x1000u;
     }
     if(process->process_tree->processes>=8u || process->process_tree->next_id>UINT32_MAX-2u) {process->last_error=8u;return XXEMUL_STATUS_OK;}
-    emulator=xxemul_create_image_file(format,host,&status);
-    if(!emulator) { process->last_error=status==XXEMUL_STATUS_OUT_OF_MEMORY?8u:193u;return XXEMUL_STATUS_OK; }
+    emulator=builtin_rundll32 ? win_rundll32_create_guest(command, argc>1u ? argv[1] : NULL, startup_flags&1u ? startup_show : 1u, &status) :
+                               xxemul_create_image_file(format,host,&status);
+    if(!emulator) {
+        process->last_error=status==XXEMUL_STATUS_OUT_OF_MEMORY ? 8u :
+                            builtin_rundll32 && status==XXEMUL_STATUS_INVALID_ARGUMENT ? 87u : 193u;
+        return XXEMUL_STATUS_OK;
+    }
     if(process->emulator->windows_native_dll_count){
         const char *selected[XXEMUL_WINDOWS_NATIVE_DLL_MAX_NAMES];size_t policy_index;
         for(policy_index=0u;policy_index<process->emulator->windows_native_dll_count;++policy_index)selected[policy_index]=process->emulator->windows_native_dlls[policy_index];
