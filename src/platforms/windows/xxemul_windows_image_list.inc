@@ -79,6 +79,20 @@ static void win_image_list_copy_strip(xxemul_windows *process, win_gui_object *s
     }
 }
 
+static void win_image_list_copy_cell(xxemul_windows *process, win_gui_object *color, win_gui_object *mask,
+                                    win_gui_object *source_color, win_gui_object *source_mask,
+                                    int32_t source_x, int32_t x, int32_t y, int32_t width, int32_t height)
+{
+    win_image_list_copy_strip(process, source_color, color, source_x, x, y, width, height);
+    if (source_mask && mask) {
+        win_image_list_copy_strip(process, source_mask, mask, source_x, x, y, width, height);
+    } else if (mask) {
+        for (int32_t row = 0; row < height; ++row)
+            for (int32_t column = 0; column < width; ++column)
+                win_gdi_pixel_store(process, mask, x + column, y + row, 0u);
+    }
+}
+
 static uint32_t win_image_list_add(xxemul_windows *process, win_gui_object *list, const uint64_t *args)
 {
     win_gui_object *source_color = win_gui_at(process, args[1]);
@@ -122,20 +136,29 @@ static uint32_t win_image_list_add(xxemul_windows *process, win_gui_object *list
     }
     for (int32_t i = 0; i < added; ++i) {
         int32_t column = (start + i) % columns, row = (start + i) / columns;
-        win_image_list_copy_strip(process, source_color, color, i * list->width, column * list->width,
-                                  row * list->height, list->width, list->height);
-        if (source_mask && mask)
-            win_image_list_copy_strip(process, source_mask, mask, i * list->width, column * list->width,
-                                      row * list->height, list->width, list->height);
-        else if (mask) {
-            for (int32_t y = 0; y < list->height; ++y) {
-                for (int32_t x = 0; x < list->width; ++x)
-                    win_gdi_pixel_store(process, mask, column * list->width + x, row * list->height + y, 0u);
-            }
-        }
+        win_image_list_copy_cell(process, color, mask, source_color, source_mask, i * list->width,
+                                column * list->width, row * list->height, list->width, list->height);
     }
     list->position += added;
     return (uint32_t)start;
+}
+
+static int win_image_list_replace(xxemul_windows *process, win_gui_object *list, const uint64_t *args)
+{
+    int32_t index = (int32_t)args[1];
+    win_gui_object *color = win_gui_at(process, list->resource), *mask = win_gui_at(process, list->icon[0]);
+    win_gui_object *source = win_gui_at(process, args[2]);
+    win_gui_object *source_mask = mask ? win_gui_at(process, args[3]) : NULL;
+    if (!color || !source || list->width <= 0 || list->height <= 0 || source->kind != WIN_GUI_BITMAP ||
+        source == color || source == mask ||
+        index < 0 || index >= list->position || source->width < list->width || source->height < list->height) return 0;
+    if (mask && args[3] && (!source_mask || source_mask->kind != WIN_GUI_BITMAP || source_mask == color ||
+        source_mask == mask || source_mask->width < list->width || source_mask->height < list->height)) return 0;
+    int32_t columns = color->width / list->width;
+    if (columns <= 0 || index / columns >= color->height / list->height) return 0;
+    win_image_list_copy_cell(process, color, mask, source, source_mask, 0, (index % columns) * list->width,
+                            (index / columns) * list->height, list->width, list->height);
+    return 1;
 }
 
 static int win_image_list_draw(xxemul_windows *process, const win_gui_object *list, const uint64_t *args, int extended, xxemul_status *status)
@@ -406,6 +429,8 @@ static int win_image_list_call(xxemul_windows *process, const char *name, const 
         if (valid) *result = (uint32_t)list->position;
     } else if (win_equal(name, "ImageList_Draw") || win_equal(name, "ImageList_DrawEx")) {
         if (valid) *result = win_image_list_draw(process, list, args, win_suffix(name, "Ex"), status);
+    } else if (win_equal(name, "ImageList_Replace")) {
+        if (valid) *result = win_image_list_replace(process, list, args);
     } else if (win_equal(name, "ImageList_ReplaceIcon")) {
         /* Icon replacement requires a writable icon atlas. */
         *result = UINT32_MAX;

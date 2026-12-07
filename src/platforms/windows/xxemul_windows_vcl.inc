@@ -652,6 +652,7 @@ static int win_vcl_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
         }
         if(index==-4)old=o->procedure;
         else if(index==-6)old=o->instance;
+        else if(!set&&index==-8)old=o->parent; /* GWLP_HWNDPARENT */
         else if(index==-21)old=o->user_data;
         else if(index==-16)old=o->style;
         else if(index==-20)old=o->ex_style;

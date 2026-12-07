@@ -293,6 +293,12 @@ static xxemul_status win_dialog_create_next(xxemul_windows *p,win_dialog_frame *
     } else {
         if (o->kind == WIN_GUI_CONTROL && win_window_stock_button(o))
             o->procedure = win_gui_stock_button_procedure(p, f->wide);
+        else if (o->kind == WIN_GUI_CONTROL && win_edit_stock_name(o))
+            o->procedure = win_gui_stock_edit_procedure(p, f->wide);
+        else if (o->kind == WIN_GUI_CONTROL && win_tree_stock_name(o))
+            o->procedure = win_gui_stock_tree_procedure(p, f->wide);
+        else if (o->kind == WIN_GUI_CONTROL && win_richedit_stock_name(o))
+            o->procedure = win_gui_stock_richedit_procedure(p, f->wide);
         else
             o->procedure=win_resolve_entry(p,"user32.dll",o->kind==WIN_GUI_DIALOG?(f->wide?"DefDlgProcW":"DefDlgProcA"):(f->wide?"DefWindowProcW":"DefWindowProcA"),NULL);
         if (o->kind == WIN_GUI_CONTROL) o->stock_procedure = o->procedure;

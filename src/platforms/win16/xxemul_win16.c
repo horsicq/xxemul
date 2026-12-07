@@ -53,7 +53,7 @@ enum win16_api {
     API_SELFLOAD_ALLOC, API_SELFLOAD_ENTRY, API_SELFLOAD_OWNER, API_PATCH_CODE_HANDLE, API_SELECTOR_ACCESS_RIGHTS,
     API_LOAD_LIBRARY, API_FREE_LIBRARY, API_MAKE_PROC_INSTANCE, API_FREE_PROC_INSTANCE, API_DRIVE_TYPE, API_PEEK_MESSAGE,
     API_SET_PROP, API_GET_PROP, API_REMOVE_PROP, API_IS_ICONIC, API_IS_ZOOMED, API_IS_WINDOW, API_IS_WINDOW_VISIBLE,
-    API_DELETE_OBJECT, API_WVSPRINTF, API_GET_DC, API_GET_WINDOW_DC, API_RELEASE_DC, API_GDI_DC,
+    API_DELETE_OBJECT, API_WVSPRINTF, API_GET_DC, API_GET_WINDOW_DC, API_RELEASE_DC, API_GDI_DC, API_MUL_DIV,
     API_INVALIDATE_RECT, API_INVALIDATE_RGN, API_VALIDATE_RECT, API_GET_UPDATE_RECT,
     API_PAINT_WINDOW, API_FILL_RECT, API_DRAW_FOCUS_RECT,
     API_PRIVATE_PROFILE_STRING, API_PRIVATE_PROFILE_INTEGER, API_WRITE_PRIVATE_PROFILE_STRING,
@@ -370,6 +370,7 @@ static const win16_api_entry known_apis[] = {
     {"GDI", "GetWindowExt", 96, 2, API_GDI_DC},
     {"GDI", "GetWindowOrg", 97, 2, API_GDI_DC},
     {"GDI", "LPtoDP", 99, 8, API_GDI_DC},
+    {"GDI", "MulDiv", 128, 6, API_MUL_DIV},
     {"GDI", "EnumFontFamilies", 330, 14, API_ENUM_FONT_FAMILIES},
     {"GDI", "ExtTextOut", 351, 22, API_GDI_DC},
     {"GDI", "CreatePalette", 360, 4, API_GDI_DC},
@@ -3184,6 +3185,19 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
                     ordinal == 20u || ordinal == 91u || (ordinal >= 94u && ordinal <= 97u);
             break;
         }
+        case API_MUL_DIV: {
+            int32_t divisor = (int16_t)win16_u16(args);
+            int32_t product = (int32_t)(int16_t)win16_u16(args + 4u) * (int16_t)win16_u16(args + 2u);
+            result = 0x8000u;
+            if (!divisor) break;
+            if (divisor < 0) {
+                divisor = -divisor;
+                product = -product;
+            }
+            int32_t rounded = (product + (product < 0 ? -(divisor / 2) : divisor / 2)) / divisor;
+            if (rounded >= INT16_MIN && rounded <= INT16_MAX) result = (uint16_t)rounded;
+            break;
+        }
         case API_ENUM_FONT_FAMILIES: {
             int callback = 0;
             xxemul_status status = win16_enum_font_families(process, args, &result, &callback);
@@ -3971,6 +3985,14 @@ int xxemul_win16_try_step(xxemul_win16 *process, xxemul_status *status)
                         case 0x1600u:
                             /* Enhanced-mode installation check: major in AL, minor in AH. */
                             set_register(process, XXEMUL_X86_RAX, WIN16_WINDOWS_VERSION_AX);
+                            break;
+                        case 0x1684u:
+                            /* No virtual device exports an API entry point. */
+                            (void)win16_load_register(process, XXEMUL_X86_ES, 0u);
+                            set_register(process, XXEMUL_X86_RDI, 0u);
+                            break;
+                        case 0x168au:
+                            /* An unavailable DPMI vendor extension leaves AL at 8Ah. */
                             break;
                         default: return 0;
                     }

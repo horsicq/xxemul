@@ -155,6 +155,7 @@ static uint8_t win_import_argument_count(const char *name)
         {"ImageList_LoadImageW", 7u}, /* comctl32.dll */
         {"ImageList_Read", 1u}, /* comctl32.dll:169 */
         {"ImageList_Remove", 2u}, /* comctl32.dll:170 */
+        {"ImageList_Replace", 4u}, /* comctl32.dll */
         {"ImageList_ReplaceIcon", 3u}, /* comctl32.dll */
         {"ImageList_SetBkColor", 2u}, /* comctl32.dll:173 */
         {"ImageList_SetIconSize", 3u}, /* comctl32.dll:177 */

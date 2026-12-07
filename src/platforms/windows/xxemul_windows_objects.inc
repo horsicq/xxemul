@@ -503,6 +503,23 @@ xxemul_status xxemul_windows_object_activate(xxemul_windows *session, const char
     return status;
 }
 
+xxemul_status xxemul_windows_object_request_close(xxemul_windows *session, const char *uuid)
+{
+    win_gui_object *object = NULL;
+    xxemul_windows *process = win_object_process_from_uuid(session, uuid, &object);
+    if (!process || process->native_call_active || !win_object_can_input(process, object) ||
+        (object->kind != WIN_GUI_WINDOW && object->kind != WIN_GUI_DIALOG) || (object->style & 0x40000000u) ||
+        win_message_box_current(process)) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    win_gui_object *modal = win_device_modal_dialog(process);
+    if (modal && !(win_object_flags(process, object, modal) & XXEMUL_WINDOWS_GUI_ACTIVE))
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (process->window_message_count == WIN_WINDOW_MESSAGES) return XXEMUL_STATUS_LIMIT_REACHED;
+    if (!win_window_post(process, win_window_handle(process, object), 0x0010u, 0u, 0u)) /* WM_CLOSE */
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    (void)win_child_resume_input(session, process);
+    return XXEMUL_STATUS_OK;
+}
+
 xxemul_status xxemul_windows_object_set_check_state(xxemul_windows *session, const char *uuid, unsigned state)
 {
     win_gui_object *object = NULL;

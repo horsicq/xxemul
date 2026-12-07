@@ -59,6 +59,7 @@ static void win_window_release(xxemul_windows *p,uint64_t h)
     win_window_properties_release(p,o);
     free(o->listbox_items);
     free(o->tab_items);
+    free(o->tree_view);
     memset(o,0,sizeof(*o));
     for(i=0;i<WIN_GUI_OBJECTS;i++){
         win_gui_object *font=&p->gui_objects[i];
@@ -1718,6 +1719,7 @@ static int win_window_button_try_step(xxemul_windows *process, xxemul_step_info 
 }
 
 #include "xxemul_windows_tab.inc"
+#include "xxemul_windows_tree.inc"
 
 static int win_window_call(xxemul_windows *p,const char *name,const uint64_t *arg,uint64_t *result,xxemul_status *status)
 {
@@ -1807,8 +1809,11 @@ static int win_window_call(xxemul_windows *p,const char *name,const uint64_t *ar
         uint64_t procedure;
         if (c) procedure = c->procedure;
         else if (stock->ordinal == 0x80u) procedure = win_gui_stock_button_procedure(p, wide);
+        else if (stock->ordinal == 0x81u) procedure = win_gui_stock_edit_procedure(p, wide);
         else if (stock->ordinal == 0x83u) procedure = win_gui_stock_listbox_procedure(p, wide);
         else if (stock->ordinal == WIN_GUI_TAB_ORDINAL) procedure = win_gui_stock_tab_procedure(p, wide);
+        else if (stock->ordinal == WIN_GUI_TREE_ORDINAL) procedure = win_gui_stock_tree_procedure(p, wide);
+        else if (stock->ordinal == WIN_GUI_RICHEDIT_ORDINAL) procedure = win_gui_stock_richedit_procedure(p, wide);
         else procedure = win_resolve_entry(p, "user32.dll", wide ? "DefWindowProcW" : "DefWindowProcA", NULL);
         if (!procedure) {p->last_error=8u;return 1;}
         h=win_gui_new(p,stock && child ? WIN_GUI_CONTROL : WIN_GUI_WINDOW,arg[8]);if(!h){p->last_error=8u;return 1;}o=win_hwnd_at(p,h);

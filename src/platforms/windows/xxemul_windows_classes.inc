@@ -14,6 +14,8 @@ typedef struct win_gui_stock_class {
 } win_gui_stock_class;
 #define WIN_GUI_PROGRESS_ORDINAL 0x100u
 #define WIN_GUI_TAB_ORDINAL 0x101u
+#define WIN_GUI_TREE_ORDINAL 0x102u
+#define WIN_GUI_RICHEDIT_ORDINAL 0x103u
 
 /* Private guest WndProc addresses, outside the modeled USER32 export table. */
 #define WIN_TAB_PROC_A_OFFSET UINT64_C(0x8e20)
@@ -25,13 +27,34 @@ typedef struct win_gui_stock_class {
 #define WIN_LISTBOX_PROC_A_OFFSET UINT64_C(0x9600)
 #define WIN_LISTBOX_PROC_W_OFFSET UINT64_C(0x9610)
 #define WIN_LISTBOX_CLASS_NAME_OFFSET UINT64_C(0x9620)
+#define WIN_TREE_PROC_A_OFFSET UINT64_C(0x9660)
+#define WIN_TREE_PROC_W_OFFSET UINT64_C(0x9670)
+#define WIN_TREE_CLASS_NAME_OFFSET UINT64_C(0x9680)
+#define WIN_RICHEDIT_PROC_A_OFFSET UINT64_C(0x96b0)
+#define WIN_RICHEDIT_PROC_W_OFFSET UINT64_C(0x96c0)
+#define WIN_RICHEDIT_CLASS_NAME_OFFSET UINT64_C(0x96d0)
+#define WIN_EDIT_PROC_A_OFFSET UINT64_C(0x9700)
+#define WIN_EDIT_PROC_W_OFFSET UINT64_C(0x9710)
+#define WIN_EDIT_CLASS_NAME_OFFSET UINT64_C(0x9720)
 _Static_assert(WIN_TAB_PROC_A_OFFSET >= 0x85a0u && WIN_BUTTON_CLASS_NAME_OFFSET + 24u <= WIN_TAB_CLASS_NAME_OFFSET &&
                WIN_TAB_CLASS_NAME_OFFSET + 48u <= WIN_CBT_RETURN_OFFSET,
                "Stock class storage must fit in the reserved runtime region");
 _Static_assert(WIN_LISTBOX_PROC_A_OFFSET + WIN_THUNK_STRIDE <= WIN_LISTBOX_PROC_W_OFFSET &&
                WIN_LISTBOX_PROC_W_OFFSET + WIN_THUNK_STRIDE <= WIN_LISTBOX_CLASS_NAME_OFFSET &&
-               WIN_LISTBOX_CLASS_NAME_OFFSET + 24u <= 0x10000u,
+               WIN_LISTBOX_CLASS_NAME_OFFSET + 24u <= WIN_TREE_PROC_A_OFFSET,
                "Stock ListBox procedure and name must fit in the reserved runtime region");
+_Static_assert(WIN_TREE_PROC_A_OFFSET + WIN_THUNK_STRIDE <= WIN_TREE_PROC_W_OFFSET &&
+               WIN_TREE_PROC_W_OFFSET + WIN_THUNK_STRIDE <= WIN_TREE_CLASS_NAME_OFFSET &&
+               WIN_TREE_CLASS_NAME_OFFSET + 48u <= WIN_RICHEDIT_PROC_A_OFFSET,
+               "Stock TreeView procedure and name must fit in the reserved runtime region");
+_Static_assert(WIN_RICHEDIT_PROC_A_OFFSET + WIN_THUNK_STRIDE <= WIN_RICHEDIT_PROC_W_OFFSET &&
+               WIN_RICHEDIT_PROC_W_OFFSET + WIN_THUNK_STRIDE <= WIN_RICHEDIT_CLASS_NAME_OFFSET &&
+               WIN_RICHEDIT_CLASS_NAME_OFFSET + 48u <= WIN_EDIT_PROC_A_OFFSET,
+               "Stock RichEdit procedure and name must fit in the reserved runtime region");
+_Static_assert(WIN_EDIT_PROC_A_OFFSET + WIN_THUNK_STRIDE <= WIN_EDIT_PROC_W_OFFSET &&
+               WIN_EDIT_PROC_W_OFFSET + WIN_THUNK_STRIDE <= WIN_EDIT_CLASS_NAME_OFFSET &&
+               WIN_EDIT_CLASS_NAME_OFFSET + 24u <= 0x10000u,
+               "Stock Edit procedure and name must fit in the reserved runtime region");
 
 static uint64_t win_gui_stock_button_procedure(const xxemul_windows *process, int wide)
 {
@@ -48,15 +71,36 @@ static uint64_t win_gui_stock_listbox_procedure(const xxemul_windows *process, i
     return process->runtime_base + (wide ? WIN_LISTBOX_PROC_W_OFFSET : WIN_LISTBOX_PROC_A_OFFSET);
 }
 
+static uint64_t win_gui_stock_tree_procedure(const xxemul_windows *process, int wide)
+{
+    return process->runtime_base + (wide ? WIN_TREE_PROC_W_OFFSET : WIN_TREE_PROC_A_OFFSET);
+}
+
+static uint64_t win_gui_stock_richedit_procedure(const xxemul_windows *process, int wide)
+{
+    return process->runtime_base + (wide ? WIN_RICHEDIT_PROC_W_OFFSET : WIN_RICHEDIT_PROC_A_OFFSET);
+}
+
+static uint64_t win_gui_stock_edit_procedure(const xxemul_windows *process, int wide)
+{
+    return process->runtime_base + (wide ? WIN_EDIT_PROC_W_OFFSET : WIN_EDIT_PROC_A_OFFSET);
+}
+
 static int win_gui_stock_class_info(xxemul_windows *process, const win_gui_stock_class *stock, uint64_t instance,
                                    int wide, win_gui_class *value)
 {
     int tab = stock->ordinal == WIN_GUI_TAB_ORDINAL;
+    int tree = stock->ordinal == WIN_GUI_TREE_ORDINAL;
+    int rich = stock->ordinal == WIN_GUI_RICHEDIT_ORDINAL;
+    int edit = stock->ordinal == 0x81u;
     int listbox = stock->ordinal == 0x83u;
     uint8_t names[48] = {0};
     uint64_t address = process->runtime_base + (tab ? WIN_TAB_CLASS_NAME_OFFSET : WIN_BUTTON_CLASS_NAME_OFFSET);
     if (listbox) address = process->runtime_base + WIN_LISTBOX_CLASS_NAME_OFFSET;
-    size_t ansi_size = tab ? 16u : 8u;
+    if (tree) address = process->runtime_base + WIN_TREE_CLASS_NAME_OFFSET;
+    if (rich) address = process->runtime_base + WIN_RICHEDIT_CLASS_NAME_OFFSET;
+    if (edit) address = process->runtime_base + WIN_EDIT_CLASS_NAME_OFFSET;
+    size_t ansi_size = tab || tree || rich ? 16u : 8u;
     for (size_t i = 0u; stock->name[i]; ++i) {
         names[i] = (uint8_t)stock->name[i];
         names[ansi_size + i * 2u] = names[i];
@@ -69,6 +113,18 @@ static int win_gui_stock_class_info(xxemul_windows *process, const win_gui_stock
         value->style = 0x4088u; /* CS_GLOBALCLASS | CS_PARENTDC | CS_DBLCLKS */
         value->procedure = win_gui_stock_listbox_procedure(process, wide);
     }
+    if (tree) {
+        value->style = 0x400bu; /* CS_GLOBALCLASS | CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW */
+        value->procedure = win_gui_stock_tree_procedure(process, wide);
+    }
+    if (rich) {
+        value->style = 0x4008u; /* CS_GLOBALCLASS | CS_DBLCLKS */
+        value->procedure = win_gui_stock_richedit_procedure(process, wide);
+    }
+    if (edit) {
+        value->style = 0x4088u; /* CS_GLOBALCLASS | CS_PARENTDC | CS_DBLCLKS */
+        value->procedure = win_gui_stock_edit_procedure(process, wide);
+    }
     value->window_extra = win_word_size(process->emulator);
     value->instance = instance;
     value->strings = address;
@@ -80,7 +136,8 @@ static const win_gui_stock_class *win_gui_stock_class_find(xxemul_windows *proce
     static const win_gui_stock_class classes[] = {
         {"Button", 0x80u}, {"Edit", 0x81u}, {"Static", 0x82u},
         {"ListBox", 0x83u}, {"ScrollBar", 0x84u}, {"ComboBox", 0x85u},
-        {"RichEdit", 0u}, {"msctls_progress32", WIN_GUI_PROGRESS_ORDINAL}, {"SysTabControl32", WIN_GUI_TAB_ORDINAL}
+        {"RichEdit", WIN_GUI_RICHEDIT_ORDINAL}, {"msctls_progress32", WIN_GUI_PROGRESS_ORDINAL}, {"SysTabControl32", WIN_GUI_TAB_ORDINAL},
+        {"SysTreeView32", WIN_GUI_TREE_ORDINAL}
     };
     for (size_t i = 0; i < sizeof(classes) / sizeof(classes[0]); ++i) {
         uint16_t class_name[24] = {0};
@@ -88,7 +145,8 @@ static const win_gui_stock_class *win_gui_stock_class_find(xxemul_windows *proce
         if (!win_reg_name_equal(name, class_name)) continue;
         if (classes[i].ordinal == WIN_GUI_PROGRESS_ORDINAL && !(process->gui_common_controls & 0x20u)) return NULL;
         if (classes[i].ordinal == WIN_GUI_TAB_ORDINAL && !(process->gui_common_controls & 0x08u)) return NULL;
-        if (!classes[i].ordinal && !win_find_module(process, "riched32.dll", 0)) return NULL;
+        if (classes[i].ordinal == WIN_GUI_TREE_ORDINAL && !(process->gui_common_controls & 0x02u)) return NULL;
+        if (classes[i].ordinal == WIN_GUI_RICHEDIT_ORDINAL && !win_find_module(process, "riched32.dll", 0)) return NULL;
         return &classes[i];
     }
     return NULL;
@@ -200,7 +258,8 @@ static int win_gui_class_call(xxemul_windows *process, const char *api,
         win_gui_class stock_info;
         const win_gui_stock_class *stock;
         c = win_gui_class_find(process, arg[0], arg[1], wide, &error, &stock);
-        if (!c && (!stock || (stock->ordinal != 0x80u && stock->ordinal != 0x83u && stock->ordinal != WIN_GUI_TAB_ORDINAL) ||
+        if (!c && (!stock || (stock->ordinal != 0x80u && stock->ordinal != 0x81u && stock->ordinal != 0x83u && stock->ordinal != WIN_GUI_TAB_ORDINAL &&
+                              stock->ordinal != WIN_GUI_TREE_ORDINAL && stock->ordinal != WIN_GUI_RICHEDIT_ORDINAL) ||
                    process->emulator->arch != XXEMUL_ARCH_X86)) {
             process->last_error = error; return 1;
         }
@@ -219,7 +278,9 @@ static int win_gui_class_call(xxemul_windows *process, const char *api,
         win_put32(output + extra_offset, c->class_extra); win_put32(output + extra_offset + 4u, c->window_extra);
         fields[0] = c->instance; fields[1] = c->icon; fields[2] = c->cursor; fields[3] = c->brush;
         fields[4] = c->menu_named ? c->strings + (wide ? 1024u : 768u) : c->menu_atom;
-        fields[5] = c->strings + (wide ? (system_class ? (stock->ordinal == WIN_GUI_TAB_ORDINAL ? 16u : 8u) : 256u) : 0u);
+        fields[5] = c->strings + (wide ? (system_class ?
+            (stock->ordinal == WIN_GUI_TAB_ORDINAL || stock->ordinal == WIN_GUI_TREE_ORDINAL ||
+             stock->ordinal == WIN_GUI_RICHEDIT_ORDINAL ? 16u : 8u) : 256u) : 0u);
         for (i = 0u; i < 6u; ++i) {
             if (width == 8u) win_put64(output + instance_offset + i * width, fields[i]);
             else win_put32(output + instance_offset + i * width, (uint32_t)fields[i]);

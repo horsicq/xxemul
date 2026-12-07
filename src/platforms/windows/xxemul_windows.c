@@ -528,6 +528,7 @@ typedef struct win_gui_object {
     win_menu_item *menu_items;
     win_listbox_item *listbox_items;
     win_tab_item *tab_items;
+    struct win_tree_view *tree_view;
     win_dib_section *dib_section;
     uint32_t *palette_entries;
     win_window_property *properties;
@@ -537,6 +538,7 @@ typedef struct win_gui_object {
     uint32_t listbox_count, listbox_capacity;
     uint32_t tab_count, tab_capacity, tab_selection;
     uint32_t edit_limit;
+    uint16_t rich_selection_start, rich_selection_end, edit_pending_surrogate;
     int32_t x, y, width, height;
     uint32_t id, style, resource_size, class_style;
     int32_t position, minimum, maximum, increment;
@@ -925,6 +927,7 @@ struct xxemul_windows {
     uint64_t dialog_sequence;
     unsigned dialog_pending;
     uint32_t gui_common_controls;
+    uint32_t tree_item_sequence;
     win_resource_record resource_records[WIN_RESOURCE_RECORDS];
     uint32_t resource_rva;
     uint32_t resource_size;
@@ -2456,6 +2459,7 @@ static int win_crt_api(const char *name)
 
 static uint8_t win_argument_count(const char *name)
 {
+    if (win_equal(name, "DragAcceptFiles")) return 2u;
     if (win_equal(name, "_beginthread")) return 3u;
     if (win_equal(name, "_endthreadex")) return 1u;
     if (win_equal(name, "acmStreamOpen")) return 8u;
@@ -2706,6 +2710,7 @@ static uint8_t win_argument_count(const char *name)
     if (win_equal(name, "VirtualProtectEx") || win_equal(name, "VirtualAllocEx")) return 5u;
     if (win_equal(name, "GetExitCodeThread") || win_equal(name, "KillTimer") || win_equal(name, "wsprintfA") || win_equal(name, "wsprintfW")) return 2u;
     if (win_equal(name, "ShellExecuteA")) return 6u;
+    if (win_equal(name, "ShellExecuteExA")) return 1u;
     if (win_equal(name, "Shell_NotifyIconA") || win_equal(name, "Shell_NotifyIconW")) return 2u;
     if (win_equal(name, "WinExec")) return 2u;
     if (win_equal(name, "EnumProcesses") || win_equal(name, "K32EnumProcesses")) return 3u;
@@ -3112,6 +3117,7 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"comctl32.dll", "ImageList_LoadImageW"},
     {"comctl32.dll", "ImageList_Read"},
     {"comctl32.dll", "ImageList_Remove"},
+    {"comctl32.dll", "ImageList_Replace"},
     {"comctl32.dll", "ImageList_ReplaceIcon"},
     {"comctl32.dll", "ImageList_SetBkColor"},
     {"comctl32.dll", "ImageList_SetDragCursorImage"},
@@ -3434,7 +3440,9 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"shell32.dll", "DragFinish"},
     {"shell32.dll", "DragQueryFileA"},
     {"shell32.dll", "ShellExecuteA"},
+    {"shell32.dll", "ShellExecuteExA"},
     {"shell32.dll", "SHGetFolderPathA"},
+    {"shell32.dll", "DragAcceptFiles"},
     {"shell32.dll", "SHGetFolderPathW"},
     {"shell32.dll", "SHChangeNotify"},
     {"shell32.dll", "SHGetKnownFolderPath"},
@@ -4835,6 +4843,7 @@ void xxemul_windows_destroy(xxemul_windows *process)
         free(process->gui_objects[i].menu_items);
         free(process->gui_objects[i].listbox_items);
         free(process->gui_objects[i].tab_items);
+        free(process->gui_objects[i].tree_view);
         free(process->gui_objects[i].dib_section);
         free(process->gui_objects[i].palette_entries);
         free(process->gui_objects[i].region_rects);
@@ -7115,6 +7124,7 @@ static int win_close_handle(xxemul_windows *process, uint64_t handle)
 #include "xxemul_windows_mapping.inc"
 #include "xxemul_windows_rundll32.inc"
 #include "xxemul_windows_process.inc"
+#include "xxemul_windows_shell_execute.inc"
 
 static int win_toolhelp_collect(win_toolhelp_snapshot *snapshot, const xxemul_windows *process, uint32_t parent, unsigned depth)
 {
@@ -10131,6 +10141,7 @@ static xxemul_status win_gui_message(xxemul_windows *, uint64_t, uint32_t, uint6
 static xxemul_status win_gui_write_text(xxemul_windows *, const uint16_t *, uint64_t, uint64_t, int, uint64_t *);
 static void win_dialog_signal_message(xxemul_windows *, uint64_t);
 #include "xxemul_windows_window.inc"
+#include "xxemul_windows_richedit.inc"
 #include "xxemul_windows_vcl.inc"
 #include "xxemul_windows_region.inc"
 #include "xxemul_windows_gdi.inc"
@@ -11465,6 +11476,14 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         return XXEMUL_STATUS_OK;
     }
 
+    if (win_equal(api->module, "shell32.dll") && win_equal(name, "DragAcceptFiles")) {
+        win_gui_object *window = win_hwnd_at(process, arg[0]);
+        if (window) {
+            if (arg[1]) window->ex_style |= 0x10u; /* WS_EX_ACCEPTFILES */
+            else window->ex_style &= ~UINT32_C(0x10);
+        }
+        return XXEMUL_STATUS_OK;
+    }
     if (win_equal(api->module, "shell32.dll") && (win_equal(name, "Shell_NotifyIconA") || win_equal(name, "Shell_NotifyIconW"))) {
         uint64_t size, window, id, fields, callback, icon;
         uint64_t data = arg[1];
@@ -11498,6 +11517,8 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         *result = 1u;
         return XXEMUL_STATUS_OK;
     }
+    if (strcmp(name, "ShellExecuteExA") == 0)
+        return win_shell_execute_ex_a(process, arg[0], result);
     if (strcmp(name, "ShellExecuteA") == 0) {
         *result = 33u; /* bounded headless shell model; no host process */
         return XXEMUL_STATUS_OK;
@@ -18385,7 +18406,9 @@ int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
     }
     if (win_window_button_try_step(process, info, status)) return 1;
     if (win_window_listbox_try_step(process, info, status)) return 1;
+    if (win_window_text_control_try_step(process, info, status)) return 1;
     if (win_window_tab_try_step(process, info, status)) return 1;
+    if (win_window_tree_try_step(process, info, status)) return 1;
     if (win_rpc_proxy_try_step(process, ip, info, status)) return 1;
     if (process->shell_links && win_shell_link_try_step(process, ip, info, status)) return 1;
 #if defined(_WIN32)

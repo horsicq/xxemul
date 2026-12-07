@@ -14,6 +14,7 @@ static uint32_t win_object_flags(xxemul_windows *, win_gui_object *, const win_g
 static xxemul_windows_gui_role win_object_role(const win_gui_object *, const char *);
 static void win_object_utf8(char *, size_t, const uint16_t *);
 static void win_object_set_focus(xxemul_windows *, win_gui_object *);
+static int win_object_can_input(xxemul_windows *, win_gui_object *);
 static int win_object_stock_button(const win_gui_object *);
 static xxemul_status win_object_stock_event(xxemul_windows *, win_gui_object *, const xxemul_input_event *, win_object_origin);
 
@@ -52,14 +53,22 @@ static win_gui_object *win_device_find_target(xxemul_windows *process)
     win_gui_object *modal = win_device_modal_dialog(process);
     if (modal) return modal;
 
-    win_gui_object *selected = NULL;
+    win_gui_object *focus = win_hwnd_at(process, process->gui_input_focus);
+    if (focus && focus->generation == process->gui_input_focus_generation && win_object_can_input(process, focus)) {
+        uint64_t root = win_window_focus_root(process, process->gui_input_focus);
+        win_gui_object *window = win_hwnd_at(process, root);
+        if (win_device_top_level(window)) return window;
+    }
+
+    win_gui_object *selected = NULL, *disabled = NULL;
     for (size_t i = 0; i < WIN_GUI_OBJECTS; ++i) {
         win_gui_object *candidate = &process->gui_objects[i];
         if (!win_device_top_level(candidate)) continue;
-        if (!selected || candidate->generation > selected->generation) selected = candidate;
+        win_gui_object **group = (candidate->style & 0x08000000u) ? &disabled : &selected; /* WS_DISABLED */
+        if (!*group || candidate->generation > (*group)->generation) *group = candidate;
     }
 
-    return selected;
+    return selected ? selected : disabled;
 }
 
 static win_gui_object *win_device_target(xxemul_windows *process)
