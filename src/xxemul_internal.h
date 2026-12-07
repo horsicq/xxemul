@@ -14,6 +14,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+int xxemul_display_ascii_glyph_pixel(uint8_t character, unsigned x, unsigned y);
+
 typedef struct xxemul_amigaos xxemul_amigaos;
 typedef struct xxemul_windows xxemul_windows;
 typedef struct xxemul_linux_process xxemul_linux_process;

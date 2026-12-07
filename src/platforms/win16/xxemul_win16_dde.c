@@ -7,7 +7,8 @@
 #include <string.h>
 
 enum {
-    DDE_INITIALIZE = 2, DDE_UNINITIALIZE = 3, DDE_CONNECT = 7, DDE_GET_LAST_ERROR = 20,
+    DDE_INITIALIZE = 2, DDE_UNINITIALIZE = 3, DDE_CONNECT = 7, DDE_DISCONNECT = 8,
+    DDE_CLIENT_TRANSACTION = 11, DDE_GET_LAST_ERROR = 20,
     DDE_CREATE_STRING = 21, DDE_FREE_STRING = 22, DDE_QUERY_STRING = 23, DDE_NAME_SERVICE = 27,
     DMLERR_DLL_USAGE = 0x4004, DMLERR_INVALIDPARAMETER = 0x4006, DMLERR_MEMORY_ERROR = 0x4008,
     DMLERR_NO_CONV_ESTABLISHED = 0x400a,
@@ -161,6 +162,11 @@ xxemul_status win16_dde_api(xxemul_win16 *process, unsigned ordinal, const uint8
 {
     if (ordinal == DDE_INITIALIZE) {
         *result = dde_initialize(process, args);
+        return XXEMUL_STATUS_OK;
+    }
+    if (ordinal == DDE_DISCONNECT || ordinal == DDE_CLIENT_TRANSACTION) {
+        /* No conversation handles are issued until local DDE servers can participate. */
+        *result = 0u;
         return XXEMUL_STATUS_OK;
     }
     unsigned instance_offset = ordinal == DDE_CREATE_STRING ? 6u : ordinal == DDE_NAME_SERVICE ? 10u :

@@ -274,35 +274,45 @@ static int win_child_program(xxemul_windows *process, const char *application, c
     return 0;
 }
 
-static xxemul_status win_create_process(xxemul_windows *process, const uint64_t *arg, int wide, uint64_t *result)
+static xxemul_status win_start_guest_process(xxemul_windows *process, const uint64_t *arg, int wide, int legacy, uint64_t *result)
 {
     char command[2048],application[1024],storage[2048],host[2048],cwd[1024];
     const char *argv[128];size_t argc=0u,slot,process_slot,thread_slot,i;
-    uint8_t width=win_word_size(process->emulator);uint32_t process_inherit,thread_inherit;
-    uint64_t startup_size,startup_flags,value,flags=(uint32_t)arg[5];
+    uint8_t width=win_word_size(process->emulator);uint32_t process_inherit=0u,thread_inherit=0u;
+    uint64_t startup_size,startup_flags=1u,value,flags=legacy?0u:(uint32_t)arg[5];
+    uint16_t startup_show=0u;
     xxemul *emulator=NULL;xxemul_windows *child_process;xxemul_status status;
     win_child_process *child;xx_io_device *file;uint8_t dos[64],header[26];uint32_t nt;xxemul_image_format format;
     *result=0u;
     if(process->emulator->arch!=XXEMUL_ARCH_X86 || process->process_depth>=4u) { process->last_error=50u;return XXEMUL_STATUS_OK; }
-    if(!arg[9] || !win_memory_span(process,arg[9],width*2u+8u) || !arg[8] ||
-       !win_load(process,arg[8],4u,&startup_size) || startup_size!=(width==8u?104u:68u) ||
-       !win_memory_span(process,arg[8],startup_size)) { process->last_error=998u;return XXEMUL_STATUS_OK; }
-    /* Explicit NORMAL_PRIORITY_CLASS uses the same guest scheduler as default priority. */
-    if(flags&~UINT64_C(0x08000424)) { process->last_error=50u;return XXEMUL_STATUS_OK; }
-    if(!win_child_security(process,arg[2],&process_inherit) || !win_child_security(process,arg[3],&thread_inherit))return XXEMUL_STATUS_OK;
-    if(!win_load(process,arg[8]+(width==8u?60u:44u),4u,&startup_flags)) { process->last_error=998u;return XXEMUL_STATUS_OK; }
-    if(startup_flags&~UINT64_C(0x101)) { process->last_error=50u;return XXEMUL_STATUS_OK; }
-    if(startup_flags&0x100u) for(i=0u;i<3u;++i) {
-        if(!win_load(process,arg[8]+(width==8u?80u:56u)+i*width,width,&value) || value!=0x10u+i) {
+    if(legacy) {
+        startup_show=(uint16_t)arg[1];
+    } else {
+        if(!arg[9] || !win_memory_span(process,arg[9],width*2u+8u) || !arg[8] ||
+           !win_load(process,arg[8],4u,&startup_size) || startup_size!=(width==8u?104u:68u) ||
+           !win_memory_span(process,arg[8],startup_size)) { process->last_error=998u;return XXEMUL_STATUS_OK; }
+        /* Explicit NORMAL_PRIORITY_CLASS and HIGH_PRIORITY_CLASS use the guest scheduler. */
+        if(flags&~UINT64_C(0x080004a4)) { process->last_error=50u;return XXEMUL_STATUS_OK; }
+        if(!win_child_security(process,arg[2],&process_inherit) || !win_child_security(process,arg[3],&thread_inherit))return XXEMUL_STATUS_OK;
+        if(!win_load(process,arg[8]+(width==8u?60u:44u),4u,&startup_flags)) { process->last_error=998u;return XXEMUL_STATUS_OK; }
+        if(startup_flags&~UINT64_C(0x101)) { process->last_error=50u;return XXEMUL_STATUS_OK; }
+        if(startup_flags&1u) {
+            (void)win_load(process,arg[8]+(width==8u?64u:48u),2u,&value);
+            startup_show=(uint16_t)value;
+        }
+        if(startup_flags&0x100u) for(i=0u;i<3u;++i) {
+            if(!win_load(process,arg[8]+(width==8u?80u:56u)+i*width,width,&value) || value!=0x10u+i) {
+                process->last_error=50u;return XXEMUL_STATUS_OK;
+            }
+        }
+        if(arg[4]) for(i=0u;i<WIN_MAX_HANDLES;++i) if(process->handles[i].in_use && process->handles[i].flags&1u) {
             process->last_error=50u;return XXEMUL_STATUS_OK;
         }
     }
-    if(arg[4]) for(i=0u;i<WIN_MAX_HANDLES;++i) if(process->handles[i].in_use && process->handles[i].flags&1u) {
-        process->last_error=50u;return XXEMUL_STATUS_OK;
-    }
     command[0]=application[0]=0;
-    if(arg[1] && !win_guest_string(process,arg[1],command,sizeof(command),wide)) { process->last_error=998u;return XXEMUL_STATUS_OK; }
-    if(arg[0] && !win_guest_string(process,arg[0],application,sizeof(application),wide)) { process->last_error=998u;return XXEMUL_STATUS_OK; }
+    value=legacy?arg[0]:arg[1];
+    if(value && !win_guest_string(process,value,command,sizeof(command),wide)) { process->last_error=998u;return XXEMUL_STATUS_OK; }
+    if(!legacy && arg[0] && !win_guest_string(process,arg[0],application,sizeof(application),wide)) { process->last_error=998u;return XXEMUL_STATUS_OK; }
     if(!command[0]) {
         size_t length=0u;
         if(!application[0] || !win_append_quoted(command,sizeof(command),&length,application)) { process->last_error=87u;return XXEMUL_STATUS_OK; }
@@ -310,7 +320,7 @@ static xxemul_status win_create_process(xxemul_windows *process, const uint64_t 
     if(!win_child_arguments(command,storage,sizeof(storage),argv,&argc)) { process->last_error=87u;return XXEMUL_STATUS_OK; }
     if(!application[0] && !win_copy(application,sizeof(application),argv[0])) { process->last_error=206u;return XXEMUL_STATUS_OK; }
     if(!win_child_program(process,application,host,sizeof(host))) { process->last_error=2u;return XXEMUL_STATUS_OK; }
-    if(arg[7]) {
+    if(!legacy && arg[7]) {
         if(!win_guest_string(process,arg[7],cwd,sizeof(cwd),wide)) { process->last_error=998u;return XXEMUL_STATUS_OK; }
     } else if(!win_copy(cwd,sizeof(cwd),process->guest_directory)) { process->last_error=206u;return XXEMUL_STATUS_OK; }
     file=xx_io_file_open(host,"rb");
@@ -332,8 +342,8 @@ static xxemul_status win_create_process(xxemul_windows *process, const uint64_t 
         if(!child->active)break;
     }
     process_slot=thread_slot=WIN_MAX_HANDLES;
-    for(i=0u;i<WIN_MAX_HANDLES;++i)if(!process->handles[i].in_use) {if(process_slot==WIN_MAX_HANDLES)process_slot=i;else{thread_slot=i;break;}}
-    if(slot==WIN_MAX_CHILDREN || thread_slot==WIN_MAX_HANDLES) { process->last_error=4u;return XXEMUL_STATUS_OK; }
+    if(!legacy) for(i=0u;i<WIN_MAX_HANDLES;++i)if(!process->handles[i].in_use) {if(process_slot==WIN_MAX_HANDLES)process_slot=i;else{thread_slot=i;break;}}
+    if(slot==WIN_MAX_CHILDREN || (!legacy && thread_slot==WIN_MAX_HANDLES)) { process->last_error=4u;return XXEMUL_STATUS_OK; }
     if(!process->process_tree) {
         process->process_tree=(win_process_tree*)calloc(1,sizeof(*process->process_tree));
         if(!process->process_tree) { process->last_error=8u;return XXEMUL_STATUS_OK; }
@@ -363,15 +373,12 @@ static xxemul_status win_create_process(xxemul_windows *process, const uint64_t 
     child_process=emulator->windows;
     child_process->device_enabled=process->device_enabled;
     child_process->startup_flags=(uint32_t)startup_flags;
-    if(startup_flags&1u) {
-        (void)win_load(process,arg[8]+(width==8u?64u:48u),2u,&value);
-        child_process->startup_show=(uint16_t)value;
-    }
+    if(startup_flags&1u) child_process->startup_show=startup_show;
     (void)win_copy(child_process->guest_directory,sizeof(child_process->guest_directory),process->guest_directory);
     if(!win_set_guest_directory(child_process,cwd)) {
         uint32_t error=child_process->last_error;xxemul_destroy(emulator);process->last_error=error;return XXEMUL_STATUS_OK;
     }
-    if(!win_child_environment(process,child_process,arg[6],(flags&0x400u)!=0u)) {
+    if(!win_child_environment(process,child_process,legacy?0u:arg[6],(flags&0x400u)!=0u)) {
         xxemul_destroy(emulator);return XXEMUL_STATUS_OK;
     }
     if(!win_write(child_process,child_process->command_line_a,command,strlen(command)+1u) ||
@@ -405,6 +412,9 @@ static xxemul_status win_create_process(xxemul_windows *process, const uint64_t 
     child_process->parent_process_id = process->process_id;
     (void)win_store(child_process,child_process->runtime_base+(win_word_size(emulator)==8u?0x40u:0x20u),win_word_size(emulator),child->process_id);
     (void)win_store(child_process,child_process->runtime_base+(win_word_size(emulator)==8u?0x48u:0x24u),win_word_size(emulator),child->thread_id);
+    if(legacy) {
+        process->child_tick=1u;*result=33u;return XXEMUL_STATUS_OK;
+    }
     for(i=0u;i<2u;++i) {
         size_t h=i?thread_slot:process_slot;win_handle *entry=&process->handles[h];
         memset(entry,0,sizeof(*entry));entry->in_use=1u;entry->references=1u;entry->root_slot=(uint16_t)h;
@@ -417,4 +427,134 @@ static xxemul_status win_create_process(xxemul_windows *process, const uint64_t 
     (void)win_store(process,arg[9]+width*2u,4u,child->process_id);
     (void)win_store(process,arg[9]+width*2u+4u,4u,child->thread_id);
     process->child_tick=1u;*result=1u;return XXEMUL_STATUS_OK;
+}
+
+static xxemul_status win_exec(xxemul_windows *process, const uint64_t *arg, uint64_t *result)
+{
+    xxemul_status status=win_start_guest_process(process,arg,0,1,result);
+    if(status==XXEMUL_STATUS_OK && !*result) {
+        switch(process->last_error) {
+        case 2u: case 3u: *result=process->last_error; break;
+        case 193u: *result=11u; break;
+        default: break;
+        }
+    }
+    return status;
+}
+
+static size_t win_enumerate_guest_processes(const xxemul_windows *process, uint32_t *ids, size_t capacity)
+{
+    size_t i, count=0u;
+    if(!process || !capacity) return 0u;
+    if(!process->process_terminated) ids[count++]=process->process_id;
+    for(i=0u;i<WIN_MAX_CHILDREN && count<capacity;++i) {
+        const win_child_process *child=&process->children[i];
+        if(child->active && child->emulator)
+            count+=win_enumerate_guest_processes(child->emulator->windows,ids+count,capacity-count);
+    }
+    return count;
+}
+
+static xxemul_status win_enum_processes(xxemul_windows *process, const uint64_t *arg, uint64_t *result)
+{
+    uint32_t ids[WIN_MAX_CHILDREN];
+    size_t i, count=(uint32_t)arg[1]/4u;
+    const xxemul_windows *root=process->process_tree?process->process_tree->root:process;
+    if(count>WIN_MAX_CHILDREN) count=WIN_MAX_CHILDREN;
+    count=win_enumerate_guest_processes(root,ids,count);
+    if(!arg[2] || !win_memory_span(process,arg[2],4u) ||
+       (count && (!arg[0] || !win_memory_span(process,arg[0],count*4u)))) {
+        process->last_error=998u;
+        *result=0u;
+        return XXEMUL_STATUS_OK;
+    }
+    for(i=0u;i<count;++i) (void)win_store(process,arg[0]+i*4u,4u,ids[i]);
+    (void)win_store(process,arg[2],4u,count*4u);
+    *result=1u;
+    return XXEMUL_STATUS_OK;
+}
+
+static xxemul_windows *win_psapi_target(xxemul_windows *process, uint64_t handle, int limited)
+{
+    uint8_t width=win_word_size(process->emulator);
+    win_handle *entry=win_handle_at(process,handle);
+    win_child_process *child=win_child_at(process,entry);
+    xxemul_windows *target=win_is_current_process_handle(process,handle,width)?process:
+                           child && entry->kind==WIN_HANDLE_PROCESS?child->emulator->windows:NULL;
+    if(!target) {
+        process->last_error=6u;
+        return NULL;
+    }
+    if(entry && !(entry->process_access&0x12000000u) && (entry->process_access&0x410u)!=0x410u &&
+       !(limited && (entry->process_access&0x1400u))) {
+        process->last_error=5u;
+        return NULL;
+    }
+    if(width<win_word_size(target->emulator)) {
+        process->last_error=299u;
+        return NULL;
+    }
+    return target;
+}
+
+static xxemul_status win_enum_process_modules(xxemul_windows *process, const uint64_t *arg, uint64_t *result)
+{
+    xxemul_windows *target=win_psapi_target(process,arg[0],0);
+    if(!target) return XXEMUL_STATUS_OK;
+    uint8_t width=win_word_size(process->emulator);
+    uint64_t modules[WIN_MAX_MODULES+1u];
+    size_t i, count=0u, capacity=(uint32_t)arg[2]/width;
+    if(target->image_base) modules[count++]=target->image_base;
+    for(i=0u;i<target->module_count;++i) {
+        win_module *module=&target->modules[i];
+        if(module->live && !module->primary && !module->data_only) modules[count++]=module->base;
+    }
+    if(capacity>count) capacity=count;
+    if(!arg[3] || !win_memory_span(process,arg[3],4u) ||
+       (capacity && (!arg[1] || !win_memory_span(process,arg[1],capacity*width)))) {
+        process->last_error=998u;
+        return XXEMUL_STATUS_OK;
+    }
+    for(i=0u;i<capacity;++i) (void)win_store(process,arg[1]+i*width,width,modules[i]);
+    (void)win_store(process,arg[3],4u,count*width);
+    *result=1u;
+    return XXEMUL_STATUS_OK;
+}
+
+static xxemul_status win_process_module_name(xxemul_windows *process, const uint64_t *arg, int basename,
+                                             int wide, uint64_t *result)
+{
+    xxemul_windows *target=win_psapi_target(process,arg[0],!basename && !arg[1]);
+    char path[2048];
+    const char *name=path;
+    size_t capacity=(uint32_t)arg[3];
+    if(!target) return XXEMUL_STATUS_OK;
+    if(!arg[1] || arg[1]==target->image_base) {
+        if(!win_copy(path,sizeof(path),target->guest_program_path)) return XXEMUL_STATUS_OK;
+    } else {
+        win_module *module=win_dll_at(target,arg[1]);
+        if(!module || module->data_only || !win_loader_module_path(target,module,path,sizeof(path))) {
+            process->last_error=6u;
+            return XXEMUL_STATUS_OK;
+        }
+    }
+    if(basename) {
+        const char *separator=strrchr(path,'\\');
+        if(separator) name=separator+1u;
+    }
+    if(!capacity) {
+        process->last_error=122u;
+        return XXEMUL_STATUS_OK;
+    }
+    size_t length=strlen(name);
+    if(length>=capacity) {
+        length=capacity-1u;
+        path[(size_t)(name-path)+length]=0;
+    }
+    if(!arg[2] || !(wide?win_write_wide(process,arg[2],name,length+1u):win_write(process,arg[2],name,length+1u))) {
+        process->last_error=998u;
+        return XXEMUL_STATUS_OK;
+    }
+    *result=length;
+    return XXEMUL_STATUS_OK;
 }

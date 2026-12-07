@@ -435,7 +435,7 @@ static xxemul_status win_actctx_create(xxemul_windows *p,uint64_t pointer,int an
     if(size>WIN_ACTCTX_XML_MAX)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     xml=(uint8_t*)malloc(size);if(!xml){p->last_error=8u;return XXEMUL_STATUS_OK;}
     if(!win_read(p,address,xml,size)){free(xml);return XXEMUL_STATUS_ADDRESS_FAULT;}
-    if(module==p->image_base){if(!win_guest_program_path(p,directory,sizeof(directory))){free(xml);p->last_error=206u;return XXEMUL_STATUS_OK;}}
+    if(module==p->image_base){if(!win_copy(directory,sizeof(directory),p->guest_program_path)){free(xml);p->last_error=206u;return XXEMUL_STATUS_OK;}}
     else if(!win_loader_module_path(p,loaded,directory,sizeof(directory))){free(xml);p->last_error=206u;return XXEMUL_STATUS_OK;}
     tail=strrchr(directory,'\\');if(!tail){free(xml);p->last_error=14001u;return XXEMUL_STATUS_OK;}tail[1]=0;
     for(slot=0u;slot<sizeof(p->actctx_created)/sizeof(p->actctx_created[0]);++slot)if(!p->actctx_created[slot])break;

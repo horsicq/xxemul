@@ -19,17 +19,33 @@ enum {
     WIN16_PALETTE_COUNT = 16,
     WIN16_FONT_FIRST = 0x0560,
     WIN16_FONT_COUNT = 32,
+    WIN16_REGION_FIRST = 0x0580,
+    WIN16_REGION_COUNT = 32,
+    WIN16_FONT_ENUM_GATE = 0xffe4,
+    WIN16_FONT_ENUM_DEPTH = 8,
     WIN16_LOGFONT_SIZE = 50,
     WIN16_PALETTE_ENTRIES = 256
 };
 
 typedef struct win16_dc {
+    struct win16_saved_dc *saved;
     uint16_t window, brush, pen, font, bitmap, palette;
+    uint16_t save_level;
     int16_t current_x, current_y;
     int16_t window_origin[2], window_extent[2], viewport_origin[2], viewport_extent[2];
+    int32_t clip[4];
     uint32_t background_color, text_color;
-    uint8_t painting, background_palette, palette_realized, whole_window, map_mode;
+    uint8_t painting, background_palette, palette_realized, whole_window, map_mode, clip_active, background_mode;
 } win16_dc;
+
+typedef struct win16_region {
+    int32_t bounds[4];
+    uint8_t active;
+} win16_region;
+
+typedef struct win16_font_enum_frame {
+    uint16_t stack, entry_sp, records_sp, data;
+} win16_font_enum_frame;
 
 typedef struct win16_bitmap {
     const uint8_t *dib;
@@ -53,10 +69,14 @@ uint16_t win16_delete_bitmap(xxemul_win16 *process, uint16_t handle);
 uint16_t win16_delete_pen(xxemul_win16 *process, uint16_t handle);
 uint16_t win16_delete_palette(xxemul_win16 *process, uint16_t handle);
 uint16_t win16_delete_font(xxemul_win16 *process, uint16_t handle);
+uint16_t win16_delete_region(xxemul_win16 *process, uint16_t handle);
+int win16_gdi_object_selected(const xxemul_win16 *process, uint16_t handle);
 uint16_t win16_get_dc(xxemul_win16 *process, uint16_t window);
 uint16_t win16_get_window_dc(xxemul_win16 *process, uint16_t window);
 uint16_t win16_release_dc(xxemul_win16 *process, uint16_t window, uint16_t handle);
 xxemul_status win16_gdi_dc_api(xxemul_win16 *process, uint16_t ordinal, const uint8_t *args, uint32_t *value);
+xxemul_status win16_enum_font_families(xxemul_win16 *process, const uint8_t *args, uint32_t *value, int *callback);
+xxemul_status win16_enum_font_return(xxemul_win16 *process);
 xxemul_status win16_draw_text(xxemul_win16 *process, const uint8_t *args, uint32_t *value);
 xxemul_status win16_draw_user_rect(xxemul_win16 *process, uint16_t handle, uint32_t address,
                                   uint16_t brush, int focus, uint32_t *value);

@@ -170,6 +170,9 @@ XXEMUL_API xxemul_status xxemul_windows_gui_snapshot(xxemul *emulator, xxemul_wi
  * modal button or sends a left click to the center of the target bounds. */
 XXEMUL_API xxemul_status xxemul_windows_gui_input(xxemul *emulator, const char *uuid, const xxemul_input_event *event);
 XXEMUL_API xxemul_status xxemul_windows_gui_activate(xxemul *emulator, const char *uuid);
+/* Apply BM_SETCHECK to a stock checkbox or radio button by its live UUID.
+ * Hidden stock buttons are valid. This does not generate a click notification. */
+XXEMUL_API xxemul_status xxemul_windows_gui_set_check_state(xxemul *emulator, const char *uuid, unsigned state);
 
 typedef struct xxemul_windows_gui_create_options {
     const char *parent_uuid;

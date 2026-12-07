@@ -160,6 +160,54 @@ static int win_resource_lookup(xxemul_windows *process,uint64_t module,const win
 malformed:
     process->last_error=193u;return 0;
 }
+
+static int win_load_string(xxemul_windows *process, uint64_t module, uint32_t uid, uint64_t buffer,
+                           uint32_t max_chars, int wide, uint64_t *result)
+{
+    uint32_t block = uid / 16u + 1u;
+    if (block > UINT16_MAX || max_chars > INT32_MAX) return 0;
+    win_resource_key type = {.id = 6u};
+    win_resource_key name = {.id = (uint16_t)block};
+    win_resource_image image;
+    uint64_t address;
+    uint32_t entry, size;
+    if (!win_resource_lookup(process, module, &type, &name, 0, 0u, &image, &entry, &address, &size)) return 0;
+
+    uint64_t end = address + size, length = 0u;
+    for (uint32_t index = 0u; index <= uid % 16u; ++index) {
+        if (end - address < 2u || !win_load(process, address, 2u, &length)) return 0;
+        address += 2u;
+        if (length > (end - address) / 2u) return 0;
+        if (index < uid % 16u) address += length * 2u;
+    }
+    if (!max_chars) {
+        if (wide) {
+            if (buffer && !win_store(process, buffer, win_word_size(process->emulator), address)) return 0;
+            *result = length;
+        }
+        return 1;
+    }
+    if (length >= max_chars) length = max_chars - 1u;
+    unsigned unit = wide ? 2u : 1u;
+    if (buffer) {
+        if (!win_memory_span(process, buffer, (length + 1u) * unit)) return 0;
+        for (uint64_t index = 0u; index < length; ++index) {
+            uint64_t value;
+            if (!win_load(process, address + index * 2u, 2u, &value)) return 0;
+            if (!wide && value >= 0x80u) {
+                unsigned code;
+                for (code = 0u; code < 32u; ++code)
+                    if (value == win_cp1252_upper[code]) break;
+                value = code < 32u ? code + 0x80u : value >= 0xa0u && value <= 0xffu ? value : '?';
+            }
+            if (!win_store(process, buffer + index * unit, unit, value)) return 0;
+        }
+        if (!win_store(process, buffer + length * unit, unit, 0u)) return 0;
+    }
+    *result = length;
+    return 1;
+}
+
 static win_resource_record *win_resource_at(xxemul_windows *process,uint64_t token,int loaded)
 {
     uint64_t difference,index,base,size;uint32_t generation;

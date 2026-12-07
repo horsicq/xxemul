@@ -63,7 +63,7 @@ static void win_object_utf8(char *output, size_t capacity, const uint16_t *input
 static xxemul_windows_gui_role win_object_role(const win_gui_object *object, const char *class_name)
 {
     if (object->kind == WIN_GUI_DIALOG || win_equal(class_name, "#32770")) return XXEMUL_WINDOWS_GUI_ROLE_DIALOG;
-    if (win_equal(class_name, "Button")) {
+    if (win_equal(class_name, "Button") || (object->delegates_button && win_window_button_check_limit(object))) {
         switch (object->style & 0x0fu) {
         case 2u: case 3u: case 5u: case 6u: return XXEMUL_WINDOWS_GUI_ROLE_CHECKBOX;
         case 4u: case 9u: return XXEMUL_WINDOWS_GUI_ROLE_RADIO;
@@ -190,7 +190,7 @@ static void win_object_snapshot_local(xxemul_windows *process, xxemul_windows *d
         win_object_utf8(entry->class_name, sizeof(entry->class_name), object->class_name);
         entry->role = win_object_role(object, entry->class_name);
         entry->flags = win_object_flags(process, object, root);
-        if (win_device_stock_control(object) && win_window_button_check_limit(object)) {
+        if (win_window_button_check_limit(object)) {
             entry->flags |= XXEMUL_WINDOWS_GUI_HAS_CHECK_STATE;
             if (object->button_check_state == 1u) entry->flags |= XXEMUL_WINDOWS_GUI_CHECKED;
             if (object->button_check_state == 2u) entry->flags |= XXEMUL_WINDOWS_GUI_INDETERMINATE;
@@ -501,6 +501,18 @@ xxemul_status xxemul_windows_object_activate(xxemul_windows *session, const char
     xxemul_status status = win_object_activate_local(process, object);
     if (status == XXEMUL_STATUS_OK) (void)win_child_resume_input(session, process);
     return status;
+}
+
+xxemul_status xxemul_windows_object_set_check_state(xxemul_windows *session, const char *uuid, unsigned state)
+{
+    win_gui_object *object = NULL;
+    xxemul_windows *process = win_object_process_from_uuid(session, uuid, &object);
+    if (!process || process->native_call_active || !object || !win_device_stock_control(object))
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    unsigned limit = win_window_button_check_limit(object);
+    if (!limit || state > limit) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    uint64_t ignored = 0;
+    return win_window_button_message(object, 0x00f1u, state, &ignored) ? XXEMUL_STATUS_OK : XXEMUL_STATUS_INVALID_ARGUMENT;
 }
 
 typedef struct win_create_class {

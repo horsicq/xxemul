@@ -656,6 +656,12 @@ static int text_pixel(uint8_t character, unsigned x, unsigned y)
     }
 }
 
+int xxemul_display_ascii_glyph_pixel(uint8_t character, unsigned x, unsigned y)
+{
+    if (character < 32u || character > 126u) character = '?';
+    return text_pixel(character, x, y * 19u / 16u);
+}
+
 static void render_text(const xxemul_video_frame *frame, uint32_t *pixels, size_t stride, unsigned width, unsigned height)
 {
     const uint8_t *cells = frame->pixels;

@@ -45,6 +45,12 @@ XXEMUL_API int xxemul_win16_get_dialog_control(const xxemul *emulator, uint16_t 
 XXEMUL_API const uint32_t *xxemul_win16_get_control_pixels(const xxemul *emulator, uint16_t index,
                                                           unsigned *width, unsigned *height);
 XXEMUL_API xxemul_status xxemul_win16_dialog_click(xxemul *emulator, uint16_t id);
+/* Sends a pointer click to a guest-defined control at client-relative pixel coordinates. */
+XXEMUL_API xxemul_status xxemul_win16_dialog_click_at(xxemul *emulator, uint16_t index, uint16_t x, uint16_t y);
+/* Reads BST_UNCHECKED, BST_CHECKED, or BST_INDETERMINATE for a visible dialog checkbox or radio button. */
+XXEMUL_API int xxemul_win16_dialog_check_state(const xxemul *emulator, uint16_t id, uint16_t *state);
+/* A listbox item's text is valid until the guest runs or its selection changes. */
+XXEMUL_API const char *xxemul_win16_dialog_list_item(const xxemul *emulator, uint16_t id, uint16_t row, int *selected);
 XXEMUL_API xxemul_status xxemul_win16_dialog_set_text(xxemul *emulator, uint16_t id, const char *text);
 /* Select the unique matching listbox row, keeping other selections in a multiselect list. */
 XXEMUL_API xxemul_status xxemul_win16_dialog_select(xxemul *emulator, uint16_t id, const char *text);

@@ -28,7 +28,7 @@ static int names_equal(const char *left, const char *right)
 
 static int app_module_name(const char *name)
 {
-    static const char *const builtins[] = {"KERNEL", "USER", "GDI", "KEYBOARD", "LZEXPAND", "SHELL", "WIN87EM", "DDEML"};
+    static const char *const builtins[] = {"KERNEL", "USER", "GDI", "KEYBOARD", "LZEXPAND", "SHELL", "WIN87EM", "DDEML", "VER"};
     if (!*name) return 0;
     for (const char *p = name; *p; ++p) {
         if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') ||
@@ -122,6 +122,8 @@ static void discard_library(xxemul_win16 *process, win16_library *library)
     while (*link != library) link = &(*link)->next;
     *link = library->next;
     win16_unload_module_cursors(process, win16_library_instance(library));
+    win16_unload_module_resources(process, win16_library_instance(library));
+    win16_release_accelerators(process, win16_library_instance(library));
     win16_destroy_local_blocks(&library->local_blocks);
     win16_ne_unmap_library(process, library);
     free(library);

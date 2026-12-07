@@ -60,6 +60,11 @@ enum win16_child_schedule {
     WIN16_PARENT_RUNNING
 };
 
+struct win16_window_destruction {
+    uint16_t sp, ss;
+    uint8_t stage;
+};
+
 struct xxemul_win16 {
     xxemul *cpu;
     win16_import *imports;
@@ -70,6 +75,7 @@ struct xxemul_win16 {
     uint16_t dos_error;
     uint8_t quitting, started, dialog_pending, initial_event;
     win16_message_queue messages;
+    win16_broadcast_queue broadcasts;
     win16_timer timers[WIN16_TIMER_COUNT];
     uint16_t error_mode;
     uint16_t dialog_response;
@@ -96,7 +102,7 @@ struct xxemul_win16 {
     struct win16_library_init *library_initialization;
     struct win16_selfload *selfload;
     struct {
-        uint16_t resource, references, segments, owner;
+        uint16_t module, resource, references, segments, owner;
     } loaded_resources[WIN16_DYNAMIC_SEGMENTS];
     xxemul_win16_dialog window;
     uint64_t window_order, next_window_order;
@@ -105,20 +111,24 @@ struct xxemul_win16 {
     uint16_t window_handle;
     const struct win16_window_class *window_class;
     char window_dialog_class[64];
-    uint16_t system_menu_handle, next_system_menu;
-    uint8_t system_menu_items[7];
+    struct win16_system_menu *system_menus;
+    struct win16_accelerator_table *accelerator_tables;
+    struct win16_scrollbar *scrollbars;
+    uint16_t next_system_menu;
     struct {
         const uint8_t *resource;
         uint32_t references;
     } module_icons[16];
     uint32_t system_icon_references[6];
     uint16_t callback_sp, callback_result;
-    uint16_t window_destroy_sp, window_destroy_ss;
-    uint8_t window_destroy_stage;
+    struct win16_window_destruction window_destruction;
     uint8_t window_visible, callback_active, callback_arg_bytes;
     uint16_t solid_brushes_in_use, hollow_brushes;
     uint32_t solid_brush_colors[16];
     win16_dc device_contexts[WIN16_DC_COUNT];
+    win16_region regions[WIN16_REGION_COUNT];
+    win16_font_enum_frame font_enum_frames[WIN16_FONT_ENUM_DEPTH];
+    unsigned font_enum_depth;
     win16_bitmap bitmaps[WIN16_BITMAP_COUNT];
     win16_pen pens[WIN16_PEN_COUNT];
     struct win16_palette *palettes[WIN16_PALETTE_COUNT];
@@ -156,7 +166,8 @@ struct xxemul_win16 {
     uint16_t next_window_class;
     uint16_t window_extra_size;
     uint16_t window_focus, window_active, window_capture;
-    uint8_t dialog_shift_down;
+    uint8_t dialog_shift_down, accelerator_modifiers;
+    uint8_t screen_saver_active;
     uint8_t window_extra[256];
     uint32_t window_style, window_extended_style, window_user_data;
     uint8_t selector_aliases[WIN16_GDT_SLOTS];
@@ -205,9 +216,20 @@ uint16_t win16_find_visit(const xxemul_win16 *process, const char *path, uint16_
 void win16_find_destroy(xxemul_win16 *process);
 void win16_clear_window_properties(xxemul_win16 *process);
 void win16_clear_window_state_for(xxemul_win16 *process, uint16_t handle);
+void win16_release_system_menus(xxemul_win16 *process, uint16_t window);
+void win16_release_accelerators(xxemul_win16 *process, uint16_t module);
+void win16_release_scrollbars(xxemul_win16 *process, uint16_t window);
+int win16_window_has_system_menu(const xxemul_win16 *process, uint16_t handle);
+xxemul_status win16_menu_api(xxemul_win16 *process, uint16_t ordinal, const uint8_t *args, uint32_t *result);
+xxemul_status win16_accelerator_api(xxemul_win16 *process, uint16_t ordinal, const uint8_t *args,
+                                    uint32_t *result, int *callback);
+xxemul_status win16_scroll_api(xxemul_win16 *process, uint16_t ordinal, const uint8_t *args, uint32_t *result);
 void win16_unload_module_cursors(xxemul_win16 *process, uint16_t module);
+void win16_unload_module_resources(xxemul_win16 *process, uint16_t module);
 const win16_resources *win16_module_resources(const xxemul_win16 *process, uint16_t module);
 xxemul_status win16_dde_api(xxemul_win16 *process, unsigned ordinal, const uint8_t *args, uint32_t *result);
+xxemul_status win16_file_version(const xxemul_win16 *process, const uint8_t *args, int size_only, uint32_t *result);
+xxemul_status win16_query_version(const xxemul_win16 *process, const uint8_t *args, uint32_t *result);
 xxemul_status win16_format_guest(const xxemul_win16 *process, uint32_t destination, uint32_t format, uint32_t arguments, uint32_t *value);
 xxemul_status win16_read_profile_string(const xxemul_win16 *process, const uint8_t *args, uint32_t *value);
 xxemul_status win16_read_profile_integer(const xxemul_win16 *process, const uint8_t *args, uint32_t *value);

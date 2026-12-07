@@ -1,7 +1,8 @@
 /* Private-profile updates stay in the guest filesystem. */
 #include "../xxemul_profile_edit.h"
 
-static int win_profile_replace(const char *path, const char *data, size_t size)
+/* The caller resolves the destination through the guest path mapper. */
+static int win_guest_file_replace(const char *path, const char *data, size_t size)
 {
 #if defined(_WIN32)
     const unsigned long pid = GetCurrentProcessId();
@@ -107,7 +108,7 @@ static xxemul_status win_private_profile_write(xxemul_windows *process, const ui
                 bytes = (const char *)utf16;
             }
             if (size > WIN_PROFILE_MAX) process->last_error = 112u;
-            else if (win_profile_replace(path, bytes, size)) *result = 1u;
+            else if (win_guest_file_replace(path, bytes, size)) *result = 1u;
             else process->last_error = 5u;
             free(utf16);
             break;

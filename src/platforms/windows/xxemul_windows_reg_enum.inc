@@ -3,7 +3,7 @@
 static uint32_t win_registry_enum_key(xxemul_windows *process, const win_registry *registry, const uint64_t *arg, int wide)
 {
     int parent = win_reg_key_for_handle(process, arg[0], 8u); /* KEY_ENUMERATE_SUB_KEYS */
-    if (parent < 0) return parent == -2 ? 5u : 6u;
+    if (parent < 0) return win_reg_handle_error(parent);
     if (!arg[2] || !arg[3] || arg[4] || (arg[5] && !arg[6])) return 87u;
 
     uint32_t index = (uint32_t)arg[1];

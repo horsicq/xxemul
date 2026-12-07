@@ -4,6 +4,8 @@
 
 #include <stdint.h>
 
+struct xxemul_win16;
+
 enum {
     WIN16_MSG16_SIZE = 18,
     WIN16_MESSAGE_QUEUE_CAPACITY = 64,
@@ -39,6 +41,11 @@ typedef struct win16_message_queue {
     unsigned count;
 } win16_message_queue;
 
+typedef struct win16_broadcast_queue {
+    win16_message *entries;
+    unsigned count, capacity;
+} win16_broadcast_queue;
+
 typedef enum win16_message_result {
     WIN16_MESSAGE_NONE,
     WIN16_MESSAGE_READY,
@@ -46,11 +53,10 @@ typedef enum win16_message_result {
 } win16_message_result;
 
 int win16_messages_post(win16_message_queue *queue, const win16_message *message);
+int win16_messages_defer_broadcast(win16_broadcast_queue *queue, const win16_message *message);
 int win16_message_matches(const win16_message_filter *filter, const win16_message *message);
-win16_message_result win16_messages_receive(win16_message_queue *queue,
-                                             const win16_message_filter *filter, int remove,
-                                             uint8_t *quit_pending, uint16_t quit_code, uint32_t time,
-                                             win16_message *message);
+win16_message_result win16_messages_receive(struct xxemul_win16 *process, const win16_message_filter *filter,
+                                            int remove, uint32_t time, win16_message *message);
 void win16_message_encode(uint8_t guest[WIN16_MSG16_SIZE], const win16_message *message);
 void win16_message_decode(win16_message *message, const uint8_t guest[WIN16_MSG16_SIZE]);
 

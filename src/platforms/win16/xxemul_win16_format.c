@@ -68,7 +68,8 @@ xxemul_status win16_format_guest(const xxemul_win16 *process, uint32_t destinati
         unsigned prefix_size = 0;
         if (string) {
             text = raw ? win16_guest_string(process, raw, &length) : "";
-            if (!text) return XXEMUL_STATUS_ADDRESS_FAULT;
+            /* Win16 formatting treats an unreadable string argument as empty. */
+            if (!text) { text = ""; length = 0u; }
             if (precision && precision < length) length = precision;
         } else if (character) {
             if (!byte && width > 1u) byte = ' ';

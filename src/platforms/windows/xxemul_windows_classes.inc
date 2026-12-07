@@ -12,31 +12,63 @@ typedef struct win_gui_stock_class {
     const char *name;
     uint16_t ordinal;
 } win_gui_stock_class;
+#define WIN_GUI_PROGRESS_ORDINAL 0x100u
+#define WIN_GUI_TAB_ORDINAL 0x101u
 
 /* Private guest WndProc addresses, outside the modeled USER32 export table. */
+#define WIN_TAB_PROC_A_OFFSET UINT64_C(0x8e20)
+#define WIN_TAB_PROC_W_OFFSET UINT64_C(0x8e30)
 #define WIN_BUTTON_PROC_A_OFFSET UINT64_C(0x8e40)
 #define WIN_BUTTON_PROC_W_OFFSET UINT64_C(0x8e50)
 #define WIN_BUTTON_CLASS_NAME_OFFSET UINT64_C(0x8e60)
-_Static_assert(WIN_BUTTON_PROC_A_OFFSET >= 0x85a0u &&
-               WIN_BUTTON_CLASS_NAME_OFFSET + 24u <= WIN_CBT_RETURN_OFFSET,
-               "Button class storage must fit in the reserved runtime region");
+#define WIN_TAB_CLASS_NAME_OFFSET UINT64_C(0x8e78)
+#define WIN_LISTBOX_PROC_A_OFFSET UINT64_C(0x9600)
+#define WIN_LISTBOX_PROC_W_OFFSET UINT64_C(0x9610)
+#define WIN_LISTBOX_CLASS_NAME_OFFSET UINT64_C(0x9620)
+_Static_assert(WIN_TAB_PROC_A_OFFSET >= 0x85a0u && WIN_BUTTON_CLASS_NAME_OFFSET + 24u <= WIN_TAB_CLASS_NAME_OFFSET &&
+               WIN_TAB_CLASS_NAME_OFFSET + 48u <= WIN_CBT_RETURN_OFFSET,
+               "Stock class storage must fit in the reserved runtime region");
+_Static_assert(WIN_LISTBOX_PROC_A_OFFSET + WIN_THUNK_STRIDE <= WIN_LISTBOX_PROC_W_OFFSET &&
+               WIN_LISTBOX_PROC_W_OFFSET + WIN_THUNK_STRIDE <= WIN_LISTBOX_CLASS_NAME_OFFSET &&
+               WIN_LISTBOX_CLASS_NAME_OFFSET + 24u <= 0x10000u,
+               "Stock ListBox procedure and name must fit in the reserved runtime region");
 
 static uint64_t win_gui_stock_button_procedure(const xxemul_windows *process, int wide)
 {
     return process->runtime_base + (wide ? WIN_BUTTON_PROC_W_OFFSET : WIN_BUTTON_PROC_A_OFFSET);
 }
 
-static int win_gui_stock_button_info(xxemul_windows *process, uint64_t instance, int wide, win_gui_class *value)
+static uint64_t win_gui_stock_tab_procedure(const xxemul_windows *process, int wide)
 {
-    static const uint8_t names[] = {
-        'B', 'u', 't', 't', 'o', 'n', 0, 0,
-        'B', 0, 'u', 0, 't', 0, 't', 0, 'o', 0, 'n', 0, 0, 0
-    };
-    uint64_t address = process->runtime_base + WIN_BUTTON_CLASS_NAME_OFFSET;
-    if (!win_write(process, address, names, sizeof(names))) return 0;
+    return process->runtime_base + (wide ? WIN_TAB_PROC_W_OFFSET : WIN_TAB_PROC_A_OFFSET);
+}
+
+static uint64_t win_gui_stock_listbox_procedure(const xxemul_windows *process, int wide)
+{
+    return process->runtime_base + (wide ? WIN_LISTBOX_PROC_W_OFFSET : WIN_LISTBOX_PROC_A_OFFSET);
+}
+
+static int win_gui_stock_class_info(xxemul_windows *process, const win_gui_stock_class *stock, uint64_t instance,
+                                   int wide, win_gui_class *value)
+{
+    int tab = stock->ordinal == WIN_GUI_TAB_ORDINAL;
+    int listbox = stock->ordinal == 0x83u;
+    uint8_t names[48] = {0};
+    uint64_t address = process->runtime_base + (tab ? WIN_TAB_CLASS_NAME_OFFSET : WIN_BUTTON_CLASS_NAME_OFFSET);
+    if (listbox) address = process->runtime_base + WIN_LISTBOX_CLASS_NAME_OFFSET;
+    size_t ansi_size = tab ? 16u : 8u;
+    for (size_t i = 0u; stock->name[i]; ++i) {
+        names[i] = (uint8_t)stock->name[i];
+        names[ansi_size + i * 2u] = names[i];
+    }
+    if (!win_write(process, address, names, ansi_size * 3u)) return 0;
     memset(value, 0, sizeof(*value));
-    value->style = 0x408bu; /* CS_GLOBALCLASS | CS_PARENTDC | CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW */
-    value->procedure = win_gui_stock_button_procedure(process, wide);
+    value->style = tab ? 0x400bu : 0x408bu; /* CS_GLOBALCLASS | CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW, plus CS_PARENTDC for button. */
+    value->procedure = tab ? win_gui_stock_tab_procedure(process, wide) : win_gui_stock_button_procedure(process, wide);
+    if (listbox) {
+        value->style = 0x4088u; /* CS_GLOBALCLASS | CS_PARENTDC | CS_DBLCLKS */
+        value->procedure = win_gui_stock_listbox_procedure(process, wide);
+    }
     value->window_extra = win_word_size(process->emulator);
     value->instance = instance;
     value->strings = address;
@@ -48,13 +80,16 @@ static const win_gui_stock_class *win_gui_stock_class_find(xxemul_windows *proce
     static const win_gui_stock_class classes[] = {
         {"Button", 0x80u}, {"Edit", 0x81u}, {"Static", 0x82u},
         {"ListBox", 0x83u}, {"ScrollBar", 0x84u}, {"ComboBox", 0x85u},
-        {"RichEdit", 0u}
+        {"RichEdit", 0u}, {"msctls_progress32", WIN_GUI_PROGRESS_ORDINAL}, {"SysTabControl32", WIN_GUI_TAB_ORDINAL}
     };
     for (size_t i = 0; i < sizeof(classes) / sizeof(classes[0]); ++i) {
-        uint16_t class_name[10] = {0};
+        uint16_t class_name[24] = {0};
         for (size_t j = 0; classes[i].name[j]; ++j) class_name[j] = (uint8_t)classes[i].name[j];
-        if (win_reg_name_equal(name, class_name) && (classes[i].ordinal || win_find_module(process, "riched32.dll", 0)))
-            return &classes[i];
+        if (!win_reg_name_equal(name, class_name)) continue;
+        if (classes[i].ordinal == WIN_GUI_PROGRESS_ORDINAL && !(process->gui_common_controls & 0x20u)) return NULL;
+        if (classes[i].ordinal == WIN_GUI_TAB_ORDINAL && !(process->gui_common_controls & 0x08u)) return NULL;
+        if (!classes[i].ordinal && !win_find_module(process, "riched32.dll", 0)) return NULL;
+        return &classes[i];
     }
     return NULL;
 }
@@ -165,25 +200,26 @@ static int win_gui_class_call(xxemul_windows *process, const char *api,
         win_gui_class stock_info;
         const win_gui_stock_class *stock;
         c = win_gui_class_find(process, arg[0], arg[1], wide, &error, &stock);
-        if (!c && (!stock || stock->ordinal != 0x80u || process->emulator->arch != XXEMUL_ARCH_X86)) {
+        if (!c && (!stock || (stock->ordinal != 0x80u && stock->ordinal != 0x83u && stock->ordinal != WIN_GUI_TAB_ORDINAL) ||
+                   process->emulator->arch != XXEMUL_ARCH_X86)) {
             process->last_error = error; return 1;
         }
         if (!win_memory_span(process, arg[2], size)) { process->last_error = 998u; return 1; }
         if (extended && (!win_load(process, arg[2], 4u, &caller_size) || caller_size != size)) {
             process->last_error = 87u; return 1;
         }
-        if (!c && !win_gui_stock_button_info(process, arg[0], wide, &stock_info)) {
+        if (!c && !win_gui_stock_class_info(process, stock, arg[0], wide, &stock_info)) {
             process->last_error = 998u; return 1;
         }
-        int system_button = c == NULL;
-        if (system_button) c = &stock_info;
+        int system_class = c == NULL;
+        if (system_class) c = &stock_info;
         if (extended) { win_put32(output, size); win_put32(output + 4u, c->style); }
         else win_put32(output, c->style);
         if (width == 8u) win_put64(output + proc_offset, c->procedure); else win_put32(output + proc_offset, (uint32_t)c->procedure);
         win_put32(output + extra_offset, c->class_extra); win_put32(output + extra_offset + 4u, c->window_extra);
         fields[0] = c->instance; fields[1] = c->icon; fields[2] = c->cursor; fields[3] = c->brush;
         fields[4] = c->menu_named ? c->strings + (wide ? 1024u : 768u) : c->menu_atom;
-        fields[5] = c->strings + (wide ? (system_button ? 8u : 256u) : 0u);
+        fields[5] = c->strings + (wide ? (system_class ? (stock->ordinal == WIN_GUI_TAB_ORDINAL ? 16u : 8u) : 256u) : 0u);
         for (i = 0u; i < 6u; ++i) {
             if (width == 8u) win_put64(output + instance_offset + i * width, fields[i]);
             else win_put32(output + instance_offset + i * width, (uint32_t)fields[i]);

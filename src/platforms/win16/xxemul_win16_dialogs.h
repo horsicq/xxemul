@@ -16,7 +16,7 @@ void win16_resource_dialog_destroy(xxemul_win16 *process);
 int win16_resource_window_exists(const xxemul_win16 *process, uint16_t handle);
 int win16_resource_window_child(void *context, uint16_t parent, uint16_t target);
 int win16_resource_window_visible(const xxemul_win16 *process, uint16_t handle);
-int win16_resource_window_destroy(xxemul_win16 *process, uint16_t handle);
+xxemul_status win16_destroy_window(xxemul_win16 *process, uint16_t handle, uint32_t *value, int *callback);
 void win16_destroy_owned_windows(xxemul_win16 *process, uint16_t parent);
 int win16_resource_window_show(xxemul_win16 *process, uint16_t handle, int visible, uint32_t *previous);
 int win16_resource_window_rect(const xxemul_win16 *process, uint16_t handle, int window, int32_t rect[4]);

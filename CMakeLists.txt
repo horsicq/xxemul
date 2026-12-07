@@ -112,7 +112,7 @@ function(_xxemul_add_xxfclib)
     endif()
     set(XXFC_BUILD_TESTS OFF)
     set(XXFC_BUILD_SAMPLES OFF)
-    if("windows" IN_LIST _xxemul_platforms)
+    if("windows" IN_LIST _xxemul_platforms OR "win16" IN_LIST _xxemul_platforms)
         # File-version APIs read PE resources without loading the target image.
         set(XXFC_ENABLE_STREAM_RESOURCES ON)
     endif()
@@ -212,13 +212,15 @@ if(XXEMUL_ENABLE_WIN16)
     target_sources(xxemul PRIVATE src/platforms/win16/xxemul_win16_ne.c
         src/platforms/win16/xxemul_win16.c src/platforms/win16/xxemul_win16_exec.c
         src/platforms/win16/xxemul_win16_library.c
+        src/platforms/win16/xxemul_win16_menu.c
         src/platforms/win16/xxemul_win16_dde.c
         src/platforms/win16/xxemul_win16_hooks.c
         src/platforms/win16/xxemul_win16_find.c src/platforms/win16/xxemul_win16_resources.c
         src/platforms/win16/xxemul_win16_dialogs.c src/platforms/win16/xxemul_win16_messages.c
         src/platforms/win16/xxemul_win16_timers.c
         src/platforms/win16/xxemul_win16_gdi.c
-        src/platforms/win16/xxemul_win16_format.c src/platforms/win16/xxemul_win16_profiles.c)
+        src/platforms/win16/xxemul_win16_format.c src/platforms/win16/xxemul_win16_profiles.c
+        src/platforms/win16/xxemul_win16_version.c)
 endif()
 add_library(xxemul::xxemul ALIAS xxemul)
 if(XXEMUL_ENABLE_WINDOWS AND XXEMUL_ENABLE_X86)

@@ -2,6 +2,7 @@
 #include "xxemul_win16.h"
 #include "xxemul_win16_messages.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 int win16_message_matches(const win16_message_filter *filter, const win16_message *message)
@@ -27,31 +28,52 @@ int win16_messages_post(win16_message_queue *queue, const win16_message *message
     return 1;
 }
 
-win16_message_result win16_messages_receive(win16_message_queue *queue,
-                                             const win16_message_filter *filter, int remove,
-                                             uint8_t *quit_pending, uint16_t quit_code, uint32_t time,
-                                             win16_message *message)
+int win16_messages_defer_broadcast(win16_broadcast_queue *queue, const win16_message *message)
 {
-    for (unsigned index = 0; index < queue->count; ++index) {
-        if (!win16_message_matches(filter, &queue->entries[index]))
-            continue;
-        *message = queue->entries[index];
-        if (remove) {
-            --queue->count;
-            memmove(&queue->entries[index], &queue->entries[index + 1],
-                    (queue->count - index) * sizeof(queue->entries[0]));
-        }
-        return message->id == WIN16_WM_QUIT ? WIN16_MESSAGE_QUIT : WIN16_MESSAGE_READY;
+    enum { INITIAL_CAPACITY = 16, BROADCAST_LIMIT = 16384 };
+    if (queue->count == queue->capacity) {
+        if (queue->capacity == BROADCAST_LIMIT) return 0;
+        unsigned capacity = queue->capacity ? queue->capacity * 2u : INITIAL_CAPACITY;
+        win16_message *entries = realloc(queue->entries, capacity * sizeof(*entries));
+        if (!entries) return 0;
+        queue->entries = entries;
+        queue->capacity = capacity;
     }
+    queue->entries[queue->count++] = *message;
+    return 1;
+}
 
-    if (!*quit_pending)
+static int take_message(win16_message *entries, unsigned *count, const win16_message_filter *filter,
+                        int remove, win16_message *message)
+{
+    for (unsigned index = 0; index < *count; ++index) {
+        if (!win16_message_matches(filter, &entries[index]))
+            continue;
+        *message = entries[index];
+        if (remove) {
+            --*count;
+            memmove(&entries[index], &entries[index + 1], (*count - index) * sizeof(*entries));
+        }
+        return 1;
+    }
+    return 0;
+}
+
+win16_message_result win16_messages_receive(xxemul_win16 *process, const win16_message_filter *filter,
+                                            int remove, uint32_t time, win16_message *message)
+{
+    if (take_message(process->broadcasts.entries, &process->broadcasts.count, filter, remove, message) ||
+        take_message(process->messages.entries, &process->messages.count, filter, remove, message))
+        return message->id == WIN16_WM_QUIT ? WIN16_MESSAGE_QUIT : WIN16_MESSAGE_READY;
+
+    if (!process->quitting)
         return WIN16_MESSAGE_NONE;
     memset(message, 0, sizeof(*message));
     message->id = WIN16_WM_QUIT;
-    message->wparam = quit_code;
+    message->wparam = process->quit_code;
     message->time = time;
     if (remove)
-        *quit_pending = 0;
+        process->quitting = 0;
     return WIN16_MESSAGE_QUIT;
 }
 

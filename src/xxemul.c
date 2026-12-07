@@ -396,6 +396,15 @@ xxemul_status xxemul_windows_gui_activate(xxemul *emulator, const char *uuid)
     return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
 }
 
+xxemul_status xxemul_windows_gui_set_check_state(xxemul *emulator, const char *uuid, unsigned state)
+{
+    if (!emulator || !uuid || emulator->in_step || state > 2u) return XXEMUL_STATUS_INVALID_ARGUMENT;
+#if XXEMUL_ENABLE_WINDOWS
+    if (emulator->windows) return xxemul_windows_object_set_check_state(emulator->windows, uuid, state);
+#endif
+    return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+}
+
 xxemul_status xxemul_windows_gui_create(xxemul *emulator, const xxemul_windows_gui_create_options *options,
                                        char uuid[XXEMUL_WINDOWS_GUI_UUID_SIZE])
 {

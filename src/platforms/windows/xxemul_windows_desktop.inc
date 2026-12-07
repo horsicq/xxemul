@@ -117,6 +117,17 @@ static void win_paint_control(win_painter *painter, win_gui_object *object, win_
         painter->process->gui_pressed_generation == object->generation;
     const uint32_t ink = enabled ? 0xff1e2d38u : 0xff70818bu;
     const uint32_t edge = focused ? 0xff19708au : 0xff718694u;
+    if (object->class_ordinal == WIN_GUI_PROGRESS_ORDINAL && object->stock_procedure) {
+        win_paint_fill(painter, area, 0xfff4f8fau);
+        win_paint_frame(painter, area, edge);
+        win_paint_rect fill = win_paint_inset(area, 2);
+        int64_t range = (int64_t)object->maximum - object->minimum;
+        if (range > 0 && win_paint_has_area(fill)) {
+            fill.right = fill.left + (fill.right - fill.left) * ((int64_t)object->position - object->minimum) / range;
+            win_paint_fill(painter, fill, 0xff19708au);
+        }
+        return;
+    }
     xxemul_windows_gui_role role = win_device_role(object);
     switch (role) {
     case XXEMUL_WINDOWS_GUI_ROLE_LABEL:
