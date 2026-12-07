@@ -18,7 +18,7 @@ enum {
     WIN16_ENV_SLOT = 3,
     WIN16_STACK_SLOT = 4,
     WIN16_FIRST_IMAGE_SLOT = 5,
-    WIN16_DYNAMIC_SEGMENTS = 32,
+    WIN16_DYNAMIC_SEGMENTS = 128,
     WIN16_X87_WAIT_INTERRUPT = 0x3d,
     WIN16_GATE_STRIDE = 4,
     WIN16_PROC_THUNK_BASE = 0xf000,
@@ -27,12 +27,14 @@ enum {
     WIN16_UNHOOKED_EMS_GATE = 0xff00,
     WIN16_CALLBACK_GATE = 0xfffc,
     WIN16_MAX_FILES = 32,
+    WIN16_TIMER_COUNT = 32,
     WIN16_BOOT_DRIVE = 'C' - 'A',
     WIN16_DRIVE_COUNT = 26,
     WIN16_PATH_SIZE = 260,
     WIN16_MAX_TASK_DEPTH = 4,
     WIN16_TASK_WINDOW_SPAN = 0x1800,
     WIN16_MAIN_WINDOW = 0x0100,
+    WIN16_WINDOW_ORDER_SPAN = 256,
     WIN16_FIRST_TASK_MODULE = WIN16_GDT_SLOTS * 8,
     WIN16_LAST_TASK_MODULE = 0x7fff,
     WIN16_FIRST_CHILD_TASK = 0x8000
@@ -45,6 +47,18 @@ typedef struct win16_import {
     uint16_t ordinal;
 } win16_import;
 
+typedef struct win16_timer {
+    uint64_t deadline;
+    uint32_t procedure;
+    uint16_t hwnd, id, period;
+} win16_timer;
+
+enum win16_child_schedule {
+    WIN16_CHILD_RUNNING,
+    WIN16_CHILD_STARTING,
+    WIN16_PARENT_RUNNING
+};
+
 struct xxemul_win16 {
     xxemul *cpu;
     win16_import *imports;
@@ -55,6 +69,7 @@ struct xxemul_win16 {
     uint16_t dos_error;
     uint8_t quitting, started, dialog_pending, initial_event;
     win16_message_queue messages;
+    win16_timer timers[WIN16_TIMER_COUNT];
     uint16_t error_mode;
     uint16_t dialog_response;
     int exit_code;
@@ -82,6 +97,7 @@ struct xxemul_win16 {
         uint16_t resource, references, segments, owner;
     } loaded_resources[WIN16_DYNAMIC_SEGMENTS];
     xxemul_win16_dialog window;
+    uint64_t window_order, next_window_order;
     uint32_t window_procedure;
     int32_t window_x, window_y, window_width, window_height;
     uint16_t window_handle;
@@ -115,6 +131,7 @@ struct xxemul_win16 {
     uint32_t bios_clock_day;
     uint8_t cmos_index;
     xxemul *child;
+    enum win16_child_schedule child_schedule;
     uint16_t task_depth, show_command;
     uint16_t task_module, next_task_module;
     char *drive_roots[WIN16_DRIVE_COUNT];
@@ -132,11 +149,14 @@ struct xxemul_win16 {
     uint32_t next_hook;
     uint16_t next_window_class;
     uint16_t window_extra_size;
-    uint16_t window_focus, window_active;
+    uint16_t window_focus, window_active, window_capture;
+    uint8_t dialog_shift_down;
     uint8_t window_extra[256];
     uint32_t window_style, window_extended_style, window_user_data;
     uint8_t selector_aliases[WIN16_GDT_SLOTS];
     uint8_t proc_thunks[WIN16_PROC_THUNK_COUNT];
+    uint32_t *instance_prologues;
+    size_t instance_prologue_count;
     struct win16_property *window_properties;
     struct win16_local_block *local_blocks;
     uint16_t heap_start, next_local_handle;
@@ -172,6 +192,15 @@ xxemul_status win16_write_profile_string(const xxemul_win16 *process, const uint
 
 uint16_t win16_selector(unsigned slot);
 uint16_t win16_task_handle(const xxemul_win16 *process);
+uint32_t win16_tick_count(xxemul_win16 *process);
+uint16_t win16_set_timer(xxemul_win16 *process, uint16_t window, uint16_t id,
+                         uint16_t interval, uint32_t procedure);
+int win16_kill_timer(xxemul_win16 *process, uint16_t window, uint16_t id);
+void win16_discard_window_timers(xxemul_win16 *process, uint16_t window);
+int win16_receive_timer(xxemul_win16 *process, const win16_message_filter *filter, int wait, int remove,
+                        win16_message *message);
+const xxemul_win16 *win16_first_task(const xxemul_win16 *task);
+uint64_t win16_next_window_order(xxemul_win16 *process);
 
 /* Preserve the root task's existing handles and keep concurrent tasks' HWNDs distinct. */
 static inline uint16_t win16_task_window(const xxemul_win16 *process, uint16_t local_handle)

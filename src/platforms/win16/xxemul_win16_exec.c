@@ -124,6 +124,7 @@ static uint16_t start_child(xxemul_win16 *parent, const char *file, const char *
     /* Each child has its own selector table. The returned module handle identifies the task to its caller. */
     child->win16->task_module = root->next_task_module++;
     parent->child = child;
+    parent->child_schedule = WIN16_CHILD_RUNNING;
     return child->win16->task_module;
 }
 
@@ -134,7 +135,9 @@ uint16_t xxemul_win16_exec_child(xxemul_win16 *parent, const char *command, uint
     char file[WIN16_PATH_SIZE];
     const char *tail;
     if (!split_command(command, file, sizeof(file), &tail)) return WIN16_EXEC_BAD_FORMAT;
-    return start_child(parent, file, tail, NULL, show);
+    uint16_t result = start_child(parent, file, tail, NULL, show);
+    if (parent->child) parent->child_schedule = WIN16_CHILD_STARTING;
+    return result;
 }
 
 uint16_t win16_shell_execute(xxemul_win16 *parent, const char *file, const char *parameters, const char *directory,
@@ -154,19 +157,24 @@ xxemul_win16 *xxemul_win16_focused_task(const xxemul *emulator)
 {
     if (!emulator || !emulator->win16) return NULL;
     xxemul_win16 *task = emulator->win16;
-    while (task->child) task = task->child->win16;
+    while (task->child && task->child_schedule != WIN16_PARENT_RUNNING) task = task->child->win16;
     return task;
 }
 
 int xxemul_win16_step_child(xxemul_win16 *parent, xxemul_status *status)
 {
-    if (!parent->child) return 0;
+    if (!parent->child || parent->child_schedule == WIN16_PARENT_RUNNING) return 0;
     xxemul *child = parent->child;
     *status = xxemul_step(child, NULL);
     if (*status == XXEMUL_STATUS_HALTED) {
         parent->child = NULL;
+        parent->child_schedule = WIN16_CHILD_RUNNING;
         xxemul_destroy(child);
         *status = XXEMUL_STATUS_OK;
+    } else if (*status == XXEMUL_STATUS_INPUT_REQUIRED && parent->child_schedule == WIN16_CHILD_STARTING) {
+        /* WinExec's caller can use the instance handle while the new task is waiting for input. */
+        parent->child_schedule = WIN16_PARENT_RUNNING;
+        return 0;
     } else if (*status != XXEMUL_STATUS_OK && *status != XXEMUL_STATUS_INPUT_REQUIRED) {
         uint64_t address = 0;
         xxemul_get_current_address(child, &address);

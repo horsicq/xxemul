@@ -4,10 +4,11 @@
 
 #include <string.h>
 
-static int matches_filter(const win16_message_filter *filter, const win16_message *message)
+int win16_message_matches(const win16_message_filter *filter, const win16_message *message)
 {
     if (message->id == WIN16_WM_QUIT)
         return 1;
+    if (filter->ignore_mouse_input && message->mouse_input) return 0;
     if ((filter->min_id || filter->max_id)
         && (message->id < filter->min_id || message->id > filter->max_id))
         return 0;
@@ -32,7 +33,7 @@ win16_message_result win16_messages_receive(win16_message_queue *queue,
                                              win16_message *message)
 {
     for (unsigned index = 0; index < queue->count; ++index) {
-        if (!matches_filter(filter, &queue->entries[index]))
+        if (!win16_message_matches(filter, &queue->entries[index]))
             continue;
         *message = queue->entries[index];
         if (remove) {
@@ -74,4 +75,5 @@ void win16_message_decode(win16_message *message, const uint8_t guest[WIN16_MSG1
     message->time = win16_u32(guest + 10);
     message->x = (int16_t)win16_u16(guest + 14);
     message->y = (int16_t)win16_u16(guest + 16);
+    message->mouse_input = 0u;
 }

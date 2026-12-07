@@ -16,9 +16,10 @@
 enum { WIN16_WINDOWS_VERSION_AX = 0x0a03u };
 
 enum win16_api {
-    API_RESOURCE_DIALOG, API_WINDOW_CLASS, API_POST_MESSAGE, API_TRANSLATE_MESSAGE, API_DISPATCH_MESSAGE,
+    API_RESOURCE_DIALOG, API_WINDOW_CLASS, API_CAPTURE, API_POST_MESSAGE, API_TRANSLATE_MESSAGE, API_DISPATCH_MESSAGE,
     API_EXIT, API_FATAL_EXIT, API_VERSION, API_INIT_TASK, API_WAIT_EVENT,
     API_INIT_APP, API_MESSAGE_BOX, API_MESSAGE_BEEP, API_WIN_HELP, API_POST_QUIT, API_GET_MESSAGE, API_REGISTER_WINDOW_MESSAGE,
+    API_SET_TIMER, API_KILL_TIMER,
     API_MODULE_NAME, API_DOS_ENV, API_WIN_FLAGS, API_EXE_VERSION, API_WIN87_MATH,
     API_FILE_OPEN, API_FILE_CREATE, API_FILE_CLOSE, API_FILE_READ, API_FILE_WRITE, API_FILE_SEEK, API_HUGE_FILE_READ, API_HUGE_FILE_WRITE, API_OPEN_FILE,
     API_LZ_OPEN_FILE, API_LZ_COPY_FILE, API_LZ_CLOSE, API_LZ_START, API_LZ_DONE,
@@ -27,10 +28,13 @@ enum win16_api {
     API_FIND_RESOURCE, API_LOAD_RESOURCE, API_FREE_RESOURCE, API_ACCESS_RESOURCE, API_SIZEOF_RESOURCE,
     API_STRING_LEN, API_STRING_COPY, API_STRING_APPEND, API_HUGE_MOVE, API_DEBUG_OUT, API_SET_ERROR_MODE,
     API_GET_CURRENT_TASK, API_GET_WINDOW_TASK, API_DOS_CALL, API_MODULE_HANDLE, API_MODULE_USAGE, API_PROC_ADDRESS, API_LOCK_SEGMENT, API_UNLOCK_SEGMENT,
+    API_GET_NUM_TASKS, API_TASK_FIRST, API_TASK_NEXT, API_IS_TASK,
     API_GLOBAL_REALLOC, API_STRING_COMPARE, API_STRING_COMPARE_INSENSITIVE, API_LOAD_ICON, API_DESTROY_ICON, API_LOAD_BITMAP, API_LOAD_STRING,
     API_CREATE_DIALOG, API_UPDATE_WINDOW, API_DESTROY_WINDOW, API_SHOW_WINDOW,
     API_ENABLE_MENU_ITEM, API_GET_SYSTEM_MENU,
-    API_WINDOW_RECT, API_CLIENT_RECT, API_SET_RECT, API_INFLATE_RECT, API_DRAW_TEXT, API_MOVE_WINDOW, API_SET_WINDOW_POS,
+    API_WINDOW_RECT, API_CLIENT_RECT, API_CLIENT_TO_SCREEN, API_SCREEN_TO_CLIENT, API_MAP_WINDOW_POINTS,
+    API_SET_RECT, API_RECT_OPERATION, API_INFLATE_RECT, API_INTERSECT_RECT, API_ADJUST_WINDOW_RECT,
+    API_DRAW_TEXT, API_MOVE_WINDOW, API_SET_WINDOW_POS,
     API_SYSTEM_METRICS, API_DIALOG_BASE_UNITS,
     API_DESKTOP_WINDOW, API_LOAD_CURSOR, API_STOCK_OBJECT, API_SYSTEM_COLOR, API_CREATE_SOLID_BRUSH, API_SET_CURSOR,
     API_WINDOWS_DIRECTORY, API_SYSTEM_DIRECTORY, API_TEMP_DRIVE, API_TEMP_FILE_NAME,
@@ -40,7 +44,8 @@ enum win16_api {
     API_ALLOC_SELECTOR, API_FREE_SELECTOR, API_PRESTO_CHANGO_SELECTOR, API_ALLOC_DATA_ALIAS, API_ALLOC_CODE_ALIAS,
     API_LOAD_LIBRARY, API_FREE_LIBRARY, API_MAKE_PROC_INSTANCE, API_FREE_PROC_INSTANCE, API_DRIVE_TYPE, API_PEEK_MESSAGE,
     API_SET_PROP, API_GET_PROP, API_REMOVE_PROP, API_IS_ICONIC, API_IS_ZOOMED, API_IS_WINDOW, API_IS_WINDOW_VISIBLE,
-    API_DELETE_OBJECT, API_WVSPRINTF, API_GET_DC, API_RELEASE_DC, API_GDI_DC, API_INVALIDATE_RECT, API_GET_UPDATE_RECT, API_PAINT_WINDOW,
+    API_DELETE_OBJECT, API_WVSPRINTF, API_GET_DC, API_GET_WINDOW_DC, API_RELEASE_DC, API_GDI_DC,
+    API_INVALIDATE_RECT, API_VALIDATE_RECT, API_GET_UPDATE_RECT, API_PAINT_WINDOW, API_FILL_RECT, API_DRAW_FOCUS_RECT,
     API_PRIVATE_PROFILE_STRING, API_PRIVATE_PROFILE_INTEGER, API_WRITE_PRIVATE_PROFILE_STRING,
     API_GLOBAL_ATOM, API_SHELL_REGISTRY_KEY,
     API_SET_WINDOWS_HOOK, API_UNHOOK_WINDOWS_HOOK, API_CALL_NEXT_HOOK
@@ -115,6 +120,7 @@ static const win16_api_entry known_apis[] = {
     {"KERNEL", "GetWindowsDirectory", 134, 6, API_WINDOWS_DIRECTORY},
     {"KERNEL", "GetSystemDirectory", 135, 6, API_SYSTEM_DIRECTORY},
     {"KERNEL", "GetDriveType", 136, 2, API_DRIVE_TYPE},
+    {"KERNEL", "GetNumTasks", 152, 0, API_GET_NUM_TASKS},
     {"KERNEL", "WinExec", 166, 6, API_WIN_EXEC},
     {"KERNEL", "AllocCStoDSAlias", 170, 2, API_ALLOC_DATA_ALIAS},
     {"KERNEL", "AllocDStoCSAlias", 171, 2, API_ALLOC_CODE_ALIAS},
@@ -122,19 +128,26 @@ static const win16_api_entry known_apis[] = {
     {"KERNEL", "AllocSelector", 175, 2, API_ALLOC_SELECTOR},
     {"KERNEL", "FreeSelector", 176, 2, API_FREE_SELECTOR},
     {"KERNEL", "PrestoChangoSelector", 177, 4, API_PRESTO_CHANGO_SELECTOR},
+    {"KERNEL", "IsTask", 320, 2, API_IS_TASK},
     {"KERNEL", "hmemcpy", 348, 12, API_HUGE_MOVE},
     {"KERNEL", "_hread", 349, 10, API_HUGE_FILE_READ},
     {"KERNEL", "_hwrite", 350, 10, API_HUGE_FILE_WRITE},
     {"USER", "MessageBox", 1, 12, API_MESSAGE_BOX},
     {"USER", "InitApp", 5, 2, API_INIT_APP},
     {"USER", "PostQuitMessage", 6, 2, API_POST_QUIT},
+    {"USER", "SetTimer", 10, 10, API_SET_TIMER},
+    {"USER", "KillTimer", 12, 4, API_KILL_TIMER},
     {"USER", "GetTickCount", 13, 0, API_TICK_COUNT},
     {"USER", "GetCurrentTime", 15, 0, API_TICK_COUNT},
+    {"USER", "SetCapture", 18, 2, API_CAPTURE},
+    {"USER", "ReleaseCapture", 19, 0, API_CAPTURE},
     {"USER", "SetFocus", 22, 2, API_RESOURCE_DIALOG},
     {"USER", "GetFocus", 23, 0, API_RESOURCE_DIALOG},
     {"USER", "RemoveProp", 24, 6, API_REMOVE_PROP},
     {"USER", "GetProp", 25, 6, API_GET_PROP},
     {"USER", "SetProp", 26, 8, API_SET_PROP},
+    {"USER", "ClientToScreen", 28, 6, API_CLIENT_TO_SCREEN},
+    {"USER", "ScreenToClient", 29, 6, API_SCREEN_TO_CLIENT},
     {"USER", "IsIconic", 31, 2, API_IS_ICONIC},
     {"USER", "GetWindowRect", 32, 6, API_WINDOW_RECT},
     {"USER", "GetClientRect", 33, 6, API_CLIENT_RECT},
@@ -148,29 +161,44 @@ static const win16_api_entry known_apis[] = {
     {"USER", "CreateWindow", 41, 30, API_WINDOW_CLASS},
     {"USER", "ShowWindow", 42, 4, API_SHOW_WINDOW},
     {"USER", "GetParent", 46, 2, API_RESOURCE_DIALOG},
+    {"USER", "IsChild", 48, 4, API_RESOURCE_DIALOG},
     {"USER", "FindWindow", 50, 8, API_WINDOW_CLASS},
     {"USER", "IsWindow", 47, 2, API_IS_WINDOW},
     {"USER", "IsWindowVisible", 49, 2, API_IS_WINDOW_VISIBLE},
     {"USER", "DestroyWindow", 53, 2, API_DESTROY_WINDOW},
     {"USER", "MoveWindow", 56, 12, API_MOVE_WINDOW},
     {"USER", "RegisterClass", 57, 4, API_WINDOW_CLASS},
+    {"USER", "GetClassName", 58, 8, API_RESOURCE_DIALOG},
     {"USER", "SetActiveWindow", 59, 2, API_RESOURCE_DIALOG},
     {"USER", "GetActiveWindow", 60, 0, API_RESOURCE_DIALOG},
     {"USER", "GetDC", 66, 2, API_GET_DC},
+    {"USER", "GetWindowDC", 67, 2, API_GET_WINDOW_DC},
     {"USER", "ReleaseDC", 68, 4, API_RELEASE_DC},
     {"USER", "SetCursor", 69, 2, API_SET_CURSOR},
     {"USER", "SetRect", 72, 12, API_SET_RECT},
+    {"USER", "SetRectEmpty", 73, 4, API_RECT_OPERATION},
+    {"USER", "CopyRect", 74, 8, API_RECT_OPERATION},
+    {"USER", "IsRectEmpty", 75, 4, API_RECT_OPERATION},
+    {"USER", "PtInRect", 76, 8, API_RECT_OPERATION},
+    {"USER", "OffsetRect", 77, 8, API_RECT_OPERATION},
     {"USER", "InflateRect", 78, 8, API_INFLATE_RECT},
+    {"USER", "FillRect", 81, 8, API_FILL_RECT},
+    {"USER", "IntersectRect", 79, 12, API_INTERSECT_RECT},
     {"USER", "DrawText", 85, 14, API_DRAW_TEXT},
     {"USER", "DialogBox", 87, 12, API_RESOURCE_DIALOG},
     {"USER", "EndDialog", 88, 4, API_RESOURCE_DIALOG},
     {"USER", "CreateDialog", 89, 12, API_CREATE_DIALOG},
+    {"USER", "IsDialogMessage", 90, 6, API_RESOURCE_DIALOG},
     {"USER", "GetDlgItem", 91, 4, API_RESOURCE_DIALOG},
     {"USER", "SetDlgItemText", 92, 8, API_RESOURCE_DIALOG},
     {"USER", "GetDlgItemText", 93, 10, API_RESOURCE_DIALOG},
     {"USER", "SetDlgItemInt", 94, 8, API_RESOURCE_DIALOG},
     {"USER", "GetDlgItemInt", 95, 10, API_RESOURCE_DIALOG},
+    {"USER", "CheckRadioButton", 96, 8, API_RESOURCE_DIALOG},
+    {"USER", "CheckDlgButton", 97, 6, API_RESOURCE_DIALOG},
+    {"USER", "IsDlgButtonChecked", 98, 4, API_RESOURCE_DIALOG},
     {"USER", "SendDlgItemMessage", 101, 12, API_RESOURCE_DIALOG},
+    {"USER", "AdjustWindowRect", 102, 10, API_ADJUST_WINDOW_RECT},
     {"USER", "MessageBeep", 104, 2, API_MESSAGE_BEEP},
     {"USER", "DefWindowProc", 107, 10, API_WINDOW_CLASS},
     {"USER", "GetMessage", 108, 10, API_GET_MESSAGE},
@@ -183,6 +211,7 @@ static const win16_api_entry known_apis[] = {
     {"USER", "CallWindowProc", 122, 14, API_WINDOW_CLASS},
     {"USER", "UpdateWindow", 124, 2, API_UPDATE_WINDOW},
     {"USER", "InvalidateRect", 125, 8, API_INVALIDATE_RECT},
+    {"USER", "ValidateRect", 127, 6, API_VALIDATE_RECT},
     {"USER", "GetWindowWord", 133, 4, API_WINDOW_CLASS},
     {"USER", "SetWindowWord", 134, 6, API_WINDOW_CLASS},
     {"USER", "GetWindowLong", 135, 4, API_WINDOW_CLASS},
@@ -199,12 +228,17 @@ static const win16_api_entry known_apis[] = {
     {"USER", "GetUpdateRect", 190, 8, API_GET_UPDATE_RECT},
     {"USER", "DlgDirListComboBox", 195, 12, API_RESOURCE_DIALOG},
     {"USER", "GetWindowTask", 224, 2, API_GET_WINDOW_TASK},
+    {"USER", "GetNextDlgGroupItem", 227, 6, API_RESOURCE_DIALOG},
     {"USER", "SetWindowPos", 232, 14, API_SET_WINDOW_POS},
+    {"USER", "GetCapture", 236, 0, API_CAPTURE},
     {"USER", "IsZoomed", 272, 2, API_IS_ZOOMED},
     {"USER", "DialogBoxParam", 239, 16, API_RESOURCE_DIALOG},
     {"USER", "DialogBoxIndirectParam", 240, 14, API_RESOURCE_DIALOG},
     {"USER", "CreateDialogParam", 241, 16, API_RESOURCE_DIALOG},
     {"USER", "GetDialogBaseUnits", 243, 0, API_DIALOG_BASE_UNITS},
+    {"USER", "EqualRect", 244, 8, API_RECT_OPERATION},
+    {"USER", "MapWindowPoints", 258, 10, API_MAP_WINDOW_POINTS},
+    {"USER", "GetWindow", 262, 4, API_RESOURCE_DIALOG},
     {"USER", "GlobalAddAtom", 268, 4, API_GLOBAL_ATOM},
     {"USER", "GlobalDeleteAtom", 269, 2, API_GLOBAL_ATOM},
     {"USER", "GlobalFindAtom", 270, 4, API_GLOBAL_ATOM},
@@ -220,6 +254,7 @@ static const win16_api_entry known_apis[] = {
     {"USER", "_wsprintf", 420, 0, API_WVSPRINTF},
     {"USER", "wvsprintf", 421, 12, API_WVSPRINTF},
     {"USER", "CreateWindowEx", 452, 34, API_WINDOW_CLASS},
+    {"USER", "DrawFocusRect", 466, 6, API_DRAW_FOCUS_RECT},
     {"USER", "DestroyIcon", 457, 2, API_DESTROY_ICON},
     {"USER", "AnsiUpper", 431, 4, API_ANSI_UPPER},
     {"USER", "lstrcmp", 430, 8, API_STRING_COMPARE},
@@ -240,29 +275,47 @@ static const win16_api_entry known_apis[] = {
     {"LZEXPAND", "LZDone", 9, 0, API_LZ_DONE},
     {"KEYBOARD", "AnsiToOem", 5, 8, API_ANSI_TO_OEM},
     {"KEYBOARD", "OemToAnsi", 6, 8, API_OEM_TO_ANSI},
+    {"GDI", "SetBkColor", 1, 6, API_GDI_DC},
+    {"GDI", "SetMapMode", 3, 4, API_GDI_DC},
+    {"GDI", "SetTextColor", 9, 6, API_GDI_DC},
+    {"GDI", "SetWindowOrg", 11, 6, API_GDI_DC},
+    {"GDI", "SetWindowExt", 12, 6, API_GDI_DC},
+    {"GDI", "SetViewportOrg", 13, 6, API_GDI_DC},
+    {"GDI", "SetViewportExt", 14, 6, API_GDI_DC},
     {"GDI", "LineTo", 19, 6, API_GDI_DC},
     {"GDI", "MoveTo", 20, 6, API_GDI_DC},
     {"GDI", "Rectangle", 27, 10, API_GDI_DC},
+    {"GDI", "BitBlt", 34, 20, API_GDI_DC},
     {"GDI", "SelectObject", 45, 4, API_GDI_DC},
+    {"GDI", "CreateBitmap", 48, 12, API_GDI_DC},
+    {"GDI", "CreateCompatibleBitmap", 51, 6, API_GDI_DC},
     {"GDI", "CreateCompatibleDC", 52, 2, API_GDI_DC},
     {"GDI", "CreateDC", 53, 16, API_GDI_DC},
     {"GDI", "CreateFont", 56, 30, API_GDI_DC},
     {"GDI", "CreatePen", 61, 8, API_GDI_DC},
     {"GDI", "CreateSolidBrush", 66, 4, API_CREATE_SOLID_BRUSH},
+    {"GDI", "DPtoLP", 67, 8, API_GDI_DC},
     {"GDI", "DeleteDC", 68, 2, API_GDI_DC},
     {"GDI", "DeleteObject", 69, 2, API_DELETE_OBJECT},
     {"GDI", "GetDeviceCaps", 80, 4, API_GDI_DC},
+    {"GDI", "GetMapMode", 81, 2, API_GDI_DC},
     {"GDI", "GetObject", 82, 8, API_GDI_DC},
     {"GDI", "GetStockObject", 87, 2, API_STOCK_OBJECT},
     {"GDI", "GetTextExtent", 91, 8, API_GDI_DC},
     {"GDI", "GetTextMetrics", 93, 6, API_GDI_DC},
+    {"GDI", "GetViewportExt", 94, 2, API_GDI_DC},
+    {"GDI", "GetViewportOrg", 95, 2, API_GDI_DC},
+    {"GDI", "GetWindowExt", 96, 2, API_GDI_DC},
+    {"GDI", "GetWindowOrg", 97, 2, API_GDI_DC},
     {"GDI", "LPtoDP", 99, 8, API_GDI_DC},
     {"GDI", "CreatePalette", 360, 4, API_GDI_DC},
     {"GDI", "GDISelectPalette", 361, 6, API_GDI_DC},
     {"GDI", "GDIRealizePalette", 362, 2, API_GDI_DC},
     {"GDI", "GetPaletteEntries", 363, 10, API_GDI_DC},
     {"GDI", "UpdateColors", 366, 2, API_GDI_DC},
-    {"GDI", "CreateDIBitmap", 442, 20, API_GDI_DC}
+    {"GDI", "CreateDIBitmap", 442, 20, API_GDI_DC},
+    {"TOOLHELP", "TaskFirst", 63, 4, API_TASK_FIRST},
+    {"TOOLHELP", "TaskNext", 64, 4, API_TASK_NEXT}
 };
 
 static unsigned upper(unsigned c)
@@ -491,6 +544,7 @@ void xxemul_win16_destroy(xxemul_win16 *process)
     for (unsigned i = WIN16_BOOT_DRIVE + 1u; i < WIN16_DRIVE_COUNT; ++i) free(process->drive_roots[i]);
     xxemul_win16_resources_free(process->resources);
     free(process->imports);
+    free(process->instance_prologues);
     free(process);
 }
 
@@ -501,7 +555,7 @@ static uint64_t date_milliseconds(void)
     return (uint64_t)now.tv_sec * 1000u + (uint64_t)now.tv_nsec / 1000000u;
 }
 
-static uint32_t tick_count(xxemul_win16 *process)
+uint32_t win16_tick_count(xxemul_win16 *process)
 {
     uint64_t now = date_milliseconds();
     if (process->clock_start_ms && now >= process->clock_start_ms && now - process->clock_start_ms > process->clock_elapsed_ms)
@@ -763,6 +817,15 @@ static xxemul_status finish_task(xxemul_win16 *process, uint16_t code)
 {
     process->exit_code = code;
     return XXEMUL_STATUS_HALTED;
+}
+
+static xxemul_status defer_task_exit(xxemul_win16 *process, xxemul_status status)
+{
+    if (status != XXEMUL_STATUS_HALTED || !process->child) return status;
+    /* Leave this task at its exit instruction until its active child has finished. */
+    process->exit_code = -1;
+    process->child_schedule = WIN16_CHILD_RUNNING;
+    return XXEMUL_STATUS_OK;
 }
 
 static uint8_t *stack_frame(const xxemul_win16 *process, unsigned length)
@@ -1128,7 +1191,7 @@ static int library_owns_slot(const xxemul_win16 *process, unsigned slot)
     return 0;
 }
 
-static const xxemul_win16 *first_task(const xxemul_win16 *task)
+const xxemul_win16 *win16_first_task(const xxemul_win16 *task)
 {
     while (task->parent_task) task = task->parent_task;
     return task;
@@ -1137,7 +1200,7 @@ static const xxemul_win16 *first_task(const xxemul_win16 *task)
 static const xxemul_win16 *module_task_from_handle(const xxemul_win16 *process, uint16_t handle)
 {
     if (handle < WIN16_FIRST_TASK_MODULE || handle > WIN16_LAST_TASK_MODULE) return NULL;
-    for (const xxemul_win16 *task = first_task(process); task; task = task->child ? task->child->win16 : NULL)
+    for (const xxemul_win16 *task = win16_first_task(process); task; task = task->child ? task->child->win16 : NULL)
         if (task->task_module == handle) return task;
     return NULL;
 }
@@ -1169,7 +1232,7 @@ static uint16_t module_handle(const xxemul_win16 *process, uint32_t address)
             (equal_name(base, library->name) || equal_name(base, path_basename(library->path))))
             return library_instance(library);
     if (task_module_matches(process, base)) return instance;
-    for (const xxemul_win16 *task = first_task(process); task; task = task->child ? task->child->win16 : NULL)
+    for (const xxemul_win16 *task = win16_first_task(process); task; task = task->child ? task->child->win16 : NULL)
         if (task != process && task_module_matches(task, base)) return task->task_module;
     return 0u;
 }
@@ -1183,7 +1246,7 @@ static uint16_t module_usage(const xxemul_win16 *process, uint16_t handle)
                                module_task_from_handle(process, handle);
     if (!owner) return 0u;
     uint16_t count = 0u;
-    for (const xxemul_win16 *task = first_task(process); task; task = task->child ? task->child->win16 : NULL) {
+    for (const xxemul_win16 *task = win16_first_task(process); task; task = task->child ? task->child->win16 : NULL) {
         if (equal_name(task->image_path, owner->image_path) ||
             (*task->image_long_path && equal_name(task->image_long_path, owner->image_long_path))) ++count;
     }
@@ -1193,10 +1256,61 @@ static uint16_t module_usage(const xxemul_win16 *process, uint16_t handle)
 static uint16_t window_task(const xxemul_win16 *process, uint16_t window)
 {
     if (!window) return 0u;
-    for (const xxemul_win16 *task = first_task(process); task; task = task->child ? task->child->win16 : NULL) {
+    for (const xxemul_win16 *task = win16_first_task(process); task; task = task->child ? task->child->win16 : NULL) {
         if (window == task->window_handle || win16_resource_window_exists(task, window)) return win16_task_handle(task);
     }
     return 0u;
+}
+
+static unsigned task_count(const xxemul_win16 *process)
+{
+    unsigned count = 0u;
+    for (const xxemul_win16 *task = win16_first_task(process); task; task = task->child ? task->child->win16 : NULL)
+        ++count;
+    return count;
+}
+
+static const xxemul_win16 *task_from_handle(const xxemul_win16 *process, uint16_t handle)
+{
+    if (!handle) return NULL;
+    for (const xxemul_win16 *task = win16_first_task(process); task; task = task->child ? task->child->win16 : NULL)
+        if (handle == win16_task_handle(task)) return task;
+    return NULL;
+}
+
+static xxemul_status task_entry(const xxemul_win16 *process, uint32_t address, int first, uint32_t *value)
+{
+    enum { TASKENTRY_SIZE = 40, TASKENTRY_NAME = 26, TASKENTRY_NAME_LENGTH = 8, TASKENTRY_NEXT = 38 };
+    if (!address) return XXEMUL_STATUS_OK;
+    const uint8_t *header = pointer_at(process, address, 4u, 0);
+    if (!header) return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (win16_u32(header) < TASKENTRY_SIZE) return XXEMUL_STATUS_OK;
+    uint8_t *entry = pointer_at(process, address, TASKENTRY_SIZE, 1);
+    if (!entry) return XXEMUL_STATUS_ADDRESS_FAULT;
+
+    const xxemul_win16 *task = first ? win16_first_task(process) : task_from_handle(process, win16_u16(entry + TASKENTRY_NEXT));
+    if (!task) return XXEMUL_STATUS_OK;
+
+    memset(entry + 4u, 0, TASKENTRY_SIZE - 4u);
+    uint16_t instance = task == process ? win16_selector(task->instance_slot) : task->task_module;
+    uint16_t stack_pointer = (uint16_t)task->cpu->x86.gpr[XXEMUL_X86_RSP];
+    uint16_t stack_low = task->stack_top > task->stack_size ? task->stack_top - task->stack_size : 0u;
+    win16_put16(entry + 4u, win16_task_handle(task));
+    if (task->parent_task) win16_put16(entry + 6u, win16_task_handle(task->parent_task));
+    win16_put16(entry + 8u, instance);
+    win16_put16(entry + 10u, instance);
+    win16_put16(entry + 12u, task->cpu->x86.segment[XXEMUL_X86_SS]);
+    win16_put16(entry + 14u, stack_pointer);
+    win16_put16(entry + 16u, stack_low);
+    win16_put16(entry + 18u, stack_pointer < task->stack_top ? stack_pointer : task->stack_top);
+    win16_put16(entry + 20u, task->stack_top);
+    /* The scheduler has no guest event-queue handle. The PSP starts at offset zero. */
+    const char *name = *task->module_name ? task->module_name : path_basename(task->image_path);
+    for (unsigned index = 0u; index < TASKENTRY_NAME_LENGTH && name[index] && name[index] != '.'; ++index)
+        entry[TASKENTRY_NAME + index] = (uint8_t)upper((uint8_t)name[index]);
+    if (task->child) win16_put16(entry + TASKENTRY_NEXT, win16_task_handle(task->child->win16));
+    *value = 1u;
+    return XXEMUL_STATUS_OK;
 }
 
 struct win16_property {
@@ -1212,6 +1326,13 @@ static xxemul_win16 *desktop_task(xxemul_win16 *process)
 {
     while (process->parent_task) process = process->parent_task;
     return process;
+}
+
+uint64_t win16_next_window_order(xxemul_win16 *process)
+{
+    xxemul_win16 *desktop = desktop_task(process);
+    desktop->next_window_order += WIN16_WINDOW_ORDER_SPAN;
+    return desktop->next_window_order;
 }
 
 static xxemul_status register_window_message(xxemul_win16 *process, uint32_t address, uint32_t *value)
@@ -1348,7 +1469,9 @@ void win16_clear_window_properties(xxemul_win16 *process)
 
 void win16_clear_window_state_for(xxemul_win16 *process, uint16_t handle)
 {
+    win16_discard_window_timers(process, handle);
     if (process->window_active == handle) process->window_active = 0u;
+    if (process->window_capture == handle) process->window_capture = 0u;
     if (process->window_handle == handle) process->system_menu_handle = 0u;
     win16_gdi_discard_window(process, handle);
     struct win16_property **link = &process->window_properties;
@@ -1490,17 +1613,26 @@ static uint32_t proc_address(xxemul_win16 *process, uint16_t handle, uint32_t ar
     return far_pointer(selector, offset);
 }
 
-static uint32_t make_proc_instance(xxemul_win16 *process, uint32_t function)
+static uint32_t make_proc_instance(xxemul_win16 *process, uint32_t function, uint16_t instance)
 {
     const uint8_t *code = get_descriptor(process, (uint16_t)(function >> 16u));
-    uint16_t ds = process->cpu->x86.segment[XXEMUL_X86_DS];
-    if (!code || !(code[5] & 8u) || (uint16_t)function > win16_u16(code) || !get_descriptor(process, ds)) return 0u;
+    if (!instance) instance = process->cpu->x86.segment[XXEMUL_X86_DS];
+    const uint8_t *data = get_descriptor(process, instance);
+    if (!code || !(code[5] & 8u) || (uint16_t)function > win16_u16(code) || !data || (data[5] & 8u)) return 0u;
+    for (size_t i = 0; i < process->instance_prologue_count; ++i) {
+        /* Native Win16 neutralizes this part of an EXE export. Skip it in
+           the instance thunk so direct calls retain their original prologue. */
+        if (process->instance_prologues[i] == function) {
+            function += 3u;
+            break;
+        }
+    }
     for (unsigned i = 0; i < WIN16_PROC_THUNK_COUNT; ++i) {
         if (process->proc_thunks[i]) continue;
         uint16_t offset = (uint16_t)(WIN16_PROC_THUNK_BASE + i * WIN16_PROC_THUNK_SIZE);
         uint8_t *thunk = win16_slot_memory(process, WIN16_GATE_SLOT) + offset;
-        thunk[0] = 0xb8; /* mov ax, calling DS */
-        win16_put16(thunk + 1u, ds);
+        thunk[0] = 0xb8; /* mov ax, instance data selector */
+        win16_put16(thunk + 1u, instance);
         thunk[3] = 0xea; /* jmp far guest procedure */
         win16_put32(thunk + 4u, function);
         process->proc_thunks[i] = 1u;
@@ -1568,6 +1700,14 @@ static xxemul_status bios_clock_read(xxemul_win16 *process, xxemul_x86_state *st
     return XXEMUL_STATUS_OK;
 }
 
+static uint16_t win16_bios_extended_memory(const xxemul_win16 *process)
+{
+    /* Protected-mode selectors use a separate arena from the emulated BIOS memory profile. */
+    enum { WIN16_BIOS_MEMORY_SLOTS = 32 };
+    size_t bytes = (process->first_dynamic_slot + WIN16_BIOS_MEMORY_SLOTS) * (size_t)WIN16_SEGMENT_SIZE;
+    return xxemul_bios_extended_memory_kib(bytes);
+}
+
 int xxemul_win16_cmos_io(xxemul_win16 *process, uint16_t port, int input, uint8_t *value)
 {
     if (!input && port == 0x70u) {
@@ -1576,7 +1716,7 @@ int xxemul_win16_cmos_io(xxemul_win16 *process, uint16_t port, int input, uint8_
         return 1;
     }
     if (!input || port != 0x71u || (process->cmos_index != 0x17u && process->cmos_index != 0x18u)) return 0;
-    uint16_t extended_kib = xxemul_bios_extended_memory_kib(process->cpu->region_size);
+    uint16_t extended_kib = win16_bios_extended_memory(process);
     *value = process->cmos_index == 0x17u ? (uint8_t)extended_kib : (uint8_t)(extended_kib >> 8u);
     return 1;
 }
@@ -2287,8 +2427,9 @@ static xxemul_status create_dialog(xxemul_win16 *process, const uint8_t *args, u
             process->window_y = dialog->y * 2;
             process->window_width = dialog->width * 2;
             process->window_height = dialog->height * 2;
-            if (dialog->style & UINT32_C(0x00c00000)) process->window_height += 18;
+            process->window_height += win16_window_caption_height(dialog->style);
             process->window_handle = win16_task_window(process, WIN16_MAIN_WINDOW);
+            process->window_order = win16_next_window_order(process);
             process->window_class = NULL;
             memcpy(process->window_dialog_class, dialog->class_name, sizeof(process->window_dialog_class));
             process->window_style = dialog->style;
@@ -2380,6 +2521,47 @@ static uint16_t screen_metric(uint16_t index)
         case 11u: case 12u: case 13u: case 14u: return 32u;
         default: return 0u;
     }
+}
+
+static xxemul_status rectangle_operation(const xxemul_win16 *process, uint16_t ordinal,
+                                          const uint8_t *args, uint32_t *value)
+{
+    enum { SET_RECT_EMPTY = 73, COPY_RECT = 74, IS_RECT_EMPTY = 75, PT_IN_RECT = 76,
+           OFFSET_RECT = 77, EQUAL_RECT = 244 };
+    if (ordinal == SET_RECT_EMPTY) {
+        uint8_t *target = pointer_at(process, win16_u32(args), 8u, 1);
+        if (!target) return XXEMUL_STATUS_ADDRESS_FAULT;
+        memset(target, 0, 8u);
+        *value = 1u;
+        return XXEMUL_STATUS_OK;
+    }
+    if (ordinal == COPY_RECT || ordinal == EQUAL_RECT) {
+        const uint8_t *source = pointer_at(process, win16_u32(args), 8u, 0);
+        uint8_t *target = pointer_at(process, win16_u32(args + 4u), 8u, ordinal == COPY_RECT);
+        if (!source || !target) return XXEMUL_STATUS_ADDRESS_FAULT;
+        if (ordinal == COPY_RECT) {
+            memmove(target, source, 8u);
+            *value = 1u;
+        } else *value = memcmp(source, target, 8u) == 0;
+        return XXEMUL_STATUS_OK;
+    }
+    unsigned displacement = ordinal == IS_RECT_EMPTY ? 0u : 4u;
+    uint8_t *rect = pointer_at(process, win16_u32(args + displacement), 8u, ordinal == OFFSET_RECT);
+    if (!rect) return XXEMUL_STATUS_ADDRESS_FAULT;
+    int16_t left = (int16_t)win16_u16(rect), top = (int16_t)win16_u16(rect + 2u);
+    int16_t right = (int16_t)win16_u16(rect + 4u), bottom = (int16_t)win16_u16(rect + 6u);
+    if (ordinal == OFFSET_RECT) {
+        int16_t dx = (int16_t)win16_u16(args + 2u), dy = (int16_t)win16_u16(args);
+        win16_put16(rect, (uint16_t)(left + dx));
+        win16_put16(rect + 2u, (uint16_t)(top + dy));
+        win16_put16(rect + 4u, (uint16_t)(right + dx));
+        win16_put16(rect + 6u, (uint16_t)(bottom + dy));
+        *value = 1u;
+    } else if (ordinal == PT_IN_RECT) {
+        int16_t x = (int16_t)win16_u16(args), y = (int16_t)win16_u16(args + 2u);
+        *value = x >= left && x < right && y >= top && y < bottom;
+    } else *value = left >= right || top >= bottom;
+    return XXEMUL_STATUS_OK;
 }
 
 static uint32_t system_color(uint16_t index)
@@ -2539,7 +2721,25 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
             if (status != XXEMUL_STATUS_OK) return status;
             break;
         }
-        case API_TICK_COUNT: result = tick_count(process); large = 1; break;
+        case API_TICK_COUNT: result = win16_tick_count(process); large = 1; break;
+        case API_SET_TIMER:
+            result = win16_set_timer(process, win16_u16(args + 8u), win16_u16(args + 6u),
+                                     win16_u16(args + 4u), win16_u32(args));
+            break;
+        case API_KILL_TIMER: result = win16_kill_timer(process, win16_u16(args + 2u), win16_u16(args)); break;
+        case API_CAPTURE:
+            if (api->ordinal == 236u) result = process->window_capture;
+            else if (api->ordinal == 19u) {
+                process->window_capture = 0u;
+                result = 1u;
+            } else {
+                uint16_t window = win16_u16(args);
+                if (window && (window == process->window_handle || win16_resource_window_exists(process, window))) {
+                    result = process->window_capture;
+                    process->window_capture = window;
+                }
+            }
+            break;
         case API_WINDOW_CLASS: {
             int callback = 0;
             xxemul_status status = win16_window_api(process, api->ordinal, args, &result, &callback);
@@ -2573,6 +2773,11 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
             if (status != XXEMUL_STATUS_OK) return status;
             break;
         }
+        case API_VALIDATE_RECT: {
+            xxemul_status status = win16_validate_rect(process, win16_u16(args + 4u), win16_u32(args));
+            if (status != XXEMUL_STATUS_OK) return status;
+            break;
+        }
         case API_GET_UPDATE_RECT: {
             xxemul_status status = win16_get_update_rect(process, win16_u16(args + 6u), win16_u32(args + 2u), &result);
             if (status != XXEMUL_STATUS_OK) return status;
@@ -2581,20 +2786,42 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
         case API_WINDOW_RECT: case API_CLIENT_RECT: {
             uint16_t window = win16_u16(args + 4u);
             int32_t rect[4];
-            if (window == 0x0101u) {
-                rect[0] = rect[1] = 0;
-                rect[2] = 640;
-                rect[3] = 480;
-            } else if (window && window == process->window_handle) {
-                rect[0] = api->api == API_WINDOW_RECT ? process->window_x : 0;
-                rect[1] = api->api == API_WINDOW_RECT ? process->window_y : 0;
-                rect[2] = rect[0] + process->window_width;
-                rect[3] = rect[1] + process->window_height;
-            } else if (!win16_resource_window_rect(process, window, api->api == API_WINDOW_RECT, rect)) break;
+            if (!win16_resource_window_rect(process, window, api->api == API_WINDOW_RECT, rect)) break;
             uint8_t *target = pointer_at(process, win16_u32(args), 8u, 1);
             if (!target) return XXEMUL_STATUS_ADDRESS_FAULT;
             for (unsigned index = 0; index < 4u; ++index) win16_put16(target + 2u * index, (uint16_t)rect[index]);
             result = 1u;
+            break;
+        }
+        case API_CLIENT_TO_SCREEN: case API_SCREEN_TO_CLIENT: {
+            int32_t origin[2];
+            if (!win16_window_client_origin(process, win16_u16(args + 4u), origin)) break;
+            uint8_t *point = pointer_at(process, win16_u32(args), 4u, 1);
+            if (!point) return XXEMUL_STATUS_ADDRESS_FAULT;
+            int direction = api->api == API_CLIENT_TO_SCREEN ? 1 : -1;
+            for (unsigned index = 0u; index < 2u; ++index) {
+                uint8_t *coordinate = point + 2u * index;
+                win16_put16(coordinate, (uint16_t)((int16_t)win16_u16(coordinate) + direction * origin[index]));
+            }
+            break;
+        }
+        case API_MAP_WINDOW_POINTS: {
+            int32_t source[2] = {0, 0}, destination[2] = {0, 0};
+            uint16_t from = win16_u16(args + 8u), to = win16_u16(args + 6u), count = win16_u16(args);
+            if ((from && !win16_window_client_origin(process, from, source)) ||
+                (to && !win16_window_client_origin(process, to, destination))) break;
+            if (count) {
+                uint8_t *points = pointer_at(process, win16_u32(args + 2u), (size_t)count * 4u, 1);
+                if (!points) return XXEMUL_STATUS_ADDRESS_FAULT;
+                for (unsigned index = 0u; index < count; ++index) {
+                    for (unsigned axis = 0u; axis < 2u; ++axis) {
+                        uint8_t *coordinate = points + 4u * index + 2u * axis;
+                        win16_put16(coordinate, (uint16_t)((int16_t)win16_u16(coordinate) + source[axis] - destination[axis]));
+                    }
+                }
+            }
+            result = (uint32_t)(uint16_t)(source[1] - destination[1]) << 16u | (uint16_t)(source[0] - destination[0]);
+            large = 1;
             break;
         }
         case API_SET_RECT: {
@@ -2602,6 +2829,11 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
             if (!target) return XXEMUL_STATUS_ADDRESS_FAULT;
             for (unsigned index = 0; index < 4u; ++index)
                 win16_put16(target + 2u * index, win16_u16(args + 6u - 2u * index));
+            break;
+        }
+        case API_RECT_OPERATION: {
+            xxemul_status status = rectangle_operation(process, api->ordinal, args, &result);
+            if (status != XXEMUL_STATUS_OK) return status;
             break;
         }
         case API_INFLATE_RECT: {
@@ -2615,8 +2847,46 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
             win16_put16(target + 6u, (uint16_t)(win16_u16(target + 6u) + dy));
             break;
         }
+        case API_INTERSECT_RECT: {
+            uint8_t *target = pointer_at(process, win16_u32(args + 8u), 8u, 1);
+            const uint8_t *left = pointer_at(process, win16_u32(args + 4u), 8u, 0);
+            const uint8_t *right = pointer_at(process, win16_u32(args), 8u, 0);
+            if (!target || !left || !right) return XXEMUL_STATUS_ADDRESS_FAULT;
+            int16_t rect[4];
+            for (unsigned index = 0u; index < 4u; ++index) {
+                int16_t a = (int16_t)win16_u16(left + 2u * index);
+                int16_t b = (int16_t)win16_u16(right + 2u * index);
+                rect[index] = (index < 2u ? a > b : a < b) ? a : b;
+            }
+            result = rect[0] < rect[2] && rect[1] < rect[3];
+            for (unsigned index = 0u; index < 4u; ++index)
+                win16_put16(target + 2u * index, result ? (uint16_t)rect[index] : 0u);
+            break;
+        }
+        case API_ADJUST_WINDOW_RECT: {
+            uint8_t *target = pointer_at(process, win16_u32(args + 6u), 8u, 1);
+            if (!target) return XXEMUL_STATUS_ADDRESS_FAULT;
+            uint32_t style = win16_u32(args + 2u);
+            int border = style & UINT32_C(0x00440000) ? screen_metric(7u) :
+                         style & UINT32_C(0x00800000) ? screen_metric(5u) : 0;
+            int top = border + win16_window_caption_height(style) + (win16_u16(args) ? screen_metric(4u) : 0);
+            win16_put16(target, (uint16_t)((int16_t)win16_u16(target) - border));
+            win16_put16(target + 2u, (uint16_t)((int16_t)win16_u16(target + 2u) - top));
+            win16_put16(target + 4u, (uint16_t)((int16_t)win16_u16(target + 4u) + border));
+            win16_put16(target + 6u, (uint16_t)((int16_t)win16_u16(target + 6u) + border));
+            result = 1u;
+            break;
+        }
         case API_DRAW_TEXT: {
             xxemul_status status = win16_draw_text(process, args, &result);
+            if (status != XXEMUL_STATUS_OK) return status;
+            break;
+        }
+        case API_FILL_RECT: case API_DRAW_FOCUS_RECT: {
+            int focus = api->api == API_DRAW_FOCUS_RECT;
+            const uint8_t *rect_args = focus ? args : args + 2u;
+            xxemul_status status = win16_draw_user_rect(process, win16_u16(rect_args + 4u), win16_u32(rect_args),
+                                                        focus ? 0u : win16_u16(args), focus, &result);
             if (status != XXEMUL_STATUS_OK) return status;
             break;
         }
@@ -2743,6 +3013,7 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
             break;
         }
         case API_GET_DC: result = win16_get_dc(process, win16_u16(args)); break;
+        case API_GET_WINDOW_DC: result = win16_get_window_dc(process, win16_u16(args)); break;
         case API_RELEASE_DC: result = win16_release_dc(process, win16_u16(args + 2u), win16_u16(args)); break;
         case API_PAINT_WINDOW: {
             xxemul_status status = win16_paint_window(process, win16_u16(args + 4u), win16_u32(args), api->ordinal == 39u, &result);
@@ -2752,7 +3023,9 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
         case API_GDI_DC: {
             xxemul_status status = win16_gdi_dc_api(process, api->ordinal, args, &result);
             if (status != XXEMUL_STATUS_OK) return status;
-            large = api->ordinal == 20u || api->ordinal == 91u;
+            unsigned ordinal = api->ordinal;
+            large = ordinal == 1u || ordinal == 9u || (ordinal >= 11u && ordinal <= 14u) ||
+                    ordinal == 20u || ordinal == 91u || (ordinal >= 94u && ordinal <= 97u);
             break;
         }
         case API_CREATE_SOLID_BRUSH: result = create_solid_brush(process, win16_u32(args)); break;
@@ -2803,7 +3076,7 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
             const uint8_t *filter_args = args + (peeking ? 2u : 0u);
             win16_message_filter filter = {
                 win16_u16(filter_args + 4u), win16_u16(filter_args + 2u), win16_u16(filter_args),
-                win16_resource_window_child, process
+                win16_resource_window_child, process, (uint8_t)win16_mouse_hook_active(process)
             };
             if (filter.hwnd && filter.hwnd != UINT16_MAX && filter.hwnd != process->window_handle &&
                 filter.hwnd != 0x0101u && !win16_resource_window_exists(process, filter.hwnd)) {
@@ -2811,25 +3084,47 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
                 break;
             }
             win16_message message;
-            uint32_t tick = tick_count(process);
-            win16_message_result queued = win16_messages_receive(&process->messages, &filter, 0,
-                                                   &process->quitting, process->quit_code, tick, &message);
-            if (queued == WIN16_MESSAGE_NONE) {
-                if (!peeking) return XXEMUL_STATUS_INPUT_REQUIRED;
-                break;
+            uint32_t tick = win16_tick_count(process);
+            int remove = !peeking || (win16_u16(args) & WIN16_PM_REMOVE);
+            win16_message_result queued;
+            for (;;) {
+                queued = win16_messages_receive(&process->messages, &filter, 0,
+                                               &process->quitting, process->quit_code, tick, &message);
+                if (queued != WIN16_MESSAGE_READY || !message.mouse_input) break;
+                if (!pointer_at(process, win16_u32(filter_args + 6u), WIN16_MSG16_SIZE, 1)) return XXEMUL_STATUS_ADDRESS_FAULT;
+                uint32_t consumed = 0u;
+                int callback = 0;
+                xxemul_status status = win16_mouse_hook(process, &message, remove, &consumed, &callback);
+                if (status != XXEMUL_STATUS_OK || callback) return status;
+                if (!consumed) break;
+                (void)win16_messages_receive(&process->messages, &filter, 1, &process->quitting, process->quit_code, tick, &message);
+            }
+            int timer = queued == WIN16_MESSAGE_NONE;
+            if (timer) {
+                if (!win16_receive_timer(process, &filter, !peeking, 0, &message)) {
+                    if (!peeking) {
+                        if (process->child_schedule != WIN16_PARENT_RUNNING) return XXEMUL_STATUS_INPUT_REQUIRED;
+                        process->child_schedule = WIN16_CHILD_RUNNING;
+                        return XXEMUL_STATUS_OK;
+                    }
+                    break;
+                }
+                queued = WIN16_MESSAGE_READY;
             }
             uint8_t *target = pointer_at(process, win16_u32(filter_args + 6u), WIN16_MSG16_SIZE, 1);
             if (!target) return XXEMUL_STATUS_ADDRESS_FAULT;
-            if (!peeking || (win16_u16(args) & WIN16_PM_REMOVE))
-                (void)win16_messages_receive(&process->messages, &filter, 1,
-                                             &process->quitting, process->quit_code, tick, &message);
+            if (remove) {
+                if (timer) (void)win16_receive_timer(process, &filter, 0, 1, &message);
+                else (void)win16_messages_receive(&process->messages, &filter, 1,
+                                                 &process->quitting, process->quit_code, tick, &message);
+            }
             win16_message_encode(target, &message);
             result = peeking || queued == WIN16_MESSAGE_READY;
             break;
         }
         case API_POST_MESSAGE: {
             win16_message message = {win16_u16(args + 8u), win16_u16(args + 6u), win16_u16(args + 4u),
-                                     win16_u32(args), tick_count(process), 0, 0};
+                                     win16_u32(args), win16_tick_count(process), 0, 0};
             if (message.hwnd == UINT16_MAX) message.hwnd = process->window_handle;
             if (!message.hwnd || message.hwnd == process->window_handle || win16_resource_window_exists(process, message.hwnd))
                 result = (uint32_t)win16_messages_post(&process->messages, &message);
@@ -2842,8 +3137,9 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
             win16_message_decode(&message, source);
             if (api->api == API_DISPATCH_MESSAGE) {
                 int callback = 0;
-                xxemul_status status = win16_dispatch_message(process, message.hwnd, message.id,
-                                            message.wparam, message.lparam, &result, &callback);
+                xxemul_status status = message.id == WIN16_WM_TIMER && message.lparam ?
+                    win16_dispatch_timer(process, &message, &result, &callback) :
+                    win16_dispatch_message(process, message.hwnd, message.id, message.wparam, message.lparam, &result, &callback);
                 if (status != XXEMUL_STATUS_OK || callback) return status;
                 large = 1;
             }
@@ -2873,7 +3169,7 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
             result = proc_address(process, win16_u16(args + 4u), win16_u32(args));
             large = 1;
             break;
-        case API_MAKE_PROC_INSTANCE: result = make_proc_instance(process, win16_u32(args + 2u)); large = 1; break;
+        case API_MAKE_PROC_INSTANCE: result = make_proc_instance(process, win16_u32(args + 2u), win16_u16(args)); large = 1; break;
         case API_FREE_PROC_INSTANCE: free_proc_instance(process, win16_u32(args)); break;
         case API_LOAD_LIBRARY: result = load_library(process, win16_u32(args)); break;
         case API_FREE_LIBRARY: break; /* Built-in modules remain loaded for the emulated session. */
@@ -3247,6 +3543,13 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
         }
         case API_SET_ERROR_MODE: result = process->error_mode; process->error_mode = win16_u16(args); break;
         case API_GET_CURRENT_TASK: result = win16_task_handle(process); large = 1; break;
+        case API_GET_NUM_TASKS: result = task_count(process); break;
+        case API_IS_TASK: result = task_from_handle(process, win16_u16(args)) != NULL; break;
+        case API_TASK_FIRST: case API_TASK_NEXT: {
+            xxemul_status status = task_entry(process, win16_u32(args), api->api == API_TASK_FIRST, &result);
+            if (status != XXEMUL_STATUS_OK) return status;
+            break;
+        }
         case API_GET_WINDOW_TASK: result = window_task(process, win16_u16(args)); break;
         case API_TEMP_DRIVE:
             /* The Win16 environment points TEMP at the boot drive. DX confirms success. */
@@ -3265,7 +3568,11 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
             break;
         }
     }
-    return api_return(process, frame, api->bytes, result, large, init);
+    const int yield_to_child = process->child_schedule == WIN16_PARENT_RUNNING && api->api == API_PEEK_MESSAGE &&
+                               !(win16_u16(args) & WIN16_PM_NOYIELD);
+    xxemul_status status = api_return(process, frame, api->bytes, result, large, init);
+    if (yield_to_child && status == XXEMUL_STATUS_OK) process->child_schedule = WIN16_CHILD_RUNNING;
+    return status;
 }
 
 int xxemul_win16_try_step(xxemul_win16 *process, xxemul_status *status)
@@ -3275,7 +3582,10 @@ int xxemul_win16_try_step(xxemul_win16 *process, xxemul_status *status)
     if (xxemul_win16_step_child(process, status)) return 1;
     if (state->segment[XXEMUL_X86_CS] == win16_selector(WIN16_GATE_SLOT)) {
         size_t offset = (size_t)state->ip;
-        if (!offset) { *status = finish_task(process, (uint16_t)state->gpr[XXEMUL_X86_RAX]); return 1; }
+        if (!offset) {
+            *status = defer_task_exit(process, finish_task(process, (uint16_t)state->gpr[XXEMUL_X86_RAX]));
+            return 1;
+        }
         if (offset == WIN16_UNHOOKED_EMS_GATE) {
             const uint8_t *frame = stack_frame(process, 6u);
             *status = frame ? api_return(process, frame, 2u, (uint16_t)state->gpr[XXEMUL_X86_RAX], 0, 0) : XXEMUL_STATUS_ADDRESS_FAULT;
@@ -3321,7 +3631,7 @@ int xxemul_win16_try_step(xxemul_win16 *process, xxemul_status *status)
                 snprintf(process->error, sizeof(process->error), "Unsupported Win16 import %s", requested.symbol);
                 *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             }
-        } else *status = invoke_api(process, api);
+        } else *status = defer_task_exit(process, invoke_api(process, api));
         return 1;
     }
     if (state->ip <= UINT16_MAX) {
@@ -3353,7 +3663,7 @@ int xxemul_win16_try_step(xxemul_win16 *process, xxemul_status *status)
                     break;
                 case 0x15u:
                     if ((uint8_t)(state->gpr[XXEMUL_X86_RAX] >> 8u) != 0x88u) return 0;
-                    set_register(process, XXEMUL_X86_RAX, xxemul_bios_extended_memory_kib(process->cpu->region_size));
+                    set_register(process, XXEMUL_X86_RAX, win16_bios_extended_memory(process));
                     state->flags &= ~UINT64_C(1);
                     *status = XXEMUL_STATUS_OK;
                     break;
@@ -3387,6 +3697,7 @@ int xxemul_win16_try_step(xxemul_win16 *process, xxemul_status *status)
                 default: return 0;
             }
             if (*status == XXEMUL_STATUS_OK) state->ip = (uint16_t)(state->ip + 2u);
+            *status = defer_task_exit(process, *status);
             return 1;
         }
     }

@@ -12,23 +12,40 @@ enum {
     OWNED_DISPLAY_DC = UINT16_MAX,
     MEMORY_DC = UINT16_MAX - 1,
     STOCK_WHITE_BRUSH = WIN16_STOCK_OBJECT_FIRST,
+    STOCK_NULL_BRUSH = WIN16_STOCK_OBJECT_FIRST + 5,
     STOCK_WHITE_PEN = WIN16_STOCK_OBJECT_FIRST + 6,
     STOCK_BLACK_PEN = WIN16_STOCK_OBJECT_FIRST + 7,
     STOCK_SYSTEM_FONT = WIN16_STOCK_OBJECT_FIRST + 13,
     STOCK_DEFAULT_PALETTE = WIN16_STOCK_OBJECT_FIRST + 15,
+    SET_MAP_MODE = 3,
+    SET_BK_COLOR = 1,
+    SET_TEXT_COLOR = 9,
+    SET_WINDOW_ORG = 11,
+    SET_WINDOW_EXT = 12,
+    SET_VIEWPORT_ORG = 13,
+    SET_VIEWPORT_EXT = 14,
     LINE_TO = 19,
     MOVE_TO = 20,
     DRAW_RECTANGLE = 27,
+    BIT_BLT = 34,
     SELECT_OBJECT = 45,
+    CREATE_BITMAP = 48,
+    CREATE_COMPATIBLE_BITMAP = 51,
     CREATE_COMPATIBLE_DC = 52,
     CREATE_DC = 53,
     CREATE_FONT = 56,
     CREATE_PEN = 61,
+    DP_TO_LP = 67,
     DELETE_DC = 68,
     GET_DEVICE_CAPS = 80,
+    GET_MAP_MODE = 81,
     GET_OBJECT = 82,
     GET_TEXT_EXTENT = 91,
     GET_TEXT_METRICS = 93,
+    GET_VIEWPORT_EXT = 94,
+    GET_VIEWPORT_ORG = 95,
+    GET_WINDOW_EXT = 96,
+    GET_WINDOW_ORG = 97,
     LP_TO_DP = 99,
     USER_SELECT_PALETTE = 282,
     USER_REALIZE_PALETTE = 283,
@@ -40,6 +57,8 @@ enum {
     CREATE_DIBITMAP = 442,
     HORZRES = 8,
     VERTRES = 10,
+    MM_TEXT = 1,
+    MM_ANISOTROPIC = 8,
     CELL_ASCENT = 12,
     TEXT_METRIC_SIZE = 31,
     PAINTSTRUCT_SIZE = 32,
@@ -124,7 +143,9 @@ static uint16_t allocate_dc(xxemul_win16 *process, uint16_t window)
         if (live_dc(process, dc)) continue;
         uint16_t bitmap = window == MEMORY_DC ? STOCK_MONO_BITMAP : 0u;
         *dc = (win16_dc){.window = window, .brush = STOCK_WHITE_BRUSH, .pen = STOCK_BLACK_PEN,
-                        .font = STOCK_SYSTEM_FONT, .bitmap = bitmap, .palette = STOCK_DEFAULT_PALETTE};
+                        .font = STOCK_SYSTEM_FONT, .bitmap = bitmap, .palette = STOCK_DEFAULT_PALETTE,
+                        .background_color = UINT32_C(0x00ffffff), .map_mode = MM_TEXT,
+                        .window_extent = {1, 1}, .viewport_extent = {1, 1}};
         return (uint16_t)(FIRST_DC_HANDLE + index);
     }
     return 0u;
@@ -133,6 +154,13 @@ static uint16_t allocate_dc(xxemul_win16 *process, uint16_t window)
 uint16_t win16_get_dc(xxemul_win16 *process, uint16_t window)
 {
     return valid_window(process, window) ? allocate_dc(process, window) : 0u;
+}
+
+uint16_t win16_get_window_dc(xxemul_win16 *process, uint16_t window)
+{
+    uint16_t handle = win16_get_dc(process, window);
+    if (handle) get_dc_slot(process, handle)->whole_window = 1u;
+    return handle;
 }
 
 uint16_t win16_release_dc(xxemul_win16 *process, uint16_t window, uint16_t handle)
@@ -562,6 +590,64 @@ static const uint32_t *display_palette(const xxemul_win16 *process, unsigned *co
     return stock_palette;
 }
 
+static xxemul_status create_bitmap(xxemul_win16 *process, int32_t width, int32_t height, unsigned planes,
+                                  unsigned depth, uint32_t bits_address, uint32_t *value)
+{
+    enum { INFO_HEADER_SIZE = 40, COLOR_ENTRY_SIZE = 4 };
+    if (width < 0 || height < 0) return XXEMUL_STATUS_OK;
+    if (!width || !height) {
+        /* GDI substitutes an empty monochrome bitmap for a zero extent. */
+        width = height = 1;
+        planes = depth = 1u;
+        bits_address = 0u;
+    }
+    if (planes != 1u || (depth != 1u && depth != 4u && depth != 8u && depth != 16u && depth != 24u && depth != 32u))
+        return XXEMUL_STATUS_OK;
+
+    size_t row_bits = (size_t)width * depth;
+    size_t source_stride = (row_bits + 15u) / 16u * 2u;
+    size_t dib_stride = (row_bits + 31u) / 32u * 4u;
+    if (source_stride > INT16_MAX || (size_t)height > SIZE_MAX / dib_stride) return XXEMUL_STATUS_OK;
+    size_t colors = depth <= 8u ? (size_t)1u << depth : 0u;
+    size_t prefix = INFO_HEADER_SIZE + colors * COLOR_ENTRY_SIZE;
+    size_t pixels = (size_t)height * dib_stride;
+    size_t capacity = process->cpu->region_size;
+    if (prefix > capacity || pixels > capacity - prefix) return XXEMUL_STATUS_OK;
+
+    const uint8_t *bits = NULL;
+    if (bits_address) {
+        bits = win16_guest_pointer(process, bits_address, (size_t)height * source_stride, 0);
+        if (!bits) return XXEMUL_STATUS_ADDRESS_FAULT;
+    }
+    uint8_t *dib = calloc(1u, prefix + pixels);
+    if (!dib) return XXEMUL_STATUS_OUT_OF_MEMORY;
+    win16_put32(dib, INFO_HEADER_SIZE);
+    win16_put32(dib + 4u, (uint32_t)width);
+    /* A DDB supplies top-down WORD-aligned rows. Keep top-down order in the owned DIB. */
+    win16_put32(dib + 8u, (uint32_t)-height);
+    win16_put16(dib + 12u, 1u);
+    win16_put16(dib + 14u, (uint16_t)depth);
+    win16_put32(dib + 20u, (uint32_t)pixels);
+    win16_put32(dib + 32u, (uint32_t)colors);
+    if (depth == 1u) win16_put32(dib + INFO_HEADER_SIZE + COLOR_ENTRY_SIZE, UINT32_C(0x00ffffff));
+    else if (colors) {
+        unsigned count;
+        const uint32_t *palette = display_palette(process, &count);
+        for (unsigned index = 0u; index < count && index < colors; ++index)
+            win16_put32(dib + INFO_HEADER_SIZE + index * COLOR_ENTRY_SIZE, color_argb(palette[index]) & UINT32_C(0x00ffffff));
+    }
+    if (bits) {
+        size_t row_bytes = (row_bits + 7u) / 8u;
+        for (size_t row = 0u; row < (size_t)height; ++row)
+            memcpy(dib + prefix + row * dib_stride, bits + row * source_stride, row_bytes);
+    }
+    win16_dib_layout layout = {(uint16_t)width, (uint16_t)height, (uint16_t)depth,
+                               INFO_HEADER_SIZE, COLOR_ENTRY_SIZE, colors, pixels};
+    *value = store_bitmap(process, &layout, dib, dib);
+    if (!*value) free(dib);
+    return XXEMUL_STATUS_OK;
+}
+
 static uint32_t nearest_palette_color(uint32_t rgb, const uint32_t *entries, unsigned count)
 {
     uint32_t closest = 0u;
@@ -747,9 +833,8 @@ uint16_t win16_delete_pen(xxemul_win16 *process, uint16_t handle)
     return 1u;
 }
 
-static uint32_t brush_argb(const xxemul_win16 *process, const win16_dc *dc)
+static uint32_t brush_argb(const xxemul_win16 *process, const win16_dc *dc, uint16_t handle)
 {
-    uint16_t handle = dc->brush;
     static const uint32_t stock[] = {0xffffffffu, 0xffc0c0c0u, 0xff808080u, 0xff404040u, 0xff000000u, 0u};
     if (handle >= WIN16_STOCK_OBJECT_FIRST && handle < WIN16_STOCK_OBJECT_FIRST + sizeof(stock) / sizeof(*stock))
         return stock[handle - WIN16_STOCK_OBJECT_FIRST];
@@ -760,18 +845,24 @@ static uint32_t brush_argb(const xxemul_win16 *process, const win16_dc *dc)
     return dc_color_argb(process, dc, process->solid_brush_colors[index]);
 }
 
-static int canvas_size(const xxemul_win16 *process, const win16_dc *dc, int32_t *width, int32_t *height)
+static int canvas_size(const xxemul_win16 *process, const win16_dc *dc, int32_t *width, int32_t *height,
+                       int32_t *origin_y)
 {
-    int32_t bounds[4] = {0, 0, WIN16_SCREEN_WIDTH, WIN16_SCREEN_HEIGHT};
     if (dc->window == MEMORY_DC) return 0;
-    if (process->window_handle && dc->window == process->window_handle) {
-        bounds[2] = process->window_width;
-        bounds[3] = process->window_height;
-    } else if (dc->window && dc->window != DESKTOP_WINDOW && dc->window != OWNED_DISPLAY_DC &&
-               !win16_resource_window_rect(process, dc->window, 0, bounds)) return 0;
-    *width = bounds[2] < WIN16_SCREEN_WIDTH ? bounds[2] : WIN16_SCREEN_WIDTH;
-    *height = bounds[3] < WIN16_SCREEN_HEIGHT ? bounds[3] : WIN16_SCREEN_HEIGHT;
-    return *width > 0 && *height > 0;
+    *width = WIN16_SCREEN_WIDTH;
+    *height = WIN16_SCREEN_HEIGHT;
+    *origin_y = 0;
+    if (dc->window && dc->window != DESKTOP_WINDOW && dc->window != OWNED_DISPLAY_DC) {
+        int32_t bounds[4], client[4];
+        if (!win16_resource_window_rect(process, dc->window, 1, bounds)) return 0;
+        *width = bounds[2] - bounds[0];
+        *height = bounds[3] - bounds[1];
+        if (!dc->whole_window && win16_resource_window_rect(process, dc->window, 0, client))
+            *origin_y = *height - client[3];
+        if (*width > WIN16_SCREEN_WIDTH) *width = WIN16_SCREEN_WIDTH;
+        if (*height > WIN16_SCREEN_HEIGHT) *height = WIN16_SCREEN_HEIGHT;
+    }
+    return *width > 0 && *height > *origin_y;
 }
 
 static struct win16_window_pixels *allocate_canvas(xxemul_win16 *process, uint16_t window, unsigned width, unsigned height)
@@ -795,6 +886,292 @@ static struct win16_window_pixels *allocate_canvas(xxemul_win16 *process, uint16
     return surface;
 }
 
+static int64_t mapped_coordinate(const win16_dc *dc, unsigned axis, int32_t coordinate, int inverse)
+{
+    int32_t from_origin = inverse ? dc->viewport_origin[axis] : dc->window_origin[axis];
+    int32_t to_origin = inverse ? dc->window_origin[axis] : dc->viewport_origin[axis];
+    int32_t from_extent = inverse ? dc->viewport_extent[axis] : dc->window_extent[axis];
+    int32_t to_extent = inverse ? dc->window_extent[axis] : dc->viewport_extent[axis];
+    int64_t numerator = (int64_t)(coordinate - from_origin) * to_extent;
+    if (from_extent < 0) { from_extent = -from_extent; numerator = -numerator; }
+    numerator += numerator < 0 ? -(from_extent / 2) : from_extent / 2;
+    return to_origin + numerator / from_extent;
+}
+
+static uint32_t packed_coordinates(const int16_t pair[2])
+{
+    return (uint32_t)(uint16_t)pair[1] << 16u | (uint16_t)pair[0];
+}
+
+static uint32_t set_mapping_pair(const win16_dc *dc, int16_t pair[2], const uint8_t *args, int extent)
+{
+    uint32_t previous = packed_coordinates(pair);
+    if (extent && dc->map_mode == MM_TEXT) return previous;
+    int16_t x = (int16_t)win16_u16(args + 2u), y = (int16_t)win16_u16(args);
+    if (extent && (!x || !y)) return 0u;
+    pair[0] = x;
+    pair[1] = y;
+    return previous;
+}
+
+static xxemul_status map_guest_points(xxemul_win16 *process, const win16_dc *dc, uint32_t address,
+                                      int count, int inverse, uint32_t *value)
+{
+    uint8_t *points = count ? win16_guest_pointer(process, address, (size_t)count * 4u, 1) : NULL;
+    if (count && !points) return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (dc->window_extent[0] != dc->viewport_extent[0] || dc->window_extent[1] != dc->viewport_extent[1] ||
+        dc->window_origin[0] != dc->viewport_origin[0] || dc->window_origin[1] != dc->viewport_origin[1]) {
+        for (int index = 0; index < count; ++index) {
+            for (unsigned axis = 0; axis < 2; ++axis) {
+                const uint8_t *p = points + (size_t)index * 4u + axis * 2u;
+                int64_t converted = mapped_coordinate(dc, axis, (int16_t)win16_u16(p), inverse);
+                if (converted < INT16_MIN || converted > INT16_MAX) return XXEMUL_STATUS_OK;
+            }
+        }
+        for (int index = 0; index < count; ++index) {
+            for (unsigned axis = 0; axis < 2; ++axis) {
+                uint8_t *p = points + (size_t)index * 4u + axis * 2u;
+                win16_put16(p, (uint16_t)mapped_coordinate(dc, axis, (int16_t)win16_u16(p), inverse));
+            }
+        }
+    }
+    *value = 1u;
+    return XXEMUL_STATUS_OK;
+}
+
+struct win16_blit_surface {
+    win16_dib_layout layout;
+    const uint8_t *dib;
+    const uint32_t *canvas;
+    int32_t width, height, origin_y;
+    unsigned top_down;
+};
+
+static int blit_surface(const xxemul_win16 *process, const win16_dc *dc, struct win16_blit_surface *surface)
+{
+    if (dc->window != MEMORY_DC)
+        return canvas_size(process, dc, &surface->width, &surface->height, &surface->origin_y);
+    const win16_bitmap *bitmap = get_bitmap(process, dc->bitmap);
+    if (!bitmap || !bitmap->dib) return 0;
+    surface->dib = bitmap->dib;
+    if (!parse_bitmap_header(surface->dib, win16_u32(surface->dib), &surface->layout)) return 0;
+    surface->width = surface->layout.width;
+    surface->height = surface->layout.height;
+    surface->top_down = surface->layout.header_size == 40u && (int32_t)win16_u32(surface->dib + 8u) < 0;
+    return 1;
+}
+
+static size_t blit_bits_offset(const struct win16_blit_surface *surface)
+{
+    return surface->layout.header_size + surface->layout.colors * surface->layout.color_size;
+}
+
+static size_t blit_row_offset(const struct win16_blit_surface *surface, int32_t y)
+{
+    if (!surface->top_down) y = surface->height - y - 1;
+    return blit_bits_offset(surface) + (size_t)y * (surface->layout.pixel_bytes / surface->layout.height);
+}
+
+static uint32_t rgb_triplet(const uint8_t *p)
+{
+    return (uint32_t)p[2] << 16u | (uint32_t)p[1] << 8u | p[0];
+}
+
+static uint32_t blit_sample(const struct win16_blit_surface *surface, int32_t x, int32_t y)
+{
+    if (!surface->dib) {
+        size_t index = (size_t)(y + surface->origin_y) * (size_t)surface->width + (size_t)x;
+        return surface->canvas ? surface->canvas[index] & UINT32_C(0x00ffffff) : 0u;
+    }
+    const uint8_t *row = surface->dib + blit_row_offset(surface, y);
+    switch (surface->layout.depth) {
+        case 1: return (row[x / 8] >> (7 - x % 8)) & 1u;
+        case 4: return (row[x / 2] >> (x % 2 ? 0 : 4)) & 15u;
+        case 8: return row[x];
+        case 16: return win16_u16(row + (size_t)x * 2u);
+        case 24: return rgb_triplet(row + (size_t)x * 3u);
+        default: return win16_u32(row + (size_t)x * 4u);
+    }
+}
+
+static uint32_t blit_palette_rgb(const struct win16_blit_surface *surface, size_t index)
+{
+    return rgb_triplet(surface->dib + surface->layout.header_size + index * surface->layout.color_size);
+}
+
+static uint32_t blit_rgb(const struct win16_blit_surface *surface, uint32_t sample)
+{
+    if (surface->layout.depth && surface->layout.depth <= 8u)
+        return sample < surface->layout.colors ? blit_palette_rgb(surface, sample) : 0u;
+    if (surface->layout.depth == 16u) {
+        uint32_t red = (sample >> 10u) & 31u, green = (sample >> 5u) & 31u, blue = sample & 31u;
+        return ((red << 3u | red >> 2u) << 16u) | ((green << 3u | green >> 2u) << 8u) | (blue << 3u | blue >> 2u);
+    }
+    return sample & UINT32_C(0x00ffffff);
+}
+
+static uint32_t blit_color_sample(const struct win16_blit_surface *surface, uint32_t rgb)
+{
+    uint32_t red = rgb >> 16u, green = (rgb >> 8u) & 255u, blue = rgb & 255u;
+    if (!surface->layout.depth || surface->layout.depth > 8u) {
+        if (surface->layout.depth == 16u) return (red >> 3u) << 10u | (green >> 3u) << 5u | blue >> 3u;
+        return rgb;
+    }
+    uint32_t best = 0u;
+    int best_distance = INT32_MAX;
+    for (size_t index = 0; index < surface->layout.colors; ++index) {
+        uint32_t candidate = blit_palette_rgb(surface, index);
+        int dr = (int)red - (int)(candidate >> 16u);
+        int dg = (int)green - (int)((candidate >> 8u) & 255u);
+        int db = (int)blue - (int)(candidate & 255u);
+        int distance = dr * dr + dg * dg + db * db;
+        if (distance < best_distance) {
+            best_distance = distance;
+            best = (uint32_t)index;
+            if (!distance) break;
+        }
+    }
+    return best;
+}
+
+static void blit_store_sample(const struct win16_blit_surface *surface, uint8_t *dib, uint32_t *pixels,
+                              int32_t x, int32_t y, uint32_t sample)
+{
+    if (pixels) {
+        pixels[(size_t)(y + surface->origin_y) * (size_t)surface->width + (size_t)x] = UINT32_C(0xff000000) | sample;
+        return;
+    }
+    uint8_t *row = dib + blit_row_offset(surface, y);
+    switch (surface->layout.depth) {
+        case 1: case 4: {
+            unsigned bits = surface->layout.depth;
+            size_t bit = (size_t)x * bits;
+            unsigned shift = 8u - bits - (unsigned)(bit % 8u);
+            unsigned mask = ((1u << bits) - 1u) << shift;
+            row[bit / 8u] = (uint8_t)((row[bit / 8u] & ~mask) | (sample << shift & mask));
+            break;
+        }
+        case 8: row[x] = (uint8_t)sample; break;
+        case 16: win16_put16(row + (size_t)x * 2u, (uint16_t)sample); break;
+        case 24:
+            row += (size_t)x * 3u;
+            row[0] = (uint8_t)sample;
+            row[1] = (uint8_t)(sample >> 8u);
+            row[2] = (uint8_t)(sample >> 16u);
+            break;
+        default: win16_put32(row + (size_t)x * 4u, sample); break;
+    }
+}
+
+static void clip_blit_axis(int32_t origin, int32_t size, int32_t *start, int32_t *end)
+{
+    if (*start < -origin) *start = -origin;
+    if (*end > size - origin) *end = size - origin;
+}
+
+static uint8_t *writable_blit_bitmap(xxemul_win16 *process, const win16_dc *dc, const struct win16_blit_surface *surface)
+{
+    if (!surface->dib || dc->bitmap < FIRST_BITMAP_HANDLE || dc->bitmap >= FIRST_BITMAP_HANDLE + WIN16_BITMAP_COUNT)
+        return NULL;
+    win16_bitmap *bitmap = &process->bitmaps[dc->bitmap - FIRST_BITMAP_HANDLE];
+    if (!bitmap->owned_dib) {
+        size_t length = blit_bits_offset(surface) + surface->layout.pixel_bytes;
+        bitmap->owned_dib = malloc(length);
+        if (!bitmap->owned_dib) return NULL;
+        memcpy(bitmap->owned_dib, bitmap->dib, length);
+        bitmap->dib = bitmap->owned_dib;
+    }
+    return bitmap->owned_dib;
+}
+
+static uint16_t bit_blt(xxemul_win16 *process, const uint8_t *args)
+{
+    enum { DST_AND_NOT_SRC = 0x00220326, SRCAND = 0x008800c6, SRCCOPY = 0x00cc0020, SRCPAINT = 0x00ee0086 };
+    uint32_t rop = win16_u32(args);
+    if (rop != DST_AND_NOT_SRC && rop != SRCAND && rop != SRCCOPY && rop != SRCPAINT) return 0u;
+    const win16_dc *dst_dc = get_dc_slot(process, win16_u16(args + 18u));
+    const win16_dc *src_dc = get_dc_slot(process, win16_u16(args + 8u));
+    if (!live_dc(process, dst_dc) || !live_dc(process, src_dc)) return 0u;
+    struct win16_blit_surface dst = {0}, src = {0};
+    if (!blit_surface(process, dst_dc, &dst) || !blit_surface(process, src_dc, &src)) return 0u;
+
+    int32_t dx = (int16_t)win16_u16(args + 16u), dy = (int16_t)win16_u16(args + 14u);
+    int32_t sx = (int16_t)win16_u16(args + 6u), sy = (int16_t)win16_u16(args + 4u);
+    int32_t left = 0, top = 0, right = (int16_t)win16_u16(args + 12u), bottom = (int16_t)win16_u16(args + 10u);
+    if (right < 0 || bottom < 0) return 0u;
+    clip_blit_axis(dx, dst.width, &left, &right);
+    clip_blit_axis(sx, src.width, &left, &right);
+    clip_blit_axis(dy, dst.height - dst.origin_y, &top, &bottom);
+    clip_blit_axis(sy, src.height - src.origin_y, &top, &bottom);
+    if (left >= right || top >= bottom) return 1u;
+
+    uint8_t *dib = NULL;
+    uint32_t *canvas = NULL;
+    if (dst.dib) {
+        dib = writable_blit_bitmap(process, dst_dc, &dst);
+        if (!dib) return 0u;
+        dst.dib = dib;
+    } else {
+        struct win16_window_pixels *surface = allocate_canvas(process, dst_dc->window, (unsigned)dst.width, (unsigned)dst.height);
+        if (!surface) return 0u;
+        canvas = surface->pixels;
+        dst.canvas = canvas;
+    }
+    if (!src.dib) {
+        unsigned width, height;
+        const uint32_t *pixels = win16_window_pixels(process, src_dc->window, &width, &height);
+        if (pixels && width == (unsigned)src.width && height == (unsigned)src.height) src.canvas = pixels;
+    }
+
+    int same_pixels = src.dib ? src.dib == dib : src.canvas && src.canvas == canvas;
+    int reverse_x = same_pixels && dx > sx;
+    int reverse_y = same_pixels && dy + dst.origin_y > sy + src.origin_y;
+    int source_indexed = src.layout.depth && src.layout.depth <= 8u;
+    int target_indexed = dst.layout.depth && dst.layout.depth <= 8u;
+    int source_mono = src.layout.depth == 1u, target_mono = dst.layout.depth == 1u;
+    int direct = dst.layout.depth == src.layout.depth && (!source_indexed || dst.layout.colors == src.layout.colors);
+    if (direct && source_indexed && !source_mono) {
+        for (size_t index = 0; index < dst.layout.colors; ++index) {
+            if (blit_palette_rgb(&dst, index) == blit_palette_rgb(&src, index)) continue;
+            direct = 0;
+            break;
+        }
+    }
+    uint8_t palette_map[256];
+    if (!direct && source_indexed && target_indexed && !source_mono && !target_mono) {
+        for (size_t index = 0; index < src.layout.colors; ++index)
+            palette_map[index] = (uint8_t)blit_color_sample(&dst, blit_palette_rgb(&src, index));
+    }
+    const uint32_t rgb_mask = UINT32_C(0x00ffffff);
+    uint32_t source_background = 0u, target_mono_colors[2] = {0u, 0u};
+    if (target_mono && !source_mono) source_background = dc_color_argb(process, src_dc, src_dc->background_color) & rgb_mask;
+    if (source_mono && !target_mono) {
+        target_mono_colors[0] = blit_color_sample(&dst, dc_color_argb(process, dst_dc, dst_dc->text_color) & rgb_mask);
+        target_mono_colors[1] = blit_color_sample(&dst, dc_color_argb(process, dst_dc, dst_dc->background_color) & rgb_mask);
+    }
+    for (int32_t row = top; row < bottom; ++row) {
+        int32_t y = reverse_y ? bottom - 1 - (row - top) : row;
+        for (int32_t column = left; column < right; ++column) {
+            int32_t x = reverse_x ? right - 1 - (column - left) : column;
+            uint32_t sample = blit_sample(&src, sx + x, sy + y);
+            if (!direct) {
+                if (target_mono) sample = blit_rgb(&src, sample) == source_background;
+                else if (source_mono) sample = target_mono_colors[sample];
+                else if (target_indexed && source_indexed && sample < src.layout.colors) sample = palette_map[sample];
+                else sample = blit_color_sample(&dst, blit_rgb(&src, sample));
+            }
+            if (rop != SRCCOPY) {
+                uint32_t previous = blit_sample(&dst, dx + x, dy + y);
+                if (rop == SRCAND) sample &= previous;
+                else if (rop == SRCPAINT) sample |= previous;
+                else sample = previous & ~sample;
+            }
+            blit_store_sample(&dst, dib, canvas, dx + x, dy + y, sample);
+        }
+    }
+    return 1u;
+}
+
 static uint32_t pen_argb(const xxemul_win16 *process, const win16_dc *dc, int32_t *width)
 {
     uint16_t handle = dc->pen;
@@ -810,19 +1187,19 @@ static uint32_t pen_argb(const xxemul_win16 *process, const win16_dc *dc, int32_
 
 static xxemul_status draw_rectangle(xxemul_win16 *process, const win16_dc *dc, const uint8_t *args, uint32_t *value)
 {
-    int32_t width, height;
-    if (!canvas_size(process, dc, &width, &height)) return XXEMUL_STATUS_OK;
-    const int32_t left = (int16_t)win16_u16(args + 6u), top = (int16_t)win16_u16(args + 4u);
-    const int32_t right = (int16_t)win16_u16(args + 2u), bottom = (int16_t)win16_u16(args);
+    int32_t width, height, origin_y;
+    if (!canvas_size(process, dc, &width, &height, &origin_y)) return XXEMUL_STATUS_OK;
+    const int32_t left = (int16_t)win16_u16(args + 6u), top = (int16_t)win16_u16(args + 4u) + origin_y;
+    const int32_t right = (int16_t)win16_u16(args + 2u), bottom = (int16_t)win16_u16(args) + origin_y;
     if (right <= left || bottom <= top) return XXEMUL_STATUS_OK;
-    int32_t x0 = left > 0 ? left : 0, y0 = top > 0 ? top : 0;
+    int32_t x0 = left > 0 ? left : 0, y0 = top > origin_y ? top : origin_y;
     int32_t x1 = right < width ? right : width, y1 = bottom < height ? bottom : height;
     *value = 1u;
     if (x0 >= x1 || y0 >= y1) return XXEMUL_STATUS_OK;
 
     int32_t pen_width;
     uint32_t pen = pen_argb(process, dc, &pen_width);
-    uint32_t brush = brush_argb(process, dc);
+    uint32_t brush = brush_argb(process, dc, dc->brush);
     if (!pen && !brush) return XXEMUL_STATUS_OK;
     struct win16_window_pixels *surface = allocate_canvas(process, dc->window, (unsigned)width, (unsigned)height);
     if (!surface) { *value = 0u; return XXEMUL_STATUS_OK; }
@@ -839,8 +1216,8 @@ static xxemul_status draw_rectangle(xxemul_win16 *process, const win16_dc *dc, c
 
 static uint16_t draw_line(xxemul_win16 *process, win16_dc *dc, int16_t end_x, int16_t end_y)
 {
-    int32_t width, height, pen_width;
-    if (!canvas_size(process, dc, &width, &height)) return 0u;
+    int32_t width, height, origin_y, pen_width;
+    if (!canvas_size(process, dc, &width, &height, &origin_y)) return 0u;
     uint32_t pen = pen_argb(process, dc, &pen_width);
     if (pen_width > 1) return 0u;
     int32_t x = dc->current_x, y = dc->current_y;
@@ -851,7 +1228,8 @@ static uint16_t draw_line(xxemul_win16 *process, win16_dc *dc, int16_t end_x, in
         int32_t sx = x < end_x ? 1 : -1, sy = y < end_y ? 1 : -1;
         int32_t error = dx + dy;
         while (x != end_x || y != end_y) {
-            if (x >= 0 && x < width && y >= 0 && y < height) surface->pixels[(size_t)y * surface->width + (size_t)x] = pen;
+            if (x >= 0 && x < width && y >= 0 && y < height - origin_y)
+                surface->pixels[(size_t)(y + origin_y) * surface->width + (size_t)x] = pen;
             int32_t doubled = 2 * error;
             if (doubled >= dy) { error += dy; x += sx; }
             if (doubled <= dx) { error += dx; y += sy; }
@@ -862,12 +1240,68 @@ static uint16_t draw_line(xxemul_win16 *process, win16_dc *dc, int16_t end_x, in
     return 1u;
 }
 
+xxemul_status win16_draw_user_rect(xxemul_win16 *process, uint16_t handle, uint32_t address,
+                                  uint16_t brush, int focus, uint32_t *value)
+{
+    const win16_dc *dc = get_dc_slot(process, handle);
+    struct win16_blit_surface target = {0};
+    if (!live_dc(process, dc) || !blit_surface(process, dc, &target) || (focus && target.dib)) return XXEMUL_STATUS_OK;
+    int32_t width = target.width, height = target.height, origin_y = target.origin_y;
+    const uint8_t *rect = win16_guest_pointer(process, address, 8u, 0);
+    if (!rect) return XXEMUL_STATUS_ADDRESS_FAULT;
+    uint32_t color = focus ? 0u : brush_argb(process, dc, brush);
+    if (!focus && !color && brush != STOCK_NULL_BRUSH) return XXEMUL_STATUS_OK;
+
+    int32_t left = (int16_t)win16_u16(rect), top = (int16_t)win16_u16(rect + 2u) + origin_y;
+    int32_t right = (int16_t)win16_u16(rect + 4u), bottom = (int16_t)win16_u16(rect + 6u) + origin_y;
+    int32_t x0 = left > 0 ? left : 0, y0 = top > origin_y ? top : origin_y;
+    int32_t x1 = right < width ? right : width, y1 = bottom < height ? bottom : height;
+    *value = 1u;
+    if (x0 >= x1 || y0 >= y1 || (!focus && !color)) return XXEMUL_STATUS_OK;
+    if (target.dib) {
+        uint8_t *dib = writable_blit_bitmap(process, dc, &target);
+        if (!dib) { *value = 0u; return XXEMUL_STATUS_OK; }
+        uint32_t sample = blit_color_sample(&target, color & UINT32_C(0x00ffffff));
+        for (int32_t y = y0; y < y1; ++y)
+            for (int32_t x = x0; x < x1; ++x)
+                blit_store_sample(&target, dib, NULL, x, y, sample);
+        return XXEMUL_STATUS_OK;
+    }
+    struct win16_window_pixels *surface = allocate_canvas(process, dc->window, (unsigned)width, (unsigned)height);
+    if (!surface) { *value = 0u; return XXEMUL_STATUS_OK; }
+    for (int32_t y = y0; y < y1; ++y) {
+        uint32_t *row = surface->pixels + (size_t)y * surface->width;
+        for (int32_t x = x0; x < x1; ++x) {
+            if (!focus) row[x] = color;
+            else if (!((x + y) & 1) && (x == left || x == right - 1 || y == top || y == bottom - 1)) {
+                /* The software canvas uses transparent zero for undrawn pixels. */
+                const uint32_t undrawn_focus = UINT32_C(0xfe000000);
+                if (!row[x] || row[x] == undrawn_focus) row[x] ^= undrawn_focus;
+                else row[x] ^= UINT32_C(0x00ffffff);
+            }
+        }
+    }
+    return XXEMUL_STATUS_OK;
+}
+
 xxemul_status win16_gdi_dc_api(xxemul_win16 *process, uint16_t ordinal, const uint8_t *args, uint32_t *value)
 {
     *value = 0u;
     if (ordinal == CREATE_DC) return create_display_dc(process, args, value);
     if (ordinal == CREATE_FONT) return create_font(process, args, value);
     if (ordinal == CREATE_PEN) { *value = create_pen(process, args); return XXEMUL_STATUS_OK; }
+    if (ordinal == CREATE_BITMAP)
+        return create_bitmap(process, (int16_t)win16_u16(args + 10u), (int16_t)win16_u16(args + 8u),
+                             win16_u16(args + 6u), win16_u16(args + 4u), win16_u32(args), value);
+    if (ordinal == CREATE_COMPATIBLE_BITMAP) {
+        const win16_dc *dc = get_dc_slot(process, win16_u16(args + 4u));
+        if (!live_dc(process, dc)) return XXEMUL_STATUS_OK;
+        const win16_bitmap *bitmap = get_bitmap(process, dc->bitmap);
+        /* Display DCs use the 32-bit software canvas. Memory DCs use their selected format. */
+        unsigned depth = bitmap ? bitmap->depth : 32u;
+        return create_bitmap(process, (int16_t)win16_u16(args + 2u), (int16_t)win16_u16(args), 1u, depth, 0u, value);
+    }
+    if (ordinal == BIT_BLT) { *value = bit_blt(process, args); return XXEMUL_STATUS_OK; }
     if (ordinal == CREATE_PALETTE) return create_palette(process, win16_u32(args), value);
     if (ordinal == CREATE_DIBITMAP) return create_dibitmap(process, args, value);
     if (ordinal == GET_PALETTE_ENTRIES) return get_palette_entries(process, args, value);
@@ -882,15 +1316,50 @@ xxemul_status win16_gdi_dc_api(xxemul_win16 *process, uint16_t ordinal, const ui
     }
     unsigned handle_offset = 6u;
     if (ordinal == DRAW_RECTANGLE) handle_offset = 8u;
-    if (ordinal == LINE_TO || ordinal == MOVE_TO) handle_offset = 4u;
-    if (ordinal == SELECT_OBJECT || ordinal == GET_DEVICE_CAPS) handle_offset = 2u;
+    if (ordinal == SET_BK_COLOR || ordinal == SET_TEXT_COLOR || ordinal == LINE_TO || ordinal == MOVE_TO) handle_offset = 4u;
+    if (ordinal == SELECT_OBJECT || ordinal == GET_DEVICE_CAPS || ordinal == SET_MAP_MODE) handle_offset = 2u;
     if (ordinal == SELECT_PALETTE || ordinal == USER_SELECT_PALETTE) handle_offset = 4u;
     if (ordinal == DELETE_DC || ordinal == REALIZE_PALETTE || ordinal == USER_REALIZE_PALETTE || ordinal == UPDATE_COLORS) handle_offset = 0u;
     if (ordinal == GET_TEXT_METRICS) handle_offset = 4u;
+    if (ordinal >= SET_WINDOW_ORG && ordinal <= SET_VIEWPORT_EXT) handle_offset = 4u;
+    if (ordinal == GET_MAP_MODE || (ordinal >= GET_VIEWPORT_EXT && ordinal <= GET_WINDOW_ORG)) handle_offset = 0u;
     win16_dc *dc = get_dc_slot(process, win16_u16(args + handle_offset));
+    if (ordinal == SET_BK_COLOR || ordinal == SET_TEXT_COLOR) {
+        const uint32_t invalid_color = UINT32_C(0x80000000);
+        uint32_t color = win16_u32(args);
+        if (!live_dc(process, dc) || (color & invalid_color)) *value = invalid_color;
+        else {
+            uint32_t *field = ordinal == SET_BK_COLOR ? &dc->background_color : &dc->text_color;
+            *value = *field;
+            *field = color;
+        }
+        return XXEMUL_STATUS_OK;
+    }
     if (!live_dc(process, dc)) {
         if (ordinal == REALIZE_PALETTE || ordinal == USER_REALIZE_PALETTE) *value = UINT16_MAX;
         return XXEMUL_STATUS_OK;
+    }
+    if (ordinal == SET_MAP_MODE) {
+        uint16_t mode = win16_u16(args);
+        if (mode != MM_TEXT && mode != MM_ANISOTROPIC) return XXEMUL_STATUS_OK;
+        *value = dc->map_mode;
+        dc->map_mode = (uint8_t)mode;
+        if (mode == MM_TEXT) {
+            dc->window_extent[0] = dc->window_extent[1] = 1;
+            dc->viewport_extent[0] = dc->viewport_extent[1] = 1;
+        }
+        return XXEMUL_STATUS_OK;
+    }
+    switch (ordinal) {
+        case SET_WINDOW_ORG: *value = set_mapping_pair(dc, dc->window_origin, args, 0); return XXEMUL_STATUS_OK;
+        case SET_WINDOW_EXT: *value = set_mapping_pair(dc, dc->window_extent, args, 1); return XXEMUL_STATUS_OK;
+        case SET_VIEWPORT_ORG: *value = set_mapping_pair(dc, dc->viewport_origin, args, 0); return XXEMUL_STATUS_OK;
+        case SET_VIEWPORT_EXT: *value = set_mapping_pair(dc, dc->viewport_extent, args, 1); return XXEMUL_STATUS_OK;
+        case GET_MAP_MODE: *value = dc->map_mode; return XXEMUL_STATUS_OK;
+        case GET_WINDOW_ORG: *value = packed_coordinates(dc->window_origin); return XXEMUL_STATUS_OK;
+        case GET_WINDOW_EXT: *value = packed_coordinates(dc->window_extent); return XXEMUL_STATUS_OK;
+        case GET_VIEWPORT_ORG: *value = packed_coordinates(dc->viewport_origin); return XXEMUL_STATUS_OK;
+        case GET_VIEWPORT_EXT: *value = packed_coordinates(dc->viewport_extent); return XXEMUL_STATUS_OK;
     }
     if (ordinal == SELECT_PALETTE || ordinal == USER_SELECT_PALETTE) {
         *value = select_palette(process, dc, win16_u16(args + 2u), win16_u16(args));
@@ -946,11 +1415,7 @@ xxemul_status win16_gdi_dc_api(xxemul_win16 *process, uint16_t ordinal, const ui
         if (count && !win16_guest_pointer(process, address, (size_t)count, 0)) return XXEMUL_STATUS_ADDRESS_FAULT;
         /* Text uses the same fixed-size cells as the emulated display. */
         *value = (uint32_t)WIN16_FONT_HEIGHT << 16u | (uint16_t)(WIN16_FONT_WIDTH * count);
-    } else if (ordinal == LP_TO_DP) {
-        if (count && !win16_guest_pointer(process, address, 4u * (size_t)count, 1)) return XXEMUL_STATUS_ADDRESS_FAULT;
-        /* The supported MM_TEXT mapping already stores coordinates in pixels. */
-        *value = 1u;
-    }
+    } else if (ordinal == LP_TO_DP || ordinal == DP_TO_LP) return map_guest_points(process, dc, address, count, ordinal == DP_TO_LP, value);
     return XXEMUL_STATUS_OK;
 }
 
@@ -1059,6 +1524,37 @@ xxemul_status win16_invalidate_rect(xxemul_win16 *process, uint16_t window, uint
         entry->rect[2] = maximum(entry->rect[2], rect[2]);
         entry->rect[3] = maximum(entry->rect[3], rect[3]);
         entry->erase |= erase;
+    }
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_status win16_validate_rect(xxemul_win16 *process, uint16_t window, uint32_t address)
+{
+    if (!window) window = DESKTOP_WINDOW;
+    if (!valid_window(process, window)) return XXEMUL_STATUS_OK;
+    if (!address) {
+        discard_invalid_window(process, window);
+        return XXEMUL_STATUS_OK;
+    }
+    const uint8_t *guest = win16_guest_pointer(process, address, 8u, 0);
+    if (!guest) return XXEMUL_STATUS_ADDRESS_FAULT;
+    struct win16_invalid_window *entry = *find_invalid_window(process, window);
+    if (!entry) return XXEMUL_STATUS_OK;
+    int32_t *rect = entry->rect;
+    int32_t left = maximum(rect[0], (int16_t)win16_u16(guest));
+    int32_t top = maximum(rect[1], (int16_t)win16_u16(guest + 2u));
+    int32_t right = minimum(rect[2], (int16_t)win16_u16(guest + 4u));
+    int32_t bottom = minimum(rect[3], (int16_t)win16_u16(guest + 6u));
+    if (left >= right || top >= bottom) return XXEMUL_STATUS_OK;
+
+    /* A window tracks the bounding rectangle of its update region. */
+    if (left == rect[0] && right == rect[2]) {
+        if (top == rect[1] && bottom == rect[3]) discard_invalid_window(process, window);
+        else if (top == rect[1]) rect[1] = bottom;
+        else if (bottom == rect[3]) rect[3] = top;
+    } else if (top == rect[1] && bottom == rect[3]) {
+        if (left == rect[0]) rect[0] = right;
+        else if (right == rect[2]) rect[2] = left;
     }
     return XXEMUL_STATUS_OK;
 }

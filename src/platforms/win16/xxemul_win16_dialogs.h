@@ -20,6 +20,8 @@ int win16_resource_window_destroy(xxemul_win16 *process, uint16_t handle);
 void win16_destroy_owned_windows(xxemul_win16 *process, uint16_t parent);
 int win16_resource_window_show(xxemul_win16 *process, uint16_t handle, int visible, uint32_t *previous);
 int win16_resource_window_rect(const xxemul_win16 *process, uint16_t handle, int window, int32_t rect[4]);
+int win16_window_client_origin(const xxemul_win16 *process, uint16_t handle, int32_t origin[2]);
+int win16_window_caption_height(uint32_t style);
 int win16_resource_window_move(xxemul_win16 *process, uint16_t handle, uint16_t flags,
                                int16_t x, int16_t y, int16_t width, int16_t height);
 xxemul_status win16_window_api(xxemul_win16 *process, uint16_t ordinal, const uint8_t *args, uint32_t *value, int *callback);
@@ -28,6 +30,7 @@ xxemul_status win16_window_callback(xxemul_win16 *process);
 xxemul_status win16_window_call_return(xxemul_win16 *process);
 xxemul_status win16_dispatch_message(xxemul_win16 *process, uint16_t handle, uint16_t message,
                                     uint16_t wparam, uint32_t lparam, uint32_t *value, int *callback);
+xxemul_status win16_dispatch_timer(xxemul_win16 *process, const win16_message *message, uint32_t *value, int *callback);
 void win16_window_classes_destroy(xxemul_win16 *process);
 
 #endif

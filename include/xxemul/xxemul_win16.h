@@ -29,6 +29,8 @@ typedef struct xxemul_win16_resource_dialog {
     char caption[128];
 } xxemul_win16_resource_dialog;
 
+enum { XXEMUL_WIN16_CUSTOM_CONTROL = 0xff };
+
 typedef struct xxemul_win16_dialog_control {
     uint16_t id;
     uint8_t class_atom, enabled, visible;

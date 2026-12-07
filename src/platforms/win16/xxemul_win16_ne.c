@@ -17,6 +17,9 @@ enum {
     NE_ORDINAL_COUNT = 65536
 };
 
+_Static_assert(WIN16_FIRST_IMAGE_SLOT + NE_MAX_SEGMENTS + WIN16_DYNAMIC_SEGMENTS <= WIN16_GDT_SLOTS,
+               "NE image and dynamic segments must fit in the Win16 GDT");
+
 typedef struct ne_segment {
     uint32_t minimum, length, allocated;
     uint16_t flags;
@@ -374,6 +377,30 @@ static void fix_library_prologues(xxemul_win16 *process, const ne_image *ne, uin
     }
 }
 
+static void save_application_prologues(xxemul_win16 *process, ne_image *ne)
+{
+    size_t count = 0;
+    for (unsigned ordinal = 1u; ordinal < NE_ORDINAL_COUNT; ++ordinal) {
+        uint32_t entry = ne->entries[ordinal];
+        if (!entry || !(ne->entry_flags[ordinal] & 1u)) continue;
+        unsigned segment = entry >> 16u;
+        uint16_t offset = (uint16_t)entry;
+        const ne_segment *section = &ne->segment[segment - 1u];
+        if ((section->flags & NE_DATA) || !within(section->initialized, offset, 4u)) continue;
+        unsigned slot = image_slot(ne, segment);
+        const uint8_t *code = win16_slot_memory(process, slot) + offset;
+        uint16_t first = win16_u16(code);
+        if (code[2] == 0x90u && (first == 0xd88cu || first == 0x581eu))
+            ne->entries[count++] = (uint32_t)win16_selector(slot) << 16u | offset;
+    }
+    if (count) {
+        uint32_t *entries = realloc(ne->entries, count * sizeof(*entries));
+        process->instance_prologues = entries ? entries : ne->entries;
+        process->instance_prologue_count = count;
+        ne->entries = NULL;
+    }
+}
+
 void win16_ne_unmap_library(xxemul_win16 *process, win16_library *library)
 {
     for (unsigned i = 0; i < library->segment_count; ++i) {
@@ -478,7 +505,8 @@ xxemul *xxemul_load_win16_ne(const uint8_t *image, size_t size, xxemul_status *s
     const uint16_t ip = ne.ip, heap = ne.heap, stack = ne.stack;
     uint16_t sp = ne.sp;
     ne.entries = calloc(NE_ORDINAL_COUNT, sizeof(*ne.entries));
-    if (!ne.entries) { *status = XXEMUL_STATUS_OUT_OF_MEMORY; return NULL; }
+    ne.entry_flags = calloc(NE_ORDINAL_COUNT, sizeof(*ne.entry_flags));
+    if (!ne.entries || !ne.entry_flags) { *status = XXEMUL_STATUS_OUT_OF_MEMORY; goto fail; }
     if (!read_entries(&ne)) goto fail;
     unsigned dynamic = WIN16_FIRST_IMAGE_SLOT + ne.segment_count;
     cpu = xxemul_create_empty(XXEMUL_ARCH_X86, XXEMUL_MODE_X86_16, 0u,
@@ -515,6 +543,7 @@ xxemul *xxemul_load_win16_ne(const uint8_t *image, size_t size, xxemul_status *s
     if (*status != XXEMUL_STATUS_OK) goto fail;
     *status = apply_relocations(process, &ne);
     if (*status != XXEMUL_STATUS_OK) goto fail;
+    save_application_prologues(process, &ne);
     *status = XXEMUL_STATUS_INVALID_IMAGE;
     if (!sp) {
         uint32_t top = ss ? ne.segment[ss - 1u].allocated - (ss == data_segment ? heap : 0u) : 0xfffcu;
@@ -541,11 +570,13 @@ xxemul *xxemul_load_win16_ne(const uint8_t *image, size_t size, xxemul_status *s
     cpu->x86.gpr[XXEMUL_X86_RBX] = stack;
     cpu->x86.gpr[XXEMUL_X86_RCX] = heap;
     cpu->x86.gpr[XXEMUL_X86_RDI] = win16_selector(process->instance_slot);
+    free(ne.entry_flags);
     free(ne.entries);
     *status = XXEMUL_STATUS_OK;
     return cpu;
 
 fail:
+    free(ne.entry_flags);
     free(ne.entries);
     xxemul_destroy(cpu);
     return NULL;
