@@ -1732,6 +1732,27 @@ static int win_window_call(xxemul_windows *p,const char *name,const uint64_t *ar
         if(win_window_set_focus(p,arg[0]))*result=previous;
         return 1;
     }
+    if (win_equal(name, "GetActiveWindow") || win_equal(name, "GetForegroundWindow")) {
+        uint64_t focus = win_window_focus_handle(p);
+        if (win_equal(name, "GetForegroundWindow")) {
+            const win_gui_object *foreground = win_hwnd_at(p, p->gui_input_focus);
+            if (foreground && !foreground->destroying && foreground->generation == p->gui_input_focus_generation)
+                focus = p->gui_input_focus;
+        }
+        *result = win_window_focus_root(p, focus);
+        return 1;
+    }
+    if (win_equal(name, "SetActiveWindow") || win_equal(name, "SetForegroundWindow")) {
+        int foreground = win_equal(name, "SetForegroundWindow");
+        uint64_t previous = win_window_focus_root(p, win_window_focus_handle(p));
+        uint64_t target = win_window_focus_root(p, arg[0]);
+        if ((arg[0] && !target) || (foreground && !target)) {
+            p->last_error = 1400u;
+            return 1;
+        }
+        if (win_window_set_focus(p, target)) *result = foreground ? 1u : previous;
+        return 1;
+    }
     if(win_equal(name,"ShowWindow")||win_equal(name,"UpdateWindow")){
         o=win_hwnd_at(p,arg[0]);if(!o){p->last_error=1400u;return 1;}*result=win_equal(name,"ShowWindow")?o->visible:1u;
         if(win_equal(name,"ShowWindow")){

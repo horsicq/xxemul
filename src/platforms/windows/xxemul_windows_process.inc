@@ -156,6 +156,10 @@ static xxemul_status win_children_pump(xxemul_windows *process, unsigned quantum
                 /* An emulator limitation or arbitrary HLT is not a fabricated
                  * successful process exit. Preserve it as an execution error. */
                 child->failure=status==XXEMUL_STATUS_HALTED?XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION:status;
+                if (win_trace_enabled()) {
+                    fprintf(stderr, "[xxemul child failure] pid=%u step=%llu ip=%llx status=%d\n", child->process_id,
+                            (unsigned long long)child->steps, (unsigned long long)win_seh_ip(child->emulator->windows), (int)child->failure);
+                }
                 return child->failure;
             }
         }

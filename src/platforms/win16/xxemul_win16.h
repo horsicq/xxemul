@@ -24,6 +24,7 @@ enum {
     WIN16_PROC_THUNK_BASE = 0xf000,
     WIN16_PROC_THUNK_SIZE = 8,
     WIN16_PROC_THUNK_COUNT = 128,
+    WIN16_SELFLOAD_RETURN_GATE = 0xffd0,
     WIN16_UNHOOKED_EMS_GATE = 0xff00,
     WIN16_CALLBACK_GATE = 0xfffc,
     WIN16_MAX_FILES = 32,
@@ -93,6 +94,7 @@ struct xxemul_win16 {
     xxemul_status resource_status;
     win16_library *libraries;
     struct win16_library_init *library_initialization;
+    struct win16_selfload *selfload;
     struct {
         uint16_t resource, references, segments, owner;
     } loaded_resources[WIN16_DYNAMIC_SEGMENTS];
@@ -114,7 +116,7 @@ struct xxemul_win16 {
     uint16_t window_destroy_sp, window_destroy_ss;
     uint8_t window_destroy_stage;
     uint8_t window_visible, callback_active, callback_arg_bytes;
-    uint16_t solid_brushes_in_use;
+    uint16_t solid_brushes_in_use, hollow_brushes;
     uint32_t solid_brush_colors[16];
     win16_dc device_contexts[WIN16_DC_COUNT];
     win16_bitmap bitmaps[WIN16_BITMAP_COUNT];
@@ -127,6 +129,9 @@ struct xxemul_win16 {
     struct win16_window_pixels *window_pixels;
     size_t window_pixel_count;
     uint16_t current_cursor;
+    struct {
+        uint16_t module, resource;
+    } module_cursors[16];
     uint64_t clock_start_ms, clock_elapsed_ms;
     uint32_t bios_clock_day;
     uint8_t cmos_index;
@@ -138,6 +143,7 @@ struct xxemul_win16 {
     char cwd[WIN16_DRIVE_COUNT][WIN16_PATH_SIZE];
     uint8_t current_drive;
     struct win16_search *searches;
+    struct win16_dde *dde;
     uint32_t dta, search_generation;
     struct win16_resource_dialog *resource_dialog;
     struct win16_window_class *window_classes;
@@ -163,6 +169,20 @@ struct xxemul_win16 {
 };
 
 xxemul *xxemul_load_win16_ne(const uint8_t *image, size_t size, xxemul_status *status);
+int win16_selfload_step(xxemul_win16 *process, xxemul_status *status);
+void win16_selfload_destroy(xxemul_win16 *process);
+void win16_selfload_file_closed(xxemul_win16 *process, uint16_t file);
+uint16_t win16_selfload_module(const xxemul_win16 *process);
+uint32_t win16_selfload_entry(xxemul_win16 *process, uint16_t module, uint16_t ordinal);
+int win16_selfload_import(xxemul_win16 *process, uint16_t module, uint16_t ordinal, const char *name, uint32_t *value);
+uint32_t win16_selfload_patch_code(xxemul_win16 *process, uint16_t handle);
+int win16_selfload_owns_segment(const xxemul_win16 *process, uint16_t handle);
+uint16_t win16_selfload_register_global(xxemul_win16 *process, uint16_t selector, int movable);
+uint16_t win16_selfload_global_handle(const xxemul_win16 *process, uint16_t selector);
+uint16_t win16_selfload_global_selector(const xxemul_win16 *process, uint16_t handle);
+void win16_selfload_set_owner(xxemul_win16 *process, uint16_t handle, uint16_t module);
+uint32_t win16_selfload_allocate(xxemul_win16 *process, uint16_t flags, uint16_t size, uint16_t shift);
+uint32_t win16_guest_segment_size(const xxemul_win16 *process, uint16_t selector);
 void xxemul_win16_destroy(xxemul_win16 *process);
 xxemul_status xxemul_win16_start(xxemul_win16 *process, const char *path, const char *workdir, int argc, const char *const *argv);
 int xxemul_win16_try_step(xxemul_win16 *process, xxemul_status *status);
@@ -185,6 +205,9 @@ uint16_t win16_find_visit(const xxemul_win16 *process, const char *path, uint16_
 void win16_find_destroy(xxemul_win16 *process);
 void win16_clear_window_properties(xxemul_win16 *process);
 void win16_clear_window_state_for(xxemul_win16 *process, uint16_t handle);
+void win16_unload_module_cursors(xxemul_win16 *process, uint16_t module);
+const win16_resources *win16_module_resources(const xxemul_win16 *process, uint16_t module);
+xxemul_status win16_dde_api(xxemul_win16 *process, unsigned ordinal, const uint8_t *args, uint32_t *result);
 xxemul_status win16_format_guest(const xxemul_win16 *process, uint32_t destination, uint32_t format, uint32_t arguments, uint32_t *value);
 xxemul_status win16_read_profile_string(const xxemul_win16 *process, const uint8_t *args, uint32_t *value);
 xxemul_status win16_read_profile_integer(const xxemul_win16 *process, const uint8_t *args, uint32_t *value);

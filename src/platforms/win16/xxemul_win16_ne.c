@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #include "xxemul_win16.h"
+#include "xxemul_win16_dialogs.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -13,11 +15,12 @@ enum {
     NE_32BIT_SEGMENT = 0x2000,
     NE_MULTIPLE_DATA = 0x0002,
     NE_LIBRARY = 0x8000,
-    NE_UNSUPPORTED_MODULE = 0x2810, /* Linker error, self-loading, or Win32. */
+    NE_SELFLOAD = 0x0800,
+    NE_UNSUPPORTED_MODULE = 0x2010, /* Linker error or Win32. */
     NE_ORDINAL_COUNT = 65536
 };
 
-_Static_assert(WIN16_FIRST_IMAGE_SLOT + NE_MAX_SEGMENTS + WIN16_DYNAMIC_SEGMENTS <= WIN16_GDT_SLOTS,
+_Static_assert(WIN16_FIRST_IMAGE_SLOT + NE_MAX_SEGMENTS + 1 + WIN16_DYNAMIC_SEGMENTS <= WIN16_GDT_SLOTS,
                "NE image and dynamic segments must fit in the Win16 GDT");
 
 typedef struct ne_segment {
@@ -31,6 +34,7 @@ typedef struct ne_image {
     size_t size, header, names, names_end, modules;
     size_t entry_table, entries_end;
     unsigned segment_count, module_count, first_slot, cs, ss, data_segment;
+    unsigned self_loading;
     uint16_t ip, sp, heap, stack;
     ne_segment segment[NE_MAX_SEGMENTS];
     uint32_t *entries;
@@ -125,7 +129,7 @@ static int resolve_target(xxemul_win16 *process, const ne_image *ne, const uint8
     return win16_bind_import(process, module, name, type == 1u ? second : 0u, selector, offset);
 }
 
-static xxemul_status relocate_x87(uint8_t *data, size_t initialized, const uint8_t *record)
+static xxemul_status relocate_x87(uint8_t *data, size_t initialized, const uint8_t *record, int self_loading)
 {
     enum { NE_X87_UNPREFIXED = 5, NE_X87_WAIT = 6 };
     static const uint8_t override_prefix[] = {0x3e, 0x36, 0x2e, 0x26}; /* DS, SS, CS, ES. */
@@ -136,6 +140,14 @@ static xxemul_status relocate_x87(uint8_t *data, size_t initialized, const uint8
     const size_t width = fixup == NE_X87_WAIT ? 2u : fixup == NE_X87_UNPREFIXED ? 3u : 4u;
     if (!within(initialized, source, width)) return XXEMUL_STATUS_INVALID_IMAGE;
     uint8_t *place = data + source;
+
+    /* A bootstrap can request the additive x87 adjustment in a data table.
+       Its loader removes the high-word bias before applying the result to code. */
+    if (self_loading && source == 0x28u + 4u * fixup && within(initialized, source, 4u) &&
+        win16_u32(place) == UINT32_C(0x2fff0000)) {
+        if (fixup == NE_X87_WAIT) win16_put16(place, (0x10000u + 0x3dcdu - 0x9b90u) & UINT16_MAX);
+        return XXEMUL_STATUS_OK;
+    }
 
     /* Windows 3.1 SDK §13.1.2. The CPU emulates an installed coprocessor,
        so ordinary ESC instructions keep their hardware encoding. A dedicated
@@ -169,7 +181,7 @@ static xxemul_status relocate_segment(xxemul_win16 *process, const ne_image *ne,
         if ((record[1] & 3u) == 3u) {
             if (!*budget) return XXEMUL_STATUS_INVALID_IMAGE;
             --*budget;
-            xxemul_status status = relocate_x87(data, initialized, record);
+            xxemul_status status = relocate_x87(data, initialized, record, ne->self_loading != 0u);
             if (status != XXEMUL_STATUS_OK) return status;
             continue;
         }
@@ -223,7 +235,8 @@ static xxemul_status read_image(ne_image *ne, const uint8_t *image, size_t size,
     const uint8_t *header = image + ne->header;
     uint16_t flags = win16_u16(header + 0x0cu);
     if (header[0x36u] != 2u || (flags & NE_UNSUPPORTED_MODULE) || !!(flags & NE_LIBRARY) != library ||
-        (library && (flags & NE_MULTIPLE_DATA))) return XXEMUL_STATUS_UNSUPPORTED_SEGMENTED_IMAGE;
+        (library && (flags & (NE_MULTIPLE_DATA | NE_SELFLOAD)))) return XXEMUL_STATUS_UNSUPPORTED_SEGMENTED_IMAGE;
+    ne->self_loading = (flags & NE_SELFLOAD) != 0u;
     ne->bytes = image;
     ne->size = size;
     ne->segment_count = win16_u16(header + 0x1cu);
@@ -284,7 +297,8 @@ static xxemul_status read_image(ne_image *ne, const uint8_t *image, size_t size,
 
 static xxemul_status map_segments(xxemul_win16 *process, ne_image *ne)
 {
-    for (unsigned i = 0; i < ne->segment_count; ++i) {
+    unsigned count = ne->self_loading ? 1u : ne->segment_count;
+    for (unsigned i = 0; i < count; ++i) {
         ne_segment *segment = &ne->segment[i];
         unsigned slot = image_slot(ne, i + 1u);
         win16_set_descriptor(process, slot, segment->allocated, !(segment->flags & NE_DATA));
@@ -304,7 +318,8 @@ static xxemul_status map_segments(xxemul_win16 *process, ne_image *ne)
 static xxemul_status apply_relocations(xxemul_win16 *process, const ne_image *ne)
 {
     size_t budget = (size_t)ne->segment_count * WIN16_SEGMENT_SIZE;
-    for (unsigned i = 0; i < ne->segment_count; ++i) {
+    unsigned count = ne->self_loading ? 1u : ne->segment_count;
+    for (unsigned i = 0; i < count; ++i) {
         const ne_segment *segment = &ne->segment[i];
         if (segment->flags & NE_RELOCATIONS) {
             xxemul_status status = relocate_segment(process, ne, i, segment->initialized, &budget);
@@ -399,6 +414,337 @@ static void save_application_prologues(xxemul_win16 *process, ne_image *ne)
         process->instance_prologue_count = count;
         ne->entries = NULL;
     }
+}
+
+enum {
+    SELFLOAD_VERSION_A0 = 0x3041, SELFLOAD_HEADER_SIZE = 40,
+    SELFLOAD_BOOT = 4, SELFLOAD_LOAD_SEGMENT = 8, SELFLOAD_ALLOC = 16,
+    SELFLOAD_ENTRY = 20, SELFLOAD_OWNER = 36,
+    MODULE_SEGMENT_SIZE = 10, MODULE_SEGMENT_ALLOCATED = 2, MODULE_SEGMENT_LOADED = 4,
+    SELFLOAD_FIRST_IMPORT = 0xfe00, SELFLOAD_STACK_TOP = 0xff00
+};
+
+struct win16_selfload {
+    uint8_t *image;
+    size_t image_size;
+    uint32_t *entries;
+    uint8_t *entry_flags;
+    char (*modules)[32];
+    uint16_t module, segment_table, segment_count, module_count, current_segment, file;
+    uint16_t owner[WIN16_GDT_SLOTS];
+    uint8_t movable[WIN16_GDT_SLOTS];
+    uint8_t active, started;
+};
+
+static uint8_t *selfload_header(const xxemul_win16 *process)
+{
+    return win16_slot_memory(process, process->selfload->module >> 3u);
+}
+
+static uint8_t *selfload_segment(const xxemul_win16 *process, unsigned number)
+{
+    return selfload_header(process) + process->selfload->segment_table + (number - 1u) * MODULE_SEGMENT_SIZE;
+}
+
+static uint32_t selfload_far_pointer(uint16_t selector, uint16_t offset)
+{
+    return (uint32_t)selector << 16u | offset;
+}
+
+uint16_t win16_selfload_register_global(xxemul_win16 *process, uint16_t selector, int movable)
+{
+    struct win16_selfload *loader = process->selfload;
+    unsigned slot = selector >> 3u;
+    if (!loader || slot >= WIN16_GDT_SLOTS || selector != win16_selector(slot)) return selector;
+    loader->movable[slot] = (uint8_t)(loader->active && movable);
+    loader->owner[slot] = 0u;
+    return loader->movable[slot] ? (uint16_t)(selector - 1u) : selector;
+}
+
+uint16_t win16_selfload_global_handle(const xxemul_win16 *process, uint16_t selector)
+{
+    const struct win16_selfload *loader = process->selfload;
+    unsigned slot = selector >> 3u;
+    return loader && slot < WIN16_GDT_SLOTS && loader->movable[slot] && selector == win16_selector(slot) ?
+        (uint16_t)(selector - 1u) : selector;
+}
+
+uint16_t win16_selfload_global_selector(const xxemul_win16 *process, uint16_t handle)
+{
+    const struct win16_selfload *loader = process->selfload;
+    unsigned slot = handle >> 3u;
+    return loader && slot < WIN16_GDT_SLOTS && loader->movable[slot] && handle + 1u == win16_selector(slot) ?
+        (uint16_t)(handle + 1u) : handle;
+}
+
+uint16_t win16_selfload_module(const xxemul_win16 *process)
+{
+    return process->selfload ? process->selfload->module : 0u;
+}
+
+void win16_selfload_file_closed(xxemul_win16 *process, uint16_t file)
+{
+    if (process->selfload && process->selfload->file == file) process->selfload->file = UINT16_MAX;
+}
+
+void win16_selfload_destroy(xxemul_win16 *process)
+{
+    struct win16_selfload *loader = process->selfload;
+    if (!loader) return;
+    free(loader->image);
+    free(loader->entries);
+    free(loader->entry_flags);
+    free(loader->modules);
+    free(loader);
+    process->selfload = NULL;
+}
+
+int win16_selfload_import(xxemul_win16 *process, uint16_t module, uint16_t ordinal, const char *name, uint32_t *value)
+{
+    const struct win16_selfload *loader = process->selfload;
+    unsigned index = module - SELFLOAD_FIRST_IMPORT;
+    if (!loader || index >= loader->module_count) return 0;
+    uint16_t selector, offset;
+    *value = win16_bind_import(process, loader->modules[index], name, ordinal, &selector, &offset) ?
+             selfload_far_pointer(selector, offset) : 0u;
+    return 1;
+}
+
+uint32_t win16_selfload_entry(xxemul_win16 *process, uint16_t module, uint16_t ordinal)
+{
+    uint32_t result = 0u;
+    if (!ordinal || !process->selfload) return 0u;
+    if (win16_selfload_import(process, module, ordinal, "", &result)) return result;
+    if (module != process->selfload->module) return 0u;
+    uint32_t entry = process->selfload->entries[ordinal];
+    if (!entry) return 0u;
+    uint16_t selector = win16_selfload_global_selector(process, win16_u16(selfload_segment(process, entry >> 16u) + 8u));
+    return selector ? selfload_far_pointer(selector, (uint16_t)entry) : 0u;
+}
+
+void win16_selfload_set_owner(xxemul_win16 *process, uint16_t handle, uint16_t module)
+{
+    struct win16_selfload *loader = process->selfload;
+    handle = win16_selfload_global_selector(process, handle);
+    unsigned slot = handle >> 3u;
+    if (!loader || module != loader->module || slot < WIN16_FIRST_IMAGE_SLOT || slot >= WIN16_GDT_SLOTS ||
+        handle != win16_selector(slot)) return;
+    loader->owner[slot] = module;
+}
+
+int win16_selfload_owns_segment(const xxemul_win16 *process, uint16_t handle)
+{
+    const struct win16_selfload *loader = process->selfload;
+    handle = win16_selfload_global_selector(process, handle);
+    unsigned slot = handle >> 3u;
+    return loader && slot < WIN16_GDT_SLOTS && handle == win16_selector(slot) && loader->owner[slot] == loader->module;
+}
+
+uint32_t win16_selfload_patch_code(xxemul_win16 *process, uint16_t handle)
+{
+    struct win16_selfload *loader = process->selfload;
+    uint16_t selector = win16_selfload_global_selector(process, handle);
+    if (!win16_selfload_owns_segment(process, handle) || !win16_guest_segment_size(process, selector)) return 0u;
+    uint8_t *header = selfload_header(process);
+    unsigned autodata = win16_u16(header + 0x0eu);
+    if (!autodata || autodata > loader->segment_count) return selfload_far_pointer(selector, handle);
+    uint16_t data = win16_selfload_global_selector(process, win16_u16(selfload_segment(process, autodata) + 8u));
+    for (unsigned ordinal = 1u; ordinal < NE_ORDINAL_COUNT && data; ++ordinal) {
+        uint32_t entry = loader->entries[ordinal];
+        if (!entry || win16_selfload_global_selector(process, win16_u16(selfload_segment(process, entry >> 16u) + 8u)) != selector) continue;
+        uint32_t address = selfload_far_pointer(selector, (uint16_t)entry);
+        uint8_t *code = win16_guest_pointer(process, address, 3u, 0);
+        if (!code || code[2] != 0x90u || (win16_u16(code) != 0xd88cu && win16_u16(code) != 0x581eu)) continue;
+        if (loader->entry_flags[ordinal] & 2u) {
+            code[0] = 0xb8u;
+            win16_put16(code + 1u, data);
+        } else if ((loader->entry_flags[ordinal] & 1u) && (win16_u16(header + 0x0cu) & NE_MULTIPLE_DATA)) {
+            code[0] = code[1] = 0x90u;
+        }
+    }
+    return selfload_far_pointer(selector, handle);
+}
+
+static xxemul_status prepare_selfload(xxemul_win16 *process, ne_image *ne, unsigned module_slot)
+{
+    size_t table = win16_u16(ne->bytes + ne->header + 0x22u);
+    size_t table_end = table + ne->segment_count * 8u;
+    size_t disk_end = ne->entries_end - ne->header;
+    size_t delta = ne->segment_count * 2u;
+    if (ne->segment[0].initialized < SELFLOAD_HEADER_SIZE || ne->module_count > 256u || table_end > disk_end ||
+        disk_end > WIN16_SEGMENT_SIZE - delta || ne->modules < ne->header + table_end ||
+        ne->names < ne->modules + ne->module_count * 2u || ne->entry_table < ne->names)
+        return XXEMUL_STATUS_INVALID_IMAGE;
+    uint8_t *boot = win16_slot_memory(process, ne->first_slot);
+    if (win16_u16(boot) != SELFLOAD_VERSION_A0) return XXEMUL_STATUS_UNSUPPORTED_SEGMENTED_IMAGE;
+    if (!win16_guest_code(process, win16_u32(boot + SELFLOAD_BOOT)) ||
+        !win16_guest_code(process, win16_u32(boot + SELFLOAD_LOAD_SEGMENT))) return XXEMUL_STATUS_INVALID_IMAGE;
+    struct win16_selfload *loader = calloc(1u, sizeof(*loader));
+    if (!loader) return XXEMUL_STATUS_OUT_OF_MEMORY;
+    process->selfload = loader;
+    loader->image = malloc(ne->size);
+    loader->modules = ne->module_count ? calloc(ne->module_count, sizeof(*loader->modules)) : NULL;
+    if (!loader->image || (ne->module_count && !loader->modules)) return XXEMUL_STATUS_OUT_OF_MEMORY;
+    memcpy(loader->image, ne->bytes, ne->size);
+    loader->image_size = ne->size;
+    loader->module = win16_selector(module_slot);
+    loader->module_count = (uint16_t)ne->module_count;
+    loader->segment_count = (uint16_t)ne->segment_count;
+    loader->segment_table = (uint16_t)table;
+    loader->file = UINT16_MAX;
+    loader->active = 1u;
+    uint8_t *module = selfload_header(process);
+    const uint8_t *disk = ne->bytes + ne->header;
+    win16_set_descriptor(process, module_slot, (uint32_t)(disk_end + delta), 0);
+    memcpy(module, disk, table);
+    for (unsigned i = 0; i < ne->segment_count; ++i) memcpy(selfload_segment(process, i + 1u), disk + table + i * 8u, 8u);
+    memcpy(module + table_end + delta, disk + table_end, disk_end - table_end);
+    win16_put16(module + 8u, ne->data_segment ? (uint16_t)(table + (ne->data_segment - 1u) * MODULE_SEGMENT_SIZE) : 0u);
+    win16_put16(module + 10u, 0u);
+    static const unsigned tables[] = {4u, 0x24u, 0x26u, 0x28u, 0x2au};
+    for (unsigned i = 0; i < sizeof(tables) / sizeof(*tables); ++i) {
+        unsigned offset = win16_u16(disk + tables[i]);
+        if (offset >= table_end) win16_put16(module + tables[i], (uint16_t)(offset + delta));
+    }
+    uint8_t *modules = module + win16_u16(module + 0x28u);
+    for (unsigned i = 0; i < ne->module_count; ++i) {
+        uint16_t name = win16_u16(ne->bytes + ne->modules + i * 2u);
+        if (!read_name(ne, name, loader->modules[i], sizeof(*loader->modules)))
+            return XXEMUL_STATUS_INVALID_IMAGE;
+        win16_put16(modules + i * 2u, (uint16_t)(SELFLOAD_FIRST_IMPORT + i));
+    }
+    uint8_t *first = selfload_segment(process, 1u);
+    uint16_t first_selector = win16_selector(ne->first_slot);
+    uint16_t first_flags = win16_u16(first + 4u);
+    win16_put16(first + 4u, first_flags | MODULE_SEGMENT_ALLOCATED | MODULE_SEGMENT_LOADED);
+    win16_put16(first + 8u, win16_selfload_register_global(process, first_selector, (first_flags & 0x0010u) != 0u));
+    win16_selfload_set_owner(process, first_selector, loader->module);
+    static const unsigned offsets[] = {SELFLOAD_ALLOC, SELFLOAD_ENTRY, SELFLOAD_OWNER};
+    for (unsigned i = 0; i < sizeof(offsets) / sizeof(*offsets); ++i) {
+        uint16_t selector, offset;
+        if (!win16_bind_import(process, "NESELF", "", (uint16_t)(i + 1u), &selector, &offset)) return XXEMUL_STATUS_OUT_OF_MEMORY;
+        win16_put32(boot + offsets[i], selfload_far_pointer(selector, offset));
+    }
+    loader->entries = ne->entries;
+    loader->entry_flags = ne->entry_flags;
+    ne->entries = NULL;
+    ne->entry_flags = NULL;
+    return XXEMUL_STATUS_OK;
+}
+
+static xxemul_status enter_win16_application(xxemul_win16 *process, uint16_t cs, uint16_t ip, uint16_t ss,
+                                            uint16_t preferred_sp, uint16_t data, uint16_t heap)
+{
+    uint32_t stack_limit = win16_guest_segment_size(process, ss);
+    uint32_t data_limit = data ? win16_guest_segment_size(process, data) : 0u;
+    if (!stack_limit || (data && (!data_limit || heap > data_limit)) || !win16_guest_code(process, selfload_far_pointer(cs, ip)))
+        return XXEMUL_STATUS_INVALID_IMAGE;
+    uint32_t top = preferred_sp ? preferred_sp : stack_limit - (ss == data ? heap : 0u);
+    if (!preferred_sp) top &= ~UINT32_C(1);
+    if (top == WIN16_SEGMENT_SIZE) top -= 2u;
+    if (top < 4u || top > stack_limit) return XXEMUL_STATUS_INVALID_IMAGE;
+    uint8_t *frame = win16_guest_pointer(process, selfload_far_pointer(ss, (uint16_t)(top - 4u)), 4u, 1);
+    if (!frame) return XXEMUL_STATUS_INVALID_IMAGE;
+    if (!data) data = win16_selector(WIN16_STACK_SLOT);
+    if (!win16_load_register(process, XXEMUL_X86_CS, cs) || !win16_load_register(process, XXEMUL_X86_SS, ss) ||
+        !win16_load_register(process, XXEMUL_X86_DS, data) ||
+        !win16_load_register(process, XXEMUL_X86_ES, win16_selector(WIN16_PSP_SLOT)) ||
+        !win16_load_register(process, XXEMUL_X86_FS, 0u) || !win16_load_register(process, XXEMUL_X86_GS, 0u))
+        return XXEMUL_STATUS_INVALID_IMAGE;
+    process->instance_slot = data >> 3u;
+    process->stack_top = (uint16_t)top;
+    process->heap_start = process->local_next = (uint16_t)(data_limit - heap);
+    process->heap_limit = heap ? (uint16_t)(data_limit - 1u) : 0u;
+    win16_put16(frame, 0u);
+    win16_put16(frame + 2u, win16_selector(WIN16_GATE_SLOT));
+    xxemul_x86_state *state = &process->cpu->x86;
+    memset(state->gpr, 0, sizeof(state->gpr));
+    state->ip = ip;
+    state->flags = 0x202u;
+    state->gpr[XXEMUL_X86_RSP] = top - 4u;
+    state->gpr[XXEMUL_X86_RBX] = process->stack_size;
+    state->gpr[XXEMUL_X86_RCX] = heap;
+    state->gpr[XXEMUL_X86_RDI] = data;
+    return XXEMUL_STATUS_OK;
+}
+
+static xxemul_status call_selfload(xxemul_win16 *process, uint32_t procedure, uint16_t segment)
+{
+    struct win16_selfload *loader = process->selfload;
+    if (!win16_guest_code(process, procedure)) return XXEMUL_STATUS_INVALID_IMAGE;
+    if (loader->file == UINT16_MAX) {
+        for (unsigned index = WIN16_MAX_FILES - 1u; index >= 3u; --index) {
+            if (process->files[index]) continue;
+            process->files[index] = xx_io_buffer_open_memory(loader->image, loader->image_size, 4096u);
+            if (!process->files[index]) return XXEMUL_STATUS_OUT_OF_MEMORY;
+            loader->file = (uint16_t)index;
+            break;
+        }
+        if (loader->file == UINT16_MAX) return XXEMUL_STATUS_OUT_OF_MEMORY;
+    } else if (xx_io_seek(process->files[loader->file], 0, SEEK_SET) != 0) return XXEMUL_STATUS_IO_ERROR;
+    uint16_t stack = win16_selector(WIN16_STACK_SLOT);
+    unsigned bytes = segment ? 10u : 8u;
+    uint8_t *frame = win16_slot_memory(process, WIN16_STACK_SLOT) + SELFLOAD_STACK_TOP - bytes;
+    win16_put16(frame, WIN16_SELFLOAD_RETURN_GATE);
+    win16_put16(frame + 2u, win16_selector(WIN16_GATE_SLOT));
+    win16_put16(frame + bytes - 2u, loader->module);
+    win16_put16(frame + bytes - 4u, loader->file);
+    if (segment) win16_put16(frame + 4u, segment);
+    if (!win16_load_register(process, XXEMUL_X86_CS, (uint16_t)(procedure >> 16u)) ||
+        !win16_load_register(process, XXEMUL_X86_SS, stack) || !win16_load_register(process, XXEMUL_X86_DS, loader->module) ||
+        !win16_load_register(process, XXEMUL_X86_ES, win16_selector(WIN16_PSP_SLOT))) return XXEMUL_STATUS_INVALID_IMAGE;
+    xxemul_x86_state *state = &process->cpu->x86;
+    state->ip = (uint16_t)procedure;
+    state->gpr[XXEMUL_X86_RSP] = SELFLOAD_STACK_TOP - bytes;
+    state->flags = 0x202u;
+    return XXEMUL_STATUS_OK;
+}
+
+int win16_selfload_step(xxemul_win16 *process, xxemul_status *status)
+{
+    struct win16_selfload *loader = process->selfload;
+    if (!loader || !loader->active) return 0;
+    const uint8_t *boot = win16_slot_memory(process, WIN16_FIRST_IMAGE_SLOT);
+    if (!loader->started) {
+        loader->started = 1u;
+        *status = call_selfload(process, win16_u32(boot + SELFLOAD_BOOT), 0u);
+        return 1;
+    }
+    const xxemul_x86_state *state = &process->cpu->x86;
+    if (state->segment[XXEMUL_X86_CS] != win16_selector(WIN16_GATE_SLOT) || state->ip != WIN16_SELFLOAD_RETURN_GATE) return 0;
+    *status = XXEMUL_STATUS_INVALID_IMAGE;
+    if (state->segment[XXEMUL_X86_SS] != win16_selector(WIN16_STACK_SLOT) || (uint16_t)state->gpr[XXEMUL_X86_RSP] != SELFLOAD_STACK_TOP)
+        return 1;
+    if (loader->current_segment) {
+        uint16_t handle = (uint16_t)state->gpr[XXEMUL_X86_RAX];
+        if (!win16_guest_segment_size(process, win16_selfload_global_selector(process, handle))) return 1;
+        uint8_t *segment = selfload_segment(process, loader->current_segment);
+        win16_put16(segment + 8u, handle);
+        win16_put16(segment + 4u, win16_u16(segment + 4u) | MODULE_SEGMENT_ALLOCATED | MODULE_SEGMENT_LOADED);
+    } else loader->current_segment = 1u;
+    while (++loader->current_segment <= loader->segment_count) {
+        const uint8_t *segment = selfload_segment(process, loader->current_segment);
+        if (!win16_u16(segment) || (win16_u16(segment + 4u) & MODULE_SEGMENT_LOADED)) continue;
+        *status = call_selfload(process, win16_u32(boot + SELFLOAD_LOAD_SEGMENT), loader->current_segment);
+        return 1;
+    }
+    if (loader->file != UINT16_MAX) {
+        (void)xx_io_close(process->files[loader->file]);
+        process->files[loader->file] = NULL;
+        loader->file = UINT16_MAX;
+    }
+    const uint8_t *module = selfload_header(process);
+    unsigned code = win16_u16(module + 0x16u), stack = win16_u16(module + 0x1au), data = win16_u16(module + 0x0eu);
+    if (!stack) stack = data;
+    if (!code || code > loader->segment_count || stack > loader->segment_count || data > loader->segment_count) return 1;
+    uint16_t cs = win16_selfload_global_selector(process, win16_u16(selfload_segment(process, code) + 8u));
+    uint16_t ss = stack ? win16_selfload_global_selector(process, win16_u16(selfload_segment(process, stack) + 8u)) : win16_selector(WIN16_STACK_SLOT);
+    uint16_t ds = data ? win16_selfload_global_selector(process, win16_u16(selfload_segment(process, data) + 8u)) : 0u;
+    if (data && !ds) return 1;
+    *status = enter_win16_application(process, cs, win16_u16(module + 0x14u), ss, win16_u16(module + 0x18u),
+                                      ds, win16_u16(module + 0x10u));
+    loader->active = *status != XXEMUL_STATUS_OK;
+    return 1;
 }
 
 void win16_ne_unmap_library(xxemul_win16 *process, win16_library *library)
@@ -508,7 +854,7 @@ xxemul *xxemul_load_win16_ne(const uint8_t *image, size_t size, xxemul_status *s
     ne.entry_flags = calloc(NE_ORDINAL_COUNT, sizeof(*ne.entry_flags));
     if (!ne.entries || !ne.entry_flags) { *status = XXEMUL_STATUS_OUT_OF_MEMORY; goto fail; }
     if (!read_entries(&ne)) goto fail;
-    unsigned dynamic = WIN16_FIRST_IMAGE_SLOT + ne.segment_count;
+    unsigned dynamic = WIN16_FIRST_IMAGE_SLOT + ne.segment_count + ne.self_loading;
     cpu = xxemul_create_empty(XXEMUL_ARCH_X86, XXEMUL_MODE_X86_16, 0u,
                               (dynamic + WIN16_DYNAMIC_SEGMENTS) * WIN16_SEGMENT_SIZE, status);
     if (!cpu) goto fail;
@@ -517,7 +863,7 @@ xxemul *xxemul_load_win16_ne(const uint8_t *image, size_t size, xxemul_status *s
     cpu->win16 = process;
     process->cpu = cpu;
     process->first_dynamic_slot = dynamic;
-    process->instance_slot = data_segment ? image_slot(&ne, data_segment) : WIN16_STACK_SLOT;
+    process->instance_slot = data_segment && !ne.self_loading ? image_slot(&ne, data_segment) : WIN16_STACK_SLOT;
     process->resource_status = xxemul_win16_resources_read(image, size, ne.header, &process->resources);
     if (process->resource_status == XXEMUL_STATUS_OUT_OF_MEMORY) { *status = process->resource_status; goto fail; }
     size_t names = ne.header + win16_u16(header + 0x26u);
@@ -543,6 +889,19 @@ xxemul *xxemul_load_win16_ne(const uint8_t *image, size_t size, xxemul_status *s
     if (*status != XXEMUL_STATUS_OK) goto fail;
     *status = apply_relocations(process, &ne);
     if (*status != XXEMUL_STATUS_OK) goto fail;
+    if (ne.self_loading) {
+        *status = prepare_selfload(process, &ne, dynamic - 1u);
+        if (*status != XXEMUL_STATUS_OK) goto fail;
+        uint32_t boot = win16_u32(win16_slot_memory(process, WIN16_FIRST_IMAGE_SLOT) + SELFLOAD_BOOT);
+        if (!win16_load_register(process, XXEMUL_X86_CS, (uint16_t)(boot >> 16u)) ||
+            !win16_load_register(process, XXEMUL_X86_SS, win16_selector(WIN16_STACK_SLOT))) {
+            *status = XXEMUL_STATUS_INVALID_IMAGE;
+            goto fail;
+        }
+        cpu->x86.ip = (uint16_t)boot;
+        cpu->x86.gpr[XXEMUL_X86_RSP] = SELFLOAD_STACK_TOP;
+        return cpu;
+    }
     save_application_prologues(process, &ne);
     *status = XXEMUL_STATUS_INVALID_IMAGE;
     if (!sp) {

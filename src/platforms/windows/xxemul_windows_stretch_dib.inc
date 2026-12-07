@@ -6,7 +6,7 @@ static win_gui_object *win_gdi_surface(xxemul_windows *p,win_gui_object *dc,xxem
     uint64_t h;
     if(dc->owner_id!=p->threads[p->thread_current].id){p->last_error=6u;return NULL;}
     if(dc->style){bitmap=win_gui_at(p,dc->resource);return bitmap&&bitmap->kind==WIN_GUI_BITMAP?bitmap:NULL;}
-    window=win_window_at(p,dc->parent);
+    window=win_hwnd_at(p,dc->parent);
     if(!window){*status=XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;return NULL;}
     old=win_gui_at(p,window->canvas);
     if(old&&old->kind==WIN_GUI_BITMAP&&old->width==window->width&&old->height==window->height)return old;
@@ -25,7 +25,7 @@ static int win_gdi_clip(xxemul_windows *p,const win_gui_object *dc,int32_t x,int
 {
     const win_gui_object *window,*region;
     if(dc->style)return 1;
-    window=win_window_at(p,dc->parent);if(!window)return 0;
+    window=win_hwnd_at(p,dc->parent);if(!window)return 0;
     region=win_gui_at(p,window->window_region);if(!region)return 1;
     for(uint32_t i=0;i<region->region_count;i++){
         const win_region_rect *r=&region->region_rects[i];

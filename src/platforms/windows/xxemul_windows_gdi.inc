@@ -75,6 +75,36 @@ static uint32_t win_gdi_rgb(uint32_t colorref)
 {
     return ((colorref&0xffu)<<16)|(colorref&0xff00u)|((colorref>>16)&0xffu);
 }
+
+/* Fixed COLORREF values for the classic guest desktop. */
+static const uint32_t win_gdi_system_colors[] = {
+    0xc0c0c0u, 0x808000u, 0x800000u, 0x808080u, 0xc0c0c0u, 0xffffffu, 0x000000u, 0x000000u,
+    0x000000u, 0xffffffu, 0xc0c0c0u, 0xc0c0c0u, 0x808080u, 0x800000u, 0xffffffu, 0xc0c0c0u,
+    0x808080u, 0x808080u, 0x000000u, 0xc0c0c0u, 0xffffffu, 0x404040u, 0xdfdfdfu, 0x000000u,
+    0xe1ffffu, 0x000000u, 0xcc6600u, 0xff9933u, 0xaaaaaau, 0x800000u, 0xc0c0c0u
+};
+
+static uint64_t win_gdi_brush(xxemul_windows *p, uint32_t color, unsigned stock)
+{
+    uint64_t handle = win_gui_new(p, WIN_GUI_BRUSH, 0u);
+    if (!handle) {
+        p->last_error = 8u;
+        return 0u;
+    }
+    win_gui_object *object = win_gui_at(p, handle);
+    object->style = stock;
+    object->id = color & 0x00ffffffu;
+    return handle;
+}
+
+static uint64_t win_gdi_default_brush(xxemul_windows *p)
+{
+    for (size_t i = 0u; i < WIN_GUI_OBJECTS; ++i) {
+        const win_gui_object *object = &p->gui_objects[i];
+        if (object->active && object->kind == WIN_GUI_BRUSH && object->style == 1u) return 0x10000u + i;
+    }
+    return win_gdi_brush(p, 0x00ffffffu, 1u);
+}
 static uint32_t win_gdi_pixel(xxemul_windows *p,win_gui_object *o,int32_t x,int32_t y)
 {
     const uint8_t *row=p->emulator->region_data+(size_t)(o->resource-p->emulator->region_address)+(size_t)(o->height-1-y)*(uint32_t)o->increment;
@@ -352,6 +382,58 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
         return 1;
     }
     *status=XXEMUL_STATUS_OK;
+    if (win_equal(name, "SetRect")) {
+        win_region_rect rect = {(int32_t)arg[1], (int32_t)arg[2], (int32_t)arg[3], (int32_t)arg[4]};
+        uint8_t bytes[16];
+        win_region_put_rect(bytes, &rect);
+        if (!win_write(p, arg[0], bytes, sizeof(bytes))) *status = XXEMUL_STATUS_ADDRESS_FAULT;
+        else *result = 1u;
+        return 1;
+    }
+    if (win_equal(name, "GetSysColor")) {
+        uint32_t index = (uint32_t)arg[0];
+        if (index < sizeof(win_gdi_system_colors) / sizeof(*win_gdi_system_colors)) *result = win_gdi_system_colors[index];
+        return 1;
+    }
+    if (win_equal(name, "CreateSolidBrush")) {
+        *result = win_gdi_brush(p, (uint32_t)arg[0], 0u);
+        return 1;
+    }
+    if (win_equal(name, "FillRect")) {
+        uint8_t bytes[16];
+        win_gui_object *brush = win_gui_at(p, arg[2]), *dst;
+        uint32_t color;
+        o = win_gui_at(p, arg[0]);
+        if (!o || o->kind != WIN_GUI_DC) {
+            p->last_error = 6u;
+            return 1;
+        }
+        if (brush && brush->kind == WIN_GUI_BRUSH) color = brush->id;
+        else if (arg[2] && arg[2] <= sizeof(win_gdi_system_colors) / sizeof(*win_gdi_system_colors))
+            color = win_gdi_system_colors[arg[2] - 1u];
+        else {
+            p->last_error = 6u;
+            return 1;
+        }
+        if (!win_read(p, arg[1], bytes, sizeof(bytes))) {
+            *status = XXEMUL_STATUS_ADDRESS_FAULT;
+            return 1;
+        }
+        dst = win_gdi_surface(p, o, status);
+        if (!dst) return 1;
+        int32_t left = (int32_t)win_gdi_u32(bytes), top = (int32_t)win_gdi_u32(bytes + 4u);
+        int32_t right = (int32_t)win_gdi_u32(bytes + 8u), bottom = (int32_t)win_gdi_u32(bytes + 12u);
+        if (left < 0) left = 0;
+        if (top < 0) top = 0;
+        if (right > dst->width) right = dst->width;
+        if (bottom > dst->height) bottom = dst->height;
+        color = win_gdi_rgb(color);
+        for (int32_t y = top; y < bottom; ++y)
+            for (int32_t x = left; x < right; ++x)
+                if (win_gdi_clip(p, o, x, y)) win_gdi_pixel_store(p, dst, x, y, color);
+        *result = 1u;
+        return 1;
+    }
     if (win_equal(name, "LoadBitmapA") || win_equal(name, "LoadBitmapW")) {
         *result = win_gdi_load_bitmap(p, arg[0], arg[1], win_suffix(name, "W"));
         return 1;
@@ -591,6 +673,11 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
             o->font=arg[1];
             return 1;
         }
+        if (obj->kind == WIN_GUI_BRUSH) {
+            *result = o->brush ? o->brush : win_gdi_default_brush(p);
+            if (*result) o->brush = arg[1];
+            return 1;
+        }
         *status=XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         return 1;
     }
@@ -614,6 +701,14 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
             *result=o->icon[field];
             o->icon[field]=(uint32_t)arg[1]&0xffffffu;
         }
+        return 1;
+    }
+    if (win_equal(name, "GetBkColor")) {
+        o = win_gui_at(p, arg[0]);
+        if (!o || o->kind != WIN_GUI_DC) {
+            p->last_error = 6u;
+            *result = UINT32_MAX;
+        } else *result = o->icon[0];
         return 1;
     }
     if(win_equal(name,"GetBitmapBits")){
@@ -646,7 +741,7 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
     }
     if(win_equal(name,"BitBlt")||win_equal(name,"StretchBlt")){
         win_gui_object *source_dc,*src,*dst;
-        uint32_t rop=(uint32_t)arg[win_equal(name,"StretchBlt")?10u:8u],*copy;
+        uint32_t rop=(uint32_t)arg[win_equal(name,"StretchBlt")?10u:8u],*copy,pattern=0u;
         int32_t x=(int32_t)arg[1],y=(int32_t)arg[2],cx=(int32_t)arg[3],cy=(int32_t)arg[4],sx=(int32_t)arg[6],sy=(int32_t)arg[7];
         if(win_equal(name,"StretchBlt")&&((int32_t)arg[8]!=cx||(int32_t)arg[9]!=cy)){
             *status=XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
@@ -658,7 +753,7 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
             p->last_error=6u;
             return 1;
         }
-        if(rop!=0xcc0020u&&rop!=0x8800c6u&&rop!=0xee0086u&&rop!=0x660046u&&rop!=0x330008u&&rop!=0x1100a6u&&rop!=0x42u&&rop!=0xff0062u){
+        if(rop!=0xcc0020u&&rop!=0x8800c6u&&rop!=0xee0086u&&rop!=0x660046u&&rop!=0x330008u&&rop!=0x1100a6u&&rop!=0x42u&&rop!=0xff0062u&&rop!=0xe20746u){
             *status=XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             return 1;
         }
@@ -666,6 +761,10 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
         if(!dst)return 1;
         src=win_gdi_surface(p,source_dc,status);
         if(!src)return 1;
+        if (rop == 0xe20746u) {
+            const win_gui_object *brush = win_gui_at(p, o->brush);
+            pattern = brush ? win_gdi_rgb(brush->id) : 0x00ffffffu;
+        }
         if(!dst||!src||dst->kind!=WIN_GUI_BITMAP||src->kind!=WIN_GUI_BITMAP){
             p->last_error=6u;
             return 1;
@@ -703,6 +802,8 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
                 case 0x330008u:v=~a;
                 break;
                 case 0x1100a6u:v=~(a|b);
+                break;
+                case 0xe20746u:v=(a&pattern)|(~a&b); /* DSPDxax */
                 break;
                 case 0x42u:v=0;
                 break;
@@ -855,6 +956,18 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
     }
     if(win_equal(name,"DeleteObject")){
         o=win_gui_at(p,arg[0]);
+        if (o && o->kind == WIN_GUI_BRUSH) {
+            if (!o->style) {
+                for (size_t i = 0u; i < WIN_GUI_OBJECTS; ++i)
+                    if (p->gui_objects[i].active && p->gui_objects[i].kind == WIN_GUI_DC && p->gui_objects[i].brush == arg[0]) {
+                        p->last_error = 170u;
+                        return 1;
+                    }
+                memset(o, 0, sizeof(*o));
+            }
+            *result = 1u;
+            return 1;
+        }
         if(o&&o->kind==WIN_GUI_FONT){
             if(o->id==13u&&o->style==1u){
                 *result=1;

@@ -34,6 +34,7 @@ enum {
     CREATE_COMPATIBLE_DC = 52,
     CREATE_DC = 53,
     CREATE_FONT = 56,
+    CREATE_FONT_INDIRECT = 57,
     CREATE_PEN = 61,
     DP_TO_LP = 67,
     DELETE_DC = 68,
@@ -227,22 +228,30 @@ static uint16_t store_bitmap(xxemul_win16 *process, const win16_dib_layout *layo
 
 uint16_t win16_load_bitmap(xxemul_win16 *process, uint16_t instance, uint32_t name)
 {
-    if (instance != win16_selector(process->instance_slot) || process->resource_status != XXEMUL_STATUS_OK) return 0u;
+    const win16_resources *resources = win16_module_resources(process, instance);
+    if (!resources) return 0u;
     const uint8_t *dib;
     size_t length;
     xxemul_status status;
     if (name >> 16u) {
         const char *text = win16_guest_string(process, name, NULL);
         if (!text) return 0u;
-        status = xxemul_win16_resources_named_slice(process->resources, WIN16_RT_BITMAP, text, &dib, &length);
-    } else status = xxemul_win16_resources_slice(process->resources, WIN16_RT_BITMAP, (uint16_t)name, &dib, &length);
+        status = xxemul_win16_resources_named_slice(resources, WIN16_RT_BITMAP, text, &dib, &length);
+    } else status = xxemul_win16_resources_slice(resources, WIN16_RT_BITMAP, (uint16_t)name, &dib, &length);
     win16_dib_layout layout;
     if (status != XXEMUL_STATUS_OK || !parse_bitmap_header(dib, length, &layout) ||
         layout.colors > (length - layout.header_size) / layout.color_size) return 0u;
     size_t prefix = layout.header_size + layout.colors * layout.color_size;
     if (layout.pixel_bytes > length - prefix) return 0u;
-    /* Each call creates its own GDI object while the task owns the immutable resource bytes. */
-    return store_bitmap(process, &layout, dib, NULL);
+    if (resources == process->resources) return store_bitmap(process, &layout, dib, NULL);
+    /* A GDI object loaded from a DLL can outlive that DLL's resource table. */
+    size_t bitmap_size = prefix + layout.pixel_bytes;
+    uint8_t *copy = malloc(bitmap_size);
+    if (!copy) return 0u;
+    memcpy(copy, dib, bitmap_size);
+    uint16_t handle = store_bitmap(process, &layout, copy, copy);
+    if (!handle) free(copy);
+    return handle;
 }
 
 static const win16_bitmap *get_bitmap(const xxemul_win16 *process, uint16_t handle)
@@ -321,6 +330,18 @@ static const win16_font *get_font(const xxemul_win16 *process, uint16_t handle)
     return font->active ? font : NULL;
 }
 
+static uint16_t store_font(xxemul_win16 *process, const uint8_t *logfont)
+{
+    for (unsigned index = 0; index < WIN16_FONT_COUNT; ++index) {
+        win16_font *font = &process->fonts[index];
+        if (font->active) continue;
+        memcpy(font->logfont, logfont, WIN16_LOGFONT_SIZE);
+        font->active = 1u;
+        return (uint16_t)(WIN16_FONT_FIRST + index);
+    }
+    return 0u;
+}
+
 static xxemul_status create_font(xxemul_win16 *process, const uint8_t *args, uint32_t *value)
 {
     enum { FACE_OFFSET = 18, FACE_CAPACITY = WIN16_LOGFONT_SIZE - FACE_OFFSET };
@@ -333,20 +354,14 @@ static xxemul_status create_font(xxemul_win16 *process, const uint8_t *args, uin
         if (face_length >= FACE_CAPACITY) face_length = FACE_CAPACITY - 1u;
     }
 
-    for (unsigned index = 0; index < WIN16_FONT_COUNT; ++index) {
-        win16_font *font = &process->fonts[index];
-        if (font->active) continue;
-        /* Pascal pushes the face pointer last. The LOGFONT stores the five signed
-         * words first, followed by the low bytes of the eight word-sized flags. */
-        for (unsigned field = 0; field < 5u; ++field)
-            win16_put16(font->logfont + 2u * field, win16_u16(args + 28u - 2u * field));
-        for (unsigned field = 0; field < 8u; ++field)
-            font->logfont[10u + field] = args[18u - 2u * field];
-        if (face_length) memcpy(font->logfont + FACE_OFFSET, face, face_length);
-        font->active = 1u;
-        *value = WIN16_FONT_FIRST + index;
-        break;
-    }
+    uint8_t logfont[WIN16_LOGFONT_SIZE] = {0};
+    /* Pascal pushes the face pointer last. Match the packed LOGFONT layout. */
+    for (unsigned field = 0; field < 5u; ++field)
+        win16_put16(logfont + 2u * field, win16_u16(args + 28u - 2u * field));
+    for (unsigned field = 0; field < 8u; ++field)
+        logfont[10u + field] = args[18u - 2u * field];
+    if (face_length) memcpy(logfont + FACE_OFFSET, face, face_length);
+    *value = store_font(process, logfont);
     return XXEMUL_STATUS_OK;
 }
 
@@ -841,7 +856,7 @@ static uint32_t brush_argb(const xxemul_win16 *process, const win16_dc *dc, uint
     if (handle < WIN16_SOLID_BRUSH_FIRST || handle >= WIN16_SOLID_BRUSH_FIRST + sizeof(process->solid_brush_colors) / sizeof(*process->solid_brush_colors))
         return 0u;
     unsigned index = handle - WIN16_SOLID_BRUSH_FIRST;
-    if (!(process->solid_brushes_in_use & (1u << index))) return 0u;
+    if (!(process->solid_brushes_in_use & (1u << index)) || (process->hollow_brushes & (1u << index))) return 0u;
     return dc_color_argb(process, dc, process->solid_brush_colors[index]);
 }
 
@@ -1289,6 +1304,11 @@ xxemul_status win16_gdi_dc_api(xxemul_win16 *process, uint16_t ordinal, const ui
     *value = 0u;
     if (ordinal == CREATE_DC) return create_display_dc(process, args, value);
     if (ordinal == CREATE_FONT) return create_font(process, args, value);
+    if (ordinal == CREATE_FONT_INDIRECT) {
+        const uint8_t *logfont = win16_guest_pointer(process, win16_u32(args), WIN16_LOGFONT_SIZE, 0);
+        if (logfont) *value = store_font(process, logfont);
+        return XXEMUL_STATUS_OK;
+    }
     if (ordinal == CREATE_PEN) { *value = create_pen(process, args); return XXEMUL_STATUS_OK; }
     if (ordinal == CREATE_BITMAP)
         return create_bitmap(process, (int16_t)win16_u16(args + 10u), (int16_t)win16_u16(args + 8u),

@@ -112,6 +112,10 @@ function(_xxemul_add_xxfclib)
     endif()
     set(XXFC_BUILD_TESTS OFF)
     set(XXFC_BUILD_SAMPLES OFF)
+    if("windows" IN_LIST _xxemul_platforms)
+        # File-version APIs read PE resources without loading the target image.
+        set(XXFC_ENABLE_STREAM_RESOURCES ON)
+    endif()
     if(NOT DEFINED XXFC_BUILD_PROFILE)
         if(_xxemul_full_profile)
             set(XXFC_BUILD_PROFILE full)
@@ -208,6 +212,7 @@ if(XXEMUL_ENABLE_WIN16)
     target_sources(xxemul PRIVATE src/platforms/win16/xxemul_win16_ne.c
         src/platforms/win16/xxemul_win16.c src/platforms/win16/xxemul_win16_exec.c
         src/platforms/win16/xxemul_win16_library.c
+        src/platforms/win16/xxemul_win16_dde.c
         src/platforms/win16/xxemul_win16_hooks.c
         src/platforms/win16/xxemul_win16_find.c src/platforms/win16/xxemul_win16_resources.c
         src/platforms/win16/xxemul_win16_dialogs.c src/platforms/win16/xxemul_win16_messages.c

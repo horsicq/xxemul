@@ -253,10 +253,25 @@ static int resource_key(uint16_t actual, const char *actual_name, uint16_t wante
     return !actual_name && actual == wanted;
 }
 
+static const char *normalize_resource_name(const char *text, uint16_t *ordinal)
+{
+    if (!text || text[0] != '#' || text[1] < '0' || text[1] > '9') return text;
+    uint32_t value = 0u;
+    for (const char *digit = text + 1u; *digit; ++digit) {
+        if (*digit < '0' || *digit > '9') return text;
+        value = value * 10u + (uint32_t)(*digit - '0');
+        if (value > UINT16_MAX) return text;
+    }
+    *ordinal = (uint16_t)(value & 0x7fffu);
+    return NULL;
+}
+
 uint16_t win16_resource_find(const win16_resources *resources, uint16_t type, const char *type_name,
                             uint16_t id, const char *name)
 {
     if (!resources) return 0u;
+    type_name = normalize_resource_name(type_name, &type);
+    name = normalize_resource_name(name, &id);
     for (size_t i = 0; i < resources->count; ++i) {
         const win16_resource *resource = &resources->entries[i];
         if (resource_key(resource->type, resource->type_name, type, type_name) &&
