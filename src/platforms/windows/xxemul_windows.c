@@ -1916,8 +1916,10 @@ static const char *const win_extra_export_names[] = {
     "GetTickCount64",
     "_lcreat",
     "_lwrite",
+    "_hwrite",
     "_lopen",
     "_lread",
+    "_hread",
     "_lclose",
     "_llseek",
     "OpenFile",
@@ -2758,9 +2760,9 @@ static uint8_t win_argument_count(const char *name)
     if (win_equal(name, "CopyFileA") || win_equal(name, "CopyFileW")) return 3u;
     if (win_equal(name, "SleepEx")) return 2u;
     if (win_equal(name, "_lcreat")) return 2u;
-    if (win_equal(name, "_lwrite")) return 3u;
+    if (win_equal(name, "_lwrite") || win_equal(name, "_hwrite")) return 3u;
     if (win_equal(name, "_lopen")) return 2u;
-    if (win_equal(name, "_lread") || win_equal(name, "_llseek")) return 3u;
+    if (win_equal(name, "_lread") || win_equal(name, "_hread") || win_equal(name, "_llseek")) return 3u;
     if (win_equal(name, "_lclose")) return 1u;
     if (win_equal(name, "OpenFile")) return 3u;
     if (win_equal(name, "FindFirstFileA") || win_equal(name, "FindFirstFileW") || win_equal(name, "FindNextFileA") || win_equal(name, "FindNextFileW")) return 2u;
@@ -5278,8 +5280,8 @@ static const char *win_export_owner(const char *name)
         return "user32.dll";
     if (win_prefix(name, "CreateFont") || win_equal(name, "GetObjectA") || win_equal(name, "GetObjectW") || win_equal(name, "DeleteObject")) return "gdi32.dll";
     if (win_equal(name, "InitCommonControls") || win_equal(name, "InitCommonControlsEx")) return "comctl32.dll";
-    if (win_equal(name, "_lcreat") || win_equal(name, "_lwrite")) return "kernel32.dll";
-    if (win_equal(name, "_lopen") || win_equal(name, "_lread") || win_equal(name, "_lclose") || win_equal(name, "_llseek")) return "kernel32.dll";
+    if (win_equal(name, "_lcreat") || win_equal(name, "_lwrite") || win_equal(name, "_hwrite")) return "kernel32.dll";
+    if (win_equal(name, "_lopen") || win_equal(name, "_lread") || win_equal(name, "_hread") || win_equal(name, "_lclose") || win_equal(name, "_llseek")) return "kernel32.dll";
     if (win_equal(name, "LoadBitmapA") || win_equal(name, "LoadBitmapW") || win_equal(name, "DialogBoxParamA")) return "user32.dll";
     if (win_equal(name, "KillTimer") || win_equal(name, "wsprintfA") || win_equal(name, "wsprintfW") || win_equal(name, "wvsprintfA") || win_equal(name, "wvsprintfW"))
         return "user32.dll";
@@ -12158,6 +12160,12 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
     if (strcmp(name, "OpenFile") == 0) return win_open_file_legacy(process, arg, result);
     if (strcmp(name, "_lopen") == 0) return win_legacy_open(process, arg, result);
     if (strcmp(name, "_lread") == 0) return win_legacy_read(process, arg, result);
+    if (strcmp(name, "_hread") == 0) {
+        if ((int32_t)arg[2] >= 0) return win_legacy_read(process, arg, result);
+        process->last_error = 87u;
+        *result = UINT32_MAX;
+        return XXEMUL_STATUS_OK;
+    }
     if (strcmp(name, "_llseek") == 0) {
         win_handle *handle = win_handle_at(process, arg[0]);
         int64_t position;
@@ -12184,6 +12192,12 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
     }
     if (strcmp(name, "_lcreat") == 0) return win_legacy_create(process, arg, result);
     if (strcmp(name, "_lwrite") == 0) return win_legacy_write(process, arg, result);
+    if (strcmp(name, "_hwrite") == 0) {
+        if ((int32_t)arg[2] >= 0) return win_legacy_write(process, arg, result);
+        process->last_error = 87u;
+        *result = UINT32_MAX;
+        return XXEMUL_STATUS_OK;
+    }
     if (strcmp(name, "GetLocaleInfoA") == 0 || strcmp(name, "GetLocaleInfoW") == 0) return win_locale_info(process, arg, win_suffix(name, "W"), result);
     if (win_equal(name, "EnumSystemLocalesW")) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     if (win_equal(name, "IsValidLocale")) {
