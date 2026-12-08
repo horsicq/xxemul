@@ -2555,6 +2555,9 @@ static int win_crt_api(const char *name)
 
 static uint8_t win_argument_count(const char *name)
 {
+    if (win_equal(name, "RegisterServiceProcess")) return 2u;
+    if (win_equal(name, "EnumDisplayDevicesA") || win_equal(name, "EnumDisplayDevicesW")) return 4u;
+    if (win_equal(name, "MessageBoxExA") || win_equal(name, "MessageBoxExW")) return 5u;
     if (win_equal(name, "_isnan")) return 1u;
     if (win_equal(name, "ImmAssociateContext")) return 2u;
     if (win_equal(name, "_setjmp3") || win_equal(name, "longjmp")) return 2u;
@@ -13561,7 +13564,28 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         *result = UINT64_MAX;
         return XXEMUL_STATUS_OK;
     }
-    if (strcmp(name, "MessageBoxA") == 0 || strcmp(name, "MessageBoxW") == 0) {
+    if (strcmp(name, "EnumDisplayDevicesA") == 0 || strcmp(name, "EnumDisplayDevicesW") == 0) {
+        uint8_t data[840];
+        uint64_t cb;
+        const char *dev = "\\\\.\\DISPLAY1", *desc = "xxemul virtual display";
+        size_t i, width = win_suffix(name, "W") ? 2u : 1u;
+        size_t size = width == 2u ? 840u : 424u;
+        size_t desc_off = width == 2u ? 68u : 36u;
+        size_t flags_off = width == 2u ? 324u : 164u;
+        *result = 0u;
+        if (arg[0] != 0u || arg[1] != 0u || arg[2] == 0u) return XXEMUL_STATUS_OK;
+        if (!win_load(process, arg[2], 4u, &cb)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        if (cb < size) return XXEMUL_STATUS_OK;
+        memset(data, 0, size);
+        data[0] = (uint8_t)size; data[1] = (uint8_t)(size >> 8);
+        for (i = 0; dev[i]; ++i) data[4u + i * width] = (uint8_t)dev[i];
+        for (i = 0; desc[i]; ++i) data[desc_off + i * width] = (uint8_t)desc[i];
+        data[flags_off] = 5u; /* attached to desktop, primary */
+        if (!win_write(process, arg[2], data, size)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        *result = 1u;
+        return XXEMUL_STATUS_OK;
+    }
+    if (strcmp(name, "MessageBoxA") == 0 || strcmp(name, "MessageBoxW") == 0 || strcmp(name, "MessageBoxExA") == 0 || strcmp(name, "MessageBoxExW") == 0) {
         char message[1024], caption[256], line[1320];
         size_t index, length;
         int wide = win_suffix(name, "W");
@@ -14705,8 +14729,13 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
     if (strcmp(name, "GetEnvironmentVariableA") == 0 || strcmp(name, "GetEnvironmentVariableW") == 0 || strcmp(name, "SetEnvironmentVariableA") == 0 ||
         strcmp(name, "SetEnvironmentVariableW") == 0)
         return win_environment_call(process, name, arg, result);
-    if (strcmp(name, "GetEnvironmentStringsA") == 0) {
+    if (strcmp(name, "GetEnvironmentStringsA") == 0 || strcmp(name, "GetEnvironmentStrings") == 0) {
         *result = process->environment_a;
+        return XXEMUL_STATUS_OK;
+    }
+    if (strcmp(name, "RegisterServiceProcess") == 0) {
+        /* This Windows 9x process registration has no host side effect. */
+        *result = 1u;
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "GetEnvironmentStringsW") == 0) {
