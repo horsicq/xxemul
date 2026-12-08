@@ -105,7 +105,7 @@ xxemul *xxemul_create_dos_at(xxemul_dos_format format, const void *image, size_t
         }
         return NULL;
     }
-    xxemul_video_clear(emulator);
+    (void)xxemul_video_set_mode(emulator, 3u);
     if (status != NULL) {
         *status = XXEMUL_STATUS_OK;
     }

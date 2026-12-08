@@ -20,11 +20,9 @@ struct xxemul_vga_planar {
     uint8_t sequencer[5];
     uint8_t graphics[9];
     uint8_t crtc[0x19];
-    uint8_t attribute[0x15];
     uint8_t sequencer_index;
     uint8_t graphics_index;
     uint8_t crtc_index;
-    uint8_t attribute_index, attribute_data;
     uint8_t miscellaneous;
 };
 
@@ -125,14 +123,16 @@ static void synchronize_vram(xxemul *emulator, int to_planes)
     }
 }
 
-static xxemul_vga_scanout scanout_256(const xxemul_vga_planar *vga)
+static xxemul_vga_scanout scanout_256(const xxemul *emulator)
 {
+    const xxemul_vga_planar *vga = emulator->vga_planar;
+    const uint8_t *attribute = emulator->vga_attribute.registers;
     const uint8_t *crtc = vga->crtc;
     const unsigned vertical_end = crtc[0x12] | ((crtc[0x07] & 0x02u) << 7u) | ((crtc[0x07] & 0x40u) << 3u);
     const unsigned line_compare = crtc[0x18] | ((crtc[0x07] & 0x10u) << 4u) | ((crtc[0x09] & 0x40u) << 3u);
     const unsigned scanline_repeat = ((crtc[0x09] & 0x1fu) + 1u) * ((crtc[0x09] & 0x80u) ? 2u : 1u);
     const unsigned address_unit = (crtc[0x14] & 0x40u) ? 4u : (crtc[0x17] & 0x40u) ? 1u : 2u;
-    const unsigned pan = (vga->attribute[0x13] & 0x07u) >> 1u;
+    const unsigned pan = (attribute[0x13] & 0x07u) >> 1u;
 
     /* Each character-clock group shifts four indexed pels. Display enable
      * limits visible width independently of the address counter's pitch. */
@@ -143,7 +143,7 @@ static xxemul_vga_scanout scanout_256(const xxemul_vga_planar *vga)
         .start = (((unsigned)crtc[0x0c] << 8u) | crtc[0x0d]) * address_unit,
         .split_row = (line_compare + scanline_repeat) / scanline_repeat,
         .pan = pan,
-        .hud_pan = vga->attribute[0x10] & 0x20u ? 0u : pan,
+        .hud_pan = attribute[0x10] & 0x20u ? 0u : pan,
         .byte_pan = (crtc[0x08] >> 5u) & 3u
     };
 }
@@ -164,7 +164,7 @@ static uint8_t *scanout_256_pixel(xxemul_vga_planar *vga, const xxemul_vga_scano
 void xxemul_dos_video_dimensions(const xxemul *emulator, unsigned *width, unsigned *height)
 {
     if (unchained_256(emulator)) {
-        const xxemul_vga_scanout scanout = scanout_256(emulator->vga_planar);
+        const xxemul_vga_scanout scanout = scanout_256(emulator);
         *width = scanout.width;
         *height = scanout.height;
     } else if (emulator->video_mode == XXEMUL_VGA_256_MODE) {
@@ -196,7 +196,6 @@ xxemul_status xxemul_video_set_mode(xxemul *emulator, uint8_t selection)
         xx_mem_zero(vga->latch, sizeof(vga->latch));
         xx_mem_zero(vga->sequencer, sizeof(vga->sequencer));
         xx_mem_zero(vga->graphics, sizeof(vga->graphics));
-        xx_mem_zero(vga->attribute, sizeof(vga->attribute));
         xx_mem_zero(vga->crtc, sizeof(vga->crtc));
         vga->sequencer[0] = 3u;
         vga->sequencer[1] = 1u;
@@ -208,13 +207,10 @@ xxemul_status xxemul_video_set_mode(xxemul *emulator, uint8_t selection)
         vga->sequencer_index = 0u;
         vga->graphics_index = 0u;
         vga->crtc_index = 0u;
-        vga->attribute_index = 0u;
-        vga->attribute_data = 0u;
         vga->miscellaneous = 0x63u;
         if (mode == XXEMUL_VGA_256_MODE) {
             vga->sequencer[4] |= XXEMUL_VGA_CHAIN4;
             vga->graphics[5] = 0x40u;
-            vga->attribute[0x10] = 0x41u;
             memcpy(vga->crtc, vga_256_crtc, sizeof(vga_256_crtc));
         }
         if (selection & 0x80u) {
@@ -223,6 +219,8 @@ xxemul_status xxemul_video_set_mode(xxemul *emulator, uint8_t selection)
         }
     }
     emulator->video_mode = mode;
+    emulator->vga_attribute = (xxemul_vga_attribute){.address = 0x20u};
+    if (mode == XXEMUL_VGA_256_MODE) emulator->vga_attribute.registers[0x10] = 0x41u;
     emulator->vga_dac.initialized = 0;
     emulator->cursor_row = 0u;
     emulator->cursor_column = 0u;
@@ -263,7 +261,7 @@ xxemul_status xxemul_video_pixel(xxemul *emulator, unsigned x, unsigned y, uint8
     } else if (emulator->video_mode == XXEMUL_VGA_256_MODE) {
         uint8_t *pixel;
         if (unchained_256(emulator)) {
-            const xxemul_vga_scanout scanout = scanout_256(emulator->vga_planar);
+            const xxemul_vga_scanout scanout = scanout_256(emulator);
             if (x >= scanout.width || y >= scanout.height) return XXEMUL_STATUS_ADDRESS_FAULT;
             pixel = scanout_256_pixel(emulator->vga_planar, &scanout, x, y);
         } else {
@@ -342,8 +340,6 @@ int xxemul_vga_planar_transfer(xxemul *emulator, uint32_t physical, void *buffer
 static uint8_t *indexed_register(xxemul_vga_planar *vga, uint16_t port)
 {
     switch (port) {
-        case 0x3c0u: return &vga->attribute_index;
-        case 0x3c1u: return (vga->attribute_index & 0x1fu) < sizeof(vga->attribute) ? &vga->attribute[vga->attribute_index & 0x1fu] : NULL;
         case 0x3c4u: return &vga->sequencer_index;
         case 0x3c5u: return vga->sequencer_index < sizeof(vga->sequencer) ? &vga->sequencer[vga->sequencer_index] : NULL;
         case 0x3ccu: return &vga->miscellaneous;
@@ -359,7 +355,7 @@ static uint8_t *indexed_register(xxemul_vga_planar *vga, uint16_t port)
 
 void xxemul_vga_reset_attribute_index(xxemul *emulator)
 {
-    if (emulator->vga_planar) emulator->vga_planar->attribute_data = 0;
+    emulator->vga_attribute.data_phase = 0u;
 }
 
 static xxemul_vga_planar *graphics_vga(xxemul *emulator)
@@ -378,6 +374,16 @@ static void advance_dac(uint8_t *index, uint8_t *channel)
 int xxemul_vga_port_in(xxemul *emulator, uint16_t port, uint8_t *value)
 {
     const uint8_t *reg;
+    const xxemul_vga_attribute *attribute = &emulator->vga_attribute;
+    if (port == 0x3c0u) {
+        *value = attribute->address;
+        return 1;
+    }
+    if (port == 0x3c1u) {
+        unsigned index = attribute->address & 0x1fu;
+        *value = index < sizeof(attribute->registers) ? attribute->registers[index] : 0u;
+        return 1;
+    }
     if (port >= 0x3c6u && port <= 0x3c9u) {
         xxemul_vga_dac *dac = vga_dac(emulator);
         if (port == 0x3c6u) *value = dac->mask;
@@ -424,18 +430,19 @@ int xxemul_vga_port_out(xxemul *emulator, uint16_t port, uint8_t value)
         }
         return 1;
     }
-    xxemul_vga_planar *vga = graphics_vga(emulator);
-    if (!vga) return 0;
     if (port == 0x3c0u) {
-        if (vga->attribute_data) {
-            unsigned index = vga->attribute_index & 0x1fu;
-            if (index < sizeof(vga->attribute)) vga->attribute[index] = value;
+        xxemul_vga_attribute *attribute = &emulator->vga_attribute;
+        if (attribute->data_phase) {
+            unsigned index = attribute->address & 0x1fu;
+            if (index < sizeof(attribute->registers)) attribute->registers[index] = value;
         } else {
-            vga->attribute_index = value & 0x3fu;
+            attribute->address = value & 0x3fu;
         }
-        vga->attribute_data ^= 1u;
+        attribute->data_phase ^= 1u;
         return 1;
     }
+    xxemul_vga_planar *vga = graphics_vga(emulator);
+    if (!vga) return 0;
     if (port == 0x3c2u) {
         vga->miscellaneous = value;
         return 1;
@@ -580,7 +587,7 @@ xxemul_status xxemul_display_render(xxemul *emulator, uint32_t *pixels, size_t s
     }
     if (unchained_256(emulator)) {
         xxemul_vga_planar *vga = emulator->vga_planar;
-        const xxemul_vga_scanout scanout = scanout_256(vga);
+        const xxemul_vga_scanout scanout = scanout_256(emulator);
         for (y = 0u; y < XXEMUL_DISPLAY_HEIGHT; ++y) {
             unsigned source_y = (unsigned)y * scanout.height / XXEMUL_DISPLAY_HEIGHT;
             for (x = 0u; x < XXEMUL_DISPLAY_WIDTH; ++x) {
@@ -774,7 +781,7 @@ xxemul_status xxemul_dos_publish_video(xxemul *emulator, xxemul_devices *devices
             frame.format = XXEMUL_VIDEO_INDEX8;
             if (unchained_256(emulator)) {
                 xxemul_vga_planar *vga = emulator->vga_planar;
-                const xxemul_vga_scanout scanout = scanout_256(vga);
+                const xxemul_vga_scanout scanout = scanout_256(emulator);
                 uint8_t *scratch = xxemul_devices_video_scratch(devices, (size_t)scanout.width * scanout.height);
                 if (!scratch) return XXEMUL_STATUS_OUT_OF_MEMORY;
                 frame.width = scanout.width;

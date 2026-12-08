@@ -139,6 +139,11 @@ typedef struct xxemul_dos_mouse {
     xxemul_video_cursor shape;
 } xxemul_dos_mouse;
 
+typedef struct xxemul_vga_attribute {
+    uint8_t registers[0x15];
+    uint8_t address, data_phase;
+} xxemul_vga_attribute;
+
 typedef struct xxemul_vga_dac {
     uint32_t colors[256];
     uint8_t initialized, mask, reading;
@@ -181,6 +186,7 @@ struct xxemul {
     uint8_t exit_code;
     uint8_t video_mode;
     xxemul_vga_planar *vga_planar;
+    xxemul_vga_attribute vga_attribute;
     xxemul_vga_dac vga_dac;
     uint8_t cursor_row;
     uint8_t cursor_column;
