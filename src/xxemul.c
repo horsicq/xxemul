@@ -600,6 +600,15 @@ xxemul_status xxemul_windows_set_guest_administrator(xxemul *emulator, int enabl
     return XXEMUL_STATUS_OK;
 }
 
+xxemul_status xxemul_windows_set_native_amd64(xxemul *emulator, int enabled)
+{
+    if (!emulator || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!XXEMUL_ENABLE_WINDOWS || !emulator->windows || emulator->arch != XXEMUL_ARCH_X86)
+        return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    emulator->windows_native_amd64 = enabled != 0;
+    return XXEMUL_STATUS_OK;
+}
+
 xxemul_status xxemul_windows_export_registry(xxemul *emulator, const char *guest_directory)
 {
     if (!emulator || !guest_directory || !*guest_directory || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;

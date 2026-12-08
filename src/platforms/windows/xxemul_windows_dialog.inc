@@ -426,6 +426,7 @@ static int win_dialog_api(xxemul_windows *p,const char *name,const uint64_t *arg
     if (!modeless && !indirect && !win_equal(name,"DialogBoxParamA") && !win_equal(name,"DialogBoxParamW")) return 0;
 
     uint64_t address = arg[1], instance = arg[0] ? arg[0] : p->image_base, event = 0;
+    uint64_t parent = arg[2] == WIN_DESKTOP_HWND ? 0u : arg[2];
     uint32_t size = 0x10000u;
     int wide = win_suffix(name,"W");
     *status = XXEMUL_STATUS_OK;
@@ -434,7 +435,7 @@ static int win_dialog_api(xxemul_windows *p,const char *name,const uint64_t *arg
         *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         return 1;
     }
-    if (arg[2] && !win_hwnd_at(p, arg[2])) {
+    if (parent && !win_hwnd_at(p, parent)) {
         p->last_error = 1400u;
         *result = 0u;
         return 1;
@@ -473,7 +474,7 @@ static int win_dialog_api(xxemul_windows *p,const char *name,const uint64_t *arg
     win_dialog_plan *plan = win_dialog_parse(p, address, size, instance, status);
     if (!plan) return 1;
     plan->instance = instance;
-    plan->parent = arg[2];
+    plan->parent = parent;
     if (!modeless) {
         event = win_create_sync(p, WIN_HANDLE_EVENT, 1, 0, 0);
         if (!event) {

@@ -435,6 +435,10 @@ XXEMUL_API xxemul_status xxemul_windows_set_registry_file(xxemul *emulator, cons
  * executing the guest. The standard profile is the default. Windows child
  * processes inherit the profile. Host privileges are unaffected. */
 XXEMUL_API xxemul_status xxemul_windows_set_guest_administrator(xxemul *emulator, int enabled);
+/** Model an AMD64 system for Windows guest architecture queries. A 32-bit
+ * x86 process still executes x86 code. Windows child processes inherit the
+ * setting. Call after xxemul_start_process and before executing the guest. */
+XXEMUL_API xxemul_status xxemul_windows_set_native_amd64(xxemul *emulator, int enabled);
 /** Save the shared Windows session registry as Registry.ini in an existing
  * guest C: directory. The UTF-8 destination must stay inside the guest working
  * directory. This also exports an empty registry and preserves an existing

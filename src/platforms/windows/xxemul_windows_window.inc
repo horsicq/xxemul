@@ -1796,11 +1796,10 @@ static int win_window_stock_listbox(const win_gui_object *list)
 }
 
 static int win_window_listbox_message(xxemul_windows *process, win_gui_object *list, const uint64_t *arg,
-                                      int wide, uint64_t *result, xxemul_status *status)
+                                      int wide, int combo, uint64_t *result, xxemul_status *status)
 {
     uint32_t message = (uint32_t)arg[1];
     uint32_t index = (uint32_t)arg[2];
-    int combo = !win_window_stock_listbox(list);
     int has_strings = !(list->style & 0x30u) || (list->style & (combo ? 0x0200u : 0x0040u));
     switch (message) {
     case 0x0180u: /* LB_ADDSTRING */
@@ -1980,7 +1979,7 @@ static int win_window_combobox_message(xxemul_windows *process, win_gui_object *
     case 0x0158u: args[1] = 0x01a2u; break; /* CB_FINDSTRINGEXACT */
     default: return 0;
     }
-    return win_window_listbox_message(process, object, args, wide, result, status);
+    return win_window_listbox_message(process, object, args, wide, 1, result, status);
 }
 
 static int win_window_listbox_try_step(xxemul_windows *process, xxemul_step_info *info, xxemul_status *status)
@@ -1997,7 +1996,9 @@ static int win_window_listbox_try_step(xxemul_windows *process, xxemul_step_info
      * registered name and atom differ from those of the stock ListBox. */
     win_gui_object *list = win_hwnd_at(process, arguments[0]);
     *status = XXEMUL_STATUS_OK;
-    if (!list || !win_window_listbox_message(process, list, arguments, wide, &result, status)) {
+    /* A guest subclass calling the stock procedure uses ListBox styles,
+     * even if its registered class is named something else. */
+    if (!list || !win_window_listbox_message(process, list, arguments, wide, 0, &result, status)) {
         uint64_t fallback = win_resolve_entry(process, "user32.dll", wide ? "DefWindowProcW" : "DefWindowProcA", NULL);
         if (!fallback) {
             *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
@@ -2279,7 +2280,7 @@ static int win_window_call(xxemul_windows *p,const char *name,const uint64_t *ar
         }
         if (win_window_progress_message(o, (uint32_t)arg[1], arg[2], arg[3], result)) return 1;
         if (win_window_button_message(o, (uint32_t)arg[1], arg[2], result)) return 1;
-        if (win_window_stock_listbox(o) && win_window_listbox_message(p, o, arg, win_suffix(name, "W"), result, status)) return 1;
+        if (win_window_stock_listbox(o) && win_window_listbox_message(p, o, arg, win_suffix(name, "W"), 0, result, status)) return 1;
         if ((uint32_t)arg[1] == 0x00f5u && win_window_stock_button(o)) { /* BM_CLICK */
             (void)win_window_button_notify(p, o);
             return 1;

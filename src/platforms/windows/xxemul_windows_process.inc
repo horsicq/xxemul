@@ -389,6 +389,7 @@ static xxemul_status win_start_guest_process(xxemul_windows *process, const uint
     status=xxemul_start_process(emulator,format,host,process->working_directory,(int)argc,argv);
     if(status!=XXEMUL_STATUS_OK) {xxemul_destroy(emulator);process->last_error=193u;return XXEMUL_STATUS_OK;}
     emulator->windows_guest_administrator=process->emulator->windows_guest_administrator;
+    emulator->windows_native_amd64 = process->emulator->windows_native_amd64;
     child_process=emulator->windows;
     child_process->device_enabled=process->device_enabled;
     child_process->startup_flags=(uint32_t)startup_flags;

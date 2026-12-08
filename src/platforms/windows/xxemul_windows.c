@@ -2225,6 +2225,7 @@ static const char *const win_extra_export_names[] = {
     "_wfopen",
     "_write",
     "_wstat64",
+    "_wstati64",
     "calloc",
     "clearerr",
     "clock",
@@ -2234,6 +2235,7 @@ static const char *const win_extra_export_names[] = {
     "ferror",
     "fflush",
     "fgetc",
+    "fgetpos",
     "fgets",
     "fopen",
     "fputc",
@@ -2241,6 +2243,7 @@ static const char *const win_extra_export_names[] = {
     "fread",
     "free",
     "fseek",
+    "fsetpos",
     "ftell",
     "fwrite",
     "getc",
@@ -2309,6 +2312,7 @@ static const char *const win_extra_export_names[] = {
     "wcschr",
     "wcscmp",
     "wcscpy",
+    "wcscat",
     "wcslen",
     "wcsncpy",
     "wcsnlen",
@@ -2514,6 +2518,7 @@ static const char *const win_crt_names[] = {"_mbscmp",
                                             "wcstoul",
                                             "wcschr",
                                             "wcscpy",
+                                            "wcscat",
                                             "wcsncpy",
                                             "wcsstr",
                                             "_wcsdup",
@@ -2586,7 +2591,7 @@ static uint8_t win_argument_count(const char *name)
     if (strcmp(name, "??2@YAPAXI@Z") == 0 || strcmp(name, "??3@YAXPAX@Z") == 0) return 1u;
     if (win_equal(name, "strcat") || win_equal(name, "_strcmpi")) return 2u;
     if (win_equal(name, "_wcsdup")) return 1u;
-    if (win_equal(name, "wcschr") || win_equal(name, "wcscpy") || win_equal(name, "wcsstr")) return 2u;
+    if (win_equal(name, "wcschr") || win_equal(name, "wcscpy") || win_equal(name, "wcscat") || win_equal(name, "wcsstr")) return 2u;
     if (win_equal(name, "wcsncpy")) return 3u;
     if (win_equal(name, "LookupAccountSidA") || win_equal(name, "LookupAccountSidW")) return 7u;
     if (win_equal(name, "GetUserNameA") || win_equal(name, "GetUserNameW") || win_equal(name, "GetComputerNameA") || win_equal(name, "GetComputerNameW"))
@@ -2906,6 +2911,7 @@ static uint8_t win_argument_count(const char *name)
         win_equal(name, "_initterm") || win_equal(name, "_initterm_e") || win_equal(name, "setlocale") || win_equal(name, "calloc") || win_equal(name, "realloc") ||
         win_equal(name, "strchr") || win_equal(name, "strrchr") || win_equal(name, "strstr") || win_equal(name, "strcspn") || win_equal(name, "strcmp") ||
         win_equal(name, "_stricmp") || win_equal(name, "strcpy") || win_equal(name, "_stati64") || win_equal(name, "_stat64") || win_equal(name, "_fstati64") ||
+        win_equal(name, "_wstati64") || win_equal(name, "_wstat64") || win_equal(name, "fgetpos") || win_equal(name, "fsetpos") ||
         win_equal(name, "_fstat64") || win_equal(name, "_chmod") || win_equal(name, "LocalAlloc") || win_equal(name, "GlobalAlloc") ||
         win_equal(name, "SetConsoleCtrlHandler") || win_equal(name, "FindFirstFileA") || win_equal(name, "FindFirstFileW") || win_equal(name, "FindNextFileA") ||
         win_equal(name, "FindNextFileW") || win_equal(name, "GetFileInformationByHandle") || win_equal(name, "SysAllocStringLen") ||
@@ -12750,6 +12756,29 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         *result = UINT64_MAX;
         return XXEMUL_STATUS_OK;
     }
+    if (strcmp(name, "fgetpos") == 0 || strcmp(name, "fsetpos") == 0) {
+        uint64_t stride = word_size == 8u ? 48u : 32u;
+        uint64_t offset = arg[0] >= process->iob_address ? arg[0] - process->iob_address : UINT64_MAX;
+        size_t fd = (size_t)(offset / stride);
+        *result = UINT32_MAX;
+        if (offset >= WIN_MAX_CRT_FDS * stride || offset % stride != 0u)
+            return win_crt_errno(process, 9u);
+        xx_io_device *opened = win_handle_io(process, win_crt_handle(process, fd));
+        if (opened == NULL) return win_crt_errno(process, 9u);
+        if (strcmp(name, "fgetpos") == 0) {
+            int64_t position = xx_io_tell(opened);
+            if (position < 0) return win_crt_errno(process, 5u);
+            if (!win_store(process, arg[1], 8u, (uint64_t)position)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        } else {
+            uint64_t position;
+            if (!win_load(process, arg[1], 8u, &position)) return XXEMUL_STATUS_ADDRESS_FAULT;
+            if (position > INT64_MAX || xx_io_seek64(opened, (int64_t)position, SEEK_SET) != 0)
+                return win_crt_errno(process, 22u);
+            process->crt_fd_eof[fd] = 0;
+        }
+        *result = 0u;
+        return XXEMUL_STATUS_OK;
+    }
     if (strcmp(name, "_fullpath") == 0) {
         char rel[1024];
         char abs_path[2048];
@@ -12780,15 +12809,6 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         win_write(process, out_addr, abs_path, alen + 1);
         *result = out_addr;
         return XXEMUL_STATUS_OK;
-    }
-    if (strcmp(name, "_wstat64") == 0) {
-        char host_path[2048];
-        if (!win_guest_string(process, arg[0], text, sizeof(text), 1)) return XXEMUL_STATUS_ADDRESS_FAULT;
-        if (!win_guest_path(process, text, host_path, sizeof(host_path))) {
-            *result = UINT32_MAX;
-            return win_crt_errno(process, 2u);
-        }
-        return win_crt_store_stat(process, host_path, arg[1], 8u, WIN_CRT_STAT_EXTENDED, 0u, NULL, result);
     }
     if (strcmp(name, "_waccess") == 0) {
         char host_path[2048];
@@ -13259,9 +13279,10 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
     }
     int stat32 = win_equal(name, "_stat") && (win_equal(api->module, "crtdll.dll") ||
                  (word_size == 4u && win_equal(api->module, "msvcrt.dll")));
-    if (stat32 || strcmp(name, "_stati64") == 0 || strcmp(name, "_stat64") == 0) {
+    int stat_wide = strcmp(name, "_wstati64") == 0 || strcmp(name, "_wstat64") == 0;
+    if (stat32 || stat_wide || strcmp(name, "_stati64") == 0 || strcmp(name, "_stat64") == 0) {
         char host_path[2048];
-        if (!win_guest_string(process, arg[0], text, sizeof(text), 0)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        if (!win_guest_string(process, arg[0], text, sizeof(text), stat_wide)) return XXEMUL_STATUS_ADDRESS_FAULT;
         if (!win_guest_path(process, text, host_path, sizeof(host_path))) {
             *result = UINT32_MAX;
             return win_crt_errno(process, 2u);
@@ -13269,7 +13290,8 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         win_crt_stat_layout layout = WIN_CRT_STAT_EXTENDED;
         if (stat32) layout = win_equal(api->module, "crtdll.dll") ? WIN_CRT_STAT_CRTDLL : WIN_CRT_STAT_MSVCRT32;
         uint16_t drive = (uint16_t)((text[0] && text[1] == ':' && isalpha((unsigned char)text[0])) ? toupper((unsigned char)text[0]) - 'A' : 2u);
-        return win_crt_store_stat(process, host_path, arg[1], strcmp(name, "_stat64") == 0 ? 8u : word_size, layout, drive, NULL, result);
+        const uint8_t time_size = strcmp(name, "_stat64") == 0 || strcmp(name, "_wstat64") == 0 ? 8u : word_size;
+        return win_crt_store_stat(process, host_path, arg[1], time_size, layout, drive, NULL, result);
     }
     if (strcmp(name, "_unlink") == 0) {
         char host_path[2048];
@@ -15475,10 +15497,9 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
             process->last_error = 998u;
             return XXEMUL_STATUS_OK;
         }
-        /* Match GetSystemInfo/GetNativeSystemInfo: each guest models native
-         * Win32 or native Win64. This does not report the host architecture
-         * and does not claim cross-architecture WoW64 execution. */
-        if (!win_store(process, arg[1], 4u, 0u)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        const xxemul *target = child && child->emulator ? child->emulator : process->emulator;
+        int wow64 = target->windows_native_amd64 && target->mode == XXEMUL_MODE_X86_32;
+        if (!win_store(process, arg[1], 4u, (uint32_t)wow64)) return XXEMUL_STATUS_ADDRESS_FAULT;
         *result = 1u;
         return XXEMUL_STATUS_OK;
     }
@@ -15486,10 +15507,11 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         uint8_t bytes[48] = {0};
         int wide = word_size == 8u;
         size_t length = wide ? 48u : 36u;
-        /* The guest models native Win32/Win64, independently of the host.
-         * SYSTEM_INFO has three pointer-width fields before its DWORD tail. */
+        int amd64 = wide || (process->emulator->windows_native_amd64 &&
+                            strcmp(name, "GetNativeSystemInfo") == 0);
+        /* SYSTEM_INFO keeps the caller's pointer width for either query. */
         if (!arg[0] || !win_memory_span(process, arg[0], length)) return XXEMUL_STATUS_ADDRESS_FAULT;
-        win_put16(bytes, (uint16_t)(wide ? 9u : 0u));
+        win_put16(bytes, (uint16_t)(amd64 ? 9u : 0u));
         win_put32(bytes + 4u, 0x1000u);
         if (wide) {
             win_put64(bytes + 8u, UINT64_C(0x10000));
@@ -15501,7 +15523,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
             win_put32(bytes + 16u, 0xfu);
         }
         win_put32(bytes + (wide ? 32u : 20u), 4u);
-        win_put32(bytes + (wide ? 36u : 24u), wide ? 8664u : 586u);
+        win_put32(bytes + (wide ? 36u : 24u), amd64 ? 8664u : 586u);
         win_put32(bytes + (wide ? 40u : 28u), (uint32_t)WIN_ALLOCATION_GRANULARITY);
         win_put16(bytes + (wide ? 44u : 32u), 6u);
         if (!win_write(process, arg[0], bytes, length)) return XXEMUL_STATUS_ADDRESS_FAULT;
@@ -15638,13 +15660,14 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         strcmp(name, "_stricmp") == 0 || strcmp(name, "_strnicmp") == 0)
         return win_crt_compare_strings(process, arg[0], arg[1], (strcmp(name, "strncmp") == 0 || strcmp(name, "_strnicmp") == 0) ? arg[2] : UINT64_MAX,
                                        (name[0] == '_'), result);
-    if (strcmp(name, "strcat") == 0) {
+    if (strcmp(name, "strcat") == 0 || strcmp(name, "wcscat") == 0) {
+        uint8_t width = name[0] == 'w' ? 2u : 1u;
         uint64_t dest_len, src_len;
-        xxemul_status status = win_crt_string_length(process, arg[0], 1u, &dest_len);
+        xxemul_status status = win_crt_string_length(process, arg[0], width, &dest_len);
         if (status != XXEMUL_STATUS_OK) return status;
-        status = win_crt_string_length(process, arg[1], 1u, &src_len);
+        status = win_crt_string_length(process, arg[1], width, &src_len);
         if (status != XXEMUL_STATUS_OK) return status;
-        status = win_crt_copy(process, arg[0] + dest_len, arg[1], src_len + 1u);
+        status = win_crt_copy(process, arg[0] + dest_len * width, arg[1], (src_len + 1u) * width);
         if (status == XXEMUL_STATUS_OK) *result = arg[0];
         return status;
     }
