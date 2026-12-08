@@ -26,7 +26,7 @@ void xxemul_windows_destroy(xxemul_windows *process);
 /* Call before normal x86/ARM instruction decoding. A nonzero return means
  * the guest PC was a synthetic Windows API thunk and status is authoritative. */
 int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxemul_status *status);
-uint64_t xxemul_windows_run_byte_compare(xxemul_windows *process, uint64_t budget);
+uint64_t xxemul_windows_run_byte_loop(xxemul_windows *process, uint64_t budget);
 xxemul_status xxemul_windows_syscall(xxemul_windows *process, uint64_t *next_ip, xxemul_step_info *info);
 xxemul_status xxemul_windows_after_exit(xxemul_windows *process);
 /* A synthetic API thunk address (including a truncated x64 alias) dispatches

@@ -19039,62 +19039,38 @@ static xxemul_status win_thread_finish(xxemul_windows *process, uint32_t code, x
     return win_dll_thread_begin(process, 3u, code, info);
 }
 
-uint64_t xxemul_windows_run_byte_compare(xxemul_windows *process, uint64_t budget)
+static uint64_t win_run_equal_bytes(xxemul_windows *process, uint64_t budget, int bound_displacement)
 {
-    /* Pascal's scalar byte-match loop. At its back edge each iteration increments
-     * ECX, EAX and EDX, loads the comparison bound through [EBP+8], then compares
-     * BL=[EAX] with [EDX] and jumps back if equal. Leave the first exiting or
-     * faulting iteration to the interpreter. */
-    static const uint8_t loop[] = {0x41,0x40,0x42,0x8b,0x5d,0x08,0x3b,0x53,0xd8,0x73,0x06,0x8a,0x18,0x3a,0x1a,0x74,0xef};
     const uint64_t iteration_steps = 9u;
     xxemul *emulator = process->emulator;
     xxemul_x86_state *state = &emulator->x86;
-    uint64_t ip = state->ip;
     uint64_t frame = (uint32_t)state->gpr[XXEMUL_X86_RBP];
     uint64_t left = (uint32_t)state->gpr[XXEMUL_X86_RAX] + UINT64_C(1);
     uint64_t right = (uint32_t)state->gpr[XXEMUL_X86_RDX] + UINT64_C(1);
-    uint64_t context, end, steps;
-    size_t count, slot;
+    uint64_t context, bound, end;
+    size_t count;
     const uint8_t *a, *b;
 
-    if (budget < iteration_steps || ip < process->image_base || process->image_size < sizeof(loop) ||
-        ip - process->image_base > process->image_size - sizeof(loop) || !win_memory_span(process, ip, sizeof(loop)) ||
-        memcmp(emulator->region_data + (ip - emulator->region_address), loop, sizeof(loop)) ||
-        !xxemul_windows_memory_access(process, ip, sizeof(loop), 8u, 0)) return 0u;
-
-    /* The main image is separate from the synthetic thunk region. Run only
-     * when the normal Windows step has no pending loader, SEH or child work. */
-    if (!process->process_initialized || process->startup_pending || process->dll_depth || process->loader_lock_held ||
-        !process->threads[process->thread_current].notify_started || process->seh_depth ||
-        (process->process_return >= ip && process->process_return - ip < sizeof(loop)) ||
-        (process->thread_return >= ip && process->thread_return - ip < sizeof(loop)) || win_dll_uninitialized(process, &slot)) return 0u;
-    for (slot = 0u; slot < WIN_MAX_CHILDREN; ++slot) {
-        if (process->children[slot].active) return 0u;
-    }
-
-    if (left > UINT32_MAX || right > UINT32_MAX || frame > UINT32_MAX - 11u ||
+    if (budget < iteration_steps || left > UINT32_MAX || right > UINT32_MAX || frame > UINT32_MAX - 11u ||
         !xxemul_windows_memory_access(process, frame + 8u, 4u, 0u, 0) ||
-        !win_load(process, frame + 8u, 4u, &context) || context < 0x28u ||
-        !xxemul_windows_memory_access(process, context - 0x28u, 4u, 0u, 0) ||
-        !win_load(process, context - 0x28u, 4u, &end) || right >= end) return 0u;
+        !win_load(process, frame + 8u, 4u, &context)) return 0u;
+    bound = (uint32_t)(context + bound_displacement);
+    if (!xxemul_windows_memory_access(process, bound, 4u, 0u, 0) || !win_load(process, bound, 4u, &end) || right >= end) return 0u;
 
     /* Limit speculative reads to the current backed page of each operand. */
     count = 4096u - (size_t)(left & 4095u);
     if (count > 4096u - (right & 4095u)) count = (size_t)(4096u - (right & 4095u));
     if (count > end - right) count = (size_t)(end - right);
     if (count > budget / iteration_steps) count = (size_t)(budget / iteration_steps);
-    if (!xxemul_windows_memory_access(process, left, count, 0u, 0) ||
+    if (!win_memory_span(process, left, count) || !win_memory_span(process, right, count) ||
+        !xxemul_windows_memory_access(process, left, count, 0u, 0) ||
         !xxemul_windows_memory_access(process, right, count, 0u, 0)) return 0u;
 
     a = emulator->region_data + (left - emulator->region_address);
     b = emulator->region_data + (right - emulator->region_address);
     if (memcmp(a, b, count)) {
         size_t equal = 0u;
-        while (equal + 1u < count) {
-            size_t middle = equal + (count - equal) / 2u;
-            if (memcmp(a, b, middle)) count = middle;
-            else equal = middle;
-        }
+        while (equal < count && a[equal] == b[equal]) ++equal;
         count = equal;
         if (!count) return 0u;
     }
@@ -19105,7 +19081,81 @@ uint64_t xxemul_windows_run_byte_compare(xxemul_windows *process, uint64_t budge
     state->gpr[XXEMUL_X86_RBX] = (context & ~UINT64_C(0xff)) | a[count - 1u];
     /* Equal CMP sets ZF and PF, clears CF/AF/SF/OF and leaves other flags alone. */
     state->flags = (state->flags & ~UINT64_C(0x8d5)) | UINT64_C(0x46);
-    steps = count * iteration_steps;
+    return count * iteration_steps;
+}
+
+static uint64_t win_run_zero_bytes(xxemul_windows *process, uint64_t budget)
+{
+    const uint64_t iteration_steps = 8u;
+    xxemul *emulator = process->emulator;
+    xxemul_x86_state *state = &emulator->x86;
+    uint64_t input = (uint32_t)state->gpr[XXEMUL_X86_RAX];
+    uint32_t remaining = (uint32_t)state->gpr[XXEMUL_X86_RDX];
+    uint64_t frame = (uint32_t)state->gpr[XXEMUL_X86_RBP], total;
+    size_t count, limit = 4096u - (size_t)(input & 4095u);
+    const uint8_t *bytes;
+    unsigned parity = 0u;
+
+    if (budget < iteration_steps || remaining <= 1u || frame < 4u) return 0u;
+    if (limit >= remaining) limit = remaining - 1u; /* The last iteration exits. */
+    if (limit > budget / iteration_steps) limit = (size_t)(budget / iteration_steps);
+    if (limit > UINT32_MAX - input) limit = (size_t)(UINT32_MAX - input);
+    if (!limit || !win_memory_span(process, input, limit) || !xxemul_windows_memory_access(process, input, limit, 0u, 0) ||
+        !xxemul_windows_memory_access(process, frame - 4u, 4u, 0u, 0) ||
+        !xxemul_windows_memory_access(process, frame - 4u, 4u, 1u, 0) ||
+        (frame - 4u < input + limit && frame > input) ||
+        (frame - 4u < state->ip + 0x42u && frame > state->ip) ||
+        !win_load(process, frame - 4u, 4u, &total)) return 0u;
+
+    bytes = emulator->region_data + (input - emulator->region_address);
+    for (count = 0u; count < limit && !bytes[count]; ++count) {}
+    if (!count) return 0u;
+    if (!win_store(process, frame - 4u, 4u, (uint32_t)(total + 7u * count))) return 0u;
+
+    remaining -= (uint32_t)count;
+    state->gpr[XXEMUL_X86_RAX] = input + count;
+    state->gpr[XXEMUL_X86_RDX] = remaining;
+    for (uint8_t value = (uint8_t)remaining; value; value >>= 1u) parity ^= value & 1u;
+    /* The back edge tests the new, nonzero EDX. */
+    state->flags = (state->flags & ~UINT64_C(0x8d5)) | 2u | (parity ? 0u : 4u) | (remaining >> 31u ? 0x80u : 0u);
+    return count * iteration_steps;
+}
+
+uint64_t xxemul_windows_run_byte_loop(xxemul_windows *process, uint64_t budget)
+{
+    /* Recognize two compiler-emitted byte loops by their instructions. The
+     * interpreter handles unmatched instructions, faults and loop exits. */
+    static const uint8_t compare_head[] = {0x41,0x40,0x42,0x8b,0x5d,0x08,0x3b,0x53};
+    static const uint8_t compare_tail[] = {0x73,0x06,0x8a,0x18,0x3a,0x1a,0x74,0xef};
+    static const uint8_t zero_head[] = {0x80,0x38,0,0x75,6,0x83,0x45,0xfc,7,0xeb,0x31};
+    static const uint8_t zero_tail[] = {0x40,0x4a,0x85,0xd2,0x77,0xbe};
+    xxemul *emulator = process->emulator;
+    uint64_t ip = emulator->x86.ip, steps;
+    size_t remaining, span, slot;
+    const uint8_t *code;
+    int compare;
+
+    if (budget < 8u || ip < process->image_base || ip - process->image_base >= process->image_size) return 0u;
+    remaining = (size_t)(process->image_size - (ip - process->image_base));
+    if (!win_memory_span(process, ip, 17u) || remaining < 17u) return 0u;
+    code = emulator->region_data + (ip - emulator->region_address);
+    compare = !memcmp(code, compare_head, sizeof(compare_head)) && !memcmp(code + 9u, compare_tail, sizeof(compare_tail));
+    span = compare ? 17u : 0x42u;
+    if (!compare && (remaining < span || !win_memory_span(process, ip, span) || memcmp(code, zero_head, sizeof(zero_head)) ||
+                     memcmp(code + 0x3cu, zero_tail, sizeof(zero_tail)))) return 0u;
+    if (!xxemul_windows_memory_access(process, ip, span, 8u, 0)) return 0u;
+
+    /* The main image is separate from the synthetic thunk region. Run only
+     * when the normal Windows step has no pending loader, SEH or child work. */
+    if (!process->memory_pages || !process->process_initialized || process->startup_pending || process->dll_depth || process->loader_lock_held ||
+        !process->threads[process->thread_current].notify_started || process->seh_depth ||
+        (process->process_return >= ip && process->process_return - ip < span) ||
+        (process->thread_return >= ip && process->thread_return - ip < span) || win_dll_uninitialized(process, &slot)) return 0u;
+    for (slot = 0u; slot < WIN_MAX_CHILDREN; ++slot) {
+        if (process->children[slot].active) return 0u;
+    }
+    steps = compare ? win_run_equal_bytes(process, budget, (int8_t)code[8]) : win_run_zero_bytes(process, budget);
+    if (!steps) return 0u;
     emulator->x86_tsc += steps;
     process->tick_clock += steps;
     process->child_tick += (uint32_t)steps;

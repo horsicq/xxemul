@@ -391,7 +391,7 @@ if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests AND (NOT _xxemul_f
 endif()
 
 if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests AND _xxemul_full_profile AND XXEMUL_CDISASM_EXTRA_OPCODES)
-    foreach(component seh seh_arm restore_records process_structures process_structures_unit unwind64 unwind_arm context)
+    foreach(component seh seh_arm restore_records process_structures process_structures_unit unwind64 unwind_arm context byte_compare)
         if((component STREQUAL "seh" OR component STREQUAL "seh_arm" OR component STREQUAL "restore_records" OR component STREQUAL "process_structures") OR NOT (WIN32 AND BUILD_SHARED_LIBS))
             add_executable(xxemul_windows_${component}_tests tests/test_windows_${component}.c)
             target_compile_features(xxemul_windows_${component}_tests PRIVATE c_std_11)
