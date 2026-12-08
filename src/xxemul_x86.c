@@ -656,6 +656,7 @@ static uint8_t xxemul_x86_dos_rom_vector(uint64_t offset)
     switch (offset) {
         case XXEMUL_DOS_INT21_THUNK_OFFSET: return 0x21u;
         case XXEMUL_DOS_INT10_THUNK_OFFSET: return 0x10u;
+        case XXEMUL_DOS_INT11_THUNK_OFFSET: return 0x11u;
         case XXEMUL_DOS_INT15_THUNK_OFFSET: return 0x15u;
         case XXEMUL_DOS_INT16_THUNK_OFFSET: return 0x16u;
         case XXEMUL_DOS_INT2F_THUNK_OFFSET: return 0x2fu;

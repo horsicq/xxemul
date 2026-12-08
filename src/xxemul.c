@@ -1171,6 +1171,16 @@ xxemul_status xxemul_run(xxemul *emulator, uint64_t instruction_limit, uint64_t 
         return XXEMUL_STATUS_INVALID_ARGUMENT;
     }
     while (executed < instruction_limit) {
+#if XXEMUL_ENABLE_WINDOWS && XXEMUL_ENABLE_X86
+        if (emulator->windows && emulator->mode == XXEMUL_MODE_X86_32 && !emulator->halted &&
+            !emulator->memory_hook && !emulator->debug_traps && !(emulator->x86_debug[5] & 0xffu) && !(emulator->x86.flags & 0x10100u)) {
+            uint64_t batched = xxemul_windows_run_byte_compare(emulator->windows, instruction_limit - executed);
+            if (batched) {
+                executed += batched;
+                continue;
+            }
+        }
+#endif
         status = xxemul_step(emulator, &info);
         if (status == XXEMUL_STATUS_OK || (status == XXEMUL_STATUS_HALTED && info.size != 0u)) {
             ++executed;

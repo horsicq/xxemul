@@ -38,6 +38,7 @@
 #define DOS_MAX_SEARCHES 16u
 #define DOS_CF UINT64_C(1)
 #define DOS_NULL_DEVICE_INFO 0x80c4u
+#define DOS_PRINTER_DEVICE_INFO 0x80c0u
 #define DOS_SFT_SEGMENT 0x0600u
 #define DOS_SFT_TABLE_PARAGRAPHS 0x0040u
 #define DOS_SFT_ENTRIES_PER_TABLE 16u
@@ -56,6 +57,7 @@ static uint16_t dos_word(const uint8_t *p);
 
 typedef struct dos_handle {
     xx_io_device *device;
+    uint16_t device_info;
     uint8_t access;
     char *host_path;
     uint8_t no_inherit;
@@ -394,13 +396,19 @@ static uint16_t dos_resolve(const dos_session *session, const char *guest, char 
 
 static void dos_sft_update(xxemul *emulator, const dos_session *session, uint16_t handle);
 
-static int dos_is_null_device(const char *relative)
+static uint16_t dos_character_device(const char *relative)
 {
     const char *separator = strrchr(relative, '\\');
     const char *name = separator ? separator + 1u : relative;
+    size_t length = strcspn(name, ".");
 
-    return tolower((unsigned char)name[0]) == 'n' && tolower((unsigned char)name[1]) == 'u' &&
-           tolower((unsigned char)name[2]) == 'l' && (name[3] == '\0' || name[3] == '.');
+    if (length == 3u && tolower((unsigned char)name[0]) == 'n' && tolower((unsigned char)name[1]) == 'u' &&
+        tolower((unsigned char)name[2]) == 'l') return DOS_NULL_DEVICE_INFO;
+    if (length == 3u && tolower((unsigned char)name[0]) == 'p' && tolower((unsigned char)name[1]) == 'r' &&
+        tolower((unsigned char)name[2]) == 'n') return DOS_PRINTER_DEVICE_INFO;
+    if (length == 4u && tolower((unsigned char)name[0]) == 'l' && tolower((unsigned char)name[1]) == 'p' &&
+        tolower((unsigned char)name[2]) == 't' && name[3] == '1') return DOS_PRINTER_DEVICE_INFO;
+    return 0u;
 }
 
 static uint16_t dos_open_file_path(xxemul *emulator, dos_session *session, const char *guest, uint8_t access, int creating)
@@ -411,9 +419,9 @@ static uint16_t dos_open_file_path(xxemul *emulator, dos_session *session, const
     uint16_t error;
     uint16_t handle;
     uint16_t sft;
+    uint16_t device_info;
     unsigned drive;
     const char *mode;
-    int null_device;
 
     if (session == NULL) {
         return 3u;
@@ -427,9 +435,9 @@ static uint16_t dos_open_file_path(xxemul *emulator, dos_session *session, const
     if (!length || guest[length - 1u] == '/' || guest[length - 1u] == '\\') return 3u;
     error = dos_drive_path(session, guest, &drive, relative, sizeof(relative));
     if (error) return error;
-    null_device = dos_is_null_device(relative);
-    if (null_device && creating == 3) return 80u;
-    if (!null_device) {
+    device_info = dos_character_device(relative);
+    if (device_info && creating == 3) return 80u;
+    if (!device_info) {
         error = xxemul_host_resolve(session->drives[drive].root, relative, host, sizeof(host), creating);
         if (error) return error;
     }
@@ -437,9 +445,9 @@ static uint16_t dos_open_file_path(xxemul *emulator, dos_session *session, const
     if (handle == DOS_MAX_HANDLES) return 4u;
     sft = dos_free_sft(session);
     if (sft == DOS_MAX_HANDLES) return 4u;
-    if (null_device) {
-        /* An empty memory device gives NUL the usual handle lifetime without
-         * opening a host filename. The missing host path marks it as a sink. */
+    if (device_info) {
+        /* Virtual devices use the regular handle lifetime without opening a host filename.
+         * Printer output is discarded when there is no attached printer. */
         device = xx_io_mem_open_ro("", 0u);
         if (!device) return 8u;
     } else {
@@ -454,13 +462,14 @@ static uint16_t dos_open_file_path(xxemul *emulator, dos_session *session, const
         }
     }
     session->handles[handle].device = device;
+    session->handles[handle].device_info = device_info;
     session->handles[handle].access = creating ? 2u : access;
     session->handles[handle].host_path = saved_path;
     session->handles[handle].no_inherit = 0;
     session->handles[handle].sft = (uint8_t)sft;
     session->handles[handle].drive = (uint8_t)drive;
     session->handles[handle].owner = emulator->psp_segment;
-    if (creating && !null_device) dos_forget_temp_attributes(session, host);
+    if (creating && !device_info) dos_forget_temp_attributes(session, host);
     dos_set_jft_entry(emulator, handle, (uint8_t)sft);
     dos_sft_update(emulator, session, handle);
     dos_result(emulator, handle, 0);
@@ -529,7 +538,7 @@ static uint16_t dos_open_extended(xxemul *emulator, dos_session *session)
     }
     error = dos_drive_path(session, guest, &drive, relative, sizeof(relative));
     if (error) return error;
-    existing = dos_is_null_device(relative);
+    existing = dos_character_device(relative) != 0u;
     if (!existing) {
         error = xxemul_host_resolve(session->drives[drive].root, relative, host, sizeof(host), 1);
         if (error) return error;
@@ -819,8 +828,8 @@ static void dos_sft_fill(xxemul *emulator, const dos_session *session, uint16_t 
     xxemul_dos_write_word(entry + 2u, file->access);
     xxemul_dos_write_word(entry + 0x31u, file->owner);
     if (!file->host_path) {
-        xxemul_dos_write_word(entry + 5u, DOS_NULL_DEVICE_INFO);
-        memcpy(entry + 0x20u, "NUL        ", 11u);
+        xxemul_dos_write_word(entry + 5u, file->device_info);
+        memcpy(entry + 0x20u, file->device_info == DOS_PRINTER_DEVICE_INFO ? "LPT1       " : "NUL        ", 11u);
         return;
     }
     xxemul_dos_write_word(entry + 5u, file->drive);
@@ -2494,7 +2503,7 @@ xxemul_status xxemul_dos_files_interrupt(xxemul *emulator, uint8_t function)
                 error = 0u;
             } else if (session != NULL && handle >= 5u && handle < DOS_MAX_HANDLES && session->handles[handle].device != NULL) {
                 const dos_handle *file = &session->handles[handle];
-                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, file->host_path ? file->drive : DOS_NULL_DEVICE_INFO);
+                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, file->host_path ? file->drive : file->device_info);
                 emulator->x86.flags &= ~DOS_CF;
                 error = 0u;
             } else {

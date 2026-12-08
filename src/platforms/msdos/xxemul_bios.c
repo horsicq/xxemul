@@ -45,6 +45,7 @@ void xxemul_bios_initialize_vectors(xxemul *emulator)
     /* A guest can save these entries through the IVT and chain to them. */
     bios_iret_vector(memory, 0x21u, XXEMUL_DOS_INT21_THUNK_OFFSET);
     bios_iret_vector(memory, 0x10u, XXEMUL_DOS_INT10_THUNK_OFFSET);
+    bios_iret_vector(memory, 0x11u, XXEMUL_DOS_INT11_THUNK_OFFSET);
     bios_iret_vector(memory, 0x15u, XXEMUL_DOS_INT15_THUNK_OFFSET);
     bios_iret_vector(memory, 0x16u, XXEMUL_DOS_INT16_THUNK_OFFSET);
     bios_iret_vector(memory, 0x2fu, XXEMUL_DOS_INT2F_THUNK_OFFSET);

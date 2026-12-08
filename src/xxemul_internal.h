@@ -95,6 +95,7 @@ typedef struct xxemul_dpmi_memory_block {
 #define XXEMUL_DOS_INT09_THUNK_OFFSET 0x0140u
 #define XXEMUL_DOS_INT15_THUNK_OFFSET 0x0160u
 #define XXEMUL_DOS_INT33_THUNK_OFFSET 0x0170u
+#define XXEMUL_DOS_INT11_THUNK_OFFSET 0x0190u
 
 typedef struct xxemul_dpmi_callback {
     uint32_t procedure_offset, packet_offset;
