@@ -1800,7 +1800,8 @@ static int win_window_listbox_message(xxemul_windows *process, win_gui_object *l
 {
     uint32_t message = (uint32_t)arg[1];
     uint32_t index = (uint32_t)arg[2];
-    int has_strings = !(list->style & 0x30u) || (list->style & 0x40u);
+    int combo = !win_window_stock_listbox(list);
+    int has_strings = !(list->style & 0x30u) || (list->style & (combo ? 0x0200u : 0x0040u));
     switch (message) {
     case 0x0180u: /* LB_ADDSTRING */
     case 0x0181u: { /* LB_INSERTSTRING */
@@ -1812,7 +1813,7 @@ static int win_window_listbox_message(xxemul_windows *process, win_gui_object *l
                 *result = UINT64_MAX - 1u; /* LB_ERRSPACE */
                 return 1;
             }
-        } else if (!(list->style & 0x2000u)) { /* LBS_NODATA */
+        } else if (combo || !(list->style & 0x2000u)) { /* LBS_NODATA */
             item.data = arg[3];
         }
         if (message == 0x0180u || index == UINT32_MAX) index = list->listbox_count;
@@ -1820,7 +1821,7 @@ static int win_window_listbox_message(xxemul_windows *process, win_gui_object *l
             *result = UINT64_MAX; /* LB_ERR */
             return 1;
         }
-        if (message == 0x0180u && has_strings && (list->style & 2u)) { /* LBS_SORT */
+        if (message == 0x0180u && has_strings && (list->style & (combo ? 0x0100u : 0x0002u))) { /* CBS_SORT / LBS_SORT */
             index = 0u;
             while (index < list->listbox_count && win_listbox_text_order(item.text, list->listbox_items[index].text) >= 0) ++index;
         }
@@ -1840,6 +1841,7 @@ static int win_window_listbox_message(xxemul_windows *process, win_gui_object *l
                     (list->listbox_count - index) * sizeof(item));
         list->listbox_items[index] = item;
         ++list->listbox_count;
+        if (combo && list->combo_selection > index) ++list->combo_selection;
         *result = index;
         return 1;
     }
@@ -1850,11 +1852,21 @@ static int win_window_listbox_message(xxemul_windows *process, win_gui_object *l
             if (index < list->listbox_count)
                 memmove(&list->listbox_items[index], &list->listbox_items[index + 1u],
                         (list->listbox_count - index) * sizeof(*list->listbox_items));
+            if (combo && list->combo_selection == index + 1u) {
+                list->combo_selection = 0u;
+                if (has_strings) list->text[0] = 0u;
+            } else if (combo && list->combo_selection > index + 1u) {
+                --list->combo_selection;
+            }
             *result = list->listbox_count;
         }
         return 1;
     case 0x0184u: /* LB_RESETCONTENT */
         list->listbox_count = 0u;
+        if (combo) {
+            list->combo_selection = 0u;
+            if (has_strings) list->text[0] = 0u;
+        }
         *result = 0u;
         return 1;
     case 0x0185u: { /* LB_SETSEL */
@@ -1933,6 +1945,42 @@ static int win_window_listbox_message(xxemul_windows *process, win_gui_object *l
     default:
         return 0;
     }
+}
+
+static int win_window_combobox_message(xxemul_windows *process, win_gui_object *object, uint32_t message,
+                                       uint64_t wparam, uint64_t lparam, int wide, uint64_t *result, xxemul_status *status)
+{
+    static const uint16_t name[] = {'C', 'o', 'm', 'b', 'o', 'B', 'o', 'x', 0};
+    uint64_t args[4] = {0u, 0u, wparam, lparam};
+    uint32_t index = (uint32_t)wparam;
+    if (object->class_ordinal != 0x85u && (object->class_ordinal || !win_reg_name_equal(object->class_name, name))) return 0;
+    switch (message) {
+    case 0x0143u: args[1] = 0x0180u; break; /* CB_ADDSTRING */
+    case 0x0144u: args[1] = 0x0182u; break; /* CB_DELETESTRING */
+    case 0x0146u: args[1] = 0x018bu; break; /* CB_GETCOUNT */
+    case 0x0147u: /* CB_GETCURSEL */
+        *result = object->combo_selection ? object->combo_selection - 1u : UINT64_MAX;
+        return 1;
+    case 0x0148u: args[1] = 0x0189u; break; /* CB_GETLBTEXT */
+    case 0x0149u: args[1] = 0x018au; break; /* CB_GETLBTEXTLEN */
+    case 0x014au: args[1] = 0x0181u; break; /* CB_INSERTSTRING */
+    case 0x014bu: args[1] = 0x0184u; break; /* CB_RESETCONTENT */
+    case 0x014eu: /* CB_SETCURSEL */
+        *result = UINT64_MAX;
+        if (index >= object->listbox_count && index != UINT32_MAX) return 1;
+        object->combo_selection = index + 1u;
+        if (!(object->style & 0x30u) || (object->style & 0x0200u)) {
+            if (index == UINT32_MAX) object->text[0] = 0u;
+            else memcpy(object->text, object->listbox_items[index].text, sizeof(object->text));
+        }
+        if (index != UINT32_MAX) *result = index;
+        return 1;
+    case 0x0150u: args[1] = 0x0199u; break; /* CB_GETITEMDATA */
+    case 0x0151u: args[1] = 0x019au; break; /* CB_SETITEMDATA */
+    case 0x0158u: args[1] = 0x01a2u; break; /* CB_FINDSTRINGEXACT */
+    default: return 0;
+    }
+    return win_window_listbox_message(process, object, args, wide, result, status);
 }
 
 static int win_window_listbox_try_step(xxemul_windows *process, xxemul_step_info *info, xxemul_status *status)
@@ -2069,6 +2117,24 @@ static int win_window_call(xxemul_windows *p,const char *name,const uint64_t *ar
 {
     uint8_t width=win_word_size(p->emulator);win_gui_object *o;win_window_frame *f;size_t i;
     *status=XXEMUL_STATUS_OK;
+    if (win_equal(name, "IntersectRect")) {
+        uint8_t a[16], b[16], intersection[16] = {0};
+        int32_t edges[4];
+        if (!arg[0] || !arg[1] || !arg[2]) return 1;
+        if (!win_read(p, arg[1], a, sizeof(a)) || !win_read(p, arg[2], b, sizeof(b))) {
+            *status = XXEMUL_STATUS_ADDRESS_FAULT;
+            return 1;
+        }
+        for (i = 0u; i < 4u; ++i) {
+            int32_t x = (int32_t)win_le32(a + i * 4u), y = (int32_t)win_le32(b + i * 4u);
+            edges[i] = (i < 2u ? x > y : x < y) ? x : y;
+        }
+        *result = edges[0] < edges[2] && edges[1] < edges[3];
+        if (*result)
+            for (i = 0u; i < 4u; ++i) win_put32(intersection + i * 4u, (uint32_t)edges[i]);
+        if (!win_write(p, arg[0], intersection, sizeof(intersection))) *status = XXEMUL_STATUS_ADDRESS_FAULT;
+        return 1;
+    }
     if (win_equal(name, "OffsetRect")) {
         uint8_t rectangle[16];
         uint32_t dx = (uint32_t)arg[1], dy = (uint32_t)arg[2];

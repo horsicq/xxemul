@@ -5,7 +5,6 @@
 
 #include <string.h>
 
-#define XXEMUL_VGA_TEXT_BASE 0xb8000u
 #define XXEMUL_BIOS_RESET_STUB_OFFSET 0x0150u
 #define XXEMUL_BIOS_RESET_VECTOR_ADDRESS 0xffff0u
 
@@ -232,6 +231,8 @@ static xxemul_status xxemul_bios_video(xxemul *emulator)
             emulator->region_data[0x449u] = emulator->video_mode;
             emulator->region_data[0x44au] = emulator->video_mode == 0x13u ? 40u : 80u;
             emulator->region_data[0x44bu] = 0u;
+            emulator->region_data[0x463u] = emulator->video_mode == 7u ? 0xb4u : 0xd4u;
+            emulator->region_data[0x464u] = 3u;
             return XXEMUL_STATUS_OK;
         case 0x02u:
             emulator->cursor_row = (uint8_t)(emulator->x86.gpr[XXEMUL_X86_RDX] >> 8);
@@ -263,9 +264,10 @@ static xxemul_status xxemul_bios_video(xxemul *emulator)
             count = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX];
             cell = (size_t)emulator->cursor_row * 80u + emulator->cursor_column;
             for (index = 0u; index < count && cell < 80u * 25u; ++index, ++cell) {
-                emulator->region_data[XXEMUL_VGA_TEXT_BASE + cell * 2u] = character;
+                size_t address = xxemul_video_text_base(emulator->video_mode) + cell * 2u;
+                emulator->region_data[address] = character;
                 if (function == 0x09u) {
-                    emulator->region_data[XXEMUL_VGA_TEXT_BASE + cell * 2u + 1u] = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RBX];
+                    emulator->region_data[address + 1u] = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RBX];
                 }
             }
             return XXEMUL_STATUS_OK;

@@ -359,18 +359,22 @@ static xxemul_status xxemul_dos_write_handle(xxemul *emulator)
 
 static xxemul_status xxemul_dos_read_key(xxemul *emulator, int echo)
 {
-    uint16_t key;
-
-    if (emulator->key_count == 0u) {
-        return XXEMUL_STATUS_INPUT_REQUIRED;
+    uint8_t character;
+    if (emulator->dos_pending_scan) {
+        character = emulator->dos_pending_scan;
+        emulator->dos_pending_scan = 0u;
+    } else {
+        uint16_t key;
+        if (!emulator->key_count) return XXEMUL_STATUS_INPUT_REQUIRED;
+        key = emulator->key_queue[emulator->key_head];
+        emulator->key_head = (uint8_t)((emulator->key_head + 1u) % 32u);
+        --emulator->key_count;
+        character = (uint8_t)key;
+        /* DOS character reads return an extended keystroke as NUL, then its scan code. */
+        if (!character) emulator->dos_pending_scan = (uint8_t)(key >> 8u);
+        if (echo && character) xxemul_video_putc(emulator, character);
     }
-    key = emulator->key_queue[emulator->key_head];
-    emulator->key_head = (uint8_t)((emulator->key_head + 1u) % 32u);
-    --emulator->key_count;
-    emulator->x86.gpr[XXEMUL_X86_RAX] = (emulator->x86.gpr[XXEMUL_X86_RAX] & ~UINT64_C(0xff)) | (key & 0xffu);
-    if (echo) {
-        xxemul_video_putc(emulator, (uint8_t)key);
-    }
+    emulator->x86.gpr[XXEMUL_X86_RAX] = (emulator->x86.gpr[XXEMUL_X86_RAX] & ~UINT64_C(0xff)) | character;
     return XXEMUL_STATUS_OK;
 }
 
@@ -472,7 +476,7 @@ xxemul_status xxemul_msdos_interrupt(xxemul *emulator, uint8_t vector)
         case 0x06u:
             character = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RDX];
             if (character == 0xffu) {
-                if (emulator->key_count == 0u) {
+                if (!emulator->key_count && !emulator->dos_pending_scan) {
                     emulator->x86.flags |= UINT64_C(0x40);
                     emulator->x86.gpr[XXEMUL_X86_RAX] &= ~UINT64_C(0xff);
                     return XXEMUL_STATUS_OK;
@@ -498,7 +502,7 @@ xxemul_status xxemul_msdos_interrupt(xxemul *emulator, uint8_t vector)
                 return status;
             }
             break;
-        case 0x0bu: emulator->x86.gpr[XXEMUL_X86_RAX] = (emulator->x86.gpr[XXEMUL_X86_RAX] & ~UINT64_C(0xff)) | (emulator->key_count == 0u ? 0x00u : 0xffu); break;
+        case 0x0bu: emulator->x86.gpr[XXEMUL_X86_RAX] = (emulator->x86.gpr[XXEMUL_X86_RAX] & ~UINT64_C(0xff)) | (emulator->key_count || emulator->dos_pending_scan ? 0xffu : 0x00u); break;
         case 0x0cu: {
             uint8_t input_function = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
             status = xxemul_dos_flush_input_begin(emulator, input_function);

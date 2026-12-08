@@ -288,6 +288,8 @@ XXEMUL_API xxemul_status xxemul_start_process(xxemul *emulator, xxemul_image_for
  * letters are case-insensitive, and an existing mapping cannot be replaced.
  * DOS C: uses the explicit working directory or the program's directory when
  * working_directory is NULL or empty. Mappings last for the DOS session. */
+/* Attach an existing, writable raw floppy image to guest drive A or B. */
+XXEMUL_API xxemul_status xxemul_dos_mount_floppy(xxemul *emulator, char drive, const char *path);
 XXEMUL_API xxemul_status xxemul_dos_mount_drive(xxemul *emulator, char drive, const char *host_directory);
 /** Set one explicit guest variable after process start. The name must be
  * nonempty and contain no '='; an empty value is allowed. Does not read the
@@ -427,6 +429,7 @@ XXEMUL_API xxemul_status xxemul_set_windows_activation_context(xxemul *emulator,
  * empty and is created on the first persistent registry change. Guest processes
  * in this session share the registry. Only one session may write the same file
  * at a time. Pass NULL to share an in-memory registry without opening a file. */
+XXEMUL_API xxemul_status xxemul_windows_push_console_key(xxemul *emulator, uint8_t ascii, uint8_t scan_code);
 XXEMUL_API xxemul_status xxemul_windows_set_registry_file(xxemul *emulator, const char *path);
 /** Select the modeled Windows guest administrator account profile before
  * executing the guest. The standard profile is the default. Windows child

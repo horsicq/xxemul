@@ -5,7 +5,6 @@
 
 #include <string.h>
 
-#define XXEMUL_TEXT_BASE 0xb8000u
 #define XXEMUL_GRAPHICS_BASE 0xa0000u
 #define XXEMUL_TEXT_COLUMNS 80u
 #define XXEMUL_TEXT_ROWS 25u
@@ -474,8 +473,9 @@ void xxemul_video_clear(xxemul *emulator)
         return;
     }
     for (cell = 0u; cell < XXEMUL_TEXT_COLUMNS * XXEMUL_TEXT_ROWS; ++cell) {
-        emulator->region_data[XXEMUL_TEXT_BASE + cell * 2u] = ' ';
-        emulator->region_data[XXEMUL_TEXT_BASE + cell * 2u + 1u] = emulator->text_attribute;
+        size_t address = xxemul_video_text_base(emulator->video_mode) + cell * 2u;
+        emulator->region_data[address] = ' ';
+        emulator->region_data[address + 1u] = emulator->text_attribute;
     }
 }
 
@@ -486,7 +486,7 @@ void xxemul_video_putc(xxemul *emulator, uint8_t character)
 
 void xxemul_video_scroll_text(xxemul *emulator, uint16_t upper_left, uint16_t lower_right, unsigned lines, uint8_t attribute, int down)
 {
-    uint8_t *text = emulator->region_data + XXEMUL_TEXT_BASE;
+    uint8_t *text = emulator->region_data + xxemul_video_text_base(emulator->video_mode);
     size_t top = upper_left >> 8u;
     size_t left = upper_left & 0xffu;
     size_t bottom = lower_right >> 8u;
@@ -517,7 +517,7 @@ void xxemul_video_scroll_text(xxemul *emulator, uint16_t upper_left, uint16_t lo
 
 void xxemul_video_putc_stream(xxemul *emulator, int stream, uint8_t character)
 {
-    uint8_t *text = emulator->region_data + XXEMUL_TEXT_BASE;
+    uint8_t *text = emulator->region_data + xxemul_video_text_base(emulator->video_mode);
     size_t cell;
     size_t column;
 
@@ -600,7 +600,7 @@ xxemul_status xxemul_display_render(xxemul *emulator, uint32_t *pixels, size_t s
         }
         return XXEMUL_STATUS_OK;
     }
-    return xxemul_display_render_text(emulator->region_data + XXEMUL_TEXT_BASE, pixels, stride_pixels);
+    return xxemul_display_render_text(emulator->region_data + xxemul_video_text_base(emulator->video_mode), pixels, stride_pixels);
 }
 
 xxemul_status xxemul_display_render_text(const uint8_t *cells, uint32_t *pixels, size_t stride_pixels)
@@ -763,11 +763,12 @@ xxemul_status xxemul_dos_publish_video(xxemul *emulator, xxemul_devices *devices
     switch (emulator->video_mode) {
         case 0x02u:
         case 0x03u:
+        case 0x07u:
             frame.format = XXEMUL_VIDEO_TEXT_VGA;
             frame.width = XXEMUL_TEXT_COLUMNS;
             frame.height = XXEMUL_TEXT_ROWS;
             frame.stride = XXEMUL_TEXT_COLUMNS * 2u;
-            frame.pixels = emulator->region_data + XXEMUL_TEXT_BASE;
+            frame.pixels = emulator->region_data + xxemul_video_text_base(emulator->video_mode);
             break;
         case XXEMUL_VGA_256_MODE:
             frame.format = XXEMUL_VIDEO_INDEX8;

@@ -182,7 +182,7 @@ if(XXEMUL_ENABLE_MSDOS)
     target_sources(xxemul PRIVATE
         src/platforms/msdos/xxemul_com.c src/platforms/msdos/xxemul_msdos_exe.c
         src/platforms/msdos/xxemul_dos_loader.c src/platforms/msdos/xxemul_msdos.c
-        src/platforms/msdos/xxemul_dos_files.c src/platforms/msdos/xxemul_bios.c src/platforms/msdos/xxemul_dpmi.c
+        src/platforms/msdos/xxemul_dos_files.c src/platforms/msdos/xxemul_dos_floppy.c src/platforms/msdos/xxemul_bios.c src/platforms/msdos/xxemul_dpmi.c
         src/platforms/msdos/xxemul_dos_devices.c)
 endif()
 if(XXEMUL_ENABLE_X86 OR XXEMUL_ENABLE_WINDOWS)

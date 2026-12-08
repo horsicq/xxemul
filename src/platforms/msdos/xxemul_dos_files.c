@@ -421,6 +421,10 @@ static uint16_t dos_open_file_path(xxemul *emulator, dos_session *session, const
     if (access > 2u) {
         return 12u;
     }
+    /* A file open or create must end in a filename. Preserve a directory
+     * suffix long enough to reject it instead of creating a file there. */
+    size_t length = strlen(guest);
+    if (!length || guest[length - 1u] == '/' || guest[length - 1u] == '\\') return 3u;
     error = dos_drive_path(session, guest, &drive, relative, sizeof(relative));
     if (error) return error;
     null_device = dos_is_null_device(relative);
@@ -1579,6 +1583,7 @@ xxemul_status xxemul_dos_flush_input_begin(xxemul *emulator, uint8_t function)
     if (!session->flush_pending || session->flush_function != function || session->flush_cs != cs || session->flush_ip != ip || session->flush_ds != ds ||
         session->flush_dx != dx) {
         emulator->key_head = emulator->key_count = 0u;
+        emulator->dos_pending_scan = 0u;
         session->input_pending = 0u;
         session->flush_pending = 1u;
         session->flush_function = function;
@@ -2468,7 +2473,10 @@ xxemul_status xxemul_dos_files_interrupt(xxemul *emulator, uint8_t function)
         case 0x44u: {
             uint8_t subfunction = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
             uint16_t handle = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX];
-            if (subfunction == 8u || subfunction == 9u) {
+            if (subfunction == 0x0du) {
+                error = xxemul_dos_floppy_ioctl(emulator, dos_service_drive(session, (uint8_t)handle), (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX]);
+                if (!error) emulator->x86.flags &= ~DOS_CF;
+            } else if (subfunction == 8u || subfunction == 9u) {
                 unsigned drive = dos_service_drive(session, (uint8_t)handle);
                 if (!dos_drive_mounted(session, drive)) {
                     error = 15u;

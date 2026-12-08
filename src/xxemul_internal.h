@@ -14,6 +14,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+xxemul_status xxemul_dos_absolute_disk(xxemul *emulator, int writing);
+xxemul_status xxemul_dos_attach_floppy(xxemul *emulator, char drive, const char *path);
+uint16_t xxemul_dos_floppy_ioctl(xxemul *emulator, unsigned drive, uint16_t function);
+
 int xxemul_display_ascii_glyph_pixel(uint8_t character, unsigned x, unsigned y);
 
 typedef struct xxemul_amigaos xxemul_amigaos;
@@ -173,6 +177,7 @@ struct xxemul {
     uint16_t psp_segment;
     uint16_t dos_dta_segment;
     uint16_t dos_dta_offset;
+    xx_io_device *dos_floppy[2];
     uint8_t exit_code;
     uint8_t video_mode;
     xxemul_vga_planar *vga_planar;
@@ -182,6 +187,7 @@ struct xxemul {
     uint8_t text_attribute;
     uint16_t key_queue[32];
     uint8_t key_head;
+    uint8_t dos_pending_scan;
     uint8_t key_count;
     uint8_t dos_key_hint, dos_hid_modifiers;
     xxemul_dos_mouse dos_mouse;
@@ -375,7 +381,11 @@ void xxemul_dos_keyboard_irq_enter(xxemul *emulator);
 void xxemul_dos_keyboard_irq_chain(xxemul *emulator);
 static inline int xxemul_video_is_text(uint8_t mode)
 {
-    return mode == 0x02u || mode == 0x03u;
+    return mode == 0x02u || mode == 0x03u || mode == 0x07u;
+}
+static inline uint32_t xxemul_video_text_base(uint8_t mode)
+{
+    return mode == 0x07u ? 0xb0000u : 0xb8000u;
 }
 xxemul_status xxemul_dos_mouse_interrupt(xxemul *emulator);
 void xxemul_dos_mouse_cursor(xxemul *emulator, xxemul_video_cursor *cursor);

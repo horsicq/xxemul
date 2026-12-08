@@ -291,7 +291,10 @@ void xxemul_destroy(xxemul *emulator)
 #if XXEMUL_ENABLE_WIN16
     xxemul_win16_destroy(emulator->win16);
 #endif
-    if (XXEMUL_ENABLE_MSDOS) xxemul_dos_files_stop(emulator);
+    if (XXEMUL_ENABLE_MSDOS) {
+        xxemul_dos_files_stop(emulator);
+        for (size_t i = 0; i < 2u; ++i) if (emulator->dos_floppy[i]) xx_io_close(emulator->dos_floppy[i]);
+    }
     xx_mem_free(emulator->audio);
     xx_mem_free(emulator->vga_planar);
     xx_mem_free(emulator->x86_decode_cache);
@@ -559,11 +562,27 @@ xxemul_status xxemul_start_process(xxemul *emulator, xxemul_image_format format,
     return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
 }
 
+xxemul_status xxemul_dos_mount_floppy(xxemul *emulator, char drive, const char *path)
+{
+    if (!XXEMUL_ENABLE_MSDOS || !emulator || !emulator->dos_mode) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    return xxemul_dos_attach_floppy(emulator, drive, path);
+}
+
 xxemul_status xxemul_dos_mount_drive(xxemul *emulator, char drive, const char *host_directory)
 {
     if (!emulator || !host_directory || !*host_directory || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
     if (!XXEMUL_ENABLE_MSDOS || !emulator->dos_mode) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
     return xxemul_dos_files_mount(emulator, drive, host_directory);
+}
+
+xxemul_status xxemul_windows_push_console_key(xxemul *emulator, uint8_t ascii, uint8_t scan_code)
+{
+    if (!emulator || !emulator->windows || emulator->in_step || (!ascii && !scan_code)) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (emulator->key_count == sizeof(emulator->key_queue) / sizeof(emulator->key_queue[0])) return XXEMUL_STATUS_LIMIT_REACHED;
+    size_t tail = (emulator->key_head + emulator->key_count) % (sizeof(emulator->key_queue) / sizeof(emulator->key_queue[0]));
+    emulator->key_queue[tail] = (uint16_t)(ascii | ((uint16_t)scan_code << 8u));
+    ++emulator->key_count;
+    return XXEMUL_STATUS_OK;
 }
 
 xxemul_status xxemul_windows_set_registry_file(xxemul *emulator, const char *path)

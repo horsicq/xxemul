@@ -572,6 +572,7 @@ typedef struct win_gui_object {
     uint32_t region_count;
     uint32_t owner_id, ex_style, menu_count;
     uint32_t listbox_count, listbox_capacity;
+    uint32_t combo_selection; /* Selected index plus one, or zero. */
     uint32_t tab_count, tab_capacity, tab_selection;
     uint32_t edit_limit;
     uint16_t rich_selection_start, rich_selection_end, edit_pending_surrogate;
@@ -2774,6 +2775,7 @@ static uint8_t win_argument_count(const char *name)
         win_equal(name, "WritePrivateProfileStringA") || win_equal(name, "WritePrivateProfileStringW")) return 4u;
     if (win_equal(name, "GetPrivateProfileSectionNamesA") || win_equal(name, "GetPrivateProfileSectionNamesW")) return 3u;
     if (win_equal(name, "GetPrivateProfileStringA") || win_equal(name, "GetPrivateProfileStringW")) return 6u;
+    if (win_equal(name, "GetProfileStringA") || win_equal(name, "GetProfileStringW")) return 5u;
     if (win_equal(name, "LoadBitmapA") || win_equal(name, "LoadBitmapW")) return 2u;
     if (win_equal(name, "DialogBoxParamA")) return 5u;
     if (win_equal(name, "_controlfp") || win_equal(name, "_control87")) return 2u;
@@ -2845,7 +2847,7 @@ static uint8_t win_argument_count(const char *name)
     if (win_equal(name, "ReadFile") || win_equal(name, "WriteFile") || win_equal(name, "WriteConsoleOutputA") || win_equal(name, "ReadConsoleOutputA") ||
         win_equal(name, "ScrollConsoleScreenBufferA") || win_equal(name, "__getmainargs") || win_equal(name, "CreateConsoleScreenBuffer") ||
         win_equal(name, "EnumResourceLanguagesA") || win_equal(name, "ReadProcessMemory") || win_equal(name, "WriteConsoleOutputW") ||
-        win_equal(name, "VariantChangeTypeEx") || win_equal(name, "RegOpenKeyExA") || win_equal(name, "RegOpenKeyExW") || win_equal(name, "WriteConsoleW") ||
+        win_equal(name, "WriteConsoleOutputAttribute") || win_equal(name, "WriteConsoleA") || win_equal(name, "VariantChangeTypeEx") || win_equal(name, "RegOpenKeyExA") || win_equal(name, "RegOpenKeyExW") || win_equal(name, "WriteConsoleW") ||
         win_equal(name, "ReadConsoleW") || win_equal(name, "FoldStringW") || win_equal(name, "GetTokenInformation") || win_equal(name, "__stdio_common_vfprintf") ||
         win_equal(name, "bsearch"))
         return 5u;
@@ -2855,7 +2857,7 @@ static uint8_t win_argument_count(const char *name)
         win_equal(name, "_sopen") || win_equal(name, "_lseeki64") || win_equal(name, "CreatePipe") || win_equal(name, "EnumCalendarInfoA") ||
         win_equal(name, "EnumResourceNamesA") || win_equal(name, "FindResourceExA") || win_equal(name, "GetFullPathNameA") ||
         win_equal(name, "GetFullPathNameW") || win_equal(name, "GetLocaleInfoA") ||
-        win_equal(name, "GetLocaleInfoW") || win_equal(name, "ReadConsoleInputA") || win_equal(name, "WriteConsoleInputA") || win_equal(name, "RtlUnwind") ||
+        win_equal(name, "GetLocaleInfoW") || win_equal(name, "ReadConsoleInputA") || win_equal(name, "ReadConsoleInputW") || win_equal(name, "WriteConsoleInputA") || win_equal(name, "RtlUnwind") ||
         win_equal(name, "MessageBoxA") || win_equal(name, "GetFileVersionInfoA") || win_equal(name, "GetFileVersionInfoW") || win_equal(name, "SleepConditionVariableSRW") ||
         win_equal(name, "GetDiskFreeSpaceExW") || win_equal(name, "GetStringTypeW") || win_equal(name, "LoadStringW") || win_equal(name, "LoadStringA") ||
         win_equal(name, "LsaOpenPolicy") || win_equal(name, "CreateSemaphoreW") || win_equal(name, "CreateEventW") || win_equal(name, "RtlUnwindEx") ||
@@ -3356,6 +3358,7 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"kernel32.dll", "SystemTimeToFileTime"},
     {"kernel32.dll", "FillConsoleOutputAttribute"},
     {"kernel32.dll", "FillConsoleOutputCharacterA"},
+    {"kernel32.dll", "WriteConsoleOutputAttribute"},
     {"kernel32.dll", "FindClose"},
     {"kernel32.dll", "FindFirstFileA"},
     {"kernel32.dll", "FindNextFileA"},
@@ -3469,6 +3472,7 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"kernel32.dll", "PeekConsoleInputA"},
     {"kernel32.dll", "RaiseException"},
     {"kernel32.dll", "ReadConsoleInputA"},
+    {"kernel32.dll", "ReadConsoleInputW"},
     {"kernel32.dll", "ReadFile"},
     {"kernel32.dll", "RemoveDirectoryA"},
     {"kernel32.dll", "RtlUnwind"},
@@ -3868,6 +3872,7 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"kernel32.dll", "lstrcmpW"},
     {"kernel32.dll", "lstrcpyW"},
     {"kernel32.dll", "GetProfileStringW"},
+    {"kernel32.dll", "GetProfileStringA"},
     {"kernel32.dll", "GetProfileIntW"},
     {"kernel32.dll", "GlobalCompact"},
     {"kernel32.dll", "WriteProfileStringW"},
@@ -8338,6 +8343,109 @@ static xxemul_status win_wide_to_multi_byte(xxemul_windows *process, const uint6
 }
 #endif
 
+static xxemul_status win_console_update_cells(xxemul_windows *process, const uint64_t *arg, uint64_t *result, int attributes)
+{
+    int x = (int16_t)arg[3], y = (int16_t)(arg[3] >> 16u);
+    if (arg[0] != 0x11u && arg[0] != 0x12u) {
+        process->last_error = 6u;
+        return XXEMUL_STATUS_OK;
+    }
+    if (!arg[4] || !win_console_in_bounds(x, y)) {
+        process->last_error = 87u;
+        return XXEMUL_STATUS_OK;
+    }
+    size_t index = win_console_index(x, y);
+    size_t count = (uint32_t)arg[2];
+    size_t available = WIN_CONSOLE_WIDTH * WIN_CONSOLE_HEIGHT - index;
+    if (count > available) count = available;
+    if (!win_memory_span(process, arg[4], 4u) || (attributes && count && !win_memory_span(process, arg[1], count * 2u)))
+        return XXEMUL_STATUS_ADDRESS_FAULT;
+    for (size_t i = 0; i < count; ++i) {
+        win_console_cell *cell = &process->console_cells[index + i];
+        if (attributes) {
+            uint64_t value;
+            if (!win_load(process, arg[1] + i * 2u, 2u, &value)) return XXEMUL_STATUS_ADDRESS_FAULT;
+            cell->attributes = (uint16_t)value;
+        } else cell->character = (uint8_t)arg[1];
+    }
+    if (!win_store(process, arg[4], 4u, count)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    *result = 1u;
+    return XXEMUL_STATUS_OK;
+}
+
+static void win_console_advance_row(xxemul_windows *process)
+{
+    if (process->console_cursor_y + 1u < WIN_CONSOLE_HEIGHT) {
+        ++process->console_cursor_y;
+        return;
+    }
+    win_console_cell *cells = process->console_cells;
+    size_t last_row = WIN_CONSOLE_WIDTH * (WIN_CONSOLE_HEIGHT - 1u);
+    memmove(cells, cells + WIN_CONSOLE_WIDTH, last_row * sizeof(*cells));
+    for (size_t x = 0; x < WIN_CONSOLE_WIDTH; ++x)
+        cells[last_row + x] = (win_console_cell){' ', process->console_attributes};
+}
+
+static void win_console_put_byte(xxemul_windows *process, uint8_t byte)
+{
+    if (process->console_output_mode & 1u) {
+        if (byte == '\r') { process->console_cursor_x = 0u; return; }
+        if (byte == '\n') { win_console_advance_row(process); return; }
+        if (byte == '\b') { if (process->console_cursor_x) --process->console_cursor_x; return; }
+        if (byte == '\a') return;
+        if (byte == '\t') {
+            unsigned spaces = 8u - process->console_cursor_x % 8u;
+            for (unsigned i = 0; i < spaces; ++i) win_console_put_byte(process, ' ');
+            return;
+        }
+    }
+    size_t index = win_console_index(process->console_cursor_x, process->console_cursor_y);
+    process->console_cells[index] = (win_console_cell){byte, process->console_attributes};
+    if (process->console_cursor_x + 1u < WIN_CONSOLE_WIDTH) ++process->console_cursor_x;
+    else if (process->console_output_mode & 2u) {
+        process->console_cursor_x = 0u;
+        win_console_advance_row(process);
+    }
+}
+
+static xxemul_status win_console_read_input(xxemul_windows *process, const uint64_t *arg, uint64_t *result, int wide)
+{
+    xxemul *emulator = process->emulator;
+    const size_t capacity = sizeof(emulator->key_queue) / sizeof(emulator->key_queue[0]);
+    uint8_t records[32u * 20u] = {0};
+    if (arg[0] != 0x10u) {
+        process->last_error = 6u;
+        return XXEMUL_STATUS_OK;
+    }
+    if (!arg[1] || !arg[3] || !(uint32_t)arg[2]) {
+        process->last_error = 87u;
+        return XXEMUL_STATUS_OK;
+    }
+    if (!emulator->key_count) return XXEMUL_STATUS_INPUT_REQUIRED;
+    size_t count = (uint32_t)arg[2];
+    if (count > emulator->key_count) count = emulator->key_count;
+    if (!win_memory_span(process, arg[1], count * 20u) || !win_memory_span(process, arg[3], 4u))
+        return XXEMUL_STATUS_ADDRESS_FAULT;
+    for (size_t i = 0; i < count; ++i) {
+        uint16_t key = emulator->key_queue[(emulator->key_head + i) % capacity];
+        uint8_t ascii = (uint8_t)key;
+        uint16_t vk = ascii >= 'a' && ascii <= 'z' ? (uint16_t)(ascii - 'a' + 'A') : ascii;
+        uint8_t *record = records + i * 20u;
+        win_put16(record, 1u);      /* KEY_EVENT */
+        win_put32(record + 4, 1u);  /* bKeyDown */
+        win_put16(record + 8, 1u);  /* wRepeatCount */
+        win_put16(record + 10, vk);
+        win_put16(record + 12, key >> 8u);
+        win_put16(record + 14, wide ? win_reg_ansi(ascii) : ascii);
+    }
+    if (!win_write(process, arg[1], records, count * 20u) || !win_store(process, arg[3], 4u, count))
+        return XXEMUL_STATUS_ADDRESS_FAULT;
+    emulator->key_head = (uint8_t)((emulator->key_head + count) % capacity);
+    emulator->key_count -= (uint8_t)count;
+    *result = 1u;
+    return XXEMUL_STATUS_OK;
+}
+
 static xxemul_status win_console_transfer(xxemul_windows *process, const uint64_t *arg, uint64_t *result, int read_output)
 {
     win_console_rect requested, written;
@@ -9290,15 +9398,14 @@ static int win_profile_equal(const char *left, const char *right, int wide)
 
 enum win_profile_encoding { WIN_PROFILE_ANSI, WIN_PROFILE_UTF8, WIN_PROFILE_UTF16 };
 
-static xxemul_status win_profile_load(xxemul_windows *process, uint64_t filename, int wide, char **contents, enum win_profile_encoding *encoding)
+static xxemul_status win_profile_load_path(xxemul_windows *process, const char *guest, int wide, char **contents, enum win_profile_encoding *encoding)
 {
-    char guest[1024], host[2048];
+    char host[2048];
     FILE *file;
     long size;
     *contents = NULL;
     if (encoding) *encoding = WIN_PROFILE_ANSI;
-    if (filename == 0u) return XXEMUL_STATUS_OK;
-    if (!win_guest_string(process, filename, guest, sizeof(guest), wide)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (!guest) return XXEMUL_STATUS_OK;
     if (!win_guest_path(process, guest, host, sizeof(host))) {
         process->last_error = 5u;
         return XXEMUL_STATUS_OK;
@@ -9361,6 +9468,13 @@ static xxemul_status win_profile_load(xxemul_windows *process, uint64_t filename
     free(*contents);
     *contents = decoded;
     return status;
+}
+
+static xxemul_status win_profile_load(xxemul_windows *process, uint64_t filename, int wide, char **contents, enum win_profile_encoding *encoding)
+{
+    char guest[1024];
+    if (filename && !win_guest_string(process, filename, guest, sizeof(guest), wide)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    return win_profile_load_path(process, filename ? guest : NULL, wide, contents, encoding);
 }
 
 /* The returned bytes include NUL-separated names for enumeration.  The final
@@ -9537,7 +9651,8 @@ static xxemul_status win_profile_output(xxemul_windows *process, uint64_t addres
     return status;
 }
 
-static xxemul_status win_private_profile(xxemul_windows *process, const uint64_t *arg, int integer, int pairs, int wide, uint64_t *result)
+static xxemul_status win_private_profile(xxemul_windows *process, const uint64_t *arg, int integer, int pairs, int wide,
+                                       const char *fixed_file, uint64_t *result)
 {
     char *section = NULL, *key = NULL, *contents = NULL, *value = NULL, *fallback = NULL;
     size_t length = 0u, fallback_length = 0u;
@@ -9557,7 +9672,8 @@ static xxemul_status win_private_profile(xxemul_windows *process, const uint64_t
         status = win_profile_read_name(process, arg[1], wide, &key);
         if (status != XXEMUL_STATUS_OK || !key) goto done;
     }
-    status = win_profile_load(process, arg[integer ? 3u : 5u], wide, &contents, NULL);
+    if (fixed_file) status = win_profile_load_path(process, fixed_file, wide, &contents, NULL);
+    else status = win_profile_load(process, arg[integer ? 3u : 5u], wide, &contents, NULL);
     if (status != XXEMUL_STATUS_OK) goto done;
     status = win_profile_select(contents, section, key, pairs, wide, &value, &length, &found);
     if (status != XXEMUL_STATUS_OK) goto done;
@@ -10550,6 +10666,10 @@ static xxemul_status win_gui_message(xxemul_windows *process, uint64_t handle, u
         }
         *result = i;
         return XXEMUL_STATUS_OK;
+    }
+    if (message >= 0x0140u && message <= 0x015bu) {
+        xxemul_status status = XXEMUL_STATUS_OK;
+        if (win_window_combobox_message(process, object, message, wparam, lparam, wide, result, &status)) return status;
     }
     if (message == 0x00c5u || message == 0x00d5u) { /* EM_SETLIMITTEXT / EM_GETLIMITTEXT */
         static const uint16_t edit_class[] = {'E', 'd', 'i', 't', 0};
@@ -12102,17 +12222,19 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         return XXEMUL_STATUS_OK;
     }
     if (win_equal(name, "GetPrivateProfileIntA") || win_equal(name, "GetPrivateProfileIntW"))
-        return win_private_profile(process, arg, 1, 0, win_equal(name, "GetPrivateProfileIntW"), result);
+        return win_private_profile(process, arg, 1, 0, win_equal(name, "GetPrivateProfileIntW"), NULL, result);
     if (win_equal(name, "GetPrivateProfileStringA") || win_equal(name, "GetPrivateProfileStringW"))
-        return win_private_profile(process, arg, 0, 0, win_suffix(name, "W"), result);
+        return win_private_profile(process, arg, 0, 0, win_suffix(name, "W"), NULL, result);
+    if (win_equal(name, "GetProfileStringA") || win_equal(name, "GetProfileStringW"))
+        return win_private_profile(process, arg, 0, 0, win_suffix(name, "W"), "C:\\Windows\\win.ini", result);
     if (win_equal(name, "GetPrivateProfileSectionNamesA") || win_equal(name, "GetPrivateProfileSectionNamesW")) {
         uint64_t profile[] = {0u, 0u, 0u, arg[0], arg[1], arg[2]};
-        return win_private_profile(process, profile, 0, 0, win_suffix(name, "W"), result);
+        return win_private_profile(process, profile, 0, 0, win_suffix(name, "W"), NULL, result);
     }
     if (win_equal(name, "GetPrivateProfileSectionA") || win_equal(name, "GetPrivateProfileSectionW")) {
         if (!arg[0]) return XXEMUL_STATUS_OK;
         uint64_t profile[] = {arg[0], 0u, 0u, arg[1], arg[2], arg[3]};
-        return win_private_profile(process, profile, 0, 1, win_suffix(name, "W"), result);
+        return win_private_profile(process, profile, 0, 1, win_suffix(name, "W"), NULL, result);
     }
     if (win_equal(name, "WritePrivateProfileStringA") || win_equal(name, "WritePrivateProfileStringW"))
         return win_private_profile_write(process, arg, win_suffix(name, "W"), result);
@@ -15115,6 +15237,10 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         *result = 1u;
         return XXEMUL_STATUS_OK;
     }
+    if (win_equal(name, "ReadConsoleInputA") || win_equal(name, "ReadConsoleInputW"))
+        return win_console_read_input(process, arg, result, win_suffix(name, "W"));
+    if (win_equal(name, "WriteConsoleOutputAttribute") || win_equal(name, "FillConsoleOutputCharacterA"))
+        return win_console_update_cells(process, arg, result, win_equal(name, "WriteConsoleOutputAttribute"));
     if (strcmp(name, "WriteConsoleOutputA") == 0) return win_console_transfer(process, arg, result, 0);
     if (strcmp(name, "ReadConsoleOutputA") == 0) return win_console_transfer(process, arg, result, 1);
     if (strcmp(name, "ScrollConsoleScreenBufferA") == 0) return win_console_scroll(process, arg, result);
@@ -15912,6 +16038,21 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
     }
     if (win_equal(name, "FormatMessageA") || win_equal(name, "FormatMessageW"))
         return win_format_message(process, arg, result, win_suffix(name, "W"));
+    if (win_equal(name, "WriteConsoleA")) {
+        if (arg[0] != 0x11u && arg[0] != 0x12u) {
+            process->last_error = 6u;
+            return XXEMUL_STATUS_OK;
+        }
+        *result = win_file_write(process, arg[0], arg[1], (uint32_t)arg[2], arg[3]);
+        if (*result) {
+            for (uint32_t i = 0; i < (uint32_t)arg[2]; ++i) {
+                uint64_t byte;
+                if (!win_load(process, arg[1] + i, 1u, &byte)) return XXEMUL_STATUS_ADDRESS_FAULT;
+                win_console_put_byte(process, (uint8_t)byte);
+            }
+        }
+        return XXEMUL_STATUS_OK;
+    }
     if (strcmp(name, "WriteConsoleW") == 0) {
         *result = win_console_write_w(process, arg[0], arg[1], arg[2], arg[3]);
         return XXEMUL_STATUS_OK;

@@ -5846,6 +5846,12 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     next_ip = (uint16_t)vector_offset;
                     break;
                 }
+                if (right == 0x25u || right == 0x26u) {
+                    /* Absolute disk services return with the original FLAGS still on the stack. */
+                    status = xxemul_x86_push_width(emulator, emulator->x86.flags, 2u);
+                    if (status == XXEMUL_STATUS_OK) status = xxemul_dos_absolute_disk(emulator, right == 0x26u);
+                    break;
+                }
             }
 #endif
 
