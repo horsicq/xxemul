@@ -869,6 +869,7 @@ struct xxemul_windows {
     uint64_t process_affinity;
     uint64_t unhandled_filter;
     uint64_t process_return; /* kernel32-internal primary return address (0 = legacy runtime thunk) */
+    uint64_t thread_return; /* kernel32-internal worker return address (0 = runtime thunk) */
     uint64_t tick_clock; /* emulated-instruction clock feeding GetTickCount/timeGetTime */
     uint32_t *multimedia_period_requests;
     uint64_t tls_values[WIN_MAX_TLS_SLOTS];
@@ -2555,9 +2556,19 @@ static int win_crt_api(const char *name)
 
 static uint8_t win_argument_count(const char *name)
 {
+    if (win_equal(name, "OpenEventA") || win_equal(name, "OpenEventW") || win_equal(name, "OpenMutexA") || win_equal(name, "OpenMutexW") ||
+        win_equal(name, "AttachThreadInput") || win_equal(name, "LZOpenFileA") || win_equal(name, "LZOpenFileW")) return 3u;
+    if (win_equal(name, "ExtEscape")) return 5u;
+    if (win_equal(name, "DirectDrawCreate")) return 3u;
+    if (win_equal(name, "Module32First") || win_equal(name, "Module32FirstW") || win_equal(name, "Module32Next") || win_equal(name, "Module32NextW")) return 2u;
+    if (win_equal(name, "PropertySheet") || win_equal(name, "PropertySheetA") || win_equal(name, "PropertySheetW") || win_equal(name, "OpenVxDHandle")) return 1u;
+    if (win_equal(name, "LZCopy")) return 2u;
+    if (win_equal(name, "LZClose") || win_equal(name, "CreatePropertySheetPage") || win_equal(name, "CreatePropertySheetPageA") ||
+        win_equal(name, "CreatePropertySheetPageW")) return 1u;
     if (win_equal(name, "RegisterServiceProcess")) return 2u;
     if (win_equal(name, "EnumDisplayDevicesA") || win_equal(name, "EnumDisplayDevicesW")) return 4u;
     if (win_equal(name, "MessageBoxExA") || win_equal(name, "MessageBoxExW")) return 5u;
+    if (win_equal(name, "EnumDisplaySettingsA") || win_equal(name, "EnumDisplaySettingsW")) return 3u;
     if (win_equal(name, "_isnan")) return 1u;
     if (win_equal(name, "ImmAssociateContext")) return 2u;
     if (win_equal(name, "_setjmp3") || win_equal(name, "longjmp")) return 2u;
@@ -4729,10 +4740,12 @@ static int win_prepare_runtime(xxemul_windows *process, const char *const *argum
              * recognizes process->process_return as well. */
             uint64_t return_address = process->runtime_base + WIN_PROCESS_RETURN_OFFSET;
             process->process_return = 0u;
+            process->thread_return = 0u;
             if (word_size == 4u) {
                 win_module *k32 = win_find_module(process, "kernel32.dll", 0);
                 if (k32 && k32->live && k32->image_size) {
                     process->process_return = k32->base + 0x400u;
+                    process->thread_return = k32->base + 0x410u;
                     return_address = process->process_return;
                 }
             }
@@ -13564,6 +13577,30 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         *result = UINT64_MAX;
         return XXEMUL_STATUS_OK;
     }
+    if (strcmp(name, "EnumDisplaySettingsA") == 0 || strcmp(name, "EnumDisplaySettingsW") == 0) {
+        uint8_t data[220];
+        uint64_t cb;
+        int wide = win_suffix(name, "W");
+        size_t size = wide ? 220u : 156u, size_off = wide ? 68u : 36u;
+        size_t fields_off = wide ? 72u : 40u, bpp_off = wide ? 168u : 104u;
+        char device[64];
+        uint32_t mode = (uint32_t)arg[1];
+        *result = 0u;
+        if (!arg[2] || (mode != 0u && mode != UINT32_MAX && mode != UINT32_MAX - 1u)) return XXEMUL_STATUS_OK;
+        if (arg[0] && (!win_guest_string(process, arg[0], device, sizeof(device), wide) || strcmp(device, "\\\\.\\DISPLAY1") != 0)) return XXEMUL_STATUS_OK;
+        if (!win_load(process, arg[2] + size_off, 2u, &cb)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        if (cb < size) return XXEMUL_STATUS_OK;
+        memset(data, 0, size);
+        data[size_off] = (uint8_t)size;
+        data[fields_off + 2u] = 0x5cu; /* bits/pixel, width, height, frequency */
+        data[bpp_off] = 32u;
+        data[bpp_off + 4u] = 0x80u; data[bpp_off + 5u] = 2u; /* 640 */
+        data[bpp_off + 8u] = 0xe0u; data[bpp_off + 9u] = 1u; /* 480 */
+        data[bpp_off + 16u] = 60u;
+        if (!win_write(process, arg[2], data, size)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        *result = 1u;
+        return XXEMUL_STATUS_OK;
+    }
     if (strcmp(name, "EnumDisplayDevicesA") == 0 || strcmp(name, "EnumDisplayDevicesW") == 0) {
         uint8_t data[840];
         uint64_t cb;
@@ -13596,7 +13633,10 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
             if (hook->allocated && hook->enabled && hook->owner_id == process->threads[process->thread_current].id) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         }
         if (process->device_enabled) return win_message_box_begin(process, arg, wide);
-        if (!win_guest_string(process, arg[1], message, sizeof(message), wide) || !win_guest_string(process, arg[2], caption, sizeof(caption), wide))
+        message[0] = '\0';
+        caption[0] = '\0';
+        if ((arg[1] && !win_guest_string(process, arg[1], message, sizeof(message), wide)) ||
+            (arg[2] && !win_guest_string(process, arg[2], caption, sizeof(caption), wide)))
             return XXEMUL_STATUS_ADDRESS_FAULT;
         snprintf(line, sizeof(line), "[MessageBox] %s: %s\n", caption, message);
         length = strlen(line);
@@ -16469,6 +16509,17 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         *result = 0u;
         return XXEMUL_STATUS_OK;
     }
+    if (strcmp(name, "DirectDrawCreate") == 0) {
+        /* HRESULT failure, not S_OK with an uninitialized output pointer. */
+        if (arg[1] && !win_store(process, arg[1], word_size, 0u)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        *result = UINT32_C(0x80004001); /* E_NOTIMPL */
+        return XXEMUL_STATUS_OK;
+    }
+    if (strcmp(name, "PropertySheet") == 0 || strcmp(name, "PropertySheetA") == 0 || strcmp(name, "PropertySheetW") == 0) {
+        process->last_error = 120u;
+        *result = UINT64_MAX;
+        return XXEMUL_STATUS_OK;
+    }
     fprintf(stderr, "[xxemul API stub] %s::%s\n", api->module, name);
     /* Unknown APIs fail with a zero result; GetLastError must then report a
      * real error instead of a stale success value. FishPE 1.16's driver
@@ -18636,7 +18687,8 @@ static xxemul_status win_thread_create(xxemul_windows *process, const uint64_t *
         thread->arm_thread_pointer_valid = 1u;
     }
     if (process->emulator->arch == XXEMUL_ARCH_X86 &&
-        (!win_store(process, sp, width, process->runtime_base + WIN_THREAD_RETURN_OFFSET) || (width == 4u && !win_store(process, sp + 4u, width, arg[3])))) {
+        (!win_store(process, sp, width, process->thread_return ? process->thread_return : process->runtime_base + WIN_THREAD_RETURN_OFFSET) ||
+         (width == 4u && !win_store(process, sp + 4u, width, arg[3])))) {
         win_thread_release_guest(process, thread);
         process->last_error = 998u;
         return XXEMUL_STATUS_OK;
@@ -19046,7 +19098,7 @@ int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
         *status = win_dialog_return(process, ip == process->runtime_base + WIN_DIALOG_WAIT_OFFSET, info);
         return 1;
     }
-    if (ip == process->runtime_base + WIN_THREAD_RETURN_OFFSET) {
+    if (ip == process->runtime_base + WIN_THREAD_RETURN_OFFSET || (process->thread_return && ip == process->thread_return)) {
         uint32_t exit_code = process->threads[process->thread_current].crt_autoclose_handle ? 0u : (uint32_t)process->emulator->x86.gpr[XXEMUL_X86_RAX];
         if (win_dll_last_thread(process) && win_dll_exit_needed(process)) {
             *status = win_dll_exit(process, exit_code, info);

@@ -211,6 +211,15 @@ static int win_load_string(xxemul_windows *process, uint64_t module, uint32_t ui
 static win_resource_record *win_resource_at(xxemul_windows *process,uint64_t token,int loaded)
 {
     uint64_t difference,index,base,size;uint32_t generation;
+    if(loaded){
+        for(index=0u;index<WIN_RESOURCE_RECORDS;++index){
+            win_resource_record *record=&process->resource_records[index];
+            if(!record->used||!record->loaded||record->address!=token)continue;
+            if(win_guest_module_span(process,record->module,&base,&size,&generation)&&
+               generation==record->generation&&base==record->module)return record;
+        }
+        return NULL;
+    }
     if(token<WIN_RESOURCE_TOKEN_BASE)return NULL;
     difference=token-WIN_RESOURCE_TOKEN_BASE;
     if(difference%WIN_RESOURCE_TOKEN_STRIDE!=(loaded?1u:0u))return NULL;
@@ -252,7 +261,7 @@ static int win_resource_call(xxemul_windows *process,const char *api,const uint6
             process->last_error=6u;return 1;
         }
         if(!strcmp(api,"SizeofResource"))*result=record->size;
-        else{record->loaded=1u;*result=arg[1]+1u;}
+        else{record->loaded=1u;*result=record->address;}
         return 1;
     }
     if(!strcmp(api,"LockResource")){
