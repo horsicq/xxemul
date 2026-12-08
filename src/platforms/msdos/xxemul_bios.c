@@ -51,6 +51,10 @@ void xxemul_bios_initialize_vectors(xxemul *emulator)
     /* A guest hardware hook can chain to the saved BIOS keyboard entry. */
     bios_iret_vector(memory, 0x09u, XXEMUL_DOS_INT09_THUNK_OFFSET);
     bios_iret_vector(memory, 0x1bu, 0x0180u);
+    /* Match the ROM default for the unused software vectors above EMS. */
+    for (unsigned vector = 0x68u; vector <= 0x6fu; ++vector) {
+        bios_iret_vector(memory, vector, 0x1060u);
+    }
     memory[(XXEMUL_DOS_ROM_SEGMENT << 4u) + XXEMUL_BIOS_RESET_STUB_OFFSET] = 0xf4u;
     memcpy(memory + XXEMUL_BIOS_RESET_VECTOR_ADDRESS, reset_vector, sizeof(reset_vector));
 }

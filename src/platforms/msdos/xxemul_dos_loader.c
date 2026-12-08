@@ -96,7 +96,7 @@ xxemul *xxemul_create_dos_at(xxemul_dos_format format, const void *image, size_t
     emulator->region_data[0x464u] = 0x03u;
     emulator->region_data[0x484u] = 24u;
     emulator->region_data[0x485u] = 16u;
-    loaded = format == XXEMUL_DOS_COM ? xxemul_load_com(emulator, image, image_size, io) : xxemul_load_msdos_exe(emulator, image, image_size, io);
+    loaded = format == XXEMUL_DOS_COM ? xxemul_load_com(emulator, image, image_size, io) : xxemul_load_msdos_exe(emulator, image, image_size, io, image_base != 0u);
     xx_io_close(io);
     if (!loaded) {
         xxemul_destroy(emulator);

@@ -2168,7 +2168,7 @@ xxemul_status xxemul_dos_files_exec(xxemul *emulator)
     allocation = (uint16_t)maximum;
     error = dos_process_memory(emulator, 0x48u, allocation, &child);
     if (error) goto fail;
-    load = image.mz && !image.maxalloc ? (uint16_t)(child + allocation - body_paragraphs) : (uint16_t)(child + 16u);
+    load = image.mz && !image.minalloc && !image.maxalloc ? (uint16_t)(child + allocation - body_paragraphs) : (uint16_t)(child + 16u);
     state = emulator->x86;
     memset(state.gpr, 0, sizeof(state.gpr));
     for (i = 0; i < 6u; ++i) state.segment[i] = child;

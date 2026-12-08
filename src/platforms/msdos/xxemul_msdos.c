@@ -216,7 +216,7 @@ static xxemul_status xxemul_dos_memory_allocate(xxemul *emulator)
     return XXEMUL_STATUS_OK;
 }
 
-static uint8_t *xxemul_dos_owned_mcb(xxemul *emulator, uint16_t block)
+static uint8_t *xxemul_dos_find_mcb(xxemul *emulator, uint16_t block)
 {
     uint16_t segment = xxemul_dos_files_mcb_head(emulator);
     uint16_t next;
@@ -227,7 +227,7 @@ static uint8_t *xxemul_dos_owned_mcb(xxemul *emulator, uint16_t block)
     while (xxemul_dos_mcb_next(emulator, segment, &next)) {
         uint8_t *mcb = xxemul_dos_mcb(emulator, segment);
         if ((uint16_t)(segment + 1u) == block) {
-            return xxemul_dos_read_word(mcb + 1u) == emulator->psp_segment ? mcb : NULL;
+            return mcb;
         }
         if (mcb[0] == 'Z') {
             break;
@@ -239,9 +239,10 @@ static uint8_t *xxemul_dos_owned_mcb(xxemul *emulator, uint16_t block)
 
 static xxemul_status xxemul_dos_memory_free(xxemul *emulator)
 {
-    uint8_t *mcb = xxemul_dos_owned_mcb(emulator, emulator->x86.segment[XXEMUL_X86_ES]);
+    uint8_t *mcb = xxemul_dos_find_mcb(emulator, emulator->x86.segment[XXEMUL_X86_ES]);
 
-    if (mcb == NULL || emulator->x86.segment[XXEMUL_X86_ES] == emulator->psp_segment) {
+    if (mcb == NULL || emulator->x86.segment[XXEMUL_X86_ES] == emulator->psp_segment ||
+        xxemul_dos_read_word(mcb + 1u) != emulator->psp_segment) {
         xxemul_dos_result(emulator, 9u, 1);
         return XXEMUL_STATUS_OK;
     }
@@ -254,7 +255,7 @@ static xxemul_status xxemul_dos_memory_resize(xxemul *emulator)
 {
     uint16_t block = emulator->x86.segment[XXEMUL_X86_ES];
     uint16_t requested = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX];
-    uint8_t *mcb = xxemul_dos_owned_mcb(emulator, block);
+    uint8_t *mcb = xxemul_dos_find_mcb(emulator, block);
     uint16_t size;
     uint16_t possible;
     uint8_t final_type;
@@ -262,6 +263,11 @@ static xxemul_status xxemul_dos_memory_resize(xxemul *emulator)
     uint16_t next;
 
     if (mcb == NULL) {
+        xxemul_dos_result(emulator, 9u, 1);
+        return XXEMUL_STATUS_OK;
+    }
+    uint16_t owner = xxemul_dos_read_word(mcb + 1u);
+    if (owner != 0u && owner != emulator->psp_segment) {
         xxemul_dos_result(emulator, 9u, 1);
         return XXEMUL_STATUS_OK;
     }
@@ -288,6 +294,8 @@ static xxemul_status xxemul_dos_memory_resize(xxemul *emulator)
     }
     size = possible;
     mcb[0] = final_type;
+    /* DOS SETBLOCK can claim a free arena entry, just like allocation. */
+    xxemul_dos_write_word(mcb + 1u, emulator->psp_segment);
     xxemul_dos_write_word(mcb + 3u, size);
     if (size > requested + 1u) {
         uint16_t split = (uint16_t)(segment + requested + 1u);

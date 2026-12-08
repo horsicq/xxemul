@@ -45,7 +45,7 @@ int xxemul_dos_is_ne_family_executable(const uint8_t *image, size_t image_size, 
            memcmp(startup + 18u, dos_version_error, sizeof(dos_version_error) - 1u) == 0;
 }
 
-int xxemul_load_msdos_exe(xxemul *emulator, const uint8_t *image, size_t image_size, xx_io_device *io)
+int xxemul_load_msdos_exe(xxemul *emulator, const uint8_t *image, size_t image_size, xx_io_device *io, int fixed_base)
 {
     xx_msdos msdos;
     size_t header_size;
@@ -133,6 +133,15 @@ int xxemul_load_msdos_exe(xxemul *emulator, const uint8_t *image, size_t image_s
         allocated_extra = xx_msdos_get_minalloc(&msdos);
     }
     block_end += allocated_extra;
+    /* /HIGH allocates the largest DOS block, keeps the PSP at the low
+     * end, and puts the resident image against the upper boundary. */
+    if (xx_msdos_get_minalloc(&msdos) == 0u && xx_msdos_get_maxalloc(&msdos) == 0u) {
+        block_end = XXEMUL_DOS_CONVENTIONAL_END_SEGMENT;
+        if (!fixed_base) {
+            load_segment = (uint16_t)(block_end - body_paragraphs);
+            load_address = (uint32_t)load_segment << 4;
+        }
+    }
     for (index = 0u; index < relocation_count; ++index) {
         const uint8_t *entry = image + relocation_offset + index * 4u;
         size_t position = (size_t)xxemul_dos_word(entry + 2u) * 16u + xxemul_dos_word(entry);

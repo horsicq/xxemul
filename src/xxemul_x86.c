@@ -1461,6 +1461,33 @@ static xxemul_status xxemul_x86_pop(xxemul *emulator, uint64_t *value)
     return xxemul_x86_pop_width(emulator, value, xxemul_x86_mode_size(emulator));
 }
 
+static xxemul_status xxemul_x86_push_real_mode_interrupt_frame(xxemul *emulator, uint64_t return_ip)
+{
+    uint64_t saved_sp = emulator->x86.gpr[XXEMUL_X86_RSP];
+    uint64_t mask = xxemul_x86_stack_mask(emulator);
+    xxemul_status status;
+
+    /* Check every word before writing the frame. A later word can hit
+     * the stack limit even when the first push is valid. */
+    for (unsigned index = 1u; index <= 3u; ++index) {
+        uint64_t offset = (saved_sp - index * 2u) & mask;
+        uint64_t address;
+        status = xxemul_x86_dos_address(emulator, XXEMUL_X86_SS, offset, 2u, &address);
+        if (status != XXEMUL_STATUS_OK) return status;
+        for (unsigned byte = 0u; byte < 2u; ++byte) {
+            uint8_t probe;
+            status = xxemul_read_memory(emulator, xxemul_x86_dos_a20(emulator, (uint32_t)(address + byte)), &probe, 1u);
+            if (status != XXEMUL_STATUS_OK) return status;
+        }
+    }
+
+    status = xxemul_x86_push_width(emulator, emulator->x86.flags, 2u);
+    if (status == XXEMUL_STATUS_OK) status = xxemul_x86_push_width(emulator, emulator->x86.segment[XXEMUL_X86_CS], 2u);
+    if (status == XXEMUL_STATUS_OK) status = xxemul_x86_push_width(emulator, return_ip, 2u);
+    if (status != XXEMUL_STATUS_OK) emulator->x86.gpr[XXEMUL_X86_RSP] = saved_sp;
+    return status;
+}
+
 static xxemul_status xxemul_x86_dos_fault_interrupt(xxemul *emulator, uint8_t vector, uint64_t resume_ip, uint64_t *target_ip)
 {
     if ((emulator->dos_cr0 & 1u) != 0u) {
@@ -1478,30 +1505,7 @@ static xxemul_status xxemul_x86_dos_fault_interrupt(xxemul *emulator, uint8_t ve
         if (vector_offset == 0u && vector_segment == 0u) {
             return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         }
-        /* Check the whole real-mode frame before committing any push. A
-         * later word can cross the SS limit even when the first is valid.
-         * Probe physical backing without manufacturing guest data reads. */
-        {
-            uint64_t mask = xxemul_x86_stack_mask(emulator);
-            unsigned index;
-            for (index = 1u; index <= 3u; ++index) {
-                uint64_t offset = (emulator->x86.gpr[XXEMUL_X86_RSP] - index * 2u) & mask;
-                uint64_t address;
-                uint8_t probe;
-                unsigned byte;
-                status = xxemul_x86_dos_address(emulator, XXEMUL_X86_SS, offset, 2u, &address);
-                if (status != XXEMUL_STATUS_OK) return status;
-                for (byte = 0u; byte < 2u; ++byte) {
-                    status = xxemul_read_memory(emulator, xxemul_x86_dos_a20(emulator, (uint32_t)(address + byte)), &probe, 1u);
-                    if (status != XXEMUL_STATUS_OK) return status;
-                }
-            }
-        }
-        status = xxemul_x86_push_width(emulator, emulator->x86.flags, 2u);
-        if (status != XXEMUL_STATUS_OK) return status;
-        status = xxemul_x86_push_width(emulator, emulator->x86.segment[XXEMUL_X86_CS], 2u);
-        if (status != XXEMUL_STATUS_OK) return status;
-        status = xxemul_x86_push_width(emulator, resume_ip, 2u);
+        status = xxemul_x86_push_real_mode_interrupt_frame(emulator, resume_ip);
         if (status != XXEMUL_STATUS_OK) return status;
         status = xxemul_x86_load_dos_segment(emulator, XXEMUL_X86_CS, (uint16_t)vector_segment);
         if (status != XXEMUL_STATUS_OK) return status;
@@ -3277,6 +3281,9 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
     int numeric_x87 = 0;
     xxemul_status status;
 
+#if XXEMUL_ENABLE_MSDOS
+    int single_step = (emulator->x86.flags & XXEMUL_X86_FLAG_TF) != 0u;
+#endif
     emulator->dos_pending_page_fault_error = UINT32_MAX;
 #if XXEMUL_ENABLE_MSDOS
     if (xxemul_dpmi_try_transition(emulator, info, &status)) return status;
@@ -3725,6 +3732,33 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             }
             break;
+        case CDISASM_X86_NAME_BOUND: {
+            uint8_t width = instruction.opcode[0].size;
+            if (emulator->mode == XXEMUL_MODE_X86_64 || instruction.operand_count != 2u ||
+                instruction.opcode[0].type != CDISASM_OPERAND_REGISTER ||
+                instruction.opcode[1].type != CDISASM_OPERAND_MEMORY ||
+                (width != 2u && width != 4u) || instruction.opcode[1].size != 2u * width) {
+                return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            }
+            page_fault_error = UINT32_MAX;
+            status = xxemul_x86_read_operand_tracked(emulator, &instruction, &instruction.opcode[0], next_ip, &left, &page_fault_error);
+            if (status == XXEMUL_STATUS_OK) {
+                status = xxemul_x86_read_operand_tracked(emulator, &instruction, &instruction.opcode[1], next_ip, &right, &page_fault_error);
+            }
+            if (status != XXEMUL_STATUS_OK) {
+                status = xxemul_x86_dos_page_fault(emulator, status, page_fault_error, current_ip, &next_ip);
+                break;
+            }
+            int64_t index = (int64_t)xxemul_sign_extend(left, width);
+            int64_t lower = (int64_t)xxemul_sign_extend(right & xxemul_mask_for_size(width), width);
+            int64_t upper = (int64_t)xxemul_sign_extend(right >> (width * 8u), width);
+            if (index < lower || index > upper) {
+                if (emulator->windows) return xxemul_x86_windows_fault(emulator, UINT32_C(0xc000008c));
+                if (!emulator->dos_mode) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                status = xxemul_x86_dos_fault_interrupt(emulator, 5u, current_ip, &next_ip);
+            }
+            break;
+        }
         case CDISASM_X86_NAME_INTO:
             /* #OF is a trap: save the following IP, with no error word.
              * Real-mode clients may install their own IVT4 handler. The
@@ -5830,6 +5864,12 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 if (status != XXEMUL_STATUS_OK) return status;
                 if ((right == 0x21u || right == 0x15u || right == 0x16u || right == 0x2fu || right == 0x33u) && vector_segment == XXEMUL_DOS_ROM_SEGMENT &&
                     xxemul_x86_dos_rom_vector(vector_offset) == right) {
+                    /* The native service returns synchronously, but a real
+                     * INT leaves its frame in the guest stack below SP. */
+                    original_sp = emulator->x86.gpr[XXEMUL_X86_RSP];
+                    status = xxemul_x86_push_real_mode_interrupt_frame(emulator, next_ip);
+                    if (status != XXEMUL_STATUS_OK) return status;
+                    emulator->x86.gpr[XXEMUL_X86_RSP] = original_sp;
                     status = right == 0x21u ? xxemul_msdos_interrupt(emulator, 0x21u) : xxemul_bios_interrupt(emulator, (uint8_t)right);
                     break;
                 }
@@ -6540,8 +6580,14 @@ instruction_complete:
         }
     }
 #if XXEMUL_ENABLE_MSDOS
-    if (status == XXEMUL_STATUS_OK && emulator->dos_mode && (emulator->x86.flags & XXEMUL_X86_FLAG_TF) != 0u && instruction.name_id != CDISASM_X86_NAME_POPF &&
-        instruction.name_id != CDISASM_X86_NAME_POPFD && instruction.name_id != CDISASM_X86_NAME_IRET && instruction.name_id != CDISASM_X86_NAME_IRETD) {
+    /* TF is sampled at instruction entry. A write to SS suppresses the
+     * boundary trap while the caller can still be updating its stack. */
+    int writes_ss = (instruction.name_id == CDISASM_X86_NAME_MOV || instruction.name_id == CDISASM_X86_NAME_POP) &&
+                    instruction.opcode[0].type == CDISASM_OPERAND_REGISTER && instruction.opcode[0].reg == CDISASM_X86_REG_SS;
+    int changes_flags = instruction.name_id == CDISASM_X86_NAME_POPF || instruction.name_id == CDISASM_X86_NAME_POPFD;
+    if (status == XXEMUL_STATUS_OK && emulator->dos_mode && single_step && !writes_ss &&
+        ((emulator->x86.flags & XXEMUL_X86_FLAG_TF) != 0u || changes_flags) &&
+        instruction.name_id != CDISASM_X86_NAME_IRET && instruction.name_id != CDISASM_X86_NAME_IRETD) {
         uint64_t int1_offset = 0u, int1_segment = 0u;
         int int1_installed;
         if ((emulator->dos_cr0 & 1u) != 0u) {
