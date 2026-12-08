@@ -390,6 +390,17 @@ static inline uint32_t xxemul_video_text_base(uint8_t mode)
 xxemul_status xxemul_dos_mouse_interrupt(xxemul *emulator);
 void xxemul_dos_mouse_cursor(xxemul *emulator, xxemul_video_cursor *cursor);
 xxemul_status xxemul_x86_dos_read_segment(xxemul *emulator, uint8_t segment, uint32_t offset, void *buffer, uint8_t size);
+static inline uint32_t xxemul_dos_clock_quantum(const xxemul *emulator)
+{
+    /* The normal DOS clock is deliberately coarse. A fast IRQ0 timer needs
+     * a finer instruction clock so a typical ISR can return to the guest. */
+    const uint32_t instructions_per_irq = 64u;
+    if (!emulator->dos_pit0.reload) return emulator->dos_pit_clocks_per_instruction;
+    uint32_t limit = emulator->dos_pit0.reload / instructions_per_irq;
+    if (!limit) limit = 1u;
+    return emulator->dos_pit_clocks_per_instruction < limit
+        ? emulator->dos_pit_clocks_per_instruction : limit;
+}
 void xxemul_bios_advance_clock(xxemul *emulator);
 int xxemul_dos_pit0_in(xxemul *emulator, uint16_t port, uint8_t *value);
 int xxemul_dos_pit0_out(xxemul *emulator, uint16_t port, uint8_t value);

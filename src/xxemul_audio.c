@@ -144,14 +144,14 @@ static void advance_speaker(xxemul *emulator, uint64_t clocks)
 
 void xxemul_dos_audio_step(xxemul *emulator)
 {
-    advance_speaker(emulator, emulator->dos_pit_clocks_per_instruction);
+    advance_speaker(emulator, xxemul_dos_clock_quantum(emulator));
 }
 
 void xxemul_audio_idle(xxemul *emulator, size_t instruction_quanta)
 {
     if (!emulator || !emulator->dos_mode || emulator->in_step) return;
     /* Keep intermediate arithmetic in range even with adversarial callers. */
-    const uint32_t quantum = emulator->dos_pit_clocks_per_instruction;
+    const uint32_t quantum = xxemul_dos_clock_quantum(emulator);
     const uint64_t max_quanta = (UINT64_MAX / XXEMUL_AUDIO_SAMPLE_RATE - PIT_HZ) / quantum;
     if (instruction_quanta > max_quanta) instruction_quanta = (size_t)max_quanta;
     advance_speaker(emulator, (uint64_t)instruction_quanta * quantum);

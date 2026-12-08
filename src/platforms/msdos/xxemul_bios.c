@@ -115,7 +115,7 @@ void xxemul_bios_advance_clock(xxemul *emulator)
     if (!emulator->dos_mode || emulator->region_address != 0u || emulator->region_size <= 0x470u) return;
     xxemul_pit0 *timer = &emulator->dos_pit0;
     if (!timer->clocks_left) return; /* Awaiting the complete initial count. */
-    uint32_t clocks = emulator->dos_pit_clocks_per_instruction;
+    uint32_t clocks = xxemul_dos_clock_quantum(emulator);
     while (clocks >= timer->clocks_left) {
         clocks -= timer->clocks_left;
         if (timer->mode == 3u) timer->output_high ^= 1u;

@@ -15,9 +15,9 @@ enum {
     XXEMUL_DOS_AUDIO_HIGH_RATE_CLOCKS_PER_INSTRUCTION = 1
 };
 
-/* Set the PIT clocks advanced per instruction for an active DOS guest.
- * Valid values are 1 to 16, with a default of 16. Use a smaller quantum
- * for a high-rate timer interrupt, and pace live playback to the same quantum. */
+/* Set the nominal PIT clocks per instruction for an active DOS guest.
+ * Valid values are 1 to 16, with a default of 16. A fast guest-programmed
+ * IRQ0 divisor can reduce this quantum for both the timer and speaker. */
 XXEMUL_API xxemul_status xxemul_dos_set_clock_quantum(xxemul *emulator, unsigned pit_clocks_per_instruction);
 
 /* A session supplies signed, 16-bit mono PCM. The caller drains it from the
