@@ -6980,6 +6980,14 @@ static uint64_t win_file_open(xxemul_windows *process, const char *guest_path, u
     int exists;
     int writable = (access & 0x40000000u) != 0u;
     int readable = (access & 0x80000000u) != 0u;
+    /* Named console devices refer to the current guest console. */
+    if (win_equal(guest_path, "CONIN$") || win_equal(guest_path, "CONOUT$")) {
+        if (disposition != 3u) {
+            process->last_error = 87u;
+            return WIN_INVALID_HANDLE;
+        }
+        return win_equal(guest_path, "CONIN$") ? 0x10u : 0x11u;
+    }
     if (!win_guest_path(process, guest_path, host_path, sizeof(host_path))) {
         process->last_error = 3u;
         return WIN_INVALID_HANDLE;
