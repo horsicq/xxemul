@@ -3632,6 +3632,7 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"user32.dll", "CheckMenuItem"},
     {"user32.dll", "ClientToScreen"},
     {"user32.dll", "CloseClipboard"},
+    {"user32.dll", "CloseWindowStation"},
     {"user32.dll", "CopyAcceleratorTableA"},
     {"user32.dll", "CopyRect"},
     {"user32.dll", "CreateDialogIndirectParamA"},
@@ -3694,6 +3695,7 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"user32.dll", "GetNextDlgGroupItem"},
     {"user32.dll", "GetNextDlgTabItem"},
     {"user32.dll", "GetParent"},
+    {"user32.dll", "GetProcessWindowStation"},
     {"user32.dll", "GetPropA"},
     {"user32.dll", "GetScrollPos"},
     {"user32.dll", "GetScrollRange"},
@@ -3705,6 +3707,7 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"user32.dll", "GetTopWindow"},
     {"user32.dll", "GetUpdateRect"},
     {"user32.dll", "GetWindow"},
+    {"user32.dll", "GetWindowStation"},
     {"user32.dll", "GetWindowDC"},
     {"user32.dll", "GetWindowLongA"},
     {"user32.dll", "GetWindowRect"},
@@ -13755,6 +13758,21 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
     if (strcmp(name, "GetStdHandle") == 0) {
         uint32_t which = (uint32_t)arg[0];
         *result = which == 0xfffffff6u ? 0x10u : which == 0xfffffff5u ? 0x11u : which == 0xfffffff4u ? 0x12u : WIN_INVALID_HANDLE;
+        return XXEMUL_STATUS_OK;
+    }
+    if (strcmp(name, "GetProcessWindowStation") == 0 || strcmp(name, "GetWindowStation") == 0) {
+        *result = 0xF0000u;
+        return XXEMUL_STATUS_OK;
+    }
+    if (strcmp(name, "CloseWindowStation") == 0) {
+        if (arg[0] == 0xF0000u) {
+            *result = 1u;
+        } else if (arg[0] == 0u) {
+            process->last_error = 6u;
+            *result = 0u;
+        } else {
+            *result = 1u;
+        }
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "GetCurrentProcess") == 0) {

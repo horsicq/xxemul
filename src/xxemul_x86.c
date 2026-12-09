@@ -5439,8 +5439,15 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             break;
         case CDISASM_X86_NAME_BSWAP:
             if (instruction.operand_count < 1u || instruction.opcode[0].type != CDISASM_OPERAND_REGISTER ||
-                (instruction.opcode[0].size != 4u && instruction.opcode[0].size != 8u)) {
+                (instruction.opcode[0].size != 2u && instruction.opcode[0].size != 4u && instruction.opcode[0].size != 8u)) {
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            }
+            if (instruction.opcode[0].size == 2u) {
+                /* The 16-bit form has an architecturally undefined result.
+                 * Model the observed AMD Ryzen behavior: clear the low word
+                 * while preserving the upper register bits and flags. */
+                status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, 0u);
+                break;
             }
             status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[0], next_ip, &left);
             if (status != XXEMUL_STATUS_OK) return status;
@@ -5491,7 +5498,23 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 }
                 break;
             }
-            if (target > (uint64_t)size * 8u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (target > (uint64_t)size * 8u) {
+                if (size == 2u) {
+                    /* Counts above the operand width are undefined. Model the
+                     * observed AMD behavior by rotating the 16-bit source. */
+                    unsigned extra = (unsigned)target - 16u;
+                    uint64_t source = right & UINT64_C(0xffff);
+                    int is_left = instruction.name_id == CDISASM_X86_NAME_SHLD;
+                    uint64_t result = (is_left ? ((source << extra) | (source >> (16u - extra)))
+                                               : ((source >> extra) | (source << (16u - extra)))) & UINT64_C(0xffff);
+                    emulator->x86.flags &= ~(XXEMUL_X86_FLAG_CF | XXEMUL_X86_FLAG_OF);
+                    if ((source >> (is_left ? 16u - extra : extra - 1u)) & 1u) emulator->x86.flags |= XXEMUL_X86_FLAG_CF;
+                    xxemul_x86_set_szp_flags(emulator, result, size);
+                    status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, result);
+                    break;
+                }
+                return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            }
             {
                 uint64_t bits = (uint64_t)size * 8u;
                 uint64_t sign = UINT64_C(1) << (bits - 1u);
