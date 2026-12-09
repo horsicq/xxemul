@@ -20246,6 +20246,13 @@ int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
             }
         }
     }
+    if (getenv("XXEMUL_WIN_TRACE_APIS") != NULL) {
+        fprintf(stderr, "[xxemul API] %s!%s ip=%llx return=%llx sp=%llx a0=%llx a1=%llx a2=%llx a3=%llx\n",
+                api->module, api->name, (unsigned long long)ip, (unsigned long long)return_address,
+                (unsigned long long)process->emulator->x86.gpr[XXEMUL_X86_RSP],
+                (unsigned long long)arguments[0], (unsigned long long)arguments[1],
+                (unsigned long long)arguments[2], (unsigned long long)arguments[3]);
+    }
     if (win_exception_api(process, api, arguments, return_address, info, status)) return 1;
     if (win_variant_reference_api(process, api, arguments, return_address, info, status)) return 1;
     if (win_locale_enum_api(process, api, arguments, return_address, info, status)) return 1;
