@@ -19139,7 +19139,7 @@ static uint64_t win_byte_inc_flags(uint64_t flags, uint32_t position)
            (position & UINT32_C(0x80000000) ? 0x80u : 0u) | (position == UINT32_C(0x80000000) ? 0x800u : 0u);
 }
 
-static uint64_t win_run_match_copy(xxemul_windows *process, uint64_t budget, uint64_t helper)
+static uint64_t win_run_match_copy(xxemul_windows *process, uint64_t budget, uint64_t helper, uint64_t caller, size_t caller_span)
 {
     const uint64_t iteration_steps = 7u;
     xxemul *emulator = process->emulator;
@@ -19179,6 +19179,9 @@ static uint64_t win_run_match_copy(xxemul_windows *process, uint64_t budget, uin
         win_byte_spans_overlap(stack - 4u, 4u, state->ip, 10u) || win_byte_spans_overlap(stack - 4u, 4u, helper, 8u) ||
         win_byte_spans_overlap(destination, count, state->ip, 10u) || win_byte_spans_overlap(destination, count, helper, 8u) ||
         !win_load(process, frame - 4u, 4u, &position)) return 0u;
+    if (caller_span && (win_byte_spans_overlap(frame - 8u, 8u, caller, caller_span) ||
+                        win_byte_spans_overlap(stack - 4u, 4u, caller, caller_span) ||
+                        win_byte_spans_overlap(destination, count, caller, caller_span))) return 0u;
 
     /* Seed the back-reference with bytes preceding EDI. If it overlaps,
      * repeat that prefix using bytes already produced, exactly as MOV/STOSB does. */
@@ -19202,6 +19205,84 @@ static uint64_t win_run_match_copy(xxemul_windows *process, uint64_t budget, uin
     state->flags = win_byte_inc_flags(state->flags, (uint32_t)position);
     if (count == remaining) state->ip = (uint32_t)(state->ip + 10u);
     return count * iteration_steps;
+}
+
+static const uint8_t win_match_feeder[] = {0x81,0xc2,2,0,0,0,0x8b,0xca,0xe9};
+static const uint8_t win_match_setup[] = {0x8b,0x55,0xe8,0xf7,0xda};
+
+static uint64_t win_run_match_region(xxemul_windows *process, uint64_t budget, int feeder)
+{
+    static const uint8_t match_head[] = {0x8a,0x04,0x17,0xe8};
+    static const uint8_t match_helper[] = {0x88,0x45,0xf8,0xaa,0xff,0x45,0xfc,0xc3};
+    static const uint8_t epilogue[] = {0x58,0x58,0xe9};
+    xxemul *emulator = process->emulator;
+    xxemul_x86_state *state = &emulator->x86;
+    uint64_t ip = state->ip, setup = ip, helper, next_ip, steps = 0u, distance, value;
+    uint64_t frame = (uint32_t)state->gpr[XXEMUL_X86_RBP];
+    uint64_t stack = (uint32_t)state->gpr[XXEMUL_X86_RSP];
+    uint32_t previous, result;
+    const uint8_t *code = emulator->region_data + (ip - emulator->region_address), *body;
+
+    if (feeder) setup = (uint32_t)(ip + 13u + win_le32(code + 9u));
+    if (process->image_size < 22u || setup > UINT32_MAX - 21u || setup < process->image_base ||
+        setup - process->image_base > process->image_size - 22u || !win_memory_span(process, setup, 22u)) return 0u;
+    body = emulator->region_data + (setup - emulator->region_address);
+    if (memcmp(body, win_match_setup, sizeof(win_match_setup)) || memcmp(body + 5u, match_head, sizeof(match_head)) ||
+        body[13] != 0xe2u || body[14] != 0xf6u || memcmp(body + 15u, epilogue, sizeof(epilogue))) return 0u;
+    helper = (uint32_t)(setup + 13u + win_le32(body + 9u));
+    next_ip = (uint32_t)(setup + 22u + win_le32(body + 18u));
+    if (!helper || helper < process->image_base || helper - process->image_base > process->image_size - sizeof(match_helper) ||
+        !win_memory_span(process, helper, sizeof(match_helper)) ||
+        memcmp(emulator->region_data + (helper - emulator->region_address), match_helper, sizeof(match_helper)) ||
+        win_byte_spans_overlap(helper, sizeof(match_helper), setup, 22u) ||
+        (feeder && (win_byte_spans_overlap(ip, 13u, setup, 22u) || win_byte_spans_overlap(ip, 13u, helper, sizeof(match_helper)))) ||
+        (process->process_return >= setup && process->process_return - setup < 22u) ||
+        (process->thread_return >= setup && process->thread_return - setup < 22u) ||
+        (process->process_return >= helper && process->process_return - helper < sizeof(match_helper)) ||
+        (process->thread_return >= helper && process->thread_return - helper < sizeof(match_helper))) return 0u;
+
+    if (feeder) {
+        if (budget < 3u) return 0u;
+        /* ADD EDX,2; MOV ECX,EDX; JMP setup. */
+        previous = (uint32_t)state->gpr[XXEMUL_X86_RDX];
+        result = previous + 2u;
+        state->gpr[XXEMUL_X86_RDX] = result;
+        state->gpr[XXEMUL_X86_RCX] = result;
+        state->flags = (state->flags & ~UINT64_C(0x8d5)) | 2u | win_byte_parity_flag((uint8_t)result) |
+                       (result < previous ? 1u : 0u) | ((previous ^ 2u ^ result) & 0x10u) |
+                       (!result ? 0x40u : 0u) | (result >> 31u ? 0x80u : 0u) |
+                       ((~(previous ^ 2u) & (previous ^ result)) >> 31u ? 0x800u : 0u);
+        state->ip = setup;
+        steps = 3u;
+    }
+
+    if (budget - steps < 2u || frame < 24u || !win_memory_span(process, frame - 24u, 4u) ||
+        !xxemul_windows_memory_access(process, setup, sizeof(win_match_setup), 8u, 0) ||
+        !xxemul_windows_memory_access(process, frame - 24u, 4u, 0u, 0) || !win_load(process, frame - 24u, 4u, &distance)) return steps;
+    /* MOV EDX,[EBP-0x18]; NEG EDX. */
+    result = 0u - (uint32_t)distance;
+    state->gpr[XXEMUL_X86_RDX] = result;
+    state->flags = (state->flags & ~UINT64_C(0x8d5)) | 2u | win_byte_parity_flag((uint8_t)result) |
+                   (distance ? 1u : 0u) | (((uint32_t)distance ^ result) & 0x10u) |
+                   (!result ? 0x40u : 0u) | (result >> 31u ? 0x80u : 0u) |
+                   (distance == UINT32_C(0x80000000) ? 0x800u : 0u);
+    state->ip = setup + 5u;
+    steps += 2u;
+
+    if (!xxemul_windows_memory_access(process, setup + 5u, 10u, 8u, 0) ||
+        !xxemul_windows_memory_access(process, helper, sizeof(match_helper), 8u, 0)) return steps;
+    steps += win_run_match_copy(process, budget - steps, helper, setup, 22u);
+    if (state->ip != setup + 15u || budget - steps < 3u || stack > UINT32_MAX - 8u ||
+        !win_memory_span(process, stack, 8u) || !xxemul_windows_memory_access(process, stack, 8u, 0u, 0) ||
+        !xxemul_windows_memory_access(process, setup + 15u, 7u, 8u, 0) ||
+        !xxemul_windows_memory_access(process, next_ip, 1u, 8u, 0) ||
+        !win_load(process, stack, 4u, &value) || !win_load(process, stack + 4u, 4u, &value)) return steps;
+
+    /* Read both POP operands after the copy, which may have changed them. */
+    state->gpr[XXEMUL_X86_RAX] = (uint32_t)value;
+    state->gpr[XXEMUL_X86_RSP] = (uint32_t)(stack + 8u);
+    state->ip = next_ip;
+    return steps + 3u;
 }
 
 static uint64_t win_run_literal_output(xxemul_windows *process, uint64_t budget)
@@ -19356,6 +19437,83 @@ static uint64_t win_run_range_bit(xxemul_windows *process, uint64_t budget, size
     state->flags = saved_flags & UINT64_C(0x3e7fd7); /* Win32 POPFD preserves IOPL/IF here and clears RF. */
     state->ip = next_ip;
     return steps;
+}
+
+static uint64_t win_run_length_class(xxemul_windows *process, uint64_t budget, uint64_t helper, size_t helper_span, size_t span)
+{
+    static const uint8_t return_offsets[] = {0x0bu, 0x36u};
+    static const uint8_t choices[] = {0x0eu, 0x39u, 0x47u};
+    static const uint8_t setup_steps[] = {7u, 8u, 5u};
+    static const uint32_t offsets[] = {2u, 0x82u, 0x102u};
+    const uint64_t selector_steps = 5u;
+    xxemul *emulator = process->emulator;
+    xxemul_x86_state *state = &emulator->x86;
+    uint64_t ip = state->ip, stack = (uint32_t)state->gpr[XXEMUL_X86_RSP], steps = 0u;
+    uint8_t *slots;
+    size_t kind = 0u;
+    uint32_t left, right, result;
+
+    if (budget < selector_steps + 20u || stack < 12u ||
+        !xxemul_windows_memory_access(process, stack - 8u, 8u, 1u, 0) ||
+        win_byte_spans_overlap(stack - 8u, 8u, ip, span) ||
+        win_byte_spans_overlap(stack - 8u, 8u, helper, helper_span)) return 0u;
+    slots = emulator->region_data + (stack - 8u - emulator->region_address);
+
+    for (size_t selector = 0u; selector < 2u; ++selector) {
+        uint64_t resume = state->ip, old_ax = state->gpr[XXEMUL_X86_RAX], old_sp = state->gpr[XXEMUL_X86_RSP];
+        uint64_t decoded;
+        uint8_t previous[8];
+
+        if (budget - steps < selector_steps + 20u) return steps;
+        memcpy(previous, slots, sizeof(previous));
+        win_put32(slots + 4u, (uint32_t)old_ax);
+        win_put32(slots, (uint32_t)(ip + return_offsets[selector]));
+        state->gpr[XXEMUL_X86_RAX] = (uint32_t)(old_ax + selector);
+        state->gpr[XXEMUL_X86_RSP] = stack - 8u;
+        state->ip = helper;
+        decoded = win_run_range_bit(process, budget - steps - selector_steps, helper_span, ip, span);
+        if (!decoded) {
+            memcpy(slots, previous, sizeof(previous));
+            state->gpr[XXEMUL_X86_RAX] = old_ax;
+            state->gpr[XXEMUL_X86_RSP] = old_sp;
+            state->ip = resume;
+            return steps;
+        }
+        state->gpr[XXEMUL_X86_RAX] = win_le32(slots + 4u);
+        state->gpr[XXEMUL_X86_RSP] = stack;
+        steps += decoded + selector_steps;
+        if (selector == 1u) {
+            kind = (state->flags & 1u) ? 2u : 1u;
+            break;
+        }
+        if (!(state->flags & 1u)) break;
+        state->ip = (uint32_t)(ip + 0x2bu);
+    }
+
+    /* Stop at the first unexecuted instruction if the setup cannot finish.
+     * The short and middle forms load the position argument before CALL. */
+    state->ip = (uint32_t)(ip + choices[kind]);
+    if (budget - steps < setup_steps[kind]) return steps;
+    left = (uint32_t)state->gpr[XXEMUL_X86_RAX];
+    right = offsets[kind];
+    if (kind != 2u) {
+        if (stack > UINT32_MAX - 11u || !xxemul_windows_memory_access(process, stack + 8u, 4u, 0u, 0)) return steps;
+        left += right;
+        right = win_le32(emulator->region_data + (stack + 8u - emulator->region_address)) << 3u;
+        state->gpr[XXEMUL_X86_RDX] = right;
+    }
+    result = left + right;
+    state->gpr[XXEMUL_X86_RAX] = result;
+    state->gpr[XXEMUL_X86_RCX] = (state->gpr[XXEMUL_X86_RCX] & ~UINT64_C(0xff)) | (kind == 2u ? 8u : 3u);
+    state->flags = (state->flags & ~UINT64_C(0x8d5)) | 2u | (uint64_t)(result < left) |
+                   win_byte_parity_flag((uint8_t)result) | ((left ^ right ^ result) & 0x10u) |
+                   (!result ? 0x40u : 0u) | (result >> 31u ? 0x80u : 0u) |
+                   ((~(left ^ right) & (left ^ result)) >> 31u ? 0x800u : 0u);
+    win_put32(slots + 4u, (uint32_t)kind * 8u);
+    win_put32(slots, (uint32_t)(ip + 0x27u));
+    state->gpr[XXEMUL_X86_RSP] = stack - 8u;
+    state->ip = (uint32_t)(ip - 0x2cu);
+    return steps + setup_steps[kind];
 }
 
 static uint64_t win_run_match_dispatch(xxemul_windows *process, uint64_t budget, uint64_t helper, size_t helper_span, size_t span)
@@ -19654,6 +19812,13 @@ uint64_t xxemul_windows_run_byte_loop(xxemul_windows *process, uint64_t budget)
         0x8b,0x45,0xec,0x05,0xc0,0,0,0,0xe8,0xf0,0xfd,0xff,0xff,0x0f,0x83,0x9a,0,0,0,
         0x8b,0x45,0xec,0x05,0xcc,0,0,0,0xe8,0xdd,0xfd,0xff,0xff,0x72,0x38,
         0x8b,0x04,0x24,0x05,0xf0,0,0,0,0xe8,0xce,0xfd,0xff,0xff,0x72,0x5f};
+    static const uint8_t length_class[] = {
+        0x50,0x05,0,0,0,0,0xe8,0x7a,0xff,0xff,0xff,0x58,0x72,0x1d,
+        0x68,0,0,0,0,0xb1,3,0x05,2,0,0,0,0x8b,0x54,0x24,0x0c,0xd3,0xe2,0x03,0xc2,
+        0xe8,0xad,0xff,0xff,0xff,0x58,0x03,0xd0,0xc3,
+        0x50,0x05,1,0,0,0,0xe8,0x4f,0xff,0xff,0xff,0x58,0x72,0x0e,
+        0x68,8,0,0,0,0xb1,3,0x05,0x82,0,0,0,0xeb,0xd3,
+        0x68,0x10,0,0,0,0x05,2,1,0,0,0xb1,8,0xeb,0xcd};
     static const uint8_t range_bit[] = {
         0xc1,0xe0,0x02,0x03,0x43,0x0c,0x8b,0xc8,0x8b,0x01,0x8b,0x55,0xf4,0xc1,0xea,0x0b,
         0xf7,0xe2,0x3b,0x45,0xf0,0x76,0x28,0x89,0x45,0xf4,0xba,0x00,0x08,0x00,0x00,0x2b,
@@ -19663,14 +19828,18 @@ uint64_t xxemul_windows_run_byte_loop(xxemul_windows *process, uint64_t budget)
     xxemul *emulator = process->emulator;
     uint64_t ip = emulator->x86.ip, steps, helper = 0u;
     const size_t length_body_span = 31u;
-    size_t remaining, span, slot, length_entry_size = 0u;
+    size_t remaining, span, slot, length_entry_size = 0u, match_entry_size = 0u;
     const uint8_t *code;
-    int compare, range, literal, shift, bits, length, symbol, dispatch;
+    int compare, range, literal, shift, bits, length, symbol, dispatch, classify_length;
 
-    if (budget < 4u || ip < process->image_base || ip - process->image_base >= process->image_size) return 0u;
+    if (budget < 2u || ip < process->image_base || ip - process->image_base >= process->image_size) return 0u;
     remaining = (size_t)(process->image_size - (ip - process->image_base));
     if (remaining < sizeof(match_helper) || !win_memory_span(process, ip, sizeof(match_helper))) return 0u;
     code = emulator->region_data + (ip - emulator->region_address);
+    if (remaining >= 13u && win_memory_span(process, ip, 13u) && !memcmp(code, win_match_feeder, sizeof(win_match_feeder)))
+        match_entry_size = 13u;
+    else if (!memcmp(code, win_match_setup, sizeof(win_match_setup))) match_entry_size = sizeof(win_match_setup);
+    if (budget < 4u && !match_entry_size) return 0u;
     literal = code[0] == match_helper[0] && !memcmp(code, match_helper, sizeof(match_helper));
     shift = code[0] == dword_shift[0] && remaining >= sizeof(dword_shift) && win_memory_span(process, ip, sizeof(dword_shift)) &&
             !memcmp(code, dword_shift, sizeof(dword_shift));
@@ -19693,11 +19862,13 @@ uint64_t xxemul_windows_run_byte_loop(xxemul_windows *process, uint64_t budget)
              !memcmp(code, symbol_head, sizeof(symbol_head)) && !memcmp(code + 30u, symbol_tail, sizeof(symbol_tail));
     dispatch = code[0] == match_dispatch[0] && remaining >= sizeof(match_dispatch) && win_memory_span(process, ip, sizeof(match_dispatch)) &&
                !memcmp(code, match_dispatch, sizeof(match_dispatch));
+    classify_length = code[0] == length_class[0] && remaining >= sizeof(length_class) && win_memory_span(process, ip, sizeof(length_class)) &&
+                      !memcmp(code, length_class, sizeof(length_class));
     span = literal ? sizeof(match_helper) : shift ? sizeof(dword_shift) : compare ? 17u : range ? sizeof(range_bit) :
            bits ? 25u : length ? (length_entry_size ? wrapper_span : length_body_span) : symbol ? 36u :
-           dispatch ? sizeof(match_dispatch) : 0x42u;
-    if (bits || length || symbol || dispatch) {
-        size_t return_offset = bits ? 20u : length ? length_entry_size + 10u : symbol ? 30u : 13u;
+           dispatch ? sizeof(match_dispatch) : classify_length ? sizeof(length_class) : match_entry_size ? match_entry_size : 0x42u;
+    if (bits || length || symbol || dispatch || classify_length) {
+        size_t return_offset = bits ? 20u : length ? length_entry_size + 10u : symbol ? 30u : dispatch ? 13u : 11u;
         helper = (uint32_t)(ip + return_offset + win_le32(code + return_offset - 4u));
         if (process->image_size < sizeof(range_bit) || helper < process->image_base || helper - process->image_base > process->image_size - sizeof(range_bit) ||
             !win_memory_span(process, helper, sizeof(range_bit)) || !xxemul_windows_memory_access(process, helper, sizeof(range_bit), 8u, 0) ||
@@ -19705,7 +19876,7 @@ uint64_t xxemul_windows_run_byte_loop(xxemul_windows *process, uint64_t budget)
             win_byte_spans_overlap(helper, sizeof(range_bit), ip, span) ||
             (process->process_return >= helper && process->process_return - helper < sizeof(range_bit)) ||
             (process->thread_return >= helper && process->thread_return - helper < sizeof(range_bit))) return 0u;
-    } else if (!literal && !shift && !compare && !range) {
+    } else if (!match_entry_size && !literal && !shift && !compare && !range) {
         if (remaining >= 10u && win_memory_span(process, ip, 10u) && !memcmp(code, match_head, sizeof(match_head)) && code[8] == 0xe2u && code[9] == 0xf6u) {
             helper = (uint32_t)(ip + 8u + win_le32(code + 4u));
             span = 10u;
@@ -19729,7 +19900,8 @@ uint64_t xxemul_windows_run_byte_loop(xxemul_windows *process, uint64_t budget)
     for (slot = 0u; slot < WIN_MAX_CHILDREN; ++slot) {
         if (process->children[slot].active) return 0u;
     }
-    if (literal) steps = win_run_literal_output(process, budget);
+    if (match_entry_size) steps = win_run_match_region(process, budget, match_entry_size == 13u);
+    else if (literal) steps = win_run_literal_output(process, budget);
     else if (shift) steps = win_run_dword_shift(process, budget);
     else if (compare) steps = win_run_equal_bytes(process, budget, (int8_t)code[8]);
     else if (range) steps = win_run_range_bit(process, budget, span, 0u, 0u);
@@ -19738,7 +19910,8 @@ uint64_t xxemul_windows_run_byte_loop(xxemul_windows *process, uint64_t budget)
     else if (length) steps = win_run_length_bits(process, budget, helper, sizeof(range_bit), length_body_span);
     else if (symbol) steps = win_run_symbol_dispatch(process, budget, helper, sizeof(range_bit), span);
     else if (dispatch) steps = win_run_match_dispatch(process, budget, helper, sizeof(range_bit), span);
-    else if (helper) steps = win_run_match_copy(process, budget, helper);
+    else if (classify_length) steps = win_run_length_class(process, budget, helper, sizeof(range_bit), span);
+    else if (helper) steps = win_run_match_copy(process, budget, helper, 0u, 0u);
     else steps = win_run_zero_bytes(process, budget);
     if (!steps) return 0u;
     emulator->x86_tsc += steps;
