@@ -305,7 +305,8 @@ enum {
     WIN_HANDLE_FIND = 9,
     WIN_HANDLE_SNAPSHOT = 10,
     WIN_HANDLE_TOKEN = 11,
-    WIN_HANDLE_MUTEX = 12
+    WIN_HANDLE_MUTEX = 12,
+    WIN_HANDLE_WINDOW_STATION = 13
 };
 
 typedef struct win_allocation {
@@ -947,6 +948,7 @@ struct xxemul_windows {
     uint64_t loader_entry;
     uint8_t startup_pending;
     uint8_t main_dll_slot, main_dll_complete;
+    uint64_t process_window_station;
     win_tls_image main_tls;
     win_thread_context threads[WIN_MAX_THREADS];
     unsigned thread_current;
@@ -1876,6 +1878,9 @@ static const char *const win_extra_export_names[] = {
     "SetCurrentDirectoryA",
     "GetProcessId",
     "GetThreadId",
+    "GetProcessWindowStation",
+    "GetUserObjectInformationA",
+    "GetUserObjectInformationW",
     "IsWow64Process",
     "SetTimer",
     "MoveWindow",
@@ -2758,6 +2763,8 @@ static uint8_t win_argument_count(const char *name)
     if (win_equal(name, "SetEnvironmentVariableA")) return 2u;
     if (win_equal(name, "SetCurrentDirectoryA")) return 1u;
     if (win_equal(name, "GetProcessId") || win_equal(name, "GetThreadId")) return 1u;
+    if (win_equal(name, "GetProcessWindowStation")) return 0u;
+    if (win_equal(name, "GetUserObjectInformationA") || win_equal(name, "GetUserObjectInformationW")) return 5u;
     if (win_equal(name, "SetTimer")) return 4u;
     if (win_equal(name, "MoveWindow")) return 6u;
     if (win_equal(name, "DialogBoxParamA") || win_equal(name, "DialogBoxParamW") ||
@@ -3632,7 +3639,6 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"user32.dll", "CheckMenuItem"},
     {"user32.dll", "ClientToScreen"},
     {"user32.dll", "CloseClipboard"},
-    {"user32.dll", "CloseWindowStation"},
     {"user32.dll", "CopyAcceleratorTableA"},
     {"user32.dll", "CopyRect"},
     {"user32.dll", "CreateDialogIndirectParamA"},
@@ -3676,6 +3682,9 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"user32.dll", "GetCursorPos"},
     {"user32.dll", "GetDC"},
     {"user32.dll", "GetDesktopWindow"},
+    {"user32.dll", "GetProcessWindowStation"},
+    {"user32.dll", "GetUserObjectInformationA"},
+    {"user32.dll", "GetUserObjectInformationW"},
     {"user32.dll", "GetDialogBaseUnits"},
     {"user32.dll", "GetDlgCtrlID"},
     {"user32.dll", "GetDlgItem"},
@@ -3695,7 +3704,6 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"user32.dll", "GetNextDlgGroupItem"},
     {"user32.dll", "GetNextDlgTabItem"},
     {"user32.dll", "GetParent"},
-    {"user32.dll", "GetProcessWindowStation"},
     {"user32.dll", "GetPropA"},
     {"user32.dll", "GetScrollPos"},
     {"user32.dll", "GetScrollRange"},
@@ -3707,7 +3715,6 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"user32.dll", "GetTopWindow"},
     {"user32.dll", "GetUpdateRect"},
     {"user32.dll", "GetWindow"},
-    {"user32.dll", "GetWindowStation"},
     {"user32.dll", "GetWindowDC"},
     {"user32.dll", "GetWindowLongA"},
     {"user32.dll", "GetWindowRect"},
@@ -7109,6 +7116,29 @@ static win_handle *win_handle_at(xxemul_windows *process, uint64_t handle)
     return entry;
 }
 
+static uint64_t win_process_window_station(xxemul_windows *process)
+{
+    size_t slot;
+    win_handle *entry;
+    if (process->process_window_station) return process->process_window_station;
+    for (slot = 0u; slot < WIN_MAX_HANDLES; ++slot)
+        if (!process->handles[slot].in_use) break;
+    if (slot == WIN_MAX_HANDLES) {
+        process->last_error = 4u; /* ERROR_TOO_MANY_OPEN_FILES */
+        return 0u;
+    }
+    entry = &process->handles[slot];
+    memset(entry, 0, sizeof(*entry));
+    entry->kind = WIN_HANDLE_WINDOW_STATION;
+    entry->name[0] = 'W'; entry->name[1] = 'i'; entry->name[2] = 'n'; entry->name[3] = 'S';
+    entry->name[4] = 't'; entry->name[5] = 'a'; entry->name[6] = '0';
+    entry->references = 1u;
+    entry->root_slot = (uint16_t)slot;
+    entry->in_use = 1u;
+    process->process_window_station = UINT64_C(0x100) + slot;
+    return process->process_window_station;
+}
+
 /* The guest's own program file and synthetic system-module file handles may
  * be opened for reading only; no handle-based setter may touch the host file. */
 static int win_file_host_protected(const xxemul_windows *process, const win_handle *entry)
@@ -7354,6 +7384,9 @@ static int win_close_handle(xxemul_windows *process, uint64_t handle)
     if (handle == 0x10u || handle == 0x11u || handle == 0x12u) return 1;
     root = win_handle_at(process, handle);
     if (root == NULL) return 0;
+    /* A process-owned window-station handle is a USER object, not a
+     * closable kernel handle. Keep the cached handle live. */
+    if (root->kind == WIN_HANDLE_WINDOW_STATION) return 0;
     slot = (size_t)(handle - 0x100u);
     entry = &process->handles[slot];
     if (entry != root) memset(entry, 0, sizeof(*entry));
@@ -11164,6 +11197,9 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
     int wide;
 
     *result = 0;
+    if (getenv("XXEMUL_WIN_API_TRACE"))
+        fprintf(stderr, "[xxemul API] %s::%s arg0=%llx arg1=%llx\n", api->module, name,
+                (unsigned long long)arg[0], (unsigned long long)arg[1]);
     if (win_equal(api->module, "imm32.dll") && win_equal(name, "ImmAssociateContext")) {
         /* Guest windows receive committed text directly and have no IME
          * context to detach. A null association leaves that state intact. */
@@ -11592,6 +11628,64 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
     }
     if (strcmp(name, "Process32First") == 0 || strcmp(name, "Process32FirstW") == 0 || strcmp(name, "Process32Next") == 0 || strcmp(name, "Process32NextW") == 0)
         return win_toolhelp_process_entry(process, arg, win_suffix(name, "W"), win_prefix(name, "Process32First"), result);
+    if (strcmp(name, "GetProcessWindowStation") == 0) {
+        *result = win_process_window_station(process);
+        return XXEMUL_STATUS_OK;
+    }
+    if (strcmp(name, "GetUserObjectInformationA") == 0 || strcmp(name, "GetUserObjectInformationW") == 0) {
+        win_handle *object = win_handle_at(process, arg[0]);
+        uint32_t index = (uint32_t)arg[1], required;
+        uint8_t bytes[32] = {0};
+        int wide = win_suffix(name, "W");
+        const char *text = index == 2u ? "WinSta0" : "WindowStation";
+        size_t text_length;
+        if (!object || object->kind != WIN_HANDLE_WINDOW_STATION) {
+            /* The observed Windows A/W APIs leave last error unchanged here. */
+            *result = 0u;
+            return XXEMUL_STATUS_OK;
+        }
+        if (index == 1u) {
+            required = 12u; /* USEROBJECTFLAGS */
+            win_put32(bytes, 0u);
+            win_put32(bytes + 4u, 0u);
+            win_put32(bytes + 8u, 1u); /* WSF_VISIBLE: interactive guest station */
+        } else if (index == 2u || index == 3u) {
+            text = index == 2u ? object->name : "WindowStation";
+            text_length = strlen(text) + 1u;
+            required = (uint32_t)(text_length * (wide ? 2u : 1u));
+            if (wide) {
+                size_t i;
+                for (i = 0u; i < text_length; ++i) win_put16(bytes + i * 2u, (uint16_t)(unsigned char)text[i]);
+            } else memcpy(bytes, text, text_length);
+        } else {
+            process->last_error = 87u; /* ERROR_INVALID_PARAMETER */
+            *result = 0u;
+            return XXEMUL_STATUS_OK;
+        }
+        if (arg[4] && !win_memory_span(process, arg[4], 4u)) {
+            process->last_error = 998u;
+            *result = 0u;
+            return XXEMUL_STATUS_OK;
+        }
+        /* On an ANSI short-buffer query Windows reports the underlying UTF-16
+         * byte count; a successful ANSI query reports the converted length. */
+        if (arg[4]) (void)win_store(process, arg[4], 4u,
+                                    !wide && (index == 2u || index == 3u) && (arg[3] < required || !arg[2])
+                                        ? required * 2u : required);
+        /* Microsoft specifies that an undersized buffer is not partially filled. */
+        if (arg[3] < required || !arg[2]) {
+            process->last_error = 122u; /* ERROR_INSUFFICIENT_BUFFER */
+            *result = 0u;
+            return XXEMUL_STATUS_OK;
+        }
+        if (!win_memory_span(process, arg[2], required) || !win_write(process, arg[2], bytes, required)) {
+            process->last_error = 998u;
+            *result = 0u;
+            return XXEMUL_STATUS_OK;
+        }
+        *result = 1u;
+        return XXEMUL_STATUS_OK;
+    }
     if (strcmp(name, "FindWindowA") == 0 || strcmp(name, "FindWindowW") == 0) return win_gui_find_window(process, arg, win_suffix(name, "W"), result);
     {
         xxemul_status dialog_status;
@@ -13758,21 +13852,6 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
     if (strcmp(name, "GetStdHandle") == 0) {
         uint32_t which = (uint32_t)arg[0];
         *result = which == 0xfffffff6u ? 0x10u : which == 0xfffffff5u ? 0x11u : which == 0xfffffff4u ? 0x12u : WIN_INVALID_HANDLE;
-        return XXEMUL_STATUS_OK;
-    }
-    if (strcmp(name, "GetProcessWindowStation") == 0 || strcmp(name, "GetWindowStation") == 0) {
-        *result = 0xF0000u;
-        return XXEMUL_STATUS_OK;
-    }
-    if (strcmp(name, "CloseWindowStation") == 0) {
-        if (arg[0] == 0xF0000u) {
-            *result = 1u;
-        } else if (arg[0] == 0u) {
-            process->last_error = 6u;
-            *result = 0u;
-        } else {
-            *result = 1u;
-        }
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "GetCurrentProcess") == 0) {

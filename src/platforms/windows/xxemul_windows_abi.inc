@@ -152,9 +152,6 @@ static uint8_t win_import_argument_count(const char *name)
         {"GetMenuItemInfoW", 4u}, /* user32.dll:609 */
         {"GetMenuStringW", 5u}, /* user32.dll:613 */
         {"GetPaletteEntries", 4u}, /* gdi32.dll:427 */
-        {"GetProcessWindowStation", 0u}, /* user32.dll */
-        {"GetWindowStation", 0u}, /* user32.dll (deprecated alias) */
-        {"CloseWindowStation", 1u}, /* user32.dll */
         {"GetPropW", 2u}, /* user32.dll:656 */
         {"GetRgnBox", 2u}, /* gdi32.dll:441 */
         {"GetScrollInfo", 3u}, /* user32.dll:667 */

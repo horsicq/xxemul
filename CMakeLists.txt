@@ -578,14 +578,21 @@ if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests AND _xxemul_full_p
                     --test $<TARGET_FILE:xxemul_windows_dialog_tests>
                     --work "${CMAKE_CURRENT_BINARY_DIR}/windows-dialog-tests" --dialogs)
             set_tests_properties(xxemul_windows_dialog_tests PROPERTIES TIMEOUT 60)
-            add_executable(xxemul_windows_find_window_tests tests/test_windows_find_window.c)
+    add_executable(xxemul_windows_find_window_tests tests/test_windows_find_window.c)
             target_link_libraries(xxemul_windows_find_window_tests PRIVATE xxemul::xxemul)
             add_test(NAME xxemul_windows_find_window_tests
                 COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_windows_registry_temp.py"
                     --test $<TARGET_FILE:xxemul_windows_find_window_tests>
                     --work "${CMAKE_CURRENT_BINARY_DIR}/windows-find-window-tests" --dialogs)
-            set_tests_properties(xxemul_windows_find_window_tests PROPERTIES TIMEOUT 60)
-            add_executable(xxemul_windows_toolhelp_tests tests/test_windows_toolhelp.c)
+    set_tests_properties(xxemul_windows_find_window_tests PROPERTIES TIMEOUT 60)
+    add_executable(xxemul_windows_user_objects_tests tests/test_windows_user_objects.c)
+    target_link_libraries(xxemul_windows_user_objects_tests PRIVATE xxemul::xxemul)
+    add_test(NAME xxemul_windows_user_objects_tests
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_windows_registry_temp.py"
+            --test $<TARGET_FILE:xxemul_windows_user_objects_tests>
+            --work "${CMAKE_CURRENT_BINARY_DIR}/windows-user-objects-tests")
+    set_tests_properties(xxemul_windows_user_objects_tests PROPERTIES TIMEOUT 60)
+    add_executable(xxemul_windows_toolhelp_tests tests/test_windows_toolhelp.c)
             target_link_libraries(xxemul_windows_toolhelp_tests PRIVATE xxemul::xxemul)
             add_test(NAME xxemul_windows_toolhelp_tests
                 COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_windows_registry_temp.py"

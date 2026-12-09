@@ -5843,6 +5843,10 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_INT3:
         case CDISASM_X86_NAME_INT:
             if (instruction.name_id == CDISASM_X86_NAME_INT3) {
+                if (emulator->debug_traps) {
+                    status = XXEMUL_STATUS_BREAKPOINT;
+                    break;
+                }
                 if (emulator->windows) {
                     status = XXEMUL_STATUS_BREAKPOINT;
                     break;
