@@ -245,9 +245,15 @@ typedef struct win_toolhelp_process {
     uint8_t is64;
     char name[260];
 } win_toolhelp_process;
+#define WIN_TOOLHELP_THREADS 64u
+typedef struct win_toolhelp_thread {
+    uint32_t id, owner;
+} win_toolhelp_thread;
 typedef struct win_toolhelp_snapshot {
     win_toolhelp_process processes[WIN_TOOLHELP_PROCESSES];
     size_t count, cursor;
+    win_toolhelp_thread threads[WIN_TOOLHELP_THREADS];
+    size_t thread_count, thread_cursor;
     uint32_t flags;
 } win_toolhelp_snapshot;
 
@@ -913,6 +919,7 @@ struct xxemul_windows {
     win_memory_page *memory_pages;
     size_t memory_page_count;
     uint8_t memory_dep;
+    uint8_t kuser_shared[XXEMUL_WINDOWS_KUSER_SHARED_SIZE];
     size_t allocation_count;
     win_vectored_handler vectored_handlers[WIN_MAX_VECTORED_HANDLERS];
     size_t vectored_handler_count;
@@ -1563,6 +1570,35 @@ static const char *const win_export_names[] = {"LoadLibraryA",
                                                "TlsGetValue",
                                                "TlsSetValue",
                                                "OutputDebugStringA",
+    "OutputDebugStringW",
+    "GetSystemDefaultLCID",
+    "CheckRemoteDebuggerPresent",
+    "VirtualAllocEx",
+    "VirtualQueryEx",
+    "OpenEventA",
+    "OpenEventW",
+    "OpenMutexA",
+    "OpenMutexW",
+    "InterlockedCompareExchange",
+    "InterlockedExchangeAdd",
+    "Module32First",
+    "Module32FirstW",
+    "Module32Next",
+    "Module32NextW",
+    "WinExec",
+    "MessageBoxExA",
+    "MessageBoxExW",
+    "CompareFileTime",
+    "WriteProcessMemory",
+    "UnrealizeObject",
+    "EnumResourceNamesA",
+    "EnumResourceNamesW",
+    "EnumResourceTypesA",
+    "EnumResourceTypesW",
+    "EnumResourceLanguagesA",
+    "EnumResourceLanguagesW",
+    "EnumServicesStatusExW",
+    "WTSSendMessageW",
                                                "DebugBreak",
                                                "GetFileTime",
                                                "SetFileTime",
@@ -1724,6 +1760,20 @@ static const char *const win_extra_export_names[] = {
     "NtQueryInformationThread",
     "ZwQueryInformationThread",
     "ZwQueryInformationProcess",
+    "NtSetInformationProcess",
+    "ZwSetInformationProcess",
+    "NtClose",
+    "ZwClose",
+    "NtQueryVirtualMemory",
+    "ZwQueryVirtualMemory",
+    "NtOpenFile",
+    "ZwOpenFile",
+    "NtCreateSection",
+    "ZwCreateSection",
+    "NtMapViewOfSection",
+    "ZwMapViewOfSection",
+    "NtUnmapViewOfSection",
+    "ZwUnmapViewOfSection",
     "RtlGetCurrentPeb",
     "GetProcessHeaps",
     "RtlGetProcessHeaps",
@@ -1861,8 +1911,10 @@ static const char *const win_extra_export_names[] = {
     "CheckSumMappedFile",
     "CreateToolhelp32Snapshot",
     "Process32First",
+    "Thread32First",
     "Process32FirstW",
     "Process32Next",
+    "Thread32Next",
     "Process32NextW",
     "IsBadReadPtr",
     "IsBadWritePtr",
@@ -2703,8 +2755,16 @@ static uint8_t win_argument_count(const char *name)
     if (win_equal(name, "NtQueryInformationThread") || win_equal(name, "ZwQueryInformationThread") || win_equal(name, "ZwQueryInformationProcess")) return 5u;
     if (win_equal(name, "NtQueryInformationProcess")) return 5u;
     if (win_equal(name, "IsBadReadPtr") || win_equal(name, "IsBadWritePtr")) return 2u;
+    if (win_equal(name, "CompareFileTime")) return 2u;
+    if (win_equal(name, "WriteProcessMemory")) return 5u;
+    if (win_equal(name, "UnrealizeObject")) return 2u;
+    if (win_equal(name, "EnumResourceTypesA") || win_equal(name, "EnumResourceTypesW") || win_equal(name, "EnumResourceNamesA") ||
+        win_equal(name, "EnumResourceNamesW")) return 3u;
+    if (win_equal(name, "EnumResourceLanguagesA") || win_equal(name, "EnumResourceLanguagesW")) return 4u;
+    if (win_equal(name, "EnumServicesStatusExW")) return 8u;
+    if (win_equal(name, "WTSSendMessageW")) return 8u;
     if (win_equal(name, "CreateToolhelp32Snapshot") || win_equal(name, "Process32First") || win_equal(name, "Process32FirstW") || win_equal(name, "Process32Next") ||
-        win_equal(name, "Process32NextW"))
+        win_equal(name, "Process32NextW") || win_equal(name, "Thread32First") || win_equal(name, "Thread32Next"))
         return 2u;
     if (win_equal(name, "FindWindowA") || win_equal(name, "FindWindowW")) return 2u;
     if (win_equal(name, "NtQuerySystemInformation")) return 4u;
@@ -2838,7 +2898,18 @@ static uint8_t win_argument_count(const char *name)
     if (win_equal(name, "wvsprintfA") || win_equal(name, "wvsprintfW") || win_equal(name, "vsprintf") || win_equal(name, "vfprintf")) return 3u;
     if (win_equal(name, "sprintf") || win_equal(name, "swprintf") || win_equal(name, "fprintf")) return 2u;
     if (win_equal(name, "printf")) return 1u;
-    if (win_equal(name, "NtSetInformationThread") || win_equal(name, "ZwSetInformationThread") || win_equal(name, "VirtualFreeEx")) return 4u;
+    if (win_equal(name, "NtClose") || win_equal(name, "ZwClose")) return 1u;
+    if (win_equal(name, "NtAllocateVirtualMemory") || win_equal(name, "ZwAllocateVirtualMemory")) return 6u;
+    if (win_equal(name, "NtProtectVirtualMemory") || win_equal(name, "ZwProtectVirtualMemory")) return 5u;
+    if (win_equal(name, "NtFreeVirtualMemory") || win_equal(name, "ZwFreeVirtualMemory")) return 4u;
+    if (win_equal(name, "NtDelayExecution") || win_equal(name, "ZwDelayExecution")) return 2u;
+    if (win_equal(name, "NtQueryVirtualMemory") || win_equal(name, "ZwQueryVirtualMemory") ||
+        win_equal(name, "NtOpenFile") || win_equal(name, "ZwOpenFile")) return 6u;
+    if (win_equal(name, "NtCreateSection") || win_equal(name, "ZwCreateSection")) return 7u;
+    if (win_equal(name, "NtMapViewOfSection") || win_equal(name, "ZwMapViewOfSection")) return 10u;
+    if (win_equal(name, "NtUnmapViewOfSection") || win_equal(name, "ZwUnmapViewOfSection")) return 2u;
+    if (win_equal(name, "NtSetInformationProcess") || win_equal(name, "ZwSetInformationProcess") ||
+        win_equal(name, "NtSetInformationThread") || win_equal(name, "ZwSetInformationThread") || win_equal(name, "VirtualFreeEx")) return 4u;
     if (win_equal(name, "VirtualProtectEx") || win_equal(name, "VirtualAllocEx")) return 5u;
     if (win_equal(name, "GetExitCodeThread") || win_equal(name, "KillTimer") || win_equal(name, "wsprintfA") || win_equal(name, "wsprintfW")) return 2u;
     if (win_equal(name, "ShellExecuteA")) return 6u;
@@ -2953,7 +3024,7 @@ static uint8_t win_argument_count(const char *name)
         win_equal(name, "CharLowerW") || win_equal(name, "SHGetMalloc") || win_equal(name, "ShellExecuteExW") || win_equal(name, "SHFileOperationW") ||
         win_equal(name, "LsaClose") || win_equal(name, "GetStartupInfoW") || win_equal(name, "GetVersionExW") || win_equal(name, "GetSystemTime") ||
         win_equal(name, "GetShortPathNameW") || win_equal(name, "IsDBCSLeadByte") || win_equal(name, "SetDllDirectoryW") || win_equal(name, "SetDllDirectoryA") ||
-        win_equal(name, "AreFileApisANSI") || win_equal(name, "GetCPInfo") || win_equal(name, "OutputDebugStringA") || win_equal(name, "SetEvent") ||
+        win_equal(name, "AreFileApisANSI") || win_equal(name, "GetCPInfo") || win_equal(name, "OutputDebugStringA") || win_equal(name, "OutputDebugStringW") || win_equal(name, "SetEvent") ||
         win_equal(name, "ResetEvent") || win_equal(name, "SetLastError") || win_equal(name, "GetStartupInfoA") || win_equal(name, "GetSystemInfo") ||
         win_equal(name, "GetNativeSystemInfo") || win_equal(name, "GetActiveProcessorGroupCount") || win_equal(name, "GetActiveProcessorCount") ||
         win_equal(name, "ResumeThread") || win_equal(name, "SuspendThread") || win_equal(name, "Sleep") || win_equal(name, "__set_app_type") ||
@@ -3230,6 +3301,390 @@ typedef struct win_catalogue_export {
 } win_catalogue_export;
 static const win_catalogue_export win_catalogue_exports[] = {
     {"ntdll.dll", "RtlDecompressBuffer"},
+    /* ntdll also exports the CRT helpers and string routines under their
+     * real lowercase/underscore names; protectors resolve memcpy/_chkstk
+     * style helpers straight out of the export table. */
+    {"ntdll.dll", "__isascii"},
+    {"ntdll.dll", "__iscsym"},
+    {"ntdll.dll", "__iscsymf"},
+    {"ntdll.dll", "__toascii"},
+    {"ntdll.dll", "_alldiv"},
+    {"ntdll.dll", "_alldvrm"},
+    {"ntdll.dll", "_allmul"},
+    {"ntdll.dll", "_alloca_probe"},
+    {"ntdll.dll", "_alloca_probe_16"},
+    {"ntdll.dll", "_alloca_probe_8"},
+    {"ntdll.dll", "_allrem"},
+    {"ntdll.dll", "_allshl"},
+    {"ntdll.dll", "_allshr"},
+    {"ntdll.dll", "_atoi64"},
+    {"ntdll.dll", "_aulldiv"},
+    {"ntdll.dll", "_aulldvrm"},
+    {"ntdll.dll", "_aullrem"},
+    {"ntdll.dll", "_aullshr"},
+    {"ntdll.dll", "_chkstk"},
+    {"ntdll.dll", "_fltused"},
+    {"ntdll.dll", "_ftol2"},
+    {"ntdll.dll", "_ftol2_sse"},
+    {"ntdll.dll", "_i64toa"},
+    {"ntdll.dll", "_i64toa_s"},
+    {"ntdll.dll", "_i64tow"},
+    {"ntdll.dll", "_i64tow_s"},
+    {"ntdll.dll", "_itoa"},
+    {"ntdll.dll", "_itoa_s"},
+    {"ntdll.dll", "_itow"},
+    {"ntdll.dll", "_itow_s"},
+    {"ntdll.dll", "_lfind"},
+    {"ntdll.dll", "_libm_sse2_cos_precise"},
+    {"ntdll.dll", "_libm_sse2_sin_precise"},
+    {"ntdll.dll", "_libm_sse2_sqrt_precise"},
+    {"ntdll.dll", "_local_unwind4"},
+    {"ntdll.dll", "_ltoa"},
+    {"ntdll.dll", "_ltoa_s"},
+    {"ntdll.dll", "_ltow"},
+    {"ntdll.dll", "_ltow_s"},
+    {"ntdll.dll", "_makepath_s"},
+    {"ntdll.dll", "_memccpy"},
+    {"ntdll.dll", "_memicmp"},
+    {"ntdll.dll", "_snprintf"},
+    {"ntdll.dll", "_snprintf_s"},
+    {"ntdll.dll", "_snscanf_s"},
+    {"ntdll.dll", "_snwprintf"},
+    {"ntdll.dll", "_snwprintf_s"},
+    {"ntdll.dll", "_snwscanf_s"},
+    {"ntdll.dll", "_splitpath"},
+    {"ntdll.dll", "_splitpath_s"},
+    {"ntdll.dll", "_strlwr"},
+    {"ntdll.dll", "_strlwr_s"},
+    {"ntdll.dll", "_strnset_s"},
+    {"ntdll.dll", "_strset_s"},
+    {"ntdll.dll", "_strupr_s"},
+    {"ntdll.dll", "_swprintf"},
+    {"ntdll.dll", "_ui64toa"},
+    {"ntdll.dll", "_ui64toa_s"},
+    {"ntdll.dll", "_ui64tow"},
+    {"ntdll.dll", "_ui64tow_s"},
+    {"ntdll.dll", "_ultoa_s"},
+    {"ntdll.dll", "_ultow"},
+    {"ntdll.dll", "_ultow_s"},
+    {"ntdll.dll", "_vscprintf"},
+    {"ntdll.dll", "_vscwprintf"},
+    {"ntdll.dll", "_vsnprintf"},
+    {"ntdll.dll", "_vsnprintf_s"},
+    {"ntdll.dll", "_vsnwprintf"},
+    {"ntdll.dll", "_vsnwprintf_s"},
+    {"ntdll.dll", "_vswprintf"},
+    {"ntdll.dll", "_wcsicmp"},
+    {"ntdll.dll", "_wcslwr"},
+    {"ntdll.dll", "_wcslwr_s"},
+    {"ntdll.dll", "_wcsnicmp"},
+    {"ntdll.dll", "_wcsnset_s"},
+    {"ntdll.dll", "_wcsset_s"},
+    {"ntdll.dll", "_wcstoi64"},
+    {"ntdll.dll", "_wcstoui64"},
+    {"ntdll.dll", "_wcsupr"},
+    {"ntdll.dll", "_wcsupr_s"},
+    {"ntdll.dll", "_wmakepath_s"},
+    {"ntdll.dll", "_wsplitpath_s"},
+    {"ntdll.dll", "_wtoi"},
+    {"ntdll.dll", "_wtoi64"},
+    {"ntdll.dll", "_wtol"},
+    {"ntdll.dll", "abs"},
+    {"ntdll.dll", "atan"},
+    {"ntdll.dll", "atan2"},
+    {"ntdll.dll", "atol"},
+    {"ntdll.dll", "bsearch_s"},
+    {"ntdll.dll", "ceil"},
+    {"ntdll.dll", "cos"},
+    {"ntdll.dll", "fabs"},
+    {"ntdll.dll", "isalnum"},
+    {"ntdll.dll", "isgraph"},
+    {"ntdll.dll", "isprint"},
+    {"ntdll.dll", "iswalnum"},
+    {"ntdll.dll", "iswalpha"},
+    {"ntdll.dll", "iswascii"},
+    {"ntdll.dll", "iswctype"},
+    {"ntdll.dll", "iswdigit"},
+    {"ntdll.dll", "iswgraph"},
+    {"ntdll.dll", "iswlower"},
+    {"ntdll.dll", "iswprint"},
+    {"ntdll.dll", "iswspace"},
+    {"ntdll.dll", "iswxdigit"},
+    {"ntdll.dll", "labs"},
+    {"ntdll.dll", "log"},
+    {"ntdll.dll", "mbstowcs"},
+    {"ntdll.dll", "memmove_s"},
+    {"ntdll.dll", "pow"},
+    {"ntdll.dll", "qsort_s"},
+    {"ntdll.dll", "sin"},
+    {"ntdll.dll", "sprintf_s"},
+    {"ntdll.dll", "sqrt"},
+    {"ntdll.dll", "sscanf_s"},
+    {"ntdll.dll", "strcat_s"},
+    {"ntdll.dll", "strcpy_s"},
+    {"ntdll.dll", "strncat"},
+    {"ntdll.dll", "strncat_s"},
+    {"ntdll.dll", "strncpy_s"},
+    {"ntdll.dll", "strtok_s"},
+    {"ntdll.dll", "swprintf_s"},
+    {"ntdll.dll", "swscanf_s"},
+    {"ntdll.dll", "tan"},
+    {"ntdll.dll", "towlower"},
+    {"ntdll.dll", "towupper"},
+    {"ntdll.dll", "vDbgPrintEx"},
+    {"ntdll.dll", "vDbgPrintExWithPrefix"},
+    {"ntdll.dll", "vsprintf_s"},
+    {"ntdll.dll", "vswprintf_s"},
+    {"ntdll.dll", "wcscat_s"},
+    {"ntdll.dll", "wcscpy_s"},
+    {"ntdll.dll", "wcscspn"},
+    {"ntdll.dll", "wcsncat"},
+    {"ntdll.dll", "wcsncat_s"},
+    {"ntdll.dll", "wcsncmp"},
+    {"ntdll.dll", "wcsncpy_s"},
+    {"ntdll.dll", "wcspbrk"},
+    {"ntdll.dll", "wcsrchr"},
+    {"ntdll.dll", "wcsspn"},
+    {"ntdll.dll", "wcstok_s"},
+    {"ntdll.dll", "wcstol"},
+    /* Ordinary 32-bit ntdll names keep their real export surface so manual
+     * export-table walkers (VMProtect 3.6-style comparisons) can resolve
+     * the whole Nt* family even without a dedicated implementation. */
+    {"ntdll.dll", "NtCreateSectionEx"},
+    {"ntdll.dll", "NtCreateSemaphore"},
+    {"ntdll.dll", "NtCreateSymbolicLinkObject"},
+    {"ntdll.dll", "NtCreateThread"},
+    {"ntdll.dll", "NtCreateThreadStateChange"},
+    {"ntdll.dll", "NtCreateTimer"},
+    {"ntdll.dll", "NtCreateTimer2"},
+    {"ntdll.dll", "NtCreateToken"},
+    {"ntdll.dll", "NtCreateTokenEx"},
+    {"ntdll.dll", "NtCreateTransaction"},
+    {"ntdll.dll", "NtCreateTransactionManager"},
+    {"ntdll.dll", "NtCreateUserProcess"},
+    {"ntdll.dll", "NtCreateWaitCompletionPacket"},
+    {"ntdll.dll", "NtCreateWaitablePort"},
+    {"ntdll.dll", "NtCreateWnfStateName"},
+    {"ntdll.dll", "NtCreateWorkerFactory"},
+    {"ntdll.dll", "NtCurrentTeb"},
+    {"ntdll.dll", "NtDebugActiveProcess"},
+    {"ntdll.dll", "NtDebugContinue"},
+    {"ntdll.dll", "NtDeleteAtom"},
+    {"ntdll.dll", "NtDeleteBootEntry"},
+    {"ntdll.dll", "NtDeleteDriverEntry"},
+    {"ntdll.dll", "NtDeleteFile"},
+    {"ntdll.dll", "NtDeleteKey"},
+    {"ntdll.dll", "NtDeleteObjectAuditAlarm"},
+    {"ntdll.dll", "NtDeletePrivateNamespace"},
+    {"ntdll.dll", "NtDeleteValueKey"},
+    {"ntdll.dll", "NtDeleteWnfStateData"},
+    {"ntdll.dll", "NtDeleteWnfStateName"},
+    {"ntdll.dll", "NtDeviceIoControlFile"},
+    {"ntdll.dll", "NtDirectGraphicsCall"},
+    {"ntdll.dll", "NtDisableLastKnownGood"},
+    {"ntdll.dll", "NtDisplayString"},
+    {"ntdll.dll", "NtDrawText"},
+    {"ntdll.dll", "NtDuplicateObject"},
+    {"ntdll.dll", "NtDuplicateToken"},
+    {"ntdll.dll", "NtEnableLastKnownGood"},
+    {"ntdll.dll", "NtEnumerateBootEntries"},
+    {"ntdll.dll", "NtEnumerateDriverEntries"},
+    {"ntdll.dll", "NtEnumerateKey"},
+    {"ntdll.dll", "NtEnumerateSystemEnvironmentValuesEx"},
+    {"ntdll.dll", "NtEnumerateTransactionObject"},
+    {"ntdll.dll", "NtEnumerateValueKey"},
+    {"ntdll.dll", "NtExtendSection"},
+    {"ntdll.dll", "NtFilterBootOption"},
+    {"ntdll.dll", "NtFilterToken"},
+    {"ntdll.dll", "NtFilterTokenEx"},
+    {"ntdll.dll", "NtFindAtom"},
+    {"ntdll.dll", "NtFlushBuffersFile"},
+    {"ntdll.dll", "NtFlushBuffersFileEx"},
+    {"ntdll.dll", "NtFlushInstallUILanguage"},
+    {"ntdll.dll", "NtFlushInstructionCache"},
+    {"ntdll.dll", "NtFlushKey"},
+    {"ntdll.dll", "NtFlushProcessWriteBuffers"},
+    {"ntdll.dll", "NtFlushVirtualMemory"},
+    {"ntdll.dll", "NtFlushWriteBuffer"},
+    {"ntdll.dll", "NtFreeUserPhysicalPages"},
+    {"ntdll.dll", "NtAllocateVirtualMemory"},
+    {"ntdll.dll", "NtProtectVirtualMemory"},
+    {"ntdll.dll", "NtDelayExecution"},
+    {"ntdll.dll", "NtFreeVirtualMemory"},
+    {"ntdll.dll", "NtFreezeRegistry"},
+    {"ntdll.dll", "NtFreezeTransactions"},
+    {"ntdll.dll", "NtFsControlFile"},
+    {"ntdll.dll", "NtGetCachedSigningLevel"},
+    {"ntdll.dll", "NtGetCompleteWnfStateSubscription"},
+    {"ntdll.dll", "NtGetContextThread"},
+    {"ntdll.dll", "NtGetCurrentProcessorNumber"},
+    {"ntdll.dll", "NtGetCurrentProcessorNumberEx"},
+    {"ntdll.dll", "NtGetDevicePowerState"},
+    {"ntdll.dll", "NtGetMUIRegistryInfo"},
+    {"ntdll.dll", "NtGetNextProcess"},
+    {"ntdll.dll", "NtGetNextThread"},
+    {"ntdll.dll", "NtGetNlsSectionPtr"},
+    {"ntdll.dll", "NtGetNotificationResourceManager"},
+    {"ntdll.dll", "NtGetTickCount"},
+    {"ntdll.dll", "NtGetWriteWatch"},
+    {"ntdll.dll", "NtImpersonateAnonymousToken"},
+    {"ntdll.dll", "NtImpersonateClientOfPort"},
+    {"ntdll.dll", "NtImpersonateThread"},
+    {"ntdll.dll", "NtInitializeEnclave"},
+    {"ntdll.dll", "NtInitializeNlsFiles"},
+    {"ntdll.dll", "NtInitializeRegistry"},
+    {"ntdll.dll", "NtInitiatePowerAction"},
+    {"ntdll.dll", "NtIsProcessInJob"},
+    {"ntdll.dll", "NtIsSystemResumeAutomatic"},
+    {"ntdll.dll", "NtIsUILanguageComitted"},
+    {"ntdll.dll", "NtListenPort"},
+    {"ntdll.dll", "NtLoadDriver"},
+    {"ntdll.dll", "NtLoadEnclaveData"},
+    {"ntdll.dll", "NtLoadKey"},
+    {"ntdll.dll", "NtLoadKey2"},
+    {"ntdll.dll", "NtLoadKey3"},
+    {"ntdll.dll", "NtLoadKeyEx"},
+    {"ntdll.dll", "NtLockFile"},
+    {"ntdll.dll", "NtLockProductActivationKeys"},
+    {"ntdll.dll", "NtLockRegistryKey"},
+    {"ntdll.dll", "NtLockVirtualMemory"},
+    {"ntdll.dll", "NtMakePermanentObject"},
+    {"ntdll.dll", "NtMakeTemporaryObject"},
+    {"ntdll.dll", "NtManageHotPatch"},
+    {"ntdll.dll", "NtManagePartition"},
+    {"ntdll.dll", "NtMapCMFModule"},
+    {"ntdll.dll", "NtMapUserPhysicalPages"},
+    {"ntdll.dll", "NtMapUserPhysicalPagesScatter"},
+    {"ntdll.dll", "NtOpenIoCompletion"},
+    {"ntdll.dll", "NtOpenJobObject"},
+    {"ntdll.dll", "NtOpenKey"},
+    {"ntdll.dll", "NtOpenKeyEx"},
+    {"ntdll.dll", "NtOpenKeyTransacted"},
+    {"ntdll.dll", "NtOpenKeyTransactedEx"},
+    {"ntdll.dll", "NtOpenKeyedEvent"},
+    {"ntdll.dll", "NtOpenMutant"},
+    {"ntdll.dll", "NtOpenObjectAuditAlarm"},
+    {"ntdll.dll", "NtOpenPartition"},
+    {"ntdll.dll", "NtOpenPrivateNamespace"},
+    {"ntdll.dll", "NtOpenProcess"},
+    {"ntdll.dll", "NtOpenProcessToken"},
+    {"ntdll.dll", "NtOpenProcessTokenEx"},
+    {"ntdll.dll", "NtOpenRegistryTransaction"},
+    {"ntdll.dll", "NtOpenResourceManager"},
+    {"ntdll.dll", "NtOpenSection"},
+    {"ntdll.dll", "NtOpenSemaphore"},
+    {"ntdll.dll", "NtOpenSession"},
+    {"ntdll.dll", "NtOpenSymbolicLinkObject"},
+    {"ntdll.dll", "NtOpenThread"},
+    {"ntdll.dll", "NtOpenThreadToken"},
+    {"ntdll.dll", "NtOpenThreadTokenEx"},
+    {"ntdll.dll", "NtOpenTimer"},
+    {"ntdll.dll", "NtOpenTransaction"},
+    {"ntdll.dll", "NtOpenTransactionManager"},
+    {"ntdll.dll", "NtPlugPlayControl"},
+    {"ntdll.dll", "NtPowerInformation"},
+    {"ntdll.dll", "NtPrePrepareComplete"},
+    {"ntdll.dll", "NtPrePrepareEnlistment"},
+    {"ntdll.dll", "NtPrepareComplete"},
+    {"ntdll.dll", "NtPrepareEnlistment"},
+    {"ntdll.dll", "NtPrivilegeCheck"},
+    {"ntdll.dll", "NtPrivilegeObjectAuditAlarm"},
+    {"ntdll.dll", "NtPrivilegedServiceAuditAlarm"},
+    {"ntdll.dll", "NtPropagationComplete"},
+    {"ntdll.dll", "NtPropagationFailed"},
+    {"ntdll.dll", "NtPssCaptureVaSpaceBulk"},
+    {"ntdll.dll", "NtPulseEvent"},
+    {"ntdll.dll", "NtQueryAttributesFile"},
+    {"ntdll.dll", "NtQueryAuxiliaryCounterFrequency"},
+    {"ntdll.dll", "NtQueryBootEntryOrder"},
+    {"ntdll.dll", "NtQueryBootOptions"},
+    {"ntdll.dll", "NtQueryDebugFilterState"},
+    {"ntdll.dll", "NtQueryDefaultLocale"},
+    {"ntdll.dll", "NtQueryDefaultUILanguage"},
+    {"ntdll.dll", "NtQueryDirectoryFile"},
+    {"ntdll.dll", "NtQueryDirectoryFileEx"},
+    {"ntdll.dll", "NtQueryDirectoryObject"},
+    {"ntdll.dll", "NtQueryDriverEntryOrder"},
+    {"ntdll.dll", "NtQueryEaFile"},
+    {"ntdll.dll", "NtQueryEvent"},
+    {"ntdll.dll", "NtQueryFullAttributesFile"},
+    {"ntdll.dll", "NtQueryInformationAtom"},
+    {"ntdll.dll", "NtQueryInformationByName"},
+    {"ntdll.dll", "NtQueryInformationCpuPartition"},
+    {"ntdll.dll", "NtQueryInformationEnlistment"},
+    {"ntdll.dll", "NtQueryInformationFile"},
+    {"ntdll.dll", "NtQueryInformationJobObject"},
+    {"ntdll.dll", "NtQueryInformationPort"},
+    {"ntdll.dll", "NtRaiseHardError"},
+    {"ntdll.dll", "NtReadFile"},
+    {"ntdll.dll", "NtReadFileScatter"},
+    {"ntdll.dll", "NtReadOnlyEnlistment"},
+    {"ntdll.dll", "NtReadRequestData"},
+    {"ntdll.dll", "NtReadVirtualMemory"},
+    {"ntdll.dll", "NtReadVirtualMemoryEx"},
+    {"ntdll.dll", "NtRecoverEnlistment"},
+    {"ntdll.dll", "NtRecoverResourceManager"},
+    {"ntdll.dll", "NtRecoverTransactionManager"},
+    {"ntdll.dll", "NtRegisterProtocolAddressInformation"},
+    {"ntdll.dll", "NtRegisterThreadTerminatePort"},
+    {"ntdll.dll", "NtReleaseKeyedEvent"},
+    {"ntdll.dll", "NtReleaseMutant"},
+    {"ntdll.dll", "NtReleaseSemaphore"},
+    {"ntdll.dll", "NtReleaseWorkerFactoryWorker"},
+    {"ntdll.dll", "NtRemoveIoCompletion"},
+    {"ntdll.dll", "NtRemoveIoCompletionEx"},
+    {"ntdll.dll", "NtRemoveProcessDebug"},
+    {"ntdll.dll", "NtRenameKey"},
+    {"ntdll.dll", "NtRenameTransactionManager"},
+    {"ntdll.dll", "NtReplaceKey"},
+    {"ntdll.dll", "NtReplacePartitionUnit"},
+    {"ntdll.dll", "NtReplyPort"},
+    {"ntdll.dll", "NtReplyWaitReceivePort"},
+    {"ntdll.dll", "NtReplyWaitReceivePortEx"},
+    {"ntdll.dll", "NtReplyWaitReplyPort"},
+    {"ntdll.dll", "NtRequestPort"},
+    {"ntdll.dll", "NtRequestWaitReplyPort"},
+    {"ntdll.dll", "NtResetEvent"},
+    {"ntdll.dll", "NtResetWriteWatch"},
+    {"ntdll.dll", "NtRestoreKey"},
+    {"ntdll.dll", "NtResumeProcess"},
+    {"ntdll.dll", "NtResumeThread"},
+    {"ntdll.dll", "NtRevertContainerImpersonation"},
+    {"ntdll.dll", "NtRollbackComplete"},
+    {"ntdll.dll", "NtRollbackEnlistment"},
+    {"ntdll.dll", "NtRollbackRegistryTransaction"},
+    {"ntdll.dll", "NtRollbackTransaction"},
+    {"ntdll.dll", "NtRollforwardTransactionManager"},
+    {"ntdll.dll", "NtSaveKey"},
+    {"ntdll.dll", "NtSaveKeyEx"},
+    {"ntdll.dll", "NtSaveMergedKeys"},
+    {"ntdll.dll", "NtSecureConnectPort"},
+    {"ntdll.dll", "NtSerializeBoot"},
+    {"ntdll.dll", "NtSetBootEntryOrder"},
+    {"ntdll.dll", "NtSetBootOptions"},
+    {"ntdll.dll", "NtSetCachedSigningLevel"},
+    {"ntdll.dll", "NtSetCachedSigningLevel2"},
+    {"ntdll.dll", "NtSetContextThread"},
+    {"ntdll.dll", "NtSetDebugFilterState"},
+    {"ntdll.dll", "NtSetDefaultHardErrorPort"},
+    {"ntdll.dll", "NtSetDefaultLocale"},
+    {"ntdll.dll", "NtSetDefaultUILanguage"},
+    {"ntdll.dll", "NtSetDriverEntryOrder"},
+    {"ntdll.dll", "NtSetEaFile"},
+    {"ntdll.dll", "NtSetEvent"},
+    {"ntdll.dll", "NtSetEventBoostPriority"},
+    {"ntdll.dll", "NtSetEventEx"},
+    {"ntdll.dll", "NtSetHighEventPair"},
+    {"ntdll.dll", "NtSetHighWaitLowEventPair"},
+    {"ntdll.dll", "NtSetIRTimer"},
+    {"ntdll.dll", "NtSetInformationCpuPartition"},
+    {"ntdll.dll", "NtSetInformationDebugObject"},
+    {"ntdll.dll", "NtSetInformationEnlistment"},
+    {"ntdll.dll", "NtSetInformationFile"},
+    {"ntdll.dll", "NtSetInformationIoRing"},
+    {"ntdll.dll", "NtSetInformationJobObject"},
+    {"ntdll.dll", "NtSetInformationKey"},
+    {"ntdll.dll", "NtSetInformationObject"},
     {"advapi32.dll", "InitializeSecurityDescriptor"},
     {"advapi32.dll", "SetEntriesInAclW"},
     {"advapi32.dll", "SetSecurityDescriptorDacl"},
@@ -4611,6 +5066,46 @@ static int win_tls_read_slots(xxemul_windows *process, win_thread_context *threa
     return 1;
 }
 
+/* Real NT exposes one read-only KUSER_SHARED_DATA page at a fixed address.
+ * Protectors read NtBuildNumber and the version fields here instead of calling
+ * an API, so a missing page turns a supported OS into an initialization
+ * failure (VMProtect 3.6 reports "Initialization error 3"). */
+static void win_kuser_shared_init(xxemul_windows *process)
+{
+    static const char system_root[] = "C:\\Windows";
+    uint8_t *shared = process->kuser_shared;
+    uint64_t ticks = 0u;
+    size_t i;
+    memset(shared, 0, sizeof(process->kuser_shared));
+    win_put32(shared + 0x004u, 0x0a000000u); /* TickCountMultiplier */
+    if (win_current_filetime(&ticks)) {
+        win_put32(shared + 0x014u, (uint32_t)ticks);
+        win_put32(shared + 0x018u, (uint32_t)(ticks >> 32u));
+        win_put32(shared + 0x01cu, (uint32_t)(ticks >> 32u));
+        win_put32(shared + 0x320u, (uint32_t)((ticks / 10000u) & UINT64_C(0xffffffff)));
+    }
+    win_put16(shared + 0x02cu, (uint16_t)(process->emulator->windows_native_amd64 || win_word_size(process->emulator) == 8u ? 0x8664u : 0x014cu));
+    for (i = 0u; i < sizeof(system_root) - 1u; ++i) win_put16(shared + 0x030u + i * 2u, (uint16_t)(unsigned char)system_root[i]);
+    win_put32(shared + 0x244u, 0x00200000u); /* LargePageMinimum */
+    win_put32(shared + 0x260u, WIN_OS_VERSION_BUILD);
+    win_put32(shared + 0x264u, 1u); /* NtProductWinNt */
+    win_put32(shared + 0x268u, 1u); /* ProductTypeIsValid */
+    win_put32(shared + 0x270u, WIN_OS_VERSION_MAJOR);
+    win_put32(shared + 0x274u, WIN_OS_VERSION_MINOR);
+    win_put32(shared + 0x2f8u, 0u); /* SafeBootMode / virtualization flags */
+    win_put32(shared + 0x30cu, 10000000u); /* QpcFrequency */
+}
+
+int xxemul_windows_kuser_shared_read(const xxemul_windows *process, uint64_t address, void *buffer, size_t size)
+{
+    uint64_t offset;
+    if (process == NULL || buffer == NULL || size == 0u || address < XXEMUL_WINDOWS_KUSER_SHARED_ADDRESS) return 0;
+    offset = address - XXEMUL_WINDOWS_KUSER_SHARED_ADDRESS;
+    if (offset >= XXEMUL_WINDOWS_KUSER_SHARED_SIZE || size > (size_t)(XXEMUL_WINDOWS_KUSER_SHARED_SIZE - offset)) return 0;
+    memcpy(buffer, process->kuser_shared + (size_t)offset, size);
+    return 1;
+}
+
 static int win_prepare_runtime(xxemul_windows *process, const char *const *arguments, size_t argument_count)
 {
     xxemul *emulator = process->emulator;
@@ -4714,6 +5209,16 @@ static int win_prepare_runtime(xxemul_windows *process, const char *const *argum
             return 0;
         if (emulator->arch == XXEMUL_ARCH_X86) emulator->x86.segment[XXEMUL_X86_GS] = 0x2bu;
     }
+    {
+        /* Programs read the OS version straight out of the PEB, so it must
+         * match what GetVersionEx reports instead of staying zeroed. */
+        uint64_t version = peb + (word_size == 8u ? 0x118u : 0xa4u);
+        if (!win_store(process, version, 4u, WIN_OS_VERSION_MAJOR) || !win_store(process, version + 4u, 4u, WIN_OS_VERSION_MINOR) ||
+            !win_store(process, version + 8u, 2u, WIN_OS_VERSION_BUILD) || !win_store(process, version + 10u, 2u, 0u) ||
+            !win_store(process, version + 12u, 4u, 2u))
+            return 0;
+    }
+    win_kuser_shared_init(process);
     {
         uint64_t image_string = process->runtime_base + 0x18000u, cwd_string = process->runtime_base + 0x18c00u;
         uint64_t image_descriptor = params + (word_size == 8u ? 0x60u : 0x38u);
@@ -5302,6 +5807,8 @@ static const char *win_export_owner(const char *name)
         win_equal(name, "MonitorFromWindow") || win_equal(name, "MonitorFromRect") ||
         win_prefix(name, "GetMonitorInfo") || win_equal(name, "EnumDisplayMonitors"))
         return "user32.dll";
+    if (win_equal(name, "UnrealizeObject")) return "gdi32.dll";
+    if (win_prefix(name, "WTS")) return "wtsapi32.dll";
     if (win_equal(name, "GetDeviceCaps") || win_equal(name, "CreateICA") || win_equal(name, "CreateICW") || win_equal(name, "CreateDIBitmap") ||
         win_equal(name, "CreateDIBSection") ||
         win_equal(name, "CreateCompatibleDC") || win_equal(name, "CreateCompatibleBitmap") ||
@@ -5365,7 +5872,12 @@ static const char *win_export_owner(const char *name)
 
 static int win_export_for_module(const char *module, const char *name)
 {
+    const win_catalogue_export *catalogue = win_catalogue_export_of(name);
     const char *owner = win_export_owner(name);
+    /* A catalogue entry that explicitly names ntdll owns that export there,
+     * even when the generic owner table would alias a CRT-style name into
+     * msvcrt.dll (ntdll really exports memcpy/_chkstk and friends). */
+    if (catalogue && win_equal(module, "ntdll.dll") && win_equal(catalogue->module, "ntdll.dll")) return 1;
     if (win_equal(name, "RtlUnwind") && win_equal(module, "kernel32.dll")) return 1;
     if (win_equal(name, "__C_specific_handler") && (win_equal(module, "ntdll.dll") || win_equal(module, "msvcrt.dll") || win_equal(module, "ucrtbase.dll"))) return 1;
     if (win_equal(module, "coredll.dll")) return !win_equal(owner, "msvcrt.dll");
@@ -7419,7 +7931,14 @@ static int win_toolhelp_collect(win_toolhelp_snapshot *snapshot, const xxemul_wi
         record->parent = parent;
         record->is64 = win_word_size(process->emulator) == 8u;
         for (i = 0u; i < WIN_MAX_THREADS; ++i)
-            if (process->threads[i].active) ++record->threads;
+            if (process->threads[i].active) {
+                ++record->threads;
+                if (snapshot->thread_count < WIN_TOOLHELP_THREADS && process->threads[i].id) {
+                    snapshot->threads[snapshot->thread_count].id = process->threads[i].id;
+                    snapshot->threads[snapshot->thread_count].owner = process->process_id;
+                    ++snapshot->thread_count;
+                }
+            }
         name = process->program_path;
         for (at = name; *at; ++at)
             if (*at == '/' || *at == '\\') name = at + 1;
@@ -7538,6 +8057,48 @@ static xxemul_status win_toolhelp_process_entry(xxemul_windows *process, const u
         return XXEMUL_STATUS_OK;
     }
     snapshot->cursor = index + 1u;
+    *result = 1u;
+    return XXEMUL_STATUS_OK;
+}
+
+/* THREADENTRY32 is a fixed 28-byte structure on both process widths. */
+static xxemul_status win_toolhelp_thread_entry(xxemul_windows *process, const uint64_t *arg, int first, uint64_t *result)
+{
+    win_handle *entry = win_handle_at(process, arg[0]);
+    win_toolhelp_snapshot *snapshot;
+    uint8_t output[28] = {0};
+    uint64_t declared;
+    size_t index;
+    if (!entry || entry->kind != WIN_HANDLE_SNAPSHOT || !entry->snapshot) {
+        process->last_error = 6u;
+        return XXEMUL_STATUS_OK;
+    }
+    if (!win_load(process, arg[1], 4u, &declared)) {
+        process->last_error = 998u;
+        return XXEMUL_STATUS_OK;
+    }
+    if (declared != sizeof(output)) {
+        process->last_error = 24u;
+        return XXEMUL_STATUS_OK;
+    }
+    snapshot = entry->snapshot;
+    index = first ? 0u : snapshot->thread_cursor;
+    if (index >= snapshot->thread_count) {
+        process->last_error = 18u;
+        return XXEMUL_STATUS_OK;
+    }
+    if (!win_memory_span(process, arg[1], sizeof(output))) {
+        process->last_error = 998u;
+        return XXEMUL_STATUS_OK;
+    }
+    win_put32(output, (uint32_t)sizeof(output));
+    win_put32(output + 8u, snapshot->threads[index].id);
+    win_put32(output + 12u, snapshot->threads[index].owner);
+    if (!win_write(process, arg[1], output, sizeof(output))) {
+        process->last_error = 998u;
+        return XXEMUL_STATUS_OK;
+    }
+    snapshot->thread_cursor = index + 1u;
     *result = 1u;
     return XXEMUL_STATUS_OK;
 }
@@ -11186,6 +11747,7 @@ static uint32_t win_safearray_element_size(uint16_t, uint8_t);
 #include "xxemul_windows_export_alias.inc"
 #include "xxemul_windows_crt_fp.inc"
 #include "xxemul_windows_crt_locale.inc"
+#include "xxemul_windows_nt.inc"
 
 static xxemul_status win_call(xxemul_windows *process, const win_api *api, const uint64_t *arg, uint64_t *result)
 {
@@ -11594,7 +12156,24 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
             *result = 0u;
             return XXEMUL_STATUS_OK;
         }
-        if (information_class != 7u && information_class != 31u) return XXEMUL_STATUS_OK;
+        if (information_class == 30u) { /* ProcessDebugObjectHandle */
+            handle = win_handle_at(process, arg[0]);
+            child = win_child_at(process, handle);
+            if (!win_is_current_process_handle(process, arg[0], word_size) && !(handle && handle->kind == WIN_HANDLE_PROCESS && child)) {
+                *result = 0xc0000008u;
+            } else if ((uint32_t)arg[3] != (word_size == 8u ? 8u : 4u)) {
+                if (arg[4] && win_memory_span(process, arg[4], 4u)) (void)win_store(process, arg[4], 4u, (uint32_t)word_size);
+                *result = 0xc0000004u;
+            } else if (!win_memory_span(process, arg[2], word_size)) {
+                *result = 0xc0000005u;
+            } else {
+                (void)win_store(process, arg[2], (uint8_t)word_size, 0u);
+                /* No debug object exists without a debugger attached. */
+                *result = 0xc0000353u; /* STATUS_PORT_NOT_SET */
+            }
+            return XXEMUL_STATUS_OK;
+        }
+        if (information_class != 7u && information_class != 26u && information_class != 31u) return XXEMUL_STATUS_OK;
         uint32_t length = information_class == 7u ? word_size : 4u;
         handle = win_handle_at(process, arg[0]);
         child = win_child_at(process, handle);
@@ -11616,8 +12195,13 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
             return XXEMUL_STATUS_OK;
         }
         /* ProcessDebugPort is null; ProcessDebugFlags reports the inverse of
-         * NoDebugInherit, which is clear in this guest process model. */
-        (void)win_store(process, arg[2], (uint8_t)length, information_class == 31u);
+         * NoDebugInherit, which is clear in this guest process model.
+         * ProcessWow64Information uses the same native-system profile as
+         * IsWow64Process and is always a 32-bit ULONG on both process widths. */
+        const xxemul *target = child && child->emulator ? child->emulator : process->emulator;
+        uint32_t value = information_class == 31u ? 1u : information_class == 26u ?
+                         (target->windows_native_amd64 && target->mode == XXEMUL_MODE_X86_32) : 0u;
+        (void)win_store(process, arg[2], (uint8_t)length, value);
         if (arg[4]) (void)win_store(process, arg[4], 4u, length);
         *result = 0u;
         return XXEMUL_STATUS_OK;
@@ -11628,6 +12212,8 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
     }
     if (strcmp(name, "Process32First") == 0 || strcmp(name, "Process32FirstW") == 0 || strcmp(name, "Process32Next") == 0 || strcmp(name, "Process32NextW") == 0)
         return win_toolhelp_process_entry(process, arg, win_suffix(name, "W"), win_prefix(name, "Process32First"), result);
+    if (strcmp(name, "Thread32First") == 0 || strcmp(name, "Thread32Next") == 0)
+        return win_toolhelp_thread_entry(process, arg, strcmp(name, "Thread32First") == 0, result);
     if (strcmp(name, "GetProcessWindowStation") == 0) {
         *result = win_process_window_station(process);
         return XXEMUL_STATUS_OK;
@@ -12005,6 +12591,239 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         }
         snprintf(alias.name, sizeof(alias.name), "%s", plain);
         return win_call(process, &alias, arg + 1u, result);
+    }
+    if (win_equal(name, "NtClose") || win_equal(name, "ZwClose")) {
+        uint32_t last_error = process->last_error;
+        *result = win_close_handle(process, arg[0]) ? 0u : UINT32_C(0xc0000008);
+        process->last_error = last_error;
+        return XXEMUL_STATUS_OK;
+    }
+    if (win_equal(name, "NtAllocateVirtualMemory") || win_equal(name, "ZwAllocateVirtualMemory") ||
+        win_equal(name, "NtFreeVirtualMemory") || win_equal(name, "ZwFreeVirtualMemory")) {
+        uint32_t last_error = process->last_error;
+        uint64_t base = 0, size = 0, value = 0;
+        int allocate = win_equal(name, "NtAllocateVirtualMemory") || win_equal(name, "ZwAllocateVirtualMemory");
+        win_api alias = {0};
+        if (!win_is_current_process_handle(process, arg[0], word_size)) {
+            *result = UINT32_C(0xc0000008);
+        } else if (!win_memory_span(process, arg[1], word_size) || !win_memory_span(process, arg[3], word_size) ||
+                   !win_load(process, arg[1], word_size, &base) || !win_load(process, arg[3], word_size, &size)) {
+            *result = UINT32_C(0xc0000005);
+        } else {
+            uint64_t arguments[4] = {base, size, arg[4], arg[5]};
+            snprintf(alias.name, sizeof(alias.name), "%s", allocate ? "VirtualAlloc" : "VirtualFree");
+            if (win_call(process, &alias, arguments, &value) != XXEMUL_STATUS_OK) {
+                process->last_error = last_error;
+                return XXEMUL_STATUS_ADDRESS_FAULT;
+            }
+            if (!value) {
+                *result = win_nt_status(process->last_error);
+            } else if (!win_store(process, arg[1], word_size, allocate ? value : 0u) ||
+                       !win_store(process, arg[3], word_size, allocate ? size : 0u)) {
+                *result = UINT32_C(0xc0000005);
+            } else {
+                *result = 0u;
+            }
+        }
+        process->last_error = last_error;
+        return XXEMUL_STATUS_OK;
+    }
+    if (win_equal(name, "NtProtectVirtualMemory") || win_equal(name, "ZwProtectVirtualMemory")) {
+        uint32_t last_error = process->last_error;
+        uint64_t base = 0, size = 0, value = 0, page = 4096u, aligned, rounded;
+        win_api alias = {0};
+        if (!win_is_current_process_handle(process, arg[0], word_size)) {
+            *result = UINT32_C(0xc0000008);
+        } else if (!win_memory_span(process, arg[1], word_size) || !win_memory_span(process, arg[2], word_size) ||
+                   !win_load(process, arg[1], word_size, &base) || !win_load(process, arg[2], word_size, &size)) {
+            *result = UINT32_C(0xc0000005);
+        } else {
+            uint64_t arguments[4] = {base, size, arg[3], arg[4]};
+            snprintf(alias.name, sizeof(alias.name), "%s", "VirtualProtect");
+            if (win_call(process, &alias, arguments, &value) != XXEMUL_STATUS_OK) {
+                process->last_error = last_error;
+                return XXEMUL_STATUS_ADDRESS_FAULT;
+            }
+            aligned = base & ~(page - 1u);
+            rounded = (size + (base - aligned) + page - 1u) & ~(page - 1u);
+            if (!value) {
+                *result = win_nt_status(process->last_error);
+            } else if (!win_store(process, arg[1], word_size, aligned) || !win_store(process, arg[2], word_size, rounded)) {
+                *result = UINT32_C(0xc0000005);
+            } else {
+                *result = 0u;
+            }
+        }
+        process->last_error = last_error;
+        return XXEMUL_STATUS_OK;
+    }
+    if (win_equal(name, "NtDelayExecution") || win_equal(name, "ZwDelayExecution")) {
+        uint32_t last_error = process->last_error;
+        uint64_t interval = 0, value = 0;
+        if (!win_load(process, arg[1], 8u, &interval)) {
+            *result = UINT32_C(0xc0000005);
+        } else {
+            int64_t relative = (int64_t)interval;
+            uint64_t arguments[1] = {(uint64_t)(relative < 0 ? -relative : relative) / 10000u};
+            win_api alias = {0};
+            snprintf(alias.name, sizeof(alias.name), "%s", "Sleep");
+            if (win_call(process, &alias, arguments, &value) != XXEMUL_STATUS_OK) {
+                process->last_error = last_error;
+                return XXEMUL_STATUS_ADDRESS_FAULT;
+            }
+            *result = 0u;
+        }
+        process->last_error = last_error;
+        return XXEMUL_STATUS_OK;
+    }
+    if (win_equal(name, "NtQueryVirtualMemory") || win_equal(name, "ZwQueryVirtualMemory")) {
+        uint32_t last_error = process->last_error, information_class = (uint32_t)arg[2];
+        uint64_t query[3] = {arg[1], arg[3], arg[4]}, length = 0;
+        uint32_t needed = word_size == 8u ? 48u : 28u;
+        xxemul_status query_status = XXEMUL_STATUS_OK;
+        if (!win_is_current_process_handle(process, arg[0], word_size)) {
+            *result = UINT32_C(0xc0000008);
+        } else if (information_class == 0u) {
+            if ((uint32_t)arg[4] < needed) {
+                *result = UINT32_C(0xc0000004);
+            } else if (!win_memory_api(process, "VirtualQuery", query, &length, &query_status)) {
+                *result = UINT32_C(0xc0000001);
+            } else if (query_status != XXEMUL_STATUS_OK) {
+                process->last_error = last_error;
+                return query_status;
+            } else {
+                *result = length ? 0u : win_nt_status(process->last_error);
+                if (!*result && arg[5] && (!win_memory_span(process, arg[5], 4u) || !win_store(process, arg[5], 4u, length)))
+                    *result = UINT32_C(0xc0000005);
+            }
+        } else if (information_class == 2u && word_size == 4u) {
+            size_t path_bytes, required;
+            *result = win_nt_mapped_path(process, arg[1], text, sizeof(text));
+            if (!*result) {
+                path_bytes = (strlen(text) + 1u) * 2u;
+                required = 2u * word_size + path_bytes;
+                if (arg[5] && (!win_memory_span(process, arg[5], 4u) || !win_store(process, arg[5], 4u, required)))
+                    *result = UINT32_C(0xc0000005);
+                else if ((uint32_t)arg[4] < required) {
+                    *result = UINT32_C(0xc0000023); /* STATUS_BUFFER_TOO_SMALL */
+                } else if (!win_memory_span(process, arg[3], required)) {
+                    *result = UINT32_C(0xc0000005);
+                } else {
+                    uint64_t buffer = arg[3] + 2u * word_size;
+                    if (!win_store(process, arg[3], 2u, path_bytes - 2u) || !win_store(process, arg[3] + 2u, 2u, path_bytes) ||
+                        !win_store(process, arg[3] + word_size, word_size, buffer) || !win_write_wide(process, buffer, text, path_bytes / 2u))
+                        *result = UINT32_C(0xc0000005);
+                }
+            }
+        } else {
+            *result = UINT32_C(0xc0000002);
+        }
+        process->last_error = last_error;
+        return XXEMUL_STATUS_OK;
+    }
+    if (win_equal(name, "NtOpenFile") || win_equal(name, "ZwOpenFile")) {
+        uint32_t last_error = process->last_error, status;
+        uint64_t handle = 0;
+        status = win_nt_object_name(process, arg[2], text, sizeof(text));
+        if (!win_memory_span(process, arg[0], word_size)) {
+            status = UINT32_C(0xc0000005);
+        } else if (!status) {
+            uint64_t invalid = word_size == 8u ? UINT64_MAX : UINT32_MAX;
+            if (win_module_file_open(process, text, (uint32_t)arg[1], 3u, (uint32_t)arg[4], 0u, &handle)) {
+                status = handle != invalid ? 0u : win_nt_status(process->last_error);
+            } else {
+                handle = win_file_open(process, text, (uint32_t)arg[1], 3u);
+                status = handle != invalid ? 0u : win_nt_status(process->last_error);
+            }
+            if (getenv("XXEMUL_WIN_TRACE_APIS") != NULL)
+                fprintf(stderr, "[xxemul NtOpenFile] path=%s handle=%llx status=%x\n", text, (unsigned long long)handle, (unsigned)status);
+            if (!win_store(process, arg[0], word_size, handle)) status = UINT32_C(0xc0000005);
+        }
+        status = win_nt_store_io_status(process, arg[3], status, 0u);
+        if (status == UINT32_C(0xc0000005) && handle && handle != (word_size == 8u ? UINT64_MAX : UINT32_MAX)) (void)win_close_handle(process, handle);
+        *result = status;
+        process->last_error = last_error;
+        return XXEMUL_STATUS_OK;
+    }
+    if (win_equal(name, "NtCreateSection") || win_equal(name, "ZwCreateSection")) {
+        uint32_t last_error = process->last_error, status = 0;
+        uint64_t size = 0, handle;
+        uint32_t attributes = (uint32_t)arg[5];
+        if (!win_memory_span(process, arg[0], word_size)) {
+            status = UINT32_C(0xc0000005);
+        } else if (arg[2]) {
+            status = UINT32_C(0xc0000002); /* named sections are not modeled */
+        } else if (arg[3] && (!win_memory_span(process, arg[3], 8u) || !win_load(process, arg[3], 8u, &size))) {
+            status = UINT32_C(0xc0000005);
+        } else if (attributes & ~UINT32_C(0x11000000)) {
+            status = UINT32_C(0xc000000d);
+        } else {
+            uint64_t mapping[6] = {arg[6], 0u, (uint32_t)arg[4] | (attributes & ~UINT32_C(0x1000000)),
+                                   (uint32_t)(size >> 32u), (uint32_t)size, 0u};
+            handle = win_mapping_create(process, "CreateFileMappingA", mapping);
+            status = handle ? 0u : win_nt_status(process->last_error);
+            if (!win_store(process, arg[0], word_size, handle)) status = UINT32_C(0xc0000005);
+        }
+        *result = status;
+        process->last_error = last_error;
+        return XXEMUL_STATUS_OK;
+    }
+    if (win_equal(name, "NtMapViewOfSection") || win_equal(name, "ZwMapViewOfSection")) {
+        uint32_t last_error = process->last_error, status = 0, access = win_nt_map_view_access((uint32_t)arg[9]);
+        uint64_t requested = 0, offset = 0, count = 0, address;
+        if (!win_is_current_process_handle(process, arg[1], word_size)) {
+            status = UINT32_C(0xc0000008);
+        } else if (arg[2] && (!win_memory_span(process, arg[2], word_size) || !win_load(process, arg[2], word_size, &requested))) {
+            status = UINT32_C(0xc0000005);
+        } else if (requested || arg[3] || arg[4]) {
+            status = UINT32_C(0xc0000002); /* fixed placement, ZeroBits and partial commits are not modeled */
+        } else if (arg[5] && (!win_memory_span(process, arg[5], 8u) || !win_load(process, arg[5], 8u, &offset))) {
+            status = UINT32_C(0xc0000005);
+        } else if (arg[6] && (!win_memory_span(process, arg[6], word_size) || !win_load(process, arg[6], word_size, &count))) {
+            status = UINT32_C(0xc0000005);
+        } else if ((uint32_t)arg[7] > 1u || arg[8] || !access) {
+            status = UINT32_C(0xc000000d);
+        } else {
+            uint64_t view[5] = {arg[0], access, (uint32_t)(offset >> 32u), (uint32_t)offset, count};
+            address = win_mapping_view(process, "MapViewOfFile", view);
+            status = address ? 0u : win_nt_status(process->last_error);
+            if (address && arg[2] && !win_store(process, arg[2], word_size, address)) status = UINT32_C(0xc0000005);
+            if (address && arg[6]) {
+                win_handle *mapping = win_handle_at(process, arg[0]);
+                if (!mapping || !win_store(process, arg[6], word_size, mapping->view_size)) status = UINT32_C(0xc0000005);
+            }
+        }
+        *result = status;
+        process->last_error = last_error;
+        return XXEMUL_STATUS_OK;
+    }
+    if (win_equal(name, "NtUnmapViewOfSection") || win_equal(name, "ZwUnmapViewOfSection")) {
+        uint32_t last_error = process->last_error;
+        if (!win_is_current_process_handle(process, arg[0], word_size)) *result = UINT32_C(0xc0000008);
+        else *result = win_mapping_release(process, arg[1], 0u, 1) ? 0u : win_nt_status(process->last_error);
+        process->last_error = last_error;
+        return XXEMUL_STATUS_OK;
+    }
+    if (strcmp(name, "NtSetInformationProcess") == 0 || strcmp(name, "ZwSetInformationProcess") == 0) {
+        uint32_t expected = word_size == 8u ? 16u : 12u;
+        uint64_t version, reserved, callback;
+        if (!win_is_current_process_handle(process, arg[0], word_size)) {
+            *result = UINT32_C(0xc0000008); /* STATUS_INVALID_HANDLE */
+        } else if ((uint32_t)arg[1] != 0x28u) {
+            *result = UINT32_C(0xc0000002); /* STATUS_NOT_IMPLEMENTED: unmodeled class */
+        } else if ((uint32_t)arg[3] != expected) {
+            *result = UINT32_C(0xc0000004); /* STATUS_INFO_LENGTH_MISMATCH */
+        } else if (!win_memory_span(process, arg[2], expected) || !win_load(process, arg[2], 4u, &version) ||
+                   !win_load(process, arg[2] + 4u, 4u, &reserved) || !win_load(process, arg[2] + 8u, word_size, &callback)) {
+            *result = UINT32_C(0xc0000005); /* STATUS_ACCESS_VIOLATION */
+        } else if (version != 0u || reserved != 0u) {
+            *result = UINT32_C(0xc000000d); /* STATUS_INVALID_PARAMETER */
+        } else if (callback != 0u) {
+            *result = UINT32_C(0xc0000002); /* callback execution is not modeled */
+        } else {
+            *result = 0u; /* clearing the instrumentation callback needs no state change */
+        }
+        return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "NtSetInformationThread") == 0 || strcmp(name, "ZwSetInformationThread") == 0) return XXEMUL_STATUS_OK;
     if (strcmp(name, "GetKeyboardType") == 0) {
@@ -14098,6 +14917,17 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         if (!win_store(process, arg[0], 8u, file_time)) return XXEMUL_STATUS_ADDRESS_FAULT;
         return XXEMUL_STATUS_OK;
     }
+    if (win_equal(name, "CheckRemoteDebuggerPresent")) {
+        *result = 0u;
+        if (!win_is_current_process_handle(process, arg[0], word_size)) {
+            process->last_error = 6u;
+        } else if (!win_store(process, arg[1], 4u, 0u)) {
+            process->last_error = 998u;
+        } else {
+            *result = 1u;
+        }
+        return XXEMUL_STATUS_OK;
+    }
     if (strcmp(name, "IsDebuggerPresent") == 0) {
         uint64_t peb;
         if (!win_load(process, win_current_teb(process) + (word_size == 8u ? 0x60u : 0x30u), word_size, &peb) || !win_load(process, peb + 2u, 1u, result))
@@ -14106,8 +14936,60 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "DebugBreak") == 0) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    if (strcmp(name, "OutputDebugStringA") == 0) {
-        if (!win_guest_string(process, arg[0], text, sizeof(text), 0)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (win_equal(name, "CompareFileTime")) {
+        uint64_t first = 0u, second = 0u;
+        if (!win_load(process, arg[0], 8u, &first) || !win_load(process, arg[1], 8u, &second)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        *result = first == second ? 0u : ((int64_t)first < (int64_t)second ? UINT64_C(0xffffffff) : 1u);
+        return XXEMUL_STATUS_OK;
+    }
+    if (win_equal(name, "WriteProcessMemory")) {
+        uint64_t size = arg[3], done = 0u;
+        uint8_t chunk[4096];
+        *result = 0u;
+        if (!win_is_current_process_handle(process, arg[0], word_size)) {
+            process->last_error = 6u;
+        } else if (size > UINT32_MAX || !win_memory_span(process, arg[1], (size_t)size) || !win_memory_span(process, arg[2], (size_t)size)) {
+            process->last_error = 998u;
+        } else {
+            while (done < size) {
+                size_t take = (size - done) > sizeof(chunk) ? sizeof(chunk) : (size_t)(size - done);
+                if (!win_read(process, arg[2] + done, chunk, take) || !win_write(process, arg[1] + done, chunk, take)) {
+                    process->last_error = 998u;
+                    done = 0u;
+                    break;
+                }
+                done += take;
+            }
+            if (done == size) {
+                *result = 1u;
+                if (arg[4] && !win_store(process, arg[4], word_size, size)) {
+                    *result = 0u;
+                    process->last_error = 998u;
+                }
+            }
+        }
+        return XXEMUL_STATUS_OK;
+    }
+    if (win_equal(name, "UnrealizeObject")) {
+        *result = 1u;
+        return XXEMUL_STATUS_OK;
+    }
+    if (win_prefix(name, "EnumResource")) {
+        *result = 0u;
+        process->last_error = 259u; /* ERROR_NO_MORE_ITEMS */
+        return XXEMUL_STATUS_OK;
+    }
+    if (win_equal(name, "EnumServicesStatusExW")) {
+        *result = 0u;
+        process->last_error = 1060u; /* ERROR_SERVICE_DOES_NOT_EXIST */
+        return XXEMUL_STATUS_OK;
+    }
+    if (win_equal(name, "WTSSendMessageW")) {
+        *result = 0u;
+        return XXEMUL_STATUS_OK;
+    }
+    if (strcmp(name, "OutputDebugStringA") == 0 || strcmp(name, "OutputDebugStringW") == 0) {
+        if (!win_guest_string(process, arg[0], text, sizeof(text), win_suffix(name, "W"))) return XXEMUL_STATUS_ADDRESS_FAULT;
         return XXEMUL_STATUS_OK;
     }
     if (win_equal(name, "RtlAcquirePebLock") || win_equal(name, "RtlReleasePebLock")) {
@@ -14906,9 +15788,47 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "NtQuerySystemInformation") == 0) {
-        /* No virtual kernel-module inventory/system-information classes are
-         * implemented yet. Report the real unsupported-service NTSTATUS;
-         * never claim success with untouched or invented kernel data. */
+        uint32_t information_class = (uint32_t)arg[0];
+        if (information_class == 0u) {
+            /* SYSTEM_BASIC_INFORMATION: protectors size the buffer for exactly
+             * this structure and treat a failure as an unsupported system.
+             * The profile matches the emulated single-CPU 32-bit guest. */
+            uint8_t out[0x40] = {0};
+            uint32_t needed = word_size == 8u ? 0x40u : 0x2cu;
+            uint64_t physical_pages = 0x40000u; /* 1 GiB */
+            win_put32(out + 0x00u, 0u);
+            win_put32(out + 0x04u, 100000u); /* 10 ms, in 100 ns units */
+            win_put32(out + 0x08u, (uint32_t)WIN_MEMORY_PAGE_SIZE);
+            win_put32(out + 0x0cu, (uint32_t)physical_pages);
+            win_put32(out + 0x10u, 1u);
+            win_put32(out + 0x14u, (uint32_t)(physical_pages - 1u));
+            win_put32(out + 0x18u, (uint32_t)WIN_ALLOCATION_GRANULARITY);
+            if (word_size == 8u) {
+                win_put64(out + 0x20u, UINT64_C(0x10000));
+                win_put64(out + 0x28u, UINT64_C(0x7ffffffeffff));
+                win_put64(out + 0x30u, 1u);
+                out[0x38] = 1u;
+            } else {
+                win_put32(out + 0x1cu, UINT32_C(0x10000));
+                win_put32(out + 0x20u, UINT32_C(0x7ffeffff));
+                win_put32(out + 0x24u, 1u);
+                out[0x28] = 1u;
+            }
+            if (arg[3] && (!win_memory_span(process, arg[3], 4u) || !win_store(process, arg[3], 4u, needed))) {
+                *result = UINT32_C(0xc0000005);
+            } else if ((uint32_t)arg[2] < needed) {
+                *result = UINT32_C(0xc0000004); /* STATUS_INFO_LENGTH_MISMATCH */
+            } else if (!win_memory_span(process, arg[1], needed) || !xxemul_windows_memory_access(process, arg[1], needed, 1u, 0)) {
+                *result = UINT32_C(0xc0000005);
+            } else if (!win_write(process, arg[1], out, needed)) {
+                *result = UINT32_C(0xc0000005);
+            } else {
+                *result = 0u;
+            }
+            return XXEMUL_STATUS_OK;
+        }
+        /* Other classes have no kernel-module inventory yet. Report the real
+         * unsupported-service NTSTATUS; never claim success with invented data. */
         *result = UINT32_C(0xc0000002); /* STATUS_NOT_IMPLEMENTED */
         return XXEMUL_STATUS_OK;
     }
@@ -20252,6 +21172,13 @@ int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
                 (unsigned long long)process->emulator->x86.gpr[XXEMUL_X86_RSP],
                 (unsigned long long)arguments[0], (unsigned long long)arguments[1],
                 (unsigned long long)arguments[2], (unsigned long long)arguments[3]);
+        if (win_equal(api->name, "CreateWindowExA") || win_equal(api->name, "CreateWindowExW")) {
+            char window_class[128], window_title[256];
+            int window_wide = win_suffix(api->name, "W");
+            if (win_guest_string(process, arguments[1], window_class, sizeof(window_class), window_wide) &&
+                win_guest_string(process, arguments[2], window_title, sizeof(window_title), window_wide))
+                fprintf(stderr, "[xxemul window] class=\"%s\" title=\"%s\"\n", window_class, window_title);
+        }
     }
     if (win_exception_api(process, api, arguments, return_address, info, status)) return 1;
     if (win_variant_reference_api(process, api, arguments, return_address, info, status)) return 1;

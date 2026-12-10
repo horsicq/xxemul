@@ -11,6 +11,14 @@
 
 typedef struct xxemul_windows xxemul_windows;
 #define XXEMUL_WINDOWS_SINGLE_STEP_FAULT UINT32_C(0x80000004)
+/* User-mode mapping of KUSER_SHARED_DATA. Every real NT process sees a
+ * read-only page at this fixed address; protectors read NtBuildNumber and the
+ * version fields from it instead of calling an API. */
+#define XXEMUL_WINDOWS_KUSER_SHARED_ADDRESS UINT64_C(0x7ffe0000)
+#define XXEMUL_WINDOWS_KUSER_SHARED_SIZE UINT64_C(0x1000)
+/* Serve the synthetic KUSER_SHARED_DATA bytes. Return 1 when the range was
+ * handled; 0 lets the caller fall through to the normal memory model. */
+int xxemul_windows_kuser_shared_read(const xxemul_windows *process, uint64_t address, void *buffer, size_t size);
 
 /* Arguments exclude the executable name. The working directory confines
  * guest file I/O; both paths must remain valid until this call returns. */

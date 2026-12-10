@@ -53,7 +53,7 @@ static uint64_t win_mapping_create(xxemul_windows *process, const char *api_name
         return handle;
     }
     /* Section storage lives in a guest buffer, so bypassing the platform cache needs no additional work. */
-    if (extra != 0u && extra != section_commit && extra != (section_commit | section_no_cache)) {
+    if (extra != 0u && extra != section_commit && extra != section_no_cache && extra != (section_commit | section_no_cache)) {
         process->last_error = 50u;
         return 0;
     }

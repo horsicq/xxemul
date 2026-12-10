@@ -3265,6 +3265,16 @@ void xxemul_x86_reset_x87(xxemul *emulator)
     emulator->x87_status = 0u;
 }
 
+
+/* Legacy BCD adjust instructions (AAA/AAS/DAA/DAS/AAD/AAM) are valid in
+ * 16/32-bit x86, including Win32 guests, and invalid in 64-bit mode.
+ * VMProtect 1.x/2.x emits them as opaque predicates, so they must execute
+ * instead of reporting an unsupported instruction. */
+static int xxemul_x86_bcd_available(const xxemul *emulator)
+{
+    return emulator->dos_mode || (emulator->arch == XXEMUL_ARCH_X86 && emulator->mode != XXEMUL_MODE_X86_64);
+}
+
 xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
 {
     cdisasm_x86_instruction instruction;
@@ -3613,7 +3623,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             break;
         case CDISASM_X86_NAME_AAA:
             /* ASCII Adjust AL after Addition */
-            if (emulator->dos_mode) {
+            if (xxemul_x86_bcd_available(emulator)) {
                 uint8_t al = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
                 uint8_t ah = (uint8_t)(emulator->x86.gpr[XXEMUL_X86_RAX] >> 8);
                 if ((al & 0x0fu) > 9u || (emulator->x86.flags & XXEMUL_X86_FLAG_AF) != 0u) {
@@ -3631,7 +3641,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             break;
         case CDISASM_X86_NAME_AAS:
             /* ASCII Adjust AL after Subtraction */
-            if (emulator->dos_mode) {
+            if (xxemul_x86_bcd_available(emulator)) {
                 uint8_t al = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
                 uint8_t ah = (uint8_t)(emulator->x86.gpr[XXEMUL_X86_RAX] >> 8);
                 if ((al & 0x0fu) > 9u || (emulator->x86.flags & XXEMUL_X86_FLAG_AF) != 0u) {
@@ -3649,7 +3659,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             break;
         case CDISASM_X86_NAME_DAA:
             /* Decimal Adjust AL after Addition */
-            if (emulator->dos_mode) {
+            if (xxemul_x86_bcd_available(emulator)) {
                 uint8_t al = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
                 uint8_t old_al = al;
                 int cf = (emulator->x86.flags & XXEMUL_X86_FLAG_CF) != 0;
@@ -3674,7 +3684,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             break;
         case CDISASM_X86_NAME_DAS:
             /* Decimal Adjust AL after Subtraction */
-            if (emulator->dos_mode) {
+            if (xxemul_x86_bcd_available(emulator)) {
                 uint8_t al = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
                 uint8_t old_al = al;
                 int cf = (emulator->x86.flags & XXEMUL_X86_FLAG_CF) != 0;
@@ -3699,7 +3709,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             break;
         case CDISASM_X86_NAME_AAD:
             /* ASCII Adjust AX before Division: AH * imm + AL -> AL, AH = 0 */
-            if (emulator->dos_mode) {
+            if (xxemul_x86_bcd_available(emulator)) {
                 uint64_t imm = 10u;
                 uint8_t al = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
                 uint8_t ah = (uint8_t)(emulator->x86.gpr[XXEMUL_X86_RAX] >> 8);
@@ -3714,7 +3724,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             break;
         case CDISASM_X86_NAME_AAM:
             /* ASCII Adjust AX after Multiply: AL / imm -> AH rem -> AL */
-            if (emulator->dos_mode) {
+            if (xxemul_x86_bcd_available(emulator)) {
                 uint64_t imm = 10u;
                 uint8_t al = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
                 uint8_t ah;

@@ -762,6 +762,10 @@ xxemul_status xxemul_read_memory(xxemul *emulator, uint64_t address, void *buffe
     if (size == 0) {
         return emulator == NULL ? XXEMUL_STATUS_INVALID_ARGUMENT : XXEMUL_STATUS_OK;
     }
+    if (XXEMUL_ENABLE_WINDOWS && emulator && emulator->windows && buffer != NULL &&
+        xxemul_windows_kuser_shared_read(emulator->windows, address, buffer, size)) {
+        return XXEMUL_STATUS_OK;
+    }
     if (XXEMUL_ENABLE_WINDOWS && emulator && buffer && emulator->windows && emulator->in_step && !emulator->x86_fetching && !xxemul_windows_memory_access(emulator->windows, address, size, 0u, 1))
         return XXEMUL_STATUS_ADDRESS_FAULT;
     if (XXEMUL_ENABLE_ELF && emulator != NULL && buffer != NULL && emulator->linux_process != NULL) {
