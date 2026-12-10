@@ -4501,7 +4501,11 @@ static uint64_t win_resolve_entry(xxemul_windows *process, const char *module, c
     module = mapped->name;
     if (strcmp(name, "GetProcAddressA") == 0) name = "GetProcAddress";
     if (win_catalogue_case_mismatch(name)) return 0u;
-    if (win_catalogue_export_of(name) && !win_export_for_module(module, name)) return 0u;
+    /* Only a module we actually model is held to the catalogue's ownership
+     * rules. An unmodeled dependency (MSVBVM60.DLL, vbrun, a third-party
+     * runtime) must still bind: its exports are not in our catalogue, and
+     * refusing them makes the whole image unloadable (46 VB6 protectors). */
+    if (win_catalogue_module(module) && win_catalogue_export_of(name) && !win_export_for_module(module, name)) return 0u;
     if (!explicit_export) explicit_export = win_explicit_export(module, 0u, name);
     if (win_strict_exports_module(module) && !explicit_export) return 0u;
     if (!explicit_export && win_explicit_module(module) && name[0] == '#') return 0u;
@@ -4516,6 +4520,11 @@ static uint64_t win_resolve_entry(xxemul_windows *process, const char *module, c
         }
     is_crt = win_crt_api(name) || win_equal(module, "crtdll.dll") || win_suffix(module, "msvcrt.dll") ||
              win_suffix(module, "ucrtbase.dll") || strstr(module, "api-ms-win-crt-") != NULL;
+    /* A name lazily bound from a completely unmodeled dependency (MSVBVM60,
+     * vbrun, a vendor runtime) has no known calling convention. Default to
+     * caller-cleans so a never-called thunk cannot corrupt the stack; a wrong
+     * stdcall count is worse than a one-off stack drift. */
+    if (!win_catalogue_module(module) && !win_explicit_module(module)) is_crt = 1;
     {
         int crtdll = win_equal(module, "crtdll.dll");
         unsigned data_index;

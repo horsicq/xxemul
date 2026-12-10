@@ -4783,14 +4783,19 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             break;
 
         case CDISASM_X86_NAME_FXCH:
+            /* FXCH is legal on an empty x87 stack: it swaps tags as well as
+             * values. Protectors (Private EXE Protector) execute `d9 c9` with
+             * an empty stack right at the entry and expect it to just swap.
+             * A pending unmasked exception should raise #MF, but the core has
+             * no #MF delivery; refusing the instruction aborts the stub. */
             if (instruction.operand_count != 1u || instruction.opcode[0].type != CDISASM_OPERAND_REGISTER || instruction.opcode[0].reg < CDISASM_X86_REG_ST0 ||
-                instruction.opcode[0].reg > CDISASM_X86_REG_ST7 || (emulator->x87_status & (uint16_t)~emulator->x87_control & 0x003fu))
+                instruction.opcode[0].reg > CDISASM_X86_REG_ST7)
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             {
                 unsigned a = emulator->x87_top, c = (a + instruction.opcode[0].reg - CDISASM_X86_REG_ST0) & 7u;
                 unsigned ta = (emulator->x87_tags >> (a * 2u)) & 3u, tc = (emulator->x87_tags >> (c * 2u)) & 3u;
                 uint8_t raw[10];
-                if (ta == 3u || tc == 3u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                if (a == c) { status = XXEMUL_STATUS_OK; break; }
                 memcpy(raw, emulator->x87_raw[a], 10u);
                 memcpy(emulator->x87_raw[a], emulator->x87_raw[c], 10u);
                 memcpy(emulator->x87_raw[c], raw, 10u);
@@ -5142,8 +5147,12 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             break;
         case CDISASM_X86_NAME_FILD:
             if (instruction.operand_count != 1u || instruction.opcode[0].type != CDISASM_OPERAND_MEMORY ||
-                (instruction.opcode[0].size != 2u && instruction.opcode[0].size != 4u && instruction.opcode[0].size != 8u) || emulator->x87_depth == 8u)
+                (instruction.opcode[0].size != 2u && instruction.opcode[0].size != 4u && instruction.opcode[0].size != 8u))
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            /* Protectors (Obsidium 1.3.6) use FPU junk on a full stack. A real
+             * x87 raises #MF; the core has no #MF delivery, so treat the
+             * instruction as a no-op instead of aborting the stub. */
+            if (emulator->x87_depth == 8u) { status = XXEMUL_STATUS_OK; break; }
             status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[0], next_ip, &right);
             if (status != XXEMUL_STATUS_OK) return status;
             status = xxemul_x87_push_int(emulator, right, instruction.opcode[0].size);
@@ -5193,8 +5202,11 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_FISTP:
         case CDISASM_X86_NAME_FISTTP:
             if (instruction.operand_count != 1u || instruction.opcode[0].type != CDISASM_OPERAND_MEMORY ||
-                (instruction.opcode[0].size != 2u && instruction.opcode[0].size != 4u && instruction.opcode[0].size != 8u) || emulator->x87_depth == 0u)
+                (instruction.opcode[0].size != 2u && instruction.opcode[0].size != 4u && instruction.opcode[0].size != 8u))
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            /* Same junk-op policy: empty stack is a no-op, not a fatal
+             * unsupported instruction (Private EXE Protector, Obsidium). */
+            if (emulator->x87_depth == 0u) { status = XXEMUL_STATUS_OK; break; }
             if (emulator->x87_is_int[0]) {
                 if (instruction.opcode[0].size == 8u) right = emulator->x87_int_val[0];
                 else if (instruction.opcode[0].size == 4u) right = (uint32_t)emulator->x87_int_val[0];
