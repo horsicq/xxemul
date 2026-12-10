@@ -3615,7 +3615,13 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_OUTSB:
         case CDISASM_X86_NAME_OUTSW:
         case CDISASM_X86_NAME_OUTSD:
-            if (!emulator->dos_mode) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (!emulator->dos_mode) {
+                /* USER-mode IN/OUT is privileged: Windows raises
+                 * STATUS_PRIVILEGED_INSTRUCTION, which a protector's SEH
+                 * handler can consume (ChinaProtect class). */
+                if (emulator->windows) return xxemul_x86_windows_fault(emulator, UINT32_C(0xc0000096));
+                return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            }
             /* VGA palette uploads also use REP OUTSB. Other string ports retain their legacy behavior. */
             if (instruction.name_id == CDISASM_X86_NAME_OUTSB && (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX] == 0x3c9u) {
                 status = xxemul_x86_string(emulator, &instruction, current_ip, &next_ip);
@@ -6106,7 +6112,32 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             int verify_write = instruction.name_id == CDISASM_X86_NAME_VERW;
             int verify = verify_read || verify_write;
             unsigned source = verify ? 0u : 1u;
-            if (!emulator->dos_mode || (emulator->dos_cr0 & 1u) == 0u || (emulator->x86.flags & XXEMUL_X86_FLAG_VM) != 0u ||
+            if (!emulator->dos_mode) {
+                /* Windows user mode: model the flat 32-bit user descriptors
+                 * (CS=0x1B, DS/SS=0x23, FS=0x3B). Protectors read their
+                 * limits/access rights as an anti-VM check. */
+                uint32_t selector, table_index, value = 0u;
+                int valid;
+                if (!emulator->windows || instruction.operand_count != source + 1u ||
+                    (instruction.opcode[source].type != CDISASM_OPERAND_REGISTER && instruction.opcode[source].type != CDISASM_OPERAND_MEMORY))
+                    return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[source], next_ip, &right);
+                if (status != XXEMUL_STATUS_OK) return status;
+                selector = (uint32_t)(right & 0xffffu);
+                table_index = selector & 0xfff8u;
+                valid = table_index != 0u && table_index <= 0x38u;
+                if (valid && !verify) {
+                    if (instruction.name_id == CDISASM_X86_NAME_LSL) value = 0xffffffffu;
+                    else if (table_index == 0x18u) value = 0x00cffb00u;
+                    else value = 0x00cff300u;
+                    status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, value);
+                    if (status != XXEMUL_STATUS_OK) return status;
+                }
+                emulator->x86.flags = (emulator->x86.flags & ~XXEMUL_X86_FLAG_ZF) | (valid ? XXEMUL_X86_FLAG_ZF : 0u);
+                status = XXEMUL_STATUS_OK;
+                break;
+            }
+            if ((emulator->dos_cr0 & 1u) == 0u || (emulator->x86.flags & XXEMUL_X86_FLAG_VM) != 0u ||
                 instruction.operand_count != source + 1u ||
                 (instruction.opcode[source].type != CDISASM_OPERAND_REGISTER && instruction.opcode[source].type != CDISASM_OPERAND_MEMORY))
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;

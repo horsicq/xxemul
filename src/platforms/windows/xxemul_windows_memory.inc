@@ -3,15 +3,56 @@
 static int win_memory_init(xxemul_windows *p,int dep)
 {
     size_t i;uint64_t base=p->emulator->region_address,image_end=(p->image_size+4095u)&~UINT64_C(4095);
+    uint32_t sects=0,nsect=0,soh=0;
+    uint8_t *img=p->emulator->region_data;
+    /* Real Windows maps every section with the protection its characteristics
+     * request, and protectors read it back through VirtualQuery. A blanket
+     * PAGE_EXECUTE_READWRITE mapping hides writable-text anti-tamper checks
+     * (the VMProtect 2.x Delphi samples restore their sections and then exit). */
+    if(img&&p->image_size>=0x40u&&img[0]=='M'&&img[1]=='Z'){
+        uint32_t nt=win_le32(img+0x3c);
+        if(nt+0x18u<=p->image_size&&!memcmp(img+nt,"PE\0\0",4)){
+            uint16_t opt_size=win_le16(img+nt+20);
+            nsect=win_le16(img+nt+6);
+            if(opt_size>=60u&&nt+24u+opt_size<=p->image_size&&nsect<=96u){
+                soh=win_le32(img+nt+24u+60u);
+                sects=nt+24u+opt_size;
+                if(sects+(uint32_t)nsect*40u>p->image_size)nsect=0;
+            }
+        }
+    }
     p->memory_page_count=(p->emulator->region_size+4095u)/4096u;
     p->memory_pages=(win_memory_page*)calloc(p->memory_page_count,sizeof(*p->memory_pages));if(!p->memory_pages)return 0;
     p->memory_dep=(uint8_t)dep;
-    for(i=0;i<p->memory_page_count;i++){win_memory_page *m=&p->memory_pages[i];m->allocation=i*4096u<image_end?base:base+image_end;m->protect=m->initial_protect=0x40u;m->state=0x1000u;m->type=i*4096u<image_end?0x1000000u:0x20000u;}
+    for(i=0;i<p->memory_page_count;i++){
+        win_memory_page *m=&p->memory_pages[i];uint32_t prot=0x40u;
+        m->allocation=i*4096u<image_end?base:base+image_end;
+        m->state=0x1000u;m->type=i*4096u<image_end?0x1000000u:0x20000u;
+        if(i*4096u<image_end){
+            uint64_t off=(uint64_t)i*4096u;uint32_t k=0;
+            prot=0x02u; /* headers and gaps are read-only */
+            for(;k<nsect;k++){
+                uint8_t *sh=img+sects+k*40u;
+                uint32_t vs=win_le32(sh+8),va=win_le32(sh+12),rs=win_le32(sh+16),ch=win_le32(sh+36);
+                uint64_t span=vs>rs?vs:rs;
+                if(off>=soh&&off>=va&&off-va<span){
+                    if((ch&0x20000000u)&&(ch&0x80000000u))prot=0x40u;
+                    else if(ch&0x20000000u)prot=0x20u;
+                    else if(ch&0x80000000u)prot=0x04u;
+                    else prot=0x02u;
+                    break;
+                }
+            }
+        }
+        m->protect=m->initial_protect=prot;
+    }
     return 1;
 }
 int xxemul_windows_memory_access(xxemul_windows *p,uint64_t address,uint64_t size,unsigned access,int fault)
 {
     uint64_t base,span,last,first_bad=address;size_t first,end,i;
+    if(p&&access==0u&&p->runtime_base&&address>=p->runtime_base&&address<p->runtime_base+0x20000u&&getenv("XXEMUL_TRACE_MEM"))
+        fprintf(stderr,"[xxemul memr] %llx+%llu ip=%llx\n",(unsigned long long)address,(unsigned long long)size,(unsigned long long)p->emulator->x86.ip);
     if(!p||!p->memory_pages||!size)return 1;
     base=p->emulator->region_address;span=p->emulator->region_size;
     if(address<base||size>span||address-base>span-size){if(address>=base&&address-base<span)first_bad=base+span;goto denied;}

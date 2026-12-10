@@ -5115,8 +5115,14 @@ static void win_kuser_shared_init(xxemul_windows *process)
     win_put32(shared + 0x260u, WIN_OS_VERSION_BUILD);
     win_put32(shared + 0x264u, 1u); /* NtProductWinNt */
     win_put32(shared + 0x268u, 1u); /* ProductTypeIsValid */
-    win_put32(shared + 0x270u, WIN_OS_VERSION_MAJOR);
-    win_put32(shared + 0x274u, WIN_OS_VERSION_MINOR);
+    win_put32(shared + 0x26cu, WIN_OS_VERSION_MAJOR);
+    win_put32(shared + 0x270u, WIN_OS_VERSION_MINOR);
+    /* KUSER_SHARED_DATA.ProcessorFeatures (0x274, one byte per CPUID feature
+     * bit) mirrors CPUID.01H:EDX. VMProtect 3.8 checks SSE2 here during VM
+     * initialization and reports "Initialization error 3" when the field is
+     * zero (FP, TSC, CX8, SEP, CMOV, MMX, FXSR, SSE, SSE2). */
+    win_put32(shared + 0x274u, 0x07808911u);
+    win_put32(shared + 0x278u, 0u);
     win_put32(shared + 0x2f8u, 0u); /* SafeBootMode / virtualization flags */
     win_put32(shared + 0x30cu, 10000000u); /* QpcFrequency */
 }
@@ -5127,6 +5133,9 @@ int xxemul_windows_kuser_shared_read(const xxemul_windows *process, uint64_t add
     if (process == NULL || buffer == NULL || size == 0u || address < XXEMUL_WINDOWS_KUSER_SHARED_ADDRESS) return 0;
     offset = address - XXEMUL_WINDOWS_KUSER_SHARED_ADDRESS;
     if (offset >= XXEMUL_WINDOWS_KUSER_SHARED_SIZE || size > (size_t)(XXEMUL_WINDOWS_KUSER_SHARED_SIZE - offset)) return 0;
+    if (getenv("XXEMUL_TRACE_MEM") != NULL)
+        fprintf(stderr, "[xxemul kuser] %llx+%llu ip=%llx\n", (unsigned long long)address, (unsigned long long)size,
+                (unsigned long long)process->emulator->x86.ip);
     memcpy(buffer, process->kuser_shared + (size_t)offset, size);
     return 1;
 }
@@ -5236,12 +5245,24 @@ static int win_prepare_runtime(xxemul_windows *process, const char *const *argum
     }
     {
         /* Programs read the OS version straight out of the PEB, so it must
-         * match what GetVersionEx reports instead of staying zeroed. */
+         * match what GetVersionEx reports instead of staying zeroed.
+         * VMProtect 3.8 reads NumberOfProcessors (0x64) and NtGlobalFlag
+         * (0x68) during VM initialization; a zero CPU count is treated as an
+         * unsupported host ("Initialization error 3"). */
         uint64_t version = peb + (word_size == 8u ? 0x118u : 0xa4u);
         if (!win_store(process, version, 4u, WIN_OS_VERSION_MAJOR) || !win_store(process, version + 4u, 4u, WIN_OS_VERSION_MINOR) ||
             !win_store(process, version + 8u, 2u, WIN_OS_VERSION_BUILD) || !win_store(process, version + 10u, 2u, 0u) ||
             !win_store(process, version + 12u, 4u, 2u))
             return 0;
+        if (word_size == 4u) {
+            if (!win_store(process, peb + 0x64u, 4u, 1u) || !win_store(process, peb + 0x68u, 4u, 0u) ||
+                !win_store(process, peb + 0x1d4u, 4u, 0u))
+                return 0;
+        } else {
+            if (!win_store(process, peb + 0xb8u, 4u, 1u) || !win_store(process, peb + 0xbcu, 4u, 0u) ||
+                !win_store(process, peb + 0x2c0u, 4u, 0u))
+                return 0;
+        }
     }
     win_kuser_shared_init(process);
     {
