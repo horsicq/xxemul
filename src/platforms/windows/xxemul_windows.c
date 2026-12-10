@@ -2658,6 +2658,7 @@ static uint8_t win_argument_count(const char *name)
     if (win_equal(name, "Netbios")) return 1u;
     if (win_equal(name, "WNetGetUserA") || win_equal(name, "WNetGetUserW")) return 3u;
     if (!strcmp(name, "__GetMainArgs")) return 4u;
+    if (!strcmp(name, "_encode_pointer") || !strcmp(name, "_decode_pointer") || !strcmp(name, "_lock") || !strcmp(name, "_unlock")) return 1u;
     if (!strcmp(name, "_strupr")) return 1u;
     if (!strcmp(name, "_lseek")) return 3u;
     if (!strcmp(name, "_mkdir")) return 1u;
@@ -4450,9 +4451,17 @@ static int win_explicit_module(const char *module)
 static int win_ordinal_export_module(const char *module)
 {
     /* Real libraries whose exports are ordinal-addressed by callers.
-     * MFC42/MFC42U are the canonical case; keep the list explicit so generic
-     * modeled DLLs (psapi etc.) stay named-only per generic_ordinal_case. */
-    static const char *const modules[] = {"mfc42.dll", "mfc42u.dll"};
+     * MFC42/MFC42U are the canonical case; the MFC 7x/8x/9x/1xx and matching
+     * MSVCR/MSVCP runtimes also export (and are imported) by ordinal only, so
+     * ordinal-only resolvers (MPRESS + MFC80) must get a callable thunk per
+     * ordinal instead of NULL. Generic modeled DLLs (psapi etc.) stay
+     * named-only per generic_ordinal_case. */
+    static const char *const modules[] = {"mfc42.dll",   "mfc42u.dll",  "mfc70.dll",   "mfc70u.dll",  "mfc71.dll",   "mfc71u.dll",
+                                          "mfc80.dll",   "mfc80u.dll",  "mfc90.dll",   "mfc90u.dll",  "mfc100.dll",  "mfc100u.dll",
+                                          "mfc110.dll",  "mfc110u.dll", "mfc120.dll",  "mfc120u.dll", "mfc140.dll",  "mfc140u.dll",
+                                          "msvcr70.dll", "msvcr71.dll", "msvcr80.dll", "msvcr90.dll", "msvcr100.dll", "msvcr110.dll",
+                                          "msvcr120.dll", "msvcp70.dll", "msvcp71.dll", "msvcp80.dll", "msvcp90.dll", "msvcp100.dll",
+                                          "msvcp110.dll", "msvcp120.dll", "msvcp140.dll"};
     size_t i;
     for (i = 0u; i < sizeof(modules) / sizeof(modules[0]); ++i)
         if (win_profile_module_equal(module, modules[i])) return 1;
@@ -4606,7 +4615,15 @@ static uint64_t win_resolve_ordinal(xxemul_windows *process, const char *module,
     win_module *mapped;
     size_t i;
     if (spec) return win_resolve_spec(process, spec);
-    if (!ordinal || !win_explicit_module(module)) return 0u;
+    if (!ordinal) return 0u;
+    if (!win_explicit_module(module)) {
+        /* Ordinal-only resolvers (MPRESS with MFC80/MSVCR80, protector
+         * wrappers) ask modeled modules for exports without a synthetic name.
+         * Bind a unique callable thunk per ordinal so the slot is valid. */
+        char label[16];
+        snprintf(label, sizeof(label), "#%u", (unsigned)ordinal);
+        return win_resolve_entry(process, module, label, NULL);
+    }
     mapped = win_find_module(process, module, 0);
     if (!mapped || mapped->real) return 0u;
     /* Non-fixed named exports keep their emitted synthetic profile ordinal;
@@ -4616,7 +4633,15 @@ static uint64_t win_resolve_ordinal(xxemul_windows *process, const char *module,
         const win_api *api = &process->apis[mapped->api_indices[i]];
         if (api->effective_export_ordinal == ordinal) return api->address;
     }
-    return 0u;
+    /* Ordinal-only resolvers (MPRESS with MFC80/MSVCR80, protector wrappers)
+     * ask for exports that have no name in the synthetic catalogue. Bind a
+     * unique callable thunk per ordinal instead of returning NULL: the slot
+     * becomes valid and the guest continues; the stub returns 0. */
+    {
+        char label[16];
+        snprintf(label, sizeof(label), "#%u", (unsigned)ordinal);
+        return win_resolve_entry(process, module, label, NULL);
+    }
 }
 static uint64_t win_resolve_ordinal_label(xxemul_windows *process, const char *module, const char *label)
 {
@@ -13126,7 +13151,11 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
             }
         }
         if (module != NULL && win_explicit_module(module)) {
-            if (arg[1] < 0x10000u) *result = win_resolve_ordinal(process, module, (uint16_t)arg[1]);
+            if (arg[1] < 0x10000u) {
+        *result = win_resolve_ordinal(process, module, (uint16_t)arg[1]);
+        if (getenv("XXEMUL_TRACE_ORD") != NULL)
+            fprintf(stderr, "[xxemul ord] %s #%u -> %llx\n", module, (unsigned)arg[1], (unsigned long long)*result);
+    }
             else {
                 *result = win_resolve(process, module, text);
             }
@@ -13162,6 +13191,8 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
                 char ordinal_label[16];
                 snprintf(ordinal_label, sizeof(ordinal_label), "#%u", (unsigned)(uint16_t)arg[1]);
                 *result = win_resolve(process, module, ordinal_label);
+                if (getenv("XXEMUL_TRACE_ORD") != NULL)
+                    fprintf(stderr, "[xxemul ord] %s #%u -> %llx (fallback)\n", module, (unsigned)arg[1], (unsigned long long)*result);
             }
         }
         if (*result == 0) process->last_error = 127u;
@@ -13274,6 +13305,18 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         return XXEMUL_STATUS_OK;
     }
     if (win_equal(name, "GetThreadPreferredUILanguages")) return win_thread_preferred_ui_languages(process, arg, result);
+    if (strcmp(name, "_encode_pointer") == 0 || strcmp(name, "_decode_pointer") == 0) {
+        /* The emulated CRT never enables encoded function pointers, so both
+         * directions are the identity (a stubbed 0 makes decoded callbacks
+         * null and the guest jumps to 0). */
+        *result = arg[0];
+        return XXEMUL_STATUS_OK;
+    }
+    if (strcmp(name, "_lock") == 0 || strcmp(name, "_unlock") == 0 ||
+        strcmp(name, "_mtlock") == 0 || strcmp(name, "_mtunlock") == 0) {
+        *result = 0u;
+        return XXEMUL_STATUS_OK;
+    }
     if (strcmp(name, "__getmainargs") == 0 || strcmp(name, "__GetMainArgs") == 0) {
         if (arg[0] == 0u || arg[1] == 0u || arg[2] == 0u) {
             process->last_error = 87u;
@@ -13283,6 +13326,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         if (!win_store(process, arg[0], 4u, process->argc) || !win_store(process, arg[1], word_size, process->argv_address) ||
             !win_store(process, arg[2], word_size, process->envp_address))
             return XXEMUL_STATUS_ADDRESS_FAULT;
+        *result = 0u;
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "__p___mb_cur_max") == 0) {

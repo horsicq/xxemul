@@ -14,6 +14,8 @@
 
 #include <math.h>
 #include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -3813,17 +3815,41 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             break;
         case CDISASM_X86_NAME_CPUID: {
             uint32_t leaf = (uint32_t)emulator->x86.gpr[XXEMUL_X86_RAX];
+            uint32_t subleaf = (uint32_t)emulator->x86.gpr[XXEMUL_X86_RCX];
             uint32_t eax = 0u, ebx = 0u, ecx = 0u, edx = 0u;
+            if (getenv("XXEMUL_TRACE_CPUID") != NULL) fprintf(stderr, "[xxemul cpuid] leaf=%x sub=%x\n", (unsigned)leaf, (unsigned)subleaf);
             if (leaf == 0u) {
-                eax = 1u;
-                ebx = UINT32_C(0x756e6547);
-                edx = UINT32_C(0x49656e69);
-                ecx = UINT32_C(0x6c65746e);
+                eax = UINT32_C(0x00000007);
+                ebx = UINT32_C(0x756e6547); /* Genu */
+                edx = UINT32_C(0x49656e69); /* ineI */
+                ecx = UINT32_C(0x6c65746e); /* ntel */
             } else if (leaf == 1u) {
-                eax = UINT32_C(0x00000400);
-                edx = UINT32_C(0x11); /* FPU and virtual timestamp counter. */
+                /* Single-core Penryn-class profile: protectors reject CPUs
+                 * without SSE/SSE2/CMOV/PAT, which VMProtect 3.8.x treats as an
+                 * unsupported system (Initialization error 3). */
+                eax = UINT32_C(0x0001067a); /* family 6, model 0x17, stepping 0xa */
+                ebx = UINT32_C(0x00100800);
+                ecx = UINT32_C(0x00000201); /* SSE3, SSSE3 */
+                edx = UINT32_C(0x078bfbff); /* FPU TSC MSR PAE CX8 APIC SEP MTRR PGE MCA CMOV PAT PSE36 CLFSH MMX FXSR SSE SSE2 */
+            } else if (leaf == UINT32_C(0x00000007)) {
+                /* Structured extended features: nothing advertised. */
             } else if (leaf == UINT32_C(0x80000000)) {
-                eax = UINT32_C(0x80000000);
+                eax = UINT32_C(0x80000008);
+            } else if (leaf == UINT32_C(0x80000001)) {
+                /* No 64-bit long mode in the emulated 32-bit system profile. */
+            } else if (leaf >= UINT32_C(0x80000002) && leaf <= UINT32_C(0x80000004)) {
+                static const char brand[48] = "Genuine Intel(R) CPU 0000 @ 2.00GHz     ";
+                size_t offset = (size_t)(leaf - UINT32_C(0x80000002)) * 16u;
+                eax = (uint32_t)(uint8_t)brand[offset] | ((uint32_t)(uint8_t)brand[offset + 1u] << 8u) |
+                      ((uint32_t)(uint8_t)brand[offset + 2u] << 16u) | ((uint32_t)(uint8_t)brand[offset + 3u] << 24u);
+                ebx = (uint32_t)(uint8_t)brand[offset + 4u] | ((uint32_t)(uint8_t)brand[offset + 5u] << 8u) |
+                      ((uint32_t)(uint8_t)brand[offset + 6u] << 16u) | ((uint32_t)(uint8_t)brand[offset + 7u] << 24u);
+                ecx = (uint32_t)(uint8_t)brand[offset + 8u] | ((uint32_t)(uint8_t)brand[offset + 9u] << 8u) |
+                      ((uint32_t)(uint8_t)brand[offset + 10u] << 16u) | ((uint32_t)(uint8_t)brand[offset + 11u] << 24u);
+                edx = (uint32_t)(uint8_t)brand[offset + 12u] | ((uint32_t)(uint8_t)brand[offset + 13u] << 8u) |
+                      ((uint32_t)(uint8_t)brand[offset + 14u] << 16u) | ((uint32_t)(uint8_t)brand[offset + 15u] << 24u);
+            } else if (leaf == UINT32_C(0x80000008)) {
+                eax = UINT32_C(0x00003027); /* 39-bit phys, 48-bit virt */
             }
             status = xxemul_x86_write_register(emulator, CDISASM_X86_REG_EAX, eax);
             if (status == XXEMUL_STATUS_OK) status = xxemul_x86_write_register(emulator, CDISASM_X86_REG_EBX, ebx);
