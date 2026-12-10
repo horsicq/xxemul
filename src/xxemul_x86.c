@@ -3385,6 +3385,25 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             case CDISASM_X86_NAME_WBINVD:
             case CDISASM_X86_NAME_RDMSR:
             case CDISASM_X86_NAME_WRMSR: return xxemul_x86_windows_fault(emulator, UINT32_C(0xc0000096));
+            /* The emulated CPU does not advertise OSXSAVE/XSAVE (CPUID.01H:
+             * ECX bit 26/27) or RDRAND (bit 30). Real hardware raises #UD;
+             * deliver STATUS_ILLEGAL_INSTRUCTION so a protector's SEH can
+             * consume the probe instead of aborting the guest. */
+            case CDISASM_X86_NAME_XGETBV:
+            case CDISASM_X86_NAME_XSAVE:
+            case CDISASM_X86_NAME_XSAVE64:
+            case CDISASM_X86_NAME_XRSTOR:
+            case CDISASM_X86_NAME_XRSTOR64:
+            case CDISASM_X86_NAME_XSAVEOPT:
+            case CDISASM_X86_NAME_XSAVEOPT64:
+            case CDISASM_X86_NAME_XSAVEC:
+            case CDISASM_X86_NAME_XSAVEC64:
+            case CDISASM_X86_NAME_XSAVES:
+            case CDISASM_X86_NAME_XSAVES64:
+            case CDISASM_X86_NAME_XRSTORS:
+            case CDISASM_X86_NAME_XRSTORS64:
+            case CDISASM_X86_NAME_RDRAND:
+            case CDISASM_X86_NAME_RDSEED: return xxemul_x86_windows_fault(emulator, UINT32_C(0xc000001d));
             default: break;
         }
         for (operand = 0; operand < instruction.operand_count; ++operand) {
@@ -3817,6 +3836,13 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
              * This virtual CPU counts completed native steps, not host cycles. */
             emulator->x86.gpr[XXEMUL_X86_RAX] = (uint32_t)emulator->x86_tsc;
             emulator->x86.gpr[XXEMUL_X86_RDX] = (uint32_t)(emulator->x86_tsc >> 32);
+            status = XXEMUL_STATUS_OK;
+            break;
+        case CDISASM_X86_NAME_RDTSCP:
+            /* RDTSCP = RDTSC + TSC_AUX in ECX (0 when no auxiliary TSC). */
+            emulator->x86.gpr[XXEMUL_X86_RAX] = (uint32_t)emulator->x86_tsc;
+            emulator->x86.gpr[XXEMUL_X86_RDX] = (uint32_t)(emulator->x86_tsc >> 32);
+            emulator->x86.gpr[XXEMUL_X86_RCX] = 0u;
             status = XXEMUL_STATUS_OK;
             break;
         case CDISASM_X86_NAME_CPUID: {
