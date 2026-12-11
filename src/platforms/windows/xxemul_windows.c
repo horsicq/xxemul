@@ -1478,6 +1478,18 @@ static int win_image_string(xxemul_windows *process, uint64_t rva, char *output,
 }
 
 static int win_trace_enabled(void);
+/* VC8 CRT assemblies refuse to run (R6034) when GetModuleFileName reports a
+ * path outside the side-by-side store. Native msvcr80/mfc80 images are read
+ * from the host, but the guest-visible path must look like WinSxS. */
+static int win_vc8_crt_name(const char *name)
+{
+    static const char *const names[] = {"msvcr80.dll", "msvcp80.dll", "msvcm80.dll", "mfc80.dll", "mfc80u.dll", "atl80.dll"};
+    size_t index;
+    for (index = 0; index < sizeof(names) / sizeof(names[0]); ++index)
+        if (win_equal(name, names[index])) return 1;
+    return 0;
+}
+
 static uint64_t win_seh_ip(const xxemul_windows *process);
 static const char *const win_export_names[] = {"LoadLibraryA",
                                                "LoadLibraryW",
@@ -5488,13 +5500,12 @@ xxemul_windows *xxemul_windows_create(xxemul *emulator, const char *program_path
         return NULL;
     }
     {
+        /* The manifest of a packed image is still compressed at load time.
+         * Do not reject the image: the context is prepared lazily on the
+         * first activation-context API call, after the packer restored .rsrc. */
         int context_error = win_actctx_prepare(process);
-        if (context_error) {
-            xxemul_windows_destroy(process);
-            if (status)
-                *status = context_error == 8 ? XXEMUL_STATUS_OUT_OF_MEMORY : context_error == 50 ? XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION : XXEMUL_STATUS_INVALID_IMAGE;
-            return NULL;
-        }
+        if (context_error && win_trace_enabled())
+            fprintf(stderr, "[xxemul PE loader] activation context deferred (error %d)\n", context_error);
     }
     {
         /* Packed stubs (NoobyProtect and friends) often ship a deliberately
@@ -14759,7 +14770,10 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
                 return XXEMUL_STATUS_OK;
             }
             win_module *real_module = win_dll_at(process, arg[0]);
-            if (real_module && real_module->real) {
+            if (real_module && real_module->real && win_vc8_crt_name(module)) {
+                snprintf(path, sizeof(path), "C:\\Windows\\WinSxS\\%s_microsoft.vc80.crt_1fc8b3b9a1e18e3b_8.0.50727.762_none_1fc8b3b9\\%s",
+                         win_word_size(process->emulator) == 8u ? "amd64" : "x86", module);
+            } else if (real_module && real_module->real) {
                 char root[2048];
                 const char *relative;
                 size_t path_index, root_length;

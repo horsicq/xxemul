@@ -545,6 +545,18 @@ xxemul_status xxemul_start_process(xxemul *emulator, xxemul_image_format format,
             }
         }
     }
+    /* Convenience for the CLI: XXEMUL_DEFAULT_ACTCTX=1 installs the synthetic
+     * SxS activation context. VC8 CRT startup (msvcr80/mfc80) aborts with
+     * R6034 without one, because it cannot find the Microsoft.VC80.CRT
+     * assembly in the process manifest. */
+    if ((format == XXEMUL_IMAGE_PE32 || format == XXEMUL_IMAGE_PE64) && !emulator->windows_default_actctx) {
+        const char *actctx = getenv("XXEMUL_DEFAULT_ACTCTX");
+        if (actctx != NULL && (actctx[0] == '1' || actctx[0] == 'y' || actctx[0] == 'Y')) {
+            xxemul_status actctx_status = xxemul_set_windows_activation_context(emulator, 1);
+            if (getenv("XXEMUL_WIN_TRACE") != NULL)
+                fprintf(stderr, "[xxemul actctx] env enable status=%d\n", (int)actctx_status);
+        }
+    }
 #endif
     emulator->windows_native_policy_locked = 1u;
 #if XXEMUL_ENABLE_WIN16

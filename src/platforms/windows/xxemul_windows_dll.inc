@@ -72,11 +72,32 @@ static int win_dll_host_path(xxemul_windows *process,const char *name,char *host
 #endif
              }}}
     }
-    if (!win_guest_path(process,guest,host,capacity)) return 0;
 #if defined(_WIN32)
-    {DWORD attributes=GetFileAttributesA(host);
-     return attributes!=INVALID_FILE_ATTRIBUTES && !(attributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT));}
+    if (win_guest_path(process,guest,host,capacity)) {
+        DWORD attributes=GetFileAttributesA(host);
+        if (attributes!=INVALID_FILE_ATTRIBUTES && !(attributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))) return 1;
+    }
+    /* Real system components live under the host Windows directory. A guest
+     * path such as C:\Windows\WinSxS\Manifests\x.manifest has no shadow in
+     * the working root; fall back to the host tree (the DLL policy already
+     * reads system images from there). */
+    {const char *rest=NULL;
+     if(!_strnicmp(guest,"C:\\Windows\\",11u))rest=guest+11;
+     else if(!_strnicmp(guest,"C:/Windows/",11u))rest=guest+11;
+     if(rest&&*rest){
+         char windir[1024],candidate[2048];DWORD used=GetWindowsDirectoryA(windir,sizeof(windir));
+         if(used>0u&&used<sizeof(windir)){
+             size_t k;for(k=0u;k<used;++k)if(windir[k]=='\\')windir[k]='/';
+             if(snprintf(candidate,sizeof(candidate),"%s/%s",windir,rest)<(int)sizeof(candidate)){
+                 DWORD attributes=GetFileAttributesA(candidate);
+                 if(attributes!=INVALID_FILE_ATTRIBUTES&&!(attributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))
+                     return win_copy(host,capacity,candidate);
+             }
+         }
+     }}
+    return 0;
 #else
+    if (!win_guest_path(process,guest,host,capacity)) return 0;
     if (stat(host,&info)==0) return S_ISREG(info.st_mode)!=0;
     /* Case-insensitive final-component lookup, confined by win_guest_path. */
     {char directory[2048],actual[2048],*slash;DIR *dir;struct dirent *item;int found=0;

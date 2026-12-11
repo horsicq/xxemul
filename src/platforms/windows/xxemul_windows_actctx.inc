@@ -122,20 +122,52 @@ static int win_actctx_store_add(win_actctx_builder *b,const char *leaf)
         }
     ++b->store_count;return 0;
 }
-static int win_actctx_scan_store(win_actctx_builder *b)
+/* Only manifests that can satisfy one of the application's dependencies are
+ * staged; the host store holds thousands and the builder is bounded. */
+static int win_actctx_store_relevant(const win_actctx_document *main_doc,const char *leaf)
+{
+    char lower[0x100];size_t i;unsigned dep;
+    for(i=0u;i+1u<sizeof(lower)&&leaf[i];++i)lower[i]=(char)tolower((unsigned char)leaf[i]);
+    lower[i]=0;
+    for(dep=0u;dep<main_doc->dependency_count;++dep){
+        char name[0x80];size_t k;
+        if(!main_doc->dependencies[dep].has_identity)continue;
+        for(k=0u;k+1u<sizeof(name)&&main_doc->dependencies[dep].identity.name[k];++k)
+            name[k]=(char)tolower((unsigned char)main_doc->dependencies[dep].identity.name[k]);
+        name[k]=0;
+        if(name[0]&&strstr(lower,name))return 1;
+    }
+    return 0;
+}
+static int win_actctx_scan_store(win_actctx_builder *b,const win_actctx_document *main_doc)
 {
     char host[0x800];int error=0;
     if(!win_guest_path(b->process,"C:\\Windows\\WinSxS\\Manifests",host,sizeof(host)))return 14001;
 #if defined(_WIN32)
     {
         WIN32_FIND_DATAA data;HANDLE search;char pattern[0x820];
+        /* The guest tree has no shadow of the system store; read the host
+         * WinSxS\Manifests list instead (manifests are configuration data,
+         * the staged DLL bytes still come from the native-DLL policy). */
+        {
+            char windir[1024];DWORD used=GetWindowsDirectoryA(windir,sizeof(windir));
+            if(used>0u&&used<sizeof(windir)){
+                char probe[0x820];
+                if(snprintf(probe,sizeof(probe),"%s\\WinSxS\\Manifests",windir)<(int)sizeof(probe)){
+                    DWORD attributes=GetFileAttributesA(probe);
+                    if(attributes!=INVALID_FILE_ATTRIBUTES&&(attributes&FILE_ATTRIBUTE_DIRECTORY))snprintf(host,sizeof(host),"%s",probe);
+                }
+            }
+        }
         if(snprintf(pattern,sizeof(pattern),"%s\\*",host)>=(int)sizeof(pattern))return 50;
         search=FindFirstFileA(pattern,&data);
         if(search==INVALID_HANDLE_VALUE){DWORD code=GetLastError();return code==ERROR_FILE_NOT_FOUND||code==ERROR_PATH_NOT_FOUND?0:14001;}
         do{
             if(data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)continue;
             if(data.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT){error=14001;break;}
-            error=win_actctx_store_add(b,data.cFileName);if(error)break;
+            if(!win_actctx_store_relevant(main_doc,data.cFileName))continue;
+            error=win_actctx_store_add(b,data.cFileName);
+            if(error){if(error==8)break;error=0;}
         }while(FindNextFileA(search,&data));
         FindClose(search);
     }
@@ -145,7 +177,9 @@ static int win_actctx_scan_store(win_actctx_builder *b)
         if(!directory)return errno==ENOENT?0:14001;
         while((item=readdir(directory))!=NULL){
             if(!strcmp(item->d_name,".")||!strcmp(item->d_name,".."))continue;
-            error=win_actctx_store_add(b,item->d_name);if(error)break;
+            if(!win_actctx_store_relevant(main_doc,item->d_name))continue;
+            error=win_actctx_store_add(b,item->d_name);
+            if(error){if(error==8)break;error=0;}
         }
         closedir(directory);
     }
@@ -170,6 +204,29 @@ static int win_actctx_add_files(win_actctx_builder *b,const win_actctx_document 
     }
     return 0;
 }
+/* A dependency whose assembly manifest is not installed in WinSxS (VC80 MFC on
+ * a bare host) is still usable when the matching DLL is supplied through the
+ * native-DLL policy: the SxS view then has no files for it, but the CRT
+ * deployment check for msvcr80.dll can be satisfied by the CRT assembly. */
+static int win_actctx_native_satisfies(xxemul_windows *p,const char *assembly)
+{
+    static const struct { const char *assembly, *dll; } map[] = {
+        {"microsoft.vc80.mfc", "mfc80.dll"}, {"microsoft.vc80.mfc", "mfc80u.dll"},
+        {"microsoft.vc80.mfcloc", "mfc80chs.dll"}, {"microsoft.vc80.mfcloc", "mfc80enu.dll"},
+        {"microsoft.vc80.atl", "atl80.dll"}, {"microsoft.vc80.crt", "msvcr80.dll"},
+        {"microsoft.vc80.crt", "msvcp80.dll"}, {"microsoft.vc80.crt", "msvcm80.dll"},
+        {"microsoft.vc90.mfc", "mfc90.dll"}, {"microsoft.vc90.mfc", "mfc90u.dll"},
+        {"microsoft.vc90.crt", "msvcr90.dll"}, {"microsoft.vc90.atl", "atl90.dll"},
+        {NULL, NULL}};
+    size_t index,slot;
+    for (index = 0; map[index].assembly != NULL; ++index) {
+        if (!win_acxml_equal(assembly, map[index].assembly)) continue;
+        for (slot = 0; slot < p->emulator->windows_native_dll_count; ++slot)
+            if (win_acxml_equal(p->emulator->windows_native_dlls[slot], map[index].dll)) return 1;
+    }
+    return 0;
+}
+
 static int win_actctx_resolve_dependency(win_actctx_builder *b,const win_actctx_identity *requested)
 {
     win_actctx_identity wanted=*requested;win_actctx_store_entry *selected=NULL,*policy=NULL;
@@ -203,7 +260,7 @@ static int win_actctx_resolve_dependency(win_actctx_builder *b,const win_actctx_
         if(selected)return 14001;
         selected=&b->store[i];
     }
-    if(!selected)return 14001;
+    if(!selected)return win_actctx_native_satisfies(b->process,wanted.name)?0:14001;
     if(b->context->assembly_count==WIN_ACTCTX_ASSEMBLIES)return 50;
     slot=b->context->assembly_count++;
     b->context->assemblies[slot].identity=wanted;b->context->assemblies[slot].visiting=1u;
@@ -339,7 +396,7 @@ static int win_actctx_make(xxemul_windows *p,const uint8_t *xml,uint32_t size,co
     builder->process=p;builder->context=c;c->assembly_count=1u;c->assemblies[0].identity=main_doc->identity;
     if(!win_acxml_copy(c->assemblies[0].directory,WIN_ACTCTX_PATH,directory)){error=50;goto done;}
     if((error=win_actctx_add_files(builder,main_doc,1u,directory))!=0)goto done;
-    if(main_doc->dependency_count&&(error=win_actctx_scan_store(builder))!=0)goto done;
+    if(main_doc->dependency_count&&(error=win_actctx_scan_store(builder,main_doc))!=0)goto done;
     for(i=0u;i<main_doc->dependency_count;++i)
         if((error=win_actctx_resolve_dependency(builder,&main_doc->dependencies[i].identity))!=0)goto done;
     error=win_actctx_build_section(p,c);
@@ -354,8 +411,20 @@ static int win_actctx_prepare(xxemul_windows *p)
     /* Disabled profile performs no resource or filesystem probe. */
     if(!p->emulator->windows_default_actctx)return 0;
     if(p->image_is_dll||p->emulator->arch!=XXEMUL_ARCH_X86)return 50;
-    if((error=win_actctx_main_manifest(p,&xml,&size,&found))!=0||!found)return error;
-    return win_actctx_make(p,xml,size,"C:\\",&p->actctx);
+    if((error=win_actctx_main_manifest(p,&xml,&size,&found))!=0||!found){
+        if(getenv("XXEMUL_ACTCTX_TRACE")!=NULL)fprintf(stderr,"[xxemul actctx] prepare: manifest error=%d found=%d\n",error,found);
+        return error;
+    }
+    {
+        const char *dump = getenv("XXEMUL_ACTCTX_DUMP");
+        if (dump != NULL && dump[0] != '\0') {
+            FILE *file = fopen(dump, "wb");
+            if (file != NULL) { fwrite(xml, 1u, size, file); fclose(file); }
+        }
+    }
+    error=win_actctx_make(p,xml,size,"C:\\",&p->actctx);
+    if(getenv("XXEMUL_ACTCTX_TRACE")!=NULL)fprintf(stderr,"[xxemul actctx] prepare: make error=%d size=%u assemblies=%u files=%u\n",error,size,p->actctx?p->actctx->assembly_count:0u,p->actctx?p->actctx->file_count:0u);
+    return error;
 }
 static win_actctx_state *win_actctx_object(const xxemul_windows *p,uint64_t handle)
 {
@@ -481,6 +550,10 @@ static xxemul_status win_actctx_api(xxemul_windows *p,const char *name,const uin
     win_actctx_state *c=p->actctx;uint8_t width=win_word_size(p->emulator);uint8_t bytes[0x70]={0};
     *result=0;
     if(p->emulator->arch!=XXEMUL_ARCH_X86)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if(getenv("XXEMUL_ACTCTX_TRACE")!=NULL)fprintf(stderr,"[xxemul actctx] %s context=%s\n",name,p->actctx?"yes":"no");
+    /* The default context could not be built at load time because a packed
+     * image had not restored its .rsrc yet; retry on the first request. */
+    if(!p->actctx&&p->emulator->windows_default_actctx){(void)win_actctx_prepare(p);c=p->actctx;}
     if(!strcmp(name,"CreateActCtxA")||!strcmp(name,"CreateActCtxW"))
         return win_actctx_create(p,arg[0],!strcmp(name,"CreateActCtxA"),result);
     if(!strcmp(name,"ActivateActCtx")){
@@ -541,7 +614,9 @@ static xxemul_status win_actctx_api(xxemul_windows *p,const char *name,const uin
         if(!win_load(p,arg[4],4u,&cbsize))return XXEMUL_STATUS_ADDRESS_FAULT;
         if(cbsize!=(width==8u?0x70u:0x40u)){p->last_error=87u;return XXEMUL_STATUS_OK;}
         status=win_actctx_key(p,arg[3],win_suffix(name,"W"),key,&fits);if(status!=XXEMUL_STATUS_OK)return status;
+        if(getenv("XXEMUL_ACTCTX_TRACE")!=NULL)fprintf(stderr,"[xxemul actctx] section=%u key=\"%s\" cbsize=%u\n",section,key,(unsigned)cbsize);
         if(fits)file=win_actctx_lookup(p,key,&c);
+        if(getenv("XXEMUL_ACTCTX_TRACE")!=NULL)fprintf(stderr,"[xxemul actctx] lookup files=%u fits=%d found=%d\n",c?c->file_count:0u,fits,file!=NULL);
         if(!file){p->last_error=14007u;return XXEMUL_STATUS_OK;}
         if(!win_actctx_output(p,arg[4],(size_t)cbsize))return XXEMUL_STATUS_ADDRESS_FAULT;
         if((flags&1u)&&c->references==UINT32_MAX){p->last_error=8u;return XXEMUL_STATUS_OK;}
