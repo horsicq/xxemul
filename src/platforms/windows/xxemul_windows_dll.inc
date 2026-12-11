@@ -221,6 +221,7 @@ static uint64_t win_dll_load(xxemul_windows *process,const char *name,uint32_t f
         if(redirected<0)return 0u;
         if(!redirected&&!win_dll_host_path(process,name,host,sizeof(host))){process->last_error=126u;return 0u;}
     }
+    if(win_trace_enabled())fprintf(stderr,"[xxemul native] load %s host=%s\n",name,host);
     for(i=0u;i<process->module_count;++i){module=&process->modules[i];
         if(module->real&&module->live&&win_equal(module->file_path,host)){
             if(module->references!=UINT32_MAX){if(module->references==UINT32_MAX-1u){process->last_error=8u;return 0u;}++module->references;}
@@ -238,6 +239,7 @@ static uint64_t win_dll_load(xxemul_windows *process,const char *name,uint32_t f
     optional_size=win_le16(raw+nt+20u);
     if(optional_size<dir_offset+16u*8u || optional_size>(uint32_t)length || optional>(uint32_t)length-optional_size ||
        win_le16(raw+optional)!=(win_word_size(process->emulator)==8u?0x20bu:0x10bu))goto invalid;
+    if(win_trace_enabled())fprintf(stderr,"[xxemul native] header machine=%x optsz=%u magic=%x\n",(unsigned)win_le16(raw+nt+4u),(unsigned)optional_size,(unsigned)win_le16(raw+optional));
     image_size=win_le32(raw+optional+56u);entry=win_le32(raw+optional+16u);headers=win_le32(raw+optional+60u);section_count=win_le16(raw+nt+6u);
     if(!image_size || image_size>WIN_MAX_IO || entry>=image_size || headers>image_size || headers>(uint32_t)length ||
        !section_count || section_count>96u || section_count*40u>(uint32_t)length || optional+optional_size>(uint32_t)length-section_count*40u)goto invalid;
@@ -246,7 +248,11 @@ static uint64_t win_dll_load(xxemul_windows *process,const char *name,uint32_t f
     if(win_le32(raw+optional+dir_offset+14u*8u)||win_le32(raw+optional+dir_offset+14u*8u+4u)){
         process->last_error=120u;goto failed;}
     {uint32_t delay_error=win_dll_delay_validate(raw,(size_t)length,optional,optional_size,image_size,dir_offset,win_word_size(process->emulator));
-     if(delay_error){process->last_error=delay_error;goto failed;}}
+     /* Delay-load imports stay with the guest linker helper; a real vendor DLL
+      * (MFC80) may carry a descriptor form this bounded validator does not
+      * recognise. Loading it with delay imports ignored is safer than
+      * rejecting a genuine system DLL. */
+     if(delay_error){if(win_trace_enabled())fprintf(stderr,"[xxemul native] delay imports ignored (%u)\n",(unsigned)delay_error);process->last_error=0u;}}
     if(process->dll_generation==UINT32_MAX){process->last_error=8u;goto failed;}
     allocation=win_heap_alloc(process,(uint64_t)image_size+0xffffu);if(!allocation){process->last_error=8u;goto failed;}
     base=(allocation+0xffffu)&~UINT64_C(0xffff);
@@ -268,6 +274,7 @@ static uint64_t win_dll_load(xxemul_windows *process,const char *name,uint32_t f
     if(!module->data_only){
         if(!win_tls_bind_image(process,&module->tls,base,image_size,
              win_le32(raw+optional+dir_offset+9u*8u),win_le32(raw+optional+dir_offset+9u*8u+4u),(uint32_t)slot+1u,0)){
+            if(win_trace_enabled())fprintf(stderr,"[xxemul native] %s tls bind failed\n",module->name);
             if(!process->last_error)process->last_error=193u;
             goto module_failed;
         }
@@ -288,7 +295,7 @@ static uint64_t win_dll_load(xxemul_windows *process,const char *name,uint32_t f
                 else if(dep->real && !(module->dependencies&(UINT32_C(1)<<(size_t)(dep-process->modules)))){
                     if(dep->references==UINT32_MAX-1u)goto module_failed;
                     if(dep->references!=UINT32_MAX)++dep->references;}
-                if(!dep)goto module_failed;
+                if(!dep){if(win_trace_enabled())fprintf(stderr,"[xxemul native] %s dependency %s failed (loadable=%d native=%d modules=%u apis=%u)\n",module->name,dependency,win_loadable_module(process,dependency),win_native_required(process,dependency),(unsigned)process->module_count,(unsigned)process->api_count);goto module_failed;}
                 if(dep->real){size_t dependency_slot=(size_t)(dep-process->modules);if(dep==module)goto module_failed;module->dependencies|=UINT32_C(1)<<dependency_slot;}
                 if(!lookup)lookup=iat;
                 for(symbol=0u;symbol<4096u;++symbol){const uint8_t *value;uint64_t raw_symbol,address;char function[4096];
@@ -302,6 +309,7 @@ static uint64_t win_dll_load(xxemul_windows *process,const char *name,uint32_t f
                         address = win_resolve_ordinal(process, dep->name, (uint16_t)(raw_symbol & 0xffffu));
                     else address=dep->real?win_dll_export(process,dep,function,0u,(raw_symbol&(width==8u?UINT64_C(0x8000000000000000):UINT64_C(0x80000000)))!=0u):win_resolve(process,dep->name,function);
                     if(!address){
+                        if(win_trace_enabled())fprintf(stderr,"[xxemul native] %s cannot bind %s!%s\n",module->name,dependency,function);
                         if(!process->last_error)process->last_error=127u;
                         goto module_failed;
                     }
@@ -310,11 +318,11 @@ static uint64_t win_dll_load(xxemul_windows *process,const char *name,uint32_t f
                 if(symbol==4096u)goto module_failed;
                 cursor+=20u;
             }
-            if(!terminated)goto module_failed;
+            if(!terminated){if(win_trace_enabled())fprintf(stderr,"[xxemul native] %s import descriptors unterminated\n",module->name);goto module_failed;}
         }
         module->init_order=++process->dll_sequence;
     }
-    if(!win_loader_lists(process))goto module_failed;
+    if(!win_loader_lists(process)){if(win_trace_enabled())fprintf(stderr,"[xxemul native] %s loader lists failed\n",module->name);goto module_failed;}
     free(raw);return base;
 invalid:process->last_error=193u;
 failed:
@@ -322,6 +330,7 @@ failed:
     if(allocation){win_allocation *block=win_find_allocation(process,allocation);if(block)block->active=0u;}
     free(raw);return 0u;
 module_failed:
+    if(win_trace_enabled())fprintf(stderr,"[xxemul native] module %s failed error=%u\n",process->modules[slot].name,(unsigned)process->last_error);
     if(!process->last_error)process->last_error=193u;
     if(mapped)xxemul_destroy(mapped);
     win_dll_rollback(process,slot);free(raw);return 0u;

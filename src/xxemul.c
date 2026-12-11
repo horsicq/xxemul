@@ -518,6 +518,34 @@ xxemul_status xxemul_start_process(xxemul *emulator, xxemul_image_format format,
     }
     if ((emulator->windows_native_dll_count || emulator->windows_default_actctx) && format != XXEMUL_IMAGE_PE32 && format != XXEMUL_IMAGE_PE64)
         return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+#if XXEMUL_ENABLE_WINDOWS
+    /* Convenience for the CLI and scripts: XXEMUL_NATIVE_DLLS=a.dll;b.dll
+     * maps real guest-side DLLs (mfc80u.dll, msvbvm60.dll, ...) before the
+     * Windows loader binds imports. */
+    if ((format == XXEMUL_IMAGE_PE32 || format == XXEMUL_IMAGE_PE64) && emulator->windows_native_dll_count == 0u) {
+        const char *env = getenv("XXEMUL_NATIVE_DLLS");
+        if (env != NULL && env[0] != '\0' && strlen(env) < 512u) {
+            char buffer[512];
+            const char *names[16];
+            size_t count = 0u;
+            char *cursor;
+            memcpy(buffer, env, strlen(env) + 1u);
+            cursor = buffer;
+            while (*cursor != '\0' && count < sizeof(names) / sizeof(names[0])) {
+                char *separator = strpbrk(cursor, ";,");
+                if (separator != NULL) *separator = '\0';
+                if (*cursor != '\0') names[count++] = cursor;
+                if (separator == NULL) break;
+                cursor = separator + 1;
+            }
+            {
+                xxemul_status native_status = xxemul_set_windows_native_dlls(emulator, names, count);
+                if (getenv("XXEMUL_WIN_TRACE") != NULL)
+                    fprintf(stderr, "[xxemul native] env list count=%u status=%d\n", (unsigned)count, (int)native_status);
+            }
+        }
+    }
+#endif
     emulator->windows_native_policy_locked = 1u;
 #if XXEMUL_ENABLE_WIN16
     if (format == XXEMUL_IMAGE_WINDOWS_NE) {

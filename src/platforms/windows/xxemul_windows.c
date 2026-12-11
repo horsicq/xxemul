@@ -65,8 +65,8 @@
 #define WIN_OS_VERSION_BUILD 19045u
 #define WIN_MODULE_THUNK_RVA UINT64_C(0x8000)
 #define WIN_THUNK_STRIDE UINT64_C(16)
-#define WIN_MAX_APIS 2048u
-#define WIN_MAX_MODULE_APIS 512u
+#define WIN_MAX_APIS 8192u
+#define WIN_MAX_MODULE_APIS 1024u
 #define WIN_MAX_THREADS 32u
 /* Per-worker TEBs occupy the reserved gap after modeled DLLs, before CRT data. */
 #define WIN_THREAD_TEB_OFFSET UINT64_C(0x1b0000)
@@ -2284,6 +2284,7 @@ static const char *const win_extra_export_names[] = {
     "_wstat64",
     "_wstati64",
     "calloc",
+    "_calloc_crt",
     "clearerr",
     "clock",
     "exit",
@@ -2299,6 +2300,7 @@ static const char *const win_extra_export_names[] = {
     "fputs",
     "fread",
     "free",
+    "_free_crt",
     "fseek",
     "fsetpos",
     "ftell",
@@ -2322,6 +2324,7 @@ static const char *const win_extra_export_names[] = {
     "lstrcpynW",
     "longjmp",
     "malloc",
+    "_malloc_crt",
     "mbrlen",
     "mbrtowc",
     "memchr",
@@ -2337,6 +2340,7 @@ static const char *const win_extra_export_names[] = {
     "qsort",
     "rand",
     "realloc",
+    "_realloc_crt",
     "remove",
     "setlocale",
     "setvbuf",
@@ -2515,6 +2519,7 @@ static const char *const win_crt_names[] = {"_mbscmp",
                                             "_wopen",
                                             "abort",
                                             "calloc",
+    "_calloc_crt",
                                             "clock",
                                             "exit",
                                             "fflush",
@@ -2522,6 +2527,7 @@ static const char *const win_crt_names[] = {"_mbscmp",
                                             "fputc",
                                             "fputs",
                                             "free",
+    "_free_crt",
                                             "fwrite",
                                             "getc",
                                             "getchar",
@@ -2532,6 +2538,7 @@ static const char *const win_crt_names[] = {"_mbscmp",
                                             "isxdigit",
                                             "localeconv",
                                             "malloc",
+    "_malloc_crt",
                                             "memchr",
                                             "memcmp",
                                             "memcpy",
@@ -2550,6 +2557,7 @@ static const char *const win_crt_names[] = {"_mbscmp",
                                             "qsort",
                                             "rand",
                                             "realloc",
+    "_realloc_crt",
                                             "rename",
                                             "setlocale",
                                             "signal",
@@ -2618,6 +2626,8 @@ static int win_crt_api(const char *name)
 
 static uint8_t win_argument_count(const char *name)
 {
+    if (win_equal(name, "_malloc_crt") || win_equal(name, "_free_crt")) return 1u;
+    if (win_equal(name, "_calloc_crt") || win_equal(name, "_realloc_crt") || win_equal(name, "_recalloc_crt")) return 2u;
     if (win_equal(name, "OpenEventA") || win_equal(name, "OpenEventW") || win_equal(name, "OpenMutexA") || win_equal(name, "OpenMutexW") ||
         win_equal(name, "AttachThreadInput") || win_equal(name, "LZOpenFileA") || win_equal(name, "LZOpenFileW")) return 3u;
     if (win_equal(name, "ExtEscape")) return 5u;
@@ -3094,7 +3104,12 @@ static win_module *win_native_module(xxemul_windows *process, const char *name)
         process->last_error = 120u;
         return NULL;
     }
-    return win_dll_at(process, win_dll_load(process, name, 0u));
+    {
+        uint64_t handle = win_dll_load(process, name, 0u);
+        if (!handle && win_trace_enabled())
+            fprintf(stderr, "[xxemul native] %s load failed, error=%u\n", name, (unsigned)process->last_error);
+        return win_dll_at(process, handle);
+    }
 }
 static int win_guest_module_span(xxemul_windows *process, uint64_t handle, uint64_t *base, uint64_t *size, uint32_t *generation);
 static int win_set_guest_directory(xxemul_windows *process, const char *guest);
@@ -4647,9 +4662,16 @@ static uint64_t win_resolve_ordinal(xxemul_windows *process, const char *module,
      * unique callable thunk per ordinal instead of returning NULL: the slot
      * becomes valid and the guest continues; the stub returns 0. */
     {
+        /* Unknown ordinal on a modeled module (oleaut32 #421 for MSVBVM60,
+         * vendor runtimes): synthesize an unnamed-ordinal thunk. A non-NULL
+         * spec skips the named-only guard in win_resolve_entry. */
+        win_export_spec spec;
         char label[16];
+        memset(&spec, 0, sizeof(spec));
+        spec.module = module;
+        spec.ordinal = ordinal;
         snprintf(label, sizeof(label), "#%u", (unsigned)ordinal);
-        return win_resolve_entry(process, module, label, NULL);
+        return win_resolve_entry(process, module, label, &spec);
     }
 }
 static uint64_t win_resolve_ordinal_label(xxemul_windows *process, const char *module, const char *label)
@@ -4710,7 +4732,12 @@ static int win_bind_imports(xxemul_windows *process, const uint8_t *optional, si
             dependency = win_dll_at(process, win_dll_load(process, module, 0u));
         if (!dependency) {
             if (win_loadable_module(process, module)) dependency = win_find_module(process, module, 1);
-            else dependency = win_dll_at(process, win_dll_load(process, module, 0u));
+            else {
+                uint64_t native_handle = win_dll_load(process, module, 0u);
+                dependency = win_dll_at(process, native_handle);
+                if (!dependency && win_trace_enabled() && win_native_required(process, module))
+                    fprintf(stderr, "[xxemul native] register %s failed error=%u\n", module, (unsigned)process->last_error);
+            }
             /* Some packed images (e.g. MPress 1.07 x64) import DLLs that are
              * neither in the emulated catalogue nor available as real images
              * (MFC80.DLL). The unpacker stub only needs the IAT populated with
@@ -6405,7 +6432,16 @@ static win_module *win_find_module(xxemul_windows *process, const char *name, in
             if (!win_resolve(process, module->name, win64_services[i].name)) goto failed;
     }
     module->building = 0u;
-    if (!win_module_exports(process, module) || (process->loader_ready && !win_loader_lists(process))) goto failed;
+    /* A native DLL's dependency graph is created while its own LDR entry is
+     * still incomplete; refreshing the PEB list here fails on the building
+     * module. The outer win_dll_load refreshes it once every dependency is
+     * ready. */
+    {
+        int building = 0;
+        for (i = 0u; i < process->module_count; ++i)
+            if (process->modules[i].live && process->modules[i].building) { building = 1; break; }
+        if (!win_module_exports(process, module) || (process->loader_ready && !building && !win_loader_lists(process))) goto failed;
+    }
     return module;
 failed:
     process->api_count = checkpoint;
@@ -16640,10 +16676,10 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         *result = 1u;
         return XXEMUL_STATUS_OK;
     }
-    if (strcmp(name, "malloc") == 0 || strcmp(name, "calloc") == 0 || strcmp(name, "??2@YAPAXI@Z") == 0) {
+    if (strcmp(name, "malloc") == 0 || strcmp(name, "_malloc_crt") == 0 || strcmp(name, "calloc") == 0 || strcmp(name, "_calloc_crt") == 0 || strcmp(name, "??2@YAPAXI@Z") == 0) {
         uint64_t bytes = arg[0];
         xxemul_status fill_status;
-        if (strcmp(name, "calloc") == 0) {
+        if (strcmp(name, "calloc") == 0 || strcmp(name, "_calloc_crt") == 0) {
             if (arg[1] != 0u && bytes > UINT64_MAX / arg[1]) {
                 return win_crt_errno(process, 12u);
             }
@@ -16651,13 +16687,13 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         }
         *result = win_heap_alloc(process, bytes);
         if (*result == 0u) return win_crt_errno(process, 12u);
-        if (strcmp(name, "calloc") == 0) {
+        if (strcmp(name, "calloc") == 0 || strcmp(name, "_calloc_crt") == 0) {
             fill_status = win_crt_fill(process, *result, 0u, bytes);
             if (fill_status != XXEMUL_STATUS_OK) return fill_status;
         }
         return XXEMUL_STATUS_OK;
     }
-    if (strcmp(name, "free") == 0 || strcmp(name, "??3@YAXPAX@Z") == 0) {
+    if (strcmp(name, "free") == 0 || strcmp(name, "_free_crt") == 0 || strcmp(name, "??3@YAXPAX@Z") == 0) {
         win_allocation *allocation;
         if (arg[0] == 0u) return XXEMUL_STATUS_OK;
         allocation = win_find_allocation(process, arg[0]);
@@ -16665,7 +16701,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         allocation->active = 0u;
         return XXEMUL_STATUS_OK;
     }
-    if (strcmp(name, "realloc") == 0) {
+    if (strcmp(name, "realloc") == 0 || strcmp(name, "_realloc_crt") == 0) {
         win_allocation *allocation;
         xxemul_status copy_status;
         uint64_t old_size;
