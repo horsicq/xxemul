@@ -18100,6 +18100,7 @@ static xxemul_status win_seh_terminate(xxemul_windows *process, uint32_t code)
      * ends, and batch verification needs it without full tracing. */
     fprintf(stderr, "[xxemul unhandled exception] code=%08x ip=%llx\n", (unsigned)code,
             (unsigned long long)win_seh_ip(process));
+    xxemul_dump_step_history(process->emulator);
     fflush(stderr);
     if (xxemul_windows_trace_active()) {
         xxemul_windows_trace_dump();

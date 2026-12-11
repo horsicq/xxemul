@@ -151,6 +151,8 @@ typedef struct xxemul_vga_dac {
     uint8_t read_index, write_index, read_channel, write_channel;
 } xxemul_vga_dac;
 
+void xxemul_dump_step_history(xxemul *emulator);
+
 struct xxemul {
     xxemul_arch arch;
     xxemul_mode mode;
@@ -225,6 +227,14 @@ struct xxemul {
      * host time and debugger register/IP writes. OS-service dispatch and
      * failed/undecoded instructions do not advance the counter. */
     uint64_t x86_tsc;
+    /* Fault diagnostics: XXEMUL_STEP_TRACE=1 records the last 64 x86
+     * instructions (ip/sp/8 bytes) and prints them when a step fails. */
+    struct {
+        uint64_t ip, sp;
+        uint8_t bytes[8];
+    } step_ring[64];
+    unsigned step_ring_pos;
+    int step_trace;
     /* Canonical physical x87/MMX bits. Numeric arrays below are derived
      * contiguous-stack caches, with the inherited binary64/exact-int precision.
      * Never serialize arbitrary register bits through those numeric caches. */

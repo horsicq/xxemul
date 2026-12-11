@@ -1040,6 +1040,47 @@ xxemul_status xxemul_set_mips64_state(xxemul *emulator, const xxemul_mips64_stat
 
 static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info);
 
+static void xxemul_step_ring_record(xxemul *emulator)
+{
+    size_t offset;
+    unsigned index;
+    if (emulator->step_trace == 0)
+        emulator->step_trace = getenv("XXEMUL_STEP_TRACE") != NULL ? 1 : -1;
+    if (emulator->step_trace < 0 || emulator->arch != XXEMUL_ARCH_X86) return;
+    index = emulator->step_ring_pos++ % 64u;
+    emulator->step_ring[index].ip = emulator->x86.ip;
+    emulator->step_ring[index].sp = emulator->x86.gpr[XXEMUL_X86_RSP];
+    memset(emulator->step_ring[index].bytes, 0, sizeof(emulator->step_ring[index].bytes));
+    if (emulator->x86.ip >= emulator->region_address && emulator->x86.ip - emulator->region_address + 8u <= emulator->region_size) {
+        offset = (size_t)(emulator->x86.ip - emulator->region_address);
+        memcpy(emulator->step_ring[index].bytes, emulator->region_data + offset, 8u);
+    }
+}
+
+static void xxemul_step_ring_dump(xxemul *emulator)
+{
+    unsigned have, age, printed;
+    if (emulator == NULL || emulator->step_trace <= 0) return;
+    have = emulator->step_ring_pos < 64u ? emulator->step_ring_pos : 64u;
+    if (have == 0u) return;
+    printed = have < 48u ? have : 48u;
+    fprintf(stderr, "[xxemul step trace] last %u instructions:\n", printed);
+    for (age = printed; age > 0u; --age) {
+        unsigned slot = (emulator->step_ring_pos + 64u - age) % 64u;
+        const uint8_t *b = emulator->step_ring[slot].bytes;
+        fprintf(stderr, "[step] ip=%08llx sp=%08llx %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                (unsigned long long)emulator->step_ring[slot].ip,
+                (unsigned long long)emulator->step_ring[slot].sp,
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+    }
+    fflush(stderr);
+}
+
+void xxemul_dump_step_history(xxemul *emulator)
+{
+    xxemul_step_ring_dump(emulator);
+}
+
 xxemul_status xxemul_step(xxemul *emulator, xxemul_step_info *info)
 {
     xxemul_status status;
@@ -1047,9 +1088,12 @@ xxemul_status xxemul_step(xxemul *emulator, xxemul_step_info *info)
     if (emulator == NULL) {
         return XXEMUL_STATUS_INVALID_ARGUMENT;
     }
+    xxemul_step_ring_record(emulator);
     emulator->windows_native_policy_locked = 1u;
     emulator->in_step = 1;
     status = xxemul_step_inner(emulator, info);
+    if (status != XXEMUL_STATUS_OK && status != XXEMUL_STATUS_LIMIT_REACHED && status != XXEMUL_STATUS_INPUT_REQUIRED)
+        xxemul_step_ring_dump(emulator);
     if (XXEMUL_ENABLE_ELF) status = xxemul_elf_primary_after_step(emulator, status);
     if (XXEMUL_ENABLE_WINDOWS && emulator->windows != NULL && status == XXEMUL_STATUS_HALTED)
         status = xxemul_windows_after_exit(emulator->windows);
