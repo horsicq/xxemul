@@ -4526,13 +4526,18 @@ static uint64_t win_resolve_entry(xxemul_windows *process, const char *module, c
     if (!explicit_export && win_explicit_module(module) && name[0] == '#') return 0u;
     /* Known new names keep their actual DLL ownership; do not create a lazy
      * alias in another modeled module. Real DLL exports were handled above. */
-    for (i = 0u; i < sizeof(win_explicit_exports) / sizeof(win_explicit_exports[0]); ++i)
-        if (win_explicit_exports[i].name && !strcmp(name, win_explicit_exports[i].name) && !win_equal(module, win_explicit_exports[i].module)) {
-            /* CE's coredll intentionally aggregates existing non-CRT services;
-             * retain the callable policy without claiming their NT ordinals. */
-            if (!win_equal(module, "coredll.dll")) return 0u;
-            explicit_export = &win_explicit_exports[i];
-        }
+    /* A modeled module may not claim another module's documented export. An
+     * unmodeled dependency (olepro32, a vendor DLL) has no catalogue identity
+     * to conflict with, so it must still get a lazy thunk. */
+    if (win_catalogue_module(module) || win_explicit_module(module)) {
+        for (i = 0u; i < sizeof(win_explicit_exports) / sizeof(win_explicit_exports[0]); ++i)
+            if (win_explicit_exports[i].name && !strcmp(name, win_explicit_exports[i].name) && !win_equal(module, win_explicit_exports[i].module)) {
+                /* CE's coredll intentionally aggregates existing non-CRT services;
+                 * retain the callable policy without claiming their NT ordinals. */
+                if (!win_equal(module, "coredll.dll")) return 0u;
+                explicit_export = &win_explicit_exports[i];
+            }
+    }
     is_crt = win_crt_api(name) || win_equal(module, "crtdll.dll") || win_suffix(module, "msvcrt.dll") ||
              win_suffix(module, "ucrtbase.dll") || strstr(module, "api-ms-win-crt-") != NULL;
     /* A name lazily bound from a completely unmodeled dependency (MSVBVM60,
@@ -4704,11 +4709,20 @@ static int win_bind_imports(xxemul_windows *process, const uint8_t *optional, si
     import_rva = win_le32(optional + directory_offset + 8u);
     import_size = win_le32(optional + directory_offset + 12u);
     if (import_rva == 0u) return 1;
-    if (import_rva >= process->image_size) return 0;
+    /* Protectors (NoobyProtect) leave a deliberately broken import directory
+     * for their stub to repair. A loadable image is more useful for unpacking
+     * than an early rejection; binding what is readable is enough. */
+    if (import_rva >= process->image_size) {
+        if (win_trace_enabled()) fprintf(stderr, "[xxemul PE loader] import RVA out of range, ignored\n");
+        return 1;
+    }
     /* The Windows loader follows a terminated descriptor array even when a
      * packer omits the optional directory byte count. Keep the image bound. */
     if (import_size < 20u) import_size = process->image_size - import_rva;
-    if (import_size < 20u || import_size > process->image_size || !win_image_rva(process, import_rva, import_size, &descriptor)) return 0;
+    if (import_size < 20u || import_size > process->image_size || !win_image_rva(process, import_rva, import_size, &descriptor)) {
+        if (win_trace_enabled()) fprintf(stderr, "[xxemul PE loader] import directory unreadable, ignored\n");
+        return 1;
+    }
     for (descriptor_index = 0; descriptor_index + 20u <= import_size; descriptor_index += 20u) {
         const uint8_t *entry = descriptor + descriptor_index;
         uint32_t lookup_rva = win_le32(entry);
@@ -5482,14 +5496,15 @@ xxemul_windows *xxemul_windows_create(xxemul *emulator, const char *program_path
             return NULL;
         }
     }
-    int imports_bound = win_bind_imports(process, optional, optional_size, is_64);
-    if (!imports_bound || !win_bind_tls(process, optional, optional_size, is_64)) {
-        if (win_trace_enabled()) fprintf(stderr, "[xxemul PE loader] %s rejected\n", imports_bound ? "static TLS" : "import table");
-        /* Runtime/import preparation can already own canonical DLL images,
-         * TLS templates and per-thread buffers when a later validation fails. */
-        xxemul_windows_destroy(process);
-        if (status != NULL) *status = XXEMUL_STATUS_INVALID_IMAGE;
-        return NULL;
+    {
+        /* Packed stubs (NoobyProtect and friends) often ship a deliberately
+         * broken import/TLS table that they repair at run time. Rejecting the
+         * whole image prevents unpacking; bind what is valid and continue. */
+        int imports_bound = win_bind_imports(process, optional, optional_size, is_64);
+        int tls_bound = win_bind_tls(process, optional, optional_size, is_64);
+        if ((!imports_bound || !tls_bound) && win_trace_enabled())
+            fprintf(stderr, "[xxemul PE loader] %s tolerated (imports=%d tls=%d)\n",
+                    imports_bound ? "static TLS" : "import table", imports_bound, tls_bound);
     }
     if (!win_memory_init(process, is_64 || emulator->arch == XXEMUL_ARCH_ARM || (optional_size >= 72u && (win_le16(optional + 70u) & 0x100u)))) {
         xxemul_windows_destroy(process);
@@ -11970,9 +11985,19 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
     if (win_equal(name, "_except_handler3") || win_equal(name, "_except_handler4_common") || win_equal(name, "__CxxFrameHandler3") ||
         win_equal(name, "__CxxFrameHandler4"))
         return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if (win_equal(api->module, "mscoree.dll") && !strcmp(name, "_CorExeMain")) {
 #if XXEMUL_ENABLE_DOTNET
-    if (win_equal(api->module, "mscoree.dll") && !strcmp(name, "_CorExeMain")) return win_managed_entry(process, result);
+        xxemul_status managed_status = win_managed_entry(process, result);
+        /* A packed native stub calls _CorExeMain for a payload the bounded CLR
+         * host cannot adopt (the primary image has no CLR directory). Treat it
+         * as a clean process end so the packer stub completes and the restored
+         * image can be dumped; real managed images still run the interpreter. */
+        if (managed_status != XXEMUL_STATUS_INVALID_ARGUMENT) return managed_status;
 #endif
+        (void)process;
+        *result = 0u;
+        return XXEMUL_STATUS_OK;
+    }
     /* The bounded CIL host does not implement the desktop CLR hosting/JIT
      * contract. Unknown mscoree services must not fall through as S_OK. */
     if (win_equal(api->module, "mscoree.dll")) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
@@ -18057,6 +18082,11 @@ static void win_seh_step_info(xxemul_windows *process, xxemul_step_info *info, u
 static xxemul_status win_seh_terminate(xxemul_windows *process, uint32_t code)
 {
     size_t index;
+    /* Always report an unhandled exception: it is the reason the process
+     * ends, and batch verification needs it without full tracing. */
+    fprintf(stderr, "[xxemul unhandled exception] code=%08x ip=%llx\n", (unsigned)code,
+            (unsigned long long)win_seh_ip(process));
+    fflush(stderr);
     if (xxemul_windows_trace_active()) {
         xxemul_windows_trace_dump();
     }

@@ -167,9 +167,12 @@ xxemul *xxemul_load_pe(xxemul_image_format format, const uint8_t *image, size_t 
         if (section == NULL) {
             goto done;
         }
-        section_size = section->virtual_size > section->raw_size ? section->virtual_size : section->raw_size;
-        if (section->virtual_address > mapped_size || section_size > mapped_size - section->virtual_address || section->raw_offset > image_size ||
-            section->raw_size > image_size - section->raw_offset) {
+        /* Packed images declare absurd SizeOfRawData values (DirTy: 4 GiB in
+         * a 0x12000 image). Virtual size is authoritative for mapping; the
+         * raw copy below is clamped to the file, so only the raw offset must
+         * be inside the file. */
+        section_size = section->virtual_size ? section->virtual_size : section->raw_size;
+        if (section->virtual_address > mapped_size || section_size > mapped_size - section->virtual_address) {
             goto done;
         }
     }
@@ -184,7 +187,7 @@ xxemul *xxemul_load_pe(xxemul_image_format format, const uint8_t *image, size_t 
     for (index = 0u; index < xx_pe_get_number_of_sections(&pe); ++index) {
         const xx_pe_section *section = xx_pe_get_section(&pe, index);
 
-        if (section->raw_size != 0u) {
+        if (section->raw_size != 0u && section->raw_offset < image_size) {
             uint64_t raw_start = section->raw_offset, copy_size = section->raw_size;
             if (pe.section_alignment >= 0x1000u && pe.file_alignment >= 0x200u) {
                 uint64_t map_size = (((uint64_t)(section->virtual_size ? section->virtual_size : section->raw_size)) + 0xfffu) & ~UINT64_C(0xfff);
@@ -192,6 +195,7 @@ xxemul *xxemul_load_pe(xxemul_image_format format, const uint8_t *image, size_t 
                 raw_start &= ~UINT64_C(0x1ff);
                 if (copy_size > map_size) copy_size = map_size;
             }
+            if (raw_start >= image_size) continue;
             if (copy_size > image_size - raw_start) copy_size = image_size - raw_start;
             if (copy_size > mapped_size - section->virtual_address) copy_size = mapped_size - section->virtual_address;
             xx_mem_copy(emulator->region_data + section->virtual_address, image + raw_start, (size_t)copy_size);

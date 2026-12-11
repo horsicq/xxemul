@@ -3838,6 +3838,11 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             emulator->x86.gpr[XXEMUL_X86_RDX] = (uint32_t)(emulator->x86_tsc >> 32);
             status = XXEMUL_STATUS_OK;
             break;
+        case CDISASM_X86_NAME_SYSENTER:
+            /* No kernel ring to enter: continue at the next instruction so an
+             * anti-debug probe or junk opcode does not abort the stub. */
+            status = XXEMUL_STATUS_OK;
+            break;
         case CDISASM_X86_NAME_RDTSCP:
             /* RDTSCP = RDTSC + TSC_AUX in ECX (0 when no auxiliary TSC). */
             emulator->x86.gpr[XXEMUL_X86_RAX] = (uint32_t)emulator->x86_tsc;
@@ -6035,7 +6040,13 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_IRET:
         case CDISASM_X86_NAME_IRETD:
 #if XXEMUL_ENABLE_MSDOS
-            if (!emulator->dos_mode) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (!emulator->dos_mode) {
+                /* IRET is privileged in user mode: real Windows raises #GP.
+                 * Deliver it to the guest's SEH instead of aborting the stub
+                 * (SVK Protector executes IRET with a junk frame). */
+                if (emulator->windows) return xxemul_x86_windows_fault(emulator, UINT32_C(0xc0000096));
+                return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            }
             if ((emulator->dos_cr0 & 1u) != 0u) {
                 size = instruction.name_id == CDISASM_X86_NAME_IRETD ? 4u : 2u;
                 if (size != 2u && size != 4u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
