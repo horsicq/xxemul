@@ -5389,14 +5389,6 @@ static int win_prepare_runtime(xxemul_windows *process, const char *const *argum
                 }
             }
             if (!win_store(process, initial_sp, (uint8_t)word_size, return_address)) return 0;
-            /* Mirror the process-return slot under the initial EBP. Protectors
-             * whose own frame was erased (PESpin 1.33) execute
-             * `leave; ret` at the app entry; with EBP = initial_sp - 0xc the
-             * RET reads initial_sp - 8. Making that a copy of the return
-             * address turns the app's return into a clean process exit with
-             * EAX preserved instead of a jump to zero. Normal entries build
-             * their own frames and never read this slot. */
-            if (!win_store(process, initial_sp - 8u, (uint8_t)word_size, return_address)) return 0;
         }
         if (is_dll) {
             if (word_size == 8u) {
@@ -18329,7 +18321,11 @@ static int win_seh_x86_registration(xxemul_windows *process, uint64_t address, u
     if (high < bottom || high - bottom < 8u || address < bottom || address > high - 8u ||
         !win_load(process, address, 4u, next) || !win_load(process, address + 4u, 4u, handler))
         return 0;
-    return *next == UINT32_MAX || !(*next & 3u);
+    /* Do not reject an unaligned next record. x86 follows the chain by
+     * pointer and only faults when a slot is unreadable; several protectors
+     * (COOLcryptor 0.9) build 2-mod-4 records. The next iteration revalidates
+     * the address against the stack and its readability. */
+    return 1;
 }
 
 static xxemul_status win_seh_lookup64(xxemul_windows *process, uint64_t pc, uint64_t *image_base, xxemul_windows_runtime_function64 *function)
