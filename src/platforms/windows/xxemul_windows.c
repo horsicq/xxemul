@@ -5389,6 +5389,14 @@ static int win_prepare_runtime(xxemul_windows *process, const char *const *argum
                 }
             }
             if (!win_store(process, initial_sp, (uint8_t)word_size, return_address)) return 0;
+            /* Mirror the process-return slot under the initial EBP. Protectors
+             * whose own frame was erased (PESpin 1.33) execute
+             * `leave; ret` at the app entry; with EBP = initial_sp - 0xc the
+             * RET reads initial_sp - 8. Making that a copy of the return
+             * address turns the app's return into a clean process exit with
+             * EAX preserved instead of a jump to zero. Normal entries build
+             * their own frames and never read this slot. */
+            if (!win_store(process, initial_sp - 8u, (uint8_t)word_size, return_address)) return 0;
         }
         if (is_dll) {
             if (word_size == 8u) {
