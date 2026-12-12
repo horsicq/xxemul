@@ -1578,6 +1578,12 @@ static const char *const win_export_names[] = {"LoadLibraryA",
                                                "SetThreadAffinityMask",
                                                "GetSystemTimeAsFileTime",
                                                "IsDebuggerPresent",
+                                               "WaitForDebugEvent",
+                                               "WaitForDebugEventEx",
+                                               "ContinueDebugEvent",
+                                               "DebugActiveProcess",
+                                               "DebugActiveProcessStop",
+                                               "DebugBreakProcess",
                                                "TlsAlloc",
                                                "TlsGetValue",
                                                "TlsSetValue",
@@ -2935,6 +2941,9 @@ static uint8_t win_argument_count(const char *name)
         win_equal(name, "NtSetInformationThread") || win_equal(name, "ZwSetInformationThread") || win_equal(name, "VirtualFreeEx")) return 4u;
     if (win_equal(name, "VirtualProtectEx") || win_equal(name, "VirtualAllocEx")) return 5u;
     if (win_equal(name, "GetExitCodeThread") || win_equal(name, "KillTimer") || win_equal(name, "wsprintfA") || win_equal(name, "wsprintfW")) return 2u;
+    if (win_equal(name, "WaitForDebugEvent") || win_equal(name, "WaitForDebugEventEx")) return 2u;
+    if (win_equal(name, "ContinueDebugEvent")) return 3u;
+    if (win_equal(name, "DebugActiveProcess") || win_equal(name, "DebugActiveProcessStop") || win_equal(name, "DebugBreakProcess")) return 1u;
     if (win_equal(name, "ShellExecuteA")) return 6u;
     if (win_equal(name, "ShellExecuteExA")) return 1u;
     if (win_equal(name, "Shell_NotifyIconA") || win_equal(name, "Shell_NotifyIconW")) return 2u;
@@ -15084,11 +15093,67 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         *result = *result != 0u;
         return XXEMUL_STATUS_OK;
     }
+    if (strcmp(name, "WaitForDebugEvent") == 0 || strcmp(name, "WaitForDebugEventEx") == 0) {
+        /* No debugger is attached to the emulated process: report a timeout
+         * so anti-debug probes take the "not being debugged" path (PESpin
+         * 1.33 resolves this export manually and aborts when it is absent).
+         * XXEMUL_WAITDEBUG=1 answers TRUE with a zeroed DEBUG_EVENT for probes
+         * that treat a failed wait as "debugger present"; =h uses
+         * ERROR_INVALID_HANDLE instead of ERROR_SEM_TIMEOUT. */
+        const char *mode = getenv("XXEMUL_WAITDEBUG");
+        if (mode != NULL && mode[0] == '1' && arg[0] != 0u) {
+            uint8_t zero[16] = {0};
+            (void)win_write(process, arg[0], zero, sizeof(zero));
+            process->last_error = 0u;
+            *result = 1u;
+        } else {
+            process->last_error = (mode != NULL && mode[0] == 'h') ? 6u : 121u;
+            *result = 0u;
+        }
+        return XXEMUL_STATUS_OK;
+    }
+    if (strcmp(name, "ContinueDebugEvent") == 0 || strcmp(name, "DebugActiveProcess") == 0 || strcmp(name, "DebugActiveProcessStop") == 0 ||
+        strcmp(name, "DebugBreakProcess") == 0) {
+        process->last_error = 5u; /* ERROR_ACCESS_DENIED */
+        *result = 0u;
+        return XXEMUL_STATUS_OK;
+    }
     if (strcmp(name, "DebugBreak") == 0) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     if (win_equal(name, "CompareFileTime")) {
         uint64_t first = 0u, second = 0u;
         if (!win_load(process, arg[0], 8u, &first) || !win_load(process, arg[1], 8u, &second)) return XXEMUL_STATUS_ADDRESS_FAULT;
         *result = first == second ? 0u : ((int64_t)first < (int64_t)second ? UINT64_C(0xffffffff) : 1u);
+        return XXEMUL_STATUS_OK;
+    }
+    if (win_equal(name, "ReadProcessMemory")) {
+        /* Same-address-space model: both the source and the destination are
+         * guest addresses. Packers that compare their mapped image with the
+         * file on disk (mPACK 0.0.2 self-check) read through this API. */
+        uint64_t size = arg[3], done = 0u;
+        uint8_t chunk[4096];
+        *result = 0u;
+        if (!win_is_current_process_handle(process, arg[0], word_size)) {
+            process->last_error = 6u;
+        } else if (size > UINT32_MAX || !win_memory_span(process, arg[1], (size_t)size) || !win_memory_span(process, arg[2], (size_t)size)) {
+            process->last_error = 998u;
+        } else {
+            while (done < size) {
+                size_t take = (size - done) > sizeof(chunk) ? sizeof(chunk) : (size_t)(size - done);
+                if (!win_read(process, arg[1] + done, chunk, take) || !win_write(process, arg[2] + done, chunk, take)) {
+                    process->last_error = 998u;
+                    done = 0u;
+                    break;
+                }
+                done += take;
+            }
+            if (done == size) {
+                *result = 1u;
+                if (arg[4] && !win_store(process, arg[4], word_size, size)) {
+                    *result = 0u;
+                    process->last_error = 998u;
+                }
+            }
+        }
         return XXEMUL_STATUS_OK;
     }
     if (win_equal(name, "WriteProcessMemory")) {
@@ -15163,9 +15228,17 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         win_critical_section *entry = win_critical_at(process, arg[0]);
         win_thread_context *thread = &process->threads[process->thread_current];
         const char *operation = win_prefix(name, "Rtl") ? name + 3u : name;
-        if (!entry) return XXEMUL_STATUS_INVALID_ARGUMENT;
+        if (!entry) {
+            /* A zeroed CRITICAL_SECTION that this model never saw being
+             * initialized (protectors that zero the memory themselves or
+             * delete twice) behaves like an unused lock on Windows. Do not
+             * abort the guest with INVALID_ARGUMENT (mPACK 0.0.2). */
+            if (win_equal(operation, "TryEnterCriticalSection")) *result = 1u;
+            return XXEMUL_STATUS_OK;
+        }
         if (win_equal(operation, "DeleteCriticalSection")) {
-            if (entry->recursion) return XXEMUL_STATUS_INVALID_ARGUMENT;
+            /* Deleting a still-held lock is sloppy but harmless for the
+             * packed program; Windows does not fail the call. */
             entry->active = 0u;
             return XXEMUL_STATUS_OK;
         }
