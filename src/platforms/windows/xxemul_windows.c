@@ -2944,6 +2944,7 @@ static uint8_t win_argument_count(const char *name)
     if (win_equal(name, "WaitForDebugEvent") || win_equal(name, "WaitForDebugEventEx")) return 2u;
     if (win_equal(name, "ContinueDebugEvent")) return 3u;
     if (win_equal(name, "DebugActiveProcess") || win_equal(name, "DebugActiveProcessStop") || win_equal(name, "DebugBreakProcess")) return 1u;
+    if (win_equal(name, "NtRemoveProcessDebug") || win_equal(name, "ZwRemoveProcessDebug")) return 2u;
     if (win_equal(name, "ShellExecuteA")) return 6u;
     if (win_equal(name, "ShellExecuteExA")) return 1u;
     if (win_equal(name, "Shell_NotifyIconA") || win_equal(name, "Shell_NotifyIconW")) return 2u;
@@ -10673,7 +10674,18 @@ static xxemul_status win_find_first(xxemul_windows *process, const uint64_t *arg
         process->last_error = 8u;
         return XXEMUL_STATUS_OK;
     }
-    if (!win_find_collect(process, host, pattern, state)) {
+    if (!strcmp(pattern, ".") || !strcmp(pattern, "..")) {
+        /* FindFirstFile("C:\.") reports the directory itself on Windows.
+         * Old Armadillo builds use it to validate the temp path; enumerating
+         * "host/*" would skip the synthetic "." entry and fail. */
+        uint8_t record[320] = {0};
+        win_put32(record, 0x10u); /* FILE_ATTRIBUTE_DIRECTORY */
+        memcpy(record + 44u, pattern, strlen(pattern) + 1u);
+        if (!win_find_add(process, state, record)) {
+            win_find_destroy(state);
+            return XXEMUL_STATUS_OK;
+        }
+    } else if (!win_find_collect(process, host, pattern, state)) {
         win_find_destroy(state);
         return XXEMUL_STATUS_OK;
     }
@@ -15118,6 +15130,14 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         *result = 0u;
         return XXEMUL_STATUS_OK;
     }
+    if (strcmp(name, "NtRemoveProcessDebug") == 0 || strcmp(name, "ZwRemoveProcessDebug") == 0) {
+        /* No debug port exists on the emulated process. Success (0) told
+         * anti-debug stubs the debugger had been removed and let them continue
+         * into a check that expects real SEH behaviour; return the NTSTATUS a
+         * native non-debugged process reports. */
+        *result = UINT32_C(0xC0000353); /* STATUS_PORT_NOT_SET */
+        return XXEMUL_STATUS_OK;
+    }
     if (strcmp(name, "DebugBreak") == 0) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     if (win_equal(name, "CompareFileTime")) {
         uint64_t first = 0u, second = 0u;
@@ -17966,7 +17986,7 @@ static xxemul_status win_thread_finish(xxemul_windows *process, uint32_t code, x
 static void win_seh_abandon(xxemul_windows *process);
 static int win_exception_api_name(const char *name)
 {
-    return win_equal(name, "RtlAcquirePebLock") || win_equal(name, "RtlReleasePebLock") || win_equal(name, "InitializeCriticalSection") ||
+    return win_equal(name, "DebugBreak") || win_equal(name, "RtlAcquirePebLock") || win_equal(name, "RtlReleasePebLock") || win_equal(name, "InitializeCriticalSection") ||
            win_equal(name, "InitializeCriticalSectionEx") || win_equal(name, "InitializeCriticalSectionAndSpinCount") || win_equal(name, "EnterCriticalSection") ||
            win_equal(name, "LeaveCriticalSection") || win_equal(name, "TryEnterCriticalSection") || win_equal(name, "DeleteCriticalSection") ||
            win_equal(name, "RtlInitializeCriticalSection") || win_equal(name, "RtlInitializeCriticalSectionEx") ||
@@ -19362,6 +19382,20 @@ static int win_exception_api(xxemul_windows *process, const win_api *api, const 
         }
         *status = win_seh_begin(process, &caller, &arm, record.code, record.flags, record.exception_address, record.linked_record, record.parameter_count,
                                 record.information, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, !nt || arguments[2]);
+        win_seh_step_info(process, info, ip);
+        return 1;
+    }
+    if (win_equal(name, "DebugBreak")) {
+        /* Real DebugBreak raises EXCEPTION_BREAKPOINT (0x80000003) through the
+         * guest's handlers; anti-debug stubs install SEH/VEH handlers and
+         * continue. Returning UNSUPPORTED_INSTRUCTION here aborted the whole
+         * guest (COOLcryptor 0.9). */
+        win_seh_frame record;
+        memset(&record, 0, sizeof(record));
+        record.code = 0x80000003u;
+        record.exception_address = return_address;
+        *status = win_seh_begin(process, &caller, &arm, record.code, record.flags, record.exception_address, record.linked_record, record.parameter_count,
+                                record.information, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, 1);
         win_seh_step_info(process, info, ip);
         return 1;
     }

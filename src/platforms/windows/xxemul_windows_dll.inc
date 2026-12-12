@@ -347,6 +347,7 @@ static uint64_t win_dll_load(xxemul_windows *process,const char *name,uint32_t f
     free(raw);return base;
 invalid:process->last_error=193u;
 failed:
+    if(win_trace_enabled())fprintf(stderr,"[xxemul native] load %s failed early error=%u (redirected/early: size=%ld)\n",name,(unsigned)process->last_error,length);
     if(mapped)xxemul_destroy(mapped);
     if(allocation){win_allocation *block=win_find_allocation(process,allocation);if(block)block->active=0u;}
     free(raw);return 0u;
