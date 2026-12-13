@@ -132,7 +132,7 @@ static cdisasm_x86_mode xxemul_x86_cdisasm_mode(const xxemul *emulator)
 
 static uint64_t xxemul_x86_stack_mask(const xxemul *emulator)
 {
-    if (emulator->dos_mode && emulator->dos_segments[XXEMUL_X86_SS].valid) {
+    if ((emulator->dos_mode || emulator->x86_segmented) && emulator->dos_segments[XXEMUL_X86_SS].valid) {
         return (emulator->dos_segments[XXEMUL_X86_SS].flags & 4u) != 0u ? UINT32_MAX : UINT16_MAX;
     }
     return xxemul_x86_address_mask(emulator);
@@ -164,6 +164,7 @@ static xxemul_status xxemul_x86_dos_address(const xxemul *emulator, uint8_t segm
             return XXEMUL_STATUS_ADDRESS_FAULT;
         }
     } else {
+        if (emulator->x86_segmented) return XXEMUL_STATUS_ADDRESS_FAULT;
         base = (uint32_t)emulator->x86.segment[segment_index] << 4u;
         if (size == 0u) {
             return XXEMUL_STATUS_ADDRESS_FAULT;
@@ -458,6 +459,14 @@ static xxemul_status xxemul_x86_load_dos_segment(xxemul *emulator, uint8_t segme
         emulator->mode = (cache.flags & 4u) != 0u ? XXEMUL_MODE_X86_32 : XXEMUL_MODE_X86_16;
     }
     return XXEMUL_STATUS_OK;
+}
+
+/* Internal protected-mode substrate shared by segmented guest personalities. */
+xxemul_status xxemul_x86_load_segment(xxemul *emulator, uint8_t segment_index, uint16_t selector)
+{
+    if (!emulator || emulator->arch != XXEMUL_ARCH_X86 || segment_index >= XXEMUL_X86_SEGMENT_COUNT ||
+        !(emulator->dos_mode || emulator->x86_segmented)) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    return xxemul_x86_load_dos_segment(emulator, segment_index, selector);
 }
 
 static xxemul_status xxemul_x86_dos_preflight_write_access(xxemul *emulator, uint32_t address, size_t size, int system_access)
@@ -1048,7 +1057,7 @@ static xxemul_status xxemul_x86_write_register(xxemul *emulator, cdisasm_x86_reg
         if (view.index == XXEMUL_X86_CS) {
             return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         }
-        return emulator->dos_mode ? xxemul_x86_load_dos_segment(emulator, view.index, (uint16_t)value)
+        return (emulator->dos_mode || emulator->x86_segmented) ? xxemul_x86_load_dos_segment(emulator, view.index, (uint16_t)value)
                                   : (emulator->x86.segment[view.index] = (uint16_t)value, XXEMUL_STATUS_OK);
     }
     mask = xxemul_mask_for_size(view.size);
@@ -1198,7 +1207,7 @@ static xxemul_status xxemul_x86_effective_address(xxemul *emulator, const cdisas
     uint8_t segment_index = XXEMUL_X86_DS;
     xxemul_status status = xxemul_x86_effective_offset(emulator, instruction, operand, next_ip, &offset);
 
-    if (status != XXEMUL_STATUS_OK || !emulator->dos_mode) {
+    if (status != XXEMUL_STATUS_OK || !(emulator->dos_mode || emulator->x86_segmented)) {
         if (status == XXEMUL_STATUS_OK) {
             *address = xxemul_x86_flat_segment_address(emulator, operand, offset);
         }
@@ -1282,7 +1291,7 @@ static xxemul_status xxemul_x86_decode_current_tracked(xxemul *emulator, cdisasm
     xxemul_x86_decode_cache_entry *cache_entry = NULL;
     xxemul_status status;
 
-    if (emulator->dos_mode) {
+    if (emulator->dos_mode || emulator->x86_segmented) {
         status = xxemul_x86_dos_address(emulator, XXEMUL_X86_CS, emulator->x86.ip, 1u, &fetch_address);
         if (status != XXEMUL_STATUS_OK) return status;
     } else {
@@ -1368,7 +1377,7 @@ static xxemul_status xxemul_x86_push_width_tracked(xxemul *emulator, uint64_t va
     uint64_t address = stack_pointer;
     xxemul_status status;
 
-    if (emulator->dos_mode) {
+    if (emulator->dos_mode || emulator->x86_segmented) {
         status = xxemul_x86_dos_address(emulator, XXEMUL_X86_SS, stack_pointer, size, &address);
         if (status != XXEMUL_STATUS_OK) return status;
     }
@@ -1392,7 +1401,7 @@ static xxemul_status xxemul_x86_pop_width_tracked(xxemul *emulator, uint64_t *va
     uint64_t address = stack_pointer;
     xxemul_status status;
 
-    if (emulator->dos_mode) {
+    if (emulator->dos_mode || emulator->x86_segmented) {
         status = xxemul_x86_dos_address(emulator, XXEMUL_X86_SS, stack_pointer, size, &address);
         if (status != XXEMUL_STATUS_OK) return status;
     }
@@ -2073,7 +2082,7 @@ static xxemul_status xxemul_x86_string(xxemul *emulator, const cdisasm_x86_instr
         uint32_t page_fault_error = UINT32_MAX;
         xxemul_status status;
 
-        if (emulator->dos_mode) {
+        if (emulator->dos_mode || emulator->x86_segmented) {
             uint8_t source_segment = XXEMUL_X86_DS;
             /* MOVS/LODS put the source memory in operand 1; CMPS puts it in
              * operand 0. LODS operand 0 is AL/AX, and CMPS operand 1 is ES:DI. */
@@ -5685,7 +5694,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                         if (index < 0 && index % width != 0) --word;
                         size = (uint8_t)(index - word * width);
                         memory_address += (uint64_t)(word * operand_size);
-                        if (!emulator->dos_mode) memory_address &= xxemul_x86_address_mask(emulator);
+                        if (!(emulator->dos_mode || emulator->x86_segmented)) memory_address &= xxemul_x86_address_mask(emulator);
                     } else {
                         size = (uint8_t)(right & (width - 1u));
                     }
@@ -6427,7 +6436,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                                                                                       : XXEMUL_X86_SS;
                 /* The segment load can fault: do it before the offset
                  * register is written so a fault leaves both unchanged. */
-                if (emulator->dos_mode) {
+                if (emulator->dos_mode || emulator->x86_segmented) {
                     status = xxemul_x86_load_dos_segment(emulator, segment_index, (uint16_t)(right >> (size * 8u)));
                     if (status != XXEMUL_STATUS_OK) break;
                 } else {
@@ -6563,7 +6572,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 /* Validate the target descriptor before the return address is
                  * pushed, and undo the pushes when a later step faults, so a
                  * restarted far CALL never pushes CS:IP twice. */
-                if (emulator->dos_mode) {
+                if (emulator->dos_mode || emulator->x86_segmented) {
                     xxemul_x86_segment_cache target_cache;
                     status = xxemul_x86_decode_dos_segment(emulator, XXEMUL_X86_CS, (uint16_t)right, emulator->dos_ldtr_selector, emulator->dos_ldtr_base,
                                                            emulator->dos_ldtr_limit, &target_cache);
@@ -6572,7 +6581,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 if (status == XXEMUL_STATUS_OK) status = xxemul_x86_push_width(emulator, next_ip, size);
             }
             if (status == XXEMUL_STATUS_OK) {
-                if (emulator->dos_mode) {
+                if (emulator->dos_mode || emulator->x86_segmented) {
                     status = xxemul_x86_load_dos_segment(emulator, XXEMUL_X86_CS, (uint16_t)right);
                 } else {
                     emulator->x86.segment[XXEMUL_X86_CS] = (uint16_t)right;
@@ -6601,7 +6610,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 } else
 #endif
                 if (status == XXEMUL_STATUS_OK) {
-                    if (emulator->dos_mode) {
+                    if (emulator->dos_mode || emulator->x86_segmented) {
                         status = xxemul_x86_load_dos_segment(emulator, XXEMUL_X86_CS, (uint16_t)right);
                     } else {
                         emulator->x86.segment[XXEMUL_X86_CS] = (uint16_t)right;

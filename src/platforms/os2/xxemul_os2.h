@@ -9,6 +9,7 @@ typedef struct xxemul_os2 xxemul_os2;
 /* The loader supplies exclusive space after the image objects and sets ESP to
  * the initial top of the guest stack before attaching OS/2 process services. */
 xxemul_status xxemul_os2_attach(xxemul *emulator, uint32_t arena_address, uint32_t stack_bottom);
+void xxemul_os2_set_module_flags(xxemul *emulator, uint32_t flags);
 xxemul_status xxemul_os2_import(xxemul *emulator, const char *module, const char *name, uint16_t ordinal, uint32_t *target);
 
 void xxemul_os2_destroy(xxemul_os2 *process);

@@ -25,6 +25,7 @@ enum {
     LX_PAGE_ITERATED = 1,
     LX_PAGE_INVALID = 2,
     LX_PAGE_ZERO = 3,
+    LX_PAGE_EXEPACK2 = 5,
     LX_SOURCE_ALIAS = 0x10,
     LX_SOURCE_LIST = 0x20,
     LX_TARGET_ADDITIVE = 0x04,
@@ -101,6 +102,74 @@ static xxemul_status lx_load_iterated(const uint8_t *data, size_t size, uint8_t 
     return XXEMUL_STATUS_OK;
 }
 
+/* OS/2 LX EXEPACK:2 is a page-local byte-aligned LZ stream. See Wynn and Wu,
+ * The Effect of Compression on Performance in a Demand Paging System,
+ * section 3.2, and https://github.com/lightelf76/OS2BITS/blob/master/lxunpack.h
+ * for the unbiased long-match length and two-byte terminator used in files.
+ * The caller zeroes any part of the virtual page not emitted. */
+static xxemul_status lx_load_exepack2(const uint8_t *data, size_t size, uint8_t *page, size_t remaining)
+{
+    uint8_t expanded[LX_PAGE_SIZE] = {0};
+    size_t input = 0, output = 0;
+    while (input < size) {
+        uint32_t token = data[input++];
+        size_t roots = 0, length = 0, distance = 0;
+        switch (token & 3u) {
+            case 0:
+                roots = token >> 2u;
+                if (!roots) {
+                    unsigned count;
+                    if (input >= size) return XXEMUL_STATUS_INVALID_IMAGE;
+                    count = data[input++];
+                    if (!count) {
+                        memcpy(page, expanded, remaining);
+                        return XXEMUL_STATUS_OK;
+                    }
+                    if (input >= size || count > sizeof(expanded) - output) return XXEMUL_STATUS_INVALID_IMAGE;
+                    memset(expanded + output, data[input++], count);
+                    output += count;
+                    continue;
+                }
+                break;
+            case 1:
+                if (input >= size) return XXEMUL_STATUS_INVALID_IMAGE;
+                token |= (uint32_t)data[input++] << 8u;
+                roots = (token >> 2u) & 3u;
+                length = ((token >> 4u) & 7u) + 3u;
+                distance = token >> 7u;
+                break;
+            case 2:
+                if (input >= size) return XXEMUL_STATUS_INVALID_IMAGE;
+                token |= (uint32_t)data[input++] << 8u;
+                length = ((token >> 2u) & 3u) + 3u;
+                distance = token >> 4u;
+                break;
+            case 3:
+                if (size - input < 2u) return XXEMUL_STATUS_INVALID_IMAGE;
+                token |= (uint32_t)data[input] << 8u;
+                token |= (uint32_t)data[input + 1u] << 16u;
+                input += 2u;
+                roots = (token >> 2u) & 15u;
+                /* Unlike the short and medium forms, this length is not biased. */
+                length = (token >> 6u) & 63u;
+                distance = token >> 12u;
+                break;
+        }
+        if (roots > size - input || roots > sizeof(expanded) - output) return XXEMUL_STATUS_INVALID_IMAGE;
+        memcpy(expanded + output, data + input, roots);
+        input += roots;
+        output += roots;
+        if (length) {
+            if (!distance || distance > output || length > sizeof(expanded) - output) return XXEMUL_STATUS_INVALID_IMAGE;
+            while (length--) {
+                expanded[output] = expanded[output - distance];
+                ++output;
+            }
+        }
+    }
+    return XXEMUL_STATUS_INVALID_IMAGE; /* Every stream requires an end marker. */
+}
+
 static xxemul_status lx_load_pages(const lx_input *source, const xx_linear_object *object, uint8_t *target, uint32_t iterated_offset)
 {
     const xx_lx *image = source->image;
@@ -128,6 +197,12 @@ static xxemul_status lx_load_pages(const lx_input *source, const xx_linear_objec
                 data = lx_range(source, iterated_offset + stored_offset, stored_size);
                 if (!iterated_offset || !data || !stored_size) return XXEMUL_STATUS_INVALID_IMAGE;
                 if (lx_load_iterated(data, stored_size, target + virtual_offset, virtual_size) != XXEMUL_STATUS_OK)
+                    return XXEMUL_STATUS_INVALID_IMAGE;
+                break;
+            case LX_PAGE_EXEPACK2:
+                data = lx_range(source, image->data_pages_offset + stored_offset, stored_size);
+                if (!image->data_pages_offset || !stored_size || !data ||
+                    lx_load_exepack2(data, stored_size, target + virtual_offset, virtual_size) != XXEMUL_STATUS_OK)
                     return XXEMUL_STATUS_INVALID_IMAGE;
                 break;
             default:
@@ -418,6 +493,7 @@ xxemul *xxemul_load_os2_lx(const uint8_t *bytes, size_t size, xx_io_device *io, 
         if (*status != XXEMUL_STATUS_OK) goto done;
     }
     *status = xxemul_os2_attach(emulator, (uint32_t)arena, stack->base_address);
+    if (*status == XXEMUL_STATUS_OK) xxemul_os2_set_module_flags(emulator, image.module_flags);
     if (*status == XXEMUL_STATUS_OK) *status = lx_apply_fixups(&input, emulator);
 
 done:

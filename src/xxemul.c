@@ -1174,7 +1174,8 @@ static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info)
         emulator->windows_exception_code = 0;
         if (!xxemul_windows_memory_access(emulator->windows, emulator->arch == XXEMUL_ARCH_X86 ? emulator->x86.ip : emulator->arm.pc,
                                           emulator->arch == XXEMUL_ARCH_X86 ? 1u : (emulator->mode == XXEMUL_MODE_ARM_T32 ? 2u : 4u), 8u, 1) &&
-            !xxemul_windows_is_api_thunk(emulator->windows, emulator->arch == XXEMUL_ARCH_X86 ? emulator->x86.ip : emulator->arm.pc)) {
+            !xxemul_windows_is_api_thunk(emulator->windows, emulator->arch == XXEMUL_ARCH_X86 ? emulator->x86.ip : emulator->arm.pc) &&
+            !xxemul_windows_is_runtime_sentinel(emulator->windows, emulator->arch == XXEMUL_ARCH_X86 ? emulator->x86.ip : emulator->arm.pc)) {
             status = XXEMUL_STATUS_ADDRESS_FAULT;
             if (emulator->windows_fault_dispatch && emulator->arch == XXEMUL_ARCH_X86 && xxemul_windows_try_exception(emulator->windows, &api_before, status, info))
                 return XXEMUL_STATUS_OK;
@@ -1381,11 +1382,11 @@ xxemul_status xxemul_x86_linear_address(const xxemul *emulator, unsigned segment
     if (emulator == NULL || address == NULL || emulator->arch != XXEMUL_ARCH_X86 || segment_index >= XXEMUL_X86_SEGMENT_COUNT) {
         return XXEMUL_STATUS_INVALID_ARGUMENT;
     }
-    if ((XXEMUL_ENABLE_MSDOS || XXEMUL_ENABLE_WIN16) && emulator->dos_mode) {
+    if (((XXEMUL_ENABLE_MSDOS || XXEMUL_ENABLE_WIN16) && emulator->dos_mode) || emulator->x86_segmented) {
         if (emulator->dos_segments[segment_index].valid) {
             *address = (uint64_t)emulator->dos_segments[segment_index].base + (offset & UINT32_MAX);
         } else {
-            if (!XXEMUL_ENABLE_MSDOS || emulator->win16) return XXEMUL_STATUS_ADDRESS_FAULT;
+            if (!XXEMUL_ENABLE_MSDOS || emulator->win16 || emulator->x86_segmented) return XXEMUL_STATUS_ADDRESS_FAULT;
             *address = xxemul_dos_physical(emulator, emulator->x86.segment[segment_index], (uint16_t)offset);
         }
         return XXEMUL_STATUS_OK;
@@ -1459,17 +1460,18 @@ xxemul_status xxemul_get_stack_address(const xxemul *emulator, uint64_t *address
     mask = emulator->mode == XXEMUL_MODE_X86_16 ? UINT16_MAX : emulator->mode == XXEMUL_MODE_X86_32 ? UINT32_MAX : UINT64_MAX;
     /* Match xxemul_x86_stack_mask: SS.B controls protected-mode stack
      * addressing independently of the current code segment's width. */
-    if ((XXEMUL_ENABLE_MSDOS || XXEMUL_ENABLE_WIN16) && emulator->dos_mode && emulator->dos_segments[XXEMUL_X86_SS].valid) {
+    if ((((XXEMUL_ENABLE_MSDOS || XXEMUL_ENABLE_WIN16) && emulator->dos_mode) || emulator->x86_segmented) && emulator->dos_segments[XXEMUL_X86_SS].valid) {
         mask = (emulator->dos_segments[XXEMUL_X86_SS].flags & 4u) != 0u ? UINT32_MAX : UINT16_MAX;
     }
     offset = emulator->x86.gpr[XXEMUL_X86_RSP] & mask;
-    if ((XXEMUL_ENABLE_MSDOS || XXEMUL_ENABLE_WIN16) && emulator->dos_mode) {
+    if (((XXEMUL_ENABLE_MSDOS || XXEMUL_ENABLE_WIN16) && emulator->dos_mode) || emulator->x86_segmented) {
+        if (emulator->x86_segmented && !emulator->dos_segments[XXEMUL_X86_SS].valid) return XXEMUL_STATUS_ADDRESS_FAULT;
         uint64_t base = emulator->dos_segments[XXEMUL_X86_SS].valid ? emulator->dos_segments[XXEMUL_X86_SS].base : (uint32_t)emulator->x86.segment[XXEMUL_X86_SS] << 4u;
         /* Guest stack accesses wrap the segment sum to 32 bits. With paging
          * disabled their remaining address translation is the A20 gate. Do
          * not mask linear bit 20 before paging, whose page tables use it. */
         uint32_t linear = (uint32_t)(base + offset);
-        if ((emulator->dos_cr0 & UINT32_C(0x80000000)) == 0u && (emulator->dos_port_92 & 2u) == 0u) linear &= ~UINT32_C(0x100000);
+        if (!emulator->x86_segmented && (emulator->dos_cr0 & UINT32_C(0x80000000)) == 0u && (emulator->dos_port_92 & 2u) == 0u) linear &= ~UINT32_C(0x100000);
         *address = linear;
         return XXEMUL_STATUS_OK;
     }
@@ -1482,7 +1484,7 @@ xxemul_status xxemul_x86_get_segment_base(const xxemul *emulator, unsigned segme
     if (emulator == NULL || base == NULL || emulator->arch != XXEMUL_ARCH_X86 || segment_index >= XXEMUL_X86_SEGMENT_COUNT) {
         return XXEMUL_STATUS_INVALID_ARGUMENT;
     }
-    if ((XXEMUL_ENABLE_MSDOS || XXEMUL_ENABLE_WIN16) && emulator->dos_mode) return xxemul_x86_linear_address(emulator, segment_index, 0, base);
+    if (((XXEMUL_ENABLE_MSDOS || XXEMUL_ENABLE_WIN16) && emulator->dos_mode) || emulator->x86_segmented) return xxemul_x86_linear_address(emulator, segment_index, 0, base);
     *base = 0;
     /* Match the effective-address calculation used by x86 guest accesses. */
     if (segment_index == XXEMUL_X86_FS || segment_index == XXEMUL_X86_GS) {

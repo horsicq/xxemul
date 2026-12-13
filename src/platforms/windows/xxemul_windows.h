@@ -41,6 +41,7 @@ xxemul_status xxemul_windows_after_exit(xxemul_windows *process);
  * before any instruction fetch, so the fetch-permission pre-check must treat
  * it as executable even when no guest memory backs the address. */
 int xxemul_windows_is_api_thunk(xxemul_windows *process, uint64_t address);
+int xxemul_windows_is_runtime_sentinel(xxemul_windows *process, uint64_t address);
 /* Dispatch guest x86 SEH/VEH faults; debugger-owned breakpoints are stopped
  * by the adapters before instruction execution and never enter this path. */
 int xxemul_windows_try_exception(xxemul_windows *process, const xxemul_x86_state *before, xxemul_status status, xxemul_step_info *info);

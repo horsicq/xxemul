@@ -182,6 +182,8 @@ struct xxemul {
     xxemul_win16 *win16;
     int halted;
     int dos_mode;
+    /* Protected x86 segmentation without the DOS operating-system personality. */
+    int x86_segmented;
     uint16_t psp_segment;
     uint16_t dos_dta_segment;
     uint16_t dos_dta_offset;
@@ -457,6 +459,7 @@ xxemul_status xxemul_load_integer(xxemul *emulator, uint64_t address, uint8_t si
 xxemul_status xxemul_store_integer(xxemul *emulator, uint64_t address, uint8_t size, uint64_t value);
 
 xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info);
+xxemul_status xxemul_x86_load_segment(xxemul *emulator, uint8_t segment_index, uint16_t selector);
 xxemul_status xxemul_x87_push(xxemul *emulator, double value);
 xxemul_status xxemul_x87_pop(xxemul *emulator);
 void xxemul_x86_reset_x87(xxemul *emulator);

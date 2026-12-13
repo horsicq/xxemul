@@ -15,25 +15,31 @@
 
 #define OS2_THUNK_OFFSET 0x100u
 #define OS2_THUNK_STRIDE 4u
+#define OS2_TLS_OFFSET 0x3f80u
 #define OS2_TIB_OFFSET 0x4000u
 #define OS2_TIB2_OFFSET 0x4040u
 #define OS2_PIB_OFFSET 0x4080u
 #define OS2_ENV_OFFSET 0x4100u
 #define OS2_HEAP_OFFSET 0x10000u
 #define OS2_PAGE_SIZE 4096u
-#define OS2_IMPORT_LIMIT ((OS2_TIB_OFFSET - OS2_THUNK_OFFSET) / OS2_THUNK_STRIDE)
+#define OS2_IMPORT_LIMIT ((OS2_TLS_OFFSET - OS2_THUNK_OFFSET) / OS2_THUNK_STRIDE)
 #define OS2_MODULE_HANDLE 1u
 #define OS2_DOSCALLS_HANDLE 2u
 #define OS2_NLS_HANDLE 3u
 #define OS2_HANDLE_COUNT 64u
 #define OS2_PATH_MAX 260u
+#define OS2_MUTEX_COUNT 64u
+#define OS2_MUTEX_HANDLE_BASE UINT32_C(0x4d000000)
+#define OS2_EVENT_HANDLE_BASE UINT32_C(0x45000000)
 
 enum {
     OS2_OK = 0, OS2_INVALID_FUNCTION = 1, OS2_INVALID_HANDLE = 6, OS2_TOO_MANY_OPEN_FILES = 4,
     OS2_ACCESS_DENIED = 5, OS2_NOT_ENOUGH_MEMORY = 8, OS2_INVALID_DRIVE = 15, OS2_NO_MORE_FILES = 18,
     OS2_WRITE_FAULT = 29, OS2_READ_FAULT = 30, OS2_NOT_SUPPORTED = 50, OS2_FILE_EXISTS = 80,
     OS2_INVALID_PARAMETER = 87, OS2_BUFFER_OVERFLOW = 111, OS2_INVALID_LEVEL = 124, OS2_MODULE_NOT_FOUND = 126, OS2_PROCEDURE_NOT_FOUND = 127,
-    OS2_ENVVAR_NOT_FOUND = 203, OS2_INVALID_ADDRESS = 487,
+    OS2_ENVVAR_NOT_FOUND = 203, OS2_NOT_OWNER = 288, OS2_TOO_MANY_HANDLES = 290, OS2_INVALID_PROCID = 303, OS2_INVALID_ADDRESS = 487,
+    OS2_TOO_MANY_SEM_REQUESTS = 103, OS2_TOO_MANY_POSTS = 298, OS2_ALREADY_POSTED = 299,
+    OS2_ALREADY_RESET = 300, OS2_TIMEOUT = 640,
     OS2_PAG_COMMIT = 0x10, OS2_PAG_DECOMMIT = 0x20, OS2_PAG_BASE = 0x10000, OS2_PAG_FREE = 0x4000
 };
 
@@ -46,15 +52,20 @@ typedef struct os2_api {
 /* Open Watcom bseord.h names the DOSCALLS 32-bit ordinal table. */
 static const os2_api os2_apis[] = {
     {209, 1, "DosSetMaxFH"}, {212, 1, "DosError"}, {223, 4, "DosQueryPathInfo"}, {224, 3, "DosQueryHType"},
-    {227, 2, "DosScanEnv"}, {229, 1, "DosSleep"}, {230, 1, "DosGetDateTime"}, {232, 0, "DosEnterCritSec"},
+    {227, 2, "DosScanEnv"}, {229, 1, "DosSleep"}, {230, 1, "DosGetDateTime"}, {231, 2, "DosDevConfig"}, {232, 0, "DosEnterCritSec"},
     {233, 0, "DosExitCritSec"}, {234, 2, "DosExit"}, {254, 1, "DosResetBuffer"}, {256, 4, "DosSetFilePtr"},
     {257, 1, "DosClose"}, {260, 2, "DosDupHandle"}, {272, 2, "DosSetFileSize"}, {273, 8, "DosOpen"},
     {274, 3, "DosQueryCurrentDir"}, {275, 2, "DosQueryCurrentDisk"}, {276, 2, "DosQueryFHState"},
     {279, 4, "DosQueryFileInfo"}, {281, 4, "DosRead"}, {282, 4, "DosWrite"}, {291, 3, "DosQueryCp"},
     {299, 3, "DosAllocMem"}, {304, 1, "DosFreeMem"}, {305, 3, "DosSetMem"}, {306, 3, "DosQueryMem"},
     {312, 2, "DosGetInfoBlocks"}, {319, 2, "DosQueryModuleHandle"}, {320, 3, "DosQueryModuleName"}, {321, 4, "DosQueryProcAddr"},
+    {324, 4, "DosCreateEventSem"}, {325, 2, "DosOpenEventSem"}, {326, 1, "DosCloseEventSem"},
+    {327, 2, "DosResetEventSem"}, {328, 1, "DosPostEventSem"}, {329, 2, "DosWaitEventSem"}, {330, 2, "DosQueryEventSem"},
+    {331, 4, "DosCreateMutexSem"}, {332, 2, "DosOpenMutexSem"}, {333, 1, "DosCloseMutexSem"},
+    {334, 2, "DosRequestMutexSem"}, {335, 1, "DosReleaseMutexSem"}, {336, 4, "DosQueryMutexSem"},
     {348, 4, "DosQuerySysInfo"}, {354, 1, "DosSetExceptionHandler"}, {355, 1, "DosUnsetExceptionHandler"},
-    {382, 2, "DosSetRelMaxFH"}
+    {378, 2, "DosSetSignalExceptionFocus"},
+    {382, 2, "DosSetRelMaxFH"}, {454, 2, "DosAllocThreadLocalMemory"}, {455, 1, "DosFreeThreadLocalMemory"}
 };
 static const os2_api os2_query_dbcs_env = {6, 3, "DosQueryDBCSEnv"};
 
@@ -76,6 +87,7 @@ typedef struct os2_block {
 
 struct xxemul_os2 {
     xxemul *emulator;
+    uint32_t module_flags;
     uint32_t arena, stack_begin, stack_top, heap_end;
     int started, executed, exit_code;
     char working_directory[4096];
@@ -88,6 +100,10 @@ struct xxemul_os2 {
     os2_file files[OS2_HANDLE_COUNT];
     uint8_t handles[OS2_HANDLE_COUNT];
     uint32_t handle_limit;
+    struct { uint8_t used, had_owner; uint16_t requests; } mutexes[OS2_MUTEX_COUNT];
+    struct { uint8_t used; uint16_t posts; } events[OS2_MUTEX_COUNT];
+    uint32_t tls_used;
+    uint8_t tls_lengths[32];
     os2_block blocks[128];
     uint64_t elapsed_ms;
     uint8_t input_line[4096];
@@ -181,6 +197,11 @@ void xxemul_os2_destroy(xxemul_os2 *process)
     for (unsigned i = 0; i < OS2_HANDLE_COUNT; ++i) if (process->files[i].io) xx_io_close(process->files[i].io);
     xx_mem_free(process->imports);
     xx_mem_free(process);
+}
+
+void xxemul_os2_set_module_flags(xxemul *emulator, uint32_t flags)
+{
+    if (emulator && emulator->os2) emulator->os2->module_flags = flags;
 }
 
 static const os2_api *os2_lookup_api(const char *module, const char *name, uint16_t ordinal)
@@ -703,11 +724,120 @@ static unsigned os2_datetime(xxemul_os2 *process, uint32_t address)
     return OS2_OK;
 }
 
+/* Private semaphores in the single-thread OS/2 model. Shared/named objects
+ * and indefinite waits need process/thread scheduling and remain unsupported. */
+static unsigned os2_semaphore(xxemul_os2 *process, unsigned ordinal, const uint32_t *args, xxemul_status *status)
+{
+    int event = ordinal <= 330u;
+    uint32_t base = event ? OS2_EVENT_HANDLE_BASE : OS2_MUTEX_HANDLE_BASE;
+    uint32_t index;
+    uint8_t *out, *out2, *out3;
+    if (ordinal == 324u || ordinal == 331u) {
+        if (args[2] & ~1u) return OS2_INVALID_PARAMETER;
+        out = os2_memory(process, args[1], 4u);
+        if (!out) return OS2_INVALID_ADDRESS;
+        if (args[0] || (args[2] & 1u)) goto unsupported;
+        for (index = 0; index < OS2_MUTEX_COUNT; ++index)
+            if (event ? !process->events[index].used : !process->mutexes[index].used) break;
+        if (index == OS2_MUTEX_COUNT) return OS2_TOO_MANY_HANDLES;
+        if (event) {
+            process->events[index].used = 1u;
+            process->events[index].posts = args[3] ? 1u : 0u;
+        } else {
+            process->mutexes[index].used = 1u;
+            process->mutexes[index].requests = args[3] ? 1u : 0u;
+            process->mutexes[index].had_owner = args[3] ? 1u : 0u;
+        }
+        os2_put32(out, base + index + 1u);
+        return OS2_OK;
+    }
+    if (ordinal == 325u || ordinal == 332u) goto unsupported;
+    if (args[0] <= base || args[0] > base + OS2_MUTEX_COUNT) return OS2_INVALID_HANDLE;
+    index = args[0] - base - 1u;
+    if (event ? !process->events[index].used : !process->mutexes[index].used) return OS2_INVALID_HANDLE;
+    switch (ordinal) {
+        case 326: process->events[index].used = 0; return OS2_OK;
+        case 327:
+            out = os2_memory(process, args[1], 4u);
+            if (!out) return OS2_INVALID_ADDRESS;
+            os2_put32(out, process->events[index].posts);
+            if (!process->events[index].posts) return OS2_ALREADY_RESET;
+            process->events[index].posts = 0u;
+            return OS2_OK;
+        case 328:
+            if (process->events[index].posts == UINT16_MAX) return OS2_TOO_MANY_POSTS;
+            return process->events[index].posts++ ? OS2_ALREADY_POSTED : OS2_OK;
+        case 329:
+            if (process->events[index].posts) return OS2_OK;
+            if (args[1] == UINT32_MAX) goto unsupported;
+            process->elapsed_ms += args[1];
+            return OS2_TIMEOUT;
+        case 330:
+            out = os2_memory(process, args[1], 4u);
+            if (!out) return OS2_INVALID_ADDRESS;
+            os2_put32(out, process->events[index].posts);
+            return OS2_OK;
+        case 333: process->mutexes[index].used = 0; return OS2_OK;
+        case 334:
+            if (process->mutexes[index].requests == UINT16_MAX) return OS2_TOO_MANY_SEM_REQUESTS;
+            ++process->mutexes[index].requests;
+            process->mutexes[index].had_owner = 1u;
+            return OS2_OK;
+        case 335:
+            if (!process->mutexes[index].requests) return OS2_NOT_OWNER;
+            --process->mutexes[index].requests;
+            return OS2_OK;
+        case 336:
+            out = os2_memory(process, args[1], 4u);
+            out2 = os2_memory(process, args[2], 4u);
+            out3 = os2_memory(process, args[3], 4u);
+            if (!out || !out2 || !out3) return OS2_INVALID_ADDRESS;
+            /* Native OS/2 may retain the last owner even after release. */
+            os2_put32(out, process->mutexes[index].had_owner ? 1u : 0u);
+            os2_put32(out2, process->mutexes[index].had_owner ? 1u : 0u);
+            os2_put32(out3, process->mutexes[index].requests);
+            return OS2_OK;
+    }
+unsupported:
+    snprintf(process->error, sizeof(process->error), "Unsupported OS/2 semaphore operation (DOSCALLS ordinal %u)", ordinal);
+    *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    return OS2_INVALID_FUNCTION;
+}
+
 static unsigned os2_api_call(xxemul_os2 *process, unsigned ordinal, const uint32_t *args, xxemul_status *status)
 {
     uint8_t *output, *other;
     os2_file *file;
     switch (ordinal) {
+        case 454: { /* The documented 32-DWORD OS/2 per-thread area. */
+            uint32_t mask, index, count = args[0];
+            if (!count || count > 8u) return OS2_INVALID_PARAMETER;
+            output = os2_memory(process, args[1], 4u);
+            if (!output) return OS2_INVALID_ADDRESS;
+            mask = (UINT32_C(1) << count) - 1u;
+            for (index = 0; index <= 32u - count; ++index)
+                if (!(process->tls_used & (mask << index))) break;
+            if (index > 32u - count) return OS2_NOT_ENOUGH_MEMORY;
+            process->tls_used |= mask << index;
+            process->tls_lengths[index] = (uint8_t)count;
+            memset(os2_memory(process, process->arena + OS2_TLS_OFFSET + index * 4u, count * 4u), 0, count * 4u);
+            os2_put32(output, process->arena + OS2_TLS_OFFSET + index * 4u);
+            return OS2_OK;
+        }
+        case 455: {
+            uint32_t address = process->arena + OS2_TLS_OFFSET;
+            uint32_t index, count;
+            if (args[0] < address || args[0] - address >= 128u || ((args[0] - address) & 3u)) return OS2_INVALID_PARAMETER;
+            index = (args[0] - address) / 4u;
+            count = process->tls_lengths[index];
+            if (!count) return OS2_INVALID_PARAMETER;
+            process->tls_used &= ~(((UINT32_C(1) << count) - 1u) << index);
+            process->tls_lengths[index] = 0u;
+            return OS2_OK;
+        }
+        case 324: case 325: case 326: case 327: case 328: case 329: case 330:
+        case 331: case 332: case 333: case 334: case 335: case 336:
+            return os2_semaphore(process, ordinal, args, status);
         case 6: /* NLS DosQueryDBCSEnv: configured single-byte OEM code page. */
             if (args[0] < 2u) return OS2_BUFFER_OVERFLOW;
             output = os2_memory(process, args[2], args[0]);
@@ -743,6 +873,22 @@ static unsigned os2_api_call(xxemul_os2 *process, unsigned ordinal, const uint32
             process->elapsed_ms += args[0];
             return OS2_OK;
         case 230: return os2_datetime(process, args[0]);
+        case 231: { /* DosDevConfig: IBM OS/2 2.0 Control Program Reference. */
+            /* The virtual machine exposes no physical printers, serial ports,
+             * or diskette drives; its x86 model has an FPU and color display. */
+            static const uint8_t device_info[] = {0, 0, 0, 1, 0, 0xfc, 1};
+            if (args[1] >= sizeof(device_info)) return OS2_INVALID_PARAMETER;
+            output = os2_memory(process, args[0], 1u);
+            if (!output) return OS2_INVALID_ADDRESS;
+            *output = device_info[args[1]];
+            return OS2_OK;
+        }
+        case 378: /* PM applications cannot acquire signal-exception focus. */
+            if ((process->module_flags & 0x300u) == 0x300u) return OS2_INVALID_PROCID;
+            /* Console focus requires a signal-delivery model, not yet present. */
+            snprintf(process->error, sizeof(process->error), "Unsupported OS/2 import DOSCALLS!DosSetSignalExceptionFocus for a console process");
+            *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            return OS2_INVALID_FUNCTION;
         case 234:
             process->exit_code = (int)args[1];
             *status = XXEMUL_STATUS_HALTED;
@@ -946,7 +1092,7 @@ int xxemul_os2_try_step(xxemul_os2 *process, xxemul_step_info *info, xxemul_stat
     for (unsigned i = 0; i < thunk->api->arguments; ++i) arguments[i] = os2_get32(stack + (i + 1u) * 4u);
     *status = XXEMUL_STATUS_OK;
     result = os2_api_call(process, thunk->api->ordinal, arguments, status);
-    if (*status != XXEMUL_STATUS_INPUT_REQUIRED) {
+    if (*status != XXEMUL_STATUS_INPUT_REQUIRED && *status != XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION) {
         /* OS/2 _System is caller-cleanup, like cdecl. */
         emulator->x86.gpr[XXEMUL_X86_RSP] = sp + 4u;
         emulator->x86.gpr[XXEMUL_X86_RAX] = result;

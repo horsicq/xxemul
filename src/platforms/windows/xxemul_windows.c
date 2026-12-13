@@ -3239,6 +3239,31 @@ int xxemul_windows_is_api_thunk(xxemul_windows *process, uint64_t address)
     return process != NULL && win_api_index(process, address) != SIZE_MAX;
 }
 
+/* Runtime trampolines live in the emulator's private arena, not in guest
+ * image memory. The guest reaches them through CALL/RET frames the emulator
+ * installs (SEH handlers, loader/DLL/thread returns, message waits). They are
+ * intercepted by the step hook before execution, so the instruction-fetch
+ * accessibility check must not reject them: after a context restore the arena
+ * page can be non-executable while the hook is still the only consumer. */
+int xxemul_windows_is_runtime_sentinel(xxemul_windows *process, uint64_t address)
+{
+    uint64_t base;
+    if (process == NULL) return 0;
+    base = process->runtime_base;
+    return address == base + WIN_SEH_RETURN_OFFSET || address == base + WIN_LOADER_START_OFFSET ||
+           address == base + WIN_DLL_RETURN_OFFSET || address == base + WIN_PROCESS_RETURN_OFFSET ||
+           address == base + WIN_THREAD_RETURN_OFFSET || address == base + WIN_THREAD_START_OFFSET ||
+           address == base + WIN_NATIVE_RETURN_OFFSET || address == base + WIN_CHILD_WAIT_OFFSET ||
+           address == base + WIN_DIALOG_RETURN_OFFSET || address == base + WIN_DIALOG_WAIT_OFFSET ||
+           address == base + WIN_WINDOW_RETURN_OFFSET || address == base + WIN_WINDOW_WAIT_OFFSET ||
+           address == base + WIN_CBT_RETURN_OFFSET || address == base + WIN_FLS_RETURN_OFFSET ||
+           address == base + WIN_VARIANT_REF_RETURN_OFFSET || address == base + WIN_LOCALE_ENUM_RETURN_OFFSET ||
+           address == base + WIN_FDI_RETURN_OFFSET || address == base + WIN_FONT_ENUM_RETURN_OFFSET ||
+           address == base + WIN_SETUP_QUEUE_RETURN_OFFSET || address == base + WIN_IMAGE_LIST_READ_RETURN_OFFSET ||
+           address == base + WIN_BSEARCH_RETURN_OFFSET || address == base + WIN_QSORT_RETURN_OFFSET ||
+           address == base + WIN_INITTERM_RETURN_OFFSET;
+}
+
 /* Explicit export identities are evidence-backed and module-scoped.  An
  * unnamed ordinal has no inferred Windows name or argument ABI.  Ordinal zero
  * declares a named-only identity; any emitted EAT ordinal is synthetic. */
@@ -21287,6 +21312,9 @@ int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
     }
     if (process->emulator->arch == XXEMUL_ARCH_ARM) return win_arm_try_step(process, info, status);
     ip = process->emulator->x86.ip;
+    if (getenv("XXEMUL_TRACE_SEH") != NULL && ip == process->runtime_base + WIN_SEH_RETURN_OFFSET)
+        fprintf(stderr, "[xxemul seh] try_step sentinel ip=%llx depth=%zu dll_depth=%zu startup=%u\n",
+                (unsigned long long)ip, process->seh_depth, process->dll_depth, (unsigned)process->startup_pending);
     if (win_bsearch_try_step(process, ip, info, status)) return 1;
     if (win_variant_reference_try_step(process, ip, info, status)) return 1;
     if (win_locale_enum_try_step(process, ip, info, status)) return 1;
