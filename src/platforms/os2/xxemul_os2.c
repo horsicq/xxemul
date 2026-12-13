@@ -91,7 +91,7 @@ static const os2_api os2_pm_apis[] = {
 static const os2_api os2_sh_apis[] = {{117, 5, "PrfQueryProfileData"}};
 /* OS/2 16-bit VIO and keyboard APIs use far Pascal calls. */
 static const os2_api os2_kbd16_apis[] = {{4, 3, "KbdCharIn"}, {10, 2, "KbdGetStatus"}, {11, 2, "KbdSetStatus"}};
-static const os2_api os2_vio16_apis[] = {{19, 3, "VioWrtTTY"}, {21, 2, "VioGetMode"}};
+static const os2_api os2_vio16_apis[] = {{19, 3, "VioWrtTTY"}, {21, 2, "VioGetMode"}, {9, 3, "VioGetCurPos"}, {24, 5, "VioReadCellStr"}, {7, 7, "VioScrollUp"}, {15, 3, "VioSetCurPos"}};
 
 typedef struct os2_imported {
     const os2_api *api;
@@ -122,7 +122,8 @@ struct xxemul_os2 {
     xxemul *emulator;
     uint32_t module_flags;
     uint32_t signal_focus_count;
-    uint16_t kbd_mask;
+    uint16_t kbd_mask, vio_row, vio_column;
+    uint8_t vio_cells[80u * 25u * 2u];
     int pm_anchor_active;
     uint32_t pm_last_error;
     uint32_t pm_queue_handle, pm_queue_generation;
@@ -243,6 +244,7 @@ xxemul_status xxemul_os2_attach(xxemul *emulator, uint32_t arena_address, uint32
     process->heap_end = (uint32_t)memory_end & ~(OS2_PAGE_SIZE - 1u);
     process->exit_code = -1;
     process->kbd_mask = 0x0009u; /* virtual default: echo on, ASCII mode */
+    for (unsigned i = 0; i < 80u * 25u; ++i) { process->vio_cells[2u * i] = ' '; process->vio_cells[2u * i + 1u] = 7u; }
     process->handle_limit = OS2_HANDLE_COUNT;
     for (unsigned i = 0; i < 3u; ++i) {
         process->files[i].references = 1u;
@@ -1699,7 +1701,38 @@ static uint8_t *os2_far_memory(xxemul_os2 *process, uint16_t selector, uint16_t 
 static int os2_is_16bit_api(const os2_api *api)
 {
     return api == &os2_kbd16_apis[0] || api == &os2_kbd16_apis[1] || api == &os2_kbd16_apis[2] ||
-           api == &os2_vio16_apis[0] || api == &os2_vio16_apis[1];
+           api == &os2_vio16_apis[0] || api == &os2_vio16_apis[1] || api == &os2_vio16_apis[2] ||
+           api == &os2_vio16_apis[3] || api == &os2_vio16_apis[4] || api == &os2_vio16_apis[5];
+}
+
+static void os2_vio_next_row(xxemul_os2 *process)
+{
+    if (process->vio_row < 24u) { ++process->vio_row; return; }
+    memmove(process->vio_cells, process->vio_cells + 160u, 24u * 160u);
+    for (unsigned i = 24u * 80u; i < 25u * 80u; ++i) {
+        process->vio_cells[2u * i] = ' '; process->vio_cells[2u * i + 1u] = 7u;
+    }
+}
+
+/* Model the 80x25 console mode exposed by VioGetMode. */
+static void os2_vio_tty_cursor(xxemul_os2 *process, const uint8_t *data, size_t length)
+{
+    for (size_t i = 0; i < length; ++i) {
+        unsigned ch = data[i];
+        if (ch == '\r') process->vio_column = 0;
+        else if (ch == '\n') os2_vio_next_row(process);
+        else if (ch == '\b') { if (process->vio_column) --process->vio_column; }
+        else if (ch == '\a') continue;
+        else {
+            unsigned advance = ch == '\t' ? 8u - (process->vio_column & 7u) : 1u;
+            for (unsigned j = 0; j < advance; ++j) {
+                size_t cell = (size_t)process->vio_row * 80u + process->vio_column;
+                process->vio_cells[cell * 2u] = ch == '\t' ? ' ' : (uint8_t)ch;
+                process->vio_cells[cell * 2u + 1u] = 7u;
+                if (++process->vio_column == 80u) { process->vio_column = 0; os2_vio_next_row(process); }
+            }
+        }
+    }
 }
 
 /* A 16:16 far Pascal call has IP, CS, then rightmost-first 16-bit
@@ -1717,8 +1750,9 @@ static xxemul_status os2_dispatch_16bit(xxemul_os2 *process, const os2_imported 
     const uint8_t *frame;
     uint8_t *data = NULL;
     uint16_t ip, cs, handle, value, off, selector, result = OS2_OK;
-    unsigned frame_size = thunk->api == &os2_kbd16_apis[1] || thunk->api == &os2_kbd16_apis[2] ||
-                          thunk->api == &os2_vio16_apis[1] ? 10u : 12u;
+    unsigned frame_size = thunk->api == &os2_vio16_apis[4] ? 20u : thunk->api == &os2_vio16_apis[3] ? 18u : thunk->api == &os2_vio16_apis[2] ? 14u :
+                          thunk->api == &os2_kbd16_apis[1] || thunk->api == &os2_kbd16_apis[2] ||
+                          thunk->api == &os2_vio16_apis[1] || thunk->api == &os2_vio16_apis[5] ? 10u : 12u;
     xxemul_status rc;
     if (!ss.valid || !(ss.access & 0x80u) || (ss.access & 0x0cu) == 0x04u) return XXEMUL_STATUS_ADDRESS_FAULT;
     if (!(ss.flags & 4u)) sp &= 0xffffu;
@@ -1778,6 +1812,69 @@ static xxemul_status os2_dispatch_16bit(xxemul_os2 *process, const os2_imported 
                 --emu->key_count;
             }
         }
+    } else if (thunk->api == &os2_vio16_apis[5]) {
+        uint16_t column = (uint16_t)(frame[6] | ((uint16_t)frame[7] << 8u));
+        uint16_t row = (uint16_t)(frame[8] | ((uint16_t)frame[9] << 8u));
+        if (handle) result = 436u;
+        else if (row >= 25u) result = 358u;
+        else if (column >= 80u) result = 359u;
+        else { process->vio_row = row; process->vio_column = column; }
+    } else if (thunk->api == &os2_vio16_apis[4]) {
+        uint16_t cell_off = (uint16_t)(frame[6] | ((uint16_t)frame[7] << 8u));
+        uint16_t cell_sel = (uint16_t)(frame[8] | ((uint16_t)frame[9] << 8u));
+        unsigned lines = frame[10] | ((unsigned)frame[11] << 8u);
+        unsigned right = frame[12] | ((unsigned)frame[13] << 8u);
+        unsigned bottom = frame[14] | ((unsigned)frame[15] << 8u);
+        unsigned left = frame[16] | ((unsigned)frame[17] << 8u);
+        unsigned top = frame[18] | ((unsigned)frame[19] << 8u);
+        if (handle) result = 436u;
+        else {
+            if (top > 24u) top = 24u; if (bottom > 24u) bottom = 24u;
+            if (left > 79u) left = 79u; if (right > 79u) right = 79u;
+            if (top > bottom) result = 358u;
+            else if (left > right) result = 359u;
+            else if (lines) {
+                uint8_t *fill;
+                if (cell_off == 0xffffu || !(fill = os2_far_memory(process, cell_sel, cell_off, 2u, 0))) return XXEMUL_STATUS_ADDRESS_FAULT;
+                if (lines > bottom - top + 1u) lines = bottom - top + 1u;
+                for (unsigned r = top; r + lines <= bottom; ++r)
+                    memmove(process->vio_cells + (r * 80u + left) * 2u,
+                            process->vio_cells + ((r + lines) * 80u + left) * 2u, (right - left + 1u) * 2u);
+                for (unsigned r = bottom + 1u - lines; r <= bottom; ++r)
+                    for (unsigned c = left; c <= right; ++c) {
+                        size_t i = ((size_t)r * 80u + c) * 2u;
+                        process->vio_cells[i] = fill[0]; process->vio_cells[i + 1u] = fill[1];
+                    }
+            }
+        }
+    } else if (thunk->api == &os2_vio16_apis[3]) {
+        uint16_t column = (uint16_t)(frame[6] | ((uint16_t)frame[7] << 8u));
+        uint16_t row = (uint16_t)(frame[8] | ((uint16_t)frame[9] << 8u));
+        uint16_t length_off = (uint16_t)(frame[10] | ((uint16_t)frame[11] << 8u));
+        uint16_t length_sel = (uint16_t)(frame[12] | ((uint16_t)frame[13] << 8u));
+        uint8_t *length_ptr, *destination = NULL;
+        if (handle) result = 436u;
+        else if (row >= 25u) result = 358u;
+        else if (column >= 80u) result = 359u;
+        else if (length_off == 0xffffu || !(length_ptr = os2_far_memory(process, length_sel, length_off, 2u, 1))) return XXEMUL_STATUS_ADDRESS_FAULT;
+        else {
+            size_t start = ((size_t)row * 80u + column) * 2u;
+            size_t count = (size_t)length_ptr[0] | ((size_t)length_ptr[1] << 8u);
+            if (count > sizeof(process->vio_cells) - start) count = sizeof(process->vio_cells) - start;
+            if (count && ((size_t)off + count > 0x10000u || !(destination = os2_far_memory(process, selector, off, count, 1))))
+                return XXEMUL_STATUS_ADDRESS_FAULT;
+            if (count) memcpy(destination, process->vio_cells + start, count);
+            length_ptr[0] = (uint8_t)count; length_ptr[1] = (uint8_t)(count >> 8u);
+        }
+    } else if (thunk->api == &os2_vio16_apis[2]) {
+        uint8_t *row, *column;
+        uint16_t column_off = (uint16_t)(frame[6] | ((uint16_t)frame[7] << 8u));
+        uint16_t column_sel = (uint16_t)(frame[8] | ((uint16_t)frame[9] << 8u));
+        if (handle) result = 436u;
+        else if (!(row = os2_far_memory(process, selector, off, 2u, 1)) ||
+                 !(column = os2_far_memory(process, column_sel, column_off, 2u, 1))) return XXEMUL_STATUS_ADDRESS_FAULT;
+        else { row[0] = (uint8_t)process->vio_row; row[1] = (uint8_t)(process->vio_row >> 8u);
+               column[0] = (uint8_t)process->vio_column; column[1] = (uint8_t)(process->vio_column >> 8u); }
     } else if (thunk->api == &os2_vio16_apis[1]) {
         if (handle) result = 436u; /* ERROR_VIO_INVALID_HANDLE */
         else if (!(data = os2_far_memory(process, selector, off, 2u, 0))) return XXEMUL_STATUS_ADDRESS_FAULT;
@@ -1799,6 +1896,7 @@ static xxemul_status os2_dispatch_16bit(xxemul_os2 *process, const os2_imported 
         else if (value && !(data = os2_far_memory(process, selector, off, value, 0))) return XXEMUL_STATUS_ADDRESS_FAULT;
         else if (value && !xxemul_emit_output(emu, 1, data, value) &&
                  fwrite(data, 1u, value, stdout) != value) result = OS2_WRITE_FAULT;
+        else if (value) os2_vio_tty_cursor(process, data, value);
     }
     rc = xxemul_x86_load_segment(emu, XXEMUL_X86_CS, cs);
     if (rc != XXEMUL_STATUS_OK) return rc;

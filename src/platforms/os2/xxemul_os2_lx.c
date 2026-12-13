@@ -730,6 +730,16 @@ static xxemul_status lx_apply_page_fixups(lx_fixups *fixups, xxemul *emulator, c
                     if (status != XXEMUL_STATUS_OK) return status;
                     slot = target.object ? lx_object_slot(fixups->input->image, target.object, alias) : 5u;
                 }
+                /* 32-bit OS/2 code runs with the flat CS selector. A far
+                 * return from 16-bit code must restore that convention:
+                 * near calls and saved return addresses are linear, not
+                 * relative to the DLL object's preferred base. */
+                if (kind == 6u && !alias && target.object &&
+                    (fixups->input->image->objects[target.object - 1u].flags & (LX_OBJECT_BIG | LX_OBJECT_EXECUTE)) ==
+                        (LX_OBJECT_BIG | LX_OBJECT_EXECUTE)) {
+                    slot = 3u;
+                    target.offset = target.linear;
+                }
                 if (kind != 2u) lx_write(mapped + (size_t)offset, kind == 3u ? 2u : 4u, target.offset);
                 lx_write(mapped + (size_t)offset + (kind == 2u ? 0u : kind == 3u ? 2u : 4u), 2u, (slot << 3u) | 3u);
             } else {
