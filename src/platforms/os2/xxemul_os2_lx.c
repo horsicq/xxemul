@@ -52,6 +52,9 @@ typedef struct lx_fixups {
     size_t procedures_size;
     uint32_t gdt;
     bool segmented;
+    xxemul_os2_lx_module_image *module_image;
+    xxemul_os2_lx_resolver resolve;
+    void *resolve_context;
 } lx_fixups;
 
 typedef struct lx_target {
@@ -301,6 +304,100 @@ static xxemul_status lx_load_pages(const lx_input *source, const xx_linear_objec
     return XXEMUL_STATUS_OK;
 }
 
+void xxemul_os2_lx_free_module_image(xxemul_os2_lx_module_image *module)
+{
+    if (!module) return;
+    for (uint32_t i = 0; i < module->object_count; ++i) xx_mem_free(module->objects[i].data);
+    xx_mem_free(module->objects);
+    memset(module, 0, sizeof(*module));
+}
+
+/* Prepare an LX DLL's pages independently of process mapping.  In
+ * particular these bytes must never be executed until relocation, imports,
+ * selector installation and module initialization have all succeeded. */
+xxemul_status xxemul_os2_lx_materialize_module(const uint8_t *bytes, size_t size,
+                                                xxemul_os2_lx_module_image *result)
+{
+    xxemul_os2_lx_module_image module = {0};
+    xx_lx image;
+    lx_input input = {bytes, size, &image};
+    xx_io_device *io;
+    const uint8_t *header, *objects;
+    uint32_t header_offset = 0;
+    uint64_t page_map_end, mapped_pages = 0, total = 0;
+    xxemul_status status = XXEMUL_STATUS_INVALID_IMAGE;
+    if (!bytes || !result) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    memset(result, 0, sizeof(*result));
+    if (size >= 0x40u && bytes[0] == 'M' && bytes[1] == 'Z') header_offset = lx_read(bytes + 0x3cu, 4u);
+    header = lx_range(&input, header_offset, LX_HEADER_SIZE);
+    if (!header || lx_read(header, 2u) != XX_LX_SIGNATURE || header[2] || header[3] ||
+        lx_read(header + 4u, 4u) || lx_read(header + 8u, 2u) < 2u || lx_read(header + 8u, 2u) > 4u ||
+        lx_read(header + 0xau, 2u) != 1u || lx_read(header + 0x28u, 4u) != LX_PAGE_SIZE)
+        return XXEMUL_STATUS_INVALID_IMAGE;
+    if ((lx_read(header + 0x10u, 4u) & LX_MODULE_TYPE) != 0x8000u ||
+        (lx_read(header + 0x10u, 4u) & LX_MODULE_NOLOAD)) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    if (!lx_read(header + 0x44u, 4u) || lx_read(header + 0x44u, 4u) > LX_MAX_OBJECTS ||
+        lx_read(header + 0x14u, 4u) > LX_REGION_LIMIT / LX_PAGE_SIZE) return XXEMUL_STATUS_INVALID_IMAGE;
+    io = xx_io_mem_open_ro(bytes, size);
+    if (!io) return XXEMUL_STATUS_OUT_OF_MEMORY;
+    xx_lx_init(&image, io, 0);
+    if (!xx_lx_handle_base_info(&image.format, NULL) || image.start_object > image.object_count) goto done;
+    objects = lx_range(&input, (uint64_t)header_offset + image.object_table_offset,
+                       (uint64_t)image.object_count * LX_OBJECT_SIZE);
+    page_map_end = (uint64_t)image.object_page_map_offset + (uint64_t)image.module_page_count * 8u;
+    if (!objects || image.object_table_offset < LX_HEADER_SIZE ||
+        image.object_page_map_offset < (uint64_t)image.object_table_offset + (uint64_t)image.object_count * LX_OBJECT_SIZE ||
+        !lx_range(&input, (uint64_t)header_offset + image.object_page_map_offset, (uint64_t)image.module_page_count * 8u) ||
+        (image.fixup_size && image.fixup_page_table_offset < page_map_end) ||
+        (image.data_pages_offset && image.data_pages_offset < header_offset + page_map_end)) goto done;
+    if (image.start_object) {
+        const xx_linear_object *entry = &image.objects[image.start_object - 1u];
+        if (!(entry->flags & LX_OBJECT_EXECUTE) || image.entry_offset >= entry->virtual_size) goto done;
+    }
+    module.objects = xx_mem_calloc(image.object_count, sizeof(*module.objects));
+    if (!module.objects) { status = XXEMUL_STATUS_OUT_OF_MEMORY; goto done; }
+    module.object_count = image.object_count;
+    module.start_object = image.start_object;
+    module.entry_offset = image.entry_offset;
+    module.module_flags = image.module_flags;
+    for (uint32_t i = 0; i < image.object_count; ++i) {
+        const xx_linear_object *object = &image.objects[i];
+        xxemul_os2_lx_module_object *out = &module.objects[i];
+        uint32_t count = lx_read(objects + (size_t)i * LX_OBJECT_SIZE + 16u, 4u);
+        status = XXEMUL_STATUS_INVALID_IMAGE;
+        if (count != object->page_count || (count && !object->first_page) ||
+            (uint64_t)object->first_page + count > (uint64_t)image.module_page_count + 1u ||
+            (uint64_t)count * LX_PAGE_SIZE > (uint64_t)object->virtual_size + (LX_PAGE_SIZE - 1u)) goto done;
+        for (uint32_t j = 0; j < i; ++j) {
+            const xx_linear_object *other = &image.objects[j];
+            if (count && other->page_count && (uint64_t)object->first_page + count > other->first_page &&
+                (uint64_t)other->first_page + other->page_count > object->first_page) goto done;
+        }
+        mapped_pages += count;
+        total += object->virtual_size;
+        if (total > LX_ARENA_SIZE) { status = XXEMUL_STATUS_UNSUPPORTED_IMAGE; goto done; }
+        out->size = object->virtual_size;
+        out->preferred_base = object->base_address;
+        out->flags = object->flags;
+        if (!out->size) continue;
+        out->data = xx_mem_calloc(1u, out->size);
+        if (!out->data) { status = XXEMUL_STATUS_OUT_OF_MEMORY; goto done; }
+        if (count) {
+            status = lx_load_pages(&input, object, out->data, lx_read(header + 0x4cu, 4u));
+            if (status != XXEMUL_STATUS_OK) goto done;
+        }
+    }
+    if (mapped_pages != image.module_page_count) { status = XXEMUL_STATUS_INVALID_IMAGE; goto done; }
+    *result = module;
+    memset(&module, 0, sizeof(module));
+    status = XXEMUL_STATUS_OK;
+done:
+    xxemul_os2_lx_free_module_image(&module);
+    xx_lx_destroy(&image);
+    xx_io_close(io);
+    return status;
+}
+
 static bool lx_string(const uint8_t *bytes, const uint8_t *end, char string[256])
 {
     size_t length;
@@ -488,6 +585,10 @@ static xxemul_status lx_fixup_target(const lx_fixups *fixups, xxemul *emulator, 
     }
     target->object = 0;
     target->offset = 0;
+    if (fixups->module_image) {
+        if (!fixups->resolve) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+        return fixups->resolve(fixups->resolve_context, module, procedure, ordinal, &target->linear);
+    }
     return xxemul_os2_import(emulator, module, procedure, ordinal, &target->linear);
 }
 
@@ -521,7 +622,9 @@ static xxemul_status lx_apply_chain(uint8_t *object, const xx_linear_object *lay
 static xxemul_status lx_apply_page_fixups(lx_fixups *fixups, xxemul *emulator, const xx_linear_object *object,
                                           size_t page_offset, const uint8_t *cursor, const uint8_t *end)
 {
-    uint8_t *mapped = emulator->region_data + (object->base_address - emulator->region_address);
+    uint8_t *mapped = fixups->module_image
+        ? fixups->module_image->objects[object - fixups->input->image->objects].data
+        : emulator->region_data + (object->base_address - emulator->region_address);
     while (cursor != end) {
         uint32_t source_type, flags, source_offset = 0, count = 1;
         lx_target target = {0};
@@ -539,6 +642,9 @@ static xxemul_status lx_apply_page_fixups(lx_fixups *fixups, xxemul *emulator, c
             case 8: width = 4; break;
             default: return XXEMUL_STATUS_INVALID_IMAGE;
         }
+        /* A 16-bit offset depends on its associated selector base. */
+        if (fixups->module_image && (source_type & 15u) == 5u)
+            return XXEMUL_STATUS_UNSUPPORTED_SEGMENTED_IMAGE;
         if ((source_type & LX_SOURCE_ALIAS) && (source_type & 15u) != 2u && (source_type & 15u) != 3u && (source_type & 15u) != 6u)
             return XXEMUL_STATUS_INVALID_IMAGE;
         if (source_type & LX_SOURCE_LIST) {
@@ -574,6 +680,7 @@ static xxemul_status lx_apply_page_fixups(lx_fixups *fixups, xxemul *emulator, c
                 bool alias = (source_type & LX_SOURCE_ALIAS) != 0u;
                 unsigned kind = source_type & 15u;
                 uint32_t slot;
+                if (fixups->module_image) return XXEMUL_STATUS_UNSUPPORTED_SEGMENTED_IMAGE;
                 if (!target.object) {
                     uint32_t base = fixups->gdt + LX_GDT_SIZE + LX_LDT_SIZE;
                     /* Only verified 16:16 imports are mapped to diagnostic
@@ -598,14 +705,16 @@ static xxemul_status lx_apply_page_fixups(lx_fixups *fixups, xxemul *emulator, c
     return XXEMUL_STATUS_OK;
 }
 
-static xxemul_status lx_apply_fixups(const lx_input *input, xxemul *emulator, uint32_t gdt)
+static xxemul_status lx_apply_fixups_to(const lx_input *input, xxemul *emulator, uint32_t gdt,
+                                        xxemul_os2_lx_module_image *module_image,
+                                        xxemul_os2_lx_resolver resolve, void *context)
 {
     const xx_lx *image = input->image;
     uint64_t start = (uint64_t)image->linear_offset + image->fixup_page_table_offset;
     uint64_t pages_size = ((uint64_t)image->module_page_count + 1u) * 4u;
     const uint8_t *pages, *records, *modules, *procedures;
     uint32_t records_size;
-    lx_fixups fixups = {input, NULL, NULL, 0, gdt, false};
+    lx_fixups fixups = {input, NULL, NULL, 0, gdt, false, module_image, resolve, context};
     xxemul_status status = XXEMUL_STATUS_INVALID_IMAGE;
 
     if (!image->fixup_size) return image->import_module_count ? XXEMUL_STATUS_INVALID_IMAGE : XXEMUL_STATUS_OK;
@@ -652,6 +761,58 @@ static xxemul_status lx_apply_fixups(const lx_input *input, xxemul *emulator, ui
 
 done:
     xx_mem_free(fixups.modules);
+    return status;
+}
+
+static xxemul_status lx_apply_fixups(const lx_input *input, xxemul *emulator, uint32_t gdt)
+{
+    return lx_apply_fixups_to(input, emulator, gdt, NULL, NULL, NULL);
+}
+
+xxemul_status xxemul_os2_lx_relocate_module(const uint8_t *bytes, size_t size,
+    xxemul_os2_lx_module_image *module, const uint32_t *addresses, size_t address_count,
+    xxemul_os2_lx_resolver resolve, void *context)
+{
+    xxemul_os2_lx_module_image temporary = {0};
+    xxemul_status status;
+    xx_io_device *io;
+    xx_lx image;
+    lx_input input = {bytes, size, &image};
+    if (!bytes || !module || !addresses || !module->objects || address_count != module->object_count)
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    status = xxemul_os2_lx_materialize_module(bytes, size, &temporary);
+    if (status != XXEMUL_STATUS_OK) return status;
+    if (temporary.object_count != module->object_count) { status = XXEMUL_STATUS_INVALID_ARGUMENT; goto cleanup; }
+    for (uint32_t i = 0; i < temporary.object_count; ++i) {
+        xxemul_os2_lx_module_object *item = &temporary.objects[i];
+        if (module->objects[i].size != item->size || module->objects[i].preferred_base != item->preferred_base ||
+            module->objects[i].flags != item->flags || (item->size && !module->objects[i].data) ||
+            (uint64_t)addresses[i] + item->size > UINT32_MAX) { status = XXEMUL_STATUS_INVALID_ARGUMENT; goto cleanup; }
+        for (uint32_t j = 0; j < i; ++j) {
+            if (item->size && temporary.objects[j].size &&
+                (uint64_t)addresses[i] + item->size > addresses[j] &&
+                (uint64_t)addresses[j] + temporary.objects[j].size > addresses[i]) {
+                status = XXEMUL_STATUS_INVALID_ARGUMENT; goto cleanup;
+            }
+        }
+    }
+    io = xx_io_mem_open_ro(bytes, size);
+    if (!io) { status = XXEMUL_STATUS_OUT_OF_MEMORY; goto cleanup; }
+    xx_lx_init(&image, io, 0);
+    if (!xx_lx_handle_base_info(&image.format, NULL) || image.object_count != temporary.object_count) {
+        status = XXEMUL_STATUS_INVALID_IMAGE;
+    } else {
+        for (uint32_t i = 0; i < image.object_count; ++i) image.objects[i].base_address = addresses[i];
+        status = lx_apply_fixups_to(&input, NULL, 0, &temporary, resolve, context);
+        if (status == XXEMUL_STATUS_OK) {
+            for (uint32_t i = 0; i < image.object_count; ++i)
+                if (temporary.objects[i].size) memcpy(module->objects[i].data, temporary.objects[i].data, temporary.objects[i].size);
+        }
+    }
+    xx_lx_destroy(&image);
+    xx_io_close(io);
+cleanup:
+    xxemul_os2_lx_free_module_image(&temporary);
     return status;
 }
 

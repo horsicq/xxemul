@@ -315,6 +315,8 @@ XXEMUL_API xxemul_status xxemul_dos_get_exit_code(const xxemul *emulator, uint8_
 XXEMUL_API xxemul_status xxemul_dos_push_key(xxemul *emulator, uint8_t ascii, uint8_t scan_code);
 /** Enqueue one byte for the OS/2 process console. */
 XXEMUL_API xxemul_status xxemul_os2_push_key(xxemul *emulator, uint8_t ascii);
+/** Enqueue an OS/2 console key, including its hardware scan code. */
+XXEMUL_API xxemul_status xxemul_os2_push_key_event(xxemul *emulator, uint8_t ascii, uint8_t scan_code);
 XXEMUL_API xxemul_status xxemul_dos_set_output_callback(xxemul *emulator, xxemul_dos_output_callback callback, void *context);
 /** Configure a real-mode DOS guest after process initialization. A nonzero
  * value models an absent external 8087. WAIT completes immediately, and x87

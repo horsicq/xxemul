@@ -14,6 +14,31 @@ typedef struct xxemul_os2_lx_export {
     unsigned offset_bits; /* Entry-record offset width, not necessarily code bitness. */
 } xxemul_os2_lx_export;
 
+/* Materialized object contents are not relocated, linked or executable yet. */
+typedef struct xxemul_os2_lx_module_object {
+    uint8_t *data;
+    uint32_t size, preferred_base, flags;
+} xxemul_os2_lx_module_object;
+
+typedef struct xxemul_os2_lx_module_image {
+    xxemul_os2_lx_module_object *objects;
+    uint32_t object_count, start_object, entry_offset, module_flags;
+} xxemul_os2_lx_module_image;
+
+xxemul_status xxemul_os2_lx_materialize_module(const uint8_t *bytes, size_t size,
+                                                xxemul_os2_lx_module_image *result);
+void xxemul_os2_lx_free_module_image(xxemul_os2_lx_module_image *image);
+
+/* Apply flat relocations to a freshly materialized image. The resolver supplies
+ * already-loaded dependency exports; returning an error aborts relocation.
+ * Segmented fixups require process-wide descriptors and are rejected here.
+ * On failure object data is unchanged. Supply one guest address per object. */
+typedef xxemul_status (*xxemul_os2_lx_resolver)(void *context, const char *module,
+                                               const char *name, uint16_t ordinal, uint32_t *target);
+xxemul_status xxemul_os2_lx_relocate_module(const uint8_t *bytes, size_t size,
+    xxemul_os2_lx_module_image *module, const uint32_t *object_addresses, size_t address_count,
+    xxemul_os2_lx_resolver resolve, void *context);
+
 /* Supply exactly one of name or a nonzero ordinal. An absent export returns
  * OK with *found false. Malformed input and unsupported entry formats return
  * explicit errors. Names are case-sensitive, as required by the LX format. */

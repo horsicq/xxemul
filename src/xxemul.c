@@ -671,9 +671,15 @@ xxemul_status xxemul_set_guest_environment(xxemul *emulator, const char *name, c
 
 xxemul_status xxemul_os2_push_key(xxemul *emulator, uint8_t ascii)
 {
+    return xxemul_os2_push_key_event(emulator, ascii, 0u);
+}
+
+xxemul_status xxemul_os2_push_key_event(xxemul *emulator, uint8_t ascii, uint8_t scan_code)
+{
     if (!XXEMUL_ENABLE_OS2 || !emulator || !emulator->os2) return XXEMUL_STATUS_INVALID_ARGUMENT;
     if (emulator->key_count == sizeof(emulator->key_queue) / sizeof(emulator->key_queue[0])) return XXEMUL_STATUS_LIMIT_REACHED;
-    emulator->key_queue[(emulator->key_head + emulator->key_count) % (sizeof(emulator->key_queue) / sizeof(emulator->key_queue[0]))] = ascii;
+    emulator->key_queue[(emulator->key_head + emulator->key_count) % (sizeof(emulator->key_queue) / sizeof(emulator->key_queue[0]))] =
+        (uint16_t)(ascii | ((uint16_t)scan_code << 8u));
     ++emulator->key_count;
     return XXEMUL_STATUS_OK;
 }

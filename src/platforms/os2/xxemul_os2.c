@@ -36,6 +36,7 @@
 #define OS2_EVENT_HANDLE_BASE UINT32_C(0x45000000)
 #define OS2_PM_ANCHOR_HANDLE UINT32_C(0x504d0001)
 #define OS2_PM_QUEUE_BASE UINT32_C(0x514d0000)
+#define OS2_PM_CLASS_LIMIT 64u
 
 enum {
     OS2_OK = 0, OS2_INVALID_FUNCTION = 1, OS2_INVALID_HANDLE = 6, OS2_TOO_MANY_OPEN_FILES = 4,
@@ -76,7 +77,9 @@ static const os2_api os2_apis[] = {
 static const os2_api os2_nls_apis[] = {{6, 3, "DosQueryDBCSEnv"}, {7, 3, "DosMapCase"}};
 static const os2_api os2_pm_apis[] = {
     {716, 2, "WinCreateMsgQueue"}, {726, 1, "WinDestroyMsgQueue"},
-    {753, 1, "WinGetLastError"}, {763, 1, "WinInitialize"}, {888, 1, "WinTerminate"}
+    {753, 1, "WinGetLastError"}, {763, 1, "WinInitialize"}, {888, 1, "WinTerminate"},
+    {908, 9, "WinCreateStdWindow"},
+    {925, 3, "WinQueryClassInfo"}, {926, 5, "WinRegisterClass"}
 };
 static const os2_api os2_sh_apis[] = {{117, 5, "PrfQueryProfileData"}};
 /* OS/2 16-bit VIO and keyboard APIs use far Pascal calls. */
@@ -97,6 +100,7 @@ typedef struct os2_file {
 
 typedef struct os2_block {
     uint32_t base, size, flags;
+    uint8_t *page_flags;
 } os2_block;
 
 struct xxemul_os2 {
@@ -107,6 +111,8 @@ struct xxemul_os2 {
     int pm_anchor_active;
     uint32_t pm_last_error;
     uint32_t pm_queue_handle, pm_queue_generation;
+    struct { char name[256]; uint32_t procedure, style, extra; } pm_classes[OS2_PM_CLASS_LIMIT];
+    unsigned pm_class_count;
     uint32_t arena, stack_begin, stack_top, heap_end;
     int started, executed, exit_code;
     char working_directory[4096];
@@ -120,7 +126,7 @@ struct xxemul_os2 {
     uint8_t handles[OS2_HANDLE_COUNT];
     uint32_t handle_limit;
     struct { uint8_t used, had_owner; uint16_t requests; } mutexes[OS2_MUTEX_COUNT];
-    struct { uint8_t used; uint16_t posts; } events[OS2_MUTEX_COUNT];
+    struct { uint8_t used; uint16_t posts, references; char name[256]; } events[OS2_MUTEX_COUNT];
     uint32_t tls_used;
     uint8_t tls_lengths[32];
     struct { uint32_t address; uint8_t order; } exit_handlers[64];
@@ -219,6 +225,7 @@ void xxemul_os2_destroy(xxemul_os2 *process)
     if (!process) return;
     for (unsigned i = 0; i < process->import_count; ++i) xx_mem_free(process->imports[i].label);
     for (unsigned i = 0; i < OS2_HANDLE_COUNT; ++i) if (process->files[i].io) xx_io_close(process->files[i].io);
+    for (size_t i = 0; i < sizeof(process->blocks) / sizeof(process->blocks[0]); ++i) xx_mem_free(process->blocks[i].page_flags);
     xxemul_os2_suballoc_destroy(&process->suballoc);
     xx_mem_free(process->imports);
     xx_mem_free(process);
@@ -664,7 +671,10 @@ static unsigned os2_allocate(xxemul_os2 *process, const uint32_t *args)
         }
     } while (overlap);
     if (slot == NULL || next >= process->heap_end || size > process->heap_end - next) return OS2_NOT_ENOUGH_MEMORY;
-    *slot = (os2_block){next, size, args[2] & 0x17u};
+    slot->page_flags = xx_mem_alloc(size / OS2_PAGE_SIZE);
+    if (!slot->page_flags) return OS2_NOT_ENOUGH_MEMORY;
+    slot->base = next; slot->size = size; slot->flags = args[2] & 0x17u;
+    memset(slot->page_flags, slot->flags, size / OS2_PAGE_SIZE);
     memset(os2_memory(process, next, size), 0, size);
     os2_put32(pointer, next);
     return OS2_OK;
@@ -690,8 +700,11 @@ static unsigned os2_memory_info(xxemul_os2 *process, unsigned ordinal, const uin
         if (!size || !flags) return OS2_INVALID_ADDRESS;
         if (!os2_memory(process, args[0], 1u)) return OS2_INVALID_ADDRESS;
         if (found) {
-            available = found->base + found->size - page;
-            state = found->flags;
+            uint32_t index = (page - found->base) / OS2_PAGE_SIZE;
+            uint32_t end = index + 1u, count = found->size / OS2_PAGE_SIZE;
+            state = found->page_flags[index];
+            while (end < count && found->page_flags[end] == state) ++end;
+            available = (end - index) * OS2_PAGE_SIZE;
             if (page == found->base) state |= OS2_PAG_BASE;
         } else if (page < process->arena + OS2_HEAP_OFFSET) {
             available = process->arena + OS2_HEAP_OFFSET - page;
@@ -702,19 +715,29 @@ static unsigned os2_memory_info(xxemul_os2 *process, unsigned ordinal, const uin
         os2_put32(flags, state);
         return OS2_OK;
     }
-    if (!found || args[0] != found->base) return OS2_INVALID_ADDRESS;
-    if (ordinal == 304u) { /* DosFreeMem */
+    if (!found) return OS2_INVALID_ADDRESS;
+    if (ordinal == 304u) {
+        if (args[0] != found->base) return OS2_INVALID_ADDRESS; /* DosFreeMem */
         (void)xxemul_os2_suballoc_unset(&process->suballoc, found->base);
         memset(os2_memory(process, found->base, found->size), 0, found->size);
+        xx_mem_free(found->page_flags);
         *found = (os2_block){0};
         return OS2_OK;
     }
-    if (!args[1] || args[1] > found->size || found->size - args[1] >= OS2_PAGE_SIZE) return OS2_NOT_SUPPORTED;
-    if (args[2] & OS2_PAG_DECOMMIT) {
-        found->flags &= ~OS2_PAG_COMMIT;
-        memset(os2_memory(process, found->base, found->size), 0, found->size);
-    } else {
-        found->flags = (found->flags & OS2_PAG_COMMIT) | (args[2] & 0x17u);
+    if (!args[1] || args[0] != page || args[1] > found->size - (page - found->base)) return OS2_INVALID_PARAMETER;
+    {
+        uint32_t first = (page - found->base) / OS2_PAGE_SIZE;
+        uint32_t count = (args[1] + OS2_PAGE_SIZE - 1u) / OS2_PAGE_SIZE;
+        uint32_t permissions = args[2] & 7u;
+        if ((args[2] & OS2_PAG_DECOMMIT) && (args[2] & OS2_PAG_COMMIT)) return OS2_INVALID_PARAMETER;
+        for (uint32_t i = 0; i < count; ++i) {
+            uint8_t flags = found->page_flags[first + i];
+            if (args[2] & OS2_PAG_DECOMMIT) flags &= (uint8_t)~OS2_PAG_COMMIT;
+            if (args[2] & OS2_PAG_COMMIT) flags |= OS2_PAG_COMMIT;
+            if (permissions) flags = (uint8_t)((flags & ~7u) | permissions);
+            found->page_flags[first + i] = flags;
+        }
+        if (args[2] & OS2_PAG_DECOMMIT) memset(os2_memory(process, page, count * OS2_PAGE_SIZE), 0, count * OS2_PAGE_SIZE);
     }
     return OS2_OK;
 }
@@ -767,25 +790,35 @@ static unsigned os2_datetime(xxemul_os2 *process, uint32_t address)
     return OS2_OK;
 }
 
-/* Private semaphores in the single-thread OS/2 model. Shared/named objects
- * and indefinite waits need process/thread scheduling and remain unsupported. */
+/* Named events live in this process's virtual namespace. Cross-process
+ * sharing and indefinite waits need process/thread scheduling. */
 static unsigned os2_semaphore(xxemul_os2 *process, unsigned ordinal, const uint32_t *args, xxemul_status *status)
 {
     int event = ordinal <= 330u;
     uint32_t base = event ? OS2_EVENT_HANDLE_BASE : OS2_MUTEX_HANDLE_BASE;
     uint32_t index;
     uint8_t *out, *out2, *out3;
+    const char *name = NULL;
     if (ordinal == 324u || ordinal == 331u) {
         if (args[2] & ~1u) return OS2_INVALID_PARAMETER;
         out = os2_memory(process, args[1], 4u);
         if (!out) return OS2_INVALID_ADDRESS;
-        if (args[0] || (args[2] & 1u)) goto unsupported;
+        if (args[0] && event) {
+            name = os2_string(process, args[0], 256u);
+            if (!name) return OS2_INVALID_ADDRESS;
+            if (strlen(name) < 8u || !os2_equal_n(name, "\\SEM32\\", 7u)) return 123u;
+            for (index = 0; index < OS2_MUTEX_COUNT; ++index)
+                if (process->events[index].used && process->events[index].name[0] && os2_equal(process->events[index].name, name)) return 285u;
+        } else if (args[0] || (args[2] & 1u)) goto unsupported;
         for (index = 0; index < OS2_MUTEX_COUNT; ++index)
             if (event ? !process->events[index].used : !process->mutexes[index].used) break;
         if (index == OS2_MUTEX_COUNT) return OS2_TOO_MANY_HANDLES;
         if (event) {
             process->events[index].used = 1u;
             process->events[index].posts = args[3] ? 1u : 0u;
+            process->events[index].references = 1u;
+            if (name) memcpy(process->events[index].name, name, strlen(name) + 1u);
+            else process->events[index].name[0] = 0;
         } else {
             process->mutexes[index].used = 1u;
             process->mutexes[index].requests = args[3] ? 1u : 0u;
@@ -794,12 +827,36 @@ static unsigned os2_semaphore(xxemul_os2 *process, unsigned ordinal, const uint3
         os2_put32(out, base + index + 1u);
         return OS2_OK;
     }
-    if (ordinal == 325u || ordinal == 332u) goto unsupported;
+    if (ordinal == 325u) {
+        out = os2_memory(process, args[1], 4u);
+        if (!out) return OS2_INVALID_ADDRESS;
+        if (args[0]) {
+            name = os2_string(process, args[0], 256u);
+            if (!name) return OS2_INVALID_ADDRESS;
+            if (strlen(name) < 8u || !os2_equal_n(name, "\\SEM32\\", 7u)) return 123u;
+            if (os2_get32(out)) return OS2_INVALID_PARAMETER;
+            for (index = 0; index < OS2_MUTEX_COUNT; ++index)
+                if (process->events[index].used && process->events[index].name[0] && os2_equal(process->events[index].name, name)) break;
+            if (index == OS2_MUTEX_COUNT) return 187u;
+        } else {
+            uint32_t handle = os2_get32(out);
+            if (handle <= base || handle > base + OS2_MUTEX_COUNT) return OS2_INVALID_HANDLE;
+            index = handle - base - 1u;
+            if (!process->events[index].used) return OS2_INVALID_HANDLE;
+        }
+        if (process->events[index].references == UINT16_MAX) return 291u;
+        ++process->events[index].references;
+        os2_put32(out, base + index + 1u);
+        return OS2_OK;
+    }
+    if (ordinal == 332u) goto unsupported;
     if (args[0] <= base || args[0] > base + OS2_MUTEX_COUNT) return OS2_INVALID_HANDLE;
     index = args[0] - base - 1u;
     if (event ? !process->events[index].used : !process->mutexes[index].used) return OS2_INVALID_HANDLE;
     switch (ordinal) {
-        case 326: process->events[index].used = 0; return OS2_OK;
+        case 326:
+            if (--process->events[index].references == 0) process->events[index].used = 0;
+            return OS2_OK;
         case 327:
             out = os2_memory(process, args[1], 4u);
             if (!out) return OS2_INVALID_ADDRESS;
@@ -906,6 +963,50 @@ static unsigned os2_api_call(xxemul_os2 *process, unsigned ordinal, const uint32
     uint8_t *output, *other;
     os2_file *file;
     switch (ordinal) {
+        case 908:
+            snprintf(process->error, sizeof(process->error), "Unsupported OS/2 WinCreateStdWindow and PM guest callbacks");
+            *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            return 0u;
+        case 925: { /* WinQueryClassInfo: private per-thread classes. */
+            const char *name;
+            if (!process->pm_anchor_active || args[0] != OS2_PM_ANCHOR_HANDLE) return 0u;
+            name = os2_string(process, args[1], 256u);
+            if (!name || !*name) { process->pm_last_error = 0x1015u; return 0u; }
+            for (unsigned i = 0; i < process->pm_class_count; ++i) {
+                if (strcmp(process->pm_classes[i].name, name) != 0) continue;
+                output = os2_memory(process, args[2], 12u);
+                if (!output) { process->pm_last_error = 0x1208u; return 0u; }
+                os2_put32(output, process->pm_classes[i].style);
+                os2_put32(output + 4u, process->pm_classes[i].procedure);
+                os2_put32(output + 8u, process->pm_classes[i].extra);
+                return 1u;
+            }
+            process->pm_last_error = 0x1017u; /* PMERR_ATOM_NAME_NOT_FOUND */
+            return 0u;
+        }
+        case 926: { /* WinRegisterClass: a private class can replace itself. */
+            const char *name;
+            unsigned i;
+            if (!process->pm_anchor_active || args[0] != OS2_PM_ANCHOR_HANDLE) return 0u;
+            name = os2_string(process, args[1], 256u);
+            if (!name || !*name) { process->pm_last_error = 0x1015u; return 0u; }
+            if (args[3] & 0x10u) { /* Public classes require the OS/2 shell. */
+                snprintf(process->error, sizeof(process->error), "Unsupported OS/2 public window class");
+                *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                return 0u;
+            }
+            for (i = 0; i < process->pm_class_count; ++i)
+                if (strcmp(process->pm_classes[i].name, name) == 0) break;
+            if (i == OS2_PM_CLASS_LIMIT) { process->pm_last_error = 0x1003u; return 0u; }
+            if (i == process->pm_class_count) {
+                memcpy(process->pm_classes[i].name, name, strlen(name) + 1u);
+                ++process->pm_class_count;
+            }
+            process->pm_classes[i].procedure = args[2];
+            process->pm_classes[i].style = args[3];
+            process->pm_classes[i].extra = args[4];
+            return 1u;
+        }
         case 117: { /* Missing key in the intentionally empty virtual profile. */
             const char *application = args[1] ? os2_string(process, args[1], 256u) : NULL;
             const char *key = args[2] ? os2_string(process, args[2], 256u) : NULL;
@@ -1361,7 +1462,8 @@ static xxemul_status os2_dispatch_16bit(xxemul_os2 *process, const os2_imported 
     } else {
         if (handle) result = 436u; /* ERROR_VIO_INVALID_HANDLE */
         else if (value && !(data = os2_far_memory(process, selector, off, value, 0))) return XXEMUL_STATUS_ADDRESS_FAULT;
-        else if (value && !xxemul_emit_output(emu, 1, data, value)) result = OS2_WRITE_FAULT;
+        else if (value && !xxemul_emit_output(emu, 1, data, value) &&
+                 fwrite(data, 1u, value, stdout) != value) result = OS2_WRITE_FAULT;
     }
     rc = xxemul_x86_load_segment(emu, XXEMUL_X86_CS, cs);
     if (rc != XXEMUL_STATUS_OK) return rc;
@@ -1413,7 +1515,7 @@ int xxemul_os2_try_step(xxemul_os2 *process, xxemul_step_info *info, xxemul_stat
     xxemul *emulator = process->emulator;
     uint64_t ip = 0, stack_linear = 0, next_linear = 0;
     const os2_imported *thunk;
-    uint32_t sp, return_ip, arguments[8], result;
+    uint32_t sp, return_ip, arguments[16], result;
     const uint8_t *stack;
 
     if (xxemul_get_current_address(emulator, &ip) != XXEMUL_STATUS_OK) {
@@ -1465,6 +1567,11 @@ int xxemul_os2_try_step(xxemul_os2 *process, xxemul_step_info *info, xxemul_stat
     }
     if (!thunk->api) {
         snprintf(process->error, sizeof(process->error), "Unsupported OS/2 import %s", thunk->label);
+        *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        return 1;
+    }
+    if (thunk->api->arguments > sizeof(arguments) / sizeof(arguments[0])) {
+        snprintf(process->error, sizeof(process->error), "Unsupported OS/2 import argument count for %s", thunk->label);
         *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         return 1;
     }
