@@ -10,6 +10,7 @@
 #include "xxemul_os2_profile.h"
 #include "xxemul_os2_module_file.h"
 #include "xxemul_os2_lx_module.h"
+#include "xxemul_os2_vio_ansi.h"
 #include "../../xxemul_internal.h"
 #include "../xxemul_host_path.h"
 
@@ -93,7 +94,7 @@ static const os2_api os2_nls_apis[] = {{6, 3, "DosQueryDBCSEnv"}, {7, 3, "DosMap
 static const os2_api os2_pm_apis[] = {
     {709, 3, "WinCopyAccelTable"}, {716, 2, "WinCreateMsgQueue"}, {723, 1, "WinDestroyAccelTable"}, {726, 1, "WinDestroyMsgQueue"}, {728, 1, "WinDestroyWindow"},
     {753, 1, "WinGetLastError"}, {763, 1, "WinInitialize"}, {772, 2, "WinIsWindow"}, {776, 3, "WinLoadAccelTable"}, {778, 3, "WinLoadMenu"},
-    {837, 2, "WinQueryWindowPos"}, {888, 1, "WinTerminate"}, {899, 2, "WinWindowFromID"},
+    {798, 2, "WinQueryAccelTable"}, {837, 2, "WinQueryWindowPos"}, {850, 3, "WinSetAccelTable"}, {888, 1, "WinTerminate"}, {899, 2, "WinWindowFromID"},
     {908, 9, "WinCreateStdWindow"}, {920, 4, "WinSendMsg"},
     {925, 3, "WinQueryClassInfo"}, {926, 5, "WinRegisterClass"}
 };
@@ -142,6 +143,7 @@ struct xxemul_os2 {
     uint32_t doscalls_load_count, nls_load_count;
     uint16_t kbd_mask, vio_row, vio_column;
     uint8_t vio_cells[80u * 25u * 2u];
+    xxemul_os2_vio_ansi vio_ansi;
     int pm_anchor_active;
     uint32_t pm_last_error;
     uint32_t pm_queue_handle, pm_queue_generation;
@@ -150,10 +152,11 @@ struct xxemul_os2 {
     xxemul_os2_resource *resources;
     uint32_t *resource_references;
     size_t resource_count;
-    struct { uint32_t handle, parent, id, procedure; int32_t x, y, cx, cy; } pm_windows[64];
+    struct { uint32_t handle, parent, id, procedure, accel; int32_t x, y, cx, cy; } pm_windows[64];
     struct { uint32_t handle, parent, resource_address; xxemul_os2_menu *decoded; } pm_menus[16];
     struct { uint32_t handle, size; uint8_t *bytes; } pm_accels[16];
     uint32_t pm_next_accel;
+    uint32_t pm_queue_accel;
     uint32_t pm_next_window;
     struct {
         uint32_t sp, return_ip, procedure, frame, client, output, scratch;
@@ -279,6 +282,7 @@ xxemul_status xxemul_os2_attach(xxemul *emulator, uint32_t arena_address, uint32
     process->heap_end = (uint32_t)memory_end & ~(OS2_PAGE_SIZE - 1u);
     process->exit_code = -1;
     process->kbd_mask = 0x0009u; /* virtual default: echo on, ASCII mode */
+    process->vio_ansi.attr = 7u;
     for (unsigned i = 0; i < 80u * 25u; ++i) { process->vio_cells[2u * i] = ' '; process->vio_cells[2u * i + 1u] = 7u; }
     process->handle_limit = OS2_HANDLE_COUNT;
     for (unsigned i = 0; i < 3u; ++i) {
@@ -705,6 +709,8 @@ static unsigned os2_transfer(xxemul_os2 *process, const uint32_t *args, int writ
     } else if (args[2] && writing) {
         if (xxemul_emit_output(emulator, file->stream, buffer, args[2])) transferred = args[2];
         else transferred = (ssize_t)fwrite(buffer, 1u, args[2], file->stream == 2 ? stderr : stdout);
+        if (transferred > 0) os2_vio_ansi_feed(&process->vio_ansi, process->vio_cells, &process->vio_row,
+                                               &process->vio_column, buffer, (size_t)transferred, 1);
     } else if (args[2]) {
         size_t count = sizeof(emulator->key_queue) / sizeof(emulator->key_queue[0]);
         size_t limit = args[2] < sizeof(process->input_line) ? args[2] : sizeof(process->input_line);
@@ -1587,9 +1593,22 @@ static unsigned os2_pm_load_menu(xxemul_os2 *p, const uint32_t *a, xxemul_status
 static unsigned os2_pm_send_menu(xxemul_os2 *p, const uint32_t *a, xxemul_status *status)
 {
     for (unsigned i = 0; i < 16u; ++i) if (p->pm_menus[i].handle == a[0] && p->pm_menus[i].decoded) {
-        const xxemul_os2_menu *menu = p->pm_menus[i].decoded;
+        xxemul_os2_menu *menu = p->pm_menus[i].decoded;
         if (a[1] == 0x184u) { unsigned count = 0; for (unsigned j = 0; j < menu->item_count; ++j) if (!menu->items[j].menu) ++count; return count; }
         if (a[1] == 0x190u) { unsigned position = 0; for (unsigned j = 0; j < menu->item_count; ++j) if (!menu->items[j].menu && position++ == (a[2] & 0xffffu)) return menu->items[j].id; return 0xffffu; }
+        if (a[1] == 0x191u || a[1] == 0x192u) {
+            /* The root menu takes priority over descendants with the same ID. */
+            for (unsigned pass = 0; pass < ((a[2] >> 16u) ? 2u : 1u); ++pass)
+                for (unsigned j = 0; j < menu->item_count; ++j) {
+                    xxemul_os2_menu_item *item = &menu->items[j];
+                    uint16_t mask = (uint16_t)a[3];
+                    if (item->id != (uint16_t)a[2] || (!!item->menu) != (int)pass) continue;
+                    if (a[1] == 0x191u) return item->attribute & mask;
+                    item->attribute = (uint16_t)((item->attribute & ~mask) | ((a[3] >> 16u) & mask));
+                    return 1u;
+                }
+            return 0u;
+        }
         if (a[1] == 0x18bu || a[1] == 0x18cu) {
             for (unsigned j = 0; j < menu->item_count; ++j) {
                 const xxemul_os2_menu_item *item = &menu->items[j];
@@ -1655,9 +1674,31 @@ static unsigned os2_api_call(xxemul_os2 *process, unsigned ordinal, const uint32
             process->pm_last_error = 0x101au; return 0u;
         case 723:
             for (unsigned i = 0; i < 16u; ++i) if (process->pm_accels[i].bytes && process->pm_accels[i].handle == args[0]) {
+                if (process->pm_queue_accel == args[0]) process->pm_queue_accel = 0u;
+                for (unsigned j = 0; j < 64u; ++j) if (process->pm_windows[j].accel == args[0]) process->pm_windows[j].accel = 0u;
                 xx_mem_free(process->pm_accels[i].bytes); memset(&process->pm_accels[i], 0, sizeof(process->pm_accels[i])); return 1u;
             }
             process->pm_last_error = 0x101au; return 0u;
+        case 798: /* WinQueryAccelTable: process queue or a known frame. */
+            if (!process->pm_anchor_active || args[0] != OS2_PM_ANCHOR_HANDLE) return 0u;
+            if (!args[1]) return process->pm_queue_accel;
+            for (unsigned i = 0; i < 64u; ++i)
+                if (process->pm_windows[i].handle == args[1] && process->pm_windows[i].parent == 1u)
+                    return process->pm_windows[i].accel;
+            process->pm_last_error = 0x1001u; return 0u;
+        case 850: { /* WinSetAccelTable: bind or remove a validated table. */
+            int found = !args[1];
+            if (!process->pm_anchor_active || args[0] != OS2_PM_ANCHOR_HANDLE) return 0u;
+            for (unsigned i = 0; i < 16u; ++i)
+                if (process->pm_accels[i].bytes && process->pm_accels[i].handle == args[1]) found = 1;
+            if (!found) { process->pm_last_error = 0x101au; return 0u; }
+            if (!args[2]) { if (!process->pm_queue_handle) return 0u; process->pm_queue_accel = args[1]; return 1u; }
+            for (unsigned i = 0; i < 64u; ++i)
+                if (process->pm_windows[i].handle == args[2] && process->pm_windows[i].parent == 1u) {
+                    process->pm_windows[i].accel = args[1]; return 1u;
+                }
+            process->pm_last_error = 0x1001u; return 0u;
+        }
         case 778: return os2_pm_load_menu(process, args, status);
         case 920: return os2_pm_send_menu(process, args, status);
         case 352: /* DosGetResource: resources of the executable. */
@@ -1805,6 +1846,7 @@ static unsigned os2_api_call(xxemul_os2 *process, unsigned ordinal, const uint32
         case 726: /* Only the creating thread owns this message queue. */
             if (!process->pm_queue_handle || args[0] != process->pm_queue_handle) return 0u;
             process->pm_queue_handle = 0u;
+            process->pm_queue_accel = 0u;
             return 1u;
         case 763: /* WinInitialize: one anchor for the current emulated thread. */
             if (args[0] || process->pm_anchor_active) return 0u;
@@ -2232,34 +2274,10 @@ static int os2_is_16bit_api(const os2_api *api)
            api == &os2_vio16_apis[3] || api == &os2_vio16_apis[4] || api == &os2_vio16_apis[5];
 }
 
-static void os2_vio_next_row(xxemul_os2 *process)
-{
-    if (process->vio_row < 24u) { ++process->vio_row; return; }
-    memmove(process->vio_cells, process->vio_cells + 160u, 24u * 160u);
-    for (unsigned i = 24u * 80u; i < 25u * 80u; ++i) {
-        process->vio_cells[2u * i] = ' '; process->vio_cells[2u * i + 1u] = 7u;
-    }
-}
-
 /* Model the 80x25 console mode exposed by VioGetMode. */
 static void os2_vio_tty_cursor(xxemul_os2 *process, const uint8_t *data, size_t length)
 {
-    for (size_t i = 0; i < length; ++i) {
-        unsigned ch = data[i];
-        if (ch == '\r') process->vio_column = 0;
-        else if (ch == '\n') os2_vio_next_row(process);
-        else if (ch == '\b') { if (process->vio_column) --process->vio_column; }
-        else if (ch == '\a') continue;
-        else {
-            unsigned advance = ch == '\t' ? 8u - (process->vio_column & 7u) : 1u;
-            for (unsigned j = 0; j < advance; ++j) {
-                size_t cell = (size_t)process->vio_row * 80u + process->vio_column;
-                process->vio_cells[cell * 2u] = ch == '\t' ? ' ' : (uint8_t)ch;
-                process->vio_cells[cell * 2u + 1u] = 7u;
-                if (++process->vio_column == 80u) { process->vio_column = 0; os2_vio_next_row(process); }
-            }
-        }
-    }
+    os2_vio_ansi_feed(&process->vio_ansi, process->vio_cells, &process->vio_row, &process->vio_column, data, length, 0);
 }
 
 /* A 16:16 far Pascal call has IP, CS, then rightmost-first 16-bit
