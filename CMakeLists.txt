@@ -206,7 +206,8 @@ if(XXEMUL_ENABLE_AMIGAOS)
     target_sources(xxemul PRIVATE src/platforms/amigaos/xxemul_amigahunk.c src/platforms/amigaos/xxemul_amigaos.c)
 endif()
 if(XXEMUL_ENABLE_OS2)
-    target_sources(xxemul PRIVATE src/platforms/os2/xxemul_os2_lx.c src/platforms/os2/xxemul_os2.c)
+    target_sources(xxemul PRIVATE src/platforms/os2/xxemul_os2_lx.c src/platforms/os2/xxemul_os2.c
+        src/platforms/os2/xxemul_os2_country.c)
 endif()
 if(XXEMUL_ENABLE_WIN16)
     target_sources(xxemul PRIVATE src/platforms/win16/xxemul_win16_ne.c

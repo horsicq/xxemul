@@ -5,6 +5,7 @@
 #endif
 
 #include "xxemul_os2.h"
+#include "xxemul_os2_country.h"
 #include "../../xxemul_internal.h"
 #include "../xxemul_host_path.h"
 
@@ -31,15 +32,17 @@
 #define OS2_MUTEX_COUNT 64u
 #define OS2_MUTEX_HANDLE_BASE UINT32_C(0x4d000000)
 #define OS2_EVENT_HANDLE_BASE UINT32_C(0x45000000)
+#define OS2_PM_ANCHOR_HANDLE UINT32_C(0x504d0001)
+#define OS2_PM_QUEUE_BASE UINT32_C(0x514d0000)
 
 enum {
     OS2_OK = 0, OS2_INVALID_FUNCTION = 1, OS2_INVALID_HANDLE = 6, OS2_TOO_MANY_OPEN_FILES = 4,
-    OS2_ACCESS_DENIED = 5, OS2_NOT_ENOUGH_MEMORY = 8, OS2_INVALID_DRIVE = 15, OS2_NO_MORE_FILES = 18,
+    OS2_ACCESS_DENIED = 5, OS2_NOT_ENOUGH_MEMORY = 8, OS2_INVALID_DATA = 13, OS2_INVALID_DRIVE = 15, OS2_NO_MORE_FILES = 18,
     OS2_WRITE_FAULT = 29, OS2_READ_FAULT = 30, OS2_NOT_SUPPORTED = 50, OS2_FILE_EXISTS = 80,
     OS2_INVALID_PARAMETER = 87, OS2_BUFFER_OVERFLOW = 111, OS2_INVALID_LEVEL = 124, OS2_MODULE_NOT_FOUND = 126, OS2_PROCEDURE_NOT_FOUND = 127,
     OS2_ENVVAR_NOT_FOUND = 203, OS2_NOT_OWNER = 288, OS2_TOO_MANY_HANDLES = 290, OS2_INVALID_PROCID = 303, OS2_INVALID_ADDRESS = 487,
     OS2_TOO_MANY_SEM_REQUESTS = 103, OS2_TOO_MANY_POSTS = 298, OS2_ALREADY_POSTED = 299,
-    OS2_ALREADY_RESET = 300, OS2_TIMEOUT = 640,
+    OS2_ALREADY_RESET = 300, OS2_TIMEOUT = 640, OS2_NESTING_TOO_DEEP = 650,
     OS2_PAG_COMMIT = 0x10, OS2_PAG_DECOMMIT = 0x20, OS2_PAG_BASE = 0x10000, OS2_PAG_FREE = 0x4000
 };
 
@@ -56,7 +59,7 @@ static const os2_api os2_apis[] = {
     {233, 0, "DosExitCritSec"}, {234, 2, "DosExit"}, {254, 1, "DosResetBuffer"}, {256, 4, "DosSetFilePtr"},
     {257, 1, "DosClose"}, {260, 2, "DosDupHandle"}, {272, 2, "DosSetFileSize"}, {273, 8, "DosOpen"},
     {274, 3, "DosQueryCurrentDir"}, {275, 2, "DosQueryCurrentDisk"}, {276, 2, "DosQueryFHState"},
-    {279, 4, "DosQueryFileInfo"}, {281, 4, "DosRead"}, {282, 4, "DosWrite"}, {291, 3, "DosQueryCp"},
+    {279, 4, "DosQueryFileInfo"}, {281, 4, "DosRead"}, {282, 4, "DosWrite"}, {291, 3, "DosQueryCp"}, {296, 2, "DosExitList"},
     {299, 3, "DosAllocMem"}, {304, 1, "DosFreeMem"}, {305, 3, "DosSetMem"}, {306, 3, "DosQueryMem"},
     {312, 2, "DosGetInfoBlocks"}, {319, 2, "DosQueryModuleHandle"}, {320, 3, "DosQueryModuleName"}, {321, 4, "DosQueryProcAddr"},
     {324, 4, "DosCreateEventSem"}, {325, 2, "DosOpenEventSem"}, {326, 1, "DosCloseEventSem"},
@@ -65,9 +68,16 @@ static const os2_api os2_apis[] = {
     {334, 2, "DosRequestMutexSem"}, {335, 1, "DosReleaseMutexSem"}, {336, 4, "DosQueryMutexSem"},
     {348, 4, "DosQuerySysInfo"}, {354, 1, "DosSetExceptionHandler"}, {355, 1, "DosUnsetExceptionHandler"},
     {378, 2, "DosSetSignalExceptionFocus"},
-    {382, 2, "DosSetRelMaxFH"}, {454, 2, "DosAllocThreadLocalMemory"}, {455, 1, "DosFreeThreadLocalMemory"}
+    {382, 2, "DosSetRelMaxFH"}, {425, 0, "DosFlatToSel"}, {454, 2, "DosAllocThreadLocalMemory"}, {455, 1, "DosFreeThreadLocalMemory"}
 };
-static const os2_api os2_query_dbcs_env = {6, 3, "DosQueryDBCSEnv"};
+static const os2_api os2_nls_apis[] = {{6, 3, "DosQueryDBCSEnv"}, {7, 3, "DosMapCase"}};
+static const os2_api os2_pm_apis[] = {
+    {716, 2, "WinCreateMsgQueue"}, {726, 1, "WinDestroyMsgQueue"},
+    {763, 1, "WinInitialize"}, {888, 1, "WinTerminate"}
+};
+/* OS/2 16-bit VIO and keyboard APIs use far Pascal calls. */
+static const os2_api os2_kbd16_apis[] = {{4, 3, "KbdCharIn"}};
+static const os2_api os2_vio16_apis[] = {{19, 3, "VioWrtTTY"}};
 
 typedef struct os2_imported {
     const os2_api *api;
@@ -88,6 +98,9 @@ typedef struct os2_block {
 struct xxemul_os2 {
     xxemul *emulator;
     uint32_t module_flags;
+    uint32_t signal_focus_count;
+    int pm_anchor_active;
+    uint32_t pm_queue_handle, pm_queue_generation;
     uint32_t arena, stack_begin, stack_top, heap_end;
     int started, executed, exit_code;
     char working_directory[4096];
@@ -104,6 +117,9 @@ struct xxemul_os2 {
     struct { uint8_t used; uint16_t posts; } events[OS2_MUTEX_COUNT];
     uint32_t tls_used;
     uint8_t tls_lengths[32];
+    struct { uint32_t address; uint8_t order; } exit_handlers[64];
+    unsigned exit_handler_count;
+    int terminating;
     os2_block blocks[128];
     uint64_t elapsed_ms;
     uint8_t input_line[4096];
@@ -212,9 +228,22 @@ static const os2_api *os2_lookup_api(const char *module, const char *name, uint1
                 return os2_apis + i;
             }
         }
-    } else if ((os2_equal(module, "NLS") || os2_equal(module, "NLS.DLL")) &&
-               (name ? os2_equal(name, os2_query_dbcs_env.name) : ordinal == os2_query_dbcs_env.ordinal)) {
-        return &os2_query_dbcs_env;
+    } else if (os2_equal(module, "NLS") || os2_equal(module, "NLS.DLL")) {
+        for (size_t i = 0; i < sizeof(os2_nls_apis) / sizeof(os2_nls_apis[0]); ++i)
+            if (name ? os2_equal(name, os2_nls_apis[i].name) : ordinal == os2_nls_apis[i].ordinal)
+                return os2_nls_apis + i;
+    } else if (os2_equal(module, "PMWIN") || os2_equal(module, "PMWIN.DLL")) {
+        for (size_t i = 0; i < sizeof(os2_pm_apis) / sizeof(os2_pm_apis[0]); ++i)
+            if (name ? os2_equal(name, os2_pm_apis[i].name) : ordinal == os2_pm_apis[i].ordinal)
+                return os2_pm_apis + i;
+    } else if (os2_equal(module, "KBDCALLS") || os2_equal(module, "KBDCALLS.DLL")) {
+        for (size_t i = 0; i < sizeof(os2_kbd16_apis) / sizeof(os2_kbd16_apis[0]); ++i)
+            if (name ? os2_equal(name, os2_kbd16_apis[i].name) : ordinal == os2_kbd16_apis[i].ordinal)
+                return os2_kbd16_apis + i;
+    } else if (os2_equal(module, "VIOCALLS") || os2_equal(module, "VIOCALLS.DLL")) {
+        for (size_t i = 0; i < sizeof(os2_vio16_apis) / sizeof(os2_vio16_apis[0]); ++i)
+            if (name ? os2_equal(name, os2_vio16_apis[i].name) : ordinal == os2_vio16_apis[i].ordinal)
+                return os2_vio16_apis + i;
     }
     return NULL;
 }
@@ -804,11 +833,73 @@ unsupported:
     return OS2_INVALID_FUNCTION;
 }
 
+/* DosFlatToSel is an OS/2 register ABI: EAX is both input and output.
+ * Allocate/reuse a process-lifetime 64K data descriptor without disturbing
+ * selectors owned by the loader. */
+static unsigned os2_flat_to_selector(xxemul_os2 *process, xxemul_status *status)
+{
+    xxemul *emu = process->emulator;
+    uint32_t address = (uint32_t)emu->x86.gpr[XXEMUL_X86_RAX];
+    uint32_t base = address & UINT32_C(0xffff0000), count, free_slot = 0;
+    if (!address) return 0;
+    if (!emu->x86_segmented || !os2_memory(process, address, 1u)) goto unsupported;
+    count = (emu->dos_gdtr_limit + 1u) / 8u;
+    if (count > 8192u) count = 8192u;
+    for (uint32_t slot = count; slot > 1u;) {
+        uint8_t *d;
+        uint32_t candidate_base;
+        --slot;
+        d = os2_memory(process, emu->dos_gdtr_base + slot * 8u, 8u);
+        if (!d) goto unsupported;
+        if (!(d[5] & 0x80u)) {
+            static const uint8_t empty_descriptor[8] = {0};
+            if (!free_slot && memcmp(d, empty_descriptor, sizeof(empty_descriptor)) == 0) free_slot = slot;
+            continue;
+        }
+        candidate_base = (uint32_t)d[2] | ((uint32_t)d[3] << 8u) | ((uint32_t)d[4] << 16u) | ((uint32_t)d[7] << 24u);
+        if (d[5] == 0xf3u && d[0] == 0xffu && d[1] == 0xffu && d[6] == 0u && candidate_base == base)
+            return ((slot * 8u + 3u) << 16u) | (address & 0xffffu);
+    }
+    if (free_slot) {
+        uint8_t *d = os2_memory(process, emu->dos_gdtr_base + free_slot * 8u, 8u);
+        d[0] = 0xffu; d[1] = 0xffu; d[2] = (uint8_t)base; d[3] = (uint8_t)(base >> 8u);
+        d[4] = (uint8_t)(base >> 16u); d[5] = 0xf3u; d[6] = 0u; d[7] = (uint8_t)(base >> 24u);
+        return ((free_slot * 8u + 3u) << 16u) | (address & 0xffffu);
+    }
+unsupported:
+    snprintf(process->error, sizeof(process->error), "Unsupported OS/2 DosFlatToSel address or selector capacity");
+    *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    return 0;
+}
+
 static unsigned os2_api_call(xxemul_os2 *process, unsigned ordinal, const uint32_t *args, xxemul_status *status)
 {
     uint8_t *output, *other;
     os2_file *file;
     switch (ordinal) {
+        case 425: return os2_flat_to_selector(process, status);
+        case 716: /* WinCreateMsgQueue: only the documented default size. */
+            if (!process->pm_anchor_active || args[0] != OS2_PM_ANCHOR_HANDLE || process->pm_queue_handle) return 0u;
+            if (args[1]) {
+                snprintf(process->error, sizeof(process->error), "Unsupported OS/2 WinCreateMsgQueue nondefault queue size");
+                *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                return 0u;
+            }
+            if (++process->pm_queue_generation > 0xffffu) process->pm_queue_generation = 1u;
+            process->pm_queue_handle = OS2_PM_QUEUE_BASE | process->pm_queue_generation;
+            return process->pm_queue_handle;
+        case 726: /* Only the creating thread owns this message queue. */
+            if (!process->pm_queue_handle || args[0] != process->pm_queue_handle) return 0u;
+            process->pm_queue_handle = 0u;
+            return 1u;
+        case 763: /* WinInitialize: one anchor for the current emulated thread. */
+            if (args[0] || process->pm_anchor_active) return 0u;
+            process->pm_anchor_active = 1;
+            return OS2_PM_ANCHOR_HANDLE;
+        case 888: /* WinTerminate: release only this thread's valid anchor. */
+            if (args[0] != OS2_PM_ANCHOR_HANDLE || !process->pm_anchor_active || process->pm_queue_handle) return 0u;
+            process->pm_anchor_active = 0;
+            return 1u;
         case 454: { /* The documented 32-DWORD OS/2 per-thread area. */
             uint32_t mask, index, count = args[0];
             if (!count || count > 8u) return OS2_INVALID_PARAMETER;
@@ -844,6 +935,23 @@ static unsigned os2_api_call(xxemul_os2 *process, unsigned ordinal, const uint32
             if (!output || !os2_memory(process, args[1], 8u)) return OS2_INVALID_ADDRESS;
             memset(output, 0, args[0]);
             return OS2_OK;
+        case 7: { /* Default virtual CP437; see xxemul_os2_country.h. */
+            const uint8_t *country = os2_memory(process, args[1], 8u);
+            uint8_t mapping[256];
+            if (!country) return OS2_INVALID_ADDRESS;
+            output = os2_memory(process, args[2], args[0]);
+            if (!output) return OS2_INVALID_ADDRESS;
+            if ((os2_get32(country) != 0u && os2_get32(country) != 1u) ||
+                (os2_get32(country + 4u) != 0u && os2_get32(country + 4u) != 437u)) goto unsupported_mapcase;
+            xxemul_os2_country_virtual_cp437(mapping);
+            for (uint32_t i = 0; i < args[0]; ++i)
+                output[i] = mapping[output[i]];
+            return OS2_OK;
+        unsupported_mapcase:
+            snprintf(process->error, sizeof(process->error), "Unsupported OS/2 DosMapCase country or code page");
+            *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            return OS2_INVALID_FUNCTION;
+        }
         case 209: return os2_file_limit(process, args[0]);
         case 212: /* No popup delivery for console processes. */
         case 232: /* One guest thread only. */
@@ -885,14 +993,45 @@ static unsigned os2_api_call(xxemul_os2 *process, unsigned ordinal, const uint32
         }
         case 378: /* PM applications cannot acquire signal-exception focus. */
             if ((process->module_flags & 0x300u) == 0x300u) return OS2_INVALID_PROCID;
-            /* Console focus requires a signal-delivery model, not yet present. */
-            snprintf(process->error, sizeof(process->error), "Unsupported OS/2 import DOSCALLS!DosSetSignalExceptionFocus for a console process");
-            *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            return OS2_INVALID_FUNCTION;
+            if (args[0] > 1u) return OS2_INVALID_FUNCTION;
+            output = os2_memory(process, args[1], 4u);
+            if (!output) return OS2_INVALID_ADDRESS;
+            if (args[0]) {
+                if (process->signal_focus_count == UINT32_MAX) return OS2_NESTING_TOO_DEEP;
+                ++process->signal_focus_count;
+            } else {
+                if (!process->signal_focus_count) return OS2_ALREADY_RESET;
+                --process->signal_focus_count;
+            }
+            /* Focus ownership is tracked for the single guest process. Host
+             * Ctrl-C / Ctrl-Break signal-to-guest delivery is not implemented. */
+            os2_put32(output, process->signal_focus_count);
+            return OS2_OK;
         case 234:
             process->exit_code = (int)args[1];
             *status = XXEMUL_STATUS_HALTED;
             return OS2_OK;
+        case 296: { /* DosExitList management; EXLST_EXIT is dispatched below. */
+            unsigned action = args[0] & 0xffu;
+            if (args[0] & 0xffff0000u) return OS2_INVALID_DATA;
+            if (action == 1u) {
+                if (!args[1] || !os2_memory(process, args[1], 1u)) return OS2_INVALID_DATA;
+                if (process->exit_handler_count == 64u) return OS2_NOT_ENOUGH_MEMORY;
+                process->exit_handlers[process->exit_handler_count].address = args[1];
+                process->exit_handlers[process->exit_handler_count++].order = (uint8_t)(args[0] >> 8u);
+                return OS2_OK;
+            }
+            if (args[0] != 2u) return OS2_INVALID_FUNCTION;
+            for (unsigned i = process->exit_handler_count; i > 0u; --i) {
+                if (process->exit_handlers[i - 1u].address == args[1]) {
+                    --process->exit_handler_count;
+                    memmove(&process->exit_handlers[i - 1u], &process->exit_handlers[i],
+                            (process->exit_handler_count - (i - 1u)) * sizeof(process->exit_handlers[0]));
+                    return OS2_OK;
+                }
+            }
+            return OS2_INVALID_DATA;
+        }
         case 254:
             file = os2_handle(process, args[0]);
             if (!file) return OS2_INVALID_HANDLE;
@@ -1054,14 +1193,143 @@ static const os2_imported *os2_find_thunk(const xxemul_os2 *process, uint64_t ad
     return process->imports + offset / OS2_THUNK_STRIDE;
 }
 
+/* Translate an OS/2 far pointer without changing the guest's data segment. */
+static uint8_t *os2_far_memory(xxemul_os2 *process, uint16_t selector, uint16_t offset, size_t size, int write)
+{
+    xxemul *emu = process->emulator;
+    xxemul_x86_segment_cache saved = emu->dos_segments[XXEMUL_X86_DS], segment;
+    uint16_t saved_selector = emu->x86.segment[XXEMUL_X86_DS];
+    xxemul_status rc = xxemul_x86_load_segment(emu, XXEMUL_X86_DS, selector);
+    segment = emu->dos_segments[XXEMUL_X86_DS];
+    emu->dos_segments[XXEMUL_X86_DS] = saved;
+    emu->x86.segment[XXEMUL_X86_DS] = saved_selector;
+    if (rc != XXEMUL_STATUS_OK || !(selector & ~3u) || !(segment.access & 0x80u) ||
+        (write && ((segment.access & 8u) || !(segment.access & 2u))) ||
+        (segment.access & 0x0cu) == 0x04u || offset > segment.limit ||
+        (size && size - 1u > (size_t)(segment.limit - offset)) ||
+        (uint64_t)segment.base + offset + size > UINT32_MAX + UINT64_C(1)) return NULL;
+    return os2_memory(process, segment.base + offset, size);
+}
+
+static int os2_is_16bit_api(const os2_api *api)
+{
+    return api == &os2_kbd16_apis[0] || api == &os2_vio16_apis[0];
+}
+
+/* A 16:16 far Pascal call has IP, CS, then rightmost-first 16-bit
+ * arguments. Both APIs below have two words and one far pointer (8 bytes).
+ * Validate the entire frame and return selector before consuming input. */
+static xxemul_status os2_dispatch_16bit(xxemul_os2 *process, const os2_imported *thunk, xxemul_step_info *info)
+{
+    xxemul *emu = process->emulator;
+    xxemul_x86_segment_cache ss = emu->dos_segments[XXEMUL_X86_SS];
+    xxemul_x86_segment_cache old_cs = emu->dos_segments[XXEMUL_X86_CS], return_cs;
+    uint16_t old_selector = emu->x86.segment[XXEMUL_X86_CS];
+    xxemul_mode old_mode = emu->mode;
+    uint32_t sp = (uint32_t)emu->x86.gpr[XXEMUL_X86_RSP];
+    uint64_t linear, next_linear;
+    const uint8_t *frame;
+    uint8_t *data = NULL;
+    uint16_t ip, cs, handle, value, off, selector, result = OS2_OK;
+    xxemul_status rc;
+    if (!ss.valid || !(ss.access & 0x80u) || (ss.access & 0x0cu) == 0x04u) return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (!(ss.flags & 4u)) sp &= 0xffffu;
+    if (sp > ss.limit || 11u > ss.limit - sp ||
+        (!(ss.flags & 4u) && sp > 0x10000u - 12u) ||
+        xxemul_x86_linear_address(emu, XXEMUL_X86_SS, sp, &linear) != XXEMUL_STATUS_OK || linear > UINT32_MAX)
+        return XXEMUL_STATUS_ADDRESS_FAULT;
+    frame = os2_memory(process, (uint32_t)linear, 12u);
+    if (!frame) return XXEMUL_STATUS_ADDRESS_FAULT;
+    ip = (uint16_t)(frame[0] | ((uint16_t)frame[1] << 8u));
+    cs = (uint16_t)(frame[2] | ((uint16_t)frame[3] << 8u));
+    handle = (uint16_t)(frame[4] | ((uint16_t)frame[5] << 8u));
+    value = (uint16_t)(frame[6] | ((uint16_t)frame[7] << 8u));
+    off = (uint16_t)(frame[8] | ((uint16_t)frame[9] << 8u));
+    selector = (uint16_t)(frame[10] | ((uint16_t)frame[11] << 8u));
+    rc = xxemul_x86_load_segment(emu, XXEMUL_X86_CS, cs);
+    return_cs = emu->dos_segments[XXEMUL_X86_CS];
+    emu->dos_segments[XXEMUL_X86_CS] = old_cs;
+    emu->x86.segment[XXEMUL_X86_CS] = old_selector;
+    emu->mode = old_mode;
+    if (rc != XXEMUL_STATUS_OK || ip > return_cs.limit) return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (thunk->api == &os2_kbd16_apis[0]) {
+        if (handle) result = 439u; /* ERROR_KBD_INVALID_HANDLE */
+        else if (value > 1u) result = 375u; /* ERROR_KBD_INVALID_IOWAIT */
+        else if (!(data = os2_far_memory(process, selector, off, 10u, 1))) return XXEMUL_STATUS_ADDRESS_FAULT;
+        else if (!emu->key_count && !value) return XXEMUL_STATUS_INPUT_REQUIRED;
+        else {
+            memset(data, 0, 10u);
+            if (emu->key_count) {
+                uint16_t key = emu->key_queue[emu->key_head];
+                data[0] = (uint8_t)key; data[1] = (uint8_t)(key >> 8u); data[2] = 0x40u;
+                if ((data[0] == 0u || data[0] == 0xe0u) && data[1]) data[2] |= 0x02u;
+                os2_put32(data + 6u, (uint32_t)process->elapsed_ms);
+                emu->key_head = (uint8_t)((emu->key_head + 1u) % (sizeof(emu->key_queue) / sizeof(emu->key_queue[0])));
+                --emu->key_count;
+            }
+        }
+    } else {
+        if (handle) result = 436u; /* ERROR_VIO_INVALID_HANDLE */
+        else if (value && !(data = os2_far_memory(process, selector, off, value, 0))) return XXEMUL_STATUS_ADDRESS_FAULT;
+        else if (value && !xxemul_emit_output(emu, 1, data, value)) result = OS2_WRITE_FAULT;
+    }
+    rc = xxemul_x86_load_segment(emu, XXEMUL_X86_CS, cs);
+    if (rc != XXEMUL_STATUS_OK) return rc;
+    emu->x86.ip = ip;
+    if (ss.flags & 4u) emu->x86.gpr[XXEMUL_X86_RSP] = sp + 12u;
+    else emu->x86.gpr[XXEMUL_X86_RSP] = (emu->x86.gpr[XXEMUL_X86_RSP] & ~UINT64_C(0xffff)) | ((sp + 12u) & 0xffffu);
+    emu->x86.gpr[XXEMUL_X86_RAX] = (emu->x86.gpr[XXEMUL_X86_RAX] & ~UINT64_C(0xffff)) | result;
+    if (info) {
+        info->size = 1u;
+        if (xxemul_get_current_address(emu, &next_linear) == XXEMUL_STATUS_OK) info->next_address = next_linear;
+    }
+    return XXEMUL_STATUS_OK;
+}
+
+/* A normal 32-bit process exit runs callbacks in ascending order, with the
+ * newest registration first when orders tie. Segmented callback transitions
+ * need a selector switch, so stop explicitly rather than calling incorrectly. */
+static xxemul_status os2_next_exit_handler(xxemul_os2 *process, xxemul_step_info *info)
+{
+    xxemul *emulator = process->emulator;
+    uint64_t cs_base, ss_base;
+    uint8_t *frame;
+    unsigned best = 0;
+    if (!process->exit_handler_count) return XXEMUL_STATUS_HALTED;
+    if (xxemul_x86_get_segment_base(emulator, XXEMUL_X86_CS, &cs_base) != XXEMUL_STATUS_OK ||
+        xxemul_x86_get_segment_base(emulator, XXEMUL_X86_SS, &ss_base) != XXEMUL_STATUS_OK || cs_base || ss_base ||
+        (emulator->x86_segmented &&
+         (!(emulator->dos_segments[XXEMUL_X86_CS].flags & 4u) || !(emulator->dos_segments[XXEMUL_X86_SS].flags & 4u)))) {
+        snprintf(process->error, sizeof(process->error), "Unsupported OS/2 segmented exit-list callback");
+        return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    }
+    frame = os2_memory(process, process->stack_top - 8u, 8u);
+    if (!frame) return XXEMUL_STATUS_ADDRESS_FAULT;
+    for (unsigned i = 1u; i < process->exit_handler_count; ++i)
+        if (process->exit_handlers[i].order <= process->exit_handlers[best].order) best = i;
+    emulator->x86.ip = process->exit_handlers[best].address;
+    --process->exit_handler_count;
+    memmove(&process->exit_handlers[best], &process->exit_handlers[best + 1u],
+            (process->exit_handler_count - best) * sizeof(process->exit_handlers[0]));
+    os2_put32(frame, process->arena); /* Unexpected RET is diagnosed at the sentinel. */
+    os2_put32(frame + 4u, 0u);       /* TC_EXIT: normal process termination. */
+    emulator->x86.gpr[XXEMUL_X86_RSP] = process->stack_top - 8u;
+    if (info) info->next_address = emulator->x86.ip;
+    return XXEMUL_STATUS_OK;
+}
+
 int xxemul_os2_try_step(xxemul_os2 *process, xxemul_step_info *info, xxemul_status *status)
 {
     xxemul *emulator = process->emulator;
-    uint64_t ip = emulator->x86.ip;
+    uint64_t ip = 0, stack_linear = 0, next_linear = 0;
     const os2_imported *thunk;
     uint32_t sp, return_ip, arguments[8], result;
     const uint8_t *stack;
 
+    if (xxemul_get_current_address(emulator, &ip) != XXEMUL_STATUS_OK) {
+        *status = XXEMUL_STATUS_ADDRESS_FAULT;
+        return 1;
+    }
     if (!process->started) {
         snprintf(process->error, sizeof(process->error), "Start the OS/2 process before execution");
         *status = XXEMUL_STATUS_INVALID_ARGUMENT;
@@ -1069,29 +1337,79 @@ int xxemul_os2_try_step(xxemul_os2 *process, xxemul_step_info *info, xxemul_stat
     }
     process->executed = 1;
     if (ip == process->arena) {
+        if (process->terminating) {
+            snprintf(process->error, sizeof(process->error), "OS/2 exit-list callback returned without EXLST_EXIT");
+            *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            return 1;
+        }
         process->exit_code = (int)(uint32_t)emulator->x86.gpr[XXEMUL_X86_RAX];
-        *status = XXEMUL_STATUS_HALTED;
-        if (info) info->address = info->next_address = ip;
+        process->terminating = 1;
+        *status = os2_next_exit_handler(process, info);
+        if (info) {
+            info->address = ip;
+            if (*status != XXEMUL_STATUS_OK) info->next_address = ip;
+        }
         return 1;
     }
     thunk = os2_find_thunk(process, ip);
     if (!thunk) return 0;
     if (info) info->address = info->next_address = ip;
+    if (thunk->api && os2_is_16bit_api(thunk->api) && emulator->x86_segmented &&
+        emulator->dos_segments[XXEMUL_X86_CS].valid && !(emulator->dos_segments[XXEMUL_X86_CS].flags & 4u)) {
+        *status = os2_dispatch_16bit(process, thunk, info);
+        return 1;
+    }
+    if (thunk->api && os2_is_16bit_api(thunk->api)) {
+        snprintf(process->error, sizeof(process->error), "OS/2 16-bit import %s requires a far 16-bit call", thunk->label);
+        *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        return 1;
+    }
+    if (emulator->x86_segmented &&
+        (!emulator->dos_segments[XXEMUL_X86_CS].valid ||
+         !(emulator->dos_segments[XXEMUL_X86_CS].flags & 4u) ||
+         !emulator->dos_segments[XXEMUL_X86_SS].valid ||
+         !(emulator->dos_segments[XXEMUL_X86_SS].flags & 4u))) {
+        snprintf(process->error, sizeof(process->error), "Unsupported 16-bit OS/2 import %s", thunk->label);
+        *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        return 1;
+    }
     if (!thunk->api) {
         snprintf(process->error, sizeof(process->error), "Unsupported OS/2 import %s", thunk->label);
         *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         return 1;
     }
     sp = (uint32_t)emulator->x86.gpr[XXEMUL_X86_RSP];
-    stack = os2_memory(process, sp, (thunk->api->arguments + 1u) * 4u);
+    if (emulator->x86_segmented) {
+        const xxemul_x86_segment_cache *ss = &emulator->dos_segments[XXEMUL_X86_SS];
+        uint64_t upper = ss->limit, bytes = (thunk->api->arguments + 1u) * 4u;
+        if ((ss->access & 0x1cu) == 0x14u) {
+            if (sp <= upper) { *status = XXEMUL_STATUS_ADDRESS_FAULT; return 1; }
+            upper = UINT32_MAX;
+        }
+        if (sp > upper || bytes - 1u > upper - sp) { *status = XXEMUL_STATUS_ADDRESS_FAULT; return 1; }
+    }
+    if (xxemul_x86_linear_address(emulator, XXEMUL_X86_SS, sp, &stack_linear) != XXEMUL_STATUS_OK || stack_linear > UINT32_MAX) {
+        *status = XXEMUL_STATUS_ADDRESS_FAULT;
+        return 1;
+    }
+    stack = os2_memory(process, (uint32_t)stack_linear, (thunk->api->arguments + 1u) * 4u);
     if (!stack || sp > UINT32_MAX - 4u) {
         *status = XXEMUL_STATUS_ADDRESS_FAULT;
         return 1;
     }
     return_ip = os2_get32(stack);
     for (unsigned i = 0; i < thunk->api->arguments; ++i) arguments[i] = os2_get32(stack + (i + 1u) * 4u);
+    if (thunk->api->ordinal == 296u && arguments[0] == 3u && process->terminating) {
+        *status = os2_next_exit_handler(process, info);
+        return 1;
+    }
     *status = XXEMUL_STATUS_OK;
     result = os2_api_call(process, thunk->api->ordinal, arguments, status);
+    if (*status == XXEMUL_STATUS_HALTED && thunk->api->ordinal == 234u && process->exit_handler_count) {
+        process->terminating = 1;
+        *status = os2_next_exit_handler(process, info);
+        return 1;
+    }
     if (*status != XXEMUL_STATUS_INPUT_REQUIRED && *status != XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION) {
         /* OS/2 _System is caller-cleanup, like cdecl. */
         emulator->x86.gpr[XXEMUL_X86_RSP] = sp + 4u;
@@ -1099,7 +1417,7 @@ int xxemul_os2_try_step(xxemul_os2 *process, xxemul_step_info *info, xxemul_stat
         if (*status != XXEMUL_STATUS_HALTED) emulator->x86.ip = return_ip;
         if (info) {
             info->size = 1u;
-            info->next_address = emulator->x86.ip;
+            if (xxemul_get_current_address(emulator, &next_linear) == XXEMUL_STATUS_OK) info->next_address = next_linear;
         }
     }
     return 1;
