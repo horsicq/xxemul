@@ -79,15 +79,36 @@ static xxemul_status lx_enable_segmented(lx_fixups *fixups, xxemul *emulator)
     const xx_lx *image = fixups->input->image;
     uint8_t *gdt = emulator->region_data + (fixups->gdt - emulator->region_address);
     uint8_t *ldt = gdt + LX_GDT_SIZE;
+    uint8_t tile_type[LX_LDT_SIZE / 8u] = {0};
     if (fixups->segmented) return XXEMUL_STATUS_OK;
     if (lx_object_slot(image, image->object_count, true) >= LX_GDT_SIZE / 8u) return XXEMUL_STATUS_UNSUPPORTED_SEGMENTED_IMAGE;
+    /* A tiled selector has one descriptor for an entire 64 KiB window.
+     * Mixed code and data objects in the same window cannot be represented
+     * by one descriptor and must not silently acquire the wrong access. */
+    for (uint32_t i = 0; i < image->object_count; ++i) {
+        const xx_linear_object *obj = &image->objects[i];
+        uint64_t end = (uint64_t)obj->base_address + obj->virtual_size;
+        uint32_t first, last;
+        uint8_t type = (obj->flags & LX_OBJECT_EXECUTE) ? 1u : 2u;
+        if (!obj->virtual_size || obj->base_address >= 0x20000000u) continue;
+        if (end > 0x20000000u) end = 0x20000000u;
+        first = obj->base_address >> 16u;
+        last = (uint32_t)((end - 1u) >> 16u);
+        for (uint32_t slot = first; slot <= last; ++slot) {
+            if (tile_type[slot] && tile_type[slot] != type) return XXEMUL_STATUS_UNSUPPORTED_SEGMENTED_IMAGE;
+            tile_type[slot] = type;
+        }
+    }
     memset(gdt, 0, LX_GDT_SIZE);
     /* OS/2's 16:16 tiled aliases address the first 512 MiB in 64 KiB
      * windows. LDT slots are distinct from the per-object GDT selectors. */
     for (uint32_t slot = 0; slot < LX_LDT_SIZE / 8u; ++slot)
-        lx_descriptor(ldt + slot * 8u, slot << 16u, 0xffffu, 0xf3u, false);
+        lx_descriptor(ldt + slot * 8u, slot << 16u, 0xffffu, tile_type[slot] == 1u ? 0xfbu : 0xf3u, false);
     lx_descriptor(gdt + 3u * 8u, 0u, UINT32_MAX, 0xfbu, true);
     lx_descriptor(gdt + 4u * 8u, 0u, UINT32_MAX, 0xf3u, true);
+    /* Some OS/2 programs use the conventional flat 32-bit code selector
+     * directly when returning from 16-bit code. */
+    lx_descriptor(gdt + 11u * 8u, 0u, UINT32_MAX, 0xfbu, true);
     /* A 16-bit import selector covers the OS/2 thunk area. The runtime must
      * diagnose these calls until their far-call ABIs are implemented. */
     lx_descriptor(gdt + 5u * 8u, fixups->gdt + LX_GDT_SIZE + LX_LDT_SIZE, 0xffffu, 0xfbu, false);
