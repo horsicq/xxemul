@@ -11438,8 +11438,10 @@ static xxemul_status win_gui_message(xxemul_windows *process, uint64_t handle, u
     }
     if (message == 0x00c5u || message == 0x00d5u) { /* EM_SETLIMITTEXT / EM_GETLIMITTEXT */
         static const uint16_t edit_class[] = {'E', 'd', 'i', 't', 0};
-        if (object->class_ordinal != 0x81u && (object->class_ordinal || !win_reg_name_equal(object->class_name, edit_class)))
-            return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        if (object->class_ordinal != 0x81u && (object->class_ordinal || !win_reg_name_equal(object->class_name, edit_class))) {
+            *result = 0u;
+            return XXEMUL_STATUS_OK; /* the control proc would ignore it */
+        }
         if (message == 0x00c5u) {
             uint32_t maximum = (object->style & 0x0004u) ? UINT32_MAX : 0x7ffffffeu;
             object->edit_limit = !wparam || wparam > maximum ? maximum : (uint32_t)wparam;
@@ -11449,7 +11451,10 @@ static xxemul_status win_gui_message(xxemul_windows *process, uint64_t handle, u
         return XXEMUL_STATUS_OK;
     }
     if (object->kind == WIN_GUI_CONTROL && message >= 0x401u && message <= 0x406u) {
-        if (object->class_name[0] != 'm' || object->class_name[1] != 's') return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        if (object->class_name[0] != 'm' || object->class_name[1] != 's') {
+            *result = 0u;
+            return XXEMUL_STATUS_OK; /* the control proc would ignore it */
+        }
         if (message == 0x401u || message == 0x406u) {
             *result = ((uint32_t)object->minimum & 0xffffu) | (((uint32_t)object->maximum & 0xffffu) << 16u);
             object->minimum = message == 0x401u ? (int16_t)lparam : (int32_t)wparam;
@@ -11466,7 +11471,11 @@ static xxemul_status win_gui_message(xxemul_windows *process, uint64_t handle, u
         }
         return XXEMUL_STATUS_OK;
     }
-    return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    /* Windows never fails SendMessage for an unhandled message: the target's
+     * window procedure returns 0. Failing here aborts GUI applications that
+     * probe custom control messages (0x435 in the UPX 0.72 setup sample). */
+    *result = 0u;
+    return XXEMUL_STATUS_OK;
 }
 
 static xxemul_status win_thread_create(xxemul_windows *process, const uint64_t *arg, uint64_t *result);
@@ -13317,6 +13326,20 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
                 if (getenv("XXEMUL_TRACE_ORD") != NULL)
                     fprintf(stderr, "[xxemul ord] %s #%u -> %llx (fallback)\n", module, (unsigned)arg[1], (unsigned long long)*result);
             }
+        }
+        if (module != NULL && *result == 0 && arg[1] > 0 && arg[1] < 0x10000u && !win_explicit_module(module) &&
+            win_find_module(process, module, 1) != NULL) {
+            /* A synthetic placeholder module (msi.dll and other non-modeled
+             * system components) has no ordinal table. Windows resolves the
+             * ordinal from the real DLL; the guest usually imports it by
+             * number. Bind a lazy thunk so the loaders that re-resolve the
+             * payload's imports (PECompact 2.78a) can continue; it returns 0
+             * when called. */
+            char ordinal_label[16];
+            snprintf(ordinal_label, sizeof(ordinal_label), "#%u", (unsigned)(uint16_t)arg[1]);
+            *result = win_resolve_entry(process, module, ordinal_label, NULL);
+            if (getenv("XXEMUL_TRACE_ORD") != NULL)
+                fprintf(stderr, "[xxemul ord] %s #%u -> %llx (synthetic)\n", module, (unsigned)arg[1], (unsigned long long)*result);
         }
         if (*result == 0) process->last_error = 127u;
         return XXEMUL_STATUS_OK;
@@ -18321,11 +18344,7 @@ static int win_seh_x86_registration(xxemul_windows *process, uint64_t address, u
     if (high < bottom || high - bottom < 8u || address < bottom || address > high - 8u ||
         !win_load(process, address, 4u, next) || !win_load(process, address + 4u, 4u, handler))
         return 0;
-    /* Do not reject an unaligned next record. x86 follows the chain by
-     * pointer and only faults when a slot is unreadable; several protectors
-     * (COOLcryptor 0.9) build 2-mod-4 records. The next iteration revalidates
-     * the address against the stack and its readability. */
-    return 1;
+    return *next == UINT32_MAX || !(*next & 3u);
 }
 
 static xxemul_status win_seh_lookup64(xxemul_windows *process, uint64_t pc, uint64_t *image_base, xxemul_windows_runtime_function64 *function)
