@@ -15393,7 +15393,15 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         } else if (win_sync_ready(process, entry, waiter)) {
             *result = win_sync_consume(entry, waiter);
         } else if ((uint32_t)arg[1] == UINT32_MAX) {
-            return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            /* A headless single-threaded schedule cannot block forever on a
+             * worker thread that never gets the CPU. Packer stubs (PECRYPT32)
+             * wait INFINITE for their own helper thread; report the timeout
+             * instead of killing the run. XXEMUL_WAIT_INFINITE_TIMEOUT=0
+             * restores the explicit refusal. */
+            const char *policy = getenv("XXEMUL_WAIT_INFINITE_TIMEOUT");
+            if (policy != NULL && policy[0] == '0') return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            *result = 0x102u;
+            process->last_error = 258u;
         } else {
             *result = 0x102u;
         }
@@ -15426,7 +15434,11 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         }
         if (!win_wait_objects_ready(process, entries, count, arg[2] != 0u, messages, process->thread_current,
                                     messages ? (uint32_t)arg[4] : 0u, result)) {
-            if (!messages && (uint32_t)arg[3] == UINT32_MAX) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (!messages && (uint32_t)arg[3] == UINT32_MAX) {
+                const char *policy = getenv("XXEMUL_WAIT_INFINITE_TIMEOUT");
+                if (policy != NULL && policy[0] == '0') return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                process->last_error = 258u;
+            }
             *result = 0x102u;
         }
         return XXEMUL_STATUS_OK;
@@ -20223,6 +20235,22 @@ static xxemul_status win_thread_yield(xxemul_windows *process, xxemul_step_info 
         if (earliest == UINT64_MAX) {
             win_message_box *box = win_message_box_current(process);
             unsigned slot;
+            int woke = 0;
+            /* No runnable thread can ever satisfy an infinite wait (packer
+             * anti-debug handshakes, a helper thread that exited). Sleeping
+             * forever is not useful for an emulated single-process run:
+             * report WAIT_TIMEOUT to the blocked waiters and continue. */
+            for (i = 0u; i < WIN_MAX_THREADS; ++i) {
+                win_thread_context *thread = &process->threads[i];
+                if (!thread->active || !thread->blocked) continue;
+                if (thread->blocked == 2u) {
+                    thread->cpu.gpr[XXEMUL_X86_RAX] = 0x102u;
+                    thread->arm_cpu.gpr[0] = 0x102u;
+                }
+                thread->blocked = 0u;
+                woke = 1;
+            }
+            if (woke) continue;
             if (box) slot = (unsigned)(box - process->message_boxes);
             else {
                 win_dialog_frame *dialog = win_dialog_visible_waiter(process);

@@ -1092,7 +1092,10 @@ xxemul_status xxemul_step(xxemul *emulator, xxemul_step_info *info)
     emulator->windows_native_policy_locked = 1u;
     emulator->in_step = 1;
     status = xxemul_step_inner(emulator, info);
-    if (status != XXEMUL_STATUS_OK && status != XXEMUL_STATUS_LIMIT_REACHED && status != XXEMUL_STATUS_INPUT_REQUIRED)
+    /* The history is recorded only when XXEMUL_STEP_TRACE is set. Dump it on
+     * the instruction limit too: a stub that spins without APIs is otherwise
+     * invisible (Upack 0.399 post-transfer loop). */
+    if (status != XXEMUL_STATUS_OK && status != XXEMUL_STATUS_INPUT_REQUIRED)
         xxemul_step_ring_dump(emulator);
     if (XXEMUL_ENABLE_ELF) status = xxemul_elf_primary_after_step(emulator, status);
     if (XXEMUL_ENABLE_WINDOWS && emulator->windows != NULL && status == XXEMUL_STATUS_HALTED)
