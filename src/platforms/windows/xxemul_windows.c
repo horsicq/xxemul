@@ -203,7 +203,7 @@ typedef struct win_tls_image {
 } win_tls_image;
 
 typedef struct win_module {
-    char name[48];
+    char name[96];
     uint8_t *canonical_file;
     size_t canonical_file_size;
     uint64_t base;
@@ -14754,11 +14754,18 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         char message[1024], caption[256], line[1320];
         size_t index, length;
         int wide = win_suffix(name, "W");
-        /* This inherited headless service has no window/message pump. Do not
-         * silently omit a registered current-thread hook's real callbacks. */
+        /* This headless message box has no message pump, so message-filter and
+         * CBT hooks are not delivered while it is up. Refusing the box aborted
+         * applications that install a hook and then report an error (UPX 1.01
+         * War.exe uses a WH_CBT hook before MessageBoxA). Show the box and
+         * note the skipped callbacks; the hook stays registered for later
+         * window/message APIs that do deliver it. */
         for (index = 0; index < WIN_HOOK_SLOTS; index++) {
             const win_hook_record *hook = &process->hooks.records[index];
-            if (hook->allocated && hook->enabled && hook->owner_id == process->threads[process->thread_current].id) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (hook->allocated && hook->enabled && hook->owner_id == process->threads[process->thread_current].id) {
+                if (win_trace_enabled()) fprintf(stderr, "[xxemul MessageBox] thread hook %d not delivered\n", (int)hook->id);
+                break;
+            }
         }
         if (process->device_enabled) return win_message_box_begin(process, arg, wide);
         message[0] = '\0';

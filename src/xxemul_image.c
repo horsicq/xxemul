@@ -4,15 +4,40 @@
 #include "platforms/win16/xxemul_win16.h"
 
 #include <limits.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define XXEMUL_IMAGE_STACK_SIZE (1024u * 1024u)
 #define XXEMUL_PE_ARENA_SIZE (32u * 1024u * 1024u)
 /* Mapped memory includes runtime arenas and stack as well as file segments.
  * Packed Darwin ARM64 reserves 16 + 128 + 32 + 1 MiB; retain a separate,
- * smaller file-input bound so the runtime budget cannot enlarge file reads. */
-#define XXEMUL_IMAGE_MAX_REGION_SIZE (256u * 1024u * 1024u)
-#define XXEMUL_IMAGE_MAX_FILE_SIZE (128u * 1024u * 1024u)
+ * smaller file-input bound so the runtime budget cannot enlarge file reads.
+ * Packer corpora contain 100-670 MB installers whose mapped image must fit in
+ * the 32-bit address space; the defaults cover them and can be lowered for
+ * smaller hosts with XXEMUL_IMAGE_MAX_MB / XXEMUL_REGION_MAX_MB. */
+#define XXEMUL_IMAGE_DEFAULT_MAX_FILE_MB 1024u
+#define XXEMUL_IMAGE_DEFAULT_MAX_REGION_MB 2048u
+
+static uint64_t xxemul_image_limit_mb(const char *name, uint64_t fallback_mb)
+{
+    const char *value = getenv(name);
+    char *end = NULL;
+    unsigned long long mb;
+    if (value == NULL || value[0] == '\0') return fallback_mb * UINT64_C(1024) * UINT64_C(1024);
+    mb = strtoull(value, &end, 10);
+    if (end == value || *end != '\0' || mb == 0u || mb > 4096u) return fallback_mb * UINT64_C(1024) * UINT64_C(1024);
+    return (uint64_t)mb * UINT64_C(1024) * UINT64_C(1024);
+}
+
+static uint64_t xxemul_image_max_file_size(void)
+{
+    return xxemul_image_limit_mb("XXEMUL_IMAGE_MAX_MB", XXEMUL_IMAGE_DEFAULT_MAX_FILE_MB);
+}
+
+static uint64_t xxemul_image_max_region_size(void)
+{
+    return xxemul_image_limit_mb("XXEMUL_REGION_MAX_MB", XXEMUL_IMAGE_DEFAULT_MAX_REGION_MB);
+}
 
 xxemul *xxemul_image_allocate(xxemul_arch arch, xxemul_mode mode, uint64_t base, uint64_t image_span, uint64_t entry, int unix_stack, xxemul_status *status)
 {
@@ -21,8 +46,9 @@ xxemul *xxemul_image_allocate(xxemul_arch arch, xxemul_mode mode, uint64_t base,
     uint64_t stack_top;
     xxemul *emulator;
 
-    if (!unix_stack && image_span <= XXEMUL_IMAGE_MAX_REGION_SIZE - XXEMUL_PE_ARENA_SIZE) extra = XXEMUL_PE_ARENA_SIZE;
-    if (image_span == 0u || image_span > XXEMUL_IMAGE_MAX_REGION_SIZE - extra || base > UINT64_MAX - image_span - extra) {
+    uint64_t max_region = xxemul_image_max_region_size();
+    if (!unix_stack && image_span <= max_region - XXEMUL_PE_ARENA_SIZE) extra = XXEMUL_PE_ARENA_SIZE;
+    if (image_span == 0u || image_span > max_region - extra || base > UINT64_MAX - image_span - extra) {
         *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
         return NULL;
     }
@@ -180,7 +206,7 @@ xxemul *xxemul_create_image_file_at(xxemul_image_format format, const char *path
         return NULL;
     }
     size = xx_io_total_size(io);
-    if (size <= 0 || size > XXEMUL_IMAGE_MAX_FILE_SIZE) {
+    if (size <= 0 || size > (int64_t)xxemul_image_max_file_size()) {
         xx_io_close(io);
         *status = format == XXEMUL_IMAGE_AMIGA_HUNK ? XXEMUL_STATUS_INVALID_IMAGE : XXEMUL_STATUS_UNSUPPORTED_IMAGE;
         return NULL;
@@ -268,7 +294,7 @@ xxemul_status xxemul_dos_set_dpmi_memory(xxemul *emulator, uint32_t mib)
     uint32_t limit;
     if (!XXEMUL_ENABLE_MSDOS || !emulator || !emulator->dos_mode || emulator->mode != XXEMUL_MODE_X86_16 ||
         (emulator->dos_cr0 & 1u) || emulator->dos_dpmi_next_selector || emulator->in_step ||
-        !mib || mib > (XXEMUL_IMAGE_MAX_REGION_SIZE - XXEMUL_DPMI_HEAP_BASE) / mib_bytes) {
+        !mib || (uint64_t)mib * mib_bytes > xxemul_image_max_region_size() - XXEMUL_DPMI_HEAP_BASE) {
         return XXEMUL_STATUS_INVALID_ARGUMENT;
     }
     limit = XXEMUL_DPMI_HEAP_BASE + mib * mib_bytes;
