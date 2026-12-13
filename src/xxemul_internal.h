@@ -179,6 +179,7 @@ struct xxemul {
     xxemul_linux_process *linux_process;
     xxemul_darwin *darwin;
     xxemul_os2 *os2;
+    int os2_lx_descriptor_reservation;
     xxemul_win16 *win16;
     int halted;
     int dos_mode;

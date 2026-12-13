@@ -34,10 +34,17 @@ void xxemul_os2_lx_free_module_image(xxemul_os2_lx_module_image *image);
  * Segmented fixups require process-wide descriptors and are rejected here.
  * On failure object data is unchanged. Supply one guest address per object. */
 typedef xxemul_status (*xxemul_os2_lx_resolver)(void *context, const char *module,
-                                               const char *name, uint16_t ordinal, uint32_t *target);
+                                               const char *name, uint16_t ordinal, uint8_t source_type, uint32_t *target);
 xxemul_status xxemul_os2_lx_relocate_module(const uint8_t *bytes, size_t size,
     xxemul_os2_lx_module_image *module, const uint32_t *object_addresses, size_t address_count,
     xxemul_os2_lx_resolver resolve, void *context);
+
+/* Materialize and relocate a library into caller-reserved guest ranges.
+ * This does not initialize the library or reserve memory. No guest bytes are
+ * changed when validation, materialization, or relocation fails. */
+xxemul_status xxemul_os2_lx_map_module(xxemul *emulator, const uint8_t *bytes, size_t size,
+    const uint32_t *object_addresses, size_t address_count, xxemul_os2_lx_resolver resolve, void *context,
+    uint32_t *entry_address);
 
 /* Supply exactly one of name or a nonzero ordinal. An absent export returns
  * OK with *found false. Malformed input and unsupported entry formats return

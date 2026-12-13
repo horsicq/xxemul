@@ -21,4 +21,15 @@ xxemul_status xxemul_os2_module_file_read(const char *workdir, const char *name,
                                            xxemul_os2_module_file *file);
 void xxemul_os2_module_file_close(xxemul_os2_module_file *file);
 
+typedef struct xxemul_os2_module_entry16 {
+    uint32_t entry_object, entry_offset, auto_data_object;
+    uint16_t heap_size;
+} xxemul_os2_module_entry16;
+
+/* Decode initialization metadata after validating the complete DLL using the
+ * common LX materializer. No selectors are allocated and no guest code runs.
+ * A missing initializer or a 32-bit initializer is not supported here. */
+xxemul_status xxemul_os2_module_file_entry16(const xxemul_os2_module_file *file,
+                                             xxemul_os2_module_entry16 *entry);
+
 #endif

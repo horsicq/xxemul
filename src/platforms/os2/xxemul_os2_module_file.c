@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "xxemul_os2_module_file.h"
+#include "xxemul_os2_lx_module.h"
 #include "../xxemul_host_path.h"
 #include <xxfclib/io/xx_io.h>
 #include <stdlib.h>
@@ -63,4 +64,38 @@ xxemul_status xxemul_os2_module_file_read(const char *workdir, const char *name,
     file->bytes = bytes;
     file->size = (size_t)size;
     return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_os2_module_file_entry16(const xxemul_os2_module_file *file,
+                                             xxemul_os2_module_entry16 *entry)
+{
+    xxemul_os2_lx_module_image image = {0};
+    xxemul_status status;
+    uint32_t offset = 0, data_object, heap;
+    if (!file || !entry || !file->bytes) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    memset(entry, 0, sizeof(*entry));
+    status = xxemul_os2_lx_materialize_module(file->bytes, file->size, &image);
+    if (status != XXEMUL_STATUS_OK) return status;
+    if (file->size >= 0x40u && file->bytes[0] == 'M' && file->bytes[1] == 'Z')
+        offset = read32(file->bytes + 0x3cu);
+    /* The materializer has already verified the full LX header at offset. */
+    data_object = read32(file->bytes + offset + 0x94u);
+    heap = read32(file->bytes + offset + 0xa8u);
+    if (!image.start_object || (image.objects[image.start_object - 1u].flags & 0x2000u))
+        status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    else if ((image.module_flags & 0x40000000u) || data_object > image.object_count ||
+             heap > 0xffffu || (!data_object && heap) || image.entry_offset > 0xffffu)
+        status = XXEMUL_STATUS_INVALID_IMAGE;
+    else if (data_object && (!(image.objects[data_object - 1u].flags & 2u) ||
+             (uint64_t)image.objects[data_object - 1u].size + heap > 0x10000u))
+        status = XXEMUL_STATUS_INVALID_IMAGE;
+    else {
+        entry->entry_object = image.start_object;
+        entry->entry_offset = image.entry_offset;
+        entry->auto_data_object = data_object;
+        entry->heap_size = (uint16_t)heap;
+        status = XXEMUL_STATUS_OK;
+    }
+    xxemul_os2_lx_free_module_image(&image);
+    return status;
 }

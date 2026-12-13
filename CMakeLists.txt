@@ -208,7 +208,8 @@ endif()
 if(XXEMUL_ENABLE_OS2)
     target_sources(xxemul PRIVATE src/platforms/os2/xxemul_os2_lx.c src/platforms/os2/xxemul_os2.c
         src/platforms/os2/xxemul_os2_country.c src/platforms/os2/xxemul_os2_suballoc.c
-        src/platforms/os2/xxemul_os2_profile.c src/platforms/os2/xxemul_os2_module_file.c)
+        src/platforms/os2/xxemul_os2_profile.c src/platforms/os2/xxemul_os2_module_file.c
+        src/platforms/os2/xxemul_os2_resources.c)
 endif()
 if(XXEMUL_ENABLE_WIN16)
     target_sources(xxemul PRIVATE src/platforms/win16/xxemul_win16_ne.c

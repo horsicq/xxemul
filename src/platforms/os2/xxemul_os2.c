@@ -8,11 +8,14 @@
 #include "xxemul_os2_country.h"
 #include "xxemul_os2_suballoc.h"
 #include "xxemul_os2_profile.h"
+#include "xxemul_os2_module_file.h"
+#include "xxemul_os2_lx_module.h"
 #include "../../xxemul_internal.h"
 #include "../xxemul_host_path.h"
 
 #include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -37,6 +40,8 @@
 #define OS2_PM_ANCHOR_HANDLE UINT32_C(0x504d0001)
 #define OS2_PM_QUEUE_BASE UINT32_C(0x514d0000)
 #define OS2_PM_CLASS_LIMIT 64u
+#define OS2_GUEST_DLL_LIMIT 16u
+#define OS2_GUEST_DLL_HANDLE_BASE UINT32_C(0x444c0000)
 
 enum {
     OS2_OK = 0, OS2_INVALID_FUNCTION = 1, OS2_INVALID_HANDLE = 6, OS2_TOO_MANY_OPEN_FILES = 4,
@@ -64,27 +69,29 @@ static const os2_api os2_apis[] = {
     {274, 3, "DosQueryCurrentDir"}, {275, 2, "DosQueryCurrentDisk"}, {276, 2, "DosQueryFHState"},
     {279, 4, "DosQueryFileInfo"}, {281, 4, "DosRead"}, {282, 4, "DosWrite"}, {291, 3, "DosQueryCp"}, {296, 2, "DosExitList"},
     {299, 3, "DosAllocMem"}, {304, 1, "DosFreeMem"}, {305, 3, "DosSetMem"}, {306, 3, "DosQueryMem"},
-    {312, 2, "DosGetInfoBlocks"}, {319, 2, "DosQueryModuleHandle"}, {320, 3, "DosQueryModuleName"}, {321, 4, "DosQueryProcAddr"},
+    {312, 2, "DosGetInfoBlocks"}, {318, 4, "DosLoadModule"}, {319, 2, "DosQueryModuleHandle"}, {320, 3, "DosQueryModuleName"}, {321, 4, "DosQueryProcAddr"},
     {324, 4, "DosCreateEventSem"}, {325, 2, "DosOpenEventSem"}, {326, 1, "DosCloseEventSem"},
     {327, 2, "DosResetEventSem"}, {328, 1, "DosPostEventSem"}, {329, 2, "DosWaitEventSem"}, {330, 2, "DosQueryEventSem"},
     {331, 4, "DosCreateMutexSem"}, {332, 2, "DosOpenMutexSem"}, {333, 1, "DosCloseMutexSem"},
     {334, 2, "DosRequestMutexSem"}, {335, 1, "DosReleaseMutexSem"}, {336, 4, "DosQueryMutexSem"},
     {344, 3, "DosSubSetMem"}, {345, 3, "DosSubAllocMem"}, {346, 3, "DosSubFreeMem"}, {347, 1, "DosSubUnSetMem"},
-    {348, 4, "DosQuerySysInfo"}, {354, 1, "DosSetExceptionHandler"}, {355, 1, "DosUnsetExceptionHandler"},
+    {348, 4, "DosQuerySysInfo"}, {352, 4, "DosGetResource"}, {353, 1, "DosFreeResource"},
+    {354, 1, "DosSetExceptionHandler"}, {355, 1, "DosUnsetExceptionHandler"}, {572, 4, "DosQueryResourceSize"},
     {378, 2, "DosSetSignalExceptionFocus"},
     {382, 2, "DosSetRelMaxFH"}, {425, 0, "DosFlatToSel"}, {454, 2, "DosAllocThreadLocalMemory"}, {455, 1, "DosFreeThreadLocalMemory"}
 };
 static const os2_api os2_nls_apis[] = {{6, 3, "DosQueryDBCSEnv"}, {7, 3, "DosMapCase"}};
 static const os2_api os2_pm_apis[] = {
-    {716, 2, "WinCreateMsgQueue"}, {726, 1, "WinDestroyMsgQueue"},
-    {753, 1, "WinGetLastError"}, {763, 1, "WinInitialize"}, {888, 1, "WinTerminate"},
-    {908, 9, "WinCreateStdWindow"},
+    {716, 2, "WinCreateMsgQueue"}, {726, 1, "WinDestroyMsgQueue"}, {728, 1, "WinDestroyWindow"},
+    {753, 1, "WinGetLastError"}, {763, 1, "WinInitialize"}, {772, 2, "WinIsWindow"}, {778, 3, "WinLoadMenu"},
+    {837, 2, "WinQueryWindowPos"}, {888, 1, "WinTerminate"}, {899, 2, "WinWindowFromID"},
+    {908, 9, "WinCreateStdWindow"}, {920, 4, "WinSendMsg"},
     {925, 3, "WinQueryClassInfo"}, {926, 5, "WinRegisterClass"}
 };
 static const os2_api os2_sh_apis[] = {{117, 5, "PrfQueryProfileData"}};
 /* OS/2 16-bit VIO and keyboard APIs use far Pascal calls. */
 static const os2_api os2_kbd16_apis[] = {{4, 3, "KbdCharIn"}, {10, 2, "KbdGetStatus"}, {11, 2, "KbdSetStatus"}};
-static const os2_api os2_vio16_apis[] = {{19, 3, "VioWrtTTY"}};
+static const os2_api os2_vio16_apis[] = {{19, 3, "VioWrtTTY"}, {21, 2, "VioGetMode"}};
 
 typedef struct os2_imported {
     const os2_api *api;
@@ -103,6 +110,14 @@ typedef struct os2_block {
     uint8_t *page_flags;
 } os2_block;
 
+typedef struct os2_guest_dll {
+    char name[256];
+    xxemul_os2_module_file file;
+    uint32_t *addresses, *flags;
+    uint32_t object_count, allocation, init_entry, module_flags;
+    unsigned initialized;
+} os2_guest_dll;
+
 struct xxemul_os2 {
     xxemul *emulator;
     uint32_t module_flags;
@@ -113,6 +128,16 @@ struct xxemul_os2 {
     uint32_t pm_queue_handle, pm_queue_generation;
     struct { char name[256]; uint32_t procedure, style, extra; } pm_classes[OS2_PM_CLASS_LIMIT];
     unsigned pm_class_count;
+    xxemul_os2_resource *resources;
+    uint32_t *resource_references;
+    size_t resource_count;
+    struct { uint32_t handle, parent, id, procedure; int32_t x, y, cx, cy; } pm_windows[64];
+    struct { uint32_t handle, parent, resource_address; xxemul_os2_menu *decoded; } pm_menus[16];
+    uint32_t pm_next_window;
+    struct {
+        uint32_t sp, return_ip, procedure, frame, client, output, scratch;
+        unsigned stage;
+    } pm_create;
     uint32_t arena, stack_begin, stack_top, heap_end;
     int started, executed, exit_code;
     char working_directory[4096];
@@ -133,6 +158,15 @@ struct xxemul_os2 {
     unsigned exit_handler_count;
     int terminating;
     os2_block blocks[128];
+    os2_guest_dll dlls[OS2_GUEST_DLL_LIMIT];
+    struct {
+        int active, segmented;
+        unsigned index;
+        uint32_t target, load_output, load_return_ip;
+        xxemul_mode mode;
+        xxemul_x86_state saved;
+        xxemul_x86_segment_cache segments[6];
+    } dll_init;
     xxemul_os2_suballoc suballoc;
     uint64_t elapsed_ms;
     uint8_t input_line[4096];
@@ -220,12 +254,35 @@ xxemul_status xxemul_os2_attach(xxemul *emulator, uint32_t arena_address, uint32
     return XXEMUL_STATUS_OK;
 }
 
+xxemul_status xxemul_os2_set_resources(xxemul *emulator, const xxemul_os2_resource *resources, size_t count)
+{
+    xxemul_os2 *p;
+    xxemul_os2_resource *copy;
+    uint32_t *references;
+    if (!emulator || !(p = emulator->os2) || (count && !resources) || count > 65535u || p->resources) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!count) return XXEMUL_STATUS_OK;
+    copy = xx_mem_calloc(count, sizeof(*copy));
+    references = xx_mem_calloc(count, sizeof(*references));
+    if (!copy || !references) { xx_mem_free(copy); xx_mem_free(references); return XXEMUL_STATUS_OUT_OF_MEMORY; }
+    memcpy(copy, resources, count * sizeof(*copy));
+    p->resources = copy; p->resource_references = references; p->resource_count = count;
+    return XXEMUL_STATUS_OK;
+}
+
 void xxemul_os2_destroy(xxemul_os2 *process)
 {
     if (!process) return;
+    for (size_t i = 0; i < 16u; ++i) xx_mem_free(process->pm_menus[i].decoded);
+    xx_mem_free(process->resources);
+    xx_mem_free(process->resource_references);
     for (unsigned i = 0; i < process->import_count; ++i) xx_mem_free(process->imports[i].label);
     for (unsigned i = 0; i < OS2_HANDLE_COUNT; ++i) if (process->files[i].io) xx_io_close(process->files[i].io);
     for (size_t i = 0; i < sizeof(process->blocks) / sizeof(process->blocks[0]); ++i) xx_mem_free(process->blocks[i].page_flags);
+    for (size_t i = 0; i < OS2_GUEST_DLL_LIMIT; ++i) {
+        xxemul_os2_module_file_close(&process->dlls[i].file);
+        xx_mem_free(process->dlls[i].addresses);
+        xx_mem_free(process->dlls[i].flags);
+    }
     xxemul_os2_suballoc_destroy(&process->suballoc);
     xx_mem_free(process->imports);
     xx_mem_free(process);
@@ -647,16 +704,14 @@ static unsigned os2_scan_environment(xxemul_os2 *process, uint32_t entry, uint32
     return OS2_ENVVAR_NOT_FOUND;
 }
 
-static unsigned os2_allocate(xxemul_os2 *process, const uint32_t *args)
+static unsigned os2_allocate_raw(xxemul_os2 *process, uint32_t requested, uint32_t flags, uint32_t *address)
 {
-    uint8_t *pointer = os2_memory(process, args[0], 4u);
     os2_block *slot = NULL;
     uint32_t next = process->arena + OS2_HEAP_OFFSET;
     uint32_t size;
     int overlap;
-    if (!pointer) return OS2_INVALID_ADDRESS;
-    if (!args[1] || args[1] > UINT32_MAX - (OS2_PAGE_SIZE - 1u)) return OS2_INVALID_PARAMETER;
-    size = (args[1] + OS2_PAGE_SIZE - 1u) & ~(OS2_PAGE_SIZE - 1u);
+    if (!requested || requested > UINT32_MAX - (OS2_PAGE_SIZE - 1u)) return OS2_INVALID_PARAMETER;
+    size = (requested + OS2_PAGE_SIZE - 1u) & ~(OS2_PAGE_SIZE - 1u);
 
     do {
         overlap = 0;
@@ -673,11 +728,143 @@ static unsigned os2_allocate(xxemul_os2 *process, const uint32_t *args)
     if (slot == NULL || next >= process->heap_end || size > process->heap_end - next) return OS2_NOT_ENOUGH_MEMORY;
     slot->page_flags = xx_mem_alloc(size / OS2_PAGE_SIZE);
     if (!slot->page_flags) return OS2_NOT_ENOUGH_MEMORY;
-    slot->base = next; slot->size = size; slot->flags = args[2] & 0x17u;
+    slot->base = next; slot->size = size; slot->flags = flags & 0x17u;
     memset(slot->page_flags, slot->flags, size / OS2_PAGE_SIZE);
     memset(os2_memory(process, next, size), 0, size);
-    os2_put32(pointer, next);
+    *address = next;
     return OS2_OK;
+}
+
+static unsigned os2_allocate(xxemul_os2 *process, const uint32_t *args)
+{
+    uint8_t *pointer = os2_memory(process, args[0], 4u);
+    uint32_t address;
+    unsigned result;
+    if (!pointer) return OS2_INVALID_ADDRESS;
+    result = os2_allocate_raw(process, args[1], args[2], &address);
+    if (result == OS2_OK) os2_put32(pointer, address);
+    return result;
+}
+
+static xxemul_status os2_dll_resolve(void *context, const char *module, const char *name,
+                                      uint16_t ordinal, uint8_t source_type, uint32_t *target)
+{
+    xxemul_os2 *process = (xxemul_os2 *)context;
+    /* DOSCALLS ordinal 419 is the TIB selector data export, not a call. */
+    if (!name && ordinal == 419u && (os2_equal(module, "DOSCALLS") || os2_equal(module, "DOSCALLS.DLL"))) {
+        *target = 0x150bu;
+        return XXEMUL_STATUS_OK;
+    }
+    /* Preserve 16-bit library imports as diagnostic thunks even when an API
+     * is not yet implemented; a call still stops explicitly at that thunk. */
+    if (((source_type & 0x1fu) == 0x13u) &&
+        (os2_equal(module, "KBDCALLS") || os2_equal(module, "KBDCALLS.DLL") ||
+        os2_equal(module, "VIOCALLS") || os2_equal(module, "VIOCALLS.DLL") ||
+        os2_equal(module, "MOUCALLS") || os2_equal(module, "MOUCALLS.DLL") ||
+        (!name && (ordinal == 14u || ordinal == 15u) &&
+         (os2_equal(module, "DOSCALLS") || os2_equal(module, "DOSCALLS.DLL")))))
+        return xxemul_os2_import(process->emulator, module, name, ordinal, target);
+    /* A type-08 relative call relocation is a callable import; retain an
+     * explicit diagnostic thunk if its API is not yet implemented. */
+    if ((source_type & 0x9fu) == 0x88u &&
+        (os2_equal(module, "DOSCALLS") || os2_equal(module, "DOSCALLS.DLL") ||
+         os2_equal(module, "NLS") || os2_equal(module, "NLS.DLL") ||
+         os2_equal(module, "MSG") || os2_equal(module, "MSG.DLL")))
+        return xxemul_os2_import(process->emulator, module, name, ordinal, target);
+    if (!os2_lookup_api(module, name, ordinal)) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    return xxemul_os2_import(process->emulator, module, name, ordinal, target);
+}
+
+/* Flat DLLs whose imports are satisfied by built-in OS/2 APIs. Dependency
+ * cycles, imports from other DLLs and segmented fixups remain unsupported. */
+static xxemul_status os2_lazy_dll_export(xxemul_os2 *process, const char *label, uint32_t *target,
+                                         os2_guest_dll **loaded)
+{
+    char name[256], symbol[256];
+    const char *separator = strchr(label, '!');
+    size_t length;
+    os2_guest_dll *dll = NULL;
+    xxemul_os2_lx_module_image image = {0};
+    xxemul_os2_lx_export exported;
+    uint32_t ordinal = 0, entry = 0, allocation = 0, size = 0;
+    bool found = false;
+    xxemul_status status;
+    if (!separator || (length = (size_t)(separator - label)) == 0 || length >= sizeof(name) ||
+        strlen(separator + 1u) >= sizeof(symbol)) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    memcpy(name, label, length); name[length] = 0;
+    memcpy(symbol, separator + 1u, strlen(separator + 1u) + 1u);
+    if (symbol[0] == '#') {
+        char *end;
+        unsigned long value = strtoul(symbol + 1u, &end, 10);
+        if (!symbol[1] || *end || !value || value > 65535u) return XXEMUL_STATUS_INVALID_IMAGE;
+        ordinal = (uint32_t)value;
+    }
+    for (size_t i = 0; i < OS2_GUEST_DLL_LIMIT; ++i)
+        if (process->dlls[i].file.bytes && os2_equal(process->dlls[i].name, name)) { dll = &process->dlls[i]; break; }
+    if (!dll) {
+        for (size_t i = 0; i < OS2_GUEST_DLL_LIMIT; ++i)
+            if (!process->dlls[i].file.bytes) { dll = &process->dlls[i]; break; }
+        if (!dll) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+        status = xxemul_os2_module_file_read(process->working_directory, name, &dll->file);
+        if (status != XXEMUL_STATUS_OK) return status;
+        status = xxemul_os2_lx_materialize_module(dll->file.bytes, dll->file.size, &image);
+        if (status != XXEMUL_STATUS_OK) goto fail;
+        if (image.start_object && (image.objects[image.start_object - 1u].flags & 0x2004u) != 0x2004u) {
+            status = XXEMUL_STATUS_UNSUPPORTED_SEGMENTED_IMAGE; goto fail;
+        }
+        dll->addresses = (uint32_t *)xx_mem_calloc(image.object_count, sizeof(*dll->addresses));
+        dll->flags = (uint32_t *)xx_mem_calloc(image.object_count, sizeof(*dll->flags));
+        if (!dll->addresses || !dll->flags) { status = XXEMUL_STATUS_OUT_OF_MEMORY; goto fail; }
+        dll->object_count = image.object_count;
+        for (uint32_t i = 0; i < image.object_count; ++i) {
+            uint32_t object_size = image.objects[i].size;
+            if (object_size > UINT32_MAX - (OS2_PAGE_SIZE - 1u) ||
+                size > UINT32_MAX - ((object_size + OS2_PAGE_SIZE - 1u) & ~(OS2_PAGE_SIZE - 1u))) {
+                status = XXEMUL_STATUS_UNSUPPORTED_IMAGE; goto fail;
+            }
+            dll->addresses[i] = size;
+            dll->flags[i] = image.objects[i].flags;
+            size += (object_size + OS2_PAGE_SIZE - 1u) & ~(OS2_PAGE_SIZE - 1u);
+        }
+        if (!size || os2_allocate_raw(process, size, 0x17u, &allocation) != OS2_OK) {
+            status = XXEMUL_STATUS_OUT_OF_MEMORY; goto fail;
+        }
+        dll->allocation = allocation;
+        for (uint32_t i = 0; i < image.object_count; ++i) dll->addresses[i] += allocation;
+        status = xxemul_os2_lx_map_module(process->emulator, dll->file.bytes, dll->file.size,
+                                          dll->addresses, image.object_count, os2_dll_resolve, process, &entry);
+        if (status != XXEMUL_STATUS_OK) goto fail;
+        dll->init_entry = entry;
+        dll->initialized = image.start_object == 0u;
+        dll->module_flags = image.module_flags;
+        memcpy(dll->name, name, length + 1u);
+        xxemul_os2_lx_free_module_image(&image);
+    }
+    if (!symbol[0]) { *loaded = dll; return XXEMUL_STATUS_OK; }
+    status = xxemul_os2_lx_lookup_export(dll->file.bytes, dll->file.size, ordinal ? NULL : symbol,
+                                         ordinal, &exported, &found);
+    if (status != XXEMUL_STATUS_OK) return status;
+    if (!found || !exported.object || exported.object > dll->object_count ||
+        (dll->flags[exported.object - 1u] & 0x2004u) != 0x2004u)
+        return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    *target = dll->addresses[exported.object - 1u] + exported.offset;
+    *loaded = dll;
+    return XXEMUL_STATUS_OK;
+fail:
+    xxemul_os2_lx_free_module_image(&image);
+    if (allocation) {
+        for (size_t i = 0; i < sizeof(process->blocks) / sizeof(process->blocks[0]); ++i)
+            if (process->blocks[i].base == allocation) {
+                xx_mem_free(process->blocks[i].page_flags);
+                memset(&process->blocks[i], 0, sizeof(process->blocks[i]));
+                break;
+            }
+    }
+    xxemul_os2_module_file_close(&dll->file);
+    xx_mem_free(dll->addresses);
+    xx_mem_free(dll->flags);
+    memset(dll, 0, sizeof(*dll));
+    return status;
 }
 
 static unsigned os2_memory_info(xxemul_os2 *process, unsigned ordinal, const uint32_t *args)
@@ -958,16 +1145,129 @@ unsupported:
     return 0;
 }
 
+static unsigned os2_pm_load_menu(xxemul_os2 *p, const uint32_t *a, xxemul_status *status)
+{
+    const xxemul_os2_resource *resource = NULL;
+    xxemul_os2_menu *menu;
+    uint8_t *bytes;
+    unsigned window = 64u, slot = 16u; int parent_found = 0;
+    if (a[1] && a[1] != OS2_MODULE_HANDLE) { *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION; return 0u; }
+    for (unsigned i = 0; i < 64u; ++i) {
+        if (p->pm_windows[i].handle == a[0] && a[0]) parent_found = 1;
+        if (!p->pm_windows[i].handle && window == 64u) window = i;
+    }
+    if (!parent_found) { p->pm_last_error = 0x1001u; return 0u; }
+    for (size_t i = 0; i < p->resource_count; ++i)
+        if (p->resources[i].type == 3u && p->resources[i].id == a[2]) { resource = &p->resources[i]; break; }
+    if (!resource) { p->pm_last_error = 0x100au; return 0u; }
+    for (unsigned i = 0; i < 16u; ++i) if (!p->pm_menus[i].decoded) { slot = i; break; }
+    if (slot == 16u || window == 64u || p->pm_next_window == 0x00ffffffu) { p->pm_last_error = 0x1003u; return 0u; }
+    bytes = os2_memory(p, resource->address, resource->size);
+    if (!bytes) { *status = XXEMUL_STATUS_ADDRESS_FAULT; return 0u; }
+    menu = xx_mem_calloc(1u, sizeof(*menu));
+    if (!menu) { p->pm_last_error = 0x1003u; return 0u; }
+    if (xxemul_os2_menu_decode(bytes, resource->size, menu) != XXEMUL_STATUS_OK) {
+        xx_mem_free(menu); p->pm_last_error = 0x100au; return 0u;
+    }
+    p->pm_menus[slot].handle = UINT32_C(0x57000000) | ++p->pm_next_window;
+    p->pm_menus[slot].parent = a[0]; p->pm_menus[slot].resource_address = resource->address; p->pm_menus[slot].decoded = menu;
+    p->pm_windows[window].handle = p->pm_menus[slot].handle; p->pm_windows[window].parent = a[0]; p->pm_windows[window].id = 0x8005u;
+    return p->pm_menus[slot].handle;
+}
+
+static unsigned os2_pm_send_menu(xxemul_os2 *p, const uint32_t *a, xxemul_status *status)
+{
+    for (unsigned i = 0; i < 16u; ++i) if (p->pm_menus[i].handle == a[0] && p->pm_menus[i].decoded) {
+        const xxemul_os2_menu *menu = p->pm_menus[i].decoded;
+        if (a[1] == 0x184u) { unsigned count = 0; for (unsigned j = 0; j < menu->item_count; ++j) if (!menu->items[j].menu) ++count; return count; }
+        if (a[1] == 0x190u) { unsigned position = 0; for (unsigned j = 0; j < menu->item_count; ++j) if (!menu->items[j].menu && position++ == (a[2] & 0xffffu)) return menu->items[j].id; return 0xffffu; }
+        if (a[1] == 0x18bu || a[1] == 0x18cu) {
+            for (unsigned j = 0; j < menu->item_count; ++j) {
+                const xxemul_os2_menu_item *item = &menu->items[j];
+                if (item->id != (a[2] & 0xffffu) || !(item->style & 1u)) continue;
+                if (a[1] == 0x18cu) return item->text_length;
+                {
+                    unsigned capacity = a[2] >> 16u, length = item->text_length;
+                    uint8_t *out, *text;
+                    if (!capacity) return 0u;
+                    if (length >= capacity) length = capacity - 1u;
+                    out = os2_memory(p, a[3], length + 1u);
+                    text = os2_memory(p, p->pm_menus[i].resource_address + item->text_offset, length);
+                    if (!out || (length && !text)) { *status = XXEMUL_STATUS_ADDRESS_FAULT; return 0u; }
+                    if (length) memcpy(out, text, length); out[length] = 0;
+                    return length;
+                }
+            }
+            return 0u;
+        }
+        break;
+    }
+    snprintf(p->error, sizeof(p->error), "Unsupported OS/2 WinSendMsg target or message");
+    *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    return 0u;
+}
+
 static unsigned os2_api_call(xxemul_os2 *process, unsigned ordinal, const uint32_t *args, xxemul_status *status)
 {
     uint8_t *output, *other;
     os2_file *file;
     switch (ordinal) {
+        case 778: return os2_pm_load_menu(process, args, status);
+        case 920: return os2_pm_send_menu(process, args, status);
+        case 352: /* DosGetResource: resources of the executable. */
+        case 572: { /* DosQueryResourceSize */
+            if (args[0] && args[0] != OS2_MODULE_HANDLE) {
+                snprintf(process->error, sizeof(process->error), "Unsupported OS/2 DLL resource lookup");
+                *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                return OS2_INVALID_HANDLE;
+            }
+            output = os2_memory(process, args[3], 4u);
+            if (!output) return OS2_INVALID_ADDRESS;
+            for (size_t i = 0; i < process->resource_count; ++i) {
+                const xxemul_os2_resource *resource = &process->resources[i];
+                if (resource->type != args[1] || resource->id != args[2]) continue;
+                if (ordinal == 352u) {
+                    if (process->resource_references[i] == UINT32_MAX) return OS2_NOT_ENOUGH_MEMORY;
+                    ++process->resource_references[i]; os2_put32(output, resource->address);
+                } else os2_put32(output, resource->size);
+                return OS2_OK;
+            }
+            return OS2_INVALID_PARAMETER;
+        }
+        case 353: /* DosFreeResource balances a successful acquisition. */
+            for (size_t i = 0; i < process->resource_count; ++i)
+                if (process->resources[i].address == args[0] && process->resource_references[i]) {
+                    --process->resource_references[i]; return OS2_OK;
+                }
+            return OS2_ACCESS_DENIED;
+        case 772: /* Windows created in this process, plus the desktop. */
+            if (!process->pm_anchor_active || args[0] != OS2_PM_ANCHOR_HANDLE) return 0u;
+            if (args[1] == 1u) return 1u;
+            for (unsigned i = 0; i < 64u; ++i) if (process->pm_windows[i].handle == args[1] && args[1]) return 1u;
+            return 0u;
+        case 899:
+            for (unsigned i = 0; i < 64u; ++i)
+                if (process->pm_windows[i].handle && process->pm_windows[i].parent == args[0] && process->pm_windows[i].id == args[1])
+                    return process->pm_windows[i].handle;
+            return 0u;
+        case 837:
+            for (unsigned i = 0; i < 64u; ++i) if (process->pm_windows[i].handle == args[0] && args[0]) {
+                output = os2_memory(process, args[1], 36u);
+                if (!output) { *status = XXEMUL_STATUS_ADDRESS_FAULT; return 0u; }
+                memset(output, 0, 36u);
+                os2_put32(output + 4u, (uint32_t)process->pm_windows[i].cy);
+                os2_put32(output + 8u, (uint32_t)process->pm_windows[i].cx);
+                os2_put32(output + 12u, (uint32_t)process->pm_windows[i].y);
+                os2_put32(output + 16u, (uint32_t)process->pm_windows[i].x);
+                os2_put32(output + 24u, args[0]);
+                return 1u;
+            }
+            return 0u;
         case 908:
             snprintf(process->error, sizeof(process->error), "Unsupported OS/2 WinCreateStdWindow and PM guest callbacks");
             *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             return 0u;
-        case 925: { /* WinQueryClassInfo: private per-thread classes. */
+        case 925: { /* WinQueryClassInfo: private per-process classes. */
             const char *name;
             if (!process->pm_anchor_active || args[0] != OS2_PM_ANCHOR_HANDLE) return 0u;
             name = os2_string(process, args[1], 256u);
@@ -1307,9 +1607,26 @@ static unsigned os2_api_call(xxemul_os2 *process, unsigned ordinal, const uint32
             const char *module = args[0] == OS2_DOSCALLS_HANDLE ? "DOSCALLS" : args[0] == OS2_NLS_HANDLE ? "NLS" : NULL;
             const char *name = args[1] == 0u ? os2_string(process, args[2], 256u) : NULL;
             uint32_t target;
-            if (!module) return args[0] == OS2_MODULE_HANDLE ? OS2_PROCEDURE_NOT_FOUND : OS2_INVALID_HANDLE;
             output = os2_memory(process, args[3], 4u);
             if (!output || (args[1] == 0u && !name)) return OS2_INVALID_ADDRESS;
+            if (!module && args[0] > OS2_GUEST_DLL_HANDLE_BASE && args[0] <= OS2_GUEST_DLL_HANDLE_BASE + OS2_GUEST_DLL_LIMIT) {
+                os2_guest_dll *dll = &process->dlls[args[0] - OS2_GUEST_DLL_HANDLE_BASE - 1u];
+                xxemul_os2_lx_export exported;
+                bool found = false;
+                xxemul_status lookup;
+                if (!dll->file.bytes || !dll->initialized) return OS2_INVALID_HANDLE;
+                lookup = xxemul_os2_lx_lookup_export(dll->file.bytes, dll->file.size, name, args[1], &exported, &found);
+                if (lookup != XXEMUL_STATUS_OK || !found) return OS2_PROCEDURE_NOT_FOUND;
+                if (!exported.object || exported.object > dll->object_count ||
+                    !(dll->flags[exported.object - 1u] & 0x2000u)) {
+                    snprintf(process->error, sizeof(process->error), "Unsupported segmented OS/2 DLL export");
+                    *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                    return OS2_INVALID_FUNCTION;
+                }
+                os2_put32(output, dll->addresses[exported.object - 1u] + exported.offset);
+                return OS2_OK;
+            }
+            if (!module) return args[0] == OS2_MODULE_HANDLE ? OS2_PROCEDURE_NOT_FOUND : OS2_INVALID_HANDLE;
             if (args[1] > UINT16_MAX || !os2_lookup_api(module, name, (uint16_t)args[1])) return OS2_PROCEDURE_NOT_FOUND;
             if (xxemul_os2_import(process->emulator, module, name, (uint16_t)args[1], &target) != XXEMUL_STATUS_OK) return OS2_NOT_ENOUGH_MEMORY;
             os2_put32(output, target);
@@ -1381,7 +1698,8 @@ static uint8_t *os2_far_memory(xxemul_os2 *process, uint16_t selector, uint16_t 
 
 static int os2_is_16bit_api(const os2_api *api)
 {
-    return api == &os2_kbd16_apis[0] || api == &os2_kbd16_apis[1] || api == &os2_kbd16_apis[2] || api == &os2_vio16_apis[0];
+    return api == &os2_kbd16_apis[0] || api == &os2_kbd16_apis[1] || api == &os2_kbd16_apis[2] ||
+           api == &os2_vio16_apis[0] || api == &os2_vio16_apis[1];
 }
 
 /* A 16:16 far Pascal call has IP, CS, then rightmost-first 16-bit
@@ -1399,7 +1717,8 @@ static xxemul_status os2_dispatch_16bit(xxemul_os2 *process, const os2_imported 
     const uint8_t *frame;
     uint8_t *data = NULL;
     uint16_t ip, cs, handle, value, off, selector, result = OS2_OK;
-    unsigned frame_size = thunk->api == &os2_kbd16_apis[1] || thunk->api == &os2_kbd16_apis[2] ? 10u : 12u;
+    unsigned frame_size = thunk->api == &os2_kbd16_apis[1] || thunk->api == &os2_kbd16_apis[2] ||
+                          thunk->api == &os2_vio16_apis[1] ? 10u : 12u;
     xxemul_status rc;
     if (!ss.valid || !(ss.access & 0x80u) || (ss.access & 0x0cu) == 0x04u) return XXEMUL_STATUS_ADDRESS_FAULT;
     if (!(ss.flags & 4u)) sp &= 0xffffu;
@@ -1459,6 +1778,22 @@ static xxemul_status os2_dispatch_16bit(xxemul_os2 *process, const os2_imported 
                 --emu->key_count;
             }
         }
+    } else if (thunk->api == &os2_vio16_apis[1]) {
+        if (handle) result = 436u; /* ERROR_VIO_INVALID_HANDLE */
+        else if (!(data = os2_far_memory(process, selector, off, 2u, 0))) return XXEMUL_STATUS_ADDRESS_FAULT;
+        else {
+            uint16_t requested = (uint16_t)(data[0] | ((uint16_t)data[1] << 8u));
+            if (requested < 2u) result = 438u; /* ERROR_VIO_INVALID_LENGTH */
+            else {
+                /* FAPI uses the two-byte-packed 34-byte layout. The console
+                 * has no guest physical aperture or saved video-state buffer. */
+                uint8_t mode[34] = {0,0,1,4,80,0,25,0,0x80,2,0x90,1,0,0};
+                size_t returned = requested < sizeof(mode) ? requested : sizeof(mode);
+                if (!(data = os2_far_memory(process, selector, off, returned, 1))) return XXEMUL_STATUS_ADDRESS_FAULT;
+                mode[0] = (uint8_t)returned; mode[1] = (uint8_t)(returned >> 8u);
+                memcpy(data, mode, returned);
+            }
+        }
     } else {
         if (handle) result = 436u; /* ERROR_VIO_INVALID_HANDLE */
         else if (value && !(data = os2_far_memory(process, selector, off, value, 0))) return XXEMUL_STATUS_ADDRESS_FAULT;
@@ -1510,6 +1845,223 @@ static xxemul_status os2_next_exit_handler(xxemul_os2 *process, xxemul_step_info
     return XXEMUL_STATUS_OK;
 }
 
+/* Minimal invisible, zero-control standard windows. The callback stack and
+ * CREATESTRUCT/SWP live below the caller's stack until both guest callbacks
+ * have returned. Reentrant creation and nontrivial frame controls remain
+ * unsupported rather than being reported as successfully created. */
+static xxemul_status os2_pm_begin_create(xxemul_os2 *p, const uint32_t *a, uint32_t sp, uint32_t return_ip)
+{
+    xxemul *e = p->emulator;
+    const char *name;
+    uint8_t *flags, *scratch, *frame;
+    uint32_t procedure = 0, scratch_address, first = 64u, second = 64u, create_flags;
+    uint64_t csbase, ssbase;
+    if (p->pm_create.stage || !p->pm_anchor_active || !p->pm_queue_handle || a[0] != 1u || a[1] || a[5] || !a[2] || !a[3] || !a[8]) goto unsupported;
+    flags = os2_memory(p, a[2], 4u);
+    name = os2_string(p, a[3], 256u);
+    if (!flags || !name || !os2_memory(p, a[8], 4u)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    create_flags = os2_get32(flags);
+    if ((create_flags & (4u | 0x8000u)) && (!a[6] || a[6] == OS2_MODULE_HANDLE)) {
+        int menu_found = !(create_flags & 4u), accel_found = !(create_flags & 0x8000u);
+        for (size_t i = 0; i < p->resource_count; ++i) if (p->resources[i].id == a[7]) {
+            if (p->resources[i].type == 3u) menu_found = 1;
+            if (p->resources[i].type == 8u) accel_found = 1;
+        }
+        if (!menu_found || !accel_found) {
+            p->pm_last_error = 0x100au; /* PMERR_RESOURCE_NOT_FOUND */
+            os2_put32(os2_memory(p, a[8], 4u), 0u);
+            e->x86.gpr[XXEMUL_X86_RAX] = 0u; e->x86.gpr[XXEMUL_X86_RSP] = sp + 4u; e->x86.ip = return_ip;
+            return XXEMUL_STATUS_OK;
+        }
+    }
+    if ((create_flags & ~4u) || (a[4] && !os2_string(p, a[4], 256u))) goto unsupported;
+    for (unsigned i = 0; i < p->pm_class_count; ++i)
+        if (!strcmp(p->pm_classes[i].name, name) && !p->pm_classes[i].extra) { procedure = p->pm_classes[i].procedure; break; }
+    if (!procedure || !os2_memory(p, procedure, 1u) || sp < p->stack_begin + 128u ||
+        xxemul_x86_get_segment_base(e, XXEMUL_X86_CS, &csbase) != XXEMUL_STATUS_OK ||
+        xxemul_x86_get_segment_base(e, XXEMUL_X86_SS, &ssbase) != XXEMUL_STATUS_OK || csbase || ssbase) goto unsupported;
+    for (unsigned i = 0; i < 64u; ++i) if (!p->pm_windows[i].handle) { if (first == 64u) first = i; else { second = i; break; } }
+    if (second == 64u || p->pm_next_window > 0x00fffffdu) {
+        /* Exhaustion is an ordinary guest-visible allocation failure. */
+        p->pm_last_error = 0x1003u;
+        os2_put32(os2_memory(p, a[8], 4u), 0u);
+        e->x86.gpr[XXEMUL_X86_RAX] = 0u; e->x86.gpr[XXEMUL_X86_RSP] = sp + 4u; e->x86.ip = return_ip;
+        return XXEMUL_STATUS_OK;
+    }
+    scratch_address = sp - 108u;
+    scratch = os2_memory(p, scratch_address, 88u);
+    frame = os2_memory(p, scratch_address - 20u, 20u);
+    if (!scratch || !frame) return XXEMUL_STATUS_ADDRESS_FAULT;
+    memset(scratch, 0, 88u);
+    p->pm_create.frame = UINT32_C(0x57000000) | ++p->pm_next_window;
+    p->pm_create.client = UINT32_C(0x57000000) | ++p->pm_next_window;
+    p->pm_windows[first].handle = p->pm_create.frame; p->pm_windows[first].parent = 1u; p->pm_windows[first].id = a[7];
+    p->pm_windows[second].handle = p->pm_create.client; p->pm_windows[second].parent = p->pm_create.frame; p->pm_windows[second].id = 0x8008u;
+    p->pm_windows[second].procedure = procedure;
+    if (create_flags & 4u) {
+        uint32_t menu_args[3] = {p->pm_create.frame, a[6], a[7]};
+        xxemul_status menu_status = XXEMUL_STATUS_OK;
+        if (!os2_pm_load_menu(p, menu_args, &menu_status)) {
+            memset(&p->pm_windows[first], 0, sizeof(p->pm_windows[first]));
+            memset(&p->pm_windows[second], 0, sizeof(p->pm_windows[second]));
+            if (menu_status != XXEMUL_STATUS_OK) return menu_status;
+            os2_put32(os2_memory(p, a[8], 4u), 0u);
+            e->x86.gpr[XXEMUL_X86_RAX] = 0u; e->x86.gpr[XXEMUL_X86_RSP] = sp + 4u; e->x86.ip = return_ip;
+            return XXEMUL_STATUS_OK;
+        }
+    }
+    p->pm_create.sp = sp; p->pm_create.return_ip = return_ip; p->pm_create.procedure = procedure;
+    p->pm_create.output = a[8]; p->pm_create.scratch = scratch_address; p->pm_create.stage = 1u;
+    /* OS/2 CREATESTRUCT fields, followed by a 36-byte SWP. */
+    os2_put32(scratch + 8u, 0x8008u); os2_put32(scratch + 12u, 3u);
+    os2_put32(scratch + 16u, p->pm_create.frame); os2_put32(scratch + 40u, a[4]);
+    os2_put32(scratch + 44u, a[3]); os2_put32(scratch + 48u, p->pm_create.frame);
+    os2_put32(frame, p->arena + 4u); os2_put32(frame + 4u, p->pm_create.client);
+    os2_put32(frame + 8u, 1u); os2_put32(frame + 12u, 0u); os2_put32(frame + 16u, scratch_address);
+    e->x86.gpr[XXEMUL_X86_RSP] = scratch_address - 20u; e->x86.ip = procedure;
+    return XXEMUL_STATUS_OK;
+unsupported:
+    snprintf(p->error, sizeof(p->error), "Unsupported OS/2 WinCreateStdWindow flags, parent or callback configuration");
+    return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+}
+
+static xxemul_status os2_pm_resume_create(xxemul_os2 *p)
+{
+    xxemul *e = p->emulator;
+    if (p->pm_create.stage == 3u) {
+        for (unsigned i = 0; i < 64u; ++i)
+            if (p->pm_windows[i].handle && (p->pm_windows[i].handle == p->pm_create.client || p->pm_windows[i].handle == p->pm_create.frame ||
+                                            (p->pm_create.frame && p->pm_windows[i].parent == p->pm_create.frame))) {
+                for (unsigned j = 0; j < 16u; ++j) if (p->pm_menus[j].handle == p->pm_windows[i].handle) {
+                    xx_mem_free(p->pm_menus[j].decoded); memset(&p->pm_menus[j], 0, sizeof(p->pm_menus[j]));
+                }
+                memset(&p->pm_windows[i], 0, sizeof(p->pm_windows[i]));
+            }
+        e->x86.gpr[XXEMUL_X86_RAX] = 1u; e->x86.gpr[XXEMUL_X86_RSP] = p->pm_create.sp + 4u;
+        e->x86.ip = p->pm_create.return_ip; p->pm_create.stage = 0u;
+        return XXEMUL_STATUS_OK;
+    }
+    uint8_t *scratch = os2_memory(p, p->pm_create.scratch, 88u);
+    uint8_t *frame = os2_memory(p, p->pm_create.scratch - 20u, 20u);
+    uint8_t *out = os2_memory(p, p->pm_create.output, 4u);
+    uint32_t result = (uint32_t)e->x86.gpr[XXEMUL_X86_RAX];
+    if (!scratch || !frame || !out) {
+        for (unsigned i = 0; i < 64u; ++i)
+            if (p->pm_windows[i].handle && (p->pm_windows[i].handle == p->pm_create.frame || p->pm_windows[i].handle == p->pm_create.client ||
+                                            p->pm_windows[i].parent == p->pm_create.frame)) {
+                for (unsigned j = 0; j < 16u; ++j) if (p->pm_menus[j].handle == p->pm_windows[i].handle) {
+                    xx_mem_free(p->pm_menus[j].decoded); memset(&p->pm_menus[j], 0, sizeof(p->pm_menus[j]));
+                }
+                memset(&p->pm_windows[i], 0, sizeof(p->pm_windows[i]));
+            }
+        p->pm_create.stage = 0u;
+        return XXEMUL_STATUS_ADDRESS_FAULT;
+    }
+    if (p->pm_create.stage == 1u && !result) {
+        uint8_t *swp = scratch + 52u;
+        os2_put32(swp, 3u); os2_put32(swp + 20u, 3u); os2_put32(swp + 24u, p->pm_create.client);
+        os2_put32(frame, p->arena + 4u); os2_put32(frame + 4u, p->pm_create.client);
+        os2_put32(frame + 8u, 8u); os2_put32(frame + 12u, p->pm_create.scratch + 52u); os2_put32(frame + 16u, 0u);
+        p->pm_create.stage = 2u; e->x86.gpr[XXEMUL_X86_RSP] = p->pm_create.scratch - 20u; e->x86.ip = p->pm_create.procedure;
+        return XXEMUL_STATUS_OK;
+    }
+    if (p->pm_create.stage == 1u) {
+        for (unsigned i = 0; i < 64u; ++i) if (p->pm_windows[i].handle &&
+            (p->pm_windows[i].handle == p->pm_create.frame || p->pm_windows[i].handle == p->pm_create.client || p->pm_windows[i].parent == p->pm_create.frame)) {
+            for (unsigned j = 0; j < 16u; ++j) if (p->pm_menus[j].handle == p->pm_windows[i].handle) {
+                xx_mem_free(p->pm_menus[j].decoded); memset(&p->pm_menus[j], 0, sizeof(p->pm_menus[j]));
+            }
+            memset(&p->pm_windows[i], 0, sizeof(p->pm_windows[i]));
+        }
+        os2_put32(out, 0u); e->x86.gpr[XXEMUL_X86_RAX] = 0u;
+    } else {
+        uint8_t *swp = scratch + 52u;
+        for (unsigned i = 0; i < 64u; ++i) if (p->pm_windows[i].handle == p->pm_create.client) {
+            p->pm_windows[i].cy = (int32_t)os2_get32(swp + 4u); p->pm_windows[i].cx = (int32_t)os2_get32(swp + 8u);
+            p->pm_windows[i].y = (int32_t)os2_get32(swp + 12u); p->pm_windows[i].x = (int32_t)os2_get32(swp + 16u);
+        }
+        os2_put32(out, p->pm_create.client); e->x86.gpr[XXEMUL_X86_RAX] = p->pm_create.frame;
+    }
+    e->x86.gpr[XXEMUL_X86_RSP] = p->pm_create.sp + 4u; e->x86.ip = p->pm_create.return_ip; p->pm_create.stage = 0u;
+    return XXEMUL_STATUS_OK;
+}
+
+static xxemul_status os2_pm_begin_destroy(xxemul_os2 *p, uint32_t hwnd, uint32_t sp, uint32_t return_ip)
+{
+    xxemul *e = p->emulator;
+    uint32_t client = 0, procedure = 0, parent = 0;
+    uint64_t csbase, ssbase;
+    uint8_t *frame;
+    if (p->pm_create.stage) goto unsupported;
+    for (unsigned i = 0; i < 64u; ++i) if (p->pm_windows[i].handle == hwnd && hwnd) {
+        parent = p->pm_windows[i].parent;
+        if (p->pm_windows[i].procedure) { client = hwnd; procedure = p->pm_windows[i].procedure; }
+        break;
+    }
+    if (!parent) {
+        p->pm_last_error = 0x1001u; e->x86.gpr[XXEMUL_X86_RAX] = 0u;
+        e->x86.gpr[XXEMUL_X86_RSP] = sp + 4u; e->x86.ip = return_ip;
+        return XXEMUL_STATUS_OK;
+    }
+    if (!client) for (unsigned i = 0; i < 64u; ++i)
+        if (p->pm_windows[i].handle && p->pm_windows[i].parent == hwnd && p->pm_windows[i].procedure) {
+            client = p->pm_windows[i].handle; procedure = p->pm_windows[i].procedure; break;
+        }
+    if (!client) { /* Frame after its client has already been destroyed. */
+        for (unsigned i = 0; i < 64u; ++i) if (p->pm_windows[i].handle &&
+            (p->pm_windows[i].handle == hwnd || p->pm_windows[i].parent == hwnd)) {
+            for (unsigned j = 0; j < 16u; ++j) if (p->pm_menus[j].handle == p->pm_windows[i].handle) {
+                xx_mem_free(p->pm_menus[j].decoded); memset(&p->pm_menus[j], 0, sizeof(p->pm_menus[j]));
+            }
+            memset(&p->pm_windows[i], 0, sizeof(p->pm_windows[i]));
+        }
+        e->x86.gpr[XXEMUL_X86_RAX] = 1u; e->x86.gpr[XXEMUL_X86_RSP] = sp + 4u; e->x86.ip = return_ip;
+        return XXEMUL_STATUS_OK;
+    }
+    if (sp < p->stack_begin + 20u || !os2_memory(p, procedure, 1u) ||
+        xxemul_x86_get_segment_base(e, XXEMUL_X86_CS, &csbase) != XXEMUL_STATUS_OK ||
+        xxemul_x86_get_segment_base(e, XXEMUL_X86_SS, &ssbase) != XXEMUL_STATUS_OK || csbase || ssbase) goto unsupported;
+    frame = os2_memory(p, sp - 20u, 20u);
+    if (!frame) return XXEMUL_STATUS_ADDRESS_FAULT;
+    p->pm_create.sp = sp; p->pm_create.return_ip = return_ip; p->pm_create.client = client;
+    p->pm_create.frame = client == hwnd ? 0u : hwnd; p->pm_create.stage = 3u;
+    os2_put32(frame, p->arena + 4u); os2_put32(frame + 4u, client); os2_put32(frame + 8u, 2u);
+    os2_put32(frame + 12u, 0u); os2_put32(frame + 16u, 0u);
+    e->x86.gpr[XXEMUL_X86_RSP] = sp - 20u; e->x86.ip = procedure;
+    return XXEMUL_STATUS_OK;
+unsupported:
+    snprintf(p->error, sizeof(p->error), "Unsupported OS/2 nested or segmented window destruction");
+    return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+}
+
+static xxemul_status os2_begin_dll_init(xxemul_os2 *process, os2_guest_dll *dll, uint32_t target,
+                                         uint32_t load_output, uint32_t load_return_ip)
+{
+    xxemul *emulator = process->emulator;
+    uint32_t sp = (uint32_t)emulator->x86.gpr[XXEMUL_X86_RSP];
+    uint8_t *frame;
+    if (process->dll_init.active) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if (sp < 12u || (emulator->x86_segmented && (emulator->dos_segments[XXEMUL_X86_CS].base != 0 ||
+        emulator->dos_segments[XXEMUL_X86_SS].base != 0)) || !(frame = os2_memory(process, sp - 12u, 12u)))
+        return XXEMUL_STATUS_ADDRESS_FAULT;
+    process->dll_init.active = 1;
+    process->dll_init.index = (unsigned)(dll - process->dlls);
+    process->dll_init.target = target;
+    process->dll_init.load_output = load_output;
+    process->dll_init.load_return_ip = load_return_ip;
+    process->dll_init.saved = emulator->x86;
+    process->dll_init.mode = emulator->mode;
+    process->dll_init.segmented = emulator->x86_segmented;
+    memcpy(process->dll_init.segments, emulator->dos_segments, sizeof(process->dll_init.segments));
+    os2_put32(frame, process->arena + 8u);
+    os2_put32(frame + 4u, OS2_GUEST_DLL_HANDLE_BASE + process->dll_init.index + 1u);
+    os2_put32(frame + 8u, 0u);
+    memset(emulator->x86.gpr, 0, sizeof(emulator->x86.gpr));
+    emulator->x86.gpr[XXEMUL_X86_RSP] = sp - 12u;
+    emulator->x86.ip = dll->init_entry;
+    return XXEMUL_STATUS_OK;
+}
+
 int xxemul_os2_try_step(xxemul_os2 *process, xxemul_step_info *info, xxemul_status *status)
 {
     xxemul *emulator = process->emulator;
@@ -1528,6 +2080,38 @@ int xxemul_os2_try_step(xxemul_os2 *process, xxemul_step_info *info, xxemul_stat
         return 1;
     }
     process->executed = 1;
+    if (ip == process->arena + 8u && process->dll_init.active) {
+        uint32_t ok = (uint32_t)emulator->x86.gpr[XXEMUL_X86_RAX];
+        unsigned index = process->dll_init.index;
+        uint32_t target = process->dll_init.target;
+        uint32_t load_output = process->dll_init.load_output;
+        uint32_t load_return_ip = process->dll_init.load_return_ip;
+        emulator->x86 = process->dll_init.saved;
+        emulator->mode = process->dll_init.mode;
+        emulator->x86_segmented = process->dll_init.segmented;
+        memcpy(emulator->dos_segments, process->dll_init.segments, sizeof(process->dll_init.segments));
+        process->dll_init.active = 0;
+        if (!ok) {
+            snprintf(process->error, sizeof(process->error), "OS/2 DLL initializer failed for %s", process->dlls[index].name);
+            *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        } else {
+            process->dlls[index].initialized = 1u;
+            if (load_output) {
+                os2_put32(os2_memory(process, load_output, 4u), OS2_GUEST_DLL_HANDLE_BASE + index + 1u);
+                emulator->x86.gpr[XXEMUL_X86_RAX] = 0;
+                emulator->x86.gpr[XXEMUL_X86_RSP] += 4u;
+                emulator->x86.ip = load_return_ip;
+            } else emulator->x86.ip = target;
+            *status = XXEMUL_STATUS_OK;
+        }
+        if (info) { info->address = ip; info->next_address = emulator->x86.ip; }
+        return 1;
+    }
+    if (ip == process->arena + 4u && process->pm_create.stage) {
+        *status = os2_pm_resume_create(process);
+        if (info) { info->address = ip; info->next_address = emulator->x86.ip; }
+        return 1;
+    }
     if (ip == process->arena) {
         if (process->terminating) {
             snprintf(process->error, sizeof(process->error), "OS/2 exit-list callback returned without EXLST_EXIT");
@@ -1566,7 +2150,29 @@ int xxemul_os2_try_step(xxemul_os2 *process, xxemul_step_info *info, xxemul_stat
         return 1;
     }
     if (!thunk->api) {
-        snprintf(process->error, sizeof(process->error), "Unsupported OS/2 import %s", thunk->label);
+        char label[540];
+        uint32_t target = 0;
+        os2_guest_dll *dll = NULL;
+        xxemul_status load_status;
+        memcpy(label, thunk->label, strlen(thunk->label) + 1u);
+        if (process->dll_init.active) {
+            snprintf(process->error, sizeof(process->error), "Unsupported nested OS/2 DLL initialization for %s", label);
+            *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            return 1;
+        }
+        load_status = os2_lazy_dll_export(process, label, &target, &dll);
+        if (load_status == XXEMUL_STATUS_OK &&
+            (!emulator->x86_segmented || emulator->dos_segments[XXEMUL_X86_CS].base == 0)) {
+            if (!dll->initialized) {
+                *status = os2_begin_dll_init(process, dll, target, 0u, 0u);
+                if (*status != XXEMUL_STATUS_OK) return 1;
+            } else emulator->x86.ip = target;
+            if (info) info->next_address = emulator->x86.ip;
+            *status = XXEMUL_STATUS_OK;
+            return 1;
+        }
+        snprintf(process->error, sizeof(process->error), "Unsupported OS/2 import %s (DLL load status %u)", label,
+                 (unsigned)load_status);
         *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         return 1;
     }
@@ -1596,6 +2202,60 @@ int xxemul_os2_try_step(xxemul_os2 *process, xxemul_step_info *info, xxemul_stat
     }
     return_ip = os2_get32(stack);
     for (unsigned i = 0; i < thunk->api->arguments; ++i) arguments[i] = os2_get32(stack + (i + 1u) * 4u);
+    if (thunk->api == os2_lookup_api("DOSCALLS", NULL, 318u)) {
+        const char *name = os2_string(process, arguments[2], 256u);
+        uint8_t *output = os2_memory(process, arguments[3], 4u);
+        uint8_t *error = arguments[1] ? os2_memory(process, arguments[0], arguments[1]) : NULL;
+        os2_guest_dll *dll = NULL;
+        char label[260];
+        uint32_t unused = 0;
+        xxemul_status load_status;
+        if (!name || !output || (arguments[1] && !error)) result = OS2_INVALID_ADDRESS;
+        else if (strchr(name, '!') || strlen(name) >= 255u) result = OS2_INVALID_PARAMETER;
+        else if (process->dll_init.active) {
+            snprintf(process->error, sizeof(process->error), "Unsupported nested OS/2 DosLoadModule");
+            *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            return 1;
+        } else {
+            snprintf(label, sizeof(label), "%s!", name);
+            load_status = os2_lazy_dll_export(process, label, &unused, &dll);
+            if (load_status == XXEMUL_STATUS_IO_ERROR) {
+                if (error && arguments[1]) {
+                    size_t n = strlen(name);
+                    if (n >= arguments[1]) n = arguments[1] - 1u;
+                    memcpy(error, name, n); error[n] = 0;
+                }
+                result = 2u; /* ERROR_FILE_NOT_FOUND */
+            } else if (load_status != XXEMUL_STATUS_OK) {
+                snprintf(process->error, sizeof(process->error), "Unsupported OS/2 DosLoadModule %s (status %u)", name, (unsigned)load_status);
+                *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                return 1;
+            } else if (!dll->initialized) {
+                *status = os2_begin_dll_init(process, dll, 0u, arguments[3], return_ip);
+                if (info) info->next_address = emulator->x86.ip;
+                return 1;
+            } else {
+                os2_put32(output, OS2_GUEST_DLL_HANDLE_BASE + (unsigned)(dll - process->dlls) + 1u);
+                result = OS2_OK;
+            }
+        }
+        emulator->x86.gpr[XXEMUL_X86_RSP] = sp + 4u;
+        emulator->x86.gpr[XXEMUL_X86_RAX] = result;
+        emulator->x86.ip = return_ip;
+        *status = XXEMUL_STATUS_OK;
+        if (info) info->next_address = return_ip;
+        return 1;
+    }
+    if (!strcmp(thunk->api->name, "WinDestroyWindow")) {
+        *status = os2_pm_begin_destroy(process, arguments[0], sp, return_ip);
+        if (info) info->next_address = emulator->x86.ip;
+        return 1;
+    }
+    if (!strcmp(thunk->api->name, "WinCreateStdWindow")) {
+        *status = os2_pm_begin_create(process, arguments, sp, return_ip);
+        if (info) info->next_address = emulator->x86.ip;
+        return 1;
+    }
     if (thunk->api->ordinal == 296u && arguments[0] == 3u && process->terminating) {
         *status = os2_next_exit_handler(process, info);
         return 1;
