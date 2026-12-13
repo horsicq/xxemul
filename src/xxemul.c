@@ -356,6 +356,15 @@ xxemul_status xxemul_windows_publish_video(xxemul *emulator, xxemul_devices *dev
     return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
 }
 
+xxemul_status xxemul_os2_publish_video(xxemul *emulator, xxemul_devices *devices)
+{
+    if (!emulator || !devices || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
+#if XXEMUL_ENABLE_OS2
+    if (emulator->os2) return xxemul_os2_device_frame(emulator->os2, devices);
+#endif
+    return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+}
+
 xxemul_status xxemul_windows_device_input(xxemul *emulator, const xxemul_input_event *event)
 {
 #if XXEMUL_ENABLE_WINDOWS

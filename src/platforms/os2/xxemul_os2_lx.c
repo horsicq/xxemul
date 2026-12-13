@@ -637,6 +637,32 @@ static xxemul_status lx_apply_chain(uint8_t *object, const xx_linear_object *lay
     }
 }
 
+/* A relative relocation is treated as a callable import only when every
+ * source points immediately after an E8/E9 opcode in an executable object. */
+static bool lx_branch_sources(const uint8_t *mapped, const xx_linear_object *object, size_t page_offset,
+                              uint32_t source_type, uint32_t flags, uint32_t source_offset, uint32_t count,
+                              const uint8_t *cursor, const uint8_t *end)
+{
+    uint32_t ignored, kind = flags & 3u;
+    unsigned width;
+    if ((source_type & 15u) != 8u || !(object->flags & LX_OBJECT_EXECUTE)) return false;
+    if (source_type & LX_SOURCE_LIST) {
+        if (!lx_take(&cursor, end, (flags & LX_OBJECT_WIDE) ? 2u : 1u, &ignored)) return false;
+        width = (flags & LX_TARGET_WIDE) ? 4u : 2u;
+        if (kind == 1u && (flags & LX_ORDINAL_NARROW)) width = 1u;
+        if (kind != 3u && !lx_take(&cursor, end, width, &ignored)) return false;
+        if ((flags & LX_TARGET_ADDITIVE) && !lx_take(&cursor, end, (flags & LX_ADDITIVE_WIDE) ? 4u : 2u, &ignored)) return false;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        int64_t site;
+        if ((source_type & LX_SOURCE_LIST) && !lx_take(&cursor, end, 2u, &source_offset)) return false;
+        site = (int64_t)page_offset + (int16_t)source_offset;
+        if (site <= 0 || (uint64_t)site >= object->virtual_size ||
+            (mapped[site - 1] != 0xe8u && mapped[site - 1] != 0xe9u)) return false;
+    }
+    return true;
+}
+
 static xxemul_status lx_apply_page_fixups(lx_fixups *fixups, xxemul *emulator, const xx_linear_object *object,
                                           size_t page_offset, const uint8_t *cursor, const uint8_t *end)
 {
@@ -645,6 +671,7 @@ static xxemul_status lx_apply_page_fixups(lx_fixups *fixups, xxemul *emulator, c
         : emulator->region_data + (object->base_address - emulator->region_address);
     while (cursor != end) {
         uint32_t source_type, flags, source_offset = 0, count = 1;
+        uint32_t import_thunk = 0;
         lx_target target = {0};
         unsigned width;
         xxemul_status status;
@@ -669,15 +696,14 @@ static xxemul_status lx_apply_page_fixups(lx_fixups *fixups, xxemul *emulator, c
         }
         {
             uint32_t resolver_type = source_type;
-            int64_t site = (int64_t)page_offset + (int16_t)source_offset;
             /* Bit 7 is internal metadata, never an LX source flag: an
              * E8/E9 immediate in executable bytes identifies a near branch. */
-            if ((source_type & 0x3fu) == 8u && (object->flags & LX_OBJECT_EXECUTE) &&
-                site > 0 && (uint64_t)site < object->virtual_size &&
-                (mapped[site - 1] == 0xe8u || mapped[site - 1] == 0xe9u)) resolver_type |= 0x80u;
+            if (lx_branch_sources(mapped, object, page_offset, source_type, flags, source_offset, count, cursor, end))
+                resolver_type |= 0x80u;
             status = lx_fixup_target(fixups, emulator, &cursor, end, flags, resolver_type, &target);
         }
         if (status != XXEMUL_STATUS_OK) return status;
+        if (!fixups->module_image && ((flags & 3u) == 1u || (flags & 3u) == 2u)) import_thunk = target.linear;
         /* Other 16-bit offsets depend on an associated selector base. The
          * verified DosTIB export is itself a 16-bit selector constant. */
         if (fixups->module_image && (source_type & 15u) == 5u && !target.tib_selector)
@@ -745,6 +771,10 @@ static xxemul_status lx_apply_page_fixups(lx_fixups *fixups, xxemul *emulator, c
             } else {
                 if ((source_type & 15u) == 8u) value -= object->base_address + (uint32_t)offset + width;
                 lx_write(mapped + (size_t)offset, width, value);
+                if (import_thunk && ((source_type & 15u) == 7u || (source_type & 15u) == 8u)) {
+                    status = xxemul_os2_track_import_binding(emulator, import_thunk, object->base_address + (uint32_t)offset);
+                    if (status != XXEMUL_STATUS_OK) return status;
+                }
             }
         }
     }
@@ -825,7 +855,7 @@ static xxemul_status lx_relocate_module(xxemul *emulator, const uint8_t *bytes, 
     xx_io_device *io;
     xx_lx image;
     lx_input input = {bytes, size, &image};
-    uint8_t *gdt_copy = NULL;
+    uint8_t *gdt_copy = NULL, *ldt_copy = NULL;
     uint32_t *slots = NULL, *aliases = NULL, gdt = 0;
     if (!bytes || !module || !addresses || !module->objects || address_count != module->object_count)
         return XXEMUL_STATUS_INVALID_ARGUMENT;
@@ -855,15 +885,41 @@ static xxemul_status lx_relocate_module(xxemul *emulator, const uint8_t *bytes, 
         }
         gdt = (uint32_t)base;
         gdt_copy = xx_mem_alloc(LX_GDT_SIZE);
+        ldt_copy = xx_mem_alloc(LX_LDT_SIZE);
         slots = xx_mem_calloc(temporary.object_count, sizeof(*slots));
         aliases = xx_mem_calloc(temporary.object_count, sizeof(*aliases));
-        if (!gdt_copy || !slots || !aliases) { status = XXEMUL_STATUS_OUT_OF_MEMORY; goto cleanup; }
+        if (!gdt_copy || !ldt_copy || !slots || !aliases) { status = XXEMUL_STATUS_OUT_OF_MEMORY; goto cleanup; }
         memcpy(gdt_copy, emulator->region_data + (gdt - emulator->region_address), LX_GDT_SIZE);
+        if (emulator->dos_ldtr_limit < LX_LDT_SIZE - 1u || emulator->dos_ldtr_base < emulator->region_address ||
+            emulator->dos_ldtr_base - emulator->region_address > emulator->region_size ||
+            LX_LDT_SIZE > emulator->region_size - (size_t)(emulator->dos_ldtr_base - emulator->region_address)) {
+            status = XXEMUL_STATUS_UNSUPPORTED_SEGMENTED_IMAGE; goto cleanup;
+        }
+        memcpy(ldt_copy, emulator->region_data + (emulator->dos_ldtr_base - emulator->region_address), LX_LDT_SIZE);
         for (uint32_t i = 0; i < temporary.object_count; ++i) {
             const xxemul_os2_lx_module_object *object = &temporary.objects[i];
             uint32_t limit = object->size ? object->size - 1u : 0u;
             uint8_t access = (object->flags & LX_OBJECT_EXECUTE) ? 0xfbu : 0xf3u;
             if (!object->size) continue;
+            if (addresses[i] < 0x20000000u) {
+                uint64_t end = (uint64_t)addresses[i] + object->size;
+                uint32_t first = addresses[i] >> 16u, last = (uint32_t)(((end > 0x20000000u ? 0x20000000u : end) - 1u) >> 16u);
+                for (uint32_t tile = first; tile <= last; ++tile) {
+                    for (uint32_t j = 0; j < i; ++j) {
+                        uint64_t other_end = (uint64_t)addresses[j] + temporary.objects[j].size;
+                        if (temporary.objects[j].size && addresses[j] < ((uint64_t)tile + 1u) * 65536u &&
+                            other_end > (uint64_t)tile * 65536u &&
+                            !!(temporary.objects[j].flags & LX_OBJECT_EXECUTE) != !!(object->flags & LX_OBJECT_EXECUTE)) {
+                            status = XXEMUL_STATUS_UNSUPPORTED_SEGMENTED_IMAGE; goto cleanup;
+                        }
+                    }
+                    if (!(object->flags & LX_OBJECT_EXECUTE) && ldt_copy[tile * 8u + 5u] == 0xfbu) {
+                        status = XXEMUL_STATUS_UNSUPPORTED_SEGMENTED_IMAGE; goto cleanup;
+                    }
+                    if (object->flags & LX_OBJECT_EXECUTE)
+                        lx_descriptor(ldt_copy + tile * 8u, tile << 16u, 0xffffu, 0xfbu, false);
+                }
+            }
             while (next < LX_GDT_SIZE / 8u && (gdt_copy[next * 8u + 5u] & 0x80u)) ++next;
             if (next >= LX_GDT_SIZE / 8u) { status = XXEMUL_STATUS_UNSUPPORTED_SEGMENTED_IMAGE; goto cleanup; }
             slots[i] = next++;
@@ -886,12 +942,14 @@ static xxemul_status lx_relocate_module(xxemul *emulator, const uint8_t *bytes, 
             for (uint32_t i = 0; i < image.object_count; ++i)
                 if (temporary.objects[i].size) memcpy(module->objects[i].data, temporary.objects[i].data, temporary.objects[i].size);
             if (gdt_copy) memcpy(emulator->region_data + (gdt - emulator->region_address), gdt_copy, LX_GDT_SIZE);
+            if (ldt_copy) memcpy(emulator->region_data + (emulator->dos_ldtr_base - emulator->region_address), ldt_copy, LX_LDT_SIZE);
         }
     }
     xx_lx_destroy(&image);
     xx_io_close(io);
 cleanup:
     xx_mem_free(gdt_copy);
+    xx_mem_free(ldt_copy);
     xx_mem_free(slots);
     xx_mem_free(aliases);
     xxemul_os2_lx_free_module_image(&temporary);

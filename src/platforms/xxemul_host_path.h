@@ -28,6 +28,8 @@ int xxemul_host_directory_remove(const char *path);
 int xxemul_host_file_rename(const char *source, const char *destination);
 int xxemul_host_file_replace(const char *source, const char *destination, int overwrite);
 int xxemul_host_file_dos_attributes(const char *path, uint16_t *attributes, int set);
+/* Set creation time in Unix seconds where the host filesystem supports it. */
+int xxemul_host_file_set_creation_time(const char *path, int64_t seconds);
 /* Model DOS allocation units as 4 KiB clusters. */
 int xxemul_host_dos_drive_space(const char *root, uint16_t *available, uint16_t *total);
 

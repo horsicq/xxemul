@@ -110,6 +110,10 @@ XXEMUL_API xxemul_status xxemul_dos_set_mouse_enabled(xxemul *emulator, int enab
 XXEMUL_API xxemul_status xxemul_dos_device_input(xxemul *emulator, const xxemul_input_event *event);
 XXEMUL_API xxemul_status xxemul_dos_publish_video(xxemul *emulator, xxemul_devices *devices);
 
+/* Publish the OS/2 VIO text buffer between guest instructions. This opt-in
+ * snapshot does not include redirected stream output or ANSI interpretation. */
+XXEMUL_API xxemul_status xxemul_os2_publish_video(xxemul *emulator, xxemul_devices *devices);
+
 /* Publish the selected visible Windows guest window's GDI surface and route
  * normalized events to its message queue. Call between guest instructions. */
 XXEMUL_API xxemul_status xxemul_windows_enable_display(xxemul *emulator);

@@ -460,6 +460,37 @@ int xxemul_host_file_dos_attributes(const char *path, uint16_t *attributes, int 
 #endif
 }
 
+int xxemul_host_file_set_creation_time(const char *path, int64_t seconds)
+{
+#if defined(_WIN32)
+    wchar_t buffer[MAX_PATH];
+    wchar_t *wide;
+    HANDLE handle;
+    BY_HANDLE_FILE_INFORMATION info;
+    ULARGE_INTEGER ticks;
+    FILETIME creation;
+    int ok = 0;
+    if (!path || seconds < 0 || seconds > INT64_C(253402300799)) return 0;
+    wide = native_path(path, buffer, MAX_PATH);
+    if (!wide) return 0;
+    handle = CreateFileW(wide, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (handle != INVALID_HANDLE_VALUE) {
+        if (GetFileInformationByHandle(handle, &info) && !(info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE))) {
+            ticks.QuadPart = ((uint64_t)seconds + UINT64_C(11644473600)) * UINT64_C(10000000);
+            creation.dwLowDateTime = ticks.LowPart; creation.dwHighDateTime = ticks.HighPart;
+            ok = SetFileTime(handle, &creation, NULL, NULL) != 0;
+        }
+        CloseHandle(handle);
+    }
+    if (wide != buffer) free(wide);
+    return ok;
+#else
+    (void)path; (void)seconds;
+    return 0;
+#endif
+}
+
 int xxemul_host_dos_drive_space(const char *root, uint16_t *available, uint16_t *total)
 {
     uint64_t total_bytes, available_bytes;

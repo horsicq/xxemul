@@ -18,6 +18,8 @@ typedef struct xxemul_os2_menu {
     xxemul_os2_menu_item items[XXEMUL_OS2_MENU_ITEMS];
 } xxemul_os2_menu;
 xxemul_status xxemul_os2_menu_decode(const uint8_t *bytes, size_t size, xxemul_os2_menu *out);
+/* Validate a complete OS/2 ACCELTABLE before copying it into PM state. */
+xxemul_status xxemul_os2_accel_validate(const uint8_t *bytes, size_t size, uint16_t *count, uint16_t *codepage);
 /* Translate an LX resource directory to already-mapped guest object addresses.
  * Output is untouched on malformed input or insufficient capacity. */
 xxemul_status xxemul_os2_resources_read(const uint8_t *image, size_t size,

@@ -6,6 +6,17 @@
 static uint32_t get16(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8u; }
 static uint32_t get32(const uint8_t *p) { return get16(p) | get16(p + 2u) << 16u; }
 
+xxemul_status xxemul_os2_accel_validate(const uint8_t *bytes, size_t size, uint16_t *count, uint16_t *codepage)
+{
+    uint32_t n;
+    if (!bytes || !count || !codepage) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (size < 4u) return XXEMUL_STATUS_INVALID_IMAGE;
+    n = get16(bytes);
+    if (n != (size - 4u) / 6u || (size - 4u) % 6u) return XXEMUL_STATUS_INVALID_IMAGE;
+    *count = (uint16_t)n; *codepage = (uint16_t)get16(bytes + 2u);
+    return XXEMUL_STATUS_OK;
+}
+
 /* OS/2 RT_MENU blocks have a 10-byte header followed by items; submenu
  * items are followed immediately by another complete block. */
 static xxemul_status read_menu(const uint8_t *bytes, size_t size, size_t *position, uint16_t menu,
