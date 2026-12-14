@@ -42,6 +42,7 @@ typedef uint32_t xxemul_arch;
 #define XXEMUL_ARCH_MOS65XX UINT32_C(7)
 #define XXEMUL_ARCH_Z80 UINT32_C(8)
 #define XXEMUL_ARCH_M680X UINT32_C(9)
+#define XXEMUL_ARCH_IA64 UINT32_C(10)
 
 typedef uint32_t xxemul_mode;
 #define XXEMUL_MODE_X86_16 UINT32_C(16)
@@ -69,6 +70,14 @@ typedef uint32_t xxemul_mode;
 #define XXEMUL_MODE_Z80_16 UINT32_C(0x701)
 #define XXEMUL_MODE_Z80_24 UINT32_C(0x702)
 #define XXEMUL_MODE_M680X_16 UINT32_C(0x801)
+#define XXEMUL_MODE_IA64 UINT32_C(0x901)
+
+/* Minimal IA-64 state. Stacked registers and NaT propagation are not yet
+ * implemented; instructions requiring them stop explicitly. ip encodes the
+ * bundle address and slot number in its low bits. */
+typedef struct xxemul_ia64_state {
+    uint64_t gr[128], predicates, ip;
+} xxemul_ia64_state;
 
 typedef uint32_t xxemul_status;
 #define XXEMUL_STATUS_OK UINT32_C(0)
@@ -235,6 +244,8 @@ XXEMUL_API xxemul *xxemul_create(const xxemul_config *config, xxemul_status *sta
  * select the family and its default execution mode for that CPU. */
 XXEMUL_API xxemul *xxemul_create_cpu(const xxemul_config *config, uint32_t cpu_id, xxemul_status *status);
 XXEMUL_API uint32_t xxemul_get_cpu(const xxemul *emulator);
+XXEMUL_API xxemul_status xxemul_get_ia64_state(const xxemul *emulator, xxemul_ia64_state *state);
+XXEMUL_API xxemul_status xxemul_set_ia64_state(xxemul *emulator, const xxemul_ia64_state *state);
 /** All CPU profiles enable their available undocumented opcodes by default.
  * Pass zero to disable them for formatting and execution, or nonzero to enable.
  * Both settings succeed on profiles with no separate undocumented opcode set. */

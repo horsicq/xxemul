@@ -200,6 +200,7 @@ xxemul *xxemul_create_cpu(const xxemul_config *config, uint32_t cpu_id, xxemul_s
     if ((config->mode == XXEMUL_MODE_ARM_A32 || config->mode == XXEMUL_MODE_ARM_A64) && (config->entry_address & UINT64_C(3)) != 0) {
         return NULL;
     }
+    if (config->arch == XXEMUL_ARCH_IA64 && (config->entry_address & UINT64_C(15))) return NULL;
     if ((config->mode == XXEMUL_MODE_ARM_T32 || config->arch == XXEMUL_ARCH_M68K) && (config->entry_address & UINT64_C(1)) != 0) {
         return NULL;
     }
@@ -225,6 +226,9 @@ xxemul *xxemul_create_cpu(const xxemul_config *config, uint32_t cpu_id, xxemul_s
 
     stack_top = config->region_address + (uint64_t)config->region_size;
     switch (config->arch) {
+#if XXEMUL_ENABLE_IA64
+        case XXEMUL_ARCH_IA64: xxemul_ia64_init(emulator, config->entry_address, stack_top); return emulator;
+#endif
 #if XXEMUL_ENABLE_PPC
         case XXEMUL_ARCH_PPC: xxemul_ppc_init(emulator, config->entry_address, stack_top); return emulator;
 #endif
@@ -1155,6 +1159,9 @@ static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info)
         return XXEMUL_STATUS_HALTED;
     }
     switch (emulator->arch) {
+#if XXEMUL_ENABLE_IA64
+        case XXEMUL_ARCH_IA64: return xxemul_ia64_step(emulator, info);
+#endif
 #if XXEMUL_ENABLE_PPC
         case XXEMUL_ARCH_PPC: return xxemul_ppc_step(emulator, info);
 #endif
@@ -1309,6 +1316,9 @@ xxemul_status xxemul_run(xxemul *emulator, uint64_t instruction_limit, uint64_t 
 static size_t xxemul_format_instruction(xxemul *emulator, char *buffer, size_t buffer_size)
 {
     switch (emulator->arch) {
+#if XXEMUL_ENABLE_IA64
+        case XXEMUL_ARCH_IA64: return xxemul_ia64_format_current(emulator, buffer, buffer_size);
+#endif
 #if XXEMUL_ENABLE_PPC
         case XXEMUL_ARCH_PPC: return xxemul_ppc_format_current(emulator, buffer, buffer_size);
 #endif
@@ -1422,6 +1432,9 @@ xxemul_status xxemul_get_current_address(const xxemul *emulator, uint64_t *addre
         return XXEMUL_STATUS_INVALID_ARGUMENT;
     }
     switch (emulator->arch) {
+#if XXEMUL_ENABLE_IA64
+        case XXEMUL_ARCH_IA64: *address = emulator->ia64.ip; return XXEMUL_STATUS_OK;
+#endif
         case XXEMUL_ARCH_PPC: *address = emulator->ppc.pc; return XXEMUL_STATUS_OK;
         case XXEMUL_ARCH_SPU: *address = emulator->spu.pc; return XXEMUL_STATUS_OK;
         case XXEMUL_ARCH_MOS65XX: *address = emulator->mos65xx.pc; return XXEMUL_STATUS_OK;
@@ -1450,6 +1463,9 @@ xxemul_status xxemul_get_stack_address(const xxemul *emulator, uint64_t *address
         return XXEMUL_STATUS_INVALID_ARGUMENT;
     }
     switch (emulator->arch) {
+#if XXEMUL_ENABLE_IA64
+        case XXEMUL_ARCH_IA64: *address = emulator->ia64.gr[12]; return XXEMUL_STATUS_OK;
+#endif
         case XXEMUL_ARCH_PPC: *address = emulator->ppc.gpr[1] & (emulator->decode_mode == 64 ? UINT64_MAX : UINT32_MAX); return XXEMUL_STATUS_OK;
 #if XXEMUL_ENABLE_SPU
         case XXEMUL_ARCH_SPU: *address = xxemul_spu_stack_address(emulator); return XXEMUL_STATUS_OK;

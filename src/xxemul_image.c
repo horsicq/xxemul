@@ -76,6 +76,10 @@ xxemul *xxemul_image_allocate(xxemul_arch arch, xxemul_mode mode, uint64_t base,
         emulator->x86.ip = entry;
         emulator->x86.flags = 2u;
         emulator->x86.gpr[XXEMUL_X86_RSP] = stack_top;
+    } else if (arch == XXEMUL_ARCH_IA64) {
+        emulator->ia64.ip = entry;
+        emulator->ia64.gr[12] = stack_top;
+        emulator->ia64.predicates = 1u;
     } else if (arch == XXEMUL_ARCH_MIPS) {
         emulator->mips.pc = (uint32_t)entry;
         emulator->mips.gpr[29] = (uint32_t)stack_top;

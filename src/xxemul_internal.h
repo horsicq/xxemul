@@ -165,6 +165,7 @@ struct xxemul {
         xxemul_mos65xx_state mos65xx;
         xxemul_z80_state z80;
         xxemul_m680x_state m680x;
+        xxemul_ia64_state ia64;
     };
     uint32_t z80_bc_alt, z80_de_alt, z80_hl_alt;
     uint16_t z80_af_alt;
@@ -366,6 +367,9 @@ void xxemul_z80_init(xxemul *emulator, uint64_t entry, uint64_t stack_top);
 xxemul_status xxemul_z80_step(xxemul *emulator, xxemul_step_info *info);
 size_t xxemul_z80_format_current(xxemul *emulator, char *buffer, size_t size);
 void xxemul_m680x_init(xxemul *emulator, uint64_t entry, uint64_t stack_top);
+void xxemul_ia64_init(xxemul *emulator, uint64_t entry, uint64_t stack_top);
+xxemul_status xxemul_ia64_step(xxemul *emulator, xxemul_step_info *info);
+size_t xxemul_ia64_format_current(xxemul *emulator, char *buffer, size_t size);
 xxemul_status xxemul_m680x_step(xxemul *emulator, xxemul_step_info *info);
 size_t xxemul_m680x_format_current(xxemul *emulator, char *buffer, size_t size);
 

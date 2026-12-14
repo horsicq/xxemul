@@ -1,6 +1,9 @@
 /* Copyright (c) 2026 hors<horsicq@gmail.com> */
 
 #include "xxemul_internal.h"
+#if XXEMUL_ENABLE_IA64
+#include <cdisasm/cdisasm_ia64.h>
+#endif
 
 /* In order of preference for a profile without an explicit mode. */
 static const struct {
@@ -8,6 +11,9 @@ static const struct {
     xxemul_mode mode;
     uint32_t decode_mode;
 } cpu_modes[] = {
+#if XXEMUL_ENABLE_IA64
+    {XXEMUL_ARCH_IA64, XXEMUL_MODE_IA64, CDISASM_IA64_MODE_64},
+#endif
 #if XXEMUL_ENABLE_X86
     {XXEMUL_ARCH_X86, XXEMUL_MODE_X86_64, 64}, {XXEMUL_ARCH_X86, XXEMUL_MODE_X86_32, 32}, {XXEMUL_ARCH_X86, XXEMUL_MODE_X86_16, 16},
 #endif
@@ -43,6 +49,9 @@ static const struct {
 
 static const cdisasm_cpu_id default_cpus[] = {
     [0] = CDISASM_CPU_UNKNOWN,
+#if XXEMUL_ENABLE_IA64
+    [XXEMUL_ARCH_IA64] = CDISASM_IA64_CPU_ITANIUM,
+#endif
 #if XXEMUL_ENABLE_X86
     [XXEMUL_ARCH_X86] = CDISASM_CPU_X86,
 #endif
@@ -173,6 +182,29 @@ int xxemul_cpu_configure(xxemul *e, cdisasm_cpu_id cpu)
 uint32_t xxemul_get_cpu(const xxemul *e)
 {
     return e ? e->cpu_id : CDISASM_CPU_UNKNOWN;
+}
+
+xxemul_status xxemul_get_ia64_state(const xxemul *e, xxemul_ia64_state *state)
+{
+#if XXEMUL_ENABLE_IA64
+    if (!e || !state || e->arch != XXEMUL_ARCH_IA64) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    *state = e->ia64;
+    return XXEMUL_STATUS_OK;
+#else
+    (void)e; (void)state; return XXEMUL_STATUS_INVALID_ARGUMENT;
+#endif
+}
+
+xxemul_status xxemul_set_ia64_state(xxemul *e, const xxemul_ia64_state *state)
+{
+#if XXEMUL_ENABLE_IA64
+    if (!e || !state || e->arch != XXEMUL_ARCH_IA64 || (state->ip & 15u) > 2u || state->gr[0] || !(state->predicates & 1u))
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    e->ia64 = *state; e->halted = 0;
+    return XXEMUL_STATUS_OK;
+#else
+    (void)e; (void)state; return XXEMUL_STATUS_INVALID_ARGUMENT;
+#endif
 }
 
 xxemul_status xxemul_set_undocumented_opcodes(xxemul *e, int enabled)

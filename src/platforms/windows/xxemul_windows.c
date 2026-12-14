@@ -5449,6 +5449,13 @@ xxemul_windows *xxemul_windows_create(xxemul *emulator, const char *program_path
     int is_64;
 
     if (status != NULL) *status = XXEMUL_STATUS_INVALID_ARGUMENT;
+    /* IA-64 requires its own Windows process ABI and import-call bridge.
+     * Reject process creation until those are implemented, rather than
+     * dispatching an IA-64 guest through an x86 or ARM calling convention. */
+    if (emulator != NULL && emulator->arch == XXEMUL_ARCH_IA64) {
+        if (status != NULL) *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+        return NULL;
+    }
     if (emulator == NULL || program_path == NULL || working_directory == NULL ||
         !((emulator->arch == XXEMUL_ARCH_X86 && (emulator->mode == XXEMUL_MODE_X86_32 || emulator->mode == XXEMUL_MODE_X86_64)) ||
           (emulator->arch == XXEMUL_ARCH_ARM &&

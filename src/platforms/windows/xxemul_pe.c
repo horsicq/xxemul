@@ -121,6 +121,11 @@ static int xxemul_pe_machine_mode(uint16_t machine, xxemul_image_format format, 
             *arch = XXEMUL_ARCH_ARM;
             *mode = XXEMUL_MODE_ARM_A64;
             return 1;
+        case 0x0200u:
+            if (format != XXEMUL_IMAGE_PE64 || (*entry & UINT64_C(15)) != 0u) return 0;
+            *arch = XXEMUL_ARCH_IA64;
+            *mode = XXEMUL_MODE_IA64;
+            return 1;
         default: return 0;
     }
 }
@@ -148,6 +153,10 @@ xxemul *xxemul_load_pe(xxemul_image_format format, const uint8_t *image, size_t 
     if (base > UINT64_MAX - pe.entry_point_rva) goto done;
     entry = base + pe.entry_point_rva;
     if (!xxemul_pe_machine_mode(xx_pe_get_machine(&pe), format, &entry, &arch, &mode)) {
+        if (xx_pe_get_machine(&pe) == 0x0200u) {
+            *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+            goto done;
+        }
         /* Some packers scribble the COFF machine word (NsPack 3.6's
          * GlobalPtr.exe is x64 code carrying machine 0x0200). The
          * optional-header magic already fixes the execution width, so
@@ -179,6 +188,19 @@ xxemul *xxemul_load_pe(xxemul_image_format format, const uint8_t *image, size_t 
     emulator = xxemul_image_allocate(arch, mode, base, mapped_size, entry, 0, status);
     if (emulator == NULL) {
         goto done;
+    }
+    /* PE's Global Ptr directory contains an RVA, not a pointer to a table.
+     * On IA-64 the image global pointer is held in r1. The directory's
+     * size must be zero; a zero RVA means no global pointer was supplied. */
+    if (arch == XXEMUL_ARCH_IA64 && pe.number_of_data_directories > 8u) {
+        uint32_t gp_rva = pe.data_directory_rva[8];
+        if (pe.data_directory_size[8] != 0u || (gp_rva && base > UINT64_MAX - gp_rva)) {
+            *status = XXEMUL_STATUS_INVALID_IMAGE;
+            xxemul_destroy(emulator);
+            emulator = NULL;
+            goto done;
+        }
+        if (gp_rva) emulator->ia64.gr[1] = base + gp_rva;
     }
     /* Packers such as NeoLite 2.0 declare a SizeOfHeaders larger than the
      * file (stub-less headers, sections rebuilt at runtime). Clamp the copy
