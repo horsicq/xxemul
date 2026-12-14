@@ -1197,6 +1197,34 @@ static int win_guest_string(xxemul_windows *process, uint64_t address, char *buf
     return 0;
 }
 
+/* Message boxes and other user-visible text may carry ANSI bytes above 0x7f
+ * (localized messages). Read them without rejecting the whole call: the text
+ * is only logged, and failing here raised a nested exception inside Delphi's
+ * own UnhandledException handler (UPX 0.94 trainers looped until the stack
+ * was exhausted). Wide strings are narrowed to '?' for non-ASCII units. */
+static int win_guest_text(xxemul_windows *process, uint64_t address, char *buffer, size_t capacity, int wide)
+{
+    size_t i;
+    for (i = 0; i + 1 < capacity; ++i) {
+        uint64_t ch;
+        if (!win_load(process, address + i * (wide ? 2u : 1u), (uint8_t)(wide ? 2u : 1u), &ch)) {
+            if (i == 0 && address == 0) {
+                buffer[0] = '\0';
+                return 1;
+            }
+            buffer[i] = '\0';
+            return i > 0;
+        }
+        if (ch == 0) {
+            buffer[i] = '\0';
+            return 1;
+        }
+        buffer[i] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : (ch == '\t' || ch == '\n' || ch == '\r' ? (char)ch : '?');
+    }
+    buffer[capacity - 1] = '\0';
+    return 1;
+}
+
 static int win_console_read_rect(xxemul_windows *process, uint64_t address, win_console_rect *rect)
 {
     uint8_t bytes[8];
@@ -14883,8 +14911,8 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         if (process->device_enabled) return win_message_box_begin(process, arg, wide);
         message[0] = '\0';
         caption[0] = '\0';
-        if ((arg[1] && !win_guest_string(process, arg[1], message, sizeof(message), wide)) ||
-            (arg[2] && !win_guest_string(process, arg[2], caption, sizeof(caption), wide)))
+        if ((arg[1] && !win_guest_text(process, arg[1], message, sizeof(message), wide)) ||
+            (arg[2] && !win_guest_text(process, arg[2], caption, sizeof(caption), wide)))
             return XXEMUL_STATUS_ADDRESS_FAULT;
         snprintf(line, sizeof(line), "[MessageBox] %s: %s\n", caption, message);
         length = strlen(line);
@@ -17956,19 +17984,21 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
      * hard UNSUPPORTED_INSTRUCTION fault killed installers and keygens that
      * merely showed a splash image. Return a failure HRESULT and clear the
      * out pointer instead, so the application can take its error path. */
-    if (strcmp(name, "OleLoadPicture") == 0) {
-        if (arg[4] && !win_store(process, arg[4], word_size, 0u)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (strcmp(name, "OleLoadPicture") == 0 || strcmp(name, "OleLoadPicturePath") == 0 || strcmp(name, "OleCreateFontIndirect") == 0) {
+        /* No GDI+ picture/font decoder is modeled. Return E_FAIL, but still
+         * hand back a valid COM object: Delphi keygens check the HRESULT and
+         * skip drawing, then unconditionally call Release on the out pointer
+         * (a NULL there faults at the vtable load). */
+        uint64_t out_slot = arg[strcmp(name, "OleCreateFontIndirect") == 0 ? 2 : (strcmp(name, "OleLoadPicture") == 0 ? 4 : 5)];
         *result = UINT32_C(0x80004005); /* E_FAIL */
-        return XXEMUL_STATUS_OK;
-    }
-    if (strcmp(name, "OleLoadPicturePath") == 0) {
-        if (arg[5] && !win_store(process, arg[5], word_size, 0u)) return XXEMUL_STATUS_ADDRESS_FAULT;
-        *result = UINT32_C(0x80004005);
-        return XXEMUL_STATUS_OK;
-    }
-    if (strcmp(name, "OleCreateFontIndirect") == 0) {
-        if (arg[2] && !win_store(process, arg[2], word_size, 0u)) return XXEMUL_STATUS_ADDRESS_FAULT;
-        *result = UINT32_C(0x80004005);
+#if defined(_WIN32)
+        if (out_slot) {
+            if (SUCCEEDED(win_storage_publish(process, NULL, 1, out_slot))) return XXEMUL_STATUS_OK;
+            if (!win_store(process, out_slot, word_size, 0u)) return XXEMUL_STATUS_ADDRESS_FAULT;
+            return XXEMUL_STATUS_OK;
+        }
+#endif
+        if (out_slot && !win_store(process, out_slot, word_size, 0u)) return XXEMUL_STATUS_ADDRESS_FAULT;
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "PropertySheet") == 0 || strcmp(name, "PropertySheetA") == 0 || strcmp(name, "PropertySheetW") == 0) {
@@ -19725,6 +19755,10 @@ static int win_exception_api(xxemul_windows *process, const win_api *api, const 
             return 1;
         }
         if (!process->unhandled_filter) {
+            /* Keep returning EXCEPTION_EXECUTE_HANDLER: Delphi's handler shows
+             * its own message box after this call, and terminating here removed
+             * the box from dumps that verified through it (Upack stage dumps).
+             * The real non-ASCII message failure was in win_guest_text. */
             value = 1u;
             goto exception_api_result;
         }
