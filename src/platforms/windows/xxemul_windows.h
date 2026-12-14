@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 typedef struct xxemul_windows xxemul_windows;
+int xxemul_windows_ia64_try_step(xxemul_windows *process, xxemul_step_info *info, xxemul_status *status);
 #define XXEMUL_WINDOWS_SINGLE_STEP_FAULT UINT32_C(0x80000004)
 /* User-mode mapping of KUSER_SHARED_DATA. Every real NT process sees a
  * read-only page at this fixed address; protectors read NtBuildNumber and the

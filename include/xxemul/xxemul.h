@@ -72,11 +72,13 @@ typedef uint32_t xxemul_mode;
 #define XXEMUL_MODE_M680X_16 UINT32_C(0x801)
 #define XXEMUL_MODE_IA64 UINT32_C(0x901)
 
-/* Minimal IA-64 state. Stacked registers and NaT propagation are not yet
- * implemented; instructions requiring them stop explicitly. ip encodes the
- * bundle address and slot number in its low bits. */
+/* Minimal IA-64 state. gr[32..127] are the bounded physical stacked-register
+ * backing; logical r32 starts at gr[32+rse_base]. Register-stack spilling,
+ * rotation and NaT are not implemented. ip encodes bundle address and slot. */
 typedef struct xxemul_ia64_state {
     uint64_t gr[128], predicates, ip;
+    uint64_t pfs, br[8];
+    uint8_t rse_sof, rse_sol, rse_base;
 } xxemul_ia64_state;
 
 typedef uint32_t xxemul_status;

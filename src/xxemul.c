@@ -592,6 +592,25 @@ xxemul_status xxemul_start_process(xxemul *emulator, xxemul_image_format format,
     if (XXEMUL_ENABLE_DARWIN && emulator->darwin != NULL) return XXEMUL_STATUS_INVALID_ARGUMENT;
     if (XXEMUL_ENABLE_WINDOWS && (format == XXEMUL_IMAGE_PE32 || format == XXEMUL_IMAGE_PE64)) {
         size_t skip = argc > 0 ? 1u : 0u;
+#if XXEMUL_ENABLE_IA64
+        if (emulator->arch == XXEMUL_ARCH_IA64) {
+            /* Keep failed partial IA-64 initialization transactional. The
+             * Windows builder writes TEB/PEB and import data into this region
+             * before it knows whether the restricted image is supported. */
+            xxemul_ia64_state before = emulator->ia64;
+            uint8_t *saved = (uint8_t *)xx_mem_alloc(emulator->region_size);
+            if (!saved) return XXEMUL_STATUS_OUT_OF_MEMORY;
+            xx_mem_copy(saved, emulator->region_data, emulator->region_size);
+            emulator->windows = xxemul_windows_create(emulator, program_path, working_directory, argv == NULL ? NULL : argv + skip,
+                                                       (size_t)argc - skip, &status);
+            if (!emulator->windows) {
+                xx_mem_copy(emulator->region_data, saved, emulator->region_size);
+                emulator->ia64 = before;
+            }
+            xx_mem_free(saved);
+            return emulator->windows == NULL ? status : XXEMUL_STATUS_OK;
+        }
+#endif
         emulator->windows = xxemul_windows_create(emulator, program_path, working_directory, argv == NULL ? NULL : argv + skip, (size_t)argc - skip, &status);
         return emulator->windows == NULL ? status : XXEMUL_STATUS_OK;
     }
@@ -1160,7 +1179,11 @@ static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info)
     }
     switch (emulator->arch) {
 #if XXEMUL_ENABLE_IA64
-        case XXEMUL_ARCH_IA64: return xxemul_ia64_step(emulator, info);
+        case XXEMUL_ARCH_IA64:
+#if XXEMUL_ENABLE_WINDOWS
+            if (emulator->windows && xxemul_windows_ia64_try_step(emulator->windows, info, &status)) return status;
+#endif
+            return xxemul_ia64_step(emulator, info);
 #endif
 #if XXEMUL_ENABLE_PPC
         case XXEMUL_ARCH_PPC: return xxemul_ppc_step(emulator, info);

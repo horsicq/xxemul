@@ -14,6 +14,11 @@ static uint32_t xxemul_pe_u32(const uint8_t *bytes)
     return (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8) | ((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
 }
 
+static uint64_t xxemul_pe_u64(const uint8_t *bytes)
+{
+    return (uint64_t)xxemul_pe_u32(bytes) | ((uint64_t)xxemul_pe_u32(bytes + 4u) << 32u);
+}
+
 /* Validate the entire directory before modifying any mapped image bytes.
  * A private copy keeps relocation targets from changing the table while it
  * is being walked, including unusual relocations into the table itself. */
@@ -122,7 +127,7 @@ static int xxemul_pe_machine_mode(uint16_t machine, xxemul_image_format format, 
             *mode = XXEMUL_MODE_ARM_A64;
             return 1;
         case 0x0200u:
-            if (format != XXEMUL_IMAGE_PE64 || (*entry & UINT64_C(15)) != 0u) return 0;
+            if (format != XXEMUL_IMAGE_PE64 || (*entry & UINT64_C(7)) != 0u) return 0;
             *arch = XXEMUL_ARCH_IA64;
             *mode = XXEMUL_MODE_IA64;
             return 1;
@@ -185,7 +190,10 @@ xxemul *xxemul_load_pe(xxemul_image_format format, const uint8_t *image, size_t 
             goto done;
         }
     }
-    emulator = xxemul_image_allocate(arch, mode, base, mapped_size, entry, 0, status);
+    /* IA-64 AddressOfEntryPoint addresses a procedure-label descriptor,
+     * not executable code. A placeholder aligned bundle address is used
+     * until the image is copied and its base relocations have been applied. */
+    emulator = xxemul_image_allocate(arch, mode, base, mapped_size, arch == XXEMUL_ARCH_IA64 ? base : entry, 0, status);
     if (emulator == NULL) {
         goto done;
     }
@@ -227,7 +235,33 @@ xxemul *xxemul_load_pe(xxemul_image_format format, const uint8_t *image, size_t 
     if (*status != XXEMUL_STATUS_OK) {
         xxemul_destroy(emulator);
         emulator = NULL;
+    } else if (arch == XXEMUL_ARCH_IA64) {
+        uint64_t target, gp, rva;
+        int executable = 0;
+        if (pe.entry_point_rva > pe.size_of_image || 16u > pe.size_of_image - pe.entry_point_rva) goto invalid_ia64_entry;
+        target = xxemul_pe_u64(emulator->region_data + pe.entry_point_rva);
+        gp = xxemul_pe_u64(emulator->region_data + pe.entry_point_rva + 8u);
+        if (target < base || (target & 15u) || target - base >= pe.size_of_image ||
+            pe.size_of_image - (target - base) < 16u) goto invalid_ia64_entry;
+        rva = target - base;
+        for (index = 0u; index < xx_pe_get_number_of_sections(&pe); ++index) {
+            const xx_pe_section *section = xx_pe_get_section(&pe, index);
+            uint64_t span = section->virtual_size ? section->virtual_size : section->raw_size;
+            if ((section->characteristics & UINT32_C(0x20000000)) && rva >= section->virtual_address &&
+                rva - section->virtual_address <= span && span - (rva - section->virtual_address) >= 16u) {
+                executable = 1;
+                break;
+            }
+        }
+        if (!executable) goto invalid_ia64_entry;
+        emulator->ia64.ip = target;
+        emulator->ia64.gr[1] = gp;
     }
+    goto done;
+invalid_ia64_entry:
+    *status = XXEMUL_STATUS_INVALID_IMAGE;
+    xxemul_destroy(emulator);
+    emulator = NULL;
 done:
     xx_pe_destroy(&pe);
     return emulator;

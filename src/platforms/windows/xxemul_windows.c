@@ -138,6 +138,10 @@
 #define WIN_BSEARCH_RETURN_OFFSET UINT64_C(0x9800)
 #define WIN_QSORT_RETURN_OFFSET UINT64_C(0x8fe0)
 #define WIN_PROCESS_RETURN_OFFSET UINT64_C(0x8fd0)
+/* Reserved only by the restricted IA-64 runtime: a procedure label and
+ * intercepted entry for the one implemented imported API, ExitProcess. */
+#define WIN_IA64_EXIT_LABEL_OFFSET UINT64_C(0x9b00)
+#define WIN_IA64_EXIT_ENTRY_OFFSET UINT64_C(0x9b10)
 #define WIN_SEH_RETURN_OFFSET UINT64_C(0x8fc0)
 #define WIN_THREAD_RETURN_OFFSET UINT64_C(0x8fa0)
 #define WIN_DLL_RETURN_OFFSET UINT64_C(0x8f70)
@@ -869,6 +873,7 @@ struct xxemul_windows {
     win_child_process children[WIN_MAX_CHILDREN];
     uint32_t child_tick;
     uint8_t tree_owner, process_depth, process_terminated, child_waiting;
+    uint8_t ia64_exit_bound;
     uint8_t process_handles_closed;
     uint32_t virtual_tick;
     uint32_t random_state;
@@ -1051,7 +1056,7 @@ static xxemul_status win_critical_initialize(xxemul_windows *process, uint64_t a
 
 static uint8_t win_word_size(const xxemul *emulator)
 {
-    return emulator->mode == XXEMUL_MODE_X86_64 || emulator->mode == XXEMUL_MODE_ARM_A64 ? 8u : 4u;
+    return emulator->mode == XXEMUL_MODE_X86_64 || emulator->mode == XXEMUL_MODE_ARM_A64 || emulator->arch == XXEMUL_ARCH_IA64 ? 8u : 4u;
 }
 
 static uint16_t win_le16(const uint8_t *data)
@@ -4744,6 +4749,51 @@ static const char *win_oleaut32_ordinal_name(uint16_t ordinal)
     return spec ? spec->name : NULL;
 }
 
+/* A bounded first IA-64 import bridge. Its IAT entries contain pointers to
+ * two-word procedure labels, not x86 machine-code thunks. Unknown APIs and
+ * malformed import tables fail closed; no other API is fabricated. */
+static int win_bind_ia64_imports(xxemul_windows *process, const uint8_t *optional, size_t optional_size)
+{
+    uint64_t slots[64]; size_t used = 0u; uint32_t rva, size, count; const uint8_t *table;
+    int ended = 0;
+    if (optional_size < 112u) return 0;
+    count = win_le32(optional + 108u);
+    if (count <= 1u) return 1;
+    if (optional_size < 128u) return 0;
+    rva = win_le32(optional + 120u); size = win_le32(optional + 124u);
+    if (!rva && !size) return 1;
+    if (!rva || size < 20u || !win_image_rva(process, rva, size, &table)) return 0;
+    for (size_t offset = 0u; offset + 20u <= size; offset += 20u) {
+        const uint8_t *entry = table + offset, *p;
+        uint32_t lookup = win_le32(entry), module_rva = win_le32(entry + 12u), iat = win_le32(entry + 16u);
+        char module[48]; int terminated = 0;
+        if (!(lookup | win_le32(entry + 4u) | win_le32(entry + 8u) | module_rva | iat)) { ended = 1; break; }
+        if (!module_rva || !iat || !win_image_string(process, module_rva, module, sizeof(module)) || !win_equal(module, "kernel32.dll")) return 0;
+        if (!lookup) lookup = iat;
+        for (size_t i = 0u; i <= 64u; ++i) {
+            uint64_t raw, lookup_slot = (uint64_t)lookup + i * 8u, iat_slot = (uint64_t)iat + i * 8u;
+            char symbol[128];
+            if (!win_image_rva(process, lookup_slot, 8u, &p)) return 0;
+            raw = win_le64(p);
+            if (!win_image_rva(process, iat_slot, 8u, &p)) return 0;
+            if (!raw) { terminated = 1; break; }
+            if (used == sizeof(slots) / sizeof(slots[0]) || raw > UINT32_MAX - 2u ||
+                !win_image_string(process, raw + 2u, symbol, sizeof(symbol)) || strcmp(symbol, "ExitProcess")) return 0;
+            slots[used++] = process->image_base + iat_slot;
+        }
+        if (!terminated) return 0;
+    }
+    if (!ended) return 0;
+    if (used) {
+        uint64_t label = process->runtime_base + WIN_IA64_EXIT_LABEL_OFFSET;
+        if (!win_store(process, label, 8u, process->runtime_base + WIN_IA64_EXIT_ENTRY_OFFSET) ||
+            !win_store(process, label + 8u, 8u, 0u)) return 0;
+        for (size_t i = 0u; i < used; ++i) if (!win_store(process, slots[i], 8u, label)) return 0;
+        process->ia64_exit_bound = 1u;
+    }
+    return 1;
+}
+
 static int win_bind_imports(xxemul_windows *process, const uint8_t *optional, size_t optional_size, int is_64)
 {
     uint32_t import_rva, import_size;
@@ -5206,7 +5256,8 @@ static void win_kuser_shared_init(xxemul_windows *process)
         win_put32(shared + 0x01cu, (uint32_t)(ticks >> 32u));
         win_put32(shared + 0x320u, (uint32_t)((ticks / 10000u) & UINT64_C(0xffffffff)));
     }
-    win_put16(shared + 0x02cu, (uint16_t)(process->emulator->windows_native_amd64 || win_word_size(process->emulator) == 8u ? 0x8664u : 0x014cu));
+    win_put16(shared + 0x02cu, (uint16_t)(process->emulator->arch == XXEMUL_ARCH_IA64 ? 0x0200u :
+              (process->emulator->windows_native_amd64 || win_word_size(process->emulator) == 8u ? 0x8664u : 0x014cu)));
     for (i = 0u; i < sizeof(system_root) - 1u; ++i) win_put16(shared + 0x030u + i * 2u, (uint16_t)(unsigned char)system_root[i]);
     win_put32(shared + 0x244u, 0x00200000u); /* LargePageMinimum */
     win_put32(shared + 0x260u, WIN_OS_VERSION_BUILD);
@@ -5218,7 +5269,7 @@ static void win_kuser_shared_init(xxemul_windows *process)
      * bit) mirrors CPUID.01H:EDX. VMProtect 3.8 checks SSE2 here during VM
      * initialization and reports "Initialization error 3" when the field is
      * zero (FP, TSC, CX8, SEP, CMOV, MMX, FXSR, SSE, SSE2). */
-    win_put32(shared + 0x274u, 0x07808911u);
+    win_put32(shared + 0x274u, process->emulator->arch == XXEMUL_ARCH_IA64 ? 0u : 0x07808911u);
     win_put32(shared + 0x278u, 0u);
     win_put32(shared + 0x2f8u, 0u); /* SafeBootMode / virtualization flags */
     win_put32(shared + 0x30cu, 10000000u); /* QpcFrequency */
@@ -5308,7 +5359,8 @@ static int win_prepare_runtime(xxemul_windows *process, const char *const *argum
 
     /* The loader lists are circular LIST_ENTRYs with genuine-sized Unicode
      * descriptors, allowing guest PEB walks and PE export-name resolution. */
-    if (win_find_module(process, "ntdll.dll", 1) == NULL || win_find_module(process, "kernel32.dll", 1) == NULL || win_find_module(process, "kernelbase.dll", 1) == NULL)
+    if (emulator->arch != XXEMUL_ARCH_IA64 &&
+        (win_find_module(process, "ntdll.dll", 1) == NULL || win_find_module(process, "kernel32.dll", 1) == NULL || win_find_module(process, "kernelbase.dll", 1) == NULL))
         return 0;
     process->loader_ready = 1u;
     if (!win_loader_lists(process)) return 0;
@@ -5382,7 +5434,16 @@ static int win_prepare_runtime(xxemul_windows *process, const char *const *argum
         emulator->x86.segment[XXEMUL_X86_GS] = 0x2bu;
         emulator->x86.flags |= 0x202u;
     }
-    if (emulator->arch == XXEMUL_ARCH_ARM) {
+    if (emulator->arch == XXEMUL_ARCH_IA64) {
+        /* Windows IA-64 reserves r13 for the TEB. The entry function has a
+         * 16-byte aligned memory stack and returns through branch register b0.
+         * No register-stack backing-store spills or imported calls are
+         * supported by this restricted startup path. */
+        emulator->ia64.gr[12] = stack_top - 16u;
+        emulator->ia64.gr[13] = process->runtime_base;
+        emulator->ia64.br[0] = process->runtime_base + WIN_PROCESS_RETURN_OFFSET;
+        process->process_return = emulator->ia64.br[0];
+    } else if (emulator->arch == XXEMUL_ARCH_ARM) {
         if (word_size == 4u) emulator->arm.pstate = (emulator->arm.pstate & ~UINT32_C(0x1f)) | 0x10u;
         /* AAPCS stack alignment and an explicit return-to-ExitProcess thunk.
          * Windows ARM64 reserves X18 for its TEB; ARM32 has no x86 segment. */
@@ -5449,17 +5510,11 @@ xxemul_windows *xxemul_windows_create(xxemul *emulator, const char *program_path
     int is_64;
 
     if (status != NULL) *status = XXEMUL_STATUS_INVALID_ARGUMENT;
-    /* IA-64 requires its own Windows process ABI and import-call bridge.
-     * Reject process creation until those are implemented, rather than
-     * dispatching an IA-64 guest through an x86 or ARM calling convention. */
-    if (emulator != NULL && emulator->arch == XXEMUL_ARCH_IA64) {
-        if (status != NULL) *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
-        return NULL;
-    }
     if (emulator == NULL || program_path == NULL || working_directory == NULL ||
         !((emulator->arch == XXEMUL_ARCH_X86 && (emulator->mode == XXEMUL_MODE_X86_32 || emulator->mode == XXEMUL_MODE_X86_64)) ||
           (emulator->arch == XXEMUL_ARCH_ARM &&
-           (emulator->mode == XXEMUL_MODE_ARM_A32 || emulator->mode == XXEMUL_MODE_ARM_T32 || emulator->mode == XXEMUL_MODE_ARM_A64))) ||
+           (emulator->mode == XXEMUL_MODE_ARM_A32 || emulator->mode == XXEMUL_MODE_ARM_T32 || emulator->mode == XXEMUL_MODE_ARM_A64)) ||
+          (emulator->arch == XXEMUL_ARCH_IA64 && emulator->mode == XXEMUL_MODE_IA64)) ||
         emulator->region_size < WIN_RUNTIME_SIZE + 0x80000u || (argument_count != 0u && arguments == NULL))
         return NULL;
     bytes = emulator->region_data;
@@ -5473,6 +5528,24 @@ xxemul_windows *xxemul_windows_create(xxemul *emulator, const char *program_path
     magic = win_le16(optional);
     is_64 = win_word_size(emulator) == 8u;
     if (magic != (is_64 ? 0x20bu : 0x10bu)) return NULL;
+    if (emulator->arch == XXEMUL_ARCH_IA64) {
+        static const unsigned unavailable[] = {9u, 13u, 14u}; /* TLS, delay imports, managed */
+        uint32_t count;
+        if (optional_size < 112u || (win_le16(bytes + pe_offset + 22u) & 0x2000u)) {
+            if (status) *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+            return NULL;
+        }
+        count = win_le32(optional + 108u);
+        for (size_t i = 0; i < sizeof(unavailable) / sizeof(unavailable[0]); ++i) {
+            unsigned index = unavailable[i];
+            if (count <= index) continue;
+            if (optional_size < 112u + ((size_t)index + 1u) * 8u ||
+                win_le32(optional + 112u + index * 8u) || win_le32(optional + 116u + index * 8u)) {
+                if (status) *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+                return NULL;
+            }
+        }
+    }
     image_size = win_le32(optional + 56u);
     if (image_size == 0u || image_size > emulator->region_size || image_size + WIN_RUNTIME_SIZE + 0x80000u > emulator->region_size) return NULL;
 
@@ -5549,12 +5622,17 @@ xxemul_windows *xxemul_windows_create(xxemul *emulator, const char *program_path
         if (context_error && win_trace_enabled())
             fprintf(stderr, "[xxemul PE loader] activation context deferred (error %d)\n", context_error);
     }
+    if (emulator->arch == XXEMUL_ARCH_IA64 && !win_bind_ia64_imports(process, optional, optional_size)) {
+        xxemul_windows_destroy(process);
+        if (status) *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+        return NULL;
+    }
     {
         /* Packed stubs (NoobyProtect and friends) often ship a deliberately
          * broken import/TLS table that they repair at run time. Rejecting the
          * whole image prevents unpacking; bind what is valid and continue. */
-        int imports_bound = win_bind_imports(process, optional, optional_size, is_64);
-        int tls_bound = win_bind_tls(process, optional, optional_size, is_64);
+        int imports_bound = emulator->arch == XXEMUL_ARCH_IA64 ? 1 : win_bind_imports(process, optional, optional_size, is_64);
+        int tls_bound = emulator->arch == XXEMUL_ARCH_IA64 ? 1 : win_bind_tls(process, optional, optional_size, is_64);
         if ((!imports_bound || !tls_bound) && win_trace_enabled())
             fprintf(stderr, "[xxemul PE loader] %s tolerated (imports=%d tls=%d)\n",
                     imports_bound ? "static TLS" : "import table", imports_bound, tls_bound);
@@ -18383,8 +18461,11 @@ static int win_seh_x86_registration(xxemul_windows *process, uint64_t address, u
      * records as long as the slots themselves are readable and in-stack. The
      * bounds and readability checks below still apply. */
     if (!address || address == UINT32_MAX || !win_load(process, win_current_teb(process) + 4u, 4u, &high) ||
-        !win_load(process, win_current_teb(process) + 8u, 4u, &low))
+        !win_load(process, win_current_teb(process) + 8u, 4u, &low)) {
+        if (getenv("XXEMUL_SEH_TRACE"))
+            fprintf(stderr, "[seh] bad address/teb reg=%llx\n", (unsigned long long)address);
         return 0;
+    }
     /* The engine does not model guard-page growth of StackLimit; protector
      * sleds legitimately place registration records between the committed
      * limit and the reserved allocation bottom, so bound the chain walk by
@@ -18393,8 +18474,15 @@ static int win_seh_x86_registration(xxemul_windows *process, uint64_t address, u
     thread = &process->threads[process->thread_current];
     bottom = thread->stack_allocation && thread->stack_allocation < low ? thread->stack_allocation : (low >= 0x40000u ? low - 0x40000u : 0u);
     if (high < bottom || high - bottom < 8u || address < bottom || address > high - 8u ||
-        !win_load(process, address, 4u, next) || !win_load(process, address + 4u, 4u, handler))
+        !win_load(process, address, 4u, next) || !win_load(process, address + 4u, 4u, handler)) {
+        if (getenv("XXEMUL_SEH_TRACE"))
+            fprintf(stderr, "[seh] out of stack reg=%llx high=%llx low=%llx bottom=%llx\n",
+                    (unsigned long long)address, (unsigned long long)high, (unsigned long long)low, (unsigned long long)bottom);
         return 0;
+    }
+    if (getenv("XXEMUL_SEH_TRACE"))
+        fprintf(stderr, "[seh] reg=%llx next=%llx handler=%llx\n",
+                (unsigned long long)address, (unsigned long long)*next, (unsigned long long)*handler);
     return *next == UINT32_MAX || !(*next & 3u);
 }
 
@@ -21291,6 +21379,26 @@ uint64_t xxemul_windows_run_byte_loop(xxemul_windows *process, uint64_t budget)
     emulator->windows_exception_code = 0;
     emulator->x86_rep_partial = 0;
     return steps;
+}
+
+int xxemul_windows_ia64_try_step(xxemul_windows *process, xxemul_step_info *info, xxemul_status *status)
+{
+    xxemul *emulator;
+    int imported_exit;
+    if (!process || !status || !(emulator = process->emulator) || emulator->arch != XXEMUL_ARCH_IA64) return 0;
+    imported_exit = process->ia64_exit_bound && emulator->ia64.ip == process->runtime_base + WIN_IA64_EXIT_ENTRY_OFFSET;
+    if (!imported_exit && (!process->process_return || emulator->ia64.ip != process->process_return)) return 0;
+    if (imported_exit && (!emulator->ia64.rse_sof || emulator->ia64.rse_base >= 96u)) {
+        *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        return 1;
+    }
+    process->exit_code = (uint32_t)emulator->ia64.gr[imported_exit ? 32u + emulator->ia64.rse_base : 8u];
+    emulator->exit_code = (uint8_t)process->exit_code;
+    process->process_terminated = 1u;
+    emulator->halted = 1;
+    if (info) { info->address = emulator->ia64.ip; info->next_address = emulator->ia64.ip; }
+    *status = XXEMUL_STATUS_HALTED;
+    return 1;
 }
 
 int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxemul_status *status)

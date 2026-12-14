@@ -198,7 +198,8 @@ xxemul_status xxemul_get_ia64_state(const xxemul *e, xxemul_ia64_state *state)
 xxemul_status xxemul_set_ia64_state(xxemul *e, const xxemul_ia64_state *state)
 {
 #if XXEMUL_ENABLE_IA64
-    if (!e || !state || e->arch != XXEMUL_ARCH_IA64 || (state->ip & 15u) > 2u || state->gr[0] || !(state->predicates & 1u))
+    if (!e || !state || e->arch != XXEMUL_ARCH_IA64 || (state->ip & 15u) > 2u || state->gr[0] || !(state->predicates & 1u) ||
+        state->rse_sof > 96u || state->rse_sol > state->rse_sof || state->rse_base > 96u - state->rse_sof)
         return XXEMUL_STATUS_INVALID_ARGUMENT;
     e->ia64 = *state; e->halted = 0;
     return XXEMUL_STATUS_OK;
