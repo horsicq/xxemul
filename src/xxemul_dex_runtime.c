@@ -270,6 +270,34 @@ static char *copy_utf8_as_mutf8(xxemul_dex_vm *vm, const char *text)
     return (char *)copy;
 }
 
+xxemul_status xxemul_dex_vm_new_string(xxemul_dex_vm *vm, const char *value, uint32_t *reference)
+{
+    size_t initial_count, initial_capacity, initial_bytes;
+    uint32_t ref;
+    xxemul_status status;
+    char *copy;
+    dex_object *object;
+    if (reference) *reference = 0;
+    if (!vm || !value || !reference) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    initial_count = vm->object_count;
+    initial_capacity = vm->object_capacity;
+    initial_bytes = vm->heap_bytes;
+    status = allocate_object(vm, "Ljava/lang/String;", 2, 0, &ref);
+    if (status != XXEMUL_STATUS_OK) return status;
+    copy = copy_utf8_as_mutf8(vm, value);
+    if (!copy) {
+        status = vm->allocation_status;
+        while (vm->object_count > initial_count) free_object(vm->objects[--vm->object_count]);
+        vm->heap_bytes = initial_bytes + (vm->object_capacity - initial_capacity) * sizeof(*vm->objects);
+        return status;
+    }
+    object = get_object(vm, ref);
+    object->string = copy;
+    object->owns_string = 1;
+    *reference = ref;
+    return XXEMUL_STATUS_OK;
+}
+
 xxemul_status xxemul_dex_vm_new_string_array(xxemul_dex_vm *vm, const char *const *values, size_t count, uint32_t *reference)
 {
     uint32_t array_reference;
