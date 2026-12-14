@@ -115,11 +115,14 @@ xxemul *xxemul_load_elf(xxemul_image_format format, const uint8_t *image, size_t
         if (program == NULL) {
             goto done;
         }
-        if (program->type != XX_ELF_PROGRAM_LOAD || program->memory_size == 0u) {
+        if (program->type != XX_ELF_PROGRAM_LOAD) {
             continue;
         }
         if (program->file_size > program->memory_size || program->offset > image_size || program->virtual_address > UINT64_MAX - program->memory_size) {
             goto done;
+        }
+        if (program->memory_size == 0u) {
+            continue;
         }
         /* UPX-packed ELFs give the first PT_LOAD a file_size rounded up to a
          * page, which can run a few bytes past the physical end of the file;

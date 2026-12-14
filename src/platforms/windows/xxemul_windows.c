@@ -2655,6 +2655,9 @@ static uint8_t win_argument_count(const char *name)
         win_equal(name, "AttachThreadInput") || win_equal(name, "LZOpenFileA") || win_equal(name, "LZOpenFileW")) return 3u;
     if (win_equal(name, "ExtEscape")) return 5u;
     if (win_equal(name, "DirectDrawCreate")) return 3u;
+    if (win_equal(name, "OleLoadPicture")) return 5u;
+    if (win_equal(name, "OleLoadPicturePath")) return 6u;
+    if (win_equal(name, "OleCreateFontIndirect")) return 3u;
     if (win_equal(name, "Module32First") || win_equal(name, "Module32FirstW") || win_equal(name, "Module32Next") || win_equal(name, "Module32NextW")) return 2u;
     if (win_equal(name, "PropertySheet") || win_equal(name, "PropertySheetA") || win_equal(name, "PropertySheetW") || win_equal(name, "OpenVxDHandle")) return 1u;
     if (win_equal(name, "LZCopy")) return 2u;
@@ -3358,9 +3361,9 @@ static const win_export_spec win_explicit_exports[] = {{"crtdll.dll", "__GetMain
                                                        {"oleaut32.dll", "LPSAFEARRAY_UserFree", 294u, 1u, 0u},
                                                        {"oleaut32.dll", "VarBstrCat", 313u, 0u, 0u},
                                                        {"oleaut32.dll", "VarBstrCmp", 314u, 1u, 0u},
-                                                       {"oleaut32.dll", "OleLoadPicture", 418u, 1u, 0u},
-                                                       {"oleaut32.dll", "OleCreateFontIndirect", 420u, 1u, 0u},
-                                                       {"oleaut32.dll", "OleLoadPicturePath", 424u, 1u, 0u}};
+                                                       {"oleaut32.dll", "OleLoadPicture", 418u, 0u, 0u},
+                                                       {"oleaut32.dll", "OleCreateFontIndirect", 420u, 0u, 0u},
+                                                       {"oleaut32.dll", "OleLoadPicturePath", 424u, 0u, 0u}};
 
 /* Documented legacy names and their exporting DLLs. This is initial EAT
  * metadata, not a new API body or a claim of fixed Windows ordinals. */
@@ -17947,6 +17950,25 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         /* HRESULT failure, not S_OK with an uninitialized output pointer. */
         if (arg[1] && !win_store(process, arg[1], word_size, 0u)) return XXEMUL_STATUS_ADDRESS_FAULT;
         *result = UINT32_C(0x80004001); /* E_NOTIMPL */
+        return XXEMUL_STATUS_OK;
+    }
+    /* The OLE picture/font loaders need real GDI+ decoders; the previous
+     * hard UNSUPPORTED_INSTRUCTION fault killed installers and keygens that
+     * merely showed a splash image. Return a failure HRESULT and clear the
+     * out pointer instead, so the application can take its error path. */
+    if (strcmp(name, "OleLoadPicture") == 0) {
+        if (arg[4] && !win_store(process, arg[4], word_size, 0u)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        *result = UINT32_C(0x80004005); /* E_FAIL */
+        return XXEMUL_STATUS_OK;
+    }
+    if (strcmp(name, "OleLoadPicturePath") == 0) {
+        if (arg[5] && !win_store(process, arg[5], word_size, 0u)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        *result = UINT32_C(0x80004005);
+        return XXEMUL_STATUS_OK;
+    }
+    if (strcmp(name, "OleCreateFontIndirect") == 0) {
+        if (arg[2] && !win_store(process, arg[2], word_size, 0u)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        *result = UINT32_C(0x80004005);
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "PropertySheet") == 0 || strcmp(name, "PropertySheetA") == 0 || strcmp(name, "PropertySheetW") == 0) {
