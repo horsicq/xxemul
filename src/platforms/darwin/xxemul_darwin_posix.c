@@ -18,6 +18,12 @@
 #include <time.h>
 
 #define GUEST_STRING_MAX (1024u * 1024u)
+#define GUEST_PATH_MAX 4096
+#define POSIX_VIRTUAL_FILES 4
+#define POSIX_VIRTUAL_HANDLES 16
+#define POSIX_VIRTUAL_FD_BASE 0x40000000u
+#define GUEST_VM_PAGE 4096u
+#define GUEST_VM_MAX (64u * 1024u * 1024u)
 
 #ifndef _WIN32
 #include <dirent.h>
@@ -36,13 +42,7 @@
 
 #define POSIX_FILES 128
 #define POSIX_DIRS 32
-#define GUEST_PATH_MAX 4096
 #define GUEST_AT_FDCWD (-2)
-#define POSIX_VIRTUAL_FILES 4
-#define POSIX_VIRTUAL_HANDLES 16
-#define POSIX_VIRTUAL_FD_BASE 0x40000000u
-#define GUEST_VM_PAGE 4096u
-#define GUEST_VM_MAX (64u * 1024u * 1024u)
 
 struct guest_file {
     int fd;
@@ -61,6 +61,9 @@ struct guest_quarantine {
     size_t size;
     unsigned char data[4096];
 };
+#endif
+
+/* Virtual files and page metadata are backed entirely by the emulator on every host. */
 struct guest_virtual_file {
     char path[GUEST_PATH_MAX];
     unsigned char *data;
@@ -73,7 +76,12 @@ struct guest_virtual_handle {
 };
 struct xxemul_darwin_posix {
     xxemul *emulator;
-    uint64_t base, errno_address, tm_address, zone_address, text_address;
+    uint64_t errno_address;
+#ifdef _WIN32
+    uint64_t streams[3];
+    int open[3];
+#else
+    uint64_t base, tm_address, zone_address, text_address;
     xxemul_darwin_posix_allocate allocate;
     void *allocate_context;
     int root;
@@ -85,6 +93,7 @@ struct xxemul_darwin_posix {
     unsigned creation_mask;
     uint32_t signal_mask;
     unsigned char signal_actions[32][16];
+#endif
     struct guest_virtual_file virtual_files[POSIX_VIRTUAL_FILES];
     struct guest_virtual_handle virtual_handles[POSIX_VIRTUAL_HANDLES];
     uint64_t image_base, image_limit, map_base, map_size, map_next, sparse_limit, dyld_entry;
@@ -124,11 +133,6 @@ static void set_error(xxemul_darwin_posix *p, int error)
 {
     (void)put(p, p->errno_address, 4, (unsigned)guest_errno_value(error));
 }
-static uint64_t failure(xxemul_darwin_posix *p, int error, uint64_t result)
-{
-    set_error(p, error);
-    return result;
-}
 
 static int guest_string(xxemul_darwin_posix *p, uint64_t address, char *out, size_t capacity)
 {
@@ -148,6 +152,13 @@ static int guest_string(xxemul_darwin_posix *p, uint64_t address, char *out, siz
     }
     errno = ENAMETOOLONG;
     return 0;
+}
+
+#ifndef _WIN32
+static uint64_t failure(xxemul_darwin_posix *p, int error, uint64_t result)
+{
+    set_error(p, error);
+    return result;
 }
 
 /* Return an opened parent directory and one basename. No component follows
@@ -419,19 +430,22 @@ xxemul_darwin_posix *xxemul_darwin_posix_create(xxemul *emulator, uint64_t runti
     }
     return p;
 }
+#endif
 
 void xxemul_darwin_posix_destroy(xxemul_darwin_posix *p)
 {
     int i;
     if (!p) return;
+#ifndef _WIN32
     for (i = 0; i < POSIX_FILES; ++i)
         if (p->files[i].fd >= 0 && p->files[i].owned) (void)close_descriptor(p, i);
     for (i = 0; i < POSIX_DIRS; ++i)
         if (p->directories[i].directory) closedir(p->directories[i].directory);
+    if (p->root >= 0) close(p->root);
+#endif
     for (i = 0; i < POSIX_VIRTUAL_FILES; ++i) free(p->virtual_files[i].data);
     free(p->image_pages);
     free(p->map_pages);
-    if (p->root >= 0) close(p->root);
     free(p);
 }
 
@@ -483,6 +497,7 @@ uint64_t xxemul_darwin_posix_dyld_entry(const xxemul_darwin_posix *p)
     return p ? p->dyld_entry : 0;
 }
 
+#ifndef _WIN32
 int xxemul_darwin_posix_validate_stream(xxemul_darwin_posix *p, uint64_t stream, int writing)
 {
     int index = p ? file_index(p, stream) : -1;
@@ -1765,6 +1780,7 @@ done:
 #undef BAD
     return 1;
 }
+#endif
 
 static struct guest_virtual_handle *virtual_handle(xxemul_darwin_posix *p, uint64_t fd)
 {
@@ -1775,8 +1791,6 @@ static struct guest_virtual_handle *virtual_handle(xxemul_darwin_posix *p, uint6
 static uint64_t pread_guest(xxemul_darwin_posix *p, uint64_t fd, uint64_t address, uint64_t count, uint64_t offset)
 {
     struct guest_virtual_handle *handle = virtual_handle(p, fd);
-    unsigned char buffer[16384];
-    uint64_t total = 0;
     if (!guest_range(p, address, count)) {
         errno = EFAULT;
         return UINT64_MAX;
@@ -1795,6 +1809,12 @@ static uint64_t pread_guest(xxemul_darwin_posix *p, uint64_t fd, uint64_t addres
         }
         return amount;
     }
+#ifdef _WIN32
+    errno = EBADF;
+    return UINT64_MAX;
+#else
+    unsigned char buffer[16384];
+    uint64_t total = 0;
     if (!descriptor_valid(p, fd)) {
         errno = EBADF;
         return UINT64_MAX;
@@ -1812,6 +1832,15 @@ static uint64_t pread_guest(xxemul_darwin_posix *p, uint64_t fd, uint64_t addres
         if ((size_t)read_count < amount) break;
     }
     return total;
+#endif
+}
+
+static int mappable_file(xxemul_darwin_posix *p, uint64_t fd)
+{
+#ifndef _WIN32
+    if (descriptor_valid(p, fd)) return 1;
+#endif
+    return virtual_handle(p, fd) != NULL;
 }
 
 static unsigned char *vm_pages(xxemul_darwin_posix *p, uint64_t address, uint64_t length)
@@ -1841,7 +1870,6 @@ int xxemul_darwin_posix_syscall(xxemul_darwin_posix *p, uint64_t number, xxemul_
     if (number == 5u) {
         char path[GUEST_PATH_MAX];
         unsigned file, slot;
-        int fd, flags;
         if (!guest_string(p, a, path, sizeof(path))) {
             error = errno;
             goto finished;
@@ -1864,7 +1892,12 @@ int xxemul_darwin_posix_syscall(xxemul_darwin_posix *p, uint64_t number, xxemul_
             p->virtual_handles[slot].offset = 0;
             result = POSIX_VIRTUAL_FD_BASE + slot;
         } else {
-            flags = (b & 3u) == 2u ? O_RDWR : (b & 3u) == 1u ? O_WRONLY : O_RDONLY;
+#ifdef _WIN32
+            /* The Windows console backend has no confined host filesystem. */
+            error = ENOSYS;
+#else
+            int fd;
+            int flags = (b & 3u) == 2u ? O_RDWR : (b & 3u) == 1u ? O_WRONLY : O_RDONLY;
             if (b & 8u) flags |= O_APPEND;
             if (b & 0x200u) flags |= O_CREAT;
             if (b & 0x400u) flags |= O_TRUNC;
@@ -1881,6 +1914,7 @@ int xxemul_darwin_posix_syscall(xxemul_darwin_posix *p, uint64_t number, xxemul_
                 goto finished;
             }
             result = (uint64_t)fd;
+#endif
         }
     } else if (number == 3u || number == 4u || number == 6u) {
         handle = virtual_handle(p, a);
@@ -1944,7 +1978,7 @@ int xxemul_darwin_posix_syscall(xxemul_darwin_posix *p, uint64_t number, xxemul_
                 error = ENOMEM;
                 goto finished;
             }
-            if (!anonymous && !virtual_handle(p, e) && !descriptor_valid(p, e)) {
+            if (!anonymous && !mappable_file(p, e)) {
                 error = EBADF;
                 goto finished;
             }
@@ -1988,7 +2022,13 @@ int xxemul_darwin_posix_syscall(xxemul_darwin_posix *p, uint64_t number, xxemul_
                 if (p->dyld_entry >= address && p->dyld_entry - address < length) p->dyld_entry = 0;
             }
         }
-    } else return 0;
+    } else {
+#ifdef _WIN32
+        error = ENOSYS;
+#else
+        return 0;
+#endif
+    }
 finished:
     if (error) {
         set_error(p, error);
@@ -2001,7 +2041,7 @@ finished:
     return 1;
 }
 
-#else
+#ifdef _WIN32
 #include "xxfclib/strings/xx_string.h"
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -2012,13 +2052,6 @@ enum darwin_console_error {
     DARWIN_CONSOLE_EFAULT = 14,
     DARWIN_CONSOLE_ENOSYS = 78,
     DARWIN_CONSOLE_EOVERFLOW = 84
-};
-
-struct xxemul_darwin_posix {
-    xxemul *emulator;
-    uint64_t errno_address;
-    uint64_t streams[3];
-    int open[3];
 };
 
 static int darwin_directory(const char *workdir)
@@ -2135,49 +2168,6 @@ xxemul_darwin_posix *xxemul_darwin_posix_create(xxemul *emulator, uint64_t runti
     }
     console_error(p, 0);
     return p;
-}
-void xxemul_darwin_posix_destroy(xxemul_darwin_posix *p)
-{
-    free(p);
-}
-int xxemul_darwin_posix_configure_vm(xxemul_darwin_posix *p, uint64_t b, uint64_t e, uint64_t m, uint64_t n)
-{
-    (void)p;
-    (void)b;
-    (void)e;
-    (void)m;
-    (void)n;
-    return 0;
-}
-int xxemul_darwin_posix_set_virtual_file(xxemul_darwin_posix *p, const char *n, const void *b, size_t s)
-{
-    (void)p;
-    (void)n;
-    (void)b;
-    (void)s;
-    return 0;
-}
-uint64_t xxemul_darwin_posix_dyld_entry(const xxemul_darwin_posix *p)
-{
-    (void)p;
-    return 0;
-}
-int xxemul_darwin_posix_syscall(xxemul_darwin_posix *p, uint64_t number, xxemul_status *status)
-{
-    uint64_t result;
-    unsigned error;
-    if (!p || !status) return 0;
-    error = console_io(p, number, &result);
-    if (error) {
-        console_error(p, error);
-        p->emulator->arm.gpr[0] = error;
-        p->emulator->arm.pstate |= UINT32_C(0x20000000);
-    } else {
-        p->emulator->arm.gpr[0] = result;
-        p->emulator->arm.pstate &= ~UINT32_C(0x20000000);
-    }
-    *status = XXEMUL_STATUS_OK;
-    return 1;
 }
 
 int xxemul_darwin_posix_supports(const char *name)
