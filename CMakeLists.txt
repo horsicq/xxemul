@@ -869,12 +869,13 @@ if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests AND _xxemul_full_p
         target_compile_features(xxemul_darwin_cli_tests PRIVATE c_std_11)
         target_link_libraries(xxemul_darwin_cli_tests PRIVATE xxemul::xxemul cdisasm::cdisasm xxfclib::xxfclib)
         add_test(NAME xxemul_darwin_cli_tests COMMAND xxemul_darwin_cli_tests)
-
-        add_executable(xxemul_darwin_vm_tests tests/test_darwin_vm.c)
-        target_compile_features(xxemul_darwin_vm_tests PRIVATE c_std_11)
-        target_link_libraries(xxemul_darwin_vm_tests PRIVATE xxemul::xxemul cdisasm::cdisasm xxfclib::xxfclib)
-        add_test(NAME xxemul_darwin_vm_tests COMMAND xxemul_darwin_vm_tests)
     endif()
+
+    add_executable(xxemul_darwin_vm_tests tests/test_darwin_vm.c)
+    target_compile_features(xxemul_darwin_vm_tests PRIVATE c_std_11)
+    target_link_libraries(xxemul_darwin_vm_tests PRIVATE xxemul::xxemul cdisasm::cdisasm xxfclib::xxfclib)
+    add_test(NAME xxemul_darwin_vm_tests COMMAND xxemul_darwin_vm_tests)
+
     add_executable(xxemul_upx_macos_tests tests/test_upx_macos.c)
     target_compile_features(xxemul_upx_macos_tests PRIVATE c_std_11)
     target_link_libraries(xxemul_upx_macos_tests PRIVATE xxemul::xxemul)
