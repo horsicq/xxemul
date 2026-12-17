@@ -15445,9 +15445,12 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
     }
     if (strcmp(name, "IsDebuggerPresent") == 0) {
         uint64_t peb;
-        if (!win_load(process, win_current_teb(process) + (word_size == 8u ? 0x60u : 0x30u), word_size, &peb) || !win_load(process, peb + 2u, 1u, result))
+        /* Real x86 Windows returns the raw PEB->BeingDebugged byte (movzx)
+         * without normalizing it to BOOL. eXPressor 1.5/1.6 temporarily
+         * writes 0x90 there and treats any other return value as a hook. */
+        if (!win_load(process, win_current_teb(process) + (word_size == 8u ? 0x60u : 0x30u), word_size, &peb) ||
+            !win_load(process, peb + 2u, 1u, result))
             return XXEMUL_STATUS_ADDRESS_FAULT;
-        *result = *result != 0u;
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "WaitForDebugEvent") == 0 || strcmp(name, "WaitForDebugEventEx") == 0) {
