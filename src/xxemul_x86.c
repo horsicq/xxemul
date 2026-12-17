@@ -6008,6 +6008,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             }
             if (emulator->windows) {
                 if (right == 3u) status = XXEMUL_STATUS_BREAKPOINT;
+                else if (right == 1u) return xxemul_x86_windows_fault(emulator, UINT32_C(0xc0000005)); /* DPL0 gate: #GP -> access violation */
                 else return xxemul_x86_windows_fault(emulator, UINT32_C(0xc0000096));
                 break;
             }

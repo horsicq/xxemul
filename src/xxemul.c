@@ -1162,6 +1162,32 @@ static int xxemul_windows_fault_status(xxemul_status status)
            status == XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
 }
 
+#if XXEMUL_ENABLE_X86 && XXEMUL_ENABLE_WINDOWS
+/* Guest hardware execution breakpoints (DR0..DR3 + DR7). Guest debug
+ * registers are otherwise only visible through CONTEXT; protectors that
+ * arm DR0 via an SEH context (Obsidium 1.x) depend on the CPU raising
+ * STATUS_SINGLE_STEP before the instruction at DRx executes. */
+static int xxemul_windows_x86_debug_break(xxemul *emulator, uint64_t ip)
+{
+    uint64_t dr7 = emulator->x86_debug[5];
+    uint64_t address_mask = emulator->mode == XXEMUL_MODE_X86_64 ? UINT64_MAX : UINT32_MAX;
+    uint32_t hit = 0u;
+    unsigned i;
+    if (emulator->arch != XXEMUL_ARCH_X86 || emulator->windows == NULL || (dr7 & 0xffu) == 0u) return 0;
+    ip &= address_mask;
+    for (i = 0u; i < 4u; ++i) {
+        uint64_t control = (dr7 >> (16u + i * 4u)) & 0xfu;
+        uint64_t address = emulator->x86_debug[i] & address_mask;
+        if ((dr7 & (UINT64_C(3) << (i * 2u))) != 0u && (control & 3u) == 0u && ((control >> 2u) & 3u) == 0u && address == ip)
+            hit |= UINT32_C(1) << i;
+    }
+    if (hit == 0u) return 0;
+    emulator->x86_debug[4] |= hit;
+    emulator->windows_exception_code = XXEMUL_WINDOWS_SINGLE_STEP_FAULT;
+    return 1;
+}
+#endif
+
 static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info)
 {
     xxemul_status status;
@@ -1230,6 +1256,13 @@ static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info)
             return status;
         }
     }
+#if XXEMUL_ENABLE_X86 && XXEMUL_ENABLE_WINDOWS
+    if (emulator->arch == XXEMUL_ARCH_X86 && emulator->windows != NULL && emulator->windows_fault_dispatch &&
+        xxemul_windows_x86_debug_break(emulator, emulator->x86.ip)) {
+        if (xxemul_windows_try_exception(emulator->windows, &api_before, XXEMUL_WINDOWS_SINGLE_STEP_FAULT, info)) return XXEMUL_STATUS_OK;
+        emulator->windows_exception_code = 0u;
+    }
+#endif
     if (XXEMUL_ENABLE_WINDOWS && emulator->windows != NULL && xxemul_windows_try_step(emulator->windows, info, &status)) {
         if (emulator->windows_fault_dispatch && xxemul_windows_fault_status(status) && emulator->arch == XXEMUL_ARCH_X86 &&
             xxemul_windows_try_exception(emulator->windows, &api_before, status, info))

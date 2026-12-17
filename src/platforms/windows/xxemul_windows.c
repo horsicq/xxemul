@@ -2604,6 +2604,8 @@ static const char *const win_crt_names[] = {"_mbscmp",
                                             "swprintf",
     "sscanf",
                                             "vsprintf",
+                                            "_vsnprintf",
+                                            "_vsnwprintf",
                                             "bsearch",
                                             "qsort",
                                             "rand",
@@ -2660,7 +2662,55 @@ static const char *const win_crt_names[] = {"_mbscmp",
                                             "_fileno",
                                             "_dup",
                                             "_close",
-                                            "_chmod"};
+                                            "_chmod",
+                                            "__isascii",
+                                            "__iscsym",
+                                            "__iscsymf",
+                                            "__toascii",
+                                            "_snprintf",
+                                            "_snwprintf",
+                                            "_vsnprintf_s",
+                                            "_vsnwprintf_s",
+                                            "_swprintf",
+                                            "_vswprintf",
+                                            "isalnum",
+                                            "isgraph",
+                                            "isprint",
+                                            "iswalnum",
+                                            "iswalpha",
+                                            "iswascii",
+                                            "iswctype",
+                                            "iswdigit",
+                                            "iswgraph",
+                                            "iswlower",
+                                            "iswprint",
+                                            "iswspace",
+                                            "iswxdigit",
+                                            "abs",
+                                            "atan",
+                                            "atan2",
+                                            "atol",
+                                            "ceil",
+                                            "cos",
+                                            "fabs",
+                                            "labs",
+                                            "log",
+                                            "mbstowcs",
+                                            "memmove_s",
+                                            "pow",
+                                            "sprintf_s",
+                                            "sqrt",
+                                            "sscanf_s",
+                                            "strcat_s",
+                                            "strcpy_s",
+                                            "strncat",
+                                            "strncat_s",
+                                            "strncpy_s",
+                                            "strtok_s",
+                                            "swscanf_s",
+                                            "tan",
+                                            "towlower",
+                                            "towupper"};
 static int win_crt_api(const char *name)
 {
     size_t index;
@@ -2744,7 +2794,7 @@ static uint8_t win_argument_count(const char *name)
     if (win_equal(name, "GetWindowRgn")) return 2u;
     if (win_equal(name, "CombineRgn")) return 4u;
     if (win_equal(name, "SetWindowRgn") || win_equal(name, "GetRegionData") || win_equal(name, "PtInRegion")) return 3u;
-    if (win_equal(name, "IsWow64Process")) return 2u;
+    if (win_equal(name, "IsWow64Process") || win_equal(name, "CheckRemoteDebuggerPresent")) return 2u;
     if (win_prefix(name, "GlobalGetAtomName") || win_prefix(name, "GetClassName")) return 3u;
     if (win_prefix(name, "DefDlgProc")) return 4u;
     if (win_equal(name, "DialogBoxIndirectParamA") || win_equal(name, "DialogBoxIndirectParamW") || win_equal(name, "CreateDialogIndirectParamA") ||
@@ -2962,6 +3012,12 @@ static uint8_t win_argument_count(const char *name)
     if (win_equal(name, "HeapValidate")) return 3u;
     if (win_equal(name, "wvsprintfA") || win_equal(name, "wvsprintfW") || win_equal(name, "vsprintf") || win_equal(name, "vfprintf")) return 3u;
     if (win_equal(name, "sprintf") || win_equal(name, "swprintf") || win_equal(name, "fprintf")) return 2u;
+    if (win_equal(name, "_vsnprintf") || win_equal(name, "_vsnwprintf")) return 4u;
+    if (win_prefix(name, "isw") || win_equal(name, "isalnum") || win_equal(name, "isgraph") || win_equal(name, "isprint") ||
+        win_equal(name, "towlower") || win_equal(name, "towupper") || win_equal(name, "abs") || win_equal(name, "labs") ||
+        win_equal(name, "atan") || win_equal(name, "ceil") || win_equal(name, "cos") || win_equal(name, "fabs") ||
+        win_equal(name, "log") || win_equal(name, "sin") || win_equal(name, "sqrt") || win_equal(name, "tan")) return 1u;
+    if (win_equal(name, "atan2") || win_equal(name, "pow")) return 2u;
     if (win_equal(name, "printf")) return 1u;
     if (win_equal(name, "NtClose") || win_equal(name, "ZwClose")) return 1u;
     if (win_equal(name, "NtAllocateVirtualMemory") || win_equal(name, "ZwAllocateVirtualMemory")) return 6u;
@@ -6034,6 +6090,82 @@ const char *xxemul_windows_thunk_qualified_name(const xxemul *emulator, uint64_t
 
 /* These are readable modeled modules, not copies of host DLLs. Each module
  * contains its own address-dispatched API thunks in its .text section. */
+/* Imported names of the RLPack 1.20.1 nested calc sample (from its
+ * unpacked baseline): manual EAT walkers hash export names, so these
+ * modeled exports must exist in each synthetic module table. */
+typedef struct win_nested_export { const char *module, *name; } win_nested_export;
+static const win_nested_export win_nested_exports[] = {
+    {"shell32.dll", "ShellExecuteExW"}, {"shlwapi.dll", "SHDeleteKeyW"}, {"shlwapi.dll", "SHDeleteValueW"},
+    {"comctl32.dll", "_TrackMouseEvent"}, {"msimg32.dll", "AlphaBlend"}, {"msvcrt.dll", "_CxxThrowException"},
+    {"msvcrt.dll", "_vsnwprintf"}, {"msvcrt.dll", "wcscmp"}, {"msvcrt.dll", "iswdigit"}, {"msvcrt.dll", "wcstoul"},
+    {"msvcrt.dll", "toupper"}, {"msvcrt.dll", "wcschr"}, {"msvcrt.dll", "memmove"}, {"msvcrt.dll", "wcslen"},
+    {"msvcrt.dll", "_wcsrev"}, {"msvcrt.dll", "_c_exit"}, {"msvcrt.dll", "_exit"}, {"msvcrt.dll", "_XcptFilter"},
+    {"msvcrt.dll", "_cexit"}, {"msvcrt.dll", "exit"}, {"msvcrt.dll", "_acmdln"}, {"msvcrt.dll", "__getmainargs"},
+    {"msvcrt.dll", "_initterm"}, {"msvcrt.dll", "__setusermatherr"}, {"msvcrt.dll", "_adjust_fdiv"},
+    {"msvcrt.dll", "__p__commode"}, {"msvcrt.dll", "__p__fmode"}, {"msvcrt.dll", "__set_app_type"},
+    {"msvcrt.dll", "??3@YAXPAX@Z"}, {"msvcrt.dll", "??1type_info@@UAE@XZ"}, {"msvcrt.dll", "_controlfp"},
+    {"msvcrt.dll", "_except_handler3"}, {"msvcrt.dll", "__CxxFrameHandler"}, {"msvcrt.dll", "?terminate@@YAXXZ"},
+    {"advapi32.dll", "RegCloseKey"}, {"advapi32.dll", "RegOpenKeyExA"}, {"advapi32.dll", "RegQueryValueExA"},
+    {"advapi32.dll", "RegQueryInfoKeyW"}, {"advapi32.dll", "RegQueryValueExW"}, {"advapi32.dll", "RegSetValueExW"},
+    {"advapi32.dll", "RegEnumKeyExW"}, {"advapi32.dll", "RegOpenKeyExW"}, {"advapi32.dll", "RegCreateKeyExW"},
+    {"kernel32.dll", "GetModuleHandleA"}, {"kernel32.dll", "LoadLibraryA"}, {"kernel32.dll", "GetProcAddress"},
+    {"kernel32.dll", "GlobalAlloc"}, {"kernel32.dll", "GlobalFree"}, {"kernel32.dll", "GlobalCompact"},
+    {"kernel32.dll", "GetStartupInfoA"}, {"kernel32.dll", "MulDiv"}, {"kernel32.dll", "OutputDebugStringW"},
+    {"kernel32.dll", "GlobalLock"}, {"kernel32.dll", "GlobalSize"}, {"kernel32.dll", "GlobalUnlock"},
+    {"kernel32.dll", "lstrcpynW"}, {"kernel32.dll", "ResetEvent"}, {"kernel32.dll", "CreateEventW"},
+    {"kernel32.dll", "GetCommandLineW"}, {"kernel32.dll", "LocalAlloc"}, {"kernel32.dll", "lstrcmpW"},
+    {"kernel32.dll", "GetProfileStringW"}, {"kernel32.dll", "SetLastError"}, {"kernel32.dll", "LocalFree"},
+    {"kernel32.dll", "LocalReAlloc"}, {"kernel32.dll", "GetVersionExW"}, {"kernel32.dll", "lstrlenW"},
+    {"kernel32.dll", "GetStringTypeExW"}, {"kernel32.dll", "GetUserDefaultLCID"},
+    {"kernel32.dll", "GetDateFormatW"}, {"kernel32.dll", "FileTimeToSystemTime"},
+    {"kernel32.dll", "GetCurrentDirectoryW"}, {"kernel32.dll", "SystemTimeToFileTime"},
+    {"kernel32.dll", "GetLocalTime"}, {"kernel32.dll", "CreateThread"}, {"kernel32.dll", "CloseHandle"},
+    {"kernel32.dll", "GetExitCodeThread"}, {"kernel32.dll", "WaitForSingleObject"}, {"kernel32.dll", "SetEvent"},
+    {"kernel32.dll", "GetCurrentThreadId"}, {"kernel32.dll", "GlobalReAlloc"}, {"gdi32.dll", "SetBkColor"},
+    {"gdi32.dll", "GetDeviceCaps"}, {"gdi32.dll", "SelectObject"}, {"gdi32.dll", "SetStretchBltMode"},
+    {"gdi32.dll", "CreateFontIndirectW"}, {"gdi32.dll", "GetDIBits"}, {"gdi32.dll", "SetDIBits"},
+    {"gdi32.dll", "IntersectClipRect"}, {"gdi32.dll", "SelectClipRgn"}, {"gdi32.dll", "ExcludeClipRect"},
+    {"gdi32.dll", "CreateSolidBrush"}, {"gdi32.dll", "GetTextExtentPoint32W"}, {"gdi32.dll", "BitBlt"},
+    {"gdi32.dll", "SetTextColor"}, {"gdi32.dll", "SetBkMode"}, {"gdi32.dll", "DeleteDC"},
+    {"gdi32.dll", "CreateCompatibleDC"}, {"gdi32.dll", "GetStockObject"}, {"gdi32.dll", "CreateRoundRectRgn"},
+    {"gdi32.dll", "DeleteObject"}, {"gdi32.dll", "StretchBlt"}, {"gdi32.dll", "CreateDIBSection"},
+    {"user32.dll", "RedrawWindow"}, {"user32.dll", "SetDlgItemInt"}, {"user32.dll", "CheckDlgButton"},
+    {"user32.dll", "PostQuitMessage"}, {"user32.dll", "DefWindowProcW"},
+    {"user32.dll", "IsClipboardFormatAvailable"}, {"user32.dll", "CallNextHookEx"},
+    {"user32.dll", "GetClassNameW"}, {"user32.dll", "PtInRect"}, {"user32.dll", "EndMenu"},
+    {"user32.dll", "InflateRect"}, {"user32.dll", "HideCaret"}, {"user32.dll", "GetWindowDC"},
+    {"user32.dll", "FillRect"}, {"user32.dll", "TrackPopupMenuEx"}, {"user32.dll", "OpenClipboard"},
+    {"user32.dll", "GetClipboardData"}, {"user32.dll", "CharNextA"}, {"user32.dll", "CloseClipboard"},
+    {"user32.dll", "GetDesktopWindow"}, {"user32.dll", "GetSysColor"}, {"user32.dll", "SetWindowsHookExW"},
+    {"user32.dll", "UnhookWindowsHookEx"}, {"user32.dll", "MessageBeep"}, {"user32.dll", "GetMenu"},
+    {"user32.dll", "GetSubMenu"}, {"user32.dll", "CharNextW"}, {"user32.dll", "RegisterClassExW"},
+    {"user32.dll", "GetSysColorBrush"}, {"user32.dll", "LoadCursorW"}, {"user32.dll", "LoadIconW"},
+    {"user32.dll", "MoveWindow"}, {"user32.dll", "MapWindowPoints"}, {"user32.dll", "GetWindowRect"},
+    {"user32.dll", "GetWindowLongW"}, {"user32.dll", "SetWindowRgn"}, {"user32.dll", "EnumChildWindows"},
+    {"user32.dll", "SetWindowPos"}, {"user32.dll", "GetSystemMetrics"}, {"user32.dll", "GetClientRect"},
+    {"user32.dll", "InvalidateRect"}, {"user32.dll", "UpdateWindow"}, {"user32.dll", "SendMessageW"},
+    {"user32.dll", "SetDlgItemTextW"}, {"user32.dll", "EnableMenuItem"}, {"user32.dll", "CheckMenuItem"},
+    {"user32.dll", "CheckMenuRadioItem"}, {"user32.dll", "OffsetRect"}, {"user32.dll", "EnableWindow"},
+    {"user32.dll", "LoadMenuW"}, {"user32.dll", "CreateDialogParamW"}, {"user32.dll", "GetDlgItem"},
+    {"user32.dll", "SetWindowLongW"}, {"user32.dll", "DestroyMenu"}, {"user32.dll", "DestroyWindow"},
+    {"user32.dll", "SetMenu"}, {"user32.dll", "ShowWindow"}, {"user32.dll", "SystemParametersInfoW"},
+    {"user32.dll", "RegisterClassW"}, {"user32.dll", "GetClassInfoW"}, {"user32.dll", "DispatchMessageW"},
+    {"user32.dll", "TranslateMessage"}, {"user32.dll", "TranslateAcceleratorW"}, {"user32.dll", "IsChild"},
+    {"user32.dll", "IsDialogMessageW"}, {"user32.dll", "GetFocus"}, {"user32.dll", "GetMessageW"},
+    {"user32.dll", "LoadAcceleratorsW"}, {"user32.dll", "CreateWindowExW"}, {"user32.dll", "MessageBoxW"},
+    {"user32.dll", "LoadStringW"}, {"user32.dll", "SetProcessDefaultLayout"},
+    {"user32.dll", "GetProcessDefaultLayout"}, {"user32.dll", "CallWindowProcW"}, {"user32.dll", "PostMessageW"},
+    {"user32.dll", "EndPaint"}, {"user32.dll", "DrawIconEx"}, {"user32.dll", "BeginPaint"},
+    {"user32.dll", "SetWindowTextW"}, {"user32.dll", "EndDialog"}, {"user32.dll", "GetCursorPos"},
+    {"user32.dll", "DestroyIcon"}, {"user32.dll", "LoadImageW"}, {"user32.dll", "DrawTextW"},
+    {"user32.dll", "GetWindowTextW"}, {"user32.dll", "ReleaseDC"}, {"user32.dll", "GetDC"},
+    {"user32.dll", "SetLayeredWindowAttributes"}, {"user32.dll", "SetFocus"},
+    {"user32.dll", "GetWindowTextLengthW"}, {"user32.dll", "GetDlgCtrlID"}, {"user32.dll", "DialogBoxParamW"},
+    {"user32.dll", "SetCursor"}, {"user32.dll", "CheckRadioButton"}, {"ole32.dll", "CoCreateInstance"},
+    {"ole32.dll", "CoUninitialize"}, {"ole32.dll", "CoInitializeEx"}, {"oleaut32.dll", "SysAllocString"},
+    {"oleaut32.dll", "SysStringLen"}, {"oleaut32.dll", "VariantClear"},
+};
+
 static const char *win_export_owner(const char *name)
 {
     size_t explicit_index;
@@ -6139,6 +6271,8 @@ static int win_export_for_module(const char *module, const char *name)
     if (catalogue && win_equal(module, "ntdll.dll") && win_equal(catalogue->module, "ntdll.dll")) return 1;
     if (win_equal(name, "RtlUnwind") && win_equal(module, "kernel32.dll")) return 1;
     if (win_equal(name, "__C_specific_handler") && (win_equal(module, "ntdll.dll") || win_equal(module, "msvcrt.dll") || win_equal(module, "ucrtbase.dll"))) return 1;
+    if ((win_equal(module, "msvcrt.dll") || win_equal(module, "ucrtbase.dll") || win_prefix(module, "api-ms-win-crt-")) &&
+        win_crt_api(name)) return 1;
     if (win_equal(module, "coredll.dll")) return !win_equal(owner, "msvcrt.dll");
     if (win_equal(module, "kernelbase.dll") || win_prefix(module, "api-ms-win-core-")) return win_equal(owner, "kernel32.dll");
     if (win_equal(module, "ucrtbase.dll") || win_prefix(module, "api-ms-win-crt-")) return win_equal(owner, "msvcrt.dll");
@@ -6604,6 +6738,9 @@ static win_module *win_find_module(xxemul_windows *process, const char *name, in
         if (win_export_for_module(module->name, win_extra_export_names[i]) && !win_resolve(process, module->name, win_extra_export_names[i])) goto failed;
     for (i = 0u; i < sizeof(win_crt_names) / sizeof(win_crt_names[0]); ++i)
         if (win_export_for_module(module->name, win_crt_names[i]) && !win_resolve(process, module->name, win_crt_names[i])) goto failed;
+    for (i = 0u; i < sizeof(win_nested_exports) / sizeof(win_nested_exports[0]); ++i)
+        if (win_equal(module->name, win_nested_exports[i].module) &&
+            !win_resolve(process, module->name, win_nested_exports[i].name)) goto failed;
     if (process->emulator->arch == XXEMUL_ARCH_X86 && process->emulator->mode == XXEMUL_MODE_X86_64 && win_equal(module->name, "ntdll.dll")) {
         for (i = 0u; i < sizeof(win64_services) / sizeof(win64_services[0]); ++i)
             if (!win_resolve(process, module->name, win64_services[i].name)) goto failed;
@@ -13674,6 +13811,43 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "sscanf") == 0) return win_scan_sscanf(process, arg[0], arg[1], result);
+    if (strcmp(name, "_vsnprintf") == 0 || strcmp(name, "_vsnwprintf") == 0) {
+        int wide = strcmp(name, "_vsnwprintf") == 0;
+        size_t limit = (size_t)arg[1];
+        if (limit == 0u) {
+            *result = 0u;
+            return XXEMUL_STATUS_OK;
+        }
+        if (limit > WIN_MAX_IO) limit = WIN_MAX_IO;
+        win_format_args arguments = {arg[3], 0u, 0};
+        return win_format_result(process, arg[0], arg[2], wide, &arguments, limit, 1, result);
+    }
+    if (strcmp(name, "iswdigit") == 0 || strcmp(name, "iswspace") == 0 || strcmp(name, "iswalnum") == 0 ||
+        strcmp(name, "iswalpha") == 0 || strcmp(name, "iswascii") == 0 || strcmp(name, "iswgraph") == 0 ||
+        strcmp(name, "iswlower") == 0 || strcmp(name, "iswprint") == 0 || strcmp(name, "iswxdigit") == 0 ||
+        strcmp(name, "isalnum") == 0 || strcmp(name, "isgraph") == 0 || strcmp(name, "isprint") == 0) {
+        wint_t ch = (wint_t)arg[0];
+        int yes = 0;
+        if (strcmp(name, "iswdigit") == 0) yes = iswdigit(ch) != 0;
+        else if (strcmp(name, "iswspace") == 0) yes = iswspace(ch) != 0;
+        else if (strcmp(name, "iswalnum") == 0) yes = iswalnum(ch) != 0;
+        else if (strcmp(name, "iswalpha") == 0) yes = iswalpha(ch) != 0;
+        else if (strcmp(name, "iswascii") == 0) yes = iswascii(ch) != 0;
+        else if (strcmp(name, "iswgraph") == 0) yes = iswgraph(ch) != 0;
+        else if (strcmp(name, "iswlower") == 0) yes = iswlower(ch) != 0;
+        else if (strcmp(name, "iswprint") == 0) yes = iswprint(ch) != 0;
+        else if (strcmp(name, "iswxdigit") == 0) yes = iswxdigit(ch) != 0;
+        else if (strcmp(name, "isalnum") == 0) yes = isalnum((int)ch) != 0;
+        else if (strcmp(name, "isgraph") == 0) yes = isgraph((int)ch) != 0;
+        else if (strcmp(name, "isprint") == 0) yes = isprint((int)ch) != 0;
+        *result = (uint64_t)(yes ? 1 : 0);
+        return XXEMUL_STATUS_OK;
+    }
+    if (strcmp(name, "towlower") == 0 || strcmp(name, "towupper") == 0) {
+        wint_t ch = (wint_t)arg[0];
+        *result = (uint64_t)(strcmp(name, "towlower") == 0 ? towlower(ch) : towupper(ch));
+        return XXEMUL_STATUS_OK;
+    }
     if (strcmp(name, "sprintf") == 0 || strcmp(name, "swprintf") == 0 || strcmp(name, "vsprintf") == 0 ||
         strcmp(name, "wsprintfA") == 0 || strcmp(name, "wsprintfW") == 0 ||
         strcmp(name, "wvsprintfA") == 0 || strcmp(name, "wvsprintfW") == 0) {
@@ -18006,6 +18180,18 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         *result = UINT64_MAX;
         return XXEMUL_STATUS_OK;
     }
+    if (strcmp(name, "GetCursorPos") == 0) {
+        /* Headless desktop cursor sits at the origin; callers key on BOOL. */
+        uint8_t point[8] = {0};
+        if (arg[0] == 0u) {
+            process->last_error = 87u; /* ERROR_INVALID_PARAMETER */
+            *result = 0u;
+            return XXEMUL_STATUS_OK;
+        }
+        if (!win_write(process, arg[0], point, sizeof(point))) return XXEMUL_STATUS_ADDRESS_FAULT;
+        *result = 1u;
+        return XXEMUL_STATUS_OK;
+    }
     fprintf(stderr, "[xxemul API stub] %s::%s\n", api->module, name);
     /* Unknown APIs fail with a zero result; GetLastError must then report a
      * real error instead of a stale success value. FishPE 1.16's driver
@@ -18624,6 +18810,17 @@ static xxemul_status win_seh_invoke(xxemul_windows *process, win_seh_frame *fram
         }
         e->x86.ip = handler;
         e->x86.gpr[XXEMUL_X86_RSP] = frame->call_sp;
+        /* Windows' RtlpExecuteHandlerForException calls a registered frame
+         * handler with EBP still pointing at its own standard argument frame
+         * (saved EBP, return address, then handler args). Naked handlers such
+         * as eXPressor 1.5/1.6 read [ebp+0x10] as ContextRecord without a
+         * prologue; leaving the faulting EBP there yields NULL and recurses
+         * until stack overflow. Mirror the wrapper frame pointer layout. */
+        if (width == 4u && kind == WIN_SEH_CALL_FRAME) {
+            e->x86.gpr[XXEMUL_X86_RBP] = frame->call_sp - 4u;
+            if (!win_store(process, frame->call_sp - 4u, 4u, frame->saved.gpr[XXEMUL_X86_RBP]))
+                return XXEMUL_STATUS_ADDRESS_FAULT;
+        }
         e->x86.flags &= ~UINT64_C(0x100);
     }
     if (e->arch == XXEMUL_ARCH_X86 && width == 4u && kind == WIN_SEH_CALL_FRAME) {
@@ -19117,6 +19314,10 @@ static xxemul_status win_seh_next(xxemul_windows *process, win_seh_frame *frame)
                  * emulation continue after the trap like a NOP. Handled
                  * decoder int3s (PeX/JDPack class) never reach this branch. */
                 process->emulator->x86 = frame->saved;
+                /* The saved context points one byte before the post-INT3 PC
+                 * (Windows reports the 0xCC / trailing 0x03 byte); the
+                 * unhandled fallback acts like a NOP, so advance once. */
+                process->emulator->x86.ip = frame->saved.ip + 1u;
                 if (process->seh_depth) --process->seh_depth;
                 return XXEMUL_STATUS_OK;
             }
@@ -19397,10 +19598,12 @@ int xxemul_windows_try_exception(xxemul_windows *process, const xxemul_x86_state
         state = process->emulator->x86;
         state.ip = before->ip;
     }
-    if (code == 0x80000003u || code == 0x80000004u || code == 0xc0000095u) state.ip = process->emulator->x86.ip;
+    if (code == 0x80000004u || code == 0xc0000095u) state.ip = process->emulator->x86.ip;
+    else if (code == 0x80000003u && process->emulator->x86.ip > before->ip) state.ip = process->emulator->x86.ip - 1u;
     parameters[0] = process->emulator->fault_access;
     parameters[1] = process->emulator->fault_address_valid ? process->emulator->fault_address : 0u;
-    dispatch = win_seh_begin(process, &state, NULL, code, 0u, code == 0x80000004u || code == 0xc0000095u ? state.ip : before->ip, 0u, code == 0xc0000005u ? 2u : 0u,
+    dispatch = win_seh_begin(process, &state, NULL, code, 0u, code == 0x80000003u || code == 0x80000004u || code == 0xc0000095u ? state.ip : before->ip, 0u,
+                             code == 0xc0000005u ? 2u : 0u,
                              parameters, status, 1);
     if (dispatch != XXEMUL_STATUS_OK && dispatch != XXEMUL_STATUS_HALTED) {
         if (process->seh_depth) --process->seh_depth;
