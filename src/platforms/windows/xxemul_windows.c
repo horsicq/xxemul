@@ -15571,7 +15571,11 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "OutputDebugStringA") == 0 || strcmp(name, "OutputDebugStringW") == 0) {
-        if (!win_guest_string(process, arg[0], text, sizeof(text), win_suffix(name, "W"))) return XXEMUL_STATUS_ADDRESS_FAULT;
+        /* OutputDebugString(NULL) is a no-op; binary/non-ASCII or unterminated
+         * buffers never raise a synthetic access violation. eXPressor 1.5/1.6
+         * calls it with a NULL argument as an anti-emulation probe and expects
+         * the call to return normally. */
+        (void)win_guest_text(process, arg[0], text, sizeof(text), win_suffix(name, "W"));
         return XXEMUL_STATUS_OK;
     }
     if (win_equal(name, "RtlAcquirePebLock") || win_equal(name, "RtlReleasePebLock")) {
