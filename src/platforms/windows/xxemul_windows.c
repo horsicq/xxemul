@@ -18583,9 +18583,26 @@ static void win_seh_step_info(xxemul_windows *process, xxemul_step_info *info, u
     }
 }
 
+static int win_seh_debug_enabled(void)
+{
+    static int state = -1;
+    if (state < 0) state = getenv("XXEMUL_SEH_TRACE") != NULL;
+    return state;
+}
+#define WIN_SEH_DBG(...) do { if (win_seh_debug_enabled()) { fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); fflush(stderr); } } while (0)
+
 static xxemul_status win_seh_terminate(xxemul_windows *process, uint32_t code)
 {
     size_t index;
+    WIN_SEH_DBG("[seh] terminate depth=%u code=%08x ip=%llx", process->seh_depth, code,
+                (unsigned long long)win_seh_ip(process));
+    if (process->seh_depth) {
+        win_seh_frame *top = &process->seh_frames[process->seh_depth - 1u];
+        WIN_SEH_DBG("[seh] terminate top kind=%u phase=%u callkind=%u frame_code=%08x reg=%llx next=%llx handler=%llx",
+                    top->kind, top->phase, top->call_kind, top->code,
+                    (unsigned long long)top->registration, (unsigned long long)top->next_registration,
+                    (unsigned long long)top->establisher_frame);
+    }
     /* Always report an unhandled exception: it is the reason the process
      * ends, and batch verification needs it without full tracing. */
     fprintf(stderr, "[xxemul unhandled exception] code=%08x ip=%llx\n", (unsigned)code,
@@ -18837,6 +18854,10 @@ static xxemul_status win_seh_invoke(xxemul_windows *process, win_seh_frame *fram
             return XXEMUL_STATUS_ADDRESS_FAULT;
     }
     e->halted = 0u;
+    WIN_SEH_DBG("[seh] invoke depth=%u kind=%u handler=%llx call_sp=%llx reg=%llx next=%llx frame_code=%08x phase=%u frame_kind=%u",
+                process->seh_depth, kind, (unsigned long long)handler, (unsigned long long)frame->call_sp,
+                (unsigned long long)frame->registration, (unsigned long long)frame->next_registration,
+                frame->code, frame->phase, frame->kind);
     return XXEMUL_STATUS_OK;
 }
 
@@ -18848,9 +18869,17 @@ static xxemul_status win_seh_restore(xxemul_windows *process, win_seh_frame *fra
     uint8_t bytes[XXEMUL_WINDOWS_CONTEXT64_SIZE];
     size_t size = xxemul_windows_context_size(process->emulator);
     xxemul_status status;
+    WIN_SEH_DBG("[seh] restore depth=%u phase=%u frame_kind=%u", process->seh_depth, frame->phase, frame->kind);
     if (!win_read(process, frame->context, bytes, size)) return XXEMUL_STATUS_ADDRESS_FAULT;
     status = xxemul_windows_context_validate(process->emulator, bytes, size);
     if (status != XXEMUL_STATUS_OK) return status;
+    if (process->emulator->arch == XXEMUL_ARCH_X86 && win_word_size(process->emulator) == 4u) {
+        if (win_seh_debug_enabled())
+            WIN_SEH_DBG("[seh] restore ctx eip=%08x esp=%08x ebp=%08x eax=%08x ecx=%08x edx=%08x ebx=%08x esi=%08x edi=%08x eflags=%08x",
+                        win_le32(bytes + 184u), win_le32(bytes + 196u), win_le32(bytes + 180u), win_le32(bytes + 176u),
+                        win_le32(bytes + 172u), win_le32(bytes + 168u), win_le32(bytes + 164u), win_le32(bytes + 160u),
+                        win_le32(bytes + 156u), win_le32(bytes + 192u));
+    }
     if (process->emulator->arch == XXEMUL_ARCH_X86 && win_word_size(process->emulator) == 4u &&
         !win_store(process, win_current_teb(process), 4u, frame->original_registration))
         return XXEMUL_STATUS_ADDRESS_FAULT;
@@ -18861,6 +18890,8 @@ static xxemul_status win_seh_restore(xxemul_windows *process, win_seh_frame *fra
 
 static xxemul_status win_seh_resume(xxemul_windows *process, win_seh_frame *frame)
 {
+    WIN_SEH_DBG("[seh] resume depth=%u phase=%u rax=%llx", process->seh_depth, frame->phase,
+                (unsigned long long)process->emulator->x86.gpr[XXEMUL_X86_RAX]);
     frame->phase = WIN_SEH_VCH;
     win_seh_snapshot_vectored(process, frame, 1);
     return win_seh_next(process, frame);
@@ -18883,7 +18914,7 @@ static int win_seh_arena(xxemul_windows *process, win_seh_frame *frame, uint64_t
 
 
 /* --- recent guest API calls (env-gated via XXEMUL_WIN_TRACE) ------------- */
-#define WIN_TRACE_RING_SIZE 8192u
+#define WIN_TRACE_RING_SIZE 262144u
 
 typedef struct win_trace_entry {
     const xxemul *emulator;
@@ -18926,8 +18957,8 @@ void xxemul_windows_trace_dump(void)
 
 static void win_trace_exception_tail(xxemul *emulator)
 {
-    unsigned printed = 0u;
-    for (size_t age = 1u; age <= win_trace_count && printed < 8u; ++age) {
+    unsigned printed = 0u, limit = win_seh_debug_enabled() ? 262144u : 8u;
+    for (size_t age = 1u; age <= win_trace_count && printed < limit; ++age) {
         const win_trace_entry *entry = &win_trace_ring[(win_trace_pos + WIN_TRACE_RING_SIZE - age) % WIN_TRACE_RING_SIZE];
         if (entry->emulator != emulator) continue;
         const char *thunk = xxemul_windows_thunk_qualified_name(emulator, entry->ip);
@@ -18980,6 +19011,55 @@ static xxemul_status win_seh_begin(xxemul_windows *process, const xxemul_x86_sta
     frame->registration = frame->original_registration;
     if (!win_seh_capture(process, frame) || !win_seh_record(process, frame)) return XXEMUL_STATUS_ADDRESS_FAULT;
     win_seh_snapshot_vectored(process, frame, 0);
+    WIN_SEH_DBG("[seh] begin depth=%u code=%08x addr=%llx img=%llx rva=%llx first=%d orig=%d reg=%llx saved_sp=%llx saved_ip=%llx",
+                process->seh_depth, code, (unsigned long long)address,
+                (unsigned long long)(process->emulator->x86.ip), (unsigned long long)address,
+                first_chance, (int)original, (unsigned long long)frame->registration,
+                (unsigned long long)win_seh_saved_sp(process, frame),
+                (unsigned long long)frame->saved.ip);
+    if (win_seh_debug_enabled()) {
+        uint8_t mem[96];
+        size_t k;
+        uint64_t at = address >= 16u ? address - 16u : address;
+        if (xxemul_read_memory(process->emulator, at, mem, sizeof(mem)) == XXEMUL_STATUS_OK) {
+            fprintf(stderr, "[seh] mem@%llx:", (unsigned long long)at);
+            for (k = 0; k < sizeof(mem); ++k) fprintf(stderr, "%c%02x", (k % 16u) ? ' ' : '|', mem[k]);
+            fputc('\n', stderr);
+        }
+        if (cpu)
+            fprintf(stderr, "[seh] regs eax=%08x ebx=%08x ecx=%08x edx=%08x esi=%08x edi=%08x ebp=%08x esp=%08x eip=%08x\n",
+                    (unsigned)cpu->gpr[XXEMUL_X86_RAX], (unsigned)cpu->gpr[XXEMUL_X86_RBX], (unsigned)cpu->gpr[XXEMUL_X86_RCX],
+                    (unsigned)cpu->gpr[XXEMUL_X86_RDX], (unsigned)cpu->gpr[XXEMUL_X86_RSI], (unsigned)cpu->gpr[XXEMUL_X86_RDI],
+                    (unsigned)cpu->gpr[XXEMUL_X86_RBP], (unsigned)cpu->gpr[XXEMUL_X86_RSP], (unsigned)cpu->ip);
+        {
+            const char *dump_path = getenv("XXEMUL_SEH_DUMP");
+            if (dump_path) {
+                static unsigned seq;
+                FILE *fp;
+                char path[512];
+                uint8_t *buf = (uint8_t *)malloc(0x30000u);
+                uint64_t base = address & ~UINT64_C(0xffff);
+                snprintf(path, sizeof(path), "%s.%u.bin", dump_path, seq++);
+                fp = fopen(path, "wb");
+                if (fp && buf) {
+                    if (xxemul_read_memory(process->emulator, base, buf, 0x10000u) == XXEMUL_STATUS_OK)
+                        fwrite(buf, 1u, 0x10000u, fp);
+                    if (cpu) {
+                        uint64_t sp = cpu->gpr[XXEMUL_X86_RSP];
+                        uint64_t sb = sp >= 0x1000u ? sp - 0x1000u : sp;
+                        if (xxemul_read_memory(process->emulator, sb, buf, 0x8000u) == XXEMUL_STATUS_OK)
+                            fwrite(buf, 1u, 0x8000u, fp);
+                    }
+                    if (xxemul_read_memory(process->emulator, process->image_base, buf, 0x1c000u) == XXEMUL_STATUS_OK)
+                        fwrite(buf, 1u, 0x1c000u, fp);
+                    fclose(fp);
+                }
+                free(buf);
+                fprintf(stderr, "[seh] dumped %s base=%llx\n", path, (unsigned long long)base);
+            }
+        }
+        fflush(stderr);
+    }
     ++process->seh_depth;
     return win_seh_next(process, frame);
 }
@@ -18987,6 +19067,9 @@ static xxemul_status win_seh_begin(xxemul_windows *process, const xxemul_x86_sta
 static xxemul_status win_seh_secondary(xxemul_windows *process, win_seh_frame *frame, uint32_t code)
 {
     uint64_t record = frame->record;
+    WIN_SEH_DBG("[seh] secondary depth=%u code=%08x frame_code=%08x fresh=%d ip=%llx", process->seh_depth, code,
+                frame->code, process->seh_depth && process->seh_frames[process->seh_depth - 1u].original_status == XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION,
+                (unsigned long long)win_seh_ip(process));
     /* A secondary failure raised while a secondary dispatch is already on top
      * of the stack means the exception machinery itself keeps faulting (the
      * classic case is a registration chain the engine cannot walk). Real
@@ -19171,6 +19254,10 @@ static int win_seh_dispatcher64(xxemul_windows *process, win_seh_frame *frame, u
 
 static xxemul_status win_seh_finish_unwind(xxemul_windows *process, win_seh_frame *frame)
 {
+    WIN_SEH_DBG("[seh] finish_unwind depth=%u frame_code=%08x target_ip=%llx target_frame=%llx establisher=%llx retval=%llx kind=%u phase=%u",
+                process->seh_depth, frame->code, (unsigned long long)frame->target_ip,
+                (unsigned long long)frame->target_frame, (unsigned long long)frame->establisher_frame,
+                (unsigned long long)frame->return_value, frame->kind, frame->phase);
     if (frame->longjmp_buffer) return win_longjmp_finish_unwind(process, frame);
     xxemul *e = process->emulator;
     uint8_t bytes[XXEMUL_WINDOWS_CONTEXT64_SIZE];
@@ -19306,6 +19393,9 @@ static xxemul_status win_seh_next(xxemul_windows *process, win_seh_frame *frame)
             arguments[1] = frame->establisher_frame;
             arguments[2] = frame->context;
             arguments[3] = process->emulator->arch == XXEMUL_ARCH_X86 && width == 4u ? frame->dispatcher + 8u : frame->dispatcher;
+            WIN_SEH_DBG("[seh] frame_handler depth=%u handler=%llx reg=%llx next=%llx frame_base=%llx phase=%u",
+                        process->seh_depth, (unsigned long long)handler, (unsigned long long)frame->registration,
+                        (unsigned long long)frame->next_registration, (unsigned long long)frame->frame_base, frame->phase);
             return win_seh_invoke(process, frame, handler, WIN_SEH_CALL_FRAME, arguments, 4u);
         }
         if (frame->phase == WIN_SEH_UNHANDLED) {
@@ -19465,6 +19555,9 @@ static xxemul_status win_seh_return(xxemul_windows *process, xxemul_step_info *i
     xxemul_status status;
     if (!process->seh_depth) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     frame = &process->seh_frames[process->seh_depth - 1u];
+    WIN_SEH_DBG("[seh] return depth=%u callkind=%u kind=%u phase=%u result=%08x prev_ip=%llx",
+                process->seh_depth, frame->call_kind, frame->kind, frame->phase,
+                (unsigned)process->emulator->x86.gpr[XXEMUL_X86_RAX], (unsigned long long)previous_ip);
     if (frame->call_kind == WIN_SEH_CALL_LONGJMP) {
         status = win_longjmp_finish_unwind(process, frame);
         win_seh_step_info(process, info, previous_ip);
@@ -21693,6 +21786,37 @@ int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
     }
     if (process->emulator->arch == XXEMUL_ARCH_ARM) return win_arm_try_step(process, info, status);
     ip = process->emulator->x86.ip;
+    if (win_seh_debug_enabled()) {
+        static int watch_on;
+        static uint32_t watch_last;
+        static uint64_t prev_ip, watch_steps;
+        uint32_t cur = 0;
+        if (ip == UINT64_C(0x1027192d)) {
+            watch_on = 1;
+            watch_steps = 0;
+            watch_last = 0;
+            if (xxemul_read_memory(process->emulator, UINT64_C(0x11e0fc70), &cur, 4u) == XXEMUL_STATUS_OK) watch_last = cur;
+            fprintf(stderr, "[watch] armed at first resume val=%08x\n", cur);
+        } else if (watch_on) {
+            ++watch_steps;
+            if (xxemul_read_memory(process->emulator, UINT64_C(0x11e0fc70), &cur, 4u) == XXEMUL_STATUS_OK && cur != watch_last) {
+                fprintf(stderr, "[watch] write at prev_ip=%llx now=%llx val=%08x old=%08x eax=%08x ebp=%08x esp=%08x\n",
+                        (unsigned long long)prev_ip, (unsigned long long)ip, cur, watch_last,
+                        (unsigned)process->emulator->x86.gpr[XXEMUL_X86_RAX], (unsigned)process->emulator->x86.gpr[XXEMUL_X86_RBP],
+                        (unsigned)process->emulator->x86.gpr[XXEMUL_X86_RSP]);
+                watch_last = cur;
+            }
+            if (ip >= UINT64_C(0x10272780) && ip < UINT64_C(0x10272e00)) {
+                fprintf(stderr, "[step] %llx eax=%08x ecx=%08x edx=%08x ebp=%08x esp=%08x\n", (unsigned long long)ip,
+                        (unsigned)process->emulator->x86.gpr[XXEMUL_X86_RAX], (unsigned)process->emulator->x86.gpr[XXEMUL_X86_RCX],
+                        (unsigned)process->emulator->x86.gpr[XXEMUL_X86_RDX], (unsigned)process->emulator->x86.gpr[XXEMUL_X86_RBP],
+                        (unsigned)process->emulator->x86.gpr[XXEMUL_X86_RSP]);
+            }
+            if (ip == UINT64_C(0x102728fd))
+                fprintf(stderr, "[watch] reached fault steps=%llu val=%08x\n", (unsigned long long)watch_steps, cur);
+        }
+        prev_ip = ip;
+    }
     if (getenv("XXEMUL_TRACE_SEH") != NULL && ip == process->runtime_base + WIN_SEH_RETURN_OFFSET)
         fprintf(stderr, "[xxemul seh] try_step sentinel ip=%llx depth=%zu dll_depth=%zu startup=%u\n",
                 (unsigned long long)ip, process->seh_depth, process->dll_depth, (unsigned)process->startup_pending);
