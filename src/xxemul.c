@@ -1290,6 +1290,10 @@ static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info)
             xxemul_windows_try_exception(emulator->windows, &before, status, info))
             return XXEMUL_STATUS_OK;
         if (XXEMUL_ENABLE_WINDOWS && emulator->windows && emulator->windows_fault_dispatch && status == XXEMUL_STATUS_OK && (before.flags & 0x100u)) {
+            /* #DB clears TF before dispatching the single-step exception, so
+             * the context and the continued instruction stream must not keep
+             * TF set (otherwise every subsequent instruction traps again). */
+            emulator->x86.flags &= ~UINT64_C(0x100);
             emulator->x86_debug[4] |= UINT64_C(0x4000);
             if (xxemul_windows_try_exception(emulator->windows, &emulator->x86, XXEMUL_WINDOWS_SINGLE_STEP_FAULT, info)) return XXEMUL_STATUS_OK;
         }
@@ -1407,6 +1411,110 @@ static size_t xxemul_format_instruction(xxemul *emulator, char *buffer, size_t b
 #endif
         default: return 0;
     }
+}
+
+/* Longest readable prefix of [address, address + wanted), at most wanted bytes. */
+static size_t xxemul_disassembly_prefix(xxemul *emulator, uint64_t address, uint8_t *bytes, size_t wanted)
+{
+    size_t size;
+    if (wanted - 1u > UINT64_MAX - address) wanted = (size_t)(UINT64_MAX - address) + 1u;
+    for (size = wanted; size != 0u; --size) {
+        if (xxemul_read_memory(emulator, address, bytes, size) == XXEMUL_STATUS_OK) return size;
+    }
+    return 0u;
+}
+
+uint32_t xxemul_disassemble_at(xxemul *emulator, uint64_t address, uint64_t pc, uint8_t *bytes, size_t bytes_capacity, char *text, size_t text_size)
+{
+    uint8_t code[32];
+    size_t available, formatted = 0u;
+    uint32_t length = 0u;
+    if (text != NULL && text_size != 0u) text[0] = '\0';
+    if (emulator == NULL || (bytes_capacity != 0u && bytes == NULL)) return 0u;
+    memset(code, 0, sizeof(code));
+    switch (emulator->arch) {
+#if XXEMUL_ENABLE_X86
+        case XXEMUL_ARCH_X86: {
+            cdisasm_x86_instruction instruction;
+            cdisasm_x86_mode mode = emulator->mode == XXEMUL_MODE_X86_16 ? CDISASM_X86_MODE_16
+                                    : emulator->mode == XXEMUL_MODE_X86_32 ? CDISASM_X86_MODE_32 : CDISASM_X86_MODE_64;
+            available = xxemul_disassembly_prefix(emulator, address, code, 15u);
+            if (available == 0u) return 0u;
+            length = cdisasm_x86_decode(emulator->cpu_id, mode, code, available, pc, &emulator->decode_flags, &instruction);
+            if (length != 0u && text != NULL && text_size != 0u)
+                formatted = cdisasm_x86_format_mode(&instruction, mode, CDISASM_FORMAT_SYNTAX_X86_INTEL, text, text_size);
+            break;
+        }
+#endif
+#if XXEMUL_ENABLE_ARM
+        case XXEMUL_ARCH_ARM: {
+            cdisasm_arm_instruction instruction;
+            cdisasm_arm_decode_flags flags = CDISASM_ARM_DECODE_FLAGS_NONE_INITIALIZER;
+            cdisasm_arm_mode mode = emulator->mode == XXEMUL_MODE_ARM_T32 ? CDISASM_ARM_MODE_T32
+                                    : emulator->mode == XXEMUL_MODE_ARM_A64 ? CDISASM_ARM_MODE_A64 : CDISASM_ARM_MODE_A32;
+            available = xxemul_disassembly_prefix(emulator, address, code, 4u);
+            if (available == 0u) return 0u;
+            length = cdisasm_arm_decode(emulator->cpu_id, mode, code, available, pc, &flags, &instruction);
+            if (length != 0u && text != NULL && text_size != 0u)
+                formatted = cdisasm_arm_format(&instruction, CDISASM_FORMAT_SYNTAX_ARM_CANONICAL, text, text_size);
+            break;
+        }
+#endif
+#if XXEMUL_ENABLE_MIPS
+        case XXEMUL_ARCH_MIPS: {
+            if (xxemul_mips_nano_profile(emulator)) {
+                cdisasm_mips_instruction_v2 instruction;
+                cdisasm_mips_decode_flags flags = emulator->decode_flags;
+                flags.bitmap[0] |= CDISASM_MIPS_DECODE_FLAG_NANOMIPS;
+                available = xxemul_disassembly_prefix(emulator, address, code, CDISASM_MIPS_V2_MAX_INSTRUCTION_SIZE);
+                if (available == 0u) return 0u;
+                length = cdisasm_mips_decode_v2(emulator->cpu_id, CDISASM_MIPS_MODE_32, code, available, pc, &flags, &instruction);
+                if (length != 0u && text != NULL && text_size != 0u) formatted = cdisasm_mips_format_v2(&instruction, 0, text, text_size);
+            } else {
+                cdisasm_mips_instruction instruction;
+                cdisasm_mips_mode mode = emulator->mode == XXEMUL_MODE_MIPS64 || emulator->mode == XXEMUL_MODE_MIPS64_BE ? CDISASM_MIPS_MODE_64
+                                                                                                                         : CDISASM_MIPS_MODE_32;
+                if ((address & 3u) != 0u) return 0u;
+                available = xxemul_disassembly_prefix(emulator, address, code, 4u);
+                if (available != 4u) return 0u;
+                length = cdisasm_mips_decode(emulator->cpu_id, mode, code, available, pc, &emulator->decode_flags, &instruction);
+                if (length != 0u && text != NULL && text_size != 0u) formatted = cdisasm_mips_format(&instruction, 0, text, text_size);
+            }
+            break;
+        }
+#endif
+#if XXEMUL_ENABLE_M68K
+        case XXEMUL_ARCH_M68K: {
+            cdisasm_m68k_instruction instruction;
+            if ((address & 1u) != 0u) return 0u;
+            available = xxemul_disassembly_prefix(emulator, address, code, CDISASM_M68K_MAX_LENGTH);
+            if (available < 2u) return 0u;
+            memset(&instruction, 0, sizeof(instruction));
+            length = cdisasm_m68k_decode(emulator->cpu_id, 0, code, available, pc, NULL, &instruction);
+            if (length != 0u && text != NULL && text_size != 0u) formatted = cdisasm_m68k_format(&instruction, 0, text, text_size);
+            break;
+        }
+#endif
+#if XXEMUL_ENABLE_Z80
+        case XXEMUL_ARCH_Z80: {
+            cdisasm_z80_instruction instruction;
+            int intel_mnemonics = emulator->cpu_id == CDISASM_Z80_CPU_8080 || emulator->cpu_id == CDISASM_Z80_CPU_8085;
+            available = xxemul_disassembly_prefix(emulator, address, code, CDISASM_Z80_MAX_LENGTH);
+            if (available == 0u) return 0u;
+            length = cdisasm_z80_decode(emulator->cpu_id, emulator->decode_mode, code, available, pc, &emulator->decode_flags, &instruction);
+            if (length != 0u && text != NULL && text_size != 0u)
+                formatted = cdisasm_z80_format(&instruction, intel_mnemonics ? CDISASM_Z80_FORMAT_INTEL_MNEMONICS : 0u, text, text_size);
+            break;
+        }
+#endif
+        default: return 0u;
+    }
+    if (length == 0u || length > available || (text != NULL && text_size != 0u && formatted == 0u)) {
+        if (text != NULL && text_size != 0u) text[0] = '\0';
+        return 0u;
+    }
+    if (bytes != NULL) memcpy(bytes, code, length < bytes_capacity ? length : bytes_capacity);
+    return length;
 }
 
 size_t xxemul_format_current(xxemul *emulator, char *buffer, size_t buffer_size)

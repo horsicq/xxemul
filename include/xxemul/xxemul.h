@@ -396,6 +396,17 @@ XXEMUL_API xxemul_status xxemul_run(xxemul *emulator, uint64_t instruction_limit
 
 /** Returns the required character count, excluding the terminating NUL. */
 XXEMUL_API size_t xxemul_format_current(xxemul *emulator, char *buffer, size_t buffer_size);
+/** Decodes one instruction at a linear guest address with the CPU profile,
+ * execution mode and decode options the emulator uses for its own
+ * instructions (cdisasm), without executing it or changing guest state.
+ * pc is the instruction address the decoder uses for relative targets: the
+ * code-segment offset (IP) in x86 segmented modes, otherwise address.
+ * Up to bytes_capacity encoded bytes are copied to bytes when it is non-NULL.
+ * Returns the instruction length, or zero when the bytes cannot be read or
+ * decoded (text then receives an empty string). Text uses the syntax of
+ * xxemul_format_current. Supported: x86, ARM, MIPS, M68K, Z80 families. */
+XXEMUL_API uint32_t xxemul_disassemble_at(xxemul *emulator, uint64_t address, uint64_t pc, uint8_t *bytes, size_t bytes_capacity, char *text,
+                                          size_t text_size);
 
 XXEMUL_API const char *xxemul_status_string(xxemul_status status);
 

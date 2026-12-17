@@ -780,3 +780,8 @@ int xxemul_cpm_exit_code(const xxemul_cpm *emulator)
 {
     return emulator ? emulator->machine.exitCode() : -1;
 }
+
+xxemul *xxemul_cpm_get_cpu(xxemul_cpm *emulator)
+{
+    return emulator ? emulator->machine.cpu() : nullptr;
+}

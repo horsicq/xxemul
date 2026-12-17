@@ -44,6 +44,11 @@ int xxemul_cpm_push_key(xxemul_cpm *emulator, uint8_t byte);
 /* The diagnostic is owned by the emulator and may change on the next run. */
 const char *xxemul_cpm_error(const xxemul_cpm *emulator);
 int xxemul_cpm_exit_code(const xxemul_cpm *emulator);
+/* Borrowed Z80/8080 core for debugger reads, disassembly and tracing between
+ * xxemul_cpm_run calls; valid until xxemul_cpm_destroy. Execute the guest only
+ * through xxemul_cpm_run, which also services BDOS and BIOS entry points.
+ * NULL for a NULL emulator. */
+xxemul *xxemul_cpm_get_cpu(xxemul_cpm *emulator);
 
 #ifdef __cplusplus
 }

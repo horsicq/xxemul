@@ -13,6 +13,24 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <time.h>
+
+/* msvcrt-based MinGW (for example Qt's MinGW 13.1) has no C11 timespec_get or
+ * TIME_UTC; the Win16 and Windows guest clocks use them. */
+#if defined(__MINGW32__) && !defined(_UCRT) && !defined(TIME_UTC)
+#include <sys/timeb.h>
+#define TIME_UTC 1
+static inline int xxemul_mingw_timespec_get(struct timespec *now, int base)
+{
+    struct __timeb64 value;
+    if (base != TIME_UTC) return 0;
+    _ftime64(&value);
+    now->tv_sec = (time_t)value.time;
+    now->tv_nsec = (long)value.millitm * 1000000L;
+    return base;
+}
+#define timespec_get xxemul_mingw_timespec_get
+#endif
 
 xxemul_status xxemul_dos_absolute_disk(xxemul *emulator, int writing);
 xxemul_status xxemul_dos_attach_floppy(xxemul *emulator, char drive, const char *path);

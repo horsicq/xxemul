@@ -20,10 +20,19 @@ int xxemul_windows_memory_access(xxemul_windows *p,uint64_t address,uint64_t siz
     if(address<base||size>span||address-base>span-size){if(address>=base&&address-base<span)first_bad=base+span;goto denied;}
     last=address-base+size-1u;first=(size_t)((address-base)/4096u);end=(size_t)(last/4096u);
     for(i=first;i<=end;i++){
-        win_memory_page *m=&p->memory_pages[i];uint32_t prot=m->protect;int allowed;
-        if(access==1u)allowed=prot==4u||prot==0x40u;
-        else if(access==8u)allowed=prot==0x20u||prot==0x40u||(!p->memory_dep&&(prot==2u||prot==4u));
-        else allowed=prot==2u||prot==4u||prot==0x20u||prot==0x40u;
+        win_memory_page *m=&p->memory_pages[i];uint32_t prot=m->protect,base_prot=prot&0xffu;int allowed;
+        if(m->state==0x1000u&&(prot&0x100u)&&fault){
+            /* PAGE_GUARD is a one-shot exception, cleared when accessed. */
+            m->protect=prot&~0x100u;
+            p->emulator->windows_exception_code=0x80000001u;
+            p->emulator->fault_address=base+(uint64_t)i*4096u;
+            p->emulator->fault_address_valid=1;
+            p->emulator->fault_access=(uint8_t)access;
+            return 0;
+        }
+        if(access==1u)allowed=base_prot==4u||base_prot==0x40u;
+        else if(access==8u)allowed=base_prot==0x20u||base_prot==0x40u||(!p->memory_dep&&(base_prot==2u||base_prot==4u));
+        else allowed=base_prot==2u||base_prot==4u||base_prot==0x20u||base_prot==0x40u;
         if(m->state!=0x1000u||!allowed){first_bad=base+(uint64_t)i*4096u;if(first_bad<address)first_bad=address;goto denied;}
     }
     return 1;
@@ -33,8 +42,9 @@ int xxemul_windows_memory_access(xxemul_windows *p,uint64_t address,uint64_t siz
 }
 static int win_memory_protect_valid(uint32_t protect,uint32_t *error)
 {
-    if(protect==1u||protect==2u||protect==4u||protect==0x20u||protect==0x40u)return 1;
-    *error=(protect==8u||protect==0x10u||protect==0x80u||(protect&0x700u))?50u:87u;return 0;
+    uint32_t base=protect&0xffu,extra=protect&~0xffu;
+    if((extra&~0x700u)==0u&&(base==1u||base==2u||base==4u||base==8u||base==0x10u||base==0x20u||base==0x40u||base==0x80u))return 1;
+    *error=(base==8u||base==0x10u||base==0x80u||(extra&0x700u))?50u:87u;return 0;
 }
 static int win_memory_api(xxemul_windows *p,const char *name,const uint64_t *arg,uint64_t *result,xxemul_status *status)
 {

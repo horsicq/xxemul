@@ -22,6 +22,7 @@ public:
     bool pushKey(uint8_t byte);
     const std::string &error() const { return error_; }
     int exitCode() const { return exitCode_; }
+    xxemul *cpu() const { return cpu_.get(); }
 
 private:
     using Fcb = std::array<uint8_t, 36>;

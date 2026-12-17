@@ -738,6 +738,10 @@ if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests AND _xxemul_full_p
         target_link_libraries(xxemul_arm_bitops_tests PRIVATE xxemul::xxemul cdisasm::cdisasm)
         add_test(NAME xxemul_arm_bitops_tests COMMAND xxemul_arm_bitops_tests)
     endif()
+    add_executable(xxemul_disassemble_at_tests tests/test_disassemble_at.c)
+    target_compile_features(xxemul_disassemble_at_tests PRIVATE c_std_11)
+    target_link_libraries(xxemul_disassemble_at_tests PRIVATE xxemul::xxemul)
+    add_test(NAME xxemul_disassemble_at_tests COMMAND xxemul_disassemble_at_tests)
     add_executable(xxemul_tests tests/test_xxemul.c)
     target_compile_features(xxemul_tests PRIVATE c_std_11)
     target_link_libraries(xxemul_tests PRIVATE
