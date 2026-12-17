@@ -289,7 +289,7 @@ target_link_libraries(xxemul
 )
 
 if(WIN32 AND XXEMUL_ENABLE_WINDOWS)
-    target_link_libraries(xxemul PRIVATE bcrypt ole32 oleaut32)
+    target_link_libraries(xxemul PRIVATE advapi32 bcrypt ole32 oleaut32)
 endif()
 
 if(NOT BUILD_SHARED_LIBS)

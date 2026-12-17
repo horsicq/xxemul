@@ -66,8 +66,33 @@ static int win_memory_api(xxemul_windows *p,const char *name,const uint64_t *arg
             }
             *result=base+(uint64_t)first*4096u;return 1;
         }
-        rounded=(arg[1]+4095u)&~UINT64_C(4095);address=(p->heap_cursor+65535u)&~UINT64_C(65535);
-        if(address<p->heap_cursor||address>p->heap_limit||rounded>p->heap_limit-address){p->last_error=8u;return 1;}
+        rounded=(arg[1]+4095u)&~UINT64_C(4095);
+        address=(p->heap_cursor+65535u)&~UINT64_C(65535);
+        if(address<p->heap_cursor||address>p->heap_limit||rounded>p->heap_limit-address){
+            /* The bump arena is full. Reuse a released virtual region rather than
+             * failing: eXPressor 1.5.e/f/g commit/free scratch blocks hundreds of
+             * times and otherwise exhaust the bounded region. Keep fresh bumps
+             * first so existing allocation-order policy is unchanged. */
+            win_allocation *reuse=NULL;uint64_t old_capacity;size_t ri;
+            for(ri=0u;ri<p->allocation_count;++ri){
+                win_allocation *candidate=win_allocation_at(p,ri);
+                if(candidate->active||candidate->virtual_memory!=2u||candidate->address<base||candidate->capacity<rounded)continue;
+                if(candidate->address-base>p->emulator->region_size||candidate->capacity>p->emulator->region_size-(candidate->address-base))continue;
+                if(reuse==NULL||candidate->capacity<reuse->capacity)reuse=candidate;
+            }
+            if(reuse==NULL){p->last_error=8u;return 1;}
+            address=reuse->address;old_capacity=reuse->capacity;
+            first=(size_t)((address-base)/4096u);last=first+(size_t)(rounded/4096u);
+            if(flags&0x1000u)memset(p->emulator->region_data+(size_t)(address-base),0,(size_t)rounded);
+            reuse->address=address;reuse->size=arg[1];reuse->capacity=rounded;reuse->heap_owner=UINT64_MAX;
+            reuse->global_data=0u;reuse->global_handle=0u;reuse->active=1u;reuse->virtual_memory=1u;reuse->global_locks=0u;
+            if(old_capacity>rounded){
+                win_allocation *tail=win_allocation_append(p);
+                if(tail)*tail=(win_allocation){.address=address+rounded,.capacity=old_capacity-rounded,.active=0u,.virtual_memory=2u};
+            }
+            for(i=first;i<last;i++){win_memory_page*m=&p->memory_pages[i];m->allocation=address;m->initial_protect=protect;m->state=(flags&0x1000u)?0x1000u:0x2000u;m->protect=(flags&0x1000u)?protect:0u;m->type=0x20000u;}
+            *result=address;return 1;
+        }
         entry=win_allocation_append(p);if(!entry){p->last_error=8u;return 1;}
         first=(size_t)((address-base)/4096u);last=first+(size_t)(rounded/4096u);
         if(flags&0x1000u)memset(p->emulator->region_data+(size_t)(address-base),0,(size_t)rounded);
@@ -83,8 +108,10 @@ static int win_memory_api(xxemul_windows *p,const char *name,const uint64_t *arg
             if(arg[1]||!(entry=win_find_allocation(p,arg[0]))||entry->virtual_memory!=1u){p->last_error=87u;return 1;}
             first=(size_t)((entry->address-base)/4096u);last=first+(size_t)(entry->capacity/4096u);
             for(i=first;i<last;i++){memset(&p->memory_pages[i],0,sizeof(p->memory_pages[i]));p->memory_pages[i].state=0x10000u;}
-            /* Private tombstone prevents legacy heap reuse without a new virtual allocation transition. */
-            entry->virtual_memory=2u;*result=1u;return 1;
+            /* Keep dropped virtual regions as reusable tombstones; win_heap_alloc
+             * skips virtual_memory entries and VirtualAlloc reuses them. */
+            entry->size=0u;entry->heap_owner=0u;entry->global_data=0u;entry->global_handle=0u;entry->active=0u;entry->virtual_memory=2u;
+            *result=1u;return 1;
         }
         if(!win_memory_span(p,arg[0],1u)){p->last_error=487u;return 1;}
         first=(size_t)((arg[0]-base)/4096u);address=p->memory_pages[first].allocation;entry=win_find_allocation(p,address);

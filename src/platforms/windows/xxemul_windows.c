@@ -51,6 +51,7 @@
 #define COBJMACROS
 #include <io.h>
 #include <windows.h>
+#include <wincrypt.h>
 #include <objbase.h>
 #include <oleauto.h>
 #else
@@ -1023,6 +1024,10 @@ struct xxemul_windows {
     win_actctx_state *actctx;
     win_actctx_state *actctx_created[16];
     uint64_t actctx_next_cookie;
+    /* Host CryptoAPI handles behind guest-visible opaque IDs. */
+    uint64_t crypto_providers[8];
+    uint64_t crypto_hashes[64];
+    uint64_t crypto_keys[64];
 };
 
 static void win_actctx_abandon_thread(xxemul_windows *p, uint32_t owner);
@@ -1406,7 +1411,7 @@ static uint64_t win_heap_alloc(xxemul_windows *process, uint64_t size)
         best = NULL;
         for (index = 0u; index < process->allocation_count; ++index) {
             win_allocation *entry = win_allocation_at(process, index);
-            if (entry->active) continue;
+            if (entry->active || entry->virtual_memory) continue;
             if (entry->capacity == 0u) {
                 /* Neutralized by win_heap_coalesce: safe slot to overwrite. */
                 if (neutral_slot == NULL) neutral_slot = entry;
@@ -2731,6 +2736,15 @@ static int win_crt_api(const char *name)
 
 static uint8_t win_argument_count(const char *name)
 {
+    if (win_equal(name, "CryptAcquireContextA") || win_equal(name, "CryptAcquireContextW") ||
+        win_equal(name, "CryptCreateHash") || win_equal(name, "CryptDeriveKey") ||
+        win_equal(name, "CryptGetHashParam")) return 5u;
+    if (win_equal(name, "CryptReleaseContext")) return 2u;
+    if (win_equal(name, "CryptHashData")) return 4u;
+    if (win_equal(name, "CryptEncrypt")) return 7u;
+    if (win_equal(name, "CryptDecrypt")) return 6u;
+    if (win_equal(name, "CryptDestroyKey") || win_equal(name, "CryptDestroyHash")) return 1u;
+    if (win_equal(name, "CryptGenRandom")) return 3u;
     if (win_equal(name, "_malloc_crt") || win_equal(name, "_free_crt")) return 1u;
     if (win_equal(name, "_calloc_crt") || win_equal(name, "_realloc_crt") || win_equal(name, "_recalloc_crt")) return 2u;
     if (win_equal(name, "OpenEventA") || win_equal(name, "OpenEventW") || win_equal(name, "OpenMutexA") || win_equal(name, "OpenMutexW") ||
@@ -5467,6 +5481,8 @@ static int win_prepare_runtime(xxemul_windows *process, const char *const *argum
             !win_store(process, process->runtime_base + 0x08u, 4u, process->runtime_base - WIN_MAIN_STACK_RESERVE) ||
             !win_store(process, process->runtime_base + 0x18u, 4u, process->runtime_base) ||
             !win_store(process, process->runtime_base + 0x2cu, 4u, process->threads[0].tls_array) || !win_store(process, process->runtime_base + 0x30u, 4u, peb) ||
+            /* XP x86 PEB.Mutant (+4) is (HANDLE)-1; NTkrnl Protector tests its low byte == 0xff and otherwise takes its trap path. */
+            !win_store(process, peb + 0x04u, 4u, 0xffffffffu) ||
             !win_store(process, peb + 0x08u, 4u, process->image_base) || !win_store(process, peb + 0x10u, 4u, params) ||
             !win_store(process, params + 0x40u, 2u, length * 2u) || !win_store(process, params + 0x42u, 2u, (length + 1u) * 2u) ||
             !win_store(process, params + 0x44u, 4u, process->command_line_w))
@@ -5477,6 +5493,7 @@ static int win_prepare_runtime(xxemul_windows *process, const char *const *argum
             !win_store(process, process->runtime_base + 0x10u, 8u, process->runtime_base - WIN_MAIN_STACK_RESERVE) ||
             !win_store(process, process->runtime_base + 0x30u, 8u, process->runtime_base) ||
             !win_store(process, process->runtime_base + 0x58u, 8u, process->threads[0].tls_array) || !win_store(process, process->runtime_base + 0x60u, 8u, peb) ||
+            !win_store(process, peb + 0x08u, 8u, ~UINT64_C(0)) ||
             !win_store(process, peb + 0x10u, 8u, process->image_base) || !win_store(process, peb + 0x20u, 8u, params) ||
             !win_store(process, params + 0x70u, 2u, length * 2u) || !win_store(process, params + 0x72u, 2u, (length + 1u) * 2u) ||
             !win_store(process, params + 0x78u, 8u, process->command_line_w))
@@ -12177,6 +12194,7 @@ static uint32_t win_safearray_element_size(uint16_t, uint8_t);
 #include "xxemul_windows_crt_fp.inc"
 #include "xxemul_windows_crt_locale.inc"
 #include "xxemul_windows_nt.inc"
+#include "xxemul_windows_crypto.inc"
 
 static xxemul_status win_call(xxemul_windows *process, const win_api *api, const uint64_t *arg, uint64_t *result)
 {
@@ -12191,6 +12209,8 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
     if (getenv("XXEMUL_WIN_API_TRACE"))
         fprintf(stderr, "[xxemul API] %s::%s arg0=%llx arg1=%llx\n", api->module, name,
                 (unsigned long long)arg[0], (unsigned long long)arg[1]);
+    if (win_equal(api->module, "advapi32.dll") && win_prefix(name, "Crypt"))
+        return win_crypto_call(process, name, arg, result);
     if (win_equal(api->module, "imm32.dll") && win_equal(name, "ImmAssociateContext")) {
         /* Guest windows receive committed text directly and have no IME
          * context to detach. A null association leaves that state intact. */
@@ -18587,18 +18607,9 @@ static void win_seh_step_info(xxemul_windows *process, xxemul_step_info *info, u
     }
 }
 
-static int win_seh_trace_on(void)
-{
-    static int state = -1;
-    if (state < 0) state = getenv("XXEMUL_SEH_TRACE") != NULL;
-    return state;
-}
-#define WSEH(...) do { if (win_seh_trace_on()) { fprintf(stderr, "[seh] " __VA_ARGS__); fputc('\n', stderr); fflush(stderr); } } while (0)
-
 static xxemul_status win_seh_terminate(xxemul_windows *process, uint32_t code)
 {
     size_t index;
-    WSEH("terminate depth=%u code=%08x ip=%llx", process->seh_depth, code, (unsigned long long)win_seh_ip(process));
     /* Always report an unhandled exception: it is the reason the process
      * ends, and batch verification needs it without full tracing. */
     fprintf(stderr, "[xxemul unhandled exception] code=%08x ip=%llx\n", (unsigned)code,
@@ -18741,7 +18752,7 @@ static int win_seh_x86_registration(xxemul_windows *process, uint64_t address, u
     if (getenv("XXEMUL_SEH_TRACE"))
         fprintf(stderr, "[seh] reg=%llx next=%llx handler=%llx\n",
                 (unsigned long long)address, (unsigned long long)*next, (unsigned long long)*handler);
-    return *next == UINT32_MAX || !(*next & 3u);
+    return 1;
 }
 
 static xxemul_status win_seh_lookup64(xxemul_windows *process, uint64_t pc, uint64_t *image_base, xxemul_windows_runtime_function64 *function)
@@ -18850,10 +18861,6 @@ static xxemul_status win_seh_invoke(xxemul_windows *process, win_seh_frame *fram
             return XXEMUL_STATUS_ADDRESS_FAULT;
     }
     e->halted = 0u;
-    WSEH("invoke depth=%u kind=%u handler=%llx call_sp=%llx reg=%llx next=%llx frame_code=%08x phase=%u frame_kind=%u",
-         process->seh_depth, kind, (unsigned long long)handler, (unsigned long long)frame->call_sp,
-         (unsigned long long)frame->registration, (unsigned long long)frame->next_registration,
-         frame->code, frame->phase, frame->kind);
     return XXEMUL_STATUS_OK;
 }
 
@@ -18997,28 +19004,6 @@ static xxemul_status win_seh_begin(xxemul_windows *process, const xxemul_x86_sta
     frame->registration = frame->original_registration;
     if (!win_seh_capture(process, frame) || !win_seh_record(process, frame)) return XXEMUL_STATUS_ADDRESS_FAULT;
     win_seh_snapshot_vectored(process, frame, 0);
-    WSEH("begin depth=%u code=%08x addr=%llx first=%d orig=%d reg=%llx saved_sp=%llx saved_ip=%llx",
-         process->seh_depth, code, (unsigned long long)address, first_chance, (int)original,
-         (unsigned long long)frame->registration, (unsigned long long)win_seh_saved_sp(process, frame),
-         (unsigned long long)frame->saved.ip);
-    if (getenv("XXEMUL_SEH_DUMP")) {
-        static unsigned seq;
-        char path[512];
-        FILE *fp;
-        uint8_t *buf = (uint8_t *)malloc(0x10000u);
-        snprintf(path, sizeof(path), "%s.%u.bin", getenv("XXEMUL_SEH_DUMP"), seq++);
-        fp = fopen(path, "wb");
-        if (fp && buf) {
-            uint64_t base = address & ~UINT64_C(0xffff);
-            uint64_t sp = cpu ? cpu->gpr[XXEMUL_X86_RSP] : frame->saved.gpr[XXEMUL_X86_RSP];
-            uint64_t sb = sp >= 0x1000u ? sp - 0x1000u : sp;
-            if (xxemul_read_memory(process->emulator, base, buf, 0x10000u) == XXEMUL_STATUS_OK) fwrite(buf, 1u, 0x10000u, fp);
-            if (xxemul_read_memory(process->emulator, sb, buf, 0x4000u) == XXEMUL_STATUS_OK) fwrite(buf, 1u, 0x4000u, fp);
-            if (xxemul_read_memory(process->emulator, process->image_base, buf, 0x10000u) == XXEMUL_STATUS_OK) fwrite(buf, 1u, 0x10000u, fp);
-            fclose(fp);
-        }
-        free(buf);
-    }
     ++process->seh_depth;
     return win_seh_next(process, frame);
 }
@@ -19026,10 +19011,6 @@ static xxemul_status win_seh_begin(xxemul_windows *process, const xxemul_x86_sta
 static xxemul_status win_seh_secondary(xxemul_windows *process, win_seh_frame *frame, uint32_t code)
 {
     uint64_t record = frame->record;
-    WSEH("secondary depth=%u code=%08x frame_code=%08x kind=%u phase=%u callkind=%u reg=%llx next=%llx searched=%u ip=%llx",
-         process->seh_depth, code, frame->code, frame->kind, frame->phase, frame->call_kind,
-         (unsigned long long)frame->registration, (unsigned long long)frame->next_registration,
-         frame->searched, (unsigned long long)win_seh_ip(process));
     /* A secondary failure raised while a secondary dispatch is already on top
      * of the stack means the exception machinery itself keeps faulting (the
      * classic case is a registration chain the engine cannot walk). Real
@@ -19214,10 +19195,6 @@ static int win_seh_dispatcher64(xxemul_windows *process, win_seh_frame *frame, u
 
 static xxemul_status win_seh_finish_unwind(xxemul_windows *process, win_seh_frame *frame)
 {
-    WSEH("finish_unwind depth=%u frame_code=%08x target_ip=%llx target_frame=%llx establisher=%llx retval=%llx kind=%u phase=%u",
-         process->seh_depth, frame->code, (unsigned long long)frame->target_ip,
-         (unsigned long long)frame->target_frame, (unsigned long long)frame->establisher_frame,
-         (unsigned long long)frame->return_value, frame->kind, frame->phase);
     if (frame->longjmp_buffer) return win_longjmp_finish_unwind(process, frame);
     xxemul *e = process->emulator;
     uint8_t bytes[XXEMUL_WINDOWS_CONTEXT64_SIZE];
@@ -19303,13 +19280,8 @@ static xxemul_status win_seh_next(xxemul_windows *process, win_seh_frame *frame)
                     frame->phase = WIN_SEH_UNHANDLED;
                     continue;
                 }
-                if (++frame->searched > WIN_MAX_SEH_SEARCH || !win_seh_x86_registration(process, frame->registration, &next, &handler)) {
-                    WSEH("registration fail depth=%u kind=%u phase=%u code=%08x reg=%llx searched=%u next=%llx handler=%llx",
-                         process->seh_depth, frame->kind, frame->phase, frame->code,
-                         (unsigned long long)frame->registration, frame->searched,
-                         (unsigned long long)next, (unsigned long long)handler);
+                if (++frame->searched > WIN_MAX_SEH_SEARCH || !win_seh_x86_registration(process, frame->registration, &next, &handler))
                     return win_seh_secondary(process, frame, 0xc0000028u);
-                }
                 frame->next_registration = next;
                 if (handler == process->runtime_base + WIN_SEH_NESTED_OFFSET) {
                     if (frame->kind == WIN_SEH_DISPATCH) {
@@ -19358,9 +19330,6 @@ static xxemul_status win_seh_next(xxemul_windows *process, win_seh_frame *frame)
             arguments[1] = frame->establisher_frame;
             arguments[2] = frame->context;
             arguments[3] = process->emulator->arch == XXEMUL_ARCH_X86 && width == 4u ? frame->dispatcher + 8u : frame->dispatcher;
-            WSEH("frame_handler depth=%u handler=%llx reg=%llx next=%llx frame_base=%llx phase=%u",
-                 process->seh_depth, (unsigned long long)handler, (unsigned long long)frame->registration,
-                 (unsigned long long)frame->next_registration, (unsigned long long)frame->frame_base, frame->phase);
             return win_seh_invoke(process, frame, handler, WIN_SEH_CALL_FRAME, arguments, 4u);
         }
         if (frame->phase == WIN_SEH_UNHANDLED) {
@@ -19520,10 +19489,6 @@ static xxemul_status win_seh_return(xxemul_windows *process, xxemul_step_info *i
     xxemul_status status;
     if (!process->seh_depth) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     frame = &process->seh_frames[process->seh_depth - 1u];
-    WSEH("return depth=%u callkind=%u kind=%u phase=%u result=%08x prev_ip=%llx ip=%llx",
-         process->seh_depth, frame->call_kind, frame->kind, frame->phase,
-         (unsigned)process->emulator->x86.gpr[XXEMUL_X86_RAX], (unsigned long long)previous_ip,
-         (unsigned long long)win_seh_ip(process));
     if (frame->call_kind == WIN_SEH_CALL_LONGJMP) {
         status = win_longjmp_finish_unwind(process, frame);
         win_seh_step_info(process, info, previous_ip);
