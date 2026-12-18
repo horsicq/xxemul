@@ -45,6 +45,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <wchar.h>
+#include <wctype.h>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -14142,7 +14143,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         else if (strcmp(name, "iswspace") == 0) yes = iswspace(ch) != 0;
         else if (strcmp(name, "iswalnum") == 0) yes = iswalnum(ch) != 0;
         else if (strcmp(name, "iswalpha") == 0) yes = iswalpha(ch) != 0;
-        else if (strcmp(name, "iswascii") == 0) yes = iswascii(ch) != 0;
+        else if (strcmp(name, "iswascii") == 0) yes = (uint16_t)arg[0] < 0x80u;
         else if (strcmp(name, "iswgraph") == 0) yes = iswgraph(ch) != 0;
         else if (strcmp(name, "iswlower") == 0) yes = iswlower(ch) != 0;
         else if (strcmp(name, "iswprint") == 0) yes = iswprint(ch) != 0;
