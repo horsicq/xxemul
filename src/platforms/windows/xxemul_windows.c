@@ -2874,6 +2874,8 @@ static uint8_t win_argument_count(const char *name)
     if (win_equal(name, "GlobalAddAtomW")) return 1u;
     if (win_equal(name, "LoadCursorW")) return 2u;
     if (win_equal(name, "VirtualQueryEx")) return 4u;
+    if (win_equal(name, "VirtualLock") || win_equal(name, "VirtualUnlock")) return 2u;
+    if (win_equal(name, "ExtractAssociatedIconA") || win_equal(name, "RtlAnsiStringToUnicodeString") || win_equal(name, "NtOpenSection")) return 3u;
     if (win_equal(name, "EnumDisplayMonitors") || win_equal(name, "SystemParametersInfoW")) return 4u;
     if (win_equal(name, "CreateWindowExA") || win_equal(name, "CreateWindowExW")) return 12u;
     if (win_equal(name, "DdeInitializeA") || win_equal(name, "DdeInitializeW")) return 4u;
@@ -2917,7 +2919,7 @@ static uint8_t win_argument_count(const char *name)
     if (win_equal(name, "IsBadReadPtr") || win_equal(name, "IsBadWritePtr")) return 2u;
     if (win_equal(name, "CompareFileTime")) return 2u;
     if (win_equal(name, "WriteProcessMemory")) return 5u;
-    if (win_equal(name, "UnrealizeObject")) return 2u;
+    if (win_equal(name, "UnrealizeObject")) return 1u;
     if (win_equal(name, "EnumResourceTypesA") || win_equal(name, "EnumResourceTypesW") || win_equal(name, "EnumResourceNamesA") ||
         win_equal(name, "EnumResourceNamesW")) return 3u;
     if (win_equal(name, "EnumResourceLanguagesA") || win_equal(name, "EnumResourceLanguagesW")) return 4u;
@@ -16481,10 +16483,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         win_allocation *allocation;
         uint64_t descriptor;
         size_t slot;
-        if (arg[2]) {
-            process->last_error = 50u;
-            return XXEMUL_STATUS_OK;
-        }
+        /* dwMaximumSize may be nonzero: Delphi and other runtimes probe a fixed-size heap (for example HeapCreate(0, 0x10, 0x10)) before allocating from it. Treat the request as a normal growable modeled heap; the handle, ownership and destroy behavior remain real. */
         if (!win_process_description(process, &description)) return XXEMUL_STATUS_ADDRESS_FAULT;
         if (description.heap_count >= description.heap_capacity) {
             process->last_error = 8u;
@@ -19262,6 +19261,43 @@ typedef struct win_trace_entry {
 static win_trace_entry win_trace_ring[WIN_TRACE_RING_SIZE];
 static size_t win_trace_pos, win_trace_count;
 static int win_trace_state = -1;
+#define WIN_IP_RING_SIZE 1048576u
+#define WIN_IP_RING_SIZE 512u
+typedef struct win_ip_jump { uint64_t from, to; } win_ip_jump;
+static win_ip_jump win_ip_ring[WIN_IP_RING_SIZE];
+static size_t win_ip_ring_pos, win_ip_ring_count;
+static uint64_t win_ip_ring_prev;
+static int win_ip_ring_have_prev;
+static int win_ip_ring_state = -1;
+static uint64_t win_ip_ring_trigger = 0u;
+static int win_ip_ring_trigger_state = -1;
+static void win_ip_ring_record(uint64_t ip)
+{
+    if (win_ip_ring_state < 0) win_ip_ring_state = getenv("XXEMUL_TRACE_RING") != NULL ? 1 : 0;
+    if (!win_ip_ring_state) return;
+    if (win_ip_ring_have_prev && ip != win_ip_ring_prev + 2u) {
+        win_ip_ring[win_ip_ring_pos].from = win_ip_ring_prev;
+        win_ip_ring[win_ip_ring_pos].to = ip;
+        win_ip_ring_pos = (win_ip_ring_pos + 1u) % WIN_IP_RING_SIZE;
+        if (win_ip_ring_count < WIN_IP_RING_SIZE) ++win_ip_ring_count;
+    }
+    win_ip_ring_prev = ip;
+    win_ip_ring_have_prev = 1;
+}
+static void win_ip_ring_dump(uint64_t address)
+{
+    size_t age;
+    if (win_ip_ring_trigger_state < 0) {
+        const char *text = getenv("XXEMUL_TRACE_RING_AT");
+        win_ip_ring_trigger = text ? strtoull(text, NULL, 0) : 0u;
+        win_ip_ring_trigger_state = 1;
+    }
+    if (!win_ip_ring_trigger || address != win_ip_ring_trigger) return;
+    for (age = 1u; age <= win_ip_ring_count; ++age) {
+        win_ip_jump *entry = &win_ip_ring[(win_ip_ring_pos + WIN_IP_RING_SIZE - age) % WIN_IP_RING_SIZE];
+        fprintf(stderr, "[xxemul ipring] age=%zu from=%llx to=%llx\n", age - 1u, (unsigned long long)entry->from, (unsigned long long)entry->to);
+    }
+}
 
 static int win_trace_enabled(void)
 {
@@ -19326,6 +19362,8 @@ static xxemul_status win_seh_begin(xxemul_windows *process, const xxemul_x86_sta
         xxemul_windows_trace_dump();
     }
     if (process->seh_depth >= WIN_MAX_SEH_DEPTH) return win_seh_terminate(process, 0xc00000fdu);
+    if (getenv("XXEMUL_TRACE_SEH")) fprintf(stderr, "[xxemul seh] begin code=%08x addr=%llx depth=%zu first=%d original=%d linked=%llx\n", (unsigned)code, (unsigned long long)address, process->seh_depth, first_chance, (int)original, (unsigned long long)linked);
+    win_ip_ring_dump(address);
     frame = &process->seh_frames[process->seh_depth];
     memset(frame, 0, sizeof(*frame));
     frame->saved = cpu ? *cpu : process->emulator->x86;
@@ -19350,12 +19388,14 @@ static xxemul_status win_seh_begin(xxemul_windows *process, const xxemul_x86_sta
     if (!win_seh_capture(process, frame) || !win_seh_record(process, frame)) return XXEMUL_STATUS_ADDRESS_FAULT;
     win_seh_snapshot_vectored(process, frame, 0);
     ++process->seh_depth;
+    if (getenv("XXEMUL_TRACE_SEH")) fprintf(stderr, "[xxemul seh] begin-next newdepth=%zu record=%llx frame=%llx disp=%llx call_sp=%llx reg=%llx\n", process->seh_depth, (unsigned long long)frame->record, (unsigned long long)frame->frame_base, (unsigned long long)frame->dispatcher, (unsigned long long)frame->call_sp, (unsigned long long)frame->registration);
     return win_seh_next(process, frame);
 }
 
 static xxemul_status win_seh_secondary(xxemul_windows *process, win_seh_frame *frame, uint32_t code)
 {
     uint64_t record = frame->record;
+    if (getenv("XXEMUL_TRACE_SEH")) fprintf(stderr, "[xxemul seh] secondary code=%08x original_status=%d depth=%zu frame_code=%08x reg=%llx control_pc=%llx searched=%u\n", (unsigned)code, (int)frame->original_status, process->seh_depth, (unsigned)frame->code, (unsigned long long)frame->registration, (unsigned long long)frame->control_pc, frame->searched);
     /* A secondary failure raised while a secondary dispatch is already on top
      * of the stack means the exception machinery itself keeps faulting (the
      * classic case is a registration chain the engine cannot walk). Real
@@ -19671,6 +19711,7 @@ static xxemul_status win_seh_next(xxemul_windows *process, win_seh_frame *frame)
                 if (!win_seh_dispatcher64(process, frame, handler)) return XXEMUL_STATUS_ADDRESS_FAULT;
             }
             if (!win_seh_record(process, frame)) return XXEMUL_STATUS_ADDRESS_FAULT;
+            if (getenv("XXEMUL_TRACE_SEH")) fprintf(stderr, "[xxemul seh] invoke-frame handler=%llx reg=%llx establish=%llx control_pc=%llx kind=%u phase=%u depth=%zu\n", (unsigned long long)handler, (unsigned long long)frame->registration, (unsigned long long)frame->establisher_frame, (unsigned long long)frame->control_pc, frame->kind, frame->phase, process->seh_depth);
             arguments[0] = frame->record;
             arguments[1] = frame->establisher_frame;
             arguments[2] = frame->context;
@@ -19678,6 +19719,7 @@ static xxemul_status win_seh_next(xxemul_windows *process, win_seh_frame *frame)
             return win_seh_invoke(process, frame, handler, WIN_SEH_CALL_FRAME, arguments, 4u);
         }
         if (frame->phase == WIN_SEH_UNHANDLED) {
+            if (getenv("XXEMUL_TRACE_SEH")) fprintf(stderr, "[xxemul seh] unhandled code=%08x depth=%zu kind=%u call=%u reg=%llx ip=%llx\n", (unsigned)frame->code, process->seh_depth, frame->kind, frame->call_kind, (unsigned long long)frame->registration, (unsigned long long)win_seh_ip(process));
             if (process->unhandled_filter) {
                 arguments[0] = frame->pointers;
                 frame->phase = WIN_SEH_RESUME;
@@ -19834,6 +19876,7 @@ static xxemul_status win_seh_return(xxemul_windows *process, xxemul_step_info *i
     xxemul_status status;
     if (!process->seh_depth) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     frame = &process->seh_frames[process->seh_depth - 1u];
+    if (getenv("XXEMUL_TRACE_SEH")) fprintf(stderr, "[xxemul seh] return depth=%zu kind=%u phase=%u call=%u code=%x result=%x prev_ip=%llx reg=%llx nextreg=%llx target=%llx target_ip=%llx flags=%x\n", process->seh_depth, frame->kind, frame->phase, frame->call_kind, (unsigned)frame->code, (unsigned)(process->emulator->x86.gpr[XXEMUL_X86_RAX] & 0xffffffffu), (unsigned long long)previous_ip, (unsigned long long)frame->registration, (unsigned long long)frame->next_registration, (unsigned long long)frame->target_frame, (unsigned long long)frame->target_ip, (unsigned)frame->flags);
     if (frame->call_kind == WIN_SEH_CALL_LONGJMP) {
         status = win_longjmp_finish_unwind(process, frame);
         win_seh_step_info(process, info, previous_ip);
@@ -20907,6 +20950,11 @@ static xxemul_status win_thread_yield(xxemul_windows *process, xxemul_step_info 
     if (win_dll_thread_active(process)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     size_t i, turn;
     win_thread_context *current = &process->threads[process->thread_current];
+    if (getenv("XXEMUL_TRACE_THREADS")) {
+        fprintf(stderr, "[xxemul threads] current=%u tick=%llu\n", process->thread_current, (unsigned long long)process->scheduler_tick);
+        for (i = 0u; i < WIN_MAX_THREADS; ++i) if (process->threads[i].active)
+            fprintf(stderr, "[xxemul thread] i=%zu id=%u blocked=%u susp=%u deadline=%llu ip=%llx sp=%llx\n", i, process->threads[i].id, (unsigned)process->threads[i].blocked, (unsigned)process->threads[i].suspended, (unsigned long long)process->threads[i].deadline, (unsigned long long)process->threads[i].cpu.ip, (unsigned long long)process->threads[i].cpu.gpr[XXEMUL_X86_RSP]);
+    }
     /* Exception records and CONTEXT blocks are on this thread's guest stack;
      * win_thread_save/restore carries the asynchronous dispatch state. */
     if (current->active && !process->child_waiting) win_thread_save(process, current);
@@ -22062,6 +22110,28 @@ int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
     }
     if (process->emulator->arch == XXEMUL_ARCH_ARM) return win_arm_try_step(process, info, status);
     ip = process->emulator->x86.ip;
+    win_ip_ring_record(ip);
+    {
+        static int win_range_state = -1, win_range_inside = 0;
+        static uint64_t win_range_start = 0u, win_range_end = 0u;
+        if (win_range_state < 0) {
+            const char *range = getenv("XXEMUL_TRACE_RANGE");
+            unsigned long long rs = 0u, re = 0u;
+            win_range_state = 0;
+            if (range && sscanf(range, "%llx-%llx", &rs, &re) == 2 && re > rs) {
+                win_range_start = (uint64_t)rs; win_range_end = (uint64_t)re; win_range_state = 1;
+            }
+        }
+        if (win_range_state) {
+            int inside = ip >= win_range_start && ip < win_range_end;
+            if (inside && !win_range_inside)
+                fprintf(stderr, "[xxemul range] enter ip=%llx sp=%llx ax=%llx\n", (unsigned long long)ip,
+                        (unsigned long long)process->emulator->x86.gpr[XXEMUL_X86_RSP], (unsigned long long)process->emulator->x86.gpr[XXEMUL_X86_RAX]);
+            else if (!inside && win_range_inside)
+                fprintf(stderr, "[xxemul range] leave ip=%llx\n", (unsigned long long)ip);
+            win_range_inside = inside;
+        }
+    }
     if (ip == process->runtime_base + WIN_SEH_RETURN_OFFSET && getenv("XXEMUL_TRACE_SEH") != NULL)
         fprintf(stderr, "[xxemul seh] try_step sentinel ip=%llx depth=%zu dll_depth=%zu startup=%u\n",
                 (unsigned long long)ip, process->seh_depth, process->dll_depth, (unsigned)process->startup_pending);

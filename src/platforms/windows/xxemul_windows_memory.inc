@@ -135,6 +135,14 @@ static int win_memory_api(xxemul_windows *p,const char *name,const uint64_t *arg
         for(i=first;i<=last;i++)p->memory_pages[i].protect=protect;
         *result=1u;return 1;
     }
+    if(win_equal(name,"VirtualLock")||win_equal(name,"VirtualUnlock")){
+        size_t first,last,i;uint64_t span=arg[1];
+        if(!span||!win_memory_span(p,arg[0],span)){p->last_error=487u;return 1;}
+        first=(size_t)((arg[0]-base)/4096u);last=(size_t)((arg[0]-base+span-1u)/4096u);
+        for(i=first;i<=last;i++)if(p->memory_pages[i].state!=0x1000u){p->last_error=487u;return 1;}
+        if(win_equal(name,"VirtualLock")){win_allocation *entry=win_find_allocation(p,p->memory_pages[first].allocation);if(entry)++entry->global_locks;}
+        *result=1u;return 1;
+    }
     if(win_equal(name,"VirtualQuery")){
         size_t index,end;uint32_t n=width==8u?48u:28u;uint8_t out[48]={0};win_memory_page *m;
         if(!win_memory_span(p,arg[0],1u)||arg[2]<n){p->last_error=87u;return 1;}
