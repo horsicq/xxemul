@@ -142,9 +142,10 @@ static int win_global_atom_call(xxemul_windows *p,const char *name,const uint64_
 {
     uint16_t s[256],integer,atom;
     uint32_t error;
-    int add=win_equal(name,"GlobalAddAtomA")||win_equal(name,"GlobalAddAtomW"),find=win_equal(name,"GlobalFindAtomA")||win_equal(name,"GlobalFindAtomW");
+    int add=win_equal(name,"GlobalAddAtomA")||win_equal(name,"GlobalAddAtomW")||win_equal(name,"AddAtomA")||win_equal(name,"AddAtomW"),
+        find=win_equal(name,"GlobalFindAtomA")||win_equal(name,"GlobalFindAtomW")||win_equal(name,"FindAtomA")||win_equal(name,"FindAtomW");
     *status=XXEMUL_STATUS_OK;
-    if(win_equal(name,"GlobalGetAtomNameA")||win_equal(name,"GlobalGetAtomNameW")){
+    if(win_equal(name,"GlobalGetAtomNameA")||win_equal(name,"GlobalGetAtomNameW")||win_equal(name,"GetAtomNameA")||win_equal(name,"GetAtomNameW")){
         const uint16_t *text;
         uint16_t integral[8];uint8_t output[512];
         win_global_atoms *table=win_atom_owner(p)->global_atoms;
@@ -179,7 +180,7 @@ static int win_global_atom_call(xxemul_windows *p,const char *name,const uint64_
         }
         return 1;
     }
-    if(win_equal(name,"GlobalDeleteAtom")){
+    if(win_equal(name,"GlobalDeleteAtom")||win_equal(name,"DeleteAtom")){
         if(!win_atom_delete(p,(uint16_t)arg[0]))p->last_error=6u;
         return 1;
     }
