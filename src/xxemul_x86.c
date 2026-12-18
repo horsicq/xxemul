@@ -6185,8 +6185,16 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
 #endif
         case CDISASM_X86_NAME_SMSW:
-            if (!emulator->dos_mode || instruction.operand_count < 1u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, emulator->dos_cr0 | 0x10u);
+            if (instruction.operand_count < 1u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (emulator->dos_mode) {
+                status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, emulator->dos_cr0 | 0x10u);
+                break;
+            }
+            if (!emulator->windows && !emulator->linux_process) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            /* User-mode SMSW is legal at CPL 3 (unless CR4.UMIP); CPU-level
+             * probes in Armadillo's Security module read CR0.PE through it.
+             * Model a flat paged protected-mode CR0. */
+            status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, UINT32_C(0x80050033));
             break;
         case CDISASM_X86_NAME_XLATB: {
             uint64_t address;
