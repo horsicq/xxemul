@@ -1999,9 +1999,14 @@ static const char *const win_extra_export_names[] = {
     "DisableThreadLibraryCalls",
     "lstrcmpA",
     "lstrcmpW",
+    "lstrcmp",
     "lstrcmpi",
     "lstrcmpiA",
     "lstrcmpiW",
+    "lstrcat",
+    "lstrcpy",
+    "lstrcpyn",
+    "lstrlen",
     "CheckSumMappedFile",
     "CreateToolhelp32Snapshot",
     "Process32First",
@@ -2980,7 +2985,9 @@ static uint8_t win_argument_count(const char *name)
     if (win_equal(name, "CreateICA") || win_equal(name, "CreateICW")) return 4u;
     if (win_equal(name, "DisableThreadLibraryCalls")) return 1u;
     if (win_equal(name, "lstrcmpi") || win_equal(name, "lstrcmpiA") || win_equal(name, "lstrcmpiW")) return 2u;
-    if (win_equal(name, "lstrcmpA") || win_equal(name, "lstrcmpW") || win_equal(name, "lstrcpyA") || win_equal(name, "lstrcpyW")) return 2u;
+    if (win_equal(name, "lstrcat") || win_equal(name, "lstrcatA") || win_equal(name, "lstrcatW") ||
+        win_equal(name, "lstrcmp") || win_equal(name, "lstrcmpA") || win_equal(name, "lstrcmpW") ||
+        win_equal(name, "lstrcpy") || win_equal(name, "lstrcpyA") || win_equal(name, "lstrcpyW")) return 2u;
     if (win_equal(name, "CheckSumMappedFile")) return 4u;
     if (win_equal(name, "MoveFileA") || win_equal(name, "MoveFileW")) return 2u;
     if (win_equal(name, "MoveFileExA") || win_equal(name, "MoveFileExW")) return 3u;
@@ -3065,7 +3072,7 @@ static uint8_t win_argument_count(const char *name)
     if (win_equal(name, "GetDiskFreeSpaceExA") || win_equal(name, "GetDiskFreeSpaceExW")) return 4u;
     if (win_equal(name, "GetTempFileNameA") || win_equal(name, "GetTempFileNameW")) return 4u;
     if (win_equal(name, "DeleteFileA") || win_equal(name, "DeleteFileW")) return 1u;
-    if (win_equal(name, "lstrlenA") || win_equal(name, "lstrlenW")) return 1u;
+    if (win_equal(name, "lstrlen") || win_equal(name, "lstrlenA") || win_equal(name, "lstrlenW")) return 1u;
     if (win_equal(name, "HeapValidate")) return 3u;
     if (win_equal(name, "wvsprintfA") || win_equal(name, "wvsprintfW") || win_equal(name, "vsprintf") || win_equal(name, "vfprintf")) return 3u;
     if (win_equal(name, "sprintf") || win_equal(name, "swprintf") || win_equal(name, "fprintf")) return 2u;
@@ -3103,7 +3110,8 @@ static uint8_t win_argument_count(const char *name)
         win_prefix(name, "GetModuleBaseName") || win_prefix(name, "K32GetModuleBaseName") ||
         win_prefix(name, "GetModuleFileNameEx") || win_prefix(name, "K32GetModuleFileNameEx")) return 4u;
     if (win_equal(name, "GetKeyboardType") || win_equal(name, "atexit") || win_equal(name, "ResumeThread") || win_equal(name, "ExitThread")) return 1u;
-    if (win_equal(name, "GetLongPathNameA") || win_equal(name, "GetLongPathNameW") || win_equal(name, "lstrcpynA") || win_equal(name, "lstrcpynW")) return 3u;
+    if (win_equal(name, "GetLongPathNameA") || win_equal(name, "GetLongPathNameW") ||
+        win_equal(name, "lstrcpyn") || win_equal(name, "lstrcpynA") || win_equal(name, "lstrcpynW")) return 3u;
     if (win_equal(name, "CharPrevA") || win_equal(name, "CharPrevW")) return 2u;
     if (win_equal(name, "CharNextA") || win_equal(name, "CharNextW") || win_equal(name, "PathFindExtensionA") || win_equal(name, "PathFindExtensionW") ||
         win_equal(name, "PathFindFileNameA") || win_equal(name, "PathFindFileNameW"))
@@ -3161,7 +3169,7 @@ static uint8_t win_argument_count(const char *name)
         win_equal(name, "fseek") || win_equal(name, "RegOpenKeyA") || win_equal(name, "RegOpenKeyW") ||
         win_equal(name, "RegCreateKeyA") || win_equal(name, "RegCreateKeyW"))
         return 3u;
-    if (win_equal(name, "GetProcAddress") || win_equal(name, "AddVectoredExceptionHandler") || win_equal(name, "WaitForSingleObject") ||
+    if (win_equal(name, "GetProcAddress") || win_equal(name, "HeapCompact") || win_equal(name, "AddVectoredExceptionHandler") || win_equal(name, "WaitForSingleObject") ||
         win_equal(name, "GetCurrentDirectoryA") || win_equal(name, "GetCurrentDirectoryW") || win_equal(name, "GetFileSize") || win_equal(name, "GetFileSizeEx") ||
         win_equal(name, "GetConsoleMode") || win_equal(name, "SetConsoleMode") || win_equal(name, "GetConsoleCursorInfo") ||
         win_equal(name, "GetConsoleScreenBufferInfo") || win_equal(name, "SetConsoleCursorInfo") || win_equal(name, "SetConsoleCursorPosition") ||
@@ -4130,6 +4138,7 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"kernel32.dll", "GlobalReAlloc"},
     {"kernel32.dll", "GlobalUnlock"},
     {"kernel32.dll", "HeapAlloc"},
+    {"kernel32.dll", "HeapCompact"},
     {"kernel32.dll", "HeapCreate"},
     {"kernel32.dll", "HeapDestroy"},
     {"kernel32.dll", "HeapFree"},
@@ -4197,11 +4206,16 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"kernel32.dll", "WriteFile"},
     {"kernel32.dll", "WritePrivateProfileStringA"},
     {"kernel32.dll", "WritePrivateProfileStringW"},
+    {"kernel32.dll", "lstrcat"},
     {"kernel32.dll", "lstrcatA"},
+    {"kernel32.dll", "lstrcmp"},
     {"kernel32.dll", "lstrcmpA"},
     {"kernel32.dll", "lstrcmpiA"},
+    {"kernel32.dll", "lstrcpy"},
     {"kernel32.dll", "lstrcpyA"},
+    {"kernel32.dll", "lstrcpyn"},
     {"kernel32.dll", "lstrcpynA"},
+    {"kernel32.dll", "lstrlen"},
     {"kernel32.dll", "lstrlenA"},
     {"ole32.dll", "CLSIDFromProgID"},
     {"ole32.dll", "CLSIDFromString"},
@@ -12559,7 +12573,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         *result = arg[0] + nt;
         return XXEMUL_STATUS_OK;
     }
-    if (win_equal(name, "lstrcmpA") || win_equal(name, "lstrcmpW") ||
+    if (win_equal(name, "lstrcmp") || win_equal(name, "lstrcmpA") || win_equal(name, "lstrcmpW") ||
         win_equal(name, "lstrcmpi") || win_equal(name, "lstrcmpiA") || win_equal(name, "lstrcmpiW")) {
         size_t position;
         uint8_t width = win_suffix(name, "W") ? 2u : 1u;
@@ -15245,11 +15259,11 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         *result = arg[1] > arg[0] && arg[1] - arg[0] >= width ? arg[1] - width : arg[0];
         return XXEMUL_STATUS_OK;
     }
-    if (strcmp(name, "lstrlenA") == 0 || strcmp(name, "lstrlenW") == 0) {
+    if (strcmp(name, "lstrlenA") == 0 || strcmp(name, "lstrlenW") == 0 || strcmp(name, "lstrlen") == 0) {
         if (arg[0] == 0u) return XXEMUL_STATUS_OK;
         return win_crt_string_length(process, arg[0], win_suffix(name, "W") ? 2u : 1u, result);
     }
-    if (win_equal(name, "lstrcatA") || win_equal(name, "lstrcatW")) {
+    if (win_equal(name, "lstrcat") || win_equal(name, "lstrcatA") || win_equal(name, "lstrcatW")) {
         uint8_t width = win_suffix(name, "W") ? 2u : 1u;
         uint64_t destination_length, source_length;
         if (!arg[0] || !arg[1] ||
@@ -15262,7 +15276,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         *result = arg[0];
         return XXEMUL_STATUS_OK;
     }
-    if (win_equal(name, "lstrcpyA") || win_equal(name, "lstrcpyW")) {
+    if (win_equal(name, "lstrcpy") || win_equal(name, "lstrcpyA") || win_equal(name, "lstrcpyW")) {
         uint8_t width = win_suffix(name, "W") ? 2u : 1u;
         uint64_t length;
         if (!arg[0] || !arg[1] ||
@@ -15274,7 +15288,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         *result = arg[0];
         return XXEMUL_STATUS_OK;
     }
-    if (strcmp(name, "lstrcpynA") == 0 || strcmp(name, "lstrcpynW") == 0) {
+    if (strcmp(name, "lstrcpynA") == 0 || strcmp(name, "lstrcpynW") == 0 || strcmp(name, "lstrcpyn") == 0) {
         int32_t count = (int32_t)arg[2];
         unsigned width = win_suffix(name, "W") ? 2u : 1u;
         uint64_t value = 0, index;
@@ -16613,6 +16627,15 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         if (*result == 0u) process->last_error = 8u;
         else if ((arg[1] & 8u) != 0u && new_size > old_size)
             memset(process->emulator->region_data + (size_t)(*result - process->emulator->region_address + old_size), 0, (size_t)(new_size - old_size));
+        return XXEMUL_STATUS_OK;
+    }
+    if (strcmp(name, "HeapCompact") == 0) {
+        if (win_heap_owner(process, arg[0]) == 0u) {
+            process->last_error = 6u;
+            *result = 0u;
+            return XXEMUL_STATUS_OK;
+        }
+        *result = process->heap_cursor < process->heap_limit ? process->heap_limit - process->heap_cursor : 0u;
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "HeapFree") == 0 || strcmp(name, "HeapSize") == 0 || strcmp(name, "HeapValidate") == 0) {
