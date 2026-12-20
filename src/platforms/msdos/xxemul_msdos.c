@@ -4,6 +4,8 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include <stdio.h>
+#include <stdlib.h>
 #include "xxemul_internal.h"
 #include "xxemul_dos_files.h"
 #include "../xxemul_dos_fcb.h"
@@ -307,11 +309,8 @@ static xxemul_status xxemul_dos_memory_resize(xxemul *emulator)
         mcb[0] = 'M';
         xxemul_dos_write_word(mcb + 3u, requested);
     }
-    if (block == emulator->psp_segment) {
-        uint16_t end = (uint16_t)(block + xxemul_dos_read_word(mcb + 3u));
-        uint8_t *psp = emulator->region_data + ((uint32_t)block << 4);
-        xxemul_dos_write_word(psp + 2u, end);
-    }
+    /* DOS sets the PSP memory-top word (PSP:2) only when it loads a program, never on AH=4Ah:
+     * DOS extenders (DOS/32A) shrink their block first and then read PSP:2 to find free memory. */
     xxemul_dos_result(emulator, 0u, 0);
     return XXEMUL_STATUS_OK;
 }
@@ -438,7 +437,7 @@ static xxemul_status xxemul_dos_truename(xxemul *emulator)
     return XXEMUL_STATUS_OK;
 }
 
-xxemul_status xxemul_msdos_interrupt(xxemul *emulator, uint8_t vector)
+static xxemul_status xxemul_msdos_interrupt_inner(xxemul *emulator, uint8_t vector)
 {
     uint8_t function;
     uint8_t character;
@@ -688,4 +687,21 @@ xxemul_status xxemul_msdos_interrupt(xxemul *emulator, uint8_t vector)
     }
     emulator->x86.flags &= ~XXEMUL_DOS_CF;
     return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_msdos_interrupt(xxemul *emulator, uint8_t vector)
+{
+    /* XXEMUL_DOS_TRACE=1 prints every INT 21h call and its result on stderr. */
+    static int trace = -1;
+    uint16_t ax = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RAX], bx = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX];
+    uint16_t cx = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX], dx = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
+    xxemul_status status;
+    if (trace < 0) trace = getenv("XXEMUL_DOS_TRACE") != NULL;
+    status = xxemul_msdos_interrupt_inner(emulator, vector);
+    if (trace && vector == 0x21u)
+        fprintf(stderr, "[dos] int21 ax=%04x bx=%04x cx=%04x dx=%04x ds=%04x es=%04x -> ax=%04x bx=%04x cf=%u status=%d\n", ax, bx, cx, dx,
+                (unsigned)emulator->x86.segment[XXEMUL_X86_DS], (unsigned)emulator->x86.segment[XXEMUL_X86_ES],
+                (unsigned)(emulator->x86.gpr[XXEMUL_X86_RAX] & 0xffffu), (unsigned)(emulator->x86.gpr[XXEMUL_X86_RBX] & 0xffffu),
+                (unsigned)(emulator->x86.flags & 1u), (int)status);
+    return status;
 }

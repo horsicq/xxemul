@@ -1006,6 +1006,10 @@ static xxemul_status xxemul_x86_read_register(const xxemul *emulator, cdisasm_x8
         *value = emulator->dos_cr3;
         return XXEMUL_STATUS_OK;
     }
+    if (emulator->dos_mode && register_id == CDISASM_X86_REG_CR4) {
+        *value = emulator->dos_cr4;
+        return XXEMUL_STATUS_OK;
+    }
     if (emulator->dos_mode && register_id >= CDISASM_X86_REG_DR0 && register_id <= CDISASM_X86_REG_DR7) {
         *value = emulator->dos_dr[register_id - CDISASM_X86_REG_DR0];
         return XXEMUL_STATUS_OK;
@@ -1040,6 +1044,12 @@ static xxemul_status xxemul_x86_write_register(xxemul *emulator, cdisasm_x86_reg
     }
     if (emulator->dos_mode && register_id == CDISASM_X86_REG_CR3) {
         emulator->dos_cr3 = (uint32_t)value;
+        return XXEMUL_STATUS_OK;
+    }
+    if (emulator->dos_mode && register_id == CDISASM_X86_REG_CR4) {
+        /* DOS extenders read CR4 and write it back (TSD, PGE, OSFXSR). Paging with 4 MB pages or PAE is not emulated. */
+        if ((value & 0x30u) != 0u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        emulator->dos_cr4 = (uint32_t)value;
         return XXEMUL_STATUS_OK;
     }
     if (emulator->dos_mode && register_id == CDISASM_X86_REG_CR2) {
@@ -6460,8 +6470,12 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 status = XXEMUL_STATUS_OK;
                 break;
             }
-            if ((emulator->dos_cr0 & 1u) == 0u || (emulator->x86.flags & XXEMUL_X86_FLAG_VM) != 0u ||
-                instruction.operand_count != source + 1u ||
+            if ((emulator->dos_cr0 & 1u) == 0u || (emulator->x86.flags & XXEMUL_X86_FLAG_VM) != 0u) {
+                /* Real and virtual-8086 mode: the CPU raises #UD. DOS extenders (DOS/32A) probe the mode this way. */
+                status = xxemul_x86_dos_fault_interrupt(emulator, 6u, current_ip, &next_ip);
+                break;
+            }
+            if (instruction.operand_count != source + 1u ||
                 (instruction.opcode[source].type != CDISASM_OPERAND_REGISTER && instruction.opcode[source].type != CDISASM_OPERAND_MEMORY))
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             if (verify ? (instruction.opcode[source].size != 2u || (instruction.opcode_flags & CDISASM_PREFIX_LOCK) != 0u)

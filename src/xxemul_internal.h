@@ -318,6 +318,7 @@ struct xxemul {
     uint32_t dos_cr2;
     uint32_t dos_pending_page_fault_error;
     uint32_t dos_cr3;
+    uint32_t dos_cr4; /* only stored: no PSE or PAE paging */
     uint32_t dos_dr[8];
     uint32_t dos_gdtr_base;
     uint32_t dos_idtr_base;
