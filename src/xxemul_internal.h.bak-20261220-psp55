@@ -1,0 +1,540 @@
+/* Copyright (c) 2026 hors<horsicq@gmail.com> */
+
+#ifndef XXEMUL_INTERNAL_H
+#define XXEMUL_INTERNAL_H
+
+#include "xxemul/xxemul.h"
+#include "xxemul/xxemul_devices.h"
+
+#include <cdisasm/cdisasm.h>
+#include <cdisasm/cdisasm_format.h>
+#include <xxfclib/io/xx_io.h>
+#include <xxfclib/memory/xx_memory.h>
+
+#include <stddef.h>
+#include <stdint.h>
+#include <time.h>
+
+/* msvcrt-based MinGW (for example Qt's MinGW 13.1) has no C11 timespec_get or
+ * TIME_UTC; the Win16 and Windows guest clocks use them. */
+#if defined(__MINGW32__) && !defined(_UCRT) && !defined(TIME_UTC)
+#include <sys/timeb.h>
+#define TIME_UTC 1
+static inline int xxemul_mingw_timespec_get(struct timespec *now, int base)
+{
+    struct __timeb64 value;
+    if (base != TIME_UTC) return 0;
+    _ftime64(&value);
+    now->tv_sec = (time_t)value.time;
+    now->tv_nsec = (long)value.millitm * 1000000L;
+    return base;
+}
+#define timespec_get xxemul_mingw_timespec_get
+#endif
+
+xxemul_status xxemul_dos_absolute_disk(xxemul *emulator, int writing);
+xxemul_status xxemul_dos_attach_floppy(xxemul *emulator, char drive, const char *path);
+uint16_t xxemul_dos_floppy_ioctl(xxemul *emulator, unsigned drive, uint16_t function);
+
+int xxemul_display_ascii_glyph_pixel(uint8_t character, unsigned x, unsigned y);
+
+typedef struct xxemul_amigaos xxemul_amigaos;
+typedef struct xxemul_windows xxemul_windows;
+typedef struct xxemul_linux_process xxemul_linux_process;
+typedef struct xxemul_darwin xxemul_darwin;
+typedef struct xxemul_os2 xxemul_os2;
+typedef struct xxemul_win16 xxemul_win16;
+typedef struct xxemul_elf_shared xxemul_elf_shared;
+typedef struct xxemul_x86_decode_cache_entry xxemul_x86_decode_cache_entry;
+typedef struct xxemul_vga_planar xxemul_vga_planar;
+typedef struct xxemul_audio_state xxemul_audio_state;
+
+typedef struct xxemul_pc_speaker {
+    uint32_t reload;
+    uint32_t phase;
+    uint16_t latch;
+    uint8_t flags;
+    uint8_t access;
+    uint8_t mode;
+    uint8_t latch_valid;
+    uint8_t read_high;
+    uint8_t write_high;
+    uint8_t write_low;
+} xxemul_pc_speaker;
+
+typedef struct xxemul_pit0 {
+    uint32_t reload;
+    uint32_t next_reload;
+    uint32_t clocks_left;
+    uint16_t latched_count;
+    uint8_t mode;
+    uint8_t access;
+    uint8_t output_high;
+    uint8_t write_enabled;
+    uint8_t write_low;
+    uint8_t write_high;
+    uint8_t read_high;
+    uint8_t latch_valid;
+} xxemul_pit0;
+
+typedef struct xxemul_x86_segment_cache {
+    uint32_t base;
+    uint32_t limit;
+    uint8_t access;
+    uint8_t flags;
+    uint8_t valid;
+} xxemul_x86_segment_cache;
+
+typedef struct xxemul_dpmi_memory_block {
+    uint32_t base;
+    uint32_t size;
+    uint32_t handle;
+} xxemul_dpmi_memory_block;
+
+/* Host-owned DPMI interrupt entries use actual protected code and IDT gates.
+ * Keep the descriptor outside the client allocator's ordinary low selectors. */
+#define XXEMUL_DPMI_CLIENT_RPL 3u
+#define XXEMUL_DPMI_GATE_DPL 0x60u
+#define XXEMUL_DPMI_HOST_SELECTOR (0x0ff8u | XXEMUL_DPMI_CLIENT_RPL)
+#define XXEMUL_DPMI_HOST_CODE_BASE 0x0f0000u
+#define XXEMUL_DPMI_HOST_VECTOR_BASE 0x0400u
+#define XXEMUL_DPMI_IDT_BASE 0x101000u
+#define XXEMUL_DPMI_STACK_SELECTOR (0x0ff0u | XXEMUL_DPMI_CLIENT_RPL)
+#define XXEMUL_DPMI_EXCEPTION_STACK_SELECTOR (0x0fe0u | XXEMUL_DPMI_CLIENT_RPL)
+#define XXEMUL_DPMI_CALLBACK_SLOTS 16u
+#define XXEMUL_DPMI_TRANSITIONS 8u
+#define XXEMUL_DPMI_HEAP_BASE UINT32_C(0x200000)
+#define XXEMUL_DPMI_HEAP_DEFAULT_LIMIT UINT32_C(0x1200000)
+
+#define XXEMUL_DOS_ROM_SEGMENT 0xf000u
+#define XXEMUL_DOS_INT21_THUNK_OFFSET 0x0100u
+#define XXEMUL_DOS_INT10_THUNK_OFFSET 0x0110u
+#define XXEMUL_DOS_INT16_THUNK_OFFSET 0x0120u
+#define XXEMUL_DOS_INT2F_THUNK_OFFSET 0x0130u
+#define XXEMUL_DOS_INT09_THUNK_OFFSET 0x0140u
+#define XXEMUL_DOS_INT15_THUNK_OFFSET 0x0160u
+#define XXEMUL_DOS_INT33_THUNK_OFFSET 0x0170u
+#define XXEMUL_DOS_INT11_THUNK_OFFSET 0x0190u
+
+typedef struct xxemul_dpmi_callback {
+    uint32_t procedure_offset, packet_offset;
+    uint16_t procedure_selector, packet_selector, stack_alias;
+    uint8_t active;
+} xxemul_dpmi_callback;
+
+typedef struct xxemul_dpmi_transition {
+    xxemul_x86_state state;
+    xxemul_x86_segment_cache segments[6];
+    xxemul_mode mode;
+    uint32_t cr0, packet_offset;
+    uint16_t packet_selector, real_ss, real_sp;
+    uint8_t kind, callback, resume_host, vector, real_port92, real_kbc;
+} xxemul_dpmi_transition;
+
+#define XXEMUL_DOS_KBC_QUEUE_CAPACITY 512u
+typedef struct xxemul_kbc_byte {
+    uint16_t bios_key;
+    uint8_t scan;
+} xxemul_kbc_byte;
+
+typedef struct xxemul_dos_keyboard {
+    xxemul_kbc_byte queue[XXEMUL_DOS_KBC_QUEUE_CAPACITY];
+    uint16_t head, count, break_reserve;
+    uint16_t make_slot, make_usage;
+    uint16_t irq_bios_key;
+    uint8_t held[32];
+    uint8_t irq_data_read;
+} xxemul_dos_keyboard;
+
+typedef struct xxemul_dos_mouse_button {
+    uint16_t presses, releases;
+    uint16_t press_x, press_y, release_x, release_y;
+} xxemul_dos_mouse_button;
+
+typedef struct xxemul_dos_mouse {
+    uint16_t x, y, min_x, min_y, max_x, max_y, default_max_y;
+    int16_t motion_x, motion_y, visibility;
+    uint8_t enabled, video_mode, buttons;
+    xxemul_dos_mouse_button button[3];
+    xxemul_video_cursor shape;
+} xxemul_dos_mouse;
+
+typedef struct xxemul_vga_attribute {
+    uint8_t registers[0x15];
+    uint8_t address, data_phase;
+} xxemul_vga_attribute;
+
+typedef struct xxemul_vga_dac {
+    uint32_t colors[256];
+    uint8_t initialized, mask, reading;
+    uint8_t read_index, write_index, read_channel, write_channel;
+} xxemul_vga_dac;
+
+void xxemul_dump_step_history(xxemul *emulator);
+
+struct xxemul {
+    xxemul_arch arch;
+    xxemul_mode mode;
+    cdisasm_cpu_id cpu_id;
+    uint32_t decode_mode;
+    cdisasm_decode_flags decode_flags;
+    union {
+        xxemul_ppc_state ppc;
+        xxemul_spu_state spu;
+        xxemul_mos65xx_state mos65xx;
+        xxemul_z80_state z80;
+        xxemul_m680x_state m680x;
+        xxemul_ia64_state ia64;
+    };
+    uint32_t z80_bc_alt, z80_de_alt, z80_hl_alt;
+    uint16_t z80_af_alt;
+    uint8_t z80_i, z80_r, z80_iff1, z80_iff2;
+    xxemul_x86_decode_cache_entry *x86_decode_cache;
+    uint64_t region_address;
+    size_t region_size;
+    uint8_t *region_data;
+    xxemul_amigaos *amigaos;
+    uint32_t amiga_hunk_base, amiga_hunk_end;
+    xxemul_windows *windows;
+    xxemul_linux_process *linux_process;
+    xxemul_darwin *darwin;
+    xxemul_os2 *os2;
+    int os2_lx_descriptor_reservation;
+    xxemul_win16 *win16;
+    int halted;
+    int dos_mode;
+    uint8_t dos_dpmi_real_call; /* DPMI 0300h runs a DOS service for real mode while PE stays set */
+    int dos_exe_rules; /* XXEMUL_DOS_EXE: load any MZ image, also in EXEC, as MS-DOS does */
+    /* Until the program's first DOS call, a drive mounted after start that holds the program renames it in the
+     * environment (DOS 3+ program path), e.g. D:\BIN\TPC.EXE rather than C:\TPC.EXE. */
+    int dos_program_renamable;
+    /* Protected x86 segmentation without the DOS operating-system personality. */
+    int x86_segmented;
+    uint16_t psp_segment;
+    uint16_t dos_dta_segment;
+    uint8_t dos_dta_selector; /* the DTA was set by a DPMI client in protected mode: dos_dta_segment is a selector */
+    uint16_t dos_dta_offset;
+    xx_io_device *dos_floppy[2];
+    uint8_t exit_code;
+    uint8_t video_mode;
+    xxemul_vga_planar *vga_planar;
+    xxemul_vga_attribute vga_attribute;
+    xxemul_vga_dac vga_dac;
+    uint8_t cursor_row;
+    uint8_t cursor_column;
+    uint8_t text_attribute;
+    uint16_t key_queue[32];
+    uint8_t key_head;
+    uint8_t dos_pending_scan;
+    uint8_t key_count;
+    uint8_t dos_key_hint, dos_hid_modifiers;
+    xxemul_dos_mouse dos_mouse;
+    xxemul_dos_output_callback output_callback;
+    void *output_context;
+    xxemul_output_callback stream_output;
+    void *stream_output_context;
+    xxemul_memory_hook memory_hook;
+    void *memory_hook_context;
+    int in_step;
+    int x86_fetching;
+    int x86_rep_partial;
+    int debug_traps;
+    int windows_fault_dispatch;
+    int windows_guest_administrator;
+    int windows_native_amd64;
+    uint8_t windows_native_dll_count;
+    uint8_t windows_native_policy_locked;
+    uint8_t windows_default_actctx;
+    char windows_native_dlls[XXEMUL_WINDOWS_NATIVE_DLL_MAX_NAMES][XXEMUL_WINDOWS_NATIVE_DLL_NAME_CAPACITY];
+    uint64_t fault_address;
+    unsigned fault_access;
+    int fault_address_valid;
+    xxemul_x86_state x86;
+    /* Deterministic virtual TSC: one tick per completed decoded native x86
+     * instruction dispatch, including guest fault/trap transfers and HLT.
+     * Starts at zero on creation, wraps modulo 2^64, and is independent of
+     * host time and debugger register/IP writes. OS-service dispatch and
+     * failed/undecoded instructions do not advance the counter. */
+    uint64_t x86_tsc;
+    /* Fault diagnostics: XXEMUL_STEP_TRACE=1 records the last 64 x86
+     * instructions (ip/sp/8 bytes) and prints them when a step fails. */
+    struct {
+        uint64_t ip, sp;
+        uint8_t bytes[8];
+    } step_ring[64];
+    unsigned step_ring_pos;
+    int step_trace;
+    /* Canonical physical x87/MMX bits. Numeric arrays below are derived
+     * contiguous-stack caches, with the inherited binary64/exact-int precision.
+     * Never serialize arbitrary register bits through those numeric caches. */
+    uint8_t x87_raw[8][10];
+    uint16_t x87_tags;
+    double x87_stack[8];
+    uint64_t x87_int_val[8];
+    uint8_t x87_is_int[8];
+    uint8_t x87_depth;
+    uint8_t x87_top;
+    uint16_t x87_control;
+    uint16_t x87_status;
+    /* Modeled architectural state exposed by Windows CONTEXT/FXSAVE. */
+    uint64_t x86_debug[6]; /* DR0..DR3, DR6, DR7. */
+    uint32_t x86_mxcsr;
+    uint32_t windows_exception_code;
+    uint64_t arm_break_value[8], arm_watch_value[2];
+    uint32_t arm_break_control[8], arm_watch_control[2];
+    uint64_t arm_thread_pointer;
+    uint8_t arm_thread_pointer_valid;
+    xxemul_arm_state arm;
+    xxemul_mips_state mips;
+    xxemul_m68k_state m68k;
+    /* Last exception vector/opcode, including unhandled exceptions. Zero
+     * vector means no exception in the most recent step. */
+    uint32_t m68k_exception_vector;
+    uint16_t m68k_exception_opcode;
+    /* TRAP and line-A/F interception, before vector/stack processing. OK
+     * completes the instruction; any other result requests normal exception
+     * processing. The hook may redirect PC; unchanged PC advances by two. */
+    xxemul_status (*m68k_trap_hook)(xxemul *, uint32_t, uint16_t, void *);
+    void *m68k_trap_context;
+    uint32_t mips_branch_target;
+    int mips_delay_pending;
+    uint32_t mips_reservation;
+    int mips_reservation_valid;
+    uint8_t dos_port_92;
+    uint8_t dos_kbc_output;
+    uint8_t dos_kbc_command;
+    uint8_t dos_kbc_data;
+    uint8_t dos_kbc_data_ready;
+    xxemul_dos_keyboard dos_keyboard;
+    uint8_t dos_pic_master_mask;
+    uint8_t dos_pic_slave_mask;
+    uint8_t dos_pic_master_stage;
+    uint8_t dos_pic_slave_stage;
+    uint8_t dos_pic_master_icw4;
+    uint8_t dos_pic_master_read_isr;
+    uint8_t dos_pic_slave_icw4;
+    uint8_t dos_pic_master_offset;
+    uint8_t dos_pic_slave_offset;
+    uint8_t dos_vga_retrace;
+    uint8_t dos_pit_counter;
+    uint32_t dos_pit_clocks_per_instruction;
+    xxemul_pit0 dos_pit0;
+    xxemul_pc_speaker pc_speaker;
+    xxemul_audio_state *audio;
+    uint32_t dos_cr0;
+    uint32_t dos_cr2;
+    uint32_t dos_pending_page_fault_error;
+    /* A protected-mode segment load that failed: 0, or 80000000h | vector << 16 | error code (#GP, #NP, #SS). */
+    uint32_t dos_pending_segment_fault;
+    uint32_t dos_cr3;
+    uint32_t dos_cr4; /* only stored: no PSE or PAE paging */
+    uint32_t dos_dr[8];
+    uint32_t dos_gdtr_base;
+    uint32_t dos_idtr_base;
+    uint32_t dos_tr_base;
+    uint32_t dos_tr_limit;
+    uint32_t dos_ldtr_base;
+    uint32_t dos_ldtr_limit;
+    uint16_t dos_gdtr_limit;
+    uint16_t dos_idtr_limit;
+    uint16_t dos_tr_selector;
+    uint16_t dos_ldtr_selector;
+    uint16_t dos_dpmi_next_selector;
+    uint32_t dos_dpmi_heap_limit;
+    uint32_t dos_dpmi_heap_next;
+    uint32_t dos_dpmi_next_memory_handle;
+    xxemul_dpmi_memory_block dos_dpmi_memory[128];
+    uint16_t dos_dpmi_dos_segment[512];
+    uint8_t dos_dpmi_dos_descriptors[512];
+    uint8_t dos_dpmi_segment_aliases[512]; /* GDT entries made by DPMI 0002h: shared, never freed */
+    xxemul_x86_segment_cache dos_segments[6];
+    uint8_t dos_dpmi_prepared;
+    uint8_t dos_dpmi_client32;
+    uint8_t dos_irq0_pending;
+    uint8_t dos_irq0_in_service;
+    uint8_t dos_irq1_pending;
+    uint8_t dos_irq1_in_service;
+    uint8_t dos_irq_shadow;
+    uint8_t dos_no_8087;
+    uint64_t dos_call_next_ip;
+    uint8_t dos_context_transfer;
+    xxemul_dpmi_callback dos_dpmi_callbacks[XXEMUL_DPMI_CALLBACK_SLOTS];
+    /* DPMI 0202h/0203h exception handlers: stored for the client, faults still go through the IDT. */
+    uint16_t dos_dpmi_exception_selector[32];
+    uint32_t dos_dpmi_exception_offset[32];
+    uint32_t dos_dpmi_exception_set;
+    xxemul_dpmi_transition dos_dpmi_transitions[XXEMUL_DPMI_TRANSITIONS];
+    uint8_t dos_dpmi_transition_depth;
+    uint8_t dos_dpmi_resume_host;
+    uint8_t dos_dpmi_owner_depth; /* EXEC depth of the process that entered protected mode */
+    xxemul_elf_shared *elf_primary;
+    xxemul_mips64_state mips64;
+    uint64_t mips64_branch_target;
+    uint64_t mips64_reservation;
+    int mips64_delay_pending;
+    int mips64_reservation_valid;
+    unsigned mips64_reservation_size;
+};
+
+cdisasm_cpu_id xxemul_default_cpu(xxemul_arch arch);
+uint64_t xxemul_spu_stack_address(const xxemul *emulator);
+uint64_t xxemul_z80_stack_address(const xxemul *emulator);
+#if XXEMUL_ENABLE_MIPS
+int xxemul_mips_has_classic_semantics(const xxemul *e, const cdisasm_mips_instruction *instruction);
+int xxemul_mips_nano_profile(const xxemul *emulator);
+#endif
+xxemul_arch xxemul_cpu_arch(cdisasm_cpu_id cpu);
+xxemul_mode xxemul_default_cpu_mode(cdisasm_cpu_id cpu);
+int xxemul_cpu_configure(xxemul *emulator, cdisasm_cpu_id cpu);
+size_t xxemul_fetch_bytes(xxemul *emulator, uint64_t pc, uint8_t *buffer, size_t limit);
+void xxemul_ppc_init(xxemul *emulator, uint64_t entry, uint64_t stack_top);
+xxemul_status xxemul_ppc_step(xxemul *emulator, xxemul_step_info *info);
+size_t xxemul_ppc_format_current(xxemul *emulator, char *buffer, size_t size);
+void xxemul_spu_init(xxemul *emulator, uint64_t entry, uint64_t stack_top);
+xxemul_status xxemul_spu_step(xxemul *emulator, xxemul_step_info *info);
+size_t xxemul_spu_format_current(xxemul *emulator, char *buffer, size_t size);
+void xxemul_mos65xx_normalize_state(const xxemul *emulator, xxemul_mos65xx_state *state);
+void xxemul_mos65xx_init(xxemul *emulator, uint64_t entry, uint64_t stack_top);
+xxemul_status xxemul_mos65xx_step(xxemul *emulator, xxemul_step_info *info);
+size_t xxemul_mos65xx_format_current(xxemul *emulator, char *buffer, size_t size);
+void xxemul_z80_init(xxemul *emulator, uint64_t entry, uint64_t stack_top);
+xxemul_status xxemul_z80_step(xxemul *emulator, xxemul_step_info *info);
+size_t xxemul_z80_format_current(xxemul *emulator, char *buffer, size_t size);
+void xxemul_m680x_init(xxemul *emulator, uint64_t entry, uint64_t stack_top);
+void xxemul_ia64_init(xxemul *emulator, uint64_t entry, uint64_t stack_top);
+xxemul_status xxemul_ia64_step(xxemul *emulator, xxemul_step_info *info);
+size_t xxemul_ia64_format_current(xxemul *emulator, char *buffer, size_t size);
+xxemul_status xxemul_m680x_step(xxemul *emulator, xxemul_step_info *info);
+size_t xxemul_m680x_format_current(xxemul *emulator, char *buffer, size_t size);
+
+xxemul *xxemul_create_empty(xxemul_arch arch, xxemul_mode mode, uint64_t region_address, size_t region_size, xxemul_status *status);
+
+xxemul *xxemul_image_allocate(xxemul_arch arch, xxemul_mode mode, uint64_t base, uint64_t image_span, uint64_t entry, int unix_stack, xxemul_status *status);
+xxemul *xxemul_load_amigahunk(const uint8_t *image, size_t size, uint64_t base, xxemul_status *status);
+xxemul *xxemul_load_pe(xxemul_image_format format, const uint8_t *image, size_t image_size, xx_io_device *io, uint64_t image_base, xxemul_status *status);
+xxemul *xxemul_load_elf(xxemul_image_format format, const uint8_t *image, size_t image_size, xx_io_device *io, uint64_t image_base, xxemul_status *status);
+void xxemul_elf_primary_destroy(xxemul *emulator);
+xxemul_status xxemul_elf_primary_start(xxemul *emulator);
+int xxemul_elf_primary_try_step(xxemul *emulator, xxemul_step_info *info, xxemul_status *status);
+xxemul_status xxemul_elf_primary_after_step(xxemul *emulator, xxemul_status status);
+const char *xxemul_elf_primary_error(const xxemul *emulator);
+xxemul *xxemul_load_macho(xxemul_image_format format, const uint8_t *image, size_t image_size, xx_io_device *io, xxemul_status *status);
+int xxemul_load_com(xxemul *emulator, const uint8_t *image, size_t image_size, xx_io_device *io);
+int xxemul_dos_is_ne_family_executable(const uint8_t *image, size_t image_size, size_t ne_offset);
+int xxemul_load_msdos_exe(xxemul *emulator, const uint8_t *image, size_t image_size, xx_io_device *io, int fixed_base);
+xxemul *xxemul_create_dos_at(xxemul_dos_format format, const void *image, size_t image_size, uint64_t image_base, xxemul_status *status);
+
+xxemul_status xxemul_msdos_interrupt(xxemul *emulator, uint8_t vector);
+xxemul_status xxemul_bios_interrupt(xxemul *emulator, uint8_t vector);
+/* INT 15h/AH=88h reports contiguous KiB from 1 MiB up to the AT's 16 MiB limit. */
+static inline uint16_t xxemul_bios_extended_memory_kib(uint64_t memory_end)
+{
+    const uint64_t extended_start = 0x100000u;
+    const uint64_t at_limit_kib = 0x3c00u;
+    if (memory_end <= extended_start) return 0u;
+    uint64_t available_kib = (memory_end - extended_start) / 1024u;
+    return (uint16_t)(available_kib < at_limit_kib ? available_kib : at_limit_kib);
+}
+uint8_t xxemul_dos_keyboard_port_read(xxemul *emulator);
+void xxemul_dos_keyboard_irq_enter(xxemul *emulator);
+void xxemul_dos_keyboard_irq_chain(xxemul *emulator);
+static inline int xxemul_video_is_text(uint8_t mode)
+{
+    return mode == 0x02u || mode == 0x03u || mode == 0x07u;
+}
+static inline uint32_t xxemul_video_text_base(uint8_t mode)
+{
+    return mode == 0x07u ? 0xb0000u : 0xb8000u;
+}
+xxemul_status xxemul_dos_mouse_interrupt(xxemul *emulator);
+void xxemul_dos_mouse_cursor(xxemul *emulator, xxemul_video_cursor *cursor);
+xxemul_status xxemul_x86_dos_read_segment(xxemul *emulator, uint8_t segment, uint32_t offset, void *buffer, uint8_t size);
+static inline uint32_t xxemul_dos_clock_quantum(const xxemul *emulator)
+{
+    /* The normal DOS clock is deliberately coarse. A fast IRQ0 timer needs
+     * a finer instruction clock so a typical ISR can return to the guest. */
+    const uint32_t instructions_per_irq = 64u;
+    if (!emulator->dos_pit0.reload) return emulator->dos_pit_clocks_per_instruction;
+    uint32_t limit = emulator->dos_pit0.reload / instructions_per_irq;
+    if (!limit) limit = 1u;
+    return emulator->dos_pit_clocks_per_instruction < limit
+        ? emulator->dos_pit_clocks_per_instruction : limit;
+}
+void xxemul_bios_advance_clock(xxemul *emulator);
+int xxemul_dos_pit0_in(xxemul *emulator, uint16_t port, uint8_t *value);
+int xxemul_dos_pit0_out(xxemul *emulator, uint16_t port, uint8_t value);
+void xxemul_dos_audio_step(xxemul *emulator);
+int xxemul_dos_speaker_in(xxemul *emulator, uint16_t port, uint8_t *value);
+void xxemul_dos_speaker_out(xxemul *emulator, uint16_t port, uint8_t value);
+void xxemul_bios_initialize_timer(xxemul *emulator);
+void xxemul_bios_initialize_vectors(xxemul *emulator);
+int xxemul_bios_timer_is_default(const xxemul *emulator);
+void xxemul_bios_service_timer(xxemul *emulator);
+xxemul_status xxemul_dpmi_enter(xxemul *emulator);
+xxemul_status xxemul_dpmi_interrupt(xxemul *emulator);
+xxemul_status xxemul_dpmi_reflect_interrupt(xxemul *emulator, uint8_t vector);
+int xxemul_dpmi_try_transition(xxemul *emulator, xxemul_step_info *info, xxemul_status *status);
+int xxemul_dpmi_prepare(xxemul *emulator);
+void xxemul_dpmi_release(xxemul *emulator);
+unsigned xxemul_dos_files_depth(xxemul *emulator);
+uint32_t xxemul_dos_physical(const xxemul *emulator, uint16_t segment, uint16_t offset);
+/* The address of a guest buffer segment:offset, where segment comes from a guest register: a selector for a DPMI
+ * client in protected mode (the "MS-DOS" extension translates INT 21h pointers), else a real-mode segment. */
+uint32_t xxemul_dos_guest_address(xxemul *emulator, uint16_t segment, uint16_t offset);
+int xxemul_dpmi_selector_base(xxemul *emulator, uint16_t selector, uint32_t *base);
+xxemul_status xxemul_dpmi_dos_vector(xxemul *emulator, int setting);
+void xxemul_video_clear(xxemul *emulator);
+void xxemul_video_scroll_text(xxemul *emulator, uint16_t upper_left, uint16_t lower_right, unsigned lines, uint8_t attribute, int down);
+void xxemul_video_putc(xxemul *emulator, uint8_t character);
+void xxemul_video_putc_stream(xxemul *emulator, int stream, uint8_t character);
+xxemul_status xxemul_video_set_mode(xxemul *emulator, uint8_t mode);
+void xxemul_dos_video_dimensions(const xxemul *emulator, unsigned *width, unsigned *height);
+void xxemul_vga_reset_attribute_index(xxemul *emulator);
+xxemul_status xxemul_video_pixel(xxemul *emulator, unsigned x, unsigned y, uint8_t *color, int writing);
+int xxemul_vga_planar_transfer(xxemul *emulator, uint32_t physical, void *buffer, size_t size, int writing);
+int xxemul_vga_port_in(xxemul *emulator, uint16_t port, uint8_t *value);
+int xxemul_vga_port_out(xxemul *emulator, uint16_t port, uint8_t value);
+/* Deliver guest console bytes to the stream callback; returns 0 when none. */
+int xxemul_emit_output(xxemul *emulator, int stream, const void *bytes, size_t size);
+
+xxemul *xxemul_load_os2_lx(const uint8_t *image, size_t image_size, xx_io_device *io, xxemul_status *status);
+
+uint64_t xxemul_mask_for_size(uint8_t size);
+uint64_t xxemul_sign_extend(uint64_t value, uint8_t size);
+xxemul_status xxemul_load_integer(xxemul *emulator, uint64_t address, uint8_t size, uint64_t *value);
+xxemul_status xxemul_store_integer(xxemul *emulator, uint64_t address, uint8_t size, uint64_t value);
+
+xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info);
+xxemul_status xxemul_x86_load_segment(xxemul *emulator, uint8_t segment_index, uint16_t selector);
+xxemul_status xxemul_x87_push(xxemul *emulator, double value);
+xxemul_status xxemul_x87_pop(xxemul *emulator);
+void xxemul_x86_reset_x87(xxemul *emulator);
+xxemul_status xxemul_x86_dispatch_pending_page_fault(xxemul *emulator, xxemul_step_info *info, uint64_t fault_ip);
+int xxemul_dpmi_wants_exception(const xxemul *emulator, uint32_t fault);
+uint16_t xxemul_dpmi_segment_selector(xxemul *emulator, uint16_t segment);
+int xxemul_dpmi_selector_segment(xxemul *emulator, uint16_t selector, uint16_t *segment);
+int xxemul_dpmi_client_active(const xxemul *emulator);
+xxemul_status xxemul_dpmi_dispatch_exception(xxemul *emulator, uint32_t fault, xxemul_step_info *info);
+xxemul_status xxemul_x86_dos_dispatch_irqs(xxemul *emulator, xxemul_step_info *info, int completed, int *entered);
+size_t xxemul_x86_format_current(xxemul *emulator, char *buffer, size_t buffer_size);
+
+xxemul_status xxemul_arm_step(xxemul *emulator, xxemul_step_info *info);
+size_t xxemul_arm_format_current(xxemul *emulator, char *buffer, size_t buffer_size);
+
+xxemul_m68k_state *xxemul_m68k_regs(xxemul *emulator);
+xxemul_status xxemul_m68k_step(xxemul *emulator, xxemul_step_info *info);
+size_t xxemul_m68k_format_current(xxemul *emulator, char *buffer, size_t buffer_size);
+
+xxemul_status xxemul_mips_step(xxemul *emulator, xxemul_step_info *info);
+size_t xxemul_mips_format_current(xxemul *emulator, char *buffer, size_t buffer_size);
+xxemul_status xxemul_mips64_step(xxemul *emulator, xxemul_step_info *info);
+size_t xxemul_mips64_format_current(xxemul *emulator, char *buffer, size_t buffer_size);
+
+/* Real-mode DOS/BIOS services return 16-bit values: only the low word of the
+ * register changes, bits 16-63 (e.g. EAX's upper half) are preserved. */
+static inline void xxemul_x86_set_reg16(xxemul *emulator, unsigned reg, uint64_t value)
+{
+    emulator->x86.gpr[reg] = (emulator->x86.gpr[reg] & ~UINT64_C(0xffff)) | (uint16_t)value;
+}
+
+#endif
