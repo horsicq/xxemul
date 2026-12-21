@@ -1431,6 +1431,49 @@ static int dn_load_methods(dn_loader *loader)
         ++count;
     }
     program->method_count = count;
+    /* MethodSpec table (43): a generic method instantiation. Map each row to
+     * its underlying MethodDef/MemberRef and record the first type argument's
+     * element type, so a generic call (e.g. FSharp.Core Array.zeroCreate<T>)
+     * can resolve and know T without a full generics implementation. */
+    program->methodspec_count = loader->cli->pRows[43];
+    if (program->methodspec_count) {
+        unsigned method_width = dn_coded_width(loader->cli, 9); /* MethodDefOrRef */
+        size_t s;
+        program->methodspec_map = (size_t *)malloc(program->methodspec_count * sizeof(*program->methodspec_map));
+        program->methodspec_element = (uint8_t *)calloc(program->methodspec_count, 1);
+        if (!program->methodspec_map || !program->methodspec_element) return dn_fail(loader, XXEMUL_STATUS_OUT_OF_MEMORY);
+        for (s = 0; s < program->methodspec_count; ++s) program->methodspec_map[s] = SIZE_MAX;
+        for (rid = 1; rid <= program->methodspec_count; ++rid) {
+            const uint8_t *row = dn_row(loader, 43, rid), *blob;
+            uint32_t method_value, blob_index, method_token = 0;
+            size_t bsize, idx = SIZE_MAX;
+            if (!row) return 0;
+            method_value = dn_index(&row, method_width);
+            blob_index = dn_index(&row, loader->cli->nBlobIndexSize);
+            if (!dn_coded_token(loader, 9, method_value, &method_token) || !method_token) continue;
+            if ((method_token >> 24) == 6) {
+                if ((method_token & 0xffffff) <= program->method_def_count) idx = (method_token & 0xffffff) - 1;
+            } else if ((method_token >> 24) == 10) {
+                uint32_t mr = method_token & 0xffffff;
+                if (mr && mr <= program->memberref_count) idx = program->memberref_map[mr - 1];
+            }
+            program->methodspec_map[rid - 1] = idx;
+            if (dn_blob(loader, blob_index, &blob, &bsize) && bsize >= 2 && blob[0] == 0x0a) {
+                dn_signature_reader reader;
+                uint32_t argc = 0;
+                xxemul_dotnet_type child;
+                reader.loader = loader;
+                reader.data = blob;
+                reader.size = bsize;
+                reader.position = 1;
+                reader.budget = DN_SIGNATURE_LIMIT;
+                if (dn_sig_uint(&reader, &argc) && argc >= 1 && dn_parse_type(&reader, &child, 0, 0)) {
+                    program->methodspec_element[rid - 1] = child.element_type;
+                    dn_type_free(&child);
+                }
+            }
+        }
+    }
     return 1;
 }
 
@@ -1746,6 +1789,8 @@ void xxemul_dotnet_destroy(xxemul_dotnet_program *program)
         }
     free(program->methods);
     free(program->memberref_map);
+    free(program->methodspec_map);
+    free(program->methodspec_element);
     free(program->types);
     free(program->fields);
     free(program->field_refs);
@@ -1968,6 +2013,7 @@ size_t xxemul_dotnet_resolve_token(const xxemul_dotnet_program *program, uint32_
     size_t index;
     if (!program || !rid) return SIZE_MAX;
     if ((token >> 24) == 6) return rid <= program->method_def_count ? rid - 1 : SIZE_MAX;
+    if ((token >> 24) == 0x2b) return rid <= program->methodspec_count ? program->methodspec_map[rid - 1] : SIZE_MAX;
     if ((token >> 24) != 10 || rid > program->memberref_count) return SIZE_MAX;
     index = program->memberref_map[rid - 1];
     if (index != SIZE_MAX && program->methods[index].local_reference) {

@@ -1115,6 +1115,36 @@ static xxemul_status net_call(xxemul_dotnet_vm *vm, net_frame *frame, uint32_t o
     }
     if (frame->count < count) return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "call argument stack underflow");
     begin = frame->count - count;
+    /* FSharp.Core Array.zeroCreate<T>(n): a generic method instantiation whose
+     * generic return type the bounded signature model cannot describe. Handle
+     * it directly from the MethodSpec's recorded element type (every F# sample
+     * allocates its work buffer this way) instead of a full generics path. */
+    if ((token >> 24) == 0x2b && count == 1 && method->info.type_name && method->info.name &&
+        !strcmp(method->info.type_name, "Microsoft.FSharp.Collections.ArrayModule") && !strcmp(method->info.name, "ZeroCreate")) {
+        static const struct {
+            uint8_t e;
+            const char *name;
+        } kinds[] = {{0x02, "System.Boolean"}, {0x03, "System.Char"},   {0x04, "System.SByte"}, {0x05, "System.Byte"},  {0x06, "System.Int16"},
+                     {0x07, "System.UInt16"},  {0x08, "System.Int32"},  {0x09, "System.UInt32"}, {0x0a, "System.Int64"}, {0x0b, "System.UInt64"},
+                     {0x0c, "System.Single"},  {0x0d, "System.Double"}};
+        uint8_t element = (token & 0xffffff) <= vm->program->methodspec_count ? vm->program->methodspec_element[(token & 0xffffff) - 1] : 0;
+        const char *element_name = "System.Object";
+        uint32_t reference = 0;
+        size_t k;
+        int64_t length;
+        for (k = 0; k < sizeof(kinds) / sizeof(kinds[0]); ++k)
+            if (kinds[k].e == element) element_name = kinds[k].name;
+        if (frame->stack[begin].kind != XXEMUL_DOTNET_VALUE_I4 && frame->stack[begin].kind != XXEMUL_DOTNET_VALUE_NATIVE)
+            return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "Array.zeroCreate length must be an integer");
+        length = (int32_t)frame->stack[begin].bits;
+        if (length < 0) return net_managed_fail(vm, "System.OverflowException");
+        status = xxemul_dotnet_vm_new_array(vm, element_name, (size_t)length, &reference);
+        if (status != XXEMUL_STATUS_OK) return net_allocation_failure(vm, status);
+        frame->count = begin;
+        vm->result->method_index = caller_method;
+        vm->result->pc = caller_pc;
+        return net_push(vm, frame, net_value(XXEMUL_DOTNET_VALUE_OBJECT, reference));
+    }
     if (opcode == 0x6f) {
         net_object *object;
         const char *class_name;

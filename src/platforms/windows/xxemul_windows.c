@@ -5811,12 +5811,17 @@ xxemul_windows *xxemul_windows_create(xxemul *emulator, const char *program_path
     }
     if (emulator->arch == XXEMUL_ARCH_X86) {
         size_t slot;
-        /* An IL-only EXE without a native entry stub (what csc /platform:x64
-         * emits: AddressOfEntryPoint 0, no imports) is started by the Windows
-         * loader through mscoree!_CorExeMain, like the x86 jmp stub does. */
-        if (process->image_is_managed && !process->image_is_dll && process->image_entry_rva == 0u) {
+        /* A managed EXE is started by the Windows loader through
+         * mscoree!_CorExeMain. Some builds emit AddressOfEntryPoint 0 (csc
+         * /platform:x64), others a native jmp/stub entry (e.g. F# x64); in
+         * both cases the stub's only job is to call _CorExeMain, so route the
+         * managed interpreter directly and skip executing the stub. */
+        if (process->image_is_managed && !process->image_is_dll) {
             uint64_t managed_entry = win_resolve(process, "mscoree.dll", "_CorExeMain");
             if (managed_entry) emulator->x86.ip = managed_entry;
+            if (getenv("XXDBG_MANAGED")) fprintf(stderr, "[dbg] managed=%u dll=%u entry_rva=0x%x corexe=0x%llx ip=0x%llx\n", process->image_is_managed, process->image_is_dll, process->image_entry_rva, (unsigned long long)managed_entry, (unsigned long long)emulator->x86.ip);
+        } else if (getenv("XXDBG_MANAGED")) {
+            fprintf(stderr, "[dbg] NOT-ROUTED managed=%u dll=%u entry_rva=0x%x\n", process->image_is_managed, process->image_is_dll, process->image_entry_rva);
         }
         if (process->main_dll_slot) process->modules[process->main_dll_slot - 1u].init_order = ++process->dll_sequence;
         process->startup_pending = (uint8_t)(process->main_tls.callbacks != 0u);

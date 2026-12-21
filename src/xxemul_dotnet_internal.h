@@ -73,6 +73,9 @@ struct xxemul_dotnet_program {
     size_t method_count, method_def_count;
     size_t *memberref_map;
     size_t memberref_count;
+    size_t *methodspec_map;      /* MethodSpec rid-1 -> underlying method index (SIZE_MAX if none) */
+    uint8_t *methodspec_element; /* MethodSpec rid-1 -> first generic-arg ELEMENT_TYPE byte (0 if none) */
+    size_t methodspec_count;
     xxemul_dotnet_class *types; /* TypeDef rows, followed by TypeRef rows. */
     size_t type_count, type_def_count;
     size_t type_ref_count, type_spec_count;
