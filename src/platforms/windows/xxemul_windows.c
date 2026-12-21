@@ -138,7 +138,7 @@
 #define WIN_CRT_DATA_OFFSET UINT64_C(0x1f1000)
 #define WIN_CRT_PCTYPE_OFFSET (WIN_CRT_DATA_OFFSET + UINT64_C(0x200))
 #define WIN_CRT_CTYPE_TABLE_OFFSET (WIN_CRT_DATA_OFFSET + UINT64_C(0x218))
-#define WIN_CRT_DATA_SYMBOL_COUNT 8u
+#define WIN_CRT_DATA_SYMBOL_COUNT 11u
 #define WIN_CRT_LOCALE_OFFSET UINT64_C(0x1f3000)
 #define WIN_CRT_STRINGS_OFFSET UINT64_C(0x1f4000)
 #define WIN_BSEARCH_RETURN_OFFSET UINT64_C(0x9800)
@@ -3323,13 +3323,17 @@ static const struct {
                             {"_commode", "_commode_dll"},
                             {"_fmode", "_fmode_dll"},
                             {"_adjust_fdiv", NULL},
-                            {"_pctype", NULL}};
+                            {"_pctype", NULL},
+                            {"__argc", NULL},
+                            {"__argv", NULL},
+                            {"_environ", NULL}};
 
 static uint64_t win_data_address(const xxemul_windows *process, unsigned index)
 {
     static const unsigned offsets[WIN_CRT_DATA_SYMBOL_COUNT] = {
         0, WIN_CRT_DATA_OFFSET, WIN_CRT_DATA_OFFSET + 8u, WIN_CRT_DATA_OFFSET + 16u, WIN_CRT_DATA_OFFSET + 24u,
-        WIN_CRT_DATA_OFFSET + 28u, WIN_CRT_DATA_OFFSET + 36u, WIN_CRT_PCTYPE_OFFSET};
+        WIN_CRT_DATA_OFFSET + 28u, WIN_CRT_DATA_OFFSET + 36u, WIN_CRT_PCTYPE_OFFSET,
+        WIN_CRT_DATA_OFFSET + 40u, WIN_CRT_DATA_OFFSET + 48u, WIN_CRT_DATA_OFFSET + 56u};
     return index ? process->runtime_base + offsets[index] : process->iob_address;
 }
 
@@ -3341,6 +3345,23 @@ static const char *win_data_symbol(const xxemul_windows *process, uint64_t addre
         if (*name && address == win_data_address(process, index)) return qualified ? name : strchr(name, '!') + 1;
     }
     return NULL;
+}
+
+/* A genuine CRT data export (msvcrt!__argc, _environ, _iob, _pctype, ...).
+ * These are real exported variables, so GetProcAddress must return their
+ * address, not NULL. Static import binding already resolves them through
+ * win_crt_data_exports; the runtime GetProcAddress path has to agree, or a
+ * packer stub that re-resolves the payload imports (UPX wrapping a tcc /
+ * small-CRT program, which imports __argc) aborts when it comes back 0. */
+static int win_crt_data_export_name(const char *name)
+{
+    unsigned index;
+    if (name == NULL) return 0;
+    for (index = 0; index < WIN_CRT_DATA_SYMBOL_COUNT; ++index) {
+        const char *crtdll_name = win_crt_data_exports[index].crtdll_name;
+        if (win_equal(name, win_crt_data_exports[index].name) || (crtdll_name && win_equal(name, crtdll_name))) return 1;
+    }
+    return 0;
 }
 
 static uint16_t win_crt_ctype_flags(int character, int windows_locale)
@@ -13958,6 +13979,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
                 for (export_index = 0u; export_index < process->api_count; ++export_index)
                     if (win_equal(process->apis[export_index].module, module) && strcmp(process->apis[export_index].name, text) == 0) available = 1;
                 if (win_crt_api(text) && win_export_for_module(module, text)) available = 1;
+                if (win_crt_data_export_name(text)) available = 1;
                 if (available) *result = win_resolve(process, module, text);
             }
         }

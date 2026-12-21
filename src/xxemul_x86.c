@@ -2295,6 +2295,7 @@ xxemul_status xxemul_x87_push(xxemul *emulator, double value)
     emulator->x87_is_int[0] = 0;
     ++emulator->x87_depth;
     emulator->x87_top = (uint8_t)((emulator->x87_top - 1u) & 7u);
+    if (getenv("XXDBG_X87")) fprintf(stderr, "[x87] push -> depth=%u\n", (unsigned)emulator->x87_depth);
     return XXEMUL_STATUS_OK;
 }
 
@@ -2313,6 +2314,7 @@ static xxemul_status xxemul_x87_push_int(xxemul *emulator, uint64_t int_val, uin
     emulator->x87_is_int[0] = 1;
     ++emulator->x87_depth;
     emulator->x87_top = (uint8_t)((emulator->x87_top - 1u) & 7u);
+    if (getenv("XXDBG_X87")) fprintf(stderr, "[x87] push -> depth=%u\n", (unsigned)emulator->x87_depth);
     return XXEMUL_STATUS_OK;
 }
 
@@ -2330,6 +2332,7 @@ xxemul_status xxemul_x87_pop(xxemul *emulator)
     }
     --emulator->x87_depth;
     emulator->x87_top = (uint8_t)((emulator->x87_top + 1u) & 7u);
+    if (getenv("XXDBG_X87")) fprintf(stderr, "[x87] pop -> depth=%u\n", (unsigned)emulator->x87_depth);
     return XXEMUL_STATUS_OK;
 }
 

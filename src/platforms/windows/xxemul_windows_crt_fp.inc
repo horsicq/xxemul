@@ -67,6 +67,8 @@ static void win_crt_raise_x87(xxemul *emulator, uint16_t flags)
 
 static xxemul_status win_crt_ftol(xxemul *emulator, uint64_t *result)
 {
+    if (getenv("XXDBG_X87")) fprintf(stderr, "[x87] _ftol called depth=%u top=%u is_int0=%u st0=%g\n",
+        (unsigned)emulator->x87_depth, (unsigned)emulator->x87_top, (unsigned)emulator->x87_is_int[0], emulator->x87_stack[0]);
     if (!emulator->x87_depth) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     if (emulator->x87_is_int[0]) {
         *result = emulator->x87_int_val[0];
