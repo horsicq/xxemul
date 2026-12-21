@@ -235,6 +235,8 @@ static xxemul_dotnet_value_kind net_type_kind(const xxemul_dotnet_type *type)
         case 13: return XXEMUL_DOTNET_VALUE_F;
         case 24:
         case 25: return XXEMUL_DOTNET_VALUE_NATIVE;
+        case 15: /* ELEMENT_TYPE_PTR */
+        case 16: return XXEMUL_DOTNET_VALUE_BYREF; /* ELEMENT_TYPE_BYREF */
         case 14:
         case 18:
         case 28:
@@ -1353,6 +1355,15 @@ static xxemul_status net_body(xxemul_dotnet_vm *vm, size_t method_index, net_fra
             index = (size_t)operand;
             if (index >= method->local_count) NET_BODY_FAIL(vm, XXEMUL_STATUS_DECODE_ERROR, "local index out of bounds");
             if ((status = net_pop(vm, frame, &value)) == XXEMUL_STATUS_OK) status = net_coerce(vm, &method->locals[index], value, &frame->locals[index]);
+        } else if (opcode == 0x12 || opcode == 0xfe0d) { /* ldloca[.s]: managed pointer to a local slot */
+            index = (size_t)operand;
+            if (index >= method->local_count) NET_BODY_FAIL(vm, XXEMUL_STATUS_DECODE_ERROR, "local index out of bounds");
+            status = net_push(vm, frame, net_value(XXEMUL_DOTNET_VALUE_BYREF, (uint64_t)(uintptr_t)&frame->locals[index]));
+        } else if (opcode == 0x0f || opcode == 0xfe0a) { /* ldarga[.s]: managed pointer to an argument slot */
+            index = (size_t)operand;
+            if (index >= method->signature.parameter_count + (method->signature.has_this ? 1u : 0u))
+                NET_BODY_FAIL(vm, XXEMUL_STATUS_DECODE_ERROR, "argument index out of bounds");
+            status = net_push(vm, frame, net_value(XXEMUL_DOTNET_VALUE_BYREF, (uint64_t)(uintptr_t)&frame->arguments[index]));
         } else if (opcode == 0x14) status = net_push(vm, frame, net_value(XXEMUL_DOTNET_VALUE_OBJECT, 0));
         else if (opcode >= 0x15 && opcode <= 0x20) status = net_push(vm, frame, net_value(XXEMUL_DOTNET_VALUE_I4, (uint32_t)operand));
         else if (opcode == 0x21) status = net_push(vm, frame, net_value(XXEMUL_DOTNET_VALUE_I8, operand));
@@ -1595,7 +1606,7 @@ static xxemul_status net_body(xxemul_dotnet_vm *vm, size_t method_index, net_fra
                 goto instruction_failed;
             }
             status = net_push(vm, frame, value);
-        } else NET_BODY_FAIL(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "unsupported CIL %s (0x%x) at IL_%04x", instruction.mnemonic, opcode, pc);
+        } else NET_BODY_FAIL(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "unsupported CIL %s (0x%x) at IL_%04x in %s", instruction.mnemonic, opcode, pc, method->info.selector ? method->info.selector : "?");
     instruction_failed:
         if (status != XXEMUL_STATUS_OK) {
             if (!vm->exception_reference || !method->clause_count) return status;

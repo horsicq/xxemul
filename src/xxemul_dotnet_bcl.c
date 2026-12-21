@@ -635,6 +635,13 @@ static xxemul_status field_callback(void *context, xxemul_dotnet_vm *vm, const x
     uint32_t reference;
     *handled = 0;
     if (!framework_assembly(field->assembly_name)) return XXEMUL_STATUS_OK;
+    if ((!strcmp(field->type_name, "System.IntPtr") || !strcmp(field->type_name, "System.UIntPtr")) && !strcmp(field->name, "Zero")) {
+        *handled = 1;
+        if (store) return xxemul_dotnet_vm_raise_type(vm, "System.FieldAccessException");
+        result->kind = XXEMUL_DOTNET_VALUE_NATIVE;
+        result->bits = 0u;
+        return XXEMUL_STATUS_OK;
+    }
     if (!strcmp(field->type_name, "System.String") && !strcmp(field->name, "Empty") && !strcmp(field->signature, "System.String")) {
         *handled = 1;
         if (store) return xxemul_dotnet_vm_raise_type(vm, "System.FieldAccessException");
@@ -955,7 +962,20 @@ static int supported_signature(const xxemul_dotnet_method_info *method)
         S("System.Type", "get_FullName", "()System.String"),
         S("System.Type", "GetTypeFromHandle", "(System.RuntimeTypeHandle)System.Type"),
         S("System.Environment", "get_NewLine", "()System.String"),
-        S("System.Version", "ToString", "()System.String")
+        S("System.Version", "ToString", "()System.String"),
+        S("System.Math", "Round", "(System.Double)System.Double"),
+        S("System.Math", "Floor", "(System.Double)System.Double"),
+        S("System.Math", "Ceiling", "(System.Double)System.Double"),
+        S("System.Math", "Sqrt", "(System.Double)System.Double"),
+        S("System.Math", "Abs", "(System.Double)System.Double"),
+        S("System.Math", "Truncate", "(System.Double)System.Double"),
+        S("System.Math", "Pow", "(System.Double,System.Double)System.Double"),
+        S("System.BitConverter", "GetBytes", "(System.Int32)System.Byte[]"),
+        S("System.BitConverter", "GetBytes", "(System.Int64)System.Byte[]"),
+        S("System.BitConverter", "GetBytes", "(System.UInt32)System.Byte[]"),
+        S("System.BitConverter", "GetBytes", "(System.UInt64)System.Byte[]"),
+        S("System.BitConverter", "ToInt32", "(System.Byte[],System.Int32)System.Int32"),
+        S("System.BitConverter", "ToInt64", "(System.Byte[],System.Int32)System.Int64")
 #undef S
     };
     size_t i;
@@ -1007,6 +1027,37 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
         uint64_t before = h->remaining_native_instructions;
         uint32_t last_error = 0;
         xxemul_dotnet_value_kind expected;
+        /* user32 MessageBox is the one GUI P/Invoke the collection uses. Its
+         * string parameters fall outside the bounded scalar native ABI, so
+         * handle it as an explicit managed service: emit the same marker the
+         * native Windows MessageBox handler prints and return IDOK, so a GUI
+         * sample "shows its box" and returns its value. */
+        if (binding && binding->entry_point && (!strncmp(binding->entry_point, "MessageBox", 10)) &&
+            binding->module_name && (strstr(binding->module_name, "user32") || strstr(binding->module_name, "USER32"))) {
+            const char *text = NULL, *caption = NULL;
+            size_t tn = 0, cn = 0;
+            char *line;
+            /* MessageBox[Ex](hWnd, text, caption, type[, langid]). VB marshals
+             * the strings ByRef (String&), so an argument may be a BYREF to a
+             * local holding the string; dereference it. */
+            xxemul_dotnet_value av1 = count >= 2 ? a[1] : value(XXEMUL_DOTNET_VALUE_VOID, 0);
+            xxemul_dotnet_value av2 = count >= 3 ? a[2] : value(XXEMUL_DOTNET_VALUE_VOID, 0);
+            if (av1.kind == XXEMUL_DOTNET_VALUE_BYREF && av1.bits) av1 = *(const xxemul_dotnet_value *)(uintptr_t)av1.bits;
+            if (av2.kind == XXEMUL_DOTNET_VALUE_BYREF && av2.bits) av2 = *(const xxemul_dotnet_value *)(uintptr_t)av2.bits;
+            if (av1.kind == XXEMUL_DOTNET_VALUE_OBJECT) text = xxemul_dotnet_vm_get_string(vm, (uint32_t)av1.bits, &tn);
+            if (av2.kind == XXEMUL_DOTNET_VALUE_OBJECT) caption = xxemul_dotnet_vm_get_string(vm, (uint32_t)av2.bits, &cn);
+            if (!text) { text = ""; tn = 0; }
+            if (!caption) { caption = ""; cn = 0; }
+            line = host_alloc(h, tn + cn + 16);
+            if (!line) return XXEMUL_STATUS_LIMIT_REACHED;
+            n = (size_t)snprintf(line, tn + cn + 16, "[MessageBox] %.*s: %.*s\n", (int)cn, caption, (int)tn, text);
+            ++h->statistics.service_calls;
+            status = emit(h, 1, line, n);
+            host_free(h, line, tn + cn + 16);
+            if (status != XXEMUL_STATUS_OK) return status;
+            *out = value(XXEMUL_DOTNET_VALUE_I4, 1u); /* IDOK */
+            return XXEMUL_STATUS_OK;
+        }
         if (!binding || !binding->supported || count != binding->parameter_count || !h->pinvoke_callback)
             return host_fail(h, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "unsupported native P/Invoke: %s", m->selector);
         if (!before) return host_fail(h, XXEMUL_STATUS_LIMIT_REACHED, "native P/Invoke instruction budget exhausted: %s", m->selector);
@@ -1110,6 +1161,28 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
     }
     if (!strcmp(t, "System.Environment") && !count) {
         if (!strcmp(name, "get_NewLine")) return text_result(vm, "\n", 1, out);
+    }
+    if (!strcmp(t, "System.Math") && count >= 1 && a[0].kind == XXEMUL_DOTNET_VALUE_F) {
+        double x, r;
+        int done = 1;
+        uint64_t packed;
+        memcpy(&x, &a[0].bits, sizeof(x));
+        if (!strcmp(name, "Round") && count == 1) r = rint(x);               /* MidpointRounding.ToEven */
+        else if (!strcmp(name, "Floor") && count == 1) r = floor(x);
+        else if (!strcmp(name, "Ceiling") && count == 1) r = ceil(x);
+        else if (!strcmp(name, "Sqrt") && count == 1) r = sqrt(x);
+        else if (!strcmp(name, "Abs") && count == 1) r = fabs(x);
+        else if (!strcmp(name, "Truncate") && count == 1) r = trunc(x);
+        else if (!strcmp(name, "Pow") && count == 2 && a[1].kind == XXEMUL_DOTNET_VALUE_F) {
+            double y;
+            memcpy(&y, &a[1].bits, sizeof(y));
+            r = pow(x, y);
+        } else done = 0;
+        if (done) {
+            memcpy(&packed, &r, sizeof(packed));
+            *out = value(XXEMUL_DOTNET_VALUE_F, packed);
+            return XXEMUL_STATUS_OK;
+        }
     }
     if (!strcmp(t, "System.Text.UTF8Encoding") && !strcmp(name, ".ctor") && (count == 1 || count == 2 || count == 3)) {
         o = attach(h, vm, (uint32_t)a[0].bits, BCL_ENCODING);
@@ -1491,6 +1564,30 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
             return XXEMUL_STATUS_OK;
         }
         goto unsupported;
+    }
+    if (!strcmp(t, "System.BitConverter") && !strcmp(name, "GetBytes") && count == 1 && integer(a[0], &x)) {
+        uint8_t raw[8];
+        size_t width = (!strcmp(m->signature, "(System.Int64)System.Byte[]") || !strcmp(m->signature, "(System.UInt64)System.Byte[]")) ? 8u : 4u;
+        uint64_t u = (uint64_t)x;
+        for (i = 0; i < width; ++i) raw[i] = (uint8_t)(u >> (8u * i)); /* little-endian */
+        return bytes_result(vm, raw, width, out);
+    }
+    if (!strcmp(t, "System.BitConverter") && (!strcmp(name, "ToInt32") || !strcmp(name, "ToInt64")) && count == 2 && integer(a[1], &y)) {
+        uint8_t *bytes;
+        size_t length;
+        size_t width = !strcmp(name, "ToInt64") ? 8u : 4u;
+        uint64_t u = 0;
+        status = byte_array(h, vm, a[0], &bytes, &length);
+        if (status != XXEMUL_STATUS_OK) return status;
+        if (y < 0 || (uint64_t)y + width > length) {
+            host_free(h, bytes, length);
+            return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentOutOfRangeException");
+        }
+        for (i = 0; i < width; ++i) u |= (uint64_t)bytes[(size_t)y + i] << (8u * i);
+        host_free(h, bytes, length);
+        if (width == 4u) *out = value(XXEMUL_DOTNET_VALUE_I4, (uint64_t)(uint32_t)u);
+        else *out = value(XXEMUL_DOTNET_VALUE_I8, u);
+        return XXEMUL_STATUS_OK;
     }
     if (!strcmp(t, "System.BitConverter") && !strcmp(name, "ToString") && count == 1) {
         uint8_t *bytes;

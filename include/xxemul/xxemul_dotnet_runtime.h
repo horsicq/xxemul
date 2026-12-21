@@ -18,7 +18,12 @@ typedef enum xxemul_dotnet_value_kind {
     XXEMUL_DOTNET_VALUE_F = 3,
     /** Opaque 32-bit handle; zero denotes null. */
     XXEMUL_DOTNET_VALUE_OBJECT = 4,
-    XXEMUL_DOTNET_VALUE_NATIVE = 5
+    XXEMUL_DOTNET_VALUE_NATIVE = 5,
+    /** Managed pointer (ELEMENT_TYPE_BYREF). bits is a host address of an
+     * xxemul_dotnet_value slot (a local or argument of a live frame). Produced
+     * by ldloca/ldarga, consumed by ldind/stind and by host callbacks that
+     * marshal byref parameters. Valid only while the producing frame lives. */
+    XXEMUL_DOTNET_VALUE_BYREF = 6
 } xxemul_dotnet_value_kind;
 
 typedef struct xxemul_dotnet_value {

@@ -617,7 +617,9 @@ static int dn_parse_type(dn_signature_reader *reader, xxemul_dotnet_type *type, 
         if (!dn_parse_type(reader, &child, depth + 1, kind == 0x0f ? 1 : kind == 0x1d || kind == 0x10 || kind == 0x45 ? 0 : allow_void)) return 0;
         type->token = child.token;
         type->array_element_type = child.element_type;
-        type->supported = kind == 0x1d && child.supported && child.element_type != 1;
+        /* SZARRAY (0x1d) and BYREF (0x10, a managed pointer the VM supports via
+         * ldloca/ldarga + ldind/stind) of a supported, non-void element. */
+        type->supported = (kind == 0x1d || kind == 0x10) && child.supported && child.element_type != 1;
         type->name = dn_join(loader, child.name, suffix, "");
         dn_type_free(&child);
     } else if (kind == 0x13 || kind == 0x1e) {

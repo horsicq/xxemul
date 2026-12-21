@@ -1,6 +1,7 @@
 /* Ordinary-thread FLS profile: independent indices and actual guest callbacks.
- * Explicit fibers and undocumented FlsGetValue2 remain unsupported. No guest
- * callback runs on abrupt termination or host emulator destruction. */
+ * FlsGetValue2 is handled as the apiset twin of FlsGetValue. Explicit fibers
+ * remain unsupported. No guest callback runs on abrupt termination or host
+ * emulator destruction. */
 static xxemul_status win_fls_continue(xxemul_windows *, int, xxemul_step_info *);
 
 static win_fls_frame *win_fls_current(xxemul_windows *process)
@@ -22,12 +23,12 @@ static int win_fls_exit_name(const char *name)
 static int win_fls_api_name(const char *name)
 {
     return !strcmp(name, "FlsAlloc") || !strcmp(name, "FlsFree") ||
-           !strcmp(name, "FlsGetValue") || !strcmp(name, "FlsSetValue");
+           !strcmp(name, "FlsGetValue") || !strcmp(name, "FlsGetValue2") || !strcmp(name, "FlsSetValue");
 }
 
 static int win_fls_unsupported_name(const char *name)
 {
-    return !strcmp(name, "FlsGetValue2") || !strcmp(name, "CreateFiber") ||
+    return !strcmp(name, "CreateFiber") ||
            !strcmp(name, "CreateFiberEx") || !strcmp(name, "DeleteFiber") ||
            !strcmp(name, "SwitchToFiber") || !strcmp(name, "ConvertThreadToFiber") ||
            !strcmp(name, "ConvertThreadToFiberEx") || !strcmp(name, "ConvertFiberToThread");
@@ -116,7 +117,8 @@ static xxemul_status win_fls_api(xxemul_windows *process, const char *name,
     }
     entry = &process->fls_slots[index];
     if (entry->retiring) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    if (!strcmp(name, "FlsGetValue")) {
+    if (!strcmp(name, "FlsGetValue") || !strcmp(name, "FlsGetValue2")) {
+        /* FlsGetValue2 is the newer apiset twin of FlsGetValue: same slot read. */
         *result = thread->fls_values[index];
         process->last_error = 0u;
     } else if (!strcmp(name, "FlsSetValue")) {
