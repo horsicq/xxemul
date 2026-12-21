@@ -67,8 +67,6 @@ static void win_crt_raise_x87(xxemul *emulator, uint16_t flags)
 
 static xxemul_status win_crt_ftol(xxemul *emulator, uint64_t *result)
 {
-    if (getenv("XXDBG_X87")) fprintf(stderr, "[x87] _ftol called depth=%u top=%u is_int0=%u st0=%g\n",
-        (unsigned)emulator->x87_depth, (unsigned)emulator->x87_top, (unsigned)emulator->x87_is_int[0], emulator->x87_stack[0]);
     if (!emulator->x87_depth) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     if (emulator->x87_is_int[0]) {
         *result = emulator->x87_int_val[0];
@@ -164,6 +162,14 @@ static xxemul_status win_crt_fp_call(xxemul_windows *process, const char *name, 
         return XXEMUL_STATUS_OK;
     }
     if (emulator->x87_status & (uint16_t)~emulator->x87_control & 0x3fu) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    /* _ftol and the _CI* math helpers read the x87 numeric cache (x87_depth /
+     * x87_stack), which is rebuilt lazily from the authoritative raw/tag model
+     * only by numeric instructions. A CRT FP helper is an API call, not a
+     * numeric instruction, so the cache can still be invalidated (x87_depth==0)
+     * from the last arithmetic op (e.g. FADDP via the extended path sets it to
+     * 0). Rebuild it here, or _ftol on a live but uncached stack wrongly aborts
+     * (MSVC 6.0 /MD builds: fldz/fild/faddp accumulate, then call _ftol). */
+    xxemul_x87_prepare_numeric(emulator);
     if (strcmp(name, "_ftol") == 0) return win_crt_ftol(emulator, result);
     return win_crt_fp_math(process, name, arguments);
 }

@@ -3185,7 +3185,7 @@ static uint8_t win_argument_count(const char *name)
         win_equal(name, "RegCreateKeyA") || win_equal(name, "RegCreateKeyW"))
         return 3u;
     if (win_equal(name, "GetProcAddress") || win_equal(name, "HeapCompact") || win_equal(name, "AddVectoredExceptionHandler") || win_equal(name, "WaitForSingleObject") ||
-        win_equal(name, "ProcessPrng") ||
+        win_equal(name, "ProcessPrng") || win_equal(name, "GetLogicalProcessorInformation") ||
         win_equal(name, "GetCurrentDirectoryA") || win_equal(name, "GetCurrentDirectoryW") || win_equal(name, "GetFileSize") || win_equal(name, "GetFileSizeEx") ||
         win_equal(name, "GetConsoleMode") || win_equal(name, "SetConsoleMode") || win_equal(name, "GetConsoleCursorInfo") ||
         win_equal(name, "GetConsoleScreenBufferInfo") || win_equal(name, "SetConsoleCursorInfo") || win_equal(name, "SetConsoleCursorPosition") ||
@@ -17668,6 +17668,33 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
     }
     if (strcmp(name, "GetActiveProcessorCount") == 0) {
         *result = 4u;
+        return XXEMUL_STATUS_OK;
+    }
+    if (strcmp(name, "GetLogicalProcessorInformation") == 0) {
+        /* SYSTEM_LOGICAL_PROCESSOR_INFORMATION: ULONG_PTR ProcessorMask;
+         * LOGICAL_PROCESSOR_RELATIONSHIP Relationship (DWORD); union[16].
+         * x86 = 24 bytes, x64 = 32 (8-byte mask + 4 relationship + 4 pad + 16).
+         * Delphi's RTL calls this during start-up; an unresolved stub left its
+         * two stdcall args on the x86 stack (drift -> RTE 216 -> stack overflow),
+         * and x64 faulted. Report a single processor core. */
+        uint32_t required = (word_size == 8u) ? 32u : 24u;
+        uint64_t have = 0u;
+        if (!arg[1]) { process->last_error = 87u; *result = 0u; return XXEMUL_STATUS_OK; }
+        if (!win_load(process, arg[1], 4u, &have)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        if (!arg[0] || have < required) {
+            if (!win_store(process, arg[1], 4u, required)) return XXEMUL_STATUS_ADDRESS_FAULT;
+            process->last_error = 122u; /* ERROR_INSUFFICIENT_BUFFER */
+            *result = 0u;
+            return XXEMUL_STATUS_OK;
+        }
+        {
+            uint8_t entry[32] = {0};
+            entry[0] = 1u; /* ProcessorMask = core 0 (rest zero for either width) */
+            /* Relationship = RelationProcessorCore (0); union left zero. */
+            if (!win_memory_span(process, arg[0], required) || !win_write(process, arg[0], entry, required) ||
+                !win_store(process, arg[1], 4u, required)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        }
+        *result = 1u;
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "QueryPerformanceFrequency") == 0) {
