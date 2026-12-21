@@ -341,9 +341,9 @@ static xxemul_status xxemul_bios_multiplex(xxemul *emulator)
     uint16_t function = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RAX];
 
     if (function == 0x1687u) {
-        /* EXEC currently hosts real-mode children only. Do not let their
-         * installation probe mutate the parent's DPMI host/client state. */
-        if (xxemul_dos_files_child_active(emulator) || !xxemul_dpmi_prepare(emulator)) {
+        /* One DPMI client at a time: a child may become the client (Borland's RTM.EXE, started by a
+         * stub) only while its parents run in real mode. */
+        if ((emulator->dos_dpmi_next_selector != 0u && emulator->dos_dpmi_owner_depth != xxemul_dos_files_depth(emulator)) || !xxemul_dpmi_prepare(emulator)) {
             xxemul_bios_set_ax(emulator, 1u);
             return XXEMUL_STATUS_OK;
         }
@@ -383,7 +383,19 @@ static uint16_t xxemul_bios_extended_memory(const xxemul *emulator)
     return xxemul_bios_extended_memory_kib(end);
 }
 
+static xxemul_status xxemul_bios_interrupt_inner(xxemul *emulator, uint8_t vector);
+
 xxemul_status xxemul_bios_interrupt(xxemul *emulator, uint8_t vector)
+{
+    uint16_t saved[6];
+    xxemul_status status;
+    memcpy(saved, emulator->x86.segment, sizeof(saved));
+    status = xxemul_bios_interrupt_inner(emulator, vector);
+    xxemul_dos_refresh_segments(emulator, saved);
+    return status;
+}
+
+static xxemul_status xxemul_bios_interrupt_inner(xxemul *emulator, uint8_t vector)
 {
     switch (vector) {
         case 0x10u: return xxemul_bios_video(emulator);

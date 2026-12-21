@@ -1277,11 +1277,27 @@ static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info)
     if (emulator->arch == XXEMUL_ARCH_X86) {
         uint64_t fault_ip;
         xxemul_x86_state before;
+        xxemul_x86_segment_cache before_segments[6];
+        xxemul_mode before_mode = emulator->mode;
+        /* Only a DPMI client with a #GP/#NP/#SS handler needs the instruction rolled back. */
+        int segment_faults = XXEMUL_ENABLE_MSDOS && emulator->dos_mode && (emulator->dos_cr0 & 1u) && (emulator->dos_dpmi_exception_set & UINT32_C(0x3800));
         fault_ip = emulator->x86.ip;
-        if (XXEMUL_ENABLE_WINDOWS && emulator->windows) before = emulator->x86;
+        if ((XXEMUL_ENABLE_WINDOWS && emulator->windows) || segment_faults) before = emulator->x86;
+        if (segment_faults) memcpy(before_segments, emulator->dos_segments, sizeof(before_segments));
         emulator->fault_address_valid = 0;
         emulator->windows_exception_code = 0;
+        emulator->dos_pending_segment_fault = 0u;
         status = xxemul_x86_step(emulator, info);
+        if (XXEMUL_ENABLE_MSDOS && status == XXEMUL_STATUS_ADDRESS_FAULT && segment_faults && emulator->dos_pending_page_fault_error == UINT32_MAX &&
+            xxemul_dpmi_wants_exception(emulator, emulator->dos_pending_segment_fault)) {
+            uint32_t fault = emulator->dos_pending_segment_fault;
+            /* A fault restarts the instruction: undo its register and segment changes. */
+            emulator->x86 = before;
+            memcpy(emulator->dos_segments, before_segments, sizeof(before_segments));
+            emulator->mode = before_mode;
+            emulator->dos_pending_segment_fault = 0u;
+            return xxemul_dpmi_dispatch_exception(emulator, fault, info);
+        }
         if (XXEMUL_ENABLE_MSDOS && status == XXEMUL_STATUS_ADDRESS_FAULT && emulator->dos_mode && !emulator->win16) {
             return xxemul_x86_dispatch_pending_page_fault(emulator, info, fault_ip);
         }

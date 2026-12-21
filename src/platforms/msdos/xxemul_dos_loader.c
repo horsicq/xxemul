@@ -1,5 +1,6 @@
 /* Copyright (c) 2026 hors<horsicq@gmail.com> */
 
+#include <string.h>
 #include "xxemul_internal.h"
 #include "xxemul_dos_files.h"
 
@@ -7,12 +8,33 @@
 
 #define XXEMUL_DOS_MEMORY_SIZE 0x2200000u
 #define XXEMUL_DOS_PSP_SEGMENT 0x0814u
+#define XXEMUL_DOS_SHELL_PSP_SEGMENT 0x07e0u /* free paragraphs between the DOS tables and the first MCB */
 #define XXEMUL_DOS_CONVENTIONAL_END 0xa000u
 
 uint32_t xxemul_dos_physical(const xxemul *emulator, uint16_t segment, uint16_t offset)
 {
     uint32_t address = ((uint32_t)segment << 4) + offset;
     return (emulator->dos_port_92 & 2u) != 0u ? address : address & 0xfffffu;
+}
+
+/* A service that returns a segment (ES:BX of 35h/52h/2Fh, ...) writes the register only. In real mode the
+ * hidden base must follow, as a MOV to the register would: base = segment * 16, limit and rights kept. */
+void xxemul_dos_refresh_segments(xxemul *emulator, const uint16_t saved[6])
+{
+    unsigned index;
+    if (!emulator->dos_mode || (emulator->dos_cr0 & 1u) || emulator->mode != XXEMUL_MODE_X86_16) return;
+    for (index = 0u; index < 6u; ++index)
+        if (emulator->x86.segment[index] != saved[index] && emulator->dos_segments[index].valid)
+            emulator->dos_segments[index].base = (uint32_t)emulator->x86.segment[index] << 4u;
+}
+
+uint32_t xxemul_dos_guest_address(xxemul *emulator, uint16_t segment, uint16_t offset)
+{
+    uint32_t base;
+    if (xxemul_dpmi_client_active(emulator) && xxemul_dpmi_selector_base(emulator, segment, &base) &&
+        (uint64_t)base + offset < emulator->region_size)
+        return base + offset;
+    return xxemul_dos_physical(emulator, segment, offset);
 }
 
 static void xxemul_dos_make_psp(xxemul *emulator)
@@ -30,8 +52,33 @@ static void xxemul_dos_make_psp(xxemul *emulator)
     psp[1] = 0x20u;
     psp[2] = 0u;
     psp[3] = (uint8_t)(XXEMUL_DOS_CONVENTIONAL_END >> 8);
-    psp[0x16] = (uint8_t)emulator->psp_segment;
-    psp[0x17] = (uint8_t)(emulator->psp_segment >> 8);
+    /* The parent is a command shell PSP, as under COMMAND.COM: its own parent field points to itself.
+     * Borland's RTM.EXE tells "started by a stub" from "started from the prompt" by this. */
+    {
+        uint8_t *shell = emulator->region_data + xxemul_dos_linear(XXEMUL_DOS_SHELL_PSP_SEGMENT, 0u);
+        memset(shell, 0, 0x100u);
+        shell[0] = 0xcdu;
+        shell[1] = 0x20u;
+        shell[3] = (uint8_t)(XXEMUL_DOS_CONVENTIONAL_END >> 8);
+        shell[0x16] = (uint8_t)XXEMUL_DOS_SHELL_PSP_SEGMENT;
+        shell[0x17] = (uint8_t)(XXEMUL_DOS_SHELL_PSP_SEGMENT >> 8);
+        memset(shell + 0x18u, 0xffu, 20u);
+        shell[0x18] = 1u;
+        shell[0x19] = 1u;
+        shell[0x1a] = 1u;
+        shell[0x1b] = 0u;
+        shell[0x1c] = 2u;
+        shell[0x32] = 20u;
+        shell[0x34] = 0x18u;
+        shell[0x36] = (uint8_t)XXEMUL_DOS_SHELL_PSP_SEGMENT;
+        shell[0x37] = (uint8_t)(XXEMUL_DOS_SHELL_PSP_SEGMENT >> 8);
+        shell[0x50] = 0xcdu;
+        shell[0x51] = 0x21u;
+        shell[0x52] = 0xcbu;
+        shell[0x81] = 0x0du;
+    }
+    psp[0x16] = (uint8_t)XXEMUL_DOS_SHELL_PSP_SEGMENT;
+    psp[0x17] = (uint8_t)(XXEMUL_DOS_SHELL_PSP_SEGMENT >> 8);
     psp[0x50] = 0xcdu;
     psp[0x51] = 0x21u;
     psp[0x52] = 0xcbu;
@@ -43,10 +90,12 @@ xxemul *xxemul_create_dos_at(xxemul_dos_format format, const void *image, size_t
     xx_io_device *io;
     xxemul *emulator;
     int loaded;
+    int dos_rules = format == XXEMUL_DOS_EXE;
 
     if (status != NULL) {
         *status = XXEMUL_STATUS_INVALID_ARGUMENT;
     }
+    if (dos_rules) format = XXEMUL_DOS_MZ;
     if ((format != XXEMUL_DOS_COM && format != XXEMUL_DOS_MZ) || image == NULL || image_size == 0u || image_size > (size_t)LONG_MAX) {
         return NULL;
     }
@@ -70,8 +119,10 @@ xxemul *xxemul_create_dos_at(xxemul_dos_format format, const void *image, size_t
         return NULL;
     }
     emulator->dos_mode = 1;
+    emulator->dos_exe_rules = dos_rules;
     emulator->psp_segment = image_base ? (uint16_t)((image_base >> 4) - 0x10u) : XXEMUL_DOS_PSP_SEGMENT;
     emulator->dos_dta_segment = emulator->psp_segment;
+    emulator->dos_dta_selector = 0u;
     emulator->dos_dta_offset = 0x80u;
     /* Plain DOS starts without an XMS/HMA driver: retain 8086 wraparound. */
     emulator->dos_port_92 = 0u;

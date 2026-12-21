@@ -105,6 +105,11 @@ typedef uint32_t xxemul_status;
 typedef uint32_t xxemul_dos_format;
 #define XXEMUL_DOS_COM UINT32_C(1)
 #define XXEMUL_DOS_MZ UINT32_C(2)
+/* An MZ program loaded by MS-DOS rules: like DOS, the loader ignores the header's new-executable offset, so
+ * the real-mode program of a bound (Family API), extender or Windows/OS/2 file runs. XXEMUL_DOS_MZ refuses
+ * a PE or plain NE file instead, for callers that choose the personality from the image. EXEC inside the
+ * emulated DOS follows the same rules as the process. */
+#define XXEMUL_DOS_EXE UINT32_C(3)
 
 typedef uint32_t xxemul_image_format;
 #define XXEMUL_IMAGE_COM UINT32_C(1)
@@ -118,6 +123,7 @@ typedef uint32_t xxemul_image_format;
 #define XXEMUL_IMAGE_AMIGA_HUNK UINT32_C(9)
 #define XXEMUL_IMAGE_OS2_LX UINT32_C(10)
 #define XXEMUL_IMAGE_WINDOWS_NE UINT32_C(11)
+#define XXEMUL_IMAGE_DOS_EXE UINT32_C(12) /* XXEMUL_DOS_EXE: MZ by MS-DOS rules; xxemul_start_process takes XXEMUL_IMAGE_MZ */
 
 enum {
     XXEMUL_X86_ES = 0,
@@ -426,8 +432,8 @@ typedef void (*xxemul_memory_hook)(void *context, uint64_t address, size_t size,
 
 XXEMUL_API xxemul_status xxemul_set_output_callback(xxemul *emulator, xxemul_output_callback callback, void *context);
 XXEMUL_API xxemul_status xxemul_set_memory_hook(xxemul *emulator, xxemul_memory_hook hook, void *context);
-/** When enabled, a guest INT3 (and INT 3 outside DOS) returns
- * XXEMUL_STATUS_BREAKPOINT instead of halting the emulator. On M68K this
+/** When enabled, a guest INT3 or INT 3 outside DOS returns
+ * XXEMUL_STATUS_BREAKPOINT instead of halting the emulator; in DOS both go through vector 3. On M68K this
  * intercepts ILLEGAL (0x4AFC), advances PC by two, and leaves TRAP #15 alone. */
 XXEMUL_API xxemul_status xxemul_set_debug_traps(xxemul *emulator, int enabled);
 /** Automatic Windows native-fault dispatch is enabled by default. Disabling it

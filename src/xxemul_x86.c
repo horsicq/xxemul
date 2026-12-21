@@ -429,15 +429,25 @@ static xxemul_status xxemul_x86_decode_dos_segment(xxemul *emulator, uint8_t seg
         memset(cache, 0, sizeof(*cache));
         cache->valid = 1u;
     } else {
+        /* Every failure records the fault a 386 raises, for a DPMI client's exception handler:
+         * #GP(selector) for a bad selector or type, then #NP(selector), or #SS(selector) for SS,
+         * for a descriptor that is not present (segments loaded on demand, as Borland's RTM does). */
+        uint32_t error = (uint32_t)(selector & ~3u);
+        emulator->dos_pending_segment_fault = UINT32_C(0x80000000) | (13u << 16u) | ((selector & ~3u) == 0u ? 0u : error);
         status = xxemul_x86_dos_read_descriptor(emulator, selector, ldt_selector, ldt_base, ldt_limit, descriptor, &address);
         if (status != XXEMUL_STATUS_OK) return status;
         cache->access = descriptor[5];
         cache->flags = descriptor[6] >> 4u;
-        if ((cache->access & 0x90u) != 0x90u || (segment_index == XXEMUL_X86_CS && (cache->access & 8u) == 0u) ||
+        if ((cache->access & 0x10u) == 0u || (segment_index == XXEMUL_X86_CS && (cache->access & 8u) == 0u) ||
             (segment_index == XXEMUL_X86_SS && (cache->access & 0x0au) != 2u) ||
             (segment_index != XXEMUL_X86_CS && segment_index != XXEMUL_X86_SS && (cache->access & 8u) != 0u && (cache->access & 2u) == 0u)) {
             return XXEMUL_STATUS_ADDRESS_FAULT;
         }
+        if ((cache->access & 0x80u) == 0u) {
+            emulator->dos_pending_segment_fault = UINT32_C(0x80000000) | ((segment_index == XXEMUL_X86_SS ? 12u : 11u) << 16u) | error;
+            return XXEMUL_STATUS_ADDRESS_FAULT;
+        }
+        emulator->dos_pending_segment_fault = 0u;
         cache->limit = xxemul_x86_dos_descriptor_limit(descriptor);
         cache->base = xxemul_x86_dos_descriptor_base(descriptor);
         cache->valid = 1u;
@@ -694,7 +704,10 @@ static xxemul_status xxemul_x86_dos_host_thunk(xxemul *emulator, uint8_t vector)
     status = xxemul_x86_dos_preflight_write(emulator, (uint32_t)flags_address, 2u);
     if (status != XXEMUL_STATUS_OK) return status;
 
+    /* Real mode only: in protected mode this thunk serves a reflected call. */
+    emulator->dos_int21_frame = vector == 0x21u && !(emulator->dos_cr0 & 1u) ? UINT32_C(0x10000) | (uint16_t)emulator->x86.gpr[XXEMUL_X86_RSP] : 0u;
     status = vector == 0x21u ? xxemul_msdos_interrupt(emulator, vector) : xxemul_bios_interrupt(emulator, vector);
+    emulator->dos_int21_frame = 0u;
     if (status != XXEMUL_STATUS_OK) return status;
     if (emulator->dos_context_transfer) return XXEMUL_STATUS_OK;
     /* The following IRET restores status from the saved return frame. */
@@ -779,7 +792,8 @@ static xxemul_status xxemul_x86_dos_interrupt_gate(xxemul *emulator, uint8_t vec
     if ((emulator->x86.flags & XXEMUL_X86_FLAG_VM) != 0u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     status = xxemul_x86_guest_memory(emulator, (uint64_t)emulator->dos_idtr_base + (uint32_t)vector * 8u, gate, sizeof(gate), XXEMUL_X86_ACCESS_SYSTEM);
     if (status != XXEMUL_STATUS_OK) return status;
-    if ((gate[5] & 0x97u) != 0x86u || gate[4] != 0u || (!hardware_fault && old_cpl > ((gate[5] >> 5u) & 3u))) return XXEMUL_STATUS_ADDRESS_FAULT;
+    /* Interrupt gates (type 6/14) and trap gates (type 7/15); a trap gate leaves IF set. */
+    if ((gate[5] & 0x96u) != 0x86u || (gate[4] & 0xe0u) != 0u || (!hardware_fault && old_cpl > ((gate[5] >> 5u) & 3u))) return XXEMUL_STATUS_ADDRESS_FAULT;
     width = (gate[5] & 8u) ? 4u : 2u;
     if (width == 2u && xxemul_x86_dos_u16(gate + 6u)) return XXEMUL_STATUS_ADDRESS_FAULT;
     return_frame = frame + (has_error_code ? width : 0u);
@@ -848,8 +862,109 @@ static xxemul_status xxemul_x86_dos_interrupt_gate(xxemul *emulator, uint8_t vec
     emulator->mode = (code_cache.flags & 4u) != 0u ? XXEMUL_MODE_X86_32 : XXEMUL_MODE_X86_16;
     emulator->x86.flags &= ~(XXEMUL_X86_FLAG_TF | XXEMUL_X86_FLAG_NT | XXEMUL_X86_FLAG_RF);
     /* DPMI 0.9 preserves the client's virtual IF on software INT 08h-FFh. */
-    if (!emulator->dos_dpmi_next_selector || hardware_fault || vector < 8u)
+    if ((gate[5] & 1u) == 0u && (!emulator->dos_dpmi_next_selector || hardware_fault || vector < 8u))
         emulator->x86.flags &= ~XXEMUL_X86_FLAG_IF;
+    *target_ip = code_offset;
+    return XXEMUL_STATUS_OK;
+}
+
+/* Far CALL or JMP through a 286 (type 4) or 386 (type 12) call gate. A CALL to a more
+ * privileged non-conforming segment switches to the TSS stack of the target level, pushes
+ * the caller's SS:ESP, copies the gate's parameter words and pushes CS:EIP; RETF with an
+ * outer privilege level undoes it. */
+static xxemul_status xxemul_x86_dos_call_gate(xxemul *emulator, const uint8_t *gate, uint16_t gate_selector, int is_call, uint32_t resume_ip, uint64_t *target_ip)
+{
+    uint8_t width = (gate[5] & 8u) ? 4u : 2u;
+    uint8_t params = gate[4] & 0x1fu;
+    uint16_t code_selector = xxemul_x86_dos_u16(gate + 2u);
+    uint32_t code_offset = xxemul_x86_dos_u16(gate) | (width == 4u ? (uint32_t)xxemul_x86_dos_u16(gate + 6u) << 16u : 0u);
+    uint8_t old_cpl = emulator->x86.segment[XXEMUL_X86_CS] & 3u;
+    uint8_t gate_dpl = (gate[5] >> 5u) & 3u;
+    uint8_t dpl, new_cpl;
+    xxemul_x86_segment_cache code_cache;
+    xxemul_x86_segment_cache stack_cache = emulator->dos_segments[XXEMUL_X86_SS];
+    uint16_t stack_selector = emulator->x86.segment[XXEMUL_X86_SS];
+    uint32_t stack_offset = (uint32_t)emulator->x86.gpr[XXEMUL_X86_RSP];
+    uint32_t old_stack_mask = (stack_cache.flags & 4u) != 0u ? UINT32_MAX : UINT16_MAX;
+    uint32_t stack_mask, frame_offset, frame_address;
+    uint8_t frame[8 + 4 * 31 + 8];
+    size_t frame_size;
+    size_t i;
+    int stack_switch;
+    xxemul_status status;
+
+    if ((gate[5] & 0x80u) == 0u || gate_dpl < old_cpl || gate_dpl < (gate_selector & 3u)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    status = xxemul_x86_decode_dos_segment(emulator, XXEMUL_X86_CS, code_selector, emulator->dos_ldtr_selector, emulator->dos_ldtr_base, emulator->dos_ldtr_limit,
+                                           &code_cache);
+    if (status != XXEMUL_STATUS_OK) return status;
+    dpl = (code_cache.access >> 5u) & 3u;
+    if (dpl > old_cpl || code_offset > code_cache.limit) return XXEMUL_STATUS_ADDRESS_FAULT;
+    new_cpl = (code_cache.access & 4u) != 0u ? old_cpl : dpl;
+    if (!is_call && new_cpl != old_cpl) return XXEMUL_STATUS_ADDRESS_FAULT;
+    stack_switch = is_call && new_cpl < old_cpl;
+    if (stack_switch) {
+        uint8_t stack_pointer[6];
+        uint8_t tss_descriptor[8];
+        uint32_t tss_descriptor_address;
+        int tss32 = xxemul_x86_dos_read_descriptor(emulator, emulator->dos_tr_selector, emulator->dos_ldtr_selector, emulator->dos_ldtr_base, emulator->dos_ldtr_limit,
+                                                   tss_descriptor, &tss_descriptor_address) != XXEMUL_STATUS_OK || (tss_descriptor[5] & 8u) != 0u;
+        uint32_t tss_offset = tss32 ? 4u + 8u * new_cpl : 2u + 4u * new_cpl;
+        if (emulator->dos_tr_selector == 0u || emulator->dos_tr_limit < tss_offset + (tss32 ? 5u : 3u)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        status = xxemul_x86_guest_memory(emulator, emulator->dos_tr_base + tss_offset, stack_pointer, tss32 ? 6u : 4u, XXEMUL_X86_ACCESS_SYSTEM);
+        if (status != XXEMUL_STATUS_OK) return status;
+        stack_offset = tss32 ? xxemul_x86_dos_u32(stack_pointer) : xxemul_x86_dos_u16(stack_pointer);
+        stack_selector = tss32 ? xxemul_x86_dos_u16(stack_pointer + 4u) : xxemul_x86_dos_u16(stack_pointer + 2u);
+        status = xxemul_x86_decode_dos_segment(emulator, XXEMUL_X86_SS, stack_selector, emulator->dos_ldtr_selector, emulator->dos_ldtr_base, emulator->dos_ldtr_limit,
+                                               &stack_cache);
+        if (status != XXEMUL_STATUS_OK) return status;
+        if ((stack_selector & 3u) != new_cpl || ((stack_cache.access >> 5u) & 3u) != new_cpl) return XXEMUL_STATUS_ADDRESS_FAULT;
+    }
+    stack_mask = (stack_cache.flags & 4u) != 0u ? UINT32_MAX : UINT16_MAX;
+    if (is_call) {
+        /* frame, lowest address first: EIP, CS, parameters, ESP, SS */
+        frame_size = (size_t)width * (2u + (stack_switch ? 2u + params : 0u));
+        if (width == 4u) {
+            xxemul_x86_dos_put_u32(frame, resume_ip);
+            xxemul_x86_dos_put_u32(frame + 4u, emulator->x86.segment[XXEMUL_X86_CS]);
+        } else {
+            xxemul_x86_dos_put_u16(frame, (uint16_t)resume_ip);
+            xxemul_x86_dos_put_u16(frame + 2u, emulator->x86.segment[XXEMUL_X86_CS]);
+        }
+        if (stack_switch) {
+            uint32_t old_address;
+            if (params != 0u) {
+                status = xxemul_x86_dos_stack_address(&emulator->dos_segments[XXEMUL_X86_SS], (uint32_t)emulator->x86.gpr[XXEMUL_X86_RSP] & old_stack_mask,
+                                                      (size_t)width * params, &old_address);
+                if (status != XXEMUL_STATUS_OK) return status;
+                status = xxemul_x86_guest_memory(emulator, old_address, frame + (size_t)width * 2u, (size_t)width * params, 0);
+                if (status != XXEMUL_STATUS_OK) return status;
+            }
+            i = (size_t)width * (2u + params);
+            if (width == 4u) {
+                xxemul_x86_dos_put_u32(frame + i, (uint32_t)emulator->x86.gpr[XXEMUL_X86_RSP]);
+                xxemul_x86_dos_put_u32(frame + i + 4u, emulator->x86.segment[XXEMUL_X86_SS]);
+            } else {
+                xxemul_x86_dos_put_u16(frame + i, (uint16_t)emulator->x86.gpr[XXEMUL_X86_RSP]);
+                xxemul_x86_dos_put_u16(frame + i + 2u, emulator->x86.segment[XXEMUL_X86_SS]);
+            }
+        }
+        frame_offset = (stack_offset - (uint32_t)frame_size) & stack_mask;
+        status = xxemul_x86_dos_stack_address(&stack_cache, frame_offset, frame_size, &frame_address);
+        if (status != XXEMUL_STATUS_OK) return status;
+        status = xxemul_x86_dos_preflight_write_access(emulator, frame_address, frame_size, new_cpl == 3u ? 0 : XXEMUL_X86_ACCESS_SYSTEM);
+        if (status != XXEMUL_STATUS_OK) return status;
+        status = xxemul_x86_guest_memory(emulator, frame_address, frame, frame_size, 1 | (new_cpl == 3u ? 0 : XXEMUL_X86_ACCESS_SYSTEM));
+        if (status != XXEMUL_STATUS_OK) return status;
+        if (stack_switch) {
+            emulator->x86.segment[XXEMUL_X86_SS] = stack_selector;
+            emulator->dos_segments[XXEMUL_X86_SS] = stack_cache;
+        }
+        emulator->x86.gpr[XXEMUL_X86_RSP] = stack_mask == UINT16_MAX ? (emulator->x86.gpr[XXEMUL_X86_RSP] & ~UINT64_C(0xffff)) | frame_offset : frame_offset;
+        if (stack_switch) emulator->x86.gpr[XXEMUL_X86_RSP] = frame_offset;
+    }
+    emulator->x86.segment[XXEMUL_X86_CS] = (uint16_t)((code_selector & ~3u) | new_cpl);
+    emulator->dos_segments[XXEMUL_X86_CS] = code_cache;
+    emulator->mode = (code_cache.flags & 4u) != 0u ? XXEMUL_MODE_X86_32 : XXEMUL_MODE_X86_16;
     *target_ip = code_offset;
     return XXEMUL_STATUS_OK;
 }
@@ -6203,7 +6318,8 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_INT3:
         case CDISASM_X86_NAME_INT:
             if (instruction.name_id == CDISASM_X86_NAME_INT3) {
-                if (emulator->debug_traps) {
+                /* In DOS, INT3 goes through vector 3 like real hardware (debuggers hook it there). */
+                if (emulator->debug_traps && !emulator->dos_mode) {
                     status = XXEMUL_STATUS_BREAKPOINT;
                     break;
                 }
@@ -6259,7 +6375,9 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     status = xxemul_x86_push_real_mode_interrupt_frame(emulator, next_ip);
                     if (status != XXEMUL_STATUS_OK) return status;
                     emulator->x86.gpr[XXEMUL_X86_RSP] = original_sp;
+                    emulator->dos_int21_frame = right == 0x21u ? UINT32_C(0x10000) | (uint16_t)(original_sp - 6u) : 0u;
                     status = right == 0x21u ? xxemul_msdos_interrupt(emulator, 0x21u) : xxemul_bios_interrupt(emulator, (uint8_t)right);
+                    emulator->dos_int21_frame = 0u;
                     break;
                 }
                 if (vector_offset != 0u || vector_segment != 0u || right == 0x21u) {
@@ -6843,6 +6961,10 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 if (type == 9u || type == 11u) {
                     if (instruction.name_id != CDISASM_X86_NAME_JMP_FAR) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
                     status = xxemul_x86_dos_task_jump(emulator, (uint16_t)right, (uint32_t)next_ip, &next_ip);
+                    break;
+                }
+                if (type == 4u || type == 12u) {
+                    status = xxemul_x86_dos_call_gate(emulator, descriptor, (uint16_t)right, instruction.name_id == CDISASM_X86_NAME_CALL_FAR, (uint32_t)next_ip, &next_ip);
                     break;
                 }
             }

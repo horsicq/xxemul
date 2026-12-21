@@ -29,7 +29,7 @@ static xxemul_status read_dos_fcb_byte(void *context, size_t offset, uint8_t *by
 {
     struct dos_fcb_input *input = context;
     if (offset >= 0x10000u) return XXEMUL_STATUS_ADDRESS_FAULT;
-    uint64_t address = xxemul_dos_physical(input->emulator, input->segment, (uint16_t)(input->offset + offset));
+    uint64_t address = xxemul_dos_guest_address(input->emulator, input->segment, (uint16_t)(input->offset + offset));
     return xxemul_read_memory(input->emulator, address, byte, 1u);
 }
 
@@ -42,13 +42,13 @@ static xxemul_status xxemul_dos_parse_fcb(xxemul *emulator)
     uint8_t fcb[16], result;
     size_t consumed;
     for (size_t i = 0u; i < sizeof(fcb); ++i) {
-        xxemul_status status = xxemul_read_memory(emulator, xxemul_dos_physical(emulator, es, (uint16_t)(di + i)), fcb + i, 1u);
+        xxemul_status status = xxemul_read_memory(emulator, xxemul_dos_guest_address(emulator, es, (uint16_t)(di + i)), fcb + i, 1u);
         if (status != XXEMUL_STATUS_OK) return status;
     }
     xxemul_status status = xxemul_dos_fcb_parse(read_dos_fcb_byte, &input, (uint8_t)state->gpr[XXEMUL_X86_RAX], fcb, &consumed, &result);
     if (status != XXEMUL_STATUS_OK) return status;
     for (size_t i = 0u; i < sizeof(fcb); ++i) {
-        status = xxemul_write_memory(emulator, xxemul_dos_physical(emulator, es, (uint16_t)(di + i)), fcb + i, 1u);
+        status = xxemul_write_memory(emulator, xxemul_dos_guest_address(emulator, es, (uint16_t)(di + i)), fcb + i, 1u);
         if (status != XXEMUL_STATUS_OK) return status;
     }
     state->gpr[XXEMUL_X86_RSI] = (state->gpr[XXEMUL_X86_RSI] & ~UINT64_C(0xffff)) | (uint16_t)(input.offset + consumed);
@@ -332,7 +332,7 @@ static xxemul_status xxemul_dos_output_string(xxemul *emulator)
     uint32_t count;
 
     for (count = 0u; count < 0x10000u; ++count, ++offset) {
-        uint8_t character = emulator->region_data[xxemul_dos_linear(segment, offset)];
+        uint8_t character = emulator->region_data[xxemul_dos_guest_address(emulator, segment, offset)];
         if (character == '$') {
             emulator->x86.gpr[XXEMUL_X86_RAX] = (emulator->x86.gpr[XXEMUL_X86_RAX] & ~UINT64_C(0xff)) | '$';
             return XXEMUL_STATUS_OK;
@@ -342,24 +342,68 @@ static xxemul_status xxemul_dos_output_string(xxemul *emulator)
     return XXEMUL_STATUS_ADDRESS_FAULT;
 }
 
-static xxemul_status xxemul_dos_write_handle(xxemul *emulator)
+/* stream 1 = standard output, 2 = standard error. */
+static xxemul_status xxemul_dos_write_handle(xxemul *emulator, uint16_t stream)
 {
-    uint16_t handle = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX];
     uint16_t count = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX];
     uint16_t offset = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
     uint16_t segment = emulator->x86.segment[XXEMUL_X86_DS];
+    uint16_t handle = stream;
     uint32_t index;
 
-    if (handle != 1u && handle != 2u) {
-        xxemul_dos_set_ax(emulator, 6u);
-        emulator->x86.flags |= XXEMUL_DOS_CF;
-        return XXEMUL_STATUS_OK;
-    }
     for (index = 0u; index < count; ++index) {
-        uint8_t character = emulator->region_data[xxemul_dos_linear(segment, (uint16_t)(offset + index))];
+        uint8_t character = emulator->region_data[xxemul_dos_guest_address(emulator, segment, (uint16_t)(offset + index))];
         xxemul_video_putc_stream(emulator, handle, character);
     }
     xxemul_dos_set_ax(emulator, count);
+    emulator->x86.flags &= ~XXEMUL_DOS_CF;
+    return XXEMUL_STATUS_OK;
+}
+
+/* AH=3Fh on CON in cooked mode: one line from the keyboard, echoed, ending CR LF. */
+static xxemul_status xxemul_dos_read_console(xxemul *emulator)
+{
+    uint16_t count = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX];
+    uint16_t offset = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
+    uint16_t segment = emulator->x86.segment[XXEMUL_X86_DS];
+    uint16_t length = 0u;
+    unsigned index;
+    int complete = emulator->key_count == 32u;
+
+    if (count == 0u) {
+        xxemul_dos_set_ax(emulator, 0u);
+        emulator->x86.flags &= ~XXEMUL_DOS_CF;
+        return XXEMUL_STATUS_OK;
+    }
+    for (index = 0u; index < emulator->key_count && !complete; ++index)
+        if ((uint8_t)emulator->key_queue[(emulator->key_head + index) % 32u] == '\r') complete = 1;
+    if (!complete) return XXEMUL_STATUS_INPUT_REQUIRED;
+    while (emulator->key_count) {
+        uint8_t character = (uint8_t)emulator->key_queue[emulator->key_head];
+        emulator->key_head = (uint8_t)((emulator->key_head + 1u) % 32u);
+        --emulator->key_count;
+        if (character == '\r') {
+            xxemul_video_putc_stream(emulator, 1u, '\r');
+            xxemul_video_putc_stream(emulator, 1u, '\n');
+            if (length < count) emulator->region_data[xxemul_dos_guest_address(emulator, segment, (uint16_t)(offset + length++))] = '\r';
+            if (length < count) emulator->region_data[xxemul_dos_guest_address(emulator, segment, (uint16_t)(offset + length++))] = '\n';
+            break;
+        }
+        if (character == 0u) continue; /* extended keys are not line input */
+        if (character == 8u) {
+            if (length) {
+                --length;
+                xxemul_video_putc_stream(emulator, 1u, 8u);
+                xxemul_video_putc_stream(emulator, 1u, ' ');
+                xxemul_video_putc_stream(emulator, 1u, 8u);
+            }
+            continue;
+        }
+        if (length + 2u > count) continue; /* DOS keeps room for CR LF and drops the rest */
+        xxemul_video_putc_stream(emulator, 1u, character);
+        emulator->region_data[xxemul_dos_guest_address(emulator, segment, (uint16_t)(offset + length++))] = character;
+    }
+    xxemul_dos_set_ax(emulator, length);
     emulator->x86.flags &= ~XXEMUL_DOS_CF;
     return XXEMUL_STATUS_OK;
 }
@@ -400,7 +444,7 @@ static xxemul_status xxemul_dos_truename(xxemul *emulator)
     uint16_t error;
 
     for (source_size = 0u; source_size < sizeof(source); ++source_size) {
-        uint32_t address = xxemul_dos_linear(input_segment, (uint16_t)(input_offset + source_size));
+        uint32_t address = xxemul_dos_guest_address(emulator, input_segment, (uint16_t)(input_offset + source_size));
 
         if (xxemul_read_memory(emulator, address, &source[source_size], 1u) != XXEMUL_STATUS_OK) {
             xxemul_dos_result(emulator, 3u, 1);
@@ -418,7 +462,7 @@ static xxemul_status xxemul_dos_truename(xxemul *emulator)
         return XXEMUL_STATUS_OK;
     }
     for (index = 0u; index < result_size; ++index) {
-        uint32_t address = xxemul_dos_linear(output_segment, (uint16_t)(output_offset + index));
+        uint32_t address = xxemul_dos_guest_address(emulator, output_segment, (uint16_t)(output_offset + index));
 
         if (xxemul_read_memory(emulator, address, &probe, 1u) != XXEMUL_STATUS_OK) {
             xxemul_dos_result(emulator, 3u, 1);
@@ -426,7 +470,7 @@ static xxemul_status xxemul_dos_truename(xxemul *emulator)
         }
     }
     for (index = 0u; index < result_size; ++index) {
-        uint32_t address = xxemul_dos_linear(output_segment, (uint16_t)(output_offset + index));
+        uint32_t address = xxemul_dos_guest_address(emulator, output_segment, (uint16_t)(output_offset + index));
 
         if (xxemul_write_memory(emulator, address, result + index, 1u) != XXEMUL_STATUS_OK) {
             xxemul_dos_result(emulator, 3u, 1);
@@ -444,6 +488,7 @@ static xxemul_status xxemul_msdos_interrupt_inner(xxemul *emulator, uint8_t vect
     xxemul_status status;
 
     if (vector == 0x20u) {
+        if (xxemul_dos_files_end_psp(emulator, 0u, &status)) return status;
         if (xxemul_dos_files_return_to_parent(emulator, 0u, &status)) return status;
         emulator->exit_code = 0u;
         emulator->halted = 1;
@@ -466,11 +511,13 @@ static xxemul_status xxemul_msdos_interrupt_inner(xxemul *emulator, uint8_t vect
     function = xxemul_dos_ah(emulator);
     switch (function) {
         case 0x00u:
+            if (xxemul_dos_files_end_psp(emulator, 0u, &status)) return status;
             if (xxemul_dos_files_return_to_parent(emulator, 0u, &status)) return status;
             emulator->exit_code = 0u;
             emulator->halted = 1;
             return XXEMUL_STATUS_HALTED;
         case 0x4cu:
+            if (xxemul_dos_files_end_psp(emulator, (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX], &status)) return status;
             if (xxemul_dos_files_return_to_parent(emulator, (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX], &status)) return status;
             emulator->exit_code = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
             emulator->halted = 1;
@@ -552,9 +599,12 @@ static xxemul_status xxemul_msdos_interrupt_inner(xxemul *emulator, uint8_t vect
         case 0x1au:
             emulator->dos_dta_segment = emulator->x86.segment[XXEMUL_X86_DS];
             emulator->dos_dta_offset = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
+            emulator->dos_dta_selector = (uint8_t)xxemul_dpmi_client_active(emulator);
             break;
         case 0x25u: {
             uint8_t interrupt = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
+            /* A DPMI client in protected mode sets its protected-mode vector, as DPMI 0205h does. */
+            if (xxemul_dpmi_client_active(emulator)) return xxemul_dpmi_dos_vector(emulator, 1);
             uint8_t *entry = emulator->region_data + (size_t)interrupt * 4u;
             xxemul_dos_write_word(entry, (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX]);
             xxemul_dos_write_word(entry + 2u, emulator->x86.segment[XXEMUL_X86_DS]);
@@ -575,11 +625,21 @@ static xxemul_status xxemul_msdos_interrupt_inner(xxemul *emulator, uint8_t vect
         case 0x28u: return xxemul_dos_files_interrupt(emulator, function);
         case 0x29u: return xxemul_dos_parse_fcb(emulator);
         case 0x2fu:
-            emulator->x86.segment[XXEMUL_X86_ES] = emulator->dos_dta_segment;
+            if (xxemul_dpmi_client_active(emulator)) {
+                /* A selector: the client's own, or a shared alias for a real-mode DTA. */
+                uint16_t selector = emulator->dos_dta_selector ? emulator->dos_dta_segment : xxemul_dpmi_segment_selector(emulator, emulator->dos_dta_segment);
+                if (!selector || xxemul_x86_load_segment(emulator, XXEMUL_X86_ES, selector) != XXEMUL_STATUS_OK) {
+                    xxemul_dos_result(emulator, 8u, 1);
+                    return XXEMUL_STATUS_OK;
+                }
+            } else {
+                emulator->x86.segment[XXEMUL_X86_ES] = emulator->dos_dta_segment;
+            }
             xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, emulator->dos_dta_offset);
             break;
         case 0x35u: {
             uint8_t interrupt = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
+            if (xxemul_dpmi_client_active(emulator)) return xxemul_dpmi_dos_vector(emulator, 0);
             const uint8_t *entry = emulator->region_data + (size_t)interrupt * 4u;
             xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, xxemul_dos_read_word(entry));
             emulator->x86.segment[XXEMUL_X86_ES] = xxemul_dos_read_word(entry + 2u);
@@ -608,8 +668,11 @@ static xxemul_status xxemul_msdos_interrupt_inner(xxemul *emulator, uint8_t vect
             xxemul_dos_result(emulator, 8u, 0);
             return XXEMUL_STATUS_OK;
         }
+        case 0x26u:
+        case 0x55u:
         case 0x44u:
-        case 0x45u: return xxemul_dos_files_interrupt(emulator, function);
+        case 0x45u:
+        case 0x46u: return xxemul_dos_files_interrupt(emulator, function);
         case 0x48u: return xxemul_dos_memory_allocate(emulator);
         case 0x58u:
             if ((uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX] == 0u) {
@@ -629,7 +692,6 @@ static xxemul_status xxemul_msdos_interrupt_inner(xxemul *emulator, uint8_t vect
         case 0x3cu:
         case 0x3du:
         case 0x3eu:
-        case 0x3fu:
         case 0x41u:
         case 0x42u:
         case 0x43u:
@@ -640,8 +702,31 @@ static xxemul_status xxemul_msdos_interrupt_inner(xxemul *emulator, uint8_t vect
         case 0x5bu:
         case 0x67u:
         case 0x6cu: return xxemul_dos_files_interrupt(emulator, function);
-        case 0x40u: return (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX] <= 2u ? xxemul_dos_write_handle(emulator) : xxemul_dos_files_interrupt(emulator, function);
-        case 0x50u: emulator->psp_segment = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX]; break;
+        case 0x3fu:
+        case 0x40u: {
+            /* Standard devices: CON (0..2), AUX (3), PRN (4); anything else is a file. */
+            int standard = xxemul_dos_files_standard(emulator, (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX]);
+            if (standard < 0) return xxemul_dos_files_interrupt(emulator, function);
+            if (function == 0x40u) {
+                if (standard <= 2) return xxemul_dos_write_handle(emulator, standard == 2 ? 2u : 1u);
+                xxemul_dos_set_ax(emulator, (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX]);
+                emulator->x86.flags &= ~XXEMUL_DOS_CF;
+                return XXEMUL_STATUS_OK;
+            }
+            if (standard <= 2) return xxemul_dos_read_console(emulator);
+            xxemul_dos_set_ax(emulator, 0u);
+            emulator->x86.flags &= ~XXEMUL_DOS_CF;
+            return XXEMUL_STATUS_OK;
+        }
+        case 0x50u:
+            /* A DPMI client passes the PSP as a selector. */
+            if (xxemul_dpmi_client_active(emulator)) {
+                uint16_t segment;
+                if (xxemul_dpmi_selector_segment(emulator, (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX], &segment)) emulator->psp_segment = segment;
+                break;
+            }
+            emulator->psp_segment = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX];
+            break;
         case 0x52u: {
             uint16_t segment;
             uint16_t offset;
@@ -649,12 +734,27 @@ static xxemul_status xxemul_msdos_interrupt_inner(xxemul *emulator, uint8_t vect
             if (!xxemul_dos_files_list_of_lists(emulator, &segment, &offset)) {
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             }
-            emulator->x86.segment[XXEMUL_X86_ES] = segment;
+            if (xxemul_dpmi_client_active(emulator)) {
+                uint16_t selector = xxemul_dpmi_segment_selector(emulator, segment);
+                if (!selector || xxemul_x86_load_segment(emulator, XXEMUL_X86_ES, selector) != XXEMUL_STATUS_OK) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            } else {
+                emulator->x86.segment[XXEMUL_X86_ES] = segment;
+            }
             xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, offset);
             break;
         }
         case 0x51u:
-        case 0x62u: xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, emulator->psp_segment); break;
+        case 0x62u:
+            /* DPMI 0.9: in protected mode the PSP comes back as a selector. */
+            if (xxemul_dpmi_client_active(emulator)) {
+                uint16_t selector = xxemul_dpmi_segment_selector(emulator, emulator->psp_segment);
+                if (selector) {
+                    xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, selector);
+                    break;
+                }
+            }
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, emulator->psp_segment);
+            break;
         case 0x0au: {
             status = xxemul_dos_buffered_input(emulator);
             if (status != XXEMUL_STATUS_OK) return status;
@@ -697,7 +797,43 @@ xxemul_status xxemul_msdos_interrupt(xxemul *emulator, uint8_t vector)
     uint16_t cx = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX], dx = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
     xxemul_status status;
     if (trace < 0) trace = getenv("XXEMUL_DOS_TRACE") != NULL;
-    status = xxemul_msdos_interrupt_inner(emulator, vector);
+    if (vector == 0x21u) emulator->dos_program_renamable = 0;
+    if (vector == 0x21u && !(emulator->dos_cr0 & 1u) && !emulator->dos_dpmi_real_call) xxemul_dos_files_note_call(emulator);
+    if (trace && vector == 0x21u) {
+        unsigned function = ax >> 8u;
+        /* The name of calls that take an ASCIIZ path at DS:DX (DS:SI for 6Ch). */
+        if (function == 0x39u || function == 0x3au || function == 0x3bu || function == 0x3cu || function == 0x3du || function == 0x41u ||
+            function == 0x43u || function == 0x4bu || function == 0x4eu || function == 0x5au || function == 0x5bu || function == 0x6cu) {
+            uint64_t at = (uint64_t)emulator->dos_segments[XXEMUL_X86_DS].base + (function == 0x6cu ? (uint16_t)emulator->x86.gpr[XXEMUL_X86_RSI] : dx);
+            char name[96];
+            size_t n = 0u;
+            while (n + 1u < sizeof(name) && at + n < emulator->region_size && emulator->region_data[at + n]) {
+                uint8_t c = emulator->region_data[at + n];
+                name[n++] = (char)(c >= 32u && c < 127u ? c : '?');
+            }
+            name[n] = 0;
+            fprintf(stderr, "[dos] name \"%s\"\n", name);
+        }
+        if (function == 0x52u || function == 0x49u || getenv("XXEMUL_DOS_TRACE_MCB")) {
+            /* The memory chain as programs see it from the List of Lists. */
+            uint16_t mcb = xxemul_dos_files_mcb_head(emulator);
+            unsigned guard = 0u;
+            fprintf(stderr, "[dos] mcb head word %04x:", (unsigned)(emulator->region_data[0x7200] | (emulator->region_data[0x7201] << 8)));
+            while (guard++ < 64u && ((uint32_t)mcb << 4u) + 16u <= emulator->region_size) {
+                const uint8_t *m = emulator->region_data + ((uint32_t)mcb << 4u);
+                fprintf(stderr, " %04x:%c/%04x/%04x", mcb, m[0] >= 32u && m[0] < 127u ? m[0] : '?', (unsigned)(m[1] | (m[2] << 8)), (unsigned)(m[3] | (m[4] << 8)));
+                if (m[0] != 'M') break;
+                mcb = (uint16_t)(mcb + 1u + (m[3] | (m[4] << 8)));
+            }
+            fprintf(stderr, "\n");
+        }
+    }
+    {
+        uint16_t saved[6];
+        memcpy(saved, emulator->x86.segment, sizeof(saved));
+        status = xxemul_msdos_interrupt_inner(emulator, vector);
+        xxemul_dos_refresh_segments(emulator, saved);
+    }
     if (trace && vector == 0x21u)
         fprintf(stderr, "[dos] int21 ax=%04x bx=%04x cx=%04x dx=%04x ds=%04x es=%04x -> ax=%04x bx=%04x cf=%u status=%d\n", ax, bx, cx, dx,
                 (unsigned)emulator->x86.segment[XXEMUL_X86_DS], (unsigned)emulator->x86.segment[XXEMUL_X86_ES],

@@ -21,6 +21,9 @@ void xxemul_dos_init_default_fcbs(xxemul *emulator, const uint16_t tail_offsets[
 
 /* Internal INT 21h handle-service entry point. */
 xxemul_status xxemul_dos_files_interrupt(xxemul *emulator, uint8_t function);
+int xxemul_dos_files_standard(xxemul *emulator, uint16_t handle);
+void xxemul_dos_files_note_call(xxemul *emulator);
+int xxemul_dos_files_end_psp(xxemul *emulator, uint8_t code, xxemul_status *status);
 /* AH=0Ah line input: retain a partial line when the CPU retries the interrupt
  * after XXEMUL_STATUS_INPUT_REQUIRED. A CR completes the bounded guest buffer. */
 xxemul_status xxemul_dos_buffered_input(xxemul *emulator);

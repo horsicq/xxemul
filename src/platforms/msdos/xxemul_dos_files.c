@@ -64,7 +64,27 @@ typedef struct dos_handle {
     uint8_t sft;
     uint8_t drive;
     uint16_t owner;
+    /* Nonzero for a standard device: 1 + its system file (0..2 CON, 3 AUX, 4 PRN).
+     * Such an entry has no host device; it can be duplicated, forced and closed. */
+    uint8_t standard;
 } dos_handle;
+
+static int dos_handle_open(const dos_handle *handle)
+{
+    return handle->device != NULL || handle->standard != 0u;
+}
+
+static void dos_standard_handles(dos_handle *handles)
+{
+    unsigned index;
+    for (index = 0u; index < 5u; ++index) {
+        memset(&handles[index], 0, sizeof(handles[index]));
+        handles[index].standard = (uint8_t)(index + 1u);
+        handles[index].sft = (uint8_t)index;
+        handles[index].access = 2u;
+        handles[index].device_info = index == 4u ? 0xa0c0u : index == 3u ? 0x80c0u : 0x80d3u;
+    }
+}
 
 typedef struct dos_search {
     uint32_t dta;
@@ -87,16 +107,22 @@ typedef struct dos_temp_attributes {
 } dos_temp_attributes;
 
 typedef struct dos_parent {
+    uint16_t process_psp;
     xxemul_x86_state state;
     xxemul_x86_segment_cache segments[6];
     xxemul_mode mode;
     uint16_t psp, dta_segment, dta_offset;
+    uint8_t dta_selector;
     uint8_t vectors[12];
     dos_handle handles[DOS_MAX_HANDLES];
     dos_search *searches;
     uint32_t input_buffer;
     uint8_t input_count, input_pending, flush_pending, flush_function;
     uint16_t flush_cs, flush_ip, flush_ds, flush_dx;
+    /* CPU tables of the parent: a child that became the DPMI client leaves protected mode on exit. */
+    uint32_t cr0, gdtr_base, idtr_base, ldtr_base, ldtr_limit, tr_base, tr_limit;
+    uint16_t gdtr_limit, idtr_limit, ldtr_selector, tr_selector;
+    uint8_t dpmi_prepared;
 } dos_parent;
 
 typedef struct dos_drive {
@@ -107,6 +133,14 @@ typedef struct dos_drive {
 typedef struct dos_session {
     xxemul *emulator;
     dos_drive drives[DOS_DRIVE_COUNT];
+    char program_host[DOS_MAX_PATH]; /* the started program's host path */
+    uint16_t process_psp;            /* the PSP EXEC (or the start) made for the running program */
+    /* What DOS keeps at PSP:2Eh: each PSP's registers at its last real-mode INT 21h. */
+    struct {
+        uint16_t psp, ax, bx, cx, dx, si, di, bp, ds, es, ss, frame;
+    } calls[16];
+    uint8_t call_next;
+    uint8_t program_on_drive;        /* its environment name lies on a mounted drive */
     uint8_t current_drive;
     dos_handle handles[DOS_MAX_HANDLES];
     dos_fcb_file fcb_files[DOS_MAX_FCB_FILES];
@@ -194,14 +228,15 @@ static int dos_drop_handle(dos_session *session, unsigned handle)
     xx_io_device *device = session->handles[handle].device;
     unsigned i, level;
     session->handles[handle].device = NULL;
+    session->handles[handle].standard = 0u;
     free(session->handles[handle].host_path);
     session->handles[handle].host_path = NULL;
     session->handles[handle].no_inherit = 0;
     if (!device) return 0;
-    for (i = 5u; i < DOS_MAX_HANDLES; ++i)
+    for (i = 0u; i < DOS_MAX_HANDLES; ++i)
         if (session->handles[i].device == device) return 0;
     for (level = 0; level < session->depth; ++level)
-        for (i = 5u; i < DOS_MAX_HANDLES; ++i)
+        for (i = 0u; i < DOS_MAX_HANDLES; ++i)
             if (session->parents[level].handles[i].device == device) return 0;
     return xx_io_close(device);
 }
@@ -223,10 +258,10 @@ static uint16_t dos_free_sft(const dos_session *session)
     unsigned index, i, level;
     for (index = 5u; index < DOS_MAX_HANDLES; ++index) {
         int used = 0;
-        for (i = 5u; i < DOS_MAX_HANDLES; ++i)
+        for (i = 0u; i < DOS_MAX_HANDLES; ++i)
             if (session->handles[i].device && session->handles[i].sft == index) used = 1;
         for (level = 0; level < session->depth; ++level)
-            for (i = 5u; i < DOS_MAX_HANDLES; ++i)
+            for (i = 0u; i < DOS_MAX_HANDLES; ++i)
                 if (session->parents[level].handles[i].device && session->parents[level].handles[i].sft == index) used = 1;
         if (!used) return (uint16_t)index;
     }
@@ -280,8 +315,8 @@ static uint16_t dos_free_handle(const xxemul *emulator, const dos_session *sessi
 {
     uint16_t count = dos_jft_count(emulator);
     uint16_t handle;
-    for (handle = 5u; handle < count; ++handle) {
-        if (session->handles[handle].device == NULL) return handle;
+    for (handle = 0u; handle < count; ++handle) {
+        if (!dos_handle_open(&session->handles[handle])) return handle;
     }
     return DOS_MAX_HANDLES;
 }
@@ -299,7 +334,7 @@ static int dos_guest_name_segment(xxemul *emulator, uint16_t segment, uint16_t o
     size_t index;
 
     for (index = 0u; index + 1u < capacity; ++index) {
-        uint8_t c = emulator->region_data[xxemul_dos_linear(segment, (uint16_t)(offset + index))];
+        uint8_t c = emulator->region_data[xxemul_dos_guest_address(emulator, segment, (uint16_t)(offset + index))];
         buffer[index] = (char)c;
         if (c == 0u) {
             return index != 0u;
@@ -490,16 +525,45 @@ static uint16_t dos_open_file(xxemul *emulator, dos_session *session, int creati
     return error;
 }
 
+static uint16_t dos_copy_handle(xxemul *emulator, dos_session *session, uint16_t source, uint16_t destination);
+
 static uint16_t dos_duplicate_file(xxemul *emulator, dos_session *session)
 {
     uint16_t source = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX];
     uint16_t destination;
-    dos_handle duplicate;
-    size_t path_size;
 
-    if (!session || source < 5u || source >= dos_jft_count(emulator) || !session->handles[source].device) return 6u;
+    if (!session || source >= dos_jft_count(emulator) || !dos_handle_open(&session->handles[source])) return 6u;
     destination = dos_free_handle(emulator, session);
     if (destination == DOS_MAX_HANDLES) return 4u;
+    return dos_copy_handle(emulator, session, source, destination);
+}
+
+/* AH=46h: BX's open description also under CX, closing CX first. */
+static uint16_t dos_force_duplicate(xxemul *emulator, dos_session *session)
+{
+    uint16_t source = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX];
+    uint16_t destination = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX];
+    uint16_t count = dos_jft_count(emulator);
+    uint16_t error;
+
+    if (!session || source >= count || destination >= count || !dos_handle_open(&session->handles[source])) return 6u;
+    if (source == destination) {
+        dos_result(emulator, 0x4600u, 0);
+        return 0u;
+    }
+    if (dos_handle_open(&session->handles[destination])) {
+        dos_drop_handle(session, destination);
+        dos_set_jft_entry(emulator, destination, 0xffu);
+    }
+    error = dos_copy_handle(emulator, session, source, destination);
+    if (!error) dos_result(emulator, 0x4600u, 0);
+    return error;
+}
+
+static uint16_t dos_copy_handle(xxemul *emulator, dos_session *session, uint16_t source, uint16_t destination)
+{
+    dos_handle duplicate;
+    size_t path_size;
 
     /* A new job-table entry refers to the same system file and cursor.
      * Each handle owns its path string, as with EXEC inheritance. */
@@ -510,6 +574,7 @@ static uint16_t dos_duplicate_file(xxemul *emulator, dos_session *session)
         if (!duplicate.host_path) return 8u;
         memcpy(duplicate.host_path, session->handles[source].host_path, path_size);
     }
+    duplicate.no_inherit = 0u;
     session->handles[destination] = duplicate;
     dos_set_jft_entry(emulator, destination, duplicate.sft);
     dos_sft_update(emulator, session, destination);
@@ -670,7 +735,7 @@ static uint16_t dos_create_temporary(xxemul *emulator, dos_session *session)
             entry->next = session->temp_attributes;
             session->temp_attributes = entry;
         }
-        for (i = 0; i <= (size_t)count; ++i) emulator->region_data[xxemul_dos_linear(segment, (uint16_t)(offset + i))] = (uint8_t)guest[i];
+        for (i = 0; i <= (size_t)count; ++i) emulator->region_data[xxemul_dos_guest_address(emulator, segment, (uint16_t)(offset + i))] = (uint8_t)guest[i];
         dos_sft_update(emulator, session, handle);
         return 0u;
     }
@@ -812,13 +877,13 @@ static void dos_sft_fill(xxemul *emulator, const dos_session *session, uint16_t 
     if (session == NULL) {
         return;
     }
-    for (index = 5u; index < DOS_MAX_HANDLES; ++index)
+    for (index = 0u; index < DOS_MAX_HANDLES; ++index)
         if (session->handles[index].device && session->handles[index].sft == handle) {
             file = &session->handles[index];
             ++references;
         }
     for (level = 0; level < session->depth; ++level)
-        for (index = 5u; index < DOS_MAX_HANDLES; ++index)
+        for (index = 0u; index < DOS_MAX_HANDLES; ++index)
             if (session->parents[level].handles[index].device && session->parents[level].handles[index].sft == handle) {
                 if (!file) file = &session->parents[level].handles[index];
                 ++references;
@@ -871,7 +936,12 @@ static void dos_sft_fill(xxemul *emulator, const dos_session *session, uint16_t 
 
 static void dos_sft_update(xxemul *emulator, const dos_session *session, uint16_t handle)
 {
-    dos_sft_fill(emulator, session, handle < 5u || !session ? handle : session->handles[handle].sft);
+    if (!session) {
+        if (handle < 5u) dos_sft_fill(emulator, session, handle);
+        return;
+    }
+    /* A closed handle keeps its old SFT index: refresh that entry too, so its reference count drops. */
+    dos_sft_fill(emulator, session, session->handles[handle].sft);
 }
 
 static void dos_kernel_initialize(xxemul *emulator, dos_session *session)
@@ -991,9 +1061,15 @@ static uint16_t dos_search_add(const dos_session *session, dos_search *search, c
     return 0u;
 }
 
+static uint32_t dos_dta_linear(xxemul *emulator, uint16_t offset)
+{
+    return emulator->dos_dta_selector ? xxemul_dos_guest_address(emulator, emulator->dos_dta_segment, offset)
+                                      : xxemul_dos_linear(emulator->dos_dta_segment, offset);
+}
+
 static uint16_t dos_find_next(xxemul *emulator, dos_session *session)
 {
-    uint32_t dta = xxemul_dos_linear(emulator->dos_dta_segment, emulator->dos_dta_offset);
+    uint32_t dta = dos_dta_linear(emulator, emulator->dos_dta_offset);
     dos_search *search;
     if (!session) return 18u;
     for (search = session->searches; search; search = search->next)
@@ -1010,7 +1086,7 @@ static uint16_t dos_find_first(xxemul *emulator, dos_session *session)
     char guest[DOS_MAX_GUEST_PATH], directory[DOS_MAX_PATH], *name, *cursor;
     uint8_t pattern[11];
     uint16_t error = 0u, attributes = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX];
-    uint32_t dta = xxemul_dos_linear(emulator->dos_dta_segment, emulator->dos_dta_offset);
+    uint32_t dta = dos_dta_linear(emulator, emulator->dos_dta_offset);
     dos_search *search, **link;
     unsigned searches = 0u;
     if (!session || !dos_guest_name(emulator, guest, sizeof(guest))) return 3u;
@@ -1100,7 +1176,7 @@ static uint16_t dos_rename_file(xxemul *emulator, dos_session *session)
     tables[0] = session->handles;
     for (level = 0; level < session->depth; ++level) tables[level + 1u] = session->parents[level].handles;
     for (level = 0; level <= session->depth && !error; ++level)
-        for (i = 5u; i < DOS_MAX_HANDLES; ++i)
+        for (i = 0u; i < DOS_MAX_HANDLES; ++i)
             if (tables[level][i].host_path && !strcmp(tables[level][i].host_path, old_path)) {
                 replacements[level][i] = (char *)malloc(strlen(new_path) + 1u);
                 if (!replacements[level][i]) {
@@ -1116,7 +1192,7 @@ static uint16_t dos_rename_file(xxemul *emulator, dos_session *session)
             if (!strcmp(entry->path, old_path)) strcpy(entry->path, new_path);
     }
     for (level = 0; level <= session->depth; ++level)
-        for (i = 5u; i < DOS_MAX_HANDLES; ++i)
+        for (i = 0u; i < DOS_MAX_HANDLES; ++i)
             if (replacements[level][i]) {
                 if (!error) {
                     free(tables[level][i].host_path);
@@ -1139,7 +1215,7 @@ static uint16_t dos_transfer(xxemul *emulator, dos_session *session, int writing
     ssize_t transferred;
     size_t index;
 
-    if (session == NULL || handle < 5u || handle >= DOS_MAX_HANDLES || session->handles[handle].device == NULL) {
+    if (session == NULL || handle >= DOS_MAX_HANDLES || session->handles[handle].device == NULL) {
         return 6u;
     }
     if ((writing && session->handles[handle].access == 0u) || (!writing && session->handles[handle].access == 1u)) {
@@ -1171,14 +1247,14 @@ static uint16_t dos_transfer(xxemul *emulator, dos_session *session, int writing
     }
     if (writing) {
         for (index = 0u; index < count; ++index) {
-            buffer[index] = emulator->region_data[xxemul_dos_linear(segment, (uint16_t)(offset + index))];
+            buffer[index] = emulator->region_data[xxemul_dos_guest_address(emulator, segment, (uint16_t)(offset + index))];
         }
         transferred = xx_io_write(device, buffer, count);
     } else {
         transferred = xx_io_read(device, buffer, count);
         if (transferred > 0) {
             for (index = 0u; index < (size_t)transferred; ++index) {
-                emulator->region_data[xxemul_dos_linear(segment, (uint16_t)(offset + index))] = buffer[index];
+                emulator->region_data[xxemul_dos_guest_address(emulator, segment, (uint16_t)(offset + index))] = buffer[index];
             }
         }
     }
@@ -1200,7 +1276,14 @@ static uint16_t dos_seek(xxemul *emulator, dos_session *session)
     int64_t position;
     xx_io_device *device;
 
-    if (session == NULL || handle < 5u || handle >= DOS_MAX_HANDLES || session->handles[handle].device == NULL) {
+    if (session != NULL && handle < DOS_MAX_HANDLES && session->handles[handle].standard) {
+        /* A character device has no position. */
+        if (origin > 2u) return 1u;
+        xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, 0u);
+        dos_result(emulator, 0u, 0);
+        return 0u;
+    }
+    if (session == NULL || handle >= DOS_MAX_HANDLES || session->handles[handle].device == NULL) {
         return 6u;
     }
     if (origin > 2u) {
@@ -1281,7 +1364,7 @@ static const char *dos_program_basename(const char *program_path)
     return base;
 }
 
-static const char *dos_initial_program_name(const char *root, const char *program_path, char relative[DOS_MAX_GUEST_PATH])
+static const char *dos_initial_program_name(const char *root, const char *program_path, char relative[DOS_MAX_GUEST_PATH], int *inside)
 {
     char parent[DOS_MAX_PATH], absolute[DOS_MAX_PATH];
     const char *base = dos_program_basename(program_path);
@@ -1303,7 +1386,13 @@ static const char *dos_initial_program_name(const char *root, const char *progra
 #else
     if (strncmp(absolute, root, root_length) != 0) return base;
 #endif
+    if (absolute[root_length] == '\0') {
+        /* The program sits at the drive root. */
+        if (inside) *inside = 1;
+        return base;
+    }
     if (absolute[root_length] != '/' && absolute[root_length] != '\\') return base;
+    if (inside) *inside = 1;
     cursor = absolute + root_length + 1u;
     parent_length = strlen(cursor);
     while (parent_length && (cursor[parent_length - 1u] == '/' || cursor[parent_length - 1u] == '\\')) {
@@ -1333,6 +1422,29 @@ static int dos_environment(uint8_t environment[DOS_INITIAL_ENV_SIZE], const char
         }
         environment[15u + index] = c == '/' ? '\\' : (uint8_t)toupper(c);
     }
+    return 1;
+}
+
+/* Replace the program path that follows the environment strings with letter:\name. */
+static int dos_rename_program(xxemul *emulator, char letter, const char *name)
+{
+    const uint8_t *psp = emulator->region_data + xxemul_dos_linear(emulator->psp_segment, 0u);
+    uint8_t *environment = emulator->region_data + DOS_INITIAL_ENV_ADDRESS;
+    size_t read = 0u, length = strlen(name), index;
+    if (dos_word(psp + 0x2cu) != DOS_INITIAL_ENV_ADDRESS / 16u || length == 0u || length >= DOS_MAX_GUEST_PATH - 3u) return 0;
+    while (read < DOS_INITIAL_ENV_SIZE && environment[read]) {
+        const uint8_t *end = memchr(environment + read, 0, DOS_INITIAL_ENV_SIZE - read);
+        if (!end) return 0;
+        read = (size_t)(end - environment) + 1u;
+    }
+    if (read + 3u + 3u + length + 1u > DOS_INITIAL_ENV_SIZE || environment[read + 1u] != 1u || environment[read + 2u] != 0u) return 0;
+    for (index = 0u; index < length; ++index)
+        if ((unsigned char)name[index] < 32u || name[index] == ':') return 0;
+    environment[read + 3u] = (uint8_t)toupper((unsigned char)letter);
+    environment[read + 4u] = ':';
+    environment[read + 5u] = '\\';
+    for (index = 0u; index < length; ++index) environment[read + 6u + index] = name[index] == '/' ? '\\' : (uint8_t)toupper((unsigned char)name[index]);
+    memset(environment + read + 6u + length, 0, DOS_INITIAL_ENV_SIZE - (read + 6u + length));
     return 1;
 }
 
@@ -1372,13 +1484,22 @@ xxemul_status xxemul_dos_files_start(xxemul *emulator, const char *workdir, cons
         free(session);
         return XXEMUL_STATUS_IO_ERROR;
     }
-    if (!dos_environment(environment, dos_initial_program_name(root, program_path, relative)) || !dos_tail(tail, fcb_offsets, argc, argv)) {
-        free(session);
-        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    {
+        int inside = 0;
+        const char *name = dos_initial_program_name(root, program_path, relative, &inside);
+        if (!dos_environment(environment, name) || !dos_tail(tail, fcb_offsets, argc, argv) || strlen(program_path) >= DOS_MAX_PATH) {
+            free(session);
+            return XXEMUL_STATUS_INVALID_ARGUMENT;
+        }
+        memcpy(session->program_host, program_path, strlen(program_path) + 1u);
+        session->program_on_drive = (uint8_t)inside;
     }
+    emulator->dos_program_renamable = 1;
     xxemul_dos_files_stop(emulator);
     psp = emulator->region_data + xxemul_dos_linear(emulator->psp_segment, 0u);
     session->emulator = emulator;
+    session->process_psp = emulator->psp_segment;
+    dos_standard_handles(session->handles);
     dos_kernel_initialize(emulator, session);
     {
         uint8_t *mcb = emulator->region_data + DOS_INITIAL_ENV_ADDRESS - 16u;
@@ -1413,6 +1534,12 @@ xxemul_status xxemul_dos_files_mount(xxemul *emulator, char letter, const char *
         return XXEMUL_STATUS_INVALID_ARGUMENT;
     }
     memcpy(session->drives[drive].root, root, strlen(root) + 1u);
+    if (emulator->dos_program_renamable && !session->depth && !session->program_on_drive) {
+        char relative[DOS_MAX_GUEST_PATH];
+        int inside = 0;
+        const char *name = dos_initial_program_name(root, session->program_host, relative, &inside);
+        if (inside && dos_rename_program(emulator, (char)('A' + drive), name)) session->program_on_drive = 1u;
+    }
     dos_unlock();
     return XXEMUL_STATUS_OK;
 }
@@ -1482,6 +1609,21 @@ xxemul_status xxemul_dos_set_guest_environment(xxemul *emulator, const char *nam
     return XXEMUL_STATUS_OK;
 }
 
+/* -1 when the handle is not a standard device of the running process, else its system file 0..4. */
+int xxemul_dos_files_standard(xxemul *emulator, uint16_t handle)
+{
+    dos_session *session;
+    int result = -1;
+    if (emulator == NULL) return -1;
+    dos_lock();
+    session = dos_find(emulator);
+    if (session == NULL) result = handle <= 4u ? (int)handle : -1;
+    else if (handle < DOS_MAX_HANDLES && handle < dos_jft_count(emulator) && session->handles[handle].standard)
+        result = session->handles[handle].standard - 1;
+    dos_unlock();
+    return result;
+}
+
 void xxemul_dos_files_stop(xxemul *emulator)
 {
     dos_session **link;
@@ -1502,7 +1644,7 @@ void xxemul_dos_files_stop(xxemul *emulator)
     }
     dos_close_fcb_files(session, 0u);
     for (;;) {
-        for (index = 5u; index < DOS_MAX_HANDLES; ++index) dos_drop_handle(session, (unsigned)index);
+        for (index = 0u; index < DOS_MAX_HANDLES; ++index) dos_drop_handle(session, (unsigned)index);
         if (!session->depth) break;
         --session->depth;
         memcpy(session->handles, session->parents[session->depth].handles, sizeof(session->handles));
@@ -1531,7 +1673,7 @@ xxemul_status xxemul_dos_buffered_input(xxemul *emulator)
 {
     uint16_t segment = emulator->x86.segment[XXEMUL_X86_DS];
     uint16_t offset = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
-    uint32_t address = xxemul_dos_linear(segment, offset);
+    uint32_t address = xxemul_dos_guest_address(emulator, segment, offset);
     uint8_t maximum = emulator->region_data[address];
     dos_session *session;
     if (!maximum) return XXEMUL_STATUS_OK;
@@ -1545,7 +1687,7 @@ xxemul_status xxemul_dos_buffered_input(xxemul *emulator)
         session->input_buffer = address;
         session->input_count = 0u;
         session->input_pending = 1u;
-        emulator->region_data[xxemul_dos_linear(segment, (uint16_t)(offset + 1u))] = 0u;
+        emulator->region_data[xxemul_dos_guest_address(emulator, segment, (uint16_t)(offset + 1u))] = 0u;
     }
     if (session->input_count >= maximum) session->input_count = (uint8_t)(maximum - 1u);
     while (emulator->key_count) {
@@ -1554,7 +1696,7 @@ xxemul_status xxemul_dos_buffered_input(xxemul *emulator)
         --emulator->key_count;
         if (character == 0u || character == 0xe0u || character == '\n') continue;
         if (character == '\r') {
-            emulator->region_data[xxemul_dos_linear(segment, (uint16_t)(offset + 2u + session->input_count))] = '\r';
+            emulator->region_data[xxemul_dos_guest_address(emulator, segment, (uint16_t)(offset + 2u + session->input_count))] = '\r';
             session->input_pending = 0u;
             xxemul_video_putc(emulator, '\r');
             xxemul_video_putc(emulator, '\n');
@@ -1569,10 +1711,10 @@ xxemul_status xxemul_dos_buffered_input(xxemul *emulator)
                 xxemul_video_putc(emulator, '\b');
             }
         } else if (session->input_count + 1u < maximum) {
-            emulator->region_data[xxemul_dos_linear(segment, (uint16_t)(offset + 2u + session->input_count++))] = character;
+            emulator->region_data[xxemul_dos_guest_address(emulator, segment, (uint16_t)(offset + 2u + session->input_count++))] = character;
             xxemul_video_putc(emulator, character);
         } else xxemul_video_putc(emulator, '\a');
-        emulator->region_data[xxemul_dos_linear(segment, (uint16_t)(offset + 1u))] = session->input_count;
+        emulator->region_data[xxemul_dos_guest_address(emulator, segment, (uint16_t)(offset + 1u))] = session->input_count;
     }
     dos_unlock();
     return XXEMUL_STATUS_INPUT_REQUIRED;
@@ -1700,6 +1842,30 @@ static void dos_real_write(xxemul *emulator, uint16_t segment, uint16_t offset, 
 {
     for (size_t i = 0; i < size; ++i)
         emulator->region_data[xxemul_dos_physical(emulator, segment, (uint16_t)(offset + i))] = input[i];
+}
+
+/* The same through a guest register's segment, which is a selector for a DPMI client in protected mode. */
+static void dos_guest_read(xxemul *emulator, uint16_t segment, uint16_t offset, void *output, size_t size)
+{
+    uint8_t *p = (uint8_t *)output;
+    for (size_t i = 0; i < size; ++i) p[i] = emulator->region_data[xxemul_dos_guest_address(emulator, segment, (uint16_t)(offset + i))];
+}
+
+static void dos_guest_write(xxemul *emulator, uint16_t segment, uint16_t offset, const uint8_t *input, size_t size)
+{
+    for (size_t i = 0; i < size; ++i) emulator->region_data[xxemul_dos_guest_address(emulator, segment, (uint16_t)(offset + i))] = input[i];
+}
+
+static void dos_dta_read(xxemul *emulator, uint16_t offset, void *output, size_t size)
+{
+    if (emulator->dos_dta_selector) dos_guest_read(emulator, emulator->dos_dta_segment, offset, output, size);
+    else dos_real_read(emulator, emulator->dos_dta_segment, offset, output, size);
+}
+
+static void dos_dta_write(xxemul *emulator, uint16_t offset, const uint8_t *input, size_t size)
+{
+    if (emulator->dos_dta_selector) dos_guest_write(emulator, emulator->dos_dta_segment, offset, input, size);
+    else dos_real_write(emulator, emulator->dos_dta_segment, offset, input, size);
 }
 
 static dos_fcb_file *dos_fcb_find(dos_session *session, const uint8_t *fcb)
@@ -1833,7 +1999,7 @@ static uint8_t dos_fcb_transfer(xxemul *emulator, xx_io_device *file, uint8_t *f
         return 1u;
     }
     if (writing) {
-        dos_real_read(emulator, emulator->dos_dta_segment, offset, buffer, wanted);
+        dos_dta_read(emulator, offset, buffer, wanted);
         transferred = xx_io_write(file, buffer, wanted);
         count = transferred > 0 ? (uint16_t)((uint32_t)transferred / record_size) : 0u;
         if (transferred > 0) {
@@ -1844,7 +2010,7 @@ static uint8_t dos_fcb_transfer(xxemul *emulator, xx_io_device *file, uint8_t *f
     } else {
         transferred = xx_io_read(file, buffer, wanted);
         count = transferred > 0 ? (uint16_t)(((uint32_t)transferred + record_size - 1u) / record_size) : 0u;
-        dos_real_write(emulator, emulator->dos_dta_segment, offset, buffer, (uint32_t)count * record_size);
+        dos_dta_write(emulator, offset, buffer, (uint32_t)count * record_size);
     }
     free(buffer);
     if (block) {
@@ -1868,9 +2034,9 @@ static uint8_t dos_fcb_interrupt(xxemul *emulator, dos_session *session, uint8_t
     uint16_t segment = emulator->x86.segment[XXEMUL_X86_DS];
     uint16_t offset = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
     if (!session) return missing;
-    dos_real_read(emulator, segment, offset, fcb, 1u);
+    dos_guest_read(emulator, segment, offset, fcb, 1u);
     if (fcb[0] == 0xffu) offset = (uint16_t)(offset + 7u); /* Extended FCB header. */
-    dos_real_read(emulator, segment, offset, fcb, sizeof(fcb));
+    dos_guest_read(emulator, segment, offset, fcb, sizeof(fcb));
     if (function == 0x13u) return dos_fcb_delete(session, fcb);
     if (function == 0x0fu || function == 0x16u) {
         result = dos_fcb_open(session, fcb, function == 0x16u);
@@ -1884,12 +2050,12 @@ static uint8_t dos_fcb_interrupt(xxemul *emulator, dos_session *session, uint8_t
             memset(fcb + DOS_FCB_TOKEN_OFFSET, 0, 4u);
         } else result = dos_fcb_transfer(emulator, file->device, fcb, function);
     }
-    dos_real_write(emulator, segment, offset, fcb, sizeof(fcb));
+    dos_guest_write(emulator, segment, offset, fcb, sizeof(fcb));
     return result;
 }
 
 static uint16_t dos_child_read(dos_session *session, const char *name, char *host, unsigned *drive,
-                               dos_child_image *image, int overlay)
+                               dos_child_image *image, int overlay, int dos_rules)
 {
     xx_io_device *file;
     int64_t size;
@@ -1944,7 +2110,8 @@ static uint16_t dos_child_read(dos_session *session, const char *name, char *hos
         if (resident_end > image->size) resident_end = image->size;
         image->body = (overlay ? declared : resident_end) - image->header;
         if (image->body > 0x90000u) return 8u;
-        if (!overlay && image->header >= 64u) {
+        /* MS-DOS itself never looks at the new-executable offset (XXEMUL_DOS_EXE). */
+        if (!overlay && image->header >= 64u && !dos_rules) {
             uint32_t other = (uint32_t)dos_word(p + 60u) | ((uint32_t)dos_word(p + 62u) << 16u);
             if (other <= image->size && image->size - other >= 2u && p[other + 1u] == 'E' &&
                 (p[other] == 'P' || (p[other] == 'N' && !xxemul_dos_is_ne_family_executable(p, image->size, other)))) {
@@ -2010,7 +2177,7 @@ static void dos_process_handles(xxemul *emulator, dos_session *session)
     uint8_t *psp = emulator->region_data + ((uint32_t)emulator->psp_segment << 4u);
     unsigned i;
     for (i = 0; i < DOS_MAX_HANDLES; ++i) {
-        uint8_t value = i < 5u ? (uint8_t)i : session->handles[i].device ? session->handles[i].sft : 0xffu;
+        uint8_t value = dos_handle_open(&session->handles[i]) ? session->handles[i].sft : 0xffu;
         emulator->region_data[dos_jft_address(emulator, (uint16_t)i)] = value;
         if (i < 20u) psp[0x18u + i] = value;
         dos_sft_fill(emulator, session, (uint16_t)i);
@@ -2068,7 +2235,7 @@ xxemul_status xxemul_dos_files_exec(xxemul *emulator)
         dos_result(emulator, 3u, 1);
         return XXEMUL_STATUS_OK;
     }
-    error = dos_child_read(session, name, host, &drive, &image, function == 3u);
+    error = dos_child_read(session, name, host, &drive, &image, function == 3u, emulator->dos_exe_rules);
     if (function == 3u) {
         if (!error) error = dos_load_overlay(emulator, &image);
         free(image.bytes);
@@ -2130,6 +2297,7 @@ xxemul_status xxemul_dos_files_exec(xxemul *emulator)
     parent.mode = emulator->mode;
     parent.psp = emulator->psp_segment;
     parent.dta_segment = emulator->dos_dta_segment;
+    parent.dta_selector = emulator->dos_dta_selector;
     parent.dta_offset = emulator->dos_dta_offset;
     memcpy(parent.vectors, emulator->region_data + 0x22u * 4u, sizeof(parent.vectors));
     parent.state.ip = emulator->dos_call_next_ip;
@@ -2149,8 +2317,8 @@ xxemul_status xxemul_dos_files_exec(xxemul *emulator)
     }
     parent.state.flags &= ~DOS_CF;
     parent.state.gpr[XXEMUL_X86_RAX] = 0;
-    for (i = 5u; i < DOS_MAX_HANDLES; ++i)
-        if (session->handles[i].device && !session->handles[i].no_inherit) {
+    for (i = 0u; i < DOS_MAX_HANDLES; ++i)
+        if (dos_handle_open(&session->handles[i]) && !session->handles[i].no_inherit) {
             inherited[i] = session->handles[i];
             inherited[i].host_path = NULL;
             if (session->handles[i].host_path) {
@@ -2237,14 +2405,30 @@ xxemul_status xxemul_dos_files_exec(xxemul *emulator)
     parent.flush_ip = session->flush_ip;
     parent.flush_ds = session->flush_ds;
     parent.flush_dx = session->flush_dx;
+    parent.cr0 = emulator->dos_cr0;
+    parent.gdtr_base = emulator->dos_gdtr_base;
+    parent.gdtr_limit = emulator->dos_gdtr_limit;
+    parent.idtr_base = emulator->dos_idtr_base;
+    parent.idtr_limit = emulator->dos_idtr_limit;
+    parent.ldtr_selector = emulator->dos_ldtr_selector;
+    parent.ldtr_base = emulator->dos_ldtr_base;
+    parent.ldtr_limit = emulator->dos_ldtr_limit;
+    parent.tr_selector = emulator->dos_tr_selector;
+    parent.tr_base = emulator->dos_tr_base;
+    parent.tr_limit = emulator->dos_tr_limit;
+    parent.dpmi_prepared = emulator->dos_dpmi_prepared;
+    if (emulator->dos_dpmi_next_selector == 0u) emulator->dos_dpmi_prepared = 0u; /* the child probes its own memory block */
     session->parents[session->depth++] = parent;
     memcpy(session->handles, inherited, sizeof(session->handles));
     session->searches = NULL;
     session->input_pending = 0;
     session->flush_pending = 0;
     session->child_status = 0;
+    session->parents[session->depth - 1u].process_psp = session->process_psp;
+    session->process_psp = child;
     emulator->psp_segment = child;
     emulator->dos_dta_segment = child;
+    emulator->dos_dta_selector = 0u;
     emulator->dos_dta_offset = 0x80u;
     emulator->x86 = state;
     emulator->mode = XXEMUL_MODE_X86_16;
@@ -2258,7 +2442,7 @@ xxemul_status xxemul_dos_files_exec(xxemul *emulator)
 fail:
     if (child) dos_process_memory(emulator, 0x49u, child, NULL);
     if (env_block) dos_process_memory(emulator, 0x49u, env_block, NULL);
-    for (i = 5u; i < DOS_MAX_HANDLES; ++i) free(inherited[i].host_path);
+    for (i = 0u; i < DOS_MAX_HANDLES; ++i) free(inherited[i].host_path);
     free(image.bytes);
     free(environment);
     dos_result(emulator, error ? error : 11u, 1);
@@ -2276,7 +2460,9 @@ static int dos_return_to_parent(xxemul *emulator, uint8_t code, uint16_t residen
     session = dos_find(emulator);
     dos_unlock();
     if (!session || !session->depth) return 0;
-    if ((emulator->dos_cr0 & 1u) || emulator->mode != XXEMUL_MODE_X86_16) {
+    /* A child that is the DPMI client may end in protected mode: the host state is dropped below. */
+    if (((emulator->dos_cr0 & 1u) || emulator->mode != XXEMUL_MODE_X86_16) &&
+        !(emulator->dos_dpmi_next_selector != 0u && emulator->dos_dpmi_owner_depth == session->depth)) {
         *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         return 1;
     }
@@ -2295,7 +2481,7 @@ static int dos_return_to_parent(xxemul *emulator, uint8_t code, uint16_t residen
     if (resident_paragraphs) {
         /* Inherited open descriptions remain in the parent. Resident private
          * file tables would need their own PSP-based DOS handle routing. */
-        for (i = 5u; i < DOS_MAX_HANDLES; ++i) {
+        for (i = 0u; i < DOS_MAX_HANDLES; ++i) {
             if (session->handles[i].device && session->handles[i].owner == emulator->psp_segment) {
                 *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
                 return 1;
@@ -2323,7 +2509,7 @@ static int dos_return_to_parent(xxemul *emulator, uint8_t code, uint16_t residen
             segment = next;
         }
     }
-    for (i = 5u; i < DOS_MAX_HANDLES; ++i) dos_drop_handle(session, i);
+    for (i = 0u; i < DOS_MAX_HANDLES; ++i) dos_drop_handle(session, i);
     dos_close_fcb_files(session, session->depth);
     while (session->searches) {
         dos_search *search = session->searches;
@@ -2344,6 +2530,27 @@ static int dos_return_to_parent(xxemul *emulator, uint8_t code, uint16_t residen
     session->flush_ds = parent->flush_ds;
     session->flush_dx = parent->flush_dx;
     session->child_status = (uint16_t)((resident_paragraphs ? 0x0300u : 0u) | code);
+    if (emulator->dos_dpmi_next_selector != 0u && emulator->dos_dpmi_owner_depth == session->depth + 1u && resident_paragraphs) {
+        /* A client that stays resident (Borland's RTM.EXE) keeps its DPMI session: its protected-mode
+         * code serves the parent, which enters it through the raw mode switch. The tables stay live,
+         * and only the CPU mode comes back from the parent. */
+        emulator->dos_dpmi_owner_depth = (uint8_t)session->depth;
+        emulator->dos_cr0 = parent->cr0;
+    } else if (emulator->dos_dpmi_next_selector != 0u && emulator->dos_dpmi_owner_depth == session->depth + 1u) {
+        xxemul_dpmi_release(emulator);
+        emulator->dos_cr0 = parent->cr0;
+        emulator->dos_gdtr_base = parent->gdtr_base;
+        emulator->dos_gdtr_limit = parent->gdtr_limit;
+        emulator->dos_idtr_base = parent->idtr_base;
+        emulator->dos_idtr_limit = parent->idtr_limit;
+        emulator->dos_ldtr_selector = parent->ldtr_selector;
+        emulator->dos_ldtr_base = parent->ldtr_base;
+        emulator->dos_ldtr_limit = parent->ldtr_limit;
+        emulator->dos_tr_selector = parent->tr_selector;
+        emulator->dos_tr_base = parent->tr_base;
+        emulator->dos_tr_limit = parent->tr_limit;
+    }
+    if (emulator->dos_dpmi_next_selector == 0u) emulator->dos_dpmi_prepared = parent->dpmi_prepared;
     emulator->x86 = parent->state;
     emulator->mode = parent->mode;
     memcpy(emulator->dos_segments, parent->segments, sizeof(parent->segments));
@@ -2352,7 +2559,9 @@ static int dos_return_to_parent(xxemul *emulator, uint8_t code, uint16_t residen
     emulator->x86.segment[XXEMUL_X86_CS] = dos_word(vectors + 2u);
     emulator->dos_segments[XXEMUL_X86_CS].base = (uint32_t)emulator->x86.segment[XXEMUL_X86_CS] << 4u;
     emulator->psp_segment = parent->psp;
+    session->process_psp = parent->process_psp;
     emulator->dos_dta_segment = parent->dta_segment;
+    emulator->dos_dta_selector = parent->dta_selector;
     emulator->dos_dta_offset = parent->dta_offset;
     memcpy(emulator->region_data + 0x22u * 4u, vectors, sizeof(vectors));
     emulator->halted = 0;
@@ -2373,6 +2582,130 @@ int xxemul_dos_files_return_resident(xxemul *emulator, uint8_t code, uint16_t pa
     return dos_return_to_parent(emulator, code, paragraphs < 16u ? 16u : paragraphs, status);
 }
 
+void xxemul_dos_files_note_call(xxemul *emulator)
+{
+    dos_session *session;
+    unsigned index, slot;
+    if (!(emulator->dos_int21_frame & 0x10000u)) return;
+    dos_lock();
+    session = dos_find(emulator);
+    if (session) {
+        slot = session->call_next;
+        for (index = 0u; index < 16u; ++index)
+            if (session->calls[index].psp == emulator->psp_segment) {
+                slot = index;
+                break;
+            }
+        if (slot == session->call_next) session->call_next = (uint8_t)((session->call_next + 1u) % 16u);
+        session->calls[slot].psp = emulator->psp_segment;
+        session->calls[slot].ax = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RAX];
+        session->calls[slot].bx = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX];
+        session->calls[slot].cx = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX];
+        session->calls[slot].dx = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
+        session->calls[slot].si = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RSI];
+        session->calls[slot].di = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDI];
+        session->calls[slot].bp = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBP];
+        session->calls[slot].ds = emulator->x86.segment[XXEMUL_X86_DS];
+        session->calls[slot].es = emulator->x86.segment[XXEMUL_X86_ES];
+        session->calls[slot].ss = emulator->x86.segment[XXEMUL_X86_SS];
+        session->calls[slot].frame = (uint16_t)emulator->dos_int21_frame;
+    }
+    dos_unlock();
+}
+
+/* AH=26h (DX = new PSP, a copy of the current one) and AH=55h (DOS 3+: a child PSP that becomes
+ * current, SI = its memory top). The new PSP shares the process's file table. */
+static uint16_t dos_create_psp(xxemul *emulator, int child)
+{
+    uint16_t segment = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
+    uint32_t to = (uint32_t)segment << 4u, from = (uint32_t)emulator->psp_segment << 4u;
+    uint8_t *psp;
+    if (to + 0x100u > emulator->region_size || from + 0x100u > emulator->region_size) return 8u;
+    if (to != from) memmove(emulator->region_data + to, emulator->region_data + from, 0x100u);
+    psp = emulator->region_data + to;
+    memcpy(psp + 0x0au, emulator->region_data + 0x22u * 4u, 12u);
+    if (child) {
+        xxemul_dos_write_word(psp + 0x02u, (uint16_t)emulator->x86.gpr[XXEMUL_X86_RSI]);
+        xxemul_dos_write_word(psp + 0x16u, emulator->psp_segment);
+        emulator->psp_segment = segment;
+        emulator->x86.gpr[XXEMUL_X86_RAX] = (emulator->x86.gpr[XXEMUL_X86_RAX] & ~UINT64_C(0xff)) | 0xf0u;
+    }
+    emulator->x86.flags &= ~DOS_CF;
+    return 0u;
+}
+
+/* AH=00h/4Ch (or INT 20h) for a PSP that was not started by EXEC (made with 26h/55h): DOS ends just that
+ * PSP: vectors 22h-24h back from it, its open files closed, its memory freed, the parent PSP current with
+ * its DTA at PSP:80h, and the parent's registers of its last INT 21h resumed at the terminate address. */
+int xxemul_dos_files_end_psp(xxemul *emulator, uint8_t code, xxemul_status *status)
+{
+    dos_session *session;
+    uint16_t current = emulator->psp_segment, parent, segment, handle;
+    uint8_t *psp;
+    unsigned index;
+    int found = -1;
+
+    if ((emulator->dos_cr0 & 1u) || emulator->mode != XXEMUL_MODE_X86_16) return 0;
+    dos_lock();
+    session = dos_find(emulator);
+    if (!session || current == session->process_psp || ((uint32_t)current << 4u) + 0x100u > emulator->region_size) {
+        dos_unlock();
+        return 0;
+    }
+    psp = emulator->region_data + ((uint32_t)current << 4u);
+    parent = dos_word(psp + 0x16u);
+    if (parent == current || parent == 0u) {
+        dos_unlock();
+        return 0;
+    }
+    memcpy(emulator->region_data + 0x22u * 4u, psp + 0x0au, 12u);
+    for (handle = 0u; handle < DOS_MAX_HANDLES; ++handle)
+        if (session->handles[handle].device && session->handles[handle].owner == current) {
+            dos_drop_handle(session, handle);
+            dos_set_jft_entry(emulator, handle, 0xffu);
+            dos_sft_update(emulator, session, handle);
+        }
+    segment = xxemul_dos_files_mcb_head(emulator);
+    for (;;) {
+        uint8_t *mcb = emulator->region_data + ((uint32_t)segment << 4u);
+        if (((uint32_t)segment << 4u) + 16u > emulator->region_size || (mcb[0] != 'M' && mcb[0] != 'Z')) break;
+        if (dos_word(mcb + 1u) == current) xxemul_dos_write_word(mcb + 1u, 0u);
+        if (mcb[0] == 'Z') break;
+        segment = (uint16_t)(segment + 1u + dos_word(mcb + 3u));
+    }
+    session->child_status = code;
+    for (index = 0u; index < 16u; ++index)
+        if (session->calls[index].psp == parent) found = (int)index;
+    emulator->psp_segment = parent;
+    emulator->dos_dta_segment = parent;
+    emulator->dos_dta_offset = 0x80u;
+    emulator->dos_dta_selector = 0u;
+    if (found >= 0) {
+        uint16_t frame = session->calls[found].frame;
+        uint32_t flags_at = ((uint32_t)session->calls[found].ss << 4u) + (uint16_t)(frame + 4u);
+        xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, session->calls[found].ax);
+        xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, session->calls[found].bx);
+        xxemul_x86_set_reg16(emulator, XXEMUL_X86_RCX, session->calls[found].cx);
+        xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, session->calls[found].dx);
+        xxemul_x86_set_reg16(emulator, XXEMUL_X86_RSI, session->calls[found].si);
+        xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDI, session->calls[found].di);
+        xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBP, session->calls[found].bp);
+        emulator->x86.segment[XXEMUL_X86_DS] = session->calls[found].ds;
+        emulator->x86.segment[XXEMUL_X86_ES] = session->calls[found].es;
+        emulator->x86.segment[XXEMUL_X86_SS] = session->calls[found].ss;
+        xxemul_x86_set_reg16(emulator, XXEMUL_X86_RSP, (uint16_t)(frame + 6u));
+        if (flags_at + 2u <= emulator->region_size)
+            emulator->x86.flags = (dos_word(emulator->region_data + flags_at) & 0x0fd5u) | 2u;
+    }
+    emulator->x86.segment[XXEMUL_X86_CS] = dos_word(psp + 0x0cu);
+    emulator->x86.ip = dos_word(psp + 0x0au);
+    dos_process_segments(emulator);
+    emulator->dos_context_transfer = 1u;
+    dos_unlock();
+    *status = XXEMUL_STATUS_OK;
+    return 1;
+}
+
 uint16_t xxemul_dos_files_child_status(xxemul *emulator)
 {
     dos_session *session;
@@ -2385,6 +2718,17 @@ uint16_t xxemul_dos_files_child_status(xxemul *emulator)
     }
     dos_unlock();
     return result;
+}
+
+unsigned xxemul_dos_files_depth(xxemul *emulator)
+{
+    dos_session *session;
+    unsigned depth;
+    dos_lock();
+    session = dos_find(emulator);
+    depth = session ? session->depth : 0u;
+    dos_unlock();
+    return depth;
 }
 
 int xxemul_dos_files_child_active(xxemul *emulator)
@@ -2429,7 +2773,7 @@ static uint16_t dos_get_current_directory(xxemul *emulator, const dos_session *s
     unsigned drive = dos_service_drive(session, (uint8_t)emulator->x86.gpr[XXEMUL_X86_RDX]);
     if (!dos_drive_mounted(session, drive)) return 15u;
     const char *directory = session ? session->drives[drive].directory : "";
-    dos_real_write(emulator, emulator->x86.segment[XXEMUL_X86_DS], (uint16_t)emulator->x86.gpr[XXEMUL_X86_RSI],
+    dos_guest_write(emulator, emulator->x86.segment[XXEMUL_X86_DS], (uint16_t)emulator->x86.gpr[XXEMUL_X86_RSI],
                    (const uint8_t *)directory, strlen(directory) + 1u);
     emulator->x86.flags &= ~DOS_CF;
     return 0u;
@@ -2495,19 +2839,40 @@ xxemul_status xxemul_dos_files_interrupt(xxemul *emulator, uint8_t function)
                     emulator->x86.flags &= ~DOS_CF;
                     error = 0u;
                 }
-            } else if (subfunction != 0u) {
+            } else if (subfunction > 1u && subfunction != 6u && subfunction != 7u) {
                 error = 1u;
-            } else if (handle <= 2u) {
-                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, 0x80d3u);
-                emulator->x86.flags &= ~DOS_CF;
-                error = 0u;
-            } else if (session != NULL && handle >= 5u && handle < DOS_MAX_HANDLES && session->handles[handle].device != NULL) {
-                const dos_handle *file = &session->handles[handle];
-                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, file->host_path ? file->drive : file->device_info);
+            } else if (session == NULL ? handle > 2u : handle >= DOS_MAX_HANDLES || !dos_handle_open(&session->handles[handle])) {
+                error = 6u;
+            } else if (session == NULL) {
+                if (subfunction == 0u) xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, 0x80d3u);
+                else if (subfunction >= 6u) emulator->x86.gpr[XXEMUL_X86_RAX] = (emulator->x86.gpr[XXEMUL_X86_RAX] & ~UINT64_C(0xff)) | 0xffu;
                 emulator->x86.flags &= ~DOS_CF;
                 error = 0u;
             } else {
-                error = 6u;
+                dos_handle *file = &session->handles[handle];
+                int is_device = file->standard || !file->host_path;
+                error = 0u;
+                if (subfunction == 0u) {
+                    /* Device: its information word; file: drive number, clean bit 6 off when written. */
+                    xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, is_device ? file->device_info : file->drive);
+                } else if (subfunction == 1u) {
+                    /* Only a device takes new bits (raw/cooked), and DH must be zero. */
+                    if (!is_device) error = 1u;
+                    else if ((uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX] >> 8u) error = 1u;
+                    else file->device_info = (uint16_t)((file->device_info & 0xff00u) | (uint8_t)emulator->x86.gpr[XXEMUL_X86_RDX]);
+                } else {
+                    uint8_t ready = 0xffu;
+                    if (subfunction == 6u) {
+                        if (file->standard == 4u || file->standard == 5u) ready = 0u;
+                        else if (file->standard) ready = emulator->key_count || emulator->dos_pending_scan ? 0xffu : 0u;
+                        else if (file->host_path) {
+                            int64_t position = xx_io_tell(file->device), size = xx_io_size(file->device);
+                            ready = position >= 0 && size >= 0 && position < size ? 0xffu : 0u;
+                        }
+                    }
+                    emulator->x86.gpr[XXEMUL_X86_RAX] = (emulator->x86.gpr[XXEMUL_X86_RAX] & ~UINT64_C(0xff)) | ready;
+                }
+                if (!error) emulator->x86.flags &= ~DOS_CF;
             }
             break;
         }
@@ -2538,12 +2903,21 @@ xxemul_status xxemul_dos_files_interrupt(xxemul *emulator, uint8_t function)
         case 0x3cu:
         case 0x3du: error = dos_open_file(emulator, session, function == 0x3cu); break;
         case 0x45u: error = dos_duplicate_file(emulator, session); break;
+        case 0x46u: error = dos_force_duplicate(emulator, session); break;
+        case 0x26u: error = dos_create_psp(emulator, 0); break;
+        case 0x55u: error = dos_create_psp(emulator, 1); break;
         case 0x6cu: error = dos_open_extended(emulator, session); break;
         case 0x5au: error = dos_create_temporary(emulator, session); break;
         case 0x5bu: error = dos_create_new(emulator, session); break;
         case 0x3eu: {
             uint16_t handle = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX];
-            if (handle <= 4u) {
+            if (session == NULL && handle <= 4u) {
+                dos_result(emulator, 0u, 0);
+                error = 0u;
+            } else if (session != NULL && handle < DOS_MAX_HANDLES && session->handles[handle].standard) {
+                session->handles[handle].standard = 0u;
+                session->handles[handle].no_inherit = 0u;
+                dos_set_jft_entry(emulator, handle, 0xffu);
                 dos_result(emulator, 0u, 0);
                 error = 0u;
             } else if (session != NULL && handle < DOS_MAX_HANDLES && session->handles[handle].device != NULL) {

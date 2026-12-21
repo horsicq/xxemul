@@ -100,6 +100,7 @@ typedef struct xxemul_dpmi_memory_block {
 #define XXEMUL_DPMI_HOST_VECTOR_BASE 0x0400u
 #define XXEMUL_DPMI_IDT_BASE 0x101000u
 #define XXEMUL_DPMI_STACK_SELECTOR (0x0ff0u | XXEMUL_DPMI_CLIENT_RPL)
+#define XXEMUL_DPMI_EXCEPTION_STACK_SELECTOR (0x0fe0u | XXEMUL_DPMI_CLIENT_RPL)
 #define XXEMUL_DPMI_CALLBACK_SLOTS 16u
 #define XXEMUL_DPMI_TRANSITIONS 8u
 #define XXEMUL_DPMI_HEAP_BASE UINT32_C(0x200000)
@@ -202,10 +203,17 @@ struct xxemul {
     xxemul_win16 *win16;
     int halted;
     int dos_mode;
+    uint32_t dos_int21_frame; /* 0x10000 | SP of the real-mode INT 21h return frame being served, else 0 */
+    uint8_t dos_dpmi_real_call; /* DPMI 0300h runs a DOS service for real mode while PE stays set */
+    int dos_exe_rules; /* XXEMUL_DOS_EXE: load any MZ image, also in EXEC, as MS-DOS does */
+    /* Until the program's first DOS call, a drive mounted after start that holds the program renames it in the
+     * environment (DOS 3+ program path), e.g. D:\BIN\TPC.EXE rather than C:\TPC.EXE. */
+    int dos_program_renamable;
     /* Protected x86 segmentation without the DOS operating-system personality. */
     int x86_segmented;
     uint16_t psp_segment;
     uint16_t dos_dta_segment;
+    uint8_t dos_dta_selector; /* the DTA was set by a DPMI client in protected mode: dos_dta_segment is a selector */
     uint16_t dos_dta_offset;
     xx_io_device *dos_floppy[2];
     uint8_t exit_code;
@@ -317,6 +325,8 @@ struct xxemul {
     uint32_t dos_cr0;
     uint32_t dos_cr2;
     uint32_t dos_pending_page_fault_error;
+    /* A protected-mode segment load that failed: 0, or 80000000h | vector << 16 | error code (#GP, #NP, #SS). */
+    uint32_t dos_pending_segment_fault;
     uint32_t dos_cr3;
     uint32_t dos_cr4; /* only stored: no PSE or PAE paging */
     uint32_t dos_dr[8];
@@ -337,6 +347,7 @@ struct xxemul {
     xxemul_dpmi_memory_block dos_dpmi_memory[128];
     uint16_t dos_dpmi_dos_segment[512];
     uint8_t dos_dpmi_dos_descriptors[512];
+    uint8_t dos_dpmi_segment_aliases[512]; /* GDT entries made by DPMI 0002h: shared, never freed */
     xxemul_x86_segment_cache dos_segments[6];
     uint8_t dos_dpmi_prepared;
     uint8_t dos_dpmi_client32;
@@ -349,9 +360,14 @@ struct xxemul {
     uint64_t dos_call_next_ip;
     uint8_t dos_context_transfer;
     xxemul_dpmi_callback dos_dpmi_callbacks[XXEMUL_DPMI_CALLBACK_SLOTS];
+    /* DPMI 0202h/0203h exception handlers: stored for the client, faults still go through the IDT. */
+    uint16_t dos_dpmi_exception_selector[32];
+    uint32_t dos_dpmi_exception_offset[32];
+    uint32_t dos_dpmi_exception_set;
     xxemul_dpmi_transition dos_dpmi_transitions[XXEMUL_DPMI_TRANSITIONS];
     uint8_t dos_dpmi_transition_depth;
     uint8_t dos_dpmi_resume_host;
+    uint8_t dos_dpmi_owner_depth; /* EXEC depth of the process that entered protected mode */
     xxemul_elf_shared *elf_primary;
     xxemul_mips64_state mips64;
     uint64_t mips64_branch_target;
@@ -460,7 +476,15 @@ xxemul_status xxemul_dpmi_interrupt(xxemul *emulator);
 xxemul_status xxemul_dpmi_reflect_interrupt(xxemul *emulator, uint8_t vector);
 int xxemul_dpmi_try_transition(xxemul *emulator, xxemul_step_info *info, xxemul_status *status);
 int xxemul_dpmi_prepare(xxemul *emulator);
+void xxemul_dpmi_release(xxemul *emulator);
+unsigned xxemul_dos_files_depth(xxemul *emulator);
 uint32_t xxemul_dos_physical(const xxemul *emulator, uint16_t segment, uint16_t offset);
+/* The address of a guest buffer segment:offset, where segment comes from a guest register: a selector for a DPMI
+ * client in protected mode (the "MS-DOS" extension translates INT 21h pointers), else a real-mode segment. */
+void xxemul_dos_refresh_segments(xxemul *emulator, const uint16_t saved[6]);
+uint32_t xxemul_dos_guest_address(xxemul *emulator, uint16_t segment, uint16_t offset);
+int xxemul_dpmi_selector_base(xxemul *emulator, uint16_t selector, uint32_t *base);
+xxemul_status xxemul_dpmi_dos_vector(xxemul *emulator, int setting);
 void xxemul_video_clear(xxemul *emulator);
 void xxemul_video_scroll_text(xxemul *emulator, uint16_t upper_left, uint16_t lower_right, unsigned lines, uint8_t attribute, int down);
 void xxemul_video_putc(xxemul *emulator, uint8_t character);
@@ -488,6 +512,11 @@ xxemul_status xxemul_x87_push(xxemul *emulator, double value);
 xxemul_status xxemul_x87_pop(xxemul *emulator);
 void xxemul_x86_reset_x87(xxemul *emulator);
 xxemul_status xxemul_x86_dispatch_pending_page_fault(xxemul *emulator, xxemul_step_info *info, uint64_t fault_ip);
+int xxemul_dpmi_wants_exception(const xxemul *emulator, uint32_t fault);
+uint16_t xxemul_dpmi_segment_selector(xxemul *emulator, uint16_t segment);
+int xxemul_dpmi_selector_segment(xxemul *emulator, uint16_t selector, uint16_t *segment);
+int xxemul_dpmi_client_active(const xxemul *emulator);
+xxemul_status xxemul_dpmi_dispatch_exception(xxemul *emulator, uint32_t fault, xxemul_step_info *info);
 xxemul_status xxemul_x86_dos_dispatch_irqs(xxemul *emulator, xxemul_step_info *info, int completed, int *entered);
 size_t xxemul_x86_format_current(xxemul *emulator, char *buffer, size_t buffer_size);
 

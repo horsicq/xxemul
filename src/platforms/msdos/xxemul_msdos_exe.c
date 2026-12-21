@@ -72,11 +72,13 @@ int xxemul_load_msdos_exe(xxemul *emulator, const uint8_t *image, size_t image_s
     if (!xx_msdos_check_is_valid(&msdos.format, NULL) || !xx_msdos_handle_base_info(&msdos.format, NULL) || msdos.format.format_size <= 0) {
         goto done;
     }
-    if (xx_msdos_has_pe_header(&msdos)) {
+    if (!emulator->dos_exe_rules && xx_msdos_has_pe_header(&msdos)) {
         /* LE/LX extenders and Family API executables enter their real-mode MZ loader. */
         int64_t offset = xx_msdos_get_pe_offset(&msdos);
         if (offset < 0 || (uint64_t)offset > image_size || image_size - (size_t)offset < 2u) goto done;
-        if (!(image[offset] == 'L' && (image[offset + 1] == 'E' || image[offset + 1] == 'X')) &&
+        /* NE target OS 5 is Borland's DOS extender: the MZ stub starts RTM, which loads the NE image (TLINK 5, BCC 5). */
+        int borland_dpmi16 = image_size - (size_t)offset >= 0x40u && image[offset] == 'N' && image[offset + 1] == 'E' && image[offset + 0x36] == 5u;
+        if (!(image[offset] == 'L' && (image[offset + 1] == 'E' || image[offset + 1] == 'X')) && !borland_dpmi16 &&
             !xxemul_dos_is_ne_family_executable(image, image_size, (size_t)offset)) {
             goto done;
         }
