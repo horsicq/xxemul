@@ -187,10 +187,14 @@ static int win_tls_bind_image(xxemul_windows *process, win_tls_image *tls,
         size_t required = width == 8u ? 40u : 24u;
         uint64_t raw_size, total;
         unsigned callback_index;
-        /* Native loaders accept an omitted TLS DataDirectory size. The
-         * directory structure must still fit fully inside this image. */
+        /* Native loaders ignore the TLS DataDirectory size: they read the full
+         * IMAGE_TLS_DIRECTORY at the RVA regardless. Many linkers record a size
+         * smaller than the struct -- Borland bcc/bcb and old MSVC emit 16 (only
+         * through AddressOfCallBacks, omitting SizeOfZeroFill/Characteristics),
+         * and some emit 0. Only require the full struct to fit inside the image;
+         * reject a size that claims to run past the image end. */
         if (rva > image_size || required > image_size - rva ||
-            (dirsize && (dirsize < required || dirsize > image_size - rva)) ||
+            (dirsize && dirsize > image_size - rva) ||
             !win_read(process, base + rva, directory, required)) goto invalid;
         start = width == 8u ? win_le64(directory) : win_le32(directory);
         end = width == 8u ? win_le64(directory + 8u) : win_le32(directory + 4u);

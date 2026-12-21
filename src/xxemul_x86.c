@@ -5732,6 +5732,33 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 status = xxemul_x86_write_register(emulator, accumulator, left);
             }
             break;
+        case CDISASM_X86_NAME_CMPXCHG8B: {
+            /* CMPXCHG8B m64: compare EDX:EAX with m64; if equal store ECX:EBX
+             * and set ZF, else load m64 into EDX:EAX and clear ZF. A single
+             * threaded emulator makes the LOCK form trivially atomic. Rust's
+             * 32-bit std uses this for 64-bit atomics, so every rust x86 build
+             * hit it during start-up. */
+            uint64_t mem_value, compare_value, store_value;
+            if (instruction.operand_count < 1u || instruction.opcode[0].size != 8u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            page_fault_error = UINT32_MAX;
+            status = xxemul_x86_read_operand_tracked(emulator, &instruction, &instruction.opcode[0], next_ip, &mem_value, &page_fault_error);
+            if (status != XXEMUL_STATUS_OK) { status = xxemul_x86_dos_page_fault(emulator, status, page_fault_error, current_ip, &next_ip); break; }
+            compare_value = ((uint64_t)(uint32_t)emulator->x86.gpr[XXEMUL_X86_RDX] << 32) | (uint32_t)emulator->x86.gpr[XXEMUL_X86_RAX];
+            if (mem_value == compare_value) {
+                store_value = ((uint64_t)(uint32_t)emulator->x86.gpr[XXEMUL_X86_RCX] << 32) | (uint32_t)emulator->x86.gpr[XXEMUL_X86_RBX];
+                page_fault_error = UINT32_MAX;
+                status = xxemul_x86_write_operand_tracked(emulator, &instruction, &instruction.opcode[0], next_ip, store_value, &page_fault_error);
+                if (status != XXEMUL_STATUS_OK) { status = xxemul_x86_dos_page_fault(emulator, status, page_fault_error, current_ip, &next_ip); break; }
+                emulator->x86.flags |= XXEMUL_X86_FLAG_ZF;
+            } else {
+                status = xxemul_x86_write_register(emulator, CDISASM_X86_REG_EAX, mem_value & UINT32_MAX);
+                if (status != XXEMUL_STATUS_OK) return status;
+                status = xxemul_x86_write_register(emulator, CDISASM_X86_REG_EDX, (mem_value >> 32) & UINT32_MAX);
+                if (status != XXEMUL_STATUS_OK) return status;
+                emulator->x86.flags &= ~XXEMUL_X86_FLAG_ZF;
+            }
+            break;
+        }
         case CDISASM_X86_NAME_XADD:
             if (instruction.operand_count < 2u || instruction.opcode[0].size == 0u || instruction.opcode[0].size > 8u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             size = instruction.opcode[0].size;

@@ -3118,6 +3118,21 @@ static uint8_t win_argument_count(const char *name)
         return 1u;
     if (win_equal(name, "MessageBoxA") || win_equal(name, "MessageBoxW")) return 4u;
     if (win_equal(name, "AllocateAndInitializeSid")) return 11u;
+    /* Vista+ NLS/locale, ETW and synchronization APIs the MSVC 11+/UCRT start-up
+     * calls (often through encoded pointers). Missing stdcall counts default to
+     * 0, so on x86 the callee-cleanup leaves the arguments on the stack and the
+     * caller's RET lands on a leftover argument -> fetch fault -> unhandled SEH.
+     * Counts here are the logical/x64 count; x86 64-bit-by-value params (ETW
+     * REGHANDLE) get a two-word override near the VerSetConditionMask block. */
+    if (win_equal(name, "LCMapStringEx") || win_equal(name, "CompareStringEx")) return 9u;
+    if (win_equal(name, "GetDateFormatEx")) return 7u;
+    if (win_equal(name, "GetTimeFormatEx") || win_equal(name, "CreateSemaphoreExW") || win_equal(name, "EventWriteTransfer")) return 6u;
+    if (win_equal(name, "GetLocaleInfoEx") || win_equal(name, "EnumSystemLocalesEx") || win_equal(name, "LCIDToLocaleName") ||
+        win_equal(name, "CreateEventExW") || win_equal(name, "EventRegister") || win_equal(name, "EventSetInformation") ||
+        win_equal(name, "EventWrite"))
+        return 4u;
+    if (win_equal(name, "GetUserDefaultLocaleName") || win_equal(name, "LocaleNameToLCID") || win_equal(name, "GetCurrentPackageId")) return 2u;
+    if (win_equal(name, "IsValidLocaleName") || win_equal(name, "SetThreadStackGuarantee") || win_equal(name, "EventUnregister")) return 1u;
     if (win_equal(name, "CreateProcessA") || win_equal(name, "CreateProcessW")) return 10u;
     if (win_equal(name, "DeviceIoControl") || win_equal(name, "WideCharToMultiByte") || win_equal(name, "GetVolumeInformationA") ||
         win_equal(name, "GetVolumeInformationW") || win_equal(name, "RtlVirtualUnwind"))
@@ -4798,6 +4813,10 @@ static uint64_t win_resolve_entry(xxemul_windows *process, const char *module, c
     if (process->emulator->mode == XXEMUL_MODE_X86_32 &&
         (win_equal(name, "VerSetConditionMask") || win_equal(name, "VerifyVersionInfoA") || win_equal(name, "VerifyVersionInfoW")))
         api->argument_count = 4u; /* The 64-bit condition mask occupies two stack words. */
+    if (process->emulator->mode == XXEMUL_MODE_X86_32 && win_equal(name, "EventUnregister")) api->argument_count = 2u;
+    if (process->emulator->mode == XXEMUL_MODE_X86_32 && (win_equal(name, "EventSetInformation") || win_equal(name, "EventWrite")))
+        api->argument_count = 5u; /* ETW REGHANDLE (first arg) is a 64-bit value: one extra x86 stack word. */
+    if (process->emulator->mode == XXEMUL_MODE_X86_32 && win_equal(name, "EventWriteTransfer")) api->argument_count = 7u;
     if (process->emulator->mode == XXEMUL_MODE_X86_64 && strcmp(name, "_lseeki64") == 0) api->argument_count = 3u;
     if (process->emulator->mode == XXEMUL_MODE_X86_32 && strcmp(name, "_isnan") == 0) api->argument_count = 2u; /* One double in two stack words. */
     if (process->emulator->mode == XXEMUL_MODE_X86_64 && strcmp(name, "_chsize_s") == 0) api->argument_count = 2u;
@@ -5819,9 +5838,6 @@ xxemul_windows *xxemul_windows_create(xxemul *emulator, const char *program_path
         if (process->image_is_managed && !process->image_is_dll) {
             uint64_t managed_entry = win_resolve(process, "mscoree.dll", "_CorExeMain");
             if (managed_entry) emulator->x86.ip = managed_entry;
-            if (getenv("XXDBG_MANAGED")) fprintf(stderr, "[dbg] managed=%u dll=%u entry_rva=0x%x corexe=0x%llx ip=0x%llx\n", process->image_is_managed, process->image_is_dll, process->image_entry_rva, (unsigned long long)managed_entry, (unsigned long long)emulator->x86.ip);
-        } else if (getenv("XXDBG_MANAGED")) {
-            fprintf(stderr, "[dbg] NOT-ROUTED managed=%u dll=%u entry_rva=0x%x\n", process->image_is_managed, process->image_is_dll, process->image_entry_rva);
         }
         if (process->main_dll_slot) process->modules[process->main_dll_slot - 1u].init_order = ++process->dll_sequence;
         process->startup_pending = (uint8_t)(process->main_tls.callbacks != 0u);
@@ -12527,6 +12543,19 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
     if (win_equal(api->module, "mscoree.dll") && !strcmp(name, "_CorExeMain")) {
 #if XXEMUL_ENABLE_DOTNET
         xxemul_status managed_status = win_managed_entry(process, result);
+        /* On a successful managed run, end the process directly with the
+         * interpreter's exit code. An IL image may carry a native entry stub
+         * (e.g. F# x64, AddressOfEntryPoint != 0) whose return address is not
+         * the process sentinel, so returning through it would fault; a managed
+         * EXE has no native modules whose detach notifications we would skip. */
+        if (managed_status == XXEMUL_STATUS_OK) {
+            process->exit_code = (uint32_t)*result;
+            process->emulator->exit_code = (uint8_t)*result;
+            process->emulator->halted = 1;
+            win_runtime_abandon_process(process);
+            process->process_terminated = 1u;
+            return XXEMUL_STATUS_HALTED;
+        }
         /* A packed native stub calls _CorExeMain for a payload the bounded CLR
          * host cannot adopt (the primary image has no CLR directory). Treat it
          * as a clean process end so the packer stub completes and the restored
@@ -18075,7 +18104,11 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         *result = (uint32_t)len;
         return XXEMUL_STATUS_OK;
     }
-    if (strcmp(name, "LCMapStringW") == 0) {
+    if (strcmp(name, "LCMapStringW") == 0 || strcmp(name, "LCMapStringEx") == 0) {
+        /* LCMapStringEx(lpLocaleName, dwMapFlags, lpSrcStr, cchSrc, lpDestStr,
+         * cchDest, ...): arguments 1..5 (flags, src, cchSrc, dest, cchDest)
+         * line up with LCMapStringW, so the same mapping body serves both. The
+         * UCRT locale start-up (VS2012+) faults if this returns failure. */
         int cch_src = (int)arg[3];
         int cch_dest = (int)arg[5];
         if (cch_src <= 0) {
