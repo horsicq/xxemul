@@ -3185,6 +3185,7 @@ static uint8_t win_argument_count(const char *name)
         win_equal(name, "RegCreateKeyA") || win_equal(name, "RegCreateKeyW"))
         return 3u;
     if (win_equal(name, "GetProcAddress") || win_equal(name, "HeapCompact") || win_equal(name, "AddVectoredExceptionHandler") || win_equal(name, "WaitForSingleObject") ||
+        win_equal(name, "ProcessPrng") ||
         win_equal(name, "GetCurrentDirectoryA") || win_equal(name, "GetCurrentDirectoryW") || win_equal(name, "GetFileSize") || win_equal(name, "GetFileSizeEx") ||
         win_equal(name, "GetConsoleMode") || win_equal(name, "SetConsoleMode") || win_equal(name, "GetConsoleCursorInfo") ||
         win_equal(name, "GetConsoleScreenBufferInfo") || win_equal(name, "SetConsoleCursorInfo") || win_equal(name, "SetConsoleCursorPosition") ||
@@ -3444,7 +3445,8 @@ typedef struct win_export_spec {
     uint16_t ordinal;
     uint8_t unsupported, strict_module;
 } win_export_spec;
-static const win_export_spec win_explicit_exports[] = {{"crtdll.dll", "__GetMainArgs", 0u, 0u, 0u},
+static const win_export_spec win_explicit_exports[] = {{"bcryptprimitives.dll", "ProcessPrng", 0u, 0u, 1u},
+                                                        {"crtdll.dll", "__GetMainArgs", 0u, 0u, 0u},
                                                        {"cabinet.dll", "FDICreate", 20u, 0u, 1u},
                                                        {"cabinet.dll", "FDIIsCabinet", 21u, 0u, 1u},
                                                        {"cabinet.dll", "FDICopy", 22u, 0u, 1u},
@@ -6883,7 +6885,8 @@ static int win_loadable_module(xxemul_windows *process, const char *name)
                                           "crypt32.dll",  "bcrypt.dll",     "wininet.dll",  "winhttp.dll",  "iphlpapi.dll", "psapi.dll",    "imagehlp.dll",
                                           "dbghelp.dll",  "setupapi.dll",   "netapi32.dll", "userenv.dll",  "imm32.dll",    "powrprof.dll", "mpr.dll",
                                           "lz32.dll",     "wintrust.dll",   "dwmapi.dll",   "winspool.drv", "oledlg.dll",   "msimg32.dll",
-                                          "mfc42.dll",    "mfc42u.dll",    "riched32.dll", "crtdll.dll", "msacm32.dll"};
+                                          "mfc42.dll",    "mfc42u.dll",    "riched32.dll", "crtdll.dll", "msacm32.dll",
+                                          "bcryptprimitives.dll"};
     const char *base = name, *at;
     char normalized[48];
     size_t length, index;
@@ -15870,6 +15873,30 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         uint64_t file_time;
         if (!win_current_filetime(&file_time)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         if (!win_store(process, arg[0], 8u, file_time)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        return XXEMUL_STATUS_OK;
+    }
+    if (strcmp(name, "ProcessPrng") == 0) {
+        /* bcryptprimitives!ProcessPrng(PBYTE pbData, SIZE_T cbData) -> BOOL.
+         * The Go runtime (>=1.22) calls this in osinit() for its RNG seed and
+         * treats a missing bcryptprimitives.dll as a fatal error. A single
+         * threaded, reproducible emulator needs only non-fatal entropy, so
+         * fill the buffer from a deterministic LCG. Always succeeds. */
+        static uint32_t prng = 0x2545f491u;
+        uint64_t remaining = arg[1];
+        uint64_t cursor = arg[0];
+        while (remaining != 0u) {
+            uint8_t chunk[256];
+            size_t n = remaining < sizeof(chunk) ? (size_t)remaining : sizeof(chunk);
+            size_t i;
+            for (i = 0u; i < n; ++i) {
+                prng = prng * 1103515245u + 12345u;
+                chunk[i] = (uint8_t)(prng >> 16);
+            }
+            if (!win_write(process, cursor, chunk, n)) return XXEMUL_STATUS_ADDRESS_FAULT;
+            cursor += n;
+            remaining -= n;
+        }
+        *result = 1u;
         return XXEMUL_STATUS_OK;
     }
     if (win_equal(name, "CheckRemoteDebuggerPresent")) {

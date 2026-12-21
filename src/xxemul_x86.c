@@ -4204,9 +4204,11 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             break;
         case CDISASM_X86_NAME_MOVD:
         case CDISASM_X86_NAME_MOVQ:
+        case CDISASM_X86_NAME_VMOVD:
+        case CDISASM_X86_NAME_VMOVQ:
             if (instruction.operand_count != 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             {
-                size_t op_size = (instruction.name_id == CDISASM_X86_NAME_MOVD) ? 4u : 8u;
+                size_t op_size = (instruction.name_id == CDISASM_X86_NAME_MOVD || instruction.name_id == CDISASM_X86_NAME_VMOVD) ? 4u : 8u;
                 if (instruction.opcode[0].size == 4u || instruction.opcode[0].size == 8u) {
                     if (instruction.opcode[0].type != CDISASM_OPERAND_REGISTER || instruction.opcode[0].reg < CDISASM_X86_REG_XMM0 ||
                         instruction.opcode[0].reg > CDISASM_X86_REG_XMM15)
@@ -4589,29 +4591,49 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             break;
         case CDISASM_X86_NAME_CVTSI2SS:
         case CDISASM_X86_NAME_CVTSI2SD:
-            if (instruction.operand_count != 2u || instruction.opcode[0].type != CDISASM_OPERAND_REGISTER || instruction.opcode[0].reg < CDISASM_X86_REG_XMM0 ||
-                instruction.opcode[0].reg > CDISASM_X86_REG_XMM15 || (instruction.opcode[1].size != 4u && instruction.opcode[1].size != 8u))
-                return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[1], next_ip, &right);
-            if (status != XXEMUL_STATUS_OK) return status;
+        case CDISASM_X86_NAME_VCVTSI2SS:
+        case CDISASM_X86_NAME_VCVTSI2SD:
+            /* SSE: CVTSI2SD xmm, r/m (2-op). VEX: VCVTSI2SD xmm, xmm_src1, r/m
+             * (3-op) — the integer is the last operand and the dest's upper
+             * bits come from src1. */
             {
-                uint8_t *destination = emulator->x86.xmm[instruction.opcode[0].reg - CDISASM_X86_REG_XMM0];
-                int64_t integer = (int64_t)xxemul_sign_extend(right, instruction.opcode[1].size);
-                if (instruction.name_id == CDISASM_X86_NAME_CVTSI2SS) {
+                int is_vex = (instruction.operand_count == 3u);
+                int single = instruction.name_id == CDISASM_X86_NAME_CVTSI2SS || instruction.name_id == CDISASM_X86_NAME_VCVTSI2SS;
+                const cdisasm_x86_operand *int_op = is_vex ? &instruction.opcode[2] : &instruction.opcode[1];
+                const cdisasm_x86_operand *src1_op = is_vex ? &instruction.opcode[1] : &instruction.opcode[0];
+                uint8_t dest_bytes[16];
+                int64_t integer;
+                if ((is_vex ? instruction.operand_count != 3u : instruction.operand_count != 2u) ||
+                    instruction.opcode[0].type != CDISASM_OPERAND_REGISTER || instruction.opcode[0].reg < CDISASM_X86_REG_XMM0 ||
+                    instruction.opcode[0].reg > CDISASM_X86_REG_XMM15 || (int_op->size != 4u && int_op->size != 8u) ||
+                    src1_op->type != CDISASM_OPERAND_REGISTER || src1_op->reg < CDISASM_X86_REG_XMM0 || src1_op->reg > CDISASM_X86_REG_XMM15)
+                    return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                status = xxemul_x86_read_operand(emulator, &instruction, int_op, next_ip, &right);
+                if (status != XXEMUL_STATUS_OK) return status;
+                memcpy(dest_bytes, emulator->x86.xmm[src1_op->reg - CDISASM_X86_REG_XMM0], 16u);
+                integer = (int64_t)xxemul_sign_extend(right, int_op->size);
+                if (single) {
                     float scalar = (float)integer;
-                    memcpy(destination, &scalar, sizeof(scalar));
+                    memcpy(dest_bytes, &scalar, sizeof(scalar));
                 } else {
                     double scalar = (double)integer;
-                    memcpy(destination, &scalar, sizeof(scalar));
+                    memcpy(dest_bytes, &scalar, sizeof(scalar));
                 }
+                memcpy(emulator->x86.xmm[instruction.opcode[0].reg - CDISASM_X86_REG_XMM0], dest_bytes, 16u);
             }
             break;
         case CDISASM_X86_NAME_CVTSS2SI:
         case CDISASM_X86_NAME_CVTTSS2SI:
         case CDISASM_X86_NAME_CVTSD2SI:
-        case CDISASM_X86_NAME_CVTTSD2SI: {
-            int single = instruction.name_id == CDISASM_X86_NAME_CVTSS2SI || instruction.name_id == CDISASM_X86_NAME_CVTTSS2SI;
-            int truncate = instruction.name_id == CDISASM_X86_NAME_CVTTSS2SI || instruction.name_id == CDISASM_X86_NAME_CVTTSD2SI;
+        case CDISASM_X86_NAME_CVTTSD2SI:
+        case CDISASM_X86_NAME_VCVTSS2SI:
+        case CDISASM_X86_NAME_VCVTTSS2SI:
+        case CDISASM_X86_NAME_VCVTSD2SI:
+        case CDISASM_X86_NAME_VCVTTSD2SI: {
+            int single = instruction.name_id == CDISASM_X86_NAME_CVTSS2SI || instruction.name_id == CDISASM_X86_NAME_CVTTSS2SI ||
+                         instruction.name_id == CDISASM_X86_NAME_VCVTSS2SI || instruction.name_id == CDISASM_X86_NAME_VCVTTSS2SI;
+            int truncate = instruction.name_id == CDISASM_X86_NAME_CVTTSS2SI || instruction.name_id == CDISASM_X86_NAME_CVTTSD2SI ||
+                           instruction.name_id == CDISASM_X86_NAME_VCVTTSS2SI || instruction.name_id == CDISASM_X86_NAME_VCVTTSD2SI;
             size_t source_size = single ? sizeof(float) : sizeof(double);
             uint64_t bits = 0u;
             double value;
@@ -4632,31 +4654,38 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             break;
         }
         case CDISASM_X86_NAME_CVTSS2SD:
-        case CDISASM_X86_NAME_CVTSD2SS: {
-            int to_double = instruction.name_id == CDISASM_X86_NAME_CVTSS2SD;
+        case CDISASM_X86_NAME_CVTSD2SS:
+        case CDISASM_X86_NAME_VCVTSS2SD:
+        case CDISASM_X86_NAME_VCVTSD2SS: {
+            /* SSE 2-op (dest, src). VEX 3-op (dest, src1-merge, src2). */
+            int to_double = instruction.name_id == CDISASM_X86_NAME_CVTSS2SD || instruction.name_id == CDISASM_X86_NAME_VCVTSS2SD;
+            int is_vex = (instruction.operand_count == 3u);
+            const cdisasm_x86_operand *src1_op = is_vex ? &instruction.opcode[1] : &instruction.opcode[0];
+            const cdisasm_x86_operand *src2_op = is_vex ? &instruction.opcode[2] : &instruction.opcode[1];
             uint64_t bits = 0u;
-            if (instruction.operand_count != 2u || instruction.opcode[0].type != CDISASM_OPERAND_REGISTER ||
-                instruction.opcode[0].reg < CDISASM_X86_REG_XMM0 || instruction.opcode[0].reg > CDISASM_X86_REG_XMM15)
+            uint8_t dest_bytes[16];
+            if ((is_vex ? instruction.operand_count != 3u : instruction.operand_count != 2u) || instruction.opcode[0].type != CDISASM_OPERAND_REGISTER ||
+                instruction.opcode[0].reg < CDISASM_X86_REG_XMM0 || instruction.opcode[0].reg > CDISASM_X86_REG_XMM15 ||
+                src1_op->type != CDISASM_OPERAND_REGISTER || src1_op->reg < CDISASM_X86_REG_XMM0 || src1_op->reg > CDISASM_X86_REG_XMM15)
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            status = xxemul_x86_read_xmm_scalar(emulator, &instruction, &instruction.opcode[1], next_ip,
+            status = xxemul_x86_read_xmm_scalar(emulator, &instruction, src2_op, next_ip,
                                                 to_double ? sizeof(float) : sizeof(double), &bits);
             if (status != XXEMUL_STATUS_OK) return status;
-            {
-                uint8_t *destination = emulator->x86.xmm[instruction.opcode[0].reg - CDISASM_X86_REG_XMM0];
-                if (to_double) {
-                    float scalar;
-                    double converted;
-                    memcpy(&scalar, &bits, sizeof(scalar));
-                    converted = (double)scalar;
-                    memcpy(destination, &converted, sizeof(converted));
-                } else {
-                    double scalar;
-                    float converted;
-                    memcpy(&scalar, &bits, sizeof(scalar));
-                    converted = (float)scalar;
-                    memcpy(destination, &converted, sizeof(converted));
-                }
+            memcpy(dest_bytes, emulator->x86.xmm[src1_op->reg - CDISASM_X86_REG_XMM0], 16u);
+            if (to_double) {
+                float scalar;
+                double converted;
+                memcpy(&scalar, &bits, sizeof(scalar));
+                converted = (double)scalar;
+                memcpy(dest_bytes, &converted, sizeof(converted));
+            } else {
+                double scalar;
+                float converted;
+                memcpy(&scalar, &bits, sizeof(scalar));
+                converted = (float)scalar;
+                memcpy(dest_bytes, &converted, sizeof(converted));
             }
+            memcpy(emulator->x86.xmm[instruction.opcode[0].reg - CDISASM_X86_REG_XMM0], dest_bytes, 16u);
             break;
         }
         case CDISASM_X86_NAME_CVTPS2PD:
@@ -4767,6 +4796,26 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             memcpy(result + 8u, result, 8u);
             status = xxemul_x86_write_xmm_operand(emulator, &instruction, &instruction.opcode[0], next_ip, result);
         } break;
+        case CDISASM_X86_NAME_VMOVSS:
+        case CDISASM_X86_NAME_VMOVSD:
+            /* VEX register-merge form: VMOVSD xmm1, xmm2, xmm3 -> dest = xmm2
+             * with its low scalar replaced by xmm3's low scalar (rest of YMM
+             * zeroed). The 2-operand load/store forms fall through to the
+             * shared logic below. */
+            if (instruction.operand_count == 3u) {
+                size_t scalar_size = instruction.name_id == CDISASM_X86_NAME_VMOVSS ? sizeof(float) : sizeof(double);
+                uint8_t dest_bytes[16];
+                if (instruction.opcode[0].type != CDISASM_OPERAND_REGISTER || instruction.opcode[0].reg < CDISASM_X86_REG_XMM0 || instruction.opcode[0].reg > CDISASM_X86_REG_XMM15 ||
+                    instruction.opcode[1].type != CDISASM_OPERAND_REGISTER || instruction.opcode[1].reg < CDISASM_X86_REG_XMM0 || instruction.opcode[1].reg > CDISASM_X86_REG_XMM15 ||
+                    instruction.opcode[2].type != CDISASM_OPERAND_REGISTER || instruction.opcode[2].reg < CDISASM_X86_REG_XMM0 || instruction.opcode[2].reg > CDISASM_X86_REG_XMM15)
+                    return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                memcpy(dest_bytes, emulator->x86.xmm[instruction.opcode[1].reg - CDISASM_X86_REG_XMM0], 16u);
+                memcpy(dest_bytes, emulator->x86.xmm[instruction.opcode[2].reg - CDISASM_X86_REG_XMM0], scalar_size);
+                memcpy(emulator->x86.xmm[instruction.opcode[0].reg - CDISASM_X86_REG_XMM0], dest_bytes, 16u);
+                status = XXEMUL_STATUS_OK;
+                break;
+            }
+            /* fall through to the 2-operand MOVSS/MOVSD load/store logic */
         case CDISASM_X86_NAME_MOVSS:
         case CDISASM_X86_NAME_MOVSD:
             if (instruction.name_id == CDISASM_X86_NAME_MOVSD && instruction.operand_count == 2u && instruction.opcode[0].type == CDISASM_OPERAND_MEMORY &&
@@ -4776,7 +4825,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             }
             if (instruction.operand_count != 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             {
-                size_t scalar_size = instruction.name_id == CDISASM_X86_NAME_MOVSS ? sizeof(float) : sizeof(double);
+                size_t scalar_size = (instruction.name_id == CDISASM_X86_NAME_MOVSS || instruction.name_id == CDISASM_X86_NAME_VMOVSS) ? sizeof(float) : sizeof(double);
                 const cdisasm_x86_operand *destination = &instruction.opcode[0];
                 const cdisasm_x86_operand *source = &instruction.opcode[1];
                 if (destination->type == CDISASM_OPERAND_REGISTER && destination->reg >= CDISASM_X86_REG_XMM0 && destination->reg <= CDISASM_X86_REG_XMM15) {
@@ -4962,59 +5011,158 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_MINSS:
         case CDISASM_X86_NAME_MAXSD:
         case CDISASM_X86_NAME_MINSD:
-            if (instruction.operand_count != 2u || instruction.opcode[0].type != CDISASM_OPERAND_REGISTER || instruction.opcode[0].reg < CDISASM_X86_REG_XMM0 ||
-                instruction.opcode[0].reg > CDISASM_X86_REG_XMM15)
-                return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        case CDISASM_X86_NAME_VADDSS:
+        case CDISASM_X86_NAME_VSUBSS:
+        case CDISASM_X86_NAME_VMULSS:
+        case CDISASM_X86_NAME_VDIVSS:
+        case CDISASM_X86_NAME_VADDSD:
+        case CDISASM_X86_NAME_VSUBSD:
+        case CDISASM_X86_NAME_VMULSD:
+        case CDISASM_X86_NAME_VDIVSD:
+        case CDISASM_X86_NAME_VMAXSS:
+        case CDISASM_X86_NAME_VMINSS:
+        case CDISASM_X86_NAME_VMAXSD:
+        case CDISASM_X86_NAME_VMINSD:
+            /* SSE scalar arith is 2-operand (dest OP= src); the VEX forms are
+             * 3-operand (dest = src1 OP src2) and zero the rest of the dest
+             * YMM. We model 128-bit XMM: dest = src1 with its low scalar
+             * replaced by the result, which matches for the 128-bit view. */
             {
-                int single = instruction.name_id == CDISASM_X86_NAME_ADDSS || instruction.name_id == CDISASM_X86_NAME_SUBSS ||
-                             instruction.name_id == CDISASM_X86_NAME_MULSS || instruction.name_id == CDISASM_X86_NAME_DIVSS ||
-                             instruction.name_id == CDISASM_X86_NAME_MAXSS || instruction.name_id == CDISASM_X86_NAME_MINSS;
+                uint16_t nm = instruction.name_id;
+                int is_vex = (instruction.operand_count == 3u);
+                int single = nm == CDISASM_X86_NAME_ADDSS || nm == CDISASM_X86_NAME_SUBSS || nm == CDISASM_X86_NAME_MULSS ||
+                             nm == CDISASM_X86_NAME_DIVSS || nm == CDISASM_X86_NAME_MAXSS || nm == CDISASM_X86_NAME_MINSS ||
+                             nm == CDISASM_X86_NAME_VADDSS || nm == CDISASM_X86_NAME_VSUBSS || nm == CDISASM_X86_NAME_VMULSS ||
+                             nm == CDISASM_X86_NAME_VDIVSS || nm == CDISASM_X86_NAME_VMAXSS || nm == CDISASM_X86_NAME_VMINSS;
+                int is_add = nm == CDISASM_X86_NAME_ADDSS || nm == CDISASM_X86_NAME_ADDSD || nm == CDISASM_X86_NAME_VADDSS || nm == CDISASM_X86_NAME_VADDSD;
+                int is_sub = nm == CDISASM_X86_NAME_SUBSS || nm == CDISASM_X86_NAME_SUBSD || nm == CDISASM_X86_NAME_VSUBSS || nm == CDISASM_X86_NAME_VSUBSD;
+                int is_mul = nm == CDISASM_X86_NAME_MULSS || nm == CDISASM_X86_NAME_MULSD || nm == CDISASM_X86_NAME_VMULSS || nm == CDISASM_X86_NAME_VMULSD;
+                int is_div = nm == CDISASM_X86_NAME_DIVSS || nm == CDISASM_X86_NAME_DIVSD || nm == CDISASM_X86_NAME_VDIVSS || nm == CDISASM_X86_NAME_VDIVSD;
+                int is_max = nm == CDISASM_X86_NAME_MAXSS || nm == CDISASM_X86_NAME_MAXSD || nm == CDISASM_X86_NAME_VMAXSS || nm == CDISASM_X86_NAME_VMAXSD;
                 size_t scalar_size = single ? sizeof(float) : sizeof(double);
-                uint8_t *destination = emulator->x86.xmm[instruction.opcode[0].reg - CDISASM_X86_REG_XMM0];
+                const cdisasm_x86_operand *src1_op = is_vex ? &instruction.opcode[1] : &instruction.opcode[0];
+                const cdisasm_x86_operand *src2_op = is_vex ? &instruction.opcode[2] : &instruction.opcode[1];
+                uint8_t dest_bytes[16];
                 uint64_t source_bits = 0u;
-                if (instruction.opcode[1].type == CDISASM_OPERAND_REGISTER && instruction.opcode[1].reg >= CDISASM_X86_REG_XMM0 &&
-                    instruction.opcode[1].reg <= CDISASM_X86_REG_XMM15) {
-                    memcpy(&source_bits, emulator->x86.xmm[instruction.opcode[1].reg - CDISASM_X86_REG_XMM0], scalar_size);
-                } else if (instruction.opcode[1].type == CDISASM_OPERAND_MEMORY && instruction.opcode[1].size == scalar_size) {
-                    status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[1], next_ip, &source_bits);
+                if ((is_vex && instruction.operand_count != 3u) || (!is_vex && instruction.operand_count != 2u) ||
+                    instruction.opcode[0].type != CDISASM_OPERAND_REGISTER || instruction.opcode[0].reg < CDISASM_X86_REG_XMM0 ||
+                    instruction.opcode[0].reg > CDISASM_X86_REG_XMM15 || src1_op->type != CDISASM_OPERAND_REGISTER ||
+                    src1_op->reg < CDISASM_X86_REG_XMM0 || src1_op->reg > CDISASM_X86_REG_XMM15)
+                    return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                /* dest starts as a copy of src1 (the merge source); for SSE src1 is the dest. */
+                memcpy(dest_bytes, emulator->x86.xmm[src1_op->reg - CDISASM_X86_REG_XMM0], 16u);
+                if (src2_op->type == CDISASM_OPERAND_REGISTER && src2_op->reg >= CDISASM_X86_REG_XMM0 && src2_op->reg <= CDISASM_X86_REG_XMM15) {
+                    memcpy(&source_bits, emulator->x86.xmm[src2_op->reg - CDISASM_X86_REG_XMM0], scalar_size);
+                } else if (src2_op->type == CDISASM_OPERAND_MEMORY && src2_op->size == scalar_size) {
+                    status = xxemul_x86_read_operand(emulator, &instruction, src2_op, next_ip, &source_bits);
                     if (status != XXEMUL_STATUS_OK) return status;
                 } else {
                     return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
                 }
                 if (single) {
                     float lhs, rhs;
-                    memcpy(&lhs, destination, sizeof(lhs));
+                    memcpy(&lhs, dest_bytes, sizeof(lhs));
                     memcpy(&rhs, &source_bits, sizeof(rhs));
-                    if (instruction.name_id == CDISASM_X86_NAME_ADDSS) lhs += rhs;
-                    else if (instruction.name_id == CDISASM_X86_NAME_SUBSS) lhs -= rhs;
-                    else if (instruction.name_id == CDISASM_X86_NAME_MULSS) lhs *= rhs;
-                    else if (instruction.name_id == CDISASM_X86_NAME_DIVSS) lhs /= rhs;
-                    else if (instruction.name_id == CDISASM_X86_NAME_MAXSS) lhs = (lhs > rhs) ? lhs : rhs;
-                    else lhs = (lhs < rhs) ? lhs : rhs; /* MINSS */
-                    memcpy(destination, &lhs, sizeof(lhs));
+                    if (is_add) lhs += rhs; else if (is_sub) lhs -= rhs; else if (is_mul) lhs *= rhs;
+                    else if (is_div) lhs /= rhs; else if (is_max) lhs = (lhs > rhs) ? lhs : rhs; else lhs = (lhs < rhs) ? lhs : rhs;
+                    memcpy(dest_bytes, &lhs, sizeof(lhs));
                 } else {
                     double lhs, rhs;
-                    memcpy(&lhs, destination, sizeof(lhs));
+                    memcpy(&lhs, dest_bytes, sizeof(lhs));
                     memcpy(&rhs, &source_bits, sizeof(rhs));
-                    if (instruction.name_id == CDISASM_X86_NAME_ADDSD) lhs += rhs;
-                    else if (instruction.name_id == CDISASM_X86_NAME_SUBSD) lhs -= rhs;
-                    else if (instruction.name_id == CDISASM_X86_NAME_MULSD) lhs *= rhs;
-                    else if (instruction.name_id == CDISASM_X86_NAME_DIVSD) lhs /= rhs;
-                    else if (instruction.name_id == CDISASM_X86_NAME_MAXSD) lhs = (lhs > rhs) ? lhs : rhs;
-                    else lhs = (lhs < rhs) ? lhs : rhs; /* MINSD */
-                    memcpy(destination, &lhs, sizeof(lhs));
+                    if (is_add) lhs += rhs; else if (is_sub) lhs -= rhs; else if (is_mul) lhs *= rhs;
+                    else if (is_div) lhs /= rhs; else if (is_max) lhs = (lhs > rhs) ? lhs : rhs; else lhs = (lhs < rhs) ? lhs : rhs;
+                    memcpy(dest_bytes, &lhs, sizeof(lhs));
                 }
+                memcpy(emulator->x86.xmm[instruction.opcode[0].reg - CDISASM_X86_REG_XMM0], dest_bytes, 16u);
             }
             break;
+        case CDISASM_X86_NAME_VFMADD132SS: case CDISASM_X86_NAME_VFMADD213SS: case CDISASM_X86_NAME_VFMADD231SS:
+        case CDISASM_X86_NAME_VFMADD132SD: case CDISASM_X86_NAME_VFMADD213SD: case CDISASM_X86_NAME_VFMADD231SD:
+        case CDISASM_X86_NAME_VFMSUB132SS: case CDISASM_X86_NAME_VFMSUB213SS: case CDISASM_X86_NAME_VFMSUB231SS:
+        case CDISASM_X86_NAME_VFMSUB132SD: case CDISASM_X86_NAME_VFMSUB213SD: case CDISASM_X86_NAME_VFMSUB231SD:
+        case CDISASM_X86_NAME_VFNMADD132SS: case CDISASM_X86_NAME_VFNMADD213SS: case CDISASM_X86_NAME_VFNMADD231SS:
+        case CDISASM_X86_NAME_VFNMADD132SD: case CDISASM_X86_NAME_VFNMADD213SD: case CDISASM_X86_NAME_VFNMADD231SD:
+        case CDISASM_X86_NAME_VFNMSUB132SS: case CDISASM_X86_NAME_VFNMSUB213SS: case CDISASM_X86_NAME_VFNMSUB231SS:
+        case CDISASM_X86_NAME_VFNMSUB132SD: case CDISASM_X86_NAME_VFNMSUB213SD: case CDISASM_X86_NAME_VFNMSUB231SD: {
+            /* FMA3 scalar: 3 XMM operands, dest is also a source. For
+             * VFMADDxyz dst,o1,o2 the digits pick the multiply/add roles out of
+             * {dst,o1,o2}: 132 -> dst*o2 + o1, 213 -> o1*dst + o2,
+             * 231 -> o1*o2 + dst. fmsub negates the addend, fnmadd the product,
+             * fnmsub both. fma()/fmaf() give the single-rounding result. */
+            uint16_t nm = instruction.name_id;
+            int single = nm == CDISASM_X86_NAME_VFMADD132SS || nm == CDISASM_X86_NAME_VFMADD213SS || nm == CDISASM_X86_NAME_VFMADD231SS ||
+                         nm == CDISASM_X86_NAME_VFMSUB132SS || nm == CDISASM_X86_NAME_VFMSUB213SS || nm == CDISASM_X86_NAME_VFMSUB231SS ||
+                         nm == CDISASM_X86_NAME_VFNMADD132SS || nm == CDISASM_X86_NAME_VFNMADD213SS || nm == CDISASM_X86_NAME_VFNMADD231SS ||
+                         nm == CDISASM_X86_NAME_VFNMSUB132SS || nm == CDISASM_X86_NAME_VFNMSUB213SS || nm == CDISASM_X86_NAME_VFNMSUB231SS;
+            int order132 = nm == CDISASM_X86_NAME_VFMADD132SS || nm == CDISASM_X86_NAME_VFMADD132SD || nm == CDISASM_X86_NAME_VFMSUB132SS || nm == CDISASM_X86_NAME_VFMSUB132SD ||
+                           nm == CDISASM_X86_NAME_VFNMADD132SS || nm == CDISASM_X86_NAME_VFNMADD132SD || nm == CDISASM_X86_NAME_VFNMSUB132SS || nm == CDISASM_X86_NAME_VFNMSUB132SD;
+            int order213 = nm == CDISASM_X86_NAME_VFMADD213SS || nm == CDISASM_X86_NAME_VFMADD213SD || nm == CDISASM_X86_NAME_VFMSUB213SS || nm == CDISASM_X86_NAME_VFMSUB213SD ||
+                           nm == CDISASM_X86_NAME_VFNMADD213SS || nm == CDISASM_X86_NAME_VFNMADD213SD || nm == CDISASM_X86_NAME_VFNMSUB213SS || nm == CDISASM_X86_NAME_VFNMSUB213SD;
+            int neg_product = nm == CDISASM_X86_NAME_VFNMADD132SS || nm == CDISASM_X86_NAME_VFNMADD213SS || nm == CDISASM_X86_NAME_VFNMADD231SS ||
+                              nm == CDISASM_X86_NAME_VFNMADD132SD || nm == CDISASM_X86_NAME_VFNMADD213SD || nm == CDISASM_X86_NAME_VFNMADD231SD ||
+                              nm == CDISASM_X86_NAME_VFNMSUB132SS || nm == CDISASM_X86_NAME_VFNMSUB213SS || nm == CDISASM_X86_NAME_VFNMSUB231SS ||
+                              nm == CDISASM_X86_NAME_VFNMSUB132SD || nm == CDISASM_X86_NAME_VFNMSUB213SD || nm == CDISASM_X86_NAME_VFNMSUB231SD;
+            int neg_addend = nm == CDISASM_X86_NAME_VFMSUB132SS || nm == CDISASM_X86_NAME_VFMSUB213SS || nm == CDISASM_X86_NAME_VFMSUB231SS ||
+                             nm == CDISASM_X86_NAME_VFMSUB132SD || nm == CDISASM_X86_NAME_VFMSUB213SD || nm == CDISASM_X86_NAME_VFMSUB231SD ||
+                             nm == CDISASM_X86_NAME_VFNMSUB132SS || nm == CDISASM_X86_NAME_VFNMSUB213SS || nm == CDISASM_X86_NAME_VFNMSUB231SS ||
+                             nm == CDISASM_X86_NAME_VFNMSUB132SD || nm == CDISASM_X86_NAME_VFNMSUB213SD || nm == CDISASM_X86_NAME_VFNMSUB231SD;
+            size_t scalar_size = single ? sizeof(float) : sizeof(double);
+            uint8_t dest_bytes[16];
+            uint64_t a_bits = 0u, o1_bits = 0u, o2_bits = 0u;
+            if (instruction.operand_count != 3u || instruction.opcode[0].type != CDISASM_OPERAND_REGISTER ||
+                instruction.opcode[0].reg < CDISASM_X86_REG_XMM0 || instruction.opcode[0].reg > CDISASM_X86_REG_XMM15 ||
+                instruction.opcode[1].type != CDISASM_OPERAND_REGISTER || instruction.opcode[1].reg < CDISASM_X86_REG_XMM0 || instruction.opcode[1].reg > CDISASM_X86_REG_XMM15)
+                return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            memcpy(dest_bytes, emulator->x86.xmm[instruction.opcode[0].reg - CDISASM_X86_REG_XMM0], 16u);
+            memcpy(&a_bits, dest_bytes, scalar_size);
+            memcpy(&o1_bits, emulator->x86.xmm[instruction.opcode[1].reg - CDISASM_X86_REG_XMM0], scalar_size);
+            if (instruction.opcode[2].type == CDISASM_OPERAND_REGISTER && instruction.opcode[2].reg >= CDISASM_X86_REG_XMM0 && instruction.opcode[2].reg <= CDISASM_X86_REG_XMM15) {
+                memcpy(&o2_bits, emulator->x86.xmm[instruction.opcode[2].reg - CDISASM_X86_REG_XMM0], scalar_size);
+            } else if (instruction.opcode[2].type == CDISASM_OPERAND_MEMORY && instruction.opcode[2].size == scalar_size) {
+                status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[2], next_ip, &o2_bits);
+                if (status != XXEMUL_STATUS_OK) return status;
+            } else {
+                return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            }
+            if (single) {
+                float a, o1, o2, m1, m2, add, r;
+                memcpy(&a, &a_bits, 4u); memcpy(&o1, &o1_bits, 4u); memcpy(&o2, &o2_bits, 4u);
+                if (order132) { m1 = a; m2 = o2; add = o1; }
+                else if (order213) { m1 = o1; m2 = a; add = o2; }
+                else { m1 = o1; m2 = o2; add = a; }
+                if (neg_product) m1 = -m1;
+                if (neg_addend) add = -add;
+                r = fmaf(m1, m2, add);
+                memcpy(dest_bytes, &r, 4u);
+            } else {
+                double a, o1, o2, m1, m2, add, r;
+                memcpy(&a, &a_bits, 8u); memcpy(&o1, &o1_bits, 8u); memcpy(&o2, &o2_bits, 8u);
+                if (order132) { m1 = a; m2 = o2; add = o1; }
+                else if (order213) { m1 = o1; m2 = a; add = o2; }
+                else { m1 = o1; m2 = o2; add = a; }
+                if (neg_product) m1 = -m1;
+                if (neg_addend) add = -add;
+                r = fma(m1, m2, add);
+                memcpy(dest_bytes, &r, 8u);
+            }
+            memcpy(emulator->x86.xmm[instruction.opcode[0].reg - CDISASM_X86_REG_XMM0], dest_bytes, 16u);
+            break;
+        }
         case CDISASM_X86_NAME_UCOMISS:
         case CDISASM_X86_NAME_COMISS:
         case CDISASM_X86_NAME_UCOMISD:
         case CDISASM_X86_NAME_COMISD:
+        case CDISASM_X86_NAME_VUCOMISS:
+        case CDISASM_X86_NAME_VCOMISS:
+        case CDISASM_X86_NAME_VUCOMISD:
+        case CDISASM_X86_NAME_VCOMISD:
             if (instruction.operand_count != 2u || instruction.opcode[0].type != CDISASM_OPERAND_REGISTER || instruction.opcode[0].reg < CDISASM_X86_REG_XMM0 ||
                 instruction.opcode[0].reg > CDISASM_X86_REG_XMM15)
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             {
-                int single = instruction.name_id == CDISASM_X86_NAME_UCOMISS || instruction.name_id == CDISASM_X86_NAME_COMISS;
+                int single = instruction.name_id == CDISASM_X86_NAME_UCOMISS || instruction.name_id == CDISASM_X86_NAME_COMISS ||
+                             instruction.name_id == CDISASM_X86_NAME_VUCOMISS || instruction.name_id == CDISASM_X86_NAME_VCOMISS;
                 size_t scalar_size = single ? sizeof(float) : sizeof(double);
                 const uint8_t *lhs_bits = emulator->x86.xmm[instruction.opcode[0].reg - CDISASM_X86_REG_XMM0];
                 uint64_t rhs_bits = 0u;

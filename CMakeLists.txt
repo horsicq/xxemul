@@ -531,7 +531,7 @@ if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests AND _xxemul_full_p
     add_test(NAME xxemul_dos_bios_clock_tests COMMAND xxemul_dos_bios_clock_tests)
     set_tests_properties(xxemul_dos_bios_clock_tests PROPERTIES TIMEOUT 30)
     add_executable(xxemul_dos_bios_keyboard_tests tests/test_dos_bios_keyboard.c)
-    target_link_libraries(xxemul_dos_bios_keyboard_tests PRIVATE xxemul::xxemul)
+    target_link_libraries(xxemul_dos_bios_keyboard_tests PRIVATE xxemul::xxemul cdisasm::cdisasm xxfclib::xxfclib)
     add_test(NAME xxemul_dos_bios_keyboard_tests COMMAND xxemul_dos_bios_keyboard_tests)
     add_executable(xxemul_dos_vga_tests tests/test_dos_vga.c)
     target_link_libraries(xxemul_dos_vga_tests PRIVATE xxemul::xxemul)
