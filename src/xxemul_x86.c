@@ -4904,6 +4904,8 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_SUBPD:
         case CDISASM_X86_NAME_MULPD:
         case CDISASM_X86_NAME_DIVPD:
+        case CDISASM_X86_NAME_MAXPD:
+        case CDISASM_X86_NAME_MINPD:
             if (instruction.operand_count != 2u || instruction.opcode[0].type != CDISASM_OPERAND_REGISTER ||
                 instruction.opcode[0].reg < CDISASM_X86_REG_XMM0 || instruction.opcode[0].reg > CDISASM_X86_REG_XMM15)
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
@@ -4920,7 +4922,30 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     if (instruction.name_id == CDISASM_X86_NAME_ADDPD) lhs[lane] += rhs[lane];
                     else if (instruction.name_id == CDISASM_X86_NAME_SUBPD) lhs[lane] -= rhs[lane];
                     else if (instruction.name_id == CDISASM_X86_NAME_MULPD) lhs[lane] *= rhs[lane];
-                    else lhs[lane] /= rhs[lane];
+                    else if (instruction.name_id == CDISASM_X86_NAME_DIVPD) lhs[lane] /= rhs[lane];
+                    else if (instruction.name_id == CDISASM_X86_NAME_MAXPD) lhs[lane] = (lhs[lane] > rhs[lane]) ? lhs[lane] : rhs[lane];
+                    else lhs[lane] = (lhs[lane] < rhs[lane]) ? lhs[lane] : rhs[lane]; /* MINPD */
+                }
+                memcpy(destination, lhs, sizeof(lhs));
+            }
+            break;
+        case CDISASM_X86_NAME_MAXPS:
+        case CDISASM_X86_NAME_MINPS:
+            if (instruction.operand_count != 2u || instruction.opcode[0].type != CDISASM_OPERAND_REGISTER ||
+                instruction.opcode[0].reg < CDISASM_X86_REG_XMM0 || instruction.opcode[0].reg > CDISASM_X86_REG_XMM15)
+                return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            {
+                uint8_t source[16];
+                float lhs[4], rhs[4];
+                size_t lane;
+                uint8_t *destination = emulator->x86.xmm[instruction.opcode[0].reg - CDISASM_X86_REG_XMM0];
+                status = xxemul_x86_read_xmm_operand(emulator, &instruction, &instruction.opcode[1], next_ip, source);
+                if (status != XXEMUL_STATUS_OK) return status;
+                memcpy(lhs, destination, sizeof(lhs));
+                memcpy(rhs, source, sizeof(rhs));
+                for (lane = 0u; lane < 4u; ++lane) {
+                    if (instruction.name_id == CDISASM_X86_NAME_MAXPS) lhs[lane] = (lhs[lane] > rhs[lane]) ? lhs[lane] : rhs[lane];
+                    else lhs[lane] = (lhs[lane] < rhs[lane]) ? lhs[lane] : rhs[lane]; /* MINPS */
                 }
                 memcpy(destination, lhs, sizeof(lhs));
             }
@@ -4933,12 +4958,17 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_SUBSD:
         case CDISASM_X86_NAME_MULSD:
         case CDISASM_X86_NAME_DIVSD:
+        case CDISASM_X86_NAME_MAXSS:
+        case CDISASM_X86_NAME_MINSS:
+        case CDISASM_X86_NAME_MAXSD:
+        case CDISASM_X86_NAME_MINSD:
             if (instruction.operand_count != 2u || instruction.opcode[0].type != CDISASM_OPERAND_REGISTER || instruction.opcode[0].reg < CDISASM_X86_REG_XMM0 ||
                 instruction.opcode[0].reg > CDISASM_X86_REG_XMM15)
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             {
                 int single = instruction.name_id == CDISASM_X86_NAME_ADDSS || instruction.name_id == CDISASM_X86_NAME_SUBSS ||
-                             instruction.name_id == CDISASM_X86_NAME_MULSS || instruction.name_id == CDISASM_X86_NAME_DIVSS;
+                             instruction.name_id == CDISASM_X86_NAME_MULSS || instruction.name_id == CDISASM_X86_NAME_DIVSS ||
+                             instruction.name_id == CDISASM_X86_NAME_MAXSS || instruction.name_id == CDISASM_X86_NAME_MINSS;
                 size_t scalar_size = single ? sizeof(float) : sizeof(double);
                 uint8_t *destination = emulator->x86.xmm[instruction.opcode[0].reg - CDISASM_X86_REG_XMM0];
                 uint64_t source_bits = 0u;
@@ -4958,7 +4988,9 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     if (instruction.name_id == CDISASM_X86_NAME_ADDSS) lhs += rhs;
                     else if (instruction.name_id == CDISASM_X86_NAME_SUBSS) lhs -= rhs;
                     else if (instruction.name_id == CDISASM_X86_NAME_MULSS) lhs *= rhs;
-                    else lhs /= rhs;
+                    else if (instruction.name_id == CDISASM_X86_NAME_DIVSS) lhs /= rhs;
+                    else if (instruction.name_id == CDISASM_X86_NAME_MAXSS) lhs = (lhs > rhs) ? lhs : rhs;
+                    else lhs = (lhs < rhs) ? lhs : rhs; /* MINSS */
                     memcpy(destination, &lhs, sizeof(lhs));
                 } else {
                     double lhs, rhs;
@@ -4967,7 +4999,9 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     if (instruction.name_id == CDISASM_X86_NAME_ADDSD) lhs += rhs;
                     else if (instruction.name_id == CDISASM_X86_NAME_SUBSD) lhs -= rhs;
                     else if (instruction.name_id == CDISASM_X86_NAME_MULSD) lhs *= rhs;
-                    else lhs /= rhs;
+                    else if (instruction.name_id == CDISASM_X86_NAME_DIVSD) lhs /= rhs;
+                    else if (instruction.name_id == CDISASM_X86_NAME_MAXSD) lhs = (lhs > rhs) ? lhs : rhs;
+                    else lhs = (lhs < rhs) ? lhs : rhs; /* MINSD */
                     memcpy(destination, &lhs, sizeof(lhs));
                 }
             }

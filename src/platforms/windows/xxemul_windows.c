@@ -13994,8 +13994,33 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         uint32_t precision = (raw >> 8u) & 3u;
         uint32_t mask = (uint32_t)arg[1] & 0x7031fu;
         uint32_t updated;
-        /* x64 _controlfp controls MXCSR. There is no MXCSR model here. */
-        if (word_size != 4u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        /* x64 has no runtime x87 control word in play; _controlfp reflects MXCSR. */
+        if (word_size != 4u) {
+            uint32_t mx = process->emulator->x86_mxcsr;
+            uint32_t cur = 0u, mask2, upd, nmx;
+            if (mx & 0x0080u) cur |= 0x10u;      /* IM -> _EM_INVALID */
+            if (mx & 0x0100u) cur |= 0x80000u;   /* DM -> _EM_DENORMAL */
+            if (mx & 0x0200u) cur |= 0x08u;      /* ZM -> _EM_ZERODIVIDE */
+            if (mx & 0x0400u) cur |= 0x04u;      /* OM -> _EM_OVERFLOW */
+            if (mx & 0x0800u) cur |= 0x02u;      /* UM -> _EM_UNDERFLOW */
+            if (mx & 0x1000u) cur |= 0x01u;      /* PM -> _EM_INEXACT */
+            cur |= ((mx >> 13u) & 3u) << 8u;     /* RC: MXCSR[14:13] -> control[9:8] */
+            if (mx & 0x8000u) cur |= 0x1000000u; /* FZ -> _DN_FLUSH */
+            mask2 = (uint32_t)arg[1] & 0x130031fu; /* _MCW_EM | _MCW_RC | _MCW_DN */
+            upd = (cur & ~mask2) | ((uint32_t)arg[0] & mask2);
+            nmx = mx & ~UINT32_C(0xFF80);        /* clear masks, RC and FZ; keep flags and DAZ */
+            if (upd & 0x10u) nmx |= 0x0080u;
+            if (upd & 0x80000u) nmx |= 0x0100u;
+            if (upd & 0x08u) nmx |= 0x0200u;
+            if (upd & 0x04u) nmx |= 0x0400u;
+            if (upd & 0x02u) nmx |= 0x0800u;
+            if (upd & 0x01u) nmx |= 0x1000u;
+            nmx |= ((upd >> 8u) & 3u) << 13u;
+            if (upd & 0x1000000u) nmx |= 0x8000u;
+            process->emulator->x86_mxcsr = nmx;
+            *result = upd;
+            return XXEMUL_STATUS_OK;
+        }
         current |= precision == 0u ? 0x20000u : precision == 2u ? 0x10000u : 0u;
         updated = (current & ~mask) | ((uint32_t)arg[0] & mask);
         precision = updated & 0x30000u;
