@@ -360,6 +360,8 @@ XXEMUL_API size_t xxemul_get_region_size(const xxemul *emulator);
 XXEMUL_API xxemul_status xxemul_read_memory(xxemul *emulator, uint64_t address, void *buffer, size_t size);
 XXEMUL_API xxemul_status xxemul_write_memory(xxemul *emulator, uint64_t address, const void *buffer, size_t size);
 
+/** Read-only snapshot of the modeled x87 and XMM fields in FXSAVE layout. */
+XXEMUL_API xxemul_status xxemul_get_x86_fxsave(const xxemul *emulator, uint8_t bytes[512]);
 XXEMUL_API xxemul_status xxemul_get_x86_state(const xxemul *emulator, xxemul_x86_state *state);
 XXEMUL_API xxemul_status xxemul_set_x86_state(xxemul *emulator, const xxemul_x86_state *state);
 /** Controls decoding of undocumented x86 opcodes for formatting and execution.
@@ -433,7 +435,7 @@ typedef void (*xxemul_memory_hook)(void *context, uint64_t address, size_t size,
 XXEMUL_API xxemul_status xxemul_set_output_callback(xxemul *emulator, xxemul_output_callback callback, void *context);
 XXEMUL_API xxemul_status xxemul_set_memory_hook(xxemul *emulator, xxemul_memory_hook hook, void *context);
 /** When enabled, a guest INT3 or INT 3 outside DOS returns
- * XXEMUL_STATUS_BREAKPOINT instead of halting the emulator; in DOS both go through vector 3. On M68K this
+ * XXEMUL_STATUS_BREAKPOINT instead of halting the emulator; in DOS an installed vector 3 handler takes precedence. On M68K this
  * intercepts ILLEGAL (0x4AFC), advances PC by two, and leaves TRAP #15 alone. */
 XXEMUL_API xxemul_status xxemul_set_debug_traps(xxemul *emulator, int enabled);
 /** Automatic Windows native-fault dispatch is enabled by default. Disabling it

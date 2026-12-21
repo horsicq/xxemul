@@ -6394,10 +6394,9 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     break;
                 }
                 if (right == 3u && vector_offset == 0u && vector_segment == 0u) {
-                    /* The synthetic DOS BIOS leaves INT3 unhooked. Match the
-                     * existing DOS debugger policy: an unhandled INT3 is a
-                     * breakpoint no-op, not an emulator-level hard failure. */
-                    status = XXEMUL_STATUS_OK;
+                    /* A guest handler takes precedence. With no handler, only a
+                     * debugger that requested traps should see this stop. */
+                    status = emulator->debug_traps ? XXEMUL_STATUS_BREAKPOINT : XXEMUL_STATUS_OK;
                     break;
                 }
                 if (right == 0x25u || right == 0x26u) {

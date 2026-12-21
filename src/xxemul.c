@@ -954,6 +954,15 @@ xxemul_status xxemul_store_integer(xxemul *emulator, uint64_t address, uint8_t s
     return xxemul_write_memory(emulator, address, bytes, size);
 }
 
+#if !XXEMUL_ENABLE_X86 && !XXEMUL_ENABLE_WINDOWS
+xxemul_status xxemul_get_x86_fxsave(const xxemul *emulator, uint8_t bytes[512])
+{
+    (void)emulator;
+    (void)bytes;
+    return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+}
+#endif
+
 xxemul_status xxemul_get_x86_state(const xxemul *emulator, xxemul_x86_state *state)
 {
     if (emulator == NULL || state == NULL || emulator->arch != XXEMUL_ARCH_X86) {

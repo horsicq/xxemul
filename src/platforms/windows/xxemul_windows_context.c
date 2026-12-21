@@ -306,6 +306,16 @@ static xxemul_status decode_fx(win_fp_context *fp, const uint8_t *in, unsigned x
     return decode_stack(fp, in + 32u, 16u, tags);
 }
 
+xxemul_status xxemul_get_x86_fxsave(const xxemul *e, uint8_t bytes[512])
+{
+    win_fp_context fp;
+    if (!e || !bytes || e->arch != XXEMUL_ARCH_X86) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (e->dos_no_8087) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    fp_load(e, &fp);
+    encode_fx(&fp, bytes, e->mode == XXEMUL_MODE_X86_64 ? 16u : 8u);
+    return XXEMUL_STATUS_OK;
+}
+
 xxemul_status xxemul_windows_fxsave(const xxemul *e, uint8_t bytes[512])
 {
     win_fp_context fp;
