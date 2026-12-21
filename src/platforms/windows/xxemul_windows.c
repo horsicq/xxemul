@@ -1639,6 +1639,7 @@ static const char *const win_export_names[] = {"LoadLibraryA",
                                                "WriteConsoleOutputA",
                                                "ReadConsoleOutputA",
                                                "ScrollConsoleScreenBufferA",
+                                               "GetLargestConsoleWindowSize",
                                                "GetHandleInformation",
                                                "GetProcessAffinityMask",
                                                "SetProcessAffinityMask",
@@ -1860,6 +1861,10 @@ static const char *const win_extra_export_names[] = {
     "NtUnmapViewOfSection",
     "ZwUnmapViewOfSection",
     "RtlGetCurrentPeb",
+    "RtlAddVectoredExceptionHandler",
+    "RtlRemoveVectoredExceptionHandler",
+    "RtlAddVectoredContinueHandler",
+    "RtlRemoveVectoredContinueHandler",
     "GetProcessHeaps",
     "RtlGetProcessHeaps",
     "TlsGetValue2",
@@ -2816,6 +2821,9 @@ static uint8_t win_argument_count(const char *name)
     if (win_equal(name, "FDICopy")) return 7u;
     if (win_equal(name, "FDIIsCabinet")) return 3u;
     if (win_equal(name, "FDIDestroy")) return 1u;
+    if (win_equal(name, "GetLargestConsoleWindowSize")) return 1u;
+    if (win_equal(name, "RtlAddVectoredExceptionHandler") || win_equal(name, "RtlAddVectoredContinueHandler")) return 2u;
+    if (win_equal(name, "RtlRemoveVectoredExceptionHandler") || win_equal(name, "RtlRemoveVectoredContinueHandler")) return 1u;
     if (strcmp(name, "??2@YAPAXI@Z") == 0 || strcmp(name, "??3@YAXPAX@Z") == 0) return 1u;
     if (win_equal(name, "strcat") || win_equal(name, "_strcmpi")) return 2u;
     if (win_equal(name, "_wcsdup")) return 1u;
@@ -15222,7 +15230,12 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "setlocale") == 0) return win_crt_setlocale(process, arg, result);
-    if (strcmp(name, "AddVectoredExceptionHandler") == 0 || strcmp(name, "AddVectoredContinueHandler") == 0) {
+    if (strcmp(name, "AddVectoredExceptionHandler") == 0 || strcmp(name, "AddVectoredContinueHandler") == 0 ||
+        strcmp(name, "RtlAddVectoredExceptionHandler") == 0 || strcmp(name, "RtlAddVectoredContinueHandler") == 0) {
+        /* The kernel32 AddVectored* functions are thin wrappers over these ntdll
+         * Rtl* exports with identical (First, Handler) arguments; Rust and Zig
+         * call the ntdll entry directly. Without this they hit the stub, which
+         * also skips the stdcall cleanup and corrupts ESP -> spurious fault. */
         win_vectored_handler *entry;
         size_t index;
         if (!arg[1]) {
@@ -15241,16 +15254,17 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         entry->callback = arg[1];
         entry->first = (uint8_t)(arg[0] != 0u);
         entry->active = 1u;
-        entry->continuation = strcmp(name, "AddVectoredContinueHandler") == 0;
+        entry->continuation = strstr(name, "Continue") != NULL;
         entry->order = ++process->vectored_sequence;
         entry->handle = process->runtime_base + WIN_VECTORED_HANDLE_OFFSET + entry->order * 16u;
         *result = entry->handle;
         if (win_process_sync_exception_flags(process) != XXEMUL_STATUS_OK) return XXEMUL_STATUS_ADDRESS_FAULT;
         return XXEMUL_STATUS_OK;
     }
-    if (strcmp(name, "RemoveVectoredExceptionHandler") == 0 || strcmp(name, "RemoveVectoredContinueHandler") == 0) {
+    if (strcmp(name, "RemoveVectoredExceptionHandler") == 0 || strcmp(name, "RemoveVectoredContinueHandler") == 0 ||
+        strcmp(name, "RtlRemoveVectoredExceptionHandler") == 0 || strcmp(name, "RtlRemoveVectoredContinueHandler") == 0) {
         size_t index;
-        int continuation = strcmp(name, "RemoveVectoredContinueHandler") == 0;
+        int continuation = strstr(name, "Continue") != NULL;
         for (index = 0; index < process->vectored_handler_count; ++index) {
             win_vectored_handler *entry = &process->vectored_handlers[index];
             if (entry->active && entry->handle == arg[0] && entry->continuation == continuation) {
@@ -17476,6 +17490,18 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
     if (strcmp(name, "WriteConsoleOutputA") == 0) return win_console_transfer(process, arg, result, 0);
     if (strcmp(name, "ReadConsoleOutputA") == 0) return win_console_transfer(process, arg, result, 1);
     if (strcmp(name, "ScrollConsoleScreenBufferA") == 0) return win_console_scroll(process, arg, result);
+    if (strcmp(name, "GetLargestConsoleWindowSize") == 0) {
+        /* Return a COORD (packed in EAX: Y<<16 | X) matching the 80x25 console
+         * reported by GetConsoleScreenBufferInfo. A zero COORD makes Borland's
+         * RTL console init size a 0-column screen and fault. */
+        if (arg[0] != 0x11u && arg[0] != 0x12u) {
+            process->last_error = 6u;
+            *result = 0u;
+            return XXEMUL_STATUS_OK;
+        }
+        *result = ((uint32_t)25u << 16) | 80u;
+        return XXEMUL_STATUS_OK;
+    }
     if (strcmp(name, "GetConsoleScreenBufferInfo") == 0) {
         uint8_t info[22] = {0};
         uint16_t fields[] = {80u, 25u, process->console_cursor_x, process->console_cursor_y, process->console_attributes, 0u, 0u, 79u, 24u, 80u, 25u};
