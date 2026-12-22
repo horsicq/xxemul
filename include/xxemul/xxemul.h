@@ -299,6 +299,42 @@ XXEMUL_API xxemul_status xxemul_set_clock(xxemul *emulator, int64_t epoch_unix, 
 /** Read the guest clock: its mode and the current guest time in epoch_unix. */
 XXEMUL_API xxemul_status xxemul_get_clock(const xxemul *emulator, int64_t *epoch_unix, xxemul_clock_mode *mode);
 
+/** The guest's volume identity: a universal, backend-shared description of the
+ * disk a guest sees — its serial number, label, filesystem name, and
+ * optionally a fixed capacity and free space. The default gives a stable
+ * serial and label; capacity stays 0, meaning the guest's real mounted drive
+ * reports its own size. Set total_bytes (and free_bytes) to report a fixed,
+ * ample disk instead, answering "not enough disk space". The DOS personality
+ * is the first consumer (INT 21h get-free-space and get-serial). */
+typedef struct xxemul_volume {
+    uint32_t serial;       /* 32-bit volume serial number. */
+    char label[12];        /* Up to 11 chars + NUL; empty means no label. */
+    char filesystem[9];    /* Filesystem name, e.g. "FAT16". */
+    uint64_t total_bytes;  /* 0 = report the real mounted size; else a fixed capacity. */
+    uint64_t free_bytes;   /* Free space when total_bytes is set. */
+} xxemul_volume;
+
+/** Fill in the default volume (stable serial and label, real capacity). */
+XXEMUL_API void xxemul_volume_default(xxemul_volume *volume);
+/** Set the guest volume identity; NULL restores the default. */
+XXEMUL_API xxemul_status xxemul_set_volume(xxemul *emulator, const xxemul_volume *volume);
+/** Read the guest volume identity. */
+XXEMUL_API xxemul_status xxemul_get_volume(const xxemul *emulator, xxemul_volume *volume);
+
+/** The guest's serial (COM) and parallel (LPT) ports: a universal,
+ * backend-shared count of how many of each the guest detects (equipment word,
+ * BIOS data area, INT 14h/INT 17h). The default is one of each. */
+XXEMUL_API xxemul_status xxemul_set_ports(xxemul *emulator, unsigned serial_count, unsigned parallel_count);
+/** Read the serial/parallel port counts. */
+XXEMUL_API xxemul_status xxemul_get_ports(const xxemul *emulator, unsigned *serial_count, unsigned *parallel_count);
+/** Echo COM / LPT output bytes to the guest's stdout stream (off by default).
+ * A convenience sink so printed or transmitted bytes are visible; a host that
+ * wants its own routing can read them another way. */
+XXEMUL_API xxemul_status xxemul_set_port_echo(xxemul *emulator, int serial_to_stdout, int parallel_to_stdout);
+/** Feed received bytes into a COM port (read back via INT 14h AH=2 or the UART
+ * receive register). Returns how many bytes were accepted into the FIFO. */
+XXEMUL_API unsigned xxemul_serial_input(xxemul *emulator, unsigned port, const void *bytes, size_t count);
+
 /** Receives bytes written through DOS or BIOS teletype output. */
 typedef void (*xxemul_dos_output_callback)(void *context, uint8_t byte);
 

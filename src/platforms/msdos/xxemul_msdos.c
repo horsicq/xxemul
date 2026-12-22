@@ -665,6 +665,21 @@ static xxemul_status xxemul_msdos_interrupt_inner(xxemul *emulator, uint8_t vect
             uint16_t available;
             uint16_t total;
 
+            if (emulator->volume.total_bytes != 0u) {
+                /* A fixed, ample volume. Grow the cluster so the count fits 16 bits. */
+                uint32_t bytes_per_cluster = 4096u;
+                while (emulator->volume.total_bytes / bytes_per_cluster > 0xfff0u && bytes_per_cluster < 0x8000u)
+                    bytes_per_cluster <<= 1u;
+                uint64_t t = emulator->volume.total_bytes / bytes_per_cluster;
+                uint64_t a = emulator->volume.free_bytes / bytes_per_cluster;
+                available = a > 0xffffu ? 0xffffu : (uint16_t)a;
+                total = t > 0xffffu ? 0xffffu : (uint16_t)t;
+                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, available);
+                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RCX, 512u);
+                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, total);
+                xxemul_dos_result(emulator, (uint16_t)(bytes_per_cluster / 512u), 0);
+                return XXEMUL_STATUS_OK;
+            }
             if (!xxemul_dos_files_drive_space(emulator, drive, &available, &total)) {
                 xxemul_dos_result(emulator, UINT16_MAX, 0);
                 return XXEMUL_STATUS_OK;
@@ -673,6 +688,40 @@ static xxemul_status xxemul_msdos_interrupt_inner(xxemul *emulator, uint8_t vect
             xxemul_x86_set_reg16(emulator, XXEMUL_X86_RCX, 512u);
             xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, total);
             xxemul_dos_result(emulator, 8u, 0);
+            return XXEMUL_STATUS_OK;
+        }
+        case 0x69u: {
+            /* Get/set the disk serial number and volume identity. */
+            uint8_t sub = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
+            uint16_t offset = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
+            if (sub == 0u) {
+                uint8_t info[25];
+                size_t i;
+                memset(info, ' ', sizeof(info));
+                info[0] = 0u; info[1] = 0u; /* info level */
+                info[2] = (uint8_t)emulator->volume.serial;
+                info[3] = (uint8_t)(emulator->volume.serial >> 8u);
+                info[4] = (uint8_t)(emulator->volume.serial >> 16u);
+                info[5] = (uint8_t)(emulator->volume.serial >> 24u);
+                for (i = 0u; i < 11u && emulator->volume.label[i]; ++i) info[6u + i] = (uint8_t)emulator->volume.label[i];
+                for (i = 0u; i < 8u && emulator->volume.filesystem[i]; ++i) info[17u + i] = (uint8_t)emulator->volume.filesystem[i];
+                if (xxemul_x86_dos_write_segment(emulator, XXEMUL_X86_DS, offset, info, sizeof(info)) != XXEMUL_STATUS_OK) {
+                    xxemul_dos_result(emulator, 0x1fu, 1);
+                    return XXEMUL_STATUS_OK;
+                }
+                emulator->x86.flags &= ~UINT64_C(1);
+                return XXEMUL_STATUS_OK;
+            }
+            if (sub == 1u) {
+                uint8_t info[6];
+                if (xxemul_x86_dos_read_segment(emulator, XXEMUL_X86_DS, offset, info, sizeof(info)) == XXEMUL_STATUS_OK) {
+                    emulator->volume.serial = (uint32_t)info[2] | ((uint32_t)info[3] << 8u) |
+                                              ((uint32_t)info[4] << 16u) | ((uint32_t)info[5] << 24u);
+                }
+                emulator->x86.flags &= ~UINT64_C(1);
+                return XXEMUL_STATUS_OK;
+            }
+            xxemul_dos_result(emulator, 1u, 1);
             return XXEMUL_STATUS_OK;
         }
         case 0x26u:

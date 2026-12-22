@@ -114,6 +114,9 @@ static xxemul *xxemul_allocate_cpu(xxemul_arch arch, xxemul_mode mode, cdisasm_c
         return NULL;
     }
     xxemul_machine_profile_default(&emulator->machine_profile);
+    xxemul_volume_default(&emulator->volume);
+    emulator->serial_ports = 1u;
+    emulator->parallel_ports = 1u;
     emulator->arch = arch;
     emulator->mode = mode;
     if (!xxemul_cpu_configure(emulator, cpu)) {
@@ -1048,6 +1051,93 @@ xxemul_status xxemul_get_clock(const xxemul *emulator, int64_t *epoch_unix, xxem
     if (epoch_unix) *epoch_unix = xxemul_guest_unixtime(emulator);
     if (mode) *mode = (xxemul_clock_mode)emulator->clock_mode;
     return XXEMUL_STATUS_OK;
+}
+
+void xxemul_volume_default(xxemul_volume *volume)
+{
+    if (!volume) return;
+    memset(volume, 0, sizeof(*volume));
+    volume->serial = 0x1d3c5a7eu; /* A stable, arbitrary serial. */
+    memcpy(volume->label, "XXEMUL", 7);
+    memcpy(volume->filesystem, "FAT16", 6);
+    volume->total_bytes = 0u; /* Report the real mounted capacity by default. */
+    volume->free_bytes = 0u;
+}
+
+xxemul_status xxemul_set_volume(xxemul *emulator, const xxemul_volume *volume)
+{
+    if (!emulator) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (volume) {
+        emulator->volume = *volume;
+        /* Keep the strings NUL-terminated whatever the caller passed. */
+        emulator->volume.label[sizeof(emulator->volume.label) - 1u] = '\0';
+        emulator->volume.filesystem[sizeof(emulator->volume.filesystem) - 1u] = '\0';
+    } else {
+        xxemul_volume_default(&emulator->volume);
+    }
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_get_volume(const xxemul *emulator, xxemul_volume *volume)
+{
+    if (!emulator || !volume) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    *volume = emulator->volume;
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_set_ports(xxemul *emulator, unsigned serial_count, unsigned parallel_count)
+{
+    if (!emulator) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (serial_count > 4u || parallel_count > 3u) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    emulator->serial_ports = (uint8_t)serial_count;
+    emulator->parallel_ports = (uint8_t)parallel_count;
+    /* Refresh the BIOS data-area equipment word for a machine already in DOS mode. */
+    if (emulator->dos_mode && emulator->region_size > 0x411u) {
+        uint16_t equipment = xxemul_equipment_word(emulator);
+        emulator->region_data[0x410u] = (uint8_t)equipment;
+        emulator->region_data[0x411u] = (uint8_t)(equipment >> 8u);
+    }
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_get_ports(const xxemul *emulator, unsigned *serial_count, unsigned *parallel_count)
+{
+    if (!emulator) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (serial_count) *serial_count = emulator->serial_ports;
+    if (parallel_count) *parallel_count = emulator->parallel_ports;
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_set_port_echo(xxemul *emulator, int serial_to_stdout, int parallel_to_stdout)
+{
+    if (!emulator) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    emulator->echo_serial = serial_to_stdout ? 1u : 0u;
+    emulator->echo_parallel = parallel_to_stdout ? 1u : 0u;
+    return XXEMUL_STATUS_OK;
+}
+
+unsigned xxemul_serial_input(xxemul *emulator, unsigned port, const void *bytes, size_t count)
+{
+    const uint8_t *data = (const uint8_t *)bytes;
+    unsigned stored = 0u;
+    size_t i;
+    if (!emulator || !bytes || port >= 4u || port >= emulator->serial_ports) return 0u;
+    for (i = 0u; i < count; ++i) {
+        xxemul_dos_uart *uart = &emulator->uart[port];
+        if (uart->rx_count >= XXEMUL_DOS_UART_RX) break;
+        uart->rx[(uart->rx_head + uart->rx_count) % XXEMUL_DOS_UART_RX] = data[i];
+        ++uart->rx_count;
+        ++stored;
+    }
+    return stored;
+}
+
+uint16_t xxemul_equipment_word(const xxemul *emulator)
+{
+    /* Base: floppy present, 80x25 colour. Bits 9-11 = serial ports, 14-15 = parallel. */
+    unsigned serial = emulator->serial_ports > 7u ? 7u : emulator->serial_ports;
+    unsigned parallel = emulator->parallel_ports > 3u ? 3u : emulator->parallel_ports;
+    return (uint16_t)(0x0021u | (serial << 9u) | (parallel << 14u));
 }
 
 xxemul_status xxemul_get_x86_state(const xxemul *emulator, xxemul_x86_state *state)

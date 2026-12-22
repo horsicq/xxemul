@@ -5,6 +5,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)
+#include <time.h>
+#endif
 
 #ifdef _WIN32
 #include <windows.h>
@@ -188,8 +191,41 @@ static void usage(void)
     puts("  --mouse / --no-mouse  Attach or detach the emulated mouse (INT 33h);");
     puts("                    on by default for the TUI, off for the plain console");
     puts("  --joystick       Attach the emulated joystick (INT 15h AH=84h, port 201h)");
+    puts("  --date STR       Set the guest clock (\"YYYY-MM-DD[ HH:MM:SS]\"), advancing");
+    puts("  --frozen-clock   Hold the guest clock still (at --date, else now)");
+    puts("  --volume-label N Set the disk volume label (INT 21h 69h)");
+    puts("  --volume-serial H  Set the 32-bit disk serial (hex)");
+    puts("  --disk-free MIB  Report a fixed, all-free disk of MIB megabytes (INT 21h 36h)");
+    puts("  --printer        Echo LPT output (INT 17h) to stdout");
+    puts("  --serial         Echo COM output (INT 14h) to stdout");
 #endif
 }
+
+#if defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)
+/* Parse "YYYY-MM-DD" or "YYYY-MM-DD HH:MM:SS" (space or 'T') as local time
+ * into a Unix epoch. Returns 1 on success. */
+static int retro_parse_date(const char *text, int64_t *epoch)
+{
+    int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+    struct tm parts;
+    time_t result;
+    if (sscanf(text, "%d-%d-%d%*[ T]%d:%d:%d", &year, &month, &day, &hour, &minute, &second) < 3)
+        return 0;
+    if (month < 1 || month > 12 || day < 1 || day > 31) return 0;
+    memset(&parts, 0, sizeof(parts));
+    parts.tm_year = year - 1900;
+    parts.tm_mon = month - 1;
+    parts.tm_mday = day;
+    parts.tm_hour = hour;
+    parts.tm_min = minute;
+    parts.tm_sec = second;
+    parts.tm_isdst = -1;
+    result = mktime(&parts);
+    if (result == (time_t)-1) return 0;
+    *epoch = (int64_t)result;
+    return 1;
+}
+#endif
 
 static int start(int argc, const char *const *argv)
 {
@@ -242,6 +278,20 @@ static int start(int argc, const char *const *argv)
         }
         if (strcmp(argument, "--joystick") == 0) {
             options.guest.enable_joystick = 1;
+            continue;
+        }
+        if (strcmp(argument, "--frozen-clock") == 0) {
+            if (options.guest.clock_mode == XXEMUL_CLOCK_HOST)
+                options.guest.clock_epoch = (int64_t)time(NULL);
+            options.guest.clock_mode = XXEMUL_CLOCK_FROZEN;
+            continue;
+        }
+        if (strcmp(argument, "--printer") == 0) {
+            options.guest.echo_printer = 1;
+            continue;
+        }
+        if (strcmp(argument, "--serial") == 0) {
+            options.guest.echo_serial = 1;
             continue;
         }
 #endif
@@ -354,6 +404,37 @@ static int start(int argc, const char *const *argv)
             size_t slot = (size_t)(drive - GUEST_DOS_FIRST_MOUNT);
             if (options.guest.mounts[slot]) goto invalid;
             options.guest.mounts[slot] = mount + 2;
+        }
+#endif
+#if defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)
+        else if (strcmp(argument, "--date") == 0) {
+            int64_t epoch;
+            if (!retro_parse_date(argv[index++], &epoch)) goto invalid;
+            options.guest.clock_epoch = epoch;
+            if (options.guest.clock_mode == XXEMUL_CLOCK_HOST)
+                options.guest.clock_mode = XXEMUL_CLOCK_VIRTUAL;
+        }
+        else if (strcmp(argument, "--volume-label") == 0) {
+            options.guest.volume_label = argv[index++];
+        }
+        else if (strcmp(argument, "--volume-serial") == 0) {
+            char *end = NULL;
+            const char *text = argv[index++];
+            unsigned long value;
+            errno = 0;
+            value = strtoul(text, &end, 16);
+            if (!*text || !end || *end || errno == ERANGE) goto invalid;
+            options.guest.volume_serial = (uint32_t)value;
+            options.guest.volume_serial_set = 1;
+        }
+        else if (strcmp(argument, "--disk-free") == 0) {
+            char *end = NULL;
+            const char *text = argv[index++];
+            unsigned long long mib;
+            errno = 0;
+            mib = strtoull(text, &end, 10);
+            if (!*text || !end || *end || errno == ERANGE || mib == 0u || mib > 2048u) goto invalid;
+            options.guest.disk_bytes = (uint64_t)mib * 1024u * 1024u;
         }
 #endif
 #if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_RETRO_CPM) || defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_MACOS)

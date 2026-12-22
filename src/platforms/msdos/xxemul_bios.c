@@ -1,5 +1,9 @@
 /* Copyright (c) 2026 hors<horsicq@gmail.com> */
 
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "xxemul_internal.h"
 #include "xxemul_dos_files.h"
 
@@ -475,11 +479,71 @@ xxemul_status xxemul_bios_interrupt(xxemul *emulator, uint8_t vector)
     return status;
 }
 
+static void xxemul_bios_set_ah(xxemul *emulator, uint8_t value)
+{
+    emulator->x86.gpr[XXEMUL_X86_RAX] =
+        (emulator->x86.gpr[XXEMUL_X86_RAX] & ~UINT64_C(0xff00)) | ((uint64_t)value << 8u);
+}
+
+/* INT 17h: parallel printer. DX selects the printer, AH the function. */
+static xxemul_status xxemul_bios_printer(xxemul *emulator)
+{
+    uint8_t function = xxemul_bios_ah(emulator);
+    uint16_t printer = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
+    if (printer >= emulator->parallel_ports) {
+        xxemul_bios_set_ah(emulator, 0x01u); /* Timeout: no such printer. */
+        return XXEMUL_STATUS_OK;
+    }
+    if (function == 0u && emulator->echo_parallel) {
+        uint8_t byte = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
+        xxemul_emit_output(emulator, 1, &byte, 1u);
+    }
+    /* Selected, not busy, acknowledge: ready for the next byte. */
+    xxemul_bios_set_ah(emulator, 0x90u);
+    return XXEMUL_STATUS_OK;
+}
+
+/* INT 14h: serial port. DX selects the port, AH the function. */
+static xxemul_status xxemul_bios_serial(xxemul *emulator)
+{
+    uint8_t function = xxemul_bios_ah(emulator);
+    uint16_t port = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
+    if (port >= emulator->serial_ports) {
+        xxemul_bios_set_ax(emulator, 0x8000u); /* Line-status timeout: no such port. */
+        return XXEMUL_STATUS_OK;
+    }
+    switch (function) {
+        case 1u: /* Transmit AL. */
+            if (emulator->echo_serial) {
+                uint8_t byte = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
+                xxemul_emit_output(emulator, 1, &byte, 1u);
+            }
+            xxemul_bios_set_ah(emulator, 0x60u); /* Holding + shift register empty. */
+            return XXEMUL_STATUS_OK;
+        case 2u: { /* Receive a byte from the port's FIFO, else time out. */
+            uint8_t byte = 0u;
+            if (xxemul_dos_serial_pop(emulator, port, &byte))
+                xxemul_bios_set_ax(emulator, (uint16_t)(0x6000u | byte)); /* AH ready, AL = byte. */
+            else
+                xxemul_bios_set_ax(emulator, 0x8000u); /* Timeout, no data. */
+            return XXEMUL_STATUS_OK;
+        }
+        case 0u: /* Initialise. */
+        case 3u: /* Status. */
+        default:
+            /* AH = line status (transmit ready), AL = modem status (DSR+CTS). */
+            xxemul_bios_set_ax(emulator, 0x6030u);
+            return XXEMUL_STATUS_OK;
+    }
+}
+
 static xxemul_status xxemul_bios_interrupt_inner(xxemul *emulator, uint8_t vector)
 {
     switch (vector) {
         case 0x10u: return xxemul_bios_video(emulator);
-        case 0x11u: xxemul_bios_set_ax(emulator, 0x0021u); return XXEMUL_STATUS_OK;
+        case 0x11u: xxemul_bios_set_ax(emulator, xxemul_equipment_word(emulator)); return XXEMUL_STATUS_OK;
+        case 0x14u: return xxemul_bios_serial(emulator);
+        case 0x17u: return xxemul_bios_printer(emulator);
         case 0x12u: xxemul_bios_set_ax(emulator, emulator->machine_profile.conventional_kib); return XXEMUL_STATUS_OK;
         case 0x16u: return xxemul_bios_keyboard(emulator);
         case 0x15u:

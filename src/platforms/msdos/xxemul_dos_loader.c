@@ -134,7 +134,26 @@ xxemul *xxemul_create_dos_at(xxemul_dos_format format, const void *image, size_t
     xxemul_bios_initialize_vectors(emulator);
     emulator->region_data[0x449u] = 3u;
     emulator->region_data[0x44au] = 80u;
-    emulator->region_data[0x410u] = 0x21u;
+    {
+        /* Equipment word (incl. serial/parallel counts) and the BDA COM/LPT
+         * base-address tables programs probe to find their ports. */
+        static const uint16_t com_base[4] = {0x03f8u, 0x02f8u, 0x03e8u, 0x02e8u};
+        static const uint16_t lpt_base[3] = {0x0378u, 0x0278u, 0x03bcu};
+        uint16_t equipment = xxemul_equipment_word(emulator);
+        unsigned i;
+        emulator->region_data[0x410u] = (uint8_t)equipment;
+        emulator->region_data[0x411u] = (uint8_t)(equipment >> 8u);
+        for (i = 0u; i < 4u; ++i) {
+            uint16_t base = i < emulator->serial_ports ? com_base[i] : 0u;
+            emulator->region_data[0x400u + i * 2u] = (uint8_t)base;
+            emulator->region_data[0x400u + i * 2u + 1u] = (uint8_t)(base >> 8u);
+        }
+        for (i = 0u; i < 3u; ++i) {
+            uint16_t base = i < emulator->parallel_ports ? lpt_base[i] : 0u;
+            emulator->region_data[0x408u + i * 2u] = (uint8_t)base;
+            emulator->region_data[0x408u + i * 2u + 1u] = (uint8_t)(base >> 8u);
+        }
+    }
     emulator->region_data[0x413u] = (uint8_t)(emulator->machine_profile.conventional_kib & 0xffu);
     emulator->region_data[0x414u] = (uint8_t)(emulator->machine_profile.conventional_kib >> 8u);
     /* Default color text adapter. Programs use the BDA CRT base to find

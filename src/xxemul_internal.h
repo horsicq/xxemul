@@ -162,6 +162,14 @@ typedef struct xxemul_dos_mouse {
 #define XXEMUL_DOS_JOYSTICK_MAX 0x3ffu     /* Largest resistive reading / one-shot pulse length. */
 #define XXEMUL_DOS_JOYSTICK_CENTER 0x200u  /* Reading for a centered axis (mid scale). */
 
+#define XXEMUL_DOS_UART_RX 16u             /* Receive FIFO depth per COM port. */
+
+typedef struct xxemul_dos_uart {
+    uint8_t ier, lcr, mcr, scr, fcr, dll, dlm; /* 8250/16450 registers. */
+    uint8_t rx[XXEMUL_DOS_UART_RX];            /* Receive FIFO. */
+    uint8_t rx_head, rx_count;
+} xxemul_dos_uart;
+
 typedef struct xxemul_dos_joystick {
     uint8_t enabled;
     uint8_t buttons;          /* Bit per button, 1 = pressed (BIOS reports inverted). */
@@ -252,6 +260,12 @@ struct xxemul {
     xxemul_machine_profile machine_profile; /* Virtual hardware the guest probes (video/RAM/fixed disks). */
     int64_t clock_epoch;     /* Guest Unix seconds at timer tick 0, when clock_mode != HOST. */
     uint8_t clock_mode;      /* xxemul_clock_mode: HOST / VIRTUAL / FROZEN. */
+    xxemul_volume volume;    /* Guest volume identity (serial/label/capacity). */
+    uint8_t serial_ports;    /* Number of COM ports the guest sees (default 1). */
+    uint8_t parallel_ports;  /* Number of LPT ports the guest sees (default 1). */
+    uint8_t echo_serial;     /* Echo COM output to the stdout stream. */
+    uint8_t echo_parallel;   /* Echo LPT output to the stdout stream. */
+    xxemul_dos_uart uart[4]; /* 8250 state per COM port. */
     xxemul_dos_output_callback output_callback;
     void *output_context;
     xxemul_output_callback stream_output;
@@ -473,10 +487,20 @@ xxemul_status xxemul_dos_mouse_interrupt(xxemul *emulator);
 void xxemul_dos_mouse_cursor(xxemul *emulator, xxemul_video_cursor *cursor);
 /* Current guest wall clock as Unix seconds (UTC), per the clock mode. */
 int64_t xxemul_guest_unixtime(const xxemul *emulator);
+/* BIOS equipment word (INT 11h / BDA 40:10), including serial/parallel counts. */
+uint16_t xxemul_equipment_word(const xxemul *emulator);
 /* Game adapter at I/O port 201h. Returns nonzero when the port was handled. */
 int xxemul_dos_gameport_in(xxemul *emulator, uint16_t port, uint8_t *value);
 int xxemul_dos_gameport_out(xxemul *emulator, uint16_t port, uint8_t value);
+/* 8250 UART at a COM base (3F8/2F8/3E8/2E8). Returns nonzero when handled. */
+int xxemul_dos_uart_in(xxemul *emulator, uint16_t port, uint8_t *value);
+int xxemul_dos_uart_out(xxemul *emulator, uint16_t port, uint8_t value);
+/* Push one received byte into a COM port's receive FIFO. Returns 1 if stored. */
+int xxemul_dos_serial_push(xxemul *emulator, unsigned index, uint8_t byte);
+/* Pop one received byte from a COM port's FIFO. Returns 1 and the byte if any. */
+int xxemul_dos_serial_pop(xxemul *emulator, unsigned index, uint8_t *byte);
 xxemul_status xxemul_x86_dos_read_segment(xxemul *emulator, uint8_t segment, uint32_t offset, void *buffer, uint8_t size);
+xxemul_status xxemul_x86_dos_write_segment(xxemul *emulator, uint8_t segment, uint32_t offset, const void *buffer, uint8_t size);
 static inline uint32_t xxemul_dos_clock_quantum(const xxemul *emulator)
 {
     /* The normal DOS clock is deliberately coarse. A fast IRQ0 timer needs

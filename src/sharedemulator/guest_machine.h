@@ -122,6 +122,14 @@ typedef struct guest_options {
     int no_8087;
     int enable_pointer;
     int enable_joystick;
+    int clock_mode;        /* xxemul_clock_mode: 0 host (default), 1 virtual, 2 frozen. */
+    int64_t clock_epoch;   /* Guest Unix seconds for a set clock. */
+    const char *volume_label; /* NULL = keep default volume label. */
+    int volume_serial_set;    /* Nonzero when volume_serial overrides the default. */
+    uint32_t volume_serial;   /* 32-bit volume serial, when set. */
+    uint64_t disk_bytes;      /* 0 = report real capacity; else a fixed, all-free disk. */
+    int echo_printer;         /* Echo LPT (INT 17h) output to stdout. */
+    int echo_serial;          /* Echo COM (INT 14h) output to stdout. */
     int enable_audio;
 #endif
 #if defined(CX_RETRO_DOS) || defined(CX_NATIVE_OS2) || defined(CX_RETRO_UNIVERSAL)

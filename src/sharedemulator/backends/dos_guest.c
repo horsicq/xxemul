@@ -147,6 +147,27 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
         if (status == XXEMUL_STATUS_OK)
             machine->device_caps |= XXEMUL_DEVICE_JOYSTICK;
     }
+    if (status == XXEMUL_STATUS_OK && options->clock_mode != XXEMUL_CLOCK_HOST) {
+        status = xxemul_set_clock(machine->emulator, options->clock_epoch,
+                                  (xxemul_clock_mode)options->clock_mode);
+    }
+    if (status == XXEMUL_STATUS_OK &&
+        (options->volume_label || options->volume_serial_set || options->disk_bytes)) {
+        xxemul_volume volume;
+        xxemul_get_volume(machine->emulator, &volume);
+        if (options->volume_label) {
+            size_t i;
+            memset(volume.label, 0, sizeof(volume.label));
+            for (i = 0u; i < sizeof(volume.label) - 1u && options->volume_label[i]; ++i)
+                volume.label[i] = options->volume_label[i];
+        }
+        if (options->volume_serial_set) volume.serial = options->volume_serial;
+        if (options->disk_bytes) { volume.total_bytes = options->disk_bytes; volume.free_bytes = options->disk_bytes; }
+        status = xxemul_set_volume(machine->emulator, &volume);
+    }
+    if (status == XXEMUL_STATUS_OK && (options->echo_printer || options->echo_serial)) {
+        status = xxemul_set_port_echo(machine->emulator, options->echo_serial, options->echo_printer);
+    }
     if (status == XXEMUL_STATUS_OK && options->enable_audio) {
         status = xxemul_dos_set_clock_quantum(machine->emulator, GUEST_DOS_AUDIO_CLOCKS_PER_INSTRUCTION);
         if (status == XXEMUL_STATUS_OK) status = xxemul_audio_enable(machine->emulator, 1);

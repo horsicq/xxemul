@@ -486,6 +486,109 @@ int xxemul_dos_gameport_in(xxemul *emulator, uint16_t port, uint8_t *value)
     return 1;
 }
 
+/* Map an I/O port to a COM index (0-3) and its register (0-7), or -1. */
+static int xxemul_dos_uart_select(const xxemul *emulator, uint16_t port, uint8_t *reg)
+{
+    static const uint16_t base[4] = {0x3f8u, 0x2f8u, 0x3e8u, 0x2e8u};
+    unsigned i;
+    for (i = 0u; i < 4u && i < emulator->serial_ports; ++i) {
+        if (port >= base[i] && port < (uint16_t)(base[i] + 8u)) {
+            *reg = (uint8_t)(port - base[i]);
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+int xxemul_dos_serial_push(xxemul *emulator, unsigned index, uint8_t byte)
+{
+    xxemul_dos_uart *uart;
+    if (index >= 4u || index >= emulator->serial_ports) return 0;
+    uart = &emulator->uart[index];
+    if (uart->rx_count >= XXEMUL_DOS_UART_RX) return 0;
+    uart->rx[(uart->rx_head + uart->rx_count) % XXEMUL_DOS_UART_RX] = byte;
+    ++uart->rx_count;
+    return 1;
+}
+
+int xxemul_dos_serial_pop(xxemul *emulator, unsigned index, uint8_t *byte)
+{
+    xxemul_dos_uart *uart;
+    if (index >= 4u || index >= emulator->serial_ports) return 0;
+    uart = &emulator->uart[index];
+    if (!uart->rx_count) return 0;
+    *byte = uart->rx[uart->rx_head];
+    uart->rx_head = (uint8_t)((uart->rx_head + 1u) % XXEMUL_DOS_UART_RX);
+    --uart->rx_count;
+    return 1;
+}
+
+int xxemul_dos_uart_out(xxemul *emulator, uint16_t port, uint8_t value)
+{
+    uint8_t reg;
+    int index = xxemul_dos_uart_select(emulator, port, &reg);
+    xxemul_dos_uart *uart;
+    if (index < 0) return 0;
+    uart = &emulator->uart[index];
+    switch (reg) {
+        case 0u:
+            if (uart->lcr & 0x80u) { uart->dll = value; break; } /* divisor latch low */
+            if (uart->mcr & 0x10u) {
+                xxemul_dos_serial_push(emulator, (unsigned)index, value); /* loopback */
+            } else if (emulator->echo_serial) {
+                xxemul_emit_output(emulator, 1, &value, 1u);
+            }
+            break;
+        case 1u:
+            if (uart->lcr & 0x80u) uart->dlm = value; else uart->ier = value;
+            break;
+        case 2u: uart->fcr = value; break;
+        case 3u: uart->lcr = value; break;
+        case 4u: uart->mcr = value; break;
+        case 7u: uart->scr = value; break;
+        default: break; /* LSR/MSR are read-only */
+    }
+    return 1;
+}
+
+int xxemul_dos_uart_in(xxemul *emulator, uint16_t port, uint8_t *value)
+{
+    uint8_t reg;
+    int index = xxemul_dos_uart_select(emulator, port, &reg);
+    xxemul_dos_uart *uart;
+    if (index < 0) return 0;
+    uart = &emulator->uart[index];
+    switch (reg) {
+        case 0u:
+            if (uart->lcr & 0x80u) { *value = uart->dll; break; }
+            if (!xxemul_dos_serial_pop(emulator, (unsigned)index, value)) *value = 0u;
+            break;
+        case 1u: *value = (uart->lcr & 0x80u) ? uart->dlm : uart->ier; break;
+        case 2u: *value = 0x01u; break;              /* IIR: no interrupt pending */
+        case 3u: *value = uart->lcr; break;
+        case 4u: *value = uart->mcr; break;
+        case 5u: /* LSR: transmitter always ready; DR set when the FIFO has data. */
+            *value = (uint8_t)(0x60u | (uart->rx_count ? 0x01u : 0x00u));
+            break;
+        case 6u: { /* MSR: in loopback, reflects the MCR output lines. */
+            uint8_t msr = 0x00u;
+            if (uart->mcr & 0x10u) {
+                if (uart->mcr & 0x02u) msr |= 0x10u; /* RTS -> CTS */
+                if (uart->mcr & 0x01u) msr |= 0x20u; /* DTR -> DSR */
+                if (uart->mcr & 0x04u) msr |= 0x40u; /* OUT1 -> RI */
+                if (uart->mcr & 0x08u) msr |= 0x80u; /* OUT2 -> DCD */
+            } else {
+                msr = 0x30u; /* DSR + CTS asserted. */
+            }
+            *value = msr;
+            break;
+        }
+        case 7u: *value = uart->scr; break;
+        default: *value = 0u; break;
+    }
+    return 1;
+}
+
 void xxemul_dos_mouse_cursor(xxemul *emulator, xxemul_video_cursor *cursor)
 {
     const xxemul_dos_mouse *mouse = &emulator->dos_mouse;

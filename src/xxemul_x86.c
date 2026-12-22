@@ -316,6 +316,12 @@ xxemul_status xxemul_x86_dos_read_segment(xxemul *emulator, uint8_t segment, uin
     xxemul_status status = xxemul_x86_dos_address(emulator, segment, offset, size, &address);
     return status == XXEMUL_STATUS_OK ? xxemul_x86_guest_memory(emulator, address, buffer, size, 0) : status;
 }
+xxemul_status xxemul_x86_dos_write_segment(xxemul *emulator, uint8_t segment, uint32_t offset, const void *buffer, uint8_t size)
+{
+    uint64_t address;
+    xxemul_status status = xxemul_x86_dos_address(emulator, segment, offset, size, &address);
+    return status == XXEMUL_STATUS_OK ? xxemul_x86_guest_memory(emulator, address, (void *)buffer, size, 1) : status;
+}
 #endif
 
 static xxemul_status xxemul_x86_guest_load_integer_tracked(xxemul *emulator, uint64_t address, uint8_t size, uint64_t *value, uint32_t *page_fault_error)
@@ -3722,7 +3728,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     xxemul_vga_reset_attribute_index(emulator);
                     in_result = status_cycle[emulator->dos_vga_retrace++ & 3u];
                 } else if (xxemul_dos_pit0_in(emulator, port, &value) || xxemul_dos_speaker_in(emulator, port, &value) ||
-                           xxemul_dos_gameport_in(emulator, port, &value)) {
+                           xxemul_dos_gameport_in(emulator, port, &value) || xxemul_dos_uart_in(emulator, port, &value)) {
                     in_result = value;
                 } else if (port == 0x41u || port == 0x42u) {
                     in_result = ++emulator->dos_pit_counter;
@@ -3801,6 +3807,8 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     }
                 } else if (xxemul_dos_gameport_out(emulator, port, value)) {
                     /* Game adapter one-shots fired. */
+                } else if (xxemul_dos_uart_out(emulator, port, value)) {
+                    /* Serial port register written. */
                 } else if (!xxemul_dos_pit0_out(emulator, port, value)) {
                     xxemul_dos_speaker_out(emulator, port, value);
                 }
