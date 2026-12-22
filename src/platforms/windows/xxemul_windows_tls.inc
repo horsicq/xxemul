@@ -246,6 +246,16 @@ static int win_tls_bind_image(xxemul_windows *process, win_tls_image *tls,
     *tls = candidate;
     for (thread = 0u; thread < WIN_MAX_THREADS; ++thread)
         if (allocations[thread]) process->threads[thread].static_tls_allocations[index] = allocations[thread];
+    /* On Windows implicit (PE) TLS shares the slot namespace with TlsAlloc: the
+     * loader reserves the image's TLS index and TlsGetValue/TlsSetValue operate
+     * on it. Delphi reads AddressOfIndex and then uses the Tls* APIs with that
+     * index without ever calling TlsAlloc, so reserve the bound index in the
+     * dynamic bitmap too -- otherwise the APIs reject it and Delphi's per-thread
+     * pointer reads back as NULL and the RTL faults. */
+    if (index < WIN_MAX_TLS_SLOTS) {
+        process->tls_allocated[index] = 1u;
+        if (process->tls_count <= index) process->tls_count = index + 1u;
+    }
     return 1;
 invalid:
     process->last_error = 193u;
