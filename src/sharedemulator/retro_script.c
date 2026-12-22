@@ -358,6 +358,10 @@ int retro_windows_script_run(const retro_options *options)
     }
     cxe_windows_script_configure_registry(script, &program, options->default_registry_file);
     program.enable_display = 1;
+#if defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)
+    /* A scripted display run gets the universal pointer too (DOS INT 33h). */
+    program.enable_pointer = 1;
+#endif
     guest_machine *guest = guest_open(&program, script_output, NULL, error, sizeof(error));
     xxemul_devices *devices = guest ? xxemul_devices_create() : NULL;
     if (guest && !devices) snprintf(error, sizeof(error), "Cannot create the guest display driver");

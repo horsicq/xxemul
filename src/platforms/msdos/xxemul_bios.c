@@ -4,7 +4,9 @@
 #include "xxemul_dos_files.h"
 
 #include <string.h>
+#include <time.h>
 
+#define XXEMUL_BCD(n) ((uint8_t)((((n) / 10) << 4) | ((n) % 10)))
 #define XXEMUL_BIOS_RESET_STUB_OFFSET 0x0150u
 #define XXEMUL_BIOS_RESET_VECTOR_ADDRESS 0xffff0u
 
@@ -291,6 +293,25 @@ static xxemul_status xxemul_bios_video(xxemul *emulator)
             xxemul_bios_set_ax(emulator, (uint16_t)((emulator->video_mode == 0x13u ? 40u : 80u) << 8) | emulator->video_mode);
             emulator->x86.gpr[XXEMUL_X86_RBX] &= ~UINT64_C(0xff00);
             return XXEMUL_STATUS_OK;
+        case 0x12u:
+            /* VGA/EGA alternate-function select. BL=10h returns adapter info so
+             * programs detect the graphics card from the machine profile. */
+            if ((uint8_t)emulator->x86.gpr[XXEMUL_X86_RBX] == 0x10u &&
+                emulator->machine_profile.video_adapter >= XXEMUL_VIDEO_ADAPTER_EGA) {
+                /* BH=0 color mode, BL=3 (256 KiB on board). */
+                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, 0x0003u);
+                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RCX, 0x0000u);
+            }
+            return XXEMUL_STATUS_OK;
+        case 0x1au:
+            /* Read display combination code. AL=1Ah marks the call supported;
+             * BL is the active display, BH the alternate (none). */
+            if ((uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX] == 0u) {
+                static const uint8_t combination[] = {0x01u, 0x02u, 0x04u, 0x08u}; /* MDA, CGA, EGA+color, VGA+color */
+                emulator->x86.gpr[XXEMUL_X86_RAX] = (emulator->x86.gpr[XXEMUL_X86_RAX] & ~UINT64_C(0xff)) | 0x1au;
+                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, combination[emulator->machine_profile.video_adapter]);
+            }
+            return XXEMUL_STATUS_OK;
         default:
             /* Unknown video sub-function: ignore silently. */
             return XXEMUL_STATUS_OK;
@@ -385,6 +406,65 @@ static uint16_t xxemul_bios_extended_memory(const xxemul *emulator)
 
 static xxemul_status xxemul_bios_interrupt_inner(xxemul *emulator, uint8_t vector);
 
+static xxemul_status xxemul_bios_disk(xxemul *emulator)
+{
+    /* INT 13h fixed-disk BIOS: enough to let a program detect a hard disk from
+     * the machine profile. Drives 80h+ are fixed disks; floppies are reported
+     * as a successful no-op (the diskette controller is not modeled here).
+     * Real sector I/O has no backing image, so it returns a media error. */
+    const xxemul_machine_profile *profile = &emulator->machine_profile;
+    uint8_t function = xxemul_bios_ah(emulator);
+    uint8_t drive = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RDX];
+    const uint16_t cylinders = 1024u, heads = 16u, sectors_per_track = 63u;
+    uint32_t total_sectors = (uint32_t)profile->fixed_disk_mib * 2048u; /* MiB * 1024*1024/512 */
+
+    if (drive < 0x80u) {
+        emulator->x86.gpr[XXEMUL_X86_RAX] &= ~UINT64_C(0xff00);
+        emulator->x86.flags &= ~UINT64_C(1);
+        return XXEMUL_STATUS_OK;
+    }
+    if ((uint8_t)(drive - 0x80u) >= profile->fixed_disk_count) {
+        /* No such fixed disk: carry set, AH=01h invalid drive. */
+        emulator->x86.gpr[XXEMUL_X86_RAX] = (emulator->x86.gpr[XXEMUL_X86_RAX] & ~UINT64_C(0xff00)) | 0x0100u;
+        emulator->x86.flags |= UINT64_C(1);
+        return XXEMUL_STATUS_OK;
+    }
+    switch (function) {
+        case 0x00u: /* reset */
+        case 0x01u: /* status of last operation */
+        case 0x09u: /* initialize drive parameters */
+        case 0x0cu: /* seek */
+        case 0x0du: /* reset fixed disk */
+        case 0x10u: /* test drive ready */
+        case 0x11u: /* recalibrate */
+            emulator->x86.gpr[XXEMUL_X86_RAX] &= ~UINT64_C(0xff00);
+            emulator->x86.flags &= ~UINT64_C(1);
+            return XXEMUL_STATUS_OK;
+        case 0x08u: { /* get drive parameters */
+            uint16_t max_cyl = (uint16_t)(cylinders - 1u);
+            emulator->x86.gpr[XXEMUL_X86_RAX] &= ~UINT64_C(0xff00);
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RCX,
+                (uint16_t)(((max_cyl & 0xffu) << 8) | ((max_cyl >> 2) & 0xc0u) | (sectors_per_track & 0x3fu)));
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX,
+                (uint16_t)(((uint16_t)(heads - 1u) << 8) | profile->fixed_disk_count));
+            emulator->x86.gpr[XXEMUL_X86_RBX] &= ~UINT64_C(0xff); /* BL drive type: unspecified */
+            emulator->x86.flags &= ~UINT64_C(1);
+            return XXEMUL_STATUS_OK;
+        }
+        case 0x15u: /* get disk type: AH=03h fixed disk, CX:DX total sectors */
+            emulator->x86.gpr[XXEMUL_X86_RAX] = (emulator->x86.gpr[XXEMUL_X86_RAX] & ~UINT64_C(0xff00)) | 0x0300u;
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RCX, (uint16_t)(total_sectors >> 16));
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, (uint16_t)(total_sectors & 0xffffu));
+            emulator->x86.flags &= ~UINT64_C(1);
+            return XXEMUL_STATUS_OK;
+        default:
+            /* Read/write/verify have no backing image: AH=04h sector not found. */
+            emulator->x86.gpr[XXEMUL_X86_RAX] = (emulator->x86.gpr[XXEMUL_X86_RAX] & ~UINT64_C(0xff00)) | 0x0400u;
+            emulator->x86.flags |= UINT64_C(1);
+            return XXEMUL_STATUS_OK;
+    }
+}
+
 xxemul_status xxemul_bios_interrupt(xxemul *emulator, uint8_t vector)
 {
     uint16_t saved[6];
@@ -400,12 +480,39 @@ static xxemul_status xxemul_bios_interrupt_inner(xxemul *emulator, uint8_t vecto
     switch (vector) {
         case 0x10u: return xxemul_bios_video(emulator);
         case 0x11u: xxemul_bios_set_ax(emulator, 0x0021u); return XXEMUL_STATUS_OK;
-        case 0x12u: xxemul_bios_set_ax(emulator, 640u); return XXEMUL_STATUS_OK;
+        case 0x12u: xxemul_bios_set_ax(emulator, emulator->machine_profile.conventional_kib); return XXEMUL_STATUS_OK;
         case 0x16u: return xxemul_bios_keyboard(emulator);
         case 0x15u:
             if (xxemul_bios_ah(emulator) == 0x88u) {
                 xxemul_bios_set_ax(emulator, xxemul_bios_extended_memory(emulator));
                 emulator->x86.flags &= ~UINT64_C(1);
+                return XXEMUL_STATUS_OK;
+            }
+            if (xxemul_bios_ah(emulator) == 0x84u) {
+                /* Game port. DX=0000 reads the buttons, DX=0001 the resistive
+                 * axes. The buttons appear in AL bits 7-4, 0 while pressed. */
+                uint16_t subfunction = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
+                if (!emulator->dos_joystick.enabled) {
+                    emulator->x86.gpr[XXEMUL_X86_RAX] = (emulator->x86.gpr[XXEMUL_X86_RAX] & ~UINT64_C(0xff00)) | 0x8600u;
+                    emulator->x86.flags |= UINT64_C(1);
+                    return XXEMUL_STATUS_OK;
+                }
+                if (subfunction == 0u) {
+                    emulator->x86.gpr[XXEMUL_X86_RAX] = (emulator->x86.gpr[XXEMUL_X86_RAX] & ~UINT64_C(0xff)) |
+                        (uint8_t)((~emulator->dos_joystick.buttons & 0x0fu) << 4u);
+                    emulator->x86.flags &= ~UINT64_C(1);
+                    return XXEMUL_STATUS_OK;
+                }
+                if (subfunction == 1u) {
+                    xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, emulator->dos_joystick.axis[0]);
+                    xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, emulator->dos_joystick.axis[1]);
+                    xxemul_x86_set_reg16(emulator, XXEMUL_X86_RCX, emulator->dos_joystick.axis[2]);
+                    xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, emulator->dos_joystick.axis[3]);
+                    emulator->x86.flags &= ~UINT64_C(1);
+                    return XXEMUL_STATUS_OK;
+                }
+                emulator->x86.gpr[XXEMUL_X86_RAX] = (emulator->x86.gpr[XXEMUL_X86_RAX] & ~UINT64_C(0xff00)) | 0x8600u;
+                emulator->x86.flags |= UINT64_C(1);
                 return XXEMUL_STATUS_OK;
             }
             xxemul_bios_set_ax(emulator, 0x8600u);
@@ -433,10 +540,35 @@ static xxemul_status xxemul_bios_interrupt_inner(xxemul *emulator, uint8_t vecto
                 emulator->x86.flags &= ~UINT64_C(1);
                 return XXEMUL_STATUS_OK;
             }
+            if (xxemul_bios_ah(emulator) == 2u || xxemul_bios_ah(emulator) == 4u) {
+                /* Real-time clock read from the guest wall clock, packed BCD. */
+                time_t raw = (time_t)xxemul_guest_unixtime(emulator);
+                struct tm now;
+#if defined(_WIN32)
+                int ok = raw != (time_t)-1 && localtime_s(&now, &raw) == 0;
+#else
+                int ok = raw != (time_t)-1 && localtime_r(&raw, &now) != NULL;
+#endif
+                if (!ok) { emulator->x86.flags |= UINT64_C(1); return XXEMUL_STATUS_OK; }
+                int year = now.tm_year + 1900;
+                uint8_t ch, cl, dh, dl;
+                if (xxemul_bios_ah(emulator) == 2u) {
+                    ch = XXEMUL_BCD(now.tm_hour); cl = XXEMUL_BCD(now.tm_min);
+                    dh = XXEMUL_BCD(now.tm_sec); dl = 0u; /* no daylight-saving advance */
+                } else {
+                    ch = XXEMUL_BCD(year / 100); cl = XXEMUL_BCD(year % 100);
+                    dh = XXEMUL_BCD(now.tm_mon + 1); dl = XXEMUL_BCD(now.tm_mday);
+                }
+                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RCX, ((uint16_t)ch << 8u) | cl);
+                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, ((uint16_t)dh << 8u) | dl);
+                emulator->x86.flags &= ~UINT64_C(1);
+                return XXEMUL_STATUS_OK;
+            }
             return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         case 0x2fu: return xxemul_bios_multiplex(emulator);
         case 0x31u: return xxemul_bios_dpmi(emulator);
         case 0x67u: xxemul_bios_set_ax(emulator, 0x8f00u); return XXEMUL_STATUS_OK;
+        case 0x13u: return xxemul_bios_disk(emulator);
         case 0x33u: return xxemul_dos_mouse_interrupt(emulator);
         case 0x04u:
             /* INT 4: overflow (triggered by INTO). Treat as NOP. */

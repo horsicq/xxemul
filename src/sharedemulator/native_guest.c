@@ -289,6 +289,41 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
         }
     }
 #endif
+#if (defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD)) && XXEMUL_ENABLE_ELF
+    /* Unix guests have no drive letters: a mounted image drive X is served at
+     * the guest path "/mnt/x" (lower-cased). One image is supported. */
+    for (size_t index = 0; status == XXEMUL_STATUS_OK && index < options->image_count; ++index) {
+        char prefix[16];
+        char letter = options->images[index].drive;
+        if (letter >= 'A' && letter <= 'Z') letter = (char)(letter - 'A' + 'a');
+        snprintf(prefix, sizeof(prefix), "/mnt/%c", letter);
+        status = xxemul_linux_mount_image(machine->emulator, prefix,
+                                          options->images[index].path, options->images[index].writable);
+        if (status != XXEMUL_STATUS_OK) {
+            snprintf(error, error_size, "Cannot mount disk image at %s from '%s'. %s", prefix,
+                     options->images[index].path, xxemul_status_string(status));
+            guest_close(machine);
+            return NULL;
+        }
+    }
+#endif
+#if defined(CX_NATIVE_MACOS) && XXEMUL_ENABLE_DARWIN
+    /* Darwin (Mach-O) is Unix too: image drive X → guest path /mnt/x. */
+    for (size_t index = 0; status == XXEMUL_STATUS_OK && index < options->image_count; ++index) {
+        char prefix[16];
+        char letter = options->images[index].drive;
+        if (letter >= 'A' && letter <= 'Z') letter = (char)(letter - 'A' + 'a');
+        snprintf(prefix, sizeof(prefix), "/mnt/%c", letter);
+        status = xxemul_darwin_mount_image(machine->emulator, prefix,
+                                           options->images[index].path, options->images[index].writable);
+        if (status != XXEMUL_STATUS_OK) {
+            snprintf(error, error_size, "Cannot mount disk image at %s from '%s'. %s", prefix,
+                     options->images[index].path, xxemul_status_string(status));
+            guest_close(machine);
+            return NULL;
+        }
+    }
+#endif
     if (status != XXEMUL_STATUS_OK) {
         const char *detail = xxemul_process_error(machine->emulator);
 #if defined(CX_NATIVE_WINDOWS)

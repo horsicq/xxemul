@@ -135,8 +135,8 @@ xxemul *xxemul_create_dos_at(xxemul_dos_format format, const void *image, size_t
     emulator->region_data[0x449u] = 3u;
     emulator->region_data[0x44au] = 80u;
     emulator->region_data[0x410u] = 0x21u;
-    emulator->region_data[0x413u] = 0x80u;
-    emulator->region_data[0x414u] = 0x02u;
+    emulator->region_data[0x413u] = (uint8_t)(emulator->machine_profile.conventional_kib & 0xffu);
+    emulator->region_data[0x414u] = (uint8_t)(emulator->machine_profile.conventional_kib >> 8u);
     /* Default color text adapter. Programs use the BDA CRT base to find
      * status port 3DAh; leaving it zero sends retrace polling to port 6. */
     emulator->region_data[0x44cu] = 0x00u;
@@ -147,6 +147,9 @@ xxemul *xxemul_create_dos_at(xxemul_dos_format format, const void *image, size_t
     emulator->region_data[0x464u] = 0x03u;
     emulator->region_data[0x484u] = 24u;
     emulator->region_data[0x485u] = 16u;
+    /* Number of fixed disks installed, from the machine profile, so programs
+     * that read the BIOS data area (or INT 13h) see a hard disk present. */
+    emulator->region_data[0x475u] = emulator->machine_profile.fixed_disk_count;
     loaded = format == XXEMUL_DOS_COM ? xxemul_load_com(emulator, image, image_size, io) : xxemul_load_msdos_exe(emulator, image, image_size, io, image_base != 0u);
     xx_io_close(io);
     if (!loaded) {

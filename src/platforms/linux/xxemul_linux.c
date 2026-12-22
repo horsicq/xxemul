@@ -3,6 +3,7 @@
 #include "xxemul_linux.h"
 #include "xxemul_internal.h"
 #include <xxemul/xxemul_elf.h>
+#include "../xxemul_fat.h"
 
 #include <inttypes.h>
 #include <limits.h>
@@ -40,11 +41,13 @@ typedef struct linux_file {
     int writable;
     int dirty;
     int self;
+    int image_backed; /* data served from / written back to the mounted FAT image */
+    struct xxemul_fat *image; /* the image to flush to, when image_backed */
     uint8_t *data;
     size_t size;
     size_t capacity;
     uint64_t offset;
-    char host_path[1024];
+    char host_path[1024]; /* host path, or the FAT-relative path when image_backed */
 } linux_file;
 
 typedef struct linux_map {
@@ -102,6 +105,9 @@ struct xxemul_linux_process {
     uint64_t syscall_counts[512];
     uint32_t first_syscalls[32];
     size_t first_syscall_count;
+    struct xxemul_fat *image;  /* FAT disk image mounted at image_prefix */
+    int image_writable;
+    char image_prefix[64];     /* guest path prefix, e.g. "/mnt/a" (no trailing slash) */
 };
 
 /* Guest byte order applies to ELF headers, auxv, iovec and syscall structs. */
@@ -319,6 +325,21 @@ static uint64_t linux_dup(xxemul_linux_process *process, int old_fd, int new_fd,
 static int linux_file_save(linux_file *file)
 {
     xx_io_device *io;
+    if (file->image_backed) {
+        xxemul_fat_file *ff = NULL;
+        uint32_t put = 0;
+        if (!file->dirty || !file->image) return 1;
+        if (xxemul_fat_file_open(file->image, file->host_path,
+                                 XXEMUL_FAT_O_READ | XXEMUL_FAT_O_WRITE | XXEMUL_FAT_O_CREATE | XXEMUL_FAT_O_TRUNC, &ff) != XXEMUL_FAT_OK)
+            return 0;
+        if (file->size && (xxemul_fat_file_write(ff, file->data, (uint32_t)file->size, &put) != XXEMUL_FAT_OK || put != file->size)) {
+            xxemul_fat_file_close(ff);
+            return 0;
+        }
+        xxemul_fat_file_close(ff);
+        file->dirty = 0;
+        return 1;
+    }
     if (!file->dirty || file->host_path[0] == '\0') return 1;
     io = xx_io_file_open(file->host_path, "wb");
     if (io == NULL) return 0;
@@ -727,7 +748,32 @@ void xxemul_linux_destroy(xxemul_linux_process *process)
     for (index = 0; index < (int)process->exec_envc; ++index) free(process->exec_envp[index]);
     free(process->exec_owned_image);
     free(process->self_data);
+    if (process->image) xxemul_fat_close(process->image);
     free(process);
+}
+
+/* Mount a FAT12/16/32 disk image at a guest path prefix (Unix has no drive
+ * letters). Files under `prefix` are served from the image with file access. */
+xxemul_status xxemul_linux_mount_image(xxemul *emulator, const char *prefix, const char *image_path, int writable)
+{
+    xxemul_linux_process *process;
+    xx_io_device *device;
+    struct xxemul_fat *image;
+    size_t n;
+    if (!emulator || !emulator->linux_process || !prefix || !*prefix || !image_path || !*image_path)
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    process = emulator->linux_process;
+    if (process->image || strlen(prefix) >= sizeof(process->image_prefix)) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    device = xx_io_file_open(image_path, writable ? "r+b" : "rb");
+    if (!device) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    image = xxemul_fat_open(device, writable);
+    if (!image) { xx_io_close(device); return XXEMUL_STATUS_INVALID_ARGUMENT; }
+    process->image = image;
+    process->image_writable = writable;
+    snprintf(process->image_prefix, sizeof(process->image_prefix), "%s", prefix);
+    n = strlen(process->image_prefix);
+    while (n > 1u && process->image_prefix[n - 1u] == '/') process->image_prefix[--n] = '\0';
+    return XXEMUL_STATUS_OK;
 }
 
 void xxemul_linux_set_output(xxemul_linux_process *process, xxemul_linux_output_callback callback, void *context)
@@ -889,6 +935,50 @@ static int linux_host_path(xxemul_linux_process *process, const char *guest, cha
     return 1;
 }
 
+/* If `guest` is at or under the mounted image prefix, return the image-relative
+ * path (after the prefix and any leading '/'); otherwise NULL. */
+static const char *linux_image_relative(xxemul_linux_process *process, const char *guest)
+{
+    size_t n;
+    if (!process->image || !process->image_prefix[0] || !guest) return NULL;
+    n = strlen(process->image_prefix);
+    if (strncmp(guest, process->image_prefix, n) != 0) return NULL;
+    if (guest[n] == '\0') return guest + n;   /* the mount root itself */
+    if (guest[n] != '/') return NULL;         /* "/mnt/abc" must not match prefix "/mnt/a" */
+    while (guest[n] == '/') ++n;
+    return guest + n;
+}
+
+/* Open an image-relative file into the in-memory file model (mirrors the host
+ * path in linux_open). Returns the fd, or a negative linux_error value. */
+static uint64_t linux_image_open(xxemul_linux_process *process, int fd, const char *relative, uint64_t flags)
+{
+    linux_file *file = linux_fd(process, fd);
+    xxemul_fat_entry entry;
+    int exists = xxemul_fat_stat(process->image, relative, &entry) == XXEMUL_FAT_OK && !(entry.attributes & XXEMUL_FAT_ATTR_DIRECTORY);
+    if (!exists && (flags & 0x40u) == 0u) return linux_open_failed(process, fd, LINUX_ENOENT);
+    if ((flags & 3u) != 0u && !process->image_writable) return linux_open_failed(process, fd, LINUX_EACCES);
+    file->image_backed = 1;
+    file->image = process->image;
+    snprintf(file->host_path, sizeof(file->host_path), "%s", relative);
+    if (exists && (flags & 0x200u) == 0u) { /* not O_TRUNC: load current contents */
+        xxemul_fat_file *ff = NULL;
+        uint32_t got = 0;
+        if (xxemul_fat_file_open(process->image, relative, XXEMUL_FAT_O_READ, &ff) != XXEMUL_FAT_OK)
+            return linux_open_failed(process, fd, LINUX_EACCES);
+        file->size = file->capacity = (size_t)entry.size;
+        file->data = (uint8_t *)malloc(file->size + 1u);
+        if (file->data == NULL) { xxemul_fat_file_close(ff); return linux_open_failed(process, fd, LINUX_ENOMEM); }
+        if (entry.size && (xxemul_fat_file_read(ff, file->data, (uint32_t)file->size, &got) != XXEMUL_FAT_OK || got != file->size)) {
+            xxemul_fat_file_close(ff); return linux_open_failed(process, fd, LINUX_EIO);
+        }
+        xxemul_fat_file_close(ff);
+    }
+    if (!exists || (flags & 0x200u) != 0u) file->dirty = 1; /* created or truncated */
+    if ((flags & 0x400u) != 0u) file->offset = file->size; /* O_APPEND */
+    return (uint64_t)fd;
+}
+
 static uint64_t linux_open(xxemul_linux_process *process, const char *guest, uint64_t flags, int memfd)
 {
     linux_file *file;
@@ -938,6 +1028,10 @@ static uint64_t linux_open(xxemul_linux_process *process, const char *guest, uin
         file->size = file->capacity = process->auxv_size;
         file->writable = 0;
         return (uint64_t)fd;
+    }
+    {
+        const char *relative = linux_image_relative(process, guest);
+        if (relative) return linux_image_open(process, fd, relative, flags);
     }
     if (!linux_host_path(process, guest, file->host_path, sizeof(file->host_path))) {
         return linux_open_failed(process, fd, LINUX_EPERM);

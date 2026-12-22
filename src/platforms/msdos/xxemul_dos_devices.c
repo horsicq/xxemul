@@ -420,8 +420,70 @@ xxemul_status xxemul_dos_device_input(xxemul *emulator, const xxemul_input_event
             }
             return XXEMUL_STATUS_OK;
         case XXEMUL_INPUT_POINTER_WHEEL: return XXEMUL_STATUS_OK;
+        case XXEMUL_INPUT_JOYSTICK_AXIS:
+            if (emulator->dos_joystick.enabled && (unsigned)event->button < 4u) {
+                /* Map -32768..32767 to the full resistive 0..MAX reading. */
+                int32_t value = (int32_t)(((int64_t)event->x + 32768) * XXEMUL_DOS_JOYSTICK_MAX / 65535);
+                if (value < 0) value = 0;
+                if (value > (int32_t)XXEMUL_DOS_JOYSTICK_MAX) value = (int32_t)XXEMUL_DOS_JOYSTICK_MAX;
+                emulator->dos_joystick.axis[event->button] = (uint16_t)value;
+            }
+            return XXEMUL_STATUS_OK;
+        case XXEMUL_INPUT_JOYSTICK_BUTTON:
+            if (!event->button || event->button > 4u) return XXEMUL_STATUS_INVALID_ARGUMENT;
+            if (emulator->dos_joystick.enabled) {
+                uint8_t mask = (uint8_t)(1u << (event->button - 1u));
+                if (event->pressed) emulator->dos_joystick.buttons |= mask;
+                else emulator->dos_joystick.buttons &= (uint8_t)~mask;
+            }
+            return XXEMUL_STATUS_OK;
         default: return XXEMUL_STATUS_INVALID_ARGUMENT;
     }
+}
+
+xxemul_status xxemul_dos_set_joystick_enabled(xxemul *emulator, int enabled)
+{
+    if (!emulator || !emulator->dos_mode || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    emulator->dos_joystick.enabled = enabled != 0;
+    emulator->dos_joystick.buttons = 0u;
+    for (unsigned i = 0u; i < 4u; ++i) {
+        emulator->dos_joystick.axis[i] = XXEMUL_DOS_JOYSTICK_CENTER;
+        emulator->dos_joystick.strobe[i] = 0u;
+    }
+    return XXEMUL_STATUS_OK;
+}
+
+int xxemul_dos_gameport_out(xxemul *emulator, uint16_t port, uint8_t value)
+{
+    (void)value;
+    if (port != 0x201u) return 0;
+    /* A write fires the four one-shots: restart every axis pulse. */
+    for (unsigned i = 0u; i < 4u; ++i) emulator->dos_joystick.strobe[i] = 0u;
+    return 1;
+}
+
+int xxemul_dos_gameport_in(xxemul *emulator, uint16_t port, uint8_t *value)
+{
+    if (port != 0x201u) return 0;
+    if (!emulator->dos_joystick.enabled) {
+        /* No adapter: the bus floats high, which reads as no joystick. */
+        *value = 0xffu;
+        return 1;
+    }
+    /* Bits 0-3: axis one-shots, high while the RC is still charging. A game
+     * measures an axis by counting reads until its bit drops, so the pulse
+     * length in reads equals the resistive value. Bits 4-7: buttons, 0 while
+     * pressed. */
+    uint8_t result = 0u;
+    for (unsigned i = 0u; i < 4u; ++i) {
+        if (emulator->dos_joystick.strobe[i] < emulator->dos_joystick.axis[i]) {
+            result |= (uint8_t)(1u << i);
+            ++emulator->dos_joystick.strobe[i];
+        }
+    }
+    result |= (uint8_t)((~emulator->dos_joystick.buttons & 0x0fu) << 4u);
+    *value = result;
+    return 1;
 }
 
 void xxemul_dos_mouse_cursor(xxemul *emulator, xxemul_video_cursor *cursor)

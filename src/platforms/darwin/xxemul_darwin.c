@@ -1820,6 +1820,15 @@ int xxemul_darwin_exit_code(const xxemul_darwin *process)
     return process != NULL && process->exited ? process->exit_code : -1;
 }
 
+xxemul_status xxemul_darwin_mount_image(xxemul *emulator, const char *prefix, const char *image_path, int writable)
+{
+    if (emulator == NULL || emulator->darwin == NULL || emulator->darwin->posix == NULL)
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    return xxemul_darwin_posix_mount_image(emulator->darwin->posix, prefix, image_path, writable)
+               ? XXEMUL_STATUS_OK
+               : XXEMUL_STATUS_INVALID_ARGUMENT;
+}
+
 const char *xxemul_darwin_symbol(const xxemul_darwin *process, uint64_t address)
 {
     uint64_t offset;

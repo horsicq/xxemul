@@ -101,9 +101,10 @@ typedef struct guest_options {
 #if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WIN16) || defined(CX_RETRO_UNIVERSAL)
     const char *mounts[GUEST_DOS_LAST_MOUNT - GUEST_DOS_FIRST_MOUNT + 1];
 #endif
-#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_RETRO_CPM) || defined(CX_RETRO_UNIVERSAL)
+#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_RETRO_CPM) || defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_MACOS) || defined(CX_RETRO_UNIVERSAL)
     /* FAT disk images mounted as drive letters (A..Z). Each gives the guest
-     * file-level access to the image's FAT file system through that letter. */
+     * file-level access to the image's FAT file system through that letter.
+     * Unix guests (no drive letters) serve the image at guest path /mnt/<letter>. */
 #define GUEST_MAX_IMAGE_MOUNTS 26u
     struct {
         char drive;         /* 'A'..'Z' */
@@ -120,6 +121,7 @@ typedef struct guest_options {
     uint32_t dpmi_memory_mib;
     int no_8087;
     int enable_pointer;
+    int enable_joystick;
     int enable_audio;
 #endif
 #if defined(CX_RETRO_DOS) || defined(CX_NATIVE_OS2) || defined(CX_RETRO_UNIVERSAL)

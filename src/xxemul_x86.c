@@ -3721,7 +3721,8 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     static const uint8_t status_cycle[4] = {0u, 1u, 0u, 9u};
                     xxemul_vga_reset_attribute_index(emulator);
                     in_result = status_cycle[emulator->dos_vga_retrace++ & 3u];
-                } else if (xxemul_dos_pit0_in(emulator, port, &value) || xxemul_dos_speaker_in(emulator, port, &value)) {
+                } else if (xxemul_dos_pit0_in(emulator, port, &value) || xxemul_dos_speaker_in(emulator, port, &value) ||
+                           xxemul_dos_gameport_in(emulator, port, &value)) {
                     in_result = value;
                 } else if (port == 0x41u || port == 0x42u) {
                     in_result = ++emulator->dos_pit_counter;
@@ -3798,6 +3799,8 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     if (instruction.opcode[1].size >= 2u) {
                         xxemul_vga_port_out(emulator, (uint16_t)(port + 1u), (uint8_t)(right >> 8u));
                     }
+                } else if (xxemul_dos_gameport_out(emulator, port, value)) {
+                    /* Game adapter one-shots fired. */
                 } else if (!xxemul_dos_pit0_out(emulator, port, value)) {
                     xxemul_dos_speaker_out(emulator, port, value);
                 }

@@ -142,6 +142,11 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
         if (status == XXEMUL_STATUS_OK)
             machine->device_caps |= XXEMUL_DEVICE_MOUSE_ABSOLUTE | XXEMUL_DEVICE_MOUSE_RELATIVE;
     }
+    if (status == XXEMUL_STATUS_OK && options->enable_joystick) {
+        status = xxemul_dos_set_joystick_enabled(machine->emulator, 1);
+        if (status == XXEMUL_STATUS_OK)
+            machine->device_caps |= XXEMUL_DEVICE_JOYSTICK;
+    }
     if (status == XXEMUL_STATUS_OK && options->enable_audio) {
         status = xxemul_dos_set_clock_quantum(machine->emulator, GUEST_DOS_AUDIO_CLOCKS_PER_INSTRUCTION);
         if (status == XXEMUL_STATUS_OK) status = xxemul_audio_enable(machine->emulator, 1);

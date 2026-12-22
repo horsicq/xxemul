@@ -150,6 +150,10 @@ static void usage(void)
     puts("  --image X=IMAGE   Mount a FAT12/16/32 disk image as drive X with file access (writable).");
     puts("  --image-ro X=IMAGE  Mount a FAT disk image as drive X read-only.");
 #endif
+#if defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_MACOS)
+    puts("  --image X=IMAGE   Mount a FAT12/16/32 disk image at guest path /mnt/x (writable).");
+    puts("  --image-ro X=IMAGE  Mount a FAT disk image at guest path /mnt/x read-only.");
+#endif
 #endif
 #ifdef CX_NATIVE_ANDROID
     puts("  --max-steps N     Dalvik instruction limit (default 100000, also used for 0)");
@@ -180,6 +184,11 @@ static void usage(void)
 #if defined(CX_RETRO_DOS) && !defined(CX_RETRO_GUI)
     puts("  --audio-wav PATH   Save emulated PC speaker audio as a WAV file");
 #endif
+#if (defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)) && !defined(CX_RETRO_GUI)
+    puts("  --mouse / --no-mouse  Attach or detach the emulated mouse (INT 33h);");
+    puts("                    on by default for the TUI, off for the plain console");
+    puts("  --joystick       Attach the emulated joystick (INT 15h AH=84h, port 201h)");
+#endif
 }
 
 static int start(int argc, const char *const *argv)
@@ -198,6 +207,13 @@ static int start(int argc, const char *const *argv)
 #elif defined(CX_RETRO_CONSOLE) || defined(CX_RETRO_TUI)
     options.max_steps = 100000000u;
 #endif
+#if defined(CX_RETRO_TUI) && (defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL))
+    /* The TUI is an interactive display, so attach the universal pointer by
+     * default the same way the GUI does (the DOS backend installs INT 33h).
+     * --no-mouse opts out; the headless console leaves it off so batch runs
+     * match a machine with no mouse driver loaded. */
+    options.guest.enable_pointer = 1;
+#endif
     while (index < argc && argv[index][0] == '-') {
         const char *argument = argv[index++];
         if (strcmp(argument, "--") == 0) break;
@@ -212,6 +228,20 @@ static int start(int argc, const char *const *argv)
 #ifdef CX_RETRO_DOS
         if (strcmp(argument, "--no-8087") == 0) {
             options.guest.no_8087 = 1;
+            continue;
+        }
+#endif
+#if defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)
+        if (strcmp(argument, "--mouse") == 0) {
+            options.guest.enable_pointer = 1;
+            continue;
+        }
+        if (strcmp(argument, "--no-mouse") == 0) {
+            options.guest.enable_pointer = 0;
+            continue;
+        }
+        if (strcmp(argument, "--joystick") == 0) {
+            options.guest.enable_joystick = 1;
             continue;
         }
 #endif
@@ -326,7 +356,7 @@ static int start(int argc, const char *const *argv)
             options.guest.mounts[slot] = mount + 2;
         }
 #endif
-#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_RETRO_CPM)
+#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_RETRO_CPM) || defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_MACOS)
         else if (strcmp(argument, "--image") == 0 || strcmp(argument, "--image-ro") == 0) {
             int writable = strcmp(argument, "--image") == 0;
             const char *spec = argv[index++];

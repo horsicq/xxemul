@@ -244,6 +244,61 @@ typedef struct xxemul_step_info {
     uint32_t instruction_id;
 } xxemul_step_info;
 
+/** The virtual hardware a guest sees when it probes the machine: the display
+ * adapter, installed memory and fixed disks. It is a universal profile shared
+ * by every backend; the DOS personality is the first consumer (it answers
+ * INT 10h display-combination and EGA/VGA info, INT 13h fixed-disk detection,
+ * the BIOS data area hard-disk count, and INT 15h extended-memory queries).
+ * A fresh emulator starts with xxemul_machine_profile_default(): a VGA display,
+ * 640 KiB conventional memory, a block of extended memory, and one fixed disk,
+ * so ordinary programs that demand "a graphics card", "a hard disk" or more RAM
+ * are satisfied. Memory figures are advisory: a backend never reports more
+ * usable memory than it actually backs. */
+typedef enum xxemul_video_adapter {
+    XXEMUL_VIDEO_ADAPTER_MDA,
+    XXEMUL_VIDEO_ADAPTER_CGA,
+    XXEMUL_VIDEO_ADAPTER_EGA,
+    XXEMUL_VIDEO_ADAPTER_VGA
+} xxemul_video_adapter;
+
+typedef struct xxemul_machine_profile {
+    xxemul_video_adapter video_adapter; /* Reported display adapter. */
+    uint16_t conventional_kib;          /* Base memory below 640 KiB, in KiB. */
+    uint32_t extended_kib;              /* Advisory memory above 1 MiB, in KiB. */
+    uint8_t fixed_disk_count;          /* INT 13h/BDA hard disks (drives 80h+). */
+    uint16_t fixed_disk_mib;           /* Advisory size of each fixed disk, in MiB. */
+} xxemul_machine_profile;
+
+/** Fill in the default capable-PC profile (VGA, 640 KiB base, 15 MiB extended,
+ * one ~504 MiB fixed disk). */
+XXEMUL_API void xxemul_machine_profile_default(xxemul_machine_profile *profile);
+/** Replace the machine profile. A NULL profile restores the default. Call it
+ * before the guest probes its hardware; take effect is immediate for queries,
+ * and the DOS BIOS data area is refreshed on the next program load. */
+XXEMUL_API xxemul_status xxemul_set_machine_profile(xxemul *emulator, const xxemul_machine_profile *profile);
+/** Read the current machine profile. */
+XXEMUL_API xxemul_status xxemul_get_machine_profile(const xxemul *emulator, xxemul_machine_profile *profile);
+
+/** The guest's wall clock. A universal, backend-shared notion of the date and
+ * time the guest reads from its real-time clock and timer services. The
+ * default follows the host clock, so a guest sees the real date and time. Set
+ * it to pin the guest to a chosen moment: VIRTUAL advances from that moment by
+ * the guest's own timer ticks (deterministic given a fixed epoch and the same
+ * execution), FROZEN holds it still. The DOS personality is the first consumer
+ * (INT 21h get-date/get-time, INT 1Ah real-time clock). */
+typedef enum xxemul_clock_mode {
+    XXEMUL_CLOCK_HOST = 0,   /* Track the host wall clock (default). */
+    XXEMUL_CLOCK_VIRTUAL = 1, /* epoch + elapsed guest timer ticks. */
+    XXEMUL_CLOCK_FROZEN = 2   /* Hold at epoch. */
+} xxemul_clock_mode;
+
+/** Set the guest clock. For VIRTUAL and FROZEN, epoch_unix is the guest time
+ * (seconds since 1970-01-01 UTC) at the moment of the call; VIRTUAL then
+ * advances it by the guest's timer. epoch_unix is ignored for HOST. */
+XXEMUL_API xxemul_status xxemul_set_clock(xxemul *emulator, int64_t epoch_unix, xxemul_clock_mode mode);
+/** Read the guest clock: its mode and the current guest time in epoch_unix. */
+XXEMUL_API xxemul_status xxemul_get_clock(const xxemul *emulator, int64_t *epoch_unix, xxemul_clock_mode *mode);
+
 /** Receives bytes written through DOS or BIOS teletype output. */
 typedef void (*xxemul_dos_output_callback)(void *context, uint8_t byte);
 
@@ -472,6 +527,12 @@ XXEMUL_API xxemul_status xxemul_windows_push_console_key(xxemul *emulator, uint8
 XXEMUL_API xxemul_status xxemul_windows_set_registry_file(xxemul *emulator, const char *path);
 /* Mount a FAT12/16/32 disk image as drive `drive` (A..Z) with file-level access. */
 XXEMUL_API xxemul_status xxemul_windows_mount_image(xxemul *emulator, char drive, const char *image_path, int writable);
+/* Mount a FAT12/16/32 disk image at a guest path prefix (for Unix guests, which
+ * have no drive letters). Files under `prefix` are served from the image. Call
+ * after the process has been started. */
+XXEMUL_API xxemul_status xxemul_linux_mount_image(xxemul *emulator, const char *prefix, const char *image_path, int writable);
+/* As above, for the Darwin/macOS (Mach-O) guest. Call after the process starts. */
+XXEMUL_API xxemul_status xxemul_darwin_mount_image(xxemul *emulator, const char *prefix, const char *image_path, int writable);
 /** Select the modeled Windows guest administrator account profile before
  * executing the guest. The standard profile is the default. Windows child
  * processes inherit the profile. Host privileges are unaffected. */

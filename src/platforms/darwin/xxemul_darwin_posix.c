@@ -10,6 +10,8 @@
 #include "xxemul_darwin_posix.h"
 #include "xxemul_darwin.h"
 #include "xxemul_internal.h"
+#include "../xxemul_fat.h"
+#include <xxfclib/io/xx_io.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
@@ -22,6 +24,8 @@
 #define POSIX_VIRTUAL_FILES 4
 #define POSIX_VIRTUAL_HANDLES 16
 #define POSIX_VIRTUAL_FD_BASE 0x40000000u
+#define POSIX_FAT_HANDLES 8
+#define POSIX_FAT_FD_BASE 0x50000000u
 #define GUEST_VM_PAGE 4096u
 #define GUEST_VM_MAX (64u * 1024u * 1024u)
 
@@ -96,6 +100,17 @@ struct xxemul_darwin_posix {
 #endif
     struct guest_virtual_file virtual_files[POSIX_VIRTUAL_FILES];
     struct guest_virtual_handle virtual_handles[POSIX_VIRTUAL_HANDLES];
+    /* FAT disk image mounted at a guest path prefix (Unix has no drive letters).
+     * Works on every host, unlike the confined host filesystem above. */
+    struct xxemul_fat *image;
+    int image_writable;
+    char image_prefix[64];
+    struct {
+        struct xxemul_fat_file *file;
+        uint64_t offset;
+        int active;
+        int writable;
+    } fat_handles[POSIX_FAT_HANDLES];
     uint64_t image_base, image_limit, map_base, map_size, map_next, sparse_limit, dyld_entry;
     unsigned char *image_pages, *map_pages;
 };
@@ -444,6 +459,9 @@ void xxemul_darwin_posix_destroy(xxemul_darwin_posix *p)
     if (p->root >= 0) close(p->root);
 #endif
     for (i = 0; i < POSIX_VIRTUAL_FILES; ++i) free(p->virtual_files[i].data);
+    for (i = 0; i < POSIX_FAT_HANDLES; ++i)
+        if (p->fat_handles[i].active) xxemul_fat_file_close(p->fat_handles[i].file);
+    if (p->image) xxemul_fat_close(p->image);
     free(p->image_pages);
     free(p->map_pages);
     free(p);
@@ -1853,6 +1871,106 @@ static unsigned char *vm_pages(xxemul_darwin_posix *p, uint64_t address, uint64_
     return NULL;
 }
 
+/* If `guest` is at or under the mounted image prefix, return the image-relative
+ * path (after the prefix and any leading '/'); otherwise NULL. */
+static const char *darwin_image_relative(xxemul_darwin_posix *p, const char *guest)
+{
+    size_t n;
+    if (!p->image || !p->image_prefix[0] || !guest) return NULL;
+    n = strlen(p->image_prefix);
+    if (strncmp(guest, p->image_prefix, n) != 0) return NULL;
+    if (guest[n] == '\0') return guest + n;   /* the mount root itself */
+    if (guest[n] != '/') return NULL;         /* "/mnt/abc" must not match prefix "/mnt/a" */
+    while (guest[n] == '/') ++n;
+    return guest + n;
+}
+
+static int darwin_fat_slot(xxemul_darwin_posix *p, uint64_t fd)
+{
+    if (fd < POSIX_FAT_FD_BASE || fd - POSIX_FAT_FD_BASE >= POSIX_FAT_HANDLES) return -1;
+    return p->fat_handles[fd - POSIX_FAT_FD_BASE].active ? (int)(fd - POSIX_FAT_FD_BASE) : -1;
+}
+
+static unsigned darwin_fat_open_flags(uint64_t b)
+{
+    unsigned access = (unsigned)(b & 3u);
+    unsigned flags = access == 1u ? XXEMUL_FAT_O_WRITE
+                   : access == 2u ? (XXEMUL_FAT_O_READ | XXEMUL_FAT_O_WRITE)
+                   : XXEMUL_FAT_O_READ;
+    if (b & 0x200u) flags |= XXEMUL_FAT_O_CREATE;
+    if (b & 0x400u) flags |= XXEMUL_FAT_O_TRUNC;
+    if (b & 0x800u) flags |= XXEMUL_FAT_O_EXCL;
+    return flags;
+}
+
+static uint64_t darwin_fat_read(xxemul_darwin_posix *p, int slot, uint64_t address, uint64_t count, int *error)
+{
+    unsigned char buffer[16384];
+    uint64_t total = 0, pos = 0;
+    if (!guest_range(p, address, count)) { *error = EFAULT; return UINT64_MAX; }
+    if (xxemul_fat_file_seek(p->fat_handles[slot].file, (int64_t)p->fat_handles[slot].offset, 0, &pos) != XXEMUL_FAT_OK) {
+        *error = EINVAL; return UINT64_MAX;
+    }
+    while (total < count) {
+        uint32_t want = count - total > sizeof(buffer) ? (uint32_t)sizeof(buffer) : (uint32_t)(count - total);
+        uint32_t got = 0;
+        if (xxemul_fat_file_read(p->fat_handles[slot].file, buffer, want, &got) != XXEMUL_FAT_OK) {
+            if (total) break;
+            *error = EIO; return UINT64_MAX;
+        }
+        if (!got) break;
+        if (xxemul_write_memory(p->emulator, address + total, buffer, got) != XXEMUL_STATUS_OK) { *error = EFAULT; return UINT64_MAX; }
+        total += got;
+        if (got < want) break;
+    }
+    p->fat_handles[slot].offset += total;
+    return total;
+}
+
+static uint64_t darwin_fat_write(xxemul_darwin_posix *p, int slot, uint64_t address, uint64_t count, int *error)
+{
+    unsigned char buffer[16384];
+    uint64_t total = 0, pos = 0;
+    if (!p->fat_handles[slot].writable) { *error = EBADF; return UINT64_MAX; }
+    if (!guest_range(p, address, count)) { *error = EFAULT; return UINT64_MAX; }
+    if (xxemul_fat_file_seek(p->fat_handles[slot].file, (int64_t)p->fat_handles[slot].offset, 0, &pos) != XXEMUL_FAT_OK) {
+        *error = EINVAL; return UINT64_MAX;
+    }
+    while (total < count) {
+        uint32_t want = count - total > sizeof(buffer) ? (uint32_t)sizeof(buffer) : (uint32_t)(count - total);
+        uint32_t put = 0;
+        if (xxemul_read_memory(p->emulator, address + total, buffer, want) != XXEMUL_STATUS_OK) { *error = EFAULT; return UINT64_MAX; }
+        if (xxemul_fat_file_write(p->fat_handles[slot].file, buffer, want, &put) != XXEMUL_FAT_OK) {
+            if (total) break;
+            *error = EIO; return UINT64_MAX;
+        }
+        total += put;
+        if (put < want) break;
+    }
+    p->fat_handles[slot].offset += total;
+    return total;
+}
+
+/* Mount a FAT12/16/32 image at a guest path prefix (Unix has no drive letters). */
+int xxemul_darwin_posix_mount_image(xxemul_darwin_posix *p, const char *prefix, const char *image_path, int writable)
+{
+    struct xx_io_device *device;
+    struct xxemul_fat *image;
+    size_t n;
+    if (!p || !prefix || !*prefix || !image_path || !*image_path) return 0;
+    if (p->image || strlen(prefix) >= sizeof(p->image_prefix)) return 0;
+    device = xx_io_file_open(image_path, writable ? "r+b" : "rb");
+    if (!device) return 0;
+    image = xxemul_fat_open(device, writable);
+    if (!image) { xx_io_close(device); return 0; }
+    p->image = image;
+    p->image_writable = writable;
+    snprintf(p->image_prefix, sizeof(p->image_prefix), "%s", prefix);
+    n = strlen(p->image_prefix);
+    while (n > 1u && p->image_prefix[n - 1u] == '/') p->image_prefix[--n] = '\0';
+    return 1;
+}
+
 int xxemul_darwin_posix_syscall(xxemul_darwin_posix *p, uint64_t number, xxemul_status *status)
 {
     uint64_t *registers, a, b, c, d, e, f, result = 0;
@@ -1873,6 +1991,30 @@ int xxemul_darwin_posix_syscall(xxemul_darwin_posix *p, uint64_t number, xxemul_
         if (!guest_string(p, a, path, sizeof(path))) {
             error = errno;
             goto finished;
+        }
+        {
+            const char *relative = darwin_image_relative(p, path);
+            if (relative) {
+                unsigned fat_flags = darwin_fat_open_flags(b);
+                struct xxemul_fat_file *ff = NULL;
+                uint16_t rc;
+                if ((fat_flags & XXEMUL_FAT_O_WRITE) && !p->image_writable) { error = EACCES; goto finished; }
+                for (slot = 0; slot < POSIX_FAT_HANDLES && p->fat_handles[slot].active; ++slot) {
+                }
+                if (slot == POSIX_FAT_HANDLES) { error = EMFILE; goto finished; }
+                rc = xxemul_fat_file_open(p->image, relative, fat_flags, &ff);
+                if (rc != XXEMUL_FAT_OK) {
+                    error = (rc == XXEMUL_FAT_ERR_FILE_NOT_FOUND || rc == XXEMUL_FAT_ERR_PATH_NOT_FOUND) ? ENOENT
+                          : rc == XXEMUL_FAT_ERR_FILE_EXISTS ? EEXIST : EACCES;
+                    goto finished;
+                }
+                p->fat_handles[slot].file = ff;
+                p->fat_handles[slot].offset = 0;
+                p->fat_handles[slot].active = 1;
+                p->fat_handles[slot].writable = (fat_flags & XXEMUL_FAT_O_WRITE) != 0;
+                result = POSIX_FAT_FD_BASE + slot;
+                goto finished;
+            }
         }
         for (file = 0; file < POSIX_VIRTUAL_FILES; ++file)
             if (p->virtual_files[file].data && !strcmp(p->virtual_files[file].path, path)) break;
@@ -1917,6 +2059,20 @@ int xxemul_darwin_posix_syscall(xxemul_darwin_posix *p, uint64_t number, xxemul_
 #endif
         }
     } else if (number == 3u || number == 4u || number == 6u) {
+        int fat_slot = darwin_fat_slot(p, a);
+        if (fat_slot >= 0) {
+            if (number == 6u) {
+                xxemul_fat_file_close(p->fat_handles[fat_slot].file);
+                p->fat_handles[fat_slot].file = NULL;
+                p->fat_handles[fat_slot].active = 0;
+                result = 0;
+            } else if (number == 3u) {
+                result = darwin_fat_read(p, fat_slot, b, c, &error);
+            } else {
+                result = darwin_fat_write(p, fat_slot, b, c, &error);
+            }
+            goto finished;
+        }
         handle = virtual_handle(p, a);
         if (handle) {
             if (number == 6u) handle->active = 0;

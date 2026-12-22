@@ -71,9 +71,9 @@ void xxemul_dos_init_default_fcbs(xxemul *emulator, const uint16_t tail_offsets[
     emulator->x86 = entry;
 }
 
-static int xxemul_dos_local_time(struct tm *result)
+static int xxemul_dos_local_time(const xxemul *emulator, struct tm *result)
 {
-    time_t now = time(NULL);
+    time_t now = (time_t)xxemul_guest_unixtime(emulator);
 
     if (now == (time_t)-1) return 0;
 #if defined(_WIN32)
@@ -575,7 +575,7 @@ static xxemul_status xxemul_msdos_interrupt_inner(xxemul *emulator, uint8_t vect
         case 0x30u: xxemul_dos_set_ax(emulator, 0x0005u); break;
         case 0x2au: {
             struct tm local;
-            if (!xxemul_dos_local_time(&local)) {
+            if (!xxemul_dos_local_time(emulator, &local)) {
                 xxemul_dos_result(emulator, 1u, 1);
                 return XXEMUL_STATUS_OK;
             }
@@ -587,13 +587,20 @@ static xxemul_status xxemul_msdos_interrupt_inner(xxemul *emulator, uint8_t vect
         case 0x2cu: {
             const uint8_t *clock = emulator->region_data + 0x46cu;
             uint32_t ticks = (uint32_t)clock[0] | ((uint32_t)clock[1] << 8u) | ((uint32_t)clock[2] << 16u) | ((uint32_t)clock[3] << 24u);
-            /* Share INT 1Ah/BDA virtual time, including hundredths used by
-             * DOS polling loops. A host-time second with DL always zero
-             * leaves those loops unable to make progress. */
+            /* Sub-second comes from the BDA tick fraction either way, so DOS
+             * polling loops that watch the hundredths still make progress. */
             uint32_t hundredths = (uint32_t)(((uint64_t)(ticks % 0x1800b0u) * UINT64_C(8640000)) / 0x1800b0u);
-            uint32_t seconds = hundredths / 100u;
-            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RCX, ((seconds / 3600u) << 8u) | ((seconds / 60u) % 60u));
-            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, ((seconds % 60u) << 8u) | (hundredths % 100u));
+            struct tm local;
+            if (emulator->clock_mode != XXEMUL_CLOCK_HOST && xxemul_dos_local_time(emulator, &local)) {
+                /* A set clock keeps the time-of-day coherent with the date. */
+                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RCX, ((uint16_t)local.tm_hour << 8u) | (uint8_t)local.tm_min);
+                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, ((uint16_t)local.tm_sec << 8u) | (hundredths % 100u));
+            } else {
+                /* Default: the free-running tick-of-day shared with INT 1Ah. */
+                uint32_t seconds = hundredths / 100u;
+                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RCX, ((seconds / 3600u) << 8u) | ((seconds / 60u) % 60u));
+                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, ((seconds % 60u) << 8u) | (hundredths % 100u));
+            }
             break;
         }
         case 0x1au:

@@ -15,7 +15,8 @@ enum {
     XXEMUL_DEVICE_KEYBOARD = 1u << 1,
     XXEMUL_DEVICE_MOUSE_ABSOLUTE = 1u << 2,
     XXEMUL_DEVICE_MOUSE_RELATIVE = 1u << 3,
-    XXEMUL_DEVICE_AUDIO = 1u << 4
+    XXEMUL_DEVICE_AUDIO = 1u << 4,
+    XXEMUL_DEVICE_JOYSTICK = 1u << 5
 };
 
 typedef enum xxemul_input_type {
@@ -25,6 +26,12 @@ typedef enum xxemul_input_type {
     XXEMUL_INPUT_POINTER_RELATIVE,
     XXEMUL_INPUT_POINTER_BUTTON,
     XXEMUL_INPUT_POINTER_WHEEL,
+    /* Analog joystick/gamepad. JOYSTICK_AXIS uses `button` as the axis index
+     * (0 = stick A X, 1 = A Y, 2 = stick B X, 3 = B Y) and `x` as the position
+     * from -32768 (left/up) to 32767 (right/down), 0 centered. JOYSTICK_BUTTON
+     * uses `button` as the 1-based button number and `pressed`. */
+    XXEMUL_INPUT_JOYSTICK_AXIS,
+    XXEMUL_INPUT_JOYSTICK_BUTTON,
     XXEMUL_INPUT_RESET
 } xxemul_input_type;
 
@@ -107,6 +114,12 @@ XXEMUL_API xxemul_status xxemul_video_render_argb(const xxemul_video_frame *fram
 
 /* Call between guest instructions. Mouse attachment is opt-in. */
 XXEMUL_API xxemul_status xxemul_dos_set_mouse_enabled(xxemul *emulator, int enabled);
+/* Attach or detach the emulated analog joystick/gamepad (opt-in). When
+ * attached the DOS BIOS game-port services (INT 15h AH=84h) and the game
+ * adapter at I/O port 201h report it, centered with no buttons until input
+ * events arrive. Axes and buttons are fed through xxemul_dos_device_input
+ * with XXEMUL_INPUT_JOYSTICK_AXIS / XXEMUL_INPUT_JOYSTICK_BUTTON events. */
+XXEMUL_API xxemul_status xxemul_dos_set_joystick_enabled(xxemul *emulator, int enabled);
 XXEMUL_API xxemul_status xxemul_dos_device_input(xxemul *emulator, const xxemul_input_event *event);
 XXEMUL_API xxemul_status xxemul_dos_publish_video(xxemul *emulator, xxemul_devices *devices);
 

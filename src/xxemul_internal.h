@@ -159,6 +159,16 @@ typedef struct xxemul_dos_mouse {
     xxemul_video_cursor shape;
 } xxemul_dos_mouse;
 
+#define XXEMUL_DOS_JOYSTICK_MAX 0x3ffu     /* Largest resistive reading / one-shot pulse length. */
+#define XXEMUL_DOS_JOYSTICK_CENTER 0x200u  /* Reading for a centered axis (mid scale). */
+
+typedef struct xxemul_dos_joystick {
+    uint8_t enabled;
+    uint8_t buttons;          /* Bit per button, 1 = pressed (BIOS reports inverted). */
+    uint16_t axis[4];         /* Resistive reading per axis, 0..XXEMUL_DOS_JOYSTICK_MAX; center default. */
+    uint16_t strobe[4];       /* Reads elapsed on port 201h since the last write, per axis one-shot. */
+} xxemul_dos_joystick;
+
 typedef struct xxemul_vga_attribute {
     uint8_t registers[0x15];
     uint8_t address, data_phase;
@@ -238,6 +248,10 @@ struct xxemul {
     uint8_t key_count;
     uint8_t dos_key_hint, dos_hid_modifiers;
     xxemul_dos_mouse dos_mouse;
+    xxemul_dos_joystick dos_joystick;
+    xxemul_machine_profile machine_profile; /* Virtual hardware the guest probes (video/RAM/fixed disks). */
+    int64_t clock_epoch;     /* Guest Unix seconds at timer tick 0, when clock_mode != HOST. */
+    uint8_t clock_mode;      /* xxemul_clock_mode: HOST / VIRTUAL / FROZEN. */
     xxemul_dos_output_callback output_callback;
     void *output_context;
     xxemul_output_callback stream_output;
@@ -457,6 +471,11 @@ static inline uint32_t xxemul_video_text_base(uint8_t mode)
 }
 xxemul_status xxemul_dos_mouse_interrupt(xxemul *emulator);
 void xxemul_dos_mouse_cursor(xxemul *emulator, xxemul_video_cursor *cursor);
+/* Current guest wall clock as Unix seconds (UTC), per the clock mode. */
+int64_t xxemul_guest_unixtime(const xxemul *emulator);
+/* Game adapter at I/O port 201h. Returns nonzero when the port was handled. */
+int xxemul_dos_gameport_in(xxemul *emulator, uint16_t port, uint8_t *value);
+int xxemul_dos_gameport_out(xxemul *emulator, uint16_t port, uint8_t value);
 xxemul_status xxemul_x86_dos_read_segment(xxemul *emulator, uint8_t segment, uint32_t offset, void *buffer, uint8_t size);
 static inline uint32_t xxemul_dos_clock_quantum(const xxemul *emulator)
 {

@@ -12,6 +12,7 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <xxemul/xxemul_audio.h>
 
 static void xxemul_linux_output_bridge(void *context, int descriptor, const void *bytes, size_t size)
@@ -112,6 +113,7 @@ static xxemul *xxemul_allocate_cpu(xxemul_arch arch, xxemul_mode mode, cdisasm_c
         }
         return NULL;
     }
+    xxemul_machine_profile_default(&emulator->machine_profile);
     emulator->arch = arch;
     emulator->mode = mode;
     if (!xxemul_cpu_configure(emulator, cpu)) {
@@ -972,6 +974,81 @@ xxemul_status xxemul_get_x86_fxsave(const xxemul *emulator, uint8_t bytes[512])
     return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
 }
 #endif
+
+void xxemul_machine_profile_default(xxemul_machine_profile *profile)
+{
+    if (!profile) return;
+    profile->video_adapter = XXEMUL_VIDEO_ADAPTER_VGA;
+    profile->conventional_kib = 640u;
+    profile->extended_kib = 15360u; /* 15 MiB above 1 MiB. */
+    profile->fixed_disk_count = 1u;
+    profile->fixed_disk_mib = 504u; /* The classic CHS limit; plenty for installers. */
+}
+
+xxemul_status xxemul_set_machine_profile(xxemul *emulator, const xxemul_machine_profile *profile)
+{
+    if (!emulator) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (profile) {
+        if (profile->video_adapter > XXEMUL_VIDEO_ADAPTER_VGA) return XXEMUL_STATUS_INVALID_ARGUMENT;
+        emulator->machine_profile = *profile;
+    } else {
+        xxemul_machine_profile_default(&emulator->machine_profile);
+    }
+    /* Refresh the BIOS data area hard-disk count for a machine already in DOS mode. */
+    if (emulator->dos_mode && emulator->region_size > 0x475u)
+        emulator->region_data[0x475u] = emulator->machine_profile.fixed_disk_count;
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_get_machine_profile(const xxemul *emulator, xxemul_machine_profile *profile)
+{
+    if (!emulator || !profile) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    *profile = emulator->machine_profile;
+    return XXEMUL_STATUS_OK;
+}
+
+/* BIOS timer-tick count (BDA 40:6C), the guest's elapsed-time counter. */
+#define XXEMUL_TICKS_PER_DAY 0x1800b0u /* 1,573,040 ticks of ~54.925 ms (18.2065 Hz). */
+
+static uint32_t xxemul_clock_ticks(const xxemul *emulator)
+{
+    if (!emulator->region_data || emulator->region_size <= 0x46fu) return 0u;
+    const uint8_t *p = emulator->region_data + 0x46cu;
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8u) | ((uint32_t)p[2] << 16u) | ((uint32_t)p[3] << 24u);
+}
+
+int64_t xxemul_guest_unixtime(const xxemul *emulator)
+{
+    if (!emulator || emulator->clock_mode == XXEMUL_CLOCK_HOST) return (int64_t)time(NULL);
+    if (emulator->clock_mode == XXEMUL_CLOCK_FROZEN) return emulator->clock_epoch;
+    /* VIRTUAL: advance from the epoch by the guest's own timer ticks. */
+    return emulator->clock_epoch +
+        (int64_t)((uint64_t)xxemul_clock_ticks(emulator) * 86400u / XXEMUL_TICKS_PER_DAY);
+}
+
+xxemul_status xxemul_set_clock(xxemul *emulator, int64_t epoch_unix, xxemul_clock_mode mode)
+{
+    if (!emulator) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (mode != XXEMUL_CLOCK_HOST && mode != XXEMUL_CLOCK_VIRTUAL && mode != XXEMUL_CLOCK_FROZEN)
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    emulator->clock_mode = (uint8_t)mode;
+    if (mode == XXEMUL_CLOCK_VIRTUAL) {
+        /* epoch_unix is the guest time now, so anchor tick 0 before the ticks already run. */
+        emulator->clock_epoch = epoch_unix -
+            (int64_t)((uint64_t)xxemul_clock_ticks(emulator) * 86400u / XXEMUL_TICKS_PER_DAY);
+    } else {
+        emulator->clock_epoch = epoch_unix;
+    }
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_get_clock(const xxemul *emulator, int64_t *epoch_unix, xxemul_clock_mode *mode)
+{
+    if (!emulator) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (epoch_unix) *epoch_unix = xxemul_guest_unixtime(emulator);
+    if (mode) *mode = (xxemul_clock_mode)emulator->clock_mode;
+    return XXEMUL_STATUS_OK;
+}
 
 xxemul_status xxemul_get_x86_state(const xxemul *emulator, xxemul_x86_state *state)
 {
