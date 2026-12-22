@@ -538,9 +538,14 @@ int xxemul_dos_uart_out(xxemul *emulator, uint16_t port, uint8_t value)
             } else if (emulator->echo_serial) {
                 xxemul_emit_output(emulator, 1, &value, 1u);
             }
+            /* Transmit completes at once, so the holding register is empty again. */
+            if (uart->ier & 0x02u) uart->thre_pending = 1u;
             break;
         case 1u:
-            if (uart->lcr & 0x80u) uart->dlm = value; else uart->ier = value;
+            if (uart->lcr & 0x80u) { uart->dlm = value; break; }
+            uart->ier = value;
+            /* Enabling the transmit-empty interrupt asserts it immediately (THR is empty). */
+            if (value & 0x02u) uart->thre_pending = 1u;
             break;
         case 2u: uart->fcr = value; break;
         case 3u: uart->lcr = value; break;
@@ -564,7 +569,16 @@ int xxemul_dos_uart_in(xxemul *emulator, uint16_t port, uint8_t *value)
             if (!xxemul_dos_serial_pop(emulator, (unsigned)index, value)) *value = 0u;
             break;
         case 1u: *value = (uart->lcr & 0x80u) ? uart->dlm : uart->ier; break;
-        case 2u: *value = 0x01u; break;              /* IIR: no interrupt pending */
+        case 2u: /* IIR: highest-priority enabled interrupt. Reading clears THRE. */
+            if ((uart->ier & 0x01u) && uart->rx_count) {
+                *value = 0x04u; /* Received data available. */
+            } else if (uart->thre_pending) {
+                *value = 0x02u; /* Transmit holding register empty. */
+                uart->thre_pending = 0u;
+            } else {
+                *value = 0x01u; /* No interrupt pending. */
+            }
+            break;
         case 3u: *value = uart->lcr; break;
         case 4u: *value = uart->mcr; break;
         case 5u: /* LSR: transmitter always ready; DR set when the FIFO has data. */
@@ -587,6 +601,22 @@ int xxemul_dos_uart_in(xxemul *emulator, uint16_t port, uint8_t *value)
         default: *value = 0u; break;
     }
     return 1;
+}
+
+int xxemul_dos_uart_irq4_active(const xxemul *emulator)
+{
+    /* COM1 and COM3 share IRQ4. A UART drives its interrupt line only with
+     * OUT2 (MCR bit 3) set, and when an enabled condition is true. */
+    unsigned slot;
+    for (slot = 0u; slot < 4u; slot += 2u) {
+        const xxemul_dos_uart *uart;
+        if (slot >= emulator->serial_ports) continue;
+        uart = &emulator->uart[slot];
+        if (!(uart->mcr & 0x08u)) continue;
+        if (((uart->ier & 0x01u) && uart->rx_count) || ((uart->ier & 0x02u) && uart->thre_pending))
+            return 1;
+    }
+    return 0;
 }
 
 void xxemul_dos_mouse_cursor(xxemul *emulator, xxemul_video_cursor *cursor)

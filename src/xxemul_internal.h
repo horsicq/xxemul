@@ -168,6 +168,7 @@ typedef struct xxemul_dos_uart {
     uint8_t ier, lcr, mcr, scr, fcr, dll, dlm; /* 8250/16450 registers. */
     uint8_t rx[XXEMUL_DOS_UART_RX];            /* Receive FIFO. */
     uint8_t rx_head, rx_count;
+    uint8_t thre_pending;                      /* Transmit-empty interrupt latched, cleared on IIR read. */
 } xxemul_dos_uart;
 
 typedef struct xxemul_dos_joystick {
@@ -391,6 +392,7 @@ struct xxemul {
     uint8_t dos_irq0_in_service;
     uint8_t dos_irq1_pending;
     uint8_t dos_irq1_in_service;
+    uint8_t dos_irq4_in_service; /* COM1/COM3 serial IRQ in service. */
     uint8_t dos_irq_shadow;
     uint8_t dos_no_8087;
     uint64_t dos_call_next_ip;
@@ -499,6 +501,8 @@ int xxemul_dos_uart_out(xxemul *emulator, uint16_t port, uint8_t value);
 int xxemul_dos_serial_push(xxemul *emulator, unsigned index, uint8_t byte);
 /* Pop one received byte from a COM port's FIFO. Returns 1 and the byte if any. */
 int xxemul_dos_serial_pop(xxemul *emulator, unsigned index, uint8_t *byte);
+/* Nonzero when a COM port mapped to IRQ4 is asserting its interrupt line. */
+int xxemul_dos_uart_irq4_active(const xxemul *emulator);
 xxemul_status xxemul_x86_dos_read_segment(xxemul *emulator, uint8_t segment, uint32_t offset, void *buffer, uint8_t size);
 xxemul_status xxemul_x86_dos_write_segment(xxemul *emulator, uint8_t segment, uint32_t offset, const void *buffer, uint8_t size);
 static inline uint32_t xxemul_dos_clock_quantum(const xxemul *emulator)

@@ -1661,20 +1661,26 @@ static xxemul_status xxemul_x86_dos_fault_interrupt(xxemul *emulator, uint8_t ve
 #if XXEMUL_ENABLE_MSDOS
 static uint8_t xxemul_x86_dos_pic_irr(const xxemul *emulator)
 {
-    return (uint8_t)(emulator->dos_irq0_pending | (emulator->dos_irq1_pending << 1u));
+    uint8_t irr = (uint8_t)(emulator->dos_irq0_pending | (emulator->dos_irq1_pending << 1u));
+    if (xxemul_dos_uart_irq4_active(emulator)) irr |= (uint8_t)(1u << 4u);
+    return irr;
 }
 
 static uint8_t xxemul_x86_dos_pic_isr(const xxemul *emulator)
 {
-    return (uint8_t)(emulator->dos_irq0_in_service | (emulator->dos_irq1_in_service << 1u));
+    return (uint8_t)(emulator->dos_irq0_in_service | (emulator->dos_irq1_in_service << 1u) |
+                     (emulator->dos_irq4_in_service << 4u));
 }
 
 static void xxemul_x86_dos_pic_eoi(xxemul *emulator, uint8_t value)
 {
     /* Fixed priority. A non-specific EOI clears the highest active line. */
-    unsigned irq = value & 0x40u ? value & 7u : emulator->dos_irq0_in_service ? 0u : 1u;
+    unsigned irq = value & 0x40u ? value & 7u
+                   : emulator->dos_irq0_in_service ? 0u
+                   : emulator->dos_irq1_in_service ? 1u : 4u;
     if (irq == 0u) emulator->dos_irq0_in_service = 0u;
     else if (irq == 1u) emulator->dos_irq1_in_service = 0u;
+    else if (irq == 4u) emulator->dos_irq4_in_service = 0u;
 }
 
 xxemul_status xxemul_x86_dos_dispatch_irqs(xxemul *emulator, xxemul_step_info *info, int completed, int *entered)
@@ -1690,12 +1696,17 @@ xxemul_status xxemul_x86_dos_dispatch_irqs(xxemul *emulator, xxemul_step_info *i
     if (!(emulator->x86.flags & XXEMUL_X86_FLAG_IF) || emulator->dos_irq0_in_service) return XXEMUL_STATUS_OK;
     unsigned pending = xxemul_x86_dos_pic_irr(emulator) & ~emulator->dos_pic_master_mask;
     unsigned irq;
+    uint8_t irq4_sink = 0u;
     if (pending & 1u) irq = 0u;
     else if ((pending & 2u) && !emulator->dos_irq1_in_service && !emulator->dos_kbc_data_ready) irq = 1u;
+    else if ((pending & 0x10u) && !emulator->dos_irq1_in_service && !emulator->dos_irq4_in_service) irq = 4u;
     else return XXEMUL_STATUS_OK;
 
-    uint8_t *request = irq == 0u ? &emulator->dos_irq0_pending : &emulator->dos_irq1_pending;
-    uint8_t *in_service = irq == 0u ? &emulator->dos_irq0_in_service : &emulator->dos_irq1_in_service;
+    /* IRQ4 is level-driven by the UART, so it has no stored request bit. */
+    uint8_t *request = irq == 0u ? &emulator->dos_irq0_pending
+                       : irq == 1u ? &emulator->dos_irq1_pending : &irq4_sink;
+    uint8_t *in_service = irq == 0u ? &emulator->dos_irq0_in_service
+                          : irq == 1u ? &emulator->dos_irq1_in_service : &emulator->dos_irq4_in_service;
     if (irq == 1u && !emulator->dos_keyboard.count) {
         *request = 0u;
         return XXEMUL_STATUS_OK;
