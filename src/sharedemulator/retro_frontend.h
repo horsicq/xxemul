@@ -1,0 +1,55 @@
+#ifndef CX_RETRO_FRONTEND_H
+#define CX_RETRO_FRONTEND_H
+
+#include "guest_machine.h"
+
+#ifdef CX_NATIVE_ANDROID
+/* The Dalvik VM takes a budget for a complete method invocation. */
+#define RETRO_BATCH SIZE_MAX
+#define RETRO_DEFAULT_MAX_STEPS 100000u
+#else
+#define RETRO_BATCH 10000u
+#endif
+
+typedef struct retro_options {
+    guest_options guest;
+    size_t max_steps;
+    /* --cycles N: DOSBox-style throttle, target guest instructions per
+     * millisecond. 0 (default) runs as fast as the host allows. Honoured by
+     * every emulator, since they share this run loop. */
+    size_t cycles;
+    const char *script_path;
+    const char *script_options;
+#ifdef CX_NATIVE_WINDOWS
+    const char *ui_script_path;
+    const char *default_registry_file;
+#endif
+    const char *frame_path;
+    uint64_t trace_limit;      /* --trace[=N]: instructions to trace, 0 when off. */
+    const char *trace_path;    /* --trace-file: NULL writes the trace to stderr. */
+    const char *disasm_path;   /* --disasm-file: Disassembly view saved when the guest stops. */
+#ifdef CX_RETRO_GUI
+    unsigned host_key;
+    const char *host_key_name;
+#ifdef CX_NATIVE_WINDOWS
+    const char *ui_tree_path;
+    const char *ui_input_path;
+#endif
+#endif
+#ifdef CX_RETRO_DOS
+    const char *screen_text_path;
+    const char *audio_wav_path;
+#endif
+    int smoke;
+} retro_options;
+
+uint8_t retro_pc_scan(uint8_t ascii);
+int retro_forward_key(guest_machine *guest, uint8_t ascii, uint8_t scan);
+int retro_terminal_run(const retro_options *options);
+int retro_gui_run(const retro_options *options);
+int retro_script_run(const retro_options *options);
+#ifdef CX_NATIVE_WINDOWS
+int retro_windows_script_run(const retro_options *options);
+#endif
+
+#endif

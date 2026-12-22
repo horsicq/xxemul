@@ -1,0 +1,297 @@
+/* SPDX-License-Identifier: MIT */
+/* Universal backend dispatcher: owns the global guest_* symbols, detects the
+ * image format of the chosen program, selects one linked backend, and routes
+ * every guest_* call through that backend's guest_backend table.
+ *
+ * Compiled only for the universal CXEmulator (CX_RETRO_UNIVERSAL), without
+ * GUEST_SYMBOL_PREFIX, so the guest_* names below are the real globals the
+ * shared front end calls. Each available backend is advertised by a
+ * CX_UNIVERSAL_HAS_<PREFIX> define set by the build. */
+
+#include "guest_backend.h"
+#include "guest_machine.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ---- registered backends -------------------------------------------------- */
+
+#define CX_DECL_BACKEND(prefix) extern const guest_backend *prefix##_backend(void);
+#ifdef CX_UNIVERSAL_HAS_DOS
+CX_DECL_BACKEND(dos)
+#endif
+#ifdef CX_UNIVERSAL_HAS_WIN32
+CX_DECL_BACKEND(win32)
+#endif
+#ifdef CX_UNIVERSAL_HAS_WIN16
+CX_DECL_BACKEND(win16)
+#endif
+#ifdef CX_UNIVERSAL_HAS_CPM
+CX_DECL_BACKEND(cpm)
+#endif
+#ifdef CX_UNIVERSAL_HAS_LINUX
+CX_DECL_BACKEND(linux)
+#endif
+#ifdef CX_UNIVERSAL_HAS_FREEBSD
+CX_DECL_BACKEND(freebsd)
+#endif
+#ifdef CX_UNIVERSAL_HAS_OS2
+CX_DECL_BACKEND(os2)
+#endif
+#ifdef CX_UNIVERSAL_HAS_MACOS
+CX_DECL_BACKEND(macos)
+#endif
+#ifdef CX_UNIVERSAL_HAS_AMIGA
+CX_DECL_BACKEND(amiga)
+#endif
+
+static const guest_backend *const *cx_universal_backends(size_t *count)
+{
+    static const guest_backend *list[16];
+    static size_t n = 0u;
+    static int built = 0;
+    if (!built) {
+#ifdef CX_UNIVERSAL_HAS_DOS
+        list[n++] = dos_backend();
+#endif
+#ifdef CX_UNIVERSAL_HAS_WIN32
+        list[n++] = win32_backend();
+#endif
+#ifdef CX_UNIVERSAL_HAS_WIN16
+        list[n++] = win16_backend();
+#endif
+#ifdef CX_UNIVERSAL_HAS_CPM
+        list[n++] = cpm_backend();
+#endif
+#ifdef CX_UNIVERSAL_HAS_LINUX
+        list[n++] = linux_backend();
+#endif
+#ifdef CX_UNIVERSAL_HAS_FREEBSD
+        list[n++] = freebsd_backend();
+#endif
+#ifdef CX_UNIVERSAL_HAS_OS2
+        list[n++] = os2_backend();
+#endif
+#ifdef CX_UNIVERSAL_HAS_MACOS
+        list[n++] = macos_backend();
+#endif
+#ifdef CX_UNIVERSAL_HAS_AMIGA
+        list[n++] = amiga_backend();
+#endif
+        built = 1;
+    }
+    if (count) *count = n;
+    return list;
+}
+
+/* ---- image-format sniffing ------------------------------------------------ */
+
+static uint32_t rd_u32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+/* Returns a static format-name string, or NULL when unrecognised. */
+static const char *sniff_format(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    uint8_t head[64];
+    size_t got = fread(head, 1, sizeof(head), f);
+    const char *result = NULL;
+
+    if (got >= 2 && head[0] == 'M' && head[1] == 'Z') {
+        result = "mz";
+        if (got >= 0x40) {
+            uint32_t off = rd_u32(head + 0x3c);
+            if (off >= 4u) {
+                uint8_t sig[26];
+                if (fseek(f, (long)off, SEEK_SET) == 0) {
+                    size_t sg = fread(sig, 1, sizeof(sig), f);
+                    if (sg >= 2 && sig[0] == 'N' && sig[1] == 'E') result = "ne";
+                    else if (sg >= 2 && sig[0] == 'L' && (sig[1] == 'X' || sig[1] == 'E')) result = "lx";
+                    else if (sg >= 26 && !memcmp(sig, "PE\0\0", 4) && sig[24] == 0x0b)
+                        result = (sig[25] == 2) ? "pe64" : "pe32";
+                }
+            }
+        }
+    } else if (got >= 8 && !memcmp(head, "\177ELF", 4)) {
+        /* EI_OSABI 9 (ELFOSABI_FREEBSD) with 32-bit class routes to the FreeBSD
+         * backend; everything else is treated as Linux ELF. */
+        if (head[7] == 9 && head[4] == 1) result = "elf-freebsd";
+        else result = (head[4] == 2) ? "elf64" : "elf32";
+    } else if (got >= 8 && !memcmp(head, "dex\n", 4)) {
+        result = "dex";
+    } else if (got >= 4 && (!memcmp(head, "\xcf\xfa\xed\xfe", 4) ||
+                            !memcmp(head, "\xca\xfe\xba\xbe", 4) ||
+                            !memcmp(head, "\xbe\xba\xfe\xca", 4) ||
+                            !memcmp(head, "\xca\xfe\xba\xbf", 4) ||
+                            !memcmp(head, "\xbf\xba\xfe\xca", 4))) {
+        result = "macho64";
+    } else if (got >= 4 && !memcmp(head, "\0\0\x03\xf3", 4)) {
+        result = "hunk";
+    } else {
+        /* Raw code: fall back on the extension (COM is DOS/CP-M). */
+        const char *dot = strrchr(path, '.');
+        if (dot && (dot[1] == 'c' || dot[1] == 'C') && (dot[2] == 'o' || dot[2] == 'O') &&
+            (dot[3] == 'm' || dot[3] == 'M') && dot[4] == '\0')
+            result = "com";
+    }
+    fclose(f);
+    return result;
+}
+
+static const guest_backend *find_backend(const char *format)
+{
+    if (!format) return NULL;
+    size_t n = 0u;
+    const guest_backend *const *v = cx_universal_backends(&n);
+    for (size_t i = 0u; i < n; ++i) {
+        for (const char *const *fmt = v[i]->formats; fmt && *fmt; ++fmt) {
+            if (strcmp(*fmt, format) == 0) return v[i];
+        }
+    }
+    return NULL;
+}
+
+/* ---- the dispatching guest_machine --------------------------------------- */
+
+struct guest_machine {
+    const guest_backend *vt;
+    void *backend; /* the chosen backend's own guest_machine*, kept opaque */
+};
+
+const char *guest_format_names(void)
+{
+    static char buffer[256];
+    static int built = 0;
+    if (!built) {
+        size_t n = 0u;
+        const guest_backend *const *v = cx_universal_backends(&n);
+        buffer[0] = '\0';
+        for (size_t i = 0u; i < n; ++i) {
+            for (const char *const *fmt = v[i]->formats; fmt && *fmt; ++fmt) {
+                if (buffer[0]) strncat(buffer, ", ", sizeof(buffer) - strlen(buffer) - 1);
+                strncat(buffer, *fmt, sizeof(buffer) - strlen(buffer) - 1);
+            }
+        }
+        built = 1;
+    }
+    return buffer;
+}
+
+guest_machine *guest_open(const guest_options *options, guest_output output,
+                          void *context, char *error, size_t error_size)
+{
+    if (!error) error_size = 0;
+    else if (error_size) error[0] = '\0';
+    if (!options || !options->path || !options->path[0]) {
+        snprintf(error, error_size, "Choose a guest program to run");
+        return NULL;
+    }
+
+    const char *format = (options->format && options->format[0]) ? options->format
+                                                                 : sniff_format(options->path);
+    const guest_backend *vt = find_backend(format);
+    if (!vt) {
+        snprintf(error, error_size,
+                 "Unsupported guest image '%s'. Known formats: %s",
+                 options->path, guest_format_names());
+        return NULL;
+    }
+
+    void *backend = vt->open(options, output, context, error, error_size);
+    if (!backend) return NULL;
+
+    guest_machine *machine = (guest_machine *)calloc(1, sizeof(*machine));
+    if (!machine) {
+        vt->close((guest_machine *)backend);
+        snprintf(error, error_size, "Out of memory");
+        return NULL;
+    }
+    machine->vt = vt;
+    machine->backend = backend;
+    return machine;
+}
+
+void guest_close(guest_machine *machine)
+{
+    if (!machine) return;
+    machine->vt->close((guest_machine *)machine->backend);
+    free(machine);
+}
+
+guest_result guest_run(guest_machine *machine, size_t instructions, uint64_t *executed)
+{
+    return machine->vt->run((guest_machine *)machine->backend, instructions, executed);
+}
+
+int guest_exit_code(const guest_machine *machine)
+{
+    return machine->vt->exit_code((const guest_machine *)machine->backend);
+}
+
+const char *guest_error(const guest_machine *machine)
+{
+    return machine->vt->error((const guest_machine *)machine->backend);
+}
+
+int guest_key(guest_machine *machine, uint8_t ascii, uint8_t scan_code)
+{
+    return machine->vt->key((guest_machine *)machine->backend, ascii, scan_code);
+}
+
+xxemul *guest_cpu(guest_machine *machine)
+{
+    if (!machine->vt->cpu) return NULL;
+    return machine->vt->cpu((guest_machine *)machine->backend);
+}
+
+xxemul *guest_debug_target(guest_machine *machine, xxemul_image_format *format, uint64_t *entry)
+{
+    if (!machine->vt->debug_target) return NULL;
+    return machine->vt->debug_target((guest_machine *)machine->backend, format, entry);
+}
+
+/* ---- display / input / audio (TUI + GUI) ---------------------------------- */
+
+xxemul_status guest_publish_video(guest_machine *machine, xxemul_devices *devices)
+{
+    if (!machine->vt->publish_video) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    return machine->vt->publish_video((guest_machine *)machine->backend, devices);
+}
+
+uint32_t guest_device_caps(const guest_machine *machine)
+{
+    if (!machine->vt->device_caps) return 0u;
+    return machine->vt->device_caps((const guest_machine *)machine->backend);
+}
+
+xxemul_status guest_device_input(guest_machine *machine, const xxemul_input_event *event)
+{
+    if (!machine->vt->device_input) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    return machine->vt->device_input((guest_machine *)machine->backend, event);
+}
+
+int guest_text(guest_machine *machine, uint8_t *cells, size_t size)
+{
+    if (!machine->vt->text) return 0;
+    return machine->vt->text((guest_machine *)machine->backend, cells, size);
+}
+
+size_t guest_audio_read(guest_machine *machine, int16_t *samples, size_t frames)
+{
+    if (!machine->vt->audio_read) return 0u;
+    return machine->vt->audio_read((guest_machine *)machine->backend, samples, frames);
+}
+
+void guest_audio_discard(guest_machine *machine)
+{
+    if (machine->vt->audio_discard) machine->vt->audio_discard((guest_machine *)machine->backend);
+}
+
+void guest_audio_idle(guest_machine *machine, size_t instructions)
+{
+    if (machine->vt->audio_idle) machine->vt->audio_idle((guest_machine *)machine->backend, instructions);
+}

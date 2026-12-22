@@ -1,0 +1,1190 @@
+#include "retro_frontend.h"
+#include "retro_screen.h"
+#include "display_input.h"
+#include "retro_disasm.h"
+#ifdef CX_NATIVE_WINDOWS
+#include "windows_ui_automation.h"
+#include "windows_script.h"
+#endif
+#include <xxwidgets/xxwidgets.h>
+#include <xxwidgets/xxwidgets_display.h>
+#include <xxwidgets/xxwidgets_disasm.h>
+#if defined(_WIN32) && defined(CX_RETRO_DOS)
+#include "retro_audio.h"
+#include <process.h>
+#define CX_DOS_AUDIO_WORKER 1
+#endif
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_RETRO_CPM)
+#define CX_HAS_DISK_IMAGES 1
+#endif
+
+enum { OPEN = 1, RESTART, PAUSE, DISASSEMBLY, TRACE, MOUNT };
+enum { DISASM_PAGE_ROWS = 40, DISASM_BEFORE = 16, DISASM_MIN_COLUMNS = 98, DISASM_MIN_ROWS = 26 };
+enum { MARGIN = 12, STATUS_HEIGHT = 28, TOOLBAR_HEIGHT = 36 };
+
+#ifdef CX_DOS_AUDIO_WORKER
+typedef struct retro_worker {
+    CRITICAL_SECTION guest_lock;
+    HANDLE thread, wake, ready;
+    int audio_ready, stop, reset_audio;
+} retro_worker;
+#endif
+
+/* Rows of the last page handed to the Disassembly window, borrowed by the
+ * browser until the next load. */
+typedef struct retro_disasm_page {
+    retro_disasm_line lines[DISASM_PAGE_ROWS];
+    xxwidgets_disasm_record records[DISASM_PAGE_ROWS];
+    char bytes[DISASM_PAGE_ROWS][RETRO_DISASM_MAX_BYTES * 3 + 1];
+    char comments[DISASM_PAGE_ROWS][96];
+} retro_disasm_page;
+
+typedef struct retro_window {
+    const retro_options *options;
+    guest_options program;
+#define RETRO_MAX_ARGV 64u
+    const char *selected_args[RETRO_MAX_ARGV]; /* argv: program path + parsed arguments */
+    char *selected_path;
+    char *selected_directory;
+    char *args_text; /* owned, tokenized in place to back selected_args[1..] */
+    xxwidgets_app *app;
+    xxwidgets_widget *window, *canvas, *open, *restart, *pause, *status, *disasm_button, *trace_button, *disasm_window;
+    xxwidgets_widget *args_edit;
+#ifdef CX_HAS_DISK_IMAGES
+    xxwidgets_widget *mount_button;
+    char *image_paths[GUEST_MAX_IMAGE_MOUNTS]; /* owned backing store for program.images[].path */
+#endif
+    xxwidgets_disasm_browser *disasm;
+    retro_disasm_page *disasm_page;
+    retro_trace trace;
+    int disasm_close, disasm_refresh, disasm_saved;
+    guest_machine *guest;
+    xxemul_devices *devices;
+    retro_screen screen;
+    guest_result state, shown_state;
+    size_t remaining;
+    uint32_t *pixels;
+    size_t pixel_capacity;
+    uint64_t displayed_generation;
+#ifdef CX_DOS_AUDIO_WORKER
+    retro_worker worker;
+#endif
+    int action, closed, paused, dirty, result, limit_reached;
+} retro_window;
+
+static void guest_lock(retro_window *ui)
+{
+#ifdef CX_DOS_AUDIO_WORKER
+    if (ui->worker.thread) EnterCriticalSection(&ui->worker.guest_lock);
+#else
+    (void)ui;
+#endif
+}
+
+static void guest_unlock(retro_window *ui)
+{
+#ifdef CX_DOS_AUDIO_WORKER
+    if (ui->worker.thread) LeaveCriticalSection(&ui->worker.guest_lock);
+#else
+    (void)ui;
+#endif
+}
+
+static void wake_guest(retro_window *ui)
+{
+#ifdef CX_DOS_AUDIO_WORKER
+    if (ui->worker.thread) SetEvent(ui->worker.wake);
+#else
+    (void)ui;
+#endif
+}
+
+static void place(retro_window *ui)
+{
+    int width, height;
+    if (xxwidgets_window_get_client_size(ui->window, &width, &height) != XXWIDGETS_OK) return;
+    xxwidgets_widget_set_frame(ui->open, (xxwidgets_rect){MARGIN, 8, 92, 26});
+    xxwidgets_widget_set_frame(ui->restart, (xxwidgets_rect){112, 8, 92, 26});
+    xxwidgets_widget_set_frame(ui->pause, (xxwidgets_rect){212, 8, 92, 26});
+    xxwidgets_widget_set_frame(ui->disasm_button, (xxwidgets_rect){312, 8, 110, 26});
+    xxwidgets_widget_set_frame(ui->trace_button, (xxwidgets_rect){430, 8, 92, 26});
+    int canvas_width = width - 2 * MARGIN;
+    int canvas_height = height - TOOLBAR_HEIGHT - STATUS_HEIGHT - MARGIN;
+    if (canvas_width < GUEST_VGA_WIDTH) canvas_width = GUEST_VGA_WIDTH;
+    if (canvas_height < GUEST_VGA_HEIGHT) canvas_height = GUEST_VGA_HEIGHT;
+    xxwidgets_widget_set_frame(ui->canvas, (xxwidgets_rect){MARGIN, TOOLBAR_HEIGHT, canvas_width, canvas_height});
+    xxwidgets_widget_set_frame(ui->status, (xxwidgets_rect){MARGIN, height - STATUS_HEIGHT, width - 2 * MARGIN, STATUS_HEIGHT});
+}
+
+static void status(retro_window *ui, const char *text)
+{
+    xxwidgets_widget_set_text(ui->status, text);
+}
+
+static void display_input(xxwidgets_widget *widget, const xxwidgets_display_input *input, void *context);
+
+static void running_status(retro_window *ui)
+{
+    if (xxwidgets_display_is_captured(ui->canvas)) {
+        char text[96];
+        snprintf(text, sizeof(text), "Input captured. Press %s to release.",
+                 ui->options->host_key_name ? ui->options->host_key_name : "Right Ctrl");
+        status(ui, text);
+    } else if (xxemul_devices_get_caps(ui->devices) & XXEMUL_DEVICE_KEYBOARD) {
+        status(ui, ui->shown_state == GUEST_WAITING ? "Waiting for input. Click the display to type." : "Running. Click the display to capture input.");
+    } else {
+        status(ui, "Running");
+    }
+}
+
+static void release_input(retro_window *ui)
+{
+    (void)xxwidgets_display_capture(ui->canvas, 0);
+    guest_lock(ui);
+    xxemul_devices_reset_input(ui->devices);
+    guest_unlock(ui);
+    wake_guest(ui);
+}
+
+static int configure_input(retro_window *ui)
+{
+    uint32_t caps = XXEMUL_DEVICE_VIDEO;
+    guest_lock(ui);
+    if (ui->guest && !ui->paused && ui->state <= GUEST_WAITING) {
+#if defined(CX_RETRO_DOS) || defined(CX_RETRO_NATIVE)
+        caps |= guest_device_caps(ui->guest);
+#elif defined(CX_RETRO_CPM)
+        caps |= XXEMUL_DEVICE_KEYBOARD;
+#endif
+    }
+    guest_unlock(ui);
+    xxemul_devices_set_caps(ui->devices, caps);
+    xxwidgets_display_mode mode = XXWIDGETS_DISPLAY_DISABLED;
+    if ((caps & XXEMUL_DEVICE_MOUSE_RELATIVE) && xxwidgets_display_supports_mode(ui->canvas, XXWIDGETS_DISPLAY_RELATIVE))
+        mode = XXWIDGETS_DISPLAY_RELATIVE;
+    else if ((caps & XXEMUL_DEVICE_MOUSE_ABSOLUTE) && xxwidgets_display_supports_mode(ui->canvas, XXWIDGETS_DISPLAY_ABSOLUTE))
+        mode = XXWIDGETS_DISPLAY_ABSOLUTE;
+    else if ((caps & XXEMUL_DEVICE_KEYBOARD) && xxwidgets_display_supports_mode(ui->canvas, XXWIDGETS_DISPLAY_KEYBOARD))
+        mode = XXWIDGETS_DISPLAY_KEYBOARD;
+    xxwidgets_display_config config = {
+        .on_input = display_input,
+        .user_data = ui,
+        .mode = mode,
+#ifdef CX_NATIVE_ANDROID
+        .capture_on_click = 0,
+#else
+        .capture_on_click = 1,
+#endif
+        .host_key = ui->options->host_key
+    };
+    return xxwidgets_display_configure(ui->canvas, &config) == XXWIDGETS_OK;
+}
+
+/* Split the toolbar Args field into argv[1..], backed by ui->args_text (owned,
+ * tokenized in place). argv[0] (the program path) is filled by the caller. Simple
+ * whitespace split with optional "double" or 'single' quoting. Returns argc. */
+static int build_arguments(retro_window *ui)
+{
+    char buffer[512];
+    size_t required = 0u;
+    int argc = 1;
+    char *p;
+    free(ui->args_text);
+    ui->args_text = NULL;
+    if (!ui->args_edit) return argc;
+    if (xxwidgets_widget_get_text(ui->args_edit, buffer, sizeof(buffer), &required) != XXWIDGETS_OK || !buffer[0])
+        return argc;
+    ui->args_text = malloc(strlen(buffer) + 1u);
+    if (!ui->args_text) return argc;
+    strcpy(ui->args_text, buffer);
+    p = ui->args_text;
+    while (*p && argc < (int)RETRO_MAX_ARGV) {
+        char quote = 0;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (!*p) break;
+        if (*p == '"' || *p == '\'') quote = *p++;
+        ui->selected_args[argc++] = p;
+        if (quote) while (*p && *p != quote) ++p;
+        else while (*p && *p != ' ' && *p != '\t') ++p;
+        if (*p) *p++ = 0;
+    }
+    return argc;
+}
+
+static void start_guest(retro_window *ui, char *path, char *directory)
+{
+    if (!path && !ui->program.path) return;
+    release_input(ui);
+    /* Detaching under the lock lets the worker reset audio during file loading. */
+    guest_lock(ui);
+    guest_machine *old_guest = ui->guest;
+    ui->guest = NULL;
+    ui->paused = 0;
+#ifdef CX_DOS_AUDIO_WORKER
+    ui->worker.reset_audio = 1;
+#endif
+    guest_unlock(ui);
+    wake_guest(ui);
+    if (old_guest) guest_close(old_guest);
+    if (path) {
+        free(ui->selected_directory);
+        ui->selected_directory = directory;
+#if defined(CX_NATIVE_ANDROID)
+        ui->program.entry = NULL;
+#elif !defined(CX_RETRO_DOS)
+        ui->program.workdir = directory;
+#endif
+        free(ui->selected_path);
+        ui->selected_path = path;
+        ui->selected_args[0] = path;
+        ui->program.path = path;
+        ui->program.format = NULL;
+        ui->program.argc = build_arguments(ui);
+        ui->program.argv = ui->selected_args;
+    }
+    retro_screen_clear(&ui->screen);
+    char error[512] = {0};
+    guest_machine *guest = guest_open(&ui->program, retro_screen_output, &ui->screen, error, sizeof(error));
+    guest_lock(ui);
+    ui->guest = guest;
+    ui->state = ui->shown_state = guest ? GUEST_RUNNING : GUEST_FAILED;
+    ui->remaining = ui->options->max_steps;
+    ui->result = guest ? 0 : 2;
+    ui->limit_reached = 0;
+    ui->dirty = 1;
+    guest_unlock(ui);
+    if (!configure_input(ui)) {
+        guest_lock(ui);
+        ui->state = ui->shown_state = GUEST_FAILED;
+        guest_unlock(ui);
+        ui->result = 2;
+        status(ui, "Cannot configure display input");
+    } else if (guest) {
+        running_status(ui);
+    } else {
+        status(ui, error);
+    }
+    xxwidgets_widget_set_text(ui->pause, "Pause");
+    xxwidgets_widget_set_enabled(ui->pause, ui->shown_state <= GUEST_WAITING);
+    xxwidgets_widget_set_enabled(ui->restart, 1);
+    xxwidgets_widget_set_enabled(ui->disasm_button, guest != NULL);
+    xxwidgets_widget_set_enabled(ui->trace_button, guest != NULL);
+    ui->disasm_refresh = ui->disasm_saved = 0;
+    if (ui->shown_state == GUEST_FAILED && ui->options->smoke) ui->closed = 1;
+    wake_guest(ui);
+}
+
+static void choose_file(retro_window *ui)
+{
+    char *path = NULL;
+    int accepted = 0;
+    release_input(ui);
+    xxwidgets_status dialog = xxwidgets_file_dialog(ui->window, XXWIDGETS_FILE_DIALOG_OPEN,
+                                                   "Open guest program", ui->program.path, &path, &accepted);
+    if (dialog != XXWIDGETS_OK) {
+        status(ui, xxwidgets_status_string(dialog));
+        return;
+    }
+    if (!accepted) return;
+    char *directory = NULL;
+#if !defined(CX_NATIVE_ANDROID) && !defined(CX_RETRO_DOS)
+    size_t length = strlen(path);
+    while (length && path[length - 1] != '/' && path[length - 1] != '\\') --length;
+    directory = malloc(length + 2);
+    if (!directory) {
+        free(path);
+        status(ui, "Unable to allocate the program directory");
+        return;
+    }
+    if (length) memcpy(directory, path, length);
+    else directory[length++] = '.';
+    directory[length] = '\0';
+#endif
+    start_guest(ui, path, directory);
+}
+
+static void display_input(xxwidgets_widget *widget, const xxwidgets_display_input *input, void *context)
+{
+    retro_window *ui = context;
+    (void)widget;
+    guest_lock(ui);
+    int running = ui->guest && !ui->paused && ui->state <= GUEST_WAITING;
+    if (running && input->type != XXWIDGETS_DISPLAY_CAPTURE) cxe_display_queue_input(ui->devices, input);
+    guest_unlock(ui);
+    if (!running) return;
+    if (input->type == XXWIDGETS_DISPLAY_CAPTURE) running_status(ui);
+    else wake_guest(ui);
+}
+
+#if defined(CX_RETRO_CPM) || defined(CX_NATIVE_OS2)
+static xxemul_status terminal_input_event(guest_machine *guest, const xxemul_input_event *event)
+{
+    uint8_t ascii = 0, scan = 0;
+    if (event->type == XXEMUL_INPUT_TEXT && event->codepoint >= 32 && event->codepoint < 127) {
+        ascii = (uint8_t)event->codepoint;
+    } else if (event->type == XXEMUL_INPUT_KEY && event->pressed) {
+        switch (event->key) {
+        case 0x28: case 0x58: ascii = '\r'; break;
+        case 0x29: ascii = 27; break;
+        case 0x2a: ascii = '\b'; break;
+        case 0x2b: ascii = '\t'; break;
+        case 0x4c: ascii = 127; break;
+        case 0x4f: scan = 0x4d; break;
+        case 0x50: scan = 0x4b; break;
+        case 0x51: scan = 0x50; break;
+        case 0x52: scan = 0x48; break;
+        default:
+            if ((event->modifiers & XXEMUL_MOD_CTRL) && event->key >= 4 && event->key <= 29)
+                ascii = (uint8_t)(event->key - 3);
+            break;
+        }
+    }
+    if (ascii || scan)
+        return retro_forward_key(guest, ascii, scan) ? XXEMUL_STATUS_OK : XXEMUL_STATUS_LIMIT_REACHED;
+    return XXEMUL_STATUS_OK;
+}
+#endif
+
+static void deliver_input(retro_window *ui)
+{
+    xxemul_input_event event;
+    while (xxemul_devices_peek_input(ui->devices, &event)) {
+        xxemul_status delivered = XXEMUL_STATUS_OK;
+#if defined(CX_RETRO_CPM) || defined(CX_NATIVE_OS2)
+        delivered = terminal_input_event(ui->guest, &event);
+#elif defined(CX_RETRO_DOS) || defined(CX_RETRO_NATIVE)
+        delivered = guest_device_input(ui->guest, &event);
+#endif
+#if defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_ANDROID)
+        if (delivered == XXEMUL_STATUS_OK && (event.type == XXEMUL_INPUT_POINTER_BUTTON ||
+            event.type == XXEMUL_INPUT_TEXT || event.type == XXEMUL_INPUT_RESET ||
+#if defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_ANDROID)
+            event.type == XXEMUL_INPUT_POINTER_ABSOLUTE ||
+#endif
+            (event.type == XXEMUL_INPUT_KEY && event.pressed))) ui->dirty = 1;
+#endif
+        if (delivered == XXEMUL_STATUS_LIMIT_REACHED) break;
+        xxemul_devices_pop_input(ui->devices, &event);
+    }
+}
+
+static void dispatch(xxwidgets_app *app, const xxwidgets_event *event, void *context)
+{
+    retro_window *ui = context;
+    (void)app;
+    if (event->type == XXWIDGETS_EVENT_CLOSE && event->widget == ui->window) {
+        ui->closed = 1;
+    } else if (event->type == XXWIDGETS_EVENT_RESIZE && event->widget == ui->window) {
+        if (ui->canvas && ui->status) place(ui);
+    } else if (ui->disasm_window && event->widget == ui->disasm_window) {
+        if (event->type == XXWIDGETS_EVENT_CLOSE) ui->disasm_close = 1;
+        else if (event->type == XXWIDGETS_EVENT_RESIZE && ui->disasm) {
+            xxwidgets_rect bounds = {0};
+            if (xxwidgets_widget_get_rect(ui->disasm_window, &bounds) == XXWIDGETS_OK) {
+                if (bounds.width < DISASM_MIN_COLUMNS) bounds.width = DISASM_MIN_COLUMNS;
+                if (bounds.height < DISASM_MIN_ROWS) bounds.height = DISASM_MIN_ROWS;
+                (void)xxwidgets_disasm_browser_set_rect(ui->disasm, (xxwidgets_rect){1, 1, bounds.width - 2, bounds.height - 2});
+            }
+        }
+    } else if (event->type == XXWIDGETS_EVENT_CLICK && (event->widget == ui->open || event->widget == ui->restart ||
+                                                         event->widget == ui->pause || event->widget == ui->disasm_button ||
+#ifdef CX_HAS_DISK_IMAGES
+                                                         event->widget == ui->mount_button ||
+#endif
+                                                         event->widget == ui->trace_button)) {
+        if (event->widget == ui->open) ui->action = OPEN;
+        if (event->widget == ui->restart) ui->action = RESTART;
+        if (event->widget == ui->pause) ui->action = PAUSE;
+        if (event->widget == ui->disasm_button) ui->action = DISASSEMBLY;
+        if (event->widget == ui->trace_button) ui->action = TRACE;
+#ifdef CX_HAS_DISK_IMAGES
+        if (event->widget == ui->mount_button) ui->action = MOUNT;
+#endif
+    } else if (event->type == XXWIDGETS_EVENT_SHORTCUT) {
+        ui->action = event->value;
+    } else if (ui->disasm) {
+        (void)xxwidgets_disasm_browser_handle_event(ui->disasm, event);
+    }
+}
+
+static xxwidgets_status setup_shortcuts(retro_window *ui)
+{
+    static const xxwidgets_shortcut shortcuts[] = {
+        {"Ctrl+Alt+O", OPEN}, {"Ctrl+Alt+R", RESTART}, {"Ctrl+Alt+P", PAUSE}, {"Ctrl+Alt+D", DISASSEMBLY}, {"Ctrl+Alt+T", TRACE}
+#ifdef CX_HAS_DISK_IMAGES
+        , {"Ctrl+Alt+M", MOUNT}
+#endif
+    };
+    return xxwidgets_window_set_shortcuts(ui->window, shortcuts, sizeof(shortcuts) / sizeof(shortcuts[0]));
+}
+
+static FILE *open_frame_file(const char *path)
+{
+#ifdef _WIN32
+    int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
+    if (!len) return NULL;
+    wchar_t *wide = malloc((size_t)len * sizeof(*wide));
+    if (!wide) return NULL;
+    FILE *file = NULL;
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, len)) file = _wfopen(wide, L"wb");
+    free(wide);
+    return file;
+#else
+    return fopen(path, "wb");
+#endif
+}
+
+static int save_frame(const char *path, const xxemul_video_frame *frame,
+                      const uint32_t *pixels, unsigned width, unsigned height)
+{
+    FILE *file = open_frame_file(path);
+    if (!file) return 0;
+    unsigned view_width = GUEST_VGA_WIDTH, view_height = GUEST_VGA_HEIGHT;
+    unsigned aspect_width = frame->aspect_width ? frame->aspect_width : width;
+    unsigned aspect_height = frame->aspect_height ? frame->aspect_height : height;
+    if ((uint64_t)view_width * aspect_height > (uint64_t)view_height * aspect_width)
+        view_width = (unsigned)((uint64_t)view_height * aspect_width / aspect_height);
+    else
+        view_height = (unsigned)((uint64_t)view_width * aspect_height / aspect_width);
+    if (!view_width) view_width = 1;
+    if (!view_height) view_height = 1;
+    unsigned left = (GUEST_VGA_WIDTH - view_width) / 2;
+    unsigned top = (GUEST_VGA_HEIGHT - view_height) / 2;
+    int ok = fprintf(file, "P6\n%d %d\n255\n", GUEST_VGA_WIDTH, GUEST_VGA_HEIGHT) > 0;
+    for (unsigned y = 0; ok && y < GUEST_VGA_HEIGHT; ++y) {
+        unsigned char row[GUEST_VGA_WIDTH * 3];
+        const uint32_t *source = y >= top && y < top + view_height
+                               ? pixels + (size_t)((y - top) * height / view_height) * width : NULL;
+        for (unsigned x = 0; x < GUEST_VGA_WIDTH; ++x) {
+            uint32_t pixel = source && x >= left && x < left + view_width
+                           ? source[(x - left) * width / view_width] : 0;
+            row[x * 3] = (uint8_t)(pixel >> 16);
+            row[x * 3 + 1] = (uint8_t)(pixel >> 8);
+            row[x * 3 + 2] = (uint8_t)pixel;
+        }
+        ok = fwrite(row, 1, sizeof(row), file) == sizeof(row);
+    }
+    return fclose(file) == 0 && ok;
+}
+
+static int read_frame(retro_window *ui, xxemul_video_frame *frame)
+{
+    xxemul_status result = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+#if defined(CX_RETRO_DOS) || defined(CX_RETRO_NATIVE)
+    if (ui->guest) result = guest_publish_video(ui->guest, ui->devices);
+#endif
+    if (result == XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION) result = retro_screen_publish(&ui->screen, ui->devices);
+    return result == XXEMUL_STATUS_OK && xxemul_devices_get_frame(ui->devices, frame);
+}
+
+static int render_frame(retro_window *ui, const xxemul_video_frame *frame, unsigned *width, unsigned *height)
+{
+    if (xxemul_video_frame_output_size(frame, width, height) != XXEMUL_STATUS_OK) return 0;
+    if (!*width || *height > SIZE_MAX / sizeof(*ui->pixels) / *width) return 0;
+    size_t count = (size_t)*width * *height;
+    if (count > ui->pixel_capacity) {
+        uint32_t *pixels = realloc(ui->pixels, count * sizeof(*pixels));
+        if (!pixels) return 0;
+        ui->pixels = pixels;
+        ui->pixel_capacity = count;
+    }
+    return xxemul_video_render_argb(frame, ui->pixels, *width, NULL, NULL) == XXEMUL_STATUS_OK;
+}
+
+static int refresh(retro_window *ui)
+{
+    xxemul_video_frame frame;
+    unsigned width, height;
+    guest_lock(ui);
+    if (!ui->dirty) {
+        guest_unlock(ui);
+        return 1;
+    }
+    int captured = read_frame(ui, &frame);
+    ui->dirty = ui->screen.dirty = 0;
+    /* The published frame belongs to the GUI; the worker only changes guest memory. */
+    guest_unlock(ui);
+    if (!captured) return 0;
+    if (frame.generation == ui->displayed_generation) return 1;
+    if (!render_frame(ui, &frame, &width, &height)) return 0;
+    uint32_t *pixel = ui->pixels;
+    for (size_t i = 0; i < (size_t)width * height; ++i, ++pixel) {
+        uint32_t argb = *pixel;
+        *pixel = (argb << 8) | (argb >> 24);
+    }
+    if (xxwidgets_display_set_frame(ui->canvas, width, height, frame.aspect_width, frame.aspect_height, ui->pixels) != XXWIDGETS_OK)
+        return 0;
+    ui->displayed_generation = frame.generation;
+    return 1;
+}
+
+static size_t guest_batch(const retro_window *ui, size_t limit)
+{
+    return ui->remaining && ui->remaining < limit ? ui->remaining : limit;
+}
+
+static uint64_t advance_guest(retro_window *ui, size_t batch)
+{
+    guest_result old = ui->state;
+    uint64_t executed = 0;
+    deliver_input(ui);
+    ui->state = retro_trace_run(&ui->trace, ui->guest, batch, &executed);
+    if (executed || ui->screen.dirty || old != ui->state) ui->dirty = 1;
+    if (ui->remaining) ui->remaining -= (size_t)executed;
+    if (ui->state <= GUEST_WAITING && ui->options->max_steps && !ui->remaining) {
+        ui->state = GUEST_FAILED;
+        ui->limit_reached = 1;
+    }
+    return executed;
+}
+
+/* ---------------------------------------------------------------- Disassembly window */
+
+#ifdef CX_RETRO_GUEST_CPU
+/* Code-segment base of the current x86 segmented location, else zero. */
+static uint64_t disasm_segment_base(xxemul *cpu)
+{
+    retro_disasm_line line;
+    if (!retro_disasm_current(cpu, &line) && !line.size) return 0;
+    return line.segmented ? line.address - line.pc : 0;
+}
+#endif
+
+static xxwidgets_status disasm_load(void *user, uint64_t offset, size_t mode, xxwidgets_disasm_page *page)
+{
+#ifdef CX_RETRO_GUEST_CPU
+    retro_window *ui = user;
+    retro_disasm_page *data = ui->disasm_page;
+    xxwidgets_status status = XXWIDGETS_OK;
+    (void)mode;
+    guest_lock(ui);
+    xxemul *cpu = ui->guest ? guest_cpu(ui->guest) : NULL;
+    if (!cpu || !data) {
+        guest_unlock(ui);
+        return XXWIDGETS_UNAVAILABLE;
+    }
+    uint64_t space = retro_disasm_space(cpu), base = disasm_segment_base(cpu);
+    if (offset >= space) {
+        guest_unlock(ui);
+        return XXWIDGETS_INVALID_ARGUMENT;
+    }
+    size_t count = retro_disasm_forward(cpu, offset, offset >= base ? offset - base : offset, DISASM_PAGE_ROWS, data->lines);
+    const char *symbol;
+    uint64_t end = offset;
+    size_t rows = 0;
+    for (; rows < count; ++rows) {
+        const retro_disasm_line *line = &data->lines[rows];
+        size_t used = 0;
+        if (line->size > 15u || line->size > space - end) break;
+        int unreadable = !line->decoded && !strcmp(line->text, "(unreadable)");
+        data->bytes[rows][0] = '\0';
+        for (unsigned i = 0; i < line->size; ++i) {
+            if (unreadable) used += (size_t)snprintf(data->bytes[rows] + used, sizeof(data->bytes[rows]) - used, "%s??", i ? " " : "");
+            else used += (size_t)snprintf(data->bytes[rows] + used, sizeof(data->bytes[rows]) - used, "%s%02X", i ? " " : "", line->bytes[i]);
+        }
+        symbol = xxemul_symbol_name(cpu, line->address);
+        if (line->segmented)
+            snprintf(data->comments[rows], sizeof(data->comments[rows]), "%04X:%04llX%s%s%s", line->segment & 0xffffu, (unsigned long long)line->pc,
+                     line->current ? "  <- current" : "", symbol ? "  " : "", symbol ? symbol : "");
+        else
+            snprintf(data->comments[rows], sizeof(data->comments[rows]), "%s%s%s", line->current ? "<- current" : "",
+                     symbol && line->current ? "  " : "", symbol ? symbol : "");
+        data->records[rows] = (xxwidgets_disasm_record){line->address, line->address, line->size, data->bytes[rows], line->text, data->comments[rows]};
+        end += line->size;
+    }
+    if (!rows) status = XXWIDGETS_INVALID_ARGUMENT;
+    page->file_size = space;
+    page->offset = offset;
+    page->next_offset = end;
+    page->records = data->records;
+    page->count = rows;
+    page->arm = xxemul_get_arch(cpu) == XXEMUL_ARCH_ARM;
+    guest_unlock(ui);
+    return status;
+#else
+    (void)user;
+    (void)offset;
+    (void)mode;
+    (void)page;
+    return XXWIDGETS_UNAVAILABLE;
+#endif
+}
+
+/* Shows the instructions around the current address. */
+static void disasm_refresh(retro_window *ui)
+{
+    ui->disasm_refresh = 0;
+    if (!ui->disasm) return;
+#ifdef CX_RETRO_GUEST_CPU
+    char offset[32] = {0};
+    retro_disasm_line lines[DISASM_BEFORE + 1];
+    guest_lock(ui);
+    xxemul *cpu = ui->guest ? guest_cpu(ui->guest) : NULL;
+    size_t count = cpu ? retro_disasm_window(cpu, DISASM_BEFORE, 0, lines, DISASM_BEFORE + 1) : 0;
+    guest_unlock(ui);
+    if (!count) return;
+    snprintf(offset, sizeof(offset), "0x%llX", (unsigned long long)lines[0].address);
+    (void)xxwidgets_disasm_browser_go_to(ui->disasm, offset);
+#endif
+}
+
+static void disasm_close(retro_window *ui)
+{
+    ui->disasm_close = 0;
+    if (ui->disasm) xxwidgets_disasm_browser_destroy(ui->disasm);
+    if (ui->disasm_window) xxwidgets_widget_destroy(ui->disasm_window);
+    ui->disasm = NULL;
+    ui->disasm_window = NULL;
+}
+
+static int disasm_open(retro_window *ui)
+{
+    static const char *const modes[] = {"Guest CPU mode"};
+    char title[128];
+    xxwidgets_disasm_source source = {0};
+    if (ui->disasm) {
+        ui->disasm_refresh = 1;
+        return 1;
+    }
+    if (!ui->guest) return 0;
+    if (!ui->disasm_page && !(ui->disasm_page = calloc(1, sizeof(*ui->disasm_page)))) return 0;
+    guest_lock(ui);
+#ifdef CX_RETRO_GUEST_CPU
+    xxemul *cpu = guest_cpu(ui->guest);
+#else
+    xxemul *cpu = NULL;
+#endif
+    source.file_size = cpu ? retro_disasm_space(cpu) : 1;
+#ifdef CX_RETRO_GUEST_CPU
+    if (cpu) {
+        retro_disasm_line lines[DISASM_BEFORE + 1];
+        if (retro_disasm_window(cpu, DISASM_BEFORE, 0, lines, DISASM_BEFORE + 1)) source.initial_offset = lines[0].address;
+    }
+#endif
+    snprintf(title, sizeof(title), "%s", cpu ? retro_disasm_mode_name(cpu) : "No native CPU state for this guest");
+    guest_unlock(ui);
+    source.path = ui->program.path ? ui->program.path : "";
+    source.description = title;
+    source.mode_names = modes;
+    source.mode_count = 1;
+    source.load = disasm_load;
+    source.user = ui;
+    if (xxwidgets_widget_create(ui->app, NULL, XXWIDGETS_WINDOW, CX_RETRO_NAME " - Disassembly", (xxwidgets_rect){4, 4, 108, 32}, &ui->disasm_window) != XXWIDGETS_OK ||
+        xxwidgets_window_set_minimum_size(ui->disasm_window, DISASM_MIN_COLUMNS, DISASM_MIN_ROWS) != XXWIDGETS_OK ||
+        xxwidgets_disasm_browser_create(ui->disasm_window, (xxwidgets_rect){1, 1, 106, 30}, &source, &ui->disasm) != XXWIDGETS_OK) {
+        disasm_close(ui);
+        return 0;
+    }
+    ui->disasm_refresh = 1;
+    return 1;
+}
+
+#ifdef CX_RETRO_GUEST_CPU
+/* Compares the rows the Disassembly window shows with the shared view decoder. */
+static int disasm_verify(retro_window *ui, size_t *rows)
+{
+    retro_disasm_line lines[DISASM_PAGE_ROWS];
+    size_t count, shown = ui->disasm ? xxwidgets_disasm_browser_count(ui->disasm) : 0;
+    int ok = shown != 0;
+    *rows = shown;
+    guest_lock(ui);
+    xxemul *cpu = ui->guest ? guest_cpu(ui->guest) : NULL;
+    count = cpu ? retro_disasm_window(cpu, DISASM_BEFORE, DISASM_PAGE_ROWS - DISASM_BEFORE - 1, lines, DISASM_PAGE_ROWS) : 0;
+    guest_unlock(ui);
+    for (size_t i = 0; ok && i < shown && i < count; ++i) {
+        xxwidgets_disasm_record record;
+        ok = xxwidgets_disasm_browser_get_record(ui->disasm, i, &record) == XXWIDGETS_OK && record.address == lines[i].address &&
+             record.size == lines[i].size && !strcmp(record.instruction, lines[i].text) &&
+             (strstr(record.comment, "<- current") != NULL) == (lines[i].current != 0);
+    }
+    return ok;
+}
+#endif
+
+/* --disasm-file: open the window at the stop point and save the same view. */
+static int disasm_save(retro_window *ui)
+{
+    size_t rows = 0;
+    int ok;
+    ui->disasm_saved = 1;
+    if (!disasm_open(ui)) return 0;
+    disasm_refresh(ui);
+    guest_lock(ui);
+    ok = retro_disasm_write_view(ui->guest, CX_RETRO_NAME, ui->options->disasm_path);
+    guest_unlock(ui);
+#ifdef CX_RETRO_GUEST_CPU
+    if (ok) {
+        int verified = disasm_verify(ui, &rows);
+        FILE *file = fopen(ui->options->disasm_path, "ab");
+        ok = file && fprintf(file, "; Disassembly window rows: %zu, %s\n", rows, verified ? "match" : "MISMATCH") > 0;
+        if (file && fclose(file) != 0) ok = 0;
+        ok = ok && verified;
+    }
+#else
+    (void)rows;
+#endif
+    return ok;
+}
+
+static void update_guest_status(retro_window *ui)
+{
+    char error[512] = {0};
+    int exit_code = 0;
+    guest_lock(ui);
+    guest_result state = ui->state;
+    if (state == ui->shown_state) {
+        guest_unlock(ui);
+        return;
+    }
+    if (state == GUEST_FAILED) {
+        const char *message = ui->limit_reached ? "Guest instruction limit reached" : guest_error(ui->guest);
+        snprintf(error, sizeof(error), "%s", message);
+    } else if (state == GUEST_EXITED) {
+        exit_code = guest_exit_code(ui->guest);
+    }
+    guest_unlock(ui);
+    ui->shown_state = state;
+    if (state == GUEST_FAILED) {
+        ui->result = 2;
+        status(ui, error);
+    } else if (state == GUEST_EXITED) {
+        char message[64];
+        ui->result = exit_code;
+        snprintf(message, sizeof(message), "Guest exited with status %d", ui->result);
+        status(ui, message);
+    } else {
+        running_status(ui);
+    }
+    if (state >= GUEST_EXITED) {
+        release_input(ui);
+        (void)configure_input(ui);
+        xxwidgets_widget_set_enabled(ui->pause, 0);
+        ui->disasm_refresh = 1;
+        if (ui->options->disasm_path && !ui->disasm_saved && !disasm_save(ui)) {
+            fprintf(stderr, CX_RETRO_NAME ": cannot save the Disassembly view to '%s'\n", ui->options->disasm_path);
+            ui->result = 2;
+        }
+        if (ui->options->smoke) ui->closed = 1;
+    }
+}
+
+#ifdef CX_DOS_AUDIO_WORKER
+static unsigned __stdcall run_worker(void *context)
+{
+    retro_window *ui = context;
+    retro_worker *worker = &ui->worker;
+    retro_audio *audio = retro_audio_create();
+    worker->audio_ready = audio != NULL;
+    SetEvent(worker->ready);
+    if (!audio) return 0;
+
+    int paused = 0;
+    for (;;) {
+        DWORD wait_ms = INFINITE;
+        EnterCriticalSection(&worker->guest_lock);
+        if (worker->stop) {
+            LeaveCriticalSection(&worker->guest_lock);
+            break;
+        }
+        if (worker->reset_audio) {
+            retro_audio_drop(audio);
+            worker->reset_audio = 0;
+            paused = 0;
+        }
+        if (paused != ui->paused) {
+            paused = ui->paused;
+            retro_audio_pause(audio, paused);
+        }
+        if (ui->guest && !paused) {
+            if (ui->state <= GUEST_WAITING) {
+                size_t batch = retro_audio_step_limit(audio, guest_batch(ui, 8192u));
+                if (batch) {
+                    uint64_t executed = advance_guest(ui, batch);
+                    if (ui->state == GUEST_WAITING && executed < batch)
+                        guest_audio_idle(ui->guest, batch - (size_t)executed);
+                }
+            }
+            retro_audio_pump(audio, ui->guest, ui->state >= GUEST_EXITED);
+            wait_ms = ui->state <= GUEST_WAITING ? (retro_audio_needs_work(audio) ? 0u : 4u) : 16u;
+        }
+        LeaveCriticalSection(&worker->guest_lock);
+        WaitForSingleObject(worker->wake, wait_ms);
+    }
+    retro_audio_destroy(audio);
+    return 0;
+}
+
+static void close_worker_handles(retro_worker *worker)
+{
+    if (worker->thread) CloseHandle(worker->thread);
+    if (worker->wake) CloseHandle(worker->wake);
+    if (worker->ready) CloseHandle(worker->ready);
+    DeleteCriticalSection(&worker->guest_lock);
+    worker->thread = worker->wake = worker->ready = NULL;
+}
+
+static int start_worker(retro_window *ui)
+{
+    retro_worker *worker = &ui->worker;
+    InitializeCriticalSection(&worker->guest_lock);
+    worker->wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    worker->ready = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (worker->wake && worker->ready) {
+        worker->thread = (HANDLE)_beginthreadex(NULL, 0, run_worker, ui, 0, NULL);
+        if (worker->thread) {
+            WaitForSingleObject(worker->ready, INFINITE);
+            if (worker->audio_ready) return 1;
+            WaitForSingleObject(worker->thread, INFINITE);
+        }
+    }
+    close_worker_handles(worker);
+    return 0;
+}
+
+static void stop_worker(retro_window *ui)
+{
+    retro_worker *worker = &ui->worker;
+    if (!worker->thread) return;
+    guest_lock(ui);
+    worker->stop = 1;
+    guest_unlock(ui);
+    wake_guest(ui);
+    WaitForSingleObject(worker->thread, INFINITE);
+    close_worker_handles(worker);
+}
+#endif
+
+
+static void toggle_pause(retro_window *ui)
+{
+    if (ui->shown_state > GUEST_WAITING) return;
+    release_input(ui);
+    guest_lock(ui);
+    if (!ui->guest || ui->state > GUEST_WAITING) {
+        guest_unlock(ui);
+        return;
+    }
+    int paused = ui->paused = !ui->paused;
+    guest_unlock(ui);
+    wake_guest(ui);
+    (void)configure_input(ui);
+    xxwidgets_widget_set_text(ui->pause, paused ? "Resume" : "Pause");
+    if (paused) status(ui, "Paused");
+    else running_status(ui);
+    if (paused) ui->disasm_refresh = 1;
+}
+
+/* Start or stop the instruction trace from the toolbar. Running the trace needs
+ * no guest restart: the shared run loop (retro_trace_run) traces whenever the
+ * trace is open, so this only opens/closes it under the guest lock. */
+static void toggle_trace(retro_window *ui)
+{
+    if (ui->trace.enabled) {
+        guest_lock(ui);
+        retro_trace_close(&ui->trace);
+        guest_unlock(ui);
+        xxwidgets_widget_set_text(ui->trace_button, "Trace");
+        status(ui, ui->trace.failed ? "Trace stopped (write error)" : "Trace stopped");
+        return;
+    }
+    char *path = NULL;
+    int accepted = 0;
+    release_input(ui);
+    xxwidgets_status dialog = xxwidgets_file_dialog(ui->window, XXWIDGETS_FILE_DIALOG_SAVE,
+                                                    "Save instruction trace", "trace.txt", &path, &accepted);
+    if (dialog != XXWIDGETS_OK) {
+        status(ui, xxwidgets_status_string(dialog));
+        return;
+    }
+    if (!accepted) {
+        free(path);
+        return;
+    }
+    char error[512] = {0};
+    guest_lock(ui);
+    int ok = retro_trace_open(&ui->trace, UINT64_MAX, path, error, sizeof(error));
+    if (ok) ui->trace.registers = 1;  /* the GUI trace always includes the register file */
+    guest_unlock(ui);
+    free(path);
+    if (!ok) {
+        status(ui, error);
+        return;
+    }
+    xxwidgets_widget_set_text(ui->trace_button, "Stop Trace");
+    status(ui, "Tracing instructions to the chosen file");
+}
+
+#ifdef CX_NATIVE_ANDROID
+static void native_trace_hook(void *context, xxemul *cpu)
+{
+    (void)retro_trace_instruction((retro_trace *)context, cpu);
+}
+#endif
+
+#ifdef CX_HAS_DISK_IMAGES
+/* Pick a disk image, assign it the next free drive letter (A, B for floppies,
+ * then D onward, never C: which models the host working directory), and (re)start
+ * the guest so the mount takes effect. Mounts apply only at guest start. */
+static void mount_image(retro_window *ui)
+{
+    static const char letters[] = "ABDEFGHIJKLMNOPQRSTUVWXYZ";
+    char *path = NULL;
+    int accepted = 0;
+    char message[600];
+    size_t slot = ui->program.image_count;
+    char drive;
+    if (slot >= GUEST_MAX_IMAGE_MOUNTS || slot >= sizeof(letters) - 1u) {
+        status(ui, "No free drive letter for another image");
+        return;
+    }
+    release_input(ui);
+    xxwidgets_status dialog = xxwidgets_file_dialog(ui->window, XXWIDGETS_FILE_DIALOG_OPEN,
+                                                    "Mount disk image", NULL, &path, &accepted);
+    if (dialog != XXWIDGETS_OK) {
+        status(ui, xxwidgets_status_string(dialog));
+        return;
+    }
+    if (!accepted) {
+        free(path);
+        return;
+    }
+    drive = letters[slot];
+    ui->image_paths[slot] = path;
+    ui->program.images[slot].drive = drive;
+    ui->program.images[slot].path = path;
+    ui->program.images[slot].writable = 1;
+    ui->program.image_count = slot + 1u;
+    if (ui->program.path) {
+        snprintf(message, sizeof(message), "Mounted %s as %c: (restarting guest)", path, drive);
+        status(ui, message);
+        start_guest(ui, NULL, NULL);
+    } else {
+        snprintf(message, sizeof(message), "%s will mount as %c: when a program is opened", path, drive);
+        status(ui, message);
+    }
+}
+#endif
+
+int retro_gui_run(const retro_options *options)
+{
+    retro_window ui = {0};
+#ifdef CX_NATIVE_WINDOWS
+    cxe_windows_ui *automation = NULL;
+    cxe_windows_script *script = NULL;
+    char script_error[512] = {0};
+    int automation_failed = 0, script_complete = 0;
+#endif
+    ui.options = options;
+    ui.program = options->guest;
+    ui.program.enable_display = 1;
+#ifdef CX_NATIVE_ANDROID
+    ui.program.smoke_test = options->smoke;
+#endif
+    ui.result = 2;
+    retro_screen_clear(&ui.screen);
+    ui.devices = xxemul_devices_create();
+    if (!ui.devices) goto done;
+#ifdef CX_RETRO_DOS
+    ui.program.enable_pointer = 1;
+    ui.program.enable_audio = 0;
+#endif
+    xxwidgets_config config = {XXWIDGETS_BACKEND_NATIVE, dispatch, &ui};
+    if (xxwidgets_app_create(&config, &ui.app) != XXWIDGETS_OK) goto done;
+    if (xxwidgets_widget_create(ui.app, NULL, XXWIDGETS_WINDOW, CX_RETRO_NAME, (xxwidgets_rect){0, 0, 84, 34}, &ui.window) != XXWIDGETS_OK ||
+        xxwidgets_widget_create(ui.app, ui.window, XXWIDGETS_CANVAS, "", (xxwidgets_rect){0, 0, 80, 25}, &ui.canvas) != XXWIDGETS_OK ||
+        xxwidgets_widget_create(ui.app, ui.window, XXWIDGETS_BUTTON, "Open", (xxwidgets_rect){1, 0, 10, 1}, &ui.open) != XXWIDGETS_OK ||
+        xxwidgets_widget_create(ui.app, ui.window, XXWIDGETS_BUTTON, "Restart", (xxwidgets_rect){12, 0, 10, 1}, &ui.restart) != XXWIDGETS_OK ||
+        xxwidgets_widget_create(ui.app, ui.window, XXWIDGETS_BUTTON, "Pause", (xxwidgets_rect){23, 0, 10, 1}, &ui.pause) != XXWIDGETS_OK ||
+        xxwidgets_widget_create(ui.app, ui.window, XXWIDGETS_BUTTON, "Disassembly", (xxwidgets_rect){34, 0, 12, 1}, &ui.disasm_button) != XXWIDGETS_OK ||
+        xxwidgets_widget_create(ui.app, ui.window, XXWIDGETS_BUTTON, "Trace", (xxwidgets_rect){47, 0, 10, 1}, &ui.trace_button) != XXWIDGETS_OK ||
+        xxwidgets_widget_create(ui.app, ui.window, XXWIDGETS_LABEL, "Open a guest program", (xxwidgets_rect){1, 28, 70, 1}, &ui.status) != XXWIDGETS_OK) goto done;
+#ifdef CX_HAS_DISK_IMAGES
+    if (xxwidgets_widget_create(ui.app, ui.window, XXWIDGETS_BUTTON, "Mount", (xxwidgets_rect){58, 0, 10, 1}, &ui.mount_button) != XXWIDGETS_OK) goto done;
+#endif
+    {
+        /* Optional command-line arguments passed to the launched program (argv[1..]). */
+        xxwidgets_widget *args_label = NULL;
+        if (xxwidgets_widget_create(ui.app, ui.window, XXWIDGETS_LABEL, "Args:", (xxwidgets_rect){68, 0, 5, 1}, &args_label) != XXWIDGETS_OK ||
+            xxwidgets_widget_create(ui.app, ui.window, XXWIDGETS_EDIT, "", (xxwidgets_rect){73, 0, 11, 1}, &ui.args_edit) != XXWIDGETS_OK) goto done;
+    }
+    int window_width = GUEST_VGA_WIDTH + 2 * MARGIN;
+    int window_height = GUEST_VGA_HEIGHT + TOOLBAR_HEIGHT + STATUS_HEIGHT + MARGIN;
+    if (xxwidgets_window_set_minimum_frame(ui.window, window_width, window_height) != XXWIDGETS_OK ||
+        xxwidgets_widget_set_frame(ui.window, (xxwidgets_rect){0, 0, window_width, window_height}) != XXWIDGETS_OK ||
+        setup_shortcuts(&ui) != XXWIDGETS_OK) goto done;
+    place(&ui);
+    if (options->smoke) {
+        xxwidgets_rect actual;
+        if (xxwidgets_widget_get_native_frame(ui.canvas, &actual) != XXWIDGETS_OK ||
+            actual.width < GUEST_VGA_WIDTH || actual.height < GUEST_VGA_HEIGHT) goto done;
+    }
+    xxwidgets_widget_set_enabled(ui.restart, ui.program.path != NULL);
+    xxwidgets_widget_set_enabled(ui.pause, 0);
+    xxwidgets_widget_set_enabled(ui.disasm_button, 0);
+    xxwidgets_widget_set_enabled(ui.trace_button, 0);
+    {
+        char trace_error[512] = {0};
+        if (!retro_trace_open(&ui.trace, options->trace_limit, options->trace_path, trace_error, sizeof(trace_error))) {
+            fprintf(stderr, CX_RETRO_NAME ": %s\n", trace_error);
+            goto done;
+        }
+    }
+#ifdef CX_NATIVE_ANDROID
+    if (ui.trace.enabled) {
+        ui.program.native_trace = native_trace_hook;
+        ui.program.native_trace_context = &ui.trace;
+    }
+#endif
+#ifdef CX_NATIVE_WINDOWS
+    if (options->ui_script_path) {
+        script = cxe_windows_script_open(options->ui_script_path, options->script_options, script_error, sizeof(script_error));
+        if (!script) {
+            fprintf(stderr, CX_RETRO_NAME ": %s\n", script_error);
+            goto done;
+        }
+        if (!cxe_windows_script_configure_arguments(script, &ui.program, script_error, sizeof(script_error))) {
+            fprintf(stderr, CX_RETRO_NAME ": %s\n", script_error);
+            goto done;
+        }
+        cxe_windows_script_configure_registry(script, &ui.program, options->default_registry_file);
+    }
+    if (options->ui_tree_path) {
+        automation = cxe_windows_ui_open(options->ui_tree_path, options->ui_input_path, options->frame_path,
+                                         options->guest.path);
+        if (!automation) {
+            fputs(CX_RETRO_NAME ": cannot initialize the guest UI tree file\n", stderr);
+            goto done;
+        }
+    }
+#endif
+    ui.result = 0;
+    ui.dirty = 1;
+    int run_in_ui = 1;
+#ifdef CX_DOS_AUDIO_WORKER
+    if (!options->smoke && start_worker(&ui)) {
+        ui.program.enable_audio = 1;
+        run_in_ui = 0;
+    }
+#endif
+    start_guest(&ui, NULL, NULL);
+#ifdef CX_NATIVE_WINDOWS
+    if (script) {
+        xxwidgets_widget_set_enabled(ui.open, 0);
+        xxwidgets_widget_set_enabled(ui.restart, 0);
+        xxwidgets_widget_set_enabled(ui.pause, 0);
+    }
+#endif
+    while (!ui.closed) {
+        if (xxwidgets_app_poll(ui.app, 16) != XXWIDGETS_OK) {
+            ui.result = 2;
+            break;
+        }
+        if (ui.closed) break;
+        int action = ui.action;
+        ui.action = 0;
+#ifdef CX_NATIVE_WINDOWS
+        if (!script) {
+#endif
+            if (action == OPEN) choose_file(&ui);
+            if (action == RESTART) start_guest(&ui, NULL, NULL);
+            if (action == PAUSE) toggle_pause(&ui);
+            if (action == DISASSEMBLY && !disasm_open(&ui)) status(&ui, "Cannot open the Disassembly window");
+            if (action == TRACE) toggle_trace(&ui);
+#ifdef CX_HAS_DISK_IMAGES
+            if (action == MOUNT) mount_image(&ui);
+#endif
+#ifdef CX_NATIVE_WINDOWS
+        }
+#endif
+        if (run_in_ui && ui.guest && !ui.paused && ui.state <= GUEST_WAITING)
+            (void)advance_guest(&ui, guest_batch(&ui, RETRO_BATCH));
+        update_guest_status(&ui);
+        if (ui.disasm_close) disasm_close(&ui);
+        if (ui.disasm) {
+            if (ui.disasm_refresh) disasm_refresh(&ui);
+            (void)xxwidgets_disasm_browser_process(ui.disasm);
+        }
+        if (!refresh(&ui)) {
+            ui.result = 2;
+            break;
+        }
+#ifdef CX_NATIVE_WINDOWS
+        if (automation || script) {
+            xxemul_video_frame current;
+            unsigned width = GUEST_VGA_WIDTH, height = GUEST_VGA_HEIGHT;
+            if (xxemul_devices_get_frame(ui.devices, &current) && current.format != XXEMUL_VIDEO_TEXT_VGA) {
+                width = current.width;
+                height = current.height;
+            }
+            if (automation) {
+                int failed = !cxe_windows_ui_update(automation, ui.guest, ui.state, ui.paused, width, height);
+                if (cxe_windows_ui_take_redraw(automation)) ui.dirty = 1;
+                if (failed && !automation_failed)
+                    fputs(CX_RETRO_NAME ": cannot update the guest UI tree file; will retry\n", stderr);
+                automation_failed = failed;
+            }
+            if (script && !ui.paused) {
+                int redraw = 0;
+                cxe_windows_script_result update = cxe_windows_script_update(
+                    script, ui.guest, ui.state, width, height, &redraw, script_error, sizeof(script_error));
+                if (redraw) ui.dirty = 1;
+                if (update != CXE_WINDOWS_SCRIPT_PENDING) {
+                    script_complete = update == CXE_WINDOWS_SCRIPT_COMPLETE;
+                    ui.result = script_complete ? 0 : 2;
+                    if (!script_complete) fprintf(stderr, CX_RETRO_NAME ": %s\n", script_error);
+                    break;
+                }
+            }
+        }
+#endif
+    }
+#ifdef CX_NATIVE_WINDOWS
+    if ((automation_failed || (script && !script_complete)) && ui.result == 0) ui.result = 2;
+#endif
+    if (options->frame_path) {
+        xxemul_video_frame frame;
+        unsigned width, height;
+        guest_lock(&ui);
+        int captured = read_frame(&ui, &frame);
+        guest_unlock(&ui);
+        if (!captured || !render_frame(&ui, &frame, &width, &height) ||
+            !save_frame(options->frame_path, &frame, ui.pixels, width, height)) ui.result = 2;
+    }
+
+done:
+#ifdef CX_NATIVE_WINDOWS
+    cxe_windows_script_close(script);
+    cxe_windows_ui_close(automation);
+#endif
+    if (ui.canvas) release_input(&ui);
+#ifdef CX_DOS_AUDIO_WORKER
+    stop_worker(&ui);
+#endif
+    if (ui.app) disasm_close(&ui);
+    free(ui.disasm_page);
+    retro_trace_close(&ui.trace);
+    if (ui.trace.failed) {
+        fputs(CX_RETRO_NAME ": cannot write the instruction trace\n", stderr);
+        ui.result = 2;
+    }
+    if (ui.app) xxwidgets_app_destroy(ui.app);
+    if (ui.guest) guest_close(ui.guest);
+    xxemul_devices_destroy(ui.devices);
+    free(ui.pixels);
+    free(ui.selected_path);
+    free(ui.selected_directory);
+    free(ui.args_text);
+#ifdef CX_HAS_DISK_IMAGES
+    for (size_t image_index = 0u; image_index < GUEST_MAX_IMAGE_MOUNTS; ++image_index) free(ui.image_paths[image_index]);
+#endif
+    return ui.result;
+}

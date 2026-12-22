@@ -1,0 +1,15 @@
+include_guard(GLOBAL)
+include("${CMAKE_CURRENT_LIST_DIR}/RetroFrontend.cmake")
+
+function(cx_native_frontends name system platform architectures)
+    if(NOT DEFINED XXEMUL_PLATFORMS)
+        set(XXEMUL_PLATFORMS "${platform}")
+    endif()
+    if(NOT DEFINED XXEMUL_ARCHITECTURES)
+        set(XXEMUL_ARCHITECTURES "${architectures}")
+    endif()
+
+    cx_retro_frontends(${name} "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/sharedemulator/native_guest.c")
+    string(TOUPPER "${system}" system_macro)
+    target_compile_definitions(${name}_guest PUBLIC CX_RETRO_NATIVE=1 CX_NATIVE_${system_macro}=1)
+endfunction()

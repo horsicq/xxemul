@@ -1,0 +1,550 @@
+#include "retro_frontend.h"
+#include "retro_disasm.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <shellapi.h>
+#endif
+
+uint8_t retro_pc_scan(uint8_t ascii)
+{
+    static const uint8_t letters[] = {30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50,
+                                      49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44};
+    static const char digits[] = "1234567890";
+    static const char digit_shift[] = "!@#$%^&*()";
+    static const char punctuation[] = "-=[]\\;',./`";
+    static const char punct_shift[] = "_+{}|:\"<>?~";
+    static const uint8_t punct_scans[] = {12, 13, 26, 27, 43, 39, 40, 51, 52, 53, 41};
+    switch (ascii) {
+    case 0: return 0;
+    case 27: return 1;
+    case 8: return 14;
+    case 9: return 15;
+    case 10:
+    case 13: return 28;
+    case 32: return 57;
+    }
+    if (ascii >= 'a' && ascii <= 'z') return letters[ascii - 'a'];
+    if (ascii >= 'A' && ascii <= 'Z') return letters[ascii - 'A'];
+    if (ascii >= 1 && ascii <= 26) return letters[ascii - 1];
+    const char *key = strchr(digits, ascii);
+    if (key) return (uint8_t)(key - digits + 2);
+    key = strchr(digit_shift, ascii);
+    if (key) return (uint8_t)(key - digit_shift + 2);
+    key = strchr(punctuation, ascii);
+    if (key) return punct_scans[key - punctuation];
+    key = strchr(punct_shift, ascii);
+    return key ? punct_scans[key - punct_shift] : 0;
+}
+
+int retro_forward_key(guest_machine *guest, uint8_t ascii, uint8_t scan)
+{
+#ifdef CX_RETRO_CPM
+    if (!ascii) {
+        int suffix = scan == 0x48 ? 'A' : scan == 0x50 ? 'B' : scan == 0x4d ? 'C' : scan == 0x4b ? 'D' : 0;
+        if (!suffix) return 1;
+        guest_key(guest, 27, 0);
+        guest_key(guest, '[', 0);
+        ascii = (uint8_t)suffix;
+    }
+#elif defined(CX_RETRO_DOS)
+    if (!scan) scan = retro_pc_scan(ascii);
+#endif
+    return guest_key(guest, ascii, scan);
+}
+
+#if !defined(CX_NATIVE_ANDROID) && !defined(CX_RETRO_DOS)
+static char *program_directory(const char *path)
+{
+    size_t end = strlen(path);
+    while (end && path[end - 1] != '/' && path[end - 1] != '\\') --end;
+    if (!end) {
+        char *dot = malloc(2);
+        if (dot) memcpy(dot, ".", 2);
+        return dot;
+    }
+    char *directory = malloc(end + 1);
+    if (directory) {
+        memcpy(directory, path, end);
+        directory[end] = '\0';
+    }
+    return directory;
+}
+#endif
+
+#ifdef CX_NATIVE_WINDOWS
+static char *script_registry_path(const char *workdir)
+{
+    static const char name[] = "/Registry.ini";
+    const char *directory = workdir && *workdir ? workdir : ".";
+    size_t length = strlen(directory);
+    const char *suffix = name + (directory[length - 1] == '/' || directory[length - 1] == '\\');
+    size_t suffix_size = strlen(suffix) + 1;
+    if (length > SIZE_MAX - suffix_size) return NULL;
+    char *path = malloc(length + suffix_size);
+    if (path) {
+        memcpy(path, directory, length);
+        memcpy(path + length, suffix, suffix_size);
+    }
+    return path;
+}
+#endif
+
+static void usage(void)
+{
+    puts(CX_RETRO_NAME " " CX_RETRO_VERSION);
+    puts("Usage: " CX_RETRO_NAME " [OPTIONS] [--] PROGRAM [ARG ...]");
+    puts("  --script PATH     Run a .ds script with this emulator's guest");
+    puts("  --script-options NAME=value[;NAME=value...]  Override .ds script options");
+#ifdef CX_NATIVE_WINDOWS
+    puts("  --ui-script PATH  Run a .ds Windows guest UI automation script");
+#endif
+#ifdef CX_NATIVE_ANDROID
+    puts("  --workdir DIR     Use this existing directory for app files (default: in memory)");
+    puts("  --entry SELECTOR  Select a DEX method, e.g. 'Lpkg/Main;->main([Ljava/lang/String;)V'");
+    puts("  --abi ABI         Select an APK native ABI (default: automatic)");
+    puts("  --locale LOCALE   Select Android resource locale, e.g. de or de-DE");
+    puts("  --density SCALE   Android display density (0.25 to 4, default 1)");
+#elif defined(CX_RETRO_DOS)
+    puts("  --workdir DIR     Map this host directory as DOS drive C: (default: program directory)");
+#elif defined(CX_NATIVE_WIN16)
+    puts("  --workdir DIR     Map this host directory as Win16 drive C: (default: program directory)");
+    puts("  --mount D=DIR     Map a host directory as Win16 drive D through Z. Repeat for more drives.");
+    puts("  --image X=IMAGE   Mount a FAT12/16/32 disk image as drive X with file access (writable).");
+    puts("  --image-ro X=IMAGE  Mount a FAT disk image as drive X read-only.");
+    puts("  --win16-profile PROFILE  Report win31 (default) or win95 Windows and DOS versions");
+#else
+    puts("  --workdir DIR     Map this host directory as the guest working directory");
+#endif
+#ifdef CX_RETRO_CPM
+    puts("  --format FORMAT   cpm, 8080, or z80");
+    puts("  --image A=IMAGE   Serve CP/M drive A: from a FAT12/16/32 disk image (writable).");
+    puts("  --image-ro A=IMAGE  Serve CP/M drive A: from a FAT disk image read-only.");
+#elif defined(CX_RETRO_DOS)
+    puts("  --format FORMAT   com or mz (default: inspect the file)");
+    puts("  --mount D=DIR     Map a host directory as DOS drive D through Z. Repeat for more drives.");
+    puts("  --floppy A=IMAGE  Attach an existing writable raw floppy image. Repeat in disk order.");
+    puts("  --image X=IMAGE   Mount a FAT12/16/32 disk image as drive X with file access (writable).");
+    puts("  --image-ro X=IMAGE  Mount a FAT disk image as drive X read-only.");
+    puts("  --load-address N  Set the paragraph-aligned DOS image address (e.g. 0x10000)");
+    puts("  --dpmi-memory MIB  DPMI heap size in MiB (default 16, maximum 254)");
+    puts("  --no-8087         Run with no x87 math coprocessor");
+    puts("  --env NAME=VALUE  Set a DOS environment variable. Repeat for more variables.");
+#elif defined(CX_RETRO_NATIVE)
+    printf("  --format FORMAT   %s (default: inspect the file)\n", guest_format_names());
+#ifdef CX_NATIVE_WINDOWS
+    puts("  --guest-admin     Use an administrator token in the Windows guest");
+    puts("  --guest-native-amd64  Report an AMD64 system to x86 Windows guests");
+    puts("  --native-dll NAME  Execute a guest DLL from the guest filesystem. Repeat for more DLLs.");
+    puts("  --registry-file PATH  Use a guest registry INI. UI scripts default to Registry.ini in --workdir.");
+    puts("  --image X=IMAGE   Mount a FAT12/16/32 disk image as drive X with file access (writable).");
+    puts("  --image-ro X=IMAGE  Mount a FAT disk image as drive X read-only.");
+#endif
+#ifdef CX_NATIVE_OS2
+    puts("  --env NAME=VALUE  Set an OS/2 environment variable. Repeat for more variables.");
+    puts("  --image X=IMAGE   Mount a FAT12/16/32 disk image as drive X with file access (writable).");
+    puts("  --image-ro X=IMAGE  Mount a FAT disk image as drive X read-only.");
+#endif
+#endif
+#ifdef CX_NATIVE_ANDROID
+    puts("  --max-steps N     Dalvik instruction limit (default 100000, also used for 0)");
+#else
+    puts("  --max-steps N     Instruction limit, 0 for unlimited");
+#endif
+    puts("  --cycles N        Throttle to ~N instructions per millisecond (DOSBox-style);");
+    puts("                    0 or 'max' runs unthrottled (default)");
+    puts("  --trace[=N]       Print each executed instruction (address, bytes, cdisasm text),");
+    puts("                    at most N (default 100000). Off by default");
+    puts("  --trace-file PATH  Write the --trace lines to PATH instead of stderr");
+    puts("  --disasm-file PATH  Save the Disassembly view (instructions around the current");
+    puts("                    address) to PATH when the guest exits, faults or stops");
+#if defined(CX_RETRO_GUI)
+    puts("  --smoke-test     Exit after guest termination");
+    puts("  --frame PATH     Save the final 640x480 framebuffer as a PPM image");
+    puts("  --host-key KEY   Release captured input with right-ctrl, left-ctrl, right-alt, left-alt, or f12");
+#ifdef CX_NATIVE_WINDOWS
+    puts("  --ui-tree PATH    Publish a live guest window/control snapshot as JSON");
+    puts("  --ui-input PATH   Read sequenced guest UI commands alongside --ui-tree");
+#endif
+#elif defined(CX_RETRO_TUI)
+    puts("  --smoke-test     Exit after guest termination");
+    puts("  Ctrl+]          Close the terminal display");
+#elif defined(CX_RETRO_DOS)
+    puts("  --screen-text PATH  Save the final DOS VGA text screen as OEM bytes");
+#endif
+#if defined(CX_RETRO_DOS) && !defined(CX_RETRO_GUI)
+    puts("  --audio-wav PATH   Save emulated PC speaker audio as a WAV file");
+#endif
+}
+
+static int start(int argc, const char *const *argv)
+{
+    retro_options options = {0};
+    char *directory = NULL;
+#ifdef CX_NATIVE_WINDOWS
+    char *script_registry = NULL;
+#endif
+    int index = 1;
+    int result;
+
+#if defined(CX_NATIVE_ANDROID)
+    options.max_steps = RETRO_DEFAULT_MAX_STEPS;
+    options.guest.resource_density = 1.0f;
+#elif defined(CX_RETRO_CONSOLE) || defined(CX_RETRO_TUI)
+    options.max_steps = 100000000u;
+#endif
+    while (index < argc && argv[index][0] == '-') {
+        const char *argument = argv[index++];
+        if (strcmp(argument, "--") == 0) break;
+        if (strcmp(argument, "--help") == 0 || strcmp(argument, "-h") == 0) {
+            usage();
+            return 0;
+        }
+        if (strcmp(argument, "--version") == 0) {
+            puts(CX_RETRO_NAME " " CX_RETRO_VERSION);
+            return 0;
+        }
+#ifdef CX_RETRO_DOS
+        if (strcmp(argument, "--no-8087") == 0) {
+            options.guest.no_8087 = 1;
+            continue;
+        }
+#endif
+#ifdef CX_NATIVE_WINDOWS
+        if (strcmp(argument, "--guest-admin") == 0) {
+            options.guest.administrator = 1;
+            continue;
+        }
+        if (strcmp(argument, "--guest-native-amd64") == 0) {
+            options.guest.native_amd64 = 1;
+            continue;
+        }
+#endif
+        if (strcmp(argument, "--trace") == 0 || strncmp(argument, "--trace=", 8) == 0) {
+            if (options.trace_limit) goto invalid;
+            options.trace_limit = RETRO_TRACE_DEFAULT_LIMIT;
+            if (argument[7] == '=') {
+                char *end;
+                const char *count = argument + 8;
+                errno = 0;
+                unsigned long long parsed = strtoull(count, &end, 10);
+                if (*count < '0' || *count > '9' || *end || errno || parsed == 0) goto invalid;
+                options.trace_limit = (uint64_t)parsed;
+            }
+            continue;
+        }
+#if !defined(CX_RETRO_CONSOLE)
+        if (strcmp(argument, "--smoke-test") == 0) {
+            options.smoke = 1;
+            continue;
+        }
+#endif
+        if (index == argc) goto invalid;
+        if (strcmp(argument, "--workdir") == 0) options.guest.workdir = argv[index++];
+        else if (strcmp(argument, "--format") == 0) options.guest.format = argv[index++];
+        else if (strcmp(argument, "--script") == 0) {
+            if (options.script_path || !argv[index][0]) goto invalid;
+            options.script_path = argv[index++];
+        } else if (strcmp(argument, "--trace-file") == 0) {
+            if (options.trace_path || !argv[index][0]) goto invalid;
+            options.trace_path = argv[index++];
+        } else if (strcmp(argument, "--disasm-file") == 0) {
+            if (options.disasm_path || !argv[index][0]) goto invalid;
+            options.disasm_path = argv[index++];
+        } else if (strcmp(argument, "--script-options") == 0) {
+            if (options.script_options) goto invalid;
+            options.script_options = argv[index++];
+        }
+#ifdef CX_NATIVE_WINDOWS
+        else if (strcmp(argument, "--native-dll") == 0) {
+            if (!argv[index][0] || options.guest.native_dll_count == sizeof(options.guest.native_dlls) / sizeof(options.guest.native_dlls[0])) goto invalid;
+            options.guest.native_dlls[options.guest.native_dll_count++] = argv[index++];
+        }
+        else if (strcmp(argument, "--ui-script") == 0) {
+            if (options.ui_script_path || !argv[index][0]) goto invalid;
+            options.ui_script_path = argv[index++];
+        }
+        else if (strcmp(argument, "--registry-file") == 0) {
+            if (options.guest.registry_file || !argv[index][0]) goto invalid;
+            options.guest.registry_file = argv[index++];
+        }
+#endif
+#ifdef CX_NATIVE_ANDROID
+        else if (strcmp(argument, "--entry") == 0) {
+            if (options.guest.entry || !argv[index][0]) goto invalid;
+            options.guest.entry = argv[index++];
+        }
+        else if (strcmp(argument, "--abi") == 0) {
+            if (options.guest.native_abi || !argv[index][0]) goto invalid;
+            options.guest.native_abi = argv[index++];
+        }
+        else if (strcmp(argument, "--locale") == 0) {
+            if (options.guest.resource_locale || !argv[index][0]) goto invalid;
+            options.guest.resource_locale = argv[index++];
+        }
+        else if (strcmp(argument, "--density") == 0) {
+            char *end = NULL;
+            float value;
+            const char *text = argv[index++];
+            errno = 0;
+            value = strtof(text, &end);
+            if (!*text || !end || *end || errno == ERANGE || !(value >= 0.25f && value <= 4.0f)) goto invalid;
+            options.guest.resource_density = value;
+        }
+#endif
+#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_OS2)
+        else if (strcmp(argument, "--env") == 0) {
+            const char *assignment = argv[index++];
+            const char *equals = strchr(assignment, '=');
+            if (!equals || equals == assignment || options.guest.environment_count == sizeof(options.guest.environment) / sizeof(options.guest.environment[0]))
+                goto invalid;
+            options.guest.environment[options.guest.environment_count++] = assignment;
+        }
+#endif
+#ifdef CX_NATIVE_WIN16
+        else if (strcmp(argument, "--win16-profile") == 0) {
+            const char *profile = argv[index++];
+            if (strcmp(profile, "win31") == 0) options.guest.win16_profile = XXEMUL_WIN16_PROFILE_WIN31;
+            else if (strcmp(profile, "win95") == 0) options.guest.win16_profile = XXEMUL_WIN16_PROFILE_WIN95;
+            else goto invalid;
+        }
+#endif
+#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WIN16)
+        else if (strcmp(argument, "--mount") == 0) {
+            const char *mount = argv[index++];
+            char drive = mount[0];
+            if (drive >= 'a' && drive <= 'z') drive = (char)(drive - 'a' + 'A');
+            if (drive < GUEST_DOS_FIRST_MOUNT || drive > GUEST_DOS_LAST_MOUNT || mount[1] != '=' || !mount[2])
+                goto invalid;
+            size_t slot = (size_t)(drive - GUEST_DOS_FIRST_MOUNT);
+            if (options.guest.mounts[slot]) goto invalid;
+            options.guest.mounts[slot] = mount + 2;
+        }
+#endif
+#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_RETRO_CPM)
+        else if (strcmp(argument, "--image") == 0 || strcmp(argument, "--image-ro") == 0) {
+            int writable = strcmp(argument, "--image") == 0;
+            const char *spec = argv[index++];
+            char drive = spec[0];
+            if (drive >= 'a' && drive <= 'z') drive = (char)(drive - 'a' + 'A');
+            if (drive < 'A' || drive > 'Z' || spec[1] != '=' || !spec[2]) goto invalid;
+            if (options.guest.image_count == GUEST_MAX_IMAGE_MOUNTS) goto invalid;
+            for (size_t slot = 0; slot < options.guest.image_count; ++slot)
+                if (options.guest.images[slot].drive == drive) goto invalid;
+            options.guest.images[options.guest.image_count].drive = drive;
+            options.guest.images[options.guest.image_count].path = spec + 2;
+            options.guest.images[options.guest.image_count].writable = writable;
+            ++options.guest.image_count;
+        }
+#endif
+#ifdef CX_RETRO_DOS
+        else if (strcmp(argument, "--floppy") == 0) {
+            const char *mount = argv[index++];
+            char drive = mount[0];
+            if (drive == 'a' || drive == 'b') drive -= 'a' - 'A';
+            if ((drive != 'A' && drive != 'B') || mount[1] != '=' || !mount[2]) goto invalid;
+            size_t slot = (size_t)(drive - 'A');
+            size_t count = options.guest.floppy_count[slot];
+            if (count == GUEST_MAX_FLOPPY_MEDIA) goto invalid;
+            for (size_t index = 0; index < count; ++index)
+                if (strcmp(options.guest.floppies[slot][index], mount + 2) == 0) goto invalid;
+            options.guest.floppies[slot][options.guest.floppy_count[slot]++] = mount + 2;
+        } else if (strcmp(argument, "--load-address") == 0) {
+            char *end;
+            const char *address = argv[index++];
+            errno = 0;
+            unsigned long long parsed = strtoull(address, &end, 0);
+            if (*address < '0' || *address > '9' || *end || errno || parsed == 0 || parsed >= 0x100000u || (parsed & 15u)) goto invalid;
+            options.guest.load_address = (uint32_t)parsed;
+        } else if (strcmp(argument, "--dpmi-memory") == 0) {
+            char *end;
+            const char *size = argv[index++];
+            errno = 0;
+            unsigned long long parsed = strtoull(size, &end, 10);
+            if (*size < '0' || *size > '9' || *end || errno || parsed == 0 || parsed > UINT32_MAX) goto invalid;
+            options.guest.dpmi_memory_mib = (uint32_t)parsed;
+        }
+#endif
+#if defined(CX_RETRO_DOS) && !defined(CX_RETRO_GUI)
+        else if (strcmp(argument, "--audio-wav") == 0) {
+            if (!argv[index][0] || options.audio_wav_path) goto invalid;
+            options.audio_wav_path = argv[index++];
+            options.guest.enable_audio = 1;
+        }
+#endif
+#if defined(CX_RETRO_GUI)
+        else if (strcmp(argument, "--frame") == 0) options.frame_path = argv[index++];
+#ifdef CX_NATIVE_WINDOWS
+        else if (strcmp(argument, "--ui-tree") == 0) {
+            if (options.ui_tree_path || !argv[index][0]) goto invalid;
+            options.ui_tree_path = argv[index++];
+        } else if (strcmp(argument, "--ui-input") == 0) {
+            if (options.ui_input_path || !argv[index][0]) goto invalid;
+            options.ui_input_path = argv[index++];
+        }
+#endif
+        else if (strcmp(argument, "--host-key") == 0) {
+            static const struct { const char *name; unsigned usage; } keys[] = {
+                {"right-ctrl", 0xe4u}, {"left-ctrl", 0xe0u}, {"right-alt", 0xe6u}, {"left-alt", 0xe2u}, {"f12", 0x45u}
+            };
+            const char *name = argv[index++];
+            if (options.host_key) goto invalid;
+            for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
+                if (!strcmp(name, keys[i].name)) options.host_key = keys[i].usage;
+            }
+            if (!options.host_key) goto invalid;
+            options.host_key_name = name;
+        }
+#elif defined(CX_RETRO_CONSOLE) && defined(CX_RETRO_DOS)
+        else if (strcmp(argument, "--screen-text") == 0) options.screen_text_path = argv[index++];
+#endif
+        else if (strcmp(argument, "--max-steps") == 0) {
+            char *end;
+            const char *count = argv[index++];
+            errno = 0;
+            unsigned long long parsed = strtoull(count, &end, 10);
+            if (*count < '0' || *count > '9' || *end || errno || parsed > SIZE_MAX) goto invalid;
+            options.max_steps = (size_t)parsed;
+#ifdef CX_NATIVE_ANDROID
+            if (!options.max_steps) options.max_steps = RETRO_DEFAULT_MAX_STEPS;
+#endif
+        } else if (strcmp(argument, "--cycles") == 0) {
+            const char *count = argv[index++];
+            if (strcmp(count, "max") == 0) options.cycles = 0u;
+            else {
+                char *end;
+                errno = 0;
+                unsigned long long parsed = strtoull(count, &end, 10);
+                if (*count < '0' || *count > '9' || *end || errno || parsed > SIZE_MAX) goto invalid;
+                options.cycles = (size_t)parsed;
+            }
+        } else goto invalid;
+    }
+
+    if (index < argc) {
+        options.guest.path = argv[index];
+        options.guest.argc = argc - index;
+        options.guest.argv = argv + index;
+#if !defined(CX_NATIVE_ANDROID) && !defined(CX_RETRO_DOS)
+        if (!options.guest.workdir) {
+            directory = program_directory(options.guest.path);
+            if (!directory) return 2;
+            options.guest.workdir = directory;
+        }
+#endif
+    }
+    int use_script = options.script_path != NULL;
+#ifdef CX_NATIVE_WINDOWS
+    if (use_script && options.ui_script_path) goto invalid;
+    use_script |= options.ui_script_path != NULL;
+#endif
+    if ((use_script && !options.guest.path) || (options.script_options && !use_script)) goto invalid;
+    if (options.trace_path && !options.trace_limit) options.trace_limit = RETRO_TRACE_DEFAULT_LIMIT;
+#ifdef CX_NATIVE_WINDOWS
+    if (options.ui_script_path && !options.guest.registry_file) {
+        script_registry = script_registry_path(options.guest.workdir);
+        if (!script_registry) {
+            fputs(CX_RETRO_NAME ": cannot allocate the guest registry path\n", stderr);
+            free(directory);
+            return 2;
+        }
+        options.default_registry_file = script_registry;
+    }
+#endif
+    if (options.script_path) {
+        int frontend_output = options.smoke || options.frame_path || options.trace_limit || options.disasm_path;
+#ifdef CX_RETRO_GUI
+        frontend_output |= options.host_key != 0;
+#ifdef CX_NATIVE_WINDOWS
+        frontend_output |= options.ui_tree_path || options.ui_input_path;
+#endif
+#endif
+#ifdef CX_RETRO_DOS
+        frontend_output |= options.screen_text_path || options.audio_wav_path;
+#endif
+        if (frontend_output) {
+            fputs(CX_RETRO_NAME ": --script cannot be combined with interactive frontend or capture options\n", stderr);
+            free(directory);
+            return 2;
+        }
+        result = retro_script_run(&options);
+    } else {
+#if defined(CX_RETRO_GUI)
+        if (options.smoke && !options.guest.path) goto invalid;
+#ifdef CX_NATIVE_WINDOWS
+        if (options.ui_input_path && !options.ui_tree_path) goto invalid;
+#endif
+        result = retro_gui_run(&options);
+#else
+        if (!options.guest.path) goto invalid;
+#ifdef CX_NATIVE_WINDOWS
+        if (options.ui_script_path) result = retro_windows_script_run(&options);
+        else
+#endif
+            result = retro_terminal_run(&options);
+#endif
+    }
+#ifdef CX_NATIVE_WINDOWS
+    free(script_registry);
+#endif
+    free(directory);
+    return result;
+
+invalid:
+#ifdef CX_NATIVE_WINDOWS
+    free(script_registry);
+#endif
+    free(directory);
+    fputs(CX_RETRO_NAME ": invalid arguments (see --help)\n", stderr);
+    return 2;
+}
+
+#ifdef _WIN32
+static int windows_start(void)
+{
+    int argc = 0;
+    int result = 2;
+    wchar_t **wide = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!wide) return result;
+    char **argv = calloc((size_t)argc + 1, sizeof(*argv));
+    if (argv) {
+        int i = 0;
+        for (; i < argc; ++i) {
+            int length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide[i], -1, NULL, 0, NULL, NULL);
+            if (!length || !(argv[i] = malloc((size_t)length))) break;
+            if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide[i], -1, argv[i], length, NULL, NULL)) break;
+        }
+        if (i == argc) result = start(argc, (const char *const *)argv);
+        for (i = 0; i < argc; ++i) free(argv[i]);
+        free(argv);
+    }
+    LocalFree(wide);
+    return result;
+}
+
+#ifdef CX_RETRO_GUI
+int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command, int show)
+{
+    (void)instance;
+    (void)previous;
+    (void)command;
+    (void)show;
+    return windows_start();
+}
+#else
+int main(void)
+{
+    return windows_start();
+}
+#endif
+#else
+int main(int argc, char **argv)
+{
+    return start(argc, (const char *const *)argv);
+}
+#endif

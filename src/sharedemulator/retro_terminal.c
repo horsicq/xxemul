@@ -1,0 +1,573 @@
+#include "retro_frontend.h"
+#include "retro_disasm.h"
+
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+
+#if defined(CX_RETRO_TUI) || (defined(CX_RETRO_CONSOLE) && defined(CX_RETRO_DOS))
+#include "retro_screen.h"
+#endif
+#if defined(CX_RETRO_CONSOLE) && defined(CX_RETRO_DOS)
+#include <xxfclib/io/xx_io.h>
+#endif
+#ifdef CX_RETRO_DOS
+#include <xxemul/xxemul_audio.h>
+#endif
+
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#include <windows.h>
+#define TERMINAL_FD(stream) _fileno(stream)
+#define TERMINAL_ISATTY(fd) _isatty(fd)
+#else
+#include <errno.h>
+#include <sys/ioctl.h>
+#include <sys/select.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+#define TERMINAL_FD(stream) fileno(stream)
+#define TERMINAL_ISATTY(fd) isatty(fd)
+#endif
+
+/* Monotonic millisecond clock and sleep, used for DOSBox-style cycle pacing.
+ * Shared by every CX*Emulator through retro_terminal_run. */
+static uint64_t retro_now_ms(void)
+{
+#ifdef _WIN32
+    return (uint64_t)GetTickCount64();
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts)) return 0;
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+#endif
+}
+
+static void retro_sleep_ms(unsigned milliseconds)
+{
+    if (!milliseconds) return;
+#ifdef _WIN32
+    Sleep(milliseconds);
+#else
+    struct timespec delay;
+    delay.tv_sec = milliseconds / 1000u;
+    delay.tv_nsec = (long)(milliseconds % 1000u) * 1000000L;
+    nanosleep(&delay, NULL);
+#endif
+}
+
+typedef struct terminal_input {
+    int tty, restore;
+#ifdef _WIN32
+    HANDLE handle;
+    DWORD original_mode;
+    unsigned repetitions;
+    uint8_t ascii, scan;
+#else
+    struct termios original;
+#endif
+} terminal_input;
+
+static volatile sig_atomic_t terminal_interrupted;
+
+#ifndef _WIN32
+static void terminal_interrupt(int signal_number)
+{
+    terminal_interrupted = signal_number;
+}
+#endif
+
+static terminal_input input_start(int interactive)
+{
+    terminal_input input = {0};
+    input.tty = interactive && TERMINAL_ISATTY(TERMINAL_FD(stdin));
+#ifdef _WIN32
+    int input_fd = TERMINAL_FD(stdin);
+    int output_fd = TERMINAL_FD(stdout);
+    int error_fd = TERMINAL_FD(stderr);
+    if (input.tty) {
+        input.handle = (HANDLE)_get_osfhandle(input_fd);
+        input.tty = GetConsoleMode(input.handle, &input.original_mode) != 0;
+        if (input.tty) {
+            DWORD raw = input.original_mode & ~(ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT);
+            input.restore = SetConsoleMode(input.handle, raw) != 0;
+        }
+    }
+    if (interactive && !input.tty && input_fd >= 0) _setmode(input_fd, _O_BINARY);
+    if (output_fd >= 0 && !TERMINAL_ISATTY(output_fd)) _setmode(output_fd, _O_BINARY);
+    if (error_fd >= 0 && !TERMINAL_ISATTY(error_fd)) _setmode(error_fd, _O_BINARY);
+#else
+    if (input.tty && tcgetattr(STDIN_FILENO, &input.original) == 0) {
+        struct termios raw = input.original;
+        raw.c_lflag &= (tcflag_t)~(ICANON | ECHO);
+#ifdef CX_RETRO_TUI
+        raw.c_lflag &= (tcflag_t)~ISIG;
+#endif
+        raw.c_cc[VMIN] = 1;
+        raw.c_cc[VTIME] = 0;
+        input.restore = tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0;
+    }
+#endif
+    return input;
+}
+
+static void input_finish(const terminal_input *input)
+{
+#ifdef _WIN32
+    if (input->restore) SetConsoleMode(input->handle, input->original_mode);
+#else
+    if (input->restore) tcsetattr(STDIN_FILENO, TCSANOW, &input->original);
+#endif
+}
+
+#ifdef _WIN32
+static int windows_console_key(terminal_input *input, int wait, uint8_t *ascii, uint8_t *scan)
+{
+    while (!input->repetitions) {
+        DWORD count;
+        if (!wait) {
+            if (!GetNumberOfConsoleInputEvents(input->handle, &count)) return -1;
+            if (!count) return 0;
+        }
+        INPUT_RECORD event;
+        if (!ReadConsoleInputW(input->handle, &event, 1, &count)) return -1;
+        if (event.EventType != KEY_EVENT || !event.Event.KeyEvent.bKeyDown) continue;
+
+        const KEY_EVENT_RECORD *key = &event.Event.KeyEvent;
+        WCHAR character = key->uChar.UnicodeChar;
+        WORD virtual_key = key->wVirtualKeyCode;
+        char byte = 0;
+        if (character >= 128) {
+            BOOL substituted = FALSE;
+            if (WideCharToMultiByte(CP_OEMCP, WC_NO_BEST_FIT_CHARS, &character, 1, &byte, 1, NULL, &substituted) != 1 ||
+                substituted) continue;
+        } else if (character) {
+            byte = (char)character;
+        } else if (!((virtual_key >= VK_PRIOR && virtual_key <= VK_DOWN) ||
+                     (virtual_key >= VK_F1 && virtual_key <= VK_F12) || virtual_key == VK_INSERT || virtual_key == VK_DELETE)) {
+            continue;
+        }
+        input->ascii = (uint8_t)byte;
+        input->scan = (uint8_t)key->wVirtualScanCode;
+        input->repetitions = key->wRepeatCount ? key->wRepeatCount : 1;
+    }
+    --input->repetitions;
+    *ascii = input->ascii;
+    *scan = input->scan;
+    return 1;
+}
+#endif
+
+/* -1 means end/error, zero means no key, 1 means a byte or extended key. */
+static int input_key(terminal_input *input, int wait, uint8_t *ascii, uint8_t *scan)
+{
+    int value;
+    *scan = 0;
+#ifdef _WIN32
+    if (input->tty) return windows_console_key(input, wait, ascii, scan);
+    int fd = TERMINAL_FD(stdin);
+    if (fd < 0) return -1;
+    intptr_t os_handle = _get_osfhandle(fd);
+    if (os_handle == -1) return -1;
+    HANDLE handle = (HANDLE)os_handle;
+    DWORD type = GetFileType(handle);
+    if (!wait && type == FILE_TYPE_PIPE) {
+        DWORD available = 0;
+        if (!PeekNamedPipe(handle, NULL, 0, NULL, &available, NULL)) return -1;
+        if (!available) return 0;
+    } else if (!wait && type != FILE_TYPE_DISK) {
+        return 0;
+    }
+    unsigned char byte;
+    if (_read(fd, &byte, 1) != 1) return -1;
+    value = byte;
+#else
+    (void)input;
+    fd_set readers;
+    struct timeval zero = {0, 0};
+    FD_ZERO(&readers);
+    FD_SET(STDIN_FILENO, &readers);
+    int available = select(STDIN_FILENO + 1, &readers, NULL, NULL, wait ? NULL : &zero);
+    if (available < 0) return errno == EINTR ? 0 : -1;
+    if (!available) return 0;
+    unsigned char byte;
+    ssize_t count = read(STDIN_FILENO, &byte, 1);
+    if (count < 0 && errno == EINTR) return 0;
+    if (count != 1) return -1;
+    value = byte;
+#endif
+    *ascii = (uint8_t)value;
+    return 1;
+}
+
+static void console_output(void *context, int stream, const void *bytes, size_t size)
+{
+    (void)context;
+    FILE *target = stream == 2 ? stderr : stdout;
+    fwrite(bytes, 1, size, target);
+    fflush(target);
+}
+
+#ifdef CX_RETRO_TUI
+static void display_size(unsigned *columns, unsigned *rows)
+{
+    *columns = RETRO_COLS;
+    *rows = RETRO_ROWS + 1;
+#ifdef _WIN32
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    if (GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &info)) {
+        *columns = (unsigned)(info.srWindow.Right - info.srWindow.Left + 1);
+        *rows = (unsigned)(info.srWindow.Bottom - info.srWindow.Top + 1);
+    }
+#else
+    struct winsize size;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &size) == 0 && size.ws_row && size.ws_col) {
+        *columns = size.ws_col;
+        *rows = size.ws_row;
+    }
+#endif
+}
+
+static void draw(const retro_screen *screen, const char *status)
+{
+    unsigned width, height;
+    display_size(&width, &height);
+    unsigned columns = width < RETRO_COLS ? width : RETRO_COLS;
+    unsigned rows = height > RETRO_ROWS ? RETRO_ROWS : height - 1;
+    unsigned first = screen->row >= rows ? screen->row + 1 - rows : 0;
+    char frame[RETRO_ROWS * (RETRO_COLS + 2)];
+    size_t position = 0;
+    for (unsigned row = first; row < first + rows; ++row) {
+        for (unsigned column = 0; column < columns; ++column) {
+            unsigned byte = screen->cells[row][column][0];
+            frame[position++] = byte >= 32 && byte < 127 ? (char)byte : '?';
+        }
+        frame[position++] = '\r';
+        frame[position++] = '\n';
+    }
+    fputs("\033[H", stdout);
+    fwrite(frame, 1, position, stdout);
+    fputs("\033[J", stdout);
+    printf("%.*s", (int)width, status);
+    fflush(stdout);
+}
+
+/* The Disassembly view replaces the guest screen after the guest stopped. */
+static void draw_disassembly(guest_machine *guest, const char *status)
+{
+    unsigned width, height;
+    char text[RETRO_DISASM_LINE];
+    retro_disasm_line lines[RETRO_ROWS];
+    display_size(&width, &height);
+    unsigned rows = height > RETRO_ROWS + 1 ? RETRO_ROWS : height > 2 ? height - 2 : 1;
+    size_t count = 0;
+#ifdef CX_RETRO_GUEST_CPU
+    xxemul *cpu = guest_cpu(guest);
+    if (cpu) count = retro_disasm_window(cpu, rows / 2, rows - rows / 2 - 1, lines, rows);
+#else
+    xxemul *cpu = NULL;
+    (void)guest;
+#endif
+    fputs("\033[H\033[J", stdout);
+    if (cpu) {
+        uint64_t address = 0;
+        xxemul_get_current_address(cpu, &address);
+        snprintf(text, sizeof(text), "Disassembly: %s, current 0x%llX", retro_disasm_mode_name(cpu), (unsigned long long)address);
+    } else {
+        snprintf(text, sizeof(text), "Disassembly: not available for this guest");
+    }
+    printf("%.*s\r\n", (int)width, text);
+    for (size_t i = 0; i < count; ++i) {
+        char row[RETRO_DISASM_LINE + 4];
+        retro_disasm_format(cpu, &lines[i], text, sizeof(text));
+        snprintf(row, sizeof(row), "%s%s", lines[i].current ? "=> " : "   ", text);
+        printf("%.*s\r\n", (int)width, row);
+    }
+    printf("%.*s", (int)width, status);
+    fflush(stdout);
+}
+#endif
+
+#ifdef CX_NATIVE_ANDROID
+static void native_trace_hook(void *context, xxemul *cpu)
+{
+    (void)retro_trace_instruction((retro_trace *)context, cpu);
+}
+#endif
+
+#if defined(CX_RETRO_CONSOLE) && defined(CX_RETRO_DOS)
+static int save_text_display(guest_machine *guest, const char *path)
+{
+    uint8_t cells[RETRO_ROWS * RETRO_COLS * 2];
+    uint8_t text[RETRO_ROWS * (RETRO_COLS + 1)];
+    if (!guest_text(guest, cells, sizeof(cells))) return 0;
+
+    size_t position = 0;
+    for (size_t row = 0; row < RETRO_ROWS; ++row) {
+        for (size_t column = 0; column < RETRO_COLS; ++column) {
+            text[position++] = cells[(row * RETRO_COLS + column) * 2];
+        }
+        text[position++] = '\n';
+    }
+    xx_io_device *file = xx_io_file_open(path, "wb");
+    if (!file) return 0;
+    ssize_t written = xx_io_write(file, text, sizeof(text));
+    int closed = xx_io_close(file);
+    return written == (ssize_t)sizeof(text) && closed == 0;
+}
+#endif
+
+int retro_terminal_run(const retro_options *options)
+{
+    char error[512] = {0};
+    size_t remaining = options->max_steps;
+    int eof = 0, stopped = 0, result = 2;
+#ifndef CX_NATIVE_OS2
+    int previous_cr = 0;
+#endif
+    guest_result state = GUEST_RUNNING;
+    retro_trace trace = {0};
+    guest_options program = options->guest;
+#ifdef CX_RETRO_DOS
+    xxemul_audio_wav *wav = NULL;
+#endif
+#ifndef _WIN32
+    struct sigaction action = {0}, original_int, original_term;
+    action.sa_handler = terminal_interrupt;
+    sigemptyset(&action.sa_mask);
+    int restore_int = sigaction(SIGINT, &action, &original_int) == 0;
+    int restore_term = sigaction(SIGTERM, &action, &original_term) == 0;
+#endif
+#if defined(CX_RETRO_NATIVE) && defined(CX_RETRO_CONSOLE) && !defined(CX_NATIVE_OS2) && !defined(CX_NATIVE_WIN16)
+    terminal_input input = input_start(0);
+#else
+    terminal_input input = input_start(1);
+#endif
+#if defined(CX_RETRO_NATIVE) && !defined(CX_NATIVE_OS2) && !defined(CX_NATIVE_WIN16)
+    eof = !input.tty;
+#endif
+    guest_machine *guest = NULL;
+#ifdef CX_NATIVE_ANDROID
+    if (options->trace_limit) {
+        program.native_trace = native_trace_hook;
+        program.native_trace_context = &trace;
+    }
+#endif
+#ifdef CX_RETRO_TUI
+    retro_screen screen;
+    const retro_screen *visible = &screen;
+#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_OS2)
+    retro_screen video;
+    retro_screen_clear(&video);
+#endif
+#ifdef CX_NATIVE_OS2
+    xxemul_devices *vio_devices = xxemul_devices_create();
+#endif
+    retro_screen_clear(&screen);
+    int display = input.tty && TERMINAL_ISATTY(TERMINAL_FD(stdout));
+#ifdef _WIN32
+    HANDLE output_handle = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD output_mode = 0;
+    display = display && GetConsoleMode(output_handle, &output_mode) &&
+              SetConsoleMode(output_handle, output_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+#endif
+    guest = guest_open(&program, display ? retro_screen_output : console_output, &screen, error, sizeof(error));
+    if (guest && display) {
+        fputs("\033[?1049h\033[?25l\033[?7l\033[2J", stdout);
+        draw(&screen, CX_RETRO_NAME "   Ctrl+] Close");
+        screen.dirty = 0;
+    }
+#else
+    guest = guest_open(&program, console_output, NULL, error, sizeof(error));
+#endif
+    if (!guest) goto done;
+    if (!retro_trace_open(&trace, options->trace_limit, options->trace_path, error, sizeof(error))) goto done;
+#ifdef CX_RETRO_DOS
+    if (options->audio_wav_path) {
+        xxemul_status open_status;
+        wav = xxemul_audio_wav_open(options->audio_wav_path, &open_status);
+        if (!wav) {
+            snprintf(error, sizeof(error), "Cannot open audio capture. %s", xxemul_status_string(open_status));
+            goto done;
+        }
+    }
+#endif
+
+    int pending = 0;
+    uint8_t ascii = 0, scan = 0;
+    /* DOSBox-style pacing: run at most (cycles * slice) instructions per time
+     * slice, then sleep out the rest of the slice. 0 cycles disables it. */
+    const unsigned pace_slice_ms = 10u;
+    uint64_t pace_slice_start = options->cycles ? retro_now_ms() : 0u;
+    size_t pace_budget = options->cycles ? options->cycles * pace_slice_ms : 0u;
+    while (!stopped && !terminal_interrupted) {
+        if (options->cycles && state == GUEST_RUNNING && pace_budget == 0u) {
+            uint64_t now = retro_now_ms();
+            uint64_t slice_end = pace_slice_start + pace_slice_ms;
+            if (now < slice_end) retro_sleep_ms((unsigned)(slice_end - now));
+            pace_slice_start = retro_now_ms();
+            pace_budget = options->cycles * pace_slice_ms;
+        }
+        if (state == GUEST_WAITING && eof) {
+            snprintf(error, sizeof(error), "guest is waiting for input but stdin is exhausted");
+            break;
+        }
+        /* Fill one character per batch so long-running keyboard polls also see input. */
+        int available = pending ? 1 : eof ? 0 : input_key(&input, state == GUEST_WAITING, &ascii, &scan);
+        if (available < 0) {
+            eof = 1;
+            if (state == GUEST_WAITING) continue;
+        }
+        if (available > 0) {
+#ifdef CX_RETRO_TUI
+            if (display && ascii == 29) {
+                result = 0;
+                break;
+            }
+#endif
+#ifdef CX_NATIVE_OS2
+            pending = !retro_forward_key(guest, ascii, scan);
+#else
+            if (pending || ascii != '\n' || !previous_cr || input.tty) {
+                pending = !retro_forward_key(guest, ascii == '\n' ? '\r' : ascii, scan);
+            }
+            previous_cr = ascii == '\r';
+#endif
+        }
+        size_t batch = remaining && remaining < RETRO_BATCH ? remaining : RETRO_BATCH;
+        if (options->cycles && pace_budget && pace_budget < batch) batch = pace_budget;
+        uint64_t executed = 0;
+        state = retro_trace_run(&trace, guest, batch, &executed);
+        if (options->cycles) pace_budget -= executed < pace_budget ? (size_t)executed : pace_budget;
+#ifdef CX_RETRO_DOS
+        if (wav) {
+            int16_t pcm[1024];
+            size_t frames;
+            xxemul_status write_status = XXEMUL_STATUS_OK;
+            while (write_status == XXEMUL_STATUS_OK &&
+                   (frames = guest_audio_read(guest, pcm, sizeof(pcm) / sizeof(pcm[0]))) != 0)
+                write_status = xxemul_audio_wav_write(wav, pcm, frames);
+            if (write_status != XXEMUL_STATUS_OK) {
+                snprintf(error, sizeof(error), "Cannot write audio capture. %s", xxemul_status_string(write_status));
+                break;
+            }
+        }
+#endif
+        if (remaining) {
+            remaining -= (size_t)executed;
+            if (!remaining && (state == GUEST_RUNNING || state == GUEST_WAITING)) {
+                snprintf(error, sizeof(error), "guest instruction limit reached");
+                break;
+            }
+        }
+#ifdef CX_RETRO_TUI
+        if (display) {
+            int redraw = screen.dirty;
+#ifdef CX_RETRO_DOS
+            retro_screen snapshot = screen;
+            if (guest_text(guest, &snapshot.cells[0][0][0], sizeof(snapshot.cells))) {
+                redraw = redraw || visible != &video || memcmp(video.cells, snapshot.cells, sizeof(video.cells)) != 0;
+                video = snapshot;
+                visible = &video;
+            } else {
+                redraw = redraw || visible != &screen;
+                visible = &screen;
+            }
+#endif
+#ifdef CX_NATIVE_OS2
+            if (vio_devices && guest_publish_video(guest, vio_devices) == XXEMUL_STATUS_OK) {
+                xxemul_video_frame frame;
+                if (xxemul_devices_get_frame(vio_devices, &frame) && frame.format == XXEMUL_VIDEO_TEXT_VGA &&
+                    frame.width == RETRO_COLS && frame.height == RETRO_ROWS && frame.stride == RETRO_COLS * 2u) {
+                    redraw = redraw || visible != &video || memcmp(video.cells, frame.pixels, sizeof(video.cells)) != 0;
+                    memcpy(video.cells, frame.pixels, sizeof(video.cells));
+                    video.row = screen.row;
+                    visible = &video;
+                }
+            }
+#endif
+            if (redraw) draw(visible, CX_RETRO_NAME "   Ctrl+] Close");
+            screen.dirty = 0;
+        }
+#endif
+        switch (state) {
+        case GUEST_EXITED:
+            result = guest_exit_code(guest);
+#if defined(CX_RETRO_CONSOLE) && defined(CX_RETRO_DOS)
+            if (options->screen_text_path && !save_text_display(guest, options->screen_text_path)) {
+                snprintf(error, sizeof(error), "cannot save the VGA text screen to '%s'", options->screen_text_path);
+                if (!result) result = 2;
+            }
+#endif
+            stopped = 1;
+            break;
+        case GUEST_FAILED:
+            snprintf(error, sizeof(error), "%s", guest_error(guest));
+            stopped = 1;
+            break;
+        case GUEST_RUNNING:
+        case GUEST_WAITING:
+            break;
+        }
+    }
+
+#ifdef CX_RETRO_TUI
+    if (display) {
+        /* --smoke-test draws the Disassembly view once so the TUI path is exercised. */
+        if (options->smoke && stopped) draw_disassembly(guest, "Disassembly view smoke test");
+        if (!options->smoke && stopped) {
+            const char *screen_status = *error ? "Guest stopped   D Disassembly   Ctrl+] Close" : "Guest exited   D Disassembly   Ctrl+] Close";
+            const char *disasm_status = *error ? "Guest stopped   D Screen   Ctrl+] Close" : "Guest exited   D Screen   Ctrl+] Close";
+            int disassembly = *error != 0;
+            if (disassembly) draw_disassembly(guest, disasm_status);
+            else draw(visible, screen_status);
+            while (!terminal_interrupted) {
+                uint8_t ascii, scan;
+                int available = input_key(&input, 1, &ascii, &scan);
+                if (available < 0 || (available > 0 && ascii == 29)) break;
+                if (available > 0 && (ascii == 'd' || ascii == 'D')) {
+                    disassembly = !disassembly;
+                    if (disassembly) draw_disassembly(guest, disasm_status);
+                    else draw(visible, screen_status);
+                }
+            }
+        }
+        fputs("\033[?7h\033[?25h\033[?1049l", stdout);
+        fflush(stdout);
+    }
+#endif
+
+done:
+#if defined(CX_RETRO_TUI) && defined(CX_NATIVE_OS2)
+    xxemul_devices_destroy(vio_devices);
+#endif
+#ifdef CX_RETRO_DOS
+    if (wav && xxemul_audio_wav_close(wav) != XXEMUL_STATUS_OK && !*error) {
+        snprintf(error, sizeof(error), "Cannot finalize audio capture");
+        if (!result) result = 2;
+    }
+#endif
+#if defined(CX_RETRO_TUI) && defined(_WIN32)
+    if (display) SetConsoleMode(output_handle, output_mode);
+#endif
+    if (guest && options->disasm_path && !retro_disasm_write_view(guest, CX_RETRO_NAME, options->disasm_path)) {
+        if (!*error) snprintf(error, sizeof(error), "cannot save the Disassembly view to '%s'", options->disasm_path);
+        if (!result) result = 2;
+    }
+    retro_trace_close(&trace);
+    if (trace.failed) {
+        if (!*error) snprintf(error, sizeof(error), "cannot write the instruction trace");
+        if (!result) result = 2;
+    }
+    if (guest) guest_close(guest);
+    input_finish(&input);
+#ifndef _WIN32
+    if (restore_int) sigaction(SIGINT, &original_int, NULL);
+    if (restore_term) sigaction(SIGTERM, &original_term, NULL);
+    if (terminal_interrupted) return 128 + (int)terminal_interrupted;
+#endif
+    if (*error) fprintf(stderr, CX_RETRO_NAME ": %s\n", error);
+    return result;
+}
