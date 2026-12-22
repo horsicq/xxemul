@@ -3253,7 +3253,7 @@ static uint8_t win_argument_count(const char *name)
         win_equal(name, "GlobalUnlock") || win_equal(name, "GlobalHandle") || win_equal(name, "TlsFree") || win_equal(name, "IsProcessorFeaturePresent") ||
         win_equal(name, "CharUpperW") || win_equal(name, "GetFileAttributesA") || win_equal(name, "GetFileAttributesW") || win_equal(name, "FindClose") ||
         win_equal(name, "SetEndOfFile") || win_equal(name, "SysFreeString") || win_equal(name, "GetVersionExA") || win_equal(name, "SetThreadLocale") ||
-        win_equal(name, "SetConsoleCP") || win_equal(name, "SetConsoleActiveScreenBuffer") || win_equal(name, "FlushConsoleInputBuffer") ||
+        win_equal(name, "SetConsoleCP") || win_equal(name, "SetConsoleOutputCP") || win_equal(name, "SetConsoleActiveScreenBuffer") || win_equal(name, "FlushConsoleInputBuffer") ||
         win_equal(name, "GetNumberOfConsoleMouseButtons") || win_equal(name, "GetLocalTime") || win_equal(name, "FreeLibrary") || win_equal(name, "DeleteFileW") ||
         win_equal(name, "ExitThread") || win_equal(name, "FreeEnvironmentStringsA") || win_equal(name, "FreeEnvironmentStringsW") || win_equal(name, "FreeResource") ||
         win_equal(name, "LockResource") || win_equal(name, "RemoveDirectoryW") || win_equal(name, "SetCurrentDirectoryW") || win_equal(name, "RegCloseKey") ||
@@ -17385,7 +17385,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         *result = WIN_DEFAULT_LANGID;
         return XXEMUL_STATUS_OK;
     }
-    if (strcmp(name, "SetThreadLocale") == 0 || strcmp(name, "SetConsoleCP") == 0 || strcmp(name, "SetConsoleActiveScreenBuffer") == 0 ||
+    if (strcmp(name, "SetThreadLocale") == 0 || strcmp(name, "SetConsoleCP") == 0 || strcmp(name, "SetConsoleOutputCP") == 0 || strcmp(name, "SetConsoleActiveScreenBuffer") == 0 ||
         strcmp(name, "FlushConsoleInputBuffer") == 0 || strcmp(name, "SetConsoleScreenBufferSize") == 0 || strcmp(name, "SetConsoleWindowInfo") == 0 ||
         strcmp(name, "AllocConsole") == 0 || strcmp(name, "FreeConsole") == 0 || strcmp(name, "FreeLibrary") == 0) {
         *result = 1u;
