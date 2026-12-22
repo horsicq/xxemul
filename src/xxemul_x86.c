@@ -6321,12 +6321,88 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_LODSQ:
         case CDISASM_X86_NAME_CMPSB:
         case CDISASM_X86_NAME_CMPSW:
-        case CDISASM_X86_NAME_CMPSD:
         case CDISASM_X86_NAME_CMPSQ:
         case CDISASM_X86_NAME_SCASB:
         case CDISASM_X86_NAME_SCASW:
         case CDISASM_X86_NAME_SCASD:
         case CDISASM_X86_NAME_SCASQ: status = xxemul_x86_string(emulator, &instruction, current_ip, &next_ip); break;
+        case CDISASM_X86_NAME_CMPSD:
+            /* The mnemonic is shared: A7 is the string compare, F2 0F C2 /r ib
+             * is the SSE2 scalar-double compare (xmm, xmm/m64, imm8). */
+            if (!(instruction.operand_count == 3u && instruction.opcode[0].type == CDISASM_OPERAND_REGISTER &&
+                  instruction.opcode[0].reg >= CDISASM_X86_REG_XMM0 && instruction.opcode[0].reg <= CDISASM_X86_REG_XMM15)) {
+                status = xxemul_x86_string(emulator, &instruction, current_ip, &next_ip);
+                break;
+            }
+            /* fall through */
+        case CDISASM_X86_NAME_CMPPS:
+        case CDISASM_X86_NAME_CMPPD:
+        case CDISASM_X86_NAME_CMPSS:
+            /* CMPccPS/PD/SS/SD: each compared lane becomes an all-ones or
+             * all-zero mask; the scalar forms keep the upper destination bits. */
+            {
+                uint16_t nm = instruction.name_id;
+                int single = nm == CDISASM_X86_NAME_CMPPS || nm == CDISASM_X86_NAME_CMPSS;
+                int scalar = nm == CDISASM_X86_NAME_CMPSS || nm == CDISASM_X86_NAME_CMPSD;
+                size_t lane_size = single ? 4u : 8u;
+                size_t source_size = scalar ? lane_size : 16u;
+                size_t lanes = scalar ? 1u : 16u / lane_size;
+                size_t lane;
+                uint8_t source[16];
+                uint8_t *destination;
+                uint64_t imm_val = 0u;
+                const cdisasm_x86_operand *src_op = &instruction.opcode[1];
+                if (instruction.operand_count != 3u || instruction.opcode[0].type != CDISASM_OPERAND_REGISTER ||
+                    instruction.opcode[0].reg < CDISASM_X86_REG_XMM0 || instruction.opcode[0].reg > CDISASM_X86_REG_XMM15 ||
+                    instruction.opcode[2].type != CDISASM_OPERAND_IMMEDIATE)
+                    return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                memset(source, 0, sizeof(source));
+                if (src_op->type == CDISASM_OPERAND_REGISTER && src_op->reg >= CDISASM_X86_REG_XMM0 && src_op->reg <= CDISASM_X86_REG_XMM15) {
+                    memcpy(source, emulator->x86.xmm[src_op->reg - CDISASM_X86_REG_XMM0], 16u);
+                } else if (src_op->type == CDISASM_OPERAND_MEMORY) {
+                    uint64_t source_address;
+                    status = xxemul_x86_effective_address(emulator, &instruction, src_op, next_ip, &source_address);
+                    if (status != XXEMUL_STATUS_OK) return status;
+                    status = xxemul_x86_guest_memory(emulator, source_address, source, source_size, 0);
+                    if (status != XXEMUL_STATUS_OK) return status;
+                } else {
+                    return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                }
+                status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[2], next_ip, &imm_val);
+                if (status != XXEMUL_STATUS_OK) return status;
+                destination = emulator->x86.xmm[instruction.opcode[0].reg - CDISASM_X86_REG_XMM0];
+                for (lane = 0u; lane < lanes; ++lane) {
+                    int unordered, less, equal, result;
+                    if (single) {
+                        float lhs, rhs;
+                        memcpy(&lhs, destination + lane * 4u, sizeof(lhs));
+                        memcpy(&rhs, source + lane * 4u, sizeof(rhs));
+                        unordered = lhs != lhs || rhs != rhs;
+                        less = lhs < rhs;
+                        equal = lhs == rhs;
+                    } else {
+                        double lhs, rhs;
+                        memcpy(&lhs, destination + lane * 8u, sizeof(lhs));
+                        memcpy(&rhs, source + lane * 8u, sizeof(rhs));
+                        unordered = lhs != lhs || rhs != rhs;
+                        less = lhs < rhs;
+                        equal = lhs == rhs;
+                    }
+                    switch ((unsigned)imm_val & 7u) {
+                        case 0u: result = equal; break;                     /* EQ */
+                        case 1u: result = less; break;                      /* LT */
+                        case 2u: result = less || equal; break;             /* LE */
+                        case 3u: result = unordered; break;                 /* UNORD */
+                        case 4u: result = !equal; break;                    /* NEQ */
+                        case 5u: result = !less; break;                     /* NLT */
+                        case 6u: result = !(less || equal); break;          /* NLE */
+                        default: result = !unordered; break;                /* ORD */
+                    }
+                    memset(destination + lane * lane_size, result ? 0xFF : 0x00, lane_size);
+                }
+                status = XXEMUL_STATUS_OK;
+            }
+            break;
         case CDISASM_X86_NAME_PUSHA:
         case CDISASM_X86_NAME_PUSHAD:
             if (emulator->mode == XXEMUL_MODE_X86_64) {
