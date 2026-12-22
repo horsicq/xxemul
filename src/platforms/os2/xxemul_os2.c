@@ -13,7 +13,9 @@
 #include "xxemul_os2_vio_ansi.h"
 #include "../../xxemul_internal.h"
 #include "../xxemul_host_path.h"
+#include "../xxemul_fat.h"
 
+#include <ctype.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -176,6 +178,8 @@ struct xxemul_os2 {
     os2_file files[OS2_HANDLE_COUNT];
     uint8_t handles[OS2_HANDLE_COUNT];
     uint32_t handle_limit;
+    struct xxemul_fat *drive_images[26]; /* FAT images mounted on drive letters A..Z */
+    uint8_t drive_image_writable[26];
     uint8_t searches[OS2_FIND_COUNT];
     struct { uint8_t used, had_owner; uint16_t requests, references; char name[256]; } mutexes[OS2_MUTEX_COUNT];
     struct { uint8_t used; uint16_t posts, references; char name[256]; } events[OS2_MUTEX_COUNT];
@@ -319,6 +323,7 @@ void xxemul_os2_destroy(xxemul_os2 *process)
     xx_mem_free(process->resource_references);
     for (unsigned i = 0; i < process->import_count; ++i) xx_mem_free(process->imports[i].label);
     for (unsigned i = 0; i < OS2_HANDLE_COUNT; ++i) if (process->files[i].io) xx_io_close(process->files[i].io);
+    for (unsigned i = 0; i < 26u; ++i) if (process->drive_images[i]) xxemul_fat_close(process->drive_images[i]);
     for (size_t i = 0; i < sizeof(process->blocks) / sizeof(process->blocks[0]); ++i) xx_mem_free(process->blocks[i].page_flags);
     for (size_t i = 0; i < OS2_GUEST_DLL_LIMIT; ++i) {
         xxemul_os2_module_file_close(&process->dlls[i].file);
@@ -501,6 +506,27 @@ static int os2_watcom_entry_frame(const xxemul_os2 *process)
            memcmp(startup + 0x42u, load_command_and_module, sizeof(load_command_and_module)) == 0;
 }
 
+/* Mount a FAT disk image on a drive letter of the live OS/2 process so that
+ * DosOpen/DosQueryPathInfo and friends serve "X:\..." paths from the image. */
+xxemul_status xxemul_os2_mount_image(xxemul *emulator, char drive, const char *image_path, int writable)
+{
+    xxemul_os2 *process;
+    xx_io_device *device;
+    struct xxemul_fat *image;
+    unsigned letter;
+    if (!emulator || !emulator->os2 || !image_path || !*image_path) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    process = emulator->os2;
+    letter = (unsigned char)toupper((unsigned char)drive);
+    if (letter < 'A' || letter > 'Z' || process->drive_images[letter - 'A']) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    device = xx_io_file_open(image_path, writable ? "r+b" : "rb");
+    if (!device) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    image = xxemul_fat_open(device, writable);
+    if (!image) { xx_io_close(device); return XXEMUL_STATUS_INVALID_ARGUMENT; }
+    process->drive_images[letter - 'A'] = image;
+    process->drive_image_writable[letter - 'A'] = writable ? 1u : 0u;
+    return XXEMUL_STATUS_OK;
+}
+
 xxemul_status xxemul_os2_start(xxemul_os2 *process, const char *program, const char *workdir, int argc, const char *const *argv)
 {
     xxemul *emulator = process->emulator;
@@ -645,6 +671,41 @@ static unsigned os2_file_path(xxemul_os2 *process, uint32_t guest, char *host, s
     return xxemul_host_resolve(process->working_directory, path, host, capacity, creating);
 }
 
+/* If the guest path names a letter mounted from a FAT image, return that image
+ * and set *relative to the path after "X:" (image-relative, '\'/'/' separators). */
+static struct xxemul_fat *os2_drive_image(xxemul_os2 *process, const char *guest, const char **relative)
+{
+    unsigned letter;
+    if (!guest || !guest[0] || guest[1] != ':') return NULL;
+    letter = (unsigned char)toupper((unsigned char)guest[0]);
+    if (letter < 'A' || letter > 'Z' || !process->drive_images[letter - 'A']) return NULL;
+    *relative = guest + 2u;
+    while (**relative == '\\' || **relative == '/') ++*relative;
+    return process->drive_images[letter - 'A'];
+}
+
+/* OS/2 DosOpen open flags (fsOpenMode permissions 0..2, action) -> FAT flags. */
+static unsigned os2_fat_open_flags(unsigned permissions, unsigned action)
+{
+    unsigned flags = permissions == 0u ? XXEMUL_FAT_O_READ : XXEMUL_FAT_O_READ | XXEMUL_FAT_O_WRITE;
+    if (action == 2u) flags |= XXEMUL_FAT_O_WRITE | XXEMUL_FAT_O_CREATE | XXEMUL_FAT_O_TRUNC; /* created new */
+    else if (action == 3u) flags |= XXEMUL_FAT_O_WRITE | XXEMUL_FAT_O_TRUNC;                  /* replaced */
+    return flags;
+}
+
+/* FAT error -> OS/2 Dos* return code. */
+static unsigned os2_fat_rc(uint16_t err)
+{
+    switch (err) {
+        case XXEMUL_FAT_OK: return OS2_OK;
+        case XXEMUL_FAT_ERR_FILE_NOT_FOUND: return 2u;
+        case XXEMUL_FAT_ERR_PATH_NOT_FOUND: return 3u;
+        case XXEMUL_FAT_ERR_WRITE_PROTECT: return OS2_WRITE_FAULT;
+        case XXEMUL_FAT_ERR_FILE_EXISTS: return OS2_FILE_EXISTS;
+        default: return OS2_ACCESS_DENIED;
+    }
+}
+
 static unsigned os2_open(xxemul_os2 *process, const uint32_t *args)
 {
     char host[4096];
@@ -662,6 +723,37 @@ static unsigned os2_open(xxemul_os2 *process, const uint32_t *args)
     if (args[7] != 0u) return OS2_NOT_SUPPORTED; /* Extended attributes. */
     number = os2_new_handle(process);
     if (number < 0) return OS2_TOO_MANY_OPEN_FILES;
+    {
+        /* A drive letter mounted from a FAT image is served from the image. */
+        const char *relative = NULL, *guest = os2_string(process, args[0], OS2_PATH_MAX);
+        struct xxemul_fat *image = guest ? os2_drive_image(process, guest, &relative) : NULL;
+        if (image) {
+            xxemul_fat_entry entry;
+            xxemul_fat_file *fat_file = NULL;
+            uint16_t ferr;
+            int exists = xxemul_fat_stat(image, relative, &entry) == XXEMUL_FAT_OK;
+            if (exists && !exists_action) return OS2_FILE_EXISTS;
+            if (exists && exists_action == 2u && permissions == 0u) return OS2_ACCESS_DENIED;
+            if (!exists && !(args[5] & 0x10u)) return 2u; /* ERROR_FILE_NOT_FOUND */
+            action = exists ? (exists_action == 2u ? 3u : 1u) : 2u;
+            ferr = xxemul_fat_file_open(image, relative, os2_fat_open_flags(permissions, action), &fat_file);
+            if (ferr) return os2_fat_rc(ferr);
+            io = xxemul_fat_file_as_io(fat_file);
+            if (!io) { xxemul_fat_file_close(fat_file); return OS2_ACCESS_DENIED; }
+            if (action != 1u && args[3] != 0u && xx_io_resize(io, args[3]) != 0) { xx_io_close(io); return OS2_WRITE_FAULT; }
+            for (unsigned i = 0; i < OS2_HANDLE_COUNT; ++i) {
+                if (process->files[i].references == 0u) {
+                    process->files[i] = (os2_file){io, 1u, permissions, -1};
+                    process->handles[number] = (uint8_t)(i + 1u);
+                    os2_put32(handle, (uint32_t)number);
+                    os2_put32(action_out, action);
+                    return OS2_OK;
+                }
+            }
+            xx_io_close(io);
+            return OS2_TOO_MANY_OPEN_FILES;
+        }
+    }
     rc = os2_file_path(process, args[0], host, sizeof(host), (args[5] & 0x10u) != 0u);
     if (rc != OS2_OK) return rc;
     if (xxemul_host_path_kind(host) == 1) {
@@ -843,30 +935,46 @@ static unsigned os2_find_first(xxemul_os2 *process, const uint32_t *args, xxemul
     if (args[4] < needed) return OS2_BUFFER_OVERFLOW;
     output = os2_memory(process, args[3], needed);
     if (!output) return OS2_INVALID_ADDRESS;
-    rc = os2_file_path(process, args[0], host, sizeof(host), 0);
-    if (rc != OS2_OK) { os2_put32(count, 0); return rc == 2u ? OS2_NO_MORE_FILES : rc; }
-    io = xxemul_host_file_open(host, "rb");
-    if (!io) return OS2_ACCESS_DENIED;
-    file_size = xx_io_size(io);
-    xx_io_close(io);
-    if (file_size < 0 || file_size > UINT32_MAX) return OS2_INVALID_FUNCTION;
-    if (!xxemul_host_file_dos_attributes(host, &attrs, 0)) return OS2_ACCESS_DENIED;
-    if ((attrs & (2u | 4u | 16u)) & ~args[2]) { os2_put32(count, 0); return OS2_NO_MORE_FILES; }
-    memset(output, 0, needed);
-#if defined(_WIN32)
-    { struct _stat64 info; if (_stat64(host, &info) == 0) modified = (time_t)info.st_mtime; }
-    if (modified && localtime_s(&tm_value, &modified) == 0)
-#else
-    { struct stat info; if (stat(host, &info) == 0) modified = info.st_mtime; }
-    if (modified && localtime_r(&modified, &tm_value))
-#endif
     {
-        unsigned year = (unsigned)(tm_value.tm_year + 1900);
-        if (year >= 1980u && year <= 2107u) {
-            uint16_t date = (uint16_t)(((year - 1980u) << 9u) | ((tm_value.tm_mon + 1u) << 5u) | tm_value.tm_mday);
-            uint16_t t = (uint16_t)((tm_value.tm_hour << 11u) | (tm_value.tm_min << 5u) | (tm_value.tm_sec / 2));
-            output[12] = (uint8_t)date; output[13] = (uint8_t)(date >> 8u);
-            output[14] = (uint8_t)t; output[15] = (uint8_t)(t >> 8u);
+        const char *relative = NULL;
+        struct xxemul_fat *image = os2_drive_image(process, path, &relative);
+        if (image) {
+            xxemul_fat_entry entry;
+            uint16_t ferr = xxemul_fat_stat(image, relative, &entry);
+            if (ferr) { os2_put32(count, 0); return ferr == XXEMUL_FAT_ERR_PATH_NOT_FOUND ? 3u : OS2_NO_MORE_FILES; }
+            file_size = entry.size;
+            attrs = entry.attributes;
+            if ((attrs & (2u | 4u | 16u)) & ~args[2]) { os2_put32(count, 0); return OS2_NO_MORE_FILES; }
+            memset(output, 0, needed);
+            output[12] = (uint8_t)entry.dos_date; output[13] = (uint8_t)(entry.dos_date >> 8u);
+            output[14] = (uint8_t)entry.dos_time; output[15] = (uint8_t)(entry.dos_time >> 8u);
+        } else {
+            rc = os2_file_path(process, args[0], host, sizeof(host), 0);
+            if (rc != OS2_OK) { os2_put32(count, 0); return rc == 2u ? OS2_NO_MORE_FILES : rc; }
+            io = xxemul_host_file_open(host, "rb");
+            if (!io) return OS2_ACCESS_DENIED;
+            file_size = xx_io_size(io);
+            xx_io_close(io);
+            if (file_size < 0 || file_size > UINT32_MAX) return OS2_INVALID_FUNCTION;
+            if (!xxemul_host_file_dos_attributes(host, &attrs, 0)) return OS2_ACCESS_DENIED;
+            if ((attrs & (2u | 4u | 16u)) & ~args[2]) { os2_put32(count, 0); return OS2_NO_MORE_FILES; }
+            memset(output, 0, needed);
+#if defined(_WIN32)
+            { struct _stat64 info; if (_stat64(host, &info) == 0) modified = (time_t)info.st_mtime; }
+            if (modified && localtime_s(&tm_value, &modified) == 0)
+#else
+            { struct stat info; if (stat(host, &info) == 0) modified = info.st_mtime; }
+            if (modified && localtime_r(&modified, &tm_value))
+#endif
+            {
+                unsigned year = (unsigned)(tm_value.tm_year + 1900);
+                if (year >= 1980u && year <= 2107u) {
+                    uint16_t date = (uint16_t)(((year - 1980u) << 9u) | ((tm_value.tm_mon + 1u) << 5u) | tm_value.tm_mday);
+                    uint16_t t = (uint16_t)((tm_value.tm_hour << 11u) | (tm_value.tm_min << 5u) | (tm_value.tm_sec / 2));
+                    output[12] = (uint8_t)date; output[13] = (uint8_t)(date >> 8u);
+                    output[14] = (uint8_t)t; output[15] = (uint8_t)(t >> 8u);
+                }
+            }
         }
     }
     os2_put32(output + 16u, (uint32_t)file_size);
@@ -1934,6 +2042,26 @@ static unsigned os2_api_call(xxemul_os2 *process, unsigned ordinal, const uint32
             if (creation_set < 0 || access_set < 0 || write_set < 0) return OS2_INVALID_PARAMETER;
             if (os2_get32(input + 20u) & ~0x27u) return OS2_INVALID_PARAMETER;
             attributes = (uint16_t)os2_get32(input + 20u);
+            {
+                const char *relative = NULL, *guest = os2_string(process, args[0], OS2_PATH_MAX);
+                struct xxemul_fat *image = guest ? os2_drive_image(process, guest, &relative) : NULL;
+                if (image) {
+                    uint16_t ferr = xxemul_fat_set_attributes(image, relative, (uint16_t)(attributes & 0x27u));
+                    if (!ferr && write_set) {
+                        xxemul_fat_file *fat_file = NULL;
+                        if (xxemul_fat_file_open(image, relative, XXEMUL_FAT_O_READ | XXEMUL_FAT_O_WRITE, &fat_file) == XXEMUL_FAT_OK) {
+                            struct tm *lt = localtime(&write_time);
+                            if (lt && lt->tm_year + 1900 >= 1980 && lt->tm_year + 1900 <= 2107) {
+                                uint16_t date = (uint16_t)((((lt->tm_year + 1900 - 1980)) << 9) | ((lt->tm_mon + 1) << 5) | lt->tm_mday);
+                                uint16_t tm_t = (uint16_t)((lt->tm_hour << 11) | (lt->tm_min << 5) | (lt->tm_sec / 2));
+                                xxemul_fat_file_set_time(fat_file, date, tm_t);
+                            }
+                            xxemul_fat_file_close(fat_file);
+                        }
+                    }
+                    return os2_fat_rc(ferr);
+                }
+            }
             rc = os2_file_path(process, args[0], path, sizeof(path), 0);
             if (rc != OS2_OK) return rc;
             if (creation_set && !xxemul_host_file_set_creation_time(path, (int64_t)creation_time)) {
@@ -1963,7 +2091,20 @@ static unsigned os2_api_call(xxemul_os2 *process, unsigned ordinal, const uint32
         case 223: {
             char path[4096];
             xx_io_device *io;
-            unsigned rc = os2_file_path(process, args[0], path, sizeof(path), 0);
+            unsigned rc;
+            const char *relative = NULL, *guest = os2_string(process, args[0], OS2_PATH_MAX);
+            struct xxemul_fat *image = guest ? os2_drive_image(process, guest, &relative) : NULL;
+            if (image) {
+                xxemul_fat_file *fat_file = NULL;
+                uint16_t ferr = xxemul_fat_file_open(image, relative, XXEMUL_FAT_O_READ, &fat_file);
+                if (ferr) return os2_fat_rc(ferr);
+                io = xxemul_fat_file_as_io(fat_file);
+                if (!io) { xxemul_fat_file_close(fat_file); return OS2_ACCESS_DENIED; }
+                rc = os2_query_file(process, io, args[1], args[2], args[3], NULL);
+                xx_io_close(io);
+                return rc;
+            }
+            rc = os2_file_path(process, args[0], path, sizeof(path), 0);
             if (rc != OS2_OK) return rc;
             io = xx_io_file_open(path, "rb");
             if (!io) return OS2_ACCESS_DENIED;

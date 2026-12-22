@@ -28,6 +28,8 @@ typedef struct xxemul_cpm_config {
     xxemul_cpm_cpu cpu;
     size_t argument_count;
     const char *const *arguments; /* Guest arguments, excluding the program name. */
+    const char *image_path;       /* Optional FAT12/16/32 disk image served as drive A: (file-level). */
+    int image_writable;           /* Nonzero to mount the image read/write. */
 } xxemul_cpm_config;
 
 /* The callback receives console bytes on stream 1 during xxemul_cpm_run.

@@ -4,6 +4,7 @@
 #endif
 #include "xxemul_win16.h"
 #include "platforms/xxemul_host_path.h"
+#include "platforms/xxemul_fat.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -155,6 +156,33 @@ static uint16_t collect_entries(const xxemul_win16 *process, win16_search *searc
     return error;
 }
 
+/* The FAT image mounted on `drive`, honouring the parent-task drive table. */
+static struct xxemul_fat *find_drive_image(const xxemul_win16 *process, unsigned drive)
+{
+    if (drive >= WIN16_DRIVE_COUNT) return NULL;
+    while (process->parent_task) process = process->parent_task;
+    return process->drive_images[drive];
+}
+
+/* Enumerate a directory of a mounted FAT image into the search's DTA records. */
+static uint16_t collect_entries_fat(win16_search *search, struct xxemul_fat *image, const char *relative,
+                                    const uint8_t pattern[11], uint16_t attributes)
+{
+    xxemul_fat_dir *dir = NULL;
+    xxemul_fat_entry entry;
+    uint16_t error = 0u;
+    if (xxemul_fat_opendir(image, relative, &dir)) return 3u;
+    while (!error && xxemul_fat_readdir(dir, &entry) == XXEMUL_FAT_OK) {
+        uint16_t flags = (uint16_t)(entry.attributes & 0x37u);
+        if ((entry.attributes & XXEMUL_FAT_ATTR_VOLUME) ||
+            !strcmp(entry.name, ".") || !strcmp(entry.name, "..") ||
+            !matches_entry(entry.name, pattern, flags, attributes)) continue;
+        error = append_result(search, entry.name, flags, entry.dos_time, entry.dos_date, entry.size);
+    }
+    xxemul_fat_closedir(dir);
+    return error;
+}
+
 static uint16_t collect_search(const xxemul_win16 *process, const char *path, uint16_t attributes, win16_search **found)
 {
     if (!path || !*path) return 3u;
@@ -171,12 +199,18 @@ static uint16_t collect_search(const xxemul_win16 *process, const char *path, ui
         parent[length] = '\0';
     }
     char directory[4096], absolute[WIN16_PATH_SIZE + 3u];
+    struct xxemul_fat *image;
     uint16_t error = win16_absolute_path(process, parent, absolute, sizeof(absolute));
-    if (!error) error = win16_resolve_path(process, absolute, directory, sizeof(directory), 2);
     if (error) return error;
+    image = find_drive_image(process, (unsigned)(absolute[0] - 'A'));
+    if (!image) {
+        error = win16_resolve_path(process, absolute, directory, sizeof(directory), 2);
+        if (error) return error;
+    }
     win16_search *search = calloc(1, sizeof(*search));
     if (!search) return 8u;
-    error = collect_entries(process, search, (unsigned)(absolute[0] - 'A'), directory, pattern, attributes);
+    error = image ? collect_entries_fat(search, image, absolute + 3u, pattern, attributes)
+                  : collect_entries(process, search, (unsigned)(absolute[0] - 'A'), directory, pattern, attributes);
     if (error || !search->count) {
         discard_search(&search);
         return error ? error : 18u;

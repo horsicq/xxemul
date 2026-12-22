@@ -201,6 +201,14 @@ struct xxemul {
     xxemul_os2 *os2;
     int os2_lx_descriptor_reservation;
     xxemul_win16 *win16;
+    /* Disk images requested before the Windows process exists (it is created at
+     * start). Flushed into the process by xxemul_windows_apply_pending_images. */
+    struct {
+        char drive;
+        char *path;
+        int writable;
+    } pending_windows_images[26];
+    size_t pending_windows_image_count;
     int halted;
     int dos_mode;
     uint32_t dos_int21_frame; /* 0x10000 | SP of the real-mode INT 21h return frame being served, else 0 */

@@ -107,6 +107,13 @@ uint16_t xxemul_fat_file_get_time(xxemul_fat_file *file, uint16_t *dos_date, uin
 /* Flushes size and the directory entry; frees the handle. */
 uint16_t xxemul_fat_file_close(xxemul_fat_file *file);
 
+/* Wrap an open FAT file as an xx_io_device, so code built on the xx_io device
+ * API (DOS/Windows file handles) can read/write/seek/resize it unchanged. The
+ * returned device owns `file`: xx_io_close on the device closes the FAT file
+ * and frees both. Returns NULL on allocation failure (the caller still owns
+ * `file`). */
+struct xx_io_device *xxemul_fat_file_as_io(xxemul_fat_file *file);
+
 /* ---- directory enumeration ------------------------------------------------ */
 uint16_t xxemul_fat_opendir(xxemul_fat *fat, const char *path, xxemul_fat_dir **out);
 /* Returns OK and fills `out` with the next real entry (skips LFN parts, "." and ".."

@@ -13,6 +13,8 @@
  * A failed start preserves the current session. Destroying the emulator stops it. */
 xxemul_status xxemul_dos_files_start(xxemul *emulator, const char *workdir, const char *program_path, size_t argc, const char *const *argv);
 xxemul_status xxemul_dos_files_mount(xxemul *emulator, char drive, const char *host_directory);
+/* Mount a FAT12/16/32 disk image as `drive` (A..Z) with file-level access. */
+xxemul_status xxemul_dos_files_mount_image(xxemul *emulator, char drive, const char *image_path, int writable);
 uint16_t xxemul_dos_files_truename(xxemul *emulator, const char *guest, char *result, size_t capacity, size_t *result_size);
 xxemul_status xxemul_dos_set_guest_environment(xxemul *emulator, const char *name, const char *value);
 void xxemul_dos_files_stop(xxemul *emulator);

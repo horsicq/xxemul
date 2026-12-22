@@ -310,6 +310,8 @@ XXEMUL_API xxemul_status xxemul_start_process(xxemul *emulator, xxemul_image_for
 /* Attach an existing, writable raw floppy image to guest drive A or B. */
 XXEMUL_API xxemul_status xxemul_dos_mount_floppy(xxemul *emulator, char drive, const char *path);
 XXEMUL_API xxemul_status xxemul_dos_mount_drive(xxemul *emulator, char drive, const char *host_directory);
+/* Mount a FAT12/16/32 disk image as `drive` (A..Z) with file-level access. */
+XXEMUL_API xxemul_status xxemul_dos_mount_image(xxemul *emulator, char drive, const char *image_path, int writable);
 /** Set one explicit guest variable after process start. The name must be
  * nonempty and contain no '='; an empty value is allowed. Does not read the
  * host environment. Supported for Windows and the initial DOS process. */
@@ -336,6 +338,9 @@ XXEMUL_API xxemul_status xxemul_dos_push_key(xxemul *emulator, uint8_t ascii, ui
 XXEMUL_API xxemul_status xxemul_os2_push_key(xxemul *emulator, uint8_t ascii);
 /** Enqueue an OS/2 console key, including its hardware scan code. */
 XXEMUL_API xxemul_status xxemul_os2_push_key_event(xxemul *emulator, uint8_t ascii, uint8_t scan_code);
+/** Mount a FAT12/16/32 disk image as drive `drive` (A..Z) with file-level
+ * access for the OS/2 process. Call after the process has been started. */
+XXEMUL_API xxemul_status xxemul_os2_mount_image(xxemul *emulator, char drive, const char *image_path, int writable);
 XXEMUL_API xxemul_status xxemul_dos_set_output_callback(xxemul *emulator, xxemul_dos_output_callback callback, void *context);
 /** Configure a real-mode DOS guest after process initialization. A nonzero
  * value models an absent external 8087. WAIT completes immediately, and x87
@@ -465,6 +470,8 @@ XXEMUL_API xxemul_status xxemul_set_windows_activation_context(xxemul *emulator,
  * at a time. Pass NULL to share an in-memory registry without opening a file. */
 XXEMUL_API xxemul_status xxemul_windows_push_console_key(xxemul *emulator, uint8_t ascii, uint8_t scan_code);
 XXEMUL_API xxemul_status xxemul_windows_set_registry_file(xxemul *emulator, const char *path);
+/* Mount a FAT12/16/32 disk image as drive `drive` (A..Z) with file-level access. */
+XXEMUL_API xxemul_status xxemul_windows_mount_image(xxemul *emulator, char drive, const char *image_path, int writable);
 /** Select the modeled Windows guest administrator account profile before
  * executing the guest. The standard profile is the default. Windows child
  * processes inherit the profile. Host privileges are unaffected. */

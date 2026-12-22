@@ -25,6 +25,8 @@ int xxemul_windows_kuser_shared_read(const xxemul_windows *process, uint64_t add
  * guest file I/O; both paths must remain valid until this call returns. */
 xxemul_windows *xxemul_windows_create(xxemul *emulator, const char *program_path, const char *working_directory, const char *const *arguments, size_t argument_count,
                                       xxemul_status *status);
+/* Attach any disk images requested before the Windows process was created. */
+void xxemul_windows_apply_pending_images(xxemul *emulator);
 /* Names and values are borrowed for this call; the process owns any stored
  * guest environment data. */
 xxemul_status xxemul_windows_set_environment(xxemul_windows *process, const char *name, const char *value);

@@ -151,6 +151,9 @@ struct xxemul_win16 {
     uint16_t task_depth, show_command;
     uint16_t task_module, next_task_module;
     char *drive_roots[WIN16_DRIVE_COUNT];
+    /* Mounted FAT disk images: a nonnull entry makes that letter image-backed. */
+    struct xxemul_fat *drive_images[WIN16_DRIVE_COUNT];
+    uint8_t drive_image_writable[WIN16_DRIVE_COUNT];
     char cwd[WIN16_DRIVE_COUNT][WIN16_PATH_SIZE];
     uint8_t current_drive;
     struct win16_search *searches;

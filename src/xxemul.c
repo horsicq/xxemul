@@ -295,6 +295,7 @@ void xxemul_destroy(xxemul *emulator)
 #if XXEMUL_ENABLE_WIN16
     xxemul_win16_destroy(emulator->win16);
 #endif
+    for (size_t i = 0; i < emulator->pending_windows_image_count; ++i) free(emulator->pending_windows_images[i].path);
     if (XXEMUL_ENABLE_MSDOS) {
         xxemul_dos_files_stop(emulator);
         for (size_t i = 0; i < 2u; ++i) if (emulator->dos_floppy[i]) xx_io_close(emulator->dos_floppy[i]);
@@ -608,10 +609,12 @@ xxemul_status xxemul_start_process(xxemul *emulator, xxemul_image_format format,
                 emulator->ia64 = before;
             }
             xx_mem_free(saved);
+            if (emulator->windows != NULL) xxemul_windows_apply_pending_images(emulator);
             return emulator->windows == NULL ? status : XXEMUL_STATUS_OK;
         }
 #endif
         emulator->windows = xxemul_windows_create(emulator, program_path, working_directory, argv == NULL ? NULL : argv + skip, (size_t)argc - skip, &status);
+        if (emulator->windows != NULL) xxemul_windows_apply_pending_images(emulator);
         return emulator->windows == NULL ? status : XXEMUL_STATUS_OK;
     }
     if (XXEMUL_ENABLE_ELF && (format == XXEMUL_IMAGE_ELF32 || format == XXEMUL_IMAGE_ELF64)) {
@@ -645,6 +648,13 @@ xxemul_status xxemul_dos_mount_drive(xxemul *emulator, char drive, const char *h
     if (!emulator || !host_directory || !*host_directory || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
     if (!XXEMUL_ENABLE_MSDOS || !emulator->dos_mode) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
     return xxemul_dos_files_mount(emulator, drive, host_directory);
+}
+
+xxemul_status xxemul_dos_mount_image(xxemul *emulator, char drive, const char *image_path, int writable)
+{
+    if (!emulator || !image_path || !*image_path || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!XXEMUL_ENABLE_MSDOS || !emulator->dos_mode) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    return xxemul_dos_files_mount_image(emulator, drive, image_path, writable);
 }
 
 xxemul_status xxemul_windows_push_console_key(xxemul *emulator, uint8_t ascii, uint8_t scan_code)

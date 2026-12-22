@@ -18,6 +18,8 @@ XXEMUL_API xxemul_status xxemul_win16_set_profile(xxemul *emulator, xxemul_win16
 
 /* Mount a trusted host directory as a fixed Win16 drive D through Z before starting the guest. */
 XXEMUL_API xxemul_status xxemul_win16_mount_drive(xxemul *emulator, char drive, const char *host_directory);
+/* Mount a FAT12/16/32 disk image as `drive` (A..Z) with file-level access. */
+XXEMUL_API xxemul_status xxemul_win16_mount_image(xxemul *emulator, char drive, const char *image_path, int writable);
 
 typedef struct xxemul_win16_dialog {
     uint32_t buttons; /* Bit 1 for IDOK, bit 2 for IDCANCEL, etc. */

@@ -181,6 +181,9 @@ endif()
 if(XXEMUL_ENABLE_MSDOS OR XXEMUL_ENABLE_AMIGAOS OR XXEMUL_ENABLE_OS2 OR XXEMUL_ENABLE_WIN16)
     target_sources(xxemul PRIVATE src/platforms/xxemul_host_path.c)
 endif()
+if(XXEMUL_ENABLE_MSDOS OR XXEMUL_ENABLE_WINDOWS OR XXEMUL_ENABLE_WIN16 OR XXEMUL_ENABLE_OS2 OR XXEMUL_ENABLE_CPM)
+    target_sources(xxemul PRIVATE src/platforms/xxemul_fat.c src/platforms/xxemul_fat_io.c)
+endif()
 if(XXEMUL_ENABLE_MSDOS)
     target_sources(xxemul PRIVATE
         src/platforms/msdos/xxemul_com.c src/platforms/msdos/xxemul_msdos_exe.c

@@ -3,6 +3,10 @@
 
 #include <xxemul/xxemul_cpm.h>
 
+extern "C" {
+#include "../xxemul_fat.h"
+}
+
 #include <array>
 #include <cstdint>
 #include <deque>
@@ -17,7 +21,8 @@ class CpmMachine {
 public:
     enum class Result { Running, Input, Exited, Error };
     bool load(const std::filesystem::path &program, const std::filesystem::path &drive,
-              const std::vector<std::string> &arguments, uint32_t cpu, xxemul_output_callback output, void *outputContext);
+              const std::vector<std::string> &arguments, uint32_t cpu, xxemul_output_callback output, void *outputContext,
+              const std::string &imagePath = {}, bool imageWritable = false);
     Result run(uint64_t budget, uint64_t &executed);
     bool pushKey(uint8_t byte);
     const std::string &error() const { return error_; }
@@ -46,7 +51,11 @@ private:
     std::vector<DirectoryFile> files() const;
     uint16_t fileCall(uint8_t function, uint16_t address);
     uint16_t findNext();
-    uint16_t transferRecord(uint8_t function, const std::filesystem::path &file, Fcb &fcb);
+    uint16_t transferRecord(uint8_t function, const DirectoryFile &entry, Fcb &fcb);
+    /* FAT disk-image backend for drive A (set when an image is mounted). */
+    std::vector<FileName> imageNames() const;
+    std::unique_ptr<xx_io_device, int (*)(xx_io_device *)> imageOpen(const FileName &name, unsigned flags) const;
+    int64_t imageSize(const FileName &name) const;
     static FileName parseName(std::string name);
     static bool validName(const FileName &name, bool wildcard);
     static std::string formatName(const FileName &name);
@@ -56,6 +65,8 @@ private:
 
     std::unique_ptr<xxemul, decltype(&xxemul_destroy)> cpu_{nullptr, xxemul_destroy};
     std::filesystem::path drive_;
+    std::unique_ptr<xxemul_fat, decltype(&xxemul_fat_close)> image_{nullptr, xxemul_fat_close};
+    bool imageWritable_ = false;
     xxemul_output_callback output_ = nullptr;
     void *outputContext_ = nullptr;
     std::deque<uint8_t> keys_;

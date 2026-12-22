@@ -26,6 +26,7 @@
 #include "xxemul_windows_unwind_arm.h"
 #include "xxemul_windows_process_structures.h"
 #include "xxemul_arm_auth.h"
+#include "platforms/xxemul_fat.h"
 #include <xxfclib/formats/executable/pe/xx_pe.h>
 #include <xxfclib/formats/executable/pe/xx_pe_make.h>
 #include <xxfclib/formats/image/bmp/xx_bmp_rle.h>
@@ -922,6 +923,10 @@ struct xxemul_windows {
     char program_path[1024], guest_program_path[1024];
     char working_directory[1024];
     char guest_directory[1024];
+    /* Mounted FAT disk images, indexed by drive letter (0='A'..25='Z'). A
+     * nonnull entry makes that drive letter image-backed for file access. */
+    struct xxemul_fat *drive_images[26];
+    uint8_t drive_image_writable[26];
     win_api apis[WIN_MAX_APIS];
     size_t api_count;
     char data_qualified[WIN_CRT_DATA_SYMBOL_COUNT][145];
@@ -5986,6 +5991,7 @@ void xxemul_windows_destroy(xxemul_windows *process)
         free(process->handles[i].snapshot);
         free(process->handles[i].mapping_data);
     }
+    for (i = 0u; i < 26u; ++i) if (process->drive_images[i]) xxemul_fat_close(process->drive_images[i]);
     for (i = 0u; i < process->registry.value_count; ++i) free(process->registry.values[i].data);
     win_registry_file_close(process->registry_file);
     for (i = 0u; i < process->module_count; ++i) {
@@ -6218,6 +6224,64 @@ const char *xxemul_windows_thunk_qualified_name(const xxemul *emulator, uint64_t
     }
     index = win_api_index(process, address);
     return index < process->api_count ? process->apis[index].qualified : win_real_symbol(process, address);
+}
+
+/* Open an image file and attach it to a drive letter of a live Windows process. */
+static xxemul_status win_mount_image_now(xxemul_windows *process, char drive, const char *image_path, int writable)
+{
+    xx_io_device *device;
+    struct xxemul_fat *image;
+    unsigned letter = (unsigned char)toupper((unsigned char)drive);
+    if (letter < 'A' || letter > 'Z' || process->drive_images[letter - 'A']) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    device = xx_io_file_open(image_path, writable ? "r+b" : "rb");
+    if (device == NULL) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    image = xxemul_fat_open(device, writable);
+    if (image == NULL) { xx_io_close(device); return XXEMUL_STATUS_INVALID_ARGUMENT; }
+    process->drive_images[letter - 'A'] = image;
+    process->drive_image_writable[letter - 'A'] = writable ? 1u : 0u;
+    return XXEMUL_STATUS_OK;
+}
+
+/* Attach the disk images recorded before the Windows process was created.
+ * Called by xxemul_start_process once emulator->windows exists. */
+void xxemul_windows_apply_pending_images(xxemul *emulator)
+{
+    size_t index;
+    if (emulator == NULL || emulator->windows == NULL) return;
+    for (index = 0u; index < emulator->pending_windows_image_count; ++index) {
+        if (emulator->pending_windows_images[index].path) {
+            (void)win_mount_image_now(emulator->windows, emulator->pending_windows_images[index].drive,
+                                      emulator->pending_windows_images[index].path,
+                                      emulator->pending_windows_images[index].writable);
+            free(emulator->pending_windows_images[index].path);
+            emulator->pending_windows_images[index].path = NULL;
+        }
+    }
+    emulator->pending_windows_image_count = 0u;
+}
+
+xxemul_status xxemul_windows_mount_image(xxemul *emulator, char drive, const char *image_path, int writable)
+{
+    unsigned letter;
+    if (emulator == NULL || image_path == NULL || !*image_path || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    letter = (unsigned char)toupper((unsigned char)drive);
+    if (letter < 'A' || letter > 'Z') return XXEMUL_STATUS_INVALID_ARGUMENT;
+    /* The Windows process is created at start; record the request until then. */
+    if (emulator->windows == NULL) {
+        char *copy;
+        size_t length;
+        if (emulator->pending_windows_image_count >= 26u) return XXEMUL_STATUS_INVALID_ARGUMENT;
+        length = strlen(image_path) + 1u;
+        copy = malloc(length);
+        if (copy == NULL) return XXEMUL_STATUS_OUT_OF_MEMORY;
+        memcpy(copy, image_path, length);
+        emulator->pending_windows_images[emulator->pending_windows_image_count].drive = (char)letter;
+        emulator->pending_windows_images[emulator->pending_windows_image_count].path = copy;
+        emulator->pending_windows_images[emulator->pending_windows_image_count].writable = writable ? 1 : 0;
+        ++emulator->pending_windows_image_count;
+        return XXEMUL_STATUS_OK;
+    }
+    return win_mount_image_now(emulator->windows, drive, image_path, writable);
 }
 
 /* These are readable modeled modules, not copies of host DLLs. Each module
@@ -7668,13 +7732,24 @@ static xxemul_status win_temp_call(xxemul_windows *process, const char *name, co
     return XXEMUL_STATUS_OK;
 }
 
+static struct xxemul_fat *win_drive_image(xxemul_windows *process, const char *guest_path, const char **relative);
+static uint32_t win_fat_last_error(uint16_t err);
+
 static xxemul_status win_change_host_directory(xxemul_windows *process, const char *name, const uint64_t *arg, uint64_t *result)
 {
     char guest[1024], host[2048], root[2048];
     int removing = win_prefix(name, "RemoveDirectory");
+    const char *relative = NULL;
+    struct xxemul_fat *image = NULL;
     *result = 0u;
     if (!arg[0] || !win_guest_string(process, arg[0], guest, sizeof(guest), win_suffix(name, "W"))) {
         process->last_error = arg[0] ? 998u : 3u;
+        return XXEMUL_STATUS_OK;
+    }
+    if ((image = win_drive_image(process, guest, &relative)) != NULL) {
+        uint16_t ferr = removing ? xxemul_fat_rmdir(image, relative) : xxemul_fat_mkdir(image, relative);
+        if (ferr) process->last_error = (ferr == XXEMUL_FAT_ERR_FILE_EXISTS) ? 183u : win_fat_last_error(ferr);
+        else *result = 1u;
         return XXEMUL_STATUS_OK;
     }
     if (!win_guest_path(process, guest, host, sizeof(host)) || !win_working_root(process, root, sizeof(root))) {
@@ -8054,10 +8129,57 @@ static int win_module_file_open(xxemul_windows *process, const char *path, uint3
     return 1;
 }
 
+/* If `guest_path` is drive-qualified for a mounted FAT image, return that image
+ * and point `relative` at the path within the volume (image letters are the only
+ * drives besides C: the Win32 model recognizes). Otherwise NULL. */
+static struct xxemul_fat *win_drive_image(xxemul_windows *process, const char *guest_path, const char **relative)
+{
+    unsigned letter;
+    if (!guest_path || !guest_path[0] || guest_path[1] != ':') return NULL;
+    letter = (unsigned char)toupper((unsigned char)guest_path[0]);
+    if (letter < 'A' || letter > 'Z' || !process->drive_images[letter - 'A']) return NULL;
+    *relative = guest_path + 2u;
+    while (**relative == '\\' || **relative == '/') ++*relative;
+    return process->drive_images[letter - 'A'];
+}
+
+/* Map CreateFile access/disposition to FAT open flags. */
+static unsigned win_fat_open_flags(uint32_t access, uint32_t disposition)
+{
+    unsigned flags = 0u;
+    if (access & 0x80000000u) flags |= XXEMUL_FAT_O_READ;
+    if (access & 0x40000000u) flags |= XXEMUL_FAT_O_WRITE;
+    if (!flags) flags = XXEMUL_FAT_O_READ;
+    switch (disposition) {
+        case 1u: flags |= XXEMUL_FAT_O_WRITE | XXEMUL_FAT_O_CREATE | XXEMUL_FAT_O_EXCL; break; /* CREATE_NEW */
+        case 2u: flags |= XXEMUL_FAT_O_WRITE | XXEMUL_FAT_O_CREATE | XXEMUL_FAT_O_TRUNC; break; /* CREATE_ALWAYS */
+        case 4u: flags |= XXEMUL_FAT_O_CREATE; break; /* OPEN_ALWAYS */
+        case 5u: flags |= XXEMUL_FAT_O_WRITE | XXEMUL_FAT_O_TRUNC; break; /* TRUNCATE_EXISTING */
+        default: break; /* 3 = OPEN_EXISTING */
+    }
+    return flags;
+}
+
+/* FAT error -> the Win32 last-error code CreateFile would set. */
+static uint32_t win_fat_last_error(uint16_t err)
+{
+    switch (err) {
+        case XXEMUL_FAT_OK: return 0u;
+        case XXEMUL_FAT_ERR_FILE_NOT_FOUND: return 2u;
+        case XXEMUL_FAT_ERR_PATH_NOT_FOUND: return 3u;
+        case XXEMUL_FAT_ERR_FILE_EXISTS: return 80u;
+        case XXEMUL_FAT_ERR_WRITE_PROTECT: return 19u;
+        case XXEMUL_FAT_ERR_DISK_FULL: return 112u;
+        default: return 5u;
+    }
+}
+
 static uint64_t win_file_open(xxemul_windows *process, const char *guest_path, uint32_t access, uint32_t disposition)
 {
     char host_path[2048];
     const char *mode;
+    const char *image_relative = NULL;
+    struct xxemul_fat *image;
     xx_io_device *io;
     size_t i;
     int exists;
@@ -8079,6 +8201,29 @@ static uint64_t win_file_open(xxemul_windows *process, const char *guest_path, u
         guest_path[2] == '.' && (guest_path[3] == '\\' || guest_path[3] == '/')) {
         process->last_error = 2u;
         return WIN_INVALID_HANDLE;
+    }
+    /* A drive letter mounted from a FAT disk image is served from the image
+     * itself, not the host filesystem; the standard path model below is C: only. */
+    image = win_drive_image(process, guest_path, &image_relative);
+    if (image) {
+        xxemul_fat_file *fat_file = NULL;
+        uint16_t ferr = xxemul_fat_file_open(image, image_relative, win_fat_open_flags(access, disposition), &fat_file);
+        if (ferr) { process->last_error = win_fat_last_error(ferr); return WIN_INVALID_HANDLE; }
+        io = xxemul_fat_file_as_io(fat_file);
+        if (io == NULL) { xxemul_fat_file_close(fat_file); process->last_error = 8u; return WIN_INVALID_HANDLE; }
+        for (i = 0; i < WIN_MAX_HANDLES; ++i)
+            if (!process->handles[i].in_use) break;
+        if (i == WIN_MAX_HANDLES) { xx_io_close(io); process->last_error = 4u; return WIN_INVALID_HANDLE; }
+        memset(&process->handles[i], 0, sizeof(process->handles[i]));
+        process->handles[i].io = io;
+        (void)win_copy(process->handles[i].file_path, sizeof(process->handles[i].file_path), guest_path);
+        process->handles[i].kind = WIN_HANDLE_FILE;
+        process->handles[i].file_access = access;
+        process->handles[i].references = 1u;
+        process->handles[i].root_slot = (uint16_t)i;
+        process->handles[i].in_use = 1u;
+        process->last_error = 0u;
+        return 0x100u + i;
     }
     if (!win_guest_path(process, guest_path, host_path, sizeof(host_path))) {
         process->last_error = 3u;
@@ -11155,6 +11300,82 @@ static int win_find_collect(xxemul_windows *process, const char *host, const cha
     return 1;
 }
 
+/* Days since the Unix epoch for a civil date (proleptic Gregorian). */
+static long win_days_from_civil(long y, unsigned m, unsigned d)
+{
+    long era, doe;
+    unsigned yoe, doy;
+    y -= (m <= 2u);
+    era = (y >= 0 ? y : y - 399) / 400;
+    yoe = (unsigned)(y - era * 400);
+    doy = (153u * (m + (m > 2u ? (unsigned)-3 : 9u)) + 2u) / 5u + d - 1u;
+    doe = (long)yoe * 365 + yoe / 4u - yoe / 100u + doy;
+    return era * 146097 + doe - 719468;
+}
+
+/* Packed DOS date/time -> a Windows FILETIME (100-ns ticks since 1601). */
+static uint64_t win_filetime_from_dos(uint16_t dos_date, uint16_t dos_time)
+{
+    unsigned year = 1980u + (unsigned)(dos_date >> 9);
+    unsigned month = (dos_date >> 5) & 0x0fu;
+    unsigned day = dos_date & 0x1fu;
+    unsigned hour = dos_time >> 11;
+    unsigned minute = (dos_time >> 5) & 0x3fu;
+    unsigned second = (unsigned)(dos_time & 0x1fu) * 2u;
+    int64_t secs;
+    if (month < 1u) month = 1u;
+    if (month > 12u) month = 12u;
+    if (day < 1u) day = 1u;
+    secs = (int64_t)win_days_from_civil((long)year, month, day) * 86400
+         + (int64_t)hour * 3600 + (int64_t)minute * 60 + (int64_t)second;
+    return win_find_time((time_t)secs);
+}
+
+/* Enumerate one directory of a mounted FAT image into the same 320-byte record
+ * layout win_find_collect fills from the host filesystem. */
+static int win_find_collect_fat(xxemul_windows *process, struct xxemul_fat *image,
+                                const char *relative, const char *pattern, win_find_state *state)
+{
+    xxemul_fat_dir *dir = NULL;
+    xxemul_fat_entry entry;
+    uint16_t err = xxemul_fat_opendir(image, relative, &dir);
+    if (err) {
+        process->last_error = win_fat_last_error(err);
+        return 0;
+    }
+    while (xxemul_fat_readdir(dir, &entry) == XXEMUL_FAT_OK) {
+        uint8_t record[320] = {0};
+        uint64_t filetime;
+        uint32_t flags;
+        size_t length = strlen(entry.name);
+        if (!strcmp(entry.name, ".") || !strcmp(entry.name, "..") ||
+            (entry.attributes & XXEMUL_FAT_ATTR_VOLUME) || !win_find_match(pattern, entry.name) || length >= 260u)
+            continue;
+        flags = entry.attributes & 0x37u; /* RO/HID/SYS/DIR/ARC map 1:1 to Win32 */
+        if (!flags) flags = 0x80u; /* FILE_ATTRIBUTE_NORMAL */
+        filetime = win_filetime_from_dos(entry.dos_date, entry.dos_time);
+        win_put32(record, flags);
+        win_put64(record + 4u, filetime);
+        win_put64(record + 12u, filetime);
+        win_put64(record + 20u, filetime);
+        win_put32(record + 28u, 0u);
+        win_put32(record + 32u, entry.size);
+        memcpy(record + 44u, entry.name, length + 1u);
+        memcpy(record + 304u, entry.name, length + 1u);
+        if (!win_find_add(process, state, record)) {
+            xxemul_fat_closedir(dir);
+            return 0;
+        }
+    }
+    xxemul_fat_closedir(dir);
+    if (!state->count) {
+        process->last_error = 2u;
+        return 0;
+    }
+    qsort(state->records, state->count, 320u, win_find_order);
+    return 1;
+}
+
 static xxemul_status win_find_write(xxemul_windows *process, const uint8_t *record, uint64_t address, int wide)
 {
     uint8_t buffer[592] = {0};
@@ -11176,6 +11397,8 @@ static xxemul_status win_find_first(xxemul_windows *process, const uint64_t *arg
     win_find_state *state;
     size_t slot, length;
     xxemul_status status;
+    struct xxemul_fat *image;
+    const char *image_relative = NULL;
     *result = WIN_INVALID_HANDLE;
     if (extended && (arg[1] > 1u || arg[3] != 0u || arg[4] != 0u)) {
         process->last_error = 87u;
@@ -11202,7 +11425,9 @@ static xxemul_status win_find_first(xxemul_windows *process, const uint64_t *arg
         strcpy(directory, ".");
         pattern = guest;
     }
-    if (!*pattern || strchr(directory, '*') || strchr(directory, '?') || !win_guest_path(process, directory, host, sizeof(host))) {
+    image = win_drive_image(process, directory, &image_relative);
+    if (!*pattern || strchr(directory, '*') || strchr(directory, '?') ||
+        (!image && !win_guest_path(process, directory, host, sizeof(host)))) {
         process->last_error = 3u;
         return XXEMUL_STATUS_OK;
     }
@@ -11225,6 +11450,11 @@ static xxemul_status win_find_first(xxemul_windows *process, const uint64_t *arg
         win_put32(record, 0x10u); /* FILE_ATTRIBUTE_DIRECTORY */
         memcpy(record + 44u, pattern, strlen(pattern) + 1u);
         if (!win_find_add(process, state, record)) {
+            win_find_destroy(state);
+            return XXEMUL_STATUS_OK;
+        }
+    } else if (image) {
+        if (!win_find_collect_fat(process, image, image_relative, pattern, state)) {
             win_find_destroy(state);
             return XXEMUL_STATUS_OK;
         }
@@ -16317,8 +16547,14 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         return win_temp_call(process, name, arg, result);
     if (strcmp(name, "DeleteFileA") == 0 || strcmp(name, "DeleteFileW") == 0) {
         char host[2048];
+        const char *relative = NULL;
+        struct xxemul_fat *image = NULL;
         if (!arg[0] || !win_guest_string(process, arg[0], text, sizeof(text), win_suffix(name, "W"))) {
             process->last_error = 998u;
+        } else if ((image = win_drive_image(process, text, &relative)) != NULL) {
+            uint16_t ferr = xxemul_fat_unlink(image, relative);
+            if (ferr) process->last_error = win_fat_last_error(ferr);
+            else *result = 1u;
         } else if (!win_guest_path(process, text, host, sizeof(host)) || win_equal(host, process->program_path)) {
             process->last_error = 5u;
         } else if (!xx_io_file_exists_a(host)) {
@@ -16331,8 +16567,16 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
     }
     if (strcmp(name, "SetFileAttributesA") == 0 || strcmp(name, "SetFileAttributesW") == 0) {
         uint32_t error;
+        const char *relative = NULL;
+        struct xxemul_fat *image = NULL;
         if (!arg[0] || !win_guest_string(process, arg[0], text, sizeof(text), win_suffix(name, "W"))) {
             process->last_error = 998u;
+            return XXEMUL_STATUS_OK;
+        }
+        if ((image = win_drive_image(process, text, &relative)) != NULL) {
+            uint16_t ferr = xxemul_fat_set_attributes(image, relative, (uint16_t)((uint32_t)arg[1] & 0x27u));
+            if (ferr) process->last_error = win_fat_last_error(ferr);
+            else *result = 1u;
             return XXEMUL_STATUS_OK;
         }
         error = win_set_file_attributes(process, text, (uint32_t)arg[1]);
@@ -16342,11 +16586,18 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
     }
     if (strcmp(name, "GetFileAttributesA") == 0 || strcmp(name, "GetFileAttributesW") == 0) {
         char host[2048];
+        const char *relative = NULL;
+        struct xxemul_fat *image = NULL;
         *result = UINT32_MAX;
         if (!arg[0] || !win_guest_string(process, arg[0], text, sizeof(text), win_suffix(name, "W"))) {
             process->last_error = 998u;
         } else if (win_module_file_at(process, text, NULL, 0u)) {
             *result = 1u; /* FILE_ATTRIBUTE_READONLY, not authentic vendor metadata. */
+        } else if ((image = win_drive_image(process, text, &relative)) != NULL) {
+            uint16_t attributes = 0u;
+            uint16_t ferr = xxemul_fat_get_attributes(image, relative, &attributes);
+            if (ferr) process->last_error = win_fat_last_error(ferr);
+            else *result = attributes ? (uint32_t)(attributes & 0x37u) : 0x80u;
         } else if (!win_guest_path(process, text, host, sizeof(host))) {
             process->last_error = 5u;
         } else {
@@ -16429,6 +16680,22 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
             !win_guest_string(process, arg[1], destination, sizeof(destination), wide)) {
             process->last_error = 998u;
             return XXEMUL_STATUS_OK;
+        }
+        {
+            const char *src_rel = NULL, *dst_rel = NULL;
+            struct xxemul_fat *src_image = win_drive_image(process, text, &src_rel);
+            struct xxemul_fat *dst_image = win_drive_image(process, destination, &dst_rel);
+            if (src_image || dst_image) {
+                /* FAT images only rename within the same volume; across volumes
+                 * (image<->host or two different images) Windows reports NOT_SAME_DEVICE. */
+                if (src_image != dst_image) process->last_error = 17u;
+                else {
+                    uint16_t ferr = xxemul_fat_rename(src_image, src_rel, dst_rel);
+                    if (ferr) process->last_error = (ferr == XXEMUL_FAT_ERR_FILE_EXISTS) ? 183u : win_fat_last_error(ferr);
+                    else *result = 1u;
+                }
+                return XXEMUL_STATUS_OK;
+            }
         }
         error = win_move_file(process, text, destination, flags);
         if (error) process->last_error = error;

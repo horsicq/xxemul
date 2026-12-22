@@ -82,7 +82,8 @@ bool directFile(const fs::path &path, const fs::path &parent)
 } // namespace
 
 bool CpmMachine::load(const fs::path &program, const fs::path &drive, const std::vector<std::string> &arguments,
-                      uint32_t cpu, xxemul_output_callback output, void *outputContext)
+                      uint32_t cpu, xxemul_output_callback output, void *outputContext,
+                      const std::string &imagePath, bool imageWritable)
 {
     cpu_.reset();
     error_.clear();
@@ -99,11 +100,26 @@ bool CpmMachine::load(const fs::path &program, const fs::path &drive, const std:
     output_ = output;
     outputContext_ = outputContext;
 
-    std::error_code ioError;
-    drive_ = fs::canonical(drive.empty() ? fs::path(".") : drive, ioError);
-    if (ioError || !fs::is_directory(drive_, ioError) || ioError) {
-        fail("Cannot open CP/M drive A directory");
-        return false;
+    image_.reset();
+    imageWritable_ = false;
+    if (!imagePath.empty()) {
+        /* Drive A: is served from a FAT disk image, not a host directory. */
+#ifdef _WIN32
+        xx_io_device *device = xx_io_file_open_w(fs::u8path(imagePath).c_str(), imageWritable ? "r+b" : "rb");
+#else
+        xx_io_device *device = xx_io_file_open(imagePath.c_str(), imageWritable ? "r+b" : "rb");
+#endif
+        if (!device) { fail("Cannot open CP/M disk image " + imagePath); return false; }
+        image_.reset(xxemul_fat_open(device, imageWritable ? 1 : 0));
+        if (!image_) { xx_io_close(device); fail("Cannot mount CP/M disk image (not a FAT volume) " + imagePath); return false; }
+        imageWritable_ = imageWritable;
+    } else {
+        std::error_code ioError;
+        drive_ = fs::canonical(drive.empty() ? fs::path(".") : drive, ioError);
+        if (ioError || !fs::is_directory(drive_, ioError) || ioError) {
+            fail("Cannot open CP/M drive A directory");
+            return false;
+        }
     }
 
     const auto image = openFile(program, "rb");
@@ -488,6 +504,10 @@ std::vector<CpmMachine::DirectoryFile> CpmMachine::files() const
 {
     std::vector<DirectoryFile> entries;
     if (user_ != 0) return entries;
+    if (image_) {
+        for (const auto &name : imageNames()) entries.push_back({name, {}});
+        return entries;
+    }
     std::error_code error;
     for (fs::directory_iterator item(drive_, error), end; !error && item != end; item.increment(error)) {
         const auto path = item->path();
@@ -532,14 +552,14 @@ uint16_t CpmMachine::findNext()
     while (searchPosition_ < search_.size()) {
         const auto &entry = search_[searchPosition_];
         std::error_code error;
-        if (!directFile(entry.path, drive_)) {
+        if (!image_ && !directFile(entry.path, drive_)) {
             ++searchPosition_;
             searchExtent_ = 0;
             continue;
         }
-        const auto bytes = fs::file_size(entry.path, error);
-        if (error) return fileError;
-        const auto records = recordsFor(bytes);
+        const int64_t bytes = image_ ? imageSize(entry.name) : static_cast<int64_t>(fs::file_size(entry.path, error));
+        if (bytes < 0 || error) return fileError;
+        const auto records = recordsFor(static_cast<uint64_t>(bytes));
         std::array<uint8_t, recordSize> directory;
         directory.fill(0xe5);
         Fcb extent{};
@@ -556,14 +576,48 @@ uint16_t CpmMachine::findNext()
     return fileError;
 }
 
-uint16_t CpmMachine::transferRecord(uint8_t function, const fs::path &file, Fcb &fcb)
+std::vector<CpmMachine::FileName> CpmMachine::imageNames() const
+{
+    std::vector<FileName> names;
+    if (user_ != 0 || !image_) return names;
+    xxemul_fat_dir *dir = nullptr;
+    if (xxemul_fat_opendir(image_.get(), "", &dir) != XXEMUL_FAT_OK) return names;
+    xxemul_fat_entry entry;
+    while (xxemul_fat_readdir(dir, &entry) == XXEMUL_FAT_OK) {
+        if (entry.attributes & (XXEMUL_FAT_ATTR_VOLUME | XXEMUL_FAT_ATTR_DIRECTORY)) continue;
+        if (entry.name[0] == '.') continue;
+        const auto name = parseName(std::string(entry.name));
+        if (validName(name, false)) names.push_back(name);
+    }
+    xxemul_fat_closedir(dir);
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+std::unique_ptr<xx_io_device, int (*)(xx_io_device *)> CpmMachine::imageOpen(const FileName &name, unsigned flags) const
+{
+    xxemul_fat_file *file = nullptr;
+    if (!image_ || xxemul_fat_file_open(image_.get(), formatName(name).c_str(), flags, &file) != XXEMUL_FAT_OK)
+        return {nullptr, xx_io_close};
+    return {xxemul_fat_file_as_io(file), xx_io_close};
+}
+
+int64_t CpmMachine::imageSize(const FileName &name) const
+{
+    xxemul_fat_entry entry;
+    if (!image_ || xxemul_fat_stat(image_.get(), formatName(name).c_str(), &entry) != XXEMUL_FAT_OK) return -1;
+    return static_cast<int64_t>(entry.size);
+}
+
+uint16_t CpmMachine::transferRecord(uint8_t function, const DirectoryFile &entryFile, Fcb &fcb)
 {
     const bool random = function >= 33;
     const bool writing = function == 21 || function == 34 || function == 40;
     const auto record = random ? uint32_t(fcb[33] | (fcb[34] << 8) | (fcb[35] << 16)) : sequentialRecord(fcb);
     if (record >= driveRecords) return random ? 6 : (writing ? 2 : 1);
     if (writing && readOnly_) return 2;
-    auto device = openFile(file, writing ? "r+b" : "rb");
+    auto device = image_ ? imageOpen(entryFile.name, writing ? (XXEMUL_FAT_O_READ | XXEMUL_FAT_O_WRITE) : XXEMUL_FAT_O_READ)
+                         : openFile(entryFile.path, writing ? "r+b" : "rb");
     if (!device) return fileError;
     const auto bytes = xx_io_total_size(device.get());
     const int64_t offset = int64_t(record) * recordSize;
@@ -630,7 +684,9 @@ uint16_t CpmMachine::fileCall(uint8_t function, uint16_t address)
         bool removed = false;
         for (const auto &entry : entries) {
             std::error_code error;
-            if (matches(name, entry.name) && directFile(entry.path, drive_) && fs::remove(entry.path, error)) removed = true;
+            if (!matches(name, entry.name)) continue;
+            if (image_) { if (xxemul_fat_unlink(image_.get(), formatName(entry.name).c_str()) == XXEMUL_FAT_OK) removed = true; }
+            else if (directFile(entry.path, drive_) && fs::remove(entry.path, error)) removed = true;
         }
         return removed ? 0 : fileError;
     }
@@ -638,18 +694,25 @@ uint16_t CpmMachine::fileCall(uint8_t function, uint16_t address)
     const auto entry = std::find_if(entries.begin(), entries.end(), [&](const auto &candidate) { return candidate.name == name; });
     if (function == 22) {
         if (readOnly_ || entry != entries.end()) return fileError;
-        auto device = openFile(drive_ / formatName(name), "wbx");
-        if (!device || xx_io_close(device.release()) != 0) return fileError;
+        if (image_) {
+            auto device = imageOpen(name, XXEMUL_FAT_O_READ | XXEMUL_FAT_O_WRITE | XXEMUL_FAT_O_CREATE | XXEMUL_FAT_O_EXCL);
+            if (!device || xx_io_close(device.release()) != 0) return fileError;
+        } else {
+            auto device = openFile(drive_ / formatName(name), "wbx");
+            if (!device || xx_io_close(device.release()) != 0) return fileError;
+        }
         std::fill(fcb.begin() + 12, fcb.begin() + 33, uint8_t{0});
         return write(address, fcb.data(), 33) ? 0 : fileError;
     }
-    if (entry == entries.end() || !directFile(entry->path, drive_)) return fileError;
+    if (entry == entries.end() || (!image_ && !directFile(entry->path, drive_))) return fileError;
     if (function == 16) return 0; // Every record is committed before the next BDOS call.
     if (function == 23) {
         const auto target = nameAt(17);
         if (readOnly_ || fcb[16] > 1 || !validName(target, false)) return fileError;
         if (target == name) return 0;
         if (std::any_of(entries.begin(), entries.end(), [&](const auto &file) { return file.name == target; })) return fileError;
+        if (image_)
+            return xxemul_fat_rename(image_.get(), formatName(name).c_str(), formatName(target).c_str()) == XXEMUL_FAT_OK ? 0 : fileError;
         const auto destination = drive_ / formatName(target);
 #ifdef _WIN32
         return xx_io_file_replace_w(entry->path.c_str(), destination.c_str(), false) ? 0 : fileError;
@@ -660,9 +723,9 @@ uint16_t CpmMachine::fileCall(uint8_t function, uint16_t address)
     if (function == 30) return fileError; // CP/M attributes are not stored by a host directory.
     if (function == 15 || function == 35) {
         std::error_code error;
-        const auto bytes = fs::file_size(entry->path, error);
-        if (error) return fileError;
-        const auto records = recordsFor(bytes);
+        const int64_t bytes = image_ ? imageSize(entry->name) : static_cast<int64_t>(fs::file_size(entry->path, error));
+        if (bytes < 0 || error) return fileError;
+        const auto records = recordsFor(static_cast<uint64_t>(bytes));
         if (function == 35) {
             fcb[33] = static_cast<uint8_t>(records);
             fcb[34] = static_cast<uint8_t>(records >> 8);
@@ -677,7 +740,7 @@ uint16_t CpmMachine::fileCall(uint8_t function, uint16_t address)
         setSequentialRecord(fcb, start, records);
         return write(address, fcb.data(), 33) ? 0 : fileError;
     }
-    const auto result = transferRecord(function, entry->path, fcb);
+    const auto result = transferRecord(function, *entry, fcb);
     if (result != 0) return result;
     return write(address, fcb.data(), size) ? 0 : fileError;
 }
@@ -722,7 +785,9 @@ xxemul_cpm *xxemul_cpm_create(const xxemul_cpm_config *config, xxemul_output_cal
         namespace fs = std::filesystem;
         const auto drive = config->working_directory ? fs::u8path(config->working_directory) : fs::path{};
         auto emulator = std::make_unique<xxemul_cpm>();
-        if (!emulator->machine.load(fs::u8path(config->program_path), drive, arguments, cpu, output, context)) {
+        const std::string imagePath = config->image_path ? config->image_path : std::string{};
+        if (!emulator->machine.load(fs::u8path(config->program_path), drive, arguments, cpu, output, context,
+                                    imagePath, config->image_writable != 0)) {
             cpm_set_error(error, errorSize, emulator->machine.error().c_str());
             return nullptr;
         }

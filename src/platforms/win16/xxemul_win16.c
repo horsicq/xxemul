@@ -6,6 +6,7 @@
 #include "xxemul_win16.h"
 #include "../xxemul_dos_fcb.h"
 #include "platforms/xxemul_host_path.h"
+#include "platforms/xxemul_fat.h"
 #include "xxemul_win16_dialogs.h"
 #include "xxemul_win16_hooks.h"
 
@@ -642,6 +643,7 @@ void xxemul_win16_destroy(xxemul_win16 *process)
     for (unsigned i = 0; i < WIN16_MAX_FILES; ++i) if (process->files[i]) xx_io_close(process->files[i]);
     win16_selfload_destroy(process);
     for (unsigned i = WIN16_BOOT_DRIVE + 1u; i < WIN16_DRIVE_COUNT; ++i) free(process->drive_roots[i]);
+    for (unsigned i = 0; i < WIN16_DRIVE_COUNT; ++i) if (process->drive_images[i]) xxemul_fat_close(process->drive_images[i]);
     xxemul_win16_resources_free(process->resources);
     free(process->imports);
     free(process->instance_prologues);
@@ -691,6 +693,39 @@ static const char *drive_root(const xxemul_win16 *process, unsigned drive)
     return process->drive_roots[drive];
 }
 
+/* The mounted FAT image for a drive letter index, or NULL for a host-dir drive. */
+static struct xxemul_fat *drive_image(const xxemul_win16 *process, unsigned drive)
+{
+    if (drive >= WIN16_DRIVE_COUNT) return NULL;
+    while (process->parent_task) process = process->parent_task;
+    return process->drive_images[drive];
+}
+
+/* Translate OpenFile/_lopen access to FAT open flags (mode bits 0..1; create). */
+static unsigned win16_fat_open_flags(uint16_t mode, int create)
+{
+    unsigned flags = XXEMUL_FAT_O_READ;
+    if ((mode & 3u) == 1u) flags = XXEMUL_FAT_O_WRITE;
+    else if ((mode & 3u) == 2u) flags = XXEMUL_FAT_O_READ | XXEMUL_FAT_O_WRITE;
+    if (create) flags |= XXEMUL_FAT_O_READ | XXEMUL_FAT_O_WRITE | XXEMUL_FAT_O_CREATE | XXEMUL_FAT_O_TRUNC;
+    return flags;
+}
+
+/* FAT error -> the DOS error number Win16 file services report. */
+static uint16_t win16_fat_error(uint16_t err)
+{
+    switch (err) {
+        case XXEMUL_FAT_OK: return 0u;
+        case XXEMUL_FAT_ERR_FILE_NOT_FOUND: return 2u;
+        case XXEMUL_FAT_ERR_PATH_NOT_FOUND: return 3u;
+        case XXEMUL_FAT_ERR_TOO_MANY_OPEN: return 4u;
+        case XXEMUL_FAT_ERR_WRITE_PROTECT: return 19u;
+        case XXEMUL_FAT_ERR_FILE_EXISTS: return 80u;
+        case XXEMUL_FAT_ERR_DISK_FULL: return 0x27u;
+        default: return 5u;
+    }
+}
+
 xxemul_status xxemul_win16_set_profile(xxemul *emulator, xxemul_win16_profile profile)
 {
     if (!emulator || emulator->in_step || (profile != XXEMUL_WIN16_PROFILE_WIN31 && profile != XXEMUL_WIN16_PROFILE_WIN95))
@@ -717,6 +752,24 @@ xxemul_status xxemul_win16_mount_drive(xxemul *emulator, char drive, const char 
     if (!root) return XXEMUL_STATUS_OUT_OF_MEMORY;
     memcpy(root, normalized, length);
     process->drive_roots[letter - 'A'] = root;
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_win16_mount_image(xxemul *emulator, char drive, const char *image_path, int writable)
+{
+    if (!emulator || !image_path || !*image_path || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    xxemul_win16 *process = emulator->win16;
+    if (!process) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    unsigned letter = upper((uint8_t)drive);
+    if (process->started || process->parent_task || letter < 'A' || letter > 'Z' ||
+        process->drive_roots[letter - 'A'] || process->drive_images[letter - 'A'])
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    xx_io_device *io = xxemul_host_file_open(image_path, writable ? "r+b" : "rb");
+    if (!io) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    struct xxemul_fat *image = xxemul_fat_open(io, writable);
+    if (!image) { xx_io_close(io); return XXEMUL_STATUS_INVALID_ARGUMENT; }
+    process->drive_images[letter - 'A'] = image;
+    process->drive_image_writable[letter - 'A'] = writable ? 1u : 0u;
     return XXEMUL_STATUS_OK;
 }
 
@@ -1112,8 +1165,13 @@ static xxemul_status win16_temp_file_name(const xxemul_win16 *process, const uin
 
 static uint16_t make_guest_directory(const xxemul_win16 *process, const char *path)
 {
-    char host[4096];
-    uint16_t error = win16_resolve_path(process, path, host, sizeof(host), 1);
+    char host[4096], normalized[WIN16_PATH_SIZE + 3u];
+    struct xxemul_fat *image;
+    uint16_t error = win16_absolute_path(process, path, normalized, sizeof(normalized));
+    if (error) return error;
+    image = drive_image(process, (unsigned)(normalized[0] - 'A'));
+    if (image) return win16_fat_error(xxemul_fat_mkdir(image, normalized + 3u));
+    error = resolve_absolute_path(process, normalized, host, sizeof(host), 1);
     if (error) return error;
     return xxemul_host_directory_create(host) == 0 ? 0u : 5u;
 }
@@ -1121,11 +1179,14 @@ static uint16_t make_guest_directory(const xxemul_win16 *process, const char *pa
 static uint16_t remove_guest_directory(const xxemul_win16 *process, const char *path)
 {
     char host[4096], normalized[WIN16_PATH_SIZE + 3u];
+    struct xxemul_fat *image;
     uint16_t error = win16_absolute_path(process, path, normalized, sizeof(normalized));
     if (error) return error;
     const char *directory = normalized + 3u;
     if (equal_name(directory, process->cwd[normalized[0] - 'A'])) return 0x10u;
     if (!*directory) return 5u;
+    image = drive_image(process, (unsigned)(normalized[0] - 'A'));
+    if (image) return win16_fat_error(xxemul_fat_rmdir(image, directory));
     error = resolve_absolute_path(process, normalized, host, sizeof(host), XXEMUL_HOST_RESOLVE_ENTRY);
     if (error) return error == 2u ? 3u : error;
     if (xxemul_host_path_kind(host) != 2) return 5u;
@@ -1145,16 +1206,39 @@ static uint16_t open_host_file(xxemul_win16 *process, const char *path, const ch
     return UINT16_MAX;
 }
 
+/* Store an already-open device in the Win16 file table, returning its handle. */
+static uint16_t win16_store_file(xxemul_win16 *process, xx_io_device *io, uint16_t *error)
+{
+    for (unsigned i = 3; i < WIN16_MAX_FILES; ++i) {
+        if (!process->files[i]) { process->files[i] = io; *error = 0u; return (uint16_t)i; }
+    }
+    *error = 4u;
+    return UINT16_MAX;
+}
+
 static uint16_t open_file(xxemul_win16 *process, uint32_t name, uint16_t mode, int create, uint16_t *error)
 {
     const char *guest = guest_string(process, name, NULL);
-    char path[4096];
-    *error = win16_resolve_path(process, guest, path, sizeof(path), create);
+    char normalized[WIN16_PATH_SIZE + 3u], path[4096];
+    *error = win16_absolute_path(process, guest, normalized, sizeof(normalized));
     if (*error) return UINT16_MAX;
     if ((!create && (mode & 3u) == 3u) || (create && (mode & ~UINT16_C(0x20)))) {
         *error = create ? 5u : 12u;
         return UINT16_MAX;
     }
+    struct xxemul_fat *image = drive_image(process, (unsigned)(normalized[0] - 'A'));
+    if (image) {
+        xxemul_fat_file *fat_file = NULL;
+        uint16_t ferr = xxemul_fat_file_open(image, normalized + 3u, win16_fat_open_flags(mode, create), &fat_file);
+        if (ferr) { *error = win16_fat_error(ferr); return UINT16_MAX; }
+        xx_io_device *io = xxemul_fat_file_as_io(fat_file);
+        if (!io) { xxemul_fat_file_close(fat_file); *error = 4u; return UINT16_MAX; }
+        uint16_t handle = win16_store_file(process, io, error);
+        if (handle == UINT16_MAX) xx_io_close(io);
+        return handle;
+    }
+    *error = resolve_absolute_path(process, normalized, path, sizeof(path), create);
+    if (*error) return UINT16_MAX;
     const char *access = create ? "w+b" : (mode & 3u) == 0u ? "rb" : "r+b";
     return open_host_file(process, path, access, error);
 }
@@ -1934,9 +2018,15 @@ static xxemul_status dos_service(xxemul_win16 *process)
         case 0x3f: result = (uint16_t)file_transfer(process, bx, ds_dx, cx, 0); break;
         case 0x40: result = (uint16_t)file_transfer(process, bx, ds_dx, cx, 1); break;
         case 0x41: {
-            char host[4096];
-            error = win16_resolve_path(process, guest_string(process, ds_dx, NULL), host, sizeof(host), 0);
-            if (!error && xxemul_host_file_remove(host) != 0) error = 5u;
+            char host[4096], normalized[WIN16_PATH_SIZE + 3u];
+            struct xxemul_fat *image = NULL;
+            error = win16_absolute_path(process, guest_string(process, ds_dx, NULL), normalized, sizeof(normalized));
+            if (!error && (image = drive_image(process, (unsigned)(normalized[0] - 'A'))) != NULL) {
+                error = win16_fat_error(xxemul_fat_unlink(image, normalized + 3u));
+            } else if (!error) {
+                error = resolve_absolute_path(process, normalized, host, sizeof(host), 0);
+                if (!error && xxemul_host_file_remove(host) != 0) error = 5u;
+            }
             result = error ? UINT16_MAX : 0u;
             break;
         }
@@ -1952,11 +2042,20 @@ static xxemul_status dos_service(xxemul_win16 *process)
             unsigned subfunction = ax & 0xffu;
             if (subfunction > 1u) { error = 1u; result = UINT16_MAX; break; }
             char absolute[WIN16_PATH_SIZE + 3u], host[4096];
+            struct xxemul_fat *image = NULL;
             error = win16_absolute_path(process, guest_string(process, ds_dx, NULL), absolute, sizeof(absolute));
             if (!error && !absolute[3]) {
                 /* The virtual drive root is a directory and has no writable DOS entry. */
                 if (subfunction) error = 5u;
                 else cx = 0x10u;
+            } else if (!error && (image = drive_image(process, (unsigned)(absolute[0] - 'A'))) != NULL) {
+                if (subfunction) {
+                    error = win16_fat_error(xxemul_fat_set_attributes(image, absolute + 3u, (uint16_t)(cx & 0x27u)));
+                } else {
+                    uint16_t attrs = 0u;
+                    error = win16_fat_error(xxemul_fat_get_attributes(image, absolute + 3u, &attrs));
+                    if (!error) cx = attrs;
+                }
             } else if (!error) {
                 error = resolve_absolute_path(process, absolute, host, sizeof(host), XXEMUL_HOST_RESOLVE_ENTRY);
                 if (!error && !xxemul_host_file_dos_attributes(host, &cx, subfunction == 1u)) error = 5u;
@@ -2004,12 +2103,17 @@ static xxemul_status dos_service(xxemul_win16 *process)
             uint32_t es_di = far_pointer(state->segment[XXEMUL_X86_ES], (uint16_t)state->gpr[XXEMUL_X86_RDI]);
             char source[4096], target[4096];
             char source_path[WIN16_PATH_SIZE + 3u], target_path[WIN16_PATH_SIZE + 3u];
+            struct xxemul_fat *image = NULL;
             error = win16_absolute_path(process, guest_string(process, ds_dx, NULL), source_path, sizeof(source_path));
-            if (!error) error = resolve_absolute_path(process, source_path, source, sizeof(source), 0);
             if (!error) error = win16_absolute_path(process, guest_string(process, es_di, NULL), target_path, sizeof(target_path));
             if (!error && source_path[0] != target_path[0]) error = 17u;
-            if (!error) error = resolve_absolute_path(process, target_path, target, sizeof(target), 1);
-            if (!error && (xxemul_host_path_kind(target) != 0 || xxemul_host_file_rename(source, target) != 0)) error = 5u;
+            if (!error && (image = drive_image(process, (unsigned)(source_path[0] - 'A'))) != NULL) {
+                error = win16_fat_error(xxemul_fat_rename(image, source_path + 3u, target_path + 3u));
+            } else if (!error) {
+                error = resolve_absolute_path(process, source_path, source, sizeof(source), 0);
+                if (!error) error = resolve_absolute_path(process, target_path, target, sizeof(target), 1);
+                if (!error && (xxemul_host_path_kind(target) != 0 || xxemul_host_file_rename(source, target) != 0)) error = 5u;
+            }
             result = error ? UINT16_MAX : 0u;
             break;
         }

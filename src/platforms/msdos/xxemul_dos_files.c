@@ -7,6 +7,7 @@
 
 #include "xxemul_dos_files.h"
 #include "platforms/xxemul_host_path.h"
+#include "platforms/xxemul_fat.h"
 #include "xxemul_internal.h"
 
 #include <ctype.h>
@@ -128,6 +129,10 @@ typedef struct dos_parent {
 typedef struct dos_drive {
     char root[DOS_MAX_PATH];
     char directory[DOS_CURRENT_DIRECTORY_SIZE];
+    /* When set, this letter is a mounted FAT disk image: file access goes
+     * through the FAT driver rather than a host directory (root is empty). */
+    xxemul_fat *image;
+    uint8_t image_writable;
 } dos_drive;
 
 typedef struct dos_session {
@@ -367,7 +372,9 @@ static unsigned dos_drive_index(unsigned char letter)
 
 static int dos_drive_mounted(const dos_session *session, unsigned drive)
 {
-    return drive < DOS_DRIVE_COUNT && (session ? session->drives[drive].root[0] != '\0' : drive == DOS_WORKDIR_DRIVE);
+    return drive < DOS_DRIVE_COUNT && (session ? (session->drives[drive].root[0] != '\0' ||
+                                                   session->drives[drive].image != NULL)
+                                                : drive == DOS_WORKDIR_DRIVE);
 }
 
 static uint16_t dos_drive_path(const dos_session *session, const char *guest, unsigned *drive,
@@ -431,6 +438,50 @@ static uint16_t dos_resolve(const dos_session *session, const char *guest, char 
 
 static void dos_sft_update(xxemul *emulator, const dos_session *session, uint16_t handle);
 
+/* The mounted FAT image for a drive, or NULL when the drive is a host directory. */
+static xxemul_fat *dos_drive_image(const dos_session *session, unsigned drive)
+{
+    return (session && drive < DOS_DRIVE_COUNT) ? session->drives[drive].image : NULL;
+}
+
+/* The FAT file wrapped inside an image-backed handle's device, or NULL. */
+static xxemul_fat_file *dos_handle_fat_file(const dos_session *session, uint16_t handle)
+{
+    if (!session || handle >= DOS_MAX_HANDLES) return NULL;
+    if (!dos_drive_image(session, session->handles[handle].drive)) return NULL;
+    if (!session->handles[handle].device || session->handles[handle].standard) return NULL;
+    return (xxemul_fat_file *)session->handles[handle].device->priv;
+}
+
+/* Translate a DOS 3Dh access / 3Ch,5Bh,6Ch create mode to FAT open flags. */
+static unsigned dos_fat_open_flags(uint8_t access, int creating)
+{
+    unsigned flags = XXEMUL_FAT_O_READ;
+    if (access == 1u) flags = XXEMUL_FAT_O_WRITE;
+    else if (access == 2u) flags = XXEMUL_FAT_O_READ | XXEMUL_FAT_O_WRITE;
+    if (creating) {
+        flags |= XXEMUL_FAT_O_READ | XXEMUL_FAT_O_WRITE | XXEMUL_FAT_O_CREATE;
+        flags |= (creating == 3) ? XXEMUL_FAT_O_EXCL : XXEMUL_FAT_O_TRUNC;
+    }
+    return flags;
+}
+
+/* Map a FAT error code to the DOS INT 21h error number the caller returns. */
+static uint16_t dos_fat_error(uint16_t err)
+{
+    switch (err) {
+        case XXEMUL_FAT_OK: return 0u;
+        case XXEMUL_FAT_ERR_FILE_NOT_FOUND: return 2u;
+        case XXEMUL_FAT_ERR_PATH_NOT_FOUND: return 3u;
+        case XXEMUL_FAT_ERR_TOO_MANY_OPEN: return 4u;
+        case XXEMUL_FAT_ERR_ACCESS_DENIED: return 5u;
+        case XXEMUL_FAT_ERR_WRITE_PROTECT: return 19u;
+        case XXEMUL_FAT_ERR_FILE_EXISTS: return 80u;
+        case XXEMUL_FAT_ERR_DISK_FULL: return 0x27u;
+        default: return 5u;
+    }
+}
+
 static uint16_t dos_character_device(const char *relative)
 {
     const char *separator = strrchr(relative, '\\');
@@ -472,7 +523,8 @@ static uint16_t dos_open_file_path(xxemul *emulator, dos_session *session, const
     if (error) return error;
     device_info = dos_character_device(relative);
     if (device_info && creating == 3) return 80u;
-    if (!device_info) {
+    xxemul_fat *image = device_info ? NULL : dos_drive_image(session, drive);
+    if (!device_info && !image) {
         error = xxemul_host_resolve(session->drives[drive].root, relative, host, sizeof(host), creating);
         if (error) return error;
     }
@@ -485,6 +537,17 @@ static uint16_t dos_open_file_path(xxemul *emulator, dos_session *session, const
          * Printer output is discarded when there is no attached printer. */
         device = xx_io_mem_open_ro("", 0u);
         if (!device) return 8u;
+    } else if (image) {
+        /* A mounted FAT disk image: open through the FAT driver and wrap the
+         * file as an xx_io_device so the handle machinery below is unchanged. */
+        xxemul_fat_file *fat_file = NULL;
+        uint16_t fat_err = xxemul_fat_file_open(image, relative, dos_fat_open_flags(access, creating), &fat_file);
+        if (fat_err) return dos_fat_error(fat_err);
+        device = xxemul_fat_file_as_io(fat_file);
+        if (!device) { xxemul_fat_file_close(fat_file); return 8u; }
+        saved_path = (char *)malloc(strlen(relative) + 1u);
+        if (!saved_path) { xx_io_close(device); return 8u; }
+        memcpy(saved_path, relative, strlen(relative) + 1u);
     } else {
         saved_path = (char *)malloc(strlen(host) + 1u);
         if (!saved_path) return 8u;
@@ -504,7 +567,7 @@ static uint16_t dos_open_file_path(xxemul *emulator, dos_session *session, const
     session->handles[handle].sft = (uint8_t)sft;
     session->handles[handle].drive = (uint8_t)drive;
     session->handles[handle].owner = emulator->psp_segment;
-    if (creating && !device_info) dos_forget_temp_attributes(session, host);
+    if (creating && !device_info && !image) dos_forget_temp_attributes(session, host);
     dos_set_jft_entry(emulator, handle, (uint8_t)sft);
     dos_sft_update(emulator, session, handle);
     dos_result(emulator, handle, 0);
@@ -996,8 +1059,20 @@ static uint16_t dos_file_attributes(xxemul *emulator, const dos_session *session
 
     if (session == NULL || !dos_guest_name(emulator, guest, sizeof(guest))) return 3u;
     if ((uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX] != 0u) return 1u;
-    error = dos_resolve(session, guest, host, sizeof(host), XXEMUL_HOST_RESOLVE_ENTRY);
+    unsigned adrive;
+    char arel[DOS_MAX_GUEST_PATH];
+    error = dos_drive_path(session, guest, &adrive, arel, sizeof(arel));
     if (error != 0u) return error;
+    xxemul_fat *aimage = dos_drive_image(session, adrive);
+    if (aimage) {
+        uint16_t attr = 0u;
+        uint16_t ferr = xxemul_fat_get_attributes(aimage, arel, &attr);
+        if (ferr) return dos_fat_error(ferr);
+        emulator->x86.gpr[XXEMUL_X86_RCX] = (emulator->x86.gpr[XXEMUL_X86_RCX] & ~UINT64_C(0xffff)) | attr;
+        dos_result(emulator, 0u, 0);
+        return 0u;
+    }
+    if (xxemul_host_resolve(session->drives[adrive].root, arel, host, sizeof(host), XXEMUL_HOST_RESOLVE_ENTRY)) return 3u;
     if (!dos_metadata(session, host, &metadata)) return 5u;
     emulator->x86.gpr[XXEMUL_X86_RCX] = (emulator->x86.gpr[XXEMUL_X86_RCX] & ~UINT64_C(0xffff)) | metadata.attributes;
     dos_result(emulator, 0u, 0);
@@ -1013,9 +1088,21 @@ static uint16_t dos_delete_file(xxemul *emulator, dos_session *session)
     if (session == NULL || !dos_guest_name(emulator, guest, sizeof(guest))) {
         return 3u;
     }
-    error = dos_resolve(session, guest, host, sizeof(host), 0);
+    unsigned ddrive;
+    char drel[DOS_MAX_GUEST_PATH];
+    error = dos_drive_path(session, guest, &ddrive, drel, sizeof(drel));
     if (error != 0u) {
         return error;
+    }
+    xxemul_fat *dimage = dos_drive_image(session, ddrive);
+    if (dimage) {
+        uint16_t ferr = xxemul_fat_unlink(dimage, drel);
+        if (ferr) return dos_fat_error(ferr);
+        dos_result(emulator, 0u, 0);
+        return 0u;
+    }
+    if (xxemul_host_resolve(session->drives[ddrive].root, drel, host, sizeof(host), 0)) {
+        return 3u;
     }
     if (xxemul_host_file_remove(host) != 0) {
         return errno == ENOENT ? 2u : 5u;
@@ -1057,6 +1144,32 @@ static uint16_t dos_search_add(const dos_session *session, dos_search *search, c
     xxemul_dos_write_word(record + 0x18u, metadata.date);
     for (i = 0; i < 4u; ++i) record[0x1au + i] = (uint8_t)(metadata.size >> (8u * i));
     for (i = 0; name[i]; ++i) record[0x1eu + i] = (uint8_t)toupper((unsigned char)name[i]);
+    memcpy(search->records[search->count++], record, sizeof(record));
+    return 0u;
+}
+
+/* The FAT-image counterpart of dos_search_add: build a find record straight
+ * from a FAT directory entry, applying the same 8.3 pattern and attribute mask. */
+static uint16_t dos_search_add_fat(dos_search *search, const xxemul_fat_entry *entry,
+                                   const uint8_t pattern[11], uint16_t attributes)
+{
+    uint8_t fields[11], record[43] = {0};
+    uint8_t(*grown)[43];
+    size_t i;
+    if (!xxemul_host_dos_short_pattern(entry->name, fields, 0)) return 0u;
+    for (i = 0; i < 11u; ++i)
+        if (pattern[i] != '?' && pattern[i] != fields[i]) return 0u;
+    if ((entry->attributes & (2u | 4u | 0x10u) & ~attributes) != 0u ||
+        (((attributes & 0xffu) & ~(1u | 0x20u | 0x40u)) == 8u)) return 0u;
+    if (search->count == DOS_MAX_SEARCH_RESULTS) return 8u;
+    grown = (uint8_t(*)[43])realloc(search->records, (search->count + 1u) * sizeof(record));
+    if (!grown) return 8u;
+    search->records = grown;
+    record[0x15u] = (uint8_t)entry->attributes;
+    xxemul_dos_write_word(record + 0x16u, entry->dos_time);
+    xxemul_dos_write_word(record + 0x18u, entry->dos_date);
+    for (i = 0; i < 4u; ++i) record[0x1au + i] = (uint8_t)(entry->size >> (8u * i));
+    for (i = 0; entry->name[i]; ++i) record[0x1eu + i] = (uint8_t)toupper((unsigned char)entry->name[i]);
     memcpy(search->records[search->count++], record, sizeof(record));
     return 0u;
 }
@@ -1106,43 +1219,59 @@ static uint16_t dos_find_first(xxemul *emulator, dos_session *session)
     for (cursor = guest; *cursor; ++cursor)
         if (*cursor == '/' || *cursor == '\\' || *cursor == ':') name = cursor + 1;
     if (!xxemul_host_dos_short_pattern(name, pattern, 1)) return 3u;
-    if (name == guest) error = dos_resolve(session, "", directory, sizeof(directory), 2);
+    char reldir[DOS_MAX_GUEST_PATH];
+    unsigned fdrive;
+    if (name == guest) error = dos_drive_path(session, "", &fdrive, reldir, sizeof(reldir));
     else {
         *name = '\0';
-        error = dos_resolve(session, guest, directory, sizeof(directory), 2);
+        error = dos_drive_path(session, guest, &fdrive, reldir, sizeof(reldir));
     }
     if (error) return error;
+    xxemul_fat *fimage = dos_drive_image(session, fdrive);
     search = (dos_search *)calloc(1u, sizeof(*search));
     if (!search) return 8u;
     search->dta = dta;
-#if defined(_WIN32)
-    {
-        WIN32_FIND_DATAA data;
-        HANDLE handle;
-        char wildcard[DOS_MAX_PATH];
-        if (snprintf(wildcard, sizeof(wildcard), "%s/*", directory) >= (int)sizeof(wildcard)) error = 3u;
+    if (fimage) {
+        /* Enumerate the image directory through the FAT driver. */
+        xxemul_fat_dir *fdir = NULL;
+        uint16_t ferr = xxemul_fat_opendir(fimage, reldir, &fdir);
+        if (ferr) error = dos_fat_error(ferr);
         else {
-            handle = FindFirstFileA(wildcard, &data);
-            if (handle == INVALID_HANDLE_VALUE) error = 18u;
+            xxemul_fat_entry fentry;
+            while (!error && xxemul_fat_readdir(fdir, &fentry) == XXEMUL_FAT_OK)
+                error = dos_search_add_fat(search, &fentry, pattern, attributes);
+            xxemul_fat_closedir(fdir);
+        }
+    } else if ((error = xxemul_host_resolve(session->drives[fdrive].root, reldir, directory, sizeof(directory), 2)) == 0u) {
+#if defined(_WIN32)
+        {
+            WIN32_FIND_DATAA data;
+            HANDLE handle;
+            char wildcard[DOS_MAX_PATH];
+            if (snprintf(wildcard, sizeof(wildcard), "%s/*", directory) >= (int)sizeof(wildcard)) error = 3u;
             else {
-                do {
-                    error = dos_search_add(session, search, directory, data.cFileName, pattern, attributes);
-                } while (!error && FindNextFileA(handle, &data));
-                FindClose(handle);
+                handle = FindFirstFileA(wildcard, &data);
+                if (handle == INVALID_HANDLE_VALUE) error = 18u;
+                else {
+                    do {
+                        error = dos_search_add(session, search, directory, data.cFileName, pattern, attributes);
+                    } while (!error && FindNextFileA(handle, &data));
+                    FindClose(handle);
+                }
             }
         }
-    }
 #else
-    {
-        DIR *handle = opendir(directory);
-        struct dirent *entry;
-        if (!handle) error = 3u;
-        else {
-            while (!error && (entry = readdir(handle)) != NULL) error = dos_search_add(session, search, directory, entry->d_name, pattern, attributes);
-            closedir(handle);
+        {
+            DIR *handle = opendir(directory);
+            struct dirent *entry;
+            if (!handle) error = 3u;
+            else {
+                while (!error && (entry = readdir(handle)) != NULL) error = dos_search_add(session, search, directory, entry->d_name, pattern, attributes);
+                closedir(handle);
+            }
         }
-    }
 #endif
+    }
     if (!error && !search->count) error = 18u;
     if (error) {
         free(search->records);
@@ -1167,6 +1296,20 @@ static uint16_t dos_rename_file(xxemul *emulator, dos_session *session)
     if (!session || !dos_guest_name(emulator, source, sizeof(source)) ||
         !dos_guest_name_segment(emulator, emulator->x86.segment[XXEMUL_X86_ES], (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDI], destination, sizeof(destination)))
         return 3u;
+    {
+        /* A mounted FAT image renames through the FAT driver. */
+        unsigned sdrv, ddrv;
+        char srel[DOS_MAX_GUEST_PATH], drel[DOS_MAX_GUEST_PATH];
+        if (!dos_drive_path(session, source, &sdrv, srel, sizeof(srel)) &&
+            !dos_drive_path(session, destination, &ddrv, drel, sizeof(drel)) &&
+            dos_drive_image(session, sdrv)) {
+            if (sdrv != ddrv) return 17u;
+            uint16_t ferr = xxemul_fat_rename(dos_drive_image(session, sdrv), srel, drel);
+            if (ferr) return dos_fat_error(ferr);
+            dos_result(emulator, 0u, 0);
+            return 0u;
+        }
+    }
     error = dos_resolve_drive(session, source, old_path, sizeof(old_path), 0, &source_drive);
     if (error) return error;
     error = dos_resolve_drive(session, destination, new_path, sizeof(new_path), 1, &destination_drive);
@@ -1544,6 +1687,27 @@ xxemul_status xxemul_dos_files_mount(xxemul *emulator, char letter, const char *
     return XXEMUL_STATUS_OK;
 }
 
+xxemul_status xxemul_dos_files_mount_image(xxemul *emulator, char letter, const char *image_path, int writable)
+{
+    unsigned drive = dos_drive_index((unsigned char)letter);
+    if (drive >= DOS_DRIVE_COUNT || !image_path || !image_path[0]) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    xx_io_device *io = xxemul_host_file_open(image_path, writable ? "r+b" : "rb");
+    if (!io) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    xxemul_fat *image = xxemul_fat_open(io, writable);
+    if (!image) { xx_io_close(io); return XXEMUL_STATUS_INVALID_ARGUMENT; }
+    dos_lock();
+    dos_session *session = dos_find(emulator);
+    if (!session || dos_drive_mounted(session, drive)) {
+        dos_unlock();
+        xxemul_fat_close(image); /* also closes io */
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    }
+    session->drives[drive].image = image;
+    session->drives[drive].image_writable = writable ? 1u : 0u;
+    dos_unlock();
+    return XXEMUL_STATUS_OK;
+}
+
 uint16_t xxemul_dos_files_truename(xxemul *emulator, const char *guest, char *result, size_t capacity, size_t *result_size)
 {
     unsigned drive;
@@ -1665,6 +1829,12 @@ void xxemul_dos_files_stop(xxemul *emulator)
         dos_temp_attributes *entry = session->temp_attributes;
         session->temp_attributes = entry->next;
         free(entry);
+    }
+    for (index = 0u; index < DOS_DRIVE_COUNT; ++index) {
+        if (session->drives[index].image) {
+            xxemul_fat_close(session->drives[index].image);
+            session->drives[index].image = NULL;
+        }
     }
     free(session);
 }
@@ -1808,7 +1978,23 @@ int xxemul_dos_files_drive_space(xxemul *emulator, uint8_t one_based_drive, uint
     dos_lock();
     const dos_session *session = dos_find(emulator);
     unsigned drive = dos_service_drive(session, one_based_drive);
-    int success = session && dos_drive_mounted(session, drive) && xxemul_host_dos_drive_space(session->drives[drive].root, available, total);
+    int success = 0;
+    if (session && dos_drive_mounted(session, drive)) {
+        xxemul_fat *image = dos_drive_image(session, drive);
+        if (image) {
+            /* Report in the 4096-byte clusters the 0x36 handler advertises
+             * (AX=8 sectors/cluster, CX=512 bytes/sector). */
+            uint64_t free_bytes = 0u, total_bytes = 0u;
+            if (xxemul_fat_space(image, &free_bytes, &total_bytes, NULL, NULL, NULL) == XXEMUL_FAT_OK) {
+                uint64_t a = free_bytes / 4096u, t = total_bytes / 4096u;
+                *available = a > 0xffffu ? 0xffffu : (uint16_t)a;
+                *total = t > 0xffffu ? 0xffffu : (uint16_t)t;
+                success = 1;
+            }
+        } else {
+            success = xxemul_host_dos_drive_space(session->drives[drive].root, available, total);
+        }
+    }
     dos_unlock();
     return success;
 }
@@ -2748,8 +2934,18 @@ static uint16_t dos_make_directory(xxemul *emulator, const dos_session *session)
     uint16_t error;
 
     if (!dos_guest_name(emulator, guest, sizeof(guest))) return 3u;
-    error = dos_resolve(session, guest, host, sizeof(host), 1);
+    unsigned mdrive;
+    char mrel[DOS_MAX_GUEST_PATH];
+    error = dos_drive_path(session, guest, &mdrive, mrel, sizeof(mrel));
     if (error) return error;
+    xxemul_fat *mimage = dos_drive_image(session, mdrive);
+    if (mimage) {
+        uint16_t ferr = xxemul_fat_mkdir(mimage, mrel);
+        if (ferr) return dos_fat_error(ferr);
+        dos_result(emulator, 0u, 0);
+        return 0u;
+    }
+    if (xxemul_host_resolve(session->drives[mdrive].root, mrel, host, sizeof(host), 1)) return 3u;
     if (xxemul_host_directory_create(host) != 0) return errno == ENOENT ? 3u : 5u;
     dos_result(emulator, 0u, 0);
     return 0u;
@@ -2762,7 +2958,18 @@ static uint16_t dos_change_directory(xxemul *emulator, dos_session *session)
     if (!session || !dos_guest_name(emulator, guest, sizeof(guest)) || !guest[0]) return 3u;
     uint16_t error = dos_drive_path(session, guest, &drive, relative, sizeof(relative));
     if (error) return error;
-    if (xxemul_host_resolve(session->drives[drive].root, relative, host, sizeof(host), 2)) return 3u;
+    xxemul_fat *cimage = dos_drive_image(session, drive);
+    if (cimage) {
+        /* The target must exist and be a directory on the image. */
+        if (relative[0]) {
+            xxemul_fat_entry centry;
+            uint16_t ferr = xxemul_fat_stat(cimage, relative, &centry);
+            if (ferr) return dos_fat_error(ferr);
+            if (!(centry.attributes & XXEMUL_FAT_ATTR_DIRECTORY)) return 3u;
+        }
+    } else if (xxemul_host_resolve(session->drives[drive].root, relative, host, sizeof(host), 2)) {
+        return 3u;
+    }
     memcpy(session->drives[drive].directory, relative, strlen(relative) + 1u);
     emulator->x86.flags &= ~DOS_CF;
     return 0u;
@@ -2881,8 +3088,28 @@ xxemul_status xxemul_dos_files_interrupt(xxemul *emulator, uint8_t function)
             uint16_t handle = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX];
             dos_file_metadata metadata;
 
+            xxemul_fat_file *fat_file = dos_handle_fat_file(session, handle);
             if (session == NULL || handle < 5u || handle >= DOS_MAX_HANDLES || session->handles[handle].device == NULL) {
                 error = 6u;
+            } else if (fat_file) {
+                if (subfunction == 0u) {
+                    uint16_t fdate = 0u, ftime = 0u;
+                    uint16_t ferr = xxemul_fat_file_get_time(fat_file, &fdate, &ftime);
+                    if (ferr) error = dos_fat_error(ferr);
+                    else {
+                        xxemul_x86_set_reg16(emulator, XXEMUL_X86_RCX, ftime);
+                        xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, fdate);
+                        emulator->x86.flags &= ~DOS_CF;
+                        error = 0u;
+                    }
+                } else if (subfunction == 1u) {
+                    uint16_t ferr = xxemul_fat_file_set_time(fat_file, (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX],
+                                                             (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX]);
+                    if (ferr) error = dos_fat_error(ferr);
+                    else { emulator->x86.flags &= ~DOS_CF; error = 0u; }
+                } else {
+                    error = 1u;
+                }
             } else if (!session->handles[handle].host_path) {
                 error = 1u;
             } else if (subfunction == 0u && dos_metadata(session, session->handles[handle].host_path, &metadata)) {
