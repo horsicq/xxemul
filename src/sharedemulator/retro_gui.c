@@ -132,6 +132,7 @@ typedef struct retro_window {
     retro_worker worker;
 #endif
     int action, closed, paused, dirty, result, limit_reached;
+    int force_present; /* resize: re-push the current frame even if its generation is unchanged */
 } retro_window;
 
 static void guest_lock(retro_window *ui)
@@ -637,7 +638,14 @@ static void dispatch(xxwidgets_app *app, const xxwidgets_event *event, void *con
     if (event->type == XXWIDGETS_EVENT_CLOSE && event->widget == ui->window) {
         ui->closed = 1;
     } else if (event->type == XXWIDGETS_EVENT_RESIZE && event->widget == ui->window) {
-        if (ui->canvas && ui->status) place(ui);
+        if (ui->canvas && ui->status) {
+            place(ui);
+            /* The canvas changed size; re-push the current frame so a static
+             * screen (menu, config) repaints fully instead of leaving stale
+             * pixels from the old size (e.g. after toggling fullscreen). */
+            ui->dirty = 1;
+            ui->force_present = 1;
+        }
     } else if (ui->disasm_window && event->widget == ui->disasm_window) {
         if (event->type == XXWIDGETS_EVENT_CLOSE) ui->disasm_close = 1;
         else if (event->type == XXWIDGETS_EVENT_RESIZE && ui->disasm) {
@@ -753,16 +761,17 @@ static int refresh(retro_window *ui)
     xxemul_video_frame frame;
     unsigned width, height;
     guest_lock(ui);
-    if (!ui->dirty) {
+    if (!ui->dirty && !ui->force_present) {
         guest_unlock(ui);
         return 1;
     }
     int captured = read_frame(ui, &frame);
-    ui->dirty = ui->screen.dirty = 0;
+    int force = ui->force_present;
+    ui->dirty = ui->screen.dirty = ui->force_present = 0;
     /* The published frame belongs to the GUI; the worker only changes guest memory. */
     guest_unlock(ui);
     if (!captured) return 0;
-    if (frame.generation == ui->displayed_generation) return 1;
+    if (!force && frame.generation == ui->displayed_generation) return 1;
     if (!render_frame(ui, &frame, &width, &height)) return 0;
     uint32_t *pixel = ui->pixels;
     for (size_t i = 0; i < (size_t)width * height; ++i, ++pixel) {
@@ -1707,6 +1716,9 @@ int retro_gui_run(const retro_options *options)
     if (!rebuild_menu(&ui) && options->smoke) goto done;
     if (options->smoke && !smoke_check_controls(&ui)) goto done;
     if (options->smoke && !smoke_check_fullscreen(&ui)) goto done;
+    /* Marker (before the guest runs) so --smoke-test proves the fullscreen
+     * self-check passed even when the guest then blocks or fails to load. */
+    if (options->smoke) { fputs(CX_RETRO_NAME ": smoke-fullscreen OK\n", stderr); fflush(stderr); }
     xxwidgets_widget_set_enabled(ui.restart, ui.program.path != NULL);
     xxwidgets_widget_set_enabled(ui.pause, 0);
     xxwidgets_widget_set_enabled(ui.disasm_button, 0);

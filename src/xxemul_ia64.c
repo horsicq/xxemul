@@ -1,6 +1,6 @@
 /* Copyright (c) 2026 hors<horsicq@gmail.com> */
 #include "xxemul_internal.h"
-#include <cdisasm/cdisasm_ia64.h>
+#include "xxemul_ia64_frame.h"
 #include <string.h>
 
 xxemul_status xxemul_ia64_memory_step(xxemul *e, const cdisasm_ia64_instruction *ins, int *handled);
@@ -37,7 +37,7 @@ static const cdisasm_ia64_form *form_of(uint32_t id)
 static int operand_value(const xxemul *e, const cdisasm_ia64_operand *op, uint64_t *value)
 {
     if (op->kind == CDISASM_IA64_OP_IMMEDIATE) { *value = op->value; return 1; }
-    if (op->kind != CDISASM_IA64_OP_GR || op->value >= 32u + e->ia64.rse_sof) return 0;
+    if (op->kind != CDISASM_IA64_OP_GR || !xxemul_ia64_gr_in_frame(e->ia64.rse_sof, op->value)) return 0;
     *value = e->ia64.gr[op->value < 32u ? op->value : op->value + e->ia64.rse_base];
     return 1;
 }
@@ -92,7 +92,7 @@ static int independent_bundle(const xxemul *e, const cdisasm_ia64_bundle *bundle
         if (op->qp >= 16u) return 0;
         if (op->form_id == 682u) {
             if (op->operand_count != 3u || op->operand[0].kind != CDISASM_IA64_OP_BR || op->operand[0].value >= 8u ||
-                op->operand[1].kind != CDISASM_IA64_OP_GR || op->operand[1].value >= 32u + frame_size) return 0;
+                op->operand[1].kind != CDISASM_IA64_OP_GR || !xxemul_ia64_gr_in_frame(frame_size, op->operand[1].value)) return 0;
             reg = op->operand[0].value;
             if (br_writes[reg] || br_reads[reg]) return 0;
             br_writes[reg] = 1u;
@@ -109,7 +109,7 @@ static int independent_bundle(const xxemul *e, const cdisasm_ia64_bundle *bundle
             continue;
         }
         if (op->qp >= 16u || op->operand[0].kind != CDISASM_IA64_OP_GR ||
-            !(reg = op->operand[0].value) || reg >= 32u + frame_size)
+            !(reg = op->operand[0].value) || !xxemul_ia64_gr_in_frame(frame_size, reg))
             return 0;
         if (op->form_id == 1706u) {
             /* ar.pfs is independent of the other supported forms below. */
@@ -119,7 +119,7 @@ static int independent_bundle(const xxemul *e, const cdisasm_ia64_bundle *bundle
             br_reads[op->operand[1].value] = 1u;
         } else if (op->form_id == 727u) {
             if (++memory_count > 1u || op->operand_count != 2u || op->operand[1].kind != CDISASM_IA64_OP_MEMORY ||
-                op->operand[1].value >= 32u + frame_size) return 0;
+                !xxemul_ia64_gr_in_frame(frame_size, op->operand[1].value)) return 0;
             if (op->operand[1].value) reads[op->operand[1].value] = 1u;
         } else if (!arithmetic_form(op->form_id) || op->operand_count != 3u) return 0;
         if (writes[reg]) return 0;
@@ -128,7 +128,7 @@ static int independent_bundle(const xxemul *e, const cdisasm_ia64_bundle *bundle
         for (unsigned j = 1; j < 3; ++j) {
             if (op->operand[j].kind == CDISASM_IA64_OP_GR) {
                 reg = op->operand[j].value;
-                if (reg >= 32u + frame_size) return 0;
+                if (!xxemul_ia64_gr_in_frame(frame_size, reg)) return 0;
                 if (reg) reads[reg] = 1u;
             } else if (op->operand[j].kind != CDISASM_IA64_OP_IMMEDIATE) return 0;
         }
@@ -170,12 +170,12 @@ xxemul_status xxemul_ia64_step(xxemul *e, xxemul_step_info *info)
         if (ins->qp >= 16u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         if (!strcmp(form->name, "movl")) {
             if (ins->operand_count != 2u || ins->operand[0].kind != CDISASM_IA64_OP_GR ||
-                ins->operand[0].value >= 32u + e->ia64.rse_sof || ins->operand[1].kind != CDISASM_IA64_OP_IMMEDIATE)
+                !xxemul_ia64_gr_in_frame(e->ia64.rse_sof, ins->operand[0].value) || ins->operand[1].kind != CDISASM_IA64_OP_IMMEDIATE)
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             if ((e->ia64.predicates & (UINT64_C(1) << ins->qp)) && ins->operand[0].value)
                 e->ia64.gr[gr_index(e, ins->operand[0].value)] = ins->operand[1].value;
         } else if (arithmetic_form(ins->form_id)) {
-            if (ins->operand_count != 3u || ins->operand[0].kind != CDISASM_IA64_OP_GR || ins->operand[0].value >= 32u + e->ia64.rse_sof ||
+            if (ins->operand_count != 3u || ins->operand[0].kind != CDISASM_IA64_OP_GR || !xxemul_ia64_gr_in_frame(e->ia64.rse_sof, ins->operand[0].value) ||
                 !operand_value(e, &ins->operand[1], &left) || !operand_value(e, &ins->operand[2], &right))
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             if (!strcmp(form->name, "add") || !strcmp(form->name, "adds") || !strcmp(form->name, "addl")) value = left + right;
@@ -217,7 +217,7 @@ xxemul_status xxemul_ia64_step(xxemul *e, xxemul_step_info *info)
             if (e->ia64.predicates & (UINT64_C(1) << ins->qp)) e->ia64.br[ins->operand[0].value] = value;
         } else if (ins->form_id == 692u) {
             if (ins->operand_count != 2u || ins->operand[0].kind != CDISASM_IA64_OP_GR ||
-                ins->operand[0].value >= 32u + e->ia64.rse_sof || ins->operand[1].kind != CDISASM_IA64_OP_BR ||
+                !xxemul_ia64_gr_in_frame(e->ia64.rse_sof, ins->operand[0].value) || ins->operand[1].kind != CDISASM_IA64_OP_BR ||
                 ins->operand[1].value >= 8u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             if ((e->ia64.predicates & (UINT64_C(1) << ins->qp)) && ins->operand[0].value)
                 e->ia64.gr[gr_index(e, ins->operand[0].value)] = e->ia64.br[ins->operand[1].value];
@@ -229,7 +229,7 @@ xxemul_status xxemul_ia64_step(xxemul *e, xxemul_step_info *info)
                 ins->operand[1].kind != CDISASM_IA64_OP_AR || ins->operand[1].value != 64u ||
                 ins->operand[2].value || ins->operand[5].value) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             dest = ins->operand[0].value; sol = ins->operand[3].value; output = ins->operand[4].value;
-            if (!dest || sol > 96u || output > 96u - sol || sol + output > 96u - e->ia64.rse_base || dest >= 32u + sol + output)
+            if (!dest || sol > 96u || output > 96u - sol || sol + output > 96u - e->ia64.rse_base || !xxemul_ia64_gr_in_frame(sol + output, dest))
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             e->ia64.rse_sof = (uint8_t)(sol + output); e->ia64.rse_sol = (uint8_t)sol;
             e->ia64.gr[gr_index(e, dest)] = e->ia64.pfs;

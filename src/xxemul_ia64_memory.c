@@ -1,6 +1,6 @@
 /* Copyright (c) 2026 hors<horsicq@gmail.com> */
 #include "xxemul_internal.h"
-#include <cdisasm/cdisasm_ia64.h>
+#include "xxemul_ia64_frame.h"
 
 /* Non-updating IA-64 M1 loads and M4 stores. The 32-bit acquire/release
  * forms use the same ordered access in the single-threaded guest execution
@@ -33,8 +33,8 @@ xxemul_status xxemul_ia64_memory_step(xxemul *e, const cdisasm_ia64_instruction 
     value_operand = store ? 1u : 0u;
     if (ins->operand_count != (updating ? 3u : 2u) || ins->operand[memory_operand].kind != CDISASM_IA64_OP_MEMORY ||
         ins->operand[value_operand].kind != CDISASM_IA64_OP_GR ||
-        ins->operand[memory_operand].value >= 32u + e->ia64.rse_sof ||
-        ins->operand[value_operand].value >= 32u + e->ia64.rse_sof ||
+        !xxemul_ia64_gr_in_frame(e->ia64.rse_sof, ins->operand[memory_operand].value) ||
+        !xxemul_ia64_gr_in_frame(e->ia64.rse_sof, ins->operand[value_operand].value) ||
         (updating && (ins->operand[2].kind != CDISASM_IA64_OP_IMMEDIATE ||
                       !ins->operand[memory_operand].value ||
                       ins->operand[memory_operand].value == ins->operand[value_operand].value)))

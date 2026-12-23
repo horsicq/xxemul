@@ -43,6 +43,7 @@ xxemul *xxemul_image_allocate(xxemul_arch arch, xxemul_mode mode, uint64_t base,
 {
     uint64_t total;
     uint64_t extra = XXEMUL_IMAGE_STACK_SIZE;
+    int mips64 = mode == XXEMUL_MODE_MIPS64 || mode == XXEMUL_MODE_MIPS64_BE;
     uint64_t stack_top;
     xxemul *emulator;
 
@@ -54,7 +55,7 @@ xxemul *xxemul_image_allocate(xxemul_arch arch, xxemul_mode mode, uint64_t base,
     }
     total = image_span + extra;
     if (entry < base || entry >= base + image_span ||
-        ((mode == XXEMUL_MODE_X86_32 || mode == XXEMUL_MODE_ARM_A32 || mode == XXEMUL_MODE_ARM_T32 || arch == XXEMUL_ARCH_MIPS) && base + total > UINT32_MAX)) {
+        ((mode == XXEMUL_MODE_X86_32 || mode == XXEMUL_MODE_ARM_A32 || mode == XXEMUL_MODE_ARM_T32 || (arch == XXEMUL_ARCH_MIPS && !mips64)) && base + total > UINT32_MAX)) {
         *status = XXEMUL_STATUS_INVALID_IMAGE;
         return NULL;
     }
@@ -69,7 +70,7 @@ xxemul *xxemul_image_allocate(xxemul_arch arch, xxemul_mode mode, uint64_t base,
     }
     stack_top = (base + total) & ~UINT64_C(15);
     if (unix_stack) {
-        size_t word_size = (mode == XXEMUL_MODE_X86_64 || mode == XXEMUL_MODE_ARM_A64) ? 8u : 4u;
+        size_t word_size = (mode == XXEMUL_MODE_X86_64 || mode == XXEMUL_MODE_ARM_A64 || mips64) ? 8u : 4u;
         stack_top = (stack_top - 5u * word_size) & ~UINT64_C(15);
     }
     if (arch == XXEMUL_ARCH_X86) {
@@ -80,6 +81,9 @@ xxemul *xxemul_image_allocate(xxemul_arch arch, xxemul_mode mode, uint64_t base,
         emulator->ia64.ip = entry;
         emulator->ia64.gr[12] = stack_top;
         emulator->ia64.predicates = 1u;
+    } else if (arch == XXEMUL_ARCH_MIPS && mips64) {
+        emulator->mips64.pc = entry;
+        emulator->mips64.gpr[29] = stack_top;
     } else if (arch == XXEMUL_ARCH_MIPS) {
         emulator->mips.pc = (uint32_t)entry;
         emulator->mips.gpr[29] = (uint32_t)stack_top;
@@ -116,11 +120,15 @@ xxemul *xxemul_create_image(xxemul_image_format format, const void *image, size_
     return xxemul_create_image_at(format, image, image_size, 0, status);
 }
 
-xxemul *xxemul_create_image_at(xxemul_image_format format, const void *image, size_t image_size, uint64_t image_base, xxemul_status *status)
+static xxemul *create_image_from_source(xxemul_image_format format, const void *image, size_t image_size, uint64_t image_base,
+                                        const char *path, xxemul_status *status)
 {
     xx_io_device *io;
     xxemul *emulator;
     xxemul_status local_status;
+#if !XXEMUL_ENABLE_ELF
+    (void)path;
+#endif
 
     if (status == NULL) {
         status = &local_status;
@@ -171,7 +179,7 @@ xxemul *xxemul_create_image_at(xxemul_image_format format, const void *image, si
 #endif
 #if XXEMUL_ENABLE_ELF
         case XXEMUL_IMAGE_ELF32:
-        case XXEMUL_IMAGE_ELF64: emulator = xxemul_load_elf(format, (const uint8_t *)image, image_size, io, image_base, status); break;
+        case XXEMUL_IMAGE_ELF64: emulator = xxemul_load_elf(format, (const uint8_t *)image, image_size, io, image_base, path, status); break;
 #endif
 #if XXEMUL_ENABLE_DARWIN
         case XXEMUL_IMAGE_MACHO32:
@@ -181,6 +189,11 @@ xxemul *xxemul_create_image_at(xxemul_image_format format, const void *image, si
     }
     xx_io_close(io);
     return emulator;
+}
+
+xxemul *xxemul_create_image_at(xxemul_image_format format, const void *image, size_t image_size, uint64_t image_base, xxemul_status *status)
+{
+    return create_image_from_source(format, image, image_size, image_base, NULL, status);
 }
 
 xxemul *xxemul_create_image_file(xxemul_image_format format, const char *path, xxemul_status *status)
@@ -236,7 +249,7 @@ xxemul *xxemul_create_image_file_at(xxemul_image_format format, const char *path
         return NULL;
     }
     xx_io_close(io);
-    emulator = xxemul_create_image_at(format, image, (size_t)size, image_base, status);
+    emulator = create_image_from_source(format, image, (size_t)size, image_base, path, status);
     xx_mem_free(image);
     return emulator;
 }

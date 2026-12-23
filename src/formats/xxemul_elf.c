@@ -44,7 +44,11 @@ static int xxemul_elf_machine_mode(uint16_t machine, xxemul_image_format format,
     }
 }
 
-xxemul *xxemul_load_elf(xxemul_image_format format, const uint8_t *image, size_t image_size, xx_io_device *io, uint64_t image_base, xxemul_status *status)
+static int shared_mips_flags_valid(uint32_t flags, unsigned width);
+static uint64_t shared_word(const uint8_t *p, unsigned width, int big);
+static xxemul *arm_link_executable(const uint8_t *image, size_t size, const char *path, uint64_t entry, xxemul_mode mode, xxemul_status *status);
+
+xxemul *xxemul_load_elf(xxemul_image_format format, const uint8_t *image, size_t image_size, xx_io_device *io, uint64_t image_base, const char *path, xxemul_status *status)
 {
     xx_elf elf;
     xxemul *emulator = NULL;
@@ -54,7 +58,7 @@ xxemul *xxemul_load_elf(xxemul_image_format format, const uint8_t *image, size_t
     uint64_t base = UINT64_MAX;
     uint64_t end = 0u;
     uint64_t index;
-    int entry_mapped = 0;
+    int entry_mapped = 0, needs_libraries = 0;
 
     xx_elf_init(&elf, io, 0);
     *status = XXEMUL_STATUS_INVALID_IMAGE;
@@ -83,12 +87,14 @@ xxemul *xxemul_load_elf(xxemul_image_format format, const uint8_t *image, size_t
     }
     entry = xx_elf_get_entry_point(&elf);
     if (xx_elf_get_machine(&elf) == 8u && format == XXEMUL_IMAGE_ELF64) {
-        /* n64 shared objects use the bounded dynamic path above. The older
-         * executable allocator still supplies an o32 process image. */
-        *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
-        goto done;
-    }
-    if (xx_elf_get_machine(&elf) == 8u && format == XXEMUL_IMAGE_ELF32) {
+        int big = elf.data_encoding == XX_ELF_DATA_MSB;
+        if (image_size < 64u || !shared_mips_flags_valid((uint32_t)shared_word(image + 48, 4, big), 8u)) {
+            *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+            goto done;
+        }
+        arch = XXEMUL_ARCH_MIPS;
+        mode = big ? XXEMUL_MODE_MIPS64_BE : XXEMUL_MODE_MIPS64;
+    } else if (xx_elf_get_machine(&elf) == 8u && format == XXEMUL_IMAGE_ELF32) {
         uint32_t flags, isa, abi;
         int big = elf.data_encoding == XX_ELF_DATA_MSB;
         if (image_size < 52u) goto done;
@@ -115,6 +121,22 @@ xxemul *xxemul_load_elf(xxemul_image_format format, const uint8_t *image, size_t
         if (program == NULL) {
             goto done;
         }
+        /* The MIPS process loader has no guest interpreter or dynamic linker. */
+        if (arch == XXEMUL_ARCH_MIPS && (program->type == 2u || program->type == 3u)) {
+            *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+            goto done;
+        }
+        if (arch == XXEMUL_ARCH_ARM && path && program->type == 2u) { /* PT_DYNAMIC */
+            unsigned width = format == XXEMUL_IMAGE_ELF64 ? 8u : 4u;
+            uint64_t pos;
+            if (program->offset > image_size || program->file_size > image_size - program->offset ||
+                program->file_size % (2u * width) || program->file_size > 4096u * 2u * width) goto done;
+            for (pos = 0; pos < program->file_size; pos += 2u * width) {
+                uint64_t tag = shared_word(image + program->offset + pos, width, 0);
+                if (!tag) break;
+                if (tag == 1u) needs_libraries = 1; /* DT_NEEDED */
+            }
+        }
         if (program->type != XX_ELF_PROGRAM_LOAD) {
             continue;
         }
@@ -140,6 +162,10 @@ xxemul *xxemul_load_elf(xxemul_image_format format, const uint8_t *image, size_t
         }
     }
     if (base == UINT64_MAX || !entry_mapped) {
+        goto done;
+    }
+    if (needs_libraries) {
+        emulator = arm_link_executable(image, image_size, path, entry, mode, status);
         goto done;
     }
     base &= ~UINT64_C(0xfff);
@@ -210,6 +236,7 @@ struct xxemul_elf_shared {
     unsigned primary_stage;
     char primary_error[256];
     unsigned width, big_endian;
+    int executable;
     uint64_t mips_got, mips_got_size, mips_gotsym, mips_gp;
 };
 
@@ -336,7 +363,7 @@ static int shared_headers(shared_input *input, uint64_t *dynamic_address, uint64
     is64 = data[4] == 2;
     module->width = is64 ? 8u : 4u;
     module->big_endian = data[5] == 2;
-    if (input->size < (is64 ? 64u : 52u) || shared_u16(data + 16, module->big_endian) != 3 || shared_u32(data + 20, module->big_endian) != 1)
+    if (input->size < (is64 ? 64u : 52u) || shared_u16(data + 16, module->big_endian) != (module->executable ? 2 : 3) || shared_u32(data + 20, module->big_endian) != 1)
         return shared_fail(input, XXEMUL_STATUS_INVALID_IMAGE, "expected an ET_DYN shared ELF image");
     module->info.machine = shared_u16(data + 18, module->big_endian);
     if (!xxemul_elf_machine_mode(module->info.machine, is64 ? XXEMUL_IMAGE_ELF64 : XXEMUL_IMAGE_ELF32, &entry, &module->info.arch, &module->info.mode))
@@ -1228,6 +1255,96 @@ static int shared_initializers(shared_input *input, const shared_dynamic *dynami
     return 1;
 }
 
+/* Bind direct sibling libraries in guest memory only. Do not search host
+ * library paths, invoke a host linker or interpret arbitrary RUNPATHs. */
+typedef struct arm_link_context {
+    const char *path;
+    xxemul_elf_shared *libraries[8];
+    size_t count;
+} arm_link_context;
+
+static xxemul_status arm_resolve_import(void *opaque, xxemul *cpu, const xxemul_elf_shared_info *info, const char *name,
+                                        const char *version, int weak, uint64_t *address)
+{
+    arm_link_context *ctx = (arm_link_context *)opaque;
+    size_t i;
+    (void)cpu;
+    (void)info;
+    if (version) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    for (i = 0; i < ctx->count; ++i)
+        if (xxemul_elf_shared_find_export(ctx->libraries[i], name, address) == XXEMUL_STATUS_OK) return XXEMUL_STATUS_OK;
+    *address = 0;
+    return weak ? XXEMUL_STATUS_OK : XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+}
+
+static int arm_load_needed(shared_input *input, uint64_t address, uint64_t size)
+{
+    xxemul_elf_shared *main_image = input->module;
+    arm_link_context *ctx = (arm_link_context *)main_image->config.import_context;
+    const uint8_t *table = shared_raw(input, address, size);
+    const char *base = ctx->path, *p;
+    unsigned width = main_image->width;
+    uint64_t pos;
+    size_t used = 0;
+    for (p = ctx->path; *p; ++p) {
+        if (*p == '/') base = p + 1;
+#ifdef _WIN32
+        if (*p == '\\') base = p + 1;
+#endif
+    }
+    if (!table) return shared_fail(input, XXEMUL_STATUS_INVALID_IMAGE, "invalid dynamic table");
+    for (pos = 0; pos < size; pos += width * 2u) {
+        uint64_t tag = shared_word(table + pos, width, 0), offset;
+        char path[4096];
+        xx_io_device *io;
+        int64_t length;
+        uint8_t *data;
+        xxemul_elf_shared_config cfg = {0};
+        xxemul_elf_result result;
+        xxemul_elf_shared *lib;
+        const char *name;
+        size_t prefix = (size_t)(base - ctx->path);
+        if (!tag) break;
+        if (tag != 1) continue;
+        offset = shared_word(table + pos + width, width, 0);
+        if (offset >= main_image->string_size || !memchr(main_image->strings + offset, 0, main_image->string_size - offset))
+            return shared_fail(input, XXEMUL_STATUS_INVALID_IMAGE, "invalid DT_NEEDED offset");
+        name = main_image->strings + offset;
+        if (!*name || *name == '.' || strpbrk(name, "/\\:") || strlen(name) > 255 || prefix >= sizeof(path) - strlen(name) ||
+            ctx->count >= sizeof(ctx->libraries) / sizeof(ctx->libraries[0]))
+            return shared_fail(input, XXEMUL_STATUS_UNSUPPORTED_IMAGE, "unsupported dependency name or count");
+        memcpy(path, ctx->path, prefix);
+        memcpy(path + prefix, name, strlen(name) + 1);
+        io = xx_io_file_open(path, "rb");
+        if (!io) return shared_fail(input, XXEMUL_STATUS_IO_ERROR, "missing ELF dependency");
+        length = xx_io_total_size(io);
+        if (length <= 0 || length > 16 * 1024 * 1024) {
+            xx_io_close(io);
+            return shared_fail(input, XXEMUL_STATUS_INVALID_IMAGE, "invalid dependency size");
+        }
+        data = (uint8_t *)xx_mem_alloc((size_t)length);
+        if (!data || xx_io_read(io, data, (size_t)length) != length) {
+            xx_io_close(io);
+            xx_mem_free(data);
+            return shared_fail(input, XXEMUL_STATUS_IO_ERROR, "cannot read dependency");
+        }
+        xx_io_close(io);
+        cfg.load_bias = main_image->info.auxiliary_address + used;
+        cfg.max_memory_bytes = 16u * 1024u * 1024u;
+        cfg.stack_bytes = cfg.auxiliary_bytes = 4096;
+        lib = xxemul_elf_shared_create(data, (size_t)length, &cfg, &result);
+        xx_mem_free(data);
+        if (!lib) return shared_fail(input, result.status, "invalid dependency: %s", result.diagnostic);
+        ctx->libraries[ctx->count++] = lib;
+        if (lib->info.machine != main_image->info.machine || lib->initializer_count ||
+            lib->info.image_address != cfg.load_bias || lib->info.image_size > main_image->info.auxiliary_size - used)
+            return shared_fail(input, XXEMUL_STATUS_UNSUPPORTED_IMAGE, "incompatible dependency layout, CPU or constructor");
+        memcpy(main_image->emulator->region_data + main_image->info.image_size + used, lib->emulator->region_data, lib->info.image_size);
+        used += lib->info.image_size;
+    }
+    return 1;
+}
+
 static xxemul_elf_shared *shared_create(const void *image, size_t image_size, const xxemul_elf_shared_config *config, xxemul_elf_result *result, unsigned flags)
 {
     xxemul_elf_result local_result;
@@ -1249,6 +1366,7 @@ static xxemul_elf_shared *shared_create(const void *image, size_t image_size, co
         (void)snprintf(result->diagnostic, sizeof(result->diagnostic), "ELF module allocation failed");
         return NULL;
     }
+    module->executable = (flags & 4u) != 0;
     if (config) module->config = *config;
     if (!module->config.load_bias && !(flags & 1u)) module->config.load_bias = UINT64_C(0x10000000);
     if (!module->config.max_memory_bytes) module->config.max_memory_bytes = 64u * 1024u * 1024u;
@@ -1271,6 +1389,7 @@ static xxemul_elf_shared *shared_create(const void *image, size_t image_size, co
     if (!shared_headers(&input, &dynamic_address, &dynamic_size, &section_offset, &section_count, &section_entry) ||
         !shared_dynamic_info(&input, dynamic_address, dynamic_size, &dynamic) || !shared_symbols(&input, &dynamic, section_offset, section_count, section_entry))
         goto failed;
+    if (module->executable && !arm_load_needed(&input, dynamic_address, dynamic_size)) goto failed;
     if (dynamic.jump_size && dynamic.jump_kind != 7 && dynamic.jump_kind != 17) {
         shared_fail(&input, XXEMUL_STATUS_INVALID_IMAGE, "invalid DT_PLTREL kind");
         goto failed;
@@ -1738,4 +1857,34 @@ xxemul_status xxemul_elf_primary_after_step(xxemul *emulator, xxemul_status stat
 const char *xxemul_elf_primary_error(const xxemul *emulator)
 {
     return emulator && emulator->elf_primary && emulator->elf_primary->primary_error[0] ? emulator->elf_primary->primary_error : NULL;
+}
+
+static xxemul *arm_link_executable(const uint8_t *image, size_t size, const char *path, uint64_t entry, xxemul_mode mode, xxemul_status *status)
+{
+    arm_link_context ctx = {0};
+    xxemul_elf_shared_config cfg = {0};
+    xxemul_elf_result result;
+    xxemul_elf_shared *module;
+    xxemul *cpu = NULL;
+    ctx.path = path;
+    cfg.auxiliary_bytes = 8u * 1024u * 1024u;
+    cfg.import_resolver = arm_resolve_import;
+    cfg.import_context = &ctx;
+    module = shared_create(image, size, &cfg, &result, 1u | 4u);
+    *status = result.status;
+    if (module) {
+        if (module->initializer_count || (mode != XXEMUL_MODE_ARM_T32 && (entry & 3u))) {
+            *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+        } else {
+            cpu = module->emulator;
+            module->emulator = NULL;
+            cpu->mode = mode;
+            cpu->arm.pc = entry;
+            cpu->arm.sp = (cpu->arm.sp - 5u * module->width) & ~UINT64_C(15);
+            if (mode == XXEMUL_MODE_ARM_T32) cpu->arm.pstate |= 0x20u;
+        }
+        xxemul_elf_shared_destroy(module);
+    }
+    while (ctx.count) xxemul_elf_shared_destroy(ctx.libraries[--ctx.count]);
+    return cpu;
 }

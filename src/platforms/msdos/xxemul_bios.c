@@ -320,9 +320,12 @@ static xxemul_status xxemul_bios_video(xxemul *emulator)
              * programs detect the graphics card from the machine profile. */
             if ((uint8_t)emulator->x86.gpr[XXEMUL_X86_RBX] == 0x10u &&
                 emulator->machine_profile.video_adapter >= XXEMUL_VIDEO_ADAPTER_EGA) {
-                /* BH=0 color mode, BL=3 (256 KiB on board). */
+                /* BH=0 color mode, BL=3 (256 KiB on board). CH=0 feature bits,
+                 * CL=9 switch settings (enhanced color display, what EGA with an
+                 * ECD and every VGA BIOS report); detection code requires CL=9
+                 * before it accepts the 350-line EGA modes. */
                 xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, 0x0003u);
-                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RCX, 0x0000u);
+                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RCX, 0x0009u);
             }
             return XXEMUL_STATUS_OK;
         case 0x1au:

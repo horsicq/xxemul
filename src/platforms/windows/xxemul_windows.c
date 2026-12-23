@@ -4860,7 +4860,10 @@ static uint64_t win_resolve_entry(xxemul_windows *process, const char *module, c
     address = mapped->base + WIN_MODULE_THUNK_RVA + mapped->api_count * WIN_THUNK_STRIDE;
     /* Dispatch is address based; an INT3 byte would falsely trip guest
      * anti-debug checks that inspect the imported function's prologue. */
-    if (!win_store(process, address, 1u, 0x90u) || !win_store(process, address + 1u, 1u, 0xc3u)) return 0;
+    if (process->emulator->arch == XXEMUL_ARCH_ARM) {
+        /* API addresses are aligned, so BLX enters A32 even for Thumb callers. */
+        if (!win_store(process, address, 4u, win_word_size(process->emulator) == 8u ? 0xd65f03c0u : 0xe12fff1eu)) return 0;
+    } else if (!win_store(process, address, 1u, 0x90u) || !win_store(process, address + 1u, 1u, 0xc3u)) return 0;
     api->address = address;
     mapped->api_indices[mapped->api_count++] = (uint16_t)process->api_count;
     ++process->api_count;
@@ -5067,7 +5070,8 @@ static int win_bind_imports(xxemul_windows *process, const uint8_t *optional, si
              * (MFC80.DLL). The unpacker stub only needs the IAT populated with
              * callable thunks, so synthesize an API-only module for such a
              * dependency instead of failing process creation outright. */
-            if (!dependency && !win_native_required(process, module) && !win_equal(module, "cabinet.dll"))
+            if (!dependency && process->emulator->arch != XXEMUL_ARCH_ARM &&
+                !win_native_required(process, module) && !win_equal(module, "cabinet.dll"))
                 dependency = win_find_module(process, module, 1);
         }
         if (!dependency) {
@@ -5855,6 +5859,12 @@ xxemul_windows *xxemul_windows_create(xxemul *emulator, const char *program_path
          * whole image prevents unpacking; bind what is valid and continue. */
         int imports_bound = emulator->arch == XXEMUL_ARCH_IA64 ? 1 : win_bind_imports(process, optional, optional_size, is_64);
         int tls_bound = emulator->arch == XXEMUL_ARCH_IA64 ? 1 : win_bind_tls(process, optional, optional_size, is_64);
+        /* ARM cannot execute the placeholder thunks for unbound imports. */
+        if (!imports_bound && emulator->arch == XXEMUL_ARCH_ARM) {
+            xxemul_windows_destroy(process);
+            if (status) *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+            return NULL;
+        }
         if ((!imports_bound || !tls_bound) && win_trace_enabled())
             fprintf(stderr, "[xxemul PE loader] %s tolerated (imports=%d tls=%d)\n",
                     imports_bound ? "static TLS" : "import table", imports_bound, tls_bound);
@@ -6561,6 +6571,9 @@ static int win_module_exports(xxemul_windows *process, win_module *module)
                     win_put32(image + at + 1u, (uint32_t)entries[count].address);
                     image[at + 5u] = 0xc3u; /* push owner; ret */
                 }
+            } else if (process->emulator->arch == XXEMUL_ARCH_ARM) {
+                /* Address-dispatched API boundary. Display a valid RET or BX LR. */
+                win_put32(image + at, wide ? 0xd65f03c0u : 0xe12fff1eu);
             } else {
                 /* Existing non-x86 address-dispatched representation;
                  * copied ARM/other-machine stubs are not claimed here. */
