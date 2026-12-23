@@ -184,6 +184,84 @@ uint32_t xxemul_get_cpu(const xxemul *e)
     return e ? e->cpu_id : CDISASM_CPU_UNKNOWN;
 }
 
+/* Selectable CPU models per family, most historically relevant first. The ids
+ * are cdisasm CPU ids (CDISASM_CPU_*); names are curated for display. Only the
+ * families the emulator frontends expose need an entry here; others fall back
+ * to the single default CPU so every emulator still gets a CPU choice. */
+#if XXEMUL_ENABLE_X86
+static const xxemul_cpu_info xxemul_cpu_catalog_x86[] = {
+    {CDISASM_CPU_8086, "Intel 8086/8088"},
+    {CDISASM_CPU_80186, "Intel 80186"},
+    {CDISASM_CPU_80286, "Intel 80286"},
+    {CDISASM_CPU_80386, "Intel 80386"},
+    {CDISASM_CPU_80486, "Intel 80486"},
+    {CDISASM_CPU_PENTIUM, "Intel Pentium"},
+    {CDISASM_CPU_PENTIUM_MMX, "Intel Pentium MMX"},
+    {CDISASM_CPU_PENTIUM_PRO, "Intel Pentium Pro"},
+    {CDISASM_CPU_PENTIUM_II, "Intel Pentium II"},
+    {CDISASM_CPU_PENTIUM_III, "Intel Pentium III"},
+    {CDISASM_CPU_PENTIUM_4, "Intel Pentium 4"},
+    {CDISASM_CPU_X86, "Generic x86 (all opcodes)"},
+};
+#endif
+#if XXEMUL_ENABLE_Z80
+static const xxemul_cpu_info xxemul_cpu_catalog_z80[] = {
+    {CDISASM_Z80_CPU_Z80, "Zilog Z80"},
+    {CDISASM_Z80_CPU_8080, "Intel 8080"},
+    {CDISASM_Z80_CPU_8085, "Intel 8085"},
+};
+#endif
+
+/* Curated table for a family, or NULL if the family is uncurated (no recursion). */
+static const xxemul_cpu_info *xxemul_cpu_table(xxemul_arch arch, size_t *count)
+{
+    *count = 0u;
+    switch (arch) {
+#if XXEMUL_ENABLE_X86
+        case XXEMUL_ARCH_X86:
+            *count = sizeof(xxemul_cpu_catalog_x86) / sizeof(xxemul_cpu_catalog_x86[0]);
+            return xxemul_cpu_catalog_x86;
+#endif
+#if XXEMUL_ENABLE_Z80
+        case XXEMUL_ARCH_Z80:
+            *count = sizeof(xxemul_cpu_catalog_z80) / sizeof(xxemul_cpu_catalog_z80[0]);
+            return xxemul_cpu_catalog_z80;
+#endif
+        default:
+            (void)arch;
+            return NULL;
+    }
+}
+
+size_t xxemul_cpu_catalog(xxemul_arch arch, const xxemul_cpu_info **list)
+{
+    size_t count = 0u;
+    const xxemul_cpu_info *table = xxemul_cpu_table(arch, &count);
+    static xxemul_cpu_info fallback; /* one-entry default for uncurated families */
+    if (table == NULL) {
+        cdisasm_cpu_id def = xxemul_default_cpu(arch);
+        if (!def) {
+            if (list) *list = NULL;
+            return 0u;
+        }
+        fallback.cpu_id = def;
+        fallback.name = "Default CPU";
+        table = &fallback;
+        count = 1u;
+    }
+    if (list) *list = table;
+    return count;
+}
+
+const char *xxemul_cpu_name(uint32_t cpu_id)
+{
+    size_t i, count;
+    const xxemul_cpu_info *table = xxemul_cpu_table(xxemul_cpu_arch(cpu_id), &count);
+    for (i = 0; i < count; ++i)
+        if (table[i].cpu_id == cpu_id) return table[i].name;
+    return NULL;
+}
+
 xxemul_status xxemul_get_ia64_state(const xxemul *e, xxemul_ia64_state *state)
 {
 #if XXEMUL_ENABLE_IA64

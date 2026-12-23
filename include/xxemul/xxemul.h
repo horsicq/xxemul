@@ -349,6 +349,22 @@ XXEMUL_API xxemul *xxemul_create(const xxemul_config *config, xxemul_status *sta
  * select the family and its default execution mode for that CPU. */
 XXEMUL_API xxemul *xxemul_create_cpu(const xxemul_config *config, uint32_t cpu_id, xxemul_status *status);
 XXEMUL_API uint32_t xxemul_get_cpu(const xxemul *emulator);
+
+/** One selectable CPU model for a family: its cdisasm CPU id and a display name. */
+typedef struct xxemul_cpu_info {
+    uint32_t cpu_id;    /* cdisasm_cpu_id, usable with xxemul_create_cpu. */
+    const char *name;   /* Human-readable model name (borrowed, static). */
+} xxemul_cpu_info;
+
+/** List the CPU models this build can emulate for an architecture, most
+ *  historically relevant first (the first entry is a good default). Sets *list
+ *  to a borrowed static array valid for the program's lifetime and returns its
+ *  length; returns 0 with *list = NULL for an unknown or disabled architecture.
+ *  The CPU ids come from cdisasm and are accepted by xxemul_create_cpu. */
+XXEMUL_API size_t xxemul_cpu_catalog(xxemul_arch arch, const xxemul_cpu_info **list);
+
+/** Display name for a cdisasm CPU id that appears in a catalog, else NULL. */
+XXEMUL_API const char *xxemul_cpu_name(uint32_t cpu_id);
 XXEMUL_API xxemul_status xxemul_get_ia64_state(const xxemul *emulator, xxemul_ia64_state *state);
 XXEMUL_API xxemul_status xxemul_set_ia64_state(xxemul *emulator, const xxemul_ia64_state *state);
 /** All CPU profiles enable their available undocumented opcodes by default.

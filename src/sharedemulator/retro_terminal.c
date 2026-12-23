@@ -345,9 +345,10 @@ int retro_terminal_run(const retro_options *options)
 #else
     terminal_input input = input_start(1);
 #endif
-#if defined(CX_RETRO_NATIVE) && !defined(CX_NATIVE_OS2) && !defined(CX_NATIVE_WIN16)
-    eof = !input.tty;
-#endif
+    /* Native console guests read stdin through the forwarded-key FIFO (the guest's
+     * ReadFile/ReadConsoleW on the console-input handle drains it), exactly like the
+     * DOS/OS2/Win16 frontends. Do not pre-mark non-tty stdin as EOF: a pipe or a
+     * redirected file is valid input and must be forwarded, not discarded. */
     guest_machine *guest = NULL;
 #ifdef CX_NATIVE_ANDROID
     if (options->trace_limit) {

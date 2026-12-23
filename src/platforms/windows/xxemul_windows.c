@@ -9888,6 +9888,78 @@ static xxemul_status win_console_read_input(xxemul_windows *process, const uint6
     return XXEMUL_STATUS_OK;
 }
 
+/* Echo typed console input to stdout, mirroring the real console driver and the
+ * stdout path in win_file_write (emit hook, then the guest output callback, then
+ * the host stream as a last resort). */
+static void win_console_echo(xxemul_windows *process, const uint8_t *bytes, size_t count)
+{
+    size_t i;
+    if (count == 0u) return;
+    if (xxemul_emit_output(process->emulator, 1, bytes, count)) return;
+    if (process->emulator->output_callback != NULL) {
+        for (i = 0; i < count; ++i)
+            process->emulator->output_callback(process->emulator->output_context, bytes[i]);
+        return;
+    }
+    fwrite(bytes, 1, count, stdout);
+    fflush(stdout);
+}
+
+/* Cooked console input shared by ReadConsoleW and the stdin CRT read paths. The
+ * frontend feeds host keystrokes into emulator->key_queue via
+ * xxemul_windows_push_console_key; this drains them into the guest buffer. When
+ * no line is available yet it returns XXEMUL_STATUS_INPUT_REQUIRED so the guest
+ * yields and the frontend forwards more keys -- the same contract the raw
+ * ReadConsoleInput path (win_console_read_input) relies on. In line mode a
+ * carriage return ends the line and is delivered as CR+LF, matching how a real
+ * console returns a typed line to ReadConsoleW. */
+static xxemul_status win_console_read_cooked(xxemul_windows *process, uint64_t buffer, uint32_t want,
+                                             uint64_t chars_read, int wide, uint64_t *result)
+{
+    xxemul *emulator = process->emulator;
+    const size_t capacity = sizeof(emulator->key_queue) / sizeof(emulator->key_queue[0]);
+    const int line_mode = (process->console_input_mode & 2u) != 0; /* ENABLE_LINE_INPUT */
+    const int echo = (process->console_input_mode & 4u) != 0;      /* ENABLE_ECHO_INPUT */
+    const unsigned stride = wide ? 2u : 1u;
+    uint32_t produced = 0u;
+    if (chars_read != 0u && !win_store(process, chars_read, 4u, 0u)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (want == 0u) {
+        *result = 1u;
+        return XXEMUL_STATUS_OK;
+    }
+    if (!emulator->key_count) return XXEMUL_STATUS_INPUT_REQUIRED;
+    while (emulator->key_count && produced < want) {
+        uint16_t key = emulator->key_queue[emulator->key_head];
+        uint8_t ascii = (uint8_t)key;
+        emulator->key_head = (uint8_t)((emulator->key_head + 1u) % capacity);
+        --emulator->key_count;
+        if (ascii == 0u) continue; /* extended key (arrows, F-keys): ignored in a cooked read */
+        if (ascii == '\r') {
+            uint8_t crlf[2] = {'\r', '\n'};
+            if (!win_store(process, buffer + (uint64_t)produced * stride, (uint8_t)stride, '\r'))
+                return XXEMUL_STATUS_ADDRESS_FAULT;
+            ++produced;
+            if (produced < want) {
+                if (!win_store(process, buffer + (uint64_t)produced * stride, (uint8_t)stride, '\n'))
+                    return XXEMUL_STATUS_ADDRESS_FAULT;
+                ++produced;
+            }
+            if (echo) win_console_echo(process, crlf, 2u);
+            if (line_mode) break;
+            continue;
+        }
+        if (!win_store(process, buffer + (uint64_t)produced * stride, (uint8_t)stride, ascii))
+            return XXEMUL_STATUS_ADDRESS_FAULT;
+        ++produced;
+        if (echo) win_console_echo(process, &ascii, 1u);
+    }
+    /* Only extended keys drained (or none): keep waiting for a real character. */
+    if (produced == 0u) return XXEMUL_STATUS_INPUT_REQUIRED;
+    if (chars_read != 0u && !win_store(process, chars_read, 4u, produced)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    *result = 1u;
+    return XXEMUL_STATUS_OK;
+}
+
 static xxemul_status win_console_transfer(xxemul_windows *process, const uint64_t *arg, uint64_t *result, int read_output)
 {
     win_console_rect requested, written;
@@ -16723,6 +16795,13 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "ReadFile") == 0) {
+        /* ReadFile(handle, lpBuffer=arg1, nBytesToRead=arg2, lpBytesRead=arg3, lpOverlapped=arg4).
+         * The console input handle has no backing io device; its bytes arrive via the
+         * forwarded-key FIFO. Route it through the cooked console reader so the guest
+         * yields for input (INPUT_REQUIRED) instead of seeing an immediate EOF -- the CRT
+         * (cin/getline, scanf, fread) reads console stdin through ReadFile on this build. */
+        if (arg[0] == 0x10u)
+            return win_console_read_cooked(process, arg[1], (uint32_t)arg[2], arg[3], 0, result);
         *result = win_file_read(process, arg[0], arg[1], arg[2], arg[3]);
         return XXEMUL_STATUS_OK;
     }
@@ -18615,9 +18694,14 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "ReadConsoleW") == 0) {
-        if (arg[3] != 0) win_store(process, arg[3], 4u, 0u);
-        *result = 1u;
-        return XXEMUL_STATUS_OK;
+        /* arg: handle, lpBuffer, nNumberOfCharsToRead, lpNumberOfCharsRead, pInputControl.
+         * Only the console input handle supplies keystrokes; any other handle has none. */
+        if (arg[0] != 0x10u) {
+            if (arg[3] != 0) win_store(process, arg[3], 4u, 0u);
+            process->last_error = 6u;
+            return XXEMUL_STATUS_OK;
+        }
+        return win_console_read_cooked(process, arg[1], (uint32_t)arg[2], arg[3], 1, result);
     }
     if (strcmp(name, "CharLowerW") == 0) {
         if (arg[0] < 0x10000u) {
