@@ -317,3 +317,62 @@ int guest_text(guest_machine *machine, uint8_t *cells, size_t size)
     const uint32_t address = mode == 0x07u ? 0xb0000u : 0xb8000u;
     return xxemul_read_memory(machine->emulator, address, cells, text_size) == XXEMUL_STATUS_OK;
 }
+
+/* ---- machine save-state ----------------------------------------------------
+ * The core saves the machine and its DOS session. This frontend keeps one more
+ * fact beside it: which disk of each --floppy list is in the drive. Stored as
+ * "DOSG", u32 version, u32 disk in A:, u32 disk in B: (1-based, 0 = none). */
+
+typedef struct dos_guest_snapshot {
+    uint32_t floppy_disk[2];
+    int present;
+} dos_guest_snapshot;
+
+static void dos_guest_put_u32(uint8_t *bytes, uint32_t value)
+{
+    bytes[0] = (uint8_t)value;
+    bytes[1] = (uint8_t)(value >> 8);
+    bytes[2] = (uint8_t)(value >> 16);
+    bytes[3] = (uint8_t)(value >> 24);
+}
+
+static uint32_t dos_guest_get_u32(const uint8_t *bytes)
+{
+    return (uint32_t)bytes[0] | (uint32_t)bytes[1] << 8 | (uint32_t)bytes[2] << 16 | (uint32_t)bytes[3] << 24;
+}
+
+/* A state written by the bare library has no frontend record: accept it. */
+static int dos_guest_accept_state(void *context, const void *extra, size_t size)
+{
+    dos_guest_snapshot *snapshot = context;
+    const uint8_t *bytes = extra;
+    if (!bytes) return 1;
+    if (size != 16u || memcmp(bytes, "DOSG", 4) != 0 || dos_guest_get_u32(bytes + 4) != 1u) return 0;
+    snapshot->floppy_disk[0] = dos_guest_get_u32(bytes + 8);
+    snapshot->floppy_disk[1] = dos_guest_get_u32(bytes + 12);
+    snapshot->present = 1;
+    return 1;
+}
+
+xxemul_status guest_save_state(guest_machine *machine, const char *path, char *error, size_t error_size)
+{
+    uint8_t extra[16];
+    memcpy(extra, "DOSG", 4);
+    dos_guest_put_u32(extra + 4, 1u);
+    dos_guest_put_u32(extra + 8, (uint32_t)machine->floppy_disk[0]);
+    dos_guest_put_u32(extra + 12, (uint32_t)machine->floppy_disk[1]);
+    return xxemul_save_state_ex(machine->emulator, path, extra, sizeof(extra), error, error_size);
+}
+
+xxemul_status guest_load_state(guest_machine *machine, const char *path, char *error, size_t error_size)
+{
+    dos_guest_snapshot snapshot = {{0u, 0u}, 0};
+    xxemul_status status = xxemul_load_state_ex(machine->emulator, path, dos_guest_accept_state, &snapshot, error, error_size);
+    if (status != XXEMUL_STATUS_OK) return status;
+    /* The core re-attached the saved floppy images by path; follow with the
+     * disk numbers when they still name an entry of this run's --floppy lists. */
+    for (size_t slot = 0; snapshot.present && slot < 2u; ++slot)
+        machine->floppy_disk[slot] = snapshot.floppy_disk[slot] <= machine->floppy_count[slot] ? snapshot.floppy_disk[slot] : 0u;
+    machine->error[0] = '\0';
+    return XXEMUL_STATUS_OK;
+}

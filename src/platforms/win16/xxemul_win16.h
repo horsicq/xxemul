@@ -28,6 +28,8 @@ enum {
     WIN16_UNHOOKED_EMS_GATE = 0xff00,
     WIN16_CALLBACK_GATE = 0xfffc,
     WIN16_MAX_FILES = 32,
+    WIN16_COMM_PORTS = 4,
+    WIN16_DCB_BYTES = 25, /* byte-packed 16-bit DCB (Id@0, BaudRate@1 ... TxDelay@23) */
     WIN16_TIMER_COUNT = 32,
     WIN16_BOOT_DRIVE = 'C' - 'A',
     WIN16_DRIVE_COUNT = 26,
@@ -83,6 +85,12 @@ struct xxemul_win16 {
     int exit_code;
     xxemul_win16_dialog dialog;
     xx_io_device *files[WIN16_MAX_FILES];
+    struct {
+        uint8_t open;              /* OpenComm called, CloseComm not yet */
+        uint16_t event_mask;       /* events the app watches (SetCommEventMask) */
+        uint16_t events;           /* latched events (GetCommEventMask) */
+        uint8_t dcb[WIN16_DCB_BYTES];
+    } comm[WIN16_COMM_PORTS];
     char workdir[4096];
     char image_path[260];
     char image_long_path[260];

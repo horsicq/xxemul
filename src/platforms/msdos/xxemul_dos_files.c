@@ -9,6 +9,7 @@
 #include "platforms/xxemul_host_path.h"
 #include "platforms/xxemul_fat.h"
 #include "xxemul_internal.h"
+#include "xxemul_state.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -99,6 +100,7 @@ typedef struct dos_fcb_file {
     xx_io_device *device;
     uint32_t token;
     unsigned process_depth;
+    char host_path[DOS_MAX_PATH]; /* the open host file, so a save-state can re-open it */
 } dos_fcb_file;
 
 typedef struct dos_temp_attributes {
@@ -133,6 +135,7 @@ typedef struct dos_drive {
      * through the FAT driver rather than a host directory (root is empty). */
     xxemul_fat *image;
     uint8_t image_writable;
+    char image_path[DOS_MAX_PATH]; /* host path of the mounted image, so a save-state can re-attach it */
 } dos_drive;
 
 typedef struct dos_session {
@@ -163,6 +166,7 @@ typedef struct dos_session {
     dos_parent parents[DOS_MAX_PROCESS_DEPTH];
     unsigned depth;
     uint16_t child_status;
+    char floppy_path[2][DOS_MAX_PATH]; /* raw floppy images attached to A: and B:, for a save-state */
     struct dos_session *next;
 } dos_session;
 
@@ -1710,7 +1714,7 @@ xxemul_status xxemul_dos_files_mount(xxemul *emulator, char letter, const char *
 xxemul_status xxemul_dos_files_mount_image(xxemul *emulator, char letter, const char *image_path, int writable)
 {
     unsigned drive = dos_drive_index((unsigned char)letter);
-    if (drive >= DOS_DRIVE_COUNT || !image_path || !image_path[0]) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (drive >= DOS_DRIVE_COUNT || !image_path || !image_path[0] || strlen(image_path) >= DOS_MAX_PATH) return XXEMUL_STATUS_INVALID_ARGUMENT;
     xx_io_device *io = xxemul_host_file_open(image_path, writable ? "r+b" : "rb");
     if (!io) return XXEMUL_STATUS_INVALID_ARGUMENT;
     xxemul_fat *image = xxemul_fat_open(io, writable);
@@ -1724,6 +1728,7 @@ xxemul_status xxemul_dos_files_mount_image(xxemul *emulator, char letter, const 
     }
     session->drives[drive].image = image;
     session->drives[drive].image_writable = writable ? 1u : 0u;
+    memcpy(session->drives[drive].image_path, image_path, strlen(image_path) + 1u);
     dos_unlock();
     return XXEMUL_STATUS_OK;
 }
@@ -1808,24 +1813,13 @@ int xxemul_dos_files_standard(xxemul *emulator, uint16_t handle)
     return result;
 }
 
-void xxemul_dos_files_stop(xxemul *emulator)
+/* Release a session that is no longer in dos_sessions: close every open file of
+ * every process level, then the mounted images. A nonzero keep_images[drive]
+ * leaves that drive's image open: it now belongs to another session (save-state). */
+static void dos_session_destroy(dos_session *session, const uint8_t *keep_images)
 {
-    dos_session **link;
-    dos_session *session = NULL;
     size_t index;
 
-    dos_lock();
-    for (link = &dos_sessions; *link != NULL; link = &(*link)->next) {
-        if ((*link)->emulator == emulator) {
-            session = *link;
-            *link = session->next;
-            break;
-        }
-    }
-    dos_unlock();
-    if (session == NULL) {
-        return;
-    }
     dos_close_fcb_files(session, 0u);
     for (;;) {
         for (index = 0u; index < DOS_MAX_HANDLES; ++index) dos_drop_handle(session, (unsigned)index);
@@ -1851,12 +1845,32 @@ void xxemul_dos_files_stop(xxemul *emulator)
         free(entry);
     }
     for (index = 0u; index < DOS_DRIVE_COUNT; ++index) {
-        if (session->drives[index].image) {
+        if (session->drives[index].image && !(keep_images && keep_images[index])) {
             xxemul_fat_close(session->drives[index].image);
-            session->drives[index].image = NULL;
         }
+        session->drives[index].image = NULL;
     }
     free(session);
+}
+
+void xxemul_dos_files_stop(xxemul *emulator)
+{
+    dos_session **link;
+    dos_session *session = NULL;
+
+    dos_lock();
+    for (link = &dos_sessions; *link != NULL; link = &(*link)->next) {
+        if ((*link)->emulator == emulator) {
+            session = *link;
+            *link = session->next;
+            break;
+        }
+    }
+    dos_unlock();
+    if (session == NULL) {
+        return;
+    }
+    dos_session_destroy(session, NULL);
 }
 
 xxemul_status xxemul_dos_buffered_input(xxemul *emulator)
@@ -2138,6 +2152,7 @@ static uint8_t dos_fcb_open(dos_session *session, uint8_t *fcb, int creating)
     }
     if (file->device) xx_io_close(file->device);
     file->device = device;
+    memcpy(file->host_path, host, strlen(host) + 1u);
     if (++session->next_fcb_token == 0u) ++session->next_fcb_token;
     file->token = session->next_fcb_token;
     file->process_depth = session->depth;
@@ -3219,3 +3234,6 @@ xxemul_status xxemul_dos_files_interrupt(xxemul *emulator, uint8_t function)
     dos_unlock();
     return XXEMUL_STATUS_OK;
 }
+
+/* Save-state of the DOS process session. */
+#include "xxemul_dos_files_state.inc"

@@ -26,6 +26,7 @@
 #define LINUX_EACCES 13
 #define LINUX_EFAULT 14
 #define LINUX_EINVAL 22
+#define LINUX_ENOTTY 25
 #define LINUX_EMFILE 24
 #define LINUX_EFBIG 27
 #define LINUX_ENOSYS 38
@@ -47,6 +48,8 @@ typedef struct linux_file {
     size_t size;
     size_t capacity;
     uint64_t offset;
+    int comm_port;            /* -1 = not a serial device; else 0-based COM index. */
+    uint8_t comm_termios[44]; /* struct termios blob, round-tripped by TCGETS/TCSETS. */
     char host_path[1024]; /* host path, or the FAT-relative path when image_backed */
 } linux_file;
 
@@ -264,6 +267,7 @@ static int linux_new_fd(xxemul_linux_process *process)
         file->used = 1;
         file->open = 1;
         file->refs = 1;
+        file->comm_port = -1;
         process->fd_table[fd] = index;
         return fd;
     }
@@ -1015,6 +1019,19 @@ static uint64_t linux_image_open(xxemul_linux_process *process, int fd, const ch
     return (uint64_t)fd;
 }
 
+static int freebsd_comm_device(const char *guest); /* defined with the FreeBSD dispatcher */
+
+/* Recognise a Linux serial device node "/dev/ttySn" (n = 0..). Returns the
+ * 0-based COM index (0..3) or -1 when the path is not a supported serial port. */
+static int linux_comm_device(const char *guest)
+{
+    const char *tail;
+    if (guest == NULL || strncmp(guest, "/dev/ttyS", 9) != 0) return -1;
+    tail = guest + 9;
+    if (tail[0] < '0' || tail[0] > '9' || tail[1] != '\0') return -1;
+    return tail[0] - '0' < 4 ? tail[0] - '0' : -1;
+}
+
 static uint64_t linux_open(xxemul_linux_process *process, const char *guest, uint64_t flags, int memfd)
 {
     linux_file *file;
@@ -1064,6 +1081,21 @@ static uint64_t linux_open(xxemul_linux_process *process, const char *guest, uin
         file->size = file->capacity = process->auxv_size;
         file->writable = 0;
         return (uint64_t)fd;
+    }
+    {
+        /* A serial device node is backed by the shared UART, not a file. */
+        int com = linux_comm_device(guest);
+        if (com < 0 && process->freebsd) com = freebsd_comm_device(guest);
+        if (com >= 0) {
+            unsigned serial_count = 0, parallel_count = 0;
+            if ((flags & 3u) == 0u) { /* O_RDONLY is fine; a port is read/write. */ }
+            xxemul_get_ports(process->emulator, &serial_count, &parallel_count);
+            if ((unsigned)com >= serial_count)
+                xxemul_set_ports(process->emulator, (unsigned)com + 1u, parallel_count);
+            file->comm_port = com;
+            file->writable = 1;
+            return (uint64_t)fd;
+        }
     }
     {
         const char *relative = linux_image_relative(process, guest);
@@ -1153,6 +1185,17 @@ static uint64_t linux_write(xxemul_linux_process *process, int fd, uint64_t addr
     {
         linux_file *file = linux_fd(process, fd);
         if (file == NULL) return linux_error(LINUX_EBADF);
+        if (file->comm_port >= 0) {
+            uint8_t *bytes;
+            if (count == 0) return 0;
+            if (count > 1024u * 1024u) return linux_error(LINUX_EINVAL);
+            bytes = (uint8_t *)malloc((size_t)count);
+            if (bytes == NULL) return linux_error(LINUX_ENOMEM);
+            if (!linux_guest_read(process, address, bytes, (size_t)count)) { free(bytes); return linux_error(LINUX_EFAULT); }
+            xxemul_serial_transmit(process->emulator, (unsigned)file->comm_port, bytes, (size_t)count);
+            free(bytes);
+            return count;
+        }
         return linux_file_write(process, fd, address, count, file->offset, 1);
     }
 }
@@ -1163,12 +1206,77 @@ static uint64_t linux_read(xxemul_linux_process *process, int fd, uint64_t addre
     size_t available;
     if (linux_stdio(process, fd) == 0) return 0;
     if (file == NULL || !file->open) return linux_error(LINUX_EBADF);
+    if (file->comm_port >= 0) {
+        uint8_t *bytes;
+        size_t got;
+        if (count == 0) return 0;
+        if (count > 1024u * 1024u) count = 1024u * 1024u;
+        bytes = (uint8_t *)malloc((size_t)count);
+        if (bytes == NULL) return linux_error(LINUX_ENOMEM);
+        got = xxemul_serial_read(process->emulator, (unsigned)file->comm_port, bytes, (size_t)count);
+        if (got && !linux_guest_write(process, address, bytes, got)) { free(bytes); return linux_error(LINUX_EFAULT); }
+        free(bytes);
+        return got; /* 0 = no data available (a non-blocking read on an idle port). */
+    }
     if (file->offset >= file->size) return 0;
     available = file->size - (size_t)file->offset;
     if (count < available) available = (size_t)count;
     if (!linux_guest_write(process, address, file->data + file->offset, available)) return linux_error(LINUX_EFAULT);
     file->offset += available;
     return available;
+}
+
+/* ioctl on a serial handle: the common termios / modem / queue / error-count
+ * requests, backed by the shared UART. Non-serial fds get ENOTTY as the kernel
+ * would for an unknown request. Request codes are the generic (x86/arm) values. */
+static uint64_t linux_ioctl(xxemul_linux_process *process, int fd, uint64_t request, uint64_t arg)
+{
+    linux_file *file = linux_fd(process, fd);
+    if (file == NULL) {
+        /* stdio (and other valid non-file fds) exist but are not serial devices. */
+        if (linux_stdio(process, fd) >= 0) return linux_error(LINUX_ENOTTY);
+        return linux_error(LINUX_EBADF);
+    }
+    if (!file->open) return linux_error(LINUX_EBADF);
+    if (file->comm_port < 0) return linux_error(LINUX_ENOTTY);
+    switch (request & 0xFFFFFFFFu) {
+        case 0x5401u: /* TCGETS: hand back the stored termios (kernel struct, 36 bytes). */
+            return linux_guest_write(process, arg, file->comm_termios, 36u) ? 0u : linux_error(LINUX_EFAULT);
+        case 0x5402u: case 0x5403u: case 0x5404u: /* TCSETS / TCSETSW / TCSETSF: store it. */
+            return linux_guest_read(process, arg, file->comm_termios, 36u) ? 0u : linux_error(LINUX_EFAULT);
+        case 0x540Bu: { /* TCFLSH: drain the RX queue when flushing input (0) or both (2). */
+            if (arg == 0u || arg == 2u) { uint8_t tmp[64]; while (xxemul_serial_read(process->emulator, (unsigned)file->comm_port, tmp, sizeof(tmp))) {} }
+            return 0u;
+        }
+        case 0x5415u: { /* TIOCMGET: modem input lines from the UART MSR (TIOCM_* bits). */
+            unsigned msr = xxemul_serial_modem_status(process->emulator, (unsigned)file->comm_port);
+            uint32_t bits = 0u;
+            if (msr & 0x10u) bits |= 0x020u; /* TIOCM_CTS */
+            if (msr & 0x20u) bits |= 0x100u; /* TIOCM_DSR */
+            if (msr & 0x40u) bits |= 0x080u; /* TIOCM_RNG */
+            if (msr & 0x80u) bits |= 0x040u; /* TIOCM_CAR (DCD) */
+            return linux_guest_store(process, arg, 4u, bits) ? 0u : linux_error(LINUX_EFAULT);
+        }
+        case 0x5416u: case 0x5417u: case 0x5418u: /* TIOCMBIS / TIOCMBIC / TIOCMSET: accepted. */
+            return 0u;
+        case 0x541Bu: { /* FIONREAD / TIOCINQ: bytes waiting in the receive queue. */
+            uint32_t n = xxemul_serial_rx_count(process->emulator, (unsigned)file->comm_port);
+            return linux_guest_store(process, arg, 4u, n) ? 0u : linux_error(LINUX_EFAULT);
+        }
+        case 0x545Du: { /* TIOCGICOUNT: serial_icounter_struct; map the UART line errors. */
+            unsigned e = xxemul_serial_take_line_errors(process->emulator, (unsigned)file->comm_port);
+            uint8_t icount[80];
+            memset(icount, 0, sizeof(icount));
+            /* int cts,dsr,rng,dcd,rx,tx,frame,overrun,parity,brk,buf_overrun,... (4 bytes each) */
+            linux_put_value(process, icount, 24u, (e & 0x08u) ? 1u : 0u, 4u); /* frame   (LSR FE) */
+            linux_put_value(process, icount, 28u, (e & 0x02u) ? 1u : 0u, 4u); /* overrun (LSR OE) */
+            linux_put_value(process, icount, 32u, (e & 0x04u) ? 1u : 0u, 4u); /* parity  (LSR PE) */
+            linux_put_value(process, icount, 36u, (e & 0x10u) ? 1u : 0u, 4u); /* brk     (LSR BI) */
+            return linux_guest_write(process, arg, icount, sizeof(icount)) ? 0u : linux_error(LINUX_EFAULT);
+        }
+        default:
+            return linux_error(LINUX_ENOTTY);
+    }
 }
 
 static uint64_t linux_pread(xxemul_linux_process *process, int fd, uint64_t address, uint64_t count, uint64_t offset)
@@ -1594,6 +1702,7 @@ static uint64_t linux_dispatch_amd64(xxemul_linux_process *process, uint32_t num
     switch (number) {
         case 0: return linux_read(process, (int)a, b, c);
         case 1: return linux_write(process, (int)a, b, c);
+        case 16: return linux_ioctl(process, (int)a, b, c);
         case 2:
         case 257:
             if (!linux_guest_string(process, number == 257 ? b : a, path, sizeof(path))) return linux_error(LINUX_EFAULT);
@@ -1690,6 +1799,7 @@ static uint64_t linux_dispatch_i386(xxemul_linux_process *process, uint32_t numb
             return 0;
         case 3: return linux_read(process, (int)a, b, c);
         case 4: return linux_write(process, (int)a, b, c);
+        case 54: return linux_ioctl(process, (int)a, b, c);
         case 5:
         case 295:
             if (!linux_guest_string(process, number == 295 ? b : a, path, sizeof(path))) return linux_error(LINUX_EFAULT);
@@ -1765,6 +1875,7 @@ static uint64_t linux_dispatch_arm32(xxemul_linux_process *process, uint32_t num
     uint64_t c = linux_arg(process, 2);
     process->legacy_stat = number >= 106u && number <= 108u;
     switch (number) {
+        case 54: return linux_ioctl(process, (int)a, b, c);
         case 1:
         case 3:
         case 4:
@@ -1843,6 +1954,7 @@ static uint64_t linux_dispatch_arm64(xxemul_linux_process *process, uint32_t num
 {
     uint32_t service;
     switch (number) {
+        case 29: return linux_ioctl(process, (int)linux_arg(process, 0), linux_arg(process, 1), linux_arg(process, 2));
         case 23: service = 32; break;  /* dup */
         case 24: service = 292; break; /* dup3 */
         case 46: service = 77; break;
@@ -1909,6 +2021,7 @@ static uint64_t linux_dispatch_mips32(xxemul_linux_process *process, uint32_t nu
     number -= 4000u;
     process->legacy_stat = number >= 106u && number <= 108u;
     switch (number) {
+        case 54: return linux_ioctl(process, (int)a, b, linux_arg(process, 2));
         case 1:
         case 3:
         case 4:
@@ -1992,6 +2105,7 @@ static uint64_t linux_dispatch_mips64(xxemul_linux_process *process, uint32_t nu
     if (number < 5000u || number >= 6000u) return linux_error(LINUX_ENOSYS);
     number -= 5000u;
     switch (number) {
+        case 15: return linux_ioctl(process, (int)linux_arg(process, 0), linux_arg(process, 1), linux_arg(process, 2));
         case 0:
         case 1:
         case 2:
@@ -2066,6 +2180,63 @@ static uint64_t freebsd_mprotect(uint64_t address, uint64_t length, int wide)
     return 0;
 }
 
+/* FreeBSD serial device nodes: /dev/cuauN and /dev/ttyuN (uart(4)), plus the
+ * legacy /dev/cuaaN and /dev/ttydN (sio(4)). Returns the 0-based COM index. */
+static int freebsd_comm_device(const char *guest)
+{
+    static const char *const prefixes[] = {"/dev/cuau", "/dev/ttyu", "/dev/cuaa", "/dev/ttyd"};
+    unsigned i;
+    if (guest == NULL) return -1;
+    for (i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i) {
+        size_t len = strlen(prefixes[i]);
+        if (strncmp(guest, prefixes[i], len) == 0 && guest[len] >= '0' && guest[len] <= '9' && guest[len + 1u] == '\0')
+            return guest[len] - '0' < 4 ? guest[len] - '0' : -1;
+    }
+    return -1;
+}
+
+/* ioctl on a FreeBSD serial handle. Request codes are the _IOR/_IOW-encoded
+ * <sys/ttycom.h> values (termios is 44 bytes: 4 flags + c_cc[20] + two speeds). */
+static uint64_t freebsd_ioctl(xxemul_linux_process *process, int fd, uint64_t request, uint64_t arg)
+{
+    linux_file *file = linux_fd(process, fd);
+    if (file == NULL) {
+        if (linux_stdio(process, fd) >= 0) return linux_error(LINUX_ENOTTY);
+        return linux_error(LINUX_EBADF);
+    }
+    if (!file->open) return linux_error(LINUX_EBADF);
+    if (file->comm_port < 0) return linux_error(LINUX_ENOTTY);
+    switch (request & 0xFFFFFFFFu) {
+        case 0x402C7413u: /* TIOCGETA: hand back the stored termios. */
+            return linux_guest_write(process, arg, file->comm_termios, 44u) ? 0u : linux_error(LINUX_EFAULT);
+        case 0x802C7414u: case 0x802C7415u: case 0x802C7416u: /* TIOCSETA / TIOCSETAW / TIOCSETAF */
+            return linux_guest_read(process, arg, file->comm_termios, 44u) ? 0u : linux_error(LINUX_EFAULT);
+        case 0x4004746Au: { /* TIOCMGET: modem input lines from the UART MSR. */
+            unsigned msr = xxemul_serial_modem_status(process->emulator, (unsigned)file->comm_port);
+            uint32_t bits = 0u;
+            if (msr & 0x10u) bits |= 0x020u; /* TIOCM_CTS */
+            if (msr & 0x20u) bits |= 0x100u; /* TIOCM_DSR */
+            if (msr & 0x40u) bits |= 0x080u; /* TIOCM_RI  */
+            if (msr & 0x80u) bits |= 0x040u; /* TIOCM_DCD */
+            return linux_guest_store(process, arg, 4u, bits) ? 0u : linux_error(LINUX_EFAULT);
+        }
+        case 0x8004746Bu: case 0x8004746Cu: case 0x8004746Du: /* TIOCMBIC / TIOCMBIS / TIOCMSET */
+            return 0u;
+        case 0x4004667Fu: { /* FIONREAD: bytes waiting in the receive queue. */
+            uint32_t n = xxemul_serial_rx_count(process->emulator, (unsigned)file->comm_port);
+            return linux_guest_store(process, arg, 4u, n) ? 0u : linux_error(LINUX_EFAULT);
+        }
+        case 0x80047410u: { /* TIOCFLUSH: drain RX when flushing input (FREAD) or everything. */
+            uint64_t which = 0u; uint8_t tmp[64];
+            (void)linux_guest_value(process, arg, 4u, &which);
+            if (which == 0u || (which & 1u)) while (xxemul_serial_read(process->emulator, (unsigned)file->comm_port, tmp, sizeof(tmp))) {}
+            return 0u;
+        }
+        default:
+            return linux_error(LINUX_ENOTTY);
+    }
+}
+
 /* FreeBSD/i386 INT80 uses EAX plus stack words after a dummy return PC.
  * SYS_syscall(0) adds one syscall-number word; __syscall(198) adds a quad.
  * The compat6 mmap(197) ABI includes an explicit pad before off_t. */
@@ -2098,6 +2269,7 @@ static uint64_t freebsd_dispatch(xxemul_linux_process *process, uint32_t number)
         case 3:
         case 4:
         case 5:
+        case 54:
         case 74:
         case 121: count = 3; break;
         case 20: count = 0; break;
@@ -2147,6 +2319,7 @@ static uint64_t freebsd_dispatch(xxemul_linux_process *process, uint32_t number)
             if (args[1] & 0x8u) flags |= 0x400u;
             return linux_open(process, path, flags, 0);
         case 6: return linux_close(process, (int)(int32_t)args[0]);
+        case 54: return freebsd_ioctl(process, (int)(int32_t)args[0], args[1], args[2]);
         case 20: return 1000;
         case 73: return linux_munmap(process, args[0], args[1]);
         case 74: return freebsd_mprotect(args[0], args[1], process->is_64);
@@ -2176,6 +2349,7 @@ static uint64_t linux_dispatch_ppc(xxemul_linux_process *process, uint32_t numbe
     switch (number) {
         case 1: case 234: return linux_dispatch_i386(process, 1); /* exit, exit_group */
         case 3: case 4: case 6: return linux_dispatch_i386(process, number); /* read, write, close */
+        case 54: return linux_dispatch_i386(process, 54); /* ioctl */
         case 20: case 64: case 207: return 1000; /* getpid, getppid, gettid */
         case 24: case 47: case 49: case 50: return 0; /* uid/gid */
         case 146: return linux_writev(process, (int)linux_arg(process, 0), linux_arg(process, 1), linux_arg(process, 2));

@@ -2010,3 +2010,6 @@ const char *xxemul_symbol_qualified_name(const xxemul *emulator, uint64_t addres
     if (XXEMUL_ENABLE_WINDOWS && emulator != NULL && emulator->windows != NULL) return xxemul_windows_thunk_qualified_name(emulator, address);
     return xxemul_symbol_name(emulator, address);
 }
+
+/* Machine save-state (xxemul_save_state / xxemul_load_state). */
+#include "xxemul_state.inc"

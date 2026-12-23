@@ -263,10 +263,14 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
     }
     if (status == XXEMUL_STATUS_OK && options->enable_display)
         status = xxemul_windows_enable_display(machine->emulator);
+#endif
+#if defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD)
     /* COM ports: honour --serial echo, bring extra ports into existence for
        --serial 3,4 / --serial-stdin 3,4 / --serial-error N, and latch a
-       startup line-status error so a guest's ClearCommError / WaitCommEvent
-       (EV_ERR) sees it. Data is reached through the serial comm API. */
+       startup line-status error so a guest sees it. The Win32 guest reaches
+       the data through the serial comm API, the Win16 guest through the USER
+       comm API (OpenComm/ReadComm/GetCommError/...), the OS/2 guest through
+       DosOpen("COMn") + DosRead/DosWrite and category-1 DosDevIOCtl. */
     if (status == XXEMUL_STATUS_OK) {
         unsigned com_count = 0u, lpt_count = 0u;
         xxemul_get_ports(machine->emulator, &com_count, &lpt_count);
@@ -698,3 +702,21 @@ xxemul_status guest_windows_export_registry(guest_machine *guest, const char *gu
     return xxemul_windows_export_registry(guest->emulator, guest_directory);
 }
 #endif
+
+/* ---- machine save-state ----------------------------------------------------
+ * Every guest of this file runs on an OS personality (Windows, Win16, OS/2,
+ * Linux/FreeBSD, Darwin, AmigaOS), whose process state lives in a host object
+ * graph the core does not serialize yet: the core reports that as
+ * XXEMUL_STATUS_UNSUPPORTED_IMAGE with a diagnostic and changes nothing. */
+
+xxemul_status guest_save_state(guest_machine *machine, const char *path, char *error, size_t error_size)
+{
+    return xxemul_save_state_ex(machine->emulator, path, NULL, 0u, error, error_size);
+}
+
+xxemul_status guest_load_state(guest_machine *machine, const char *path, char *error, size_t error_size)
+{
+    xxemul_status status = xxemul_load_state_ex(machine->emulator, path, NULL, NULL, error, error_size);
+    if (status == XXEMUL_STATUS_OK) machine->error[0] = '\0';
+    return status;
+}

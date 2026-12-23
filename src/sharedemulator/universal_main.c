@@ -67,6 +67,9 @@ static void usage(const char *argv0)
             "  --cycles N       DOSBox-style pacing, guest instructions per ms (0 = full speed)\n"
             "  --trace[=N]      trace instructions (N limits the count)\n"
             "  --trace-file F   write the trace to F instead of stderr\n"
+            "  --save-state F   save the whole machine state to F when the run ends\n"
+            "  --load-state F   restore a saved machine state right after PROGRAM is loaded\n"
+            "                   (MS-DOS and CP/M guests; other backends report an error)\n"
             "The backend is selected automatically from the program's format.\n",
             CX_RETRO_NAME, argv0, guest_format_names());
 }
@@ -102,6 +105,10 @@ int main(int argc, char **argv)
             options.trace_limit = strtoull(arg + 8, NULL, 10);
         } else if (strcmp(arg, "--trace-file") == 0 && index + 1 < argc) {
             options.trace_path = argv[++index];
+        } else if (strcmp(arg, "--save-state") == 0 && index + 1 < argc) {
+            options.save_state_path = argv[++index];
+        } else if (strcmp(arg, "--load-state") == 0 && index + 1 < argc) {
+            options.load_state_path = argv[++index];
         } else if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0) {
             usage(argv[0]);
             return 0;

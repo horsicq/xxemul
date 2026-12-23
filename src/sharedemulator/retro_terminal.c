@@ -367,6 +367,9 @@ int retro_terminal_run(const retro_options *options)
     char error[512] = {0};
     size_t remaining = options->max_steps;
     int eof = 0, stopped = 0, result = 2;
+#ifdef CX_RETRO_SAVE_STATE
+    int state_ready = 0; /* the guest holds a machine worth saving (not a failed --load-state) */
+#endif
 #ifndef CX_NATIVE_OS2
     int previous_cr = 0;
 #endif
@@ -427,6 +430,20 @@ int retro_terminal_run(const retro_options *options)
     guest = guest_open(&program, console_output, NULL, error, sizeof(error));
 #endif
     if (!guest) goto done;
+#ifdef CX_RETRO_SAVE_STATE
+    if (options->load_state_path) {
+        /* --load-state: the program is loaded and configured; replace its machine
+         * with the saved one before the first instruction runs. */
+        char state_error[512];
+        xxemul_status loaded = guest_load_state(guest, options->load_state_path, state_error, sizeof(state_error));
+        if (loaded != XXEMUL_STATUS_OK) {
+            snprintf(error, sizeof(error), "cannot load the machine state from '%.200s'. %.200s", options->load_state_path,
+                     state_error[0] ? state_error : xxemul_status_string(loaded));
+            goto done;
+        }
+    }
+    state_ready = 1;
+#endif
     if (!retro_trace_open(&trace, options->trace_limit, options->trace_path, error, sizeof(error))) goto done;
 #ifdef CX_RETRO_DOS
     if (options->audio_wav_path) {
@@ -440,7 +457,7 @@ int retro_terminal_run(const retro_options *options)
 #endif
 
     int pending = 0;
-#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS)
+#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_RETRO_UNIVERSAL)
     unsigned serial_deliver = 0u; /* COM ports still awaiting the current stdin byte. */
 #endif
     uint8_t ascii = 0, scan = 0;
@@ -449,7 +466,15 @@ int retro_terminal_run(const retro_options *options)
     const unsigned pace_slice_ms = 10u;
     uint64_t pace_slice_start = options->cycles ? retro_now_ms() : 0u;
     size_t pace_budget = options->cycles ? options->cycles * pace_slice_ms : 0u;
+    uint64_t run_start_ms = options->max_ms ? retro_now_ms() : 0u;
     while (!stopped && !terminal_interrupted) {
+        if (options->max_ms && (state == GUEST_RUNNING || state == GUEST_WAITING) &&
+            retro_now_ms() - run_start_ms >= options->max_ms) {
+            /* Wall-clock limit reached: leave the loop with the guest still live so
+             * the post-loop --screenshot grabs the current frame. */
+            if (result == 2) result = 0;
+            break;
+        }
         if (options->cycles && state == GUEST_RUNNING && pace_budget == 0u) {
             uint64_t now = retro_now_ms();
             uint64_t slice_end = pace_slice_start + pace_slice_ms;
@@ -458,6 +483,10 @@ int retro_terminal_run(const retro_options *options)
             pace_budget = options->cycles * pace_slice_ms;
         }
         if (state == GUEST_WAITING && eof) {
+            /* Under --run-ms (headless frame grab), a title that reaches a
+             * "press a key" wait has already drawn: keep it on screen until the
+             * wall-clock limit instead of aborting, so --screenshot captures it. */
+            if (options->max_ms) { retro_sleep_ms(5); continue; }
             snprintf(error, sizeof(error), "guest is waiting for input but stdin is exhausted");
             break;
         }
@@ -474,7 +503,7 @@ int retro_terminal_run(const retro_options *options)
                 break;
             }
 #endif
-#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS)
+#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_RETRO_UNIVERSAL)
             if (program.serial_stdin) {
                 /* Fan host stdin into every selected COM port's receive FIFO
                    (serial_stdin is a bitmask, bit N = COM(N+1)). A fresh byte
@@ -633,6 +662,18 @@ done:
     if (guest && options->screenshot_path && !save_screenshot(guest, options->screenshot_path)) {
         if (!*error) snprintf(error, sizeof(error), "cannot save the screenshot to '%s'", options->screenshot_path);
         if (!result) result = 2;
+    }
+#endif
+#ifdef CX_RETRO_SAVE_STATE
+    if (guest && state_ready && options->save_state_path) {
+        /* --save-state: however the run ended (exit, instruction limit, fault, close). */
+        char state_error[512];
+        xxemul_status saved = guest_save_state(guest, options->save_state_path, state_error, sizeof(state_error));
+        if (saved != XXEMUL_STATUS_OK) {
+            fprintf(stderr, CX_RETRO_NAME ": cannot save the machine state to '%s'. %s\n", options->save_state_path,
+                    state_error[0] ? state_error : xxemul_status_string(saved));
+            if (!result) result = 2;
+        }
     }
 #endif
     if (guest) guest_close(guest);

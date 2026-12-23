@@ -479,6 +479,39 @@ XXEMUL_API xxemul_status xxemul_post_window_message(xxemul *emulator, uint64_t w
 XXEMUL_API const char *xxemul_process_error(const xxemul *emulator);
 XXEMUL_API void xxemul_destroy(xxemul *emulator);
 
+/** Machine save-state: write the whole machine (CPU, x87, memory, video and
+ * device state, and for MS-DOS the process session: drives, open files with
+ * their positions, FCB files, directory searches, the EXEC parent stack) to a
+ * versioned file, and restore it later.
+ *
+ * Load into an emulator created for the same kind of machine: architecture,
+ * CPU model and memory region must match, else XXEMUL_STATUS_UNSUPPORTED_IMAGE.
+ * A load is transactional: on any failure the live machine is unchanged.
+ * Callbacks, hooks and other host-owned attachments of the live emulator are
+ * kept. Host files are not part of a state: open files, disk images and
+ * floppies are re-attached by path (XXEMUL_STATUS_IO_ERROR if one is gone), and
+ * their content is whatever is on disk at load time.
+ *
+ * Supported for self-contained machines (MS-DOS, bare CPU images, and CP/M
+ * through xxemul_cpm_save_state). A machine with an OS personality (Windows,
+ * Win16, OS/2, Linux/FreeBSD, Darwin, AmigaOS) returns
+ * XXEMUL_STATUS_UNSUPPORTED_IMAGE. Call between steps, never from a callback.
+ * A state file belongs to the emulator build that wrote it. */
+XXEMUL_API xxemul_status xxemul_save_state(xxemul *emulator, const char *path);
+XXEMUL_API xxemul_status xxemul_load_state(xxemul *emulator, const char *path);
+/** Called by xxemul_load_state_ex before anything changes, with the caller blob
+ * stored by xxemul_save_state_ex (NULL and 0 when the file has none). Return
+ * nonzero to accept it; zero refuses the whole load. The bytes are only valid
+ * during the call. */
+typedef int (*xxemul_state_extra_callback)(void *context, const void *extra, size_t extra_size);
+/** As above, with an optional opaque caller blob stored beside the machine (a
+ * frontend or wrapper keeps its own state there) and an optional diagnostic
+ * written to error (error_size bytes, always terminated). */
+XXEMUL_API xxemul_status xxemul_save_state_ex(xxemul *emulator, const char *path, const void *extra, size_t extra_size,
+                                              char *error, size_t error_size);
+XXEMUL_API xxemul_status xxemul_load_state_ex(xxemul *emulator, const char *path, xxemul_state_extra_callback accept_extra,
+                                              void *extra_context, char *error, size_t error_size);
+
 /** Real-mode segment:offset to 20-bit physical address. */
 XXEMUL_API uint32_t xxemul_dos_linear(uint16_t segment, uint16_t offset);
 XXEMUL_API xxemul_status xxemul_dos_get_exit_code(const xxemul *emulator, uint8_t *exit_code);

@@ -51,6 +51,12 @@ int xxemul_cpm_exit_code(const xxemul_cpm *emulator);
  * through xxemul_cpm_run, which also services BDOS and BIOS entry points.
  * NULL for a NULL emulator. */
 xxemul *xxemul_cpm_get_cpu(xxemul_cpm *emulator);
+/* Machine save-state (see xxemul_save_state): the CPU core and memory plus the
+ * BDOS state (DMA, user, pending keys, directory search). Load into a machine
+ * created for the same CPU; the drive A: directory or image of the live machine
+ * is kept. Call between xxemul_cpm_run calls. error is optional. */
+xxemul_status xxemul_cpm_save_state(xxemul_cpm *emulator, const char *path, char *error, size_t error_size);
+xxemul_status xxemul_cpm_load_state(xxemul_cpm *emulator, const char *path, char *error, size_t error_size);
 
 #ifdef __cplusplus
 }

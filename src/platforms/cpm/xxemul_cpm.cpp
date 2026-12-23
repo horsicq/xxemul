@@ -249,6 +249,142 @@ bool CpmMachine::pushKey(uint8_t byte)
     return true;
 }
 
+namespace {
+void putLe(std::vector<uint8_t> &out, uint64_t value, unsigned bytes)
+{
+    for (unsigned i = 0; i < bytes; ++i) out.push_back(static_cast<uint8_t>(value >> (8 * i)));
+}
+
+struct SnapshotReader {
+    const uint8_t *bytes;
+    size_t size;
+    size_t offset = 0;
+    bool failed = false;
+    uint64_t le(unsigned count)
+    {
+        uint64_t value = 0;
+        if (failed || count > size - offset) {
+            failed = true;
+            return 0;
+        }
+        for (unsigned i = 0; i < count; ++i) value |= static_cast<uint64_t>(bytes[offset + i]) << (8 * i);
+        offset += count;
+        return value;
+    }
+    const uint8_t *take(size_t count)
+    {
+        if (failed || count > size - offset) {
+            failed = true;
+            return nullptr;
+        }
+        const uint8_t *start = bytes + offset;
+        offset += count;
+        return start;
+    }
+};
+
+constexpr char snapshotMagic[4] = {'C', 'P', 'M', 'S'};
+constexpr uint32_t snapshotVersion = 1;
+} // namespace
+
+/* "CPMS", u32 version, u16 DMA, u8 user, u8 read-only, u8 exited, u32 exit code,
+ * u64 line length, u64 search position, u32 search extent, u32 key count + keys,
+ * u32 search count + (11-byte name, u32 length, UTF-8 host path) each. */
+std::vector<uint8_t> CpmMachine::snapshotBytes() const
+{
+    std::vector<uint8_t> out(snapshotMagic, snapshotMagic + 4);
+    putLe(out, snapshotVersion, 4);
+    putLe(out, dma_, 2);
+    out.push_back(user_);
+    out.push_back(readOnly_ ? 1 : 0);
+    out.push_back(exited_ ? 1 : 0);
+    putLe(out, static_cast<uint32_t>(exitCode_), 4);
+    putLe(out, lineLength_, 8);
+    putLe(out, searchPosition_, 8);
+    putLe(out, searchExtent_, 4);
+    putLe(out, keys_.size(), 4);
+    out.insert(out.end(), keys_.begin(), keys_.end());
+    putLe(out, search_.size(), 4);
+    for (const auto &entry : search_) {
+        const auto encoded = entry.path.u8string();
+        out.insert(out.end(), entry.name.begin(), entry.name.end());
+        putLe(out, encoded.size(), 4);
+        for (auto byte : encoded) out.push_back(static_cast<uint8_t>(byte));
+    }
+    return out;
+}
+
+bool CpmMachine::parseSnapshot(const uint8_t *bytes, size_t size, Snapshot &snapshot)
+{
+    SnapshotReader in{bytes, size};
+    const uint8_t *magic = in.take(4);
+    if (!magic || std::memcmp(magic, snapshotMagic, 4) != 0 || in.le(4) != snapshotVersion) return false;
+    snapshot.dma = static_cast<uint16_t>(in.le(2));
+    snapshot.user = static_cast<uint8_t>(in.le(1));
+    snapshot.readOnly = in.le(1) != 0;
+    snapshot.exited = in.le(1) != 0;
+    snapshot.exitCode = static_cast<int32_t>(static_cast<uint32_t>(in.le(4)));
+    snapshot.lineLength = in.le(8);
+    snapshot.searchPosition = in.le(8);
+    snapshot.searchExtent = static_cast<uint32_t>(in.le(4));
+    const auto keyCount = static_cast<size_t>(in.le(4));
+    const uint8_t *keys = in.take(keyCount);
+    if (in.failed || keyCount > 4096) return false;
+    snapshot.keys.assign(keys, keys + keyCount);
+    const auto searchCount = static_cast<size_t>(in.le(4));
+    if (in.failed || searchCount > 65536) return false;
+    for (size_t i = 0; i < searchCount; ++i) {
+        DirectoryFile entry;
+        const uint8_t *name = in.take(entry.name.size());
+        const auto length = static_cast<size_t>(in.le(4));
+        const uint8_t *path = in.take(length);
+        if (in.failed) return false;
+        std::copy(name, name + entry.name.size(), entry.name.begin());
+        entry.path = std::filesystem::u8path(std::string(reinterpret_cast<const char *>(path), length));
+        snapshot.search.push_back(std::move(entry));
+    }
+    if (in.failed || in.offset != in.size || snapshot.searchPosition > snapshot.search.size() || snapshot.lineLength > 255) return false;
+    snapshot.valid = true;
+    return true;
+}
+
+int CpmMachine::acceptSnapshot(void *context, const void *extra, size_t size)
+{
+    try {
+        return extra && parseSnapshot(static_cast<const uint8_t *>(extra), size, *static_cast<Snapshot *>(context));
+    } catch (...) {
+        return 0;
+    }
+}
+
+xxemul_status CpmMachine::saveState(const char *path, char *error, size_t errorSize) const
+{
+    if (!cpu_) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    const auto bytes = snapshotBytes();
+    return xxemul_save_state_ex(cpu_.get(), path, bytes.data(), bytes.size(), error, errorSize);
+}
+
+xxemul_status CpmMachine::loadState(const char *path, char *error, size_t errorSize)
+{
+    if (!cpu_) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    Snapshot snapshot;
+    /* The core validates the file and asks acceptSnapshot before it changes anything. */
+    const auto status = xxemul_load_state_ex(cpu_.get(), path, acceptSnapshot, &snapshot, error, errorSize);
+    if (status != XXEMUL_STATUS_OK) return status;
+    keys_ = std::move(snapshot.keys);
+    search_ = std::move(snapshot.search);
+    searchPosition_ = static_cast<size_t>(snapshot.searchPosition);
+    searchExtent_ = snapshot.searchExtent;
+    lineLength_ = static_cast<size_t>(snapshot.lineLength);
+    dma_ = snapshot.dma;
+    user_ = snapshot.user;
+    readOnly_ = snapshot.readOnly;
+    exited_ = snapshot.exited;
+    exitCode_ = snapshot.exitCode;
+    error_.clear();
+    return XXEMUL_STATUS_OK;
+}
+
 CpmMachine::Result CpmMachine::fail(std::string message)
 {
     error_ = std::move(message);
@@ -849,4 +985,30 @@ int xxemul_cpm_exit_code(const xxemul_cpm *emulator)
 xxemul *xxemul_cpm_get_cpu(xxemul_cpm *emulator)
 {
     return emulator ? emulator->machine.cpu() : nullptr;
+}
+
+xxemul_status xxemul_cpm_save_state(xxemul_cpm *emulator, const char *path, char *error, size_t errorSize)
+{
+    cpm_set_error(error, errorSize, "");
+    if (!emulator || !path) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    try {
+        return emulator->machine.saveState(path, error, errorSize);
+    } catch (...) {
+        cpm_set_error(error, errorSize, "Failed to save the CP/M machine state");
+        return XXEMUL_STATUS_OUT_OF_MEMORY;
+    }
+}
+
+xxemul_status xxemul_cpm_load_state(xxemul_cpm *emulator, const char *path, char *error, size_t errorSize)
+{
+    cpm_set_error(error, errorSize, "");
+    if (!emulator || !path) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    try {
+        const auto status = emulator->machine.loadState(path, error, errorSize);
+        if (status == XXEMUL_STATUS_OK) emulator->unexpectedError[0] = '\0';
+        return status;
+    } catch (...) {
+        cpm_set_error(error, errorSize, "Failed to load the CP/M machine state");
+        return XXEMUL_STATUS_OUT_OF_MEMORY;
+    }
 }

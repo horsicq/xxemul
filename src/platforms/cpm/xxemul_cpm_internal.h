@@ -28,6 +28,10 @@ public:
     const std::string &error() const { return error_; }
     int exitCode() const { return exitCode_; }
     xxemul *cpu() const { return cpu_.get(); }
+    /* Machine save-state: the Z80 core, its memory and the BDOS state below.
+     * Files are opened per BDOS call, so there are no host handles to restore. */
+    xxemul_status saveState(const char *path, char *error, size_t errorSize) const;
+    xxemul_status loadState(const char *path, char *error, size_t errorSize);
 
 private:
     using Fcb = std::array<uint8_t, 36>;
@@ -36,6 +40,24 @@ private:
         FileName name;
         std::filesystem::path path;
     };
+
+    /* The BDOS/console state stored beside the core in a state file. */
+    struct Snapshot {
+        std::deque<uint8_t> keys;
+        std::vector<DirectoryFile> search;
+        uint64_t searchPosition = 0;
+        uint32_t searchExtent = 0;
+        uint64_t lineLength = 0;
+        uint16_t dma = 0x80;
+        uint8_t user = 0;
+        bool readOnly = false;
+        bool exited = false;
+        int32_t exitCode = 0;
+        bool valid = false;
+    };
+    std::vector<uint8_t> snapshotBytes() const;
+    static bool parseSnapshot(const uint8_t *bytes, size_t size, Snapshot &snapshot);
+    static int acceptSnapshot(void *context, const void *extra, size_t size);
 
     Result bdos(xxemul_z80_state &registers);
     Result bios(xxemul_z80_state &registers);

@@ -67,7 +67,11 @@ enum win16_api {
     API_PAINT_WINDOW, API_FILL_RECT, API_DRAW_FOCUS_RECT,
     API_PRIVATE_PROFILE_STRING, API_PRIVATE_PROFILE_INTEGER, API_WRITE_PRIVATE_PROFILE_STRING,
     API_GLOBAL_ATOM, API_SHELL_REGISTRY_KEY,
-    API_SET_WINDOWS_HOOK, API_UNHOOK_WINDOWS_HOOK, API_CALL_NEXT_HOOK
+    API_SET_WINDOWS_HOOK, API_UNHOOK_WINDOWS_HOOK, API_CALL_NEXT_HOOK,
+    API_OPEN_COMM, API_CLOSE_COMM, API_READ_COMM, API_WRITE_COMM, API_GET_COMM_ERROR,
+    API_SET_COMM_STATE, API_GET_COMM_STATE, API_BUILD_COMM_DCB, API_FLUSH_COMM,
+    API_TRANSMIT_COMM_CHAR, API_UNGET_COMM_CHAR, API_SET_COMM_BREAK, API_CLEAR_COMM_BREAK,
+    API_SET_COMM_EVENT_MASK, API_GET_COMM_EVENT_MASK, API_ENABLE_COMM_NOTIFICATION
 };
 
 typedef struct win16_api_entry {
@@ -306,6 +310,23 @@ static const win16_api_entry known_apis[] = {
     {"USER", "AnsiNext", 472, 4, API_ANSI_NEXT},
     {"USER", "AnsiPrev", 473, 8, API_ANSI_PREV},
     {"USER", "SystemParametersInfo", 483, 10, API_SYSTEM_PARAMETERS},
+    /* Win 3.x serial comm API (USER.200-215), backed by the shared UART. */
+    {"USER", "OpenComm", 200, 8, API_OPEN_COMM},
+    {"USER", "SetCommState", 201, 4, API_SET_COMM_STATE},
+    {"USER", "GetCommState", 202, 6, API_GET_COMM_STATE},
+    {"USER", "GetCommError", 203, 6, API_GET_COMM_ERROR},
+    {"USER", "ReadComm", 204, 8, API_READ_COMM},
+    {"USER", "WriteComm", 205, 8, API_WRITE_COMM},
+    {"USER", "TransmitCommChar", 206, 4, API_TRANSMIT_COMM_CHAR},
+    {"USER", "CloseComm", 207, 2, API_CLOSE_COMM},
+    {"USER", "SetCommEventMask", 208, 4, API_SET_COMM_EVENT_MASK},
+    {"USER", "GetCommEventMask", 209, 4, API_GET_COMM_EVENT_MASK},
+    {"USER", "SetCommBreak", 210, 2, API_SET_COMM_BREAK},
+    {"USER", "ClearCommBreak", 211, 2, API_CLEAR_COMM_BREAK},
+    {"USER", "UngetCommChar", 212, 4, API_UNGET_COMM_CHAR},
+    {"USER", "BuildCommDCB", 213, 8, API_BUILD_COMM_DCB},
+    {"USER", "FlushComm", 214, 4, API_FLUSH_COMM},
+    {"USER", "EnableCommNotification", 215, 8, API_ENABLE_COMM_NOTIFICATION},
     {"SHELL", "RegOpenKey", 1, 12, API_SHELL_REGISTRY_KEY},
     {"SHELL", "RegCreateKey", 2, 12, API_SHELL_REGISTRY_KEY},
     {"SHELL", "RegCloseKey", 3, 4, API_SHELL_REGISTRY_KEY},
@@ -2893,6 +2914,194 @@ static xxemul_status translate_codepage(xxemul_win16 *process, const uint8_t *ar
     return XXEMUL_STATUS_OK;
 }
 
+/* Win 3.x serial comm API (USER.200-215). Device id = 0-based COM index
+ * (OpenComm("COM1")->0 ...); data, line errors and modem status come from the
+ * shared UART (process->cpu) so --serial / --serial-stdin / --serial-error work
+ * exactly as for DOS. Returns the 16-bit value for AX (negative IE_* as 0xFFFF
+ * etc.); sets *large for the one function (SetCommEventMask) that returns a far
+ * pointer. Pascal args: rightmost parameter at offset 0. */
+static uint16_t win16_comm_port_of(const char *name)
+{
+    if (name && (name[0] == 'C' || name[0] == 'c') && (name[1] == 'O' || name[1] == 'o') &&
+        (name[2] == 'M' || name[2] == 'm') && name[3] >= '1' && name[3] <= '4' &&
+        (name[4] == 0 || name[4] == ':'))
+        return (uint16_t)(name[3] - '1');
+    return 0xFFFFu;
+}
+
+static void win16_comm_ensure_port(xxemul_win16 *process, unsigned port)
+{
+    unsigned com = 0u, lpt = 0u;
+    xxemul_get_ports(process->cpu, &com, &lpt);
+    if (port + 1u > com) xxemul_set_ports(process->cpu, port + 1u, lpt);
+}
+
+static uint32_t win16_comm_api(xxemul_win16 *process, const win16_api_entry *api,
+                               const uint8_t *args, int *large)
+{
+    switch (api->api) {
+        case API_OPEN_COMM: {
+            const char *name = guest_string(process, win16_u32(args + 4u), NULL);
+            uint16_t port = win16_comm_port_of(name);
+            if (port >= WIN16_COMM_PORTS) return 0xFFFFu; /* IE_BADID */
+            win16_comm_ensure_port(process, port);
+            process->comm[port].open = 1u;
+            process->comm[port].event_mask = 0u;
+            process->comm[port].events = 0u;
+            memset(process->comm[port].dcb, 0, WIN16_DCB_BYTES);
+            process->comm[port].dcb[0] = (uint8_t)port; /* Id */
+            process->comm[port].dcb[1] = 0x80u;         /* BaudRate 9600 = 0x2580 */
+            process->comm[port].dcb[2] = 0x25u;
+            process->comm[port].dcb[3] = 8u;            /* ByteSize */
+            return port;                                /* device id */
+        }
+        case API_CLOSE_COMM: {
+            uint16_t id = win16_u16(args);
+            if (id < WIN16_COMM_PORTS) process->comm[id].open = 0u;
+            return 0u;
+        }
+        case API_READ_COMM: {
+            uint16_t id = win16_u16(args + 6u), cb = win16_u16(args);
+            uint8_t *dst = cb ? pointer_at(process, win16_u32(args + 2u), cb, 1) : NULL;
+            size_t got = 0u;
+            if (id >= WIN16_COMM_PORTS) return 0xFFFFu;
+            if (dst && cb) {
+                size_t left = cb;
+                while (left) {
+                    uint8_t tmp[256];
+                    size_t chunk = left > sizeof(tmp) ? sizeof(tmp) : left;
+                    size_t n = xxemul_serial_read(process->cpu, id, tmp, chunk);
+                    if (!n) break;
+                    memcpy(dst + got, tmp, n);
+                    got += n;
+                    left -= n;
+                }
+            }
+            return (uint16_t)got;
+        }
+        case API_WRITE_COMM: {
+            uint16_t id = win16_u16(args + 6u), cb = win16_u16(args);
+            const uint8_t *src = cb ? pointer_at(process, win16_u32(args + 2u), cb, 0) : NULL;
+            if (id >= WIN16_COMM_PORTS) return 0xFFFFu;
+            if (src && cb) xxemul_serial_transmit(process->cpu, id, src, cb);
+            return cb;
+        }
+        case API_GET_COMM_ERROR: {
+            uint16_t id = win16_u16(args + 4u);
+            uint32_t stat = win16_u32(args);
+            unsigned errors = id < WIN16_COMM_PORTS ? xxemul_serial_take_line_errors(process->cpu, id) : 0u;
+            unsigned inque = id < WIN16_COMM_PORTS ? xxemul_serial_rx_count(process->cpu, id) : 0u;
+            if (stat >> 16u) { /* byte-packed 16-bit COMSTAT: BYTE status; UINT cbInQue; UINT cbOutQue (5 bytes) */
+                uint8_t *p = pointer_at(process, stat, 5u, 1);
+                if (p) { p[0] = 0; p[1] = (uint8_t)inque; p[2] = (uint8_t)(inque >> 8); p[3] = 0; p[4] = 0; }
+            }
+            return (uint16_t)errors; /* CE_* == LSR error bits (0x02 OE,0x04 PE,0x08 FE,0x10 BI) */
+        }
+        case API_SET_COMM_STATE: {
+            const uint8_t *src = pointer_at(process, win16_u32(args), WIN16_DCB_BYTES, 0);
+            uint16_t id;
+            if (!src) return 0xFFFFu;
+            id = src[0]; /* DCB.Id */
+            if (id >= WIN16_COMM_PORTS) return 0xFFFFu;
+            win16_comm_ensure_port(process, id);
+            memcpy(process->comm[id].dcb, src, WIN16_DCB_BYTES);
+            process->comm[id].open = 1u;
+            return 0u;
+        }
+        case API_GET_COMM_STATE: {
+            uint16_t id = win16_u16(args + 4u);
+            uint8_t *dst = pointer_at(process, win16_u32(args), WIN16_DCB_BYTES, 1);
+            if (id >= WIN16_COMM_PORTS || !dst) return 0xFFFFu;
+            process->comm[id].dcb[0] = (uint8_t)id;
+            memcpy(dst, process->comm[id].dcb, WIN16_DCB_BYTES);
+            return 0u;
+        }
+        case API_BUILD_COMM_DCB: {
+            const char *def = guest_string(process, win16_u32(args + 4u), NULL);
+            uint8_t *dst = pointer_at(process, win16_u32(args), WIN16_DCB_BYTES, 1);
+            unsigned long baud = 9600u;
+            unsigned data = 8u, stop = 0u;
+            char par = 'N';
+            uint16_t id = 0u;
+            if (!dst) return 0xFFFFu;
+            if (def) {
+                const char *s = def;
+                if ((s[0] == 'C' || s[0] == 'c') && (s[1] == 'O' || s[1] == 'o') &&
+                    (s[2] == 'M' || s[2] == 'm') && s[3] >= '1' && s[3] <= '4') {
+                    id = (uint16_t)(s[3] - '1');
+                    s += 4;
+                    if (*s == ':') ++s;
+                }
+                while (*s == ' ') ++s;
+                if (*s) baud = strtoul(s, NULL, 10);
+                { const char *c = strchr(s, ',');
+                  if (c && c[1]) { ++c; while (*c == ' ') ++c; par = *c;
+                    { const char *d = strchr(c, ',');
+                      if (d && d[1]) { ++d; while (*d == ' ') ++d; data = (unsigned)(*d - '0');
+                        { const char *e = strchr(d, ',');
+                          if (e && e[1] == '2') stop = 2u; } } } } }
+            }
+            memset(dst, 0, WIN16_DCB_BYTES);
+            dst[0] = (uint8_t)id;
+            dst[1] = (uint8_t)(baud & 0xFFu);
+            dst[2] = (uint8_t)((baud >> 8) & 0xFFu);
+            dst[3] = (uint8_t)data;
+            dst[4] = (uint8_t)((par == 'O' || par == 'o') ? 1u : (par == 'E' || par == 'e') ? 2u :
+                               (par == 'M' || par == 'm') ? 3u : (par == 'S' || par == 's') ? 4u : 0u);
+            dst[5] = (uint8_t)stop;
+            return 0u;
+        }
+        case API_FLUSH_COMM: {
+            uint16_t id = win16_u16(args + 2u), queue = win16_u16(args);
+            if (id < WIN16_COMM_PORTS && queue == 1u) { /* 1 = receive queue */
+                uint8_t drop[64];
+                while (xxemul_serial_read(process->cpu, id, drop, sizeof(drop)) != 0u) { }
+            }
+            return 0u;
+        }
+        case API_TRANSMIT_COMM_CHAR: {
+            uint16_t id = win16_u16(args + 2u);
+            uint8_t ch = (uint8_t)win16_u16(args);
+            if (id >= WIN16_COMM_PORTS) return 0xFFFFu;
+            xxemul_serial_transmit(process->cpu, id, &ch, 1u);
+            return 0u;
+        }
+        case API_UNGET_COMM_CHAR: {
+            uint16_t id = win16_u16(args + 2u);
+            uint8_t ch = (uint8_t)win16_u16(args);
+            if (id >= WIN16_COMM_PORTS) return 0xFFFFu;
+            xxemul_serial_input(process->cpu, id, &ch, 1u);
+            return 0u;
+        }
+        case API_SET_COMM_BREAK:
+        case API_CLEAR_COMM_BREAK: {
+            uint16_t id = win16_u16(args);
+            return id < WIN16_COMM_PORTS ? 0u : 0xFFFFu;
+        }
+        case API_SET_COMM_EVENT_MASK: {
+            uint16_t id = win16_u16(args + 2u), mask = win16_u16(args);
+            if (id < WIN16_COMM_PORTS) process->comm[id].event_mask = mask;
+            *large = 1; /* LPWORD (far) to the event word; NULL — poll via GetCommEventMask */
+            return 0u;
+        }
+        case API_GET_COMM_EVENT_MASK: {
+            uint16_t id = win16_u16(args + 2u), clear = win16_u16(args);
+            unsigned events = 0u;
+            if (id < WIN16_COMM_PORTS) {
+                if (xxemul_serial_rx_count(process->cpu, id)) events |= 0x0001u;   /* EV_RXCHAR */
+                if (xxemul_serial_line_errors(process->cpu, id)) events |= 0x0080u; /* EV_ERR */
+                events &= process->comm[id].event_mask;
+                process->comm[id].events &= (uint16_t)~clear;
+            }
+            return (uint16_t)events;
+        }
+        case API_ENABLE_COMM_NOTIFICATION:
+            return 1u; /* TRUE; async WM_COMMNOTIFY delivery not implemented */
+        default:
+            return 0u;
+    }
+}
+
 static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *api)
 {
     int cdecl_format = api->api == API_WVSPRINTF && api->ordinal == 420u;
@@ -3976,6 +4185,13 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
             result = (uint16_t)process->cpu->x86.gpr[XXEMUL_X86_RAX];
             break;
         }
+        case API_OPEN_COMM: case API_CLOSE_COMM: case API_READ_COMM: case API_WRITE_COMM:
+        case API_GET_COMM_ERROR: case API_SET_COMM_STATE: case API_GET_COMM_STATE:
+        case API_BUILD_COMM_DCB: case API_FLUSH_COMM: case API_TRANSMIT_COMM_CHAR:
+        case API_UNGET_COMM_CHAR: case API_SET_COMM_BREAK: case API_CLEAR_COMM_BREAK:
+        case API_SET_COMM_EVENT_MASK: case API_GET_COMM_EVENT_MASK: case API_ENABLE_COMM_NOTIFICATION:
+            result = win16_comm_api(process, api, args, &large);
+            break;
     }
     const int yield_to_child = process->child_schedule == WIN16_PARENT_RUNNING && api->api == API_PEEK_MESSAGE &&
                                !(win16_u16(args) & WIN16_PM_NOYIELD);

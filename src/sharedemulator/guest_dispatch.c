@@ -295,3 +295,23 @@ void guest_audio_idle(guest_machine *machine, size_t instructions)
 {
     if (machine->vt->audio_idle) machine->vt->audio_idle((guest_machine *)machine->backend, instructions);
 }
+
+/* ---- machine save-state ---------------------------------------------------- */
+
+xxemul_status guest_save_state(guest_machine *machine, const char *path, char *error, size_t error_size)
+{
+    if (!machine->vt->save_state) {
+        if (error && error_size) snprintf(error, error_size, "Save state is not supported for the %s backend", machine->vt->name);
+        return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    }
+    return machine->vt->save_state((guest_machine *)machine->backend, path, error, error_size);
+}
+
+xxemul_status guest_load_state(guest_machine *machine, const char *path, char *error, size_t error_size)
+{
+    if (!machine->vt->load_state) {
+        if (error && error_size) snprintf(error, error_size, "Load state is not supported for the %s backend", machine->vt->name);
+        return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    }
+    return machine->vt->load_state((guest_machine *)machine->backend, path, error, error_size);
+}

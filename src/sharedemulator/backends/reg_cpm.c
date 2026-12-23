@@ -20,6 +20,8 @@ const guest_backend *cpm_backend(void)
         .exit_code = guest_exit_code,
         .error = guest_error,
         .key = guest_key,
+        .save_state = guest_save_state,
+        .load_state = guest_load_state,
     };
     return &vt;
 }

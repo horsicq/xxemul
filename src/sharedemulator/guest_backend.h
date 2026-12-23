@@ -48,6 +48,10 @@ typedef struct guest_backend {
     size_t (*audio_read)(guest_machine *guest, int16_t *samples, size_t frames);
     void (*audio_discard)(guest_machine *guest);
     void (*audio_idle)(guest_machine *guest, size_t instructions);
+
+    /* Machine save-state (guest_save_state / guest_load_state). */
+    xxemul_status (*save_state)(guest_machine *guest, const char *path, char *error, size_t error_size);
+    xxemul_status (*load_state)(guest_machine *guest, const char *path, char *error, size_t error_size);
 } guest_backend;
 
 #ifdef __cplusplus

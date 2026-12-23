@@ -170,6 +170,21 @@ static void usage(void)
     puts("  --trace-file PATH  Write the --trace lines to PATH instead of stderr");
     puts("  --disasm-file PATH  Save the Disassembly view (instructions around the current");
     puts("                    address) to PATH when the guest exits, faults or stops");
+#ifdef CX_RETRO_SAVE_STATE
+#if defined(CX_RETRO_DOS) || defined(CX_RETRO_CPM)
+    puts("  --save-state PATH  Save the whole machine state (CPU, memory, devices, open files)");
+    puts("                    to PATH when the run ends: guest exit, --max-steps limit or close");
+    puts("  --load-state PATH  Restore a saved machine state right after PROGRAM is loaded,");
+    puts("                    then continue from there. Use the same PROGRAM and options");
+    puts("  --state-slot N    Slot N (0-99) is the file PROGRAM.N.xst: resume from it when it");
+    puts("                    exists and save to it when the run ends");
+#else
+    puts("  --save-state PATH  Save the whole machine state to PATH when the run ends");
+    puts("  --load-state PATH  Restore a saved machine state right after PROGRAM is loaded");
+    puts("  --state-slot N    Slot N (0-99) is the file PROGRAM.N.xst, for both of the above");
+    puts("                    (not supported for this guest system yet: reports an error)");
+#endif
+#endif
 #if defined(CX_RETRO_GUI)
     puts("  --smoke-test     Exit after guest termination");
     puts("  --frame PATH     Save the final 640x480 framebuffer as a PPM image");
@@ -184,6 +199,7 @@ static void usage(void)
 #elif defined(CX_RETRO_DOS)
     puts("  --screen-text PATH  Save the final DOS VGA text screen as OEM bytes");
     puts("  --screenshot PATH   Save the final video frame as a 640x480 PPM image");
+    puts("  --run-ms N          Stop after N ms of run time, keeping the current frame");
 #endif
 #if defined(CX_RETRO_DOS) && !defined(CX_RETRO_GUI)
     puts("  --audio-wav PATH   Save emulated PC speaker audio as a WAV file");
@@ -199,7 +215,7 @@ static void usage(void)
     puts("  --disk-free MIB  Report a fixed, all-free disk of MIB megabytes (INT 21h 36h)");
     puts("  --printer        Echo LPT output (INT 17h) to stdout");
 #endif
-#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_RETRO_UNIVERSAL)
+#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_RETRO_UNIVERSAL)
     puts("  --serial [LIST]  Echo COM transmit to stdout; a list (e.g. 3,4) also enables those ports");
     puts("  --serial-stdin [LIST]  Feed host stdin into COM receive FIFOs (e.g. 2 or 3,4; default COM1)");
     puts("  --serial-error N[:MASK]  Raise a COM line-status error (N=1-4; MASK hex OE/PE/FE/BI, default PE+FE)");
@@ -236,6 +252,9 @@ static int start(int argc, const char *const *argv)
 {
     retro_options options = {0};
     char *directory = NULL;
+    char *state_slot_path = NULL; /* owned: PROGRAM.N.xst of --state-slot */
+    int state_slot = -1;
+    (void)state_slot;
 #ifdef CX_NATIVE_WINDOWS
     char *script_registry = NULL;
 #endif
@@ -296,7 +315,7 @@ static int start(int argc, const char *const *argv)
             continue;
         }
 #endif
-#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_RETRO_UNIVERSAL)
+#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_RETRO_UNIVERSAL)
         if (strcmp(argument, "--serial") == 0) {
             options.guest.echo_serial = 1;
             /* Optional COM list 1-4 echoes transmit on those ports, bringing
@@ -401,6 +420,19 @@ static int start(int argc, const char *const *argv)
             if (options.script_options) goto invalid;
             options.script_options = argv[index++];
         }
+#ifdef CX_RETRO_SAVE_STATE
+        else if (strcmp(argument, "--save-state") == 0) {
+            if (options.save_state_path || !argv[index][0]) goto invalid;
+            options.save_state_path = argv[index++];
+        } else if (strcmp(argument, "--load-state") == 0) {
+            if (options.load_state_path || !argv[index][0]) goto invalid;
+            options.load_state_path = argv[index++];
+        } else if (strcmp(argument, "--state-slot") == 0) {
+            const char *slot = argv[index++];
+            if (state_slot >= 0 || slot[0] < '0' || slot[0] > '9' || (slot[1] && (slot[1] < '0' || slot[1] > '9' || slot[2]))) goto invalid;
+            state_slot = slot[1] ? (slot[0] - '0') * 10 + (slot[1] - '0') : slot[0] - '0';
+        }
+#endif
 #ifdef CX_NATIVE_WINDOWS
         else if (strcmp(argument, "--native-dll") == 0) {
             if (!argv[index][0] || options.guest.native_dll_count == sizeof(options.guest.native_dlls) / sizeof(options.guest.native_dlls[0])) goto invalid;
@@ -589,6 +621,13 @@ static int start(int argc, const char *const *argv)
 #ifdef CX_NATIVE_ANDROID
             if (!options.max_steps) options.max_steps = RETRO_DEFAULT_MAX_STEPS;
 #endif
+        } else if (strcmp(argument, "--run-ms") == 0) {
+            char *end;
+            const char *count = argv[index++];
+            errno = 0;
+            unsigned long long parsed = strtoull(count, &end, 10);
+            if (*count < '0' || *count > '9' || *end || errno) goto invalid;
+            options.max_ms = (uint64_t)parsed;
         } else if (strcmp(argument, "--cycles") == 0) {
             const char *count = argv[index++];
             if (strcmp(count, "max") == 0) options.cycles = 0u;
@@ -614,6 +653,29 @@ static int start(int argc, const char *const *argv)
         }
 #endif
     }
+#ifdef CX_RETRO_SAVE_STATE
+    if (state_slot >= 0) {
+        /* A slot is a state file beside the program: resume from it when it is
+         * there, and write it when the run ends. Explicit paths take precedence. */
+        size_t size;
+        FILE *existing;
+        if (!options.guest.path) goto invalid;
+        size = strlen(options.guest.path) + 16u;
+        state_slot_path = malloc(size);
+        if (!state_slot_path) {
+            free(directory);
+            return 2;
+        }
+        snprintf(state_slot_path, size, "%s.%d.xst", options.guest.path, state_slot);
+        if (!options.save_state_path) options.save_state_path = state_slot_path;
+        existing = options.load_state_path ? NULL : fopen(state_slot_path, "rb");
+        if (existing) {
+            fclose(existing);
+            options.load_state_path = state_slot_path;
+        }
+    }
+    if ((options.save_state_path || options.load_state_path) && !options.guest.path) goto invalid;
+#endif
     int use_script = options.script_path != NULL;
 #ifdef CX_NATIVE_WINDOWS
     if (use_script && options.ui_script_path) goto invalid;
@@ -627,13 +689,15 @@ static int start(int argc, const char *const *argv)
         if (!script_registry) {
             fputs(CX_RETRO_NAME ": cannot allocate the guest registry path\n", stderr);
             free(directory);
+            free(state_slot_path);
             return 2;
         }
         options.default_registry_file = script_registry;
     }
 #endif
     if (options.script_path) {
-        int frontend_output = options.smoke || options.frame_path || options.trace_limit || options.disasm_path;
+        int frontend_output = options.smoke || options.frame_path || options.trace_limit || options.disasm_path ||
+                              options.save_state_path || options.load_state_path;
 #ifdef CX_RETRO_GUI
         frontend_output |= options.host_key != 0;
 #ifdef CX_NATIVE_WINDOWS
@@ -646,6 +710,7 @@ static int start(int argc, const char *const *argv)
         if (frontend_output) {
             fputs(CX_RETRO_NAME ": --script cannot be combined with interactive frontend or capture options\n", stderr);
             free(directory);
+            free(state_slot_path);
             return 2;
         }
         result = retro_script_run(&options);
@@ -669,6 +734,7 @@ static int start(int argc, const char *const *argv)
     free(script_registry);
 #endif
     free(directory);
+    free(state_slot_path);
     return result;
 
 invalid:
@@ -676,6 +742,7 @@ invalid:
     free(script_registry);
 #endif
     free(directory);
+    free(state_slot_path);
     fputs(CX_RETRO_NAME ": invalid arguments (see --help)\n", stderr);
     return 2;
 }

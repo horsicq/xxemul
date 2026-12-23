@@ -68,3 +68,12 @@ int guest_key(guest_machine *machine, uint8_t ascii, uint8_t scan_code)
     return ascii && xxemul_cpm_push_key((xxemul_cpm *)machine, ascii);
 }
 
+xxemul_status guest_save_state(guest_machine *machine, const char *path, char *error, size_t error_size)
+{
+    return xxemul_cpm_save_state((xxemul_cpm *)machine, path, error, error_size);
+}
+
+xxemul_status guest_load_state(guest_machine *machine, const char *path, char *error, size_t error_size)
+{
+    return xxemul_cpm_load_state((xxemul_cpm *)machine, path, error, error_size);
+}

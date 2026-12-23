@@ -14,6 +14,12 @@
 typedef struct retro_options {
     guest_options guest;
     size_t max_steps;
+    /* --run-ms N: stop after N milliseconds of wall-clock run time and keep the
+     * current frame (so --screenshot captures what is on screen then, like a
+     * real screen grab), instead of only writing at a clean step-limit exit.
+     * 0 (default) disables it. Useful for games that reach their title after a
+     * long load the step budget would cut short. */
+    uint64_t max_ms;
     /* --cycles N: DOSBox-style throttle, target guest instructions per
      * millisecond. 0 (default) runs as fast as the host allows. Honoured by
      * every emulator, since they share this run loop. */
@@ -28,6 +34,8 @@ typedef struct retro_options {
     uint64_t trace_limit;      /* --trace[=N]: instructions to trace, 0 when off. */
     const char *trace_path;    /* --trace-file: NULL writes the trace to stderr. */
     const char *disasm_path;   /* --disasm-file: Disassembly view saved when the guest stops. */
+    const char *save_state_path; /* --save-state / --state-slot: machine state written when the run ends. */
+    const char *load_state_path; /* --load-state / --state-slot: machine state restored after the program loads. */
 #ifdef CX_RETRO_GUI
     unsigned host_key;
     const char *host_key_name;

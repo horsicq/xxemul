@@ -1,6 +1,7 @@
 /* Copyright (c) 2026 hors<horsicq@gmail.com> */
 
 #include "xxemul_internal.h"
+#include "xxemul_state.h"
 #include "xxemul_devices_internal.h"
 
 #include <string.h>
@@ -25,6 +26,12 @@ struct xxemul_vga_planar {
     uint8_t crtc_index;
     uint8_t miscellaneous;
 };
+
+/* Byte size of the planar video memory object, for the machine save-state. */
+size_t xxemul_vga_planar_state_size(void)
+{
+    return sizeof(struct xxemul_vga_planar);
+}
 
 typedef struct xxemul_vga_scanout {
     unsigned width, height;
@@ -99,6 +106,24 @@ static xxemul_vga_dac *vga_dac(xxemul *emulator)
         for (unsigned i = 0; i < 256u; ++i) dac->colors[i] = xxemul_graphics_color((uint8_t)i);
     }
     return dac;
+}
+
+/* Public accessor so the BIOS INT 10h palette functions can reach the lazily
+ * initialized DAC without duplicating its default-palette setup. */
+xxemul_vga_dac *xxemul_vga_dac_state(xxemul *emulator)
+{
+    return vga_dac(emulator);
+}
+
+/* Expand three 6-bit VGA palette components to a 0xAARRGGBB color, matching the
+ * 3C9h DAC port write (component << 2 | component >> 4). */
+uint32_t xxemul_dac_rgb6(uint8_t red, uint8_t green, uint8_t blue)
+{
+    unsigned r = red & 0x3fu, g = green & 0x3fu, b = blue & 0x3fu;
+    r = (r << 2u) | (r >> 4u);
+    g = (g << 2u) | (g >> 4u);
+    b = (b << 2u) | (b >> 4u);
+    return 0xff000000u | (r << 16u) | (g << 8u) | b;
 }
 
 static uint32_t palette_color(const xxemul *emulator, uint8_t index)

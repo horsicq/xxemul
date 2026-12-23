@@ -218,6 +218,9 @@ typedef struct xxemul_vga_dac {
     uint8_t read_index, write_index, read_channel, write_channel;
 } xxemul_vga_dac;
 
+xxemul_vga_dac *xxemul_vga_dac_state(xxemul *emulator);
+uint32_t xxemul_dac_rgb6(uint8_t red, uint8_t green, uint8_t blue);
+
 void xxemul_dump_step_history(xxemul *emulator);
 
 struct xxemul {

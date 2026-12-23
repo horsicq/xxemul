@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "xxemul_internal.h"
 #include "../xxemul_host_path.h"
+#include "xxemul_state.h"
 
 #include <stdio.h>
 
@@ -35,6 +36,7 @@ xxemul_status xxemul_dos_attach_floppy(xxemul *emulator, char drive, const char 
     }
     xx_io_device *previous = emulator->dos_floppy[drive - 'A'];
     emulator->dos_floppy[drive - 'A'] = image;
+    xxemul_dos_files_note_floppy(emulator, (unsigned)(drive - 'A'), path); /* a save-state re-attaches by path */
     if (previous && xx_io_close(previous) != 0) return XXEMUL_STATUS_IO_ERROR;
     return XXEMUL_STATUS_OK;
 }

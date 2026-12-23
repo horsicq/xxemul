@@ -23,6 +23,8 @@ const guest_backend *linux_backend(void)
         .publish_video = guest_publish_video,
         .device_caps = guest_device_caps,
         .device_input = guest_device_input,
+        .save_state = guest_save_state,
+        .load_state = guest_load_state,
     };
     return &vt;
 }

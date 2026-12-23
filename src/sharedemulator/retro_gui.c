@@ -38,7 +38,7 @@
 /* Toolbar/menu action IDs. Menu activations arrive as XXWIDGETS_EVENT_SHORTCUT
  * with value=action, the same path the toolbar buttons and keyboard shortcuts
  * use, so one handler serves all three. */
-enum { OPEN = 1, RESTART, PAUSE, DISASSEMBLY, TRACE, MOUNT, QUIT, OPTIONS, FULLSCREEN };
+enum { OPEN = 1, RESTART, PAUSE, DISASSEMBLY, TRACE, MOUNT, QUIT, OPTIONS, FULLSCREEN, SAVE_STATE, LOAD_STATE };
 #define RETRO_RECENT_MAX 8u
 #define RETRO_RECENT_ACTION_BASE 100 /* recent slot i -> this + i */
 enum { DISASM_PAGE_ROWS = 40, DISASM_BEFORE = 16, DISASM_MIN_COLUMNS = 98, DISASM_MIN_ROWS = 26 };
@@ -476,8 +476,8 @@ static void recent_add(retro_window *ui, const char *path)
  * existing XXWIDGETS_EVENT_SHORTCUT handler. Item enables mirror the toolbar. */
 static int rebuild_menu(retro_window *ui)
 {
-    xxwidgets_menu_item items[RETRO_RECENT_MAX + 12];
-    const char *submenus[RETRO_RECENT_MAX + 12];
+    xxwidgets_menu_item items[RETRO_RECENT_MAX + 16];
+    const char *submenus[RETRO_RECENT_MAX + 16];
     size_t n = 0;
     int running = ui->guest != NULL;
     int can_pause = running && ui->shown_state <= GUEST_WAITING;
@@ -493,6 +493,12 @@ static int rebuild_menu(retro_window *ui)
 #endif
 #ifdef CX_HAS_DISK_IMAGES
     items[n] = (xxwidgets_menu_item){"File", "Mount Disk Image...", MOUNT, 1}; submenus[n++] = NULL;
+#endif
+#ifdef CX_RETRO_SAVE_STATE
+    /* A machine state is saved from, and loaded into, a loaded guest. */
+    items[n] = (xxwidgets_menu_item){"File", NULL, 0, 0}; submenus[n++] = NULL; /* separator */
+    items[n] = (xxwidgets_menu_item){"File", "Save State...", SAVE_STATE, running}; submenus[n++] = NULL;
+    items[n] = (xxwidgets_menu_item){"File", "Load State...", LOAD_STATE, running}; submenus[n++] = NULL;
 #endif
     items[n] = (xxwidgets_menu_item){"File", NULL, 0, 0}; submenus[n++] = NULL; /* separator */
     items[n] = (xxwidgets_menu_item){"File", "Exit", QUIT, 1}; submenus[n++] = NULL;
@@ -690,6 +696,9 @@ static xxwidgets_status setup_shortcuts(retro_window *ui)
         {"F11", FULLSCREEN}
 #ifdef CX_HAS_DISK_IMAGES
         , {"Ctrl+Alt+M", MOUNT}
+#endif
+#ifdef CX_RETRO_SAVE_STATE
+        , {"Ctrl+Alt+S", SAVE_STATE}, {"Ctrl+Alt+L", LOAD_STATE}
 #endif
     };
     return xxwidgets_window_set_shortcuts(ui->window, shortcuts, sizeof(shortcuts) / sizeof(shortcuts[0]));
@@ -1242,6 +1251,95 @@ static void mount_image(retro_window *ui)
         snprintf(message, sizeof(message), "%s will mount as %c: when a program is opened", path, drive);
         status(ui, message);
     }
+}
+#endif
+
+#ifdef CX_RETRO_SAVE_STATE
+/* Write the machine state of the loaded guest to path. The guest lock keeps the
+ * audio worker from stepping the machine meanwhile. Fills message on failure. */
+static int save_state_to(retro_window *ui, const char *path, char *message, size_t message_size)
+{
+    char detail[512] = {0};
+    xxemul_status saved = XXEMUL_STATUS_INVALID_ARGUMENT;
+    guest_lock(ui);
+    if (ui->guest) saved = guest_save_state(ui->guest, path, detail, sizeof(detail));
+    guest_unlock(ui);
+    if (saved == XXEMUL_STATUS_OK) return 1;
+    snprintf(message, message_size, "Cannot save the machine state. %.400s",
+             !ui->guest ? "No guest is loaded" : detail[0] ? detail : xxemul_status_string(saved));
+    return 0;
+}
+
+/* Replace the machine of the loaded guest with the state in path and let it run
+ * on from there. A failed load changes nothing: the guest keeps running. */
+static int load_state_from(retro_window *ui, const char *path, char *message, size_t message_size)
+{
+    char detail[512] = {0};
+    xxemul_status loaded = XXEMUL_STATUS_INVALID_ARGUMENT;
+    release_input(ui);
+    guest_lock(ui);
+    if (ui->guest) loaded = guest_load_state(ui->guest, path, detail, sizeof(detail));
+    if (loaded == XXEMUL_STATUS_OK) {
+        /* The restored machine may be anywhere, also past a guest exit: run it again. */
+        ui->state = ui->shown_state = GUEST_RUNNING;
+        ui->remaining = ui->options->max_steps;
+        ui->limit_reached = 0;
+        ui->result = 0;
+        ui->dirty = 1;
+        ui->force_present = 1;
+#ifdef CX_DOS_AUDIO_WORKER
+        ui->worker.reset_audio = 1;
+#endif
+    }
+    guest_unlock(ui);
+    if (loaded != XXEMUL_STATUS_OK) {
+        snprintf(message, message_size, "Cannot load the machine state. %.400s",
+                 !ui->guest ? "No guest is loaded" : detail[0] ? detail : xxemul_status_string(loaded));
+        return 0;
+    }
+    wake_guest(ui);
+    (void)configure_input(ui);
+    xxwidgets_widget_set_text(ui->pause, ui->paused ? "Resume" : "Pause");
+    xxwidgets_widget_set_enabled(ui->pause, 1);
+    ui->disasm_refresh = 1;
+    ui->disasm_saved = 0;
+    ui->menu_dirty = 1;
+    return 1;
+}
+
+/* File > Save State... / Load State... (Ctrl+Alt+S / Ctrl+Alt+L): pick the
+ * state file, defaulting to one beside the program. */
+static void state_dialog(retro_window *ui, int saving)
+{
+    char message[600];
+    char *path = NULL, *suggested = NULL;
+    int accepted = 0;
+    if (!ui->guest) {
+        status(ui, saving ? "Open a guest program before saving its state" : "Open a guest program before loading a state");
+        return;
+    }
+    if (ui->program.path) {
+        size_t size = strlen(ui->program.path) + 8u;
+        suggested = malloc(size);
+        if (suggested) snprintf(suggested, size, "%s.xst", ui->program.path);
+    }
+    release_input(ui);
+    xxwidgets_status dialog = xxwidgets_file_dialog(ui->window, saving ? XXWIDGETS_FILE_DIALOG_SAVE : XXWIDGETS_FILE_DIALOG_OPEN,
+                                                    saving ? "Save machine state" : "Load machine state",
+                                                    suggested ? suggested : "state.xst", &path, &accepted);
+    free(suggested);
+    if (dialog != XXWIDGETS_OK) {
+        status(ui, xxwidgets_status_string(dialog));
+        return;
+    }
+    if (!accepted) {
+        free(path);
+        return;
+    }
+    if (saving ? save_state_to(ui, path, message, sizeof(message)) : load_state_from(ui, path, message, sizeof(message)))
+        snprintf(message, sizeof(message), saving ? "Machine state saved to %.500s" : "Machine state loaded from %.500s", path);
+    status(ui, message);
+    free(path);
 }
 #endif
 
@@ -1799,6 +1897,9 @@ static int smoke_check_options(retro_window *ui)
 int retro_gui_run(const retro_options *options)
 {
     retro_window ui = {0};
+#ifdef CX_RETRO_SAVE_STATE
+    int state_ready = 0; /* --save-state must not overwrite a state that --load-state failed to restore */
+#endif
 #ifdef CX_NATIVE_WINDOWS
     cxe_windows_ui *automation = NULL;
     cxe_windows_script *script = NULL;
@@ -1898,6 +1999,22 @@ int retro_gui_run(const retro_options *options)
 #endif
     settings_to_program(&ui);
     start_guest(&ui, NULL, NULL);
+#ifdef CX_RETRO_SAVE_STATE
+    if (options->load_state_path && ui.guest) {
+        /* --load-state: replace the freshly loaded machine before it runs. */
+        char message[600];
+        if (load_state_from(&ui, options->load_state_path, message, sizeof(message))) {
+            state_ready = 1;
+        } else {
+            fprintf(stderr, CX_RETRO_NAME ": %s\n", message);
+            status(&ui, message);
+            ui.result = 2;
+            if (options->smoke) ui.closed = 1;
+        }
+    } else {
+        state_ready = 1;
+    }
+#endif
     if (options->smoke && !smoke_check_options(&ui)) {
         fputs(CX_RETRO_NAME ": the Options dialog failed its smoke check\n", stderr);
         ui.result = 2;
@@ -1945,6 +2062,9 @@ int retro_gui_run(const retro_options *options)
             }
 #ifdef CX_HAS_DISK_IMAGES
             if (action == MOUNT) mount_image(&ui);
+#endif
+#ifdef CX_RETRO_SAVE_STATE
+            if (action == SAVE_STATE || action == LOAD_STATE) state_dialog(&ui, action == SAVE_STATE);
 #endif
 #ifdef CX_RETRO_RECENT
             if (action >= RETRO_RECENT_ACTION_BASE && action < RETRO_RECENT_ACTION_BASE + (int)RETRO_RECENT_MAX)
@@ -2026,6 +2146,16 @@ int retro_gui_run(const retro_options *options)
         if (!captured || !render_frame(&ui, &frame, &width, &height) ||
             !save_frame(options->frame_path, &frame, ui.pixels, width, height)) ui.result = 2;
     }
+#ifdef CX_RETRO_SAVE_STATE
+    if (options->save_state_path && state_ready && ui.guest) {
+        /* --save-state: however the session ended (guest exit, limit, window closed). */
+        char message[600];
+        if (!save_state_to(&ui, options->save_state_path, message, sizeof(message))) {
+            fprintf(stderr, CX_RETRO_NAME ": %s\n", message);
+            if (!ui.result) ui.result = 2;
+        }
+    }
+#endif
 
 done:
 #ifdef CX_NATIVE_WINDOWS

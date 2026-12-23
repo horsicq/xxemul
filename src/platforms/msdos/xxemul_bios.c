@@ -311,6 +311,53 @@ static xxemul_status xxemul_bios_video(xxemul *emulator)
             }
             return status;
         case 0x0eu: xxemul_video_putc(emulator, (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX]); return XXEMUL_STATUS_OK;
+        case 0x10u: {
+            /* Palette / DAC register functions. Our renderer reads colors
+             * straight from the 256-entry DAC (see palette_color()), so the DAC
+             * subfunctions are what matter for color fidelity: a game that loads
+             * its palette this way (e.g. AX=1012h) otherwise draws correct
+             * pixels through a stale default palette. 6-bit components are
+             * expanded to 8 bits exactly as the 3C9h DAC port write does. */
+            uint8_t sub = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
+            xxemul_vga_dac *dac = xxemul_vga_dac_state(emulator);
+            if (sub == 0x10u) {
+                unsigned idx = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX] & 0xffu;
+                uint8_t r = (uint8_t)(emulator->x86.gpr[XXEMUL_X86_RDX] >> 8);
+                uint8_t g = (uint8_t)(emulator->x86.gpr[XXEMUL_X86_RCX] >> 8);
+                uint8_t b = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RCX];
+                dac->colors[idx] = xxemul_dac_rgb6(r, g, b);
+            } else if (sub == 0x12u) {
+                unsigned start = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX] & 0xffu;
+                unsigned n = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX];
+                uint64_t base = xxemul_dos_physical(emulator, emulator->x86.segment[XXEMUL_X86_ES], (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX]);
+                for (unsigned i = 0; i < n && start + i < 256u; ++i) {
+                    uint64_t at = base + (uint64_t)i * 3u;
+                    if (at + 2u >= emulator->region_size) break;
+                    dac->colors[start + i] = xxemul_dac_rgb6(emulator->region_data[at], emulator->region_data[at + 1u], emulator->region_data[at + 2u]);
+                }
+            } else if (sub == 0x15u) {
+                unsigned idx = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX] & 0xffu;
+                uint32_t c = dac->colors[idx];
+                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, (uint16_t)((((c >> 16) & 0xffu) * 63u + 127u) / 255u) << 8);
+                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RCX, (uint16_t)(((((c >> 8) & 0xffu) * 63u + 127u) / 255u) << 8) | (uint16_t)(((c & 0xffu) * 63u + 127u) / 255u));
+            } else if (sub == 0x17u) {
+                unsigned start = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX] & 0xffu;
+                unsigned n = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX];
+                uint64_t base = xxemul_dos_physical(emulator, emulator->x86.segment[XXEMUL_X86_ES], (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX]);
+                for (unsigned i = 0; i < n && start + i < 256u; ++i) {
+                    uint64_t at = base + (uint64_t)i * 3u;
+                    if (at + 2u >= emulator->region_size) break;
+                    uint32_t c = dac->colors[start + i];
+                    emulator->region_data[at] = (uint8_t)((((c >> 16) & 0xffu) * 63u + 127u) / 255u);
+                    emulator->region_data[at + 1u] = (uint8_t)((((c >> 8) & 0xffu) * 63u + 127u) / 255u);
+                    emulator->region_data[at + 2u] = (uint8_t)(((c & 0xffu) * 63u + 127u) / 255u);
+                }
+            } else if (sub == 0x1au) {
+                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, 0x0000u); /* color mode, page 0 */
+            }
+            /* 00h/02h (attribute palette), 03h, 13h, 1Bh: accepted, not modeled. */
+            return XXEMUL_STATUS_OK;
+        }
         case 0x0fu:
             xxemul_bios_set_ax(emulator, (uint16_t)(xxemul_video_text_columns(emulator->video_mode) << 8) | emulator->video_mode);
             emulator->x86.gpr[XXEMUL_X86_RBX] &= ~UINT64_C(0xff00);

@@ -78,7 +78,7 @@ static const os2_api os2_apis[] = {
     {233, 0, "DosExitCritSec"}, {234, 2, "DosExit"}, {254, 1, "DosResetBuffer"}, {256, 4, "DosSetFilePtr"},
     {257, 1, "DosClose"}, {260, 2, "DosDupHandle"}, {263, 1, "DosFindClose"}, {264, 7, "DosFindFirst"}, {265, 4, "DosFindNext"}, {272, 2, "DosSetFileSize"}, {273, 8, "DosOpen"},
     {274, 3, "DosQueryCurrentDir"}, {275, 2, "DosQueryCurrentDisk"}, {276, 2, "DosQueryFHState"},
-    {279, 4, "DosQueryFileInfo"}, {281, 4, "DosRead"}, {282, 4, "DosWrite"}, {291, 3, "DosQueryCp"}, {296, 2, "DosExitList"},
+    {279, 4, "DosQueryFileInfo"}, {281, 4, "DosRead"}, {282, 4, "DosWrite"}, {284, 9, "DosDevIOCtl"}, {291, 3, "DosQueryCp"}, {296, 2, "DosExitList"},
     {299, 3, "DosAllocMem"}, {300, 4, "DosAllocSharedMem"}, {301, 3, "DosGetNamedSharedMem"},
     {302, 2, "DosGetSharedMem"}, {304, 1, "DosFreeMem"}, {305, 3, "DosSetMem"}, {306, 3, "DosQueryMem"},
     {312, 2, "DosGetInfoBlocks"}, {318, 4, "DosLoadModule"}, {319, 2, "DosQueryModuleHandle"}, {320, 3, "DosQueryModuleName"}, {321, 4, "DosQueryProcAddr"}, {322, 1, "DosFreeModule"},
@@ -118,6 +118,10 @@ typedef struct os2_file {
     unsigned references;
     unsigned access;
     int stream;
+    int comm_port;         /* -1 = not a serial device; else 0-based COM index. */
+    uint16_t comm_baud;    /* Last ASYNC_SETBAUDRATE value, echoed by the query. */
+    uint8_t comm_line[4];  /* LINECONTROL: data bits, parity, stop bits, break. */
+    uint8_t comm_dcb[11];  /* DCBINFO blob, round-tripped by set/query. */
 } os2_file;
 
 typedef struct os2_block {
@@ -293,6 +297,7 @@ xxemul_status xxemul_os2_attach(xxemul *emulator, uint32_t arena_address, uint32
         process->files[i].references = 1u;
         process->files[i].access = i == 0u ? 0u : 1u;
         process->files[i].stream = (int)i;
+        process->files[i].comm_port = -1;
         process->handles[i] = (uint8_t)(i + 1u);
     }
     emulator->os2 = process;
@@ -706,6 +711,21 @@ static unsigned os2_fat_rc(uint16_t err)
     }
 }
 
+/* Recognise an OS/2 character-device name for a serial port: "COMn",
+ * optionally with a leading "\DEV\" (or "/dev/") prefix and no path after it.
+ * Returns the 0-based COM index (0..3) or -1 when the name is not a COM port. */
+static int os2_comm_device(const char *guest)
+{
+    const char *name = guest;
+    size_t i;
+    if (!name) return -1;
+    for (i = 0; name[i]; ++i) if (name[i] == '\\' || name[i] == '/') name = name + i + 1u;
+    if ((name[0] != 'C' && name[0] != 'c') || (name[1] != 'O' && name[1] != 'o') ||
+        (name[2] != 'M' && name[2] != 'm')) return -1;
+    if (name[3] < '1' || name[3] > '9' || name[4] != '\0') return -1;
+    return name[3] - '1';
+}
+
 static unsigned os2_open(xxemul_os2 *process, const uint32_t *args)
 {
     char host[4096];
@@ -714,7 +734,7 @@ static unsigned os2_open(xxemul_os2 *process, const uint32_t *args)
     unsigned permissions = args[6] & 3u;
     unsigned exists_action = args[5] & 0x0fu;
     unsigned action, rc;
-    int number;
+    int number, com;
     xx_io_device *io;
     const char *mode;
 
@@ -723,6 +743,24 @@ static unsigned os2_open(xxemul_os2 *process, const uint32_t *args)
     if (args[7] != 0u) return OS2_NOT_SUPPORTED; /* Extended attributes. */
     number = os2_new_handle(process);
     if (number < 0) return OS2_TOO_MANY_OPEN_FILES;
+    /* A serial device ("COMn") is backed by the shared UART, not by a file. */
+    com = os2_comm_device(os2_string(process, args[0], OS2_PATH_MAX));
+    if (com >= 0 && com < 4) {
+        unsigned serial_count = 0, parallel_count = 0;
+        xxemul_get_ports(process->emulator, &serial_count, &parallel_count);
+        if ((unsigned)com >= serial_count)
+            xxemul_set_ports(process->emulator, (unsigned)com + 1u, parallel_count);
+        for (unsigned i = 0; i < OS2_HANDLE_COUNT; ++i) {
+            if (process->files[i].references == 0u) {
+                process->files[i] = (os2_file){NULL, 1u, 2u, -1, com, 0u, {8u, 0u, 0u, 0u}, {0}};
+                process->handles[number] = (uint8_t)(i + 1u);
+                os2_put32(handle, (uint32_t)number);
+                os2_put32(action_out, 1u); /* FILE_EXISTED: a device is always "opened". */
+                return OS2_OK;
+            }
+        }
+        return OS2_TOO_MANY_OPEN_FILES;
+    }
     {
         /* A drive letter mounted from a FAT image is served from the image. */
         const char *relative = NULL, *guest = os2_string(process, args[0], OS2_PATH_MAX);
@@ -743,7 +781,7 @@ static unsigned os2_open(xxemul_os2 *process, const uint32_t *args)
             if (action != 1u && args[3] != 0u && xx_io_resize(io, args[3]) != 0) { xx_io_close(io); return OS2_WRITE_FAULT; }
             for (unsigned i = 0; i < OS2_HANDLE_COUNT; ++i) {
                 if (process->files[i].references == 0u) {
-                    process->files[i] = (os2_file){io, 1u, permissions, -1};
+                    process->files[i] = (os2_file){io, 1u, permissions, -1, -1, {0}, {0}, {0}};
                     process->handles[number] = (uint8_t)(i + 1u);
                     os2_put32(handle, (uint32_t)number);
                     os2_put32(action_out, action);
@@ -774,7 +812,7 @@ static unsigned os2_open(xxemul_os2 *process, const uint32_t *args)
     }
     for (unsigned i = 0; i < OS2_HANDLE_COUNT; ++i) {
         if (process->files[i].references == 0u) {
-            process->files[i] = (os2_file){io, 1u, permissions, -1};
+            process->files[i] = (os2_file){io, 1u, permissions, -1, -1, {0}, {0}, {0}};
             process->handles[number] = (uint8_t)(i + 1u);
             os2_put32(handle, (uint32_t)number);
             os2_put32(action_out, action);
@@ -795,6 +833,15 @@ static unsigned os2_transfer(xxemul_os2 *process, const uint32_t *args, int writ
     if (!file) return OS2_INVALID_HANDLE;
     if (!actual || (args[2] && !buffer)) return OS2_INVALID_ADDRESS;
     if ((writing && file->access == 0u) || (!writing && file->access == 1u)) return OS2_ACCESS_DENIED;
+    if (file->comm_port >= 0) {
+        /* A serial handle reads from / writes to the shared UART receive FIFO. */
+        if (args[2]) {
+            if (writing) { xxemul_serial_transmit(emulator, (unsigned)file->comm_port, buffer, args[2]); transferred = (ssize_t)args[2]; }
+            else transferred = (ssize_t)xxemul_serial_read(emulator, (unsigned)file->comm_port, buffer, args[2]);
+        }
+        os2_put32(actual, (uint32_t)transferred);
+        return OS2_OK;
+    }
     if (args[2] && file->io) {
         transferred = writing ? xx_io_write(file->io, buffer, args[2]) : xx_io_read(file->io, buffer, args[2]);
         if (transferred < 0) return writing ? OS2_WRITE_FAULT : OS2_READ_FAULT;
@@ -826,6 +873,82 @@ static unsigned os2_transfer(xxemul_os2 *process, const uint32_t *args, int writ
     }
     os2_put32(actual, (uint32_t)transferred);
     return OS2_OK;
+}
+
+/* DosDevIOCtl (32-bit): hDevice, category, function, pParm, cbParmMax, pcbParm,
+ * pData, cbDataMax, pcbData. Only category 1 (ASYNC / serial COM) is served, and
+ * only for a handle opened on a "COMn" device; everything is backed by the UART. */
+static unsigned os2_devioctl(xxemul_os2 *process, const uint32_t *args)
+{
+    xxemul *emulator = process->emulator;
+    os2_file *file = os2_handle(process, args[0]);
+    uint32_t category = args[1], function = args[2];
+    uint8_t *parm = args[3] ? os2_memory(process, args[3], 1u) : NULL;
+    uint8_t *data = args[6] ? os2_memory(process, args[6], 1u) : NULL;
+    uint8_t *parm_len = args[5] ? os2_memory(process, args[5], 4u) : NULL;
+    uint8_t *data_len = args[7] ? os2_memory(process, args[7], 1u) : NULL; /* pcbData */
+    uint8_t *data_count = args[8] ? os2_memory(process, args[8], 4u) : NULL;
+    unsigned port;
+    (void)parm_len; (void)data_len;
+
+    if (!file) return OS2_INVALID_HANDLE;
+    if (file->comm_port < 0) return 0x0001u; /* ERROR_INVALID_FUNCTION: not a COM device. */
+    if (category != 0x01u) return 0x0001u;   /* Only ASYNC is modelled. */
+    port = (unsigned)file->comm_port;
+
+    switch (function) {
+        case 0x41u: /* ASYNC_SETBAUDRATE: pParm = USHORT bit rate. */
+            if (parm) file->comm_baud = (uint16_t)(parm[0] | (parm[1] << 8));
+            return OS2_OK;
+        case 0x42u: /* ASYNC_SETLINECTRL: pParm = LINECONTROL (4 bytes). */
+            if (parm) memcpy(file->comm_line, parm, 4u);
+            return OS2_OK;
+        case 0x44u: /* ASYNC_TRANSMITIMM: pParm = one byte to send. */
+            if (parm) xxemul_serial_transmit(emulator, port, parm, 1u);
+            return OS2_OK;
+        case 0x45u: case 0x46u: case 0x47u: case 0x48u: case 0x4Bu:
+            return OS2_OK; /* break off/on, modem control, XON/XOFF behaviour: accepted. */
+        case 0x53u: /* ASYNC_SETDCBINFO: pParm = DCBINFO (11 bytes). */
+            if (parm) memcpy(file->comm_dcb, parm, sizeof(file->comm_dcb));
+            return OS2_OK;
+        case 0x61u: /* ASYNC_GETBAUDRATE: pData = USHORT current bit rate. */
+            if (data) { uint16_t b = file->comm_baud ? file->comm_baud : 1200u; data[0] = (uint8_t)b; data[1] = (uint8_t)(b >> 8); }
+            if (data_count) os2_put32(data_count, 2u);
+            return OS2_OK;
+        case 0x62u: /* ASYNC_GETLINECTRL: pData = LINECONTROL (4 bytes). */
+            if (data) memcpy(data, file->comm_line, 4u);
+            if (data_count) os2_put32(data_count, 4u);
+            return OS2_OK;
+        case 0x64u: /* ASYNC_GETCOMMSTATUS: pData = BYTE; nothing is ever waiting. */
+            if (data) data[0] = 0u;
+            if (data_count) os2_put32(data_count, 1u);
+            return OS2_OK;
+        case 0x67u: { /* ASYNC_GETMODEMINPUT: pData = BYTE; bits 4..7 = CTS/DSR/RI/DCD. */
+            if (data) data[0] = (uint8_t)(xxemul_serial_modem_status(emulator, port) & 0xF0u);
+            if (data_count) os2_put32(data_count, 1u);
+            return OS2_OK;
+        }
+        case 0x68u: case 0x69u: { /* ASYNC_GET{IN,OUT}QUECOUNT: pData = RXQUEUE {USHORT cch, cb}. */
+            unsigned cch = function == 0x68u ? xxemul_serial_rx_count(emulator, port) : 0u;
+            if (data) { data[0] = (uint8_t)cch; data[1] = (uint8_t)(cch >> 8); data[2] = 16u; data[3] = 0u; }
+            if (data_count) os2_put32(data_count, 4u);
+            return OS2_OK;
+        }
+        case 0x6Du: { /* ASYNC_GETCOMMERROR: pData = USHORT error word (and clears it). */
+            /* UART LSR errors: OE 0x02, PE 0x04, FE 0x08 map 1:1 to the OS/2 word
+             * (RX hardware overrun 0x02, parity 0x04, framing 0x08); break is not reported here. */
+            unsigned errors = xxemul_serial_take_line_errors(emulator, port) & 0x0Eu;
+            if (data) { data[0] = (uint8_t)errors; data[1] = 0u; }
+            if (data_count) os2_put32(data_count, 2u);
+            return OS2_OK;
+        }
+        case 0x73u: /* ASYNC_GETDCBINFO: pData = DCBINFO (11 bytes). */
+            if (data) memcpy(data, file->comm_dcb, sizeof(file->comm_dcb));
+            if (data_count) os2_put32(data_count, (uint32_t)sizeof(file->comm_dcb));
+            return OS2_OK;
+        default:
+            return OS2_OK; /* Other ASYNC queries: succeed without changing state. */
+    }
 }
 
 static void os2_put_dos_datetime(uint8_t *buffer, time_t timestamp)
@@ -2239,6 +2362,7 @@ static unsigned os2_api_call(xxemul_os2 *process, unsigned ordinal, const uint32
             return os2_query_file(process, file->io, args[1], args[2], args[3], NULL);
         case 281: return os2_transfer(process, args, 0, status);
         case 282: return os2_transfer(process, args, 1, status);
+        case 284: return os2_devioctl(process, args);
         case 291: {
             uint32_t count = args[0] >= 8u ? 8u : 4u;
             if (args[0] < 4u) return OS2_BUFFER_OVERFLOW;

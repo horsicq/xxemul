@@ -52,6 +52,8 @@ extern "C" {
 #define guest_android_view_geometry GUEST_SYM(_android_view_geometry)
 #define guest_android_view_count GUEST_SYM(_android_view_count)
 #define guest_android_view_info GUEST_SYM(_android_view_info)
+#define guest_save_state GUEST_SYM(_save_state)
+#define guest_load_state GUEST_SYM(_load_state)
 #endif
 
 enum { GUEST_VGA_WIDTH = 640, GUEST_VGA_HEIGHT = 480 };
@@ -136,8 +138,9 @@ typedef struct guest_options {
     uint16_t conventional_kib;/* Conventional memory in KiB (<= 640) reported and offered, when set. */
 #endif
     /* COM port options: DOS consumes them through the UART/INT 14h; the Win32
-     * emulator exposes them through the serial comm API (CreateFile "COMn"). */
-#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_RETRO_UNIVERSAL)
+     * emulator through the serial comm API (CreateFile "COMn"); the Win16
+     * emulator through the USER comm API (OpenComm/ReadComm/...). */
+#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_RETRO_UNIVERSAL)
     int echo_serial;          /* Echo COM (INT 14h / UART THR / WriteFile) transmit to stdout. */
     int serial_ports_min;     /* Ensure at least this many COM ports exist (e.g. --serial 3,4 -> COM3/COM4). */
     int serial_stdin;         /* Fan host stdin into COM receive FIFOs: bitmask, bit N = COM(N+1); 0 = off. */
@@ -178,6 +181,16 @@ xxemul *guest_cpu(guest_machine *guest);
 int guest_select_floppy(guest_machine *machine, unsigned drive, unsigned disk);
 #endif
 int guest_key(guest_machine *guest, uint8_t ascii, uint8_t scan_code);
+#ifndef CX_NATIVE_ANDROID
+/* Machine save-state (xxemul_save_state): write the whole guest machine to a
+ * file, or restore it into this guest, between guest_run calls. Self-contained
+ * machines (DOS, CP/M) support it; a guest with an OS personality reports
+ * XXEMUL_STATUS_UNSUPPORTED_IMAGE. A failed load leaves the guest running.
+ * error always receives a terminated diagnostic (empty on success). */
+#define CX_RETRO_SAVE_STATE 1
+xxemul_status guest_save_state(guest_machine *guest, const char *path, char *error, size_t error_size);
+xxemul_status guest_load_state(guest_machine *guest, const char *path, char *error, size_t error_size);
+#endif
 #ifdef CX_NATIVE_WIN16
 int guest_win16_dialog(const guest_machine *guest, xxemul_win16_dialog *dialog);
 int guest_win16_resource_dialog(const guest_machine *guest, xxemul_win16_resource_dialog *dialog);
