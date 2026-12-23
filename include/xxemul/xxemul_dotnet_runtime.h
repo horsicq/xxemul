@@ -85,6 +85,40 @@ typedef struct xxemul_dotnet_result {
     char diagnostic[256];
 } xxemul_dotnet_result;
 
+/** A single static invocation on a private VM, controlled by one thread.
+ * The program must outlive the session. The method takes no arguments or
+ * one System.String[] constructed from argv (excluding the executable).
+ * A zero instruction limit selects the normal VM default. */
+typedef struct xxemul_dotnet_debug xxemul_dotnet_debug;
+typedef struct xxemul_dotnet_frame {
+    size_t method_index;
+    uint32_t pc; /* Byte offset in the method body. */
+    size_t argument_count, local_count, stack_count;
+} xxemul_dotnet_frame;
+
+typedef enum xxemul_dotnet_slot {
+    XXEMUL_DOTNET_ARGUMENT,
+    XXEMUL_DOTNET_LOCAL,
+    XXEMUL_DOTNET_STACK /* Index zero is the bottom of the evaluation stack. */
+} xxemul_dotnet_slot;
+
+XXEMUL_API xxemul_dotnet_debug *xxemul_dotnet_debug_start(const xxemul_dotnet_program *program, size_t method_index,
+                                                         const char *const *argv, size_t argc, uint64_t limit, xxemul_status *status);
+XXEMUL_API void xxemul_dotnet_debug_destroy(xxemul_dotnet_debug *debug);
+/** OK means paused before the next instruction. HALTED means normal return.
+ * All other step results are terminal. Destroy also cancels a paused call. */
+XXEMUL_API xxemul_status xxemul_dotnet_debug_step(xxemul_dotnet_debug *debug);
+XXEMUL_API const xxemul_dotnet_result *xxemul_dotnet_debug_result(const xxemul_dotnet_debug *debug);
+/** Depth zero is the current frame. BYREF values expose only their kind. */
+XXEMUL_API int xxemul_dotnet_debug_frame_at(const xxemul_dotnet_debug *debug, size_t depth, xxemul_dotnet_frame *frame);
+XXEMUL_API int xxemul_dotnet_debug_read(const xxemul_dotnet_debug *debug, size_t depth, xxemul_dotnet_slot slot, size_t index,
+                                        xxemul_dotnet_value *value);
+/** Only initialized numeric values in the current frame are writable. */
+XXEMUL_API xxemul_status xxemul_dotnet_debug_write(xxemul_dotnet_debug *debug, xxemul_dotnet_slot slot, size_t index,
+                                                   xxemul_dotnet_value value);
+/** Check instruction boundaries without executing or initializing a method. */
+XXEMUL_API int xxemul_dotnet_debug_instruction(const xxemul_dotnet_debug *debug, size_t method_index, uint32_t pc);
+
 XXEMUL_API xxemul_dotnet_vm *xxemul_dotnet_vm_create(const xxemul_dotnet_program *program, const xxemul_dotnet_vm_config *config, xxemul_status *status);
 XXEMUL_API void xxemul_dotnet_vm_destroy(xxemul_dotnet_vm *vm);
 /** Program must outlive VM. Objects/statics persist; each invoke receives a

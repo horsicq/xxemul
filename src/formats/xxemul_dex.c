@@ -596,6 +596,20 @@ size_t xxemul_dex_method_count(const xxemul_dex_program *program)
 {
     return program ? program->method_count : 0;
 }
+const uint8_t *xxemul_dex_image_bytes(const xxemul_dex_program *program, size_t dex_index)
+{
+    return program && dex_index < program->dex_count ? program->dex_files[dex_index].data : NULL;
+}
+
+size_t xxemul_dex_code_offset(const xxemul_dex_program *program, size_t method_index)
+{
+    const xxemul_dex_method *method;
+    if (!program || method_index >= program->method_count) return SIZE_MAX;
+    method = &program->methods[method_index];
+    if (!method->code) return SIZE_MAX;
+    return (size_t)(method->code - program->dex_files[method->info.dex_index].data);
+}
+
 const xxemul_dex_method_info *xxemul_dex_method_info_at(const xxemul_dex_program *program, size_t index)
 {
     return program && index < program->method_count ? &program->methods[index].info : NULL;

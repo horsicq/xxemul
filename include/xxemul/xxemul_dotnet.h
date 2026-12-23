@@ -101,6 +101,8 @@ XXEMUL_API const uint8_t *xxemul_dotnet_field_data(const xxemul_dotnet_program *
 XXEMUL_API const xxemul_dotnet_field_info *xxemul_dotnet_field_info_token(const xxemul_dotnet_program *program, uint32_t field_token);
 XXEMUL_API uint32_t xxemul_dotnet_entry_point_token(const xxemul_dotnet_program *program);
 XXEMUL_API size_t xxemul_dotnet_entry_point(const xxemul_dotnet_program *program);
+/* Byte offset of IL_0000 within xxemul_dotnet_data, or SIZE_MAX for a missing body. */
+XXEMUL_API size_t xxemul_dotnet_code_offset(const xxemul_dotnet_program *program, size_t method_index);
 XXEMUL_API size_t xxemul_dotnet_method_count(const xxemul_dotnet_program *program);
 XXEMUL_API const xxemul_dotnet_method_info *xxemul_dotnet_method_info_at(const xxemul_dotnet_program *program, size_t index);
 XXEMUL_API size_t xxemul_dotnet_exception_clause_count(const xxemul_dotnet_program *program, size_t method_index);

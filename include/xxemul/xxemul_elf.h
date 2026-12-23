@@ -88,6 +88,15 @@ XXEMUL_API xxemul_status xxemul_elf_shared_initializer_at(const xxemul_elf_share
  * The borrowed info is NULL for ordinary executable/non-ELF images. */
 XXEMUL_API const xxemul_elf_shared_info *xxemul_elf_primary_get_info(const xxemul *emulator);
 XXEMUL_API xxemul_status xxemul_elf_primary_find_export(const xxemul *emulator, const char *name, uint64_t *address);
+/** Enumerate visible, executable STT_FUNC exports in a primary library.
+ * Set cursor to zero before the first call. The name is borrowed until
+ * destruction. A NULL result ends enumeration. No guest code runs. */
+XXEMUL_API const char *xxemul_elf_primary_next_function(const xxemul *emulator, size_t *cursor, uint64_t *address);
+/** Schedule one function after the library constructors, before starting
+ * the process. Uses the same argc, argv, envp convention as the constructors.
+ * The caller must select a compatible function. Returns its tagged address. */
+XXEMUL_API xxemul_status xxemul_elf_primary_select_function(xxemul *emulator, const char *name, uint64_t *address);
+
 /** Analysis entry is the first actual initializer, retaining its ARM Thumb
  * state tag; the original ELF e_entry
  * is preserved. Returns OK plus zero for a library without initializers,

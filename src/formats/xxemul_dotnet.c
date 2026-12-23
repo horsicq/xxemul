@@ -1980,6 +1980,12 @@ size_t xxemul_dotnet_entry_point(const xxemul_dotnet_program *program)
 {
     return xxemul_dotnet_resolve_token(program, xxemul_dotnet_entry_point_token(program));
 }
+size_t xxemul_dotnet_code_offset(const xxemul_dotnet_program *program, size_t method_index)
+{
+    if (!program || method_index >= program->method_count || !program->methods[method_index].code) return SIZE_MAX;
+    return (size_t)(program->methods[method_index].code - program->data);
+}
+
 size_t xxemul_dotnet_method_count(const xxemul_dotnet_program *program)
 {
     return program ? program->method_count : 0;

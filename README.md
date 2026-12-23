@@ -56,6 +56,44 @@ installed `<xxemul/xxemul_config.h>` publishes each selected architecture,
 platform and interpreter as a numeric `XXEMUL_ENABLE_*` macro. For example,
 `#if XXEMUL_ENABLE_X86 && XXEMUL_ENABLE_MSDOS` tests for DOS on x86.
 
+With `XXEMUL_ENABLE_DOTNET=ON`, use `xxemul_dotnet_create_file` to load
+a managed PE and `xxemul_dotnet_entry_point` or `xxemul_dotnet_find_method`
+to select a static method. The debugging interface in
+`<xxemul/xxemul_dotnet_runtime.h>` accepts a method with no parameters
+or a single `System.String[]`. Pass the program arguments without the
+executable name. The session owns a private VM and worker thread. Keep
+the program alive until `xxemul_dotnet_debug_destroy` and use one
+controller thread per session.
+
+`xxemul_dotnet_debug_start` pauses before the first instruction, including
+a module or class initializer if one runs. `xxemul_dotnet_debug_step`
+enters calls and follows exception transfers. Read live frames by depth
+and inspect arguments, locals and evaluation stack entries by index.
+Index zero on the evaluation stack denotes the bottom. Writes require a
+numeric value with the existing kind in the innermost frame. Managed
+pointers are displayed by kind only. The interpreter supports indirect
+loads and stores on compatible live argument and local slots. The session
+uses the built-in interpreter without external runtime or P/Invoke callbacks.
+
+For Dalvik stepping, load a DEX or APK with `xxemul_dex_create_file` and
+select a method with `xxemul_dex_find_method`. The API in
+`<xxemul/xxemul_dex_runtime.h>` runs one invocation per debug session.
+`xxemul_dex_debug_start` copies the argument words and stops before the
+first instruction, which may be in a class initializer. A worker thread
+preserves the VM and its nested calls between steps. Use one controller
+thread per session and keep the program alive until after
+`xxemul_dex_debug_destroy`, which also cancels a paused invocation.
+
+Inspect frames with `xxemul_dex_debug_frame_at` before each step. Depth
+zero is editable through `xxemul_dex_debug_set_register`. Register words
+are 32 bits and the register array is valid until the next step or destroy.
+Add the frame PC to `xxemul_dex_code_offset` to locate the instruction in
+the method's DEX member. `xxemul_dex_debug_step` reports `XXEMUL_STATUS_OK`
+at each pause and `XXEMUL_STATUS_HALTED` on normal return. Read the result
+or diagnostic with `xxemul_dex_debug_result`. APK support here covers
+Dalvik methods in the archive. Android framework services and activity
+startup are outside the scope of this API.
+
 Pass a public `CDISASM_*_CPU_*` ID (or an x86 `CDISASM_CPU_*` ID) to
 `xxemul_create_cpu(&config, cpu_id, &status)`. Zero-initializing `config.arch`
 and `config.mode` selects the family and default mode for that profile.

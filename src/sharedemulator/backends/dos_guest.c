@@ -193,6 +193,12 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
         if (highest > serial_count)
             status = xxemul_set_ports(machine->emulator, highest, parallel_count);
     }
+    if (status == XXEMUL_STATUS_OK && options->serial_error_port > 0) {
+        /* Latch a receiver line-status error (parity/framing/overrun/break) on the
+           chosen COM port; a guest with IER bit 2 + OUT2 set takes the interrupt. */
+        xxemul_serial_line_status(machine->emulator, (unsigned)options->serial_error_port - 1u,
+                                  options->serial_error_mask);
+    }
     if (status == XXEMUL_STATUS_OK && options->enable_audio) {
         status = xxemul_dos_set_clock_quantum(machine->emulator, GUEST_DOS_AUDIO_CLOCKS_PER_INSTRUCTION);
         if (status == XXEMUL_STATUS_OK) status = xxemul_audio_enable(machine->emulator, 1);

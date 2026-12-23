@@ -848,7 +848,9 @@ xxemul_status xxemul_dos_mouse_interrupt(xxemul *emulator)
             break;
         case 0x0005u:
         case 0x0006u: {
-            if (!mouse->enabled) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            /* When no mouse is present a real driver reports zero buttons and
+             * zero press/release counts rather than faulting the machine; the
+             * fields below are already zero in that state. */
             /* Some callers poll only AX and leave BX unspecified. */
             xxemul_dos_mouse_button *button = &mouse->button[bx < 3u ? bx : 2u];
             mouse_output(emulator, XXEMUL_X86_RAX, mouse->buttons);
@@ -872,15 +874,18 @@ xxemul_status xxemul_dos_mouse_interrupt(xxemul *emulator)
             if (mouse->enabled) set_mouse_range(&mouse->min_y, &mouse->max_y, &mouse->y, cx, dx);
             break;
         case 0x0009u:
-            return mouse->enabled ? set_cursor_shape(emulator, bx, cx, dx) : XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            /* Set graphics cursor shape: a no-op when no mouse is present,
+             * never a machine fault. */
+            return mouse->enabled ? set_cursor_shape(emulator, bx, cx, dx) : XXEMUL_STATUS_OK;
         case 0x000bu:
-            if (!mouse->enabled) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            /* Read motion counters: zero when no mouse is present. */
             mouse_output(emulator, XXEMUL_X86_RCX, (uint16_t)mouse->motion_x);
             mouse_output(emulator, XXEMUL_X86_RDX, (uint16_t)mouse->motion_y);
             mouse->motion_x = mouse->motion_y = 0;
             break;
         case 0x001du:
-            if (bx != 0u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            /* Set CRT page number: accept any page (we always report page 0 on
+             * the matching get), never fault the machine. */
             break;
         case 0x001eu:
             mouse_output(emulator, XXEMUL_X86_RBX, 0);

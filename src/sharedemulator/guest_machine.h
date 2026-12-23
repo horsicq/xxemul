@@ -132,6 +132,8 @@ typedef struct guest_options {
     int echo_serial;          /* Echo COM (INT 14h / UART THR) transmit to stdout. */
     int serial_ports_min;     /* Ensure at least this many COM ports exist (e.g. --serial 3,4 -> COM3/COM4). */
     int serial_stdin;         /* Fan host stdin into COM receive FIFOs: bitmask, bit N = COM(N+1); 0 = off. */
+    int serial_error_port;    /* Inject a line-status error on this COM port (1-4); 0 = off. */
+    unsigned serial_error_mask; /* LSR error bits to raise (0x02 OE, 0x04 PE, 0x08 FE, 0x10 BI); default PE+FE. */
     int enable_audio;
     int video_adapter_set;    /* Nonzero when video_adapter overrides the machine profile. */
     int video_adapter;        /* xxemul_video_adapter reported to the guest, when set. */

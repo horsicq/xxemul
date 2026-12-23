@@ -3080,6 +3080,14 @@ static uint8_t win_argument_count(const char *name)
     if (win_equal(name, "GetThreadPreferredUILanguages")) return 4u;
     if (win_equal(name, "GetUserDefaultUILanguage") || win_equal(name, "GetSystemDefaultUILanguage") || win_equal(name, "GetThreadUILanguage")) return 0u;
     if (win_equal(name, "GetLogicalDrives")) return 0u;
+    /* BOOL AreFileApisANSI(void): no stack arguments. Counting one made the
+     * x86 stdcall thunk pop an extra slot, so the static UCRT caller
+     * (__acrt_AreFileApisANSI) returned through a stale stack word. */
+    if (win_equal(name, "AreFileApisANSI")) return 0u;
+    /* DWORD GetActiveProcessorGroupCount(void): no stack arguments (same x86
+     * stdcall over-pop class as AreFileApisANSI above). GetActiveProcessorCount
+     * takes a WORD group and stays at 1 arg. */
+    if (win_equal(name, "GetActiveProcessorGroupCount")) return 0u;
     if (win_equal(name, "GetLogicalDriveStringsA") || win_equal(name, "GetLogicalDriveStringsW")) return 2u;
     if (win_equal(name, "GetDiskFreeSpaceA") || win_equal(name, "GetDiskFreeSpaceW")) return 5u;
     if (win_equal(name, "GetDiskFreeSpaceExA") || win_equal(name, "GetDiskFreeSpaceExW")) return 4u;
@@ -3243,9 +3251,9 @@ static uint8_t win_argument_count(const char *name)
         win_equal(name, "CharLowerW") || win_equal(name, "SHGetMalloc") || win_equal(name, "ShellExecuteExW") || win_equal(name, "SHFileOperationW") ||
         win_equal(name, "LsaClose") || win_equal(name, "GetStartupInfoW") || win_equal(name, "GetVersionExW") || win_equal(name, "GetSystemTime") ||
         win_equal(name, "GetShortPathNameW") || win_equal(name, "IsDBCSLeadByte") || win_equal(name, "SetDllDirectoryW") || win_equal(name, "SetDllDirectoryA") ||
-        win_equal(name, "AreFileApisANSI") || win_equal(name, "GetCPInfo") || win_equal(name, "OutputDebugStringA") || win_equal(name, "OutputDebugStringW") || win_equal(name, "SetEvent") ||
+        win_equal(name, "GetCPInfo") || win_equal(name, "OutputDebugStringA") || win_equal(name, "OutputDebugStringW") || win_equal(name, "SetEvent") ||
         win_equal(name, "ResetEvent") || win_equal(name, "SetLastError") || win_equal(name, "GetStartupInfoA") || win_equal(name, "GetSystemInfo") ||
-        win_equal(name, "GetNativeSystemInfo") || win_equal(name, "GetActiveProcessorGroupCount") || win_equal(name, "GetActiveProcessorCount") ||
+        win_equal(name, "GetNativeSystemInfo") || win_equal(name, "GetActiveProcessorCount") ||
         win_equal(name, "ResumeThread") || win_equal(name, "SuspendThread") || win_equal(name, "Sleep") || win_equal(name, "__set_app_type") ||
         win_equal(name, "__setusermatherr") || win_equal(name, "malloc") || win_equal(name, "free") || win_equal(name, "strlen") || win_equal(name, "wcslen") ||
         win_equal(name, "_strdup") || win_equal(name, "_onexit") || win_equal(name, "_time64") || win_equal(name, "time") || win_equal(name, "srand") ||
@@ -5859,12 +5867,6 @@ xxemul_windows *xxemul_windows_create(xxemul *emulator, const char *program_path
          * whole image prevents unpacking; bind what is valid and continue. */
         int imports_bound = emulator->arch == XXEMUL_ARCH_IA64 ? 1 : win_bind_imports(process, optional, optional_size, is_64);
         int tls_bound = emulator->arch == XXEMUL_ARCH_IA64 ? 1 : win_bind_tls(process, optional, optional_size, is_64);
-        /* ARM cannot execute the placeholder thunks for unbound imports. */
-        if (!imports_bound && emulator->arch == XXEMUL_ARCH_ARM) {
-            xxemul_windows_destroy(process);
-            if (status) *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
-            return NULL;
-        }
         if ((!imports_bound || !tls_bound) && win_trace_enabled())
             fprintf(stderr, "[xxemul PE loader] %s tolerated (imports=%d tls=%d)\n",
                     imports_bound ? "static TLS" : "import table", imports_bound, tls_bound);

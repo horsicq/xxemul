@@ -124,6 +124,10 @@ typedef uint32_t xxemul_image_format;
 #define XXEMUL_IMAGE_OS2_LX UINT32_C(10)
 #define XXEMUL_IMAGE_WINDOWS_NE UINT32_C(11)
 #define XXEMUL_IMAGE_DOS_EXE UINT32_C(12) /* XXEMUL_DOS_EXE: MZ by MS-DOS rules; xxemul_start_process takes XXEMUL_IMAGE_MZ */
+#define XXEMUL_IMAGE_ATARI_PRG UINT32_C(13)
+#define XXEMUL_IMAGE_CBM_PRG UINT32_C(14) /* Standalone MOS 6502, LE load address, optional single SYS line. */
+#define XXEMUL_IMAGE_S19_6800 UINT32_C(15)
+#define XXEMUL_IMAGE_S19_6809 UINT32_C(16)
 
 enum {
     XXEMUL_X86_ES = 0,
@@ -481,6 +485,9 @@ XXEMUL_API xxemul_status xxemul_display_render_text(const uint8_t *cells, uint32
 XXEMUL_API uint8_t xxemul_display_get_mode(const xxemul *emulator);
 
 XXEMUL_API xxemul_arch xxemul_get_arch(const xxemul *emulator);
+/* Raw CPU subtype including capability bits from the loaded Mach-O slice.
+ * Zero for other formats and CPU_SUBTYPE_ARM64_ALL. */
+XXEMUL_API uint32_t xxemul_get_macho_cpu_subtype(const xxemul *emulator);
 XXEMUL_API xxemul_mode xxemul_get_mode(const xxemul *emulator);
 /** The mapped region base. DOS returns zero because the region contains
  * flat physical memory, rather than only the program/module bytes. */
@@ -633,7 +640,8 @@ XXEMUL_API xxemul_status xxemul_x86_get_segment_base(const xxemul *emulator, uns
 /** Linear address of segment:offset using the current segment state. */
 XXEMUL_API xxemul_status xxemul_x86_linear_address(const xxemul *emulator, unsigned segment_index, uint64_t offset, uint64_t *address);
 XXEMUL_API int xxemul_is_halted(const xxemul *emulator);
-/** Exact modeled OS or currently mapped native Windows export name, or NULL.
+/** Exact modeled OS, mapped native Windows export or loaded ELF dynamic export
+ * name, or NULL. ELF lookups accept the aligned PC of a Thumb function.
  * Native names include data exports and actual EAT ordinals when no safe name
  * is representable. No DLL is loaded by this query. The borrowed string must
  * be copied before another symbol operation, guest/memory mutation, module

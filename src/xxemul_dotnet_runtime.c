@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: MIT */
 #include "xxemul_dotnet_internal.h"
 #include "xxemul/xxemul_dotnet_runtime.h"
+#include "xxemul_vm_step.h"
 #include <xxbyte/xxbyte_dotnet.h>
 #include <float.h>
 #include <limits.h>
@@ -39,6 +40,8 @@ typedef struct net_transfer {
     unsigned exceptional;
 } net_transfer;
 typedef struct net_frame {
+    struct net_frame *caller;
+    xxemul_dotnet_frame location;
     xxemul_dotnet_value *stack, *locals, *arguments;
     size_t count, capacity;
     size_t allocation_bytes;
@@ -46,7 +49,17 @@ typedef struct net_frame {
     uint32_t *caught;
     size_t transfer_count, transfer_capacity;
 } net_frame;
+struct xxemul_dotnet_debug {
+    vm_step_control control;
+    xxemul_dotnet_vm *vm;
+    size_t entry, argc;
+    xxemul_dotnet_value args;
+    xxemul_dotnet_result result;
+};
+
 struct xxemul_dotnet_vm {
+    xxemul_dotnet_debug *debug;
+    net_frame *frame;
     const xxemul_dotnet_program *program;
     xxemul_dotnet_vm_config config;
     net_object **objects;
@@ -1328,6 +1341,70 @@ static xxemul_status net_eh_fallthrough(xxemul_dotnet_vm *vm, const xxemul_dotne
     return XXEMUL_STATUS_OK;
 }
 
+/* Only ldloca/ldarga slots from a live call are addressable here. Resolve
+ * the identity to a real slot before reading or writing its typed value. */
+static xxemul_dotnet_value *net_managed_slot(xxemul_dotnet_vm *vm, xxemul_dotnet_value address, const xxemul_dotnet_type **type)
+{
+    net_frame *frame;
+    if (address.kind != XXEMUL_DOTNET_VALUE_BYREF || !address.bits) return NULL;
+    for (frame = vm->frame; frame; frame = frame->caller) {
+        const xxemul_dotnet_method *method = &vm->program->methods[frame->location.method_index];
+        uint64_t base = (uint64_t)(uintptr_t)frame->arguments;
+        uint64_t offset = address.bits - base;
+        size_t index;
+        if (offset >= (frame->location.argument_count + method->local_count) * sizeof(*frame->arguments) ||
+            offset % sizeof(*frame->arguments)) continue;
+        index = (size_t)(offset / sizeof(*frame->arguments));
+        if (index < frame->location.argument_count) {
+            if (method->signature.has_this && index == 0) return NULL;
+            *type = &method->signature.parameters[index - (method->signature.has_this ? 1u : 0u)];
+            return &frame->arguments[index];
+        }
+        index -= frame->location.argument_count;
+        *type = &method->locals[index];
+        return &frame->locals[index];
+    }
+    return NULL;
+}
+
+static xxemul_status net_indirect(xxemul_dotnet_vm *vm, net_frame *frame, uint32_t opcode)
+{
+    xxemul_dotnet_value address, value, normalized, *slot;
+    const xxemul_dotnet_type *type;
+    xxemul_status status;
+    int store = opcode >= 0x51;
+    int compatible;
+    if (store && (status = net_pop(vm, frame, &value)) != XXEMUL_STATUS_OK) return status;
+    if ((status = net_pop(vm, frame, &address)) != XXEMUL_STATUS_OK) return status;
+    slot = net_managed_slot(vm, address, &type);
+    if (!slot) return net_fail(vm, XXEMUL_STATUS_ADDRESS_FAULT, "indirect operation requires a live argument or local");
+    switch (opcode) {
+        case 0x46: case 0x47: case 0x52: compatible = type->element_type == 2 || type->element_type == 4 || type->element_type == 5; break;
+        case 0x48: case 0x49: case 0x53: compatible = type->element_type == 3 || type->element_type == 6 || type->element_type == 7; break;
+        case 0x4a: case 0x4b: case 0x54: compatible = type->element_type == 8 || type->element_type == 9; break;
+        case 0x4c: case 0x55: compatible = net_type_kind(type) == XXEMUL_DOTNET_VALUE_I8; break;
+        case 0x4d: case 0xdf: compatible = net_type_kind(type) == XXEMUL_DOTNET_VALUE_NATIVE; break;
+        case 0x4e: case 0x56: compatible = type->element_type == 12; break;
+        case 0x4f: case 0x57: compatible = type->element_type == 13; break;
+        case 0x50: case 0x51: compatible = net_type_kind(type) == XXEMUL_DOTNET_VALUE_OBJECT; break;
+        default: compatible = 0; break;
+    }
+    if (!compatible) return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "indirect operation does not match the slot type");
+    if (store) {
+        status = net_coerce(vm, type, value, &normalized);
+        if (status == XXEMUL_STATUS_OK) *slot = normalized;
+        return status;
+    }
+    if (slot->kind != net_type_kind(type)) return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "uninitialized indirect slot");
+    value = *slot;
+    if (opcode == 0x46) value.bits = (uint32_t)(int32_t)(int8_t)value.bits;
+    if (opcode == 0x47) value.bits = (uint8_t)value.bits;
+    if (opcode == 0x48) value.bits = (uint32_t)(int32_t)(int16_t)value.bits;
+    if (opcode == 0x49) value.bits = (uint16_t)value.bits;
+    return net_push(vm, frame, value);
+}
+
+
 static xxemul_status net_body(xxemul_dotnet_vm *vm, size_t method_index, net_frame *frame, xxemul_dotnet_value *result)
 {
     const xxemul_dotnet_method *method = &vm->program->methods[method_index];
@@ -1352,6 +1429,11 @@ static xxemul_status net_body(xxemul_dotnet_vm *vm, size_t method_index, net_fra
             NET_BODY_FAIL(vm, XXEMUL_STATUS_LIMIT_REACHED, "shared CIL instruction limit reached");
         if (xxbyte_decode(XXBYTE_FAMILY_DOTNET, 0, method->code + pc, method->info.code_size - pc, pc, &instruction) != XXBYTE_STATUS_OK)
             NET_BODY_FAIL(vm, XXEMUL_STATUS_DECODE_ERROR, "invalid CIL encoding at IL_%04x", pc);
+        if (vm->debug) {
+            frame->location.pc = pc;
+            status = vm_step_pause(&vm->debug->control);
+            if (status != XXEMUL_STATUS_OK) return status;
+        }
         ++vm->result->instructions;
         if (vm->config.shared_instruction_budget) --*vm->config.shared_instruction_budget;
         if (vm->config.trace_callback) vm->config.trace_callback(vm->config.trace_context, &method->info, pc, instruction.mnemonic);
@@ -1486,6 +1568,8 @@ static xxemul_status net_body(xxemul_dotnet_vm *vm, size_t method_index, net_fra
                 status = net_branch(vm, method_index, target, &next);
                 if (status == XXEMUL_STATUS_OK) status = net_eh_branch(vm, method, pc, next, 0, frame->count);
             }
+        } else if ((opcode >= 0x46 && opcode <= 0x57) || opcode == 0xdf) {
+            status = net_indirect(vm, frame, opcode);
         } else if ((opcode >= 0x58 && opcode <= 0x64) || (opcode >= 0xd6 && opcode <= 0xdb)) {
             if ((status = net_pop(vm, frame, &b)) == XXEMUL_STATUS_OK && (status = net_pop(vm, frame, &a)) == XXEMUL_STATUS_OK &&
                 (status = net_binary(vm, opcode, a, b, &value)) == XXEMUL_STATUS_OK)
@@ -1757,7 +1841,15 @@ static xxemul_status net_execute(xxemul_dotnet_vm *vm, size_t index, const xxemu
                     status = net_coerce(vm, &method->signature.return_type, returned, result);
                 }
             }
-        } else if ((status = net_prepare_code(vm, index)) == XXEMUL_STATUS_OK) status = net_body(vm, index, &frame, result);
+        } else if ((status = net_prepare_code(vm, index)) == XXEMUL_STATUS_OK) {
+            frame.caller = vm->frame;
+            frame.location.method_index = index;
+            frame.location.argument_count = count;
+            frame.location.local_count = method->local_count;
+            vm->frame = &frame;
+            status = net_body(vm, index, &frame, result);
+            vm->frame = frame.caller;
+        }
     }
     --vm->depth;
     vm->frame_bytes -= bytes;
@@ -1852,4 +1944,170 @@ xxemul_status xxemul_dotnet_vm_invoke(xxemul_dotnet_vm *vm, size_t method_index,
     vm->result = NULL;
     vm->running = 0;
     return status;
+}
+
+static void net_debug_worker(void *arg)
+{
+    xxemul_dotnet_debug *debug = (xxemul_dotnet_debug *)arg;
+    xxemul_dotnet_vm_invoke(debug->vm, debug->entry, &debug->args, debug->argc, &debug->result);
+    if (debug->result.value.kind == XXEMUL_DOTNET_VALUE_BYREF) debug->result.value.bits = 0;
+}
+
+void xxemul_dotnet_debug_destroy(xxemul_dotnet_debug *debug)
+{
+    if (!debug) return;
+    vm_step_end(&debug->control);
+    xxemul_dotnet_vm_destroy(debug->vm);
+    free(debug);
+}
+
+static xxemul_status net_debug_arguments(xxemul_dotnet_debug *debug, const char *const *argv, size_t argc)
+{
+    uint32_t array;
+    size_t i;
+    xxemul_status status = xxemul_dotnet_vm_new_array(debug->vm, "System.String", argc, &array);
+    if (status != XXEMUL_STATUS_OK) return status;
+    for (i = 0; i < argc; ++i) {
+        uint32_t ref;
+        xxemul_dotnet_value value;
+        if (!argv[i]) return XXEMUL_STATUS_INVALID_ARGUMENT;
+        status = xxemul_dotnet_vm_new_string(debug->vm, argv[i], strlen(argv[i]), &ref);
+        if (status != XXEMUL_STATUS_OK) return status;
+        value.kind = XXEMUL_DOTNET_VALUE_OBJECT;
+        value.bits = ref;
+        status = xxemul_dotnet_vm_array_set(debug->vm, array, i, value);
+        if (status != XXEMUL_STATUS_OK) return status;
+    }
+    debug->args.kind = XXEMUL_DOTNET_VALUE_OBJECT;
+    debug->args.bits = array;
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_dotnet_debug *xxemul_dotnet_debug_start(const xxemul_dotnet_program *program, size_t index, const char *const *argv, size_t argc,
+                                               uint64_t limit, xxemul_status *status)
+{
+    xxemul_status local;
+    xxemul_dotnet_debug *debug;
+    xxemul_dotnet_vm_config config = {0};
+    const xxemul_dotnet_method *method;
+    if (!status) status = &local;
+    *status = XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!program || index >= program->method_count || (argc && !argv)) return NULL;
+    method = &program->methods[index];
+    if (!method->code || method->signature.has_this || method->signature.parameter_count > 1 ||
+        (!method->signature.parameter_count && argc)) return NULL;
+    if (method->signature.parameter_count &&
+        (!method->signature.parameters[0].name || strcmp(method->signature.parameters[0].name, "System.String[]"))) return NULL;
+    *status = XXEMUL_STATUS_OUT_OF_MEMORY;
+    debug = (xxemul_dotnet_debug *)calloc(1, sizeof(*debug));
+    if (!debug) return NULL;
+    config.max_instructions = limit;
+    debug->vm = xxemul_dotnet_vm_create(program, &config, status);
+    if (!debug->vm) goto fail;
+    debug->vm->debug = debug;
+    debug->entry = index;
+    debug->argc = method->signature.parameter_count;
+    if (debug->argc) {
+        *status = net_debug_arguments(debug, argv, argc);
+        if (*status != XXEMUL_STATUS_OK) goto fail;
+    }
+    *status = vm_step_begin(&debug->control, net_debug_worker, debug);
+    if (*status != XXEMUL_STATUS_OK) goto fail;
+    if (debug->control.finished) {
+        *status = debug->result.status;
+        goto fail;
+    }
+    return debug;
+fail:
+    xxemul_dotnet_debug_destroy(debug);
+    return NULL;
+}
+
+xxemul_status xxemul_dotnet_debug_step(xxemul_dotnet_debug *debug)
+{
+    if (!debug) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    return vm_step_advance(&debug->control, &debug->result.status);
+}
+
+const xxemul_dotnet_result *xxemul_dotnet_debug_result(const xxemul_dotnet_debug *debug)
+{
+    return debug ? &debug->result : NULL;
+}
+
+static net_frame *net_debug_frame(const xxemul_dotnet_debug *debug, size_t depth)
+{
+    net_frame *live;
+    if (!debug || debug->control.finished) return NULL;
+    live = debug->vm->frame;
+    while (live && depth) {
+        live = live->caller;
+        --depth;
+    }
+    return live;
+}
+
+int xxemul_dotnet_debug_frame_at(const xxemul_dotnet_debug *debug, size_t depth, xxemul_dotnet_frame *frame)
+{
+    const net_frame *live = net_debug_frame(debug, depth);
+    if (!live || !frame) return 0;
+    *frame = live->location;
+    frame->stack_count = live->count;
+    return 1;
+}
+
+static xxemul_dotnet_value *net_debug_slot(net_frame *frame, xxemul_dotnet_slot slot, size_t index)
+{
+    if (!frame) return NULL;
+    switch (slot) {
+        case XXEMUL_DOTNET_ARGUMENT: return index < frame->location.argument_count ? &frame->arguments[index] : NULL;
+        case XXEMUL_DOTNET_LOCAL: return index < frame->location.local_count ? &frame->locals[index] : NULL;
+        case XXEMUL_DOTNET_STACK: return index < frame->count ? &frame->stack[index] : NULL;
+        default: return NULL;
+    }
+}
+
+int xxemul_dotnet_debug_read(const xxemul_dotnet_debug *debug, size_t depth, xxemul_dotnet_slot slot, size_t index, xxemul_dotnet_value *value)
+{
+    const xxemul_dotnet_value *source = net_debug_slot(net_debug_frame(debug, depth), slot, index);
+    if (!source || !value) return 0;
+    *value = *source;
+    if (value->kind == XXEMUL_DOTNET_VALUE_BYREF) value->bits = 0;
+    return 1;
+}
+
+xxemul_status xxemul_dotnet_debug_write(xxemul_dotnet_debug *debug, xxemul_dotnet_slot slot, size_t index, xxemul_dotnet_value value)
+{
+    net_frame *frame = net_debug_frame(debug, 0);
+    xxemul_dotnet_value *destination = net_debug_slot(frame, slot, index);
+    const xxemul_dotnet_method *method;
+    if (!destination || destination->kind != value.kind) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!net_integer(value) && value.kind != XXEMUL_DOTNET_VALUE_F) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (net_width(debug->vm, value) == 32 && value.bits > UINT32_MAX) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    method = &debug->vm->program->methods[frame->location.method_index];
+    if (slot == XXEMUL_DOTNET_LOCAL) return net_coerce(debug->vm, &method->locals[index], value, destination);
+    if (slot == XXEMUL_DOTNET_ARGUMENT)
+        return net_coerce(debug->vm, &method->signature.parameters[index - (size_t)method->signature.has_this], value, destination);
+    *destination = value;
+    return XXEMUL_STATUS_OK;
+}
+
+int xxemul_dotnet_debug_instruction(const xxemul_dotnet_debug *debug, size_t index, uint32_t pc)
+{
+    const xxemul_dotnet_method *method;
+    const net_code_cache *cache;
+    uint32_t offset = 0;
+    if (!debug || index >= debug->vm->program->method_count) return 0;
+    method = &debug->vm->program->methods[index];
+    if (!method->code || pc >= method->info.code_size) return 0;
+    cache = &debug->vm->code_cache[index];
+    if (cache->boundaries) return cache->status == XXEMUL_STATUS_OK && cache->boundaries[pc] != 0;
+    while (offset <= pc) {
+        xxbyte_instruction instruction;
+        uint32_t remaining = method->info.code_size - offset;
+        if (xxbyte_decode(XXBYTE_FAMILY_DOTNET, 0, method->code + offset, remaining, offset, &instruction) != XXBYTE_STATUS_OK ||
+            !instruction.size || instruction.size > remaining) return 0;
+        if (offset == pc) return 1;
+        offset += instruction.size;
+    }
+    return 0;
 }

@@ -148,6 +148,10 @@ static xxemul *xxemul_allocate_cpu(xxemul_arch arch, xxemul_mode mode, cdisasm_c
 
 xxemul *xxemul_create_empty(xxemul_arch arch, xxemul_mode mode, uint64_t region_address, size_t region_size, xxemul_status *status)
 {
+#if XXEMUL_ENABLE_PPC
+    if (arch == XXEMUL_ARCH_PPC && (mode == XXEMUL_MODE_PPC64_BE || mode == XXEMUL_MODE_PPC64_LE))
+        return xxemul_allocate_cpu(arch, mode, CDISASM_PPC_CPU_PPC64, region_address, region_size, status);
+#endif
     return xxemul_allocate_cpu(arch, mode, xxemul_default_cpu(arch), region_address, region_size, status);
 }
 
@@ -590,6 +594,13 @@ xxemul_status xxemul_start_process(xxemul *emulator, xxemul_image_format format,
     }
     if (emulator->os2 != NULL) return XXEMUL_STATUS_INVALID_ARGUMENT;
 #endif
+    if (format == XXEMUL_IMAGE_S19_6800 || format == XXEMUL_IMAGE_S19_6809)
+        return emulator->s19_format == format && argc <= 1 ? XXEMUL_STATUS_OK : XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    if (format == XXEMUL_IMAGE_CBM_PRG)
+        return emulator->cbm_prg_loaded && argc <= 1 ? XXEMUL_STATUS_OK : XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+#if XXEMUL_ENABLE_ATARIST
+    if (format == XXEMUL_IMAGE_ATARI_PRG) return xxemul_atarist_start(emulator, argc, argv);
+#endif
     if (XXEMUL_ENABLE_AMIGAOS && format == XXEMUL_IMAGE_AMIGA_HUNK) return xxemul_amigaos_start(emulator, program_path, working_directory, argc, argv);
     if (XXEMUL_ENABLE_DARWIN && (format == XXEMUL_IMAGE_MACHO32 || format == XXEMUL_IMAGE_MACHO64)) {
         if (XXEMUL_ENABLE_DARWIN && emulator->darwin == NULL) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
@@ -623,6 +634,9 @@ xxemul_status xxemul_start_process(xxemul *emulator, xxemul_image_format format,
         return emulator->windows == NULL ? status : XXEMUL_STATUS_OK;
     }
     if (XXEMUL_ENABLE_ELF && (format == XXEMUL_IMAGE_ELF32 || format == XXEMUL_IMAGE_ELF64)) {
+        /* Standalone SPU programs have no guest OS or Linux argv stack. */
+        if (emulator->arch == XXEMUL_ARCH_SPU)
+            return format == XXEMUL_IMAGE_ELF32 && argc <= 1 ? XXEMUL_STATUS_OK : XXEMUL_STATUS_UNSUPPORTED_IMAGE;
         emulator->linux_process = xxemul_linux_create(emulator, program_path, working_directory, argc, argv);
         if (XXEMUL_ENABLE_ELF && emulator->linux_process == NULL) return XXEMUL_STATUS_INVALID_IMAGE;
         xxemul_linux_set_output(emulator->linux_process, xxemul_linux_output_bridge, emulator);
@@ -741,6 +755,14 @@ int xxemul_process_exit_code(const xxemul *emulator)
 #if XXEMUL_ENABLE_WIN16
     if (emulator->win16) return emulator->win16->exit_code;
 #endif
+    if (emulator->arch == XXEMUL_ARCH_SPU && emulator->halted) {
+        /* Conventional libspe exit STOP 0x20xx. Keep other STOP codes intact. */
+        unsigned code = emulator->spu.stop_code;
+        return (int)((code & 0x3f00u) == 0x2000u ? code & 0xffu : code);
+    }
+    if (emulator->s19_format && emulator->halted) return emulator->m680x.a;
+    if (emulator->cbm_prg_loaded && emulator->halted) return emulator->mos65xx.a & 255;
+    if (emulator->atari_loaded) return emulator->atari_exit;
     if (XXEMUL_ENABLE_AMIGAOS && emulator->amigaos != NULL) return xxemul_amigaos_exit_code(emulator->amigaos);
     if (XXEMUL_ENABLE_MSDOS && emulator->dos_mode) return (int)emulator->exit_code;
     return -1;
@@ -830,6 +852,11 @@ done:
 xxemul_arch xxemul_get_arch(const xxemul *emulator)
 {
     return emulator == NULL ? UINT32_C(0) : emulator->arch;
+}
+
+uint32_t xxemul_get_macho_cpu_subtype(const xxemul *emulator)
+{
+    return emulator ? emulator->macho_cpu_subtype : 0;
 }
 
 xxemul_mode xxemul_get_mode(const xxemul *emulator)
@@ -1511,6 +1538,10 @@ static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info)
 #if XXEMUL_ENABLE_M68K
     if (emulator->arch == XXEMUL_ARCH_M68K) {
         status = xxemul_m68k_step(emulator, info);
+        if (emulator->atari_loaded && emulator->atari_exit >= 0) {
+            emulator->halted = 1;
+            return XXEMUL_STATUS_HALTED;
+        }
         return XXEMUL_ENABLE_AMIGAOS ? xxemul_amigaos_after_step(emulator->amigaos, status) : status;
     }
 #endif
@@ -1910,6 +1941,9 @@ int xxemul_is_halted(const xxemul *emulator)
 const char *xxemul_symbol_name(const xxemul *emulator, uint64_t address)
 {
     if (emulator == NULL) return NULL;
+#if XXEMUL_ENABLE_ELF
+    if (emulator->elf_names) return xxemul_elf_symbol_name(emulator, address);
+#endif
     if (XXEMUL_ENABLE_AMIGAOS && emulator->amigaos != NULL) return xxemul_amigaos_symbol(emulator->amigaos, address);
     if (XXEMUL_ENABLE_DARWIN && emulator->darwin != NULL) return xxemul_darwin_symbol(emulator->darwin, address);
     if (XXEMUL_ENABLE_OS2 && emulator->os2 != NULL) return xxemul_os2_symbol(emulator->os2, address);

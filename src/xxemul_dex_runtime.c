@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: MIT */
 #include "xxemul_dex_internal.h"
 #include "xxemul/xxemul_dex_runtime.h"
+#include "xxemul_vm_step.h"
 #include <xxbyte/xxbyte_dex.h>
 
 #include <limits.h>
@@ -53,8 +54,31 @@ typedef struct dex_code_cache {
     xxemul_status status;
 } dex_code_cache;
 
+/* Park the interpreter on an instruction boundary so its recursive calls,
+ * registers, pending invoke result and heap remain live across debugger steps.
+ * The semaphore handoff gives exactly one side access to the frames at a time. */
+typedef struct dex_live_frame {
+    struct dex_live_frame *caller;
+    size_t method_index;
+    uint32_t pc;
+    uint32_t *registers;
+} dex_live_frame;
+
+struct xxemul_dex_debug {
+    xxemul_dex_vm *vm;
+    vm_step_control control;
+    dex_live_frame *frame;
+    xxemul_dex_result result;
+    size_t entry, count;
+    uint32_t *words;
+    uint64_t limit;
+    size_t inspected_method;
+    uint8_t *inspected_boundaries;
+};
+
 struct xxemul_dex_vm {
     const xxemul_dex_program *program;
+    xxemul_dex_debug *debug;
     xxemul_dex_vm_config config;
     dex_object **objects;
     size_t object_count, object_capacity, heap_bytes;
@@ -890,29 +914,75 @@ static int prototype_words(const char *prototype, int static_call, size_t *words
     return *cursor == ')' && cursor[1] != '\0';
 }
 
-static xxemul_status prepare_code(xxemul_dex_vm *vm, size_t method_index)
+static xxemul_status dex_map_code(const xxemul_dex_program *program, size_t index, uint8_t *map, xxemul_dex_vm *vm)
 {
-    const xxemul_dex_method *method = &vm->program->methods[method_index];
-    const xxemul_dex_file *file = &vm->program->dex_files[method->info.dex_index];
-    dex_code_cache *cache = &vm->code_cache[method_index];
+    const xxemul_dex_method *method = &program->methods[index];
+    const xxemul_dex_file *file = &program->dex_files[method->info.dex_index];
     size_t pc = 0, size = (size_t)method->info.code_units * 2;
-    if (cache->boundaries) return cache->status == XXEMUL_STATUS_OK ? cache->status : vm_fail(vm, cache->status, "method contains an invalid DEX instruction");
-    if (!size) return vm_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "empty method body");
-    cache->boundaries = (uint8_t *)heap_alloc(vm, method->info.code_units);
-    if (!cache->boundaries) return vm_fail(vm, vm->allocation_status, "method boundary map exceeds heap limit");
+    memset(map, 0, method->info.code_units);
     while (pc < size) {
         xxbyte_instruction instruction;
         xxbyte_status status = xxbyte_decode(XXBYTE_FAMILY_DEX, file->version, method->code + pc, size - pc, pc, &instruction);
-        if (status != XXBYTE_STATUS_OK || !instruction.size || instruction.size > size - pc) {
-            cache->status = XXEMUL_STATUS_DECODE_ERROR;
+        if (status != XXBYTE_STATUS_OK || !instruction.size || instruction.size > size - pc || (instruction.size & 1u)) {
+            if (!vm) return XXEMUL_STATUS_DECODE_ERROR;
             vm->result->pc = (uint32_t)pc;
-            return vm_fail(vm, cache->status, "invalid DEX instruction at byte 0x%zx: %s", pc, xxbyte_status_string(status));
+            return vm_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "invalid DEX instruction at byte 0x%zx: %s", pc, xxbyte_status_string(status));
         }
-        cache->boundaries[pc / 2] = (instruction.group & XXBYTE_GROUP_PAYLOAD) ? 2 : 1;
+        map[pc / 2] = (instruction.group & XXBYTE_GROUP_PAYLOAD) ? 2 : 1;
         pc += instruction.size;
     }
-    cache->status = XXEMUL_STATUS_OK;
     return XXEMUL_STATUS_OK;
+}
+
+static xxemul_status prepare_code(xxemul_dex_vm *vm, size_t method_index)
+{
+    const xxemul_dex_method *method = &vm->program->methods[method_index];
+    dex_code_cache *cache = &vm->code_cache[method_index];
+    if (cache->boundaries) return cache->status == XXEMUL_STATUS_OK ? cache->status : vm_fail(vm, cache->status, "method contains an invalid DEX instruction");
+    if (!method->info.code_units) return vm_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "empty method body");
+    cache->boundaries = (uint8_t *)heap_alloc(vm, method->info.code_units);
+    if (!cache->boundaries) return vm_fail(vm, vm->allocation_status, "method boundary map exceeds heap limit");
+    cache->status = dex_map_code(vm->program, method_index, cache->boundaries, vm);
+    return cache->status;
+}
+
+int xxemul_dex_debug_instruction(xxemul_dex_debug *debug, size_t index, uint32_t pc, uint32_t *end)
+{
+    const xxemul_dex_program *program;
+    const dex_code_cache *cache;
+    const uint8_t *map;
+    uint32_t units;
+    if (end) *end = 0;
+    if (!debug || (pc & 1u)) return 0;
+    program = debug->vm->program;
+    if (index >= program->method_count || !program->methods[index].code) return 0;
+    units = program->methods[index].info.code_units;
+    if (pc / 2 >= units || units > UINT32_MAX / 2u) return 0;
+    cache = &debug->vm->code_cache[index];
+    if (cache->boundaries) {
+        if (cache->status != XXEMUL_STATUS_OK) return 0;
+        map = cache->boundaries;
+    } else {
+        /* Keep one separate map for navigation outside the live call chain. */
+        if (!debug->inspected_boundaries || debug->inspected_method != index) {
+            uint8_t *copy = (uint8_t *)malloc(units);
+            if (!copy) return 0;
+            if (dex_map_code(program, index, copy, NULL) != XXEMUL_STATUS_OK) {
+                free(copy);
+                return 0;
+            }
+            free(debug->inspected_boundaries);
+            debug->inspected_boundaries = copy;
+            debug->inspected_method = index;
+        }
+        map = debug->inspected_boundaries;
+    }
+    if (map[pc / 2] != 1) return 0;
+    if (end) {
+        const uint8_t *payload = (const uint8_t *)memchr(map + pc / 2, 2, units - pc / 2);
+        *end = (payload ? (uint32_t)(payload - map) : units) * 2u;
+    }
+    return 1;
 }
 
 static xxemul_status branch_to(xxemul_dex_vm *vm, size_t method_index, int64_t target, uint32_t *pc)
@@ -1256,6 +1326,12 @@ static xxemul_status execute_body(xxemul_dex_vm *vm, size_t method_index, uint32
             return vm_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "DEX instruction decode failed");
         status = validate_operands(vm, method, &instruction);
         if (status != XXEMUL_STATUS_OK) return status;
+        if (vm->debug) {
+            xxemul_dex_debug *debug = vm->debug;
+            debug->frame->pc = pc;
+            status = vm_step_pause(&debug->control);
+            if (status != XXEMUL_STATUS_OK) return status;
+        }
         ++vm->result->instructions;
         if (vm->config.trace_callback) vm->config.trace_callback(vm->config.trace_context, &method->info, pc, instruction.mnemonic);
         opcode = instruction.opcode;
@@ -1684,7 +1760,14 @@ static xxemul_status execute_method(xxemul_dex_vm *vm, size_t method_index, cons
         goto finished;
     }
     if (argument_count) memcpy(registers + method->info.registers_size - argument_count, arguments, argument_count * sizeof(*registers));
-    status = execute_body(vm, method_index, registers, return_value);
+    if (vm->debug) {
+        dex_live_frame frame = {vm->debug->frame, method_index, 0, registers};
+        vm->debug->frame = &frame;
+        status = execute_body(vm, method_index, registers, return_value);
+        vm->debug->frame = frame.caller;
+    } else {
+        status = execute_body(vm, method_index, registers, return_value);
+    }
 finished:
     free(registers);
     --vm->depth;
@@ -1718,6 +1801,98 @@ xxemul_status xxemul_dex_vm_invoke_with_limit(xxemul_dex_vm *vm, size_t method_i
     vm->result = NULL;
     vm->running = 0;
     return status;
+}
+
+static void dex_debug_worker(void *arg)
+{
+    xxemul_dex_debug *debug = (xxemul_dex_debug *)arg;
+    xxemul_dex_vm_invoke_with_limit(debug->vm, debug->entry, debug->words, debug->count, debug->limit, &debug->result);
+}
+
+void xxemul_dex_debug_destroy(xxemul_dex_debug *debug)
+{
+    if (!debug) return;
+    vm_step_end(&debug->control);
+    free(debug->inspected_boundaries);
+    free(debug->words);
+    xxemul_dex_vm_destroy(debug->vm);
+    free(debug);
+}
+
+xxemul_dex_debug *xxemul_dex_debug_start(const xxemul_dex_program *program, size_t method_index, const uint32_t *words,
+                                          size_t count, uint64_t limit, xxemul_status *status)
+{
+    xxemul_status local;
+    xxemul_dex_debug *debug;
+    if (!status) status = &local;
+    *status = XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!program || method_index >= program->method_count || (count && !words) ||
+        count != program->methods[method_index].info.ins_size || !program->methods[method_index].code) return NULL;
+    *status = XXEMUL_STATUS_OUT_OF_MEMORY;
+    debug = (xxemul_dex_debug *)calloc(1, sizeof(*debug));
+    if (!debug) return NULL;
+    debug->vm = xxemul_dex_vm_create(program, NULL, status);
+    if (!debug->vm) goto fail;
+    debug->vm->debug = debug;
+    debug->entry = method_index;
+    /* A class initializer can stop before the entry frame copies its inputs. */
+    if (count) {
+        debug->words = (uint32_t *)malloc(count * sizeof(*words));
+        if (!debug->words) {
+            *status = XXEMUL_STATUS_OUT_OF_MEMORY;
+            goto fail;
+        }
+        memcpy(debug->words, words, count * sizeof(*words));
+    }
+    debug->count = count;
+    debug->limit = limit;
+    *status = vm_step_begin(&debug->control, dex_debug_worker, debug);
+    if (*status != XXEMUL_STATUS_OK) goto fail;
+    if (debug->control.finished) {
+        *status = debug->result.status;
+        goto fail;
+    }
+    *status = XXEMUL_STATUS_OK;
+    return debug;
+fail:
+    xxemul_dex_debug_destroy(debug);
+    return NULL;
+}
+
+xxemul_status xxemul_dex_debug_step(xxemul_dex_debug *debug)
+{
+    if (!debug) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    return vm_step_advance(&debug->control, &debug->result.status);
+}
+
+const xxemul_dex_result *xxemul_dex_debug_result(const xxemul_dex_debug *debug)
+{
+    return debug ? &debug->result : NULL;
+}
+
+int xxemul_dex_debug_frame_at(const xxemul_dex_debug *debug, size_t depth, xxemul_dex_frame *frame)
+{
+    const dex_live_frame *current;
+    if (!debug || !frame || debug->control.finished) return 0;
+    current = debug->frame;
+    while (current && depth) {
+        current = current->caller;
+        --depth;
+    }
+    if (!current) return 0;
+    frame->method_index = current->method_index;
+    frame->pc = current->pc;
+    frame->registers = current->registers;
+    frame->register_count = debug->vm->program->methods[current->method_index].info.registers_size;
+    return 1;
+}
+
+xxemul_status xxemul_dex_debug_set_register(xxemul_dex_debug *debug, size_t index, uint32_t value)
+{
+    if (!debug || debug->control.finished || !debug->frame ||
+        index >= debug->vm->program->methods[debug->frame->method_index].info.registers_size) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    debug->frame->registers[index] = value;
+    return XXEMUL_STATUS_OK;
 }
 
 xxemul_status xxemul_dex_vm_invoke(xxemul_dex_vm *vm, size_t method_index, const uint32_t *argument_words, size_t argument_word_count, xxemul_dex_result *result)

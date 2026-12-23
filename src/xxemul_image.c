@@ -3,6 +3,11 @@
 #include "xxemul_internal.h"
 #include "platforms/win16/xxemul_win16.h"
 
+#if XXEMUL_ENABLE_M680X
+#include <cdisasm/cdisasm_m680x.h>
+#include <xxfclib/formats/firmware/srec/xx_srec.h>
+#endif
+
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,6 +48,7 @@ xxemul *xxemul_image_allocate(xxemul_arch arch, xxemul_mode mode, uint64_t base,
 {
     uint64_t total;
     uint64_t extra = XXEMUL_IMAGE_STACK_SIZE;
+    int ppc64 = mode == XXEMUL_MODE_PPC64_BE || mode == XXEMUL_MODE_PPC64_LE;
     int mips64 = mode == XXEMUL_MODE_MIPS64 || mode == XXEMUL_MODE_MIPS64_BE;
     uint64_t stack_top;
     xxemul *emulator;
@@ -55,11 +61,12 @@ xxemul *xxemul_image_allocate(xxemul_arch arch, xxemul_mode mode, uint64_t base,
     }
     total = image_span + extra;
     if (entry < base || entry >= base + image_span ||
-        ((mode == XXEMUL_MODE_X86_32 || mode == XXEMUL_MODE_ARM_A32 || mode == XXEMUL_MODE_ARM_T32 || (arch == XXEMUL_ARCH_MIPS && !mips64)) && base + total > UINT32_MAX)) {
+        ((mode == XXEMUL_MODE_X86_32 || mode == XXEMUL_MODE_ARM_A32 || mode == XXEMUL_MODE_ARM_T32 ||
+          (arch == XXEMUL_ARCH_PPC && !ppc64) || (arch == XXEMUL_ARCH_MIPS && !mips64)) && base + total > UINT32_MAX)) {
         *status = XXEMUL_STATUS_INVALID_IMAGE;
         return NULL;
     }
-    if (((mode == XXEMUL_MODE_ARM_A32 || mode == XXEMUL_MODE_ARM_A64 || arch == XXEMUL_ARCH_MIPS) && (entry & 3u) != 0u) ||
+    if (((mode == XXEMUL_MODE_ARM_A32 || mode == XXEMUL_MODE_ARM_A64 || arch == XXEMUL_ARCH_MIPS || arch == XXEMUL_ARCH_PPC) && (entry & 3u) != 0u) ||
         (mode == XXEMUL_MODE_ARM_T32 && (entry & 1u) != 0u)) {
         *status = XXEMUL_STATUS_INVALID_IMAGE;
         return NULL;
@@ -70,7 +77,7 @@ xxemul *xxemul_image_allocate(xxemul_arch arch, xxemul_mode mode, uint64_t base,
     }
     stack_top = (base + total) & ~UINT64_C(15);
     if (unix_stack) {
-        size_t word_size = (mode == XXEMUL_MODE_X86_64 || mode == XXEMUL_MODE_ARM_A64 || mips64) ? 8u : 4u;
+        size_t word_size = (mode == XXEMUL_MODE_X86_64 || mode == XXEMUL_MODE_ARM_A64 || mips64 || ppc64) ? 8u : 4u;
         stack_top = (stack_top - 5u * word_size) & ~UINT64_C(15);
     }
     if (arch == XXEMUL_ARCH_X86) {
@@ -81,6 +88,9 @@ xxemul *xxemul_image_allocate(xxemul_arch arch, xxemul_mode mode, uint64_t base,
         emulator->ia64.ip = entry;
         emulator->ia64.gr[12] = stack_top;
         emulator->ia64.predicates = 1u;
+    } else if (arch == XXEMUL_ARCH_PPC) {
+        emulator->ppc.pc = entry;
+        emulator->ppc.gpr[1] = stack_top;
     } else if (arch == XXEMUL_ARCH_MIPS && mips64) {
         emulator->mips64.pc = entry;
         emulator->mips64.gpr[29] = stack_top;
@@ -97,6 +107,116 @@ xxemul *xxemul_image_allocate(xxemul_arch arch, xxemul_mode mode, uint64_t base,
     return emulator;
 }
 
+#if XXEMUL_ENABLE_MOS65XX
+/* Flat machine-code PRG. A conventional BASIC stub at $0801 consists of
+ * one linked line containing SYS <decimal>, then two zero link bytes. */
+static xxemul *load_cbm_prg(const uint8_t *image, size_t size, xxemul_status *status)
+{
+    *status = XXEMUL_STATUS_INVALID_IMAGE;
+    if (size < 3) return NULL;
+    unsigned base = image[0] | (unsigned)image[1] << 8;
+    unsigned entry = base;
+    if (size - 2 > 65536u - base) return NULL;
+    if (base == 0x0801 && size >= 7) {
+        unsigned next = image[2] | (unsigned)image[3] << 8;
+        if ((next > base && next < base + size - 2) || image[6] == 0x9e) {
+            size_t pos = 6;
+            *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+            if (next < base + 7 || next + 2 >= base + size - 2) return NULL;
+            size_t end = next - base + 2;
+            if (image[end] || image[end + 1] || image[end - 1]) return NULL;
+            while (pos < end && image[pos] == ' ') ++pos;
+            if (pos >= end || image[pos++] != 0x9e) return NULL;
+            while (pos < end && image[pos] == ' ') ++pos;
+            entry = 0;
+            while (pos < end && image[pos] >= '0' && image[pos] <= '9') {
+                entry = entry * 10 + image[pos++] - '0';
+                if (entry > 65535) return NULL;
+            }
+            while (pos < end && image[pos] == ' ') ++pos;
+            if (pos != end - 1 || entry < next + 2 || entry >= base + size - 2) return NULL;
+        }
+    }
+    xxemul *e = xxemul_create_empty(XXEMUL_ARCH_MOS65XX, XXEMUL_MODE_MOS65XX_16, 0, 65536u, status);
+    if (e) {
+        xx_mem_copy(e->region_data + base, image + 2, size - 2);
+        xxemul_mos65xx_init(e, entry, 0x200);
+        e->cbm_prg_loaded = 1;
+    }
+    return e;
+}
+#endif
+
+#if XXEMUL_ENABLE_M680X
+/* The archive parser accepts gaps, overlapping records and trailing data.
+ * For execution require an unambiguous S1 map and a mapped S9 entry. */
+static int s19_map_valid(const uint8_t *image, size_t size, const xx_srec *srec)
+{
+    uint8_t occupied[8192] = {0};
+    unsigned records = 0;
+    int ended = 0, counted = 0, header = 0;
+    for (size_t pos = 0; pos < size;) {
+        if (image[pos] == '\n' || image[pos] == '\r') { ++pos; continue; }
+        if (ended || size - pos < 10 || image[pos] != 'S') return 0;
+        unsigned kind = image[pos + 1], field = 0;
+        for (size_t i = 2; i < 8; ++i) {
+            unsigned c = image[pos + i];
+            if (c >= '0' && c <= '9') c -= '0';
+            else if ((c | 32u) >= 'a' && (c | 32u) <= 'f') c = (c | 32u) - 'a' + 10;
+            else return 0;
+            field = (field << 4) | c;
+        }
+        unsigned count = field >> 16, address = field & 65535u;
+        if (count < 3 || 4 + 2 * count > size - pos) return 0;
+        if (kind == '0') {
+            if (header || records) return 0;
+            header = 1;
+        } else if (kind == '1') {
+            if (counted || count == 3 || count - 3 > 65536u - address) return 0;
+            for (unsigned j = address; j < address + count - 3; ++j) {
+                unsigned bit = 1u << (j & 7);
+                if (occupied[j >> 3] & bit) return 0;
+                occupied[j >> 3] |= (uint8_t)bit;
+            }
+            ++records;
+        } else if (kind == '5' && count == 3 && !counted && records && address == records) counted = 1;
+        else if (kind == '9' && count == 3 && address == srec->entry_point && (occupied[address >> 3] & (1u << (address & 7)))) ended = 1;
+        else return 0;
+        pos += 4 + 2 * count;
+        if (pos < size && image[pos] != '\r' && image[pos] != '\n') return 0;
+    }
+    return ended && records == srec->number_of_data_records;
+}
+
+static xxemul *load_s19(xxemul_image_format format, xx_io_device *io, const uint8_t *image, size_t size, xxemul_status *status)
+{
+    xx_srec srec;
+    xxemul *e = NULL;
+    uint8_t zero = 0;
+    *status = XXEMUL_STATUS_INVALID_IMAGE;
+    if (size > 1024u * 1024u) return NULL;
+    xx_srec_init(&srec, io, 0);
+    if (xx_srec_handle_base_info(&srec.format, NULL) && srec.has_entry_point && srec.address_width == 2 &&
+        srec.end_address <= UINT16_MAX && srec.stream_end == (int64_t)size && s19_map_valid(image, size, &srec)) {
+        uint32_t cpu = format == XXEMUL_IMAGE_S19_6809 ? CDISASM_M680X_CPU_6809 : CDISASM_M680X_CPU_6800;
+        xxemul_config config = {XXEMUL_ARCH_M680X, XXEMUL_MODE_M680X_16, 0, srec.entry_point, &zero, 1, 65536};
+        e = xxemul_create_cpu(&config, cpu, status);
+        if (e) {
+            xx_io_device *out = xx_io_mem_open(e->region_data + srec.load_address, (size_t)srec.image_size);
+            if (out && xx_srec_unpack_to_device(&srec, out, NULL)) e->s19_format = format;
+            else {
+                *status = out ? XXEMUL_STATUS_INVALID_IMAGE : XXEMUL_STATUS_OUT_OF_MEMORY;
+                xxemul_destroy(e);
+                e = NULL;
+            }
+            if (out) xx_io_close(out);
+        }
+    }
+    xx_srec_destroy(&srec);
+    return e;
+}
+#endif
+
 static int image_format_enabled(xxemul_image_format format)
 {
     switch (format) {
@@ -108,6 +228,10 @@ static int image_format_enabled(xxemul_image_format format)
         case XXEMUL_IMAGE_ELF64: return XXEMUL_ENABLE_ELF;
         case XXEMUL_IMAGE_MACHO32:
         case XXEMUL_IMAGE_MACHO64: return XXEMUL_ENABLE_DARWIN;
+        case XXEMUL_IMAGE_S19_6800:
+        case XXEMUL_IMAGE_S19_6809: return XXEMUL_ENABLE_M680X;
+        case XXEMUL_IMAGE_CBM_PRG: return XXEMUL_ENABLE_MOS65XX;
+        case XXEMUL_IMAGE_ATARI_PRG: return XXEMUL_ENABLE_ATARIST;
         case XXEMUL_IMAGE_AMIGA_HUNK: return XXEMUL_ENABLE_AMIGAOS;
         case XXEMUL_IMAGE_OS2_LX: return XXEMUL_ENABLE_OS2;
         case XXEMUL_IMAGE_WINDOWS_NE: return XXEMUL_ENABLE_WIN16;
@@ -142,7 +266,7 @@ static xxemul *create_image_from_source(xxemul_image_format format, const void *
         if (image == NULL || image_size == 0u || image_size > (size_t)LONG_MAX) return NULL;
         return xxemul_create_dos_at(XXEMUL_DOS_EXE, image, image_size, image_base, 0u, status);
     }
-    if (format < XXEMUL_IMAGE_COM || format > XXEMUL_IMAGE_WINDOWS_NE || image == NULL || image_size == 0u || image_size > (size_t)LONG_MAX) {
+    if (format < XXEMUL_IMAGE_COM || format > XXEMUL_IMAGE_S19_6809 || image == NULL || image_size == 0u || image_size > (size_t)LONG_MAX) {
         if (format == XXEMUL_IMAGE_AMIGA_HUNK && image != NULL && image_size == 0u) *status = XXEMUL_STATUS_INVALID_IMAGE;
         return NULL;
     }
@@ -155,6 +279,9 @@ static xxemul *create_image_from_source(xxemul_image_format format, const void *
         *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
         return NULL;
     }
+#if XXEMUL_ENABLE_MOS65XX
+    if (format == XXEMUL_IMAGE_CBM_PRG) return load_cbm_prg((const uint8_t *)image, image_size, status);
+#endif
     if (XXEMUL_ENABLE_MSDOS && (format == XXEMUL_IMAGE_COM || format == XXEMUL_IMAGE_MZ)) {
         return xxemul_create_dos_at((xxemul_dos_format)format, image, image_size, image_base, 0u, status);
     }
@@ -167,8 +294,15 @@ static xxemul *create_image_from_source(xxemul_image_format format, const void *
         return NULL;
     }
     switch (format) {
+#if XXEMUL_ENABLE_M680X
+        case XXEMUL_IMAGE_S19_6800:
+        case XXEMUL_IMAGE_S19_6809: emulator = load_s19(format, io, (const uint8_t *)image, image_size, status); break;
+#endif
 #if XXEMUL_ENABLE_OS2
         case XXEMUL_IMAGE_OS2_LX: emulator = xxemul_load_os2_lx((const uint8_t *)image, image_size, io, status); break;
+#endif
+#if XXEMUL_ENABLE_ATARIST
+        case XXEMUL_IMAGE_ATARI_PRG: emulator = xxemul_load_atarist(image, image_size, status); break;
 #endif
 #if XXEMUL_ENABLE_AMIGAOS
         case XXEMUL_IMAGE_AMIGA_HUNK: emulator = xxemul_load_amigahunk(image, image_size, image_base, status); break;
@@ -213,7 +347,7 @@ xxemul *xxemul_create_image_file_at(xxemul_image_format format, const char *path
         status = &local_status;
     }
     *status = XXEMUL_STATUS_INVALID_ARGUMENT;
-    if (path == NULL || format < XXEMUL_IMAGE_COM || format > XXEMUL_IMAGE_DOS_EXE) {
+    if (path == NULL || format < XXEMUL_IMAGE_COM || format > XXEMUL_IMAGE_S19_6809) {
         return NULL;
     }
     if (!image_format_enabled(format == XXEMUL_IMAGE_DOS_EXE ? XXEMUL_IMAGE_MZ : format)) {

@@ -1,6 +1,7 @@
 /* Copyright (c) 2026 hors<horsicq@gmail.com> */
 
 #include "xxemul_internal.h"
+#include "platforms/linux/xxemul_linux.h"
 #include <cdisasm/cdisasm_ppc.h>
 #include <string.h>
 
@@ -316,6 +317,13 @@ xxemul_status xxemul_ppc_step(xxemul *e, xxemul_step_info *info)
         info->size = insn.length;
         info->instruction_id = insn.name_id;
     }
+#if XXEMUL_ENABLE_ELF
+    if (e->linux_process && insn.length == 4 && insn.words[0] == UINT32_C(0x44000002)) {
+        e->ppc.pc = next;
+        if (info) info->next_address = next;
+        return xxemul_linux_dispatch(e->linux_process);
+    }
+#endif
     if (e->decode_flags.bitmap[0] & CDISASM_PPC_DECODE_VLE) status = execute_vle(e, &insn, &next);
     else status = execute_classic(e, &insn, &next);
     if (status != XXEMUL_STATUS_OK) return status;

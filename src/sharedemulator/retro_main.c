@@ -200,6 +200,7 @@ static void usage(void)
     puts("  --printer        Echo LPT output (INT 17h) to stdout");
     puts("  --serial [LIST]  Echo COM transmit to stdout; a list (e.g. 3,4) also enables those ports");
     puts("  --serial-stdin [LIST]  Feed host stdin into COM receive FIFOs (e.g. 2 or 3,4; default COM1)");
+    puts("  --serial-error N[:MASK]  Raise a COM line-status error (N=1-4; MASK hex OE/PE/FE/BI, default PE+FE)");
 #endif
 }
 
@@ -327,6 +328,26 @@ static int start(int argc, const char *const *argv)
                     else { ok = 0; break; }
                 }
                 if (ok && mask) { options.guest.serial_stdin = (int)mask; ++index; }
+            }
+            continue;
+        }
+        if (strcmp(argument, "--serial-error") == 0) {
+            /* Inject a receiver line-status error on a COM port so a guest ISR
+               can be exercised: --serial-error N[:MASK], MASK hex (default PE+FE).
+               N 1-4 selects the port; the port is brought into existence. */
+            if (index < argc) {
+                const char *spec = argv[index];
+                if (spec[0] >= '1' && spec[0] <= '4' && (spec[1] == '\0' || spec[1] == ':')) {
+                    unsigned mask = 0x0Cu; /* Parity + framing. */
+                    if (spec[1] == ':') mask = (unsigned)strtoul(spec + 2, NULL, 0) & 0x1Eu;
+                    if (mask) {
+                        options.guest.serial_error_port = spec[0] - '0';
+                        options.guest.serial_error_mask = mask;
+                        if (spec[0] - '0' > options.guest.serial_ports_min)
+                            options.guest.serial_ports_min = spec[0] - '0';
+                        ++index;
+                    }
+                }
             }
             continue;
         }

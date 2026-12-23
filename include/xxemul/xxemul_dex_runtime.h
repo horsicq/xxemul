@@ -83,6 +83,36 @@ typedef struct xxemul_dex_result {
     char diagnostic[256];
 } xxemul_dex_result;
 
+/** Single-controller debugger for one live invocation. The program must
+ * outlive the session. Start creates its own VM and stops before the first
+ * instruction, possibly in a class initializer. No external callbacks run.
+ * Arguments use the normal Dalvik word convention and are consumed by start.
+ * A zero instruction limit selects the normal VM default. */
+typedef struct xxemul_dex_debug xxemul_dex_debug;
+typedef struct xxemul_dex_frame {
+    size_t method_index;
+    uint32_t pc; /* Byte offset within the method. */
+    uint16_t register_count;
+    const uint32_t *registers; /* Borrowed until step or destroy. */
+} xxemul_dex_frame;
+
+XXEMUL_API xxemul_dex_debug *xxemul_dex_debug_start(const xxemul_dex_program *program, size_t method_index, const uint32_t *words,
+                                                    size_t count, uint64_t limit, xxemul_status *status);
+XXEMUL_API void xxemul_dex_debug_destroy(xxemul_dex_debug *debug);
+/** Execute one Dalvik instruction, entering calls. OK means stopped before
+ * the next instruction. HALTED means normal return. Other failures are final.
+ * The result reports the last PC, executed count, return value or diagnostic. */
+XXEMUL_API xxemul_status xxemul_dex_debug_step(xxemul_dex_debug *debug);
+XXEMUL_API const xxemul_dex_result *xxemul_dex_debug_result(const xxemul_dex_debug *debug);
+/** Depth zero is the current frame. Suspended callers retain the invoke PC.
+ * Only the current frame can be edited. All register values are raw words. */
+XXEMUL_API int xxemul_dex_debug_frame_at(const xxemul_dex_debug *debug, size_t depth, xxemul_dex_frame *frame);
+/** True for an instruction start, excluding payloads and operand words.
+ * Optional end receives the exclusive byte offset of the next payload or
+ * method end. Looking up an unvisited method leaves the VM heap untouched. */
+XXEMUL_API int xxemul_dex_debug_instruction(xxemul_dex_debug *debug, size_t method_index, uint32_t pc, uint32_t *end);
+XXEMUL_API xxemul_status xxemul_dex_debug_set_register(xxemul_dex_debug *debug, size_t index, uint32_t value);
+
 /** The program must outlive the VM. Heap and static fields persist across
  * invokes; each invocation receives a fresh instruction budget. */
 XXEMUL_API xxemul_dex_vm *xxemul_dex_vm_create(const xxemul_dex_program *program, const xxemul_dex_vm_config *config, xxemul_status *status);

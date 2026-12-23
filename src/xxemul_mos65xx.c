@@ -334,6 +334,9 @@ static xxemul_status execute(xxemul *e, xxemul_mos65xx_state *r, const cdisasm_m
     } else if (!strcmp(name, "rts")) {
         xxemul_status status;
         value = 0;
+        /* Only the standalone PRG harness treats an empty-stack RTS as a
+         * return to the caller. Raw CPU and nested calls retain real RTS. */
+        if (e->cbm_prg_loaded && r->sp == 0x1ff) return XXEMUL_STATUS_HALTED;
         status = stack_data(e, r, 65535, &value, 0);
         if (status != XXEMUL_STATUS_OK) return status;
         r->pc = (r->pc & 0xff0000u) | (uint16_t)(value + 1);

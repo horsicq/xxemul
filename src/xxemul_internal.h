@@ -241,11 +241,15 @@ struct xxemul {
     uint64_t region_address;
     size_t region_size;
     uint8_t *region_data;
+    xxemul_image_format s19_format;
+    int cbm_prg_loaded;
+    int atari_loaded, atari_exit;
     xxemul_amigaos *amigaos;
     uint32_t amiga_hunk_base, amiga_hunk_end;
     xxemul_windows *windows;
     xxemul_linux_process *linux_process;
     xxemul_darwin *darwin;
+    uint32_t macho_cpu_subtype;
     xxemul_os2 *os2;
     int os2_lx_descriptor_reservation;
     xxemul_win16 *win16;
@@ -440,6 +444,7 @@ struct xxemul {
     uint8_t dos_dpmi_resume_host;
     uint8_t dos_dpmi_owner_depth; /* EXEC depth of the process that entered protected mode */
     xxemul_elf_shared *elf_primary;
+    struct xxemul_elf_names *elf_names;
     xxemul_mips64_state mips64;
     uint64_t mips64_branch_target;
     uint64_t mips64_reservation;
@@ -482,10 +487,13 @@ size_t xxemul_m680x_format_current(xxemul *emulator, char *buffer, size_t size);
 xxemul *xxemul_create_empty(xxemul_arch arch, xxemul_mode mode, uint64_t region_address, size_t region_size, xxemul_status *status);
 
 xxemul *xxemul_image_allocate(xxemul_arch arch, xxemul_mode mode, uint64_t base, uint64_t image_span, uint64_t entry, int unix_stack, xxemul_status *status);
+xxemul *xxemul_load_atarist(const uint8_t *image, size_t size, xxemul_status *status);
+xxemul_status xxemul_atarist_start(xxemul *e, int argc, const char *const *argv);
 xxemul *xxemul_load_amigahunk(const uint8_t *image, size_t size, uint64_t base, xxemul_status *status);
 xxemul *xxemul_load_pe(xxemul_image_format format, const uint8_t *image, size_t image_size, xx_io_device *io, uint64_t image_base, xxemul_status *status);
 xxemul *xxemul_load_elf(xxemul_image_format format, const uint8_t *image, size_t image_size, xx_io_device *io, uint64_t image_base, const char *path, xxemul_status *status);
 void xxemul_elf_primary_destroy(xxemul *emulator);
+const char *xxemul_elf_symbol_name(const xxemul *emulator, uint64_t address);
 xxemul_status xxemul_elf_primary_start(xxemul *emulator);
 int xxemul_elf_primary_try_step(xxemul *emulator, xxemul_step_info *info, xxemul_status *status);
 xxemul_status xxemul_elf_primary_after_step(xxemul *emulator, xxemul_status status);

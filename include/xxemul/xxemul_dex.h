@@ -45,6 +45,12 @@ XXEMUL_API xxemul_dex_program *xxemul_dex_create_file(const char *path, xxemul_s
 XXEMUL_API void xxemul_dex_destroy(xxemul_dex_program *program);
 XXEMUL_API size_t xxemul_dex_dex_count(const xxemul_dex_program *program);
 XXEMUL_API const xxemul_dex_file_info *xxemul_dex_dex_info(const xxemul_dex_program *program, size_t index);
+/* Borrowed immutable image bytes (one classes*.dex member for APK).
+ * The code offset identifies the first opcode inside the method's own DEX
+ * file. Returns NULL or SIZE_MAX for a missing image or body. */
+XXEMUL_API const uint8_t *xxemul_dex_image_bytes(const xxemul_dex_program *program, size_t dex_index);
+XXEMUL_API size_t xxemul_dex_code_offset(const xxemul_dex_program *program, size_t method_index);
+
 /* Includes both definitions and external method references from each DEX. */
 XXEMUL_API size_t xxemul_dex_method_count(const xxemul_dex_program *program);
 XXEMUL_API const xxemul_dex_method_info *xxemul_dex_method_info_at(const xxemul_dex_program *program, size_t index);

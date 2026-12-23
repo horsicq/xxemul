@@ -310,6 +310,9 @@ static xxemul_status execute(xxemul *e, xxemul_m680x_state *r, const cdisasm_m68
     }
     if (!strcmp(name, "rts")) {
         unsigned pc = 0;
+        /* S19 harness only. A 6800 points at the free byte below the
+         * stack, a 6809 at the first occupied byte. */
+        if (e->s19_format && r->sp == (core09(e) ? 0u : UINT16_MAX)) return XXEMUL_STATUS_HALTED;
         xxemul_status status = stack_data(e, r, 2, &pc, 0);
         if (status == XXEMUL_STATUS_OK) r->pc = (uint16_t)pc;
         return status;
@@ -365,7 +368,8 @@ xxemul_status xxemul_m680x_step(xxemul *e, xxemul_step_info *info)
     if (status != XXEMUL_STATUS_OK) return status;
     r.pc = (uint16_t)(r.pc + ins.length);
     status = execute(e, &r, &ins);
-    if (status == XXEMUL_STATUS_OK) {
+    if (status == XXEMUL_STATUS_OK || status == XXEMUL_STATUS_HALTED) {
+        if (status == XXEMUL_STATUS_HALTED) e->halted = 1;
         e->m680x = r;
         if (info) info->next_address = r.pc;
     }

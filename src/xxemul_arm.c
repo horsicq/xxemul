@@ -410,7 +410,9 @@ static xxemul_status xxemul_arm_memory_address(xxemul *emulator, const cdisasm_a
         return XXEMUL_STATUS_OK;
     }
     if (operand->type != CDISASM_OPERAND_MEMORY) return XXEMUL_STATUS_INVALID_ARGUMENT;
-    if ((operand->flags & CDISASM_OPERAND_FLAG_HAS_ADDRESS) != 0u) {
+    /* A32 [pc, Rm] may carry the PC-relative base in address. The
+     * register offset, including its sign and shift, is still dynamic. */
+    if ((operand->flags & CDISASM_OPERAND_FLAG_HAS_ADDRESS) != 0u && operand->index_reg == CDISASM_ARM_REG_NONE) {
         *address = operand->address & xxemul_arm_address_mask(emulator);
         return XXEMUL_STATUS_OK;
     }

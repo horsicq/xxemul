@@ -606,14 +606,25 @@ static int linux_initial_stack(xxemul_linux_process *process, int argc, const ch
     }
     if (process->emulator->arch == XXEMUL_ARCH_X86) {
         process->emulator->x86.gpr[XXEMUL_X86_RSP] = sp;
+        if (process->freebsd && process->is_64) process->emulator->x86.gpr[XXEMUL_X86_RDI] = sp;
         process->emulator->x86.segment[XXEMUL_X86_CS] = process->is_64 ? 0x33u : 0x23u;
         process->emulator->x86.segment[XXEMUL_X86_SS] = 0x2bu;
         process->emulator->x86.segment[XXEMUL_X86_DS] = 0x2bu;
         process->emulator->x86.segment[XXEMUL_X86_ES] = 0x2bu;
     } else if (process->emulator->arch == XXEMUL_ARCH_ARM) {
         process->emulator->arm.sp = sp;
-        /* Linux starts a static image with no dynamic-linker finalizer. */
-        process->emulator->arm.gpr[0] = 0;
+        /* FreeBSD arm64 passes the initial vector in X0 and the entry in LR. */
+        process->emulator->arm.gpr[0] = process->freebsd && process->is_64 ? sp : 0;
+        if (process->freebsd) {
+            xxemul *cpu = process->emulator;
+            if (process->is_64) cpu->arm.gpr[30] = cpu->arm.pc;
+            else {
+                cpu->arm.gpr[14] = cpu->arm.pc | (cpu->mode == XXEMUL_MODE_ARM_T32 ? 1u : 0u);
+                cpu->arm.pstate = (cpu->arm.pstate & ~UINT32_C(31)) | UINT32_C(16);
+            }
+        }
+    } else if (process->emulator->arch == XXEMUL_ARCH_PPC) {
+        process->emulator->ppc.gpr[1] = sp;
     } else if (process->is_64) {
         process->emulator->mips64.gpr[29] = sp;
         process->emulator->mips64.gpr[2] = 0;
@@ -631,6 +642,8 @@ static xxemul_linux_process *linux_new_process(xxemul *emulator, const char *gue
         !((emulator->arch == XXEMUL_ARCH_X86 && (emulator->mode == XXEMUL_MODE_X86_32 || emulator->mode == XXEMUL_MODE_X86_64)) ||
           (emulator->arch == XXEMUL_ARCH_ARM &&
            (emulator->mode == XXEMUL_MODE_ARM_A32 || emulator->mode == XXEMUL_MODE_ARM_T32 || emulator->mode == XXEMUL_MODE_ARM_A64)) ||
+          (emulator->arch == XXEMUL_ARCH_PPC && (emulator->mode == XXEMUL_MODE_PPC32_BE || emulator->mode == XXEMUL_MODE_PPC32_LE ||
+                                                 emulator->mode == XXEMUL_MODE_PPC64_BE || emulator->mode == XXEMUL_MODE_PPC64_LE)) ||
           (emulator->arch == XXEMUL_ARCH_MIPS && (emulator->mode == XXEMUL_MODE_MIPS32 || emulator->mode == XXEMUL_MODE_MIPS32_BE ||
                                                   emulator->mode == XXEMUL_MODE_MIPS64 || emulator->mode == XXEMUL_MODE_MIPS64_BE))))
         return NULL;
@@ -638,8 +651,10 @@ static xxemul_linux_process *linux_new_process(xxemul *emulator, const char *gue
     if (process == NULL) return NULL;
     process->emulator = emulator;
     process->is_64 =
-        emulator->mode == XXEMUL_MODE_X86_64 || emulator->mode == XXEMUL_MODE_ARM_A64 || emulator->mode == XXEMUL_MODE_MIPS64 || emulator->mode == XXEMUL_MODE_MIPS64_BE;
-    process->big_endian = emulator->mode == XXEMUL_MODE_MIPS32_BE || emulator->mode == XXEMUL_MODE_MIPS64_BE;
+        emulator->mode == XXEMUL_MODE_X86_64 || emulator->mode == XXEMUL_MODE_ARM_A64 || emulator->mode == XXEMUL_MODE_PPC64_BE ||
+        emulator->mode == XXEMUL_MODE_PPC64_LE || emulator->mode == XXEMUL_MODE_MIPS64 || emulator->mode == XXEMUL_MODE_MIPS64_BE;
+    process->big_endian = emulator->mode == XXEMUL_MODE_PPC32_BE || emulator->mode == XXEMUL_MODE_PPC64_BE ||
+                          emulator->mode == XXEMUL_MODE_MIPS32_BE || emulator->mode == XXEMUL_MODE_MIPS64_BE;
     process->next_map = process->is_64 ? UINT64_C(0x100000000) : UINT64_C(0x10000000);
     process->exec_fd = -1;
     {
@@ -664,7 +679,7 @@ failed:
 }
 
 /* Select the guest kernel ABI from the actual ELF, never the host OS.
- * FreeBSD support is deliberately limited to canonical static i386 images;
+ * FreeBSD support is deliberately limited to static x86 and ARM images;
  * historical EI_PAD branding must not accidentally execute Linux syscalls. */
 static int elf_process_abi(xxemul_linux_process *process)
 {
@@ -675,13 +690,17 @@ static int elf_process_abi(xxemul_linux_process *process)
     if (image[7] == 0 && !memcmp(image + 8, "FreeBSD", 7)) return 0;
     if (image[7] == 0 || image[7] == 3) return 1;
     if (image[7] == 97 && image[4] == 1 && image[5] == 1 && process->emulator->arch == XXEMUL_ARCH_ARM && !process->is_64) return 1; /* ELFOSABI_ARM */
-    if (image[7] != 9 || image[4] != 1 || image[5] != 1 || process->emulator->arch != XXEMUL_ARCH_X86 || process->emulator->mode != XXEMUL_MODE_X86_32 ||
-        linux_load_value(process, image + 16, 2) != 2 || linux_load_value(process, image + 18, 2) != 3)
+    int wide = process->is_64;
+    int arm = process->emulator->arch == XXEMUL_ARCH_ARM;
+    if (image[7] != 9 || image[4] != (wide ? 2 : 1) || image[5] != 1 || size < (wide ? 64u : 52u) ||
+        (!arm && process->emulator->arch != XXEMUL_ARCH_X86) || linux_load_value(process, image + 16, 2) != 2 ||
+        linux_load_value(process, image + 18, 2) != (arm ? (wide ? 183u : 40u) : (wide ? 62u : 3u)) ||
+        (arm && !wide && image[39] != 5))
         return 0;
-    phoff = linux_load_value(process, image + 28, 4);
-    entry_size = linux_load_value(process, image + 42, 2);
-    count = linux_load_value(process, image + 44, 2);
-    if (!count || count > 256 || entry_size != 32 || phoff > size || count > (size - (size_t)phoff) / entry_size) return 0;
+    phoff = linux_load_value(process, image + (wide ? 32 : 28), wide ? 8 : 4);
+    entry_size = linux_load_value(process, image + (wide ? 54 : 42), 2);
+    count = linux_load_value(process, image + (wide ? 56 : 44), 2);
+    if (!count || count > 256 || entry_size != (wide ? 56u : 32u) || phoff > size || count > (size - (size_t)phoff) / entry_size) return 0;
     for (index = 0; index < count; ++index) {
         uint64_t type = linux_load_value(process, image + phoff + index * entry_size, 4);
         if (type == 2 || type == 3) return 0; /* PT_DYNAMIC / PT_INTERP */
@@ -728,6 +747,8 @@ void xxemul_linux_destroy(xxemul_linux_process *process)
         size_t number;
         fprintf(stderr, "%s %s syscall total=%" PRIu64, process->freebsd ? "freebsd" : "linux",
                 process->emulator->arch == XXEMUL_ARCH_X86 ? (process->is_64 ? "amd64" : "i386")
+                : process->emulator->arch == XXEMUL_ARCH_PPC
+                    ? (process->is_64 ? (process->big_endian ? "ppc64" : "ppc64le") : (process->big_endian ? "ppc" : "ppcle"))
                 : process->emulator->arch == XXEMUL_ARCH_ARM
                     ? (process->is_64 ? "arm64" : "arm-eabi")
                     : (process->is_64 ? (process->big_endian ? "mips-n64-be" : "mips-n64-le") : (process->big_endian ? "mips-o32-be" : "mips-o32-le")),
@@ -871,9 +892,10 @@ static uint64_t linux_arg(xxemul_linux_process *process, unsigned index)
     static const unsigned i386[] = {XXEMUL_X86_RBX, XXEMUL_X86_RCX, XXEMUL_X86_RDX, XXEMUL_X86_RSI, XXEMUL_X86_RDI, XXEMUL_X86_RBP};
     xxemul *emulator = process->emulator;
     uint64_t value;
-    if (process->freebsd) return index < 8u ? process->freebsd_arguments[index] : 0;
+    if (process->freebsd && !process->is_64) return index < 8u ? process->freebsd_arguments[index] : 0;
     if (emulator->arch == XXEMUL_ARCH_MIPS && process->is_64) return index < 8u ? emulator->mips64.gpr[4u + index] : 0;
     if (index >= 6u) return 0;
+    if (emulator->arch == XXEMUL_ARCH_PPC) return emulator->ppc.gpr[3u + index] & (process->is_64 ? UINT64_MAX : UINT32_MAX);
     if (emulator->arch == XXEMUL_ARCH_ARM) return emulator->arm.gpr[index] & (process->is_64 ? UINT64_MAX : UINT32_MAX);
     if (emulator->arch == XXEMUL_ARCH_MIPS) {
         if (index < 4u) return emulator->mips.gpr[4u + index];
@@ -892,12 +914,26 @@ static void linux_result(xxemul_linux_process *process, uint64_t result)
     xxemul *emulator = process->emulator;
     if (process->freebsd) {
         int error = result >= (uint64_t)-(int64_t)4095;
-        uint32_t value = error ? (uint32_t)(0u - result) : (uint32_t)result;
+        uint64_t value = error ? UINT64_C(0) - result : result;
+        if (!process->is_64) value = (uint32_t)value;
         if (error && value == LINUX_ENOSYS) value = 78; /* FreeBSD ENOSYS */
-        emulator->x86.gpr[XXEMUL_X86_RAX] = value;
-        emulator->x86.flags = (emulator->x86.flags & ~UINT64_C(1)) | (unsigned)error;
+        if (emulator->arch == XXEMUL_ARCH_ARM) {
+            const uint32_t carry = UINT32_C(1) << 29;
+            emulator->arm.gpr[0] = value;
+            if (!error) emulator->arm.gpr[1] = process->is_64 ? 0 : result >> 32;
+            emulator->arm.pstate = (emulator->arm.pstate & ~carry) | (error ? carry : 0);
+        } else {
+            emulator->x86.gpr[XXEMUL_X86_RAX] = value;
+            emulator->x86.flags = (emulator->x86.flags & ~UINT64_C(1)) | (unsigned)error;
+        }
     } else if (emulator->arch == XXEMUL_ARCH_ARM) {
         emulator->arm.gpr[0] = process->is_64 ? result : (uint32_t)result;
+    } else if (emulator->arch == XXEMUL_ARCH_PPC) {
+        /* Classic sc returns positive errno and signals failure in CR0.SO. */
+        int error = result >= (uint64_t)-(int64_t)4095;
+        uint64_t value = error ? UINT64_C(0) - result : result;
+        emulator->ppc.gpr[3] = process->is_64 ? value : (uint32_t)value;
+        emulator->ppc.cr = (emulator->ppc.cr & ~UINT32_C(0x10000000)) | (error ? UINT32_C(0x10000000) : 0);
     } else if (emulator->arch == XXEMUL_ARCH_MIPS) {
         int error = result >= (uint64_t)-(int64_t)4095;
         uint64_t value = error ? UINT64_C(0) - result : result;
@@ -2019,30 +2055,41 @@ static uint64_t linux_dispatch_mips64(xxemul_linux_process *process, uint32_t nu
 
 /* FreeBSD rounds mprotect's address down and its end up, and skips holes
  * while protecting existing mappings. Permissions remain advisory here. */
-static uint64_t freebsd_mprotect(uint64_t address, uint64_t length)
+static uint64_t freebsd_mprotect(uint64_t address, uint64_t length, int wide)
 {
     uint64_t size, page_offset = address & (LINUX_PAGE - 1u);
     address -= page_offset;
-    if (length > UINT32_MAX - page_offset) return linux_error(LINUX_EINVAL);
+    uint64_t limit = wide ? UINT64_MAX : UINT32_MAX;
+    if (length > limit - page_offset || length + page_offset > UINT64_MAX - (LINUX_PAGE - 1u)) return linux_error(LINUX_EINVAL);
     size = linux_align_up(length + page_offset, LINUX_PAGE);
-    if (size > UINT32_MAX - address) return linux_error(LINUX_EINVAL);
+    if (size > limit - address) return linux_error(LINUX_EINVAL);
     return 0;
 }
 
 /* FreeBSD/i386 INT80 uses EAX plus stack words after a dummy return PC.
  * SYS_syscall(0) adds one syscall-number word; __syscall(198) adds a quad.
  * The compat6 mmap(197) ABI includes an explicit pad before off_t. */
-static uint64_t freebsd_dispatch_i386(xxemul_linux_process *process, uint32_t number)
+static uint64_t freebsd_dispatch(xxemul_linux_process *process, uint32_t number)
 {
-    uint64_t parameters = (uint64_t)(uint32_t)process->emulator->x86.gpr[XXEMUL_X86_RSP] + 4u;
+    xxemul *cpu = process->emulator;
+    int arm = cpu->arch == XXEMUL_ARCH_ARM;
+    int arm32 = arm && !process->is_64;
+    unsigned registers = arm ? (arm32 ? 4u : 8u) : (process->is_64 ? 6u : 0u);
+    unsigned width = process->is_64 ? 8u : 4u;
+    unsigned first = 0, count, index;
+    uint64_t sp = arm ? cpu->arm.sp : cpu->x86.gpr[XXEMUL_X86_RSP];
+    uint64_t limit = process->is_64 ? UINT64_MAX : UINT32_MAX;
     uint64_t *args = process->freebsd_arguments;
     uint64_t value, offset, flags;
-    unsigned count, index;
     char path[1024];
     memset(args, 0, sizeof(process->freebsd_arguments));
+    /* SYS_syscall consumes a word, __syscall consumes a quad. i386 starts
+     * on the stack, ARM starts at R0/X0, and amd64 starts at RDI. */
     if (number == 0 || number == 198) {
-        if (!linux_guest_value(process, parameters, 4, &value)) return linux_error(LINUX_EFAULT);
-        parameters += number == 198 ? 8u : 4u;
+        first = number == 198 && !process->is_64 ? 2u : 1u;
+        if (arm) value = cpu->arm.gpr[0];
+        else if (process->is_64) value = linux_arg(process, 0);
+        else if (sp > UINT32_MAX - 7u || !linux_guest_value(process, sp + 4, 4, &value)) return linux_error(LINUX_EFAULT);
         number = (uint32_t)value;
     }
     switch (number) {
@@ -2055,15 +2102,32 @@ static uint64_t freebsd_dispatch_i386(xxemul_linux_process *process, uint32_t nu
         case 121: count = 3; break;
         case 20: count = 0; break;
         case 73: count = 2; break;
-        case 197: count = 8; break;
-        case 477: count = 7; break;
-        case 199: count = 5; break;
+        case 197:
+            if (arm || process->is_64) return linux_error(LINUX_ENOSYS);
+            count = 8;
+            break;
+        /* ARM EABI aligns off_t to an even register-sized slot. */
+        case 477: count = process->is_64 ? 6 : arm32 ? 8 : 7; break;
+        case 199:
+            if (arm || process->is_64) return linux_error(LINUX_ENOSYS);
+            count = 5;
+            break;
+        case 478:
+            if (!arm && !process->is_64) return linux_error(LINUX_ENOSYS);
+            count = arm32 ? 5 : 3;
+            break;
         default: return linux_error(LINUX_ENOSYS);
     }
     for (index = 0; index < count; ++index) {
-        if (parameters > UINT32_MAX || 4u > UINT64_C(0x100000000) - parameters || !linux_guest_value(process, parameters, 4, &args[index]))
-            return linux_error(LINUX_EFAULT);
-        parameters += 4;
+        unsigned slot = index + first;
+        if (slot < registers) {
+            args[index] = arm ? cpu->arm.gpr[slot] & limit : linux_arg(process, slot);
+        } else {
+            /* x86 skips the saved return PC. ARM has LR and spills at SP. */
+            uint64_t delta = (slot - registers + (arm ? 0u : 1u)) * width;
+            if (sp > limit - delta - (width - 1u) || !linux_guest_value(process, sp + delta, width, &args[index]))
+                return linux_error(LINUX_EFAULT);
+        }
     }
     switch (number) {
         case 1:
@@ -2085,22 +2149,36 @@ static uint64_t freebsd_dispatch_i386(xxemul_linux_process *process, uint32_t nu
         case 6: return linux_close(process, (int)(int32_t)args[0]);
         case 20: return 1000;
         case 73: return linux_munmap(process, args[0], args[1]);
-        case 74: return freebsd_mprotect(args[0], args[1]);
+        case 74: return freebsd_mprotect(args[0], args[1], process->is_64);
         case 121: return linux_writev(process, (int)(int32_t)args[0], args[1], args[2]);
         case 197:
         case 477:
             if ((args[2] & ~UINT64_C(7)) || (args[3] & ~UINT64_C(0x1013)) || ((args[3] & 3u) != 1u && (args[3] & 3u) != 2u)) return linux_error(LINUX_EINVAL);
-            offset = number == 197 ? (args[7] << 32) | args[6] : (args[6] << 32) | args[5];
+            offset = process->is_64 ? args[5] : (arm32 || number == 197) ? (args[7] << 32) | args[6] : (args[6] << 32) | args[5];
             if ((offset & 4095u) || (offset & (UINT64_C(1) << 63))) return linux_error(LINUX_EINVAL);
             if ((args[3] & 0x1000u) && ((int32_t)args[4] != -1 || offset)) return linux_error(LINUX_EINVAL);
             flags = args[3] & 0x13u;
             if (args[3] & 0x1000u) flags |= 0x20u;
             return linux_mmap(process, args[0], args[1], flags, (int)(int32_t)args[4], offset);
+        case 478:
         case 199:
+            if (process->is_64) return linux_lseek(process, (int)(int32_t)args[0], (int64_t)args[1], args[2]);
             offset = (args[3] << 32) | args[2];
             value = linux_lseek(process, (int)(int32_t)args[0], (int64_t)offset, args[4]);
-            if (value < (uint64_t)-(int64_t)4095) process->emulator->x86.gpr[XXEMUL_X86_RDX] = (uint32_t)(value >> 32);
+            if (!arm && value < (uint64_t)-(int64_t)4095) process->emulator->x86.gpr[XXEMUL_X86_RDX] = (uint32_t)(value >> 32);
             return value;
+        default: return linux_error(LINUX_ENOSYS);
+    }
+}
+
+static uint64_t linux_dispatch_ppc(xxemul_linux_process *process, uint32_t number)
+{
+    switch (number) {
+        case 1: case 234: return linux_dispatch_i386(process, 1); /* exit, exit_group */
+        case 3: case 4: case 6: return linux_dispatch_i386(process, number); /* read, write, close */
+        case 20: case 64: case 207: return 1000; /* getpid, getppid, gettid */
+        case 24: case 47: case 49: case 50: return 0; /* uid/gid */
+        case 146: return linux_writev(process, (int)linux_arg(process, 0), linux_arg(process, 1), linux_arg(process, 2));
         default: return linux_error(LINUX_ENOSYS);
     }
 }
@@ -2113,6 +2191,7 @@ xxemul_status xxemul_linux_dispatch(xxemul_linux_process *process)
     if (process == NULL || process->emulator == NULL || process->exited) return XXEMUL_STATUS_INVALID_ARGUMENT;
     emulator = process->emulator;
     if (emulator->arch == XXEMUL_ARCH_ARM) number = (uint32_t)emulator->arm.gpr[process->is_64 ? 8 : 7];
+    else if (emulator->arch == XXEMUL_ARCH_PPC) number = (uint32_t)emulator->ppc.gpr[0];
     else if (emulator->arch == XXEMUL_ARCH_MIPS)
         number = process->is_64 ? (emulator->mips64.gpr[2] > UINT32_MAX ? UINT32_MAX : (uint32_t)emulator->mips64.gpr[2]) : emulator->mips.gpr[2];
     else number = (uint32_t)emulator->x86.gpr[XXEMUL_X86_RAX];
@@ -2126,8 +2205,9 @@ xxemul_status xxemul_linux_dispatch(xxemul_linux_process *process)
     }
     process->argument_fault = 0;
     process->legacy_stat = 0;
-    if (process->freebsd) result = freebsd_dispatch_i386(process, number);
+    if (process->freebsd) result = freebsd_dispatch(process, number);
     else if (emulator->arch == XXEMUL_ARCH_ARM) result = process->is_64 ? linux_dispatch_arm64(process, number) : linux_dispatch_arm32(process, number);
+    else if (emulator->arch == XXEMUL_ARCH_PPC) result = linux_dispatch_ppc(process, number);
     else if (emulator->arch == XXEMUL_ARCH_MIPS) result = process->is_64 ? linux_dispatch_mips64(process, number) : linux_dispatch_mips32(process, number);
     else result = process->is_64 ? linux_dispatch_amd64(process, number) : linux_dispatch_i386(process, number);
     if (process->argument_fault) result = linux_error(LINUX_EFAULT);

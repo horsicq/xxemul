@@ -7,10 +7,13 @@
 
 #include <limits.h>
 #include <stdarg.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 
 static xxemul *xxemul_load_elf_primary(xxemul_image_format format, const uint8_t *image, size_t image_size, uint64_t image_base, xxemul_status *status);
+
+static void elf_index_exports(xxemul *cpu, xxemul_elf_shared *module, int take_strings);
 
 static int xxemul_elf_machine_mode(uint16_t machine, xxemul_image_format format, uint64_t *entry, xxemul_arch *arch, xxemul_mode *mode)
 {
@@ -58,6 +61,8 @@ xxemul *xxemul_load_elf(xxemul_image_format format, const uint8_t *image, size_t
     uint64_t base = UINT64_MAX;
     uint64_t end = 0u;
     uint64_t index;
+    uint64_t ppc_toc = 0;
+    int ppc_descriptor = 0;
     int entry_mapped = 0, needs_libraries = 0;
 
     xx_elf_init(&elf, io, 0);
@@ -86,7 +91,57 @@ xxemul *xxemul_load_elf(xxemul_image_format format, const uint8_t *image, size_t
         goto done;
     }
     entry = xx_elf_get_entry_point(&elf);
-    if (xx_elf_get_machine(&elf) == 8u && format == XXEMUL_IMAGE_ELF64) {
+    if (xx_elf_get_machine(&elf) == 23u) { /* EM_SPU, standalone local-store image */
+        if (!XXEMUL_ENABLE_SPU || format != XXEMUL_IMAGE_ELF32 || elf.data_encoding != XX_ELF_DATA_MSB ||
+            image_size < 52u || image[7] != 0 || shared_word(image + 36, 4, 1) || xx_elf_get_number_of_program_headers(&elf) > 128u) {
+            *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+            goto done;
+        }
+        /* The general ELF parser clips p_filesz at EOF for packed Linux
+         * executables. Standalone SPU segments must actually be present. */
+        uint64_t phoff = shared_word(image + 28, 4, 1);
+        uint64_t count = shared_word(image + 44, 2, 1);
+        if ((entry & 3u) || phoff < 52 || phoff > image_size || shared_word(image + 42, 2, 1) != 32 ||
+            count != xx_elf_get_number_of_program_headers(&elf) || count > (image_size - phoff) / 32u) goto done;
+        for (index = 0; index < count; ++index) {
+            const xx_elf_program_header *ph = xx_elf_get_program_header(&elf, index);
+            if (!ph || (ph->type == XX_ELF_PROGRAM_LOAD && ph->file_size != shared_word(image + phoff + 32 * index + 16, 4, 1))) goto done;
+        }
+        arch = XXEMUL_ARCH_SPU;
+        mode = XXEMUL_MODE_SPU_32;
+    } else if (xx_elf_get_machine(&elf) == 20u || xx_elf_get_machine(&elf) == 21u) {
+        int wide = format == XXEMUL_IMAGE_ELF64;
+        int big = elf.data_encoding == XX_ELF_DATA_MSB;
+        uint32_t flags;
+        *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+        if (!XXEMUL_ENABLE_PPC || wide != (xx_elf_get_machine(&elf) == 21u) ||
+            image_size < (wide ? 64u : 52u) || (image[7] != 0 && image[7] != 3)) goto done;
+        flags = (uint32_t)shared_word(image + (wide ? 48 : 36), 4, big);
+        if ((!wide && flags) || (wide && flags > 2u)) goto done;
+        arch = XXEMUL_ARCH_PPC;
+        mode = wide ? (big ? XXEMUL_MODE_PPC64_BE : XXEMUL_MODE_PPC64_LE)
+                    : (big ? XXEMUL_MODE_PPC32_BE : XXEMUL_MODE_PPC32_LE);
+        *status = XXEMUL_STATUS_INVALID_IMAGE;
+        /* ELFv1 entry is an OPD descriptor. For an unspecified ABI accept a
+         * direct entry in executable code or a BE descriptor in data. */
+        if (wide && (flags == 1 || (!flags && big))) {
+            for (index = 0; index < xx_elf_get_number_of_program_headers(&elf); ++index) {
+                const xx_elf_program_header *ph = xx_elf_get_program_header(&elf, index);
+                uint64_t delta;
+                const uint8_t *opd;
+                if (!ph || ph->type != XX_ELF_PROGRAM_LOAD || entry < ph->virtual_address) continue;
+                delta = entry - ph->virtual_address;
+                if (delta >= ph->file_size || (!flags && (ph->flags & 1u))) continue;
+                if ((entry & 7u) || ph->offset > image_size || ph->file_size > image_size - ph->offset || ph->file_size - delta < 24u) goto done;
+                opd = image + ph->offset + delta;
+                entry = shared_word(opd, 8, big);
+                ppc_toc = shared_word(opd + 8, 8, big);
+                ppc_descriptor = 1;
+                break;
+            }
+            if (flags == 1 && !ppc_descriptor) goto done;
+        }
+    } else if (xx_elf_get_machine(&elf) == 8u && format == XXEMUL_IMAGE_ELF64) {
         int big = elf.data_encoding == XX_ELF_DATA_MSB;
         if (image_size < 64u || !shared_mips_flags_valid((uint32_t)shared_word(image + 48, 4, big), 8u)) {
             *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
@@ -121,8 +176,8 @@ xxemul *xxemul_load_elf(xxemul_image_format format, const uint8_t *image, size_t
         if (program == NULL) {
             goto done;
         }
-        /* The MIPS process loader has no guest interpreter or dynamic linker. */
-        if (arch == XXEMUL_ARCH_MIPS && (program->type == 2u || program->type == 3u)) {
+        /* The static MIPS/PPC/SPU loader has no guest interpreter or dynamic linker. */
+        if ((arch == XXEMUL_ARCH_MIPS || arch == XXEMUL_ARCH_PPC || arch == XXEMUL_ARCH_SPU) && (program->type == 2u || program->type == 3u)) {
             *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
             goto done;
         }
@@ -143,6 +198,7 @@ xxemul *xxemul_load_elf(xxemul_image_format format, const uint8_t *image, size_t
         if (program->file_size > program->memory_size || program->offset > image_size || program->virtual_address > UINT64_MAX - program->memory_size) {
             goto done;
         }
+        if ((arch == XXEMUL_ARCH_PPC || arch == XXEMUL_ARCH_SPU) && program->file_size > image_size - program->offset) goto done;
         if (program->memory_size == 0u) {
             continue;
         }
@@ -151,6 +207,19 @@ xxemul *xxemul_load_elf(xxemul_image_format format, const uint8_t *image, size_t
          * the kernel simply zero-fills the tail. Tolerate that here rather
          * than rejecting the image - the copy below clamps to what exists. */
         program_end = program->virtual_address + program->memory_size;
+        if (arch == XXEMUL_ARCH_SPU) {
+            /* The SPU has 256 KiB of local store. An overlay needs a manager
+             * and must not silently overwrite an earlier segment. */
+            if (program_end > 0x40000u) goto done;
+            for (uint64_t j = 0; j < index; ++j) {
+                const xx_elf_program_header *prev = xx_elf_get_program_header(&elf, j);
+                if (prev->type == XX_ELF_PROGRAM_LOAD && prev->memory_size && prev->virtual_address < program_end &&
+                    program->virtual_address < prev->virtual_address + prev->memory_size) {
+                    *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+                    goto done;
+                }
+            }
+        }
         if (program->virtual_address < base) {
             base = program->virtual_address;
         }
@@ -158,6 +227,8 @@ xxemul *xxemul_load_elf(xxemul_image_format format, const uint8_t *image, size_t
             end = program_end;
         }
         if (entry >= program->virtual_address && entry < program_end && (program->flags & 1u) != 0u) {
+            if ((arch == XXEMUL_ARCH_PPC || arch == XXEMUL_ARCH_SPU) &&
+                (program->file_size < 4u || entry - program->virtual_address > program->file_size - 4u)) goto done;
             entry_mapped = 1;
         }
     }
@@ -169,7 +240,20 @@ xxemul *xxemul_load_elf(xxemul_image_format format, const uint8_t *image, size_t
         goto done;
     }
     base &= ~UINT64_C(0xfff);
-    emulator = xxemul_image_allocate(arch, mode, base, end - base, entry, 1, status);
+#if XXEMUL_ENABLE_SPU
+    if (arch == XXEMUL_ARCH_SPU) {
+        base = 0;
+        emulator = xxemul_create_empty(arch, mode, 0, 0x40000u, status);
+        if (emulator) xxemul_spu_init(emulator, entry, 0x40000u);
+    } else
+#endif
+    {
+        emulator = xxemul_image_allocate(arch, mode, base, end - base, entry, 1, status);
+    }
+    if (emulator && arch == XXEMUL_ARCH_PPC && format == XXEMUL_IMAGE_ELF64) {
+        if (ppc_descriptor) emulator->ppc.gpr[2] = ppc_toc;
+        else emulator->ppc.gpr[12] = entry;
+    }
     if (emulator == NULL) {
         goto done;
     }
@@ -230,7 +314,7 @@ struct xxemul_elf_shared {
     uint64_t *initializers;
     size_t initializer_count;
     uint64_t dynamic_address, dynamic_size, init;
-    uint64_t primary_return, primary_stack, primary_expected_sp;
+    uint64_t primary_return, primary_stack, primary_expected_sp, selected_function;
     uint64_t primary_argc, primary_argv, primary_envp;
     uint64_t primary_array, primary_array_count, primary_array_index;
     unsigned primary_stage;
@@ -1446,6 +1530,89 @@ const xxemul_elf_shared_info *xxemul_elf_shared_get_info(const xxemul_elf_shared
 {
     return module ? &module->info : NULL;
 }
+typedef struct elf_export_name {
+    uint64_t address;
+    uint32_t name, ordinal;
+} elf_export_name;
+
+typedef struct xxemul_elf_names {
+    struct xxemul_elf_names *next;
+    const char *strings;
+    char *owned_strings;
+    elf_export_name *entries;
+    size_t count;
+} xxemul_elf_names;
+
+static int elf_export_compare(const void *left, const void *right)
+{
+    const elf_export_name *a = (const elf_export_name *)left, *b = (const elf_export_name *)right;
+    if (a->address != b->address) return a->address < b->address ? -1 : 1;
+    return a->ordinal < b->ordinal ? -1 : a->ordinal > b->ordinal;
+}
+
+/* Index validated metadata only after linking. Standalone libraries retain
+ * their own string table. For linked images keep the strings, not the
+ * dependency CPU, loader context or a second copy of guest memory. */
+static void elf_index_exports(xxemul *cpu, xxemul_elf_shared *module, int take_strings)
+{
+    xxemul_elf_names *names;
+    size_t bytes, budget;
+    uint32_t i;
+    if (module->symbol_count < 2 || !module->strings || module->allocated >= module->config.max_memory_bytes) return;
+    budget = module->config.max_memory_bytes - module->allocated;
+    if (budget <= sizeof(*names) || module->symbol_count > (budget - sizeof(*names)) / sizeof(elf_export_name)) return;
+    bytes = module->symbol_count * sizeof(elf_export_name);
+    names = (xxemul_elf_names *)xx_mem_alloc(sizeof(*names));
+    if (!names) return;
+    names->entries = (elf_export_name *)xx_mem_alloc(bytes);
+    names->count = 0;
+    if (names->entries) {
+        for (i = 1; i < module->symbol_count; ++i) {
+            const shared_symbol *symbol = &module->symbols[i];
+            unsigned type = symbol->info & 15u, binding = symbol->info >> 4, visibility = symbol->other & 3u;
+            uint64_t value = symbol->value;
+            const char *name = module->strings + symbol->name;
+            elf_export_name *record;
+            if (!*name || !symbol->section || symbol->section >= 0xff00 || type > 2 || (binding != 1 && binding != 2) ||
+                visibility == 1 || visibility == 2 || !(symbol->version & 0x7fffu) || (symbol->version & 0x8000u)) continue;
+            if (module->info.machine == 40 && type == 2) value &= ~UINT64_C(1);
+            if (value > UINT64_MAX - module->info.load_bias || !shared_mapped(module, value, 1, type == 2)) continue;
+            while (*name && (unsigned char)*name >= 32 && (unsigned char)*name != 127) ++name;
+            if (*name) continue;
+            record = names->entries + names->count++;
+            record->address = module->info.load_bias + value;
+            record->name = symbol->name;
+            record->ordinal = i;
+        }
+    }
+    if (!names->count) {
+        xx_mem_free(names->entries);
+        xx_mem_free(names);
+        return;
+    }
+    qsort(names->entries, names->count, sizeof(elf_export_name), elf_export_compare);
+    names->strings = module->strings;
+    names->owned_strings = take_strings ? module->strings : NULL;
+    if (take_strings) module->strings = NULL;
+    names->next = cpu->elf_names;
+    cpu->elf_names = names;
+}
+
+const char *xxemul_elf_symbol_name(const xxemul *emulator, uint64_t address)
+{
+    const xxemul_elf_names *names;
+    for (names = emulator->elf_names; names; names = names->next) {
+        size_t first = 0, end = names->count;
+        while (first < end) {
+            size_t mid = first + (end - first) / 2;
+            if (names->entries[mid].address < address) first = mid + 1;
+            else end = mid;
+        }
+        if (first < names->count && names->entries[first].address == address) return names->strings + names->entries[first].name;
+    }
+    return NULL;
+}
+
 xxemul_status xxemul_elf_shared_find_export(const xxemul_elf_shared *module, const char *name, uint64_t *address)
 {
     uint32_t i;
@@ -1488,6 +1655,7 @@ enum {
     PRIMARY_WAIT_INIT,
     PRIMARY_ARRAY,
     PRIMARY_WAIT_ARRAY,
+    PRIMARY_WAIT_FUNCTION,
     PRIMARY_COMPLETE,
     PRIMARY_FAILED
 };
@@ -1613,6 +1781,7 @@ static xxemul *xxemul_load_elf_primary(xxemul_image_format format, const uint8_t
     }
     module->primary_return = module->info.auxiliary_address + 0x80u;
     module->emulator->elf_primary = module;
+    elf_index_exports(module->emulator, module, 0);
     primary_loader_pc(module);
     *status = XXEMUL_STATUS_OK;
     return module->emulator;
@@ -1631,6 +1800,48 @@ xxemul_status xxemul_elf_primary_find_export(const xxemul *emulator, const char 
     return xxemul_elf_shared_find_export(emulator->elf_primary, name, address);
 }
 
+const char *xxemul_elf_primary_next_function(const xxemul *emulator, size_t *cursor, uint64_t *address)
+{
+    xxemul_elf_shared *module = emulator ? emulator->elf_primary : NULL;
+    if (address) *address = 0;
+    if (!module || !cursor || !address) return NULL;
+    while (*cursor < module->symbol_count) {
+        const shared_symbol *symbol = &module->symbols[(*cursor)++];
+        unsigned binding = symbol->info >> 4, visibility = symbol->other & 3u;
+        uint64_t value = symbol->value;
+        const char *name = module->strings + symbol->name;
+        if ((symbol->info & 15u) != 2 || !symbol->section || symbol->section >= 0xff00 || !*name ||
+            (binding != 1 && binding != 2) || visibility == 1 || visibility == 2 ||
+            !(symbol->version & 0x7fffu) || (symbol->version & 0x8000u)) continue;
+        if (module->info.machine == 40) value &= ~UINT64_C(1);
+        if (symbol->value > UINT64_MAX - module->info.load_bias || !shared_mapped(module, value, 1, 1)) continue;
+        uint64_t target = module->info.load_bias + symbol->value;
+        if ((module->width == 4 && target > UINT32_MAX) ||
+            ((module->info.machine == 8 || module->info.machine == 183) && (target & 3u)) ||
+            (module->info.machine == 40 && (target & 3u) == 2u)) continue;
+        *address = target;
+        return name;
+    }
+    return NULL;
+}
+
+xxemul_status xxemul_elf_primary_select_function(xxemul *emulator, const char *name, uint64_t *address)
+{
+    size_t cursor = 0;
+    const char *candidate;
+    if (!address) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    *address = 0;
+    if (!emulator || !emulator->elf_primary || emulator->elf_primary->primary_stage || !name || !*name)
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    while ((candidate = xxemul_elf_primary_next_function(emulator, &cursor, address)) != NULL) {
+        if (strcmp(candidate, name) == 0) {
+            emulator->elf_primary->selected_function = *address;
+            return XXEMUL_STATUS_OK;
+        }
+    }
+    return XXEMUL_STATUS_ADDRESS_FAULT;
+}
+
 xxemul_status xxemul_elf_primary_get_entry(const xxemul *emulator, uint64_t *address)
 {
     if (address) *address = 0;
@@ -1643,7 +1854,15 @@ xxemul_status xxemul_elf_primary_get_entry(const xxemul *emulator, uint64_t *add
 void xxemul_elf_primary_destroy(xxemul *emulator)
 {
     xxemul_elf_shared *module;
-    if (!emulator || !(module = emulator->elf_primary)) return;
+    if (!emulator) return;
+    while (emulator->elf_names) {
+        xxemul_elf_names *names = emulator->elf_names;
+        emulator->elf_names = names->next;
+        xx_mem_free(names->owned_strings);
+        xx_mem_free(names->entries);
+        xx_mem_free(names);
+    }
+    if (!(module = emulator->elf_primary)) return;
     emulator->elf_primary = NULL;
     /* The containing emulator owns its CPU. Release only module metadata. */
     module->emulator = NULL;
@@ -1808,7 +2027,8 @@ int xxemul_elf_primary_try_step(xxemul *emulator, xxemul_step_info *info, xxemul
     if (!module || !module->primary_stage || module->primary_stage >= PRIMARY_COMPLETE || primary_pc(emulator) != module->primary_return) return 0;
     if (emulator->arch == XXEMUL_ARCH_MIPS && (module->width == 8u ? emulator->mips64_delay_pending : emulator->mips_delay_pending)) return 0;
     if (info) info->address = module->primary_return;
-    if ((module->primary_stage == PRIMARY_WAIT_INIT || module->primary_stage == PRIMARY_WAIT_ARRAY) && primary_sp(emulator) != module->primary_expected_sp) {
+    if ((module->primary_stage == PRIMARY_WAIT_INIT || module->primary_stage == PRIMARY_WAIT_ARRAY ||
+         module->primary_stage == PRIMARY_WAIT_FUNCTION) && primary_sp(emulator) != module->primary_expected_sp) {
         *status = primary_fail(module, XXEMUL_STATUS_INVALID_IMAGE, "ELF initializer violates guest ABI stack restoration");
         return 1;
     }
@@ -1837,6 +2057,12 @@ int xxemul_elf_primary_try_step(xxemul *emulator, xxemul_step_info *info, xxemul
         }
         module->primary_stage = PRIMARY_WAIT_ARRAY;
         *status = primary_call(module, target);
+        if (info) info->next_address = primary_pc(emulator);
+        return 1;
+    }
+    if (module->selected_function && module->primary_stage != PRIMARY_WAIT_FUNCTION) {
+        module->primary_stage = PRIMARY_WAIT_FUNCTION;
+        *status = primary_call(module, module->selected_function);
         if (info) info->next_address = primary_pc(emulator);
         return 1;
     }
@@ -1877,6 +2103,8 @@ static xxemul *arm_link_executable(const uint8_t *image, size_t size, const char
             *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
         } else {
             cpu = module->emulator;
+            elf_index_exports(cpu, module, 1);
+            for (size_t i = 0; i < ctx.count; ++i) elf_index_exports(cpu, ctx.libraries[i], 1);
             module->emulator = NULL;
             cpu->mode = mode;
             cpu->arm.pc = entry;

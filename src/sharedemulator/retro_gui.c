@@ -564,6 +564,16 @@ static void display_input(xxwidgets_widget *widget, const xxwidgets_display_inpu
 {
     retro_window *ui = context;
     (void)widget;
+    /* F11 toggles fullscreen even while the guest holds input capture. The
+     * window's F11 shortcut does not fire during capture because the captured
+     * display consumes the key first, so intercept F11 (USB HID usage 0x44)
+     * here and raise the same FULLSCREEN action the shortcut and menu post.
+     * Both the press and release are swallowed so the guest never sees F11;
+     * capture is left untouched, so the game keeps the mouse across the toggle. */
+    if (input->type == XXWIDGETS_DISPLAY_KEY && input->usage == 0x44u) {
+        if (input->pressed) ui->action = FULLSCREEN;
+        return;
+    }
     guest_lock(ui);
     int running = ui->guest && !ui->paused && ui->state <= GUEST_WAITING;
     if (running && input->type != XXWIDGETS_DISPLAY_CAPTURE) cxe_display_queue_input(ui->devices, input);

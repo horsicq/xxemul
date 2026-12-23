@@ -115,7 +115,7 @@ static int macho_load_fat(xxemul_image_format format, const uint8_t *image, size
         uint64_t offset = wide ? macho_fat_u64(record + 8u, little) : macho_fat_u32(record + 8u, little);
         uint64_t length = wide ? macho_fat_u64(record + 16u, little) : macho_fat_u32(record + 12u, little);
         uint32_t alignment = macho_fat_u32(record + (wide ? 24u : 16u), little);
-        int rank = cpu == UINT32_C(0x0100000c) ? ((subtype & 0xffffffu) == 2u ? 2 : (subtype & 0xffffffu) == 0u ? 1 : 0) : 0;
+        int rank = cpu == UINT32_C(0x0100000c) ? ((subtype & 0xffffffu) == 2u ? 2 : (subtype & 0xffffffu) <= 1u ? 1 : 0) : 0;
         if (alignment > 63u || !length || offset < 8u + (uint64_t)count * record_size || (offset & ((UINT64_C(1) << alignment) - 1u)) ||
             !macho_range(size, offset, length) || (wide && macho_fat_u32(record + 28u, little)))
             return 1;
@@ -248,6 +248,7 @@ xxemul *xxemul_load_macho(xxemul_image_format format, const uint8_t *image, size
     if (emulator == NULL) {
         goto done;
     }
+    emulator->macho_cpu_subtype = macho_u32(image + 8u);
     for (index = 0u; index < xx_macho_get_number_of_segments(&macho); ++index) {
         const xx_macho_segment *segment = xx_macho_get_segment(&macho, index);
 
