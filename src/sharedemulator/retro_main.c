@@ -183,6 +183,7 @@ static void usage(void)
     puts("  Ctrl+]          Close the terminal display");
 #elif defined(CX_RETRO_DOS)
     puts("  --screen-text PATH  Save the final DOS VGA text screen as OEM bytes");
+    puts("  --screenshot PATH   Save the final video frame as a 640x480 PPM image");
 #endif
 #if defined(CX_RETRO_DOS) && !defined(CX_RETRO_GUI)
     puts("  --audio-wav PATH   Save emulated PC speaker audio as a WAV file");
@@ -521,6 +522,10 @@ static int start(int argc, const char *const *argv)
         }
 #elif defined(CX_RETRO_CONSOLE) && defined(CX_RETRO_DOS)
         else if (strcmp(argument, "--screen-text") == 0) options.screen_text_path = argv[index++];
+        else if (strcmp(argument, "--screenshot") == 0) {
+            if (!argv[index] || !argv[index][0]) goto invalid;
+            options.screenshot_path = argv[index++];
+        }
 #endif
         else if (strcmp(argument, "--max-steps") == 0) {
             char *end;
@@ -584,7 +589,7 @@ static int start(int argc, const char *const *argv)
 #endif
 #endif
 #ifdef CX_RETRO_DOS
-        frontend_output |= options.screen_text_path || options.audio_wav_path;
+        frontend_output |= options.screen_text_path || options.screenshot_path || options.audio_wav_path;
 #endif
         if (frontend_output) {
             fputs(CX_RETRO_NAME ": --script cannot be combined with interactive frontend or capture options\n", stderr);

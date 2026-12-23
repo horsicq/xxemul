@@ -765,7 +765,13 @@ xxemul_status xxemul_dos_mouse_interrupt(xxemul *emulator)
         case 0x001eu:
             mouse_output(emulator, XXEMUL_X86_RBX, 0);
             break;
-        default: return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        default:
+            /* A real mouse driver silently ignores functions it does not
+             * implement; it never faults the machine. Returning OK (a no-op)
+             * lets games that call extended/optional INT 33h services (set event
+             * handler 0x0C, sensitivity 0x1A/0x1B, get-version 0x24, exclusion
+             * area 0x10, ...) keep running instead of aborting. */
+            break;
     }
     return XXEMUL_STATUS_OK;
 }

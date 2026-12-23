@@ -240,7 +240,7 @@ static xxemul_status xxemul_bios_video(xxemul *emulator)
             status = xxemul_video_set_mode(emulator, (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX]);
             if (status != XXEMUL_STATUS_OK) return status;
             emulator->region_data[0x449u] = emulator->video_mode;
-            emulator->region_data[0x44au] = emulator->video_mode == 0x13u ? 40u : 80u;
+            emulator->region_data[0x44au] = (uint8_t)xxemul_video_text_columns(emulator->video_mode);
             emulator->region_data[0x44bu] = 0u;
             emulator->region_data[0x463u] = emulator->video_mode == 7u ? 0xb4u : 0xd4u;
             emulator->region_data[0x464u] = 3u;
@@ -251,8 +251,8 @@ static xxemul_status xxemul_bios_video(xxemul *emulator)
             if (emulator->cursor_row >= 25u) {
                 emulator->cursor_row = 24u;
             }
-            if (emulator->cursor_column >= 80u) {
-                emulator->cursor_column = 79u;
+            if (emulator->cursor_column >= xxemul_video_text_columns(emulator->video_mode)) {
+                emulator->cursor_column = (uint8_t)(xxemul_video_text_columns(emulator->video_mode) - 1u);
             }
             return XXEMUL_STATUS_OK;
         case 0x03u:
@@ -264,17 +264,27 @@ static xxemul_status xxemul_bios_video(xxemul *emulator)
             if (xxemul_video_is_text(emulator->video_mode)) {
                 xxemul_video_scroll_text(emulator, (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX], (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX],
                                          (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX], (uint8_t)(emulator->x86.gpr[XXEMUL_X86_RBX] >> 8u), function == 0x07u);
+            } else {
+                /* Planar graphics: BH is the fill color of the vacated rows. */
+                xxemul_video_scroll_graphics(emulator, (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX], (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX],
+                                             (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX], (uint8_t)(emulator->x86.gpr[XXEMUL_X86_RBX] >> 8u), function == 0x07u);
             }
             return XXEMUL_STATUS_OK;
         case 0x09u:
         case 0x0au:
-            if (!xxemul_video_is_text(emulator->video_mode)) {
-                return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            }
             character = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
             count = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX];
-            cell = (size_t)emulator->cursor_row * 80u + emulator->cursor_column;
-            for (index = 0u; index < count && cell < 80u * 25u; ++index, ++cell) {
+            if (!xxemul_video_is_text(emulator->video_mode)) {
+                /* Graphics modes paint glyphs in color BL; the run stops at the row end. */
+                const unsigned columns = xxemul_video_text_columns(emulator->video_mode);
+                for (index = 0u; index < count && emulator->cursor_column + (unsigned)index < columns; ++index) {
+                    xxemul_video_draw_char(emulator, emulator->cursor_row, emulator->cursor_column + (unsigned)index, character,
+                                           (uint8_t)emulator->x86.gpr[XXEMUL_X86_RBX]);
+                }
+                return XXEMUL_STATUS_OK;
+            }
+            cell = (size_t)emulator->cursor_row * xxemul_video_text_columns(emulator->video_mode) + emulator->cursor_column;
+            for (index = 0u; index < count && cell < (size_t)xxemul_video_text_columns(emulator->video_mode) * 25u; ++index, ++cell) {
                 size_t address = xxemul_video_text_base(emulator->video_mode) + cell * 2u;
                 emulator->region_data[address] = character;
                 if (function == 0x09u) {
@@ -294,7 +304,7 @@ static xxemul_status xxemul_bios_video(xxemul *emulator)
             return status;
         case 0x0eu: xxemul_video_putc(emulator, (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX]); return XXEMUL_STATUS_OK;
         case 0x0fu:
-            xxemul_bios_set_ax(emulator, (uint16_t)((emulator->video_mode == 0x13u ? 40u : 80u) << 8) | emulator->video_mode);
+            xxemul_bios_set_ax(emulator, (uint16_t)(xxemul_video_text_columns(emulator->video_mode) << 8) | emulator->video_mode);
             emulator->x86.gpr[XXEMUL_X86_RBX] &= ~UINT64_C(0xff00);
             return XXEMUL_STATUS_OK;
         case 0x12u:

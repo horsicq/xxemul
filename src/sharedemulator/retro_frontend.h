@@ -38,6 +38,7 @@ typedef struct retro_options {
 #endif
 #ifdef CX_RETRO_DOS
     const char *screen_text_path;
+    const char *screenshot_path;
     const char *audio_wav_path;
 #endif
     int smoke;

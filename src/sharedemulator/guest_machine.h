@@ -132,6 +132,8 @@ typedef struct guest_options {
     int echo_serial;          /* Echo COM (INT 14h) output to stdout. */
     int serial_stdin;         /* Feed host stdin into this COM port's receive FIFO (1-based; 0 = off). */
     int enable_audio;
+    int video_adapter_set;    /* Nonzero when video_adapter overrides the machine profile. */
+    int video_adapter;        /* xxemul_video_adapter reported to the guest, when set. */
 #endif
 #if defined(CX_RETRO_DOS) || defined(CX_NATIVE_OS2) || defined(CX_RETRO_UNIVERSAL)
     const char *environment[32];

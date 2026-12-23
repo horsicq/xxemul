@@ -75,6 +75,15 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
     }
     machine->format = format;
     status = xxemul_set_output_callback(machine->emulator, output, context);
+    if (status == XXEMUL_STATUS_OK && options->video_adapter_set) {
+        /* Before the program loads: the BIOS data area follows the profile then. */
+        xxemul_machine_profile profile;
+        status = xxemul_get_machine_profile(machine->emulator, &profile);
+        if (status == XXEMUL_STATUS_OK) {
+            profile.video_adapter = (xxemul_video_adapter)options->video_adapter;
+            status = xxemul_set_machine_profile(machine->emulator, &profile);
+        }
+    }
     if (status == XXEMUL_STATUS_OK) {
         status = xxemul_start_process(machine->emulator, format, options->path, options->workdir, options->argc, options->argv);
     }

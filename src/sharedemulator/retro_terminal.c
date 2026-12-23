@@ -10,6 +10,8 @@
 #endif
 #if defined(CX_RETRO_CONSOLE) && defined(CX_RETRO_DOS)
 #include <xxfclib/io/xx_io.h>
+#include <stdlib.h>
+#include <xxemul/xxemul.h>
 #endif
 #ifdef CX_RETRO_DOS
 #include <xxemul/xxemul_audio.h>
@@ -317,6 +319,47 @@ static int save_text_display(guest_machine *guest, const char *path)
     int closed = xx_io_close(file);
     return written == (ssize_t)sizeof(text) && closed == 0;
 }
+
+/* Capture the current emulated video frame (any text or graphics mode) as a
+ * binary PPM (P6) at the fixed 640x480 display raster, for visual comparison
+ * against a reference emulator. Returns 1 on success. */
+static int save_screenshot(guest_machine *guest, const char *path)
+{
+    xxemul *emulator = guest_cpu(guest);
+    uint32_t *pixels;
+    xx_io_device *file;
+    char header[48];
+    int header_len;
+    int ok = 1;
+    unsigned y, x;
+    if (!emulator) return 0;
+    pixels = (uint32_t *)malloc((size_t)XXEMUL_DISPLAY_WIDTH * XXEMUL_DISPLAY_HEIGHT * sizeof(*pixels));
+    if (!pixels) return 0;
+    if (xxemul_display_render(emulator, pixels, XXEMUL_DISPLAY_WIDTH) != XXEMUL_STATUS_OK) {
+        free(pixels);
+        return 0;
+    }
+    file = xx_io_file_open(path, "wb");
+    if (!file) {
+        free(pixels);
+        return 0;
+    }
+    header_len = snprintf(header, sizeof(header), "P6\n%u %u\n255\n", (unsigned)XXEMUL_DISPLAY_WIDTH, (unsigned)XXEMUL_DISPLAY_HEIGHT);
+    if (header_len <= 0 || xx_io_write(file, header, (size_t)header_len) != (ssize_t)header_len) ok = 0;
+    for (y = 0; ok && y < XXEMUL_DISPLAY_HEIGHT; ++y) {
+        uint8_t row[XXEMUL_DISPLAY_WIDTH * 3];
+        for (x = 0; x < XXEMUL_DISPLAY_WIDTH; ++x) {
+            uint32_t argb = pixels[y * XXEMUL_DISPLAY_WIDTH + x];
+            row[x * 3 + 0] = (uint8_t)(argb >> 16);
+            row[x * 3 + 1] = (uint8_t)(argb >> 8);
+            row[x * 3 + 2] = (uint8_t)argb;
+        }
+        if (xx_io_write(file, row, sizeof(row)) != (ssize_t)sizeof(row)) ok = 0;
+    }
+    if (xx_io_close(file) != 0) ok = 0;
+    free(pixels);
+    return ok;
+}
 #endif
 
 int retro_terminal_run(const retro_options *options)
@@ -572,6 +615,12 @@ done:
         if (!*error) snprintf(error, sizeof(error), "cannot write the instruction trace");
         if (!result) result = 2;
     }
+#if defined(CX_RETRO_CONSOLE) && defined(CX_RETRO_DOS)
+    if (guest && options->screenshot_path && !save_screenshot(guest, options->screenshot_path)) {
+        if (!*error) snprintf(error, sizeof(error), "cannot save the screenshot to '%s'", options->screenshot_path);
+        if (!result) result = 2;
+    }
+#endif
     if (guest) guest_close(guest);
     input_finish(&input);
 #ifndef _WIN32

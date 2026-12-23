@@ -262,6 +262,31 @@ const char *xxemul_cpu_name(uint32_t cpu_id)
     return NULL;
 }
 
+xxemul_status xxemul_set_cpu(xxemul *e, uint32_t cpu_id)
+{
+    cdisasm_cpu_id old_cpu;
+    xxemul_mode old_mode;
+    uint32_t old_decode_mode;
+    cdisasm_decode_flags old_flags;
+    if (!e || !cpu_id) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if ((cdisasm_cpu_id)cpu_id == e->cpu_id) return XXEMUL_STATUS_OK;
+    old_cpu = e->cpu_id;
+    old_mode = e->mode;
+    old_decode_mode = e->decode_mode;
+    old_flags = e->decode_flags;
+    if (!xxemul_cpu_configure(e, (cdisasm_cpu_id)cpu_id)) {
+        e->cpu_id = old_cpu;
+        e->mode = old_mode;
+        e->decode_mode = old_decode_mode;
+        e->decode_flags = old_flags;
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    }
+    /* Decoded instructions are cached per model; it is rebuilt on demand. */
+    xx_mem_free(e->x86_decode_cache);
+    e->x86_decode_cache = NULL;
+    return XXEMUL_STATUS_OK;
+}
+
 xxemul_status xxemul_get_ia64_state(const xxemul *e, xxemul_ia64_state *state)
 {
 #if XXEMUL_ENABLE_IA64

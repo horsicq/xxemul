@@ -365,6 +365,14 @@ XXEMUL_API size_t xxemul_cpu_catalog(xxemul_arch arch, const xxemul_cpu_info **l
 
 /** Display name for a cdisasm CPU id that appears in a catalog, else NULL. */
 XXEMUL_API const char *xxemul_cpu_name(uint32_t cpu_id);
+
+/** Switch an existing emulator to another CPU model of its own architecture
+ *  (a cpu_id from xxemul_cpu_catalog(xxemul_get_arch(emulator))). Meant for an
+ *  emulator created from an image, before the guest runs: the model selects
+ *  which instructions decode. Returns INVALID_ARGUMENT, leaving the emulator
+ *  unchanged, when the model belongs to another family or cannot run the
+ *  emulator's current execution mode (an 8086 in a 64-bit process). */
+XXEMUL_API xxemul_status xxemul_set_cpu(xxemul *emulator, uint32_t cpu_id);
 XXEMUL_API xxemul_status xxemul_get_ia64_state(const xxemul *emulator, xxemul_ia64_state *state);
 XXEMUL_API xxemul_status xxemul_set_ia64_state(xxemul *emulator, const xxemul_ia64_state *state);
 /** All CPU profiles enable their available undocumented opcodes by default.

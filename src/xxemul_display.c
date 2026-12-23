@@ -107,6 +107,38 @@ static uint32_t palette_color(const xxemul *emulator, uint8_t index)
     return dac->initialized ? dac->colors[index & dac->mask] : xxemul_graphics_color(index);
 }
 
+static int text_pixel(uint8_t character, unsigned x, unsigned y);
+
+/* Scanout geometry of the 16-color planar modes; one plane row is width/8 bytes. */
+static void planar16_geometry(uint8_t mode, unsigned *width, unsigned *height)
+{
+    switch (mode) {
+        case 0x0du: *width = 320u; *height = 200u; break;
+        case 0x0eu: *width = 640u; *height = 200u; break;
+        case 0x10u: *width = 640u; *height = 350u; break;
+        default: *width = XXEMUL_DISPLAY_WIDTH; *height = XXEMUL_DISPLAY_HEIGHT; break;
+    }
+}
+
+/* BIOS character cell height in a graphics mode: 8, 14 or 16 scan lines. */
+static unsigned graphics_cell_height(uint8_t mode)
+{
+    return mode == 0x12u ? 16u : mode == 0x10u ? 14u : 8u;
+}
+
+/* Text layout columns. Mode 13h keeps its 80-column cursor bookkeeping. */
+static unsigned text_columns(uint8_t mode)
+{
+    return mode == 0x13u ? XXEMUL_TEXT_COLUMNS : xxemul_video_text_columns(mode);
+}
+
+/* Displayed plane byte for a pel: the CRTC start address selects the visible page. */
+static size_t planar16_scanout_offset(const xxemul_vga_planar *vga, unsigned width, unsigned x, unsigned y)
+{
+    const unsigned start = ((unsigned)vga->crtc[0x0c] << 8u) | vga->crtc[0x0d];
+    return (start + y * (width / 8u) + x / 8u) & (XXEMUL_VGA_PLANE_SIZE - 1u);
+}
+
 static int unchained_256(const xxemul *emulator)
 {
     return emulator->video_mode == XXEMUL_VGA_256_MODE && emulator->vga_planar &&
@@ -170,6 +202,8 @@ void xxemul_dos_video_dimensions(const xxemul *emulator, unsigned *width, unsign
     } else if (emulator->video_mode == XXEMUL_VGA_256_MODE) {
         *width = 320u;
         *height = 200u;
+    } else if (xxemul_video_is_planar16(emulator->video_mode)) {
+        planar16_geometry(emulator->video_mode, width, height);
     } else {
         *width = XXEMUL_DISPLAY_WIDTH;
         *height = XXEMUL_DISPLAY_HEIGHT;
@@ -179,9 +213,11 @@ void xxemul_dos_video_dimensions(const xxemul *emulator, unsigned *width, unsign
 xxemul_status xxemul_video_set_mode(xxemul *emulator, uint8_t selection)
 {
     uint8_t mode = selection & 0x7fu;
-    int was_planar = emulator->video_mode == XXEMUL_VGA_PLANAR_MODE || unchained_256(emulator);
-    if (!xxemul_video_is_text(mode) && mode != XXEMUL_VGA_PLANAR_MODE && mode != XXEMUL_VGA_256_MODE) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    if (mode == XXEMUL_VGA_PLANAR_MODE || mode == XXEMUL_VGA_256_MODE) {
+    int was_planar = xxemul_video_is_planar16(emulator->video_mode) || unchained_256(emulator);
+    if (!xxemul_video_is_text(mode) && !xxemul_video_is_planar16(mode) && mode != XXEMUL_VGA_256_MODE) {
+        return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    }
+    if (xxemul_video_is_planar16(mode) || mode == XXEMUL_VGA_256_MODE) {
         /* Defaults are the 400-line 256-color scanout with two scans per row.
          * Mode X programs change these registers after selecting BIOS mode 13h. */
         static const uint8_t vga_256_crtc[0x19] = {0x5f, 0x4f, 0x50, 0x82, 0x54, 0x80, 0xbf, 0x1f,
@@ -215,7 +251,7 @@ xxemul_status xxemul_video_set_mode(xxemul *emulator, uint8_t selection)
         }
         if (selection & 0x80u) {
             if (mode == XXEMUL_VGA_256_MODE && was_planar) synchronize_vram(emulator, 0);
-            if (mode == XXEMUL_VGA_PLANAR_MODE && emulator->video_mode == XXEMUL_VGA_256_MODE && !was_planar) synchronize_vram(emulator, 1);
+            if (xxemul_video_is_planar16(mode) && emulator->video_mode == XXEMUL_VGA_256_MODE && !was_planar) synchronize_vram(emulator, 1);
         }
     }
     emulator->video_mode = mode;
@@ -240,13 +276,15 @@ static uint8_t planar_pixel(const xxemul_vga_planar *vga, size_t offset, uint8_t
 
 xxemul_status xxemul_video_pixel(xxemul *emulator, unsigned x, unsigned y, uint8_t *color, int writing)
 {
-    if (emulator->video_mode == XXEMUL_VGA_PLANAR_MODE) {
+    if (xxemul_video_is_planar16(emulator->video_mode)) {
         xxemul_vga_planar *vga = emulator->vga_planar;
         size_t offset;
         uint8_t mask;
         unsigned plane;
-        if (x >= XXEMUL_DISPLAY_WIDTH || y >= XXEMUL_DISPLAY_HEIGHT) return XXEMUL_STATUS_ADDRESS_FAULT;
-        offset = y * (XXEMUL_DISPLAY_WIDTH / 8u) + x / 8u;
+        unsigned width, height;
+        planar16_geometry(emulator->video_mode, &width, &height);
+        if (x >= width || y >= height) return XXEMUL_STATUS_ADDRESS_FAULT;
+        offset = y * (width / 8u) + x / 8u;
         mask = (uint8_t)(0x80u >> (x & 7u));
         if (!writing) {
             *color = planar_pixel(vga, offset, mask);
@@ -326,7 +364,7 @@ int xxemul_vga_planar_transfer(xxemul *emulator, uint32_t physical, void *buffer
     uint8_t *bytes = buffer;
     size_t i;
     size_t offset;
-    if ((emulator->video_mode != XXEMUL_VGA_PLANAR_MODE && !unchained_256(emulator)) ||
+    if ((!xxemul_video_is_planar16(emulator->video_mode) && !unchained_256(emulator)) ||
         physical < XXEMUL_GRAPHICS_BASE || physical >= XXEMUL_GRAPHICS_BASE + XXEMUL_VGA_PLANE_SIZE) return 0;
     offset = physical - XXEMUL_GRAPHICS_BASE;
     if (size > XXEMUL_VGA_PLANE_SIZE - offset) return 0;
@@ -360,7 +398,7 @@ void xxemul_vga_reset_attribute_index(xxemul *emulator)
 
 static xxemul_vga_planar *graphics_vga(xxemul *emulator)
 {
-    return emulator->video_mode == XXEMUL_VGA_PLANAR_MODE || emulator->video_mode == XXEMUL_VGA_256_MODE ? emulator->vga_planar : NULL;
+    return xxemul_video_is_planar16(emulator->video_mode) || emulator->video_mode == XXEMUL_VGA_256_MODE ? emulator->vga_planar : NULL;
 }
 
 static void advance_dac(uint8_t *index, uint8_t *channel)
@@ -470,7 +508,7 @@ void xxemul_video_clear(xxemul *emulator)
 {
     size_t cell;
 
-    if (emulator->video_mode == XXEMUL_VGA_PLANAR_MODE) {
+    if (xxemul_video_is_planar16(emulator->video_mode)) {
         xx_mem_zero(emulator->vga_planar->planes, sizeof(emulator->vga_planar->planes));
         return;
     }
@@ -499,9 +537,10 @@ void xxemul_video_scroll_text(xxemul *emulator, uint16_t upper_left, uint16_t lo
     size_t bottom = lower_right >> 8u;
     size_t right = lower_right & 0xffu;
     size_t height, width;
+    const size_t columns = text_columns(emulator->video_mode);
 
     if (bottom >= XXEMUL_TEXT_ROWS) bottom = XXEMUL_TEXT_ROWS - 1u;
-    if (right >= XXEMUL_TEXT_COLUMNS) right = XXEMUL_TEXT_COLUMNS - 1u;
+    if (right >= columns) right = columns - 1u;
     if (top > bottom || left > right) return;
     height = bottom - top + 1u;
     width = right - left + 1u;
@@ -509,10 +548,10 @@ void xxemul_video_scroll_text(xxemul *emulator, uint16_t upper_left, uint16_t lo
 
     for (size_t step = 0u; step < height; ++step) {
         size_t row = down ? bottom - step : top + step;
-        uint8_t *destination = text + (row * XXEMUL_TEXT_COLUMNS + left) * 2u;
+        uint8_t *destination = text + (row * columns + left) * 2u;
         if (step + lines < height) {
             size_t source = down ? row - lines : row + lines;
-            xx_mem_move(destination, text + (source * XXEMUL_TEXT_COLUMNS + left) * 2u, width * 2u);
+            xx_mem_move(destination, text + (source * columns + left) * 2u, width * 2u);
         } else {
             for (size_t column = 0u; column < width; ++column) {
                 destination[column * 2u] = ' ';
@@ -527,6 +566,8 @@ void xxemul_video_putc_stream(xxemul *emulator, int stream, uint8_t character)
     uint8_t *text = emulator->region_data + xxemul_video_text_base(emulator->video_mode);
     size_t cell;
     size_t column;
+    const unsigned columns = text_columns(emulator->video_mode);
+    const int planar = xxemul_video_is_planar16(emulator->video_mode);
 
     if (!xxemul_emit_output(emulator, stream, &character, 1u) && emulator->output_callback != NULL) {
         emulator->output_callback(emulator->output_context, character);
@@ -541,22 +582,86 @@ void xxemul_video_putc_stream(xxemul *emulator, int stream, uint8_t character)
         }
     } else if (character == '\t') {
         column = ((size_t)emulator->cursor_column + 8u) & ~7u;
-        emulator->cursor_column = (uint8_t)(column > 79u ? 79u : column);
+        emulator->cursor_column = (uint8_t)(column > columns - 1u ? columns - 1u : column);
     } else if (character >= 32u) {
-        cell = (size_t)emulator->cursor_row * XXEMUL_TEXT_COLUMNS + emulator->cursor_column;
-        if (cell < XXEMUL_TEXT_COLUMNS * XXEMUL_TEXT_ROWS) {
+        cell = (size_t)emulator->cursor_row * columns + emulator->cursor_column;
+        if (cell < (size_t)columns * XXEMUL_TEXT_ROWS) {
             text[cell * 2u] = character;
             text[cell * 2u + 1u] = emulator->text_attribute;
         }
+        /* Teletype output in a planar mode also paints the glyph into the planes. */
+        if (planar) {
+            xxemul_video_draw_char(emulator, emulator->cursor_row, emulator->cursor_column, character,
+                                   (emulator->text_attribute & 0x0fu) ? (uint8_t)(emulator->text_attribute & 0x0fu) : 7u);
+        }
         ++emulator->cursor_column;
     }
-    if (emulator->cursor_column >= XXEMUL_TEXT_COLUMNS) {
+    if (emulator->cursor_column >= columns) {
         emulator->cursor_column = 0u;
         ++emulator->cursor_row;
     }
     if (emulator->cursor_row >= XXEMUL_TEXT_ROWS) {
-        xxemul_video_scroll_text(emulator, 0u, (XXEMUL_TEXT_ROWS - 1u) << 8u | (XXEMUL_TEXT_COLUMNS - 1u), 1u, emulator->text_attribute, 0);
+        const uint16_t lower_right = (uint16_t)((XXEMUL_TEXT_ROWS - 1u) << 8u | (columns - 1u));
+        xxemul_video_scroll_text(emulator, 0u, lower_right, 1u, emulator->text_attribute, 0);
+        if (planar) xxemul_video_scroll_graphics(emulator, 0u, lower_right, 1u, 0u, 0);
         emulator->cursor_row = XXEMUL_TEXT_ROWS - 1u;
+    }
+}
+
+void xxemul_video_draw_char(xxemul *emulator, unsigned row, unsigned column, uint8_t character, uint8_t color)
+{
+    const uint8_t mode = emulator->video_mode;
+    const int planar = xxemul_video_is_planar16(mode);
+    const unsigned cell_height = graphics_cell_height(mode);
+    /* In the planar modes bit 7 of the color XORs the glyph into the picture. */
+    const int exclusive = planar && (color & 0x80u);
+
+    if (!planar && mode != XXEMUL_VGA_256_MODE) return;
+    for (unsigned y = 0u; y < cell_height; ++y) {
+        for (unsigned x = 0u; x < 8u; ++x) {
+            const int ink = character != 0u && text_pixel(character, x, y * XXEMUL_TEXT_CELL_HEIGHT / cell_height);
+            uint8_t value = ink ? color : 0u;
+            if (exclusive && !ink) continue;
+            /* Cells outside the raster are clipped by the pixel bounds check. */
+            (void)xxemul_video_pixel(emulator, column * 8u + x, row * cell_height + y, &value, 1);
+        }
+    }
+}
+
+void xxemul_video_scroll_graphics(xxemul *emulator, uint16_t upper_left, uint16_t lower_right, unsigned lines, uint8_t color, int down)
+{
+    xxemul_vga_planar *vga = emulator->vga_planar;
+    unsigned width, height, cell_height, row_bytes;
+    size_t top = upper_left >> 8u;
+    size_t left = upper_left & 0xffu;
+    size_t bottom = lower_right >> 8u;
+    size_t right = lower_right & 0xffu;
+    size_t rows, span, shift;
+
+    if (!xxemul_video_is_planar16(emulator->video_mode) || !vga) return;
+    planar16_geometry(emulator->video_mode, &width, &height);
+    cell_height = graphics_cell_height(emulator->video_mode);
+    row_bytes = width / 8u;
+    if (bottom >= height / cell_height) bottom = height / cell_height - 1u;
+    if (right >= row_bytes) right = row_bytes - 1u;
+    if (top > bottom || left > right) return;
+    rows = (bottom - top + 1u) * cell_height;
+    span = right - left + 1u;
+    shift = (size_t)lines * cell_height;
+    if (!shift || shift > rows) shift = rows;
+
+    /* One character column is one plane byte, so the window moves bytewise. */
+    for (size_t step = 0u; step < rows; ++step) {
+        size_t y = down ? (bottom + 1u) * cell_height - 1u - step : top * cell_height + step;
+        for (unsigned plane = 0u; plane < 4u; ++plane) {
+            uint8_t *destination = &vga->planes[plane][y * row_bytes + left];
+            if (step + shift < rows) {
+                size_t source = down ? y - shift : y + shift;
+                xx_mem_move(destination, &vga->planes[plane][source * row_bytes + left], span);
+            } else {
+                memset(destination, (color & (1u << plane)) ? 0xff : 0, span);
+            }
+        }
     }
 }
 
@@ -575,11 +680,16 @@ xxemul_status xxemul_display_render(xxemul *emulator, uint32_t *pixels, size_t s
         stride_pixels > SIZE_MAX / sizeof(*pixels) / XXEMUL_DISPLAY_HEIGHT) {
         return XXEMUL_STATUS_INVALID_ARGUMENT;
     }
-    if (emulator->video_mode == XXEMUL_VGA_PLANAR_MODE) {
+    if (xxemul_video_is_planar16(emulator->video_mode)) {
+        /* The fixed 640x480 raster stretches the smaller EGA rasters to fill it. */
+        unsigned width, height;
+        planar16_geometry(emulator->video_mode, &width, &height);
         for (y = 0u; y < XXEMUL_DISPLAY_HEIGHT; ++y) {
+            unsigned source_y = (unsigned)y * height / XXEMUL_DISPLAY_HEIGHT;
             for (x = 0u; x < XXEMUL_DISPLAY_WIDTH; ++x) {
-                size_t offset = y * (XXEMUL_DISPLAY_WIDTH / 8u) + x / 8u;
-                uint8_t mask = (uint8_t)(0x80u >> (x & 7u));
+                unsigned source_x = (unsigned)x * width / XXEMUL_DISPLAY_WIDTH;
+                size_t offset = planar16_scanout_offset(emulator->vga_planar, width, source_x, source_y);
+                uint8_t mask = (uint8_t)(0x80u >> (source_x & 7u));
                 pixels[y * stride_pixels + x] = palette_color(emulator, planar_pixel(emulator->vga_planar, offset, mask));
             }
         }
@@ -603,6 +713,25 @@ xxemul_status xxemul_display_render(xxemul *emulator, uint32_t *pixels, size_t s
             size_t source_y = y * 200u / XXEMUL_DISPLAY_HEIGHT;
             for (x = 0u; x < XXEMUL_DISPLAY_WIDTH; ++x) {
                 pixels[y * stride_pixels + x] = palette_color(emulator, video[source_y * 320u + x / 2u]);
+            }
+        }
+        return XXEMUL_STATUS_OK;
+    }
+    if (text_columns(emulator->video_mode) == 40u) {
+        /* 40-column text: the same cells at double width on the 640-pel raster. */
+        const uint8_t *cells = emulator->region_data + xxemul_video_text_base(emulator->video_mode);
+        const unsigned top = (XXEMUL_DISPLAY_HEIGHT - XXEMUL_TEXT_ROWS * XXEMUL_TEXT_CELL_HEIGHT) / 2u;
+        for (y = 0u; y < XXEMUL_DISPLAY_HEIGHT; ++y) {
+            for (x = 0u; x < XXEMUL_DISPLAY_WIDTH; ++x) {
+                uint32_t color = xxemul_vga_colors[0];
+                if (y >= top && y < top + XXEMUL_TEXT_ROWS * XXEMUL_TEXT_CELL_HEIGHT) {
+                    const size_t text_y = y - top;
+                    const size_t cell = ((text_y / XXEMUL_TEXT_CELL_HEIGHT) * 40u + x / 16u) * 2u;
+                    const uint8_t attribute = cells[cell + 1u];
+                    const int ink = text_pixel(cells[cell], (unsigned)(x / 2u) % 8u, (unsigned)(text_y % XXEMUL_TEXT_CELL_HEIGHT));
+                    color = xxemul_vga_colors[ink ? attribute & 15u : (attribute >> 4) & 7u];
+                }
+                pixels[y * stride_pixels + x] = color;
             }
         }
         return XXEMUL_STATUS_OK;
@@ -768,13 +897,15 @@ xxemul_status xxemul_dos_publish_video(xxemul *emulator, xxemul_devices *devices
     uint32_t palette[256];
     if (!XXEMUL_ENABLE_MSDOS || !emulator || !emulator->dos_mode || emulator->in_step || !devices) return XXEMUL_STATUS_INVALID_ARGUMENT;
     switch (emulator->video_mode) {
+        case 0x00u:
+        case 0x01u:
         case 0x02u:
         case 0x03u:
         case 0x07u:
             frame.format = XXEMUL_VIDEO_TEXT_VGA;
-            frame.width = XXEMUL_TEXT_COLUMNS;
+            frame.width = text_columns(emulator->video_mode);
             frame.height = XXEMUL_TEXT_ROWS;
-            frame.stride = XXEMUL_TEXT_COLUMNS * 2u;
+            frame.stride = frame.width * 2u;
             frame.pixels = emulator->region_data + xxemul_video_text_base(emulator->video_mode);
             break;
         case XXEMUL_VGA_256_MODE:
@@ -800,18 +931,22 @@ xxemul_status xxemul_dos_publish_video(xxemul *emulator, xxemul_devices *devices
             frame.stride = frame.width;
             frame.palette_count = 256u;
             break;
+        case 0x0du:
+        case 0x0eu:
+        case 0x10u:
         case XXEMUL_VGA_PLANAR_MODE: {
-            uint8_t *scratch = xxemul_devices_video_scratch(devices, XXEMUL_DISPLAY_WIDTH * XXEMUL_DISPLAY_HEIGHT);
+            /* The frame carries the mode's own raster; the 4:3 aspect stretches it. */
+            uint8_t *scratch;
+            planar16_geometry(emulator->video_mode, &frame.width, &frame.height);
+            scratch = xxemul_devices_video_scratch(devices, (size_t)frame.width * frame.height);
             if (!scratch) return XXEMUL_STATUS_OUT_OF_MEMORY;
             frame.format = XXEMUL_VIDEO_INDEX8;
-            frame.width = XXEMUL_DISPLAY_WIDTH;
-            frame.height = XXEMUL_DISPLAY_HEIGHT;
             frame.stride = frame.width;
             frame.pixels = scratch;
             frame.palette_count = 16u;
             for (unsigned y = 0; y < frame.height; ++y) {
                 for (unsigned x = 0; x < frame.width; ++x) {
-                    size_t offset = y * (frame.width / 8u) + x / 8u;
+                    size_t offset = planar16_scanout_offset(emulator->vga_planar, frame.width, x, y);
                     scratch[y * frame.width + x] = planar_pixel(emulator->vga_planar, offset, (uint8_t)(0x80u >> (x & 7u)));
                 }
             }

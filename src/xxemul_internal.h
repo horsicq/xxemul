@@ -482,7 +482,17 @@ void xxemul_dos_keyboard_irq_enter(xxemul *emulator);
 void xxemul_dos_keyboard_irq_chain(xxemul *emulator);
 static inline int xxemul_video_is_text(uint8_t mode)
 {
-    return mode == 0x02u || mode == 0x03u || mode == 0x07u;
+    return mode <= 0x03u || mode == 0x07u;
+}
+/* EGA/VGA 16-color modes sharing the four-plane memory model at A000h. */
+static inline int xxemul_video_is_planar16(uint8_t mode)
+{
+    return mode == 0x0du || mode == 0x0eu || mode == 0x10u || mode == 0x12u;
+}
+/* Character columns the BIOS reports for a mode (BDA 40:4A, INT 10h/AH=0Fh). */
+static inline unsigned xxemul_video_text_columns(uint8_t mode)
+{
+    return mode <= 0x01u || mode == 0x0du || mode == 0x13u ? 40u : 80u;
 }
 static inline uint32_t xxemul_video_text_base(uint8_t mode)
 {
@@ -553,6 +563,10 @@ xxemul_status xxemul_video_set_mode(xxemul *emulator, uint8_t mode);
 void xxemul_dos_video_dimensions(const xxemul *emulator, unsigned *width, unsigned *height);
 void xxemul_vga_reset_attribute_index(xxemul *emulator);
 xxemul_status xxemul_video_pixel(xxemul *emulator, unsigned x, unsigned y, uint8_t *color, int writing);
+/* Draws one character cell at a text position in a graphics mode (INT 10h/AH=09h/0Ah). */
+void xxemul_video_draw_char(xxemul *emulator, unsigned row, unsigned column, uint8_t character, uint8_t color);
+/* Scrolls or clears a character-cell window of a 16-color planar mode (INT 10h/AH=06h/07h). */
+void xxemul_video_scroll_graphics(xxemul *emulator, uint16_t upper_left, uint16_t lower_right, unsigned lines, uint8_t color, int down);
 int xxemul_vga_planar_transfer(xxemul *emulator, uint32_t physical, void *buffer, size_t size, int writing);
 int xxemul_vga_port_in(xxemul *emulator, uint16_t port, uint8_t *value);
 int xxemul_vga_port_out(xxemul *emulator, uint16_t port, uint8_t value);
