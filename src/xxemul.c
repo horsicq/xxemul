@@ -115,7 +115,7 @@ static xxemul *xxemul_allocate_cpu(xxemul_arch arch, xxemul_mode mode, cdisasm_c
     }
     xxemul_machine_profile_default(&emulator->machine_profile);
     xxemul_volume_default(&emulator->volume);
-    emulator->serial_ports = 1u;
+    emulator->serial_ports = 2u; /* A typical PC/AT: COM1 + COM2. */
     emulator->parallel_ports = 1u;
     emulator->arch = arch;
     emulator->mode = mode;
@@ -1130,6 +1130,12 @@ unsigned xxemul_serial_input(xxemul *emulator, unsigned port, const void *bytes,
         ++stored;
     }
     return stored;
+}
+
+void xxemul_serial_line_status(xxemul *emulator, unsigned port, unsigned flags)
+{
+    if (!emulator || port >= 4u || port >= emulator->serial_ports) return;
+    emulator->uart[port].lsr_errors |= (uint8_t)(flags & 0x1Eu);
 }
 
 uint16_t xxemul_equipment_word(const xxemul *emulator)

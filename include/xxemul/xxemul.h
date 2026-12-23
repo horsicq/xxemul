@@ -335,6 +335,12 @@ XXEMUL_API xxemul_status xxemul_set_port_echo(xxemul *emulator, int serial_to_st
  * receive register). Returns how many bytes were accepted into the FIFO. */
 XXEMUL_API unsigned xxemul_serial_input(xxemul *emulator, unsigned port, const void *bytes, size_t count);
 
+/* Raise receiver line-status errors on a COM port's UART, for a receive source
+ * that detects them. flags are LSR error bits: 0x02 overrun, 0x04 parity,
+ * 0x08 framing, 0x10 break. When the port's line-status interrupt is enabled
+ * (IER bit 2) this asserts its IRQ; the guest clears it by reading the LSR. */
+XXEMUL_API void xxemul_serial_line_status(xxemul *emulator, unsigned port, unsigned flags);
+
 /** Receives bytes written through DOS or BIOS teletype output. */
 typedef void (*xxemul_dos_output_callback)(void *context, uint8_t byte);
 

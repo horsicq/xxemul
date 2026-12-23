@@ -427,6 +427,15 @@ int retro_terminal_run(const retro_options *options)
                 break;
             }
 #endif
+#if defined(CX_RETRO_DOS)
+            if (program.serial_stdin) {
+                /* Route host stdin to the selected COM port's receive FIFO (1-based). */
+                xxemul *cpu = guest_cpu(guest);
+                unsigned com = (unsigned)(program.serial_stdin - 1);
+                pending = cpu ? xxemul_serial_input(cpu, com, &ascii, 1u) == 0u : 0;
+            } else
+#endif
+            {
 #ifdef CX_NATIVE_OS2
             pending = !retro_forward_key(guest, ascii, scan);
 #else
@@ -435,6 +444,7 @@ int retro_terminal_run(const retro_options *options)
             }
             previous_cr = ascii == '\r';
 #endif
+            }
         }
         size_t batch = remaining && remaining < RETRO_BATCH ? remaining : RETRO_BATCH;
         if (options->cycles && pace_budget && pace_budget < batch) batch = pace_budget;

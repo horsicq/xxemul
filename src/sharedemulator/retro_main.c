@@ -198,6 +198,7 @@ static void usage(void)
     puts("  --disk-free MIB  Report a fixed, all-free disk of MIB megabytes (INT 21h 36h)");
     puts("  --printer        Echo LPT output (INT 17h) to stdout");
     puts("  --serial         Echo COM output (INT 14h) to stdout");
+    puts("  --serial-stdin [N]  Feed host stdin into COM N's receive FIFO (default COM1)");
 #endif
 }
 
@@ -292,6 +293,13 @@ static int start(int argc, const char *const *argv)
         }
         if (strcmp(argument, "--serial") == 0) {
             options.guest.echo_serial = 1;
+            continue;
+        }
+        if (strcmp(argument, "--serial-stdin") == 0) {
+            options.guest.serial_stdin = 1; /* Default COM1. */
+            /* Optional COM number 1-4 selects the port (e.g. --serial-stdin 2). */
+            if (index < argc && argv[index][0] >= '1' && argv[index][0] <= '4' && argv[index][1] == '\0')
+                options.guest.serial_stdin = argv[index++][0] - '0';
             continue;
         }
 #endif

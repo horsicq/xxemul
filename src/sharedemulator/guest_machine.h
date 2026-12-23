@@ -130,6 +130,7 @@ typedef struct guest_options {
     uint64_t disk_bytes;      /* 0 = report real capacity; else a fixed, all-free disk. */
     int echo_printer;         /* Echo LPT (INT 17h) output to stdout. */
     int echo_serial;          /* Echo COM (INT 14h) output to stdout. */
+    int serial_stdin;         /* Feed host stdin into this COM port's receive FIFO (1-based; 0 = off). */
     int enable_audio;
 #endif
 #if defined(CX_RETRO_DOS) || defined(CX_NATIVE_OS2) || defined(CX_RETRO_UNIVERSAL)

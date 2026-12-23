@@ -505,7 +505,10 @@ int xxemul_dos_serial_push(xxemul *emulator, unsigned index, uint8_t byte)
     xxemul_dos_uart *uart;
     if (index >= 4u || index >= emulator->serial_ports) return 0;
     uart = &emulator->uart[index];
-    if (uart->rx_count >= XXEMUL_DOS_UART_RX) return 0;
+    if (uart->rx_count >= XXEMUL_DOS_UART_RX) {
+        uart->lsr_errors |= 0x02u; /* Overrun: the byte is lost because the FIFO is full. */
+        return 0;
+    }
     uart->rx[(uart->rx_head + uart->rx_count) % XXEMUL_DOS_UART_RX] = byte;
     ++uart->rx_count;
     return 1;
@@ -548,8 +551,24 @@ int xxemul_dos_uart_out(xxemul *emulator, uint16_t port, uint8_t value)
             if (value & 0x02u) uart->thre_pending = 1u;
             break;
         case 2u: uart->fcr = value; break;
-        case 3u: uart->lcr = value; break;
-        case 4u: uart->mcr = value; break;
+        case 3u:
+            uart->lcr = value;
+            /* Set-break (LCR bit 6) drives the TX line low; in loopback it returns as a break. */
+            if ((value & 0x40u) && (uart->mcr & 0x10u)) uart->lsr_errors |= 0x10u;
+            break;
+        case 4u:
+            uart->mcr = value;
+            /* In loopback the modem outputs feed the inputs; a changed input line
+             * latches its delta bit, which raises a modem-status interrupt. */
+            if (value & 0x10u) {
+                uint8_t levels = (uint8_t)(((value & 0x02u) ? 0x10u : 0u)   /* RTS  -> CTS */
+                                         | ((value & 0x01u) ? 0x20u : 0u)   /* DTR  -> DSR */
+                                         | ((value & 0x04u) ? 0x40u : 0u)   /* OUT1 -> RI  */
+                                         | ((value & 0x08u) ? 0x80u : 0u)); /* OUT2 -> DCD */
+                uint8_t delta = (uint8_t)((levels ^ (uart->msr & 0xF0u)) >> 4u);
+                uart->msr = (uint8_t)(levels | (uart->msr & 0x0Fu) | delta);
+            }
+            break;
         case 7u: uart->scr = value; break;
         default: break; /* LSR/MSR are read-only */
     }
@@ -570,53 +589,63 @@ int xxemul_dos_uart_in(xxemul *emulator, uint16_t port, uint8_t *value)
             break;
         case 1u: *value = (uart->lcr & 0x80u) ? uart->dlm : uart->ier; break;
         case 2u: /* IIR: highest-priority enabled interrupt. Reading clears THRE. */
-            if ((uart->ier & 0x01u) && uart->rx_count) {
+            if ((uart->ier & 0x04u) && (uart->lsr_errors & 0x1Eu)) {
+                *value = 0x06u; /* Receiver line status (cleared by reading LSR). */
+            } else if ((uart->ier & 0x01u) && uart->rx_count) {
                 *value = 0x04u; /* Received data available. */
             } else if (uart->thre_pending) {
                 *value = 0x02u; /* Transmit holding register empty. */
                 uart->thre_pending = 0u;
+            } else if ((uart->ier & 0x08u) && (uart->mcr & 0x10u) && (uart->msr & 0x0Fu)) {
+                *value = 0x00u; /* Modem status change (cleared by reading MSR). */
             } else {
                 *value = 0x01u; /* No interrupt pending. */
             }
             break;
         case 3u: *value = uart->lcr; break;
         case 4u: *value = uart->mcr; break;
-        case 5u: /* LSR: transmitter always ready; DR set when the FIFO has data. */
-            *value = (uint8_t)(0x60u | (uart->rx_count ? 0x01u : 0x00u));
+        case 5u: /* LSR: transmitter always ready; DR when the FIFO has data; latched line errors. */
+            *value = (uint8_t)(0x60u | (uart->rx_count ? 0x01u : 0x00u) | (uart->lsr_errors & 0x1Eu));
+            uart->lsr_errors = 0u; /* Reading LSR clears the error bits and the line-status interrupt. */
             break;
-        case 6u: { /* MSR: in loopback, reflects the MCR output lines. */
-            uint8_t msr = 0x00u;
+        case 6u: /* MSR: latched levels + deltas in loopback; reading clears the deltas. */
             if (uart->mcr & 0x10u) {
-                if (uart->mcr & 0x02u) msr |= 0x10u; /* RTS -> CTS */
-                if (uart->mcr & 0x01u) msr |= 0x20u; /* DTR -> DSR */
-                if (uart->mcr & 0x04u) msr |= 0x40u; /* OUT1 -> RI */
-                if (uart->mcr & 0x08u) msr |= 0x80u; /* OUT2 -> DCD */
+                *value = uart->msr;
+                uart->msr &= 0xF0u; /* Clear delta bits and the modem-status interrupt. */
             } else {
-                msr = 0x30u; /* DSR + CTS asserted. */
+                *value = 0x30u; /* No external modem: DSR + CTS asserted, no deltas. */
             }
-            *value = msr;
             break;
-        }
         case 7u: *value = uart->scr; break;
         default: *value = 0u; break;
     }
     return 1;
 }
 
+/* A UART drives its interrupt line only with OUT2 (MCR bit 3) set and an
+ * enabled condition true (received data, or transmit-holding-empty). */
+static int xxemul_dos_uart_slot_active(const xxemul *emulator, unsigned slot)
+{
+    const xxemul_dos_uart *uart;
+    if (slot >= emulator->serial_ports) return 0;
+    uart = &emulator->uart[slot];
+    if (!(uart->mcr & 0x08u)) return 0;
+    return ((uart->ier & 0x04u) && (uart->lsr_errors & 0x1Eu))               /* line status */
+        || ((uart->ier & 0x01u) && uart->rx_count)                           /* received data */
+        || ((uart->ier & 0x02u) && uart->thre_pending)                       /* transmit empty */
+        || ((uart->ier & 0x08u) && (uart->mcr & 0x10u) && (uart->msr & 0x0Fu)); /* modem status */
+}
+
 int xxemul_dos_uart_irq4_active(const xxemul *emulator)
 {
-    /* COM1 and COM3 share IRQ4. A UART drives its interrupt line only with
-     * OUT2 (MCR bit 3) set, and when an enabled condition is true. */
-    unsigned slot;
-    for (slot = 0u; slot < 4u; slot += 2u) {
-        const xxemul_dos_uart *uart;
-        if (slot >= emulator->serial_ports) continue;
-        uart = &emulator->uart[slot];
-        if (!(uart->mcr & 0x08u)) continue;
-        if (((uart->ier & 0x01u) && uart->rx_count) || ((uart->ier & 0x02u) && uart->thre_pending))
-            return 1;
-    }
-    return 0;
+    /* COM1 and COM3 share IRQ4. */
+    return xxemul_dos_uart_slot_active(emulator, 0u) || xxemul_dos_uart_slot_active(emulator, 2u);
+}
+
+int xxemul_dos_uart_irq3_active(const xxemul *emulator)
+{
+    /* COM2 and COM4 share IRQ3. */
+    return xxemul_dos_uart_slot_active(emulator, 1u) || xxemul_dos_uart_slot_active(emulator, 3u);
 }
 
 void xxemul_dos_mouse_cursor(xxemul *emulator, xxemul_video_cursor *cursor)
