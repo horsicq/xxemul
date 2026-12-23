@@ -21,13 +21,26 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <sys/stat.h>
 #endif
 
 #if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_RETRO_CPM)
 #define CX_HAS_DISK_IMAGES 1
 #endif
 
-enum { OPEN = 1, RESTART, PAUSE, DISASSEMBLY, TRACE, MOUNT };
+/* The File menu keeps a most-recently-opened list, persisted per emulator.
+ * Not on Android (no path-based file chooser / config home). */
+#ifndef CX_NATIVE_ANDROID
+#define CX_RETRO_RECENT 1
+#endif
+
+/* Toolbar/menu action IDs. Menu activations arrive as XXWIDGETS_EVENT_SHORTCUT
+ * with value=action, the same path the toolbar buttons and keyboard shortcuts
+ * use, so one handler serves all three. */
+enum { OPEN = 1, RESTART, PAUSE, DISASSEMBLY, TRACE, MOUNT, QUIT };
+#define RETRO_RECENT_MAX 8u
+#define RETRO_RECENT_ACTION_BASE 100 /* recent slot i -> this + i */
 enum { DISASM_PAGE_ROWS = 40, DISASM_BEFORE = 16, DISASM_MIN_COLUMNS = 98, DISASM_MIN_ROWS = 26 };
 enum { MARGIN = 12, STATUS_HEIGHT = 28, TOOLBAR_HEIGHT = 36 };
 
@@ -58,11 +71,15 @@ typedef struct retro_window {
     char *args_text; /* owned, tokenized in place to back selected_args[1..] */
     xxwidgets_app *app;
     xxwidgets_widget *window, *canvas, *open, *restart, *pause, *status, *disasm_button, *trace_button, *disasm_window;
-    xxwidgets_widget *args_edit;
+    xxwidgets_widget *args_label, *args_edit;
 #ifdef CX_HAS_DISK_IMAGES
-    xxwidgets_widget *mount_button;
     char *image_paths[GUEST_MAX_IMAGE_MOUNTS]; /* owned backing store for program.images[].path */
 #endif
+#ifdef CX_RETRO_RECENT
+    char *recent[RETRO_RECENT_MAX]; /* most-recently opened first; owned */
+    size_t recent_count;
+#endif
+    int menu_dirty; /* the File menu (recent list / enables) needs rebuilding */
     xxwidgets_disasm_browser *disasm;
     retro_disasm_page *disasm_page;
     retro_trace trace;
@@ -112,11 +129,21 @@ static void place(retro_window *ui)
 {
     int width, height;
     if (xxwidgets_window_get_client_size(ui->window, &width, &height) != XXWIDGETS_OK) return;
-    xxwidgets_widget_set_frame(ui->open, (xxwidgets_rect){MARGIN, 8, 92, 26});
-    xxwidgets_widget_set_frame(ui->restart, (xxwidgets_rect){112, 8, 92, 26});
-    xxwidgets_widget_set_frame(ui->pause, (xxwidgets_rect){212, 8, 92, 26});
-    xxwidgets_widget_set_frame(ui->disasm_button, (xxwidgets_rect){312, 8, 110, 26});
-    xxwidgets_widget_set_frame(ui->trace_button, (xxwidgets_rect){430, 8, 92, 26});
+    /* One toolbar row, laid out left to right so nothing overlaps; the Args
+     * field fills whatever width is left and grows when the window is widened. */
+    int x = MARGIN, y = 8, h = 26;
+    xxwidgets_widget_set_frame(ui->open, (xxwidgets_rect){x, y, 92, h}); x += 100;
+    xxwidgets_widget_set_frame(ui->restart, (xxwidgets_rect){x, y, 92, h}); x += 100;
+    xxwidgets_widget_set_frame(ui->pause, (xxwidgets_rect){x, y, 92, h}); x += 100;
+    xxwidgets_widget_set_frame(ui->disasm_button, (xxwidgets_rect){x, y, 110, h}); x += 118;
+    xxwidgets_widget_set_frame(ui->trace_button, (xxwidgets_rect){x, y, 92, h}); x += 100;
+    if (ui->args_label && ui->args_edit) {
+        int label_width = 44, edit_x = x + label_width;
+        int edit_width = width - MARGIN - edit_x;
+        if (edit_width < 80) edit_width = 80;
+        xxwidgets_widget_set_frame(ui->args_label, (xxwidgets_rect){x, y, label_width, h});
+        xxwidgets_widget_set_frame(ui->args_edit, (xxwidgets_rect){edit_x, y, edit_width, h});
+    }
     int canvas_width = width - 2 * MARGIN;
     int canvas_height = height - TOOLBAR_HEIGHT - STATUS_HEIGHT - MARGIN;
     if (canvas_width < GUEST_VGA_WIDTH) canvas_width = GUEST_VGA_WIDTH;
@@ -279,22 +306,134 @@ static void start_guest(retro_window *ui, char *path, char *directory)
     xxwidgets_widget_set_enabled(ui->disasm_button, guest != NULL);
     xxwidgets_widget_set_enabled(ui->trace_button, guest != NULL);
     ui->disasm_refresh = ui->disasm_saved = 0;
+    ui->menu_dirty = 1; /* menu enables follow the toolbar */
     if (ui->shown_state == GUEST_FAILED && ui->options->smoke) ui->closed = 1;
     wake_guest(ui);
 }
 
-static void choose_file(retro_window *ui)
+#ifdef CX_RETRO_RECENT
+/* The per-emulator recent-files store, under the user's config home. */
+static int recent_path(char *out, size_t size)
 {
-    char *path = NULL;
-    int accepted = 0;
-    release_input(ui);
-    xxwidgets_status dialog = xxwidgets_file_dialog(ui->window, XXWIDGETS_FILE_DIALOG_OPEN,
-                                                   "Open guest program", ui->program.path, &path, &accepted);
-    if (dialog != XXWIDGETS_OK) {
-        status(ui, xxwidgets_status_string(dialog));
-        return;
+#ifdef _WIN32
+    const char *base = getenv("APPDATA");
+    char dir[512];
+    if (!base || !base[0]) return 0;
+    if ((size_t)snprintf(dir, sizeof(dir), "%s\\CXEmulator", base) >= sizeof(dir)) return 0;
+    CreateDirectoryA(dir, NULL); /* ignored when it already exists */
+    return (size_t)snprintf(out, size, "%s\\recent-%s.txt", dir, CX_RETRO_NAME) < size;
+#else
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    char dir[512];
+    if (xdg && xdg[0]) {
+        if ((size_t)snprintf(dir, sizeof(dir), "%s/cxemulator", xdg) >= sizeof(dir)) return 0;
+    } else {
+        const char *home = getenv("HOME");
+        if (!home || !home[0]) return 0;
+        char parent[512];
+        if ((size_t)snprintf(parent, sizeof(parent), "%s/.config", home) >= sizeof(parent)) return 0;
+        mkdir(parent, 0700);
+        if ((size_t)snprintf(dir, sizeof(dir), "%s/.config/cxemulator", home) >= sizeof(dir)) return 0;
     }
-    if (!accepted) return;
+    mkdir(dir, 0700);
+    return (size_t)snprintf(out, size, "%s/recent-%s.txt", dir, CX_RETRO_NAME) < size;
+#endif
+}
+
+static void recent_load(retro_window *ui)
+{
+    char path[600], line[1024];
+    FILE *file;
+    if (!recent_path(path, sizeof(path))) return;
+    file = fopen(path, "r");
+    if (!file) return;
+    while (ui->recent_count < RETRO_RECENT_MAX && fgets(line, sizeof(line), file)) {
+        size_t length = strlen(line);
+        char *copy;
+        while (length && (line[length - 1] == '\n' || line[length - 1] == '\r')) line[--length] = '\0';
+        if (!length) continue;
+        copy = malloc(length + 1u);
+        if (!copy) break;
+        memcpy(copy, line, length + 1u);
+        ui->recent[ui->recent_count++] = copy;
+    }
+    fclose(file);
+}
+
+static void recent_save(retro_window *ui)
+{
+    char path[600];
+    FILE *file;
+    size_t i;
+    if (!recent_path(path, sizeof(path))) return;
+    file = fopen(path, "w");
+    if (!file) return;
+    for (i = 0; i < ui->recent_count; ++i) fprintf(file, "%s\n", ui->recent[i]);
+    fclose(file);
+}
+
+/* Move path to the front of the recent list (dedup, cap), then persist. */
+static void recent_add(retro_window *ui, const char *path)
+{
+    size_t i, count = ui->recent_count;
+    char *copy;
+    for (i = 0; i < count; ++i) {
+        if (strcmp(ui->recent[i], path) == 0) {
+            free(ui->recent[i]);
+            memmove(&ui->recent[i], &ui->recent[i + 1], (count - i - 1) * sizeof(ui->recent[0]));
+            --count;
+            break;
+        }
+    }
+    copy = malloc(strlen(path) + 1u);
+    if (!copy) { ui->recent_count = count; return; }
+    strcpy(copy, path);
+    if (count == RETRO_RECENT_MAX) free(ui->recent[--count]);
+    memmove(&ui->recent[1], &ui->recent[0], count * sizeof(ui->recent[0]));
+    ui->recent[0] = copy;
+    ui->recent_count = count + 1u;
+    recent_save(ui);
+}
+#endif /* CX_RETRO_RECENT */
+
+/* Rebuild the window menu from the current state: File (Open, recent list,
+ * Mount, Exit), Emulation (Restart, Pause) and Tools (Disassembly, Trace).
+ * Menu items reuse the toolbar action IDs, so activations route through the
+ * existing XXWIDGETS_EVENT_SHORTCUT handler. Item enables mirror the toolbar. */
+static int rebuild_menu(retro_window *ui)
+{
+    xxwidgets_menu_item items[RETRO_RECENT_MAX + 12];
+    const char *submenus[RETRO_RECENT_MAX + 12];
+    size_t n = 0;
+    int running = ui->guest != NULL;
+    int can_pause = running && ui->shown_state <= GUEST_WAITING;
+    items[n] = (xxwidgets_menu_item){"File", "Open...", OPEN, 1}; submenus[n++] = NULL;
+#ifdef CX_RETRO_RECENT
+    if (ui->recent_count) {
+        size_t i;
+        for (i = 0; i < ui->recent_count; ++i) {
+            items[n] = (xxwidgets_menu_item){"File", ui->recent[i], (int)(RETRO_RECENT_ACTION_BASE + i), 1};
+            submenus[n++] = "Recent Files";
+        }
+    }
+#endif
+#ifdef CX_HAS_DISK_IMAGES
+    items[n] = (xxwidgets_menu_item){"File", "Mount Disk Image...", MOUNT, 1}; submenus[n++] = NULL;
+#endif
+    items[n] = (xxwidgets_menu_item){"File", NULL, 0, 0}; submenus[n++] = NULL; /* separator */
+    items[n] = (xxwidgets_menu_item){"File", "Exit", QUIT, 1}; submenus[n++] = NULL;
+    items[n] = (xxwidgets_menu_item){"Emulation", "Restart", RESTART, ui->program.path != NULL}; submenus[n++] = NULL;
+    items[n] = (xxwidgets_menu_item){"Emulation", "Pause", PAUSE, can_pause}; submenus[n++] = NULL;
+    items[n] = (xxwidgets_menu_item){"Tools", "Disassembly", DISASSEMBLY, running}; submenus[n++] = NULL;
+    items[n] = (xxwidgets_menu_item){"Tools", "Trace", TRACE, running}; submenus[n++] = NULL;
+    ui->menu_dirty = 0;
+    return xxwidgets_window_set_menu_ex(ui->window, items, n, submenus) == XXWIDGETS_OK;
+}
+
+/* Load the given program (path is taken over by the guest), remembering it in
+ * the recent list. Shared by the Open dialog and the recent-files menu. */
+static void open_program(retro_window *ui, char *path)
+{
     char *directory = NULL;
 #if !defined(CX_NATIVE_ANDROID) && !defined(CX_RETRO_DOS)
     size_t length = strlen(path);
@@ -309,8 +448,40 @@ static void choose_file(retro_window *ui)
     else directory[length++] = '.';
     directory[length] = '\0';
 #endif
+#ifdef CX_RETRO_RECENT
+    if (!ui->options->smoke) { recent_add(ui, path); ui->menu_dirty = 1; }
+#endif
     start_guest(ui, path, directory);
 }
+
+static void choose_file(retro_window *ui)
+{
+    char *path = NULL;
+    int accepted = 0;
+    release_input(ui);
+    xxwidgets_status dialog = xxwidgets_file_dialog(ui->window, XXWIDGETS_FILE_DIALOG_OPEN,
+                                                   "Open guest program", ui->program.path, &path, &accepted);
+    if (dialog != XXWIDGETS_OK) {
+        status(ui, xxwidgets_status_string(dialog));
+        return;
+    }
+    if (!accepted) return;
+    open_program(ui, path);
+}
+
+#ifdef CX_RETRO_RECENT
+/* Open recent slot index from the File menu. */
+static void open_recent(retro_window *ui, size_t index)
+{
+    char *copy;
+    if (index >= ui->recent_count) return;
+    copy = malloc(strlen(ui->recent[index]) + 1u);
+    if (!copy) { status(ui, "Unable to allocate the recent path"); return; }
+    strcpy(copy, ui->recent[index]);
+    release_input(ui);
+    open_program(ui, copy);
+}
+#endif
 
 static void display_input(xxwidgets_widget *widget, const xxwidgets_display_input *input, void *context)
 {
@@ -397,18 +568,12 @@ static void dispatch(xxwidgets_app *app, const xxwidgets_event *event, void *con
         }
     } else if (event->type == XXWIDGETS_EVENT_CLICK && (event->widget == ui->open || event->widget == ui->restart ||
                                                          event->widget == ui->pause || event->widget == ui->disasm_button ||
-#ifdef CX_HAS_DISK_IMAGES
-                                                         event->widget == ui->mount_button ||
-#endif
                                                          event->widget == ui->trace_button)) {
         if (event->widget == ui->open) ui->action = OPEN;
         if (event->widget == ui->restart) ui->action = RESTART;
         if (event->widget == ui->pause) ui->action = PAUSE;
         if (event->widget == ui->disasm_button) ui->action = DISASSEMBLY;
         if (event->widget == ui->trace_button) ui->action = TRACE;
-#ifdef CX_HAS_DISK_IMAGES
-        if (event->widget == ui->mount_button) ui->action = MOUNT;
-#endif
     } else if (event->type == XXWIDGETS_EVENT_SHORTCUT) {
         ui->action = event->value;
     } else if (ui->disasm) {
@@ -768,6 +933,7 @@ static void update_guest_status(retro_window *ui)
         release_input(ui);
         (void)configure_input(ui);
         xxwidgets_widget_set_enabled(ui->pause, 0);
+        ui->menu_dirty = 1;
         ui->disasm_refresh = 1;
         if (ui->options->disasm_path && !ui->disasm_saved && !disasm_save(ui)) {
             fprintf(stderr, CX_RETRO_NAME ": cannot save the Disassembly view to '%s'\n", ui->options->disasm_path);
@@ -974,6 +1140,43 @@ static void mount_image(retro_window *ui)
 }
 #endif
 
+/* Smoke-test geometry check: the canvas and every toolbar control must sit
+ * inside the client area with no two controls overlapping. Catches layout
+ * regressions such as a control left unplaced at its creation rect. */
+static int smoke_frame(xxwidgets_widget *widget, int cw, int ch, xxwidgets_rect *out)
+{
+    if (xxwidgets_widget_get_native_frame(widget, out) != XXWIDGETS_OK) return 0;
+    return out->width > 0 && out->height > 0 && out->x >= 0 && out->y >= 0 &&
+           out->x + out->width <= cw && out->y + out->height <= ch;
+}
+
+static int smoke_overlap(xxwidgets_rect a, xxwidgets_rect b)
+{
+    return a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+}
+
+static int smoke_check_controls(retro_window *ui)
+{
+    xxwidgets_widget *row[6];
+    xxwidgets_rect frames[6], canvas;
+    int cw, ch;
+    size_t count = 0, i, j;
+    if (xxwidgets_window_get_client_size(ui->window, &cw, &ch) != XXWIDGETS_OK) return 0;
+    if (!smoke_frame(ui->canvas, cw, ch, &canvas) || canvas.width < GUEST_VGA_WIDTH || canvas.height < GUEST_VGA_HEIGHT) return 0;
+    row[count++] = ui->open;
+    row[count++] = ui->restart;
+    row[count++] = ui->pause;
+    row[count++] = ui->disasm_button;
+    row[count++] = ui->trace_button;
+    row[count++] = ui->args_edit;
+    for (i = 0; i < count; ++i)
+        if (!smoke_frame(row[i], cw, ch, &frames[i])) return 0;
+    for (i = 0; i < count; ++i)
+        for (j = i + 1; j < count; ++j)
+            if (smoke_overlap(frames[i], frames[j])) return 0;
+    return 1;
+}
+
 int retro_gui_run(const retro_options *options)
 {
     retro_window ui = {0};
@@ -1007,26 +1210,21 @@ int retro_gui_run(const retro_options *options)
         xxwidgets_widget_create(ui.app, ui.window, XXWIDGETS_BUTTON, "Disassembly", (xxwidgets_rect){34, 0, 12, 1}, &ui.disasm_button) != XXWIDGETS_OK ||
         xxwidgets_widget_create(ui.app, ui.window, XXWIDGETS_BUTTON, "Trace", (xxwidgets_rect){47, 0, 10, 1}, &ui.trace_button) != XXWIDGETS_OK ||
         xxwidgets_widget_create(ui.app, ui.window, XXWIDGETS_LABEL, "Open a guest program", (xxwidgets_rect){1, 28, 70, 1}, &ui.status) != XXWIDGETS_OK) goto done;
-#ifdef CX_HAS_DISK_IMAGES
-    if (xxwidgets_widget_create(ui.app, ui.window, XXWIDGETS_BUTTON, "Mount", (xxwidgets_rect){58, 0, 10, 1}, &ui.mount_button) != XXWIDGETS_OK) goto done;
-#endif
-    {
-        /* Optional command-line arguments passed to the launched program (argv[1..]). */
-        xxwidgets_widget *args_label = NULL;
-        if (xxwidgets_widget_create(ui.app, ui.window, XXWIDGETS_LABEL, "Args:", (xxwidgets_rect){68, 0, 5, 1}, &args_label) != XXWIDGETS_OK ||
-            xxwidgets_widget_create(ui.app, ui.window, XXWIDGETS_EDIT, "", (xxwidgets_rect){73, 0, 11, 1}, &ui.args_edit) != XXWIDGETS_OK) goto done;
-    }
+    /* Optional command-line arguments passed to the launched program (argv[1..]).
+     * Disk-image mounting moved to the File menu (Mount Disk Image...). */
+    if (xxwidgets_widget_create(ui.app, ui.window, XXWIDGETS_LABEL, "Args:", (xxwidgets_rect){58, 0, 5, 1}, &ui.args_label) != XXWIDGETS_OK ||
+        xxwidgets_widget_create(ui.app, ui.window, XXWIDGETS_EDIT, "", (xxwidgets_rect){63, 0, 20, 1}, &ui.args_edit) != XXWIDGETS_OK) goto done;
     int window_width = GUEST_VGA_WIDTH + 2 * MARGIN;
     int window_height = GUEST_VGA_HEIGHT + TOOLBAR_HEIGHT + STATUS_HEIGHT + MARGIN;
     if (xxwidgets_window_set_minimum_frame(ui.window, window_width, window_height) != XXWIDGETS_OK ||
         xxwidgets_widget_set_frame(ui.window, (xxwidgets_rect){0, 0, window_width, window_height}) != XXWIDGETS_OK ||
         setup_shortcuts(&ui) != XXWIDGETS_OK) goto done;
     place(&ui);
-    if (options->smoke) {
-        xxwidgets_rect actual;
-        if (xxwidgets_widget_get_native_frame(ui.canvas, &actual) != XXWIDGETS_OK ||
-            actual.width < GUEST_VGA_WIDTH || actual.height < GUEST_VGA_HEIGHT) goto done;
-    }
+#ifdef CX_RETRO_RECENT
+    if (!options->smoke) recent_load(&ui);
+#endif
+    if (!rebuild_menu(&ui) && options->smoke) goto done;
+    if (options->smoke && !smoke_check_controls(&ui)) goto done;
     xxwidgets_widget_set_enabled(ui.restart, ui.program.path != NULL);
     xxwidgets_widget_set_enabled(ui.pause, 0);
     xxwidgets_widget_set_enabled(ui.disasm_button, 0);
@@ -1094,13 +1292,19 @@ int retro_gui_run(const retro_options *options)
 #ifdef CX_NATIVE_WINDOWS
         if (!script) {
 #endif
+            if (ui.menu_dirty) rebuild_menu(&ui);
             if (action == OPEN) choose_file(&ui);
             if (action == RESTART) start_guest(&ui, NULL, NULL);
             if (action == PAUSE) toggle_pause(&ui);
             if (action == DISASSEMBLY && !disasm_open(&ui)) status(&ui, "Cannot open the Disassembly window");
             if (action == TRACE) toggle_trace(&ui);
+            if (action == QUIT) ui.closed = 1;
 #ifdef CX_HAS_DISK_IMAGES
             if (action == MOUNT) mount_image(&ui);
+#endif
+#ifdef CX_RETRO_RECENT
+            if (action >= RETRO_RECENT_ACTION_BASE && action < RETRO_RECENT_ACTION_BASE + (int)RETRO_RECENT_MAX)
+                open_recent(&ui, (size_t)(action - RETRO_RECENT_ACTION_BASE));
 #endif
 #ifdef CX_NATIVE_WINDOWS
         }
@@ -1185,6 +1389,9 @@ done:
     free(ui.args_text);
 #ifdef CX_HAS_DISK_IMAGES
     for (size_t image_index = 0u; image_index < GUEST_MAX_IMAGE_MOUNTS; ++image_index) free(ui.image_paths[image_index]);
+#endif
+#ifdef CX_RETRO_RECENT
+    for (size_t recent_index = 0u; recent_index < ui.recent_count; ++recent_index) free(ui.recent[recent_index]);
 #endif
     return ui.result;
 }
