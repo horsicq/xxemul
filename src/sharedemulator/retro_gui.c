@@ -75,21 +75,23 @@ typedef struct retro_disasm_page {
  * when the guest (re)starts. */
 typedef struct retro_settings {
     uint32_t cpu_id; /* cdisasm CPU id from xxemul_cpu_catalog; 0 = the image's default */
+    size_t cycles;   /* CPU speed: pacing target in guest instructions/ms; 0 = full speed */
     int adapter;     /* xxemul_video_adapter, or -1 for the machine default (DOS) */
     int sound;       /* PC speaker sound (DOS) */
+    int ram_kib;     /* Conventional memory in KB (DOS); 0 = the 640 KiB default */
 } retro_settings;
 
 /* The modal Options window while it is open: a CPU section for every
  * emulator, Display and Sound sections for DOS. */
-enum { OPTIONS_MAX_CONTROLS = 12, OPTIONS_MAX_CPUS = 64 };
+enum { OPTIONS_MAX_CONTROLS = 20, OPTIONS_MAX_CPUS = 64 };
 typedef struct retro_options_dialog {
     xxwidgets_widget *window, *ok, *cancel;
-    xxwidgets_widget *cpu_combo, *adapter_combo, *sound_check;
+    xxwidgets_widget *cpu_combo, *cycles_combo, *adapter_combo, *sound_check, *ram_combo;
     xxwidgets_widget *controls[OPTIONS_MAX_CONTROLS]; /* every control, for the smoke test */
     size_t control_count;
     const xxemul_cpu_info *cpus; /* borrowed catalog of the guest's family */
     size_t cpu_count;
-    int cpu_index, adapter_index, sound; /* the values shown when it opened */
+    int cpu_index, cycles_index, adapter_index, sound, ram_index; /* the values shown when it opened */
     int done, accepted;
 } retro_options_dialog;
 
@@ -1290,7 +1292,61 @@ static int smoke_check_controls(retro_window *ui)
 
 /* ---------------------------------------------------------------- Options dialog */
 
+/* Options > CPU speed. DOSBox-style pacing target in guest instructions per
+ * millisecond; 0 runs as fast as the host allows (the default, unchanged
+ * behaviour). Honoured by the GUI run loop below, like --cycles on the CLI. */
+static const size_t cycles_values[] = {0u, 100000u, 50000u, 20000u, 10000u, 5000u, 3000u, 1000u};
+static const char *const cycles_labels[] = {"Maximum (full speed)", "100000", "50000", "20000", "10000", "5000", "3000", "1000"};
+enum { CYCLES_COUNT = 8 };
+
+static int cycles_catalog_index(size_t cycles)
+{
+    for (int i = 0; i < CYCLES_COUNT; ++i)
+        if (cycles_values[i] == cycles) return i;
+    return 0;
+}
+
+/* Monotonic millisecond clock and sleep for the GUI run loop's cycle pacing
+ * (a GUI-local copy of the terminal frontend's helpers). */
+static uint64_t retro_gui_now_ms(void)
+{
+#ifdef _WIN32
+    return (uint64_t)GetTickCount64();
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts)) return 0;
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+#endif
+}
+
+static void retro_gui_sleep_ms(unsigned milliseconds)
+{
+    if (!milliseconds) return;
+#ifdef _WIN32
+    Sleep(milliseconds);
+#else
+    struct timespec delay;
+    delay.tv_sec = milliseconds / 1000u;
+    delay.tv_nsec = (long)(milliseconds % 1000u) * 1000000L;
+    nanosleep(&delay, NULL);
+#endif
+}
+
 #ifdef CX_RETRO_DOS
+/* Options > Memory (DOS). Conventional memory the machine reports and makes
+ * available to programs; 0 keeps the 640 KiB default. Smaller sizes help a few
+ * older programs that misbehave with a full 640 KiB free. */
+static const int ram_values[] = {0, 600, 580, 560, 512};
+static const char *const ram_labels[] = {"640 KB (default)", "600 KB", "580 KB", "560 KB", "512 KB"};
+enum { RAM_COUNT = 5 };
+
+static int ram_catalog_index(int kib)
+{
+    for (int i = 0; i < RAM_COUNT; ++i)
+        if (ram_values[i] == kib) return i;
+    return 0;
+}
+
 static const char *const adapter_names[] = {"CGA", "EGA", "VGA"};
 static const int adapter_values[] = {XXEMUL_VIDEO_ADAPTER_CGA, XXEMUL_VIDEO_ADAPTER_EGA, XXEMUL_VIDEO_ADAPTER_VGA};
 enum { ADAPTER_COUNT = 3 };
@@ -1313,7 +1369,18 @@ static void settings_parse(retro_settings *settings, const char *text)
         if (end != text + 4 && !*end && id <= UINT32_MAX) settings->cpu_id = (uint32_t)id;
     } else if (!strncmp(text, "sound=", 6)) {
         if ((text[6] == '0' || text[6] == '1') && !text[7]) settings->sound = text[6] - '0';
+    } else if (!strncmp(text, "cycles=", 7)) {
+        if (!strcmp(text + 7, "max")) settings->cycles = 0u;
+        else {
+            char *end = NULL;
+            unsigned long value = strtoul(text + 7, &end, 10);
+            if (end != text + 7 && !*end) settings->cycles = (size_t)value;
+        }
 #ifdef CX_RETRO_DOS
+    } else if (!strncmp(text, "ram=", 4)) {
+        char *end = NULL;
+        long value = strtol(text + 4, &end, 10);
+        if (end != text + 4 && !*end && value >= 0 && value <= 640) settings->ram_kib = (int)value;
     } else if (!strncmp(text, "adapter=", 8)) {
         for (int i = 0; i < ADAPTER_COUNT; ++i) {
             const char *name = adapter_names[i], *value = text + 8;
@@ -1348,9 +1415,11 @@ static void settings_save(const retro_window *ui)
     file = fopen(path, "w");
     if (!file) return;
     if (ui->settings.cpu_id) fprintf(file, "cpu=%lu\n", (unsigned long)ui->settings.cpu_id);
+    fprintf(file, "cycles=%zu\n", ui->settings.cycles);
 #ifdef CX_RETRO_DOS
     if (adapter_index(ui->settings.adapter) >= 0) fprintf(file, "adapter=%s\n", adapter_names[adapter_index(ui->settings.adapter)]);
     fprintf(file, "sound=%d\n", ui->settings.sound != 0);
+    if (ui->settings.ram_kib > 0) fprintf(file, "ram=%d\n", ui->settings.ram_kib);
 #endif
     fclose(file);
 }
@@ -1388,6 +1457,8 @@ static void settings_to_program(retro_window *ui)
     ui->program.video_adapter_set = adapter_index(ui->settings.adapter) >= 0;
     ui->program.video_adapter = ui->program.video_adapter_set ? ui->settings.adapter : 0;
     ui->program.enable_audio = ui->settings.sound && sound_available(ui);
+    ui->program.conventional_kib_set = ui->settings.ram_kib > 0;
+    ui->program.conventional_kib = (uint16_t)(ui->settings.ram_kib > 0 ? ui->settings.ram_kib : 0);
     guest_unlock(ui);
 #else
     (void)ui;
@@ -1456,6 +1527,13 @@ static int options_build(retro_window *ui, retro_options_dialog *dialog, int hid
     }
     /* A single model, or a backend whose CPU core is not exposed, is shown for information. */
     xxwidgets_widget_set_enabled(dialog->cpu_combo, can_choose && dialog->cpu_count > 1);
+    y += ROW + 4;
+    /* CPU speed (pacing). Applies to every emulator; takes effect live. */
+    dialog->cycles_index = cycles_catalog_index(ui->settings.cycles);
+    if (!options_add(ui, dialog, XXWIDGETS_LABEL, "Speed:", (xxwidgets_rect){INDENT, y, FIELD - INDENT - 8, ROW}, NULL) ||
+        !options_add(ui, dialog, XXWIDGETS_COMBOBOX, "", (xxwidgets_rect){FIELD, y, field_width, ROW}, &dialog->cycles_combo) ||
+        xxwidgets_combobox_set_items(dialog->cycles_combo, cycles_labels, CYCLES_COUNT) != XXWIDGETS_OK ||
+        xxwidgets_widget_set_value(dialog->cycles_combo, dialog->cycles_index) != XXWIDGETS_OK) return 0;
     y += ROW + GAP;
 
 #ifdef CX_RETRO_DOS
@@ -1487,6 +1565,15 @@ static int options_build(retro_window *ui, retro_options_dialog *dialog, int hid
         xxwidgets_widget_set_value(dialog->sound_check, dialog->sound) != XXWIDGETS_OK) return 0;
     xxwidgets_widget_set_enabled(dialog->sound_check, sound_available(ui));
     y += ROW + GAP;
+    /* Memory: conventional RAM the DOS machine offers (<= 640 KiB). */
+    dialog->ram_index = ram_catalog_index(ui->settings.ram_kib);
+    if (!options_add(ui, dialog, XXWIDGETS_LABEL, "Memory", (xxwidgets_rect){LEFT, y, WIDTH - 2 * LEFT, TITLE}, NULL)) return 0;
+    y += TITLE + 4;
+    if (!options_add(ui, dialog, XXWIDGETS_LABEL, "Conventional:", (xxwidgets_rect){INDENT, y, FIELD - INDENT - 8, ROW}, NULL) ||
+        !options_add(ui, dialog, XXWIDGETS_COMBOBOX, "", (xxwidgets_rect){FIELD, y, field_width, ROW}, &dialog->ram_combo) ||
+        xxwidgets_combobox_set_items(dialog->ram_combo, ram_labels, RAM_COUNT) != XXWIDGETS_OK ||
+        xxwidgets_widget_set_value(dialog->ram_combo, dialog->ram_index) != XXWIDGETS_OK) return 0;
+    y += ROW + GAP;
 #endif
 
     if (!options_add(ui, dialog, XXWIDGETS_LABEL, "Changes restart the running program.", (xxwidgets_rect){LEFT, y, WIDTH - 2 * LEFT, TITLE}, NULL)) return 0;
@@ -1500,12 +1587,18 @@ static int options_build(retro_window *ui, retro_options_dialog *dialog, int hid
 
 /* Take over what OK accepted; a changed setting restarts the guest, the only
  * point where a CPU model, a display adapter or the sound device can change. */
-static void options_accept(retro_window *ui, const retro_options_dialog *dialog, int cpu_index, int adapter, int sound)
+static void options_accept(retro_window *ui, const retro_options_dialog *dialog, int cpu_index, int cycles_index,
+                           int adapter, int sound, int ram)
 {
-    int changed = 0;
+    int changed = 0;      /* needs a guest restart (CPU, adapter, sound, RAM). */
+    int soft_changed = 0; /* persisted but applied live (CPU speed). */
     if (cpu_index >= 0 && (size_t)cpu_index < dialog->cpu_count && cpu_index != dialog->cpu_index) {
         ui->settings.cpu_id = dialog->cpus[cpu_index].cpu_id;
         changed = 1;
+    }
+    if (cycles_index >= 0 && cycles_index < CYCLES_COUNT && cycles_values[cycles_index] != ui->settings.cycles) {
+        ui->settings.cycles = cycles_values[cycles_index];
+        soft_changed = 1;
     }
 #ifdef CX_RETRO_DOS
     if (adapter >= 0 && adapter < ADAPTER_COUNT && adapter != dialog->adapter_index) {
@@ -1516,14 +1609,20 @@ static void options_accept(retro_window *ui, const retro_options_dialog *dialog,
         ui->settings.sound = sound != 0;
         changed = 1;
     }
+    if (ram >= 0 && ram < RAM_COUNT && ram_values[ram] != ui->settings.ram_kib) {
+        ui->settings.ram_kib = ram_values[ram];
+        changed = 1;
+    }
 #else
     (void)adapter;
     (void)sound;
+    (void)ram;
 #endif
-    if (!changed) return;
+    if (!changed && !soft_changed) return;
 #ifdef CX_RETRO_RECENT
     if (!ui->options->smoke) settings_save(ui);
 #endif
+    if (!changed) return; /* CPU speed alone: the run loop reads it live, no restart. */
     settings_to_program(ui);
     if (ui->program.path) start_guest(ui, NULL, NULL);
     else status(ui, "The new options apply when a program is opened");
@@ -1541,7 +1640,7 @@ static void options_destroy(retro_window *ui, retro_options_dialog *dialog, int 
 static int options_dialog(retro_window *ui)
 {
     retro_options_dialog dialog = {0};
-    int cpu_index = -1, adapter = -1, sound = 0, modal = 0, ok;
+    int cpu_index = -1, cycles_index = -1, adapter = -1, sound = 0, ram = -1, modal = 0, ok;
     release_input(ui);
     ui->dialog = &dialog;
     ok = options_build(ui, &dialog, 0) &&
@@ -1553,12 +1652,14 @@ static int options_dialog(retro_window *ui)
     }
     if (ok && dialog.accepted) {
         (void)xxwidgets_widget_get_value(dialog.cpu_combo, &cpu_index);
+        if (dialog.cycles_combo) (void)xxwidgets_widget_get_value(dialog.cycles_combo, &cycles_index);
         if (dialog.adapter_combo) (void)xxwidgets_widget_get_value(dialog.adapter_combo, &adapter);
         if (dialog.sound_check) (void)xxwidgets_widget_get_value(dialog.sound_check, &sound);
+        if (dialog.ram_combo) (void)xxwidgets_widget_get_value(dialog.ram_combo, &ram);
     }
     options_destroy(ui, &dialog, modal);
     if (!ok) status(ui, "Cannot show the Options window");
-    else if (dialog.accepted) options_accept(ui, &dialog, cpu_index, adapter, sound);
+    else if (dialog.accepted) options_accept(ui, &dialog, cpu_index, cycles_index, adapter, sound, ram);
     return ok;
 }
 
@@ -1575,8 +1676,12 @@ static int smoke_check_options(retro_window *ui)
     retro_options_dialog dialog = {0};
     xxwidgets_rect frames[OPTIONS_MAX_CONTROLS];
     const char *script = getenv("CX_RETRO_SMOKE_OPTIONS");
-    retro_settings wanted = {0, -1, -1};
-    int cw = 0, ch = 0, cpu_index = -1, adapter = -1, sound = 0, modal = 0, accept = 0, list = 0, ok;
+    retro_settings wanted = {0};
+    int cw = 0, ch = 0, cpu_index = -1, cycles_index = -1, adapter = -1, sound = 0, ram = -1, modal = 0, accept = 0, list = 0, ok;
+    wanted.cycles = (size_t)-1; /* sentinel: the script did not request a CPU speed */
+    wanted.adapter = -1;
+    wanted.sound = -1;
+    wanted.ram_kib = -1;
     ui->dialog = &dialog;
     ok = options_build(ui, &dialog, 1) &&
          (modal = xxwidgets_window_set_modality(dialog.window, ui->window, XXWIDGETS_WINDOW_MODAL) == XXWIDGETS_OK) &&
@@ -1593,13 +1698,19 @@ static int smoke_check_options(retro_window *ui)
 #ifdef CX_RETRO_GUEST_CPU
     if (ui->guest) ok = ok && dialog.cpu_index >= 0;
 #endif
+    /* CPU speed: present in every emulator, the full catalog, preselected. */
+    ok = ok && dialog.cycles_combo &&
+         xxwidgets_combobox_count(dialog.cycles_combo) == (size_t)CYCLES_COUNT &&
+         xxwidgets_widget_get_value(dialog.cycles_combo, &cycles_index) == XXWIDGETS_OK && cycles_index == dialog.cycles_index;
 #ifdef CX_RETRO_DOS
-    ok = ok && dialog.adapter_combo && dialog.sound_check && dialog.cpu_count > 1u &&
+    ok = ok && dialog.adapter_combo && dialog.sound_check && dialog.ram_combo && dialog.cpu_count > 1u &&
          xxwidgets_combobox_count(dialog.adapter_combo) == (size_t)ADAPTER_COUNT &&
          xxwidgets_widget_get_value(dialog.adapter_combo, &adapter) == XXWIDGETS_OK && adapter == dialog.adapter_index && adapter >= 0 &&
-         xxwidgets_widget_get_value(dialog.sound_check, &sound) == XXWIDGETS_OK && sound == dialog.sound;
+         xxwidgets_widget_get_value(dialog.sound_check, &sound) == XXWIDGETS_OK && sound == dialog.sound &&
+         xxwidgets_combobox_count(dialog.ram_combo) == (size_t)RAM_COUNT &&
+         xxwidgets_widget_get_value(dialog.ram_combo, &ram) == XXWIDGETS_OK && ram == dialog.ram_index;
 #else
-    ok = ok && !dialog.adapter_combo && !dialog.sound_check;
+    ok = ok && !dialog.adapter_combo && !dialog.sound_check && !dialog.ram_combo;
 #endif
     if (ok && script) {
         char text[256], *token = text;
@@ -1616,9 +1727,11 @@ static int smoke_check_options(retro_window *ui)
             fprintf(stderr, "Options dialog: %d x %d, %zu controls\n", cw, ch, dialog.control_count);
             for (size_t i = 0; i < dialog.cpu_count; ++i)
                 fprintf(stderr, "  CPU %s%s (cpu=%lu)\n", (int)i == dialog.cpu_index ? "* " : "  ", dialog.cpus[i].name, (unsigned long)dialog.cpus[i].cpu_id);
+            fprintf(stderr, "  CPU speed: %s\n", cycles_labels[dialog.cycles_index]);
 #ifdef CX_RETRO_DOS
             for (int i = 0; i < ADAPTER_COUNT; ++i) fprintf(stderr, "  Adapter %s%s\n", i == dialog.adapter_index ? "* " : "  ", adapter_names[i]);
             fprintf(stderr, "  PC speaker sound: %s%s\n", dialog.sound ? "on" : "off", sound_available(ui) ? "" : " (no audio device in a smoke test)");
+            fprintf(stderr, "  Conventional memory: %s\n", ram_labels[dialog.ram_index]);
 #endif
         }
         if (wanted.cpu_id) {
@@ -1626,6 +1739,10 @@ static int smoke_check_options(retro_window *ui)
             for (size_t i = 0; i < dialog.cpu_count; ++i)
                 if (dialog.cpus[i].cpu_id == wanted.cpu_id) index = (int)i;
             ok = index >= 0 && xxwidgets_widget_set_value(dialog.cpu_combo, index) == XXWIDGETS_OK;
+            accept = 1;
+        }
+        if (ok && wanted.cycles != (size_t)-1) {
+            ok = xxwidgets_widget_set_value(dialog.cycles_combo, cycles_catalog_index(wanted.cycles)) == XXWIDGETS_OK;
             accept = 1;
         }
 #ifdef CX_RETRO_DOS
@@ -1637,16 +1754,22 @@ static int smoke_check_options(retro_window *ui)
             ok = xxwidgets_widget_set_value(dialog.sound_check, wanted.sound) == XXWIDGETS_OK;
             accept = 1;
         }
+        if (ok && wanted.ram_kib >= 0) {
+            ok = xxwidgets_widget_set_value(dialog.ram_combo, ram_catalog_index(wanted.ram_kib)) == XXWIDGETS_OK;
+            accept = 1;
+        }
 #endif
         if (ok && accept) {
             ok = xxwidgets_widget_get_value(dialog.cpu_combo, &cpu_index) == XXWIDGETS_OK;
+            if (ok && dialog.cycles_combo) ok = xxwidgets_widget_get_value(dialog.cycles_combo, &cycles_index) == XXWIDGETS_OK;
             if (ok && dialog.adapter_combo) ok = xxwidgets_widget_get_value(dialog.adapter_combo, &adapter) == XXWIDGETS_OK;
             if (ok && dialog.sound_check) ok = xxwidgets_widget_get_value(dialog.sound_check, &sound) == XXWIDGETS_OK;
+            if (ok && dialog.ram_combo) ok = xxwidgets_widget_get_value(dialog.ram_combo, &ram) == XXWIDGETS_OK;
         }
     }
     options_destroy(ui, &dialog, modal);
     if (ok && accept) {
-        options_accept(ui, &dialog, cpu_index, adapter, sound);
+        options_accept(ui, &dialog, cpu_index, cycles_index, adapter, sound, ram);
         if (list) {
 #ifdef CX_RETRO_GUEST_CPU
             xxemul *cpu = ui->guest ? guest_cpu(ui->guest) : NULL;
@@ -1777,6 +1900,11 @@ int retro_gui_run(const retro_options *options)
         xxwidgets_widget_set_enabled(ui.pause, 0);
     }
 #endif
+    /* Options > CPU speed (ui.settings.cycles): DOSBox-style pacing of the UI
+     * thread's guest run. 0 (the default) leaves the run loop unthrottled. */
+    const unsigned pace_slice_ms = 10u;
+    uint64_t pace_slice_start = 0u;
+    size_t pace_budget = 0u;
     while (!ui.closed) {
         if (xxwidgets_app_poll(ui.app, 16) != XXWIDGETS_OK) {
             ui.result = 2;
@@ -1817,9 +1945,24 @@ int retro_gui_run(const retro_options *options)
 #endif
         /* The audio worker runs the guest while it makes sound; else this thread does. */
         if (!worker_runs_guest(&ui) && ui.guest && !ui.paused && ui.state <= GUEST_WAITING) {
+            size_t pace_batch = RETRO_BATCH;
+            /* Throttle to ui.settings.cycles guest instructions per millisecond,
+             * sleeping out each slice. cycles == 0 keeps the old full-speed path. */
+            if (ui.settings.cycles && ui.state == GUEST_RUNNING) {
+                uint64_t now = retro_gui_now_ms();
+                if (!pace_slice_start) { pace_slice_start = now; pace_budget = ui.settings.cycles * pace_slice_ms; }
+                if (pace_budget == 0u) {
+                    uint64_t slice_end = pace_slice_start + pace_slice_ms;
+                    if (now < slice_end) retro_gui_sleep_ms((unsigned)(slice_end - now));
+                    pace_slice_start = retro_gui_now_ms();
+                    pace_budget = ui.settings.cycles * pace_slice_ms;
+                }
+                if (pace_budget < pace_batch) pace_batch = pace_budget;
+            }
             guest_lock(&ui);
-            (void)advance_guest(&ui, guest_batch(&ui, RETRO_BATCH));
+            uint64_t ran = advance_guest(&ui, guest_batch(&ui, pace_batch));
             guest_unlock(&ui);
+            if (ui.settings.cycles) pace_budget -= (size_t)ran < pace_budget ? (size_t)ran : pace_budget;
         }
         update_guest_status(&ui);
         if (ui.disasm_close) disasm_close(&ui);

@@ -66,6 +66,13 @@ int xxemul_load_msdos_exe(xxemul *emulator, const uint8_t *image, size_t image_s
     uint32_t stack_address;
     uint16_t load_segment = (uint16_t)(emulator->psp_segment + 0x10u);
     uint32_t load_address = (uint32_t)load_segment << 4;
+    /* Conventional-memory top: the machine profile's RAM size (KiB -> paragraphs),
+     * clamped to the 0xa000 video boundary. The default 640 KiB keeps 0xa000 /
+     * 0xa0000 exactly, so the arena layout is unchanged unless the user lowers it. */
+    uint16_t conv_seg = (uint16_t)(emulator->machine_profile.conventional_kib && emulator->machine_profile.conventional_kib <= 640u
+                                       ? emulator->machine_profile.conventional_kib * 64u
+                                       : XXEMUL_DOS_CONVENTIONAL_END_SEGMENT);
+    uint32_t conv_byte = (uint32_t)conv_seg << 4;
     int valid = 0;
 
     xx_msdos_init(&msdos, io, 0);
@@ -114,16 +121,16 @@ int xxemul_load_msdos_exe(xxemul *emulator, const uint8_t *image, size_t image_s
     body_size = declared_size - header_size;
     present_body_size = resident_end - header_size;
     if (present_body_size < body_size && (size_t)xx_msdos_get_cs(&msdos) * 16u + xx_msdos_get_ip(&msdos) >= present_body_size) goto done;
-    if (body_size == 0u || load_address + body_size > XXEMUL_DOS_CONVENTIONAL_END ||
-        ((uint32_t)xx_msdos_get_minalloc(&msdos) << 4) > XXEMUL_DOS_CONVENTIONAL_END - load_address - body_size) {
+    if (body_size == 0u || load_address + body_size > conv_byte ||
+        ((uint32_t)xx_msdos_get_minalloc(&msdos) << 4) > conv_byte - load_address - body_size) {
         goto done;
     }
     body_paragraphs = (body_size + 15u) / 16u;
     block_end = (uint32_t)load_segment + (uint32_t)body_paragraphs;
-    if (block_end > XXEMUL_DOS_CONVENTIONAL_END_SEGMENT) {
+    if (block_end > conv_seg) {
         goto done;
     }
-    available_extra = XXEMUL_DOS_CONVENTIONAL_END_SEGMENT - block_end;
+    available_extra = conv_seg - block_end;
     if (xx_msdos_get_minalloc(&msdos) > available_extra) {
         goto done;
     }
@@ -138,7 +145,7 @@ int xxemul_load_msdos_exe(xxemul *emulator, const uint8_t *image, size_t image_s
     /* /HIGH allocates the largest DOS block, keeps the PSP at the low
      * end, and puts the resident image against the upper boundary. */
     if (xx_msdos_get_minalloc(&msdos) == 0u && xx_msdos_get_maxalloc(&msdos) == 0u) {
-        block_end = XXEMUL_DOS_CONVENTIONAL_END_SEGMENT;
+        block_end = conv_seg;
         if (!fixed_base) {
             load_segment = (uint16_t)(block_end - body_paragraphs);
             load_address = (uint32_t)load_segment << 4;
@@ -170,8 +177,8 @@ int xxemul_load_msdos_exe(xxemul *emulator, const uint8_t *image, size_t image_s
     stack_address = stack_base + (uint16_t)emulator->x86.gpr[XXEMUL_X86_RSP];
     /* SP can point just past conventional memory: a descending stack's
      * first PUSH accesses the preceding word. SS itself must remain inside. */
-    if (xxemul_dos_linear(emulator->x86.segment[XXEMUL_X86_CS], (uint16_t)emulator->x86.ip) >= XXEMUL_DOS_CONVENTIONAL_END || stack_base >= XXEMUL_DOS_CONVENTIONAL_END ||
-        stack_address > XXEMUL_DOS_CONVENTIONAL_END) {
+    if (xxemul_dos_linear(emulator->x86.segment[XXEMUL_X86_CS], (uint16_t)emulator->x86.ip) >= conv_byte || stack_base >= conv_byte ||
+        stack_address > conv_byte) {
         goto done;
     }
     {
@@ -181,12 +188,12 @@ int xxemul_load_msdos_exe(xxemul *emulator, const uint8_t *image, size_t image_s
 
         psp[2] = (uint8_t)block_end;
         psp[3] = (uint8_t)(block_end >> 8);
-        mcb[0] = block_end == XXEMUL_DOS_CONVENTIONAL_END_SEGMENT ? 'Z' : 'M';
+        mcb[0] = block_end == conv_seg ? 'Z' : 'M';
         mcb[3] = (uint8_t)block_size;
         mcb[4] = (uint8_t)(block_size >> 8);
-        if (block_end < XXEMUL_DOS_CONVENTIONAL_END_SEGMENT) {
+        if (block_end < conv_seg) {
             uint8_t *free_mcb = emulator->region_data + (block_end << 4);
-            uint16_t free_size = (uint16_t)(XXEMUL_DOS_CONVENTIONAL_END_SEGMENT - block_end - 1u);
+            uint16_t free_size = (uint16_t)(conv_seg - block_end - 1u);
 
             free_mcb[0] = 'Z';
             free_mcb[1] = 0u;

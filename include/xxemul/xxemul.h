@@ -410,6 +410,10 @@ XXEMUL_API xxemul *xxemul_create_image_file_at(xxemul_image_format format, const
 XXEMUL_API xxemul *xxemul_create_dos(xxemul_dos_format format, const void *image, size_t image_size, xxemul_status *status);
 /** Reads a COM or MZ file through xxfclib's file device. */
 XXEMUL_API xxemul *xxemul_create_dos_file(xxemul_dos_format format, const char *path, xxemul_status *status);
+/** Reads a COM or MZ file at a chosen load address with a chosen conventional-memory
+ * size (conventional_kib in KiB; 0 keeps the 640 KiB default). */
+XXEMUL_API xxemul *xxemul_create_dos_file_at(xxemul_dos_format format, const char *path, uint64_t image_base,
+                                             uint16_t conventional_kib, xxemul_status *status);
 /** Initialize guest OS services for a loaded PE, ELF, DOS, Amiga Hunk, or ARM64/arm64e Mach-O image.
  * argv includes argv[0]; host file access is confined to working_directory.
  * Amiga Hunk starts a CLI process with an 8 KiB stack, newline-terminated

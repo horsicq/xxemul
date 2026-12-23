@@ -494,7 +494,8 @@ xxemul *xxemul_load_macho(xxemul_image_format format, const uint8_t *image, size
 int xxemul_load_com(xxemul *emulator, const uint8_t *image, size_t image_size, xx_io_device *io);
 int xxemul_dos_is_ne_family_executable(const uint8_t *image, size_t image_size, size_t ne_offset);
 int xxemul_load_msdos_exe(xxemul *emulator, const uint8_t *image, size_t image_size, xx_io_device *io, int fixed_base);
-xxemul *xxemul_create_dos_at(xxemul_dos_format format, const void *image, size_t image_size, uint64_t image_base, xxemul_status *status);
+xxemul *xxemul_create_dos_at(xxemul_dos_format format, const void *image, size_t image_size, uint64_t image_base,
+                             uint16_t conventional_kib, xxemul_status *status);
 
 xxemul_status xxemul_msdos_interrupt(xxemul *emulator, uint8_t vector);
 xxemul_status xxemul_bios_interrupt(xxemul *emulator, uint8_t vector);

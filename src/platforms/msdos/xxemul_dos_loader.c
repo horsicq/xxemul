@@ -37,11 +37,23 @@ uint32_t xxemul_dos_guest_address(xxemul *emulator, uint16_t segment, uint16_t o
     return xxemul_dos_physical(emulator, segment, offset);
 }
 
+/* Conventional-memory top in paragraphs: the machine profile's RAM size
+ * (KiB -> paragraphs), clamped to the 0xa000 video boundary. The default
+ * 640 KiB yields exactly 0xa000, so the memory layout is unchanged unless the
+ * user chooses a smaller size in the Options dialog. */
+static uint16_t xxemul_dos_conventional_end(const xxemul *emulator)
+{
+    uint32_t kib = emulator->machine_profile.conventional_kib;
+    uint32_t end = (kib && kib <= 640u) ? kib * 64u : XXEMUL_DOS_CONVENTIONAL_END;
+    return (uint16_t)(end > XXEMUL_DOS_CONVENTIONAL_END ? XXEMUL_DOS_CONVENTIONAL_END : end);
+}
+
 static void xxemul_dos_make_psp(xxemul *emulator)
 {
+    uint16_t conventional_end = xxemul_dos_conventional_end(emulator);
     uint8_t *psp = emulator->region_data + xxemul_dos_linear(emulator->psp_segment, 0u);
     uint8_t *mcb = emulator->region_data + xxemul_dos_linear((uint16_t)(emulator->psp_segment - 1u), 0u);
-    uint16_t block_size = (uint16_t)(XXEMUL_DOS_CONVENTIONAL_END - emulator->psp_segment);
+    uint16_t block_size = (uint16_t)(conventional_end - emulator->psp_segment);
 
     mcb[0] = 'Z';
     mcb[1] = (uint8_t)emulator->psp_segment;
@@ -50,8 +62,8 @@ static void xxemul_dos_make_psp(xxemul *emulator)
     mcb[4] = (uint8_t)(block_size >> 8);
     psp[0] = 0xcdu;
     psp[1] = 0x20u;
-    psp[2] = 0u;
-    psp[3] = (uint8_t)(XXEMUL_DOS_CONVENTIONAL_END >> 8);
+    psp[2] = (uint8_t)conventional_end;
+    psp[3] = (uint8_t)(conventional_end >> 8);
     /* The parent is a command shell PSP, as under COMMAND.COM: its own parent field points to itself.
      * Borland's RTM.EXE tells "started by a stub" from "started from the prompt" by this. */
     {
@@ -59,7 +71,8 @@ static void xxemul_dos_make_psp(xxemul *emulator)
         memset(shell, 0, 0x100u);
         shell[0] = 0xcdu;
         shell[1] = 0x20u;
-        shell[3] = (uint8_t)(XXEMUL_DOS_CONVENTIONAL_END >> 8);
+        shell[2] = (uint8_t)conventional_end;
+        shell[3] = (uint8_t)(conventional_end >> 8);
         shell[0x16] = (uint8_t)XXEMUL_DOS_SHELL_PSP_SEGMENT;
         shell[0x17] = (uint8_t)(XXEMUL_DOS_SHELL_PSP_SEGMENT >> 8);
         memset(shell + 0x18u, 0xffu, 20u);
@@ -85,7 +98,8 @@ static void xxemul_dos_make_psp(xxemul *emulator)
     psp[0x81] = 0x0du;
 }
 
-xxemul *xxemul_create_dos_at(xxemul_dos_format format, const void *image, size_t image_size, uint64_t image_base, xxemul_status *status)
+xxemul *xxemul_create_dos_at(xxemul_dos_format format, const void *image, size_t image_size, uint64_t image_base,
+                             uint16_t conventional_kib, xxemul_status *status)
 {
     xx_io_device *io;
     xxemul *emulator;
@@ -120,6 +134,11 @@ xxemul *xxemul_create_dos_at(xxemul_dos_format format, const void *image, size_t
     }
     emulator->dos_mode = 1;
     emulator->dos_exe_rules = dos_rules;
+    /* Options > Memory: cap conventional RAM below the 640 KiB default so a few
+     * programs that misbehave with a full 640 KiB free run. Out-of-range (incl.
+     * 0) keeps the default, which lays out memory exactly as before. */
+    if (conventional_kib >= 64u && conventional_kib <= 640u)
+        emulator->machine_profile.conventional_kib = conventional_kib;
     emulator->psp_segment = image_base ? (uint16_t)((image_base >> 4) - 0x10u) : XXEMUL_DOS_PSP_SEGMENT;
     emulator->dos_dta_segment = emulator->psp_segment;
     emulator->dos_dta_selector = 0u;

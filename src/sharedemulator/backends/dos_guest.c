@@ -64,9 +64,13 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
         if (error && error_size) snprintf(error, error_size, "Out of memory");
         return NULL;
     }
-    /* MZ programs load as MS-DOS loads them, a bound or extender file included. */
-    machine->emulator = xxemul_create_image_file_at(format == XXEMUL_IMAGE_MZ ? XXEMUL_IMAGE_DOS_EXE : format, options->path, options->load_address,
-                                                    &status);
+    /* MZ programs load as MS-DOS loads them, a bound or extender file included.
+     * The DOS-specific loader threads the Options > Memory conventional size. */
+    {
+        xxemul_dos_format dos_format = format == XXEMUL_IMAGE_COM ? XXEMUL_DOS_COM : XXEMUL_DOS_EXE;
+        uint16_t conventional_kib = options->conventional_kib_set ? options->conventional_kib : 0u;
+        machine->emulator = xxemul_create_dos_file_at(dos_format, options->path, options->load_address, conventional_kib, &status);
+    }
     if (!machine->emulator) {
         if (error && error_size) snprintf(error, error_size, "Cannot load '%s' as %s. %s", options->path,
                                          format == XXEMUL_IMAGE_COM ? "COM" : "MZ", xxemul_status_string(status));
@@ -177,13 +181,17 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
     if (status == XXEMUL_STATUS_OK && (options->echo_printer || options->echo_serial)) {
         status = xxemul_set_port_echo(machine->emulator, options->echo_serial, options->echo_printer);
     }
-    if (status == XXEMUL_STATUS_OK && options->serial_stdin > 0) {
-        /* Make sure the COM port picked for stdin actually exists (default is COM1 + COM2),
-           so --serial-stdin 3 / 4 presents COM3 / COM4 to the guest. */
+    if (status == XXEMUL_STATUS_OK && (options->serial_stdin > 0 || options->serial_ports_min > 0)) {
+        /* Make sure every COM port the command line asks for actually exists
+           (default is COM1 + COM2): the stdin fan-out ports (serial_stdin is a
+           bitmask, bit N = COM(N+1)) and the transmit-echo ports (serial_ports_min,
+           e.g. --serial 3,4 -> COM4). Bump the count to the highest of either. */
+        unsigned mask = (unsigned)options->serial_stdin, highest = (unsigned)options->serial_ports_min, com;
         unsigned serial_count = 0u, parallel_count = 0u;
+        for (com = 0u; com < 4u; ++com) if (mask & (1u << com)) { if (com + 1u > highest) highest = com + 1u; }
         xxemul_get_ports(machine->emulator, &serial_count, &parallel_count);
-        if ((unsigned)options->serial_stdin > serial_count)
-            status = xxemul_set_ports(machine->emulator, (unsigned)options->serial_stdin, parallel_count);
+        if (highest > serial_count)
+            status = xxemul_set_ports(machine->emulator, highest, parallel_count);
     }
     if (status == XXEMUL_STATUS_OK && options->enable_audio) {
         status = xxemul_dos_set_clock_quantum(machine->emulator, GUEST_DOS_AUDIO_CLOCKS_PER_INSTRUCTION);

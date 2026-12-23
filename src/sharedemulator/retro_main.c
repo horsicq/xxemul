@@ -198,8 +198,8 @@ static void usage(void)
     puts("  --volume-serial H  Set the 32-bit disk serial (hex)");
     puts("  --disk-free MIB  Report a fixed, all-free disk of MIB megabytes (INT 21h 36h)");
     puts("  --printer        Echo LPT output (INT 17h) to stdout");
-    puts("  --serial         Echo COM output (INT 14h) to stdout");
-    puts("  --serial-stdin [N]  Feed host stdin into COM N's receive FIFO (default COM1)");
+    puts("  --serial [LIST]  Echo COM transmit to stdout; a list (e.g. 3,4) also enables those ports");
+    puts("  --serial-stdin [LIST]  Feed host stdin into COM receive FIFOs (e.g. 2 or 3,4; default COM1)");
 #endif
 }
 
@@ -294,13 +294,40 @@ static int start(int argc, const char *const *argv)
         }
         if (strcmp(argument, "--serial") == 0) {
             options.guest.echo_serial = 1;
+            /* Optional COM list 1-4 echoes transmit on those ports, bringing
+               higher ports into existence (e.g. --serial 3,4 -> COM3/COM4 TX). */
+            if (index < argc) {
+                const char *spec = argv[index];
+                unsigned highest = 0u;
+                int ok = 1;
+                size_t i;
+                for (i = 0u; spec[i]; ++i) {
+                    if (spec[i] >= '1' && spec[i] <= '4') {
+                        unsigned port = (unsigned)(spec[i] - '0');
+                        if (port > highest) highest = port;
+                    } else if (spec[i] == ',' || spec[i] == '+') continue;
+                    else { ok = 0; break; }
+                }
+                if (ok && highest) { options.guest.serial_ports_min = (int)highest; ++index; }
+            }
             continue;
         }
         if (strcmp(argument, "--serial-stdin") == 0) {
-            options.guest.serial_stdin = 1; /* Default COM1. */
-            /* Optional COM number 1-4 selects the port (e.g. --serial-stdin 2). */
-            if (index < argc && argv[index][0] >= '1' && argv[index][0] <= '4' && argv[index][1] == '\0')
-                options.guest.serial_stdin = argv[index++][0] - '0';
+            options.guest.serial_stdin = 1; /* Default COM1 (bit 0). */
+            /* Optional COM list 1-4 selects the ports as a bitmask; several ports
+               fan one stdin out at once, e.g. --serial-stdin 2 or --serial-stdin 3,4. */
+            if (index < argc) {
+                const char *spec = argv[index];
+                unsigned mask = 0u;
+                int ok = 1;
+                size_t i;
+                for (i = 0u; spec[i]; ++i) {
+                    if (spec[i] >= '1' && spec[i] <= '4') mask |= 1u << (unsigned)(spec[i] - '1');
+                    else if (spec[i] == ',' || spec[i] == '+') continue;
+                    else { ok = 0; break; }
+                }
+                if (ok && mask) { options.guest.serial_stdin = (int)mask; ++index; }
+            }
             continue;
         }
 #endif

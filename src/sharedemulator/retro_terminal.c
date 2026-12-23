@@ -440,6 +440,9 @@ int retro_terminal_run(const retro_options *options)
 #endif
 
     int pending = 0;
+#if defined(CX_RETRO_DOS)
+    unsigned serial_deliver = 0u; /* COM ports still awaiting the current stdin byte. */
+#endif
     uint8_t ascii = 0, scan = 0;
     /* DOSBox-style pacing: run at most (cycles * slice) instructions per time
      * slice, then sleep out the rest of the slice. 0 cycles disables it. */
@@ -473,10 +476,20 @@ int retro_terminal_run(const retro_options *options)
 #endif
 #if defined(CX_RETRO_DOS)
             if (program.serial_stdin) {
-                /* Route host stdin to the selected COM port's receive FIFO (1-based). */
+                /* Fan host stdin into every selected COM port's receive FIFO
+                   (serial_stdin is a bitmask, bit N = COM(N+1)). A fresh byte
+                   targets all selected ports; serial_deliver tracks the ports
+                   that have not taken this byte yet, so a full FIFO on one port
+                   never duplicates the byte on another. */
                 xxemul *cpu = guest_cpu(guest);
-                unsigned com = (unsigned)(program.serial_stdin - 1);
-                pending = cpu ? xxemul_serial_input(cpu, com, &ascii, 1u) == 0u : 0;
+                unsigned com;
+                if (!pending) serial_deliver = (unsigned)program.serial_stdin;
+                for (com = 0u; cpu && com < 4u; ++com) {
+                    if ((serial_deliver & (1u << com)) &&
+                        xxemul_serial_input(cpu, com, &ascii, 1u) != 0u)
+                        serial_deliver &= ~(1u << com);
+                }
+                pending = cpu ? (serial_deliver != 0u) : 0;
             } else
 #endif
             {

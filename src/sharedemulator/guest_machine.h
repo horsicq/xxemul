@@ -129,11 +129,14 @@ typedef struct guest_options {
     uint32_t volume_serial;   /* 32-bit volume serial, when set. */
     uint64_t disk_bytes;      /* 0 = report real capacity; else a fixed, all-free disk. */
     int echo_printer;         /* Echo LPT (INT 17h) output to stdout. */
-    int echo_serial;          /* Echo COM (INT 14h) output to stdout. */
-    int serial_stdin;         /* Feed host stdin into this COM port's receive FIFO (1-based; 0 = off). */
+    int echo_serial;          /* Echo COM (INT 14h / UART THR) transmit to stdout. */
+    int serial_ports_min;     /* Ensure at least this many COM ports exist (e.g. --serial 3,4 -> COM3/COM4). */
+    int serial_stdin;         /* Fan host stdin into COM receive FIFOs: bitmask, bit N = COM(N+1); 0 = off. */
     int enable_audio;
     int video_adapter_set;    /* Nonzero when video_adapter overrides the machine profile. */
     int video_adapter;        /* xxemul_video_adapter reported to the guest, when set. */
+    int conventional_kib_set; /* Nonzero when conventional_kib overrides the 640 KiB default. */
+    uint16_t conventional_kib;/* Conventional memory in KiB (<= 640) reported and offered, when set. */
 #endif
 #if defined(CX_RETRO_DOS) || defined(CX_NATIVE_OS2) || defined(CX_RETRO_UNIVERSAL)
     const char *environment[32];
