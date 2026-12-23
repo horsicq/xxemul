@@ -254,6 +254,15 @@ void xxemul_dos_files_state_discard(void *prepared);
 /* Remember the host path of the raw floppy image attached to drive 0 (A) or 1 (B). */
 void xxemul_dos_files_note_floppy(struct xxemul *emulator, unsigned drive, const char *path);
 
+/* Linux/FreeBSD ELF process (xxemul_linux.c): descriptors with their file
+ * content, mappings, the pending execve record, the FAT image mount and the ELF
+ * loader cursor. The process object is restored in place: its address is kept. */
+xxemul_status xxemul_linux_state_save(struct xxemul *emulator, xxemul_state_buffer *out, char *error, size_t error_size);
+xxemul_status xxemul_linux_state_prepare(struct xxemul *emulator, const uint8_t *data, size_t size, void **prepared,
+                                         char *error, size_t error_size);
+void xxemul_linux_state_commit(struct xxemul *emulator, void *prepared);
+void xxemul_linux_state_discard(void *prepared);
+
 /* EGA/VGA planar video memory (xxemul_display.c): its byte size, for the blob. */
 size_t xxemul_vga_planar_state_size(void);
 

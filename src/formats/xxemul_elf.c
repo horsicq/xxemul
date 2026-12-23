@@ -2117,3 +2117,88 @@ static xxemul *arm_link_executable(const uint8_t *image, size_t size, const char
     while (ctx.count) xxemul_elf_shared_destroy(ctx.libraries[--ctx.count]);
     return cpu;
 }
+
+/* ---- save-state cursor of the primary loader --------------------------------
+ * Layout (little-endian): u32 version, u32 stage, then u64 words: four identity
+ * words (width, load bias, loader return address, DT_INIT) and nine cursor
+ * words (stack, expected SP, selected function, argc, argv, envp, array, array
+ * count, array index); then the 256-byte diagnostic. */
+#define PRIMARY_CURSOR_VERSION UINT32_C(1)
+#define PRIMARY_CURSOR_WORDS 13u
+
+static void primary_cursor_words(const xxemul_elf_shared *module, uint64_t words[PRIMARY_CURSOR_WORDS])
+{
+    words[0] = module->width;
+    words[1] = module->info.load_bias;
+    words[2] = module->primary_return;
+    words[3] = module->init;
+    words[4] = module->primary_stack;
+    words[5] = module->primary_expected_sp;
+    words[6] = module->selected_function;
+    words[7] = module->primary_argc;
+    words[8] = module->primary_argv;
+    words[9] = module->primary_envp;
+    words[10] = module->primary_array;
+    words[11] = module->primary_array_count;
+    words[12] = module->primary_array_index;
+}
+
+size_t xxemul_elf_primary_save_cursor(const xxemul *emulator, void *buffer, size_t capacity)
+{
+    const xxemul_elf_shared *module = emulator ? emulator->elf_primary : NULL;
+    uint64_t words[PRIMARY_CURSOR_WORDS];
+    uint8_t *out = (uint8_t *)buffer;
+    size_t index, length;
+    if (!module || !buffer || capacity < XXEMUL_ELF_PRIMARY_CURSOR_SIZE) return 0;
+    primary_cursor_words(module, words);
+    memset(out, 0, XXEMUL_ELF_PRIMARY_CURSOR_SIZE);
+    shared_store(out, PRIMARY_CURSOR_VERSION, 4u, 0);
+    shared_store(out + 4u, module->primary_stage, 4u, 0);
+    for (index = 0; index < PRIMARY_CURSOR_WORDS; ++index) shared_store(out + 8u + index * 8u, words[index], 8u, 0);
+    /* Only the text: bytes after the terminator are stale storage. */
+    for (length = 0; length + 1u < sizeof(module->primary_error) && module->primary_error[length]; ++length) {}
+    memcpy(out + 8u + PRIMARY_CURSOR_WORDS * 8u, module->primary_error, length);
+    return XXEMUL_ELF_PRIMARY_CURSOR_SIZE;
+}
+
+xxemul_status xxemul_elf_primary_check_cursor(const xxemul *emulator, const void *buffer, size_t size)
+{
+    const xxemul_elf_shared *module;
+    const uint8_t *in = (const uint8_t *)buffer;
+    uint64_t words[PRIMARY_CURSOR_WORDS];
+    uint32_t stage;
+    size_t index;
+    if (!emulator) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    module = emulator->elf_primary;
+    if (!module) return size ? XXEMUL_STATUS_UNSUPPORTED_IMAGE : XXEMUL_STATUS_OK;
+    if (!buffer || size != XXEMUL_ELF_PRIMARY_CURSOR_SIZE) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    if (shared_u32(in, 0) != PRIMARY_CURSOR_VERSION) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    stage = shared_u32(in + 4u, 0);
+    if (stage > PRIMARY_FAILED) return XXEMUL_STATUS_INVALID_IMAGE;
+    /* The identity words: the same image, loaded at the same place. */
+    primary_cursor_words(module, words);
+    for (index = 0; index < 4u; ++index)
+        if (shared_u64(in + 8u + index * 8u, 0) != words[index]) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_elf_primary_load_cursor(xxemul *emulator, const void *buffer, size_t size)
+{
+    xxemul_status status = xxemul_elf_primary_check_cursor(emulator, buffer, size);
+    const uint8_t *in = (const uint8_t *)buffer;
+    xxemul_elf_shared *module;
+    if (status != XXEMUL_STATUS_OK || !(module = emulator->elf_primary)) return status;
+    module->primary_stage = shared_u32(in + 4u, 0);
+    module->primary_stack = shared_u64(in + 8u + 4u * 8u, 0);
+    module->primary_expected_sp = shared_u64(in + 8u + 5u * 8u, 0);
+    module->selected_function = shared_u64(in + 8u + 6u * 8u, 0);
+    module->primary_argc = shared_u64(in + 8u + 7u * 8u, 0);
+    module->primary_argv = shared_u64(in + 8u + 8u * 8u, 0);
+    module->primary_envp = shared_u64(in + 8u + 9u * 8u, 0);
+    module->primary_array = shared_u64(in + 8u + 10u * 8u, 0);
+    module->primary_array_count = shared_u64(in + 8u + 11u * 8u, 0);
+    module->primary_array_index = shared_u64(in + 8u + 12u * 8u, 0);
+    memset(module->primary_error, 0, sizeof(module->primary_error));
+    memcpy(module->primary_error, in + 8u + PRIMARY_CURSOR_WORDS * 8u, sizeof(module->primary_error) - 1u);
+    return XXEMUL_STATUS_OK;
+}

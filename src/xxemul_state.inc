@@ -9,7 +9,8 @@
  *     u32      format_version (1)
  *     u32      header_size (bytes from the magic to the first chunk)
  *     u32      arch, mode, cpu_id
- *     u32      backend (0 self-contained: DOS, CP/M, bare CPU; else an OS personality)
+ *     u32      backend (0 self-contained: DOS, CP/M, bare CPU; 2 Linux/FreeBSD
+ *              process; the other OS personalities are not saved yet)
  *     u64      region_address, region_size
  *     u32      sizeof(struct xxemul), sizeof(void *), layout id, flags (0)
  *   chunks, each: char[4] tag, u32 zero, u64 payload size, payload
@@ -18,6 +19,8 @@
  *              (1 = stored), then the stored pages; absent pages are all zero
  *     "VGAP"   EGA/VGA planar video memory, when the machine has it
  *     "DOSS"   the MS-DOS process session (xxemul_dos_files_state.inc)
+ *     "LNX "   the Linux/FreeBSD process, with a backend 2 header
+ *              (platforms/linux/xxemul_linux_state.inc)
  *     "XTRA"   an opaque blob of the caller (frontend / CP/M machine state)
  *     "END "   u64 FNV-1a of every byte before this chunk
  *
@@ -28,7 +31,9 @@
  * its size.
  *
  * Host files are not part of a state: open files, mounted images and floppies
- * are re-attached by path, and their content is whatever is on disk at load. */
+ * are re-attached by path, and their content is whatever is on disk at load.
+ * (A Linux/FreeBSD descriptor is the exception: that file model holds the whole
+ * file in memory between open and close, so the content is in "LNX ".) */
 
 #include "xxemul_state.h"
 
@@ -49,9 +54,10 @@
  *   x86_decode_cache            rebuildable decode cache; dropped on load (it is
  *                               reallocated lazily), never serialized
  *   region_data                 guest RAM buffer; its content is the "RAM " chunk
- *   amigaos, windows,           OS personality object graphs (the backend); a
- *   linux_process, darwin,      state is only saved and loaded when all are NULL
- *   os2, win16
+ *   amigaos, windows, darwin,   OS personality object graphs (the backend); a
+ *   os2, win16                  state is only saved and loaded when all are NULL
+ *   linux_process               Linux/FreeBSD process; its content is "LNX " and
+ *                               is restored into the live object
  *   pending_windows_images,     heap path strings of images requested before the
  *   pending_windows_image_count Windows process exists
  *   dos_floppy                  open raw floppy images; re-attached by path by
@@ -62,7 +68,8 @@
  *   memory_hook/context         debugger memory hook
  *   m68k_trap_hook/context      platform trap hook (Atari ST, AmigaOS)
  *   audio                       host PCM output queue of the PC speaker
- *   elf_primary, elf_names      ELF loader graph and symbol-name table
+ *   elf_primary, elf_names      ELF loader graph and symbol-name table, derived
+ *                               from the image; the loader's run cursor is in "LNX "
  *   debug_traps, step_trace     debugger / diagnostic switches of this process */
 #define XXEMUL_STATE_HOST_FIELDS(X) \
     X(x86_decode_cache) \
@@ -193,6 +200,12 @@ static const char *xxemul_state_backend_name(uint32_t backend)
         case XXEMUL_STATE_BACKEND_ELF: return "ELF loader";
         default: return "unknown";
     }
+}
+
+/* Backends a state can hold. */
+static int xxemul_state_backend_supported(uint32_t backend)
+{
+    return backend == XXEMUL_STATE_BACKEND_NONE || (XXEMUL_ENABLE_ELF && backend == XXEMUL_STATE_BACKEND_LINUX);
 }
 
 static uint32_t xxemul_state_mode_family(uint32_t mode)
@@ -360,7 +373,7 @@ xxemul_status xxemul_save_state_ex(xxemul *emulator, const char *path, const voi
         return XXEMUL_STATUS_INVALID_ARGUMENT;
     }
     backend = xxemul_state_backend(emulator);
-    if (backend != XXEMUL_STATE_BACKEND_NONE) {
+    if (!xxemul_state_backend_supported(backend)) {
         xxemul_state_message(error, error_size, "Save state is not supported for the %s backend yet",
                              xxemul_state_backend_name(backend));
         return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
@@ -414,6 +427,13 @@ xxemul_status xxemul_save_state_ex(xxemul *emulator, const char *path, const voi
         xxemul_state_chunk_end(&out, chunk);
     }
 #endif
+#if XXEMUL_ENABLE_ELF
+    if (status == XXEMUL_STATUS_OK && backend == XXEMUL_STATE_BACKEND_LINUX) {
+        chunk = xxemul_state_chunk_begin(&out, "LNX ");
+        status = xxemul_linux_state_save(emulator, &out, error, error_size);
+        xxemul_state_chunk_end(&out, chunk);
+    }
+#endif
     if (status == XXEMUL_STATUS_OK && extra_size) {
         chunk = xxemul_state_chunk_begin(&out, "XTRA");
         xxemul_state_put(&out, extra, extra_size);
@@ -454,15 +474,18 @@ xxemul_status xxemul_load_state_ex(xxemul *emulator, const char *path, xxemul_st
     uint8_t *file = NULL;
     size_t file_size = 0u;
     xxemul_state_cursor cursor;
-    xxemul_state_chunk core = {0}, ram = {0}, vga = {0}, dos = {0}, extra = {0};
+    xxemul_state_chunk core = {0}, ram = {0}, vga = {0}, dos = {0}, lnx = {0}, extra = {0};
     xxemul_status status;
     xxemul *shadow = NULL;
     xxemul_vga_planar *new_vga = NULL;
     void *dos_prepared = NULL;
+    void *linux_prepared = NULL;
+    uint32_t live_backend;
     uint32_t version, header_size, arch, mode, cpu_id, backend, struct_size, pointer_size, layout;
     uint64_t region_address, region_size;
     int ended = 0;
     (void)dos_prepared;
+    (void)linux_prepared;
 
     if (error && error_size) error[0] = '\0';
     if (!emulator || !path || !path[0]) {
@@ -473,9 +496,10 @@ xxemul_status xxemul_load_state_ex(xxemul *emulator, const char *path, xxemul_st
         xxemul_state_message(error, error_size, "A machine state cannot be loaded during an instruction step");
         return XXEMUL_STATUS_INVALID_ARGUMENT;
     }
-    if (xxemul_state_backend(emulator) != XXEMUL_STATE_BACKEND_NONE) {
+    live_backend = xxemul_state_backend(emulator);
+    if (!xxemul_state_backend_supported(live_backend)) {
         xxemul_state_message(error, error_size, "Load state is not supported for the %s backend yet",
-                             xxemul_state_backend_name(xxemul_state_backend(emulator)));
+                             xxemul_state_backend_name(live_backend));
         return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
     }
     status = xxemul_state_read_file(path, &file, &file_size);
@@ -520,9 +544,14 @@ xxemul_status xxemul_load_state_ex(xxemul *emulator, const char *path, xxemul_st
                              (unsigned)version, (unsigned)XXEMUL_STATE_FORMAT_VERSION);
         goto done;
     }
-    if (backend != XXEMUL_STATE_BACKEND_NONE) {
+    if (!xxemul_state_backend_supported(backend)) {
         xxemul_state_message(error, error_size, "The state file holds a %s machine, which cannot be loaded yet",
                              xxemul_state_backend_name(backend));
+        goto done;
+    }
+    if (backend != live_backend) {
+        xxemul_state_message(error, error_size, "The state file holds a %s machine; this one is a %s machine",
+                             xxemul_state_backend_name(backend), xxemul_state_backend_name(live_backend));
         goto done;
     }
     if (struct_size != (uint32_t)sizeof(*emulator) || pointer_size != (uint32_t)sizeof(void *) || layout != XXEMUL_STATE_LAYOUT) {
@@ -577,6 +606,7 @@ xxemul_status xxemul_load_state_ex(xxemul *emulator, const char *path, xxemul_st
         else if (!memcmp(tag, "RAM ", 4u)) slot = &ram;
         else if (!memcmp(tag, "VGAP", 4u)) slot = &vga;
         else if (!memcmp(tag, "DOSS", 4u)) slot = &dos;
+        else if (!memcmp(tag, "LNX ", 4u)) slot = &lnx;
         else if (!memcmp(tag, "XTRA", 4u)) slot = &extra;
         else {
             xxemul_state_message(error, error_size, "The state file has an unknown '%.4s' section", (const char *)tag);
@@ -594,7 +624,8 @@ xxemul_status xxemul_load_state_ex(xxemul *emulator, const char *path, xxemul_st
     }
     if (!core.present || core.size != sizeof(*emulator) || !ram.present ||
         !xxemul_state_get_ram(ram.data, ram.size, emulator->region_size, NULL) ||
-        (vga.present && vga.size != xxemul_vga_planar_state_size())) {
+        (vga.present && vga.size != xxemul_vga_planar_state_size()) ||
+        !lnx.present != (backend != XXEMUL_STATE_BACKEND_LINUX) || (lnx.present && dos.present)) {
         xxemul_state_message(error, error_size, "The state file is malformed");
         goto done;
     }
@@ -640,6 +671,13 @@ xxemul_status xxemul_load_state_ex(xxemul *emulator, const char *path, xxemul_st
         goto done;
     }
 #endif
+#if XXEMUL_ENABLE_ELF
+    /* Last: nothing after it can fail, so a prepared process is always committed. */
+    if (lnx.present) {
+        status = xxemul_linux_state_prepare(emulator, lnx.data, lnx.size, &linux_prepared, error, error_size);
+        if (status != XXEMUL_STATUS_OK) goto done;
+    }
+#endif
 
     /* 4. Commit. Pointer fix-up: take the saved structure, then put back every
      * host-owned field of the live emulator (XXEMUL_STATE_HOST_FIELDS). */
@@ -667,6 +705,12 @@ xxemul_status xxemul_load_state_ex(xxemul *emulator, const char *path, xxemul_st
     } else if (emulator->dos_mode) {
         /* The saved machine had no DOS process session. */
         xxemul_dos_files_stop(emulator);
+    }
+#endif
+#if XXEMUL_ENABLE_ELF
+    if (linux_prepared) {
+        xxemul_linux_state_commit(emulator, linux_prepared);
+        linux_prepared = NULL;
     }
 #endif
     status = XXEMUL_STATUS_OK;

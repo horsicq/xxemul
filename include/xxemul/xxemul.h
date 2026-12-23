@@ -493,8 +493,11 @@ XXEMUL_API void xxemul_destroy(xxemul *emulator);
  * their content is whatever is on disk at load time.
  *
  * Supported for self-contained machines (MS-DOS, bare CPU images, and CP/M
- * through xxemul_cpm_save_state). A machine with an OS personality (Windows,
- * Win16, OS/2, Linux/FreeBSD, Darwin, AmigaOS) returns
+ * through xxemul_cpm_save_state) and for a Linux/FreeBSD ELF process. Such a
+ * process loads only into a machine started from the same ELF file; the content
+ * of its open files is in the state (that file model keeps a file in memory
+ * from open to close), and the successor of an execve cannot be saved. A machine
+ * with another OS personality (Windows, Win16, OS/2, Darwin, AmigaOS) returns
  * XXEMUL_STATUS_UNSUPPORTED_IMAGE. Call between steps, never from a callback.
  * A state file belongs to the emulator build that wrote it. */
 XXEMUL_API xxemul_status xxemul_save_state(xxemul *emulator, const char *path);

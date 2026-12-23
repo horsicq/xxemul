@@ -103,6 +103,21 @@ XXEMUL_API xxemul_status xxemul_elf_primary_select_function(xxemul *emulator, co
  * and UNSUPPORTED_IMAGE for an image which is not a primary library. */
 XXEMUL_API xxemul_status xxemul_elf_primary_get_entry(const xxemul *emulator, uint64_t *address);
 
+/** Run cursor of the primary-library loader, for a machine save-state: the
+ * startup stage, the initializer-array position, the saved process vector, the
+ * selected function and the loader diagnostic. Everything derived from the
+ * image (segments, symbols, strings, initializers) is not part of it: a cursor
+ * is only loaded into a machine created from the same image, which the
+ * identity words stored with it verify.
+ * save returns the bytes written (XXEMUL_ELF_PRIMARY_CURSOR_SIZE), or zero for
+ * a machine without a primary library or a too small buffer. check validates a
+ * cursor against the live loader and changes nothing; an empty cursor fits only
+ * a machine without a primary library. load checks, then applies. */
+#define XXEMUL_ELF_PRIMARY_CURSOR_SIZE 368u
+XXEMUL_API size_t xxemul_elf_primary_save_cursor(const xxemul *emulator, void *buffer, size_t capacity);
+XXEMUL_API xxemul_status xxemul_elf_primary_check_cursor(const xxemul *emulator, const void *buffer, size_t size);
+XXEMUL_API xxemul_status xxemul_elf_primary_load_cursor(xxemul *emulator, const void *buffer, size_t size);
+
 #ifdef __cplusplus
 }
 #endif

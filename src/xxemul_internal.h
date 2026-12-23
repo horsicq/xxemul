@@ -123,6 +123,9 @@ typedef struct xxemul_dpmi_memory_block {
 #define XXEMUL_DOS_INT14_THUNK_OFFSET 0x01c0u
 #define XXEMUL_DOS_INT17_THUNK_OFFSET 0x01d0u
 #define XXEMUL_DOS_INT1A_THUNK_OFFSET 0x01e0u
+/* 16-byte VGA static functionality table in the ROM segment (past the thunks),
+ * returned by INT 10h AH=1Bh so a guest's VGA path reads valid capabilities. */
+#define XXEMUL_DOS_VGA_FUNC_TABLE_OFFSET 0x0200u
 
 typedef struct xxemul_dpmi_callback {
     uint32_t procedure_offset, packet_offset;

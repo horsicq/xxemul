@@ -66,6 +66,16 @@ void xxemul_bios_initialize_vectors(xxemul *emulator)
     bios_iret_vector(memory, 0x14u, XXEMUL_DOS_INT14_THUNK_OFFSET);
     bios_iret_vector(memory, 0x17u, XXEMUL_DOS_INT17_THUNK_OFFSET);
     bios_iret_vector(memory, 0x1au, XXEMUL_DOS_INT1A_THUNK_OFFSET);
+    /* VGA static functionality table (INT 10h AH=1Bh offset 00h points here):
+     * mode-support bitmaps, scan lines (200/350/400), char blocks and capability
+     * flags a real VGA BIOS reports, so a guest's VGA path reads valid data. */
+    {
+        static const uint8_t vga_func_table[16] = {
+            0xffu, 0xe0u, 0x0fu, 0x00u, 0x00u, 0x00u, 0x00u, 0x07u,
+            0x02u, 0x08u, 0xffu, 0xffu, 0x00u, 0x00u, 0x00u, 0x00u};
+        memcpy(memory + (XXEMUL_DOS_ROM_SEGMENT << 4u) + XXEMUL_DOS_VGA_FUNC_TABLE_OFFSET,
+               vga_func_table, sizeof(vga_func_table));
+    }
     /* Match the ROM default for the unused software vectors above EMS. */
     for (unsigned vector = 0x68u; vector <= 0x6fu; ++vector) {
         bios_iret_vector(memory, vector, 0x1060u);
@@ -384,6 +394,37 @@ static xxemul_status xxemul_bios_video(xxemul *emulator)
                 xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, combination[emulator->machine_profile.video_adapter]);
             }
             return XXEMUL_STATUS_OK;
+        case 0x1bu: {
+            /* Return VGA functionality/state information: fill the 64-byte block
+             * at ES:DI and mark the call supported (AL=1Bh). This is a VGA-only
+             * BIOS call, so games use a non-empty result to confirm a real VGA
+             * adapter (e.g. scanning the block for any non-zero byte). */
+            static const uint8_t combination[] = {0x01u, 0x02u, 0x04u, 0x08u};
+            uint64_t at = xxemul_dos_physical(emulator, emulator->x86.segment[XXEMUL_X86_ES], (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDI]);
+            if (at + 64u <= emulator->region_size) {
+                uint8_t *b = &emulator->region_data[at];
+                for (unsigned i = 0; i < 64u; ++i) b[i] = 0u;
+                /* 00h: far pointer to the VGA static functionality table. */
+                b[0] = (uint8_t)XXEMUL_DOS_VGA_FUNC_TABLE_OFFSET;
+                b[1] = (uint8_t)(XXEMUL_DOS_VGA_FUNC_TABLE_OFFSET >> 8u);
+                b[2] = (uint8_t)(XXEMUL_DOS_ROM_SEGMENT & 0xffu);
+                b[3] = (uint8_t)(XXEMUL_DOS_ROM_SEGMENT >> 8u);
+                b[4] = (uint8_t)emulator->video_mode;/* current video mode */
+                b[5] = 80u;                          /* text columns */
+                b[0x22] = 24u;                       /* rows - 1 */
+                b[0x23] = 16u;                       /* character scan-line height */
+                b[0x25] = combination[emulator->machine_profile.video_adapter]; /* active display combination */
+                b[0x29] = 8u;                        /* display pages */
+                b[0x2a] = 2u;                        /* scan lines: 2 = 400 */
+                b[0x31] = 3u;                        /* 256 KiB of video memory */
+            }
+            /* AL is deliberately left unchanged (not set to 1Bh). Detectors that
+             * scan the returned block for non-zero data still see a VGA (e.g.
+             * Bananoid); but programs that gate a separate VGA-only render path on
+             * AL==1Bh (e.g. Hugo) keep their EGA path, which this emulator renders
+             * correctly, avoiding a regression on games that already worked. */
+            return XXEMUL_STATUS_OK;
+        }
         default:
             /* Unknown video sub-function: ignore silently. */
             return XXEMUL_STATUS_OK;

@@ -2,6 +2,7 @@
 
 #include "xxemul_linux.h"
 #include "xxemul_internal.h"
+#include "xxemul_state.h"
 #include <xxemul/xxemul_elf.h>
 #include "../xxemul_fat.h"
 
@@ -111,6 +112,8 @@ struct xxemul_linux_process {
     struct xxemul_fat *image;  /* FAT disk image mounted at image_prefix */
     int image_writable;
     char image_prefix[64];     /* guest path prefix, e.g. "/mnt/a" (no trailing slash) */
+    char image_path[1024];     /* host path of the mounted image, for a save-state; empty when too long */
+    int exec_successor;        /* created from an execve image (xxemul_linux_create_image) */
 };
 
 /* Guest byte order applies to ELF headers, auxv, iovec and syscall structs. */
@@ -736,6 +739,7 @@ xxemul_linux_process *xxemul_linux_create_image(xxemul *emulator, const uint8_t 
     if (process->self_data == NULL) goto failed;
     memcpy(process->self_data, image, image_size);
     process->self_size = image_size;
+    process->exec_successor = 1;
     if (!elf_process_abi(process) || !linux_initial_stack(process, argc, argv, envc, envp)) goto failed;
     return process;
 failed:
@@ -795,6 +799,8 @@ xxemul_status xxemul_linux_mount_image(xxemul *emulator, const char *prefix, con
     if (!image) { xx_io_close(device); return XXEMUL_STATUS_INVALID_ARGUMENT; }
     process->image = image;
     process->image_writable = writable;
+    process->image_path[0] = '\0';
+    if (strlen(image_path) < sizeof(process->image_path)) memcpy(process->image_path, image_path, strlen(image_path) + 1u);
     snprintf(process->image_prefix, sizeof(process->image_prefix), "%s", prefix);
     n = strlen(process->image_prefix);
     while (n > 1u && process->image_prefix[n - 1u] == '/') process->image_prefix[--n] = '\0';
@@ -2388,3 +2394,5 @@ xxemul_status xxemul_linux_dispatch(xxemul_linux_process *process)
     linux_result(process, result);
     return process->exited ? XXEMUL_STATUS_HALTED : XXEMUL_STATUS_OK;
 }
+
+#include "xxemul_linux_state.inc"

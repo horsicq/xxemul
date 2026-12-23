@@ -178,6 +178,13 @@ static void usage(void)
     puts("                    then continue from there. Use the same PROGRAM and options");
     puts("  --state-slot N    Slot N (0-99) is the file PROGRAM.N.xst: resume from it when it");
     puts("                    exists and save to it when the run ends");
+#elif defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD)
+    puts("  --save-state PATH  Save the whole machine state (CPU, memory, mappings, open files)");
+    puts("                    to PATH when the run ends: guest exit, --max-steps limit or close");
+    puts("  --load-state PATH  Restore a saved machine state right after PROGRAM is loaded,");
+    puts("                    then continue from there. Use the same PROGRAM");
+    puts("  --state-slot N    Slot N (0-99) is the file PROGRAM.N.xst: resume from it when it");
+    puts("                    exists and save to it when the run ends");
 #else
     puts("  --save-state PATH  Save the whole machine state to PATH when the run ends");
     puts("  --load-state PATH  Restore a saved machine state right after PROGRAM is loaded");
@@ -215,7 +222,7 @@ static void usage(void)
     puts("  --disk-free MIB  Report a fixed, all-free disk of MIB megabytes (INT 21h 36h)");
     puts("  --printer        Echo LPT output (INT 17h) to stdout");
 #endif
-#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_RETRO_UNIVERSAL)
+#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_MACOS) || defined(CX_NATIVE_AMIGAOS) || defined(CX_RETRO_UNIVERSAL)
     puts("  --serial [LIST]  Echo COM transmit to stdout; a list (e.g. 3,4) also enables those ports");
     puts("  --serial-stdin [LIST]  Feed host stdin into COM receive FIFOs (e.g. 2 or 3,4; default COM1)");
     puts("  --serial-error N[:MASK]  Raise a COM line-status error (N=1-4; MASK hex OE/PE/FE/BI, default PE+FE)");
@@ -315,7 +322,7 @@ static int start(int argc, const char *const *argv)
             continue;
         }
 #endif
-#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_RETRO_UNIVERSAL)
+#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_MACOS) || defined(CX_NATIVE_AMIGAOS) || defined(CX_RETRO_UNIVERSAL)
         if (strcmp(argument, "--serial") == 0) {
             options.guest.echo_serial = 1;
             /* Optional COM list 1-4 echoes transmit on those ports, bringing

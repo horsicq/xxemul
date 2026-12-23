@@ -431,6 +431,21 @@ static xxemul_vga_planar *graphics_vga(xxemul *emulator)
     return xxemul_video_is_planar16(emulator->video_mode) || emulator->video_mode == XXEMUL_VGA_256_MODE ? emulator->vga_planar : NULL;
 }
 
+/* The CRTC/sequencer/graphics index registers are reachable in every mode on a
+ * real VGA card, text mode included: games write a CRTC register and read it
+ * back to detect a working VGA adapter. Lazily allocate the register bank so
+ * those ports round-trip before any graphics mode is set; rendering is still
+ * driven by video_mode, so a text-mode register poke has no visual effect. */
+static xxemul_vga_planar *ensure_vga_registers(xxemul *emulator)
+{
+    if (!emulator->vga_planar) {
+        xxemul_vga_planar *vga = xx_mem_calloc(1u, sizeof(*vga));
+        if (!vga) return NULL;
+        emulator->vga_planar = vga;
+    }
+    return emulator->vga_planar;
+}
+
 static void advance_dac(uint8_t *index, uint8_t *channel)
 {
     if (++*channel == 3u) {
@@ -464,7 +479,7 @@ int xxemul_vga_port_in(xxemul *emulator, uint16_t port, uint8_t *value)
         }
         return 1;
     }
-    xxemul_vga_planar *vga = graphics_vga(emulator);
+    xxemul_vga_planar *vga = ensure_vga_registers(emulator);
     if (!vga) return 0;
     reg = indexed_register(vga, port);
     if (!reg) return 0;
@@ -511,7 +526,7 @@ int xxemul_vga_port_out(xxemul *emulator, uint16_t port, uint8_t value)
     }
     if (port == 0x3d8u) { emulator->cga_mode_control = value; return 1; }
     if (port == 0x3d9u) { emulator->cga_color_select = value; return 1; }
-    xxemul_vga_planar *vga = graphics_vga(emulator);
+    xxemul_vga_planar *vga = ensure_vga_registers(emulator);
     if (!vga) return 0;
     if (port == 0x3c2u) {
         vga->miscellaneous = value;

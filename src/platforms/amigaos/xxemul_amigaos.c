@@ -38,6 +38,7 @@ struct xxemul_amigaos {
     char error[192], root[2048];
     FILE *files[FILE_COUNT];
     uint8_t console[FILE_COUNT]; /* 1: input, 2: output */
+    uint8_t comm[FILE_COUNT];    /* 0: none, else COM port + 1 (SER:/AUX: over the shared UART) */
     amiga_block *blocks;
 };
 
@@ -178,7 +179,7 @@ static int file_index(xxemul_amigaos *p, uint32_t fh)
     unsigned i;
     if (address < HANDLES || (address - HANDLES) % 64) return -1;
     i = (unsigned)((address - HANDLES) / 64);
-    if (i >= FILE_COUNT || (!p->files[i] && !p->console[i])) return -1;
+    if (i >= FILE_COUNT || (!p->files[i] && !p->console[i] && !p->comm[i])) return -1;
     return (int)i;
 }
 static uint32_t write_bytes(xxemul_amigaos *p, uint32_t fh, const void *data, size_t size)
@@ -188,7 +189,9 @@ static uint32_t write_bytes(xxemul_amigaos *p, uint32_t fh, const void *data, si
         p->ioerr = 209;
         return UINT32_MAX;
     }
-    if (p->console[i]) {
+    if (p->comm[i]) {
+        xxemul_serial_transmit(p->e, (unsigned)(p->comm[i] - 1), data, size);
+    } else if (p->console[i]) {
         xxemul_emit_output(p->e, 1, data, size);
     } else if (fseek(p->files[i], 0, SEEK_CUR) || fwrite(data, 1, size, p->files[i]) != size) {
         p->ioerr = 221;
@@ -209,6 +212,25 @@ static uint32_t transfer(xxemul_amigaos *p, uint32_t fh, uint32_t address, uint3
     if ((uint64_t)address + size > p->e->region_size) {
         stop(p, XXEMUL_STATUS_ADDRESS_FAULT, "dos.library: invalid Read/Write buffer");
         return UINT32_MAX;
+    }
+    if (p->comm[i]) {
+        unsigned port = (unsigned)(p->comm[i] - 1);
+        while (done < size) {
+            size_t n = size - done < sizeof(buffer) ? size - done : sizeof(buffer);
+            if (writing) {
+                if (!read_guest(p, address + done, buffer, n)) return UINT32_MAX;
+                xxemul_serial_transmit(p->e, port, buffer, n);
+                done += (uint32_t)n;
+            } else {
+                size_t got = xxemul_serial_read(p->e, port, buffer, n);
+                if (!got) break; /* a non-blocking read returns what has arrived */
+                if (!write_guest(p, address + done, buffer, got)) return UINT32_MAX;
+                done += (uint32_t)got;
+                if (got < n) break;
+            }
+        }
+        p->ioerr = 0;
+        return done;
     }
     if (!writing && p->files[i] && fseek(p->files[i], 0, SEEK_CUR)) {
         p->ioerr = 219;
@@ -271,6 +293,14 @@ static uint32_t open_file(xxemul_amigaos *p, uint32_t name_address, uint32_t mod
         return 0;
     }
     if (!strcmp(name, "*") || !strcmp(name, "CONSOLE:")) p->console[i] = 2;
+    else if (!strncmp(name, "SER:", 4) || !strncmp(name, "AUX:", 4)) {
+        /* A serial stream is backed by the shared UART (port 0); any unit/params
+         * after the colon are accepted and ignored. */
+        unsigned serial_count = 0, parallel_count = 0;
+        xxemul_get_ports(p->e, &serial_count, &parallel_count);
+        if (serial_count < 1u) xxemul_set_ports(p->e, 1u, parallel_count);
+        p->comm[i] = 1; /* COM port 0 */
+    }
     else {
         if (!resolve(p, name_address, host, mode != 1005)) return 0;
         p->files[i] = fopen(host, mode == 1006 ? "w+b" : "r+b");
@@ -549,6 +579,7 @@ static void dos_call(xxemul_amigaos *p, unsigned lvo)
                 int error = p->files[i] ? fclose(p->files[i]) : 0;
                 p->files[i] = NULL;
                 if (i > 1) p->console[i] = 0;
+                p->comm[i] = 0;
                 p->ioerr = error ? 221 : 0;
                 r->d[0] = error ? 0 : UINT32_MAX;
             }

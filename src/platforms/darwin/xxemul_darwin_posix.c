@@ -26,6 +26,8 @@
 #define POSIX_VIRTUAL_FD_BASE 0x40000000u
 #define POSIX_FAT_HANDLES 8
 #define POSIX_FAT_FD_BASE 0x50000000u
+#define POSIX_COMM_HANDLES 4
+#define POSIX_COMM_FD_BASE 0x60000000u
 #define GUEST_VM_PAGE 4096u
 #define GUEST_VM_MAX (64u * 1024u * 1024u)
 
@@ -111,6 +113,13 @@ struct xxemul_darwin_posix {
         int active;
         int writable;
     } fat_handles[POSIX_FAT_HANDLES];
+    /* Serial ports backed by the shared UART, reached via /dev/cu.* // /dev/tty.*
+     * device nodes; works on every host (no confined filesystem needed). */
+    struct {
+        int active;
+        int port;             /* 0-based COM index into the shared UART */
+        uint8_t termios[72];  /* struct termios blob, round-tripped by TIOCGETA/SETA */
+    } comm_handles[POSIX_COMM_HANDLES];
     uint64_t image_base, image_limit, map_base, map_size, map_next, sparse_limit, dyld_entry;
     unsigned char *image_pages, *map_pages;
 };
@@ -1971,6 +1980,92 @@ int xxemul_darwin_posix_mount_image(xxemul_darwin_posix *p, const char *prefix, 
     return 1;
 }
 
+/* macOS serial device nodes: /dev/cu.* and /dev/tty.*; a trailing digit 0-3
+ * selects the COM port (default 0). Returns the 0-based port or -1. */
+static int macos_comm_device(const char *path)
+{
+    size_t n;
+    if (!path) return -1;
+    if (strncmp(path, "/dev/cu.", 8) != 0 && strncmp(path, "/dev/tty.", 9) != 0) return -1;
+    n = strlen(path);
+    if (n && path[n - 1u] >= '0' && path[n - 1u] <= '3') return path[n - 1u] - '0';
+    return 0;
+}
+
+static int macos_comm_slot(xxemul_darwin_posix *p, uint64_t fd)
+{
+    if (fd < POSIX_COMM_FD_BASE || fd - POSIX_COMM_FD_BASE >= POSIX_COMM_HANDLES) return -1;
+    return p->comm_handles[fd - POSIX_COMM_FD_BASE].active ? (int)(fd - POSIX_COMM_FD_BASE) : -1;
+}
+
+/* read()/write() on a serial handle, moving bytes between guest RAM and the UART. */
+static uint64_t macos_comm_rw(xxemul_darwin_posix *p, int slot, int writing, uint64_t address, uint64_t count, int *error)
+{
+    uint8_t buffer[4096];
+    unsigned port = (unsigned)p->comm_handles[slot].port;
+    uint64_t done = 0;
+    if (!count) return 0;
+    if (!guest_range(p, address, count)) { *error = EFAULT; return UINT64_MAX; }
+    while (done < count) {
+        size_t chunk = count - done > sizeof(buffer) ? sizeof(buffer) : (size_t)(count - done);
+        if (writing) {
+            if (xxemul_read_memory(p->emulator, address + done, buffer, chunk) != XXEMUL_STATUS_OK) { *error = EFAULT; return UINT64_MAX; }
+            xxemul_serial_transmit(p->emulator, port, buffer, chunk);
+            done += chunk;
+        } else {
+            size_t got = xxemul_serial_read(p->emulator, port, buffer, chunk);
+            if (!got) break; /* a non-blocking read of an idle port returns what it has */
+            if (xxemul_write_memory(p->emulator, address + done, buffer, got) != XXEMUL_STATUS_OK) { *error = EFAULT; return UINT64_MAX; }
+            done += got;
+            if (got < chunk) break;
+        }
+    }
+    return done;
+}
+
+/* ioctl() on a serial handle. The _IOR/_IOW request's low 16 bits (group|num)
+ * identify the command regardless of its length field (which varies by word size). */
+static uint64_t macos_comm_ioctl(xxemul_darwin_posix *p, int slot, uint64_t request, uint64_t argp, int *error)
+{
+    unsigned port = (unsigned)p->comm_handles[slot].port;
+    unsigned len = (unsigned)((request >> 16) & 0x1FFFu);
+    if (len > sizeof(p->comm_handles[slot].termios)) len = (unsigned)sizeof(p->comm_handles[slot].termios);
+    switch (request & 0xFFFFu) {
+        case 0x7413u: /* TIOCGETA: hand back the stored termios. */
+            if (!guest_range(p, argp, len) || xxemul_write_memory(p->emulator, argp, p->comm_handles[slot].termios, len) != XXEMUL_STATUS_OK) { *error = EFAULT; return UINT64_MAX; }
+            return 0;
+        case 0x7414u: case 0x7415u: case 0x7416u: /* TIOCSETA / TIOCSETAW / TIOCSETAF */
+            if (!guest_range(p, argp, len) || xxemul_read_memory(p->emulator, argp, p->comm_handles[slot].termios, len) != XXEMUL_STATUS_OK) { *error = EFAULT; return UINT64_MAX; }
+            return 0;
+        case 0x746Au: { /* TIOCMGET: modem input lines from the UART MSR. */
+            unsigned msr = xxemul_serial_modem_status(p->emulator, port);
+            uint32_t bits = 0u;
+            if (msr & 0x10u) bits |= 0x020u; /* TIOCM_CTS */
+            if (msr & 0x20u) bits |= 0x100u; /* TIOCM_DSR */
+            if (msr & 0x40u) bits |= 0x080u; /* TIOCM_RI  */
+            if (msr & 0x80u) bits |= 0x040u; /* TIOCM_CD  */
+            if (!put(p, argp, 4, bits)) { *error = EFAULT; return UINT64_MAX; }
+            return 0;
+        }
+        case 0x746Bu: case 0x746Cu: case 0x746Du: /* TIOCMBIC / TIOCMBIS / TIOCMSET */
+            return 0;
+        case 0x667Fu: { /* FIONREAD: bytes waiting in the receive queue. */
+            uint32_t n = xxemul_serial_rx_count(p->emulator, port);
+            if (!put(p, argp, 4, n)) { *error = EFAULT; return UINT64_MAX; }
+            return 0;
+        }
+        case 0x7410u: { /* TIOCFLUSH: drain RX when flushing input (FREAD) or everything. */
+            uint64_t which = 0; uint8_t tmp[64];
+            get(p, argp, 4, &which);
+            if (which == 0 || (which & 1u)) while (xxemul_serial_read(p->emulator, port, tmp, sizeof(tmp))) {}
+            return 0;
+        }
+        default:
+            *error = ENOTTY;
+            return UINT64_MAX;
+    }
+}
+
 int xxemul_darwin_posix_syscall(xxemul_darwin_posix *p, uint64_t number, xxemul_status *status)
 {
     uint64_t *registers, a, b, c, d, e, f, result = 0;
@@ -1991,6 +2086,20 @@ int xxemul_darwin_posix_syscall(xxemul_darwin_posix *p, uint64_t number, xxemul_
         if (!guest_string(p, a, path, sizeof(path))) {
             error = errno;
             goto finished;
+        }
+        {
+            /* A serial device node is backed by the shared UART, not a file. */
+            int cport = macos_comm_device(path);
+            if (cport >= 0) {
+                unsigned serial_count = 0, parallel_count = 0;
+                xxemul_get_ports(p->emulator, &serial_count, &parallel_count);
+                if ((unsigned)cport >= serial_count)
+                    xxemul_set_ports(p->emulator, (unsigned)cport + 1u, parallel_count);
+                p->comm_handles[cport].active = 1;
+                p->comm_handles[cport].port = cport;
+                result = POSIX_COMM_FD_BASE + (unsigned)cport;
+                goto finished;
+            }
         }
         {
             const char *relative = darwin_image_relative(p, path);
@@ -2058,7 +2167,18 @@ int xxemul_darwin_posix_syscall(xxemul_darwin_posix *p, uint64_t number, xxemul_
             result = (uint64_t)fd;
 #endif
         }
+    } else if (number == 54u) {
+        int comm_slot = macos_comm_slot(p, a);
+        if (comm_slot < 0) error = ENOTTY;
+        else result = macos_comm_ioctl(p, comm_slot, b, c, &error);
     } else if (number == 3u || number == 4u || number == 6u) {
+        int comm_slot = macos_comm_slot(p, a);
+        if (comm_slot >= 0) {
+            if (number == 6u) { p->comm_handles[comm_slot].active = 0; result = 0; }
+            else result = macos_comm_rw(p, comm_slot, number == 4u, b, c, &error);
+            goto finished;
+        }
+        {
         int fat_slot = darwin_fat_slot(p, a);
         if (fat_slot >= 0) {
             if (number == 6u) {
@@ -2097,6 +2217,7 @@ int xxemul_darwin_posix_syscall(xxemul_darwin_posix *p, uint64_t number, xxemul_
                 p->emulator->arm.pstate |= UINT32_C(0x20000000);
                 return 1;
             }
+        }
         }
     } else if (number == 153u) {
         result = pread_guest(p, a, b, c, d);
