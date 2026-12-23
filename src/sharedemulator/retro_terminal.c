@@ -440,7 +440,7 @@ int retro_terminal_run(const retro_options *options)
 #endif
 
     int pending = 0;
-#if defined(CX_RETRO_DOS)
+#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS)
     unsigned serial_deliver = 0u; /* COM ports still awaiting the current stdin byte. */
 #endif
     uint8_t ascii = 0, scan = 0;
@@ -474,13 +474,14 @@ int retro_terminal_run(const retro_options *options)
                 break;
             }
 #endif
-#if defined(CX_RETRO_DOS)
+#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS)
             if (program.serial_stdin) {
                 /* Fan host stdin into every selected COM port's receive FIFO
                    (serial_stdin is a bitmask, bit N = COM(N+1)). A fresh byte
                    targets all selected ports; serial_deliver tracks the ports
                    that have not taken this byte yet, so a full FIFO on one port
-                   never duplicates the byte on another. */
+                   never duplicates the byte on another. Windows guests read these
+                   through a ReadFile on a COMn handle. */
                 xxemul *cpu = guest_cpu(guest);
                 unsigned com;
                 if (!pending) serial_deliver = (unsigned)program.serial_stdin;

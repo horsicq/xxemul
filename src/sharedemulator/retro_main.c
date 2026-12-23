@@ -198,6 +198,8 @@ static void usage(void)
     puts("  --volume-serial H  Set the 32-bit disk serial (hex)");
     puts("  --disk-free MIB  Report a fixed, all-free disk of MIB megabytes (INT 21h 36h)");
     puts("  --printer        Echo LPT output (INT 17h) to stdout");
+#endif
+#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_RETRO_UNIVERSAL)
     puts("  --serial [LIST]  Echo COM transmit to stdout; a list (e.g. 3,4) also enables those ports");
     puts("  --serial-stdin [LIST]  Feed host stdin into COM receive FIFOs (e.g. 2 or 3,4; default COM1)");
     puts("  --serial-error N[:MASK]  Raise a COM line-status error (N=1-4; MASK hex OE/PE/FE/BI, default PE+FE)");
@@ -293,6 +295,8 @@ static int start(int argc, const char *const *argv)
             options.guest.echo_printer = 1;
             continue;
         }
+#endif
+#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_RETRO_UNIVERSAL)
         if (strcmp(argument, "--serial") == 0) {
             options.guest.echo_serial = 1;
             /* Optional COM list 1-4 echoes transmit on those ports, bringing

@@ -1165,6 +1165,57 @@ void xxemul_serial_line_status(xxemul *emulator, unsigned port, unsigned flags)
     emulator->uart[port].lsr_errors |= (uint8_t)(flags & 0x1Eu);
 }
 
+size_t xxemul_serial_read(xxemul *emulator, unsigned port, void *bytes, size_t max)
+{
+    uint8_t *out = (uint8_t *)bytes;
+    xxemul_dos_uart *uart;
+    size_t taken = 0u;
+    if (!emulator || !bytes || port >= 4u || port >= emulator->serial_ports) return 0u;
+    uart = &emulator->uart[port];
+    while (taken < max && uart->rx_count) {
+        out[taken++] = uart->rx[uart->rx_head];
+        uart->rx_head = (uint8_t)((uart->rx_head + 1u) % XXEMUL_DOS_UART_RX);
+        --uart->rx_count;
+    }
+    return taken;
+}
+
+unsigned xxemul_serial_rx_count(const xxemul *emulator, unsigned port)
+{
+    if (!emulator || port >= 4u || port >= emulator->serial_ports) return 0u;
+    return emulator->uart[port].rx_count;
+}
+
+unsigned xxemul_serial_line_errors(const xxemul *emulator, unsigned port)
+{
+    if (!emulator || port >= 4u || port >= emulator->serial_ports) return 0u;
+    return emulator->uart[port].lsr_errors & 0x1Eu;
+}
+
+unsigned xxemul_serial_take_line_errors(xxemul *emulator, unsigned port)
+{
+    unsigned errors;
+    if (!emulator || port >= 4u || port >= emulator->serial_ports) return 0u;
+    errors = emulator->uart[port].lsr_errors & 0x1Eu;
+    emulator->uart[port].lsr_errors = 0u;
+    return errors;
+}
+
+unsigned xxemul_serial_modem_status(const xxemul *emulator, unsigned port)
+{
+    if (!emulator || port >= 4u || port >= emulator->serial_ports) return 0u;
+    return emulator->uart[port].msr;
+}
+
+void xxemul_serial_transmit(xxemul *emulator, unsigned port, const void *bytes, size_t count)
+{
+    const uint8_t *data = (const uint8_t *)bytes;
+    size_t i;
+    if (!emulator || !bytes || port >= 4u || port >= emulator->serial_ports) return;
+    if (!emulator->echo_serial) return;
+    for (i = 0u; i < count; ++i) xxemul_emit_output(emulator, 1, &data[i], 1u);
+}
+
 uint16_t xxemul_equipment_word(const xxemul *emulator)
 {
     /* Base: floppy present, 80x25 colour. Bits 9-11 = serial ports, 14-15 = parallel. */

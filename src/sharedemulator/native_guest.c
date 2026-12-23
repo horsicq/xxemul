@@ -263,6 +263,19 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
     }
     if (status == XXEMUL_STATUS_OK && options->enable_display)
         status = xxemul_windows_enable_display(machine->emulator);
+    /* COM ports: honour --serial echo, bring extra ports into existence for
+       --serial 3,4 / --serial-stdin 3,4 / --serial-error N, and latch a
+       startup line-status error so a guest's ClearCommError / WaitCommEvent
+       (EV_ERR) sees it. Data is reached through the serial comm API. */
+    if (status == XXEMUL_STATUS_OK) {
+        unsigned com_count = 0u, lpt_count = 0u;
+        xxemul_get_ports(machine->emulator, &com_count, &lpt_count);
+        if (options->serial_ports_min > 0 && (unsigned)options->serial_ports_min > com_count)
+            xxemul_set_ports(machine->emulator, (unsigned)options->serial_ports_min, lpt_count);
+        xxemul_set_port_echo(machine->emulator, options->echo_serial, 0);
+        if (options->serial_error_port > 0)
+            xxemul_serial_line_status(machine->emulator, (unsigned)(options->serial_error_port - 1), options->serial_error_mask);
+    }
 #endif
 #if defined(CX_NATIVE_OS2)
     for (size_t index = 0; status == XXEMUL_STATUS_OK && index < options->image_count; ++index) {

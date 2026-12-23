@@ -22,6 +22,7 @@
 #include "xxemul_internal.h"
 #include "xxemul_windows_context.h"
 #include "xxemul_windows_seh_crt.h"
+#include "xxemul_windows_seh_cxx.h"
 #include "xxemul_windows_unwind64.h"
 #include "xxemul_windows_unwind_arm.h"
 #include "xxemul_windows_process_structures.h"
@@ -309,6 +310,10 @@ typedef struct win_handle {
     uint32_t file_access;
     uint32_t process_access;
     uint16_t root_slot;
+    uint8_t comm_port;            /* COM port index 0-3 for WIN_HANDLE_COMM. */
+    uint32_t comm_mask;           /* SetCommMask event mask. */
+    uint8_t comm_dcb[28];         /* Cached DCB bytes (GetCommState returns what was set). */
+    uint8_t comm_timeouts[20];    /* Cached COMMTIMEOUTS. */
     uint8_t kind;
     uint8_t manual_reset;
     uint8_t signaled;
@@ -330,7 +335,8 @@ enum {
     WIN_HANDLE_SNAPSHOT = 10,
     WIN_HANDLE_TOKEN = 11,
     WIN_HANDLE_MUTEX = 12,
-    WIN_HANDLE_WINDOW_STATION = 13
+    WIN_HANDLE_WINDOW_STATION = 13,
+    WIN_HANDLE_COMM = 14
 };
 
 typedef struct win_allocation {
@@ -459,6 +465,7 @@ enum {
 };
 typedef struct win_seh_frame {
     win_seh_crt_state crt, crt_target;
+    win_seh_cxx_state cxx, cxx_target;
     xxemul_x86_state saved, walk, next_walk;
     xxemul_arm_state saved_arm, walk_arm, next_walk_arm;
     xxemul_mode saved_mode;
@@ -3203,7 +3210,9 @@ static uint8_t win_argument_count(const char *name)
         win_equal(name, "SafeArrayCreate") || win_equal(name, "SafeArrayGetElement") || win_equal(name, "SafeArrayGetLBound") || win_equal(name, "SafeArrayGetUBound") ||
         win_equal(name, "SafeArrayPtrOfIndex") || win_equal(name, "SafeArrayPutElement") || win_equal(name, "GetWindowTextA") || win_equal(name, "OemToCharBuffA") ||
         win_equal(name, "fseek") || win_equal(name, "RegOpenKeyA") || win_equal(name, "RegOpenKeyW") ||
-        win_equal(name, "RegCreateKeyA") || win_equal(name, "RegCreateKeyW"))
+        win_equal(name, "RegCreateKeyA") || win_equal(name, "RegCreateKeyW") ||
+        win_equal(name, "BuildCommDCBA") || win_equal(name, "BuildCommDCBW") || win_equal(name, "WaitCommEvent") ||
+        win_equal(name, "ClearCommError") || win_equal(name, "SetupComm"))
         return 3u;
     if (win_equal(name, "GetProcAddress") || win_equal(name, "HeapCompact") || win_equal(name, "AddVectoredExceptionHandler") || win_equal(name, "WaitForSingleObject") ||
         win_equal(name, "ProcessPrng") || win_equal(name, "GetLogicalProcessorInformation") ||
@@ -3233,7 +3242,10 @@ static uint8_t win_argument_count(const char *name)
         win_equal(name, "CharLowerBuffA") || win_equal(name, "CharLowerBuffW") || win_equal(name, "CharUpperBuffA") || win_equal(name, "CharUpperBuffW") ||
         win_equal(name, "EnumWindows") || win_equal(name, "GetWindowThreadProcessId") || win_equal(name, "SetClipboardData") || win_equal(name, "SetWindowTextA") ||
         win_equal(name, "VkKeyScanExA") || win_equal(name, "GetFileVersionInfoSizeA") || win_equal(name, "GetFileVersionInfoSizeW") || win_equal(name, "fputc") || win_equal(name, "putc") ||
-        win_equal(name, "ungetc") || win_equal(name, "fputs") || win_equal(name, "_setmode"))
+        win_equal(name, "ungetc") || win_equal(name, "fputs") || win_equal(name, "_setmode") ||
+        win_equal(name, "SetCommState") || win_equal(name, "GetCommState") || win_equal(name, "SetCommTimeouts") ||
+        win_equal(name, "GetCommTimeouts") || win_equal(name, "SetCommMask") || win_equal(name, "GetCommMask") ||
+        win_equal(name, "PurgeComm") || win_equal(name, "GetCommModemStatus") || win_equal(name, "EscapeCommFunction"))
         return 2u;
     if (win_equal(name, "CacheSync") || win_equal(name, "QueryPerformanceCounter") || win_equal(name, "QueryPerformanceFrequency") || win_equal(name, "LoadLibraryA") ||
         win_equal(name, "LoadLibraryW") || win_equal(name, "ExitProcess") || win_equal(name, "exit") || win_equal(name, "GetModuleHandleA") ||
@@ -3273,6 +3285,7 @@ static uint8_t win_argument_count(const char *name)
         win_equal(name, "CoTaskMemFree") || win_equal(name, "SafeArrayUnaccessData") || win_equal(name, "VariantClear") || win_equal(name, "VariantInit") ||
         win_equal(name, "CharLowerA") || win_equal(name, "CharUpperA") || win_equal(name, "GetClipboardData") || win_equal(name, "GetKeyboardLayout") ||
         win_equal(name, "GetSystemMetrics") || win_equal(name, "MessageBeep") || win_equal(name, "OpenClipboard") || win_equal(name, "GetActiveProcessorCount") ||
+        win_equal(name, "SetCommBreak") || win_equal(name, "ClearCommBreak") ||
         win_equal(name, "atoi"))
         return 1u;
     return win_import_argument_count(name);
@@ -4109,6 +4122,22 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"kernel32.dll", "CopyFileA"},
     {"kernel32.dll", "CreateDirectoryA"},
     {"kernel32.dll", "CreateFileA"},
+    {"kernel32.dll", "SetCommState"},
+    {"kernel32.dll", "GetCommState"},
+    {"kernel32.dll", "BuildCommDCBA"},
+    {"kernel32.dll", "BuildCommDCBW"},
+    {"kernel32.dll", "SetCommTimeouts"},
+    {"kernel32.dll", "GetCommTimeouts"},
+    {"kernel32.dll", "SetCommMask"},
+    {"kernel32.dll", "GetCommMask"},
+    {"kernel32.dll", "WaitCommEvent"},
+    {"kernel32.dll", "ClearCommError"},
+    {"kernel32.dll", "PurgeComm"},
+    {"kernel32.dll", "SetupComm"},
+    {"kernel32.dll", "GetCommModemStatus"},
+    {"kernel32.dll", "EscapeCommFunction"},
+    {"kernel32.dll", "SetCommBreak"},
+    {"kernel32.dll", "ClearCommBreak"},
     {"kernel32.dll", "DeleteCriticalSection"},
     {"kernel32.dll", "DeleteFileA"},
     {"kernel32.dll", "DuplicateHandle"},
@@ -8189,8 +8218,59 @@ static uint32_t win_fat_last_error(uint16_t err)
     }
 }
 
+/* Recognise a serial device path "COMn" or "\\.\COMn" (n 1-9), case-insensitive;
+ * returns the 1-based COM number or 0 if the path is not a COM device. */
+static unsigned win_comm_port_of(const char *path)
+{
+    const char *p = path;
+    if ((p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/') &&
+        p[2] == '.' && (p[3] == '\\' || p[3] == '/'))
+        p += 4; /* skip the \\.\ device prefix */
+    if ((p[0] == 'C' || p[0] == 'c') && (p[1] == 'O' || p[1] == 'o') &&
+        (p[2] == 'M' || p[2] == 'm') && p[3] >= '1' && p[3] <= '9' && p[4] == '\0')
+        return (unsigned)(p[3] - '0');
+    return 0u;
+}
+
+/* Open a serial device as a WIN_HANDLE_COMM handle backed by the shared UART.
+ * Brings the COM port into existence if needed. Returns a handle or 0 on error. */
+static uint64_t win_comm_open(xxemul_windows *process, const char *guest_path, unsigned port, uint32_t access)
+{
+    size_t i;
+    unsigned serial_count = 0u, parallel_count = 0u;
+    static const uint8_t default_dcb[28] = {
+        28u, 0u, 0u, 0u,        /* DCBlength = 28 */
+        0x80u, 0x25u, 0u, 0u,   /* BaudRate = 9600 */
+        0x11u, 0u, 0u, 0u,      /* control flags: fBinary=1, fDtrControl=enable */
+        0u, 0u,                 /* wReserved */
+        0u, 0u, 0u, 0u,         /* XonLim / XoffLim */
+        8u, 0u, 0u,             /* ByteSize=8, Parity=NO, StopBits=ONE */
+        0x11u, 0x13u, 0u, 0u, 0u, /* Xon/Xoff/Error/Eof/Evt chars */
+        0u, 0u };               /* wReserved1 */
+    xxemul_get_ports(process->emulator, &serial_count, &parallel_count);
+    if (port > serial_count && xxemul_set_ports(process->emulator, (unsigned char)port, (unsigned char)parallel_count) != XXEMUL_STATUS_OK) {
+        process->last_error = 2u; /* ERROR_FILE_NOT_FOUND */
+        return WIN_INVALID_HANDLE;
+    }
+    for (i = 0u; i < WIN_MAX_HANDLES; ++i)
+        if (!process->handles[i].in_use) break;
+    if (i == WIN_MAX_HANDLES) { process->last_error = 4u; return WIN_INVALID_HANDLE; }
+    memset(&process->handles[i], 0, sizeof(process->handles[i]));
+    process->handles[i].kind = WIN_HANDLE_COMM;
+    process->handles[i].comm_port = (uint8_t)(port - 1u);
+    process->handles[i].file_access = access;
+    process->handles[i].references = 1u;
+    process->handles[i].root_slot = (uint16_t)i;
+    process->handles[i].in_use = 1u;
+    memcpy(process->handles[i].comm_dcb, default_dcb, sizeof(default_dcb));
+    (void)win_copy(process->handles[i].file_path, sizeof(process->handles[i].file_path), guest_path);
+    process->last_error = 0u;
+    return 0x100u + i;
+}
+
 static uint64_t win_file_open(xxemul_windows *process, const char *guest_path, uint32_t access, uint32_t disposition)
 {
+    unsigned comm_port;
     char host_path[2048];
     const char *mode;
     const char *image_relative = NULL;
@@ -8208,6 +8288,9 @@ static uint64_t win_file_open(xxemul_windows *process, const char *guest_path, u
         }
         return win_equal(guest_path, "CONIN$") ? 0x10u : 0x11u;
     }
+    /* Serial ports (COMn, \\.\COMn) are backed by the shared UART, not a file. */
+    comm_port = win_comm_port_of(guest_path);
+    if (comm_port) return win_comm_open(process, guest_path, comm_port, access);
     /* \\.\X addresses the DOS device namespace.  The emulator models no
      * debugger drivers or named pipes; Windows reports a missing device
      * link as ERROR_FILE_NOT_FOUND, and Armadillo-class SoftICE probes
@@ -9256,6 +9339,49 @@ static uint64_t win_file_write(xxemul_windows *process, uint64_t handle, uint64_
     if (result >= 0 && bytes_written != 0 && !win_store(process, bytes_written, 4u, (uint32_t)result)) result = -1;
     process->last_error = result < 0 ? 6u : 0u;
     return result < 0 ? 0u : 1u;
+}
+
+/* ReadFile on a WIN_HANDLE_COMM: drain the port's receive FIFO (non-blocking;
+ * zero bytes is still success, matching a comm handle with no data pending). */
+static uint64_t win_comm_read(xxemul_windows *process, win_handle *comm, uint64_t buffer, uint64_t count, uint64_t bytes_read)
+{
+    uint8_t *bytes;
+    size_t taken;
+    if (bytes_read != 0 && !win_store(process, bytes_read, 4u, 0)) return 0u;
+    if (count > WIN_MAX_IO) { process->last_error = 8u; return 0u; }
+    bytes = (uint8_t *)malloc((size_t)(count != 0 ? count : 1u));
+    if (bytes == NULL) { process->last_error = 8u; return 0u; }
+    taken = xxemul_serial_read(process->emulator, comm->comm_port, bytes, (size_t)count);
+    if ((taken && !win_write(process, buffer, bytes, taken)) ||
+        (bytes_read != 0 && !win_store(process, bytes_read, 4u, (uint32_t)taken))) {
+        free(bytes);
+        process->last_error = 6u;
+        return 0u;
+    }
+    free(bytes);
+    process->last_error = 0u;
+    return 1u;
+}
+
+/* WriteFile on a WIN_HANDLE_COMM: transmit the bytes (echoed to stdout when
+ * serial echo is on); the whole buffer is accepted. */
+static uint64_t win_comm_write(xxemul_windows *process, win_handle *comm, uint64_t buffer, uint64_t count, uint64_t bytes_written)
+{
+    uint8_t *bytes;
+    if (bytes_written != 0 && !win_store(process, bytes_written, 4u, 0)) return 0u;
+    if (count > WIN_MAX_IO) { process->last_error = 8u; return 0u; }
+    bytes = (uint8_t *)malloc((size_t)(count != 0 ? count : 1u));
+    if (bytes == NULL) { process->last_error = 8u; return 0u; }
+    if (count && !win_read(process, buffer, bytes, (size_t)count)) {
+        free(bytes);
+        process->last_error = 487u;
+        return 0u;
+    }
+    xxemul_serial_transmit(process->emulator, comm->comm_port, bytes, (size_t)count);
+    free(bytes);
+    if (bytes_written != 0 && !win_store(process, bytes_written, 4u, (uint32_t)count)) { process->last_error = 6u; return 0u; }
+    process->last_error = 0u;
+    return 1u;
 }
 
 static size_t win_encode_utf8(uint32_t scalar, uint8_t *output)
@@ -16817,11 +16943,116 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
          * (cin/getline, scanf, fread) reads console stdin through ReadFile on this build. */
         if (arg[0] == 0x10u)
             return win_console_read_cooked(process, arg[1], (uint32_t)arg[2], arg[3], 0, result);
+        {
+            win_handle *comm = win_handle_at(process, arg[0]);
+            if (comm && comm->kind == WIN_HANDLE_COMM) {
+                *result = win_comm_read(process, comm, arg[1], arg[2], arg[3]);
+                return XXEMUL_STATUS_OK;
+            }
+        }
         *result = win_file_read(process, arg[0], arg[1], arg[2], arg[3]);
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "WriteFile") == 0) {
+        {
+            win_handle *comm = win_handle_at(process, arg[0]);
+            if (comm && comm->kind == WIN_HANDLE_COMM) {
+                *result = win_comm_write(process, comm, arg[1], arg[2], arg[3]);
+                return XXEMUL_STATUS_OK;
+            }
+        }
         *result = win_file_write(process, arg[0], arg[1], arg[2], arg[3]);
+        return XXEMUL_STATUS_OK;
+    }
+    /* Win32 serial comm API, backed by the shared UART (emulator->uart[port]).
+     * Line errors raised via --serial-error / xxemul_serial_line_status surface
+     * through ClearCommError (CE_*) and WaitCommEvent (EV_ERR). */
+    if (strcmp(name, "BuildCommDCBA") == 0 || strcmp(name, "BuildCommDCBW") == 0) {
+        /* Parse "baud,parity,data,stop" into the caller's DCB; be lenient. */
+        uint8_t dcb[28];
+        char spec[128];
+        unsigned long baud = 9600u; unsigned data = 8u, stop = 0u; char par = 'n';
+        if (!win_guest_string(process, arg[0], spec, sizeof(spec), win_suffix(name, "W")) ||
+            !win_read(process, arg[1], dcb, sizeof(dcb))) { process->last_error = 87u; return XXEMUL_STATUS_OK; }
+        {
+            const char *s = spec;
+            while (*s == ' ') ++s;
+            baud = strtoul(s, NULL, 10);
+            { const char *c = strchr(s, ','); if (c && c[1]) par = c[1]; if (c) { const char *d = strchr(c + 1, ','); if (d && d[1]) data = (unsigned)strtoul(d + 1, NULL, 10); if (d) { const char *e = strchr(d + 1, ','); if (e && e[1] == '2') stop = 2u; } } }
+        }
+        dcb[0] = 28u; dcb[1] = dcb[2] = dcb[3] = 0u;
+        dcb[4] = (uint8_t)(baud & 0xFFu); dcb[5] = (uint8_t)((baud >> 8) & 0xFFu);
+        dcb[6] = (uint8_t)((baud >> 16) & 0xFFu); dcb[7] = (uint8_t)((baud >> 24) & 0xFFu);
+        dcb[18] = (uint8_t)data;
+        dcb[19] = (uint8_t)(par == 'o' || par == 'O' ? 1u : par == 'e' || par == 'E' ? 2u : par == 'm' || par == 'M' ? 3u : par == 's' || par == 'S' ? 4u : 0u);
+        dcb[20] = (uint8_t)stop;
+        if (!win_write(process, arg[1], dcb, sizeof(dcb))) { process->last_error = 87u; return XXEMUL_STATUS_OK; }
+        *result = 1u; process->last_error = 0u;
+        return XXEMUL_STATUS_OK;
+    }
+    if (strcmp(name, "SetCommState") == 0 || strcmp(name, "GetCommState") == 0 ||
+        strcmp(name, "SetCommTimeouts") == 0 || strcmp(name, "GetCommTimeouts") == 0 ||
+        strcmp(name, "SetCommMask") == 0 || strcmp(name, "GetCommMask") == 0 ||
+        strcmp(name, "WaitCommEvent") == 0 || strcmp(name, "ClearCommError") == 0 ||
+        strcmp(name, "PurgeComm") == 0 || strcmp(name, "SetupComm") == 0 ||
+        strcmp(name, "GetCommModemStatus") == 0 || strcmp(name, "EscapeCommFunction") == 0 ||
+        strcmp(name, "SetCommBreak") == 0 || strcmp(name, "ClearCommBreak") == 0) {
+        win_handle *comm = win_handle_at(process, arg[0]);
+        unsigned port;
+        if (!comm || comm->kind != WIN_HANDLE_COMM) { process->last_error = 6u; return XXEMUL_STATUS_OK; }
+        port = comm->comm_port;
+        if (strcmp(name, "SetCommState") == 0) {
+            if (!win_read(process, arg[1], comm->comm_dcb, sizeof(comm->comm_dcb))) return XXEMUL_STATUS_OK;
+            *result = 1u; process->last_error = 0u;
+        } else if (strcmp(name, "GetCommState") == 0) {
+            comm->comm_dcb[0] = (uint8_t)sizeof(comm->comm_dcb); /* DCBlength */
+            if (!win_write(process, arg[1], comm->comm_dcb, sizeof(comm->comm_dcb))) return XXEMUL_STATUS_OK;
+            *result = 1u; process->last_error = 0u;
+        } else if (strcmp(name, "SetCommTimeouts") == 0) {
+            if (!win_read(process, arg[1], comm->comm_timeouts, sizeof(comm->comm_timeouts))) return XXEMUL_STATUS_OK;
+            *result = 1u; process->last_error = 0u;
+        } else if (strcmp(name, "GetCommTimeouts") == 0) {
+            if (!win_write(process, arg[1], comm->comm_timeouts, sizeof(comm->comm_timeouts))) return XXEMUL_STATUS_OK;
+            *result = 1u; process->last_error = 0u;
+        } else if (strcmp(name, "SetCommMask") == 0) {
+            comm->comm_mask = (uint32_t)arg[1];
+            *result = 1u; process->last_error = 0u;
+        } else if (strcmp(name, "GetCommMask") == 0) {
+            if (!win_store(process, arg[1], 4u, comm->comm_mask)) return XXEMUL_STATUS_OK;
+            *result = 1u; process->last_error = 0u;
+        } else if (strcmp(name, "WaitCommEvent") == 0) {
+            /* Report the masked events currently pending; does not consume them.
+             * Non-blocking: an empty result still returns TRUE. */
+            unsigned errors = xxemul_serial_line_errors(process->emulator, port);
+            unsigned events = 0u;
+            if (errors) events |= 0x0080u;              /* EV_ERR */
+            if (errors & 0x10u) events |= 0x0040u;      /* EV_BREAK */
+            if (xxemul_serial_rx_count(process->emulator, port)) events |= 0x0001u; /* EV_RXCHAR */
+            events &= comm->comm_mask;
+            if (!win_store(process, arg[1], 4u, events)) return XXEMUL_STATUS_OK;
+            *result = 1u; process->last_error = 0u;
+        } else if (strcmp(name, "ClearCommError") == 0) {
+            unsigned errors = xxemul_serial_take_line_errors(process->emulator, port); /* CE_* == LSR error bits */
+            unsigned inque = xxemul_serial_rx_count(process->emulator, port);
+            if (arg[1] != 0u && !win_store(process, arg[1], 4u, errors)) return XXEMUL_STATUS_OK;
+            if (arg[2] != 0u) { /* COMSTAT: flags DWORD, cbInQue, cbOutQue */
+                if (!win_store(process, arg[2], 4u, 0u) || !win_store(process, arg[2] + 4u, 4u, inque) ||
+                    !win_store(process, arg[2] + 8u, 4u, 0u)) return XXEMUL_STATUS_OK;
+            }
+            *result = 1u; process->last_error = 0u;
+        } else if (strcmp(name, "PurgeComm") == 0) {
+            if (arg[1] & 0x0008u) { /* PURGE_RXCLEAR: drain the receive FIFO */
+                uint8_t drop[16];
+                while (xxemul_serial_read(process->emulator, port, drop, sizeof(drop)) != 0u) { }
+            }
+            *result = 1u; process->last_error = 0u;
+        } else if (strcmp(name, "GetCommModemStatus") == 0) {
+            if (!win_store(process, arg[1], 4u, xxemul_serial_modem_status(process->emulator, port) & 0xF0u)) return XXEMUL_STATUS_OK;
+            *result = 1u; process->last_error = 0u;
+        } else {
+            /* SetupComm, EscapeCommFunction, SetCommBreak, ClearCommBreak: accepted. */
+            *result = 1u; process->last_error = 0u;
+        }
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "CloseHandle") == 0) {
@@ -19336,6 +19567,8 @@ static xxemul_status win_seh_return(xxemul_windows *process, xxemul_step_info *i
 static int win_seh_crt_api(xxemul_windows *, const char *, const uint64_t *, xxemul_status *);
 static int win_seh_crt_return(xxemul_windows *, win_seh_frame *, uint32_t, xxemul_status *);
 static int win_seh_crt_finish_target(xxemul_windows *, win_seh_frame *, xxemul_status *);
+static int win_seh_cxx_return(xxemul_windows *, win_seh_frame *, uint32_t, xxemul_status *);
+static int win_seh_cxx_finish_target(xxemul_windows *, win_seh_frame *, xxemul_status *);
 static xxemul_status win_thread_yield(xxemul_windows *process, xxemul_step_info *info);
 static xxemul_status win_thread_finish(xxemul_windows *process, uint32_t code, xxemul_step_info *info);
 static void win_seh_abandon(xxemul_windows *process);
@@ -20134,6 +20367,7 @@ static xxemul_status win_seh_finish_unwind(xxemul_windows *process, win_seh_fram
     size_t size = xxemul_windows_context_size(e);
     xxemul_status status;
     if (win_seh_crt_finish_target(process, frame, &status)) return status;
+    if (win_seh_cxx_finish_target(process, frame, &status)) return status;
     if (e->arch == XXEMUL_ARCH_X86 && win_word_size(e) == 4u) {
         frame->saved.gpr[XXEMUL_X86_RAX] = (uint32_t)frame->return_value;
         if (win_seh_frame_context(process, frame, &frame->saved, &frame->saved_arm, bytes, size) != XXEMUL_STATUS_OK) return XXEMUL_STATUS_INVALID_ARGUMENT;
@@ -20432,6 +20666,10 @@ static xxemul_status win_seh_return(xxemul_windows *process, xxemul_step_info *i
         win_seh_step_info(process, info, previous_ip);
         return status;
     }
+    if (win_seh_cxx_return(process, frame, result, &status)) {
+        win_seh_step_info(process, info, previous_ip);
+        return status;
+    }
     if (process->emulator->arch == XXEMUL_ARCH_X86 && win_word_size(process->emulator) == 4u && frame->call_kind == WIN_SEH_CALL_FRAME)
         if (!win_store(process, win_current_teb(process), 4u, frame->registration)) return XXEMUL_STATUS_ADDRESS_FAULT;
     if (frame->call_kind == WIN_SEH_CALL_CONSOLIDATE) {
@@ -20682,6 +20920,7 @@ static xxemul_status win_longjmp_begin(xxemul_windows *process, const xxemul_x86
 }
 
 #include "xxemul_windows_seh_crt.inc"
+#include "xxemul_windows_seh_cxx.inc"
 
 static int win_exception_api(xxemul_windows *process, const win_api *api, const uint64_t *arguments, uint64_t return_address, xxemul_step_info *info,
                              xxemul_status *status)
@@ -20706,6 +20945,10 @@ static int win_exception_api(xxemul_windows *process, const win_api *api, const 
         return 1;
     }
     if (win_seh_crt_api(process, name, arguments, status)) {
+        win_seh_step_info(process, info, ip);
+        return 1;
+    }
+    if (win_seh_cxx_api(process, name, status) || win_seh_cxx_throw(process, name, &caller, &arm, return_address, status)) {
         win_seh_step_info(process, info, ip);
         return 1;
     }

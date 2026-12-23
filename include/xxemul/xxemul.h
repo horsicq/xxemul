@@ -345,6 +345,27 @@ XXEMUL_API unsigned xxemul_serial_input(xxemul *emulator, unsigned port, const v
  * (IER bit 2) this asserts its IRQ; the guest clears it by reading the LSR. */
 XXEMUL_API void xxemul_serial_line_status(xxemul *emulator, unsigned port, unsigned flags);
 
+/* Drain up to max bytes from a COM port's receive FIFO into bytes; returns the
+ * count taken. Backs ReadFile on a Win32 comm handle and INT 14h receive. */
+XXEMUL_API size_t xxemul_serial_read(xxemul *emulator, unsigned port, void *bytes, size_t max);
+
+/* Bytes waiting in a COM port's receive FIFO (COMSTAT cbInQue). */
+XXEMUL_API unsigned xxemul_serial_rx_count(const xxemul *emulator, unsigned port);
+
+/* A COM port's latched LSR line errors (0x02 OE, 0x04 PE, 0x08 FE, 0x10 BI)
+ * without clearing them (for WaitCommEvent, which does not consume them). */
+XXEMUL_API unsigned xxemul_serial_line_errors(const xxemul *emulator, unsigned port);
+
+/* Return a COM port's latched LSR line errors (0x02 OE, 0x04 PE, 0x08 FE,
+ * 0x10 BI) and clear them, as a LSR read or ClearCommError does. */
+XXEMUL_API unsigned xxemul_serial_take_line_errors(xxemul *emulator, unsigned port);
+
+/* A COM port's modem-status register (bits 4-7 CTS/DSR/RI/DCD levels). */
+XXEMUL_API unsigned xxemul_serial_modem_status(const xxemul *emulator, unsigned port);
+
+/* Transmit bytes from a COM port; echoes to stdout when serial echo is on. */
+XXEMUL_API void xxemul_serial_transmit(xxemul *emulator, unsigned port, const void *bytes, size_t count);
+
 /** Receives bytes written through DOS or BIOS teletype output. */
 typedef void (*xxemul_dos_output_callback)(void *context, uint8_t byte);
 

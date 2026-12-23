@@ -1833,6 +1833,7 @@ xxemul_status xxemul_elf_primary_select_function(xxemul *emulator, const char *n
     *address = 0;
     if (!emulator || !emulator->elf_primary || emulator->elf_primary->primary_stage || !name || !*name)
         return XXEMUL_STATUS_INVALID_ARGUMENT;
+    emulator->elf_primary->selected_function = 0;
     while ((candidate = xxemul_elf_primary_next_function(emulator, &cursor, address)) != NULL) {
         if (strcmp(candidate, name) == 0) {
             emulator->elf_primary->selected_function = *address;
