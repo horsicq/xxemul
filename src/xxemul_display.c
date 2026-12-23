@@ -204,6 +204,9 @@ void xxemul_dos_video_dimensions(const xxemul *emulator, unsigned *width, unsign
         *height = 200u;
     } else if (xxemul_video_is_planar16(emulator->video_mode)) {
         planar16_geometry(emulator->video_mode, width, height);
+    } else if (xxemul_video_is_cga(emulator->video_mode)) {
+        *width = emulator->video_mode == 0x06u ? 640u : 320u;
+        *height = 200u;
     } else {
         *width = XXEMUL_DISPLAY_WIDTH;
         *height = XXEMUL_DISPLAY_HEIGHT;
@@ -214,7 +217,7 @@ xxemul_status xxemul_video_set_mode(xxemul *emulator, uint8_t selection)
 {
     uint8_t mode = selection & 0x7fu;
     int was_planar = xxemul_video_is_planar16(emulator->video_mode) || unchained_256(emulator);
-    if (!xxemul_video_is_text(mode) && !xxemul_video_is_planar16(mode) && mode != XXEMUL_VGA_256_MODE) {
+    if (!xxemul_video_is_text(mode) && !xxemul_video_is_planar16(mode) && !xxemul_video_is_cga(mode) && mode != XXEMUL_VGA_256_MODE) {
         return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     }
     if (xxemul_video_is_planar16(mode) || mode == XXEMUL_VGA_256_MODE) {
@@ -255,6 +258,8 @@ xxemul_status xxemul_video_set_mode(xxemul *emulator, uint8_t selection)
         }
     }
     emulator->video_mode = mode;
+    /* BIOS default for the 320x200 modes: palette 1 (cyan/magenta/white), bright. */
+    if (xxemul_video_is_cga(mode)) emulator->cga_color_select = mode == 0x06u ? 0x0fu : 0x30u;
     emulator->vga_attribute = (xxemul_vga_attribute){.address = 0x20u};
     if (mode == XXEMUL_VGA_256_MODE) emulator->vga_attribute.registers[0x10] = 0x41u;
     emulator->vga_dac.initialized = 0;
@@ -479,6 +484,8 @@ int xxemul_vga_port_out(xxemul *emulator, uint16_t port, uint8_t value)
         attribute->data_phase ^= 1u;
         return 1;
     }
+    if (port == 0x3d8u) { emulator->cga_mode_control = value; return 1; }
+    if (port == 0x3d9u) { emulator->cga_color_select = value; return 1; }
     xxemul_vga_planar *vga = graphics_vga(emulator);
     if (!vga) return 0;
     if (port == 0x3c2u) {
@@ -515,6 +522,10 @@ void xxemul_video_clear(xxemul *emulator)
     if (emulator->video_mode == XXEMUL_VGA_256_MODE) {
         xx_mem_zero(emulator->region_data + XXEMUL_GRAPHICS_BASE, XXEMUL_VGA_PLANE_SIZE);
         if (emulator->vga_planar) xx_mem_zero(emulator->vga_planar->planes, sizeof(emulator->vga_planar->planes));
+        return;
+    }
+    if (xxemul_video_is_cga(emulator->video_mode)) {
+        xx_mem_zero(emulator->region_data + 0xb8000u, 0x4000u); /* 16 KiB CGA frame buffer */
         return;
     }
     for (cell = 0u; cell < XXEMUL_TEXT_COLUMNS * XXEMUL_TEXT_ROWS; ++cell) {
@@ -713,6 +724,36 @@ xxemul_status xxemul_display_render(xxemul *emulator, uint32_t *pixels, size_t s
             size_t source_y = y * 200u / XXEMUL_DISPLAY_HEIGHT;
             for (x = 0u; x < XXEMUL_DISPLAY_WIDTH; ++x) {
                 pixels[y * stride_pixels + x] = palette_color(emulator, video[source_y * 320u + x / 2u]);
+            }
+        }
+        return XXEMUL_STATUS_OK;
+    }
+    if (xxemul_video_is_cga(emulator->video_mode)) {
+        /* Packed, interleaved CGA frame buffer at B800h stretched to the raster.
+         * Even scanlines live in the first bank, odd scanlines at +2000h. */
+        const uint8_t mode = emulator->video_mode;
+        const unsigned width = mode == 0x06u ? 640u : 320u;
+        const uint8_t sel = emulator->cga_color_select;
+        const uint8_t *base = emulator->region_data + 0xb8000u;
+        const uint8_t intensity = (sel & 0x10u) ? 8u : 0u;
+        uint8_t pal[4];
+        pal[0] = sel & 0x0fu;
+        if (sel & 0x20u) { pal[1] = 3u | intensity; pal[2] = 5u | intensity; pal[3] = 7u | intensity; }
+        else { pal[1] = 2u | intensity; pal[2] = 4u | intensity; pal[3] = 6u | intensity; }
+        for (y = 0u; y < XXEMUL_DISPLAY_HEIGHT; ++y) {
+            unsigned source_y = (unsigned)y * 200u / XXEMUL_DISPLAY_HEIGHT;
+            const uint8_t *row = base + ((source_y & 1u) ? 0x2000u : 0u) + (size_t)(source_y >> 1u) * 80u;
+            for (x = 0u; x < XXEMUL_DISPLAY_WIDTH; ++x) {
+                unsigned source_x = (unsigned)x * width / XXEMUL_DISPLAY_WIDTH;
+                uint8_t index;
+                if (mode == 0x06u) {
+                    uint8_t bit = (uint8_t)((row[source_x >> 3u] >> (7u - (source_x & 7u))) & 1u);
+                    index = bit ? ((sel & 0x0fu) ? (sel & 0x0fu) : 0x0fu) : 0u;
+                } else {
+                    uint8_t byte = row[source_x >> 2u];
+                    index = pal[(byte >> (2u * (3u - (source_x & 3u)))) & 3u];
+                }
+                pixels[y * stride_pixels + x] = xxemul_vga_colors[index & 15u];
             }
         }
         return XXEMUL_STATUS_OK;

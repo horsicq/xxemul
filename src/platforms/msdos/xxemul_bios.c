@@ -58,6 +58,14 @@ void xxemul_bios_initialize_vectors(xxemul *emulator)
     /* A guest hardware hook can chain to the saved BIOS keyboard entry. */
     bios_iret_vector(memory, 0x09u, XXEMUL_DOS_INT09_THUNK_OFFSET);
     bios_iret_vector(memory, 0x1bu, 0x0180u);
+    /* Serviced BIOS interrupts programs also invoke through the IVT (int86 /
+     * geninterrupt), e.g. INT 12h memory size. Without an installed vector the
+     * C-library far-call reads 0000:0000 and jumps there. */
+    bios_iret_vector(memory, 0x12u, XXEMUL_DOS_INT12_THUNK_OFFSET);
+    bios_iret_vector(memory, 0x13u, XXEMUL_DOS_INT13_THUNK_OFFSET);
+    bios_iret_vector(memory, 0x14u, XXEMUL_DOS_INT14_THUNK_OFFSET);
+    bios_iret_vector(memory, 0x17u, XXEMUL_DOS_INT17_THUNK_OFFSET);
+    bios_iret_vector(memory, 0x1au, XXEMUL_DOS_INT1A_THUNK_OFFSET);
     /* Match the ROM default for the unused software vectors above EMS. */
     for (unsigned vector = 0x68u; vector <= 0x6fu; ++vector) {
         bios_iret_vector(memory, vector, 0x1060u);

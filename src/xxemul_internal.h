@@ -115,6 +115,14 @@ typedef struct xxemul_dpmi_memory_block {
 #define XXEMUL_DOS_INT15_THUNK_OFFSET 0x0160u
 #define XXEMUL_DOS_INT33_THUNK_OFFSET 0x0170u
 #define XXEMUL_DOS_INT11_THUNK_OFFSET 0x0190u
+/* BIOS services that the dispatcher handles but that programs also reach via the
+ * IVT (int86/geninterrupt far-call the vector), so each needs an IRET stub and a
+ * thunk-offset->vector mapping; without them the far-call lands at 0000:0000. */
+#define XXEMUL_DOS_INT12_THUNK_OFFSET 0x01a0u
+#define XXEMUL_DOS_INT13_THUNK_OFFSET 0x01b0u
+#define XXEMUL_DOS_INT14_THUNK_OFFSET 0x01c0u
+#define XXEMUL_DOS_INT17_THUNK_OFFSET 0x01d0u
+#define XXEMUL_DOS_INT1A_THUNK_OFFSET 0x01e0u
 
 typedef struct xxemul_dpmi_callback {
     uint32_t procedure_offset, packet_offset;
@@ -253,6 +261,8 @@ struct xxemul {
     uint8_t cursor_row;
     uint8_t cursor_column;
     uint8_t text_attribute;
+    uint8_t cga_color_select; /* CGA port 3D9h: palette/intensity/background */
+    uint8_t cga_mode_control; /* CGA port 3D8h: mode control */
     uint16_t key_queue[32];
     uint8_t key_head;
     uint8_t dos_pending_scan;
@@ -489,10 +499,16 @@ static inline int xxemul_video_is_planar16(uint8_t mode)
 {
     return mode == 0x0du || mode == 0x0eu || mode == 0x10u || mode == 0x12u;
 }
+/* CGA graphics modes: packed, interleaved pixels in regular RAM at B800h.
+ * 04h/05h are 320x200 2bpp (4 colors); 06h is 640x200 1bpp (2 colors). */
+static inline int xxemul_video_is_cga(uint8_t mode)
+{
+    return mode == 0x04u || mode == 0x05u || mode == 0x06u;
+}
 /* Character columns the BIOS reports for a mode (BDA 40:4A, INT 10h/AH=0Fh). */
 static inline unsigned xxemul_video_text_columns(uint8_t mode)
 {
-    return mode <= 0x01u || mode == 0x0du || mode == 0x13u ? 40u : 80u;
+    return mode <= 0x01u || mode == 0x04u || mode == 0x05u || mode == 0x0du || mode == 0x13u ? 40u : 80u;
 }
 static inline uint32_t xxemul_video_text_base(uint8_t mode)
 {

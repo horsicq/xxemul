@@ -689,6 +689,11 @@ static uint8_t xxemul_x86_dos_rom_vector(uint64_t offset)
         case XXEMUL_DOS_INT2F_THUNK_OFFSET: return 0x2fu;
         case XXEMUL_DOS_INT33_THUNK_OFFSET:
         case XXEMUL_DOS_INT33_THUNK_OFFSET + 1u: return 0x33u;
+        case XXEMUL_DOS_INT12_THUNK_OFFSET: return 0x12u;
+        case XXEMUL_DOS_INT13_THUNK_OFFSET: return 0x13u;
+        case XXEMUL_DOS_INT14_THUNK_OFFSET: return 0x14u;
+        case XXEMUL_DOS_INT17_THUNK_OFFSET: return 0x17u;
+        case XXEMUL_DOS_INT1A_THUNK_OFFSET: return 0x1au;
         default: return 0u;
     }
 }
