@@ -1,0 +1,426 @@
+/* Copyright (c) 2026 hors<horsicq@gmail.com> */
+
+/* Save-state of the Linux/FreeBSD ELF process. Included by xxemul_linux.c.
+ *
+ * "LNX " payload (little-endian):
+ *   u32   sizeof(xxemul_linux_process)
+ *   raw   the process with every pointer and host switch zeroed: the ABI flags,
+ *         exit/exec record, brk and mmap cursors, TLS bases, paths, auxv, the
+ *         open file descriptions (flags, size, offset, serial port, path), the
+ *         descriptor table, the mapping table, syscall statistics and the
+ *         mount point of the FAT image (prefix, host path, access)
+ *   u64   size of the program image (self_data), u64 its FNV-1a hash. The image
+ *         itself is not stored: a state loads only into a machine created from
+ *         the same ELF, whose image, loader graph and symbol table stay live
+ *   exec_argc strings, then exec_envc strings (the pending execve vectors)
+ *   u8    an execve image is owned; then u64 size and the bytes
+ *   per used file description, in index order: u64 size and the content
+ *   per used mapping, in index order: a bitmap with one bit per 4 KiB page
+ *         (1 = stored), then the stored pages; absent pages are all zero
+ *   u32   size of the ELF loader cursor (0 without a primary ET_DYN image) and
+ *         the cursor (xxemul_elf_primary_save_cursor)
+ *
+ * The Linux file model reads a whole file at open and writes it back at close,
+ * so a description owns no host handle: its content travels in the state and
+ * nothing is re-opened on load. A dirty description is written to its host path
+ * (or into the FAT image) when the restored guest closes it, as it would have
+ * been without the save. The FAT image is re-mounted by path; a live image with
+ * the same path and access is kept.
+ *
+ * Not covered: the successor of an execve (it runs another image than the one
+ * the frontend loads, so its state could never be matched to a machine); a save
+ * of such a process is refused. */
+
+#define LINUX_STATE_PAGE ((size_t)LINUX_PAGE)
+
+typedef struct linux_state_prepared {
+    xxemul_linux_process *process; /* detached replacement; owns its buffers */
+    int image_reused;              /* process->image is the live process's object */
+    uint8_t *cursor;               /* ELF loader cursor, checked against the live loader */
+    size_t cursor_size;
+} linux_state_prepared;
+
+static uint64_t linux_state_hash(const uint8_t *bytes, size_t size)
+{
+    uint64_t hash = UINT64_C(0xcbf29ce484222325);
+    size_t index;
+    for (index = 0u; index < size; ++index) {
+        hash ^= bytes[index];
+        hash *= UINT64_C(0x100000001b3);
+    }
+    return hash;
+}
+
+/* Every pointer and host-owned switch of a process, cleared. */
+static void linux_state_clear_pointers(xxemul_linux_process *process)
+{
+    size_t index;
+    process->emulator = NULL;
+    for (index = 0u; index <= LINUX_MAX_EXEC_STRINGS; ++index) {
+        process->exec_argv[index] = NULL;
+        process->exec_envp[index] = NULL;
+    }
+    process->exec_owned_image = NULL;
+    process->self_data = NULL;
+    for (index = 0u; index < LINUX_MAX_FDS; ++index) {
+        process->files[index].image = NULL;
+        process->files[index].data = NULL;
+    }
+    for (index = 0u; index < LINUX_MAX_MAPS; ++index) process->maps[index].data = NULL;
+    process->output = NULL;
+    process->output_context = NULL;
+    process->syscall_stats_enabled = 0; /* a diagnostic switch of the host environment */
+    process->image = NULL;
+}
+
+static int linux_state_page_stored(const uint8_t *page)
+{
+    size_t index;
+    for (index = 0u; index < LINUX_STATE_PAGE; ++index)
+        if (page[index]) return 1;
+    return 0;
+}
+
+static void linux_state_put_pages(xxemul_state_buffer *out, const uint8_t *data, size_t size)
+{
+    size_t pages = size / LINUX_STATE_PAGE;
+    size_t bitmap_size = (pages + 7u) / 8u;
+    size_t bitmap_offset = out->size, index;
+    if (!xxemul_state_reserve(out, bitmap_size)) return;
+    memset(out->data + bitmap_offset, 0, bitmap_size);
+    for (index = 0u; index < pages; ++index) {
+        const uint8_t *page = data + index * LINUX_STATE_PAGE;
+        if (!linux_state_page_stored(page)) continue;
+        xxemul_state_put(out, page, LINUX_STATE_PAGE);
+        if (out->failed) return;
+        out->data[bitmap_offset + index / 8u] |= (uint8_t)(1u << (index % 8u));
+    }
+}
+
+/* Expands a page stream into `target` (zero-filled storage of `size` bytes). */
+static int linux_state_get_pages(xxemul_state_cursor *cursor, uint8_t *target, size_t size)
+{
+    size_t pages = size / LINUX_STATE_PAGE;
+    const uint8_t *bitmap = xxemul_state_take(cursor, (pages + 7u) / 8u);
+    size_t index;
+    if (!bitmap) return 0;
+    for (index = 0u; index < pages; ++index) {
+        const uint8_t *page;
+        if (!(bitmap[index / 8u] & (1u << (index % 8u)))) continue;
+        page = xxemul_state_take(cursor, LINUX_STATE_PAGE);
+        if (!page) return 0;
+        memcpy(target + index * LINUX_STATE_PAGE, page, LINUX_STATE_PAGE);
+    }
+    return 1;
+}
+
+xxemul_status xxemul_linux_state_save(xxemul *emulator, xxemul_state_buffer *out, char *error, size_t error_size)
+{
+    xxemul_linux_process *process = emulator ? emulator->linux_process : NULL;
+    xxemul_linux_process *copy;
+    uint8_t cursor[XXEMUL_ELF_PRIMARY_CURSOR_SIZE];
+    size_t cursor_size, index;
+
+    if (!process) {
+        xxemul_state_message(error, error_size, "The machine has no Linux/FreeBSD process");
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    }
+    if (process->exec_successor) {
+        xxemul_state_message(error, error_size,
+                             "Save state is not supported after the guest replaced its program with execve");
+        return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    }
+    if (process->image && !process->image_path[0]) {
+        xxemul_state_message(error, error_size, "The path of the mounted disk image is too long to record in a state");
+        return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    }
+    copy = (xxemul_linux_process *)malloc(sizeof(*copy));
+    if (!copy) {
+        xxemul_state_message(error, error_size, "Out of memory while saving the Linux process");
+        return XXEMUL_STATUS_OUT_OF_MEMORY;
+    }
+    memcpy(copy, process, sizeof(*copy));
+    linux_state_clear_pointers(copy);
+    /* The allocation size of a description is a host detail. */
+    for (index = 0u; index < LINUX_MAX_FDS; ++index) copy->files[index].capacity = copy->files[index].size;
+    if (!process->image) {
+        copy->image_writable = 0;
+        memset(copy->image_prefix, 0, sizeof(copy->image_prefix));
+        memset(copy->image_path, 0, sizeof(copy->image_path));
+    }
+    xxemul_state_put_u32(out, (uint32_t)sizeof(*copy));
+    xxemul_state_put(out, copy, sizeof(*copy));
+    free(copy);
+
+    xxemul_state_put_u64(out, (uint64_t)process->self_size);
+    xxemul_state_put_u64(out, linux_state_hash(process->self_data, process->self_size));
+    for (index = 0u; index < process->exec_argc; ++index) xxemul_state_put_string(out, process->exec_argv[index]);
+    for (index = 0u; index < process->exec_envc; ++index) xxemul_state_put_string(out, process->exec_envp[index]);
+    xxemul_state_put_u8(out, process->exec_owned_image != NULL);
+    if (process->exec_owned_image) {
+        xxemul_state_put_u64(out, (uint64_t)process->exec_owned_size);
+        xxemul_state_put(out, process->exec_owned_image, process->exec_owned_size);
+    }
+    for (index = 3u; index < LINUX_MAX_FDS; ++index) {
+        const linux_file *file = &process->files[index];
+        if (!file->used) continue;
+        xxemul_state_put_u64(out, (uint64_t)file->size);
+        xxemul_state_put(out, file->data, file->size);
+    }
+    for (index = 0u; index < LINUX_MAX_MAPS; ++index) {
+        const linux_map *map = &process->maps[index];
+        if (map->used) linux_state_put_pages(out, map->data, (size_t)map->size);
+    }
+    cursor_size = xxemul_elf_primary_save_cursor(emulator, cursor, sizeof(cursor));
+    xxemul_state_put_u32(out, (uint32_t)cursor_size);
+    xxemul_state_put(out, cursor, cursor_size);
+    return XXEMUL_STATUS_OK;
+}
+
+/* Frees a detached replacement. The live process and (when reused) its image are not touched. */
+void xxemul_linux_state_discard(void *opaque)
+{
+    linux_state_prepared *prepared = (linux_state_prepared *)opaque;
+    xxemul_linux_process *process;
+    size_t index;
+    if (!prepared) return;
+    process = prepared->process;
+    if (process) {
+        for (index = 0u; index < LINUX_MAX_FDS; ++index) free(process->files[index].data);
+        for (index = 0u; index < LINUX_MAX_MAPS; ++index) free(process->maps[index].data);
+        for (index = 0u; index < LINUX_MAX_EXEC_STRINGS; ++index) {
+            free(process->exec_argv[index]);
+            free(process->exec_envp[index]);
+        }
+        free(process->exec_owned_image);
+        if (process->image && !prepared->image_reused) xxemul_fat_close(process->image);
+        free(process);
+    }
+    free(prepared->cursor);
+    free(prepared);
+}
+
+/* Force a terminator into a fixed text field read from a file. */
+#define LINUX_STATE_TERMINATE(field) ((field)[sizeof(field) - 1u] = '\0')
+
+xxemul_status xxemul_linux_state_prepare(xxemul *emulator, const uint8_t *data, size_t size, void **result,
+                                         char *error, size_t error_size)
+{
+    xxemul_state_cursor cursor = {data, size, 0u, 0};
+    xxemul_linux_process *live = emulator ? emulator->linux_process : NULL;
+    xxemul_linux_process *process = NULL;
+    linux_state_prepared *prepared = NULL;
+    const uint8_t *raw;
+    uint64_t self_size, self_hash;
+    uint32_t cursor_size;
+    size_t index;
+    xxemul_status status = XXEMUL_STATUS_INVALID_IMAGE;
+    const char *problem = "The Linux process of the state file is malformed";
+
+    *result = NULL;
+    if (!live) {
+        xxemul_state_message(error, error_size, "The machine has no Linux/FreeBSD process");
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    }
+    if (xxemul_state_get_u32(&cursor) != (uint32_t)sizeof(*process) || !(raw = xxemul_state_take(&cursor, sizeof(*process)))) {
+        xxemul_state_message(error, error_size, "The Linux process of the state file was written by a different emulator build");
+        return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    }
+    prepared = (linux_state_prepared *)calloc(1u, sizeof(*prepared));
+    process = (xxemul_linux_process *)malloc(sizeof(*process));
+    if (!prepared || !process) {
+        free(process);
+        free(prepared);
+        xxemul_state_message(error, error_size, "Out of memory while loading the Linux process");
+        return XXEMUL_STATUS_OUT_OF_MEMORY;
+    }
+    memcpy(process, raw, sizeof(*process));
+    linux_state_clear_pointers(process);
+    prepared->process = process;
+    if (process->exec_argc > LINUX_MAX_EXEC_STRINGS || process->exec_envc > LINUX_MAX_EXEC_STRINGS) {
+        process->exec_argc = process->exec_envc = 0u;
+        goto failed;
+    }
+
+    /* 1. The program: the state continues this very image under this very ABI. */
+    self_size = xxemul_state_get_u64(&cursor);
+    self_hash = xxemul_state_get_u64(&cursor);
+    if (cursor.failed) goto failed;
+    if (live->exec_successor || process->exec_successor || !process->is_64 != !live->is_64 || !process->big_endian != !live->big_endian ||
+        !process->freebsd != !live->freebsd || self_size != (uint64_t)live->self_size ||
+        self_hash != linux_state_hash(live->self_data, live->self_size)) {
+        xxemul_state_message(error, error_size, "The state file was saved from another program than the one loaded now");
+        status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+        problem = NULL;
+        goto failed;
+    }
+
+    /* 2. The plain part: every index and size the dispatcher trusts. */
+    LINUX_STATE_TERMINATE(process->exec_path);
+    LINUX_STATE_TERMINATE(process->self_path);
+    LINUX_STATE_TERMINATE(process->workdir);
+    LINUX_STATE_TERMINATE(process->image_prefix);
+    LINUX_STATE_TERMINATE(process->image_path);
+    if (process->auxv_size > sizeof(process->auxv_data) ||
+        process->first_syscall_count > sizeof(process->first_syscalls) / sizeof(process->first_syscalls[0]) ||
+        (process->exec_fd != -1 && (process->exec_fd < 3 || process->exec_fd >= LINUX_MAX_FDS || !process->files[process->exec_fd].used)))
+        goto failed;
+    for (index = 0u; index < LINUX_MAX_FDS; ++index) {
+        linux_file *file = &process->files[index];
+        int target = process->fd_table[index];
+        if (target < -1 || target >= LINUX_MAX_FDS || (target >= 3 && !process->files[target].used)) goto failed;
+        if (!file->used || index < 3u) {
+            if (file->used) goto failed;
+            memset(file, 0, sizeof(*file)); /* a free slot is all zeros */
+            continue;
+        }
+        LINUX_STATE_TERMINATE(file->host_path);
+        if (file->size > LINUX_MAX_FILE || file->refs < 0 || file->refs > LINUX_MAX_FDS || file->comm_port < -1 || file->comm_port > 3 ||
+            (file->image_backed && !process->image_path[0]))
+            goto failed;
+        file->capacity = 0u; /* until the content is allocated */
+    }
+    for (index = 0u; index < LINUX_MAX_MAPS; ++index) {
+        linux_map *map = &process->maps[index];
+        if (!map->used) {
+            memset(map, 0, sizeof(*map));
+            continue;
+        }
+        if (!map->size || map->size > LINUX_MAX_MAP || (map->size & (LINUX_PAGE - 1u)) != 0u || map->base > UINT64_MAX - map->size ||
+            map->fd < -1 || map->fd >= LINUX_MAX_FDS)
+            goto failed;
+    }
+
+    /* 3. Owned buffers. */
+    for (index = 0u; index < process->exec_argc + process->exec_envc; ++index) {
+        char *text = xxemul_state_get_string(&cursor, 4096u, NULL);
+        if (!text) goto failed; /* a bad length, or no memory */
+        if (index < process->exec_argc) process->exec_argv[index] = text;
+        else process->exec_envp[index - process->exec_argc] = text;
+    }
+    if (xxemul_state_get_u8(&cursor)) {
+        uint64_t owned = xxemul_state_get_u64(&cursor);
+        const uint8_t *bytes;
+        if (cursor.failed || owned > LINUX_MAX_FILE || owned != (uint64_t)process->exec_owned_size) goto failed;
+        bytes = xxemul_state_take(&cursor, (size_t)owned);
+        if (!bytes && owned) goto failed;
+        process->exec_owned_image = (uint8_t *)malloc(owned ? (size_t)owned : 1u);
+        if (!process->exec_owned_image) goto no_memory;
+        if (owned) memcpy(process->exec_owned_image, bytes, (size_t)owned);
+    } else {
+        if (cursor.failed) goto failed;
+        process->exec_owned_size = 0u;
+    }
+    for (index = 3u; index < LINUX_MAX_FDS; ++index) {
+        linux_file *file = &process->files[index];
+        uint64_t stored;
+        const uint8_t *bytes;
+        if (!file->used) continue;
+        stored = xxemul_state_get_u64(&cursor);
+        if (cursor.failed || stored != (uint64_t)file->size) goto failed;
+        bytes = xxemul_state_take(&cursor, file->size);
+        if (!bytes && file->size) goto failed;
+        if (!file->size) continue; /* an empty description has no storage yet */
+        file->data = (uint8_t *)malloc(file->size + 1u);
+        if (!file->data) goto no_memory;
+        memcpy(file->data, bytes, file->size);
+        file->capacity = file->size;
+    }
+    for (index = 0u; index < LINUX_MAX_MAPS; ++index) {
+        linux_map *map = &process->maps[index];
+        if (!map->used) continue;
+        map->data = (uint8_t *)calloc(1u, (size_t)map->size);
+        if (!map->data) goto no_memory;
+        if (!linux_state_get_pages(&cursor, map->data, (size_t)map->size)) goto failed;
+    }
+
+    /* 4. The ELF loader cursor must fit the live loader graph. */
+    cursor_size = xxemul_state_get_u32(&cursor);
+    if (cursor.failed || cursor_size > XXEMUL_ELF_PRIMARY_CURSOR_SIZE) goto failed;
+    if (cursor_size) {
+        const uint8_t *bytes = xxemul_state_take(&cursor, cursor_size);
+        if (!bytes) goto failed;
+        prepared->cursor = (uint8_t *)malloc(cursor_size);
+        if (!prepared->cursor) goto no_memory;
+        memcpy(prepared->cursor, bytes, cursor_size);
+        prepared->cursor_size = cursor_size;
+    }
+    if (cursor.offset != cursor.size) goto failed;
+    if (xxemul_elf_primary_check_cursor(emulator, prepared->cursor, prepared->cursor_size) != XXEMUL_STATUS_OK) {
+        xxemul_state_message(error, error_size, "The ELF loader state of the state file does not fit the program loaded now");
+        status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+        problem = NULL;
+        goto failed;
+    }
+
+    /* 5. The FAT image: keep the live object when it is the same file with the
+     * same access, else mount the saved path. */
+    if (process->image_path[0]) {
+        if (!process->image_prefix[0]) goto failed;
+        if (live->image && !strcmp(live->image_path, process->image_path) && !live->image_writable == !process->image_writable) {
+            process->image = live->image;
+            prepared->image_reused = 1;
+        } else {
+            xx_io_device *io = xx_io_file_open(process->image_path, process->image_writable ? "r+b" : "rb");
+            process->image = io ? xxemul_fat_open(io, process->image_writable) : NULL;
+            if (!process->image) {
+                if (io) xx_io_close(io);
+                xxemul_state_message(error, error_size, "Cannot re-attach the disk image '%s' at %s", process->image_path, process->image_prefix);
+                status = XXEMUL_STATUS_IO_ERROR;
+                problem = NULL;
+                goto failed;
+            }
+        }
+        for (index = 3u; index < LINUX_MAX_FDS; ++index)
+            if (process->files[index].used && process->files[index].image_backed) process->files[index].image = process->image;
+    } else {
+        process->image_writable = 0;
+        memset(process->image_prefix, 0, sizeof(process->image_prefix));
+    }
+    *result = prepared;
+    return XXEMUL_STATUS_OK;
+
+no_memory:
+    status = XXEMUL_STATUS_OUT_OF_MEMORY;
+    problem = "Out of memory while loading the Linux process";
+failed:
+    if (problem) xxemul_state_message(error, error_size, "%s", problem);
+    xxemul_linux_state_discard(prepared);
+    return status;
+}
+
+/* Swaps the replacement into the live process object (frontends and the CPU
+ * cores keep its address). Cannot fail. */
+void xxemul_linux_state_commit(xxemul *emulator, void *opaque)
+{
+    linux_state_prepared *prepared = (linux_state_prepared *)opaque;
+    xxemul_linux_process *process = prepared->process;
+    xxemul_linux_process *live = emulator->linux_process;
+    size_t index;
+
+    /* The replaced process gives up its buffers. Its dirty files reach their
+     * host paths or the image first, as at any other end of a process. */
+    for (index = 3u; index < LINUX_MAX_FDS; ++index) {
+        linux_file_save(&live->files[index]);
+        free(live->files[index].data);
+    }
+    for (index = 0u; index < LINUX_MAX_MAPS; ++index) free(live->maps[index].data);
+    for (index = 0u; index < live->exec_argc; ++index) free(live->exec_argv[index]);
+    for (index = 0u; index < live->exec_envc; ++index) free(live->exec_envp[index]);
+    free(live->exec_owned_image);
+    if (live->image && !prepared->image_reused) xxemul_fat_close(live->image);
+
+    /* Pointer fix-up: host-owned members stay those of the live process. */
+    process->emulator = emulator;
+    process->self_data = live->self_data;
+    process->self_size = live->self_size;
+    process->output = live->output;
+    process->output_context = live->output_context;
+    process->syscall_stats_enabled = live->syscall_stats_enabled;
+    memcpy(live, process, sizeof(*live));
+    (void)xxemul_elf_primary_load_cursor(emulator, prepared->cursor, prepared->cursor_size); /* checked in prepare */
+
+    free(process); /* its buffers now belong to the live process */
+    free(prepared->cursor);
+    free(prepared);
+}
