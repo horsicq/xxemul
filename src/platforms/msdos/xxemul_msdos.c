@@ -765,6 +765,8 @@ static xxemul_status xxemul_msdos_interrupt_inner(xxemul *emulator, uint8_t vect
             if (standard < 0) return xxemul_dos_files_interrupt(emulator, function);
             if (function == 0x40u) {
                 if (standard <= 2) return xxemul_dos_write_handle(emulator, standard == 2 ? 2u : 1u);
+                /* STDAUX (3) -> serial echo, STDPRN (4) -> parallel echo; discarded otherwise. */
+                xxemul_dos_echo_device_write(emulator, standard == 3);
                 xxemul_dos_set_ax(emulator, (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX]);
                 emulator->x86.flags &= ~XXEMUL_DOS_CF;
                 return XXEMUL_STATUS_OK;

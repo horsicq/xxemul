@@ -24,6 +24,9 @@ void xxemul_dos_init_default_fcbs(xxemul *emulator, const uint16_t tail_offsets[
 /* Internal INT 21h handle-service entry point. */
 xxemul_status xxemul_dos_files_interrupt(xxemul *emulator, uint8_t function);
 int xxemul_dos_files_standard(xxemul *emulator, uint16_t handle);
+/* Echo a character-device write (DS:DX, CX long) to stdout when the matching
+ * --serial (serial_device != 0) / --printer echo flag is set; else a no-op. */
+void xxemul_dos_echo_device_write(xxemul *emulator, int serial_device);
 void xxemul_dos_files_note_call(xxemul *emulator);
 int xxemul_dos_files_end_psp(xxemul *emulator, uint8_t code, xxemul_status *status);
 /* AH=0Ah line input: retain a partial line when the CPU retries the interrupt

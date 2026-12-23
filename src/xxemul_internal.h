@@ -188,6 +188,25 @@ typedef struct xxemul_dos_joystick {
     uint16_t strobe[4];       /* Reads elapsed on port 201h since the last write, per axis one-shot. */
 } xxemul_dos_joystick;
 
+/* Sound Blaster DSP at I/O base 0x220. Enough to satisfy detection (reset
+ * handshake returns 0xAA on the read-data port) and keep DSP command parsing in
+ * sync. Playback commands are accepted and self-complete; no real DMA audio. */
+typedef struct xxemul_dos_sb {
+    uint8_t enabled;          /* 1 = respond on the SB port block (base..base+0xf). */
+    uint16_t base;            /* I/O base, default 0x220. */
+    uint8_t reset_stage;      /* 1 after a '1' write to the reset port, awaiting '0'. */
+    uint8_t read_fifo[16];    /* Bytes the DSP has queued for the host (read via 0x22A). */
+    uint8_t read_head;
+    uint8_t read_count;
+    uint8_t last_read;        /* Returned when the read FIFO is empty. */
+    uint8_t command;          /* DSP command awaiting its data bytes, or 0. */
+    uint8_t need;             /* Data bytes still expected for `command`. */
+    uint8_t got;              /* Data bytes collected so far. */
+    uint8_t data[4];          /* Collected command data bytes. */
+    uint8_t speaker;          /* DSP speaker on/off (cosmetic). */
+    uint8_t test_reg;         /* Last byte written with the DSP write-test command. */
+} xxemul_dos_sb;
+
 typedef struct xxemul_vga_attribute {
     uint8_t registers[0x15];
     uint8_t address, data_phase;
@@ -270,6 +289,7 @@ struct xxemul {
     uint8_t dos_key_hint, dos_hid_modifiers;
     xxemul_dos_mouse dos_mouse;
     xxemul_dos_joystick dos_joystick;
+    xxemul_dos_sb dos_sb;
     xxemul_machine_profile machine_profile; /* Virtual hardware the guest probes (video/RAM/fixed disks). */
     int64_t clock_epoch;     /* Guest Unix seconds at timer tick 0, when clock_mode != HOST. */
     uint8_t clock_mode;      /* xxemul_clock_mode: HOST / VIRTUAL / FROZEN. */
@@ -523,6 +543,8 @@ uint16_t xxemul_equipment_word(const xxemul *emulator);
 /* Game adapter at I/O port 201h. Returns nonzero when the port was handled. */
 int xxemul_dos_gameport_in(xxemul *emulator, uint16_t port, uint8_t *value);
 int xxemul_dos_gameport_out(xxemul *emulator, uint16_t port, uint8_t value);
+int xxemul_dos_sb_in(xxemul *emulator, uint16_t port, uint8_t *value);
+int xxemul_dos_sb_out(xxemul *emulator, uint16_t port, uint8_t value);
 /* 8250 UART at a COM base (3F8/2F8/3E8/2E8). Returns nonzero when handled. */
 int xxemul_dos_uart_in(xxemul *emulator, uint16_t port, uint8_t *value);
 int xxemul_dos_uart_out(xxemul *emulator, uint16_t port, uint8_t value);

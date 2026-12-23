@@ -3750,7 +3750,8 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     xxemul_vga_reset_attribute_index(emulator);
                     in_result = status_cycle[emulator->dos_vga_retrace++ & 3u];
                 } else if (xxemul_dos_pit0_in(emulator, port, &value) || xxemul_dos_speaker_in(emulator, port, &value) ||
-                           xxemul_dos_gameport_in(emulator, port, &value) || xxemul_dos_uart_in(emulator, port, &value)) {
+                           xxemul_dos_gameport_in(emulator, port, &value) || xxemul_dos_sb_in(emulator, port, &value) ||
+                           xxemul_dos_uart_in(emulator, port, &value)) {
                     in_result = value;
                 } else if (port == 0x41u || port == 0x42u) {
                     in_result = ++emulator->dos_pit_counter;
@@ -3829,6 +3830,8 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     }
                 } else if (xxemul_dos_gameport_out(emulator, port, value)) {
                     /* Game adapter one-shots fired. */
+                } else if (xxemul_dos_sb_out(emulator, port, value)) {
+                    /* Sound Blaster DSP register written. */
                 } else if (xxemul_dos_uart_out(emulator, port, value)) {
                     /* Serial port register written. */
                 } else if (!xxemul_dos_pit0_out(emulator, port, value)) {

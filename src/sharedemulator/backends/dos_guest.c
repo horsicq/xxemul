@@ -177,6 +177,14 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
     if (status == XXEMUL_STATUS_OK && (options->echo_printer || options->echo_serial)) {
         status = xxemul_set_port_echo(machine->emulator, options->echo_serial, options->echo_printer);
     }
+    if (status == XXEMUL_STATUS_OK && options->serial_stdin > 0) {
+        /* Make sure the COM port picked for stdin actually exists (default is COM1 + COM2),
+           so --serial-stdin 3 / 4 presents COM3 / COM4 to the guest. */
+        unsigned serial_count = 0u, parallel_count = 0u;
+        xxemul_get_ports(machine->emulator, &serial_count, &parallel_count);
+        if ((unsigned)options->serial_stdin > serial_count)
+            status = xxemul_set_ports(machine->emulator, (unsigned)options->serial_stdin, parallel_count);
+    }
     if (status == XXEMUL_STATUS_OK && options->enable_audio) {
         status = xxemul_dos_set_clock_quantum(machine->emulator, GUEST_DOS_AUDIO_CLOCKS_PER_INSTRUCTION);
         if (status == XXEMUL_STATUS_OK) status = xxemul_audio_enable(machine->emulator, 1);

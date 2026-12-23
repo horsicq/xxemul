@@ -124,6 +124,10 @@ xxemul *xxemul_create_dos_at(xxemul_dos_format format, const void *image, size_t
     emulator->dos_dta_segment = emulator->psp_segment;
     emulator->dos_dta_selector = 0u;
     emulator->dos_dta_offset = 0x80u;
+    /* A Sound Blaster responds at the default base so games detect a card. */
+    emulator->dos_sb.enabled = 1u;
+    emulator->dos_sb.base = 0x220u;
+    emulator->dos_sb.last_read = 0xaau;
     /* Plain DOS starts without an XMS/HMA driver: retain 8086 wraparound. */
     emulator->dos_port_92 = 0u;
     emulator->dos_kbc_output = 1u;

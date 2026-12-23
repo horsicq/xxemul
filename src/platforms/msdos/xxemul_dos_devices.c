@@ -486,6 +486,126 @@ int xxemul_dos_gameport_in(xxemul *emulator, uint16_t port, uint8_t *value)
     return 1;
 }
 
+/* ---- Sound Blaster DSP (base 0x220) --------------------------------------
+ * Enough of the DSP to satisfy auto-detection and keep command parsing in sync.
+ * The reset handshake (write 1 then 0 to base+6) queues 0xAA on the read-data
+ * port, which is how a game confirms a card is present. DSP commands are parsed
+ * so data bytes are consumed in step; playback commands are accepted but produce
+ * no audio (no DMA/IRQ) -- a game that only probes, queries version, or toggles
+ * the speaker proceeds; one that then waits on a DMA-completion IRQ is unchanged
+ * from before (it would not have detected a card at all). */
+
+static void xxemul_dos_sb_push(xxemul_dos_sb *sb, uint8_t byte)
+{
+    if (sb->read_count >= sizeof sb->read_fifo) return;
+    sb->read_fifo[(sb->read_head + sb->read_count) % sizeof sb->read_fifo] = byte;
+    ++sb->read_count;
+}
+
+static void xxemul_dos_sb_reset(xxemul_dos_sb *sb)
+{
+    sb->read_head = sb->read_count = 0u;
+    sb->command = sb->need = sb->got = 0u;
+    sb->last_read = 0xaau;
+    xxemul_dos_sb_push(sb, 0xaau); /* Reset acknowledge the host polls for. */
+}
+
+/* Begin a DSP command: set how many data bytes follow and emit any reply. */
+static void xxemul_dos_sb_command(xxemul_dos_sb *sb, uint8_t cmd)
+{
+    sb->command = cmd;
+    sb->need = 0u;
+    sb->got = 0u;
+    switch (cmd) {
+        case 0x10u: sb->need = 1u; break;              /* Direct DAC output (one sample). */
+        case 0x14u: case 0x16u: case 0x17u: sb->need = 2u; break; /* 8-bit single-cycle DMA length. */
+        case 0x40u: sb->need = 1u; break;              /* Set time constant. */
+        case 0x41u: case 0x42u: sb->need = 2u; break;  /* Set output/input sample rate. */
+        case 0x48u: sb->need = 2u; break;              /* Set DMA block size. */
+        case 0x80u: sb->need = 2u; break;              /* Silence period. */
+        case 0xe0u: sb->need = 1u; break;              /* DSP identification (invert byte). */
+        case 0xe4u: sb->need = 1u; break;              /* Write test register. */
+        case 0xd1u: sb->speaker = 1u; break;           /* Speaker on. */
+        case 0xd3u: sb->speaker = 0u; break;           /* Speaker off. */
+        case 0xd8u: xxemul_dos_sb_push(sb, sb->speaker ? 0xffu : 0x00u); break; /* Speaker status. */
+        case 0xe1u:                                    /* Get DSP version -> report 2.01 (SB 2.0). */
+            xxemul_dos_sb_push(sb, 0x02u);
+            xxemul_dos_sb_push(sb, 0x01u);
+            break;
+        case 0xe8u: xxemul_dos_sb_push(sb, sb->test_reg); break; /* Read test register. */
+        default: break;                                /* Halt/auto-init/unknown: no data bytes. */
+    }
+    if (sb->need == 0u) sb->command = 0u;
+}
+
+/* Consume one data byte for the command in progress. */
+static void xxemul_dos_sb_data(xxemul_dos_sb *sb, uint8_t byte)
+{
+    if (sb->got < sizeof sb->data) sb->data[sb->got] = byte;
+    ++sb->got;
+    if (sb->got < sb->need) return;
+    switch (sb->command) {
+        case 0xe0u: xxemul_dos_sb_push(sb, (uint8_t)~byte); break; /* Identify: echo inverted. */
+        case 0xe4u: sb->test_reg = sb->data[0]; break;
+        default: break; /* DAC/DMA/rate/size: accepted, no audio produced. */
+    }
+    sb->command = sb->need = sb->got = 0u;
+}
+
+int xxemul_dos_sb_out(xxemul *emulator, uint16_t port, uint8_t value)
+{
+    xxemul_dos_sb *sb = &emulator->dos_sb;
+    uint16_t off;
+    if (!sb->enabled) return 0;
+    if (port < sb->base || port >= (uint16_t)(sb->base + 0x10u)) return 0;
+    off = (uint16_t)(port - sb->base);
+    switch (off) {
+        case 0x6u: /* DSP reset: 1 then 0 performs the reset. */
+            if (value & 1u) sb->reset_stage = 1u;
+            else if (sb->reset_stage) { sb->reset_stage = 0u; xxemul_dos_sb_reset(sb); }
+            return 1;
+        case 0xcu: /* DSP write (command, then its data bytes). */
+            if (sb->need) xxemul_dos_sb_data(sb, value);
+            else xxemul_dos_sb_command(sb, value);
+            return 1;
+        case 0x4u: case 0x5u: /* Mixer address/data: accepted, not modelled. */
+            return 1;
+        default:
+            return 1; /* Other SB registers: swallow writes. */
+    }
+}
+
+int xxemul_dos_sb_in(xxemul *emulator, uint16_t port, uint8_t *value)
+{
+    xxemul_dos_sb *sb = &emulator->dos_sb;
+    uint16_t off;
+    if (!sb->enabled) return 0;
+    if (port < sb->base || port >= (uint16_t)(sb->base + 0x10u)) return 0;
+    off = (uint16_t)(port - sb->base);
+    switch (off) {
+        case 0xau: /* DSP read data. */
+            if (sb->read_count) {
+                sb->last_read = sb->read_fifo[sb->read_head];
+                sb->read_head = (uint8_t)((sb->read_head + 1u) % sizeof sb->read_fifo);
+                --sb->read_count;
+            }
+            *value = sb->last_read;
+            return 1;
+        case 0xcu: /* Write-buffer status: bit7 clear = ready to accept a byte. */
+            *value = 0x7fu;
+            return 1;
+        case 0xeu: /* Read-buffer status: bit7 set = a data byte is waiting. */
+            *value = sb->read_count ? 0x80u : 0x00u;
+            return 1;
+        case 0xfu: /* 16-bit DMA IRQ acknowledge. */
+            *value = 0xffu;
+            return 1;
+        default:
+            *value = 0xffu;
+            return 1;
+    }
+}
+
 /* Map an I/O port to a COM index (0-3) and its register (0-7), or -1. */
 static int xxemul_dos_uart_select(const xxemul *emulator, uint16_t port, uint8_t *reg)
 {

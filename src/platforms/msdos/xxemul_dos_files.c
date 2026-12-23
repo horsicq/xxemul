@@ -1347,6 +1347,24 @@ static uint16_t dos_rename_file(xxemul *emulator, dos_session *session)
     return error;
 }
 
+/* Echo a character-device write to the stdout stream when the matching
+ * --printer (parallel) / --serial (serial) echo flag is set. The bytes come
+ * from the guest DS:DX buffer, CX long, exactly as for a handle write; nothing
+ * happens unless the flag is on, so the default is byte-for-byte unchanged. */
+void xxemul_dos_echo_device_write(xxemul *emulator, int serial_device)
+{
+    uint16_t count = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX];
+    uint16_t segment = emulator->x86.segment[XXEMUL_X86_DS];
+    uint16_t offset = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
+    uint16_t index;
+
+    if (!(serial_device ? emulator->echo_serial : emulator->echo_parallel)) return;
+    for (index = 0u; index < count; ++index) {
+        uint8_t byte = emulator->region_data[xxemul_dos_guest_address(emulator, segment, (uint16_t)(offset + index))];
+        xxemul_emit_output(emulator, 1, &byte, 1u);
+    }
+}
+
 static uint16_t dos_transfer(xxemul *emulator, dos_session *session, int writing)
 {
     uint16_t handle = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX];
@@ -1365,6 +1383,8 @@ static uint16_t dos_transfer(xxemul *emulator, dos_session *session, int writing
         return 5u;
     }
     if (!session->handles[handle].host_path) {
+        if (writing && session->handles[handle].device_info == DOS_PRINTER_DEVICE_INFO)
+            xxemul_dos_echo_device_write(emulator, 0 /* parallel */);
         dos_result(emulator, writing ? count : 0u, 0);
         return 0u;
     }

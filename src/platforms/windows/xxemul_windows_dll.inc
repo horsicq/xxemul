@@ -228,13 +228,21 @@ static const char *win_dll_api_set_host(const char *contract)
     return contract;
 }
 
+static int win_dll_machine_matches(xxemul_windows *process, uint16_t machine)
+{
+    int wide = win_word_size(process->emulator) == 8u;
+    if (process->emulator->arch == XXEMUL_ARCH_ARM)
+        return wide ? machine == 0xaa64u : (machine == 0x1c0u || machine == 0x1c2u || machine == 0x1c4u);
+    return process->emulator->arch == XXEMUL_ARCH_X86 && machine == (wide ? 0x8664u : 0x14cu);
+}
+
 static uint64_t win_dll_load(xxemul_windows *process,const char *name,uint32_t flags)
 {
     char host[2048];FILE *file;long length;uint8_t *raw=NULL;xxemul *mapped=NULL;
     uint32_t nt,optional,image_size,entry,dir_offset,headers,section_count;uint16_t optional_size;
     uint64_t allocation=0u,base;size_t i,slot;win_module *module;xxemul_status status;uint32_t generation;
     process->last_error=0u;
-    if(process->emulator->arch!=XXEMUL_ARCH_X86){process->last_error=120u;return 0u;}
+    if(process->emulator->arch!=XXEMUL_ARCH_X86 && process->emulator->arch!=XXEMUL_ARCH_ARM){process->last_error=120u;return 0u;}
     if(process->dll_exiting){process->last_error=1115u;return 0u;}
     if(flags&~UINT32_C(1)){process->last_error=120u;return 0u;}
     {
@@ -256,7 +264,7 @@ static uint64_t win_dll_load(xxemul_windows *process,const char *name,uint32_t f
     if(fread(raw,1,(size_t)length,file)!=(size_t)length){fclose(file);free(raw);process->last_error=193u;return 0u;}fclose(file);
     nt=win_le32(raw+0x3c);optional=nt+24u;dir_offset=win_word_size(process->emulator)==8u?112u:96u;
     if(raw[0]!='M'||raw[1]!='Z'||nt>(uint32_t)length-24u||memcmp(raw+nt,"PE\0\0",4u) ||
-       win_le16(raw+nt+4u)!=(win_word_size(process->emulator)==8u?0x8664u:0x14cu)||!(win_le16(raw+nt+22u)&0x2000u))goto invalid;
+       !win_dll_machine_matches(process,win_le16(raw+nt+4u))||!(win_le16(raw+nt+22u)&0x2000u))goto invalid;
     optional_size=win_le16(raw+nt+20u);
     if(optional_size<dir_offset+16u*8u || optional_size>(uint32_t)length || optional>(uint32_t)length-optional_size ||
        win_le16(raw+optional)!=(win_word_size(process->emulator)==8u?0x20bu:0x10bu))goto invalid;
@@ -264,6 +272,11 @@ static uint64_t win_dll_load(xxemul_windows *process,const char *name,uint32_t f
     image_size=win_le32(raw+optional+56u);entry=win_le32(raw+optional+16u);headers=win_le32(raw+optional+60u);section_count=win_le16(raw+nt+6u);
     if(!image_size || image_size>WIN_MAX_IO || entry>=image_size || headers>image_size || headers>(uint32_t)length ||
        !section_count || section_count>96u || section_count*40u>(uint32_t)length || optional+optional_size>(uint32_t)length-section_count*40u)goto invalid;
+    /* Loader callbacks currently use x86 call frames. Only load ARM code
+     * libraries without DllMain or TLS until ARM callbacks are supported. */
+    if(process->emulator->arch==XXEMUL_ARCH_ARM && !(flags&1u) &&
+       (entry || win_le32(raw+optional+dir_offset+9u*8u) || win_le32(raw+optional+dir_offset+9u*8u+4u))){
+        process->last_error=120u;goto failed;}
     /* Native delay imports remain owned by the guest's linker helper. CLR
      * initialization still requires a separate managed-runtime contract. */
     if(win_le32(raw+optional+dir_offset+14u*8u)||win_le32(raw+optional+dir_offset+14u*8u+4u)){
@@ -388,7 +401,7 @@ static int win_dll_export_view(xxemul_windows *process,const win_module *module,
     nt=win_le32(header+0x3cu);
     header=win_symbol_rva(process,module,limit,nt,24u);
     if(!header || memcmp(header,"PE\0\0",4u) ||
-       win_le16(header+4u)!=(win_word_size(process->emulator)==8u?0x8664u:0x14cu))return 0;
+       !win_dll_machine_matches(process,win_le16(header+4u)))return 0;
     optional_size=win_le16(header+20u);sections=win_le16(header+6u);
     at=(uint64_t)nt+24u;offset=win_word_size(process->emulator)==8u?112u:96u;
     if(optional_size<offset+8u)return 0;

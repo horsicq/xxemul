@@ -38,7 +38,7 @@
 /* Toolbar/menu action IDs. Menu activations arrive as XXWIDGETS_EVENT_SHORTCUT
  * with value=action, the same path the toolbar buttons and keyboard shortcuts
  * use, so one handler serves all three. */
-enum { OPEN = 1, RESTART, PAUSE, DISASSEMBLY, TRACE, MOUNT, QUIT, OPTIONS };
+enum { OPEN = 1, RESTART, PAUSE, DISASSEMBLY, TRACE, MOUNT, QUIT, OPTIONS, FULLSCREEN };
 #define RETRO_RECENT_MAX 8u
 #define RETRO_RECENT_ACTION_BASE 100 /* recent slot i -> this + i */
 enum { DISASM_PAGE_ROWS = 40, DISASM_BEFORE = 16, DISASM_MIN_COLUMNS = 98, DISASM_MIN_ROWS = 26 };
@@ -115,6 +115,7 @@ typedef struct retro_window {
     size_t recent_count;
 #endif
     int menu_dirty; /* the File menu (recent list / enables) needs rebuilding */
+    int fullscreen; /* the window is in borderless-fullscreen (View -> Fullscreen / F11) */
     xxwidgets_disasm_browser *disasm;
     retro_disasm_page *disasm_page;
     retro_trace trace;
@@ -498,6 +499,7 @@ static int rebuild_menu(retro_window *ui)
     items[n] = (xxwidgets_menu_item){"Tools", "Trace", TRACE, running}; submenus[n++] = NULL;
     items[n] = (xxwidgets_menu_item){"Tools", NULL, 0, 0}; submenus[n++] = NULL; /* separator */
     items[n] = (xxwidgets_menu_item){"Tools", "Options...", OPTIONS, 1}; submenus[n++] = NULL;
+    items[n] = (xxwidgets_menu_item){"View", ui->fullscreen ? "Exit Fullscreen (F11)" : "Fullscreen (F11)", FULLSCREEN, 1}; submenus[n++] = NULL;
     ui->menu_dirty = 0;
     return xxwidgets_window_set_menu_ex(ui->window, items, n, submenus) == XXWIDGETS_OK;
 }
@@ -664,7 +666,8 @@ static void dispatch(xxwidgets_app *app, const xxwidgets_event *event, void *con
 static xxwidgets_status setup_shortcuts(retro_window *ui)
 {
     static const xxwidgets_shortcut shortcuts[] = {
-        {"Ctrl+Alt+O", OPEN}, {"Ctrl+Alt+R", RESTART}, {"Ctrl+Alt+P", PAUSE}, {"Ctrl+Alt+D", DISASSEMBLY}, {"Ctrl+Alt+T", TRACE}
+        {"Ctrl+Alt+O", OPEN}, {"Ctrl+Alt+R", RESTART}, {"Ctrl+Alt+P", PAUSE}, {"Ctrl+Alt+D", DISASSEMBLY}, {"Ctrl+Alt+T", TRACE},
+        {"F11", FULLSCREEN}
 #ifdef CX_HAS_DISK_IMAGES
         , {"Ctrl+Alt+M", MOUNT}
 #endif
@@ -1236,6 +1239,24 @@ static int smoke_overlap(xxwidgets_rect a, xxwidgets_rect b)
     return a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
 }
 
+/* Toggle fullscreen on then off and confirm the client area grows to cover the
+ * monitor and returns to its exact prior size. A backend without fullscreen
+ * (UNAVAILABLE, e.g. the terminal) passes without the toggle. */
+static int smoke_check_fullscreen(retro_window *ui)
+{
+    int w0, h0, w1, h1, w2, h2;
+    xxwidgets_status s;
+    if (xxwidgets_window_get_client_size(ui->window, &w0, &h0) != XXWIDGETS_OK) return 0;
+    s = xxwidgets_window_set_fullscreen(ui->window, 1);
+    if (s == XXWIDGETS_UNAVAILABLE) return 1;
+    if (s != XXWIDGETS_OK) return 0;
+    if (xxwidgets_window_get_client_size(ui->window, &w1, &h1) != XXWIDGETS_OK) return 0;
+    if (w1 < w0 || h1 < h0) return 0; /* fullscreen must not shrink the client */
+    if (xxwidgets_window_set_fullscreen(ui->window, 0) != XXWIDGETS_OK) return 0;
+    if (xxwidgets_window_get_client_size(ui->window, &w2, &h2) != XXWIDGETS_OK) return 0;
+    return w2 == w0 && h2 == h0; /* restored to the exact prior client size */
+}
+
 static int smoke_check_controls(retro_window *ui)
 {
     xxwidgets_widget *row[6];
@@ -1685,6 +1706,7 @@ int retro_gui_run(const retro_options *options)
 #endif
     if (!rebuild_menu(&ui) && options->smoke) goto done;
     if (options->smoke && !smoke_check_controls(&ui)) goto done;
+    if (options->smoke && !smoke_check_fullscreen(&ui)) goto done;
     xxwidgets_widget_set_enabled(ui.restart, ui.program.path != NULL);
     xxwidgets_widget_set_enabled(ui.pause, 0);
     xxwidgets_widget_set_enabled(ui.disasm_button, 0);
@@ -1762,6 +1784,15 @@ int retro_gui_run(const retro_options *options)
             if (action == TRACE) toggle_trace(&ui);
             if (action == QUIT) ui.closed = 1;
             if (action == OPTIONS) (void)options_dialog(&ui);
+            if (action == FULLSCREEN) {
+                int want = !ui.fullscreen;
+                if (xxwidgets_window_set_fullscreen(ui.window, want) == XXWIDGETS_OK) {
+                    ui.fullscreen = want;
+                    ui.menu_dirty = 1; /* refresh the View menu label */
+                } else {
+                    status(&ui, "Fullscreen is not available on this backend");
+                }
+            }
 #ifdef CX_HAS_DISK_IMAGES
             if (action == MOUNT) mount_image(&ui);
 #endif
