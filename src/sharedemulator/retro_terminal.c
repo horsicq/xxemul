@@ -477,7 +477,12 @@ int retro_terminal_run(const retro_options *options)
              * and single-choice confirms without the destructive effect a guessed
              * key (Esc/Q/Y) could have. Routed through the same forward-key path
              * host input uses, so it lands in the guest's keyboard FIFO. */
-            retro_forward_key(guest, (autokey_toggle++ & 1u) ? '\r' : ' ', 0);
+            if (options->autokey_keys && options->autokey_keys[0]) {
+                size_t count = strlen(options->autokey_keys);
+                retro_forward_key(guest, (unsigned char)options->autokey_keys[autokey_toggle++ % count], 0);
+            } else {
+                retro_forward_key(guest, (autokey_toggle++ & 1u) ? '\r' : ' ', 0);
+            }
             autokey_next_ms = retro_now_ms() + options->autokey_ms;
         }
         if (options->max_ms && (state == GUEST_RUNNING || state == GUEST_WAITING) &&

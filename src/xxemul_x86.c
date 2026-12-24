@@ -1377,6 +1377,41 @@ static xxemul_status xxemul_x86_effective_address(xxemul *emulator, const cdisas
     return xxemul_x86_dos_address(emulator, segment_index, offset, operand->size, address);
 }
 
+/* Real mode: an operand that straddles offset FFFFh of a 64K segment continues
+ * at offset 0 of the same segment, as on the 8086 (and in DOSBox). Programs
+ * whose stack frame sits at the very top of the stack segment rely on it. */
+static xxemul_status xxemul_x86_real_wrap_access(xxemul *emulator, const cdisasm_x86_instruction *instruction, const cdisasm_x86_operand *operand, uint64_t next_ip,
+                                                 uint64_t *value, int writing)
+{
+    uint64_t offset, address;
+    uint8_t segment_index = XXEMUL_X86_DS, byte;
+    unsigned i;
+    xxemul_status status;
+
+    if (!emulator->dos_mode || (emulator->dos_cr0 & 1u) != 0u || operand->size < 2u) return XXEMUL_STATUS_ADDRESS_FAULT;
+    status = xxemul_x86_effective_offset(emulator, instruction, operand, next_ip, &offset);
+    if (status != XXEMUL_STATUS_OK) return status;
+    if (offset > 0xffffu || offset + operand->size <= 0x10000u) return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (operand->segment_reg >= CDISASM_X86_REG_ES && operand->segment_reg <= CDISASM_X86_REG_GS) segment_index = (uint8_t)(operand->segment_reg - CDISASM_X86_REG_ES);
+    else if (operand->base_reg == CDISASM_X86_REG_BP || operand->base_reg == CDISASM_X86_REG_SP || operand->base_reg == CDISASM_X86_REG_EBP || operand->base_reg == CDISASM_X86_REG_ESP)
+        segment_index = XXEMUL_X86_SS;
+    if (emulator->dos_segments[segment_index].valid && emulator->dos_segments[segment_index].limit != 0xffffu) return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (!writing) *value = 0u;
+    for (i = 0u; i < operand->size; ++i) {
+        status = xxemul_x86_dos_address(emulator, segment_index, (offset + i) & 0xffffu, 1u, &address);
+        if (status != XXEMUL_STATUS_OK) return status;
+        if (writing) {
+            byte = (uint8_t)(*value >> (i * 8u));
+            status = xxemul_x86_guest_memory(emulator, address, &byte, 1u, 1);
+        } else {
+            status = xxemul_x86_guest_memory(emulator, address, &byte, 1u, 0);
+            *value |= (uint64_t)byte << (i * 8u);
+        }
+        if (status != XXEMUL_STATUS_OK) return status;
+    }
+    return XXEMUL_STATUS_OK;
+}
+
 static xxemul_status xxemul_x86_read_operand_tracked(xxemul *emulator, const cdisasm_x86_instruction *instruction, const cdisasm_x86_operand *operand, uint64_t next_ip,
                                                      uint64_t *value, uint32_t *page_fault_error)
 {
@@ -1400,6 +1435,7 @@ static xxemul_status xxemul_x86_read_operand_tracked(xxemul *emulator, const cdi
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             }
             status = xxemul_x86_effective_address(emulator, instruction, operand, next_ip, &address);
+            if (status == XXEMUL_STATUS_ADDRESS_FAULT) return xxemul_x86_real_wrap_access(emulator, instruction, operand, next_ip, value, 0);
             return status == XXEMUL_STATUS_OK ? xxemul_x86_guest_load_integer_tracked(emulator, address, operand->size, value, page_fault_error) : status;
         default: return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     }
@@ -1427,6 +1463,7 @@ static xxemul_status xxemul_x86_write_operand_tracked(xxemul *emulator, const cd
         return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     }
     status = xxemul_x86_effective_address(emulator, instruction, operand, next_ip, &address);
+    if (status == XXEMUL_STATUS_ADDRESS_FAULT) return xxemul_x86_real_wrap_access(emulator, instruction, operand, next_ip, &value, 1);
     return status == XXEMUL_STATUS_OK ? xxemul_x86_guest_store_integer_tracked(emulator, address, operand->size, value, page_fault_error) : status;
 }
 

@@ -490,6 +490,7 @@ typedef struct win_seh_frame {
     unsigned searched, vectored_cursor, vectored_count;
     unsigned kind, phase, call_kind, scope_mode;
     uint8_t walk_started, at_target, preserve_registration, control_pc_unwound;
+    uint8_t secondary; /* raised by the dispatcher itself (STATUS_NONCONTINUABLE_EXCEPTION and friends) */
     xxemul_status original_status;
 } win_seh_frame;
 
@@ -6897,13 +6898,17 @@ static int win_loader_lists(xxemul_windows *process)
         uint64_t head = ldr + (word == 8u ? 0x10u : 0x0cu) + list * word * 2u;
         uint64_t links = list * word * 2u;
         if (list == 2u && !process->main_dll_slot) {
-            /* XP PEB_LDR_DATA: neither the executable nor ntdll participates
-             * in the DLL initialization-order chain, so its first entry is
-             * kernel32.dll. Era shellcode locates kernel32 by walking
-             * fs:[0x30] -> Ldr+0x1c -> Flink and reading [link+8]. */
+            /* NT PEB_LDR_DATA: the executable does not participate in the DLL
+             * initialization-order chain; ntdll.dll is always its first entry
+             * and kernel32.dll follows it (XP: ntdll, kernel32, ...). Era
+             * shellcode locates kernel32 by walking fs:[0x30] -> Ldr+0x1c ->
+             * first entry -> Flink (LODSD) and reading [link+8], i.e. the
+             * second entry, so ntdll must stay at the head of the chain. */
             size_t idxs[WIN_MAX_MODULES], n = 0u, k;
             uint64_t head2 = ldr + (word == 8u ? 0x10u : 0x0cu) + 2u * word * 2u;
             uint64_t base2 = process->runtime_base + 0x10000u + links;
+            for (i = 1u; i < count; ++i)
+                if (win_equal(process->modules[order[i - 1u]].name, "ntdll.dll")) idxs[n++] = i;
             for (i = 1u; i < count; ++i)
                 if (!win_equal(process->modules[order[i - 1u]].name, "ntdll.dll")) idxs[n++] = i;
             if (!n) {
@@ -20207,8 +20212,9 @@ static void win_trace_exception_tail(xxemul *emulator)
     }
 }
 
-static xxemul_status win_seh_begin(xxemul_windows *process, const xxemul_x86_state *cpu, const xxemul_arm_state *arm, uint32_t code, uint32_t flags, uint64_t address,
-                                   uint64_t linked, unsigned count, const uint64_t *parameters, xxemul_status original, int first_chance)
+static xxemul_status win_seh_begin_kind(xxemul_windows *process, const xxemul_x86_state *cpu, const xxemul_arm_state *arm, uint32_t code, uint32_t flags,
+                                        uint64_t address, uint64_t linked, unsigned count, const uint64_t *parameters, xxemul_status original,
+                                        int first_chance, int secondary)
 {
     win_seh_frame *frame;
     unsigned index;
@@ -20237,6 +20243,7 @@ static xxemul_status win_seh_begin(xxemul_windows *process, const xxemul_x86_sta
     frame->kind = WIN_SEH_DISPATCH;
     frame->phase = first_chance ? WIN_SEH_VEH : WIN_SEH_UNHANDLED;
     frame->original_status = original;
+    frame->secondary = secondary ? 1u : 0u;
     frame->code = code;
     frame->flags = flags;
     frame->linked_record = linked;
@@ -20253,6 +20260,12 @@ static xxemul_status win_seh_begin(xxemul_windows *process, const xxemul_x86_sta
     return win_seh_next(process, frame);
 }
 
+static xxemul_status win_seh_begin(xxemul_windows *process, const xxemul_x86_state *cpu, const xxemul_arm_state *arm, uint32_t code, uint32_t flags, uint64_t address,
+                                   uint64_t linked, unsigned count, const uint64_t *parameters, xxemul_status original, int first_chance)
+{
+    return win_seh_begin_kind(process, cpu, arm, code, flags, address, linked, count, parameters, original, first_chance, 0);
+}
+
 static xxemul_status win_seh_secondary(xxemul_windows *process, win_seh_frame *frame, uint32_t code)
 {
     uint64_t record = frame->record;
@@ -20260,11 +20273,16 @@ static xxemul_status win_seh_secondary(xxemul_windows *process, win_seh_frame *f
      * of the stack means the exception machinery itself keeps faulting (the
      * classic case is a registration chain the engine cannot walk). Real
      * Windows terminates the process at this point instead of recursing
-     * forever, so mirror that and never nest secondary dispatches. */
-    if (process->seh_depth && process->seh_frames[process->seh_depth - 1u].original_status == XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION)
-        return win_seh_terminate(process, code);
-    return win_seh_begin(process, &process->emulator->x86, &process->emulator->arm, code, 1u, win_seh_ip(process), record, 0u, NULL,
-                         XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, 1);
+     * forever, so mirror that and never nest secondary dispatches. The top
+     * frame is identified by its own marker: software exceptions raised by
+     * RaiseException/RtlRaiseException/_CxxThrowException also carry
+     * original_status UNSUPPORTED_INSTRUCTION, and their first secondary
+     * (e.g. STATUS_NONCONTINUABLE_EXCEPTION after a handler asked to continue
+     * a noncontinuable exception) must still be dispatched through the
+     * vectored and frame handlers. */
+    if (process->seh_depth && process->seh_frames[process->seh_depth - 1u].secondary) return win_seh_terminate(process, code);
+    return win_seh_begin_kind(process, &process->emulator->x86, &process->emulator->arm, code, 1u, win_seh_ip(process), record, 0u, NULL,
+                              XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, 1, 1);
 }
 
 static win_function_callback *win_seh_find_callback(xxemul_windows *process, uint64_t pc)
@@ -20862,6 +20880,20 @@ static xxemul_status win_seh_return(xxemul_windows *process, xxemul_step_info *i
     return status;
 }
 
+/* A breakpoint raised while debug traps are armed is a first-chance debugger
+ * stop (the loader's entry INT3, or a code breakpoint the host planted): it is
+ * reported to the host as XXEMUL_STATUS_BREAKPOINT rather than dispatched to the
+ * guest. The exception is a guest that has registered its own SEH frame, which
+ * must still catch an INT3 as EXCEPTION_BREAKPOINT. Probe the 32-bit fs:[0]
+ * registration chain: a non-sentinel head means a real guest handler is armed. */
+static int win_breakpoint_has_user_handler(xxemul_windows *process)
+{
+    uint64_t head;
+    if (process->emulator->arch != XXEMUL_ARCH_X86 || win_word_size(process->emulator) != 4u) return 0;
+    if (!win_load(process, win_current_teb(process), 4u, &head)) return 0;
+    return head != 0u && head != 0xffffffffu;
+}
+
 int xxemul_windows_try_exception(xxemul_windows *process, const xxemul_x86_state *before, xxemul_status status, xxemul_step_info *info)
 {
     uint64_t parameters[2];
@@ -20869,6 +20901,9 @@ int xxemul_windows_try_exception(xxemul_windows *process, const xxemul_x86_state
     xxemul_x86_state state;
     xxemul_status dispatch;
     if (!process || !before || process->emulator->arch != XXEMUL_ARCH_X86) return 0;
+    if (status == XXEMUL_STATUS_BREAKPOINT && process->emulator->debug_traps &&
+        !process->emulator->windows_exception_code && !win_breakpoint_has_user_handler(process))
+        return 0;
     code = process->emulator->windows_exception_code;
     if (!code && status == XXEMUL_STATUS_ADDRESS_FAULT) code = 0xc0000005u;
     if (!code && status == XXEMUL_STATUS_BREAKPOINT) code = 0x80000003u;

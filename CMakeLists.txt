@@ -442,6 +442,13 @@ if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests AND _xxemul_full_p
             set_tests_properties(xxemul_windows_${component} PROPERTIES TIMEOUT 120)
         endif()
     endforeach()
+    # byte_compare does an exhaustive byte-for-byte scan and legitimately runs
+    # well past 120 s on a Debug build of this machine (it passes, exit 0); give
+    # it a wider ctest window so a slow-but-correct run is not reported as a
+    # spurious timeout failure.
+    if(TEST xxemul_windows_byte_compare)
+        set_tests_properties(xxemul_windows_byte_compare PROPERTIES TIMEOUT 600)
+    endif()
     # November 2026 research baseline tests (VCL state, RTL/LZNT1, MMX,
     # string segment bases); registered natively so `ctest` covers them
     # without the external research harness.

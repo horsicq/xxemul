@@ -208,6 +208,7 @@ static void usage(void)
     puts("  --screenshot PATH   Save the final video frame as a 640x480 PPM image");
     puts("  --run-ms N          Stop after N ms of run time, keeping the current frame");
     puts("  --autokey N         Inject Space/Enter every N ms (advance input-gated titles)");
+    puts("  --autokeys TEXT     Keys --autokey cycles through instead of Space/Enter");
 #endif
 #if defined(CX_RETRO_DOS) && !defined(CX_RETRO_GUI)
     puts("  --audio-wav PATH   Save emulated PC speaker audio as a WAV file");
@@ -677,6 +678,9 @@ static int start(int argc, const char *const *argv)
             unsigned long long parsed = strtoull(count, &end, 10);
             if (*count < '0' || *count > '9' || *end || errno) goto invalid;
             options.autokey_ms = (uint64_t)parsed;
+        } else if (strcmp(argument, "--autokeys") == 0) {
+            options.autokey_keys = argv[index++];
+            if (!options.autokey_keys || !options.autokey_keys[0]) goto invalid;
         } else goto invalid;
     }
 

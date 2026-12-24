@@ -30,6 +30,9 @@ typedef struct retro_options {
      * that would otherwise never draw its main screen. Timer-based so it hits the
      * guest's INT 16h poll windows regardless of when they occur. */
     uint64_t autokey_ms;
+    /* --autokeys TEXT: the keys --autokey cycles through instead of Space/Enter
+     * (for prompts that want a letter, e.g. "CGA or EGA (type C or E)?"). */
+    const char *autokey_keys;
     const char *script_path;
     const char *script_options;
 #ifdef CX_NATIVE_WINDOWS

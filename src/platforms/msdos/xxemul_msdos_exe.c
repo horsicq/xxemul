@@ -130,6 +130,13 @@ int xxemul_load_msdos_exe(xxemul *emulator, const uint8_t *image, size_t image_s
     if (block_end > conv_seg) {
         goto done;
     }
+    /* DOS sizes the program block from whole 512-byte pages, not from the byte
+     * count of the last page, so the block is up to 31 paragraphs larger than
+     * the bytes loaded. Programs compare their own needs with PSP:0002. */
+    if (final_page_start + 512u > header_size) {
+        uint32_t page_end = (uint32_t)load_segment + (uint32_t)((final_page_start + 512u - header_size + 15u) / 16u);
+        if (page_end > block_end && page_end <= conv_seg) block_end = page_end;
+    }
     available_extra = conv_seg - block_end;
     if (xx_msdos_get_minalloc(&msdos) > available_extra) {
         goto done;

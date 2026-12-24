@@ -271,6 +271,96 @@ static void xxemul_bios_set_bl(xxemul *emulator, uint8_t value)
         (emulator->x86.gpr[XXEMUL_X86_RBX] & ~UINT64_C(0xff)) | (uint64_t)value;
 }
 
+/* EGA Register Interface (INT 10h AH=F0h-FAh), the service the Microsoft mouse
+ * driver (and EGA.SYS) adds so programs can read the EGA's write-only registers.
+ * Programs that draw their own cursor refuse to start without it. Groups in DX:
+ * 00h CRTC, 08h sequencer, 10h graphics, 18h attribute, 20h misc output,
+ * 28h feature control. */
+static uint8_t xxemul_ega_ri_read(xxemul *emulator, uint16_t group, uint8_t index)
+{
+    uint8_t value = 0u;
+    switch (group) {
+        case 0x00u: xxemul_vga_port_out(emulator, 0x3d4u, index); xxemul_vga_port_in(emulator, 0x3d5u, &value); break;
+        case 0x08u: xxemul_vga_port_out(emulator, 0x3c4u, index); xxemul_vga_port_in(emulator, 0x3c5u, &value); break;
+        case 0x10u: xxemul_vga_port_out(emulator, 0x3ceu, index); xxemul_vga_port_in(emulator, 0x3cfu, &value); break;
+        case 0x18u:
+            xxemul_vga_port_in(emulator, 0x3dau, &value);
+            xxemul_vga_port_out(emulator, 0x3c0u, (uint8_t)(index | 0x20u));
+            value = 0u;
+            xxemul_vga_port_in(emulator, 0x3c1u, &value);
+            break;
+        case 0x20u: xxemul_vga_port_in(emulator, 0x3ccu, &value); break;
+        default: break;
+    }
+    return value;
+}
+
+static void xxemul_ega_ri_write(xxemul *emulator, uint16_t group, uint8_t index, uint8_t value)
+{
+    uint8_t scratch = 0u;
+    switch (group) {
+        case 0x00u: xxemul_vga_port_out(emulator, 0x3d4u, index); xxemul_vga_port_out(emulator, 0x3d5u, value); break;
+        case 0x08u: xxemul_vga_port_out(emulator, 0x3c4u, index); xxemul_vga_port_out(emulator, 0x3c5u, value); break;
+        case 0x10u: xxemul_vga_port_out(emulator, 0x3ceu, index); xxemul_vga_port_out(emulator, 0x3cfu, value); break;
+        case 0x18u:
+            xxemul_vga_port_in(emulator, 0x3dau, &scratch);
+            xxemul_vga_port_out(emulator, 0x3c0u, (uint8_t)(index & 0x1fu));
+            xxemul_vga_port_out(emulator, 0x3c0u, value);
+            xxemul_vga_port_in(emulator, 0x3dau, &scratch);
+            xxemul_vga_port_out(emulator, 0x3c0u, 0x20u);
+            break;
+        case 0x20u: xxemul_vga_port_out(emulator, 0x3c2u, value); break;
+        default: break;
+    }
+}
+
+static void xxemul_bios_ega_register_interface(xxemul *emulator, uint8_t function)
+{
+    uint16_t group = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
+    uint16_t bx = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX];
+    uint16_t cx = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX];
+    uint16_t es = emulator->x86.segment[XXEMUL_X86_ES];
+    unsigned i;
+    switch (function) {
+        case 0xf0u: /* read one register: BL = index (or unused for single registers) -> BL */
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, (uint16_t)((bx & 0xff00u) | xxemul_ega_ri_read(emulator, group, (uint8_t)bx)));
+            break;
+        case 0xf1u: /* write one register: BL = index, BH = value (single registers: BL = value) */
+            if (group >= 0x20u) xxemul_ega_ri_write(emulator, group, 0u, (uint8_t)bx);
+            else xxemul_ega_ri_write(emulator, group, (uint8_t)bx, (uint8_t)(bx >> 8u));
+            break;
+        case 0xf2u: /* read range: CH = first, CL = count, ES:BX = buffer */
+        case 0xf3u: /* write range */
+            for (i = 0u; i < (cx & 0xffu); ++i) {
+                uint32_t at = xxemul_dos_guest_address(emulator, es, (uint16_t)(bx + i));
+                if (at >= emulator->region_size) break;
+                if (function == 0xf2u) emulator->region_data[at] = xxemul_ega_ri_read(emulator, group, (uint8_t)((cx >> 8u) + i));
+                else xxemul_ega_ri_write(emulator, group, (uint8_t)((cx >> 8u) + i), emulator->region_data[at]);
+            }
+            break;
+        case 0xf4u: /* read set: CX records at ES:BX of {word group, byte index, byte value} */
+        case 0xf5u: /* write set */
+            for (i = 0u; i < cx; ++i) {
+                uint32_t at = xxemul_dos_guest_address(emulator, es, (uint16_t)(bx + i * 4u));
+                uint16_t record_group;
+                if ((uint64_t)at + 3u >= emulator->region_size) break;
+                record_group = (uint16_t)(emulator->region_data[at] | (emulator->region_data[at + 1u] << 8u));
+                if (function == 0xf4u) emulator->region_data[at + 3u] = xxemul_ega_ri_read(emulator, record_group, emulator->region_data[at + 2u]);
+                else xxemul_ega_ri_write(emulator, record_group, emulator->region_data[at + 2u], emulator->region_data[at + 3u]);
+            }
+            break;
+        case 0xfau: { /* interrogate driver: ES:BX -> version bytes, BX != 0 means present */
+            uint8_t *rom = emulator->region_data + (XXEMUL_DOS_ROM_SEGMENT << 4u);
+            rom[0x12u] = 2u;
+            rom[0x13u] = 0u;
+            emulator->x86.segment[XXEMUL_X86_ES] = XXEMUL_DOS_ROM_SEGMENT;
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, 0x12u);
+            break;
+        }
+        default: break; /* F6h revert to defaults, F7h define defaults: nothing to keep */
+    }
+}
+
 static xxemul_status xxemul_bios_video(xxemul *emulator)
 {
     uint8_t function = xxemul_bios_ah(emulator);
@@ -282,6 +372,10 @@ static xxemul_status xxemul_bios_video(xxemul *emulator)
     size_t cell;
     uint8_t character;
 
+    if (function >= 0xf0u && function <= 0xfau && function != 0xf8u && function != 0xf9u) {
+        xxemul_bios_ega_register_interface(emulator, function);
+        return XXEMUL_STATUS_OK;
+    }
     switch (function) {
         case 0x00u:
             status = xxemul_video_set_mode(emulator, (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX]);

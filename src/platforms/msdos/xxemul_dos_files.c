@@ -418,8 +418,18 @@ static uint16_t dos_drive_path(const dos_session *session, const char *guest, un
         }
         if (used + (used != 0u) + length >= capacity) return 3u;
         if (used) relative[used++] = '\\';
-        memcpy(relative + used, begin, length);
-        used += length;
+        {
+            /* DOS parses a component into the padded 8.3 form, so blanks before the
+             * dot and at the end are padding: "TITLE   .CDM" names TITLE.CDM. */
+            size_t i, start = used;
+            for (i = 0u; i < length; ++i) {
+                size_t j = i;
+                while (j < length && begin[j] == ' ') ++j;
+                if (j > i && (j == length || begin[j] == '.')) { i = j - 1u; continue; }
+                relative[used++] = begin[i];
+            }
+            if (used == start) { if (start) --used; }
+        }
     }
     relative[used] = '\0';
     return 0u;
@@ -1105,8 +1115,11 @@ static uint16_t dos_delete_file(xxemul *emulator, dos_session *session)
         dos_result(emulator, 0u, 0);
         return 0u;
     }
-    if (xxemul_host_resolve(session->drives[ddrive].root, drel, host, sizeof(host), 0)) {
-        return 3u;
+    error = xxemul_host_resolve(session->drives[ddrive].root, drel, host, sizeof(host), 0);
+    if (error != 0u) {
+        /* Propagate the resolver's DOS code (2 = file not found, 3 = path not
+         * found, 5 = access/special) instead of collapsing everything to 3. */
+        return error;
     }
     if (xxemul_host_file_remove(host) != 0) {
         return errno == ENOENT ? 2u : 5u;

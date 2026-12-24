@@ -1625,7 +1625,7 @@ static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info)
             return xxemul_x86_dispatch_pending_page_fault(emulator, info, fault_ip);
         }
         if (XXEMUL_ENABLE_WINDOWS && emulator->windows && emulator->windows_fault_dispatch &&
-            !(status == XXEMUL_STATUS_BREAKPOINT && emulator->debug_traps) && xxemul_windows_fault_status(status) &&
+            xxemul_windows_fault_status(status) &&
             xxemul_windows_try_exception(emulator->windows, &before, status, info))
             return XXEMUL_STATUS_OK;
         if (XXEMUL_ENABLE_WINDOWS && emulator->windows && emulator->windows_fault_dispatch && status == XXEMUL_STATUS_OK && (before.flags & 0x100u)) {

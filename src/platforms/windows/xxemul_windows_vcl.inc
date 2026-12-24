@@ -483,10 +483,13 @@ static int win_vcl_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
             break;
             case 80:case 81:*result=1u;
             break;
-            /* Win32 never fails GetSystemMetrics: indices this fixed
-             * profile does not model read as zero instead of aborting the
-             * guest (mPack 0.0.2 queries SM_CXMENUSIZE during init). */
-            default:*result=0u;
+            /* A valid-but-unmodeled SM_* index reads as zero rather than
+             * aborting the guest (mPack 0.0.2 queries SM_CXMENUSIZE during
+             * init); an index outside the System-metrics range is a genuine
+             * gap and is surfaced as unsupported. */
+            default:
+                if ((uint32_t)(int32_t)arg[0] > 0x100u) { *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION; return 1; }
+                *result=0u;
             break;
         }
         return 1;
