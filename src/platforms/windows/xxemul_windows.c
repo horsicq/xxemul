@@ -4932,7 +4932,7 @@ static uint64_t win_resolve_entry(xxemul_windows *process, const char *module, c
      * vbrun, a vendor runtime) has no known calling convention. Default to
      * caller-cleans so a never-called thunk cannot corrupt the stack; a wrong
      * stdcall count is worse than a one-off stack drift. */
-    if (!win_catalogue_module(module) && !win_explicit_module(module)) is_crt = 1;
+    if (!win_catalogue_module(module) && !win_explicit_module(module) && !win_equal(module, "shfolder.dll")) is_crt = 1;
     {
         int crtdll = win_equal(module, "crtdll.dll");
         unsigned data_index;
@@ -7176,7 +7176,7 @@ static int win_loadable_module(xxemul_windows *process, const char *name)
                                           "dbghelp.dll",  "setupapi.dll",   "netapi32.dll", "userenv.dll",  "imm32.dll",    "powrprof.dll", "mpr.dll",
                                           "lz32.dll",     "wintrust.dll",   "dwmapi.dll",   "winspool.drv", "oledlg.dll",   "msimg32.dll",
                                           "mfc42.dll",    "mfc42u.dll",    "riched32.dll", "crtdll.dll", "msacm32.dll",
-                                          "bcryptprimitives.dll"};
+                                          "bcryptprimitives.dll", "shfolder.dll"};
     const char *base = name, *at;
     char normalized[48];
     size_t length, index;

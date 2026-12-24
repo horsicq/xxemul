@@ -79,7 +79,10 @@ static xxemul_status win_dll_continue(xxemul_windows *process, int returned, xxe
             returned = 0;
             if (frame->phase == 0u) {
                 uint64_t callback;
-                if (!win_tls_callback_at(process, tls, frame->callback_index, &callback)) return XXEMUL_STATUS_ADDRESS_FAULT;
+                if (!win_tls_callback_at(process, tls, frame->callback_index, &callback)) {
+                    if (module && !module->primary) return XXEMUL_STATUS_ADDRESS_FAULT;
+                    callback = 0u; /* As in win_tls_bind_image. */
+                }
                 if (callback) {
                     ++frame->callback_index;
                     return win_dll_invoke(process, frame, callback, 1, info);

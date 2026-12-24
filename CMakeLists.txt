@@ -576,7 +576,7 @@ if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests AND _xxemul_full_p
     target_link_libraries(xxemul_windows_runtime_tests PRIVATE xxemul::xxemul)
     add_test(NAME xxemul_windows_runtime_tests COMMAND xxemul_windows_runtime_tests)
     set_tests_properties(xxemul_windows_runtime_tests PROPERTIES TIMEOUT 30)
-    foreach(component format heap crt_startup mapping memory_status locale startup_abi runtime_services)
+    foreach(component format heap crt_startup mapping memory_status locale startup_abi runtime_services cxx_exceptions)
         add_executable(xxemul_windows_${component}_tests tests/test_windows_${component}.c)
         target_link_libraries(xxemul_windows_${component}_tests PRIVATE xxemul::xxemul)
         add_test(NAME xxemul_windows_${component}_tests COMMAND xxemul_windows_${component}_tests)

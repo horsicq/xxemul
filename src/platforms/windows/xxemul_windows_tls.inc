@@ -212,7 +212,13 @@ static int win_tls_bind_image(xxemul_windows *process, win_tls_image *tls,
         candidate.alignment = alignment_bits ? (size_t)1u << (alignment_bits - 1u) : 16u;
         for (callback_index = 0u; callback_index <= WIN_MAX_TLS_CALLBACKS; ++callback_index) {
             uint64_t callback;
-            if (!win_tls_callback_at(process, &candidate, callback_index, &callback)) goto invalid;
+            if (!win_tls_callback_at(process, &candidate, callback_index, &callback)) {
+                /* Windows calls the program's callbacks under an exception
+                 * handler: a bad list (still encrypted by a packer) only ends
+                 * the calls, and the program keeps its thread storage. */
+                if (main_image) break;
+                goto invalid;
+            }
             if (!callback) break;
             if (process->emulator->arch != XXEMUL_ARCH_X86) goto invalid;
         }
