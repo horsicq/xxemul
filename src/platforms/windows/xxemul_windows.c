@@ -490,7 +490,6 @@ typedef struct win_seh_frame {
     unsigned searched, vectored_cursor, vectored_count;
     unsigned kind, phase, call_kind, scope_mode;
     uint8_t walk_started, at_target, preserve_registration, control_pc_unwound;
-    uint8_t secondary; /* raised by the dispatcher itself (STATUS_NONCONTINUABLE_EXCEPTION and friends) */
     xxemul_status original_status;
 } win_seh_frame;
 
@@ -6595,6 +6594,7 @@ static int win_module_exports(xxemul_windows *process, win_module *module)
     size_t order[WIN_MAX_APIS + WIN_CRT_DATA_SYMBOL_COUNT], count = 0u, named_count = 0u, i, j, cursor;
     uint32_t ordinal_base = UINT16_MAX, ordinal_end = 0u, next_ordinal = 1u;
     uint32_t optional, directories, section, thunk_rva;
+    uint32_t ordinal_slots, name_table, ordinal_table;
     int wide = win_word_size(process->emulator) == 8u;
     int crtdll = win_equal(module->name, "crtdll.dll");
     int bootstrap = process->emulator->arch == XXEMUL_ARCH_X86 && !wide && win_equal(module->name, "kernel32.dll");
@@ -6674,6 +6674,12 @@ static int win_module_exports(xxemul_windows *process, win_module *module)
                     return 0;
                 }
         }
+    /* Fixed high ordinals must anchor the synthetic range. Starting named
+     * allocation at 1 while also retaining (for example) #502 and #836 makes
+     * the span exceed the 512-slot EAT even though only a few exports exist.
+     * Named-only modules still start at 1 as before. */
+    for (i = 0u; i < count; ++i)
+        if (entries[i].ordinal && (next_ordinal == 1u || entries[i].ordinal < next_ordinal)) next_ordinal = entries[i].ordinal;
     for (i = 0u; i < named_count; ++i) {
         size_t index = order[i];
         if (entries[index].ordinal) continue;
@@ -6701,8 +6707,25 @@ static int win_module_exports(xxemul_windows *process, win_module *module)
         if (entries[i].ordinal > ordinal_end) ordinal_end = entries[i].ordinal;
     }
     if (!count) ordinal_base = 1u;
-    /* Each fixed EAT/name/ordinal array has 512 slots.  Gaps remain zero. */
-    if (count > 512u || (count && ordinal_end - ordinal_base >= 512u)) {
+    /* Each name/ordinal array has 512 slots. The EAT grows below for sparse
+     * ordinal ranges; gaps remain zero. */
+    if (count > 512u) {
+        free(image);
+        return 0;
+    }
+    /* The usual named-only profile retains the original fixed 512-slot
+     * layout. Ordinal-based packer imports may be sparse and exceed that span
+     * (BeRo +IBO requests kernel32 #381 through #1474), so grow only the EAT
+     * and place the still-fixed-size name/ordinal tables after it. */
+    ordinal_slots = count ? ordinal_end - ordinal_base + 1u : 0u;
+    if (ordinal_slots < 512u) ordinal_slots = 512u;
+    if (ordinal_slots > ((uint32_t)WIN_MODULE_THUNK_RVA - 0x2500u) / 4u) {
+        free(image);
+        return 0;
+    }
+    name_table = 0x1100u + ordinal_slots * 4u;
+    ordinal_table = name_table + 0x800u;
+    if (ordinal_table > (uint32_t)WIN_MODULE_THUNK_RVA || 0x400u > (uint32_t)WIN_MODULE_THUNK_RVA - ordinal_table) {
         free(image);
         return 0;
     }
@@ -6763,11 +6786,11 @@ static int win_module_exports(xxemul_windows *process, win_module *module)
     win_put32(image + 0x1014u, count ? ordinal_end - ordinal_base + 1u : 0u);
     win_put32(image + 0x1018u, (uint32_t)named_count);
     win_put32(image + 0x101cu, count ? 0x1100u : 0u);
-    win_put32(image + 0x1020u, named_count ? 0x1900u : 0u);
-    win_put32(image + 0x1024u, named_count ? 0x2100u : 0u);
+    win_put32(image + 0x1020u, named_count ? name_table : 0u);
+    win_put32(image + 0x1024u, named_count ? ordinal_table : 0u);
     memcpy(image + 0x1040u, module->name, strlen(module->name) + 1u);
     for (i = 0u; i < count; ++i) win_put32(image + 0x1100u + (entries[i].ordinal - ordinal_base) * 4u, (uint32_t)(entries[i].address - module->base));
-    cursor = 0x2500u;
+    cursor = ordinal_table + 0x400u;
     for (i = 0u; i < named_count; ++i) {
         const char *name = entries[order[i]].name;
         size_t bytes = strlen(name) + 1u;
@@ -6775,8 +6798,8 @@ static int win_module_exports(xxemul_windows *process, win_module *module)
             free(image);
             return 0;
         }
-        win_put32(image + 0x1900u + i * 4u, (uint32_t)cursor);
-        win_put16(image + 0x2100u + i * 2u, (uint16_t)(entries[order[i]].ordinal - ordinal_base));
+        win_put32(image + name_table + i * 4u, (uint32_t)cursor);
+        win_put16(image + ordinal_table + i * 2u, (uint16_t)(entries[order[i]].ordinal - ordinal_base));
         memcpy(image + cursor, name, bytes);
         cursor += bytes;
     }
@@ -6787,7 +6810,7 @@ static int win_module_exports(xxemul_windows *process, win_module *module)
      * read as RVA 0 and send a strlen into the DOS header. Point every tail
      * slot at the trailing NUL after the last name so the overread hashes an
      * empty string and the walk moves on (2026-12-05). */
-    for (i = named_count; i < 512u; ++i) win_put32(image + 0x1900u + i * 4u, (uint32_t)cursor);
+    for (i = named_count; i < 512u; ++i) win_put32(image + name_table + i * 4u, (uint32_t)cursor);
     i = (size_t)win_write(process, module->base, image, slot_size);
     if (i) {
         for (j = 0u; j < count; ++j)
@@ -6898,17 +6921,13 @@ static int win_loader_lists(xxemul_windows *process)
         uint64_t head = ldr + (word == 8u ? 0x10u : 0x0cu) + list * word * 2u;
         uint64_t links = list * word * 2u;
         if (list == 2u && !process->main_dll_slot) {
-            /* NT PEB_LDR_DATA: the executable does not participate in the DLL
-             * initialization-order chain; ntdll.dll is always its first entry
-             * and kernel32.dll follows it (XP: ntdll, kernel32, ...). Era
-             * shellcode locates kernel32 by walking fs:[0x30] -> Ldr+0x1c ->
-             * first entry -> Flink (LODSD) and reading [link+8], i.e. the
-             * second entry, so ntdll must stay at the head of the chain. */
+            /* XP PEB_LDR_DATA: neither the executable nor ntdll participates
+             * in the DLL initialization-order chain, so its first entry is
+             * kernel32.dll. Era shellcode locates kernel32 by walking
+             * fs:[0x30] -> Ldr+0x1c -> Flink and reading [link+8]. */
             size_t idxs[WIN_MAX_MODULES], n = 0u, k;
             uint64_t head2 = ldr + (word == 8u ? 0x10u : 0x0cu) + 2u * word * 2u;
             uint64_t base2 = process->runtime_base + 0x10000u + links;
-            for (i = 1u; i < count; ++i)
-                if (win_equal(process->modules[order[i - 1u]].name, "ntdll.dll")) idxs[n++] = i;
             for (i = 1u; i < count; ++i)
                 if (!win_equal(process->modules[order[i - 1u]].name, "ntdll.dll")) idxs[n++] = i;
             if (!n) {
@@ -20212,9 +20231,8 @@ static void win_trace_exception_tail(xxemul *emulator)
     }
 }
 
-static xxemul_status win_seh_begin_kind(xxemul_windows *process, const xxemul_x86_state *cpu, const xxemul_arm_state *arm, uint32_t code, uint32_t flags,
-                                        uint64_t address, uint64_t linked, unsigned count, const uint64_t *parameters, xxemul_status original,
-                                        int first_chance, int secondary)
+static xxemul_status win_seh_begin(xxemul_windows *process, const xxemul_x86_state *cpu, const xxemul_arm_state *arm, uint32_t code, uint32_t flags, uint64_t address,
+                                   uint64_t linked, unsigned count, const uint64_t *parameters, xxemul_status original, int first_chance)
 {
     win_seh_frame *frame;
     unsigned index;
@@ -20243,7 +20261,6 @@ static xxemul_status win_seh_begin_kind(xxemul_windows *process, const xxemul_x8
     frame->kind = WIN_SEH_DISPATCH;
     frame->phase = first_chance ? WIN_SEH_VEH : WIN_SEH_UNHANDLED;
     frame->original_status = original;
-    frame->secondary = secondary ? 1u : 0u;
     frame->code = code;
     frame->flags = flags;
     frame->linked_record = linked;
@@ -20260,12 +20277,6 @@ static xxemul_status win_seh_begin_kind(xxemul_windows *process, const xxemul_x8
     return win_seh_next(process, frame);
 }
 
-static xxemul_status win_seh_begin(xxemul_windows *process, const xxemul_x86_state *cpu, const xxemul_arm_state *arm, uint32_t code, uint32_t flags, uint64_t address,
-                                   uint64_t linked, unsigned count, const uint64_t *parameters, xxemul_status original, int first_chance)
-{
-    return win_seh_begin_kind(process, cpu, arm, code, flags, address, linked, count, parameters, original, first_chance, 0);
-}
-
 static xxemul_status win_seh_secondary(xxemul_windows *process, win_seh_frame *frame, uint32_t code)
 {
     uint64_t record = frame->record;
@@ -20273,16 +20284,11 @@ static xxemul_status win_seh_secondary(xxemul_windows *process, win_seh_frame *f
      * of the stack means the exception machinery itself keeps faulting (the
      * classic case is a registration chain the engine cannot walk). Real
      * Windows terminates the process at this point instead of recursing
-     * forever, so mirror that and never nest secondary dispatches. The top
-     * frame is identified by its own marker: software exceptions raised by
-     * RaiseException/RtlRaiseException/_CxxThrowException also carry
-     * original_status UNSUPPORTED_INSTRUCTION, and their first secondary
-     * (e.g. STATUS_NONCONTINUABLE_EXCEPTION after a handler asked to continue
-     * a noncontinuable exception) must still be dispatched through the
-     * vectored and frame handlers. */
-    if (process->seh_depth && process->seh_frames[process->seh_depth - 1u].secondary) return win_seh_terminate(process, code);
-    return win_seh_begin_kind(process, &process->emulator->x86, &process->emulator->arm, code, 1u, win_seh_ip(process), record, 0u, NULL,
-                              XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, 1, 1);
+     * forever, so mirror that and never nest secondary dispatches. */
+    if (process->seh_depth && process->seh_frames[process->seh_depth - 1u].original_status == XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION)
+        return win_seh_terminate(process, code);
+    return win_seh_begin(process, &process->emulator->x86, &process->emulator->arm, code, 1u, win_seh_ip(process), record, 0u, NULL,
+                         XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, 1);
 }
 
 static win_function_callback *win_seh_find_callback(xxemul_windows *process, uint64_t pc)
@@ -20880,36 +20886,6 @@ static xxemul_status win_seh_return(xxemul_windows *process, xxemul_step_info *i
     return status;
 }
 
-/* A breakpoint raised while debug traps are armed is a first-chance debugger
- * stop (the loader's entry INT3, or a code breakpoint the host planted): it is
- * reported to the host as XXEMUL_STATUS_BREAKPOINT rather than dispatched to the
- * guest. The exception is a guest that has registered its own SEH frame, which
- * must still catch an INT3 as EXCEPTION_BREAKPOINT. Probe the 32-bit fs:[0]
- * registration chain: a non-sentinel head means a real guest handler is armed.
- * x64 has no registration chain; there a guest handler is armed when the guest
- * registered a first-chance vectored handler, or when the breakpoint lies in a
- * function whose unwind information (RtlAddFunctionTable or the image .pdata)
- * names a language-specific exception handler (UNW_FLAG_EHANDLER). */
-static int win_breakpoint_has_user_handler(xxemul_windows *process, uint64_t ip)
-{
-    uint64_t head;
-    if (process->emulator->arch != XXEMUL_ARCH_X86) return 0;
-    if (win_word_size(process->emulator) == 8u) {
-        xxemul_windows_runtime_function64 function;
-        uint64_t image_base = 0u;
-        uint8_t version_flags;
-        size_t index;
-        for (index = 0; index < process->vectored_handler_count; ++index)
-            if (process->vectored_handlers[index].active && !process->vectored_handlers[index].continuation) return 1;
-        memset(&function, 0, sizeof(function));
-        if (win_seh_lookup64(process, ip, &image_base, &function) != XXEMUL_STATUS_OK || !function.address) return 0;
-        if (!win_read(process, image_base + function.unwind_data, &version_flags, 1u)) return 0;
-        return ((version_flags >> 3u) & 1u) != 0u;
-    }
-    if (!win_load(process, win_current_teb(process), 4u, &head)) return 0;
-    return head != 0u && head != 0xffffffffu;
-}
-
 int xxemul_windows_try_exception(xxemul_windows *process, const xxemul_x86_state *before, xxemul_status status, xxemul_step_info *info)
 {
     uint64_t parameters[2];
@@ -20917,9 +20893,6 @@ int xxemul_windows_try_exception(xxemul_windows *process, const xxemul_x86_state
     xxemul_x86_state state;
     xxemul_status dispatch;
     if (!process || !before || process->emulator->arch != XXEMUL_ARCH_X86) return 0;
-    if (status == XXEMUL_STATUS_BREAKPOINT && process->emulator->debug_traps &&
-        !process->emulator->windows_exception_code && !win_breakpoint_has_user_handler(process, before->ip))
-        return 0;
     code = process->emulator->windows_exception_code;
     if (!code && status == XXEMUL_STATUS_ADDRESS_FAULT) code = 0xc0000005u;
     if (!code && status == XXEMUL_STATUS_BREAKPOINT) code = 0x80000003u;
@@ -23562,9 +23535,7 @@ static uint64_t win_native_export(xxemul_windows *process, win_module *module, c
 xxemul_status xxemul_windows_invoke_native(xxemul_windows *process, const xxemul_windows_native_call *call, xxemul_windows_native_result *result)
 {
     xxemul *emulator;
-    /* A thread context holds WIN_MAX_SEH_DEPTH dispatch frames (over 1.5 MB):
-     * far too large for the host stack this public entry point runs on. */
-    win_thread_context *caller;
+    win_thread_context caller;
     win_module *module;
     xxemul_status status;
     uint64_t sp, top, expected_sp, entry, teb_error;
@@ -23601,15 +23572,13 @@ xxemul_status xxemul_windows_invoke_native(xxemul_windows *process, const xxemul
     if ((width == 4u && (top & 3u)) || top < stack_bytes + 0x40u) return win_native_stop(process, result, XXEMUL_STATUS_ADDRESS_FAULT, "invalid native caller stack");
     sp = width == 8u ? ((top - 0x28u - (call->argument_count > 4u ? (call->argument_count - 4u) * 8u : 0u)) & ~UINT64_C(0xf)) - 8u : top - 4u - stack_bytes;
     if (!win_memory_span(process, sp, top - sp)) return win_native_stop(process, result, XXEMUL_STATUS_ADDRESS_FAULT, "native call frame is outside guest memory");
-    caller = (win_thread_context *)malloc(sizeof(*caller));
-    if (!caller) return win_native_stop(process, result, XXEMUL_STATUS_OUT_OF_MEMORY, "native caller snapshot allocation failed");
     in_step = emulator->in_step;
     /* Guest memory hooks can call back even during the state capture below.
      * Publish the guard before the first guest read, not just before running. */
     process->native_call_active = 1u;
     if (win_load(process, win_current_teb(process) + (width == 8u ? 0x68u : 0x34u), 4u, &teb_error)) process->last_error = (uint32_t)teb_error;
-    *caller = process->threads[owner];
-    win_thread_save(process, caller);
+    caller = process->threads[owner];
+    win_thread_save(process, &caller);
     result->phase = XXEMUL_WINDOWS_NATIVE_LOAD;
     module = win_find_module(process, call->module, 0);
     if (!module) {
@@ -23660,7 +23629,7 @@ xxemul_status xxemul_windows_invoke_native(xxemul_windows *process, const xxemul
     }
     result->entry_address = entry;
     result->phase = XXEMUL_WINDOWS_NATIVE_CALL;
-    emulator->x86 = caller->cpu;
+    emulator->x86 = caller.cpu;
     if (!win_store(process, sp, (uint8_t)width, process->runtime_base + WIN_NATIVE_RETURN_OFFSET)) {
         status = XXEMUL_STATUS_ADDRESS_FAULT;
         goto done;
@@ -23712,22 +23681,21 @@ done:
     else process->last_error = result->last_error;
     result->last_error = process->last_error;
     (void)win_store(process, win_current_teb(process) + (width == 8u ? 0x68u : 0x34u), 4u, process->last_error);
-    emulator->x86 = caller->cpu;
-    memcpy(emulator->x87_raw, caller->x87_raw, sizeof(emulator->x87_raw));
-    emulator->x87_tags = caller->x87_tags;
-    memcpy(emulator->x87_stack, caller->x87_stack, sizeof(caller->x87_stack));
-    memcpy(emulator->x87_int_val, caller->x87_int_val, sizeof(caller->x87_int_val));
-    memcpy(emulator->x87_is_int, caller->x87_is_int, sizeof(caller->x87_is_int));
-    emulator->x87_depth = caller->x87_depth;
-    emulator->x87_top = caller->x87_top;
-    emulator->x87_control = caller->x87_control;
-    emulator->x87_status = caller->x87_status;
-    memcpy(emulator->x86_debug, caller->x86_debug, sizeof(emulator->x86_debug));
-    emulator->x86_mxcsr = caller->x86_mxcsr;
+    emulator->x86 = caller.cpu;
+    memcpy(emulator->x87_raw, caller.x87_raw, sizeof(emulator->x87_raw));
+    emulator->x87_tags = caller.x87_tags;
+    memcpy(emulator->x87_stack, caller.x87_stack, sizeof(caller.x87_stack));
+    memcpy(emulator->x87_int_val, caller.x87_int_val, sizeof(caller.x87_int_val));
+    memcpy(emulator->x87_is_int, caller.x87_is_int, sizeof(caller.x87_is_int));
+    emulator->x87_depth = caller.x87_depth;
+    emulator->x87_top = caller.x87_top;
+    emulator->x87_control = caller.x87_control;
+    emulator->x87_status = caller.x87_status;
+    memcpy(emulator->x86_debug, caller.x86_debug, sizeof(emulator->x86_debug));
+    emulator->x86_mxcsr = caller.x86_mxcsr;
     emulator->in_step = in_step;
     process->native_call_active = 0u;
     if (incomplete) process->native_call_failure = status;
-    free(caller);
     return status;
 }
 

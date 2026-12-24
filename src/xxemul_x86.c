@@ -4202,6 +4202,14 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 ebx = UINT32_C(0x00100800);
                 ecx = UINT32_C(0x00000201); /* SSE3, SSSE3 */
                 edx = UINT32_C(0x078bfbff); /* FPU TSC MSR PAE CX8 APIC SEP MTRR PGE MCA CMOV PAT PSE36 CLFSH MMX FXSR SSE SSE2 */
+            } else if (leaf == 2u) {
+                /* Cache/TLB descriptors of the same Penryn (32K L1I/L1D, 6M L2).
+                 * AL is architecturally 1: it is the number of times the leaf
+                 * must be queried, and druntime's core.cpuid counts it down to
+                 * zero, so AL=0 made it query the leaf 2^32 times. */
+                eax = UINT32_C(0x05b0b101);
+                ebx = UINT32_C(0x005657f0);
+                edx = UINT32_C(0x2cb4304e);
             } else if (leaf == UINT32_C(0x00000007)) {
                 /* Structured extended features: nothing advertised. */
             } else if (leaf == UINT32_C(0x80000000)) {

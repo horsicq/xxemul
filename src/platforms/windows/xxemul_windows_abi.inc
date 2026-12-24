@@ -7,6 +7,7 @@ static uint8_t win_import_argument_count(const char *name)
     static const struct { const char *name; uint8_t count; } imports[] = {
         /* One-DWORD WINAPI calls dynamically resolved by Win32 installers. */
         {"SetDefaultDllDirectories", 1u}, /* kernel32.dll */
+        {"CommandLineToArgvW", 2u}, /* shell32.dll */
         {"SetUserObjectInformationW", 4u}, /* user32.dll */
         {"InitializeSecurityDescriptor", 2u}, /* advapi32.dll */
         {"OpenThreadToken", 4u}, /* advapi32.dll */
@@ -503,4 +504,31 @@ static uint8_t win_import_argument_count(const char *name)
     for (i = 0u; i < sizeof(imports) / sizeof(imports[0]); ++i)
         if (win_equal(name, imports[i].name)) return imports[i].count;
     return 0u;
+}
+
+/* These modules are not modelled, but language runtimes load them by name (the
+ * D runtime DbgHelp, the UCRT the AppPolicy queries) and carry on when a call
+ * fails, so the x86 stack must stay balanced. All of these are WINAPI. The
+ * value is in x86 stack words: a DWORD64 takes two. */
+static int win_unmodelled_stack_words(const char *module, const char *name, uint8_t *words)
+{
+    static const struct { const char *name; uint8_t words; } exports[] = {
+        {"ImagehlpApiVersion", 0u},   {"StackWalk64", 9u},          {"SymCleanup", 1u},           {"SymFunctionTableAccess64", 3u},
+        {"SymGetLineFromAddr64", 5u}, {"SymGetModuleBase64", 3u},   {"SymGetModuleInfo64", 4u},   {"SymGetOptions", 0u},
+        {"SymGetSearchPath", 3u},     {"SymGetSymFromAddr64", 5u},  {"SymInitialize", 3u},        {"SymLoadModule64", 7u},
+        {"SymRegisterCallback64", 4u}, {"SymSetOptions", 1u},       {"SymUnloadModule64", 3u},
+    };
+    size_t i;
+    if (win_prefix(module, "api-ms-win-appmodel-runtime-") && strncmp(name, "AppPolicyGet", 12u) == 0) {
+        *words = 2u; /* Every AppPolicyGet* query is (HANDLE token, enum *policy). */
+        return 1;
+    }
+    if (!win_equal(module, "dbghelp.dll")) return 0;
+    for (i = 0u; i < sizeof(exports) / sizeof(exports[0]); ++i) {
+        if (strcmp(name, exports[i].name) == 0) {
+            *words = exports[i].words;
+            return 1;
+        }
+    }
+    return 0;
 }
