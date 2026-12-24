@@ -181,6 +181,7 @@ typedef struct xxemul_dos_uart {
     uint8_t rx_head, rx_count;
     uint8_t thre_pending;                      /* Transmit-empty interrupt latched, cleared on IIR read. */
     uint8_t msr;                               /* Modem status: levels (bits 4-7) + deltas (bits 0-3), cleared on read. */
+    uint8_t msr_valid;                          /* External modem lines fed (MSR reflects them outside loopback). */
     uint8_t lsr_errors;                        /* Latched LSR line errors (OE/PE/FE/BI, bits 1-4), cleared on LSR read. */
 } xxemul_dos_uart;
 
@@ -437,6 +438,13 @@ struct xxemul {
     uint8_t dos_irq3_in_service; /* COM2/COM4 serial IRQ in service. */
     uint8_t dos_irq4_in_service; /* COM1/COM3 serial IRQ in service. */
     uint8_t dos_irq_shadow;
+    /* A real BIOS software-interrupt handler begins with STI, so a hardware IRQ
+     * left pending by an IF-clear caller is delivered during the BIOS call.
+     * Native BIOS service is instantaneous, so this one-shot reopens IRQ
+     * delivery for the step after such a call even when the guest's IF is clear
+     * (e.g. a game spinning on INT 1Ah tick reads with interrupts off, relying
+     * on the handler's STI to let its hooked INT 08 advance the BIOS tick). */
+    uint8_t dos_bios_irq_window;
     uint8_t dos_no_8087;
     uint64_t dos_call_next_ip;
     uint8_t dos_context_transfer;

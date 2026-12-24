@@ -716,7 +716,7 @@ int xxemul_dos_uart_in(xxemul *emulator, uint16_t port, uint8_t *value)
             } else if (uart->thre_pending) {
                 *value = 0x02u; /* Transmit holding register empty. */
                 uart->thre_pending = 0u;
-            } else if ((uart->ier & 0x08u) && (uart->mcr & 0x10u) && (uart->msr & 0x0Fu)) {
+            } else if ((uart->ier & 0x08u) && ((uart->mcr & 0x10u) || uart->msr_valid) && (uart->msr & 0x0Fu)) {
                 *value = 0x00u; /* Modem status change (cleared by reading MSR). */
             } else {
                 *value = 0x01u; /* No interrupt pending. */
@@ -728,8 +728,8 @@ int xxemul_dos_uart_in(xxemul *emulator, uint16_t port, uint8_t *value)
             *value = (uint8_t)(0x60u | (uart->rx_count ? 0x01u : 0x00u) | (uart->lsr_errors & 0x1Eu));
             uart->lsr_errors = 0u; /* Reading LSR clears the error bits and the line-status interrupt. */
             break;
-        case 6u: /* MSR: latched levels + deltas in loopback; reading clears the deltas. */
-            if (uart->mcr & 0x10u) {
+        case 6u: /* MSR: loopback levels, or frontend-fed external lines; reading clears deltas. */
+            if ((uart->mcr & 0x10u) || uart->msr_valid) {
                 *value = uart->msr;
                 uart->msr &= 0xF0u; /* Clear delta bits and the modem-status interrupt. */
             } else {
@@ -753,7 +753,7 @@ static int xxemul_dos_uart_slot_active(const xxemul *emulator, unsigned slot)
     return ((uart->ier & 0x04u) && (uart->lsr_errors & 0x1Eu))               /* line status */
         || ((uart->ier & 0x01u) && uart->rx_count)                           /* received data */
         || ((uart->ier & 0x02u) && uart->thre_pending)                       /* transmit empty */
-        || ((uart->ier & 0x08u) && (uart->mcr & 0x10u) && (uart->msr & 0x0Fu)); /* modem status */
+        || ((uart->ier & 0x08u) && ((uart->mcr & 0x10u) || uart->msr_valid) && (uart->msr & 0x0Fu)); /* modem status */
 }
 
 int xxemul_dos_uart_irq4_active(const xxemul *emulator)

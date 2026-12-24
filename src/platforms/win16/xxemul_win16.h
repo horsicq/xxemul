@@ -30,6 +30,10 @@ enum {
     WIN16_MAX_FILES = 32,
     WIN16_COMM_PORTS = 4,
     WIN16_DCB_BYTES = 25, /* byte-packed 16-bit DCB (Id@0, BaudRate@1 ... TxDelay@23) */
+    WIN16_WM_COMMNOTIFY = 0x0044, /* posted on serial RX when EnableCommNotification set */
+    WIN16_CN_RECEIVE = 0x0001,    /* WM_COMMNOTIFY lParam: characters received */
+    WIN16_CN_TRANSMIT = 0x0002,   /* WM_COMMNOTIFY lParam: transmit queue low */
+    WIN16_CN_EVENT = 0x0004,      /* WM_COMMNOTIFY lParam: a SetCommEventMask event */
     WIN16_TIMER_COUNT = 32,
     WIN16_BOOT_DRIVE = 'C' - 'A',
     WIN16_DRIVE_COUNT = 26,
@@ -89,6 +93,11 @@ struct xxemul_win16 {
         uint8_t open;              /* OpenComm called, CloseComm not yet */
         uint16_t event_mask;       /* events the app watches (SetCommEventMask) */
         uint16_t events;           /* latched events (GetCommEventMask) */
+        uint16_t notify_hwnd;      /* EnableCommNotification window (0 = disabled) */
+        uint16_t notify_flags;     /* CN_* delivered to notify_hwnd */
+        uint8_t rx_idle;           /* edge gate: one CN_RECEIVE per empty->data */
+        uint8_t tx_notify;         /* pending CN_TRANSMIT (transmit queue drained) */
+        uint8_t ev_idle;           /* edge gate: one CN_EVENT per no-event->event */
         uint8_t dcb[WIN16_DCB_BYTES];
     } comm[WIN16_COMM_PORTS];
     char workdir[4096];

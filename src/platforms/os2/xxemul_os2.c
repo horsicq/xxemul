@@ -122,6 +122,8 @@ typedef struct os2_file {
     uint16_t comm_baud;    /* Last ASYNC_SETBAUDRATE value, echoed by the query. */
     uint8_t comm_line[4];  /* LINECONTROL: data bits, parity, stop bits, break. */
     uint8_t comm_dcb[11];  /* DCBINFO blob, round-tripped by set/query. */
+    uint32_t comm_event_sem; /* Event-sem handle posted on serial RX (0 = none). */
+    uint8_t comm_rx_idle;  /* Edge gate: post the sem once per empty->data transition. */
 } os2_file;
 
 typedef struct os2_block {
@@ -611,10 +613,13 @@ static unsigned os2_close(xxemul_os2 *process, uint32_t handle)
     os2_file *file = os2_handle(process, handle);
     if (!file) return OS2_INVALID_HANDLE;
     process->handles[handle] = 0u;
-    if (--file->references == 0u && file->io) {
-        int rc = xx_io_close(file->io);
-        file->io = NULL;
-        if (rc != 0) return OS2_WRITE_FAULT;
+    if (--file->references == 0u) {
+        file->comm_event_sem = 0u; /* Drop any RX-notification association. */
+        if (file->io) {
+            int rc = xx_io_close(file->io);
+            file->io = NULL;
+            if (rc != 0) return OS2_WRITE_FAULT;
+        }
     }
     return OS2_OK;
 }
@@ -837,7 +842,12 @@ static unsigned os2_transfer(xxemul_os2 *process, const uint32_t *args, int writ
         /* A serial handle reads from / writes to the shared UART receive FIFO. */
         if (args[2]) {
             if (writing) { xxemul_serial_transmit(emulator, (unsigned)file->comm_port, buffer, args[2]); transferred = (ssize_t)args[2]; }
-            else transferred = (ssize_t)xxemul_serial_read(emulator, (unsigned)file->comm_port, buffer, args[2]);
+            else {
+                transferred = (ssize_t)xxemul_serial_read(emulator, (unsigned)file->comm_port, buffer, args[2]);
+                /* Draining the receive queue re-arms the RX-notification edge so
+                 * the next arriving characters post the associated event sem. */
+                if (xxemul_serial_rx_count(emulator, (unsigned)file->comm_port) == 0u) file->comm_rx_idle = 1u;
+            }
         }
         os2_put32(actual, (uint32_t)transferred);
         return OS2_OK;
@@ -911,6 +921,16 @@ static unsigned os2_devioctl(xxemul_os2 *process, const uint32_t *args)
         case 0x53u: /* ASYNC_SETDCBINFO: pParm = DCBINFO (11 bytes). */
             if (parm) memcpy(file->comm_dcb, parm, sizeof(file->comm_dcb));
             return OS2_OK;
+        case 0x5Eu: { /* Emulator ASYNC extension: associate an event sem with
+                       * this COM handle, posted on receive (the OS/2 analogue of
+                       * a UART RX interrupt). pParm = ULONG event-sem handle;
+                       * handle 0 detaches. See os2_serial_poll. */
+            uint8_t *p = args[3] ? os2_memory(process, args[3], 4u) : NULL;
+            if (!p) return OS2_INVALID_ADDRESS;
+            file->comm_event_sem = os2_get32(p);
+            file->comm_rx_idle = 1u;
+            return OS2_OK;
+        }
         case 0x61u: /* ASYNC_GETBAUDRATE: pData = USHORT current bit rate. */
             if (data) { uint16_t b = file->comm_baud ? file->comm_baud : 1200u; data[0] = (uint8_t)b; data[1] = (uint8_t)(b >> 8); }
             if (data_count) os2_put32(data_count, 2u);
@@ -1617,6 +1637,38 @@ static unsigned os2_datetime(xxemul_os2 *process, uint32_t address)
     return OS2_OK;
 }
 
+/* Post an event sem by handle (the serial RX "interrupt"): a manual-reset post
+ * that a blocked DosWaitEventSem then observes. Unknown or closed handles are
+ * ignored, exactly as a driver drops a notification whose target is gone. */
+static void os2_post_event_handle(xxemul_os2 *process, uint32_t handle)
+{
+    uint32_t index;
+    if (handle <= OS2_EVENT_HANDLE_BASE || handle > OS2_EVENT_HANDLE_BASE + OS2_MUTEX_COUNT) return;
+    index = handle - OS2_EVENT_HANDLE_BASE - 1u;
+    if (!process->events[index].used) return;
+    if (process->events[index].posts < UINT16_MAX) ++process->events[index].posts;
+}
+
+/* OS/2 has no SIGIO/APC; the faithful async-RX notification is an event
+ * semaphore the ASYNC driver posts when characters arrive. There is no real
+ * background feeder here, so the UART is sampled whenever the guest waits on or
+ * queries a sem: a COM handle that has an associated sem and non-empty receive
+ * queue posts it once per empty->data transition (edge-gated by comm_rx_idle,
+ * re-armed when the queue drains), so a blocked DosWaitEventSem wakes on RX. */
+static void os2_serial_poll(xxemul_os2 *process)
+{
+    unsigned i;
+    for (i = 0; i < OS2_HANDLE_COUNT; ++i) {
+        os2_file *file = &process->files[i];
+        if (file->comm_port < 0 || file->comm_event_sem == 0u) continue;
+        if (xxemul_serial_rx_count(process->emulator, (unsigned)file->comm_port) > 0u) {
+            if (file->comm_rx_idle) { os2_post_event_handle(process, file->comm_event_sem); file->comm_rx_idle = 0u; }
+        } else {
+            file->comm_rx_idle = 1u;
+        }
+    }
+}
+
 /* Named and shared events live in this process's virtual namespace. Passing
  * a handle between processes and indefinite waits require a process scheduler. */
 static unsigned os2_semaphore(xxemul_os2 *process, unsigned ordinal, const uint32_t *args, xxemul_status *status)
@@ -1626,6 +1678,7 @@ static unsigned os2_semaphore(xxemul_os2 *process, unsigned ordinal, const uint3
     uint32_t index;
     uint8_t *out, *out2, *out3;
     const char *name = NULL;
+    if (ordinal == 329u || ordinal == 330u) os2_serial_poll(process);
     if (ordinal == 324u || ordinal == 331u) {
         if (args[2] & ~1u) return OS2_INVALID_PARAMETER;
         out = os2_memory(process, args[1], 4u);

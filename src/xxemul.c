@@ -1207,6 +1207,19 @@ unsigned xxemul_serial_modem_status(const xxemul *emulator, unsigned port)
     return emulator->uart[port].msr;
 }
 
+void xxemul_serial_modem_input(xxemul *emulator, unsigned port, unsigned levels)
+{
+    xxemul_dos_uart *uart;
+    uint8_t new_levels, delta;
+    if (!emulator || port >= 4u || port >= emulator->serial_ports) return;
+    uart = &emulator->uart[port];
+    new_levels = (uint8_t)(levels & 0xF0u);
+    /* Each changed input line latches its delta bit (DCTS/DDSR/TERI/DDCD). */
+    delta = (uint8_t)((new_levels ^ (uart->msr & 0xF0u)) >> 4u);
+    uart->msr = (uint8_t)(new_levels | ((uart->msr | delta) & 0x0Fu));
+    uart->msr_valid = 1u;
+}
+
 void xxemul_serial_transmit(xxemul *emulator, unsigned port, const void *bytes, size_t count)
 {
     const uint8_t *data = (const uint8_t *)bytes;

@@ -226,6 +226,7 @@ static void usage(void)
     puts("  --serial [LIST]  Echo COM transmit to stdout; a list (e.g. 3,4) also enables those ports");
     puts("  --serial-stdin [LIST]  Feed host stdin into COM receive FIFOs (e.g. 2 or 3,4; default COM1)");
     puts("  --serial-error N[:MASK]  Raise a COM line-status error (N=1-4; MASK hex OE/PE/FE/BI, default PE+FE)");
+    puts("  --serial-modem N[:MASK]  Assert COM modem lines (N=1-4; MASK hex CTS/DSR/RI/DCD, default CTS+DSR+DCD)");
 #endif
 }
 
@@ -377,6 +378,24 @@ static int start(int argc, const char *const *argv)
                             options.guest.serial_ports_min = spec[0] - '0';
                         ++index;
                     }
+                }
+            }
+            continue;
+        }
+        if (strcmp(argument, "--serial-modem") == 0) {
+            /* Assert external modem input lines a guest sees on a COM port:
+               --serial-modem N[:MASK], N 1-4, MASK hex over 0x10 CTS/0x20 DSR/
+               0x40 RI/0x80 DCD (default CTS+DSR+DCD). Brings the port into being. */
+            if (index < argc) {
+                const char *spec = argv[index];
+                if (spec[0] >= '1' && spec[0] <= '4' && (spec[1] == '\0' || spec[1] == ':')) {
+                    unsigned mask = 0xB0u; /* CTS + DSR + DCD asserted. */
+                    if (spec[1] == ':') mask = (unsigned)strtoul(spec + 2, NULL, 0) & 0xF0u;
+                    options.guest.serial_modem_port = spec[0] - '0';
+                    options.guest.serial_modem_levels = mask;
+                    if (spec[0] - '0' > options.guest.serial_ports_min)
+                        options.guest.serial_ports_min = spec[0] - '0';
+                    ++index;
                 }
             }
             continue;

@@ -721,6 +721,19 @@ static xxemul_status xxemul_x86_dos_host_thunk(xxemul *emulator, uint8_t vector)
     emulator->dos_int21_frame = 0u;
     if (status != XXEMUL_STATUS_OK) return status;
     if (emulator->dos_context_transfer) return XXEMUL_STATUS_OK;
+    /* Real BIOS handlers for these software interrupts begin with STI, so a
+     * hardware IRQ left pending by an IF-clear caller is delivered during the
+     * call. Native service is instantaneous, so reopen one IRQ delivery after
+     * it (consumed by the IRQ dispatcher). INT 21h/2Fh (DOS) keep the caller's
+     * IF semantics and are excluded. */
+    switch (vector) {
+        case 0x10u: case 0x11u: case 0x12u: case 0x13u:
+        case 0x14u: case 0x16u: case 0x17u: case 0x1au:
+            emulator->dos_bios_irq_window = 1u;
+            break;
+        default:
+            break;
+    }
     /* The following IRET restores status from the saved return frame. */
     if (vector == 0x21u && ((ax >> 8u) == 0x06u || ax == 0x0c06u) && (uint8_t)dx == 0xffu) status_mask |= XXEMUL_X86_FLAG_ZF;
     if (vector == 0x16u && ((ax >> 8u) == 0x01u || (ax >> 8u) == 0x11u)) status_mask = XXEMUL_X86_FLAG_ZF;
@@ -1701,7 +1714,12 @@ xxemul_status xxemul_x86_dos_dispatch_irqs(xxemul *emulator, xxemul_step_info *i
         if (completed) --emulator->dos_irq_shadow;
         return XXEMUL_STATUS_OK;
     }
-    if (!(emulator->x86.flags & XXEMUL_X86_FLAG_IF) || emulator->dos_irq0_in_service) return XXEMUL_STATUS_OK;
+    /* A BIOS handler's STI reopens delivery for the next step even if the
+     * caller's IF is clear (xxemul_x86_dos_host_thunk sets the one-shot). The
+     * window covers a single dispatcher pass, then closes. */
+    int bios_window = emulator->dos_bios_irq_window;
+    if (completed) emulator->dos_bios_irq_window = 0u;
+    if ((!(emulator->x86.flags & XXEMUL_X86_FLAG_IF) && !bios_window) || emulator->dos_irq0_in_service) return XXEMUL_STATUS_OK;
     unsigned pending = xxemul_x86_dos_pic_irr(emulator) & ~emulator->dos_pic_master_mask;
     unsigned irq;
     uint8_t serial_sink = 0u;

@@ -146,6 +146,8 @@ typedef struct guest_options {
     int serial_stdin;         /* Fan host stdin into COM receive FIFOs: bitmask, bit N = COM(N+1); 0 = off. */
     int serial_error_port;    /* Inject a line-status error on this COM port (1-4); 0 = off. */
     unsigned serial_error_mask; /* LSR error bits to raise (0x02 OE, 0x04 PE, 0x08 FE, 0x10 BI); default PE+FE. */
+    int serial_modem_port;    /* Assert external modem input lines on this COM port (1-4); 0 = off. */
+    unsigned serial_modem_levels; /* Modem lines to assert (0x10 CTS, 0x20 DSR, 0x40 RI, 0x80 DCD). */
 #endif
 #if defined(CX_RETRO_DOS) || defined(CX_NATIVE_OS2) || defined(CX_RETRO_UNIVERSAL)
     const char *environment[32];

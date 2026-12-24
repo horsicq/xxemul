@@ -199,6 +199,12 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
         xxemul_serial_line_status(machine->emulator, (unsigned)options->serial_error_port - 1u,
                                   options->serial_error_mask);
     }
+    if (status == XXEMUL_STATUS_OK && options->serial_modem_port > 0) {
+        /* Assert the external modem handshake lines (CTS/DSR/RI/DCD) a guest reads
+           from the MSR, and (with IER bit 3 + OUT2) raise a modem-status interrupt. */
+        xxemul_serial_modem_input(machine->emulator, (unsigned)options->serial_modem_port - 1u,
+                                  options->serial_modem_levels);
+    }
     if (status == XXEMUL_STATUS_OK && options->enable_audio) {
         status = xxemul_dos_set_clock_quantum(machine->emulator, GUEST_DOS_AUDIO_CLOCKS_PER_INSTRUCTION);
         if (status == XXEMUL_STATUS_OK) status = xxemul_audio_enable(machine->emulator, 1);

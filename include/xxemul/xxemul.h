@@ -363,6 +363,13 @@ XXEMUL_API unsigned xxemul_serial_take_line_errors(xxemul *emulator, unsigned po
 /* A COM port's modem-status register (bits 4-7 CTS/DSR/RI/DCD levels). */
 XXEMUL_API unsigned xxemul_serial_modem_status(const xxemul *emulator, unsigned port);
 
+/* Feed a COM port's external modem input lines (levels in bits 4-7:
+ * CTS 0x10, DSR 0x20, RI 0x40, DCD 0x80). Latches the change (delta) bits and,
+ * when the modem-status interrupt is enabled, raises it. Makes the lines visible
+ * to MSR reads even outside loopback. This is the frontend's way to drive the
+ * modem handshake lines a guest sees. */
+XXEMUL_API void xxemul_serial_modem_input(xxemul *emulator, unsigned port, unsigned levels);
+
 /* Transmit bytes from a COM port; echoes to stdout when serial echo is on. */
 XXEMUL_API void xxemul_serial_transmit(xxemul *emulator, unsigned port, const void *bytes, size_t count);
 

@@ -2936,6 +2936,17 @@ static void win16_comm_ensure_port(xxemul_win16 *process, unsigned port)
     if (port + 1u > com) xxemul_set_ports(process->cpu, port + 1u, lpt);
 }
 
+/* The live comm-event word for GetCommEventMask / CN_EVENT (EV_RXCHAR 0x0001,
+ * EV_ERR 0x0080), before masking by the app's SetCommEventMask selection. */
+static unsigned win16_comm_events(xxemul_win16 *process, unsigned id)
+{
+    unsigned events = 0u;
+    if (id >= WIN16_COMM_PORTS) return 0u;
+    if (xxemul_serial_rx_count(process->cpu, id)) events |= 0x0001u;    /* EV_RXCHAR */
+    if (xxemul_serial_line_errors(process->cpu, id)) events |= 0x0080u; /* EV_ERR */
+    return events;
+}
+
 static uint32_t win16_comm_api(xxemul_win16 *process, const win16_api_entry *api,
                                const uint8_t *args, int *large)
 {
@@ -2977,6 +2988,9 @@ static uint32_t win16_comm_api(xxemul_win16 *process, const win16_api_entry *api
                     left -= n;
                 }
             }
+            /* Emptying the receive queue re-arms the WM_COMMNOTIFY edge so the
+             * next arriving characters notify the window again. */
+            if (xxemul_serial_rx_count(process->cpu, id) == 0u) process->comm[id].rx_idle = 1u;
             return (uint16_t)got;
         }
         case API_WRITE_COMM: {
@@ -2984,6 +2998,9 @@ static uint32_t win16_comm_api(xxemul_win16 *process, const win16_api_entry *api
             const uint8_t *src = cb ? pointer_at(process, win16_u32(args + 2u), cb, 0) : NULL;
             if (id >= WIN16_COMM_PORTS) return 0xFFFFu;
             if (src && cb) xxemul_serial_transmit(process->cpu, id, src, cb);
+            /* Transmit is immediate, so the output queue is drained: arm CN_TRANSMIT. */
+            if (process->comm[id].notify_hwnd && (process->comm[id].notify_flags & WIN16_CN_TRANSMIT))
+                process->comm[id].tx_notify = 1u;
             return cb;
         }
         case API_GET_COMM_ERROR: {
@@ -3088,18 +3105,71 @@ static uint32_t win16_comm_api(xxemul_win16 *process, const win16_api_entry *api
             uint16_t id = win16_u16(args + 2u), clear = win16_u16(args);
             unsigned events = 0u;
             if (id < WIN16_COMM_PORTS) {
-                if (xxemul_serial_rx_count(process->cpu, id)) events |= 0x0001u;   /* EV_RXCHAR */
-                if (xxemul_serial_line_errors(process->cpu, id)) events |= 0x0080u; /* EV_ERR */
-                events &= process->comm[id].event_mask;
+                events = win16_comm_events(process, id) & process->comm[id].event_mask;
                 process->comm[id].events &= (uint16_t)~clear;
             }
             return (uint16_t)events;
         }
-        case API_ENABLE_COMM_NOTIFICATION:
-            return 1u; /* TRUE; async WM_COMMNOTIFY delivery not implemented */
+        case API_ENABLE_COMM_NOTIFICATION: {
+            /* EnableCommNotification(idComDev, hWnd, cbWriteNotify, cbOutQueue):
+             * route WM_COMMNOTIFY to hWnd on receive (CN_RECEIVE) and, unless
+             * cbWriteNotify is -1, when the transmit queue drains (CN_TRANSMIT).
+             * hWnd==0 stops notification. The Win16 UART-interrupt analogue. */
+            uint16_t id = win16_u16(args + 6u), hwnd = win16_u16(args + 4u), cb_write = win16_u16(args + 2u);
+            if (id >= WIN16_COMM_PORTS) return 0u; /* FALSE */
+            process->comm[id].notify_hwnd = hwnd;
+            /* While notification is on: CN_RECEIVE and CN_EVENT (the latter gated
+             * on a SetCommEventMask selection), plus CN_TRANSMIT unless cbWriteNotify
+             * is -1. */
+            process->comm[id].notify_flags = hwnd ? (uint16_t)(WIN16_CN_RECEIVE | WIN16_CN_EVENT |
+                                             (cb_write != 0xFFFFu ? WIN16_CN_TRANSMIT : 0u)) : 0u;
+            process->comm[id].rx_idle = 1u;
+            process->comm[id].ev_idle = 1u;
+            /* The transmit queue is empty at enable, so CN_TRANSMIT may fire at once. */
+            process->comm[id].tx_notify = (hwnd && cb_write != 0xFFFFu) ? 1u : 0u;
+            return 1u;
+        }
         default:
             return 0u;
     }
+}
+
+/* Synthesize a WM_COMMNOTIFY for a serial port whose receive queue has pending
+ * characters, once per empty->data transition (edge-gated by comm.rx_idle,
+ * re-armed when ReadComm drains it). Modelled on win16_receive_timer: it is
+ * produced on demand during GetMessage/PeekMessage rather than pushed, so a
+ * blocked guest wakes on RX without a background feeder. */
+static int win16_receive_comm(xxemul_win16 *process, const win16_message_filter *filter, int remove,
+                              win16_message *message)
+{
+    for (unsigned id = 0u; id < WIN16_COMM_PORTS; ++id) {
+        uint16_t flags = 0u;
+        if (!process->comm[id].open || process->comm[id].notify_hwnd == 0u) continue;
+        if ((process->comm[id].notify_flags & WIN16_CN_RECEIVE) && process->comm[id].rx_idle &&
+            xxemul_serial_rx_count(process->cpu, id) != 0u)
+            flags |= WIN16_CN_RECEIVE;
+        if ((process->comm[id].notify_flags & WIN16_CN_TRANSMIT) && process->comm[id].tx_notify)
+            flags |= WIN16_CN_TRANSMIT;
+        if (process->comm[id].notify_flags & WIN16_CN_EVENT) {
+            unsigned watched = win16_comm_events(process, id) & process->comm[id].event_mask;
+            if (watched && process->comm[id].ev_idle) flags |= WIN16_CN_EVENT;
+            else if (!watched) process->comm[id].ev_idle = 1u; /* re-arm when events clear */
+        }
+        if (!flags) continue;
+        /* One WM_COMMNOTIFY carries the combined CN_* mask, as Win16 posts it. */
+        win16_message candidate = {process->comm[id].notify_hwnd, WIN16_WM_COMMNOTIFY,
+                                   (uint16_t)id, flags, 0u, 0, 0, 0};
+        if (!win16_message_matches(filter, &candidate)) continue;
+        *message = candidate;
+        message->time = win16_tick_count(process);
+        if (remove) {
+            if (flags & WIN16_CN_RECEIVE) process->comm[id].rx_idle = 0u;
+            if (flags & WIN16_CN_TRANSMIT) process->comm[id].tx_notify = 0u;
+            if (flags & WIN16_CN_EVENT) process->comm[id].ev_idle = 0u;
+        }
+        return 1;
+    }
+    return 0;
 }
 
 static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *api)
@@ -3618,6 +3688,9 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
                 if (!consumed) break;
                 (void)win16_messages_receive(process, &filter, 1, tick, &message);
             }
+            /* A pending serial receive delivers WM_COMMNOTIFY, ahead of timers. */
+            int comm = queued == WIN16_MESSAGE_NONE && win16_receive_comm(process, &filter, 0, &message);
+            if (comm) queued = WIN16_MESSAGE_READY;
             int timer = queued == WIN16_MESSAGE_NONE;
             if (timer) {
                 if (!peeking && process->child_schedule == WIN16_PARENT_RUNNING) {
@@ -3634,7 +3707,8 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
             uint8_t *target = pointer_at(process, win16_u32(filter_args + 6u), WIN16_MSG16_SIZE, 1);
             if (!target) return XXEMUL_STATUS_ADDRESS_FAULT;
             if (remove) {
-                if (timer) (void)win16_receive_timer(process, &filter, 0, 1, &message);
+                if (comm) (void)win16_receive_comm(process, &filter, 1, &message);
+                else if (timer) (void)win16_receive_timer(process, &filter, 0, 1, &message);
                 else (void)win16_messages_receive(process, &filter, 1, tick, &message);
             }
             win16_message_encode(target, &message);
