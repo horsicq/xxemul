@@ -7,9 +7,8 @@
  * funclets, catch funclets and destructors execute as ordinary guest
  * instructions.
  *
- * Not modelled: dynamic exception specifications (ESTypeList), structured
- * exception translators, and the destruction of an exception object whose
- * catch block is left by another exception.
+ * Not modelled: dynamic exception specifications (ESTypeList) and structured
+ * exception translators.
  */
 enum { WIN_CXX_MAX_ENTRIES = 0x10000, WIN_CXX_MAX_NAME = 1024 };
 
@@ -70,6 +69,8 @@ static xxemul_status win_seh_cxx_disposition(xxemul_windows *process, win_seh_fr
     return win_seh_return(process, NULL);
 }
 
+#include "xxemul_windows_seh_cxx64.inc"
+
 static xxemul_status win_seh_cxx_funclet(xxemul_windows *process, win_seh_frame *frame, uint64_t address, unsigned kind, const uint64_t *arguments, unsigned count)
 {
     xxemul_status status = win_seh_invoke(process, frame, address, kind, arguments, count);
@@ -105,11 +106,45 @@ static xxemul_status win_seh_cxx_transfer(xxemul_windows *process, win_seh_frame
     return XXEMUL_STATUS_OK;
 }
 
+/* An exception left the catch block that `other` is running, because the try
+ * block that caught it encloses that catch block in the same function. */
+static int win_seh_cxx_left(const win_seh_frame *other, const win_seh_cxx_state *state)
+{
+    return other->cxx.active && other->call_kind == WIN_SEH_CALL_CXX_CATCH && other->cxx.registration == state->registration &&
+           state->target_state <= other->cxx.target_state;
+}
+
+/* Destroy the object of a catch block of this function that the exception
+ * left, unless it is the same object (a rethrow) or an enclosing catch block
+ * owns it too.  Returns 1 when a guest destructor was started. */
+static int win_seh_cxx_drop_left(xxemul_windows *process, win_seh_frame *frame, xxemul_status *status)
+{
+    size_t index, owner;
+    for (index = process->seh_depth; index; --index) {
+        win_seh_frame *other = &process->seh_frames[index - 1u];
+        uint64_t object = other->cxx.object;
+        uint32_t info[2];
+        if (other == frame || !object || !win_seh_cxx_left(other, &frame->cxx)) continue;
+        if (frame->cxx.is_cxx && frame->cxx.object == object) continue;
+        for (owner = 0; owner < index - 1u; ++owner)
+            if (process->seh_frames[owner].cxx.active && process->seh_frames[owner].call_kind == WIN_SEH_CALL_CXX_CATCH && process->seh_frames[owner].cxx.object == object) break;
+        other->cxx.object = 0u;
+        if (owner < index - 1u || !win_seh_cxx_words(process, other->cxx.throw_info, info, 2u) || !info[1]) continue;
+        *status = win_seh_cxx_funclet(process, frame, info[1], WIN_SEH_CALL_CXX_DROP, NULL, 0u);
+        if (*status == XXEMUL_STATUS_OK) process->emulator->x86.gpr[XXEMUL_X86_RCX] = object;
+        return 1;
+    }
+    return 0;
+}
+
 /* Run the unwind map from the registration's current state down to the target
  * state, then either report ExceptionContinueSearch or enter the catch block. */
 static xxemul_status win_seh_cxx_local(xxemul_windows *process, win_seh_frame *frame)
 {
     win_seh_cxx_state *state = &frame->cxx;
+    size_t index;
+    xxemul_status status;
+    if (win_seh_cxx_drop_left(process, frame, &status)) return status;
     for (;;) {
         uint64_t current;
         uint32_t entry[2];
@@ -127,8 +162,16 @@ static xxemul_status win_seh_cxx_local(xxemul_windows *process, win_seh_frame *f
      * pointer; the function's own registration is the chain head, so a throw
      * inside the catch block reaches the enclosing try blocks.  The saved
      * stack pointer slot is preserved across the funclet. */
-    if (!win_load(process, state->registration - 4u, 4u, &state->saved_sp) ||
-        !win_store(process, state->registration + 8u, 4u, (uint32_t)(state->try_high + 1)) ||
+    if (!win_load(process, state->registration - 4u, 4u, &state->saved_sp)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    /* A catch block that was left had its own value in the slot; the outermost
+     * one still knows the function's. */
+    for (index = 0; index < process->seh_depth; ++index) {
+        const win_seh_frame *other = &process->seh_frames[index];
+        if (other == frame || !win_seh_cxx_left(other, state)) continue;
+        state->saved_sp = other->cxx.saved_sp;
+        break;
+    }
+    if (!win_store(process, state->registration - 4u, 4u, state->saved_sp) || !win_store(process, state->registration + 8u, 4u, (uint32_t)(state->try_high + 1)) ||
         !win_store(process, win_current_teb(process), 4u, state->registration))
         return XXEMUL_STATUS_ADDRESS_FAULT;
     return win_seh_cxx_funclet(process, frame, state->catch_handler, WIN_SEH_CALL_CXX_CATCH, NULL, 0u);
@@ -156,6 +199,10 @@ static xxemul_status win_seh_cxx_unwind(xxemul_windows *process, win_seh_frame *
 static int win_seh_cxx_finish_target(xxemul_windows *process, win_seh_frame *frame, xxemul_status *status)
 {
     if (!frame->cxx_target.active || !frame->cxx_target.transferring) return 0;
+    if (frame->cxx_target.wide) {
+        *status = win_seh_cxx64_catch(process, frame);
+        return 1;
+    }
     frame->cxx = frame->cxx_target;
     frame->cxx_target.active = 0u;
     frame->cxx.visited = 0u;
@@ -181,7 +228,7 @@ static int win_seh_cxx_object_shared(xxemul_windows *process, const win_seh_fram
     for (index = 0; index < process->seh_depth; ++index) {
         const win_seh_frame *other = &process->seh_frames[index];
         if (other != frame && other->cxx.active && other->call_kind == WIN_SEH_CALL_CXX_CATCH && other->cxx.is_cxx && other->cxx.object == frame->cxx.object &&
-            other->cxx.registration >= frame->cxx.registration)
+            other->cxx.registration >= frame->cxx.registration && !win_seh_cxx_left(other, &frame->cxx))
             return 1;
     }
     return 0;
@@ -191,14 +238,15 @@ static int win_seh_cxx_return(xxemul_windows *process, win_seh_frame *frame, uin
 {
     win_seh_cxx_state *state = &frame->cxx;
     if (frame->call_kind != WIN_SEH_CALL_CXX_COPY && frame->call_kind != WIN_SEH_CALL_CXX_ACTION && frame->call_kind != WIN_SEH_CALL_CXX_CATCH &&
-        frame->call_kind != WIN_SEH_CALL_CXX_DESTROY)
+        frame->call_kind != WIN_SEH_CALL_CXX_DESTROY && frame->call_kind != WIN_SEH_CALL_CXX_DROP)
         return 0;
     if (!state->active) {
         *status = XXEMUL_STATUS_INVALID_IMAGE;
         return 1;
     }
-    if (frame->call_kind == WIN_SEH_CALL_CXX_COPY) *status = win_seh_cxx_unwind(process, frame);
-    else if (frame->call_kind == WIN_SEH_CALL_CXX_ACTION) *status = win_seh_cxx_local(process, frame);
+    if (state->wide) *status = win_seh_cxx64_return(process, frame);
+    else if (frame->call_kind == WIN_SEH_CALL_CXX_COPY) *status = win_seh_cxx_unwind(process, frame);
+    else if (frame->call_kind == WIN_SEH_CALL_CXX_ACTION || frame->call_kind == WIN_SEH_CALL_CXX_DROP) *status = win_seh_cxx_local(process, frame);
     else if (frame->call_kind == WIN_SEH_CALL_CXX_CATCH) {
         uint32_t info[2];
         state->continuation = result;
@@ -299,6 +347,7 @@ static int win_seh_cxx_api(xxemul_windows *process, const char *name, xxemul_sta
     uint32_t stack[5], function[5], flags = 0u, try_index, catch_index;
     uint64_t level;
     if (!win_equal(name, "__CxxFrameHandler3") && !win_equal(name, "__CxxFrameHandler2") && !win_equal(name, "__CxxFrameHandler")) return 0;
+    if (emulator->arch == XXEMUL_ARCH_X86 && win_word_size(emulator) == 8u) return win_seh_cxx64_api(process, status);
     if (emulator->arch != XXEMUL_ARCH_X86 || win_word_size(emulator) != 4u || !process->seh_depth) return 0;
     frame = &process->seh_frames[process->seh_depth - 1u];
     /* cdecl (record, registration, context, dispatcher); EAX = FuncInfo. */
@@ -375,12 +424,18 @@ static int win_seh_cxx_throw(xxemul_windows *process, const char *name, const xx
     uint64_t parameters[15];
     unsigned count = 3u;
     size_t index;
-    if (!win_equal(name, "_CxxThrowException") || emulator->arch != XXEMUL_ARCH_X86 || win_word_size(emulator) != 4u) return 0;
-    if (!win_seh_cxx_words(process, emulator->x86.gpr[XXEMUL_X86_RSP] & UINT32_MAX, stack, 3u)) return 0;
+    int wide = win_word_size(emulator) == 8u;
+    if (!win_equal(name, "_CxxThrowException") || emulator->arch != XXEMUL_ARCH_X86) return 0;
     parameters[0] = 0x19930520u;
-    parameters[1] = stack[1];
-    parameters[2] = stack[2];
-    if (!stack[1] && !stack[2]) {
+    if (wide) {
+        parameters[1] = emulator->x86.gpr[XXEMUL_X86_RCX];
+        parameters[2] = emulator->x86.gpr[XXEMUL_X86_RDX];
+    } else {
+        if (!win_seh_cxx_words(process, emulator->x86.gpr[XXEMUL_X86_RSP] & UINT32_MAX, stack, 3u)) return 0;
+        parameters[1] = stack[1];
+        parameters[2] = stack[2];
+    }
+    if (!parameters[1] && !parameters[2]) {
         for (index = process->seh_depth; index; --index) {
             const win_seh_frame *frame = &process->seh_frames[index - 1u];
             if (!frame->cxx.active || frame->call_kind != WIN_SEH_CALL_CXX_CATCH) continue;
@@ -397,7 +452,11 @@ static int win_seh_cxx_throw(xxemul_windows *process, const char *name, const xx
         }
     }
     cpu = *caller;
-    cpu.gpr[XXEMUL_X86_RSP] = (emulator->x86.gpr[XXEMUL_X86_RSP] + 12u) & UINT32_MAX; /* stdcall, two arguments */
+    if (!wide) cpu.gpr[XXEMUL_X86_RSP] = (emulator->x86.gpr[XXEMUL_X86_RSP] + 12u) & UINT32_MAX; /* stdcall, two arguments */
+    else if (code == 0xe06d7363u && count == 3u) {
+        parameters[3] = win_seh_cxx64_module(process, parameters[2]);
+        count = 4u;
+    }
     *status = win_seh_begin(process, &cpu, arm, code, flags, return_address, 0u, count, parameters, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, 1);
     return 1;
 }

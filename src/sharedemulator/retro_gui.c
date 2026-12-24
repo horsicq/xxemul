@@ -1,3 +1,7 @@
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "retro_frontend.h"
 #include "retro_screen.h"
 #include "display_input.h"
@@ -23,6 +27,7 @@
 #include <windows.h>
 #else
 #include <sys/stat.h>
+#include <time.h>
 #endif
 
 #if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_RETRO_CPM)

@@ -498,6 +498,9 @@ typedef struct win_seh_frame {
     unsigned searched, vectored_cursor, vectored_count;
     unsigned kind, phase, call_kind, scope_mode;
     uint8_t walk_started, at_target, preserve_registration, control_pc_unwound;
+    uint8_t cxx_level_state; /* cxx_level replaces the C++ state of: 2 the next walked frame, 1 the current one */
+    int32_t cxx_level;
+    size_t cxx_left; /* index + 1 of the C++ catch block the unwind has just left */
     uint8_t secondary; /* raised by the dispatcher itself (STATUS_NONCONTINUABLE_EXCEPTION and friends) */
     xxemul_status original_status;
 } win_seh_frame;
@@ -1811,6 +1814,8 @@ static const char *const win_export_names[] = {"LoadLibraryA",
                                                "SleepConditionVariableSRW",
                                                "WakeAllConditionVariable",
                                                "WakeConditionVariable",
+                                               "InitializeConditionVariable",
+                                               "__vcrt_InitializeCriticalSectionEx",
                                                "InitializeSListHead",
                                                "EncodePointer",
                                                "DecodePointer",
@@ -2771,6 +2776,12 @@ static const char *const win_crt_names[] = {"_mbscmp",
                                             "??1type_info@@UAE@XZ",
                                             "??2@YAPAXI@Z",
                                             "??3@YAXPAX@Z",
+                                            "??_U@YAPAXI@Z",
+                                            "??_V@YAXPAX@Z",
+                                            "??2@YAPEAX_K@Z",
+                                            "??3@YAXPEAX@Z",
+                                            "??_U@YAPEAX_K@Z",
+                                            "??_V@YAXPEAX@Z",
                                             "?terminate@@YAXXZ",
                                             "longjmp",
                                             "_write",
@@ -2851,6 +2862,17 @@ static int win_crt_api(const char *name)
 
 #include "xxemul_windows_abi.inc"
 
+/* The 32-bit and 64-bit names of operator new, new[], delete and delete[]. */
+static int win_crt_operator_new(const char *name)
+{
+    return strcmp(name, "??2@YAPAXI@Z") == 0 || strcmp(name, "??_U@YAPAXI@Z") == 0 || strcmp(name, "??2@YAPEAX_K@Z") == 0 || strcmp(name, "??_U@YAPEAX_K@Z") == 0;
+}
+
+static int win_crt_operator_delete(const char *name)
+{
+    return strcmp(name, "??3@YAXPAX@Z") == 0 || strcmp(name, "??_V@YAXPAX@Z") == 0 || strcmp(name, "??3@YAXPEAX@Z") == 0 || strcmp(name, "??_V@YAXPEAX@Z") == 0;
+}
+
 static uint8_t win_argument_count(const char *name)
 {
     if (win_equal(name, "CryptAcquireContextA") || win_equal(name, "CryptAcquireContextW") ||
@@ -2897,7 +2919,7 @@ static uint8_t win_argument_count(const char *name)
     if (win_equal(name, "GetLargestConsoleWindowSize")) return 1u;
     if (win_equal(name, "RtlAddVectoredExceptionHandler") || win_equal(name, "RtlAddVectoredContinueHandler")) return 2u;
     if (win_equal(name, "RtlRemoveVectoredExceptionHandler") || win_equal(name, "RtlRemoveVectoredContinueHandler")) return 1u;
-    if (strcmp(name, "??2@YAPAXI@Z") == 0 || strcmp(name, "??3@YAXPAX@Z") == 0) return 1u;
+    if (win_crt_operator_new(name) || win_crt_operator_delete(name)) return 1u;
     if (win_equal(name, "strcat") || win_equal(name, "_strcmpi")) return 2u;
     if (win_equal(name, "_wcsdup")) return 1u;
     if (win_equal(name, "wcschr") || win_equal(name, "wcscpy") || win_equal(name, "wcscat") || win_equal(name, "wcsstr")) return 2u;
@@ -3260,7 +3282,7 @@ static uint8_t win_argument_count(const char *name)
     if (win_equal(name, "FlushInstructionCache") || win_equal(name, "GetModuleFileNameA") || win_equal(name, "GetModuleFileNameW") || win_equal(name, "VirtualFree") ||
         win_equal(name, "HeapAlloc") || win_equal(name, "HeapFree") || win_equal(name, "HeapSize") || win_equal(name, "HeapCreate") || win_equal(name, "GlobalReAlloc") ||
         win_equal(name, "LocalReAlloc") || win_equal(name, "LoadLibraryExA") || win_equal(name, "LoadLibraryExW") || win_equal(name, "GetProcessAffinityMask") ||
-        win_equal(name, "GetModuleHandleExW") || win_equal(name, "GetModuleHandleExA") || win_equal(name, "InitializeCriticalSectionEx") ||
+        win_equal(name, "GetModuleHandleExW") || win_equal(name, "GetModuleHandleExA") || win_equal(name, "InitializeCriticalSectionEx") || win_equal(name, "__vcrt_InitializeCriticalSectionEx") ||
         win_equal(name, "ExpandEnvironmentStringsW") || win_equal(name, "OpenProcessToken") || win_equal(name, "LookupPrivilegeValueW") ||
         win_equal(name, "LookupPrivilegeValueA") || win_equal(name, "CheckTokenMembership") || win_equal(name, "OemToCharBuffW") || win_equal(name, "CharToOemBuffW") ||
         win_equal(name, "CharToOemBuffA") || win_equal(name, "SetSuspendState") || win_equal(name, "SHGetSpecialFolderLocation") ||
@@ -3321,7 +3343,7 @@ static uint8_t win_argument_count(const char *name)
         win_equal(name, "GetThreadPriority") || win_equal(name, "SetUnhandledExceptionFilter") || win_equal(name, "TlsGetValue") || win_equal(name, "FlsGetValue") ||
         win_equal(name, "FlsGetValue2") || win_equal(name, "FlsAlloc") || win_equal(name, "FlsFree") || win_equal(name, "AcquireSRWLockExclusive") ||
         win_equal(name, "ReleaseSRWLockExclusive") || win_equal(name, "AcquireSRWLockShared") || win_equal(name, "ReleaseSRWLockShared") ||
-        win_equal(name, "WakeAllConditionVariable") || win_equal(name, "WakeConditionVariable") || win_equal(name, "InitializeSListHead") ||
+        win_equal(name, "WakeAllConditionVariable") || win_equal(name, "WakeConditionVariable") || win_equal(name, "InitializeConditionVariable") || win_equal(name, "InitializeSListHead") ||
         win_equal(name, "EncodePointer") || win_equal(name, "DecodePointer") || win_equal(name, "SetErrorMode") || win_equal(name, "SetThreadExecutionState") ||
         win_equal(name, "GetDriveTypeW") || win_equal(name, "GetDriveTypeA") || win_equal(name, "IsValidCodePage") || win_equal(name, "FreeSid") ||
         win_equal(name, "CharLowerW") || win_equal(name, "SHGetMalloc") || win_equal(name, "ShellExecuteExW") || win_equal(name, "SHFileOperationW") ||
@@ -5256,13 +5278,20 @@ static int win_bind_tls(xxemul_windows *process, const uint8_t *optional, size_t
                               process->image_size, rva, size, 0u, 1);
 }
 
+/* The linker sets the DLL flag on EFI images (subsystems 10 to 13), but they
+ * are programs whose entry point returns a status. */
+static int win_image_runs_as_dll(uint16_t characteristics, uint16_t subsystem)
+{
+    return (characteristics & 0x2000u) != 0u && (subsystem < 10u || subsystem > 13u);
+}
+
 static int win_primary_dll_register(xxemul_windows *process, const uint8_t *optional, size_t optional_size, int is_64)
 {
     uint32_t nt = win_le32(process->emulator->region_data + 0x3cu);
     size_t directory = is_64 ? 112u : 96u, slot = process->module_count, i;
     const char *leaf = process->program_path, *at;
     win_module *module;
-    if (!(win_le16(process->emulator->region_data + nt + 22u) & 0x2000u)) return 1;
+    if (!win_image_runs_as_dll(win_le16(process->emulator->region_data + nt + 22u), optional_size >= 70u ? win_le16(optional + 68u) : 0u)) return 1;
     if (process->emulator->arch != XXEMUL_ARCH_X86 || slot >= WIN_MAX_MODULES || optional_size < directory + 16u || win_le32(optional + 16u) >= process->image_size ||
         process->dll_generation == UINT32_MAX)
         return 0;
@@ -5922,7 +5951,7 @@ xxemul_windows *xxemul_windows_create(xxemul *emulator, const char *program_path
     process->image_subsystem = optional_size >= 70u ? win_le16(optional + 68u) : 0u;
     process->image_subsystem_major = win_le16(optional + 48u);
     process->image_subsystem_minor = win_le16(optional + 50u);
-    process->image_is_dll = (win_le16(bytes + pe_offset + 22u) & 0x2000u) != 0u;
+    process->image_is_dll = (uint8_t)win_image_runs_as_dll(win_le16(bytes + pe_offset + 22u), process->image_subsystem);
     {
         size_t dir_off = is_64 ? 112u : 96u;
         if (optional_size >= dir_off + 24u) {
@@ -16714,7 +16743,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         (void)win_copy(alias.name, sizeof(alias.name), win_equal(name, "RtlAcquirePebLock") ? "EnterCriticalSection" : "LeaveCriticalSection");
         return win_call(process, &alias, arguments, result);
     }
-    if (win_equal(name, "InitializeCriticalSection") || win_equal(name, "InitializeCriticalSectionAndSpinCount") || win_equal(name, "InitializeCriticalSectionEx") ||
+    if (win_equal(name, "InitializeCriticalSection") || win_equal(name, "InitializeCriticalSectionAndSpinCount") || win_equal(name, "InitializeCriticalSectionEx") || win_equal(name, "__vcrt_InitializeCriticalSectionEx") ||
         win_equal(name, "RtlInitializeCriticalSection") || win_equal(name, "RtlInitializeCriticalSectionAndSpinCount") ||
         win_equal(name, "RtlInitializeCriticalSectionEx")) {
         *result = win_prefix(name, "Rtl") ? 0u : 1u;
@@ -16764,6 +16793,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         strcmp(name, "ReleaseSRWLockShared") == 0 || strcmp(name, "WakeAllConditionVariable") == 0 || strcmp(name, "WakeConditionVariable") == 0) {
         return XXEMUL_STATUS_OK;
     }
+    if (strcmp(name, "InitializeConditionVariable") == 0) return win_store(process, arg[0], word_size, 0u) ? XXEMUL_STATUS_OK : XXEMUL_STATUS_ADDRESS_FAULT;
     if (strcmp(name, "SleepConditionVariableSRW") == 0) {
         *result = 1u;
         return XXEMUL_STATUS_OK;
@@ -18546,7 +18576,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         *result = 1u;
         return XXEMUL_STATUS_OK;
     }
-    if (strcmp(name, "malloc") == 0 || strcmp(name, "_malloc_crt") == 0 || strcmp(name, "calloc") == 0 || strcmp(name, "_calloc_crt") == 0 || strcmp(name, "??2@YAPAXI@Z") == 0) {
+    if (strcmp(name, "malloc") == 0 || strcmp(name, "_malloc_crt") == 0 || strcmp(name, "calloc") == 0 || strcmp(name, "_calloc_crt") == 0 || win_crt_operator_new(name)) {
         uint64_t bytes = arg[0];
         xxemul_status fill_status;
         if (strcmp(name, "calloc") == 0 || strcmp(name, "_calloc_crt") == 0) {
@@ -18563,7 +18593,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         }
         return XXEMUL_STATUS_OK;
     }
-    if (strcmp(name, "free") == 0 || strcmp(name, "_free_crt") == 0 || strcmp(name, "??3@YAXPAX@Z") == 0) {
+    if (strcmp(name, "free") == 0 || strcmp(name, "_free_crt") == 0 || win_crt_operator_delete(name)) {
         win_allocation *allocation;
         if (arg[0] == 0u) return XXEMUL_STATUS_OK;
         allocation = win_find_allocation(process, arg[0]);
@@ -20470,11 +20500,19 @@ static xxemul_status win_seh_walk_next(xxemul_windows *process, win_seh_frame *f
                 frame->walk_started = 0u;
                 frame->scope_resume_index = frame->kind == WIN_SEH_UNWIND ? outer->scope_index : 0u;
                 frame->flags |= frame->kind == WIN_SEH_UNWIND ? 0x40u : 0x10u;
+                if (outer->cxx.active && outer->cxx.wide &&
+                    (outer->call_kind == WIN_SEH_CALL_CXX_CATCH || outer->call_kind == WIN_SEH_CALL_CXX_ACTION || outer->call_kind == WIN_SEH_CALL_CXX_DESTROY)) {
+                    frame->cxx_level = outer->cxx.level;
+                    frame->cxx_level_state = 2u;
+                    if (frame->kind == WIN_SEH_UNWIND && outer->call_kind == WIN_SEH_CALL_CXX_CATCH) frame->cxx_left = index + 1u;
+                }
                 return win_seh_walk_next(process, frame, handler);
             }
         }
         return XXEMUL_STATUS_INVALID_IMAGE;
     }
+    if (frame->cxx_level_state == 2u) frame->cxx_level_state = 1u;
+    else if (!frame->lookup_ready) frame->cxx_level_state = 0u;
     previous_sp = e->arch == XXEMUL_ARCH_ARM ? frame->walk_arm.sp : frame->walk.gpr[XXEMUL_X86_RSP];
     frame->control_pc_unwound = frame->walk_started != 0u;
     frame->control_pc = pc - (frame->walk_started ? (e->arch == XXEMUL_ARCH_ARM ? (width == 8u ? 4u : 2u) : 1u) : 0u);
