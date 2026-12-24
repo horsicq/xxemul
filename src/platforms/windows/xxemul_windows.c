@@ -20885,11 +20885,27 @@ static xxemul_status win_seh_return(xxemul_windows *process, xxemul_step_info *i
  * reported to the host as XXEMUL_STATUS_BREAKPOINT rather than dispatched to the
  * guest. The exception is a guest that has registered its own SEH frame, which
  * must still catch an INT3 as EXCEPTION_BREAKPOINT. Probe the 32-bit fs:[0]
- * registration chain: a non-sentinel head means a real guest handler is armed. */
-static int win_breakpoint_has_user_handler(xxemul_windows *process)
+ * registration chain: a non-sentinel head means a real guest handler is armed.
+ * x64 has no registration chain; there a guest handler is armed when the guest
+ * registered a first-chance vectored handler, or when the breakpoint lies in a
+ * function whose unwind information (RtlAddFunctionTable or the image .pdata)
+ * names a language-specific exception handler (UNW_FLAG_EHANDLER). */
+static int win_breakpoint_has_user_handler(xxemul_windows *process, uint64_t ip)
 {
     uint64_t head;
-    if (process->emulator->arch != XXEMUL_ARCH_X86 || win_word_size(process->emulator) != 4u) return 0;
+    if (process->emulator->arch != XXEMUL_ARCH_X86) return 0;
+    if (win_word_size(process->emulator) == 8u) {
+        xxemul_windows_runtime_function64 function;
+        uint64_t image_base = 0u;
+        uint8_t version_flags;
+        size_t index;
+        for (index = 0; index < process->vectored_handler_count; ++index)
+            if (process->vectored_handlers[index].active && !process->vectored_handlers[index].continuation) return 1;
+        memset(&function, 0, sizeof(function));
+        if (win_seh_lookup64(process, ip, &image_base, &function) != XXEMUL_STATUS_OK || !function.address) return 0;
+        if (!win_read(process, image_base + function.unwind_data, &version_flags, 1u)) return 0;
+        return ((version_flags >> 3u) & 1u) != 0u;
+    }
     if (!win_load(process, win_current_teb(process), 4u, &head)) return 0;
     return head != 0u && head != 0xffffffffu;
 }
@@ -20902,7 +20918,7 @@ int xxemul_windows_try_exception(xxemul_windows *process, const xxemul_x86_state
     xxemul_status dispatch;
     if (!process || !before || process->emulator->arch != XXEMUL_ARCH_X86) return 0;
     if (status == XXEMUL_STATUS_BREAKPOINT && process->emulator->debug_traps &&
-        !process->emulator->windows_exception_code && !win_breakpoint_has_user_handler(process))
+        !process->emulator->windows_exception_code && !win_breakpoint_has_user_handler(process, before->ip))
         return 0;
     code = process->emulator->windows_exception_code;
     if (!code && status == XXEMUL_STATUS_ADDRESS_FAULT) code = 0xc0000005u;
@@ -23546,7 +23562,9 @@ static uint64_t win_native_export(xxemul_windows *process, win_module *module, c
 xxemul_status xxemul_windows_invoke_native(xxemul_windows *process, const xxemul_windows_native_call *call, xxemul_windows_native_result *result)
 {
     xxemul *emulator;
-    win_thread_context caller;
+    /* A thread context holds WIN_MAX_SEH_DEPTH dispatch frames (over 1.5 MB):
+     * far too large for the host stack this public entry point runs on. */
+    win_thread_context *caller;
     win_module *module;
     xxemul_status status;
     uint64_t sp, top, expected_sp, entry, teb_error;
@@ -23583,13 +23601,15 @@ xxemul_status xxemul_windows_invoke_native(xxemul_windows *process, const xxemul
     if ((width == 4u && (top & 3u)) || top < stack_bytes + 0x40u) return win_native_stop(process, result, XXEMUL_STATUS_ADDRESS_FAULT, "invalid native caller stack");
     sp = width == 8u ? ((top - 0x28u - (call->argument_count > 4u ? (call->argument_count - 4u) * 8u : 0u)) & ~UINT64_C(0xf)) - 8u : top - 4u - stack_bytes;
     if (!win_memory_span(process, sp, top - sp)) return win_native_stop(process, result, XXEMUL_STATUS_ADDRESS_FAULT, "native call frame is outside guest memory");
+    caller = (win_thread_context *)malloc(sizeof(*caller));
+    if (!caller) return win_native_stop(process, result, XXEMUL_STATUS_OUT_OF_MEMORY, "native caller snapshot allocation failed");
     in_step = emulator->in_step;
     /* Guest memory hooks can call back even during the state capture below.
      * Publish the guard before the first guest read, not just before running. */
     process->native_call_active = 1u;
     if (win_load(process, win_current_teb(process) + (width == 8u ? 0x68u : 0x34u), 4u, &teb_error)) process->last_error = (uint32_t)teb_error;
-    caller = process->threads[owner];
-    win_thread_save(process, &caller);
+    *caller = process->threads[owner];
+    win_thread_save(process, caller);
     result->phase = XXEMUL_WINDOWS_NATIVE_LOAD;
     module = win_find_module(process, call->module, 0);
     if (!module) {
@@ -23640,7 +23660,7 @@ xxemul_status xxemul_windows_invoke_native(xxemul_windows *process, const xxemul
     }
     result->entry_address = entry;
     result->phase = XXEMUL_WINDOWS_NATIVE_CALL;
-    emulator->x86 = caller.cpu;
+    emulator->x86 = caller->cpu;
     if (!win_store(process, sp, (uint8_t)width, process->runtime_base + WIN_NATIVE_RETURN_OFFSET)) {
         status = XXEMUL_STATUS_ADDRESS_FAULT;
         goto done;
@@ -23692,21 +23712,22 @@ done:
     else process->last_error = result->last_error;
     result->last_error = process->last_error;
     (void)win_store(process, win_current_teb(process) + (width == 8u ? 0x68u : 0x34u), 4u, process->last_error);
-    emulator->x86 = caller.cpu;
-    memcpy(emulator->x87_raw, caller.x87_raw, sizeof(emulator->x87_raw));
-    emulator->x87_tags = caller.x87_tags;
-    memcpy(emulator->x87_stack, caller.x87_stack, sizeof(caller.x87_stack));
-    memcpy(emulator->x87_int_val, caller.x87_int_val, sizeof(caller.x87_int_val));
-    memcpy(emulator->x87_is_int, caller.x87_is_int, sizeof(caller.x87_is_int));
-    emulator->x87_depth = caller.x87_depth;
-    emulator->x87_top = caller.x87_top;
-    emulator->x87_control = caller.x87_control;
-    emulator->x87_status = caller.x87_status;
-    memcpy(emulator->x86_debug, caller.x86_debug, sizeof(emulator->x86_debug));
-    emulator->x86_mxcsr = caller.x86_mxcsr;
+    emulator->x86 = caller->cpu;
+    memcpy(emulator->x87_raw, caller->x87_raw, sizeof(emulator->x87_raw));
+    emulator->x87_tags = caller->x87_tags;
+    memcpy(emulator->x87_stack, caller->x87_stack, sizeof(caller->x87_stack));
+    memcpy(emulator->x87_int_val, caller->x87_int_val, sizeof(caller->x87_int_val));
+    memcpy(emulator->x87_is_int, caller->x87_is_int, sizeof(caller->x87_is_int));
+    emulator->x87_depth = caller->x87_depth;
+    emulator->x87_top = caller->x87_top;
+    emulator->x87_control = caller->x87_control;
+    emulator->x87_status = caller->x87_status;
+    memcpy(emulator->x86_debug, caller->x86_debug, sizeof(emulator->x86_debug));
+    emulator->x86_mxcsr = caller->x86_mxcsr;
     emulator->in_step = in_step;
     process->native_call_active = 0u;
     if (incomplete) process->native_call_failure = status;
+    free(caller);
     return status;
 }
 

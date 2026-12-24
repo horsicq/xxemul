@@ -946,6 +946,14 @@ retry_messages:
       if(info)info->next_address=p->emulator->x86.ip;
       return XXEMUL_STATUS_INPUT_REQUIRED;
      }
+     /* WaitMessage has no WM_QUIT result: it returns only when a new message
+      * arrives. With nothing left that could post one, the wait stays armed
+      * and the host is asked for input (xxemul_post_window_message resumes it);
+      * the headless quit fallback below is for GetMessage loops only. */
+     if(!others&&w->wait_only&&!box->handle){
+      if(info)info->next_address=p->emulator->x86.ip;
+      return XXEMUL_STATUS_INPUT_REQUIRED;
+     }
      if(!others){ /* Headless quit fallback: no other runnable thread, resume the
      wait as if WM_QUIT arrived so GetMessage-style loops terminate cleanly. */
       w->active=0;t->blocked=0;p->emulator->x86=w->caller;

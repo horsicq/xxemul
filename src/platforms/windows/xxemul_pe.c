@@ -189,6 +189,14 @@ xxemul *xxemul_load_pe(xxemul_image_format format, const uint8_t *image, size_t 
         if (section->virtual_address > mapped_size || section_size > mapped_size - section->virtual_address) {
             goto done;
         }
+        /* The raw copy below clamps an over-long SizeOfRawData to the file, but a
+         * PointerToRawData that begins at or past EOF has no data to clamp: the
+         * section's bytes are simply absent. That is a malformed image, not a
+         * packer's absurd-size quirk, so reject it (the comment above promises
+         * the raw offset is inside the file). */
+        if (section->raw_size != 0u && section->raw_offset >= image_size) {
+            goto done;
+        }
     }
     /* IA-64 AddressOfEntryPoint addresses a procedure-label descriptor,
      * not executable code. A placeholder aligned bundle address is used
