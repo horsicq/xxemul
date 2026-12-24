@@ -51,6 +51,7 @@ typedef struct linux_file {
     size_t capacity;
     uint64_t offset;
     int comm_port;            /* -1 = not a serial device; else 0-based COM index. */
+    int net_sock;             /* -1 = not a socket; else loopback socket id. */
     uint8_t comm_termios[44]; /* struct termios blob, round-tripped by TCGETS/TCSETS. */
     int async;                /* O_ASYNC: deliver SIGIO to the owner on serial input. */
     int rx_idle;             /* edge detector: 1 while the receive queue is empty. */
@@ -265,6 +266,7 @@ static void linux_file_release(xxemul_linux_process *process, int index)
     if (file->refs > 0) --file->refs;
     if (file->refs > 0) return;
     file->open = 0;
+    if (file->net_sock >= 0) { xxemul_net_close(process->emulator, file->net_sock); file->net_sock = -1; }
     if (!linux_file_referenced(process, index)) linux_file_reset(file);
 }
 
@@ -283,6 +285,7 @@ static int linux_new_fd(xxemul_linux_process *process)
         file->open = 1;
         file->refs = 1;
         file->comm_port = -1;
+        file->net_sock = -1;
         file->async = 0;
         file->rx_idle = 1;
         process->fd_table[fd] = index;
@@ -1216,6 +1219,17 @@ static uint64_t linux_write(xxemul_linux_process *process, int fd, uint64_t addr
             free(bytes);
             return count;
         }
+        if (file->net_sock >= 0) {
+            uint8_t *bytes; long sent;
+            if (count == 0) return 0;
+            if (count > 1024u * 1024u) count = 1024u * 1024u;
+            bytes = (uint8_t *)malloc((size_t)count);
+            if (bytes == NULL) return linux_error(LINUX_ENOMEM);
+            if (!linux_guest_read(process, address, bytes, (size_t)count)) { free(bytes); return linux_error(LINUX_EFAULT); }
+            sent = xxemul_net_send(process->emulator, file->net_sock, bytes, (size_t)count);
+            free(bytes);
+            return sent < 0 ? linux_error((int)-sent) : (uint64_t)sent;
+        }
         return linux_file_write(process, fd, address, count, file->offset, 1);
     }
 }
@@ -1237,6 +1251,17 @@ static uint64_t linux_read(xxemul_linux_process *process, int fd, uint64_t addre
         if (got && !linux_guest_write(process, address, bytes, got)) { free(bytes); return linux_error(LINUX_EFAULT); }
         free(bytes);
         return got; /* 0 = no data available (a non-blocking read on an idle port). */
+    }
+    if (file->net_sock >= 0) {
+        uint8_t *bytes; long got;
+        if (count == 0) return 0;
+        if (count > 1024u * 1024u) count = 1024u * 1024u;
+        bytes = (uint8_t *)malloc((size_t)count);
+        if (bytes == NULL) return linux_error(LINUX_ENOMEM);
+        got = xxemul_net_recv(process->emulator, file->net_sock, bytes, (size_t)count);
+        if (got > 0 && !linux_guest_write(process, address, bytes, (size_t)got)) { free(bytes); return linux_error(LINUX_EFAULT); }
+        free(bytes);
+        return got < 0 ? linux_error((int)-got) : (uint64_t)got;
     }
     if (file->offset >= file->size) return 0;
     available = file->size - (size_t)file->offset;
@@ -1924,6 +1949,214 @@ static uint64_t linux_execve(xxemul_linux_process *process, int at)
     return 0;
 }
 
+/* ---- Sockets: guest fds over the safe loopback net core (feature 8) --------
+ * A socket is a linux_file whose net_sock >= 0. Only AF_INET/AF_UNIX stream and
+ * datagram sockets exist, and every address is forced to 127.0.0.1 -- traffic
+ * never leaves the emulator. The net core returns negative Linux errno, which
+ * maps straight onto linux_error(). */
+
+/* Allocate a guest fd bound to an existing net socket id. */
+static uint64_t linux_sock_wrap(xxemul_linux_process *process, int netsock)
+{
+    int fd;
+    linux_file *file;
+    if (netsock < 0) return linux_error((unsigned)-netsock);
+    fd = linux_new_fd(process);
+    if (fd < 0) { xxemul_net_close(process->emulator, netsock); return linux_error(LINUX_EMFILE); }
+    file = linux_fd(process, fd);
+    if (!file) { xxemul_net_close(process->emulator, netsock); return linux_error(LINUX_EBADF); }
+    file->net_sock = netsock;
+    return (uint64_t)fd;
+}
+
+/* The net socket id for a guest fd, or -1 if the fd is not a socket. */
+static int linux_net_of(xxemul_linux_process *process, int fd)
+{
+    linux_file *file = linux_fd(process, fd);
+    return (file && file->open) ? file->net_sock : -1;
+}
+
+/* Read a guest sockaddr_in: *ip/*port come back in host byte order. AF_INET6 is
+ * rejected as unsupported; AF_UNIX/AF_INET resolve to the loopback. */
+static int linux_sockaddr_read(xxemul_linux_process *process, uint64_t addr, uint64_t len, uint32_t *ip, uint16_t *port)
+{
+    uint8_t sa[16];
+    uint16_t family;
+    if (!addr || len < 4u) { *ip = XXEMUL_NET_LOOPBACK; *port = 0u; return 0; }
+    if (len > sizeof(sa)) len = sizeof(sa);
+    memset(sa, 0, sizeof(sa));
+    if (!linux_guest_read(process, addr, sa, (size_t)len)) return -LINUX_EFAULT;
+    family = (uint16_t)(sa[0] | ((uint16_t)sa[1] << 8)); /* sa_family is host-endian */
+    if (family == 10u) return -97; /* AF_INET6 -> EAFNOSUPPORT */
+    *port = (uint16_t)(((uint16_t)sa[2] << 8) | sa[3]); /* network order */
+    *ip = ((uint32_t)sa[4] << 24) | ((uint32_t)sa[5] << 16) | ((uint32_t)sa[6] << 8) | sa[7];
+    if (*ip == 0u) *ip = XXEMUL_NET_LOOPBACK;
+    return 0;
+}
+
+/* Write a guest sockaddr_in from host-order ip/port, honoring the in/out addrlen. */
+static int linux_sockaddr_write(xxemul_linux_process *process, uint64_t addr, uint64_t lenp, uint32_t ip, uint16_t port)
+{
+    uint8_t sa[16];
+    uint64_t cap = 16u;
+    if (!addr || !lenp) return 0;
+    if (!linux_guest_read(process, lenp, &cap, 4u)) return -LINUX_EFAULT;
+    cap = (uint32_t)cap;
+    memset(sa, 0, sizeof(sa));
+    sa[0] = 2u; sa[1] = 0u;                         /* AF_INET */
+    sa[2] = (uint8_t)(port >> 8); sa[3] = (uint8_t)port;
+    sa[4] = (uint8_t)(ip >> 24); sa[5] = (uint8_t)(ip >> 16);
+    sa[6] = (uint8_t)(ip >> 8);  sa[7] = (uint8_t)ip;
+    if (cap > sizeof(sa)) cap = sizeof(sa);
+    if (cap && !linux_guest_write(process, addr, sa, (size_t)cap)) return -LINUX_EFAULT;
+    { uint32_t actual = 16u; if (!linux_guest_write(process, lenp, &actual, 4u)) return -LINUX_EFAULT; }
+    return 0;
+}
+
+static uint64_t linux_sys_socket(xxemul_linux_process *process, uint64_t domain, uint64_t type, uint64_t protocol)
+{
+    int base = (int)(type & 0xFFu);
+    int netsock;
+    uint64_t fd;
+    (void)protocol;
+    netsock = xxemul_net_open(process->emulator, (int)domain, base);
+    if (netsock < 0) return linux_error((unsigned)-netsock);
+    if (type & 0x800u) xxemul_net_set_nonblock(process->emulator, netsock, 1); /* SOCK_NONBLOCK */
+    fd = linux_sock_wrap(process, netsock);
+    return fd;
+}
+
+static uint64_t linux_sys_bind(xxemul_linux_process *process, int fd, uint64_t addr, uint64_t len)
+{
+    int s = linux_net_of(process, fd); uint32_t ip; uint16_t port; int r;
+    if (s < 0) return linux_error(LINUX_EBADF);
+    if ((r = linux_sockaddr_read(process, addr, len, &ip, &port)) < 0) return linux_error((unsigned)-r);
+    r = xxemul_net_bind(process->emulator, s, ip, port);
+    return r < 0 ? linux_error((unsigned)-r) : 0u;
+}
+
+static uint64_t linux_sys_connect(xxemul_linux_process *process, int fd, uint64_t addr, uint64_t len)
+{
+    int s = linux_net_of(process, fd); uint32_t ip; uint16_t port; int r;
+    if (s < 0) return linux_error(LINUX_EBADF);
+    if ((r = linux_sockaddr_read(process, addr, len, &ip, &port)) < 0) return linux_error((unsigned)-r);
+    r = xxemul_net_connect(process->emulator, s, ip, port);
+    return r < 0 ? linux_error((unsigned)-r) : 0u;
+}
+
+static uint64_t linux_sys_listen(xxemul_linux_process *process, int fd, uint64_t backlog)
+{
+    int s = linux_net_of(process, fd); int r;
+    if (s < 0) return linux_error(LINUX_EBADF);
+    r = xxemul_net_listen(process->emulator, s, (int)backlog);
+    return r < 0 ? linux_error((unsigned)-r) : 0u;
+}
+
+static uint64_t linux_sys_accept(xxemul_linux_process *process, int fd, uint64_t addr, uint64_t lenp, uint64_t flags)
+{
+    int s = linux_net_of(process, fd); uint32_t ip = 0; uint16_t port = 0; int accepted;
+    if (s < 0) return linux_error(LINUX_EBADF);
+    accepted = xxemul_net_accept(process->emulator, s, &ip, &port);
+    if (accepted < 0) return linux_error((unsigned)-accepted);
+    if (addr) { int w = linux_sockaddr_write(process, addr, lenp, ip, port); if (w < 0) { xxemul_net_close(process->emulator, accepted); return linux_error((unsigned)-w); } }
+    if (flags & 0x800u) xxemul_net_set_nonblock(process->emulator, accepted, 1);
+    return linux_sock_wrap(process, accepted);
+}
+
+static uint64_t linux_sys_sendto(xxemul_linux_process *process, int fd, uint64_t buf, uint64_t len, uint64_t addr, uint64_t alen)
+{
+    int s = linux_net_of(process, fd); uint8_t *bytes; long sent; uint32_t ip = XXEMUL_NET_LOOPBACK; uint16_t port = 0;
+    if (s < 0) return linux_error(LINUX_EBADF);
+    if (len > 1024u * 1024u) len = 1024u * 1024u;
+    bytes = len ? (uint8_t *)malloc((size_t)len) : (uint8_t *)malloc(1u);
+    if (!bytes) return linux_error(LINUX_ENOMEM);
+    if (len && !linux_guest_read(process, buf, bytes, (size_t)len)) { free(bytes); return linux_error(LINUX_EFAULT); }
+    if (addr) { int r = linux_sockaddr_read(process, addr, alen, &ip, &port); if (r < 0) { free(bytes); return linux_error((unsigned)-r); } sent = xxemul_net_sendto(process->emulator, s, bytes, (size_t)len, ip, port); }
+    else sent = xxemul_net_send(process->emulator, s, bytes, (size_t)len);
+    free(bytes);
+    return sent < 0 ? linux_error((unsigned)-sent) : (uint64_t)sent;
+}
+
+static uint64_t linux_sys_recvfrom(xxemul_linux_process *process, int fd, uint64_t buf, uint64_t len, uint64_t addr, uint64_t lenp)
+{
+    int s = linux_net_of(process, fd); uint8_t *bytes; long got; uint32_t ip = 0; uint16_t port = 0;
+    if (s < 0) return linux_error(LINUX_EBADF);
+    if (len > 1024u * 1024u) len = 1024u * 1024u;
+    bytes = (uint8_t *)malloc(len ? (size_t)len : 1u);
+    if (!bytes) return linux_error(LINUX_ENOMEM);
+    got = xxemul_net_recvfrom(process->emulator, s, bytes, (size_t)len, &ip, &port);
+    if (got > 0 && !linux_guest_write(process, buf, bytes, (size_t)got)) { free(bytes); return linux_error(LINUX_EFAULT); }
+    free(bytes);
+    if (got < 0) return linux_error((unsigned)-got);
+    if (addr) { int w = linux_sockaddr_write(process, addr, lenp, ip, port); if (w < 0) return linux_error((unsigned)-w); }
+    return (uint64_t)got;
+}
+
+static uint64_t linux_sys_shutdown(xxemul_linux_process *process, int fd, uint64_t how)
+{
+    int s = linux_net_of(process, fd); int r;
+    if (s < 0) return linux_error(LINUX_EBADF);
+    r = xxemul_net_shutdown(process->emulator, s, (int)how);
+    return r < 0 ? linux_error((unsigned)-r) : 0u;
+}
+
+static uint64_t linux_sys_getsockname(xxemul_linux_process *process, int fd, uint64_t addr, uint64_t lenp, int peer)
+{
+    int s = linux_net_of(process, fd); uint32_t ip = 0; uint16_t port = 0; int r, w;
+    if (s < 0) return linux_error(LINUX_EBADF);
+    r = peer ? xxemul_net_getpeername(process->emulator, s, &ip, &port) : xxemul_net_getsockname(process->emulator, s, &ip, &port);
+    if (r < 0) return linux_error((unsigned)-r);
+    w = linux_sockaddr_write(process, addr, lenp, ip, port);
+    return w < 0 ? linux_error((unsigned)-w) : 0u;
+}
+
+/* setsockopt/getsockopt: accepted and reported benign. SO_ERROR reads back 0. */
+static uint64_t linux_sys_setsockopt(xxemul_linux_process *process, int fd)
+{
+    return linux_net_of(process, fd) < 0 ? linux_error(LINUX_EBADF) : 0u;
+}
+static uint64_t linux_sys_getsockopt(xxemul_linux_process *process, int fd, uint64_t optval, uint64_t optlenp)
+{
+    uint32_t zero = 0, cap = 4;
+    if (linux_net_of(process, fd) < 0) return linux_error(LINUX_EBADF);
+    if (optlenp && linux_guest_read(process, optlenp, &cap, 4u)) {
+        if (cap > 4u) cap = 4u;
+        if (optval && cap && !linux_guest_write(process, optval, &zero, cap)) return linux_error(LINUX_EFAULT);
+        if (!linux_guest_write(process, optlenp, &cap, 4u)) return linux_error(LINUX_EFAULT);
+    }
+    return 0u;
+}
+
+/* i386 socketcall(call, args): args is a guest pointer to packed 32-bit words. */
+static uint64_t linux_socketcall(xxemul_linux_process *process, uint64_t call, uint64_t argp)
+{
+    uint32_t a[6];
+    unsigned i;
+    for (i = 0u; i < 6u; ++i) {
+        uint32_t v = 0;
+        if (argp) linux_guest_read(process, argp + (uint64_t)i * 4u, &v, 4u);
+        a[i] = v;
+    }
+    switch (call) {
+        case 1: return linux_sys_socket(process, a[0], a[1], a[2]);
+        case 2: return linux_sys_bind(process, (int)a[0], a[1], a[2]);
+        case 3: return linux_sys_connect(process, (int)a[0], a[1], a[2]);
+        case 4: return linux_sys_listen(process, (int)a[0], a[1]);
+        case 5: return linux_sys_accept(process, (int)a[0], a[1], a[2], 0);
+        case 6: return linux_sys_getsockname(process, (int)a[0], a[1], a[2], 0);
+        case 7: return linux_sys_getsockname(process, (int)a[0], a[1], a[2], 1);
+        case 9: return linux_sys_sendto(process, (int)a[0], a[1], a[2], 0, 0);      /* send */
+        case 10: return linux_sys_recvfrom(process, (int)a[0], a[1], a[2], 0, 0);   /* recv */
+        case 11: return linux_sys_sendto(process, (int)a[0], a[1], a[2], a[4], a[5]);
+        case 12: return linux_sys_recvfrom(process, (int)a[0], a[1], a[2], a[4], a[5]);
+        case 13: return linux_sys_shutdown(process, (int)a[0], a[1]);
+        case 14: return linux_sys_setsockopt(process, (int)a[0]);
+        case 15: return linux_sys_getsockopt(process, (int)a[0], a[3], a[4]);
+        case 18: return linux_sys_accept(process, (int)a[0], a[1], a[2], a[3]);     /* accept4 */
+        default: return linux_error(LINUX_EINVAL);
+    }
+}
+
 static uint64_t linux_dispatch_amd64(xxemul_linux_process *process, uint32_t number)
 {
     uint64_t a = linux_arg(process, 0);
@@ -2013,6 +2246,19 @@ static uint64_t linux_dispatch_amd64(xxemul_linux_process *process, uint32_t num
                 if (!linux_guest_write(process, a, bytes, (size_t)b)) return linux_error(LINUX_EFAULT);
             }
             return b;
+        case 41: return linux_sys_socket(process, a, b, c);          /* socket */
+        case 42: return linux_sys_connect(process, (int)a, b, c);     /* connect */
+        case 43: return linux_sys_accept(process, (int)a, b, c, 0);   /* accept */
+        case 288: return linux_sys_accept(process, (int)a, b, c, d);  /* accept4 */
+        case 44: return linux_sys_sendto(process, (int)a, b, c, linux_arg(process, 4), linux_arg(process, 5));
+        case 45: return linux_sys_recvfrom(process, (int)a, b, c, linux_arg(process, 4), linux_arg(process, 5));
+        case 48: return linux_sys_shutdown(process, (int)a, b);       /* shutdown */
+        case 49: return linux_sys_bind(process, (int)a, b, c);        /* bind */
+        case 50: return linux_sys_listen(process, (int)a, b);         /* listen */
+        case 51: return linux_sys_getsockname(process, (int)a, b, c, 0);
+        case 52: return linux_sys_getsockname(process, (int)a, b, c, 1);
+        case 54: return linux_sys_setsockopt(process, (int)a);        /* setsockopt */
+        case 55: return linux_sys_getsockopt(process, (int)a, d, linux_arg(process, 4));
         default: result = linux_error(LINUX_ENOSYS); return result;
     }
 }
@@ -2383,8 +2629,8 @@ static uint64_t linux_dispatch_mips64(xxemul_linux_process *process, uint32_t nu
             if (!linux_arg(process, 0)) return 0;
             return linux_guest_store(process, linux_arg(process, 0), 8u, 0) && linux_guest_store(process, linux_arg(process, 0) + 8u, 8u, 0) ? 0
                                                                                                                                              : linux_error(LINUX_EFAULT);
+        case 102: return linux_socketcall(process, linux_arg(process, 0), linux_arg(process, 1)); /* socketcall */
         case 100:
-        case 102:
         case 105:
         case 106: return 0;
         case 222: service = 228; break;
@@ -2585,6 +2831,19 @@ static uint64_t freebsd_dispatch(xxemul_linux_process *process, uint32_t number)
             if (!arm && !process->is_64) return linux_error(LINUX_ENOSYS);
             count = arm32 ? 5 : 3;
             break;
+        case 106: /* listen(s, backlog) */
+        case 134: count = 2; break; /* shutdown(s, how) */
+        case 97:  /* socket(domain, type, protocol) */
+        case 98:  /* connect(s, name, namelen) */
+        case 104: /* bind(s, name, namelen) */
+        case 30:  /* accept(s, name, anamelen) */
+        case 32:  /* getsockname(fdes, asa, alen) */
+        case 31: count = 3; break; /* getpeername(fdes, asa, alen) */
+        case 541: count = 4; break; /* accept4(s, name, anamelen, flags) */
+        case 29:  /* recvfrom(s, buf, len, flags, from, fromlenaddr) */
+        case 133: count = 6; break; /* sendto(s, buf, len, flags, to, tolen) */
+        case 105: /* setsockopt(s, level, name, val, valsize) */
+        case 118: count = 5; break; /* getsockopt(s, level, name, val, avalsize) */
         default: return linux_error(LINUX_ENOSYS);
     }
     for (index = 0; index < count; ++index) {
@@ -2640,6 +2899,19 @@ static uint64_t freebsd_dispatch(xxemul_linux_process *process, uint32_t number)
             value = linux_lseek(process, (int)(int32_t)args[0], (int64_t)offset, args[4]);
             if (!arm && value < (uint64_t)-(int64_t)4095) process->emulator->x86.gpr[XXEMUL_X86_RDX] = (uint32_t)(value >> 32);
             return value;
+        case 97: return linux_sys_socket(process, args[0], args[1], args[2]);           /* socket */
+        case 98: return linux_sys_connect(process, (int)(int32_t)args[0], args[1], args[2]);
+        case 104: return linux_sys_bind(process, (int)(int32_t)args[0], args[1], args[2]);
+        case 106: return linux_sys_listen(process, (int)(int32_t)args[0], args[1]);
+        case 30: return linux_sys_accept(process, (int)(int32_t)args[0], args[1], args[2], 0);
+        case 541: return linux_sys_accept(process, (int)(int32_t)args[0], args[1], args[2], args[3]);
+        case 133: return linux_sys_sendto(process, (int)(int32_t)args[0], args[1], args[2], args[4], args[5]);
+        case 29: return linux_sys_recvfrom(process, (int)(int32_t)args[0], args[1], args[2], args[4], args[5]);
+        case 134: return linux_sys_shutdown(process, (int)(int32_t)args[0], args[1]);
+        case 32: return linux_sys_getsockname(process, (int)(int32_t)args[0], args[1], args[2], 0);
+        case 31: return linux_sys_getsockname(process, (int)(int32_t)args[0], args[1], args[2], 1);
+        case 105: return linux_sys_setsockopt(process, (int)(int32_t)args[0]);
+        case 118: return linux_sys_getsockopt(process, (int)(int32_t)args[0], args[3], args[4]);
         default: return linux_error(LINUX_ENOSYS);
     }
 }

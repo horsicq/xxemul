@@ -903,6 +903,9 @@ struct xxemul_windows {
     xxemul_status native_call_failure;
     uint64_t matherr_handler;
     uint32_t last_error;
+    uint8_t *clipboard_text;   /* Shared clipboard buffer (CF_TEXT bytes), or NULL. */
+    size_t clipboard_size;     /* Bytes in clipboard_text (including NUL). */
+    uint8_t clipboard_open;    /* OpenClipboard/CloseClipboard nesting flag. */
     uint32_t exit_code;
     uint32_t process_id, parent_process_id;
     uint32_t startup_flags;
@@ -3303,6 +3306,7 @@ static uint8_t win_argument_count(const char *name)
         win_equal(name, "LockResource") || win_equal(name, "RemoveDirectoryW") || win_equal(name, "SetCurrentDirectoryW") || win_equal(name, "RegCloseKey") ||
         win_equal(name, "CoTaskMemFree") || win_equal(name, "SafeArrayUnaccessData") || win_equal(name, "VariantClear") || win_equal(name, "VariantInit") ||
         win_equal(name, "CharLowerA") || win_equal(name, "CharUpperA") || win_equal(name, "GetClipboardData") || win_equal(name, "GetKeyboardLayout") ||
+        win_equal(name, "IsClipboardFormatAvailable") || win_equal(name, "EnumClipboardFormats") ||
         win_equal(name, "GetSystemMetrics") || win_equal(name, "MessageBeep") || win_equal(name, "OpenClipboard") || win_equal(name, "GetActiveProcessorCount") ||
         win_equal(name, "SetCommBreak") || win_equal(name, "ClearCommBreak") ||
         win_equal(name, "atoi"))
@@ -6077,6 +6081,7 @@ void xxemul_windows_destroy(xxemul_windows *process)
         free(process->global_atoms);
     }
     memset(process->registry_handles, 0, sizeof(process->registry_handles));
+    free(process->clipboard_text);
     free(process);
 }
 
@@ -17510,6 +17515,51 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
             *result = --descriptor->global_locks != 0u;
             if (!*result) process->last_error = 0u;
         } else process->last_error = 158u; /* ERROR_NOT_LOCKED */
+        return XXEMUL_STATUS_OK;
+    }
+    if (strcmp(name, "OpenClipboard") == 0) { process->clipboard_open = 1u; *result = 1u; return XXEMUL_STATUS_OK; }
+    if (strcmp(name, "CloseClipboard") == 0) { process->clipboard_open = 0u; *result = 1u; return XXEMUL_STATUS_OK; }
+    if (strcmp(name, "EmptyClipboard") == 0) {
+        free(process->clipboard_text); process->clipboard_text = NULL; process->clipboard_size = 0u;
+        *result = 1u; return XXEMUL_STATUS_OK;
+    }
+    if (strcmp(name, "IsClipboardFormatAvailable") == 0) {
+        uint32_t fmt = (uint32_t)arg[0];
+        *result = (process->clipboard_text && (fmt == 1u || fmt == 7u)) ? 1u : 0u; /* CF_TEXT / CF_OEMTEXT */
+        return XXEMUL_STATUS_OK;
+    }
+    if (strcmp(name, "EnumClipboardFormats") == 0) {
+        uint32_t fmt = (uint32_t)arg[0];
+        *result = (fmt == 0u && process->clipboard_text) ? 1u : 0u; /* only CF_TEXT, then terminate */
+        return XXEMUL_STATUS_OK;
+    }
+    if (strcmp(name, "SetClipboardData") == 0) {
+        uint32_t fmt = (uint32_t)arg[0];
+        win_allocation *block = win_global_block(process, arg[1]);
+        *result = arg[1];
+        if ((fmt == 1u || fmt == 7u) && block && block->size) {
+            uint64_t base = process->emulator->region_address;
+            const uint8_t *src = process->emulator->region_data + (size_t)(block->address - base);
+            size_t len = (size_t)block->size, i;
+            for (i = 0u; i < len && src[i]; ++i) {} /* CF_TEXT is NUL-terminated */
+            free(process->clipboard_text);
+            process->clipboard_text = (uint8_t *)malloc(i + 1u);
+            if (process->clipboard_text) { memcpy(process->clipboard_text, src, i); process->clipboard_text[i] = 0u; process->clipboard_size = i + 1u; }
+        }
+        return XXEMUL_STATUS_OK;
+    }
+    if (strcmp(name, "GetClipboardData") == 0) {
+        uint32_t fmt = (uint32_t)arg[0];
+        *result = 0u;
+        if ((fmt == 1u || fmt == 7u) && process->clipboard_text) {
+            uint64_t handle = win_global_alloc(process, process->clipboard_size, 0u /* GMEM_FIXED: handle == data ptr */);
+            win_allocation *block = handle ? win_global_block(process, handle) : NULL;
+            if (block) {
+                uint64_t base = process->emulator->region_address;
+                memcpy(process->emulator->region_data + (size_t)(block->address - base), process->clipboard_text, process->clipboard_size);
+                *result = handle;
+            }
+        }
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "GetCurrentDirectoryA") == 0 || strcmp(name, "GetCurrentDirectoryW") == 0 || strcmp(name, "SetCurrentDirectoryA") == 0 ||

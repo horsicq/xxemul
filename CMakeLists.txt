@@ -168,6 +168,7 @@ add_library(xxemul
     src/xxemul_status.c
     src/xxemul_devices.c
     src/xxemul_display.c
+    src/xxemul_net.c
     src/xxemul_image.c)
 foreach(_arch IN LISTS _xxemul_architectures)
     target_sources(xxemul PRIVATE src/xxemul_${_arch}.c)
@@ -467,6 +468,10 @@ if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests AND _xxemul_full_p
     target_compile_features(xxemul_windows_apc_tests PRIVATE c_std_11)
     target_link_libraries(xxemul_windows_apc_tests PRIVATE xxemul::xxemul cdisasm::cdisasm xxfclib::xxfclib)
     add_test(NAME xxemul_windows_apc COMMAND xxemul_windows_apc_tests)
+    add_executable(xxemul_windows_clipboard_tests tests/test_windows_clipboard.c)
+    target_compile_features(xxemul_windows_clipboard_tests PRIVATE c_std_11)
+    target_link_libraries(xxemul_windows_clipboard_tests PRIVATE xxemul::xxemul cdisasm::cdisasm xxfclib::xxfclib)
+    add_test(NAME xxemul_windows_clipboard COMMAND xxemul_windows_clipboard_tests)
     set_tests_properties(xxemul_windows_seh_guest_install PROPERTIES TIMEOUT 120)
     add_executable(xxemul_x86_mmx_tests tests/test_x86_mmx.c)
     target_link_libraries(xxemul_x86_mmx_tests PRIVATE xxemul::xxemul cdisasm::cdisasm)
@@ -737,6 +742,10 @@ if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests AND _xxemul_full_p
     target_include_directories(xxemul_linux_signal_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(xxemul_linux_signal_tests PRIVATE xxemul::xxemul cdisasm::cdisasm xxfclib::xxfclib)
     add_test(NAME xxemul_linux_signal_tests COMMAND xxemul_linux_signal_tests)
+    add_executable(xxemul_linux_net_tests tests/test_linux_net.c)
+    target_include_directories(xxemul_linux_net_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(xxemul_linux_net_tests PRIVATE xxemul::xxemul cdisasm::cdisasm xxfclib::xxfclib)
+    add_test(NAME xxemul_linux_net_tests COMMAND xxemul_linux_net_tests)
     add_executable(xxemul_freebsd_abi_tests tests/test_freebsd_abi.c)
     target_include_directories(xxemul_freebsd_abi_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(xxemul_freebsd_abi_tests PRIVATE xxemul::xxemul cdisasm::cdisasm xxfclib::xxfclib)

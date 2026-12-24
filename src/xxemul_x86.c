@@ -1049,7 +1049,11 @@ static xxemul_status xxemul_x86_dos_protected_iret(xxemul *emulator, uint8_t wid
     if (width == 2u) return_flags |= (uint32_t)emulator->x86.flags & 0xffff0000u;
     if ((return_flags & XXEMUL_X86_FLAG_VM) != 0u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     if (old_cpl != 0u) return_flags = (return_flags & ~UINT32_C(0x3000)) | ((uint32_t)emulator->x86.flags & 0x3000u);
-    if (old_cpl > ((emulator->x86.flags >> 12u) & 3u))
+    /* A DPMI client's interrupt flag is virtual (its CLI/STI are not
+     * privileged here), and a host resumes an interrupted client with the
+     * interrupt state it had: the IRET that ends its hardware interrupt
+     * handler restores IF from the frame. */
+    if (old_cpl > ((emulator->x86.flags >> 12u) & 3u) && !(emulator->dos_mode && emulator->dos_dpmi_next_selector != 0u))
         return_flags = (return_flags & ~(uint32_t)XXEMUL_X86_FLAG_IF) | ((uint32_t)emulator->x86.flags & XXEMUL_X86_FLAG_IF);
 
     if (new_cpl > old_cpl) {
@@ -1684,13 +1688,15 @@ static uint8_t xxemul_x86_dos_pic_irr(const xxemul *emulator)
     uint8_t irr = (uint8_t)(emulator->dos_irq0_pending | (emulator->dos_irq1_pending << 1u));
     if (xxemul_dos_uart_irq3_active(emulator)) irr |= (uint8_t)(1u << 3u);
     if (xxemul_dos_uart_irq4_active(emulator)) irr |= (uint8_t)(1u << 4u);
+    if (emulator->dos_sb.irq_pending) irr |= (uint8_t)(1u << (emulator->dos_sb.irq & 7u));
     return irr;
 }
 
 static uint8_t xxemul_x86_dos_pic_isr(const xxemul *emulator)
 {
     return (uint8_t)(emulator->dos_irq0_in_service | (emulator->dos_irq1_in_service << 1u) |
-                     (emulator->dos_irq3_in_service << 3u) | (emulator->dos_irq4_in_service << 4u));
+                     (emulator->dos_irq3_in_service << 3u) | (emulator->dos_irq4_in_service << 4u) |
+                     (emulator->dos_sb.irq_in_service << (emulator->dos_sb.irq & 7u)));
 }
 
 static void xxemul_x86_dos_pic_eoi(xxemul *emulator, uint8_t value)
@@ -1699,11 +1705,13 @@ static void xxemul_x86_dos_pic_eoi(xxemul *emulator, uint8_t value)
     unsigned irq = value & 0x40u ? value & 7u
                    : emulator->dos_irq0_in_service ? 0u
                    : emulator->dos_irq1_in_service ? 1u
-                   : emulator->dos_irq3_in_service ? 3u : 4u;
+                   : emulator->dos_irq3_in_service ? 3u
+                   : emulator->dos_irq4_in_service ? 4u : (unsigned)(emulator->dos_sb.irq & 7u);
     if (irq == 0u) emulator->dos_irq0_in_service = 0u;
     else if (irq == 1u) emulator->dos_irq1_in_service = 0u;
     else if (irq == 3u) emulator->dos_irq3_in_service = 0u;
     else if (irq == 4u) emulator->dos_irq4_in_service = 0u;
+    else if (irq == (unsigned)(emulator->dos_sb.irq & 7u)) emulator->dos_sb.irq_in_service = 0u;
 }
 
 xxemul_status xxemul_x86_dos_dispatch_irqs(xxemul *emulator, xxemul_step_info *info, int completed, int *entered)
@@ -1746,26 +1754,54 @@ xxemul_status xxemul_x86_dos_dispatch_irqs(xxemul *emulator, xxemul_step_info *i
         return XXEMUL_STATUS_OK;
     }
     int serial_busy = emulator->dos_irq1_in_service || emulator->dos_irq3_in_service || emulator->dos_irq4_in_service;
+    unsigned sb_irq = emulator->dos_sb.irq & 7u;
     if (pending & 1u) irq = 0u;
     else if ((pending & 2u) && !emulator->dos_irq1_in_service && !emulator->dos_kbc_data_ready) irq = 1u;
     else if ((pending & 0x08u) && !serial_busy) irq = 3u; /* COM2/COM4, higher priority than IRQ4 */
     else if ((pending & 0x10u) && !serial_busy) irq = 4u; /* COM1/COM3 */
+    else if (emulator->dos_sb.irq_pending && (pending & (1u << sb_irq)) && !emulator->dos_sb.irq_in_service) irq = sb_irq; /* Sound Blaster */
     else return XXEMUL_STATUS_OK;
 
     /* Serial IRQs are level-driven by the UART, so they have no stored request bit. */
+    int sound = irq == sb_irq && irq > 4u;
     uint8_t *request = irq == 0u ? &emulator->dos_irq0_pending
-                       : irq == 1u ? &emulator->dos_irq1_pending : &serial_sink;
+                       : irq == 1u ? &emulator->dos_irq1_pending
+                       : sound ? &emulator->dos_sb.irq_pending : &serial_sink;
     uint8_t *in_service = irq == 0u ? &emulator->dos_irq0_in_service
                           : irq == 1u ? &emulator->dos_irq1_in_service
-                          : irq == 3u ? &emulator->dos_irq3_in_service : &emulator->dos_irq4_in_service;
+                          : irq == 3u ? &emulator->dos_irq3_in_service
+                          : sound ? &emulator->dos_sb.irq_in_service : &emulator->dos_irq4_in_service;
     if (irq == 1u && !emulator->dos_keyboard.count) {
         *request = 0u;
         return XXEMUL_STATUS_OK;
     }
     if ((emulator->dos_cr0 & 1u) != 0u) {
-        /* No protected hardware IRQ frame is manufactured. The DPMI host
-         * services only its unchanged default real-mode BIOS timer; a custom
-         * real handler keeps its request pending until real-mode delivery. */
+        /* When the DPMI client has installed its own handler for this IRQ's
+         * protected-mode vector (INT 31h 0205h or INT 21h 25h), run it through
+         * its IDT gate: a client that paces itself from its own timer or
+         * keyboard ISR otherwise never sees the request. A vector left at the
+         * host default keeps the old behaviour: only the unchanged default
+         * real-mode BIOS timer is serviced, and a custom real handler keeps
+         * its request pending until real-mode delivery. */
+        uint8_t pm_vector = (uint8_t)(emulator->dos_pic_master_offset + irq);
+        int pm_default = xxemul_x86_dpmi_default_vector(emulator, pm_vector);
+        { static int d=-1; static int last=-1; static unsigned n=0; if(d<0){const char*e=getenv("CX_DBG_PMIRQ");d=(e&&*e)?1:0;}
+          if(d && (last!=pm_default*16+(int)irq || n<3u)){ last=pm_default*16+(int)irq; ++n; fprintf(stderr,"[pmirq] irq=%u vec=%02x completed=%d default=%d cs=%04x\n",irq,(unsigned)pm_vector,completed,pm_default,(unsigned)emulator->x86.segment[XXEMUL_X86_CS]); } }
+        if (completed && !pm_default) {
+            uint64_t pm_target = 0u;
+            xxemul_status delivered = xxemul_x86_dos_fault_interrupt(emulator, pm_vector, emulator->x86.ip, &pm_target);
+            { static int d=-1; static unsigned n=0; if(d<0){const char*e=getenv("CX_DBG_PMIRQ");d=(e&&*e)?1:0;}
+              if(d && n<20u){ ++n; fprintf(stderr,"[pmirq] DELIVER irq=%u vec=%02x status=%d target=%lx\n",irq,(unsigned)pm_vector,(int)delivered,(unsigned long)pm_target); } }
+            if (delivered == XXEMUL_STATUS_OK) {
+                emulator->x86.ip = pm_target;
+                *request = 0u;
+                *in_service = 1u;
+                if (irq == 1u) xxemul_dos_keyboard_irq_enter(emulator);
+                if (info) info->next_address = (uint64_t)emulator->dos_segments[XXEMUL_X86_CS].base + pm_target;
+                if (entered) *entered = 1;
+                return XXEMUL_STATUS_OK;
+            }
+        }
         if (irq == 0u && completed && xxemul_bios_timer_is_default(emulator)) {
             xxemul_bios_service_timer(emulator);
             *request = 0u;

@@ -213,6 +213,15 @@ typedef struct xxemul_dos_sb {
     uint8_t data[4];          /* Collected command data bytes. */
     uint8_t speaker;          /* DSP speaker on/off (cosmetic). */
     uint8_t test_reg;         /* Last byte written with the DSP write-test command. */
+    uint8_t irq;              /* IRQ line of the card (default 7). */
+    uint8_t irq_pending;      /* Block-complete request latched for the PIC. */
+    uint8_t irq_in_service;   /* The card's IRQ handler is running (cleared on EOI). */
+    uint8_t time_constant;    /* DSP 40h: rate = 1000000 / (256 - tc). */
+    uint8_t playing;          /* A DMA transfer is being clocked. */
+    uint8_t auto_init;        /* Auto-initialise mode: the block repeats. */
+    uint16_t block_length;    /* DSP 48h block size minus one. */
+    uint32_t block_clocks;    /* PIT clocks one block lasts. */
+    uint32_t clocks_left;     /* PIT clocks until the current block completes. */
 } xxemul_dos_sb;
 
 /* LIM EMS 4.0 expanded memory (INT 67h): a backing pool paged through a 64 KiB
@@ -266,6 +275,56 @@ xxemul_vga_dac *xxemul_vga_dac_state(xxemul *emulator);
 uint32_t xxemul_dac_rgb6(uint8_t red, uint8_t green, uint8_t blue);
 
 void xxemul_dump_step_history(xxemul *emulator);
+
+/* ---- Safe in-emulator loopback network (feature 8) --------------------------
+ * A sandbox socket layer: AF_INET/AF_UNIX stream and datagram sockets that talk
+ * only to 127.0.0.1 within the SAME guest. No host network egress ever happens,
+ * matching the emulator's deliberately offline posture. Backends (Linux/FreeBSD
+ * syscalls, Winsock, DOS packet driver) map their own fd/handle model onto these
+ * abstract socket ids and translate the returned negative Linux-style errno. */
+#define XXEMUL_NET_SOCKETS 64u
+#define XXEMUL_NET_BACKLOG 16u
+#define XXEMUL_NET_LOOPBACK 0x7f000001u /* 127.0.0.1, host byte order */
+
+typedef struct xxemul_net_socket {
+    uint8_t used;      /* slot allocated */
+    uint8_t domain;    /* 1 = AF_UNIX, 2 = AF_INET (only these two) */
+    uint8_t type;      /* 1 = SOCK_STREAM, 2 = SOCK_DGRAM */
+    uint8_t state;     /* 0 free, 1 created, 2 bound, 3 listening, 4 connected, 5 closed */
+    uint8_t nonblock;  /* O_NONBLOCK / FIONBIO */
+    uint32_t local_ip; /* host byte order */
+    uint16_t local_port;
+    uint32_t peer_ip;
+    uint16_t peer_port;
+    int peer;          /* connected stream peer slot, or -1 */
+    int backlog[XXEMUL_NET_BACKLOG]; /* listener: accepted-but-unaccepted server slots */
+    uint8_t backlog_count;
+    uint8_t *rx;       /* receive FIFO (stream: raw bytes; dgram: framed records) */
+    size_t rx_len, rx_cap, rx_head;
+} xxemul_net_socket;
+
+typedef struct xxemul_net {
+    xxemul_net_socket socks[XXEMUL_NET_SOCKETS];
+    uint16_t next_ephemeral; /* rolling ephemeral local port for connect() */
+} xxemul_net;
+
+/* All return >= 0 on success or a negative Linux-style errno on failure. */
+xxemul_net *xxemul_net_state(xxemul *emulator);          /* lazily allocates */
+void xxemul_net_destroy(xxemul *emulator);
+int xxemul_net_open(xxemul *emulator, int domain, int type);
+int xxemul_net_bind(xxemul *emulator, int sock, uint32_t ip, uint16_t port);
+int xxemul_net_listen(xxemul *emulator, int sock, int backlog);
+int xxemul_net_connect(xxemul *emulator, int sock, uint32_t ip, uint16_t port);
+int xxemul_net_accept(xxemul *emulator, int sock, uint32_t *peer_ip, uint16_t *peer_port);
+long xxemul_net_send(xxemul *emulator, int sock, const uint8_t *data, size_t len);
+long xxemul_net_sendto(xxemul *emulator, int sock, const uint8_t *data, size_t len, uint32_t ip, uint16_t port);
+long xxemul_net_recv(xxemul *emulator, int sock, uint8_t *data, size_t len);
+long xxemul_net_recvfrom(xxemul *emulator, int sock, uint8_t *data, size_t len, uint32_t *ip, uint16_t *port);
+int xxemul_net_close(xxemul *emulator, int sock);
+int xxemul_net_shutdown(xxemul *emulator, int sock, int how);
+int xxemul_net_set_nonblock(xxemul *emulator, int sock, int on);
+int xxemul_net_getsockname(xxemul *emulator, int sock, uint32_t *ip, uint16_t *port);
+int xxemul_net_getpeername(xxemul *emulator, int sock, uint32_t *ip, uint16_t *port);
 
 struct xxemul {
     xxemul_arch arch;
@@ -364,6 +423,7 @@ struct xxemul {
     uint8_t echo_serial;     /* Echo COM output to the stdout stream. */
     uint8_t echo_parallel;   /* Echo LPT output to the stdout stream. */
     void *dos_printer_file;  /* Open FILE* capturing LPT output to a file, or NULL. */
+    xxemul_net *net;         /* Loopback socket layer, lazily allocated, or NULL. */
     xxemul_dos_uart uart[4]; /* 8250 state per COM port. */
     xxemul_dos_output_callback output_callback;
     void *output_context;
@@ -623,6 +683,7 @@ int xxemul_dos_gameport_in(xxemul *emulator, uint16_t port, uint8_t *value);
 int xxemul_dos_gameport_out(xxemul *emulator, uint16_t port, uint8_t value);
 int xxemul_dos_sb_in(xxemul *emulator, uint16_t port, uint8_t *value);
 int xxemul_dos_sb_out(xxemul *emulator, uint16_t port, uint8_t value);
+void xxemul_dos_sb_advance(xxemul *emulator, uint32_t clocks);
 int xxemul_dos_opl_in(xxemul *emulator, uint16_t port, uint8_t *value);
 int xxemul_dos_opl_out(xxemul *emulator, uint16_t port, uint8_t value);
 void xxemul_dos_opl_advance(xxemul *emulator, uint32_t pit_clocks);

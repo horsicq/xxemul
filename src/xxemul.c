@@ -332,6 +332,7 @@ void xxemul_destroy(xxemul *emulator)
         for (size_t i = 0; i < 2u; ++i) if (emulator->dos_floppy[i]) xx_io_close(emulator->dos_floppy[i]);
     }
     if (emulator->dos_printer_file) { fclose((FILE *)emulator->dos_printer_file); emulator->dos_printer_file = NULL; }
+    xxemul_net_destroy(emulator);
     if (emulator->dos_ems) { free(emulator->dos_ems->mem); free(emulator->dos_ems); }
     if (emulator->dos_xms) { size_t hi; for (hi = 0; hi < XXEMUL_XMS_HANDLES; ++hi) free(emulator->dos_xms->handle[hi].mem); free(emulator->dos_xms); }
     xx_mem_free(emulator->audio);
