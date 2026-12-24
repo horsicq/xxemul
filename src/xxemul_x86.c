@@ -1785,13 +1785,9 @@ xxemul_status xxemul_x86_dos_dispatch_irqs(xxemul *emulator, xxemul_step_info *i
          * its request pending until real-mode delivery. */
         uint8_t pm_vector = (uint8_t)(emulator->dos_pic_master_offset + irq);
         int pm_default = xxemul_x86_dpmi_default_vector(emulator, pm_vector);
-        { static int d=-1; static int last=-1; static unsigned n=0; if(d<0){const char*e=getenv("CX_DBG_PMIRQ");d=(e&&*e)?1:0;}
-          if(d && (last!=pm_default*16+(int)irq || n<3u)){ last=pm_default*16+(int)irq; ++n; fprintf(stderr,"[pmirq] irq=%u vec=%02x completed=%d default=%d cs=%04x\n",irq,(unsigned)pm_vector,completed,pm_default,(unsigned)emulator->x86.segment[XXEMUL_X86_CS]); } }
         if (completed && !pm_default) {
             uint64_t pm_target = 0u;
             xxemul_status delivered = xxemul_x86_dos_fault_interrupt(emulator, pm_vector, emulator->x86.ip, &pm_target);
-            { static int d=-1; static unsigned n=0; if(d<0){const char*e=getenv("CX_DBG_PMIRQ");d=(e&&*e)?1:0;}
-              if(d && n<20u){ ++n; fprintf(stderr,"[pmirq] DELIVER irq=%u vec=%02x status=%d target=%lx\n",irq,(unsigned)pm_vector,(int)delivered,(unsigned long)pm_target); } }
             if (delivered == XXEMUL_STATUS_OK) {
                 emulator->x86.ip = pm_target;
                 *request = 0u;

@@ -146,6 +146,8 @@ xxemul *xxemul_create_dos_at(xxemul_dos_format format, const void *image, size_t
     /* A Sound Blaster responds at the default base so games detect a card. */
     emulator->dos_sb.enabled = 1u;
     emulator->dos_sb.base = 0x220u;
+    emulator->dos_sb.irq = 7u;
+    emulator->dos_sb.dma_mask = 0x0fu;
     emulator->dos_sb.last_read = 0xaau;
     /* Plain DOS starts without an XMS/HMA driver: retain 8086 wraparound. */
     emulator->dos_port_92 = 0u;

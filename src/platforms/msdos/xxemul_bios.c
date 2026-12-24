@@ -165,6 +165,7 @@ void xxemul_bios_advance_clock(xxemul *emulator)
     /* The AdLib/OPL timers run off the same PIT clock, independent of PIT0. */
     xxemul_dos_opl_advance(emulator, xxemul_dos_clock_quantum(emulator));
     xxemul_dos_rtc_advance(emulator, xxemul_dos_clock_quantum(emulator));
+    xxemul_dos_sb_advance(emulator, xxemul_dos_clock_quantum(emulator));
     if (!timer->clocks_left) return; /* Awaiting the complete initial count. */
     uint32_t clocks = xxemul_dos_clock_quantum(emulator);
     while (clocks >= timer->clocks_left) {
@@ -383,7 +384,7 @@ static xxemul_status xxemul_bios_video(xxemul *emulator)
             } else if (sub == 0x12u) {
                 unsigned start = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX] & 0xffu;
                 unsigned n = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX];
-                uint64_t base = xxemul_dos_physical(emulator, emulator->x86.segment[XXEMUL_X86_ES], (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX]);
+                uint64_t base = xxemul_dos_guest_address(emulator, emulator->x86.segment[XXEMUL_X86_ES], (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX]);
                 for (unsigned i = 0; i < n && start + i < 256u; ++i) {
                     uint64_t at = base + (uint64_t)i * 3u;
                     if (at + 2u >= emulator->region_size) break;
@@ -397,7 +398,7 @@ static xxemul_status xxemul_bios_video(xxemul *emulator)
             } else if (sub == 0x17u) {
                 unsigned start = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX] & 0xffu;
                 unsigned n = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX];
-                uint64_t base = xxemul_dos_physical(emulator, emulator->x86.segment[XXEMUL_X86_ES], (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX]);
+                uint64_t base = xxemul_dos_guest_address(emulator, emulator->x86.segment[XXEMUL_X86_ES], (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX]);
                 for (unsigned i = 0; i < n && start + i < 256u; ++i) {
                     uint64_t at = base + (uint64_t)i * 3u;
                     if (at + 2u >= emulator->region_size) break;
@@ -444,7 +445,7 @@ static xxemul_status xxemul_bios_video(xxemul *emulator)
              * BIOS call, so games use a non-empty result to confirm a real VGA
              * adapter (e.g. scanning the block for any non-zero byte). */
             static const uint8_t combination[] = {0x01u, 0x02u, 0x04u, 0x08u};
-            uint64_t at = xxemul_dos_physical(emulator, emulator->x86.segment[XXEMUL_X86_ES], (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDI]);
+            uint64_t at = xxemul_dos_guest_address(emulator, emulator->x86.segment[XXEMUL_X86_ES], (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDI]);
             if (at + 64u <= emulator->region_size) {
                 uint8_t *b = &emulator->region_data[at];
                 for (unsigned i = 0; i < 64u; ++i) b[i] = 0u;
@@ -477,7 +478,7 @@ static xxemul_status xxemul_bios_video(xxemul *emulator)
                 {0x113u, 800u, 600u, 15u}, {0x114u, 800u, 600u, 16u},
             };
             unsigned subfn = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
-            uint64_t at = xxemul_dos_physical(emulator, emulator->x86.segment[XXEMUL_X86_ES],
+            uint64_t at = xxemul_dos_guest_address(emulator, emulator->x86.segment[XXEMUL_X86_ES],
                                               (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDI]);
             switch (subfn) {
                 case 0x00u: { /* Get controller info -> 512-byte VbeInfoBlock at ES:DI. */
@@ -729,6 +730,9 @@ static xxemul_status xxemul_bios_ems(xxemul *emulator)
             xxemul_bios_set_ah(emulator, 0u);
             return XXEMUL_STATUS_OK;
         }
+        case 0xdeu: /* VCPI: not provided. A success here makes PMODE/W and other extenders take the VCPI path. */
+            xxemul_bios_set_ah(emulator, 0x84u);
+            return XXEMUL_STATUS_OK;
         default:
             xxemul_bios_set_ah(emulator, 0u); /* Report success for unmodelled EMS calls. */
             return XXEMUL_STATUS_OK;
@@ -908,7 +912,7 @@ static xxemul_status xxemul_bios_multiplex(xxemul *emulator)
                 xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, 0x021eu); /* 2.30 */
                 return XXEMUL_STATUS_OK;
             case 0x0du: { /* get CD-ROM drive letters: ES:BX buffer, one byte per drive */
-                uint64_t at = xxemul_dos_physical(emulator, emulator->x86.segment[XXEMUL_X86_ES], (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX]);
+                uint64_t at = xxemul_dos_guest_address(emulator, emulator->x86.segment[XXEMUL_X86_ES], (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX]);
                 unsigned k;
                 for (k = 0u; k < emulator->dos_cdrom_drives && at + k < emulator->region_size; ++k)
                     emulator->region_data[at + k] = (uint8_t)(emulator->dos_cdrom_first + k);

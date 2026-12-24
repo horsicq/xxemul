@@ -222,6 +222,17 @@ typedef struct xxemul_dos_sb {
     uint16_t block_length;    /* DSP 48h block size minus one. */
     uint32_t block_clocks;    /* PIT clocks one block lasts. */
     uint32_t clocks_left;     /* PIT clocks until the current block completes. */
+    /* 8237 DMA controller, channels 0-3 (ports 00h-0Fh): the registers a
+     * driver programs and reads back to find the play position. The current
+     * address and count move at the DSP sample rate while a block plays. */
+    uint16_t dma_base_address[4];
+    uint16_t dma_base_count[4];
+    uint16_t dma_address[4];
+    uint16_t dma_count[4];
+    uint8_t dma_mode[4];
+    uint8_t dma_mask;         /* Bit n set = channel n masked. */
+    uint8_t dma_flipflop;     /* 0 = next byte is the low one. */
+    uint64_t dma_fraction;    /* Sample-clock remainder carried between advances. */
 } xxemul_dos_sb;
 
 /* LIM EMS 4.0 expanded memory (INT 67h): a backing pool paged through a 64 KiB

@@ -508,7 +508,105 @@ static void xxemul_dos_sb_reset(xxemul_dos_sb *sb)
     sb->read_head = sb->read_count = 0u;
     sb->command = sb->need = sb->got = 0u;
     sb->last_read = 0xaau;
+    sb->playing = sb->auto_init = 0u;
+    sb->irq_pending = 0u;
+    sb->clocks_left = 0u;
     xxemul_dos_sb_push(sb, 0xaau); /* Reset acknowledge the host polls for. */
+}
+
+/* Start clocking a DMA block of `length` + 1 samples. No audio is produced:
+ * only the block's duration is modelled, so its completion IRQ arrives when a
+ * real card would raise it. */
+static void xxemul_dos_sb_start(xxemul_dos_sb *sb, uint16_t length, int auto_init)
+{
+    uint64_t divisor = 256u - (sb->time_constant ? sb->time_constant : 0xa5u); /* default about 11 kHz */
+    uint64_t clocks = ((uint64_t)length + 1u) * divisor * UINT64_C(1193182) / UINT64_C(1000000);
+    sb->block_clocks = clocks < 1u ? 1u : clocks > UINT32_MAX ? UINT32_MAX : (uint32_t)clocks;
+    sb->clocks_left = sb->block_clocks;
+    sb->auto_init = (uint8_t)(auto_init != 0);
+    sb->playing = 1u;
+}
+
+/* Move every unmasked DMA channel by `bytes` transferred samples. */
+static void xxemul_dos_dma_transfer(xxemul_dos_sb *sb, uint64_t bytes)
+{
+    unsigned channel;
+    for (channel = 0u; channel < 4u; ++channel) {
+        uint64_t left = bytes;
+        if ((sb->dma_mask >> channel) & 1u) continue;
+        if (left <= sb->dma_count[channel]) {
+            sb->dma_count[channel] = (uint16_t)(sb->dma_count[channel] - left);
+            sb->dma_address[channel] = (uint16_t)(sb->dma_address[channel] + left);
+        } else if (sb->dma_mode[channel] & 0x10u) { /* Auto-initialise: reload and keep going. */
+            left = (left - sb->dma_count[channel] - 1u) % ((uint64_t)sb->dma_base_count[channel] + 1u);
+            sb->dma_count[channel] = (uint16_t)(sb->dma_base_count[channel] - left);
+            sb->dma_address[channel] = (uint16_t)(sb->dma_base_address[channel] + left);
+        } else { /* Terminal count: the channel masks itself. */
+            sb->dma_address[channel] = (uint16_t)(sb->dma_address[channel] + sb->dma_count[channel] + 1u);
+            sb->dma_count[channel] = 0xffffu;
+            sb->dma_mask |= (uint8_t)(1u << channel);
+        }
+    }
+}
+
+static int xxemul_dos_dma_out(xxemul_dos_sb *sb, uint16_t port, uint8_t value)
+{
+    unsigned channel = (port >> 1u) & 3u;
+    if (port < 8u) {
+        uint16_t *base = (port & 1u) ? sb->dma_base_count + channel : sb->dma_base_address + channel;
+        uint16_t *current = (port & 1u) ? sb->dma_count + channel : sb->dma_address + channel;
+        *base = sb->dma_flipflop ? (uint16_t)((*base & 0x00ffu) | ((uint16_t)value << 8u)) : (uint16_t)((*base & 0xff00u) | value);
+        *current = *base;
+        sb->dma_flipflop ^= 1u;
+        return 1;
+    }
+    switch (port) {
+        case 0x0au: /* Single mask bit. */
+            if (value & 4u) sb->dma_mask |= (uint8_t)(1u << (value & 3u));
+            else sb->dma_mask &= (uint8_t)~(1u << (value & 3u));
+            return 1;
+        case 0x0bu: sb->dma_mode[value & 3u] = value; return 1;
+        case 0x0cu: sb->dma_flipflop = 0u; return 1;
+        case 0x0du: sb->dma_flipflop = 0u; sb->dma_mask = 0x0fu; return 1; /* Master clear. */
+        case 0x0eu: sb->dma_mask = 0u; return 1;
+        case 0x0fu: sb->dma_mask = value & 0x0fu; return 1;
+        default: return 1; /* Command and request registers: accepted. */
+    }
+}
+
+static int xxemul_dos_dma_in(xxemul_dos_sb *sb, uint16_t port, uint8_t *value)
+{
+    if (port < 8u) {
+        unsigned channel = (port >> 1u) & 3u;
+        uint16_t current = (port & 1u) ? sb->dma_count[channel] : sb->dma_address[channel];
+        *value = sb->dma_flipflop ? (uint8_t)(current >> 8u) : (uint8_t)current;
+        sb->dma_flipflop ^= 1u;
+        return 1;
+    }
+    *value = port == 0x0fu ? sb->dma_mask : 0u; /* Status: no terminal count or request latched. */
+    return 1;
+}
+
+void xxemul_dos_sb_advance(xxemul *emulator, uint32_t clocks)
+{
+    xxemul_dos_sb *sb = &emulator->dos_sb;
+    if (!sb->enabled || !sb->playing) return;
+    {
+        /* One sample lasts (256 - tc) microseconds, that is (256 - tc) * 1193182 / 1000000 PIT clocks. */
+        uint64_t per_sample = (256u - (sb->time_constant ? sb->time_constant : 0xa5u)) * UINT64_C(1193182);
+        sb->dma_fraction += (uint64_t)clocks * UINT64_C(1000000);
+        if (sb->dma_fraction >= per_sample) {
+            xxemul_dos_dma_transfer(sb, sb->dma_fraction / per_sample);
+            sb->dma_fraction %= per_sample;
+        }
+    }
+    if (clocks < sb->clocks_left) {
+        sb->clocks_left -= clocks;
+        return;
+    }
+    sb->irq_pending = 1u;
+    if (sb->auto_init) sb->clocks_left = sb->block_clocks;
+    else sb->playing = 0u, sb->clocks_left = 0u;
 }
 
 /* Begin a DSP command: set how many data bytes follow and emit any reply. */
@@ -526,6 +624,12 @@ static void xxemul_dos_sb_command(xxemul_dos_sb *sb, uint8_t cmd)
         case 0x80u: sb->need = 2u; break;              /* Silence period. */
         case 0xe0u: sb->need = 1u; break;              /* DSP identification (invert byte). */
         case 0xe4u: sb->need = 1u; break;              /* Write test register. */
+        case 0x1cu: case 0x90u: xxemul_dos_sb_start(sb, sb->block_length, 1); break; /* Auto-init DMA output. */
+        case 0x91u: xxemul_dos_sb_start(sb, sb->block_length, 0); break;             /* High-speed single-cycle. */
+        case 0xd0u: sb->playing = 0u; break;           /* Halt DMA. */
+        case 0xd4u: if (sb->clocks_left) sb->playing = 1u; break; /* Continue DMA. */
+        case 0xdau: sb->auto_init = 0u; break;         /* Exit auto-init after this block. */
+        case 0xf2u: sb->irq_pending = 1u; break;       /* Force an IRQ (IRQ detection). */
         case 0xd1u: sb->speaker = 1u; break;           /* Speaker on. */
         case 0xd3u: sb->speaker = 0u; break;           /* Speaker off. */
         case 0xd8u: xxemul_dos_sb_push(sb, sb->speaker ? 0xffu : 0x00u); break; /* Speaker status. */
@@ -548,7 +652,12 @@ static void xxemul_dos_sb_data(xxemul_dos_sb *sb, uint8_t byte)
     switch (sb->command) {
         case 0xe0u: xxemul_dos_sb_push(sb, (uint8_t)~byte); break; /* Identify: echo inverted. */
         case 0xe4u: sb->test_reg = sb->data[0]; break;
-        default: break; /* DAC/DMA/rate/size: accepted, no audio produced. */
+        case 0x40u: sb->time_constant = sb->data[0]; break;
+        case 0x48u: sb->block_length = (uint16_t)(sb->data[0] | ((uint16_t)sb->data[1] << 8u)); break;
+        case 0x14u: case 0x16u: case 0x17u: case 0x80u: /* Single-cycle DMA output or silence: IRQ at the end. */
+            xxemul_dos_sb_start(sb, (uint16_t)(sb->data[0] | ((uint16_t)sb->data[1] << 8u)), 0);
+            break;
+        default: break; /* DAC/rate: accepted, no audio produced. */
     }
     sb->command = sb->need = sb->got = 0u;
 }
@@ -558,6 +667,7 @@ int xxemul_dos_sb_out(xxemul *emulator, uint16_t port, uint8_t value)
     xxemul_dos_sb *sb = &emulator->dos_sb;
     uint16_t off;
     if (!sb->enabled) return 0;
+    if (port < 0x10u) return xxemul_dos_dma_out(sb, port, value);
     if (port < sb->base || port >= (uint16_t)(sb->base + 0x10u)) return 0;
     off = (uint16_t)(port - sb->base);
     switch (off) {
@@ -581,6 +691,7 @@ int xxemul_dos_sb_in(xxemul *emulator, uint16_t port, uint8_t *value)
     xxemul_dos_sb *sb = &emulator->dos_sb;
     uint16_t off;
     if (!sb->enabled) return 0;
+    if (port < 0x10u) return xxemul_dos_dma_in(sb, port, value);
     if (port < sb->base || port >= (uint16_t)(sb->base + 0x10u)) return 0;
     off = (uint16_t)(port - sb->base);
     switch (off) {
