@@ -2,7 +2,8 @@
  * heaps, the stacks and every small VirtualAlloc. Runtimes such as Go also
  * reserve hundreds of megabytes that they barely touch, and reserve at fixed
  * addresses. Those live here: a page only costs host memory once it is written.
- * Nothing in this file is reachable through region_data. */
+ * A DLL without relocations is also mapped here when its own address lies
+ * outside the region. Nothing in this file is reachable through region_data. */
 #define WIN_SPARSE_CHUNK UINT64_C(0x10000)
 #define WIN_SPARSE_CHUNK_PAGES 16u
 #define WIN_SPARSE_LIMIT32 UINT64_C(0x7ffe0000) /* KUSER_SHARED_DATA and the kernel start here. */
@@ -16,6 +17,7 @@ struct win_sparse {
     uint32_t initial_protect;
     uint16_t *pages; /* PAGE_* protection of a committed page, 0 when only reserved. */
     uint8_t **chunks;
+    uint8_t *flat; /* Contiguous backing of a mapped DLL; the chunks point into it. */
 };
 static win_sparse *win_sparse_find(xxemul_windows *p, uint64_t address)
 {
@@ -32,6 +34,10 @@ static win_sparse *win_sparse_find(xxemul_windows *p, uint64_t address)
 static void win_sparse_drop_chunk(xxemul_windows *p, win_sparse *s, size_t chunk)
 {
     if (!s->chunks[chunk]) return;
+    if (s->flat) {
+        memset(s->chunks[chunk], 0, (size_t)WIN_SPARSE_CHUNK);
+        return;
+    }
     free(s->chunks[chunk]);
     s->chunks[chunk] = NULL;
     --p->sparse_host_chunks;
@@ -39,7 +45,8 @@ static void win_sparse_drop_chunk(xxemul_windows *p, win_sparse *s, size_t chunk
 static void win_sparse_release(xxemul_windows *p, win_sparse *s)
 {
     size_t i, count = (size_t)(s->size / WIN_SPARSE_CHUNK), index = (size_t)(s - p->sparse);
-    for (i = 0u; i < count; ++i) win_sparse_drop_chunk(p, s, i);
+    for (i = 0u; !s->flat && i < count; ++i) win_sparse_drop_chunk(p, s, i);
+    free(s->flat);
     free(s->chunks);
     free(s->pages);
     p->sparse_reserved -= s->size;
@@ -123,6 +130,38 @@ static uint64_t win_sparse_reserve(xxemul_windows *p, uint64_t wanted, uint64_t 
     p->sparse_reserved += size;
     return base;
 }
+/* Maps a DLL at its own address. Returns 0 when that range is not available. */
+static uint64_t win_sparse_map_image(xxemul_windows *p, uint64_t base, uint64_t bytes)
+{
+    uint32_t error = p->last_error;
+    win_sparse *s;
+    size_t i;
+    if (!base || (base & (WIN_SPARSE_CHUNK - 1u)) || !win_sparse_reserve(p, base, bytes, 0x40u, 1)) {
+        p->last_error = error;
+        return 0u;
+    }
+    s = &p->sparse[p->sparse_count - 1u];
+    s->flat = (uint8_t *)calloc(1u, (size_t)s->size);
+    if (!s->flat) {
+        win_sparse_release(p, s);
+        return 0u;
+    }
+    for (i = 0u; i < (size_t)(s->size / WIN_SPARSE_CHUNK); ++i) s->chunks[i] = s->flat + i * (size_t)WIN_SPARSE_CHUNK;
+    return base;
+}
+/* Host view of guest memory, or NULL when the range has no contiguous backing. */
+static uint8_t *win_host_bytes(const xxemul_windows *p, uint64_t address, uint64_t size)
+{
+    const xxemul *e = p->emulator;
+    size_t i;
+    if (address >= e->region_address && size <= e->region_size && address - e->region_address <= e->region_size - size)
+        return e->region_data + (size_t)(address - e->region_address);
+    for (i = 0u; i < p->sparse_count; ++i) {
+        const win_sparse *s = &p->sparse[i];
+        if (s->flat && address >= s->base && size <= s->size && address - s->base <= s->size - size) return s->flat + (size_t)(address - s->base);
+    }
+    return NULL;
+}
 static int win_sparse_access(xxemul_windows *p, uint64_t address, uint64_t size, unsigned access, int fault)
 {
     uint64_t page = address & ~UINT64_C(4095), last = address + size - 1u;
@@ -202,6 +241,10 @@ static int win_sparse_api(xxemul_windows *p, win_sparse *s, const char *name, co
     uint64_t offset = arg[0] - s->base, size = query || release ? 1u : arg[1];
     size_t first, last, i;
     uint32_t error = 87u;
+    if (s->flat && win_equal(name, "VirtualFree")) {
+        p->last_error = 87u; /* A mapped image is released by FreeLibrary only. */
+        return 1;
+    }
     if (win_equal(name, "VirtualFree") && (uint32_t)arg[2] == 0x4000u && !size) {
         if (offset) {
             p->last_error = 87u;
@@ -276,6 +319,7 @@ static int win_sparse_api(xxemul_windows *p, win_sparse *s, const char *name, co
         int wide = win_word_size(p->emulator) == 8u;
         uint32_t n = wide ? 48u : 28u, protect = s->pages[first], state = protect ? 0x1000u : 0x2000u;
         uint64_t address = s->base + (uint64_t)first * 4096u, length;
+        uint32_t type = s->flat ? 0x1000000u : 0x20000u;
         uint8_t out[48] = {0};
         if (arg[2] < n) {
             p->last_error = 24u; /* ERROR_BAD_LENGTH */
@@ -289,10 +333,10 @@ static int win_sparse_api(xxemul_windows *p, win_sparse *s, const char *name, co
         }
         if (wide) {
             win_put64(out, address); win_put64(out + 8, s->base); win_put32(out + 16, s->initial_protect); win_put64(out + 24, length);
-            win_put32(out + 32, state); win_put32(out + 36, protect); win_put32(out + 40, 0x20000u);
+            win_put32(out + 32, state); win_put32(out + 36, protect); win_put32(out + 40, type);
         } else {
             win_put32(out, (uint32_t)address); win_put32(out + 4, (uint32_t)s->base); win_put32(out + 8, s->initial_protect);
-            win_put32(out + 12, (uint32_t)length); win_put32(out + 16, state); win_put32(out + 20, protect); win_put32(out + 24, 0x20000u);
+            win_put32(out + 12, (uint32_t)length); win_put32(out + 16, state); win_put32(out + 20, protect); win_put32(out + 24, type);
         }
         if (!win_write(p, arg[1], out, n)) *status = XXEMUL_STATUS_ADDRESS_FAULT;
         else *result = n;

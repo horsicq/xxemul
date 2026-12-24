@@ -4,9 +4,7 @@
  */
 static int win_tls_guest_span(const xxemul_windows *process, uint64_t address, uint64_t size)
 {
-    uint64_t region = process->emulator->region_address;
-    uint64_t extent = process->emulator->region_size;
-    return address >= region && size <= extent && address - region <= extent - size;
+    return win_memory_span(process, address, size);
 }
 
 static int win_tls_image_span(const win_tls_image *tls, uint64_t address, uint64_t size)

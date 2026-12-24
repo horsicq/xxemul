@@ -443,7 +443,11 @@ static uint64_t win_gdi_load_bitmap(xxemul_windows *p, uint64_t module, uint64_t
         p->last_error = 998u;
         return 0u;
     }
-    const uint8_t *dib = p->emulator->region_data + (size_t)(address - p->emulator->region_address);
+    const uint8_t *dib = win_host_bytes(p, address, size);
+    if (!dib) {
+        p->last_error = 998u;
+        return 0u;
+    }
     if (win_le32(dib) != 40u) {
         p->last_error = 50u; /* ERROR_NOT_SUPPORTED */
         return 0u;
@@ -548,7 +552,11 @@ static uint64_t win_gdi_text_extent(xxemul_windows *p, const uint64_t *arg, int 
 
     uint32_t glyphs = (uint32_t)count;
     if (wide && count) {
-        const uint8_t *text = p->emulator->region_data + (size_t)(arg[1] - p->emulator->region_address);
+        const uint8_t *text = win_host_bytes(p, arg[1], bytes);
+        if (!text) {
+            p->last_error = 998u;
+            return 0u;
+        }
         for (size_t i = 0u; i + 2u < bytes; i += 2u) {
             uint16_t high = win_le16(text + i), low = win_le16(text + i + 2u);
             if (high >= 0xd800u && high <= 0xdbffu && low >= 0xdc00u && low <= 0xdfffu) {

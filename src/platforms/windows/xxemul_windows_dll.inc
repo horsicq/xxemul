@@ -19,7 +19,7 @@ static int win_guest_module_span(xxemul_windows *process,uint64_t handle,uint64_
 static int win_dll_rva(xxemul_windows *process,const win_module *module,uint64_t rva,uint64_t count,const uint8_t **bytes)
 {
     if (!module->live || rva>module->image_size || count>module->image_size-rva) return 0;
-    if (bytes) *bytes=process->emulator->region_data+(size_t)(module->base-process->image_base+rva);
+    if (bytes && !(*bytes=win_host_bytes(process,module->base+rva,count)))return 0;
     return 1;
 }
 static int win_dll_string(xxemul_windows *process,const win_module *module,uint32_t rva,char *text,size_t capacity)
@@ -129,7 +129,11 @@ static void win_dll_discard(xxemul_windows *process,size_t slot)
     win_module *module=&process->modules[slot];win_allocation *allocation;
     if(!module->real || !module->live)return;
     win_tls_release_image(process,&module->tls);
-    if(!module->primary)memset(process->emulator->region_data+(size_t)(module->base-process->image_base),0,(size_t)module->image_size);
+    if(!module->primary){
+        win_sparse *mapping=win_sparse_find(process,module->base);
+        if(mapping)win_sparse_release(process,mapping);
+        else memset(process->emulator->region_data+(size_t)(module->base-process->image_base),0,(size_t)module->image_size);
+    }
     allocation=win_find_allocation(process,module->allocation);
     if(allocation)allocation->active=0u;
     allocation=win_find_allocation(process,module->ldr_name);
@@ -240,7 +244,7 @@ static uint64_t win_dll_load(xxemul_windows *process,const char *name,uint32_t f
 {
     char host[2048];FILE *file;long length;uint8_t *raw=NULL;xxemul *mapped=NULL;
     uint32_t nt,optional,image_size,entry,dir_offset,headers,section_count;uint16_t optional_size;
-    uint64_t allocation=0u,base;size_t i,slot;win_module *module;xxemul_status status;uint32_t generation;
+    uint64_t allocation=0u,mapping=0u,base;size_t i,slot;win_module *module;xxemul_status status;uint32_t generation;
     process->last_error=0u;
     if(process->emulator->arch!=XXEMUL_ARCH_X86 && process->emulator->arch!=XXEMUL_ARCH_ARM){process->last_error=120u;return 0u;}
     if(process->dll_exiting){process->last_error=1115u;return 0u;}
@@ -288,10 +292,18 @@ static uint64_t win_dll_load(xxemul_windows *process,const char *name,uint32_t f
       * rejecting a genuine system DLL. */
      if(delay_error){if(win_trace_enabled())fprintf(stderr,"[xxemul native] delay imports ignored (%u)\n",(unsigned)delay_error);process->last_error=0u;}}
     if(process->dll_generation==UINT32_MAX){process->last_error=8u;goto failed;}
-    allocation=win_heap_alloc(process,(uint64_t)image_size+0xffffu);if(!allocation){process->last_error=8u;goto failed;}
-    base=(allocation+0xffffu)&~UINT64_C(0xffff);
+    /* Without relocations the code only works at the address it was linked for. */
+    base=0u;
+    if(!(flags&1u)&&((win_le16(raw+nt+22u)&1u)||!win_le32(raw+optional+dir_offset+5u*8u)))
+        base=win_sparse_map_image(process,win_word_size(process->emulator)==8u?win_le64(raw+optional+24u):win_le32(raw+optional+28u),image_size);
+    if(base)mapping=base;
+    else{
+        allocation=win_heap_alloc(process,(uint64_t)image_size+0xffffu);if(!allocation){process->last_error=8u;goto failed;}
+        base=(allocation+0xffffu)&~UINT64_C(0xffff);
+    }
     mapped=xxemul_create_image_at(win_word_size(process->emulator)==8u?XXEMUL_IMAGE_PE64:XXEMUL_IMAGE_PE32,raw,(size_t)length,base,&status);
     if(!mapped){process->last_error=status==XXEMUL_STATUS_OUT_OF_MEMORY?8u:193u;goto failed;}
+    mapping=0u; /* Owned by the module from here on. */
     module=&process->modules[slot];generation=++process->dll_generation;
     memset(module,0,sizeof(*module));module->generation=generation;module->base=base;module->allocation=allocation;
     module->image_size=image_size;module->entry_rva=entry;module->references=1u;module->real=1u;module->live=1u;
@@ -363,6 +375,7 @@ failed:
     if(win_trace_enabled())fprintf(stderr,"[xxemul native] load %s failed early error=%u (redirected/early: size=%ld)\n",name,(unsigned)process->last_error,length);
     if(mapped)xxemul_destroy(mapped);
     if(allocation){win_allocation *block=win_find_allocation(process,allocation);if(block)block->active=0u;}
+    if(mapping)win_sparse_release(process,win_sparse_find(process,mapping));
     free(raw);return 0u;
 module_failed:
     if(win_trace_enabled())fprintf(stderr,"[xxemul native] module %s failed error=%u\n",process->modules[slot].name,(unsigned)process->last_error);
