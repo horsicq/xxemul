@@ -18,6 +18,7 @@
 #define LINUX_MAX_MAP (128u * 1024u * 1024u)
 #define LINUX_MAX_EXEC_STRINGS 128u
 #define LINUX_PAGE UINT64_C(4096)
+#define LINUX_NSIG 64u   /* signal numbers 1..63 have an action slot. */
 
 #define LINUX_EPERM 1
 #define LINUX_ENOENT 2
@@ -51,6 +52,8 @@ typedef struct linux_file {
     uint64_t offset;
     int comm_port;            /* -1 = not a serial device; else 0-based COM index. */
     uint8_t comm_termios[44]; /* struct termios blob, round-tripped by TCGETS/TCSETS. */
+    int async;                /* O_ASYNC: deliver SIGIO to the owner on serial input. */
+    int rx_idle;             /* edge detector: 1 while the receive queue is empty. */
     char host_path[1024]; /* host path, or the FAT-relative path when image_backed */
 } linux_file;
 
@@ -114,6 +117,15 @@ struct xxemul_linux_process {
     char image_prefix[64];     /* guest path prefix, e.g. "/mnt/a" (no trailing slash) */
     char image_path[1024];     /* host path of the mounted image, for a save-state; empty when too long */
     int exec_successor;        /* created from an execve image (xxemul_linux_create_image) */
+    /* Signal handling, enough for SIGIO async serial notification (amd64). */
+    struct {
+        uint64_t handler;      /* SIG_DFL=0, SIG_IGN=1, else guest handler address */
+        uint64_t flags;        /* sa_flags (SA_SIGINFO, SA_RESTORER, ...) */
+        uint64_t restorer;     /* sa_restorer: trampoline that issues rt_sigreturn */
+        uint64_t mask;         /* blocked-signal mask, round-tripped verbatim */
+    } sigaction_table[LINUX_NSIG];
+    int in_signal;             /* a handler frame is on the guest stack */
+    int signal_return;         /* rt_sigreturn restored rax itself; skip linux_result */
 };
 
 /* Guest byte order applies to ELF headers, auxv, iovec and syscall structs. */
@@ -271,6 +283,8 @@ static int linux_new_fd(xxemul_linux_process *process)
         file->open = 1;
         file->refs = 1;
         file->comm_port = -1;
+        file->async = 0;
+        file->rx_idle = 1;
         process->fd_table[fd] = index;
         return fd;
     }
@@ -1285,6 +1299,220 @@ static uint64_t linux_ioctl(xxemul_linux_process *process, int fd, uint64_t requ
     }
 }
 
+/* fcntl: enough to arm a serial fd for SIGIO (F_SETFL O_ASYNC + F_SETOWN). The
+ * owner is implicit (one process), so F_SETOWN/F_GETOWN are simply accepted. */
+static uint64_t linux_fcntl(xxemul_linux_process *process, int fd, uint64_t cmd, uint64_t arg)
+{
+    linux_file *file = linux_fd(process, fd);
+    unsigned async_flag = process->freebsd ? 0x0040u : 0x2000u; /* O_ASYNC / FASYNC */
+    if (file == NULL) {
+        if (linux_stdio(process, fd) >= 0) {
+            switch (cmd) {
+                case 1u: case 2u: case 3u: case 8u: case 9u: return 0u;
+                case 4u: return 0u; /* stdio cannot raise SIGIO here; accept the flag */
+                default: return linux_error(LINUX_EINVAL);
+            }
+        }
+        return linux_error(LINUX_EBADF);
+    }
+    if (!file->open) return linux_error(LINUX_EBADF);
+    switch (cmd) {
+        case 1u: return 0u;                 /* F_GETFD */
+        case 2u: return 0u;                 /* F_SETFD (FD_CLOEXEC not modelled) */
+        case 3u: {                          /* F_GETFL */
+            uint64_t flags = 2u;            /* O_RDWR */
+            if (file->async) flags |= async_flag;
+            return flags;
+        }
+        case 4u:                            /* F_SETFL */
+            file->async = (arg & async_flag) ? 1 : 0;
+            if (!file->async) file->rx_idle = 1;
+            return 0u;
+        case 8u: return 0u;                 /* F_SETOWN (Linux) */
+        case 9u: return 0u;                 /* F_GETOWN (Linux) */
+        case 5u: case 6u:                   /* F_GETOWN / F_SETOWN (FreeBSD) */
+            if (process->freebsd) return 0u;
+            return linux_error(LINUX_EINVAL);
+        default: return linux_error(LINUX_EINVAL);
+    }
+}
+
+/* rt_sigaction records a handler. The kernel_sigaction passed by amd64 Linux is
+ * { handler; flags; restorer; mask } (four 64-bit words). */
+static uint64_t linux_rt_sigaction(xxemul_linux_process *process, uint64_t sig, uint64_t act, uint64_t oldact)
+{
+    uint64_t handler, flags, restorer, mask;
+    if (sig < 1u || sig >= LINUX_NSIG) return linux_error(LINUX_EINVAL);
+    if (oldact) {
+        if (!linux_guest_store(process, oldact + 0u,  8u, process->sigaction_table[sig].handler) ||
+            !linux_guest_store(process, oldact + 8u,  8u, process->sigaction_table[sig].flags) ||
+            !linux_guest_store(process, oldact + 16u, 8u, process->sigaction_table[sig].restorer) ||
+            !linux_guest_store(process, oldact + 24u, 8u, process->sigaction_table[sig].mask))
+            return linux_error(LINUX_EFAULT);
+    }
+    if (act) {
+        if (!linux_guest_value(process, act + 0u,  8u, &handler) ||
+            !linux_guest_value(process, act + 8u,  8u, &flags) ||
+            !linux_guest_value(process, act + 16u, 8u, &restorer) ||
+            !linux_guest_value(process, act + 24u, 8u, &mask))
+            return linux_error(LINUX_EFAULT);
+        process->sigaction_table[sig].handler = handler;
+        process->sigaction_table[sig].flags = flags;
+        process->sigaction_table[sig].restorer = restorer;
+        process->sigaction_table[sig].mask = mask;
+    }
+    return 0u;
+}
+
+/* Build a Linux amd64 rt_sigframe on the guest stack and enter the handler.
+ * Layout: [pretcode][ucontext]; uc_mcontext (the saved GPRs) sits 40 bytes into
+ * the ucontext, in the kernel's sigcontext field order. The saved RIP is the
+ * post-SYSCALL return address the core left in RCX. */
+static void linux_deliver_sigio(xxemul_linux_process *process, unsigned sig)
+{
+    xxemul *e = process->emulator;
+    uint64_t *g = e->x86.gpr;
+    uint64_t sp = g[XXEMUL_X86_RSP];
+    uint64_t frame = (sp - 0x200u) & ~UINT64_C(15);
+    uint64_t uc = frame + 8u, mctx = uc + 40u;
+    unsigned k;
+    for (k = 0; k < 0x200u; k += 8u) linux_guest_store(process, frame + k, 8u, 0);
+    linux_guest_store(process, frame, 8u, process->sigaction_table[sig].restorer);
+    linux_guest_store(process, mctx + 0u,   8u, g[XXEMUL_X86_R8]);
+    linux_guest_store(process, mctx + 8u,   8u, g[XXEMUL_X86_R9]);
+    linux_guest_store(process, mctx + 16u,  8u, g[XXEMUL_X86_R10]);
+    linux_guest_store(process, mctx + 24u,  8u, g[XXEMUL_X86_R11]);
+    linux_guest_store(process, mctx + 32u,  8u, g[XXEMUL_X86_R12]);
+    linux_guest_store(process, mctx + 40u,  8u, g[XXEMUL_X86_R13]);
+    linux_guest_store(process, mctx + 48u,  8u, g[XXEMUL_X86_R14]);
+    linux_guest_store(process, mctx + 56u,  8u, g[XXEMUL_X86_R15]);
+    linux_guest_store(process, mctx + 64u,  8u, g[XXEMUL_X86_RDI]);
+    linux_guest_store(process, mctx + 72u,  8u, g[XXEMUL_X86_RSI]);
+    linux_guest_store(process, mctx + 80u,  8u, g[XXEMUL_X86_RBP]);
+    linux_guest_store(process, mctx + 88u,  8u, g[XXEMUL_X86_RBX]);
+    linux_guest_store(process, mctx + 96u,  8u, g[XXEMUL_X86_RDX]);
+    linux_guest_store(process, mctx + 104u, 8u, g[XXEMUL_X86_RAX]);
+    linux_guest_store(process, mctx + 112u, 8u, g[XXEMUL_X86_RCX]);
+    linux_guest_store(process, mctx + 120u, 8u, sp);                 /* saved rsp */
+    linux_guest_store(process, mctx + 128u, 8u, g[XXEMUL_X86_RCX]);  /* return rip */
+    linux_guest_store(process, mctx + 136u, 8u, e->x86.flags);
+    g[XXEMUL_X86_RSP] = frame;
+    g[XXEMUL_X86_RDI] = sig;    /* signum */
+    g[XXEMUL_X86_RSI] = 0;      /* siginfo_t* (SA_SIGINFO not modelled) */
+    g[XXEMUL_X86_RDX] = uc;     /* ucontext_t* */
+    e->x86.ip = process->sigaction_table[sig].handler;
+    e->dos_context_transfer = 1u; /* the core resumes at x86.ip after this syscall */
+    process->in_signal = 1;
+}
+
+/* rt_sigreturn: restore the context saved by linux_deliver_sigio. The restorer
+ * entered this syscall with RSP pointing at the ucontext (its RET popped the
+ * pretcode), so uc_mcontext is at RSP+40. */
+static uint64_t linux_rt_sigreturn(xxemul_linux_process *process)
+{
+    xxemul *e = process->emulator;
+    uint64_t *g = e->x86.gpr;
+    uint64_t mctx = g[XXEMUL_X86_RSP] + 40u, v = 0;
+#define LINUX_SIGCTX(off) (linux_guest_value(process, mctx + (off), 8u, &v) ? v : 0u)
+    g[XXEMUL_X86_R8]  = LINUX_SIGCTX(0u);
+    g[XXEMUL_X86_R9]  = LINUX_SIGCTX(8u);
+    g[XXEMUL_X86_R10] = LINUX_SIGCTX(16u);
+    g[XXEMUL_X86_R11] = LINUX_SIGCTX(24u);
+    g[XXEMUL_X86_R12] = LINUX_SIGCTX(32u);
+    g[XXEMUL_X86_R13] = LINUX_SIGCTX(40u);
+    g[XXEMUL_X86_R14] = LINUX_SIGCTX(48u);
+    g[XXEMUL_X86_R15] = LINUX_SIGCTX(56u);
+    g[XXEMUL_X86_RDI] = LINUX_SIGCTX(64u);
+    g[XXEMUL_X86_RSI] = LINUX_SIGCTX(72u);
+    g[XXEMUL_X86_RBP] = LINUX_SIGCTX(80u);
+    g[XXEMUL_X86_RBX] = LINUX_SIGCTX(88u);
+    g[XXEMUL_X86_RDX] = LINUX_SIGCTX(96u);
+    g[XXEMUL_X86_RAX] = LINUX_SIGCTX(104u);
+    g[XXEMUL_X86_RCX] = LINUX_SIGCTX(112u);
+    g[XXEMUL_X86_RSP] = LINUX_SIGCTX(120u);
+    e->x86.ip         = LINUX_SIGCTX(128u);
+    e->x86.flags      = LINUX_SIGCTX(136u);
+#undef LINUX_SIGCTX
+    e->dos_context_transfer = 1u;
+    process->in_signal = 0;
+    process->signal_return = 1; /* rax is already restored; dispatch must not overwrite it */
+    return g[XXEMUL_X86_RAX];
+}
+
+/* FreeBSD amd64 signal delivery. The kernel builds a sigframe, sets the three
+ * register arguments (signum, &siginfo, &ucontext) and enters a trampoline that
+ * calls the handler then issues sigreturn(&ucontext). We carry a per-frame
+ * trampoline and use FreeBSD's real mcontext_t field order. */
+static void freebsd_deliver_sigio(xxemul_linux_process *process, unsigned sig)
+{
+    xxemul *e = process->emulator;
+    uint64_t *g = e->x86.gpr;
+    uint64_t sp = g[XXEMUL_X86_RSP];
+    uint64_t sf = (sp - 0x400u) & ~UINT64_C(15);
+    uint64_t si = sf + 32u, uc = sf + 160u, mctx = uc + 16u; /* uc_sigmask(16) then mcontext */
+    static const uint8_t tramp[] = {
+        0xFF, 0x14, 0x24,                               /* call *(%rsp)   -> handler        */
+        0x48, 0x8D, 0xBC, 0x24, 0xA0, 0x00, 0x00, 0x00, /* lea 0xA0(%rsp),%rdi  (-> ucontext) */
+        0xB8, 0xA1, 0x01, 0x00, 0x00,                   /* mov $417,%eax   (SYS_sigreturn)  */
+        0x0F, 0x05                                      /* syscall                          */
+    };
+    unsigned k;
+    for (k = 0; k < 0x400u; k += 8u) linux_guest_store(process, sf + k, 8u, 0);
+    linux_guest_store(process, sf + 0u, 8u, process->sigaction_table[sig].handler); /* SIGF_HANDLER */
+    linux_guest_write(process, sf + 8u, tramp, sizeof(tramp));
+    linux_guest_store(process, mctx + 8u,   8u, g[XXEMUL_X86_RDI]);
+    linux_guest_store(process, mctx + 16u,  8u, g[XXEMUL_X86_RSI]);
+    linux_guest_store(process, mctx + 24u,  8u, g[XXEMUL_X86_RDX]);
+    linux_guest_store(process, mctx + 32u,  8u, g[XXEMUL_X86_RCX]);
+    linux_guest_store(process, mctx + 40u,  8u, g[XXEMUL_X86_R8]);
+    linux_guest_store(process, mctx + 48u,  8u, g[XXEMUL_X86_R9]);
+    linux_guest_store(process, mctx + 56u,  8u, g[XXEMUL_X86_RAX]);
+    linux_guest_store(process, mctx + 64u,  8u, g[XXEMUL_X86_RBX]);
+    linux_guest_store(process, mctx + 72u,  8u, g[XXEMUL_X86_RBP]);
+    linux_guest_store(process, mctx + 80u,  8u, g[XXEMUL_X86_R10]);
+    linux_guest_store(process, mctx + 88u,  8u, g[XXEMUL_X86_R11]);
+    linux_guest_store(process, mctx + 96u,  8u, g[XXEMUL_X86_R12]);
+    linux_guest_store(process, mctx + 104u, 8u, g[XXEMUL_X86_R13]);
+    linux_guest_store(process, mctx + 112u, 8u, g[XXEMUL_X86_R14]);
+    linux_guest_store(process, mctx + 120u, 8u, g[XXEMUL_X86_R15]);
+    linux_guest_store(process, mctx + 160u, 8u, g[XXEMUL_X86_RCX]); /* mc_rip = return address */
+    linux_guest_store(process, mctx + 168u, 8u, e->x86.flags);      /* mc_rflags */
+    linux_guest_store(process, mctx + 176u, 8u, sp);                /* mc_rsp */
+    g[XXEMUL_X86_RSP] = sf;
+    g[XXEMUL_X86_RDI] = sig;
+    g[XXEMUL_X86_RSI] = si;
+    g[XXEMUL_X86_RDX] = uc;
+    e->x86.ip = sf + 8u; /* the trampoline calls the handler, then sigreturn(&uc) */
+    e->dos_context_transfer = 1u;
+    process->in_signal = 1;
+}
+
+/* After each syscall, deliver SIGIO to a process that armed a serial fd with
+ * O_ASYNC once its receive queue goes non-empty (amd64 only). */
+static void linux_signal_poll(xxemul_linux_process *process)
+{
+    xxemul *e = process->emulator;
+    unsigned sig, i;
+    uint64_t handler;
+    if (process->in_signal) return;
+    if (e->arch != XXEMUL_ARCH_X86 || !process->is_64) return; /* amd64 frame only */
+    sig = process->freebsd ? 23u : 29u; /* SIGIO */
+    handler = process->sigaction_table[sig].handler;
+    for (i = 0; i < LINUX_MAX_FDS; ++i) {
+        linux_file *file = &process->files[i];
+        unsigned rx;
+        if (!file->used || !file->open || file->comm_port < 0) continue;
+        rx = xxemul_serial_rx_count(e, (unsigned)file->comm_port);
+        if (rx == 0u) { file->rx_idle = 1; continue; }
+        if (file->async && file->rx_idle && handler > 1u) {
+            file->rx_idle = 0;
+            if (process->freebsd) freebsd_deliver_sigio(process, sig);
+            else linux_deliver_sigio(process, sig);
+            return;
+        }
+    }
+}
+
 static uint64_t linux_pread(xxemul_linux_process *process, int fd, uint64_t address, uint64_t count, uint64_t offset)
 {
     linux_file *file = linux_fd(process, fd);
@@ -1767,7 +1995,9 @@ static uint64_t linux_dispatch_amd64(xxemul_linux_process *process, uint32_t num
         case 319: return linux_open(process, "", 0, 1);
         case 322: return linux_execve(process, 1);
         case 332: return linux_statx(process);
-        case 13:
+        case 13: return linux_rt_sigaction(process, a, b, c); /* rt_sigaction */
+        case 15: return linux_rt_sigreturn(process);          /* rt_sigreturn */
+        case 72: return linux_fcntl(process, (int)a, b, c);   /* fcntl */
         case 14:
         case 21:
         case 218:
@@ -2246,6 +2476,64 @@ static uint64_t freebsd_ioctl(xxemul_linux_process *process, int fd, uint64_t re
 /* FreeBSD/i386 INT80 uses EAX plus stack words after a dummy return PC.
  * SYS_syscall(0) adds one syscall-number word; __syscall(198) adds a quad.
  * The compat6 mmap(197) ABI includes an explicit pad before off_t. */
+/* FreeBSD sigaction(2): struct sigaction is { sa_handler; int sa_flags;
+ * sigset_t sa_mask } with no restorer (the kernel owns the trampoline). */
+static uint64_t freebsd_sigaction(xxemul_linux_process *process, uint64_t sig, uint64_t act, uint64_t oact)
+{
+    uint64_t handler, flags, mask;
+    if (sig < 1u || sig >= LINUX_NSIG) return linux_error(LINUX_EINVAL);
+    if (oact) {
+        if (!linux_guest_store(process, oact + 0u,  8u, process->sigaction_table[sig].handler) ||
+            !linux_guest_store(process, oact + 8u,  4u, process->sigaction_table[sig].flags) ||
+            !linux_guest_store(process, oact + 12u, 4u, process->sigaction_table[sig].mask))
+            return linux_error(LINUX_EFAULT);
+    }
+    if (act) {
+        if (!linux_guest_value(process, act + 0u,  8u, &handler) ||
+            !linux_guest_value(process, act + 8u,  4u, &flags) ||
+            !linux_guest_value(process, act + 12u, 4u, &mask))
+            return linux_error(LINUX_EFAULT);
+        process->sigaction_table[sig].handler = handler;
+        process->sigaction_table[sig].flags = flags;
+        process->sigaction_table[sig].restorer = 0;
+        process->sigaction_table[sig].mask = mask;
+    }
+    return 0u;
+}
+
+/* FreeBSD sigreturn(2) takes an explicit ucontext pointer and restores from its
+ * uc_mcontext (FreeBSD amd64 field order; uc_mcontext sits 16 bytes in). */
+static uint64_t freebsd_rt_sigreturn(xxemul_linux_process *process, uint64_t ucp)
+{
+    xxemul *e = process->emulator;
+    uint64_t *g = e->x86.gpr;
+    uint64_t mctx = ucp + 16u, v = 0;
+#define FREEBSD_MC(off) (linux_guest_value(process, mctx + (off), 8u, &v) ? v : 0u)
+    g[XXEMUL_X86_RDI] = FREEBSD_MC(8u);
+    g[XXEMUL_X86_RSI] = FREEBSD_MC(16u);
+    g[XXEMUL_X86_RDX] = FREEBSD_MC(24u);
+    g[XXEMUL_X86_RCX] = FREEBSD_MC(32u);
+    g[XXEMUL_X86_R8]  = FREEBSD_MC(40u);
+    g[XXEMUL_X86_R9]  = FREEBSD_MC(48u);
+    g[XXEMUL_X86_RAX] = FREEBSD_MC(56u);
+    g[XXEMUL_X86_RBX] = FREEBSD_MC(64u);
+    g[XXEMUL_X86_RBP] = FREEBSD_MC(72u);
+    g[XXEMUL_X86_R10] = FREEBSD_MC(80u);
+    g[XXEMUL_X86_R11] = FREEBSD_MC(88u);
+    g[XXEMUL_X86_R12] = FREEBSD_MC(96u);
+    g[XXEMUL_X86_R13] = FREEBSD_MC(104u);
+    g[XXEMUL_X86_R14] = FREEBSD_MC(112u);
+    g[XXEMUL_X86_R15] = FREEBSD_MC(120u);
+    e->x86.ip         = FREEBSD_MC(160u);
+    e->x86.flags      = FREEBSD_MC(168u);
+    g[XXEMUL_X86_RSP] = FREEBSD_MC(176u);
+#undef FREEBSD_MC
+    e->dos_context_transfer = 1u;
+    process->in_signal = 0;
+    process->signal_return = 1;
+    return g[XXEMUL_X86_RAX];
+}
+
 static uint64_t freebsd_dispatch(xxemul_linux_process *process, uint32_t number)
 {
     xxemul *cpu = process->emulator;
@@ -2271,12 +2559,15 @@ static uint64_t freebsd_dispatch(xxemul_linux_process *process, uint32_t number)
     }
     switch (number) {
         case 1:
+        case 417: /* sigreturn(ucp) */
         case 6: count = 1; break;
         case 3:
         case 4:
         case 5:
         case 54:
         case 74:
+        case 92:  /* fcntl(fd, cmd, arg) */
+        case 416: /* sigaction(sig, act, oact) */
         case 121: count = 3; break;
         case 20: count = 0; break;
         case 73: count = 2; break;
@@ -2326,6 +2617,9 @@ static uint64_t freebsd_dispatch(xxemul_linux_process *process, uint32_t number)
             return linux_open(process, path, flags, 0);
         case 6: return linux_close(process, (int)(int32_t)args[0]);
         case 54: return freebsd_ioctl(process, (int)(int32_t)args[0], args[1], args[2]);
+        case 92: return linux_fcntl(process, (int)(int32_t)args[0], args[1], args[2]);
+        case 416: return freebsd_sigaction(process, args[0], args[1], args[2]);
+        case 417: return freebsd_rt_sigreturn(process, args[0]);
         case 20: return 1000;
         case 73: return linux_munmap(process, args[0], args[1]);
         case 74: return freebsd_mprotect(args[0], args[1], process->is_64);
@@ -2391,7 +2685,9 @@ xxemul_status xxemul_linux_dispatch(xxemul_linux_process *process)
     else if (emulator->arch == XXEMUL_ARCH_MIPS) result = process->is_64 ? linux_dispatch_mips64(process, number) : linux_dispatch_mips32(process, number);
     else result = process->is_64 ? linux_dispatch_amd64(process, number) : linux_dispatch_i386(process, number);
     if (process->argument_fault) result = linux_error(LINUX_EFAULT);
-    linux_result(process, result);
+    if (process->signal_return) process->signal_return = 0; /* rt_sigreturn set the registers itself */
+    else linux_result(process, result);
+    linux_signal_poll(process); /* deliver SIGIO if a serial fd just became readable */
     return process->exited ? XXEMUL_STATUS_HALTED : XXEMUL_STATUS_OK;
 }
 

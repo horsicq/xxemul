@@ -9,6 +9,8 @@
 
 #include <string.h>
 #include <time.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 #define XXEMUL_BCD(n) ((uint8_t)((((n) / 10) << 4) | ((n) % 10)))
 #define XXEMUL_BIOS_RESET_STUB_OFFSET 0x0150u
@@ -277,6 +279,22 @@ static xxemul_status xxemul_bios_video(xxemul *emulator)
             xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, (uint16_t)(((uint16_t)emulator->cursor_row << 8) | emulator->cursor_column));
             xxemul_x86_set_reg16(emulator, XXEMUL_X86_RCX, 0x0607u);
             return XXEMUL_STATUS_OK;
+        case 0x05u: {
+            /* Select active display page. In EGA/VGA graphics modes this flips the
+             * CRTC display start to the page the program drew to (a game draws to
+             * page 1 then shows it); without it the screen stays on the empty page 0. */
+            unsigned page = (unsigned)((uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX]) & 0x07u;
+            unsigned page_size = 0u;
+            switch (emulator->video_mode) {
+                case 0x0du: page_size = 0x2000u; break; /* 320x200x16 */
+                case 0x0eu: page_size = 0x4000u; break; /* 640x200x16 */
+                case 0x0fu: case 0x10u: page_size = 0x8000u; break; /* 640x350x16 */
+                default: page_size = 0u; break; /* text pages / single-page modes */
+            }
+            emulator->region_data[0x462u] = (uint8_t)page; /* BDA active page */
+            if (page_size) xxemul_vga_set_display_start(emulator, page * page_size);
+            return XXEMUL_STATUS_OK;
+        }
         case 0x06u:
         case 0x07u:
             if (xxemul_video_is_text(emulator->video_mode)) {

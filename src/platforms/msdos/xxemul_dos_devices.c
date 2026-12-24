@@ -827,7 +827,9 @@ xxemul_status xxemul_dos_mouse_interrupt(xxemul *emulator)
         case 0x0000u:
             reset_mouse(emulator, mouse->enabled);
             mouse_output(emulator, XXEMUL_X86_RAX, mouse->enabled ? 0xffffu : 0u);
-            mouse_output(emulator, XXEMUL_X86_RBX, mouse->enabled ? 3u : 0u);
+            /* Standard Microsoft two-button mouse: INT 33h AX=0 returns BX=2.
+             * Some titles reject a non-2 button count as "not Microsoft compatible". */
+            mouse_output(emulator, XXEMUL_X86_RBX, mouse->enabled ? 2u : 0u);
             break;
         case 0x0001u:
             if (mouse->enabled && mouse->visibility != INT16_MAX) ++mouse->visibility;

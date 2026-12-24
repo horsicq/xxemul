@@ -615,6 +615,7 @@ void xxemul_video_putc_stream(xxemul *emulator, int stream, uint8_t character);
 xxemul_status xxemul_video_set_mode(xxemul *emulator, uint8_t mode);
 void xxemul_dos_video_dimensions(const xxemul *emulator, unsigned *width, unsigned *height);
 void xxemul_vga_reset_attribute_index(xxemul *emulator);
+void xxemul_vga_set_display_start(xxemul *emulator, unsigned byte_offset);
 xxemul_status xxemul_video_pixel(xxemul *emulator, unsigned x, unsigned y, uint8_t *color, int writing);
 /* Draws one character cell at a text position in a graphics mode (INT 10h/AH=09h/0Ah). */
 void xxemul_video_draw_char(xxemul *emulator, unsigned row, unsigned column, uint8_t character, uint8_t color);

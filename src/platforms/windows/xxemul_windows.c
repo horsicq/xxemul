@@ -127,6 +127,8 @@
 #define WIN_LOCALE_ENUM_DEPTH 4u
 #define WIN_IMAGE_LIST_READ_RETURN_OFFSET UINT64_C(0x8b90)
 #define WIN_IMAGE_LIST_READ_DEPTH 2u
+#define WIN_APC_RETURN_OFFSET UINT64_C(0x8ba0)
+#define WIN_APC_DEPTH 4u
 #define WIN_MAX_ONEXIT 256u
 #define WIN_MAX_CRT_FDS 128u
 #define WIN_ENV_MAX_BYTES 512u
@@ -314,6 +316,10 @@ typedef struct win_handle {
     uint32_t comm_mask;           /* SetCommMask event mask. */
     uint8_t comm_dcb[28];         /* Cached DCB bytes (GetCommState returns what was set). */
     uint8_t comm_timeouts[20];    /* Cached COMMTIMEOUTS. */
+    uint64_t comm_apc_routine;    /* ReadFileEx completion routine (0 = no pending async read). */
+    uint64_t comm_apc_overlapped; /* LPOVERLAPPED handed to ReadFileEx. */
+    uint64_t comm_apc_buffer;     /* lpBuffer to receive the bytes. */
+    uint32_t comm_apc_length;     /* nNumberOfBytesToRead. */
     uint8_t kind;
     uint8_t manual_reset;
     uint8_t signaled;
@@ -733,6 +739,15 @@ typedef struct win_locale_enum_frame {
 
 typedef win_locale_enum_frame win_font_enum_frame;
 
+typedef struct win_apc_frame {
+    xxemul_x86_state caller;
+    uint64_t return_ip, call_sp;
+    uint16_t control;
+    uint32_t mxcsr;
+    uint32_t ret_pop;    /* stack bytes the alertable wait pops on return */
+    uint32_t wait_result;/* value the wait returns once the APC ran (WAIT_IO_COMPLETION) */
+} win_apc_frame;
+
 typedef struct win_image_list_read_frame {
     xxemul_x86_state caller;
     uint64_t return_ip, call_sp, stream, method, color, mask;
@@ -785,6 +800,8 @@ typedef struct win_thread_context {
     size_t locale_enum_depth;
     win_font_enum_frame font_enums[WIN_FONT_ENUM_DEPTH];
     size_t font_enum_depth;
+    win_apc_frame apc_frames[WIN_APC_DEPTH];
+    size_t apc_depth;
     win_image_list_read_frame image_list_reads[WIN_IMAGE_LIST_READ_DEPTH];
     size_t image_list_read_depth;
     uint64_t deadline, wait_handles[WIN_MAX_WAIT_HANDLES];
@@ -3044,6 +3061,8 @@ static uint8_t win_argument_count(const char *name)
     if (win_equal(name, "SetFileAttributesA") || win_equal(name, "SetFileAttributesW")) return 2u;
     if (win_equal(name, "SetHandleCount")) return 1u;
     if (win_equal(name, "CopyFileA") || win_equal(name, "CopyFileW")) return 3u;
+    if (win_equal(name, "ReadFileEx")) return 5u;
+    if (win_equal(name, "WaitForSingleObjectEx")) return 3u;
     if (win_equal(name, "SleepEx")) return 2u;
     if (win_equal(name, "_lcreat")) return 2u;
     if (win_equal(name, "_lwrite") || win_equal(name, "_hwrite")) return 3u;
@@ -3489,6 +3508,7 @@ int xxemul_windows_is_runtime_sentinel(xxemul_windows *process, uint64_t address
            address == base + WIN_FDI_RETURN_OFFSET || address == base + WIN_FONT_ENUM_RETURN_OFFSET ||
            address == base + WIN_SETUP_QUEUE_RETURN_OFFSET || address == base + WIN_IMAGE_LIST_READ_RETURN_OFFSET ||
            address == base + WIN_BSEARCH_RETURN_OFFSET || address == base + WIN_QSORT_RETURN_OFFSET ||
+           address == base + WIN_APC_RETURN_OFFSET ||
            address == base + WIN_INITTERM_RETURN_OFFSET;
 }
 
@@ -4138,6 +4158,8 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"kernel32.dll", "EscapeCommFunction"},
     {"kernel32.dll", "SetCommBreak"},
     {"kernel32.dll", "ClearCommBreak"},
+    {"kernel32.dll", "ReadFileEx"},
+    {"kernel32.dll", "WaitForSingleObjectEx"},
     {"kernel32.dll", "DeleteCriticalSection"},
     {"kernel32.dll", "DeleteFileA"},
     {"kernel32.dll", "DuplicateHandle"},
@@ -12321,6 +12343,7 @@ static void win_dialog_signal_message(xxemul_windows *, uint64_t);
 #include "xxemul_windows_region.inc"
 #include "xxemul_windows_gdi.inc"
 #include "xxemul_windows_font_enum.inc"
+#include "xxemul_windows_apc.inc"
 #include "xxemul_windows_cbt.inc"
 #include "xxemul_windows_dialog.inc"
 
@@ -16667,7 +16690,10 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         }
         return XXEMUL_STATUS_OK;
     }
-    if (strcmp(name, "WaitForSingleObject") == 0) {
+    if (strcmp(name, "WaitForSingleObject") == 0 || strcmp(name, "WaitForSingleObjectEx") == 0) {
+        /* WaitForSingleObjectEx reaches here only when not alertable, or when
+         * no serial APC was deliverable (win_apc_api handled that case). The
+         * third (bAlertable) argument is ignored for the wait result itself. */
         win_handle *entry = win_handle_at(process, arg[0]);
         uint32_t waiter = process->threads[process->thread_current].id;
         if (entry == NULL || entry->kind == WIN_HANDLE_FILE) {
@@ -17602,7 +17628,10 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
     }
 
     if (strcmp(name, "Sleep") == 0 || strcmp(name, "SleepEx") == 0) {
-        if (strcmp(name, "SleepEx") == 0 && arg[1]) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        /* An alertable SleepEx reaches here only when no serial APC was ready
+         * (win_apc_api delivers one otherwise, returning WAIT_IO_COMPLETION);
+         * with nothing pending it simply returns 0, like a completed sleep. */
+        if (strcmp(name, "SleepEx") == 0 && arg[1]) *result = 0u;
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "SwitchToThread") == 0) {
@@ -22917,6 +22946,7 @@ int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
     if (win_fdi_try_step(process, ip, info, status)) return 1;
     if (win_setup_queue_try_step(process, ip, info, status)) return 1;
     if (win_image_list_read_step(process, ip, info, status)) return 1;
+    if (win_apc_try_step(process, ip, info, status)) return 1;
     if (ip == process->runtime_base + WIN_FLS_RETURN_OFFSET) {
         *status = win_fls_continue(process, 1, info);
         return 1;
@@ -23130,6 +23160,7 @@ int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
     if (win_fdi_api(process, api, arguments, return_address, info, status)) return 1;
     if (win_setup_queue_api(process, api, arguments, return_address, info, status)) return 1;
     if (win_image_list_read_api(process, api, arguments, return_address, info, status)) return 1;
+    if (win_apc_api(process, api, arguments, return_address, info, status)) return 1;
 #if defined(_WIN32)
     if (win_apartment_api(process, api, arguments, return_address, info, status)) return 1;
 #endif

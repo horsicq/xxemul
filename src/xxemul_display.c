@@ -5,6 +5,8 @@
 #include "xxemul_devices_internal.h"
 
 #include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 #define XXEMUL_GRAPHICS_BASE 0xa0000u
 #define XXEMUL_TEXT_COLUMNS 80u
@@ -424,6 +426,15 @@ static uint8_t *indexed_register(xxemul_vga_planar *vga, uint16_t port)
 void xxemul_vga_reset_attribute_index(xxemul *emulator)
 {
     emulator->vga_attribute.data_phase = 0u;
+}
+
+/* Set the planar CRTC display-start (byte offset into a plane), as our scanout
+ * reads crtc[0x0c:0x0d]. Used by INT 10h AH=05h to flip the active page. */
+void xxemul_vga_set_display_start(xxemul *emulator, unsigned byte_offset)
+{
+    if (!emulator->vga_planar) return;
+    emulator->vga_planar->crtc[0x0cu] = (uint8_t)(byte_offset >> 8u);
+    emulator->vga_planar->crtc[0x0du] = (uint8_t)(byte_offset & 0xffu);
 }
 
 static xxemul_vga_planar *graphics_vga(xxemul *emulator)
