@@ -375,6 +375,8 @@ typedef struct win_memory_page {
     uint64_t allocation;
     uint32_t protect, initial_protect, state, type;
 } win_memory_page;
+typedef struct win_sparse win_sparse; /* xxemul_windows_sparse.inc */
+static void win_sparse_destroy(xxemul_windows *p);
 
 typedef struct win_vectored_handler {
     uint64_t callback;
@@ -967,6 +969,9 @@ struct xxemul_windows {
     win_error_info *error_infos;
     size_t error_info_count, error_info_capacity;
     win_memory_page *memory_pages;
+    win_sparse *sparse;
+    size_t sparse_count, sparse_capacity, sparse_last, sparse_host_chunks;
+    uint64_t sparse_reserved;
     size_t memory_page_count;
     uint8_t memory_dep;
     uint8_t kuser_shared[XXEMUL_WINDOWS_KUSER_SHARED_SIZE];
@@ -1095,6 +1100,19 @@ static int win_children_need_input(const xxemul_windows *process);
 static win_child_process *win_child_at(xxemul_windows *process, const win_handle *handle);
 static int win_set_guest_directory(xxemul_windows *process, const char *guest);
 static xxemul_status win_thread_yield(xxemul_windows *process, xxemul_step_info *info);
+static void win_thread_sleep(xxemul_windows *process, win_thread_context *thread, uint32_t delay)
+{
+    if (!delay) return;
+    thread->blocked = 1u;
+    thread->deadline = delay == UINT32_MAX ? UINT64_MAX : process->scheduler_tick + delay;
+}
+/* GetCurrentProcess() and GetCurrentThread(): never signalled while the caller
+ * runs, so a wait on them is a sleep. The Go runtime sleeps this way. */
+static int win_wait_on_self(const xxemul_windows *process, uint64_t handle)
+{
+    uint64_t mask = process->emulator->mode == XXEMUL_MODE_X86_32 ? UINT32_MAX : UINT64_MAX;
+    return (handle & mask) == mask || (handle & mask) == mask - 1u;
+}
 static void win_thread_restore(xxemul_windows *process, const win_thread_context *thread);
 static xxemul_status win_thread_finish_raw(xxemul_windows *process, uint32_t code, xxemul_step_info *info);
 static xxemul_status win_thread_finish(xxemul_windows *process, uint32_t code, xxemul_step_info *info);
@@ -1121,6 +1139,11 @@ static uint32_t win_le32(const uint8_t *data)
 static uint64_t win_le64(const uint8_t *data)
 {
     return (uint64_t)win_le32(data) | ((uint64_t)win_le32(data + 4) << 32);
+}
+
+static uint32_t win_get32(const uint8_t *data)
+{
+    return (uint32_t)data[0] | (uint32_t)data[1] << 8u | (uint32_t)data[2] << 16u | (uint32_t)data[3] << 24u;
 }
 
 static void win_put32(uint8_t *data, uint32_t value)
@@ -5565,6 +5588,25 @@ int xxemul_windows_kuser_shared_read(const xxemul_windows *process, uint64_t add
         fprintf(stderr, "[xxemul kuser] %llx+%llu ip=%llx\n", (unsigned long long)address, (unsigned long long)size,
                 (unsigned long long)process->emulator->x86.ip);
     memcpy(buffer, process->kuser_shared + (size_t)offset, size);
+    if (offset < 0x20u && offset + size > 0x08u) {
+        /* InterruptTime (0x08) and SystemTime (0x14) are KSYSTEM_TIMEs in 100 ns
+         * units: low, high1, high2. They advance with the clock GetTickCount
+         * reports. The Go runtime reads its clocks here, not through an API. */
+        uint64_t elapsed = process->tick_clock / 1000u * 10000u;
+        uint64_t interrupt = UINT64_C(10000000) + elapsed;
+        uint8_t times[0x18];
+        uint64_t system = win_get32(process->kuser_shared + 0x14u) |
+                          (uint64_t)win_get32(process->kuser_shared + 0x18u) << 32u;
+        if (system) system += elapsed;
+        win_put32(times, (uint32_t)interrupt);
+        win_put32(times + 0x04u, (uint32_t)(interrupt >> 32u));
+        win_put32(times + 0x08u, (uint32_t)(interrupt >> 32u));
+        win_put32(times + 0x0cu, (uint32_t)system);
+        win_put32(times + 0x10u, (uint32_t)(system >> 32u));
+        win_put32(times + 0x14u, (uint32_t)(system >> 32u));
+        for (size_t i = 0u; i < size; ++i)
+            if (offset + i >= 0x08u && offset + i < 0x20u) ((uint8_t *)buffer)[i] = times[offset + i - 0x08u];
+    }
     return 1;
 }
 
@@ -6022,6 +6064,7 @@ void xxemul_windows_destroy(xxemul_windows *process)
      * still needs a live owner pointer. Root registries are stored here. */
     if (process->tree_owner) process->process_tree = NULL;
     free(process->memory_pages);
+    win_sparse_destroy(process);
     free(process->device_pixels);
     free(process->critical_sections);
     free(process->com_proxy_ids);
@@ -7292,6 +7335,8 @@ static int win_memory_span(const xxemul_windows *process, uint64_t address, uint
     return address >= base && count <= size && address - base <= size - count;
 }
 
+static int win_memory_protect_valid(uint32_t protect, uint32_t *error);
+#include "xxemul_windows_sparse.inc"
 #include "xxemul_windows_memory.inc"
 
 static uint16_t win_reg_fold(uint16_t c)
@@ -16725,7 +16770,9 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
          * third (bAlertable) argument is ignored for the wait result itself. */
         win_handle *entry = win_handle_at(process, arg[0]);
         uint32_t waiter = process->threads[process->thread_current].id;
-        if (entry == NULL || entry->kind == WIN_HANDLE_FILE) {
+        if (win_wait_on_self(process, arg[0])) {
+            *result = 0x102u; /* The caller blocks the thread for the timeout. */
+        } else if (entry == NULL || entry->kind == WIN_HANDLE_FILE) {
             *result = UINT32_MAX;
             process->last_error = 6u;
         } else if (win_sync_ready(process, entry, waiter)) {
@@ -19812,7 +19859,10 @@ static int win_arm_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
         {
             win_thread_context *thread = &process->threads[process->thread_current];
             int yield = thread->blocked == 3u;
-            if ((wait_single || wait_multiple) && result == 0x102u && timeout) {
+            if (wait_single && result == 0x102u && win_wait_on_self(process, arguments[0])) {
+                win_thread_sleep(process, thread, timeout);
+                yield = 1;
+            } else if ((wait_single || wait_multiple) && result == 0x102u && timeout) {
                 thread->blocked = 2u;
                 thread->deadline = timeout == UINT32_MAX ? UINT64_MAX : process->scheduler_tick + timeout;
                 thread->wait_count = wait_single ? 1u : (size_t)arguments[0];
@@ -19826,11 +19876,7 @@ static int win_arm_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
                 yield = 1;
             }
             if (win_equal(api->name, "Sleep") || win_equal(api->name, "SleepEx")) {
-                uint32_t delay = (uint32_t)arguments[0];
-                if (delay) {
-                    thread->blocked = 1u;
-                    thread->deadline = delay == UINT32_MAX ? UINT64_MAX : process->scheduler_tick + delay;
-                }
+                win_thread_sleep(process, thread, (uint32_t)arguments[0]);
                 yield = 1;
             }
             if ((win_equal(api->name, "CreateThread") && result) ||
@@ -22095,10 +22141,10 @@ static uint64_t win_run_equal_bytes(xxemul_windows *process, uint64_t budget, in
     const uint8_t *a, *b;
 
     if (budget < iteration_steps || left > UINT32_MAX || right > UINT32_MAX || frame > UINT32_MAX - 11u ||
-        !xxemul_windows_memory_access(process, frame + 8u, 4u, 0u, 0) ||
+        !win_memory_flat_access(process, frame + 8u, 4u, 0u, 0) ||
         !win_load(process, frame + 8u, 4u, &context)) return 0u;
     bound = (uint32_t)(context + bound_displacement);
-    if (!xxemul_windows_memory_access(process, bound, 4u, 0u, 0) || !win_load(process, bound, 4u, &end) || right >= end) return 0u;
+    if (!win_memory_flat_access(process, bound, 4u, 0u, 0) || !win_load(process, bound, 4u, &end) || right >= end) return 0u;
 
     /* Limit speculative reads to the current backed page of each operand. */
     count = 4096u - (size_t)(left & 4095u);
@@ -22106,8 +22152,8 @@ static uint64_t win_run_equal_bytes(xxemul_windows *process, uint64_t budget, in
     if (count > end - right) count = (size_t)(end - right);
     if (count > budget / iteration_steps) count = (size_t)(budget / iteration_steps);
     if (!win_memory_span(process, left, count) || !win_memory_span(process, right, count) ||
-        !xxemul_windows_memory_access(process, left, count, 0u, 0) ||
-        !xxemul_windows_memory_access(process, right, count, 0u, 0)) return 0u;
+        !win_memory_flat_access(process, left, count, 0u, 0) ||
+        !win_memory_flat_access(process, right, count, 0u, 0)) return 0u;
 
     a = emulator->region_data + (left - emulator->region_address);
     b = emulator->region_data + (right - emulator->region_address);
@@ -22149,9 +22195,9 @@ static uint64_t win_run_zero_bytes(xxemul_windows *process, uint64_t budget)
     if (limit >= remaining) limit = remaining - 1u; /* The last iteration exits. */
     if (limit > budget / iteration_steps) limit = (size_t)(budget / iteration_steps);
     if (limit > UINT32_MAX - input) limit = (size_t)(UINT32_MAX - input);
-    if (!limit || !win_memory_span(process, input, limit) || !xxemul_windows_memory_access(process, input, limit, 0u, 0) ||
-        !xxemul_windows_memory_access(process, frame - 4u, 4u, 0u, 0) ||
-        !xxemul_windows_memory_access(process, frame - 4u, 4u, 1u, 0) ||
+    if (!limit || !win_memory_span(process, input, limit) || !win_memory_flat_access(process, input, limit, 0u, 0) ||
+        !win_memory_flat_access(process, frame - 4u, 4u, 0u, 0) ||
+        !win_memory_flat_access(process, frame - 4u, 4u, 1u, 0) ||
         (frame - 4u < input + limit && frame > input) ||
         (frame - 4u < state->ip + 0x42u && frame > state->ip) ||
         !win_load(process, frame - 4u, 4u, &total)) return 0u;
@@ -22206,12 +22252,12 @@ static uint64_t win_run_match_copy(xxemul_windows *process, uint64_t budget, uin
     if (count > UINT32_MAX - destination) count = (size_t)(UINT32_MAX - destination);
     if (!count || !win_memory_span(process, source, count) || !win_memory_span(process, destination, count) ||
         !win_memory_span(process, frame - 8u, 8u) || !win_memory_span(process, stack - 4u, 4u) ||
-        !xxemul_windows_memory_access(process, source, count, 0u, 0) ||
-        !xxemul_windows_memory_access(process, destination, count, 1u, 0) ||
-        !xxemul_windows_memory_access(process, frame - 4u, 4u, 0u, 0) ||
-        !xxemul_windows_memory_access(process, frame - 8u, 8u, 1u, 0) ||
-        !xxemul_windows_memory_access(process, stack - 4u, 4u, 1u, 0) ||
-        !xxemul_windows_memory_access(process, stack - 4u, 4u, 0u, 0)) return 0u;
+        !win_memory_flat_access(process, source, count, 0u, 0) ||
+        !win_memory_flat_access(process, destination, count, 1u, 0) ||
+        !win_memory_flat_access(process, frame - 4u, 4u, 0u, 0) ||
+        !win_memory_flat_access(process, frame - 8u, 8u, 1u, 0) ||
+        !win_memory_flat_access(process, stack - 4u, 4u, 1u, 0) ||
+        !win_memory_flat_access(process, stack - 4u, 4u, 0u, 0)) return 0u;
 
     /* Each call writes its return address and two locals. Reject aliasing
      * with the copied bytes, instructions, or another write. */
@@ -22300,8 +22346,8 @@ static uint64_t win_run_match_region(xxemul_windows *process, uint64_t budget, i
     }
 
     if (budget - steps < 2u || frame < 24u || !win_memory_span(process, frame - 24u, 4u) ||
-        !xxemul_windows_memory_access(process, setup, sizeof(win_match_setup), 8u, 0) ||
-        !xxemul_windows_memory_access(process, frame - 24u, 4u, 0u, 0) || !win_load(process, frame - 24u, 4u, &distance)) return steps;
+        !win_memory_flat_access(process, setup, sizeof(win_match_setup), 8u, 0) ||
+        !win_memory_flat_access(process, frame - 24u, 4u, 0u, 0) || !win_load(process, frame - 24u, 4u, &distance)) return steps;
     /* MOV EDX,[EBP-0x18]; NEG EDX. */
     result = 0u - (uint32_t)distance;
     state->gpr[XXEMUL_X86_RDX] = result;
@@ -22312,13 +22358,13 @@ static uint64_t win_run_match_region(xxemul_windows *process, uint64_t budget, i
     state->ip = setup + 5u;
     steps += 2u;
 
-    if (!xxemul_windows_memory_access(process, setup + 5u, 10u, 8u, 0) ||
-        !xxemul_windows_memory_access(process, helper, sizeof(match_helper), 8u, 0)) return steps;
+    if (!win_memory_flat_access(process, setup + 5u, 10u, 8u, 0) ||
+        !win_memory_flat_access(process, helper, sizeof(match_helper), 8u, 0)) return steps;
     steps += win_run_match_copy(process, budget - steps, helper, setup, 22u);
     if (state->ip != setup + 15u || budget - steps < 3u || stack > UINT32_MAX - 8u ||
-        !win_memory_span(process, stack, 8u) || !xxemul_windows_memory_access(process, stack, 8u, 0u, 0) ||
-        !xxemul_windows_memory_access(process, setup + 15u, 7u, 8u, 0) ||
-        !xxemul_windows_memory_access(process, next_ip, 1u, 8u, 0) ||
+        !win_memory_span(process, stack, 8u) || !win_memory_flat_access(process, stack, 8u, 0u, 0) ||
+        !win_memory_flat_access(process, setup + 15u, 7u, 8u, 0) ||
+        !win_memory_flat_access(process, next_ip, 1u, 8u, 0) ||
         !win_load(process, stack, 4u, &value) || !win_load(process, stack + 4u, 4u, &value)) return steps;
 
     /* Read both POP operands after the copy, which may have changed them. */
@@ -22341,9 +22387,9 @@ static uint64_t win_run_literal_output(xxemul_windows *process, uint64_t budget)
 
     if (budget < 4u || frame < 8u || stack > UINT32_MAX - 4u || (state->flags & 0x400u) ||
         !win_memory_span(process, destination, 1u) || !win_memory_span(process, frame - 8u, 8u) || !win_memory_span(process, stack, 4u) ||
-        !xxemul_windows_memory_access(process, destination, 1u, 1u, 0) ||
-        !xxemul_windows_memory_access(process, frame - 8u, 8u, 1u, 0) || !xxemul_windows_memory_access(process, frame - 4u, 4u, 0u, 0) ||
-        !xxemul_windows_memory_access(process, stack, 4u, 0u, 0) ||
+        !win_memory_flat_access(process, destination, 1u, 1u, 0) ||
+        !win_memory_flat_access(process, frame - 8u, 8u, 1u, 0) || !win_memory_flat_access(process, frame - 4u, 4u, 0u, 0) ||
+        !win_memory_flat_access(process, stack, 4u, 0u, 0) ||
         win_byte_spans_overlap(frame - 8u, 8u, destination, 1u) || win_byte_spans_overlap(frame - 8u, 8u, stack, 4u) ||
         win_byte_spans_overlap(destination, 1u, stack, 4u) || win_byte_spans_overlap(destination, 1u, state->ip, 8u) ||
         win_byte_spans_overlap(frame - 8u, 8u, state->ip, 8u) ||
@@ -22378,8 +22424,8 @@ static uint64_t win_run_dword_shift(xxemul_windows *process, uint64_t budget)
     bytes = count * 4u;
     start = end - (uint32_t)bytes;
     if (!win_memory_span(process, start, bytes + 4u) ||
-        !xxemul_windows_memory_access(process, start, bytes, 0u, 0) ||
-        !xxemul_windows_memory_access(process, (uint64_t)start + 4u, bytes, 1u, 0) ||
+        !win_memory_flat_access(process, start, bytes, 0u, 0) ||
+        !win_memory_flat_access(process, (uint64_t)start + 4u, bytes, 1u, 0) ||
         win_byte_spans_overlap((uint64_t)start + 4u, bytes, state->ip, 10u)) return 0u;
 
     /* Each iteration moves one dword upward, proceeding from high to low. */
@@ -22412,16 +22458,16 @@ static uint64_t win_run_range_bit(xxemul_windows *process, uint64_t budget, size
     uint8_t *memory = emulator->region_data, *locals, *model, *saved_stack;
 
     if (budget < 20u || frame < 16u || stack < 4u || stack > UINT32_MAX - 4u ||
-        !xxemul_windows_memory_access(process, table_pointer, 4u, 0u, 0)) return 0u;
+        !win_memory_flat_access(process, table_pointer, 4u, 0u, 0)) return 0u;
     table = win_le32(memory + (table_pointer - emulator->region_address));
     cell = (uint32_t)(table + (uint32_t)state->gpr[XXEMUL_X86_RAX] * 4u);
     /* A committed writable Windows page is also readable. The return
      * address may be on a different page and only needs read access. */
-    if (!xxemul_windows_memory_access(process, frame - 16u, 8u, 1u, 0) ||
-        !xxemul_windows_memory_access(process, cell, 4u, 1u, 0) ||
-        (!xxemul_windows_memory_access(process, stack - 4u, 8u, 1u, 0) &&
-         (!xxemul_windows_memory_access(process, stack - 4u, 4u, 1u, 0) ||
-          !xxemul_windows_memory_access(process, stack, 4u, 0u, 0))) ||
+    if (!win_memory_flat_access(process, frame - 16u, 8u, 1u, 0) ||
+        !win_memory_flat_access(process, cell, 4u, 1u, 0) ||
+        (!win_memory_flat_access(process, stack - 4u, 8u, 1u, 0) &&
+         (!win_memory_flat_access(process, stack - 4u, 4u, 1u, 0) ||
+          !win_memory_flat_access(process, stack, 4u, 0u, 0))) ||
         win_byte_spans_overlap(frame - 16u, 8u, cell, 4u) || win_byte_spans_overlap(frame - 16u, 8u, stack - 4u, 8u) ||
         win_byte_spans_overlap(cell, 4u, stack - 4u, 8u) || win_byte_spans_overlap(cell, 4u, state->ip, span) ||
         win_byte_spans_overlap(frame - 16u, 8u, state->ip, span) || win_byte_spans_overlap(stack - 4u, 4u, state->ip, span)) return 0u;
@@ -22454,7 +22500,7 @@ static uint64_t win_run_range_bit(xxemul_windows *process, uint64_t budget, size
     if (budget < steps) return 0u;
     if (normalize) {
         /* LODSB follows the probability/range writes and PUSHFD. */
-        if ((state->flags & 0x400u) || !xxemul_windows_memory_access(process, input, 1u, 0u, 0) ||
+        if ((state->flags & 0x400u) || !win_memory_flat_access(process, input, 1u, 0u, 0) ||
             win_byte_spans_overlap(input, 1u, frame - 16u, 8u) || win_byte_spans_overlap(input, 1u, cell, 4u) ||
             win_byte_spans_overlap(input, 1u, stack - 4u, 4u)) return 0u;
         uint8_t byte = memory[input - emulator->region_address];
@@ -22497,7 +22543,7 @@ static uint64_t win_run_length_class(xxemul_windows *process, uint64_t budget, u
     uint32_t left, right, result;
 
     if (budget < selector_steps + 20u || stack < 12u ||
-        !xxemul_windows_memory_access(process, stack - 8u, 8u, 1u, 0) ||
+        !win_memory_flat_access(process, stack - 8u, 8u, 1u, 0) ||
         win_byte_spans_overlap(stack - 8u, 8u, ip, span) ||
         win_byte_spans_overlap(stack - 8u, 8u, helper, helper_span)) return 0u;
     slots = emulator->region_data + (stack - 8u - emulator->region_address);
@@ -22540,7 +22586,7 @@ static uint64_t win_run_length_class(xxemul_windows *process, uint64_t budget, u
     left = (uint32_t)state->gpr[XXEMUL_X86_RAX];
     right = offsets[kind];
     if (kind != 2u) {
-        if (stack > UINT32_MAX - 11u || !xxemul_windows_memory_access(process, stack + 8u, 4u, 0u, 0)) return steps;
+        if (stack > UINT32_MAX - 11u || !win_memory_flat_access(process, stack + 8u, 4u, 0u, 0)) return steps;
         left += right;
         right = win_le32(emulator->region_data + (stack + 8u - emulator->region_address)) << 3u;
         state->gpr[XXEMUL_X86_RDX] = right;
@@ -22578,7 +22624,7 @@ static uint64_t win_run_match_dispatch(xxemul_windows *process, uint64_t budget,
     uint8_t *return_slot;
 
     if (budget < stage_steps + 20u || frame < 20u || stack < 8u ||
-        !xxemul_windows_memory_access(process, stack - 4u, 4u, 1u, 0) ||
+        !win_memory_flat_access(process, stack - 4u, 4u, 1u, 0) ||
         win_byte_spans_overlap(stack - 4u, 4u, ip, span) ||
         win_byte_spans_overlap(stack - 4u, 4u, helper, helper_span)) return 0u;
 
@@ -22590,7 +22636,7 @@ static uint64_t win_run_match_dispatch(xxemul_windows *process, uint64_t budget,
         uint64_t decoded;
         int branch;
 
-        if (source > UINT32_MAX - 3u || !xxemul_windows_memory_access(process, source, 4u, 0u, 0)) break;
+        if (source > UINT32_MAX - 3u || !win_memory_flat_access(process, source, 4u, 0u, 0)) break;
         /* Read the argument before writing the CALL slot, just as MOV does. */
         context = win_le32(emulator->region_data + (source - emulator->region_address));
         previous_return = win_le32(return_slot);
@@ -22627,15 +22673,15 @@ static uint64_t win_run_symbol_dispatch(xxemul_windows *process, uint64_t budget
     uint8_t *locals, *slots, previous[12];
 
     if (budget < dispatch_steps + 20u || frame < 40u || frame > UINT32_MAX - 11u || stack < 16u ||
-        !xxemul_windows_memory_access(process, frame - 4u, 4u, 0u, 0) ||
-        !xxemul_windows_memory_access(process, frame + 8u, 4u, 0u, 0)) return 0u;
+        !win_memory_flat_access(process, frame - 4u, 4u, 0u, 0) ||
+        !win_memory_flat_access(process, frame + 8u, 4u, 0u, 0)) return 0u;
     locals = emulator->region_data + (frame - 4u - emulator->region_address);
     position = win_le32(locals);
     /* Stop before the epilogue and let the interpreter unwind the frame. */
     if (position >= win_le32(locals + 12u) ||
-        !xxemul_windows_memory_access(process, frame - 40u, 4u, 0u, 0) ||
-        !xxemul_windows_memory_access(process, frame - 20u, 4u, 0u, 0) ||
-        !xxemul_windows_memory_access(process, stack - 12u, 12u, 1u, 0) ||
+        !win_memory_flat_access(process, frame - 40u, 4u, 0u, 0) ||
+        !win_memory_flat_access(process, frame - 20u, 4u, 0u, 0) ||
+        !win_memory_flat_access(process, stack - 12u, 12u, 1u, 0) ||
         win_byte_spans_overlap(stack - 12u, 12u, frame - 20u, 4u) ||
         win_byte_spans_overlap(stack - 12u, 12u, ip, span) ||
         win_byte_spans_overlap(stack - 12u, 12u, helper, helper_span)) return 0u;
@@ -22675,9 +22721,9 @@ static uint64_t win_run_literal_bits(xxemul_windows *process, uint64_t budget, u
     uint8_t *slots;
 
     if (budget < loop_steps + 20u || !node || node >= 0x100u || stack < 12u || stack > UINT32_MAX - 7u ||
-        !win_memory_span(process, stack - 8u, 8u) || !xxemul_windows_memory_access(process, stack - 8u, 8u, 0u, 0) ||
-        !xxemul_windows_memory_access(process, stack - 8u, 8u, 1u, 0) ||
-        !xxemul_windows_memory_access(process, stack + 4u, 4u, 0u, 0) ||
+        !win_memory_span(process, stack - 8u, 8u) || !win_memory_flat_access(process, stack - 8u, 8u, 0u, 0) ||
+        !win_memory_flat_access(process, stack - 8u, 8u, 1u, 0) ||
+        !win_memory_flat_access(process, stack + 4u, 4u, 0u, 0) ||
         win_byte_spans_overlap(stack - 8u, 8u, ip, span) || win_byte_spans_overlap(stack - 8u, 8u, helper, helper_span)) return 0u;
 
     slots = emulator->region_data + (stack - 8u - emulator->region_address);
@@ -22732,8 +22778,8 @@ static uint64_t win_run_length_bits(xxemul_windows *process, uint64_t budget, ui
     uint8_t *slots;
 
     if (budget < loop_steps + one_steps + 20u || !remaining || remaining > 32u || stack < 20u || stack > UINT32_MAX - 7u ||
-        !win_memory_span(process, stack - 16u, 24u) || !xxemul_windows_memory_access(process, stack - 16u, 24u, 0u, 0) ||
-        !xxemul_windows_memory_access(process, stack - 16u, 24u, 1u, 0) ||
+        !win_memory_span(process, stack - 16u, 24u) || !win_memory_flat_access(process, stack - 16u, 24u, 0u, 0) ||
+        !win_memory_flat_access(process, stack - 16u, 24u, 1u, 0) ||
         win_byte_spans_overlap(stack - 16u, 24u, ip, span) || win_byte_spans_overlap(stack - 16u, 24u, helper, helper_span)) return 0u;
 
     slots = emulator->region_data + (stack - 16u - emulator->region_address);
@@ -22797,7 +22843,7 @@ static uint64_t win_run_length_wrapper(xxemul_windows *process, uint64_t budget,
     uint32_t node, weight, result;
 
     if (budget < entry_steps || stack < 8u ||
-        !xxemul_windows_memory_access(process, stack - 8u, 8u, 1u, 0) ||
+        !win_memory_flat_access(process, stack - 8u, 8u, 1u, 0) ||
         win_byte_spans_overlap(stack - 8u, 8u, ip, tail + sizeof(win_length_return) - ip) ||
         win_byte_spans_overlap(stack - 8u, 8u, helper, helper_span)) return 0u;
 
@@ -22815,7 +22861,7 @@ static uint64_t win_run_length_wrapper(xxemul_windows *process, uint64_t budget,
     /* The decoder can modify guest code. Recheck the return instructions
      * after the body before reading the three stack words. */
     if (state->ip != tail || budget - steps < return_steps || stack > UINT32_MAX - 4u ||
-        !xxemul_windows_memory_access(process, stack - 8u, 12u, 0u, 0) ||
+        !win_memory_flat_access(process, stack - 8u, 12u, 0u, 0) ||
         memcmp(emulator->region_data + (tail - emulator->region_address), win_length_return, sizeof(win_length_return))) return steps;
 
     weight = win_le32(slots);
@@ -22914,7 +22960,7 @@ uint64_t xxemul_windows_run_byte_loop(xxemul_windows *process, uint64_t budget)
         size_t return_offset = bits ? 20u : length ? length_entry_size + 10u : symbol ? 30u : dispatch ? 13u : 11u;
         helper = (uint32_t)(ip + return_offset + win_le32(code + return_offset - 4u));
         if (process->image_size < sizeof(range_bit) || helper < process->image_base || helper - process->image_base > process->image_size - sizeof(range_bit) ||
-            !win_memory_span(process, helper, sizeof(range_bit)) || !xxemul_windows_memory_access(process, helper, sizeof(range_bit), 8u, 0) ||
+            !win_memory_span(process, helper, sizeof(range_bit)) || !win_memory_flat_access(process, helper, sizeof(range_bit), 8u, 0) ||
             memcmp(emulator->region_data + (helper - emulator->region_address), range_bit, sizeof(range_bit)) ||
             win_byte_spans_overlap(helper, sizeof(range_bit), ip, span) ||
             (process->process_return >= helper && process->process_return - helper < sizeof(range_bit)) ||
@@ -22924,7 +22970,7 @@ uint64_t xxemul_windows_run_byte_loop(xxemul_windows *process, uint64_t budget)
             helper = (uint32_t)(ip + 8u + win_le32(code + 4u));
             span = 10u;
             if (!helper || helper < process->image_base || helper - process->image_base > process->image_size - sizeof(match_helper) ||
-                !win_memory_span(process, helper, sizeof(match_helper)) || !xxemul_windows_memory_access(process, helper, sizeof(match_helper), 8u, 0) ||
+                !win_memory_span(process, helper, sizeof(match_helper)) || !win_memory_flat_access(process, helper, sizeof(match_helper), 8u, 0) ||
                 memcmp(emulator->region_data + (helper - emulator->region_address), match_helper, sizeof(match_helper)) ||
                 win_byte_spans_overlap(helper, sizeof(match_helper), ip, span) ||
                 (process->process_return >= helper && process->process_return - helper < sizeof(match_helper)) ||
@@ -22932,7 +22978,7 @@ uint64_t xxemul_windows_run_byte_loop(xxemul_windows *process, uint64_t budget)
         } else if (remaining < span || !win_memory_span(process, ip, span) || memcmp(code, zero_head, sizeof(zero_head)) ||
                    memcmp(code + 0x3cu, zero_tail, sizeof(zero_tail))) return 0u;
     }
-    if (!xxemul_windows_memory_access(process, ip, span, 8u, 0)) return 0u;
+    if (!win_memory_flat_access(process, ip, span, 8u, 0)) return 0u;
 
     /* The main image is separate from the synthetic thunk region. Run only
      * when the normal Windows step has no pending loader, SEH or child work. */
@@ -23414,7 +23460,10 @@ int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
         {
             win_thread_context *thread = &process->threads[process->thread_current];
             int yield = thread->blocked == 3u || (win_equal(api->name, "EndDialog") && value);
-            if ((wait_single || wait_multiple) && value == 0x102u && wait_timeout) {
+            if (wait_single && value == 0x102u && win_wait_on_self(process, arguments[0])) {
+                win_thread_sleep(process, thread, wait_timeout);
+                yield = 1;
+            } else if ((wait_single || wait_multiple) && value == 0x102u && wait_timeout) {
                 size_t index;
                 thread->blocked = 2u;
                 thread->deadline = wait_timeout == UINT32_MAX ? UINT64_MAX : process->scheduler_tick + wait_timeout;
@@ -23430,11 +23479,7 @@ int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
                 yield = 1;
             }
             if (strcmp(api->name, "Sleep") == 0 || strcmp(api->name, "SleepEx") == 0) {
-                uint32_t delay = (uint32_t)arguments[0];
-                if (delay) {
-                    thread->blocked = 1u;
-                    thread->deadline = delay == UINT32_MAX ? UINT64_MAX : process->scheduler_tick + delay;
-                }
+                win_thread_sleep(process, thread, (uint32_t)arguments[0]);
                 yield = 1;
             }
             if ((strcmp(api->name, "CreateThread") == 0 && value) ||

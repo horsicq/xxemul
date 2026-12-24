@@ -919,6 +919,8 @@ xxemul_status xxemul_read_memory(xxemul *emulator, uint64_t address, void *buffe
         if (mapped != 0) return mapped > 0 ? XXEMUL_STATUS_OK : XXEMUL_STATUS_ADDRESS_FAULT;
     }
     if (buffer == NULL || !xxemul_region_contains(emulator, address, size, &offset)) {
+        if (XXEMUL_ENABLE_WINDOWS && emulator && buffer && emulator->windows && xxemul_windows_sparse_copy(emulator->windows, address, buffer, size, 0))
+            return XXEMUL_STATUS_OK;
         if (emulator && emulator->in_step && buffer) {
             emulator->fault_address = address;
             emulator->fault_access = emulator->x86_fetching ? 8u : 0u;
@@ -951,6 +953,8 @@ xxemul_status xxemul_write_memory(xxemul *emulator, uint64_t address, const void
         if (mapped != 0) return mapped > 0 ? XXEMUL_STATUS_OK : XXEMUL_STATUS_ADDRESS_FAULT;
     }
     if (buffer == NULL || !xxemul_region_contains(emulator, address, size, &offset)) {
+        if (XXEMUL_ENABLE_WINDOWS && emulator && buffer && emulator->windows && xxemul_windows_sparse_copy(emulator->windows, address, (void *)buffer, size, 1))
+            return XXEMUL_STATUS_OK;
         if (emulator && emulator->in_step && buffer) {
             emulator->fault_address = address;
             emulator->fault_access = 1u;

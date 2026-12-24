@@ -9,7 +9,8 @@ static int win_memory_init(xxemul_windows *p,int dep)
     for(i=0;i<p->memory_page_count;i++){win_memory_page *m=&p->memory_pages[i];m->allocation=i*4096u<image_end?base:base+image_end;m->protect=m->initial_protect=0x40u;m->state=0x1000u;m->type=i*4096u<image_end?0x1000000u:0x20000u;}
     return 1;
 }
-int xxemul_windows_memory_access(xxemul_windows *p,uint64_t address,uint64_t size,unsigned access,int fault)
+/* Flat region only: for callers that then index region_data themselves. */
+static int win_memory_flat_access(xxemul_windows *p,uint64_t address,uint64_t size,unsigned access,int fault)
 {
     uint64_t base,span,last,first_bad=address;size_t first,end,i;
     {static int trace_mem=-1;if(trace_mem<0)trace_mem=getenv("XXEMUL_TRACE_MEM")!=NULL;
@@ -40,6 +41,11 @@ int xxemul_windows_memory_access(xxemul_windows *p,uint64_t address,uint64_t siz
     if(fault){p->emulator->fault_address=first_bad;p->emulator->fault_address_valid=1;p->emulator->fault_access=(uint8_t)access;}
     return 0;
 }
+int xxemul_windows_memory_access(xxemul_windows *p,uint64_t address,uint64_t size,unsigned access,int fault)
+{
+    if(p&&p->sparse_count&&size&&address-p->emulator->region_address>=p->emulator->region_size&&win_sparse_find(p,address))return win_sparse_access(p,address,size,access,fault);
+    return win_memory_flat_access(p,address,size,access,fault);
+}
 static int win_memory_protect_valid(uint32_t protect,uint32_t *error)
 {
     uint32_t base=protect&0xffu,extra=protect&~0xffu;
@@ -48,13 +54,16 @@ static int win_memory_protect_valid(uint32_t protect,uint32_t *error)
 }
 static int win_memory_api(xxemul_windows *p,const char *name,const uint64_t *arg,uint64_t *result,xxemul_status *status)
 {
-    uint64_t base=p->emulator->region_address;uint8_t width=win_word_size(p->emulator);*status=XXEMUL_STATUS_OK;
+    uint64_t base=p->emulator->region_address;uint8_t width=win_word_size(p->emulator);win_sparse *sparse;*status=XXEMUL_STATUS_OK;
+    if((win_equal(name,"VirtualFree")||win_equal(name,"VirtualProtect")||win_equal(name,"VirtualLock")||win_equal(name,"VirtualUnlock")||win_equal(name,"VirtualQuery"))&&(sparse=win_sparse_find(p,arg[0]))!=NULL)return win_sparse_api(p,sparse,name,arg,result,status);
     if(win_equal(name,"VirtualAlloc")){
         uint64_t address,rounded;size_t first,last,i;uint32_t error=87u,protect=(uint32_t)arg[3],flags=(uint32_t)arg[2];win_allocation *entry;
         if(!win_memory_protect_valid(protect,&error)){p->last_error=error;return 1;}
         flags&=~0x100000u;if(flags!=0x1000u&&flags!=0x2000u&&flags!=0x3000u){p->last_error=50u;return 1;}
         if(!arg[1]||arg[1]>UINT64_MAX-4095u){p->last_error=87u;return 1;}
         if(arg[0]){
+            if((sparse=win_sparse_find(p,arg[0]))!=NULL)return win_sparse_api(p,sparse,name,arg,result,status);
+            if(flags!=0x1000u&&arg[0]-base>=p->emulator->region_size){*result=win_sparse_reserve(p,arg[0],arg[1],protect,(flags&0x1000u)!=0u);return 1;}
             if(flags!=0x1000u){p->last_error=50u;return 1;}
             if(!win_memory_span(p,arg[0],arg[1])){p->last_error=487u;return 1;}
             first=(size_t)((arg[0]-base)/4096u);last=(size_t)((arg[0]-base+arg[1]-1u)/4096u)+1u;
@@ -80,7 +89,7 @@ static int win_memory_api(xxemul_windows *p,const char *name,const uint64_t *arg
                 if(candidate->address-base>p->emulator->region_size||candidate->capacity>p->emulator->region_size-(candidate->address-base))continue;
                 if(reuse==NULL||candidate->capacity<reuse->capacity)reuse=candidate;
             }
-            if(reuse==NULL){p->last_error=8u;return 1;}
+            if(reuse==NULL){*result=win_sparse_reserve(p,0u,arg[1],protect,(flags&0x1000u)!=0u);return 1;}
             address=reuse->address;old_capacity=reuse->capacity;
             first=(size_t)((address-base)/4096u);last=first+(size_t)(rounded/4096u);
             if(flags&0x1000u)memset(p->emulator->region_data+(size_t)(address-base),0,(size_t)rounded);

@@ -68,6 +68,8 @@ xxemul_status xxemul_windows_object_destroy(xxemul_windows *process, const char 
 /* Guest access policy; debugger/loader reads remain privileged. access is
  * Windows AV parameter 0(read),1(write),8(execute). */
 int xxemul_windows_memory_access(xxemul_windows *, uint64_t, uint64_t, unsigned, int);
+/* Copies to or from committed memory outside the flat region; 0 when not ours. */
+int xxemul_windows_sparse_copy(xxemul_windows *, uint64_t address, void *buffer, size_t size, int write);
 
 /* Bounded scalar calls into the same guest Windows process. Widths describe
  * argument values, not host C types: x86 lays out 4/8-byte stack values;
