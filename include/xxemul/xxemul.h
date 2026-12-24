@@ -363,6 +363,15 @@ XXEMUL_API unsigned xxemul_serial_take_line_errors(xxemul *emulator, unsigned po
 /* A COM port's modem-status register (bits 4-7 CTS/DSR/RI/DCD levels). */
 XXEMUL_API unsigned xxemul_serial_modem_status(const xxemul *emulator, unsigned port);
 
+/* A COM port's current modem output lines, from the guest's MCR
+ * (DTR 0x01, RTS 0x02, OUT1 0x04, OUT2 0x08) — what the guest is driving,
+ * so a frontend or remote end can honor the handshake. */
+XXEMUL_API unsigned xxemul_serial_modem_output(const xxemul *emulator, unsigned port);
+
+/* A COM port's programmed baud rate (115200 / divisor from DLL/DLM), or 0
+ * when the divisor is unset. Lets a frontend match the guest's line speed. */
+XXEMUL_API unsigned xxemul_serial_baud(const xxemul *emulator, unsigned port);
+
 /* Feed a COM port's external modem input lines (levels in bits 4-7:
  * CTS 0x10, DSR 0x20, RI 0x40, DCD 0x80). Latches the change (delta) bits and,
  * when the modem-status interrupt is enabled, raises it. Makes the lines visible
@@ -372,6 +381,12 @@ XXEMUL_API void xxemul_serial_modem_input(xxemul *emulator, unsigned port, unsig
 
 /* Transmit bytes from a COM port; echoes to stdout when serial echo is on. */
 XXEMUL_API void xxemul_serial_transmit(xxemul *emulator, unsigned port, const void *bytes, size_t count);
+
+/* Capture LPT/printer (INT 17h and STDPRN) output to a file. The file is opened
+ * for binary writing (truncating); pass NULL to stop capturing and close it.
+ * Returns 0 on success, non-zero if the path could not be opened. While a file
+ * is set, printer bytes go to it instead of the stdout echo. */
+XXEMUL_API int xxemul_set_printer_file(xxemul *emulator, const char *path);
 
 /** Receives bytes written through DOS or BIOS teletype output. */
 typedef void (*xxemul_dos_output_callback)(void *context, uint8_t byte);

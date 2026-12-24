@@ -3,6 +3,7 @@
 
 #include <xxfclib/codepages/xx_codepage.h>
 #include <string.h>
+#include <time.h>
 
 static const uint8_t keyboard_scan[0x69] = {
     [0x04] = 0x1e, [0x05] = 0x30, [0x06] = 0x2e, [0x07] = 0x20, [0x08] = 0x12, [0x09] = 0x21, [0x0a] = 0x22,
@@ -604,6 +605,230 @@ int xxemul_dos_sb_in(xxemul *emulator, uint16_t port, uint8_t *value)
             *value = 0xffu;
             return 1;
     }
+}
+
+/* ---- AdLib / OPL2 / OPL3 FM synthesizer (base 0x388) ---------------------
+ * A register file plus the two timers and the status byte, enough for every
+ * AdLib/OPL detection routine and for a sound sink to read the FM channel
+ * registers. Timers advance from the PIT clock (xxemul_dos_opl_advance). */
+
+#define XXEMUL_OPL_TIMER1_CLOCKS 95u   /* 80 us  at 1.19318 MHz PIT. */
+#define XXEMUL_OPL_TIMER2_CLOCKS 382u  /* 320 us at 1.19318 MHz PIT. */
+
+/* Does this port belong to the OPL?  The AdLib/OPL2/OPL3 FM chip answers at the
+ * universal 0x388-0x38B block (0x388/0x389 bank 0, 0x38A/0x38B OPL3 bank 1),
+ * which is where AdLib detection and nearly all FM drivers access it (the SB's
+ * own 0x220 block is owned by the DSP handler). Returns bank (0/1) + data flag. */
+static int xxemul_dos_opl_select(const xxemul *emulator, uint16_t port, int *bank, int *is_data)
+{
+    (void)emulator;
+    if (port >= 0x388u && port <= 0x38Bu) {
+        *bank = (port >= 0x38Au); *is_data = (port & 1u); return 1;
+    }
+    return 0;
+}
+
+void xxemul_dos_opl_advance(xxemul *emulator, uint32_t pit_clocks)
+{
+    xxemul_dos_opl *opl = &emulator->dos_opl;
+    if (!opl->enabled) return;
+    if (opl->t1_running) {
+        uint8_t preset = opl->regs[0][0x02u];
+        uint32_t period = (256u - preset) * XXEMUL_OPL_TIMER1_CLOCKS;
+        opl->t1_accum += pit_clocks;
+        while (opl->t1_accum >= period) {
+            opl->t1_accum -= period;
+            if (!opl->t1_mask) opl->status |= 0xC0u; /* IRQ + timer1 flag. */
+        }
+    }
+    if (opl->t2_running) {
+        uint8_t preset = opl->regs[0][0x03u];
+        uint32_t period = (256u - preset) * XXEMUL_OPL_TIMER2_CLOCKS;
+        opl->t2_accum += pit_clocks;
+        while (opl->t2_accum >= period) {
+            opl->t2_accum -= period;
+            if (!opl->t2_mask) opl->status |= 0xA0u; /* IRQ + timer2 flag. */
+        }
+    }
+}
+
+/* ---- CMOS / RTC (ports 0x70 index, 0x71 data; MC146818-style) ------------ */
+
+#define XXEMUL_CMOS_BCD(n) ((uint8_t)((((n) / 10) << 4) | ((n) % 10)))
+
+static void xxemul_dos_cmos_seed(xxemul *emulator)
+{
+    uint8_t *c;
+    uint32_t extk;
+    if (emulator->dos_cmos_init) return;
+    emulator->dos_cmos_init = 1u;
+    emulator->dos_rtc_last_sec = -1;
+    c = emulator->dos_cmos_ram;
+    memset(c, 0, sizeof emulator->dos_cmos_ram);
+    c[0x0au] = 0x26u; /* status A: 32 kHz time base, 1024 Hz periodic rate */
+    c[0x0bu] = 0x02u; /* status B: 24-hour mode, BCD */
+    c[0x0du] = 0x80u; /* status D: battery/CMOS valid */
+    c[0x10u] = 0x40u; /* floppy drive type: A: = 1.44 MiB */
+    c[0x14u] = 0x21u; /* equipment byte */
+    c[0x15u] = 0x80u; c[0x16u] = 0x02u; /* base memory = 640 KiB */
+    extk = emulator->region_size > 0x100000u ? (uint32_t)((emulator->region_size - 0x100000u) / 1024u) : 0u;
+    if (extk > 0xffffu) extk = 0xffffu;
+    c[0x17u] = (uint8_t)extk; c[0x18u] = (uint8_t)(extk >> 8u);
+    c[0x30u] = (uint8_t)extk; c[0x31u] = (uint8_t)(extk >> 8u);
+    c[0x32u] = 0x20u; /* century (BCD) */
+}
+
+static int xxemul_dos_cmos_is_clock_reg(uint8_t idx)
+{
+    return idx == 0x00u || idx == 0x02u || idx == 0x04u || idx == 0x06u ||
+           idx == 0x07u || idx == 0x08u || idx == 0x09u || idx == 0x32u;
+}
+
+int xxemul_dos_cmos_in(xxemul *emulator, uint16_t port, uint8_t *out)
+{
+    uint8_t idx, value, binary;
+    if (port != 0x71u) return 0;
+    xxemul_dos_cmos_seed(emulator);
+    idx = emulator->dos_cmos_index & 0x7fu;
+    binary = (emulator->dos_cmos_ram[0x0bu] & 0x04u) ? 1u : 0u; /* status B bit2: 1=binary */
+    if (xxemul_dos_cmos_is_clock_reg(idx)) {
+        time_t raw = (time_t)xxemul_guest_unixtime(emulator);
+        struct tm now;
+        unsigned field = 0u;
+#if defined(_WIN32)
+        int ok = raw != (time_t)-1 && localtime_s(&now, &raw) == 0;
+#else
+        int ok = raw != (time_t)-1 && localtime_r(&raw, &now) != NULL;
+#endif
+        if (!ok) { *out = 0u; return 1; }
+        switch (idx) {
+            case 0x00u: field = (unsigned)now.tm_sec; break;
+            case 0x02u: field = (unsigned)now.tm_min; break;
+            case 0x04u: field = (unsigned)now.tm_hour; break;
+            case 0x06u: field = (unsigned)now.tm_wday + 1u; break;
+            case 0x07u: field = (unsigned)now.tm_mday; break;
+            case 0x08u: field = (unsigned)now.tm_mon + 1u; break;
+            case 0x09u: field = (unsigned)((now.tm_year + 1900) % 100); break;
+            case 0x32u: field = (unsigned)((now.tm_year + 1900) / 100); break;
+            default: break;
+        }
+        value = binary ? (uint8_t)field : XXEMUL_CMOS_BCD(field);
+    } else if (idx == 0x0cu) {
+        value = emulator->dos_cmos_ram[0x0cu]; /* interrupt flags: cleared on read */
+        emulator->dos_cmos_ram[0x0cu] = 0u;
+    } else {
+        value = emulator->dos_cmos_ram[idx]; /* UIP (0x0A bit7) stays 0: updates are atomic */
+    }
+    *out = value;
+    return 1;
+}
+
+int xxemul_dos_cmos_out(xxemul *emulator, uint16_t port, uint8_t value)
+{
+    if (port == 0x70u) { emulator->dos_cmos_index = value; return 1; } /* bit7 = NMI disable, ignored */
+    if (port == 0x71u) {
+        uint8_t idx;
+        xxemul_dos_cmos_seed(emulator);
+        idx = emulator->dos_cmos_index & 0x7fu;
+        /* The host wall clock is authoritative, so writes to the clock fields
+         * are dropped; alarm, status and RAM registers are stored. */
+        if (!xxemul_dos_cmos_is_clock_reg(idx)) emulator->dos_cmos_ram[idx] = value;
+        return 1;
+    }
+    return 0;
+}
+
+/* Advance the RTC periodic/update/alarm flags from the PIT clock and raise the
+ * IRQ8 request when the matching status-B enable bit is set. */
+void xxemul_dos_rtc_advance(xxemul *emulator, uint32_t pit_clocks)
+{
+    uint8_t b, rate;
+    uint32_t period;
+    if (!emulator->dos_cmos_init) return;
+    b = emulator->dos_cmos_ram[0x0bu];
+    /* Periodic interrupt: rate bits (status A 0-3) give 2^(rate-1) ticks at
+     * 32768 Hz; model it against the ~1.193 MHz PIT accumulator scaled down. */
+    rate = emulator->dos_cmos_ram[0x0au] & 0x0fu;
+    if (rate >= 3u && rate <= 15u) {
+        /* periodic frequency = 32768 >> (rate-1); PIT runs at 1193182 Hz. */
+        uint32_t freq = 32768u >> (rate - 1u);
+        period = freq ? (1193182u / freq) : 0u;
+        if (period) {
+            emulator->dos_rtc_accum += pit_clocks;
+            while (emulator->dos_rtc_accum >= period) {
+                emulator->dos_rtc_accum -= period;
+                emulator->dos_cmos_ram[0x0cu] |= 0x40u; /* PF: periodic flag */
+                if (b & 0x40u) { emulator->dos_cmos_ram[0x0cu] |= 0x80u; emulator->dos_irq8_pending = 1u; } /* PIE */
+            }
+        }
+    }
+    /* Once-per-second update-ended (UF) and alarm (AF) flags. */
+    if ((b & 0x30u) || emulator->dos_rtc_last_sec < 0) { /* only when UIE/AIE armed */
+        time_t raw = (time_t)xxemul_guest_unixtime(emulator);
+        struct tm now;
+#if defined(_WIN32)
+        int ok = raw != (time_t)-1 && localtime_s(&now, &raw) == 0;
+#else
+        int ok = raw != (time_t)-1 && localtime_r(&raw, &now) != NULL;
+#endif
+        if (ok && now.tm_sec != emulator->dos_rtc_last_sec) {
+            emulator->dos_rtc_last_sec = now.tm_sec;
+            if (b & 0x10u) { /* UIE: update-ended interrupt once per second */
+                emulator->dos_cmos_ram[0x0cu] |= 0x10u; /* UF */
+                emulator->dos_cmos_ram[0x0cu] |= 0x80u; emulator->dos_irq8_pending = 1u;
+            }
+            if (b & 0x20u) { /* AIE: alarm, FFh in an alarm register means "don't care" */
+                uint8_t as = emulator->dos_cmos_ram[0x01u], am = emulator->dos_cmos_ram[0x03u], ah = emulator->dos_cmos_ram[0x05u];
+                int ms = as == 0xffu || as == XXEMUL_CMOS_BCD(now.tm_sec);
+                int mm = am == 0xffu || am == XXEMUL_CMOS_BCD(now.tm_min);
+                int mh = ah == 0xffu || ah == XXEMUL_CMOS_BCD(now.tm_hour);
+                if (ms && mm && mh) {
+                    emulator->dos_cmos_ram[0x0cu] |= 0x20u; /* AF */
+                    emulator->dos_cmos_ram[0x0cu] |= 0x80u; emulator->dos_irq8_pending = 1u;
+                }
+            }
+        }
+    }
+}
+
+int xxemul_dos_opl_out(xxemul *emulator, uint16_t port, uint8_t value)
+{
+    xxemul_dos_opl *opl = &emulator->dos_opl;
+    int bank = 0, is_data = 0;
+    if (!xxemul_dos_opl_select(emulator, port, &bank, &is_data)) return 0;
+    opl->enabled = 1u;
+    if (!is_data) { opl->addr[bank] = value; return 1; }
+    {
+        uint8_t reg = opl->addr[bank];
+        opl->regs[bank][reg] = value;
+        if (bank == 1 && reg == 0x05u) opl->opl3 = (value & 0x01u) ? 1u : 0u;
+        if (bank == 0 && reg == 0x04u) {
+            /* Timer control: bit7 resets the IRQ/overflow flags; else start/mask. */
+            if (value & 0x80u) {
+                opl->status = 0u;
+            } else {
+                opl->t1_running = (value & 0x01u) ? 1u : 0u;
+                opl->t2_running = (value & 0x02u) ? 1u : 0u;
+                opl->t2_mask = (value & 0x20u) ? 1u : 0u; /* bit5 masks timer2. */
+                opl->t1_mask = (value & 0x40u) ? 1u : 0u; /* bit6 masks timer1. */
+                if (opl->t1_running) opl->t1_accum = 0u;
+                if (opl->t2_running) opl->t2_accum = 0u;
+            }
+        }
+    }
+    return 1;
+}
+
+int xxemul_dos_opl_in(xxemul *emulator, uint16_t port, uint8_t *value)
+{
+    xxemul_dos_opl *opl = &emulator->dos_opl;
+    int bank = 0, is_data = 0;
+    if (!xxemul_dos_opl_select(emulator, port, &bank, &is_data)) return 0;
+    opl->enabled = 1u;
+    /* Reading the address port returns the status byte (both banks alias it).
+     * The data port is write-only; reading it mirrors the status too. */
+    *value = opl->status;
+    return 1;
 }
 
 /* Map an I/O port to a COM index (0-3) and its register (0-7), or -1. */

@@ -1362,10 +1362,14 @@ void xxemul_dos_echo_device_write(xxemul *emulator, int serial_device)
     uint16_t offset = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
     uint16_t index;
 
-    if (!(serial_device ? emulator->echo_serial : emulator->echo_parallel)) return;
+    /* Parallel output can be captured to a file even when stdout echo is off;
+     * serial output still gates on the serial echo flag. */
+    if (serial_device) { if (!emulator->echo_serial) return; }
+    else if (!emulator->echo_parallel && emulator->dos_printer_file == NULL) return;
     for (index = 0u; index < count; ++index) {
         uint8_t byte = emulator->region_data[xxemul_dos_guest_address(emulator, segment, (uint16_t)(offset + index))];
-        xxemul_emit_output(emulator, 1, &byte, 1u);
+        if (serial_device) xxemul_emit_output(emulator, 1, &byte, 1u);
+        else xxemul_dos_printer_byte(emulator, byte);
     }
 }
 

@@ -24,6 +24,12 @@ typedef struct retro_options {
      * millisecond. 0 (default) runs as fast as the host allows. Honoured by
      * every emulator, since they share this run loop. */
     size_t cycles;
+    /* --autokey N: inject a benign keypress (alternating Space / Enter) into the
+     * guest keyboard FIFO every N milliseconds of wall-clock. 0 (default) off.
+     * Lets a headless capture advance past an input-gated title ("press a key")
+     * that would otherwise never draw its main screen. Timer-based so it hits the
+     * guest's INT 16h poll windows regardless of when they occur. */
+    uint64_t autokey_ms;
     const char *script_path;
     const char *script_options;
 #ifdef CX_NATIVE_WINDOWS

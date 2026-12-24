@@ -181,6 +181,10 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
     if (status == XXEMUL_STATUS_OK && (options->echo_printer || options->echo_serial)) {
         status = xxemul_set_port_echo(machine->emulator, options->echo_serial, options->echo_printer);
     }
+    if (status == XXEMUL_STATUS_OK && options->printer_file) {
+        if (xxemul_set_printer_file(machine->emulator, options->printer_file) != 0)
+            fprintf(stderr, "[cx] could not open printer file: %s\n", options->printer_file);
+    }
     if (status == XXEMUL_STATUS_OK && (options->serial_stdin > 0 || options->serial_ports_min > 0)) {
         /* Make sure every COM port the command line asks for actually exists
            (default is COM1 + COM2): the stdin fan-out ports (serial_stdin is a

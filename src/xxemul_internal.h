@@ -123,6 +123,10 @@ typedef struct xxemul_dpmi_memory_block {
 #define XXEMUL_DOS_INT14_THUNK_OFFSET 0x01c0u
 #define XXEMUL_DOS_INT17_THUNK_OFFSET 0x01d0u
 #define XXEMUL_DOS_INT1A_THUNK_OFFSET 0x01e0u
+#define XXEMUL_DOS_INT67_THUNK_OFFSET 0x01f0u /* LIM EMS handler entry (INT 67h). */
+#define XXEMUL_DOS_XMS_INT_THUNK_OFFSET 0x01f8u /* INT 6Bh IRET stub the XMS entry uses. */
+#define XXEMUL_DOS_XMS_ENTRY_OFFSET 0x01fcu     /* XMS driver far-call entry: int 6Bh; retf. */
+#define XXEMUL_DOS_XMS_VECTOR 0x6bu
 /* 16-byte VGA static functionality table in the ROM segment (past the thunks),
  * returned by INT 10h AH=1Bh so a guest's VGA path reads valid capabilities. */
 #define XXEMUL_DOS_VGA_FUNC_TABLE_OFFSET 0x0200u
@@ -211,6 +215,42 @@ typedef struct xxemul_dos_sb {
     uint8_t test_reg;         /* Last byte written with the DSP write-test command. */
 } xxemul_dos_sb;
 
+/* LIM EMS 4.0 expanded memory (INT 67h): a backing pool paged through a 64 KiB
+ * frame (four 16 KiB physical pages). Allocated lazily on first use. */
+#define XXEMUL_EMS_TOTAL_PAGES 256u   /* 256 * 16 KiB = 4 MiB of expanded memory. */
+#define XXEMUL_EMS_HANDLES 256u
+#define XXEMUL_EMS_PAGE_SIZE 0x4000u
+typedef struct xxemul_dos_ems {
+    uint8_t *mem;                 /* total_pages * 16 KiB, or NULL until first alloc. */
+    uint16_t frame_seg;           /* Page-frame segment (default 0xE000). */
+    int32_t phys_page[4];         /* Global EMS page mapped into each frame slot, -1 = none. */
+    int32_t saved_phys[4];        /* Page map saved by fn 47h, restored by fn 48h. */
+    uint8_t page_owner[XXEMUL_EMS_TOTAL_PAGES]; /* 0 = free, else handle index + 1. */
+    struct { uint8_t used; uint16_t base; uint16_t count; } handle[XXEMUL_EMS_HANDLES];
+} xxemul_dos_ems;
+
+/* XMS 3.0 (HIMEM) extended-memory blocks, reached by far-calling the driver
+ * entry returned by INT 2Fh AX=4310h. Each EMB has its own heap backing. */
+#define XXEMUL_XMS_HANDLES 64u
+typedef struct xxemul_dos_xms {
+    uint8_t a20;              /* A20 gate state (global/local collapsed to one flag). */
+    uint8_t hma_allocated;    /* INT 2Fh HMA (fn 01h) claimed. */
+    struct { uint8_t used; uint16_t lock; uint32_t size_kb; uint8_t *mem; } handle[XXEMUL_XMS_HANDLES];
+} xxemul_dos_xms;
+
+/* AdLib / OPL2 (base 0x388) and OPL3 (dual bank). A full register file plus the
+ * two timers and status byte needed for driver detection; a sound sink can read
+ * `regs` to synthesize the nine (OPL2) or eighteen (OPL3) FM channels. */
+typedef struct xxemul_dos_opl {
+    uint8_t enabled;          /* 1 = respond on 0x388/0x389 (+ SB FM aliases). */
+    uint8_t opl3;             /* 1 once the OPL3 enable bit (reg 0x105) is set. */
+    uint8_t addr[2];          /* Latched register index per bank (0x388, 0x38A). */
+    uint8_t regs[2][256];     /* Register file, bank 0 and bank 1. */
+    uint8_t status;           /* Status: bit7 IRQ, bit6 timer1, bit5 timer2. */
+    uint8_t t1_running, t2_running, t1_mask, t2_mask;
+    uint32_t t1_accum, t2_accum; /* Elapsed PIT clocks toward the next overflow. */
+} xxemul_dos_opl;
+
 typedef struct xxemul_vga_attribute {
     uint8_t registers[0x15];
     uint8_t address, data_phase;
@@ -285,6 +325,17 @@ struct xxemul {
     xx_io_device *dos_floppy[2];
     uint8_t exit_code;
     uint8_t video_mode;
+    uint16_t dos_vbe_mode;   /* Current VESA VBE mode (0 = none/VGA), set by INT 10h AX=4F02. */
+    uint16_t dos_vbe_bank;   /* Current VBE window-A bank (AX=4F05). */
+    uint8_t dos_cdrom_drives; /* MSCDEX CD-ROM drive count (0 = none mounted). */
+    uint8_t dos_cdrom_first;  /* First CD-ROM drive letter index (0 = A:). */
+    uint8_t dos_cmos_index;   /* Selected CMOS/RTC register (port 0x70). */
+    uint8_t dos_cmos_init;    /* CMOS RAM seeded flag. */
+    uint8_t dos_cmos_ram[128];/* CMOS RAM + RTC status registers. */
+    uint32_t dos_rtc_accum;   /* PIT-clock accumulator for the RTC periodic IRQ8. */
+    uint8_t dos_irq8_pending; /* RTC (IRQ8, slave IRQ0) request latched, awaiting delivery. */
+    uint8_t dos_irq8_in_service; /* IRQ8 handler running (cleared on slave EOI). */
+    int dos_rtc_last_sec;     /* Last RTC second seen, for once-per-second update/alarm flags (-1 = unset). */
     xxemul_vga_planar *vga_planar;
     xxemul_vga_attribute vga_attribute;
     xxemul_vga_dac vga_dac;
@@ -301,6 +352,9 @@ struct xxemul {
     xxemul_dos_mouse dos_mouse;
     xxemul_dos_joystick dos_joystick;
     xxemul_dos_sb dos_sb;
+    xxemul_dos_opl dos_opl;
+    xxemul_dos_ems *dos_ems; /* LIM EMS state, allocated on first INT 67h use. */
+    xxemul_dos_xms *dos_xms; /* XMS/HIMEM state, allocated on first XMS call. */
     xxemul_machine_profile machine_profile; /* Virtual hardware the guest probes (video/RAM/fixed disks). */
     int64_t clock_epoch;     /* Guest Unix seconds at timer tick 0, when clock_mode != HOST. */
     uint8_t clock_mode;      /* xxemul_clock_mode: HOST / VIRTUAL / FROZEN. */
@@ -309,6 +363,7 @@ struct xxemul {
     uint8_t parallel_ports;  /* Number of LPT ports the guest sees (default 1). */
     uint8_t echo_serial;     /* Echo COM output to the stdout stream. */
     uint8_t echo_parallel;   /* Echo LPT output to the stdout stream. */
+    void *dos_printer_file;  /* Open FILE* capturing LPT output to a file, or NULL. */
     xxemul_dos_uart uart[4]; /* 8250 state per COM port. */
     xxemul_dos_output_callback output_callback;
     void *output_context;
@@ -568,6 +623,12 @@ int xxemul_dos_gameport_in(xxemul *emulator, uint16_t port, uint8_t *value);
 int xxemul_dos_gameport_out(xxemul *emulator, uint16_t port, uint8_t value);
 int xxemul_dos_sb_in(xxemul *emulator, uint16_t port, uint8_t *value);
 int xxemul_dos_sb_out(xxemul *emulator, uint16_t port, uint8_t value);
+int xxemul_dos_opl_in(xxemul *emulator, uint16_t port, uint8_t *value);
+int xxemul_dos_opl_out(xxemul *emulator, uint16_t port, uint8_t value);
+void xxemul_dos_opl_advance(xxemul *emulator, uint32_t pit_clocks);
+int xxemul_dos_cmos_in(xxemul *emulator, uint16_t port, uint8_t *out);
+int xxemul_dos_cmos_out(xxemul *emulator, uint16_t port, uint8_t value);
+void xxemul_dos_rtc_advance(xxemul *emulator, uint32_t pit_clocks);
 /* 8250 UART at a COM base (3F8/2F8/3E8/2E8). Returns nonzero when handled. */
 int xxemul_dos_uart_in(xxemul *emulator, uint16_t port, uint8_t *value);
 int xxemul_dos_uart_out(xxemul *emulator, uint16_t port, uint8_t value);
@@ -634,6 +695,7 @@ int xxemul_vga_port_in(xxemul *emulator, uint16_t port, uint8_t *value);
 int xxemul_vga_port_out(xxemul *emulator, uint16_t port, uint8_t value);
 /* Deliver guest console bytes to the stream callback; returns 0 when none. */
 int xxemul_emit_output(xxemul *emulator, int stream, const void *bytes, size_t size);
+void xxemul_dos_printer_byte(xxemul *emulator, uint8_t byte);
 
 xxemul *xxemul_load_os2_lx(const uint8_t *image, size_t image_size, xx_io_device *io, xxemul_status *status);
 

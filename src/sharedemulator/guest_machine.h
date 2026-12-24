@@ -131,6 +131,7 @@ typedef struct guest_options {
     uint32_t volume_serial;   /* 32-bit volume serial, when set. */
     uint64_t disk_bytes;      /* 0 = report real capacity; else a fixed, all-free disk. */
     int echo_printer;         /* Echo LPT (INT 17h) output to stdout. */
+    const char *printer_file; /* If set, capture LPT output to this file. */
     int enable_audio;
     int video_adapter_set;    /* Nonzero when video_adapter overrides the machine profile. */
     int video_adapter;        /* xxemul_video_adapter reported to the guest, when set. */

@@ -10,6 +10,7 @@
 #include "platforms/win16/xxemul_win16.h"
 
 #include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -25,6 +26,27 @@ int xxemul_emit_output(xxemul *emulator, int stream, const void *bytes, size_t s
     if (emulator == NULL || emulator->stream_output == NULL) return 0;
     emulator->stream_output(emulator->stream_output_context, stream, bytes, size);
     return 1;
+}
+
+/* Route one LPT byte to the capture file when set, otherwise to the stdout echo. */
+void xxemul_dos_printer_byte(xxemul *emulator, uint8_t byte)
+{
+    if (emulator == NULL) return;
+    if (emulator->dos_printer_file != NULL) {
+        fputc((int)byte, (FILE *)emulator->dos_printer_file);
+        fflush((FILE *)emulator->dos_printer_file);
+        return;
+    }
+    if (emulator->echo_parallel) xxemul_emit_output(emulator, 1, &byte, 1u);
+}
+
+int xxemul_set_printer_file(xxemul *emulator, const char *path)
+{
+    if (emulator == NULL) return 1;
+    if (emulator->dos_printer_file != NULL) { fclose((FILE *)emulator->dos_printer_file); emulator->dos_printer_file = NULL; }
+    if (path == NULL) return 0;
+    emulator->dos_printer_file = (void *)fopen(path, "wb");
+    return emulator->dos_printer_file != NULL ? 0 : 1;
 }
 
 static int xxemul_region_contains(const xxemul *emulator, uint64_t address, size_t size, size_t *offset)
@@ -309,6 +331,9 @@ void xxemul_destroy(xxemul *emulator)
         xxemul_dos_files_stop(emulator);
         for (size_t i = 0; i < 2u; ++i) if (emulator->dos_floppy[i]) xx_io_close(emulator->dos_floppy[i]);
     }
+    if (emulator->dos_printer_file) { fclose((FILE *)emulator->dos_printer_file); emulator->dos_printer_file = NULL; }
+    if (emulator->dos_ems) { free(emulator->dos_ems->mem); free(emulator->dos_ems); }
+    if (emulator->dos_xms) { size_t hi; for (hi = 0; hi < XXEMUL_XMS_HANDLES; ++hi) free(emulator->dos_xms->handle[hi].mem); free(emulator->dos_xms); }
     xx_mem_free(emulator->audio);
     xx_mem_free(emulator->vga_planar);
     xx_mem_free(emulator->x86_decode_cache);
@@ -1205,6 +1230,20 @@ unsigned xxemul_serial_modem_status(const xxemul *emulator, unsigned port)
 {
     if (!emulator || port >= 4u || port >= emulator->serial_ports) return 0u;
     return emulator->uart[port].msr;
+}
+
+unsigned xxemul_serial_modem_output(const xxemul *emulator, unsigned port)
+{
+    if (!emulator || port >= 4u || port >= emulator->serial_ports) return 0u;
+    return emulator->uart[port].mcr & 0x0Fu;
+}
+
+unsigned xxemul_serial_baud(const xxemul *emulator, unsigned port)
+{
+    unsigned divisor;
+    if (!emulator || port >= 4u || port >= emulator->serial_ports) return 0u;
+    divisor = (unsigned)emulator->uart[port].dll | ((unsigned)emulator->uart[port].dlm << 8u);
+    return divisor ? (115200u / divisor) : 0u;
 }
 
 void xxemul_serial_modem_input(xxemul *emulator, unsigned port, unsigned levels)

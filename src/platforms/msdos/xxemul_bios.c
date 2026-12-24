@@ -68,6 +68,21 @@ void xxemul_bios_initialize_vectors(xxemul *emulator)
     bios_iret_vector(memory, 0x14u, XXEMUL_DOS_INT14_THUNK_OFFSET);
     bios_iret_vector(memory, 0x17u, XXEMUL_DOS_INT17_THUNK_OFFSET);
     bios_iret_vector(memory, 0x1au, XXEMUL_DOS_INT1A_THUNK_OFFSET);
+    /* LIM EMS: install the INT 67h handler and the "EMMXXXX0" driver-name
+     * signature at the handler segment's offset 0Ah, which programs read to
+     * confirm an Expanded Memory Manager is present. */
+    bios_iret_vector(memory, 0x67u, XXEMUL_DOS_INT67_THUNK_OFFSET);
+    memcpy(memory + (XXEMUL_DOS_ROM_SEGMENT << 4u) + 0x0au, "EMMXXXX0", 8u);
+    /* XMS/HIMEM: a far-callable driver entry (INT 6Bh; RETF) plus the IRET stub
+     * that routes INT 6Bh into the XMS handler. INT 2Fh AX=4310h hands the guest
+     * a far pointer to the entry. */
+    bios_iret_vector(memory, XXEMUL_DOS_XMS_VECTOR, XXEMUL_DOS_XMS_INT_THUNK_OFFSET);
+    {
+        uint8_t *rom = memory + (XXEMUL_DOS_ROM_SEGMENT << 4u);
+        rom[XXEMUL_DOS_XMS_ENTRY_OFFSET + 0u] = 0xcdu; /* int */
+        rom[XXEMUL_DOS_XMS_ENTRY_OFFSET + 1u] = XXEMUL_DOS_XMS_VECTOR;
+        rom[XXEMUL_DOS_XMS_ENTRY_OFFSET + 2u] = 0xcbu; /* retf */
+    }
     /* VGA static functionality table (INT 10h AH=1Bh offset 00h points here):
      * mode-support bitmaps, scan lines (200/350/400), char blocks and capability
      * flags a real VGA BIOS reports, so a guest's VGA path reads valid data. */
@@ -78,8 +93,10 @@ void xxemul_bios_initialize_vectors(xxemul *emulator)
         memcpy(memory + (XXEMUL_DOS_ROM_SEGMENT << 4u) + XXEMUL_DOS_VGA_FUNC_TABLE_OFFSET,
                vga_func_table, sizeof(vga_func_table));
     }
-    /* Match the ROM default for the unused software vectors above EMS. */
+    /* Match the ROM default for the unused software vectors above EMS, but keep
+     * the XMS dispatch vector (6Bh) installed above. */
     for (unsigned vector = 0x68u; vector <= 0x6fu; ++vector) {
+        if (vector == XXEMUL_DOS_XMS_VECTOR) continue;
         bios_iret_vector(memory, vector, 0x1060u);
     }
     memory[(XXEMUL_DOS_ROM_SEGMENT << 4u) + XXEMUL_BIOS_RESET_STUB_OFFSET] = 0xf4u;
@@ -145,6 +162,9 @@ void xxemul_bios_advance_clock(xxemul *emulator)
 {
     if (!emulator->dos_mode || emulator->region_address != 0u || emulator->region_size <= 0x470u) return;
     xxemul_pit0 *timer = &emulator->dos_pit0;
+    /* The AdLib/OPL timers run off the same PIT clock, independent of PIT0. */
+    xxemul_dos_opl_advance(emulator, xxemul_dos_clock_quantum(emulator));
+    xxemul_dos_rtc_advance(emulator, xxemul_dos_clock_quantum(emulator));
     if (!timer->clocks_left) return; /* Awaiting the complete initial count. */
     uint32_t clocks = xxemul_dos_clock_quantum(emulator);
     while (clocks >= timer->clocks_left) {
@@ -242,6 +262,12 @@ static uint8_t xxemul_bios_ah(const xxemul *emulator)
 static void xxemul_bios_set_ax(xxemul *emulator, uint16_t value)
 {
     xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, value);
+}
+static void xxemul_bios_set_ah(xxemul *emulator, uint8_t value);
+static void xxemul_bios_set_bl(xxemul *emulator, uint8_t value)
+{
+    emulator->x86.gpr[XXEMUL_X86_RBX] =
+        (emulator->x86.gpr[XXEMUL_X86_RBX] & ~UINT64_C(0xff)) | (uint64_t)value;
 }
 
 static xxemul_status xxemul_bios_video(xxemul *emulator)
@@ -443,6 +469,94 @@ static xxemul_status xxemul_bios_video(xxemul *emulator)
              * correctly, avoiding a regression on games that already worked. */
             return XXEMUL_STATUS_OK;
         }
+        case 0x4fu: { /* VESA VBE. */
+            static const struct { uint16_t mode, w, h; uint8_t bpp; } vbe_modes[] = {
+                {0x100u, 640u, 400u, 8u}, {0x101u, 640u, 480u, 8u},
+                {0x103u, 800u, 600u, 8u}, {0x105u, 1024u, 768u, 8u},
+                {0x110u, 640u, 480u, 15u}, {0x111u, 640u, 480u, 16u},
+                {0x113u, 800u, 600u, 15u}, {0x114u, 800u, 600u, 16u},
+            };
+            unsigned subfn = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
+            uint64_t at = xxemul_dos_physical(emulator, emulator->x86.segment[XXEMUL_X86_ES],
+                                              (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDI]);
+            switch (subfn) {
+                case 0x00u: { /* Get controller info -> 512-byte VbeInfoBlock at ES:DI. */
+                    uint16_t di = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDI];
+                    uint16_t es = emulator->x86.segment[XXEMUL_X86_ES];
+                    if (at + 512u > emulator->region_size) { xxemul_bios_set_ax(emulator, 0x014fu); return XXEMUL_STATUS_OK; }
+                    uint8_t *b = &emulator->region_data[at];
+                    unsigned i, list = 0x100u, oem = 0x80u; /* list and OEM string live inside the block */
+                    for (i = 0u; i < 512u; ++i) b[i] = 0u;
+                    memcpy(b, "VESA", 4u);                  /* signature */
+                    b[4] = 0x00u; b[5] = 0x02u;             /* VBE 2.0 */
+                    b[6] = (uint8_t)(di + oem); b[7] = (uint8_t)((di + oem) >> 8u); b[8] = (uint8_t)es; b[9] = (uint8_t)(es >> 8u); /* OemStringPtr */
+                    b[0x0eu] = (uint8_t)(di + list); b[0x0fu] = (uint8_t)((di + list) >> 8u); b[0x10u] = (uint8_t)es; b[0x11u] = (uint8_t)(es >> 8u); /* VideoModePtr */
+                    b[0x12u] = 0x40u; b[0x13u] = 0x00u;     /* TotalMemory = 0x40 * 64 KiB = 4 MiB */
+                    memcpy(b + oem, "xxemul VBE", 11u);
+                    for (i = 0u; i < sizeof vbe_modes / sizeof vbe_modes[0]; ++i) {
+                        b[list + i * 2u] = (uint8_t)vbe_modes[i].mode;
+                        b[list + i * 2u + 1u] = (uint8_t)(vbe_modes[i].mode >> 8u);
+                    }
+                    b[list + i * 2u] = 0xffu; b[list + i * 2u + 1u] = 0xffu; /* terminator */
+                    xxemul_bios_set_ax(emulator, 0x004fu);
+                    return XXEMUL_STATUS_OK;
+                }
+                case 0x01u: { /* Get mode info -> 256-byte ModeInfoBlock at ES:DI for mode CX. */
+                    uint16_t mode = (uint16_t)(emulator->x86.gpr[XXEMUL_X86_RCX] & 0x1ffu);
+                    unsigned i; const uint8_t *found = NULL; uint16_t w = 0u, h = 0u; uint8_t bpp = 0u;
+                    for (i = 0u; i < sizeof vbe_modes / sizeof vbe_modes[0]; ++i)
+                        if (vbe_modes[i].mode == mode) { w = vbe_modes[i].w; h = vbe_modes[i].h; bpp = vbe_modes[i].bpp; found = (const uint8_t *)1; break; }
+                    if (!found || at + 256u > emulator->region_size) { xxemul_bios_set_ax(emulator, 0x014fu); return XXEMUL_STATUS_OK; }
+                    {
+                        uint8_t *b = &emulator->region_data[at];
+                        uint32_t pitch = (uint32_t)w * ((bpp + 7u) / 8u);
+                        for (i = 0u; i < 256u; ++i) b[i] = 0u;
+                        b[0] = 0x9bu; b[1] = 0x00u;         /* attrs: supported|color|graphics|not-VGA-compat (windowed) */
+                        b[2] = 0x07u; b[3] = 0x00u;         /* WinA readable/writable/relocatable */
+                        b[4] = 0x40u; b[5] = 0x00u;         /* granularity 64 KiB */
+                        b[6] = 0x40u; b[7] = 0x00u;         /* window size 64 KiB */
+                        b[8] = 0x00u; b[9] = 0xa0u;         /* WinA segment 0xA000 */
+                        b[0x10u] = (uint8_t)pitch; b[0x11u] = (uint8_t)(pitch >> 8u); /* BytesPerScanLine */
+                        b[0x12u] = (uint8_t)w; b[0x13u] = (uint8_t)(w >> 8u);
+                        b[0x14u] = (uint8_t)h; b[0x15u] = (uint8_t)(h >> 8u);
+                        b[0x16u] = 8u; b[0x17u] = 16u;      /* char cell */
+                        b[0x18u] = 1u;                      /* planes */
+                        b[0x19u] = bpp;
+                        b[0x1au] = 1u;                      /* banks */
+                        b[0x1bu] = (bpp <= 8u) ? 4u : 6u;   /* memory model: packed / direct color */
+                        b[0x1cu] = 0x40u;                   /* bank size 64 KiB */
+                        b[0x1du] = 1u;                      /* image pages */
+                        if (bpp == 15u) { b[0x1fu] = 5u; b[0x20u] = 10u; b[0x21u] = 5u; b[0x22u] = 5u; b[0x23u] = 5u; b[0x24u] = 0u; b[0x25u] = 1u; b[0x26u] = 15u; }
+                        else if (bpp == 16u) { b[0x1fu] = 5u; b[0x20u] = 11u; b[0x21u] = 6u; b[0x22u] = 5u; b[0x23u] = 5u; b[0x24u] = 0u; b[0x25u] = 5u; b[0x26u] = 0u; }
+                        xxemul_bios_set_ax(emulator, 0x004fu);
+                    }
+                    return XXEMUL_STATUS_OK;
+                }
+                case 0x02u: { /* Set mode (BX; bit14 = LFB, bit15 = no clear). */
+                    uint16_t mode = (uint16_t)(emulator->x86.gpr[XXEMUL_X86_RBX] & 0x1ffu);
+                    unsigned i; int ok = 0;
+                    for (i = 0u; i < sizeof vbe_modes / sizeof vbe_modes[0]; ++i)
+                        if (vbe_modes[i].mode == mode) { ok = 1; break; }
+                    if (ok) { emulator->dos_vbe_mode = mode; emulator->dos_vbe_bank = 0u; }
+                    xxemul_bios_set_ax(emulator, (uint16_t)(ok ? 0x004fu : 0x014fu));
+                    return XXEMUL_STATUS_OK;
+                }
+                case 0x03u: /* Get current mode. */
+                    xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, emulator->dos_vbe_mode);
+                    xxemul_bios_set_ax(emulator, 0x004fu);
+                    return XXEMUL_STATUS_OK;
+                case 0x05u: /* Window control: BH=0 set / BH=1 get window A (DX = bank). */
+                    if ((uint8_t)(emulator->x86.gpr[XXEMUL_X86_RBX] >> 8u) == 0u)
+                        emulator->dos_vbe_bank = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
+                    else
+                        xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, emulator->dos_vbe_bank);
+                    xxemul_bios_set_ax(emulator, 0x004fu);
+                    return XXEMUL_STATUS_OK;
+                default:
+                    xxemul_bios_set_ax(emulator, 0x004fu); /* Report success for unmodelled VBE calls. */
+                    return XXEMUL_STATUS_OK;
+            }
+        }
         default:
             /* Unknown video sub-function: ignore silently. */
             return XXEMUL_STATUS_OK;
@@ -488,6 +602,259 @@ static xxemul_status xxemul_bios_keyboard(xxemul *emulator)
     }
 }
 
+/* ---- LIM EMS 4.0 expanded memory (INT 67h) ------------------------------- */
+
+/* Copy the frame slot back to its EMS page, then window a new page into it. */
+static void xxemul_ems_window(xxemul *emulator, unsigned slot, int32_t global_page)
+{
+    xxemul_dos_ems *ems = emulator->dos_ems;
+    uint64_t frame = (uint64_t)ems->frame_seg * 16u + (uint64_t)slot * XXEMUL_EMS_PAGE_SIZE;
+    if (frame + XXEMUL_EMS_PAGE_SIZE > emulator->region_size) return;
+    if (ems->phys_page[slot] == global_page) return;
+    if (ems->phys_page[slot] >= 0)
+        memcpy(ems->mem + (size_t)ems->phys_page[slot] * XXEMUL_EMS_PAGE_SIZE,
+               emulator->region_data + frame, XXEMUL_EMS_PAGE_SIZE);
+    if (global_page >= 0)
+        memcpy(emulator->region_data + frame,
+               ems->mem + (size_t)global_page * XXEMUL_EMS_PAGE_SIZE, XXEMUL_EMS_PAGE_SIZE);
+    ems->phys_page[slot] = global_page;
+}
+
+static uint16_t xxemul_ems_free_pages(const xxemul_dos_ems *ems)
+{
+    uint16_t free = 0u, i;
+    for (i = 0u; i < XXEMUL_EMS_TOTAL_PAGES; ++i) if (!ems->page_owner[i]) ++free;
+    return free;
+}
+
+static xxemul_status xxemul_bios_ems(xxemul *emulator)
+{
+    uint8_t function = xxemul_bios_ah(emulator);
+    xxemul_dos_ems *ems = emulator->dos_ems;
+    unsigned i;
+    if (!ems) {
+        ems = (xxemul_dos_ems *)calloc(1u, sizeof(*ems));
+        if (!ems) { xxemul_bios_set_ax(emulator, 0x8800u); return XXEMUL_STATUS_OK; } /* software error */
+        ems->mem = (uint8_t *)calloc(XXEMUL_EMS_TOTAL_PAGES, XXEMUL_EMS_PAGE_SIZE);
+        if (!ems->mem) { free(ems); xxemul_bios_set_ax(emulator, 0x8800u); return XXEMUL_STATUS_OK; }
+        ems->frame_seg = 0xe000u;
+        for (i = 0u; i < 4u; ++i) { ems->phys_page[i] = -1; ems->saved_phys[i] = -1; }
+        emulator->dos_ems = ems;
+    }
+    switch (function) {
+        case 0x40u: xxemul_bios_set_ah(emulator, 0u); return XXEMUL_STATUS_OK; /* status OK */
+        case 0x41u: /* page frame segment */
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, ems->frame_seg);
+            xxemul_bios_set_ah(emulator, 0u);
+            return XXEMUL_STATUS_OK;
+        case 0x42u: /* unallocated + total pages */
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, xxemul_ems_free_pages(ems));
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, (uint16_t)XXEMUL_EMS_TOTAL_PAGES);
+            xxemul_bios_set_ah(emulator, 0u);
+            return XXEMUL_STATUS_OK;
+        case 0x43u: { /* allocate BX pages, contiguous first-fit; return handle in DX */
+            uint16_t want = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX];
+            unsigned h, run, start = 0u;
+            if (want == 0u) { xxemul_bios_set_ah(emulator, 0x89u); return XXEMUL_STATUS_OK; } /* zero pages */
+            for (h = 1u; h < XXEMUL_EMS_HANDLES; ++h) if (!ems->handle[h].used) break;
+            if (h >= XXEMUL_EMS_HANDLES) { xxemul_bios_set_ah(emulator, 0x85u); return XXEMUL_STATUS_OK; } /* no handles */
+            run = 0u;
+            for (i = 0u; i < XXEMUL_EMS_TOTAL_PAGES; ++i) {
+                if (ems->page_owner[i]) { run = 0u; continue; }
+                if (run == 0u) start = i;
+                if (++run == want) break;
+            }
+            if (run < want) { xxemul_bios_set_ah(emulator, 0x88u); return XXEMUL_STATUS_OK; } /* not enough pages */
+            for (i = 0u; i < want; ++i) ems->page_owner[start + i] = (uint8_t)h;
+            ems->handle[h].used = 1u; ems->handle[h].base = (uint16_t)start; ems->handle[h].count = want;
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, (uint16_t)h);
+            xxemul_bios_set_ah(emulator, 0u);
+            return XXEMUL_STATUS_OK;
+        }
+        case 0x44u: { /* map logical page BX of handle DX into physical slot AL */
+            uint8_t slot = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
+            uint16_t logical = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX];
+            uint16_t h = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
+            if (slot >= 4u) { xxemul_bios_set_ah(emulator, 0x8bu); return XXEMUL_STATUS_OK; } /* bad slot */
+            if (h == 0u || h >= XXEMUL_EMS_HANDLES || !ems->handle[h].used) { xxemul_bios_set_ah(emulator, 0x83u); return XXEMUL_STATUS_OK; }
+            if (logical == 0xffffu) { xxemul_ems_window(emulator, slot, -1); xxemul_bios_set_ah(emulator, 0u); return XXEMUL_STATUS_OK; } /* unmap */
+            if (logical >= ems->handle[h].count) { xxemul_bios_set_ah(emulator, 0x8au); return XXEMUL_STATUS_OK; } /* bad logical page */
+            xxemul_ems_window(emulator, slot, (int32_t)(ems->handle[h].base + logical));
+            xxemul_bios_set_ah(emulator, 0u);
+            return XXEMUL_STATUS_OK;
+        }
+        case 0x45u: { /* free handle DX */
+            uint16_t h = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
+            if (h == 0u || h >= XXEMUL_EMS_HANDLES || !ems->handle[h].used) { xxemul_bios_set_ah(emulator, 0x83u); return XXEMUL_STATUS_OK; }
+            for (i = 0u; i < 4u; ++i) if (ems->phys_page[i] >= ems->handle[h].base && ems->phys_page[i] < ems->handle[h].base + ems->handle[h].count) ems->phys_page[i] = -1;
+            for (i = 0u; i < ems->handle[h].count; ++i) ems->page_owner[ems->handle[h].base + i] = 0u;
+            ems->handle[h].used = 0u; ems->handle[h].count = 0u;
+            xxemul_bios_set_ah(emulator, 0u);
+            return XXEMUL_STATUS_OK;
+        }
+        case 0x46u: /* EMM version 4.0 */
+            xxemul_bios_set_ax(emulator, 0x0040u);
+            return XXEMUL_STATUS_OK;
+        case 0x47u: for (i = 0u; i < 4u; ++i) ems->saved_phys[i] = ems->phys_page[i]; xxemul_bios_set_ah(emulator, 0u); return XXEMUL_STATUS_OK;
+        case 0x48u: for (i = 0u; i < 4u; ++i) if (ems->saved_phys[i] != ems->phys_page[i]) xxemul_ems_window(emulator, i, ems->saved_phys[i]); xxemul_bios_set_ah(emulator, 0u); return XXEMUL_STATUS_OK;
+        case 0x4bu: { /* number of open handles */
+            uint16_t count = 0u;
+            for (i = 1u; i < XXEMUL_EMS_HANDLES; ++i) if (ems->handle[i].used) ++count;
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, count);
+            xxemul_bios_set_ah(emulator, 0u);
+            return XXEMUL_STATUS_OK;
+        }
+        case 0x4cu: { /* pages owned by handle DX */
+            uint16_t h = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
+            if (h == 0u || h >= XXEMUL_EMS_HANDLES || !ems->handle[h].used) { xxemul_bios_set_ah(emulator, 0x83u); return XXEMUL_STATUS_OK; }
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, ems->handle[h].count);
+            xxemul_bios_set_ah(emulator, 0u);
+            return XXEMUL_STATUS_OK;
+        }
+        case 0x51u: { /* reallocate handle DX to BX pages (only shrink or same, for the model) */
+            uint16_t h = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
+            uint16_t want = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX];
+            if (h == 0u || h >= XXEMUL_EMS_HANDLES || !ems->handle[h].used) { xxemul_bios_set_ah(emulator, 0x83u); return XXEMUL_STATUS_OK; }
+            if (want <= ems->handle[h].count) {
+                for (i = want; i < ems->handle[h].count; ++i) ems->page_owner[ems->handle[h].base + i] = 0u;
+                ems->handle[h].count = want;
+            } else {
+                /* Grow only if the pages immediately after the run are free. */
+                uint16_t extra = (uint16_t)(want - ems->handle[h].count), base = ems->handle[h].base;
+                for (i = 0u; i < extra; ++i) if (base + ems->handle[h].count + i >= XXEMUL_EMS_TOTAL_PAGES || ems->page_owner[base + ems->handle[h].count + i]) { xxemul_bios_set_ah(emulator, 0x88u); return XXEMUL_STATUS_OK; }
+                for (i = 0u; i < extra; ++i) ems->page_owner[base + ems->handle[h].count + i] = (uint8_t)h;
+                ems->handle[h].count = want;
+            }
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, ems->handle[h].count);
+            xxemul_bios_set_ah(emulator, 0u);
+            return XXEMUL_STATUS_OK;
+        }
+        default:
+            xxemul_bios_set_ah(emulator, 0u); /* Report success for unmodelled EMS calls. */
+            return XXEMUL_STATUS_OK;
+    }
+}
+
+/* ---- XMS 3.0 (HIMEM) extended memory ------------------------------------- */
+
+static uint32_t xxemul_xms_free_kb(const xxemul_dos_xms *xms)
+{
+    uint32_t used = 0u, i;
+    for (i = 0u; i < XXEMUL_XMS_HANDLES; ++i) if (xms->handle[i].used) used += xms->handle[i].size_kb;
+    return (used >= 0x10000u) ? 0u : (0x10000u - used); /* model a 64 MiB pool */
+}
+
+static xxemul_status xxemul_bios_xms(xxemul *emulator)
+{
+    uint8_t function = xxemul_bios_ah(emulator);
+    xxemul_dos_xms *xms = emulator->dos_xms;
+    unsigned i;
+    if (!xms) {
+        xms = (xxemul_dos_xms *)calloc(1u, sizeof(*xms));
+        if (!xms) { xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 0u); xxemul_bios_set_bl(emulator, 0x80u); return XXEMUL_STATUS_OK; }
+        xms->a20 = 0u;
+        emulator->dos_xms = xms;
+    }
+    switch (function) {
+        case 0x00u: /* get version: AX=3.0 BCD, BX=driver rev, DX=1 (HMA present) */
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 0x0300u);
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, 0x0300u);
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, 1u);
+            return XXEMUL_STATUS_OK;
+        case 0x01u: /* request HMA */
+            if (xms->hma_allocated) { xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 0u); xxemul_bios_set_bl(emulator, 0x91u); return XXEMUL_STATUS_OK; }
+            xms->hma_allocated = 1u; xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 1u); return XXEMUL_STATUS_OK;
+        case 0x02u: /* release HMA */
+            xms->hma_allocated = 0u; xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 1u); return XXEMUL_STATUS_OK;
+        case 0x03u: case 0x05u: xms->a20 = 1u; xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 1u); return XXEMUL_STATUS_OK; /* enable A20 */
+        case 0x04u: case 0x06u: xms->a20 = 0u; xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 1u); return XXEMUL_STATUS_OK; /* disable A20 */
+        case 0x07u: xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, xms->a20 ? 1u : 0u); xxemul_bios_set_bl(emulator, 0u); return XXEMUL_STATUS_OK; /* query A20 */
+        case 0x08u: { /* query free extended memory: AX=largest KB, DX=total KB */
+            uint32_t freek = xxemul_xms_free_kb(xms);
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, (uint16_t)(freek > 0xffffu ? 0xffffu : freek));
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, (uint16_t)(freek > 0xffffu ? 0xffffu : freek));
+            xxemul_bios_set_bl(emulator, 0u);
+            return XXEMUL_STATUS_OK;
+        }
+        case 0x09u: { /* allocate EMB of DX KB */
+            uint32_t kb = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
+            unsigned h;
+            if (kb == 0u) kb = 1u;
+            if (kb > xxemul_xms_free_kb(xms)) { xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 0u); xxemul_bios_set_bl(emulator, 0xa0u); return XXEMUL_STATUS_OK; }
+            for (h = 1u; h < XXEMUL_XMS_HANDLES; ++h) if (!xms->handle[h].used) break;
+            if (h >= XXEMUL_XMS_HANDLES) { xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 0u); xxemul_bios_set_bl(emulator, 0xa1u); return XXEMUL_STATUS_OK; }
+            xms->handle[h].mem = (uint8_t *)calloc(kb, 1024u);
+            if (!xms->handle[h].mem) { xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 0u); xxemul_bios_set_bl(emulator, 0xa0u); return XXEMUL_STATUS_OK; }
+            xms->handle[h].used = 1u; xms->handle[h].size_kb = kb; xms->handle[h].lock = 0u;
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 1u);
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, (uint16_t)h);
+            return XXEMUL_STATUS_OK;
+        }
+        case 0x0au: { /* free EMB DX */
+            uint16_t h = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
+            if (h == 0u || h >= XXEMUL_XMS_HANDLES || !xms->handle[h].used) { xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 0u); xxemul_bios_set_bl(emulator, 0xa2u); return XXEMUL_STATUS_OK; }
+            free(xms->handle[h].mem); xms->handle[h].mem = NULL; xms->handle[h].used = 0u; xms->handle[h].size_kb = 0u; xms->handle[h].lock = 0u;
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 1u);
+            return XXEMUL_STATUS_OK;
+        }
+        case 0x0bu: { /* move EMB: DS:SI -> 16-byte move descriptor */
+            uint64_t desc = xxemul_dos_physical(emulator, emulator->x86.segment[XXEMUL_X86_DS], (uint16_t)emulator->x86.gpr[XXEMUL_X86_RSI]);
+            uint8_t *d; uint32_t len; uint16_t sh, dh; uint32_t so, dpo;
+            uint8_t *src, *dst; uint64_t srcl, dstl;
+            if (desc + 16u > emulator->region_size) { xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 0u); xxemul_bios_set_bl(emulator, 0xa7u); return XXEMUL_STATUS_OK; }
+            d = &emulator->region_data[desc];
+            len = (uint32_t)d[0] | ((uint32_t)d[1] << 8) | ((uint32_t)d[2] << 16) | ((uint32_t)d[3] << 24);
+            sh = (uint16_t)(d[4] | (d[5] << 8));
+            so = (uint32_t)d[6] | ((uint32_t)d[7] << 8) | ((uint32_t)d[8] << 16) | ((uint32_t)d[9] << 24);
+            dh = (uint16_t)(d[10] | (d[11] << 8));
+            dpo = (uint32_t)d[12] | ((uint32_t)d[13] << 8) | ((uint32_t)d[14] << 16) | ((uint32_t)d[15] << 24);
+            if (len & 1u) { xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 0u); xxemul_bios_set_bl(emulator, 0xa7u); return XXEMUL_STATUS_OK; } /* length must be even */
+            if (sh == 0u) { srcl = (uint64_t)((so >> 16) & 0xffffu) * 16u + (so & 0xffffu); if (srcl + len > emulator->region_size) { xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 0u); xxemul_bios_set_bl(emulator, 0xa7u); return XXEMUL_STATUS_OK; } src = &emulator->region_data[srcl]; }
+            else { if (sh >= XXEMUL_XMS_HANDLES || !xms->handle[sh].used || so + len > xms->handle[sh].size_kb * 1024u) { xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 0u); xxemul_bios_set_bl(emulator, 0xa3u); return XXEMUL_STATUS_OK; } src = xms->handle[sh].mem + so; }
+            if (dh == 0u) { dstl = (uint64_t)((dpo >> 16) & 0xffffu) * 16u + (dpo & 0xffffu); if (dstl + len > emulator->region_size) { xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 0u); xxemul_bios_set_bl(emulator, 0xa7u); return XXEMUL_STATUS_OK; } dst = &emulator->region_data[dstl]; }
+            else { if (dh >= XXEMUL_XMS_HANDLES || !xms->handle[dh].used || dpo + len > xms->handle[dh].size_kb * 1024u) { xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 0u); xxemul_bios_set_bl(emulator, 0xa5u); return XXEMUL_STATUS_OK; } dst = xms->handle[dh].mem + dpo; }
+            memmove(dst, src, len);
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 1u);
+            return XXEMUL_STATUS_OK;
+        }
+        case 0x0cu: { /* lock EMB DX -> DX:BX = 32-bit linear (synthetic) */
+            uint16_t h = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
+            uint32_t lin;
+            if (h == 0u || h >= XXEMUL_XMS_HANDLES || !xms->handle[h].used) { xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 0u); xxemul_bios_set_bl(emulator, 0xa2u); return XXEMUL_STATUS_OK; }
+            xms->handle[h].lock++;
+            lin = 0x100000u + (uint32_t)h * 0x100000u; /* synthetic >1 MiB address, unique per handle */
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, (uint16_t)lin);
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, (uint16_t)(lin >> 16));
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 1u);
+            return XXEMUL_STATUS_OK;
+        }
+        case 0x0du: { /* unlock EMB DX */
+            uint16_t h = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
+            if (h == 0u || h >= XXEMUL_XMS_HANDLES || !xms->handle[h].used) { xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 0u); xxemul_bios_set_bl(emulator, 0xa2u); return XXEMUL_STATUS_OK; }
+            if (xms->handle[h].lock) xms->handle[h].lock--;
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 1u);
+            return XXEMUL_STATUS_OK;
+        }
+        case 0x0eu: { /* get EMB handle information */
+            uint16_t h = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
+            uint16_t frees = 0u;
+            if (h == 0u || h >= XXEMUL_XMS_HANDLES || !xms->handle[h].used) { xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 0u); xxemul_bios_set_bl(emulator, 0xa2u); return XXEMUL_STATUS_OK; }
+            for (i = 1u; i < XXEMUL_XMS_HANDLES; ++i) if (!xms->handle[i].used) ++frees;
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, (uint16_t)((xms->handle[h].lock << 8) | (frees & 0xffu)));
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, (uint16_t)xms->handle[h].size_kb);
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 1u);
+            return XXEMUL_STATUS_OK;
+        }
+        case 0x10u: case 0x11u: /* request / release UMB: no UMBs modelled */
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 0u);
+            xxemul_bios_set_bl(emulator, 0xb1u); /* no UMBs available */
+            return XXEMUL_STATUS_OK;
+        default:
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 1u); /* Report success for unmodelled XMS calls. */
+            return XXEMUL_STATUS_OK;
+    }
+}
+
 static xxemul_status xxemul_bios_multiplex(xxemul *emulator)
 {
     uint16_t function = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RAX];
@@ -510,9 +877,46 @@ static xxemul_status xxemul_bios_multiplex(xxemul *emulator)
         return XXEMUL_STATUS_OK;
     }
     if (function == 0x4300u) {
-        /* XMS installation check: AL=0 means no XMS driver. */
-        emulator->x86.gpr[XXEMUL_X86_RAX] &= ~UINT64_C(0xff);
+        /* XMS installation check: AL=0x80 means the driver is present. */
+        xxemul_bios_set_ax(emulator, 0x4380u);
         return XXEMUL_STATUS_OK;
+    }
+    if (function == 0x4310u) {
+        /* Return the far pointer to the XMS driver control function in ES:BX. */
+        emulator->x86.segment[XXEMUL_X86_ES] = XXEMUL_DOS_ROM_SEGMENT;
+        xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, XXEMUL_DOS_XMS_ENTRY_OFFSET);
+        return XXEMUL_STATUS_OK;
+    }
+    if ((function >> 8u) == 0x15u) {
+        /* MSCDEX CD-ROM extensions. Reports the manager present with
+         * dos_cdrom_drives drives (0 when no ISO is mounted); ISO-9660 file
+         * access needs a mounted image and is not modelled here. */
+        uint8_t sub = (uint8_t)function;
+        switch (sub) {
+            case 0x00u: /* installation check: BX = CD drives, CX = first drive letter */
+                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, emulator->dos_cdrom_drives);
+                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RCX, emulator->dos_cdrom_drives ? emulator->dos_cdrom_first : 0u);
+                return XXEMUL_STATUS_OK;
+            case 0x0bu: { /* drive check: CX = drive letter; AX != 0 if it is a CD */
+                uint16_t cx = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX];
+                int is_cd = emulator->dos_cdrom_drives && cx >= emulator->dos_cdrom_first && cx < (unsigned)(emulator->dos_cdrom_first + emulator->dos_cdrom_drives);
+                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, (uint16_t)(is_cd ? 1u : 0u));
+                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, 0xadadu); /* MSCDEX present signature */
+                return XXEMUL_STATUS_OK;
+            }
+            case 0x0cu: /* get MSCDEX version: BH = major, BL = minor */
+                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, 0x021eu); /* 2.30 */
+                return XXEMUL_STATUS_OK;
+            case 0x0du: { /* get CD-ROM drive letters: ES:BX buffer, one byte per drive */
+                uint64_t at = xxemul_dos_physical(emulator, emulator->x86.segment[XXEMUL_X86_ES], (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX]);
+                unsigned k;
+                for (k = 0u; k < emulator->dos_cdrom_drives && at + k < emulator->region_size; ++k)
+                    emulator->region_data[at + k] = (uint8_t)(emulator->dos_cdrom_first + k);
+                return XXEMUL_STATUS_OK;
+            }
+            default:
+                return XXEMUL_STATUS_OK;
+        }
     }
     return XXEMUL_STATUS_OK;
 }
@@ -621,9 +1025,9 @@ static xxemul_status xxemul_bios_printer(xxemul *emulator)
         xxemul_bios_set_ah(emulator, 0x01u); /* Timeout: no such printer. */
         return XXEMUL_STATUS_OK;
     }
-    if (function == 0u && emulator->echo_parallel) {
+    if (function == 0u) {
         uint8_t byte = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
-        xxemul_emit_output(emulator, 1, &byte, 1u);
+        xxemul_dos_printer_byte(emulator, byte);
     }
     /* Selected, not busy, acknowledge: ready for the next byte. */
     xxemul_bios_set_ah(emulator, 0x90u);
@@ -655,12 +1059,29 @@ static xxemul_status xxemul_bios_serial(xxemul *emulator)
                 xxemul_bios_set_ax(emulator, 0x8000u); /* Timeout, no data. */
             return XXEMUL_STATUS_OK;
         }
-        case 0u: /* Initialise. */
+        case 0u: { /* Initialise: AL = baud(7-5)/parity(4-3)/stop(2)/wordlen(1-0). */
+            static const uint16_t baud_divisor[8] = {1047u, 768u, 384u, 192u, 96u, 48u, 24u, 12u};
+            uint8_t params = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
+            xxemul_dos_uart *uart = &emulator->uart[port];
+            uint16_t divisor = baud_divisor[(params >> 5u) & 0x07u];
+            uint8_t lcr = (uint8_t)(params & 0x03u);            /* word length 5-8 bits */
+            if (params & 0x04u) lcr |= 0x04u;                   /* 2 stop bits */
+            if (params & 0x08u) lcr |= ((params & 0x10u) ? 0x18u : 0x08u); /* even : odd parity */
+            uart->dll = (uint8_t)divisor;
+            uart->dlm = (uint8_t)(divisor >> 8u);
+            uart->lcr = lcr;
+        } /* fall through to report status */
+        /* FALLTHROUGH */
         case 3u: /* Status. */
-        default:
-            /* AH = line status (transmit ready), AL = modem status (DSR+CTS). */
-            xxemul_bios_set_ax(emulator, 0x6030u);
+        default: {
+            /* AH = line status: THR+TSR empty, DR when data waiting, latched errors.
+             * AL = modem status: fed lines (MSR) or the DSR+CTS default. */
+            unsigned msr = emulator->uart[port].msr_valid ? emulator->uart[port].msr : 0x30u;
+            uint8_t lsr = (uint8_t)(0x60u | (xxemul_serial_rx_count(emulator, port) ? 0x01u : 0u)
+                                         | (emulator->uart[port].lsr_errors & 0x1Eu));
+            xxemul_bios_set_ax(emulator, (uint16_t)(((unsigned)lsr << 8u) | (msr & 0xFFu)));
             return XXEMUL_STATUS_OK;
+        }
     }
 }
 
@@ -758,7 +1179,8 @@ static xxemul_status xxemul_bios_interrupt_inner(xxemul *emulator, uint8_t vecto
             return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         case 0x2fu: return xxemul_bios_multiplex(emulator);
         case 0x31u: return xxemul_bios_dpmi(emulator);
-        case 0x67u: xxemul_bios_set_ax(emulator, 0x8f00u); return XXEMUL_STATUS_OK;
+        case 0x67u: return xxemul_bios_ems(emulator);
+        case XXEMUL_DOS_XMS_VECTOR: return xxemul_bios_xms(emulator);
         case 0x13u: return xxemul_bios_disk(emulator);
         case 0x33u: return xxemul_dos_mouse_interrupt(emulator);
         case 0x04u:

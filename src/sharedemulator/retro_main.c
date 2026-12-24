@@ -207,6 +207,7 @@ static void usage(void)
     puts("  --screen-text PATH  Save the final DOS VGA text screen as OEM bytes");
     puts("  --screenshot PATH   Save the final video frame as a 640x480 PPM image");
     puts("  --run-ms N          Stop after N ms of run time, keeping the current frame");
+    puts("  --autokey N         Inject Space/Enter every N ms (advance input-gated titles)");
 #endif
 #if defined(CX_RETRO_DOS) && !defined(CX_RETRO_GUI)
     puts("  --audio-wav PATH   Save emulated PC speaker audio as a WAV file");
@@ -221,6 +222,7 @@ static void usage(void)
     puts("  --volume-serial H  Set the 32-bit disk serial (hex)");
     puts("  --disk-free MIB  Report a fixed, all-free disk of MIB megabytes (INT 21h 36h)");
     puts("  --printer        Echo LPT output (INT 17h) to stdout");
+    puts("  --printer-file F Capture LPT output (INT 17h / PRN) to file F");
 #endif
 #if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_MACOS) || defined(CX_NATIVE_AMIGAOS) || defined(CX_RETRO_UNIVERSAL)
     puts("  --serial [LIST]  Echo COM transmit to stdout; a list (e.g. 3,4) also enables those ports");
@@ -320,6 +322,10 @@ static int start(int argc, const char *const *argv)
         }
         if (strcmp(argument, "--printer") == 0) {
             options.guest.echo_printer = 1;
+            continue;
+        }
+        if (strcmp(argument, "--printer-file") == 0) {
+            if (index < argc) options.guest.printer_file = argv[index++];
             continue;
         }
 #endif
@@ -664,6 +670,13 @@ static int start(int argc, const char *const *argv)
                 if (*count < '0' || *count > '9' || *end || errno || parsed > SIZE_MAX) goto invalid;
                 options.cycles = (size_t)parsed;
             }
+        } else if (strcmp(argument, "--autokey") == 0) {
+            char *end;
+            const char *count = argv[index++];
+            errno = 0;
+            unsigned long long parsed = strtoull(count, &end, 10);
+            if (*count < '0' || *count > '9' || *end || errno) goto invalid;
+            options.autokey_ms = (uint64_t)parsed;
         } else goto invalid;
     }
 

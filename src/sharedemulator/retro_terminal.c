@@ -467,7 +467,19 @@ int retro_terminal_run(const retro_options *options)
     uint64_t pace_slice_start = options->cycles ? retro_now_ms() : 0u;
     size_t pace_budget = options->cycles ? options->cycles * pace_slice_ms : 0u;
     uint64_t run_start_ms = options->max_ms ? retro_now_ms() : 0u;
+    uint64_t autokey_next_ms = options->autokey_ms ? retro_now_ms() + options->autokey_ms : 0u;
+    unsigned autokey_toggle = 0u;
     while (!stopped && !terminal_interrupted) {
+        if (options->autokey_ms && (state == GUEST_RUNNING || state == GUEST_WAITING) &&
+            retro_now_ms() >= autokey_next_ms) {
+            /* Inject one benign key so an input-gated title advances. Alternate
+             * Space and Enter: between them they satisfy "press any key" prompts
+             * and single-choice confirms without the destructive effect a guessed
+             * key (Esc/Q/Y) could have. Routed through the same forward-key path
+             * host input uses, so it lands in the guest's keyboard FIFO. */
+            retro_forward_key(guest, (autokey_toggle++ & 1u) ? '\r' : ' ', 0);
+            autokey_next_ms = retro_now_ms() + options->autokey_ms;
+        }
         if (options->max_ms && (state == GUEST_RUNNING || state == GUEST_WAITING) &&
             retro_now_ms() - run_start_ms >= options->max_ms) {
             /* Wall-clock limit reached: leave the loop with the guest still live so
@@ -485,10 +497,17 @@ int retro_terminal_run(const retro_options *options)
         if (state == GUEST_WAITING && eof) {
             /* Under --run-ms (headless frame grab), a title that reaches a
              * "press a key" wait has already drawn: keep it on screen until the
-             * wall-clock limit instead of aborting, so --screenshot captures it. */
-            if (options->max_ms) { retro_sleep_ms(5); continue; }
-            snprintf(error, sizeof(error), "guest is waiting for input but stdin is exhausted");
-            break;
+             * wall-clock limit instead of aborting, so --screenshot captures it.
+             * With --autokey, do NOT skip the step: fall through so the guest
+             * runs and drains the keyboard FIFO (the injected Space/Enter above),
+             * advancing past the prompt; a short sleep avoids a busy spin. */
+            if (options->max_ms) {
+                if (!options->autokey_ms) { retro_sleep_ms(5); continue; }
+                retro_sleep_ms(2);
+            } else {
+                snprintf(error, sizeof(error), "guest is waiting for input but stdin is exhausted");
+                break;
+            }
         }
         /* Fill one character per batch so long-running keyboard polls also see input. */
         int available = pending ? 1 : eof ? 0 : input_key(&input, state == GUEST_WAITING, &ascii, &scan);

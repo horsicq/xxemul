@@ -694,6 +694,8 @@ static uint8_t xxemul_x86_dos_rom_vector(uint64_t offset)
         case XXEMUL_DOS_INT14_THUNK_OFFSET: return 0x14u;
         case XXEMUL_DOS_INT17_THUNK_OFFSET: return 0x17u;
         case XXEMUL_DOS_INT1A_THUNK_OFFSET: return 0x1au;
+        case XXEMUL_DOS_INT67_THUNK_OFFSET: return 0x67u;
+        case XXEMUL_DOS_XMS_INT_THUNK_OFFSET: return XXEMUL_DOS_XMS_VECTOR;
         default: return 0u;
     }
 }
@@ -1723,6 +1725,26 @@ xxemul_status xxemul_x86_dos_dispatch_irqs(xxemul *emulator, xxemul_step_info *i
     unsigned pending = xxemul_x86_dos_pic_irr(emulator) & ~emulator->dos_pic_master_mask;
     unsigned irq;
     uint8_t serial_sink = 0u;
+
+    /* RTC periodic/alarm IRQ8 (slave IRQ0, cascaded through master IRQ2). The
+     * slave PIC has no modelled IRR; the request is latched in dos_irq8_pending. */
+    if (emulator->dos_irq8_pending && !emulator->dos_irq8_in_service && (emulator->dos_cr0 & 1u) == 0u &&
+        !(emulator->dos_pic_master_mask & 0x04u) && !(emulator->dos_pic_slave_mask & 0x01u)) {
+        uint8_t v8 = (uint8_t)(emulator->dos_pic_slave_offset + 0u);
+        uint64_t off8 = 0u, seg8 = 0u, tgt8;
+        xxemul_status s8 = xxemul_load_integer(emulator, (uint64_t)v8 * 4u, 2u, &off8);
+        if (s8 == XXEMUL_STATUS_OK) s8 = xxemul_load_integer(emulator, (uint64_t)v8 * 4u + 2u, 2u, &seg8);
+        if (s8 != XXEMUL_STATUS_OK) return s8;
+        if (!off8 && !seg8) { emulator->dos_irq8_pending = 0u; return XXEMUL_STATUS_OK; }
+        s8 = xxemul_x86_dos_fault_interrupt(emulator, v8, emulator->x86.ip, &tgt8);
+        if (s8 != XXEMUL_STATUS_OK) return s8;
+        emulator->x86.ip = tgt8;
+        emulator->dos_irq8_pending = 0u;
+        emulator->dos_irq8_in_service = 1u;
+        if (info) info->next_address = (uint64_t)emulator->dos_segments[XXEMUL_X86_CS].base + tgt8;
+        if (entered) *entered = 1;
+        return XXEMUL_STATUS_OK;
+    }
     int serial_busy = emulator->dos_irq1_in_service || emulator->dos_irq3_in_service || emulator->dos_irq4_in_service;
     if (pending & 1u) irq = 0u;
     else if ((pending & 2u) && !emulator->dos_irq1_in_service && !emulator->dos_kbc_data_ready) irq = 1u;
@@ -3769,6 +3791,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     in_result = status_cycle[emulator->dos_vga_retrace++ & 3u];
                 } else if (xxemul_dos_pit0_in(emulator, port, &value) || xxemul_dos_speaker_in(emulator, port, &value) ||
                            xxemul_dos_gameport_in(emulator, port, &value) || xxemul_dos_sb_in(emulator, port, &value) ||
+                           xxemul_dos_opl_in(emulator, port, &value) || xxemul_dos_cmos_in(emulator, port, &value) ||
                            xxemul_dos_uart_in(emulator, port, &value)) {
                     in_result = value;
                 } else if (port == 0x41u || port == 0x42u) {
@@ -3826,6 +3849,8 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     } else if (port == 0x20u) {
                         if (value & 0x20u) xxemul_x86_dos_pic_eoi(emulator, value);
                         else if ((value & 0x0au) == 0x0au) emulator->dos_pic_master_read_isr = value & 1u;
+                    } else if (port == 0xa0u && (value & 0x20u)) {
+                        emulator->dos_irq8_in_service = 0u; /* slave EOI releases the RTC IRQ */
                     }
                 } else if (port == 0x64u) {
                     if (value == 0xd0u) {
@@ -3850,6 +3875,10 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     /* Game adapter one-shots fired. */
                 } else if (xxemul_dos_sb_out(emulator, port, value)) {
                     /* Sound Blaster DSP register written. */
+                } else if (xxemul_dos_opl_out(emulator, port, value)) {
+                    /* AdLib/OPL FM register written. */
+                } else if (xxemul_dos_cmos_out(emulator, port, value)) {
+                    /* CMOS/RTC index or data register written. */
                 } else if (xxemul_dos_uart_out(emulator, port, value)) {
                     /* Serial port register written. */
                 } else if (!xxemul_dos_pit0_out(emulator, port, value)) {
