@@ -139,7 +139,13 @@ void xxemul_bios_initialize_vectors(xxemul *emulator)
     /* DOS 3.0 and later leave INT 33h at an IRET until a mouse driver loads
      * (only DOS 2 left 0000:0000). Programs call the vector to look for a
      * mouse and read AX = 0 as "no driver". */
-    if (!emulator->dos_mouse.enabled) bios_iret_vector(memory, 0x33u, XXEMUL_DOS_IRET_STUB_OFFSET);
+    if (!emulator->dos_mouse.enabled) {
+        /* The IRET of the INT 33h thunk: the native service still answers "no
+         * mouse" there, and a program that reads the code sees a lone IRET. */
+        uint8_t *thunk = memory + (XXEMUL_DOS_ROM_SEGMENT << 4u) + XXEMUL_DOS_INT33_THUNK_OFFSET;
+        thunk[0] = 0x90u;
+        bios_iret_vector(memory, 0x33u, XXEMUL_DOS_INT33_THUNK_OFFSET + 1u);
+    }
     memory[(XXEMUL_DOS_ROM_SEGMENT << 4u) + XXEMUL_BIOS_RESET_STUB_OFFSET] = 0xf4u;
     memcpy(memory + XXEMUL_BIOS_RESET_VECTOR_ADDRESS, reset_vector, sizeof(reset_vector));
 }

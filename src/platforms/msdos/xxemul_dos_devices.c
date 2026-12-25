@@ -358,8 +358,8 @@ static void reset_mouse(xxemul *emulator, int enabled)
 
 xxemul_status xxemul_dos_set_mouse_enabled(xxemul *emulator, int enabled)
 {
-    /* Without a mouse driver the vector points at an IRET (see xxemul_bios_initialize_vectors). */
-    static const uint8_t absent[4] = {XXEMUL_DOS_IRET_STUB_OFFSET & 0xffu, XXEMUL_DOS_IRET_STUB_OFFSET >> 8u, 0u, 0xf0u};
+    /* Without a mouse driver the vector points at the thunk's IRET (see xxemul_bios_initialize_vectors). */
+    static const uint8_t absent[4] = {(XXEMUL_DOS_INT33_THUNK_OFFSET + 1u) & 0xffu, (XXEMUL_DOS_INT33_THUNK_OFFSET + 1u) >> 8u, 0u, 0xf0u};
     static const uint8_t vector[4] = {XXEMUL_DOS_INT33_THUNK_OFFSET & 0xffu, XXEMUL_DOS_INT33_THUNK_OFFSET >> 8u, 0u, 0xf0u};
     uint8_t *entry;
     uint8_t *code;
