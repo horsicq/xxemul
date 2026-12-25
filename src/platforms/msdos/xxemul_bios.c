@@ -134,8 +134,12 @@ void xxemul_bios_initialize_vectors(xxemul *emulator)
      * the XMS dispatch vector (6Bh) installed above. */
     for (unsigned vector = 0x68u; vector <= 0x6fu; ++vector) {
         if (vector == XXEMUL_DOS_XMS_VECTOR) continue;
-        bios_iret_vector(memory, vector, 0x1060u);
+        bios_iret_vector(memory, vector, XXEMUL_DOS_IRET_STUB_OFFSET);
     }
+    /* DOS 3.0 and later leave INT 33h at an IRET until a mouse driver loads
+     * (only DOS 2 left 0000:0000). Programs call the vector to look for a
+     * mouse and read AX = 0 as "no driver". */
+    if (!emulator->dos_mouse.enabled) bios_iret_vector(memory, 0x33u, XXEMUL_DOS_IRET_STUB_OFFSET);
     memory[(XXEMUL_DOS_ROM_SEGMENT << 4u) + XXEMUL_BIOS_RESET_STUB_OFFSET] = 0xf4u;
     memcpy(memory + XXEMUL_BIOS_RESET_VECTOR_ADDRESS, reset_vector, sizeof(reset_vector));
 }
@@ -150,6 +154,21 @@ void xxemul_dos_store_video_switches(xxemul *emulator)
     bda[1] = adapter >= XXEMUL_VIDEO_ADAPTER_EGA ? 0xf9u : 0u; /* feature bits and switches, as INT 10h/12h returns them */
     bda[2] = adapter == XXEMUL_VIDEO_ADAPTER_VGA ? 0x51u : 0u; /* VGA active, gray summing off, 400 lines */
     bda[3] = adapter == XXEMUL_VIDEO_ADAPTER_VGA ? 0x0bu : 0u; /* display combination index */
+    /* An EGA/VGA card has its BIOS as an option ROM at C000:0000: the 55h AAh
+     * signature, the length in 512-byte blocks, the entry point (here a far
+     * return) and "IBM" at offset 1Eh. Programs look for the signature before
+     * they ask INT 10h what the card is; a CGA/MDA machine has no ROM there. */
+    {
+        uint8_t *rom = emulator->region_data + 0xc0000u;
+        memset(rom, 0, 0x22u);
+        if (adapter >= XXEMUL_VIDEO_ADAPTER_EGA) {
+            rom[0] = 0x55u;
+            rom[1] = 0xaau;
+            rom[2] = 0x40u;
+            rom[3] = 0xcbu;
+            memcpy(rom + 0x1eu, "IBM", 3u);
+        }
+    }
 }
 
 void xxemul_bios_initialize_timer(xxemul *emulator)
@@ -410,7 +429,20 @@ static void xxemul_bios_ega_register_interface(xxemul *emulator, uint8_t functio
     }
 }
 
+static xxemul_status xxemul_bios_video_service(xxemul *emulator);
+
+/* The services work on the emulator's cursor fields; the BIOS data area holds
+ * the cursor a program sees and may have changed itself. */
 static xxemul_status xxemul_bios_video(xxemul *emulator)
+{
+    xxemul_status status;
+    xxemul_video_cursor_load(emulator);
+    status = xxemul_bios_video_service(emulator);
+    xxemul_video_cursor_store(emulator);
+    return status;
+}
+
+static xxemul_status xxemul_bios_video_service(xxemul *emulator)
 {
     uint8_t function = xxemul_bios_ah(emulator);
     xxemul_status status;
@@ -444,6 +476,13 @@ static xxemul_status xxemul_bios_video(xxemul *emulator)
             }
             return XXEMUL_STATUS_OK;
         case 0x02u:
+            /* BH = display page: another page's cursor is only kept in the BIOS data area. */
+            if (((emulator->x86.gpr[XXEMUL_X86_RBX] >> 8u) & 7u) != (emulator->region_data[0x462u] & 7u) && (emulator->x86.gpr[XXEMUL_X86_RBX] & 0xf800u) == 0u) {
+                uint8_t *slot = emulator->region_data + 0x450u + ((emulator->x86.gpr[XXEMUL_X86_RBX] >> 8u) & 7u) * 2u;
+                slot[0] = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RDX];
+                slot[1] = (uint8_t)(emulator->x86.gpr[XXEMUL_X86_RDX] >> 8u);
+                return XXEMUL_STATUS_OK;
+            }
             emulator->cursor_row = (uint8_t)(emulator->x86.gpr[XXEMUL_X86_RDX] >> 8);
             emulator->cursor_column = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RDX];
             if (emulator->cursor_row >= 25u) {
@@ -454,6 +493,11 @@ static xxemul_status xxemul_bios_video(xxemul *emulator)
             }
             return XXEMUL_STATUS_OK;
         case 0x03u:
+            if (((emulator->x86.gpr[XXEMUL_X86_RBX] >> 8u) & 0xffu) < 8u) {
+                const uint8_t *slot = emulator->region_data + 0x450u + ((emulator->x86.gpr[XXEMUL_X86_RBX] >> 8u) & 7u) * 2u;
+                xxemul_video_cursor_store(emulator);
+                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, (uint16_t)(((uint16_t)slot[1] << 8) | slot[0]));
+            } else
             xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, (uint16_t)(((uint16_t)emulator->cursor_row << 8) | emulator->cursor_column));
             xxemul_x86_set_reg16(emulator, XXEMUL_X86_RCX, 0x0607u);
             return XXEMUL_STATUS_OK;
@@ -469,7 +513,9 @@ static xxemul_status xxemul_bios_video(xxemul *emulator)
                 case 0x0fu: case 0x10u: page_size = 0x8000u; break; /* 640x350x16 */
                 default: page_size = 0u; break; /* text pages / single-page modes */
             }
+            xxemul_video_cursor_store(emulator);
             emulator->region_data[0x462u] = (uint8_t)page; /* BDA active page */
+            xxemul_video_cursor_load(emulator);
             if (page_size) xxemul_vga_set_display_start(emulator, page * page_size);
             return XXEMUL_STATUS_OK;
         }
@@ -516,17 +562,50 @@ static xxemul_status xxemul_bios_video(xxemul *emulator)
                 emulator->x86.gpr[XXEMUL_X86_RAX] = (emulator->x86.gpr[XXEMUL_X86_RAX] & ~UINT64_C(0xff)) | character;
             }
             return status;
-        case 0x0eu: xxemul_video_putc(emulator, (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX]); return XXEMUL_STATUS_OK;
+        case 0x0eu:
+            /* In a graphics mode BL is the color of the character. */
+            if (xxemul_video_is_text(emulator->video_mode)) xxemul_video_putc(emulator, (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX]);
+            else xxemul_video_teletype(emulator, 1, (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX], (uint8_t)emulator->x86.gpr[XXEMUL_X86_RBX]);
+            return XXEMUL_STATUS_OK;
         case 0x10u: {
-            /* Palette / DAC register functions. Our renderer reads colors
-             * straight from the 256-entry DAC (see palette_color()), so the DAC
-             * subfunctions are what matter for color fidelity: a game that loads
-             * its palette this way (e.g. AX=1012h) otherwise draws correct
-             * pixels through a stale default palette. 6-bit components are
-             * expanded to 8 bits exactly as the 3C9h DAC port write does. */
+            /* Palette / DAC register functions. In the 16-color modes a pel goes
+             * through the attribute controller's palette registers (00h-09h,
+             * 13h, 1Ah) and then the 256-entry DAC (10h-17h); the 256-color
+             * mode uses the DAC alone. 6-bit components are expanded to 8 bits
+             * exactly as the 3C9h DAC port write does. */
             uint8_t sub = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
             xxemul_vga_dac *dac = xxemul_vga_dac_state(emulator);
-            if (sub == 0x10u) {
+            uint8_t *attribute = emulator->vga_attribute.registers;
+            const uint8_t bl = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RBX];
+            const uint8_t bh = (uint8_t)(emulator->x86.gpr[XXEMUL_X86_RBX] >> 8u);
+            if (sub == 0x00u) {
+                /* Set one register: BL = palette register (11h = overscan), BH = value. */
+                if (bl <= 0x14u) attribute[bl] = bh;
+            } else if (sub == 0x01u) {
+                attribute[0x11] = bh;
+            } else if (sub == 0x02u || sub == 0x09u) {
+                /* ES:DX -> 16 palette registers and the overscan register. */
+                uint64_t base = xxemul_dos_guest_address(emulator, emulator->x86.segment[XXEMUL_X86_ES], (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX]);
+                for (unsigned i = 0; i < 17u && base + i < emulator->region_size; ++i) {
+                    uint8_t *reg = &attribute[i < 16u ? i : 0x11u];
+                    if (sub == 0x02u) *reg = emulator->region_data[base + i];
+                    else emulator->region_data[base + i] = *reg;
+                }
+            } else if (sub == 0x03u) {
+                /* BL = 1: bit 7 of a text attribute blinks; BL = 0: it is background intensity. */
+                attribute[0x10] = (uint8_t)((attribute[0x10] & ~0x08u) | ((bl & 1u) << 3u));
+            } else if (sub == 0x07u || sub == 0x08u) {
+                const uint8_t value = sub == 0x08u ? attribute[0x11] : bl <= 0x14u ? attribute[bl] : 0u;
+                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, (uint16_t)(((uint16_t)value << 8u) | bl));
+            } else if (sub == 0x13u) {
+                /* Color page: BL = 0 selects the paging mode (BH = 1: 16 pages of
+                 * 16 registers), BL = 1 selects the page BH. */
+                if (bl == 0u) {
+                    attribute[0x10] = (uint8_t)((attribute[0x10] & ~0x80u) | ((bh & 1u) << 7u));
+                } else if (bl == 1u) {
+                    attribute[0x14] = (uint8_t)((attribute[0x10] & 0x80u) ? (bh & 0x0fu) : ((bh & 3u) << 2u));
+                }
+            } else if (sub == 0x10u) {
                 unsigned idx = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX] & 0xffu;
                 uint8_t r = (uint8_t)(emulator->x86.gpr[XXEMUL_X86_RDX] >> 8);
                 uint8_t g = (uint8_t)(emulator->x86.gpr[XXEMUL_X86_RCX] >> 8);
@@ -559,9 +638,12 @@ static xxemul_status xxemul_bios_video(xxemul *emulator)
                     emulator->region_data[at + 2u] = (uint8_t)(((c & 0xffu) * 63u + 127u) / 255u);
                 }
             } else if (sub == 0x1au) {
-                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, 0x0000u); /* color mode, page 0 */
+                /* BL = paging mode, BH = current color page. */
+                const unsigned paging = (attribute[0x10] >> 7u) & 1u;
+                const unsigned page = paging ? (attribute[0x14] & 0x0fu) : ((attribute[0x14] >> 2u) & 3u);
+                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, (uint16_t)((page << 8u) | paging));
             }
-            /* 00h/02h (attribute palette), 03h, 13h, 1Bh: accepted, not modeled. */
+            /* 1Bh (gray-scale summing): accepted, not modeled. */
             return XXEMUL_STATUS_OK;
         }
         case 0x0fu:
@@ -578,6 +660,23 @@ static xxemul_status xxemul_bios_video(xxemul *emulator)
                 if (sub == 0x21u) memory[0x485u] = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RCX];
                 bios_store_word(entry, bp);
                 bios_store_word(entry + 2u, es);
+            } else if ((sub & 0xefu) == 0x00u) {
+                /* Load a user text font: ES:BP = glyphs, CX = count, DX = first
+                 * character, BL = font block, BH = bytes per character. */
+                const unsigned count = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX] > 256u ? 256u : (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX];
+                const unsigned height = (uint8_t)(emulator->x86.gpr[XXEMUL_X86_RBX] >> 8u);
+                const uint64_t at = xxemul_dos_guest_address(emulator, es, bp);
+                if (at + (uint64_t)count * height <= emulator->region_size) {
+                    xxemul_vga_load_text_font(emulator, (uint8_t)emulator->x86.gpr[XXEMUL_X86_RBX] & 7u, (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX],
+                                              count, height, memory + at);
+                }
+            } else if ((sub & 0xefu) == 0x01u || (sub & 0xefu) == 0x02u || (sub & 0xefu) == 0x04u) {
+                /* Load a ROM font into block BL: back to the built-in glyphs. */
+                xxemul_vga_load_text_font(emulator, (uint8_t)emulator->x86.gpr[XXEMUL_X86_RBX] & 7u, 0u, 256u, 16u, NULL);
+            } else if (sub == 0x03u) {
+                /* Character map select: BL goes to sequencer register 3. */
+                (void)xxemul_vga_port_out(emulator, 0x3c4u, 3u);
+                (void)xxemul_vga_port_out(emulator, 0x3c5u, (uint8_t)emulator->x86.gpr[XXEMUL_X86_RBX]);
             } else if (sub >= 0x22u && sub <= 0x24u) {
                 memory[0x485u] = bios_select_font(emulator, sub == 0x22u ? 14u : sub == 0x23u ? 8u : 16u);
             } else if (sub == 0x30u) {

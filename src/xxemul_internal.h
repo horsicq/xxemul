@@ -132,6 +132,8 @@ typedef struct xxemul_dpmi_memory_block {
 /* 16-byte VGA static functionality table in the ROM segment (past the thunks),
  * returned by INT 10h AH=1Bh so a guest's VGA path reads valid capabilities. */
 #define XXEMUL_DOS_VGA_FUNC_TABLE_OFFSET 0x0200u
+/* A lone IRET in the ROM segment for vectors that have no handler. */
+#define XXEMUL_DOS_IRET_STUB_OFFSET 0x1060u
 /* ROM fonts (INT 10h AX=1130h). FA6Eh is the fixed PC BIOS place of the first 128 8x8 glyphs. */
 #define XXEMUL_DOS_FONT_8X16_OFFSET 0xd000u
 #define XXEMUL_DOS_FONT_8X14_OFFSET 0xe000u
@@ -766,9 +768,14 @@ void xxemul_video_clear(xxemul *emulator);
 void xxemul_video_scroll_text(xxemul *emulator, uint16_t upper_left, uint16_t lower_right, unsigned lines, uint8_t attribute, int down);
 void xxemul_video_putc(xxemul *emulator, uint8_t character);
 void xxemul_video_putc_stream(xxemul *emulator, int stream, uint8_t character);
+void xxemul_video_teletype(xxemul *emulator, int stream, uint8_t character, uint8_t color);
+void xxemul_video_cursor_load(xxemul *emulator);
+void xxemul_video_cursor_store(xxemul *emulator);
 xxemul_status xxemul_video_set_mode(xxemul *emulator, uint8_t mode);
 void xxemul_dos_video_dimensions(const xxemul *emulator, unsigned *width, unsigned *height);
 void xxemul_vga_reset_attribute_index(xxemul *emulator);
+void xxemul_vga_reset_attribute(xxemul *emulator);
+void xxemul_vga_load_text_font(xxemul *emulator, unsigned block, unsigned first, unsigned count, unsigned height, const uint8_t *glyphs);
 void xxemul_vga_set_display_start(xxemul *emulator, unsigned byte_offset);
 xxemul_status xxemul_video_pixel(xxemul *emulator, unsigned x, unsigned y, uint8_t *color, int writing);
 /* Draws one character cell at a text position in a graphics mode (INT 10h/AH=09h/0Ah). */

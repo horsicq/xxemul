@@ -2360,8 +2360,14 @@ static uint16_t dos_child_read(dos_session *session, const char *name, char *hos
         const uint8_t *p = image->bytes;
         uint16_t pages = dos_word(p + 4u), last = dos_word(p + 2u);
         size_t declared, resident_end;
-        if (!pages || last > 512u || (!overlay && dos_word(p + 26u))) return 11u;
+        if (!pages || (!overlay && dos_word(p + 26u))) return 11u;
+        /* MS-DOS sizes the load from the page count alone and reads the bytes
+         * the file has. A last-page count that is no page offset (some packers
+         * leave other data there) or a file that ends inside its last page is
+         * therefore no error. */
+        if (last > 512u) last = 0u;
         declared = ((size_t)pages - 1u) * 512u + (last ? last : 512u);
+        if (declared > image->size && image->size > ((size_t)pages - 1u) * 512u) declared = image->size;
         image->header = (size_t)dos_word(p + 8u) * 16u;
         image->relocations = dos_word(p + 6u);
         image->table = dos_word(p + 24u);

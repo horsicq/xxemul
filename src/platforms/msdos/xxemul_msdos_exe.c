@@ -57,6 +57,7 @@ int xxemul_load_msdos_exe(xxemul *emulator, const uint8_t *image, size_t image_s
     size_t index;
     size_t file_declared_size;
     size_t final_page_start;
+    size_t last_page_bytes;
     size_t resident_end;
     size_t body_paragraphs;
     uint32_t block_end;
@@ -92,13 +93,16 @@ int xxemul_load_msdos_exe(xxemul *emulator, const uint8_t *image, size_t image_s
     }
     header_size = (size_t)xx_msdos_get_header_size(&msdos) * 16u;
     declared_size = (size_t)msdos.format.format_size;
-    if (xx_msdos_get_pages_in_file(&msdos) == 0u || xx_msdos_get_bytes_on_last_page(&msdos) > 512u) {
+    if (xx_msdos_get_pages_in_file(&msdos) == 0u) {
         goto done;
     }
+    /* MS-DOS sizes the load from the page count alone; a last-page count above
+     * 512 (some packers keep other data there) counts as a whole page. */
+    last_page_bytes = xx_msdos_get_bytes_on_last_page(&msdos) > 512u ? 512u : xx_msdos_get_bytes_on_last_page(&msdos);
     final_page_start = ((size_t)xx_msdos_get_pages_in_file(&msdos) - 1u) * 512u;
-    file_declared_size = final_page_start + (xx_msdos_get_bytes_on_last_page(&msdos) == 0u ? 512u : xx_msdos_get_bytes_on_last_page(&msdos));
+    file_declared_size = final_page_start + (last_page_bytes == 0u ? 512u : last_page_bytes);
     /* Some DOS producers spell a complete final page as 512 instead of 0. */
-    if (xx_msdos_get_bytes_on_last_page(&msdos) == 512u) declared_size = file_declared_size;
+    if (last_page_bytes == 512u) declared_size = file_declared_size;
     if (file_declared_size > image_size) {
         /* Certain DOS linkers omit trailing zero padding from a partial final
          * page. Keep the declared memory extent and load the bytes present. */

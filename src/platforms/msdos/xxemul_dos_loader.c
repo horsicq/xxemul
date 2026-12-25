@@ -158,6 +158,7 @@ xxemul *xxemul_create_dos_at(xxemul_dos_format format, const void *image, size_t
     xxemul_bios_initialize_timer(emulator);
     xxemul_bios_initialize_vectors(emulator);
     emulator->region_data[0x449u] = 3u;
+    xxemul_vga_reset_attribute(emulator);
     emulator->region_data[0x44au] = 80u;
     {
         /* Equipment word (incl. serial/parallel counts) and the BDA COM/LPT

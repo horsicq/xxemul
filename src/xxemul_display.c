@@ -27,6 +27,13 @@ struct xxemul_vga_planar {
     uint8_t graphics_index;
     uint8_t crtc_index;
     uint8_t miscellaneous;
+    /* Text-mode character generator. As on the card, the glyphs of the eight
+     * font blocks are in plane 2 (block * 2000h + character * 32 + row). A set
+     * bit in font_loaded marks a glyph the program loaded; the other glyphs
+     * come from the built-in font. */
+    uint8_t font_loaded[8][32];
+    uint8_t font_height;
+    uint8_t font_any;
 };
 
 /* Byte size of the planar video memory object, for the machine save-state. */
@@ -100,14 +107,82 @@ static uint32_t xxemul_graphics_color(uint8_t index)
     return 0xff000000u | ((uint32_t)red << 16) | ((uint32_t)green << 8) | blue;
 }
 
+/* DAC registers 0-63 as the video BIOS loads them for a 16-color mode. The
+ * attribute controller's palette registers hold 6-bit values that index these.
+ * 350/480-line modes get the 64 EGA colors (bits rgbRGB: 2/3 and 1/3 weights);
+ * the 200-line modes get the CGA set, where bit 4 is the intensity signal. */
+static uint32_t ega_dac_color(uint8_t mode, unsigned index)
+{
+    if (mode == 0x0du || mode == 0x0eu) return xxemul_vga_colors[(index & 7u) | ((index & 0x10u) >> 1u)];
+    return xxemul_dac_rgb6((uint8_t)(((index >> 2u) & 1u) * 0x2au + ((index >> 5u) & 1u) * 0x15u),
+                           (uint8_t)(((index >> 1u) & 1u) * 0x2au + ((index >> 4u) & 1u) * 0x15u),
+                           (uint8_t)((index & 1u) * 0x2au + ((index >> 3u) & 1u) * 0x15u));
+}
+
+static xxemul_vga_planar *ensure_vga_registers(xxemul *emulator);
+
 static xxemul_vga_dac *vga_dac(xxemul *emulator)
 {
     xxemul_vga_dac *dac = &emulator->vga_dac;
     if (!dac->initialized) {
+        const uint8_t mode = emulator->video_mode;
         *dac = (xxemul_vga_dac){.initialized = 1, .mask = 0xffu};
         for (unsigned i = 0; i < 256u; ++i) dac->colors[i] = xxemul_graphics_color((uint8_t)i);
+        if (xxemul_video_is_planar16(mode) || xxemul_video_is_text(mode)) {
+            for (unsigned i = 0; i < 64u; ++i) dac->colors[i] = ega_dac_color(mode, i);
+        }
     }
     return dac;
+}
+
+/* BIOS defaults of the attribute controller for a mode: the 16 palette
+ * registers, mode control, color plane enable and color select. */
+static void attribute_defaults(xxemul_vga_attribute *attribute, uint8_t mode)
+{
+    *attribute = (xxemul_vga_attribute){.address = 0x20u};
+    for (unsigned i = 0; i < 16u; ++i) {
+        uint8_t value = (uint8_t)i;
+        if (mode == 0x0du || mode == 0x0eu) value = (uint8_t)(i < 8u ? i : i + 8u);
+        else if (mode != XXEMUL_VGA_256_MODE) value = (uint8_t)(i == 6u ? 0x14u : i < 8u ? i : i + 0x30u);
+        attribute->registers[i] = value;
+    }
+    attribute->registers[0x10] = mode == XXEMUL_VGA_256_MODE ? 0x41u : xxemul_video_is_text(mode) ? 0x0cu : 0x01u;
+    attribute->registers[0x12] = 0x0fu;
+}
+
+void xxemul_vga_reset_attribute(xxemul *emulator)
+{
+    attribute_defaults(&emulator->vga_attribute, emulator->video_mode);
+}
+
+/* INT 10h AH=11h text font load. glyphs = NULL selects the built-in font again. */
+void xxemul_vga_load_text_font(xxemul *emulator, unsigned block, unsigned first, unsigned count, unsigned height, const uint8_t *glyphs)
+{
+    xxemul_vga_planar *vga = ensure_vga_registers(emulator);
+    if (!vga || block >= 8u || !height || height > 32u) return;
+    for (unsigned i = 0; i < count && first + i < 256u; ++i) {
+        const unsigned character = first + i;
+        uint8_t *slot = &vga->planes[2][block * 0x2000u + character * 32u];
+        if (glyphs) {
+            xx_mem_zero(slot, 32u);
+            memcpy(slot, glyphs + (size_t)i * height, height);
+            vga->font_loaded[block][character >> 3u] |= (uint8_t)(1u << (character & 7u));
+            vga->font_any = 1u;
+            vga->font_height = (uint8_t)height;
+        } else {
+            vga->font_loaded[block][character >> 3u] &= (uint8_t)~(1u << (character & 7u));
+        }
+    }
+}
+
+/* DAC register that a 4-bit pel of a 16-color mode selects: through the
+ * palette register, then the color select register supplies the high bits. */
+static uint8_t attribute_dac_index(const xxemul *emulator, uint8_t pel)
+{
+    const uint8_t *registers = emulator->vga_attribute.registers;
+    unsigned index = registers[pel & registers[0x12] & 0x0fu] & 0x3fu;
+    if (registers[0x10] & 0x80u) index = (index & 0x0fu) | ((registers[0x14] & 3u) << 4u);
+    return (uint8_t)(index | ((registers[0x14] & 0x0cu) << 4u));
 }
 
 /* Public accessor so the BIOS INT 10h palette functions can reach the lazily
@@ -128,10 +203,16 @@ uint32_t xxemul_dac_rgb6(uint8_t red, uint8_t green, uint8_t blue)
     return 0xff000000u | (r << 16u) | (g << 8u) | b;
 }
 
-static uint32_t palette_color(const xxemul *emulator, uint8_t index)
+static uint32_t palette_color(xxemul *emulator, uint8_t index)
 {
-    const xxemul_vga_dac *dac = &emulator->vga_dac;
-    return dac->initialized ? dac->colors[index & dac->mask] : xxemul_graphics_color(index);
+    const xxemul_vga_dac *dac = vga_dac(emulator);
+    return dac->colors[index & dac->mask];
+}
+
+/* Color of a 4-bit pel in the 16-color planar modes. */
+static uint32_t planar16_color(xxemul *emulator, uint8_t pel)
+{
+    return palette_color(emulator, attribute_dac_index(emulator, pel));
 }
 
 static int text_pixel(uint8_t character, unsigned x, unsigned y);
@@ -284,14 +365,20 @@ xxemul_status xxemul_video_set_mode(xxemul *emulator, uint8_t selection)
             if (xxemul_video_is_planar16(mode) && emulator->video_mode == XXEMUL_VGA_256_MODE && !was_planar) synchronize_vram(emulator, 1);
         }
     }
+    if (emulator->vga_planar) {
+        /* A mode set loads the ROM font and selects font block 0. */
+        xx_mem_zero(emulator->vga_planar->font_loaded, sizeof(emulator->vga_planar->font_loaded));
+        emulator->vga_planar->font_any = 0u;
+        emulator->vga_planar->sequencer[3] = 0u;
+    }
     emulator->video_mode = mode;
     /* BIOS default for the 320x200 modes: palette 1 (cyan/magenta/white), bright. */
     if (xxemul_video_is_cga(mode)) emulator->cga_color_select = mode == 0x06u ? 0x0fu : 0x30u;
-    emulator->vga_attribute = (xxemul_vga_attribute){.address = 0x20u};
-    if (mode == XXEMUL_VGA_256_MODE) emulator->vga_attribute.registers[0x10] = 0x41u;
+    attribute_defaults(&emulator->vga_attribute, mode);
     emulator->vga_dac.initialized = 0;
     emulator->cursor_row = 0u;
     emulator->cursor_column = 0u;
+    if (emulator->dos_mode && emulator->region_size >= 0x500u) xx_mem_zero(emulator->region_data + 0x450u, 16u);
     if (!(selection & 0x80u)) xxemul_video_clear(emulator);
     return XXEMUL_STATUS_OK;
 }
@@ -603,6 +690,27 @@ void xxemul_video_clear(xxemul *emulator)
     }
 }
 
+/* The BIOS keeps the cursor of each display page in the BIOS data area
+ * (40:50h, column then row) and programs read and write it there directly.
+ * The emulator's cursor fields are the copy for the active page. */
+void xxemul_video_cursor_load(xxemul *emulator)
+{
+    const uint8_t *bda;
+    if (!emulator->dos_mode || emulator->region_size < 0x500u) return;
+    bda = emulator->region_data + 0x450u + (emulator->region_data[0x462u] & 7u) * 2u;
+    emulator->cursor_column = bda[0];
+    emulator->cursor_row = bda[1];
+}
+
+void xxemul_video_cursor_store(xxemul *emulator)
+{
+    uint8_t *bda;
+    if (!emulator->dos_mode || emulator->region_size < 0x500u) return;
+    bda = emulator->region_data + 0x450u + (emulator->region_data[0x462u] & 7u) * 2u;
+    bda[0] = emulator->cursor_column;
+    bda[1] = emulator->cursor_row;
+}
+
 void xxemul_video_putc(xxemul *emulator, uint8_t character)
 {
     xxemul_video_putc_stream(emulator, 1, character);
@@ -642,11 +750,22 @@ void xxemul_video_scroll_text(xxemul *emulator, uint16_t upper_left, uint16_t lo
 
 void xxemul_video_putc_stream(xxemul *emulator, int stream, uint8_t character)
 {
+    const uint8_t color = (emulator->text_attribute & 0x0fu) ? (uint8_t)(emulator->text_attribute & 0x0fu) : 7u;
+    xxemul_video_teletype(emulator, stream, character, color);
+}
+
+/* Teletype output (INT 10h AH=0Eh and the DOS console). In a graphics mode the
+ * BIOS paints the glyph cell in the given color on background 0. */
+void xxemul_video_teletype(xxemul *emulator, int stream, uint8_t character, uint8_t color)
+{
     uint8_t *text = emulator->region_data + xxemul_video_text_base(emulator->video_mode);
     size_t cell;
     size_t column;
-    const unsigned columns = text_columns(emulator->video_mode);
-    const int planar = xxemul_video_is_planar16(emulator->video_mode);
+    const uint8_t mode = emulator->video_mode;
+    const unsigned columns = xxemul_video_is_text(mode) ? text_columns(mode) : xxemul_video_text_columns(mode);
+    const int graphics = !xxemul_video_is_text(mode);
+
+    xxemul_video_cursor_load(emulator);
 
     if (!xxemul_emit_output(emulator, stream, &character, 1u) && emulator->output_callback != NULL) {
         emulator->output_callback(emulator->output_context, character);
@@ -664,15 +783,12 @@ void xxemul_video_putc_stream(xxemul *emulator, int stream, uint8_t character)
         emulator->cursor_column = (uint8_t)(column > columns - 1u ? columns - 1u : column);
     } else if (character >= 32u) {
         cell = (size_t)emulator->cursor_row * columns + emulator->cursor_column;
-        if (cell < (size_t)columns * XXEMUL_TEXT_ROWS) {
+        /* The CGA graphics modes have their frame buffer where the text cells are. */
+        if (cell < (size_t)columns * XXEMUL_TEXT_ROWS && !xxemul_video_is_cga(mode)) {
             text[cell * 2u] = character;
             text[cell * 2u + 1u] = emulator->text_attribute;
         }
-        /* Teletype output in a planar mode also paints the glyph into the planes. */
-        if (planar) {
-            xxemul_video_draw_char(emulator, emulator->cursor_row, emulator->cursor_column, character,
-                                   (emulator->text_attribute & 0x0fu) ? (uint8_t)(emulator->text_attribute & 0x0fu) : 7u);
-        }
+        if (graphics) xxemul_video_draw_char(emulator, emulator->cursor_row, emulator->cursor_column, character, color);
         ++emulator->cursor_column;
     }
     if (emulator->cursor_column >= columns) {
@@ -681,10 +797,27 @@ void xxemul_video_putc_stream(xxemul *emulator, int stream, uint8_t character)
     }
     if (emulator->cursor_row >= XXEMUL_TEXT_ROWS) {
         const uint16_t lower_right = (uint16_t)((XXEMUL_TEXT_ROWS - 1u) << 8u | (columns - 1u));
-        xxemul_video_scroll_text(emulator, 0u, lower_right, 1u, emulator->text_attribute, 0);
-        if (planar) xxemul_video_scroll_graphics(emulator, 0u, lower_right, 1u, 0u, 0);
+        if (!xxemul_video_is_cga(mode)) xxemul_video_scroll_text(emulator, 0u, lower_right, 1u, emulator->text_attribute, 0);
+        if (graphics) xxemul_video_scroll_graphics(emulator, 0u, lower_right, 1u, 0u, 0);
         emulator->cursor_row = XXEMUL_TEXT_ROWS - 1u;
     }
+    xxemul_video_cursor_store(emulator);
+}
+
+/* Glyph rows of the current graphics font, as the BIOS finds them: INT 43h
+ * points to the font (INT 1Fh to characters 80h-FFh of the CGA modes), so a
+ * font the program installed there is used. NULL when the vector is not usable. */
+static const uint8_t *graphics_glyph(const xxemul *emulator, uint8_t character, unsigned cell_height)
+{
+    const uint8_t *memory = emulator->region_data;
+    const int upper = xxemul_video_is_cga(emulator->video_mode) && character >= 0x80u;
+    const uint8_t *vector = memory + (upper ? 0x1fu : 0x43u) * 4u;
+    uint32_t address;
+    if (!emulator->dos_mode || emulator->region_size < 0x100000u) return NULL;
+    address = ((uint32_t)(vector[2] | (vector[3] << 8u)) << 4u) + (uint32_t)(vector[0] | (vector[1] << 8u));
+    if (address < 0x500u) return NULL;
+    address += (upper ? character - 0x80u : character) * cell_height;
+    return address + cell_height <= emulator->region_size ? memory + address : NULL;
 }
 
 void xxemul_video_draw_char(xxemul *emulator, unsigned row, unsigned column, uint8_t character, uint8_t color)
@@ -692,18 +825,55 @@ void xxemul_video_draw_char(xxemul *emulator, unsigned row, unsigned column, uin
     const uint8_t mode = emulator->video_mode;
     const int planar = xxemul_video_is_planar16(mode);
     const unsigned cell_height = graphics_cell_height(mode);
-    /* In the planar modes bit 7 of the color XORs the glyph into the picture. */
-    const int exclusive = planar && (color & 0x80u);
+    /* Bit 7 of the color XORs the glyph into the picture (not in the 256-color mode). */
+    const int exclusive = mode != XXEMUL_VGA_256_MODE && (color & 0x80u);
+    const uint8_t *glyph = graphics_glyph(emulator, character, cell_height);
 
-    if (!planar && mode != XXEMUL_VGA_256_MODE) return;
+    if (!planar && mode != XXEMUL_VGA_256_MODE && !xxemul_video_is_cga(mode)) return;
     for (unsigned y = 0u; y < cell_height; ++y) {
         for (unsigned x = 0u; x < 8u; ++x) {
-            const int ink = character != 0u && text_pixel(character, x, y * XXEMUL_TEXT_CELL_HEIGHT / cell_height);
+            const int ink = glyph ? (glyph[y] >> (7u - x)) & 1u
+                                  : character != 0u && text_pixel(character, x, y * XXEMUL_TEXT_CELL_HEIGHT / cell_height);
             uint8_t value = ink ? color : 0u;
             if (exclusive && !ink) continue;
             /* Cells outside the raster are clipped by the pixel bounds check. */
             (void)xxemul_video_pixel(emulator, column * 8u + x, row * cell_height + y, &value, 1);
         }
+    }
+}
+
+/* Scroll a character window of the packed-pixel modes (13h: one byte per pel;
+ * CGA: two interleaved banks of 80-byte rows) by whole 8-line character rows. */
+static void scroll_packed(xxemul *emulator, uint16_t upper_left, uint16_t lower_right, unsigned lines, uint8_t color, int down)
+{
+    const uint8_t mode = emulator->video_mode;
+    const int cga = xxemul_video_is_cga(mode);
+    const unsigned columns = xxemul_video_text_columns(mode);
+    const unsigned row_bytes = cga ? 80u : 320u, column_bytes = row_bytes / columns;
+    uint8_t *base = emulator->region_data + (cga ? 0xb8000u : XXEMUL_GRAPHICS_BASE);
+    size_t top = upper_left >> 8u, left = upper_left & 0xffu, bottom = lower_right >> 8u, right = lower_right & 0xffu;
+    size_t rows, shift, span;
+    uint8_t fill = color;
+
+    if (!cga && unchained_256(emulator)) return;
+    if (cga) {
+        const unsigned pel = mode == 0x06u ? (color & 1u) * 0xffu : (color & 3u) * 0x55u;
+        fill = (uint8_t)pel;
+    }
+    if (bottom >= XXEMUL_TEXT_ROWS) bottom = XXEMUL_TEXT_ROWS - 1u;
+    if (right >= columns) right = columns - 1u;
+    if (top > bottom || left > right) return;
+    rows = (bottom - top + 1u) * 8u;
+    shift = (size_t)lines * 8u;
+    if (!shift || shift > rows) shift = rows;
+    span = (right - left + 1u) * column_bytes;
+    for (size_t step = 0u; step < rows; ++step) {
+        const size_t y = down ? (bottom + 1u) * 8u - 1u - step : top * 8u + step;
+        const size_t source = down ? y - shift : y + shift;
+#define PACKED_ROW(line) (base + (cga ? ((line) & 1u) * 0x2000u + ((line) >> 1u) * 80u : (line) * 320u) + left * column_bytes)
+        if (step + shift < rows) xx_mem_move(PACKED_ROW(y), PACKED_ROW(source), span);
+        else memset(PACKED_ROW(y), fill, span);
+#undef PACKED_ROW
     }
 }
 
@@ -717,6 +887,10 @@ void xxemul_video_scroll_graphics(xxemul *emulator, uint16_t upper_left, uint16_
     size_t right = lower_right & 0xffu;
     size_t rows, span, shift;
 
+    if (emulator->video_mode == XXEMUL_VGA_256_MODE || xxemul_video_is_cga(emulator->video_mode)) {
+        scroll_packed(emulator, upper_left, lower_right, lines, color, down);
+        return;
+    }
     if (!xxemul_video_is_planar16(emulator->video_mode) || !vga) return;
     planar16_geometry(emulator->video_mode, &width, &height);
     cell_height = graphics_cell_height(emulator->video_mode);
@@ -744,6 +918,66 @@ void xxemul_video_scroll_graphics(xxemul *emulator, uint16_t upper_left, uint16_
     }
 }
 
+/* The text screen as a 640x480 raster of color numbers: 0-15 are the text
+ * colors, TEXT_RASTER_BORDER is the border above and below the 25 rows. A cell
+ * takes its glyph from the font block that attribute bit 3 selects (character
+ * map select register) when the program loaded one, else from the built-in
+ * font; bit 7 is background intensity when blinking is off. */
+#define TEXT_RASTER_BORDER 16u
+#define TEXT_RASTER_COLORS 17u
+
+static uint8_t text_raster_index(const xxemul *emulator, unsigned x, unsigned y)
+{
+    const uint8_t mode = emulator->video_mode;
+    const xxemul_vga_planar *vga = emulator->vga_planar;
+    const uint8_t *cells = emulator->region_data + xxemul_video_text_base(mode);
+    const unsigned columns = text_columns(mode), scale = columns == 40u ? 2u : 1u;
+    const unsigned top = (XXEMUL_DISPLAY_HEIGHT - XXEMUL_TEXT_ROWS * XXEMUL_TEXT_CELL_HEIGHT) / 2u;
+    const unsigned blink = emulator->vga_attribute.registers[0x10] & 0x08u;
+    unsigned text_y, local_x, local_y;
+    uint8_t character, attribute;
+    int ink;
+
+    if (y < top || y >= top + XXEMUL_TEXT_ROWS * XXEMUL_TEXT_CELL_HEIGHT) return TEXT_RASTER_BORDER;
+    text_y = y - top;
+    local_x = (x / scale) % 8u;
+    local_y = text_y % XXEMUL_TEXT_CELL_HEIGHT;
+    {
+        const size_t cell = ((size_t)(text_y / XXEMUL_TEXT_CELL_HEIGHT) * columns + x / (8u * scale)) * 2u;
+        character = cells[cell];
+        attribute = cells[cell + 1u];
+    }
+    ink = -1;
+    if (vga && vga->font_any) {
+        const unsigned select = vga->sequencer[3];
+        const unsigned block = (attribute & 0x08u) ? ((select >> 2u) & 3u) | ((select >> 3u) & 4u) : (select & 3u) | ((select >> 2u) & 4u);
+        if (vga->font_loaded[block][character >> 3u] & (1u << (character & 7u))) {
+            const unsigned row = local_y * vga->font_height / XXEMUL_TEXT_CELL_HEIGHT;
+            ink = (vga->planes[2][block * 0x2000u + character * 32u + row] >> (7u - local_x)) & 1u;
+        }
+    }
+    if (ink < 0) ink = text_pixel(character, local_x, local_y);
+    return (uint8_t)(ink ? attribute & 15u : (attribute >> 4u) & (blink ? 7u : 15u));
+}
+
+/* Colors of the text raster: each text color through its palette register and the DAC. */
+static void text_raster_colors(xxemul *emulator, uint32_t *colors)
+{
+    for (unsigned i = 0; i < 16u; ++i) colors[i] = palette_color(emulator, attribute_dac_index(emulator, (uint8_t)i));
+    colors[TEXT_RASTER_BORDER] = xxemul_vga_colors[0];
+}
+
+/* True while text looks as the plain cell renderer draws it: built-in font,
+ * default colors, blinking attribute bit. */
+static int text_is_plain(xxemul *emulator)
+{
+    uint32_t colors[TEXT_RASTER_COLORS];
+    if (emulator->vga_planar && emulator->vga_planar->font_any) return 0;
+    if (!(emulator->vga_attribute.registers[0x10] & 0x08u)) return 0;
+    text_raster_colors(emulator, colors);
+    return memcmp(colors, xxemul_vga_colors, sizeof(xxemul_vga_colors)) == 0;
+}
+
 uint8_t xxemul_display_get_mode(const xxemul *emulator)
 {
     return emulator != NULL && emulator->dos_mode ? emulator->video_mode : 0xffu;
@@ -769,7 +1003,7 @@ xxemul_status xxemul_display_render(xxemul *emulator, uint32_t *pixels, size_t s
                 unsigned source_x = (unsigned)x * width / XXEMUL_DISPLAY_WIDTH;
                 size_t offset = planar16_scanout_offset(emulator->vga_planar, width, source_x, source_y);
                 uint8_t mask = (uint8_t)(0x80u >> (source_x & 7u));
-                pixels[y * stride_pixels + x] = palette_color(emulator, planar_pixel(emulator->vga_planar, offset, mask));
+                pixels[y * stride_pixels + x] = planar16_color(emulator, planar_pixel(emulator->vga_planar, offset, mask));
             }
         }
         return XXEMUL_STATUS_OK;
@@ -826,26 +1060,17 @@ xxemul_status xxemul_display_render(xxemul *emulator, uint32_t *pixels, size_t s
         }
         return XXEMUL_STATUS_OK;
     }
-    if (text_columns(emulator->video_mode) == 40u) {
-        /* 40-column text: the same cells at double width on the 640-pel raster. */
-        const uint8_t *cells = emulator->region_data + xxemul_video_text_base(emulator->video_mode);
-        const unsigned top = (XXEMUL_DISPLAY_HEIGHT - XXEMUL_TEXT_ROWS * XXEMUL_TEXT_CELL_HEIGHT) / 2u;
+    {
+        /* Text: 8x19 cells (40-column cells at double width) centered on the raster. */
+        uint32_t colors[TEXT_RASTER_COLORS];
+        text_raster_colors(emulator, colors);
         for (y = 0u; y < XXEMUL_DISPLAY_HEIGHT; ++y) {
             for (x = 0u; x < XXEMUL_DISPLAY_WIDTH; ++x) {
-                uint32_t color = xxemul_vga_colors[0];
-                if (y >= top && y < top + XXEMUL_TEXT_ROWS * XXEMUL_TEXT_CELL_HEIGHT) {
-                    const size_t text_y = y - top;
-                    const size_t cell = ((text_y / XXEMUL_TEXT_CELL_HEIGHT) * 40u + x / 16u) * 2u;
-                    const uint8_t attribute = cells[cell + 1u];
-                    const int ink = text_pixel(cells[cell], (unsigned)(x / 2u) % 8u, (unsigned)(text_y % XXEMUL_TEXT_CELL_HEIGHT));
-                    color = xxemul_vga_colors[ink ? attribute & 15u : (attribute >> 4) & 7u];
-                }
-                pixels[y * stride_pixels + x] = color;
+                pixels[y * stride_pixels + x] = colors[text_raster_index(emulator, (unsigned)x, (unsigned)y)];
             }
         }
-        return XXEMUL_STATUS_OK;
     }
-    return xxemul_display_render_text(emulator->region_data + xxemul_video_text_base(emulator->video_mode), pixels, stride_pixels);
+    return XXEMUL_STATUS_OK;
 }
 
 xxemul_status xxemul_display_render_text(const uint8_t *cells, uint32_t *pixels, size_t stride_pixels)
@@ -1022,6 +1247,26 @@ xxemul_status xxemul_dos_publish_video(xxemul *emulator, xxemul_devices *devices
         case 0x02u:
         case 0x03u:
         case 0x07u:
+            if (!text_is_plain(emulator)) {
+                /* Loaded fonts or a changed palette: publish the rendered raster. */
+                uint8_t *scratch = xxemul_devices_video_scratch(devices, (size_t)XXEMUL_DISPLAY_WIDTH * XXEMUL_DISPLAY_HEIGHT);
+                if (!scratch) return XXEMUL_STATUS_OUT_OF_MEMORY;
+                for (unsigned y = 0; y < XXEMUL_DISPLAY_HEIGHT; ++y) {
+                    for (unsigned x = 0; x < XXEMUL_DISPLAY_WIDTH; ++x) scratch[(size_t)y * XXEMUL_DISPLAY_WIDTH + x] = text_raster_index(emulator, x, y);
+                }
+                text_raster_colors(emulator, palette);
+                frame.format = XXEMUL_VIDEO_INDEX8;
+                frame.width = XXEMUL_DISPLAY_WIDTH;
+                frame.height = XXEMUL_DISPLAY_HEIGHT;
+                frame.stride = frame.width;
+                frame.pixels = scratch;
+                frame.palette = palette;
+                frame.palette_count = TEXT_RASTER_COLORS;
+#if XXEMUL_ENABLE_MSDOS
+                xxemul_dos_mouse_cursor(emulator, &frame.cursor);
+#endif
+                return xxemul_devices_publish_frame(devices, &frame);
+            }
             frame.format = XXEMUL_VIDEO_TEXT_VGA;
             frame.width = text_columns(emulator->video_mode);
             frame.height = XXEMUL_TEXT_ROWS;
@@ -1075,7 +1320,10 @@ xxemul_status xxemul_dos_publish_video(xxemul *emulator, xxemul_devices *devices
         default: return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     }
     if (frame.palette_count) {
-        for (unsigned i = 0; i < frame.palette_count; ++i) palette[i] = palette_color(emulator, (uint8_t)i);
+        const int planar = xxemul_video_is_planar16(emulator->video_mode);
+        for (unsigned i = 0; i < frame.palette_count; ++i) {
+            palette[i] = planar ? planar16_color(emulator, (uint8_t)i) : palette_color(emulator, (uint8_t)i);
+        }
         frame.palette = palette;
     }
 #if XXEMUL_ENABLE_MSDOS
