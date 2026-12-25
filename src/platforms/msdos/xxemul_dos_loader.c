@@ -191,6 +191,7 @@ xxemul *xxemul_create_dos_at(xxemul_dos_format format, const void *image, size_t
     emulator->region_data[0x464u] = 0x03u;
     emulator->region_data[0x484u] = 24u;
     emulator->region_data[0x485u] = 16u;
+    xxemul_dos_store_video_switches(emulator);
     /* Number of fixed disks installed, from the machine profile, so programs
      * that read the BIOS data area (or INT 13h) see a hard disk present. */
     emulator->region_data[0x475u] = emulator->machine_profile.fixed_disk_count;

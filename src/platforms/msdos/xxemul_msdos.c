@@ -310,8 +310,9 @@ static xxemul_status xxemul_dos_memory_resize(xxemul *emulator)
         xxemul_dos_write_word(mcb + 3u, requested);
     }
     /* DOS sets the PSP memory-top word (PSP:2) only when it loads a program, never on AH=4Ah:
-     * DOS extenders (DOS/32A) shrink their block first and then read PSP:2 to find free memory. */
-    xxemul_dos_result(emulator, 0u, 0);
+     * DOS extenders (DOS/32A) shrink their block first and then read PSP:2 to find free memory.
+     * AX returns the block's segment: the BRUN45 loader uses it as its load address. */
+    xxemul_dos_result(emulator, emulator->x86.segment[XXEMUL_X86_ES], 0);
     return XXEMUL_STATUS_OK;
 }
 
@@ -625,9 +626,13 @@ static xxemul_status xxemul_msdos_interrupt_inner(xxemul *emulator, uint8_t vect
         case 0x0fu:
         case 0x10u:
         case 0x13u:
+        case 0x14u:
+        case 0x15u:
         case 0x16u:
         case 0x21u:
         case 0x22u:
+        case 0x23u:
+        case 0x24u:
         case 0x27u:
         case 0x28u: return xxemul_dos_files_interrupt(emulator, function);
         case 0x29u: return xxemul_dos_parse_fcb(emulator);

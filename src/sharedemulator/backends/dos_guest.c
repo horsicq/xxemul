@@ -10,8 +10,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* How long a typed key stays down, in guest instructions: long enough for a game loop to poll it. */
+#define TYPED_KEY_INSTRUCTIONS 2000000u
+
 struct guest_machine {
     xxemul *emulator;
+    uint64_t typed_key_left;
     xxemul_image_format format;
     uint32_t device_caps;
     const char *floppies[2][GUEST_MAX_FLOPPY_MEDIA];
@@ -149,6 +153,7 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
     if (status == XXEMUL_STATUS_OK && options->no_8087) {
         status = xxemul_dos_set_no_8087(machine->emulator, 1);
     }
+    if (status == XXEMUL_STATUS_OK) status = xxemul_dos_set_hlt_waits(machine->emulator, 1);
     machine->device_caps = XXEMUL_DEVICE_VIDEO | XXEMUL_DEVICE_KEYBOARD;
     if (status == XXEMUL_STATUS_OK && options->enable_pointer) {
         status = xxemul_dos_set_mouse_enabled(machine->emulator, 1);
@@ -245,7 +250,13 @@ void guest_close(guest_machine *machine)
 
 guest_result guest_run(guest_machine *machine, size_t instructions, uint64_t *executed)
 {
-    xxemul_status status = xxemul_run(machine->emulator, instructions, executed);
+    uint64_t done = 0;
+    xxemul_status status = xxemul_run(machine->emulator, instructions, &done);
+    if (executed) *executed = done;
+    if (machine->typed_key_left) {
+        machine->typed_key_left = done < machine->typed_key_left ? machine->typed_key_left - done : 0u;
+        if (!machine->typed_key_left && xxemul_dos_release_typed_key(machine->emulator) != XXEMUL_STATUS_OK) machine->typed_key_left = 1u;
+    }
     switch (status) {
         case XXEMUL_STATUS_OK:
         case XXEMUL_STATUS_LIMIT_REACHED: return GUEST_RUNNING;
@@ -286,7 +297,9 @@ int guest_select_floppy(guest_machine *machine, unsigned drive, unsigned disk)
 
 int guest_key(guest_machine *machine, uint8_t ascii, uint8_t scan_code)
 {
-    return xxemul_dos_push_key(machine->emulator, ascii, scan_code) == XXEMUL_STATUS_OK;
+    if (xxemul_dos_type_key(machine->emulator, ascii, scan_code) != XXEMUL_STATUS_OK) return 0;
+    machine->typed_key_left = TYPED_KEY_INSTRUCTIONS;
+    return 1;
 }
 
 uint32_t guest_device_caps(const guest_machine *machine)

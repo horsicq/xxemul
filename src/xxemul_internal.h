@@ -37,6 +37,8 @@ xxemul_status xxemul_dos_attach_floppy(xxemul *emulator, char drive, const char 
 uint16_t xxemul_dos_floppy_ioctl(xxemul *emulator, unsigned drive, uint16_t function);
 
 int xxemul_display_ascii_glyph_pixel(uint8_t character, unsigned x, unsigned y);
+/* One row of an 8-pixel-wide ROM font glyph of the given height, leftmost pixel in bit 7. */
+uint8_t xxemul_display_font_row(uint8_t character, unsigned height, unsigned row);
 
 typedef struct xxemul_amigaos xxemul_amigaos;
 typedef struct xxemul_windows xxemul_windows;
@@ -130,6 +132,11 @@ typedef struct xxemul_dpmi_memory_block {
 /* 16-byte VGA static functionality table in the ROM segment (past the thunks),
  * returned by INT 10h AH=1Bh so a guest's VGA path reads valid capabilities. */
 #define XXEMUL_DOS_VGA_FUNC_TABLE_OFFSET 0x0200u
+/* ROM fonts (INT 10h AX=1130h). FA6Eh is the fixed PC BIOS place of the first 128 8x8 glyphs. */
+#define XXEMUL_DOS_FONT_8X16_OFFSET 0xd000u
+#define XXEMUL_DOS_FONT_8X14_OFFSET 0xe000u
+#define XXEMUL_DOS_FONT_8X8_HIGH_OFFSET 0xf000u
+#define XXEMUL_DOS_FONT_8X8_OFFSET 0xfa6eu
 
 typedef struct xxemul_dpmi_callback {
     uint32_t procedure_offset, packet_offset;
@@ -233,6 +240,9 @@ typedef struct xxemul_dos_sb {
     uint8_t dma_mask;         /* Bit n set = channel n masked. */
     uint8_t dma_flipflop;     /* 0 = next byte is the low one. */
     uint64_t dma_fraction;    /* Sample-clock remainder carried between advances. */
+    uint8_t dma_page[4];      /* Address bits 16-23 per channel (ports 87h, 83h, 81h, 82h). */
+    uint8_t e2_value;         /* DSP E2h identification accumulator, AAh after a reset. */
+    uint8_t e2_count;         /* E2h bytes received since the reset. */
 } xxemul_dos_sb;
 
 /* LIM EMS 4.0 expanded memory (INT 67h): a backing pool paged through a 64 KiB
@@ -560,6 +570,7 @@ struct xxemul {
     uint8_t dos_irq0_pending;
     uint8_t dos_irq0_in_service;
     uint8_t dos_irq1_pending;
+    uint8_t dos_typed_key; /* HID usage held down by xxemul_dos_type_key, 0 when none. */
     uint8_t dos_irq1_in_service;
     uint8_t dos_irq3_in_service; /* COM2/COM4 serial IRQ in service. */
     uint8_t dos_irq4_in_service; /* COM1/COM3 serial IRQ in service. */
@@ -572,6 +583,8 @@ struct xxemul {
      * on the handler's STI to let its hooked INT 08 advance the BIOS tick). */
     uint8_t dos_bios_irq_window;
     uint8_t dos_no_8087;
+    uint8_t dos_hlt_waits;   /* HLT with IF set waits for the next interrupt instead of ending the run */
+    uint8_t dos_hlt_waiting; /* the CPU sits after such a HLT */
     uint64_t dos_call_next_ip;
     uint8_t dos_context_transfer;
     xxemul_dpmi_callback dos_dpmi_callbacks[XXEMUL_DPMI_CALLBACK_SLOTS];
@@ -718,7 +731,7 @@ static inline uint32_t xxemul_dos_clock_quantum(const xxemul *emulator)
 {
     /* The normal DOS clock is deliberately coarse. A fast IRQ0 timer needs
      * a finer instruction clock so a typical ISR can return to the guest. */
-    const uint32_t instructions_per_irq = 64u;
+    const uint32_t instructions_per_irq = 300u;
     if (!emulator->dos_pit0.reload) return emulator->dos_pit_clocks_per_instruction;
     uint32_t limit = emulator->dos_pit0.reload / instructions_per_irq;
     if (!limit) limit = 1u;
@@ -787,6 +800,8 @@ uint16_t xxemul_dpmi_segment_selector(xxemul *emulator, uint16_t segment);
 int xxemul_dpmi_selector_segment(xxemul *emulator, uint16_t selector, uint16_t *segment);
 int xxemul_dpmi_client_active(const xxemul *emulator);
 xxemul_status xxemul_dpmi_dispatch_exception(xxemul *emulator, uint32_t fault, xxemul_step_info *info);
+void xxemul_dos_store_video_switches(xxemul *emulator);
+int xxemul_x86_dos_irq_ready(const xxemul *emulator);
 xxemul_status xxemul_x86_dos_dispatch_irqs(xxemul *emulator, xxemul_step_info *info, int completed, int *entered);
 size_t xxemul_x86_format_current(xxemul *emulator, char *buffer, size_t buffer_size);
 

@@ -1055,8 +1055,10 @@ xxemul_status xxemul_set_machine_profile(xxemul *emulator, const xxemul_machine_
         xxemul_machine_profile_default(&emulator->machine_profile);
     }
     /* Refresh the BIOS data area hard-disk count for a machine already in DOS mode. */
-    if (emulator->dos_mode && emulator->region_size > 0x475u)
+    if (XXEMUL_ENABLE_MSDOS && emulator->dos_mode && emulator->region_size > 0x48au) {
         emulator->region_data[0x475u] = emulator->machine_profile.fixed_disk_count;
+        xxemul_dos_store_video_switches(emulator);
+    }
     return XXEMUL_STATUS_OK;
 }
 
@@ -1456,7 +1458,17 @@ xxemul_status xxemul_step(xxemul *emulator, xxemul_step_info *info)
     xxemul_step_ring_record(emulator);
     emulator->windows_native_policy_locked = 1u;
     emulator->in_step = 1;
-    status = xxemul_step_inner(emulator, info);
+    int hlt_waiting = XXEMUL_ENABLE_MSDOS && emulator->dos_hlt_waiting && !emulator->halted;
+    if (hlt_waiting) {
+        if (info != NULL) {
+            xx_mem_zero(info, sizeof(*info));
+            (void)xxemul_get_current_address(emulator, &info->address);
+            info->next_address = info->address;
+        }
+        status = XXEMUL_STATUS_OK;
+    } else {
+        status = xxemul_step_inner(emulator, info);
+    }
     /* The history is recorded only when XXEMUL_STEP_TRACE is set. Dump it on
      * the instruction limit too: a stub that spins without APIs is otherwise
      * invisible (Upack 0.399 post-transfer loop). */
@@ -1471,7 +1483,9 @@ xxemul_status xxemul_step(xxemul *emulator, xxemul_step_info *info)
         xxemul_bios_advance_clock(emulator);
         /* The dispatcher owns shared interrupt eligibility. Protected DPMI
          * clients use its bounded default-BIOS virtual timer service. */
-        status = xxemul_x86_dos_dispatch_irqs(emulator, info, 1, NULL);
+        int wake = hlt_waiting && xxemul_x86_dos_irq_ready(emulator), entered = 0;
+        status = xxemul_x86_dos_dispatch_irqs(emulator, info, 1, &entered);
+        if (hlt_waiting && (wake || entered)) emulator->dos_hlt_waiting = 0u;
     } else if (XXEMUL_ENABLE_MSDOS && status == XXEMUL_STATUS_INPUT_REQUIRED && emulator->dos_mode && !emulator->win16 && emulator->dos_irq1_pending) {
         /* A BIOS/DOS input call can block at its opcode while a guest INT09
          * hook is responsible for making the pending key visible to it. */

@@ -41,6 +41,42 @@ static void bios_iret_vector(uint8_t *memory, unsigned vector, uint16_t offset)
     memory[(XXEMUL_DOS_ROM_SEGMENT << 4u) + offset] = 0xcfu;
 }
 
+static void bios_store_word(uint8_t *at, uint16_t value)
+{
+    at[0] = (uint8_t)value;
+    at[1] = (uint8_t)(value >> 8u);
+}
+
+static void bios_font_vector(uint8_t *memory, unsigned vector, uint16_t offset)
+{
+    bios_store_word(memory + vector * 4u, offset);
+    bios_store_word(memory + vector * 4u + 2u, XXEMUL_DOS_ROM_SEGMENT);
+}
+
+/* INT 43h points to the font of the current graphics mode, INT 1Fh to the upper 128 8x8 glyphs. */
+static uint8_t bios_select_font(xxemul *emulator, unsigned height)
+{
+    bios_font_vector(emulator->region_data, 0x43u, height == 8u    ? XXEMUL_DOS_FONT_8X8_OFFSET
+                                                   : height == 14u ? XXEMUL_DOS_FONT_8X14_OFFSET
+                                                                   : XXEMUL_DOS_FONT_8X16_OFFSET);
+    return (uint8_t)height;
+}
+
+static void bios_initialize_fonts(xxemul *emulator)
+{
+    uint8_t *rom = emulator->region_data + (XXEMUL_DOS_ROM_SEGMENT << 4u);
+    for (unsigned c = 0u; c < 256u; ++c) {
+        uint8_t *small = rom + (c < 128u ? XXEMUL_DOS_FONT_8X8_OFFSET + c * 8u : XXEMUL_DOS_FONT_8X8_HIGH_OFFSET + (c - 128u) * 8u);
+        for (unsigned y = 0u; y < 16u; ++y) {
+            rom[XXEMUL_DOS_FONT_8X16_OFFSET + c * 16u + y] = xxemul_display_font_row((uint8_t)c, 16u, y);
+            if (y < 14u) rom[XXEMUL_DOS_FONT_8X14_OFFSET + c * 14u + y] = xxemul_display_font_row((uint8_t)c, 14u, y);
+            if (y < 8u) small[y] = xxemul_display_font_row((uint8_t)c, 8u, y);
+        }
+    }
+    bios_font_vector(emulator->region_data, 0x1fu, XXEMUL_DOS_FONT_8X8_HIGH_OFFSET);
+    (void)bios_select_font(emulator, 16u);
+}
+
 void xxemul_bios_initialize_vectors(xxemul *emulator)
 {
     /* DOS extenders read the model byte to choose an A20 control method.
@@ -50,6 +86,7 @@ void xxemul_bios_initialize_vectors(xxemul *emulator)
         0xeau, (uint8_t)(XXEMUL_BIOS_RESET_STUB_OFFSET & 0xffu), (uint8_t)(XXEMUL_BIOS_RESET_STUB_OFFSET >> 8u),
         (uint8_t)(XXEMUL_DOS_ROM_SEGMENT & 0xffu), (uint8_t)(XXEMUL_DOS_ROM_SEGMENT >> 8u), '1', '1', '/', '1', '5', '/', '8', '5', 0x00u, 0xfcu, 0x55u};
     uint8_t *memory = emulator->region_data;
+    bios_initialize_fonts(emulator);
     /* A guest can save these entries through the IVT and chain to them. */
     bios_iret_vector(memory, 0x21u, XXEMUL_DOS_INT21_THUNK_OFFSET);
     bios_iret_vector(memory, 0x10u, XXEMUL_DOS_INT10_THUNK_OFFSET);
@@ -101,6 +138,18 @@ void xxemul_bios_initialize_vectors(xxemul *emulator)
     }
     memory[(XXEMUL_DOS_ROM_SEGMENT << 4u) + XXEMUL_BIOS_RESET_STUB_OFFSET] = 0xf4u;
     memcpy(memory + XXEMUL_BIOS_RESET_VECTOR_ADDRESS, reset_vector, sizeof(reset_vector));
+}
+
+/* BDA 40:87h-8Ah: what an EGA/VGA BIOS leaves there. The Microsoft graphics
+ * library checks them after INT 10h/1Bh and falls back to CGA when they are 0. */
+void xxemul_dos_store_video_switches(xxemul *emulator)
+{
+    const unsigned adapter = emulator->machine_profile.video_adapter;
+    uint8_t *bda = emulator->region_data + 0x487u;
+    bda[0] = adapter >= XXEMUL_VIDEO_ADAPTER_EGA ? 0x60u : 0u; /* 256 KiB, color, active */
+    bda[1] = adapter >= XXEMUL_VIDEO_ADAPTER_EGA ? 0xf9u : 0u; /* feature bits and switches, as INT 10h/12h returns them */
+    bda[2] = adapter == XXEMUL_VIDEO_ADAPTER_VGA ? 0x51u : 0u; /* VGA active, gray summing off, 400 lines */
+    bda[3] = adapter == XXEMUL_VIDEO_ADAPTER_VGA ? 0x0bu : 0u; /* display combination index */
 }
 
 void xxemul_bios_initialize_timer(xxemul *emulator)
@@ -385,6 +434,14 @@ static xxemul_status xxemul_bios_video(xxemul *emulator)
             emulator->region_data[0x44bu] = 0u;
             emulator->region_data[0x463u] = emulator->video_mode == 7u ? 0xb4u : 0xd4u;
             emulator->region_data[0x464u] = 3u;
+            {
+                const uint8_t mode = emulator->video_mode;
+                const unsigned height = mode == 0x0fu || mode == 0x10u                                         ? 14u
+                                        : mode <= 3u || mode == 7u || mode == 0x11u || mode == 0x12u ? 16u
+                                                                                                                : 8u;
+                emulator->region_data[0x484u] = mode == 0x11u || mode == 0x12u ? 29u : 24u;
+                emulator->region_data[0x485u] = bios_select_font(emulator, height);
+            }
             return XXEMUL_STATUS_OK;
         case 0x02u:
             emulator->cursor_row = (uint8_t)(emulator->x86.gpr[XXEMUL_X86_RDX] >> 8);
@@ -511,6 +568,38 @@ static xxemul_status xxemul_bios_video(xxemul *emulator)
             xxemul_bios_set_ax(emulator, (uint16_t)(xxemul_video_text_columns(emulator->video_mode) << 8) | emulator->video_mode);
             emulator->x86.gpr[XXEMUL_X86_RBX] &= ~UINT64_C(0xff00);
             return XXEMUL_STATUS_OK;
+        case 0x11u: {
+            /* Character generator: only the font pointers; the text renderer has one fixed font. */
+            const uint8_t sub = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
+            const uint16_t es = emulator->x86.segment[XXEMUL_X86_ES], bp = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBP];
+            uint8_t *memory = emulator->region_data;
+            if (sub == 0x20u || sub == 0x21u) {
+                uint8_t *entry = memory + (sub == 0x20u ? 0x1fu : 0x43u) * 4u;
+                if (sub == 0x21u) memory[0x485u] = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RCX];
+                bios_store_word(entry, bp);
+                bios_store_word(entry + 2u, es);
+            } else if (sub >= 0x22u && sub <= 0x24u) {
+                memory[0x485u] = bios_select_font(emulator, sub == 0x22u ? 14u : sub == 0x23u ? 8u : 16u);
+            } else if (sub == 0x30u) {
+                static const uint16_t fonts[] = {0u, 0u, XXEMUL_DOS_FONT_8X14_OFFSET, XXEMUL_DOS_FONT_8X8_OFFSET, XXEMUL_DOS_FONT_8X8_HIGH_OFFSET,
+                                                 XXEMUL_DOS_FONT_8X14_OFFSET, XXEMUL_DOS_FONT_8X16_OFFSET, XXEMUL_DOS_FONT_8X16_OFFSET};
+                const uint8_t selection = (uint8_t)(emulator->x86.gpr[XXEMUL_X86_RBX] >> 8u);
+                uint16_t segment = XXEMUL_DOS_ROM_SEGMENT, offset;
+                if (selection >= sizeof(fonts) / sizeof(fonts[0])) return XXEMUL_STATUS_OK;
+                offset = fonts[selection];
+                if (selection < 2u) {
+                    const uint8_t *entry = memory + (selection ? 0x43u : 0x1fu) * 4u;
+                    offset = (uint16_t)(entry[0] | ((uint16_t)entry[1] << 8u));
+                    segment = (uint16_t)(entry[2] | ((uint16_t)entry[3] << 8u));
+                }
+                if (emulator->mode != XXEMUL_MODE_X86_16 || (emulator->dos_cr0 & 1u)) return XXEMUL_STATUS_OK;
+                if (xxemul_x86_load_segment(emulator, XXEMUL_X86_ES, segment) != XXEMUL_STATUS_OK) return XXEMUL_STATUS_OK;
+                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBP, offset);
+                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RCX, memory[0x485u]);
+                emulator->x86.gpr[XXEMUL_X86_RDX] = (emulator->x86.gpr[XXEMUL_X86_RDX] & ~UINT64_C(0xff)) | memory[0x484u];
+            }
+            return XXEMUL_STATUS_OK;
+        }
         case 0x12u:
             /* VGA/EGA alternate-function select. BL=10h returns adapter info so
              * programs detect the graphics card from the machine profile. */
@@ -557,11 +646,7 @@ static xxemul_status xxemul_bios_video(xxemul *emulator)
                 b[0x2a] = 2u;                        /* scan lines: 2 = 400 */
                 b[0x31] = 3u;                        /* 256 KiB of video memory */
             }
-            /* AL is deliberately left unchanged (not set to 1Bh). Detectors that
-             * scan the returned block for non-zero data still see a VGA (e.g.
-             * Bananoid); but programs that gate a separate VGA-only render path on
-             * AL==1Bh (e.g. Hugo) keep their EGA path, which this emulator renders
-             * correctly, avoiding a regression on games that already worked. */
+            emulator->x86.gpr[XXEMUL_X86_RAX] = (emulator->x86.gpr[XXEMUL_X86_RAX] & ~UINT64_C(0xff)) | 0x1bu;
             return XXEMUL_STATUS_OK;
         }
         case 0x4fu: { /* VESA VBE. */

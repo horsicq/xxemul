@@ -306,6 +306,13 @@ static uint8_t planar_pixel(const xxemul_vga_planar *vga, size_t offset, uint8_t
     return color;
 }
 
+/* The BIOS does not check the position; a dot off the screen must not stop the guest. */
+static xxemul_status pixel_outside(uint8_t *color, int writing)
+{
+    if (!writing) *color = 0u;
+    return XXEMUL_STATUS_OK;
+}
+
 xxemul_status xxemul_video_pixel(xxemul *emulator, unsigned x, unsigned y, uint8_t *color, int writing)
 {
     if (xxemul_video_is_planar16(emulator->video_mode)) {
@@ -315,7 +322,7 @@ xxemul_status xxemul_video_pixel(xxemul *emulator, unsigned x, unsigned y, uint8
         unsigned plane;
         unsigned width, height;
         planar16_geometry(emulator->video_mode, &width, &height);
-        if (x >= width || y >= height) return XXEMUL_STATUS_ADDRESS_FAULT;
+        if (x >= width || y >= height) return pixel_outside(color, writing);
         offset = y * (width / 8u) + x / 8u;
         mask = (uint8_t)(0x80u >> (x & 7u));
         if (!writing) {
@@ -332,14 +339,24 @@ xxemul_status xxemul_video_pixel(xxemul *emulator, unsigned x, unsigned y, uint8
         uint8_t *pixel;
         if (unchained_256(emulator)) {
             const xxemul_vga_scanout scanout = scanout_256(emulator);
-            if (x >= scanout.width || y >= scanout.height) return XXEMUL_STATUS_ADDRESS_FAULT;
+            if (x >= scanout.width || y >= scanout.height) return pixel_outside(color, writing);
             pixel = scanout_256_pixel(emulator->vga_planar, &scanout, x, y);
         } else {
-            if (x >= 320u || y >= 200u) return XXEMUL_STATUS_ADDRESS_FAULT;
+            if (x >= 320u || y >= 200u) return pixel_outside(color, writing);
             pixel = emulator->region_data + XXEMUL_GRAPHICS_BASE + y * 320u + x;
         }
         if (writing) *pixel = *color;
         else *color = *pixel;
+    } else if (xxemul_video_is_cga(emulator->video_mode)) {
+        const unsigned bits = emulator->video_mode == 0x06u ? 1u : 2u, per_byte = 8u / bits;
+        const uint8_t mask = (uint8_t)((1u << bits) - 1u);
+        if (x >= 80u * per_byte || y >= 200u) return pixel_outside(color, writing);
+        /* Even rows at B800:0000, odd rows at B800:2000; the leftmost pixel is in the high bits. */
+        uint8_t *byte = emulator->region_data + 0xb8000u + (y & 1u) * 0x2000u + (y / 2u) * 80u + x / per_byte;
+        const unsigned shift = 8u - bits - (x % per_byte) * bits;
+        if (!writing) *color = (uint8_t)((*byte >> shift) & mask);
+        else if (*color & 0x80u) *byte ^= (uint8_t)((*color & mask) << shift);
+        else *byte = (uint8_t)((*byte & ~(mask << shift)) | ((*color & mask) << shift));
     } else {
         return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     }
@@ -882,6 +899,17 @@ static int text_pixel(uint8_t character, unsigned x, unsigned y)
         if (x < 1u || x > 5u || y < 2u || y >= 17u) return 0;
         return (xxemul_font[character - 32u][(y - 2u) * 7u / 15u] & (1u << (5u - x))) != 0u;
     }
+}
+
+uint8_t xxemul_display_font_row(uint8_t character, unsigned height, unsigned row)
+{
+    uint8_t bits = 0u;
+    if (character < 32u || character == 127u || row >= height) return 0u;
+    /* The 8x8 font keeps every row of the 5x7 glyphs instead of sampling the tall cell. */
+    if (height == 8u && character < 127u) return row < 7u ? (uint8_t)(xxemul_font[character - 32u][row] << 2u) : 0u;
+    for (unsigned x = 0u; x < 8u; ++x)
+        if (text_pixel(character, x, row * XXEMUL_TEXT_CELL_HEIGHT / height)) bits |= (uint8_t)(0x80u >> x);
+    return bits;
 }
 
 int xxemul_display_ascii_glyph_pixel(uint8_t character, unsigned x, unsigned y)

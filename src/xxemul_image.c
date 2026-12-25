@@ -492,6 +492,14 @@ xxemul_status xxemul_dos_set_no_8087(xxemul *emulator, int disabled)
     return XXEMUL_STATUS_OK;
 }
 
+xxemul_status xxemul_dos_set_hlt_waits(xxemul *emulator, int waits)
+{
+    if (!XXEMUL_ENABLE_MSDOS || emulator == NULL || !emulator->dos_mode || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    emulator->dos_hlt_waits = waits != 0;
+    if (!waits) emulator->dos_hlt_waiting = 0u;
+    return XXEMUL_STATUS_OK;
+}
+
 xxemul_status xxemul_dos_set_dpmi_memory(xxemul *emulator, uint32_t mib)
 {
     const uint32_t mib_bytes = UINT32_C(1024) * 1024u;

@@ -2201,10 +2201,18 @@ static void dos_fcb_set_current_record(uint8_t *fcb, uint32_t record)
     fcb[32] = (uint8_t)(record % 128u);
 }
 
+static void dos_fcb_set_random_record(uint8_t *fcb, uint32_t record, uint32_t record_size)
+{
+    xxemul_dos_write_word(fcb + 33u, (uint16_t)record);
+    fcb[35] = (uint8_t)(record >> 16u);
+    if (record_size < 64u) fcb[36] = (uint8_t)(record >> 24u);
+}
+
 static uint8_t dos_fcb_transfer(xxemul *emulator, xx_io_device *file, uint8_t *fcb, uint8_t function)
 {
     int block = function == 0x27u || function == 0x28u;
-    int writing = function == 0x22u || function == 0x28u;
+    int sequential = function == 0x14u || function == 0x15u;
+    int writing = function == 0x15u || function == 0x22u || function == 0x28u;
     uint16_t offset = emulator->dos_dta_offset;
     uint16_t count = block ? (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX] : 1u;
     uint16_t record_size = dos_word(fcb + 14u);
@@ -2217,8 +2225,9 @@ static uint8_t dos_fcb_transfer(xxemul *emulator, xx_io_device *file, uint8_t *f
     if (!count && !writing) return 0u;
     if (!record_size || wanted > 0x10000u - (unsigned)offset) return 2u;
     if (record_size < 64u) record |= (uint32_t)fcb[36] << 24u;
+    if (sequential) record = (uint32_t)dos_word(fcb + 12u) * 128u + fcb[32];
     position = (int64_t)record * record_size;
-    if (!block) dos_fcb_set_current_record(fcb, record);
+    if (!block && !sequential) dos_fcb_set_current_record(fcb, record);
     if ((writing && (position > DOS_MAX_FILE_SIZE || wanted > DOS_MAX_FILE_SIZE - (uint64_t)position)) ||
         xx_io_seek64(file, position, SEEK_SET) != 0) {
         if (block) xxemul_x86_set_reg16(emulator, XXEMUL_X86_RCX, 0u);
@@ -2251,12 +2260,11 @@ static uint8_t dos_fcb_transfer(xxemul *emulator, xx_io_device *file, uint8_t *f
         dos_dta_write(emulator, offset, buffer, (uint32_t)count * record_size);
     }
     free(buffer);
+    if (sequential && count) dos_fcb_set_current_record(fcb, record + 1u);
     if (block) {
         record += count;
         dos_fcb_set_current_record(fcb, record);
-        xxemul_dos_write_word(fcb + 33u, (uint16_t)record);
-        fcb[35] = (uint8_t)(record >> 16u);
-        if (record_size < 64u) fcb[36] = (uint8_t)(record >> 24u);
+        dos_fcb_set_random_record(fcb, record, record_size);
         xxemul_x86_set_reg16(emulator, XXEMUL_X86_RCX, count);
     }
     if (transferred == (ssize_t)wanted) return 0u;
@@ -2268,7 +2276,7 @@ static uint8_t dos_fcb_interrupt(xxemul *emulator, dos_session *session, uint8_t
 {
     uint8_t fcb[DOS_FCB_SIZE];
     uint8_t result;
-    uint8_t missing = function == 0x21u || function == 0x22u || function == 0x27u || function == 0x28u ? 1u : 0xffu;
+    uint8_t missing = function == 0x14u || function == 0x15u || function == 0x21u || function == 0x22u || function == 0x27u || function == 0x28u ? 1u : 0xffu;
     uint16_t segment = emulator->x86.segment[XXEMUL_X86_DS];
     uint16_t offset = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
     if (!session) return missing;
@@ -2276,6 +2284,24 @@ static uint8_t dos_fcb_interrupt(xxemul *emulator, dos_session *session, uint8_t
     if (fcb[0] == 0xffu) offset = (uint16_t)(offset + 7u); /* Extended FCB header. */
     dos_guest_read(emulator, segment, offset, fcb, sizeof(fcb));
     if (function == 0x13u) return dos_fcb_delete(session, fcb);
+    if (function == 0x23u) {
+        /* File size in records, rounded up, goes to the random record field. */
+        char guest[15], host[DOS_MAX_PATH];
+        dos_file_metadata metadata;
+        uint32_t record_size = dos_word(fcb + 14u), records;
+        if (!dos_fcb_filename(fcb, guest) || dos_resolve(session, guest, host, sizeof(host), 0) || !dos_metadata(session, host, &metadata) ||
+            (metadata.attributes & 0x10u)) return 0xffu;
+        if (!record_size) record_size = 128u;
+        records = (uint32_t)(((uint64_t)metadata.size + record_size - 1u) / record_size);
+        dos_fcb_set_random_record(fcb, records, record_size);
+        dos_guest_write(emulator, segment, offset, fcb, sizeof(fcb));
+        return 0u;
+    }
+    if (function == 0x24u) {
+        dos_fcb_set_random_record(fcb, (uint32_t)dos_word(fcb + 12u) * 128u + fcb[32], dos_word(fcb + 14u));
+        dos_guest_write(emulator, segment, offset, fcb, sizeof(fcb));
+        return 0u;
+    }
     if (function == 0x0fu || function == 0x16u) {
         result = dos_fcb_open(session, fcb, function == 0x16u);
         if (result != 0u) return result;
@@ -2435,6 +2461,41 @@ static void dos_process_segments(xxemul *emulator)
     }
 }
 
+static int dos_is_shell_name(const char *name)
+{
+    static const char shell[] = "COMMAND.COM";
+    size_t length = strlen(name), i;
+    if (length < sizeof(shell) - 1u) return 0;
+    name += length - (sizeof(shell) - 1u);
+    for (i = 0; i < sizeof(shell) - 1u; ++i)
+        if (toupper((unsigned char)name[i]) != shell[i]) return 0;
+    return length == sizeof(shell) - 1u || name[-1] == '\\' || name[-1] == '/' || name[-1] == ':';
+}
+
+/* Splits a "/C program args" command tail: program goes to name, tail becomes " args". */
+static int dos_shell_program(uint8_t tail[128], char name[DOS_MAX_GUEST_PATH])
+{
+    uint8_t rest[128] = {0};
+    size_t end = tail[0] > 126u ? 126u : tail[0], at = 1u, length = 0;
+    ++end;
+    while (at < end && (tail[at] == ' ' || tail[at] == '\t')) ++at;
+    if (at + 2u > end || tail[at] != '/' || toupper(tail[at + 1u]) != 'C') return 0;
+    at += 2u;
+    while (at < end && (tail[at] == ' ' || tail[at] == '\t')) ++at;
+    while (at < end && tail[at] > ' ' && tail[at] != '/') {
+        if (tail[at] == '<' || tail[at] == '>' || tail[at] == '|' || length + 5u >= DOS_MAX_GUEST_PATH) return 0;
+        name[length++] = (char)tail[at++];
+    }
+    if (!length) return 0;
+    for (size_t i = at; i < end; ++i) if (tail[i] == '<' || tail[i] == '>' || tail[i] == '|') return 0;
+    name[length] = 0;
+    rest[0] = (uint8_t)(end - at);
+    memcpy(rest + 1u, tail + at, end - at);
+    rest[1u + end - at] = 0x0du;
+    memcpy(tail, rest, sizeof(rest));
+    return 1;
+}
+
 xxemul_status xxemul_dos_files_exec(xxemul *emulator)
 {
     dos_session *session;
@@ -2450,6 +2511,7 @@ xxemul_status xxemul_dos_files_exec(xxemul *emulator)
     unsigned drive;
     xxemul_x86_state state;
     uint8_t function;
+    int shell = 0;
 
     if (!emulator || !emulator->dos_mode) return XXEMUL_STATUS_INVALID_ARGUMENT;
     function = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
@@ -2474,6 +2536,23 @@ xxemul_status xxemul_dos_files_exec(xxemul *emulator)
         return XXEMUL_STATUS_OK;
     }
     error = dos_child_read(session, name, host, &drive, &image, function == 3u, emulator->dos_exe_rules);
+    if (error == 2u && function == 0u && dos_is_shell_name(name)) {
+        /* No command interpreter is installed: start the program of "COMMAND.COM /C program args" directly. */
+        dos_real_read(emulator, emulator->x86.segment[XXEMUL_X86_ES], (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX], block, sizeof(block));
+        dos_real_read(emulator, dos_word(block + 4u), dos_word(block + 2u), tail, sizeof(tail));
+        shell = dos_shell_program(tail, name);
+        if (shell) {
+            static const char *const extensions[] = {".COM", ".EXE"};
+            const size_t length = strlen(name);
+            const char *leaf = name;
+            for (i = 0; i < length; ++i) if (name[i] == '\\' || name[i] == '/' || name[i] == ':') leaf = name + i + 1u;
+            if (strchr(leaf, '.')) error = dos_child_read(session, name, host, &drive, &image, 0, emulator->dos_exe_rules);
+            else for (i = 0; i < 2u && error == 2u; ++i) {
+                strcpy(name + length, extensions[i]);
+                error = dos_child_read(session, name, host, &drive, &image, 0, emulator->dos_exe_rules);
+            }
+        }
+    }
     if (function == 3u) {
         if (!error) error = dos_load_overlay(emulator, &image);
         free(image.bytes);
@@ -2486,8 +2565,8 @@ xxemul_status xxemul_dos_files_exec(xxemul *emulator)
     command_segment = dos_word(block + 4u);
     /* DOS EXEC copies the caller's full command buffer into the child PSP.
      * The child can interpret an application-specific tail. */
-    dos_real_read(emulator, command_segment, command_offset, tail, sizeof(tail));
-    for (i = 0; i < 2u; ++i) {
+    if (!shell) dos_real_read(emulator, command_segment, command_offset, tail, sizeof(tail));
+    for (i = 0; i < 2u && !shell; ++i) {
         uint16_t offset = dos_word(block + 6u + i * 4u), segment = dos_word(block + 8u + i * 4u);
         if (offset || segment) dos_real_read(emulator, segment, offset, fcb + i * 16u, 16u);
     }
@@ -3072,9 +3151,13 @@ xxemul_status xxemul_dos_files_interrupt(xxemul *emulator, uint8_t function)
         case 0x0fu:
         case 0x10u:
         case 0x13u:
+        case 0x14u:
+        case 0x15u:
         case 0x16u:
         case 0x21u:
         case 0x22u:
+        case 0x23u:
+        case 0x24u:
         case 0x27u:
         case 0x28u: {
             uint8_t result = dos_fcb_interrupt(emulator, session, function);

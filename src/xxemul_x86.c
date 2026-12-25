@@ -1491,7 +1491,16 @@ static xxemul_status xxemul_x86_decode_current_tracked(xxemul *emulator, cdisasm
     }
     emulator->x86_fetching = 1;
     for (available = sizeof(code); available != 0u; --available) {
-        status = xxemul_x86_guest_memory_tracked(emulator, fetch_address, code, available, 0, page_fault_error);
+        size_t head = available;
+        /* Real mode: the bytes after offset FFFFh come from offset 0 of the same segment. */
+        if (emulator->dos_mode && (emulator->dos_cr0 & 1u) == 0u && emulator->x86.ip <= 0xffffu && emulator->x86.ip + available > 0x10000u)
+            head = (size_t)(0x10000u - emulator->x86.ip);
+        status = xxemul_x86_guest_memory_tracked(emulator, fetch_address, code, head, 0, page_fault_error);
+        if (status == XXEMUL_STATUS_OK && head < available) {
+            uint64_t wrapped;
+            status = xxemul_x86_dos_address(emulator, XXEMUL_X86_CS, 0u, 1u, &wrapped);
+            if (status == XXEMUL_STATUS_OK) status = xxemul_x86_guest_memory_tracked(emulator, wrapped, code + head, available - head, 0, page_fault_error);
+        }
         if (status == XXEMUL_STATUS_OK) break;
     }
     emulator->x86_fetching = 0;
@@ -1749,6 +1758,12 @@ static void xxemul_x86_dos_pic_eoi(xxemul *emulator, uint8_t value)
     else if (irq == 3u) emulator->dos_irq3_in_service = 0u;
     else if (irq == 4u) emulator->dos_irq4_in_service = 0u;
     else if (irq == (unsigned)(emulator->dos_sb.irq & 7u)) emulator->dos_sb.irq_in_service = 0u;
+}
+
+/* An unmasked request is waiting, so the CPU leaves HLT. */
+int xxemul_x86_dos_irq_ready(const xxemul *emulator)
+{
+    return (xxemul_x86_dos_pic_irr(emulator) & (uint8_t)~emulator->dos_pic_master_mask) != 0u;
 }
 
 xxemul_status xxemul_x86_dos_dispatch_irqs(xxemul *emulator, xxemul_step_info *info, int completed, int *entered)
@@ -7220,6 +7235,10 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             status = xxemul_x86_write_register(emulator, size == 2u ? CDISASM_X86_REG_DX : size == 4u ? CDISASM_X86_REG_EDX : CDISASM_X86_REG_RDX, right);
             break;
         case CDISASM_X86_NAME_HLT:
+            if (emulator->dos_mode && emulator->dos_hlt_waits && (emulator->x86.flags & XXEMUL_X86_FLAG_IF)) {
+                emulator->dos_hlt_waiting = 1u;
+                break;
+            }
             emulator->halted = 1;
             status = XXEMUL_STATUS_HALTED;
             break;

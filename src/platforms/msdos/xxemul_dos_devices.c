@@ -290,6 +290,34 @@ static xxemul_status keyboard_text(xxemul *emulator, const xxemul_input_event *e
     return status;
 }
 
+xxemul_status xxemul_dos_release_typed_key(xxemul *emulator)
+{
+    xxemul_status status;
+    if (!emulator || !emulator->dos_mode || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!emulator->dos_typed_key) return XXEMUL_STATUS_OK;
+    status = keyboard_queue_raw(emulator, emulator->dos_typed_key, 0);
+    if (status == XXEMUL_STATUS_OK) emulator->dos_typed_key = 0u;
+    return status;
+}
+
+xxemul_status xxemul_dos_type_key(xxemul *emulator, uint8_t ascii, uint8_t scan_code)
+{
+    xxemul_status released = xxemul_dos_release_typed_key(emulator);
+    if (released != XXEMUL_STATUS_OK) return released;
+    if (!scan_code) scan_code = ascii_scan(ascii);
+    if (keyboard_hooked(emulator) && scan_code) {
+        for (unsigned key = 4u; key < 256u; ++key) {
+            if (get_scan(key) != scan_code) continue;
+            xxemul_status status = keyboard_queue_raw(emulator, key, 1);
+            if (status != XXEMUL_STATUS_OK) return status;
+            emulator->dos_typed_key = (uint8_t)key;
+            keyboard_store_raw_bios(emulator, key, ascii, scan_code);
+            return XXEMUL_STATUS_OK;
+        }
+    }
+    return xxemul_dos_push_key(emulator, ascii, scan_code);
+}
+
 static uint16_t mouse_max_y(const xxemul *emulator)
 {
     unsigned width, height;
@@ -515,6 +543,8 @@ static void xxemul_dos_sb_reset(xxemul_dos_sb *sb)
     sb->playing = sb->auto_init = 0u;
     sb->irq_pending = 0u;
     sb->clocks_left = 0u;
+    sb->e2_value = 0xaau;
+    sb->e2_count = 0u;
     xxemul_dos_sb_push(sb, 0xaau); /* Reset acknowledge the host polls for. */
 }
 
@@ -531,13 +561,10 @@ static void xxemul_dos_sb_start(xxemul_dos_sb *sb, uint16_t length, int auto_ini
     sb->playing = 1u;
 }
 
-/* Move every unmasked DMA channel by `bytes` transferred samples. */
-static void xxemul_dos_dma_transfer(xxemul_dos_sb *sb, uint64_t bytes)
+/* Move one DMA channel by `left` transferred bytes; a masked channel stands still. */
+static void xxemul_dos_dma_advance(xxemul_dos_sb *sb, unsigned channel, uint64_t left)
 {
-    unsigned channel;
-    for (channel = 0u; channel < 4u; ++channel) {
-        uint64_t left = bytes;
-        if ((sb->dma_mask >> channel) & 1u) continue;
+    if (!((sb->dma_mask >> channel) & 1u)) {
         if (left <= sb->dma_count[channel]) {
             sb->dma_count[channel] = (uint16_t)(sb->dma_count[channel] - left);
             sb->dma_address[channel] = (uint16_t)(sb->dma_address[channel] + left);
@@ -551,6 +578,34 @@ static void xxemul_dos_dma_transfer(xxemul_dos_sb *sb, uint64_t bytes)
             sb->dma_mask |= (uint8_t)(1u << channel);
         }
     }
+}
+
+/* Move every unmasked DMA channel by `bytes` transferred samples. */
+static void xxemul_dos_dma_transfer(xxemul_dos_sb *sb, uint64_t bytes)
+{
+    for (unsigned channel = 0u; channel < 4u; ++channel) xxemul_dos_dma_advance(sb, channel, bytes);
+}
+
+/* DSP E2h: the card answers each byte with a scrambled one, written to memory
+ * through DMA channel 1. Creative's CT-VOICE driver keeps one of its function
+ * addresses scrambled this way and jumps to a wrong place without the answer. */
+static void xxemul_dos_sb_identify_dma(xxemul *emulator, uint8_t byte)
+{
+    static const int16_t step[4][9] = {{0x01, -0x02, -0x04, 0x08, -0x10, 0x20, 0x40, -0x80, -106},
+                                       {-0x01, 0x02, -0x04, 0x08, 0x10, -0x20, 0x40, -0x80, 165},
+                                       {-0x01, 0x02, 0x04, -0x08, 0x10, -0x20, -0x40, 0x80, -151},
+                                       {0x01, -0x02, 0x04, -0x08, -0x10, 0x20, -0x40, 0x80, 90}};
+    xxemul_dos_sb *sb = &emulator->dos_sb;
+    const int16_t *row = step[sb->e2_count & 3u];
+    const uint32_t address = ((uint32_t)sb->dma_page[1] << 16u) | sb->dma_address[1];
+    int value = sb->e2_value + row[8];
+    for (unsigned bit = 0u; bit < 8u; ++bit)
+        if ((byte >> bit) & 1u) value += row[bit];
+    sb->e2_value = (uint8_t)value;
+    sb->e2_count = (uint8_t)((sb->e2_count + 1u) & 3u);
+    if (((sb->dma_mask >> 1u) & 1u) || (sb->dma_mode[1] & 0x0cu) != 0x04u) return; /* Only device-to-memory transfers. */
+    if (address < 0x100000u) (void)xxemul_write_memory(emulator, address, &sb->e2_value, 1u);
+    xxemul_dos_dma_advance(sb, 1u, 1u);
 }
 
 static int xxemul_dos_dma_out(xxemul_dos_sb *sb, uint16_t port, uint8_t value)
@@ -627,6 +682,7 @@ static void xxemul_dos_sb_command(xxemul_dos_sb *sb, uint8_t cmd)
         case 0x48u: sb->need = 2u; break;              /* Set DMA block size. */
         case 0x80u: sb->need = 2u; break;              /* Silence period. */
         case 0xe0u: sb->need = 1u; break;              /* DSP identification (invert byte). */
+        case 0xe2u: sb->need = 1u; break;              /* DMA identification. */
         case 0xe4u: sb->need = 1u; break;              /* Write test register. */
         case 0x1cu: case 0x90u: xxemul_dos_sb_start(sb, sb->block_length, 1); break; /* Auto-init DMA output. */
         case 0x91u: xxemul_dos_sb_start(sb, sb->block_length, 0); break;             /* High-speed single-cycle. */
@@ -672,6 +728,12 @@ int xxemul_dos_sb_out(xxemul *emulator, uint16_t port, uint8_t value)
     uint16_t off;
     if (!sb->enabled) return 0;
     if (port < 0x10u) return xxemul_dos_dma_out(sb, port, value);
+    if (port >= 0x81u && port <= 0x87u) { /* DMA page registers. */
+        if (port == 0x87u) sb->dma_page[0] = value;
+        else if (port <= 0x83u) sb->dma_page[port == 0x83u ? 1u : port + 1u - 0x80u] = value;
+        else return 0;
+        return 1;
+    }
     if (port < sb->base || port >= (uint16_t)(sb->base + 0x10u)) return 0;
     off = (uint16_t)(port - sb->base);
     switch (off) {
@@ -680,7 +742,10 @@ int xxemul_dos_sb_out(xxemul *emulator, uint16_t port, uint8_t value)
             else if (sb->reset_stage) { sb->reset_stage = 0u; xxemul_dos_sb_reset(sb); }
             return 1;
         case 0xcu: /* DSP write (command, then its data bytes). */
-            if (sb->need) xxemul_dos_sb_data(sb, value);
+            if (sb->need) {
+                if (sb->command == 0xe2u) xxemul_dos_sb_identify_dma(emulator, value);
+                xxemul_dos_sb_data(sb, value);
+            }
             else xxemul_dos_sb_command(sb, value);
             return 1;
         case 0x4u: case 0x5u: /* Mixer address/data: accepted, not modelled. */

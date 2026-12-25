@@ -542,6 +542,11 @@ XXEMUL_API uint32_t xxemul_dos_linear(uint16_t segment, uint16_t offset);
 XXEMUL_API xxemul_status xxemul_dos_get_exit_code(const xxemul *emulator, uint8_t *exit_code);
 /** Enqueue an ASCII key for INT 16h; scan code is returned in AH. */
 XXEMUL_API xxemul_status xxemul_dos_push_key(xxemul *emulator, uint8_t ascii, uint8_t scan_code);
+/* Like a key pressed on the keyboard: a program with its own INT 09h handler gets the scan codes
+ * through IRQ1; otherwise the same as xxemul_dos_push_key. The key stays down until the next typed
+ * key or xxemul_dos_release_typed_key, so that a program polling its own key state can see it. */
+XXEMUL_API xxemul_status xxemul_dos_type_key(xxemul *emulator, uint8_t ascii, uint8_t scan_code);
+XXEMUL_API xxemul_status xxemul_dos_release_typed_key(xxemul *emulator);
 /** Enqueue one byte for the OS/2 process console. */
 XXEMUL_API xxemul_status xxemul_os2_push_key(xxemul *emulator, uint8_t ascii);
 /** Enqueue an OS/2 console key, including its hardware scan code. */
@@ -555,6 +560,9 @@ XXEMUL_API xxemul_status xxemul_dos_set_output_callback(xxemul *emulator, xxemul
  * ESC memory operands perform the CPU's word read without a coprocessor
  * result. Zero restores x87 emulation. */
 XXEMUL_API xxemul_status xxemul_dos_set_no_8087(xxemul *emulator, int disabled);
+/* By default HLT ends the run with XXEMUL_STATUS_HALTED. When waits is nonzero, HLT with interrupts
+ * enabled idles until the next interrupt, as on a PC; each idle step advances the guest clock. */
+XXEMUL_API xxemul_status xxemul_dos_set_hlt_waits(xxemul *emulator, int waits);
 /* Set the DPMI heap size in MiB before a DOS guest enters DPMI. The default is 16 MiB. */
 XXEMUL_API xxemul_status xxemul_dos_set_dpmi_memory(xxemul *emulator, uint32_t mib);
 /** Render 0xAARRGGBB pixels into rows of stride_pixels uint32_t values. */
