@@ -23,6 +23,9 @@ const guest_backend *win16_backend(void)
         .publish_video = guest_publish_video,
         .device_caps = guest_device_caps,
         .device_input = guest_device_input,
+        .audio_read = guest_audio_read,
+        .audio_discard = guest_audio_discard,
+        .audio_idle = guest_audio_idle,
         .save_state = guest_save_state,
         .load_state = guest_load_state,
     };

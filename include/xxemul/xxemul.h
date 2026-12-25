@@ -10,6 +10,7 @@
 
 #include "xxemul_ppc_state.h"
 #include "xxemul_spu_state.h"
+#include "xxemul_riscv_state.h"
 #include "xxemul_mos65xx_state.h"
 #include "xxemul_z80_state.h"
 #include "xxemul_m680x_state.h"
@@ -43,6 +44,7 @@ typedef uint32_t xxemul_arch;
 #define XXEMUL_ARCH_Z80 UINT32_C(8)
 #define XXEMUL_ARCH_M680X UINT32_C(9)
 #define XXEMUL_ARCH_IA64 UINT32_C(10)
+#define XXEMUL_ARCH_RISCV UINT32_C(11)
 
 typedef uint32_t xxemul_mode;
 #define XXEMUL_MODE_X86_16 UINT32_C(16)
@@ -71,6 +73,8 @@ typedef uint32_t xxemul_mode;
 #define XXEMUL_MODE_Z80_24 UINT32_C(0x702)
 #define XXEMUL_MODE_M680X_16 UINT32_C(0x801)
 #define XXEMUL_MODE_IA64 UINT32_C(0x901)
+#define XXEMUL_MODE_RISCV32 UINT32_C(0xa01)
+#define XXEMUL_MODE_RISCV64 UINT32_C(0xa02)
 
 /* Minimal IA-64 state. gr[32..127] are the bounded physical stacked-register
  * backing; logical r32 starts at gr[32+rse_base]. Register-stack spilling,
@@ -600,6 +604,8 @@ XXEMUL_API xxemul_status xxemul_get_ppc_state(const xxemul *emulator, xxemul_ppc
 XXEMUL_API xxemul_status xxemul_set_ppc_state(xxemul *emulator, const xxemul_ppc_state *state);
 XXEMUL_API xxemul_status xxemul_get_spu_state(const xxemul *emulator, xxemul_spu_state *state);
 XXEMUL_API xxemul_status xxemul_set_spu_state(xxemul *emulator, const xxemul_spu_state *state);
+XXEMUL_API xxemul_status xxemul_get_riscv_state(const xxemul *emulator, xxemul_riscv_state *state);
+XXEMUL_API xxemul_status xxemul_set_riscv_state(xxemul *emulator, const xxemul_riscv_state *state);
 XXEMUL_API xxemul_status xxemul_get_mos65xx_state(const xxemul *emulator, xxemul_mos65xx_state *state);
 XXEMUL_API xxemul_status xxemul_set_mos65xx_state(xxemul *emulator, const xxemul_mos65xx_state *state);
 XXEMUL_API xxemul_status xxemul_get_z80_state(const xxemul *emulator, xxemul_z80_state *state);

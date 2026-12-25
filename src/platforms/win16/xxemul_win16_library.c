@@ -376,6 +376,42 @@ xxemul_status win16_library_finish_initialization(xxemul_win16 *process)
     return jump_to_export(process, target);
 }
 
+/* Functions stay behind lazy gates. A reference to an exported variable must hold its address before the
+ * program runs, so map each DLL that exports one and patch those places. */
+void win16_link_library_data(xxemul_win16 *process)
+{
+    for (size_t i = 0u; i < process->import_fixup_count; ++i) {
+        const char *module = process->imports[process->import_fixups[i].import].module;
+        size_t earlier = 0u;
+        while (earlier < i && !names_equal(process->imports[process->import_fixups[earlier].import].module, module)) ++earlier;
+        if (earlier < i || !app_module_name(module)) continue;
+        char name[sizeof(((win16_import *)0)->module)];
+        snprintf(name, sizeof(name), "%s", module);
+        win16_library *library = NULL;
+        int found = 0, used = 0;
+        if (loaded_library(process, name) || read_library(process, name, &library, &found) != XXEMUL_STATUS_OK || !library) continue;
+        for (size_t j = i; j < process->import_fixup_count; ++j) {
+            const win16_import_fixup *fixup = &process->import_fixups[j];
+            const win16_import *import = &process->imports[fixup->import];
+            if (!names_equal(import->module, name)) continue;
+            uint32_t target = win16_library_export(library, import->name, import->ordinal);
+            if (!target || win16_guest_code(process, target)) continue;
+            uint8_t *place = win16_slot_memory(process, fixup->slot) + fixup->offset;
+            if (fixup->type != 2u) {
+                win16_put16(place, (uint16_t)target);
+                place += 2u;
+            }
+            if (fixup->type != 5u) win16_put16(place, (uint16_t)(target >> 16u));
+            used = 1;
+        }
+        if (!used) discard_library(process, library);
+        else library->imported = 1u;
+    }
+    free(process->import_fixups);
+    process->import_fixups = NULL;
+    process->import_fixup_count = process->import_fixup_capacity = 0u;
+}
+
 void win16_libraries_destroy(xxemul_win16 *process)
 {
     while (process->library_initialization) {

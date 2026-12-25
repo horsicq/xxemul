@@ -22,6 +22,9 @@
 #ifndef XXEMUL_ENABLE_SPU
 #define XXEMUL_ENABLE_SPU 1
 #endif
+#ifndef XXEMUL_ENABLE_RISCV
+#define XXEMUL_ENABLE_RISCV 1
+#endif
 #ifndef XXEMUL_ENABLE_MOS65XX
 #define XXEMUL_ENABLE_MOS65XX 1
 #endif

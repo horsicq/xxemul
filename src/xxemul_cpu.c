@@ -4,6 +4,9 @@
 #if XXEMUL_ENABLE_IA64
 #include <cdisasm/cdisasm_ia64.h>
 #endif
+#if XXEMUL_ENABLE_RISCV
+#include <cdisasm/cdisasm_riscv.h>
+#endif
 
 /* In order of preference for a profile without an explicit mode. */
 static const struct {
@@ -45,6 +48,9 @@ static const struct {
 #if XXEMUL_ENABLE_M680X
     {XXEMUL_ARCH_M680X, XXEMUL_MODE_M680X_16, 16},
 #endif
+#if XXEMUL_ENABLE_RISCV
+    {XXEMUL_ARCH_RISCV, XXEMUL_MODE_RISCV64, 64}, {XXEMUL_ARCH_RISCV, XXEMUL_MODE_RISCV32, 32},
+#endif
 };
 
 static const cdisasm_cpu_id default_cpus[] = {
@@ -78,6 +84,9 @@ static const cdisasm_cpu_id default_cpus[] = {
 #endif
 #if XXEMUL_ENABLE_M680X
     [XXEMUL_ARCH_M680X] = CDISASM_M680X_CPU_6800,
+#endif
+#if XXEMUL_ENABLE_RISCV
+    [XXEMUL_ARCH_RISCV] = CDISASM_RISCV_CPU_RISCV64,
 #endif
 };
 

@@ -1,4 +1,7 @@
 #include "xxemul_internal.h"
+#if XXEMUL_ENABLE_WIN16
+#include "platforms/win16/xxemul_win16.h"
+#endif
 
 #include <string.h>
 #include <xxemul/xxemul_audio.h>
@@ -47,6 +50,9 @@ size_t xxemul_audio_read(xxemul *emulator, int16_t *samples, size_t frames)
 {
     if (!emulator || !emulator->audio || !samples || emulator->in_step) return 0;
     xxemul_audio_state *audio = emulator->audio;
+#if XXEMUL_ENABLE_WIN16
+    if (emulator->win16) win16_wave_update(emulator->win16);
+#endif
     if (frames > audio->length) frames = audio->length;
     size_t contiguous = AUDIO_CAPACITY - audio->read_position;
     if (contiguous > frames) contiguous = frames;
@@ -67,6 +73,11 @@ static void push_sample(xxemul_audio_state *audio, int16_t sample)
     audio->frames[(audio->read_position + audio->length) % AUDIO_CAPACITY] = sample;
     if (audio->length == AUDIO_CAPACITY) audio->read_position = (audio->read_position + 1u) % AUDIO_CAPACITY;
     else ++audio->length;
+}
+
+void xxemul_audio_push(xxemul *emulator, int16_t sample)
+{
+    if (emulator->audio) push_sample(emulator->audio, sample);
 }
 
 /* The sound card's share of one PCM sample. The DAC counts only while the DSP

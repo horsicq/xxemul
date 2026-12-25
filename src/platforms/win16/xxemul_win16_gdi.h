@@ -35,6 +35,7 @@ typedef struct win16_dc {
     int16_t window_origin[2], window_extent[2], viewport_origin[2], viewport_extent[2];
     int32_t clip[4];
     uint32_t background_color, text_color;
+    uint8_t rop2; /* R2_COPYPEN until SetROP2 */
     uint8_t painting, background_palette, palette_realized, whole_window, map_mode, clip_active, background_mode;
 } win16_dc;
 
@@ -50,6 +51,7 @@ typedef struct win16_font_enum_frame {
 typedef struct win16_bitmap {
     const uint8_t *dib;
     uint8_t *owned_dib;
+    uint16_t guest_block; /* WinG: owned_dib points into this guest allocation */
     uint16_t width, height, depth;
 } win16_bitmap;
 
@@ -85,9 +87,11 @@ xxemul_status win16_paint_window(xxemul_win16 *process, uint16_t window, uint32_
 xxemul_status win16_invalidate_rect(xxemul_win16 *process, uint16_t window, uint32_t rect_address, int erase);
 xxemul_status win16_validate_rect(xxemul_win16 *process, uint16_t window, uint32_t address);
 xxemul_status win16_get_update_rect(xxemul_win16 *process, uint16_t window, uint32_t address, uint32_t *value);
+uint32_t win16_background_argb(const struct xxemul_win16 *process, uint16_t brush);
 const uint32_t *win16_window_pixels(const xxemul_win16 *process, uint16_t window, unsigned *width, unsigned *height);
 int win16_gdi_update_window(xxemul_win16 *process, uint16_t window);
 void win16_gdi_discard_window(xxemul_win16 *process, uint16_t window);
+xxemul_status win16_wing_api(xxemul_win16 *process, uint16_t ordinal, const uint8_t *args, uint32_t *value, int *large);
 void win16_gdi_destroy(xxemul_win16 *process);
 
 #endif

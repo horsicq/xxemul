@@ -1273,6 +1273,8 @@ static xxemul_status xxemul_arm_extend_instruction(xxemul *emulator, const cdisa
         case CDISASM_ARM_NAME_UXTB: value &= UINT8_MAX; break;
         case CDISASM_ARM_NAME_UXTH: value &= UINT16_MAX; break;
         case CDISASM_ARM_NAME_UXTW: value &= UINT32_MAX; break;
+        case CDISASM_ARM_NAME_UXTB16: value &= UINT32_C(0x00ff00ff); break;
+        case CDISASM_ARM_NAME_SXTB16: value = (xxemul_sign_extend(value, 1u) & UINT16_MAX) | (xxemul_sign_extend(value >> 16u & UINT8_MAX, 1u) & UINT16_MAX) << 16u; break;
         default: return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     }
     return xxemul_arm_write_register(emulator, instruction->operand[0].reg, value);
@@ -1962,7 +1964,9 @@ xxemul_status xxemul_arm_step(xxemul *emulator, xxemul_step_info *info)
             case CDISASM_ARM_NAME_SXTW:
             case CDISASM_ARM_NAME_UXTB:
             case CDISASM_ARM_NAME_UXTH:
-            case CDISASM_ARM_NAME_UXTW: status = xxemul_arm_extend_instruction(emulator, &instruction, current_pc); break;
+            case CDISASM_ARM_NAME_UXTW:
+            case CDISASM_ARM_NAME_UXTB16:
+            case CDISASM_ARM_NAME_SXTB16: status = xxemul_arm_extend_instruction(emulator, &instruction, current_pc); break;
             case CDISASM_ARM_NAME_UADD8: status = xxemul_arm_uadd8(emulator, &instruction, current_pc); break;
             case CDISASM_ARM_NAME_UBFX:
             case CDISASM_ARM_NAME_SBFX:

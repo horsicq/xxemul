@@ -98,7 +98,7 @@ static int xxemul_config_addressable(const xxemul_config *config, cdisasm_cpu_id
             if (last_address > UINT32_C(0x3ffff)) return 0;
             break;
         case XXEMUL_MODE_X86_32: case XXEMUL_MODE_ARM_A32: case XXEMUL_MODE_ARM_T32: case XXEMUL_MODE_MIPS32:
-        case XXEMUL_MODE_MIPS32_BE: case XXEMUL_MODE_M68K: case XXEMUL_MODE_PPC32_BE: case XXEMUL_MODE_PPC32_LE: case XXEMUL_MODE_PPC32_VLE:
+        case XXEMUL_MODE_MIPS32_BE: case XXEMUL_MODE_M68K: case XXEMUL_MODE_PPC32_BE: case XXEMUL_MODE_PPC32_LE: case XXEMUL_MODE_PPC32_VLE: case XXEMUL_MODE_RISCV32:
             if (last_address > UINT32_MAX) return 0;
             break;
     }
@@ -241,7 +241,7 @@ xxemul *xxemul_create_cpu(const xxemul_config *config, uint32_t cpu_id, xxemul_s
         return NULL;
     }
     if (config->arch == XXEMUL_ARCH_IA64 && (config->entry_address & UINT64_C(15))) return NULL;
-    if ((config->mode == XXEMUL_MODE_ARM_T32 || config->arch == XXEMUL_ARCH_M68K) && (config->entry_address & UINT64_C(1)) != 0) {
+    if ((config->mode == XXEMUL_MODE_ARM_T32 || config->arch == XXEMUL_ARCH_M68K || config->arch == XXEMUL_ARCH_RISCV) && (config->entry_address & UINT64_C(1)) != 0) {
         return NULL;
     }
     emulator = xxemul_allocate_cpu(config->arch, config->mode, cpu_id, config->region_address, config->region_size, status);
@@ -274,6 +274,9 @@ xxemul *xxemul_create_cpu(const xxemul_config *config, uint32_t cpu_id, xxemul_s
 #endif
 #if XXEMUL_ENABLE_SPU
         case XXEMUL_ARCH_SPU: xxemul_spu_init(emulator, config->entry_address, stack_top); return emulator;
+#endif
+#if XXEMUL_ENABLE_RISCV
+        case XXEMUL_ARCH_RISCV: xxemul_riscv_init(emulator, config->entry_address, stack_top); return emulator;
 #endif
 #if XXEMUL_ENABLE_MOS65XX
         case XXEMUL_ARCH_MOS65XX: xxemul_mos65xx_init(emulator, config->entry_address, stack_top); return emulator;
@@ -360,6 +363,28 @@ xxemul_status xxemul_post_window_message(xxemul *emulator, uint64_t window, uint
 }
 
 #if !XXEMUL_ENABLE_WIN16
+int xxemul_win16_render_screen(const xxemul *emulator, uint32_t *pixels, int *arrow)
+{
+    (void)emulator;
+    (void)pixels;
+    (void)arrow;
+    return 0;
+}
+
+xxemul_status xxemul_win16_set_real_time(xxemul *emulator, int enabled)
+{
+    (void)emulator;
+    (void)enabled;
+    return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+}
+
+xxemul_status xxemul_win16_device_input(xxemul *emulator, const xxemul_input_event *event)
+{
+    (void)emulator;
+    (void)event;
+    return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+}
+
 int xxemul_win16_get_dialog(const xxemul *emulator, xxemul_win16_dialog *dialog)
 {
     (void)emulator;
@@ -1549,9 +1574,7 @@ static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info)
         return XXEMUL_STATUS_INVALID_ARGUMENT;
     }
     emulator->x86_rep_partial = 0;
-    if (info != NULL) {
-        xx_mem_zero(info, sizeof(*info));
-    }
+    if (info != NULL) *info = (xxemul_step_info){0};
     if (emulator->halted) {
         return XXEMUL_STATUS_HALTED;
     }
@@ -1568,6 +1591,9 @@ static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info)
 #endif
 #if XXEMUL_ENABLE_SPU
         case XXEMUL_ARCH_SPU: return xxemul_spu_step(emulator, info);
+#endif
+#if XXEMUL_ENABLE_RISCV
+        case XXEMUL_ARCH_RISCV: return xxemul_riscv_step(emulator, info);
 #endif
 #if XXEMUL_ENABLE_MOS65XX
         case XXEMUL_ARCH_MOS65XX: return xxemul_mos65xx_step(emulator, info);
@@ -1756,6 +1782,9 @@ static size_t xxemul_format_instruction(xxemul *emulator, char *buffer, size_t b
 #endif
 #if XXEMUL_ENABLE_SPU
         case XXEMUL_ARCH_SPU: return xxemul_spu_format_current(emulator, buffer, buffer_size);
+#endif
+#if XXEMUL_ENABLE_RISCV
+        case XXEMUL_ARCH_RISCV: return xxemul_riscv_format_current(emulator, buffer, buffer_size);
 #endif
 #if XXEMUL_ENABLE_MOS65XX
         case XXEMUL_ARCH_MOS65XX: return xxemul_mos65xx_format_current(emulator, buffer, buffer_size);
@@ -1973,6 +2002,7 @@ xxemul_status xxemul_get_current_address(const xxemul *emulator, uint64_t *addre
 #endif
         case XXEMUL_ARCH_PPC: *address = emulator->ppc.pc; return XXEMUL_STATUS_OK;
         case XXEMUL_ARCH_SPU: *address = emulator->spu.pc; return XXEMUL_STATUS_OK;
+        case XXEMUL_ARCH_RISCV: *address = emulator->riscv.pc; return XXEMUL_STATUS_OK;
         case XXEMUL_ARCH_MOS65XX: *address = emulator->mos65xx.pc; return XXEMUL_STATUS_OK;
         case XXEMUL_ARCH_Z80: *address = emulator->z80.pc; return XXEMUL_STATUS_OK;
         case XXEMUL_ARCH_M680X: *address = emulator->m680x.pc; return XXEMUL_STATUS_OK;
@@ -2006,6 +2036,7 @@ xxemul_status xxemul_get_stack_address(const xxemul *emulator, uint64_t *address
 #if XXEMUL_ENABLE_SPU
         case XXEMUL_ARCH_SPU: *address = xxemul_spu_stack_address(emulator); return XXEMUL_STATUS_OK;
 #endif
+        case XXEMUL_ARCH_RISCV: *address = emulator->riscv.x[2] & (emulator->decode_mode == 64 ? UINT64_MAX : UINT32_MAX); return XXEMUL_STATUS_OK;
         case XXEMUL_ARCH_MOS65XX: *address = emulator->mos65xx.sp; return XXEMUL_STATUS_OK;
 #if XXEMUL_ENABLE_Z80
         case XXEMUL_ARCH_Z80: *address = xxemul_z80_stack_address(emulator); return XXEMUL_STATUS_OK;

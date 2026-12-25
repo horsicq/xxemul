@@ -197,6 +197,8 @@ xxemul_status guest_save_state(guest_machine *guest, const char *path, char *err
 xxemul_status guest_load_state(guest_machine *guest, const char *path, char *error, size_t error_size);
 #endif
 #ifdef CX_NATIVE_WIN16
+/* For a window on the host's desktop: waiting takes real time, and sound is produced when asked for. */
+xxemul_status guest_win16_set_interactive(guest_machine *guest, int sound);
 int guest_win16_dialog(const guest_machine *guest, xxemul_win16_dialog *dialog);
 int guest_win16_resource_dialog(const guest_machine *guest, xxemul_win16_resource_dialog *dialog);
 int guest_win16_dialog_control(const guest_machine *guest, uint16_t index, xxemul_win16_dialog_control *control);
@@ -212,6 +214,8 @@ xxemul_status guest_win16_dialog_select(guest_machine *guest, uint16_t id, const
  * (Universal build: declared for the dispatcher; only the DOS backend implements
  * them, other backends leave the matching vtable slots NULL.) */
 int guest_text(guest_machine *guest, uint8_t *cells, size_t size);
+#endif
+#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WIN16) || defined(CX_RETRO_UNIVERSAL)
 size_t guest_audio_read(guest_machine *guest, int16_t *samples, size_t frames);
 void guest_audio_discard(guest_machine *guest);
 void guest_audio_idle(guest_machine *guest, size_t instructions);

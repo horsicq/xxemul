@@ -204,6 +204,9 @@ static xxemul_status relocate_segment(xxemul_win16 *process, const ne_image *ne,
             --*budget;
             uint8_t *place = data + source;
             uint16_t next = additive ? 0xffffu : win16_u16(place);
+            if (!process->started && (record[1] & 3u) != 0u && (type == 2u || type == 3u || type == 5u) &&
+                !win16_record_import_fixup(process, image_slot(ne, index + 1u), source, (uint8_t)type, selector, offset))
+                return XXEMUL_STATUS_OUT_OF_MEMORY;
             switch (type) {
                 case 0u: place[0] = (uint8_t)(offset + (additive ? place[0] : 0u)); break;
                 case 2u:
@@ -355,8 +358,9 @@ static xxemul_status read_library_names(const ne_image *ne, win16_library *libra
             library->name[length] = 0;
             module_name = 0;
         } else if (ordinal) {
-            if (!ne->entries[ordinal]) return XXEMUL_STATUS_INVALID_IMAGE;
-            if (ne->entry_flags[ordinal] & 1u) {
+            /* Windows ignores a name without an entry. Some linkers leave one on the module description. */
+            if (!ne->entries[ordinal] && resident) return XXEMUL_STATUS_INVALID_IMAGE;
+            if (ne->entries[ordinal] && (ne->entry_flags[ordinal] & 1u)) {
                 win16_library_export_name *entry = malloc(sizeof(*entry));
                 if (!entry) return XXEMUL_STATUS_OUT_OF_MEMORY;
                 memcpy(entry->name, ne->bytes + at, length);

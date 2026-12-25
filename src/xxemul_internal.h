@@ -386,6 +386,7 @@ struct xxemul {
         xxemul_z80_state z80;
         xxemul_m680x_state m680x;
         xxemul_ia64_state ia64;
+        xxemul_riscv_state riscv;
     };
     uint32_t z80_bc_alt, z80_de_alt, z80_hl_alt;
     uint16_t z80_af_alt;
@@ -482,6 +483,7 @@ struct xxemul {
     int in_step;
     int x86_fetching;
     int x86_rep_partial;
+    uint64_t win16_filled_bytes; /* Large REP STOS fills, charged to the Win16 clock. */
     int debug_traps;
     int windows_fault_dispatch;
     int windows_guest_administrator;
@@ -542,6 +544,14 @@ struct xxemul {
     void *m68k_trap_context;
     uint32_t mips_branch_target;
     int mips_delay_pending;
+    uint32_t mips_fpr[32]; /* Pairs: see xxemul_mips_fp.h. */
+    uint8_t mips_fcc;
+    /* Words the decoder has accepted, and for which processor: decoding every step again is most of the time. */
+    struct {
+        uint32_t word, name;
+    } mips_seen[1024];
+    uint64_t mips_seen_flags;
+    uint32_t mips_seen_cpu;
     uint32_t mips_reservation;
     int mips_reservation_valid;
     uint8_t dos_port_92;
@@ -651,6 +661,9 @@ size_t xxemul_ppc_format_current(xxemul *emulator, char *buffer, size_t size);
 void xxemul_spu_init(xxemul *emulator, uint64_t entry, uint64_t stack_top);
 xxemul_status xxemul_spu_step(xxemul *emulator, xxemul_step_info *info);
 size_t xxemul_spu_format_current(xxemul *emulator, char *buffer, size_t size);
+void xxemul_riscv_init(xxemul *emulator, uint64_t entry, uint64_t stack_top);
+xxemul_status xxemul_riscv_step(xxemul *emulator, xxemul_step_info *info);
+size_t xxemul_riscv_format_current(xxemul *emulator, char *buffer, size_t size);
 void xxemul_mos65xx_normalize_state(const xxemul *emulator, xxemul_mos65xx_state *state);
 void xxemul_mos65xx_init(xxemul *emulator, uint64_t entry, uint64_t stack_top);
 xxemul_status xxemul_mos65xx_step(xxemul *emulator, xxemul_step_info *info);
@@ -774,6 +787,7 @@ static inline uint32_t xxemul_dos_clock_quantum(const xxemul *emulator)
 void xxemul_bios_advance_clock(xxemul *emulator);
 int xxemul_dos_pit0_in(xxemul *emulator, uint16_t port, uint8_t *value);
 int xxemul_dos_pit0_out(xxemul *emulator, uint16_t port, uint8_t value);
+void xxemul_audio_push(xxemul *emulator, int16_t sample);
 void xxemul_dos_audio_step(xxemul *emulator);
 void xxemul_dos_audio_opl_written(xxemul *emulator);
 int xxemul_dos_speaker_in(xxemul *emulator, uint16_t port, uint8_t *value);

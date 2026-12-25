@@ -43,6 +43,11 @@ static int xxemul_elf_machine_mode(uint16_t machine, xxemul_image_format format,
             *arch = XXEMUL_ARCH_MIPS;
             *mode = format == XXEMUL_IMAGE_ELF64 ? XXEMUL_MODE_MIPS64 : XXEMUL_MODE_MIPS32;
             return 1;
+        case 243u:
+            if (!XXEMUL_ENABLE_RISCV) return 0;
+            *arch = XXEMUL_ARCH_RISCV;
+            *mode = format == XXEMUL_IMAGE_ELF64 ? XXEMUL_MODE_RISCV64 : XXEMUL_MODE_RISCV32;
+            return 1;
         default: return 0;
     }
 }
@@ -177,7 +182,7 @@ xxemul *xxemul_load_elf(xxemul_image_format format, const uint8_t *image, size_t
             goto done;
         }
         /* The static MIPS/PPC/SPU loader has no guest interpreter or dynamic linker. */
-        if ((arch == XXEMUL_ARCH_MIPS || arch == XXEMUL_ARCH_PPC || arch == XXEMUL_ARCH_SPU) && (program->type == 2u || program->type == 3u)) {
+        if ((arch == XXEMUL_ARCH_MIPS || arch == XXEMUL_ARCH_PPC || arch == XXEMUL_ARCH_SPU || arch == XXEMUL_ARCH_RISCV) && (program->type == 2u || program->type == 3u)) {
             *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
             goto done;
         }

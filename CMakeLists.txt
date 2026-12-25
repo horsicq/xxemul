@@ -233,6 +233,9 @@ if(XXEMUL_ENABLE_WIN16)
         src/platforms/win16/xxemul_win16_find.c src/platforms/win16/xxemul_win16_resources.c
         src/platforms/win16/xxemul_win16_dialogs.c src/platforms/win16/xxemul_win16_messages.c
         src/platforms/win16/xxemul_win16_timers.c
+        src/platforms/win16/xxemul_win16_multimedia.c
+        src/platforms/win16/xxemul_win16_wave.c
+        src/platforms/win16/xxemul_win16_screen.c
         src/platforms/win16/xxemul_win16_gdi.c
         src/platforms/win16/xxemul_win16_format.c src/platforms/win16/xxemul_win16_profiles.c
         src/platforms/win16/xxemul_win16_version.c)

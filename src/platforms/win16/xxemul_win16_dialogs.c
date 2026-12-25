@@ -26,6 +26,7 @@ enum {
 
 enum {
     CREATE_WINDOW = 41, FIND_WINDOW = 50, REGISTER_CLASS = 57, DEF_WINDOW_PROC = 107, CALL_WINDOW_PROC = 122,
+    GET_CLASS_WORD = 129, SET_CLASS_WORD = 130, ENUM_TASK_WINDOWS = 225, GET_TOP_WINDOW = 229, UNREGISTER_CLASS = 403,
     GET_CLASS_INFO = 404, CREATE_WINDOW_EX = 452,
     GET_WINDOW_WORD = 133, SET_WINDOW_WORD = 134, GET_WINDOW_LONG = 135, SET_WINDOW_LONG = 136,
     WNDCLASS_SIZE = 26, WNDCLASS_NAME = 22, WNDCLASS_INSTANCE = 10,
@@ -692,6 +693,55 @@ xxemul_status win16_show_window(xxemul_win16 *process, uint16_t handle, uint16_t
     return notify_show_focus(process, previous, next, 1, *value, callback);
 }
 
+static uint16_t get_window(const xxemul_win16 *process, uint16_t handle, uint16_t command);
+
+/* The callback takes (HWND, LPARAM) and returns zero to stop. Each window is one nested guest call. */
+static xxemul_status enum_task_windows(xxemul_win16 *process, const uint8_t *args, uint32_t *value, int *callback)
+{
+    xxemul_x86_state *state = &process->cpu->x86;
+    uint16_t sp = (uint16_t)state->gpr[XXEMUL_X86_RSP];
+    struct win16_window_call *entry = process->window_calls;
+    uint16_t window;
+    if (entry && entry->api_ip == state->ip && entry->api_sp == sp) {
+        window = (uint16_t)entry->result ? get_window(process, entry->focus_next, GW_HWNDNEXT) : 0u;
+        int stopped = !(uint16_t)entry->result;
+        if (!window) {
+            process->window_calls = entry->previous;
+            free(entry);
+            *value = !stopped;
+            return XXEMUL_STATUS_OK;
+        }
+    } else {
+        uint16_t task = win16_u16(args + 8u);
+        *value = 1u;
+        window = !task || task == win16_task_handle(process) ? get_window(process, DESKTOP_WINDOW, GW_CHILD) : 0u;
+        if (!window) return XXEMUL_STATUS_OK;
+        unsigned depth = entry ? entry->depth + 1u : 1u;
+        if (depth > 16u) return XXEMUL_STATUS_OK;
+        entry = calloc(1u, sizeof(*entry));
+        if (!entry) return XXEMUL_STATUS_OUT_OF_MEMORY;
+        entry->previous = process->window_calls;
+        entry->api_ip = (uint16_t)state->ip;
+        entry->api_sp = sp;
+        entry->depth = (uint8_t)depth;
+        process->window_calls = entry;
+    }
+    entry->focus_next = window;
+    uint32_t procedure = win16_u32(args + 4u);
+    uint8_t *frame = sp >= 10u ? win16_guest_pointer(process, (uint32_t)state->segment[XXEMUL_X86_SS] << 16u | (uint16_t)(sp - 10u), 10u, 1) : NULL;
+    entry->callback_ds = state->segment[XXEMUL_X86_DS];
+    if (!frame || !win16_guest_code(process, procedure) ||
+        !win16_load_register(process, XXEMUL_X86_CS, (uint16_t)(procedure >> 16u))) return XXEMUL_STATUS_ADDRESS_FAULT;
+    win16_put16(frame, WIN16_WINDOW_CALL_GATE);
+    win16_put16(frame + 2u, win16_selector(WIN16_GATE_SLOT));
+    win16_put32(frame + 4u, win16_u32(args));
+    win16_put16(frame + 8u, window);
+    state->gpr[XXEMUL_X86_RSP] = (state->gpr[XXEMUL_X86_RSP] & ~UINT64_C(0xffff)) | (uint16_t)(sp - 10u);
+    state->ip = (uint16_t)procedure;
+    *callback = 1;
+    return XXEMUL_STATUS_OK;
+}
+
 static void window_word_or_long(xxemul_win16 *process, uint16_t ordinal, const uint8_t *args, uint32_t *value)
 {
     unsigned size = ordinal >= GET_WINDOW_LONG ? 4u : 2u;
@@ -772,8 +822,68 @@ static void window_word_or_long(xxemul_win16 *process, uint16_t ordinal, const u
     }
 }
 
+/* Class words are stored in WNDCLASS16 order. */
+static void class_word(xxemul_win16 *process, uint16_t ordinal, const uint8_t *args, uint32_t *value)
+{
+    static const struct { int8_t index; uint8_t offset; } words[] = {
+        {-10, 16u}, {-12, 14u}, {-14, 12u}, {-16, 10u}, {-18, 8u}, {-20, 6u}, {-26, 0u}
+    };
+    enum { GCW_ATOM = -32 };
+    int setting = ordinal == SET_CLASS_WORD;
+    uint16_t handle = win16_u16(args + (setting ? 4u : 2u));
+    int index = (int16_t)win16_u16(args + (setting ? 2u : 0u));
+    const struct win16_child_window *window = child_window(process, handle);
+    const struct win16_window_class *owner = window ? window->window_class :
+        handle && handle == process->window_handle ? process->window_class : NULL;
+    if (!owner) return;
+    if (index == GCW_ATOM && !setting) *value = owner->atom;
+    for (struct win16_window_class *entry = process->window_classes; entry; entry = entry->next) {
+        if (entry != owner) continue;
+        for (unsigned i = 0u; i < sizeof(words) / sizeof(*words); ++i) {
+            if (words[i].index != index) continue;
+            *value = win16_u16(entry->info + words[i].offset);
+            if (setting) win16_put16(entry->info + words[i].offset, win16_u16(args));
+        }
+    }
+}
+
+static int window_class_used(const xxemul_win16 *process, const struct win16_window_class *entry)
+{
+    if (process->window_handle && process->window_class == entry) return 1;
+    for (const struct win16_child_window *window = process->child_windows; window; window = window->next)
+        if (window->window_class == entry) return 1;
+    return 0;
+}
+
+static void unregister_class(xxemul_win16 *process, const uint8_t *args, uint32_t *value)
+{
+    const struct win16_window_class *entry = window_class(process, win16_u16(args), win16_u32(args + 2u));
+    if (!entry || window_class_used(process, entry)) return;
+    struct win16_window_class **link = &process->window_classes;
+    while (*link != entry) link = &(*link)->next;
+    struct win16_window_class *removed = *link;
+    *link = removed->next;
+    if (process->window_class == removed) process->window_class = NULL;
+    free(removed);
+    *value = 1u;
+}
+
 xxemul_status win16_window_api(xxemul_win16 *process, uint16_t ordinal, const uint8_t *args, uint32_t *value, int *callback)
 {
+    if (ordinal == GET_CLASS_WORD || ordinal == SET_CLASS_WORD) {
+        class_word(process, ordinal, args, value);
+        return XXEMUL_STATUS_OK;
+    }
+    if (ordinal == UNREGISTER_CLASS) {
+        unregister_class(process, args, value);
+        return XXEMUL_STATUS_OK;
+    }
+    if (ordinal == GET_TOP_WINDOW) {
+        uint16_t parent = win16_u16(args);
+        *value = get_window(process, parent ? parent : DESKTOP_WINDOW, GW_CHILD);
+        return XXEMUL_STATUS_OK;
+    }
+    if (ordinal == ENUM_TASK_WINDOWS) return enum_task_windows(process, args, value, callback);
     if (ordinal == CREATE_WINDOW || ordinal == CREATE_WINDOW_EX) return create_window(process, ordinal, args, value, callback);
     if (ordinal == FIND_WINDOW) return find_window(process, args, value);
     if (ordinal == CALL_WINDOW_PROC)
@@ -1396,6 +1506,47 @@ static uint16_t get_window(const xxemul_win16 *process, uint16_t handle, uint16_
     if (command == GW_CHILD) return query_window_siblings(process, handle, command, 0u);
     uint64_t anchor = command == GW_HWNDNEXT || command == GW_HWNDPREV ? position.order : 0u;
     return query_window_siblings(process, position.parent, command, anchor);
+}
+
+uint16_t win16_related_window(const xxemul_win16 *process, uint16_t handle, uint16_t command)
+{
+    return get_window(process, handle, command);
+}
+
+int win16_get_window_look(const xxemul_win16 *process, uint16_t handle, win16_window_look *look)
+{
+    const uint32_t minimized = UINT32_C(0x20000000);
+    const struct win16_window_class *entry = NULL;
+    uint32_t style = 0u;
+    *look = (win16_window_look){0};
+    if (handle && handle == process->window_handle) {
+        entry = process->window_class;
+        style = process->window_style;
+        look->visible = process->window_visible;
+    } else {
+        const struct win16_child_window *child = child_window(process, handle);
+        if (!child && !win16_resource_window_exists(process, handle)) return 0;
+        if (child) {
+            entry = child->window_class;
+            style = child->style;
+        } else {
+            struct win16_resource_dialog *dialog = dialog_by_handle(process, handle);
+            unsigned index;
+            if (dialog) style = dialog->style;
+            else if ((dialog = control_by_handle(process, handle, &index)) != NULL && !dialog->controls[index].enabled) style = WS_DISABLED;
+            look->background = dialog && handle == dialog->handle ? UINT32_C(0xffffffff) : 0u;
+        }
+        look->visible = win16_resource_window_visible(process, handle) != 0;
+    }
+    if (style & minimized) look->visible = 0u;
+    look->disabled = (style & WS_DISABLED) != 0u;
+    look->caption_height = win16_window_caption_height(style);
+    if (entry) {
+        look->class_style = win16_u16(entry->info);
+        look->cursor = win16_u16(entry->info + 16u);
+        look->background = win16_background_argb(process, win16_u16(entry->info + 18u));
+    }
+    return 1;
 }
 
 static int is_child_window(const xxemul_win16 *process, uint16_t ancestor, uint16_t child)

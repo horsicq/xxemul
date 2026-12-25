@@ -1,7 +1,7 @@
 #include "retro_audio.h"
 #include "guest_machine.h"
 
-#if defined(_WIN32) && defined(CX_RETRO_DOS)
+#if defined(_WIN32) && (defined(CX_RETRO_DOS) || defined(CX_NATIVE_WIN16))
 #define COBJMACROS
 #include <windows.h>
 #include <mmdeviceapi.h>
@@ -108,6 +108,7 @@ retro_audio *retro_audio_create(void)
     return audio;
 }
 
+#ifdef CX_RETRO_DOS
 size_t retro_audio_step_limit(retro_audio *audio, size_t requested)
 {
     if (!audio || !ensure_device(audio)) return requested;
@@ -123,6 +124,8 @@ size_t retro_audio_step_limit(retro_audio *audio, size_t requested)
     const uint64_t instructions = (missing_frames * XXEMUL_DOS_AUDIO_PIT_HZ + scale - 1u) / scale;
     return instructions < requested ? (size_t)instructions : requested;
 }
+
+#endif
 
 int retro_audio_needs_work(const retro_audio *audio)
 {

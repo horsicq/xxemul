@@ -32,7 +32,7 @@
 #define XXEMUL_X86_FLAG_RF (UINT64_C(1) << 16)
 #define XXEMUL_X86_FLAG_VM (UINT64_C(1) << 17)
 
-#define XXEMUL_X86_DECODE_CACHE_SIZE 4096u
+#define XXEMUL_X86_DECODE_CACHE_SIZE 16384u
 
 static const uint8_t xxemul_x86_aes_sbox[256] = {
     0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
@@ -241,6 +241,14 @@ fault:
     return XXEMUL_STATUS_ADDRESS_FAULT;
 }
 
+/* A Win16 process has no paging and no video memory: linear addresses index its region. */
+static uint8_t *xxemul_x86_win16_memory(xxemul *emulator, uint64_t address, size_t size)
+{
+    if (!emulator->win16 || emulator->region_address != 0u || (emulator->dos_cr0 & UINT32_C(0x80000000)) != 0u ||
+        emulator->vga_planar || address > emulator->region_size || size > emulator->region_size - address) return NULL;
+    return emulator->region_data + (size_t)address;
+}
+
 static xxemul_status xxemul_x86_guest_memory_tracked(xxemul *emulator, uint64_t address, void *buffer, size_t size, int writing, uint32_t *page_fault_error)
 {
 #if XXEMUL_ENABLE_MSDOS
@@ -256,6 +264,12 @@ static xxemul_status xxemul_x86_guest_memory_tracked(xxemul *emulator, uint64_t 
 #if XXEMUL_ENABLE_MSDOS
     if (!emulator->dos_mode) {
         return writing ? xxemul_write_memory(emulator, address, buffer, size) : xxemul_read_memory(emulator, address, buffer, size);
+    }
+    uint8_t *direct = xxemul_x86_win16_memory(emulator, address, size);
+    if (direct) {
+        if (writing) memcpy(direct, buffer, size);
+        else memcpy(buffer, direct, size);
+        return XXEMUL_STATUS_OK;
     }
     if (writing && size != 0u && ((uint32_t)address >> 12u) != ((uint32_t)(address + size - 1u) >> 12u)) {
         size_t checked = 0u;
@@ -2261,6 +2275,41 @@ static xxemul_status xxemul_x86_dos_stack_fault(xxemul *emulator, xxemul_status 
     return xxemul_x86_dos_page_fault(emulator, status, page_fault_error, current_ip, next_ip);
 }
 
+/* REP MOVS and REP STOS in one block when the whole range lies inside both segments and copying
+ * forward cannot read what it just wrote. Returns the number of elements done. */
+static uint64_t xxemul_x86_win16_string_block(xxemul *emulator, const cdisasm_x86_instruction *instruction, int moving,
+                                              uint8_t size, uint64_t count, uint64_t mask)
+{
+    uint64_t si = emulator->x86.gpr[XXEMUL_X86_RSI] & mask, di = emulator->x86.gpr[XXEMUL_X86_RDI] & mask;
+    uint64_t bytes = count * size, source_address = 0u, target_address;
+    uint8_t *source = NULL, *target;
+    if (!emulator->win16 || emulator->memory_hook || (emulator->x86.flags & XXEMUL_X86_FLAG_DF) != 0u ||
+        bytes > mask - di || (moving && bytes > mask - si) || !emulator->dos_segments[XXEMUL_X86_ES].valid ||
+        !xxemul_x86_dos_segment_contains(&emulator->dos_segments[XXEMUL_X86_ES], di, (size_t)bytes)) return 0u;
+    target_address = (uint32_t)(emulator->dos_segments[XXEMUL_X86_ES].base + di);
+    target = xxemul_x86_win16_memory(emulator, target_address, (size_t)bytes);
+    if (!target) return 0u;
+    if (moving) {
+        uint8_t segment = XXEMUL_X86_DS;
+        const cdisasm_x86_operand *operand = &instruction->opcode[1];
+        if (operand->segment_reg >= CDISASM_X86_REG_ES && operand->segment_reg <= CDISASM_X86_REG_GS)
+            segment = (uint8_t)(operand->segment_reg - CDISASM_X86_REG_ES);
+        if (!emulator->dos_segments[segment].valid ||
+            !xxemul_x86_dos_segment_contains(&emulator->dos_segments[segment], si, (size_t)bytes)) return 0u;
+        source_address = (uint32_t)(emulator->dos_segments[segment].base + si);
+        source = xxemul_x86_win16_memory(emulator, source_address, (size_t)bytes);
+        if (!source || (target_address > source_address && target_address - source_address < bytes)) return 0u;
+        memmove(target, source, (size_t)bytes);
+        emulator->x86.gpr[XXEMUL_X86_RSI] = (emulator->x86.gpr[XXEMUL_X86_RSI] & ~mask) | (si + bytes);
+    } else {
+        if (bytes >= 4096u) emulator->win16_filled_bytes += bytes;
+        for (uint64_t at = 0u; at < bytes; ++at) target[at] = (uint8_t)(emulator->x86.gpr[XXEMUL_X86_RAX] >> (at % size * 8u));
+    }
+    emulator->x86.gpr[XXEMUL_X86_RDI] = (emulator->x86.gpr[XXEMUL_X86_RDI] & ~mask) | (di + bytes);
+    emulator->x86.gpr[XXEMUL_X86_RCX] = (emulator->x86.gpr[XXEMUL_X86_RCX] & ~mask) | ((emulator->x86.gpr[XXEMUL_X86_RCX] & mask) - count);
+    return count;
+}
+
 static xxemul_status xxemul_x86_string(xxemul *emulator, const cdisasm_x86_instruction *instruction, uint64_t current_ip, uint64_t *next_ip)
 {
     uint8_t element_size;
@@ -2368,6 +2417,9 @@ static xxemul_status xxemul_x86_string(xxemul *emulator, const cdisasm_x86_instr
     address_mask = xxemul_mask_for_size(address_size);
     count = repeat != 0u ? emulator->x86.gpr[XXEMUL_X86_RCX] & address_mask : 1u;
     iterations = count > UINT64_C(65536) ? UINT64_C(65536) : count;
+    if (repeat != 0u && count > 1u && count == iterations && operation <= 1 &&
+        xxemul_x86_win16_string_block(emulator, instruction, operation == 0, element_size, count, address_mask) == count)
+        return XXEMUL_STATUS_OK;
 
     const int reads_source = operation == 0 || operation == 2 || operation == 3 || operation == 5;
     for (index = 0u; index < iterations; ++index) {
@@ -3866,14 +3918,18 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             port = (uint16_t)right;
 #if XXEMUL_ENABLE_WIN16
             if (emulator->win16) {
-                if (instruction.opcode[input ? 0u : 1u].size != 1u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                /* Ports without a device read as all ones and ignore writes, as on the real bus. */
+                if (instruction.opcode[input ? 0u : 1u].size != 1u) {
+                    if (input) status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, UINT32_MAX);
+                    break;
+                }
                 value = 0u;
                 if (!input) {
                     status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[1], next_ip, &right);
                     if (status != XXEMUL_STATUS_OK) return status;
                     value = (uint8_t)right;
                 }
-                if (!xxemul_win16_cmos_io(emulator->win16, port, input, &value)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                if (!xxemul_win16_cmos_io(emulator->win16, port, input, &value)) value = 0xffu;
                 if (input) status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, value);
                 break;
             }

@@ -45,6 +45,7 @@ xxemul_status win16_library_free(struct xxemul_win16 *process, uint16_t handle, 
 xxemul_status win16_library_api_return(struct xxemul_win16 *process, unsigned argument_bytes, uint16_t result);
 void win16_destroy_local_blocks(struct win16_local_block **blocks);
 xxemul_status win16_library_finish_initialization(struct xxemul_win16 *process);
+void win16_link_library_data(struct xxemul_win16 *process);
 void win16_libraries_destroy(struct xxemul_win16 *process);
 
 #endif

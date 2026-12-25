@@ -11,14 +11,14 @@
 
 enum {
     WIN16_GDT_BASE = 0x1000,
-    WIN16_GDT_SLOTS = 512,
+    WIN16_GDT_SLOTS = 2048,
     WIN16_SEGMENT_SIZE = 0x10000,
     WIN16_GATE_SLOT = 1,
     WIN16_PSP_SLOT = 2,
     WIN16_ENV_SLOT = 3,
     WIN16_STACK_SLOT = 4,
     WIN16_FIRST_IMAGE_SLOT = 5,
-    WIN16_DYNAMIC_SEGMENTS = 128,
+    WIN16_DYNAMIC_SEGMENTS = 1024, /* each block has its own 64 KiB segment */
     WIN16_X87_WAIT_INTERRUPT = 0x3d,
     WIN16_GATE_STRIDE = 4,
     WIN16_PROC_THUNK_BASE = 0xf000,
@@ -43,7 +43,7 @@ enum {
     WIN16_MAIN_WINDOW = 0x0100,
     WIN16_WINDOW_ORDER_SPAN = 256,
     WIN16_FIRST_TASK_MODULE = WIN16_GDT_SLOTS * 8,
-    WIN16_LAST_TASK_MODULE = 0x7fff,
+    WIN16_LAST_TASK_MODULE = 0x7eff,
     WIN16_FIRST_CHILD_TASK = 0x8000
 };
 
@@ -53,6 +53,13 @@ typedef struct win16_import {
     char symbol[300];
     uint16_t ordinal;
 } win16_import;
+
+/* A place in the program that refers to a DLL. Exported data needs its real address there. */
+typedef struct win16_import_fixup {
+    uint32_t import;
+    uint16_t slot, offset;
+    uint8_t type;
+} win16_import_fixup;
 
 typedef struct win16_timer {
     uint64_t deadline;
@@ -76,6 +83,8 @@ struct xxemul_win16 {
     xxemul_win16_profile profile;
     win16_import *imports;
     size_t import_count, import_capacity;
+    win16_import_fixup *import_fixups;
+    size_t import_fixup_count, import_fixup_capacity;
     unsigned first_dynamic_slot, instance_slot;
     uint16_t stack_top, stack_size, heap_limit, local_next, command_offset;
     uint16_t quit_code;
@@ -121,6 +130,7 @@ struct xxemul_win16 {
     struct win16_selfload *selfload;
     struct {
         uint16_t module, resource, references, segments, owner;
+        uint32_t huge_size; /* a GlobalAlloc block above 64 KiB */
     } loaded_resources[WIN16_DYNAMIC_SEGMENTS];
     xxemul_win16_dialog window;
     uint64_t window_order, next_window_order;
@@ -153,15 +163,26 @@ struct xxemul_win16 {
     win16_font fonts[WIN16_FONT_COUNT];
     uint32_t display_palette[WIN16_PALETTE_ENTRIES];
     uint16_t display_palette_count;
+    uint8_t system_palette_use; /* SetSystemPaletteUse minus one */
     struct win16_invalid_window *invalid_windows;
     struct win16_window_pixels *window_pixels;
     size_t window_pixel_count;
-    uint16_t current_cursor;
+    uint16_t current_cursor, video_selector;
+    int16_t cursor_count, pointer_x, pointer_y;
     struct {
         uint16_t module, resource;
-    } module_cursors[16];
-    uint64_t clock_start_ms, clock_elapsed_ms;
+    } module_cursors[32];
+    uint64_t clock_start_ms, clock_elapsed_ms, clock_host_ms, clock_withheld_ms;
+    uint32_t clock_fill_rest;
     uint32_t bios_clock_day;
+    struct win16_wave *wave;
+    uint8_t real_time; /* a waiting program waits for the host clock */
+    uint32_t last_key_lparam;
+    uint8_t key_state[256]; /* bit 7 down, bit 0 toggled */
+    uint32_t click_time;
+    uint16_t click_window;
+    int16_t click_x, click_y;
+    uint8_t click_button;
     uint8_t cmos_index;
     xxemul *child;
     enum win16_child_schedule child_schedule;
@@ -271,7 +292,18 @@ int win16_progman_execute(xxemul_win16 *process, struct win16_progman_state *sta
 
 uint16_t win16_selector(unsigned slot);
 uint16_t win16_task_handle(const xxemul_win16 *process);
+int win16_record_import_fixup(xxemul_win16 *process, unsigned slot, uint16_t source, uint8_t type,
+                              uint16_t selector, uint16_t offset);
+uint8_t *win16_huge_pointer(const xxemul_win16 *process, uint32_t address, size_t count, int writing);
+xxemul_status win16_multimedia_api(xxemul_win16 *process, uint16_t ordinal, const uint8_t *args,
+                                   uint32_t *value, int *large);
 uint32_t win16_tick_count(xxemul_win16 *process);
+uint16_t win16_global_allocate(xxemul_win16 *process, uint32_t size);
+void win16_global_release(xxemul_win16 *process, uint16_t handle);
+xxemul_status win16_wave_api(xxemul_win16 *process, uint16_t ordinal, const uint8_t *args, uint32_t *value);
+xxemul_status win16_wave_callback(xxemul_win16 *process, int *callback);
+void win16_wave_update(xxemul_win16 *process);
+void win16_wave_destroy(xxemul_win16 *process);
 uint16_t win16_set_timer(xxemul_win16 *process, uint16_t window, uint16_t id,
                          uint16_t interval, uint32_t procedure);
 int win16_kill_timer(xxemul_win16 *process, uint16_t window, uint16_t id);

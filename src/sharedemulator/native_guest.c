@@ -8,6 +8,7 @@
 #include <xxfclib/io/xx_io.h>
 #ifdef CX_NATIVE_WIN16
 #include "win16_display.h"
+#include <xxemul/xxemul_audio.h>
 #endif
 
 #include <inttypes.h>
@@ -647,6 +648,30 @@ xxemul_status guest_win16_dialog_set_text(guest_machine *machine, uint16_t id, c
 xxemul_status guest_win16_dialog_select(guest_machine *machine, uint16_t id, const char *text)
 {
     return xxemul_win16_dialog_select(machine->emulator, id, text);
+}
+#endif
+
+#ifdef CX_NATIVE_WIN16
+xxemul_status guest_win16_set_interactive(guest_machine *machine, int sound)
+{
+    xxemul_status status = xxemul_win16_set_real_time(machine->emulator, 1);
+    return status == XXEMUL_STATUS_OK ? xxemul_audio_enable(machine->emulator, sound != 0) : status;
+}
+
+size_t guest_audio_read(guest_machine *machine, int16_t *samples, size_t frames)
+{
+    return xxemul_audio_read(machine->emulator, samples, frames);
+}
+
+void guest_audio_discard(guest_machine *machine)
+{
+    if (machine) xxemul_audio_discard(machine->emulator);
+}
+
+void guest_audio_idle(guest_machine *machine, size_t instructions)
+{
+    (void)machine; /* wave output follows the clock */
+    (void)instructions;
 }
 #endif
 

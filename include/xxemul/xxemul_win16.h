@@ -34,6 +34,15 @@ XXEMUL_API int xxemul_win16_get_dialog(const xxemul *emulator, xxemul_win16_dial
 XXEMUL_API int xxemul_win16_get_window(const xxemul *emulator, xxemul_win16_dialog *window);
 XXEMUL_API xxemul_status xxemul_win16_respond_dialog(xxemul *emulator, uint16_t button_id);
 
+enum { XXEMUL_WIN16_SCREEN_WIDTH = 640, XXEMUL_WIN16_SCREEN_HEIGHT = 480 };
+
+/* Compose the visible windows into a top-down 640x480 ARGB32 picture. Returns zero, with unspecified
+ * pixels, while no visible window has drawn anything. The guest's own cursor is included. *arrow is set
+ * when the caller should draw a standard cursor at the pointer instead. */
+XXEMUL_API int xxemul_win16_render_screen(const xxemul *emulator, uint32_t *pixels, int *arrow);
+/* Make a program that waits for messages wait for the host clock. By default time jumps to its next timer. */
+XXEMUL_API xxemul_status xxemul_win16_set_real_time(xxemul *emulator, int enabled);
+
 typedef struct xxemul_win16_resource_dialog {
     uint16_t resource_id, control_count;
     char caption[128];

@@ -22,6 +22,11 @@
 #include <process.h>
 #define CX_DOS_AUDIO_WORKER 1
 #endif
+#if defined(_WIN32) && defined(CX_NATIVE_WIN16)
+/* Wave output follows the clock, so the UI thread can feed the device between guest batches. */
+#include "retro_audio.h"
+#define CX_UI_AUDIO 1
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -192,6 +197,9 @@ typedef struct retro_window {
     uint64_t displayed_generation;
 #ifdef CX_DOS_AUDIO_WORKER
     retro_worker worker;
+#endif
+#ifdef CX_UI_AUDIO
+    retro_audio *audio;
 #endif
     int action, closed, paused, dirty, result, limit_reached;
     int force_present; /* resize: re-push the current frame even if its generation is unchanged */
@@ -412,6 +420,17 @@ static void start_guest(retro_window *ui, char *path, char *directory)
     char error[512] = {0};
     guest_machine *guest = guest_open(&ui->program, retro_screen_output, &ui->screen, error, sizeof(error));
     int cpu_rejected = guest && !apply_cpu(ui, guest);
+#ifdef CX_NATIVE_WIN16
+    if (guest && !ui->options->smoke) {
+        int sound = 0;
+#ifdef CX_UI_AUDIO
+        if (!ui->audio) ui->audio = retro_audio_create();
+        retro_audio_drop(ui->audio);
+        sound = ui->audio != NULL;
+#endif
+        (void)guest_win16_set_interactive(guest, sound);
+    }
+#endif
     guest_lock(ui);
     ui->guest = guest;
     ui->state = ui->shown_state = guest ? GUEST_RUNNING : GUEST_FAILED;
@@ -2561,8 +2580,16 @@ int retro_gui_run(const retro_options *options)
     const unsigned pace_slice_ms = 10u;
     uint64_t pace_slice_start = 0u;
     size_t pace_budget = 0u;
+#ifdef CX_NATIVE_WIN16
+    uint64_t drawn_ms = 0u;
+#endif
     while (!ui.closed) {
-        if (xxwidgets_app_poll(ui.app, 16) != XXWIDGETS_OK) {
+        int poll_ms = 16;
+#ifdef CX_NATIVE_WIN16
+        /* Windows 3.1 multimedia programs poll the clock and stream sound: no long rests. */
+        if (ui.guest && !ui.paused && !ui.settings.cycles && ui.state <= GUEST_WAITING) poll_ms = ui.state == GUEST_WAITING ? 4 : 0;
+#endif
+        if (xxwidgets_app_poll(ui.app, poll_ms) != XXWIDGETS_OK) {
             ui.result = 2;
             break;
         }
@@ -2625,16 +2652,39 @@ int retro_gui_run(const retro_options *options)
             }
             guest_lock(&ui);
             uint64_t ran = advance_guest(&ui, guest_batch(&ui, pace_batch));
+#ifdef CX_NATIVE_WIN16
+            if (!ui.settings.cycles && !options->smoke) {
+                uint64_t until = retro_gui_now_ms() + 16u;
+                while (ui.state == GUEST_RUNNING && retro_gui_now_ms() < until) {
+                    (void)advance_guest(&ui, guest_batch(&ui, pace_batch));
+                    if (ui.audio) retro_audio_pump(ui.audio, ui.guest, 0);
+                }
+            }
+#endif
             guest_unlock(&ui);
+#ifdef CX_UI_AUDIO
+            if (ui.audio) retro_audio_pump(ui.audio, ui.guest, ui.state >= GUEST_EXITED);
+#endif
             if (ui.settings.cycles) pace_budget -= (size_t)ran < pace_budget ? (size_t)ran : pace_budget;
         }
+#ifdef CX_UI_AUDIO
+        retro_audio_pause(ui.audio, ui.paused);
+#endif
         update_guest_status(&ui);
         if (ui.disasm_close) disasm_close(&ui);
         if (ui.disasm) {
             if (ui.disasm_refresh) disasm_refresh(&ui);
             (void)xxwidgets_disasm_browser_process(ui.disasm);
         }
-        if (!refresh(&ui)) {
+#ifdef CX_NATIVE_WIN16
+        /* About 30 pictures a second: drawing more often only takes time from the guest. */
+        uint64_t drawn_now = retro_gui_now_ms();
+        int draw = ui.state != GUEST_RUNNING || ui.paused || ui.force_present || options->smoke || drawn_now - drawn_ms >= 30u;
+        if (draw) drawn_ms = drawn_now;
+#else
+        const int draw = 1;
+#endif
+        if (draw && !refresh(&ui)) {
             ui.result = 2;
             break;
         }
@@ -2716,6 +2766,9 @@ done:
         ui.result = 2;
     }
     if (ui.app) xxwidgets_app_destroy(ui.app);
+#ifdef CX_UI_AUDIO
+    retro_audio_destroy(ui.audio);
+#endif
     if (ui.guest) guest_close(ui.guest);
     xxemul_devices_destroy(ui.devices);
     free(ui.pixels);

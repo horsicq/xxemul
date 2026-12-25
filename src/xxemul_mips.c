@@ -8,6 +8,7 @@
 
 #include <limits.h>
 #include <string.h>
+#include "xxemul_mips_fp.h"
 
 /* Standard fixed-width MIPS I/II/MIPS32r2 integer execution. Instruction
  * recognition and presentation share cdisasm's real MIPS decoder. */
@@ -253,11 +254,31 @@ xxemul_status xxemul_mips_step(xxemul *e, xxemul_step_info *info)
     int delayed, branch = 0, taken, likely = 0;
     unsigned size;
     if (xxemul_mips_nano_profile(e)) return nano_step(e, info);
-    status = mips_decode(e, &decoded);
-    if (status != XXEMUL_STATUS_OK) return status;
-    if (!xxemul_mips_has_classic_semantics(e, &decoded)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    instruction = decoded.raw_instruction;
     pc = e->mips.pc;
+    if (e->mips_seen_flags != e->decode_flags.bitmap[0] || e->mips_seen_cpu != (uint32_t)e->cpu_id) {
+        memset(e->mips_seen, 0, sizeof(e->mips_seen));
+        e->mips_seen_flags = e->decode_flags.bitmap[0];
+        e->mips_seen_cpu = (uint32_t)e->cpu_id;
+    }
+    if (pc & 3u) return XXEMUL_STATUS_ADDRESS_FAULT;
+    {
+        uint8_t code[4];
+        uint32_t slot;
+        status = xxemul_read_memory(e, pc, code, sizeof(code));
+        if (status != XXEMUL_STATUS_OK) return status;
+        instruction = e->mode == XXEMUL_MODE_MIPS32_BE ? (uint32_t)code[0] << 24 | (uint32_t)code[1] << 16 | (uint32_t)code[2] << 8 | code[3]
+                                                      : (uint32_t)code[3] << 24 | (uint32_t)code[2] << 16 | (uint32_t)code[1] << 8 | code[0];
+        slot = (instruction * UINT32_C(0x9e3779b1)) >> 22;
+        if (instruction && e->mips_seen[slot].word == instruction) decoded.name_id = (cdisasm_mips_name_id)e->mips_seen[slot].name; /* An empty slot holds 0, a nop. */
+        else {
+            status = mips_decode(e, &decoded);
+            if (status != XXEMUL_STATUS_OK) return status;
+            if (!xxemul_mips_has_classic_semantics(e, &decoded)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            instruction = decoded.raw_instruction;
+            e->mips_seen[slot].word = instruction;
+            e->mips_seen[slot].name = (uint32_t)decoded.name_id;
+        }
+    }
     delayed = e->mips_delay_pending;
     next = delayed ? e->mips_branch_target : pc + 4u;
     r = e->mips;
@@ -292,6 +313,12 @@ xxemul_status xxemul_mips_step(xxemul *e, xxemul_step_info *info)
         case 0:
             switch (fn) {
                 case 0: r.gpr[rd] = b << sa; break; /* sll/nop */
+                case 1: /* movf, movt */
+                    if ((e->mips_fcc >> (rt >> 2) & 1u) == (rt & 1u)) r.gpr[rd] = a;
+                    break;
+                case 52: /* teq: a trap ends the program, as a fault does */
+                    if (a == b) return XXEMUL_STATUS_ADDRESS_FAULT;
+                    break;
                 case 2: r.gpr[rd] = rs == 1u ? mips_ror(b, sa) : b >> sa; break;
                 case 3: r.gpr[rd] = mips_sar(b, sa); break;
                 case 4: r.gpr[rd] = b << (a & 31u); break;
@@ -510,6 +537,38 @@ xxemul_status xxemul_mips_step(xxemul *e, xxemul_step_info *info)
                 r.gpr[rt] = reserved != 0;
             } else MIPS_MEMORY(mips_store(e, address, size, b));
             break;
+        case 17:
+            if (rs == 8u) { /* bc1f, bc1t and their likely forms */
+                MIPS_BRANCH((e->mips_fcc >> (rt >> 2) & 1u) == (rt & 1u));
+                likely = (rt & 2u) != 0u;
+            } else if (!mips_fp_cop1(e, instruction, r.gpr)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            break;
+        case 19:
+            if (fn >= 32u) {
+                if (!mips_fp_multiply_add(e, instruction)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                break;
+            }
+            address = a + b;
+            /* fall through */
+        case 49:
+        case 53:
+        case 57:
+        case 61: {
+            const int wide = op == 19u ? (fn & 1u) != 0 : op == 53u || op == 61u, store = op == 19u ? fn >= 8u : op >= 57u;
+            const unsigned f = op != 19u ? rt : store ? rd : sa, big = e->mode == XXEMUL_MODE_MIPS32_BE;
+            unsigned half;
+            if ((op == 19u && fn != 0u && fn != 1u && fn != 8u && fn != 9u) || (wide && f & 1u)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (address & (wide ? 7u : 3u)) return XXEMUL_STATUS_ADDRESS_FAULT;
+            for (half = 0; half < (wide ? 2u : 1u); ++half) {
+                const unsigned at = f + (wide && big ? 1u - half : half);
+                if (store) MIPS_MEMORY(mips_store(e, address + 4u * half, 4u, e->mips_fpr[at]));
+                else {
+                    MIPS_MEMORY(mips_load(e, address + 4u * half, 4u, &value));
+                    e->mips_fpr[at] = value;
+                }
+            }
+            break;
+        }
         case 47:
         case 51: break; /* cache/pref: no separate data cache */
         default: return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;

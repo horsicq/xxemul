@@ -22,6 +22,17 @@ int win16_resource_window_show(xxemul_win16 *process, uint16_t handle, int visib
 int win16_resource_window_rect(const xxemul_win16 *process, uint16_t handle, int window, int32_t rect[4]);
 int win16_window_client_origin(const xxemul_win16 *process, uint16_t handle, int32_t origin[2]);
 int win16_window_caption_height(uint32_t style);
+
+typedef struct win16_window_look {
+    uint32_t background; /* ARGB, zero when the class has no brush */
+    int32_t caption_height;
+    uint16_t class_style, cursor;
+    uint8_t visible, disabled;
+} win16_window_look;
+
+int win16_get_window_look(const xxemul_win16 *process, uint16_t handle, win16_window_look *look);
+/* GetWindow with a GW_* command, across all tasks. */
+uint16_t win16_related_window(const xxemul_win16 *process, uint16_t handle, uint16_t command);
 int win16_resource_window_move(xxemul_win16 *process, uint16_t handle, uint16_t flags,
                                int16_t x, int16_t y, int16_t width, int16_t height);
 xxemul_status win16_window_api(xxemul_win16 *process, uint16_t ordinal, const uint8_t *args, uint32_t *value, int *callback);

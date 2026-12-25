@@ -216,15 +216,18 @@ xxemul_status win16_display_input(win16_display *display, xxemul *emulator, cons
     if (!event) return XXEMUL_STATUS_INVALID_ARGUMENT;
     if (event->type == XXEMUL_INPUT_RESET) {
         *display = (win16_display){0};
-        return XXEMUL_STATUS_OK;
+        return xxemul_win16_device_input(emulator, event);
     }
     if (event->type == XXEMUL_INPUT_POINTER_ABSOLUTE) {
         display->pointer_x = event->x;
         display->pointer_y = event->y;
         display->pointer_visible = 1;
-        return XXEMUL_STATUS_OK;
+        return xxemul_win16_device_input(emulator, event);
     }
     xxemul_win16_dialog dialog;
+    xxemul_win16_resource_dialog resource;
+    if (!xxemul_win16_get_dialog(emulator, &dialog) && !xxemul_win16_get_resource_dialog(emulator, &resource))
+        return xxemul_win16_device_input(emulator, event);
     if (!xxemul_win16_get_dialog(emulator, &dialog)) return resource_input(display, emulator, event);
     uint16_t focused = find_button(&dialog, display->focused_button) ? display->focused_button : dialog.default_button;
     uint16_t chosen = 0;
@@ -379,6 +382,27 @@ static xxemul_status publish_resource_frame(const xxemul *emulator, const xxemul
     return status;
 }
 
+/* The windows the program draws itself. Returns zero when there are none. */
+static int publish_screen(const win16_display *display, const xxemul *emulator, xxemul_devices *devices, xxemul_status *status)
+{
+    uint32_t *pixels = malloc((size_t)XXEMUL_WIN16_SCREEN_WIDTH * XXEMUL_WIN16_SCREEN_HEIGHT * sizeof(*pixels));
+    int arrow = 0;
+    if (!pixels || !xxemul_win16_render_screen(emulator, pixels, &arrow)) {
+        free(pixels);
+        return 0;
+    }
+    xxemul_video_frame frame = {
+        .format = XXEMUL_VIDEO_ARGB32,
+        .width = XXEMUL_WIN16_SCREEN_WIDTH, .height = XXEMUL_WIN16_SCREEN_HEIGHT,
+        .stride = XXEMUL_WIN16_SCREEN_WIDTH * sizeof(*pixels), .aspect_width = 4, .aspect_height = 3,
+        .pixels = pixels,
+        .cursor = {.x = display->pointer_x, .y = display->pointer_y, .visible = arrow && display->pointer_visible}
+    };
+    *status = xxemul_devices_publish_frame(devices, &frame);
+    free(pixels);
+    return 1;
+}
+
 xxemul_status win16_display_publish(const win16_display *display, const xxemul *emulator, xxemul_devices *devices)
 {
     screen_cells cells;
@@ -387,6 +411,8 @@ xxemul_status win16_display_publish(const win16_display *display, const xxemul *
     int message_box = xxemul_win16_get_dialog(emulator, &dialog);
     xxemul_win16_resource_dialog resource;
     int have_resource = !message_box && xxemul_win16_get_resource_dialog(emulator, &resource);
+    xxemul_status screen_status;
+    if (!message_box && !have_resource && publish_screen(display, emulator, devices, &screen_status)) return screen_status;
     if (have_resource) {
         draw_resource(display, emulator, cells, &resource);
     } else if (message_box || xxemul_win16_get_window(emulator, &dialog)) {

@@ -278,6 +278,22 @@ uint16_t win16_resource_find(const win16_resources *resources, uint16_t type, co
             resource_key(resource->id, resource->name, id, name))
             return (uint16_t)(i + 1u);
     }
+    /* Older linkers number every resource and keep the names in a separate table. */
+    enum { RT_NAMETABLE = 15 };
+    for (size_t i = 0; name && !type_name && i < resources->count; ++i) {
+        const win16_resource *table = &resources->entries[i];
+        if (table->type_name || table->type != RT_NAMETABLE) continue;
+        for (size_t at = 0; at + 6u < table->size;) {
+            const uint8_t *entry = table->data + at;
+            size_t length = (size_t)(entry[0] | entry[1] << 8u);
+            if (length < 8u || length > table->size - at || entry[length - 1u]) break;
+            uint16_t entry_type = (uint16_t)((entry[2] | entry[3] << 8u) & 0x7fff);
+            const char *entry_type_name = (const char *)entry + 6u, *entry_name = entry_type_name + strlen(entry_type_name) + 1u;
+            if (entry_type == type && entry_name < (const char *)entry + length && equal_name(entry_name, name))
+                return win16_resource_find(resources, type, NULL, (uint16_t)((entry[4] | entry[5] << 8u) & 0x7fff), NULL);
+            at += length;
+        }
+    }
     return 0u;
 }
 

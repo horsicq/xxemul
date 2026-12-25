@@ -133,6 +133,10 @@ XXEMUL_API xxemul_status xxemul_windows_enable_display(xxemul *emulator);
 XXEMUL_API xxemul_status xxemul_windows_publish_video(xxemul *emulator, xxemul_devices *devices);
 XXEMUL_API xxemul_status xxemul_windows_device_input(xxemul *emulator, const xxemul_input_event *event);
 
+/* Turn mouse and keyboard events into messages for the Win16 guest's windows. Pointer
+ * coordinates are pixels of the picture from xxemul_win16_render_screen. */
+XXEMUL_API xxemul_status xxemul_win16_device_input(xxemul *emulator, const xxemul_input_event *event);
+
 typedef enum xxemul_windows_gui_role {
     XXEMUL_WINDOWS_GUI_ROLE_WINDOW,
     XXEMUL_WINDOWS_GUI_ROLE_DIALOG,

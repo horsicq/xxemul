@@ -61,13 +61,13 @@ xxemul *xxemul_image_allocate(xxemul_arch arch, xxemul_mode mode, uint64_t base,
     }
     total = image_span + extra;
     if (entry < base || entry >= base + image_span ||
-        ((mode == XXEMUL_MODE_X86_32 || mode == XXEMUL_MODE_ARM_A32 || mode == XXEMUL_MODE_ARM_T32 ||
+        ((mode == XXEMUL_MODE_X86_32 || mode == XXEMUL_MODE_ARM_A32 || mode == XXEMUL_MODE_ARM_T32 || mode == XXEMUL_MODE_RISCV32 ||
           (arch == XXEMUL_ARCH_PPC && !ppc64) || (arch == XXEMUL_ARCH_MIPS && !mips64)) && base + total > UINT32_MAX)) {
         *status = XXEMUL_STATUS_INVALID_IMAGE;
         return NULL;
     }
     if (((mode == XXEMUL_MODE_ARM_A32 || mode == XXEMUL_MODE_ARM_A64 || arch == XXEMUL_ARCH_MIPS || arch == XXEMUL_ARCH_PPC) && (entry & 3u) != 0u) ||
-        (mode == XXEMUL_MODE_ARM_T32 && (entry & 1u) != 0u)) {
+        ((mode == XXEMUL_MODE_ARM_T32 || arch == XXEMUL_ARCH_RISCV) && (entry & 1u) != 0u)) {
         *status = XXEMUL_STATUS_INVALID_IMAGE;
         return NULL;
     }
@@ -77,7 +77,7 @@ xxemul *xxemul_image_allocate(xxemul_arch arch, xxemul_mode mode, uint64_t base,
     }
     stack_top = (base + total) & ~UINT64_C(15);
     if (unix_stack) {
-        size_t word_size = (mode == XXEMUL_MODE_X86_64 || mode == XXEMUL_MODE_ARM_A64 || mips64 || ppc64) ? 8u : 4u;
+        size_t word_size = (mode == XXEMUL_MODE_X86_64 || mode == XXEMUL_MODE_ARM_A64 || mode == XXEMUL_MODE_RISCV64 || mips64 || ppc64) ? 8u : 4u;
         stack_top = (stack_top - 5u * word_size) & ~UINT64_C(15);
     }
     if (arch == XXEMUL_ARCH_X86) {
@@ -88,6 +88,9 @@ xxemul *xxemul_image_allocate(xxemul_arch arch, xxemul_mode mode, uint64_t base,
         emulator->ia64.ip = entry;
         emulator->ia64.gr[12] = stack_top;
         emulator->ia64.predicates = 1u;
+    } else if (arch == XXEMUL_ARCH_RISCV) {
+        emulator->riscv.pc = entry;
+        emulator->riscv.x[2] = stack_top;
     } else if (arch == XXEMUL_ARCH_PPC) {
         emulator->ppc.pc = entry;
         emulator->ppc.gpr[1] = stack_top;
