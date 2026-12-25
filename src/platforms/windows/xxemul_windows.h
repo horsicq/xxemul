@@ -59,6 +59,7 @@ xxemul_status xxemul_windows_device_frame(xxemul_windows *process, xxemul_device
 xxemul_status xxemul_windows_device_event(xxemul_windows *process, const xxemul_input_event *event);
 xxemul_status xxemul_windows_object_snapshot(xxemul_windows *process, xxemul_windows_gui_object *out, size_t capacity, size_t *count);
 xxemul_status xxemul_windows_object_event(xxemul_windows *process, const char *uuid, const xxemul_input_event *event);
+xxemul_status xxemul_windows_drop_event(xxemul_windows *process, int32_t x, int32_t y, const char *const *paths, size_t count);
 xxemul_status xxemul_windows_object_activate(xxemul_windows *process, const char *uuid);
 xxemul_status xxemul_windows_object_request_close(xxemul_windows *process, const char *uuid);
 xxemul_status xxemul_windows_object_set_check_state(xxemul_windows *process, const char *uuid, unsigned state);

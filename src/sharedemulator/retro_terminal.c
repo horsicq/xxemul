@@ -473,7 +473,16 @@ int retro_terminal_run(const retro_options *options)
     uint64_t run_start_ms = options->max_ms ? retro_now_ms() : 0u;
     uint64_t autokey_next_ms = options->autokey_ms ? retro_now_ms() + options->autokey_ms : 0u;
     unsigned autokey_toggle = 0u;
+#if defined(CX_NATIVE_WINDOWS) || defined(CX_RETRO_UNIVERSAL)
+    int files_dropped = 0;
+#endif
     while (!stopped && !terminal_interrupted) {
+#if defined(CX_NATIVE_WINDOWS) || defined(CX_RETRO_UNIVERSAL)
+        if (!files_dropped && options->guest.drop_count &&
+            guest_windows_drop_files(guest, 8, 8, options->guest.drop_files,
+                                     options->guest.drop_count) == XXEMUL_STATUS_OK)
+            files_dropped = 1;
+#endif
         if (options->autokey_ms && (state == GUEST_RUNNING || state == GUEST_WAITING) &&
             retro_now_ms() >= autokey_next_ms) {
             /* Inject one benign key so an input-gated title advances. Alternate

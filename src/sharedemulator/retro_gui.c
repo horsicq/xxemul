@@ -190,6 +190,9 @@ typedef struct retro_window {
     guest_machine *guest;
     xxemul_devices *devices;
     retro_screen screen;
+#if defined(CX_NATIVE_WINDOWS) || defined(CX_RETRO_UNIVERSAL)
+    int files_dropped; /* --drop: WM_DROPFILES delivered once the window appeared */
+#endif
     guest_result state, shown_state;
     size_t remaining;
     uint32_t *pixels;
@@ -1130,6 +1133,12 @@ static uint64_t advance_guest(retro_window *ui, size_t batch)
     guest_result old = ui->state;
     uint64_t executed = 0;
     deliver_input(ui);
+#if defined(CX_NATIVE_WINDOWS) || defined(CX_RETRO_UNIVERSAL)
+    if (!ui->files_dropped && ui->options->guest.drop_count &&
+        guest_windows_drop_files(ui->guest, 8, 8, ui->options->guest.drop_files,
+                                 ui->options->guest.drop_count) == XXEMUL_STATUS_OK)
+        ui->files_dropped = 1;
+#endif
     ui->state = retro_trace_run(&ui->trace, ui->guest, batch, &executed);
     if (executed || ui->screen.dirty || old != ui->state) ui->dirty = 1;
     if (ui->remaining) ui->remaining -= (size_t)executed;
@@ -2580,14 +2589,22 @@ int retro_gui_run(const retro_options *options)
     const unsigned pace_slice_ms = 10u;
     uint64_t pace_slice_start = 0u;
     size_t pace_budget = 0u;
-#ifdef CX_NATIVE_WIN16
+#if defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_WINDOWS)
+#define CX_UI_LONG_SLICES 1
+    /* Give the guest most of the time. Scripted runs keep one batch per pass. */
     uint64_t drawn_ms = 0u;
+#ifdef CX_NATIVE_WINDOWS
+    const int long_slices = !script && !automation && !options->smoke;
+#else
+    const int long_slices = !options->smoke;
+#endif
 #endif
     while (!ui.closed) {
         int poll_ms = 16;
-#ifdef CX_NATIVE_WIN16
-        /* Windows 3.1 multimedia programs poll the clock and stream sound: no long rests. */
-        if (ui.guest && !ui.paused && !ui.settings.cycles && ui.state <= GUEST_WAITING) poll_ms = ui.state == GUEST_WAITING ? 4 : 0;
+#ifdef CX_UI_LONG_SLICES
+        /* Windows 3.1 multimedia programs poll the clock and stream sound, and
+         * protected programs decrypt for minutes: no long rests. */
+        if (long_slices && ui.guest && !ui.paused && !ui.settings.cycles && ui.state <= GUEST_WAITING) poll_ms = ui.state == GUEST_WAITING ? 4 : 0;
 #endif
         if (xxwidgets_app_poll(ui.app, poll_ms) != XXWIDGETS_OK) {
             ui.result = 2;
@@ -2652,12 +2669,14 @@ int retro_gui_run(const retro_options *options)
             }
             guest_lock(&ui);
             uint64_t ran = advance_guest(&ui, guest_batch(&ui, pace_batch));
-#ifdef CX_NATIVE_WIN16
-            if (!ui.settings.cycles && !options->smoke) {
+#ifdef CX_UI_LONG_SLICES
+            if (!ui.settings.cycles && long_slices) {
                 uint64_t until = retro_gui_now_ms() + 16u;
                 while (ui.state == GUEST_RUNNING && retro_gui_now_ms() < until) {
                     (void)advance_guest(&ui, guest_batch(&ui, pace_batch));
+#ifdef CX_UI_AUDIO
                     if (ui.audio) retro_audio_pump(ui.audio, ui.guest, 0);
+#endif
                 }
             }
 #endif
@@ -2676,10 +2695,10 @@ int retro_gui_run(const retro_options *options)
             if (ui.disasm_refresh) disasm_refresh(&ui);
             (void)xxwidgets_disasm_browser_process(ui.disasm);
         }
-#ifdef CX_NATIVE_WIN16
+#ifdef CX_UI_LONG_SLICES
         /* About 30 pictures a second: drawing more often only takes time from the guest. */
         uint64_t drawn_now = retro_gui_now_ms();
-        int draw = ui.state != GUEST_RUNNING || ui.paused || ui.force_present || options->smoke || drawn_now - drawn_ms >= 30u;
+        int draw = ui.state != GUEST_RUNNING || ui.paused || ui.force_present || !long_slices || drawn_now - drawn_ms >= 30u;
         if (draw) drawn_ms = drawn_now;
 #else
         const int draw = 1;

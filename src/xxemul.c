@@ -452,6 +452,22 @@ xxemul_status xxemul_windows_device_input(xxemul *emulator, const xxemul_input_e
     return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
 }
 
+xxemul_status xxemul_windows_drop_files(xxemul *emulator, int32_t x, int32_t y,
+                                        const char *const *paths, size_t count)
+{
+#if XXEMUL_ENABLE_WINDOWS
+    if (!emulator || !paths || count == 0u || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (emulator->windows) return xxemul_windows_drop_event(emulator->windows, x, y, paths, count);
+#else
+    (void)emulator;
+    (void)x;
+    (void)y;
+    (void)paths;
+    (void)count;
+#endif
+    return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+}
+
 xxemul_status xxemul_windows_gui_snapshot(xxemul *emulator, xxemul_windows_gui_object *out, size_t capacity, size_t *count)
 {
     if (!count) return XXEMUL_STATUS_INVALID_ARGUMENT;

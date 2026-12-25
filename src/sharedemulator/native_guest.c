@@ -727,6 +727,12 @@ xxemul_status guest_windows_ui_input(guest_machine *guest, const char *uuid, con
     return xxemul_windows_gui_input(guest->emulator, uuid, event);
 }
 
+xxemul_status guest_windows_drop_files(guest_machine *guest, int32_t x, int32_t y,
+                                       const char *const *paths, size_t count)
+{
+    return xxemul_windows_drop_files(guest->emulator, x, y, paths, count);
+}
+
 xxemul_status guest_windows_ui_type_text(guest_machine *guest, const char *uuid, const char *text)
 {
     const xx_codepage *utf8 = xx_codepage_by_number(65001u);

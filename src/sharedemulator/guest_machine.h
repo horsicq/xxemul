@@ -44,6 +44,7 @@ extern "C" {
 #define guest_win16_dialog_select GUEST_SYM(_win16_dialog_select)
 #define guest_windows_ui_snapshot GUEST_SYM(_windows_ui_snapshot)
 #define guest_windows_ui_input GUEST_SYM(_windows_ui_input)
+#define guest_windows_drop_files GUEST_SYM(_windows_drop_files)
 #define guest_windows_ui_type_text GUEST_SYM(_windows_ui_type_text)
 #define guest_windows_ui_activate GUEST_SYM(_windows_ui_activate)
 #define guest_windows_ui_request_close GUEST_SYM(_windows_ui_request_close)
@@ -156,6 +157,10 @@ typedef struct guest_options {
     const char *environment[32];
     size_t environment_count;
 #endif
+#if defined(CX_NATIVE_WINDOWS) || defined(CX_RETRO_UNIVERSAL)
+    const char *drop_files[8]; /* Guest paths to drop onto the accept-files window (WM_DROPFILES). */
+    size_t drop_count;
+#endif
 } guest_options;
 
 typedef void (*guest_output)(void *context, int stream, const void *bytes, size_t size);
@@ -243,11 +248,16 @@ xxemul_status guest_publish_video(guest_machine *guest, xxemul_devices *devices)
 xxemul_status guest_windows_ui_snapshot(guest_machine *guest, xxemul_windows_gui_object *objects,
                                         size_t capacity, size_t *count);
 xxemul_status guest_windows_ui_input(guest_machine *guest, const char *uuid, const xxemul_input_event *event);
+xxemul_status guest_windows_drop_files(guest_machine *guest, int32_t x, int32_t y, const char *const *paths, size_t count);
 xxemul_status guest_windows_ui_type_text(guest_machine *guest, const char *uuid, const char *text);
 xxemul_status guest_windows_ui_activate(guest_machine *guest, const char *uuid);
 xxemul_status guest_windows_ui_request_close(guest_machine *guest, const char *uuid);
 xxemul_status guest_windows_ui_set_check_state(guest_machine *guest, const char *uuid, unsigned state);
 xxemul_status guest_windows_export_registry(guest_machine *guest, const char *guest_directory);
+#endif
+
+#if defined(CX_RETRO_UNIVERSAL)
+xxemul_status guest_windows_drop_files(guest_machine *guest, int32_t x, int32_t y, const char *const *paths, size_t count);
 #endif
 
 #ifdef __cplusplus

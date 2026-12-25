@@ -222,10 +222,24 @@ static void win_paint_children(win_painter *painter, const win_gui_object *paren
     }
 }
 
-static xxemul_status win_device_compose(xxemul_windows *process, win_gui_object *root, win_gui_object *root_bitmap)
+/* Forms keep the position of their designer's larger screen: extend the picture
+ * past the desktop so that no visible window is cut off. */
+static void win_device_extent(xxemul_windows *process, const win_gui_object *root_bitmap, unsigned *width, unsigned *height)
 {
-    const unsigned width = root_bitmap ? (unsigned)root_bitmap->width : WIN_DESKTOP_WIDTH;
-    const unsigned height = root_bitmap ? (unsigned)root_bitmap->height : WIN_DESKTOP_HEIGHT;
+    *width = root_bitmap ? (unsigned)root_bitmap->width : WIN_DESKTOP_WIDTH;
+    *height = root_bitmap ? (unsigned)root_bitmap->height : WIN_DESKTOP_HEIGHT;
+    if (root_bitmap) return;
+    for (size_t i = 0; i < WIN_GUI_OBJECTS; ++i) {
+        const win_gui_object *window = &process->gui_objects[i];
+        if (!win_device_top_level(window)) continue;
+        const int64_t right = (int64_t)window->x + window->width, bottom = (int64_t)window->y + window->height;
+        if (right > (int64_t)*width) *width = right < WIN_DESKTOP_MAX_WIDTH ? (unsigned)right : WIN_DESKTOP_MAX_WIDTH;
+        if (bottom > (int64_t)*height) *height = bottom < WIN_DESKTOP_MAX_HEIGHT ? (unsigned)bottom : WIN_DESKTOP_MAX_HEIGHT;
+    }
+}
+
+static xxemul_status win_device_compose(xxemul_windows *process, win_gui_object *root, win_gui_object *root_bitmap, unsigned width, unsigned height)
+{
     const size_t count = (size_t)width * height;
     if (count > process->device_pixel_capacity) {
         uint32_t *pixels = realloc(process->device_pixels, count * sizeof(*pixels));
@@ -264,8 +278,8 @@ static xxemul_status win_device_compose(xxemul_windows *process, win_gui_object 
         win_paint_children(&painter, root);
     } else {
         win_gui_object *background = win_gui_at(process, process->desktop_bitmap);
+        win_paint_fill(&painter, painter.clip, WIN_DESKTOP_BACKGROUND);
         if (background) win_paint_bitmap(&painter, painter.clip, background);
-        else win_paint_fill(&painter, painter.clip, WIN_DESKTOP_BACKGROUND);
         for (size_t i = 0; i < painter.count; ++i) {
             win_gui_object *window = painter.ordered[i];
             if (window != root && win_device_top_level(window)) win_paint_object(&painter, window, 0);
@@ -277,16 +291,16 @@ static xxemul_status win_device_compose(xxemul_windows *process, win_gui_object 
 
 static xxemul_status win_compose_desktop(xxemul_windows *process)
 {
-    return win_device_compose(process, win_device_target(process), NULL);
+    return win_device_compose(process, win_device_target(process), NULL, WIN_DESKTOP_WIDTH, WIN_DESKTOP_HEIGHT);
 }
 
 static xxemul_status win_device_paint(xxemul_windows *process, xxemul_devices *devices,
                                       win_gui_object *root, win_gui_object *root_bitmap)
 {
-    xxemul_status status = win_device_compose(process, root, root_bitmap);
+    unsigned width, height;
+    win_device_extent(process, root_bitmap, &width, &height);
+    xxemul_status status = win_device_compose(process, root, root_bitmap, width, height);
     if (status != XXEMUL_STATUS_OK) return status;
-    const unsigned width = root_bitmap ? (unsigned)root_bitmap->width : WIN_DESKTOP_WIDTH;
-    const unsigned height = root_bitmap ? (unsigned)root_bitmap->height : WIN_DESKTOP_HEIGHT;
     const xxemul_video_frame frame = {.format = XXEMUL_VIDEO_ARGB32, .width = width, .height = height,
         .stride = (size_t)width * sizeof(uint32_t), .pixels = process->device_pixels};
     return xxemul_devices_publish_frame(devices, &frame);

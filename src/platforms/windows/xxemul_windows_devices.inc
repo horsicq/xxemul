@@ -156,6 +156,23 @@ static win_device_key win_device_physical_key(unsigned usage)
     return (win_device_key){0};
 }
 
+/* Synchronous state of a virtual key as the device events reported it. */
+static int win_device_key_down(const xxemul_windows *process, uint8_t vk)
+{
+    switch (vk) {
+    case 0x01: return (process->device_buttons & 1u) != 0;
+    case 0x02: return (process->device_buttons & 2u) != 0;
+    case 0x04: return (process->device_buttons & 4u) != 0;
+    case 0x10: return (process->device_modifiers & XXEMUL_MOD_SHIFT) != 0;
+    case 0x11: return (process->device_modifiers & XXEMUL_MOD_CTRL) != 0;
+    case 0x12: return (process->device_modifiers & XXEMUL_MOD_ALT) != 0;
+    default: break;
+    }
+    for (unsigned usage = 0; vk && usage < sizeof(process->device_keys); ++usage)
+        if (process->device_keys[usage] && win_device_physical_key(usage).vk == vk) return 1;
+    return 0;
+}
+
 static void win_device_post_key(xxemul_windows *process, uint64_t handle, unsigned usage, int pressed)
 {
     win_device_key key = win_device_physical_key(usage);
@@ -440,6 +457,7 @@ static xxemul_status win_device_event_local(xxemul_windows *process, const xxemu
                 target = pressed;
             else process->gui_pressed_control = 0;
         }
+        if (event->type != XXEMUL_INPUT_POINTER_WHEEL && win_window_capture(process)) target = win_window_capture(process);
         if (!win_device_can_input(process, target)) return XXEMUL_STATUS_OK;
         if (event->type == XXEMUL_INPUT_POINTER_BUTTON && event->button == 1u && event->pressed)
             win_object_set_focus(process, target);

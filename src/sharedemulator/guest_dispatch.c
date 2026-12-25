@@ -260,6 +260,16 @@ xxemul *guest_cpu(guest_machine *machine)
     return machine->vt->cpu((guest_machine *)machine->backend);
 }
 
+xxemul_status guest_windows_drop_files(guest_machine *machine, int32_t x, int32_t y,
+                                      const char *const *paths, size_t count)
+{
+    /* Only a loaded Windows (PE) backend has a drop target; others report
+     * UNSUPPORTED through xxemul_windows_drop_files. */
+    xxemul *cpu = machine->vt->cpu ? machine->vt->cpu((guest_machine *)machine->backend) : NULL;
+    if (!cpu) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    return xxemul_windows_drop_files(cpu, x, y, paths, count);
+}
+
 xxemul *guest_debug_target(guest_machine *machine, xxemul_image_format *format, uint64_t *entry)
 {
     if (!machine->vt->debug_target) return NULL;

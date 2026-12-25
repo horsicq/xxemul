@@ -359,6 +359,9 @@ typedef struct win_allocation {
     uint8_t global_locks;
 } win_allocation;
 
+/* HDROP (shell drag-drop) allocation tag; see xxemul_windows_drop.inc. */
+#define WIN_DROP_HEAP_OWNER UINT64_C(0x504f5244) /* 'DROP' */
+
 typedef struct win_allocation_block {
     win_allocation records[WIN_ALLOCATION_BLOCK_SIZE];
 } win_allocation_block;
@@ -698,7 +701,9 @@ typedef struct win_message_box {
     uint32_t flags, result;
     int32_t pointer_x, pointer_y;
     uint8_t count, focus, pressed;
+    struct win_file_picker *picker; /* comdlg32 Open/Save dialog */
 } win_message_box;
+static void win_file_picker_destroy(win_message_box *);
 typedef struct win_dialog_plan win_dialog_plan;
 typedef struct win_dialog_frame {
     xxemul_x86_state caller;
@@ -1046,6 +1051,7 @@ struct xxemul_windows {
     uint64_t gui_uuid_namespace;
     uint64_t gui_input_focus, gui_input_focus_generation;
     uint64_t gui_pressed_control, gui_pressed_generation;
+    uint64_t gui_capture, gui_capture_generation; /* SetCapture */
     uint64_t device_window, device_generation;
     uint64_t desktop_bitmap;
     uint32_t *device_pixels;
@@ -1073,6 +1079,7 @@ struct xxemul_windows {
     uint64_t window_sequence;
     unsigned window_pending;
     uint8_t window_wait_pending;
+    uint32_t dialog_error; /* CommDlgExtendedError */
     win_dialog_frame dialogs[WIN_GUI_DIALOGS];
     uint64_t dialog_sequence;
     unsigned dialog_pending;
@@ -2932,6 +2939,9 @@ static uint8_t win_argument_count(const char *name)
         return 2u;
     if (win_equal(name, "EqualSid")) return 2u;
     if (win_equal(name, "WSAStartup")) return 2u;
+    if (win_equal(name, "RegSetValueA") || win_equal(name, "RegSetValueW")) return 5u;
+    if (win_equal(name, "RegQueryValueA") || win_equal(name, "RegQueryValueW")) return 4u;
+    if (win_equal(name, "CoCreateGuid")) return 1u;
     if (win_equal(name, "Netbios")) return 1u;
     if (win_equal(name, "WNetGetUserA") || win_equal(name, "WNetGetUserW")) return 3u;
     if (!strcmp(name, "__GetMainArgs")) return 4u;
@@ -4458,6 +4468,8 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"oleaut32.dll", "VariantInit"},
     {"shell32.dll", "DragFinish"},
     {"shell32.dll", "DragQueryFileA"},
+    {"shell32.dll", "DragQueryFileW"},
+    {"shell32.dll", "DragQueryPoint"},
     {"shell32.dll", "ShellExecuteA"},
     {"shell32.dll", "ShellExecuteExA"},
     {"shell32.dll", "SHGetFolderPathA"},
@@ -6121,6 +6133,7 @@ void xxemul_windows_destroy(xxemul_windows *process)
     if (process->tree_owner) process->process_tree = NULL;
     free(process->memory_pages);
     win_sparse_destroy(process);
+    for (size_t i = 0; i < WIN_MAX_THREADS; ++i) win_file_picker_destroy(&process->message_boxes[i]);
     free(process->device_pixels);
     free(process->critical_sections);
     free(process->com_proxy_ids);
@@ -7736,6 +7749,58 @@ static uint32_t win_registry_call(xxemul_windows *process, const char *name, con
             return win_store(process, arg[2], win_word_size(process->emulator), arg[0]) ? 0u : 998u;
         }
         return win_registry_call(process, wide ? "RegOpenKeyExW" : "RegOpenKeyExA", expanded);
+    }
+    if (win_equal(name, "RegSetValueA") || win_equal(name, "RegSetValueW") || win_equal(name, "RegQueryValueA") || win_equal(name, "RegQueryValueW")) {
+        /* The Windows 3.1 calls work on the unnamed REG_SZ value of a subkey. */
+        int set = win_prefix(name, "RegSetValue");
+        size_t old_count = registry->key_count;
+        uint8_t unit = (uint8_t)(wide ? 2u : 1u);
+        uint64_t forward[6] = {0u};
+        if (set && (uint32_t)arg[2] != 1u) return 87u;
+        key = win_reg_key_for_handle(process, arg[0], 0u);
+        if (key < 0) return win_reg_handle_error(key);
+        if (arg[1]) {
+            error = win_reg_name(process, arg[1], wide, path, WIN_REG_PATH, 1);
+            if (error) return error;
+            if (path[0]) {
+                error = win_registry_find_path(registry, path, set, 0, &key);
+                if (error) {
+                    registry->key_count = old_count;
+                    return error;
+                }
+            }
+        }
+        for (slot = 0u; slot < WIN_REG_HANDLES && process->registry_handles[slot].id; ++slot) {
+        }
+        if (slot == WIN_REG_HANDLES || process->registry_next_handle == UINT32_MAX) return 8u;
+        process->registry_handles[slot].id = ++process->registry_next_handle;
+        process->registry_handles[slot].key = (uint32_t)key;
+        process->registry_handles[slot].access = set ? 2u : 1u;
+        forward[0] = process->registry_handles[slot].id;
+        error = 0u;
+        if (set) {
+            uint64_t length = 0u, unit_value = 1u;
+            forward[3] = 1u;
+            forward[4] = arg[3];
+            while (arg[3] && unit_value && !error) {
+                if (!win_load(process, arg[3] + length, unit, &unit_value)) error = 998u;
+                length += unit;
+                if (length > WIN_REG_DATA) error = 87u;
+            }
+            forward[5] = length;
+            if (!error) error = win_registry_call(process, wide ? "RegSetValueExW" : "RegSetValueExA", forward);
+        } else {
+            forward[4] = arg[2];
+            forward[5] = arg[3];
+            error = win_registry_call(process, wide ? "RegQueryValueExW" : "RegQueryValueExA", forward);
+            if (error == 2u) { /* An unset default value reads as an empty string. */
+                error = 0u;
+                if (arg[2] && !win_store(process, arg[2], unit, 0u)) error = 998u;
+                if (arg[3] && !win_store(process, arg[3], 4u, unit)) error = 998u;
+            }
+        }
+        memset(&process->registry_handles[slot], 0, sizeof(process->registry_handles[slot]));
+        return error;
     }
     if (strcmp(name, "RegCloseKey") == 0) {
         if (win_reg_root(arg[0]) >= 0) return 0u;
@@ -13230,6 +13295,12 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         xxemul_status status;
         if (win_gdiplus_api(process, name, arg, result, &status)) return status;
     }
+    if (win_equal(api->module, "ole32.dll") && win_equal(name, "CoCreateGuid")) {
+        xxemul_status status;
+        (void)win_uuid_api(process, "UuidCreate", arg, result, &status);
+        if (*result) *result = 0x80070000u | (uint32_t)*result; /* HRESULT_FROM_WIN32 */
+        return status;
+    }
     if (win_equal(api->module, "rpcrt4.dll")) {
         xxemul_status status;
         if (win_uuid_api(process, name, arg, result, &status)) return status;
@@ -13410,6 +13481,14 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
     {
         xxemul_status memory_status;
         if (win_memory_api(process, name, arg, result, &memory_status)) return memory_status;
+    }
+    if (win_equal(api->module, "comdlg32.dll")) {
+        const int save = win_prefix(name, "GetSaveFileName");
+        if (save || win_prefix(name, "GetOpenFileName")) return win_file_picker_begin(process, arg[0], win_suffix(name, "W"), save);
+        if (win_equal(name, "CommDlgExtendedError")) {
+            *result = process->dialog_error;
+            return XXEMUL_STATUS_OK;
+        }
     }
     if (win_gui_class_call(process, name, arg, result)) return XXEMUL_STATUS_OK;
     {
@@ -14368,6 +14447,66 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
             if (arg[1]) window->ex_style |= 0x10u; /* WS_EX_ACCEPTFILES */
             else window->ex_style &= ~UINT32_C(0x10);
         }
+        return XXEMUL_STATUS_OK;
+    }
+
+    if (win_equal(api->module, "shell32.dll") &&
+        (win_equal(name, "DragQueryFileA") || win_equal(name, "DragQueryFileW"))) {
+        /* DragQueryFile(hDrop, iFile, lpszFile, cch). iFile 0xFFFFFFFF counts
+         * the files; lpszFile NULL returns the i-th path length; otherwise
+         * copies up to cch units and returns the units written (no null). */
+        int out_wide = win_suffix(name, "W");
+        uint64_t hdrop = arg[0];
+        uint32_t want = (uint32_t)arg[1];
+        uint64_t out = arg[2];
+        uint32_t cch = (uint32_t)arg[3];
+        uint64_t pfiles = 0u, fwide = 0u, cursor, ch;
+        uint32_t src_unit, out_unit, index = 0u;
+        win_allocation *block = win_find_allocation(process, hdrop);
+        *result = 0u;
+        if (!block || block->heap_owner != WIN_DROP_HEAP_OWNER) return XXEMUL_STATUS_OK;
+        if (!win_load(process, hdrop, 4u, &pfiles) || !win_load(process, hdrop + 16u, 4u, &fwide)) return XXEMUL_STATUS_OK;
+        src_unit = fwide ? 2u : 1u;
+        out_unit = out_wide ? 2u : 1u;
+        cursor = hdrop + pfiles;
+        for (;;) {
+            uint64_t start = cursor, length = 0u;
+            if (!win_load(process, cursor, (uint8_t)src_unit, &ch)) return XXEMUL_STATUS_OK;
+            if (ch == 0u) break; /* end of the double-null list */
+            while (win_load(process, cursor, (uint8_t)src_unit, &ch) && ch != 0u) { ++length; cursor += src_unit; }
+            cursor += src_unit; /* step past this path's terminator */
+            if (want != 0xFFFFFFFFu && index == want) {
+                if (!out) { *result = length; return XXEMUL_STATUS_OK; }
+                uint32_t copied = 0u;
+                while (copied < length && copied + 1u < cch) {
+                    if (!win_load(process, start + (uint64_t)copied * src_unit, (uint8_t)src_unit, &ch) ||
+                        !win_store(process, out + (uint64_t)copied * out_unit, (uint8_t)out_unit, ch)) return XXEMUL_STATUS_OK;
+                    ++copied;
+                }
+                if (cch) (void)win_store(process, out + (uint64_t)copied * out_unit, (uint8_t)out_unit, 0u);
+                *result = copied;
+                return XXEMUL_STATUS_OK;
+            }
+            ++index;
+        }
+        if (want == 0xFFFFFFFFu) *result = index;
+        return XXEMUL_STATUS_OK;
+    }
+    if (win_equal(api->module, "shell32.dll") && win_equal(name, "DragFinish")) {
+        win_allocation *block = win_find_allocation(process, arg[0]);
+        if (block && block->heap_owner == WIN_DROP_HEAP_OWNER) block->active = 0u;
+        return XXEMUL_STATUS_OK;
+    }
+    if (win_equal(api->module, "shell32.dll") && win_equal(name, "DragQueryPoint")) {
+        uint64_t px = 0u, py = 0u, fnc = 0u;
+        win_allocation *block = win_find_allocation(process, arg[0]);
+        if (block && block->heap_owner == WIN_DROP_HEAP_OWNER) {
+            (void)win_load(process, arg[0] + 4u, 4u, &px);
+            (void)win_load(process, arg[0] + 8u, 4u, &py);
+            (void)win_load(process, arg[0] + 12u, 4u, &fnc);
+        }
+        if (arg[1]) { (void)win_store(process, arg[1], 4u, px); (void)win_store(process, arg[1] + 4u, 4u, py); }
+        *result = fnc ? 0u : 1u;
         return XXEMUL_STATUS_OK;
     }
     if (win_equal(api->module, "shell32.dll") && (win_equal(name, "Shell_NotifyIconA") || win_equal(name, "Shell_NotifyIconW"))) {
@@ -17002,6 +17141,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         strcmp(name, "RegOpenKeyA") == 0 || strcmp(name, "RegOpenKeyW") == 0 ||
         strcmp(name, "RegOpenKeyExA") == 0 || strcmp(name, "RegOpenKeyExW") == 0 || strcmp(name, "RegQueryValueExA") == 0 || strcmp(name, "RegQueryValueExW") == 0 ||
         strcmp(name, "RegSetValueExA") == 0 || strcmp(name, "RegSetValueExW") == 0 || strcmp(name, "RegCloseKey") == 0 ||
+        strcmp(name, "RegSetValueA") == 0 || strcmp(name, "RegSetValueW") == 0 || strcmp(name, "RegQueryValueA") == 0 || strcmp(name, "RegQueryValueW") == 0 ||
         win_equal(name, "RegEnumKeyExA") || win_equal(name, "RegEnumKeyExW") || win_equal(name, "RegDeleteKeyA") || win_equal(name, "RegDeleteKeyW")) {
         *result = win_registry_call(process, name, arg);
         return XXEMUL_STATUS_OK;
@@ -23490,6 +23630,10 @@ int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
                 (unsigned long long)process->emulator->x86.gpr[XXEMUL_X86_RSP],
                 (unsigned long long)arguments[0], (unsigned long long)arguments[1],
                 (unsigned long long)arguments[2], (unsigned long long)arguments[3]);
+        if (win_equal(api->name, "GetProcAddress") && arguments[1] > 0xffffu) {
+            char wanted[128];
+            if (win_guest_string(process, arguments[1], wanted, sizeof(wanted), 0)) fprintf(stderr, "[xxemul export] %s\n", wanted);
+        }
         if (win_equal(api->name, "CreateWindowExA") || win_equal(api->name, "CreateWindowExW")) {
             char window_class[128], window_title[256];
             int window_wide = win_suffix(api->name, "W");
@@ -24014,3 +24158,4 @@ xxemul_status xxemul_windows_post_input(xxemul_windows *process, uint64_t window
 
 #include "xxemul_windows_devices.inc"
 #include "xxemul_windows_objects.inc"
+#include "xxemul_windows_drop.inc"

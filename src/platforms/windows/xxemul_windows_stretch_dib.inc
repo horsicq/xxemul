@@ -1,6 +1,7 @@
 /* Bounded 8-bit RGB DIB conversion and integer enlargement. Window DC pixels
  * belong to an engine-owned backing bitmap, not a host desktop or renderer. */
 enum { WIN_DESKTOP_WIDTH = 640, WIN_DESKTOP_HEIGHT = 480 };
+enum { WIN_DESKTOP_MAX_WIDTH = 1280, WIN_DESKTOP_MAX_HEIGHT = 1024 };
 #define WIN_DESKTOP_BACKGROUND UINT32_C(0xff324753)
 
 static xxemul_status win_compose_desktop(xxemul_windows *process);

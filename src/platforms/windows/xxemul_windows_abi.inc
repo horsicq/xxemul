@@ -279,6 +279,8 @@ static uint8_t win_import_argument_count(const char *name)
         {"DocumentPropertiesA", 6u}, /* winspool.drv:99 */
         {"DragFinish", 1u}, /* shell32.dll:292 */
         {"DragQueryFileA", 4u}, /* shell32.dll:294 */
+        {"DragQueryFileW", 4u}, /* shell32.dll:295 */
+        {"DragQueryPoint", 2u}, /* shell32.dll:296 */
         {"DrawFrameControl", 4u}, /* user32.dll:434 */
         {"DrawIcon", 4u}, /* user32.dll:435 */
         {"DrawMenuBar", 1u}, /* user32.dll:437 */
@@ -334,11 +336,13 @@ static uint8_t win_import_argument_count(const char *name)
         {"GetNextDlgGroupItem", 3u}, /* user32.dll:622 */
         {"GetNextDlgTabItem", 3u}, /* user32.dll:623 */
         {"GetOpenFileNameA", 1u}, /* comdlg32.dll:13 */
+        {"GetOpenFileNameW", 1u}, /* comdlg32.dll:14 */
         {"GetParent", 1u}, /* user32.dll:625 */
         {"GetPixel", 3u}, /* gdi32.dll:432 */
         {"GetPropA", 2u}, /* user32.dll:655 */
         {"GetROP2", 1u}, /* gdi32.dll:436 */
         {"GetSaveFileNameA", 1u}, /* comdlg32.dll:15 */
+        {"GetSaveFileNameW", 1u}, /* comdlg32.dll:16 */
         {"GetScrollPos", 2u}, /* user32.dll:668 */
         {"GetScrollRange", 4u}, /* user32.dll:669 */
         {"GetStockObject", 1u}, /* gdi32.dll:442 */
@@ -518,10 +522,36 @@ static int win_unmodelled_stack_words(const char *module, const char *name, uint
         {"SymGetSearchPath", 3u},     {"SymGetSymFromAddr64", 5u},  {"SymInitialize", 3u},        {"SymLoadModule64", 7u},
         {"SymRegisterCallback64", 4u}, {"SymSetOptions", 1u},       {"SymUnloadModule64", 3u},
     };
+    static const struct { const char *name; uint8_t words; } winsock[] = {
+        {"accept", 3u}, {"bind", 3u}, {"closesocket", 1u}, {"connect", 3u},
+        {"getpeername", 3u}, {"getsockname", 3u}, {"getsockopt", 5u}, {"htonl", 1u},
+        {"htons", 1u}, {"inet_addr", 1u}, {"inet_ntoa", 1u}, {"ioctlsocket", 3u},
+        {"listen", 2u}, {"ntohl", 1u}, {"ntohs", 1u}, {"recv", 4u},
+        {"recvfrom", 6u}, {"select", 5u}, {"send", 4u}, {"sendto", 6u},
+        {"setsockopt", 5u}, {"shutdown", 2u}, {"socket", 3u}, {"gethostbyaddr", 3u},
+        {"gethostbyname", 1u}, {"getprotobyname", 1u}, {"getprotobynumber", 1u}, {"getservbyname", 2u},
+        {"getservbyport", 2u}, {"gethostname", 2u}, {"WSAAsyncSelect", 4u}, {"WSAAsyncGetHostByAddr", 7u},
+        {"WSAAsyncGetHostByName", 5u}, {"WSAAsyncGetProtoByNumber", 5u}, {"WSAAsyncGetProtoByName", 5u}, {"WSAAsyncGetServByPort", 6u},
+        {"WSAAsyncGetServByName", 6u}, {"WSACancelAsyncRequest", 1u}, {"WSASetBlockingHook", 1u}, {"WSAUnhookBlockingHook", 0u},
+        {"WSAGetLastError", 0u}, {"WSASetLastError", 1u}, {"WSACancelBlockingCall", 0u}, {"WSAIsBlocking", 0u},
+        {"WSAStartup", 2u}, {"WSACleanup", 0u}, {"__WSAFDIsSet", 2u}, {"WSASocketA", 6u},
+        {"WSASocketW", 6u}, {"WSARecv", 7u}, {"WSASend", 7u}, {"WSAIoctl", 9u},
+        {"WSACreateEvent", 0u}, {"WSACloseEvent", 1u}, {"WSAEventSelect", 3u}, {"WSAEnumNetworkEvents", 3u},
+        {"WSAWaitForMultipleEvents", 5u}, {"getaddrinfo", 4u}, {"freeaddrinfo", 1u}, {"getnameinfo", 7u},
+    };
     size_t i;
     if (win_prefix(module, "api-ms-win-appmodel-runtime-") && strncmp(name, "AppPolicyGet", 12u) == 0) {
         *words = 2u; /* Every AppPolicyGet* query is (HANDLE token, enum *policy). */
         return 1;
+    }
+    if (win_equal(module, "wsock32.dll") || win_equal(module, "ws2_32.dll")) {
+        for (i = 0u; i < sizeof(winsock) / sizeof(winsock[0]); ++i) {
+            if (strcmp(name, winsock[i].name) == 0) {
+                *words = winsock[i].words;
+                return 1;
+            }
+        }
+        return 0;
     }
     if (!win_equal(module, "dbghelp.dll")) return 0;
     for (i = 0u; i < sizeof(exports) / sizeof(exports[0]); ++i) {

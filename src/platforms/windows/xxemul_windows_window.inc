@@ -134,8 +134,14 @@ static win_message_box *win_message_box_current(xxemul_windows *p)
     return selected;
 }
 
+static int win_file_picker_accept(xxemul_windows *, win_message_box *);
+static int win_file_picker_input(xxemul_windows *, win_message_box *, const xxemul_input_event *);
+static void win_file_picker_paint(const struct win_file_picker *, uint8_t *, int, int);
+static int win_file_picker_done(const win_message_box *);
+
 static void win_message_box_discard(xxemul_windows *p, win_message_box *box)
 {
+    win_file_picker_destroy(box);
     if (win_message_box_root(p, box)) win_window_discard_tree(p, box->handle, 0u);
     memset(box, 0, sizeof(*box));
 }
@@ -158,6 +164,7 @@ static int win_message_box_choose(xxemul_windows *p, win_message_box *box, unsig
     }
     win_gui_object *button = win_message_box_button(p, box, index);
     if (!button) return 0;
+    if (box->picker && button->id == 1u && !win_file_picker_accept(p, box)) return 1;
     box->result = button->id;
     unsigned thread = (unsigned)(box - p->message_boxes);
     win_handle *event = win_handle_at(p, p->window_waits[thread].event);
@@ -314,7 +321,7 @@ static int win_message_box_input(xxemul_windows *p, const xxemul_input_event *ev
 {
     win_message_box *box = win_message_box_current(p);
     if (!box) return 0;
-    if (box->result) return 1;
+    if (box->result || (box->picker && win_file_picker_input(p, box, event))) return 1;
     switch (event->type) {
     case XXEMUL_INPUT_RESET:
         box->pressed = 0;
@@ -416,6 +423,10 @@ static void win_message_body(uint8_t *cells, int x, int y, int width, int height
     }
 }
 
+#include "xxemul_windows_file_picker.inc"
+
+static int win_file_picker_done(const win_message_box *box) { return box->picker->done; }
+
 static xxemul_status win_message_box_publish(xxemul_windows *p, xxemul_devices *devices)
 {
     win_message_box *box = win_message_box_current(p);
@@ -442,7 +453,8 @@ static xxemul_status win_message_box_publish(xxemul_windows *p, xxemul_devices *
     }
 
     win_gui_object *body = win_hwnd_at(p, box->body);
-    if (body && body->parent == box->handle) {
+    if (box->picker) win_file_picker_paint(box->picker, cells, x, y);
+    else if (body && body->parent == box->handle) {
         int body_x = (int)(((int64_t)root->x + body->x) / WIN_MESSAGE_CELL_W);
         int body_y = (int)(((int64_t)root->y + body->y - WIN_MESSAGE_TEXT_TOP) / WIN_MESSAGE_CELL_H);
         int body_w = body->width / WIN_MESSAGE_CELL_W, body_h = body->height / WIN_MESSAGE_CELL_H;
@@ -917,7 +929,7 @@ retry_messages:
     if (box->handle) {
         win_message_box_posted(p, box);
         got = box->result || !win_message_box_root(p, box);
-        value = box->result;
+        value = box->picker ? (uint64_t)win_file_picker_done(box) : box->result;
         if (got) win_message_box_discard(p, box);
     } else if(w->wait_only){
         const win_window_timer *timer=win_window_timer_next(p,NULL);
@@ -2051,6 +2063,16 @@ static win_gui_object *win_window_button_capture(xxemul_windows *process)
     return button && !button->destroying && button->generation == process->gui_pressed_generation ? button : NULL;
 }
 
+static win_gui_object *win_window_capture(xxemul_windows *process)
+{
+    win_gui_object *window = win_hwnd_at(process, process->gui_capture);
+    return window && !window->destroying && window->generation == process->gui_capture_generation ? window : NULL;
+}
+
+static win_gui_object *win_device_target(xxemul_windows *);
+static win_gui_object *win_device_hit(xxemul_windows *, win_gui_object *, int64_t, int64_t, int);
+static int win_device_key_down(const xxemul_windows *, uint8_t);
+
 static int win_window_button_contains(const win_gui_object *button, uint64_t lparam)
 {
     int x = (int16_t)(uint16_t)lparam;
@@ -2142,6 +2164,26 @@ static int win_window_call(xxemul_windows *p,const char *name,const uint64_t *ar
         if (*result)
             for (i = 0u; i < 4u; ++i) win_put32(intersection + i * 4u, (uint32_t)edges[i]);
         if (!win_write(p, arg[0], intersection, sizeof(intersection))) *status = XXEMUL_STATUS_ADDRESS_FAULT;
+        return 1;
+    }
+    if (win_equal(name, "EqualRect") || win_equal(name, "IsRectEmpty") || win_equal(name, "InflateRect")) {
+        uint8_t first[16], second[16];
+        if (!arg[0] || (win_equal(name, "EqualRect") && !arg[1])) return 1;
+        if (!win_read(p, arg[0], first, sizeof(first)) || (win_equal(name, "EqualRect") && !win_read(p, arg[1], second, sizeof(second)))) {
+            *status = XXEMUL_STATUS_ADDRESS_FAULT;
+            return 1;
+        }
+        if (win_equal(name, "EqualRect")) *result = memcmp(first, second, sizeof(first)) == 0;
+        else if (win_equal(name, "IsRectEmpty"))
+            *result = (int32_t)win_le32(first) >= (int32_t)win_le32(first + 8u) || (int32_t)win_le32(first + 4u) >= (int32_t)win_le32(first + 12u);
+        else {
+            win_put32(first, win_le32(first) - (uint32_t)arg[1]);
+            win_put32(first + 4u, win_le32(first + 4u) - (uint32_t)arg[2]);
+            win_put32(first + 8u, win_le32(first + 8u) + (uint32_t)arg[1]);
+            win_put32(first + 12u, win_le32(first + 12u) + (uint32_t)arg[2]);
+            if (!win_write(p, arg[0], first, sizeof(first))) *status = XXEMUL_STATUS_ADDRESS_FAULT;
+            else *result = 1u;
+        }
         return 1;
     }
     if (win_equal(name, "OffsetRect")) {
@@ -2302,7 +2344,30 @@ static int win_window_call(xxemul_windows *p,const char *name,const uint64_t *ar
     if(win_equal(name,"GetFocus")){*result=win_window_focus_handle(p);return 1;}
     if(win_equal(name,"GetCapture")){
         o=win_window_button_capture(p);
+        if(!o)o=win_window_capture(p);
         if(o&&o->owner_id==p->threads[p->thread_current].id)*result=win_window_handle(p,o);
+        return 1;
+    }
+    if (win_equal(name, "SetCapture") || win_equal(name, "ReleaseCapture")) {
+        const int release = win_equal(name, "ReleaseCapture");
+        win_gui_object *previous = win_window_capture(p), *window = release ? NULL : win_hwnd_at(p, arg[0]);
+        if (release) *result = 1u;
+        else if (previous) *result = win_window_handle(p, previous);
+        if (window && window->owner_id != p->threads[p->thread_current].id) window = NULL;
+        p->gui_capture = window ? win_window_handle(p, window) : 0u;
+        p->gui_capture_generation = window ? window->generation : 0u;
+        return 1;
+    }
+    if (win_equal(name, "GetKeyState")) {
+        *result = win_device_key_down(p, (uint8_t)arg[0]) ? UINT32_C(0xffff8000) : 0u;
+        return 1;
+    }
+    if (win_equal(name, "WindowFromPoint")) {
+        const int packed = win_word_size(p->emulator) == 8u;
+        const int32_t x = (int32_t)(uint32_t)arg[0], y = packed ? (int32_t)(uint32_t)(arg[0] >> 32u) : (int32_t)(uint32_t)arg[1];
+        win_gui_object *root = win_device_target(p);
+        o = root ? win_device_hit(p, root, x, y, 1) : NULL;
+        if (o) *result = win_window_handle(p, o);
         return 1;
     }
     if(win_equal(name,"SetFocus")){

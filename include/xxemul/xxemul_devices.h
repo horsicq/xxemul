@@ -132,6 +132,11 @@ XXEMUL_API xxemul_status xxemul_os2_publish_video(xxemul *emulator, xxemul_devic
 XXEMUL_API xxemul_status xxemul_windows_enable_display(xxemul *emulator);
 XXEMUL_API xxemul_status xxemul_windows_publish_video(xxemul *emulator, xxemul_devices *devices);
 XXEMUL_API xxemul_status xxemul_windows_device_input(xxemul *emulator, const xxemul_input_event *event);
+/* Post WM_DROPFILES with host file paths to the top-level window that called
+ * DragAcceptFiles. Paths are guest-visible names (e.g. C:\\DIR\\FILE.EXE).
+ * INVALID_ARGUMENT when no accept-files window exists yet. */
+XXEMUL_API xxemul_status xxemul_windows_drop_files(xxemul *emulator, int32_t x, int32_t y,
+                                                   const char *const *paths, size_t count);
 
 /* Turn mouse and keyboard events into messages for the Win16 guest's windows. Pointer
  * coordinates are pixels of the picture from xxemul_win16_render_screen. */

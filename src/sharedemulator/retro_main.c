@@ -238,6 +238,9 @@ static void usage(void)
     puts("  --printer        Echo LPT output (INT 17h) to stdout");
     puts("  --printer-file F Capture LPT output (INT 17h / PRN) to file F");
 #endif
+#if defined(CX_NATIVE_WINDOWS) || defined(CX_RETRO_UNIVERSAL)
+    puts("  --drop PATH      Drop a file on the window (WM_DROPFILES); repeatable. PATH is a guest path, e.g. C:\\FILE.EXE");
+#endif
 #if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_MACOS) || defined(CX_NATIVE_AMIGAOS) || defined(CX_RETRO_UNIVERSAL)
     puts("  --serial [LIST]  Echo COM transmit to stdout; a list (e.g. 3,4) also enables those ports");
     puts("  --serial-stdin [LIST]  Feed host stdin into COM receive FIFOs (e.g. 2 or 3,4; default COM1)");
@@ -340,6 +343,15 @@ static int start(int argc, const char *const *argv)
         }
         if (strcmp(argument, "--printer-file") == 0) {
             if (index < argc) options.guest.printer_file = argv[index++];
+            continue;
+        }
+#endif
+#if defined(CX_NATIVE_WINDOWS) || defined(CX_RETRO_UNIVERSAL)
+        if (strcmp(argument, "--drop") == 0) {
+            if (index < argc && options.guest.drop_count <
+                sizeof(options.guest.drop_files) / sizeof(options.guest.drop_files[0]))
+                options.guest.drop_files[options.guest.drop_count++] = argv[index++];
+            else if (index < argc) ++index;
             continue;
         }
 #endif
