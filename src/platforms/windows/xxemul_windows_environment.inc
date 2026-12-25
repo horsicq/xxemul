@@ -2,7 +2,8 @@
  * helpers; no host process environment or host chdir is used. */
 static int win_set_guest_directory(xxemul_windows *process, const char *guest)
 {
-    char host[2048], root[2048], normalized[1024];
+    char host[2048], root[2048], normalized[1024], drive = 'C';
+    const char *mounted;
     size_t root_length, suffix_length, i, length;
     uint8_t width = win_word_size(process->emulator);
     uint64_t descriptor = process->runtime_base + 0x4000u + (width == 8u ? 0x38u : 0x24u);
@@ -10,6 +11,7 @@ static int win_set_guest_directory(xxemul_windows *process, const char *guest)
     if (!win_guest_path(process, guest, host, sizeof(host)) || !win_working_root(process, root, sizeof(root))) {
         process->last_error = 3u; return 0;
     }
+    if ((mounted = win_mounted_root(process, guest, &drive)) != NULL) (void)win_copy(root, sizeof(root), mounted);
 #if defined(_WIN32)
     {
         DWORD attributes = GetFileAttributesA(host);
@@ -32,6 +34,7 @@ static int win_set_guest_directory(xxemul_windows *process, const char *guest)
     if (suffix_length && host[root_length] == '/') --suffix_length;
     if (suffix_length > sizeof(normalized) - 4u) { process->last_error = 206u; return 0; }
     memcpy(normalized, "C:\\", 4u);
+    normalized[0] = drive;
     for (i = 0u; i < suffix_length; ++i) {
         char character = host[root_length + 1u + i];
         normalized[3u + i] = character == '/' ? '\\' : character;

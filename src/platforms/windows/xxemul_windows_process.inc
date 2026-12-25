@@ -392,6 +392,12 @@ static xxemul_status win_start_guest_process(xxemul_windows *process, const uint
     emulator->windows_native_amd64 = process->emulator->windows_native_amd64;
     child_process=emulator->windows;
     child_process->device_enabled=process->device_enabled;
+    for(i=0u;i<26u;++i) if(process->drive_roots[i]) {
+        size_t root_size=strlen(process->drive_roots[i])+1u;
+        child_process->drive_roots[i]=malloc(root_size);
+        if(!child_process->drive_roots[i]) {xxemul_destroy(emulator);process->last_error=8u;return XXEMUL_STATUS_OK;}
+        memcpy(child_process->drive_roots[i],process->drive_roots[i],root_size);
+    }
     child_process->startup_flags=(uint32_t)startup_flags;
     if(startup_flags&1u) child_process->startup_show=startup_show;
     (void)win_copy(child_process->guest_directory,sizeof(child_process->guest_directory),process->guest_directory);

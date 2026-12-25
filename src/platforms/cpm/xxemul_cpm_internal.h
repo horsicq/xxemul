@@ -23,6 +23,7 @@ public:
     bool load(const std::filesystem::path &program, const std::filesystem::path &drive,
               const std::vector<std::string> &arguments, uint32_t cpu, xxemul_output_callback output, void *outputContext,
               const std::string &imagePath = {}, bool imageWritable = false);
+    void setMounts(std::array<std::filesystem::path, 16> mounts) { mounts_ = std::move(mounts); }
     Result run(uint64_t budget, uint64_t &executed);
     bool pushKey(uint8_t byte);
     const std::string &error() const { return error_; }
@@ -86,7 +87,16 @@ private:
     static void setSequentialRecord(Fcb &fcb, uint32_t record, uint32_t totalRecords);
 
     std::unique_ptr<xxemul, decltype(&xxemul_destroy)> cpu_{nullptr, xxemul_destroy};
+    bool drivePresent(unsigned drive) const { return drive == 0 || (drive < mounts_.size() && !mounts_[drive].empty()); }
+    /* The host folder and image of the drive that the current BDOS call uses. */
+    const std::filesystem::path &folder() const { return activeDrive_ ? mounts_[activeDrive_] : drive_; }
+    bool onImage() const { return activeDrive_ == 0 && image_ != nullptr; }
+    uint16_t loginVector() const;
+
     std::filesystem::path drive_;
+    std::array<std::filesystem::path, 16> mounts_; /* B: through P: at 1..15 */
+    unsigned currentDrive_ = 0;
+    unsigned activeDrive_ = 0;
     std::unique_ptr<xxemul_fat, decltype(&xxemul_fat_close)> image_{nullptr, xxemul_fat_close};
     bool imageWritable_ = false;
     xxemul_output_callback output_ = nullptr;

@@ -5,6 +5,7 @@
 #include "xxemul_state.h"
 #include <xxemul/xxemul_elf.h>
 #include "../xxemul_fat.h"
+#include "../xxemul_host_path.h"
 
 #include <inttypes.h>
 #include <limits.h>
@@ -117,6 +118,7 @@ struct xxemul_linux_process {
     int image_writable;
     char image_prefix[64];     /* guest path prefix, e.g. "/mnt/a" (no trailing slash) */
     char image_path[1024];     /* host path of the mounted image, for a save-state; empty when too long */
+    xxemul_host_mounts mounts; /* host folders at "/mnt/x" */
     int exec_successor;        /* created from an execve image (xxemul_linux_create_image) */
     /* Signal handling, enough for SIGIO async serial notification (amd64). */
     struct {
@@ -795,6 +797,7 @@ void xxemul_linux_destroy(xxemul_linux_process *process)
     free(process->exec_owned_image);
     free(process->self_data);
     if (process->image) xxemul_fat_close(process->image);
+    xxemul_host_mounts_free(&process->mounts);
     free(process);
 }
 
@@ -822,6 +825,18 @@ xxemul_status xxemul_linux_mount_image(xxemul *emulator, const char *prefix, con
     n = strlen(process->image_prefix);
     while (n > 1u && process->image_prefix[n - 1u] == '/') process->image_prefix[--n] = '\0';
     return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_linux_mount_directory(xxemul *emulator, const char *prefix, const char *host_directory)
+{
+    if (!emulator || !emulator->linux_process || !prefix || prefix[0] != '/' || !prefix[1]) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (emulator->linux_process->image && strcmp(emulator->linux_process->image_prefix, prefix) == 0) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    return xxemul_host_mounts_add(&emulator->linux_process->mounts, prefix, host_directory) ? XXEMUL_STATUS_OK : XXEMUL_STATUS_INVALID_ARGUMENT;
+}
+
+int xxemul_linux_copy_mounts(xxemul_linux_process *process, const xxemul_linux_process *previous)
+{
+    return xxemul_host_mounts_copy(&process->mounts, &previous->mounts);
 }
 
 void xxemul_linux_set_output(xxemul_linux_process *process, xxemul_linux_output_callback callback, void *context)
@@ -987,6 +1002,10 @@ static int linux_host_path(xxemul_linux_process *process, const char *guest, cha
 #endif
     size_t root_size = strlen(process->workdir);
     size_t name_size;
+    const char *relative = NULL;
+    const char *mounted = xxemul_host_mounts_unix(&process->mounts, guest, &relative);
+    /* A missing file resolves too (mode 1): the caller decides whether to create it. */
+    if (mounted) return xxemul_host_resolve(mounted, relative, host, capacity, 1) == 0u;
     if (name[0] == '.' && name[1] == '/') name += 2;
     name_size = strlen(name);
     if (name_size == 0 || name_size > 255u || strstr(name, "..") != NULL || strchr(name, '/') != NULL || strchr(name, '\\') != NULL || strchr(name, ':') != NULL ||
@@ -1125,7 +1144,8 @@ static uint64_t linux_open(xxemul_linux_process *process, const char *guest, uin
         if (relative) return linux_image_open(process, fd, relative, flags);
     }
     if (!linux_host_path(process, guest, file->host_path, sizeof(file->host_path))) {
-        return linux_open_failed(process, fd, LINUX_EPERM);
+        const char *relative;
+        return linux_open_failed(process, fd, xxemul_host_mounts_unix(&process->mounts, guest, &relative) ? LINUX_ENOENT : LINUX_EPERM);
     }
     exists = xx_io_file_exists_a(file->host_path);
     if (!exists && (flags & 0x40u) == 0u) {

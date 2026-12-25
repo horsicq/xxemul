@@ -33,4 +33,25 @@ int xxemul_host_file_set_creation_time(const char *path, int64_t seconds);
 /* Model DOS allocation units as 4 KiB clusters. */
 int xxemul_host_dos_drive_space(const char *root, uint16_t *available, uint16_t *total);
 
+/* Host folders mounted at guest names that are not drive letters: a Unix path
+ * prefix ("/mnt/d") or an AmigaDOS volume ("DH1:"). */
+#define XXEMUL_HOST_MOUNT_LIMIT 26u
+typedef struct xxemul_host_mounts {
+    struct {
+        char name[32];
+        char *root; /* native bytes; owned */
+    } items[XXEMUL_HOST_MOUNT_LIMIT];
+    size_t count;
+} xxemul_host_mounts;
+
+/* directory is a UTF-8 (or native) path of an existing folder. 0 on failure. */
+int xxemul_host_mounts_add(xxemul_host_mounts *mounts, const char *name, const char *directory);
+int xxemul_host_mounts_copy(xxemul_host_mounts *target, const xxemul_host_mounts *source);
+void xxemul_host_mounts_free(xxemul_host_mounts *mounts);
+/* The root of the mount that holds the Unix path guest, or NULL. *relative is
+ * then the rest of the path, without a leading separator. */
+const char *xxemul_host_mounts_unix(const xxemul_host_mounts *mounts, const char *guest, const char **relative);
+/* As above for "VOLUME:rest"; the volume name is case-insensitive. */
+const char *xxemul_host_mounts_volume(const xxemul_host_mounts *mounts, const char *guest, const char **relative);
+
 #endif

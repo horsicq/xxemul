@@ -30,6 +30,7 @@ typedef struct xxemul_cpm_config {
     const char *const *arguments; /* Guest arguments, excluding the program name. */
     const char *image_path;       /* Optional FAT12/16/32 disk image served as drive A: (file-level). */
     int image_writable;           /* Nonzero to mount the image read/write. */
+    const char *mounts[16];       /* Optional UTF-8 host folders for drives B: (1) through P: (15). */
 } xxemul_cpm_config;
 
 /* The callback receives console bytes on stream 1 during xxemul_cpm_run.

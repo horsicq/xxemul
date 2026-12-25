@@ -186,6 +186,7 @@ struct xxemul_os2 {
     uint32_t handle_limit;
     struct xxemul_fat *drive_images[26]; /* FAT images mounted on drive letters A..Z */
     uint8_t drive_image_writable[26];
+    char *drive_roots[26]; /* host folders mounted on D..Z */
     uint8_t searches[OS2_FIND_COUNT];
     struct { uint8_t used, had_owner; uint16_t requests, references; char name[256]; } mutexes[OS2_MUTEX_COUNT];
     struct { uint8_t used; uint16_t posts, references; char name[256]; } events[OS2_MUTEX_COUNT];
@@ -331,6 +332,7 @@ void xxemul_os2_destroy(xxemul_os2 *process)
     for (unsigned i = 0; i < process->import_count; ++i) xx_mem_free(process->imports[i].label);
     for (unsigned i = 0; i < OS2_HANDLE_COUNT; ++i) if (process->files[i].io) xx_io_close(process->files[i].io);
     for (unsigned i = 0; i < 26u; ++i) if (process->drive_images[i]) xxemul_fat_close(process->drive_images[i]);
+    for (unsigned i = 0; i < 26u; ++i) free(process->drive_roots[i]);
     for (size_t i = 0; i < sizeof(process->blocks) / sizeof(process->blocks[0]); ++i) xx_mem_free(process->blocks[i].page_flags);
     for (size_t i = 0; i < OS2_GUEST_DLL_LIMIT; ++i) {
         xxemul_os2_module_file_close(&process->dlls[i].file);
@@ -524,13 +526,28 @@ xxemul_status xxemul_os2_mount_image(xxemul *emulator, char drive, const char *i
     if (!emulator || !emulator->os2 || !image_path || !*image_path) return XXEMUL_STATUS_INVALID_ARGUMENT;
     process = emulator->os2;
     letter = (unsigned char)toupper((unsigned char)drive);
-    if (letter < 'A' || letter > 'Z' || process->drive_images[letter - 'A']) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (letter < 'A' || letter > 'Z' || process->drive_images[letter - 'A'] || process->drive_roots[letter - 'A']) return XXEMUL_STATUS_INVALID_ARGUMENT;
     device = xx_io_file_open(image_path, writable ? "r+b" : "rb");
     if (!device) return XXEMUL_STATUS_INVALID_ARGUMENT;
     image = xxemul_fat_open(device, writable);
     if (!image) { xx_io_close(device); return XXEMUL_STATUS_INVALID_ARGUMENT; }
     process->drive_images[letter - 'A'] = image;
     process->drive_image_writable[letter - 'A'] = writable ? 1u : 0u;
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_os2_mount_drive(xxemul *emulator, char drive, const char *host_directory)
+{
+    char root[4096];
+    unsigned letter = (unsigned char)toupper((unsigned char)drive);
+    char *copy;
+    if (!emulator || !emulator->os2 || !host_directory || !*host_directory || letter < 'D' || letter > 'Z' ||
+        emulator->os2->drive_images[letter - 'A'] || emulator->os2->drive_roots[letter - 'A'] ||
+        !xxemul_host_dos_root_path(root, sizeof(root), host_directory)) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    copy = malloc(strlen(root) + 1u);
+    if (!copy) return XXEMUL_STATUS_OUT_OF_MEMORY;
+    strcpy(copy, root);
+    emulator->os2->drive_roots[letter - 'A'] = copy;
     return XXEMUL_STATUS_OK;
 }
 
@@ -660,9 +677,13 @@ static unsigned os2_dup(xxemul_os2 *process, uint32_t handle, uint32_t destinati
 static unsigned os2_file_path(xxemul_os2 *process, uint32_t guest, char *host, size_t capacity, int creating)
 {
     const char *path = os2_string(process, guest, OS2_PATH_MAX);
-    const char *component;
+    const char *component, *root = process->working_directory;
     if (!path) return OS2_INVALID_ADDRESS;
-    if (path[0] && path[1] == ':' && os2_lower((unsigned char)path[0]) != 'c') return OS2_INVALID_DRIVE;
+    if (path[0] && path[1] == ':' && os2_lower((unsigned char)path[0]) != 'c') {
+        unsigned letter = (unsigned char)toupper((unsigned char)path[0]);
+        root = letter >= 'A' && letter <= 'Z' ? process->drive_roots[letter - 'A'] : NULL;
+        if (!root) return OS2_INVALID_DRIVE;
+    }
     component = path[0] && path[1] == ':' ? path + 2 : path;
     while (*component) {
         size_t length, stem;
@@ -678,7 +699,7 @@ static unsigned os2_file_path(xxemul_os2 *process, uint32_t guest, char *host, s
              component[3] >= '0' && component[3] <= '9')) return OS2_ACCESS_DENIED;
         component += length;
     }
-    return xxemul_host_resolve(process->working_directory, path, host, capacity, creating);
+    return xxemul_host_resolve(root, path, host, capacity, creating);
 }
 
 /* If the guest path names a letter mounted from a FAT image, return that image
@@ -2383,7 +2404,7 @@ static unsigned os2_api_call(xxemul_os2 *process, unsigned ordinal, const uint32
             return xx_io_resize(file->io, args[1]) == 0 ? OS2_OK : OS2_WRITE_FAULT;
         case 273: return os2_open(process, args);
         case 274:
-            if (args[0] != 0u && args[0] != 3u) return OS2_INVALID_DRIVE;
+            if (args[0] != 0u && args[0] != 3u && (args[0] > 26u || !process->drive_roots[args[0] - 1u])) return OS2_INVALID_DRIVE;
             other = os2_memory(process, args[2], 4u);
             if (!other) return OS2_INVALID_ADDRESS;
             if (!os2_get32(other)) {
@@ -2400,7 +2421,12 @@ static unsigned os2_api_call(xxemul_os2 *process, unsigned ordinal, const uint32
             other = os2_memory(process, args[1], 4u);
             if (!output || !other) return OS2_INVALID_ADDRESS;
             os2_put32(output, 3u);
-            os2_put32(other, 4u);
+            {
+                uint32_t map = 4u; /* C: is the working directory */
+                for (unsigned i = 0; i < 26u; ++i)
+                    if (process->drive_roots[i] || process->drive_images[i]) map |= UINT32_C(1) << i;
+                os2_put32(other, map);
+            }
             return OS2_OK;
         case 276:
             file = os2_handle(process, args[0]);

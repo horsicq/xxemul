@@ -336,6 +336,7 @@ void xxemul_destroy(xxemul *emulator)
     xxemul_win16_destroy(emulator->win16);
 #endif
     for (size_t i = 0; i < emulator->pending_windows_image_count; ++i) free(emulator->pending_windows_images[i].path);
+    for (size_t i = 0; i < 26u; ++i) free(emulator->pending_windows_drives[i]);
     if (XXEMUL_ENABLE_MSDOS) {
         xxemul_dos_files_stop(emulator);
         for (size_t i = 0; i < 2u; ++i) if (emulator->dos_floppy[i]) xx_io_close(emulator->dos_floppy[i]);
@@ -858,6 +859,7 @@ xxemul *xxemul_create_exec_successor(xxemul *emulator, xxemul_status *status)
     if (successor == NULL) goto done;
     successor->linux_process = xxemul_linux_create_image(successor, image, image_size, path, xxemul_linux_working_directory(previous), (int)argc, argv, (int)envc, envp);
     if (successor->linux_process != NULL) {
+        (void)xxemul_linux_copy_mounts(successor->linux_process, previous);
         successor->stream_output = emulator->stream_output;
         successor->stream_output_context = emulator->stream_output_context;
         successor->memory_hook = emulator->memory_hook;

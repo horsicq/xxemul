@@ -21,6 +21,7 @@ int xxemul_darwin_posix_dup_host(xxemul_darwin_posix *process, uint64_t guest_fd
 /* Packed-image support uses existing guest RAM, never host executable maps. */
 int xxemul_darwin_posix_configure_vm(xxemul_darwin_posix *process, uint64_t image_base, uint64_t image_limit, uint64_t map_base, uint64_t map_size);
 int xxemul_darwin_posix_set_virtual_file(xxemul_darwin_posix *process, const char *path, const void *bytes, size_t length);
+int xxemul_darwin_posix_mount_directory(xxemul_darwin_posix *p, const char *prefix, const char *host_directory);
 int xxemul_darwin_posix_mount_image(xxemul_darwin_posix *process, const char *prefix, const char *image_path, int writable);
 uint64_t xxemul_darwin_posix_dyld_entry(const xxemul_darwin_posix *process);
 /* Reads x0..x5; on a handled call writes x0 and the Darwin carry error flag. */

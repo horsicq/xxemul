@@ -20,6 +20,10 @@ static unsigned win_drive_directory_status(const char *path, unsigned missing_er
 static unsigned win_drive_root_status(xxemul_windows *process, uint16_t letter)
 {
     char host[2048];
+    if (letter >= 'A' && letter <= 'Z') {
+        if (process->drive_images[letter - 'A']) return 0u;
+        if (process->drive_roots[letter - 'A']) return win_drive_directory_status(process->drive_roots[letter - 'A'], 3u);
+    }
     /* The Windows filesystem exposes the selected working root as drive C. */
     if (letter != 'C' || !win_working_root(process, host, sizeof(host))) return 3u;
     return win_drive_directory_status(host, 3u);
@@ -53,7 +57,7 @@ static unsigned win_drive_query_status(xxemul_windows *process, uint64_t address
         suffix[-1] = ':';
         guest = suffix - 2;
     } else {
-        guest = suffix; /* A drive-relative path uses the current directory of C. */
+        if (drive == win_full_path_drive((uint8_t)process->guest_directory[0])) guest = suffix; /* Relative to the current directory. */
     }
     if (drive_type) {
         i = strlen(guest);
@@ -61,6 +65,16 @@ static unsigned win_drive_query_status(xxemul_windows *process, uint64_t address
     }
     if (!win_guest_path(process, guest, host, sizeof(host))) return 3u;
     return win_drive_directory_status(host, extended || drive_type ? 3u : 2u);
+}
+
+/* Bit 0 = A:. Drive C: is the working directory; the rest are mounts. */
+static uint32_t win_drive_mask(xxemul_windows *process)
+{
+    uint32_t mask = 0u;
+    uint16_t letter;
+    for (letter = 'A'; letter <= 'Z'; ++letter)
+        if (win_drive_root_status(process, letter) == 0u) mask |= UINT32_C(1) << (letter - 'A');
+    return mask;
 }
 
 static xxemul_status win_drive_space_call(xxemul_windows *process, const char *name,
@@ -76,27 +90,36 @@ static xxemul_status win_drive_space_call(xxemul_windows *process, const char *n
 
     *result = 0u;
     if (win_prefix(name, "GetLogicalDriveStrings")) {
-        static const uint8_t drives_a[] = {'C', ':', '\\', 0, 0};
-        static const uint8_t drives_w[] = {'C', 0, ':', 0, '\\', 0, 0, 0, 0, 0};
+        uint8_t drives[(26u * 4u + 1u) * 2u] = {0};
         int wide = win_suffix(name, "W");
+        size_t characters = 0u, unit = wide ? 2u : 1u;
+        uint32_t mask = win_drive_mask(process);
+        for (i = 0u; i < 26u; ++i) {
+            if (!(mask & (UINT32_C(1) << i))) continue;
+            drives[characters++ * unit] = (uint8_t)('A' + i);
+            drives[characters++ * unit] = ':';
+            drives[characters++ * unit] = '\\';
+            ++characters;
+        }
+        ++characters; /* the final empty string */
         error = win_drive_root_status(process, 'C');
         if (error) process->last_error = error;
-        else if ((uint32_t)arg[0] < sizeof(drives_a)) *result = sizeof(drives_a);
+        else if ((uint32_t)arg[0] < characters) *result = characters;
         else {
-            size_t bytes = wide ? sizeof(drives_w) : sizeof(drives_a);
+            size_t bytes = characters * unit;
             if (!win_memory_span(process, arg[1], bytes) ||
                 !xxemul_windows_memory_access(process, arg[1], bytes, 1u, 0))
                 process->last_error = 998u;
-            else if (!win_write(process, arg[1], wide ? drives_w : drives_a, bytes))
+            else if (!win_write(process, arg[1], drives, bytes))
                 return XXEMUL_STATUS_ADDRESS_FAULT;
-            else *result = sizeof(drives_a) - 1u;
+            else *result = characters - 1u;
         }
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "GetLogicalDrives") == 0) {
         error = win_drive_root_status(process, 'C');
         if (error) process->last_error = error;
-        else *result = UINT32_C(1) << ('C' - 'A');
+        else *result = win_drive_mask(process);
         return XXEMUL_STATUS_OK;
     }
 

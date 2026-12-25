@@ -554,6 +554,9 @@ XXEMUL_API xxemul_status xxemul_os2_push_key_event(xxemul *emulator, uint8_t asc
 /** Mount a FAT12/16/32 disk image as drive `drive` (A..Z) with file-level
  * access for the OS/2 process. Call after the process has been started. */
 XXEMUL_API xxemul_status xxemul_os2_mount_image(xxemul *emulator, char drive, const char *image_path, int writable);
+/** Expose a host folder as drive `drive` (D..Z) of the OS/2 process. Call
+ * after the process has been started. */
+XXEMUL_API xxemul_status xxemul_os2_mount_drive(xxemul *emulator, char drive, const char *host_directory);
 XXEMUL_API xxemul_status xxemul_dos_set_output_callback(xxemul *emulator, xxemul_dos_output_callback callback, void *context);
 /** Configure a real-mode DOS guest after process initialization. A nonzero
  * value models an absent external 8087. WAIT completes immediately, and x87
@@ -691,12 +694,23 @@ XXEMUL_API xxemul_status xxemul_windows_push_console_key(xxemul *emulator, uint8
 XXEMUL_API xxemul_status xxemul_windows_set_registry_file(xxemul *emulator, const char *path);
 /* Mount a FAT12/16/32 disk image as drive `drive` (A..Z) with file-level access. */
 XXEMUL_API xxemul_status xxemul_windows_mount_image(xxemul *emulator, char drive, const char *image_path, int writable);
+/* Expose a host folder as drive `drive` (D..Z). Drive C: is the working
+ * directory. Works before and after the process starts; guest child processes
+ * inherit the folder drives. */
+XXEMUL_API xxemul_status xxemul_windows_mount_drive(xxemul *emulator, char drive, const char *host_directory);
 /* Mount a FAT12/16/32 disk image at a guest path prefix (for Unix guests, which
  * have no drive letters). Files under `prefix` are served from the image. Call
  * after the process has been started. */
 XXEMUL_API xxemul_status xxemul_linux_mount_image(xxemul *emulator, const char *prefix, const char *image_path, int writable);
+/* Expose a host folder at a guest path prefix such as "/mnt/d" (Linux and
+ * FreeBSD guests). Call after the process has been started. */
+XXEMUL_API xxemul_status xxemul_linux_mount_directory(xxemul *emulator, const char *prefix, const char *host_directory);
 /* As above, for the Darwin/macOS (Mach-O) guest. Call after the process starts. */
 XXEMUL_API xxemul_status xxemul_darwin_mount_image(xxemul *emulator, const char *prefix, const char *image_path, int writable);
+XXEMUL_API xxemul_status xxemul_darwin_mount_directory(xxemul *emulator, const char *prefix, const char *host_directory);
+/* Expose a host folder as an AmigaDOS volume; `volume` has no colon ("DH1").
+ * Call after the process has been started. */
+XXEMUL_API xxemul_status xxemul_amigaos_mount_volume(xxemul *emulator, const char *volume, const char *host_directory);
 /** Select the modeled Windows guest administrator account profile before
  * executing the guest. The standard profile is the default. Windows child
  * processes inherit the profile. Host privileges are unaffected. */

@@ -518,3 +518,77 @@ int xxemul_host_dos_drive_space(const char *root, uint16_t *available, uint16_t 
     *available = (uint16_t)(available_clusters > *total ? *total : available_clusters);
     return 1;
 }
+
+int xxemul_host_mounts_add(xxemul_host_mounts *mounts, const char *name, const char *directory)
+{
+    char root[4096];
+    size_t length, i;
+    char *copy;
+    if (!mounts || !name || !directory || !*directory || mounts->count >= XXEMUL_HOST_MOUNT_LIMIT) return 0;
+    length = strlen(name);
+    while (length > 1u && name[length - 1u] == '/') --length;
+    if (!length || length >= sizeof(mounts->items[0].name)) return 0;
+    for (i = 0u; i < mounts->count; ++i)
+        if (strlen(mounts->items[i].name) == length && memcmp(mounts->items[i].name, name, length) == 0) return 0;
+    if (!xxemul_host_dos_root_path(root, sizeof(root), directory)) return 0;
+    copy = malloc(strlen(root) + 1u);
+    if (!copy) return 0;
+    strcpy(copy, root);
+    memcpy(mounts->items[mounts->count].name, name, length);
+    mounts->items[mounts->count].name[length] = '\0';
+    mounts->items[mounts->count++].root = copy;
+    return 1;
+}
+
+int xxemul_host_mounts_copy(xxemul_host_mounts *target, const xxemul_host_mounts *source)
+{
+    size_t i;
+    for (i = 0u; i < source->count; ++i) {
+        size_t length = strlen(source->items[i].root) + 1u;
+        char *copy;
+        if (target->count >= XXEMUL_HOST_MOUNT_LIMIT || !(copy = malloc(length))) return 0;
+        memcpy(copy, source->items[i].root, length);
+        memcpy(target->items[target->count].name, source->items[i].name, sizeof(source->items[i].name));
+        target->items[target->count++].root = copy;
+    }
+    return 1;
+}
+
+void xxemul_host_mounts_free(xxemul_host_mounts *mounts)
+{
+    size_t i;
+    if (!mounts) return;
+    for (i = 0u; i < mounts->count; ++i) free(mounts->items[i].root);
+    memset(mounts, 0, sizeof(*mounts));
+}
+
+const char *xxemul_host_mounts_unix(const xxemul_host_mounts *mounts, const char *guest, const char **relative)
+{
+    size_t i;
+    if (!guest) return NULL;
+    for (i = 0u; i < mounts->count; ++i) {
+        size_t length = strlen(mounts->items[i].name);
+        if (strncmp(guest, mounts->items[i].name, length) != 0 || (guest[length] && guest[length] != '/')) continue;
+        while (guest[length] == '/') ++length;
+        *relative = guest + length;
+        return mounts->items[i].root;
+    }
+    return NULL;
+}
+
+const char *xxemul_host_mounts_volume(const xxemul_host_mounts *mounts, const char *guest, const char **relative)
+{
+    const char *colon = guest ? strchr(guest, ':') : NULL;
+    size_t i, j, length;
+    if (!colon) return NULL;
+    length = (size_t)(colon - guest);
+    for (i = 0u; i < mounts->count; ++i) {
+        const char *name = mounts->items[i].name;
+        if (strlen(name) != length) continue;
+        for (j = 0u; j < length && tolower((unsigned char)name[j]) == tolower((unsigned char)guest[j]); ++j) {}
+        if (j != length) continue;
+        *relative = colon + 1;
+        return mounts->items[i].root;
+    }
+    return NULL;
+}

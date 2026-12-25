@@ -34,6 +34,8 @@ int xxemul_linux_exit_code(const xxemul_linux_process *process);
 /* A self-unpacking ELF may execve an in-memory image. The returned bytes are
  * borrowed until the process is destroyed; the caller creates the successor. */
 const uint8_t *xxemul_linux_exec_image(const xxemul_linux_process *process, size_t *size);
+/* Give an execve successor the folders mounted in the previous process. */
+int xxemul_linux_copy_mounts(xxemul_linux_process *process, const xxemul_linux_process *previous);
 const char *xxemul_linux_working_directory(const xxemul_linux_process *process);
 /* The pathname is exactly the guest argument; it is empty for
  * execveat(fd, "", ..., AT_EMPTY_PATH). dirfd/flags preserve that target. */

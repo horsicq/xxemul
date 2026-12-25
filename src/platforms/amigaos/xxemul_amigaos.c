@@ -36,6 +36,7 @@ struct xxemul_amigaos {
     int exit_code;
     uint32_t ioerr, signals;
     char error[192], root[2048];
+    xxemul_host_mounts mounts; /* host folders as volumes ("DH1:") */
     FILE *files[FILE_COUNT];
     uint8_t console[FILE_COUNT]; /* 1: input, 2: output */
     uint8_t comm[FILE_COUNT];    /* 0: none, else COM port + 1 (SER:/AUX: over the shared UART) */
@@ -263,14 +264,16 @@ static uint32_t transfer(xxemul_amigaos *p, uint32_t fh, uint32_t address, uint3
 static int resolve(xxemul_amigaos *p, uint32_t address, char host[2048], int creating)
 {
     char name[260];
+    const char *relative = name, *root;
     uint16_t error;
     if (!guest_string(p, address, name, sizeof(name))) return 0;
+    root = xxemul_host_mounts_volume(&p->mounts, name, &relative);
     /* Device names other than the console are deliberately not host paths. */
-    if (strchr(name, ':') || name[0] == '/' || name[0] == '\\') {
+    if ((!root && strchr(name, ':')) || relative[0] == '/' || relative[0] == '\\' || strchr(relative, ':')) {
         p->ioerr = 205;
         return 0;
     }
-    error = xxemul_host_resolve(p->root, name, host, 2048, creating);
+    error = xxemul_host_resolve(root ? root : p->root, relative, host, 2048, creating);
     if (error) {
         p->ioerr = error == 2 ? 205 : 214;
         return 0;
@@ -660,6 +663,12 @@ static xxemul_status trap(xxemul *e, uint32_t vector, uint16_t opcode, void *con
     return XXEMUL_STATUS_OK;
 }
 
+xxemul_status xxemul_amigaos_mount_volume(xxemul *e, const char *volume, const char *host_directory)
+{
+    if (!e || !e->amigaos || !volume || !*volume || strchr(volume, ':') || strchr(volume, '/')) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    return xxemul_host_mounts_add(&e->amigaos->mounts, volume, host_directory) ? XXEMUL_STATUS_OK : XXEMUL_STATUS_INVALID_ARGUMENT;
+}
+
 xxemul_status xxemul_amigaos_start(xxemul *e, const char *program, const char *workdir, int argc, const char *const *argv)
 {
     xxemul_amigaos *p;
@@ -777,6 +786,7 @@ void xxemul_amigaos_destroy(xxemul_amigaos *p)
         free(p->blocks);
         p->blocks = next;
     }
+    xxemul_host_mounts_free(&p->mounts);
     free(p);
 }
 int xxemul_amigaos_exit_code(const xxemul_amigaos *p)

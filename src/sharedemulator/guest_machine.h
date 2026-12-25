@@ -60,8 +60,10 @@ enum { GUEST_VGA_WIDTH = 640, GUEST_VGA_HEIGHT = 480 };
 #ifdef CX_RETRO_DOS
 enum { GUEST_DOS_AUDIO_CLOCKS_PER_INSTRUCTION = 3 };
 #endif
-#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WIN16) || defined(CX_RETRO_UNIVERSAL)
-enum { GUEST_DOS_FIRST_MOUNT = 'D', GUEST_DOS_LAST_MOUNT = 'Z' };
+/* Every guest but Android can see host folders as drives; see guest_mounts.h. */
+#if !defined(CX_NATIVE_ANDROID) || defined(CX_RETRO_UNIVERSAL)
+#define CX_HAS_FOLDER_MOUNTS 1
+#define GUEST_MOUNT_SLOTS 26u
 #endif
 
 typedef struct guest_machine guest_machine;
@@ -100,8 +102,8 @@ typedef struct guest_options {
     void (*native_trace)(void *context, xxemul *cpu);
     void *native_trace_context;
 #endif
-#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WIN16) || defined(CX_RETRO_UNIVERSAL)
-    const char *mounts[GUEST_DOS_LAST_MOUNT - GUEST_DOS_FIRST_MOUNT + 1];
+#ifdef CX_HAS_FOLDER_MOUNTS
+    const char *mounts[GUEST_MOUNT_SLOTS]; /* host folder per drive letter, or NULL */
 #endif
 #if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_RETRO_CPM) || defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_MACOS) || defined(CX_NATIVE_AMIGAOS) || defined(CX_RETRO_UNIVERSAL)
     /* FAT disk images mounted as drive letters (A..Z). Each gives the guest

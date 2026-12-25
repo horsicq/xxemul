@@ -1,5 +1,6 @@
 #include "retro_frontend.h"
 #include "retro_disasm.h"
+#include "guest_mounts.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -117,7 +118,6 @@ static void usage(void)
     puts("  --workdir DIR     Map this host directory as DOS drive C: (default: program directory)");
 #elif defined(CX_NATIVE_WIN16)
     puts("  --workdir DIR     Map this host directory as Win16 drive C: (default: program directory)");
-    puts("  --mount D=DIR     Map a host directory as Win16 drive D through Z. Repeat for more drives.");
     puts("  --image X=IMAGE   Mount a FAT12/16/32 disk image as drive X with file access (writable).");
     puts("  --image-ro X=IMAGE  Mount a FAT disk image as drive X read-only.");
     puts("  --win16-profile PROFILE  Report win31 (default) or win95 Windows and DOS versions");
@@ -130,7 +130,6 @@ static void usage(void)
     puts("  --image-ro A=IMAGE  Serve CP/M drive A: from a FAT disk image read-only.");
 #elif defined(CX_RETRO_DOS)
     puts("  --format FORMAT   com or mz (default: inspect the file)");
-    puts("  --mount D=DIR     Map a host directory as DOS drive D through Z. Repeat for more drives.");
     puts("  --floppy A=IMAGE  Attach an existing writable raw floppy image. Repeat in disk order.");
     puts("  --image X=IMAGE   Mount a FAT12/16/32 disk image as drive X with file access (writable).");
     puts("  --image-ro X=IMAGE  Mount a FAT disk image as drive X read-only.");
@@ -156,6 +155,20 @@ static void usage(void)
 #if defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_MACOS)
     puts("  --image X=IMAGE   Mount a FAT12/16/32 disk image at guest path /mnt/x (writable).");
     puts("  --image-ro X=IMAGE  Mount a FAT disk image at guest path /mnt/x read-only.");
+#endif
+#endif
+#ifdef CX_HAS_FOLDER_MOUNTS
+#if defined(CX_RETRO_CPM)
+    puts("  --mount B=DIR     Map a host folder as CP/M drive B: through P:. Repeat for more drives.");
+#elif defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_MACOS)
+    puts("  --mount D=DIR     Map a host folder at guest path /mnt/d (C to Z). Repeat for more folders.");
+#elif defined(CX_NATIVE_AMIGAOS)
+    puts("  --mount DH1=DIR   Map a host folder as volume DH1: through DH9:. Repeat for more volumes.");
+#elif defined(CX_RETRO_UNIVERSAL)
+    puts("  --mount D=DIR     Map a host folder as guest drive D: through Z: (/mnt/d for Unix guests,");
+    puts("                    DH1: and up for AmigaDOS guests). Repeat for more folders.");
+#else
+    puts("  --mount D=DIR     Map a host folder as guest drive D: through Z:. Repeat for more drives.");
 #endif
 #endif
 #ifdef CX_NATIVE_ANDROID
@@ -520,16 +533,22 @@ static int start(int argc, const char *const *argv)
             else goto invalid;
         }
 #endif
-#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WIN16)
+#ifdef CX_HAS_FOLDER_MOUNTS
         else if (strcmp(argument, "--mount") == 0) {
-            const char *mount = argv[index++];
-            char drive = mount[0];
-            if (drive >= 'a' && drive <= 'z') drive = (char)(drive - 'a' + 'A');
-            if (drive < GUEST_DOS_FIRST_MOUNT || drive > GUEST_DOS_LAST_MOUNT || mount[1] != '=' || !mount[2])
-                goto invalid;
-            size_t slot = (size_t)(drive - GUEST_DOS_FIRST_MOUNT);
-            if (options.guest.mounts[slot]) goto invalid;
-            options.guest.mounts[slot] = mount + 2;
+            const char *directory = NULL;
+            /* The program comes later on the command line, so the universal
+             * emulator accepts the names of every guest system here. */
+#if defined(CX_RETRO_UNIVERSAL)
+            static const guest_mount_style styles[] = {GUEST_MOUNTS_ANY, GUEST_MOUNTS_UNIX, GUEST_MOUNTS_AMIGA, GUEST_MOUNTS_CPM};
+#else
+            static const guest_mount_style styles[] = {GUEST_MOUNT_STYLE(NULL)};
+#endif
+            int slot = -1;
+            for (size_t i = 0; slot < 0 && i < sizeof(styles) / sizeof(styles[0]); ++i)
+                slot = guest_mount_parse(styles[i], argv[index], &directory);
+            ++index;
+            if (slot < 0 || options.guest.mounts[slot]) goto invalid;
+            options.guest.mounts[slot] = directory;
         }
 #endif
 #if defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)

@@ -45,7 +45,7 @@ static void win_move_paths_commit(xxemul_windows *process,const char *from,const
 static int win_move_parent(xxemul_windows *process,const char *host,char *leaf,size_t capacity)
 {
     char root[2048],relative[2048],*part,*next;size_t length;int directory,saved;
-    if(!win_working_root(process,root,sizeof(root))){errno=ENOENT;return -1;}
+    if(!win_host_drive_root(process,host,root,sizeof(root))){errno=ENOENT;return -1;}
     length=strlen(root);
     if(strncmp(host,root,length)||host[length]!='/'||!win_copy(relative,sizeof(relative),host+length+1u)){errno=EACCES;return -1;}
     directory=open(root,O_RDONLY|O_DIRECTORY|O_NOFOLLOW);

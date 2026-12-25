@@ -28,6 +28,7 @@
 #include "xxemul_windows_process_structures.h"
 #include "xxemul_arm_auth.h"
 #include "platforms/xxemul_fat.h"
+#include "platforms/xxemul_host_path.h"
 #include <xxfclib/formats/executable/pe/xx_pe.h>
 #include <xxfclib/formats/executable/pe/xx_pe_make.h>
 #include <xxfclib/formats/image/bmp/xx_bmp_rle.h>
@@ -975,6 +976,7 @@ struct xxemul_windows {
      * nonnull entry makes that drive letter image-backed for file access. */
     struct xxemul_fat *drive_images[26];
     uint8_t drive_image_writable[26];
+    char *drive_roots[26]; /* host folders mounted on D..Z, '/' separators */
     win_api apis[WIN_MAX_APIS];
     size_t api_count;
     char data_qualified[WIN_CRT_DATA_SYMBOL_COUNT][145];
@@ -6156,6 +6158,7 @@ void xxemul_windows_destroy(xxemul_windows *process)
         free(process->handles[i].mapping_data);
     }
     for (i = 0u; i < 26u; ++i) if (process->drive_images[i]) xxemul_fat_close(process->drive_images[i]);
+    for (i = 0u; i < 26u; ++i) free(process->drive_roots[i]);
     for (i = 0u; i < process->registry.value_count; ++i) free(process->registry.values[i].data);
     win_registry_file_close(process->registry_file);
     for (i = 0u; i < process->module_count; ++i) {
@@ -6399,7 +6402,7 @@ static xxemul_status win_mount_image_now(xxemul_windows *process, char drive, co
     xx_io_device *device;
     struct xxemul_fat *image;
     unsigned letter = (unsigned char)toupper((unsigned char)drive);
-    if (letter < 'A' || letter > 'Z' || process->drive_images[letter - 'A']) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (letter < 'A' || letter > 'Z' || process->drive_images[letter - 'A'] || process->drive_roots[letter - 'A']) return XXEMUL_STATUS_INVALID_ARGUMENT;
     device = xx_io_file_open(image_path, writable ? "r+b" : "rb");
     if (device == NULL) return XXEMUL_STATUS_INVALID_ARGUMENT;
     image = xxemul_fat_open(device, writable);
@@ -6425,6 +6428,35 @@ void xxemul_windows_apply_pending_images(xxemul *emulator)
         }
     }
     emulator->pending_windows_image_count = 0u;
+    for (index = 0u; index < 26u; ++index) {
+        if (!emulator->pending_windows_drives[index]) continue;
+        emulator->windows->drive_roots[index] = emulator->pending_windows_drives[index];
+        emulator->pending_windows_drives[index] = NULL;
+    }
+}
+
+xxemul_status xxemul_windows_mount_drive(xxemul *emulator, char drive, const char *host_directory)
+{
+    char root[2048], *copy, **slot;
+    size_t i, index;
+    unsigned letter = (unsigned char)toupper((unsigned char)drive);
+    if (!emulator || !host_directory || !*host_directory || emulator->in_step || letter < 'D' || letter > 'Z') return XXEMUL_STATUS_INVALID_ARGUMENT;
+    index = letter - 'A';
+    if (emulator->pending_windows_drives[index]) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    for (i = 0u; i < emulator->pending_windows_image_count; ++i)
+        if (emulator->pending_windows_images[i].drive == (char)letter) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (emulator->windows && (emulator->windows->drive_images[index] || emulator->windows->drive_roots[index])) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!xxemul_host_dos_root_path(root, sizeof(root), host_directory)) return XXEMUL_STATUS_INVALID_ARGUMENT;
+#if defined(_WIN32)
+    for (i = 0u; root[i]; ++i) if (root[i] == '\\') root[i] = '/';
+#endif
+    for (i = strlen(root); i > 1u && root[i - 1u] == '/'; --i) root[i - 1u] = 0;
+    copy = malloc(strlen(root) + 1u);
+    if (!copy) return XXEMUL_STATUS_OUT_OF_MEMORY;
+    strcpy(copy, root);
+    slot = emulator->windows ? &emulator->windows->drive_roots[index] : &emulator->pending_windows_drives[index];
+    *slot = copy;
+    return XXEMUL_STATUS_OK;
 }
 
 xxemul_status xxemul_windows_mount_image(xxemul *emulator, char drive, const char *image_path, int writable)
@@ -7246,6 +7278,37 @@ static int win_working_root(xxemul_windows *process, char *root, size_t capacity
     return win_host_full_path(process->working_directory, root, capacity);
 }
 
+/* The host folder mounted at the drive a guest path refers to: its own letter,
+ * else the current drive. NULL means drive C, the working directory. */
+static const char *win_mounted_root(const xxemul_windows *process, const char *guest, char *letter)
+{
+    int explicit_drive = guest && guest[0] && guest[1] == ':';
+    unsigned drive = (unsigned)toupper((unsigned char)(explicit_drive ? guest[0] : process->guest_directory[0]));
+    if (!explicit_drive && guest && (guest[0] == '\\' || guest[0] == '/') && (guest[1] == '\\' || guest[1] == '/')) return NULL;
+    if (drive < 'A' || drive > 'Z' || !process->drive_roots[drive - 'A']) return NULL;
+    if (letter) *letter = (char)drive;
+    return process->drive_roots[drive - 'A'];
+}
+
+/* The root of the guest drive a host path lies in; returns its letter or 0.
+ * The working directory (C:) comes first. */
+static char win_host_drive_root(xxemul_windows *process, const char *host, char *root, size_t capacity)
+{
+    size_t i, length;
+    if (!win_working_root(process, root, capacity)) return 0;
+    length = strlen(root);
+    while (length > 1u && root[length - 1u] == '/') --length;
+    if (strncmp(host, root, length) == 0 && (!host[length] || host[length] == '/')) return 'C';
+    for (i = 0u; i < 26u; ++i) {
+        const char *mounted = process->drive_roots[i];
+        if (!mounted) continue;
+        length = strlen(mounted);
+        if (strncmp(host, mounted, length) == 0 && (!host[length] || host[length] == '/'))
+            return win_copy(root, capacity, mounted) ? (char)('A' + i) : 0;
+    }
+    return 'C';
+}
+
 static win_module *win_module_file_at(xxemul_windows *process, const char *path, char *canonical, size_t capacity)
 {
     static const char prefix[] = "C:\\Windows\\System32\\";
@@ -7269,7 +7332,7 @@ static win_module *win_module_file_at(xxemul_windows *process, const char *path,
 static int win_guest_path(xxemul_windows *process, const char *guest, char *host, size_t capacity)
 {
     char relative[1024], combined[2048], program[1024], working[1024], root[2048];
-    const char *suffix;
+    const char *suffix, *mounted = win_mounted_root(process, guest, NULL);
     size_t i, j = 0u, length, root_length, working_length;
     if (!guest || !*guest || !win_copy(program, sizeof(program), process->program_path) || !win_copy(working, sizeof(working), process->working_directory) ||
         !win_working_root(process, root, sizeof(root)))
@@ -7284,9 +7347,10 @@ static int win_guest_path(xxemul_windows *process, const char *guest, char *host
     }
     relative[i] = 0;
     if (win_equal(relative, program) ||
-        (!strchr(process->guest_program_path + 3u, '\\') && win_main_program_name(process, guest) &&
+        (!mounted && !strchr(process->guest_program_path + 3u, '\\') && win_main_program_name(process, guest) &&
          (strlen(process->guest_directory) <= 3u || relative[0] == '/' || relative[1] == ':')))
         return win_copy(host, capacity, process->program_path);
+    if (mounted && !win_copy(root, sizeof(root), mounted)) return 0;
     root_length = strlen(root);
     while (root_length > 1u && root[root_length - 1u] == '/') root[--root_length] = 0;
     working_length = strlen(working);
@@ -7294,15 +7358,17 @@ static int win_guest_path(xxemul_windows *process, const char *guest, char *host
     suffix = relative;
     /* Accept paths previously returned by GetCurrentDirectory, but never
      * pass a drive-qualified guest string straight to the host filesystem. */
-    if (!strncmp(relative, root, root_length) && (!relative[root_length] || relative[root_length] == '/')) suffix += root_length;
-    else if (!strncmp(relative, working, working_length) && (!relative[working_length] || relative[working_length] == '/')) suffix += working_length;
+    if (!mounted && !strncmp(relative, root, root_length) && (!relative[root_length] || relative[root_length] == '/')) suffix += root_length;
+    else if (!mounted && !strncmp(relative, working, working_length) && (!relative[working_length] || relative[working_length] == '/')) suffix += working_length;
     else {
         if (relative[0] == '/' && relative[1] == '/') return 0;
+        int current_drive = 1;
         if (relative[1] == ':') {
-            if (tolower((unsigned char)relative[0]) != 'c') return 0;
+            if (!mounted && tolower((unsigned char)relative[0]) != 'c') return 0;
+            current_drive = tolower((unsigned char)relative[0]) == tolower((unsigned char)process->guest_directory[0]);
             suffix += 2u;
         }
-        if (*suffix != '/' && strlen(process->guest_directory) > 3u) {
+        if (*suffix != '/' && current_drive && strlen(process->guest_directory) > 3u) {
             size_t cwd_length = strlen(process->guest_directory + 3u);
             size_t suffix_length = strlen(suffix);
             if (cwd_length + suffix_length + 2u > sizeof(combined)) return 0;
@@ -7340,7 +7406,7 @@ static int win_guest_path(xxemul_windows *process, const char *guest, char *host
      * including paths normalized through relative/dot components above. */
     memcpy(combined, "C:\\", 3u);
     memcpy(combined + 3u, relative, j + 1u);
-    if (win_module_file_at(process, combined, NULL, 0u)) return 0;
+    if (!mounted && win_module_file_at(process, combined, NULL, 0u)) return 0;
     if (root_length + (j ? 1u : 0u) + j >= capacity) return 0;
     memcpy(host, root, root_length + 1u);
     if (j) {
@@ -7816,7 +7882,7 @@ static uint32_t win_create_empty_file(xxemul_windows *process, const char *guest
         size_t length;
         int directory, file, saved;
         (void)attributes;
-        if (!win_working_root(process, root, sizeof(root))) return 3u;
+        if (!win_host_drive_root(process, host, root, sizeof(root))) return 3u;
         length = strlen(root);
         if (strncmp(host, root, length) || host[length] != '/' || !win_copy(relative, sizeof(relative), host + length + 1u)) return 3u;
         directory = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
@@ -7978,6 +8044,7 @@ static xxemul_status win_change_host_directory(xxemul_windows *process, const ch
         process->last_error = 3u;
         return XXEMUL_STATUS_OK;
     }
+    if (win_mounted_root(process, guest, NULL)) (void)win_copy(root, sizeof(root), win_mounted_root(process, guest, NULL));
     size_t root_length = strlen(root);
     while (root_length > 1u && root[root_length - 1u] == '/') root[--root_length] = '\0';
     if (win_equal(root, host)) {
@@ -8017,7 +8084,7 @@ static int win_commit_open(xxemul_windows *process, const char *host, int flags,
     char root[2048], relative[2048], *part, *next;
     size_t length;
     int directory, file, saved;
-    if (!win_working_root(process, root, sizeof(root))) {
+    if (!win_host_drive_root(process, host, root, sizeof(root))) {
         errno = ENOENT;
         return -1;
     }
@@ -11250,7 +11317,8 @@ static xxemul_status win_profile_load_path(xxemul_windows *process, const char *
     }
 #if !defined(_WIN32)
     {
-        char *resolved = realpath(host, NULL), *root = realpath(process->working_directory, NULL);
+        const char *mounted = win_mounted_root(process, guest, NULL);
+        char *resolved = realpath(host, NULL), *root = realpath(mounted ? mounted : process->working_directory, NULL);
         size_t root_length = root ? strlen(root) : 0u;
         int inside = resolved && root && strncmp(resolved, root, root_length) == 0 && (resolved[root_length] == '/' || resolved[root_length] == '\0');
         free(root);
@@ -16207,7 +16275,8 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
                 char root[2048];
                 const char *relative;
                 size_t path_index, root_length;
-                if (!win_working_root(process, root, sizeof(root))) {
+                char letter = win_host_drive_root(process, real_module->file_path, root, sizeof(root));
+                if (!letter) {
                     process->last_error = 3u;
                     return XXEMUL_STATUS_OK;
                 }
@@ -16219,7 +16288,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
                 }
                 relative = real_module->file_path + root_length;
                 while (*relative == '/' || *relative == '\\') ++relative;
-                if (snprintf(path, sizeof(path), "C:\\%s", relative) >= (int)sizeof(path)) {
+                if (snprintf(path, sizeof(path), "%c:\\%s", letter, relative) >= (int)sizeof(path)) {
                     process->last_error = 206u;
                     return XXEMUL_STATUS_OK;
                 }

@@ -6,6 +6,7 @@
 #include "retro_screen.h"
 #include "display_input.h"
 #include "retro_disasm.h"
+#include "guest_mounts.h"
 #ifdef CX_NATIVE_WINDOWS
 #include "windows_ui_automation.h"
 #include "windows_script.h"
@@ -13,6 +14,9 @@
 #include <xxwidgets/xxwidgets.h>
 #include <xxwidgets/xxwidgets_display.h>
 #include <xxwidgets/xxwidgets_disasm.h>
+#include <xxwidgets/xxwidgets_settings.h>
+#include <xxwidgets/xxwidgets_shortcuts_dialog.h>
+#include <xxvis/xxvis.h>
 #if defined(_WIN32) && defined(CX_RETRO_DOS)
 #include "retro_audio.h"
 #include <process.h>
@@ -28,6 +32,7 @@
 #else
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 #endif
 
 #if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_RETRO_CPM)
@@ -43,9 +48,47 @@
 /* Toolbar/menu action IDs. Menu activations arrive as XXWIDGETS_EVENT_SHORTCUT
  * with value=action, the same path the toolbar buttons and keyboard shortcuts
  * use, so one handler serves all three. */
-enum { OPEN = 1, RESTART, PAUSE, DISASSEMBLY, TRACE, MOUNT, QUIT, OPTIONS, FULLSCREEN, SAVE_STATE, LOAD_STATE };
+enum { OPEN = 1, RESTART, PAUSE, DISASSEMBLY, TRACE, MOUNT, QUIT, OPTIONS, FULLSCREEN, SAVE_STATE, LOAD_STATE, SCREENSHOT, MOUNT_FOLDER, SHORTCUTS };
 #define RETRO_RECENT_MAX 8u
 #define RETRO_RECENT_ACTION_BASE 100 /* recent slot i -> this + i */
+
+/* Every menu command, in menu order: its name in the shortcuts file, the
+ * standard shortcut and whether a separator precedes it. Ctrl+Alt keeps the
+ * standard shortcuts clear of what guest programs use. */
+typedef struct retro_command {
+    const char *menu, *label, *name, *key;
+    int action, separated;
+} retro_command;
+
+static const retro_command commands[] = {
+    {"File", "Open...", "open", "Ctrl+Alt+O", OPEN, 0},
+#ifdef CX_RETRO_RECENT
+#define RETRO_RECENT_COMMAND(n) {"File", "Recent File " #n, "recent" #n, "Ctrl+Alt+" #n, RETRO_RECENT_ACTION_BASE + n - 1, 0}
+    RETRO_RECENT_COMMAND(1), RETRO_RECENT_COMMAND(2), RETRO_RECENT_COMMAND(3), RETRO_RECENT_COMMAND(4),
+    RETRO_RECENT_COMMAND(5), RETRO_RECENT_COMMAND(6), RETRO_RECENT_COMMAND(7), RETRO_RECENT_COMMAND(8),
+#endif
+#ifdef CX_HAS_DISK_IMAGES
+    {"File", "Mount Disk Image...", "mount_image", "Ctrl+Alt+M", MOUNT, 0},
+#endif
+#ifdef CX_HAS_FOLDER_MOUNTS
+    {"File", "Mount Folder as Disk...", "mount_folder", "Ctrl+Alt+F", MOUNT_FOLDER, 0},
+#endif
+    {"File", "Take Screenshot...", "screenshot", "Ctrl+Alt+C", SCREENSHOT, 0},
+#ifdef CX_RETRO_SAVE_STATE
+    /* A machine state is saved from, and loaded into, a loaded guest. */
+    {"File", "Save State...", "save_state", "Ctrl+Alt+S", SAVE_STATE, 1},
+    {"File", "Load State...", "load_state", "Ctrl+Alt+L", LOAD_STATE, 0},
+#endif
+    {"File", "Exit", "exit", "Ctrl+Alt+Q", QUIT, 1},
+    {"Emulation", "Restart", "restart", "Ctrl+Alt+R", RESTART, 0},
+    {"Emulation", "Pause", "pause", "Ctrl+Alt+P", PAUSE, 0},
+    {"Tools", "Disassembly", "disassembly", "Ctrl+Alt+D", DISASSEMBLY, 0},
+    {"Tools", "Trace", "trace", "Ctrl+Alt+T", TRACE, 0},
+    {"Tools", "Options...", "options", "Ctrl+Alt+G", OPTIONS, 1},
+    {"Tools", "Shortcuts Editor...", "shortcuts", "Ctrl+Alt+K", SHORTCUTS, 0},
+    {"View", "Fullscreen", "fullscreen", "F11", FULLSCREEN, 0},
+};
+#define COMMAND_COUNT (sizeof(commands) / sizeof(commands[0]))
 enum { DISASM_PAGE_ROWS = 40, DISASM_BEFORE = 16, DISASM_MIN_COLUMNS = 98, DISASM_MIN_ROWS = 26 };
 enum { MARGIN = 12, STATUS_HEIGHT = 28, TOOLBAR_HEIGHT = 36 };
 
@@ -86,8 +129,8 @@ typedef struct retro_settings {
     int ram_kib;     /* Conventional memory in KB (DOS); 0 = the 640 KiB default */
 } retro_settings;
 
-/* The modal Options window while it is open: a CPU section for every
- * emulator, Display and Sound sections for DOS. */
+/* The modal Options or Mount Folder window while it is open. Options has a CPU
+ * section for every emulator, Display and Sound sections for DOS. */
 enum { OPTIONS_MAX_CONTROLS = 20, OPTIONS_MAX_CPUS = 64 };
 typedef struct retro_options_dialog {
     xxwidgets_widget *window, *ok, *cancel;
@@ -98,6 +141,12 @@ typedef struct retro_options_dialog {
     size_t cpu_count;
     int cpu_index, cycles_index, adapter_index, sound, ram_index; /* the values shown when it opened */
     int done, accepted;
+#ifdef CX_HAS_FOLDER_MOUNTS
+    xxwidgets_widget *folder_edit, *browse, *drive_combo, *note; /* Mount Folder */
+    size_t slots[GUEST_MOUNT_SLOTS]; /* the free guest drives, as listed in drive_combo */
+    size_t slot_count;
+    int browsing; /* Browse was clicked */
+#endif
 } retro_options_dialog;
 
 typedef struct retro_window {
@@ -117,12 +166,18 @@ typedef struct retro_window {
 #ifdef CX_HAS_DISK_IMAGES
     char *image_paths[GUEST_MAX_IMAGE_MOUNTS]; /* owned backing store for program.images[].path */
 #endif
+#ifdef CX_HAS_FOLDER_MOUNTS
+    char *mount_paths[GUEST_MOUNT_SLOTS]; /* owned backing store for program.mounts[] */
+#endif
 #ifdef CX_RETRO_RECENT
     char *recent[RETRO_RECENT_MAX]; /* most-recently opened first; owned */
     size_t recent_count;
 #endif
+    char keys[COMMAND_COUNT][XXWIDGETS_SHORTCUT_TEXT_MAX]; /* each command's shortcut, "" for none */
+    unsigned int shortcut_usage; /* the key of a shortcut pressed during capture, kept from the guest */
+    int shortcuts_ignored;       /* the shortcuts file could not be used */
     int menu_dirty; /* the File menu (recent list / enables) needs rebuilding */
-    int fullscreen; /* the window is in borderless-fullscreen (View -> Fullscreen / F11) */
+    int fullscreen; /* the window is in borderless-fullscreen (View -> Fullscreen) */
     xxwidgets_disasm_browser *disasm;
     retro_disasm_page *disasm_page;
     retro_trace trace;
@@ -388,7 +443,7 @@ static void start_guest(retro_window *ui, char *path, char *directory)
     wake_guest(ui);
 }
 
-#ifdef CX_RETRO_RECENT
+#if defined(CX_RETRO_RECENT) || !defined(_WIN32)
 /* A per-emulator store under the user's config home: kind is "recent" (the
  * recent-files list) or "options" (the Options dialog settings). */
 static int config_path(char *out, size_t size, const char *kind)
@@ -417,7 +472,9 @@ static int config_path(char *out, size_t size, const char *kind)
     return (size_t)snprintf(out, size, "%s/%s-%s.txt", dir, kind, CX_RETRO_NAME) < size;
 #endif
 }
+#endif
 
+#ifdef CX_RETRO_RECENT
 static void recent_load(retro_window *ui)
 {
     char path[600], line[1024];
@@ -481,41 +538,47 @@ static void recent_add(retro_window *ui, const char *path)
  * existing XXWIDGETS_EVENT_SHORTCUT handler. Item enables mirror the toolbar. */
 static int rebuild_menu(retro_window *ui)
 {
-    xxwidgets_menu_item items[RETRO_RECENT_MAX + 16];
-    const char *submenus[RETRO_RECENT_MAX + 16];
+    xxwidgets_menu_item items[COMMAND_COUNT + RETRO_RECENT_MAX + 8];
+    const char *submenus[COMMAND_COUNT + RETRO_RECENT_MAX + 8];
+    char *labels[COMMAND_COUNT + RETRO_RECENT_MAX + 8]; /* "Open...\tCtrl+Alt+O" */
     size_t n = 0;
+    int okay = 1;
     int running = ui->guest != NULL;
-    int can_pause = running && ui->shown_state <= GUEST_WAITING;
-    items[n] = (xxwidgets_menu_item){"File", "Open...", OPEN, 1}; submenus[n++] = NULL;
+    for (size_t i = 0; okay && i < COMMAND_COUNT; ++i) {
+        const retro_command *command = &commands[i];
+        const char *label = command->label, *submenu = NULL;
+        int enabled = 1;
 #ifdef CX_RETRO_RECENT
-    if (ui->recent_count) {
-        size_t i;
-        for (i = 0; i < ui->recent_count; ++i) {
-            items[n] = (xxwidgets_menu_item){"File", ui->recent[i], (int)(RETRO_RECENT_ACTION_BASE + i), 1};
-            submenus[n++] = "Recent Files";
+        if (command->action >= RETRO_RECENT_ACTION_BASE) {
+            size_t recent = (size_t)(command->action - RETRO_RECENT_ACTION_BASE);
+            if (recent >= ui->recent_count) continue;
+            label = ui->recent[recent];
+            submenu = "Recent Files";
         }
+#endif
+        switch (command->action) {
+        case SCREENSHOT: case SAVE_STATE: case LOAD_STATE: case DISASSEMBLY: case TRACE: enabled = running; break;
+        case RESTART: enabled = ui->program.path != NULL; break;
+        case PAUSE: enabled = running && ui->shown_state <= GUEST_WAITING; break;
+        case FULLSCREEN: if (ui->fullscreen) label = "Exit Fullscreen"; break;
+        default: break;
+        }
+        if (command->separated) {
+            items[n] = (xxwidgets_menu_item){command->menu, NULL, 0, 0};
+            labels[n] = NULL;
+            submenus[n++] = NULL;
+        }
+        size_t size = strlen(label) + sizeof(ui->keys[i]) + 2u;
+        labels[n] = malloc(size);
+        if (labels[n]) snprintf(labels[n], size, ui->keys[i][0] ? "%s\t%s" : "%s", label, ui->keys[i]);
+        else okay = 0;
+        items[n] = (xxwidgets_menu_item){command->menu, labels[n], command->action, enabled};
+        submenus[n++] = submenu;
     }
-#endif
-#ifdef CX_HAS_DISK_IMAGES
-    items[n] = (xxwidgets_menu_item){"File", "Mount Disk Image...", MOUNT, 1}; submenus[n++] = NULL;
-#endif
-#ifdef CX_RETRO_SAVE_STATE
-    /* A machine state is saved from, and loaded into, a loaded guest. */
-    items[n] = (xxwidgets_menu_item){"File", NULL, 0, 0}; submenus[n++] = NULL; /* separator */
-    items[n] = (xxwidgets_menu_item){"File", "Save State...", SAVE_STATE, running}; submenus[n++] = NULL;
-    items[n] = (xxwidgets_menu_item){"File", "Load State...", LOAD_STATE, running}; submenus[n++] = NULL;
-#endif
-    items[n] = (xxwidgets_menu_item){"File", NULL, 0, 0}; submenus[n++] = NULL; /* separator */
-    items[n] = (xxwidgets_menu_item){"File", "Exit", QUIT, 1}; submenus[n++] = NULL;
-    items[n] = (xxwidgets_menu_item){"Emulation", "Restart", RESTART, ui->program.path != NULL}; submenus[n++] = NULL;
-    items[n] = (xxwidgets_menu_item){"Emulation", "Pause", PAUSE, can_pause}; submenus[n++] = NULL;
-    items[n] = (xxwidgets_menu_item){"Tools", "Disassembly", DISASSEMBLY, running}; submenus[n++] = NULL;
-    items[n] = (xxwidgets_menu_item){"Tools", "Trace", TRACE, running}; submenus[n++] = NULL;
-    items[n] = (xxwidgets_menu_item){"Tools", NULL, 0, 0}; submenus[n++] = NULL; /* separator */
-    items[n] = (xxwidgets_menu_item){"Tools", "Options...", OPTIONS, 1}; submenus[n++] = NULL;
-    items[n] = (xxwidgets_menu_item){"View", ui->fullscreen ? "Exit Fullscreen (F11)" : "Fullscreen (F11)", FULLSCREEN, 1}; submenus[n++] = NULL;
     ui->menu_dirty = 0;
-    return xxwidgets_window_set_menu_ex(ui->window, items, n, submenus) == XXWIDGETS_OK;
+    okay = okay && xxwidgets_window_set_menu_ex(ui->window, items, n, submenus) == XXWIDGETS_OK;
+    while (n) free(labels[--n]);
+    return okay;
 }
 
 /* Load the given program (path is taken over by the guest), remembering it in
@@ -575,15 +638,24 @@ static void display_input(xxwidgets_widget *widget, const xxwidgets_display_inpu
 {
     retro_window *ui = context;
     (void)widget;
-    /* F11 toggles fullscreen even while the guest holds input capture. The
-     * window's F11 shortcut does not fire during capture because the captured
-     * display consumes the key first, so intercept F11 (USB HID usage 0x44)
-     * here and raise the same FULLSCREEN action the shortcut and menu post.
-     * Both the press and release are swallowed so the guest never sees F11;
-     * capture is left untouched, so the game keeps the mouse across the toggle. */
-    if (input->type == XXWIDGETS_DISPLAY_KEY && input->usage == 0x44u) {
-        if (input->pressed) ui->action = FULLSCREEN;
-        return;
+    /* The captured display takes every key before the window's shortcuts, so
+     * look them up here and raise the same action the menu posts: fullscreen,
+     * screenshots and the rest work while the guest has the keyboard. The
+     * guest sees neither the press nor the release of that key; capture is
+     * left alone, so a game keeps the mouse across the fullscreen toggle. */
+    if (input->type == XXWIDGETS_DISPLAY_KEY) {
+        unsigned int key, modifiers;
+        int action;
+        if (ui->shortcut_usage && input->usage == ui->shortcut_usage) {
+            if (!input->pressed) ui->shortcut_usage = 0;
+            return;
+        }
+        if (input->pressed && !input->repeat && xxwidgets_display_shortcut_key(input, &key, &modifiers) &&
+            xxwidgets_window_find_shortcut(ui->window, key, modifiers, &action)) {
+            ui->shortcut_usage = input->usage;
+            ui->action = action;
+            return;
+        }
     }
     guest_lock(ui);
     int running = ui->guest && !ui->paused && ui->state <= GUEST_WAITING;
@@ -656,6 +728,9 @@ static void dispatch(xxwidgets_app *app, const xxwidgets_event *event, void *con
         if (event->type == XXWIDGETS_EVENT_CLOSE && event->widget == dialog->window) dialog->done = 1;
         else if (event->type == XXWIDGETS_EVENT_CLICK && event->widget == dialog->ok) dialog->done = dialog->accepted = 1;
         else if (event->type == XXWIDGETS_EVENT_CLICK && event->widget == dialog->cancel) dialog->done = 1;
+#ifdef CX_HAS_FOLDER_MOUNTS
+        else if (event->type == XXWIDGETS_EVENT_CLICK && dialog->browse && event->widget == dialog->browse) dialog->browsing = 1;
+#endif
         return;
     }
     if (event->type == XXWIDGETS_EVENT_CLOSE && event->widget == ui->window) {
@@ -694,19 +769,126 @@ static void dispatch(xxwidgets_app *app, const xxwidgets_event *event, void *con
     }
 }
 
-static xxwidgets_status setup_shortcuts(retro_window *ui)
+/* The file with the user's own shortcuts, UTF-8: shortcuts-<emulator>.ini in
+ * the folder of the recent and options files. A smoke test uses a temporary
+ * one and never reads the user's. */
+static int shortcuts_path(const retro_window *ui, char *out, size_t size)
 {
-    static const xxwidgets_shortcut shortcuts[] = {
-        {"Ctrl+Alt+O", OPEN}, {"Ctrl+Alt+R", RESTART}, {"Ctrl+Alt+P", PAUSE}, {"Ctrl+Alt+D", DISASSEMBLY}, {"Ctrl+Alt+T", TRACE},
-        {"F11", FULLSCREEN}
-#ifdef CX_HAS_DISK_IMAGES
-        , {"Ctrl+Alt+M", MOUNT}
+#ifdef _WIN32
+    wchar_t base[400], folder[480];
+    DWORD length = ui->options->smoke ? GetTempPathW(400, base) : GetEnvironmentVariableW(L"APPDATA", base, 400);
+    char utf8[1200];
+    if (!length || length >= 400) return 0;
+    if (ui->options->smoke) {
+        if (!WideCharToMultiByte(CP_UTF8, 0, base, -1, utf8, sizeof(utf8), NULL, NULL)) return 0;
+        return (size_t)snprintf(out, size, "%scx-smoke-shortcuts-%lu.ini", utf8, (unsigned long)GetCurrentProcessId()) < size;
+    }
+    if (_snwprintf_s(folder, 480, _TRUNCATE, L"%ls\\CXEmulator", base) < 0) return 0;
+    CreateDirectoryW(folder, NULL); /* ignored when it already exists */
+    if (!WideCharToMultiByte(CP_UTF8, 0, folder, -1, utf8, sizeof(utf8), NULL, NULL)) return 0;
+    return (size_t)snprintf(out, size, "%s\\shortcuts-%s.ini", utf8, CX_RETRO_NAME) < size;
+#else
+    size_t length;
+    if (ui->options->smoke) return (size_t)snprintf(out, size, "/tmp/cx-smoke-shortcuts-%ld.ini", (long)getpid()) < size;
+    if (!config_path(out, size, "shortcuts")) return 0;
+    length = strlen(out);
+    if (length < 4u) return 0;
+    memcpy(out + length - 3u, "ini", 3u); /* config_path names it .txt */
+    return 1;
 #endif
-#ifdef CX_RETRO_SAVE_STATE
-        , {"Ctrl+Alt+S", SAVE_STATE}, {"Ctrl+Alt+L", LOAD_STATE}
-#endif
-    };
-    return xxwidgets_window_set_shortcuts(ui->window, shortcuts, sizeof(shortcuts) / sizeof(shortcuts[0]));
+}
+
+static void default_shortcuts(xx_shortcut *defaults)
+{
+    for (size_t i = 0; i < COMMAND_COUNT; ++i) defaults[i] = (xx_shortcut){commands[i].name, commands[i].key};
+}
+
+/* Install a named list on the window and note each command's key for the menu. */
+static int install_shortcuts(retro_window *ui, const xx_shortcuts *list)
+{
+    xxwidgets_shortcut_action actions[COMMAND_COUNT];
+    for (size_t i = 0; i < COMMAND_COUNT; ++i) actions[i] = (xxwidgets_shortcut_action){commands[i].name, commands[i].action};
+    if (xxwidgets_settings_install_shortcuts(ui->window, list, actions, COMMAND_COUNT) != XXWIDGETS_OK) return 0;
+    for (size_t i = 0; i < COMMAND_COUNT; ++i) {
+        ui->keys[i][0] = '\0';
+        for (size_t j = 0; j < xx_shortcuts_count(list); ++j) {
+            const xx_shortcut *item = xx_shortcuts_at(list, j);
+            unsigned int key, modifiers;
+            if (!strcmp(item->action, commands[i].name) && xxwidgets_shortcut_parse(item->sequence, &key, &modifiers) == XXWIDGETS_OK)
+                (void)xxwidgets_shortcut_format(key, modifiers, ui->keys[i], sizeof(ui->keys[i]));
+        }
+    }
+    ui->menu_dirty = 1;
+    return 1;
+}
+
+/* The standard shortcuts with the user's changes over them. A damaged file, or
+ * one that gives two commands the same key, leaves the standard ones. */
+static int load_shortcuts(retro_window *ui)
+{
+    xx_shortcut defaults[COMMAND_COUNT];
+    xx_shortcuts *list = NULL;
+    char path[1400];
+    int okay;
+    default_shortcuts(defaults);
+    okay = shortcuts_path(ui, path, sizeof(path)) && xx_shortcuts_load(path, defaults, COMMAND_COUNT, &list) == XXFC_OK && install_shortcuts(ui, list);
+    xx_shortcuts_destroy(list);
+    if (okay) return 1;
+    /* The bindings of the table, without a file. */
+    xxwidgets_shortcut standard[COMMAND_COUNT];
+    for (size_t i = 0; i < COMMAND_COUNT; ++i) {
+        standard[i] = (xxwidgets_shortcut){commands[i].key, commands[i].action};
+        snprintf(ui->keys[i], sizeof(ui->keys[i]), "%s", commands[i].key);
+    }
+    ui->menu_dirty = 1;
+    ui->shortcuts_ignored = 1;
+    return xxwidgets_window_set_shortcuts(ui->window, standard, COMMAND_COUNT) == XXWIDGETS_OK;
+}
+
+static int save_shortcuts(retro_window *ui, const xxwidgets_shortcut_edit *edits)
+{
+    xx_shortcut defaults[COMMAND_COUNT], chosen[COMMAND_COUNT];
+    char path[1400];
+    default_shortcuts(defaults);
+    for (size_t i = 0; i < COMMAND_COUNT; ++i) chosen[i] = (xx_shortcut){commands[i].name, edits[i].key};
+    return shortcuts_path(ui, path, sizeof(path)) && xx_shortcuts_save(path, chosen, COMMAND_COUNT, defaults, COMMAND_COUNT) == XXFC_OK;
+}
+
+static void list_shortcuts(const retro_window *ui, xxwidgets_shortcut_edit *edits)
+{
+    for (size_t i = 0; i < COMMAND_COUNT; ++i) {
+        edits[i].name = commands[i].label;
+        edits[i].default_key = commands[i].key;
+        memcpy(edits[i].key, ui->keys[i], sizeof(edits[i].key));
+    }
+}
+
+/* Tools > Shortcuts Editor... */
+static void shortcuts_dialog(retro_window *ui)
+{
+    xxwidgets_shortcut_edit edits[COMMAND_COUNT];
+    int accepted = 0;
+    release_input(ui);
+    list_shortcuts(ui, edits);
+    xxwidgets_status shown = xxwidgets_shortcuts_editor(ui->window, edits, COMMAND_COUNT, &accepted);
+    if (shown != XXWIDGETS_OK) {
+        status(ui, xxwidgets_status_string(shown));
+        return;
+    }
+    if (!accepted) return;
+    if (save_shortcuts(ui, edits)) {
+        ui->shortcuts_ignored = 0;
+        status(ui, load_shortcuts(ui) && !ui->shortcuts_ignored ? "Shortcuts saved" : "Cannot apply the shortcuts");
+    } else {
+        /* Still good for this session. */
+        xxwidgets_shortcut bindings[COMMAND_COUNT];
+        for (size_t i = 0; i < COMMAND_COUNT; ++i) bindings[i] = (xxwidgets_shortcut){edits[i].key, commands[i].action};
+        if (xxwidgets_window_set_shortcuts(ui->window, bindings, COMMAND_COUNT) == XXWIDGETS_OK) {
+            for (size_t i = 0; i < COMMAND_COUNT; ++i) memcpy(ui->keys[i], edits[i].key, sizeof(ui->keys[i]));
+            ui->menu_dirty = 1;
+        }
+        status(ui, "Cannot save the shortcuts; they last until the emulator closes");
+    }
 }
 
 static FILE *open_frame_file(const char *path)
@@ -780,6 +962,115 @@ static int render_frame(retro_window *ui, const xxemul_video_frame *frame, unsig
         ui->pixel_capacity = count;
     }
     return xxemul_video_render_argb(frame, ui->pixels, *width, NULL, NULL) == XXEMUL_STATUS_OK;
+}
+
+/* The guest display as an image with square pixels: a frame such as 320x200
+ * shown at 4:3 is enlarged, crisply, to 640x480. */
+static xx_image_status capture_image(retro_window *ui, xx_image *image)
+{
+    xxemul_video_frame frame;
+    unsigned width, height;
+    guest_lock(ui);
+    int captured = read_frame(ui, &frame);
+    guest_unlock(ui);
+    ui->dirty = ui->force_present = 1; /* ui->pixels no longer holds the shown frame */
+    if (!captured || !render_frame(ui, &frame, &width, &height)) return XX_IMAGE_ERR_ARGUMENT;
+    xx_image_status result = xx_image_create(image, width, height);
+    if (result != XX_IMAGE_OK) return result;
+    uint8_t *target = image->frames[0].rgba;
+    for (size_t i = 0; i < (size_t)width * height; ++i, target += 4) {
+        target[0] = (uint8_t)(ui->pixels[i] >> 16);
+        target[1] = (uint8_t)(ui->pixels[i] >> 8);
+        target[2] = (uint8_t)ui->pixels[i];
+        target[3] = 255;
+    }
+    if (!frame.aspect_width || !frame.aspect_height) return XX_IMAGE_OK;
+    uint64_t shown = (uint64_t)width * frame.aspect_height, square = (uint64_t)height * frame.aspect_width;
+    uint64_t difference = shown > square ? shown - square : square - shown;
+    if (difference * 100u <= square) return XX_IMAGE_OK; /* already square */
+    uint32_t scale = width <= 400u ? 2u : 1u;
+    uint32_t out_width = width * scale, out_height = height * scale;
+    if (shown > square) out_height = (uint32_t)(((uint64_t)out_width * frame.aspect_height + frame.aspect_width / 2u) / frame.aspect_width);
+    else out_width = (uint32_t)(((uint64_t)out_height * frame.aspect_width + frame.aspect_height / 2u) / frame.aspect_height);
+    result = xxvis_resize(image, width * 4u, height * 4u, XXVIS_RESAMPLE_NEAREST);
+    return result == XX_IMAGE_OK ? xxvis_resize(image, out_width, out_height, XXVIS_RESAMPLE_BOX) : result;
+}
+
+/* Write image to path; the extension selects the format, .png when there is none. */
+static int save_image(const xx_image *image, const char *path, char *message, size_t message_size)
+{
+    size_t length = strlen(path), dot = length, size = 0;
+    uint8_t *data = NULL;
+    char *full = malloc(length + 5u);
+    int ok = 0;
+    if (!full) {
+        snprintf(message, message_size, "Cannot save the screenshot. Out of memory");
+        return 0;
+    }
+    strcpy(full, path);
+    while (dot && path[dot - 1u] != '.' && path[dot - 1u] != '/' && path[dot - 1u] != '\\') --dot;
+    if (!dot || path[dot - 1u] != '.') strcat(full, ".png");
+    const xx_image_codec *codec = xx_image_codec_for_path(full);
+    if (!codec || !xx_image_codec_can_save(codec)) {
+        snprintf(message, message_size, "Cannot save a screenshot in this format. Use .png, .bmp or .jpg");
+    } else {
+        xx_image_save_options options;
+        xx_image_save_options_init(&options);
+        xx_image_status saved = xx_image_save_memory(image, codec, &options, &data, &size);
+        if (saved != XX_IMAGE_OK) {
+            snprintf(message, message_size, "Cannot save the screenshot. %s", xx_image_status_string(saved));
+        } else {
+            FILE *file = open_frame_file(full);
+            ok = file && fwrite(data, 1, size, file) == size;
+            if (file && fclose(file) != 0) ok = 0;
+            snprintf(message, message_size, ok ? "Screenshot saved to %.500s" : "Cannot write %.500s", full);
+        }
+        xx_image_mem_free(data);
+    }
+    free(full);
+    return ok;
+}
+
+/* File > Take Screenshot... The picture is taken first, so it
+ * shows the guest as it was when the command was given. */
+static void take_screenshot(retro_window *ui)
+{
+    xx_image image = {0};
+    char message[600];
+    char *path = NULL, *suggested = NULL;
+    int accepted = 0;
+    if (!ui->guest) {
+        status(ui, "Open a guest program before taking a screenshot");
+        return;
+    }
+    xx_image_status captured = capture_image(ui, &image);
+    if (captured != XX_IMAGE_OK) {
+        status(ui, "Cannot capture the guest display");
+        xx_image_free(&image);
+        return;
+    }
+    if (ui->program.path) {
+        size_t length = strlen(ui->program.path), end = length;
+        while (end && ui->program.path[end - 1u] != '.' && ui->program.path[end - 1u] != '/' && ui->program.path[end - 1u] != '\\') --end;
+        if (end > 1u && ui->program.path[end - 1u] == '.') length = end - 1u;
+        suggested = malloc(length + sizeof("-screenshot.png"));
+        if (suggested) {
+            memcpy(suggested, ui->program.path, length);
+            strcpy(suggested + length, "-screenshot.png");
+        }
+    }
+    release_input(ui);
+    xxwidgets_status dialog = xxwidgets_file_dialog(ui->window, XXWIDGETS_FILE_DIALOG_SAVE, "Save screenshot",
+                                                    suggested ? suggested : "screenshot.png", &path, &accepted);
+    if (dialog != XXWIDGETS_OK) {
+        status(ui, xxwidgets_status_string(dialog));
+    } else if (accepted) {
+        (void)save_image(&image, path, message, sizeof(message));
+        status(ui, message);
+    }
+    free(suggested);
+    free(path);
+    xx_image_free(&image);
 }
 
 static int refresh(retro_window *ui)
@@ -1226,8 +1517,13 @@ static void mount_image(retro_window *ui)
     int accepted = 0;
     char message[600];
     size_t slot = ui->program.image_count;
-    char drive;
-    if (slot >= GUEST_MAX_IMAGE_MOUNTS || slot >= sizeof(letters) - 1u) {
+    char drive = 0;
+    for (const char *letter = letters; !drive && *letter; ++letter) {
+        drive = ui->program.mounts[*letter - 'A'] ? 0 : *letter; /* taken by a mounted folder */
+        for (size_t i = 0; drive && i < slot; ++i)
+            if (ui->program.images[i].drive == drive) drive = 0;
+    }
+    if (slot >= GUEST_MAX_IMAGE_MOUNTS || !drive) {
         status(ui, "No free drive letter for another image");
         return;
     }
@@ -1242,7 +1538,6 @@ static void mount_image(retro_window *ui)
         free(path);
         return;
     }
-    drive = letters[slot];
     ui->image_paths[slot] = path;
     ui->program.images[slot].drive = drive;
     ui->program.images[slot].path = path;
@@ -1312,7 +1607,7 @@ static int load_state_from(retro_window *ui, const char *path, char *message, si
     return 1;
 }
 
-/* File > Save State... / Load State... (Ctrl+Alt+S / Ctrl+Alt+L): pick the
+/* File > Save State... / Load State...: pick the
  * state file, defaulting to one beside the program. */
 static void state_dialog(retro_window *ui, int saving)
 {
@@ -1899,6 +2194,223 @@ static int smoke_check_options(retro_window *ui)
     return ok;
 }
 
+#ifdef CX_HAS_FOLDER_MOUNTS
+/* ---------------------------------------------------------------- Mount Folder dialog */
+
+/* Is there anything in the guest at this drive already? */
+static int mount_slot_taken(const retro_window *ui, guest_mount_style style, size_t slot)
+{
+    (void)style;
+    if (ui->program.mounts[slot]) return 1;
+#ifndef CX_RETRO_CPM /* CP/M serves its image as A: whatever the letter */
+    for (size_t i = 0; style != GUEST_MOUNTS_CPM && i < ui->program.image_count; ++i)
+        if (ui->program.images[i].drive == (char)('A' + slot)) return 1;
+#endif
+    return 0;
+}
+
+static int folder_exists(const char *path)
+{
+#ifdef _WIN32
+    wchar_t wide[4096];
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, 4096)) return 0;
+    DWORD attributes = GetFileAttributesW(wide);
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY);
+#else
+    struct stat info;
+    return stat(path, &info) == 0 && S_ISDIR(info.st_mode);
+#endif
+}
+
+/* One line for the folder, one for the guest drive; only free drives are listed. */
+static int mount_folder_build(retro_window *ui, retro_options_dialog *dialog, int hidden)
+{
+    enum { WIDTH = 520, LEFT = 16, FIELD = 84, ROW = 26, TITLE = 20, GAP = 14, BUTTON = 92 };
+    const guest_mount_style style = GUEST_MOUNT_STYLE(&ui->program);
+    char names[GUEST_MOUNT_SLOTS][32];
+    const char *labels[GUEST_MOUNT_SLOTS];
+    int y = 16;
+    for (size_t slot = 0; slot < GUEST_MOUNT_SLOTS; ++slot) {
+        if (!guest_mount_valid(style, slot) || mount_slot_taken(ui, style, slot)) continue;
+        guest_mount_name(style, slot, names[dialog->slot_count], sizeof(names[0]));
+        labels[dialog->slot_count] = names[dialog->slot_count];
+        dialog->slots[dialog->slot_count++] = slot;
+    }
+    if (!dialog->slot_count) return 0;
+    xxwidgets_app_set_create_hidden(ui->app, hidden);
+    xxwidgets_status created = xxwidgets_widget_create(ui->app, NULL, XXWIDGETS_WINDOW, CX_RETRO_NAME " - Mount Folder as Disk",
+                                                       (xxwidgets_rect){8, 5, 64, 10}, &dialog->window);
+    xxwidgets_app_set_create_hidden(ui->app, 0);
+    if (created != XXWIDGETS_OK) return 0;
+    if (!options_add(ui, dialog, XXWIDGETS_LABEL, "Folder:", (xxwidgets_rect){LEFT, y, FIELD - LEFT - 8, ROW}, NULL) ||
+        !options_add(ui, dialog, XXWIDGETS_EDIT, "", (xxwidgets_rect){FIELD, y, WIDTH - FIELD - LEFT - BUTTON - 8, ROW}, &dialog->folder_edit) ||
+        !options_add(ui, dialog, XXWIDGETS_BUTTON, "Browse...", (xxwidgets_rect){WIDTH - LEFT - BUTTON, y, BUTTON, ROW}, &dialog->browse)) return 0;
+    y += ROW + GAP;
+    if (!options_add(ui, dialog, XXWIDGETS_LABEL, "Disk:", (xxwidgets_rect){LEFT, y, FIELD - LEFT - 8, ROW}, NULL) ||
+        !options_add(ui, dialog, XXWIDGETS_COMBOBOX, "", (xxwidgets_rect){FIELD, y, 150, ROW}, &dialog->drive_combo) ||
+        xxwidgets_combobox_set_items(dialog->drive_combo, labels, dialog->slot_count) != XXWIDGETS_OK ||
+        xxwidgets_widget_set_value(dialog->drive_combo, 0) != XXWIDGETS_OK) return 0;
+    y += ROW + GAP;
+    if (!options_add(ui, dialog, XXWIDGETS_LABEL,
+                     ui->program.path ? "Mounting restarts the running program." : "The disk appears when a program is opened.",
+                     (xxwidgets_rect){LEFT, y, WIDTH - 2 * LEFT, TITLE}, &dialog->note)) return 0;
+    y += TITLE + GAP;
+    if (!options_add(ui, dialog, XXWIDGETS_BUTTON, "OK", (xxwidgets_rect){WIDTH - LEFT - 2 * BUTTON - 8, y, BUTTON, ROW}, &dialog->ok) ||
+        !options_add(ui, dialog, XXWIDGETS_BUTTON, "Cancel", (xxwidgets_rect){WIDTH - LEFT - BUTTON, y, BUTTON, ROW}, &dialog->cancel)) return 0;
+    y += ROW + 14;
+    return xxwidgets_window_set_minimum_frame(dialog->window, WIDTH, y) == XXWIDGETS_OK &&
+           xxwidgets_widget_set_frame(dialog->window, (xxwidgets_rect){0, 0, WIDTH, y}) == XXWIDGETS_OK;
+}
+
+/* What the dialog holds: an owned folder path and the slot, or NULL when the
+ * folder does not exist. */
+static char *mount_folder_read(const retro_options_dialog *dialog, size_t *slot)
+{
+    char text[4096], *start = text, *path;
+    size_t required = 0, length;
+    int index = -1;
+    if (xxwidgets_widget_get_text(dialog->folder_edit, text, sizeof(text), &required) != XXWIDGETS_OK ||
+        xxwidgets_widget_get_value(dialog->drive_combo, &index) != XXWIDGETS_OK ||
+        index < 0 || (size_t)index >= dialog->slot_count) return NULL;
+    length = strlen(text);
+    while (length && (text[length - 1u] == ' ' || text[length - 1u] == '"')) text[--length] = '\0';
+    while (*start == ' ' || *start == '"') ++start; /* a path pasted with quotes */
+    if (!*start || !folder_exists(start)) return NULL;
+    path = malloc(strlen(start) + 1u);
+    if (!path) return NULL;
+    strcpy(path, start);
+    *slot = dialog->slots[index];
+    return path;
+}
+
+/* Take over path as the folder at slot and restart the guest, which reads its
+ * mounts only when it starts. A mount the guest refuses is dropped again. */
+static int mount_folder_accept(retro_window *ui, size_t slot, char *path)
+{
+    char name[32], message[600];
+    int had_guest = ui->guest != NULL;
+    ui->mount_paths[slot] = path;
+    ui->program.mounts[slot] = path;
+    if (ui->program.path) start_guest(ui, NULL, NULL);
+    if (had_guest && !ui->guest) {
+        ui->program.mounts[slot] = NULL;
+        start_guest(ui, NULL, NULL);
+        snprintf(message, sizeof(message), "Cannot mount the folder %.500s", path);
+        ui->mount_paths[slot] = NULL;
+        free(path);
+        status(ui, message);
+        return 0;
+    }
+    if (ui->program.path && !ui->guest) return 0; /* keep the loader's own message */
+    guest_mount_name(GUEST_MOUNT_STYLE(&ui->program), slot, name, sizeof(name));
+    snprintf(message, sizeof(message), ui->program.path ? "Mounted %.500s as %s" : "%.500s will be mounted as %s when a program is opened", path, name);
+    status(ui, message);
+    return 1;
+}
+
+/* File > Mount Folder as Disk... */
+static void mount_folder_dialog(retro_window *ui)
+{
+    retro_options_dialog dialog = {0};
+    char *path = NULL;
+    size_t slot = 0;
+    int modal = 0, ok;
+    release_input(ui);
+    ui->dialog = &dialog;
+    ok = mount_folder_build(ui, &dialog, 0) &&
+         (modal = xxwidgets_window_set_modality(dialog.window, ui->window, XXWIDGETS_WINDOW_MODAL) == XXWIDGETS_OK);
+    if (ok) (void)xxwidgets_widget_focus(dialog.folder_edit);
+    while (ok && !dialog.done) {
+        ok = xxwidgets_app_poll(ui->app, 30) == XXWIDGETS_OK;
+        if (ok) (void)refresh(ui);
+        if (ok && dialog.browsing) {
+            char current[4096] = {0}, *chosen = NULL;
+            size_t required = 0;
+            int accepted = 0;
+            dialog.browsing = 0;
+            (void)xxwidgets_widget_get_text(dialog.folder_edit, current, sizeof(current), &required);
+            if (xxwidgets_file_dialog(dialog.window, XXWIDGETS_FILE_DIALOG_FOLDER, "Choose a folder to mount",
+                                      folder_exists(current) ? current : NULL, &chosen, &accepted) == XXWIDGETS_OK && accepted)
+                (void)xxwidgets_widget_set_text(dialog.folder_edit, chosen);
+            free(chosen);
+        }
+        if (ok && dialog.accepted && !(path = mount_folder_read(&dialog, &slot))) {
+            dialog.done = dialog.accepted = 0;
+            (void)xxwidgets_widget_set_text(dialog.note, "Choose an existing folder.");
+            (void)xxwidgets_widget_focus(dialog.folder_edit);
+        }
+    }
+    int no_drives = !dialog.slot_count;
+    options_destroy(ui, &dialog, modal);
+    if (no_drives) status(ui, "No free disk for another folder");
+    else if (!ok) status(ui, "Cannot show the Mount Folder window");
+    if (ok && path) (void)mount_folder_accept(ui, slot, path);
+    else free(path);
+}
+
+/* Smoke test: every control of the dialog is inside the window and apart, only
+ * free drives are listed, a missing folder is refused. CX_RETRO_SMOKE_MOUNT
+ * "X=DIR" fills the dialog in and accepts it. */
+static int smoke_check_mount_folder(retro_window *ui)
+{
+    retro_options_dialog dialog = {0};
+    xxwidgets_rect frames[OPTIONS_MAX_CONTROLS];
+    const guest_mount_style style = GUEST_MOUNT_STYLE(&ui->program);
+    const char *wanted = getenv("CX_RETRO_SMOKE_MOUNT"), *directory = NULL;
+    char *path = NULL;
+    size_t slot = 0;
+    int modal = 0, cw = 0, ch = 0, ok;
+    ui->dialog = &dialog;
+    ok = mount_folder_build(ui, &dialog, 1) &&
+         (modal = xxwidgets_window_set_modality(dialog.window, ui->window, XXWIDGETS_WINDOW_MODAL) == XXWIDGETS_OK) &&
+         xxwidgets_app_poll(ui->app, 0) == XXWIDGETS_OK && !dialog.done &&
+         xxwidgets_window_get_client_size(dialog.window, &cw, &ch) == XXWIDGETS_OK;
+    for (size_t i = 0; ok && i < dialog.control_count; ++i) ok = smoke_frame(dialog.controls[i], cw, ch, &frames[i]);
+    for (size_t i = 0; ok && i < dialog.control_count; ++i)
+        for (size_t j = i + 1; ok && j < dialog.control_count; ++j) ok = !smoke_overlap(frames[i], frames[j]);
+    for (size_t i = 0; ok && i < dialog.slot_count; ++i)
+        ok = guest_mount_valid(style, dialog.slots[i]) && !mount_slot_taken(ui, style, dialog.slots[i]);
+    ok = ok && xxwidgets_combobox_count(dialog.drive_combo) == dialog.slot_count &&
+         xxwidgets_widget_set_text(dialog.folder_edit, "no such folder / here") == XXWIDGETS_OK &&
+         !mount_folder_read(&dialog, &slot);
+    if (ok && wanted) {
+        int chosen = guest_mount_parse(style, wanted, &directory), index = -1;
+        for (size_t i = 0; i < dialog.slot_count; ++i)
+            if (chosen >= 0 && dialog.slots[i] == (size_t)chosen) index = (int)i;
+        ok = index >= 0 && xxwidgets_widget_set_text(dialog.folder_edit, directory) == XXWIDGETS_OK &&
+             xxwidgets_widget_set_value(dialog.drive_combo, index) == XXWIDGETS_OK &&
+             (path = mount_folder_read(&dialog, &slot)) != NULL && slot == (size_t)chosen;
+    }
+    options_destroy(ui, &dialog, modal);
+    if (ok && path) return mount_folder_accept(ui, slot, path);
+    free(path);
+    return ok;
+}
+#endif
+
+/* Smoke test: every command has a shortcut of its own, and a change made in the
+ * editor's list survives saving and loading. CX_RETRO_SMOKE_SHORTCUTS=1 also
+ * leaves the editor open on the screen until it is closed. */
+static int smoke_check_shortcuts(retro_window *ui)
+{
+    xxwidgets_shortcut_edit edits[COMMAND_COUNT];
+    char path[1400];
+    int action = 0, okay = xxwidgets_window_shortcut_count(ui->window) == COMMAND_COUNT && !ui->shortcuts_ignored;
+    for (size_t i = 0; okay && i < COMMAND_COUNT; ++i) okay = !strcmp(ui->keys[i], commands[i].key);
+    list_shortcuts(ui, edits);
+    strcpy(edits[0].key, "Ctrl+Shift+F9");
+    strcpy(edits[COMMAND_COUNT - 1u].key, "");
+    okay = okay && shortcuts_path(ui, path, sizeof(path)) && save_shortcuts(ui, edits) && load_shortcuts(ui) && !ui->shortcuts_ignored &&
+           xxwidgets_window_shortcut_count(ui->window) == COMMAND_COUNT - 1u && !strcmp(ui->keys[0], "Ctrl+Shift+F9") &&
+           xxwidgets_window_find_shortcut(ui->window, XXWIDGETS_KEY_F1 + 8, XXWIDGETS_MOD_CTRL | XXWIDGETS_MOD_SHIFT, &action) && action == commands[0].action &&
+           !xxwidgets_window_find_shortcut(ui->window, XXWIDGETS_KEY_F1 + 10, 0, &action) && rebuild_menu(ui);
+    (void)remove(path);
+    okay = okay && load_shortcuts(ui) && xxwidgets_window_shortcut_count(ui->window) == COMMAND_COUNT && rebuild_menu(ui);
+    if (okay && getenv("CX_RETRO_SMOKE_SHORTCUTS")) shortcuts_dialog(ui);
+    (void)remove(path);
+    return okay;
+}
+
 int retro_gui_run(const retro_options *options)
 {
     retro_window ui = {0};
@@ -1946,7 +2458,7 @@ int retro_gui_run(const retro_options *options)
     int window_height = GUEST_VGA_HEIGHT + TOOLBAR_HEIGHT + STATUS_HEIGHT + MARGIN;
     if (xxwidgets_window_set_minimum_frame(ui.window, window_width, window_height) != XXWIDGETS_OK ||
         xxwidgets_widget_set_frame(ui.window, (xxwidgets_rect){0, 0, window_width, window_height}) != XXWIDGETS_OK ||
-        setup_shortcuts(&ui) != XXWIDGETS_OK) goto done;
+        !load_shortcuts(&ui)) goto done;
     place(&ui);
 #ifdef CX_RETRO_RECENT
     if (!options->smoke) recent_load(&ui);
@@ -1955,6 +2467,10 @@ int retro_gui_run(const retro_options *options)
     if (!rebuild_menu(&ui) && options->smoke) goto done;
     if (options->smoke && !smoke_check_controls(&ui)) goto done;
     if (options->smoke && !smoke_check_fullscreen(&ui)) goto done;
+    if (options->smoke && !smoke_check_shortcuts(&ui)) {
+        fputs(CX_RETRO_NAME ": the shortcuts failed their smoke check\n", stderr);
+        goto done;
+    }
     /* Marker (before the guest runs) so --smoke-test proves the fullscreen
      * self-check passed even when the guest then blocks or fails to load. */
     if (options->smoke) { fputs(CX_RETRO_NAME ": smoke-fullscreen OK\n", stderr); fflush(stderr); }
@@ -1962,6 +2478,7 @@ int retro_gui_run(const retro_options *options)
     xxwidgets_widget_set_enabled(ui.pause, 0);
     xxwidgets_widget_set_enabled(ui.disasm_button, 0);
     xxwidgets_widget_set_enabled(ui.trace_button, 0);
+    if (ui.shortcuts_ignored) status(&ui, "Cannot read the saved shortcuts; the standard ones are used");
     {
         char trace_error[512] = {0};
         if (!retro_trace_open(&ui.trace, options->trace_limit, options->trace_path, trace_error, sizeof(trace_error))) {
@@ -2025,6 +2542,13 @@ int retro_gui_run(const retro_options *options)
         ui.result = 2;
         ui.closed = 1;
     }
+#ifdef CX_HAS_FOLDER_MOUNTS
+    if (options->smoke && !ui.closed && !smoke_check_mount_folder(&ui)) {
+        fputs(CX_RETRO_NAME ": the Mount Folder dialog failed its smoke check\n", stderr);
+        ui.result = 2;
+        ui.closed = 1;
+    }
+#endif
 #ifdef CX_NATIVE_WINDOWS
     if (script) {
         xxwidgets_widget_set_enabled(ui.open, 0);
@@ -2056,6 +2580,11 @@ int retro_gui_run(const retro_options *options)
             if (action == TRACE) toggle_trace(&ui);
             if (action == QUIT) ui.closed = 1;
             if (action == OPTIONS) (void)options_dialog(&ui);
+            if (action == SCREENSHOT) take_screenshot(&ui);
+            if (action == SHORTCUTS) shortcuts_dialog(&ui);
+#ifdef CX_HAS_FOLDER_MOUNTS
+            if (action == MOUNT_FOLDER) mount_folder_dialog(&ui);
+#endif
             if (action == FULLSCREEN) {
                 int want = !ui.fullscreen;
                 if (xxwidgets_window_set_fullscreen(ui.window, want) == XXWIDGETS_OK) {
@@ -2142,6 +2671,14 @@ int retro_gui_run(const retro_options *options)
 #ifdef CX_NATIVE_WINDOWS
     if ((automation_failed || (script && !script_complete)) && ui.result == 0) ui.result = 2;
 #endif
+    if (options->smoke && getenv("CX_RETRO_SMOKE_SCREENSHOT")) {
+        xx_image image = {0};
+        char message[600] = "Cannot capture the guest display";
+        if (capture_image(&ui, &image) != XX_IMAGE_OK ||
+            !save_image(&image, getenv("CX_RETRO_SMOKE_SCREENSHOT"), message, sizeof(message))) ui.result = 2;
+        fprintf(stderr, CX_RETRO_NAME ": %s\n", message);
+        xx_image_free(&image);
+    }
     if (options->frame_path) {
         xxemul_video_frame frame;
         unsigned width, height;
@@ -2187,6 +2724,9 @@ done:
     free(ui.args_text);
 #ifdef CX_HAS_DISK_IMAGES
     for (size_t image_index = 0u; image_index < GUEST_MAX_IMAGE_MOUNTS; ++image_index) free(ui.image_paths[image_index]);
+#endif
+#ifdef CX_HAS_FOLDER_MOUNTS
+    for (size_t slot = 0; slot < GUEST_MOUNT_SLOTS; ++slot) free(ui.mount_paths[slot]);
 #endif
 #ifdef CX_RETRO_RECENT
     for (size_t recent_index = 0u; recent_index < ui.recent_count; ++recent_index) free(ui.recent[recent_index]);

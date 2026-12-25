@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "guest_machine.h"
+#include "guest_mounts.h"
 
 #include <xxemul/xxemul.h>
 #include <xxemul/xxemul_config.h>
@@ -131,6 +132,46 @@ static xxemul_image_format detect_format(xx_io_device *file)
     return 0;
 }
 
+#ifdef CX_HAS_FOLDER_MOUNTS
+/* Give the guest the host folders of options->mounts under its own names. */
+static int mount_folders(xxemul *emulator, const guest_options *options, char *error, size_t error_size)
+{
+    const guest_mount_style style = GUEST_MOUNT_STYLE(options);
+    for (size_t slot = 0; slot < GUEST_MOUNT_SLOTS; ++slot) {
+        const char *directory = options->mounts[slot];
+        char name[32];
+        xxemul_status status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+        if (!directory || !guest_mount_valid(style, slot)) continue;
+        guest_mount_name(style, slot, name, sizeof(name));
+#if defined(CX_NATIVE_WIN16)
+        status = xxemul_win16_mount_drive(emulator, (char)('A' + slot), directory);
+#elif defined(CX_NATIVE_WINDOWS) && XXEMUL_ENABLE_WINDOWS
+        status = xxemul_windows_mount_drive(emulator, (char)('A' + slot), directory);
+#elif defined(CX_NATIVE_OS2)
+        status = xxemul_os2_mount_drive(emulator, (char)('A' + slot), directory);
+#elif (defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD)) && XXEMUL_ENABLE_ELF
+        status = xxemul_linux_mount_directory(emulator, name, directory);
+#elif defined(CX_NATIVE_MACOS) && XXEMUL_ENABLE_DARWIN
+        status = xxemul_darwin_mount_directory(emulator, name, directory);
+#elif defined(CX_NATIVE_AMIGAOS)
+        {
+            char volume[32];
+            strcpy(volume, name);
+            volume[strlen(volume) - 1u] = '\0'; /* without the colon */
+            status = xxemul_amigaos_mount_volume(emulator, volume, directory);
+        }
+#else
+        (void)emulator;
+#endif
+        if (status != XXEMUL_STATUS_OK) {
+            snprintf(error, error_size, "Cannot mount the folder '%s' as %s. %s", directory, name, xxemul_status_string(status));
+            return 0;
+        }
+    }
+    return 1;
+}
+#endif
+
 guest_machine *guest_open(const guest_options *options, guest_output output, void *context, char *error, size_t error_size)
 {
     if (!error) error_size = 0;
@@ -187,16 +228,9 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
         guest_close(machine);
         return NULL;
     }
-    for (char drive = GUEST_DOS_FIRST_MOUNT; drive <= GUEST_DOS_LAST_MOUNT; ++drive) {
-        const char *host_directory = options->mounts[drive - GUEST_DOS_FIRST_MOUNT];
-        if (!host_directory) continue;
-        status = xxemul_win16_mount_drive(machine->emulator, drive, host_directory);
-        if (status != XXEMUL_STATUS_OK) {
-            snprintf(error, error_size, "Cannot mount Win16 drive %c: from '%s'. %s", drive, host_directory,
-                     xxemul_status_string(status));
-            guest_close(machine);
-            return NULL;
-        }
+    if (!mount_folders(machine->emulator, options, error, error_size)) {
+        guest_close(machine);
+        return NULL;
     }
     for (size_t index = 0u; index < options->image_count; ++index) {
         status = xxemul_win16_mount_image(machine->emulator, options->images[index].drive,
@@ -210,6 +244,10 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
     }
 #endif
 #if defined(CX_NATIVE_WINDOWS) && XXEMUL_ENABLE_WINDOWS
+    if (!mount_folders(machine->emulator, options, error, error_size)) {
+        guest_close(machine);
+        return NULL;
+    }
     for (size_t index = 0u; index < options->image_count; ++index) {
         status = xxemul_windows_mount_image(machine->emulator, options->images[index].drive,
                                             options->images[index].path, options->images[index].writable);
@@ -339,6 +377,13 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
             guest_close(machine);
             return NULL;
         }
+    }
+#endif
+#if defined(CX_HAS_FOLDER_MOUNTS) && !defined(CX_NATIVE_WINDOWS) && !defined(CX_NATIVE_WIN16)
+    /* These systems keep the mounts in the process, which exists only now. */
+    if (status == XXEMUL_STATUS_OK && !mount_folders(machine->emulator, options, error, error_size)) {
+        guest_close(machine);
+        return NULL;
     }
 #endif
     if (status != XXEMUL_STATUS_OK) {

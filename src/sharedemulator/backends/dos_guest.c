@@ -107,8 +107,8 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
             return NULL;
         }
     }
-    for (char drive = GUEST_DOS_FIRST_MOUNT; status == XXEMUL_STATUS_OK && drive <= GUEST_DOS_LAST_MOUNT; ++drive) {
-        const char *host_directory = options->mounts[drive - GUEST_DOS_FIRST_MOUNT];
+    for (char drive = 'D'; status == XXEMUL_STATUS_OK && drive <= 'Z'; ++drive) {
+        const char *host_directory = options->mounts[drive - 'A'];
         if (!host_directory) continue;
         status = xxemul_dos_mount_drive(machine->emulator, drive, host_directory);
         if (status != XXEMUL_STATUS_OK) {

@@ -25,6 +25,8 @@ function(cx_retro_frontends name backend)
         set(XXFC_EMUL_DEBUGSCRIPT ON)
         if(${name}_BUILD_GUI)
             set(XXFC_EMUL_WIDGETS ON)
+            set(XXFC_EMUL_IMAGES ON)   # screenshots
+            set(XXFC_EMUL_SETTINGS ON) # shortcuts
         endif()
         # xxemul declares these as cache paths defaulting to its siblings. Create
         # the cache entries first (otherwise xxemul's own cache set would drop the
@@ -56,7 +58,12 @@ function(cx_retro_frontends name backend)
         set(XXWIDGETS_BUILD_EXAMPLES OFF)
         set(XXWIDGETS_BUILD_TESTS OFF)
         set(XXWIDGETS_BUILD_INSPECTORS OFF)
+        set(XXWIDGETS_BUILD_SETTINGS ON)
         add_subdirectory("${CX_RETRO_LIBRARIES}/xxwidgets" "${CMAKE_CURRENT_BINARY_DIR}/deps/xxwidgets" EXCLUDE_FROM_ALL)
+    endif()
+
+    if(${name}_BUILD_GUI)
+        cx_add_xxvis("${CX_RETRO_LIBRARIES}")
     endif()
 
     # The backend source may live in the target repo (e.g. CXAndroidEmulator,
@@ -110,7 +117,7 @@ function(cx_retro_frontends name backend)
                 message(FATAL_ERROR "${target} requires a native xxwidgets backend")
             endif()
             add_executable(${target} WIN32 MACOSX_BUNDLE "${shared}/retro_main.c" "${shared}/retro_gui.c" "${shared}/retro_screen.c")
-            target_link_libraries(${target} PRIVATE xxwidgets::xxwidgets)
+            target_link_libraries(${target} PRIVATE xxwidgets::settings xxwidgets::xxwidgets xxvis::xxvis)
             target_sources(${target} PRIVATE "${shared}/display_input.c")
             if(name STREQUAL "CXWindowsEmulator")
                 target_sources(${target} PRIVATE "${shared}/windows_ui_automation.c")

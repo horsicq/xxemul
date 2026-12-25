@@ -1829,6 +1829,12 @@ xxemul_status xxemul_darwin_mount_image(xxemul *emulator, const char *prefix, co
                : XXEMUL_STATUS_INVALID_ARGUMENT;
 }
 
+xxemul_status xxemul_darwin_mount_directory(xxemul *emulator, const char *prefix, const char *host_directory)
+{
+    if (emulator == NULL || emulator->darwin == NULL || emulator->darwin->posix == NULL) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    return xxemul_darwin_posix_mount_directory(emulator->darwin->posix, prefix, host_directory) ? XXEMUL_STATUS_OK : XXEMUL_STATUS_INVALID_ARGUMENT;
+}
+
 const char *xxemul_darwin_symbol(const xxemul_darwin *process, uint64_t address)
 {
     uint64_t offset;

@@ -10,6 +10,7 @@
 
 #include "guest_backend.h"
 #include "guest_machine.h"
+#include "guest_mounts.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -153,6 +154,17 @@ static const guest_backend *find_backend(const char *format)
         }
     }
     return NULL;
+}
+
+guest_mount_style guest_program_mount_style(const guest_options *options)
+{
+    const char *format = options->format && options->format[0] ? options->format
+                       : options->path && options->path[0]     ? sniff_format(options->path) : NULL;
+    if (!format) return GUEST_MOUNTS_ANY;
+    if (!strcmp(format, "cpm") || !strcmp(format, "8080") || !strcmp(format, "z80")) return GUEST_MOUNTS_CPM;
+    if (!strncmp(format, "elf", 3) || !strncmp(format, "macho", 5)) return GUEST_MOUNTS_UNIX;
+    if (!strcmp(format, "hunk")) return GUEST_MOUNTS_AMIGA;
+    return GUEST_MOUNTS_DRIVES;
 }
 
 /* ---- the dispatching guest_machine --------------------------------------- */

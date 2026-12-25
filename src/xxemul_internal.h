@@ -414,6 +414,7 @@ struct xxemul {
         int writable;
     } pending_windows_images[26];
     size_t pending_windows_image_count;
+    char *pending_windows_drives[26]; /* host folders for D..Z, normalized */
     int halted;
     int dos_mode;
     uint32_t dos_int21_frame; /* 0x10000 | SP of the real-mode INT 21h return frame being served, else 0 */

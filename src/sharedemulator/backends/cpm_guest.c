@@ -21,6 +21,7 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
         config.argument_count = (size_t)options->argc - 1;
         config.arguments = options->argv + 1;
     }
+    for (size_t slot = 1; slot < sizeof(config.mounts) / sizeof(config.mounts[0]); ++slot) config.mounts[slot] = options->mounts[slot];
 #if defined(GUEST_MAX_IMAGE_MOUNTS)
     /* CP/M has a single drive A:; mount the first disk image there. */
     if (options->image_count > 0) {
