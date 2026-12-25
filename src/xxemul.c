@@ -187,6 +187,15 @@ xxemul_status xxemul_dos_set_clock_quantum(xxemul *emulator, unsigned pit_clocks
     return XXEMUL_STATUS_OK;
 }
 
+xxemul_status xxemul_dos_set_programmed_clock_limit(xxemul *emulator, unsigned pit_clocks_per_instruction)
+{
+    if (!emulator || !emulator->dos_mode || emulator->in_step ||
+        pit_clocks_per_instruction > XXEMUL_DOS_AUDIO_CLOCKS_PER_INSTRUCTION)
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    emulator->dos_pit_programmed_limit = pit_clocks_per_instruction;
+    return XXEMUL_STATUS_OK;
+}
+
 xxemul *xxemul_create(const xxemul_config *config, xxemul_status *status)
 {
     cdisasm_cpu_id cpu = config ? xxemul_default_cpu(config->arch) : CDISASM_CPU_UNKNOWN;

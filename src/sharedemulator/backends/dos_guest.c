@@ -129,6 +129,14 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
             return NULL;
         }
     }
+    if (status == XXEMUL_STATUS_OK) {
+        /* The card's install program puts SET BLASTER in AUTOEXEC.BAT, and drivers
+         * read the settings from there and do not probe. These are the model's:
+         * port 220h, IRQ 7, DMA channel 1, T3 = Sound Blaster 2.0 (DSP 2.01).
+         * --env BLASTER=... replaces it. */
+        status = xxemul_set_guest_environment(machine->emulator, "BLASTER", "A220 I7 D1 T3");
+        if (status == XXEMUL_STATUS_OK) status = xxemul_dos_set_programmed_clock_limit(machine->emulator, 2u);
+    }
     for (size_t index = 0u; status == XXEMUL_STATUS_OK && index < options->environment_count; ++index) {
         const char *assignment = options->environment[index];
         const char *equals = strchr(assignment, '=');

@@ -470,7 +470,8 @@ static xxemul_status xxemul_x86_load_dos_segment(xxemul *emulator, uint8_t segme
     if (status != XXEMUL_STATUS_OK) return status;
     emulator->x86.segment[segment_index] = selector;
     emulator->dos_segments[segment_index] = cache;
-    if (segment_index == XXEMUL_X86_SS && (emulator->dos_cr0 & 1u) == 0u && emulator->in_step) emulator->dos_irq_shadow = 1u;
+    /* Protected mode too: DOS/4GW switches stacks with MOV SS / MOV ESP and interrupts on. */
+    if (segment_index == XXEMUL_X86_SS && emulator->in_step) emulator->dos_irq_shadow = 1u;
     if (segment_index == XXEMUL_X86_CS) {
         emulator->mode = (cache.flags & 4u) != 0u ? XXEMUL_MODE_X86_32 : XXEMUL_MODE_X86_16;
     }
@@ -754,6 +755,8 @@ static int xxemul_x86_dpmi_default_vector(xxemul *emulator, uint8_t vector)
            gate[4] == 0u && gate[5] == (XXEMUL_DPMI_GATE_DPL | (emulator->dos_dpmi_client32 ? 0x8eu : 0x86u)) && xxemul_x86_dos_u16(gate + 6u) == 0u;
 }
 
+static uint8_t xxemul_x86_dos_pic_isr(const xxemul *emulator);
+static void xxemul_x86_dos_pic_eoi(xxemul *emulator, uint8_t value);
 static xxemul_status xxemul_x86_dpmi_host_thunk(xxemul *emulator, uint8_t vector, uint8_t width)
 {
     uint32_t mask = (emulator->dos_segments[XXEMUL_X86_SS].flags & 4u) ? UINT32_MAX : UINT16_MAX;
@@ -770,6 +773,25 @@ static xxemul_status xxemul_x86_dpmi_host_thunk(xxemul *emulator, uint8_t vector
     if (status != XXEMUL_STATUS_OK) return status;
     status = xxemul_x86_dos_preflight_write(emulator, address, width);
     if (status != XXEMUL_STATUS_OK) return status;
+    /* The frame holds the flags of the code that was interrupted: the caller of an INT that a client handler
+     * passed on to this old vector, or whatever a hardware interrupt stopped. The status flags of the
+     * client's handler chain, which ran in between, mean nothing to the service. Hand it the caller's, as an
+     * INT straight through this gate does. A real-mode handler that ends in IRET (every hardware interrupt
+     * handler) then gives the same flags back, so the copy below cannot change CF under the interrupted code.
+     * The second pass, after the real-mode handler returned, keeps the result. */
+    if (emulator->dos_dpmi_resume_host != vector) {
+        const uint64_t caller_mask = XXEMUL_X86_FLAG_CF | XXEMUL_X86_FLAG_PF | XXEMUL_X86_FLAG_AF | XXEMUL_X86_FLAG_ZF | XXEMUL_X86_FLAG_SF | XXEMUL_X86_FLAG_OF;
+        emulator->x86.flags = (emulator->x86.flags & ~caller_mask) | (flags & caller_mask);
+    }
+    if (emulator->dos_dpmi_resume_host != vector && vector >= emulator->dos_pic_master_offset && vector - emulator->dos_pic_master_offset < 8u &&
+        (xxemul_x86_dos_pic_isr(emulator) & (1u << (vector - emulator->dos_pic_master_offset))) && !emulator->region_data[vector * 4u] &&
+        !emulator->region_data[vector * 4u + 1u] && !emulator->region_data[vector * 4u + 2u] && !emulator->region_data[vector * 4u + 3u]) {
+        /* A hardware interrupt that the client passed down, on a line with no real-mode handler (a sound
+         * card on another IRQ than the program was set up for). The BIOS handler for unexpected interrupts
+         * ends the interrupt at the PIC and returns: the same here, as real mode drops such a request. */
+        xxemul_x86_dos_pic_eoi(emulator, (uint8_t)(0x60u | (vector - emulator->dos_pic_master_offset)));
+        return XXEMUL_STATUS_OK;
+    }
     status = xxemul_dpmi_reflect_interrupt(emulator, vector);
     if (status != XXEMUL_STATUS_OK) return status;
     if (emulator->dos_context_transfer) return XXEMUL_STATUS_OK;
@@ -6645,7 +6667,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             break;
         case CDISASM_X86_NAME_STI:
             emulator->x86.flags |= XXEMUL_X86_FLAG_IF;
-            if (emulator->dos_mode && (emulator->dos_cr0 & 1u) == 0u) emulator->dos_irq_shadow = 1u;
+            if (emulator->dos_mode) emulator->dos_irq_shadow = 1u;
             status = XXEMUL_STATUS_OK;
             break;
         case CDISASM_X86_NAME_CLD:

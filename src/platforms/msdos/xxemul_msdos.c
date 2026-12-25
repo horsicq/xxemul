@@ -665,6 +665,30 @@ static xxemul_status xxemul_msdos_interrupt_inner(xxemul *emulator, uint8_t vect
                 return XXEMUL_STATUS_OK;
             }
             break;
+        case 0x38u: {
+            /* Country information; only the United States (code 1) exists here.
+             * Programs call the character map address at offset 12h: it is a
+             * RETF, which leaves AL as it is. */
+            static const uint8_t country[34] = {0, 0, '$', 0, 0, 0, 0, ',', 0, '.', 0, '-', 0, ':', 0, 0, 2, 0,
+                                                XXEMUL_DOS_RETF_STUB_OFFSET & 0xffu, XXEMUL_DOS_RETF_STUB_OFFSET >> 8u,
+                                                XXEMUL_DOS_ROM_SEGMENT & 0xffu, XXEMUL_DOS_ROM_SEGMENT >> 8u, ',', 0};
+            const uint8_t code = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
+            const uint16_t dx = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
+            const uint16_t wanted = code == 0xffu ? (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX] : code;
+            uint64_t at;
+            if (wanted > 1u) {
+                xxemul_dos_result(emulator, 2u, 1);
+                return XXEMUL_STATUS_OK;
+            }
+            if (dx != 0xffffu) { /* DX = FFFFh selects the country. */
+                at = xxemul_dos_guest_address(emulator, emulator->x86.segment[XXEMUL_X86_DS], dx);
+                if (at + sizeof(country) > emulator->region_size) return XXEMUL_STATUS_ADDRESS_FAULT;
+                memcpy(emulator->region_data + at, country, sizeof(country));
+                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, 1u);
+            }
+            xxemul_dos_result(emulator, 1u, 0);
+            return XXEMUL_STATUS_OK;
+        }
         case 0x36u: {
             uint8_t drive = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RDX];
             uint16_t available;

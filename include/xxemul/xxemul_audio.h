@@ -20,6 +20,13 @@ enum {
  * IRQ0 divisor can reduce this quantum for both the timer and speaker. */
 XXEMUL_API xxemul_status xxemul_dos_set_clock_quantum(xxemul *emulator, unsigned pit_clocks_per_instruction);
 
+/* Limit the PIT clocks per instruction while the guest has its own divisor on
+ * channel 0 (0 = no limit, the default). Such a program may measure the
+ * processor with the timer: a Sound Blaster FM driver counts loops in 7000
+ * clocks, and a count below an XT's rounds to 0, which its delay loops take
+ * as 65536. A limit of 2 looks fast enough to it. */
+XXEMUL_API xxemul_status xxemul_dos_set_programmed_clock_limit(xxemul *emulator, unsigned pit_clocks_per_instruction);
+
 /* A session supplies signed, 16-bit mono PCM. The caller drains it from the
  * emulation thread. On overflow the queue retains the most recent frames.
  * Sessions start disabled (the null sink). */

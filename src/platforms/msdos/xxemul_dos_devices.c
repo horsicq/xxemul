@@ -37,6 +37,14 @@ static int keyboard_hooked(const xxemul *emulator)
     static const uint8_t bios_vector[] = {XXEMUL_DOS_INT09_THUNK_OFFSET & 0xffu, XXEMUL_DOS_INT09_THUNK_OFFSET >> 8u, 0x00, 0xf0};
     static const uint8_t empty_vector[4] = {0};
     const uint8_t *entry = emulator->region_data + ((unsigned)emulator->dos_pic_master_offset + 1u) * 4u;
+    if (emulator->dos_dpmi_next_selector) {
+        /* A protected-mode program hooks IRQ1 in the DPMI interrupt table and leaves the real-mode vector
+         * alone (Descent under DOS/4GW). Its handler reads scan codes from port 60h like a real-mode one;
+         * a vector it did not take still ends in the BIOS handler through the host's default entry. */
+        unsigned vector = (unsigned)emulator->dos_pic_master_offset + 1u;
+        const uint8_t *gate = emulator->region_data + XXEMUL_DPMI_IDT_BASE + vector * 8u;
+        if ((gate[2] | (gate[3] << 8u)) != XXEMUL_DPMI_HOST_SELECTOR || (gate[0] | (gate[1] << 8u)) != XXEMUL_DPMI_HOST_VECTOR_BASE + vector * 4u) return 1;
+    }
     return memcmp(entry, bios_vector, sizeof(bios_vector)) && memcmp(entry, empty_vector, sizeof(empty_vector));
 }
 
@@ -737,6 +745,7 @@ int xxemul_dos_sb_out(xxemul *emulator, uint16_t port, uint8_t value)
     }
     if (port < sb->base || port >= (uint16_t)(sb->base + 0x10u)) return 0;
     off = (uint16_t)(port - sb->base);
+    if (off == 0x8u || off == 0x9u) return 0; /* the card's FM chip: see xxemul_dos_opl_select */
     switch (off) {
         case 0x6u: /* DSP reset: 1 then 0 performs the reset. */
             if (value & 1u) sb->reset_stage = 1u;
@@ -764,6 +773,7 @@ int xxemul_dos_sb_in(xxemul *emulator, uint16_t port, uint8_t *value)
     if (port < 0x10u) return xxemul_dos_dma_in(sb, port, value);
     if (port < sb->base || port >= (uint16_t)(sb->base + 0x10u)) return 0;
     off = (uint16_t)(port - sb->base);
+    if (off == 0x8u || off == 0x9u) return 0; /* the card's FM chip: see xxemul_dos_opl_select */
     switch (off) {
         case 0xau: /* DSP read data. */
             if (sb->read_count) {
@@ -798,13 +808,17 @@ int xxemul_dos_sb_in(xxemul *emulator, uint16_t port, uint8_t *value)
 
 /* Does this port belong to the OPL?  The AdLib/OPL2/OPL3 FM chip answers at the
  * universal 0x388-0x38B block (0x388/0x389 bank 0, 0x38A/0x38B OPL3 bank 1),
- * which is where AdLib detection and nearly all FM drivers access it (the SB's
- * own 0x220 block is owned by the DSP handler). Returns bank (0/1) + data flag. */
+ * which is where AdLib detection and nearly all FM drivers access it (the rest
+ * of the SB's 0x220 block is owned by the DSP handler). Returns bank (0/1) + data flag. */
 static int xxemul_dos_opl_select(const xxemul *emulator, uint16_t port, int *bank, int *is_data)
 {
-    (void)emulator;
     if (port >= 0x388u && port <= 0x38Bu) {
         *bank = (port >= 0x38Au); *is_data = (port & 1u); return 1;
+    }
+    /* A Sound Blaster decodes its FM chip at base+8/base+9 as well (228h/229h);
+     * Sound Blaster FM drivers use these ports and not 388h. */
+    if (emulator->dos_sb.enabled && (port == (uint16_t)(emulator->dos_sb.base + 8u) || port == (uint16_t)(emulator->dos_sb.base + 9u))) {
+        *bank = 0; *is_data = (port & 1u); return 1;
     }
     return 0;
 }

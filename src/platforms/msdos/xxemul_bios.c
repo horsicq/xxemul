@@ -146,6 +146,7 @@ void xxemul_bios_initialize_vectors(xxemul *emulator)
         thunk[0] = 0x90u;
         bios_iret_vector(memory, 0x33u, XXEMUL_DOS_INT33_THUNK_OFFSET + 1u);
     }
+    memory[(XXEMUL_DOS_ROM_SEGMENT << 4u) + XXEMUL_DOS_RETF_STUB_OFFSET] = 0xcbu;
     memory[(XXEMUL_DOS_ROM_SEGMENT << 4u) + XXEMUL_BIOS_RESET_STUB_OFFSET] = 0xf4u;
     memcpy(memory + XXEMUL_BIOS_RESET_VECTOR_ADDRESS, reset_vector, sizeof(reset_vector));
 }
@@ -584,6 +585,9 @@ static xxemul_status xxemul_bios_video_service(xxemul *emulator)
             uint8_t *attribute = emulator->vga_attribute.registers;
             const uint8_t bl = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RBX];
             const uint8_t bh = (uint8_t)(emulator->x86.gpr[XXEMUL_X86_RBX] >> 8u);
+            /* 1007h-1009h exist only in a VGA BIOS: programs tell VGA from EGA by a
+             * changed BH after AX=1008h (an EGA BIOS leaves it as it was). */
+            if (sub >= 0x07u && sub <= 0x09u && emulator->machine_profile.video_adapter != XXEMUL_VIDEO_ADAPTER_VGA) return XXEMUL_STATUS_OK;
             if (sub == 0x00u) {
                 /* Set one register: BL = palette register (11h = overscan), BH = value. */
                 if (bl <= 0x14u) attribute[bl] = bh;
@@ -765,13 +769,17 @@ static xxemul_status xxemul_bios_video_service(xxemul *emulator)
             uint64_t at = xxemul_dos_guest_address(emulator, emulator->x86.segment[XXEMUL_X86_ES],
                                               (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDI]);
             switch (subfn) {
-                case 0x00u: { /* Get controller info -> 512-byte VbeInfoBlock at ES:DI. */
+                case 0x00u: { /* Get controller info -> VbeInfoBlock at ES:DI. */
                     uint16_t di = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDI];
                     uint16_t es = emulator->x86.segment[XXEMUL_X86_ES];
                     if (at + 512u > emulator->region_size) { xxemul_bios_set_ax(emulator, 0x014fu); return XXEMUL_STATUS_OK; }
                     uint8_t *b = &emulator->region_data[at];
-                    unsigned i, list = 0x100u, oem = 0x80u; /* list and OEM string live inside the block */
-                    for (i = 0u; i < 512u; ++i) b[i] = 0u;
+                    /* The block is 512 bytes only when the caller wrote "VBE2" into it. A VBE 1.x caller gives 256
+                     * bytes (Descent allocates exactly that in DOS memory), so the mode list and the OEM string
+                     * then go into the reserved part of those 256 bytes and nothing behind them is written. */
+                    unsigned size = memcmp(b, "VBE2", 4u) == 0 ? 512u : 256u;
+                    unsigned i, list = size == 512u ? 0x100u : 0x22u, oem = 0x80u; /* both live inside the block */
+                    for (i = 0u; i < size; ++i) b[i] = 0u;
                     memcpy(b, "VESA", 4u);                  /* signature */
                     b[4] = 0x00u; b[5] = 0x02u;             /* VBE 2.0 */
                     b[6] = (uint8_t)(di + oem); b[7] = (uint8_t)((di + oem) >> 8u); b[8] = (uint8_t)es; b[9] = (uint8_t)(es >> 8u); /* OemStringPtr */

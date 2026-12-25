@@ -702,14 +702,20 @@ failed:
     return XXEMUL_STATUS_OK;
 }
 
-static xxemul_status dpmi_resident_region(xxemul *emulator)
+static xxemul_status dpmi_resident_region(xxemul *emulator, int lock)
 {
     uint32_t address = ((uint32_t)(uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX] << 16u) | (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX];
     uint32_t size = ((uint32_t)(uint16_t)emulator->x86.gpr[XXEMUL_X86_RSI] << 16u) | (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDI];
     uint64_t end = (uint64_t)address + size, at = address;
     unsigned i;
 
+    /* A region to lock whose first byte is client memory is taken as far as that memory goes. No page here can be
+     * paged out, so there is nothing to refuse for the rest: programs written for extenders that have no
+     * virtual memory pass any length and stop when the lock fails (Descent locks 0FFFFFFFCh bytes, the
+     * difference of two code labels linked in the other order, and DOS/4GW itself always answers success). */
+    if (lock && end > emulator->region_size) end = emulator->region_size;
     if (end > emulator->region_size) goto invalid;
+    if (at >= end && size) goto invalid;
     while (at < end) {
         uint64_t after = at;
         /* Conventional DOS/BIOS memory is permanently resident. The high
@@ -723,7 +729,10 @@ static xxemul_status dpmi_resident_region(xxemul *emulator)
                     break;
                 }
             }
-        if (after == at) goto invalid;
+        if (after == at) {
+            if (!lock || at == address) goto invalid;
+            break;
+        }
         at = after;
     }
     /* DPMI 0.9 explicitly permits ignoring lock/unlock on a host without
@@ -842,6 +851,13 @@ xxemul_status xxemul_dpmi_enter(xxemul *emulator)
         dpmi_put_u16(psp + 0x2cu, 0x28u | XXEMUL_DPMI_CLIENT_RPL);
         emulator->dos_dpmi_next_selector = 0x30u;
     }
+    /* Selector 0040h addresses the BIOS data area, as real-mode segment 0040h does. DPMI hosts keep that
+     * descriptor because BIOS-aware code loads the constant 40h in protected mode too: the DOS/4GW kernel
+     * answers INT 21h 2Ch from the timer ticks at 40h:6Ch. It is the shared alias INT 31h 0002h gives for
+     * segment 0040h, so the client can neither free it nor get this GDT entry for a descriptor of its own. */
+    dpmi_descriptor(emulator, 0x40u, 0x400u, 0xffffu, DPMI_CLIENT_DATA, 0u);
+    emulator->dos_dpmi_segment_aliases[0x40u / 8u] = 1u;
+    emulator->dos_dpmi_next_selector = 0x48u;
     /* The DPMI host owns the transition to extended-memory addressing. */
     emulator->dos_port_92 |= 2u;
     emulator->dos_kbc_output |= 2u;
@@ -1604,7 +1620,7 @@ static xxemul_status dpmi_interrupt_inner(xxemul *emulator)
         case 0x0502u:
         case 0x0503u: return dpmi_memory(emulator, function);
         case 0x0600u:
-        case 0x0601u: return dpmi_resident_region(emulator);
+        case 0x0601u: return dpmi_resident_region(emulator, function == 0x0600u);
         case 0x0100u: return dpmi_allocate_dos(emulator);
         case 0x0101u: return dpmi_free_dos(emulator);
         case 0x0202u: return dpmi_exception_handler(emulator, 0);

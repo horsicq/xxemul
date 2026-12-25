@@ -134,6 +134,8 @@ typedef struct xxemul_dpmi_memory_block {
 #define XXEMUL_DOS_VGA_FUNC_TABLE_OFFSET 0x0200u
 /* A lone IRET in the ROM segment for vectors that have no handler. */
 #define XXEMUL_DOS_IRET_STUB_OFFSET 0x1060u
+/* A lone RETF: the character map call of INT 21h AH=38h. */
+#define XXEMUL_DOS_RETF_STUB_OFFSET 0x1070u
 /* ROM fonts (INT 10h AX=1130h). FA6Eh is the fixed PC BIOS place of the first 128 8x8 glyphs. */
 #define XXEMUL_DOS_FONT_8X16_OFFSET 0xd000u
 #define XXEMUL_DOS_FONT_8X14_OFFSET 0xe000u
@@ -537,6 +539,7 @@ struct xxemul {
     uint8_t dos_vga_retrace;
     uint8_t dos_pit_counter;
     uint32_t dos_pit_clocks_per_instruction;
+    uint32_t dos_pit_programmed_limit; /* 0 = none; see xxemul_dos_set_programmed_clock_limit. */
     xxemul_pit0 dos_pit0;
     xxemul_pc_speaker pc_speaker;
     xxemul_audio_state *audio;
@@ -733,9 +736,14 @@ static inline uint32_t xxemul_dos_clock_quantum(const xxemul *emulator)
 {
     /* The normal DOS clock is deliberately coarse. A fast IRQ0 timer needs
      * a finer instruction clock so a typical ISR can return to the guest. */
-    const uint32_t instructions_per_irq = 300u;
+    /* A protected-mode client takes IRQ0 through its DOS extender, which spends several hundred instructions
+     * on each interrupt before and after the program's own handler (DOS/4GW: about 290, and 1300 when the
+     * handler chains to the BIOS). Closer ticks than that never let the handler return, and the extender's
+     * interrupt frames nest until its stack is gone. */
+    const uint32_t instructions_per_irq = emulator->dos_dpmi_next_selector ? 4096u : 300u;
     if (!emulator->dos_pit0.reload) return emulator->dos_pit_clocks_per_instruction;
     uint32_t limit = emulator->dos_pit0.reload / instructions_per_irq;
+    if (emulator->dos_pit_programmed_limit && limit > emulator->dos_pit_programmed_limit) limit = emulator->dos_pit_programmed_limit;
     if (!limit) limit = 1u;
     return emulator->dos_pit_clocks_per_instruction < limit
         ? emulator->dos_pit_clocks_per_instruction : limit;
