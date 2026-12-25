@@ -541,8 +541,20 @@ static void xxemul_arm_set_sub_flags(xxemul *emulator, uint64_t left, uint64_t r
     xxemul_arm_set_nz(emulator, r, size);
 }
 
+/* Decoded instructions by address. The code is still fetched, and its word is
+ * part of the key, so changed code is never served from here. */
+#define XXEMUL_ARM_DECODE_CACHE_SIZE 4096u
+typedef struct xxemul_arm_decode_cache_entry {
+    uint64_t pc;
+    uint32_t word, size;
+    uint32_t key; /* Zero for an unused entry. */
+    cdisasm_arm_instruction instruction;
+} xxemul_arm_decode_cache_entry;
+
 static xxemul_status xxemul_arm_decode_current(xxemul *emulator, cdisasm_arm_instruction *instruction)
 {
+    xxemul_arm_decode_cache_entry *cached = NULL;
+    uint32_t cached_word = 0, cached_key = 0;
     uint8_t code[4];
     size_t available = sizeof(code);
     uint32_t decoded_size;
@@ -563,7 +575,29 @@ static xxemul_status xxemul_arm_decode_current(xxemul *emulator, cdisasm_arm_ins
     }
     if (emulator->mode == XXEMUL_MODE_ARM_T32 && (xxemul_arm_itstate(emulator) & 15u))
         flags.bitmap[CDISASM_ARM_DECODE_FLAGS_OPTION_BITMAP] |= CDISASM_ARM_DECODE_OPTION_IN_IT_BLOCK;
-    decoded_size = cdisasm_arm_decode(emulator->cpu_id, xxemul_arm_cdisasm_mode(emulator), code, available, emulator->arm.pc, &flags, instruction);
+    if (available == 4u) {
+        /* An ARM emulator has no x86 cache; its slot holds this one. */
+        if (!emulator->x86_decode_cache)
+            emulator->x86_decode_cache = (xxemul_x86_decode_cache_entry *)xx_mem_calloc(XXEMUL_ARM_DECODE_CACHE_SIZE, sizeof(xxemul_arm_decode_cache_entry));
+        if (emulator->x86_decode_cache) {
+            cached = (xxemul_arm_decode_cache_entry *)(void *)emulator->x86_decode_cache + ((emulator->arm.pc >> 1u) & (XXEMUL_ARM_DECODE_CACHE_SIZE - 1u));
+            cached_word = (uint32_t)code[0] | ((uint32_t)code[1] << 8u) | ((uint32_t)code[2] << 16u) | ((uint32_t)code[3] << 24u);
+            cached_key = 1u | ((uint32_t)emulator->mode << 1u) | ((flags.bitmap[CDISASM_ARM_DECODE_FLAGS_OPTION_BITMAP] & CDISASM_ARM_DECODE_OPTION_IN_IT_BLOCK) ? UINT32_C(0x80000000) : 0u);
+        }
+    }
+    if (cached && cached->key == cached_key && cached->pc == emulator->arm.pc && cached->word == cached_word) {
+        *instruction = cached->instruction;
+        decoded_size = cached->size;
+    } else {
+        decoded_size = cdisasm_arm_decode(emulator->cpu_id, xxemul_arm_cdisasm_mode(emulator), code, available, emulator->arm.pc, &flags, instruction);
+        if (cached && decoded_size) {
+            cached->pc = emulator->arm.pc;
+            cached->word = cached_word;
+            cached->size = decoded_size;
+            cached->key = cached_key;
+            cached->instruction = *instruction;
+        }
+    }
     if (decoded_size == 0u && emulator->mode == XXEMUL_MODE_ARM_A32) {
         uint32_t word = (uint32_t)code[0] | ((uint32_t)code[1] << 8u) | ((uint32_t)code[2] << 16u) | ((uint32_t)code[3] << 24u);
         if ((word & UINT32_C(0x0f7f0ff0)) == UINT32_C(0x010f00d0)) {
@@ -739,7 +773,7 @@ static xxemul_status xxemul_arm_compare(xxemul *emulator, const cdisasm_arm_inst
         result = (left + right) & xxemul_mask_for_size(size);
         xxemul_arm_set_add_flags(emulator, left, right, result, size);
     } else {
-        result = (left & right) & xxemul_mask_for_size(size);
+        result = (instruction->name_id == CDISASM_ARM_NAME_TEQ ? left ^ right : left & right) & xxemul_mask_for_size(size);
         xxemul_arm_set_logic_flags(emulator, result, size, shift_carry_valid, shift_carry);
     }
     return XXEMUL_STATUS_OK;
@@ -829,28 +863,29 @@ static xxemul_status xxemul_arm_multiply(xxemul *emulator, const cdisasm_arm_ins
     int set_flags;
     xxemul_status status;
 
-    if (instruction->operand_count < 3u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if (instruction->operand_count < 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     size = instruction->operand[0].size == 0u ? (emulator->mode == XXEMUL_MODE_ARM_A64 ? 8u : 4u) : instruction->operand[0].size;
     if (size > 8u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    status = xxemul_arm_read_operand(emulator, &instruction->operand[1], current_pc, &left);
+    /* T16 MULS names its destination once. */
+    status = xxemul_arm_read_operand(emulator, &instruction->operand[instruction->operand_count - 2u - (instruction->operand_count == 4u)], current_pc, &left);
     if (status != XXEMUL_STATUS_OK) return status;
-    status = xxemul_arm_read_operand(emulator, &instruction->operand[2], current_pc, &right);
+    status = xxemul_arm_read_operand(emulator, &instruction->operand[instruction->operand_count == 2u ? 1u : 2u], current_pc, &right);
     if (status != XXEMUL_STATUS_OK) return status;
     if (instruction->name_id == CDISASM_ARM_NAME_MADD || instruction->name_id == CDISASM_ARM_NAME_MSUB || instruction->name_id == CDISASM_ARM_NAME_MADDPT ||
-        instruction->name_id == CDISASM_ARM_NAME_MSUBPT || instruction->name_id == CDISASM_ARM_NAME_MLA || instruction->name_id == CDISASM_ARM_NAME_MLS) {
+        instruction->name_id == CDISASM_ARM_NAME_MSUBPT || instruction->name_id == CDISASM_ARM_NAME_MLA || instruction->name_id == CDISASM_ARM_NAME_MLAS || instruction->name_id == CDISASM_ARM_NAME_MLS) {
         if (instruction->operand_count < 4u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         status = xxemul_arm_read_operand(emulator, &instruction->operand[3], current_pc, &addend);
         if (status != XXEMUL_STATUS_OK) return status;
     }
     mask = xxemul_mask_for_size(size);
     result = (left * right) & mask;
-    if (instruction->name_id == CDISASM_ARM_NAME_MADD || instruction->name_id == CDISASM_ARM_NAME_MADDPT || instruction->name_id == CDISASM_ARM_NAME_MLA)
+    if (instruction->name_id == CDISASM_ARM_NAME_MADD || instruction->name_id == CDISASM_ARM_NAME_MADDPT || instruction->name_id == CDISASM_ARM_NAME_MLA || instruction->name_id == CDISASM_ARM_NAME_MLAS)
         result = (addend + result) & mask;
     if (instruction->name_id == CDISASM_ARM_NAME_MSUB || instruction->name_id == CDISASM_ARM_NAME_MSUBPT || instruction->name_id == CDISASM_ARM_NAME_MLS)
         result = (addend - result) & mask;
     if (instruction->name_id == CDISASM_ARM_NAME_MNEG) result = (UINT64_C(0) - result) & mask;
     status = xxemul_arm_write_register(emulator, instruction->operand[0].reg, result);
-    set_flags = (instruction->instruction_flags & CDISASM_ARM_INSTRUCTION_FLAG_SETS_FLAGS) != 0u;
+    set_flags = (instruction->instruction_flags & CDISASM_ARM_INSTRUCTION_FLAG_SETS_FLAGS) != 0u || instruction->name_id == CDISASM_ARM_NAME_MULS || instruction->name_id == CDISASM_ARM_NAME_MLAS;
     if (status == XXEMUL_STATUS_OK && set_flags) xxemul_arm_set_nz(emulator, result, size);
     return status;
 }
@@ -1618,6 +1653,8 @@ static xxemul_status xxemul_arm_branch_target(xxemul *emulator, const cdisasm_ar
 
 #include "xxemul_arm_auth_exec.h"
 #include "xxemul_arm_simd.h"
+#include "xxemul_arm_fp.h"
+#include "xxemul_arm_vfp.h"
 
 static int xxemul_arm_writes_pc(const cdisasm_arm_instruction *instruction)
 {
@@ -1699,6 +1736,9 @@ xxemul_status xxemul_arm_step(xxemul *emulator, xxemul_step_info *info)
                     status = XXEMUL_STATUS_OK;
                 }
                 break;
+            case CDISASM_ARM_NAME_PLD: /* Hints for the cache; they never fault. */
+            case CDISASM_ARM_NAME_PLDW:
+            case CDISASM_ARM_NAME_PLI:
             case CDISASM_ARM_NAME_NOP: status = XXEMUL_STATUS_OK; break;
             case CDISASM_ARM_NAME_SVC:
                 status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
@@ -1881,6 +1921,8 @@ xxemul_status xxemul_arm_step(xxemul *emulator, xxemul_step_info *info)
             case CDISASM_ARM_NAME_RSC:
             case CDISASM_ARM_NAME_RSCS: status = xxemul_arm_add_with_carry(emulator, &instruction, current_pc, 1, 1); break;
             case CDISASM_ARM_NAME_MUL:
+            case CDISASM_ARM_NAME_MULS:
+            case CDISASM_ARM_NAME_MLAS:
             case CDISASM_ARM_NAME_MADD:
             case CDISASM_ARM_NAME_MADDPT:
             case CDISASM_ARM_NAME_MSUB:
@@ -1948,6 +1990,7 @@ xxemul_status xxemul_arm_step(xxemul *emulator, xxemul_step_info *info)
             case CDISASM_ARM_NAME_CNEG: status = xxemul_arm_conditional_select(emulator, &instruction, current_pc); break;
             case CDISASM_ARM_NAME_CMP:
             case CDISASM_ARM_NAME_CMN:
+            case CDISASM_ARM_NAME_TEQ:
             case CDISASM_ARM_NAME_TST: status = xxemul_arm_compare(emulator, &instruction, current_pc); break;
             case CDISASM_ARM_NAME_SUBP:
             case CDISASM_ARM_NAME_SUBPS:
@@ -2082,8 +2125,11 @@ xxemul_status xxemul_arm_step(xxemul *emulator, xxemul_step_info *info)
                     emulator->arm.pc = xxemul_arm_align_pc(emulator, target);
                 }
                 break;
-            default: status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION; break;
+            default:
+                if (emulator->mode == XXEMUL_MODE_ARM_A64 || !xxemul_arm_vfp(emulator, current_pc, &status)) status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                break;
         }
+    if (status == XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION && emulator->mode == XXEMUL_MODE_ARM_A64) (void)xxemul_arm_fp(emulator, current_pc, &status);
 
     if (status != XXEMUL_STATUS_OK && status != XXEMUL_STATUS_HALTED && status != XXEMUL_STATUS_BREAKPOINT) {
         emulator->arm.pc = current_pc;

@@ -8,6 +8,7 @@ the selected guest window's GDI bitmap and delivers input to its message
 queue. Video publication and input delivery run between guest steps.
 
 `xxemul/xxemul_audio.h` provides a per-machine PCM stream and a WAV writer.
+A DOS machine mixes the PC speaker, AdLib/OPL FM and Sound Blaster 8-bit PCM.
 The DOS speaker produces mono signed 16-bit samples at 48 kHz when enabled.
 
 A C11 instruction emulator for the nine native families in `cdisasm`, with

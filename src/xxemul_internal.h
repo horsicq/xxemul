@@ -247,6 +247,8 @@ typedef struct xxemul_dos_sb {
     uint8_t dma_page[4];      /* Address bits 16-23 per channel (ports 87h, 83h, 81h, 82h). */
     uint8_t e2_value;         /* DSP E2h identification accumulator, AAh after a reset. */
     uint8_t e2_count;         /* E2h bytes received since the reset. */
+    uint8_t dma_output;       /* The running transfer is 8-bit PCM for the DAC. */
+    int8_t dac;               /* Level the DAC holds, 0 = centre. */
 } xxemul_dos_sb;
 
 /* LIM EMS 4.0 expanded memory (INT 67h): a backing pool paged through a 64 KiB
@@ -284,6 +286,26 @@ typedef struct xxemul_dos_opl {
     uint8_t t1_running, t2_running, t1_mask, t2_mask;
     uint32_t t1_accum, t2_accum; /* Elapsed PIT clocks toward the next overflow. */
 } xxemul_dos_opl;
+
+/* FM synthesis state (xxemul_opl.c); exists only while audio is enabled. */
+enum { XXEMUL_OPL_RATE = 49716 };
+typedef struct xxemul_opl_operator {
+    uint32_t phase;           /* 19-bit position in the period. */
+    uint16_t level;           /* Envelope attenuation, 0 (loud) to 511 (silent). */
+    uint8_t stage;
+    uint8_t key;              /* Bit 0: channel key, bit 1: rhythm key. */
+    int16_t last[2];          /* Previous outputs, for feedback. */
+} xxemul_opl_operator;
+typedef struct xxemul_opl_synth {
+    xxemul_opl_operator op[36];
+    uint32_t clock;
+    uint32_t noise;
+    uint16_t log_sine[256];
+    uint16_t power[256];
+} xxemul_opl_synth;
+void xxemul_opl_synth_init(xxemul_opl_synth *synth);
+void xxemul_opl_synth_keys(xxemul_opl_synth *synth, const xxemul_dos_opl *chip);
+int xxemul_opl_synth_sample(xxemul_opl_synth *synth, const xxemul_dos_opl *chip);
 
 typedef struct xxemul_vga_attribute {
     uint8_t registers[0x15];
@@ -752,6 +774,7 @@ void xxemul_bios_advance_clock(xxemul *emulator);
 int xxemul_dos_pit0_in(xxemul *emulator, uint16_t port, uint8_t *value);
 int xxemul_dos_pit0_out(xxemul *emulator, uint16_t port, uint8_t value);
 void xxemul_dos_audio_step(xxemul *emulator);
+void xxemul_dos_audio_opl_written(xxemul *emulator);
 int xxemul_dos_speaker_in(xxemul *emulator, uint16_t port, uint8_t *value);
 void xxemul_dos_speaker_out(xxemul *emulator, uint16_t port, uint8_t value);
 void xxemul_bios_initialize_timer(xxemul *emulator);

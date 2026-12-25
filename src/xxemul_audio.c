@@ -18,6 +18,9 @@ struct xxemul_audio_state {
     uint32_t sample_fraction;
     uint32_t pulse_fraction;
     int32_t pulse_dc;
+    uint32_t fm_fraction;
+    int32_t fm_previous, fm_current;
+    xxemul_opl_synth fm;
 };
 
 struct xxemul_audio_wav {
@@ -35,6 +38,7 @@ xxemul_status xxemul_audio_enable(xxemul *emulator, bool enabled)
     } else if (!emulator->audio) {
         emulator->audio = xx_mem_calloc(1, sizeof(*emulator->audio));
         if (!emulator->audio) return XXEMUL_STATUS_OUT_OF_MEMORY;
+        xxemul_opl_synth_init(&emulator->audio->fm);
     }
     return XXEMUL_STATUS_OK;
 }
@@ -63,6 +67,36 @@ static void push_sample(xxemul_audio_state *audio, int16_t sample)
     audio->frames[(audio->read_position + audio->length) % AUDIO_CAPACITY] = sample;
     if (audio->length == AUDIO_CAPACITY) audio->read_position = (audio->read_position + 1u) % AUDIO_CAPACITY;
     else ++audio->length;
+}
+
+/* The sound card's share of one PCM sample. The DAC counts only while the DSP
+ * speaker is on (D1h), as on a Sound Blaster 2.0. */
+static int32_t card_sample(xxemul *emulator)
+{
+    xxemul_audio_state *audio = emulator->audio;
+    int32_t value = 0;
+    if (emulator->dos_opl.enabled) {
+        audio->fm_fraction += XXEMUL_OPL_RATE;
+        while (audio->fm_fraction >= XXEMUL_AUDIO_SAMPLE_RATE) {
+            audio->fm_fraction -= XXEMUL_AUDIO_SAMPLE_RATE;
+            audio->fm_previous = audio->fm_current;
+            audio->fm_current = xxemul_opl_synth_sample(&audio->fm, &emulator->dos_opl);
+        }
+        value = 2 * (audio->fm_previous + (int32_t)((int64_t)(audio->fm_current - audio->fm_previous) * audio->fm_fraction / XXEMUL_AUDIO_SAMPLE_RATE));
+    }
+    if (emulator->dos_sb.speaker) value += emulator->dos_sb.dac * 128;
+    return value;
+}
+
+static void mix_sample(xxemul *emulator, int32_t speaker)
+{
+    int32_t value = speaker + card_sample(emulator);
+    push_sample(emulator->audio, (int16_t)(value > INT16_MAX ? INT16_MAX : value < INT16_MIN ? INT16_MIN : value));
+}
+
+void xxemul_dos_audio_opl_written(xxemul *emulator)
+{
+    if (emulator->audio) xxemul_opl_synth_keys(&emulator->audio->fm, &emulator->dos_opl);
 }
 
 static bool speaker_high(const xxemul_pc_speaker *speaker, uint32_t phase)
@@ -122,7 +156,7 @@ static void advance_speaker(xxemul *emulator, uint64_t clocks)
             int32_t level = -(int32_t)((uint64_t)low * SPEAKER_LEVEL * 256u / PIT_HZ);
             int32_t ac = level - audio->pulse_dc;
             audio->pulse_dc += ac / 256;
-            push_sample(audio, (int16_t)(ac / 256));
+            mix_sample(emulator, ac / 256);
         }
         uint32_t low = pulse_overlap(frames * PIT_HZ, scaled, begin, stop);
         audio->pulse_fraction = frames ? low : audio->pulse_fraction + low;
@@ -136,7 +170,7 @@ static void advance_speaker(xxemul *emulator, uint64_t clocks)
                 uint32_t phase = (uint32_t)((start + offset) % speaker->reload);
                 sample = speaker_high(speaker, phase) ? SPEAKER_LEVEL : -SPEAKER_LEVEL;
             }
-            push_sample(audio, sample);
+            mix_sample(emulator, sample);
         }
     }
     audio->sample_fraction = (uint32_t)(scaled % PIT_HZ);

@@ -164,6 +164,7 @@ add_library(xxemul
     src/xxemul_internal.h
     src/xxemul.c
     src/xxemul_audio.c
+    src/xxemul_opl.c
     src/xxemul_cpu.c
     src/xxemul_status.c
     src/xxemul_devices.c
@@ -250,9 +251,6 @@ if(XXEMUL_ENABLE_DEX)
         src/formats/xxemul_apk.c
         src/xxemul_dex_runtime.c)
     target_link_libraries(xxemul PRIVATE xxbyte::xxbyte)
-    if(UNIX)
-        target_link_libraries(xxemul PRIVATE m)
-    endif()
 endif()
 
 if(XXEMUL_ENABLE_DOTNET)
@@ -265,9 +263,6 @@ if(XXEMUL_ENABLE_DOTNET)
         src/xxemul_dotnet_runtime.c
         src/xxemul_dotnet_bcl.c)
     target_link_libraries(xxemul PRIVATE xxbyte::xxbyte)
-    if(UNIX)
-        target_link_libraries(xxemul PRIVATE m)
-    endif()
 endif()
 
 configure_file(cmake/xxemul_config.h.in generated/xxemul/xxemul_config.h @ONLY)
@@ -294,6 +289,10 @@ target_link_libraries(xxemul
         xxfclib::xxfclib
         ${CMAKE_DL_LIBS}
 )
+if(UNIX)
+    # x87 instructions and FM sound use the math library in every configuration.
+    target_link_libraries(xxemul PRIVATE m)
+endif()
 
 if(WIN32 AND XXEMUL_ENABLE_WINDOWS)
     target_link_libraries(xxemul PRIVATE advapi32 bcrypt ole32 oleaut32)

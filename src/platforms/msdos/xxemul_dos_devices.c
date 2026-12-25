@@ -532,10 +532,8 @@ int xxemul_dos_gameport_in(xxemul *emulator, uint16_t port, uint8_t *value)
  * Enough of the DSP to satisfy auto-detection and keep command parsing in sync.
  * The reset handshake (write 1 then 0 to base+6) queues 0xAA on the read-data
  * port, which is how a game confirms a card is present. DSP commands are parsed
- * so data bytes are consumed in step; playback commands are accepted but produce
- * no audio (no DMA/IRQ) -- a game that only probes, queries version, or toggles
- * the speaker proceeds; one that then waits on a DMA-completion IRQ is unchanged
- * from before (it would not have detected a card at all). */
+ * so data bytes are consumed in step. 8-bit PCM, by DMA or written directly,
+ * sets the DAC level that xxemul_audio.c mixes in; ADPCM is timed but silent. */
 
 static void xxemul_dos_sb_push(xxemul_dos_sb *sb, uint8_t byte)
 {
@@ -552,14 +550,16 @@ static void xxemul_dos_sb_reset(xxemul_dos_sb *sb)
     sb->playing = sb->auto_init = 0u;
     sb->irq_pending = 0u;
     sb->clocks_left = 0u;
+    sb->speaker = 0u;
+    sb->dma_output = 0u;
+    sb->dac = 0;
     sb->e2_value = 0xaau;
     sb->e2_count = 0u;
     xxemul_dos_sb_push(sb, 0xaau); /* Reset acknowledge the host polls for. */
 }
 
-/* Start clocking a DMA block of `length` + 1 samples. No audio is produced:
- * only the block's duration is modelled, so its completion IRQ arrives when a
- * real card would raise it. */
+/* Start clocking a DMA block of `length` + 1 samples; its completion IRQ
+ * arrives when a real card would raise it. */
 static void xxemul_dos_sb_start(xxemul_dos_sb *sb, uint16_t length, int auto_init)
 {
     uint64_t divisor = 256u - (sb->time_constant ? sb->time_constant : 0xa5u); /* default about 11 kHz */
@@ -589,9 +589,23 @@ static void xxemul_dos_dma_advance(xxemul_dos_sb *sb, unsigned channel, uint64_t
     }
 }
 
-/* Move every unmasked DMA channel by `bytes` transferred samples. */
-static void xxemul_dos_dma_transfer(xxemul_dos_sb *sb, uint64_t bytes)
+/* Move every unmasked DMA channel by `bytes` transferred samples. The DAC, on
+ * channel 1, takes the last of them. */
+static void xxemul_dos_dma_transfer(xxemul *emulator, uint64_t bytes)
 {
+    xxemul_dos_sb *sb = &emulator->dos_sb;
+    if (sb->dma_output && !(sb->dma_mask & 2u) && (sb->dma_mode[1] & 0x0cu) == 0x08u) {
+        uint64_t left = bytes - 1u;
+        uint16_t offset = sb->dma_address[1];
+        if (left > sb->dma_count[1] && (sb->dma_mode[1] & 0x10u)) {
+            left = (left - sb->dma_count[1] - 1u) % ((uint64_t)sb->dma_base_count[1] + 1u);
+            offset = sb->dma_base_address[1];
+        } else if (left > sb->dma_count[1]) {
+            left = sb->dma_count[1];
+        }
+        const uint32_t address = ((uint32_t)sb->dma_page[1] << 16u) | (uint16_t)(offset + left);
+        if (address < emulator->region_size) sb->dac = (int8_t)(emulator->region_data[address] - 128);
+    }
     for (unsigned channel = 0u; channel < 4u; ++channel) xxemul_dos_dma_advance(sb, channel, bytes);
 }
 
@@ -664,7 +678,7 @@ void xxemul_dos_sb_advance(xxemul *emulator, uint32_t clocks)
         uint64_t per_sample = (256u - (sb->time_constant ? sb->time_constant : 0xa5u)) * UINT64_C(1193182);
         sb->dma_fraction += (uint64_t)clocks * UINT64_C(1000000);
         if (sb->dma_fraction >= per_sample) {
-            xxemul_dos_dma_transfer(sb, sb->dma_fraction / per_sample);
+            xxemul_dos_dma_transfer(emulator, sb->dma_fraction / per_sample);
             sb->dma_fraction %= per_sample;
         }
     }
@@ -693,8 +707,8 @@ static void xxemul_dos_sb_command(xxemul_dos_sb *sb, uint8_t cmd)
         case 0xe0u: sb->need = 1u; break;              /* DSP identification (invert byte). */
         case 0xe2u: sb->need = 1u; break;              /* DMA identification. */
         case 0xe4u: sb->need = 1u; break;              /* Write test register. */
-        case 0x1cu: case 0x90u: xxemul_dos_sb_start(sb, sb->block_length, 1); break; /* Auto-init DMA output. */
-        case 0x91u: xxemul_dos_sb_start(sb, sb->block_length, 0); break;             /* High-speed single-cycle. */
+        case 0x1cu: case 0x90u: sb->dma_output = 1u; xxemul_dos_sb_start(sb, sb->block_length, 1); break; /* Auto-init DMA output. */
+        case 0x91u: sb->dma_output = 1u; xxemul_dos_sb_start(sb, sb->block_length, 0); break;             /* High-speed single-cycle. */
         case 0xd0u: sb->playing = 0u; break;           /* Halt DMA. */
         case 0xd4u: if (sb->clocks_left) sb->playing = 1u; break; /* Continue DMA. */
         case 0xdau: sb->auto_init = 0u; break;         /* Exit auto-init after this block. */
@@ -723,10 +737,13 @@ static void xxemul_dos_sb_data(xxemul_dos_sb *sb, uint8_t byte)
         case 0xe4u: sb->test_reg = sb->data[0]; break;
         case 0x40u: sb->time_constant = sb->data[0]; break;
         case 0x48u: sb->block_length = (uint16_t)(sb->data[0] | ((uint16_t)sb->data[1] << 8u)); break;
+        case 0x10u: sb->dac = (int8_t)(byte - 128); break;
         case 0x14u: case 0x16u: case 0x17u: case 0x80u: /* Single-cycle DMA output or silence: IRQ at the end. */
+            sb->dma_output = sb->command == 0x14u;
+            if (sb->command == 0x80u) sb->dac = 0;
             xxemul_dos_sb_start(sb, (uint16_t)(sb->data[0] | ((uint16_t)sb->data[1] << 8u)), 0);
             break;
-        default: break; /* DAC/rate: accepted, no audio produced. */
+        default: break; /* Rate: accepted. */
     }
     sb->command = sb->need = sb->got = 0u;
 }
@@ -799,9 +816,8 @@ int xxemul_dos_sb_in(xxemul *emulator, uint16_t port, uint8_t *value)
 }
 
 /* ---- AdLib / OPL2 / OPL3 FM synthesizer (base 0x388) ---------------------
- * A register file plus the two timers and the status byte, enough for every
- * AdLib/OPL detection routine and for a sound sink to read the FM channel
- * registers. Timers advance from the PIT clock (xxemul_dos_opl_advance). */
+ * A register file plus the two timers and the status byte; xxemul_opl.c makes
+ * the sound from the registers. Timers advance from the PIT clock (xxemul_dos_opl_advance). */
 
 #define XXEMUL_OPL_TIMER1_CLOCKS 95u   /* 80 us  at 1.19318 MHz PIT. */
 #define XXEMUL_OPL_TIMER2_CLOCKS 382u  /* 320 us at 1.19318 MHz PIT. */
@@ -996,6 +1012,7 @@ int xxemul_dos_opl_out(xxemul *emulator, uint16_t port, uint8_t value)
     {
         uint8_t reg = opl->addr[bank];
         opl->regs[bank][reg] = value;
+        if ((reg & 0xf0u) == 0xb0u) xxemul_dos_audio_opl_written(emulator);
         if (bank == 1 && reg == 0x05u) opl->opl3 = (value & 0x01u) ? 1u : 0u;
         if (bank == 0 && reg == 0x04u) {
             /* Timer control: bit7 resets the IRQ/overflow flags; else start/mask. */

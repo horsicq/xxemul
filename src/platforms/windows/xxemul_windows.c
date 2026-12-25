@@ -1138,6 +1138,7 @@ static void win_thread_restore(xxemul_windows *process, const win_thread_context
 static xxemul_status win_thread_finish_raw(xxemul_windows *process, uint32_t code, xxemul_step_info *info);
 static xxemul_status win_thread_finish(xxemul_windows *process, uint32_t code, xxemul_step_info *info);
 static xxemul_status win_dll_exit(xxemul_windows *process, uint32_t code, xxemul_step_info *info);
+static int win_dll_exit_needed(xxemul_windows *process);
 static void win_thread_end(xxemul_windows *process, size_t slot, uint32_t code);
 static int win_dll_last_thread(xxemul_windows *process);
 static xxemul_status win_critical_initialize(xxemul_windows *process, uint64_t address);
@@ -13204,9 +13205,11 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         /* On a successful managed run, end the process directly with the
          * interpreter's exit code. An IL image may carry a native entry stub
          * (e.g. F# x64, AddressOfEntryPoint != 0) whose return address is not
-         * the process sentinel, so returning through it would fault; a managed
-         * EXE has no native modules whose detach notifications we would skip. */
+         * the process sentinel, so returning through it would fault. With TLS
+         * callbacks, FLS values or real DLLs left, the dispatcher sees a halt
+         * without process_terminated and runs their detach first. */
         if (managed_status == XXEMUL_STATUS_OK) {
+            if (win_dll_exit_needed(process)) return XXEMUL_STATUS_HALTED;
             process->exit_code = (uint32_t)*result;
             process->emulator->exit_code = (uint8_t)*result;
             process->emulator->halted = 1;
@@ -23525,6 +23528,11 @@ int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
     (void)win_store(process, win_current_teb(process) + (word_size == 8u ? 0x68u : 0x34u), 4u, process->last_error);
     if (call_status != XXEMUL_STATUS_OK && call_status != XXEMUL_STATUS_HALTED) {
         *status = call_status;
+        return 1;
+    }
+    if (call_status == XXEMUL_STATUS_HALTED && !process->process_terminated && win_equal(api->module, "mscoree.dll") &&
+        !strcmp(api->name, "_CorExeMain")) {
+        *status = win_dll_exit(process, (uint32_t)value, info);
         return 1;
     }
     if (info != NULL) {

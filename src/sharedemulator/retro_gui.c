@@ -82,7 +82,7 @@ typedef struct retro_settings {
     uint32_t cpu_id; /* cdisasm CPU id from xxemul_cpu_catalog; 0 = the image's default */
     size_t cycles;   /* CPU speed: pacing target in guest instructions/ms; 0 = full speed */
     int adapter;     /* xxemul_video_adapter, or -1 for the machine default (DOS) */
-    int sound;       /* PC speaker sound (DOS) */
+    int sound;       /* PC speaker, AdLib and Sound Blaster (DOS) */
     int ram_kib;     /* Conventional memory in KB (DOS); 0 = the 640 KiB default */
 } retro_settings;
 
@@ -1088,7 +1088,7 @@ static unsigned __stdcall run_worker(void *context)
             paused = ui->paused;
             retro_audio_pause(audio, paused);
         }
-        /* With PC speaker sound off the UI thread runs the guest unpaced by audio. */
+        /* With sound off the UI thread runs the guest unpaced by audio. */
         if (ui->guest && !paused && ui->program.enable_audio) {
             if (ui->state <= GUEST_WAITING) {
                 size_t batch = retro_audio_step_limit(audio, guest_batch(ui, 8192u));
@@ -1539,7 +1539,7 @@ static void settings_save(const retro_window *ui)
 #endif
 
 #ifdef CX_RETRO_DOS
-/* PC speaker sound needs the audio worker (a host audio device). */
+/* Sound needs the audio worker (a host audio device). */
 static int sound_available(const retro_window *ui)
 {
 #ifdef CX_DOS_AUDIO_WORKER
@@ -1674,7 +1674,7 @@ static int options_build(retro_window *ui, retro_options_dialog *dialog, int hid
     y += ROW + GAP;
     if (!options_add(ui, dialog, XXWIDGETS_LABEL, "Sound", (xxwidgets_rect){LEFT, y, WIDTH - 2 * LEFT, TITLE}, NULL)) return 0;
     y += TITLE + 4;
-    if (!options_add(ui, dialog, XXWIDGETS_CHECKBOX, "PC speaker sound", (xxwidgets_rect){INDENT, y, WIDTH - LEFT - INDENT, ROW}, &dialog->sound_check) ||
+    if (!options_add(ui, dialog, XXWIDGETS_CHECKBOX, "Sound", (xxwidgets_rect){INDENT, y, WIDTH - LEFT - INDENT, ROW}, &dialog->sound_check) ||
         xxwidgets_widget_set_value(dialog->sound_check, dialog->sound) != XXWIDGETS_OK) return 0;
     xxwidgets_widget_set_enabled(dialog->sound_check, sound_available(ui));
     y += ROW + GAP;
@@ -1843,7 +1843,7 @@ static int smoke_check_options(retro_window *ui)
             fprintf(stderr, "  CPU speed: %s\n", cycles_labels[dialog.cycles_index]);
 #ifdef CX_RETRO_DOS
             for (int i = 0; i < ADAPTER_COUNT; ++i) fprintf(stderr, "  Adapter %s%s\n", i == dialog.adapter_index ? "* " : "  ", adapter_names[i]);
-            fprintf(stderr, "  PC speaker sound: %s%s\n", dialog.sound ? "on" : "off", sound_available(ui) ? "" : " (no audio device in a smoke test)");
+            fprintf(stderr, "  Sound: %s%s\n", dialog.sound ? "on" : "off", sound_available(ui) ? "" : " (no audio device in a smoke test)");
             fprintf(stderr, "  Conventional memory: %s\n", ram_labels[dialog.ram_index]);
 #endif
         }
