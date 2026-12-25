@@ -195,6 +195,9 @@ typedef struct retro_window {
 #endif
     guest_result state, shown_state;
     size_t remaining;
+    uint64_t speed_accum; /* instructions since the last speed sample */
+    uint64_t speed_ms;    /* time of the last speed sample */
+    uint64_t speed_ips;   /* last computed instructions/second */
     uint32_t *pixels;
     size_t pixel_capacity;
     uint64_t displayed_generation;
@@ -269,17 +272,35 @@ static void status(retro_window *ui, const char *text)
 
 static void display_input(xxwidgets_widget *widget, const xxwidgets_display_input *input, void *context);
 
+/* Human-readable instructions/second suffix, empty when idle. */
+static void format_ips(char *buf, size_t size, uint64_t ips)
+{
+    if (ips >= 1000000000ull) snprintf(buf, size, "  (%.1fG instr/s)", (double)ips / 1e9);
+    else if (ips >= 1000000ull) snprintf(buf, size, "  (%.1fM instr/s)", (double)ips / 1e6);
+    else if (ips >= 1000ull) snprintf(buf, size, "  (%.0fK instr/s)", (double)ips / 1e3);
+    else if (ips) snprintf(buf, size, "  (%llu instr/s)", (unsigned long long)ips);
+    else buf[0] = '\0';
+}
+
 static void running_status(retro_window *ui)
 {
+    char ips[48];
+    format_ips(ips, sizeof(ips), ui->speed_ips);
     if (xxwidgets_display_is_captured(ui->canvas)) {
-        char text[96];
-        snprintf(text, sizeof(text), "Input captured. Press %s to release.",
-                 ui->options->host_key_name ? ui->options->host_key_name : "Right Ctrl");
+        char text[160];
+        snprintf(text, sizeof(text), "Input captured. Press %s to release.%s",
+                 ui->options->host_key_name ? ui->options->host_key_name : "Right Ctrl", ips);
         status(ui, text);
     } else if (xxemul_devices_get_caps(ui->devices) & XXEMUL_DEVICE_KEYBOARD) {
-        status(ui, ui->shown_state == GUEST_WAITING ? "Waiting for input. Click the display to type." : "Running. Click the display to capture input.");
+        char line[160];
+        snprintf(line, sizeof(line), "%s%s",
+                 ui->shown_state == GUEST_WAITING ? "Waiting for input. Click the display to type."
+                                                  : "Running. Click the display to capture input.", ips);
+        status(ui, line);
     } else {
-        status(ui, "Running");
+        char line[64];
+        snprintf(line, sizeof(line), "Running%s", ips);
+        status(ui, line);
     }
 }
 
@@ -1142,6 +1163,7 @@ static uint64_t advance_guest(retro_window *ui, size_t batch)
     ui->state = retro_trace_run(&ui->trace, ui->guest, batch, &executed);
     if (executed || ui->screen.dirty || old != ui->state) ui->dirty = 1;
     if (ui->remaining) ui->remaining -= (size_t)executed;
+    ui->speed_accum += executed;
     if (ui->state <= GUEST_WAITING && ui->options->max_steps && !ui->remaining) {
         ui->state = GUEST_FAILED;
         ui->limit_reached = 1;
@@ -2690,6 +2712,20 @@ int retro_gui_run(const retro_options *options)
         retro_audio_pause(ui.audio, ui.paused);
 #endif
         update_guest_status(&ui);
+        {
+            /* Refresh the instructions/second readout about twice a second. */
+            uint64_t speed_now = retro_gui_now_ms();
+            if (!ui.speed_ms) ui.speed_ms = speed_now;
+            else if (speed_now - ui.speed_ms >= 500u) {
+                guest_lock(&ui);
+                uint64_t did = ui.speed_accum;
+                ui.speed_accum = 0u;
+                guest_unlock(&ui);
+                ui.speed_ips = did * 1000u / (speed_now - ui.speed_ms);
+                ui.speed_ms = speed_now;
+                if (ui.guest && ui.shown_state <= GUEST_WAITING) running_status(&ui);
+            }
+        }
         if (ui.disasm_close) disasm_close(&ui);
         if (ui.disasm) {
             if (ui.disasm_refresh) disasm_refresh(&ui);

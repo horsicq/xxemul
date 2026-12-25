@@ -371,6 +371,8 @@ int retro_terminal_run(const retro_options *options)
     char error[512] = {0};
     size_t remaining = options->max_steps;
     int eof = 0, stopped = 0, result = 2;
+    uint64_t total_instr = 0u;
+    uint64_t speed_start_ms = 0u;
 #ifdef CX_RETRO_SAVE_STATE
     int state_ready = 0; /* the guest holds a machine worth saving (not a failed --load-state) */
 #endif
@@ -472,6 +474,7 @@ int retro_terminal_run(const retro_options *options)
     size_t pace_budget = options->cycles ? options->cycles * pace_slice_ms : 0u;
     uint64_t run_start_ms = options->max_ms ? retro_now_ms() : 0u;
     uint64_t autokey_next_ms = options->autokey_ms ? retro_now_ms() + options->autokey_ms : 0u;
+    speed_start_ms = retro_now_ms();
     unsigned autokey_toggle = 0u;
 #if defined(CX_NATIVE_WINDOWS) || defined(CX_RETRO_UNIVERSAL)
     int files_dropped = 0;
@@ -574,6 +577,7 @@ int retro_terminal_run(const retro_options *options)
         if (options->cycles && pace_budget && pace_budget < batch) batch = pace_budget;
         uint64_t executed = 0;
         state = retro_trace_run(&trace, guest, batch, &executed);
+        total_instr += executed;
         if (options->cycles) pace_budget -= executed < pace_budget ? (size_t)executed : pace_budget;
 #ifdef CX_RETRO_DOS
         if (wav) {
@@ -674,6 +678,13 @@ int retro_terminal_run(const retro_options *options)
 #endif
 
 done:
+    {
+        uint64_t elapsed = speed_start_ms ? retro_now_ms() - speed_start_ms : 0u;
+        if (total_instr && elapsed)
+            fprintf(stderr, "%s: %llu instructions in %.1fs (%.0f instr/s)\n",
+                    CX_RETRO_NAME, (unsigned long long)total_instr, (double)elapsed / 1000.0,
+                    (double)total_instr * 1000.0 / (double)elapsed);
+    }
 #if defined(CX_RETRO_TUI) && defined(CX_NATIVE_OS2)
     xxemul_devices_destroy(vio_devices);
 #endif
