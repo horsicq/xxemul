@@ -3519,6 +3519,38 @@ static xxemul_status xxemul_mmx_execute(xxemul *e, const cdisasm_x86_instruction
     if (!xxemul_mmx_register(dest) || dest->size != 8u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     a = xxemul_mmx_bits(e, dest->reg - CDISASM_X86_REG_MM0);
     switch (insn->name_id) {
+        case CDISASM_X86_NAME_PSLLW:
+        case CDISASM_X86_NAME_PSLLD:
+        case CDISASM_X86_NAME_PSLLQ:
+            if (src->type == CDISASM_OPERAND_IMMEDIATE) b = src->imm & 255u;
+            else {
+                status = xxemul_mmx_read(e, insn, src, next_ip, 8u, &b, fault);
+                if (status != XXEMUL_STATUS_OK) return status;
+            }
+            width = insn->name_id == CDISASM_X86_NAME_PSLLQ ? 64u : insn->name_id == CDISASM_X86_NAME_PSLLD ? 32u : 16u;
+            for (i = 0; b < width && i < 64u; i += width) {
+                const uint64_t mask = UINT64_MAX >> (64u - width);
+                result |= ((((a >> i) & mask) << (unsigned)b) & mask) << i;
+            }
+            break;
+        case CDISASM_X86_NAME_POR:
+        case CDISASM_X86_NAME_PAND:
+        case CDISASM_X86_NAME_PANDN:
+        case CDISASM_X86_NAME_PADDQ:
+        case CDISASM_X86_NAME_PSUBQ:
+        case CDISASM_X86_NAME_PMULUDQ:
+        case CDISASM_X86_NAME_PUNPCKHDQ:
+            status = xxemul_mmx_read(e, insn, src, next_ip, 8u, &b, fault);
+            if (status != XXEMUL_STATUS_OK) return status;
+            result = insn->name_id == CDISASM_X86_NAME_POR ? a | b : insn->name_id == CDISASM_X86_NAME_PAND ? a & b : insn->name_id == CDISASM_X86_NAME_PANDN ? ~a & b :
+                     insn->name_id == CDISASM_X86_NAME_PADDQ ? a + b : insn->name_id == CDISASM_X86_NAME_PSUBQ ? a - b :
+                     insn->name_id == CDISASM_X86_NAME_PMULUDQ ? (a & UINT32_MAX) * (b & UINT32_MAX) : (a >> 32) | (b & ~(uint64_t)UINT32_MAX);
+            break;
+        case CDISASM_X86_NAME_PUNPCKLDQ:
+            status = xxemul_mmx_read(e, insn, src, next_ip, src->size, &b, fault);
+            if (status != XXEMUL_STATUS_OK) return status;
+            result = (a & UINT32_MAX) | b << 32;
+            break;
         case CDISASM_X86_NAME_PSRLW:
         case CDISASM_X86_NAME_PSRLQ:
         case CDISASM_X86_NAME_PSRAW:

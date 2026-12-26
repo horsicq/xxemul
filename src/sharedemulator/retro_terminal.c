@@ -366,6 +366,33 @@ static int save_screenshot(guest_machine *guest, const char *path)
 }
 #endif
 
+/* Human-readable instructions/second, e.g. "1.7M instr/s". */
+static void retro_format_ips(char *buffer, size_t size, uint64_t ips)
+{
+    if (ips >= 1000000000ull) snprintf(buffer, size, "%.1fG instr/s", (double)ips / 1e9);
+    else if (ips >= 1000000ull) snprintf(buffer, size, "%.1fM instr/s", (double)ips / 1e6);
+    else if (ips >= 1000ull) snprintf(buffer, size, "%.0fK instr/s", (double)ips / 1e3);
+    else snprintf(buffer, size, "%llu instr/s", (unsigned long long)ips);
+}
+
+#ifndef CX_RETRO_TUI
+/* The plain console streams the guest's own output, so the live speed goes in
+ * the terminal title, where it does not disturb that stream. */
+static void retro_set_title(const char *text)
+{
+#ifdef _WIN32
+    SetConsoleTitleA(text);
+#else
+    if (TERMINAL_ISATTY(1)) {
+        fputs("\033]0;", stdout);
+        fputs(text, stdout);
+        fputs("\a", stdout);
+        fflush(stdout);
+    }
+#endif
+}
+#endif
+
 int retro_terminal_run(const retro_options *options)
 {
     char error[512] = {0};
@@ -373,6 +400,7 @@ int retro_terminal_run(const retro_options *options)
     int eof = 0, stopped = 0, result = 2;
     uint64_t total_instr = 0u;
     uint64_t speed_start_ms = 0u;
+    uint64_t live_accum = 0u, live_ms = 0u, live_ips = 0u;
 #ifdef CX_RETRO_SAVE_STATE
     int state_ready = 0; /* the guest holds a machine worth saving (not a failed --load-state) */
 #endif
@@ -578,6 +606,7 @@ int retro_terminal_run(const retro_options *options)
         uint64_t executed = 0;
         state = retro_trace_run(&trace, guest, batch, &executed);
         total_instr += executed;
+        live_accum += executed;
         if (options->cycles) pace_budget -= executed < pace_budget ? (size_t)executed : pace_budget;
 #ifdef CX_RETRO_DOS
         if (wav) {
@@ -600,6 +629,25 @@ int retro_terminal_run(const retro_options *options)
                 break;
             }
         }
+        int speed_tick = 0;
+        {
+            uint64_t speed_now = retro_now_ms();
+            if (!live_ms) live_ms = speed_now;
+            else if (speed_now - live_ms >= 500u) {
+                live_ips = live_accum * 1000u / (speed_now - live_ms);
+                live_accum = 0u;
+                live_ms = speed_now;
+                speed_tick = 1;
+            }
+        }
+#ifndef CX_RETRO_TUI
+        if (speed_tick) {
+            char ips[32], title[96];
+            retro_format_ips(ips, sizeof(ips), live_ips);
+            snprintf(title, sizeof(title), CX_RETRO_NAME " - %s", ips);
+            retro_set_title(title);
+        }
+#endif
 #ifdef CX_RETRO_TUI
         if (display) {
             int redraw = screen.dirty;
@@ -626,7 +674,10 @@ int retro_terminal_run(const retro_options *options)
                 }
             }
 #endif
-            if (redraw) draw(visible, CX_RETRO_NAME "   Ctrl+] Close");
+            char tui_ips[32], tui_status[96];
+            retro_format_ips(tui_ips, sizeof(tui_ips), live_ips);
+            snprintf(tui_status, sizeof(tui_status), CX_RETRO_NAME "   Ctrl+] Close   %s", tui_ips);
+            if (redraw || speed_tick) draw(visible, tui_status);
             screen.dirty = 0;
         }
 #endif

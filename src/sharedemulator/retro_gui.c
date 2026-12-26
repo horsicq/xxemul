@@ -53,7 +53,7 @@
 /* Toolbar/menu action IDs. Menu activations arrive as XXWIDGETS_EVENT_SHORTCUT
  * with value=action, the same path the toolbar buttons and keyboard shortcuts
  * use, so one handler serves all three. */
-enum { OPEN = 1, RESTART, PAUSE, DISASSEMBLY, TRACE, MOUNT, QUIT, OPTIONS, FULLSCREEN, SAVE_STATE, LOAD_STATE, SCREENSHOT, MOUNT_FOLDER, SHORTCUTS };
+enum { OPEN = 1, RESTART, PAUSE, DISASSEMBLY, TRACE, MOUNT, QUIT, OPTIONS, FULLSCREEN, SAVE_STATE, LOAD_STATE, SCREENSHOT, MOUNT_FOLDER, SHORTCUTS, OPEN_ARGS, VOLUME_UP, VOLUME_DOWN, MUTE };
 #define RETRO_RECENT_MAX 8u
 #define RETRO_RECENT_ACTION_BASE 100 /* recent slot i -> this + i */
 
@@ -67,6 +67,7 @@ typedef struct retro_command {
 
 static const retro_command commands[] = {
     {"File", "Open...", "open", "Ctrl+Alt+O", OPEN, 0},
+    {"File", "Open with Arguments...", "open_args", "Ctrl+Alt+A", OPEN_ARGS, 0},
 #ifdef CX_RETRO_RECENT
 #define RETRO_RECENT_COMMAND(n) {"File", "Recent File " #n, "recent" #n, "Ctrl+Alt+" #n, RETRO_RECENT_ACTION_BASE + n - 1, 0}
     RETRO_RECENT_COMMAND(1), RETRO_RECENT_COMMAND(2), RETRO_RECENT_COMMAND(3), RETRO_RECENT_COMMAND(4),
@@ -87,6 +88,9 @@ static const retro_command commands[] = {
     {"File", "Exit", "exit", "Ctrl+Alt+Q", QUIT, 1},
     {"Emulation", "Restart", "restart", "Ctrl+Alt+R", RESTART, 0},
     {"Emulation", "Pause", "pause", "Ctrl+Alt+P", PAUSE, 0},
+    {"Audio", "Volume Up", "volume_up", "Ctrl+Alt+U", VOLUME_UP, 0},
+    {"Audio", "Volume Down", "volume_down", "Ctrl+Alt+J", VOLUME_DOWN, 0},
+    {"Audio", "Mute", "mute", "Ctrl+Alt+0", MUTE, 0},
     {"Tools", "Disassembly", "disassembly", "Ctrl+Alt+D", DISASSEMBLY, 0},
     {"Tools", "Trace", "trace", "Ctrl+Alt+T", TRACE, 0},
     {"Tools", "Options...", "options", "Ctrl+Alt+G", OPTIONS, 1},
@@ -132,6 +136,8 @@ typedef struct retro_settings {
     int adapter;     /* xxemul_video_adapter, or -1 for the machine default (DOS) */
     int sound;       /* PC speaker, AdLib and Sound Blaster (DOS) */
     int ram_kib;     /* Conventional memory in KB (DOS); 0 = the 640 KiB default */
+    int volume;      /* host playback level 0..100 */
+    int muted;       /* nonzero mutes host playback */
 } retro_settings;
 
 /* The modal Options or Mount Folder window while it is open. Options has a CPU
@@ -146,11 +152,13 @@ typedef struct retro_options_dialog {
     size_t cpu_count;
     int cpu_index, cycles_index, adapter_index, sound, ram_index; /* the values shown when it opened */
     int done, accepted;
+    xxwidgets_widget *browse, *note; /* Browse button + note label, shared by dialogs */
+    xxwidgets_widget *run_prog_edit, *run_args_edit; /* Open with Arguments */
+    int browsing; /* Browse was clicked */
 #ifdef CX_HAS_FOLDER_MOUNTS
-    xxwidgets_widget *folder_edit, *browse, *drive_combo, *note; /* Mount Folder */
+    xxwidgets_widget *folder_edit, *drive_combo; /* Mount Folder */
     size_t slots[GUEST_MOUNT_SLOTS]; /* the free guest drives, as listed in drive_combo */
     size_t slot_count;
-    int browsing; /* Browse was clicked */
 #endif
 } retro_options_dialog;
 
@@ -242,6 +250,21 @@ static void place(retro_window *ui)
 {
     int width, height;
     if (xxwidgets_window_get_client_size(ui->window, &width, &height) != XXWIDGETS_OK) return;
+    /* Fullscreen: no toolbar, no status bar, no menu (set elsewhere); just the
+     * display filling the whole window. */
+    int chrome = !ui->fullscreen;
+    xxwidgets_widget_set_visible(ui->open, chrome);
+    xxwidgets_widget_set_visible(ui->restart, chrome);
+    xxwidgets_widget_set_visible(ui->pause, chrome);
+    xxwidgets_widget_set_visible(ui->disasm_button, chrome);
+    xxwidgets_widget_set_visible(ui->trace_button, chrome);
+    if (ui->args_label) xxwidgets_widget_set_visible(ui->args_label, chrome);
+    if (ui->args_edit) xxwidgets_widget_set_visible(ui->args_edit, chrome);
+    xxwidgets_widget_set_visible(ui->status, chrome);
+    if (ui->fullscreen) {
+        xxwidgets_widget_set_frame(ui->canvas, (xxwidgets_rect){0, 0, width, height});
+        return;
+    }
     /* One toolbar row, laid out left to right so nothing overlaps; the Args
      * field fills whatever width is left and grows when the window is widened. */
     int x = MARGIN, y = 8, h = 26;
@@ -449,6 +472,7 @@ static void start_guest(retro_window *ui, char *path, char *directory)
         int sound = 0;
 #ifdef CX_UI_AUDIO
         if (!ui->audio) ui->audio = retro_audio_create();
+        if (ui->audio) retro_audio_set_volume(ui->audio, ui->settings.volume, ui->settings.muted);
         retro_audio_drop(ui->audio);
         sound = ui->audio != NULL;
 #endif
@@ -581,6 +605,10 @@ static void recent_add(retro_window *ui, const char *path)
  * existing XXWIDGETS_EVENT_SHORTCUT handler. Item enables mirror the toolbar. */
 static int rebuild_menu(retro_window *ui)
 {
+    if (ui->fullscreen) { /* no menu bar in fullscreen */
+        ui->menu_dirty = 0;
+        return xxwidgets_window_set_menu(ui->window, NULL, 0) == XXWIDGETS_OK;
+    }
     xxwidgets_menu_item items[COMMAND_COUNT + RETRO_RECENT_MAX + 8];
     const char *submenus[COMMAND_COUNT + RETRO_RECENT_MAX + 8];
     char *labels[COMMAND_COUNT + RETRO_RECENT_MAX + 8]; /* "Open...\tCtrl+Alt+O" */
@@ -771,9 +799,7 @@ static void dispatch(xxwidgets_app *app, const xxwidgets_event *event, void *con
         if (event->type == XXWIDGETS_EVENT_CLOSE && event->widget == dialog->window) dialog->done = 1;
         else if (event->type == XXWIDGETS_EVENT_CLICK && event->widget == dialog->ok) dialog->done = dialog->accepted = 1;
         else if (event->type == XXWIDGETS_EVENT_CLICK && event->widget == dialog->cancel) dialog->done = 1;
-#ifdef CX_HAS_FOLDER_MOUNTS
         else if (event->type == XXWIDGETS_EVENT_CLICK && dialog->browse && event->widget == dialog->browse) dialog->browsing = 1;
-#endif
         return;
     }
     if (event->type == XXWIDGETS_EVENT_CLOSE && event->widget == ui->window) {
@@ -1429,6 +1455,7 @@ static unsigned __stdcall run_worker(void *context)
             paused = ui->paused;
             retro_audio_pause(audio, paused);
         }
+        retro_audio_set_volume(audio, ui->settings.volume, ui->settings.muted);
         /* With sound off the UI thread runs the guest unpaced by audio. */
         if (ui->guest && !paused && ui->program.enable_audio) {
             if (ui->state <= GUEST_WAITING) {
@@ -1834,6 +1861,12 @@ static void settings_parse(retro_settings *settings, const char *text)
             unsigned long value = strtoul(text + 7, &end, 10);
             if (end != text + 7 && !*end) settings->cycles = (size_t)value;
         }
+    } else if (!strncmp(text, "volume=", 7)) {
+        char *vend = NULL;
+        long vvalue = strtol(text + 7, &vend, 10);
+        if (vend != text + 7 && !*vend && vvalue >= 0 && vvalue <= 100) settings->volume = (int)vvalue;
+    } else if (!strncmp(text, "muted=", 6)) {
+        if ((text[6] == '0' || text[6] == '1') && !text[7]) settings->muted = text[6] - '0';
 #ifdef CX_RETRO_DOS
     } else if (!strncmp(text, "ram=", 4)) {
         char *end = NULL;
@@ -1874,6 +1907,8 @@ static void settings_save(const retro_window *ui)
     if (!file) return;
     if (ui->settings.cpu_id) fprintf(file, "cpu=%lu\n", (unsigned long)ui->settings.cpu_id);
     fprintf(file, "cycles=%zu\n", ui->settings.cycles);
+    fprintf(file, "volume=%d\n", ui->settings.volume);
+    fprintf(file, "muted=%d\n", ui->settings.muted != 0);
 #ifdef CX_RETRO_DOS
     if (adapter_index(ui->settings.adapter) >= 0) fprintf(file, "adapter=%s\n", adapter_names[adapter_index(ui->settings.adapter)]);
     fprintf(file, "sound=%d\n", ui->settings.sound != 0);
@@ -1882,6 +1917,29 @@ static void settings_save(const retro_window *ui)
     fclose(file);
 }
 #endif
+
+/* Volume Up / Down / Mute from the Audio menu. The level is kept for every
+ * emulator; it reaches the host mixer only where audio output exists. */
+static void adjust_volume(retro_window *ui, int action)
+{
+    char text[64];
+    if (action == MUTE) {
+        ui->settings.muted = !ui->settings.muted;
+    } else {
+        int level = ui->settings.volume + (action == VOLUME_UP ? 10 : -10);
+        ui->settings.volume = level < 0 ? 0 : level > 100 ? 100 : level;
+        ui->settings.muted = 0; /* changing the level unmutes */
+    }
+#ifdef CX_UI_AUDIO
+    if (ui->audio) retro_audio_set_volume(ui->audio, ui->settings.volume, ui->settings.muted);
+#endif
+    if (ui->settings.muted) snprintf(text, sizeof(text), "Sound muted");
+    else snprintf(text, sizeof(text), "Volume %d%%", ui->settings.volume);
+    status(ui, text);
+#ifdef CX_RETRO_RECENT
+    if (!ui->options->smoke) settings_save(ui);
+#endif
+}
 
 #ifdef CX_RETRO_DOS
 /* Sound needs the audio worker (a host audio device). */
@@ -2461,9 +2519,120 @@ static int smoke_check_shortcuts(retro_window *ui)
     return okay;
 }
 
+/* Build the Open with Arguments window: a program field with a Browse button,
+ * an arguments field, a note, then Start / Cancel. Prefilled with the current
+ * program and the toolbar Args field so the choice carries over. */
+static int open_args_build(retro_window *ui, retro_options_dialog *dialog, int hidden)
+{
+    enum { WIDTH = 560, LEFT = 16, FIELD = 100, ROW = 26, TITLE = 20, GAP = 14, BUTTON = 92 };
+    char args[1024] = {0};
+    int y = 16;
+    xxwidgets_app_set_create_hidden(ui->app, hidden);
+    xxwidgets_status created = xxwidgets_widget_create(ui->app, NULL, XXWIDGETS_WINDOW, CX_RETRO_NAME " - Open with Arguments",
+                                                       (xxwidgets_rect){8, 5, 64, 10}, &dialog->window);
+    xxwidgets_app_set_create_hidden(ui->app, 0);
+    if (created != XXWIDGETS_OK) return 0;
+    if (!options_add(ui, dialog, XXWIDGETS_LABEL, "Program:", (xxwidgets_rect){LEFT, y, FIELD - LEFT - 8, ROW}, NULL) ||
+        !options_add(ui, dialog, XXWIDGETS_EDIT, ui->program.path ? ui->program.path : "",
+                     (xxwidgets_rect){FIELD, y, WIDTH - FIELD - LEFT - BUTTON - 8, ROW}, &dialog->run_prog_edit) ||
+        !options_add(ui, dialog, XXWIDGETS_BUTTON, "Browse...", (xxwidgets_rect){WIDTH - LEFT - BUTTON, y, BUTTON, ROW}, &dialog->browse))
+        return 0;
+    y += ROW + GAP;
+    if (ui->args_edit) (void)xxwidgets_widget_get_text(ui->args_edit, args, sizeof(args), NULL);
+    if (!options_add(ui, dialog, XXWIDGETS_LABEL, "Arguments:", (xxwidgets_rect){LEFT, y, FIELD - LEFT - 8, ROW}, NULL) ||
+        !options_add(ui, dialog, XXWIDGETS_EDIT, args, (xxwidgets_rect){FIELD, y, WIDTH - FIELD - LEFT - 8, ROW}, &dialog->run_args_edit))
+        return 0;
+    y += ROW + GAP;
+    if (!options_add(ui, dialog, XXWIDGETS_LABEL, "Choose a program and optional command-line arguments, then Start.",
+                     (xxwidgets_rect){LEFT, y, WIDTH - 2 * LEFT, TITLE}, &dialog->note))
+        return 0;
+    y += TITLE + GAP;
+    if (!options_add(ui, dialog, XXWIDGETS_BUTTON, "Start", (xxwidgets_rect){WIDTH - LEFT - 2 * BUTTON - 8, y, BUTTON, ROW}, &dialog->ok) ||
+        !options_add(ui, dialog, XXWIDGETS_BUTTON, "Cancel", (xxwidgets_rect){WIDTH - LEFT - BUTTON, y, BUTTON, ROW}, &dialog->cancel))
+        return 0;
+    y += ROW + 14;
+    return xxwidgets_window_set_minimum_frame(dialog->window, WIDTH, y) == XXWIDGETS_OK &&
+           xxwidgets_widget_set_frame(dialog->window, (xxwidgets_rect){0, 0, WIDTH, y}) == XXWIDGETS_OK;
+}
+
+/* File > Open with Arguments...: modal over the emulator window. Start runs the
+ * chosen program with the typed arguments, reusing the toolbar Args field so the
+ * existing argv plumbing is shared. */
+static void open_args_dialog(retro_window *ui)
+{
+    retro_options_dialog dialog = {0};
+    char *path = NULL;
+    int modal = 0, ok;
+    release_input(ui);
+    ui->dialog = &dialog;
+    ok = open_args_build(ui, &dialog, 0) &&
+         (modal = xxwidgets_window_set_modality(dialog.window, ui->window, XXWIDGETS_WINDOW_MODAL) == XXWIDGETS_OK);
+    if (ok) (void)xxwidgets_widget_focus(dialog.run_prog_edit);
+    while (ok && !dialog.done) {
+        ok = xxwidgets_app_poll(ui->app, 30) == XXWIDGETS_OK;
+        if (ok) (void)refresh(ui); /* the guest display stays live behind the dialog */
+        if (ok && dialog.browsing) {
+            char current[4096] = {0}, *chosen = NULL;
+            size_t required = 0;
+            int accepted = 0;
+            dialog.browsing = 0;
+            (void)xxwidgets_widget_get_text(dialog.run_prog_edit, current, sizeof(current), &required);
+            if (xxwidgets_file_dialog(dialog.window, XXWIDGETS_FILE_DIALOG_OPEN, "Choose a program",
+                                      current[0] ? current : NULL, &chosen, &accepted) == XXWIDGETS_OK && accepted)
+                (void)xxwidgets_widget_set_text(dialog.run_prog_edit, chosen);
+            free(chosen);
+        }
+        if (ok && dialog.accepted) {
+            char prog[4096] = {0}, args[1024] = {0}, *start = prog;
+            size_t length;
+            (void)xxwidgets_widget_get_text(dialog.run_prog_edit, prog, sizeof(prog), NULL);
+            while (*start == ' ' || *start == '\t') ++start;
+            length = strlen(start);
+            while (length && (start[length - 1] == ' ' || start[length - 1] == '\t' || start[length - 1] == '\r' || start[length - 1] == '\n'))
+                start[--length] = '\0';
+            if (!length) {
+                dialog.done = dialog.accepted = 0;
+                (void)xxwidgets_widget_set_text(dialog.note, "Enter a program to run.");
+                (void)xxwidgets_widget_focus(dialog.run_prog_edit);
+            } else {
+                (void)xxwidgets_widget_get_text(dialog.run_args_edit, args, sizeof(args), NULL);
+                if (ui->args_edit) (void)xxwidgets_widget_set_text(ui->args_edit, args);
+                path = malloc(length + 1u);
+                if (path) memcpy(path, start, length + 1u);
+            }
+        }
+    }
+    options_destroy(ui, &dialog, modal);
+    if (ok && path) open_program(ui, path); /* takes ownership of path */
+    else free(path);
+    if (!ok) status(ui, "Cannot show the Open with Arguments window");
+}
+
+/* Smoke test: the Open with Arguments controls sit inside the window and apart,
+ * and both fields accept text. It does not start a guest. */
+static int smoke_check_open_args(retro_window *ui)
+{
+    retro_options_dialog dialog = {0};
+    xxwidgets_rect frames[OPTIONS_MAX_CONTROLS];
+    int modal = 0, cw = 0, ch = 0, ok;
+    ui->dialog = &dialog;
+    ok = open_args_build(ui, &dialog, 1) &&
+         (modal = xxwidgets_window_set_modality(dialog.window, ui->window, XXWIDGETS_WINDOW_MODAL) == XXWIDGETS_OK) &&
+         xxwidgets_app_poll(ui->app, 0) == XXWIDGETS_OK && !dialog.done &&
+         xxwidgets_window_get_client_size(dialog.window, &cw, &ch) == XXWIDGETS_OK;
+    for (size_t i = 0; ok && i < dialog.control_count; ++i) ok = smoke_frame(dialog.controls[i], cw, ch, &frames[i]);
+    for (size_t i = 0; ok && i < dialog.control_count; ++i)
+        for (size_t j = i + 1; ok && j < dialog.control_count; ++j) ok = !smoke_overlap(frames[i], frames[j]);
+    ok = ok && xxwidgets_widget_set_text(dialog.run_prog_edit, "C:\\SAMPLE.EXE") == XXWIDGETS_OK &&
+         xxwidgets_widget_set_text(dialog.run_args_edit, "-x 1") == XXWIDGETS_OK;
+    options_destroy(ui, &dialog, modal);
+    return ok;
+}
+
 int retro_gui_run(const retro_options *options)
 {
     retro_window ui = {0};
+    ui.settings.volume = 100;
 #ifdef CX_RETRO_SAVE_STATE
     int state_ready = 0; /* --save-state must not overwrite a state that --load-state failed to restore */
 #endif
@@ -2592,6 +2761,11 @@ int retro_gui_run(const retro_options *options)
         ui.result = 2;
         ui.closed = 1;
     }
+    if (options->smoke && !ui.closed && !smoke_check_open_args(&ui)) {
+        fputs(CX_RETRO_NAME ": the Open with Arguments dialog failed its smoke check\n", stderr);
+        ui.result = 2;
+        ui.closed = 1;
+    }
 #ifdef CX_HAS_FOLDER_MOUNTS
     if (options->smoke && !ui.closed && !smoke_check_mount_folder(&ui)) {
         fputs(CX_RETRO_NAME ": the Mount Folder dialog failed its smoke check\n", stderr);
@@ -2640,8 +2814,10 @@ int retro_gui_run(const retro_options *options)
 #endif
             if (ui.menu_dirty) rebuild_menu(&ui);
             if (action == OPEN) choose_file(&ui);
+            if (action == OPEN_ARGS) open_args_dialog(&ui);
             if (action == RESTART) start_guest(&ui, NULL, NULL);
             if (action == PAUSE) toggle_pause(&ui);
+            if (action == VOLUME_UP || action == VOLUME_DOWN || action == MUTE) adjust_volume(&ui, action);
             if (action == DISASSEMBLY && !disasm_open(&ui)) status(&ui, "Cannot open the Disassembly window");
             if (action == TRACE) toggle_trace(&ui);
             if (action == QUIT) ui.closed = 1;
@@ -2655,7 +2831,8 @@ int retro_gui_run(const retro_options *options)
                 int want = !ui.fullscreen;
                 if (xxwidgets_window_set_fullscreen(ui.window, want) == XXWIDGETS_OK) {
                     ui.fullscreen = want;
-                    ui.menu_dirty = 1; /* refresh the View menu label */
+                    (void)rebuild_menu(&ui); /* hide the menu bar, or restore it */
+                    place(&ui);              /* hide/show chrome, resize the display */
                 } else {
                     status(&ui, "Fullscreen is not available on this backend");
                 }

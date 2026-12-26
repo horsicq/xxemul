@@ -39,6 +39,8 @@ struct retro_audio {
     int com_initialized;
     int started;
     int paused;
+    int volume; /* 0..100 host playback level */
+    int muted;
 };
 
 static void release_device(retro_audio *audio)
@@ -97,6 +99,7 @@ retro_audio *retro_audio_create(void)
 {
     retro_audio *audio = calloc(1, sizeof(*audio));
     if (!audio) return NULL;
+    audio->volume = 100;
     HRESULT result = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     audio->com_initialized = SUCCEEDED(result);
     if ((FAILED(result) && result != RPC_E_CHANGED_MODE) || !open_device(audio)) {
@@ -159,6 +162,13 @@ void retro_audio_pump(retro_audio *audio, guest_machine *guest, int guest_finish
             audio->pending_frames = (UINT32)guest_audio_read(guest, audio->pending, request);
             audio->pending_offset = 0;
             if (!audio->pending_frames) break;
+            {
+                int level = audio->muted ? 0 : audio->volume;
+                if (level != 100) {
+                    UINT32 i, count = audio->pending_frames;
+                    for (i = 0; i < count; ++i) audio->pending[i] = (int16_t)((int)audio->pending[i] * level / 100);
+                }
+            }
         }
         UINT32 frames = audio->pending_frames < available ? audio->pending_frames : available;
         BYTE *buffer;
@@ -223,6 +233,13 @@ void retro_audio_destroy(retro_audio *audio)
     if (audio->com_initialized) CoUninitialize();
     free(audio);
 }
+
+void retro_audio_set_volume(retro_audio *audio, int volume, int muted)
+{
+    if (!audio) return;
+    audio->volume = volume < 0 ? 0 : volume > 100 ? 100 : volume;
+    audio->muted = muted ? 1 : 0;
+}
 #else
 retro_audio *retro_audio_create(void)
 {
@@ -262,5 +279,12 @@ void retro_audio_drop(retro_audio *audio)
 void retro_audio_destroy(retro_audio *audio)
 {
     (void)audio;
+}
+
+void retro_audio_set_volume(retro_audio *audio, int volume, int muted)
+{
+    (void)audio;
+    (void)volume;
+    (void)muted;
 }
 #endif

@@ -13,6 +13,8 @@ int retro_audio_needs_work(const retro_audio *audio);
 void retro_audio_pump(retro_audio *audio, guest_machine *guest, int guest_finished);
 /* Preserve the submitted and generated samples while the guest is paused. */
 void retro_audio_pause(retro_audio *audio, int paused);
+/* Host playback level 0..100 and mute; scales submitted samples (not WAV capture). */
+void retro_audio_set_volume(retro_audio *audio, int volume, int muted);
 void retro_audio_drop(retro_audio *audio);
 void retro_audio_destroy(retro_audio *audio);
 
