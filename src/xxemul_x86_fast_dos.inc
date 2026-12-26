@@ -258,7 +258,7 @@ static uint64_t xxemul_x86_run_dos_segment(xxemul *emulator, uint64_t limit, int
 
     while (done < limit) {
         const uint64_t linear = base + ip;
-        const xxemul_x86_decode_cache_entry *entry = &emulator->x86_decode_cache[(size_t)((linear ^ (linear >> 12u)) & (XXEMUL_X86_DECODE_CACHE_SIZE - 1u))];
+        const xxemul_x86_decode_cache_entry *entry = xxemul_x86_cached(emulator, linear, ip);
         const xxemul_x86_fast_operation *fast = &entry->fast;
         const uint8_t size = fast->size;
         uint64_t next, left = 0u, right, result, address = 0u;

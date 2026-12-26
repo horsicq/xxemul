@@ -645,7 +645,7 @@ uint64_t xxemul_x86_run_fast(xxemul *emulator, uint64_t limit)
     if (limit > view.budget) limit = view.budget;
 
     while (done < limit) {
-        const xxemul_x86_decode_cache_entry *entry = &emulator->x86_decode_cache[(size_t)((ip ^ (ip >> 12u)) & (XXEMUL_X86_DECODE_CACHE_SIZE - 1u))];
+        const xxemul_x86_decode_cache_entry *entry = xxemul_x86_cached(emulator, ip, ip);
         const xxemul_x86_fast_operation *fast = &entry->fast;
         const uint8_t size = fast->size;
         uint64_t next, left = 0u, right, result, address = 0u;

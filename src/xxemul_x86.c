@@ -1654,6 +1654,22 @@ static void xxemul_x86_multiply_u64(uint64_t left, uint64_t right, uint64_t *low
 #if XXEMUL_ENABLE_MSDOS
 static uint8_t xxemul_x86_dos_pic_irr(const xxemul *emulator);
 #endif
+/* An instruction has two possible places in the decode cache, so that two parts
+ * of a loop that share one do not decode each other away. */
+static inline size_t xxemul_x86_cache_slot(uint64_t address)
+{
+    return (size_t)((address ^ (address >> 12u)) & (XXEMUL_X86_DECODE_CACHE_SIZE - 1u));
+}
+
+/* The entry of address, or the one of its second place, which then holds another. */
+static inline xxemul_x86_decode_cache_entry *xxemul_x86_cached(const xxemul *emulator, uint64_t address, uint64_t ip)
+{
+    xxemul_x86_decode_cache_entry *entry = &emulator->x86_decode_cache[xxemul_x86_cache_slot(address)];
+
+    if (entry->fetch_address == address && entry->ip == ip && entry->valid) return entry;
+    return &emulator->x86_decode_cache[((uint32_t)(address ^ (address >> 32u)) * UINT32_C(0x9e3779b1)) >> 18u];
+}
+
 #include "xxemul_x86_fast.inc"
 #include "xxemul_x86_fast_dos.inc"
 
@@ -1708,8 +1724,7 @@ fetched:
     if (emulator->x86_decode_cache != NULL) {
         /* The fetch address already contains IP. Mixing in its low bits again
          * aliases adjacent instructions, including both sides of tight loops. */
-        size_t slot = (size_t)((fetch_address ^ (fetch_address >> 12u)) & (XXEMUL_X86_DECODE_CACHE_SIZE - 1u));
-        cache_entry = &emulator->x86_decode_cache[slot];
+        cache_entry = xxemul_x86_cached(emulator, fetch_address, emulator->x86.ip);
         if (cache_entry->valid && cache_entry->mode == emulator->mode && cache_entry->ip == emulator->x86.ip && cache_entry->fetch_address == fetch_address &&
             cache_entry->available == available &&
             (available == sizeof(buffer) ? xxemul_x86_same_instruction(cache_entry, code) : xxemul_x86_same_code(cache_entry->code, code, available))) {
@@ -1735,6 +1750,11 @@ fetched:
     }
     *plain = xxemul_x86_plain_instruction(storage);
     if (cache_entry != NULL) {
+        if (cache_entry->valid && (cache_entry->fetch_address != fetch_address || cache_entry->ip != emulator->x86.ip)) {
+            /* Neither place holds this address: take an empty one, or either. */
+            xxemul_x86_decode_cache_entry *first = &emulator->x86_decode_cache[xxemul_x86_cache_slot(fetch_address)];
+            if (!first->valid || (cache_entry->valid && ((emulator->x86_tsc * UINT64_C(0x9e3779b97f4a7c15)) >> 63u) != 0u)) cache_entry = first;
+        }
         cache_entry->ip = emulator->x86.ip;
         cache_entry->fetch_address = fetch_address;
         cache_entry->mode = emulator->mode;
