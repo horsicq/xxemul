@@ -390,6 +390,42 @@ static linux_map *linux_find_map(xxemul_linux_process *process, uint64_t address
     return best;
 }
 
+/* The addresses around address, up to 4 GB of them, that the same mapping (or
+ * the loaded image) answers, and the host address of the first. Holds until
+ * the next system call. A shared file mapping has to be written the general way. */
+int xxemul_linux_fast_range(xxemul_linux_process *process, uint64_t address, uint64_t *low, uint64_t *high, uint8_t **data, int *writable)
+{
+    const xxemul *emulator = process->emulator;
+    const linux_map *best = linux_find_map(process, address);
+    int index;
+
+    *low = emulator->region_address;
+    *high = emulator->region_address + emulator->region_size;
+    if (best != NULL) {
+        *low = best->base;
+        *high = best->base + best->size;
+    }
+    if (address < *low || address >= *high) return 0;
+    if (process->map_generation) {
+        for (index = 0; index < LINUX_MAX_MAPS; ++index) {
+            const linux_map *map = &process->maps[index];
+            if (!map->used || map == best) continue;
+            if (address < map->base) {
+                if (map->base < *high) *high = map->base;
+            } else if (address - map->base >= map->size) {
+                if (map->base + map->size > *low) *low = map->base + map->size;
+            } else {
+                /* An older mapping below the one in effect. */
+                if (map->base > *low) *low = map->base;
+                if (map->base + map->size < *high) *high = map->base + map->size;
+            }
+        }
+    }
+    *data = best != NULL ? best->data + (size_t)(*low - best->base) : emulator->region_data + (size_t)(*low - emulator->region_address);
+    *writable = best == NULL || !best->shared || best->fd < 3;
+    return 1;
+}
+
 static int linux_map_transfer(xxemul_linux_process *process, uint64_t address, void *buffer, size_t size, int write)
 {
     uint8_t *bytes = (uint8_t *)buffer;

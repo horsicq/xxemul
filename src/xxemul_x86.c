@@ -1766,7 +1766,7 @@ fetched:
          * loop is recognised by the bytes that follow. */
         cache_entry->compared = (uint8_t)available;
         if (emulator->dos_mode && storage->opcode_size < 8u && memchr(code, 0x9b, storage->opcode_size) == NULL) cache_entry->compared = (uint8_t)storage->opcode_size;
-#if XXEMUL_ENABLE_WINDOWS || XXEMUL_ENABLE_MSDOS || XXEMUL_ENABLE_WIN16
+#if XXEMUL_ENABLE_WINDOWS || XXEMUL_ENABLE_ELF || XXEMUL_ENABLE_MSDOS || XXEMUL_ENABLE_WIN16
         if (available == sizeof(buffer)) xxemul_x86_fast_translate(emulator, storage, cache_entry->code, &cache_entry->fast);
         else cache_entry->fast.kind = XXEMUL_FAST_NONE;
 #endif

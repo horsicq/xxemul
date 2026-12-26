@@ -1,11 +1,11 @@
 /* Copyright (c) 2026 hors<horsicq@gmail.com>
  * SPDX-License-Identifier: MIT
  *
- * Fast path for runs of ordinary integer instructions: what the Windows and
- * the DOS guests share, and the loop of the Windows guests (the DOS one is in
+ * Fast path for runs of ordinary integer instructions: what the Windows,
+ * Linux, FreeBSD and DOS guests share, and the loop of the flat ones (DOS is in
  * xxemul_x86_fast_dos.inc). Included by xxemul_x86.c.
  *
- * It executes only what cannot fault, trap or reach the Windows layer. In any
+ * It executes only what cannot fault, trap or reach the guest system. In any
  * other case it stops in front of the instruction without having changed
  * anything, and xxemul_step() handles that instruction as always. */
 
@@ -28,7 +28,7 @@ enum {
 
 #define XXEMUL_FAST_NO_REGISTER 0xffu
 
-#if XXEMUL_ENABLE_WINDOWS || XXEMUL_ENABLE_MSDOS || XXEMUL_ENABLE_WIN16
+#if XXEMUL_ENABLE_WINDOWS || XXEMUL_ENABLE_ELF || XXEMUL_ENABLE_MSDOS || XXEMUL_ENABLE_WIN16
 /* Which operand is in memory, or that the source is a segment register (DOS). */
 enum { XXEMUL_FAST_MEMORY_NONE = 0, XXEMUL_FAST_MEMORY_SOURCE, XXEMUL_FAST_MEMORY_DESTINATION, XXEMUL_FAST_SEGMENT_SOURCE };
 
@@ -187,7 +187,7 @@ static void xxemul_x86_fast_translate(const xxemul *emulator, const cdisasm_x86_
     if (dos) {
         if (width == 8u) return;
         if (resized) stack = width == 2u ? 4u : 2u;
-    } else if (emulator->windows == NULL || emulator->dos_mode || emulator->x86_segmented || (width != 4u && width != 8u)) return;
+    } else if ((emulator->windows == NULL && emulator->linux_process == NULL) || emulator->dos_mode || emulator->x86_segmented || (width != 4u && width != 8u)) return;
     if (dos && instruction->name_id != CDISASM_X86_NAME_NONE && (instruction->opcode_flags & (CDISASM_PREFIX_EFFECTIVE_REP | CDISASM_PREFIX_EFFECTIVE_REPNE)) != 0u) {
         switch (instruction->name_id) {
             case CDISASM_X86_NAME_MOVSB: case CDISASM_X86_NAME_MOVSW: case CDISASM_X86_NAME_MOVSD:
@@ -199,7 +199,7 @@ static void xxemul_x86_fast_translate(const xxemul *emulator, const cdisasm_x86_
                                                          CDISASM_X86_INSTRUCTION_FLAG_READS_STATUS_FLAGS | CDISASM_X86_INSTRUCTION_FLAG_WRITES_STATUS_FLAGS)) != 0u) return;
     /* xxemul_run() offers these to the loop matcher first. */
 #if XXEMUL_ENABLE_WINDOWS
-    if (!dos && width == 4u && xxemul_windows_loop_head(code)) return;
+    if (emulator->windows != NULL && width == 4u && xxemul_windows_loop_head(code)) return;
 #else
     (void)code;
 #endif
@@ -500,20 +500,69 @@ static void xxemul_x86_fast_translate(const xxemul *emulator, const cdisasm_x86_
     *result = fast;
 }
 
+#if XXEMUL_ENABLE_WINDOWS || XXEMUL_ENABLE_ELF
+/* Memory of a flat guest during one run. */
+typedef struct xxemul_x86_flat_view {
 #if XXEMUL_ENABLE_WINDOWS
-/* Host address of guest data inside one ordinary page, or NULL. */
-static inline uint8_t *xxemul_x86_fast_data(const xxemul *emulator, const xxemul_windows_fast_view *view, uint64_t address, uint8_t size, uint32_t allowed)
-{
-    const uint64_t offset = address - emulator->region_address;
-    const xxemul_windows_page *page;
-    uint32_t protect;
+    xxemul_windows_fast_view windows;
+#endif
+#if XXEMUL_ENABLE_ELF
+    xxemul_linux_process *linux_process;
+    struct xxemul_x86_linux_range {
+        uint64_t low, high;
+        uint8_t *data;
+        int writable;
+    } range[4]; /* the mappings used last: image, stack, heap */
+    unsigned next;
+#endif
+} xxemul_x86_flat_view;
 
-    if (offset >= view->span || (offset & 4095u) + size > 4096u) return NULL;
-    page = &view->pages[offset >> 12u];
-    protect = page->protect & 0x1ffu; /* bit 8 is PAGE_GUARD */
-    if (page->state != 0x1000u || !(protect & allowed) || (protect & (protect - 1u))) return NULL;
-    if (address - (XXEMUL_WINDOWS_KUSER_SHARED_ADDRESS - 7u) < (uint64_t)XXEMUL_WINDOWS_KUSER_SHARED_SIZE + 7u) return NULL;
-    return emulator->region_data + (size_t)offset;
+#if XXEMUL_ENABLE_ELF
+static const struct xxemul_x86_linux_range *xxemul_x86_fast_linux_range(xxemul_x86_flat_view *view, uint64_t address)
+{
+    unsigned i;
+    struct xxemul_x86_linux_range *range;
+
+    for (i = 0u; i < 4u; ++i)
+        if (address >= view->range[i].low && address < view->range[i].high) return &view->range[i];
+    range = &view->range[view->next++ & 3u];
+    if (xxemul_linux_fast_range(view->linux_process, address, &range->low, &range->high, &range->data, &range->writable)) return range;
+    range->low = range->high = 0u;
+    return NULL;
+}
+
+static inline uint8_t *xxemul_x86_fast_linux_data(xxemul_x86_flat_view *view, uint64_t address, uint8_t size, int writing)
+{
+    const struct xxemul_x86_linux_range *range = xxemul_x86_fast_linux_range(view, address);
+
+    if (range == NULL || size > range->high - address || (writing && !range->writable)) return NULL;
+    return range->data + (size_t)(address - range->low);
+}
+#endif
+
+/* Host address of guest data inside one ordinary page, or NULL. */
+static inline uint8_t *xxemul_x86_fast_data(const xxemul *emulator, xxemul_x86_flat_view *view, uint64_t address, uint8_t size, uint32_t allowed)
+{
+#if XXEMUL_ENABLE_ELF
+    if (view->linux_process != NULL) return xxemul_x86_fast_linux_data(view, address, size, allowed == 0x44u);
+#endif
+#if XXEMUL_ENABLE_WINDOWS
+    {
+        const uint64_t offset = address - emulator->region_address;
+        const xxemul_windows_page *page;
+        uint32_t protect;
+
+        if (offset >= view->windows.span || (offset & 4095u) + size > 4096u) return NULL;
+        page = &view->windows.pages[offset >> 12u];
+        protect = page->protect & 0x1ffu; /* bit 8 is PAGE_GUARD */
+        if (page->state != 0x1000u || !(protect & allowed) || (protect & (protect - 1u))) return NULL;
+        if (address - (XXEMUL_WINDOWS_KUSER_SHARED_ADDRESS - 7u) < (uint64_t)XXEMUL_WINDOWS_KUSER_SHARED_SIZE + 7u) return NULL;
+        return emulator->region_data + (size_t)offset;
+    }
+#else
+    (void)emulator;
+    return NULL;
+#endif
 }
 #endif
 
@@ -611,7 +660,7 @@ static void xxemul_x86_fast_wide_product(xxemul *emulator, uint64_t right, uint8
     emulator->x86.flags = (emulator->x86.flags & ~(XXEMUL_X86_FLAG_CF | XXEMUL_X86_FLAG_OF)) | (overflow ? XXEMUL_X86_FLAG_CF | XXEMUL_X86_FLAG_OF : 0u);
 }
 
-#if XXEMUL_ENABLE_WINDOWS
+#if XXEMUL_ENABLE_WINDOWS || XXEMUL_ENABLE_ELF
 /* Shrink [low, high) around ip so that no armed execution breakpoint
  * (DR0..DR3) lies in it; 0 if ip is one. xxemul_step() raises them; like
  * there, data breakpoints are ignored. */
@@ -632,17 +681,35 @@ static int xxemul_x86_fast_avoid_breakpoints(const xxemul *emulator, uint64_t ip
 
 uint64_t xxemul_x86_run_fast(xxemul *emulator, uint64_t limit)
 {
-    xxemul_windows_fast_view view;
+    xxemul_x86_flat_view view;
+    const uint8_t *code = NULL; /* host address of guest address 0 in the current range of code */
     uint64_t *const gpr = emulator->x86.gpr;
     const uint8_t width = xxemul_x86_mode_size(emulator);
     const uint64_t address_mask = xxemul_mask_for_size(width);
     uint64_t ip = emulator->x86.ip, done = 0u, code_low = 1u, code_high = 0u;
 
     if (emulator->x86_decode_cache == NULL || emulator->halted || emulator->memory_hook != NULL || emulator->step_trace >= 0 || emulator->dos_mode ||
-        emulator->x86_segmented || emulator->linux_process != NULL || emulator->elf_primary != NULL || emulator->win16 != NULL || emulator->os2 != NULL ||
-        (emulator->x86.flags & UINT64_C(0x10100)) != 0u || (width != 4u && width != 8u) ||
-        !xxemul_windows_fast_begin(emulator->windows, &view)) return 0u;
-    if (limit > view.budget) limit = view.budget;
+        emulator->x86_segmented || emulator->win16 != NULL || emulator->os2 != NULL ||
+        (emulator->x86.flags & UINT64_C(0x10100)) != 0u || (width != 4u && width != 8u)) return 0u;
+#if XXEMUL_ENABLE_ELF
+    view.linux_process = NULL;
+    if (emulator->linux_process != NULL) {
+        /* The system only acts on system calls, which end a run. */
+        if (emulator->windows != NULL || !xxemul_elf_primary_quiet(emulator)) return 0u;
+        view.linux_process = emulator->linux_process;
+        memset(view.range, 0, sizeof(view.range));
+        view.next = 0u;
+    } else if (emulator->elf_primary != NULL) return 0u;
+    else
+#endif
+    {
+#if XXEMUL_ENABLE_WINDOWS
+        if (!xxemul_windows_fast_begin(emulator->windows, &view.windows)) return 0u;
+        if (limit > view.windows.budget) limit = view.windows.budget;
+#else
+        return 0u;
+#endif
+    }
 
     while (done < limit) {
         const xxemul_x86_decode_cache_entry *entry = xxemul_x86_cached(emulator, ip, ip);
@@ -652,11 +719,26 @@ uint64_t xxemul_x86_run_fast(xxemul *emulator, uint64_t limit)
         uint8_t *data = NULL;
 
         if (ip < code_low || ip >= code_high) {
-            if (!xxemul_windows_fast_code(emulator->windows, ip, &code_low, &code_high)) break;
+#if XXEMUL_ENABLE_ELF
+            if (view.linux_process != NULL) {
+                const struct xxemul_x86_linux_range *range = xxemul_x86_fast_linux_range(&view, ip);
+                if (range == NULL || range->high - range->low < 15u) break;
+                code_low = range->low;
+                code_high = range->high - 14u; /* a whole fetch fits */
+                if (ip >= code_high) break;
+                code = range->data - (size_t)range->low;
+            } else
+#endif
+            {
+#if XXEMUL_ENABLE_WINDOWS
+                if (!xxemul_windows_fast_code(emulator->windows, ip, &code_low, &code_high)) break;
+                code = emulator->region_data - (size_t)emulator->region_address;
+#endif
+            }
             if ((emulator->x86_debug[5] & 0xffu) != 0u && !xxemul_x86_fast_avoid_breakpoints(emulator, ip, address_mask, &code_low, &code_high)) break;
         }
         if (fast->kind == XXEMUL_FAST_NONE || !entry->valid || entry->ip != ip || entry->fetch_address != ip || entry->mode != emulator->mode || entry->available != 15u ||
-            ip + fast->length > code_high || !xxemul_x86_same_code(entry->code, emulator->region_data + (size_t)(ip - emulator->region_address), 15u)) break;
+            ip + fast->length > code_high || !xxemul_x86_same_code(entry->code, code + (size_t)ip, 15u)) break;
         next = (ip + fast->length) & address_mask;
 
         if (fast->base != XXEMUL_FAST_NO_REGISTER) address = gpr[fast->base] & address_mask;
@@ -766,9 +848,11 @@ stopped:
         emulator->dos_pending_segment_fault = 0u;
         emulator->dos_pending_page_fault_error = UINT32_MAX;
         emulator->windows_native_policy_locked = 1u;
-        xxemul_windows_fast_commit(emulator->windows, done);
+#if XXEMUL_ENABLE_WINDOWS
+        if (emulator->windows != NULL) xxemul_windows_fast_commit(emulator->windows, done);
+#endif
     }
     return done;
 }
-#endif /* XXEMUL_ENABLE_WINDOWS */
-#endif /* XXEMUL_ENABLE_WINDOWS || XXEMUL_ENABLE_MSDOS || XXEMUL_ENABLE_WIN16 */
+#endif /* XXEMUL_ENABLE_WINDOWS || XXEMUL_ENABLE_ELF */
+#endif /* XXEMUL_ENABLE_WINDOWS || XXEMUL_ENABLE_ELF || XXEMUL_ENABLE_MSDOS || XXEMUL_ENABLE_WIN16 */

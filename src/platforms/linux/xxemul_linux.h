@@ -51,6 +51,7 @@ const char *xxemul_linux_exec_environment(const xxemul_linux_process *process, s
 /* Call these before the original flat-region memory access. A return value
  * of 0 means the address is not in a Linux mmap; 1 means success; -1 means
  * a partial/invalid mapping. MAP_FIXED can intentionally cover the image. */
+int xxemul_linux_fast_range(xxemul_linux_process *process, uint64_t address, uint64_t *low, uint64_t *high, uint8_t **data, int *writable);
 int xxemul_linux_mapping_read(xxemul_linux_process *process, uint64_t address, void *buffer, size_t size);
 int xxemul_linux_mapping_write(xxemul_linux_process *process, uint64_t address, const void *buffer, size_t size);
 

@@ -2007,11 +2007,13 @@ xxemul_status xxemul_run(xxemul *emulator, uint64_t instruction_limit, uint64_t 
             if (executed >= instruction_limit) break;
         }
 #endif
-#if XXEMUL_ENABLE_WINDOWS && XXEMUL_ENABLE_X86
-        if (emulator->windows && emulator->arch == XXEMUL_ARCH_X86) {
+#if (XXEMUL_ENABLE_WINDOWS || XXEMUL_ENABLE_ELF) && XXEMUL_ENABLE_X86
+        if ((emulator->windows || emulator->linux_process) && emulator->arch == XXEMUL_ARCH_X86) {
             executed += xxemul_x86_run_fast(emulator, instruction_limit - executed);
             if (executed >= instruction_limit) break;
         }
+#endif
+#if XXEMUL_ENABLE_WINDOWS && XXEMUL_ENABLE_X86
         if (emulator->windows && emulator->mode == XXEMUL_MODE_X86_32 && !emulator->halted &&
             !emulator->memory_hook && !emulator->debug_traps && !(emulator->x86_debug[5] & 0xffu) && !(emulator->x86.flags & 0x10100u)) {
             uint64_t batched = xxemul_windows_run_byte_loop(emulator->windows, instruction_limit - executed);

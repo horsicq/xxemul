@@ -460,6 +460,12 @@ if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests AND _xxemul_full_p
         target_link_libraries(xxemul_dos_fast_path_tests PRIVATE xxemul::xxemul cdisasm::cdisasm xxfclib::xxfclib)
         add_test(NAME xxemul_dos_fast_path COMMAND xxemul_dos_fast_path_tests)
         set_tests_properties(xxemul_dos_fast_path PROPERTIES TIMEOUT 300)
+        add_executable(xxemul_linux_fast_path_tests tests/test_linux_fast_path.c)
+        target_compile_features(xxemul_linux_fast_path_tests PRIVATE c_std_11)
+        target_include_directories(xxemul_linux_fast_path_tests PRIVATE src)
+        target_link_libraries(xxemul_linux_fast_path_tests PRIVATE xxemul::xxemul cdisasm::cdisasm xxfclib::xxfclib)
+        add_test(NAME xxemul_linux_fast_path COMMAND xxemul_linux_fast_path_tests)
+        set_tests_properties(xxemul_linux_fast_path PROPERTIES TIMEOUT 300)
     endif()
     # byte_compare does an exhaustive byte-for-byte scan and legitimately runs
     # well past 120 s on a Debug build of this machine (it passes, exit 0); give

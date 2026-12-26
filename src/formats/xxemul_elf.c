@@ -2465,6 +2465,12 @@ static xxemul_status primary_call(xxemul_elf_shared *module, uint64_t target)
     return XXEMUL_STATUS_OK;
 }
 
+/* Whether xxemul_elf_primary_try_step() has nothing left to do. */
+int xxemul_elf_primary_quiet(const xxemul *emulator)
+{
+    return emulator->elf_primary == NULL || !emulator->elf_primary->primary_stage || emulator->elf_primary->primary_stage >= PRIMARY_COMPLETE;
+}
+
 int xxemul_elf_primary_try_step(xxemul *emulator, xxemul_step_info *info, xxemul_status *status)
 {
     xxemul_elf_shared *module = emulator->elf_primary;

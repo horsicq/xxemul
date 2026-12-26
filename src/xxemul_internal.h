@@ -702,6 +702,7 @@ xxemul *xxemul_load_elf(xxemul_image_format format, const uint8_t *image, size_t
 void xxemul_elf_primary_destroy(xxemul *emulator);
 const char *xxemul_elf_symbol_name(const xxemul *emulator, uint64_t address);
 xxemul_status xxemul_elf_primary_start(xxemul *emulator);
+int xxemul_elf_primary_quiet(const xxemul *emulator);
 int xxemul_elf_primary_try_step(xxemul *emulator, xxemul_step_info *info, xxemul_status *status);
 xxemul_status xxemul_elf_primary_after_step(xxemul *emulator, xxemul_status status);
 const char *xxemul_elf_primary_error(const xxemul *emulator);
