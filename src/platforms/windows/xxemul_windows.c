@@ -5884,13 +5884,19 @@ static int win_prepare_runtime(xxemul_windows *process, const char *const *argum
         }
         emulator->x86.gpr[XXEMUL_X86_RSP] = initial_sp;
         if (word_size == 4u) {
-            /* Faithful thread-start EBP: on real Windows the entry point runs
-             * with EBP = BaseProcessStart's frame pointer, so protector stubs
-             * that probe [entry_ebp+0xc] expect a mapped stack slot holding a
-             * kernel32 return address (FishPE 1.02/1.16/1.17 class, 2026-12-02).
-             * Alias that slot to the stored return address; a zero EBP turns
-             * the probe into a NULL-deref that walks off the SEH chain. */
-            emulator->x86.gpr[XXEMUL_X86_RBP] = initial_sp - 0xcu;
+            /* The caller's frame, as packer stubs read it. An EXE entry runs
+             * with EBP = BaseProcessStart's frame (XP: ESP + 0x2c), whose
+             * [ebp+0xc] is zero; a DLL entry runs under LdrpCallInitRoutine
+             * (entry, base, reason, context), whose [ebp+0xc] is the module
+             * base. BCPack and FishPE take that slot as their image base and
+             * fall back to the PEB when it is zero. */
+            uint64_t frame = initial_sp + 0x2cu;
+            if (!win_store(process, frame, 4u, 0u) || !win_store(process, frame + 4u, 4u, 0u) ||
+                !win_store(process, frame + 8u, 4u, emulator->x86.ip) ||
+                !win_store(process, frame + 0xcu, 4u, is_dll ? process->image_base : 0u) ||
+                !win_store(process, frame + 0x10u, 4u, is_dll ? 1u : 0u) || !win_store(process, frame + 0x14u, 4u, 0u))
+                return 0;
+            emulator->x86.gpr[XXEMUL_X86_RBP] = frame;
         }
     }
     return win_process_initialize_structures(process);
