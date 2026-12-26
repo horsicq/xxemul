@@ -31,6 +31,34 @@ static xxemul_status win_dll_invoke(xxemul_windows *process, win_dll_frame *fram
     uint64_t base = frame->current_slot < WIN_MAX_MODULES ? process->modules[frame->current_slot].base : process->image_base;
     /* TLS callback Reserved is always NULL; DllMain has loader-specific data. */
     uint64_t reserved = tls ? 0u : (((frame->startup && frame->reason == 1u) || frame->exiting) ? 1u : 0u);
+    if (process->emulator->arch == XXEMUL_ARCH_ARM) {
+        xxemul *e = process->emulator;
+        uint64_t from = e->arm.pc;
+        e->arm = frame->arm_caller;
+        e->mode = frame->arm_mode;
+        e->arm.gpr[0] = base;
+        e->arm.gpr[1] = frame->reason;
+        e->arm.gpr[2] = reserved;
+        e->arm.gpr[width == 8u ? 30u : 14u] = process->runtime_base + WIN_DLL_RETURN_OFFSET;
+        if (width == 4u) {
+            /* TLS entries are callable pointers. The main entry can also
+             * be an untagged RVA in a Thumb-only PE. */
+            int thumb = (address & 1u) || (!tls && frame->current_slot < WIN_MAX_MODULES &&
+                        process->modules[frame->current_slot].primary && frame->arm_mode == XXEMUL_MODE_ARM_T32);
+            e->mode = thumb ? XXEMUL_MODE_ARM_T32 : XXEMUL_MODE_ARM_A32;
+            e->arm.pstate = (e->arm.pstate & ~UINT32_C(0x20)) | (thumb ? 0x20u : 0u);
+            if (thumb) e->arm.gpr[14] |= 1u;
+            address &= ~UINT64_C(1);
+        }
+        e->arm.pc = address;
+        frame->invoking_tls = (uint8_t)tls;
+        if (info) {
+            memset(info, 0, sizeof(*info));
+            info->address = from;
+            info->next_address = address;
+        }
+        return XXEMUL_STATUS_OK;
+    }
     if (stack < 0x50u) return XXEMUL_STATUS_ADDRESS_FAULT;
     sp = width == 8u ? ((stack - 0x40u) & ~UINT64_C(0xf)) - 8u : stack - 16u;
     if (!win_store(process, sp, width, process->runtime_base + WIN_DLL_RETURN_OFFSET)) return XXEMUL_STATUS_ADDRESS_FAULT;
@@ -43,6 +71,7 @@ static xxemul_status win_dll_invoke(xxemul_windows *process, win_dll_frame *fram
                !win_store(process, sp + 12u, 4u, reserved)) return XXEMUL_STATUS_ADDRESS_FAULT;
     process->emulator->x86.ip = address;
     process->emulator->x86.gpr[XXEMUL_X86_RSP] = sp;
+    frame->callback_sp = sp;
     frame->invoking_tls = (uint8_t)tls;
     if (info) {
         memset(info, 0, sizeof(*info));
@@ -56,6 +85,7 @@ static xxemul_status win_dll_continue(xxemul_windows *process, int returned, xxe
 {
     win_dll_frame *frame;
     size_t slot, i;
+    int arm = process->emulator->arch == XXEMUL_ARCH_ARM;
     uint64_t order;
     if (!process->dll_depth) return XXEMUL_STATUS_INVALID_IMAGE;
     frame = &process->dll_frames[process->dll_depth - 1u];
@@ -66,7 +96,7 @@ static xxemul_status win_dll_continue(xxemul_windows *process, int returned, xxe
             win_tls_image *tls = module ? &module->tls : &process->main_tls;
             if (module && (!module->live || module->generation != frame->current_generation)) return XXEMUL_STATUS_INVALID_IMAGE;
             if (returned && !frame->invoking_tls && frame->reason == 1u &&
-                !(uint32_t)process->emulator->x86.gpr[XXEMUL_X86_RAX]) {
+                !(uint32_t)(arm ? process->emulator->arm.gpr[0] : process->emulator->x86.gpr[XXEMUL_X86_RAX])) {
                 /* A TLS callback is VOID; only DllMain can reject attachment. */
                 module->initializing = 0u;
                 module->initialized = 1u; /* Failed entry still receives rollback detach. */
@@ -158,28 +188,37 @@ static xxemul_status win_dll_continue(xxemul_windows *process, int returned, xxe
                 if (slot < WIN_MAX_MODULES) { win_dll_event(frame, process, slot, 1u); continue; }
             }
         }
-        if (frame->main_pending) { win_dll_event(frame, process, WIN_MAX_MODULES, frame->reason); continue; }
+        if (frame->main_pending && !frame->failed) { win_dll_event(frame, process, WIN_MAX_MODULES, frame->reason); continue; }
         break;
     }
-    process->emulator->x86 = frame->caller;
+    if (arm) {
+        process->emulator->arm = frame->arm_caller;
+        process->emulator->mode = frame->arm_mode;
+    } else process->emulator->x86 = frame->caller;
     if (frame->failed) {
-        if (frame->startup && frame->mode != 3u) { --process->dll_depth; return XXEMUL_STATUS_INVALID_IMAGE; }
-        process->emulator->x86.gpr[XXEMUL_X86_RAX] = 0u;
+        if (arm) process->emulator->arm.gpr[0] = 0u;
+        else process->emulator->x86.gpr[XXEMUL_X86_RAX] = 0u;
         process->last_error = 1114u;
         (void)win_store(process, process->runtime_base + (win_word_size(process->emulator) == 8u ? 0x68u : 0x34u), 4u, 1114u);
     }
     if (info) {
         memset(info, 0, sizeof(*info));
         info->address = process->runtime_base + WIN_DLL_RETURN_OFFSET;
-        info->next_address = process->emulator->x86.ip;
+        info->next_address = arm ? process->emulator->arm.pc : process->emulator->x86.ip;
     }
-    if (frame->mode == 3u) {
-        win_module *primary = &process->modules[process->main_dll_slot - 1u];
-        if (!frame->failed) primary->references = UINT32_MAX;
-        process->main_dll_complete = 1u;
+    /* Startup failure is terminal. Restoring the caller alone would let
+     * Continue enter an EXE whose imported DLL rejected process attach. */
+    if (frame->mode == 3u || (frame->failed && frame->startup)) {
+        if (frame->mode == 3u) {
+            win_module *primary = &process->modules[process->main_dll_slot - 1u];
+            if (!frame->failed) primary->references = UINT32_MAX;
+            process->main_dll_complete = 1u;
+        } else process->process_terminated = 1u;
         process->exit_code = frame->failed ? 1114u : 0u;
         process->emulator->exit_code = (uint8_t)process->exit_code;
-        process->emulator->x86.ip = process->runtime_base + WIN_PROCESS_RETURN_OFFSET;
+        if (arm) process->emulator->arm.pc = process->runtime_base + WIN_PROCESS_RETURN_OFFSET;
+        else process->emulator->x86.ip = process->runtime_base + WIN_PROCESS_RETURN_OFFSET;
+        if (info) info->next_address = process->runtime_base + WIN_PROCESS_RETURN_OFFSET;
         process->emulator->halted = 1u;
         --process->dll_depth;
         return XXEMUL_STATUS_HALTED;
@@ -212,7 +251,10 @@ static win_dll_frame *win_dll_frame_begin(xxemul_windows *process)
     if (process->dll_depth >= WIN_DLL_DEPTH) return NULL;
     frame = &process->dll_frames[process->dll_depth++];
     memset(frame, 0, sizeof(*frame));
-    frame->caller = process->emulator->x86;
+    if (process->emulator->arch == XXEMUL_ARCH_ARM) {
+        frame->arm_caller = process->emulator->arm;
+        frame->arm_mode = process->emulator->mode;
+    } else frame->caller = process->emulator->x86;
     frame->owner_id = process->threads[process->thread_current].id;
     return frame;
 }
@@ -235,6 +277,43 @@ static int win_dll_uninitialized(xxemul_windows *process, size_t *slot)
     for (i = 0u; i < process->module_count; ++i) {
         win_module *module = &process->modules[i];
         if (module->real && module->live && !module->initialized && !module->initializing && module->init_order) { *slot = i; return 1; }
+    }
+    return 0;
+}
+
+/* Both CPU families save the API result and resume PC before dispatching
+ * notifications. This also covers fresh dependencies of forwarded exports. */
+static int win_dll_after_api(xxemul_windows *process, uint64_t dll_sequence_before,
+                             xxemul_step_info *info, xxemul_status *status)
+{
+    if (process->dll_pending) {
+        size_t dll_slot = process->dll_pending - 1u;
+        int unloading = process->dll_pending_unload;
+        process->dll_pending = 0u;
+        process->dll_pending_unload = 0u;
+        *status = win_dll_begin(process, dll_slot, unloading, 0, info);
+        return 1;
+    }
+    if (!process->dll_depth) {
+        size_t dll_slot;
+        if (win_dll_uninitialized(process, &dll_slot)) {
+            *status = win_dll_begin(process, dll_slot, 0, 0, info);
+            return 1;
+        }
+    } else {
+        /* An ordinary API in DllMain/TLS must not start an older queued
+         * dependent. A forwarder may nevertheless load a fresh DLL in
+         * this call without setting dll_pending. Its reserved slot
+         * precedes its recursively loaded dependencies; initialize that
+         * new root and its closure before returning to guest code. */
+        size_t dll_slot;
+        for (dll_slot = 0u; dll_slot < process->module_count; ++dll_slot) {
+            win_module *module = &process->modules[dll_slot];
+            if (module->real && module->live && !module->initialized && !module->initializing && module->init_order > dll_sequence_before) {
+                *status = win_dll_begin(process, dll_slot, 0, 0, info);
+                return 1;
+            }
+        }
     }
     return 0;
 }

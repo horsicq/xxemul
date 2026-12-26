@@ -220,7 +220,8 @@ static int win_tls_bind_image(xxemul_windows *process, win_tls_image *tls,
                 goto invalid;
             }
             if (!callback) break;
-            if (process->emulator->arch != XXEMUL_ARCH_X86) goto invalid;
+            if (process->emulator->arch != XXEMUL_ARCH_X86 &&
+                process->emulator->arch != XXEMUL_ARCH_ARM) goto invalid;
         }
     }
     candidate.template_data = (uint8_t *)calloc(candidate.data_size ? candidate.data_size : width, 1u);

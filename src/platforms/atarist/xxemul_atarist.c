@@ -57,6 +57,50 @@ int xxemul_atari_relocations_valid(uint32_t length, const void *stream, size_t s
     return stream && relocate(NULL, length, (const uint8_t *)stream, size);
 }
 
+/* DRI uses 14-byte records. GST can store another 14 bytes of the name
+ * in the following slot. Symbols are optional and never affect relocation.
+ * DATA/BSS offsets may be relative to TEXT or to their own section.
+ * Prefer TEXT when no unambiguous section-relative value is present. */
+static void atari_labels(xxemul *e, const uint8_t *table, size_t size, uint32_t text, uint32_t data, uint32_t bss)
+{
+    enum { SLOT = 14, LONG_NAME = 0x0048 };
+    if (!size || size % SLOT) return;
+    int relative = 0, text_based = 0;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        for (size_t pos = 0; pos < size;) {
+            const uint8_t *record = table + pos;
+            uint16_t flags = word(record + 8);
+            uint32_t value = get32(record + 10);
+            pos += (flags & LONG_NAME) ? 2 * SLOT : SLOT;
+            if (pos > size) return; /* No partial index for an incomplete extension. */
+            if (!record[0]) continue;
+            uint32_t start, length;
+            const char *scope;
+            switch (flags & 0x0f00u) {
+                case 0x0200: start = 0; length = text; scope = "TEXT"; break;
+                case 0x0400: start = text; length = data; scope = "DATA"; break;
+                case 0x0100: start = text + data; length = bss; scope = "BSS"; break;
+                default: continue;
+            }
+            int from_text = value >= start && value - start < length;
+            int from_section = value < length;
+            if (!pass) {
+                if (from_section && !from_text) relative = 1;
+                if (from_text && !from_section) text_based = 1;
+                continue;
+            }
+            if (!from_text && !from_section) continue;
+            if (relative && text_based && start && from_text && from_section) continue;
+            if (from_section && (!from_text || relative)) value += start;
+            uint8_t name[22];
+            memcpy(name, record, 8);
+            if (flags & LONG_NAME) memcpy(name + 8, record + SLOT, SLOT);
+            xxemul_m68k_add_label(e, TEXT + value, scope, name, (flags & LONG_NAME) ? sizeof(name) : 8);
+        }
+    }
+    xxemul_m68k_finish_labels(e);
+}
+
 xxemul *xxemul_load_atarist(const uint8_t *image, size_t size, xxemul_status *status)
 {
     uint32_t text, data, bss;
@@ -78,6 +122,8 @@ xxemul *xxemul_load_atarist(const uint8_t *image, size_t size, xxemul_status *st
         *status = XXEMUL_STATUS_INVALID_IMAGE;
         return NULL;
     }
+    if (!get32(image + 18)) /* Conventional TOS, not a MiNT/GNU symbol table. */
+        atari_labels(e, image + 28 + text + data, get32(image + 14), text, data, bss);
     bp = e->region_data + BASEPAGE;
     put32(bp, BASEPAGE);
     put32(bp + 4, TOP);

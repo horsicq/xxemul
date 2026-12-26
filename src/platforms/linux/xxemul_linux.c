@@ -487,19 +487,22 @@ static int linux_guest_string(xxemul_linux_process *process, uint64_t address, c
     return 0;
 }
 
-static int linux_phdr_info(const xxemul_linux_process *process, uint64_t *address, uint64_t *entry_size, uint64_t *count, uint64_t *load_bias)
+static int linux_phdr_info(const xxemul_linux_process *process, uint64_t *address, uint64_t *entry_size,
+                           uint64_t *count, uint64_t *load_bias, const uint8_t **stack_copy)
 {
     const uint8_t *image = process->self_data;
     size_t size = process->self_size;
     uint64_t offset;
     uint64_t index;
+    int has_dynamic = 0, has_interp = 0, has_load = 0;
+    *stack_copy = NULL;
     if (size < (process->is_64 ? 64u : 52u) || memcmp(image, "\177ELF", 4u) != 0) return 0;
     offset = process->is_64 ? linux_load_value(process, image + 32, 8u) : linux_load_value(process, image + 28, 4u);
     *entry_size = linux_load_value(process, image + (process->is_64 ? 54 : 42), 2u);
     *count = linux_load_value(process, image + (process->is_64 ? 56 : 44), 2u);
     if (*entry_size < (process->is_64 ? 56u : 32u) || *count > 256u || offset > size || *count > (size - (size_t)offset) / *entry_size) return 0;
     *load_bias = 0;
-    if (!process->freebsd && linux_load_value(process, image + 16u, 2u) == 3u) {
+    if (linux_load_value(process, image + 16u, 2u) == 3u) {
         const xxemul_elf_shared_info *primary = xxemul_elf_primary_get_info(process->emulator);
         if (primary) *load_bias = primary->load_bias;
         else {
@@ -524,7 +527,12 @@ static int linux_phdr_info(const xxemul_linux_process *process, uint64_t *addres
         uint64_t file_offset = process->is_64 ? linux_load_value(process, ph + 8, 8u) : linux_load_value(process, ph + 4, 4u);
         uint64_t virtual_address = process->is_64 ? linux_load_value(process, ph + 16, 8u) : linux_load_value(process, ph + 8, 4u);
         uint64_t file_size = process->is_64 ? linux_load_value(process, ph + 32, 8u) : linux_load_value(process, ph + 16, 4u);
-        if (linux_load_value(process, ph, 4u) == 1u && offset >= file_offset && offset - file_offset <= file_size &&
+        uint64_t type = linux_load_value(process, ph, 4u);
+        if (type == 2u) has_dynamic = 1; /* PT_DYNAMIC */
+        if (type == 3u) has_interp = 1; /* PT_INTERP */
+        if (type != 1u) continue;
+        if (file_size) has_load = 1;
+        if (offset >= file_offset && offset - file_offset <= file_size &&
             *count * *entry_size <= file_size - (offset - file_offset)) {
             uint64_t relative = offset - file_offset;
             if (virtual_address > UINT64_MAX - relative || virtual_address + relative > UINT64_MAX - *load_bias) return 0;
@@ -532,7 +540,17 @@ static int linux_phdr_info(const xxemul_linux_process *process, uint64_t *addres
             return 1;
         }
     }
-    return 0;
+    /* Custom linker scripts can omit FILEHDR and PHDRS from every
+     * PT_LOAD. Supply an aligned copy for AT_PHDR without changing the
+     * mapped code or pretending that a file offset is a guest address. */
+    if (!has_load || has_interp || *entry_size != (process->is_64 ? 56u : 32u)) return 0;
+    /* The ELF loader has already resolved the supported ET_DYN
+     * images. Static ET_EXEC needs no dynamic table. */
+    if (has_dynamic) {
+        if (linux_load_value(process, image + 16u, 2u) != 3u) return 0;
+    } else if (linux_load_value(process, image + 16u, 2u) != 2u) return 0;
+    *stack_copy = image + offset;
+    return 1;
 }
 
 static int linux_initial_stack(xxemul_linux_process *process, int argc, const char *const *argv, int envc, const char *const *envp)
@@ -542,38 +560,41 @@ static int linux_initial_stack(xxemul_linux_process *process, int argc, const ch
     const uint64_t *aux_types = process->freebsd ? freebsd_aux_types : linux_aux_types;
     const size_t aux_count = sizeof(linux_aux_types) / sizeof(linux_aux_types[0]);
     uint64_t aux_values[sizeof(linux_aux_types) / sizeof(linux_aux_types[0])] = {0};
-    uint64_t arg_address[129];
-    uint64_t env_address[129];
+    uint64_t arg_address[LINUX_MAX_EXEC_STRINGS];
+    uint64_t env_address[LINUX_MAX_EXEC_STRINGS];
     uint64_t stack_top = process->emulator->region_address + process->emulator->region_size;
     uint64_t cursor = (stack_top - 0x100u) & ~UINT64_C(15);
     uint64_t low = stack_top - 1024u * 1024u;
     uint64_t phdr, phent, phnum, random_address, execfn_address, sp, entry, load_bias;
+    const uint8_t *phdr_copy;
     uint8_t random_bytes[16];
     unsigned width = process->is_64 ? 8u : 4u;
     int index;
     size_t i;
     if (argc < 0 || argc > (int)LINUX_MAX_EXEC_STRINGS || envc < 0 || envc > (int)LINUX_MAX_EXEC_STRINGS || (argc > 0 && argv == NULL) || (envc > 0 && envp == NULL) ||
-        !linux_phdr_info(process, &phdr, &phent, &phnum, &load_bias))
+        !linux_phdr_info(process, &phdr, &phent, &phnum, &load_bias, &phdr_copy))
         return 0;
-    for (index = 0; index < argc; ++index) {
-        const char *value = argv[index];
-        size_t length;
-        if (value == NULL) return 0;
-        length = strlen(value) + 1u;
-        if (length > 4096u || cursor < low + length) return 0;
-        cursor = (cursor - length) & ~((uint64_t)width - 1u);
-        if (!linux_guest_write(process, cursor, value, length)) return 0;
-        arg_address[index] = cursor;
+    if (phdr_copy) {
+        size_t length = (size_t)(phent * phnum);
+        if (cursor < low + length) return 0;
+        phdr = (cursor - length) & ~UINT64_C(15);
+        if (phdr < low || !linux_guest_write(process, phdr, phdr_copy, length)) return 0;
+        cursor = phdr;
     }
-    for (index = 0; index < envc; ++index) {
-        const char *value = envp[index];
+    /* The stack grows downward. Copy the last string first so that argv
+     * and then envp occupy consecutive bytes in vector order. Only the
+     * pointer tables, not each individual string, need word alignment. */
+    for (index = argc + envc; index > 0; --index) {
+        int position = index - 1;
+        const char *value = position < argc ? argv[position] : envp[position - argc];
         size_t length;
         if (value == NULL) return 0;
         length = strlen(value) + 1u;
         if (length > 4096u || cursor < low + length) return 0;
-        cursor = (cursor - length) & ~((uint64_t)width - 1u);
+        cursor -= length;
         if (!linux_guest_write(process, cursor, value, length)) return 0;
-        env_address[index] = cursor;
+        if (position < argc) arg_address[position] = cursor;
+        else env_address[position - argc] = cursor;
     }
     {
         size_t length = strlen(process->self_path) + 1u;
@@ -723,8 +744,11 @@ static int elf_process_abi(xxemul_linux_process *process)
     if (image[7] == 97 && image[4] == 1 && image[5] == 1 && process->emulator->arch == XXEMUL_ARCH_ARM && !process->is_64) return 1; /* ELFOSABI_ARM */
     int wide = process->is_64;
     int arm = process->emulator->arch == XXEMUL_ARCH_ARM;
+    uint64_t file_type = linux_load_value(process, image + 16, 2);
+    int pie = file_type == 3;
+    int dynamic = 0;
     if (image[7] != 9 || image[4] != (wide ? 2 : 1) || image[5] != 1 || size < (wide ? 64u : 52u) ||
-        (!arm && process->emulator->arch != XXEMUL_ARCH_X86) || linux_load_value(process, image + 16, 2) != 2 ||
+        (!arm && process->emulator->arch != XXEMUL_ARCH_X86) || (file_type != 2 && !pie) ||
         linux_load_value(process, image + 18, 2) != (arm ? (wide ? 183u : 40u) : (wide ? 62u : 3u)) ||
         (arm && !wide && image[39] != 5))
         return 0;
@@ -734,8 +758,12 @@ static int elf_process_abi(xxemul_linux_process *process)
     if (!count || count > 256 || entry_size != (wide ? 56u : 32u) || phoff > size || count > (size - (size_t)phoff) / entry_size) return 0;
     for (index = 0; index < count; ++index) {
         uint64_t type = linux_load_value(process, image + phoff + index * entry_size, 4);
-        if (type == 2 || type == 3) return 0; /* PT_DYNAMIC / PT_INTERP */
+        if (type == 3) return 0; /* PT_INTERP */
+        if (type == 2) dynamic = 1;
     }
+    /* The primary loader only admits self-contained FreeBSD DF_1_PIE
+     * programs. A shared library has no FreeBSD process entry. */
+    if (dynamic != pie || (pie && xxemul_elf_primary_get_info(process->emulator))) return 0;
     process->freebsd = 1;
     return 1;
 }
@@ -2006,7 +2034,7 @@ static int linux_net_of(xxemul_linux_process *process, int fd)
     return (file && file->open) ? file->net_sock : -1;
 }
 
-/* Read a guest sockaddr_in: *ip/*port come back in host byte order. AF_INET6 is
+/* Read a guest sockaddr_in: *ip and *port come back in host byte order. AF_INET6 is
  * rejected as unsupported; AF_UNIX/AF_INET resolve to the loopback. */
 static int linux_sockaddr_read(xxemul_linux_process *process, uint64_t addr, uint64_t len, uint32_t *ip, uint16_t *port)
 {

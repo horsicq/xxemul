@@ -19,6 +19,22 @@ static uint64_t xxemul_pe_u64(const uint8_t *bytes)
     return (uint64_t)xxemul_pe_u32(bytes) | ((uint64_t)xxemul_pe_u32(bytes + 4u) << 32u);
 }
 
+/* IMAGE_REL_BASED_THUMB_MOV32 points at a MOVW / MOVT pair. Each
+ * immediate is split into imm4:i:imm3:imm8 across two halfwords. */
+static uint32_t xxemul_pe_thumb_imm(const uint8_t *p)
+{
+    uint32_t a = xxemul_pe_u16(p), b = xxemul_pe_u16(p + 2);
+    return ((a & 15u) << 12) | ((a & 0x400u) << 1) | ((b & 0x7000u) >> 4) | (b & 255u);
+}
+
+static void xxemul_pe_thumb_put(uint8_t *p, uint32_t imm)
+{
+    p[0] = (uint8_t)((p[0] & 0xf0u) | ((imm >> 12) & 15u));
+    p[1] = (uint8_t)((p[1] & 0xfbu) | ((imm >> 9) & 4u));
+    p[2] = (uint8_t)imm;
+    p[3] = (uint8_t)((p[3] & 0x8fu) | ((imm >> 4) & 0x70u));
+}
+
 /* Validate the entire directory before modifying any mapped image bytes.
  * A private copy keeps relocation targets from changing the table while it
  * is being walked, including unusual relocations into the table itself. */
@@ -57,6 +73,16 @@ static xxemul_status xxemul_pe_relocate(xxemul *emulator, const xx_pe *pe, xxemu
             uint64_t target;
             size_t width;
             if (type == 0u) continue; /* IMAGE_REL_BASED_ABSOLUTE padding */
+            if (type == 7u && format == XXEMUL_IMAGE_PE32 && emulator->arch == XXEMUL_ARCH_ARM) {
+                const uint8_t *pair;
+                target = (uint64_t)page + (entry & 0xfffu);
+                if ((target & 1u) || target >= pe->size_of_image || pe->size_of_image - target < 8u) goto invalid;
+                pair = emulator->region_data + target;
+                if ((xxemul_pe_u16(pair) & 0xfbf0u) != 0xf240u ||
+                    (xxemul_pe_u16(pair + 4) & 0xfbf0u) != 0xf2c0u ||
+                    ((pair[3] | pair[7]) & 0x80u) || ((pair[3] ^ pair[7]) & 15u)) goto invalid;
+                continue;
+            }
             if (type != 1u && type != 2u && type != expected_type) {
                 xx_mem_free(table);
                 return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
@@ -82,6 +108,13 @@ static xxemul_status xxemul_pe_relocate(xxemul *emulator, const xx_pe *pe, xxemu
             size_t byte;
             if (type == 0u) continue;
             target = emulator->region_data + page + (entry & 0xfffu);
+            if (type == 7u) {
+                uint32_t pointer = xxemul_pe_thumb_imm(target) | (xxemul_pe_thumb_imm(target + 4) << 16);
+                pointer += (uint32_t)delta;
+                xxemul_pe_thumb_put(target, pointer);
+                xxemul_pe_thumb_put(target + 4, pointer >> 16);
+                continue;
+            }
             width = type == 1u || type == 2u ? 2u : (format == XXEMUL_IMAGE_PE64 ? 8u : 4u);
             value = width == 2u ? xxemul_pe_u16(target) : xxemul_pe_u32(target);
             if (width == 8u) value |= (uint64_t)xxemul_pe_u32(target + 4u) << 32;

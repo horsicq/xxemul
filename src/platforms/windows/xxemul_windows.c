@@ -226,13 +226,16 @@ typedef struct win_module {
     uint16_t api_count;
     uint8_t building;
     uint64_t image_size, allocation, init_order, ldr_name, ldr_name_capacity;
-    uint32_t generation, references, entry_rva, export_rva, export_size, resource_rva, resource_size, dependencies;
+    uint32_t generation, references, entry_rva, code_rva, export_rva, export_size, resource_rva, resource_size, dependencies;
     uint8_t real, live, initialized, initializing, data_only, thread_callbacks_disabled, primary;
     win_tls_image tls;
     char file_path[2048];
 } win_module;
 typedef struct win_dll_frame {
     xxemul_x86_state caller;
+    xxemul_arm_state arm_caller;
+    xxemul_mode arm_mode;
+    uint64_t callback_sp;
     uint32_t owner_id, unload_mask, notify_mask, exit_code, current_generation;
     uint32_t notify_generations[WIN_MAX_MODULES];
     uint16_t root_slot, current_slot;
@@ -905,7 +908,7 @@ struct xxemul_windows {
     xxemul *emulator;
     struct win_fdi_state *fdi;
     /* Borrowed reverse-symbol result; no address/result cache is retained. */
-    char native_symbol[145];
+    char native_symbol[192];
     uint64_t image_base;
     uint64_t image_size;
     uint32_t image_entry_rva;
@@ -5307,7 +5310,8 @@ static int win_primary_dll_register(xxemul_windows *process, const uint8_t *opti
     const char *leaf = process->program_path, *at;
     win_module *module;
     if (!win_image_runs_as_dll(win_le16(process->emulator->region_data + nt + 22u), optional_size >= 70u ? win_le16(optional + 68u) : 0u)) return 1;
-    if (process->emulator->arch != XXEMUL_ARCH_X86 || slot >= WIN_MAX_MODULES || optional_size < directory + 16u || win_le32(optional + 16u) >= process->image_size ||
+    if ((process->emulator->arch != XXEMUL_ARCH_X86 && process->emulator->arch != XXEMUL_ARCH_ARM) ||
+        slot >= WIN_MAX_MODULES || optional_size < directory + 16u || win_le32(optional + 16u) >= process->image_size ||
         process->dll_generation == UINT32_MAX)
         return 0;
     module = &process->modules[slot];
@@ -5839,6 +5843,8 @@ static int win_prepare_runtime(xxemul_windows *process, const char *const *argum
          * Windows ARM64 reserves X18 for its TEB; ARM32 has no x86 segment. */
         emulator->arm.sp = stack_top & ~(uint64_t)(word_size == 8u ? 15u : 7u);
         emulator->arm.gpr[word_size == 8u ? 30u : 14u] = win_resolve(process, word_size == 8u ? "kernel32.dll" : "coredll.dll", "ExitProcess");
+        if (word_size == 4u && !emulator->arm.gpr[14])
+            emulator->arm.gpr[14] = win_resolve(process, "kernel32.dll", "ExitProcess");
         if (word_size == 8u) emulator->arm.gpr[18] = process->runtime_base;
     } else {
         uint64_t initial_sp = stack_top - (word_size == 8u ? 40u : 4u);
@@ -6041,6 +6047,19 @@ xxemul_windows *xxemul_windows_create(xxemul *emulator, const char *program_path
         if (status) *status = XXEMUL_STATUS_OUT_OF_MEMORY;
         return NULL;
     }
+    if (emulator->arch == XXEMUL_ARCH_ARM) {
+        if (process->main_dll_slot) process->modules[process->main_dll_slot - 1u].init_order = ++process->dll_sequence;
+        process->startup_pending = (uint8_t)(process->main_dll_slot || process->main_tls.callbacks);
+        for (size_t i = 0; i < process->module_count; ++i) {
+            const win_module *module = &process->modules[i];
+            if (module->real && module->live && !module->initialized && (module->entry_rva || module->tls.callbacks))
+                process->startup_pending = 1u;
+        }
+        if (process->startup_pending) {
+            process->loader_entry = emulator->arm.pc;
+            emulator->arm.pc = process->runtime_base + WIN_LOADER_START_OFFSET;
+        }
+    }
     if (emulator->arch == XXEMUL_ARCH_X86) {
         size_t slot;
         /* A managed EXE is started by the Windows loader through
@@ -6221,24 +6240,30 @@ uint32_t xxemul_windows_exit_code(const xxemul_windows *process)
 /* Debug metadata reads must not deliver guest faults, invoke memory hooks,
  * change LastError, or acquire DLL references. Bound both the current PE
  * view and the actual owned mapping before taking a host byte pointer. */
-static const uint8_t *win_symbol_rva(const xxemul_windows *process, const win_module *module, uint64_t limit, uint64_t rva, uint64_t count)
+typedef struct {
+    uint64_t base, image_size;
+    char name[96];
+    int data_only;
+} win_symbol_image;
+
+static const uint8_t *win_symbol_rva(const xxemul_windows *process, uint64_t base, uint64_t image_size, uint64_t limit, uint64_t rva, uint64_t count)
 {
     const xxemul *emulator = process->emulator;
     uint64_t offset;
-    if (limit > module->image_size || rva > limit || count > limit - rva) return NULL;
-    if (module->base - emulator->region_address >= emulator->region_size) return win_host_bytes(process, module->base + rva, count);
-    offset = module->base - emulator->region_address;
+    if (limit > image_size || rva > limit || count > limit - rva) return NULL;
+    if (base - emulator->region_address >= emulator->region_size) return win_host_bytes(process, base + rva, count);
+    offset = base - emulator->region_address;
     if (offset > emulator->region_size || rva > emulator->region_size - offset || count > emulator->region_size - offset - rva) return NULL;
     return emulator->region_data + (size_t)(offset + rva);
 }
-static int win_symbol_string(const xxemul_windows *process, const win_module *module, uint64_t limit, uint32_t rva, char name[96], size_t *budget)
+static int win_symbol_string(const xxemul_windows *process, const win_symbol_image *module, uint64_t limit, uint32_t rva, char name[96], size_t *budget)
 {
     size_t i;
     /* Long valid C++ names must not hide unrelated short exports. Validate
      * the entire bounded string, but only copy a representable selector. */
     name[0] = 0;
     for (i = 0u; i < 4096u; ++i) {
-        const uint8_t *byte = win_symbol_rva(process, module, limit, (uint64_t)rva + i, 1u);
+        const uint8_t *byte = win_symbol_rva(process, module->base, module->image_size, limit, (uint64_t)rva + i, 1u);
         if (!byte || !*budget) return 0;
         --*budget;
         if (i < 96u) name[i] = (char)*byte;
@@ -6291,9 +6316,11 @@ static xxemul_status win_image_owner_base(xxemul_windows *process, uint64_t addr
     *base = found ? owner : 0u;
     return XXEMUL_STATUS_OK;
 }
+static int win_dll_machine_matches(xxemul_windows *process, uint16_t machine);
+
 static const char *win_real_symbol(xxemul_windows *process, uint64_t address)
 {
-    const win_module *module = NULL;
+    win_symbol_image image, *module = NULL;
     const uint8_t *header, *optional, *directory, *functions, *names, *ordinals;
     uint64_t limit, optional_rva, wanted;
     uint32_t nt, directory_offset, exports, export_size, count, named, ordinal_base, headers;
@@ -6307,21 +6334,36 @@ static const char *win_real_symbol(xxemul_windows *process, uint64_t address)
         const win_module *candidate = &process->modules[i];
         if (!candidate->live || !candidate->real || address < candidate->base || address - candidate->base >= candidate->image_size) continue;
         if (module) return NULL;
-        module = candidate;
+        if (!memchr(candidate->name, 0, sizeof(candidate->name)) || !win_copy(image.name, sizeof(image.name), candidate->name)) return NULL;
+        image.base = candidate->base;
+        image.image_size = candidate->image_size;
+        image.data_only = candidate->data_only;
+        module = &image;
     }
-    if (!module || !memchr(module->name, 0, sizeof(module->name)) || !win_symbol_representable(module->name, 1)) return NULL;
+    /* The main EXE is mapped separately from the loader's DLL list. */
+    if (!module && address >= process->image_base && address - process->image_base < process->image_size) {
+        const char *leaf = process->program_path;
+        for (const char *p = leaf; *p; ++p)
+            if (*p == '/' || *p == '\\') leaf = p + 1;
+        if (!win_copy(image.name, sizeof(image.name), leaf)) return NULL;
+        image.base = process->image_base;
+        image.image_size = process->image_size;
+        image.data_only = 0;
+        module = &image;
+    }
+    if (!module || !win_symbol_representable(module->name, 1)) return NULL;
     limit = module->image_size;
-    header = win_symbol_rva(process, module, limit, 0u, 64u);
+    header = win_symbol_rva(process, module->base, module->image_size, limit, 0u, 64u);
     if (!header || header[0] != 'M' || header[1] != 'Z') return NULL;
     nt = win_le32(header + 0x3cu);
-    header = win_symbol_rva(process, module, limit, nt, 24u);
-    if (!header || memcmp(header, "PE\0\0", 4u) || win_le16(header + 4u) != (win_word_size(process->emulator) == 8u ? 0x8664u : 0x14cu)) return NULL;
+    header = win_symbol_rva(process, module->base, module->image_size, limit, nt, 24u);
+    if (!header || memcmp(header, "PE\0\0", 4u) || !win_dll_machine_matches(process, win_le16(header + 4u))) return NULL;
     optional_size = win_le16(header + 20u);
     sections = win_le16(header + 6u);
     optional_rva = (uint64_t)nt + 24u;
     directory_offset = win_word_size(process->emulator) == 8u ? 112u : 96u;
     if (optional_size < directory_offset + 8u) return NULL;
-    optional = win_symbol_rva(process, module, limit, optional_rva, optional_size);
+    optional = win_symbol_rva(process, module->base, module->image_size, limit, optional_rva, optional_size);
     if (!optional || win_le16(optional) != (directory_offset == 112u ? 0x20bu : 0x10bu) || !win_le32(optional + directory_offset - 4u)) return NULL;
     limit = win_le32(optional + 56u);
     if (!limit || limit > module->image_size || optional_rva > limit || optional_size > limit - optional_rva) return NULL;
@@ -6333,16 +6375,16 @@ static const char *win_real_symbol(xxemul_windows *process, uint64_t address)
     if (wanted >= limit || wanted > UINT32_MAX) return NULL;
     exports = win_le32(optional + directory_offset);
     export_size = win_le32(optional + directory_offset + 4u);
-    if (!exports || export_size < 40u || !(directory = win_symbol_rva(process, module, limit, exports, export_size))) return NULL;
+    if (!exports || export_size < 40u || !(directory = win_symbol_rva(process, module->base, module->image_size, limit, exports, export_size))) return NULL;
     /* An address in this range names forwarder text, never its terminal API. */
     if (wanted >= exports && wanted - exports < export_size) return NULL;
     ordinal_base = win_le32(directory + 16u);
     count = win_le32(directory + 20u);
     named = win_le32(directory + 24u);
     if (!count || count > 65536u || named > 65536u || !win_le32(directory + 28u) || (named && (!win_le32(directory + 32u) || !win_le32(directory + 36u)))) return NULL;
-    functions = win_symbol_rva(process, module, limit, win_le32(directory + 28u), (uint64_t)count * 4u);
-    names = win_symbol_rva(process, module, limit, win_le32(directory + 32u), (uint64_t)named * 4u);
-    ordinals = win_symbol_rva(process, module, limit, win_le32(directory + 36u), (uint64_t)named * 2u);
+    functions = win_symbol_rva(process, module->base, module->image_size, limit, win_le32(directory + 28u), (uint64_t)count * 4u);
+    names = win_symbol_rva(process, module->base, module->image_size, limit, win_le32(directory + 32u), (uint64_t)named * 4u);
+    ordinals = win_symbol_rva(process, module->base, module->image_size, limit, win_le32(directory + 36u), (uint64_t)named * 2u);
     if (!functions || (named && (!names || !ordinals))) return NULL;
     for (i = 0u; i < count; ++i) {
         uint32_t rva = win_le32(functions + i * 4u);
@@ -6350,6 +6392,25 @@ static const char *win_real_symbol(xxemul_windows *process, uint64_t address)
         if (!rva || rva != wanted) continue;
         matched = 1;
         if (ordinal_base <= UINT16_MAX && i <= UINT16_MAX - ordinal_base && ordinal_base + i < best_ordinal) best_ordinal = ordinal_base + i;
+    }
+    /* Thumb exports carry the state bit while the debugger PC is aligned.
+     * Only accept the tagged alias inside an executable section. */
+    if (!matched && process->emulator->arch == XXEMUL_ARCH_ARM && directory_offset == 96u &&
+        !(wanted & 1u) && wanted + 1u < limit && !module->data_only) {
+        for (i = 0; i < sections; ++i) {
+            const uint8_t *section = win_symbol_rva(process, module->base, module->image_size, limit, optional_rva + optional_size + i * 40u, 40u);
+            if (!section) return NULL;
+            uint32_t start = win_le32(section + 12u);
+            if (!(win_le32(section + 36u) & 0x20000000u) || wanted < start || wanted - start >= win_le32(section + 8u)) continue;
+            ++wanted;
+            for (uint32_t j = 0; j < count; ++j) {
+                if (win_le32(functions + j * 4u) != wanted) continue;
+                matched = 1;
+                if (ordinal_base <= UINT16_MAX && j <= UINT16_MAX - ordinal_base) best_ordinal = ordinal_base + j;
+                break;
+            }
+            break;
+        }
     }
     if (!matched) return NULL;
     for (i = 0u; i < named; ++i) {
@@ -6375,6 +6436,57 @@ static const char *win_real_symbol(xxemul_windows *process, uint64_t address)
     return process->native_symbol;
 }
 
+static const char *win_loader_symbol(const xxemul_windows *process, uint64_t address)
+{
+    uint64_t offset = address - process->runtime_base;
+    if (offset == WIN_LOADER_START_OFFSET) return "Loader!Start";
+    if (offset == WIN_PROCESS_RETURN_OFFSET) return "Loader!ProcessReturn";
+    if (offset == WIN_DLL_RETURN_OFFSET || (offset == WIN_DLL_RETURN_OFFSET + 1u &&
+        process->emulator->arch == XXEMUL_ARCH_ARM && win_word_size(process->emulator) == 4u)) {
+        if (process->dll_depth) {
+            const win_dll_frame *frame = &process->dll_frames[process->dll_depth - 1u];
+            if (frame->notifying) return frame->invoking_tls ? "Loader!TlsReturn" : "Loader!DllMainReturn";
+        }
+        return "Loader!CallbackReturn";
+    }
+    return NULL;
+}
+
+const char *xxemul_windows_loader_operation(const xxemul *emulator, uint64_t address)
+{
+    const xxemul_windows *process = emulator ? emulator->windows : NULL;
+    if (!process) return NULL;
+    switch (address - process->runtime_base) {
+        case WIN_LOADER_START_OFFSET: return "<loader startup>";
+        case WIN_DLL_RETURN_OFFSET: return "<resume loader>";
+        case WIN_PROCESS_RETURN_OFFSET: return "<process return>";
+        default: return NULL;
+    }
+}
+
+int xxemul_windows_callback_return(const xxemul *emulator, uint64_t *pc, uint64_t *sp)
+{
+    const xxemul_windows *process = emulator ? emulator->windows : NULL;
+    if (!process || !pc || !sp || !process->dll_depth) return 0;
+    const win_dll_frame *frame = &process->dll_frames[process->dll_depth - 1u];
+    if (!frame->notifying || frame->owner_id != process->threads[process->thread_current].id) return 0;
+    uint64_t target = process->runtime_base + WIN_DLL_RETURN_OFFSET;
+    uint8_t width = win_word_size(emulator);
+    if (emulator->arch == XXEMUL_ARCH_ARM) {
+        uint64_t link = emulator->arm.gpr[width == 8u ? 30u : 14u];
+        if (emulator->arm.pc == target || emulator->arm.sp > frame->arm_caller.sp ||
+            (link != target && !(width == 4u && link == target + 1u))) return 0;
+        *sp = frame->arm_caller.sp;
+    } else if (emulator->arch == XXEMUL_ARCH_X86) {
+        if (emulator->x86.ip == target || emulator->x86.gpr[XXEMUL_X86_RSP] > frame->callback_sp) return 0;
+        const uint8_t *saved = win_host_bytes(process, frame->callback_sp, width);
+        if (!saved || (width == 8u ? win_le64(saved) : win_le32(saved)) != target) return 0;
+        *sp = frame->callback_sp + width;
+    } else return 0;
+    *pc = target;
+    return 1;
+}
+
 const char *xxemul_windows_thunk_name(const xxemul *emulator, uint64_t address)
 {
     xxemul_windows *process;
@@ -6389,9 +6501,40 @@ const char *xxemul_windows_thunk_name(const xxemul *emulator, uint64_t address)
     }
     index = win_api_index(process, address);
     if (index < process->api_count) return process->apis[index].name;
-    name = win_real_symbol(process, address);
+    name = win_loader_symbol(process, address);
+    if (!name) name = win_real_symbol(process, address);
     separator = name ? strchr(name, '!') : NULL;
     return separator ? separator + 1 : name;
+}
+
+static int win_visit_images(const xxemul *emulator, xxemul_windows_image_fn visit, xxemul_windows_image_ex_fn visit_ex, void *user)
+{
+    const xxemul_windows *process = emulator ? emulator->windows : NULL;
+    if (!process || (!visit && !visit_ex) || !process->image_size) return 0;
+    uint64_t base = process->image_base;
+    uint32_t entry = process->image_entry_rva;
+    if (emulator->arch == XXEMUL_ARCH_ARM && emulator->mode != XXEMUL_MODE_ARM_A64) entry &= ~1u;
+    uint64_t code = entry && entry < process->image_size ? base + entry : 0;
+    if (visit_ex) visit_ex(user, process->program_path, base, base + process->image_size, code, 0);
+    else visit(user, process->program_path, base, base + process->image_size, code);
+    for (size_t i = 0; i < process->module_count; ++i) {
+        const win_module *m = &process->modules[i];
+        if (!m->live || !m->real || m->primary || !m->file_path[0] || !m->image_size || m->base == base) continue;
+        code = m->code_rva ? m->base + m->code_rva : 0;
+        if (visit_ex) visit_ex(user, m->file_path, m->base, m->base + m->image_size, code, m->generation);
+        else visit(user, m->file_path, m->base, m->base + m->image_size, code);
+    }
+    return 1;
+}
+
+int xxemul_windows_visit_images(const xxemul *emulator, xxemul_windows_image_fn visit, void *user)
+{
+    return win_visit_images(emulator, visit, NULL, user);
+}
+
+int xxemul_windows_visit_images_ex(const xxemul *emulator, xxemul_windows_image_ex_fn visit, void *user)
+{
+    return win_visit_images(emulator, NULL, visit, user);
 }
 
 const char *xxemul_windows_thunk_qualified_name(const xxemul *emulator, uint64_t address)
@@ -6406,7 +6549,9 @@ const char *xxemul_windows_thunk_qualified_name(const xxemul *emulator, uint64_t
         if (data_name) return data_name;
     }
     index = win_api_index(process, address);
-    return index < process->api_count ? process->apis[index].qualified : win_real_symbol(process, address);
+    if (index < process->api_count) return process->apis[index].qualified;
+    const char *loader = win_loader_symbol(process, address);
+    return loader ? loader : win_real_symbol(process, address);
 }
 
 /* Open an image file and attach it to a drive letter of a live Windows process. */
@@ -20072,7 +20217,7 @@ static int win_exception_api_name(const char *name)
 static int win_arm_try_step(xxemul_windows *process, xxemul_step_info *info, xxemul_status *status)
 {
     xxemul *emulator = process->emulator;
-    uint64_t ip = emulator->arm.pc, result = 0, return_address;
+    uint64_t ip = emulator->arm.pc, result = 0, return_address, dll_sequence_before;
     size_t index;
     uint64_t arguments[16] = {0};
     uint8_t word_size = win_word_size(emulator), register_count = word_size == 8u ? 8u : 4u;
@@ -20081,6 +20226,17 @@ static int win_arm_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
     xxemul_status call_status;
     uint32_t timeout = 0u;
     int wait_single, wait_multiple;
+    if (process->startup_pending) {
+        process->startup_pending = 0u;
+        process->tls_started = 1;
+        if (ip == process->runtime_base + WIN_LOADER_START_OFFSET) emulator->arm.pc = process->loader_entry;
+        *status = win_dll_startup_begin(process, info);
+        return 1;
+    }
+    if (ip == process->runtime_base + WIN_DLL_RETURN_OFFSET && process->dll_depth) {
+        *status = win_dll_continue(process, 1, info);
+        return 1;
+    }
     if (ip == process->runtime_base + WIN_THREAD_RETURN_OFFSET) {
         uint32_t exit_code = process->threads[process->thread_current].crt_autoclose_handle ? 0u : (uint32_t)emulator->arm.gpr[0];
         *status = win_thread_finish(process, exit_code, info);
@@ -20117,6 +20273,7 @@ static int win_arm_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
      * scalar arguments. Register-context and guest-callback APIs require
      * architecture-specific implementations and are deliberately rejected. */
     if (strcmp(api->name, "LoadLibraryA") && strcmp(api->name, "LoadLibraryW") && strcmp(api->name, "LoadLibraryExA") && strcmp(api->name, "LoadLibraryExW") &&
+        strcmp(api->name, "FreeLibrary") && strcmp(api->name, "GetLastError") && strcmp(api->name, "SetLastError") &&
         strcmp(api->name, "GetProcAddress") && strcmp(api->name, "VirtualProtect") && strcmp(api->name, "FlushInstructionCache") && strcmp(api->name, "CacheSync") &&
         strcmp(api->name, "ExitProcess") && strcmp(api->name, "GetStdHandle") && strcmp(api->name, "WriteFile") && strcmp(api->name, "GetCurrentProcess") &&
         strcmp(api->name, "GetModuleHandleA") && strcmp(api->name, "GetModuleHandleW") && !win_exception_api_name(api->name)) {
@@ -20140,6 +20297,10 @@ static int win_arm_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
         if (win_load(process, win_current_teb(process) + (word_size == 8u ? 0x68u : 0x34u), 4u, &error)) process->last_error = (uint32_t)error;
     }
     if (win_exception_api(process, api, arguments, return_address, info, status)) return 1;
+    if (win_equal(api->name, "ExitProcess") && win_dll_exit_needed(process)) {
+        *status = win_dll_exit(process, (uint32_t)arguments[0], info);
+        return 1;
+    }
     if (win_equal(api->name, "ExitThread") || win_equal(api->name, "_endthread") || win_equal(api->name, "_endthreadex")) {
         uint32_t exit_code = win_equal(api->name, "_endthread") ? 0u : (uint32_t)arguments[0];
         *status = win_thread_finish(process, exit_code, info);
@@ -20152,6 +20313,7 @@ static int win_arm_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
         timeout = (uint32_t)arguments[index];
         arguments[index] = 0u;
     }
+    dll_sequence_before = process->dll_sequence;
     call_status = win_call(process, api, arguments, &result);
     (void)win_store(process, win_current_teb(process) + (word_size == 8u ? 0x68u : 0x34u), 4u, process->last_error);
     if (info != NULL) {
@@ -20167,6 +20329,7 @@ static int win_arm_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
             emulator->arm.pstate = (emulator->arm.pstate & ~UINT32_C(0x20)) | ((return_address & 1u) != 0u ? 0x20u : 0u);
             emulator->arm.pc = return_address & UINT32_C(0xfffffffe);
         } else emulator->arm.pc = return_address;
+        if (win_dll_after_api(process, dll_sequence_before, info, status)) return 1;
         {
             win_thread_context *thread = &process->threads[process->thread_current];
             int yield = thread->blocked == 3u;
@@ -23796,35 +23959,7 @@ int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
             *status = win_window_wait_resume(process, info);
             return 1;
         }
-        if (process->dll_pending) {
-            size_t dll_slot = process->dll_pending - 1u;
-            int unloading = process->dll_pending_unload;
-            process->dll_pending = 0u;
-            process->dll_pending_unload = 0u;
-            *status = win_dll_begin(process, dll_slot, unloading, 0, info);
-            return 1;
-        }
-        if (!process->dll_depth) {
-            size_t dll_slot;
-            if (win_dll_uninitialized(process, &dll_slot)) {
-                *status = win_dll_begin(process, dll_slot, 0, 0, info);
-                return 1;
-            }
-        } else {
-            /* An ordinary API in DllMain/TLS must not start an older queued
-             * dependent. A forwarder may nevertheless load a fresh DLL in
-             * this call without setting dll_pending. Its reserved slot
-             * precedes its recursively loaded dependencies; initialize that
-             * new root and its closure before returning to guest code. */
-            size_t dll_slot;
-            for (dll_slot = 0u; dll_slot < process->module_count; ++dll_slot) {
-                win_module *module = &process->modules[dll_slot];
-                if (module->real && module->live && !module->initialized && !module->initializing && module->init_order > dll_sequence_before) {
-                    *status = win_dll_begin(process, dll_slot, 0, 0, info);
-                    return 1;
-                }
-            }
-        }
+        if (win_dll_after_api(process, dll_sequence_before, info, status)) return 1;
         if (process->dialog_pending) {
             win_dialog_frame *frame = &process->dialogs[process->dialog_pending - 1u];
             process->dialog_pending = 0u;

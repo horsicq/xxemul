@@ -1,7 +1,11 @@
 /* Copyright (c) 2026 hors<horsicq@gmail.com> */
 
 #include "xxemul_internal.h"
+#include <xxemul/xxemul_legacy.h>
 
+#include <limits.h>
+
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -10,10 +14,20 @@
 #define HUNK_MAX_REGION (256u * 1024u * 1024u)
 #define HUNK_RUNTIME (1024u * 1024u + 8192u + 16u)
 
+/* Copies of the parser cursor share the read window during RELRELOC32
+ * dialect selection. The bytes are always addressed by absolute offset. */
+typedef struct hunk_window {
+    int (*read_at)(void *, uint64_t, void *, size_t);
+    void *context;
+    size_t start, length;
+    uint8_t bytes[4096];
+} hunk_window;
+
 typedef struct hunk_reader {
     const uint8_t *data;
     size_t size, pos;
     int failed;
+    hunk_window *window;
 } hunk_reader;
 typedef struct hunk_segment {
     uint32_t address, size;
@@ -38,7 +52,25 @@ static uint32_t take(hunk_reader *r, unsigned n)
         r->failed = 1;
         return 0;
     }
-    for (i = 0; i < n; ++i) value = value << 8 | r->data[r->pos++];
+    const uint8_t *p;
+    if (r->data) p = r->data + r->pos;
+    else {
+        hunk_window *w = r->window;
+        if (w->length < n || r->pos < w->start || r->pos - w->start > w->length - n) {
+            size_t bytes = r->size - r->pos;
+            if (bytes > sizeof(w->bytes)) bytes = sizeof(w->bytes);
+            w->length = 0;
+            if (!w->read_at(w->context, r->pos, w->bytes, bytes)) {
+                r->failed = 1;
+                return 0;
+            }
+            w->start = r->pos;
+            w->length = bytes;
+        }
+        p = w->bytes + (r->pos - w->start);
+    }
+    for (i = 0; i < n; ++i) value = value << 8 | p[i];
+    r->pos += n;
     return value;
 }
 static int skip(hunk_reader *r, uint64_t n)
@@ -76,9 +108,8 @@ static int relocations(hunk_reader *r, xxemul *e, const hunk_segment *segments, 
     return !r->failed;
 }
 
-xxemul *xxemul_load_amigahunk(const uint8_t *image, size_t size, uint64_t base, xxemul_status *status)
+static xxemul *parse_hunk(hunk_reader r, uint64_t base, xxemul_status *status)
 {
-    hunk_reader r = {image, size, 0, 0};
     hunk_segment *segments = NULL;
     xxemul *e = NULL;
     uint32_t table, first, last, count, i, current = 0;
@@ -114,13 +145,15 @@ xxemul *xxemul_load_amigahunk(const uint8_t *image, size_t size, uint64_t base, 
         end += bytes + 8;
     }
     if (!segments[0].size) goto fail;
-    e = xxemul_create_empty(XXEMUL_ARCH_M68K, XXEMUL_MODE_M68K_68000, 0, (size_t)end + HUNK_RUNTIME, status);
-    if (!e) goto fail;
-    *status = XXEMUL_STATUS_INVALID_IMAGE;
-    for (i = 0; i < count; ++i) {
-        write_be(e->region_data + segments[i].address - 8, segments[i].size + 8);
-        /* The seglist BPTR addresses the link word, not the size word. */
-        write_be(e->region_data + segments[i].address - 4, i + 1 < count ? (segments[i + 1].address - 4) >> 2 : 0);
+    if (r.data) {
+        e = xxemul_create_empty(XXEMUL_ARCH_M68K, XXEMUL_MODE_M68K_68000, 0, (size_t)end + HUNK_RUNTIME, status);
+        if (!e) goto fail;
+        *status = XXEMUL_STATUS_INVALID_IMAGE;
+        for (i = 0; i < count; ++i) {
+            write_be(e->region_data + segments[i].address - 8, segments[i].size + 8);
+            /* The seglist BPTR addresses the link word, not the size word. */
+            write_be(e->region_data + segments[i].address - 4, i + 1 < count ? (segments[i + 1].address - 4) >> 2 : 0);
+        }
     }
     while (r.pos < r.size && !r.failed) {
         uint32_t type = take(&r, 4) & 0x3fffffffu;
@@ -135,7 +168,15 @@ xxemul *xxemul_load_amigahunk(const uint8_t *image, size_t size, uint64_t base, 
             if (!skip(&r, (uint64_t)n * 4)) goto fail;
         } else if (type == 0x3f0) {
             while ((n = take(&r, 4)) != 0 && !r.failed) {
-                if (!skip(&r, (uint64_t)n * 4 + 4)) goto fail;
+                size_t start = r.pos;
+                if (!skip(&r, (uint64_t)n * 4)) goto fail;
+                uint32_t value = take(&r, 4);
+                if (r.failed) goto fail;
+                if (e && body && current < count && value < segments[current].size) {
+                    char scope[24];
+                    snprintf(scope, sizeof(scope), "Hunk%u", (unsigned)(first + current));
+                    xxemul_m68k_add_label(e, segments[current].address + value, scope, r.data + start, (size_t)n * 4);
+                }
             }
         } else if (current >= count) goto fail;
         else if (type >= 0x3e9 && type <= 0x3eb) {
@@ -147,7 +188,7 @@ xxemul *xxemul_load_amigahunk(const uint8_t *image, size_t size, uint64_t base, 
             if (type != 0x3eb) {
                 size_t pos = r.pos;
                 if (!skip(&r, bytes)) goto fail;
-                memcpy(e->region_data + segments[current].address, r.data + pos, (size_t)bytes);
+                if (e) memcpy(e->region_data + segments[current].address, r.data + pos, (size_t)bytes);
             }
             body = 1;
         } else if (type == 0x3f2) {
@@ -165,10 +206,16 @@ xxemul *xxemul_load_amigahunk(const uint8_t *image, size_t size, uint64_t base, 
                     if (!relocations(&probe, e, segments, current, first, count, 2, 1, 0)) goto fail;
                 }
             }
-            if (!relocations(&r, e, segments, current, first, count, width, type == 0x3fd, 1)) goto fail;
+            if (!relocations(&r, e, segments, current, first, count, width, type == 0x3fd, e != NULL)) goto fail;
         } else goto fail;
     }
     if (r.failed || current != count || body) goto fail;
+    if (!e) {
+        free(segments);
+        *status = XXEMUL_STATUS_OK;
+        return NULL;
+    }
+    xxemul_m68k_finish_labels(e);
     e->amiga_hunk_base = (uint32_t)base;
     e->amiga_hunk_end = (uint32_t)end;
     e->m68k.pc = segments[0].address;
@@ -181,4 +228,20 @@ fail:
     free(segments);
     xxemul_destroy(e);
     return NULL;
+}
+
+xxemul *xxemul_load_amigahunk(const uint8_t *image, size_t size, uint64_t base, xxemul_status *status)
+{
+    hunk_reader r = {image, size, 0, 0, NULL};
+    return parse_hunk(r, base, status);
+}
+
+int xxemul_probe_hunk_layout(uint64_t size, int (*read_at)(void *, uint64_t, void *, size_t), void *context)
+{
+    if (!read_at || size > LONG_MAX || (size & 3u)) return 0;
+    hunk_window window = {read_at, context, 0, 0, {0}};
+    hunk_reader r = {NULL, (size_t)size, 0, 0, &window};
+    xxemul_status status;
+    (void)parse_hunk(r, 0, &status);
+    return status == XXEMUL_STATUS_OK;
 }

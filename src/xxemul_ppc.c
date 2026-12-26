@@ -98,6 +98,24 @@ static int branch_condition(xxemul *e, unsigned bo, unsigned bi)
     return ctr_ok && ((bo & 16u) || ((e->ppc.cr >> (31u - bi)) & 1u) == ((bo >> 3) & 1u));
 }
 
+/* Classic integer arithmetic. Subtraction is B + ~A + carry, so CA
+ * means no borrow. OE updates OV and latches SO before Rc samples it. */
+static uint64_t ppc_sum(xxemul *e, uint64_t left, uint64_t right, unsigned carry, int update_ca, int oe)
+{
+    uint64_t result = left + right + carry;
+    uint64_t sign = e->decode_mode == 64 ? UINT64_C(1) << 63 : UINT64_C(1) << 31;
+    if (update_ca) {
+        uint64_t carries = (left & right) | ((left | right) & ~result);
+        e->ppc.xer = (e->ppc.xer & ~UINT32_C(0x20000000)) | ((carries & sign) ? UINT32_C(0x20000000) : 0);
+    }
+    if (oe) {
+        uint64_t overflow = (left ^ result) & (right ^ result);
+        e->ppc.xer &= ~UINT32_C(0x40000000);
+        if (overflow & sign) e->ppc.xer |= UINT32_C(0xc0000000);
+    }
+    return result;
+}
+
 static xxemul_status execute_classic(xxemul *e, const cdisasm_ppc_instruction *insn, uint64_t *next)
 {
     xxemul_ppc_state *r = &e->ppc;
@@ -110,6 +128,12 @@ static xxemul_status execute_classic(xxemul *e, const cdisasm_ppc_instruction *i
     if (insn->length != 4) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     switch (major) {
         case 7: result = a * imm; break; /* mulli */
+        case 8: result = ppc_sum(e, ~a, imm, 1, 1, 0); break; /* subfic */
+        case 12:
+        case 13: /* addic, addic. (RA=0 reads R0 here) */
+            result = ppc_sum(e, a, imm, 0, 1, 0);
+            record = major == 13;
+            break;
         case 14:
         case 15: /* addi, addis (POWER cal, cau) */ result = (ra ? a : 0) + (major == 15 ? imm << 16 : imm); break;
         case 10:
@@ -159,14 +183,24 @@ static xxemul_status execute_classic(xxemul *e, const cdisasm_ppc_instruction *i
         case 45: return transfer(e, insn, major == 42 || major == 43, 0);
         case 58:
         case 62: /* ld[u], lwa, std[u]; other dialects can use these encodings for FPR memory. */ return transfer(e, insn, major == 58 && (word & 3u) == 2u, 0);
-        case 31:
+        case 31: {
+            unsigned carry = (r->xer >> 29) & 1u;
+            int oe = (xo & 512u) != 0;
             record = insn->rc;
             switch (xo) {
                 case 0:
                 case 32: /* cmp, cmpl */ compare(r, (word >> 23) & 7u, a, b, (word >> 21) & 1u, xo == 0); return XXEMUL_STATUS_OK;
-                case 266: result = a + b; break;                                    /* add */
-                case 40: result = b - a; break;                                     /* subf */
-                case 104: result = 0u - a; break;                                   /* neg */
+                case 266: case 778: result = ppc_sum(e, a, b, 0, 0, oe); break;           /* add */
+                case 40:  case 552: result = ppc_sum(e, ~a, b, 1, 0, oe); break;          /* subf */
+                case 104: case 616: result = ppc_sum(e, ~a, 0, 1, 0, oe); break;          /* neg */
+                case 10:  case 522: result = ppc_sum(e, a, b, 0, 1, oe); break;           /* addc */
+                case 138: case 650: result = ppc_sum(e, a, b, carry, 1, oe); break;       /* adde */
+                case 202: case 714: result = ppc_sum(e, a, 0, carry, 1, oe); break;       /* addze */
+                case 234: case 746: result = ppc_sum(e, a, UINT64_MAX, carry, 1, oe); break; /* addme */
+                case 8:   case 520: result = ppc_sum(e, ~a, b, 1, 1, oe); break;          /* subfc */
+                case 136: case 648: result = ppc_sum(e, ~a, b, carry, 1, oe); break;      /* subfe */
+                case 200: case 712: result = ppc_sum(e, ~a, 0, carry, 1, oe); break;      /* subfze */
+                case 232: case 744: result = ppc_sum(e, ~a, UINT64_MAX, carry, 1, oe); break; /* subfme */
                 case 235: result = xxemul_sign_extend((uint32_t)(a * b), 4); break; /* mullw */
                 case 233: result = a * b; break;                                    /* mulld */
                 case 28:
@@ -265,6 +299,7 @@ static xxemul_status execute_classic(xxemul *e, const cdisasm_ppc_instruction *i
                 default: return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             }
             break;
+        }
         default: return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     }
     r->gpr[dest] = register_width(e, result);

@@ -68,12 +68,14 @@
  *   memory_hook/context         debugger memory hook
  *   m68k_trap_hook/context      platform trap hook (Atari ST, AmigaOS)
  *   audio                       host PCM output queue of the PC speaker
+ *   m68k_labels                 debug labels derived from the input image
  *   elf_primary, elf_names      ELF loader graph and symbol-name table, derived
  *                               from the image; the loader's run cursor is in "LNX "
  *   debug_traps, step_trace     debugger / diagnostic switches of this process */
 #define XXEMUL_STATE_HOST_FIELDS(X) \
     X(x86_decode_cache) \
     X(region_data) \
+    X(m68k_labels) \
     X(amigaos) \
     X(windows) \
     X(linux_process) \

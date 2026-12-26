@@ -276,11 +276,6 @@ static uint64_t win_dll_load(xxemul_windows *process,const char *name,uint32_t f
     image_size=win_le32(raw+optional+56u);entry=win_le32(raw+optional+16u);headers=win_le32(raw+optional+60u);section_count=win_le16(raw+nt+6u);
     if(!image_size || image_size>WIN_MAX_IO || entry>=image_size || headers>image_size || headers>(uint32_t)length ||
        !section_count || section_count>96u || section_count*40u>(uint32_t)length || optional+optional_size>(uint32_t)length-section_count*40u)goto invalid;
-    /* Loader callbacks currently use x86 call frames. Only load ARM code
-     * libraries without DllMain or TLS until ARM callbacks are supported. */
-    if(process->emulator->arch==XXEMUL_ARCH_ARM && !(flags&1u) &&
-       (entry || win_le32(raw+optional+dir_offset+9u*8u) || win_le32(raw+optional+dir_offset+9u*8u+4u))){
-        process->last_error=120u;goto failed;}
     /* Native delay imports remain owned by the guest's linker helper. CLR
      * initialization still requires a separate managed-runtime contract. */
     if(win_le32(raw+optional+dir_offset+14u*8u)||win_le32(raw+optional+dir_offset+14u*8u+4u)){
@@ -307,7 +302,18 @@ static uint64_t win_dll_load(xxemul_windows *process,const char *name,uint32_t f
     module=&process->modules[slot];generation=++process->dll_generation;
     memset(module,0,sizeof(*module));module->generation=generation;module->base=base;module->allocation=allocation;
     module->image_size=image_size;module->entry_rva=entry;module->references=1u;module->real=1u;module->live=1u;
+    /* Preserve the DLL's own instruction set, independently of its caller. */
+    if(entry && mapped->arch==XXEMUL_ARCH_ARM && mapped->mode==XXEMUL_MODE_ARM_T32)module->entry_rva|=1u;
     module->data_only=(uint8_t)(flags&1u);module->initialized=module->data_only;
+    /* A DLL built without DllMain can still export executable code. */
+    if (!module->data_only) {
+        for (i=0; i<section_count; ++i) {
+            const uint8_t *section=raw+optional+optional_size+40u*i;
+            uint32_t rva=win_le32(section+12u);
+            if ((win_le32(section+36u)&0x20000000u) && win_le32(section+16u) && rva && rva<image_size &&
+                (!module->code_rva || rva<module->code_rva)) module->code_rva=rva;
+        }
+    }
     if(slot==process->module_count)++process->module_count;
     module->export_rva=win_le32(raw+optional+dir_offset);module->export_size=win_le32(raw+optional+dir_offset+4u);
     module->resource_rva=win_le32(raw+optional+dir_offset+16u);module->resource_size=win_le32(raw+optional+dir_offset+20u);
@@ -409,16 +415,16 @@ static int win_dll_export_view(xxemul_windows *process,const win_module *module,
     uint16_t optional_size,sections;
     uint64_t at,limit=module->image_size;
     if(!module->live || !module->real)return 0;
-    header=win_symbol_rva(process,module,limit,0u,64u);
+    header=win_symbol_rva(process,module->base,module->image_size,limit,0u,64u);
     if(!header || header[0]!='M' || header[1]!='Z')return 0;
     nt=win_le32(header+0x3cu);
-    header=win_symbol_rva(process,module,limit,nt,24u);
+    header=win_symbol_rva(process,module->base,module->image_size,limit,nt,24u);
     if(!header || memcmp(header,"PE\0\0",4u) ||
        !win_dll_machine_matches(process,win_le16(header+4u)))return 0;
     optional_size=win_le16(header+20u);sections=win_le16(header+6u);
     at=(uint64_t)nt+24u;offset=win_word_size(process->emulator)==8u?112u:96u;
     if(optional_size<offset+8u)return 0;
-    optional=win_symbol_rva(process,module,limit,at,optional_size);
+    optional=win_symbol_rva(process,module->base,module->image_size,limit,at,optional_size);
     if(!optional || win_le16(optional)!=(offset==112u?0x20bu:0x10bu))return 0;
     directories=win_le32(optional+offset-4u);
     if(!directories || directories>(optional_size-offset)/8u)return 0;
@@ -429,18 +435,18 @@ static int win_dll_export_view(xxemul_windows *process,const win_module *module,
     memset(view,0,sizeof(*view));view->image_size=limit;
     view->rva=win_le32(optional+offset);view->size=win_le32(optional+offset+4u);
     if(!view->rva || view->size<40u ||
-       !(directory=win_symbol_rva(process,module,limit,view->rva,view->size)))return 0;
+       !(directory=win_symbol_rva(process,module->base,module->image_size,limit,view->rva,view->size)))return 0;
     view->ordinal_base=win_le32(directory+16u);view->count=win_le32(directory+20u);
     view->named=win_le32(directory+24u);
     if(!view->count || view->count>65536u || !win_le32(directory+28u))return 0;
-    view->functions=win_symbol_rva(process,module,limit,win_le32(directory+28u),(uint64_t)view->count*4u);
+    view->functions=win_symbol_rva(process,module->base,module->image_size,limit,win_le32(directory+28u),(uint64_t)view->count*4u);
     if(!view->functions)return 0;
     /* Numeric ordinals need only the EAT. Optional names must not hide an
      * otherwise present entry, and no name strings are scanned on this path. */
     if(by_ordinal)return 1;
     if(view->named>65536u || (view->named && (!win_le32(directory+32u)||!win_le32(directory+36u))))return 0;
-    view->names=win_symbol_rva(process,module,limit,win_le32(directory+32u),(uint64_t)view->named*4u);
-    view->ordinals=win_symbol_rva(process,module,limit,win_le32(directory+36u),(uint64_t)view->named*2u);
+    view->names=win_symbol_rva(process,module->base,module->image_size,limit,win_le32(directory+32u),(uint64_t)view->named*4u);
+    view->ordinals=win_symbol_rva(process,module->base,module->image_size,limit,win_le32(directory+36u),(uint64_t)view->named*2u);
     return !view->named || (view->names && view->ordinals);
 }
 
@@ -449,7 +455,7 @@ static int win_dll_export_string(xxemul_windows *process,const win_module *modul
 {
     size_t i;
     for(i=0u;i<4096u;++i){
-        const uint8_t *byte=win_symbol_rva(process,module,limit,(uint64_t)rva+i,1u);
+        const uint8_t *byte=win_symbol_rva(process,module->base,module->image_size,limit,(uint64_t)rva+i,1u);
         if(!byte || !*budget)return 0;
         --*budget;text[i]=(char)*byte;
         if(!*byte)return 1;
@@ -482,7 +488,7 @@ static uint64_t win_dll_export_bounded(xxemul_windows *process,win_module *modul
     }
     if(index>=view.count)return 0u;
     function_rva=win_le32(view.functions+index*4u);
-    if(!function_rva || !win_symbol_rva(process,module,view.image_size,function_rva,1u))return 0u;
+    if(!function_rva || !win_symbol_rva(process,module->base,module->image_size,view.image_size,function_rva,1u))return 0u;
     if(function_rva>=view.rva && function_rva-view.rva<view.size){
         char forward[4096],*dot;win_module *destination;const char *function;int existed;
         if(!win_dll_export_string(process,module,(uint64_t)view.rva+view.size,function_rva,forward,budget) ||

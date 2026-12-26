@@ -9,6 +9,11 @@
 extern "C" {
 #endif
 
+/** File images in the active ELF guest. Main program first. End is
+ * exclusive. Paths are borrowed for the duration of the callback. */
+typedef void (*xxemul_elf_image_fn)(void *user, const char *path, uint64_t base, uint64_t end, uint64_t code);
+XXEMUL_API int xxemul_elf_visit_images(const xxemul *cpu, xxemul_elf_image_fn visit, void *user);
+
 typedef struct xxemul_elf_shared xxemul_elf_shared;
 
 typedef struct xxemul_elf_shared_info {
@@ -89,6 +94,18 @@ XXEMUL_API xxemul_status xxemul_elf_shared_initializer_at(const xxemul_elf_share
  * The borrowed info is NULL for ordinary executable/non-ELF images. */
 XXEMUL_API const xxemul_elf_shared_info *xxemul_elf_primary_get_info(const xxemul *emulator);
 XXEMUL_API xxemul_status xxemul_elf_primary_find_export(const xxemul *emulator, const char *name, uint64_t *address);
+/** Look up a static executable symbol or a dynamic export in the image
+ * or a linked guest library.
+ * With offset, also resolve addresses within the declared extent of a
+ * function. The name is borrowed until destruction. NULL means no match. */
+XXEMUL_API const char *xxemul_elf_symbol_at(const xxemul *emulator, uint64_t address, uint64_t *offset);
+/** As above, also returning the borrowed DT_NEEDED name for linked
+ * library symbols, or NULL for a primary image or no match. */
+XXEMUL_API const char *xxemul_elf_lookup_symbol(const xxemul *emulator, uint64_t address, uint64_t *offset, const char **dependency);
+/** Format library!function+offset where available. The result is either
+ * buffer, a borrowed name if formatting is unnecessary or does not fit,
+ * or NULL when the address has no associated symbol. */
+XXEMUL_API const char *xxemul_elf_describe_symbol(const xxemul *emulator, uint64_t address, char *buffer, size_t capacity);
 /** Enumerate visible, executable STT_FUNC exports in a primary library.
  * Set cursor to zero before the first call. The name is borrowed until
  * destruction. A NULL result ends enumeration. No guest code runs. */
@@ -97,6 +114,10 @@ XXEMUL_API const char *xxemul_elf_primary_next_function(const xxemul *emulator, 
  * the process. Uses the same argc, argv, envp convention as the constructors.
  * The caller must select a compatible function. Returns its tagged address. */
 XXEMUL_API xxemul_status xxemul_elf_primary_select_function(xxemul *emulator, const char *name, uint64_t *address);
+
+/** Nonzero while the loader still has to call the selected export.
+ * Its address may also be used by a constructor before that call. */
+XXEMUL_API int xxemul_elf_primary_function_pending(const xxemul *emulator);
 
 /** Analysis entry is the first actual initializer, retaining its ARM Thumb
  * state tag; the original ELF e_entry

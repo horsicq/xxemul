@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
 #include "xxemul_internal.h"
+#include <xxemul/xxemul_legacy.h>
 #include "xxemul_os2.h"
 #include "xxemul_os2_lx_module.h"
 
@@ -187,7 +188,7 @@ static bool lx_resource_needs_address(const xx_linear_object *object)
     return object->base_address == 0u && (object->flags & LX_OBJECT_RESOURCE) != 0u;
 }
 
-static xxemul_status lx_load_iterated(const uint8_t *data, size_t size, uint8_t *page, size_t remaining)
+static xxemul_status lx_load_iterated(const uint8_t *data, size_t size, uint8_t *page, size_t remaining, size_t required)
 {
     uint8_t expanded[LX_PAGE_SIZE] = {0};
     size_t used = 0;
@@ -204,7 +205,8 @@ static xxemul_status lx_load_iterated(const uint8_t *data, size_t size, uint8_t 
         }
         data += length;
     }
-    memcpy(page, expanded, remaining);
+    if (used < required) return XXEMUL_STATUS_INVALID_IMAGE;
+    if (page) memcpy(page, expanded, remaining);
     return XXEMUL_STATUS_OK;
 }
 
@@ -213,7 +215,7 @@ static xxemul_status lx_load_iterated(const uint8_t *data, size_t size, uint8_t 
  * section 3.2, and https://github.com/lightelf76/OS2BITS/blob/master/lxunpack.h
  * for the unbiased long-match length and two-byte terminator used in files.
  * The caller zeroes any part of the virtual page not emitted. */
-static xxemul_status lx_load_exepack2(const uint8_t *data, size_t size, uint8_t *page, size_t remaining)
+static xxemul_status lx_load_exepack2(const uint8_t *data, size_t size, uint8_t *page, size_t remaining, size_t required)
 {
     uint8_t expanded[LX_PAGE_SIZE] = {0};
     size_t input = 0, output = 0;
@@ -228,7 +230,8 @@ static xxemul_status lx_load_exepack2(const uint8_t *data, size_t size, uint8_t 
                     if (input >= size) return XXEMUL_STATUS_INVALID_IMAGE;
                     count = data[input++];
                     if (!count) {
-                        memcpy(page, expanded, remaining);
+                        if (output < required) return XXEMUL_STATUS_INVALID_IMAGE;
+                        if (page) memcpy(page, expanded, remaining);
                         return XXEMUL_STATUS_OK;
                     }
                     if (input >= size || count > sizeof(expanded) - output) return XXEMUL_STATUS_INVALID_IMAGE;
@@ -276,7 +279,17 @@ static xxemul_status lx_load_exepack2(const uint8_t *data, size_t size, uint8_t 
     return XXEMUL_STATUS_INVALID_IMAGE; /* Every stream requires an end marker. */
 }
 
-static xxemul_status lx_load_pages(const lx_input *source, const xx_linear_object *object, uint8_t *target, uint32_t iterated_offset)
+static int lx_packed_entry(const void *data, size_t size, unsigned page_type, unsigned page_offset)
+{
+    if (!data || !size || size > UINT16_MAX || page_offset >= LX_PAGE_SIZE) return 0;
+    if (page_type == LX_PAGE_ITERATED)
+        return lx_load_iterated(data, size, NULL, 0, page_offset + 1u) == XXEMUL_STATUS_OK;
+    if (page_type == LX_PAGE_EXEPACK2)
+        return lx_load_exepack2(data, size, NULL, 0, page_offset + 1u) == XXEMUL_STATUS_OK;
+    return 0;
+}
+
+static xxemul_status lx_load_pages(const lx_input *source, const xx_linear_object *object, uint8_t *target, uint32_t iterated_offset, bool startup)
 {
     const xx_lx *image = source->image;
     for (uint32_t page_index = 0; page_index < object->page_count; ++page_index) {
@@ -284,6 +297,9 @@ static xxemul_status lx_load_pages(const lx_input *source, const xx_linear_objec
         size_t virtual_offset = (size_t)page_index * LX_PAGE_SIZE;
         size_t virtual_size = object->virtual_size - virtual_offset;
         size_t stored_size = page->data_size;
+        /* The entry instruction must begin in decoded data, before zero padding. */
+        size_t required = startup && page_index == image->entry_offset / LX_PAGE_SIZE ?
+                          image->entry_offset % LX_PAGE_SIZE + 1u : 0u;
         uint64_t stored_offset = (uint64_t)page->data_offset << (image->last_page_size_or_shift & 31u);
         const uint8_t *data;
 
@@ -302,13 +318,13 @@ static xxemul_status lx_load_pages(const lx_input *source, const xx_linear_objec
             case LX_PAGE_ITERATED:
                 data = lx_range(source, iterated_offset + stored_offset, stored_size);
                 if (!iterated_offset || !data || !stored_size) return XXEMUL_STATUS_INVALID_IMAGE;
-                if (lx_load_iterated(data, stored_size, target + virtual_offset, virtual_size) != XXEMUL_STATUS_OK)
+                if (lx_load_iterated(data, stored_size, target + virtual_offset, virtual_size, required) != XXEMUL_STATUS_OK)
                     return XXEMUL_STATUS_INVALID_IMAGE;
                 break;
             case LX_PAGE_EXEPACK2:
                 data = lx_range(source, image->data_pages_offset + stored_offset, stored_size);
                 if (!image->data_pages_offset || !stored_size || !data ||
-                    lx_load_exepack2(data, stored_size, target + virtual_offset, virtual_size) != XXEMUL_STATUS_OK)
+                    lx_load_exepack2(data, stored_size, target + virtual_offset, virtual_size, required) != XXEMUL_STATUS_OK)
                     return XXEMUL_STATUS_INVALID_IMAGE;
                 break;
             default:
@@ -397,7 +413,7 @@ xxemul_status xxemul_os2_lx_materialize_module(const uint8_t *bytes, size_t size
         out->data = xx_mem_calloc(1u, out->size);
         if (!out->data) { status = XXEMUL_STATUS_OUT_OF_MEMORY; goto done; }
         if (count) {
-            status = lx_load_pages(&input, object, out->data, lx_read(header + 0x4cu, 4u));
+            status = lx_load_pages(&input, object, out->data, lx_read(header + 0x4cu, 4u), false);
             if (status != XXEMUL_STATUS_OK) goto done;
         }
     }
@@ -1086,6 +1102,131 @@ done:
     return status;
 }
 
+static xxemul_status lx_program_header(const uint8_t *header)
+{
+    if (!header || lx_read(header, 2) != XX_LX_SIGNATURE || header[2] || header[3] || lx_read(header + 4u, 4)) return XXEMUL_STATUS_INVALID_IMAGE;
+    if (lx_read(header + 8u, 2) < 2u || lx_read(header + 8u, 2) > 4u || lx_read(header + 0xau, 2) != 1u ||
+        (lx_read(header + 0x10u, 4) & (LX_MODULE_TYPE | LX_MODULE_NOLOAD)) || lx_read(header + 0x28u, 4) != LX_PAGE_SIZE) {
+        return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    }
+    if (!lx_read(header + 0x44u, 4) || lx_read(header + 0x44u, 4) > LX_MAX_OBJECTS ||
+        lx_read(header + 0x14u, 4) > LX_REGION_LIMIT / LX_PAGE_SIZE) return XXEMUL_STATUS_INVALID_IMAGE;
+
+    return XXEMUL_STATUS_OK;
+}
+
+/* Shared by Open and launch. The generic parser clips out-of-range page
+ * counts, so also check the original records before using the layout. */
+static xxemul_status lx_program_layout(xx_lx *image, const uint8_t *objects, uint32_t *region_base, uint64_t *process_arena)
+{
+    const xx_linear_object *entry, *stack;
+    uint32_t base = UINT32_MAX;
+    uint64_t end = 0, arena, page_map_end, mapped_pages = 0;
+    if (!image->start_object || image->start_object > image->object_count ||
+        !image->stack_object || image->stack_object > image->object_count) return XXEMUL_STATUS_INVALID_IMAGE;
+    page_map_end = (uint64_t)image->object_page_map_offset + (uint64_t)image->module_page_count * 8u;
+    if (!objects || image->object_table_offset < LX_HEADER_SIZE ||
+        image->object_page_map_offset < (uint64_t)image->object_table_offset + (uint64_t)image->object_count * LX_OBJECT_SIZE ||
+        (image->fixup_size && image->fixup_page_table_offset < page_map_end) ||
+        (image->data_pages_offset && image->data_pages_offset < image->linear_offset + page_map_end)) return XXEMUL_STATUS_INVALID_IMAGE;
+
+    for (uint32_t i = 0; i < image->object_count; ++i) {
+        const xx_linear_object *object = &image->objects[i];
+        uint64_t object_end = (uint64_t)object->base_address + object->virtual_size;
+        uint32_t page_count = lx_read(objects + (size_t)i * LX_OBJECT_SIZE + 16u, 4);
+        if (page_count != object->page_count ||
+            (uint64_t)page_count * LX_PAGE_SIZE > (uint64_t)object->virtual_size + (LX_PAGE_SIZE - 1u)) return XXEMUL_STATUS_INVALID_IMAGE;
+        mapped_pages += page_count;
+        if (!object->virtual_size) continue;
+        if (!lx_resource_needs_address(object)) {
+            if (object->base_address < base) base = object->base_address;
+            if (object_end > end) end = object_end;
+        }
+        for (uint32_t previous = 0; previous < i; ++previous) {
+            const xx_linear_object *other = &image->objects[previous];
+            if (!lx_resource_needs_address(object) && !lx_resource_needs_address(other) &&
+                other->virtual_size && object_end > other->base_address &&
+                (uint64_t)other->base_address + other->virtual_size > object->base_address) return XXEMUL_STATUS_INVALID_IMAGE;
+            if (page_count && other->page_count && (uint64_t)object->first_page + page_count > other->first_page &&
+                (uint64_t)other->first_page + other->page_count > object->first_page) return XXEMUL_STATUS_INVALID_IMAGE;
+        }
+    }
+    if (mapped_pages != image->module_page_count) return XXEMUL_STATUS_INVALID_IMAGE;
+
+    for (uint32_t i = 0; i < image->object_count; ++i) {
+        xx_linear_object *object = &image->objects[i];
+        if (object->virtual_size && lx_resource_needs_address(object)) {
+            uint64_t address = (end + LX_PAGE_SIZE - 1u) & ~(uint64_t)(LX_PAGE_SIZE - 1u);
+            if (address > UINT32_MAX) return XXEMUL_STATUS_INVALID_IMAGE;
+            object->base_address = (uint32_t)address;
+            end = address + object->virtual_size;
+        }
+    }
+
+    entry = &image->objects[image->start_object - 1u];
+    stack = &image->objects[image->stack_object - 1u];
+    if ((entry->flags & LX_OBJECT_RESOURCE) || !(entry->flags & LX_OBJECT_EXECUTE) || image->entry_offset >= entry->virtual_size ||
+        (stack->flags & LX_OBJECT_RESOURCE) || !(stack->flags & LX_OBJECT_WRITE) || image->stack_offset > stack->virtual_size ||
+        (image->stack_offset ? image->stack_offset : stack->virtual_size) < 20u) return XXEMUL_STATUS_INVALID_IMAGE;
+    /* Check the file-backed entry byte before allocating the process arena.
+     * Zero-filled and invalid pages cannot provide the initial instruction. */
+    uint32_t entry_page = image->entry_offset / LX_PAGE_SIZE;
+    if (entry_page >= entry->page_count || !entry->first_page ||
+        (uint64_t)entry->first_page - 1u + entry_page >= image->module_page_count || !image->pages) return XXEMUL_STATUS_INVALID_IMAGE;
+    const xx_linear_page *page = &image->pages[entry->first_page - 1u + entry_page];
+    if (page->flags == LX_PAGE_ZERO || page->flags == LX_PAGE_INVALID ||
+        (page->flags == LX_PAGE_STORED && page->data_size && image->entry_offset % LX_PAGE_SIZE >= page->data_size)) return XXEMUL_STATUS_INVALID_IMAGE;
+    if (!(entry->flags & LX_OBJECT_BIG)) {
+        return XXEMUL_STATUS_UNSUPPORTED_SEGMENTED_IMAGE;
+    }
+    arena = ((end + LX_PAGE_SIZE - 1u) & ~(uint64_t)(LX_PAGE_SIZE - 1u)) + LX_GDT_SIZE + LX_LDT_SIZE;
+    if (arena + LX_ARENA_SIZE > UINT32_MAX || arena + LX_ARENA_SIZE - base > LX_REGION_LIMIT) {
+        return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    }
+    *region_base = base;
+    *process_arena = arena;
+    return XXEMUL_STATUS_OK;
+}
+
+int xxemul_probe_lx_layout(xx_io_device *io, uint32_t offset)
+{
+    uint8_t header[LX_HEADER_SIZE];
+    uint8_t *objects = NULL, *packed = NULL;
+    uint32_t base;
+    uint64_t arena;
+    xx_lx image;
+    int valid = 0;
+    if (!io || !xx_io_read_at(io, offset, header, sizeof(header)) || lx_program_header(header) != XXEMUL_STATUS_OK) return 0;
+    xx_lx_init(&image, io, 0);
+    if (!xx_lx_handle_base_info(&image.format, NULL) || image.linear_offset != offset ||
+        !image.object_count || image.object_count > LX_MAX_OBJECTS || image.module_page_count > LX_REGION_LIMIT / LX_PAGE_SIZE) goto done;
+    size_t bytes = image.object_count * LX_OBJECT_SIZE;
+    objects = xx_mem_alloc(bytes);
+    if (!objects || !xx_io_read_at(io, (int64_t)offset + image.object_table_offset, objects, bytes) ||
+        lx_program_layout(&image, objects, &base, &arena) != XXEMUL_STATUS_OK) goto done;
+
+    const xx_linear_object *entry = &image.objects[image.start_object - 1u];
+    const xx_linear_page *page = &image.pages[entry->first_page - 1u + image.entry_offset / LX_PAGE_SIZE];
+    /* The LX parser already checked the file range for stored pages. */
+    if (page->flags == LX_PAGE_STORED) {
+        valid = image.data_pages_offset && page->data_size <= LX_PAGE_SIZE;
+        goto done;
+    }
+    if ((page->flags != LX_PAGE_ITERATED && page->flags != LX_PAGE_EXEPACK2) || !page->data_size) goto done;
+    uint32_t origin = page->flags == LX_PAGE_ITERATED ? lx_read(header + 0x4cu, 4) : image.data_pages_offset;
+    uint64_t at = origin + ((uint64_t)page->data_offset << (image.last_page_size_or_shift & 31u));
+    int64_t size = xx_io_size(io);
+    if (!origin || size < 0 || at + page->data_size > (uint64_t)size) goto done;
+    packed = xx_mem_alloc(page->data_size);
+    valid = packed && xx_io_read_at(io, (int64_t)at, packed, page->data_size) &&
+            lx_packed_entry(packed, page->data_size, page->flags, image.entry_offset % LX_PAGE_SIZE);
+done:
+    xx_mem_free(packed);
+    xx_mem_free(objects);
+    xx_lx_destroy(&image);
+    return valid;
+}
+
 xxemul *xxemul_load_os2_lx(const uint8_t *bytes, size_t size, xx_io_device *io, xxemul_status *status)
 {
     xx_lx image;
@@ -1094,79 +1235,21 @@ xxemul *xxemul_load_os2_lx(const uint8_t *bytes, size_t size, xx_io_device *io, 
     uint32_t header_offset = 0;
     const uint8_t *header, *objects;
     const xx_linear_object *entry, *stack;
-    uint32_t base = UINT32_MAX;
-    uint64_t end = 0, arena, page_map_end, mapped_pages = 0;
+    uint32_t base;
+    uint64_t arena;
 
-    *status = XXEMUL_STATUS_INVALID_IMAGE;
     if (size >= 0x40u && bytes[0] == 'M' && bytes[1] == 'Z') header_offset = lx_read(bytes + 0x3c, 4);
     header = lx_range(&input, header_offset, LX_HEADER_SIZE);
-    if (!header || lx_read(header, 2) != XX_LX_SIGNATURE || header[2] || header[3] || lx_read(header + 4u, 4)) return NULL;
-    if (lx_read(header + 8u, 2) < 2u || lx_read(header + 8u, 2) > 4u || lx_read(header + 0xau, 2) != 1u ||
-        (lx_read(header + 0x10u, 4) & (LX_MODULE_TYPE | LX_MODULE_NOLOAD)) || lx_read(header + 0x28u, 4) != LX_PAGE_SIZE) {
-        *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
-        return NULL;
-    }
-    if (!lx_read(header + 0x44u, 4) || lx_read(header + 0x44u, 4) > LX_MAX_OBJECTS ||
-        lx_read(header + 0x14u, 4) > LX_REGION_LIMIT / LX_PAGE_SIZE) return NULL;
-
+    *status = lx_program_header(header);
+    if (*status != XXEMUL_STATUS_OK) return NULL;
+    *status = XXEMUL_STATUS_INVALID_IMAGE;
     xx_lx_init(&image, io, 0);
-    if (!xx_lx_handle_base_info(&image.format, NULL) || !image.start_object || image.start_object > image.object_count ||
-        !image.stack_object || image.stack_object > image.object_count) goto done;
-
+    if (!xx_lx_handle_base_info(&image.format, NULL) || image.linear_offset != header_offset) goto done;
     objects = lx_range(&input, (uint64_t)header_offset + image.object_table_offset, (uint64_t)image.object_count * LX_OBJECT_SIZE);
-    page_map_end = (uint64_t)image.object_page_map_offset + (uint64_t)image.module_page_count * 8u;
-    if (!objects || image.object_table_offset < LX_HEADER_SIZE ||
-        image.object_page_map_offset < (uint64_t)image.object_table_offset + (uint64_t)image.object_count * LX_OBJECT_SIZE ||
-        (image.fixup_size && image.fixup_page_table_offset < page_map_end) ||
-        (image.data_pages_offset && image.data_pages_offset < header_offset + page_map_end)) goto done;
-
-    for (uint32_t i = 0; i < image.object_count; ++i) {
-        const xx_linear_object *object = &image.objects[i];
-        uint64_t object_end = (uint64_t)object->base_address + object->virtual_size;
-        uint32_t page_count = lx_read(objects + (size_t)i * LX_OBJECT_SIZE + 16u, 4);
-        if (page_count != object->page_count ||
-            (uint64_t)page_count * LX_PAGE_SIZE > (uint64_t)object->virtual_size + (LX_PAGE_SIZE - 1u)) goto done;
-        mapped_pages += page_count;
-        if (!object->virtual_size) continue;
-        if (!lx_resource_needs_address(object)) {
-            if (object->base_address < base) base = object->base_address;
-            if (object_end > end) end = object_end;
-        }
-        for (uint32_t previous = 0; previous < i; ++previous) {
-            const xx_linear_object *other = &image.objects[previous];
-            if (!lx_resource_needs_address(object) && !lx_resource_needs_address(other) &&
-                other->virtual_size && object_end > other->base_address &&
-                (uint64_t)other->base_address + other->virtual_size > object->base_address) goto done;
-            if (page_count && other->page_count && (uint64_t)object->first_page + page_count > other->first_page &&
-                (uint64_t)other->first_page + other->page_count > object->first_page) goto done;
-        }
-    }
-    if (mapped_pages != image.module_page_count) goto done;
-
-    for (uint32_t i = 0; i < image.object_count; ++i) {
-        xx_linear_object *object = &image.objects[i];
-        if (object->virtual_size && lx_resource_needs_address(object)) {
-            uint64_t address = (end + LX_PAGE_SIZE - 1u) & ~(uint64_t)(LX_PAGE_SIZE - 1u);
-            if (address > UINT32_MAX) goto done;
-            object->base_address = (uint32_t)address;
-            end = address + object->virtual_size;
-        }
-    }
-
+    *status = lx_program_layout(&image, objects, &base, &arena);
+    if (*status != XXEMUL_STATUS_OK) goto done;
     entry = &image.objects[image.start_object - 1u];
     stack = &image.objects[image.stack_object - 1u];
-    if ((entry->flags & LX_OBJECT_RESOURCE) || !(entry->flags & LX_OBJECT_EXECUTE) || image.entry_offset >= entry->virtual_size ||
-        (stack->flags & LX_OBJECT_RESOURCE) || !(stack->flags & LX_OBJECT_WRITE) || image.stack_offset > stack->virtual_size ||
-        (image.stack_offset ? image.stack_offset : stack->virtual_size) < 20u) goto done;
-    if (!(entry->flags & LX_OBJECT_BIG)) {
-        *status = XXEMUL_STATUS_UNSUPPORTED_SEGMENTED_IMAGE;
-        goto done;
-    }
-    arena = ((end + LX_PAGE_SIZE - 1u) & ~(uint64_t)(LX_PAGE_SIZE - 1u)) + LX_GDT_SIZE + LX_LDT_SIZE;
-    if (arena + LX_ARENA_SIZE > UINT32_MAX || arena + LX_ARENA_SIZE - base > LX_REGION_LIMIT) {
-        *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
-        goto done;
-    }
     emulator = xxemul_create_empty(XXEMUL_ARCH_X86, XXEMUL_MODE_X86_32, base, (size_t)(arena + LX_ARENA_SIZE - base), status);
     if (!emulator) goto done;
     emulator->x86.ip = entry->base_address + image.entry_offset;
@@ -1176,7 +1259,7 @@ xxemul *xxemul_load_os2_lx(const uint8_t *bytes, size_t size, xx_io_device *io, 
     for (uint32_t i = 0; i < image.object_count; ++i) {
         const xx_linear_object *object = &image.objects[i];
         if (!object->page_count) continue;
-        *status = lx_load_pages(&input, object, emulator->region_data + (object->base_address - base), lx_read(header + 0x4cu, 4));
+        *status = lx_load_pages(&input, object, emulator->region_data + (object->base_address - base), lx_read(header + 0x4cu, 4), object == entry);
         if (*status != XXEMUL_STATUS_OK) goto done;
     }
     *status = xxemul_os2_attach(emulator, (uint32_t)arena, stack->base_address);

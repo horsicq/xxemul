@@ -400,11 +400,13 @@ struct xxemul {
     int atari_loaded, atari_exit;
     xxemul_amigaos *amigaos;
     uint32_t amiga_hunk_base, amiga_hunk_end;
+    struct xxemul_m68k_labels *m68k_labels;
     xxemul_windows *windows;
     xxemul_linux_process *linux_process;
     xxemul_darwin *darwin;
     uint32_t macho_cpu_subtype;
     xxemul_image_format standalone_macho;
+    xxemul_image_format macho_selected_format;
     xxemul_os2 *os2;
     int os2_lx_descriptor_reservation;
     xxemul_win16 *win16;
@@ -637,6 +639,7 @@ struct xxemul {
     uint8_t dos_dpmi_owner_depth; /* EXEC depth of the process that entered protected mode */
     xxemul_elf_shared *elf_primary;
     struct xxemul_elf_names *elf_names;
+    struct xxemul_elf_image *elf_images;
     xxemul_mips64_state mips64;
     uint64_t mips64_branch_target;
     uint64_t mips64_reservation;
@@ -684,6 +687,9 @@ xxemul *xxemul_create_empty(xxemul_arch arch, xxemul_mode mode, uint64_t region_
 xxemul *xxemul_image_allocate(xxemul_arch arch, xxemul_mode mode, uint64_t base, uint64_t image_span, uint64_t entry, int unix_stack, xxemul_status *status);
 xxemul *xxemul_load_atarist(const uint8_t *image, size_t size, xxemul_status *status);
 xxemul_status xxemul_atarist_start(xxemul *e, int argc, const char *const *argv);
+/* Optional, exact image labels. Finish sorting once after loading. */
+void xxemul_m68k_add_label(xxemul *e, uint32_t address, const char *scope, const uint8_t *text, size_t length);
+void xxemul_m68k_finish_labels(xxemul *e);
 xxemul *xxemul_load_amigahunk(const uint8_t *image, size_t size, uint64_t base, xxemul_status *status);
 xxemul *xxemul_load_pe(xxemul_image_format format, const uint8_t *image, size_t image_size, xx_io_device *io, uint64_t image_base, xxemul_status *status);
 xxemul *xxemul_load_elf(xxemul_image_format format, const uint8_t *image, size_t image_size, xx_io_device *io, uint64_t image_base, const char *path, xxemul_status *status);
@@ -693,6 +699,7 @@ xxemul_status xxemul_elf_primary_start(xxemul *emulator);
 int xxemul_elf_primary_try_step(xxemul *emulator, xxemul_step_info *info, xxemul_status *status);
 xxemul_status xxemul_elf_primary_after_step(xxemul *emulator, xxemul_status status);
 const char *xxemul_elf_primary_error(const xxemul *emulator);
+xxemul_image_format xxemul_macho_cpu_format(uint32_t cpu, uint32_t subtype);
 xxemul *xxemul_load_macho(xxemul_image_format format, const uint8_t *image, size_t image_size, xx_io_device *io, xxemul_status *status);
 int xxemul_load_com(xxemul *emulator, const uint8_t *image, size_t image_size, xx_io_device *io);
 int xxemul_dos_is_ne_family_executable(const uint8_t *image, size_t image_size, size_t ne_offset);

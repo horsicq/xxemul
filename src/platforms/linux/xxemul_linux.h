@@ -12,7 +12,7 @@ typedef struct xxemul_linux_process xxemul_linux_process;
 typedef void (*xxemul_linux_output_callback)(void *context, int descriptor, const void *bytes, size_t size);
 
 /* Shared bounded ELF process services. OSABI0/3 (and ARM32 OSABI97) select
- * Linux; canonical static FreeBSD OSABI9 uses i386 stack or amd64/ARM register arguments.
+ * Linux; FreeBSD OSABI9 (static ET_EXEC or self-contained PIE) uses i386 stack or amd64/ARM register arguments.
  * Unknown/legacy FreeBSD branding and unsupported FreeBSD architectures fail.
  * The caller owns the emulator. argv includes argv[0]; when empty, the
  * executable path is used. The working directory confines host file I/O. */

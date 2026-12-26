@@ -43,18 +43,6 @@ static int xxemul_macho_is_pagezero(const xx_macho_segment *segment)
 
 #include "xxemul_macho_fixups.h"
 
-static uint32_t macho_fat_u32(const uint8_t *p, int little)
-{
-    if (little) return macho_u32(p);
-    return (uint32_t)p[3] | (uint32_t)p[2] << 8 | (uint32_t)p[1] << 16 | (uint32_t)p[0] << 24;
-}
-
-static uint64_t macho_fat_u64(const uint8_t *p, int little)
-{
-    if (little) return macho_u64(p);
-    return (uint64_t)macho_fat_u32(p + 4, 0) | (uint64_t)macho_fat_u32(p, 0) << 32;
-}
-
 static xxemul_status macho_unixthread(const uint8_t *image, size_t size, xxemul_arm_state *state, int *found)
 {
     size_t offset = 32u, commands_end;
@@ -92,53 +80,30 @@ static xxemul_status macho_unixthread(const uint8_t *image, size_t size, xxemul_
  * through the existing thin path. Never dispatch a guest binary to the host. */
 static int macho_load_fat(xxemul_image_format format, const uint8_t *image, size_t size, xxemul **result, xxemul_status *status)
 {
-    uint32_t magic, count, i;
-    uint64_t best_offset = 0, best_size = 0;
-    uint32_t best_subtype = 0;
-    int little, wide, best_rank = 0;
-    size_t record_size;
+    uint32_t magic, cpu, best_subtype;
+    uint64_t best_offset, best_size;
     xx_io_device *slice;
     if (size < 4u) return 0;
-    magic = macho_fat_u32(image, 0);
+    magic = macho_u32(image);
     if (magic != UINT32_C(0xcafebabe) && magic != UINT32_C(0xbebafeca) && magic != UINT32_C(0xcafebabf) && magic != UINT32_C(0xbfbafeca)) return 0;
     *result = NULL;
     *status = XXEMUL_STATUS_INVALID_IMAGE;
-    if (size < 8u) return 1;
-    little = magic == UINT32_C(0xbebafeca) || magic == UINT32_C(0xbfbafeca);
-    wide = magic == UINT32_C(0xcafebabf) || magic == UINT32_C(0xbfbafeca);
-    record_size = wide ? 32u : 20u;
-    count = macho_fat_u32(image + 4, little);
-    if (!count || !macho_range(size, 8u, (uint64_t)count * record_size)) return 1;
-    for (i = 0; i < count; ++i) {
-        const uint8_t *record = image + 8u + (size_t)i * record_size;
-        uint32_t cpu = macho_fat_u32(record, little), subtype = macho_fat_u32(record + 4u, little);
-        uint64_t offset = wide ? macho_fat_u64(record + 8u, little) : macho_fat_u32(record + 8u, little);
-        uint64_t length = wide ? macho_fat_u64(record + 16u, little) : macho_fat_u32(record + 12u, little);
-        uint32_t alignment = macho_fat_u32(record + (wide ? 24u : 16u), little);
-        int rank = cpu == UINT32_C(0x0100000c) ? ((subtype & 0xffffffu) == 2u ? 2 : (subtype & 0xffffffu) <= 1u ? 1 : 0) : 0;
-        if (alignment > 63u || !length || offset < 8u + (uint64_t)count * record_size || (offset & ((UINT64_C(1) << alignment) - 1u)) ||
-            !macho_range(size, offset, length) || (wide && macho_fat_u32(record + 28u, little)))
-            return 1;
-        if (rank > best_rank) {
-            best_rank = rank;
-            best_offset = offset;
-            best_size = length;
-            best_subtype = subtype;
-        }
-    }
-    if (!best_rank || format != XXEMUL_IMAGE_MACHO64) {
+    xxemul_image_format requested = format >= XXEMUL_IMAGE_MACHO_I386 ? format : 0;
+    int bits = xxemul_select_macho_slice_for(requested, image, size, size, &best_offset, &best_size, &cpu, &best_subtype);
+    if (bits < 0) return 1;
+    if (!bits || (!requested && (bits == 64) != (format == XXEMUL_IMAGE_MACHO64))) {
         *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
         return 1;
     }
-    if (best_size < 32u || macho_u32(image + (size_t)best_offset) != UINT32_C(0xfeedfacf) || macho_u32(image + (size_t)best_offset + 4u) != UINT32_C(0x0100000c) ||
-        macho_u32(image + (size_t)best_offset + 8u) != best_subtype)
-        return 1;
+    const uint8_t *thin = image + (size_t)best_offset;
+    if (best_size < (bits == 64 ? 32u : 28u) || macho_u32(thin) != (bits == 64 ? 0xfeedfacfu : 0xfeedfaceu) ||
+        macho_u32(thin + 4u) != cpu || macho_u32(thin + 8u) != best_subtype) return 1;
     slice = xx_io_mem_open_ro(image + (size_t)best_offset, (size_t)best_size);
     if (!slice) {
         *status = XXEMUL_STATUS_OUT_OF_MEMORY;
         return 1;
     }
-    *result = xxemul_load_macho(XXEMUL_IMAGE_MACHO64, image + (size_t)best_offset, (size_t)best_size, slice, status);
+    *result = xxemul_load_macho(format, thin, (size_t)best_size, slice, status);
     xx_io_close(slice);
     return 1;
 }
@@ -161,6 +126,13 @@ xxemul *xxemul_load_macho(xxemul_image_format format, const uint8_t *image, size
     int has_thread = 0;
 
     if (macho_load_fat(format, image, image_size, &emulator, status)) return emulator;
+    if (format >= XXEMUL_IMAGE_MACHO_I386) {
+        if (image_size < 12 || xxemul_macho_cpu_format(macho_u32(image + 4), macho_u32(image + 8)) != format) {
+            *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+            return NULL;
+        }
+        format = format <= XXEMUL_IMAGE_MACHO_ARM ? XXEMUL_IMAGE_MACHO32 : XXEMUL_IMAGE_MACHO64;
+    }
     xx_macho_init(&macho, io, 0);
     *status = XXEMUL_STATUS_INVALID_IMAGE;
     if (!xx_macho_handle_base_info(&macho.format, NULL) || xx_macho_is_64(&macho) != (format == XXEMUL_IMAGE_MACHO64)) {
@@ -255,6 +227,7 @@ xxemul *xxemul_load_macho(xxemul_image_format format, const uint8_t *image, size
     }
     if (!darwin && xxemul_probe_macho_entry(image, image_size, image_size)) emulator->standalone_macho = format;
     emulator->macho_cpu_subtype = macho_u32(image + 8u);
+    emulator->macho_selected_format = xxemul_macho_cpu_format(macho_u32(image + 4u), emulator->macho_cpu_subtype);
     for (index = 0u; index < xx_macho_get_number_of_segments(&macho); ++index) {
         const xx_macho_segment *segment = xx_macho_get_segment(&macho, index);
 

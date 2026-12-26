@@ -229,6 +229,11 @@ static int image_format_enabled(xxemul_image_format format)
         case XXEMUL_IMAGE_PE64: return XXEMUL_ENABLE_WINDOWS;
         case XXEMUL_IMAGE_ELF32:
         case XXEMUL_IMAGE_ELF64: return XXEMUL_ENABLE_ELF;
+        case XXEMUL_IMAGE_MACHO_I386:
+        case XXEMUL_IMAGE_MACHO_ARM:
+        case XXEMUL_IMAGE_MACHO_X64:
+        case XXEMUL_IMAGE_MACHO_ARM64:
+        case XXEMUL_IMAGE_MACHO_ARM64E:
         case XXEMUL_IMAGE_MACHO32:
         case XXEMUL_IMAGE_MACHO64: return XXEMUL_ENABLE_DARWIN;
         case XXEMUL_IMAGE_S19_6800:
@@ -269,7 +274,7 @@ static xxemul *create_image_from_source(xxemul_image_format format, const void *
         if (image == NULL || image_size == 0u || image_size > (size_t)LONG_MAX) return NULL;
         return xxemul_create_dos_at(XXEMUL_DOS_EXE, image, image_size, image_base, 0u, status);
     }
-    if (format < XXEMUL_IMAGE_COM || format > XXEMUL_IMAGE_S19_6809 || image == NULL || image_size == 0u || image_size > (size_t)LONG_MAX) {
+    if (format < XXEMUL_IMAGE_COM || format > XXEMUL_IMAGE_MACHO_ARM64E || image == NULL || image_size == 0u || image_size > (size_t)LONG_MAX) {
         if (format == XXEMUL_IMAGE_AMIGA_HUNK && image != NULL && image_size == 0u) *status = XXEMUL_STATUS_INVALID_IMAGE;
         return NULL;
     }
@@ -319,6 +324,11 @@ static xxemul *create_image_from_source(xxemul_image_format format, const void *
         case XXEMUL_IMAGE_ELF64: emulator = xxemul_load_elf(format, (const uint8_t *)image, image_size, io, image_base, path, status); break;
 #endif
 #if XXEMUL_ENABLE_DARWIN
+        case XXEMUL_IMAGE_MACHO_I386:
+        case XXEMUL_IMAGE_MACHO_ARM:
+        case XXEMUL_IMAGE_MACHO_X64:
+        case XXEMUL_IMAGE_MACHO_ARM64:
+        case XXEMUL_IMAGE_MACHO_ARM64E:
         case XXEMUL_IMAGE_MACHO32:
         case XXEMUL_IMAGE_MACHO64: emulator = xxemul_load_macho(format, (const uint8_t *)image, image_size, io, status); break;
 #endif
@@ -350,7 +360,7 @@ xxemul *xxemul_create_image_file_at(xxemul_image_format format, const char *path
         status = &local_status;
     }
     *status = XXEMUL_STATUS_INVALID_ARGUMENT;
-    if (path == NULL || format < XXEMUL_IMAGE_COM || format > XXEMUL_IMAGE_S19_6809) {
+    if (path == NULL || format < XXEMUL_IMAGE_COM || format > XXEMUL_IMAGE_MACHO_ARM64E) {
         return NULL;
     }
     if (!image_format_enabled(format == XXEMUL_IMAGE_DOS_EXE ? XXEMUL_IMAGE_MZ : format)) {

@@ -1508,8 +1508,9 @@ static int dos_tail(uint8_t tail[128], uint16_t fcb_offsets[2], size_t argc, con
             return 0;
         }
         count = strlen(value);
-        quote = strpbrk(value, " \t") != NULL;
-        if (strpbrk(value, "\r\n\"") != NULL || length + 1u + count + (quote ? 2u : 0u) > 126u) {
+        /* Preserve an empty argument as a quoted pair in the PSP. */
+        quote = !count || strpbrk(value, " \t") != NULL;
+        if (count > 126u - length || strpbrk(value, "\r\n\"") != NULL || length + 1u + count + (quote ? 2u : 0u) > 126u) {
             return 0;
         }
         tail[++length] = ' ';

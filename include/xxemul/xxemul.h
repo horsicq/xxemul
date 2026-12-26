@@ -132,6 +132,12 @@ typedef uint32_t xxemul_image_format;
 #define XXEMUL_IMAGE_CBM_PRG UINT32_C(14) /* Standalone MOS 6502, LE load address, optional single SYS line. */
 #define XXEMUL_IMAGE_S19_6800 UINT32_C(15)
 #define XXEMUL_IMAGE_S19_6809 UINT32_C(16)
+/* Explicit Mach-O CPU selection, for thin and universal executables. */
+#define XXEMUL_IMAGE_MACHO_I386 UINT32_C(17)
+#define XXEMUL_IMAGE_MACHO_ARM UINT32_C(18)
+#define XXEMUL_IMAGE_MACHO_X64 UINT32_C(19)
+#define XXEMUL_IMAGE_MACHO_ARM64 UINT32_C(20)
+#define XXEMUL_IMAGE_MACHO_ARM64E UINT32_C(21)
 
 enum {
     XXEMUL_X86_ES = 0,
@@ -469,9 +475,9 @@ XXEMUL_API xxemul *xxemul_create_dos_file_at(xxemul_dos_format format, const cha
  * argv includes argv[0]; host file access is confined to working_directory.
  * Amiga Hunk starts a CLI process with an 8 KiB stack, newline-terminated
  * arguments at A0/D0, modeled Exec/DOS libraries and full-width exit codes.
- * ELF selects Linux services or native FreeBSD i386 static services from
- * OSABI 9. FreeBSD uses stack syscall arguments and CF/positive errno;
- * unsupported FreeBSD architectures, dynamic images and legacy branding fail.
+ * ELF OSABI 9 selects FreeBSD services for i386, amd64, ARM EABI5 and
+ * AArch64. Both static ET_EXEC and self-contained DF_1_PIE programs are
+ * supported. FreeBSD interpreters, dependencies and legacy branding fail.
  * Mach-O starts at LC_MAIN with modeled Darwin libc/stdio/libc++ imports and
  * guest instruction execution. Its bounded filesystem bridge uses working_directory;
  * it does not run dyld, arbitrary host libraries, or host subprocesses. */
@@ -579,6 +585,14 @@ XXEMUL_API xxemul_status xxemul_display_render_text(const uint8_t *cells, uint32
 XXEMUL_API uint8_t xxemul_display_get_mode(const xxemul *emulator);
 
 XXEMUL_API xxemul_arch xxemul_get_arch(const xxemul *emulator);
+/* Select only the requested Mach-O CPU. A zero request accepts any supported CPU. */
+XXEMUL_API int xxemul_select_macho_slice_for(xxemul_image_format requested, const void *prefix, size_t prefix_size, uint64_t file_size,
+                                  uint64_t *offset_out, uint64_t *length_out, uint32_t *cpu_out, uint32_t *subtype_out);
+/* Inspect a universal Mach-O table, preferring enabled ARM64e, ARM64, x86-64,
+ * ARM32, then i386. Return 32/64 on selection, 0 if unsupported, -1 if invalid.
+ * Outputs are written only on success. Validate the thin header separately. */
+XXEMUL_API int xxemul_select_macho_slice(const void *prefix, size_t prefix_size, uint64_t file_size,
+                              uint64_t *offset_out, uint64_t *length_out, uint32_t *cpu_out, uint32_t *subtype_out);
 /* Inspect a thin header and its load commands without mapping guest memory.
  * Checks the executable entry mapping, not instruction or import support. */
 XXEMUL_API int xxemul_probe_macho_entry(const void *prefix, size_t prefix_size, uint64_t file_size);
@@ -683,6 +697,22 @@ XXEMUL_API xxemul_status xxemul_set_windows_fault_dispatch(xxemul *emulator, int
 XXEMUL_API void xxemul_windows_trace_record(xxemul *emulator);
 XXEMUL_API int xxemul_windows_trace_active(void);
 XXEMUL_API void xxemul_windows_trace_dump(void);
+/** Enumerate the PE guest executable and live file-backed libraries.
+ * Synthetic API modules are excluded. Paths are borrowed, end is exclusive,
+ * and code is zero for a data-only mapping. */
+typedef void (*xxemul_windows_image_fn)(void *user, const char *path, uint64_t base, uint64_t end, uint64_t code);
+XXEMUL_API int xxemul_windows_visit_images(const xxemul *emulator, xxemul_windows_image_fn visit, void *user);
+/* The load identifier is zero for the primary image and stable for the
+ * lifetime of each DLL mapping, including repeated LoadLibrary references. */
+typedef void (*xxemul_windows_image_ex_fn)(void *user, const char *path, uint64_t base, uint64_t end, uint64_t code, uint32_t load_id);
+XXEMUL_API int xxemul_windows_visit_images_ex(const xxemul *emulator, xxemul_windows_image_ex_fn visit, void *user);
+/* Pseudo-operation at a Windows loader dispatch address, or NULL for guest code. */
+XXEMUL_API const char *xxemul_windows_loader_operation(const xxemul *emulator, uint64_t address);
+
+/* Verified return PC and minimum post-return SP for the active TLS
+ * callback or DllMain. Returns zero outside a loader callback. */
+XXEMUL_API int xxemul_windows_callback_return(const xxemul *emulator, uint64_t *pc, uint64_t *sp);
+
 /** Opt-in native-required DLL names. Empty selection preserves the modeled
  * policy. Names are copied before process start; missing selected files never
  * fall back to synthetic modules. PE32/PE64 x86 only; no live policy changes. */
@@ -751,7 +781,7 @@ XXEMUL_API xxemul_status xxemul_x86_get_segment_base(const xxemul *emulator, uns
 /** Linear address of segment:offset using the current segment state. */
 XXEMUL_API xxemul_status xxemul_x86_linear_address(const xxemul *emulator, unsigned segment_index, uint64_t offset, uint64_t *address);
 XXEMUL_API int xxemul_is_halted(const xxemul *emulator);
-/** Exact modeled OS, mapped native Windows export or loaded ELF dynamic export
+/** Exact modeled OS, mapped native Windows export or loaded ELF symbol
  * name, or NULL. ELF lookups accept the aligned PC of a Thumb function.
  * Native names include data exports and actual EAT ordinals when no safe name
  * is representable. No DLL is loaded by this query. The borrowed string must

@@ -324,10 +324,83 @@ xxemul *xxemul_create_cpu(const xxemul_config *config, uint32_t cpu_id, xxemul_s
     return emulator;
 }
 
+/* Labels are metadata only. Preserve loadability when the optional index
+ * reaches its budget. Aliases at one address retain input order. */
+typedef struct {
+    uint32_t address;
+    unsigned order;
+    char *qualified;
+} m68k_label;
+
+typedef struct xxemul_m68k_labels {
+    m68k_label *items;
+    unsigned count, capacity;
+    size_t bytes;
+} xxemul_m68k_labels;
+
+void xxemul_m68k_add_label(xxemul *e, uint32_t address, const char *scope, const uint8_t *text, size_t length)
+{
+    size_t n = 0, prefix = strlen(scope);
+    while (n < length && n < 1024 && text[n]) {
+        if (text[n] < 32 || text[n] == 127 || text[n] == '!') return;
+        ++n;
+    }
+    if (!n || n == 1024) return;
+    if (!e->m68k_labels) e->m68k_labels = calloc(1, sizeof(*e->m68k_labels));
+    xxemul_m68k_labels *table = e->m68k_labels;
+    if (!table || table->count == 65536 || table->bytes + prefix + n + 2 > 4u * 1024u * 1024u) return;
+    if (table->count == table->capacity) {
+        unsigned capacity = table->capacity ? table->capacity * 2 : 32;
+        m68k_label *items = realloc(table->items, capacity * sizeof(*items));
+        if (!items) return;
+        table->items = items;
+        table->capacity = capacity;
+    }
+    char *qualified = malloc(prefix + n + 2);
+    if (!qualified) return;
+    memcpy(qualified, scope, prefix);
+    qualified[prefix] = '!';
+    memcpy(qualified + prefix + 1, text, n);
+    qualified[prefix + n + 1] = 0;
+    table->bytes += prefix + n + 2;
+    unsigned order = table->count++;
+    table->items[order] = (m68k_label){address, order, qualified};
+}
+
+static int m68k_label_compare(const void *left, const void *right)
+{
+    const m68k_label *a = left, *b = right;
+    if (a->address != b->address) return a->address < b->address ? -1 : 1;
+    return (a->order > b->order) - (a->order < b->order);
+}
+
+void xxemul_m68k_finish_labels(xxemul *e)
+{
+    xxemul_m68k_labels *table = e->m68k_labels;
+    if (table && table->count > 1) qsort(table->items, table->count, sizeof(*table->items), m68k_label_compare);
+}
+
+static const char *m68k_label_at(const xxemul_m68k_labels *table, uint64_t address)
+{
+    unsigned lo = 0, hi = table->count;
+    while (lo < hi) {
+        unsigned mid = lo + (hi - lo) / 2;
+        if (table->items[mid].address < address) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo < table->count && table->items[lo].address == address ? table->items[lo].qualified : NULL;
+}
+
 void xxemul_destroy(xxemul *emulator)
 {
     if (emulator == NULL) {
         return;
+    }
+    if (emulator->m68k_labels) {
+        xxemul_m68k_labels *table = emulator->m68k_labels;
+        for (unsigned i = 0; i < table->count; ++i) free(table->items[i].qualified);
+        free(table->items);
+        free(table);
     }
     if (XXEMUL_ENABLE_AMIGAOS) xxemul_amigaos_destroy(emulator->amigaos);
     if (XXEMUL_ENABLE_WINDOWS) xxemul_windows_destroy(emulator->windows);
@@ -680,6 +753,10 @@ xxemul_status xxemul_start_process(xxemul *emulator, xxemul_image_format format,
     if (format == XXEMUL_IMAGE_ATARI_PRG) return xxemul_atarist_start(emulator, argc, argv);
 #endif
     if (XXEMUL_ENABLE_AMIGAOS && format == XXEMUL_IMAGE_AMIGA_HUNK) return xxemul_amigaos_start(emulator, program_path, working_directory, argc, argv);
+    if (format >= XXEMUL_IMAGE_MACHO_I386 && format <= XXEMUL_IMAGE_MACHO_ARM64E) {
+        if (emulator->macho_selected_format != format) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+        format = format <= XXEMUL_IMAGE_MACHO_ARM ? XXEMUL_IMAGE_MACHO32 : XXEMUL_IMAGE_MACHO64;
+    }
     if (XXEMUL_ENABLE_DARWIN && (format == XXEMUL_IMAGE_MACHO32 || format == XXEMUL_IMAGE_MACHO64)) {
         if (!emulator->darwin) {
             if (emulator->standalone_macho != format) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
@@ -952,6 +1029,80 @@ static uint32_t macho_word(const uint8_t *p)
 static uint64_t macho_qword(const uint8_t *p)
 {
     return macho_word(p) | (uint64_t)macho_word(p + 4) << 32;
+}
+
+static uint32_t macho_fat_u32(const uint8_t *p, int little)
+{
+    if (little) return macho_word(p);
+    return (uint32_t)p[3] | (uint32_t)p[2] << 8 | (uint32_t)p[1] << 16 | (uint32_t)p[0] << 24;
+}
+
+static uint64_t macho_fat_u64(const uint8_t *p, int little)
+{
+    if (little) return macho_qword(p);
+    return (uint64_t)macho_fat_u32(p + 4, 0) | (uint64_t)macho_fat_u32(p, 0) << 32;
+}
+
+int xxemul_select_macho_slice(const void *prefix, size_t prefix_size, uint64_t file_size,
+                              uint64_t *offset_out, uint64_t *length_out, uint32_t *cpu_out, uint32_t *subtype_out)
+{
+    return xxemul_select_macho_slice_for(0, prefix, prefix_size, file_size, offset_out, length_out, cpu_out, subtype_out);
+}
+
+xxemul_image_format xxemul_macho_cpu_format(uint32_t cpu, uint32_t subtype)
+{
+    if (XXEMUL_ENABLE_ARM && cpu == 0x0100000cu && (subtype & 0xffffffu) <= 2u)
+        return (subtype & 0xffffffu) == 2u ? XXEMUL_IMAGE_MACHO_ARM64E : XXEMUL_IMAGE_MACHO_ARM64;
+    if (XXEMUL_ENABLE_X86 && cpu == 0x01000007u) return XXEMUL_IMAGE_MACHO_X64;
+    if (XXEMUL_ENABLE_ARM && cpu == 12u) return XXEMUL_IMAGE_MACHO_ARM;
+    if (XXEMUL_ENABLE_X86 && cpu == 7u) return XXEMUL_IMAGE_MACHO_I386;
+    return 0;
+}
+
+int xxemul_select_macho_slice_for(xxemul_image_format requested, const void *prefix, size_t prefix_size, uint64_t file_size,
+                              uint64_t *offset_out, uint64_t *length_out, uint32_t *cpu_out, uint32_t *subtype_out)
+{
+    const uint8_t *image = prefix;
+    uint32_t magic, count, i, best_cpu = 0, best_subtype = 0;
+    uint64_t best_offset = 0, best_size = 0;
+    int little, wide, best_rank = 0;
+    size_t record_size;
+    if (!XXEMUL_ENABLE_DARWIN) return 0;
+    if (!image || prefix_size < 8u || prefix_size > file_size || !offset_out || !length_out || !cpu_out || !subtype_out) return -1;
+    magic = macho_fat_u32(image, 0);
+    if (magic != UINT32_C(0xcafebabe) && magic != UINT32_C(0xbebafeca) && magic != UINT32_C(0xcafebabf) && magic != UINT32_C(0xbfbafeca)) return -1;
+    little = magic == UINT32_C(0xbebafeca) || magic == UINT32_C(0xbfbafeca);
+    wide = magic == UINT32_C(0xcafebabf) || magic == UINT32_C(0xbfbafeca);
+    record_size = wide ? 32u : 20u;
+    count = macho_fat_u32(image + 4, little);
+    if (!count || count > (prefix_size - 8u) / record_size) return -1;
+    for (i = 0; i < count; ++i) {
+        const uint8_t *record = image + 8u + (size_t)i * record_size;
+        uint32_t cpu = macho_fat_u32(record, little), subtype = macho_fat_u32(record + 4u, little);
+        uint64_t offset = wide ? macho_fat_u64(record + 8u, little) : macho_fat_u32(record + 8u, little);
+        uint64_t length = wide ? macho_fat_u64(record + 16u, little) : macho_fat_u32(record + 12u, little);
+        uint32_t alignment = macho_fat_u32(record + (wide ? 24u : 16u), little);
+        int rank = 0;
+        xxemul_image_format candidate = xxemul_macho_cpu_format(cpu, subtype);
+        /* CPU format IDs are ordered by automatic selection priority. */
+        if (!requested || requested == candidate) rank = (int)candidate;
+        if (alignment > 63u || !length || offset < 8u + (uint64_t)count * record_size || (offset & ((UINT64_C(1) << alignment) - 1u)) ||
+            offset > file_size || length > file_size - offset || (wide && macho_fat_u32(record + 28u, little)))
+            return -1;
+        if (rank > best_rank) {
+            best_rank = rank;
+            best_offset = offset;
+            best_size = length;
+            best_subtype = subtype;
+            best_cpu = cpu;
+        }
+    }
+    if (!best_rank) return 0;
+    *offset_out = best_offset;
+    *length_out = best_size;
+    *cpu_out = best_cpu;
+    *subtype_out = best_subtype;
+    return best_cpu & 0x01000000u ? 64 : 32;
 }
 
 int xxemul_probe_macho_entry(const void *prefix, size_t prefix_size, uint64_t file_size)
@@ -2207,6 +2358,10 @@ const char *xxemul_symbol_name(const xxemul *emulator, uint64_t address)
 #if XXEMUL_ENABLE_ELF
     if (emulator->elf_names) return xxemul_elf_symbol_name(emulator, address);
 #endif
+    if (emulator->m68k_labels) {
+        const char *label = m68k_label_at(emulator->m68k_labels, address);
+        if (label) return strchr(label, '!') + 1;
+    }
     if (XXEMUL_ENABLE_AMIGAOS && emulator->amigaos != NULL) return xxemul_amigaos_symbol(emulator->amigaos, address);
     if (XXEMUL_ENABLE_DARWIN && emulator->darwin != NULL) return xxemul_darwin_symbol(emulator->darwin, address);
     if (XXEMUL_ENABLE_OS2 && emulator->os2 != NULL) return xxemul_os2_symbol(emulator->os2, address);
@@ -2219,6 +2374,10 @@ const char *xxemul_symbol_name(const xxemul *emulator, uint64_t address)
 
 const char *xxemul_symbol_qualified_name(const xxemul *emulator, uint64_t address)
 {
+    if (emulator && emulator->m68k_labels) {
+        const char *label = m68k_label_at(emulator->m68k_labels, address);
+        if (label) return label;
+    }
     if (XXEMUL_ENABLE_WINDOWS && emulator != NULL && emulator->windows != NULL) return xxemul_windows_thunk_qualified_name(emulator, address);
     return xxemul_symbol_name(emulator, address);
 }
