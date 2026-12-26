@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: MIT */
 #include "xxemul_dotnet_internal.h"
 #include "xxemul/xxemul_dotnet_runtime.h"
+#include "xxemul/xxemul_dotnet_bcl.h"
 #include "xxemul_vm_step.h"
 #include <xxbyte/xxbyte_dotnet.h>
 #include <float.h>
@@ -50,6 +51,7 @@ typedef struct net_frame {
     size_t transfer_count, transfer_capacity;
 } net_frame;
 struct xxemul_dotnet_debug {
+    xxemul_dotnet_bcl_host *console;
     vm_step_control control;
     xxemul_dotnet_vm *vm;
     size_t entry, argc;
@@ -1953,10 +1955,25 @@ static void net_debug_worker(void *arg)
     if (debug->result.value.kind == XXEMUL_DOTNET_VALUE_BYREF) debug->result.value.bits = 0;
 }
 
+xxemul_status xxemul_dotnet_debug_enable_console(xxemul_dotnet_debug *debug, xxemul_dotnet_bcl_output_callback output, void *context)
+{
+    xxemul_dotnet_bcl_config config = {0};
+    xxemul_status status;
+    if (!debug || !debug->vm || !output || debug->vm->config.external_callback) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    config.output_callback = output;
+    config.output_context = context;
+    debug->console = xxemul_dotnet_bcl_host_create(&config, &status);
+    if (!debug->console) return status;
+    debug->vm->config.external_context = debug->console;
+    debug->vm->config.external_callback = xxemul_dotnet_debug_console_call;
+    return XXEMUL_STATUS_OK;
+}
+
 void xxemul_dotnet_debug_destroy(xxemul_dotnet_debug *debug)
 {
     if (!debug) return;
     vm_step_end(&debug->control);
+    xxemul_dotnet_bcl_host_destroy(debug->console);
     xxemul_dotnet_vm_destroy(debug->vm);
     free(debug);
 }

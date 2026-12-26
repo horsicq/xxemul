@@ -129,7 +129,7 @@
 #define WIN_LOCALE_ENUM_DEPTH 4u
 #define WIN_IMAGE_LIST_READ_RETURN_OFFSET UINT64_C(0x8b90)
 #define WIN_IMAGE_LIST_READ_DEPTH 2u
-#define WIN_APC_RETURN_OFFSET UINT64_C(0x8ba0)
+#define WIN_APC_RETURN_OFFSET UINT64_C(0x9270)
 #define WIN_APC_DEPTH 4u
 #define WIN_MAX_ONEXIT 256u
 #define WIN_MAX_CRT_FDS 128u
@@ -162,6 +162,14 @@
 #define WIN_NATIVE_RETURN_OFFSET UINT64_C(0x8f20)
 #define WIN_DLL_DEPTH 8u
 #define WIN_INITTERM_RETURN_OFFSET UINT64_C(0x8ff0)
+/* Every runtime-relative address dispatched per step (return sentinels and
+ * the pure range-checked thunk hooks) lies inside this window; guest image
+ * and heap code never does. One range test therefore skips the whole chain.
+ * Keep in sync with the WIN_*_OFFSET/WIN_*_THUNK_OFFSET uses in
+ * xxemul_windows_try_step, xxemul_windows_is_runtime_sentinel and the hook
+ * bodies (rpc proxy 0x8640 .. bsearch 0x9800 bound the current set). */
+#define WIN_RUNTIME_DISPATCH_MIN UINT64_C(0x8600)
+#define WIN_RUNTIME_DISPATCH_MAX UINT64_C(0x9800)
 #define WIN_MAX_INITTERM_DEPTH 8u
 #define WIN_MAX_BSEARCH_DEPTH 8u
 #define WIN_MAX_QSORT_DEPTH 8u
@@ -988,9 +996,16 @@ struct xxemul_windows {
     char *drive_roots[26]; /* host folders mounted on D..Z, '/' separators */
     win_api apis[WIN_MAX_APIS];
     size_t api_count;
+    uint32_t api_hashes[WIN_MAX_APIS]; /* win_name_hash of apis[i].name */
     char data_qualified[WIN_CRT_DATA_SYMBOL_COUNT][145];
     win_module modules[WIN_MAX_MODULES];
     size_t module_count;
+    /* Bumped on every module lifecycle change (add/load/clear, init flags,
+     * init_order, dll_exiting); invalidates the win_dll_uninitialized scan
+     * cache below. */
+    uint32_t module_lifecycle_generation;
+    uint32_t dll_scan_generation; /* generation the cached scan result is valid for */
+    size_t dll_scan_slot; /* cached first uninitialized module slot + 1 (0 = none found) */
     uint8_t loader_ready;
     win_handle handles[WIN_MAX_HANDLES];
     win_file_attribute file_attributes[WIN_FILE_ATTRIBUTE_SLOTS];
@@ -1213,10 +1228,17 @@ static int win_copy(char *target, size_t capacity, const char *source)
     return 1;
 }
 
+/* ASCII case folding, as tolower() does in the "C" locale. */
+static uint32_t win_fold(char value)
+{
+    uint32_t code = (unsigned char)value;
+    return code - 'A' < 26u ? code + 32u : code;
+}
+
 static int win_equal(const char *left, const char *right)
 {
     while (*left != '\0' && *right != '\0') {
-        if (tolower((unsigned char)*left) != tolower((unsigned char)*right)) return 0;
+        if (*left != *right && win_fold(*left) != win_fold(*right)) return 0;
         ++left;
         ++right;
     }
@@ -1232,7 +1254,7 @@ static int win_suffix(const char *text, const char *suffix)
 static int win_prefix(const char *text, const char *prefix)
 {
     while (*prefix != '\0') {
-        if (*text == '\0' || tolower((unsigned char)*text) != tolower((unsigned char)*prefix)) return 0;
+        if (*text == '\0' || win_fold(*text) != win_fold(*prefix)) return 0;
         ++text;
         ++prefix;
     }
@@ -2862,12 +2884,15 @@ static const char *const win_crt_names[] = {"_mbscmp",
                                             "tan",
                                             "towlower",
                                             "towupper"};
+static int win_index_crt(const char *name, int *found);
 static int win_crt_api(const char *name)
 {
     size_t index;
+    int found;
     if (win_equal(name, "_beginthread") || win_equal(name, "_endthread")) return 1;
     if (win_equal(name, "_isctype") || win_equal(name, "_pctype") || win_equal(name, "_putw") || win_equal(name, "sscanf") ||
         win_equal(name, "fclose") || win_equal(name, "fgetc") || win_equal(name, "fopen")) return 1;
+    if (win_index_crt(name, &found)) return found;
     for (index = 0u; index < sizeof(win_crt_names) / sizeof(win_crt_names[0]); ++index) {
         if (strcmp(name, win_crt_names[index]) == 0) return 1;
     }
@@ -3531,26 +3556,38 @@ static uint16_t win_crt_ctype_flags(int character, int windows_locale)
 static size_t win_api_index(const xxemul_windows *process, uint64_t address)
 {
     size_t i;
+    /* Modeled (non-real) module bases are runtime_base + WIN_MODULE_OFFSET +
+     * i*WIN_MODULE_STRIDE (one extra stride for the kernel32 slot), and each
+     * module's thunks span at most api_count strides. Every thunk therefore
+     * lies in [lo, hi); an address outside it cannot match any module, which
+     * skips both module scans in the ordinary (image-code) case. module_count
+     * and api_count only grow when modules/APIs are added, so the bounds are
+     * always current. */
+    const uint64_t lo = process->runtime_base + WIN_MODULE_OFFSET + WIN_MODULE_THUNK_RVA;
+    const uint64_t hi = lo + (uint64_t)process->module_count * WIN_MODULE_STRIDE + (uint64_t)process->api_count * WIN_THUNK_STRIDE;
     /* x64 stubs written with 32-bit-typed API pointers (MPress 2.x) destroy
      * the upper half of a thunk address with 32-bit register writes and call
      * the truncated alias. Modeled modules may sit above 4 GB, so dispatch
      * the low-32 alias as the same API; the windows step hook runs before
      * any instruction fetch, so the alias never needs mapped memory. */
     if (process->emulator->mode == XXEMUL_MODE_X86_64 && address <= UINT32_MAX) {
-        for (i = 0u; i < process->module_count; ++i) {
-            const win_module *module = &process->modules[i];
-            uint64_t first, offset;
-            size_t index;
-            if (!module->live || module->real) continue;
-            first = (module->base + WIN_MODULE_THUNK_RVA) & UINT32_MAX;
-            if (address < first) continue;
-            offset = address - first;
-            if (offset >= (uint64_t)module->api_count * WIN_THUNK_STRIDE || offset % WIN_THUNK_STRIDE) continue;
-            index = module->api_indices[offset / WIN_THUNK_STRIDE];
-            if (index < process->api_count && (process->apis[index].address & UINT32_MAX) == address) return index;
+        const uint64_t alo = lo & UINT32_MAX, ahi = (hi - 1u) & UINT32_MAX;
+        if (alo > ahi || (address >= alo && address <= ahi)) {
+            for (i = 0u; i < process->module_count; ++i) {
+                const win_module *module = &process->modules[i];
+                uint64_t first, offset;
+                size_t index;
+                if (!module->live || module->real) continue;
+                first = (module->base + WIN_MODULE_THUNK_RVA) & UINT32_MAX;
+                if (address < first) continue;
+                offset = address - first;
+                if (offset >= (uint64_t)module->api_count * WIN_THUNK_STRIDE || offset % WIN_THUNK_STRIDE) continue;
+                index = module->api_indices[offset / WIN_THUNK_STRIDE];
+                if (index < process->api_count && (process->apis[index].address & UINT32_MAX) == address) return index;
+            }
         }
     }
-    if (address < process->runtime_base + WIN_MODULE_OFFSET) return SIZE_MAX;
+    if (address < lo || address >= hi) return SIZE_MAX;
     for (i = 0u; i < process->module_count; ++i) {
         const win_module *module = &process->modules[i];
         uint64_t first, offset;
@@ -3579,9 +3616,14 @@ int xxemul_windows_is_api_thunk(xxemul_windows *process, uint64_t address)
  * page can be non-executable while the hook is still the only consumer. */
 int xxemul_windows_is_runtime_sentinel(xxemul_windows *process, uint64_t address)
 {
-    uint64_t base;
+    uint64_t base, offset;
     if (process == NULL) return 0;
     base = process->runtime_base;
+    offset = address - base;
+    /* All sentinel offsets lie in [WIN_RUNTIME_DISPATCH_MIN, WIN_RUNTIME_DISPATCH_MAX];
+     * image code is far outside, so this rejects the ordinary case with two
+     * comparisons instead of one equality test per sentinel. */
+    if (offset < WIN_RUNTIME_DISPATCH_MIN || offset > WIN_RUNTIME_DISPATCH_MAX) return 0;
     return address == base + WIN_SEH_RETURN_OFFSET || address == base + WIN_LOADER_START_OFFSET ||
            address == base + WIN_DLL_RETURN_OFFSET || address == base + WIN_PROCESS_RETURN_OFFSET ||
            address == base + WIN_THREAD_RETURN_OFFSET || address == base + WIN_THREAD_START_OFFSET ||
@@ -4803,6 +4845,15 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"user32.dll", "GetProcessDefaultLayout"},
     {"user32.dll", "IsDialogMessageW"},
 };
+#include "xxemul_windows_export_index.inc"
+
+static int win_index_crt(const char *name, int *found)
+{
+    if (!win_index_ready()) return 0;
+    *found = win_index_find(name, WIN_INDEX_CRT, NULL) != NULL;
+    return 1;
+}
+
 static int win_profile_module_equal(const char *module, const char *canonical)
 {
     const char *base = module, *at;
@@ -4811,6 +4862,7 @@ static int win_profile_module_equal(const char *module, const char *canonical)
     if (!module) return 0;
     for (at = module; *at; ++at)
         if (*at == '/' || *at == '\\') base = at + 1;
+    if (win_fold(*base) != win_fold(*canonical)) return 0;
     if (!win_copy(normalized, sizeof(normalized), base)) return 0;
     if (!strchr(normalized, '.')) {
         length = strlen(normalized);
@@ -4823,6 +4875,10 @@ static const win_catalogue_export *win_catalogue_export_of(const char *name)
 {
     size_t i;
     if (!name) return NULL;
+    if (win_index_ready()) {
+        const win_index_entry *entry = win_index_find(name, WIN_INDEX_CATALOGUE, NULL);
+        return entry ? &win_catalogue_exports[entry->position] : NULL;
+    }
     for (i = 0u; i < sizeof(win_catalogue_exports) / sizeof(win_catalogue_exports[0]); ++i)
         if (!strcmp(name, win_catalogue_exports[i].name)) return &win_catalogue_exports[i];
     return NULL;
@@ -4831,7 +4887,10 @@ static int win_catalogue_module(const char *module)
 {
     size_t i;
     if (!module) return 0;
-    for (i = 0u; i < sizeof(win_catalogue_exports) / sizeof(win_catalogue_exports[0]); ++i)
+    if (win_index_ready()) {
+        for (i = 0u; i < win_index_module_count; ++i)
+            if (win_index_modules[i].catalogue && win_profile_module_equal(module, win_index_modules[i].name)) return 1;
+    } else for (i = 0u; i < sizeof(win_catalogue_exports) / sizeof(win_catalogue_exports[0]); ++i)
         if (win_profile_module_equal(module, win_catalogue_exports[i].module)) return 1;
     return win_profile_module_equal(module, "kernelbase.dll") || win_prefix(module, "api-ms-win-core-");
 }
@@ -4840,6 +4899,7 @@ static int win_catalogue_case_mismatch(const char *name)
     size_t i;
     int folded = 0;
     if (!name) return 1;
+    if (win_index_ready()) return win_index_case_mismatch(name);
     for (i = 0u; i < sizeof(win_catalogue_exports) / sizeof(win_catalogue_exports[0]); ++i) {
         const char *canonical = win_catalogue_exports[i].name;
         if (!strcmp(name, canonical)) return 0;
@@ -4866,6 +4926,11 @@ static int win_explicit_module(const char *module)
 {
     size_t i;
     if (win_catalogue_module(module)) return 1;
+    if (win_index_ready()) {
+        for (i = 0u; i < win_index_module_count; ++i)
+            if (win_index_modules[i].explicit_module && win_profile_module_equal(module, win_index_modules[i].name)) return 1;
+        return 0;
+    }
     for (i = 0u; i < sizeof(win_explicit_exports) / sizeof(win_explicit_exports[0]); ++i)
         if (win_profile_module_equal(module, win_explicit_exports[i].module)) return 1;
     return 0;
@@ -4893,6 +4958,11 @@ static int win_ordinal_export_module(const char *module)
 static int win_strict_exports_module(const char *module)
 {
     size_t i;
+    if (win_index_ready()) {
+        for (i = 0u; i < win_index_module_count; ++i)
+            if (win_index_modules[i].strict && win_profile_module_equal(module, win_index_modules[i].name)) return 1;
+        return 0;
+    }
     for (i = 0u; i < sizeof(win_explicit_exports) / sizeof(win_explicit_exports[0]); ++i)
         if (win_profile_module_equal(module, win_explicit_exports[i].module) && win_explicit_exports[i].strict_module) return 1;
     return 0;
@@ -4900,9 +4970,15 @@ static int win_strict_exports_module(const char *module)
 static const win_export_spec *win_explicit_export(const char *module, uint16_t ordinal, const char *name)
 {
     size_t i;
+    if (name && win_index_ready()) {
+        const win_index_entry *entry = NULL;
+        while ((entry = win_index_find(name, WIN_INDEX_EXPLICIT, entry)) != NULL)
+            if (win_profile_module_equal(module, win_explicit_exports[entry->position].module)) return &win_explicit_exports[entry->position];
+        return NULL;
+    }
     for (i = 0u; i < sizeof(win_explicit_exports) / sizeof(win_explicit_exports[0]); ++i) {
         const win_export_spec *spec = &win_explicit_exports[i];
-        if (win_profile_module_equal(module, spec->module) && (name ? spec->name && !strcmp(name, spec->name) : ordinal && ordinal == spec->ordinal)) return spec;
+        if ((name ? spec->name && !strcmp(name, spec->name) : ordinal && ordinal == spec->ordinal) && win_profile_module_equal(module, spec->module)) return spec;
     }
     return NULL;
 }
@@ -4912,6 +4988,7 @@ static uint64_t win_resolve_entry(xxemul_windows *process, const char *module, c
     size_t i;
     win_api *api;
     uint64_t address;
+    uint32_t name_hash;
     int is_crt;
     win_module *mapped = win_find_module(process, module, 0);
     if (mapped == NULL) {
@@ -4936,7 +5013,8 @@ static uint64_t win_resolve_entry(xxemul_windows *process, const char *module, c
     /* A modeled module may not claim another module's documented export. An
      * unmodeled dependency (olepro32, a vendor DLL) has no catalogue identity
      * to conflict with, so it must still get a lazy thunk. */
-    if (win_catalogue_module(module) || win_explicit_module(module)) {
+    if ((win_catalogue_module(module) || win_explicit_module(module)) &&
+        (!win_index_ready() || win_index_find(name, WIN_INDEX_EXPLICIT, NULL))) {
         for (i = 0u; i < sizeof(win_explicit_exports) / sizeof(win_explicit_exports[0]); ++i)
             if (win_explicit_exports[i].name && !strcmp(name, win_explicit_exports[i].name) && !win_equal(module, win_explicit_exports[i].module)) {
                 /* CE's coredll intentionally aggregates existing non-CRT services;
@@ -4963,13 +5041,16 @@ static uint64_t win_resolve_entry(xxemul_windows *process, const char *module, c
             }
         }
     }
+    name_hash = win_name_hash(name);
     for (i = 0; i < process->api_count; ++i) {
-        if (win_equal(process->apis[i].module, module) && strcmp(process->apis[i].name, name) == 0) return process->apis[i].address;
+        if (process->api_hashes[i] == name_hash && strcmp(process->apis[i].name, name) == 0 && win_equal(process->apis[i].module, module))
+            return process->apis[i].address;
     }
     if (process->api_count >= WIN_MAX_APIS || mapped->api_count >= WIN_MAX_MODULE_APIS) return 0;
     api = &process->apis[process->api_count];
     /* A failed module construction can roll api_count back to a used slot. */
     memset(api, 0, sizeof(*api));
+    process->api_hashes[process->api_count] = name_hash;
     if (!win_copy(api->module, sizeof(api->module), module) || !win_copy(api->name, sizeof(api->name), name)) return 0;
     snprintf(api->qualified, sizeof(api->qualified), "%s!%s", api->module, api->name);
     if (explicit_export) {
@@ -5347,6 +5428,7 @@ static int win_primary_dll_register(xxemul_windows *process, const uint8_t *opti
     module->resource_rva = process->resource_rva;
     module->resource_size = process->resource_size;
     module->real = module->live = module->primary = 1u;
+    ++process->module_lifecycle_generation;
     ++process->module_count;
     process->main_dll_slot = (uint8_t)(slot + 1u);
     return win_loader_lists(process);
@@ -5654,9 +5736,10 @@ int xxemul_windows_kuser_shared_read(const xxemul_windows *process, uint64_t add
     if (process == NULL || buffer == NULL || size == 0u || address < XXEMUL_WINDOWS_KUSER_SHARED_ADDRESS) return 0;
     offset = address - XXEMUL_WINDOWS_KUSER_SHARED_ADDRESS;
     if (offset >= XXEMUL_WINDOWS_KUSER_SHARED_SIZE || size > (size_t)(XXEMUL_WINDOWS_KUSER_SHARED_SIZE - offset)) return 0;
-    if (getenv("XXEMUL_TRACE_MEM") != NULL)
+    {static int trace_kuser=-1;if(trace_kuser<0)trace_kuser=getenv("XXEMUL_TRACE_MEM")!=NULL;
+     if(trace_kuser)
         fprintf(stderr, "[xxemul kuser] %llx+%llu ip=%llx\n", (unsigned long long)address, (unsigned long long)size,
-                (unsigned long long)process->emulator->x86.ip);
+                (unsigned long long)process->emulator->x86.ip);}
     memcpy(buffer, process->kuser_shared + (size_t)offset, size);
     if (offset < 0x20u && offset + size > 0x08u) {
         /* InterruptTime (0x08) and SystemTime (0x14) are KSYSTEM_TIMEs in 100 ns
@@ -6056,6 +6139,7 @@ xxemul_windows *xxemul_windows_create(xxemul *emulator, const char *program_path
     }
     if (emulator->arch == XXEMUL_ARCH_ARM) {
         if (process->main_dll_slot) process->modules[process->main_dll_slot - 1u].init_order = ++process->dll_sequence;
+        ++process->module_lifecycle_generation;
         process->startup_pending = (uint8_t)(process->main_dll_slot || process->main_tls.callbacks);
         for (size_t i = 0; i < process->module_count; ++i) {
             const win_module *module = &process->modules[i];
@@ -6079,6 +6163,7 @@ xxemul_windows *xxemul_windows_create(xxemul *emulator, const char *program_path
             if (managed_entry) emulator->x86.ip = managed_entry;
         }
         if (process->main_dll_slot) process->modules[process->main_dll_slot - 1u].init_order = ++process->dll_sequence;
+        ++process->module_lifecycle_generation;
         process->startup_pending = (uint8_t)(process->main_tls.callbacks != 0u);
         for (slot = 0u; slot < process->module_count; ++slot)
             if (process->modules[slot].real && process->modules[slot].live && !process->modules[slot].initialized) process->startup_pending = 1u;
@@ -6726,7 +6811,8 @@ static const win_nested_export win_nested_exports[] = {
     {"oleaut32.dll", "SysStringLen"}, {"oleaut32.dll", "VariantClear"},
 };
 
-static const char *win_export_owner(const char *name)
+/* Use win_export_owner, which has the known names indexed. */
+static const char *win_export_owner_search(const char *name)
 {
     size_t explicit_index;
     const win_catalogue_export *catalogue;
@@ -7314,6 +7400,7 @@ static win_module *win_find_module(xxemul_windows *process, const char *name, in
     }
     module->building = 1u;
     module->live = 1u;
+    ++process->module_lifecycle_generation;
     ++process->module_count;
     checkpoint = process->api_count;
     for (i = 0u; i < sizeof(win_explicit_exports) / sizeof(win_explicit_exports[0]); ++i)
@@ -23728,6 +23815,28 @@ int xxemul_windows_ia64_try_step(xxemul_windows *process, xxemul_step_info *info
     return 1;
 }
 
+/* True when xxemul_windows_try_step would only advance its clocks and return 0:
+ * no start-up, unwind or callback state is pending and ip is neither a runtime
+ * address nor an API thunk. The clocks are advanced here in that case, and the
+ * guest state is untouched. Keep the conditions in step with that function. */
+int xxemul_windows_step_quiet(xxemul_windows *process)
+{
+    const win_thread_context *thread = &process->threads[process->thread_current];
+    const uint64_t ip = process->emulator->x86.ip, offset = ip - process->runtime_base;
+    if (!process->process_initialized || process->startup_pending || process->dll_depth || process->seh_depth || !process->tls_started ||
+        !thread->notify_started || (process->structures_ready && process->loader_lock_held)) return 0;
+    if (thread->bsearch_depth | thread->variant_reference_depth | thread->locale_enum_depth | thread->font_enum_depth | thread->apc_depth |
+        thread->image_list_read_depth) return 0;
+    if (process->fdi || process->setup_queue_frames[process->thread_current]) return 0;
+    if (offset >= WIN_RUNTIME_DISPATCH_MIN && offset <= WIN_RUNTIME_DISPATCH_MAX) return 0;
+    if (ip == process->process_return || ip == process->thread_return || ip == process->image_base) return 0;
+    if (process->dll_scan_generation != process->module_lifecycle_generation || process->dll_scan_slot) return 0;
+    if (((process->child_tick + 1u) & 63u) == 0u || win_api_index(process, ip) != SIZE_MAX) return 0;
+    ++process->child_tick;
+    ++process->tick_clock;
+    return 1;
+}
+
 int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxemul_status *status)
 {
     uint64_t ip, return_address, value = 0;
@@ -23901,21 +24010,32 @@ int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
         *status = win_qsort_continue(process, ip, info);
         return 1;
     }
-    if (win_window_button_try_step(process, info, status)) return 1;
-    if (win_window_listbox_try_step(process, info, status)) return 1;
-    if (win_window_text_control_try_step(process, info, status)) return 1;
-    if (win_window_tab_try_step(process, info, status)) return 1;
-    if (win_window_tree_try_step(process, info, status)) return 1;
-    if (win_rpc_proxy_try_step(process, ip, info, status)) return 1;
-    if (process->shell_links && win_shell_link_try_step(process, ip, info, status)) return 1;
+    /* Every hook in this block dispatches on an address inside
+     * [runtime_base + WIN_RUNTIME_DISPATCH_MIN, runtime_base + WIN_RUNTIME_DISPATCH_MAX]
+     * and has no side effect when it does not match, so when ip is outside
+     * that window (the ordinary image-code case) one range test skips the
+     * whole chain. The unwind-aware hooks above (bsearch, apc, ...) are NOT
+     * gated: they pop stale callback frames even when ip does not match. */
+    {
+        const uint64_t runtime_offset = ip - process->runtime_base;
+        if (runtime_offset >= WIN_RUNTIME_DISPATCH_MIN && runtime_offset <= WIN_RUNTIME_DISPATCH_MAX) {
+            if (win_window_button_try_step(process, info, status)) return 1;
+            if (win_window_listbox_try_step(process, info, status)) return 1;
+            if (win_window_text_control_try_step(process, info, status)) return 1;
+            if (win_window_tab_try_step(process, info, status)) return 1;
+            if (win_window_tree_try_step(process, info, status)) return 1;
+            if (win_rpc_proxy_try_step(process, ip, info, status)) return 1;
+            if (process->shell_links && win_shell_link_try_step(process, ip, info, status)) return 1;
 #if defined(_WIN32)
-    if (win_apartment_proxy_step(process, ip, info, status)) return 1;
+            if (win_apartment_proxy_step(process, ip, info, status)) return 1;
 #endif
-    if (win_error_info_try_step(process, ip, info, status)) return 1;
+            if (win_error_info_try_step(process, ip, info, status)) return 1;
 #if defined(_WIN32)
-    if (win_storage_try_step(process, ip, info, status)) return 1;
-    if (win_typelib_step(process, ip, info, status)) return 1;
+            if (win_storage_try_step(process, ip, info, status)) return 1;
+            if (win_typelib_step(process, ip, info, status)) return 1;
 #endif
+        }
+    }
     index = win_api_index(process, ip);
     if (index == SIZE_MAX) return 0;
     api = &process->apis[index];

@@ -11,6 +11,11 @@ extern "C" {
 
 typedef struct xxemul_dotnet_bcl_host xxemul_dotnet_bcl_host;
 typedef void (*xxemul_dotnet_bcl_output_callback)(void *context, unsigned stream, const char *data, size_t size);
+/** Enable Console.Write/WriteLine and the Out/Error writers on a stopped
+ * debug session. The session owns this console. The callback context remains
+ * borrowed until session destruction. The normal BCL output budget applies. */
+XXEMUL_API xxemul_status xxemul_dotnet_debug_enable_console(xxemul_dotnet_debug *debug, xxemul_dotnet_bcl_output_callback output, void *context);
+
 /** Optional native-guest provider for validated scalar ImplMap declarations.
  * It must execute the requested guest function, decrement remaining_budget for
  * each native instruction, and return its typed result/actual LastError. It

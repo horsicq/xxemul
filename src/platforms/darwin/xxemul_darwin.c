@@ -517,7 +517,8 @@ xxemul_status xxemul_darwin_resolve_import(xxemul_darwin *process, const char *n
 
 xxemul_status xxemul_darwin_start(xxemul_darwin *process, const char *path, const char *workdir, int argc, const char *const *argv)
 {
-    uint64_t guest_argv, guest_envp;
+    uint64_t guest_argv, guest_envp, apple_string;
+    size_t path_length;
     uint64_t saved_heap;
     unsigned saved_allocation_count;
     xxemul_status status = XXEMUL_STATUS_OUT_OF_MEMORY;
@@ -538,7 +539,10 @@ xxemul_status xxemul_darwin_start(xxemul_darwin *process, const char *path, cons
         failure_reason = "Cannot initialize bounded Darwin packed-image mappings";
         goto failed;
     }
-    guest_argv = allocate_guest(process, ((uint64_t)count + 3u) * 8u);
+    path_length = strlen(path);
+    if (path_length > DARWIN_MAX_STRING - 17u) goto failed;
+    /* argv terminator, empty envp, executable_path pointer and apple terminator. */
+    guest_argv = allocate_guest(process, ((uint64_t)count + 4u) * 8u);
     if (guest_argv == 0) goto failed;
     for (i = 0; i < count; ++i) {
         const char *argument = argc == 0 ? path : argv[i];
@@ -559,7 +563,12 @@ xxemul_status xxemul_darwin_start(xxemul_darwin *process, const char *path, cons
         }
     }
     guest_envp = guest_argv + ((uint64_t)count + 1u) * 8u;
-    if (!store(process, guest_argv + (uint64_t)count * 8u, 8, 0) || !store(process, guest_envp, 8, 0) || !store(process, guest_envp + 8u, 8, 0)) {
+    apple_string = allocate_guest(process, 16u + path_length + 1u);
+    if (!apple_string) goto failed;
+    if (xxemul_write_memory(process->emulator, apple_string, "executable_path=", 16u) != XXEMUL_STATUS_OK ||
+        xxemul_write_memory(process->emulator, apple_string + 16u, path, path_length + 1u) != XXEMUL_STATUS_OK ||
+        !store(process, guest_argv + (uint64_t)count * 8u, 8, 0) || !store(process, guest_envp, 8, 0) ||
+        !store(process, guest_envp + 8u, 8, apple_string) || !store(process, guest_envp + 16u, 8, 0)) {
         status = XXEMUL_STATUS_ADDRESS_FAULT;
         goto failed;
     }
@@ -568,16 +577,11 @@ xxemul_status xxemul_darwin_start(xxemul_darwin *process, const char *path, cons
     process->main_envp = guest_envp;
     process->main_apple = guest_envp + 8u;
     if (process->kernel_entry) {
-        size_t path_length = strlen(path);
-        uint64_t apple_string, stack, pointer;
+        uint64_t stack, pointer;
         uint64_t words = (uint64_t)count + 5u;
-        if (path_length > DARWIN_MAX_STRING - 17u || process->emulator->arm.sp < words * 8u) goto failed;
-        apple_string = allocate_guest(process, 16u + path_length + 1u);
+        if (process->emulator->arm.sp < words * 8u) goto failed;
         stack = (process->emulator->arm.sp - words * 8u) & ~UINT64_C(15);
-        if (!apple_string || !guest_range(process, stack, words * 8u) ||
-            xxemul_write_memory(process->emulator, apple_string, "executable_path=", 16u) != XXEMUL_STATUS_OK ||
-            xxemul_write_memory(process->emulator, apple_string + 16u, path, path_length + 1u) != XXEMUL_STATUS_OK || !store(process, stack, 8, (uint64_t)count))
-            goto failed;
+        if (!guest_range(process, stack, words * 8u) || !store(process, stack, 8, (uint64_t)count)) goto failed;
         for (i = 0; i < count; ++i) {
             if (!load(process, guest_argv + (uint64_t)i * 8u, 8, &pointer) || !store(process, stack + ((uint64_t)i + 1u) * 8u, 8, pointer)) goto failed;
         }

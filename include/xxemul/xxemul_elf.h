@@ -115,6 +115,13 @@ XXEMUL_API const char *xxemul_elf_primary_next_function(const xxemul *emulator, 
  * The caller must select a compatible function. Returns its tagged address. */
 XXEMUL_API xxemul_status xxemul_elf_primary_select_function(xxemul *emulator, const char *name, uint64_t *address);
 
+/** Consume argv[1] = --export=NAME only for a primary shared library.
+ * On selection, argv points to the supplied storage (capacity in pointers,
+ * including the trailing NULL), and selected receives the tagged address.
+ * Otherwise argv and argc are unchanged and selected is zero. */
+XXEMUL_API xxemul_status xxemul_elf_primary_launch_args(xxemul *emulator, int *argc, const char *const **argv,
+                                              const char **storage, size_t capacity, uint64_t *selected);
+
 /** Nonzero while the loader still has to call the selected export.
  * Its address may also be used by a constructor before that call. */
 XXEMUL_API int xxemul_elf_primary_function_pending(const xxemul *emulator);

@@ -850,7 +850,16 @@ void xxemul_dos_printer_byte(xxemul *emulator, uint8_t byte);
 
 xxemul *xxemul_load_os2_lx(const uint8_t *image, size_t image_size, xx_io_device *io, xxemul_status *status);
 
-uint64_t xxemul_mask_for_size(uint8_t size);
+static inline uint64_t xxemul_mask_for_size(uint8_t size)
+{
+    if (size >= 8u) {
+        return UINT64_MAX;
+    }
+    if (size == 0u) {
+        return UINT64_C(0);
+    }
+    return (UINT64_C(1) << (size * 8u)) - UINT64_C(1);
+}
 uint64_t xxemul_sign_extend(uint64_t value, uint8_t size);
 xxemul_status xxemul_load_integer(xxemul *emulator, uint64_t address, uint8_t size, uint64_t *value);
 xxemul_status xxemul_store_integer(xxemul *emulator, uint64_t address, uint8_t size, uint64_t value);

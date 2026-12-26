@@ -1902,6 +1902,19 @@ unsupported:
     return host_fail(h, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "unsupported CLR/BCL service: %s", m->selector);
 }
 
+/* Only console services are available to the debugger's output adapter. */
+xxemul_status xxemul_dotnet_debug_console_call(void *context, xxemul_dotnet_vm *vm, const xxemul_dotnet_method_info *method,
+                                               const xxemul_dotnet_value *arguments, size_t count, xxemul_dotnet_value *result)
+{
+    if (method->is_defined || method->pinvoke || (method->flags & UINT32_C(0x2000))) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    int console = !method->has_this && !strcmp(method->type_name, "System.Console");
+    int writer = method->has_this && !strcmp(method->type_name, "System.IO.TextWriter");
+    int getter = console && (!strcmp(method->name, "get_Out") || !strcmp(method->name, "get_Error"));
+    int write = (console || writer) && (!strcmp(method->name, "Write") || !strcmp(method->name, "WriteLine"));
+    if (!getter && !write) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    return bcl_dispatch(context, vm, method, arguments, count, result);
+}
+
 xxemul_dotnet_bcl_host *xxemul_dotnet_bcl_host_create(const xxemul_dotnet_bcl_config *config, xxemul_status *status)
 {
     xxemul_dotnet_bcl_host *h = calloc(1, sizeof(*h));

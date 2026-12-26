@@ -381,7 +381,9 @@ static void retro_format_ips(char *buffer, size_t size, uint64_t ips)
 static void retro_set_title(const char *text)
 {
 #ifdef _WIN32
-    SetConsoleTitleA(text);
+    /* A title request waits for the console host; skip it for redirected output. */
+    DWORD mode;
+    if (GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &mode)) SetConsoleTitleA(text);
 #else
     if (TERMINAL_ISATTY(1)) {
         fputs("\033]0;", stdout);

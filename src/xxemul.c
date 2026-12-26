@@ -1255,17 +1255,6 @@ xxemul_status xxemul_write_memory(xxemul *emulator, uint64_t address, const void
     return XXEMUL_STATUS_OK;
 }
 
-uint64_t xxemul_mask_for_size(uint8_t size)
-{
-    if (size >= 8u) {
-        return UINT64_MAX;
-    }
-    if (size == 0u) {
-        return UINT64_C(0);
-    }
-    return (UINT64_C(1) << (size * 8u)) - UINT64_C(1);
-}
-
 uint64_t xxemul_sign_extend(uint64_t value, uint8_t size)
 {
     uint64_t mask;
@@ -1280,11 +1269,17 @@ uint64_t xxemul_sign_extend(uint64_t value, uint8_t size)
     return (value ^ sign) - sign;
 }
 
+/* Guest integers are little-endian: such hosts can copy them directly. */
+#if defined(_MSC_VER) || (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#define XXEMUL_LITTLE_ENDIAN_HOST 1
+#else
+#define XXEMUL_LITTLE_ENDIAN_HOST 0
+#endif
+
 xxemul_status xxemul_load_integer(xxemul *emulator, uint64_t address, uint8_t size, uint64_t *value)
 {
-    uint8_t bytes[8];
+    uint8_t bytes[8] = {0};
     uint64_t result = UINT64_C(0);
-    uint8_t index;
     xxemul_status status;
 
     if (value == NULL || size == 0u || size > sizeof(bytes)) {
@@ -1294,9 +1289,11 @@ xxemul_status xxemul_load_integer(xxemul *emulator, uint64_t address, uint8_t si
     if (status != XXEMUL_STATUS_OK) {
         return status;
     }
-    for (index = 0; index < size; ++index) {
-        result |= (uint64_t)bytes[index] << (index * 8u);
-    }
+#if XXEMUL_LITTLE_ENDIAN_HOST
+    memcpy(&result, bytes, sizeof(result));
+#else
+    for (uint8_t index = 0; index < size; ++index) result |= (uint64_t)bytes[index] << (index * 8u);
+#endif
     *value = result;
     return XXEMUL_STATUS_OK;
 }
@@ -1304,14 +1301,15 @@ xxemul_status xxemul_load_integer(xxemul *emulator, uint64_t address, uint8_t si
 xxemul_status xxemul_store_integer(xxemul *emulator, uint64_t address, uint8_t size, uint64_t value)
 {
     uint8_t bytes[8];
-    uint8_t index;
 
     if (size == 0u || size > sizeof(bytes)) {
         return XXEMUL_STATUS_INVALID_ARGUMENT;
     }
-    for (index = 0; index < size; ++index) {
-        bytes[index] = (uint8_t)(value >> (index * 8u));
-    }
+#if XXEMUL_LITTLE_ENDIAN_HOST
+    memcpy(bytes, &value, sizeof(bytes));
+#else
+    for (uint8_t index = 0; index < size; ++index) bytes[index] = (uint8_t)(value >> (index * 8u));
+#endif
     return xxemul_write_memory(emulator, address, bytes, size);
 }
 
@@ -1823,6 +1821,7 @@ static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info)
     xxemul_status status;
     xxemul_x86_state api_before;
     xxemul_arm_state api_before_arm;
+    int quiet = 0; /* the Windows layer has nothing to do before this x86 instruction */
     if (emulator == NULL) {
         return XXEMUL_STATUS_INVALID_ARGUMENT;
     }
@@ -1874,8 +1873,8 @@ static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info)
         return status;
     }
     if (XXEMUL_ENABLE_WINDOWS && emulator->windows) {
-        api_before = emulator->x86;
-        api_before_arm = emulator->arm;
+        if (emulator->arch == XXEMUL_ARCH_X86) api_before = emulator->x86;
+        else api_before_arm = emulator->arm;
         emulator->fault_address_valid = 0;
         emulator->windows_exception_code = 0;
         if (!xxemul_windows_memory_access(emulator->windows, emulator->arch == XXEMUL_ARCH_X86 ? emulator->x86.ip : emulator->arm.pc,
@@ -1898,7 +1897,11 @@ static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info)
         emulator->windows_exception_code = 0u;
     }
 #endif
-    if (XXEMUL_ENABLE_WINDOWS && emulator->windows != NULL && xxemul_windows_try_step(emulator->windows, info, &status)) {
+#if XXEMUL_ENABLE_X86 && XXEMUL_ENABLE_WINDOWS
+    quiet = emulator->windows != NULL && emulator->arch == XXEMUL_ARCH_X86 && !(emulator->x86_debug[5] & 0xffu) &&
+            xxemul_windows_step_quiet(emulator->windows);
+#endif
+    if (XXEMUL_ENABLE_WINDOWS && emulator->windows != NULL && !quiet && xxemul_windows_try_step(emulator->windows, info, &status)) {
         if (emulator->windows_fault_dispatch && xxemul_windows_fault_status(status) && emulator->arch == XXEMUL_ARCH_X86 &&
             xxemul_windows_try_exception(emulator->windows, &api_before, status, info))
             return XXEMUL_STATUS_OK;
@@ -1917,7 +1920,8 @@ static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info)
         /* Only a DPMI client with a #GP/#NP/#SS handler needs the instruction rolled back. */
         int segment_faults = XXEMUL_ENABLE_MSDOS && emulator->dos_mode && (emulator->dos_cr0 & 1u) && (emulator->dos_dpmi_exception_set & UINT32_C(0x3800));
         fault_ip = emulator->x86.ip;
-        if ((XXEMUL_ENABLE_WINDOWS && emulator->windows) || segment_faults) before = emulator->x86;
+        const xxemul_x86_state *restart = quiet ? &api_before : &before;
+        if ((XXEMUL_ENABLE_WINDOWS && emulator->windows && !quiet) || segment_faults) before = emulator->x86;
         if (segment_faults) memcpy(before_segments, emulator->dos_segments, sizeof(before_segments));
         emulator->fault_address_valid = 0;
         emulator->windows_exception_code = 0;
@@ -1938,9 +1942,9 @@ static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info)
         }
         if (XXEMUL_ENABLE_WINDOWS && emulator->windows && emulator->windows_fault_dispatch &&
             xxemul_windows_fault_status(status) &&
-            xxemul_windows_try_exception(emulator->windows, &before, status, info))
+            xxemul_windows_try_exception(emulator->windows, restart, status, info))
             return XXEMUL_STATUS_OK;
-        if (XXEMUL_ENABLE_WINDOWS && emulator->windows && emulator->windows_fault_dispatch && status == XXEMUL_STATUS_OK && (before.flags & 0x100u)) {
+        if (XXEMUL_ENABLE_WINDOWS && emulator->windows && emulator->windows_fault_dispatch && status == XXEMUL_STATUS_OK && (restart->flags & 0x100u)) {
             /* #DB clears TF before dispatching the single-step exception, so
              * the context and the continued instruction stream must not keep
              * TF set (otherwise every subsequent instruction traps again). */

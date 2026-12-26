@@ -85,6 +85,7 @@ struct xxemul_x86_decode_cache_entry {
     uint8_t code[15];
     uint8_t available;
     uint8_t valid;
+    uint8_t plain; /* xxemul_x86_plain_instruction() */
     cdisasm_x86_instruction instruction;
 };
 
@@ -1108,65 +1109,93 @@ static xxemul_status xxemul_x86_dos_protected_iret(xxemul *emulator, uint8_t wid
 }
 #endif
 
+/* {index, size, shift, is_ip, is_segment}; size 0 marks a register without a general view. */
+static const xxemul_x86_register_view xxemul_x86_register_views[] = {
+    [CDISASM_X86_REG_AL] = {0, 1, 0, 0, 0},
+    [CDISASM_X86_REG_CL] = {1, 1, 0, 0, 0},
+    [CDISASM_X86_REG_DL] = {2, 1, 0, 0, 0},
+    [CDISASM_X86_REG_BL] = {3, 1, 0, 0, 0},
+    [CDISASM_X86_REG_AH] = {0, 1, 8, 0, 0},
+    [CDISASM_X86_REG_CH] = {1, 1, 8, 0, 0},
+    [CDISASM_X86_REG_DH] = {2, 1, 8, 0, 0},
+    [CDISASM_X86_REG_BH] = {3, 1, 8, 0, 0},
+    [CDISASM_X86_REG_SPL] = {4, 1, 0, 0, 0},
+    [CDISASM_X86_REG_BPL] = {5, 1, 0, 0, 0},
+    [CDISASM_X86_REG_SIL] = {6, 1, 0, 0, 0},
+    [CDISASM_X86_REG_DIL] = {7, 1, 0, 0, 0},
+    [CDISASM_X86_REG_R8B] = {8, 1, 0, 0, 0},
+    [CDISASM_X86_REG_R9B] = {9, 1, 0, 0, 0},
+    [CDISASM_X86_REG_R10B] = {10, 1, 0, 0, 0},
+    [CDISASM_X86_REG_R11B] = {11, 1, 0, 0, 0},
+    [CDISASM_X86_REG_R12B] = {12, 1, 0, 0, 0},
+    [CDISASM_X86_REG_R13B] = {13, 1, 0, 0, 0},
+    [CDISASM_X86_REG_R14B] = {14, 1, 0, 0, 0},
+    [CDISASM_X86_REG_R15B] = {15, 1, 0, 0, 0},
+    [CDISASM_X86_REG_AX] = {0, 2, 0, 0, 0},
+    [CDISASM_X86_REG_CX] = {1, 2, 0, 0, 0},
+    [CDISASM_X86_REG_DX] = {2, 2, 0, 0, 0},
+    [CDISASM_X86_REG_BX] = {3, 2, 0, 0, 0},
+    [CDISASM_X86_REG_SP] = {4, 2, 0, 0, 0},
+    [CDISASM_X86_REG_BP] = {5, 2, 0, 0, 0},
+    [CDISASM_X86_REG_SI] = {6, 2, 0, 0, 0},
+    [CDISASM_X86_REG_DI] = {7, 2, 0, 0, 0},
+    [CDISASM_X86_REG_R8W] = {8, 2, 0, 0, 0},
+    [CDISASM_X86_REG_R9W] = {9, 2, 0, 0, 0},
+    [CDISASM_X86_REG_R10W] = {10, 2, 0, 0, 0},
+    [CDISASM_X86_REG_R11W] = {11, 2, 0, 0, 0},
+    [CDISASM_X86_REG_R12W] = {12, 2, 0, 0, 0},
+    [CDISASM_X86_REG_R13W] = {13, 2, 0, 0, 0},
+    [CDISASM_X86_REG_R14W] = {14, 2, 0, 0, 0},
+    [CDISASM_X86_REG_R15W] = {15, 2, 0, 0, 0},
+    [CDISASM_X86_REG_EAX] = {0, 4, 0, 0, 0},
+    [CDISASM_X86_REG_ECX] = {1, 4, 0, 0, 0},
+    [CDISASM_X86_REG_EDX] = {2, 4, 0, 0, 0},
+    [CDISASM_X86_REG_EBX] = {3, 4, 0, 0, 0},
+    [CDISASM_X86_REG_ESP] = {4, 4, 0, 0, 0},
+    [CDISASM_X86_REG_EBP] = {5, 4, 0, 0, 0},
+    [CDISASM_X86_REG_ESI] = {6, 4, 0, 0, 0},
+    [CDISASM_X86_REG_EDI] = {7, 4, 0, 0, 0},
+    [CDISASM_X86_REG_R8D] = {8, 4, 0, 0, 0},
+    [CDISASM_X86_REG_R9D] = {9, 4, 0, 0, 0},
+    [CDISASM_X86_REG_R10D] = {10, 4, 0, 0, 0},
+    [CDISASM_X86_REG_R11D] = {11, 4, 0, 0, 0},
+    [CDISASM_X86_REG_R12D] = {12, 4, 0, 0, 0},
+    [CDISASM_X86_REG_R13D] = {13, 4, 0, 0, 0},
+    [CDISASM_X86_REG_R14D] = {14, 4, 0, 0, 0},
+    [CDISASM_X86_REG_R15D] = {15, 4, 0, 0, 0},
+    [CDISASM_X86_REG_RAX] = {0, 8, 0, 0, 0},
+    [CDISASM_X86_REG_RCX] = {1, 8, 0, 0, 0},
+    [CDISASM_X86_REG_RDX] = {2, 8, 0, 0, 0},
+    [CDISASM_X86_REG_RBX] = {3, 8, 0, 0, 0},
+    [CDISASM_X86_REG_RSP] = {4, 8, 0, 0, 0},
+    [CDISASM_X86_REG_RBP] = {5, 8, 0, 0, 0},
+    [CDISASM_X86_REG_RSI] = {6, 8, 0, 0, 0},
+    [CDISASM_X86_REG_RDI] = {7, 8, 0, 0, 0},
+    [CDISASM_X86_REG_R8] = {8, 8, 0, 0, 0},
+    [CDISASM_X86_REG_R9] = {9, 8, 0, 0, 0},
+    [CDISASM_X86_REG_R10] = {10, 8, 0, 0, 0},
+    [CDISASM_X86_REG_R11] = {11, 8, 0, 0, 0},
+    [CDISASM_X86_REG_R12] = {12, 8, 0, 0, 0},
+    [CDISASM_X86_REG_R13] = {13, 8, 0, 0, 0},
+    [CDISASM_X86_REG_R14] = {14, 8, 0, 0, 0},
+    [CDISASM_X86_REG_R15] = {15, 8, 0, 0, 0},
+    [CDISASM_X86_REG_IP] = {0, 2, 0, 1, 0},
+    [CDISASM_X86_REG_EIP] = {0, 4, 0, 1, 0},
+    [CDISASM_X86_REG_RIP] = {0, 8, 0, 1, 0},
+    [CDISASM_X86_REG_ES] = {0, 2, 0, 0, 1},
+    [CDISASM_X86_REG_CS] = {1, 2, 0, 0, 1},
+    [CDISASM_X86_REG_SS] = {2, 2, 0, 0, 1},
+    [CDISASM_X86_REG_DS] = {3, 2, 0, 0, 1},
+    [CDISASM_X86_REG_FS] = {4, 2, 0, 0, 1},
+    [CDISASM_X86_REG_GS] = {5, 2, 0, 0, 1},
+};
+
 static int xxemul_x86_register_view_get(cdisasm_x86_reg_id register_id, xxemul_x86_register_view *view)
 {
-    if (view == NULL) {
-        return 0;
-    }
-    view->shift = 0u;
-    view->is_ip = 0u;
-    view->is_segment = 0u;
-
-    if (register_id >= CDISASM_X86_REG_ES && register_id <= CDISASM_X86_REG_GS) {
-        view->index = (uint8_t)(register_id - CDISASM_X86_REG_ES);
-        view->size = 2u;
-        view->is_segment = 1u;
-        return 1;
-    }
-
-    if (register_id >= CDISASM_X86_REG_AL && register_id <= CDISASM_X86_REG_BL) {
-        view->index = (uint8_t)(register_id - CDISASM_X86_REG_AL);
-        view->size = 1u;
-        return 1;
-    }
-    if (register_id >= CDISASM_X86_REG_AH && register_id <= CDISASM_X86_REG_BH) {
-        view->index = (uint8_t)(register_id - CDISASM_X86_REG_AH);
-        view->size = 1u;
-        view->shift = 8u;
-        return 1;
-    }
-    if (register_id >= CDISASM_X86_REG_SPL && register_id <= CDISASM_X86_REG_DIL) {
-        view->index = (uint8_t)(XXEMUL_X86_RSP + register_id - CDISASM_X86_REG_SPL);
-        view->size = 1u;
-        return 1;
-    }
-    if (register_id >= CDISASM_X86_REG_R8B && register_id <= CDISASM_X86_REG_R15B) {
-        view->index = (uint8_t)(XXEMUL_X86_R8 + register_id - CDISASM_X86_REG_R8B);
-        view->size = 1u;
-        return 1;
-    }
-    if (register_id >= CDISASM_X86_REG_AX && register_id <= CDISASM_X86_REG_R15W) {
-        view->index = (uint8_t)(register_id - CDISASM_X86_REG_AX);
-        view->size = 2u;
-        return 1;
-    }
-    if (register_id >= CDISASM_X86_REG_EAX && register_id <= CDISASM_X86_REG_R15D) {
-        view->index = (uint8_t)(register_id - CDISASM_X86_REG_EAX);
-        view->size = 4u;
-        return 1;
-    }
-    if (register_id >= CDISASM_X86_REG_RAX && register_id <= CDISASM_X86_REG_R15) {
-        view->index = (uint8_t)(register_id - CDISASM_X86_REG_RAX);
-        view->size = 8u;
-        return 1;
-    }
-    if (register_id >= CDISASM_X86_REG_IP && register_id <= CDISASM_X86_REG_RIP) {
-        view->index = 0u;
-        view->size = (uint8_t)(2u << (register_id - CDISASM_X86_REG_IP));
-        view->is_ip = 1u;
-        return 1;
-    }
-    return 0;
+    if (view == NULL || register_id >= sizeof(xxemul_x86_register_views) / sizeof(xxemul_x86_register_views[0]) ||
+        xxemul_x86_register_views[register_id].size == 0u) return 0;
+    *view = xxemul_x86_register_views[register_id];
+    return 1;
 }
 
 static xxemul_status xxemul_x86_read_register(const xxemul *emulator, cdisasm_x86_reg_id register_id, uint64_t next_ip, uint64_t *value)
@@ -1267,13 +1296,8 @@ static xxemul_status xxemul_x86_write_register(xxemul *emulator, cdisasm_x86_reg
 
 static int xxemul_x86_parity_even(uint8_t value)
 {
-    unsigned ones = 0u;
-    unsigned bit;
-
-    for (bit = 0u; bit < 8u; ++bit) {
-        ones += (value >> bit) & 1u;
-    }
-    return (ones & 1u) == 0u;
+    /* Bit n of the constant is set when the nibble n has an even number of ones. */
+    return (int)((0x9669u >> ((value ^ (value >> 4u)) & 15u)) & 1u);
 }
 
 static void xxemul_x86_set_szp_flags(xxemul *emulator, uint64_t result, uint8_t size)
@@ -1509,15 +1533,119 @@ static xxemul_status xxemul_x86_write_operand(xxemul *emulator, const cdisasm_x8
     return xxemul_x86_write_operand_tracked(emulator, instruction, operand, next_ip, value, NULL);
 }
 
-static xxemul_status xxemul_x86_decode_current_tracked(xxemul *emulator, cdisasm_x86_instruction *instruction, uint32_t *page_fault_error,
+/* Plain integer instructions need none of the per-step privilege, MMX and
+ * x87 checks. The answer depends on the instruction alone. */
+static int xxemul_x86_plain_instruction(const cdisasm_x86_instruction *instruction)
+{
+    unsigned index;
+
+    switch (instruction->name_id) {
+        case CDISASM_X86_NAME_MOV:
+        case CDISASM_X86_NAME_MOVZX:
+        case CDISASM_X86_NAME_MOVSX:
+        case CDISASM_X86_NAME_LEA:
+        case CDISASM_X86_NAME_ADD:
+        case CDISASM_X86_NAME_ADC:
+        case CDISASM_X86_NAME_SUB:
+        case CDISASM_X86_NAME_SBB:
+        case CDISASM_X86_NAME_CMP:
+        case CDISASM_X86_NAME_TEST:
+        case CDISASM_X86_NAME_AND:
+        case CDISASM_X86_NAME_OR:
+        case CDISASM_X86_NAME_XOR:
+        case CDISASM_X86_NAME_NOT:
+        case CDISASM_X86_NAME_NEG:
+        case CDISASM_X86_NAME_INC:
+        case CDISASM_X86_NAME_DEC:
+        case CDISASM_X86_NAME_SHL:
+        case CDISASM_X86_NAME_SHR:
+        case CDISASM_X86_NAME_SAR:
+        case CDISASM_X86_NAME_ROL:
+        case CDISASM_X86_NAME_ROR:
+        case CDISASM_X86_NAME_RCL:
+        case CDISASM_X86_NAME_RCR:
+        case CDISASM_X86_NAME_IMUL:
+        case CDISASM_X86_NAME_MUL:
+        case CDISASM_X86_NAME_DIV:
+        case CDISASM_X86_NAME_PUSH:
+        case CDISASM_X86_NAME_POP:
+        case CDISASM_X86_NAME_CALL:
+        case CDISASM_X86_NAME_RET:
+        case CDISASM_X86_NAME_JMP:
+        case CDISASM_X86_NAME_XCHG:
+        case CDISASM_X86_NAME_CDQ:
+        case CDISASM_X86_NAME_NOP:
+        case CDISASM_X86_NAME_JO:
+        case CDISASM_X86_NAME_JNO:
+        case CDISASM_X86_NAME_JB:
+        case CDISASM_X86_NAME_JAE:
+        case CDISASM_X86_NAME_JE:
+        case CDISASM_X86_NAME_JNE:
+        case CDISASM_X86_NAME_JBE:
+        case CDISASM_X86_NAME_JA:
+        case CDISASM_X86_NAME_JS:
+        case CDISASM_X86_NAME_JNS:
+        case CDISASM_X86_NAME_JP:
+        case CDISASM_X86_NAME_JNP:
+        case CDISASM_X86_NAME_JL:
+        case CDISASM_X86_NAME_JGE:
+        case CDISASM_X86_NAME_JLE:
+        case CDISASM_X86_NAME_JG:
+            break;
+        default: return 0;
+    }
+    for (index = 0u; index < instruction->operand_count; ++index) {
+        const cdisasm_x86_operand *operand = &instruction->opcode[index];
+        if (operand->type == CDISASM_OPERAND_REGISTER &&
+            ((operand->reg >= CDISASM_X86_REG_CR0 && operand->reg <= CDISASM_X86_REG_CR8) || (operand->reg >= CDISASM_X86_REG_DR0 && operand->reg <= CDISASM_X86_REG_DR7)))
+            return 0;
+    }
+    return 1;
+}
+
+/* Guest bytes at ip when a whole maximum-length fetch lies in the flat region
+ * and no other mapping can answer it; NULL sends the fetch the general way. */
+static const uint8_t *xxemul_x86_flat_code(const xxemul *emulator)
+{
+    uint64_t offset = emulator->x86.ip - emulator->region_address;
+
+    if (emulator->dos_mode || emulator->x86_segmented || emulator->linux_process != NULL) return NULL;
+    if (emulator->x86.ip < emulator->region_address || emulator->region_size < 15u || offset > emulator->region_size - 15u) return NULL;
+#if XXEMUL_ENABLE_WINDOWS
+    if (emulator->windows != NULL && emulator->x86.ip + 15u > XXEMUL_WINDOWS_KUSER_SHARED_ADDRESS &&
+        emulator->x86.ip < XXEMUL_WINDOWS_KUSER_SHARED_ADDRESS + XXEMUL_WINDOWS_KUSER_SHARED_SIZE) return NULL;
+#endif
+    return emulator->region_data + (size_t)offset;
+}
+
+static int xxemul_x86_same_code(const uint8_t *left, const uint8_t *right, size_t size)
+{
+    if (size == 15u) {
+        uint64_t a[2], b[2];
+        memcpy(&a[0], left, 8u);
+        memcpy(&a[1], left + 7u, 8u);
+        memcpy(&b[0], right, 8u);
+        memcpy(&b[1], right + 7u, 8u);
+        return ((a[0] ^ b[0]) | (a[1] ^ b[1])) == 0u;
+    }
+    return memcmp(left, right, size) == 0;
+}
+
+/* The result is either *storage or the decode cache entry itself, so the
+ * common cached path copies nothing. It stays valid for the current step. */
+static xxemul_status xxemul_x86_decode_current_tracked(xxemul *emulator, cdisasm_x86_instruction *storage, const cdisasm_x86_instruction **result, int *plain, uint32_t *page_fault_error,
                                                       cdisasm_x86_reg_id *xlat_segment)
 {
-    uint8_t code[15];
+    uint8_t buffer[15];
+    const uint8_t *code;
     uint64_t fetch_address;
     size_t available;
     uint32_t decoded_size;
     xxemul_x86_decode_cache_entry *cache_entry = NULL;
+    const cdisasm_x86_instruction *instruction = storage;
     xxemul_status status;
+
+    *result = storage;
 
     if (emulator->dos_mode || emulator->x86_segmented) {
         status = xxemul_x86_dos_address(emulator, XXEMUL_X86_CS, emulator->x86.ip, 1u, &fetch_address);
@@ -1525,22 +1653,29 @@ static xxemul_status xxemul_x86_decode_current_tracked(xxemul *emulator, cdisasm
     } else {
         fetch_address = emulator->x86.ip;
     }
+    code = xxemul_x86_flat_code(emulator);
+    if (code != NULL) {
+        available = sizeof(buffer);
+        goto fetched;
+    }
+    code = buffer;
     emulator->x86_fetching = 1;
-    for (available = sizeof(code); available != 0u; --available) {
+    for (available = sizeof(buffer); available != 0u; --available) {
         size_t head = available;
         /* Real mode: the bytes after offset FFFFh come from offset 0 of the same segment. */
         if (emulator->dos_mode && (emulator->dos_cr0 & 1u) == 0u && emulator->x86.ip <= 0xffffu && emulator->x86.ip + available > 0x10000u)
             head = (size_t)(0x10000u - emulator->x86.ip);
-        status = xxemul_x86_guest_memory_tracked(emulator, fetch_address, code, head, 0, page_fault_error);
+        status = xxemul_x86_guest_memory_tracked(emulator, fetch_address, buffer, head, 0, page_fault_error);
         if (status == XXEMUL_STATUS_OK && head < available) {
             uint64_t wrapped;
             status = xxemul_x86_dos_address(emulator, XXEMUL_X86_CS, 0u, 1u, &wrapped);
-            if (status == XXEMUL_STATUS_OK) status = xxemul_x86_guest_memory_tracked(emulator, wrapped, code + head, available - head, 0, page_fault_error);
+            if (status == XXEMUL_STATUS_OK) status = xxemul_x86_guest_memory_tracked(emulator, wrapped, buffer + head, available - head, 0, page_fault_error);
         }
         if (status == XXEMUL_STATUS_OK) break;
     }
     emulator->x86_fetching = 0;
     if (available == 0u) return XXEMUL_STATUS_ADDRESS_FAULT;
+fetched:
     /* With no external coprocessor, WAIT retires before a following ESC. */
     if (emulator->dos_no_8087 && (emulator->dos_cr0 & 1u) == 0u && code[0] == 0x9bu) available = 1u;
     if (emulator->x86_decode_cache == NULL) {
@@ -1553,19 +1688,20 @@ static xxemul_status xxemul_x86_decode_current_tracked(xxemul *emulator, cdisasm
         cache_entry = &emulator->x86_decode_cache[slot];
         if (cache_entry->valid && cache_entry->mode == emulator->mode && cache_entry->ip == emulator->x86.ip && cache_entry->fetch_address == fetch_address &&
             cache_entry->available == available && memcmp(&cache_entry->decode_flags, &emulator->decode_flags, sizeof(cache_entry->decode_flags)) == 0 &&
-            memcmp(cache_entry->code, code, available) == 0) {
-            *instruction = cache_entry->instruction;
+            xxemul_x86_same_code(cache_entry->code, code, available)) {
+            instruction = &cache_entry->instruction;
+            *plain = cache_entry->plain;
             goto decoded;
         }
     }
     /* cdisasm owns opcode recognition, prefix legality and instruction size
      * in all three modes. Never manufacture metadata or retry a different
      * byte stream after the decoder rejects the original instruction. */
-    decoded_size = cdisasm_x86_decode(emulator->cpu_id, xxemul_x86_cdisasm_mode(emulator), code, available, emulator->x86.ip, &emulator->decode_flags, instruction);
+    decoded_size = cdisasm_x86_decode(emulator->cpu_id, xxemul_x86_cdisasm_mode(emulator), code, available, emulator->x86.ip, &emulator->decode_flags, storage);
     if (decoded_size == 0u) {
-        if (emulator->dos_mode && page_fault_error != NULL && available < sizeof(code)) {
+        if (emulator->dos_mode && page_fault_error != NULL && available < sizeof(buffer)) {
             uint32_t missing_page_error = UINT32_MAX;
-            status = xxemul_x86_guest_memory_tracked(emulator, fetch_address, code, available + 1u, 0, &missing_page_error);
+            status = xxemul_x86_guest_memory_tracked(emulator, fetch_address, buffer, available + 1u, 0, &missing_page_error);
             if (status == XXEMUL_STATUS_ADDRESS_FAULT && missing_page_error != UINT32_MAX) {
                 *page_fault_error = missing_page_error;
                 return status;
@@ -1573,6 +1709,7 @@ static xxemul_status xxemul_x86_decode_current_tracked(xxemul *emulator, cdisasm
         }
         return XXEMUL_STATUS_DECODE_ERROR;
     }
+    *plain = xxemul_x86_plain_instruction(storage);
     if (cache_entry != NULL) {
         cache_entry->ip = emulator->x86.ip;
         cache_entry->fetch_address = fetch_address;
@@ -1580,10 +1717,12 @@ static xxemul_status xxemul_x86_decode_current_tracked(xxemul *emulator, cdisasm
         cache_entry->decode_flags = emulator->decode_flags;
         cache_entry->available = (uint8_t)available;
         memcpy(cache_entry->code, code, available);
-        cache_entry->instruction = *instruction;
+        cache_entry->instruction = *storage;
+        cache_entry->plain = (uint8_t)*plain;
         cache_entry->valid = 1u;
     }
 decoded:
+    *result = instruction;
     /* XLAT has no explicit operand in cdisasm. Its implicit memory lookup
      * still uses the last segment prefix in the decoded instruction. */
     if (xlat_segment && (instruction->opcode_flags & CDISASM_PREFIX_SEGMENT) != 0u && instruction->name_id == CDISASM_X86_NAME_XLATB) {
@@ -1604,7 +1743,12 @@ decoded:
 
 static xxemul_status xxemul_x86_decode_current(xxemul *emulator, cdisasm_x86_instruction *instruction)
 {
-    return xxemul_x86_decode_current_tracked(emulator, instruction, NULL, NULL);
+    const cdisasm_x86_instruction *result;
+    int plain;
+    xxemul_status status = xxemul_x86_decode_current_tracked(emulator, instruction, &result, &plain, NULL, NULL);
+
+    if (status == XXEMUL_STATUS_OK && result != instruction) *instruction = *result;
+    return status;
 }
 
 static xxemul_status xxemul_x86_push_width_tracked(xxemul *emulator, uint64_t value, uint8_t size, uint32_t *page_fault_error)
@@ -3719,7 +3863,8 @@ static int xxemul_x86_bcd_available(const xxemul *emulator)
 
 xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
 {
-    cdisasm_x86_instruction instruction;
+    cdisasm_x86_instruction decoded;
+    const cdisasm_x86_instruction *instruction;
     cdisasm_x86_reg_id xlat_segment = CDISASM_X86_REG_DS;
     uint64_t current_ip = emulator->x86.ip;
     uint64_t next_ip;
@@ -3732,6 +3877,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
     uint32_t page_fault_error = UINT32_MAX;
     int condition;
     int numeric_x87 = 0;
+    int plain = 0;
     xxemul_status status;
 
 #if XXEMUL_ENABLE_MSDOS
@@ -3751,10 +3897,10 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         return status;
     }
 #endif
-    status = xxemul_x86_decode_current_tracked(emulator, &instruction, &page_fault_error, &xlat_segment);
+    status = xxemul_x86_decode_current_tracked(emulator, &decoded, &instruction, &plain, &page_fault_error, &xlat_segment);
     if (status != XXEMUL_STATUS_OK) {
 #if XXEMUL_ENABLE_MSDOS
-        if (status == XXEMUL_STATUS_DECODE_ERROR && instruction.last_error_id == CDISASM_STATUS_INVALID_INSTRUCTION && emulator->dos_mode &&
+        if (status == XXEMUL_STATUS_DECODE_ERROR && instruction->last_error_id == CDISASM_STATUS_INVALID_INSTRUCTION && emulator->dos_mode &&
             (emulator->dos_cr0 & 1u) == 0u) {
             uint64_t fault_address = emulator->dos_segments[XXEMUL_X86_CS].valid
                                          ? (uint64_t)emulator->dos_segments[XXEMUL_X86_CS].base + current_ip
@@ -3790,26 +3936,26 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         }
 #endif
 
-        if (emulator->windows && status == XXEMUL_STATUS_DECODE_ERROR && instruction.last_error_id == CDISASM_STATUS_INVALID_INSTRUCTION)
+        if (emulator->windows && status == XXEMUL_STATUS_DECODE_ERROR && instruction->last_error_id == CDISASM_STATUS_INVALID_INSTRUCTION)
             emulator->windows_exception_code = UINT32_C(0xc000001d);
         return status;
     }
 #if XXEMUL_ENABLE_WINDOWS
-    if (emulator->windows && !xxemul_windows_memory_access(emulator->windows, current_ip, instruction.opcode_size, 8u, 1)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (emulator->windows && !xxemul_windows_memory_access(emulator->windows, current_ip, instruction->opcode_size, 8u, 1)) return XXEMUL_STATUS_ADDRESS_FAULT;
 #endif
     emulator->dos_pending_page_fault_error = UINT32_MAX;
-    next_ip = (current_ip + instruction.opcode_size) & xxemul_x86_address_mask(emulator);
+    next_ip = (current_ip + instruction->opcode_size) & xxemul_x86_address_mask(emulator);
     if (emulator->dos_mode) emulator->dos_call_next_ip = next_ip;
     if (info != NULL) {
         (void)xxemul_x86_linear_address(emulator, XXEMUL_X86_CS, current_ip, &info->address);
         info->next_address = info->address;
-        info->size = instruction.opcode_size;
-        info->instruction_id = instruction.name_id;
+        info->size = instruction->opcode_size;
+        info->instruction_id = instruction->name_id;
     }
 
-    if (emulator->windows) {
+    if (emulator->windows && !plain) {
         unsigned operand;
-        switch (instruction.name_id) {
+        switch (instruction->name_id) {
             case CDISASM_X86_NAME_HLT:
             case CDISASM_X86_NAME_CLI:
             case CDISASM_X86_NAME_STI:
@@ -3846,54 +3992,54 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             case CDISASM_X86_NAME_RDSEED: return xxemul_x86_windows_fault(emulator, UINT32_C(0xc000001d));
             default: break;
         }
-        for (operand = 0; operand < instruction.operand_count; ++operand) {
-            const cdisasm_opcode *o = &instruction.opcode[operand];
+        for (operand = 0; operand < instruction->operand_count; ++operand) {
+            const cdisasm_opcode *o = &instruction->opcode[operand];
             if (o->type == CDISASM_OPERAND_REGISTER &&
                 ((o->reg >= CDISASM_X86_REG_CR0 && o->reg <= CDISASM_X86_REG_CR8) || (o->reg >= CDISASM_X86_REG_DR0 && o->reg <= CDISASM_X86_REG_DR7)))
                 return xxemul_x86_windows_fault(emulator, UINT32_C(0xc0000096));
         }
     }
     if (emulator->dos_no_8087 && (emulator->dos_cr0 & 1u) == 0u &&
-        (instruction.name_id == CDISASM_X86_NAME_WAIT || cdisasm_instruction_has_x86_group(&instruction, CDISASM_X86_GROUP_X87))) {
+        (instruction->name_id == CDISASM_X86_NAME_WAIT || cdisasm_instruction_has_x86_group(instruction, CDISASM_X86_GROUP_X87))) {
         status = XXEMUL_STATUS_OK;
-        for (unsigned index = 0; index < instruction.operand_count; ++index) {
-            if (instruction.opcode[index].type == CDISASM_OPERAND_MEMORY) {
-                cdisasm_x86_operand operand = instruction.opcode[index];
+        for (unsigned index = 0; index < instruction->operand_count; ++index) {
+            if (instruction->opcode[index].type == CDISASM_OPERAND_MEMORY) {
+                cdisasm_x86_operand operand = instruction->opcode[index];
                 /* The 8086 reads a word to put the operand address on the bus. */
                 operand.size = 2u;
-                status = xxemul_x86_read_operand(emulator, &instruction, &operand, next_ip, &left);
+                status = xxemul_x86_read_operand(emulator, instruction, &operand, next_ip, &left);
                 break;
             }
         }
         goto instruction_complete;
     }
-    if (xxemul_mmx_instruction(&instruction)) {
-        status = xxemul_mmx_execute(emulator, &instruction, next_ip, &page_fault_error);
+    if (!plain && xxemul_mmx_instruction(instruction)) {
+        status = xxemul_mmx_execute(emulator, instruction, next_ip, &page_fault_error);
         status = xxemul_x86_dos_page_fault(emulator, status, page_fault_error, current_ip, &next_ip);
         goto instruction_complete;
     }
-    if ((instruction.name_id == CDISASM_X86_NAME_FADDP || instruction.name_id == CDISASM_X86_NAME_FMULP) &&
-        xxemul_x87_binary_pop_extended(emulator, &instruction, &status))
+    if ((instruction->name_id == CDISASM_X86_NAME_FADDP || instruction->name_id == CDISASM_X86_NAME_FMULP) &&
+        xxemul_x87_binary_pop_extended(emulator, instruction, &status))
         goto instruction_complete;
-    if ((instruction.name_id == CDISASM_X86_NAME_FST || instruction.name_id == CDISASM_X86_NAME_FSTP) &&
-        xxemul_x87_store_ieee(emulator, &instruction, next_ip, &page_fault_error, &status)) {
+    if ((instruction->name_id == CDISASM_X86_NAME_FST || instruction->name_id == CDISASM_X86_NAME_FSTP) &&
+        xxemul_x87_store_ieee(emulator, instruction, next_ip, &page_fault_error, &status)) {
         status = xxemul_x86_dos_page_fault(emulator, status, page_fault_error, current_ip, &next_ip);
         goto instruction_complete;
     }
-    numeric_x87 = xxemul_x87_numeric_instruction(&instruction);
+    numeric_x87 = !plain && xxemul_x87_numeric_instruction(instruction);
     if (numeric_x87) {
         status = xxemul_x87_prepare_numeric(emulator);
         if (status != XXEMUL_STATUS_OK) return status;
     }
 
-    switch (instruction.name_id) {
+    switch (instruction->name_id) {
         case CDISASM_X86_NAME_STMXCSR:
         case CDISASM_X86_NAME_LDMXCSR:
-            if (instruction.operand_count != 1u || instruction.opcode[0].type != CDISASM_OPERAND_MEMORY) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            if (instruction.name_id == CDISASM_X86_NAME_STMXCSR)
-                status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, emulator->x86_mxcsr);
+            if (instruction->operand_count != 1u || instruction->opcode[0].type != CDISASM_OPERAND_MEMORY) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (instruction->name_id == CDISASM_X86_NAME_STMXCSR)
+                status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, emulator->x86_mxcsr);
             else {
-                status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[0], next_ip, &right);
+                status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[0], next_ip, &right);
                 if (status == XXEMUL_STATUS_OK) {
                     if (right & UINT64_C(0xffff0000)) return xxemul_x86_windows_fault(emulator, UINT32_C(0xc0000005));
                     emulator->x86_mxcsr = (uint32_t)right;
@@ -3904,11 +4050,11 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_FXSAVE64:
         case CDISASM_X86_NAME_FXRSTOR:
         case CDISASM_X86_NAME_FXRSTOR64:
-            if (instruction.operand_count != 1u || instruction.opcode[0].type != CDISASM_OPERAND_MEMORY) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (instruction->operand_count != 1u || instruction->opcode[0].type != CDISASM_OPERAND_MEMORY) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             {
                 uint8_t fx[512];
-                int save = instruction.name_id == CDISASM_X86_NAME_FXSAVE || instruction.name_id == CDISASM_X86_NAME_FXSAVE64;
-                status = xxemul_x86_effective_address(emulator, &instruction, &instruction.opcode[0], next_ip, &target);
+                int save = instruction->name_id == CDISASM_X86_NAME_FXSAVE || instruction->name_id == CDISASM_X86_NAME_FXSAVE64;
+                status = xxemul_x86_effective_address(emulator, instruction, &instruction->opcode[0], next_ip, &target);
                 if (status != XXEMUL_STATUS_OK) break;
                 if (target & 15u) {
                     emulator->fault_address = target;
@@ -3943,26 +4089,26 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
 #if XXEMUL_ENABLE_MSDOS || XXEMUL_ENABLE_WIN16
             uint16_t port;
             uint8_t value;
-            int input = instruction.name_id == CDISASM_X86_NAME_IN;
-            if ((!emulator->dos_mode && !emulator->win16) || instruction.operand_count != 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[input ? 1u : 0u], next_ip, &right);
+            int input = instruction->name_id == CDISASM_X86_NAME_IN;
+            if ((!emulator->dos_mode && !emulator->win16) || instruction->operand_count != 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[input ? 1u : 0u], next_ip, &right);
             if (status != XXEMUL_STATUS_OK) return status;
             port = (uint16_t)right;
 #if XXEMUL_ENABLE_WIN16
             if (emulator->win16) {
                 /* Ports without a device read as all ones and ignore writes, as on the real bus. */
-                if (instruction.opcode[input ? 0u : 1u].size != 1u) {
-                    if (input) status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, UINT32_MAX);
+                if (instruction->opcode[input ? 0u : 1u].size != 1u) {
+                    if (input) status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, UINT32_MAX);
                     break;
                 }
                 value = 0u;
                 if (!input) {
-                    status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[1], next_ip, &right);
+                    status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[1], next_ip, &right);
                     if (status != XXEMUL_STATUS_OK) return status;
                     value = (uint8_t)right;
                 }
                 if (!xxemul_win16_cmos_io(emulator->win16, port, input, &value)) value = 0xffu;
-                if (input) status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, value);
+                if (input) status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, value);
                 break;
             }
 #endif
@@ -3992,17 +4138,17 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     in_result = ++emulator->dos_pit_counter;
                 } else if (xxemul_vga_port_in(emulator, port, &value)) {
                     in_result = value;
-                    if (instruction.opcode[0].size >= 2u) {
+                    if (instruction->opcode[0].size >= 2u) {
                         if (!xxemul_vga_port_in(emulator, (uint16_t)(port + 1u), &value)) value = 0xffu;
                         in_result |= (uint64_t)value << 8u;
                     }
                 } else {
                     /* Unknown port: return 0xff for byte, 0xffff for word. */
-                    in_result = instruction.opcode[0].size == 1u ? 0xffu : 0xffffu;
+                    in_result = instruction->opcode[0].size == 1u ? 0xffu : 0xffffu;
                 }
-                status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, in_result);
+                status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, in_result);
             } else {
-                status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[1], next_ip, &right);
+                status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[1], next_ip, &right);
                 if (status != XXEMUL_STATUS_OK) return status;
                 value = (uint8_t)right;
                 if (port == 0x92u) {
@@ -4062,7 +4208,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                         emulator->dos_kbc_command = 0u;
                     }
                 } else if (xxemul_vga_port_out(emulator, port, value)) {
-                    if (instruction.opcode[1].size >= 2u) {
+                    if (instruction->opcode[1].size >= 2u) {
                         xxemul_vga_port_out(emulator, (uint16_t)(port + 1u), (uint8_t)(right >> 8u));
                     }
                 } else if (xxemul_dos_gameport_out(emulator, port, value)) {
@@ -4101,8 +4247,8 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             }
             /* VGA palette uploads also use REP OUTSB. Other string ports retain their legacy behavior. */
-            if (instruction.name_id == CDISASM_X86_NAME_OUTSB && (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX] == 0x3c9u) {
-                status = xxemul_x86_string(emulator, &instruction, current_ip, &next_ip);
+            if (instruction->name_id == CDISASM_X86_NAME_OUTSB && (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX] == 0x3c9u) {
+                status = xxemul_x86_string(emulator, instruction, current_ip, &next_ip);
             } else {
                 status = XXEMUL_STATUS_OK;
             }
@@ -4199,7 +4345,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 uint64_t imm = 10u;
                 uint8_t al = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
                 uint8_t ah = (uint8_t)(emulator->x86.gpr[XXEMUL_X86_RAX] >> 8);
-                if (instruction.operand_count >= 1u) xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[0], next_ip, &imm);
+                if (instruction->operand_count >= 1u) xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[0], next_ip, &imm);
                 al = (uint8_t)(ah * (uint8_t)imm + al);
                 emulator->x86.gpr[XXEMUL_X86_RAX] = (emulator->x86.gpr[XXEMUL_X86_RAX] & ~UINT64_C(0xffff)) | al;
                 xxemul_x86_set_szp_flags(emulator, al, 1u);
@@ -4214,7 +4360,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 uint64_t imm = 10u;
                 uint8_t al = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
                 uint8_t ah;
-                if (instruction.operand_count >= 1u) xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[0], next_ip, &imm);
+                if (instruction->operand_count >= 1u) xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[0], next_ip, &imm);
                 if ((uint8_t)imm == 0u) {
                     /* AAM 0 raises #DE like DIV; AX and flags stay unchanged. */
                     status = xxemul_x86_dos_fault_interrupt(emulator, 0u, current_ip, &next_ip);
@@ -4230,17 +4376,17 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             }
             break;
         case CDISASM_X86_NAME_BOUND: {
-            uint8_t width = instruction.opcode[0].size;
-            if (emulator->mode == XXEMUL_MODE_X86_64 || instruction.operand_count != 2u ||
-                instruction.opcode[0].type != CDISASM_OPERAND_REGISTER ||
-                instruction.opcode[1].type != CDISASM_OPERAND_MEMORY ||
-                (width != 2u && width != 4u) || instruction.opcode[1].size != 2u * width) {
+            uint8_t width = instruction->opcode[0].size;
+            if (emulator->mode == XXEMUL_MODE_X86_64 || instruction->operand_count != 2u ||
+                instruction->opcode[0].type != CDISASM_OPERAND_REGISTER ||
+                instruction->opcode[1].type != CDISASM_OPERAND_MEMORY ||
+                (width != 2u && width != 4u) || instruction->opcode[1].size != 2u * width) {
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             }
             page_fault_error = UINT32_MAX;
-            status = xxemul_x86_read_operand_tracked(emulator, &instruction, &instruction.opcode[0], next_ip, &left, &page_fault_error);
+            status = xxemul_x86_read_operand_tracked(emulator, instruction, &instruction->opcode[0], next_ip, &left, &page_fault_error);
             if (status == XXEMUL_STATUS_OK) {
-                status = xxemul_x86_read_operand_tracked(emulator, &instruction, &instruction.opcode[1], next_ip, &right, &page_fault_error);
+                status = xxemul_x86_read_operand_tracked(emulator, instruction, &instruction->opcode[1], next_ip, &right, &page_fault_error);
             }
             if (status != XXEMUL_STATUS_OK) {
                 status = xxemul_x86_dos_page_fault(emulator, status, page_fault_error, current_ip, &next_ip);
@@ -4289,7 +4435,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
 #endif
         case CDISASM_X86_NAME_RDTSC:
-            if ((instruction.opcode_flags & CDISASM_PREFIX_LOCK) != 0u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if ((instruction->opcode_flags & CDISASM_PREFIX_LOCK) != 0u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             /* RDTSC always writes the full EDX:EAX pair, independently of
              * operand size. 32-bit writes clear their upper register halves.
              * This virtual CPU counts completed native steps, not host cycles. */
@@ -4364,19 +4510,19 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_MOVLPS:
         case CDISASM_X86_NAME_MOVHPD:
         case CDISASM_X86_NAME_MOVLPD:
-            if (instruction.operand_count != 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (instruction->operand_count != 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             {
-                size_t half = instruction.name_id == CDISASM_X86_NAME_MOVHPS || instruction.name_id == CDISASM_X86_NAME_MOVHPD ? 8u : 0u;
-                const cdisasm_x86_operand *destination = &instruction.opcode[0];
-                const cdisasm_x86_operand *source = &instruction.opcode[1];
+                size_t half = instruction->name_id == CDISASM_X86_NAME_MOVHPS || instruction->name_id == CDISASM_X86_NAME_MOVHPD ? 8u : 0u;
+                const cdisasm_x86_operand *destination = &instruction->opcode[0];
+                const cdisasm_x86_operand *source = &instruction->opcode[1];
                 if (destination->type == CDISASM_OPERAND_REGISTER && destination->reg >= CDISASM_X86_REG_XMM0 && destination->reg <= CDISASM_X86_REG_XMM15 &&
                     source->type == CDISASM_OPERAND_MEMORY && source->size == 8u) {
-                    status = xxemul_x86_read_operand(emulator, &instruction, source, next_ip, &right);
+                    status = xxemul_x86_read_operand(emulator, instruction, source, next_ip, &right);
                     if (status == XXEMUL_STATUS_OK) memcpy(emulator->x86.xmm[destination->reg - CDISASM_X86_REG_XMM0] + half, &right, sizeof(right));
                 } else if (destination->type == CDISASM_OPERAND_MEMORY && destination->size == 8u && source->type == CDISASM_OPERAND_REGISTER &&
                            source->reg >= CDISASM_X86_REG_XMM0 && source->reg <= CDISASM_X86_REG_XMM15) {
                     memcpy(&right, emulator->x86.xmm[source->reg - CDISASM_X86_REG_XMM0] + half, sizeof(right));
-                    status = xxemul_x86_write_operand(emulator, &instruction, destination, next_ip, right);
+                    status = xxemul_x86_write_operand(emulator, instruction, destination, next_ip, right);
                 } else {
                     return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
                 }
@@ -4386,31 +4532,31 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_MOVLHPS:
         case CDISASM_X86_NAME_VMOVHLPS:
         case CDISASM_X86_NAME_VMOVLHPS:
-            if (instruction.operand_count == 2u) {
-                if (instruction.opcode[0].type != CDISASM_OPERAND_REGISTER || instruction.opcode[0].reg < CDISASM_X86_REG_XMM0 ||
-                    instruction.opcode[0].reg > CDISASM_X86_REG_XMM15 || instruction.opcode[1].type != CDISASM_OPERAND_REGISTER ||
-                    instruction.opcode[1].reg < CDISASM_X86_REG_XMM0 || instruction.opcode[1].reg > CDISASM_X86_REG_XMM15)
+            if (instruction->operand_count == 2u) {
+                if (instruction->opcode[0].type != CDISASM_OPERAND_REGISTER || instruction->opcode[0].reg < CDISASM_X86_REG_XMM0 ||
+                    instruction->opcode[0].reg > CDISASM_X86_REG_XMM15 || instruction->opcode[1].type != CDISASM_OPERAND_REGISTER ||
+                    instruction->opcode[1].reg < CDISASM_X86_REG_XMM0 || instruction->opcode[1].reg > CDISASM_X86_REG_XMM15)
                     return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-                uint8_t *dest = emulator->x86.xmm[instruction.opcode[0].reg - CDISASM_X86_REG_XMM0];
-                const uint8_t *src = emulator->x86.xmm[instruction.opcode[1].reg - CDISASM_X86_REG_XMM0];
-                if (instruction.name_id == CDISASM_X86_NAME_MOVHLPS) {
+                uint8_t *dest = emulator->x86.xmm[instruction->opcode[0].reg - CDISASM_X86_REG_XMM0];
+                const uint8_t *src = emulator->x86.xmm[instruction->opcode[1].reg - CDISASM_X86_REG_XMM0];
+                if (instruction->name_id == CDISASM_X86_NAME_MOVHLPS) {
                     memcpy(dest, src + 8, 8);
                 } else {
                     memcpy(dest + 8, src, 8);
                 }
                 status = XXEMUL_STATUS_OK;
-            } else if (instruction.operand_count == 3u) {
-                if (instruction.opcode[0].type != CDISASM_OPERAND_REGISTER || instruction.opcode[0].reg < CDISASM_X86_REG_XMM0 ||
-                    instruction.opcode[0].reg > CDISASM_X86_REG_XMM15 || instruction.opcode[1].type != CDISASM_OPERAND_REGISTER ||
-                    instruction.opcode[1].reg < CDISASM_X86_REG_XMM0 || instruction.opcode[1].reg > CDISASM_X86_REG_XMM15 ||
-                    instruction.opcode[2].type != CDISASM_OPERAND_REGISTER || instruction.opcode[2].reg < CDISASM_X86_REG_XMM0 ||
-                    instruction.opcode[2].reg > CDISASM_X86_REG_XMM15)
+            } else if (instruction->operand_count == 3u) {
+                if (instruction->opcode[0].type != CDISASM_OPERAND_REGISTER || instruction->opcode[0].reg < CDISASM_X86_REG_XMM0 ||
+                    instruction->opcode[0].reg > CDISASM_X86_REG_XMM15 || instruction->opcode[1].type != CDISASM_OPERAND_REGISTER ||
+                    instruction->opcode[1].reg < CDISASM_X86_REG_XMM0 || instruction->opcode[1].reg > CDISASM_X86_REG_XMM15 ||
+                    instruction->opcode[2].type != CDISASM_OPERAND_REGISTER || instruction->opcode[2].reg < CDISASM_X86_REG_XMM0 ||
+                    instruction->opcode[2].reg > CDISASM_X86_REG_XMM15)
                     return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-                uint8_t *dest = emulator->x86.xmm[instruction.opcode[0].reg - CDISASM_X86_REG_XMM0];
-                const uint8_t *s1 = emulator->x86.xmm[instruction.opcode[1].reg - CDISASM_X86_REG_XMM0];
-                const uint8_t *s2 = emulator->x86.xmm[instruction.opcode[2].reg - CDISASM_X86_REG_XMM0];
+                uint8_t *dest = emulator->x86.xmm[instruction->opcode[0].reg - CDISASM_X86_REG_XMM0];
+                const uint8_t *s1 = emulator->x86.xmm[instruction->opcode[1].reg - CDISASM_X86_REG_XMM0];
+                const uint8_t *s2 = emulator->x86.xmm[instruction->opcode[2].reg - CDISASM_X86_REG_XMM0];
                 uint8_t tmp[16];
-                if (instruction.name_id == CDISASM_X86_NAME_VMOVHLPS) {
+                if (instruction->name_id == CDISASM_X86_NAME_VMOVHLPS) {
                     memcpy(tmp, s2 + 8, 8);
                     memcpy(tmp + 8, s1 + 8, 8);
                 } else {
@@ -4425,47 +4571,47 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             break;
         case CDISASM_X86_NAME_BSF:
         case CDISASM_X86_NAME_BSR:
-            if (instruction.operand_count != 2u || instruction.opcode[0].type != CDISASM_OPERAND_REGISTER || instruction.opcode[0].size == 0u ||
-                instruction.opcode[0].size > 8u)
+            if (instruction->operand_count != 2u || instruction->opcode[0].type != CDISASM_OPERAND_REGISTER || instruction->opcode[0].size == 0u ||
+                instruction->opcode[0].size > 8u)
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[1], next_ip, &right);
+            status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[1], next_ip, &right);
             if (status != XXEMUL_STATUS_OK) return status;
-            right &= xxemul_mask_for_size(instruction.opcode[0].size);
+            right &= xxemul_mask_for_size(instruction->opcode[0].size);
             if (right == 0u) {
                 emulator->x86.flags |= XXEMUL_X86_FLAG_ZF;
                 status = XXEMUL_STATUS_OK;
             } else {
                 uint8_t bit;
                 emulator->x86.flags &= ~XXEMUL_X86_FLAG_ZF;
-                if (instruction.name_id == CDISASM_X86_NAME_BSF) {
+                if (instruction->name_id == CDISASM_X86_NAME_BSF) {
                     for (bit = 0u; (right & (UINT64_C(1) << bit)) == 0u; ++bit) {
                     }
                 } else {
-                    for (bit = (uint8_t)(instruction.opcode[0].size * 8u - 1u); (right & (UINT64_C(1) << bit)) == 0u; --bit) {
+                    for (bit = (uint8_t)(instruction->opcode[0].size * 8u - 1u); (right & (UINT64_C(1) << bit)) == 0u; --bit) {
                     }
                 }
-                status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, bit);
+                status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, bit);
             }
             break;
         case CDISASM_X86_NAME_POPCNT:
         case CDISASM_X86_NAME_LZCNT:
         case CDISASM_X86_NAME_TZCNT:
-            if (instruction.operand_count != 2u || instruction.opcode[0].type != CDISASM_OPERAND_REGISTER ||
-                (instruction.opcode[0].size != 2u && instruction.opcode[0].size != 4u && instruction.opcode[0].size != 8u) ||
-                instruction.opcode[1].size != instruction.opcode[0].size)
+            if (instruction->operand_count != 2u || instruction->opcode[0].type != CDISASM_OPERAND_REGISTER ||
+                (instruction->opcode[0].size != 2u && instruction->opcode[0].size != 4u && instruction->opcode[0].size != 8u) ||
+                instruction->opcode[1].size != instruction->opcode[0].size)
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            size = instruction.opcode[0].size;
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[1], next_ip, &right);
+            size = instruction->opcode[0].size;
+            status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[1], next_ip, &right);
             if (status != XXEMUL_STATUS_OK) return status;
             right &= xxemul_mask_for_size(size);
             target = 0u;
-            if (instruction.name_id == CDISASM_X86_NAME_POPCNT) {
+            if (instruction->name_id == CDISASM_X86_NAME_POPCNT) {
                 uint64_t value = right;
                 while (value != 0u) {
                     target += value & 1u;
                     value >>= 1u;
                 }
-            } else if (instruction.name_id == CDISASM_X86_NAME_LZCNT) {
+            } else if (instruction->name_id == CDISASM_X86_NAME_LZCNT) {
                 unsigned bit;
                 unsigned bits = (unsigned)size * 8u;
                 for (bit = 0u; bit < bits && (right & (UINT64_C(1) << (bits - bit - 1u))) == 0u; ++bit) {
@@ -4479,50 +4625,50 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 target = bit;
             }
             emulator->x86.flags &= ~(XXEMUL_X86_FLAG_CF | XXEMUL_X86_FLAG_PF | XXEMUL_X86_FLAG_AF | XXEMUL_X86_FLAG_ZF | XXEMUL_X86_FLAG_SF | XXEMUL_X86_FLAG_OF);
-            if (instruction.name_id == CDISASM_X86_NAME_POPCNT) {
+            if (instruction->name_id == CDISASM_X86_NAME_POPCNT) {
                 if (right == 0u) emulator->x86.flags |= XXEMUL_X86_FLAG_ZF;
             } else {
                 if (right == 0u) emulator->x86.flags |= XXEMUL_X86_FLAG_CF;
                 if (target == 0u) emulator->x86.flags |= XXEMUL_X86_FLAG_ZF;
             }
-            status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, target);
+            status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, target);
             break;
         case CDISASM_X86_NAME_MOVD:
         case CDISASM_X86_NAME_MOVQ:
         case CDISASM_X86_NAME_VMOVD:
         case CDISASM_X86_NAME_VMOVQ:
-            if (instruction.operand_count != 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (instruction->operand_count != 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             {
-                size_t op_size = (instruction.name_id == CDISASM_X86_NAME_MOVD || instruction.name_id == CDISASM_X86_NAME_VMOVD) ? 4u : 8u;
-                if (instruction.opcode[0].size == 4u || instruction.opcode[0].size == 8u) {
-                    if (instruction.opcode[0].type != CDISASM_OPERAND_REGISTER || instruction.opcode[0].reg < CDISASM_X86_REG_XMM0 ||
-                        instruction.opcode[0].reg > CDISASM_X86_REG_XMM15)
-                        op_size = (size_t)instruction.opcode[0].size;
+                size_t op_size = (instruction->name_id == CDISASM_X86_NAME_MOVD || instruction->name_id == CDISASM_X86_NAME_VMOVD) ? 4u : 8u;
+                if (instruction->opcode[0].size == 4u || instruction->opcode[0].size == 8u) {
+                    if (instruction->opcode[0].type != CDISASM_OPERAND_REGISTER || instruction->opcode[0].reg < CDISASM_X86_REG_XMM0 ||
+                        instruction->opcode[0].reg > CDISASM_X86_REG_XMM15)
+                        op_size = (size_t)instruction->opcode[0].size;
                 }
-                if (instruction.opcode[1].size == 4u || instruction.opcode[1].size == 8u) {
-                    if (instruction.opcode[1].type != CDISASM_OPERAND_REGISTER || instruction.opcode[1].reg < CDISASM_X86_REG_XMM0 ||
-                        instruction.opcode[1].reg > CDISASM_X86_REG_XMM15)
-                        op_size = (size_t)instruction.opcode[1].size;
+                if (instruction->opcode[1].size == 4u || instruction->opcode[1].size == 8u) {
+                    if (instruction->opcode[1].type != CDISASM_OPERAND_REGISTER || instruction->opcode[1].reg < CDISASM_X86_REG_XMM0 ||
+                        instruction->opcode[1].reg > CDISASM_X86_REG_XMM15)
+                        op_size = (size_t)instruction->opcode[1].size;
                 }
-                if (instruction.opcode[1].type == CDISASM_OPERAND_REGISTER && instruction.opcode[1].reg >= CDISASM_X86_REG_XMM0 &&
-                    instruction.opcode[1].reg <= CDISASM_X86_REG_XMM15) {
+                if (instruction->opcode[1].type == CDISASM_OPERAND_REGISTER && instruction->opcode[1].reg >= CDISASM_X86_REG_XMM0 &&
+                    instruction->opcode[1].reg <= CDISASM_X86_REG_XMM15) {
                     right = 0;
-                    memcpy(&right, emulator->x86.xmm[instruction.opcode[1].reg - CDISASM_X86_REG_XMM0], op_size);
+                    memcpy(&right, emulator->x86.xmm[instruction->opcode[1].reg - CDISASM_X86_REG_XMM0], op_size);
                     status = XXEMUL_STATUS_OK;
-                } else if (instruction.opcode[1].size == op_size) {
-                    status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[1], next_ip, &right);
+                } else if (instruction->opcode[1].size == op_size) {
+                    status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[1], next_ip, &right);
                 } else {
                     return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
                 }
                 if (status != XXEMUL_STATUS_OK) return status;
-                if (instruction.opcode[0].type == CDISASM_OPERAND_REGISTER && instruction.opcode[0].reg >= CDISASM_X86_REG_XMM0 &&
-                    instruction.opcode[0].reg <= CDISASM_X86_REG_XMM15) {
-                    uint8_t *destination = emulator->x86.xmm[instruction.opcode[0].reg - CDISASM_X86_REG_XMM0];
+                if (instruction->opcode[0].type == CDISASM_OPERAND_REGISTER && instruction->opcode[0].reg >= CDISASM_X86_REG_XMM0 &&
+                    instruction->opcode[0].reg <= CDISASM_X86_REG_XMM15) {
+                    uint8_t *destination = emulator->x86.xmm[instruction->opcode[0].reg - CDISASM_X86_REG_XMM0];
                     memset(destination, 0, 16u);
                     memcpy(destination, &right, op_size);
                     status = XXEMUL_STATUS_OK;
-                } else if (instruction.opcode[0].size == op_size) {
-                    status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, right);
+                } else if (instruction->opcode[0].size == op_size) {
+                    status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, right);
                 } else {
                     return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
                 }
@@ -4531,14 +4677,14 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_MOVNTI:
             /* MOVNTI r/m32, r32 or r/m64, r64: identical data movement to a
              * normal store (no flags), with memory as the destination. */
-            if (instruction.operand_count != 2u || instruction.opcode[0].type != CDISASM_OPERAND_MEMORY ||
-                (instruction.opcode[0].size != 4u && instruction.opcode[0].size != 8u) ||
-                instruction.opcode[1].type != CDISASM_OPERAND_REGISTER ||
-                instruction.opcode[1].size != instruction.opcode[0].size)
+            if (instruction->operand_count != 2u || instruction->opcode[0].type != CDISASM_OPERAND_MEMORY ||
+                (instruction->opcode[0].size != 4u && instruction->opcode[0].size != 8u) ||
+                instruction->opcode[1].type != CDISASM_OPERAND_REGISTER ||
+                instruction->opcode[1].size != instruction->opcode[0].size)
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[1], next_ip, &right);
+            status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[1], next_ip, &right);
             if (status == XXEMUL_STATUS_OK)
-                status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, right);
+                status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, right);
             break;
         case CDISASM_X86_NAME_MOVUPS:
         case CDISASM_X86_NAME_MOVAPS:
@@ -4550,11 +4696,11 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_VMOVAPS:
         case CDISASM_X86_NAME_VMOVUPD:
         case CDISASM_X86_NAME_VMOVAPD:
-            if (instruction.operand_count != 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (instruction->operand_count != 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             {
                 uint8_t bytes[16];
-                status = xxemul_x86_read_xmm_operand(emulator, &instruction, &instruction.opcode[1], next_ip, bytes);
-                if (status == XXEMUL_STATUS_OK) status = xxemul_x86_write_xmm_operand(emulator, &instruction, &instruction.opcode[0], next_ip, bytes);
+                status = xxemul_x86_read_xmm_operand(emulator, instruction, &instruction->opcode[1], next_ip, bytes);
+                if (status == XXEMUL_STATUS_OK) status = xxemul_x86_write_xmm_operand(emulator, instruction, &instruction->opcode[0], next_ip, bytes);
             }
             break;
         case CDISASM_X86_NAME_PXOR:
@@ -4628,16 +4774,16 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_PUNPCKLQDQ:
         case CDISASM_X86_NAME_VPUNPCKLQDQ:
         case CDISASM_X86_NAME_PUNPCKHQDQ:
-        case CDISASM_X86_NAME_VPUNPCKHQDQ: status = xxemul_x86_simd_binary(emulator, &instruction, next_ip); break;
-        case CDISASM_X86_NAME_PACKUSWB: status = xxemul_x86_simd_binary(emulator, &instruction, next_ip); break;
+        case CDISASM_X86_NAME_VPUNPCKHQDQ: status = xxemul_x86_simd_binary(emulator, instruction, next_ip); break;
+        case CDISASM_X86_NAME_PACKUSWB: status = xxemul_x86_simd_binary(emulator, instruction, next_ip); break;
         case CDISASM_X86_NAME_PTEST:
         case CDISASM_X86_NAME_VPTEST: {
             uint8_t op1[16], op2[16];
             int zf = 1, cf = 1;
             size_t idx;
-            status = xxemul_x86_read_xmm_operand(emulator, &instruction, &instruction.opcode[0], next_ip, op1);
+            status = xxemul_x86_read_xmm_operand(emulator, instruction, &instruction->opcode[0], next_ip, op1);
             if (status != XXEMUL_STATUS_OK) return status;
-            status = xxemul_x86_read_xmm_operand(emulator, &instruction, &instruction.opcode[1], next_ip, op2);
+            status = xxemul_x86_read_xmm_operand(emulator, instruction, &instruction->opcode[1], next_ip, op2);
             if (status != XXEMUL_STATUS_OK) return status;
             for (idx = 0; idx < 16; ++idx) {
                 if ((op1[idx] & op2[idx]) != 0) zf = 0;
@@ -4652,18 +4798,18 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_MOVMSKPD:
         case CDISASM_X86_NAME_VMOVMSKPS:
         case CDISASM_X86_NAME_VMOVMSKPD:
-            if (instruction.operand_count != 2u || instruction.opcode[1].type != CDISASM_OPERAND_REGISTER || instruction.opcode[1].reg < CDISASM_X86_REG_XMM0 ||
-                instruction.opcode[1].reg > CDISASM_X86_REG_XMM15)
+            if (instruction->operand_count != 2u || instruction->opcode[1].type != CDISASM_OPERAND_REGISTER || instruction->opcode[1].reg < CDISASM_X86_REG_XMM0 ||
+                instruction->opcode[1].reg > CDISASM_X86_REG_XMM15)
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             {
-                const uint8_t *source = emulator->x86.xmm[instruction.opcode[1].reg - CDISASM_X86_REG_XMM0];
+                const uint8_t *source = emulator->x86.xmm[instruction->opcode[1].reg - CDISASM_X86_REG_XMM0];
                 uint32_t mask = 0;
                 size_t i;
-                if (instruction.name_id == CDISASM_X86_NAME_PMOVMSKB) {
+                if (instruction->name_id == CDISASM_X86_NAME_PMOVMSKB) {
                     for (i = 0u; i < 16u; ++i) {
                         if (source[i] & 0x80u) mask |= (1u << i);
                     }
-                } else if (instruction.name_id == CDISASM_X86_NAME_MOVMSKPS || instruction.name_id == CDISASM_X86_NAME_VMOVMSKPS) {
+                } else if (instruction->name_id == CDISASM_X86_NAME_MOVMSKPS || instruction->name_id == CDISASM_X86_NAME_VMOVMSKPS) {
                     for (i = 0u; i < 4u; ++i) {
                         if (source[i * 4u + 3u] & 0x80u) mask |= (1u << i);
                     }
@@ -4672,7 +4818,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                         if (source[i * 8u + 7u] & 0x80u) mask |= (1u << i);
                     }
                 }
-                status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, (uint64_t)mask);
+                status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, (uint64_t)mask);
             }
             break;
         case CDISASM_X86_NAME_PSHUFD:
@@ -4681,18 +4827,18 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_VPSHUFHW:
         case CDISASM_X86_NAME_PSHUFLW:
         case CDISASM_X86_NAME_VPSHUFLW:
-            if (instruction.operand_count != 3u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (instruction->operand_count != 3u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             {
                 uint8_t src[16];
                 uint8_t dest[16];
                 uint64_t imm_val = 0;
-                status = xxemul_x86_read_xmm_operand(emulator, &instruction, &instruction.opcode[1], next_ip, src);
+                status = xxemul_x86_read_xmm_operand(emulator, instruction, &instruction->opcode[1], next_ip, src);
                 if (status != XXEMUL_STATUS_OK) return status;
-                status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[2], next_ip, &imm_val);
+                status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[2], next_ip, &imm_val);
                 if (status != XXEMUL_STATUS_OK) return status;
                 uint8_t imm = (uint8_t)imm_val;
 
-                if (instruction.name_id == CDISASM_X86_NAME_PSHUFD || instruction.name_id == CDISASM_X86_NAME_VPSHUFD) {
+                if (instruction->name_id == CDISASM_X86_NAME_PSHUFD || instruction->name_id == CDISASM_X86_NAME_VPSHUFD) {
                     uint32_t s[4], d[4];
                     memcpy(s, src, 16u);
                     d[0] = s[(imm >> 0) & 3u];
@@ -4700,7 +4846,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     d[2] = s[(imm >> 4) & 3u];
                     d[3] = s[(imm >> 6) & 3u];
                     memcpy(dest, d, 16u);
-                } else if (instruction.name_id == CDISASM_X86_NAME_PSHUFLW || instruction.name_id == CDISASM_X86_NAME_VPSHUFLW) {
+                } else if (instruction->name_id == CDISASM_X86_NAME_PSHUFLW || instruction->name_id == CDISASM_X86_NAME_VPSHUFLW) {
                     uint16_t s[8], d[8];
                     memcpy(s, src, 16u);
                     d[0] = s[(imm >> 0) & 3u];
@@ -4725,26 +4871,26 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     d[7] = s[4u + ((imm >> 6) & 3u)];
                     memcpy(dest, d, 16u);
                 }
-                status = xxemul_x86_write_xmm_operand(emulator, &instruction, &instruction.opcode[0], next_ip, dest);
+                status = xxemul_x86_write_xmm_operand(emulator, instruction, &instruction->opcode[0], next_ip, dest);
             }
             break;
         case CDISASM_X86_NAME_SHUFPS:
         case CDISASM_X86_NAME_SHUFPD:
-            if (instruction.operand_count != 3u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (instruction->operand_count != 3u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             {
                 uint8_t d_orig[16];
                 uint8_t src[16];
                 uint8_t dest[16];
                 uint64_t imm_val = 0;
-                status = xxemul_x86_read_xmm_operand(emulator, &instruction, &instruction.opcode[0], next_ip, d_orig);
+                status = xxemul_x86_read_xmm_operand(emulator, instruction, &instruction->opcode[0], next_ip, d_orig);
                 if (status != XXEMUL_STATUS_OK) return status;
-                status = xxemul_x86_read_xmm_operand(emulator, &instruction, &instruction.opcode[1], next_ip, src);
+                status = xxemul_x86_read_xmm_operand(emulator, instruction, &instruction->opcode[1], next_ip, src);
                 if (status != XXEMUL_STATUS_OK) return status;
-                status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[2], next_ip, &imm_val);
+                status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[2], next_ip, &imm_val);
                 if (status != XXEMUL_STATUS_OK) return status;
                 uint8_t imm = (uint8_t)imm_val;
 
-                if (instruction.name_id == CDISASM_X86_NAME_SHUFPS) {
+                if (instruction->name_id == CDISASM_X86_NAME_SHUFPS) {
                     uint32_t d_in[4], s[4], d[4];
                     memcpy(d_in, d_orig, 16u);
                     memcpy(s, src, 16u);
@@ -4761,7 +4907,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     d[1] = s[(imm >> 1) & 1u];
                     memcpy(dest, d, 16u);
                 }
-                status = xxemul_x86_write_xmm_operand(emulator, &instruction, &instruction.opcode[0], next_ip, dest);
+                status = xxemul_x86_write_xmm_operand(emulator, instruction, &instruction->opcode[0], next_ip, dest);
             }
             break;
         case CDISASM_X86_NAME_PSLLW:
@@ -4773,26 +4919,26 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_PSRAW:
         case CDISASM_X86_NAME_PSRAD: {
             uint8_t source[16], result[16] = {0};
-            const cdisasm_x86_operand *count = &instruction.opcode[1];
+            const cdisasm_x86_operand *count = &instruction->opcode[1];
             unsigned lane_size = 2u;
-            int shift_left = instruction.name_id == CDISASM_X86_NAME_PSLLW || instruction.name_id == CDISASM_X86_NAME_PSLLD ||
-                             instruction.name_id == CDISASM_X86_NAME_PSLLQ;
-            int arithmetic = instruction.name_id == CDISASM_X86_NAME_PSRAW || instruction.name_id == CDISASM_X86_NAME_PSRAD;
-            if (instruction.operand_count != 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            status = xxemul_x86_read_xmm_operand(emulator, &instruction, &instruction.opcode[0], next_ip, source);
+            int shift_left = instruction->name_id == CDISASM_X86_NAME_PSLLW || instruction->name_id == CDISASM_X86_NAME_PSLLD ||
+                             instruction->name_id == CDISASM_X86_NAME_PSLLQ;
+            int arithmetic = instruction->name_id == CDISASM_X86_NAME_PSRAW || instruction->name_id == CDISASM_X86_NAME_PSRAD;
+            if (instruction->operand_count != 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            status = xxemul_x86_read_xmm_operand(emulator, instruction, &instruction->opcode[0], next_ip, source);
             if (status != XXEMUL_STATUS_OK) break;
             if (count->type == CDISASM_OPERAND_IMMEDIATE) {
                 right = count->imm;
             } else {
                 uint8_t count_bytes[16];
-                status = xxemul_x86_read_xmm_operand(emulator, &instruction, count, next_ip, count_bytes);
+                status = xxemul_x86_read_xmm_operand(emulator, instruction, count, next_ip, count_bytes);
                 if (status != XXEMUL_STATUS_OK) break;
                 right = 0u;
                 for (unsigned i = 0u; i < 8u; ++i) right |= (uint64_t)count_bytes[i] << (8u * i);
             }
-            if (instruction.name_id == CDISASM_X86_NAME_PSLLD || instruction.name_id == CDISASM_X86_NAME_PSRLD ||
-                instruction.name_id == CDISASM_X86_NAME_PSRAD) lane_size = 4u;
-            if (instruction.name_id == CDISASM_X86_NAME_PSLLQ || instruction.name_id == CDISASM_X86_NAME_PSRLQ) lane_size = 8u;
+            if (instruction->name_id == CDISASM_X86_NAME_PSLLD || instruction->name_id == CDISASM_X86_NAME_PSRLD ||
+                instruction->name_id == CDISASM_X86_NAME_PSRAD) lane_size = 4u;
+            if (instruction->name_id == CDISASM_X86_NAME_PSLLQ || instruction->name_id == CDISASM_X86_NAME_PSRLQ) lane_size = 8u;
             if (right < lane_size * 8u || arithmetic) {
                 for (unsigned i = 0u; i < 16u; i += lane_size) {
                     uint64_t lane = 0u;
@@ -4807,30 +4953,30 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     for (unsigned j = 0u; j < lane_size; ++j) result[i + j] = (uint8_t)(lane >> (8u * j));
                 }
             }
-            status = xxemul_x86_write_xmm_operand(emulator, &instruction, &instruction.opcode[0], next_ip, result);
+            status = xxemul_x86_write_xmm_operand(emulator, instruction, &instruction->opcode[0], next_ip, result);
         } break;
         case CDISASM_X86_NAME_PSLLDQ:
         case CDISASM_X86_NAME_PSRLDQ: {
             uint8_t source[16], result[16] = {0};
-            if (instruction.operand_count != 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            status = xxemul_x86_read_xmm_operand(emulator, &instruction, &instruction.opcode[0], next_ip, source);
+            if (instruction->operand_count != 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            status = xxemul_x86_read_xmm_operand(emulator, instruction, &instruction->opcode[0], next_ip, source);
             if (status != XXEMUL_STATUS_OK) break;
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[1], next_ip, &right);
+            status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[1], next_ip, &right);
             if (status != XXEMUL_STATUS_OK) break;
             if (right < sizeof(result)) {
                 size_t count = (size_t)right;
-                if (instruction.name_id == CDISASM_X86_NAME_PSLLDQ) memcpy(result + count, source, sizeof(result) - count);
+                if (instruction->name_id == CDISASM_X86_NAME_PSLLDQ) memcpy(result + count, source, sizeof(result) - count);
                 else memcpy(result, source + count, sizeof(result) - count);
             }
-            status = xxemul_x86_write_xmm_operand(emulator, &instruction, &instruction.opcode[0], next_ip, result);
+            status = xxemul_x86_write_xmm_operand(emulator, instruction, &instruction->opcode[0], next_ip, result);
         } break;
         case CDISASM_X86_NAME_AESKEYGENASSIST: {
             uint8_t source[16], result[16];
             unsigned pair, row;
-            if (instruction.operand_count != 3u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            status = xxemul_x86_read_xmm_operand(emulator, &instruction, &instruction.opcode[1], next_ip, source);
+            if (instruction->operand_count != 3u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            status = xxemul_x86_read_xmm_operand(emulator, instruction, &instruction->opcode[1], next_ip, source);
             if (status != XXEMUL_STATUS_OK) break;
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[2], next_ip, &right);
+            status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[2], next_ip, &right);
             if (status != XXEMUL_STATUS_OK) break;
             /* The odd source words produce SubWord and RotWord(SubWord) pairs. */
             for (pair = 0u; pair < 16u; pair += 8u) {
@@ -4840,29 +4986,29 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     result[pair + 4u + row] = result[pair + ((row + 1u) & 3u)];
                 result[pair + 4u] ^= (uint8_t)right;
             }
-            status = xxemul_x86_write_xmm_operand(emulator, &instruction, &instruction.opcode[0], next_ip, result);
+            status = xxemul_x86_write_xmm_operand(emulator, instruction, &instruction->opcode[0], next_ip, result);
         } break;
         case CDISASM_X86_NAME_AESENC:
         case CDISASM_X86_NAME_AESENCLAST: {
             uint8_t state[16], key[16], result[16];
-            if (instruction.operand_count != 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            status = xxemul_x86_read_xmm_operand(emulator, &instruction, &instruction.opcode[0], next_ip, state);
+            if (instruction->operand_count != 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            status = xxemul_x86_read_xmm_operand(emulator, instruction, &instruction->opcode[0], next_ip, state);
             if (status != XXEMUL_STATUS_OK) break;
-            status = xxemul_x86_read_xmm_operand(emulator, &instruction, &instruction.opcode[1], next_ip, key);
+            status = xxemul_x86_read_xmm_operand(emulator, instruction, &instruction->opcode[1], next_ip, key);
             if (status != XXEMUL_STATUS_OK) break;
-            xxemul_x86_aes_round(state, key, instruction.name_id == CDISASM_X86_NAME_AESENCLAST, result);
-            status = xxemul_x86_write_xmm_operand(emulator, &instruction, &instruction.opcode[0], next_ip, result);
+            xxemul_x86_aes_round(state, key, instruction->name_id == CDISASM_X86_NAME_AESENCLAST, result);
+            status = xxemul_x86_write_xmm_operand(emulator, instruction, &instruction->opcode[0], next_ip, result);
         } break;
         case CDISASM_X86_NAME_PSHUFB:
-            if (instruction.operand_count != 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (instruction->operand_count != 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             {
                 uint8_t d_orig[16];
                 uint8_t mask[16];
                 uint8_t dest[16];
                 size_t i;
-                status = xxemul_x86_read_xmm_operand(emulator, &instruction, &instruction.opcode[0], next_ip, d_orig);
+                status = xxemul_x86_read_xmm_operand(emulator, instruction, &instruction->opcode[0], next_ip, d_orig);
                 if (status != XXEMUL_STATUS_OK) return status;
-                status = xxemul_x86_read_xmm_operand(emulator, &instruction, &instruction.opcode[1], next_ip, mask);
+                status = xxemul_x86_read_xmm_operand(emulator, instruction, &instruction->opcode[1], next_ip, mask);
                 if (status != XXEMUL_STATUS_OK) return status;
                 for (i = 0u; i < 16u; ++i) {
                     if (mask[i] & 0x80u) {
@@ -4871,7 +5017,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                         dest[i] = d_orig[mask[i] & 0x0fu];
                     }
                 }
-                status = xxemul_x86_write_xmm_operand(emulator, &instruction, &instruction.opcode[0], next_ip, dest);
+                status = xxemul_x86_write_xmm_operand(emulator, instruction, &instruction->opcode[0], next_ip, dest);
             }
             break;
         case CDISASM_X86_NAME_CVTSI2SS:
@@ -4882,18 +5028,18 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
              * (3-op) — the integer is the last operand and the dest's upper
              * bits come from src1. */
             {
-                int is_vex = (instruction.operand_count == 3u);
-                int single = instruction.name_id == CDISASM_X86_NAME_CVTSI2SS || instruction.name_id == CDISASM_X86_NAME_VCVTSI2SS;
-                const cdisasm_x86_operand *int_op = is_vex ? &instruction.opcode[2] : &instruction.opcode[1];
-                const cdisasm_x86_operand *src1_op = is_vex ? &instruction.opcode[1] : &instruction.opcode[0];
+                int is_vex = (instruction->operand_count == 3u);
+                int single = instruction->name_id == CDISASM_X86_NAME_CVTSI2SS || instruction->name_id == CDISASM_X86_NAME_VCVTSI2SS;
+                const cdisasm_x86_operand *int_op = is_vex ? &instruction->opcode[2] : &instruction->opcode[1];
+                const cdisasm_x86_operand *src1_op = is_vex ? &instruction->opcode[1] : &instruction->opcode[0];
                 uint8_t dest_bytes[16];
                 int64_t integer;
-                if ((is_vex ? instruction.operand_count != 3u : instruction.operand_count != 2u) ||
-                    instruction.opcode[0].type != CDISASM_OPERAND_REGISTER || instruction.opcode[0].reg < CDISASM_X86_REG_XMM0 ||
-                    instruction.opcode[0].reg > CDISASM_X86_REG_XMM15 || (int_op->size != 4u && int_op->size != 8u) ||
+                if ((is_vex ? instruction->operand_count != 3u : instruction->operand_count != 2u) ||
+                    instruction->opcode[0].type != CDISASM_OPERAND_REGISTER || instruction->opcode[0].reg < CDISASM_X86_REG_XMM0 ||
+                    instruction->opcode[0].reg > CDISASM_X86_REG_XMM15 || (int_op->size != 4u && int_op->size != 8u) ||
                     src1_op->type != CDISASM_OPERAND_REGISTER || src1_op->reg < CDISASM_X86_REG_XMM0 || src1_op->reg > CDISASM_X86_REG_XMM15)
                     return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-                status = xxemul_x86_read_operand(emulator, &instruction, int_op, next_ip, &right);
+                status = xxemul_x86_read_operand(emulator, instruction, int_op, next_ip, &right);
                 if (status != XXEMUL_STATUS_OK) return status;
                 memcpy(dest_bytes, emulator->x86.xmm[src1_op->reg - CDISASM_X86_REG_XMM0], 16u);
                 integer = (int64_t)xxemul_sign_extend(right, int_op->size);
@@ -4904,7 +5050,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     double scalar = (double)integer;
                     memcpy(dest_bytes, &scalar, sizeof(scalar));
                 }
-                memcpy(emulator->x86.xmm[instruction.opcode[0].reg - CDISASM_X86_REG_XMM0], dest_bytes, 16u);
+                memcpy(emulator->x86.xmm[instruction->opcode[0].reg - CDISASM_X86_REG_XMM0], dest_bytes, 16u);
             }
             break;
         case CDISASM_X86_NAME_CVTSS2SI:
@@ -4915,17 +5061,17 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_VCVTTSS2SI:
         case CDISASM_X86_NAME_VCVTSD2SI:
         case CDISASM_X86_NAME_VCVTTSD2SI: {
-            int single = instruction.name_id == CDISASM_X86_NAME_CVTSS2SI || instruction.name_id == CDISASM_X86_NAME_CVTTSS2SI ||
-                         instruction.name_id == CDISASM_X86_NAME_VCVTSS2SI || instruction.name_id == CDISASM_X86_NAME_VCVTTSS2SI;
-            int truncate = instruction.name_id == CDISASM_X86_NAME_CVTTSS2SI || instruction.name_id == CDISASM_X86_NAME_CVTTSD2SI ||
-                           instruction.name_id == CDISASM_X86_NAME_VCVTTSS2SI || instruction.name_id == CDISASM_X86_NAME_VCVTTSD2SI;
+            int single = instruction->name_id == CDISASM_X86_NAME_CVTSS2SI || instruction->name_id == CDISASM_X86_NAME_CVTTSS2SI ||
+                         instruction->name_id == CDISASM_X86_NAME_VCVTSS2SI || instruction->name_id == CDISASM_X86_NAME_VCVTTSS2SI;
+            int truncate = instruction->name_id == CDISASM_X86_NAME_CVTTSS2SI || instruction->name_id == CDISASM_X86_NAME_CVTTSD2SI ||
+                           instruction->name_id == CDISASM_X86_NAME_VCVTTSS2SI || instruction->name_id == CDISASM_X86_NAME_VCVTTSD2SI;
             size_t source_size = single ? sizeof(float) : sizeof(double);
             uint64_t bits = 0u;
             double value;
             uint64_t result;
-            if (instruction.operand_count != 2u || !xxemul_x86_is_gpr_operand(&instruction.opcode[0]))
+            if (instruction->operand_count != 2u || !xxemul_x86_is_gpr_operand(&instruction->opcode[0]))
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            status = xxemul_x86_read_xmm_scalar(emulator, &instruction, &instruction.opcode[1], next_ip, source_size, &bits);
+            status = xxemul_x86_read_xmm_scalar(emulator, instruction, &instruction->opcode[1], next_ip, source_size, &bits);
             if (status != XXEMUL_STATUS_OK) return status;
             if (single) {
                 float scalar;
@@ -4934,8 +5080,8 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             } else {
                 memcpy(&value, &bits, sizeof(value));
             }
-            result = xxemul_x86_sse_convert_to_integer(emulator, value, instruction.opcode[0].size, truncate);
-            status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, result);
+            result = xxemul_x86_sse_convert_to_integer(emulator, value, instruction->opcode[0].size, truncate);
+            status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, result);
             break;
         }
         case CDISASM_X86_NAME_CVTSS2SD:
@@ -4943,17 +5089,17 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_VCVTSS2SD:
         case CDISASM_X86_NAME_VCVTSD2SS: {
             /* SSE 2-op (dest, src). VEX 3-op (dest, src1-merge, src2). */
-            int to_double = instruction.name_id == CDISASM_X86_NAME_CVTSS2SD || instruction.name_id == CDISASM_X86_NAME_VCVTSS2SD;
-            int is_vex = (instruction.operand_count == 3u);
-            const cdisasm_x86_operand *src1_op = is_vex ? &instruction.opcode[1] : &instruction.opcode[0];
-            const cdisasm_x86_operand *src2_op = is_vex ? &instruction.opcode[2] : &instruction.opcode[1];
+            int to_double = instruction->name_id == CDISASM_X86_NAME_CVTSS2SD || instruction->name_id == CDISASM_X86_NAME_VCVTSS2SD;
+            int is_vex = (instruction->operand_count == 3u);
+            const cdisasm_x86_operand *src1_op = is_vex ? &instruction->opcode[1] : &instruction->opcode[0];
+            const cdisasm_x86_operand *src2_op = is_vex ? &instruction->opcode[2] : &instruction->opcode[1];
             uint64_t bits = 0u;
             uint8_t dest_bytes[16];
-            if ((is_vex ? instruction.operand_count != 3u : instruction.operand_count != 2u) || instruction.opcode[0].type != CDISASM_OPERAND_REGISTER ||
-                instruction.opcode[0].reg < CDISASM_X86_REG_XMM0 || instruction.opcode[0].reg > CDISASM_X86_REG_XMM15 ||
+            if ((is_vex ? instruction->operand_count != 3u : instruction->operand_count != 2u) || instruction->opcode[0].type != CDISASM_OPERAND_REGISTER ||
+                instruction->opcode[0].reg < CDISASM_X86_REG_XMM0 || instruction->opcode[0].reg > CDISASM_X86_REG_XMM15 ||
                 src1_op->type != CDISASM_OPERAND_REGISTER || src1_op->reg < CDISASM_X86_REG_XMM0 || src1_op->reg > CDISASM_X86_REG_XMM15)
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            status = xxemul_x86_read_xmm_scalar(emulator, &instruction, src2_op, next_ip,
+            status = xxemul_x86_read_xmm_scalar(emulator, instruction, src2_op, next_ip,
                                                 to_double ? sizeof(float) : sizeof(double), &bits);
             if (status != XXEMUL_STATUS_OK) return status;
             memcpy(dest_bytes, emulator->x86.xmm[src1_op->reg - CDISASM_X86_REG_XMM0], 16u);
@@ -4970,19 +5116,19 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 converted = (float)scalar;
                 memcpy(dest_bytes, &converted, sizeof(converted));
             }
-            memcpy(emulator->x86.xmm[instruction.opcode[0].reg - CDISASM_X86_REG_XMM0], dest_bytes, 16u);
+            memcpy(emulator->x86.xmm[instruction->opcode[0].reg - CDISASM_X86_REG_XMM0], dest_bytes, 16u);
             break;
         }
         case CDISASM_X86_NAME_CVTPS2PD:
         case CDISASM_X86_NAME_CVTDQ2PD: {
             uint64_t bits = 0u;
             uint8_t result[16];
-            if (instruction.operand_count != 2u || instruction.opcode[0].type != CDISASM_OPERAND_REGISTER ||
-                instruction.opcode[0].reg < CDISASM_X86_REG_XMM0 || instruction.opcode[0].reg > CDISASM_X86_REG_XMM15)
+            if (instruction->operand_count != 2u || instruction->opcode[0].type != CDISASM_OPERAND_REGISTER ||
+                instruction->opcode[0].reg < CDISASM_X86_REG_XMM0 || instruction->opcode[0].reg > CDISASM_X86_REG_XMM15)
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            status = xxemul_x86_read_xmm_scalar(emulator, &instruction, &instruction.opcode[1], next_ip, 8u, &bits);
+            status = xxemul_x86_read_xmm_scalar(emulator, instruction, &instruction->opcode[1], next_ip, 8u, &bits);
             if (status != XXEMUL_STATUS_OK) return status;
-            if (instruction.name_id == CDISASM_X86_NAME_CVTPS2PD) {
+            if (instruction->name_id == CDISASM_X86_NAME_CVTPS2PD) {
                 for (unsigned lane = 0u; lane < 2u; ++lane) {
                     uint32_t raw = (uint32_t)(bits >> (lane * 32u));
                     float scalar;
@@ -4998,15 +5144,15 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     memcpy(result + lane * 8u, &converted, sizeof(converted));
                 }
             }
-            memcpy(emulator->x86.xmm[instruction.opcode[0].reg - CDISASM_X86_REG_XMM0], result, 16u);
+            memcpy(emulator->x86.xmm[instruction->opcode[0].reg - CDISASM_X86_REG_XMM0], result, 16u);
             break;
         }
         case CDISASM_X86_NAME_CVTPD2PS: {
             uint8_t source[16], result[16] = {0};
-            if (instruction.operand_count != 2u || instruction.opcode[0].type != CDISASM_OPERAND_REGISTER ||
-                instruction.opcode[0].reg < CDISASM_X86_REG_XMM0 || instruction.opcode[0].reg > CDISASM_X86_REG_XMM15)
+            if (instruction->operand_count != 2u || instruction->opcode[0].type != CDISASM_OPERAND_REGISTER ||
+                instruction->opcode[0].reg < CDISASM_X86_REG_XMM0 || instruction->opcode[0].reg > CDISASM_X86_REG_XMM15)
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            status = xxemul_x86_read_xmm_operand(emulator, &instruction, &instruction.opcode[1], next_ip, source);
+            status = xxemul_x86_read_xmm_operand(emulator, instruction, &instruction->opcode[1], next_ip, source);
             if (status != XXEMUL_STATUS_OK) return status;
             for (unsigned lane = 0u; lane < 2u; ++lane) {
                 double scalar;
@@ -5015,19 +5161,19 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 converted = (float)scalar;
                 memcpy(result + lane * 4u, &converted, sizeof(converted));
             }
-            memcpy(emulator->x86.xmm[instruction.opcode[0].reg - CDISASM_X86_REG_XMM0], result, 16u);
+            memcpy(emulator->x86.xmm[instruction->opcode[0].reg - CDISASM_X86_REG_XMM0], result, 16u);
             break;
         }
         case CDISASM_X86_NAME_CVTDQ2PS:
         case CDISASM_X86_NAME_CVTPS2DQ:
         case CDISASM_X86_NAME_CVTTPS2DQ: {
             uint8_t source[16], result[16];
-            int to_int = instruction.name_id != CDISASM_X86_NAME_CVTDQ2PS;
-            int truncate = instruction.name_id == CDISASM_X86_NAME_CVTTPS2DQ;
-            if (instruction.operand_count != 2u || instruction.opcode[0].type != CDISASM_OPERAND_REGISTER ||
-                instruction.opcode[0].reg < CDISASM_X86_REG_XMM0 || instruction.opcode[0].reg > CDISASM_X86_REG_XMM15)
+            int to_int = instruction->name_id != CDISASM_X86_NAME_CVTDQ2PS;
+            int truncate = instruction->name_id == CDISASM_X86_NAME_CVTTPS2DQ;
+            if (instruction->operand_count != 2u || instruction->opcode[0].type != CDISASM_OPERAND_REGISTER ||
+                instruction->opcode[0].reg < CDISASM_X86_REG_XMM0 || instruction->opcode[0].reg > CDISASM_X86_REG_XMM15)
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            status = xxemul_x86_read_xmm_operand(emulator, &instruction, &instruction.opcode[1], next_ip, source);
+            status = xxemul_x86_read_xmm_operand(emulator, instruction, &instruction->opcode[1], next_ip, source);
             if (status != XXEMUL_STATUS_OK) return status;
             for (unsigned lane = 0u; lane < 4u; ++lane) {
                 if (to_int) {
@@ -5044,17 +5190,17 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     memcpy(result + lane * 4u, &converted, sizeof(converted));
                 }
             }
-            memcpy(emulator->x86.xmm[instruction.opcode[0].reg - CDISASM_X86_REG_XMM0], result, 16u);
+            memcpy(emulator->x86.xmm[instruction->opcode[0].reg - CDISASM_X86_REG_XMM0], result, 16u);
             break;
         }
         case CDISASM_X86_NAME_CVTPD2DQ:
         case CDISASM_X86_NAME_CVTTPD2DQ: {
             uint8_t source[16], result[16] = {0};
-            int truncate = instruction.name_id == CDISASM_X86_NAME_CVTTPD2DQ;
-            if (instruction.operand_count != 2u || instruction.opcode[0].type != CDISASM_OPERAND_REGISTER ||
-                instruction.opcode[0].reg < CDISASM_X86_REG_XMM0 || instruction.opcode[0].reg > CDISASM_X86_REG_XMM15)
+            int truncate = instruction->name_id == CDISASM_X86_NAME_CVTTPD2DQ;
+            if (instruction->operand_count != 2u || instruction->opcode[0].type != CDISASM_OPERAND_REGISTER ||
+                instruction->opcode[0].reg < CDISASM_X86_REG_XMM0 || instruction->opcode[0].reg > CDISASM_X86_REG_XMM15)
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            status = xxemul_x86_read_xmm_operand(emulator, &instruction, &instruction.opcode[1], next_ip, source);
+            status = xxemul_x86_read_xmm_operand(emulator, instruction, &instruction->opcode[1], next_ip, source);
             if (status != XXEMUL_STATUS_OK) return status;
             for (unsigned lane = 0u; lane < 2u; ++lane) {
                 double scalar;
@@ -5063,23 +5209,23 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 uint32_t raw = (uint32_t)converted;
                 memcpy(result + lane * 4u, &raw, sizeof(raw));
             }
-            memcpy(emulator->x86.xmm[instruction.opcode[0].reg - CDISASM_X86_REG_XMM0], result, 16u);
+            memcpy(emulator->x86.xmm[instruction->opcode[0].reg - CDISASM_X86_REG_XMM0], result, 16u);
             break;
         }
         case CDISASM_X86_NAME_MOVDDUP: {
             uint8_t result[16];
-            const cdisasm_x86_operand *source = &instruction.opcode[1];
-            if (instruction.operand_count != 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            const cdisasm_x86_operand *source = &instruction->opcode[1];
+            if (instruction->operand_count != 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             if (source->type == CDISASM_OPERAND_MEMORY && source->size == 8u) {
-                status = xxemul_x86_read_operand(emulator, &instruction, source, next_ip, &right);
+                status = xxemul_x86_read_operand(emulator, instruction, source, next_ip, &right);
                 if (status != XXEMUL_STATUS_OK) break;
                 memcpy(result, &right, 8u);
             } else {
-                status = xxemul_x86_read_xmm_operand(emulator, &instruction, source, next_ip, result);
+                status = xxemul_x86_read_xmm_operand(emulator, instruction, source, next_ip, result);
                 if (status != XXEMUL_STATUS_OK) break;
             }
             memcpy(result + 8u, result, 8u);
-            status = xxemul_x86_write_xmm_operand(emulator, &instruction, &instruction.opcode[0], next_ip, result);
+            status = xxemul_x86_write_xmm_operand(emulator, instruction, &instruction->opcode[0], next_ip, result);
         } break;
         case CDISASM_X86_NAME_VMOVSS:
         case CDISASM_X86_NAME_VMOVSD:
@@ -5087,39 +5233,39 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
              * with its low scalar replaced by xmm3's low scalar (rest of YMM
              * zeroed). The 2-operand load/store forms fall through to the
              * shared logic below. */
-            if (instruction.operand_count == 3u) {
-                size_t scalar_size = instruction.name_id == CDISASM_X86_NAME_VMOVSS ? sizeof(float) : sizeof(double);
+            if (instruction->operand_count == 3u) {
+                size_t scalar_size = instruction->name_id == CDISASM_X86_NAME_VMOVSS ? sizeof(float) : sizeof(double);
                 uint8_t dest_bytes[16];
-                if (instruction.opcode[0].type != CDISASM_OPERAND_REGISTER || instruction.opcode[0].reg < CDISASM_X86_REG_XMM0 || instruction.opcode[0].reg > CDISASM_X86_REG_XMM15 ||
-                    instruction.opcode[1].type != CDISASM_OPERAND_REGISTER || instruction.opcode[1].reg < CDISASM_X86_REG_XMM0 || instruction.opcode[1].reg > CDISASM_X86_REG_XMM15 ||
-                    instruction.opcode[2].type != CDISASM_OPERAND_REGISTER || instruction.opcode[2].reg < CDISASM_X86_REG_XMM0 || instruction.opcode[2].reg > CDISASM_X86_REG_XMM15)
+                if (instruction->opcode[0].type != CDISASM_OPERAND_REGISTER || instruction->opcode[0].reg < CDISASM_X86_REG_XMM0 || instruction->opcode[0].reg > CDISASM_X86_REG_XMM15 ||
+                    instruction->opcode[1].type != CDISASM_OPERAND_REGISTER || instruction->opcode[1].reg < CDISASM_X86_REG_XMM0 || instruction->opcode[1].reg > CDISASM_X86_REG_XMM15 ||
+                    instruction->opcode[2].type != CDISASM_OPERAND_REGISTER || instruction->opcode[2].reg < CDISASM_X86_REG_XMM0 || instruction->opcode[2].reg > CDISASM_X86_REG_XMM15)
                     return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-                memcpy(dest_bytes, emulator->x86.xmm[instruction.opcode[1].reg - CDISASM_X86_REG_XMM0], 16u);
-                memcpy(dest_bytes, emulator->x86.xmm[instruction.opcode[2].reg - CDISASM_X86_REG_XMM0], scalar_size);
-                memcpy(emulator->x86.xmm[instruction.opcode[0].reg - CDISASM_X86_REG_XMM0], dest_bytes, 16u);
+                memcpy(dest_bytes, emulator->x86.xmm[instruction->opcode[1].reg - CDISASM_X86_REG_XMM0], 16u);
+                memcpy(dest_bytes, emulator->x86.xmm[instruction->opcode[2].reg - CDISASM_X86_REG_XMM0], scalar_size);
+                memcpy(emulator->x86.xmm[instruction->opcode[0].reg - CDISASM_X86_REG_XMM0], dest_bytes, 16u);
                 status = XXEMUL_STATUS_OK;
                 break;
             }
             /* fall through to the 2-operand MOVSS/MOVSD load/store logic */
         case CDISASM_X86_NAME_MOVSS:
         case CDISASM_X86_NAME_MOVSD:
-            if (instruction.name_id == CDISASM_X86_NAME_MOVSD && instruction.operand_count == 2u && instruction.opcode[0].type == CDISASM_OPERAND_MEMORY &&
-                instruction.opcode[1].type == CDISASM_OPERAND_MEMORY) {
-                status = xxemul_x86_string(emulator, &instruction, current_ip, &next_ip);
+            if (instruction->name_id == CDISASM_X86_NAME_MOVSD && instruction->operand_count == 2u && instruction->opcode[0].type == CDISASM_OPERAND_MEMORY &&
+                instruction->opcode[1].type == CDISASM_OPERAND_MEMORY) {
+                status = xxemul_x86_string(emulator, instruction, current_ip, &next_ip);
                 break;
             }
-            if (instruction.operand_count != 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (instruction->operand_count != 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             {
-                size_t scalar_size = (instruction.name_id == CDISASM_X86_NAME_MOVSS || instruction.name_id == CDISASM_X86_NAME_VMOVSS) ? sizeof(float) : sizeof(double);
-                const cdisasm_x86_operand *destination = &instruction.opcode[0];
-                const cdisasm_x86_operand *source = &instruction.opcode[1];
+                size_t scalar_size = (instruction->name_id == CDISASM_X86_NAME_MOVSS || instruction->name_id == CDISASM_X86_NAME_VMOVSS) ? sizeof(float) : sizeof(double);
+                const cdisasm_x86_operand *destination = &instruction->opcode[0];
+                const cdisasm_x86_operand *source = &instruction->opcode[1];
                 if (destination->type == CDISASM_OPERAND_REGISTER && destination->reg >= CDISASM_X86_REG_XMM0 && destination->reg <= CDISASM_X86_REG_XMM15) {
                     uint8_t *xmm_destination = emulator->x86.xmm[destination->reg - CDISASM_X86_REG_XMM0];
                     if (source->type == CDISASM_OPERAND_REGISTER && source->reg >= CDISASM_X86_REG_XMM0 && source->reg <= CDISASM_X86_REG_XMM15) {
                         memmove(xmm_destination, emulator->x86.xmm[source->reg - CDISASM_X86_REG_XMM0], scalar_size);
                         status = XXEMUL_STATUS_OK;
                     } else if (source->type == CDISASM_OPERAND_MEMORY && source->size == scalar_size) {
-                        status = xxemul_x86_read_operand(emulator, &instruction, source, next_ip, &right);
+                        status = xxemul_x86_read_operand(emulator, instruction, source, next_ip, &right);
                         if (status == XXEMUL_STATUS_OK) {
                             memset(xmm_destination, 0, 16u);
                             memcpy(xmm_destination, &right, scalar_size);
@@ -5131,30 +5277,30 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                            source->reg >= CDISASM_X86_REG_XMM0 && source->reg <= CDISASM_X86_REG_XMM15) {
                     right = 0u;
                     memcpy(&right, emulator->x86.xmm[source->reg - CDISASM_X86_REG_XMM0], scalar_size);
-                    status = xxemul_x86_write_operand(emulator, &instruction, destination, next_ip, right);
+                    status = xxemul_x86_write_operand(emulator, instruction, destination, next_ip, right);
                 } else {
                     return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
                 }
             }
             break;
         case CDISASM_X86_NAME_FFREE:
-            if (instruction.operand_count != 1u || instruction.opcode[0].type != CDISASM_OPERAND_REGISTER || instruction.opcode[0].reg < CDISASM_X86_REG_ST0 ||
-                instruction.opcode[0].reg > CDISASM_X86_REG_ST7 || (emulator->x87_status & (uint16_t)~emulator->x87_control & 0x003fu))
+            if (instruction->operand_count != 1u || instruction->opcode[0].type != CDISASM_OPERAND_REGISTER || instruction->opcode[0].reg < CDISASM_X86_REG_ST0 ||
+                instruction->opcode[0].reg > CDISASM_X86_REG_ST7 || (emulator->x87_status & (uint16_t)~emulator->x87_control & 0x003fu))
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             {
-                unsigned physical = (emulator->x87_top + instruction.opcode[0].reg - CDISASM_X86_REG_ST0) & 7u;
+                unsigned physical = (emulator->x87_top + instruction->opcode[0].reg - CDISASM_X86_REG_ST0) & 7u;
                 emulator->x87_tags |= (uint16_t)(3u << (physical * 2u));
             }
             status = XXEMUL_STATUS_OK;
             break;
         case CDISASM_X86_NAME_FINCSTP:
-            if (instruction.operand_count != 0u || (emulator->x87_status & (uint16_t)~emulator->x87_control & 0x003fu)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (instruction->operand_count != 0u || (emulator->x87_status & (uint16_t)~emulator->x87_control & 0x003fu)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             emulator->x87_top = (uint8_t)((emulator->x87_top + 1u) & 7u);
             emulator->x87_status &= (uint16_t)~0x0200u;
             status = XXEMUL_STATUS_OK;
             break;
         case CDISASM_X86_NAME_FDECSTP:
-            if (instruction.operand_count != 0u || (emulator->x87_status & (uint16_t)~emulator->x87_control & 0x003fu)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (instruction->operand_count != 0u || (emulator->x87_status & (uint16_t)~emulator->x87_control & 0x003fu)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             emulator->x87_top = (uint8_t)((emulator->x87_top + 7u) & 7u);
             emulator->x87_status &= (uint16_t)~0x0200u;
             status = XXEMUL_STATUS_OK;
@@ -5185,17 +5331,17 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_FSAVE:
         case CDISASM_X86_NAME_FNSAVE:
         case CDISASM_X86_NAME_FRSTOR:
-            if (instruction.operand_count != 1u || instruction.opcode[0].type != CDISASM_OPERAND_MEMORY) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (instruction->operand_count != 1u || instruction->opcode[0].type != CDISASM_OPERAND_MEMORY) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             {
                 uint8_t legacy[108];
-                int restore = instruction.name_id == CDISASM_X86_NAME_FRSTOR;
+                int restore = instruction->name_id == CDISASM_X86_NAME_FRSTOR;
                 int operand16 = emulator->mode == XXEMUL_MODE_X86_16;
                 size_t size;
-                if (instruction.opcode_flags & CDISASM_PREFIX_OPERAND_SIZE) operand16 = !operand16;
+                if (instruction->opcode_flags & CDISASM_PREFIX_OPERAND_SIZE) operand16 = !operand16;
                 size = operand16 ? 94u : 108u;
-                if (instruction.name_id != CDISASM_X86_NAME_FNSAVE && (emulator->x87_status & (uint16_t)~emulator->x87_control & 0x003fu))
+                if (instruction->name_id != CDISASM_X86_NAME_FNSAVE && (emulator->x87_status & (uint16_t)~emulator->x87_control & 0x003fu))
                     return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-                status = xxemul_x86_effective_address(emulator, &instruction, &instruction.opcode[0], next_ip, &target);
+                status = xxemul_x86_effective_address(emulator, instruction, &instruction->opcode[0], next_ip, &target);
                 if (status != XXEMUL_STATUS_OK) break;
                 page_fault_error = UINT32_MAX;
                 if (restore) {
@@ -5213,22 +5359,22 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_SUBPS:
         case CDISASM_X86_NAME_MULPS:
         case CDISASM_X86_NAME_DIVPS:
-            if (instruction.operand_count != 2u || instruction.opcode[0].type != CDISASM_OPERAND_REGISTER ||
-                instruction.opcode[0].reg < CDISASM_X86_REG_XMM0 || instruction.opcode[0].reg > CDISASM_X86_REG_XMM15)
+            if (instruction->operand_count != 2u || instruction->opcode[0].type != CDISASM_OPERAND_REGISTER ||
+                instruction->opcode[0].reg < CDISASM_X86_REG_XMM0 || instruction->opcode[0].reg > CDISASM_X86_REG_XMM15)
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             {
                 uint8_t source[16];
                 float lhs[4], rhs[4];
                 size_t lane;
-                uint8_t *destination = emulator->x86.xmm[instruction.opcode[0].reg - CDISASM_X86_REG_XMM0];
-                status = xxemul_x86_read_xmm_operand(emulator, &instruction, &instruction.opcode[1], next_ip, source);
+                uint8_t *destination = emulator->x86.xmm[instruction->opcode[0].reg - CDISASM_X86_REG_XMM0];
+                status = xxemul_x86_read_xmm_operand(emulator, instruction, &instruction->opcode[1], next_ip, source);
                 if (status != XXEMUL_STATUS_OK) return status;
                 memcpy(lhs, destination, sizeof(lhs));
                 memcpy(rhs, source, sizeof(rhs));
                 for (lane = 0u; lane < 4u; ++lane) {
-                    if (instruction.name_id == CDISASM_X86_NAME_ADDPS) lhs[lane] += rhs[lane];
-                    else if (instruction.name_id == CDISASM_X86_NAME_SUBPS) lhs[lane] -= rhs[lane];
-                    else if (instruction.name_id == CDISASM_X86_NAME_MULPS) lhs[lane] *= rhs[lane];
+                    if (instruction->name_id == CDISASM_X86_NAME_ADDPS) lhs[lane] += rhs[lane];
+                    else if (instruction->name_id == CDISASM_X86_NAME_SUBPS) lhs[lane] -= rhs[lane];
+                    else if (instruction->name_id == CDISASM_X86_NAME_MULPS) lhs[lane] *= rhs[lane];
                     else lhs[lane] /= rhs[lane];
                 }
                 memcpy(destination, lhs, sizeof(lhs));
@@ -5240,24 +5386,24 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_DIVPD:
         case CDISASM_X86_NAME_MAXPD:
         case CDISASM_X86_NAME_MINPD:
-            if (instruction.operand_count != 2u || instruction.opcode[0].type != CDISASM_OPERAND_REGISTER ||
-                instruction.opcode[0].reg < CDISASM_X86_REG_XMM0 || instruction.opcode[0].reg > CDISASM_X86_REG_XMM15)
+            if (instruction->operand_count != 2u || instruction->opcode[0].type != CDISASM_OPERAND_REGISTER ||
+                instruction->opcode[0].reg < CDISASM_X86_REG_XMM0 || instruction->opcode[0].reg > CDISASM_X86_REG_XMM15)
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             {
                 uint8_t source[16];
                 double lhs[2], rhs[2];
                 size_t lane;
-                uint8_t *destination = emulator->x86.xmm[instruction.opcode[0].reg - CDISASM_X86_REG_XMM0];
-                status = xxemul_x86_read_xmm_operand(emulator, &instruction, &instruction.opcode[1], next_ip, source);
+                uint8_t *destination = emulator->x86.xmm[instruction->opcode[0].reg - CDISASM_X86_REG_XMM0];
+                status = xxemul_x86_read_xmm_operand(emulator, instruction, &instruction->opcode[1], next_ip, source);
                 if (status != XXEMUL_STATUS_OK) return status;
                 memcpy(lhs, destination, sizeof(lhs));
                 memcpy(rhs, source, sizeof(rhs));
                 for (lane = 0u; lane < 2u; ++lane) {
-                    if (instruction.name_id == CDISASM_X86_NAME_ADDPD) lhs[lane] += rhs[lane];
-                    else if (instruction.name_id == CDISASM_X86_NAME_SUBPD) lhs[lane] -= rhs[lane];
-                    else if (instruction.name_id == CDISASM_X86_NAME_MULPD) lhs[lane] *= rhs[lane];
-                    else if (instruction.name_id == CDISASM_X86_NAME_DIVPD) lhs[lane] /= rhs[lane];
-                    else if (instruction.name_id == CDISASM_X86_NAME_MAXPD) lhs[lane] = (lhs[lane] > rhs[lane]) ? lhs[lane] : rhs[lane];
+                    if (instruction->name_id == CDISASM_X86_NAME_ADDPD) lhs[lane] += rhs[lane];
+                    else if (instruction->name_id == CDISASM_X86_NAME_SUBPD) lhs[lane] -= rhs[lane];
+                    else if (instruction->name_id == CDISASM_X86_NAME_MULPD) lhs[lane] *= rhs[lane];
+                    else if (instruction->name_id == CDISASM_X86_NAME_DIVPD) lhs[lane] /= rhs[lane];
+                    else if (instruction->name_id == CDISASM_X86_NAME_MAXPD) lhs[lane] = (lhs[lane] > rhs[lane]) ? lhs[lane] : rhs[lane];
                     else lhs[lane] = (lhs[lane] < rhs[lane]) ? lhs[lane] : rhs[lane]; /* MINPD */
                 }
                 memcpy(destination, lhs, sizeof(lhs));
@@ -5265,20 +5411,20 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             break;
         case CDISASM_X86_NAME_MAXPS:
         case CDISASM_X86_NAME_MINPS:
-            if (instruction.operand_count != 2u || instruction.opcode[0].type != CDISASM_OPERAND_REGISTER ||
-                instruction.opcode[0].reg < CDISASM_X86_REG_XMM0 || instruction.opcode[0].reg > CDISASM_X86_REG_XMM15)
+            if (instruction->operand_count != 2u || instruction->opcode[0].type != CDISASM_OPERAND_REGISTER ||
+                instruction->opcode[0].reg < CDISASM_X86_REG_XMM0 || instruction->opcode[0].reg > CDISASM_X86_REG_XMM15)
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             {
                 uint8_t source[16];
                 float lhs[4], rhs[4];
                 size_t lane;
-                uint8_t *destination = emulator->x86.xmm[instruction.opcode[0].reg - CDISASM_X86_REG_XMM0];
-                status = xxemul_x86_read_xmm_operand(emulator, &instruction, &instruction.opcode[1], next_ip, source);
+                uint8_t *destination = emulator->x86.xmm[instruction->opcode[0].reg - CDISASM_X86_REG_XMM0];
+                status = xxemul_x86_read_xmm_operand(emulator, instruction, &instruction->opcode[1], next_ip, source);
                 if (status != XXEMUL_STATUS_OK) return status;
                 memcpy(lhs, destination, sizeof(lhs));
                 memcpy(rhs, source, sizeof(rhs));
                 for (lane = 0u; lane < 4u; ++lane) {
-                    if (instruction.name_id == CDISASM_X86_NAME_MAXPS) lhs[lane] = (lhs[lane] > rhs[lane]) ? lhs[lane] : rhs[lane];
+                    if (instruction->name_id == CDISASM_X86_NAME_MAXPS) lhs[lane] = (lhs[lane] > rhs[lane]) ? lhs[lane] : rhs[lane];
                     else lhs[lane] = (lhs[lane] < rhs[lane]) ? lhs[lane] : rhs[lane]; /* MINPS */
                 }
                 memcpy(destination, lhs, sizeof(lhs));
@@ -5313,8 +5459,8 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
              * YMM. We model 128-bit XMM: dest = src1 with its low scalar
              * replaced by the result, which matches for the 128-bit view. */
             {
-                uint16_t nm = instruction.name_id;
-                int is_vex = (instruction.operand_count == 3u);
+                uint16_t nm = instruction->name_id;
+                int is_vex = (instruction->operand_count == 3u);
                 int single = nm == CDISASM_X86_NAME_ADDSS || nm == CDISASM_X86_NAME_SUBSS || nm == CDISASM_X86_NAME_MULSS ||
                              nm == CDISASM_X86_NAME_DIVSS || nm == CDISASM_X86_NAME_MAXSS || nm == CDISASM_X86_NAME_MINSS ||
                              nm == CDISASM_X86_NAME_VADDSS || nm == CDISASM_X86_NAME_VSUBSS || nm == CDISASM_X86_NAME_VMULSS ||
@@ -5325,13 +5471,13 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 int is_div = nm == CDISASM_X86_NAME_DIVSS || nm == CDISASM_X86_NAME_DIVSD || nm == CDISASM_X86_NAME_VDIVSS || nm == CDISASM_X86_NAME_VDIVSD;
                 int is_max = nm == CDISASM_X86_NAME_MAXSS || nm == CDISASM_X86_NAME_MAXSD || nm == CDISASM_X86_NAME_VMAXSS || nm == CDISASM_X86_NAME_VMAXSD;
                 size_t scalar_size = single ? sizeof(float) : sizeof(double);
-                const cdisasm_x86_operand *src1_op = is_vex ? &instruction.opcode[1] : &instruction.opcode[0];
-                const cdisasm_x86_operand *src2_op = is_vex ? &instruction.opcode[2] : &instruction.opcode[1];
+                const cdisasm_x86_operand *src1_op = is_vex ? &instruction->opcode[1] : &instruction->opcode[0];
+                const cdisasm_x86_operand *src2_op = is_vex ? &instruction->opcode[2] : &instruction->opcode[1];
                 uint8_t dest_bytes[16];
                 uint64_t source_bits = 0u;
-                if ((is_vex && instruction.operand_count != 3u) || (!is_vex && instruction.operand_count != 2u) ||
-                    instruction.opcode[0].type != CDISASM_OPERAND_REGISTER || instruction.opcode[0].reg < CDISASM_X86_REG_XMM0 ||
-                    instruction.opcode[0].reg > CDISASM_X86_REG_XMM15 || src1_op->type != CDISASM_OPERAND_REGISTER ||
+                if ((is_vex && instruction->operand_count != 3u) || (!is_vex && instruction->operand_count != 2u) ||
+                    instruction->opcode[0].type != CDISASM_OPERAND_REGISTER || instruction->opcode[0].reg < CDISASM_X86_REG_XMM0 ||
+                    instruction->opcode[0].reg > CDISASM_X86_REG_XMM15 || src1_op->type != CDISASM_OPERAND_REGISTER ||
                     src1_op->reg < CDISASM_X86_REG_XMM0 || src1_op->reg > CDISASM_X86_REG_XMM15)
                     return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
                 /* dest starts as a copy of src1 (the merge source); for SSE src1 is the dest. */
@@ -5339,7 +5485,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 if (src2_op->type == CDISASM_OPERAND_REGISTER && src2_op->reg >= CDISASM_X86_REG_XMM0 && src2_op->reg <= CDISASM_X86_REG_XMM15) {
                     memcpy(&source_bits, emulator->x86.xmm[src2_op->reg - CDISASM_X86_REG_XMM0], scalar_size);
                 } else if (src2_op->type == CDISASM_OPERAND_MEMORY && src2_op->size == scalar_size) {
-                    status = xxemul_x86_read_operand(emulator, &instruction, src2_op, next_ip, &source_bits);
+                    status = xxemul_x86_read_operand(emulator, instruction, src2_op, next_ip, &source_bits);
                     if (status != XXEMUL_STATUS_OK) return status;
                 } else {
                     return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
@@ -5359,7 +5505,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     else if (is_div) lhs /= rhs; else if (is_max) lhs = (lhs > rhs) ? lhs : rhs; else lhs = (lhs < rhs) ? lhs : rhs;
                     memcpy(dest_bytes, &lhs, sizeof(lhs));
                 }
-                memcpy(emulator->x86.xmm[instruction.opcode[0].reg - CDISASM_X86_REG_XMM0], dest_bytes, 16u);
+                memcpy(emulator->x86.xmm[instruction->opcode[0].reg - CDISASM_X86_REG_XMM0], dest_bytes, 16u);
             }
             break;
         case CDISASM_X86_NAME_VFMADD132SS: case CDISASM_X86_NAME_VFMADD213SS: case CDISASM_X86_NAME_VFMADD231SS:
@@ -5375,7 +5521,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
              * {dst,o1,o2}: 132 -> dst*o2 + o1, 213 -> o1*dst + o2,
              * 231 -> o1*o2 + dst. fmsub negates the addend, fnmadd the product,
              * fnmsub both. fma()/fmaf() give the single-rounding result. */
-            uint16_t nm = instruction.name_id;
+            uint16_t nm = instruction->name_id;
             int single = nm == CDISASM_X86_NAME_VFMADD132SS || nm == CDISASM_X86_NAME_VFMADD213SS || nm == CDISASM_X86_NAME_VFMADD231SS ||
                          nm == CDISASM_X86_NAME_VFMSUB132SS || nm == CDISASM_X86_NAME_VFMSUB213SS || nm == CDISASM_X86_NAME_VFMSUB231SS ||
                          nm == CDISASM_X86_NAME_VFNMADD132SS || nm == CDISASM_X86_NAME_VFNMADD213SS || nm == CDISASM_X86_NAME_VFNMADD231SS ||
@@ -5395,17 +5541,17 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             size_t scalar_size = single ? sizeof(float) : sizeof(double);
             uint8_t dest_bytes[16];
             uint64_t a_bits = 0u, o1_bits = 0u, o2_bits = 0u;
-            if (instruction.operand_count != 3u || instruction.opcode[0].type != CDISASM_OPERAND_REGISTER ||
-                instruction.opcode[0].reg < CDISASM_X86_REG_XMM0 || instruction.opcode[0].reg > CDISASM_X86_REG_XMM15 ||
-                instruction.opcode[1].type != CDISASM_OPERAND_REGISTER || instruction.opcode[1].reg < CDISASM_X86_REG_XMM0 || instruction.opcode[1].reg > CDISASM_X86_REG_XMM15)
+            if (instruction->operand_count != 3u || instruction->opcode[0].type != CDISASM_OPERAND_REGISTER ||
+                instruction->opcode[0].reg < CDISASM_X86_REG_XMM0 || instruction->opcode[0].reg > CDISASM_X86_REG_XMM15 ||
+                instruction->opcode[1].type != CDISASM_OPERAND_REGISTER || instruction->opcode[1].reg < CDISASM_X86_REG_XMM0 || instruction->opcode[1].reg > CDISASM_X86_REG_XMM15)
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            memcpy(dest_bytes, emulator->x86.xmm[instruction.opcode[0].reg - CDISASM_X86_REG_XMM0], 16u);
+            memcpy(dest_bytes, emulator->x86.xmm[instruction->opcode[0].reg - CDISASM_X86_REG_XMM0], 16u);
             memcpy(&a_bits, dest_bytes, scalar_size);
-            memcpy(&o1_bits, emulator->x86.xmm[instruction.opcode[1].reg - CDISASM_X86_REG_XMM0], scalar_size);
-            if (instruction.opcode[2].type == CDISASM_OPERAND_REGISTER && instruction.opcode[2].reg >= CDISASM_X86_REG_XMM0 && instruction.opcode[2].reg <= CDISASM_X86_REG_XMM15) {
-                memcpy(&o2_bits, emulator->x86.xmm[instruction.opcode[2].reg - CDISASM_X86_REG_XMM0], scalar_size);
-            } else if (instruction.opcode[2].type == CDISASM_OPERAND_MEMORY && instruction.opcode[2].size == scalar_size) {
-                status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[2], next_ip, &o2_bits);
+            memcpy(&o1_bits, emulator->x86.xmm[instruction->opcode[1].reg - CDISASM_X86_REG_XMM0], scalar_size);
+            if (instruction->opcode[2].type == CDISASM_OPERAND_REGISTER && instruction->opcode[2].reg >= CDISASM_X86_REG_XMM0 && instruction->opcode[2].reg <= CDISASM_X86_REG_XMM15) {
+                memcpy(&o2_bits, emulator->x86.xmm[instruction->opcode[2].reg - CDISASM_X86_REG_XMM0], scalar_size);
+            } else if (instruction->opcode[2].type == CDISASM_OPERAND_MEMORY && instruction->opcode[2].size == scalar_size) {
+                status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[2], next_ip, &o2_bits);
                 if (status != XXEMUL_STATUS_OK) return status;
             } else {
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
@@ -5431,7 +5577,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 r = fma(m1, m2, add);
                 memcpy(dest_bytes, &r, 8u);
             }
-            memcpy(emulator->x86.xmm[instruction.opcode[0].reg - CDISASM_X86_REG_XMM0], dest_bytes, 16u);
+            memcpy(emulator->x86.xmm[instruction->opcode[0].reg - CDISASM_X86_REG_XMM0], dest_bytes, 16u);
             break;
         }
         case CDISASM_X86_NAME_UCOMISS:
@@ -5442,21 +5588,21 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_VCOMISS:
         case CDISASM_X86_NAME_VUCOMISD:
         case CDISASM_X86_NAME_VCOMISD:
-            if (instruction.operand_count != 2u || instruction.opcode[0].type != CDISASM_OPERAND_REGISTER || instruction.opcode[0].reg < CDISASM_X86_REG_XMM0 ||
-                instruction.opcode[0].reg > CDISASM_X86_REG_XMM15)
+            if (instruction->operand_count != 2u || instruction->opcode[0].type != CDISASM_OPERAND_REGISTER || instruction->opcode[0].reg < CDISASM_X86_REG_XMM0 ||
+                instruction->opcode[0].reg > CDISASM_X86_REG_XMM15)
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             {
-                int single = instruction.name_id == CDISASM_X86_NAME_UCOMISS || instruction.name_id == CDISASM_X86_NAME_COMISS ||
-                             instruction.name_id == CDISASM_X86_NAME_VUCOMISS || instruction.name_id == CDISASM_X86_NAME_VCOMISS;
+                int single = instruction->name_id == CDISASM_X86_NAME_UCOMISS || instruction->name_id == CDISASM_X86_NAME_COMISS ||
+                             instruction->name_id == CDISASM_X86_NAME_VUCOMISS || instruction->name_id == CDISASM_X86_NAME_VCOMISS;
                 size_t scalar_size = single ? sizeof(float) : sizeof(double);
-                const uint8_t *lhs_bits = emulator->x86.xmm[instruction.opcode[0].reg - CDISASM_X86_REG_XMM0];
+                const uint8_t *lhs_bits = emulator->x86.xmm[instruction->opcode[0].reg - CDISASM_X86_REG_XMM0];
                 uint64_t rhs_bits = 0u;
                 int unordered, less, equal;
-                if (instruction.opcode[1].type == CDISASM_OPERAND_REGISTER && instruction.opcode[1].reg >= CDISASM_X86_REG_XMM0 &&
-                    instruction.opcode[1].reg <= CDISASM_X86_REG_XMM15) {
-                    memcpy(&rhs_bits, emulator->x86.xmm[instruction.opcode[1].reg - CDISASM_X86_REG_XMM0], scalar_size);
-                } else if (instruction.opcode[1].type == CDISASM_OPERAND_MEMORY && instruction.opcode[1].size == scalar_size) {
-                    status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[1], next_ip, &rhs_bits);
+                if (instruction->opcode[1].type == CDISASM_OPERAND_REGISTER && instruction->opcode[1].reg >= CDISASM_X86_REG_XMM0 &&
+                    instruction->opcode[1].reg <= CDISASM_X86_REG_XMM15) {
+                    memcpy(&rhs_bits, emulator->x86.xmm[instruction->opcode[1].reg - CDISASM_X86_REG_XMM0], scalar_size);
+                } else if (instruction->opcode[1].type == CDISASM_OPERAND_MEMORY && instruction->opcode[1].size == scalar_size) {
+                    status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[1], next_ip, &rhs_bits);
                     if (status != XXEMUL_STATUS_OK) return status;
                 } else {
                     return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
@@ -5486,17 +5632,17 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_FUCOMP:
         case CDISASM_X86_NAME_FUCOMPP:
         case CDISASM_X86_NAME_FCOMPP:
-            status = xxemul_x87_compare_stack(emulator, &instruction);
+            status = xxemul_x87_compare_stack(emulator, instruction);
             break;
         case CDISASM_X86_NAME_FCOM:
         case CDISASM_X86_NAME_FCOMP: {
             double st0 = emulator->x87_depth > 0u ? emulator->x87_stack[0] : 0.0;
             double cmp_val = 0.0;
-            if (instruction.operand_count == 0u) {
+            if (instruction->operand_count == 0u) {
                 cmp_val = emulator->x87_depth > 1u ? emulator->x87_stack[1] : 0.0;
             } else {
                 page_fault_error = UINT32_MAX;
-                status = xxemul_x87_read(emulator, &instruction, &instruction.opcode[0], next_ip, &cmp_val, &page_fault_error);
+                status = xxemul_x87_read(emulator, instruction, &instruction->opcode[0], next_ip, &cmp_val, &page_fault_error);
                 if (status != XXEMUL_STATUS_OK) {
                     status = xxemul_x86_dos_page_fault(emulator, status, page_fault_error, current_ip, &next_ip);
                     break;
@@ -5505,13 +5651,13 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             emulator->x87_status &= UINT16_C(0xb8ff);
             if (st0 != st0 || cmp_val != cmp_val) {
                 emulator->x87_status |= 0x4500u;
-                if (instruction.name_id == CDISASM_X86_NAME_FCOMP) emulator->x87_status |= 0x0001u;
+                if (instruction->name_id == CDISASM_X86_NAME_FCOMP) emulator->x87_status |= 0x0001u;
             } else if (st0 < cmp_val) {
                 emulator->x87_status |= 0x0100u;
             } else if (st0 == cmp_val) {
                 emulator->x87_status |= 0x4000u;
             }
-            if (instruction.name_id == CDISASM_X86_NAME_FCOMP) {
+            if (instruction->name_id == CDISASM_X86_NAME_FCOMP) {
                 status = xxemul_x87_pop(emulator);
             } else {
                 status = XXEMUL_STATUS_OK;
@@ -5519,8 +5665,8 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         } break;
         case CDISASM_X86_NAME_FNSTSW:
         case CDISASM_X86_NAME_FSTSW:
-            if (instruction.operand_count != 1u || instruction.opcode[0].size != 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip,
+            if (instruction->operand_count != 1u || instruction->opcode[0].size != 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip,
                                               (emulator->x87_status & UINT16_C(0xc7ff)) | ((uint16_t)emulator->x87_top << 11u));
             break;
         case CDISASM_X86_NAME_FXAM: {
@@ -5531,7 +5677,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             unsigned exponent = raw[8] | ((raw[9] & 0x7fu) << 8u);
             uint16_t conditions = (raw[9] & 0x80u) ? 0x0200u : 0u;
 
-            if (instruction.operand_count || (emulator->x87_status & (uint16_t)~emulator->x87_control & 0x003fu))
+            if (instruction->operand_count || (emulator->x87_status & (uint16_t)~emulator->x87_control & 0x003fu))
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             if (((emulator->x87_tags >> (top * 2u)) & 3u) == 3u) {
                 conditions |= 0x4100u; /* Empty. */
@@ -5553,7 +5699,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             uint16_t conditions = (raw[9] & 0x80u) ? 0x0100u : 0u;
             uint16_t exceptions = 0u;
 
-            if (instruction.operand_count || (emulator->x87_status & (uint16_t)~emulator->x87_control & 0x003fu))
+            if (instruction->operand_count || (emulator->x87_status & (uint16_t)~emulator->x87_control & 0x003fu))
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             if (((emulator->x87_tags >> (top * 2u)) & 3u) == 3u) {
                 exceptions = 0x0041u;
@@ -5573,28 +5719,28 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         }
         case CDISASM_X86_NAME_FNSTCW:
         case CDISASM_X86_NAME_FSTCW:
-            if (instruction.operand_count != 1u || instruction.opcode[0].type != CDISASM_OPERAND_MEMORY || instruction.opcode[0].size != 2u)
+            if (instruction->operand_count != 1u || instruction->opcode[0].type != CDISASM_OPERAND_MEMORY || instruction->opcode[0].size != 2u)
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             page_fault_error = UINT32_MAX;
-            status = xxemul_x86_write_operand_tracked(emulator, &instruction, &instruction.opcode[0], next_ip, emulator->x87_control, &page_fault_error);
+            status = xxemul_x86_write_operand_tracked(emulator, instruction, &instruction->opcode[0], next_ip, emulator->x87_control, &page_fault_error);
             status = xxemul_x86_dos_page_fault(emulator, status, page_fault_error, current_ip, &next_ip);
             break;
         case CDISASM_X86_NAME_FLDCW:
-            if (instruction.operand_count != 1u || instruction.opcode[0].type != CDISASM_OPERAND_MEMORY || instruction.opcode[0].size != 2u)
+            if (instruction->operand_count != 1u || instruction->opcode[0].type != CDISASM_OPERAND_MEMORY || instruction->opcode[0].size != 2u)
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             page_fault_error = UINT32_MAX;
-            status = xxemul_x86_read_operand_tracked(emulator, &instruction, &instruction.opcode[0], next_ip, &right, &page_fault_error);
+            status = xxemul_x86_read_operand_tracked(emulator, instruction, &instruction->opcode[0], next_ip, &right, &page_fault_error);
             if (status == XXEMUL_STATUS_OK) emulator->x87_control = (uint16_t)right;
             status = xxemul_x86_dos_page_fault(emulator, status, page_fault_error, current_ip, &next_ip);
             break;
         case CDISASM_X86_NAME_FNSTENV:
         case CDISASM_X86_NAME_FSTENV:
-            if (instruction.operand_count != 1u || instruction.opcode[0].type != CDISASM_OPERAND_MEMORY) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (instruction->operand_count != 1u || instruction->opcode[0].type != CDISASM_OPERAND_MEMORY) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             {
                 uint64_t addr = 0;
-                status = xxemul_x86_effective_address(emulator, &instruction, &instruction.opcode[0], next_ip, &addr);
+                status = xxemul_x86_effective_address(emulator, instruction, &instruction->opcode[0], next_ip, &addr);
                 if (status != XXEMUL_STATUS_OK) break;
-                if (instruction.opcode[0].size == 14u || emulator->mode == XXEMUL_MODE_X86_16) {
+                if (instruction->opcode[0].size == 14u || emulator->mode == XXEMUL_MODE_X86_16) {
                     uint8_t env[14];
                     uint16_t sw = (emulator->x87_status & UINT16_C(0xc7ff)) | ((uint16_t)emulator->x87_top << 11u);
                     uint16_t tag = xxemul_x87_saved_tags(emulator);
@@ -5626,12 +5772,12 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             }
             break;
         case CDISASM_X86_NAME_FLDENV:
-            if (instruction.operand_count != 1u || instruction.opcode[0].type != CDISASM_OPERAND_MEMORY) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (instruction->operand_count != 1u || instruction->opcode[0].type != CDISASM_OPERAND_MEMORY) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             {
                 uint64_t addr = 0;
-                status = xxemul_x86_effective_address(emulator, &instruction, &instruction.opcode[0], next_ip, &addr);
+                status = xxemul_x86_effective_address(emulator, instruction, &instruction->opcode[0], next_ip, &addr);
                 if (status != XXEMUL_STATUS_OK) break;
-                if (instruction.opcode[0].size == 14u || emulator->mode == XXEMUL_MODE_X86_16) {
+                if (instruction->opcode[0].size == 14u || emulator->mode == XXEMUL_MODE_X86_16) {
                     uint8_t env[14];
                     status = xxemul_read_memory(emulator, addr, env, sizeof(env));
                     if (status == XXEMUL_STATUS_OK) {
@@ -5676,11 +5822,11 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
              * an empty stack right at the entry and expect it to just swap.
              * A pending unmasked exception should raise #MF, but the core has
              * no #MF delivery; refusing the instruction aborts the stub. */
-            if (instruction.operand_count != 1u || instruction.opcode[0].type != CDISASM_OPERAND_REGISTER || instruction.opcode[0].reg < CDISASM_X86_REG_ST0 ||
-                instruction.opcode[0].reg > CDISASM_X86_REG_ST7)
+            if (instruction->operand_count != 1u || instruction->opcode[0].type != CDISASM_OPERAND_REGISTER || instruction->opcode[0].reg < CDISASM_X86_REG_ST0 ||
+                instruction->opcode[0].reg > CDISASM_X86_REG_ST7)
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             {
-                unsigned a = emulator->x87_top, c = (a + instruction.opcode[0].reg - CDISASM_X86_REG_ST0) & 7u;
+                unsigned a = emulator->x87_top, c = (a + instruction->opcode[0].reg - CDISASM_X86_REG_ST0) & 7u;
                 unsigned ta = (emulator->x87_tags >> (a * 2u)) & 3u, tc = (emulator->x87_tags >> (c * 2u)) & 3u;
                 uint8_t raw[10];
                 if (a == c) { status = XXEMUL_STATUS_OK; break; }
@@ -5701,23 +5847,23 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_FICOMP: {
             double st0, operand, value = 0.0;
             uint16_t exceptions = 0u;
-            int compare = instruction.name_id == CDISASM_X86_NAME_FICOM || instruction.name_id == CDISASM_X86_NAME_FICOMP;
+            int compare = instruction->name_id == CDISASM_X86_NAME_FICOM || instruction->name_id == CDISASM_X86_NAME_FICOMP;
             int empty = emulator->x87_depth == 0u;
-            if (instruction.operand_count != 1u || instruction.opcode[0].type != CDISASM_OPERAND_MEMORY ||
-                (instruction.opcode[0].size != 2u && instruction.opcode[0].size != 4u))
+            if (instruction->operand_count != 1u || instruction->opcode[0].type != CDISASM_OPERAND_MEMORY ||
+                (instruction->opcode[0].size != 2u && instruction->opcode[0].size != 4u))
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             page_fault_error = UINT32_MAX;
-            status = xxemul_x86_read_operand_tracked(emulator, &instruction, &instruction.opcode[0], next_ip, &right, &page_fault_error);
+            status = xxemul_x86_read_operand_tracked(emulator, instruction, &instruction->opcode[0], next_ip, &right, &page_fault_error);
             if (status != XXEMUL_STATUS_OK) {
                 status = xxemul_x86_dos_page_fault(emulator, status, page_fault_error, current_ip, &next_ip);
                 break;
             }
-            operand = instruction.opcode[0].size == 2u ? (double)(int16_t)right : (double)(int32_t)right;
+            operand = instruction->opcode[0].size == 2u ? (double)(int16_t)right : (double)(int32_t)right;
             st0 = empty ? -NAN : emulator->x87_stack[0];
             if (empty) exceptions = 0x0041u; /* IE and stack fault. */
             if (compare) {
                 if (isnan(st0)) exceptions |= 1u;
-            } else switch (instruction.name_id) {
+            } else switch (instruction->name_id) {
                     case CDISASM_X86_NAME_FIADD: value = st0 + operand; break;
                     case CDISASM_X86_NAME_FIMUL:
                         if (isinf(st0) && operand == 0.0) {
@@ -5728,8 +5874,8 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     case CDISASM_X86_NAME_FISUB: value = st0 - operand; break;
                     case CDISASM_X86_NAME_FISUBR: value = operand - st0; break;
                     default: {
-                        double numerator = instruction.name_id == CDISASM_X86_NAME_FIDIV ? st0 : operand;
-                        double denominator = instruction.name_id == CDISASM_X86_NAME_FIDIV ? operand : st0;
+                        double numerator = instruction->name_id == CDISASM_X86_NAME_FIDIV ? st0 : operand;
+                        double denominator = instruction->name_id == CDISASM_X86_NAME_FIDIV ? operand : st0;
                         if (denominator == 0.0 && numerator == 0.0) {
                             exceptions |= 1u;
                             value = -NAN;
@@ -5752,7 +5898,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 if (isnan(st0)) emulator->x87_status |= 0x4500u;
                 else if (st0 < operand) emulator->x87_status |= 0x0100u;
                 else if (st0 == operand) emulator->x87_status |= 0x4000u;
-                status = instruction.name_id == CDISASM_X86_NAME_FICOMP ? xxemul_x87_pop(emulator) : XXEMUL_STATUS_OK;
+                status = instruction->name_id == CDISASM_X86_NAME_FICOMP ? xxemul_x87_pop(emulator) : XXEMUL_STATUS_OK;
             } else {
                 if (empty) emulator->x87_depth = 1u;
                 emulator->x87_stack[0] = value;
@@ -5773,30 +5919,30 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_FDIVP:
         case CDISASM_X86_NAME_FDIVR:
         case CDISASM_X86_NAME_FDIVRP:
-            if (instruction.operand_count == 0u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (instruction->operand_count == 0u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             if (emulator->x87_depth == 0u) emulator->x87_depth = 1u;
             {
                 double operand_value;
                 size_t destination = 0u;
-                const cdisasm_opcode *source = &instruction.opcode[0];
-                int pop = instruction.name_id == CDISASM_X86_NAME_FADDP || instruction.name_id == CDISASM_X86_NAME_FMULP ||
-                          instruction.name_id == CDISASM_X86_NAME_FSUBP || instruction.name_id == CDISASM_X86_NAME_FSUBRP ||
-                          instruction.name_id == CDISASM_X86_NAME_FDIVP || instruction.name_id == CDISASM_X86_NAME_FDIVRP;
-                if (instruction.operand_count == 2u) {
-                    if (instruction.opcode[0].type != CDISASM_OPERAND_REGISTER || instruction.opcode[0].reg < CDISASM_X86_REG_ST0 ||
-                        instruction.opcode[0].reg > CDISASM_X86_REG_ST7)
+                const cdisasm_opcode *source = &instruction->opcode[0];
+                int pop = instruction->name_id == CDISASM_X86_NAME_FADDP || instruction->name_id == CDISASM_X86_NAME_FMULP ||
+                          instruction->name_id == CDISASM_X86_NAME_FSUBP || instruction->name_id == CDISASM_X86_NAME_FSUBRP ||
+                          instruction->name_id == CDISASM_X86_NAME_FDIVP || instruction->name_id == CDISASM_X86_NAME_FDIVRP;
+                if (instruction->operand_count == 2u) {
+                    if (instruction->opcode[0].type != CDISASM_OPERAND_REGISTER || instruction->opcode[0].reg < CDISASM_X86_REG_ST0 ||
+                        instruction->opcode[0].reg > CDISASM_X86_REG_ST7)
                         return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-                    destination = (size_t)(instruction.opcode[0].reg - CDISASM_X86_REG_ST0);
-                    source = &instruction.opcode[1];
+                    destination = (size_t)(instruction->opcode[0].reg - CDISASM_X86_REG_ST0);
+                    source = &instruction->opcode[1];
                 }
                 if (destination >= emulator->x87_depth) emulator->x87_depth = destination + 1u;
                 page_fault_error = UINT32_MAX;
-                status = xxemul_x87_read(emulator, &instruction, source, next_ip, &operand_value, &page_fault_error);
+                status = xxemul_x87_read(emulator, instruction, source, next_ip, &operand_value, &page_fault_error);
                 if (status != XXEMUL_STATUS_OK) {
                     status = xxemul_x86_dos_page_fault(emulator, status, page_fault_error, current_ip, &next_ip);
                     break;
                 }
-                switch (instruction.name_id) {
+                switch (instruction->name_id) {
                     case CDISASM_X86_NAME_FADD:
                     case CDISASM_X86_NAME_FADDP: emulator->x87_stack[destination] += operand_value; break;
                     case CDISASM_X86_NAME_FMUL:
@@ -5818,17 +5964,17 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             }
             break;
         case CDISASM_X86_NAME_FLD:
-            if (instruction.operand_count != 1u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            if (instruction.opcode[0].type == CDISASM_OPERAND_MEMORY && instruction.opcode[0].size == 10u) {
+            if (instruction->operand_count != 1u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (instruction->opcode[0].type == CDISASM_OPERAND_MEMORY && instruction->opcode[0].size == 10u) {
                 page_fault_error = UINT32_MAX;
-                status = xxemul_x87_transfer_extended(emulator, &instruction, next_ip, &page_fault_error, 0);
+                status = xxemul_x87_transfer_extended(emulator, instruction, next_ip, &page_fault_error, 0);
                 if (status != XXEMUL_STATUS_OK) status = xxemul_x86_dos_page_fault(emulator, status, page_fault_error, current_ip, &next_ip);
                 break;
             }
             {
                 double value;
                 page_fault_error = UINT32_MAX;
-                status = xxemul_x87_read(emulator, &instruction, &instruction.opcode[0], next_ip, &value, &page_fault_error);
+                status = xxemul_x87_read(emulator, instruction, &instruction->opcode[0], next_ip, &value, &page_fault_error);
                 if (status == XXEMUL_STATUS_OK) status = xxemul_x87_push(emulator, value);
                 else status = xxemul_x86_dos_page_fault(emulator, status, page_fault_error, current_ip, &next_ip);
             }
@@ -5840,10 +5986,10 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_FLDL2T:
         case CDISASM_X86_NAME_FLDLG2:
         case CDISASM_X86_NAME_FLDLN2:
-            if (instruction.operand_count != 0u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (instruction->operand_count != 0u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             {
                 double value;
-                switch (instruction.name_id) {
+                switch (instruction->name_id) {
                     case CDISASM_X86_NAME_FLD1: value = 1.0; break;
                     case CDISASM_X86_NAME_FLDZ: value = 0.0; break;
                     case CDISASM_X86_NAME_FLDPI: value = 3.14159265358979323846; break;
@@ -5858,10 +6004,10 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_FCHS:
         case CDISASM_X86_NAME_FABS:
             /* Tolerate junk on an empty register file (packer sleds). */
-            if (instruction.operand_count != 0u || (emulator->x87_status & (uint16_t)~emulator->x87_control & 0x003fu))
+            if (instruction->operand_count != 0u || (emulator->x87_status & (uint16_t)~emulator->x87_control & 0x003fu))
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             if (((emulator->x87_tags >> (emulator->x87_top * 2u)) & 3u) != 3u) {
-                if (instruction.name_id == CDISASM_X86_NAME_FCHS) emulator->x87_raw[emulator->x87_top][9] ^= 0x80u;
+                if (instruction->name_id == CDISASM_X86_NAME_FCHS) emulator->x87_raw[emulator->x87_top][9] ^= 0x80u;
                 else emulator->x87_raw[emulator->x87_top][9] &= 0x7fu;
             }
             status = XXEMUL_STATUS_OK;
@@ -5870,7 +6016,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             double value = -NAN;
             uint16_t exceptions = 0u;
 
-            if (instruction.operand_count != 0u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (instruction->operand_count != 0u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             if (emulator->x87_depth < 2u) {
                 exceptions = 0x0041u; /* IE and stack fault. */
             } else {
@@ -5904,7 +6050,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         }
         case CDISASM_X86_NAME_FRNDINT:
             /* Tolerate junk on an empty register file (packer sleds). */
-            if (instruction.operand_count != 0u ||
+            if (instruction->operand_count != 0u ||
                 (emulator->x87_status & (uint16_t)~emulator->x87_control & 0x003fu))
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             emulator->x87_status &= (uint16_t)~0x0200u;
@@ -5926,7 +6072,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
              * the complete-reduction path. Packers interleave FPREM as
              * junk on an empty/invalid register file (after FNINIT), so
              * an underflowed stack is a no-op rather than an error. */
-            if (instruction.operand_count != 0u ||
+            if (instruction->operand_count != 0u ||
                 (emulator->x87_status & (uint16_t)~emulator->x87_control & 0x003fu))
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             emulator->x87_status &= (uint16_t)~0x0200u;
@@ -5960,13 +6106,13 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             /* Junk-tolerant unary x87 ops. Packer sleds interleave these on
              * an empty register file (after FNINIT): an underflowed stack is
              * a no-op rather than an error; real operands get real math. */
-            if (instruction.operand_count != 0u || (emulator->x87_status & (uint16_t)~emulator->x87_control & 0x003fu))
+            if (instruction->operand_count != 0u || (emulator->x87_status & (uint16_t)~emulator->x87_control & 0x003fu))
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             emulator->x87_status &= (uint16_t)~0x0200u;
             status = XXEMUL_STATUS_OK;
             if (emulator->x87_depth >= 1u && !emulator->x87_is_int[0]) {
                 double v = emulator->x87_stack[0];
-                switch (instruction.name_id) {
+                switch (instruction->name_id) {
                     case CDISASM_X86_NAME_FSQRT:
                         emulator->x87_stack[0] = sqrt(v);
                         emulator->x87_is_int[0] = 0u;
@@ -6012,7 +6158,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     case CDISASM_X86_NAME_FYL2XP1:
                     case CDISASM_X86_NAME_FPATAN:
                         if (emulator->x87_depth >= 2u && !emulator->x87_is_int[1]) {
-                            if (instruction.name_id == CDISASM_X86_NAME_FPATAN) {
+                            if (instruction->name_id == CDISASM_X86_NAME_FPATAN) {
                                 emulator->x87_stack[1] = atan2(emulator->x87_stack[1], v);
                                 emulator->x87_is_int[1] = 0u;
                             } else {
@@ -6030,34 +6176,34 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             break;
         case CDISASM_X86_NAME_FBSTP:
             page_fault_error = UINT32_MAX;
-            status = xxemul_x87_fbstp(emulator, &instruction, next_ip, &page_fault_error);
+            status = xxemul_x87_fbstp(emulator, instruction, next_ip, &page_fault_error);
             status = xxemul_x86_dos_page_fault(emulator, status, page_fault_error, current_ip, &next_ip);
             break;
         case CDISASM_X86_NAME_FILD:
-            if (instruction.operand_count != 1u || instruction.opcode[0].type != CDISASM_OPERAND_MEMORY ||
-                (instruction.opcode[0].size != 2u && instruction.opcode[0].size != 4u && instruction.opcode[0].size != 8u))
+            if (instruction->operand_count != 1u || instruction->opcode[0].type != CDISASM_OPERAND_MEMORY ||
+                (instruction->opcode[0].size != 2u && instruction->opcode[0].size != 4u && instruction->opcode[0].size != 8u))
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             /* Protectors (Obsidium 1.3.6) use FPU junk on a full stack. A real
              * x87 raises #MF; the core has no #MF delivery, so treat the
              * instruction as a no-op instead of aborting the stub. */
             if (emulator->x87_depth == 8u) { status = XXEMUL_STATUS_OK; break; }
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[0], next_ip, &right);
+            status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[0], next_ip, &right);
             if (status != XXEMUL_STATUS_OK) return status;
-            status = xxemul_x87_push_int(emulator, right, instruction.opcode[0].size);
+            status = xxemul_x87_push_int(emulator, right, instruction->opcode[0].size);
             break;
         case CDISASM_X86_NAME_FST:
         case CDISASM_X86_NAME_FSTP:
-            if (instruction.name_id == CDISASM_X86_NAME_FSTP && instruction.operand_count == 1u &&
-                instruction.opcode[0].type == CDISASM_OPERAND_MEMORY && instruction.opcode[0].size == 10u) {
+            if (instruction->name_id == CDISASM_X86_NAME_FSTP && instruction->operand_count == 1u &&
+                instruction->opcode[0].type == CDISASM_OPERAND_MEMORY && instruction->opcode[0].size == 10u) {
                 page_fault_error = UINT32_MAX;
-                status = xxemul_x87_transfer_extended(emulator, &instruction, next_ip, &page_fault_error, 1);
+                status = xxemul_x87_transfer_extended(emulator, instruction, next_ip, &page_fault_error, 1);
                 if (status != XXEMUL_STATUS_OK) status = xxemul_x86_dos_page_fault(emulator, status, page_fault_error, current_ip, &next_ip);
                 break;
             }
-            if (instruction.operand_count != 1u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            if (instruction.opcode[0].type == CDISASM_OPERAND_REGISTER && instruction.opcode[0].reg >= CDISASM_X86_REG_ST0 &&
-                instruction.opcode[0].reg <= CDISASM_X86_REG_ST7) {
-                size_t reg_index = (size_t)(instruction.opcode[0].reg - CDISASM_X86_REG_ST0);
+            if (instruction->operand_count != 1u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (instruction->opcode[0].type == CDISASM_OPERAND_REGISTER && instruction->opcode[0].reg >= CDISASM_X86_REG_ST0 &&
+                instruction->opcode[0].reg <= CDISASM_X86_REG_ST7) {
+                size_t reg_index = (size_t)(instruction->opcode[0].reg - CDISASM_X86_REG_ST0);
                 /* Register-form FST/FSTP used as sled junk: an empty stack is a no-op. */
                 if (emulator->x87_depth == 0u) {
                     status = XXEMUL_STATUS_OK;
@@ -6067,13 +6213,13 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 emulator->x87_stack[reg_index] = emulator->x87_stack[0];
                 emulator->x87_int_val[reg_index] = emulator->x87_int_val[0];
                 emulator->x87_is_int[reg_index] = emulator->x87_is_int[0];
-                if (instruction.name_id == CDISASM_X86_NAME_FSTP) status = xxemul_x87_pop(emulator);
+                if (instruction->name_id == CDISASM_X86_NAME_FSTP) status = xxemul_x87_pop(emulator);
                 else status = XXEMUL_STATUS_OK;
                 break;
             }
-            if (instruction.opcode[0].type != CDISASM_OPERAND_MEMORY || (instruction.opcode[0].size != 4u && instruction.opcode[0].size != 8u))
+            if (instruction->opcode[0].type != CDISASM_OPERAND_MEMORY || (instruction->opcode[0].size != 4u && instruction->opcode[0].size != 8u))
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            if (instruction.opcode[0].size == 4u) {
+            if (instruction->opcode[0].size == 4u) {
                 float value = (float)emulator->x87_stack[0];
                 uint32_t bits;
                 memcpy(&bits, &value, sizeof(bits));
@@ -6082,29 +6228,29 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 memcpy(&right, &emulator->x87_stack[0], sizeof(right));
             }
             page_fault_error = UINT32_MAX;
-            status = xxemul_x86_write_operand_tracked(emulator, &instruction, &instruction.opcode[0], next_ip, right, &page_fault_error);
-            if (status == XXEMUL_STATUS_OK && instruction.name_id == CDISASM_X86_NAME_FSTP) status = xxemul_x87_pop(emulator);
+            status = xxemul_x86_write_operand_tracked(emulator, instruction, &instruction->opcode[0], next_ip, right, &page_fault_error);
+            if (status == XXEMUL_STATUS_OK && instruction->name_id == CDISASM_X86_NAME_FSTP) status = xxemul_x87_pop(emulator);
             else if (status != XXEMUL_STATUS_OK) status = xxemul_x86_dos_page_fault(emulator, status, page_fault_error, current_ip, &next_ip);
             break;
         case CDISASM_X86_NAME_FIST:
         case CDISASM_X86_NAME_FISTP:
         case CDISASM_X86_NAME_FISTTP:
-            if (instruction.operand_count != 1u || instruction.opcode[0].type != CDISASM_OPERAND_MEMORY ||
-                (instruction.opcode[0].size != 2u && instruction.opcode[0].size != 4u && instruction.opcode[0].size != 8u))
+            if (instruction->operand_count != 1u || instruction->opcode[0].type != CDISASM_OPERAND_MEMORY ||
+                (instruction->opcode[0].size != 2u && instruction->opcode[0].size != 4u && instruction->opcode[0].size != 8u))
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             /* Same junk-op policy: empty stack is a no-op, not a fatal
              * unsupported instruction (Private EXE Protector, Obsidium). */
             if (emulator->x87_depth == 0u) { status = XXEMUL_STATUS_OK; break; }
             if (emulator->x87_is_int[0]) {
-                if (instruction.opcode[0].size == 8u) right = emulator->x87_int_val[0];
-                else if (instruction.opcode[0].size == 4u) right = (uint32_t)emulator->x87_int_val[0];
+                if (instruction->opcode[0].size == 8u) right = emulator->x87_int_val[0];
+                else if (instruction->opcode[0].size == 4u) right = (uint32_t)emulator->x87_int_val[0];
                 else right = (uint16_t)emulator->x87_int_val[0];
             } else {
-                right = xxemul_x87_convert_to_integer(emulator, emulator->x87_stack[0], instruction.opcode[0].size, instruction.name_id == CDISASM_X86_NAME_FISTTP);
+                right = xxemul_x87_convert_to_integer(emulator, emulator->x87_stack[0], instruction->opcode[0].size, instruction->name_id == CDISASM_X86_NAME_FISTTP);
             }
             page_fault_error = UINT32_MAX;
-            status = xxemul_x86_write_operand_tracked(emulator, &instruction, &instruction.opcode[0], next_ip, right, &page_fault_error);
-            if (status == XXEMUL_STATUS_OK && instruction.name_id != CDISASM_X86_NAME_FIST) status = xxemul_x87_pop(emulator);
+            status = xxemul_x86_write_operand_tracked(emulator, instruction, &instruction->opcode[0], next_ip, right, &page_fault_error);
+            if (status == XXEMUL_STATUS_OK && instruction->name_id != CDISASM_X86_NAME_FIST) status = xxemul_x87_pop(emulator);
             else if (status != XXEMUL_STATUS_OK) status = xxemul_x86_dos_page_fault(emulator, status, page_fault_error, current_ip, &next_ip);
             break;
         case CDISASM_X86_NAME_NOP:
@@ -6132,31 +6278,31 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_CLFLUSHOPT:
         case CDISASM_X86_NAME_CLWB: status = XXEMUL_STATUS_OK; break;
         case CDISASM_X86_NAME_XCHG:
-            if (instruction.operand_count < 2u) {
+            if (instruction->operand_count < 2u) {
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             }
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[0], next_ip, &left);
+            status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[0], next_ip, &left);
             if (status != XXEMUL_STATUS_OK) return status;
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[1], next_ip, &right);
+            status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[1], next_ip, &right);
             if (status != XXEMUL_STATUS_OK) return status;
-            status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, right);
+            status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, right);
             if (status != XXEMUL_STATUS_OK) return status;
-            if (!(instruction.opcode[0].type == CDISASM_OPERAND_REGISTER && instruction.opcode[1].type == CDISASM_OPERAND_REGISTER &&
-                  instruction.opcode[0].reg == instruction.opcode[1].reg)) {
-                status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[1], next_ip, left);
+            if (!(instruction->opcode[0].type == CDISASM_OPERAND_REGISTER && instruction->opcode[1].type == CDISASM_OPERAND_REGISTER &&
+                  instruction->opcode[0].reg == instruction->opcode[1].reg)) {
+                status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[1], next_ip, left);
             }
             break;
         case CDISASM_X86_NAME_CMPXCHG:
-            if (instruction.operand_count < 2u || instruction.opcode[0].size == 0u || instruction.opcode[0].size > 8u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            size = instruction.opcode[0].size;
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[0], next_ip, &left);
+            if (instruction->operand_count < 2u || instruction->opcode[0].size == 0u || instruction->opcode[0].size > 8u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            size = instruction->opcode[0].size;
+            status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[0], next_ip, &left);
             if (status != XXEMUL_STATUS_OK) return status;
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[1], next_ip, &right);
+            status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[1], next_ip, &right);
             if (status != XXEMUL_STATUS_OK) return status;
             target = emulator->x86.gpr[XXEMUL_X86_RAX] & xxemul_mask_for_size(size);
             xxemul_x86_set_sub_flags(emulator, target, left, target - left, size);
             if (target == left) {
-                status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, right);
+                status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, right);
             } else {
                 cdisasm_x86_reg_id accumulator = size == 1u   ? CDISASM_X86_REG_AL
                                                  : size == 2u ? CDISASM_X86_REG_AX
@@ -6172,15 +6318,15 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
              * 32-bit std uses this for 64-bit atomics, so every rust x86 build
              * hit it during start-up. */
             uint64_t mem_value, compare_value, store_value;
-            if (instruction.operand_count < 1u || instruction.opcode[0].size != 8u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (instruction->operand_count < 1u || instruction->opcode[0].size != 8u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             page_fault_error = UINT32_MAX;
-            status = xxemul_x86_read_operand_tracked(emulator, &instruction, &instruction.opcode[0], next_ip, &mem_value, &page_fault_error);
+            status = xxemul_x86_read_operand_tracked(emulator, instruction, &instruction->opcode[0], next_ip, &mem_value, &page_fault_error);
             if (status != XXEMUL_STATUS_OK) { status = xxemul_x86_dos_page_fault(emulator, status, page_fault_error, current_ip, &next_ip); break; }
             compare_value = ((uint64_t)(uint32_t)emulator->x86.gpr[XXEMUL_X86_RDX] << 32) | (uint32_t)emulator->x86.gpr[XXEMUL_X86_RAX];
             if (mem_value == compare_value) {
                 store_value = ((uint64_t)(uint32_t)emulator->x86.gpr[XXEMUL_X86_RCX] << 32) | (uint32_t)emulator->x86.gpr[XXEMUL_X86_RBX];
                 page_fault_error = UINT32_MAX;
-                status = xxemul_x86_write_operand_tracked(emulator, &instruction, &instruction.opcode[0], next_ip, store_value, &page_fault_error);
+                status = xxemul_x86_write_operand_tracked(emulator, instruction, &instruction->opcode[0], next_ip, store_value, &page_fault_error);
                 if (status != XXEMUL_STATUS_OK) { status = xxemul_x86_dos_page_fault(emulator, status, page_fault_error, current_ip, &next_ip); break; }
                 emulator->x86.flags |= XXEMUL_X86_FLAG_ZF;
             } else {
@@ -6193,15 +6339,15 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             break;
         }
         case CDISASM_X86_NAME_XADD:
-            if (instruction.operand_count < 2u || instruction.opcode[0].size == 0u || instruction.opcode[0].size > 8u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            size = instruction.opcode[0].size;
+            if (instruction->operand_count < 2u || instruction->opcode[0].size == 0u || instruction->opcode[0].size > 8u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            size = instruction->opcode[0].size;
             page_fault_error = UINT32_MAX;
-            status = xxemul_x86_read_operand_tracked(emulator, &instruction, &instruction.opcode[0], next_ip, &left, &page_fault_error);
+            status = xxemul_x86_read_operand_tracked(emulator, instruction, &instruction->opcode[0], next_ip, &left, &page_fault_error);
             if (status != XXEMUL_STATUS_OK) {
                 status = xxemul_x86_dos_page_fault(emulator, status, page_fault_error, current_ip, &next_ip);
                 break;
             }
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[1], next_ip, &right);
+            status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[1], next_ip, &right);
             if (status != XXEMUL_STATUS_OK) return status;
             target = (left + right) & xxemul_mask_for_size(size);
             xxemul_x86_set_add_flags(emulator, left, right, target, size);
@@ -6209,21 +6355,21 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
              * register state.  Write it before replacing the source register;
              * the source may also be the destination's address register. */
             page_fault_error = UINT32_MAX;
-            status = xxemul_x86_write_operand_tracked(emulator, &instruction, &instruction.opcode[0], next_ip, target, &page_fault_error);
+            status = xxemul_x86_write_operand_tracked(emulator, instruction, &instruction->opcode[0], next_ip, target, &page_fault_error);
             if (status != XXEMUL_STATUS_OK) status = xxemul_x86_dos_page_fault(emulator, status, page_fault_error, current_ip, &next_ip);
             if (status != XXEMUL_STATUS_OK) break;
-            if (!(instruction.opcode[0].type == CDISASM_OPERAND_REGISTER && instruction.opcode[1].type == CDISASM_OPERAND_REGISTER &&
-                  instruction.opcode[0].reg == instruction.opcode[1].reg)) {
-                status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[1], next_ip, left);
+            if (!(instruction->opcode[0].type == CDISASM_OPERAND_REGISTER && instruction->opcode[1].type == CDISASM_OPERAND_REGISTER &&
+                  instruction->opcode[0].reg == instruction->opcode[1].reg)) {
+                status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[1], next_ip, left);
             }
             break;
         case CDISASM_X86_NAME_IMUL:
-            if (instruction.operand_count == 1u) {
+            if (instruction->operand_count == 1u) {
                 int overflow;
-                if (instruction.opcode[0].size != 1u && instruction.opcode[0].size != 2u && instruction.opcode[0].size != 4u && instruction.opcode[0].size != 8u)
+                if (instruction->opcode[0].size != 1u && instruction->opcode[0].size != 2u && instruction->opcode[0].size != 4u && instruction->opcode[0].size != 8u)
                     return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-                size = instruction.opcode[0].size;
-                status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[0], next_ip, &right);
+                size = instruction->opcode[0].size;
+                status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[0], next_ip, &right);
                 if (status != XXEMUL_STATUS_OK) return status;
                 left = emulator->x86.gpr[XXEMUL_X86_RAX] & xxemul_mask_for_size(size);
                 right &= xxemul_mask_for_size(size);
@@ -6250,12 +6396,12 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 if (overflow) emulator->x86.flags |= XXEMUL_X86_FLAG_CF | XXEMUL_X86_FLAG_OF;
                 break;
             }
-            if (instruction.operand_count < 2u || instruction.operand_count > 3u || instruction.opcode[0].size < 2u || instruction.opcode[0].size > 8u)
+            if (instruction->operand_count < 2u || instruction->operand_count > 3u || instruction->opcode[0].size < 2u || instruction->opcode[0].size > 8u)
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            size = instruction.opcode[0].size;
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[instruction.operand_count == 2u ? 0u : 1u], next_ip, &left);
+            size = instruction->opcode[0].size;
+            status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[instruction->operand_count == 2u ? 0u : 1u], next_ip, &left);
             if (status != XXEMUL_STATUS_OK) return status;
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[instruction.operand_count == 2u ? 1u : 2u], next_ip, &right);
+            status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[instruction->operand_count == 2u ? 1u : 2u], next_ip, &right);
             if (status != XXEMUL_STATUS_OK) return status;
             {
                 int overflow;
@@ -6276,15 +6422,15 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 }
                 emulator->x86.flags &= ~(XXEMUL_X86_FLAG_CF | XXEMUL_X86_FLAG_OF);
                 if (overflow) emulator->x86.flags |= XXEMUL_X86_FLAG_CF | XXEMUL_X86_FLAG_OF;
-                status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, result);
+                status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, result);
             }
             break;
         case CDISASM_X86_NAME_MUL:
-            if (instruction.operand_count != 1u ||
-                (instruction.opcode[0].size != 1u && instruction.opcode[0].size != 2u && instruction.opcode[0].size != 4u && instruction.opcode[0].size != 8u))
+            if (instruction->operand_count != 1u ||
+                (instruction->opcode[0].size != 1u && instruction->opcode[0].size != 2u && instruction->opcode[0].size != 4u && instruction->opcode[0].size != 8u))
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            size = instruction.opcode[0].size;
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[0], next_ip, &right);
+            size = instruction->opcode[0].size;
+            status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[0], next_ip, &right);
             if (status != XXEMUL_STATUS_OK) return status;
             left = emulator->x86.gpr[XXEMUL_X86_RAX] & xxemul_mask_for_size(size);
             right &= xxemul_mask_for_size(size);
@@ -6307,11 +6453,11 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             break;
         case CDISASM_X86_NAME_DIV:
         case CDISASM_X86_NAME_IDIV:
-            if (instruction.operand_count != 1u ||
-                (instruction.opcode[0].size != 1u && instruction.opcode[0].size != 2u && instruction.opcode[0].size != 4u && instruction.opcode[0].size != 8u))
+            if (instruction->operand_count != 1u ||
+                (instruction->opcode[0].size != 1u && instruction->opcode[0].size != 2u && instruction->opcode[0].size != 4u && instruction->opcode[0].size != 8u))
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            size = instruction.opcode[0].size;
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[0], next_ip, &right);
+            size = instruction->opcode[0].size;
+            status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[0], next_ip, &right);
             if (status != XXEMUL_STATUS_OK) return status;
             if ((right & xxemul_mask_for_size(size)) == 0u) {
                 if (emulator->dos_mode) {
@@ -6326,7 +6472,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 uint64_t divisor = right, quotient, remainder;
                 int negative_dividend = (int)(high >> 63u);
                 int negative_divisor = (int)(right >> 63u);
-                if (instruction.name_id == CDISASM_X86_NAME_IDIV) {
+                if (instruction->name_id == CDISASM_X86_NAME_IDIV) {
                     if (negative_dividend) {
                         low = ~low + 1u;
                         high = ~high + (low == 0u ? 1u : 0u);
@@ -6340,7 +6486,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     }
                     return xxemul_x86_windows_fault(emulator, UINT32_C(0xc0000094));
                 }
-                if (instruction.name_id == CDISASM_X86_NAME_IDIV) {
+                if (instruction->name_id == CDISASM_X86_NAME_IDIV) {
                     uint64_t limit = negative_dividend != negative_divisor ? UINT64_C(0x8000000000000000) : UINT64_C(0x7fffffffffffffff);
                     if (quotient > limit) {
                         if (emulator->dos_mode) {
@@ -6362,7 +6508,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 uint64_t dividend = size == 1u   ? emulator->x86.gpr[XXEMUL_X86_RAX] & UINT16_MAX
                                     : size == 2u ? ((emulator->x86.gpr[XXEMUL_X86_RDX] & UINT16_MAX) << 16u) | (emulator->x86.gpr[XXEMUL_X86_RAX] & UINT16_MAX)
                                                  : ((emulator->x86.gpr[XXEMUL_X86_RDX] & UINT32_MAX) << 32u) | (emulator->x86.gpr[XXEMUL_X86_RAX] & UINT32_MAX);
-                if (instruction.name_id == CDISASM_X86_NAME_IDIV) {
+                if (instruction->name_id == CDISASM_X86_NAME_IDIV) {
                     int64_t signed_dividend = size == 1u   ? (int16_t)dividend
                                               : size == 2u ? (int32_t)dividend
                                                            : (int64_t)(int32_t)(dividend >> 32u) * INT64_C(4294967296) + (int64_t)(uint32_t)dividend;
@@ -6407,31 +6553,31 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             }
             break;
         case CDISASM_X86_NAME_BSWAP:
-            if (instruction.operand_count < 1u || instruction.opcode[0].type != CDISASM_OPERAND_REGISTER ||
-                (instruction.opcode[0].size != 2u && instruction.opcode[0].size != 4u && instruction.opcode[0].size != 8u)) {
+            if (instruction->operand_count < 1u || instruction->opcode[0].type != CDISASM_OPERAND_REGISTER ||
+                (instruction->opcode[0].size != 2u && instruction->opcode[0].size != 4u && instruction->opcode[0].size != 8u)) {
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             }
-            if (instruction.opcode[0].size == 2u) {
+            if (instruction->opcode[0].size == 2u) {
                 /* The 16-bit form has an architecturally undefined result.
                  * Model the observed AMD Ryzen behavior: clear the low word
                  * while preserving the upper register bits and flags. */
-                status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, 0u);
+                status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, 0u);
                 break;
             }
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[0], next_ip, &left);
+            status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[0], next_ip, &left);
             if (status != XXEMUL_STATUS_OK) return status;
             right = 0u;
-            for (size = 0u; size < instruction.opcode[0].size; ++size) {
+            for (size = 0u; size < instruction->opcode[0].size; ++size) {
                 right = (right << 8u) | ((left >> (size * 8u)) & 0xffu);
             }
-            status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, right);
+            status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, right);
             break;
         case CDISASM_X86_NAME_MOVBE:
-            if (instruction.operand_count != 2u || instruction.opcode[0].size != instruction.opcode[1].size ||
-                (instruction.opcode[0].size != 2u && instruction.opcode[0].size != 4u && instruction.opcode[0].size != 8u))
+            if (instruction->operand_count != 2u || instruction->opcode[0].size != instruction->opcode[1].size ||
+                (instruction->opcode[0].size != 2u && instruction->opcode[0].size != 4u && instruction->opcode[0].size != 8u))
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            size = instruction.opcode[0].size;
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[1], next_ip, &left);
+            size = instruction->opcode[0].size;
+            status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[1], next_ip, &left);
             if (status != XXEMUL_STATUS_OK) return status;
             right = 0u;
             while (size != 0u) {
@@ -6439,7 +6585,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 left >>= 8u;
                 --size;
             }
-            status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, right);
+            status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, right);
             break;
         case CDISASM_X86_NAME_SHL:
         case CDISASM_X86_NAME_SHR:
@@ -6447,21 +6593,21 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_ROL:
         case CDISASM_X86_NAME_ROR:
         case CDISASM_X86_NAME_RCL:
-        case CDISASM_X86_NAME_RCR: status = xxemul_x86_shift(emulator, &instruction, next_ip); break;
+        case CDISASM_X86_NAME_RCR: status = xxemul_x86_shift(emulator, instruction, next_ip); break;
         case CDISASM_X86_NAME_SHLD:
         case CDISASM_X86_NAME_SHRD:
-            if (instruction.operand_count < 3u || instruction.opcode[0].size < 2u || instruction.opcode[0].size > 8u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            size = instruction.opcode[0].size;
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[0], next_ip, &left);
+            if (instruction->operand_count < 3u || instruction->opcode[0].size < 2u || instruction->opcode[0].size > 8u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            size = instruction->opcode[0].size;
+            status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[0], next_ip, &left);
             if (status != XXEMUL_STATUS_OK) return status;
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[1], next_ip, &right);
+            status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[1], next_ip, &right);
             if (status != XXEMUL_STATUS_OK) return status;
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[2], next_ip, &target);
+            status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[2], next_ip, &target);
             if (status != XXEMUL_STATUS_OK) return status;
             target &= size == 8u ? 63u : 31u;
             if (target == 0u) {
-                if (emulator->mode == XXEMUL_MODE_X86_64 && instruction.opcode[0].type == CDISASM_OPERAND_REGISTER && size == 4u) {
-                    status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, left & UINT32_MAX);
+                if (emulator->mode == XXEMUL_MODE_X86_64 && instruction->opcode[0].type == CDISASM_OPERAND_REGISTER && size == 4u) {
+                    status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, left & UINT32_MAX);
                 } else {
                     status = XXEMUL_STATUS_OK;
                 }
@@ -6473,13 +6619,13 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                      * observed AMD behavior by rotating the 16-bit source. */
                     unsigned extra = (unsigned)target - 16u;
                     uint64_t source = right & UINT64_C(0xffff);
-                    int is_left = instruction.name_id == CDISASM_X86_NAME_SHLD;
+                    int is_left = instruction->name_id == CDISASM_X86_NAME_SHLD;
                     uint64_t result = (is_left ? ((source << extra) | (source >> (16u - extra)))
                                                : ((source >> extra) | (source << (16u - extra)))) & UINT64_C(0xffff);
                     emulator->x86.flags &= ~(XXEMUL_X86_FLAG_CF | XXEMUL_X86_FLAG_OF);
                     if ((source >> (is_left ? 16u - extra : extra - 1u)) & 1u) emulator->x86.flags |= XXEMUL_X86_FLAG_CF;
                     xxemul_x86_set_szp_flags(emulator, result, size);
-                    status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, result);
+                    status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, result);
                     break;
                 }
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
@@ -6491,7 +6637,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 uint64_t carry;
                 left &= xxemul_mask_for_size(size);
                 right &= xxemul_mask_for_size(size);
-                if (instruction.name_id == CDISASM_X86_NAME_SHLD) {
+                if (instruction->name_id == CDISASM_X86_NAME_SHLD) {
                     result = target == bits ? right : (left << target) | (right >> (bits - target));
                     carry = (left >> (bits - target)) & 1u;
                 } else {
@@ -6503,19 +6649,19 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 if (carry != 0u) emulator->x86.flags |= XXEMUL_X86_FLAG_CF;
                 if (target == 1u && ((left ^ result) & sign) != 0u) emulator->x86.flags |= XXEMUL_X86_FLAG_OF;
                 xxemul_x86_set_szp_flags(emulator, result, size);
-                status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, result);
+                status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, result);
             }
             break;
         case CDISASM_X86_NAME_SARX:
         case CDISASM_X86_NAME_SHLX:
         case CDISASM_X86_NAME_SHRX:
-            if (instruction.operand_count != 3u || instruction.opcode[0].type != CDISASM_OPERAND_REGISTER ||
-                (instruction.opcode[0].size != 4u && instruction.opcode[0].size != 8u) || instruction.opcode[1].size != instruction.opcode[0].size)
+            if (instruction->operand_count != 3u || instruction->opcode[0].type != CDISASM_OPERAND_REGISTER ||
+                (instruction->opcode[0].size != 4u && instruction->opcode[0].size != 8u) || instruction->opcode[1].size != instruction->opcode[0].size)
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            size = instruction.opcode[0].size;
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[1], next_ip, &right);
+            size = instruction->opcode[0].size;
+            status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[1], next_ip, &right);
             if (status != XXEMUL_STATUS_OK) return status;
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[2], next_ip, &target);
+            status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[2], next_ip, &target);
             if (status != XXEMUL_STATUS_OK) return status;
             {
                 unsigned bits = (unsigned)size * 8u;
@@ -6523,48 +6669,48 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 uint64_t mask = xxemul_mask_for_size(size);
                 uint64_t sign = UINT64_C(1) << (bits - 1u);
                 right &= mask;
-                if (instruction.name_id == CDISASM_X86_NAME_SHLX) {
+                if (instruction->name_id == CDISASM_X86_NAME_SHLX) {
                     left = (right << count) & mask;
-                } else if (instruction.name_id == CDISASM_X86_NAME_SHRX) {
+                } else if (instruction->name_id == CDISASM_X86_NAME_SHRX) {
                     left = right >> count;
                 } else {
                     left = right >> count;
                     if (count != 0u && (right & sign) != 0u) left |= (~UINT64_C(0) << (bits - count)) & mask;
                 }
             }
-            status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, left);
+            status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, left);
             break;
         case CDISASM_X86_NAME_NEG:
         case CDISASM_X86_NAME_NOT:
-            if (instruction.operand_count < 1u || instruction.opcode[0].size == 0u || instruction.opcode[0].size > 8u) {
+            if (instruction->operand_count < 1u || instruction->opcode[0].size == 0u || instruction->opcode[0].size > 8u) {
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             }
-            size = instruction.opcode[0].size;
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[0], next_ip, &left);
+            size = instruction->opcode[0].size;
+            status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[0], next_ip, &left);
             if (status != XXEMUL_STATUS_OK) return status;
-            right = instruction.name_id == CDISASM_X86_NAME_NEG ? (UINT64_C(0) - left) & xxemul_mask_for_size(size) : (~left) & xxemul_mask_for_size(size);
-            if (instruction.name_id == CDISASM_X86_NAME_NEG) xxemul_x86_set_sub_flags(emulator, 0u, left, right, size);
-            status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, right);
+            right = instruction->name_id == CDISASM_X86_NAME_NEG ? (UINT64_C(0) - left) & xxemul_mask_for_size(size) : (~left) & xxemul_mask_for_size(size);
+            if (instruction->name_id == CDISASM_X86_NAME_NEG) xxemul_x86_set_sub_flags(emulator, 0u, left, right, size);
+            status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, right);
             break;
         case CDISASM_X86_NAME_BT:
         case CDISASM_X86_NAME_BTC:
         case CDISASM_X86_NAME_BTR:
         case CDISASM_X86_NAME_BTS:
-            if (instruction.operand_count < 2u || (instruction.opcode[0].type != CDISASM_OPERAND_REGISTER && instruction.opcode[0].type != CDISASM_OPERAND_MEMORY) ||
-                instruction.opcode[0].size == 0u || instruction.opcode[0].size > 8u) {
+            if (instruction->operand_count < 2u || (instruction->opcode[0].type != CDISASM_OPERAND_REGISTER && instruction->opcode[0].type != CDISASM_OPERAND_MEMORY) ||
+                instruction->opcode[0].size == 0u || instruction->opcode[0].size > 8u) {
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             }
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[1], next_ip, &right);
+            status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[1], next_ip, &right);
             if (status != XXEMUL_STATUS_OK) return status;
             {
                 uint64_t memory_address = 0u;
-                uint8_t operand_size = instruction.opcode[0].size;
+                uint8_t operand_size = instruction->opcode[0].size;
                 uint8_t width = (uint8_t)(operand_size * 8u);
-                if (instruction.opcode[0].type == CDISASM_OPERAND_MEMORY) {
-                    status = xxemul_x86_effective_address(emulator, &instruction, &instruction.opcode[0], next_ip, &memory_address);
+                if (instruction->opcode[0].type == CDISASM_OPERAND_MEMORY) {
+                    status = xxemul_x86_effective_address(emulator, instruction, &instruction->opcode[0], next_ip, &memory_address);
                     if (status != XXEMUL_STATUS_OK) return status;
-                    if (instruction.opcode[1].type == CDISASM_OPERAND_REGISTER) {
-                        int64_t index = (int64_t)xxemul_sign_extend(right, instruction.opcode[1].size);
+                    if (instruction->opcode[1].type == CDISASM_OPERAND_REGISTER) {
+                        int64_t index = (int64_t)xxemul_sign_extend(right, instruction->opcode[1].size);
                         int64_t word = index / width;
                         if (index < 0 && index % width != 0) --word;
                         size = (uint8_t)(index - word * width);
@@ -6576,20 +6722,20 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     status = xxemul_x86_guest_load_integer(emulator, memory_address, operand_size, &left);
                 } else {
                     size = (uint8_t)(right & (width - 1u));
-                    status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[0], next_ip, &left);
+                    status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[0], next_ip, &left);
                 }
                 if (status != XXEMUL_STATUS_OK) return status;
                 if ((left & (UINT64_C(1) << size)) != 0u) emulator->x86.flags |= XXEMUL_X86_FLAG_CF;
                 else emulator->x86.flags &= ~XXEMUL_X86_FLAG_CF;
-                if (instruction.name_id == CDISASM_X86_NAME_BT) {
+                if (instruction->name_id == CDISASM_X86_NAME_BT) {
                     status = XXEMUL_STATUS_OK;
                 } else {
-                    if (instruction.name_id == CDISASM_X86_NAME_BTC) left ^= UINT64_C(1) << size;
-                    else if (instruction.name_id == CDISASM_X86_NAME_BTR) left &= ~(UINT64_C(1) << size);
+                    if (instruction->name_id == CDISASM_X86_NAME_BTC) left ^= UINT64_C(1) << size;
+                    else if (instruction->name_id == CDISASM_X86_NAME_BTR) left &= ~(UINT64_C(1) << size);
                     else left |= UINT64_C(1) << size;
-                    status = instruction.opcode[0].type == CDISASM_OPERAND_MEMORY
+                    status = instruction->opcode[0].type == CDISASM_OPERAND_MEMORY
                                  ? xxemul_x86_guest_store_integer(emulator, memory_address, operand_size, left)
-                                 : xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, left);
+                                 : xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, left);
                 }
             }
             break;
@@ -6610,13 +6756,13 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_SCASB:
         case CDISASM_X86_NAME_SCASW:
         case CDISASM_X86_NAME_SCASD:
-        case CDISASM_X86_NAME_SCASQ: status = xxemul_x86_string(emulator, &instruction, current_ip, &next_ip); break;
+        case CDISASM_X86_NAME_SCASQ: status = xxemul_x86_string(emulator, instruction, current_ip, &next_ip); break;
         case CDISASM_X86_NAME_CMPSD:
             /* The mnemonic is shared: A7 is the string compare, F2 0F C2 /r ib
              * is the SSE2 scalar-double compare (xmm, xmm/m64, imm8). */
-            if (!(instruction.operand_count == 3u && instruction.opcode[0].type == CDISASM_OPERAND_REGISTER &&
-                  instruction.opcode[0].reg >= CDISASM_X86_REG_XMM0 && instruction.opcode[0].reg <= CDISASM_X86_REG_XMM15)) {
-                status = xxemul_x86_string(emulator, &instruction, current_ip, &next_ip);
+            if (!(instruction->operand_count == 3u && instruction->opcode[0].type == CDISASM_OPERAND_REGISTER &&
+                  instruction->opcode[0].reg >= CDISASM_X86_REG_XMM0 && instruction->opcode[0].reg <= CDISASM_X86_REG_XMM15)) {
+                status = xxemul_x86_string(emulator, instruction, current_ip, &next_ip);
                 break;
             }
             /* fall through */
@@ -6626,7 +6772,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             /* CMPccPS/PD/SS/SD: each compared lane becomes an all-ones or
              * all-zero mask; the scalar forms keep the upper destination bits. */
             {
-                uint16_t nm = instruction.name_id;
+                uint16_t nm = instruction->name_id;
                 int single = nm == CDISASM_X86_NAME_CMPPS || nm == CDISASM_X86_NAME_CMPSS;
                 int scalar = nm == CDISASM_X86_NAME_CMPSS || nm == CDISASM_X86_NAME_CMPSD;
                 size_t lane_size = single ? 4u : 8u;
@@ -6636,26 +6782,26 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 uint8_t source[16];
                 uint8_t *destination;
                 uint64_t imm_val = 0u;
-                const cdisasm_x86_operand *src_op = &instruction.opcode[1];
-                if (instruction.operand_count != 3u || instruction.opcode[0].type != CDISASM_OPERAND_REGISTER ||
-                    instruction.opcode[0].reg < CDISASM_X86_REG_XMM0 || instruction.opcode[0].reg > CDISASM_X86_REG_XMM15 ||
-                    instruction.opcode[2].type != CDISASM_OPERAND_IMMEDIATE)
+                const cdisasm_x86_operand *src_op = &instruction->opcode[1];
+                if (instruction->operand_count != 3u || instruction->opcode[0].type != CDISASM_OPERAND_REGISTER ||
+                    instruction->opcode[0].reg < CDISASM_X86_REG_XMM0 || instruction->opcode[0].reg > CDISASM_X86_REG_XMM15 ||
+                    instruction->opcode[2].type != CDISASM_OPERAND_IMMEDIATE)
                     return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
                 memset(source, 0, sizeof(source));
                 if (src_op->type == CDISASM_OPERAND_REGISTER && src_op->reg >= CDISASM_X86_REG_XMM0 && src_op->reg <= CDISASM_X86_REG_XMM15) {
                     memcpy(source, emulator->x86.xmm[src_op->reg - CDISASM_X86_REG_XMM0], 16u);
                 } else if (src_op->type == CDISASM_OPERAND_MEMORY) {
                     uint64_t source_address;
-                    status = xxemul_x86_effective_address(emulator, &instruction, src_op, next_ip, &source_address);
+                    status = xxemul_x86_effective_address(emulator, instruction, src_op, next_ip, &source_address);
                     if (status != XXEMUL_STATUS_OK) return status;
                     status = xxemul_x86_guest_memory(emulator, source_address, source, source_size, 0);
                     if (status != XXEMUL_STATUS_OK) return status;
                 } else {
                     return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
                 }
-                status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[2], next_ip, &imm_val);
+                status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[2], next_ip, &imm_val);
                 if (status != XXEMUL_STATUS_OK) return status;
-                destination = emulator->x86.xmm[instruction.opcode[0].reg - CDISASM_X86_REG_XMM0];
+                destination = emulator->x86.xmm[instruction->opcode[0].reg - CDISASM_X86_REG_XMM0];
                 for (lane = 0u; lane < lanes; ++lane) {
                     int unordered, less, equal, result;
                     if (single) {
@@ -6696,7 +6842,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             {
                 static const uint8_t order[8] = {XXEMUL_X86_RAX, XXEMUL_X86_RCX, XXEMUL_X86_RDX, XXEMUL_X86_RBX,
                                                  XXEMUL_X86_RSP, XXEMUL_X86_RBP, XXEMUL_X86_RSI, XXEMUL_X86_RDI};
-                uint8_t op_size = (instruction.name_id == CDISASM_X86_NAME_PUSHA) ? 2u : 4u;
+                uint8_t op_size = (instruction->name_id == CDISASM_X86_NAME_PUSHA) ? 2u : 4u;
                 uint64_t pusha_original_sp = emulator->x86.gpr[XXEMUL_X86_RSP];
                 unsigned i;
                 status = XXEMUL_STATUS_OK;
@@ -6715,7 +6861,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             {
                 static const uint8_t order[8] = {XXEMUL_X86_RDI, XXEMUL_X86_RSI, XXEMUL_X86_RBP, XXEMUL_X86_RSP,
                                                  XXEMUL_X86_RBX, XXEMUL_X86_RDX, XXEMUL_X86_RCX, XXEMUL_X86_RAX};
-                uint8_t op_size = (instruction.name_id == CDISASM_X86_NAME_POPA) ? 2u : 4u;
+                uint8_t op_size = (instruction->name_id == CDISASM_X86_NAME_POPA) ? 2u : 4u;
                 uint64_t popped[8];
                 unsigned i;
                 /* All or nothing: read the whole frame before committing any
@@ -6767,18 +6913,18 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             status = XXEMUL_STATUS_OK;
             break;
         case CDISASM_X86_NAME_ARPL:
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[0], next_ip, &left);
+            status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[0], next_ip, &left);
             if (status != XXEMUL_STATUS_OK) {
                 break;
             }
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[1], next_ip, &right);
+            status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[1], next_ip, &right);
             if (status != XXEMUL_STATUS_OK) {
                 break;
             }
             if ((left & 3u) < (right & 3u)) {
                 left = (left & ~UINT64_C(3)) | (right & 3u);
                 emulator->x86.flags |= XXEMUL_X86_FLAG_ZF;
-                status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, left);
+                status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, left);
             } else {
                 emulator->x86.flags &= ~XXEMUL_X86_FLAG_ZF;
                 status = XXEMUL_STATUS_OK;
@@ -6787,7 +6933,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_PUSHF:
         case CDISASM_X86_NAME_PUSHFD:
         case CDISASM_X86_NAME_PUSHFQ:
-            size = instruction.name_id == CDISASM_X86_NAME_PUSHFD ? 4u : instruction.name_id == CDISASM_X86_NAME_PUSHFQ ? 8u : 2u;
+            size = instruction->name_id == CDISASM_X86_NAME_PUSHFD ? 4u : instruction->name_id == CDISASM_X86_NAME_PUSHFQ ? 8u : 2u;
             page_fault_error = UINT32_MAX;
             status = xxemul_x86_push_width_tracked(emulator, emulator->x86.flags, size, &page_fault_error);
             status = xxemul_x86_dos_page_fault(emulator, status, page_fault_error, current_ip, &next_ip);
@@ -6795,7 +6941,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_POPF:
         case CDISASM_X86_NAME_POPFD:
         case CDISASM_X86_NAME_POPFQ:
-            size = instruction.name_id == CDISASM_X86_NAME_POPFD ? 4u : instruction.name_id == CDISASM_X86_NAME_POPFQ ? 8u : 2u;
+            size = instruction->name_id == CDISASM_X86_NAME_POPFD ? 4u : instruction->name_id == CDISASM_X86_NAME_POPFQ ? 8u : 2u;
             page_fault_error = UINT32_MAX;
             status = xxemul_x86_pop_width_tracked(emulator, &right, size, &page_fault_error);
             if (status == XXEMUL_STATUS_OK) {
@@ -6833,7 +6979,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             else status = xxemul_x86_dos_stack_fault(emulator, status, page_fault_error, original_sp, current_ip, &next_ip);
             break;
         case CDISASM_X86_NAME_ENTER:
-            if (instruction.operand_count != 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (instruction->operand_count != 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             {
                 uint64_t allocation;
                 uint64_t nesting;
@@ -6842,9 +6988,9 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 uint64_t mask = xxemul_x86_stack_mask(emulator);
                 unsigned index;
                 size = xxemul_x86_mode_size(emulator);
-                status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[0], next_ip, &allocation);
+                status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[0], next_ip, &allocation);
                 if (status != XXEMUL_STATUS_OK) return status;
-                status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[1], next_ip, &nesting);
+                status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[1], next_ip, &nesting);
                 if (status != XXEMUL_STATUS_OK) return status;
                 nesting &= 31u;
                 frame_pointer = emulator->x86.gpr[XXEMUL_X86_RBP] & mask;
@@ -6887,7 +7033,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             break;
         case CDISASM_X86_NAME_INT3:
         case CDISASM_X86_NAME_INT:
-            if (instruction.name_id == CDISASM_X86_NAME_INT3) {
+            if (instruction->name_id == CDISASM_X86_NAME_INT3) {
                 /* In DOS, INT3 goes through vector 3 like real hardware (debuggers hook it there). */
                 if (emulator->debug_traps && !emulator->dos_mode) {
                     status = XXEMUL_STATUS_BREAKPOINT;
@@ -6904,8 +7050,8 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 }
                 right = 3u;
             } else {
-                if (instruction.operand_count < 1u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-                status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[0], next_ip, &right);
+                if (instruction->operand_count < 1u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[0], next_ip, &right);
                 if (status != XXEMUL_STATUS_OK) return status;
             }
             if (emulator->windows) {
@@ -7011,7 +7157,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             }
             if ((emulator->dos_cr0 & 1u) != 0u) {
-                size = instruction.name_id == CDISASM_X86_NAME_IRETD ? 4u : 2u;
+                size = instruction->name_id == CDISASM_X86_NAME_IRETD ? 4u : 2u;
                 if (size != 2u && size != 4u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
                 if (emulator->dos_dpmi_next_selector && emulator->x86.segment[XXEMUL_X86_CS] == XXEMUL_DPMI_HOST_SELECTOR && current_ip >= XXEMUL_DPMI_HOST_VECTOR_BASE &&
                     current_ip < XXEMUL_DPMI_HOST_VECTOR_BASE + 256u * 4u && (current_ip - XXEMUL_DPMI_HOST_VECTOR_BASE) % 4u == 0u) {
@@ -7022,7 +7168,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 status = xxemul_x86_dos_protected_iret(emulator, size, &next_ip);
                 break;
             }
-            if (instruction.name_id == CDISASM_X86_NAME_IRETD) {
+            if (instruction->name_id == CDISASM_X86_NAME_IRETD) {
                 uint64_t frame[3], saved_sp = emulator->x86.gpr[XXEMUL_X86_RSP];
                 for (unsigned index = 0u; index < 3u; ++index) {
                     status = xxemul_x86_pop_width(emulator, frame + index, 4u);
@@ -7088,22 +7234,22 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
 #endif
         case CDISASM_X86_NAME_SMSW:
-            if (instruction.operand_count < 1u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (instruction->operand_count < 1u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             if (emulator->dos_mode) {
-                status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, emulator->dos_cr0 | 0x10u);
+                status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, emulator->dos_cr0 | 0x10u);
                 break;
             }
             if (!emulator->windows && !emulator->linux_process) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             /* User-mode SMSW is legal at CPL 3 (unless CR4.UMIP); CPU-level
              * probes in Armadillo's Security module read CR0.PE through it.
              * Model a flat paged protected-mode CR0. */
-            status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, UINT32_C(0x80050033));
+            status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, UINT32_C(0x80050033));
             break;
         case CDISASM_X86_NAME_XLATB: {
             uint64_t address;
             uint64_t value;
 
-            address = (emulator->x86.gpr[XXEMUL_X86_RBX] + (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX]) & xxemul_x86_operand_address_mask(emulator, &instruction);
+            address = (emulator->x86.gpr[XXEMUL_X86_RBX] + (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX]) & xxemul_x86_operand_address_mask(emulator, instruction);
             if (emulator->dos_mode) {
                 status = xxemul_x86_dos_address(emulator, (uint8_t)(xlat_segment - CDISASM_X86_REG_ES), address, 1u, &address);
                 if (status != XXEMUL_STATUS_OK) break;
@@ -7128,8 +7274,8 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_LSL:
         case CDISASM_X86_NAME_VERR:
         case CDISASM_X86_NAME_VERW: {
-            int verify_read = instruction.name_id == CDISASM_X86_NAME_VERR;
-            int verify_write = instruction.name_id == CDISASM_X86_NAME_VERW;
+            int verify_read = instruction->name_id == CDISASM_X86_NAME_VERR;
+            int verify_write = instruction->name_id == CDISASM_X86_NAME_VERW;
             int verify = verify_read || verify_write;
             unsigned source = verify ? 0u : 1u;
             if (!emulator->dos_mode) {
@@ -7138,19 +7284,19 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                  * limits/access rights as an anti-VM check. */
                 uint32_t selector, table_index, value = 0u;
                 int valid;
-                if (!emulator->windows || instruction.operand_count != source + 1u ||
-                    (instruction.opcode[source].type != CDISASM_OPERAND_REGISTER && instruction.opcode[source].type != CDISASM_OPERAND_MEMORY))
+                if (!emulator->windows || instruction->operand_count != source + 1u ||
+                    (instruction->opcode[source].type != CDISASM_OPERAND_REGISTER && instruction->opcode[source].type != CDISASM_OPERAND_MEMORY))
                     return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-                status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[source], next_ip, &right);
+                status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[source], next_ip, &right);
                 if (status != XXEMUL_STATUS_OK) return status;
                 selector = (uint32_t)(right & 0xffffu);
                 table_index = selector & 0xfff8u;
                 valid = table_index != 0u && table_index <= 0x38u;
                 if (valid && !verify) {
-                    if (instruction.name_id == CDISASM_X86_NAME_LSL) value = 0xffffffffu;
+                    if (instruction->name_id == CDISASM_X86_NAME_LSL) value = 0xffffffffu;
                     else if (table_index == 0x18u) value = 0x00cffb00u;
                     else value = 0x00cff300u;
-                    status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, value);
+                    status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, value);
                     if (status != XXEMUL_STATUS_OK) return status;
                 }
                 emulator->x86.flags = (emulator->x86.flags & ~XXEMUL_X86_FLAG_ZF) | (valid ? XXEMUL_X86_FLAG_ZF : 0u);
@@ -7162,14 +7308,14 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 status = xxemul_x86_dos_fault_interrupt(emulator, 6u, current_ip, &next_ip);
                 break;
             }
-            if (instruction.operand_count != source + 1u ||
-                (instruction.opcode[source].type != CDISASM_OPERAND_REGISTER && instruction.opcode[source].type != CDISASM_OPERAND_MEMORY))
+            if (instruction->operand_count != source + 1u ||
+                (instruction->opcode[source].type != CDISASM_OPERAND_REGISTER && instruction->opcode[source].type != CDISASM_OPERAND_MEMORY))
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            if (verify ? (instruction.opcode[source].size != 2u || (instruction.opcode_flags & CDISASM_PREFIX_LOCK) != 0u)
-                       : (instruction.opcode[0].type != CDISASM_OPERAND_REGISTER || (instruction.opcode[0].size != 2u && instruction.opcode[0].size != 4u)))
+            if (verify ? (instruction->opcode[source].size != 2u || (instruction->opcode_flags & CDISASM_PREFIX_LOCK) != 0u)
+                       : (instruction->opcode[0].type != CDISASM_OPERAND_REGISTER || (instruction->opcode[0].size != 2u && instruction->opcode[0].size != 4u)))
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             page_fault_error = UINT32_MAX;
-            status = xxemul_x86_read_operand_tracked(emulator, &instruction, &instruction.opcode[source], next_ip, &right, &page_fault_error);
+            status = xxemul_x86_read_operand_tracked(emulator, instruction, &instruction->opcode[source], next_ip, &right, &page_fault_error);
             if (status != XXEMUL_STATUS_OK) {
                 status = xxemul_x86_dos_page_fault(emulator, status, page_fault_error, current_ip, &next_ip);
                 break;
@@ -7201,8 +7347,8 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     else valid = (access & 0x10u) != 0u || type == 1u || type == 2u || type == 3u || type == 9u || type == 11u;
                     if ((access & 0x1cu) != 0x1cu && (cpl > dpl || (selector & 3u) > dpl)) valid = 0;
                     if (valid && !verify) {
-                        status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip,
-                                                          instruction.name_id == CDISASM_X86_NAME_LAR
+                        status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip,
+                                                          instruction->name_id == CDISASM_X86_NAME_LAR
                                                               ? ((uint32_t)descriptor[5] << 8u) | ((uint32_t)descriptor[6] & 0xf0u) << 16u
                                                               : xxemul_x86_dos_descriptor_limit(descriptor));
                         if (status != XXEMUL_STATUS_OK) break;
@@ -7215,12 +7361,12 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         }
         case CDISASM_X86_NAME_LGDT:
         case CDISASM_X86_NAME_LIDT:
-            if (!emulator->dos_mode || instruction.operand_count != 1u || instruction.opcode[0].type != CDISASM_OPERAND_MEMORY || instruction.opcode[0].size != 6u)
+            if (!emulator->dos_mode || instruction->operand_count != 1u || instruction->opcode[0].type != CDISASM_OPERAND_MEMORY || instruction->opcode[0].size != 6u)
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[0], next_ip, &right);
+            status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[0], next_ip, &right);
             if (status != XXEMUL_STATUS_OK) return status;
-            if ((instruction.opcode_flags & CDISASM_PREFIX_OPERAND_SIZE) == 0u && emulator->mode == XXEMUL_MODE_X86_16) right &= UINT64_C(0xffffffffff);
-            if (instruction.name_id == CDISASM_X86_NAME_LGDT) {
+            if ((instruction->opcode_flags & CDISASM_PREFIX_OPERAND_SIZE) == 0u && emulator->mode == XXEMUL_MODE_X86_16) right &= UINT64_C(0xffffffffff);
+            if (instruction->name_id == CDISASM_X86_NAME_LGDT) {
                 emulator->dos_gdtr_limit = (uint16_t)right;
                 emulator->dos_gdtr_base = (uint32_t)(right >> 16u);
             } else {
@@ -7236,26 +7382,26 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             uint32_t base;
             uint16_t limit;
             unsigned i;
-            if ((instruction.opcode_flags & CDISASM_PREFIX_LOCK) != 0u || instruction.operand_count != 1u || instruction.opcode[0].type != CDISASM_OPERAND_MEMORY)
+            if ((instruction->opcode_flags & CDISASM_PREFIX_LOCK) != 0u || instruction->operand_count != 1u || instruction->opcode[0].type != CDISASM_OPERAND_MEMORY)
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             /* The flat native CPU shares the stored virtual descriptor state
              * with DOS. A fresh instance has zero tables; no host addresses or
              * protector-specific values are synthesized. Bases are currently
              * 32-bit, zero-extended in the architectural 10-byte long-mode form.
              * Legacy stores retain the existing six-byte DOS behavior. */
-            base = instruction.name_id == CDISASM_X86_NAME_SGDT ? emulator->dos_gdtr_base : emulator->dos_idtr_base;
-            limit = instruction.name_id == CDISASM_X86_NAME_SGDT ? emulator->dos_gdtr_limit : emulator->dos_idtr_limit;
-            destination = instruction.opcode[0];
+            base = instruction->name_id == CDISASM_X86_NAME_SGDT ? emulator->dos_gdtr_base : emulator->dos_idtr_base;
+            limit = instruction->name_id == CDISASM_X86_NAME_SGDT ? emulator->dos_gdtr_limit : emulator->dos_idtr_limit;
+            destination = instruction->opcode[0];
             destination.size = emulator->mode == XXEMUL_MODE_X86_64 ? 10u : 6u;
             bytes[0] = (uint8_t)limit;
             bytes[1] = (uint8_t)(limit >> 8u);
             for (i = 0u; i < 4u; ++i) bytes[i + 2u] = (uint8_t)(base >> (i * 8u));
-            status = xxemul_x86_effective_address(emulator, &instruction, &destination, next_ip, &address);
+            status = xxemul_x86_effective_address(emulator, instruction, &destination, next_ip, &address);
             if (status == XXEMUL_STATUS_OK) status = xxemul_x86_guest_memory(emulator, address, bytes, destination.size, 1);
         } break;
         case CDISASM_X86_NAME_LMSW:
-            if (!emulator->dos_mode || instruction.operand_count != 1u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[0], next_ip, &right);
+            if (!emulator->dos_mode || instruction->operand_count != 1u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[0], next_ip, &right);
             if (status != XXEMUL_STATUS_OK) return status;
             right = (emulator->dos_cr0 & ~UINT32_C(0x0f)) | (right & 0x0eu) | (emulator->dos_cr0 & 1u) | (right & 1u);
             status = xxemul_x86_write_register(emulator, CDISASM_X86_REG_CR0, right);
@@ -7267,9 +7413,9 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             break;
         case CDISASM_X86_NAME_LLDT:
             if (!emulator->dos_mode || (emulator->dos_cr0 & 1u) == 0u || (emulator->x86.segment[XXEMUL_X86_CS] & 3u) != 0u ||
-                (emulator->x86.flags & XXEMUL_X86_FLAG_VM) != 0u || instruction.operand_count != 1u ||
-                (instruction.opcode_flags & CDISASM_PREFIX_LOCK) != 0u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[0], next_ip, &right);
+                (emulator->x86.flags & XXEMUL_X86_FLAG_VM) != 0u || instruction->operand_count != 1u ||
+                (instruction->opcode_flags & CDISASM_PREFIX_LOCK) != 0u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[0], next_ip, &right);
             if (status != XXEMUL_STATUS_OK) return status;
             {
                 uint16_t selector = (uint16_t)right;
@@ -7290,9 +7436,9 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             }
             break;
         case CDISASM_X86_NAME_LTR:
-            if (!emulator->dos_mode || (emulator->dos_cr0 & 1u) == 0u || (emulator->x86.segment[XXEMUL_X86_CS] & 3u) != 0u || instruction.operand_count != 1u)
+            if (!emulator->dos_mode || (emulator->dos_cr0 & 1u) == 0u || (emulator->x86.segment[XXEMUL_X86_CS] & 3u) != 0u || instruction->operand_count != 1u)
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[0], next_ip, &right);
+            status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[0], next_ip, &right);
             if (status != XXEMUL_STATUS_OK) return status;
             {
                 uint16_t selector = (uint16_t)right;
@@ -7320,19 +7466,19 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_SLDT:
         case CDISASM_X86_NAME_STR: {
             cdisasm_x86_operand destination;
-            if ((instruction.opcode_flags & CDISASM_PREFIX_LOCK) != 0u || instruction.operand_count != 1u ||
-                (instruction.opcode[0].type != CDISASM_OPERAND_REGISTER && instruction.opcode[0].type != CDISASM_OPERAND_MEMORY))
+            if ((instruction->opcode_flags & CDISASM_PREFIX_LOCK) != 0u || instruction->operand_count != 1u ||
+                (instruction->opcode[0].type != CDISASM_OPERAND_REGISTER && instruction->opcode[0].type != CDISASM_OPERAND_MEMORY))
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            if (instruction.name_id == CDISASM_X86_NAME_SLDT && emulator->dos_mode &&
+            if (instruction->name_id == CDISASM_X86_NAME_SLDT && emulator->dos_mode &&
                 ((emulator->dos_cr0 & 1u) == 0u || (emulator->x86.flags & XXEMUL_X86_FLAG_VM) != 0u))
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            destination = instruction.opcode[0];
+            destination = instruction->opcode[0];
             /* Memory always receives exactly a selector word. Register writes
              * follow the decoded width: AX preserves upper bits; EAX and RAX
              * zero-extend, choosing deterministic modern-CPU semantics. */
             if (destination.type == CDISASM_OPERAND_MEMORY) destination.size = 2u;
-            status = xxemul_x86_write_operand(emulator, &instruction, &destination, next_ip,
-                                              instruction.name_id == CDISASM_X86_NAME_SLDT ? emulator->dos_ldtr_selector : emulator->dos_tr_selector);
+            status = xxemul_x86_write_operand(emulator, instruction, &destination, next_ip,
+                                              instruction->name_id == CDISASM_X86_NAME_SLDT ? emulator->dos_ldtr_selector : emulator->dos_tr_selector);
         } break;
         case CDISASM_X86_NAME_CBW: status = xxemul_x86_write_register(emulator, CDISASM_X86_REG_AX, xxemul_sign_extend(emulator->x86.gpr[XXEMUL_X86_RAX], 1u)); break;
         case CDISASM_X86_NAME_CWDE: status = xxemul_x86_write_register(emulator, CDISASM_X86_REG_EAX, xxemul_sign_extend(emulator->x86.gpr[XXEMUL_X86_RAX], 2u)); break;
@@ -7340,7 +7486,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_CWD:
         case CDISASM_X86_NAME_CDQ:
         case CDISASM_X86_NAME_CQO:
-            size = instruction.name_id == CDISASM_X86_NAME_CWD ? 2u : instruction.name_id == CDISASM_X86_NAME_CDQ ? 4u : 8u;
+            size = instruction->name_id == CDISASM_X86_NAME_CWD ? 2u : instruction->name_id == CDISASM_X86_NAME_CDQ ? 4u : 8u;
             right = (emulator->x86.gpr[XXEMUL_X86_RAX] & (UINT64_C(1) << (size * 8u - 1u))) != 0u ? xxemul_mask_for_size(size) : 0u;
             status = xxemul_x86_write_register(emulator, size == 2u ? CDISASM_X86_REG_DX : size == 4u ? CDISASM_X86_REG_EDX : CDISASM_X86_REG_RDX, right);
             break;
@@ -7354,37 +7500,37 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             break;
         case CDISASM_X86_NAME_MOV:
         case CDISASM_X86_NAME_MOVABS:
-            if (instruction.operand_count < 2u) {
+            if (instruction->operand_count < 2u) {
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             }
             page_fault_error = UINT32_MAX;
-            status = xxemul_x86_read_operand_tracked(emulator, &instruction, &instruction.opcode[1], next_ip, &right, &page_fault_error);
+            status = xxemul_x86_read_operand_tracked(emulator, instruction, &instruction->opcode[1], next_ip, &right, &page_fault_error);
             if (status == XXEMUL_STATUS_OK) {
-                status = xxemul_x86_write_operand_tracked(emulator, &instruction, &instruction.opcode[0], next_ip, right, &page_fault_error);
+                status = xxemul_x86_write_operand_tracked(emulator, instruction, &instruction->opcode[0], next_ip, right, &page_fault_error);
             }
             status = xxemul_x86_dos_page_fault(emulator, status, page_fault_error, current_ip, &next_ip);
             break;
         case CDISASM_X86_NAME_MOVSX:
         case CDISASM_X86_NAME_MOVSXD:
         case CDISASM_X86_NAME_MOVZX:
-            if (instruction.operand_count < 2u) {
+            if (instruction->operand_count < 2u) {
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             }
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[1], next_ip, &right);
-            if (status == XXEMUL_STATUS_OK && instruction.name_id != CDISASM_X86_NAME_MOVZX) {
-                right = xxemul_sign_extend(right, instruction.opcode[1].size);
+            status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[1], next_ip, &right);
+            if (status == XXEMUL_STATUS_OK && instruction->name_id != CDISASM_X86_NAME_MOVZX) {
+                right = xxemul_sign_extend(right, instruction->opcode[1].size);
             }
             if (status == XXEMUL_STATUS_OK) {
-                status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, right);
+                status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, right);
             }
             break;
         case CDISASM_X86_NAME_LEA:
-            if (instruction.operand_count < 2u || instruction.opcode[1].type != CDISASM_OPERAND_MEMORY) {
+            if (instruction->operand_count < 2u || instruction->opcode[1].type != CDISASM_OPERAND_MEMORY) {
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             }
-            status = xxemul_x86_effective_offset(emulator, &instruction, &instruction.opcode[1], next_ip, &right);
+            status = xxemul_x86_effective_offset(emulator, instruction, &instruction->opcode[1], next_ip, &right);
             if (status == XXEMUL_STATUS_OK) {
-                status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, right);
+                status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, right);
             }
             break;
         case CDISASM_X86_NAME_LDS:
@@ -7392,17 +7538,17 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_LFS:
         case CDISASM_X86_NAME_LGS:
         case CDISASM_X86_NAME_LSS:
-            if (instruction.operand_count < 2u || instruction.opcode[0].type != CDISASM_OPERAND_REGISTER || instruction.opcode[1].type != CDISASM_OPERAND_MEMORY ||
-                (instruction.opcode[0].size != 2u && instruction.opcode[0].size != 4u) || instruction.opcode[1].size != instruction.opcode[0].size + 2u)
+            if (instruction->operand_count < 2u || instruction->opcode[0].type != CDISASM_OPERAND_REGISTER || instruction->opcode[1].type != CDISASM_OPERAND_MEMORY ||
+                (instruction->opcode[0].size != 2u && instruction->opcode[0].size != 4u) || instruction->opcode[1].size != instruction->opcode[0].size + 2u)
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[1], next_ip, &right);
+            status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[1], next_ip, &right);
             if (status != XXEMUL_STATUS_OK) return status;
-            size = instruction.opcode[0].size;
+            size = instruction->opcode[0].size;
             {
-                uint8_t segment_index = instruction.name_id == CDISASM_X86_NAME_LDS   ? XXEMUL_X86_DS
-                                        : instruction.name_id == CDISASM_X86_NAME_LES ? XXEMUL_X86_ES
-                                        : instruction.name_id == CDISASM_X86_NAME_LFS ? XXEMUL_X86_FS
-                                        : instruction.name_id == CDISASM_X86_NAME_LGS ? XXEMUL_X86_GS
+                uint8_t segment_index = instruction->name_id == CDISASM_X86_NAME_LDS   ? XXEMUL_X86_DS
+                                        : instruction->name_id == CDISASM_X86_NAME_LES ? XXEMUL_X86_ES
+                                        : instruction->name_id == CDISASM_X86_NAME_LFS ? XXEMUL_X86_FS
+                                        : instruction->name_id == CDISASM_X86_NAME_LGS ? XXEMUL_X86_GS
                                                                                       : XXEMUL_X86_SS;
                 /* The segment load can fault: do it before the offset
                  * register is written so a fault leaves both unchanged. */
@@ -7413,7 +7559,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     emulator->x86.segment[segment_index] = (uint16_t)(right >> (size * 8u));
                 }
             }
-            status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, right & xxemul_mask_for_size(size));
+            status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, right & xxemul_mask_for_size(size));
             break;
         case CDISASM_X86_NAME_ADD:
         case CDISASM_X86_NAME_ADC:
@@ -7425,35 +7571,35 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_CMP:
         case CDISASM_X86_NAME_TEST:
             page_fault_error = UINT32_MAX;
-            status = xxemul_x86_binary(emulator, &instruction, next_ip, instruction.name_id, &page_fault_error);
+            status = xxemul_x86_binary(emulator, instruction, next_ip, instruction->name_id, &page_fault_error);
             status = xxemul_x86_dos_page_fault(emulator, status, page_fault_error, current_ip, &next_ip);
             break;
         case CDISASM_X86_NAME_INC:
         case CDISASM_X86_NAME_DEC:
-            if (instruction.operand_count < 1u) {
+            if (instruction->operand_count < 1u) {
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             }
-            size = instruction.opcode[0].size;
+            size = instruction->opcode[0].size;
             if (size == 0u || size > 8u) {
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             }
             page_fault_error = UINT32_MAX;
-            status = xxemul_x86_read_operand_tracked(emulator, &instruction, &instruction.opcode[0], next_ip, &left, &page_fault_error);
+            status = xxemul_x86_read_operand_tracked(emulator, instruction, &instruction->opcode[0], next_ip, &left, &page_fault_error);
             if (status != XXEMUL_STATUS_OK) {
                 status = xxemul_x86_dos_page_fault(emulator, status, page_fault_error, current_ip, &next_ip);
                 break;
             }
             saved_cf = emulator->x86.flags & XXEMUL_X86_FLAG_CF;
             page_fault_error = UINT32_MAX;
-            if (instruction.name_id == CDISASM_X86_NAME_INC) {
+            if (instruction->name_id == CDISASM_X86_NAME_INC) {
                 right = (left + UINT64_C(1)) & xxemul_mask_for_size(size);
-                status = xxemul_x86_write_operand_tracked(emulator, &instruction, &instruction.opcode[0], next_ip, right, &page_fault_error);
+                status = xxemul_x86_write_operand_tracked(emulator, instruction, &instruction->opcode[0], next_ip, right, &page_fault_error);
                 if (status == XXEMUL_STATUS_OK) {
                     xxemul_x86_set_add_flags(emulator, left, 1u, right, size);
                 }
             } else {
                 right = (left - UINT64_C(1)) & xxemul_mask_for_size(size);
-                status = xxemul_x86_write_operand_tracked(emulator, &instruction, &instruction.opcode[0], next_ip, right, &page_fault_error);
+                status = xxemul_x86_write_operand_tracked(emulator, instruction, &instruction->opcode[0], next_ip, right, &page_fault_error);
                 if (status == XXEMUL_STATUS_OK) {
                     xxemul_x86_set_sub_flags(emulator, left, 1u, right, size);
                 }
@@ -7464,36 +7610,36 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             status = xxemul_x86_dos_page_fault(emulator, status, page_fault_error, current_ip, &next_ip);
             break;
         case CDISASM_X86_NAME_PUSH:
-            if (instruction.operand_count < 1u) {
+            if (instruction->operand_count < 1u) {
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             }
             size = xxemul_x86_mode_size(emulator);
-            if ((instruction.opcode_flags & CDISASM_PREFIX_OPERAND_SIZE) != 0u) size = size == 2u ? 4u : 2u;
+            if ((instruction->opcode_flags & CDISASM_PREFIX_OPERAND_SIZE) != 0u) size = size == 2u ? 4u : 2u;
             page_fault_error = UINT32_MAX;
-            status = xxemul_x86_read_operand_tracked(emulator, &instruction, &instruction.opcode[0], next_ip, &right, &page_fault_error);
+            status = xxemul_x86_read_operand_tracked(emulator, instruction, &instruction->opcode[0], next_ip, &right, &page_fault_error);
             if (status == XXEMUL_STATUS_OK) {
                 status = xxemul_x86_push_width_tracked(emulator, right, size, &page_fault_error);
             }
             status = xxemul_x86_dos_page_fault(emulator, status, page_fault_error, current_ip, &next_ip);
             break;
         case CDISASM_X86_NAME_POP:
-            if (instruction.operand_count < 1u) {
+            if (instruction->operand_count < 1u) {
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             }
             size = xxemul_x86_mode_size(emulator);
-            if ((instruction.opcode_flags & CDISASM_PREFIX_OPERAND_SIZE) != 0u) size = size == 2u ? 4u : 2u;
+            if ((instruction->opcode_flags & CDISASM_PREFIX_OPERAND_SIZE) != 0u) size = size == 2u ? 4u : 2u;
             original_sp = emulator->x86.gpr[XXEMUL_X86_RSP];
             page_fault_error = UINT32_MAX;
             status = xxemul_x86_pop_width_tracked(emulator, &right, size, &page_fault_error);
             if (status == XXEMUL_STATUS_OK) {
-                status = xxemul_x86_write_operand_tracked(emulator, &instruction, &instruction.opcode[0], next_ip, right, &page_fault_error);
+                status = xxemul_x86_write_operand_tracked(emulator, instruction, &instruction->opcode[0], next_ip, right, &page_fault_error);
             }
             status = xxemul_x86_dos_stack_fault(emulator, status, page_fault_error, original_sp, current_ip, &next_ip);
             break;
         case CDISASM_X86_NAME_CALL:
         case CDISASM_X86_NAME_CALL_NEAR:
             page_fault_error = UINT32_MAX;
-            status = xxemul_x86_branch_target_tracked(emulator, &instruction, next_ip, &target, &page_fault_error);
+            status = xxemul_x86_branch_target_tracked(emulator, instruction, next_ip, &target, &page_fault_error);
             if (status == XXEMUL_STATUS_OK) {
                 status = xxemul_x86_push_width_tracked(emulator, next_ip, xxemul_x86_mode_size(emulator), &page_fault_error);
             }
@@ -7504,17 +7650,17 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             break;
         case CDISASM_X86_NAME_CALL_FAR:
         case CDISASM_X86_NAME_JMP_FAR:
-            if (instruction.operand_count == 1u && instruction.opcode[0].type == CDISASM_OPERAND_MEMORY &&
-                (instruction.opcode[0].size == 4u || instruction.opcode[0].size == 6u)) {
-                size = (uint8_t)(instruction.opcode[0].size - 2u);
-                status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[0], next_ip, &right);
-            } else if (instruction.operand_count == 2u && instruction.opcode[0].type == CDISASM_OPERAND_IMMEDIATE &&
-                       instruction.opcode[1].type == CDISASM_OPERAND_IMMEDIATE && (instruction.opcode[0].size == 2u || instruction.opcode[0].size == 4u) &&
-                       instruction.opcode[1].size == 2u) {
+            if (instruction->operand_count == 1u && instruction->opcode[0].type == CDISASM_OPERAND_MEMORY &&
+                (instruction->opcode[0].size == 4u || instruction->opcode[0].size == 6u)) {
+                size = (uint8_t)(instruction->opcode[0].size - 2u);
+                status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[0], next_ip, &right);
+            } else if (instruction->operand_count == 2u && instruction->opcode[0].type == CDISASM_OPERAND_IMMEDIATE &&
+                       instruction->opcode[1].type == CDISASM_OPERAND_IMMEDIATE && (instruction->opcode[0].size == 2u || instruction->opcode[0].size == 4u) &&
+                       instruction->opcode[1].size == 2u) {
                 /* cdisasm represents an immediate far pointer as offset,
                  * then selector, with operand-size overrides already applied. */
-                size = instruction.opcode[0].size;
-                right = (instruction.opcode[0].imm & xxemul_mask_for_size(size)) | ((instruction.opcode[1].imm & UINT64_C(0xffff)) << (size * 8u));
+                size = instruction->opcode[0].size;
+                right = (instruction->opcode[0].imm & xxemul_mask_for_size(size)) | ((instruction->opcode[1].imm & UINT64_C(0xffff)) << (size * 8u));
                 status = XXEMUL_STATUS_OK;
             } else {
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
@@ -7532,17 +7678,17 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 if (status != XXEMUL_STATUS_OK) return status;
                 type = descriptor[5] & 0x1fu;
                 if (type == 9u || type == 11u) {
-                    if (instruction.name_id != CDISASM_X86_NAME_JMP_FAR) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                    if (instruction->name_id != CDISASM_X86_NAME_JMP_FAR) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
                     status = xxemul_x86_dos_task_jump(emulator, (uint16_t)right, (uint32_t)next_ip, &next_ip);
                     break;
                 }
                 if (type == 4u || type == 12u) {
-                    status = xxemul_x86_dos_call_gate(emulator, descriptor, (uint16_t)right, instruction.name_id == CDISASM_X86_NAME_CALL_FAR, (uint32_t)next_ip, &next_ip);
+                    status = xxemul_x86_dos_call_gate(emulator, descriptor, (uint16_t)right, instruction->name_id == CDISASM_X86_NAME_CALL_FAR, (uint32_t)next_ip, &next_ip);
                     break;
                 }
             }
             original_sp = emulator->x86.gpr[XXEMUL_X86_RSP];
-            if (instruction.name_id == CDISASM_X86_NAME_CALL_FAR) {
+            if (instruction->name_id == CDISASM_X86_NAME_CALL_FAR) {
                 /* Validate the target descriptor before the return address is
                  * pushed, and undo the pushes when a later step faults, so a
                  * restarted far CALL never pushes CS:IP twice. */
@@ -7571,11 +7717,11 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             original_sp = emulator->x86.gpr[XXEMUL_X86_RSP];
             target = 0u;
             size = xxemul_x86_mode_size(emulator);
-            if ((instruction.opcode_flags & CDISASM_PREFIX_OPERAND_SIZE) != 0u && emulator->mode != XXEMUL_MODE_X86_64) size = size == 2u ? 4u : 2u;
+            if ((instruction->opcode_flags & CDISASM_PREFIX_OPERAND_SIZE) != 0u && emulator->mode != XXEMUL_MODE_X86_64) size = size == 2u ? 4u : 2u;
             page_fault_error = UINT32_MAX;
-            if (instruction.operand_count != 0u) status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[0], next_ip, &discard);
+            if (instruction->operand_count != 0u) status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[0], next_ip, &discard);
             if (status == XXEMUL_STATUS_OK) status = xxemul_x86_pop_width_tracked(emulator, &target, size, &page_fault_error);
-            if (status == XXEMUL_STATUS_OK && instruction.name_id == CDISASM_X86_NAME_RETF) {
+            if (status == XXEMUL_STATUS_OK && instruction->name_id == CDISASM_X86_NAME_RETF) {
                 status = xxemul_x86_pop_width_tracked(emulator, &right, size, &page_fault_error);
 #if XXEMUL_ENABLE_MSDOS
                 if (status == XXEMUL_STATUS_OK && emulator->dos_mode && (emulator->dos_cr0 & 1u) != 0u && (right & 3u) > (emulator->x86.segment[XXEMUL_X86_CS] & 3u)) {
@@ -7602,7 +7748,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         }
         case CDISASM_X86_NAME_JMP:
             page_fault_error = UINT32_MAX;
-            status = xxemul_x86_branch_target_tracked(emulator, &instruction, next_ip, &target, &page_fault_error);
+            status = xxemul_x86_branch_target_tracked(emulator, instruction, next_ip, &target, &page_fault_error);
             if (status == XXEMUL_STATUS_OK) {
                 next_ip = target & xxemul_x86_address_mask(emulator);
             }
@@ -7615,17 +7761,17 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             uint64_t count_mask;
             uint64_t count;
             int take;
-            if ((instruction.opcode_flags & CDISASM_PREFIX_ADDRESS_SIZE) != 0u) count_size = count_size == 2u ? 4u : count_size == 4u ? 2u : 4u;
+            if ((instruction->opcode_flags & CDISASM_PREFIX_ADDRESS_SIZE) != 0u) count_size = count_size == 2u ? 4u : count_size == 4u ? 2u : 4u;
             count_mask = xxemul_mask_for_size(count_size);
             count = (emulator->x86.gpr[XXEMUL_X86_RCX] - 1u) & count_mask;
             if (emulator->mode == XXEMUL_MODE_X86_64 && count_size == 4u) emulator->x86.gpr[XXEMUL_X86_RCX] = count;
             else emulator->x86.gpr[XXEMUL_X86_RCX] = (emulator->x86.gpr[XXEMUL_X86_RCX] & ~count_mask) | count;
             take = count != 0u;
-            if (instruction.name_id == CDISASM_X86_NAME_LOOPE) take = take && (emulator->x86.flags & XXEMUL_X86_FLAG_ZF) != 0u;
-            if (instruction.name_id == CDISASM_X86_NAME_LOOPNE) take = take && (emulator->x86.flags & XXEMUL_X86_FLAG_ZF) == 0u;
+            if (instruction->name_id == CDISASM_X86_NAME_LOOPE) take = take && (emulator->x86.flags & XXEMUL_X86_FLAG_ZF) != 0u;
+            if (instruction->name_id == CDISASM_X86_NAME_LOOPNE) take = take && (emulator->x86.flags & XXEMUL_X86_FLAG_ZF) == 0u;
             status = XXEMUL_STATUS_OK;
             if (take) {
-                status = xxemul_x86_branch_target(emulator, &instruction, next_ip, &target);
+                status = xxemul_x86_branch_target(emulator, instruction, next_ip, &target);
                 if (status == XXEMUL_STATUS_OK) next_ip = target & xxemul_x86_address_mask(emulator);
             }
         } break;
@@ -7645,10 +7791,10 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_SETO:
         case CDISASM_X86_NAME_SETP:
         case CDISASM_X86_NAME_SETS:
-            if (instruction.operand_count < 1u || instruction.opcode[0].size != 1u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            condition = xxemul_x86_branch_condition(emulator, instruction.name_id);
+            if (instruction->operand_count < 1u || instruction->opcode[0].size != 1u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            condition = xxemul_x86_branch_condition(emulator, instruction->name_id);
             if (condition < 0) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            status = xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, condition != 0 ? 1u : 0u);
+            status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, condition != 0 ? 1u : 0u);
             break;
         case CDISASM_X86_NAME_CMOVA:
         case CDISASM_X86_NAME_CMOVAE:
@@ -7666,31 +7812,31 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_CMOVO:
         case CDISASM_X86_NAME_CMOVP:
         case CDISASM_X86_NAME_CMOVS:
-            if (instruction.operand_count < 2u || instruction.opcode[0].type != CDISASM_OPERAND_REGISTER) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            status = xxemul_x86_read_operand(emulator, &instruction, &instruction.opcode[1], next_ip, &right);
+            if (instruction->operand_count < 2u || instruction->opcode[0].type != CDISASM_OPERAND_REGISTER) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[1], next_ip, &right);
             if (status != XXEMUL_STATUS_OK) return status;
-            condition = xxemul_x86_branch_condition(emulator, instruction.name_id);
+            condition = xxemul_x86_branch_condition(emulator, instruction->name_id);
             if (condition < 0) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            status = condition != 0 ? xxemul_x86_write_operand(emulator, &instruction, &instruction.opcode[0], next_ip, right) : XXEMUL_STATUS_OK;
+            status = condition != 0 ? xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, right) : XXEMUL_STATUS_OK;
             break;
         case CDISASM_X86_NAME_JCXZ:
         case CDISASM_X86_NAME_JECXZ:
         case CDISASM_X86_NAME_JRCXZ:
-            size = instruction.name_id == CDISASM_X86_NAME_JCXZ ? 2u : instruction.name_id == CDISASM_X86_NAME_JECXZ ? 4u : 8u;
+            size = instruction->name_id == CDISASM_X86_NAME_JCXZ ? 2u : instruction->name_id == CDISASM_X86_NAME_JECXZ ? 4u : 8u;
             status = XXEMUL_STATUS_OK;
             if ((emulator->x86.gpr[XXEMUL_X86_RCX] & xxemul_mask_for_size(size)) == 0u) {
-                status = xxemul_x86_branch_target(emulator, &instruction, next_ip, &target);
+                status = xxemul_x86_branch_target(emulator, instruction, next_ip, &target);
                 if (status == XXEMUL_STATUS_OK) next_ip = target & xxemul_x86_address_mask(emulator);
             }
             break;
         default:
-            condition = xxemul_x86_branch_condition(emulator, instruction.name_id);
+            condition = xxemul_x86_branch_condition(emulator, instruction->name_id);
             if (condition < 0) {
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             }
             status = XXEMUL_STATUS_OK;
             if (condition != 0) {
-                status = xxemul_x86_branch_target(emulator, &instruction, next_ip, &target);
+                status = xxemul_x86_branch_target(emulator, instruction, next_ip, &target);
                 if (status == XXEMUL_STATUS_OK) {
                     next_ip = target & xxemul_x86_address_mask(emulator);
                 }
@@ -7699,7 +7845,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
     }
 
 instruction_complete:
-    if (numeric_x87 && status == XXEMUL_STATUS_OK && next_ip == ((current_ip + instruction.opcode_size) & xxemul_x86_address_mask(emulator)))
+    if (numeric_x87 && status == XXEMUL_STATUS_OK && next_ip == ((current_ip + instruction->opcode_size) & xxemul_x86_address_mask(emulator)))
         xxemul_x87_commit_numeric(emulator);
     if (status == XXEMUL_STATUS_OK || status == XXEMUL_STATUS_HALTED || status == XXEMUL_STATUS_BREAKPOINT) {
         ++emulator->x86_tsc;
@@ -7716,12 +7862,12 @@ instruction_complete:
 #if XXEMUL_ENABLE_MSDOS
     /* TF is sampled at instruction entry. A write to SS suppresses the
      * boundary trap while the caller can still be updating its stack. */
-    int writes_ss = (instruction.name_id == CDISASM_X86_NAME_MOV || instruction.name_id == CDISASM_X86_NAME_POP) &&
-                    instruction.opcode[0].type == CDISASM_OPERAND_REGISTER && instruction.opcode[0].reg == CDISASM_X86_REG_SS;
-    int changes_flags = instruction.name_id == CDISASM_X86_NAME_POPF || instruction.name_id == CDISASM_X86_NAME_POPFD;
+    int writes_ss = (instruction->name_id == CDISASM_X86_NAME_MOV || instruction->name_id == CDISASM_X86_NAME_POP) &&
+                    instruction->opcode[0].type == CDISASM_OPERAND_REGISTER && instruction->opcode[0].reg == CDISASM_X86_REG_SS;
+    int changes_flags = instruction->name_id == CDISASM_X86_NAME_POPF || instruction->name_id == CDISASM_X86_NAME_POPFD;
     if (status == XXEMUL_STATUS_OK && emulator->dos_mode && single_step && !writes_ss &&
         ((emulator->x86.flags & XXEMUL_X86_FLAG_TF) != 0u || changes_flags) &&
-        instruction.name_id != CDISASM_X86_NAME_IRET && instruction.name_id != CDISASM_X86_NAME_IRETD) {
+        instruction->name_id != CDISASM_X86_NAME_IRET && instruction->name_id != CDISASM_X86_NAME_IRETD) {
         uint64_t int1_offset = 0u, int1_segment = 0u;
         int int1_installed;
         if ((emulator->dos_cr0 & 1u) != 0u) {
@@ -7750,7 +7896,7 @@ instruction_complete:
                 }
             } else {
                 /* The instruction has completed: a failed trap delivery must
-                 * not be turned into a restartable #PF of that instruction. */
+                 * not be turned into a restartable #PF of that instruction-> */
                 emulator->dos_pending_page_fault_error = UINT32_MAX;
             }
         }

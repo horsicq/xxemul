@@ -140,6 +140,7 @@ static void win_dll_discard(xxemul_windows *process,size_t slot)
     if(allocation)allocation->active=0u;
     module->ldr_name=0u;module->ldr_name_capacity=0u;
     module->live=0u;module->initialized=0u;module->initializing=0u;module->references=0u;
+    ++process->module_lifecycle_generation;
     (void)win_loader_lists(process);
 }
 static void win_dll_rollback(xxemul_windows *process,size_t slot)
@@ -305,6 +306,7 @@ static uint64_t win_dll_load(xxemul_windows *process,const char *name,uint32_t f
     /* Preserve the DLL's own instruction set, independently of its caller. */
     if(entry && mapped->arch==XXEMUL_ARCH_ARM && mapped->mode==XXEMUL_MODE_ARM_T32)module->entry_rva|=1u;
     module->data_only=(uint8_t)(flags&1u);module->initialized=module->data_only;
+    ++process->module_lifecycle_generation;
     /* A DLL built without DllMain can still export executable code. */
     if (!module->data_only) {
         for (i=0; i<section_count; ++i) {
@@ -373,6 +375,7 @@ static uint64_t win_dll_load(xxemul_windows *process,const char *name,uint32_t f
             if(!terminated){if(win_trace_enabled())fprintf(stderr,"[xxemul native] %s import descriptors unterminated\n",module->name);goto module_failed;}
         }
         module->init_order=++process->dll_sequence;
+        ++process->module_lifecycle_generation;
     }
     if(!win_loader_lists(process)){if(win_trace_enabled())fprintf(stderr,"[xxemul native] %s loader lists failed\n",module->name);goto module_failed;}
     free(raw);return base;

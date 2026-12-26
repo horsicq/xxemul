@@ -7,7 +7,7 @@
  * WaitForSingleObjectEx(TRUE)) and the port has data. The wait then returns
  * WAIT_IO_COMPLETION, exactly as Windows delivers an overlapped ReadFileEx. */
 
-_Static_assert(WIN_APC_RETURN_OFFSET == WIN_IMAGE_LIST_READ_RETURN_OFFSET + WIN_THUNK_STRIDE &&
+_Static_assert(WIN_APC_RETURN_OFFSET > WIN_IMAGE_LIST_READ_RETURN_OFFSET &&
                    (WIN_APC_RETURN_OFFSET & (WIN_THUNK_STRIDE - 1u)) == 0u,
                "APC completion callback must have a private runtime return slot");
 

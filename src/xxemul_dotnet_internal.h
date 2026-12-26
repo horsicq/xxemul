@@ -5,6 +5,10 @@
 
 #include "xxemul/xxemul_dotnet.h"
 
+#include "xxemul/xxemul_dotnet_runtime.h"
+xxemul_status xxemul_dotnet_debug_console_call(void *context, xxemul_dotnet_vm *vm, const xxemul_dotnet_method_info *method,
+                                               const xxemul_dotnet_value *arguments, size_t count, xxemul_dotnet_value *result);
+
 /* element_type uses the ECMA-335 ELEMENT_TYPE_* byte values. */
 typedef struct xxemul_dotnet_type {
     uint8_t element_type, array_element_type;

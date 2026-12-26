@@ -20,7 +20,7 @@ static void win_dll_event(win_dll_frame *frame, xxemul_windows *process, size_t 
     frame->callback_index = 0u;
     frame->phase = 0u;
     frame->notifying = 1u;
-    if (slot < WIN_MAX_MODULES && reason == 1u) process->modules[slot].initializing = 1u;
+    if (slot < WIN_MAX_MODULES && reason == 1u) { process->modules[slot].initializing = 1u; ++process->module_lifecycle_generation; }
 }
 
 static xxemul_status win_dll_invoke(xxemul_windows *process, win_dll_frame *frame, uint64_t address,
@@ -100,6 +100,7 @@ static xxemul_status win_dll_continue(xxemul_windows *process, int returned, xxe
                 /* A TLS callback is VOID; only DllMain can reject attachment. */
                 module->initializing = 0u;
                 module->initialized = 1u; /* Failed entry still receives rollback detach. */
+                ++process->module_lifecycle_generation;
                 frame->failed = 1u;
                 frame->unload_mask |= win_dll_dependencies_release(process, frame->root_slot);
                 frame->notifying = 0u;
@@ -127,10 +128,11 @@ static xxemul_status win_dll_continue(xxemul_windows *process, int returned, xxe
             }
             frame->notifying = 0u;
             if (!module) frame->main_pending = 0u;
-            else if (frame->reason == 1u) { module->initializing = 0u; module->initialized = 1u; }
+            else if (frame->reason == 1u) { module->initializing = 0u; module->initialized = 1u; ++process->module_lifecycle_generation; }
             else if (frame->reason == 0u) {
                 frame->unload_mask &= ~(UINT32_C(1) << frame->current_slot);
                 module->initialized = 0u;
+                ++process->module_lifecycle_generation;
                 if (!frame->exiting) win_dll_discard(process, frame->current_slot);
             } else frame->notify_mask &= ~(UINT32_C(1) << frame->current_slot);
         }
@@ -274,9 +276,25 @@ static int win_dll_uninitialized(xxemul_windows *process, size_t *slot)
 {
     size_t i;
     if (process->dll_exiting) return 0;
+    /* The scan predicate depends only on module lifecycle fields (real, live,
+     * initialized, initializing, init_order) and dll_exiting; every write to
+     * any of those bumps module_lifecycle_generation, so a matching generation
+     * guarantees the first match (or absence of one) is unchanged. This turns
+     * the per-step O(module_count) scan into two compares in steady state. */
+    if (process->dll_scan_generation == process->module_lifecycle_generation) {
+        if (!process->dll_scan_slot) return 0;
+        *slot = process->dll_scan_slot - 1u;
+        return 1;
+    }
+    process->dll_scan_generation = process->module_lifecycle_generation;
+    process->dll_scan_slot = 0u;
     for (i = 0u; i < process->module_count; ++i) {
         win_module *module = &process->modules[i];
-        if (module->real && module->live && !module->initialized && !module->initializing && module->init_order) { *slot = i; return 1; }
+        if (module->real && module->live && !module->initialized && !module->initializing && module->init_order) {
+            *slot = i;
+            process->dll_scan_slot = i + 1u;
+            return 1;
+        }
     }
     return 0;
 }
@@ -402,6 +420,7 @@ static xxemul_status win_dll_exit(xxemul_windows *process, uint32_t code, xxemul
     frame->reason = 0u;
     frame->main_pending = (uint8_t)(process->tls_started && process->main_tls.callbacks != 0u);
     process->dll_exiting = 1u;
+    ++process->module_lifecycle_generation;
     for (i = 0u; i < process->module_count; ++i) if (process->modules[i].real && process->modules[i].live) {
         process->modules[i].references = 0u;
         frame->unload_mask |= UINT32_C(1) << i;

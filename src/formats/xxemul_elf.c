@@ -2244,6 +2244,25 @@ xxemul_status xxemul_elf_primary_select_function(xxemul *emulator, const char *n
     return XXEMUL_STATUS_ADDRESS_FAULT;
 }
 
+xxemul_status xxemul_elf_primary_launch_args(xxemul *emulator, int *argc, const char *const **argv,
+                                              const char **storage, size_t capacity, uint64_t *selected)
+{
+    xxemul_status status;
+    const char *const *args;
+    if (!emulator || !selected || !argc || *argc < 0 || !argv || (*argc && !*argv)) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    *selected = 0;
+    args = *argv;
+    if (!emulator->elf_primary || *argc < 2 || !args[1] || strncmp(args[1], "--export=", 9)) return XXEMUL_STATUS_OK;
+    if (!args[1][9] || *argc > 129 || !storage || capacity < (size_t)*argc) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    status = xxemul_elf_primary_select_function(emulator, args[1] + 9, selected);
+    if (status != XXEMUL_STATUS_OK) return status;
+    storage[0] = args[0];
+    for (int i = 2; i < *argc; ++i) storage[i - 1] = args[i];
+    storage[--*argc] = NULL;
+    *argv = storage;
+    return XXEMUL_STATUS_OK;
+}
+
 int xxemul_elf_primary_function_pending(const xxemul *emulator)
 {
     const xxemul_elf_shared *module = emulator ? emulator->elf_primary : NULL;
