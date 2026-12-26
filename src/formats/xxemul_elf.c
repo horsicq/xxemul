@@ -1662,7 +1662,7 @@ const xxemul_elf_shared_info *xxemul_elf_shared_get_info(const xxemul_elf_shared
     return module ? &module->info : NULL;
 }
 typedef struct elf_export_name {
-    uint64_t address, function_size;
+    uint64_t address, symbol_size;
     uint32_t name, ordinal;
     int thumb;
 } elf_export_name;
@@ -1725,7 +1725,7 @@ static void elf_add_opd_code(xxemul_elf_names *names, const xx_elf *elf, const u
         elf_export_name *alias = &names->entries[names->count++];
         *alias = alias[-1];
         alias->address = pc;
-        alias->function_size = length <= ph->file_size - delta ? length : 0;
+        alias->symbol_size = length <= ph->file_size - delta ? length : 0;
         alias->ordinal |= 1u << 28; /* Prefer a directly named code function. */
         return;
     }
@@ -1783,9 +1783,12 @@ static void elf_index_static(xxemul *cpu, xx_elf *elf, const uint8_t *image, siz
         record->address = address;
         record->name = s->name_offset;
         record->thumb = thumb;
-        record->function_size = s->type == 2 && (section->flags & 4u) && s->size <= section->size - (value - section->address) &&
-                                s->size <= cpu->region_size - (address - cpu->region_address) &&
-                                (!module || shared_mapped(module, value, s->size, 1)) ? s->size : 0;
+        /* Only a declared object or code extent can describe an interior
+         * address. Assembly labels remain exact even in allocated sections. */
+        int sized = s->type == 1 || (s->type == 2 && (section->flags & 4u));
+        record->symbol_size = sized && s->size && s->size <= section->size - (value - section->address) &&
+                              s->size <= cpu->region_size - (address - cpu->region_address) &&
+                              (!module || shared_mapped(module, value, s->size, s->type == 2)) ? s->size : 0;
         /* Prefer named functions/objects to labels and global to local aliases. */
         record->ordinal = (s->type ? 0u : 1u << 30) | (s->binding ? 0u : 1u << 29) | (uint32_t)s->index;
         if (section == opd && s->type == 2 && !(value & 7u) && names->count < capacity) {
@@ -1841,7 +1844,8 @@ static void elf_index_exports(xxemul *cpu, xxemul_elf_shared *module, int take_s
             record = names->entries + names->count++;
             record->address = module->info.load_bias + value;
             record->thumb = module->info.machine == 40 && type == 2 && (symbol->value & 1u);
-            record->function_size = type == 2 && symbol->size && shared_mapped(module, value, symbol->size, 1) ? symbol->size : 0;
+            record->symbol_size = (type == 1 || type == 2) && symbol->size &&
+                                  shared_mapped(module, value, symbol->size, type == 2) ? symbol->size : 0;
             record->name = symbol->name;
             record->ordinal = i;
         }
@@ -1892,7 +1896,7 @@ const char *xxemul_elf_lookup_symbol(const xxemul *emulator, uint64_t address, u
                 uint64_t delta = (record->thumb ? address & ~UINT64_C(1) : address) - base;
                 /* A later table can have an exact local name inside an
                  * exported function. Keep the nearest match until then. */
-                if ((!delta || delta < record->function_size) && (!match || delta < *offset)) {
+                if ((!delta || delta < record->symbol_size) && (!match || delta < *offset)) {
                     if (dependency) *dependency = names->dependency[0] ? names->dependency : NULL;
                     *offset = delta;
                     match = names->strings + record->name;

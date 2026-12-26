@@ -97,12 +97,12 @@ XXEMUL_API xxemul_status xxemul_elf_primary_find_export(const xxemul *emulator, 
 /** Look up a static executable symbol or a dynamic export in the image
  * or a linked guest library.
  * With offset, also resolve addresses within the declared extent of a
- * function. The name is borrowed until destruction. NULL means no match. */
+ * function or data object. The name is borrowed until destruction. NULL means no match. */
 XXEMUL_API const char *xxemul_elf_symbol_at(const xxemul *emulator, uint64_t address, uint64_t *offset);
 /** As above, also returning the borrowed DT_NEEDED name for linked
  * library symbols, or NULL for a primary image or no match. */
 XXEMUL_API const char *xxemul_elf_lookup_symbol(const xxemul *emulator, uint64_t address, uint64_t *offset, const char **dependency);
-/** Format library!function+offset where available. The result is either
+/** Format library!symbol+offset where available. The result is either
  * buffer, a borrowed name if formatting is unnecessary or does not fit,
  * or NULL when the address has no associated symbol. */
 XXEMUL_API const char *xxemul_elf_describe_symbol(const xxemul *emulator, uint64_t address, char *buffer, size_t capacity);

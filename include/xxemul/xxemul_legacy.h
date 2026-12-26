@@ -8,6 +8,10 @@
 extern "C" {
 #endif
 
+/* MS-DOS only. Return buffer with the built-in timer routine and
+ * displacement, or NULL if the address or current handler does not match. */
+XXEMUL_API const char *xxemul_dos_timer_label(const xxemul *emulator, uint64_t address, char *buffer, size_t capacity);
+
 /* Check the Amiga Hunk segment table, bodies and relocations without
  * allocating guest memory. read_at returns nonzero on a complete read. */
 XXEMUL_API int xxemul_probe_hunk_layout(uint64_t size, int (*read_at)(void *, uint64_t, void *, size_t), void *context);

@@ -4,6 +4,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include <xxemul/xxemul_legacy.h>
 #include "xxemul_internal.h"
 #include "xxemul_dos_files.h"
 
@@ -205,6 +206,17 @@ int xxemul_bios_timer_is_default(const xxemul *emulator)
            /* A virtual default-BIOS service cannot silently skip a guest INT1C
             * callback. Such requests remain pending until real-mode delivery. */
            memcmp(emulator->region_data + 0x1cu * 4u, user_vector, sizeof(user_vector)) == 0 && emulator->region_data[XXEMUL_BIOS_USER_TIMER_PHYSICAL] == 0xcfu;
+}
+
+const char *xxemul_dos_timer_label(const xxemul *emulator, uint64_t address, char *buffer, size_t capacity)
+{
+    if (!buffer || !capacity || address < XXEMUL_BIOS_TIMER_PHYSICAL || address > XXEMUL_BIOS_USER_TIMER_PHYSICAL) return NULL;
+    unsigned offset = (unsigned)(address - XXEMUL_BIOS_TIMER_PHYSICAL);
+    int user = address == XXEMUL_BIOS_USER_TIMER_PHYSICAL;
+    if ((!user && offset >= sizeof(bios_timer_code)) || !xxemul_bios_timer_is_default(emulator)) return NULL;
+    int n = user ? snprintf(buffer, capacity, "BIOS!INT1C") :
+            offset ? snprintf(buffer, capacity, "BIOS!INT08+0x%X", offset) : snprintf(buffer, capacity, "BIOS!INT08");
+    return n >= 0 && (size_t)n < capacity ? buffer : NULL;
 }
 
 static uint32_t bios_ticks(const xxemul *emulator)
