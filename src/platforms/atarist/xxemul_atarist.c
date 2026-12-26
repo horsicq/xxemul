@@ -1,5 +1,6 @@
 /* Atari ST GEMDOS programs. Guest addresses are offsets in a flat 4 MiB TPA. */
 #include "xxemul_internal.h"
+#include <xxemul/xxemul_atarist.h>
 #include <string.h>
 
 enum { BASEPAGE = 0x10000, TEXT = BASEPAGE + 256, TOP = 0x400000 };
@@ -32,19 +33,28 @@ static int relocate(uint8_t *text, uint32_t length, const uint8_t *p, size_t rem
     remaining -= 4;
     for (;;) {
         if ((offset & 1) || offset > length || length - offset < 4) return 0;
-        put32(text + offset, get32(text + offset) + TEXT);
-        /* Escape bytes advance without patching. */
+        if (text) put32(text + offset, get32(text + offset) + TEXT);
+        /* A delta of 1 contributes 254 bytes, but does not patch a word.
+         * Check the total distance, since 1,2 denotes a valid 256-byte gap. */
+        const uint32_t previous = offset;
+        if (!remaining) return 0;
+        if (!*p) return 1;
         while (remaining && *p == 1) {
+            if (length - offset < 254) return 0;
             offset += 254;
-            if (offset >= length) return 0;
             ++p;
             --remaining;
         }
-        if (!remaining) return 0;
-        if (!*p) return 1;
+        if (!remaining || !*p || *p > length - offset) return 0;
         offset += *p++;
         --remaining;
+        if (offset - previous < 4) return 0;
     }
+}
+
+int xxemul_atari_relocations_valid(uint32_t length, const void *stream, size_t size)
+{
+    return stream && relocate(NULL, length, (const uint8_t *)stream, size);
 }
 
 xxemul *xxemul_load_atarist(const uint8_t *image, size_t size, xxemul_status *status)

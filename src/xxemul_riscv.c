@@ -437,7 +437,9 @@ size_t xxemul_riscv_format_current(xxemul *e, char *buffer, size_t size)
 static xxemul_status rv_atomic(xxemul *e, xxemul_riscv_state *r, uint32_t w, unsigned bits, uint64_t *result)
 {
     const unsigned funct5 = rv_field(w, 31, 27), size = bits / 8;
-    const uint64_t address = r->x[rv_field(w, 19, 15)], source = rv_sext(r->x[rv_field(w, 24, 20)], bits);
+    const uint64_t base = r->x[rv_field(w, 19, 15)];
+    const uint64_t address = e->mode == XXEMUL_MODE_RISCV32 ? (uint32_t)base : base;
+    const uint64_t source = rv_sext(r->x[rv_field(w, 24, 20)], bits);
     const uint64_t mask = bits == 64 ? UINT64_MAX : UINT32_MAX;
     uint64_t old, value;
     xxemul_status status;
@@ -492,8 +494,10 @@ xxemul_status xxemul_riscv_step(xxemul *e, xxemul_step_info *info)
         info->size = (uint8_t)size;
         info->instruction_id = w & 0x7f;
     }
-    a = r->x[rv_field(w, 19, 15)];
-    b = r->x[rv_field(w, 24, 20)];
+    /* Linux startup and externally supplied registers can contain
+     * zero-extended RV32 pointers. Compare operands at guest XLEN. */
+    a = rv_sext(r->x[rv_field(w, 19, 15)], bits);
+    b = rv_sext(r->x[rv_field(w, 24, 20)], bits);
     next = pc + size;
 #define RV_UNSUPPORTED return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION
 #define RV_ADDRESS(x) (wide ? (x) : (uint64_t)(uint32_t)(x))

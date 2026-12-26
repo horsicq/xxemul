@@ -404,6 +404,7 @@ struct xxemul {
     xxemul_linux_process *linux_process;
     xxemul_darwin *darwin;
     uint32_t macho_cpu_subtype;
+    xxemul_image_format standalone_macho;
     xxemul_os2 *os2;
     int os2_lx_descriptor_reservation;
     xxemul_win16 *win16;

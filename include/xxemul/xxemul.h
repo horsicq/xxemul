@@ -579,6 +579,10 @@ XXEMUL_API xxemul_status xxemul_display_render_text(const uint8_t *cells, uint32
 XXEMUL_API uint8_t xxemul_display_get_mode(const xxemul *emulator);
 
 XXEMUL_API xxemul_arch xxemul_get_arch(const xxemul *emulator);
+/* Inspect a thin header and its load commands without mapping guest memory.
+ * Checks the executable entry mapping, not instruction or import support. */
+XXEMUL_API int xxemul_probe_macho_entry(const void *prefix, size_t prefix_size, uint64_t file_size);
+
 /* Raw CPU subtype including capability bits from the loaded Mach-O slice.
  * Zero for other formats and CPU_SUBTYPE_ARM64_ALL. */
 XXEMUL_API uint32_t xxemul_get_macho_cpu_subtype(const xxemul *emulator);

@@ -56,6 +56,13 @@ static int shared_mips_flags_valid(uint32_t flags, unsigned width);
 static uint64_t shared_word(const uint8_t *p, unsigned width, int big);
 static xxemul *arm_link_executable(const uint8_t *image, size_t size, const char *path, uint64_t entry, xxemul_mode mode, xxemul_status *status);
 
+/* Both ELF paths require the complete first instruction in the file.
+ * A 32-bit instruction can start on a halfword boundary with RVC. */
+static int riscv_entry_backed(const uint8_t *code, uint64_t available)
+{
+    return available >= 2u && ((code[0] & 3u) != 3u || available >= 4u);
+}
+
 xxemul *xxemul_load_elf(xxemul_image_format format, const uint8_t *image, size_t image_size, xx_io_device *io, uint64_t image_base, const char *path, xxemul_status *status)
 {
     xx_elf elf;
@@ -245,7 +252,7 @@ xxemul *xxemul_load_elf(xxemul_image_format format, const uint8_t *image, size_t
             if (arch == XXEMUL_ARCH_RISCV) {
                 uint64_t delta = entry - program->virtual_address;
                 if (program->file_size > image_size - program->offset || delta >= program->file_size ||
-                    program->file_size - delta < 2u || ((image[program->offset + delta] & 3u) == 3u && program->file_size - delta < 4u))
+                    !riscv_entry_backed(image + program->offset + delta, program->file_size - delta))
                     goto done;
             }
             entry_mapped = 1;
@@ -423,6 +430,16 @@ static uint8_t *shared_mapped(xxemul_elf_shared *module, uint64_t address, uint6
     }
     return NULL;
 }
+/* RISC-V function pointers use even byte addresses. Check the first
+ * instruction again when calling a live initializer array entry. */
+static int shared_callable(xxemul_elf_shared *module, uint64_t address)
+{
+    if (module->info.arch != XXEMUL_ARCH_RISCV) return shared_mapped(module, address, 1, 1) != NULL;
+    if (address & 1u) return 0;
+    const uint8_t *code = shared_mapped(module, address, 2, 1);
+    return code && ((code[0] & 3u) != 3u || shared_mapped(module, address, 4, 1));
+}
+
 static void *shared_alloc(shared_input *input, size_t count, size_t size)
 {
     size_t bytes;
@@ -452,7 +469,7 @@ static int shared_page_size(size_t requested, size_t *rounded)
 }
 
 static int shared_headers(shared_input *input, uint64_t *dynamic_address, uint64_t *dynamic_size, uint64_t *section_offset, uint16_t *section_count,
-                          uint16_t *section_entry)
+                          uint16_t *section_entry, int primary)
 {
     xxemul_elf_shared *module = input->module;
     const uint8_t *data = input->data;
@@ -471,9 +488,11 @@ static int shared_headers(shared_input *input, uint64_t *dynamic_address, uint64
     module->info.machine = shared_u16(data + 18, module->big_endian);
     if (!xxemul_elf_machine_mode(module->info.machine, is64 ? XXEMUL_IMAGE_ELF64 : XXEMUL_IMAGE_ELF32, &entry, &module->info.arch, &module->info.mode))
         return shared_fail(input, XXEMUL_STATUS_UNSUPPORTED_IMAGE, "unsupported shared ELF machine %u", module->info.machine);
-    /* The shared loader has no RISC-V relocation or startup ABI yet. */
-    if (module->info.arch == XXEMUL_ARCH_RISCV)
-        return shared_fail(input, XXEMUL_STATUS_UNSUPPORTED_IMAGE, "unsupported shared RISC-V ELF");
+    /* RISC-V call setup belongs to the primary Linux process loader.
+     * Do not offer the separate host-driven shared library API. */
+    if (module->info.arch == XXEMUL_ARCH_RISCV &&
+        (!primary || (shared_u32(data + (is64 ? 48u : 36u), 0) & ~7u)))
+        return shared_fail(input, XXEMUL_STATUS_UNSUPPORTED_IMAGE, "expected a supported primary RISC-V ELF");
     if (module->info.machine == 8u) {
         if (!shared_mips_flags_valid(shared_u32(data + (is64 ? 48u : 36u), module->big_endian), module->width))
             return shared_fail(input, XXEMUL_STATUS_UNSUPPORTED_IMAGE, "unsupported MIPS shared ELF ISA or ABI flags");
@@ -558,6 +577,10 @@ static int shared_headers(shared_input *input, uint64_t *dynamic_address, uint64
         } else if (module->info.arch == XXEMUL_ARCH_ARM) {
             module->emulator->arm.pc = module->info.load_bias + first_exec;
             module->emulator->arm.sp = (module->info.image_address + total) & ~UINT64_C(15);
+        } else if (module->info.arch == XXEMUL_ARCH_RISCV) {
+#if XXEMUL_ENABLE_RISCV
+            xxemul_riscv_init(module->emulator, module->info.load_bias + first_exec, module->info.image_address + total);
+#endif
         } else if (is64) {
             module->emulator->mips64.pc = module->info.load_bias + first_exec;
             module->emulator->mips64.gpr[29] = (module->info.image_address + total) & ~UINT64_C(15);
@@ -1193,6 +1216,9 @@ static int shared_relocate_one(shared_input *input, const uint8_t *p, int rela)
     }
     if (!type || (module->info.machine == 183 && type == 256)) return 1;
     switch (module->info.machine) {
+        case 243: /* R_RISCV_RELATIVE, explicit addend and XLEN-sized pointer */
+            if (type == 3 && rela && !(offset & (width - 1u))) operation = 1;
+            break;
         case 62:
             switch (type) {
                 case 1: operation = 2; break;
@@ -1346,7 +1372,7 @@ static int shared_initializers(shared_input *input, const shared_dynamic *dynami
     if (!module->initializers) return 0;
     if (dynamic->init) {
         uint64_t code = module->info.machine == 40 ? dynamic->init & ~UINT64_C(1) : dynamic->init;
-        if (!shared_mapped(module, code, 1, 1) || dynamic->init > UINT64_MAX - module->info.load_bias)
+        if (!shared_callable(module, code) || dynamic->init > UINT64_MAX - module->info.load_bias)
             return shared_fail(input, XXEMUL_STATUS_INVALID_IMAGE, "DT_INIT is outside executable PT_LOAD");
         module->initializers[module->initializer_count++] = module->info.load_bias + dynamic->init;
     }
@@ -1354,7 +1380,7 @@ static int shared_initializers(shared_input *input, const shared_dynamic *dynami
         uint64_t address = shared_word(array + (size_t)i * module->width, module->width, module->big_endian);
         uint64_t code = module->info.machine == 40 ? address & ~UINT64_C(1) : address;
         if (!address || address == (module->width == 8 ? UINT64_MAX : UINT32_MAX)) continue;
-        if (code < module->info.load_bias || !shared_mapped(module, code - module->info.load_bias, 1, 1))
+        if (code < module->info.load_bias || !shared_callable(module, code - module->info.load_bias))
             return shared_fail(input, XXEMUL_STATUS_INVALID_IMAGE, "DT_INIT_ARRAY entry is outside executable PT_LOAD");
         module->initializers[module->initializer_count++] = address;
     }
@@ -1455,7 +1481,8 @@ enum {
     ELF_EXPLICIT_BIAS = 1u,
     ELF_PRIMARY_LIBRARY = 2u,
     ELF_FIXED_EXECUTABLE = 4u,
-    ELF_ARM_DEPENDENCIES = 8u
+    ELF_ARM_DEPENDENCIES = 8u,
+    ELF_PRIMARY_PIE = 16u
 };
 
 static xxemul_elf_shared *shared_create(const void *image, size_t image_size, const xxemul_elf_shared_config *config, xxemul_elf_result *result, unsigned flags)
@@ -1499,7 +1526,7 @@ static xxemul_elf_shared *shared_create(const void *image, size_t image_size, co
         shared_fail(&input, XXEMUL_STATUS_LIMIT_REACHED, "ELF input/metadata exceeds memory budget");
         goto failed;
     }
-    if (!shared_headers(&input, &dynamic_address, &dynamic_size, &section_offset, &section_count, &section_entry) ||
+    if (!shared_headers(&input, &dynamic_address, &dynamic_size, &section_offset, &section_count, &section_entry, (flags & (ELF_PRIMARY_PIE | ELF_PRIMARY_LIBRARY)) != 0) ||
         !shared_dynamic_info(&input, dynamic_address, dynamic_size, &dynamic) || !shared_symbols(&input, &dynamic, section_offset, section_count, section_entry))
         goto failed;
     if ((flags & ELF_ARM_DEPENDENCIES) && !arm_load_needed(&input, dynamic_address, dynamic_size)) goto failed;
@@ -1691,6 +1718,7 @@ enum {
 
 static uint64_t primary_pc(const xxemul *emulator)
 {
+    if (emulator->arch == XXEMUL_ARCH_RISCV) return emulator->riscv.pc;
     if (emulator->arch == XXEMUL_ARCH_ARM) return emulator->arm.pc;
     if (emulator->arch == XXEMUL_ARCH_MIPS)
         return emulator->mode == XXEMUL_MODE_MIPS64 || emulator->mode == XXEMUL_MODE_MIPS64_BE ? emulator->mips64.pc : emulator->mips.pc;
@@ -1699,6 +1727,7 @@ static uint64_t primary_pc(const xxemul *emulator)
 
 static uint64_t primary_sp(const xxemul *emulator)
 {
+    if (emulator->arch == XXEMUL_ARCH_RISCV) return emulator->mode == XXEMUL_MODE_RISCV32 ? (uint32_t)emulator->riscv.x[2] : emulator->riscv.x[2];
     if (emulator->arch == XXEMUL_ARCH_ARM) return emulator->arm.sp;
     if (emulator->arch == XXEMUL_ARCH_MIPS)
         return emulator->mode == XXEMUL_MODE_MIPS64 || emulator->mode == XXEMUL_MODE_MIPS64_BE ? emulator->mips64.gpr[29] : emulator->mips.gpr[29];
@@ -1724,7 +1753,8 @@ static void primary_loader_pc(xxemul_elf_shared *module)
             emulator->mips.pc = (uint32_t)module->primary_return;
             emulator->mips_delay_pending = 0;
         }
-    } else emulator->x86.ip = module->primary_return;
+    } else if (emulator->arch == XXEMUL_ARCH_RISCV) emulator->riscv.pc = module->primary_return;
+    else emulator->x86.ip = module->primary_return;
 }
 
 static xxemul *xxemul_load_elf_primary(xxemul_image_format format, const uint8_t *image, const char *path, size_t size, uint64_t image_base, xxemul_status *status)
@@ -1742,10 +1772,9 @@ static xxemul *xxemul_load_elf_primary(xxemul_image_format format, const uint8_t
     if (size < (width == 8u ? 64u : 52u) || image[4] != (width == 8u ? 2u : 1u) || (image[5] != 1u && image[5] != 2u)) return NULL;
     big = image[5] == 2u;
     entry = shared_word(image + 24u, width, big);
-    if ((image[7] != 0u && image[7] != 3u) ||
-        (width == 8u ? shared_u16(image + 18u, big) != 62u && shared_u16(image + 18u, big) != 183u && shared_u16(image + 18u, big) != 8u
-                     : shared_u16(image + 18u, big) != 3u && shared_u16(image + 18u, big) != 40u && shared_u16(image + 18u, big) != 8u) ||
-        (big && shared_u16(image + 18u, big) != 8u)) {
+    uint16_t machine = shared_u16(image + 18u, big);
+    if ((image[7] != 0u && image[7] != 3u) || (big && machine != 8u) ||
+        (machine != 8u && machine != 243u && (width == 8u ? machine != 62u && machine != 183u : machine != 3u && machine != 40u))) {
         *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
         return NULL;
     }
@@ -1783,7 +1812,7 @@ static xxemul *xxemul_load_elf_primary(xxemul_image_format format, const uint8_t
     }
     /* Use the existing direct ARM dependency resolver only with a real
      * executable and a source directory. Never resolve a standalone SO. */
-    if (needed && (!pie || !path || !*path || (shared_u16(image + 18u, big) != 40u && shared_u16(image + 18u, big) != 183u))) {
+    if (needed && (!pie || !path || !*path || (machine != 40u && machine != 183u))) {
         *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
         return NULL;
     }
@@ -1794,7 +1823,7 @@ static xxemul *xxemul_load_elf_primary(xxemul_image_format format, const uint8_t
         *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
         return NULL;
     }
-    if (!pie && entry && (!init || soname == UINT64_MAX || (shared_u16(image + 18u, big) == 40u ? (entry & ~UINT64_C(1)) != (init & ~UINT64_C(1)) : entry != init))) {
+    if (!pie && entry && (!init || soname == UINT64_MAX || (machine == 40u ? (entry & ~UINT64_C(1)) != (init & ~UINT64_C(1)) : entry != init))) {
         *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
         return NULL;
     }
@@ -1813,7 +1842,7 @@ static xxemul *xxemul_load_elf_primary(xxemul_image_format format, const uint8_t
         config.import_resolver = arm_resolve_import;
         config.import_context = &ctx;
     }
-    unsigned flags = pie ? 0u : ELF_PRIMARY_LIBRARY;
+    unsigned flags = pie ? ELF_PRIMARY_PIE : ELF_PRIMARY_LIBRARY;
     if (image_base) flags |= ELF_EXPLICIT_BIAS;
     if (needed) flags |= ELF_ARM_DEPENDENCIES;
     module = shared_create(image, size, &config, &result, flags);
@@ -1831,14 +1860,18 @@ static xxemul *xxemul_load_elf_primary(xxemul_image_format format, const uint8_t
         /* Reuse the bounded REL/RELA loader, but hand control to the real
          * process entry. No shared-library return stub or initializer ABI. */
         xxemul *cpu = module->emulator;
-        int thumb = module->info.machine == 40u && (entry & 1u);
+        int thumb = machine == 40u && (entry & 1u);
         uint64_t pc = thumb ? entry - 1u : entry;
-        unsigned unit = module->info.arch == XXEMUL_ARCH_X86 ? 1u : thumb ? 2u : 4u;
+        int riscv = module->info.arch == XXEMUL_ARCH_RISCV;
+        unsigned unit = module->info.arch == XXEMUL_ARCH_X86 ? 1u : (thumb || riscv) ? 2u : 4u;
         int backed = 0;
         for (size_t j = 0; j < module->segment_count; ++j) {
             const shared_segment *seg = &module->segments[j];
             if ((seg->flags & 1u) && pc >= seg->address && seg->file_size >= unit &&
-                pc - seg->address <= seg->file_size - unit) backed = 1;
+                pc - seg->address <= seg->file_size - unit) {
+                uint64_t delta = pc - seg->address;
+                if (!riscv || riscv_entry_backed(image + seg->offset + delta, seg->file_size - delta)) backed = 1;
+            }
         }
         if (!backed || pc % unit || module->initializer_count) {
             *status = module->initializer_count ? XXEMUL_STATUS_UNSUPPORTED_IMAGE : XXEMUL_STATUS_INVALID_IMAGE;
@@ -1853,7 +1886,8 @@ static xxemul *xxemul_load_elf_primary(xxemul_image_format format, const uint8_t
                 cpu->mode = XXEMUL_MODE_ARM_T32;
                 cpu->arm.pstate |= 0x20u;
             }
-        } else if (width == 8u) cpu->mips64.pc = pc;
+        } else if (riscv) cpu->riscv.pc = pc;
+        else if (width == 8u) cpu->mips64.pc = pc;
         else cpu->mips.pc = (uint32_t)pc;
         elf_index_exports(cpu, module, 1);
         module->emulator = NULL;
@@ -1901,7 +1935,7 @@ const char *xxemul_elf_primary_next_function(const xxemul *emulator, size_t *cur
             (binding != 1 && binding != 2) || visibility == 1 || visibility == 2 ||
             !(symbol->version & 0x7fffu) || (symbol->version & 0x8000u)) continue;
         if (module->info.machine == 40) value &= ~UINT64_C(1);
-        if (symbol->value > UINT64_MAX - module->info.load_bias || !shared_mapped(module, value, 1, 1)) continue;
+        if (symbol->value > UINT64_MAX - module->info.load_bias || !shared_callable(module, value)) continue;
         uint64_t target = module->info.load_bias + symbol->value;
         if ((module->width == 4 && target > UINT32_MAX) ||
             ((module->info.machine == 8 || module->info.machine == 183) && (target & 3u)) ||
@@ -2024,8 +2058,21 @@ static xxemul_status primary_call(xxemul_elf_shared *module, uint64_t target)
     uint64_t sp = module->primary_stack - module->width;
     uint64_t physical = module->info.machine == 40u ? target & ~UINT64_C(1) : target;
     uint8_t frame[16];
-    if (physical < module->info.load_bias || !shared_mapped(module, physical - module->info.load_bias, 1u, 1))
+    if (physical < module->info.load_bias || !shared_callable(module, physical - module->info.load_bias))
         return primary_fail(module, XXEMUL_STATUS_INVALID_IMAGE, "ELF initializer is outside executable PT_LOAD");
+    if (emulator->arch == XXEMUL_ARCH_RISCV) {
+        /* psABI: x1=ra, x2=sp, a0..a2 carry argc, argv, envp. */
+        sp = module->primary_stack & ~UINT64_C(15);
+        emulator->riscv.x[1] = module->primary_return;
+        emulator->riscv.x[2] = sp;
+        emulator->riscv.x[10] = module->primary_argc;
+        emulator->riscv.x[11] = module->primary_argv;
+        emulator->riscv.x[12] = module->primary_envp;
+        for (unsigned i = 13; i <= 17; ++i) emulator->riscv.x[i] = 0;
+        emulator->riscv.pc = target;
+        module->primary_expected_sp = sp;
+        return XXEMUL_STATUS_OK;
+    }
     if (emulator->arch == XXEMUL_ARCH_MIPS) {
         if ((module->width == 4u && target > UINT32_MAX) || (target & 3u))
             return primary_fail(module, XXEMUL_STATUS_INVALID_IMAGE, "ELF initializer violates MIPS instruction alignment");
@@ -2117,7 +2164,11 @@ int xxemul_elf_primary_try_step(xxemul *emulator, xxemul_step_info *info, xxemul
     if (info) info->address = module->primary_return;
     if ((module->primary_stage == PRIMARY_WAIT_INIT || module->primary_stage == PRIMARY_WAIT_ARRAY ||
          module->primary_stage == PRIMARY_WAIT_FUNCTION) && primary_sp(emulator) != module->primary_expected_sp) {
-        *status = primary_fail(module, XXEMUL_STATUS_INVALID_IMAGE, "ELF initializer violates guest ABI stack restoration");
+        char detail[160];
+        (void)snprintf(detail, sizeof(detail), "ELF %s did not restore SP (expected 0x%llx, got 0x%llx)",
+                       module->primary_stage == PRIMARY_WAIT_FUNCTION ? "export" : "initializer",
+                       (unsigned long long)module->primary_expected_sp, (unsigned long long)primary_sp(emulator));
+        *status = primary_fail(module, XXEMUL_STATUS_INVALID_IMAGE, detail);
         return 1;
     }
     primary_loader_pc(module);
@@ -2164,7 +2215,8 @@ xxemul_status xxemul_elf_primary_after_step(xxemul *emulator, xxemul_status stat
 {
     xxemul_elf_shared *module = emulator->elf_primary;
     if (module && module->primary_stage && module->primary_stage < PRIMARY_COMPLETE && status == XXEMUL_STATUS_HALTED)
-        return primary_fail(module, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "ELF initializer halted before returning to its loader");
+        return primary_fail(module, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, module->primary_stage == PRIMARY_WAIT_FUNCTION
+                                ? "ELF export halted before returning to its loader" : "ELF initializer halted before returning to its loader");
     return status;
 }
 

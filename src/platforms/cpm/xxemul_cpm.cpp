@@ -171,7 +171,7 @@ bool CpmMachine::load(const fs::path &program, const fs::path &drive, const std:
 
     std::string tail;
     for (const auto &argument : arguments) {
-        if (tail.size() >= 126 || argument.size() > 126 - tail.size()) {
+        if (tail.size() > 126 || argument.size() > 126 - tail.size()) {
             fail("CP/M command tail is limited to 127 bytes including argument separators");
             return false;
         }

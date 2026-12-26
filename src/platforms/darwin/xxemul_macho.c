@@ -213,7 +213,12 @@ xxemul *xxemul_load_macho(xxemul_image_format format, const uint8_t *image, size
     if (base == UINT64_MAX || !entry_mapped) {
         goto done;
     }
-    if (!xxemul_macho_machine_mode(xx_macho_get_cpu_type(&macho), format, &entry, &arch, &mode)) {
+    if (!xxemul_macho_machine_mode(xx_macho_get_cpu_type(&macho), format, &entry, &arch, &mode) ||
+        (arch == XXEMUL_ARCH_ARM && !XXEMUL_ENABLE_ARM) || (arch == XXEMUL_ARCH_X86 && !XXEMUL_ENABLE_X86)) {
+        *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+        goto done;
+    }
+    if (mode == XXEMUL_MODE_ARM_A64 && !xxemul_probe_macho_entry(image, image_size, image_size)) {
         *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
         goto done;
     }
@@ -248,6 +253,7 @@ xxemul *xxemul_load_macho(xxemul_image_format format, const uint8_t *image, size
     if (emulator == NULL) {
         goto done;
     }
+    if (!darwin && xxemul_probe_macho_entry(image, image_size, image_size)) emulator->standalone_macho = format;
     emulator->macho_cpu_subtype = macho_u32(image + 8u);
     for (index = 0u; index < xx_macho_get_number_of_segments(&macho); ++index) {
         const xx_macho_segment *segment = xx_macho_get_segment(&macho, index);

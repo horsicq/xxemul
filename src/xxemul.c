@@ -681,7 +681,16 @@ xxemul_status xxemul_start_process(xxemul *emulator, xxemul_image_format format,
 #endif
     if (XXEMUL_ENABLE_AMIGAOS && format == XXEMUL_IMAGE_AMIGA_HUNK) return xxemul_amigaos_start(emulator, program_path, working_directory, argc, argv);
     if (XXEMUL_ENABLE_DARWIN && (format == XXEMUL_IMAGE_MACHO32 || format == XXEMUL_IMAGE_MACHO64)) {
-        if (XXEMUL_ENABLE_DARWIN && emulator->darwin == NULL) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+        if (!emulator->darwin) {
+            if (emulator->standalone_macho != format) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+            if (argc > 1) return XXEMUL_STATUS_INVALID_ARGUMENT;
+            /* No host ABI populates this stack. Leave a readable, aligned
+             * argument area above SP for leaf routines and the stack view. */
+            uint64_t sp = (emulator->region_address + emulator->region_size - 256u) & ~UINT64_C(15);
+            if (emulator->arch == XXEMUL_ARCH_ARM) emulator->arm.sp = sp;
+            else emulator->x86.gpr[XXEMUL_X86_RSP] = sp;
+            return XXEMUL_STATUS_OK;
+        }
         return xxemul_darwin_start(emulator->darwin, program_path, working_directory, argc, argv);
     }
     if (XXEMUL_ENABLE_DARWIN && emulator->darwin != NULL) return XXEMUL_STATUS_INVALID_ARGUMENT;
@@ -933,6 +942,76 @@ done:
 xxemul_arch xxemul_get_arch(const xxemul *emulator)
 {
     return emulator == NULL ? UINT32_C(0) : emulator->arch;
+}
+
+static uint32_t macho_word(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static uint64_t macho_qword(const uint8_t *p)
+{
+    return macho_word(p) | (uint64_t)macho_word(p + 4) << 32;
+}
+
+int xxemul_probe_macho_entry(const void *prefix, size_t prefix_size, uint64_t file_size)
+{
+    const uint8_t *p = (const uint8_t *)prefix;
+    if (!XXEMUL_ENABLE_DARWIN || !p || prefix_size < 28) return 0;
+    uint32_t magic = macho_word(p), cpu = macho_word(p + 4);
+    int wide = magic == UINT32_C(0xfeedfacf);
+    int darwin = wide && cpu == 0x0100000cu;
+    if (wide ? !darwin && cpu != 0x01000007u : (magic != UINT32_C(0xfeedface) || (cpu != 7 && cpu != 12))) return 0;
+    if (macho_word(p + 12) != 2 || (!darwin && (macho_word(p + 24) & 4u))) return 0; /* MH_EXECUTE, no MH_DYLDLINK */
+    size_t pos = wide ? 32 : 28;
+    uint32_t count = macho_word(p + 16), bytes = macho_word(p + 20);
+    if ((!darwin && bytes > 65536) || pos > prefix_size || bytes > prefix_size - pos || pos + bytes > file_size || count > 65535 || count > bytes / 8) return 0;
+    size_t end = pos + bytes;
+    uint64_t entry = UINT64_MAX;
+    int thread = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (end - pos < 8) return 0;
+        uint32_t cmd = macho_word(p + pos), len = macho_word(p + pos + 4);
+        if (len < 8 || len > end - pos || (len & (wide ? 7u : 3u))) return 0;
+        if (cmd == 0x80000028u) {
+            if (len != 24 || entry != UINT64_MAX) return 0;
+            entry = macho_qword(p + pos + 8);
+            if (entry >= file_size) return 0;
+        } else if (cmd == 5 && darwin) {
+            /* LC_UNIXTHREAD specifies a virtual PC, not an LC_MAIN file offset. */
+            if (len != 288 || entry != UINT64_MAX || macho_word(p + pos + 8) != 6 || macho_word(p + pos + 12) != 68) return 0;
+            thread = 1;
+            entry = macho_qword(p + pos + 272);
+            if (entry == UINT64_MAX) return 0;
+        } else if (cmd == (wide ? 25u : 1u)) {
+            uint32_t base = wide ? 72u : 56u;
+            if (len < base) return 0;
+            uint32_t sections = macho_word(p + pos + base - 8);
+            if (darwin ? (uint64_t)sections * 80 + base != len : (len != base || sections)) return 0;
+        } else if (cmd == 1 || cmd == 25 || (!darwin && (cmd != 0x1bu || len != 24))) return 0;
+        pos += len;
+    }
+    if (pos != end || (!thread && entry < end) || entry == UINT64_MAX) return 0;
+    int mapped = 0;
+    for (pos = wide ? 32 : 28; pos < end; pos += macho_word(p + pos + 4)) {
+        const uint8_t *s = p + pos;
+        if (macho_word(s) != (wide ? 25u : 1u)) continue;
+        uint64_t va = wide ? macho_qword(s + 24) : macho_word(s + 24);
+        uint64_t span = wide ? macho_qword(s + 32) : macho_word(s + 28);
+        uint64_t off = wide ? macho_qword(s + 40) : macho_word(s + 32);
+        uint64_t size = wide ? macho_qword(s + 48) : macho_word(s + 36);
+        if (off > file_size || size > file_size - off || size > span || span > UINT64_MAX - va) return 0;
+        uint64_t origin = thread ? va : off;
+        if (entry >= origin && entry - origin < size && (macho_word(s + (wide ? 60 : 44)) & 4u)) {
+            uint64_t delta = entry - origin, pc = va + delta;
+            if (cpu == 12 && (pc & 1u)) {
+                /* Thumb encodes the mode in bit zero of the entry address. */
+                if (!delta || off + delta - 1 < end) return 0;
+            } else if ((darwin || cpu == 12) && ((pc & 3u) || size - delta < 4)) return 0;
+            ++mapped;
+        }
+    }
+    return mapped == 1;
 }
 
 uint32_t xxemul_get_macho_cpu_subtype(const xxemul *emulator)
@@ -1597,6 +1676,8 @@ static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info)
     if (emulator->halted) {
         return XXEMUL_STATUS_HALTED;
     }
+    /* Service synthetic ELF returns before architecture-specific fast paths. */
+    if (XXEMUL_ENABLE_ELF && emulator->elf_primary != NULL && xxemul_elf_primary_try_step(emulator, info, &status)) return status;
     switch (emulator->arch) {
 #if XXEMUL_ENABLE_IA64
         case XXEMUL_ARCH_IA64:
@@ -1624,7 +1705,6 @@ static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info)
         case XXEMUL_ARCH_M680X: return xxemul_m680x_step(emulator, info);
 #endif
     }
-    if (XXEMUL_ENABLE_ELF && emulator->elf_primary != NULL && xxemul_elf_primary_try_step(emulator, info, &status)) return status;
 #if XXEMUL_ENABLE_WIN16
     if (emulator->win16 && xxemul_win16_try_step(emulator->win16, &status)) {
         if (status == XXEMUL_STATUS_HALTED) emulator->halted = 1;

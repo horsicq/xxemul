@@ -75,7 +75,7 @@ XXEMUL_API xxemul_status xxemul_elf_shared_find_export(const xxemul_elf_shared *
 XXEMUL_API size_t xxemul_elf_shared_initializer_count(const xxemul_elf_shared *module);
 XXEMUL_API xxemul_status xxemul_elf_shared_initializer_at(const xxemul_elf_shared *module, size_t index, uint64_t *address);
 
-/** Ordinary ELF image loading also admits bounded i386/amd64/ARM/AArch64/MIPS
+/** Ordinary ELF image loading also admits bounded i386/amd64/ARM/AArch64/MIPS/RISC-V
  * ET_DYN libraries: no PT_INTERP, DF_1_PIE or DT_NEEDED. A self-named library
  * may also alias its DT_INIT in e_entry (as library packers do). Startup runs
  * DT_INIT before reading the live DT_INIT_ARRAY, with guest SysV or AAPCS
@@ -84,6 +84,7 @@ XXEMUL_API xxemul_status xxemul_elf_shared_initializer_at(const xxemul_elf_share
  * MIPS o32 uses a0-a2, t9, ra and an aligned SP with argument home space;
  * MIPS n64 uses 64-bit argument/PIC registers and a sixteen-byte aligned SP;
  * returns are consumed only after their delay slot has executed.
+ * RV32 and RV64 use a0-a2, ra and a sixteen-byte aligned SP.
  * Completion halts with load-result zero and retains initialized exports.
  * The borrowed info is NULL for ordinary executable/non-ELF images. */
 XXEMUL_API const xxemul_elf_shared_info *xxemul_elf_primary_get_info(const xxemul *emulator);
