@@ -671,10 +671,11 @@ xxemul_status xxemul_start_process(xxemul *emulator, xxemul_image_format format,
     }
     if (emulator->os2 != NULL) return XXEMUL_STATUS_INVALID_ARGUMENT;
 #endif
-    if (format == XXEMUL_IMAGE_S19_6800 || format == XXEMUL_IMAGE_S19_6809)
-        return emulator->s19_format == format && argc <= 1 ? XXEMUL_STATUS_OK : XXEMUL_STATUS_UNSUPPORTED_IMAGE;
-    if (format == XXEMUL_IMAGE_CBM_PRG)
-        return emulator->cbm_prg_loaded && argc <= 1 ? XXEMUL_STATUS_OK : XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    if (format == XXEMUL_IMAGE_S19_6800 || format == XXEMUL_IMAGE_S19_6809 || format == XXEMUL_IMAGE_CBM_PRG) {
+        if (format == XXEMUL_IMAGE_CBM_PRG ? !emulator->cbm_prg_loaded : emulator->s19_format != format)
+            return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+        return argc <= 1 ? XXEMUL_STATUS_OK : XXEMUL_STATUS_INVALID_ARGUMENT;
+    }
 #if XXEMUL_ENABLE_ATARIST
     if (format == XXEMUL_IMAGE_ATARI_PRG) return xxemul_atarist_start(emulator, argc, argv);
 #endif
@@ -712,8 +713,10 @@ xxemul_status xxemul_start_process(xxemul *emulator, xxemul_image_format format,
     }
     if (XXEMUL_ENABLE_ELF && (format == XXEMUL_IMAGE_ELF32 || format == XXEMUL_IMAGE_ELF64)) {
         /* Standalone SPU programs have no guest OS or Linux argv stack. */
-        if (emulator->arch == XXEMUL_ARCH_SPU)
-            return format == XXEMUL_IMAGE_ELF32 && argc <= 1 ? XXEMUL_STATUS_OK : XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+        if (emulator->arch == XXEMUL_ARCH_SPU) {
+            if (format != XXEMUL_IMAGE_ELF32) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+            return argc <= 1 ? XXEMUL_STATUS_OK : XXEMUL_STATUS_INVALID_ARGUMENT;
+        }
         emulator->linux_process = xxemul_linux_create(emulator, program_path, working_directory, argc, argv);
         if (XXEMUL_ENABLE_ELF && emulator->linux_process == NULL) return XXEMUL_STATUS_INVALID_IMAGE;
         xxemul_linux_set_output(emulator->linux_process, xxemul_linux_output_bridge, emulator);
