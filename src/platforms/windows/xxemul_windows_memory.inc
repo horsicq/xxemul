@@ -20,6 +20,12 @@ static int win_memory_flat_access(xxemul_windows *p,uint64_t address,uint64_t si
     base=p->emulator->region_address;span=p->emulator->region_size;
     if(address<base||size>span||address-base>span-size){if(address>=base&&address-base<span)first_bad=base+span;goto denied;}
     last=address-base+size-1u;first=(size_t)((address-base)/4096u);end=(size_t)(last/4096u);
+    if(first==end){
+        /* The usual case: one committed page, one allowed protection bit, no guard. The loop decides the rest. */
+        const win_memory_page *m=&p->memory_pages[first];const uint32_t base_prot=m->protect&0xffu;
+        const uint32_t mask=access==1u?0x44u:access==8u&&p->memory_dep?0x60u:0x66u;
+        if(m->state==0x1000u&&!(m->protect&0x100u)&&(base_prot&mask)&&!(base_prot&(base_prot-1u)))return 1;
+    }
     for(i=first;i<=end;i++){
         win_memory_page *m=&p->memory_pages[i];uint32_t prot=m->protect,base_prot=prot&0xffu;int allowed;
         if(m->state==0x1000u&&(prot&0x100u)&&fault){

@@ -495,6 +495,11 @@ static void planar_write(xxemul_vga_planar *vga, size_t offset, uint8_t value)
     }
 }
 
+int xxemul_vga_planar_active(const xxemul *emulator)
+{
+    return emulator->vga_planar && (xxemul_video_is_planar16(emulator->video_mode) || unchained_256(emulator));
+}
+
 int xxemul_vga_planar_transfer(xxemul *emulator, uint32_t physical, void *buffer, size_t size, int writing)
 {
     uint8_t *bytes = buffer;

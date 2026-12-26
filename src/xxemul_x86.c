@@ -77,15 +77,28 @@ static void xxemul_x86_aes_round(const uint8_t state[16], const uint8_t key[16],
     }
 }
 
+/* An instruction translated for xxemul_x86_run_fast(); kind 0 means none. */
+typedef struct xxemul_x86_fast_operation {
+    uint8_t kind, length, size, source_size;
+    uint8_t destination, destination_shift, source, source_shift;
+    uint8_t memory, base, index, scale;
+    uint8_t condition;
+    uint8_t segment, address_size, stack_size; /* DOS guests */
+    uint64_t displacement;
+    uint64_t immediate; /* or the branch target */
+} xxemul_x86_fast_operation;
+
+/* Dropped whenever the CPU model or the decode flags change. */
 struct xxemul_x86_decode_cache_entry {
     uint64_t ip;
     uint64_t fetch_address;
     xxemul_mode mode;
-    cdisasm_x86_decode_flags decode_flags;
     uint8_t code[15];
     uint8_t available;
     uint8_t valid;
     uint8_t plain; /* xxemul_x86_plain_instruction() */
+    uint8_t compared; /* how many bytes of code decide whether the entry still fits */
+    xxemul_x86_fast_operation fast;
     cdisasm_x86_instruction instruction;
 };
 
@@ -341,15 +354,19 @@ xxemul_status xxemul_x86_dos_write_segment(xxemul *emulator, uint8_t segment, ui
 
 static xxemul_status xxemul_x86_guest_load_integer_tracked(xxemul *emulator, uint64_t address, uint8_t size, uint64_t *value, uint32_t *page_fault_error)
 {
-    uint8_t bytes[8];
     uint64_t result = 0u;
-    uint8_t index;
     xxemul_status status;
 
-    if (size == 0u || size > sizeof(bytes) || value == NULL) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (size == 0u || size > sizeof(result) || value == NULL) return XXEMUL_STATUS_INVALID_ARGUMENT;
+#if XXEMUL_LITTLE_ENDIAN_HOST
+    status = xxemul_x86_guest_memory_tracked(emulator, address, &result, size, 0, page_fault_error);
+    if (status != XXEMUL_STATUS_OK) return status;
+#else
+    uint8_t bytes[8];
     status = xxemul_x86_guest_memory_tracked(emulator, address, bytes, size, 0, page_fault_error);
     if (status != XXEMUL_STATUS_OK) return status;
-    for (index = 0u; index < size; ++index) result |= (uint64_t)bytes[index] << (index * 8u);
+    for (uint8_t index = 0u; index < size; ++index) result |= (uint64_t)bytes[index] << (index * 8u);
+#endif
     *value = result;
     return XXEMUL_STATUS_OK;
 }
@@ -361,12 +378,14 @@ static xxemul_status xxemul_x86_guest_load_integer(xxemul *emulator, uint64_t ad
 
 static xxemul_status xxemul_x86_guest_store_integer_tracked(xxemul *emulator, uint64_t address, uint8_t size, uint64_t value, uint32_t *page_fault_error)
 {
+    if (size == 0u || size > sizeof(value)) return XXEMUL_STATUS_INVALID_ARGUMENT;
+#if XXEMUL_LITTLE_ENDIAN_HOST
+    return xxemul_x86_guest_memory_tracked(emulator, address, &value, size, 1, page_fault_error);
+#else
     uint8_t bytes[8];
-    uint8_t index;
-
-    if (size == 0u || size > sizeof(bytes)) return XXEMUL_STATUS_INVALID_ARGUMENT;
-    for (index = 0u; index < size; ++index) bytes[index] = (uint8_t)(value >> (index * 8u));
+    for (uint8_t index = 0u; index < size; ++index) bytes[index] = (uint8_t)(value >> (index * 8u));
     return xxemul_x86_guest_memory_tracked(emulator, address, bytes, size, 1, page_fault_error);
+#endif
 }
 
 static xxemul_status xxemul_x86_guest_store_integer(xxemul *emulator, uint64_t address, uint8_t size, uint64_t value)
@@ -1305,17 +1324,10 @@ static void xxemul_x86_set_szp_flags(xxemul *emulator, uint64_t result, uint8_t 
     uint64_t mask = xxemul_mask_for_size(size);
     uint64_t sign = UINT64_C(1) << (size * 8u - 1u);
 
-    emulator->x86.flags &= ~(XXEMUL_X86_FLAG_SF | XXEMUL_X86_FLAG_ZF | XXEMUL_X86_FLAG_PF);
     result &= mask;
-    if (result == 0u) {
-        emulator->x86.flags |= XXEMUL_X86_FLAG_ZF;
-    }
-    if ((result & sign) != 0u) {
-        emulator->x86.flags |= XXEMUL_X86_FLAG_SF;
-    }
-    if (xxemul_x86_parity_even((uint8_t)result)) {
-        emulator->x86.flags |= XXEMUL_X86_FLAG_PF;
-    }
+    emulator->x86.flags = (emulator->x86.flags & ~(XXEMUL_X86_FLAG_SF | XXEMUL_X86_FLAG_ZF | XXEMUL_X86_FLAG_PF)) |
+                          ((uint64_t)(result == 0u) * XXEMUL_X86_FLAG_ZF) | ((uint64_t)((result & sign) != 0u) * XXEMUL_X86_FLAG_SF) |
+                          ((uint64_t)(xxemul_x86_parity_even((uint8_t)result) != 0) * XXEMUL_X86_FLAG_PF);
 }
 
 static void xxemul_x86_set_logic_flags(xxemul *emulator, uint64_t result, uint8_t size)
@@ -1332,16 +1344,11 @@ static void xxemul_x86_set_add_flags(xxemul *emulator, uint64_t left, uint64_t r
     uint64_t truncated_right = right & mask;
     uint64_t truncated_result = result & mask;
 
-    emulator->x86.flags &= ~(XXEMUL_X86_FLAG_CF | XXEMUL_X86_FLAG_OF | XXEMUL_X86_FLAG_AF);
-    if (truncated_result < truncated_left) {
-        emulator->x86.flags |= XXEMUL_X86_FLAG_CF;
-    }
-    if (((~(truncated_left ^ truncated_right) & (truncated_left ^ truncated_result)) & sign) != 0u) {
-        emulator->x86.flags |= XXEMUL_X86_FLAG_OF;
-    }
-    if (((truncated_left ^ truncated_right ^ truncated_result) & UINT64_C(0x10)) != 0u) {
-        emulator->x86.flags |= XXEMUL_X86_FLAG_AF;
-    }
+    /* No branches: guest flags are close to random, so the host mispredicts them. AF is bit 4, like the half carry. */
+    emulator->x86.flags = (emulator->x86.flags & ~(XXEMUL_X86_FLAG_CF | XXEMUL_X86_FLAG_OF | XXEMUL_X86_FLAG_AF)) |
+                          ((uint64_t)(truncated_result < truncated_left) * XXEMUL_X86_FLAG_CF) |
+                          ((uint64_t)(((~(truncated_left ^ truncated_right) & (truncated_left ^ truncated_result)) & sign) != 0u) * XXEMUL_X86_FLAG_OF) |
+                          ((truncated_left ^ truncated_right ^ truncated_result) & XXEMUL_X86_FLAG_AF);
     xxemul_x86_set_szp_flags(emulator, truncated_result, size);
 }
 
@@ -1353,16 +1360,11 @@ static void xxemul_x86_set_sub_flags(xxemul *emulator, uint64_t left, uint64_t r
     uint64_t truncated_right = right & mask;
     uint64_t truncated_result = result & mask;
 
-    emulator->x86.flags &= ~(XXEMUL_X86_FLAG_CF | XXEMUL_X86_FLAG_OF | XXEMUL_X86_FLAG_AF);
-    if (truncated_left < truncated_right) {
-        emulator->x86.flags |= XXEMUL_X86_FLAG_CF;
-    }
-    if ((((truncated_left ^ truncated_right) & (truncated_left ^ truncated_result)) & sign) != 0u) {
-        emulator->x86.flags |= XXEMUL_X86_FLAG_OF;
-    }
-    if (((truncated_left ^ truncated_right ^ truncated_result) & UINT64_C(0x10)) != 0u) {
-        emulator->x86.flags |= XXEMUL_X86_FLAG_AF;
-    }
+    /* No branches: guest flags are close to random, so the host mispredicts them. AF is bit 4, like the half carry. */
+    emulator->x86.flags = (emulator->x86.flags & ~(XXEMUL_X86_FLAG_CF | XXEMUL_X86_FLAG_OF | XXEMUL_X86_FLAG_AF)) |
+                          ((uint64_t)(truncated_left < truncated_right) * XXEMUL_X86_FLAG_CF) |
+                          ((uint64_t)((((truncated_left ^ truncated_right) & (truncated_left ^ truncated_result)) & sign) != 0u) * XXEMUL_X86_FLAG_OF) |
+                          ((truncated_left ^ truncated_right ^ truncated_result) & XXEMUL_X86_FLAG_AF);
     xxemul_x86_set_szp_flags(emulator, truncated_result, size);
 }
 
@@ -1631,8 +1633,30 @@ static int xxemul_x86_same_code(const uint8_t *left, const uint8_t *right, size_
     return memcmp(left, right, size) == 0;
 }
 
+/* As above for a whole fetch: an instruction does not depend on the bytes after
+ * it, which in a DOS program often are variables. */
+static int xxemul_x86_same_instruction(const xxemul_x86_decode_cache_entry *entry, const uint8_t *code)
+{
+#if XXEMUL_LITTLE_ENDIAN_HOST
+    if (entry->compared < 8u) {
+        uint64_t a, b;
+        memcpy(&a, entry->code, 8u);
+        memcpy(&b, code, 8u);
+        return ((a ^ b) & ((UINT64_C(1) << (entry->compared * 8u)) - 1u)) == 0u;
+    }
+#endif
+    return xxemul_x86_same_code(entry->code, code, entry->compared);
+}
+
 /* The result is either *storage or the decode cache entry itself, so the
  * common cached path copies nothing. It stays valid for the current step. */
+static void xxemul_x86_multiply_u64(uint64_t left, uint64_t right, uint64_t *low, uint64_t *high);
+#if XXEMUL_ENABLE_MSDOS
+static uint8_t xxemul_x86_dos_pic_irr(const xxemul *emulator);
+#endif
+#include "xxemul_x86_fast.inc"
+#include "xxemul_x86_fast_dos.inc"
+
 static xxemul_status xxemul_x86_decode_current_tracked(xxemul *emulator, cdisasm_x86_instruction *storage, const cdisasm_x86_instruction **result, int *plain, uint32_t *page_fault_error,
                                                       cdisasm_x86_reg_id *xlat_segment)
 {
@@ -1687,8 +1711,8 @@ fetched:
         size_t slot = (size_t)((fetch_address ^ (fetch_address >> 12u)) & (XXEMUL_X86_DECODE_CACHE_SIZE - 1u));
         cache_entry = &emulator->x86_decode_cache[slot];
         if (cache_entry->valid && cache_entry->mode == emulator->mode && cache_entry->ip == emulator->x86.ip && cache_entry->fetch_address == fetch_address &&
-            cache_entry->available == available && memcmp(&cache_entry->decode_flags, &emulator->decode_flags, sizeof(cache_entry->decode_flags)) == 0 &&
-            xxemul_x86_same_code(cache_entry->code, code, available)) {
+            cache_entry->available == available &&
+            (available == sizeof(buffer) ? xxemul_x86_same_instruction(cache_entry, code) : xxemul_x86_same_code(cache_entry->code, code, available))) {
             instruction = &cache_entry->instruction;
             *plain = cache_entry->plain;
             goto decoded;
@@ -1714,11 +1738,18 @@ fetched:
         cache_entry->ip = emulator->x86.ip;
         cache_entry->fetch_address = fetch_address;
         cache_entry->mode = emulator->mode;
-        cache_entry->decode_flags = emulator->decode_flags;
         cache_entry->available = (uint8_t)available;
         memcpy(cache_entry->code, code, available);
         cache_entry->instruction = *storage;
         cache_entry->plain = (uint8_t)*plain;
+        /* A WAIT may belong to the x87 instruction behind it, and a Windows
+         * loop is recognised by the bytes that follow. */
+        cache_entry->compared = (uint8_t)available;
+        if (emulator->dos_mode && storage->opcode_size < 8u && memchr(code, 0x9b, storage->opcode_size) == NULL) cache_entry->compared = (uint8_t)storage->opcode_size;
+#if XXEMUL_ENABLE_WINDOWS || XXEMUL_ENABLE_MSDOS || XXEMUL_ENABLE_WIN16
+        if (available == sizeof(buffer)) xxemul_x86_fast_translate(emulator, storage, cache_entry->code, &cache_entry->fast);
+        else cache_entry->fast.kind = XXEMUL_FAST_NONE;
+#endif
         cache_entry->valid = 1u;
     }
 decoded:
@@ -2326,7 +2357,26 @@ static xxemul_status xxemul_x86_shift(xxemul *emulator, const cdisasm_x86_instru
             return XXEMUL_STATUS_OK;
         }
     }
-    for (index = 0u; index < count; ++index) {
+    /* Plain shifts have a closed form; rotates go bit by bit. Counts may exceed
+     * the width of 8 and 16-bit operands (at most 31, or 63 for 64 bits). */
+    index = 0u;
+    if (instruction->name_id == CDISASM_X86_NAME_SHL) {
+        carry = count <= bits ? (int)((value >> (bits - count)) & 1u) : 0;
+        value = (value << count) & mask;
+        index = count;
+    } else if (instruction->name_id == CDISASM_X86_NAME_SHR) {
+        carry = (int)((value >> (count - 1u)) & 1u);
+        value >>= count;
+        index = count;
+    } else if (instruction->name_id == CDISASM_X86_NAME_SAR) {
+        /* Shift the complement of a negative value, so that ones come in. */
+        const uint64_t flip = original_sign ? UINT64_MAX : UINT64_C(0);
+        const uint64_t wide = original_sign ? value | ~mask : value;
+        carry = (int)((((wide ^ flip) >> (count - 1u)) ^ flip) & 1u);
+        value = (((wide ^ flip) >> count) ^ flip) & mask;
+        index = count;
+    }
+    for (; index < count; ++index) {
         switch (instruction->name_id) {
             case CDISASM_X86_NAME_SHL:
             case CDISASM_X86_NAME_ROL:
@@ -3947,7 +3997,8 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
     next_ip = (current_ip + instruction->opcode_size) & xxemul_x86_address_mask(emulator);
     if (emulator->dos_mode) emulator->dos_call_next_ip = next_ip;
     if (info != NULL) {
-        (void)xxemul_x86_linear_address(emulator, XXEMUL_X86_CS, current_ip, &info->address);
+        if (emulator->dos_mode || emulator->x86_segmented) (void)xxemul_x86_linear_address(emulator, XXEMUL_X86_CS, current_ip, &info->address);
+        else info->address = current_ip; /* flat code has no CS base */
         info->next_address = info->address;
         info->size = instruction->opcode_size;
         info->instruction_id = instruction->name_id;
@@ -7817,7 +7868,13 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             if (status != XXEMUL_STATUS_OK) return status;
             condition = xxemul_x86_branch_condition(emulator, instruction->name_id);
             if (condition < 0) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            status = condition != 0 ? xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, right) : XXEMUL_STATUS_OK;
+            /* The destination is written even if the condition is false: a 32-bit
+             * register in 64-bit mode then loses its upper half. */
+            if (condition == 0) {
+                status = xxemul_x86_read_operand(emulator, instruction, &instruction->opcode[0], next_ip, &right);
+                if (status != XXEMUL_STATUS_OK) return status;
+            }
+            status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, right);
             break;
         case CDISASM_X86_NAME_JCXZ:
         case CDISASM_X86_NAME_JECXZ:
@@ -7856,7 +7913,8 @@ instruction_complete:
         emulator->x86.ip = next_ip;
         emulator->x86.flags |= UINT64_C(2);
         if (info != NULL) {
-            (void)xxemul_x86_linear_address(emulator, XXEMUL_X86_CS, next_ip, &info->next_address);
+            if (emulator->dos_mode || emulator->x86_segmented) (void)xxemul_x86_linear_address(emulator, XXEMUL_X86_CS, next_ip, &info->next_address);
+            else info->next_address = next_ip;
         }
     }
 #if XXEMUL_ENABLE_MSDOS

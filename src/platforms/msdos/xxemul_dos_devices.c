@@ -669,13 +669,18 @@ static int xxemul_dos_dma_in(xxemul_dos_sb *sb, uint16_t port, uint8_t *value)
     return 1;
 }
 
+/* One sample lasts (256 - tc) microseconds, that is (256 - tc) * 1193182 / 1000000 PIT clocks. */
+uint64_t xxemul_dos_sb_sample_time(const xxemul_dos_sb *sb)
+{
+    return (256u - (sb->time_constant ? sb->time_constant : 0xa5u)) * UINT64_C(1193182);
+}
+
 void xxemul_dos_sb_advance(xxemul *emulator, uint32_t clocks)
 {
     xxemul_dos_sb *sb = &emulator->dos_sb;
     if (!sb->enabled || !sb->playing) return;
     {
-        /* One sample lasts (256 - tc) microseconds, that is (256 - tc) * 1193182 / 1000000 PIT clocks. */
-        uint64_t per_sample = (256u - (sb->time_constant ? sb->time_constant : 0xa5u)) * UINT64_C(1193182);
+        uint64_t per_sample = xxemul_dos_sb_sample_time(sb);
         sb->dma_fraction += (uint64_t)clocks * UINT64_C(1000000);
         if (sb->dma_fraction >= per_sample) {
             xxemul_dos_dma_transfer(emulator, sb->dma_fraction / per_sample);
@@ -951,26 +956,27 @@ int xxemul_dos_cmos_out(xxemul *emulator, uint16_t port, uint8_t value)
 
 /* Advance the RTC periodic/update/alarm flags from the PIT clock and raise the
  * IRQ8 request when the matching status-B enable bit is set. */
+/* Periodic interrupt: rate bits (status A 0-3) give 2^(rate-1) ticks at
+ * 32768 Hz, here in PIT clocks (1193182 Hz); 0 when it is off. */
+uint32_t xxemul_dos_rtc_period(const xxemul *emulator)
+{
+    const uint8_t rate = emulator->dos_cmos_ram[0x0au] & 0x0fu;
+    return rate >= 3u ? 1193182u / (32768u >> (rate - 1u)) : 0u;
+}
+
 void xxemul_dos_rtc_advance(xxemul *emulator, uint32_t pit_clocks)
 {
-    uint8_t b, rate;
+    uint8_t b;
     uint32_t period;
     if (!emulator->dos_cmos_init) return;
     b = emulator->dos_cmos_ram[0x0bu];
-    /* Periodic interrupt: rate bits (status A 0-3) give 2^(rate-1) ticks at
-     * 32768 Hz; model it against the ~1.193 MHz PIT accumulator scaled down. */
-    rate = emulator->dos_cmos_ram[0x0au] & 0x0fu;
-    if (rate >= 3u && rate <= 15u) {
-        /* periodic frequency = 32768 >> (rate-1); PIT runs at 1193182 Hz. */
-        uint32_t freq = 32768u >> (rate - 1u);
-        period = freq ? (1193182u / freq) : 0u;
-        if (period) {
-            emulator->dos_rtc_accum += pit_clocks;
-            while (emulator->dos_rtc_accum >= period) {
-                emulator->dos_rtc_accum -= period;
-                emulator->dos_cmos_ram[0x0cu] |= 0x40u; /* PF: periodic flag */
-                if (b & 0x40u) { emulator->dos_cmos_ram[0x0cu] |= 0x80u; emulator->dos_irq8_pending = 1u; } /* PIE */
-            }
+    period = xxemul_dos_rtc_period(emulator);
+    if (period) {
+        emulator->dos_rtc_accum += pit_clocks;
+        while (emulator->dos_rtc_accum >= period) {
+            emulator->dos_rtc_accum -= period;
+            emulator->dos_cmos_ram[0x0cu] |= 0x40u; /* PF: periodic flag */
+            if (b & 0x40u) { emulator->dos_cmos_ram[0x0cu] |= 0x80u; emulator->dos_irq8_pending = 1u; } /* PIE */
         }
     }
     /* Once-per-second update-ended (UF) and alarm (AF) flags. */

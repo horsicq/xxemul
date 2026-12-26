@@ -758,6 +758,11 @@ static xxemul_status call_selfload(xxemul_win16 *process, uint32_t procedure, ui
     return XXEMUL_STATUS_OK;
 }
 
+int win16_selfload_active(const xxemul_win16 *process)
+{
+    return process->selfload && process->selfload->active;
+}
+
 int win16_selfload_step(xxemul_win16 *process, xxemul_status *status)
 {
     struct win16_selfload *loader = process->selfload;

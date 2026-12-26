@@ -4699,6 +4699,14 @@ static void trace_call(const xxemul_win16 *process, const win16_import *entry, c
     fprintf(stderr, ")");
 }
 
+/* Whether xxemul_win16_try_step() has nothing to do before ordinary instructions
+ * of the current code segment (it does act on INT). */
+int xxemul_win16_quiet(const xxemul_win16 *process)
+{
+    return (!process->child || process->child_schedule == WIN16_PARENT_RUNNING) && !win16_selfload_active(process) &&
+           process->cpu->x86.segment[XXEMUL_X86_CS] != win16_selector(WIN16_GATE_SLOT);
+}
+
 int xxemul_win16_try_step(xxemul_win16 *process, xxemul_status *status)
 {
     xxemul_x86_state *state = &process->cpu->x86;

@@ -388,10 +388,7 @@ typedef struct win_rpc_proxy_factory {
     uint64_t address, list, module;
     uint32_t generation, references;
 } win_rpc_proxy_factory;
-typedef struct win_memory_page {
-    uint64_t allocation;
-    uint32_t protect, initial_protect, state, type;
-} win_memory_page;
+typedef xxemul_windows_page win_memory_page;
 typedef struct win_sparse win_sparse; /* xxemul_windows_sparse.inc */
 static void win_sparse_destroy(xxemul_windows *p);
 static win_sparse *win_sparse_find(xxemul_windows *p, uint64_t address);
@@ -23660,6 +23657,33 @@ static uint64_t win_run_length_wrapper(xxemul_windows *process, uint64_t budget,
     return steps + return_steps;
 }
 
+#include "../../algo/dword_set/xxemul_dword_set.h"
+
+/* Can one of the loops of xxemul_windows_run_byte_loop() start with this code?
+ * The table holds the first four bytes of its patterns, little-endian. Almost
+ * no instruction passes, so the long comparisons stay rare. */
+int xxemul_windows_loop_head(const uint8_t *code)
+{
+    static const uint32_t heads[XXEMUL_DWORD_SET_SIZE] = {
+        UINT32_C(0x8b424041), /* compare_head */
+        UINT32_C(0x75003880), /* zero_head */
+        UINT32_C(0xe817048a), /* match_head */
+        UINT32_C(0xaaf84588), /* match_helper */
+        UINT32_C(0x89fc428b), /* dword_shift */
+        UINT32_C(0x0100fa81), /* literal_bits_head */
+        UINT32_C(0x03525150), /* length_bits_head */
+        UINT32_C(0x3bfc458b), /* symbol_head */
+        UINT32_C(0x05ec458b), /* match_dispatch */
+        UINT32_C(0x00000550), /* length_class */
+        UINT32_C(0x0302e0c1), /* range_bit */
+        UINT32_C(0x0002c281), /* win_match_feeder */
+        UINT32_C(0xf7e8558b), /* win_match_setup */
+        UINT32_C(0x33c9b60f), /* win_length_entry */
+        UINT32_C(0x8b424041), UINT32_C(0x75003880), /* padding: repeats */
+    };
+    return xxemul_dword_set_contains(heads, win_le32(code));
+}
+
 uint64_t xxemul_windows_run_byte_loop(xxemul_windows *process, uint64_t budget)
 {
     /* Recognize compiler-emitted byte loops by their instructions. The
@@ -23707,6 +23731,7 @@ uint64_t xxemul_windows_run_byte_loop(xxemul_windows *process, uint64_t budget)
     remaining = (size_t)(process->image_size - (ip - process->image_base));
     if (remaining < sizeof(match_helper) || !win_memory_flat_span(process, ip, sizeof(match_helper))) return 0u;
     code = emulator->region_data + (ip - emulator->region_address);
+    if (!xxemul_windows_loop_head(code)) return 0u;
     if (remaining >= 13u && win_memory_flat_span(process, ip, 13u) && !memcmp(code, win_match_feeder, sizeof(win_match_feeder)))
         match_entry_size = 13u;
     else if (!memcmp(code, win_match_setup, sizeof(win_match_setup))) match_entry_size = sizeof(win_match_setup);
@@ -23819,22 +23844,92 @@ int xxemul_windows_ia64_try_step(xxemul_windows *process, xxemul_step_info *info
  * no start-up, unwind or callback state is pending and ip is neither a runtime
  * address nor an API thunk. The clocks are advanced here in that case, and the
  * guest state is untouched. Keep the conditions in step with that function. */
-int xxemul_windows_step_quiet(xxemul_windows *process)
+/* The part of the test below that no ordinary instruction can change. */
+static int win_step_quiet_state(const xxemul_windows *process)
 {
     const win_thread_context *thread = &process->threads[process->thread_current];
-    const uint64_t ip = process->emulator->x86.ip, offset = ip - process->runtime_base;
     if (!process->process_initialized || process->startup_pending || process->dll_depth || process->seh_depth || !process->tls_started ||
         !thread->notify_started || (process->structures_ready && process->loader_lock_held)) return 0;
     if (thread->bsearch_depth | thread->variant_reference_depth | thread->locale_enum_depth | thread->font_enum_depth | thread->apc_depth |
         thread->image_list_read_depth) return 0;
     if (process->fdi || process->setup_queue_frames[process->thread_current]) return 0;
+    return process->dll_scan_generation == process->module_lifecycle_generation && !process->dll_scan_slot;
+}
+
+int xxemul_windows_step_quiet(xxemul_windows *process)
+{
+    const uint64_t ip = process->emulator->x86.ip, offset = ip - process->runtime_base;
+    if (!win_step_quiet_state(process)) return 0;
     if (offset >= WIN_RUNTIME_DISPATCH_MIN && offset <= WIN_RUNTIME_DISPATCH_MAX) return 0;
     if (ip == process->process_return || ip == process->thread_return || ip == process->image_base) return 0;
-    if (process->dll_scan_generation != process->module_lifecycle_generation || process->dll_scan_slot) return 0;
     if (((process->child_tick + 1u) & 63u) == 0u || win_api_index(process, ip) != SIZE_MAX) return 0;
     ++process->child_tick;
     ++process->tick_clock;
     return 1;
+}
+
+/* Fast path of the x86 interpreter (xxemul_x86_fast.inc). Between begin and
+ * commit only ordinary instructions run, so nothing tested here can change. */
+int xxemul_windows_fast_begin(const xxemul_windows *process, xxemul_windows_fast_view *view)
+{
+    static int trace_memory = -1;
+    if (trace_memory < 0) trace_memory = getenv("XXEMUL_TRACE_MEM") != NULL;
+    if (trace_memory || process == NULL || process->memory_pages == NULL || !win_step_quiet_state(process)) return 0;
+    view->pages = process->memory_pages;
+    view->span = process->emulator->region_size;
+    /* Every 64th instruction does the periodic work of xxemul_windows_try_step(). */
+    view->budget = 63u - (process->child_tick & 63u);
+    return view->budget != 0u;
+}
+
+void xxemul_windows_fast_commit(xxemul_windows *process, uint64_t count)
+{
+    process->child_tick += (uint32_t)count;
+    process->tick_clock += count;
+}
+
+/* Shrink [low, high) around ip so that it avoids [first, end); 0 if ip is inside. */
+static int win_fast_avoid(uint64_t ip, uint64_t first, uint64_t end, uint64_t *low, uint64_t *high)
+{
+    if (ip >= first && ip < end) return 0;
+    if (ip < first) {
+        if (first < *high) *high = first;
+    } else if (end > *low) {
+        *low = end;
+    }
+    return 1;
+}
+
+/* The part of the code page around ip where instructions need no Windows
+ * service: executable, and clear of API thunks and return addresses. */
+int xxemul_windows_fast_code(const xxemul_windows *process, uint64_t ip, uint64_t *low, uint64_t *high)
+{
+    const xxemul *emulator = process->emulator;
+    const uint64_t base = emulator->region_address, span = emulator->region_size, runtime = process->runtime_base;
+    const uint64_t api_low = runtime + WIN_MODULE_OFFSET + WIN_MODULE_THUNK_RVA;
+    const uint64_t api_high = api_low + (uint64_t)process->module_count * WIN_MODULE_STRIDE + (uint64_t)process->api_count * WIN_THUNK_STRIDE;
+    const uint64_t page_start = ip - (ip - base) % 4096u;
+    const win_memory_page *page;
+    uint32_t protect;
+
+    if (ip < base || span < 15u || ip - base > span - 15u) return 0;
+    page = &process->memory_pages[(size_t)((ip - base) / 4096u)];
+    protect = page->protect & 0x1ffu;
+    if (page->state != 0x1000u || !(protect & (process->memory_dep ? 0x60u : 0x66u)) || (protect & (protect - 1u))) return 0;
+    *low = page_start;
+    *high = page_start + 4096u;
+    if (*high > base + span - 14u) *high = base + span - 14u;
+    if (emulator->mode == XXEMUL_MODE_X86_64 && ip <= UINT32_MAX) {
+        /* Truncated thunk addresses, see win_api_index(). */
+        const uint64_t alias_low = api_low & UINT32_MAX, alias_high = (api_high - 1u) & UINT32_MAX;
+        if (alias_low > alias_high || !win_fast_avoid(ip, alias_low, alias_high + 1u, low, high)) return 0;
+    }
+    return win_fast_avoid(ip, api_low, api_high, low, high) &&
+           win_fast_avoid(ip, runtime + WIN_RUNTIME_DISPATCH_MIN, runtime + WIN_RUNTIME_DISPATCH_MAX + 1u, low, high) &&
+           win_fast_avoid(ip, XXEMUL_WINDOWS_KUSER_SHARED_ADDRESS - 15u, XXEMUL_WINDOWS_KUSER_SHARED_ADDRESS + XXEMUL_WINDOWS_KUSER_SHARED_SIZE, low, high) &&
+           win_fast_avoid(ip, process->process_return, process->process_return + 1u, low, high) &&
+           win_fast_avoid(ip, process->thread_return, process->thread_return + 1u, low, high) &&
+           win_fast_avoid(ip, process->image_base, process->image_base + 1u, low, high);
 }
 
 int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxemul_status *status)

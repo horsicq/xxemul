@@ -10,6 +10,7 @@
 #include <cdisasm/cdisasm_format.h>
 #include <xxfclib/io/xx_io.h>
 #include <xxfclib/memory/xx_memory.h>
+#include <string.h>
 
 #include <stddef.h>
 #include <stdint.h>
@@ -802,6 +803,13 @@ int xxemul_dos_pit0_in(xxemul *emulator, uint16_t port, uint8_t *value);
 int xxemul_dos_pit0_out(xxemul *emulator, uint16_t port, uint8_t value);
 void xxemul_audio_push(xxemul *emulator, int16_t sample);
 void xxemul_dos_audio_step(xxemul *emulator);
+void xxemul_dos_audio_advance(xxemul *emulator, uint32_t clocks);
+/* How many instructions (at most limit) can run before a device of the DOS
+ * machine has something to do, and the clock step for that many at once. */
+uint64_t xxemul_dos_quiet_instructions(const xxemul *emulator, uint64_t limit);
+void xxemul_dos_advance_quiet(xxemul *emulator, uint64_t instructions);
+uint64_t xxemul_dos_sb_sample_time(const xxemul_dos_sb *sb);
+uint32_t xxemul_dos_rtc_period(const xxemul *emulator);
 void xxemul_dos_audio_opl_written(xxemul *emulator);
 int xxemul_dos_speaker_in(xxemul *emulator, uint16_t port, uint8_t *value);
 void xxemul_dos_speaker_out(xxemul *emulator, uint16_t port, uint8_t value);
@@ -841,6 +849,8 @@ xxemul_status xxemul_video_pixel(xxemul *emulator, unsigned x, unsigned y, uint8
 void xxemul_video_draw_char(xxemul *emulator, unsigned row, unsigned column, uint8_t character, uint8_t color);
 /* Scrolls or clears a character-cell window of a 16-color planar mode (INT 10h/AH=06h/07h). */
 void xxemul_video_scroll_graphics(xxemul *emulator, uint16_t upper_left, uint16_t lower_right, unsigned lines, uint8_t color, int down);
+/* The graphics window goes to the planes, not to ordinary memory. */
+int xxemul_vga_planar_active(const xxemul *emulator);
 int xxemul_vga_planar_transfer(xxemul *emulator, uint32_t physical, void *buffer, size_t size, int writing);
 int xxemul_vga_port_in(xxemul *emulator, uint16_t port, uint8_t *value);
 int xxemul_vga_port_out(xxemul *emulator, uint16_t port, uint8_t value);
@@ -849,6 +859,25 @@ int xxemul_emit_output(xxemul *emulator, int stream, const void *bytes, size_t s
 void xxemul_dos_printer_byte(xxemul *emulator, uint8_t byte);
 
 xxemul *xxemul_load_os2_lx(const uint8_t *image, size_t image_size, xx_io_device *io, xxemul_status *status);
+
+/* Guest integers are little-endian: such hosts can copy them directly. */
+#if defined(_MSC_VER) || (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#define XXEMUL_LITTLE_ENDIAN_HOST 1
+#else
+#define XXEMUL_LITTLE_ENDIAN_HOST 0
+#endif
+
+/* Integer-sized guest copies become single moves; anything else is a normal copy. */
+static inline void xxemul_copy_small(void *target, const void *source, size_t size)
+{
+    switch (size) {
+        case 1u: memcpy(target, source, 1u); break;
+        case 2u: memcpy(target, source, 2u); break;
+        case 4u: memcpy(target, source, 4u); break;
+        case 8u: memcpy(target, source, 8u); break;
+        default: memcpy(target, source, size); break;
+    }
+}
 
 static inline uint64_t xxemul_mask_for_size(uint8_t size)
 {
@@ -865,6 +894,9 @@ xxemul_status xxemul_load_integer(xxemul *emulator, uint64_t address, uint8_t si
 xxemul_status xxemul_store_integer(xxemul *emulator, uint64_t address, uint8_t size, uint64_t value);
 
 xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info);
+/* Runs ordinary instructions of a Windows guest; returns how many (0: use xxemul_step()). */
+uint64_t xxemul_x86_run_fast(xxemul *emulator, uint64_t limit);
+uint64_t xxemul_x86_run_fast_dos(xxemul *emulator, uint64_t limit);
 xxemul_status xxemul_x86_load_segment(xxemul *emulator, uint8_t segment_index, uint16_t selector);
 xxemul_status xxemul_x87_push(xxemul *emulator, double value);
 xxemul_status xxemul_x87_pop(xxemul *emulator);

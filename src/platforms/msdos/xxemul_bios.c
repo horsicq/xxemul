@@ -245,16 +245,15 @@ void xxemul_bios_service_timer(xxemul *emulator)
     bios_store_ticks(emulator, ticks);
 }
 
-void xxemul_bios_advance_clock(xxemul *emulator)
+static void bios_advance_clocks(xxemul *emulator, uint32_t clocks)
 {
     if (!emulator->dos_mode || emulator->region_address != 0u || emulator->region_size <= 0x470u) return;
     xxemul_pit0 *timer = &emulator->dos_pit0;
     /* The AdLib/OPL timers run off the same PIT clock, independent of PIT0. */
-    xxemul_dos_opl_advance(emulator, xxemul_dos_clock_quantum(emulator));
-    xxemul_dos_rtc_advance(emulator, xxemul_dos_clock_quantum(emulator));
-    xxemul_dos_sb_advance(emulator, xxemul_dos_clock_quantum(emulator));
+    xxemul_dos_opl_advance(emulator, clocks);
+    xxemul_dos_rtc_advance(emulator, clocks);
+    xxemul_dos_sb_advance(emulator, clocks);
     if (!timer->clocks_left) return; /* Awaiting the complete initial count. */
-    uint32_t clocks = xxemul_dos_clock_quantum(emulator);
     while (clocks >= timer->clocks_left) {
         clocks -= timer->clocks_left;
         if (timer->mode == 3u) timer->output_high ^= 1u;
@@ -272,6 +271,48 @@ void xxemul_bios_advance_clock(xxemul *emulator)
         }
     }
     timer->clocks_left -= clocks;
+}
+
+void xxemul_bios_advance_clock(xxemul *emulator)
+{
+    bios_advance_clocks(emulator, xxemul_dos_clock_quantum(emulator));
+}
+
+static uint64_t quiet_steps(uint64_t limit, uint64_t position, uint64_t end, uint64_t step)
+{
+    const uint64_t steps = position < end ? (end - 1u - position) / step : 0u;
+    return steps < limit ? steps : limit;
+}
+
+uint64_t xxemul_dos_quiet_instructions(const xxemul *emulator, uint64_t limit)
+{
+    const uint64_t clocks = xxemul_dos_clock_quantum(emulator);
+    const xxemul_dos_sb *sb = &emulator->dos_sb;
+
+    if (!clocks || emulator->region_address != 0u || emulator->region_size <= 0x470u) return 0u;
+    if (limit > 4096u) limit = 4096u;
+    if (emulator->dos_pit0.clocks_left) limit = quiet_steps(limit, 0u, emulator->dos_pit0.clocks_left, clocks);
+    if (emulator->dos_cmos_init) {
+        const uint8_t enabled = emulator->dos_cmos_ram[0x0bu];
+        /* The once-per-second flags follow the host's time. */
+        if ((enabled & 0x30u) || emulator->dos_rtc_last_sec < 0) return 0u;
+        if (enabled & 0x40u) {
+            const uint32_t period = xxemul_dos_rtc_period(emulator);
+            if (period) limit = quiet_steps(limit, emulator->dos_rtc_accum, period, clocks);
+        }
+    }
+    if (sb->enabled && sb->playing) {
+        limit = quiet_steps(limit, 0u, sb->clocks_left, clocks);
+        limit = quiet_steps(limit, sb->dma_fraction, xxemul_dos_sb_sample_time(sb), clocks * UINT64_C(1000000));
+    }
+    return limit;
+}
+
+void xxemul_dos_advance_quiet(xxemul *emulator, uint64_t instructions)
+{
+    const uint32_t clocks = (uint32_t)instructions * xxemul_dos_clock_quantum(emulator);
+    if (emulator->audio || emulator->pc_speaker.reload) xxemul_dos_audio_advance(emulator, clocks);
+    bios_advance_clocks(emulator, clocks);
 }
 
 static uint16_t pit0_count(const xxemul_pit0 *timer)

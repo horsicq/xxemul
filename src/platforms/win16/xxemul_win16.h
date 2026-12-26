@@ -222,6 +222,7 @@ struct xxemul_win16 {
 };
 
 xxemul *xxemul_load_win16_ne(const uint8_t *image, size_t size, xxemul_status *status);
+int win16_selfload_active(const xxemul_win16 *process);
 int win16_selfload_step(xxemul_win16 *process, xxemul_status *status);
 void win16_selfload_destroy(xxemul_win16 *process);
 void win16_selfload_file_closed(xxemul_win16 *process, uint16_t file);
@@ -238,6 +239,7 @@ uint32_t win16_selfload_allocate(xxemul_win16 *process, uint16_t flags, uint16_t
 uint32_t win16_guest_segment_size(const xxemul_win16 *process, uint16_t selector);
 void xxemul_win16_destroy(xxemul_win16 *process);
 xxemul_status xxemul_win16_start(xxemul_win16 *process, const char *path, const char *workdir, int argc, const char *const *argv);
+int xxemul_win16_quiet(const xxemul_win16 *process);
 int xxemul_win16_try_step(xxemul_win16 *process, xxemul_status *status);
 int xxemul_win16_cmos_io(xxemul_win16 *process, uint16_t port, int input, uint8_t *value);
 const char *xxemul_win16_symbol(const xxemul_win16 *process, uint64_t address);

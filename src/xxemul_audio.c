@@ -187,9 +187,14 @@ static void advance_speaker(xxemul *emulator, uint64_t clocks)
     audio->sample_fraction = (uint32_t)(scaled % PIT_HZ);
 }
 
+void xxemul_dos_audio_advance(xxemul *emulator, uint32_t clocks)
+{
+    advance_speaker(emulator, clocks);
+}
+
 void xxemul_dos_audio_step(xxemul *emulator)
 {
-    advance_speaker(emulator, xxemul_dos_clock_quantum(emulator));
+    xxemul_dos_audio_advance(emulator, xxemul_dos_clock_quantum(emulator));
 }
 
 void xxemul_audio_idle(xxemul *emulator, size_t instruction_quanta)

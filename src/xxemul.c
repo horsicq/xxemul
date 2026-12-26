@@ -1217,7 +1217,7 @@ xxemul_status xxemul_read_memory(xxemul *emulator, uint64_t address, void *buffe
         }
         return buffer == NULL ? XXEMUL_STATUS_INVALID_ARGUMENT : XXEMUL_STATUS_ADDRESS_FAULT;
     }
-    xx_mem_copy(buffer, emulator->region_data + offset, size);
+    xxemul_copy_small(buffer, emulator->region_data + offset, size);
     return XXEMUL_STATUS_OK;
 }
 
@@ -1251,7 +1251,7 @@ xxemul_status xxemul_write_memory(xxemul *emulator, uint64_t address, const void
         }
         return buffer == NULL ? XXEMUL_STATUS_INVALID_ARGUMENT : XXEMUL_STATUS_ADDRESS_FAULT;
     }
-    xx_mem_copy(emulator->region_data + offset, buffer, size);
+    xxemul_copy_small(emulator->region_data + offset, buffer, size);
     return XXEMUL_STATUS_OK;
 }
 
@@ -1268,13 +1268,6 @@ uint64_t xxemul_sign_extend(uint64_t value, uint8_t size)
     value &= mask;
     return (value ^ sign) - sign;
 }
-
-/* Guest integers are little-endian: such hosts can copy them directly. */
-#if defined(_MSC_VER) || (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
-#define XXEMUL_LITTLE_ENDIAN_HOST 1
-#else
-#define XXEMUL_LITTLE_ENDIAN_HOST 0
-#endif
 
 xxemul_status xxemul_load_integer(xxemul *emulator, uint64_t address, uint8_t size, uint64_t *value)
 {
@@ -1615,6 +1608,9 @@ xxemul_status xxemul_set_x86_undocumented_opcodes(xxemul *emulator, int enabled)
     } else {
         cdisasm_decode_flags_clear_bit(&emulator->decode_flags, CDISASM_X86_DECODE_BIT_UNDOCUMENTED);
     }
+    /* Cached instructions were decoded with the old flags (see also xxemul_set_cpu). */
+    xx_mem_free(emulator->x86_decode_cache);
+    emulator->x86_decode_cache = NULL;
     return XXEMUL_STATUS_OK;
 #else
     (void)emulator;
@@ -2005,7 +2001,17 @@ xxemul_status xxemul_run(xxemul *emulator, uint64_t instruction_limit, uint64_t 
         return XXEMUL_STATUS_INVALID_ARGUMENT;
     }
     while (executed < instruction_limit) {
+#if (XXEMUL_ENABLE_MSDOS || XXEMUL_ENABLE_WIN16) && XXEMUL_ENABLE_X86
+        if (emulator->dos_mode && emulator->arch == XXEMUL_ARCH_X86) {
+            executed += xxemul_x86_run_fast_dos(emulator, instruction_limit - executed);
+            if (executed >= instruction_limit) break;
+        }
+#endif
 #if XXEMUL_ENABLE_WINDOWS && XXEMUL_ENABLE_X86
+        if (emulator->windows && emulator->arch == XXEMUL_ARCH_X86) {
+            executed += xxemul_x86_run_fast(emulator, instruction_limit - executed);
+            if (executed >= instruction_limit) break;
+        }
         if (emulator->windows && emulator->mode == XXEMUL_MODE_X86_32 && !emulator->halted &&
             !emulator->memory_hook && !emulator->debug_traps && !(emulator->x86_debug[5] & 0xffu) && !(emulator->x86.flags & 0x10100u)) {
             uint64_t batched = xxemul_windows_run_byte_loop(emulator->windows, instruction_limit - executed);

@@ -443,7 +443,7 @@ if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests AND (NOT _xxemul_f
 endif()
 
 if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests AND _xxemul_full_profile AND XXEMUL_CDISASM_EXTRA_OPCODES)
-    foreach(component seh seh_arm restore_records process_structures process_structures_unit unwind64 unwind_arm context byte_compare)
+    foreach(component seh seh_arm restore_records process_structures process_structures_unit unwind64 unwind_arm context byte_compare fast_path)
         if((component STREQUAL "seh" OR component STREQUAL "seh_arm" OR component STREQUAL "restore_records" OR component STREQUAL "process_structures") OR NOT (WIN32 AND BUILD_SHARED_LIBS))
             add_executable(xxemul_windows_${component}_tests tests/test_windows_${component}.c)
             target_compile_features(xxemul_windows_${component}_tests PRIVATE c_std_11)
@@ -453,6 +453,14 @@ if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests AND _xxemul_full_p
             set_tests_properties(xxemul_windows_${component} PROPERTIES TIMEOUT 120)
         endif()
     endforeach()
+    if(NOT (WIN32 AND BUILD_SHARED_LIBS))
+        add_executable(xxemul_dos_fast_path_tests tests/test_dos_fast_path.c)
+        target_compile_features(xxemul_dos_fast_path_tests PRIVATE c_std_11)
+        target_include_directories(xxemul_dos_fast_path_tests PRIVATE src)
+        target_link_libraries(xxemul_dos_fast_path_tests PRIVATE xxemul::xxemul cdisasm::cdisasm xxfclib::xxfclib)
+        add_test(NAME xxemul_dos_fast_path COMMAND xxemul_dos_fast_path_tests)
+        set_tests_properties(xxemul_dos_fast_path PROPERTIES TIMEOUT 300)
+    endif()
     # byte_compare does an exhaustive byte-for-byte scan and legitimately runs
     # well past 120 s on a Debug build of this machine (it passes, exit 0); give
     # it a wider ctest window so a slow-but-correct run is not reported as a

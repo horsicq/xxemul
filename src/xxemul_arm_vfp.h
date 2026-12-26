@@ -519,7 +519,8 @@ static int arm32_core(xxemul *e, uint32_t w, uint64_t pc, xxemul_status *status)
         const uint32_t x = (uint32_t)vfp_core(e, rm), v = turn ? x >> turn | x << (32 - turn) : x;
         const int wide = thumb ? op < 2 : (op & 3) == 3, is_signed = thumb ? !(op & 1) : !(op >> 2);
         if (thumb ? op > 5 || op == 2 || op == 3 : (op & 3) < 2) return 0;
-        const uint32_t part = wide ? (is_signed ? (uint32_t)(int32_t)(int16_t)v : (uint16_t)v) : is_signed ? (uint32_t)(int32_t)(int8_t)v : (uint8_t)v;
+        /* Not a choice of casts: MSVC 19.44 /O2 made SXTAH add the zero extended half of it. */
+        const uint32_t top = wide ? 0x8000u : 0x80u, low = v & (top * 2 - 1), part = is_signed ? (low ^ top) - top : low;
         vfp_core_put(e, rd, (rn == 15 ? 0 : vfp_core(e, rn)) + part);
         return 1;
     }

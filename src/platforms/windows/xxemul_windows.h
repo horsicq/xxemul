@@ -37,6 +37,22 @@ void xxemul_windows_destroy(xxemul_windows *process);
 /* Call before normal x86/ARM instruction decoding. A nonzero return means
  * the guest PC was a synthetic Windows API thunk and status is authoritative. */
 int xxemul_windows_step_quiet(xxemul_windows *process);
+
+typedef struct xxemul_windows_page {
+    uint64_t allocation;
+    uint32_t protect, initial_protect, state, type;
+} xxemul_windows_page;
+
+/* Services of the x86 fast path (xxemul_x86_fast.inc). */
+typedef struct xxemul_windows_fast_view {
+    const xxemul_windows_page *pages;
+    uint64_t span;   /* bytes of guest memory described by pages */
+    uint64_t budget; /* instructions before the next periodic service */
+} xxemul_windows_fast_view;
+int xxemul_windows_fast_begin(const xxemul_windows *process, xxemul_windows_fast_view *view);
+int xxemul_windows_fast_code(const xxemul_windows *process, uint64_t ip, uint64_t *low, uint64_t *high);
+void xxemul_windows_fast_commit(xxemul_windows *process, uint64_t count);
+int xxemul_windows_loop_head(const uint8_t *code);
 int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxemul_status *status);
 uint64_t xxemul_windows_run_byte_loop(xxemul_windows *process, uint64_t budget);
 xxemul_status xxemul_windows_syscall(xxemul_windows *process, uint64_t *next_ip, xxemul_step_info *info);
