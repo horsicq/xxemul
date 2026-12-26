@@ -44,6 +44,17 @@ static uint64_t xxemul_image_max_region_size(void)
     return xxemul_image_limit_mb("XXEMUL_REGION_MAX_MB", XXEMUL_IMAGE_DEFAULT_MAX_REGION_MB);
 }
 
+/* Contiguous arena added beyond a PE image for the Windows runtime, TEBs,
+ * stack and process heap. The 32 MiB default fits the whole sample corpus and
+ * keeps per-run host memory small; memory-hungry guests (a compressor loading
+ * a file into a growing TMemoryStream, say) can raise it with
+ * XXEMUL_PE_ARENA_MB without changing default behaviour. */
+static uint64_t xxemul_image_pe_arena_size(void)
+{
+    uint64_t arena = xxemul_image_limit_mb("XXEMUL_PE_ARENA_MB", XXEMUL_PE_ARENA_SIZE / (1024u * 1024u));
+    return arena < XXEMUL_PE_ARENA_SIZE ? XXEMUL_PE_ARENA_SIZE : arena;
+}
+
 xxemul *xxemul_image_allocate(xxemul_arch arch, xxemul_mode mode, uint64_t base, uint64_t image_span, uint64_t entry, int unix_stack, xxemul_status *status)
 {
     uint64_t total;
@@ -54,19 +65,20 @@ xxemul *xxemul_image_allocate(xxemul_arch arch, xxemul_mode mode, uint64_t base,
     xxemul *emulator;
 
     uint64_t max_region = xxemul_image_max_region_size();
-    if (!unix_stack && image_span <= max_region - XXEMUL_PE_ARENA_SIZE) extra = XXEMUL_PE_ARENA_SIZE;
+    uint64_t pe_arena = xxemul_image_pe_arena_size();
+    if (!unix_stack && pe_arena <= max_region && image_span <= max_region - pe_arena) extra = pe_arena;
     if (image_span == 0u || image_span > max_region - extra || base > UINT64_MAX - image_span - extra) {
         *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
         return NULL;
     }
     total = image_span + extra;
     if (entry < base || entry >= base + image_span ||
-        ((mode == XXEMUL_MODE_X86_32 || mode == XXEMUL_MODE_ARM_A32 || mode == XXEMUL_MODE_ARM_T32 || mode == XXEMUL_MODE_RISCV32 ||
+        ((mode == XXEMUL_MODE_X86_32 || mode == XXEMUL_MODE_ARM_A32 || mode == XXEMUL_MODE_ARM_T32 || mode == XXEMUL_MODE_RISCV32 || mode == XXEMUL_MODE_SPARC32 ||
           (arch == XXEMUL_ARCH_PPC && !ppc64) || (arch == XXEMUL_ARCH_MIPS && !mips64)) && base + total > UINT32_MAX)) {
         *status = XXEMUL_STATUS_INVALID_IMAGE;
         return NULL;
     }
-    if (((mode == XXEMUL_MODE_ARM_A32 || mode == XXEMUL_MODE_ARM_A64 || arch == XXEMUL_ARCH_MIPS || arch == XXEMUL_ARCH_PPC) && (entry & 3u) != 0u) ||
+    if (((mode == XXEMUL_MODE_ARM_A32 || mode == XXEMUL_MODE_ARM_A64 || arch == XXEMUL_ARCH_MIPS || arch == XXEMUL_ARCH_PPC || arch == XXEMUL_ARCH_SPARC) && (entry & 3u) != 0u) ||
         ((mode == XXEMUL_MODE_ARM_T32 || arch == XXEMUL_ARCH_RISCV) && (entry & 1u) != 0u)) {
         *status = XXEMUL_STATUS_INVALID_IMAGE;
         return NULL;
@@ -77,7 +89,7 @@ xxemul *xxemul_image_allocate(xxemul_arch arch, xxemul_mode mode, uint64_t base,
     }
     stack_top = (base + total) & ~UINT64_C(15);
     if (unix_stack) {
-        size_t word_size = (mode == XXEMUL_MODE_X86_64 || mode == XXEMUL_MODE_ARM_A64 || mode == XXEMUL_MODE_RISCV64 || mips64 || ppc64) ? 8u : 4u;
+        size_t word_size = (mode == XXEMUL_MODE_X86_64 || mode == XXEMUL_MODE_ARM_A64 || mode == XXEMUL_MODE_RISCV64 || mode == XXEMUL_MODE_SPARC64 || mips64 || ppc64) ? 8u : 4u;
         stack_top = (stack_top - 5u * word_size) & ~UINT64_C(15);
     }
     if (arch == XXEMUL_ARCH_X86) {
@@ -91,6 +103,10 @@ xxemul *xxemul_image_allocate(xxemul_arch arch, xxemul_mode mode, uint64_t base,
     } else if (arch == XXEMUL_ARCH_RISCV) {
         emulator->riscv.pc = entry;
         emulator->riscv.x[2] = stack_top;
+#if XXEMUL_ENABLE_SPARC
+    } else if (arch == XXEMUL_ARCH_SPARC) {
+        xxemul_sparc_init(emulator, entry, stack_top);
+#endif
     } else if (arch == XXEMUL_ARCH_PPC) {
         emulator->ppc.pc = entry;
         emulator->ppc.gpr[1] = stack_top;

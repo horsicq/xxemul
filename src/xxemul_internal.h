@@ -387,6 +387,7 @@ struct xxemul {
         xxemul_m680x_state m680x;
         xxemul_ia64_state ia64;
         xxemul_riscv_state riscv;
+        xxemul_sparc_state sparc;
     };
     uint32_t z80_bc_alt, z80_de_alt, z80_hl_alt;
     uint16_t z80_af_alt;
@@ -548,6 +549,7 @@ struct xxemul {
     uint32_t mips_branch_target;
     int mips_delay_pending;
     uint32_t mips_fpr[32]; /* Pairs: see xxemul_mips_fp.h. */
+    uint64_t ppc_vsr[64][2]; /* The floating and vector registers: see xxemul_ppc_fp.h. */
     uint8_t mips_fcc;
     /* Words the decoder has accepted, and for which processor: decoding every step again is most of the time. */
     struct {
@@ -668,6 +670,9 @@ size_t xxemul_spu_format_current(xxemul *emulator, char *buffer, size_t size);
 void xxemul_riscv_init(xxemul *emulator, uint64_t entry, uint64_t stack_top);
 xxemul_status xxemul_riscv_step(xxemul *emulator, xxemul_step_info *info);
 size_t xxemul_riscv_format_current(xxemul *emulator, char *buffer, size_t size);
+void xxemul_sparc_init(xxemul *emulator, uint64_t entry, uint64_t stack_top);
+xxemul_status xxemul_sparc_step(xxemul *emulator, xxemul_step_info *info);
+size_t xxemul_sparc_format_current(xxemul *emulator, char *buffer, size_t size);
 void xxemul_mos65xx_normalize_state(const xxemul *emulator, xxemul_mos65xx_state *state);
 void xxemul_mos65xx_init(xxemul *emulator, uint64_t entry, uint64_t stack_top);
 xxemul_status xxemul_mos65xx_step(xxemul *emulator, xxemul_step_info *info);

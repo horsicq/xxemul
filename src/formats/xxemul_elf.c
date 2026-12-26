@@ -77,6 +77,13 @@ static int xxemul_elf_machine_mode(uint16_t machine, xxemul_image_format format,
             *arch = XXEMUL_ARCH_RISCV;
             *mode = format == XXEMUL_IMAGE_ELF64 ? XXEMUL_MODE_RISCV64 : XXEMUL_MODE_RISCV32;
             return 1;
+        case 2u:
+        case 18u:
+        case 43u: /* EM_SPARC, EM_SPARC32PLUS, EM_SPARCV9 */
+            if (!XXEMUL_ENABLE_SPARC || (format == XXEMUL_IMAGE_ELF64) != (machine == 43u)) return 0;
+            *arch = XXEMUL_ARCH_SPARC;
+            *mode = format == XXEMUL_IMAGE_ELF64 ? XXEMUL_MODE_SPARC64 : XXEMUL_MODE_SPARC32;
+            return 1;
         default: return 0;
     }
 }
@@ -206,7 +213,7 @@ xxemul *xxemul_load_elf(xxemul_image_format format, const uint8_t *image, size_t
         }
         arch = XXEMUL_ARCH_MIPS;
         mode = big ? XXEMUL_MODE_MIPS32_BE : XXEMUL_MODE_MIPS32;
-    } else if (elf.data_encoding != XX_ELF_DATA_LSB || !xxemul_elf_machine_mode(xx_elf_get_machine(&elf), format, &entry, &arch, &mode)) {
+    } else if (!xxemul_elf_machine_mode(xx_elf_get_machine(&elf), format, &entry, &arch, &mode) || (elf.data_encoding != XX_ELF_DATA_LSB) != (arch == XXEMUL_ARCH_SPARC)) {
         *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
         goto done;
     }
@@ -226,7 +233,7 @@ xxemul *xxemul_load_elf(xxemul_image_format format, const uint8_t *image, size_t
             goto done;
         }
         /* The static MIPS/PPC/SPU loader has no guest interpreter or dynamic linker. */
-        if ((arch == XXEMUL_ARCH_MIPS || arch == XXEMUL_ARCH_PPC || arch == XXEMUL_ARCH_SPU || arch == XXEMUL_ARCH_RISCV) && (program->type == 2u || program->type == 3u)) {
+        if ((arch == XXEMUL_ARCH_MIPS || arch == XXEMUL_ARCH_PPC || arch == XXEMUL_ARCH_SPU || arch == XXEMUL_ARCH_RISCV || arch == XXEMUL_ARCH_SPARC) && (program->type == 2u || program->type == 3u)) {
             *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
             goto done;
         }

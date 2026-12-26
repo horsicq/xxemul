@@ -675,6 +675,9 @@ static int linux_initial_stack(xxemul_linux_process *process, int argc, const ch
         process->emulator->ppc.gpr[1] = sp;
     } else if (process->emulator->arch == XXEMUL_ARCH_RISCV) {
         process->emulator->riscv.x[2] = sp;
+    } else if (process->emulator->arch == XXEMUL_ARCH_SPARC) {
+        /* The words of a window lie between the stack pointer and the arguments; in 64 bits it is biased. */
+        process->emulator->sparc.r[14] = process->is_64 ? sp - 128 - 2047 : sp - 64;
     } else if (process->is_64) {
         process->emulator->mips64.gpr[29] = sp;
         process->emulator->mips64.gpr[2] = 0;
@@ -694,7 +697,7 @@ static xxemul_linux_process *linux_new_process(xxemul *emulator, const char *gue
            (emulator->mode == XXEMUL_MODE_ARM_A32 || emulator->mode == XXEMUL_MODE_ARM_T32 || emulator->mode == XXEMUL_MODE_ARM_A64)) ||
           (emulator->arch == XXEMUL_ARCH_PPC && (emulator->mode == XXEMUL_MODE_PPC32_BE || emulator->mode == XXEMUL_MODE_PPC32_LE ||
                                                  emulator->mode == XXEMUL_MODE_PPC64_BE || emulator->mode == XXEMUL_MODE_PPC64_LE)) ||
-          emulator->arch == XXEMUL_ARCH_RISCV ||
+          emulator->arch == XXEMUL_ARCH_RISCV || emulator->arch == XXEMUL_ARCH_SPARC ||
           (emulator->arch == XXEMUL_ARCH_MIPS && (emulator->mode == XXEMUL_MODE_MIPS32 || emulator->mode == XXEMUL_MODE_MIPS32_BE ||
                                                   emulator->mode == XXEMUL_MODE_MIPS64 || emulator->mode == XXEMUL_MODE_MIPS64_BE))))
         return NULL;
@@ -704,9 +707,9 @@ static xxemul_linux_process *linux_new_process(xxemul *emulator, const char *gue
     process->is_64 =
         emulator->mode == XXEMUL_MODE_X86_64 || emulator->mode == XXEMUL_MODE_ARM_A64 || emulator->mode == XXEMUL_MODE_PPC64_BE ||
         emulator->mode == XXEMUL_MODE_PPC64_LE || emulator->mode == XXEMUL_MODE_MIPS64 || emulator->mode == XXEMUL_MODE_MIPS64_BE ||
-        emulator->mode == XXEMUL_MODE_RISCV64;
+        emulator->mode == XXEMUL_MODE_RISCV64 || emulator->mode == XXEMUL_MODE_SPARC64;
     process->big_endian = emulator->mode == XXEMUL_MODE_PPC32_BE || emulator->mode == XXEMUL_MODE_PPC64_BE ||
-                          emulator->mode == XXEMUL_MODE_MIPS32_BE || emulator->mode == XXEMUL_MODE_MIPS64_BE;
+                          emulator->mode == XXEMUL_MODE_MIPS32_BE || emulator->mode == XXEMUL_MODE_MIPS64_BE || emulator->arch == XXEMUL_ARCH_SPARC;
     process->next_map = process->is_64 ? UINT64_C(0x100000000) : UINT64_C(0x10000000);
     process->exec_fd = -1;
     {
@@ -811,6 +814,8 @@ void xxemul_linux_destroy(xxemul_linux_process *process)
                     ? (process->is_64 ? (process->big_endian ? "ppc64" : "ppc64le") : (process->big_endian ? "ppc" : "ppcle"))
                 : process->emulator->arch == XXEMUL_ARCH_RISCV
                     ? (process->is_64 ? "riscv64" : "riscv32")
+                : process->emulator->arch == XXEMUL_ARCH_SPARC
+                    ? (process->is_64 ? "sparc64" : "sparc")
                 : process->emulator->arch == XXEMUL_ARCH_ARM
                     ? (process->is_64 ? "arm64" : "arm-eabi")
                     : (process->is_64 ? (process->big_endian ? "mips-n64-be" : "mips-n64-le") : (process->big_endian ? "mips-o32-be" : "mips-o32-le")),
@@ -973,6 +978,7 @@ static uint64_t linux_arg(xxemul_linux_process *process, unsigned index)
     if (emulator->arch == XXEMUL_ARCH_MIPS && process->is_64) return index < 8u ? emulator->mips64.gpr[4u + index] : 0;
     if (index >= 6u) return 0;
     if (emulator->arch == XXEMUL_ARCH_RISCV) return emulator->riscv.x[10u + index] & (process->is_64 ? UINT64_MAX : UINT32_MAX);
+    if (emulator->arch == XXEMUL_ARCH_SPARC) return emulator->sparc.r[8u + index] & (process->is_64 ? UINT64_MAX : UINT32_MAX);
     if (emulator->arch == XXEMUL_ARCH_PPC) return emulator->ppc.gpr[3u + index] & (process->is_64 ? UINT64_MAX : UINT32_MAX);
     if (emulator->arch == XXEMUL_ARCH_ARM) return emulator->arm.gpr[index] & (process->is_64 ? UINT64_MAX : UINT32_MAX);
     if (emulator->arch == XXEMUL_ARCH_MIPS) {
@@ -1008,6 +1014,12 @@ static void linux_result(xxemul_linux_process *process, uint64_t result)
         emulator->arm.gpr[0] = process->is_64 ? result : (uint32_t)result;
     } else if (emulator->arch == XXEMUL_ARCH_RISCV) {
         emulator->riscv.x[10] = process->is_64 ? result : (uint64_t)(int64_t)(int32_t)result;
+    } else if (emulator->arch == XXEMUL_ARCH_SPARC) {
+        /* The positive errno, and the carry flags tell a failure. */
+        int error = result >= (uint64_t)-(int64_t)4095;
+        uint64_t value = error ? UINT64_C(0) - result : result;
+        emulator->sparc.r[8] = process->is_64 ? value : (uint32_t)value;
+        emulator->sparc.ccr = (emulator->sparc.ccr & ~UINT32_C(0x11)) | (error ? UINT32_C(0x11) : 0);
     } else if (emulator->arch == XXEMUL_ARCH_PPC) {
         /* Classic sc returns positive errno and signals failure in CR0.SO. */
         int error = result >= (uint64_t)-(int64_t)4095;
@@ -2997,6 +3009,7 @@ xxemul_status xxemul_linux_dispatch(xxemul_linux_process *process)
     if (emulator->arch == XXEMUL_ARCH_ARM) number = (uint32_t)emulator->arm.gpr[process->is_64 ? 8 : 7];
     else if (emulator->arch == XXEMUL_ARCH_PPC) number = (uint32_t)emulator->ppc.gpr[0];
     else if (emulator->arch == XXEMUL_ARCH_RISCV) number = (uint32_t)emulator->riscv.x[17];
+    else if (emulator->arch == XXEMUL_ARCH_SPARC) number = (uint32_t)emulator->sparc.r[1];
     else if (emulator->arch == XXEMUL_ARCH_MIPS)
         number = process->is_64 ? (emulator->mips64.gpr[2] > UINT32_MAX ? UINT32_MAX : (uint32_t)emulator->mips64.gpr[2]) : emulator->mips.gpr[2];
     else number = (uint32_t)emulator->x86.gpr[XXEMUL_X86_RAX];
@@ -3014,6 +3027,7 @@ xxemul_status xxemul_linux_dispatch(xxemul_linux_process *process)
     else if (emulator->arch == XXEMUL_ARCH_ARM) result = process->is_64 ? linux_dispatch_arm64(process, number) : linux_dispatch_arm32(process, number);
     else if (emulator->arch == XXEMUL_ARCH_PPC) result = linux_dispatch_ppc(process, number);
     else if (emulator->arch == XXEMUL_ARCH_RISCV) result = linux_dispatch_arm64(process, number); /* both use the generic table */
+    else if (emulator->arch == XXEMUL_ARCH_SPARC) result = linux_dispatch_ppc(process, number == 188 ? 1 : number); /* The old numbers, as far as that table goes; exit_group is 188. */
     else if (emulator->arch == XXEMUL_ARCH_MIPS) result = process->is_64 ? linux_dispatch_mips64(process, number) : linux_dispatch_mips32(process, number);
     else result = process->is_64 ? linux_dispatch_amd64(process, number) : linux_dispatch_i386(process, number);
     if (process->argument_fault) result = linux_error(LINUX_EFAULT);

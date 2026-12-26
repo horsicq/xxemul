@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* Model-owned fallback for windows without a guest-rendered client surface. */
+#include "xxemul/xxemul_unifont.h"
 enum { WIN_GLYPH_WIDTH = 8, WIN_GLYPH_HEIGHT = 19, WIN_GLYPH_FIRST = 32, WIN_GLYPH_COUNT = 95 };
 
 typedef struct win_paint_rect {
@@ -51,6 +52,83 @@ static void win_paint_frame(win_painter *painter, win_paint_rect area, uint32_t 
     win_paint_fill(painter, (win_paint_rect){area.right - 1, area.top, area.right, area.bottom}, color);
 }
 
+/* Classic (Windows 2000) two-pixel 3D edge. raised: white/light top-left,
+ * dark-shadow/black bottom-right; sunken swaps them. */
+static void win_paint_bevel(win_painter *painter, win_paint_rect area, int sunken)
+{
+    const uint32_t tl_out = sunken ? 0xff808080u : 0xffffffffu;
+    const uint32_t br_out = sunken ? 0xffffffffu : 0xff000000u;
+    const uint32_t tl_in = sunken ? 0xff000000u : 0xffdfdfdfu;
+    const uint32_t br_in = sunken ? 0xffdfdfdfu : 0xff808080u;
+    if (!win_paint_has_area(area)) return;
+    win_paint_fill(painter, (win_paint_rect){area.left, area.top, area.right, area.top + 1}, tl_out);
+    win_paint_fill(painter, (win_paint_rect){area.left, area.top, area.left + 1, area.bottom}, tl_out);
+    win_paint_fill(painter, (win_paint_rect){area.left, area.bottom - 1, area.right, area.bottom}, br_out);
+    win_paint_fill(painter, (win_paint_rect){area.right - 1, area.top, area.right, area.bottom}, br_out);
+    win_paint_fill(painter, (win_paint_rect){area.left + 1, area.top + 1, area.right - 1, area.top + 2}, tl_in);
+    win_paint_fill(painter, (win_paint_rect){area.left + 1, area.top + 1, area.left + 2, area.bottom - 1}, tl_in);
+    win_paint_fill(painter, (win_paint_rect){area.left + 1, area.bottom - 2, area.right - 1, area.bottom - 1}, br_in);
+    win_paint_fill(painter, (win_paint_rect){area.right - 2, area.top + 1, area.right - 1, area.bottom - 1}, br_in);
+}
+
+/* Blit one ASCII cell from the VGA atlas, scaled to glyph_height. */
+static void win_paint_atlas_glyph(win_painter *painter, win_paint_rect clip, int64_t x0, int64_t top,
+                                  int64_t glyph_height, int64_t source_top, int64_t source_height,
+                                  unsigned glyph, uint32_t color)
+{
+    enum { FONT_STRIDE = WIN_GLYPH_COUNT * WIN_GLYPH_WIDTH };
+    win_paint_rect visible;
+    if (glyph_height <= 0) return;
+    glyph -= WIN_GLYPH_FIRST;
+    visible = win_paint_intersect(clip, (win_paint_rect){x0, top, x0 + WIN_GLYPH_WIDTH, top + glyph_height});
+    if (!win_paint_has_area(visible)) return;
+    for (int64_t y = visible.top; y < visible.bottom; ++y) {
+        int64_t source_y = source_top + ((2 * (y - top) + 1) * source_height) / (2 * glyph_height);
+        const uint32_t *glyph_line = painter->glyphs + (size_t)source_y * FONT_STRIDE + glyph * WIN_GLYPH_WIDTH;
+        uint32_t *row = painter->process->device_pixels + (size_t)y * painter->stride;
+        for (int64_t x = visible.left; x < visible.right; ++x)
+            if (glyph_line[x - x0] == 0xffffffffu) row[x] = color;
+    }
+}
+
+/* Blit one Unifont glyph (16 rows tall) 1:1 horizontally, scaled vertically
+ * into [top, top + th); tw is the glyph's native width (8 or 16). */
+static void win_paint_unifont_glyph(win_painter *painter, win_paint_rect clip, int64_t x0, int64_t top,
+                                    int tw, int64_t th, uint32_t cp, uint32_t color)
+{
+    int gw = 0;
+    const uint8_t *glyph = xxemul_unifont_glyph(cp, &gw);
+    if (!glyph || th <= 0) return;
+    for (int64_t dy = 0; dy < th; ++dy) {
+        int64_t py = top + dy;
+        int source_row;
+        const uint8_t *row;
+        uint32_t *dst;
+        if (py < clip.top || py >= clip.bottom) continue;
+        source_row = (int)((dy * 16) / th);
+        if (source_row > 15) source_row = 15;
+        row = glyph + (gw == 16 ? source_row * 2 : source_row);
+        dst = painter->process->device_pixels + (size_t)py * painter->stride;
+        for (int c = 0; c < tw; ++c) {
+            uint8_t bits = (gw == 16 && c >= 8) ? row[1] : row[0];
+            if (bits & (0x80u >> (c & 7))) {
+                int64_t px = x0 + c;
+                if (px >= clip.left && px < clip.right) dst[px] = color;
+            }
+        }
+    }
+}
+
+/* Per-character advance in pixels: ASCII and halfwidth glyphs are 8 px wide,
+ * fullwidth Unifont glyphs (CJK and similar) are 16 px. */
+static int win_paint_advance(uint16_t scalar, int masked)
+{
+    int width = 0;
+    if (masked || (scalar >= 32u && scalar < 127u)) return WIN_GLYPH_WIDTH;
+    if (xxemul_unifont_glyph(scalar, &width) && width == 16) return 2 * WIN_GLYPH_WIDTH;
+    return WIN_GLYPH_WIDTH;
+}
+
 static void win_paint_text(win_painter *painter, win_paint_rect area, const uint16_t *text,
                            uint32_t color, int centered, int masked, int caret)
 {
@@ -58,11 +136,6 @@ static void win_paint_text(win_painter *painter, win_paint_rect area, const uint
     if (!win_paint_has_area(clip)) return;
     size_t length = 0;
     while (length < 256u && text[length] && text[length] != '\r' && text[length] != '\n') ++length;
-    const uint64_t room = (uint64_t)(area.right - area.left) / WIN_GLYPH_WIDTH;
-    const size_t count = length < room ? length : (size_t)room;
-    const size_t start = caret && length > count ? length - count : 0;
-    const int64_t text_width = (int64_t)count * WIN_GLYPH_WIDTH;
-    const int64_t left = centered ? area.left + (area.right - area.left - text_width) / 2 : area.left;
     /* The VGA glyph has two blank rows at each edge. In a tight control,
      * remove those rows first, then fit the ink without dropping descenders. */
     const int64_t available_height = area.bottom - area.top;
@@ -70,25 +143,42 @@ static void win_paint_text(win_painter *painter, win_paint_rect area, const uint
     const int64_t source_height = WIN_GLYPH_HEIGHT - 2 * source_top;
     const int64_t glyph_height = available_height < source_height ? available_height : source_height;
     const int64_t top = area.top + (available_height - glyph_height) / 2;
-    enum { FONT_STRIDE = WIN_GLYPH_COUNT * WIN_GLYPH_WIDTH };
-    for (size_t i = 0; i < count; ++i) {
-        const uint16_t scalar = text[start + i];
-        unsigned glyph = masked ? '*' : scalar >= 32u && scalar < 127u ? scalar : '?';
-        glyph -= WIN_GLYPH_FIRST;
-        const int64_t x0 = left + (int64_t)i * WIN_GLYPH_WIDTH;
-        win_paint_rect visible = win_paint_intersect(clip, (win_paint_rect){x0, top,
-            x0 + WIN_GLYPH_WIDTH, top + glyph_height});
-        if (!win_paint_has_area(visible)) continue;
-        for (int64_t y = visible.top; y < visible.bottom; ++y) {
-            int64_t source_y = source_top + ((2 * (y - top) + 1) * source_height) / (2 * glyph_height);
-            const uint32_t *glyph_line = painter->glyphs + (size_t)source_y * FONT_STRIDE + glyph * WIN_GLYPH_WIDTH;
-            uint32_t *row = painter->process->device_pixels + (size_t)y * painter->stride;
-            for (int64_t x = visible.left; x < visible.right; ++x)
-                if (glyph_line[x - x0] == 0xffffffffu) row[x] = color;
+    const int64_t box_width = area.right - area.left;
+    /* Measure the run, then fit it: keep the head, or the tail for a caret. */
+    int advance[256];
+    int64_t run_width = 0;
+    size_t start = 0, end = length, i;
+    for (i = 0; i < length; ++i) {
+        advance[i] = win_paint_advance(text[i], masked);
+        run_width += advance[i];
+    }
+    if (run_width > box_width) {
+        if (caret) {
+            int64_t fit = 0;
+            start = length;
+            while (start > 0 && fit + advance[start - 1] <= box_width) fit += advance[--start];
+            run_width = fit;
+        } else {
+            int64_t fit = 0;
+            end = 0;
+            while (end < length && fit + advance[end] <= box_width) fit += advance[end++];
+            run_width = fit;
         }
     }
+    const int64_t left = centered ? area.left + (box_width - run_width) / 2 : area.left;
+    int64_t x = left;
+    for (i = start; i < end; ++i) {
+        uint16_t scalar = masked ? (uint16_t)'*' : text[i];
+        if (scalar >= 32u && scalar < 127u)
+            win_paint_atlas_glyph(painter, clip, x, top, glyph_height, source_top, source_height, scalar, color);
+        else if (xxemul_unifont_glyph(scalar, NULL))
+            win_paint_unifont_glyph(painter, clip, x, top, advance[i], glyph_height, scalar, color);
+        else
+            win_paint_atlas_glyph(painter, clip, x, top, glyph_height, source_top, source_height, '?', color);
+        x += advance[i];
+    }
     if (caret) {
-        const int64_t position = left + text_width < area.right ? left + text_width : area.right - 1;
+        const int64_t position = x < area.right ? x : area.right - 1;
         const int64_t padding = glyph_height > 6 ? 1 : 0;
         const win_paint_rect line = win_paint_intersect(clip,
             (win_paint_rect){position, top + padding, position + 1, top + glyph_height - padding});
@@ -114,16 +204,15 @@ static void win_paint_control(win_painter *painter, win_gui_object *object, win_
     const int focused = win_device_focused(painter->process) == object;
     const int pressed = painter->process->gui_pressed_control == win_window_handle(painter->process, object) &&
         painter->process->gui_pressed_generation == object->generation;
-    const uint32_t ink = enabled ? 0xff1e2d38u : 0xff70818bu;
-    const uint32_t edge = focused ? 0xff19708au : 0xff718694u;
+    const uint32_t ink = enabled ? 0xff000000u : 0xff808080u;
     if (object->class_ordinal == WIN_GUI_PROGRESS_ORDINAL && object->stock_procedure) {
-        win_paint_fill(painter, area, 0xfff4f8fau);
-        win_paint_frame(painter, area, edge);
+        win_paint_fill(painter, area, 0xffc0c0c0u);
+        win_paint_bevel(painter, area, 1);
         win_paint_rect fill = win_paint_inset(area, 2);
         int64_t range = (int64_t)object->maximum - object->minimum;
         if (range > 0 && win_paint_has_area(fill)) {
             fill.right = fill.left + (fill.right - fill.left) * ((int64_t)object->position - object->minimum) / range;
-            win_paint_fill(painter, fill, 0xff19708au);
+            win_paint_fill(painter, fill, 0xff000080u);
         }
         return;
     }
@@ -132,38 +221,42 @@ static void win_paint_control(win_painter *painter, win_gui_object *object, win_
     case XXEMUL_WINDOWS_GUI_ROLE_LABEL:
         break;
     case XXEMUL_WINDOWS_GUI_ROLE_EDIT:
-        win_paint_fill(painter, area, enabled ? 0xfffbfdfeu : 0xffe6edf0u);
-        win_paint_frame(painter, area, edge);
+        win_paint_fill(painter, area, enabled ? 0xffffffffu : 0xffc0c0c0u);
+        win_paint_bevel(painter, area, 1);
         win_paint_text(painter, win_paint_inset(area, 3), object->text, ink, 0, (object->style & 0x20u) != 0, focused);
         return;
     case XXEMUL_WINDOWS_GUI_ROLE_BUTTON: {
-        const int primary = (object->style & 0xfu) == 1u;
-        const uint32_t fill = !enabled ? 0xffd0dbe1u : pressed ? 0xff246078u : primary ? 0xffc7e4efu : 0xffe2edf1u;
-        win_paint_fill(painter, area, fill);
-        win_paint_frame(painter, area, edge);
-        if (focused && !pressed) win_paint_frame(painter, win_paint_inset(area, 3), edge);
-        win_paint_text(painter, win_paint_inset(area, 4), object->text, pressed ? 0xfff5faffu : ink, 1, 0, 0);
+        win_paint_rect label = win_paint_inset(area, 4);
+        win_paint_fill(painter, area, 0xffc0c0c0u);
+        win_paint_bevel(painter, area, pressed ? 1 : 0);
+        if (focused) win_paint_frame(painter, win_paint_inset(area, 3), 0xff000000u);
+        if (pressed) { ++label.left; ++label.top; ++label.right; ++label.bottom; }
+        win_paint_text(painter, label, object->text, ink, 1, 0, 0);
         return;
     }
     case XXEMUL_WINDOWS_GUI_ROLE_CHECKBOX:
     case XXEMUL_WINDOWS_GUI_ROLE_RADIO: {
-        const int64_t top = (area.top + area.bottom - 12) / 2;
-        const win_paint_rect marker = {area.left + 2, top, area.left + 14, top + 12};
-        win_paint_fill(painter, marker, pressed ? 0xff246078u : 0xfffbfdfeu);
-        win_paint_frame(painter, marker, edge);
-        if (object->button_check_state == 1u) win_paint_fill(painter, win_paint_inset(marker, 3), 0xff246078u);
-        else if (object->button_check_state == 2u)
-            win_paint_fill(painter, (win_paint_rect){marker.left + 3, top + 5, marker.right - 3, top + 7}, 0xff246078u);
-        area.left += 16;
+        const int64_t top = (area.top + area.bottom - 13) / 2;
+        const win_paint_rect marker = {area.left + 2, top, area.left + 15, top + 13};
+        win_paint_fill(painter, marker, enabled ? 0xffffffffu : 0xffc0c0c0u);
+        win_paint_bevel(painter, marker, 1);
+        if (object->button_check_state == 1u) {
+            const win_paint_rect tick = win_paint_inset(marker, 3);
+            win_paint_fill(painter, (win_paint_rect){tick.left, tick.top + 2, tick.left + 2, tick.bottom}, ink);
+            win_paint_fill(painter, (win_paint_rect){tick.left, tick.bottom - 2, tick.right, tick.bottom}, ink);
+        } else if (object->button_check_state == 2u)
+            win_paint_fill(painter, win_paint_inset(marker, 4), 0xff808080u);
+        area.left += 18;
         break;
     }
     case XXEMUL_WINDOWS_GUI_ROLE_GROUP:
-        win_paint_frame(painter, area, edge);
+        win_paint_frame(painter, area, 0xff808080u);
+        win_paint_frame(painter, (win_paint_rect){area.left + 1, area.top + 1, area.right + 1, area.bottom + 1}, 0xffffffffu);
         if (area.bottom > area.top + WIN_GLYPH_HEIGHT) area.bottom = area.top + WIN_GLYPH_HEIGHT;
         break;
     default:
-        win_paint_fill(painter, area, 0xfff4f8fau);
-        win_paint_frame(painter, area, edge);
+        win_paint_fill(painter, area, 0xffc0c0c0u);
+        win_paint_bevel(painter, area, 0);
         break;
     }
     win_paint_text(painter, win_paint_inset(area, 2), object->text, ink, 0, 0, 0);
@@ -197,12 +290,13 @@ static void win_paint_object(win_painter *painter, win_gui_object *object, int a
             win_paint_fill(painter, area, 0xff131e27u);
             win_paint_bitmap(painter, area, bitmap);
         } else if (win_device_top_level(object)) {
-            win_paint_fill(painter, area, 0xffdbe5eau);
-            win_paint_frame(painter, area, 0xff162833u);
+            win_paint_fill(painter, area, 0xffc0c0c0u);
+            win_paint_bevel(painter, area, 0);
+            win_paint_frame(painter, area, 0xff000000u);
             if (object->text[0] || (object->style & 0x00c00000u)) {
                 win_paint_rect title = win_paint_title_area(painter, object, area);
-                win_paint_fill(painter, title, active ? 0xff275b6eu : 0xff4a6372u);
-                win_paint_text(painter, win_paint_inset(title, 2), object->text, 0xfff6fbfdu, 0, 0, 0);
+                win_paint_fill(painter, title, active ? 0xff000080u : 0xff808080u);
+                win_paint_text(painter, win_paint_inset(title, 2), object->text, 0xffffffffu, 0, 0, 0);
             }
         } else {
             win_paint_control(painter, object, area);

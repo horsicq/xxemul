@@ -99,6 +99,7 @@ static int xxemul_config_addressable(const xxemul_config *config, cdisasm_cpu_id
             break;
         case XXEMUL_MODE_X86_32: case XXEMUL_MODE_ARM_A32: case XXEMUL_MODE_ARM_T32: case XXEMUL_MODE_MIPS32:
         case XXEMUL_MODE_MIPS32_BE: case XXEMUL_MODE_M68K: case XXEMUL_MODE_PPC32_BE: case XXEMUL_MODE_PPC32_LE: case XXEMUL_MODE_PPC32_VLE: case XXEMUL_MODE_RISCV32:
+        case XXEMUL_MODE_SPARC32:
             if (last_address > UINT32_MAX) return 0;
             break;
     }
@@ -277,6 +278,9 @@ xxemul *xxemul_create_cpu(const xxemul_config *config, uint32_t cpu_id, xxemul_s
 #endif
 #if XXEMUL_ENABLE_RISCV
         case XXEMUL_ARCH_RISCV: xxemul_riscv_init(emulator, config->entry_address, stack_top); return emulator;
+#endif
+#if XXEMUL_ENABLE_SPARC
+        case XXEMUL_ARCH_SPARC: xxemul_sparc_init(emulator, config->entry_address, stack_top); return emulator;
 #endif
 #if XXEMUL_ENABLE_MOS65XX
         case XXEMUL_ARCH_MOS65XX: xxemul_mos65xx_init(emulator, config->entry_address, stack_top); return emulator;
@@ -1846,6 +1850,9 @@ static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info)
 #if XXEMUL_ENABLE_RISCV
         case XXEMUL_ARCH_RISCV: return xxemul_riscv_step(emulator, info);
 #endif
+#if XXEMUL_ENABLE_SPARC
+        case XXEMUL_ARCH_SPARC: return xxemul_sparc_step(emulator, info);
+#endif
 #if XXEMUL_ENABLE_MOS65XX
         case XXEMUL_ARCH_MOS65XX: return xxemul_mos65xx_step(emulator, info);
 #endif
@@ -2035,6 +2042,9 @@ static size_t xxemul_format_instruction(xxemul *emulator, char *buffer, size_t b
 #endif
 #if XXEMUL_ENABLE_RISCV
         case XXEMUL_ARCH_RISCV: return xxemul_riscv_format_current(emulator, buffer, buffer_size);
+#endif
+#if XXEMUL_ENABLE_SPARC
+        case XXEMUL_ARCH_SPARC: return xxemul_sparc_format_current(emulator, buffer, buffer_size);
 #endif
 #if XXEMUL_ENABLE_MOS65XX
         case XXEMUL_ARCH_MOS65XX: return xxemul_mos65xx_format_current(emulator, buffer, buffer_size);
@@ -2253,6 +2263,7 @@ xxemul_status xxemul_get_current_address(const xxemul *emulator, uint64_t *addre
         case XXEMUL_ARCH_PPC: *address = emulator->ppc.pc; return XXEMUL_STATUS_OK;
         case XXEMUL_ARCH_SPU: *address = emulator->spu.pc; return XXEMUL_STATUS_OK;
         case XXEMUL_ARCH_RISCV: *address = emulator->riscv.pc; return XXEMUL_STATUS_OK;
+        case XXEMUL_ARCH_SPARC: *address = emulator->sparc.pc; return XXEMUL_STATUS_OK;
         case XXEMUL_ARCH_MOS65XX: *address = emulator->mos65xx.pc; return XXEMUL_STATUS_OK;
         case XXEMUL_ARCH_Z80: *address = emulator->z80.pc; return XXEMUL_STATUS_OK;
         case XXEMUL_ARCH_M680X: *address = emulator->m680x.pc; return XXEMUL_STATUS_OK;
@@ -2287,6 +2298,7 @@ xxemul_status xxemul_get_stack_address(const xxemul *emulator, uint64_t *address
         case XXEMUL_ARCH_SPU: *address = xxemul_spu_stack_address(emulator); return XXEMUL_STATUS_OK;
 #endif
         case XXEMUL_ARCH_RISCV: *address = emulator->riscv.x[2] & (emulator->decode_mode == 64 ? UINT64_MAX : UINT32_MAX); return XXEMUL_STATUS_OK;
+        case XXEMUL_ARCH_SPARC: *address = emulator->decode_mode == 64 ? emulator->sparc.r[14] + 2047 : (uint32_t)emulator->sparc.r[14]; return XXEMUL_STATUS_OK;
         case XXEMUL_ARCH_MOS65XX: *address = emulator->mos65xx.sp; return XXEMUL_STATUS_OK;
 #if XXEMUL_ENABLE_Z80
         case XXEMUL_ARCH_Z80: *address = xxemul_z80_stack_address(emulator); return XXEMUL_STATUS_OK;

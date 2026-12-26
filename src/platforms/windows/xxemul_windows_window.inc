@@ -518,14 +518,28 @@ static xxemul_status win_window_cbt_apply(xxemul_windows *p,win_gui_object *o,ui
     memset(title,0,sizeof(title));
     if(name){
         uint64_t limit=width==8u?UINT64_MAX:UINT32_MAX;
-        for(i=0;i<256u;i++){
-            uint64_t ch,delta=i*(wide?2u:1u);
-            if(name>limit||delta>limit-name)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            if(!win_load(p,name+delta,(uint8_t)(wide?2u:1u),&ch))return XXEMUL_STATUS_ADDRESS_FAULT;
-            title[i]=wide?(uint16_t)ch:win_reg_ansi((uint8_t)ch);
-            if(!ch)break;
+        if(name>limit)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        if(wide){
+            for(i=0;i<256u;i++){
+                uint64_t ch,delta=i*2u;
+                if(delta>limit-name)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                if(!win_load(p,name+delta,2u,&ch))return XXEMUL_STATUS_ADDRESS_FAULT;
+                title[i]=(uint16_t)ch;
+                if(!ch)break;
+            }
+            if(i==256u)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        }else{
+            unsigned char raw[1024];size_t rl=0u;
+            for(;;){
+                uint64_t ch;
+                if(rl>=sizeof(raw))return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                if((uint64_t)rl>limit-name)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                if(!win_load(p,name+rl,1u,&ch))return XXEMUL_STATUS_ADDRESS_FAULT;
+                if(!ch)break;
+                raw[rl++]=(unsigned char)ch;
+            }
+            win_ansi_to_utf16(raw,rl,title,255u);
         }
-        if(i==256u)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     }
     cx=(int32_t)win_le32(cs+off+4u);cy=(int32_t)win_le32(cs+off);
     o->x=(int32_t)win_le32(cs+off+12u);o->y=(int32_t)win_le32(cs+off+8u);

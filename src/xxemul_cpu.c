@@ -7,6 +7,9 @@
 #if XXEMUL_ENABLE_RISCV
 #include <cdisasm/cdisasm_riscv.h>
 #endif
+#if XXEMUL_ENABLE_SPARC
+#include <cdisasm/cdisasm_sparc.h>
+#endif
 
 /* In order of preference for a profile without an explicit mode. */
 static const struct {
@@ -51,6 +54,9 @@ static const struct {
 #if XXEMUL_ENABLE_RISCV
     {XXEMUL_ARCH_RISCV, XXEMUL_MODE_RISCV64, 64}, {XXEMUL_ARCH_RISCV, XXEMUL_MODE_RISCV32, 32},
 #endif
+#if XXEMUL_ENABLE_SPARC
+    {XXEMUL_ARCH_SPARC, XXEMUL_MODE_SPARC64, 64}, {XXEMUL_ARCH_SPARC, XXEMUL_MODE_SPARC32, 32},
+#endif
 };
 
 static const cdisasm_cpu_id default_cpus[] = {
@@ -87,6 +93,9 @@ static const cdisasm_cpu_id default_cpus[] = {
 #endif
 #if XXEMUL_ENABLE_RISCV
     [XXEMUL_ARCH_RISCV] = CDISASM_RISCV_CPU_RISCV64,
+#endif
+#if XXEMUL_ENABLE_SPARC
+    [XXEMUL_ARCH_SPARC] = CDISASM_SPARC_CPU_V9,
 #endif
 };
 

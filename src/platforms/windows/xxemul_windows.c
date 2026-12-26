@@ -32,6 +32,7 @@
 #include <xxfclib/formats/executable/pe/xx_pe.h>
 #include <xxfclib/formats/executable/pe/xx_pe_make.h>
 #include <xxfclib/formats/image/bmp/xx_bmp_rle.h>
+#include <xxfclib/codepages/xx_codepage.h>
 #if XXEMUL_ENABLE_DOTNET
 #include "xxemul/xxemul_dotnet_bcl.h"
 #endif
@@ -10149,6 +10150,56 @@ static int win_utf8_scalar(const uint8_t *bytes, size_t available, uint32_t *sca
     return 1;
 }
 
+/* Narrow a UTF-16 string for the system ANSI code page: CP1252 where it maps,
+ * GBK (CP936) for the CJK and other scalars CP1252 cannot express, and only
+ * then the fallback byte. This lets a Chinese app's own UTF-16 -> ANSI step
+ * (e.g. WideCharToMultiByte(CP_ACP)) keep its text instead of producing '?'. */
+static int win_ansi_page(uint32_t code_page)
+{
+    return code_page == 0u || code_page == 1u || code_page == 3u || code_page == 1252u;
+}
+
+static uint8_t *win_ansi_narrow(const uint8_t *wide, size_t units, uint8_t fallback,
+                                size_t *out_len, int *substituted)
+{
+    const xx_codepage *gbk = xx_codepage_by_number(936u);
+    uint8_t *out = (uint8_t *)malloc(units * 4u + 1u);
+    size_t used = 0u, i;
+    if (!out) return NULL;
+    for (i = 0u; i < units; ++i) {
+        uint32_t scalar = win_le16(wide + i * 2u);
+        size_t k, w;
+        int mapped = 0;
+        if (scalar >= 0xd800u && scalar <= 0xdbffu && i + 1u < units) {
+            uint32_t low = win_le16(wide + (i + 1u) * 2u);
+            if (low >= 0xdc00u && low <= 0xdfffu) {
+                scalar = 0x10000u + ((scalar - 0xd800u) << 10) + (low - 0xdc00u);
+                ++i;
+            }
+        }
+        if (scalar < 0x80u || (scalar >= 0xa0u && scalar <= 0xffu)) {
+            out[used++] = (uint8_t)scalar;
+            continue;
+        }
+        for (k = 0u; k < 32u; ++k)
+            if (win_cp1252_upper[k] == scalar) {
+                out[used++] = (uint8_t)(0x80u + k);
+                mapped = 1;
+                break;
+            }
+        if (mapped) continue;
+        w = 0u;
+        if (gbk && xx_codepage_encode(gbk, scalar, out + used, 4u, &w) == XX_CODEPAGE_OK && w) {
+            used += w;
+            continue;
+        }
+        out[used++] = fallback;
+        if (substituted) *substituted = 1;
+    }
+    *out_len = used;
+    return out;
+}
+
 #if defined(_WIN32)
 static xxemul_status win_multi_byte_to_wide(xxemul_windows *process, const uint64_t *arg, uint64_t *result)
 {
@@ -10218,6 +10269,38 @@ static xxemul_status win_wide_to_multi_byte(xxemul_windows *process, const uint6
     }
     status = win_conversion_input(process, arg[2], cch_wide, 2u, &input, &units);
     if (status != XXEMUL_STATUS_OK || input == NULL) return status;
+
+    if (win_ansi_page((uint32_t)code_page)) {
+        /* Use CP1252+GBK so Chinese captions survive the narrowing (the host's
+         * own ACP would turn them into '?'). */
+        uint8_t fallback = '?';
+        int subst = 0;
+        size_t out_len = 0u;
+        uint8_t *mb;
+        uint64_t default_char;
+        if (arg[6] != 0u && win_load(process, arg[6], 1u, &default_char)) fallback = (uint8_t)default_char;
+        mb = win_ansi_narrow(input, units, fallback, &out_len, &subst);
+        if (!mb) {
+            free(input);
+            process->last_error = 8u;
+            *result = 0u;
+            return XXEMUL_STATUS_OK;
+        }
+        if (cb_multi == 0) {
+            *result = (uint64_t)out_len;
+        } else if ((size_t)cb_multi < out_len) {
+            process->last_error = 122u;
+            *result = 0u;
+        } else if (!win_write(process, arg[4], mb, out_len)) {
+            status = XXEMUL_STATUS_ADDRESS_FAULT;
+        } else {
+            *result = (uint64_t)out_len;
+            if (arg[7] != 0u) win_store(process, arg[7], 4u, (uint32_t)subst);
+        }
+        free(mb);
+        free(input);
+        return status;
+    }
 
     if (cb_multi == 0) {
         int needed = WideCharToMultiByte(code_page, flags, (const wchar_t *)input, (int)units, NULL, 0, NULL, NULL);
@@ -10367,8 +10450,14 @@ static xxemul_status win_wide_to_multi_byte(xxemul_windows *process, const uint6
                     if (win_cp1252_upper[cp_index] == scalar) break;
                 }
                 if (cp_index == 32u) {
-                    output[used++] = fallback;
-                    substituted = 1;
+                    const xx_codepage *gbk = xx_codepage_by_number(936u);
+                    size_t gbk_len = 0u;
+                    if (gbk && xx_codepage_encode(gbk, scalar, output + used, 4u, &gbk_len) == XX_CODEPAGE_OK && gbk_len) {
+                        used += gbk_len;
+                    } else {
+                        output[used++] = fallback;
+                        substituted = 1;
+                    }
                 } else output[used++] = (uint8_t)(0x80u + cp_index);
             }
         }
@@ -12753,19 +12842,91 @@ static uint64_t win_gui_initial_focus(xxemul_windows *process, uint64_t parent)
     }
     return 0u;
 }
+/* Widen a guest ANSI string into UTF-16. The system code page is picked
+ * automatically: a buffer that decodes cleanly as GBK (CP936) and contains at
+ * least one multi-byte character is treated as GBK, so the captions of Chinese
+ * tools render as real glyphs; anything else keeps the historical CP1252
+ * byte-for-byte widening, so Latin text is unaffected. */
+static size_t win_ansi_to_utf16(const unsigned char *raw, size_t raw_len, uint16_t *output, size_t outcap)
+{
+    const xx_codepage *cp = NULL;
+    const xx_codepage *gbk = xx_codepage_by_number(936u);
+    size_t oi = 0u, i = 0u;
+    if (gbk && raw_len) {
+        int clean = 1, has_multibyte = 0;
+        while (i < raw_len) {
+            size_t consumed = 0u;
+            uint32_t scalar = 0u;
+            if (xx_codepage_decode(gbk, raw + i, raw_len - i, &consumed, &scalar) != XX_CODEPAGE_OK || !consumed) {
+                clean = 0;
+                break;
+            }
+            if (consumed > 1u) has_multibyte = 1;
+            i += consumed;
+        }
+        if (clean && has_multibyte) cp = gbk;
+    }
+    if (!cp) {
+        for (i = 0u; i < raw_len && oi < outcap; ++i) output[oi++] = win_reg_ansi(raw[i]);
+        output[oi] = 0u;
+        return oi;
+    }
+    i = 0u;
+    while (i < raw_len && oi < outcap) {
+        size_t consumed = 0u;
+        uint32_t scalar = 0u;
+        if (xx_codepage_decode(cp, raw + i, raw_len - i, &consumed, &scalar) != XX_CODEPAGE_OK || !consumed) {
+            output[oi++] = win_reg_ansi(raw[i]);
+            i += 1u;
+            continue;
+        }
+        if (scalar <= 0xFFFFu) {
+            output[oi++] = (uint16_t)scalar;
+        } else if (oi + 1u < outcap) {
+            uint32_t v = scalar - 0x10000u;
+            output[oi++] = (uint16_t)(0xD800u + (v >> 10));
+            output[oi++] = (uint16_t)(0xDC00u + (v & 0x3FFu));
+        }
+        i += consumed;
+    }
+    output[oi] = 0u;
+    return oi;
+}
+
 static xxemul_status win_gui_read_text_value(xxemul_windows *process, uint64_t address, int wide,
                                              size_t limit, uint16_t *output)
 {
-    uint8_t bytes = wide ? 2u : 1u;
     memset(output, 0, 256u * sizeof(*output));
     if (!address) return XXEMUL_STATUS_OK;
+    if (wide) {
+        for (size_t i = 0u; i < limit; ++i) {
+            uint64_t value;
+            if (!win_load(process, address + i * 2u, 2u, &value)) return XXEMUL_STATUS_ADDRESS_FAULT;
+            if (!value) return XXEMUL_STATUS_OK;
+            if (i < 255u) output[i] = (uint16_t)value;
+        }
+        return XXEMUL_STATUS_LIMIT_REACHED;
+    }
+    /* Validate up to the caller's byte limit, even for text longer than the preview. */
+    unsigned char local[256];
+    unsigned char *raw = limit <= sizeof(local) ? local : (unsigned char *)malloc(limit);
+    xxemul_status status = XXEMUL_STATUS_LIMIT_REACHED;
+    if (!raw) return XXEMUL_STATUS_OUT_OF_MEMORY;
     for (size_t i = 0u; i < limit; ++i) {
         uint64_t value;
-        if (!win_load(process, address + i * bytes, bytes, &value)) return XXEMUL_STATUS_ADDRESS_FAULT;
-        if (!value) return XXEMUL_STATUS_OK;
-        if (i < 255u) output[i] = wide ? (uint16_t)value : win_reg_ansi((uint8_t)value);
+        if (!win_load(process, address + i, 1u, &value)) {
+            status = XXEMUL_STATUS_ADDRESS_FAULT;
+            break;
+        }
+        if (!value) {
+            win_ansi_to_utf16(raw, i, output, 255u);
+            status = XXEMUL_STATUS_OK;
+            break;
+        }
+        raw[i] = (unsigned char)value;
     }
-    return XXEMUL_STATUS_LIMIT_REACHED;
+    if (raw != local) free(raw);
+    return status;
 }
 
 static int win_gui_text(xxemul_windows *process, uint64_t address, int wide, uint16_t *output)
