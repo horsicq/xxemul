@@ -28,6 +28,10 @@
 #include "retro_audio.h"
 #define CX_UI_AUDIO 1
 #endif
+#if defined(_WIN32) && defined(CX_NATIVE_ATARIST)
+#include "retro_audio.h"
+#define CX_UI_AUDIO 1
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,7 +58,7 @@
 /* Toolbar/menu action IDs. Menu activations arrive as XXWIDGETS_EVENT_SHORTCUT
  * with value=action, the same path the toolbar buttons and keyboard shortcuts
  * use, so one handler serves all three. */
-enum { OPEN = 1, RESTART, PAUSE, DISASSEMBLY, TRACE, MOUNT, QUIT, OPTIONS, FULLSCREEN, SAVE_STATE, LOAD_STATE, SCREENSHOT, MOUNT_FOLDER, SHORTCUTS, OPEN_ARGS, VOLUME_UP, VOLUME_DOWN, MUTE };
+enum { OPEN = 1, RESTART, PAUSE, DISASSEMBLY, TRACE, MOUNT, QUIT, OPTIONS, FULLSCREEN, SAVE_STATE, LOAD_STATE, SCREENSHOT, MOUNT_FOLDER, SHORTCUTS, OPEN_ARGS, VOLUME_UP, VOLUME_DOWN, MUTE, DISK_A, DISK_B, TOS_ROM, TOS_BUILT_IN, MONITOR };
 #define RETRO_RECENT_MAX 8u
 #define RETRO_RECENT_ACTION_BASE 100 /* recent slot i -> this + i */
 
@@ -89,6 +93,13 @@ static const retro_command commands[] = {
     {"File", "Exit", "exit", "Ctrl+Alt+Q", QUIT, 1},
     {"Emulation", "Restart", "restart", "Ctrl+Alt+R", RESTART, 0},
     {"Emulation", "Pause", "pause", "Ctrl+Alt+P", PAUSE, 0},
+#ifdef CX_HAS_ATARI
+    {"Atari ST", "Insert Disk in Drive A...", "disk_a", "Ctrl+Alt+I", DISK_A, 0},
+    {"Atari ST", "Insert Disk in Drive B...", "disk_b", "Ctrl+Alt+B", DISK_B, 0},
+    {"Atari ST", "Start with TOS ROM...", "tos_rom", "Ctrl+Alt+Y", TOS_ROM, 1},
+    {"Atari ST", "Start with Built-in TOS", "tos_built_in", "Ctrl+Alt+N", TOS_BUILT_IN, 0},
+    {"Atari ST", "Monochrome Monitor", "monitor", "Ctrl+Alt+H", MONITOR, 0},
+#endif
     {"Audio", "Volume Up", "volume_up", "Ctrl+Alt+U", VOLUME_UP, 0},
     {"Audio", "Volume Down", "volume_down", "Ctrl+Alt+J", VOLUME_DOWN, 0},
     {"Audio", "Mute", "mute", "Ctrl+Alt+0", MUTE, 0},
@@ -140,6 +151,10 @@ typedef struct retro_settings {
     int volume;      /* host playback level 0..100 */
     int muted;       /* nonzero mutes host playback */
     int windows;     /* xxemul_windows_version (Windows) */
+#ifdef CX_HAS_ATARI
+    char tos[600];   /* ROM image, or empty for the built-in TOS */
+    int mono;        /* the monochrome monitor */
+#endif
 } retro_settings;
 
 /* The modal Options or Mount Folder window while it is open. Options has a CPU
@@ -181,6 +196,10 @@ typedef struct retro_window {
     xxwidgets_widget *args_label, *args_edit;
 #ifdef CX_HAS_DISK_IMAGES
     char *image_paths[GUEST_MAX_IMAGE_MOUNTS]; /* owned backing store for program.images[].path */
+#endif
+#ifdef CX_HAS_ATARI
+    char *disk_paths[2];  /* owned backing store for program.floppies[][0] */
+    uint64_t clock_guest, clock_host; /* the two clocks when the guest was last in step, us */
 #endif
 #ifdef CX_HAS_FOLDER_MOUNTS
     char *mount_paths[GUEST_MOUNT_SLOTS]; /* owned backing store for program.mounts[] */
@@ -470,6 +489,19 @@ static void start_guest(retro_window *ui, char *path, char *directory)
     }
     retro_screen_clear(&ui->screen);
     char error[512] = {0};
+#ifdef CX_NATIVE_ATARIST
+#ifdef CX_UI_AUDIO
+    if (!ui->options->smoke) {
+        if (!ui->audio) ui->audio = retro_audio_create();
+        if (ui->audio) retro_audio_set_volume(ui->audio, ui->settings.volume, ui->settings.muted);
+        retro_audio_drop(ui->audio);
+        ui->program.enable_audio = ui->audio != NULL;
+    }
+#endif
+#endif
+#ifdef CX_HAS_ATARI
+    ui->clock_guest = 0;
+#endif
     guest_machine *guest = guest_open(&ui->program, retro_screen_output, &ui->screen, error, sizeof(error));
     int cpu_rejected = guest && !apply_cpu(ui, guest);
 #ifdef CX_RETRO_GUEST_CPU
@@ -639,6 +671,10 @@ static int rebuild_menu(retro_window *ui)
         case SCREENSHOT: case SAVE_STATE: case LOAD_STATE: case DISASSEMBLY: case TRACE: enabled = running; break;
         case RESTART: enabled = ui->program.path != NULL; break;
         case PAUSE: enabled = running && ui->shown_state <= GUEST_WAITING; break;
+#ifdef CX_HAS_ATARI
+        case TOS_BUILT_IN: enabled = ui->program.tos_rom != NULL; break;
+        case MONITOR: if (ui->program.monochrome) label = "Color Monitor"; break;
+#endif
         case FULLSCREEN: if (ui->fullscreen) label = "Exit Fullscreen"; break;
         default: break;
         }
@@ -1938,6 +1974,11 @@ static int windows_effective(const retro_window *ui)
  * adapter=cga|ega|vga, sound=0|1, windows=win95|...|win11. Unknown keys and bad values are ignored. */
 static void settings_parse(retro_settings *settings, const char *text)
 {
+#ifdef CX_HAS_ATARI
+    if (!strncmp(text, "tos=", 4)) snprintf(settings->tos, sizeof(settings->tos), "%s", text + 4);
+    else if (!strncmp(text, "mono=", 5)) settings->mono = text[5] == '1' && !text[6];
+    else
+#endif
     if (!strncmp(text, "cpu=", 4)) {
         char *end = NULL;
         unsigned long id = strtoul(text + 4, &end, 0);
@@ -1980,7 +2021,7 @@ static void settings_parse(retro_settings *settings, const char *text)
 #ifdef CX_RETRO_RECENT
 static void settings_load(retro_window *ui)
 {
-    char path[600], line[128];
+    char path[600], line[700];
     FILE *file;
     if (!config_path(path, sizeof(path), "options")) return;
     file = fopen(path, "r");
@@ -2007,6 +2048,10 @@ static void settings_save(const retro_window *ui)
 #endif
     fprintf(file, "volume=%d\n", ui->settings.volume);
     fprintf(file, "muted=%d\n", ui->settings.muted != 0);
+#ifdef CX_HAS_ATARI
+    if (ui->settings.tos[0]) fprintf(file, "tos=%s\n", ui->settings.tos);
+    if (ui->settings.mono) fputs("mono=1\n", file);
+#endif
 #ifdef CX_RETRO_DOS
     if (adapter_index(ui->settings.adapter) >= 0) fprintf(file, "adapter=%s\n", adapter_names[adapter_index(ui->settings.adapter)]);
     fprintf(file, "sound=%d\n", ui->settings.sound != 0);
@@ -2080,6 +2125,147 @@ static void settings_to_program(retro_window *ui)
     (void)ui;
 #endif
 }
+
+#ifdef CX_HAS_ATARI
+/* Keep the machine chosen in the Atari ST menu and start the program again on it. */
+static void atari_machine_changed(retro_window *ui)
+{
+    ui->settings.mono = ui->program.monochrome;
+    ui->menu_dirty = 1;
+#ifdef CX_RETRO_RECENT
+    if (!ui->options->smoke) settings_save(ui);
+#endif
+    if (ui->program.path) start_guest(ui, NULL, NULL);
+}
+
+/* What the file dialog of a menu command returned; takes the path over. */
+static int atari_file_chosen(retro_window *ui, int action, char *path)
+{
+    char message[700];
+    if (action == TOS_ROM) {
+        const int fits = strlen(path) < sizeof(ui->settings.tos);
+        if (fits) {
+            strcpy(ui->settings.tos, path);
+            ui->program.tos_rom = ui->settings.tos;
+            atari_machine_changed(ui);
+        } else status(ui, "The path of the ROM image is too long");
+        free(path);
+        return fits;
+    }
+    const unsigned drive = action == DISK_B;
+    guest_lock(ui);
+    int inserted = !ui->guest || guest_insert_disk(ui->guest, drive, path);
+    guest_unlock(ui);
+    if (inserted) snprintf(message, sizeof(message), "Disk in drive %c: %s", (int)('A' + drive), path);
+    else snprintf(message, sizeof(message), "Cannot use %s as a disk of this guest", path);
+    status(ui, message);
+    if (inserted && (drive || !ui->guest)) { /* a restart starts from the first disk again */
+        free(ui->disk_paths[drive]);
+        ui->disk_paths[drive] = path;
+        ui->program.floppies[drive][0] = path;
+        ui->program.floppy_count[drive] = 1;
+    } else free(path);
+    return inserted;
+}
+
+static void atari_action(retro_window *ui, int action)
+{
+    char *path = NULL;
+    int accepted = 0;
+    if (action == MONITOR) {
+        ui->program.monochrome = !ui->program.monochrome;
+        atari_machine_changed(ui);
+        return;
+    }
+    if (action == TOS_BUILT_IN) {
+        ui->settings.tos[0] = '\0';
+        ui->program.tos_rom = NULL;
+        atari_machine_changed(ui);
+        return;
+    }
+    release_input(ui);
+    xxwidgets_status dialog = xxwidgets_file_dialog(ui->window, XXWIDGETS_FILE_DIALOG_OPEN,
+                                                    action == TOS_ROM ? "TOS ROM image" : action == DISK_A ? "Disk for drive A" : "Disk for drive B",
+                                                    NULL, &path, &accepted);
+    if (dialog != XXWIDGETS_OK) {
+        status(ui, xxwidgets_status_string(dialog));
+        return;
+    }
+    if (!accepted || !path) {
+        free(path);
+        return;
+    }
+    (void)atari_file_chosen(ui, action, path);
+}
+
+/* CX_RETRO_SMOKE_ATARI in a smoke test: menu commands separated by semicolons,
+ * "MONITOR", "BUILTIN", "TOS=FILE", "A=IMAGE" or "B=IMAGE". A "!" before a file
+ * command says that it has to fail. */
+static int smoke_atari(retro_window *ui)
+{
+    const char *next = getenv("CX_RETRO_SMOKE_ATARI");
+    int okay = 1;
+    while (okay && next && *next) {
+        char item[1200], *path;
+        const size_t length = strcspn(next, ";");
+        if (length >= sizeof(item)) return 0;
+        memcpy(item, next, length);
+        item[length] = '\0';
+        next += length + (next[length] == ';');
+        const int fails = item[0] == '!';
+        const char *command = item + fails, *file = strchr(command, '=');
+        if (!strcmp(command, "MONITOR")) {
+            const int before = ui->program.monochrome;
+            atari_action(ui, MONITOR);
+            okay = ui->program.monochrome == !before && ui->guest != NULL;
+        } else if (!strcmp(command, "BUILTIN")) {
+            atari_action(ui, TOS_BUILT_IN);
+            okay = !ui->program.tos_rom && ui->guest != NULL;
+        } else {
+            const int action = !strncmp(command, "TOS=", 4) ? TOS_ROM : !strncmp(command, "A=", 2) ? DISK_A : !strncmp(command, "B=", 2) ? DISK_B : 0;
+            if (!action || !file || !(path = malloc(strlen(file + 1) + 1u))) return 0;
+            strcpy(path, file + 1);
+            okay = atari_file_chosen(ui, action, path) && (action != TOS_ROM || ui->guest != NULL);
+            if (fails) okay = !okay;
+        }
+        if (!okay) fprintf(stderr, CX_RETRO_NAME ": '%s' failed\n", item);
+    }
+    return okay;
+}
+
+static uint64_t host_time_us(void)
+{
+#ifdef _WIN32
+    LARGE_INTEGER count, frequency;
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&count);
+    return (uint64_t)(count.QuadPart / frequency.QuadPart * 1000000 + count.QuadPart % frequency.QuadPart * 1000000 / frequency.QuadPart);
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts)) return 0;
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+#endif
+}
+
+/* Run a machine with a clock of its own up to the host's time, for at most 20 ms
+ * of it. Returns 0 for a guest without such a clock. */
+static int run_in_real_time(retro_window *ui)
+{
+    uint64_t guest = guest_time_us(ui->guest), start = host_time_us(), target;
+    if (!guest) return 0;
+    if (!ui->clock_guest || guest < ui->clock_guest || start - ui->clock_host > guest - ui->clock_guest + 200000u ||
+        guest - ui->clock_guest > start - ui->clock_host + 200000u) { /* started, or was held up */
+        ui->clock_guest = guest;
+        ui->clock_host = start;
+    }
+    target = ui->clock_guest + (start - ui->clock_host);
+    while (ui->state <= GUEST_WAITING && guest < target && host_time_us() - start < 20000u) {
+        (void)advance_guest(ui, 200u); /* a waiting guest steps from event to event */
+        guest = guest_time_us(ui->guest);
+    }
+    return 1;
+}
+#endif
 
 static int options_add(retro_window *ui, retro_options_dialog *dialog, xxwidgets_kind kind, const char *text,
                        xxwidgets_rect frame, xxwidgets_widget **out)
@@ -2448,7 +2634,7 @@ static int mount_slot_taken(const retro_window *ui, guest_mount_style style, siz
 {
     (void)style;
     if (ui->program.mounts[slot]) return 1;
-#ifndef CX_RETRO_CPM /* CP/M serves its image as A: whatever the letter */
+#ifdef CX_HAS_DISK_IMAGES /* CP/M serves its image as A: whatever the letter */
     for (size_t i = 0; style != GUEST_MOUNTS_CPM && i < ui->program.image_count; ++i)
         if (ui->program.images[i].drive == (char)('A' + slot)) return 1;
 #endif
@@ -2820,6 +3006,10 @@ int retro_gui_run(const retro_options *options)
 #ifdef CX_RETRO_RECENT
     if (!options->smoke) recent_load(&ui);
     if (!options->smoke) settings_load(&ui);
+#ifdef CX_HAS_ATARI
+    if (!ui.program.tos_rom && ui.settings.tos[0]) ui.program.tos_rom = ui.settings.tos;
+    if (ui.settings.mono) ui.program.monochrome = 1;
+#endif
 #ifdef CX_HAS_WINDOWS_VERSION
     ui.windows_session = options->guest.windows_version_set ? (int)options->guest.windows_version : -1;
 #endif
@@ -2915,6 +3105,13 @@ int retro_gui_run(const retro_options *options)
         ui.closed = 1;
     }
 #endif
+#ifdef CX_HAS_ATARI
+    if (options->smoke && !ui.closed && !smoke_atari(&ui)) {
+        fputs(CX_RETRO_NAME ": the Atari ST menu failed its smoke check\n", stderr);
+        ui.result = 2;
+        ui.closed = 1;
+    }
+#endif
 #ifdef CX_NATIVE_WINDOWS
     if (script) {
         xxwidgets_widget_set_enabled(ui.open, 0);
@@ -2944,6 +3141,9 @@ int retro_gui_run(const retro_options *options)
          * protected programs decrypt for minutes: no long rests. */
         if (long_slices && ui.guest && !ui.paused && !ui.settings.cycles && ui.state <= GUEST_WAITING) poll_ms = ui.state == GUEST_WAITING ? 4 : 0;
 #endif
+#ifdef CX_HAS_ATARI
+        if (!options->smoke && ui.guest && !ui.paused && ui.state <= GUEST_WAITING && guest_time_us(ui.guest)) poll_ms = 4;
+#endif
         if (xxwidgets_app_poll(ui.app, poll_ms) != XXWIDGETS_OK) {
             ui.result = 2;
             break;
@@ -2968,6 +3168,9 @@ int retro_gui_run(const retro_options *options)
             if (action == SHORTCUTS) shortcuts_dialog(&ui);
 #ifdef CX_HAS_FOLDER_MOUNTS
             if (action == MOUNT_FOLDER) mount_folder_dialog(&ui);
+#endif
+#ifdef CX_HAS_ATARI
+            if (action >= DISK_A && action <= MONITOR) atari_action(&ui, action);
 #endif
             if (action == FULLSCREEN) {
                 int want = !ui.fullscreen;
@@ -3010,7 +3213,11 @@ int retro_gui_run(const retro_options *options)
                 if (pace_budget < pace_batch) pace_batch = pace_budget;
             }
             guest_lock(&ui);
-            uint64_t ran = advance_guest(&ui, guest_batch(&ui, pace_batch));
+            uint64_t ran = 0;
+#ifdef CX_HAS_ATARI
+            if ((options->smoke && !getenv("CX_RETRO_SMOKE_REALTIME")) || ui.settings.cycles || !run_in_real_time(&ui))
+#endif
+            ran = advance_guest(&ui, guest_batch(&ui, pace_batch));
 #ifdef CX_UI_LONG_SLICES
             if (!ui.settings.cycles && long_slices) {
                 uint64_t until = retro_gui_now_ms() + 16u;
@@ -3150,6 +3357,10 @@ done:
     free(ui.selected_path);
     free(ui.selected_directory);
     free(ui.args_text);
+#ifdef CX_HAS_ATARI
+    free(ui.disk_paths[0]);
+    free(ui.disk_paths[1]);
+#endif
 #ifdef CX_HAS_DISK_IMAGES
     for (size_t image_index = 0u; image_index < GUEST_MAX_IMAGE_MOUNTS; ++image_index) free(ui.image_paths[image_index]);
 #endif

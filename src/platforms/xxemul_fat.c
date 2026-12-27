@@ -493,7 +493,7 @@ static uint32_t detect_fat_type(uint32_t cluster_count)
     return XXEMUL_FAT_TYPE_FAT32;
 }
 
-xxemul_fat *xxemul_fat_open(struct xx_io_device *image, int writable)
+static xxemul_fat *open_volume(struct xx_io_device *image, int writable, int atari)
 {
     if (!image) return NULL;
     uint8_t bs[512];
@@ -515,6 +515,10 @@ xxemul_fat *xxemul_fat_open(struct xx_io_device *image, int writable)
 
     if (bps != 512 && bps != 1024 && bps != 2048 && bps != 4096) return NULL;
     if (spc == 0 || (spc & (spc - 1)) != 0) return NULL;
+    if (atari) {
+        reserved = 1;
+        nfats = 2;
+    }
     if (nfats == 0 || reserved == 0) return NULL;
 
     uint32_t fatsz = fatsz16 ? fatsz16 : fatsz32;
@@ -574,6 +578,10 @@ xxemul_fat *xxemul_fat_open(struct xx_io_device *image, int writable)
     }
     return fat;
 }
+
+xxemul_fat *xxemul_fat_open(struct xx_io_device *image, int writable) { return open_volume(image, writable, 0); }
+
+xxemul_fat *xxemul_fat_open_atari(struct xx_io_device *image, int writable) { return open_volume(image, writable, 1); }
 
 void xxemul_fat_close(xxemul_fat *fat)
 {

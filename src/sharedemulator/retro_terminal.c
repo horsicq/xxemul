@@ -9,15 +9,15 @@
 #include <stdio.h>
 #include <string.h>
 
-#if defined(CX_RETRO_TUI) || (defined(CX_RETRO_CONSOLE) && (defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)))
+#if defined(CX_RETRO_TUI) || (defined(CX_RETRO_CONSOLE) && defined(CX_HAS_FLOPPIES))
 #include "retro_screen.h"
 #endif
-#if defined(CX_RETRO_CONSOLE) && (defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL))
+#if defined(CX_RETRO_CONSOLE) && defined(CX_HAS_FLOPPIES)
 #include <xxfclib/io/xx_io.h>
 #include <stdlib.h>
 #include <xxemul/xxemul.h>
 #endif
-#if defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)
+#ifdef CX_HAS_FLOPPIES
 #include <xxemul/xxemul_audio.h>
 #endif
 
@@ -303,7 +303,51 @@ static void native_trace_hook(void *context, xxemul *cpu)
 }
 #endif
 
-#if defined(CX_RETRO_CONSOLE) && (defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL))
+#if defined(CX_RETRO_CONSOLE) && defined(CX_HAS_FLOPPIES)
+static int save_ppm(const char *path, const uint32_t *pixels, unsigned width, unsigned height)
+{
+    char header[48];
+    int length = snprintf(header, sizeof(header), "P6\n%u %u\n255\n", width, height), ok;
+    uint8_t *row = malloc((size_t)width * 3u);
+    xx_io_device *file = row ? xx_io_file_open(path, "wb") : NULL;
+    if (!file) {
+        free(row);
+        return 0;
+    }
+    ok = length > 0 && xx_io_write(file, header, (size_t)length) == (ssize_t)length;
+    for (unsigned y = 0; ok && y < height; ++y, pixels += width) {
+        for (unsigned x = 0; x < width; ++x) {
+            row[x * 3 + 0] = (uint8_t)(pixels[x] >> 16);
+            row[x * 3 + 1] = (uint8_t)(pixels[x] >> 8);
+            row[x * 3 + 2] = (uint8_t)pixels[x];
+        }
+        ok = xx_io_write(file, row, (size_t)width * 3u) == (ssize_t)((size_t)width * 3u);
+    }
+    if (xx_io_close(file) != 0) ok = 0;
+    free(row);
+    return ok;
+}
+
+#ifdef CX_HAS_ATARI
+/* The picture as the guest has it. Returns -1 when the guest shows none. */
+static int save_frame(guest_machine *guest, const char *path)
+{
+    xxemul_devices *devices = xxemul_devices_create();
+    xxemul_video_frame frame;
+    unsigned width, height;
+    int result = -1;
+    if (devices && guest_publish_video(guest, devices) == XXEMUL_STATUS_OK && xxemul_devices_get_frame(devices, &frame) &&
+        frame.format == XXEMUL_VIDEO_ARGB32 && xxemul_video_frame_output_size(&frame, &width, &height) == XXEMUL_STATUS_OK) {
+        uint32_t *pixels = malloc((size_t)width * height * sizeof(*pixels));
+        result = pixels && xxemul_video_render_argb(&frame, pixels, width, NULL, NULL) == XXEMUL_STATUS_OK && save_ppm(path, pixels, width, height);
+        free(pixels);
+    }
+    xxemul_devices_destroy(devices);
+    return result;
+}
+#endif
+
+#ifndef CX_NATIVE_ATARIST
 static int save_text_display(guest_machine *guest, const char *path)
 {
     uint8_t cells[RETRO_ROWS * RETRO_COLS * 2];
@@ -331,11 +375,7 @@ static int save_screenshot(guest_machine *guest, const char *path)
 {
     xxemul *emulator = guest_cpu(guest);
     uint32_t *pixels;
-    xx_io_device *file;
-    char header[48];
-    int header_len;
-    int ok = 1;
-    unsigned y, x;
+    int ok;
     if (!emulator) return 0;
     pixels = (uint32_t *)malloc((size_t)XXEMUL_DISPLAY_WIDTH * XXEMUL_DISPLAY_HEIGHT * sizeof(*pixels));
     if (!pixels) return 0;
@@ -343,27 +383,11 @@ static int save_screenshot(guest_machine *guest, const char *path)
         free(pixels);
         return 0;
     }
-    file = xx_io_file_open(path, "wb");
-    if (!file) {
-        free(pixels);
-        return 0;
-    }
-    header_len = snprintf(header, sizeof(header), "P6\n%u %u\n255\n", (unsigned)XXEMUL_DISPLAY_WIDTH, (unsigned)XXEMUL_DISPLAY_HEIGHT);
-    if (header_len <= 0 || xx_io_write(file, header, (size_t)header_len) != (ssize_t)header_len) ok = 0;
-    for (y = 0; ok && y < XXEMUL_DISPLAY_HEIGHT; ++y) {
-        uint8_t row[XXEMUL_DISPLAY_WIDTH * 3];
-        for (x = 0; x < XXEMUL_DISPLAY_WIDTH; ++x) {
-            uint32_t argb = pixels[y * XXEMUL_DISPLAY_WIDTH + x];
-            row[x * 3 + 0] = (uint8_t)(argb >> 16);
-            row[x * 3 + 1] = (uint8_t)(argb >> 8);
-            row[x * 3 + 2] = (uint8_t)argb;
-        }
-        if (xx_io_write(file, row, sizeof(row)) != (ssize_t)sizeof(row)) ok = 0;
-    }
-    if (xx_io_close(file) != 0) ok = 0;
+    ok = save_ppm(path, pixels, XXEMUL_DISPLAY_WIDTH, XXEMUL_DISPLAY_HEIGHT);
     free(pixels);
     return ok;
 }
+#endif
 #endif
 
 /* Human-readable instructions/second, e.g. "1.7M instr/s". */
@@ -412,7 +436,7 @@ int retro_terminal_run(const retro_options *options)
     guest_result state = GUEST_RUNNING;
     retro_trace trace = {0};
     guest_options program = options->guest;
-#if defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)
+#ifdef CX_HAS_FLOPPIES
     xxemul_audio_wav *wav = NULL;
 #endif
 #ifndef _WIN32
@@ -484,7 +508,7 @@ int retro_terminal_run(const retro_options *options)
 #ifdef CX_RETRO_GUEST_CPU
     if (guest_cpu(guest)) (void)xxemul_console_set_mode(guest_cpu(guest), input.tty ? XXEMUL_CONSOLE_INTERACTIVE : XXEMUL_CONSOLE_LIVE);
 #endif
-#if defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)
+#ifdef CX_HAS_FLOPPIES
     if (options->audio_wav_path) {
         xxemul_status open_status;
         wav = xxemul_audio_wav_open(options->audio_wav_path, &open_status);
@@ -619,12 +643,15 @@ int retro_terminal_run(const retro_options *options)
         }
         size_t batch = remaining && remaining < RETRO_BATCH ? remaining : RETRO_BATCH;
         if (options->cycles && pace_budget && pace_budget < batch) batch = pace_budget;
+#ifdef CX_HAS_ATARI
+        if (wav && batch > 100u && guest_time_us(guest)) batch = 100u; /* a waiting guest steps from event to event */
+#endif
         uint64_t executed = 0;
         state = retro_trace_run(&trace, guest, batch, &executed);
         total_instr += executed;
         live_accum += executed;
         if (options->cycles) pace_budget -= executed < pace_budget ? (size_t)executed : pace_budget;
-#if defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)
+#ifdef CX_HAS_FLOPPIES
         if (wav) {
             int16_t pcm[1024];
             size_t frames;
@@ -757,7 +784,7 @@ done:
 #if defined(CX_RETRO_TUI) && defined(CX_NATIVE_OS2)
     xxemul_devices_destroy(vio_devices);
 #endif
-#if defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)
+#ifdef CX_HAS_FLOPPIES
     if (wav && xxemul_audio_wav_close(wav) != XXEMUL_STATUS_OK && !*error) {
         snprintf(error, sizeof(error), "Cannot finalize audio capture");
         if (!result) result = 2;
@@ -775,10 +802,19 @@ done:
         if (!*error) snprintf(error, sizeof(error), "cannot write the instruction trace");
         if (!result) result = 2;
     }
-#if defined(CX_RETRO_CONSOLE) && (defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL))
-    if (guest && options->screenshot_path && !save_screenshot(guest, options->screenshot_path)) {
-        if (!*error) snprintf(error, sizeof(error), "cannot save the screenshot to '%s'", options->screenshot_path);
-        if (!result) result = 2;
+#if defined(CX_RETRO_CONSOLE) && defined(CX_HAS_FLOPPIES)
+    if (guest && options->screenshot_path) {
+        int saved = -1;
+#ifdef CX_HAS_ATARI
+        saved = save_frame(guest, options->screenshot_path);
+#endif
+#ifndef CX_NATIVE_ATARIST
+        if (saved < 0) saved = save_screenshot(guest, options->screenshot_path);
+#endif
+        if (saved <= 0) {
+            if (!*error) snprintf(error, sizeof(error), "cannot save the screenshot to '%s'", options->screenshot_path);
+            if (!result) result = 2;
+        }
     }
 #endif
 #ifdef CX_RETRO_SAVE_STATE

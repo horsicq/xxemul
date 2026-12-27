@@ -14,7 +14,7 @@ The DOS speaker produces mono signed 16-bit samples at 48 kHz when enabled.
 A C11 instruction emulator for the nine native families in `cdisasm`, with
 optional Dalvik and .NET CIL support. The flat-memory API accepts individual
 CPU profiles for x86, ARM, MIPS, M68K, PowerPC, Cell SPU, MOS65XX, Z80 and
-M680X. It also models parts of DOS, Windows, Linux, FreeBSD, macOS, AmigaOS and OS/2
+M680X. It also models parts of DOS, Windows, Linux, FreeBSD, macOS, AmigaOS, Atari ST and OS/2
 for supported executable formats.
 
 Build with CMake and sibling checkouts of `xxfclib`, `cdisasm`, and `xxbyte`
@@ -30,7 +30,7 @@ Choose native CPU families with `XXEMUL_ARCHITECTURES` and guest systems with
 `XXEMUL_PLATFORMS`. Both accept `all` or a comma-separated list. CPU choices
 are `x86`, `arm`, `mips`, `m68k`, `ppc`, `spu`, `mos65xx`, `z80` and `m680x`.
 Platform choices are `msdos`, `windows`, `elf` (Linux and FreeBSD), `darwin`
-(Mach-O), `amigaos`, and `os2` (32-bit x86 LX). The default `all` selects the guest systems supported
+(Mach-O), `amigaos`, `atarist`, and `os2` (32-bit x86 LX). The default `all` selects the guest systems supported
 by the chosen CPUs. Use `none` for flat-memory execution only.
 
 For x86 with DOS COM and MZ loading, configure a separate build directory.

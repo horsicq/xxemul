@@ -53,7 +53,7 @@ typedef struct retro_options {
     const char *ui_input_path;
 #endif
 #endif
-#if defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)
+#ifdef CX_HAS_FLOPPIES
     const char *screen_text_path;
     const char *screenshot_path;
     const char *audio_wav_path;

@@ -64,7 +64,7 @@ enum {
 
 #define XXEMUL_FAST_NO_REGISTER 0xffu
 
-#if XXEMUL_ENABLE_WINDOWS || XXEMUL_ENABLE_ELF || XXEMUL_ENABLE_MSDOS || XXEMUL_ENABLE_WIN16
+#if XXEMUL_ENABLE_WINDOWS || XXEMUL_ENABLE_ELF || XXEMUL_ENABLE_MSDOS || XXEMUL_ENABLE_WIN16 || XXEMUL_ENABLE_OS2 || XXEMUL_ENABLE_DARWIN
 /* Which operand is in memory, or that the source is a segment register (DOS). */
 enum { XXEMUL_FAST_MEMORY_NONE = 0, XXEMUL_FAST_MEMORY_SOURCE, XXEMUL_FAST_MEMORY_DESTINATION, XXEMUL_FAST_SEGMENT_SOURCE };
 
@@ -230,7 +230,9 @@ static void xxemul_x86_fast_translate(const xxemul *emulator, const cdisasm_x86_
     if (dos) {
         if (width == 8u) return;
         if (resized) stack = width == 2u ? 4u : 2u;
-    } else if ((emulator->windows == NULL && emulator->linux_process == NULL) || emulator->dos_mode || emulator->x86_segmented || (width != 4u && width != 8u)) return;
+    } else if (emulator->dos_mode || emulator->x86_segmented || (width != 4u && width != 8u) ||
+               (emulator->windows == NULL && emulator->linux_process == NULL &&
+                !(XXEMUL_ENABLE_OS2 && emulator->os2 != NULL) && !(XXEMUL_ENABLE_DARWIN && emulator->darwin != NULL))) return;
     if (dos && instruction->name_id != CDISASM_X86_NAME_NONE && (instruction->opcode_flags & (CDISASM_PREFIX_EFFECTIVE_REP | CDISASM_PREFIX_EFFECTIVE_REPNE)) != 0u) {
         switch (instruction->name_id) {
             case CDISASM_X86_NAME_MOVSB: case CDISASM_X86_NAME_MOVSW: case CDISASM_X86_NAME_MOVSD:
@@ -913,6 +915,7 @@ static void xxemul_x86_fast_wide_product(xxemul *emulator, uint64_t right, uint8
     emulator->x86.flags = (emulator->x86.flags & ~(XXEMUL_X86_FLAG_CF | XXEMUL_X86_FLAG_OF)) | (overflow ? XXEMUL_X86_FLAG_CF | XXEMUL_X86_FLAG_OF : 0u);
 }
 
+#if XXEMUL_ENABLE_WINDOWS || XXEMUL_ENABLE_ELF || XXEMUL_ENABLE_OS2 || XXEMUL_ENABLE_DARWIN
 #if XXEMUL_ENABLE_WINDOWS || XXEMUL_ENABLE_ELF
 /* Shrink [low, high) around ip so that no armed execution breakpoint
  * (DR0..DR3) lies in it; 0 if ip is one. xxemul_step() raises them; like
@@ -931,6 +934,7 @@ static int xxemul_x86_fast_avoid_breakpoints(const xxemul *emulator, uint64_t ip
     }
     return 1;
 }
+#endif
 
 #define XXEMUL_X86_FAST_STATUS (XXEMUL_X86_FLAG_CF | XXEMUL_X86_FLAG_PF | XXEMUL_X86_FLAG_AF | XXEMUL_X86_FLAG_ZF | XXEMUL_X86_FLAG_SF | XXEMUL_X86_FLAG_OF)
 
@@ -976,7 +980,12 @@ static uint64_t xxemul_x86_fast_segment_address(const xxemul *emulator, const xx
     return address;
 }
 
+#if XXEMUL_ENABLE_WINDOWS || XXEMUL_ENABLE_ELF
+#define XXEMUL_FLAT_VIEW xxemul_x86_flat_view
+#define XXEMUL_FLAT_OTHER xxemul_x86_fast_other
+#define XXEMUL_FLAT_OTHER_DATA xxemul_x86_fast_data
 #include "xxemul_x86_fast_other.inc"
+#undef XXEMUL_FLAT_OTHER_DATA
 
 #if XXEMUL_ENABLE_WINDOWS
 #define XXEMUL_FLAT_WINDOWS 1
@@ -1070,5 +1079,12 @@ uint64_t xxemul_x86_run_fast_accounted(xxemul *emulator, uint64_t limit)
     return xxemul_x86_run_fast_impl(emulator, limit, 1);
 }
 #endif
-#endif /* XXEMUL_ENABLE_WINDOWS || XXEMUL_ENABLE_ELF */
-#endif /* XXEMUL_ENABLE_WINDOWS || XXEMUL_ENABLE_ELF || XXEMUL_ENABLE_MSDOS || XXEMUL_ENABLE_WIN16 */
+#undef XXEMUL_FLAT_OTHER
+#undef XXEMUL_FLAT_VIEW
+#endif /* Windows and ELF */
+
+#if XXEMUL_ENABLE_OS2 || XXEMUL_ENABLE_DARWIN
+#include "xxemul_x86_fast_native.inc"
+#endif
+#endif /* Flat guests */
+#endif /* Guests with fast paths */

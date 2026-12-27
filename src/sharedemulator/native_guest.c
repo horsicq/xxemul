@@ -11,6 +11,11 @@
 #include <xxemul/xxemul_audio.h>
 #endif
 
+#ifdef CX_NATIVE_ATARIST
+#include <xxemul/xxemul_atarist.h>
+#include <xxemul/xxemul_audio.h>
+#endif
+
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,6 +35,9 @@ struct guest_machine {
     uint64_t image_entry;
 #endif
     char error[512];
+#ifdef CX_NATIVE_ATARIST
+    int display; /* a window shows the screen and sends the keys themselves */
+#endif
 #if defined(CX_NATIVE_LINUX)
     unsigned exec_transitions;
 #endif
@@ -51,6 +59,8 @@ const char *guest_format_names(void)
     return "hunk";
 #elif defined(CX_NATIVE_OS2) && XXEMUL_ENABLE_OS2
     return "lx";
+#elif defined(CX_NATIVE_ATARIST) && XXEMUL_ENABLE_ATARIST
+    return "atari (program, .ST or .MSA disk, TOS ROM)";
 #else
 #error The guest platform must be enabled in the xxemul build
 #endif
@@ -66,6 +76,7 @@ static const char *format_name(xxemul_image_format format)
     case XXEMUL_IMAGE_MACHO64: return "macho64";
     case XXEMUL_IMAGE_AMIGA_HUNK: return "hunk";
     case XXEMUL_IMAGE_OS2_LX: return "lx";
+    case XXEMUL_IMAGE_ATARI_PRG: return "atari";
 #ifdef CX_NATIVE_WIN16
     case XXEMUL_IMAGE_WINDOWS_NE: return "ne";
 #endif
@@ -121,6 +132,54 @@ static int elf_interpreter(const char *path, char *name, size_t size)
 }
 #endif
 
+#ifdef CX_NATIVE_ATARIST
+static uint8_t *read_image(xx_io_device *file, size_t *size)
+{
+    int64_t length = xx_io_size(file);
+    uint8_t *image = length > 0 && length <= 4 * 1024 * 1024 ? malloc((size_t)length) : NULL;
+    if (image && !xx_io_read_at(file, 0, image, (size_t)length)) {
+        free(image);
+        image = NULL;
+    }
+    *size = image ? (size_t)length : 0u;
+    return image;
+}
+
+/* Everything about the machine that must be known before it starts. */
+static int atari_setup(xxemul *emulator, const guest_options *options, char *error, size_t error_size)
+{
+    xxemul_status status = XXEMUL_STATUS_OK;
+    if (options->monochrome) status = xxemul_atari_set_monochrome(emulator, 1);
+    if (status != XXEMUL_STATUS_OK) {
+        snprintf(error, error_size, "Cannot use the monochrome monitor. %s", xxemul_status_string(status));
+        return 0;
+    }
+    if (options->tos_rom && options->tos_rom[0]) {
+        size_t size = 0;
+        xx_io_device *file = xx_io_file_open(options->tos_rom, "rb");
+        uint8_t *rom = file ? read_image(file, &size) : NULL;
+        if (file) xx_io_close(file);
+        status = rom ? xxemul_atari_set_rom(emulator, rom, size) : XXEMUL_STATUS_INVALID_IMAGE;
+        free(rom);
+        if (status != XXEMUL_STATUS_OK) {
+            snprintf(error, error_size, "'%s' is not a TOS ROM of an Atari ST (192 or 256 KB)", options->tos_rom);
+            return 0;
+        }
+    }
+    for (unsigned drive = 0; drive < 2u; ++drive) {
+        if (!options->floppy_count[drive]) continue;
+        status = xxemul_atari_insert_disk(emulator, drive, options->floppies[drive][0], 1);
+        if (status != XXEMUL_STATUS_OK) {
+            snprintf(error, error_size, "Cannot use '%s' as floppy disk %c:. It must be a .ST or .MSA file", options->floppies[drive][0], (int)('A' + drive));
+            return 0;
+        }
+    }
+    if (options->enable_audio) status = xxemul_audio_enable(emulator, 1);
+    if (status != XXEMUL_STATUS_OK) snprintf(error, error_size, "Cannot turn on the sound. %s", xxemul_status_string(status));
+    return status == XXEMUL_STATUS_OK;
+}
+#endif
+
 static xxemul_image_format detect_format(xx_io_device *file)
 {
 #if defined(CX_NATIVE_WINDOWS)
@@ -168,6 +227,12 @@ static xxemul_image_format detect_format(xx_io_device *file)
 #elif defined(CX_NATIVE_AMIGAOS)
     uint8_t magic[4];
     if (xx_io_read_at(file, 0, magic, sizeof(magic)) && !memcmp(magic, "\0\0\x03\xf3", 4)) return XXEMUL_IMAGE_AMIGA_HUNK;
+#elif defined(CX_NATIVE_ATARIST)
+    size_t size;
+    uint8_t *image = read_image(file, &size);
+    int kind = image ? xxemul_atari_image_kind(image, size) : XXEMUL_ATARI_UNKNOWN;
+    free(image);
+    if (kind != XXEMUL_ATARI_UNKNOWN) return XXEMUL_IMAGE_ATARI_PRG;
 #endif
     return 0;
 }
@@ -200,6 +265,8 @@ static int mount_folders(xxemul *emulator, const guest_options *options, char *e
             volume[strlen(volume) - 1u] = '\0'; /* without the colon */
             status = xxemul_amigaos_mount_volume(emulator, volume, directory);
         }
+#elif defined(CX_NATIVE_ATARIST)
+        status = options->tos_rom ? XXEMUL_STATUS_OK : xxemul_atari_mount(emulator, (char)('A' + slot), directory); /* a TOS ROM knows no host folders */
 #else
         (void)emulator;
 #endif
@@ -276,6 +343,12 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
         return NULL;
     }
 
+#ifdef CX_NATIVE_ATARIST
+    if (!atari_setup(machine->emulator, options, error, error_size)) {
+        guest_close(machine);
+        return NULL;
+    }
+#endif
 #ifdef CX_NATIVE_WIN16
     status = xxemul_win16_set_profile(machine->emulator, options->win16_profile);
     if (status != XXEMUL_STATUS_OK) {
@@ -652,9 +725,41 @@ const char *guest_error(const guest_machine *machine)
     return machine->error;
 }
 
+#ifdef CX_NATIVE_ATARIST
+/* Press and release the key of a US keyboard that types the character. */
+static xxemul_status atari_type(xxemul *emulator, uint8_t ascii, uint8_t scan_code)
+{
+    static const char plain[] = "1234567890\r\033\b\t -=[]\\\1;'`,./", shifted[] = "!@#$%^&*()\1\1\1\1\1_+{}|\1:\"~<>?";
+    xxemul_input_event event = {.type = XXEMUL_INPUT_KEY, .modifiers = XXEMUL_MOD_NUM_LOCK};
+    const char *found;
+    int shift = 0;
+    if (ascii >= 'a' && ascii <= 'z') event.key = (uint16_t)(4 + ascii - 'a');
+    else if (ascii >= 'A' && ascii <= 'Z') event.key = (uint16_t)(4 + ascii - 'A'), shift = 1;
+    else if (ascii == 127) event.key = 0x4c;
+    else if (ascii && ascii != 1 && (found = strchr(plain, ascii)) != NULL) event.key = (uint16_t)(0x1e + (found - plain));
+    else if (ascii && ascii != 1 && (found = strchr(shifted, ascii)) != NULL) event.key = (uint16_t)(0x1e + (found - shifted)), shift = 1;
+    else if (scan_code >= 0x3b && scan_code <= 0x44) event.key = (uint16_t)(0x3a + scan_code - 0x3b);
+    else event.key = scan_code == 0x48 ? 0x52 : scan_code == 0x50 ? 0x51 : scan_code == 0x4b ? 0x50 : scan_code == 0x4d ? 0x4f : 0;
+    if (!event.key) return XXEMUL_STATUS_OK;
+    for (int step = shift ? 0 : 1; step < (shift ? 4 : 3); ++step) {
+        xxemul_input_event key = event;
+        if (step == 0 || step == 3) key.key = 0xe1;
+        key.pressed = step < 2;
+        xxemul_status status = xxemul_atari_device_input(emulator, &key);
+        if (status != XXEMUL_STATUS_OK) return status;
+    }
+    return XXEMUL_STATUS_OK;
+}
+#endif
+
 int guest_key(guest_machine *machine, uint8_t ascii, uint8_t scan_code)
 {
     (void)scan_code;
+#ifdef CX_NATIVE_ATARIST
+    if (machine->display || (!ascii && !scan_code)) return 1;
+    if (!xxemul_console_program(machine->emulator)) return atari_type(machine->emulator, ascii, scan_code) == XXEMUL_STATUS_OK;
+    return xxemul_console_push_key(machine->emulator, ascii, scan_code) == XXEMUL_STATUS_OK;
+#else
 #if defined(CX_NATIVE_OS2)
     return (!ascii && !scan_code) || xxemul_os2_push_key_event(machine->emulator, ascii, scan_code) == XXEMUL_STATUS_OK;
 #elif defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_MACOS) || defined(CX_NATIVE_AMIGAOS)
@@ -672,6 +777,7 @@ int guest_key(guest_machine *machine, uint8_t ascii, uint8_t scan_code)
     (void)machine;
     (void)ascii;
     return 1;
+#endif
 #endif
 }
 
@@ -732,7 +838,9 @@ xxemul_status guest_win16_set_interactive(guest_machine *machine, int sound)
     xxemul_status status = xxemul_win16_set_real_time(machine->emulator, 1);
     return status == XXEMUL_STATUS_OK ? xxemul_audio_enable(machine->emulator, sound != 0) : status;
 }
+#endif
 
+#if defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_ATARIST)
 size_t guest_audio_read(guest_machine *machine, int16_t *samples, size_t frames)
 {
     return xxemul_audio_read(machine->emulator, samples, frames);
@@ -745,7 +853,7 @@ void guest_audio_discard(guest_machine *machine)
 
 void guest_audio_idle(guest_machine *machine, size_t instructions)
 {
-    (void)machine; /* wave output follows the clock */
+    (void)machine; /* the sound follows the guest's clock */
     (void)instructions;
 }
 #endif
@@ -755,6 +863,8 @@ uint32_t guest_device_caps(const guest_machine *machine)
     (void)machine;
 #if defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16)
     return XXEMUL_DEVICE_VIDEO | XXEMUL_DEVICE_KEYBOARD | XXEMUL_DEVICE_MOUSE_ABSOLUTE;
+#elif defined(CX_NATIVE_ATARIST)
+    return XXEMUL_DEVICE_VIDEO | XXEMUL_DEVICE_KEYBOARD | XXEMUL_DEVICE_MOUSE_RELATIVE;
 #elif defined(CX_NATIVE_ANDROID)
     return 0;
 #else
@@ -768,6 +878,9 @@ xxemul_status guest_device_input(guest_machine *machine, const xxemul_input_even
     return xxemul_windows_device_input(machine->emulator, event);
 #elif defined(CX_NATIVE_WIN16)
     return win16_display_input(&machine->display, machine->emulator, event);
+#elif defined(CX_NATIVE_ATARIST)
+    machine->display = 1;
+    return xxemul_atari_device_input(machine->emulator, event);
 #else
     (void)machine;
     (void)event;
@@ -783,12 +896,28 @@ xxemul_status guest_publish_video(guest_machine *machine, xxemul_devices *device
     return win16_display_publish(&machine->display, machine->emulator, devices);
 #elif defined(CX_NATIVE_OS2)
     return xxemul_os2_publish_video(machine->emulator, devices);
+#elif defined(CX_NATIVE_ATARIST)
+    machine->display = 1;
+    return xxemul_atari_publish_video(machine->emulator, devices);
 #else
     (void)machine;
     (void)devices;
     return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
 #endif
 }
+
+#ifdef CX_NATIVE_ATARIST
+uint64_t guest_time_us(const guest_machine *machine)
+{
+    const uint64_t clock = xxemul_atari_clock(machine->emulator);
+    return 1u + clock / XXEMUL_ATARI_CLOCK_HZ * 1000000u + clock % XXEMUL_ATARI_CLOCK_HZ * 1000000u / XXEMUL_ATARI_CLOCK_HZ;
+}
+
+int guest_insert_disk(guest_machine *machine, unsigned drive, const char *path)
+{
+    return xxemul_atari_insert_disk(machine->emulator, drive, path, 1) == XXEMUL_STATUS_OK;
+}
+#endif
 
 #ifdef CX_NATIVE_WINDOWS
 xxemul_status guest_windows_ui_snapshot(guest_machine *guest, xxemul_windows_gui_object *objects,
@@ -857,7 +986,7 @@ xxemul_status guest_windows_export_registry(guest_machine *guest, const char *gu
 /* ---- machine save-state ----------------------------------------------------
  * Every guest of this file runs on an OS personality, whose process state lives
  * in a host object graph. The core serializes the Linux/FreeBSD process; for the
- * others (Windows, Win16, OS/2, Darwin, AmigaOS) it reports
+ * others (Windows, Win16, OS/2, Darwin, AmigaOS, Atari ST) it reports
  * XXEMUL_STATUS_UNSUPPORTED_IMAGE with a diagnostic and changes nothing. */
 
 xxemul_status guest_save_state(guest_machine *machine, const char *path, char *error, size_t error_size)

@@ -1,4 +1,5 @@
 #include "xxemul_cpm_internal.h"
+#include "../../xxemul_z80_fast.h"
 
 #include <cdisasm/cdisasm_z80.h>
 #include <xxfclib/io/xx_io.h>
@@ -215,6 +216,9 @@ CpmMachine::Result CpmMachine::run(uint64_t budget, uint64_t &executed)
     if (!error_.empty() || !cpu_) return Result::Error;
     if (exited_) return Result::Exited;
     while (executed < budget) {
+        executed += xxemul_z80_run_fast_until(cpu_.get(), budget - executed,
+                                              bdosEntry, biosHandlers, biosCallCount);
+        if (executed == budget) break;
         xxemul_z80_state registers{};
         xxemul_get_z80_state(cpu_.get(), &registers);
         Result result;

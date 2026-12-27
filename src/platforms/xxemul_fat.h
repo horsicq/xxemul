@@ -69,6 +69,9 @@ typedef enum {
  * it in xxemul_fat_close. writable=0 refuses every mutating call with WRITE_PROTECT.
  * Returns NULL if the image has no recognizable FAT BPB. */
 xxemul_fat *xxemul_fat_open(struct xx_io_device *image, int writable);
+/* The same for a floppy of the Atari ST. Its TOS always takes one reserved sector
+ * and two FATs, whatever the boot sector says. */
+xxemul_fat *xxemul_fat_open_atari(struct xx_io_device *image, int writable);
 void xxemul_fat_close(xxemul_fat *fat);
 xxemul_fat_type xxemul_fat_volume_type(const xxemul_fat *fat);
 int xxemul_fat_writable(const xxemul_fat *fat);

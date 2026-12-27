@@ -3121,6 +3121,39 @@ static xxemul_status os2_begin_dll_init(xxemul_os2 *process, os2_guest_dll *dll,
     return XXEMUL_STATUS_OK;
 }
 
+#define OS2_INFO_REFRESH_MASK 4095u
+
+uint64_t xxemul_os2_fast_budget(const xxemul_os2 *process, uint64_t limit)
+{
+    if (!process->started) return 0u;
+    if (process->info_allocation) {
+        /* The refresh on the next multiple runs before that instruction. */
+        uint32_t budget = OS2_INFO_REFRESH_MASK - (process->info_refresh_count & OS2_INFO_REFRESH_MASK);
+        if (limit > budget) return budget;
+    }
+    return limit;
+}
+
+void xxemul_os2_fast_commit(xxemul_os2 *process, uint64_t count)
+{
+    process->executed = 1;
+    if (process->info_allocation) process->info_refresh_count += (uint32_t)count;
+}
+
+int xxemul_os2_fast_code(const xxemul_os2 *process, uint64_t ip, uint64_t *low, uint64_t *high)
+{
+    /* Process and callback returns start at the arena. All import slots
+     * follow them, including the slots assigned to 16-bit calls. */
+    const uint64_t first = process->arena;
+    const uint64_t end = first + OS2_THUNK_OFFSET + process->import_count * OS2_THUNK_STRIDE;
+    if (ip < first) {
+        if (*high > first) *high = first;
+    } else if (ip >= end) {
+        if (*low < end) *low = end;
+    } else return 0;
+    return 1;
+}
+
 int xxemul_os2_try_step(xxemul_os2 *process, xxemul_step_info *info, xxemul_status *status)
 {
     xxemul *emulator = process->emulator;
@@ -3139,7 +3172,7 @@ int xxemul_os2_try_step(xxemul_os2 *process, xxemul_step_info *info, xxemul_stat
         return 1;
     }
     process->executed = 1;
-    if (process->info_allocation && (++process->info_refresh_count & 4095u) == 0u)
+    if (process->info_allocation && (++process->info_refresh_count & OS2_INFO_REFRESH_MASK) == 0u)
         os2_refresh_infoseg(process);
     if (ip == process->arena + 12u && process->signal16_call.active) {
         emulator->x86 = process->signal16_call.saved;

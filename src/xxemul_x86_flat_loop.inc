@@ -4,7 +4,7 @@
  * The same block executor for each system at both address widths. The host can fold
  * address truncation, stack widths and the choice of guest memory lookup. */
 
-static uint64_t XXEMUL_FLAT_LOOP(xxemul *emulator, xxemul_x86_flat_view *view, uint64_t limit)
+static uint64_t XXEMUL_FLAT_LOOP(xxemul *emulator, XXEMUL_FLAT_VIEW *view, uint64_t limit)
 {
     const uint8_t width = XXEMUL_FLAT_WIDTH;
     const uint64_t address_mask = xxemul_mask_for_size(width);
@@ -22,7 +22,13 @@ static uint64_t XXEMUL_FLAT_LOOP(xxemul *emulator, xxemul_x86_flat_view *view, u
         uint64_t next;
 
         if (ip < code_low || ip >= code_high) {
-#if !XXEMUL_FLAT_WINDOWS
+#if defined(XXEMUL_FLAT_CODE)
+            code_low = view->base;
+            code_high = code_low + view->size - 14u; /* a whole fetch fits */
+            if (ip < code_low || ip >= code_high || !XXEMUL_FLAT_CODE(emulator, ip, &code_low, &code_high)) break;
+            code = view->data;
+            code_base = view->base;
+#elif !XXEMUL_FLAT_WINDOWS
             {
                 const xxemul_linux_fast_mapping *range = xxemul_x86_fast_linux_range(view, ip);
                 if (range == NULL || range->high - range->low < 15u) break;
@@ -39,7 +45,9 @@ static uint64_t XXEMUL_FLAT_LOOP(xxemul *emulator, xxemul_x86_flat_view *view, u
                 code_base = emulator->region_address;
             }
 #endif
+#if !defined(XXEMUL_FLAT_CODE)
             if ((emulator->x86_debug[5] & 0xffu) != 0u && !xxemul_x86_fast_avoid_breakpoints(emulator, ip, address_mask, &code_low, &code_high)) break;
+#endif
         }
         here = code + (size_t)(ip - code_base);
         if ((block->ip != ip || block->mode != emulator->mode || !block->complete || block->length > code_high - ip || !xxemul_x86_same_block(block, here)) &&
@@ -57,7 +65,7 @@ static uint64_t XXEMUL_FLAT_LOOP(xxemul *emulator, xxemul_x86_flat_view *view, u
 #include "xxemul_x86_fast_flags.inc"
                 default: break;
             }
-            if (!xxemul_x86_fast_other(emulator, view, fast, &pending, address_mask, width, &next, &data)) goto stopped;
+            if (!XXEMUL_FLAT_OTHER(emulator, view, fast, &pending, address_mask, width, &next, &data)) goto stopped;
             if (data != NULL && xxemul_x86_block_holds(block, here, data)) last = fast + 1;
         finished:;
         }

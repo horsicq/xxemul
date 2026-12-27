@@ -49,6 +49,10 @@ typedef struct guest_backend {
     void (*audio_discard)(guest_machine *guest);
     void (*audio_idle)(guest_machine *guest, size_t instructions);
 
+    /* A machine that runs in real time, with floppy drives (Atari ST only). */
+    uint64_t (*time_us)(const guest_machine *guest);
+    int (*insert_disk)(guest_machine *guest, unsigned drive, const char *path);
+
     /* Machine save-state (guest_save_state / guest_load_state). */
     xxemul_status (*save_state)(guest_machine *guest, const char *path, char *error, size_t error_size);
     xxemul_status (*load_state)(guest_machine *guest, const char *path, char *error, size_t error_size);

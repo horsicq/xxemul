@@ -12,6 +12,10 @@
 #include "guest_machine.h"
 #include "guest_mounts.h"
 
+#ifdef CX_UNIVERSAL_HAS_ATARI
+#include <xxemul/xxemul_atarist.h>
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -45,6 +49,9 @@ CX_DECL_BACKEND(macos)
 #endif
 #ifdef CX_UNIVERSAL_HAS_AMIGA
 CX_DECL_BACKEND(amiga)
+#endif
+#ifdef CX_UNIVERSAL_HAS_ATARI
+CX_DECL_BACKEND(atari)
 #endif
 
 static const guest_backend *const *cx_universal_backends(size_t *count)
@@ -80,6 +87,9 @@ static const guest_backend *const *cx_universal_backends(size_t *count)
 #ifdef CX_UNIVERSAL_HAS_AMIGA
         list[n++] = amiga_backend();
 #endif
+#ifdef CX_UNIVERSAL_HAS_ATARI
+        list[n++] = atari_backend();
+#endif
         built = 1;
     }
     if (count) *count = n;
@@ -112,6 +122,29 @@ static int freebsd_linker(FILE *f, const uint8_t *head)
                fread(text, 1, sizeof(text) - 1u, f) == sizeof(text) - 1u && !memcmp(text, name, sizeof(text) - 1u);
     }
     return 0;
+}
+
+/* An Atari ST program, floppy disk or TOS ROM. Any FAT floppy image looks like a
+ * disk of an ST, so a raw one needs the name of one. */
+static int atari_image(FILE *f, const uint8_t *head, const char *path)
+{
+#ifdef CX_UNIVERSAL_HAS_ATARI
+    const char *dot = strrchr(path, '.');
+    const int raw = dot && (dot[1] | 32) == 's' && (dot[2] | 32) == 't' && !dot[3];
+    const int branch = head[0] == 0x60; /* a program's magic number is a branch too */
+    uint8_t *image;
+    long size;
+    int kind = XXEMUL_ATARI_UNKNOWN;
+    if (!raw && !branch && !(head[0] == 0x0e && head[1] == 0x0f)) return 0;
+    if (fseek(f, 0, SEEK_END) != 0 || (size = ftell(f)) <= 0 || size > 4 * 1024 * 1024 || fseek(f, 0, SEEK_SET) != 0) return 0;
+    image = malloc((size_t)size);
+    if (image && fread(image, 1, (size_t)size, f) == (size_t)size) kind = xxemul_atari_image_kind(image, (size_t)size);
+    free(image);
+    return kind != XXEMUL_ATARI_UNKNOWN && (raw || !branch || kind != XXEMUL_ATARI_DISK);
+#else
+    (void)f, (void)head, (void)path;
+    return 0;
+#endif
 }
 
 /* Returns a static format-name string, or NULL when unrecognised. */
@@ -153,6 +186,8 @@ static const char *sniff_format(const char *path)
         result = "macho64";
     } else if (got >= 4 && !memcmp(head, "\0\0\x03\xf3", 4)) {
         result = "hunk";
+    } else if (got >= 28 && atari_image(f, head, path)) {
+        result = "atari";
     } else {
         /* Raw code: fall back on the extension (COM is DOS/CP-M). */
         const char *dot = strrchr(path, '.');
@@ -185,6 +220,7 @@ guest_mount_style guest_program_mount_style(const guest_options *options)
     if (!strcmp(format, "cpm") || !strcmp(format, "8080") || !strcmp(format, "z80")) return GUEST_MOUNTS_CPM;
     if (!strncmp(format, "elf", 3) || !strncmp(format, "macho", 5)) return GUEST_MOUNTS_UNIX;
     if (!strcmp(format, "hunk")) return GUEST_MOUNTS_AMIGA;
+    if (!strcmp(format, "atari")) return GUEST_MOUNTS_ATARI;
     return GUEST_MOUNTS_DRIVES;
 }
 
@@ -321,6 +357,16 @@ int guest_text(guest_machine *machine, uint8_t *cells, size_t size)
 {
     if (!machine->vt->text) return 0;
     return machine->vt->text((guest_machine *)machine->backend, cells, size);
+}
+
+uint64_t guest_time_us(const guest_machine *machine)
+{
+    return machine->vt->time_us ? machine->vt->time_us((const guest_machine *)machine->backend) : 0u;
+}
+
+int guest_insert_disk(guest_machine *machine, unsigned drive, const char *path)
+{
+    return machine->vt->insert_disk && machine->vt->insert_disk((guest_machine *)machine->backend, drive, path);
 }
 
 size_t guest_audio_read(guest_machine *machine, int16_t *samples, size_t frames)

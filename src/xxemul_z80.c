@@ -375,6 +375,8 @@ static xxemul_status execute(xxemul *e, const cdisasm_z80_instruction *ins, uint
         e->z80_iff1 = e->z80_iff2 = (uint8_t)IS("ei");
         return XXEMUL_STATUS_OK;
     }
+    /* The interrupt mode only selects how a maskable interrupt is taken, and none is ever delivered here. */
+    if (IS("im")) return XXEMUL_STATUS_OK;
     if (IS("neg")) {
         v = e->z80.a;
         result = 0u - v;

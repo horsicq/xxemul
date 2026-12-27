@@ -4,7 +4,7 @@
  * Operand preparation and the less common cases of the flat loop. Keep this
  * out of the quick dispatch so the latter has fewer live values. */
 
-static XXEMUL_ALWAYS_INLINE int xxemul_x86_fast_other(xxemul *emulator, xxemul_x86_flat_view *view, const xxemul_x86_fast_operation *fast,
+static XXEMUL_ALWAYS_INLINE int XXEMUL_FLAT_OTHER(xxemul *emulator, XXEMUL_FLAT_VIEW *view, const xxemul_x86_fast_operation *fast,
                                 xxemul_x86_pending_flags *deferred, uint64_t address_mask, uint8_t width, uint64_t *next, uint8_t **written)
 {
     uint64_t *const gpr = emulator->x86.gpr;
@@ -19,7 +19,7 @@ static XXEMUL_ALWAYS_INLINE int xxemul_x86_fast_other(xxemul *emulator, xxemul_x
 
     right = fast->immediate;
     if (fast->memory == XXEMUL_FAST_MEMORY_SOURCE) {
-        data = xxemul_x86_fast_data(emulator, view, address, fast->source_size, 0x66u);
+        data = XXEMUL_FLAT_OTHER_DATA(emulator, view, address, fast->source_size, 0x66u);
         if (data == NULL) goto stopped;
         if (fast->source_size < 16u) right = xxemul_x86_fast_load(data, fast->source_size);
     } else if (fast->source != XXEMUL_FAST_NO_REGISTER) {
@@ -27,7 +27,7 @@ static XXEMUL_ALWAYS_INLINE int xxemul_x86_fast_other(xxemul *emulator, xxemul_x
     }
     if (fast->memory == XXEMUL_FAST_MEMORY_DESTINATION) {
         /* CMP and TEST only read. */
-        data = xxemul_x86_fast_data(emulator, view, address, size, fast->kind == XXEMUL_FAST_CMP || fast->kind == XXEMUL_FAST_TEST ? 0x66u : 0x44u);
+        data = XXEMUL_FLAT_OTHER_DATA(emulator, view, address, size, fast->kind == XXEMUL_FAST_CMP || fast->kind == XXEMUL_FAST_TEST ? 0x66u : 0x44u);
         if (data == NULL) goto stopped;
         *written = data;
         if (size < 16u) left = xxemul_x86_fast_load(data, size);
@@ -49,11 +49,11 @@ static XXEMUL_ALWAYS_INLINE int xxemul_x86_fast_other(xxemul *emulator, xxemul_x
             uint8_t *target = NULL;
             result = gpr[XXEMUL_X86_RAX];
             if (fast->kind != XXEMUL_FAST_STOS) {
-                data = xxemul_x86_fast_data(emulator, view, gpr[XXEMUL_X86_RSI] & address_mask, size, 0x66u);
+                data = XXEMUL_FLAT_OTHER_DATA(emulator, view, gpr[XXEMUL_X86_RSI] & address_mask, size, 0x66u);
                 if (data == NULL) goto stopped;
             }
             if (fast->kind != XXEMUL_FAST_LODS) {
-                target = xxemul_x86_fast_data(emulator, view, gpr[XXEMUL_X86_RDI] & address_mask, size, 0x44u);
+                target = XXEMUL_FLAT_OTHER_DATA(emulator, view, gpr[XXEMUL_X86_RDI] & address_mask, size, 0x44u);
                 if (target == NULL) goto stopped;
                 *written = target;
             }
@@ -71,7 +71,7 @@ static XXEMUL_ALWAYS_INLINE int xxemul_x86_fast_other(xxemul *emulator, xxemul_x
         }
         case XXEMUL_FAST_LEAVE:
             address = gpr[XXEMUL_X86_RBP] & address_mask;
-            data = xxemul_x86_fast_data(emulator, view, address, width, 0x66u);
+            data = XXEMUL_FLAT_OTHER_DATA(emulator, view, address, width, 0x66u);
             if (data == NULL) goto stopped;
             gpr[XXEMUL_X86_RBP] = xxemul_x86_fast_load(data, width);
             gpr[XXEMUL_X86_RSP] = (address + width) & address_mask;
@@ -87,7 +87,7 @@ static XXEMUL_ALWAYS_INLINE int xxemul_x86_fast_other(xxemul *emulator, xxemul_x
         case XXEMUL_FAST_PUSHF:
         case XXEMUL_FAST_PUSH:
             address = (gpr[XXEMUL_X86_RSP] - width) & address_mask;
-            data = xxemul_x86_fast_data(emulator, view, address, width, 0x44u);
+            data = XXEMUL_FLAT_OTHER_DATA(emulator, view, address, width, 0x44u);
             if (data == NULL) goto stopped;
             *written = data;
             if (fast->kind == XXEMUL_FAST_PUSHF) XXEMUL_FAST_FLAGS_NOW();
@@ -98,7 +98,7 @@ static XXEMUL_ALWAYS_INLINE int xxemul_x86_fast_other(xxemul *emulator, xxemul_x
         case XXEMUL_FAST_POP:
         case XXEMUL_FAST_RET:
             address = gpr[XXEMUL_X86_RSP] & address_mask;
-            data = xxemul_x86_fast_data(emulator, view, address, width, 0x66u);
+            data = XXEMUL_FLAT_OTHER_DATA(emulator, view, address, width, 0x66u);
             if (data == NULL) goto stopped;
             result = xxemul_x86_fast_load(data, width);
             gpr[XXEMUL_X86_RSP] = (address + width + (fast->kind == XXEMUL_FAST_RET ? right : 0u)) & address_mask;

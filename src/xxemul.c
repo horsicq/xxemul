@@ -4,6 +4,9 @@
 #include "platforms/windows/xxemul_windows.h"
 #include "platforms/linux/xxemul_linux.h"
 #include "platforms/amigaos/xxemul_amigaos.h"
+#if XXEMUL_ENABLE_ATARIST
+#include "platforms/atarist/xxemul_atarist.h"
+#endif
 #include "platforms/darwin/xxemul_darwin.h"
 #include "platforms/msdos/xxemul_dos_files.h"
 #include "platforms/os2/xxemul_os2.h"
@@ -407,6 +410,9 @@ void xxemul_destroy(xxemul *emulator)
         free(table);
     }
     if (XXEMUL_ENABLE_AMIGAOS) xxemul_amigaos_destroy(emulator->amigaos);
+#if XXEMUL_ENABLE_ATARIST
+    xxemul_atari_destroy(emulator->atari);
+#endif
     if (XXEMUL_ENABLE_WINDOWS) xxemul_windows_destroy(emulator->windows);
     if (XXEMUL_ENABLE_ELF) xxemul_elf_primary_destroy(emulator);
     if (XXEMUL_ENABLE_ELF) xxemul_linux_destroy(emulator->linux_process);
@@ -755,7 +761,7 @@ xxemul_status xxemul_start_process(xxemul *emulator, xxemul_image_format format,
         return argc <= 1 ? XXEMUL_STATUS_OK : XXEMUL_STATUS_INVALID_ARGUMENT;
     }
 #if XXEMUL_ENABLE_ATARIST
-    if (format == XXEMUL_IMAGE_ATARI_PRG) return xxemul_atarist_start(emulator, argc, argv);
+    if (format == XXEMUL_IMAGE_ATARI_PRG) return xxemul_atarist_start(emulator, program_path, working_directory, argc, argv);
 #endif
     if (XXEMUL_ENABLE_AMIGAOS && format == XXEMUL_IMAGE_AMIGA_HUNK) return xxemul_amigaos_start(emulator, program_path, working_directory, argc, argv);
     if (format >= XXEMUL_IMAGE_MACHO_I386 && format <= XXEMUL_IMAGE_MACHO_ARM64E) {
@@ -863,6 +869,9 @@ int xxemul_console_program(const xxemul *emulator)
 #endif
 #if XXEMUL_ENABLE_AMIGAOS
     if (emulator->amigaos) return 1;
+#endif
+#if XXEMUL_ENABLE_ATARIST
+    if (emulator->atari) return xxemul_atari_console(emulator->atari);
 #endif
     return emulator->os2 || emulator->linux_process || emulator->darwin;
 }
@@ -1040,7 +1049,9 @@ int xxemul_process_exit_code(const xxemul *emulator)
     }
     if (emulator->s19_format && emulator->halted) return emulator->m680x.a;
     if (emulator->cbm_prg_loaded && emulator->halted) return emulator->mos65xx.a & 255;
-    if (emulator->atari_loaded) return emulator->atari_exit;
+#if XXEMUL_ENABLE_ATARIST
+    if (emulator->atari) return xxemul_atari_exit_code(emulator->atari);
+#endif
     if (XXEMUL_ENABLE_AMIGAOS && emulator->amigaos != NULL) return xxemul_amigaos_exit_code(emulator->amigaos);
     if (XXEMUL_ENABLE_MSDOS && emulator->dos_mode) return (int)emulator->exit_code;
     return -1;
@@ -1051,6 +1062,9 @@ const char *xxemul_process_error(const xxemul *emulator)
     const char *elf_error = XXEMUL_ENABLE_ELF ? xxemul_elf_primary_error(emulator) : NULL;
     if (XXEMUL_ENABLE_WINDOWS && emulator != NULL && emulator->windows_error[0]) return emulator->windows_error;
     if (XXEMUL_ENABLE_AMIGAOS && emulator != NULL && emulator->amigaos != NULL) return xxemul_amigaos_error(emulator->amigaos);
+#if XXEMUL_ENABLE_ATARIST
+    if (emulator != NULL && emulator->atari) return xxemul_atari_error(emulator->atari);
+#endif
     if (XXEMUL_ENABLE_OS2 && emulator != NULL && emulator->os2 != NULL) return xxemul_os2_error(emulator->os2);
 #if XXEMUL_ENABLE_WIN16
     if (emulator != NULL && emulator->win16 && emulator->win16->error[0]) return emulator->win16->error;
@@ -1814,12 +1828,17 @@ static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info,
 uint64_t xxemul_x86_run_fast_accounted(xxemul *emulator, uint64_t limit);
 #endif
 
+void xxemul_step_trace_init(xxemul *emulator)
+{
+    if (emulator->step_trace == 0)
+        emulator->step_trace = getenv("XXEMUL_STEP_TRACE") != NULL ? 1 : -1;
+}
+
 static void xxemul_step_ring_record(xxemul *emulator)
 {
     size_t offset;
     unsigned index;
-    if (emulator->step_trace == 0)
-        emulator->step_trace = getenv("XXEMUL_STEP_TRACE") != NULL ? 1 : -1;
+    xxemul_step_trace_init(emulator);
     if (emulator->step_trace < 0 || emulator->arch != XXEMUL_ARCH_X86) return;
     index = emulator->step_ring_pos++ % 64u;
     emulator->step_ring[index].ip = emulator->x86.ip;
@@ -2098,11 +2117,10 @@ static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info,
 #endif
 #if XXEMUL_ENABLE_M68K
     if (emulator->arch == XXEMUL_ARCH_M68K) {
+#if XXEMUL_ENABLE_ATARIST
+        if (emulator->atari) return xxemul_atari_step(emulator, info);
+#endif
         status = xxemul_m68k_step(emulator, info);
-        if (emulator->atari_loaded && emulator->atari_exit >= 0) {
-            emulator->halted = 1;
-            return XXEMUL_STATUS_HALTED;
-        }
         return XXEMUL_ENABLE_AMIGAOS ? xxemul_amigaos_after_step(emulator->amigaos, status) : status;
     }
 #endif
@@ -2146,6 +2164,12 @@ xxemul_status xxemul_run(xxemul *emulator, uint64_t instruction_limit, uint64_t 
         return XXEMUL_STATUS_INVALID_ARGUMENT;
     }
     while (executed < instruction_limit) {
+#if XXEMUL_ENABLE_Z80
+        if (emulator->arch == XXEMUL_ARCH_Z80) {
+            executed += xxemul_z80_run_fast(emulator, instruction_limit - executed);
+            if (executed >= instruction_limit) break;
+        }
+#endif
 #if (XXEMUL_ENABLE_MSDOS || XXEMUL_ENABLE_WIN16) && XXEMUL_ENABLE_X86
         if (emulator->dos_mode && emulator->arch == XXEMUL_ARCH_X86) {
             executed += xxemul_x86_run_fast_dos(emulator, instruction_limit - executed);
@@ -2161,6 +2185,12 @@ xxemul_status xxemul_run(xxemul *emulator, uint64_t instruction_limit, uint64_t 
 #if (XXEMUL_ENABLE_WINDOWS || XXEMUL_ENABLE_ELF || XXEMUL_ENABLE_DARWIN) && XXEMUL_ENABLE_ARM
         if ((emulator->windows || emulator->linux_process || emulator->darwin) && emulator->arch == XXEMUL_ARCH_ARM) {
             executed += xxemul_arm64_run_fast(emulator, instruction_limit - executed);
+            if (executed >= instruction_limit) break;
+        }
+#endif
+#if XXEMUL_ENABLE_X86 && (XXEMUL_ENABLE_OS2 || XXEMUL_ENABLE_DARWIN)
+        if (emulator->arch == XXEMUL_ARCH_X86 && (emulator->os2 || emulator->darwin)) {
+            executed += xxemul_x86_run_fast_native(emulator, instruction_limit - executed);
             if (executed >= instruction_limit) break;
         }
 #endif

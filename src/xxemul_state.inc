@@ -83,6 +83,7 @@
     X(region_data) \
     X(m68k_labels) \
     X(amigaos) \
+    X(atari) \
     X(windows) \
     X(linux_process) \
     X(darwin) \
@@ -188,7 +189,8 @@ enum {
     XXEMUL_STATE_BACKEND_OS2,
     XXEMUL_STATE_BACKEND_WIN16,
     XXEMUL_STATE_BACKEND_AMIGAOS,
-    XXEMUL_STATE_BACKEND_ELF
+    XXEMUL_STATE_BACKEND_ELF,
+    XXEMUL_STATE_BACKEND_ATARIST
 };
 
 static uint32_t xxemul_state_backend(const xxemul *emulator)
@@ -199,6 +201,7 @@ static uint32_t xxemul_state_backend(const xxemul *emulator)
     if (emulator->os2) return XXEMUL_STATE_BACKEND_OS2;
     if (emulator->win16) return XXEMUL_STATE_BACKEND_WIN16;
     if (emulator->amigaos) return XXEMUL_STATE_BACKEND_AMIGAOS;
+    if (emulator->atari) return XXEMUL_STATE_BACKEND_ATARIST;
     if (emulator->elf_primary) return XXEMUL_STATE_BACKEND_ELF;
     return XXEMUL_STATE_BACKEND_NONE;
 }
@@ -208,6 +211,7 @@ static const char *xxemul_state_backend_name(uint32_t backend)
     switch (backend) {
         case XXEMUL_STATE_BACKEND_NONE: return "self-contained";
         case XXEMUL_STATE_BACKEND_WINDOWS: return "Windows";
+        case XXEMUL_STATE_BACKEND_ATARIST: return "Atari ST";
         case XXEMUL_STATE_BACKEND_LINUX: return "Linux/FreeBSD";
         case XXEMUL_STATE_BACKEND_DARWIN: return "Darwin";
         case XXEMUL_STATE_BACKEND_OS2: return "OS/2";

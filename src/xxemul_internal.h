@@ -401,7 +401,7 @@ struct xxemul {
     uint8_t *region_data;
     xxemul_image_format s19_format;
     int cbm_prg_loaded;
-    int atari_loaded, atari_exit;
+    struct xxemul_atari *atari; /* the Atari ST machine */
     xxemul_amigaos *amigaos;
     uint32_t amiga_hunk_base, amiga_hunk_end;
     struct xxemul_m68k_labels *m68k_labels;
@@ -552,6 +552,9 @@ struct xxemul {
     /* TRAP and line-A/F interception, before vector/stack processing. OK
      * completes the instruction; any other result requests normal exception
      * processing. The hook may redirect PC; unchanged PC advances by two. */
+    uint32_t m68k_extra_cycles; /* of the last instruction, besides its bus accesses */
+    uint32_t m68k_lead_cycles;  /* those of them before the first access to the bus */
+    int m68k_bus_error;         /* the pending access fault is a bus error */
     xxemul_status (*m68k_trap_hook)(xxemul *, uint32_t, uint16_t, void *);
     void *m68k_trap_context;
     uint32_t mips_branch_target;
@@ -694,6 +697,7 @@ xxemul_status xxemul_mos65xx_step(xxemul *emulator, xxemul_step_info *info);
 size_t xxemul_mos65xx_format_current(xxemul *emulator, char *buffer, size_t size);
 void xxemul_z80_init(xxemul *emulator, uint64_t entry, uint64_t stack_top);
 xxemul_status xxemul_z80_step(xxemul *emulator, xxemul_step_info *info);
+uint64_t xxemul_z80_run_fast(xxemul *emulator, uint64_t limit);
 size_t xxemul_z80_format_current(xxemul *emulator, char *buffer, size_t size);
 void xxemul_m680x_init(xxemul *emulator, uint64_t entry, uint64_t stack_top);
 void xxemul_ia64_init(xxemul *emulator, uint64_t entry, uint64_t stack_top);
@@ -706,7 +710,7 @@ xxemul *xxemul_create_empty(xxemul_arch arch, xxemul_mode mode, uint64_t region_
 
 xxemul *xxemul_image_allocate(xxemul_arch arch, xxemul_mode mode, uint64_t base, uint64_t image_span, uint64_t entry, int unix_stack, xxemul_status *status);
 xxemul *xxemul_load_atarist(const uint8_t *image, size_t size, xxemul_status *status);
-xxemul_status xxemul_atarist_start(xxemul *e, int argc, const char *const *argv);
+xxemul_status xxemul_atarist_start(xxemul *e, const char *program, const char *workdir, int argc, const char *const *argv);
 /* Optional, exact image labels. Finish sorting once after loading. */
 void xxemul_m68k_add_label(xxemul *e, uint32_t address, const char *scope, const uint8_t *text, size_t length);
 void xxemul_m68k_finish_labels(xxemul *e);
@@ -926,6 +930,7 @@ xxemul_status xxemul_store_integer(xxemul *emulator, uint64_t address, uint8_t s
 xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info);
 /* Runs ordinary instructions of a Windows guest; returns how many (0: use xxemul_step()). */
 uint64_t xxemul_x86_run_fast(xxemul *emulator, uint64_t limit);
+uint64_t xxemul_x86_run_fast_native(xxemul *emulator, uint64_t limit);
 uint64_t xxemul_x86_run_fast_dos(xxemul *emulator, uint64_t limit);
 uint64_t xxemul_arm64_run_fast(xxemul *emulator, uint64_t limit);
 uint64_t xxemul_mips_run_fast(xxemul *emulator, uint64_t limit);
@@ -952,6 +957,8 @@ size_t xxemul_arm_format_current(xxemul *emulator, char *buffer, size_t buffer_s
 
 xxemul_m68k_state *xxemul_m68k_regs(xxemul *emulator);
 xxemul_status xxemul_m68k_step(xxemul *emulator, xxemul_step_info *info);
+/* Enter the handler of an accepted interrupt. */
+xxemul_status xxemul_m68k_interrupt(xxemul *emulator, unsigned level, unsigned vector);
 size_t xxemul_m68k_format_current(xxemul *emulator, char *buffer, size_t buffer_size);
 
 xxemul_status xxemul_mips_step(xxemul *emulator, xxemul_step_info *info);

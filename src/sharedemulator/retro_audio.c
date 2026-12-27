@@ -1,7 +1,7 @@
 #include "retro_audio.h"
 #include "guest_machine.h"
 
-#if defined(_WIN32) && (defined(CX_RETRO_DOS) || defined(CX_NATIVE_WIN16))
+#if defined(_WIN32) && (defined(CX_RETRO_DOS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_ATARIST))
 #define COBJMACROS
 #include <windows.h>
 #include <mmdeviceapi.h>

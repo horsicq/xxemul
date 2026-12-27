@@ -174,12 +174,19 @@ static void usage(void)
     puts("  --image-ro X=IMAGE  Mount a FAT disk image at guest path /mnt/x read-only.");
 #endif
 #endif
+#ifdef CX_NATIVE_ATARIST
+    puts("  --floppy A=IMAGE  Put a .ST or .MSA floppy disk into drive A: or B: (a .ST image is written back)");
+#endif
+#ifdef CX_HAS_ATARI
+    puts("  --tos FILE        Atari ST: boot this TOS or EmuTOS ROM image instead of the built-in system");
+    puts("  --mono            Atari ST: use the monochrome monitor (640x400)");
+#endif
 #ifdef CX_RETRO_UNIVERSAL
     printf("  --format FORMAT   %s (default: inspect the file)\n", guest_format_names());
     puts("  --image X=IMAGE   Mount a FAT12/16/32 disk image as drive X (/mnt/x for Unix guests; writable).");
     puts("  --image-ro X=IMAGE  Mount a FAT disk image as drive X read-only.");
     puts("  --env NAME=VALUE  Set an environment variable of a DOS or OS/2 guest. Repeat for more variables.");
-    puts("  --floppy A=IMAGE  DOS: attach a writable raw floppy image. Repeat in disk order.");
+    puts("  --floppy A=IMAGE  DOS, Atari ST: attach a writable raw floppy image. Repeat in disk order (DOS).");
     puts("  --load-address N  DOS: set the paragraph-aligned image address (e.g. 0x10000)");
     puts("  --dpmi-memory MIB  DOS: DPMI heap size in MiB (default 16, maximum 254)");
     puts("  --no-8087         DOS: run with no x87 math coprocessor");
@@ -191,7 +198,9 @@ static void usage(void)
     puts("  --win16-profile PROFILE  Win16: report win31 (default) or win95 Windows and DOS versions");
 #endif
 #ifdef CX_HAS_FOLDER_MOUNTS
-#if defined(CX_RETRO_CPM)
+#if defined(CX_NATIVE_ATARIST)
+    puts("  --mount D=DIR     Map a host folder as drive D: through P: (not with --tos). Repeat for more drives.");
+#elif defined(CX_RETRO_CPM)
     puts("  --mount B=DIR     Map a host folder as CP/M drive B: through P:. Repeat for more drives.");
 #elif defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_MACOS)
     puts("  --mount D=DIR     Map a host folder at guest path /mnt/d (C to Z). Repeat for more folders.");
@@ -253,15 +262,17 @@ static void usage(void)
 #elif defined(CX_RETRO_TUI)
     puts("  --smoke-test     Exit after guest termination");
     puts("  Ctrl+]          Close the terminal display");
-#elif defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)
+#elif defined(CX_HAS_FLOPPIES)
+#ifndef CX_NATIVE_ATARIST
     puts("  --screen-text PATH  Save the final DOS VGA text screen as OEM bytes");
-    puts("  --screenshot PATH   Save the final video frame as a 640x480 PPM image");
+#endif
+    puts("  --screenshot PATH   Save the final video frame as a PPM image");
     puts("  --run-ms N          Stop after N ms of run time, keeping the current frame");
     puts("  --autokey N         Inject Space/Enter every N ms (advance input-gated titles)");
     puts("  --autokeys TEXT     Keys --autokey cycles through instead of Space/Enter");
 #endif
-#if (defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)) && !defined(CX_RETRO_GUI)
-    puts("  --audio-wav PATH   Save the guest's sound (speaker, AdLib, Sound Blaster) in guest time");
+#if defined(CX_HAS_FLOPPIES) && !defined(CX_RETRO_GUI)
+    puts("  --audio-wav PATH   Save the guest's sound in guest time");
 #endif
 #if (defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)) && !defined(CX_RETRO_GUI)
     puts("  --mouse / --no-mouse  Attach or detach the emulated mouse (INT 33h);");
@@ -499,6 +510,12 @@ static int start(int argc, const char *const *argv)
             continue;
         }
 #endif
+#ifdef CX_HAS_ATARI
+        if (strcmp(argument, "--mono") == 0) {
+            options.guest.monochrome = 1;
+            continue;
+        }
+#endif
         if (index == argc) goto invalid;
         if (strcmp(argument, "--workdir") == 0) options.guest.workdir = argv[index++];
 #if defined(CX_NATIVE_FREEBSD) || defined(CX_RETRO_UNIVERSAL)
@@ -658,7 +675,13 @@ static int start(int argc, const char *const *argv)
             ++options.guest.image_count;
         }
 #endif
-#if defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)
+#ifdef CX_HAS_ATARI
+        else if (strcmp(argument, "--tos") == 0) {
+            if (options.guest.tos_rom || !argv[index][0]) goto invalid;
+            options.guest.tos_rom = argv[index++];
+        }
+#endif
+#ifdef CX_HAS_FLOPPIES
         else if (strcmp(argument, "--floppy") == 0) {
             const char *mount = argv[index++];
             char drive = mount[0];
@@ -670,7 +693,10 @@ static int start(int argc, const char *const *argv)
             for (size_t index = 0; index < count; ++index)
                 if (strcmp(options.guest.floppies[slot][index], mount + 2) == 0) goto invalid;
             options.guest.floppies[slot][options.guest.floppy_count[slot]++] = mount + 2;
-        } else if (strcmp(argument, "--load-address") == 0) {
+        }
+#endif
+#if defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)
+        else if (strcmp(argument, "--load-address") == 0) {
             char *end;
             const char *address = argv[index++];
             errno = 0;
@@ -686,7 +712,7 @@ static int start(int argc, const char *const *argv)
             options.guest.dpmi_memory_mib = (uint32_t)parsed;
         }
 #endif
-#if (defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)) && !defined(CX_RETRO_GUI)
+#if defined(CX_HAS_FLOPPIES) && !defined(CX_RETRO_GUI)
         else if (strcmp(argument, "--audio-wav") == 0) {
             if (!argv[index][0] || options.audio_wav_path) goto invalid;
             options.audio_wav_path = argv[index++];
@@ -716,7 +742,7 @@ static int start(int argc, const char *const *argv)
             if (!options.host_key) goto invalid;
             options.host_key_name = name;
         }
-#elif defined(CX_RETRO_CONSOLE) && (defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL))
+#elif defined(CX_RETRO_CONSOLE) && defined(CX_HAS_FLOPPIES)
         else if (strcmp(argument, "--screen-text") == 0) options.screen_text_path = argv[index++];
         else if (strcmp(argument, "--screenshot") == 0) {
             if (!argv[index] || !argv[index][0]) goto invalid;
@@ -835,7 +861,7 @@ static int start(int argc, const char *const *argv)
         frontend_output |= options.ui_tree_path || options.ui_input_path;
 #endif
 #endif
-#if defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)
+#ifdef CX_HAS_FLOPPIES
         frontend_output |= options.screen_text_path || options.screenshot_path || options.audio_wav_path;
 #endif
         if (frontend_output) {

@@ -11,6 +11,9 @@
 #if XXEMUL_ENABLE_DARWIN
 #include "platforms/darwin/xxemul_darwin.h"
 #endif
+#if XXEMUL_ENABLE_OS2
+#include "platforms/os2/xxemul_os2.h"
+#endif
 #if XXEMUL_ENABLE_WIN16
 #include "platforms/win16/xxemul_win16.h"
 #endif
@@ -105,7 +108,7 @@ struct xxemul_x86_decode_cache_entry {
     cdisasm_x86_instruction instruction;
 };
 
-#if XXEMUL_ENABLE_WINDOWS || XXEMUL_ENABLE_ELF || XXEMUL_ENABLE_MSDOS || XXEMUL_ENABLE_WIN16
+#if XXEMUL_ENABLE_WINDOWS || XXEMUL_ENABLE_ELF || XXEMUL_ENABLE_MSDOS || XXEMUL_ENABLE_WIN16 || XXEMUL_ENABLE_OS2 || XXEMUL_ENABLE_DARWIN
 /* Instructions that follow each other, for xxemul_x86_run_fast() and its DOS counterpart. */
 #define XXEMUL_X86_BLOCKS 4096u
 #define XXEMUL_X86_BLOCK_OPERATIONS 16u
@@ -1845,7 +1848,7 @@ fetched:
          * loop is recognised by the bytes that follow. */
         cache_entry->compared = (uint8_t)available;
         if (emulator->dos_mode && storage->opcode_size < 8u && memchr(code, 0x9b, storage->opcode_size) == NULL) cache_entry->compared = (uint8_t)storage->opcode_size;
-#if XXEMUL_ENABLE_WINDOWS || XXEMUL_ENABLE_ELF || XXEMUL_ENABLE_MSDOS || XXEMUL_ENABLE_WIN16
+#if XXEMUL_ENABLE_WINDOWS || XXEMUL_ENABLE_ELF || XXEMUL_ENABLE_MSDOS || XXEMUL_ENABLE_WIN16 || XXEMUL_ENABLE_OS2 || XXEMUL_ENABLE_DARWIN
         if (available == sizeof(buffer)) xxemul_x86_fast_translate(emulator, storage, cache_entry->code, &cache_entry->fast);
         else cache_entry->fast.kind = XXEMUL_FAST_NONE;
 #endif

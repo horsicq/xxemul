@@ -4,7 +4,7 @@ include(GNUInstallDirs)
 # cx_universal_frontends(<name> <console> <tui> <gui>) builds the universal
 # emulator: one binary per requested frontend (console/TUI/GUI) that links every
 # guest backend and dispatches to one at run time by the detected image format
-# (PE/NE/MZ/.com, ELF, LX, Mach-O, Amiga hunk; CP/M via --format cpm).
+# (PE/NE/MZ/.com, ELF, LX, Mach-O, Amiga hunk, Atari ST; CP/M via --format cpm).
 #
 # Each backend is compiled as its own object library with a unique
 # GUEST_SYMBOL_PREFIX, so their otherwise-identical guest_* symbols do not
@@ -39,6 +39,7 @@ function(_cx_universal_build_backends name shared)
     _cx_universal_backend("${shared}" ${name}_u_os2     os2     "${shared}/native_guest.c" CX_NATIVE_OS2=1     CX_RETRO_NATIVE=1 CX_RETRO_GUEST_CPU=1)
     _cx_universal_backend("${shared}" ${name}_u_macos   macos   "${shared}/native_guest.c" CX_NATIVE_MACOS=1   CX_RETRO_NATIVE=1 CX_RETRO_GUEST_CPU=1)
     _cx_universal_backend("${shared}" ${name}_u_amiga   amiga   "${shared}/native_guest.c" CX_NATIVE_AMIGAOS=1 CX_RETRO_NATIVE=1 CX_RETRO_GUEST_CPU=1)
+    _cx_universal_backend("${shared}" ${name}_u_atari   atari   "${shared}/native_guest.c" CX_NATIVE_ATARIST=1 CX_RETRO_NATIVE=1 CX_RETRO_GUEST_CPU=1)
     _cx_universal_backend("${shared}" ${name}_u_win16   win16   "${shared}/native_guest.c" CX_NATIVE_WIN16=1   CX_RETRO_NATIVE=1 CX_RETRO_GUEST_CPU=1)
     target_sources(${name}_u_win16 PRIVATE "${shared}/backends/win16_display.c")
 
@@ -46,11 +47,12 @@ function(_cx_universal_build_backends name shared)
         $<TARGET_OBJECTS:${name}_u_dos>     $<TARGET_OBJECTS:${name}_u_win32>
         $<TARGET_OBJECTS:${name}_u_win16>   $<TARGET_OBJECTS:${name}_u_linux>
         $<TARGET_OBJECTS:${name}_u_freebsd> $<TARGET_OBJECTS:${name}_u_os2>
-        $<TARGET_OBJECTS:${name}_u_macos>   $<TARGET_OBJECTS:${name}_u_amiga>)
+        $<TARGET_OBJECTS:${name}_u_macos>   $<TARGET_OBJECTS:${name}_u_amiga>
+        $<TARGET_OBJECTS:${name}_u_atari>)
     set(_defs
         CX_UNIVERSAL_HAS_DOS=1 CX_UNIVERSAL_HAS_WIN32=1 CX_UNIVERSAL_HAS_WIN16=1
         CX_UNIVERSAL_HAS_LINUX=1 CX_UNIVERSAL_HAS_FREEBSD=1 CX_UNIVERSAL_HAS_OS2=1
-        CX_UNIVERSAL_HAS_MACOS=1 CX_UNIVERSAL_HAS_AMIGA=1)
+        CX_UNIVERSAL_HAS_MACOS=1 CX_UNIVERSAL_HAS_AMIGA=1 CX_UNIVERSAL_HAS_ATARI=1)
     set(_cpm OFF)
     if(TARGET xxemul::cpm)
         _cx_universal_backend("${shared}" ${name}_u_cpm cpm "${shared}/backends/cpm_guest.c" CX_RETRO_CPM=1)

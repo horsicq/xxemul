@@ -2541,6 +2541,15 @@ int xxemul_elf_primary_quiet(const xxemul *emulator)
     return emulator->elf_primary == NULL || !emulator->elf_primary->primary_stage || emulator->elf_primary->primary_stage >= PRIMARY_COMPLETE;
 }
 
+int xxemul_elf_primary_is_dispatch(const xxemul *emulator, uint64_t address)
+{
+    if (!emulator || xxemul_elf_primary_quiet(emulator)) return 0;
+    const xxemul_elf_shared *module = emulator->elf_primary;
+    if (address != module->primary_return) return 0;
+    if (emulator->arch != XXEMUL_ARCH_MIPS) return 1;
+    return !(module->width == 8u ? emulator->mips64_delay_pending : emulator->mips_delay_pending);
+}
+
 int xxemul_elf_primary_try_step(xxemul *emulator, xxemul_step_info *info, xxemul_status *status)
 {
     xxemul_elf_shared *module = emulator->elf_primary;

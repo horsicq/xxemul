@@ -26,6 +26,8 @@ extern "C" {
 #define guest_debug_target GUEST_SYM(_debug_target)
 #define guest_select_floppy GUEST_SYM(_select_floppy)
 #define guest_text GUEST_SYM(_text)
+#define guest_time_us GUEST_SYM(_time_us)
+#define guest_insert_disk GUEST_SYM(_insert_disk)
 #define guest_audio_read GUEST_SYM(_audio_read)
 #define guest_audio_discard GUEST_SYM(_audio_discard)
 #define guest_audio_idle GUEST_SYM(_audio_idle)
@@ -68,6 +70,13 @@ enum { GUEST_DOS_AUDIO_CLOCKS_PER_INSTRUCTION = 3 };
 #endif
 
 typedef struct guest_machine guest_machine;
+
+#if defined(CX_NATIVE_ATARIST) || defined(CX_RETRO_UNIVERSAL)
+#define CX_HAS_ATARI 1
+#endif
+#if defined(CX_RETRO_DOS) || defined(CX_HAS_ATARI)
+#define CX_HAS_FLOPPIES 1
+#endif
 
 #if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_LINUX) || \
     defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_MACOS) || defined(CX_NATIVE_OS2) || \
@@ -124,10 +133,17 @@ typedef struct guest_options {
     } images[GUEST_MAX_IMAGE_MOUNTS];
     size_t image_count;
 #endif
-#if defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)
+#ifdef CX_HAS_FLOPPIES
 #define GUEST_MAX_FLOPPY_MEDIA 16u
     const char *floppies[2][GUEST_MAX_FLOPPY_MEDIA];
     size_t floppy_count[2];
+    int enable_audio;
+#endif
+#ifdef CX_HAS_ATARI
+    const char *tos_rom;      /* ROM image to boot instead of the built-in TOS */
+    int monochrome;           /* the 640x400 monochrome monitor */
+#endif
+#if defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)
     uint32_t load_address;
     uint32_t dpmi_memory_mib;
     int no_8087;
@@ -141,7 +157,6 @@ typedef struct guest_options {
     uint64_t disk_bytes;      /* 0 = report real capacity; else a fixed, all-free disk. */
     int echo_printer;         /* Echo LPT (INT 17h) output to stdout. */
     const char *printer_file; /* If set, capture LPT output to this file. */
-    int enable_audio;
     int video_adapter_set;    /* Nonzero when video_adapter overrides the machine profile. */
     int video_adapter;        /* xxemul_video_adapter reported to the guest, when set. */
     int conventional_kib_set; /* Nonzero when conventional_kib overrides the 640 KiB default. */
@@ -226,7 +241,14 @@ xxemul_status guest_win16_dialog_select(guest_machine *guest, uint16_t id, const
  * them, other backends leave the matching vtable slots NULL.) */
 int guest_text(guest_machine *guest, uint8_t *cells, size_t size);
 #endif
-#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WIN16) || defined(CX_RETRO_UNIVERSAL)
+#ifdef CX_HAS_ATARI
+/* Guest time in microseconds of a machine whose programs count on its speed: a
+ * window runs it no faster than the host clock. 0 for the other guests. */
+uint64_t guest_time_us(const guest_machine *guest);
+/* Change the floppy disk in drive 0 or 1 while the guest runs; a NULL path takes it out. */
+int guest_insert_disk(guest_machine *guest, unsigned drive, const char *path);
+#endif
+#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WIN16) || defined(CX_HAS_ATARI)
 size_t guest_audio_read(guest_machine *guest, int16_t *samples, size_t frames);
 void guest_audio_discard(guest_machine *guest);
 void guest_audio_idle(guest_machine *guest, size_t instructions);

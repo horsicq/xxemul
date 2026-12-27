@@ -93,6 +93,8 @@ XXEMUL_API xxemul_status xxemul_elf_shared_initializer_at(const xxemul_elf_share
  * Completion halts with load-result zero and retains initialized exports.
  * The borrowed info is NULL for ordinary executable/non-ELF images. */
 XXEMUL_API const xxemul_elf_shared_info *xxemul_elf_primary_get_info(const xxemul *emulator);
+/* A shared library can yield to the emulator between initializers. */
+XXEMUL_API int xxemul_elf_primary_is_dispatch(const xxemul *emulator, uint64_t address);
 XXEMUL_API xxemul_status xxemul_elf_primary_find_export(const xxemul *emulator, const char *name, uint64_t *address);
 /** Look up a static executable symbol or a dynamic export in the image
  * or a linked guest library.

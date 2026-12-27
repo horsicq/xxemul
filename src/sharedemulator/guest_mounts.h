@@ -16,13 +16,16 @@ typedef enum guest_mount_style {
     GUEST_MOUNTS_DRIVES, /* D: to Z:; C: is the program folder */
     GUEST_MOUNTS_CPM,    /* B: to P:; A: is the program folder */
     GUEST_MOUNTS_UNIX,   /* /mnt/c to /mnt/z */
-    GUEST_MOUNTS_AMIGA   /* DH1: to DH9: */
+    GUEST_MOUNTS_AMIGA,  /* DH1: to DH9: */
+    GUEST_MOUNTS_ATARI   /* D: to P:; A: and B: are floppies, C: is the program folder */
 } guest_mount_style;
 
 #ifdef CX_HAS_FOLDER_MOUNTS
 
 #if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2)
 #define GUEST_MOUNT_STYLE(options) GUEST_MOUNTS_DRIVES
+#elif defined(CX_NATIVE_ATARIST)
+#define GUEST_MOUNT_STYLE(options) GUEST_MOUNTS_ATARI
 #elif defined(CX_RETRO_CPM)
 #define GUEST_MOUNT_STYLE(options) GUEST_MOUNTS_CPM
 #elif defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_MACOS)
@@ -43,6 +46,7 @@ static inline int guest_mount_valid(guest_mount_style style, size_t slot)
     case GUEST_MOUNTS_CPM: return slot >= 1u && slot < 16u;
     case GUEST_MOUNTS_UNIX: return slot >= 2u && slot < 26u;
     case GUEST_MOUNTS_AMIGA: return slot >= 3u && slot < 12u;
+    case GUEST_MOUNTS_ATARI: return slot >= 3u && slot < 16u;
     }
     return 0;
 }
