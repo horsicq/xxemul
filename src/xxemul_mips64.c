@@ -490,3 +490,5 @@ size_t xxemul_mips64_format_current(xxemul *e, char *buffer, size_t size)
     if (m64_decode(e, &instruction) != XXEMUL_STATUS_OK) return 0;
     return cdisasm_mips_format(&instruction, 0, buffer, size);
 }
+
+#include "xxemul_mips64_fast.inc"

@@ -105,6 +105,28 @@ struct xxemul_x86_decode_cache_entry {
     cdisasm_x86_instruction instruction;
 };
 
+#if XXEMUL_ENABLE_WINDOWS || XXEMUL_ENABLE_ELF || XXEMUL_ENABLE_MSDOS || XXEMUL_ENABLE_WIN16
+/* Instructions that follow each other, for xxemul_x86_run_fast() and its DOS counterpart. */
+#define XXEMUL_X86_BLOCKS 4096u
+#define XXEMUL_X86_BLOCK_OPERATIONS 16u
+typedef struct xxemul_x86_block {
+    uint64_t ip;
+    uint64_t fetch_address;
+    xxemul_mode mode;
+    uint8_t count;    /* 0: never built */
+    uint8_t complete; /* it cannot become longer */
+    uint8_t length;   /* of the instructions */
+    uint8_t start;    /* of the last instruction */
+    uint8_t compared; /* bytes of code that must be the same */
+    uint8_t code[XXEMUL_X86_BLOCK_OPERATIONS * 15u];
+    xxemul_x86_fast_operation operation[XXEMUL_X86_BLOCK_OPERATIONS];
+} xxemul_x86_block;
+/* The blocks lie behind the decode cache, and are dropped with it. */
+#define XXEMUL_X86_DECODE_CACHE_BYTES (XXEMUL_X86_DECODE_CACHE_SIZE * sizeof(xxemul_x86_decode_cache_entry) + XXEMUL_X86_BLOCKS * sizeof(xxemul_x86_block))
+#else
+#define XXEMUL_X86_DECODE_CACHE_BYTES (XXEMUL_X86_DECODE_CACHE_SIZE * sizeof(xxemul_x86_decode_cache_entry))
+#endif
+
 typedef struct xxemul_x86_register_view {
     uint8_t index;
     uint8_t size;
@@ -1726,7 +1748,7 @@ fetched:
     /* With no external coprocessor, WAIT retires before a following ESC. */
     if (emulator->dos_no_8087 && (emulator->dos_cr0 & 1u) == 0u && code[0] == 0x9bu) available = 1u;
     if (emulator->x86_decode_cache == NULL) {
-        emulator->x86_decode_cache = (xxemul_x86_decode_cache_entry *)xx_mem_calloc(XXEMUL_X86_DECODE_CACHE_SIZE, sizeof(*emulator->x86_decode_cache));
+        emulator->x86_decode_cache = (xxemul_x86_decode_cache_entry *)xx_mem_calloc(1u, XXEMUL_X86_DECODE_CACHE_BYTES);
     }
     if (emulator->x86_decode_cache != NULL) {
         /* The fetch address already contains IP. Mixing in its low bits again

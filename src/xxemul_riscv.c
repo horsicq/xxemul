@@ -648,3 +648,5 @@ xxemul_status xxemul_set_riscv_state(xxemul *e, const xxemul_riscv_state *state)
     e->halted = 0;
     return XXEMUL_STATUS_OK;
 }
+
+#include "xxemul_riscv_fast.inc"

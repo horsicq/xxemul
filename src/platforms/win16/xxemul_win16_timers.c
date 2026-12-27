@@ -67,7 +67,7 @@ int win16_receive_timer(xxemul_win16 *process, const win16_message_filter *filte
         win16_timer *timer = &process->timers[i];
         if (!timer->period || (next && next->deadline <= timer->deadline) ||
             (!wait && timer->deadline > process->clock_elapsed_ms)) continue;
-        win16_message candidate = {timer->hwnd, WIN16_WM_TIMER, timer->id, timer->procedure, 0u, 0, 0};
+        win16_message candidate = {timer->hwnd, WIN16_WM_TIMER, timer->id, timer->procedure, 0u, 0, 0, 0u};
         if (!win16_message_matches(filter, &candidate)) continue;
         next = timer;
         *message = candidate;

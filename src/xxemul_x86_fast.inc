@@ -32,7 +32,19 @@ enum {
     XXEMUL_FAST_XMM_TO_INTEGER, XXEMUL_FAST_XMM_BYTE_SIGNS, XXEMUL_FAST_XMM_SHUFFLE_DWORDS, XXEMUL_FAST_XMM_SHUFFLE_SINGLES, XXEMUL_FAST_XMM_SHUFFLE_DOUBLES,
     XXEMUL_FAST_XMM_BYTES_LEFT, XXEMUL_FAST_XMM_BYTES_RIGHT, XXEMUL_FAST_XMM_SCALAR_SINGLE, XXEMUL_FAST_XMM_SCALAR_DOUBLE, XXEMUL_FAST_XMM_FLAGS_SINGLE,
     XXEMUL_FAST_XMM_FLAGS_DOUBLE, XXEMUL_FAST_XMM_COMPARE_SINGLE, XXEMUL_FAST_XMM_COMPARE_DOUBLE, XXEMUL_FAST_XMM_INTEGER_TO_SINGLE, XXEMUL_FAST_XMM_INTEGER_TO_DOUBLE,
-    XXEMUL_FAST_XMM_SINGLE_TO_DOUBLE, XXEMUL_FAST_XMM_DOUBLE_TO_SINGLE, XXEMUL_FAST_XMM_TO_ROUNDED
+    XXEMUL_FAST_XMM_SINGLE_TO_DOUBLE, XXEMUL_FAST_XMM_DOUBLE_TO_SINGLE, XXEMUL_FAST_XMM_TO_ROUNDED,
+    /* Common forms of the above, which only a block holds (xxemul_x86_blocks.inc). */
+    XXEMUL_FAST_QUICK_MOVE, XXEMUL_FAST_QUICK_CONSTANT, XXEMUL_FAST_QUICK_LEA,
+    XXEMUL_FAST_QUICK_LOAD_1, XXEMUL_FAST_QUICK_LOAD_2, XXEMUL_FAST_QUICK_LOAD_4, XXEMUL_FAST_QUICK_LOAD_8,
+    XXEMUL_FAST_QUICK_STORE_1, XXEMUL_FAST_QUICK_STORE_4, XXEMUL_FAST_QUICK_STORE_8,
+    XXEMUL_FAST_QUICK_ADD, XXEMUL_FAST_QUICK_ADD_CONSTANT, XXEMUL_FAST_QUICK_SUB, XXEMUL_FAST_QUICK_SUB_CONSTANT,
+    XXEMUL_FAST_QUICK_AND, XXEMUL_FAST_QUICK_AND_CONSTANT, XXEMUL_FAST_QUICK_OR, XXEMUL_FAST_QUICK_XOR,
+    XXEMUL_FAST_QUICK_CMP, XXEMUL_FAST_QUICK_CMP_CONSTANT, XXEMUL_FAST_QUICK_TEST, XXEMUL_FAST_QUICK_TEST_CONSTANT,
+    XXEMUL_FAST_QUICK_CMP_LOAD, XXEMUL_FAST_QUICK_CMP_MEMORY, XXEMUL_FAST_QUICK_CMP_MEMORY_CONSTANT, XXEMUL_FAST_QUICK_TEST_MEMORY,
+    XXEMUL_FAST_QUICK_TEST_MEMORY_CONSTANT, XXEMUL_FAST_QUICK_ADD_LOAD, XXEMUL_FAST_QUICK_SUB_LOAD, XXEMUL_FAST_QUICK_AND_LOAD,
+    XXEMUL_FAST_QUICK_OR_LOAD, XXEMUL_FAST_QUICK_XOR_LOAD, XXEMUL_FAST_QUICK_INC, XXEMUL_FAST_QUICK_DEC,
+    XXEMUL_FAST_QUICK_MOVSX, XXEMUL_FAST_QUICK_MOVSX_LOAD, XXEMUL_FAST_QUICK_PUSH, XXEMUL_FAST_QUICK_POP,
+    XXEMUL_FAST_QUICK_CALL, XXEMUL_FAST_QUICK_RET, XXEMUL_FAST_QUICK_JMP, XXEMUL_FAST_QUICK_JCC
 };
 
 #define XXEMUL_FAST_NO_REGISTER 0xffu
@@ -180,8 +192,8 @@ static uint8_t xxemul_x86_fast_string_size(const cdisasm_x86_instruction *instru
     return memory->size == 1u || memory->size == 2u || memory->size == 4u || memory->size == 8u ? memory->size : 0u;
 }
 
-static inline uint64_t xxemul_x86_fast_load(const uint8_t *data, uint8_t size);
-static inline void xxemul_x86_fast_store(uint8_t *data, uint64_t value, uint8_t size);
+static XXEMUL_ALWAYS_INLINE uint64_t xxemul_x86_fast_load(const uint8_t *data, uint8_t size);
+static XXEMUL_ALWAYS_INLINE void xxemul_x86_fast_store(uint8_t *data, uint64_t value, uint8_t size);
 #include "xxemul_x86_fast_sse.inc"
 
 /* Translate a decoded instruction, or leave kind at XXEMUL_FAST_NONE. */
@@ -572,6 +584,10 @@ static void xxemul_x86_fast_translate(const xxemul *emulator, const cdisasm_x86_
     *result = fast;
 }
 
+static inline int xxemul_x86_fast_condition(uint64_t flags, uint8_t code);
+
+#include "xxemul_x86_blocks.inc"
+
 #if XXEMUL_ENABLE_WINDOWS || XXEMUL_ENABLE_ELF
 /* Memory of a flat guest during one run. */
 typedef struct xxemul_x86_flat_view {
@@ -615,7 +631,7 @@ static uint8_t *xxemul_x86_fast_linux_lookup(xxemul_x86_flat_view *view, uint64_
     return range->data + (size_t)(address - range->low);
 }
 
-static inline uint8_t *xxemul_x86_fast_linux_data(xxemul_x86_flat_view *view, uint64_t address, uint8_t size, int writing)
+static XXEMUL_ALWAYS_INLINE uint8_t *xxemul_x86_fast_linux_data(xxemul_x86_flat_view *view, uint64_t address, uint8_t size, int writing)
 {
     const xxemul_linux_fast_page *entry = &view->memory->page[(address >> 12u) % XXEMUL_LINUX_FAST_PAGES];
     const unsigned offset = (unsigned)address & 4095u;
@@ -626,7 +642,7 @@ static inline uint8_t *xxemul_x86_fast_linux_data(xxemul_x86_flat_view *view, ui
 #endif
 
 /* Host address of guest data inside one ordinary page, or NULL. */
-static inline uint8_t *xxemul_x86_fast_data(const xxemul *emulator, xxemul_x86_flat_view *view, uint64_t address, uint8_t size, uint32_t allowed)
+static XXEMUL_ALWAYS_INLINE uint8_t *xxemul_x86_fast_data(const xxemul *emulator, xxemul_x86_flat_view *view, uint64_t address, uint8_t size, uint32_t allowed)
 {
 #if XXEMUL_ENABLE_ELF
     if (view->linux_process != NULL) return xxemul_x86_fast_linux_data(view, address, size, allowed == 0x44u);
@@ -676,7 +692,7 @@ static inline void xxemul_x86_fast_store(uint8_t *data, uint64_t value, uint8_t 
 #endif
 }
 
-static inline void xxemul_x86_fast_set_register(uint64_t *reg, uint64_t value, uint8_t size, uint8_t shift, uint64_t address_mask)
+static XXEMUL_ALWAYS_INLINE void xxemul_x86_fast_set_register(uint64_t *reg, uint64_t value, uint8_t size, uint8_t shift, uint64_t address_mask)
 {
     const uint64_t mask = xxemul_mask_for_size(size);
     if (size == 8u || size == 4u) *reg = value & mask; /* 32-bit results are zero-extended */
@@ -816,7 +832,10 @@ uint64_t xxemul_x86_run_fast(xxemul *emulator, uint64_t limit)
     const uint8_t width = xxemul_x86_mode_size(emulator);
     const uint64_t address_mask = xxemul_mask_for_size(width);
     uint64_t ip = emulator->x86.ip, done = 0u, code_low = 1u, code_high = 0u;
+    xxemul_x86_block *const blocks = xxemul_x86_blocks(emulator);
+    xxemul_x86_pending_flags pending;
 
+    pending.kind = XXEMUL_PENDING_NONE;
     if (emulator->x86_decode_cache == NULL || emulator->halted || emulator->memory_hook != NULL || emulator->step_trace >= 0 || emulator->dos_mode ||
         emulator->x86_segmented || emulator->win16 != NULL || emulator->os2 != NULL ||
         (emulator->x86.flags & UINT64_C(0x10100)) != 0u || (width != 4u && width != 8u)) return 0u;
@@ -841,11 +860,10 @@ uint64_t xxemul_x86_run_fast(xxemul *emulator, uint64_t limit)
     }
 
     while (done < limit) {
-        const xxemul_x86_decode_cache_entry *entry = xxemul_x86_cached(emulator, ip, ip);
-        const xxemul_x86_fast_operation *fast = &entry->fast;
-        const uint8_t size = fast->size;
-        uint64_t next, left = 0u, right, result, address = 0u;
-        uint8_t *data = NULL;
+        xxemul_x86_block *const block = &blocks[xxemul_x86_block_slot(ip)];
+        const xxemul_x86_fast_operation *fast, *last;
+        const uint8_t *here;
+        uint64_t next;
 
         if (ip < code_low || ip >= code_high) {
 #if XXEMUL_ENABLE_ELF
@@ -866,141 +884,178 @@ uint64_t xxemul_x86_run_fast(xxemul *emulator, uint64_t limit)
             }
             if ((emulator->x86_debug[5] & 0xffu) != 0u && !xxemul_x86_fast_avoid_breakpoints(emulator, ip, address_mask, &code_low, &code_high)) break;
         }
-        if (fast->kind == XXEMUL_FAST_NONE || !entry->valid || entry->ip != ip || entry->fetch_address != ip || entry->mode != emulator->mode || entry->available != 15u ||
-            ip + fast->length > code_high || !xxemul_x86_same_code(entry->code, code + (size_t)ip, 15u)) break;
-        next = (ip + fast->length) & address_mask;
+        here = code + (size_t)ip;
+        if ((block->ip != ip || block->mode != emulator->mode || !block->complete || block->length > code_high - ip || !xxemul_x86_same_block(block, here)) &&
+            !xxemul_x86_build_block(emulator, block, ip, ip, here, code_high)) break;
+        last = block->operation + (block->count < limit - done ? block->count : (size_t)(limit - done));
+        /* Only the last instruction of a block may go elsewhere. */
+        next = (ip + block->length) & address_mask;
+        for (fast = block->operation; fast != last; ++fast) {
+            const uint8_t size = fast->size;
+            uint64_t left = 0u, right, result, address = 0u;
+            uint8_t *data = NULL;
 
-        if (fast->base != XXEMUL_FAST_NO_REGISTER) address = gpr[fast->base] & address_mask;
-        if (fast->index != XXEMUL_FAST_NO_REGISTER) address += (gpr[fast->index] & address_mask) * fast->scale;
-        address = (address + fast->displacement) & address_mask;
-        if (fast->segment != XXEMUL_X86_DS) address = xxemul_x86_fast_segment_address(emulator, fast, address);
+            switch (fast->kind) {
+#include "xxemul_x86_quick.inc"
+                default: break;
+            }
+            if (fast->base != XXEMUL_FAST_NO_REGISTER) address = gpr[fast->base] & address_mask;
+            if (fast->index != XXEMUL_FAST_NO_REGISTER) address += (gpr[fast->index] & address_mask) * fast->scale;
+            address = (address + fast->displacement) & address_mask;
+            if (fast->segment != XXEMUL_X86_DS) address = xxemul_x86_fast_segment_address(emulator, fast, address);
 
-        right = fast->immediate;
-        if (fast->memory == XXEMUL_FAST_MEMORY_SOURCE) {
-            data = xxemul_x86_fast_data(emulator, &view, address, fast->source_size, 0x66u);
-            if (data == NULL) break;
-            right = xxemul_x86_fast_load(data, fast->source_size);
-        } else if (fast->source != XXEMUL_FAST_NO_REGISTER) {
-            right = (gpr[fast->source] >> fast->source_shift) & xxemul_mask_for_size(fast->source_size);
-        }
-        if (fast->memory == XXEMUL_FAST_MEMORY_DESTINATION) {
-            /* CMP and TEST only read. */
-            data = xxemul_x86_fast_data(emulator, &view, address, size, fast->kind == XXEMUL_FAST_CMP || fast->kind == XXEMUL_FAST_TEST ? 0x66u : 0x44u);
-            if (data == NULL) break;
-            left = xxemul_x86_fast_load(data, size);
-        } else if (fast->destination != XXEMUL_FAST_NO_REGISTER) {
-            left = (gpr[fast->destination] >> fast->destination_shift) & xxemul_mask_for_size(size);
-        }
+            right = fast->immediate;
+            if (fast->memory == XXEMUL_FAST_MEMORY_SOURCE) {
+                data = xxemul_x86_fast_data(emulator, &view, address, fast->source_size, 0x66u);
+                if (data == NULL) goto stopped;
+                right = xxemul_x86_fast_load(data, fast->source_size);
+            } else if (fast->source != XXEMUL_FAST_NO_REGISTER) {
+                right = (gpr[fast->source] >> fast->source_shift) & xxemul_mask_for_size(fast->source_size);
+            }
+            if (fast->memory == XXEMUL_FAST_MEMORY_DESTINATION) {
+                /* CMP and TEST only read. */
+                data = xxemul_x86_fast_data(emulator, &view, address, size, fast->kind == XXEMUL_FAST_CMP || fast->kind == XXEMUL_FAST_TEST ? 0x66u : 0x44u);
+                if (data == NULL) goto stopped;
+                if (xxemul_x86_block_holds(block, here, data)) last = fast + 1; /* what follows may be new code */
+                left = xxemul_x86_fast_load(data, size);
+            } else if (fast->destination != XXEMUL_FAST_NO_REGISTER) {
+                left = (gpr[fast->destination] >> fast->destination_shift) & xxemul_mask_for_size(size);
+            }
 
-        switch (fast->kind) {
+            switch (fast->kind) {
+#define XXEMUL_FAST_ADD_FLAGS(left, right, result, size) XXEMUL_FAST_PENDING(XXEMUL_PENDING_ADD, left, right, result, size)
+#define XXEMUL_FAST_SUB_FLAGS(left, right, result, size) XXEMUL_FAST_PENDING(XXEMUL_PENDING_SUB, left, right, result, size)
+#define XXEMUL_FAST_LOGIC_FLAGS(result, size) XXEMUL_FAST_PENDING(XXEMUL_PENDING_LOGIC, 0u, 0u, result, size)
+#define XXEMUL_FAST_FLAGS_NOW() xxemul_x86_settle_flags(emulator, &pending)
+#define XXEMUL_FAST_CONDITION(code) xxemul_x86_pending_condition(emulator, &pending, code)
 #include "xxemul_x86_fast_alu.inc"
-            case XXEMUL_FAST_LODS:
-            case XXEMUL_FAST_STOS:
-            case XXEMUL_FAST_MOVS: {
-                const uint64_t advance = (emulator->x86.flags & XXEMUL_X86_FLAG_DF) != 0u ? UINT64_C(0) - size : (uint64_t)size;
-                uint8_t *target = NULL;
-                result = gpr[XXEMUL_X86_RAX];
-                if (fast->kind != XXEMUL_FAST_STOS) {
-                    data = xxemul_x86_fast_data(emulator, &view, gpr[XXEMUL_X86_RSI] & address_mask, size, 0x66u);
-                    if (data == NULL) goto stopped;
-                }
-                if (fast->kind != XXEMUL_FAST_LODS) {
-                    target = xxemul_x86_fast_data(emulator, &view, gpr[XXEMUL_X86_RDI] & address_mask, size, 0x44u);
-                    if (target == NULL) goto stopped;
-                }
-                if (data != NULL) {
-                    result = xxemul_x86_fast_load(data, size);
-                    gpr[XXEMUL_X86_RSI] = (gpr[XXEMUL_X86_RSI] + advance) & address_mask;
-                }
-                if (target != NULL) {
-                    xxemul_x86_fast_store(target, result, size);
-                    gpr[XXEMUL_X86_RDI] = (gpr[XXEMUL_X86_RDI] + advance) & address_mask;
-                } else {
-                    xxemul_x86_fast_set_register(&gpr[XXEMUL_X86_RAX], result, size, 0u, address_mask);
-                }
-                goto finished;
-            }
-            case XXEMUL_FAST_LEAVE:
-                address = gpr[XXEMUL_X86_RBP] & address_mask;
-                data = xxemul_x86_fast_data(emulator, &view, address, width, 0x66u);
-                if (data == NULL) goto stopped;
-                gpr[XXEMUL_X86_RBP] = xxemul_x86_fast_load(data, width);
-                gpr[XXEMUL_X86_RSP] = (address + width) & address_mask;
-                goto finished;
-            case XXEMUL_FAST_LOOP:
-                gpr[XXEMUL_X86_RCX] = (gpr[XXEMUL_X86_RCX] - 1u) & address_mask;
-                if (gpr[XXEMUL_X86_RCX] != 0u) next = right & address_mask;
-                goto finished;
-            case XXEMUL_FAST_JCXZ:
-                if ((gpr[XXEMUL_X86_RCX] & address_mask) == 0u) next = right & address_mask;
-                goto finished;
-            case XXEMUL_FAST_CALL:
-            case XXEMUL_FAST_PUSHF:
-            case XXEMUL_FAST_PUSH:
-                address = (gpr[XXEMUL_X86_RSP] - width) & address_mask;
-                data = xxemul_x86_fast_data(emulator, &view, address, width, 0x44u);
-                if (data == NULL) goto stopped;
-                xxemul_x86_fast_store(data, fast->kind == XXEMUL_FAST_CALL ? next : fast->kind == XXEMUL_FAST_PUSHF ? emulator->x86.flags : right, width);
-                gpr[XXEMUL_X86_RSP] = address;
-                if (fast->kind == XXEMUL_FAST_CALL) next = right & address_mask;
-                goto finished;
-            case XXEMUL_FAST_POP:
-            case XXEMUL_FAST_RET:
-                address = gpr[XXEMUL_X86_RSP] & address_mask;
-                data = xxemul_x86_fast_data(emulator, &view, address, width, 0x66u);
-                if (data == NULL) goto stopped;
-                result = xxemul_x86_fast_load(data, width);
-                gpr[XXEMUL_X86_RSP] = (address + width + (fast->kind == XXEMUL_FAST_RET ? right : 0u)) & address_mask;
-                if (fast->kind == XXEMUL_FAST_POP) gpr[fast->destination] = result;
-                else next = result;
-                goto finished;
-            case XXEMUL_FAST_JMP: next = right & address_mask; goto finished;
-            case XXEMUL_FAST_JCC:
-                if (xxemul_x86_fast_condition(emulator->x86.flags, fast->condition)) next = right & address_mask;
-                goto finished;
-            case XXEMUL_FAST_BIT_TEST:
-            case XXEMUL_FAST_BIT_SET:
-            case XXEMUL_FAST_BIT_RESET:
-            case XXEMUL_FAST_BIT_COMPLEMENT: {
-                const uint64_t bit = UINT64_C(1) << ((fast->memory == XXEMUL_FAST_MEMORY_SOURCE ? fast->immediate : right) & (size * 8u - 1u));
-                if (fast->memory == XXEMUL_FAST_MEMORY_SOURCE) left = right;
-                emulator->x86.flags = (emulator->x86.flags & ~XXEMUL_X86_FLAG_CF) | ((left & bit) != 0u ? XXEMUL_X86_FLAG_CF : 0u);
-                if (fast->kind == XXEMUL_FAST_BIT_TEST) goto finished;
-                result = fast->kind == XXEMUL_FAST_BIT_SET ? left | bit : fast->kind == XXEMUL_FAST_BIT_RESET ? left & ~bit : left ^ bit;
-                break;
-            }
-            case XXEMUL_FAST_BIT_FORWARD:
-            case XXEMUL_FAST_BIT_REVERSE:
-                if (right == 0u) {
-                    emulator->x86.flags |= XXEMUL_X86_FLAG_ZF;
+                case XXEMUL_FAST_LODS:
+                case XXEMUL_FAST_STOS:
+                case XXEMUL_FAST_MOVS: {
+                    const uint64_t advance = (emulator->x86.flags & XXEMUL_X86_FLAG_DF) != 0u ? UINT64_C(0) - size : (uint64_t)size;
+                    uint8_t *target = NULL;
+                    result = gpr[XXEMUL_X86_RAX];
+                    if (fast->kind != XXEMUL_FAST_STOS) {
+                        data = xxemul_x86_fast_data(emulator, &view, gpr[XXEMUL_X86_RSI] & address_mask, size, 0x66u);
+                        if (data == NULL) goto stopped;
+                    }
+                    if (fast->kind != XXEMUL_FAST_LODS) {
+                        target = xxemul_x86_fast_data(emulator, &view, gpr[XXEMUL_X86_RDI] & address_mask, size, 0x44u);
+                        if (target == NULL) goto stopped;
+                        if (xxemul_x86_block_holds(block, here, target)) last = fast + 1; /* what follows may be new code */
+                    }
+                    if (data != NULL) {
+                        result = xxemul_x86_fast_load(data, size);
+                        gpr[XXEMUL_X86_RSI] = (gpr[XXEMUL_X86_RSI] + advance) & address_mask;
+                    }
+                    if (target != NULL) {
+                        xxemul_x86_fast_store(target, result, size);
+                        gpr[XXEMUL_X86_RDI] = (gpr[XXEMUL_X86_RDI] + advance) & address_mask;
+                    } else {
+                        xxemul_x86_fast_set_register(&gpr[XXEMUL_X86_RAX], result, size, 0u, address_mask);
+                    }
                     goto finished;
                 }
-                emulator->x86.flags &= ~XXEMUL_X86_FLAG_ZF;
-                result = fast->kind == XXEMUL_FAST_BIT_FORWARD ? xxemul_x86_fast_lowest_bit(right) : xxemul_x86_fast_highest_bit(right);
-                break;
-            case XXEMUL_FAST_TRAILING_ZEROS:
-            case XXEMUL_FAST_LEADING_ZEROS:
-                result = right == 0u ? size * 8u : fast->kind == XXEMUL_FAST_TRAILING_ZEROS ? xxemul_x86_fast_lowest_bit(right) : size * 8u - 1u - xxemul_x86_fast_highest_bit(right);
-                emulator->x86.flags = (emulator->x86.flags & ~XXEMUL_X86_FAST_STATUS) | (right == 0u ? XXEMUL_X86_FLAG_CF : 0u) | (result == 0u ? XXEMUL_X86_FLAG_ZF : 0u);
-                break;
-            case XXEMUL_FAST_ONES:
-                emulator->x86.flags = (emulator->x86.flags & ~XXEMUL_X86_FAST_STATUS) | (right == 0u ? XXEMUL_X86_FLAG_ZF : 0u);
-                right -= right >> 1u & UINT64_C(0x5555555555555555);
-                right = (right & UINT64_C(0x3333333333333333)) + (right >> 2u & UINT64_C(0x3333333333333333));
-                result = ((right + (right >> 4u)) & UINT64_C(0x0f0f0f0f0f0f0f0f)) * UINT64_C(0x0101010101010101) >> 56u;
-                break;
-            default:
-                if (fast->kind < XXEMUL_FAST_XMM_LOAD_ALL) goto stopped;
-                if (!xxemul_x86_fast_execute_xmm(emulator, fast, data, right, &result)) goto finished;
-                break;
+                case XXEMUL_FAST_LEAVE:
+                    address = gpr[XXEMUL_X86_RBP] & address_mask;
+                    data = xxemul_x86_fast_data(emulator, &view, address, width, 0x66u);
+                    if (data == NULL) goto stopped;
+                    gpr[XXEMUL_X86_RBP] = xxemul_x86_fast_load(data, width);
+                    gpr[XXEMUL_X86_RSP] = (address + width) & address_mask;
+                    goto finished;
+                case XXEMUL_FAST_LOOP:
+                    gpr[XXEMUL_X86_RCX] = (gpr[XXEMUL_X86_RCX] - 1u) & address_mask;
+                    if (gpr[XXEMUL_X86_RCX] != 0u) next = right & address_mask;
+                    goto finished;
+                case XXEMUL_FAST_JCXZ:
+                    if ((gpr[XXEMUL_X86_RCX] & address_mask) == 0u) next = right & address_mask;
+                    goto finished;
+                case XXEMUL_FAST_CALL:
+                case XXEMUL_FAST_PUSHF:
+                case XXEMUL_FAST_PUSH:
+                    address = (gpr[XXEMUL_X86_RSP] - width) & address_mask;
+                    data = xxemul_x86_fast_data(emulator, &view, address, width, 0x44u);
+                    if (data == NULL) goto stopped;
+                    if (xxemul_x86_block_holds(block, here, data)) last = fast + 1; /* what follows may be new code */
+                    if (fast->kind == XXEMUL_FAST_PUSHF) XXEMUL_FAST_FLAGS_NOW();
+                    xxemul_x86_fast_store(data, fast->kind == XXEMUL_FAST_CALL ? next : fast->kind == XXEMUL_FAST_PUSHF ? emulator->x86.flags : right, width);
+                    gpr[XXEMUL_X86_RSP] = address;
+                    if (fast->kind == XXEMUL_FAST_CALL) next = right & address_mask;
+                    goto finished;
+                case XXEMUL_FAST_POP:
+                case XXEMUL_FAST_RET:
+                    address = gpr[XXEMUL_X86_RSP] & address_mask;
+                    data = xxemul_x86_fast_data(emulator, &view, address, width, 0x66u);
+                    if (data == NULL) goto stopped;
+                    result = xxemul_x86_fast_load(data, width);
+                    gpr[XXEMUL_X86_RSP] = (address + width + (fast->kind == XXEMUL_FAST_RET ? right : 0u)) & address_mask;
+                    if (fast->kind == XXEMUL_FAST_POP) gpr[fast->destination] = result;
+                    else next = result;
+                    goto finished;
+                case XXEMUL_FAST_JMP: next = right & address_mask; goto finished;
+                case XXEMUL_FAST_JCC:
+                    if (XXEMUL_FAST_CONDITION(fast->condition)) next = right & address_mask;
+                    goto finished;
+                case XXEMUL_FAST_BIT_TEST:
+                case XXEMUL_FAST_BIT_SET:
+                case XXEMUL_FAST_BIT_RESET:
+                case XXEMUL_FAST_BIT_COMPLEMENT: {
+                    const uint64_t bit = UINT64_C(1) << ((fast->memory == XXEMUL_FAST_MEMORY_SOURCE ? fast->immediate : right) & (size * 8u - 1u));
+                    if (fast->memory == XXEMUL_FAST_MEMORY_SOURCE) left = right;
+                    XXEMUL_FAST_FLAGS_NOW();
+                    emulator->x86.flags = (emulator->x86.flags & ~XXEMUL_X86_FLAG_CF) | ((left & bit) != 0u ? XXEMUL_X86_FLAG_CF : 0u);
+                    if (fast->kind == XXEMUL_FAST_BIT_TEST) goto finished;
+                    result = fast->kind == XXEMUL_FAST_BIT_SET ? left | bit : fast->kind == XXEMUL_FAST_BIT_RESET ? left & ~bit : left ^ bit;
+                    break;
+                }
+                case XXEMUL_FAST_BIT_FORWARD:
+                case XXEMUL_FAST_BIT_REVERSE:
+                    XXEMUL_FAST_FLAGS_NOW();
+                    if (right == 0u) {
+                        emulator->x86.flags |= XXEMUL_X86_FLAG_ZF;
+                        goto finished;
+                    }
+                    emulator->x86.flags &= ~XXEMUL_X86_FLAG_ZF;
+                    result = fast->kind == XXEMUL_FAST_BIT_FORWARD ? xxemul_x86_fast_lowest_bit(right) : xxemul_x86_fast_highest_bit(right);
+                    break;
+                case XXEMUL_FAST_TRAILING_ZEROS:
+                case XXEMUL_FAST_LEADING_ZEROS:
+                    pending.kind = XXEMUL_PENDING_NONE; /* all status flags are replaced */
+                    result = right == 0u ? size * 8u : fast->kind == XXEMUL_FAST_TRAILING_ZEROS ? xxemul_x86_fast_lowest_bit(right) : size * 8u - 1u - xxemul_x86_fast_highest_bit(right);
+                    emulator->x86.flags = (emulator->x86.flags & ~XXEMUL_X86_FAST_STATUS) | (right == 0u ? XXEMUL_X86_FLAG_CF : 0u) | (result == 0u ? XXEMUL_X86_FLAG_ZF : 0u);
+                    break;
+                case XXEMUL_FAST_ONES:
+                    pending.kind = XXEMUL_PENDING_NONE;
+                    emulator->x86.flags = (emulator->x86.flags & ~XXEMUL_X86_FAST_STATUS) | (right == 0u ? XXEMUL_X86_FLAG_ZF : 0u);
+                    right -= right >> 1u & UINT64_C(0x5555555555555555);
+                    right = (right & UINT64_C(0x3333333333333333)) + (right >> 2u & UINT64_C(0x3333333333333333));
+                    result = ((right + (right >> 4u)) & UINT64_C(0x0f0f0f0f0f0f0f0f)) * UINT64_C(0x0101010101010101) >> 56u;
+                    break;
+                default:
+                    if (fast->kind < XXEMUL_FAST_XMM_LOAD_ALL) goto stopped;
+                    if (fast->kind == XXEMUL_FAST_XMM_FLAGS_SINGLE || fast->kind == XXEMUL_FAST_XMM_FLAGS_DOUBLE) pending.kind = XXEMUL_PENDING_NONE;
+                    if (!xxemul_x86_fast_execute_xmm(emulator, fast, data, right, &result)) goto finished;
+                    break;
+            }
+            if (fast->memory == XXEMUL_FAST_MEMORY_DESTINATION) xxemul_x86_fast_store(data, result, size);
+            else xxemul_x86_fast_set_register(&gpr[fast->destination], result, size, fast->destination_shift, address_mask);
+        finished:;
         }
-        if (fast->memory == XXEMUL_FAST_MEMORY_DESTINATION) xxemul_x86_fast_store(data, result, size);
-        else xxemul_x86_fast_set_register(&gpr[fast->destination], result, size, fast->destination_shift, address_mask);
-    finished:
-        ip = next;
-        ++done;
+        done += (uint64_t)(fast - block->operation);
+        if (fast == block->operation + block->count) ip = next;
+        else ip = xxemul_x86_block_address(block, fast);
+        continue;
+    stopped:
+        done += (uint64_t)(fast - block->operation);
+        ip = xxemul_x86_block_address(block, fast);
+        break;
     }
-stopped:
+#undef XXEMUL_FAST_ADD_FLAGS
+#undef XXEMUL_FAST_SUB_FLAGS
+#undef XXEMUL_FAST_LOGIC_FLAGS
+#undef XXEMUL_FAST_FLAGS_NOW
+#undef XXEMUL_FAST_CONDITION
+    xxemul_x86_settle_flags(emulator, &pending);
     if (done != 0u) {
         /* What xxemul_step() leaves behind after a successful instruction. */
         emulator->x86.ip = ip;

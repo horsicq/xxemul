@@ -132,7 +132,10 @@ struct xxemul_win16 {
         uint16_t module, resource, references, segments, owner;
         uint32_t huge_size; /* a GlobalAlloc block above 64 KiB */
     } loaded_resources[WIN16_DYNAMIC_SEGMENTS];
-    xxemul_win16_dialog window;
+    struct {
+        char caption[WIN16_DIALOG_TEXT_SIZE];
+        char text[sizeof(((xxemul_win16_dialog *)0)->text)];
+    } window;
     uint64_t window_order, next_window_order;
     uint32_t window_procedure;
     int32_t window_x, window_y, window_width, window_height;

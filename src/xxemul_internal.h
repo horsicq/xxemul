@@ -898,7 +898,15 @@ static inline void xxemul_copy_small(void *target, const void *source, size_t si
     }
 }
 
-static inline uint64_t xxemul_mask_for_size(uint8_t size)
+/* For the few functions that a fast path calls for nearly every instruction. */
+#if defined(_MSC_VER)
+#define XXEMUL_ALWAYS_INLINE __forceinline
+#elif defined(__GNUC__)
+#define XXEMUL_ALWAYS_INLINE inline __attribute__((always_inline))
+#else
+#define XXEMUL_ALWAYS_INLINE inline
+#endif
+static XXEMUL_ALWAYS_INLINE uint64_t xxemul_mask_for_size(uint8_t size)
 {
     if (size >= 8u) {
         return UINT64_MAX;
@@ -917,6 +925,10 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info);
 uint64_t xxemul_x86_run_fast(xxemul *emulator, uint64_t limit);
 uint64_t xxemul_x86_run_fast_dos(xxemul *emulator, uint64_t limit);
 uint64_t xxemul_arm64_run_fast(xxemul *emulator, uint64_t limit);
+uint64_t xxemul_mips_run_fast(xxemul *emulator, uint64_t limit);
+uint64_t xxemul_mips64_run_fast(xxemul *emulator, uint64_t limit);
+uint64_t xxemul_ppc_run_fast(xxemul *emulator, uint64_t limit);
+uint64_t xxemul_riscv_run_fast(xxemul *emulator, uint64_t limit);
 xxemul_status xxemul_x86_load_segment(xxemul *emulator, uint8_t segment_index, uint16_t selector);
 xxemul_status xxemul_x87_push(xxemul *emulator, double value);
 xxemul_status xxemul_x87_pop(xxemul *emulator);

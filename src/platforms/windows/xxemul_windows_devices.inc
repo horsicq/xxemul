@@ -145,13 +145,17 @@ static win_device_key win_device_physical_key(unsigned usage)
         [0x39] = {0x14, 58}, [0x44] = {0x7a, 87}, [0x45] = {0x7b, 88},
         [0x49] = {0x2d, 82, 1}, [0x4a] = {0x24, 71, 1}, [0x4b] = {0x21, 73, 1}, [0x4c] = {0x2e, 83, 1},
         [0x4d] = {0x23, 79, 1}, [0x4e] = {0x22, 81, 1}, [0x4f] = {0x27, 77, 1}, [0x50] = {0x25, 75, 1},
-        [0x51] = {0x28, 80, 1}, [0x52] = {0x26, 72, 1}, [0x53] = {0x90, 69, 1}, [0x58] = {0x0d, 28, 1},
+        [0x51] = {0x28, 80, 1}, [0x52] = {0x26, 72, 1}, [0x53] = {0x90, 69, 1},
+        [0x54] = {0x6f, 53, 1}, [0x55] = {0x6a, 55}, [0x56] = {0x6d, 74}, [0x57] = {0x6b, 78}, [0x58] = {0x0d, 28, 1},
+        [0x59] = {0x61, 79}, [0x5a] = {0x62, 80}, [0x5b] = {0x63, 81}, [0x5c] = {0x64, 75}, [0x5d] = {0x65, 76},
+        [0x5e] = {0x66, 77}, [0x5f] = {0x67, 71}, [0x60] = {0x68, 72}, [0x61] = {0x69, 73}, [0x62] = {0x60, 82},
+        [0x63] = {0x6e, 83},
         [0xe0] = {0x11, 29}, [0xe1] = {0x10, 42}, [0xe2] = {0x12, 56}, [0xe3] = {0x5b, 91, 1},
         [0xe4] = {0x11, 29, 1}, [0xe5] = {0x10, 54}, [0xe6] = {0x12, 56, 1}, [0xe7] = {0x5c, 92, 1}
     };
-    if (usage >= 4u && usage < 30u) return (win_device_key){(uint8_t)('A' + usage - 4u), letters[usage - 4u]};
-    if (usage >= 30u && usage <= 39u) return (win_device_key){(uint8_t)(usage == 39u ? '0' : '1' + usage - 30u), (uint8_t)(usage - 28u)};
-    if (usage >= 0x3au && usage <= 0x43u) return (win_device_key){(uint8_t)(0x70u + usage - 0x3au), (uint8_t)(59u + usage - 0x3au)};
+    if (usage >= 4u && usage < 30u) return (win_device_key){(uint8_t)('A' + usage - 4u), letters[usage - 4u], 0};
+    if (usage >= 30u && usage <= 39u) return (win_device_key){(uint8_t)(usage == 39u ? '0' : '1' + usage - 30u), (uint8_t)(usage - 28u), 0};
+    if (usage >= 0x3au && usage <= 0x43u) return (win_device_key){(uint8_t)(0x70u + usage - 0x3au), (uint8_t)(59u + usage - 0x3au), 0};
     if (usage < sizeof(controls) / sizeof(controls[0])) return controls[usage];
     return (win_device_key){0};
 }
@@ -169,7 +173,7 @@ static int win_device_key_down(const xxemul_windows *process, uint8_t vk)
     default: break;
     }
     for (unsigned usage = 0; vk && usage < sizeof(process->device_keys); ++usage)
-        if (process->device_keys[usage] && win_device_physical_key(usage).vk == vk) return 1;
+        if (process->device_keys[usage] == vk) return 1;
     return 0;
 }
 
@@ -178,10 +182,18 @@ static void win_device_post_key(xxemul_windows *process, uint64_t handle, unsign
     win_device_key key = win_device_physical_key(usage);
     if (!key.vk || (!pressed && !process->device_keys[usage])) return;
     uint32_t parameter = 1u | ((uint32_t)key.scan << 16u) | ((uint32_t)key.extended << 24u);
-    if (process->device_keys[usage]) parameter |= 0x40000000u;
+    if (process->device_keys[usage]) {
+        /* Repeats and key-up refer to the original key, even if Num Lock changed. */
+        key.vk = process->device_keys[usage];
+        parameter |= 0x40000000u;
+    } else if (usage >= 0x59u && usage <= 0x63u && !(process->device_modifiers & XXEMUL_MOD_NUM_LOCK)) {
+        /* Keypad 1-9, 0 and decimal, without the extended flag of dedicated navigation keys. */
+        static const uint8_t navigation[] = {0x23, 0x28, 0x22, 0x25, 0x0c, 0x27, 0x24, 0x26, 0x21, 0x2d, 0x2e};
+        key.vk = navigation[usage - 0x59u];
+    }
     if (!pressed) parameter |= 0x80000000u;
     if (win_window_post(process, handle, pressed ? 0x100u : 0x101u, key.vk, parameter))
-        process->device_keys[usage] = (uint8_t)pressed;
+        process->device_keys[usage] = pressed ? key.vk : 0;
 }
 
 static uint32_t win_device_mouse_flags(const xxemul_windows *process)
@@ -282,6 +294,8 @@ static xxemul_status win_device_event_for(xxemul_windows *process, win_gui_objec
         break;
     }
     case XXEMUL_INPUT_POINTER_RELATIVE:
+    case XXEMUL_INPUT_JOYSTICK_AXIS:
+    case XXEMUL_INPUT_JOYSTICK_BUTTON:
     case XXEMUL_INPUT_RESET:
         break;
     }

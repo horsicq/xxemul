@@ -176,7 +176,7 @@ struct xxemul_os2 {
     char module_path[OS2_PATH_MAX];
     char command[8192];
     size_t module_length, command_length;
-    char error[560];
+    char error[640]; /* Include the full import label and the diagnostic prefix. */
     os2_imported *imports;
     unsigned import_count, import_capacity;
     os2_import_binding *bindings;
@@ -776,7 +776,9 @@ static unsigned os2_open(xxemul_os2 *process, const uint32_t *args)
             xxemul_set_ports(process->emulator, (unsigned)com + 1u, parallel_count);
         for (unsigned i = 0; i < OS2_HANDLE_COUNT; ++i) {
             if (process->files[i].references == 0u) {
-                process->files[i] = (os2_file){NULL, 1u, 2u, -1, com, 0u, {8u, 0u, 0u, 0u}, {0}};
+                process->files[i] = (os2_file){
+                    .references = 1u, .access = 2u, .stream = -1, .comm_port = com, .comm_line = {8u}
+                };
                 process->handles[number] = (uint8_t)(i + 1u);
                 os2_put32(handle, (uint32_t)number);
                 os2_put32(action_out, 1u); /* FILE_EXISTED: a device is always "opened". */
@@ -805,7 +807,9 @@ static unsigned os2_open(xxemul_os2 *process, const uint32_t *args)
             if (action != 1u && args[3] != 0u && xx_io_resize(io, args[3]) != 0) { xx_io_close(io); return OS2_WRITE_FAULT; }
             for (unsigned i = 0; i < OS2_HANDLE_COUNT; ++i) {
                 if (process->files[i].references == 0u) {
-                    process->files[i] = (os2_file){io, 1u, permissions, -1, -1, {0}, {0}, {0}};
+                    process->files[i] = (os2_file){
+                        .io = io, .references = 1u, .access = permissions, .stream = -1, .comm_port = -1
+                    };
                     process->handles[number] = (uint8_t)(i + 1u);
                     os2_put32(handle, (uint32_t)number);
                     os2_put32(action_out, action);
@@ -836,7 +840,9 @@ static unsigned os2_open(xxemul_os2 *process, const uint32_t *args)
     }
     for (unsigned i = 0; i < OS2_HANDLE_COUNT; ++i) {
         if (process->files[i].references == 0u) {
-            process->files[i] = (os2_file){io, 1u, permissions, -1, -1, {0}, {0}, {0}};
+            process->files[i] = (os2_file){
+                .io = io, .references = 1u, .access = permissions, .stream = -1, .comm_port = -1
+            };
             process->handles[number] = (uint8_t)(i + 1u);
             os2_put32(handle, (uint32_t)number);
             os2_put32(action_out, action);
@@ -1918,7 +1924,8 @@ static unsigned os2_pm_send_menu(xxemul_os2 *p, const uint32_t *a, xxemul_status
                     out = os2_memory(p, a[3], length + 1u);
                     text = os2_memory(p, p->pm_menus[i].resource_address + item->text_offset, length);
                     if (!out || (length && !text)) { *status = XXEMUL_STATUS_ADDRESS_FAULT; return 0u; }
-                    if (length) memcpy(out, text, length); out[length] = 0;
+                    if (length) memcpy(out, text, length);
+                    out[length] = 0;
                     return length;
                 }
             }
@@ -2757,8 +2764,10 @@ static xxemul_status os2_dispatch_16bit(xxemul_os2 *process, const os2_imported 
         unsigned top = frame[18] | ((unsigned)frame[19] << 8u);
         if (handle) result = 436u;
         else {
-            if (top > 24u) top = 24u; if (bottom > 24u) bottom = 24u;
-            if (left > 79u) left = 79u; if (right > 79u) right = 79u;
+            if (top > 24u) top = 24u;
+            if (bottom > 24u) bottom = 24u;
+            if (left > 79u) left = 79u;
+            if (right > 79u) right = 79u;
             if (top > bottom) result = 358u;
             else if (left > right) result = 359u;
             else if (lines) {

@@ -6,12 +6,16 @@
 
 typedef struct win16_resources win16_resources;
 
+/* Keep the guest strings at the control API's full ANSI capacity.
+ * The public dialog caption is a shorter preview. */
+enum { WIN16_DIALOG_TEXT_SIZE = 256 };
+
 typedef struct win16_dialog_control {
     uint32_t style;
     int16_t x, y, width, height;
     uint16_t id, text_id;
     uint8_t class_atom, extra_size;
-    char class_name[64], text[128];
+    char class_name[64], text[WIN16_DIALOG_TEXT_SIZE];
 } win16_dialog_control;
 
 typedef struct win16_dialog_template {
@@ -19,7 +23,7 @@ typedef struct win16_dialog_template {
     int16_t x, y, width, height;
     uint16_t menu_id, point_size;
     uint8_t count;
-    char menu_name[64], class_name[64], title[128], font_name[64];
+    char menu_name[64], class_name[64], title[WIN16_DIALOG_TEXT_SIZE], font_name[64];
     win16_dialog_control controls[255];
 } win16_dialog_template;
 

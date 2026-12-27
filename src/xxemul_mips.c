@@ -251,7 +251,7 @@ xxemul_status xxemul_mips_step(xxemul *e, xxemul_step_info *info)
     xxemul_status status;
     uint32_t instruction, pc, next, target = 0, a, b, value = 0, address;
     uint32_t op, rs, rt, rd, sa, fn, imm;
-    int delayed, branch = 0, taken, likely = 0;
+    int delayed, branch = 0, taken = 0, likely = 0;
     unsigned size;
     if (xxemul_mips_nano_profile(e)) return nano_step(e, info);
     pc = e->mips.pc;
@@ -614,3 +614,5 @@ size_t xxemul_mips_format_current(xxemul *e, char *buffer, size_t size)
     if (mips_decode(e, &instruction) != XXEMUL_STATUS_OK) return 0;
     return cdisasm_mips_format(&instruction, 0, buffer, size);
 }
+
+#include "xxemul_mips_fast.inc"

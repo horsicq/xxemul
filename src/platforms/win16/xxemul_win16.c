@@ -1154,7 +1154,9 @@ int xxemul_win16_get_window(const xxemul *emulator, xxemul_win16_dialog *window)
     const xxemul_win16 *process = xxemul_win16_focused_task(emulator);
     if (process && (!process->window_visible || !process->window_handle)) process = emulator->win16;
     if (!process || !window || !process->window_visible || !process->window_handle) return 0;
-    *window = process->window;
+    memset(window, 0, sizeof(*window));
+    snprintf(window->caption, sizeof(window->caption), "%.*s", (int)sizeof(window->caption) - 1, process->window.caption);
+    memcpy(window->text, process->window.text, sizeof(window->text));
     return 1;
 }
 
@@ -1316,7 +1318,7 @@ static xxemul_status win16_temp_file_name(const xxemul_win16 *process, const uin
 
     if (drive & FORCE_DRIVE) {
         unsigned letter = upper(drive & ~FORCE_DRIVE);
-        char current[] = {(char)(letter ? letter : 'A' + process->current_drive), ':', 0};
+        char current[] = {(char)(letter ? letter : (unsigned)'A' + process->current_drive), ':', 0};
         if (win16_absolute_path(process, current, directory, sizeof(directory)) ||
             resolve_absolute_path(process, directory, host, sizeof(host), 2)) return XXEMUL_STATUS_OK;
     } else {
@@ -1713,7 +1715,7 @@ static xxemul_status task_entry(const xxemul_win16 *process, uint32_t address, i
     memset(entry + 4u, 0, TASKENTRY_SIZE - 4u);
     uint16_t instance = task == process ? win16_selector(task->instance_slot) : task->task_module;
     uint16_t stack_pointer = (uint16_t)task->cpu->x86.gpr[XXEMUL_X86_RSP];
-    uint16_t stack_low = task->stack_top > task->stack_size ? task->stack_top - task->stack_size : 0u;
+    uint16_t stack_low = task->stack_top > task->stack_size ? task->stack_top - task->stack_size : 0;
     win16_put16(entry + 4u, win16_task_handle(task));
     if (task->parent_task) win16_put16(entry + 6u, win16_task_handle(task->parent_task));
     win16_put16(entry + 8u, instance);
@@ -3585,7 +3587,7 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
             break;
         }
         case API_INIT_TASK: {
-            uint16_t low = process->stack_top > process->stack_size ? process->stack_top - process->stack_size : 0u;
+            uint16_t low = process->stack_top > process->stack_size ? process->stack_top - process->stack_size : 0;
             uint8_t *dgroup = pointer_at(process, far_pointer(instance, 0u), 16u, 1);
             if (!dgroup) return XXEMUL_STATUS_ADDRESS_FAULT;
             win16_put16(dgroup + 10u, low);
@@ -4117,7 +4119,7 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
         }
         case API_POST_MESSAGE: {
             win16_message message = {win16_u16(args + 8u), win16_u16(args + 6u), win16_u16(args + 4u),
-                                     win16_u32(args), win16_tick_count(process), 0, 0};
+                                     win16_u32(args), win16_tick_count(process), 0, 0, 0u};
             if (message.hwnd == UINT16_MAX) message.hwnd = process->window_handle;
             if (!message.hwnd || message.hwnd == process->window_handle || win16_resource_window_exists(process, message.hwnd))
                 result = (uint32_t)win16_messages_post(&process->messages, &message);

@@ -2125,6 +2125,26 @@ xxemul_status xxemul_run(xxemul *emulator, uint64_t instruction_limit, uint64_t 
             if (executed >= instruction_limit) break;
         }
 #endif
+#if XXEMUL_ENABLE_ELF && XXEMUL_ENABLE_MIPS
+        if (emulator->linux_process && emulator->arch == XXEMUL_ARCH_MIPS) {
+            const int wide = emulator->mode == XXEMUL_MODE_MIPS64 || emulator->mode == XXEMUL_MODE_MIPS64_BE;
+            executed += wide ? xxemul_mips64_run_fast(emulator, instruction_limit - executed)
+                             : xxemul_mips_run_fast(emulator, instruction_limit - executed);
+            if (executed >= instruction_limit) break;
+        }
+#endif
+#if XXEMUL_ENABLE_ELF && XXEMUL_ENABLE_PPC
+        if (emulator->linux_process && emulator->arch == XXEMUL_ARCH_PPC) {
+            executed += xxemul_ppc_run_fast(emulator, instruction_limit - executed);
+            if (executed >= instruction_limit) break;
+        }
+#endif
+#if XXEMUL_ENABLE_ELF && XXEMUL_ENABLE_RISCV
+        if (emulator->linux_process && emulator->arch == XXEMUL_ARCH_RISCV) {
+            executed += xxemul_riscv_run_fast(emulator, instruction_limit - executed);
+            if (executed >= instruction_limit) break;
+        }
+#endif
 #if XXEMUL_ENABLE_WINDOWS && XXEMUL_ENABLE_X86
         if (emulator->windows && emulator->mode == XXEMUL_MODE_X86_32 && !emulator->halted &&
             !emulator->memory_hook && !emulator->debug_traps && !(emulator->x86_debug[5] & 0xffu) && !(emulator->x86.flags & 0x10100u)) {

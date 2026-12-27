@@ -3,7 +3,9 @@
  *
  * The cases of the fast paths' switch that work on registers, flags and
  * operands already read: the same for a Windows and a DOS guest. Each one
- * leaves its value in "result" or goes to "finished". */
+ * leaves its value in "result" or goes to "finished". The including file says
+ * how flags are set: XXEMUL_FAST_ADD_FLAGS, _SUB_FLAGS and _LOGIC_FLAGS replace
+ * all status flags, XXEMUL_FAST_FLAGS_NOW() stands before any other use. */
 
 case XXEMUL_FAST_NOP: goto finished;
 case XXEMUL_FAST_MOV: result = right; break;
@@ -11,20 +13,22 @@ case XXEMUL_FAST_MOVSX: result = xxemul_sign_extend(right, fast->source_size); b
 case XXEMUL_FAST_LEA: result = address; break;
 case XXEMUL_FAST_ADD:
     result = (left + right) & xxemul_mask_for_size(size);
-    xxemul_x86_set_add_flags(emulator, left, right, result, size);
+    XXEMUL_FAST_ADD_FLAGS(left, right, result, size);
     break;
 case XXEMUL_FAST_SUB:
     result = (left - right) & xxemul_mask_for_size(size);
-    xxemul_x86_set_sub_flags(emulator, left, right, result, size);
+    XXEMUL_FAST_SUB_FLAGS(left, right, result, size);
     break;
 case XXEMUL_FAST_CMP:
-    xxemul_x86_set_sub_flags(emulator, left, right, (left - right) & xxemul_mask_for_size(size), size);
+    XXEMUL_FAST_SUB_FLAGS(left, right, (left - right) & xxemul_mask_for_size(size), size);
     goto finished;
 case XXEMUL_FAST_ADC:
 case XXEMUL_FAST_SBB: {
     const uint64_t mask = xxemul_mask_for_size(size), sign = UINT64_C(1) << (size * 8u - 1u);
-    const uint64_t carry_in = (emulator->x86.flags & XXEMUL_X86_FLAG_CF) != 0u;
+    uint64_t carry_in;
     int carry_out, overflow;
+    XXEMUL_FAST_FLAGS_NOW();
+    carry_in = (emulator->x86.flags & XXEMUL_X86_FLAG_CF) != 0u;
     right &= mask;
     if (fast->kind == XXEMUL_FAST_ADC) {
         result = (left + right + carry_in) & mask;
@@ -42,22 +46,24 @@ case XXEMUL_FAST_SBB: {
 }
 case XXEMUL_FAST_AND:
     result = (left & right) & xxemul_mask_for_size(size);
-    xxemul_x86_set_logic_flags(emulator, result, size);
+    XXEMUL_FAST_LOGIC_FLAGS(result, size);
     break;
 case XXEMUL_FAST_OR:
     result = (left | right) & xxemul_mask_for_size(size);
-    xxemul_x86_set_logic_flags(emulator, result, size);
+    XXEMUL_FAST_LOGIC_FLAGS(result, size);
     break;
 case XXEMUL_FAST_XOR:
     result = (left ^ right) & xxemul_mask_for_size(size);
-    xxemul_x86_set_logic_flags(emulator, result, size);
+    XXEMUL_FAST_LOGIC_FLAGS(result, size);
     break;
 case XXEMUL_FAST_TEST:
-    xxemul_x86_set_logic_flags(emulator, (left & right) & xxemul_mask_for_size(size), size);
+    XXEMUL_FAST_LOGIC_FLAGS((left & right) & xxemul_mask_for_size(size), size);
     goto finished;
 case XXEMUL_FAST_INC:
 case XXEMUL_FAST_DEC: {
-    const uint64_t carry = emulator->x86.flags & XXEMUL_X86_FLAG_CF;
+    uint64_t carry;
+    XXEMUL_FAST_FLAGS_NOW();
+    carry = emulator->x86.flags & XXEMUL_X86_FLAG_CF;
     if (fast->kind == XXEMUL_FAST_INC) {
         result = (left + 1u) & xxemul_mask_for_size(size);
         xxemul_x86_set_add_flags(emulator, left, 1u, result, size);
@@ -71,7 +77,7 @@ case XXEMUL_FAST_DEC: {
 case XXEMUL_FAST_NOT: result = ~left; break;
 case XXEMUL_FAST_NEG:
     result = (UINT64_C(0) - left) & xxemul_mask_for_size(size);
-    xxemul_x86_set_sub_flags(emulator, 0u, left, result, size);
+    XXEMUL_FAST_SUB_FLAGS(0u, left, result, size);
     break;
 case XXEMUL_FAST_SHL:
 case XXEMUL_FAST_SHR:
@@ -85,6 +91,7 @@ case XXEMUL_FAST_SAR: {
         result = left; /* a 32-bit register is still zero-extended */
         break;
     }
+    XXEMUL_FAST_FLAGS_NOW();
     if (fast->kind == XXEMUL_FAST_SHL) {
         carry = count <= bits ? (left >> (bits - count)) & 1u : 0u;
         result = (left << count) & mask;
@@ -112,6 +119,7 @@ case XXEMUL_FAST_ROR: {
         result = left;
         break;
     }
+    XXEMUL_FAST_FLAGS_NOW();
     if (fast->kind == XXEMUL_FAST_ROL) {
         result = ((left << count) | (left >> (bits - count))) & xxemul_mask_for_size(size);
         carry = (int)(result & 1u);
@@ -129,9 +137,11 @@ case XXEMUL_FAST_RCL:
 case XXEMUL_FAST_RCR: {
     const uint64_t sign = UINT64_C(1) << (size * 8u - 1u);
     const unsigned count = ((unsigned)right & (size == 8u ? 63u : 31u)) % (size * 8u + 1u);
-    unsigned carry = (emulator->x86.flags & XXEMUL_X86_FLAG_CF) != 0u, i;
+    unsigned carry, i;
     result = left;
     if (count == 0u) break;
+    XXEMUL_FAST_FLAGS_NOW();
+    carry = (emulator->x86.flags & XXEMUL_X86_FLAG_CF) != 0u;
     for (i = 0u; i < count; ++i) {
         const unsigned in = carry;
         if (fast->kind == XXEMUL_FAST_RCL) {
@@ -183,15 +193,17 @@ case XXEMUL_FAST_IMUL_IMMEDIATE: left = fast->immediate; /* fall through */
 case XXEMUL_FAST_IMUL: {
     int overflow;
     result = xxemul_x86_fast_signed_product(left, right, size, &overflow);
+    XXEMUL_FAST_FLAGS_NOW();
     emulator->x86.flags = (emulator->x86.flags & ~(XXEMUL_X86_FLAG_CF | XXEMUL_X86_FLAG_OF)) | (overflow ? XXEMUL_X86_FLAG_CF | XXEMUL_X86_FLAG_OF : 0u);
     break;
 }
 case XXEMUL_FAST_MUL_WIDE:
 case XXEMUL_FAST_IMUL_WIDE:
+    XXEMUL_FAST_FLAGS_NOW();
     xxemul_x86_fast_wide_product(emulator, right, fast->source_size, fast->kind == XXEMUL_FAST_IMUL_WIDE, address_mask);
     goto finished;
-case XXEMUL_FAST_SET: result = (uint64_t)xxemul_x86_fast_condition(emulator->x86.flags, fast->condition); break;
-case XXEMUL_FAST_CMOV: result = xxemul_x86_fast_condition(emulator->x86.flags, fast->condition) ? right : left; break;
+case XXEMUL_FAST_SET: result = (uint64_t)XXEMUL_FAST_CONDITION(fast->condition); break;
+case XXEMUL_FAST_CMOV: result = XXEMUL_FAST_CONDITION(fast->condition) ? right : left; break;
 case XXEMUL_FAST_XCHG:
     xxemul_x86_fast_set_register(&gpr[fast->source], left, size, fast->source_shift, address_mask);
     result = right;
@@ -203,8 +215,8 @@ case XXEMUL_FAST_BSWAP: {
     break;
 }
 case XXEMUL_FAST_CDQ: result = (right >> (size * 8u - 1u)) != 0u ? UINT64_MAX : UINT64_C(0); break;
-case XXEMUL_FAST_CLC: emulator->x86.flags &= ~XXEMUL_X86_FLAG_CF; goto finished;
-case XXEMUL_FAST_STC: emulator->x86.flags |= XXEMUL_X86_FLAG_CF; goto finished;
-case XXEMUL_FAST_CMC: emulator->x86.flags ^= XXEMUL_X86_FLAG_CF; goto finished;
+case XXEMUL_FAST_CLC: XXEMUL_FAST_FLAGS_NOW(); emulator->x86.flags &= ~XXEMUL_X86_FLAG_CF; goto finished;
+case XXEMUL_FAST_STC: XXEMUL_FAST_FLAGS_NOW(); emulator->x86.flags |= XXEMUL_X86_FLAG_CF; goto finished;
+case XXEMUL_FAST_CMC: XXEMUL_FAST_FLAGS_NOW(); emulator->x86.flags ^= XXEMUL_X86_FLAG_CF; goto finished;
 case XXEMUL_FAST_CLD: emulator->x86.flags &= ~XXEMUL_X86_FLAG_DF; goto finished;
 case XXEMUL_FAST_STD: emulator->x86.flags |= XXEMUL_X86_FLAG_DF; goto finished;

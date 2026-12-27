@@ -237,7 +237,7 @@ xxemul_status win16_query_version(const xxemul_win16 *process, const uint8_t *ar
         if (!find_version_child(bytes, &node, width, component, length)) return XXEMUL_STATUS_OK;
         component += length;
     }
-    if (node.text || node.value > UINT16_MAX - (uint16_t)address) return XXEMUL_STATUS_OK;
+    if (node.text || node.value > (size_t)UINT16_MAX - (uint16_t)address) return XXEMUL_STATUS_OK;
     uint32_t length_address = win16_u32(args);
     uint8_t *output = win16_guest_pointer(process, pointer, 4u, 1);
     uint8_t *length = length_address ? win16_guest_pointer(process, length_address, 2u, 1) : NULL;

@@ -345,7 +345,7 @@ static xxemul_status execute_classic(xxemul *e, uint32_t word, uint64_t *next)
         }
         case 46:
         case 47: { /* lmw, stmw */
-            uint64_t at = (ra ? a : 0) + imm, value;
+            uint64_t at = (ra ? a : 0) + imm, value = 0;
             for (unsigned k = rt; k < 32; ++k, at += 4) {
                 xxemul_status status = major == 46 ? ppc_load(e, at, 4, 0, &value) : ppc_store(e, at, 4, 0, r->gpr[k]);
                 if (status != XXEMUL_STATUS_OK) return status;
@@ -593,9 +593,13 @@ xxemul_status xxemul_ppc_step(xxemul *e, xxemul_step_info *info)
     xxemul_status status = XXEMUL_STATUS_OK;
     uint64_t next;
     uint32_t word = 0;
+    uint32_t instruction_id = 0;
+    uint8_t size = 4u;
     if (vle) {
         status = decode(e, &insn);
         if (status != XXEMUL_STATUS_OK) return status;
+        size = (uint8_t)insn.length;
+        instruction_id = insn.name_id;
         next = address_width(e, e->ppc.pc + insn.length);
     } else {
         /* The classic set is executed from the word: the decoder's processor tables are not asked. */
@@ -607,8 +611,8 @@ xxemul_status xxemul_ppc_step(xxemul *e, xxemul_step_info *info)
     }
     if (info) {
         info->address = e->ppc.pc;
-        info->size = vle ? insn.length : 4u;
-        info->instruction_id = vle ? insn.name_id : 0;
+        info->size = size;
+        info->instruction_id = instruction_id;
     }
 #if XXEMUL_ENABLE_ELF
     if (e->linux_process && !vle && word == UINT32_C(0x44000002)) {
@@ -627,3 +631,5 @@ xxemul_status xxemul_ppc_step(xxemul *e, xxemul_step_info *info)
     if (info) info->next_address = next;
     return XXEMUL_STATUS_OK;
 }
+
+#include "xxemul_ppc_fast.inc"

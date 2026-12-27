@@ -751,6 +751,8 @@ done:
             fprintf(stderr, "%s: %llu instructions in %.1fs (%.0f instr/s)\n",
                     CX_RETRO_NAME, (unsigned long long)total_instr, (double)elapsed / 1000.0,
                     (double)total_instr * 1000.0 / (double)elapsed);
+        else if (total_instr) /* over before the clock advanced: a count, but no speed */
+            fprintf(stderr, "%s: %llu instructions in 0.0s\n", CX_RETRO_NAME, (unsigned long long)total_instr);
     }
 #if defined(CX_RETRO_TUI) && defined(CX_NATIVE_OS2)
     xxemul_devices_destroy(vio_devices);
