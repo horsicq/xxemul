@@ -371,6 +371,8 @@ long xxemul_net_recvfrom(xxemul *emulator, int sock, uint8_t *data, size_t len, 
 int xxemul_net_close(xxemul *emulator, int sock);
 int xxemul_net_shutdown(xxemul *emulator, int sock, int how);
 int xxemul_net_set_nonblock(xxemul *emulator, int sock, int on);
+/* Would a read (or accept), or a write, go on at once? data gets the size waiting. */
+int xxemul_net_ready(xxemul *emulator, int sock, int write, uint64_t *data);
 int xxemul_net_getsockname(xxemul *emulator, int sock, uint32_t *ip, uint16_t *port);
 int xxemul_net_getpeername(xxemul *emulator, int sock, uint32_t *ip, uint16_t *port);
 

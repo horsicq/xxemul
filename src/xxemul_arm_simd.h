@@ -129,6 +129,12 @@ static int xxemul_arm_simd(xxemul *e, const cdisasm_arm_instruction *in, uint64_
             *status = xxemul_arm_write_register(e, reg->reg, UINT64_C(0x8004c004));
             return 1;
         }
+        /* The identification registers (S3_0_C0_Cm_op): the kernel answers a
+         * program that reads them. Nothing beyond the base architecture. */
+        if (e->linux_process && (system->imm & ~UINT64_C(0x3f)) == UINT64_C(0xc000) && name == CDISASM_ARM_NAME_MRS) {
+            *status = xxemul_arm_write_register(e, reg->reg, system->imm == UINT64_C(0xc020) ? UINT64_C(0x11) : 0u);
+            return 1;
+        }
         /* DCZID_EL0 (S3_3_C0_C0_7): DC ZVA is not modeled, and DZP says so. */
         if (system->imm == UINT64_C(0xd807) && name == CDISASM_ARM_NAME_MRS) {
             *status = xxemul_arm_write_register(e, reg->reg, UINT64_C(0x14));

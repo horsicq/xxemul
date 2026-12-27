@@ -44,7 +44,7 @@ const char *guest_format_names(void)
 #elif defined(CX_NATIVE_LINUX) && XXEMUL_ENABLE_ELF
     return "elf32 or elf64";
 #elif defined(CX_NATIVE_FREEBSD) && XXEMUL_ENABLE_ELF
-    return "elf32";
+    return "elf32 or elf64";
 #elif defined(CX_NATIVE_MACOS) && XXEMUL_ENABLE_DARWIN
     return "macho64";
 #elif defined(CX_NATIVE_AMIGAOS) && XXEMUL_ENABLE_AMIGAOS
@@ -83,6 +83,39 @@ static int mz_header_offset(xx_io_device *file, uint32_t minimum, uint32_t *offs
 }
 #endif
 
+#if defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD)
+/* The dynamic linker a little-endian ELF program asks for (PT_INTERP), if any. */
+static int elf_interpreter(const char *path, char *name, size_t size)
+{
+    uint8_t h[64], ph[56];
+    xx_io_device *file = xx_io_file_open(path, "rb");
+    int found = 0;
+    name[0] = 0;
+    if (!file) return 0;
+    if (xx_io_read_at(file, 0, h, 52u) && !memcmp(h, "\177ELF", 4) && h[5] == 1 && (h[4] == 1 || (h[4] == 2 && xx_io_read_at(file, 0, h, 64u)))) {
+        const int wide = h[4] == 2;
+        const uint8_t *q = h + (wide ? 32 : 28), *n = h + (wide ? 54 : 42);
+        const unsigned entry = n[0] | (unsigned)n[1] << 8, count = n[2] | (unsigned)n[3] << 8;
+        const uint32_t table = q[0] | (uint32_t)q[1] << 8 | (uint32_t)q[2] << 16 | (uint32_t)q[3] << 24;
+        for (unsigned i = 0; i < count && i < 64u && !found && entry >= (wide ? 56u : 32u); ++i) {
+            if (!xx_io_read_at(file, (uint64_t)table + (uint64_t)i * entry, ph, wide ? 56u : 32u)) break;
+            if (ph[0] != 3 || ph[1] || ph[2] || ph[3]) continue;
+            q = ph + (wide ? 8 : 4);
+            n = ph + (wide ? 32 : 16);
+            found = 1;
+            {
+                const size_t length = n[0] | (size_t)n[1] << 8;
+                if (length && length <= size && xx_io_read_at(file, q[0] | (uint32_t)q[1] << 8 | (uint32_t)q[2] << 16 | (uint32_t)q[3] << 24, name, length)) name[length - 1u] = 0;
+            }
+        }
+    }
+    xx_io_close(file);
+    for (char *c = name; *c; ++c)
+        if ((unsigned char)*c < 32u || (unsigned char)*c > 126u) *c = '?';
+    return found;
+}
+#endif
+
 static xxemul_image_format detect_format(xx_io_device *file)
 {
 #if defined(CX_NATIVE_WINDOWS)
@@ -109,6 +142,7 @@ static xxemul_image_format detect_format(xx_io_device *file)
     if (!xx_io_read_at(file, 0, id, sizeof(id)) || memcmp(id, "\177ELF", 4)) return 0;
 #if defined(CX_NATIVE_FREEBSD)
     if (id[7] == 9 && id[4] == 1) return XXEMUL_IMAGE_ELF32;
+    if (id[7] == 9 && id[4] == 2) return XXEMUL_IMAGE_ELF64;
 #else
     if (id[7] != 0 && id[7] != 3 && id[7] != 97) return 0;
     if (id[7] == 0 && !memcmp(id + 8, "FreeBSD", 7)) return 0;
@@ -192,6 +226,13 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
     const char *name = format_name(format);
     if (!name) {
         snprintf(error, error_size, "Unsupported guest image '%s'. Expected %s", options->path, guest_format_names());
+#if defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD)
+        {
+            char linker[128];
+            if (elf_interpreter(options->path, linker, sizeof(linker)))
+                snprintf(error, error_size, "'%s' is dynamically linked and needs %s. Only statically linked programs can run", options->path, linker[0] ? linker : "a dynamic linker");
+        }
+#endif
         return NULL;
     }
     if (options->format && strcmp(options->format, name) != 0) {
@@ -398,6 +439,13 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
 #endif
         snprintf(error, error_size, "Cannot start guest process. %s%s%s", xxemul_status_string(status),
                  detail && detail[0] ? ". " : "", detail ? detail : "");
+#if defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD)
+        {
+            char linker[128];
+            if (elf_interpreter(options->path, linker, sizeof(linker)))
+                snprintf(error, error_size, "'%s' is dynamically linked and needs %s. Only statically linked programs can run", options->path, linker[0] ? linker : "a dynamic linker");
+        }
+#endif
         guest_close(machine);
         return NULL;
     }

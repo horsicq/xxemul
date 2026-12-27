@@ -1752,6 +1752,8 @@ xxemul_status xxemul_step(xxemul *emulator, xxemul_step_info *info)
         status = XXEMUL_STATUS_OK;
     } else {
         status = xxemul_step_inner(emulator, info);
+        if (XXEMUL_ENABLE_ELF && status == XXEMUL_STATUS_ADDRESS_FAULT && emulator->linux_process != NULL && xxemul_linux_memory_fault(emulator->linux_process))
+            status = XXEMUL_STATUS_OK;
     }
     /* The history is recorded only when XXEMUL_STEP_TRACE is set. Dump it on
      * the instruction limit too: a stub that spins without APIs is otherwise

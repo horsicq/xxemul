@@ -261,7 +261,7 @@ xxemul_status xxemul_linux_state_prepare(xxemul *emulator, const uint8_t *data, 
     LINUX_STATE_TERMINATE(process->workdir);
     LINUX_STATE_TERMINATE(process->image_prefix);
     LINUX_STATE_TERMINATE(process->image_path);
-    if (process->auxv_size > sizeof(process->auxv_data) ||
+    if (process->thread_current >= BSD_MAX_THREADS || process->auxv_size > sizeof(process->auxv_data) ||
         process->first_syscall_count > sizeof(process->first_syscalls) / sizeof(process->first_syscalls[0]) ||
         (process->exec_fd != -1 && (process->exec_fd < 3 || process->exec_fd >= LINUX_MAX_FDS || !process->files[process->exec_fd].used)))
         goto failed;
@@ -286,7 +286,7 @@ xxemul_status xxemul_linux_state_prepare(xxemul *emulator, const uint8_t *data, 
             memset(map, 0, sizeof(*map));
             continue;
         }
-        if (!map->size || map->size > LINUX_MAX_MAP || (map->size & (LINUX_PAGE - 1u)) != 0u || map->base > UINT64_MAX - map->size ||
+        if (!map->size || map->size > (process->freebsd ? FREEBSD_MAX_MAP : LINUX_MAX_MAP) || (map->size & (LINUX_PAGE - 1u)) != 0u || map->base > UINT64_MAX - map->size ||
             map->fd < -1 || map->fd >= LINUX_MAX_FDS)
             goto failed;
     }

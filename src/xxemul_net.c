@@ -294,6 +294,19 @@ long xxemul_net_sendto(xxemul *emulator, int sock, const uint8_t *data, size_t l
     return (long)len;
 }
 
+int xxemul_net_ready(xxemul *emulator, int sock, int write, uint64_t *data)
+{
+    xxemul_net_socket *s = net_slot(emulator, sock), *peer;
+    *data = 0;
+    if (!s) return 1; /* an error is reported at once */
+    if (s->state == NET_STATE_LISTENING) return !write && (*data = s->backlog_count) != 0u;
+    if (write) return s->type != 1u || s->state == NET_STATE_CONNECTED || s->state == NET_STATE_CLOSED;
+    if ((*data = net_available(s)) != 0u) return 1;
+    if (s->type != 1u || (s->state != NET_STATE_CONNECTED && s->state != NET_STATE_CLOSED)) return 0;
+    peer = net_slot(emulator, s->peer);
+    return !peer || peer->state == NET_STATE_CLOSED;
+}
+
 long xxemul_net_recv(xxemul *emulator, int sock, uint8_t *data, size_t len)
 {
     xxemul_net_socket *s = net_slot(emulator, sock);

@@ -20572,7 +20572,7 @@ static int win_arm_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
     /* The shared implementations below use guest-memory addresses and
      * scalar arguments. Register-context and guest-callback APIs require
      * architecture-specific implementations and are deliberately rejected. */
-    if (word_size == 8u ? !win_arm64_api_supported(api) : strcmp(api->name, "LoadLibraryA") && strcmp(api->name, "LoadLibraryW") && strcmp(api->name, "LoadLibraryExA") && strcmp(api->name, "LoadLibraryExW") &&
+    if (word_size == 8u ? !win_arm64_api_supported(api) : strcmp(api->name, "_CorExeMain") && strcmp(api->name, "LoadLibraryA") && strcmp(api->name, "LoadLibraryW") && strcmp(api->name, "LoadLibraryExA") && strcmp(api->name, "LoadLibraryExW") &&
         strcmp(api->name, "FreeLibrary") && strcmp(api->name, "GetLastError") && strcmp(api->name, "SetLastError") &&
         strcmp(api->name, "GetProcAddress") && strcmp(api->name, "VirtualProtect") && strcmp(api->name, "FlushInstructionCache") && strcmp(api->name, "CacheSync") &&
         strcmp(api->name, "ExitProcess") && strcmp(api->name, "GetStdHandle") && strcmp(api->name, "WriteFile") && strcmp(api->name, "GetCurrentProcess") &&

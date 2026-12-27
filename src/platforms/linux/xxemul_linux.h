@@ -28,6 +28,7 @@ void xxemul_linux_set_output(xxemul_linux_process *process, xxemul_linux_output_
  * or svc #0 (Linux ARM EABI/AArch64), after instruction decode.
  * The CPU still owns advancement of IP and the final HALTED step result. */
 xxemul_status xxemul_linux_dispatch(xxemul_linux_process *process);
+int xxemul_linux_memory_fault(xxemul_linux_process *process);
 int xxemul_linux_has_exited(const xxemul_linux_process *process);
 int xxemul_linux_exit_code(const xxemul_linux_process *process);
 

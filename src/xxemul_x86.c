@@ -1413,6 +1413,8 @@ static uint64_t xxemul_x86_flat_segment_address(xxemul *emulator, const cdisasm_
         uint64_t base = 0;
         (void)xxemul_x86_get_segment_base(emulator, segment_index, &base);
         offset += base;
+        /* Thread memory below its base, GS:[-4], wraps at 4 GB: the segments are flat there. Windows limits FS to the TEB. */
+        if (emulator->linux_process != NULL && emulator->mode != XXEMUL_MODE_X86_64) offset = (uint32_t)offset;
     }
     return offset;
 }

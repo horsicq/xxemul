@@ -118,9 +118,9 @@ static const char *sniff_format(const char *path)
             }
         }
     } else if (got >= 8 && !memcmp(head, "\177ELF", 4)) {
-        /* EI_OSABI 9 (ELFOSABI_FREEBSD) with 32-bit class routes to the FreeBSD
-         * backend; everything else is treated as Linux ELF. */
-        if (head[7] == 9 && head[4] == 1) result = "elf-freebsd";
+        /* EI_OSABI 9 (ELFOSABI_FREEBSD) routes to the FreeBSD backend;
+         * everything else is treated as Linux ELF. */
+        if (head[7] == 9 && (head[4] == 1 || head[4] == 2)) result = "elf-freebsd";
         else result = (head[4] == 2) ? "elf64" : "elf32";
     } else if (got >= 8 && !memcmp(head, "dex\n", 4)) {
         result = "dex";

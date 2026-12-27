@@ -454,13 +454,47 @@ static inline int xxemul_arm64_memory(xxemul *emulator, xxemul_arm64_view *view,
     return 0;
 }
 
+/* The code around pc that this path may run: where it starts, where the last
+ * whole word of it ends, and its bytes. */
+static int xxemul_arm64_code(const xxemul *emulator, xxemul_arm64_view *view, uint64_t pc, uint64_t *code_low, uint64_t *code_high, const uint8_t **code)
+{
+#if XXEMUL_ENABLE_DARWIN
+    if (view->flat) {
+        if (pc < emulator->region_address || emulator->region_size < 4u || pc - emulator->region_address > emulator->region_size - 4u) return 0;
+        *code_low = emulator->region_address;
+        *code_high = emulator->region_address + emulator->region_size - 3u;
+        if (!xxemul_darwin_fast_code(emulator->darwin, pc, code_low, code_high)) return 0;
+        *code = emulator->region_data + (size_t)(*code_low - emulator->region_address);
+    } else
+#endif
+#if XXEMUL_ENABLE_ELF
+    if (view->linux_process != NULL) {
+        const struct xxemul_arm64_range *range = xxemul_arm64_linux_range(view, pc);
+        if (range == NULL || range->high - range->low < 4u) return 0;
+        *code_low = range->low;
+        *code_high = range->high - 3u;
+        if (pc >= *code_high) return 0;
+        *code = range->data;
+    } else
+#endif
+    {
+#if XXEMUL_ENABLE_WINDOWS
+        if (!xxemul_windows_fast_code(emulator->windows, pc, code_low, code_high)) return 0;
+        *code = emulator->region_data + (size_t)(*code_low - emulator->region_address);
+#endif
+    }
+    return 1;
+}
+
+#include "xxemul_arm32_fast.inc"
+
 uint64_t xxemul_arm64_run_fast(xxemul *emulator, uint64_t limit)
 {
     xxemul_arm64_view view;
     const uint8_t *code = NULL; /* host address of code_low */
     uint64_t pc = emulator->arm.pc, done = 0u, code_low = 1u, code_high = 0u;
 
-    if (emulator->mode != XXEMUL_MODE_ARM_A64 || emulator->halted || emulator->memory_hook != NULL || emulator->step_trace >= 0) return 0u;
+    if (emulator->halted || emulator->memory_hook != NULL || emulator->step_trace >= 0) return 0u;
     view.flat = 0;
 #if XXEMUL_ENABLE_ELF
     view.linux_process = NULL;
@@ -488,38 +522,19 @@ uint64_t xxemul_arm64_run_fast(xxemul *emulator, uint64_t limit)
 #endif
     }
 
+    if (emulator->mode != XXEMUL_MODE_ARM_A64) {
+        xxemul_arm32_run run;
+        if (view.flat) return 0u;
+        run.view = view;
+        done = xxemul_arm32_run_fast(emulator, &run, limit);
+        pc = emulator->arm.pc;
+        goto stopped;
+    }
     while (done < limit) {
         uint32_t word;
         uint64_t next = pc + 4u;
 
-        if (pc < code_low || pc >= code_high) {
-            if ((pc & 3u) != 0u) break;
-#if XXEMUL_ENABLE_DARWIN
-            if (view.flat) {
-                if (pc < emulator->region_address || emulator->region_size < 4u || pc - emulator->region_address > emulator->region_size - 4u) break;
-                code_low = emulator->region_address;
-                code_high = emulator->region_address + emulator->region_size - 3u;
-                if (!xxemul_darwin_fast_code(emulator->darwin, pc, &code_low, &code_high)) break;
-                code = emulator->region_data + (size_t)(code_low - emulator->region_address);
-            } else
-#endif
-#if XXEMUL_ENABLE_ELF
-            if (view.linux_process != NULL) {
-                const struct xxemul_arm64_range *range = xxemul_arm64_linux_range(&view, pc);
-                if (range == NULL || range->high - range->low < 4u) break;
-                code_low = range->low;
-                code_high = range->high - 3u;
-                if (pc >= code_high) break;
-                code = range->data;
-            } else
-#endif
-            {
-#if XXEMUL_ENABLE_WINDOWS
-                if (!xxemul_windows_fast_code(emulator->windows, pc, &code_low, &code_high)) break;
-                code = emulator->region_data + (size_t)(code_low - emulator->region_address);
-#endif
-            }
-        }
+        if ((pc < code_low || pc >= code_high) && ((pc & 3u) != 0u || !xxemul_arm64_code(emulator, &view, pc, &code_low, &code_high, &code))) break;
         word = (uint32_t)xxemul_arm64_load(code + (size_t)(pc - code_low), 4u);
 
         switch ((word >> 25u) & 15u) {
