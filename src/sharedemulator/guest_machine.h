@@ -79,7 +79,7 @@ typedef struct guest_machine guest_machine;
 #endif
 
 #if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_LINUX) || \
-    defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_MACOS) || defined(CX_NATIVE_OS2) || \
+    defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD) || defined(CX_NATIVE_MACOS) || defined(CX_NATIVE_OS2) || \
     defined(CX_RETRO_UNIVERSAL)
 #define CX_RETRO_DEBUG_TARGET 1
 #endif
@@ -87,8 +87,8 @@ typedef struct guest_machine guest_machine;
 typedef struct guest_options {
     const char *path;
     const char *workdir;
-#if defined(CX_NATIVE_FREEBSD) || defined(CX_RETRO_UNIVERSAL)
-    const char *system_root; /* folder with FreeBSD's libexec/ld-elf.so.1 and lib, for dynamically linked programs */
+#if defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD) || defined(CX_RETRO_UNIVERSAL)
+    const char *system_root; /* folder with the libexec and lib of FreeBSD or NetBSD, for dynamically linked programs */
 #endif
     const char *format;
     int enable_display;
@@ -121,7 +121,7 @@ typedef struct guest_options {
 #ifdef CX_HAS_FOLDER_MOUNTS
     const char *mounts[GUEST_MOUNT_SLOTS]; /* host folder per drive letter, or NULL */
 #endif
-#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_RETRO_CPM) || defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_MACOS) || defined(CX_NATIVE_AMIGAOS) || defined(CX_RETRO_UNIVERSAL)
+#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_RETRO_CPM) || defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD) || defined(CX_NATIVE_MACOS) || defined(CX_NATIVE_AMIGAOS) || defined(CX_RETRO_UNIVERSAL)
     /* FAT disk images mounted as drive letters (A..Z). Each gives the guest
      * file-level access to the image's FAT file system through that letter.
      * Unix guests (no drive letters) serve the image at guest path /mnt/<letter>. */
@@ -165,7 +165,7 @@ typedef struct guest_options {
     /* COM port options: DOS consumes them through the UART/INT 14h; the Win32
      * emulator through the serial comm API (CreateFile "COMn"); the Win16
      * emulator through the USER comm API (OpenComm/ReadComm/...). */
-#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_MACOS) || defined(CX_NATIVE_AMIGAOS) || defined(CX_RETRO_UNIVERSAL)
+#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD) || defined(CX_NATIVE_MACOS) || defined(CX_NATIVE_AMIGAOS) || defined(CX_RETRO_UNIVERSAL)
     int echo_serial;          /* Echo COM (INT 14h / UART THR / WriteFile) transmit to stdout. */
     int serial_ports_min;     /* Ensure at least this many COM ports exist (e.g. --serial 3,4 -> COM3/COM4). */
     int serial_stdin;         /* Fan host stdin into COM receive FIFOs: bitmask, bit N = COM(N+1); 0 = off. */
@@ -254,6 +254,9 @@ void guest_audio_discard(guest_machine *guest);
 void guest_audio_idle(guest_machine *guest, size_t instructions);
 #endif
 #if defined(CX_RETRO_NATIVE) || defined(CX_RETRO_UNIVERSAL)
+#ifdef CX_RETRO_UNIVERSAL
+int guest_raw_line_feed(const guest_machine *machine); /* DOS and CP/M programs end a line with CR and LF */
+#endif
 const char *guest_format_names(void);
 #endif
 #ifdef CX_NATIVE_ANDROID

@@ -120,6 +120,38 @@ int xxemul_elf_freebsd_dynamic(const uint8_t *image, size_t size)
     return 0;
 }
 
+/* A NetBSD program names its dynamic linker, or carries the note of that system:
+ * 0 none, 1 with the linker, 2 static. Both are mapped as they are; the start
+ * code of a static one relocates itself. */
+int xxemul_elf_netbsd(const uint8_t *image, size_t size)
+{
+    const int wide = size > 64u && image[4] == 2u;
+    uint64_t table, i, count;
+    int found = 0;
+    if (size < 64u || memcmp(image, "\177ELF", 4) || image[5] != 1u || (image[4] != 1u && image[4] != 2u) || image[7] || (image[16] != 2u && image[16] != 3u) || image[17]) return 0;
+    table = shared_word(image + (wide ? 32 : 28), wide ? 8 : 4, 0);
+    count = shared_word(image + (wide ? 56 : 44), 2, 0);
+    if (shared_word(image + (wide ? 54 : 42), 2, 0) != (wide ? 56u : 32u) || table > size || count > (size - table) / (wide ? 56u : 32u)) return 0;
+    for (i = 0; i < count; ++i) {
+        const uint8_t *p = image + (size_t)table + (size_t)i * (wide ? 56u : 32u);
+        const uint64_t offset = shared_word(p + (wide ? 8 : 4), wide ? 8 : 4, 0), length = shared_word(p + (wide ? 32 : 16), wide ? 8 : 4, 0);
+        const uint64_t type = shared_word(p, 4, 0);
+        uint64_t at = 0;
+        if (offset > size || length > size - offset) continue;
+        if (type == 3u && length >= 2u && !image[offset + length - 1u])
+            return !strcmp((const char *)image + (size_t)offset, "/libexec/ld.elf_so") || !strcmp((const char *)image + (size_t)offset, "/usr/libexec/ld.elf_so");
+        while (type == 4u && length - at >= 12u) { /* name size, content size, type */
+            const uint8_t *note = image + (size_t)(offset + at);
+            const uint64_t name = shared_word(note, 4, 0), content = shared_word(note + 4, 4, 0);
+            const uint64_t whole = 12u + ((name + 3u) & ~UINT64_C(3)) + ((content + 3u) & ~UINT64_C(3));
+            if (whole > length - at) break;
+            if (name == 7u && content == 4u && shared_word(note + 8, 4, 0) == 1u && !memcmp(note + 12, "NetBSD", 7u)) found = 2;
+            at += whole;
+        }
+    }
+    return shared_word(image + 24, wide ? 8 : 4, 0) ? found : 0; /* a library has no entry */
+}
+
 static xxemul *elf_map_dynamic(const uint8_t *image, size_t size, const char *path, xxemul_status *status)
 {
     const int wide = image[4] == 2u;
@@ -179,7 +211,7 @@ xxemul *xxemul_load_elf(xxemul_image_format format, const uint8_t *image, size_t
     int entry_mapped = 0, needs_libraries = 0;
 
     xx_elf_init(&elf, io, 0);
-    if (xxemul_elf_freebsd_dynamic(image, image_size)) {
+    if (xxemul_elf_freebsd_dynamic(image, image_size) || xxemul_elf_netbsd(image, image_size)) {
         emulator = image_base ? NULL : elf_map_dynamic(image, image_size, path, status);
         if (image_base) *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
         goto done;

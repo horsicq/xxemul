@@ -16,12 +16,14 @@
 #define BSD_FOREVER UINT64_MAX
 #define BSD_KQ_CHANNEL UINT64_C(16)  /* + kqueue index: addresses no program can wait on */
 #define BSD_SLEEP_CHANNEL UINT64_C(8)
+#define NETBSD_SUSPEND_CHANNEL(lid) ((uint64_t)(lid) | UINT64_C(1) << 41)
 
 #define BSD_EAGAIN 11
 #define BSD_EBUSY 16
 #define BSD_ESRCH 3
 #define BSD_EINTR 4
 #define BSD_ETIMEDOUT 110
+#define BSD_LATE_RETRY 0xffffu /* freebsd_thread.late: make the call again instead */
 
 static unsigned freebsd_errno(unsigned number)
 {
@@ -75,14 +77,14 @@ static uint64_t freebsd_epoch(xxemul_linux_process *process)
 /* time_t and long are 32 bits on i386 only; ARM has a 64-bit time_t and pads the pair. */
 static unsigned freebsd_time_width(const xxemul_linux_process *process)
 {
-    return !process->is_64 && process->emulator->arch == XXEMUL_ARCH_X86 ? 4u : 8u;
+    return !process->is_64 && process->emulator->arch == XXEMUL_ARCH_X86 && !process->netbsd ? 4u : 8u;
 }
 
 static int freebsd_put_time(xxemul_linux_process *process, uint64_t address, uint64_t nanoseconds, unsigned unit)
 {
     unsigned width = freebsd_time_width(process);
     return linux_guest_store(process, address, width, nanoseconds / 1000000000u) &&
-           linux_guest_store(process, address + width, width, nanoseconds % 1000000000u / unit);
+           linux_guest_store(process, address + width, process->netbsd && !process->is_64 ? 4u : width, nanoseconds % 1000000000u / unit);
 }
 
 static int freebsd_get_time(xxemul_linux_process *process, uint64_t address, uint64_t *nanoseconds)
@@ -137,7 +139,7 @@ static void freebsd_result_in(xxemul_linux_process *process, freebsd_thread *thr
         thread->arm.pstate = (thread->arm.pstate & ~(UINT32_C(1) << 29)) | (error ? UINT32_C(1) << 29 : 0);
     } else {
         thread->x86.gpr[XXEMUL_X86_RAX] = error;
-        thread->x86.flags = (thread->x86.flags & ~UINT64_C(1)) | (error != 0);
+        thread->x86.flags = (thread->x86.flags & ~UINT64_C(1)) | (error != 0 && !thread->plain_error);
     }
 }
 
@@ -145,6 +147,7 @@ static void freebsd_result_in(xxemul_linux_process *process, freebsd_thread *thr
 static void freebsd_ready(xxemul_linux_process *process, freebsd_thread *thread, unsigned error)
 {
     if (thread->state != BSD_THREAD_WAITING) return;
+    if (error && process->netbsd && thread->channel == NETBSD_SUSPEND_CHANNEL(thread->tid)) return; /* only _lwp_continue starts it */
     thread->state = BSD_THREAD_READY;
     thread->channel = 0;
     if (thread->retry && !error) {
@@ -236,6 +239,55 @@ static void freebsd_context_load(xxemul_linux_process *process, const freebsd_th
 }
 
 static int freebsd_kq_ready(xxemul_linux_process *process, int kq);
+static uint64_t freebsd_signal(xxemul_linux_process *process, freebsd_thread *thread, uint64_t sig);
+
+/* When the next timer of this kqueue fires (of any one for -1). */
+static uint64_t freebsd_next_timer(const xxemul_linux_process *process, int kq)
+{
+    uint64_t first = BSD_FOREVER;
+    unsigned i;
+    for (i = 0; i < BSD_MAX_EVENTS; ++i) {
+        const freebsd_event *event = &process->events[i];
+        if (event->used && event->filter == -7 && !(event->flags & 8u) && (kq < 0 || event->kq == kq) && event->data < first) first = event->data;
+    }
+    return first;
+}
+
+/* The thread that takes SIGALRM: the running one if it lets the signal in, or
+ * another one that does. NULL: it would stay pending. */
+static freebsd_thread *bsd_alarm_thread(xxemul_linux_process *process)
+{
+    unsigned i;
+    for (i = 0; i < BSD_MAX_THREADS; ++i) {
+        freebsd_thread *thread = &process->threads[(process->thread_current + i) % BSD_MAX_THREADS];
+        if (thread->state && !(thread->sigmask >> 13u & 1u) &&
+            !(thread->state == BSD_THREAD_WAITING && thread->channel == NETBSD_SUSPEND_CHANNEL(thread->tid))) return thread;
+    }
+    return NULL;
+}
+
+/* Can the alarm end a wait? */
+static int bsd_alarm_counts(xxemul_linux_process *process)
+{
+    const uint64_t handler = process->sigaction_table[14].handler;
+    return process->bsd_alarm != 0 && (handler == 0 || (handler > 1u && bsd_alarm_thread(process) != NULL));
+}
+
+static void bsd_alarm_check(xxemul_linux_process *process)
+{
+    const uint64_t now = freebsd_now(process);
+    freebsd_thread *thread;
+    unsigned i = process->thread_current;
+    if (!process->bsd_alarm || process->bsd_alarm > now) return;
+    process->bsd_alarm = process->bsd_alarm_period ? freebsd_after(now, process->bsd_alarm_period) : 0;
+    thread = bsd_alarm_thread(process);
+    if (thread == NULL) {
+        if (!process->threads[i].state)
+            for (i = 0; i + 1u < BSD_MAX_THREADS && !process->threads[i].state; ++i) {}
+        thread = &process->threads[i];
+    }
+    (void)freebsd_signal(process, thread, 14u); /* SIGALRM */
+}
 
 /* After a call: change the thread when the running one waits, has ended, or has
  * had its share. Returns 0 when no thread can ever run again. */
@@ -245,6 +297,8 @@ static int freebsd_schedule(xxemul_linux_process *process)
     freebsd_thread *self = freebsd_self(process);
     freebsd_thread *next = NULL;
     unsigned step, i;
+    if (self->state != BSD_THREAD_WAITING) bsd_alarm_check(process); /* a waiting one gets its result in the saved registers, below */
+    if (process->exited) return 1;
     if (self->state == BSD_THREAD_READY) {
         if (!process->thread_yield && ++process->thread_slice < BSD_SLICE) return 1;
         process->thread_yield = 0;
@@ -265,6 +319,9 @@ static int freebsd_schedule(xxemul_linux_process *process)
             self->x86.ip = resume;
         }
         self->retry_ip = call;
+        if (self->lwpctl) (void)linux_guest_store(process, self->lwpctl, 4u, UINT32_MAX); /* it does not run */
+        if (self->state == BSD_THREAD_WAITING) bsd_alarm_check(process);
+        if (process->exited) return 1;
     }
     for (;;) {
         uint64_t now = freebsd_now(process), first = BSD_FOREVER;
@@ -273,18 +330,34 @@ static int freebsd_schedule(xxemul_linux_process *process)
             if (thread->state == BSD_THREAD_WAITING) {
                 if (thread->channel >= BSD_KQ_CHANNEL && thread->channel < BSD_KQ_CHANNEL + LINUX_MAX_FDS &&
                     freebsd_kq_ready(process, (int)(thread->channel - BSD_KQ_CHANNEL))) freebsd_ready(process, thread, 0);
-                else if (thread->deadline <= now) freebsd_ready(process, thread, thread->late);
-                else if (thread->deadline < first) first = thread->deadline;
+                else if (thread->deadline <= now) freebsd_ready(process, thread, thread->late == BSD_LATE_RETRY ? 0 : thread->late);
+                else {
+                    uint64_t until = thread->deadline;
+                    if (thread->channel >= BSD_KQ_CHANNEL && thread->channel < BSD_KQ_CHANNEL + LINUX_MAX_FDS) {
+                        const uint64_t timer = freebsd_next_timer(process, (int)(thread->channel - BSD_KQ_CHANNEL));
+                        if (timer < until) until = timer;
+                    }
+                    if (until < first) first = until;
+                }
             }
             if (thread->state == BSD_THREAD_READY && next == NULL) next = thread;
         }
         if (next != NULL) break;
+        if (process->bsd_alarm < first && bsd_alarm_counts(process)) first = process->bsd_alarm;
         if (first == BSD_FOREVER) return 0;
-        process->bsd_time_skipped += first - now;
+        process->bsd_time_skipped += first > now ? first - now : 0u;
+        bsd_alarm_check(process);
+        if (process->exited) return 1;
     }
     process->thread_slice = 0;
     process->thread_current = (unsigned)(next - process->threads);
     freebsd_context_load(process, next);
+    if (next->lwpctl) {
+        uint64_t turns = 0;
+        (void)linux_guest_value(process, next->lwpctl + 4u, 4u, &turns);
+        (void)linux_guest_store(process, next->lwpctl, 4u, 0);
+        (void)linux_guest_store(process, next->lwpctl + 4u, 4u, turns + 1u);
+    }
     return 1;
 }
 
@@ -537,14 +610,29 @@ static uint64_t freebsd_kqueue(xxemul_linux_process *process)
     return (uint64_t)fd;
 }
 
-/* struct kevent: identifier, filter, flags, fflags, data, pointer, and since FreeBSD 12 four spare quads. */
+/* NetBSD numbers the kinds of events from zero up. */
+static uint64_t freebsd_filter(const xxemul_linux_process *process, uint64_t filter)
+{
+    if (!process->netbsd) return filter;
+    return (uint16_t)(filter == 0 ? -1 : filter == 1 ? -2 : filter == 6 ? -7 : filter == 8 ? -11 : -100);
+}
+static uint32_t freebsd_filter_out(const xxemul_linux_process *process, int16_t filter)
+{
+    if (!process->netbsd) return (uint16_t)filter;
+    return filter == -1 ? 0u : filter == -2 ? 1u : filter == -7 ? 6u : 8u;
+}
+
+/* struct kevent: identifier, filter, flags, fflags, data, pointer, and since FreeBSD 12 four spare quads.
+ * NetBSD has 32-bit filters and flags, and the quads since version 11. */
 static uint64_t freebsd_kevent(xxemul_linux_process *process, const uint64_t *args, int old)
 {
     linux_file *file = linux_fd(process, (int)(int32_t)args[0]);
     unsigned width = process->is_64 ? 8u : 4u;
     int i386 = !process->is_64 && process->emulator->arch == XXEMUL_ARCH_X86;
-    unsigned data_width = old ? width : 8u, at_data = process->is_64 || (!old && !i386) ? 16u : 12u;
-    unsigned at_pointer = at_data + data_width, size = old ? at_pointer + width : process->is_64 || !i386 ? 64u : 56u;
+    const int net = process->netbsd;
+    const unsigned part = net ? 4u : 2u, at_flags = width + part, at_fflags = width + 2u * part;
+    unsigned data_width = old && !net ? width : 8u, at_data = net ? (process->is_64 ? 24u : 16u) : process->is_64 || (!old && !i386) ? 16u : 12u;
+    unsigned at_pointer = at_data + data_width, size = old ? at_pointer + width : net ? at_pointer + width + 32u : process->is_64 || !i386 ? 64u : 56u;
     uint64_t deadline = BSD_FOREVER, n, count = 0, value, data;
     unsigned i;
     int kq;
@@ -560,13 +648,15 @@ static uint64_t freebsd_kevent(xxemul_linux_process *process, const uint64_t *ar
     }
     if (!freebsd_self(process)->retrying) {
         for (n = 0; n < args[2]; ++n) {
-            uint64_t at = args[1] + n * size, filter, flags, fflags, ident, pointer;
+            uint64_t at = args[1] + n * size, filter, flags, fflags, ident, pointer, told;
             freebsd_event *event = NULL, *free_slot = NULL;
             unsigned error = 0;
-            if (!linux_guest_value(process, at, width, &ident) || !linux_guest_value(process, at + width, 2u, &filter) ||
-                !linux_guest_value(process, at + width + 2u, 2u, &flags) || !linux_guest_value(process, at + width + 4u, 4u, &fflags) ||
+            if (!linux_guest_value(process, at, width, &ident) || !linux_guest_value(process, at + width, part, &filter) ||
+                !linux_guest_value(process, at + at_flags, part, &flags) || !linux_guest_value(process, at + at_fflags, 4u, &fflags) ||
                 !linux_guest_value(process, at + at_data, data_width, &data) || !linux_guest_value(process, at + at_pointer, width, &pointer))
                 return linux_error(LINUX_EFAULT);
+            told = filter;
+            filter = freebsd_filter(process, filter);
             for (i = 0; i < BSD_MAX_EVENTS; ++i) {
                 if (!process->events[i].used) {
                     if (!free_slot) free_slot = &process->events[i];
@@ -595,7 +685,8 @@ static uint64_t freebsd_kevent(xxemul_linux_process *process, const uint64_t *ar
                         event->reported = 0;
                         if (event->filter == -7) {
                             static const uint32_t units[] = {1000000u, 1000000000u, 1000000u, 1000u, 1000u, 0u, 0u, 0u, 1u};
-                            uint64_t unit = (fflags & 15u) <= 8u ? units[fflags & 15u] : 1u;
+                            static const uint32_t netbsd_units[] = {1000000u, 1000000000u, 1000u, 1u};
+                            uint64_t unit = net ? netbsd_units[fflags & 3u] : (fflags & 15u) <= 8u ? units[fflags & 15u] : 1u;
                             event->period = data < UINT64_C(4000000000000000000) / (unit ? unit : 1u) ? data * (unit ? unit : 1u) : UINT64_C(4000000000000000000);
                             event->data = freebsd_after(freebsd_now(process), event->period);
                         }
@@ -611,8 +702,8 @@ static uint64_t freebsd_kevent(xxemul_linux_process *process, const uint64_t *ar
                     continue;
                 }
                 at = args[3] + count++ * size;
-                if (!linux_guest_store(process, at, width, ident) || !linux_guest_store(process, at + width, 2u, filter) ||
-                    !linux_guest_store(process, at + width + 2u, 2u, 0x4000u) || !linux_guest_store(process, at + width + 4u, 4u, 0) ||
+                if (!linux_guest_store(process, at, width, ident) || !linux_guest_store(process, at + width, part, told) ||
+                    !linux_guest_store(process, at + at_flags, part, 0x4000u) || !linux_guest_store(process, at + at_fflags, 4u, 0) ||
                     !linux_guest_store(process, at + at_data, data_width, error ? freebsd_errno(error) : 0) || !linux_guest_store(process, at + at_pointer, width, pointer))
                     return linux_error(LINUX_EFAULT);
             }
@@ -628,8 +719,8 @@ static uint64_t freebsd_kevent(xxemul_linux_process *process, const uint64_t *ar
         value = event->flags & 0x30u;
         for (n = at_pointer + width; n < size; n += 4u)
             if (!linux_guest_store(process, at + n, 4u, 0)) return linux_error(LINUX_EFAULT);
-        if (!linux_guest_store(process, at, width, event->ident) || !linux_guest_store(process, at + width, 2u, (uint16_t)event->filter) ||
-            !linux_guest_store(process, at + width + 2u, 2u, value) || !linux_guest_store(process, at + width + 4u, 4u, 0) ||
+        if (!linux_guest_store(process, at, width, event->ident) || !linux_guest_store(process, at + width, part, freebsd_filter_out(process, event->filter)) ||
+            !linux_guest_store(process, at + at_flags, part, value) || !linux_guest_store(process, at + at_fflags, 4u, 0) ||
             !linux_guest_store(process, at + at_data, data_width, data) || !linux_guest_store(process, at + at_pointer, width, event->pointer))
             return linux_error(LINUX_EFAULT);
         ++count;
@@ -734,11 +825,13 @@ static uint64_t freebsd_inode(const char *path) /* the dynamic linker tells file
 {
     return (freebsd_path_hash(path) & UINT32_MAX) + 2u;
 }
+static uint64_t netbsd_stat(xxemul_linux_process *process, uint64_t address, uint64_t size, unsigned mode, uint64_t inode);
 static uint64_t freebsd_stat(xxemul_linux_process *process, uint64_t address, uint64_t size, unsigned mode, uint64_t inode)
 {
     uint8_t data[224];
     int i386 = !process->is_64 && process->emulator->arch == XXEMUL_ARCH_X86;
     unsigned at = i386 ? 96u : 112u;
+    if (process->netbsd) return netbsd_stat(process, address, size, mode, inode);
     memset(data, 0, sizeof(data));
     linux_put_value(process, data, 0, 1, 8);
     linux_put_value(process, data, 8, inode, 8);

@@ -4,6 +4,9 @@
 
 #include <xxemul/xxemul.h>
 #include <xxemul/xxemul_config.h>
+#if (defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_NETBSD)) && XXEMUL_ENABLE_ELF
+#include <xxemul/xxemul_elf.h>
+#endif
 #include <xxfclib/codepages/xx_codepage.h>
 #include <xxfclib/io/xx_io.h>
 #ifdef CX_NATIVE_WIN16
@@ -38,7 +41,7 @@ struct guest_machine {
 #ifdef CX_NATIVE_ATARIST
     int display; /* a window shows the screen and sends the keys themselves */
 #endif
-#if defined(CX_NATIVE_LINUX)
+#if defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD)
     unsigned exec_transitions;
 #endif
 };
@@ -53,6 +56,8 @@ const char *guest_format_names(void)
     return "elf32 or elf64";
 #elif defined(CX_NATIVE_FREEBSD) && XXEMUL_ENABLE_ELF
     return "elf32 or elf64";
+#elif defined(CX_NATIVE_NETBSD) && XXEMUL_ENABLE_ELF
+    return "a NetBSD program for x86 or x86-64";
 #elif defined(CX_NATIVE_MACOS) && XXEMUL_ENABLE_DARWIN
     return "macho64";
 #elif defined(CX_NATIVE_AMIGAOS) && XXEMUL_ENABLE_AMIGAOS
@@ -94,12 +99,27 @@ static int mz_header_offset(xx_io_device *file, uint32_t minimum, uint32_t *offs
 }
 #endif
 
-#if defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD)
+#if defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD)
 #ifdef CX_NATIVE_FREEBSD
 #define DYNAMIC_REFUSED "'%s' is dynamically linked and needs %s. Name the folder with the FreeBSD system files for this processor: --root DIR"
+#elif defined(CX_NATIVE_NETBSD)
+#define DYNAMIC_REFUSED "'%s' is dynamically linked and needs %s. Name the folder with the NetBSD system files (x86 or x86-64): --root DIR"
 #else
 #define DYNAMIC_REFUSED "'%s' is dynamically linked and needs %s. Only statically linked programs can run"
 #endif
+#if (defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_NETBSD)) && XXEMUL_ENABLE_ELF
+/* NetBSD programs have no ABI byte: a note or the name of the dynamic linker tells them. */
+static int elf_netbsd(xx_io_device *file)
+{
+    const int64_t length = xx_io_size(file);
+    const size_t size = length > 65536 ? 65536u : length > 0 ? (size_t)length : 0u;
+    uint8_t *head = size ? malloc(size) : NULL;
+    const int kind = head && xx_io_read_at(file, 0, head, size) ? xxemul_elf_netbsd(head, size) : 0;
+    free(head);
+    return kind;
+}
+#endif
+
 /* The dynamic linker a little-endian ELF program asks for (PT_INTERP), if any. */
 static int elf_interpreter(const char *path, char *name, size_t size)
 {
@@ -201,15 +221,22 @@ static xxemul_image_format detect_format(xx_io_device *file)
     if (!memcmp(magic, "MZ", 2) &&
         (!mz_header_offset(file, 64u, &offset) || !xx_io_read_at(file, offset, magic, sizeof(magic)))) return 0;
     if (!memcmp(magic, "LX", 2)) return XXEMUL_IMAGE_OS2_LX;
-#elif defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD)
+#elif defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD)
     uint8_t id[16];
     if (!xx_io_read_at(file, 0, id, sizeof(id)) || memcmp(id, "\177ELF", 4)) return 0;
-#if defined(CX_NATIVE_FREEBSD)
+#if defined(CX_NATIVE_NETBSD)
+    {
+        uint8_t machine[2];
+        if (!elf_netbsd(file) || !xx_io_read_at(file, 18, machine, sizeof(machine)) || machine[1] || (machine[0] != 3 && machine[0] != 62)) return 0;
+    }
+    return id[4] == 2 ? XXEMUL_IMAGE_ELF64 : XXEMUL_IMAGE_ELF32;
+#elif defined(CX_NATIVE_FREEBSD)
     if (id[7] == 9 && id[4] == 1) return XXEMUL_IMAGE_ELF32;
     if (id[7] == 9 && id[4] == 2) return XXEMUL_IMAGE_ELF64;
 #else
     if (id[7] != 0 && id[7] != 3 && id[7] != 97) return 0;
     if (id[7] == 0 && !memcmp(id + 8, "FreeBSD", 7)) return 0;
+    if (elf_netbsd(file)) return 0;
     if (id[4] == 1) return XXEMUL_IMAGE_ELF32;
     if (id[4] == 2) return XXEMUL_IMAGE_ELF64;
 #endif
@@ -254,7 +281,7 @@ static int mount_folders(xxemul *emulator, const guest_options *options, char *e
         status = xxemul_windows_mount_drive(emulator, (char)('A' + slot), directory);
 #elif defined(CX_NATIVE_OS2)
         status = xxemul_os2_mount_drive(emulator, (char)('A' + slot), directory);
-#elif (defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD)) && XXEMUL_ENABLE_ELF
+#elif (defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD)) && XXEMUL_ENABLE_ELF
         status = xxemul_linux_mount_directory(emulator, name, directory);
 #elif defined(CX_NATIVE_MACOS) && XXEMUL_ENABLE_DARWIN
         status = xxemul_darwin_mount_directory(emulator, name, directory);
@@ -417,7 +444,7 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
         xxemul_get_current_address(machine->emulator, &machine->image_entry);
 #endif
     status = xxemul_set_output_callback(machine->emulator, output, context);
-#ifdef CX_NATIVE_FREEBSD
+#if defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD)
     if (status == XXEMUL_STATUS_OK && options->system_root && options->system_root[0]) status = xxemul_linux_set_root(machine->emulator, options->system_root);
 #endif
     if (status == XXEMUL_STATUS_OK) {
@@ -444,7 +471,7 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
     if (status == XXEMUL_STATUS_OK && options->enable_display)
         status = xxemul_windows_enable_display(machine->emulator);
 #endif
-#if defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_MACOS) || defined(CX_NATIVE_AMIGAOS)
+#if defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD) || defined(CX_NATIVE_MACOS) || defined(CX_NATIVE_AMIGAOS)
     /* COM ports: honour --serial echo, bring extra ports into existence for
        --serial 3,4 / --serial-stdin 3,4 / --serial-error N, and latch a
        startup line-status error so a guest sees it. The Win32 guest reaches
@@ -486,7 +513,7 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
         }
     }
 #endif
-#if (defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD)) && XXEMUL_ENABLE_ELF
+#if (defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD)) && XXEMUL_ENABLE_ELF
     /* Unix guests have no drive letters: a mounted image drive X is served at
      * the guest path "/mnt/x" (lower-cased). One image is supported. */
     for (size_t index = 0; status == XXEMUL_STATUS_OK && index < options->image_count; ++index) {
@@ -539,7 +566,7 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
 #endif
         snprintf(error, error_size, "Cannot start guest process. %s%s%s", xxemul_status_string(status),
                  detail && detail[0] ? ". " : "", detail ? detail : "");
-#if defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD)
+#if defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD)
         {
             char linker[128];
             if (elf_interpreter(options->path, linker, sizeof(linker)))
@@ -672,7 +699,7 @@ guest_result guest_run(guest_machine *machine, size_t instructions, uint64_t *ex
         machine->reported_resource = reported;
     }
 #endif
-#if defined(CX_NATIVE_LINUX)
+#if defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD)
     if (status == XXEMUL_STATUS_HALTED) {
         xxemul_status next_status;
         xxemul *next = xxemul_create_exec_successor(machine->emulator, &next_status);
@@ -762,7 +789,7 @@ int guest_key(guest_machine *machine, uint8_t ascii, uint8_t scan_code)
 #else
 #if defined(CX_NATIVE_OS2)
     return (!ascii && !scan_code) || xxemul_os2_push_key_event(machine->emulator, ascii, scan_code) == XXEMUL_STATUS_OK;
-#elif defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_MACOS) || defined(CX_NATIVE_AMIGAOS)
+#elif defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD) || defined(CX_NATIVE_MACOS) || defined(CX_NATIVE_AMIGAOS)
     return (!ascii && !scan_code) || xxemul_console_push_key(machine->emulator, ascii, scan_code) == XXEMUL_STATUS_OK;
 #elif defined(CX_NATIVE_WIN16)
     if (!ascii) return 1;

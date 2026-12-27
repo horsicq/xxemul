@@ -11,6 +11,7 @@ typedef struct retro_screen {
     unsigned escape, first, second;
     int second_parameter;
     int dirty;
+    int raw_line_feed; /* a line feed keeps the column, as for DOS and CP/M programs */
 } retro_screen;
 
 void retro_screen_clear(retro_screen *screen);

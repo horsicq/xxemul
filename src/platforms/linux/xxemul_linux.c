@@ -1,5 +1,6 @@
 /* Copyright (c) 2026 hors<horsicq@gmail.com> */
 
+#include "platforms/windows/xxemul_windows_context.h"
 #include "xxemul_linux.h"
 #include "xxemul_internal.h"
 #include "xxemul_state.h"
@@ -80,6 +81,7 @@ typedef struct linux_map {
 #define BSD_MAX_THREADS 64u
 #define BSD_MAX_EVENTS 128u
 #define BSD_LDT_ENTRIES 512u
+#define BSD_MAX_SEMAPHORES 64u
 #define BSD_THREAD_READY 1u
 #define BSD_THREAD_WAITING 2u
 
@@ -90,6 +92,8 @@ typedef struct freebsd_thread {
     uint8_t retrying;    /* and this is that second time: the deadline stays */
     uint8_t in_signal;
     uint8_t awake;       /* thr_wake came before thr_suspend */
+    uint8_t plain_error; /* NetBSD's clock_nanosleep: the error is the result, without the carry flag */
+    uint64_t departed;   /* NetBSD's _lwp_wait for any thread: where to say which one it was */
     uint32_t tid;
     uint32_t late;       /* the error when the deadline passes */
     uint64_t channel, deadline, retry_ip;
@@ -107,6 +111,11 @@ typedef struct freebsd_thread {
     xxemul_arm_state arm;
     uint64_t arm_pointer;
     uint8_t arm_pointer_valid;
+    uint8_t mask_saved;      /* NetBSD's sigsuspend: the handler returns to saved_mask */
+    uint64_t saved_mask;
+    uint64_t context_link;   /* NetBSD: uc_link of the context this thread runs in */
+    uint64_t lwpctl;         /* NetBSD: two words that tell the program about this thread, or 0 */
+    uint64_t final_deadline; /* of a wait for files, which looks again until then */
 } freebsd_thread;
 
 typedef struct freebsd_event {
@@ -121,6 +130,7 @@ struct xxemul_linux_process {
     int is_64;
     int big_endian;
     int freebsd;
+    int netbsd;               /* with freebsd: the shared code, but NetBSD's calls and structures */
     uint64_t freebsd_arguments[8];
     freebsd_thread threads[BSD_MAX_THREADS];
     freebsd_event events[BSD_MAX_EVENTS];
@@ -130,6 +140,9 @@ struct xxemul_linux_process {
     uint8_t ldt_used[BSD_LDT_ENTRIES];
     uint32_t thread_next_tid;
     uint64_t bsd_time_skipped, bsd_calls, bsd_epoch, bsd_random;
+    uint64_t bsd_alarm, bsd_alarm_period; /* NetBSD: when SIGALRM is due, or 0 */
+    uint64_t lwpctl_page;
+    struct { uint32_t used, value; } semaphores[BSD_MAX_SEMAPHORES]; /* NetBSD's _ksem_* */
     int legacy_stat;
     int console_blocked;      /* read(0) has to wait for the keyboard: repeat the call */
     int stat_terminal;        /* linux_stat_buffer describes the terminal */
@@ -675,8 +688,10 @@ static int linux_initial_stack(xxemul_linux_process *process, int argc, const ch
     static const uint64_t freebsd_aux_types[] = {3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 19, 23, 0};
     /* The same with AT_HWCAP for AT_FLAGS, which is zero: 32-bit ARM programs ask for VFP there. */
     static const uint64_t freebsd_arm_aux_types[] = {3, 4, 5, 6, 7, 25, 9, 11, 12, 13, 14, 15, 16, 17, 19, 23, 0};
+    /* AT_NULL is there several times: the table has one length. */
+    static const uint64_t netbsd_aux_types[] = {3, 4, 5, 6, 7, 8, 9, 2000, 2001, 2002, 2003, 13, 2014, 0, 0, 0, 0};
     const int hwcap = process->freebsd && !process->is_64 && process->emulator->arch == XXEMUL_ARCH_ARM;
-    const uint64_t *aux_types = hwcap ? freebsd_arm_aux_types : process->freebsd ? freebsd_aux_types : linux_aux_types;
+    const uint64_t *aux_types = process->netbsd ? netbsd_aux_types : hwcap ? freebsd_arm_aux_types : process->freebsd ? freebsd_aux_types : linux_aux_types;
     const size_t aux_count = sizeof(linux_aux_types) / sizeof(linux_aux_types[0]);
     uint64_t aux_values[sizeof(linux_aux_types) / sizeof(linux_aux_types[0])] = {0};
     uint64_t arg_address[LINUX_MAX_EXEC_STRINGS];
@@ -740,7 +755,11 @@ static int linux_initial_stack(xxemul_linux_process *process, int argc, const ch
     aux_values[6] = entry;
     if (process->interpreter) aux_values[4] = process->interpreter; /* AT_BASE */
     if (hwcap) aux_values[5] = UINT32_C(0x6e0d6); /* half, Thumb, fast multiply, VFP, EDSP, VFPv3, VFPv3-D16, TLS, IDIV */
-    if (process->freebsd) {
+    if (process->netbsd) {
+        aux_values[7] = aux_values[8] = aux_values[9] = aux_values[10] = 1000u; /* user and group */
+        aux_values[11] = stack_top;      /* AT_STACKBASE */
+        aux_values[12] = execfn_address; /* AT_SUN_EXECNAME */
+    } else if (process->freebsd) {
         aux_values[11] = execfn_address; /* AT_EXECPATH */
         aux_values[12] = random_address; /* AT_CANARY */
         aux_values[13] = sizeof(random_bytes);
@@ -775,7 +794,14 @@ static int linux_initial_stack(xxemul_linux_process *process, int argc, const ch
     }
     if (process->emulator->arch == XXEMUL_ARCH_X86) {
         process->emulator->x86.gpr[XXEMUL_X86_RSP] = sp;
-        if (process->freebsd && process->is_64) {
+        if (process->netbsd) { /* EBX: struct ps_strings; EDX: a function for atexit, or 0 */
+            const uint64_t strings = stack_top - 0xc0u;
+            if (!linux_guest_store(process, strings, width, sp + width) || !linux_guest_store(process, strings + width, 4u, (uint64_t)argc) ||
+                !linux_guest_store(process, strings + 2u * width, width, sp + (2u + (uint64_t)argc) * width) || !linux_guest_store(process, strings + 3u * width, 4u, (uint64_t)envc))
+                return 0;
+            process->emulator->x86.gpr[XXEMUL_X86_RBX] = strings;
+            process->emulator->x86.gpr[XXEMUL_X86_RDX] = 0;
+        } else if (process->freebsd && process->is_64) {
             /* As in exec_setregs(): the entry point is entered like a called
              * function, so RSP + 8 is a multiple of 16. */
             process->emulator->x86.gpr[XXEMUL_X86_RSP] = sp - 8u;
@@ -869,6 +895,10 @@ static int elf_process_abi(xxemul_linux_process *process)
     size_t size = process->self_size;
     uint64_t phoff, count, entry_size, index;
     if (size < 52u || memcmp(image, "\177ELF", 4) || (image[4] != 1 && image[4] != 2)) return 0;
+    if (xxemul_elf_netbsd(image, size)) { /* only x86: other processors number the calls elsewhere */
+        process->freebsd = process->netbsd = process->emulator->arch == XXEMUL_ARCH_X86;
+        return process->netbsd;
+    }
     if (xxemul_elf_freebsd_dynamic(image, size)) {
         process->freebsd = 1;
         return 1;
@@ -910,18 +940,23 @@ static uint64_t linux_mmap(xxemul_linux_process *process, uint64_t address, uint
  * relocates the libraries and the program itself. */
 static int freebsd_map_interpreter(xxemul_linux_process *process)
 {
-    const char *name = "/libexec/ld-elf.so.1";
+    const char *names[2] = {"/libexec/ld-elf.so.1", NULL};
     const int wide = process->is_64;
     const unsigned width = wide ? 8u : 4u, entry_size = wide ? 56u : 32u;
     char path[1024];
-    uint8_t *image;
+    uint8_t *image = NULL;
     size_t size = 0;
     uint64_t table, count, i, end = 0, base, entry;
     linux_map *map;
     int ok = 0;
-    if (!process->freebsd || !xxemul_elf_freebsd_dynamic(process->self_data, process->self_size)) return 1;
-    if (!process->root[0] || !linux_host_path(process, name, path, sizeof(path))) return 0;
-    image = linux_read_file(path, &size);
+    if (!process->freebsd || !(process->netbsd ? xxemul_elf_netbsd(process->self_data, process->self_size) == 1 : xxemul_elf_freebsd_dynamic(process->self_data, process->self_size)))
+        return 1;
+    if (process->netbsd) { /* a 64-bit system has the 32-bit one beside its own */
+        names[0] = wide ? "/libexec/ld.elf_so" : "/libexec/ld.elf_so-i386";
+        if (!wide) names[1] = "/libexec/ld.elf_so";
+    }
+    for (i = 0; i < 2u && names[i] != NULL && image == NULL; ++i)
+        if (process->root[0] && linux_host_path(process, names[i], path, sizeof(path))) image = linux_read_file(path, &size);
     if (image == NULL) return 0;
     if (size < 64u || memcmp(image, process->self_data, 6u) || linux_load_value(process, image + 16, 2) != 3u ||
         linux_load_value(process, image + 18, 2) != linux_load_value(process, process->self_data + 18, 2))
@@ -999,7 +1034,7 @@ void xxemul_linux_destroy(xxemul_linux_process *process)
     if (process == NULL) return;
     if (process->syscall_stats_enabled) {
         size_t number;
-        fprintf(stderr, "%s %s syscall total=%" PRIu64, process->freebsd ? "freebsd" : "linux",
+        fprintf(stderr, "%s %s syscall total=%" PRIu64, process->netbsd ? "netbsd" : process->freebsd ? "freebsd" : "linux",
                 process->emulator->arch == XXEMUL_ARCH_X86 ? (process->is_64 ? "amd64" : "i386")
                 : process->emulator->arch == XXEMUL_ARCH_PPC
                     ? (process->is_64 ? (process->big_endian ? "ppc64" : "ppc64le") : (process->big_endian ? "ppc" : "ppcle"))
@@ -1202,6 +1237,8 @@ static uint64_t linux_arg(xxemul_linux_process *process, unsigned index)
 }
 
 static unsigned freebsd_errno(unsigned number);
+static unsigned netbsd_errno(unsigned number);
+static void netbsd_deliver(xxemul_linux_process *process, unsigned sig, uint64_t resume, unsigned code, uint64_t fault);
 
 static void linux_result(xxemul_linux_process *process, uint64_t result)
 {
@@ -1210,7 +1247,7 @@ static void linux_result(xxemul_linux_process *process, uint64_t result)
         int error = result >= (uint64_t)-(int64_t)4095;
         uint64_t value = error ? UINT64_C(0) - result : result;
         if (!process->is_64) value = (uint32_t)value;
-        if (error) value = freebsd_errno((unsigned)value);
+        if (error) value = process->netbsd ? netbsd_errno((unsigned)value) : freebsd_errno((unsigned)value);
         if (emulator->arch == XXEMUL_ARCH_ARM) {
             const uint32_t carry = UINT32_C(1) << 29;
             emulator->arm.gpr[0] = value;
@@ -1980,6 +2017,10 @@ static void freebsd_deliver(xxemul_linux_process *process, unsigned sig, uint64_
         0x0F, 0x05                                      /* syscall                          */
     };
     unsigned k;
+    if (process->netbsd) {
+        netbsd_deliver(process, sig, resume, code, fault);
+        return;
+    }
     if (e->arch == XXEMUL_ARCH_ARM) {
         freebsd_deliver_arm(process, sig, resume, code, fault);
         return;
@@ -3214,7 +3255,7 @@ static uint64_t freebsd_mprotect(uint64_t address, uint64_t length, int wide)
  * legacy /dev/cuaaN and /dev/ttydN (sio(4)). Returns the 0-based COM index. */
 static int freebsd_comm_device(const char *guest)
 {
-    static const char *const prefixes[] = {"/dev/cuau", "/dev/ttyu", "/dev/cuaa", "/dev/ttyd"};
+    static const char *const prefixes[] = {"/dev/cuau", "/dev/ttyu", "/dev/cuaa", "/dev/ttyd", "/dev/tty0", "/dev/dty0" /* NetBSD */};
     unsigned i;
     if (guest == NULL) return -1;
     for (i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i) {
@@ -3343,6 +3384,7 @@ static uint64_t freebsd_random(xxemul_linux_process *process)
 }
 
 #include "xxemul_freebsd.inc"
+#include "xxemul_netbsd.inc"
 
 static uint64_t freebsd_dispatch(xxemul_linux_process *process, uint32_t number)
 {
@@ -3538,7 +3580,8 @@ xxemul_status xxemul_linux_dispatch(xxemul_linux_process *process)
         freebsd_threads_begin(process);
         ++process->bsd_calls;
     }
-    if (process->freebsd) result = freebsd_dispatch(process, number);
+    if (process->netbsd) result = netbsd_dispatch(process, number);
+    else if (process->freebsd) result = freebsd_dispatch(process, number);
     else if (emulator->arch == XXEMUL_ARCH_ARM) result = process->is_64 ? linux_dispatch_arm64(process, number) : linux_dispatch_arm32(process, number);
     else if (emulator->arch == XXEMUL_ARCH_PPC) result = linux_dispatch_ppc(process, number);
     else if (emulator->arch == XXEMUL_ARCH_RISCV) result = linux_dispatch_arm64(process, number); /* both use the generic table */
@@ -3553,6 +3596,7 @@ xxemul_status xxemul_linux_dispatch(xxemul_linux_process *process)
     if (process->signal_return) process->signal_return = 0; /* rt_sigreturn set the registers itself */
     else if (!process->freebsd || !process->threads[process->thread_current].retry || process->threads[process->thread_current].state != BSD_THREAD_WAITING)
         linux_result(process, result);
+    if (process->freebsd) process->threads[process->thread_current].retrying = 0; /* the call has been made again */
     if (process->freebsd && !process->exited && !freebsd_schedule(process)) {
         /* Every thread waits for another one, for ever. */
         process->exited = 1;
@@ -3561,6 +3605,18 @@ xxemul_status xxemul_linux_dispatch(xxemul_linux_process *process)
     }
     linux_signal_poll(process); /* deliver SIGIO if a serial fd just became readable */
     return process->exited ? XXEMUL_STATUS_HALTED : XXEMUL_STATUS_OK;
+}
+
+void xxemul_linux_tick(xxemul_linux_process *process)
+{
+    uint32_t transfer;
+    if (!process->netbsd || process->exited || !process->bsd_alarm || process->bsd_alarm > freebsd_now(process)) return;
+    bsd_alarm_check(process);
+    if (process->exited) return;
+    transfer = process->emulator->dos_context_transfer;
+    process->emulator->dos_context_transfer = 1u; /* the program goes on at IP itself: no call is being made */
+    linux_signal_poll(process);
+    process->emulator->dos_context_transfer = transfer != 0u;
 }
 
 #include "xxemul_linux_state.inc"

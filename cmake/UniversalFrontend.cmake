@@ -36,6 +36,7 @@ function(_cx_universal_build_backends name shared)
     _cx_universal_backend("${shared}" ${name}_u_win32   win32   "${shared}/native_guest.c" CX_NATIVE_WINDOWS=1 CX_RETRO_NATIVE=1 CX_RETRO_GUEST_CPU=1)
     _cx_universal_backend("${shared}" ${name}_u_linux   linux   "${shared}/native_guest.c" CX_NATIVE_LINUX=1   CX_RETRO_NATIVE=1 CX_RETRO_GUEST_CPU=1)
     _cx_universal_backend("${shared}" ${name}_u_freebsd freebsd "${shared}/native_guest.c" CX_NATIVE_FREEBSD=1 CX_RETRO_NATIVE=1 CX_RETRO_GUEST_CPU=1)
+    _cx_universal_backend("${shared}" ${name}_u_netbsd  netbsd  "${shared}/native_guest.c" CX_NATIVE_NETBSD=1  CX_RETRO_NATIVE=1 CX_RETRO_GUEST_CPU=1)
     _cx_universal_backend("${shared}" ${name}_u_os2     os2     "${shared}/native_guest.c" CX_NATIVE_OS2=1     CX_RETRO_NATIVE=1 CX_RETRO_GUEST_CPU=1)
     _cx_universal_backend("${shared}" ${name}_u_macos   macos   "${shared}/native_guest.c" CX_NATIVE_MACOS=1   CX_RETRO_NATIVE=1 CX_RETRO_GUEST_CPU=1)
     _cx_universal_backend("${shared}" ${name}_u_amiga   amiga   "${shared}/native_guest.c" CX_NATIVE_AMIGAOS=1 CX_RETRO_NATIVE=1 CX_RETRO_GUEST_CPU=1)
@@ -48,11 +49,12 @@ function(_cx_universal_build_backends name shared)
         $<TARGET_OBJECTS:${name}_u_win16>   $<TARGET_OBJECTS:${name}_u_linux>
         $<TARGET_OBJECTS:${name}_u_freebsd> $<TARGET_OBJECTS:${name}_u_os2>
         $<TARGET_OBJECTS:${name}_u_macos>   $<TARGET_OBJECTS:${name}_u_amiga>
-        $<TARGET_OBJECTS:${name}_u_atari>)
+        $<TARGET_OBJECTS:${name}_u_atari>   $<TARGET_OBJECTS:${name}_u_netbsd>)
     set(_defs
         CX_UNIVERSAL_HAS_DOS=1 CX_UNIVERSAL_HAS_WIN32=1 CX_UNIVERSAL_HAS_WIN16=1
         CX_UNIVERSAL_HAS_LINUX=1 CX_UNIVERSAL_HAS_FREEBSD=1 CX_UNIVERSAL_HAS_OS2=1
-        CX_UNIVERSAL_HAS_MACOS=1 CX_UNIVERSAL_HAS_AMIGA=1 CX_UNIVERSAL_HAS_ATARI=1)
+        CX_UNIVERSAL_HAS_MACOS=1 CX_UNIVERSAL_HAS_AMIGA=1 CX_UNIVERSAL_HAS_ATARI=1
+        CX_UNIVERSAL_HAS_NETBSD=1)
     set(_cpm OFF)
     if(TARGET xxemul::cpm)
         _cx_universal_backend("${shared}" ${name}_u_cpm cpm "${shared}/backends/cpm_guest.c" CX_RETRO_CPM=1)

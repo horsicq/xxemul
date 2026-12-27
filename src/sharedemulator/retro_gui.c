@@ -503,6 +503,9 @@ static void start_guest(retro_window *ui, char *path, char *directory)
     ui->clock_guest = 0;
 #endif
     guest_machine *guest = guest_open(&ui->program, retro_screen_output, &ui->screen, error, sizeof(error));
+#ifdef CX_RETRO_UNIVERSAL
+    if (guest) ui->screen.raw_line_feed = guest_raw_line_feed(guest);
+#endif
     int cpu_rejected = guest && !apply_cpu(ui, guest);
 #ifdef CX_RETRO_GUEST_CPU
     if (guest && guest_cpu(guest)) (void)xxemul_console_set_mode(guest_cpu(guest), XXEMUL_CONSOLE_INTERACTIVE);

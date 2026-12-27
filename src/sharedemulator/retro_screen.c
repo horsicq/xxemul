@@ -120,14 +120,21 @@ static void screen_byte(retro_screen *screen, unsigned char byte)
     case 27: screen->escape = 1; break;
     case '\r': screen->column = 0; break;
     case '\n':
-#ifdef CX_RETRO_NATIVE
+#if defined(CX_RETRO_UNIVERSAL)
+        if (!screen->raw_line_feed) screen->column = 0;
+#elif defined(CX_RETRO_NATIVE)
         screen->column = 0;
 #endif
         ++screen->row;
         break;
     case '\b': screen->column = move_back(screen->column, 1); break;
     case '\t': screen->column = (screen->column / 8 + 1) * 8; break;
-    case '\f': retro_screen_clear(screen); break;
+    case '\f': {
+        const int raw = screen->raw_line_feed;
+        retro_screen_clear(screen);
+        screen->raw_line_feed = raw;
+        break;
+    }
 #ifdef CX_RETRO_CPM
     case 0x1a: retro_screen_clear(screen); break;
     case 0x1e: screen->row = screen->column = 0; break;

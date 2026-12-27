@@ -3115,6 +3115,69 @@ static xxemul_status xxemul_x87_compare_stack(xxemul *emulator, const cdisasm_x8
     return xxemul_x87_compare_registers(emulator, index, 0, instruction->name_id == CDISASM_X86_NAME_FUCOMP ? 1u : 0u);
 }
 
+/* FCOMI, FCOMIP, FUCOMI, FUCOMIP: as the others, but the answer goes to EFLAGS. */
+static xxemul_status xxemul_x87_compare_flags(xxemul *emulator, const cdisasm_x86_instruction *instruction)
+{
+    const cdisasm_opcode *operand = &instruction->opcode[instruction->operand_count ? instruction->operand_count - 1u : 0u];
+    const uint16_t name = instruction->name_id, before = emulator->x87_status & 0x4500u;
+    const int pops = name == CDISASM_X86_NAME_FCOMIP || name == CDISASM_X86_NAME_FUCOMIP;
+    uint16_t conditions;
+    xxemul_status status;
+    if (instruction->operand_count == 0u || operand->type != CDISASM_OPERAND_REGISTER || operand->reg < CDISASM_X86_REG_ST0 || operand->reg > CDISASM_X86_REG_ST7)
+        return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    status = xxemul_x87_compare_registers(emulator, (unsigned)(operand->reg - CDISASM_X86_REG_ST0), name == CDISASM_X86_NAME_FCOMI || name == CDISASM_X86_NAME_FCOMIP, pops ? 1u : 0u);
+    if (status != XXEMUL_STATUS_OK) return status;
+    conditions = emulator->x87_status & 0x4500u;
+    emulator->x87_status = (uint16_t)((emulator->x87_status & ~0x4500u) | before); /* C0, C2 and C3 keep their values */
+    emulator->x86.flags &= ~(XXEMUL_X86_FLAG_OF | XXEMUL_X86_FLAG_SF | XXEMUL_X86_FLAG_AF | XXEMUL_X86_FLAG_CF | XXEMUL_X86_FLAG_PF | XXEMUL_X86_FLAG_ZF);
+    if (conditions & 0x0100u) emulator->x86.flags |= XXEMUL_X86_FLAG_CF;
+    if (conditions & 0x0400u) emulator->x86.flags |= XXEMUL_X86_FLAG_PF;
+    if (conditions & 0x4000u) emulator->x86.flags |= XXEMUL_X86_FLAG_ZF;
+    return XXEMUL_STATUS_OK;
+}
+
+/* FCMOVcc: ST0 takes the value of another register, all 80 bits of it. */
+static xxemul_status xxemul_x87_conditional_move(xxemul *emulator, const cdisasm_x86_instruction *instruction)
+{
+    static const uint8_t indefinite[10] = {0, 0, 0, 0, 0, 0, 0, 0xc0, 0xff, 0xff};
+    const cdisasm_opcode *operand = &instruction->opcode[instruction->operand_count ? instruction->operand_count - 1u : 0u];
+    const uint64_t flags = emulator->x86.flags;
+    const unsigned top = emulator->x87_top;
+    unsigned source;
+    int take;
+    if (instruction->operand_count == 0u || operand->type != CDISASM_OPERAND_REGISTER || operand->reg < CDISASM_X86_REG_ST0 || operand->reg > CDISASM_X86_REG_ST7)
+        return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if (xxemul_x87_pending_exception(emulator)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    source = (top + (unsigned)(operand->reg - CDISASM_X86_REG_ST0)) & 7u;
+    switch (instruction->name_id) {
+        case CDISASM_X86_NAME_FCMOVB: take = (flags & XXEMUL_X86_FLAG_CF) != 0; break;
+        case CDISASM_X86_NAME_FCMOVNB: take = !(flags & XXEMUL_X86_FLAG_CF); break;
+        case CDISASM_X86_NAME_FCMOVE: take = (flags & XXEMUL_X86_FLAG_ZF) != 0; break;
+        case CDISASM_X86_NAME_FCMOVNE: take = !(flags & XXEMUL_X86_FLAG_ZF); break;
+        case CDISASM_X86_NAME_FCMOVBE: take = (flags & (XXEMUL_X86_FLAG_CF | XXEMUL_X86_FLAG_ZF)) != 0; break;
+        case CDISASM_X86_NAME_FCMOVNBE: take = !(flags & (XXEMUL_X86_FLAG_CF | XXEMUL_X86_FLAG_ZF)); break;
+        case CDISASM_X86_NAME_FCMOVU: take = (flags & XXEMUL_X86_FLAG_PF) != 0; break;
+        default: take = !(flags & XXEMUL_X86_FLAG_PF); break;
+    }
+    emulator->x87_status &= UINT16_C(0xfdff);
+    if (((emulator->x87_tags >> (top * 2u)) & 3u) == 3u || ((emulator->x87_tags >> (source * 2u)) & 3u) == 3u) {
+        emulator->x87_status |= 0x0041u; /* IE and stack fault */
+        if (!(emulator->x87_control & 1u)) {
+            emulator->x87_status |= 0x8080u;
+            return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        }
+        if (!take) return XXEMUL_STATUS_OK;
+        memcpy(emulator->x87_raw[top], indefinite, sizeof(indefinite));
+        emulator->x87_tags = (uint16_t)((emulator->x87_tags & ~(3u << (top * 2u))) | 2u << (top * 2u));
+    } else {
+        if (!take) return XXEMUL_STATUS_OK;
+        if (source != top) memcpy(emulator->x87_raw[top], emulator->x87_raw[source], sizeof(emulator->x87_raw[top]));
+        emulator->x87_tags = (uint16_t)((emulator->x87_tags & ~(3u << (top * 2u))) | ((emulator->x87_tags >> (source * 2u)) & 3u) << (top * 2u));
+    }
+    emulator->x87_depth = 0u; /* the numeric cache is rebuilt when it is needed */
+    return XXEMUL_STATUS_OK;
+}
+
 static xxemul_status xxemul_x87_fbstp(xxemul *emulator, const cdisasm_x86_instruction *instruction, uint64_t next_ip,
                                       uint32_t *page_fault_error)
 {
@@ -5797,6 +5860,22 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_FUCOMPP:
         case CDISASM_X86_NAME_FCOMPP:
             status = xxemul_x87_compare_stack(emulator, instruction);
+            break;
+        case CDISASM_X86_NAME_FCOMI:
+        case CDISASM_X86_NAME_FCOMIP:
+        case CDISASM_X86_NAME_FUCOMI:
+        case CDISASM_X86_NAME_FUCOMIP:
+            status = xxemul_x87_compare_flags(emulator, instruction);
+            break;
+        case CDISASM_X86_NAME_FCMOVB:
+        case CDISASM_X86_NAME_FCMOVNB:
+        case CDISASM_X86_NAME_FCMOVE:
+        case CDISASM_X86_NAME_FCMOVNE:
+        case CDISASM_X86_NAME_FCMOVBE:
+        case CDISASM_X86_NAME_FCMOVNBE:
+        case CDISASM_X86_NAME_FCMOVU:
+        case CDISASM_X86_NAME_FCMOVNU:
+            status = xxemul_x87_conditional_move(emulator, instruction);
             break;
         case CDISASM_X86_NAME_FCOM:
         case CDISASM_X86_NAME_FCOMP: {

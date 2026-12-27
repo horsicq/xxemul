@@ -149,6 +149,11 @@ XXEMUL_API size_t xxemul_elf_primary_save_cursor(const xxemul *emulator, void *b
 XXEMUL_API xxemul_status xxemul_elf_primary_check_cursor(const xxemul *emulator, const void *buffer, size_t size);
 XXEMUL_API xxemul_status xxemul_elf_primary_load_cursor(xxemul *emulator, const void *buffer, size_t size);
 
+/** Whether an ELF program is made for NetBSD: 0 no, 1 yes and it needs the
+ * dynamic linker of the system, 2 yes and it is static. The start of the file
+ * (its headers and notes) is enough. */
+XXEMUL_API int xxemul_elf_netbsd(const uint8_t *image, size_t size);
+
 #ifdef __cplusplus
 }
 #endif

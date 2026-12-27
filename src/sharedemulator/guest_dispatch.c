@@ -11,6 +11,9 @@
 #include "guest_backend.h"
 #include "guest_machine.h"
 #include "guest_mounts.h"
+#ifdef CX_UNIVERSAL_HAS_NETBSD
+#include <xxemul/xxemul_elf.h>
+#endif
 
 #ifdef CX_UNIVERSAL_HAS_ATARI
 #include <xxemul/xxemul_atarist.h>
@@ -40,6 +43,9 @@ CX_DECL_BACKEND(linux)
 #endif
 #ifdef CX_UNIVERSAL_HAS_FREEBSD
 CX_DECL_BACKEND(freebsd)
+#endif
+#ifdef CX_UNIVERSAL_HAS_NETBSD
+CX_DECL_BACKEND(netbsd)
 #endif
 #ifdef CX_UNIVERSAL_HAS_OS2
 CX_DECL_BACKEND(os2)
@@ -77,6 +83,9 @@ static const guest_backend *const *cx_universal_backends(size_t *count)
 #endif
 #ifdef CX_UNIVERSAL_HAS_FREEBSD
         list[n++] = freebsd_backend();
+#endif
+#ifdef CX_UNIVERSAL_HAS_NETBSD
+        list[n++] = netbsd_backend();
 #endif
 #ifdef CX_UNIVERSAL_HAS_OS2
         list[n++] = os2_backend();
@@ -122,6 +131,20 @@ static int freebsd_linker(FILE *f, const uint8_t *head)
                fread(text, 1, sizeof(text) - 1u, f) == sizeof(text) - 1u && !memcmp(text, name, sizeof(text) - 1u);
     }
     return 0;
+}
+
+/* A NetBSD program: a note or the name of its dynamic linker tells it. */
+static int netbsd_program(FILE *f)
+{
+    int kind = 0;
+#ifdef CX_UNIVERSAL_HAS_NETBSD
+    uint8_t *head = malloc(65536u);
+    if (head && fseek(f, 0, SEEK_SET) == 0) kind = xxemul_elf_netbsd(head, fread(head, 1, 65536u, f));
+    free(head);
+#else
+    (void)f;
+#endif
+    return kind;
 }
 
 /* An Atari ST program, floppy disk or TOS ROM. Any FAT floppy image looks like a
@@ -173,8 +196,10 @@ static const char *sniff_format(const char *path)
         }
     } else if (got >= 8 && !memcmp(head, "\177ELF", 4)) {
         /* EI_OSABI 9 (ELFOSABI_FREEBSD) or FreeBSD's dynamic linker routes to the
-         * FreeBSD backend; everything else is treated as Linux ELF. */
+         * FreeBSD backend, a NetBSD note or linker to the NetBSD one; everything
+         * else is treated as Linux ELF. */
         if ((head[4] == 1 || head[4] == 2) && (head[7] == 9 || (got == sizeof(head) && head[7] == 0 && freebsd_linker(f, head)))) result = "elf-freebsd";
+        else if (netbsd_program(f)) result = "elf-netbsd";
         else result = (head[4] == 2) ? "elf64" : "elf32";
     } else if (got >= 8 && !memcmp(head, "dex\n", 4)) {
         result = "dex";
@@ -282,6 +307,11 @@ guest_machine *guest_open(const guest_options *options, guest_output output,
     machine->vt = vt;
     machine->backend = backend;
     return machine;
+}
+
+int guest_raw_line_feed(const guest_machine *machine)
+{
+    return !strcmp(machine->vt->name, "dos") || !strcmp(machine->vt->name, "cpm");
 }
 
 void guest_close(guest_machine *machine)

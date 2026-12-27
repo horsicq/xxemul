@@ -127,14 +127,15 @@ typedef struct freebsd_listing {
     linux_file *file;
     uint64_t parent; /* inode number base */
     int failed;
+    int netbsd;
 } freebsd_listing;
 
-/* Append one struct dirent of FreeBSD 12. */
+/* Append one struct dirent of FreeBSD 12, or of NetBSD. */
 static void freebsd_add_entry(void *context, const char *name, int directory)
 {
     freebsd_listing *listing = (freebsd_listing *)context;
     linux_file *file = listing->file;
-    size_t length = strlen(name), record = (24u + length + 1u + 7u) & ~(size_t)7;
+    size_t length = strlen(name), record = ((listing->netbsd ? 13u : 24u) + length + 1u + 7u) & ~(size_t)7;
     uint64_t inode = listing->parent, next;
     uint8_t *p;
     const size_t at = file->size;
@@ -152,6 +153,15 @@ static void freebsd_add_entry(void *context, const char *name, int directory)
     }
     p = file->data + at;
     next = at + record;
+    if (listing->netbsd) {
+        for (i = 0; i < 8u; ++i) p[i] = (uint8_t)(inode >> (i * 8u));
+        p[8] = (uint8_t)record;
+        p[9] = (uint8_t)(record >> 8);
+        p[10] = (uint8_t)length;
+        p[12] = directory ? 4u : 8u;
+        memcpy(p + 13, name, length);
+        return;
+    }
     for (i = 0; i < 8u; ++i) {
         p[i] = (uint8_t)(inode >> (i * 8u));
         p[8u + i] = (uint8_t)(next >> (i * 8u));
@@ -171,6 +181,7 @@ static uint64_t freebsd_open_directory(xxemul_linux_process *process, const char
     if (file == NULL) return fd;
     memset(&listing, 0, sizeof(listing));
     file->directory = 1;
+    listing.netbsd = process->netbsd;
     file->writable = 0;
     if (!freebsd_full_path(process, NULL, guest, file->guest_path, sizeof(file->guest_path))) return linux_open_failed(process, (int)fd, 36);
     snprintf(file->host_path, sizeof(file->host_path), "%s", host);
@@ -187,16 +198,17 @@ static uint64_t freebsd_open_directory(xxemul_linux_process *process, const char
 static uint64_t freebsd_getdirentries(xxemul_linux_process *process, int fd, uint64_t address, uint64_t count, uint64_t base)
 {
     linux_file *file = linux_fd(process, fd);
+    const unsigned smallest = process->netbsd ? 16u : 24u, at_record = process->netbsd ? 8u : 16u;
     size_t at, length = 0;
     if (file == NULL || !file->open) return linux_error(LINUX_EBADF);
     if (!file->directory) return linux_error(LINUX_EINVAL);
     if (base && !linux_guest_store(process, base, 8u, file->offset)) return linux_error(LINUX_EFAULT);
     if (file->offset >= file->size) return 0;
     at = (size_t)file->offset;
-    while (at + length + 24u <= file->size) {
+    while (at + length + smallest <= file->size) {
         const uint8_t *p = file->data + at + length;
-        const size_t record = p[16] | (size_t)p[17] << 8;
-        if (record < 24u || length + record > count || at + length + record > file->size) break;
+        const size_t record = p[at_record] | (size_t)p[at_record + 1u] << 8;
+        if (record < smallest || length + record > count || at + length + record > file->size) break;
         length += record;
     }
     if (!length) return linux_error(LINUX_EINVAL);

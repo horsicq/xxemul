@@ -2163,6 +2163,9 @@ xxemul_status xxemul_run(xxemul *emulator, uint64_t instruction_limit, uint64_t 
     if (emulator == NULL || instruction_limit == 0) {
         return XXEMUL_STATUS_INVALID_ARGUMENT;
     }
+#if XXEMUL_ENABLE_ELF
+    if (emulator->linux_process) xxemul_linux_tick(emulator->linux_process);
+#endif
     while (executed < instruction_limit) {
 #if XXEMUL_ENABLE_Z80
         if (emulator->arch == XXEMUL_ARCH_Z80) {

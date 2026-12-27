@@ -249,7 +249,7 @@ xxemul_status xxemul_linux_state_prepare(xxemul *emulator, const uint8_t *data, 
     self_hash = xxemul_state_get_u64(&cursor);
     if (cursor.failed) goto failed;
     if (live->exec_successor || process->exec_successor || !process->is_64 != !live->is_64 || !process->big_endian != !live->big_endian ||
-        !process->freebsd != !live->freebsd || self_size != (uint64_t)live->self_size ||
+        !process->freebsd != !live->freebsd || !process->netbsd != !live->netbsd || self_size != (uint64_t)live->self_size ||
         self_hash != linux_state_hash(live->self_data, live->self_size)) {
         xxemul_state_message(error, error_size, "The state file was saved from another program than the one loaded now");
         status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
@@ -261,6 +261,7 @@ xxemul_status xxemul_linux_state_prepare(xxemul *emulator, const uint8_t *data, 
     LINUX_STATE_TERMINATE(process->exec_path);
     LINUX_STATE_TERMINATE(process->self_path);
     LINUX_STATE_TERMINATE(process->workdir);
+    LINUX_STATE_TERMINATE(process->cwd);
     LINUX_STATE_TERMINATE(process->image_prefix);
     LINUX_STATE_TERMINATE(process->image_path);
     if (process->thread_current >= BSD_MAX_THREADS || process->auxv_size > sizeof(process->auxv_data) ||
@@ -277,6 +278,7 @@ xxemul_status xxemul_linux_state_prepare(xxemul *emulator, const uint8_t *data, 
             continue;
         }
         LINUX_STATE_TERMINATE(file->host_path);
+        LINUX_STATE_TERMINATE(file->guest_path);
         if (file->size > LINUX_MAX_FILE || file->refs < 0 || file->refs > LINUX_MAX_FDS || file->comm_port < -1 || file->comm_port > 3 ||
             (file->image_backed && !process->image_path[0]))
             goto failed;

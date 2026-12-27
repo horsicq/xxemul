@@ -482,6 +482,8 @@ XXEMUL_API xxemul *xxemul_create_dos_file_at(xxemul_dos_format format, const cha
  * ELF OSABI 9 selects FreeBSD services for i386, amd64, ARM EABI5 and
  * AArch64. Both static ET_EXEC and self-contained DF_1_PIE programs are
  * supported. FreeBSD interpreters, dependencies and legacy branding fail.
+ * NetBSD programs (10 and 11) for i386 and amd64 are known by their note or by
+ * their dynamic linker, which xxemul_linux_set_root supplies.
  * Mach-O starts at LC_MAIN with modeled Darwin libc/stdio/libc++ imports and
  * guest instruction execution. Its bounded filesystem bridge uses working_directory;
  * it does not run dyld, arbitrary host libraries, or host subprocesses. */
@@ -769,8 +771,8 @@ XXEMUL_API xxemul_status xxemul_linux_mount_image(xxemul *emulator, const char *
 /* Expose a host folder at a guest path prefix such as "/mnt/d" (Linux and
  * FreeBSD guests). Call after the process has been started. */
 XXEMUL_API xxemul_status xxemul_linux_mount_directory(xxemul *emulator, const char *prefix, const char *host_directory);
-/* The host folder with the system files of a dynamically linked FreeBSD program,
- * laid out as on the system: libexec/ld-elf.so.1, lib/libc.so.7, ... The guest
+/* The host folder with the system files of a dynamically linked FreeBSD or
+ * NetBSD program, laid out as on the system: libexec/ld-elf.so.1, lib/libc.so.7, ... The guest
  * sees it as "/". Call before the process is started. */
 XXEMUL_API xxemul_status xxemul_linux_set_root(xxemul *emulator, const char *host_directory);
 /* As above, for the Darwin/macOS (Mach-O) guest. Call after the process starts. */
