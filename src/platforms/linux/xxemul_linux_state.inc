@@ -6,7 +6,6 @@
  *   u32   sizeof(xxemul_linux_process)
  *   raw   the process with every pointer and host switch zeroed: the ABI flags,
  *         exit/exec record, brk and mmap cursors, TLS bases, paths, auxv, the
- *         open file descriptions (flags, size, offset, serial port, path), the
  *         descriptor table, the mapping table, syscall statistics and the
  *         mount point of the FAT image (prefix, host path, access)
  *   u64   size of the program image (self_data), u64 its FNV-1a hash. The image
@@ -14,7 +13,8 @@
  *         the same ELF, whose image, loader graph and symbol table stay live
  *   exec_argc strings, then exec_envc strings (the pending execve vectors)
  *   u8    an execve image is owned; then u64 size and the bytes
- *   per used file description, in index order: u64 size and the content
+ *   per file description, in index order: u8 in use, and then the raw structure
+ *         (flags, size, offset, serial port, path), u64 size and the content
  *   per used mapping, in index order: a bitmap with one bit per 4 KiB page
  *         (1 = stored), then the stored pages; absent pages are all zero
  *   u32   size of the ELF loader cursor (0 without a primary ET_DYN image) and
@@ -63,10 +63,9 @@ static void linux_state_clear_pointers(xxemul_linux_process *process)
     process->exec_owned_image = NULL;
     process->self_data = NULL;
     process->fast_memory = NULL;
-    for (index = 0u; index < LINUX_MAX_FDS; ++index) {
-        process->files[index].image = NULL;
-        process->files[index].data = NULL;
-    }
+    process->files = NULL;
+    process->family = NULL;
+    process->vfork_child = process->vfork_parent = NULL;
     for (index = 0u; index < LINUX_MAX_MAPS; ++index) process->maps[index].data = NULL;
     process->output = NULL;
     process->output_context = NULL;
@@ -132,6 +131,10 @@ xxemul_status xxemul_linux_state_save(xxemul *emulator, xxemul_state_buffer *out
                              "Save state is not supported after the guest replaced its program with execve");
         return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
     }
+    if (process->family && (process->family->count > 1u || process->family->zombies)) {
+        xxemul_state_message(error, error_size, "Save state is not supported while the guest has more than one process");
+        return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    }
     if (process->image && !process->image_path[0]) {
         xxemul_state_message(error, error_size, "The path of the mounted disk image is too long to record in a state");
         return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
@@ -143,8 +146,6 @@ xxemul_status xxemul_linux_state_save(xxemul *emulator, xxemul_state_buffer *out
     }
     memcpy(copy, process, sizeof(*copy));
     linux_state_clear_pointers(copy);
-    /* The allocation size of a description is a host detail. */
-    for (index = 0u; index < LINUX_MAX_FDS; ++index) copy->files[index].capacity = copy->files[index].size;
     if (!process->image) {
         copy->image_writable = 0;
         memset(copy->image_prefix, 0, sizeof(copy->image_prefix));
@@ -163,9 +164,16 @@ xxemul_status xxemul_linux_state_save(xxemul *emulator, xxemul_state_buffer *out
         xxemul_state_put_u64(out, (uint64_t)process->exec_owned_size);
         xxemul_state_put(out, process->exec_owned_image, process->exec_owned_size);
     }
-    for (index = 3u; index < LINUX_MAX_FDS; ++index) {
+    for (index = 3u; index < LINUX_MAX_FILES; ++index) {
         const linux_file *file = &process->files[index];
+        linux_file plain;
+        xxemul_state_put_u8(out, file->used != 0);
         if (!file->used) continue;
+        memcpy(&plain, file, sizeof(plain));
+        plain.image = NULL;
+        plain.data = NULL;
+        plain.capacity = plain.size; /* the allocation is a host detail */
+        xxemul_state_put(out, &plain, sizeof(plain));
         xxemul_state_put_u64(out, (uint64_t)file->size);
         xxemul_state_put(out, file->data, file->size);
     }
@@ -188,7 +196,8 @@ void xxemul_linux_state_discard(void *opaque)
     if (!prepared) return;
     process = prepared->process;
     if (process) {
-        for (index = 0u; index < LINUX_MAX_FDS; ++index) free(process->files[index].data);
+        for (index = 0u; process->files && index < LINUX_MAX_FILES; ++index) free(process->files[index].data);
+        free(process->files);
         for (index = 0u; index < LINUX_MAX_MAPS; ++index) free(process->maps[index].data);
         for (index = 0u; index < LINUX_MAX_EXEC_STRINGS; ++index) {
             free(process->exec_argv[index]);
@@ -266,24 +275,13 @@ xxemul_status xxemul_linux_state_prepare(xxemul *emulator, const uint8_t *data, 
     LINUX_STATE_TERMINATE(process->image_path);
     if (process->thread_current >= BSD_MAX_THREADS || process->auxv_size > sizeof(process->auxv_data) ||
         process->first_syscall_count > sizeof(process->first_syscalls) / sizeof(process->first_syscalls[0]) ||
-        (process->exec_fd != -1 && (process->exec_fd < 3 || process->exec_fd >= LINUX_MAX_FDS || !process->files[process->exec_fd].used)))
+        (process->exec_fd != -1 && (process->exec_fd < 3 || process->exec_fd >= LINUX_MAX_FILES)))
         goto failed;
-    for (index = 0u; index < LINUX_MAX_FDS; ++index) {
-        linux_file *file = &process->files[index];
-        int target = process->fd_table[index];
-        if (target < -1 || target >= LINUX_MAX_FDS || (target >= 3 && !process->files[target].used)) goto failed;
-        if (!file->used || index < 3u) {
-            if (file->used) goto failed;
-            memset(file, 0, sizeof(*file)); /* a free slot is all zeros */
-            continue;
-        }
-        LINUX_STATE_TERMINATE(file->host_path);
-        LINUX_STATE_TERMINATE(file->guest_path);
-        if (file->size > LINUX_MAX_FILE || file->refs < 0 || file->refs > LINUX_MAX_FDS || file->comm_port < -1 || file->comm_port > 3 ||
-            (file->image_backed && !process->image_path[0]))
-            goto failed;
-        file->capacity = 0u; /* until the content is allocated */
-    }
+    for (index = 0u; index < LINUX_MAX_FDS; ++index)
+        if (process->fd_table[index] < -1 || process->fd_table[index] >= LINUX_MAX_FILES) goto failed;
+    process->files = (linux_file *)calloc(LINUX_MAX_FILES, sizeof(*process->files));
+    if (!process->files) goto no_memory;
+    process->files[0].size = 3u;
     process->map_limit = LINUX_MAX_MAPS; /* a file is not trusted with it */
     for (index = 0u; index < LINUX_MAX_MAPS; ++index) {
         linux_map *map = &process->maps[index];
@@ -292,13 +290,13 @@ xxemul_status xxemul_linux_state_prepare(xxemul *emulator, const uint8_t *data, 
             continue;
         }
         if (!map->size || map->size > (process->freebsd ? FREEBSD_MAX_MAP : LINUX_MAX_MAP) || (map->size & (LINUX_PAGE - 1u)) != 0u || map->base > UINT64_MAX - map->size ||
-            map->fd < -1 || map->fd >= LINUX_MAX_FDS)
+            map->fd < -1 || map->fd >= LINUX_MAX_FILES)
             goto failed;
     }
 
     /* 3. Owned buffers. */
     for (index = 0u; index < process->exec_argc + process->exec_envc; ++index) {
-        char *text = xxemul_state_get_string(&cursor, 4096u, NULL);
+        char *text = xxemul_state_get_string(&cursor, 32768u, NULL);
         if (!text) goto failed; /* a bad length, or no memory */
         if (index < process->exec_argc) process->exec_argv[index] = text;
         else process->exec_envp[index - process->exec_argc] = text;
@@ -316,11 +314,24 @@ xxemul_status xxemul_linux_state_prepare(xxemul *emulator, const uint8_t *data, 
         if (cursor.failed) goto failed;
         process->exec_owned_size = 0u;
     }
-    for (index = 3u; index < LINUX_MAX_FDS; ++index) {
+    for (index = 3u; index < LINUX_MAX_FILES; ++index) {
         linux_file *file = &process->files[index];
         uint64_t stored;
         const uint8_t *bytes;
-        if (!file->used) continue;
+        if (!xxemul_state_get_u8(&cursor)) continue; /* a free slot is all zeros */
+        bytes = xxemul_state_take(&cursor, sizeof(*file));
+        if (!bytes) goto failed;
+        memcpy(file, bytes, sizeof(*file));
+        file->image = NULL;
+        file->data = NULL;
+        file->capacity = 0u; /* until the content is allocated */
+        LINUX_STATE_TERMINATE(file->host_path);
+        LINUX_STATE_TERMINATE(file->guest_path);
+        if (!file->used || file->size > LINUX_MAX_FILE || file->refs < 0 || file->refs > LINUX_MAX_FDS || file->comm_port < -1 || file->comm_port > 3 ||
+            file->pipe < 0 || file->pipe > BSD_PIPE_WRITE || (file->pipe > 1 && (file->peer < -1 || file->peer >= LINUX_MAX_FILES)) ||
+            (file->pipe == BSD_PIPE_READ && file->offset > file->size) || (file->image_backed && !process->image_path[0]))
+            goto failed;
+        process->files[0].size = index + 1u;
         stored = xxemul_state_get_u64(&cursor);
         if (cursor.failed || stored != (uint64_t)file->size) goto failed;
         bytes = xxemul_state_take(&cursor, file->size);
@@ -330,6 +341,15 @@ xxemul_status xxemul_linux_state_prepare(xxemul *emulator, const uint8_t *data, 
         if (!file->data) goto no_memory;
         memcpy(file->data, bytes, file->size);
         file->capacity = file->size;
+    }
+    for (index = 0u; index < LINUX_MAX_FDS; ++index)
+        if (process->fd_table[index] >= 3 && !process->files[process->fd_table[index]].used) goto failed;
+    if (process->exec_fd >= 0 && !process->files[process->exec_fd].used) goto failed;
+    for (index = 3u; index < LINUX_MAX_FILES; ++index) { /* the two ends of a pipe belong together */
+        const linux_file *file = &process->files[index], *other;
+        if (file->pipe <= 1 || file->peer < 0) continue;
+        other = &process->files[file->peer];
+        if (file->peer < 3 || other->peer != (int)index || other->pipe != (file->pipe == BSD_PIPE_READ ? BSD_PIPE_WRITE : BSD_PIPE_READ)) goto failed;
     }
     for (index = 0u; index < LINUX_MAX_MAPS; ++index) {
         linux_map *map = &process->maps[index];
@@ -376,7 +396,7 @@ xxemul_status xxemul_linux_state_prepare(xxemul *emulator, const uint8_t *data, 
                 goto failed;
             }
         }
-        for (index = 3u; index < LINUX_MAX_FDS; ++index)
+        for (index = 3u; index < LINUX_MAX_FILES; ++index)
             if (process->files[index].used && process->files[index].image_backed) process->files[index].image = process->image;
     } else {
         process->image_writable = 0;
@@ -403,12 +423,14 @@ void xxemul_linux_state_commit(xxemul *emulator, void *opaque)
     xxemul_linux_process *live = emulator->linux_process;
     size_t index;
 
+    bsd_family_alone(live);
     /* The replaced process gives up its buffers. Its dirty files reach their
      * host paths or the image first, as at any other end of a process. */
-    for (index = 3u; index < LINUX_MAX_FDS; ++index) {
+    for (index = 3u; index < LINUX_MAX_FILES; ++index) {
         linux_file_save(&live->files[index]);
         free(live->files[index].data);
     }
+    free(live->files);
     for (index = 0u; index < LINUX_MAX_MAPS; ++index) free(live->maps[index].data);
     for (index = 0u; index < live->exec_argc; ++index) free(live->exec_argv[index]);
     for (index = 0u; index < live->exec_envc; ++index) free(live->exec_envp[index]);
@@ -418,6 +440,7 @@ void xxemul_linux_state_commit(xxemul *emulator, void *opaque)
 
     /* Pointer fix-up: host-owned members stay those of the live process. */
     process->emulator = emulator;
+    process->family = live->family;
     process->self_data = live->self_data;
     process->self_size = live->self_size;
     process->mounts = live->mounts; /* the folders of this run */

@@ -2435,7 +2435,7 @@ xxemul_status xxemul_elf_primary_start(xxemul *emulator)
     xxemul_elf_shared *module = emulator->elf_primary;
     uint64_t sp = primary_sp(emulator), argc;
     if (!module || module->primary_stage) return XXEMUL_STATUS_INVALID_ARGUMENT;
-    if (sp < module->info.stack_address + 0x100u || !primary_word(module, sp, &argc) || argc > 128u || sp > UINT64_MAX - (argc + 3u) * module->width)
+    if (sp < module->info.stack_address + 0x100u || !primary_word(module, sp, &argc) || argc > 1024u || sp > UINT64_MAX - (argc + 3u) * module->width)
         return primary_fail(module, XXEMUL_STATUS_INVALID_IMAGE, "invalid primary ELF initial process stack");
     module->primary_argc = argc;
     module->primary_argv = sp + module->width;
@@ -2576,6 +2576,12 @@ static xxemul_status primary_call(xxemul_elf_shared *module, uint64_t target)
     emulator->x86.gpr[XXEMUL_X86_RSP] = sp;
     emulator->x86.ip = target;
     return XXEMUL_STATUS_OK;
+}
+
+/* The machine has another address now. */
+void xxemul_elf_primary_moved(xxemul *emulator)
+{
+    if (emulator->elf_primary != NULL) emulator->elf_primary->emulator = emulator;
 }
 
 /* Whether xxemul_elf_primary_try_step() has nothing left to do. */

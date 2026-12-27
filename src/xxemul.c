@@ -2159,6 +2159,16 @@ static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info,
 
 xxemul_status xxemul_run(xxemul *emulator, uint64_t instruction_limit, uint64_t *instructions_executed)
 {
+#if XXEMUL_ENABLE_ELF
+    if (emulator != NULL && instruction_limit != 0 && xxemul_linux_in_family(emulator->linux_process))
+        return xxemul_linux_run_family(emulator, instruction_limit, instructions_executed);
+#endif
+    return xxemul_run_alone(emulator, instruction_limit, instructions_executed);
+}
+
+/* One machine; a NetBSD or OpenBSD program may have several. */
+xxemul_status xxemul_run_alone(xxemul *emulator, uint64_t instruction_limit, uint64_t *instructions_executed)
+{
     uint64_t executed = UINT64_C(0);
     xxemul_step_info info;
     xxemul_status status;
@@ -2622,3 +2632,65 @@ const char *xxemul_symbol_qualified_name(const xxemul *emulator, uint64_t addres
 
 /* Machine save-state (xxemul_save_state / xxemul_load_state). */
 #include "xxemul_state.inc"
+
+/* fork: a machine with a copy of the memory. The process is the caller's to add. */
+xxemul *xxemul_clone_machine(const xxemul *emulator)
+{
+    xxemul *copy = xx_mem_alloc(sizeof(*copy));
+    if (copy == NULL) return NULL;
+    memcpy(copy, emulator, sizeof(*copy));
+    xxemul_state_clear_host_fields(copy);
+    copy->in_step = 0;
+    copy->dos_context_transfer = 0;
+    copy->output_callback = emulator->output_callback;
+    copy->output_context = emulator->output_context;
+    copy->stream_output = emulator->stream_output;
+    copy->stream_output_context = emulator->stream_output_context;
+    copy->memory_hook = emulator->memory_hook;
+    copy->memory_hook_context = emulator->memory_hook_context;
+    copy->debug_traps = emulator->debug_traps;
+    copy->console_mode = emulator->console_mode;
+    if (emulator->region_data != NULL) {
+        copy->region_data = xx_mem_alloc(emulator->region_size ? emulator->region_size : 1u);
+        if (copy->region_data == NULL) goto failed;
+        memcpy(copy->region_data, emulator->region_data, emulator->region_size);
+    }
+    if (emulator->linux_root != NULL) {
+        const size_t size = strlen(emulator->linux_root) + 1u;
+        copy->linux_root = (char *)malloc(size);
+        if (copy->linux_root == NULL) goto failed;
+        memcpy(copy->linux_root, emulator->linux_root, size);
+    }
+    return copy;
+failed:
+    xxemul_destroy(copy);
+    return NULL;
+}
+
+/* The memory was changed behind the processor's back. */
+void xxemul_forget_code(xxemul *emulator)
+{
+    xx_mem_free(emulator->x86_decode_cache);
+    emulator->x86_decode_cache = NULL;
+}
+
+/* exec: the new machine takes the address of the old one. */
+void xxemul_exchange_machines(xxemul *left, xxemul *right)
+{
+    uint8_t *a = (uint8_t *)left, *b = (uint8_t *)right, hold[4096];
+    xxemul_net *net;
+    size_t at;
+    for (at = 0; at < sizeof(*left); at += sizeof(hold)) {
+        const size_t part = sizeof(*left) - at < sizeof(hold) ? sizeof(*left) - at : sizeof(hold);
+        memcpy(hold, a + at, part);
+        memcpy(a + at, b + at, part);
+        memcpy(b + at, hold, part);
+    }
+    net = left->net; /* the network stays */
+    left->net = right->net;
+    right->net = net;
+#if XXEMUL_ENABLE_ELF
+    xxemul_elf_primary_moved(left);
+    xxemul_elf_primary_moved(right);
+#endif
+}

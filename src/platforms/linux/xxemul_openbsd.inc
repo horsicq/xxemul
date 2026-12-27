@@ -9,7 +9,7 @@
  * through kbind, and handlers that return through code the kernel provides.
  *
  * What only restricts a program (pledge, unveil, pinsyscalls, mimmutable) is
- * accepted and has no effect. There is one process: no fork, no wait. */
+ * accepted and has no effect. fork and wait are in xxemul_bsd_processes.inc. */
 
 #define OPENBSD_SIGNALS 33u
 #define OPENBSD_NEVER (UINT64_C(1) << 8 | UINT64_C(1) << 16) /* KILL and STOP are never blocked */
@@ -420,7 +420,8 @@ static uint64_t openbsd_sysctl(xxemul_linux_process *process, const uint64_t *ar
 static uint64_t openbsd_open(xxemul_linux_process *process, uint64_t directory, uint64_t path, uint64_t flags)
 {
     /* The low bits and DIRECTORY are FreeBSD's; locks and ASYNC change nothing. */
-    const uint64_t fd = freebsd_open(process, directory, path, flags & 0x20f8fu);
+    const uint64_t terminal = bsd_open_terminal(process, path);
+    const uint64_t fd = terminal ? terminal - 1u : freebsd_open(process, directory, path, flags & 0x20f8fu);
     if (fd < LINUX_MAX_FDS) process->fd_cloexec[fd] = (uint8_t)bsd_cloexec(process, flags);
     return fd;
 }
@@ -577,21 +578,21 @@ static uint64_t openbsd_realpath(xxemul_linux_process *process, uint64_t name, u
 /* ---- the calls ------------------------------------------------------------ */
 
 static const netbsd_call openbsd_calls[] = {
-    {1, 0, "w"}, {3, 0, "www"}, {4, 0, "www"}, {5, 0, "www"}, {6, 0, "w"}, {7, 0, "ww"}, {8, 0, "ww"}, {9, 0, ""}, {10, 10, "w"}, {11, 0, ""},
+    {1, 0, "w"}, {2, 0, ""}, {3, 0, "www"}, {4, 0, "www"}, {5, 0, "www"}, {6, 0, "w"}, {7, 0, "ww"}, {8, 0, "ww"}, {9, 0, ""}, {10, 10, "w"}, {11, 0, "wwww"},
     {12, 12, "w"}, {13, 13, "w"}, {14, 0, ""}, {15, 15, "ww"}, {16, 16, "www"}, {17, 0, ""}, {18, 0, ""}, {19, 0, "ww"}, {20, 0, ""}, {23, 0, ""},
     {24, 24, ""}, {25, 25, ""}, {29, 0, "wwwwww"}, {30, 0, "www"}, {31, 0, "www"}, {32, 0, "www"}, {33, 33, "ww"}, {34, 0, ""}, {35, 0, ""}, {36, 0, ""},
-    {38, 0, "ww"}, {39, 39, ""}, {40, 0, "ww"}, {41, 41, "w"}, {42, 0, "wwww"}, {43, 43, ""}, {46, 0, "www"}, {47, 47, ""}, {48, 0, "ww"}, {49, 0, "wwwwwq"},
+    {38, 0, "ww"}, {39, 0, ""}, {40, 0, "ww"}, {41, 41, "w"}, {42, 0, "wwww"}, {43, 43, ""}, {46, 0, "www"}, {47, 47, ""}, {48, 0, "ww"}, {49, 0, "wwwwwq"},
     {52, 0, ""}, {53, 0, "ww"}, {54, 0, "www"}, {57, 0, ""}, {58, 58, "www"}, {59, 0, "www"}, {60, 60, "w"}, {62, 0, "wwww"}, {63, 0, "ww"}, {64, 0, "ww"},
-    {67, 0, "ww"}, {69, 0, "www"}, {70, 0, "ww"}, {71, 0, "wwwww"}, {72, 0, "wwwwww"}, {73, 0, "ww"}, {74, 0, "www"}, {75, 75, "www"}, {76, 138, "ww"},
-    {77, 206, "ww"}, {78, 0, "wwwwwq"}, {79, 0, "ww"}, {80, 0, ""}, {81, 0, ""}, {82, 0, ""}, {83, 0, "wwwww"}, {84, 547, "wwww"}, {85, 546, "ww"}, {86, 0, "wwq"},
+    {66, 0, ""}, {67, 0, "ww"}, {69, 0, "www"}, {70, 0, "ww"}, {71, 0, "wwwww"}, {72, 0, "wwwwww"}, {73, 0, "ww"}, {74, 0, "www"}, {75, 75, "www"}, {76, 138, "ww"},
+    {77, 206, "ww"}, {78, 0, "wwwwwq"}, {79, 0, "ww"}, {80, 0, ""}, {81, 0, ""}, {82, 0, "ww"}, {83, 0, "wwwww"}, {84, 547, "wwww"}, {85, 546, "ww"}, {86, 0, "wwq"},
     {87, 0, "ww"}, {89, 0, "ww"}, {90, 90, "ww"}, {91, 240, "ww"}, {92, 0, "www"}, {93, 0, "wwww"}, {94, 0, "wwwww"}, {95, 95, "w"}, {96, 0, ""}, {97, 0, "www"},
     {98, 0, "www"}, {99, 0, "www"}, {100, 0, ""}, {101, 542, "ww"}, {102, 0, "www"}, {103, 0, "w"}, {104, 0, "www"}, {105, 0, "wwwww"}, {106, 0, "ww"}, {107, 0, ""},
     {108, 0, ""}, {109, 0, "wwww"}, {110, 0, "wwwwww"}, {111, 0, "w"}, {112, 0, ""}, {114, 0, ""}, {115, 0, "ww"}, {118, 0, "wwwww"}, {119, 0, "www"},
-    {120, 120, "www"}, {121, 0, "www"}, {122, 37, "ww"}, {123, 123, "www"}, {124, 124, "ww"}, {125, 0, "www"}, {126, 0, ""}, {127, 0, ""}, {128, 128, "ww"}, {131, 0, ""},
+    {120, 120, "www"}, {121, 0, "www"}, {122, 0, "ww"}, {123, 123, "www"}, {124, 124, "ww"}, {125, 0, "www"}, {126, 0, ""}, {127, 0, ""}, {128, 128, "ww"}, {131, 0, ""},
     {132, 0, ""}, {133, 0, "wwwwww"}, {134, 0, "ww"}, {136, 136, "ww"}, {137, 137, "w"}, {141, 0, "ww"}, {142, 0, "www"}, {143, 0, ""}, {147, 0, ""}, {158, 0, ""},
     {159, 0, ""}, {165, 0, "ww"}, {166, 0, "wqw"}, {167, 0, "wq"}, {168, 0, "wq"}, {169, 0, "wwwq"}, {170, 0, "wwwq"}, {171, 0, "wwwq"}, {172, 0, "wwwq"},
     {181, 0, ""}, {182, 0, ""}, {183, 0, ""}, {190, 0, "wwww"}, {191, 0, "ww"}, {192, 0, "ww"}, {194, 194, "ww"}, {195, 195, "ww"}, {202, 0, "wwwwww"}, {203, 203, "ww"},
-    {204, 204, "ww"}, {207, 0, ""}, {209, 0, ""}, {250, 250, "www"}, {252, 0, "www"}, {253, 253, ""}, {254, 16, "www"}, {255, 0, ""}, {256, 65, "www"},
+    {204, 204, "ww"}, {207, 0, "w"}, {209, 0, ""}, {250, 250, "www"}, {252, 0, "www"}, {253, 253, ""}, {254, 16, "www"}, {255, 0, "w"}, {256, 65, "www"},
     {263, 542, "w"}, {269, 0, ""}, {270, 0, ""}, {271, 0, ""}, {272, 0, ""}, {281, 0, "www"}, {282, 0, ""}, {283, 0, "www"}, {284, 0, ""}, {287, 509, "w"},
     {288, 53, "ww"}, {298, 331, ""}, {299, 0, ""}, {301, 0, "ww"}, {302, 0, "w"}, {303, 0, "www"}, {304, 0, "ww"}, {310, 0, ""}, {311, 0, ""}, {313, 489, "wwww"}, {314, 490, "wwww"},
     {315, 491, "wwwww"}, {317, 0, ""}, {318, 496, "www"}, {319, 0, ""}, {320, 0, ""}, {321, 0, "wwww"}, {322, 500, "wwww"}, {323, 501, "wwww"}, {324, 0, ""},
@@ -641,7 +642,7 @@ static uint64_t openbsd_dispatch(xxemul_linux_process *process, uint32_t number)
             cpu->halted = 1;
             return 0;
         case 3: return bsd_read(process, fd, args[1], args[2], 0);
-        case 4: return linux_write(process, fd, args[1], args[2]);
+        case 4: return bsd_write(process, fd, args[1], args[2], 0);
         case 5: case 125: return openbsd_open(process, here, args[0], args[1]); /* open, __pledge_open */
         case 321: return openbsd_open(process, args[0], args[1], args[2]);
         case 6: return linux_close(process, fd);
@@ -651,7 +652,7 @@ static uint64_t openbsd_dispatch(xxemul_linux_process *process, uint32_t number)
             return value <= 256u ? 0 : value;
         case 8: return openbsd_tfork(process, args[0], args[1]);
         case 9: case 14: case 57: case 132: case 317: case 319: case 320: case 324: return linux_error(95); /* links and special files */
-        case 11: return linux_error(10);                  /* wait4: ECHILD */
+        case 11: return bsd_wait4(process, args);
         case 17: return linux_error(LINUX_ENOMEM);        /* break */
         case 18:                                          /* getdtablecount */
             for (index = 0, value = 0; index < LINUX_MAX_FDS; ++index) value += process->fd_table[index] >= 0;
@@ -660,13 +661,27 @@ static uint64_t openbsd_dispatch(xxemul_linux_process *process, uint32_t number)
             uint8_t none[144] = {0};
             return linux_guest_write(process, args[1], none, wide ? 144u : 80u) ? 0 : linux_error(LINUX_EFAULT);
         }
-        case 20: case 81: case 147: case 207: case 255: return 1000; /* getpid, getpgrp, setsid, getpgid, getsid */
-        case 23: case 34: case 35: case 36: case 80: case 82: case 96: case 100: case 107: case 108: case 112: case 114: case 126: case 127: case 131: case 143:
+        case 2: return bsd_fork(process, 0);
+        case 66: return bsd_fork(process, 1);             /* vfork */
+        case 20: return process->pid;
+        case 39: return process->parent;
+        case 81: return process->group;
+        case 82: return bsd_setpgid(process, args[0], args[1]);
+        case 122: return bsd_kill(process, args[0], args[1]);
+        case 147: return bsd_setsid(process);
+        case 207: case 255: return bsd_group_of(process, args[0], number == 255);
+        case 23: case 34: case 35: case 36: case 80: case 96: case 100: case 107: case 108: case 112: case 114: case 126: case 127: case 131: case 143:
         case 158: case 159: case 181: case 182: case 183: case 209: case 271: case 272: case 282: case 284: case 310: case 311:
             return 0;                                     /* identities, file flags, sync, priorities, pledge, syslog, unveil, locks, names, pins, routing tables */
-        case 29: return linux_sys_recvfrom(process, fd, args[1], args[2], args[4], args[5]);
-        case 30: return linux_sys_accept(process, fd, args[1], args[2], 0);
-        case 93: return linux_sys_accept(process, fd, args[1], args[2], args[3] & 0x4000u ? 0x800u : 0u);
+        case 29:
+            bsd_socket_begin(process);
+            return bsd_socket_wait(process, fd, args[3], linux_sys_recvfrom(process, fd, args[1], args[2], args[4], args[5]));
+        case 30:
+            bsd_socket_begin(process);
+            return bsd_socket_wait(process, fd, 0, linux_sys_accept(process, fd, args[1], args[2], 0));
+        case 93:
+            bsd_socket_begin(process);
+            return bsd_socket_wait(process, fd, 0, linux_sys_accept(process, fd, args[1], args[2], args[3] & 0x4000u ? 0x800u : 0u));
         case 31: return linux_sys_getsockname(process, fd, args[1], args[2], 1);
         case 32: return linux_sys_getsockname(process, fd, args[1], args[2], 0);
         case 97: return linux_sys_socket(process, args[0], (args[1] & 0xfu) | (args[1] & 0x4000u ? 0x800u : 0u), args[2]);
@@ -711,10 +726,10 @@ static uint64_t openbsd_dispatch(xxemul_linux_process *process, uint32_t number)
         case 54:
             if (args[1] == UINT32_C(0x40047477) || args[1] == UINT32_C(0x80047476)) { /* TIOCGPGRP, TIOCSPGRP */
                 if (linux_stdio(process, fd) < 0 || !xxemul_console_interactive(cpu)) return linux_error(LINUX_ENOTTY);
-                return args[1] >> 31 || linux_guest_store(process, args[2], 4u, 1000u) ? 0 : linux_error(LINUX_EFAULT);
+                return bsd_foreground(process, (args[1] >> 31) != 0, args[2]);
             }
             return freebsd_ioctl(process, fd, args[1], args[2]);
-        case 59: return netbsd_execve(process);
+        case 59: return netbsd_execve(process, args[0], args[1], args[2]);
         case 62:                                          /* getfsstat: one file system */
             if (!args[0]) return 1;
             if (args[1] < (wide ? 568u : 564u)) return 0;
@@ -804,7 +819,7 @@ static uint64_t openbsd_dispatch(xxemul_linux_process *process, uint32_t number)
             if (value < LINUX_MAX_FDS) process->fd_cloexec[value] = (uint8_t)bsd_cloexec(process, args[2]);
             return value;
         case 115: return openbsd_realpath(process, args[0], args[1]);
-        case 121: return linux_writev(process, fd, args[1], args[2]);
+        case 121: return bsd_write(process, fd, args[1], args[2], 1);
         case 165:                                         /* sysarch: the thread pointers of i386 */
             if (wide || args[0] < 6u || args[0] > 9u) return linux_error(LINUX_EINVAL);
             base = args[0] < 8u ? &process->fs_base : &process->gs_base;
@@ -837,9 +852,12 @@ static uint64_t openbsd_dispatch(xxemul_linux_process *process, uint32_t number)
             return freebsd_path_limit(args[1] == 13u ? 12u : args[1] < 10u ? args[1] : 0u);
         case 202: return openbsd_sysctl(process, args);
         case 304:                                         /* __getcwd returns the length */
-            value = process->cwd[0] == '/' && strncmp(process->cwd, "//w", 3) ? strlen(process->cwd) + 1u : 2u;
+        {
+            char folder[1100];
+            value = bsd_folder(process, folder) + 1u;
             deadline = freebsd_extra(process, 326, args);
             return deadline ? deadline : value;
+        }
         case 325:                                         /* unlinkat: REMOVEDIR is another bit */
             memcpy(call, args, 2u * sizeof(call[0]));
             call[2] = args[2] & 8u ? 0x800u : 0u;

@@ -171,7 +171,7 @@
 #define WIN_MAX_INITTERM_DEPTH 8u
 #define WIN_MAX_BSEARCH_DEPTH 8u
 #define WIN_MAX_QSORT_DEPTH 8u
-#define WIN_MAX_QSORT_ELEMENTS 65536u
+#define WIN_MAX_QSORT_ELEMENTS WIN_MAX_IO
 
 #define WIN_REG_ROOTS 7u
 #define WIN_REG_KEYS 128u
@@ -433,28 +433,15 @@ typedef struct win_initterm_frame {
     uint32_t is_e; /* _initterm_e: a nonzero callback result stops the walk and is returned */
 } win_initterm_frame;
 
-enum {
-    WIN_QSORT_NEXT,
-    WIN_QSORT_SIFT,
-    WIN_QSORT_AFTER_LEFT,
-    WIN_QSORT_AFTER_RIGHT,
-    WIN_QSORT_CHECK
-};
-
+/* Larger pending ranges of a sort; the smaller one goes first, so log2(elements) are enough. */
+#define WIN_QSORT_PENDING 32u
 typedef struct win_qsort_frame {
-    uint64_t base;
-    uint64_t count;
-    uint64_t size;
-    uint64_t comparator;
-    uint64_t call_sp;
-    uint64_t return_address;
-    uint64_t build_start;
-    uint64_t heap_end;
-    uint64_t root;
-    uint64_t child;
-    uint64_t candidate;
-    uint8_t phase;
-    uint8_t building;
+    uint64_t base, size;
+    uint64_t comparator, call_sp, return_address;
+    int64_t low, high;        /* the range being sorted */
+    int64_t up, down, middle; /* places in it */
+    uint32_t pending_low[WIN_QSORT_PENDING], pending_high[WIN_QSORT_PENDING];
+    uint8_t pending, phase;
 } win_qsort_frame;
 
 typedef struct win_bsearch_frame {
@@ -20545,6 +20532,7 @@ static xxemul_status win_qsort_swap(xxemul_windows *process, const win_qsort_fra
     uint64_t offset;
     uint64_t left_address = frame->base + left * frame->size;
     uint64_t right_address = frame->base + right * frame->size;
+    if (left == right) return XXEMUL_STATUS_OK;
     for (offset = 0u; offset < frame->size;) {
         size_t chunk = (size_t)(frame->size - offset > sizeof(first) ? sizeof(first) : frame->size - offset);
         if (!win_read(process, left_address + offset, first, chunk) || !win_read(process, right_address + offset, second, chunk) ||
@@ -20586,79 +20574,7 @@ static xxemul_status win_qsort_compare(xxemul_windows *process, const win_qsort_
 
 #include "xxemul_windows_bsearch.inc"
 
-static xxemul_status win_qsort_continue(xxemul_windows *process, uint64_t current_ip, xxemul_step_info *info)
-{
-    win_qsort_frame *frame;
-    uint8_t word_size = (uint8_t)(win_word_size(process->emulator));
-    xxemul_status status;
-    uint64_t next_ip;
-    if (process->qsort_depth == 0u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    frame = &process->qsort_frames[process->qsort_depth - 1u];
-    for (;;) {
-        if (frame->phase == WIN_QSORT_NEXT) {
-            if (frame->building && frame->build_start != 0u) {
-                frame->root = --frame->build_start;
-                frame->phase = WIN_QSORT_SIFT;
-            } else {
-                frame->building = 0u;
-                if (frame->heap_end <= 1u) {
-                    next_ip = frame->return_address;
-                    process->emulator->x86.ip = next_ip;
-                    process->emulator->x86.gpr[XXEMUL_X86_RSP] = frame->call_sp + word_size;
-                    process->emulator->x86.gpr[XXEMUL_X86_RAX] = 0u;
-                    --process->qsort_depth;
-                    break;
-                }
-                --frame->heap_end;
-                status = win_qsort_swap(process, frame, 0u, frame->heap_end);
-                if (status != XXEMUL_STATUS_OK) return status;
-                frame->root = 0u;
-                frame->phase = WIN_QSORT_SIFT;
-            }
-        } else if (frame->phase == WIN_QSORT_SIFT) {
-            if (frame->heap_end < 2u || frame->root > (frame->heap_end - 2u) / 2u) {
-                frame->phase = WIN_QSORT_NEXT;
-                continue;
-            }
-            frame->child = frame->root * 2u + 1u;
-            frame->candidate = frame->root;
-            frame->phase = WIN_QSORT_AFTER_LEFT;
-            status = win_qsort_compare(process, frame, frame->candidate, frame->child);
-            if (status != XXEMUL_STATUS_OK) return status;
-            next_ip = frame->comparator;
-            break;
-        } else if (frame->phase == WIN_QSORT_AFTER_LEFT) {
-            if ((int32_t)process->emulator->x86.gpr[XXEMUL_X86_RAX] < 0) frame->candidate = frame->child;
-            if (frame->child + 1u < frame->heap_end) {
-                frame->phase = WIN_QSORT_AFTER_RIGHT;
-                status = win_qsort_compare(process, frame, frame->candidate, frame->child + 1u);
-                if (status != XXEMUL_STATUS_OK) return status;
-                next_ip = frame->comparator;
-                break;
-            }
-            frame->phase = WIN_QSORT_CHECK;
-        } else if (frame->phase == WIN_QSORT_AFTER_RIGHT) {
-            if ((int32_t)process->emulator->x86.gpr[XXEMUL_X86_RAX] < 0) frame->candidate = frame->child + 1u;
-            frame->phase = WIN_QSORT_CHECK;
-        } else if (frame->phase == WIN_QSORT_CHECK) {
-            if (frame->candidate == frame->root) {
-                frame->phase = WIN_QSORT_NEXT;
-            } else {
-                status = win_qsort_swap(process, frame, frame->root, frame->candidate);
-                if (status != XXEMUL_STATUS_OK) return status;
-                frame->root = frame->candidate;
-                frame->phase = WIN_QSORT_SIFT;
-            }
-        } else return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    }
-    if (info != NULL) {
-        info->address = current_ip;
-        info->next_address = next_ip;
-        info->size = 1u;
-        info->instruction_id = 0u;
-    }
-    return XXEMUL_STATUS_OK;
-}
+#include "xxemul_windows_qsort.inc"
 
 static int win_exception_api(xxemul_windows *process, const win_api *api, const uint64_t *arguments, uint64_t return_address, xxemul_step_info *info,
                              xxemul_status *status);
@@ -24557,14 +24473,11 @@ int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
         frame = &process->qsort_frames[process->qsort_depth++];
         memset(frame, 0, sizeof(*frame));
         frame->base = arguments[0];
-        frame->count = arguments[1];
         frame->size = arguments[2];
         frame->comparator = arguments[3];
         frame->call_sp = process->emulator->x86.gpr[XXEMUL_X86_RSP];
         frame->return_address = return_address;
-        frame->build_start = arguments[1] / 2u;
-        frame->heap_end = arguments[1];
-        frame->building = 1u;
+        frame->high = (int64_t)arguments[1] - 1;
         *status = win_qsort_continue(process, ip, info);
         return 1;
     }

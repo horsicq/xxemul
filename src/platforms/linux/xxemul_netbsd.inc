@@ -8,7 +8,7 @@
  * offsets, threads that start from a ucontext_t and wait by "parking", and
  * signal handlers that return through code of libc and setcontext(2).
  *
- * There is one process: fork, vfork, posix_spawn and wait are not there. */
+ * fork, posix_spawn and wait are in xxemul_bsd_processes.inc. */
 
 #define NETBSD_VERSION 1101000000u
 #define NETBSD_WAIT_CHANNEL(lid) ((uint64_t)(lid) | UINT64_C(1) << 40)
@@ -419,6 +419,7 @@ static int netbsd_file_ready(xxemul_linux_process *process, int fd, int writing)
     uint64_t data;
     if (file == NULL) return linux_stdio(process, fd) >= 0; /* reading the console waits for the keys itself */
     if (file->kqueue) return !writing && freebsd_kq_ready(process, process->fd_table[fd]);
+    if (file->pipe > 1) return bsd_pipe_ready(process, file, writing, &data);
     if (file->pipe && !writing && file->refs <= 1) return 1; /* the end of it */
     if (file->net_sock < 0 && file->comm_port < 0 && !file->pipe) return 1;
     memset(&event, 0, sizeof(event));
@@ -441,7 +442,7 @@ static uint64_t netbsd_wait_files(xxemul_linux_process *process, uint64_t deadli
         if (thread == self || !thread->state) continue;
         others = thread->state == BSD_THREAD_READY || (thread->late == BSD_LATE_RETRY ? thread->final_deadline : thread->deadline) != BSD_FOREVER;
     }
-    for (i = 3; i < LINUX_MAX_FDS && !others; ++i) others = process->files[i].used && process->files[i].comm_port >= 0;
+    for (i = 3; i < (unsigned)LINUX_FILES_END(process) && !others; ++i) others = process->files[i].used && process->files[i].comm_port >= 0;
     if (others) step = soon;
     self->final_deadline = deadline;
     return freebsd_wait(process, BSD_SLEEP_CHANNEL, deadline < step ? deadline : step, BSD_LATE_RETRY, 1);
@@ -496,7 +497,7 @@ static uint64_t netbsd_poll(xxemul_linux_process *process, uint64_t list, uint64
             else {
                 if ((events & 0x41u) && netbsd_file_ready(process, fd, 0)) found |= events & 0x41u; /* IN, RDNORM */
                 if ((events & 4u) && netbsd_file_ready(process, fd, 1)) found |= 4u;                /* OUT */
-                if (file != NULL && file->pipe && file->refs <= 1) found |= 0x10u;                  /* HUP */
+                if (file != NULL && (file->pipe > 1 ? file->peer < 0 : file->pipe && file->refs <= 1)) found |= 0x10u; /* HUP */
             }
         }
         if (!linux_guest_store(process, at + 6u, 2u, found)) return linux_error(LINUX_EFAULT);
@@ -659,7 +660,8 @@ static uint64_t netbsd_open(xxemul_linux_process *process, uint64_t directory, u
     /* The low bits are FreeBSD's; of the others only DIRECTORY matters. SHLOCK,
      * EXLOCK and ASYNC change nothing: no other program is there. */
     if (flags & ~UINT64_C(0x3efffff)) return linux_error(LINUX_EINVAL);
-    const uint64_t fd = freebsd_open(process, directory, path, (flags & 0xf8fu) | (flags & 0x200000u ? 0x20000u : 0u));
+    const uint64_t terminal = bsd_open_terminal(process, path);
+    const uint64_t fd = terminal ? terminal - 1u : freebsd_open(process, directory, path, (flags & 0xf8fu) | (flags & 0x200000u ? 0x20000u : 0u));
     if (fd < LINUX_MAX_FDS) process->fd_cloexec[fd] = (uint8_t)bsd_cloexec(process, flags);
     return fd;
 }
@@ -709,10 +711,11 @@ static uint64_t netbsd_truncate(xxemul_linux_process *process, int fd, uint64_t 
 {
     linux_file *file = linux_fd(process, fd);
     if (file == NULL || !file->open) return linux_error(LINUX_EBADF);
-    if (!file->writable) return linux_error(LINUX_EINVAL);
+    if (!file->writable || file->pipe) return linux_error(LINUX_EINVAL);
     if (size > LINUX_MAX_FILE) return linux_error(LINUX_EFBIG);
     if (!linux_file_reserve(file, (size_t)size)) return linux_error(LINUX_ENOMEM);
     file->size = (size_t)size;
+    bsd_same_file(process, file, file->size, 0);
     file->dirty = file->host_path[0] != '\0';
     return 0;
 }
@@ -724,13 +727,17 @@ static uint64_t netbsd_path_name(uint64_t name) /* _PC_*, as FreeBSD numbers the
 }
 
 /* OpenBSD uses it too. */
-static uint64_t netbsd_execve(xxemul_linux_process *process)
+static uint64_t netbsd_execve(xxemul_linux_process *process, uint64_t path, uint64_t arguments, uint64_t environment)
 {
-    const uint64_t result = linux_execve(process, 0);
-    const uint8_t *image = process->exec_owned_image;
-    if (result || (image != NULL && process->exec_owned_size >= 64u && (process->openbsd ? xxemul_elf_openbsd : xxemul_elf_netbsd)(image, process->exec_owned_size))) return result;
-    if (image == NULL && process->exec_fd >= 0) return result;
-    /* A script or a program of another system: this one goes on. */
+    const uint64_t result = linux_exec(process, 0, path, arguments, environment, 0);
+    const uint8_t *image;
+    unsigned error;
+    if (result) return result;
+    if (process->exec_owned_image == NULL && process->exec_fd >= 0) return 0;
+    error = bsd_exec_script(process);
+    image = process->exec_owned_image;
+    if (!error && image != NULL && process->exec_owned_size >= 64u && (process->openbsd ? xxemul_elf_openbsd : xxemul_elf_netbsd)(image, process->exec_owned_size)) return 0;
+    /* A program of another system, or a text: this one goes on. */
     linux_clear_exec_vectors(process);
     free(process->exec_owned_image);
     process->exec_owned_image = NULL;
@@ -738,7 +745,7 @@ static uint64_t netbsd_execve(xxemul_linux_process *process)
     process->exec_path[0] = '\0';
     process->exited = 0;
     process->emulator->halted = 0;
-    return linux_error(8); /* ENOEXEC */
+    return linux_error(error ? error : 8u); /* ENOEXEC */
 }
 
 static uint64_t netbsd_sysarch(xxemul_linux_process *process, uint64_t operation, uint64_t parameter)
@@ -783,16 +790,16 @@ typedef struct netbsd_call {
 } netbsd_call;
 
 static const netbsd_call netbsd_calls[] = {
-    {1, 0, "w"}, {3, 0, "www"}, {4, 0, "www"}, {5, 0, "www"}, {6, 0, "w"}, {10, 10, "w"}, {12, 12, "w"}, {13, 13, "w"}, {15, 15, "ww"}, {16, 16, "www"},
+    {1, 0, "w"}, {2, 0, ""}, {3, 0, "www"}, {4, 0, "www"}, {5, 0, "www"}, {6, 0, "w"}, {10, 10, "w"}, {12, 12, "w"}, {13, 13, "w"}, {15, 15, "ww"}, {16, 16, "www"},
     {17, 0, "w"}, {20, 0, ""}, {24, 24, ""}, {25, 25, ""}, {29, 0, "wwwwww"}, {30, 0, "www"}, {31, 0, "www"}, {32, 0, "www"}, {33, 33, "ww"}, {36, 0, ""},
-    {37, 37, "ww"}, {39, 39, ""}, {41, 41, "w"}, {42, 0, ""}, {43, 43, ""}, {47, 47, ""}, {49, 0, "ww"}, {54, 0, "www"}, {58, 58, "www"}, {59, 0, "www"},
-    {60, 60, "w"}, {73, 0, "ww"}, {74, 0, "www"}, {75, 75, "www"}, {79, 0, "ww"}, {81, 0, ""}, {82, 0, "ww"}, {90, 90, "ww"}, {91, 563, "www"}, {92, 0, "www"},
+    {37, 0, "ww"}, {39, 0, ""}, {41, 41, "w"}, {42, 0, ""}, {43, 43, ""}, {47, 47, ""}, {49, 0, "ww"}, {54, 0, "www"}, {58, 58, "www"}, {59, 0, "www"},
+    {60, 60, "w"}, {66, 0, ""}, {73, 0, "ww"}, {74, 0, "www"}, {75, 75, "www"}, {79, 0, "ww"}, {81, 0, ""}, {82, 0, "ww"}, {90, 90, "ww"}, {91, 563, "www"}, {92, 0, "www"},
     {95, 95, "w"}, {96, 0, "www"}, {98, 0, "www"}, {100, 0, "ww"}, {104, 0, "www"}, {105, 0, "wwwww"}, {106, 0, "ww"}, {118, 0, "wwwww"}, {120, 120, "www"},
     {121, 0, "www"}, {123, 123, "www"}, {124, 124, "ww"}, {128, 128, "ww"}, {131, 0, "ww"}, {133, 0, "wwwwww"}, {134, 0, "ww"}, {136, 136, "ww"}, {137, 137, "w"},
     {147, 0, ""}, {165, 0, "ww"}, {166, 0, "wwwwwww"}, {173, 0, "wwwwq"}, {174, 0, "wwwwq"}, {191, 0, "ww"}, {192, 0, "ww"}, {194, 194, "ww"}, {195, 195, "ww"},
     {197, 0, "wwwwwwq"}, {199, 0, "wwqw"}, {200, 0, "wwq"}, {201, 0, "wwq"}, {202, 0, "wwwwww"}, {203, 203, "ww"}, {204, 204, "ww"}, {207, 0, "w"}, {209, 0, "www"},
     {241, 95, "w"}, {242, 0, "w"}, {243, 0, ""}, {247, 0, "ww"}, {251, 0, "w"}, {252, 0, "w"}, {253, 0, "w"}, {254, 0, "ww"}, {255, 0, "w"}, {256, 0, "ww"},
-    {270, 128, "ww"}, {273, 250, "www"}, {274, 15, "ww"}, {275, 16, "www"}, {277, 65, "www"}, {281, 53, "ww"}, {283, 16, "www"}, {284, 123, "www"}, {285, 16, "www"},
+    {270, 128, "ww"}, {273, 250, "www"}, {274, 15, "ww"}, {275, 16, "www"}, {277, 65, "www"}, {281, 53, "ww"}, {282, 0, ""}, {283, 16, "www"}, {284, 123, "www"}, {285, 16, "www"},
     {286, 0, "w"}, {292, 0, "w"}, {293, 340, "www"}, {294, 0, "w"}, {296, 0, "ww"}, {305, 253, ""}, {307, 0, "w"}, {308, 0, "w"}, {309, 0, "www"}, {310, 0, ""},
     {311, 0, ""}, {312, 0, "ww"}, {313, 0, "w"}, {314, 0, "w"}, {315, 0, "w"}, {316, 0, ""}, {317, 0, "w"}, {318, 433, "ww"}, {319, 0, "w"}, {321, 0, "ww"},
     {322, 0, "www"}, {323, 0, "ww"}, {324, 0, "www"}, {325, 0, "ww"}, {340, 0, "wwwww"}, {343, 0, "www"}, {344, 0, ""}, {346, 0, "wwww"}, {347, 0, "wwww"},
@@ -800,7 +807,7 @@ static const netbsd_call netbsd_calls[] = {
     {418, 0, "ww"}, {420, 138, "ww"}, {423, 206, "ww"}, {424, 138, "ww"}, {425, 0, "www"}, {426, 0, "ww"}, {427, 0, "ww"}, {429, 0, "ww"}, {430, 240, "ww"},
     {435, 0, "wwwwww"}, {436, 0, "wwwwww"}, {437, 0, "wwww"}, {439, 0, "ww"}, {440, 0, "ww"}, {441, 0, "ww"}, {445, 0, "ww"}, {449, 0, "wwww"}, {453, 542, "ww"},
     {454, 90, "ww"}, {455, 0, "w"}, {456, 0, "wwwww"}, {458, 501, "wwww"}, {461, 496, "www"}, {462, 489, "wwww"}, {463, 490, "wwww"}, {464, 491, "wwwww"},
-    {466, 552, "wwww"}, {467, 547, "wwww"}, {468, 0, "wwww"}, {469, 500, "wwww"}, {471, 503, "www"}, {472, 546, "ww"}, {477, 0, "wwww"}, {478, 0, "wwwwww"},
+    {466, 552, "wwww"}, {467, 547, "wwww"}, {468, 0, "wwww"}, {469, 500, "wwww"}, {471, 503, "www"}, {472, 546, "ww"}, {474, 0, "wwwwww"}, {477, 0, "wwww"}, {478, 0, "wwwwww"},
     {483, 0, "www"}, {484, 0, "www"}, {485, 0, "www"}, {499, 0, "ww"}, {501, 0, "wwwwww"}, {505, 90, "ww"}};
 
 static uint64_t netbsd_dispatch(xxemul_linux_process *process, uint32_t number)
@@ -843,19 +850,6 @@ static uint64_t netbsd_dispatch(xxemul_linux_process *process, uint32_t number)
         else if (!linux_guest_value(process, sp + (wide ? slot - 5u : slot + 1u) * (wide ? 8u : 4u), width, &args[index])) return linux_error(LINUX_EFAULT);
         slot += wide ? 1u : width / 4u;
     }
-    if (wide && number == 59 && slot > 3u) { /* execve through syscall(): it reads the registers itself */
-        const uint64_t first = linux_arg(process, 0), second = linux_arg(process, 1), third = linux_arg(process, 2);
-        cpu->x86.gpr[XXEMUL_X86_RDI] = args[0];
-        cpu->x86.gpr[XXEMUL_X86_RSI] = args[1];
-        cpu->x86.gpr[XXEMUL_X86_RDX] = args[2];
-        value = netbsd_execve(process);
-        if (value > (uint64_t)-(int64_t)4096) {
-            cpu->x86.gpr[XXEMUL_X86_RDI] = first;
-            cpu->x86.gpr[XXEMUL_X86_RSI] = second;
-            cpu->x86.gpr[XXEMUL_X86_RDX] = third;
-        }
-        return value;
-    }
     if (entry->same) return freebsd_extra(process, entry->same, args);
     fd = (int)(int32_t)args[0];
     switch (number) {
@@ -865,30 +859,36 @@ static uint64_t netbsd_dispatch(xxemul_linux_process *process, uint32_t number)
             cpu->halted = 1;
             return 0;
         case 3: return bsd_read(process, fd, args[1], args[2], 0);
-        case 4: return linux_write(process, fd, args[1], args[2]);
+        case 4: return bsd_write(process, fd, args[1], args[2], 0);
         case 5: return netbsd_open(process, here, args[0], args[1]);
         case 468: return netbsd_open(process, args[0], args[1], args[2]);
         case 6: return linux_close(process, fd);
         case 17: return linux_error(LINUX_ENOMEM);        /* brk: the allocator then maps memory */
-        case 20: case 81: case 147: case 207: case 286: return 1000; /* getpid, getpgrp, setsid, getpgid, getsid */
-        case 36: case 82: case 96: case 100: case 131: case 242: case 243: case 319: case 323: case 346: case 348: case 416:
-            return 0;                                     /* sync, setpgid, priorities, flock, mlockall, detach, names, scheduling, fadvise */
+        case 2: return bsd_fork(process, 0);
+        case 66: case 282: return bsd_fork(process, 1);   /* vfork */
+        case 20: return process->pid;
+        case 37: return bsd_kill(process, args[0], args[1]);
+        case 39: return process->parent;
+        case 81: return process->group;
+        case 82: return bsd_setpgid(process, args[0], args[1]);
+        case 147: return bsd_setsid(process);
+        case 207: case 286: return bsd_group_of(process, args[0], number == 286);
+        case 474: return netbsd_spawn(process, args);
+        case 36: case 96: case 100: case 131: case 242: case 243: case 319: case 323: case 346: case 348: case 416:
+            return 0;                                     /* sync, priorities, flock, mlockall, detach, names, scheduling, fadvise */
         case 42:                                          /* pipe: the second descriptor comes in EDX */
-            value = linux_open(process, "", 0, 1);
-            if (linux_fd(process, (int)value) == NULL) return value;
-            linux_fd(process, (int)value)->pipe = 1;
-            deadline = linux_dup(process, (int)value, -1, 0, 0);
-            if (deadline > UINT32_MAX) { (void)linux_close(process, (int)value); return deadline; }
+            value = bsd_pipe(process, 0, &deadline);
+            if (value > UINT32_MAX) return value;
             cpu->x86.gpr[XXEMUL_X86_RDX] = deadline;
             return value;
         case 49: return args[1] < 5u ? linux_error(34) : linux_guest_write(process, args[0], "user", 5u) ? 0 : linux_error(LINUX_EFAULT); /* __getlogin */
         case 54:
             if (args[1] == UINT32_C(0x40047477) || args[1] == UINT32_C(0x80047476)) { /* TIOCGPGRP, TIOCSPGRP */
                 if (linux_stdio(process, fd) < 0 || !xxemul_console_interactive(cpu)) return linux_error(LINUX_ENOTTY);
-                return args[1] >> 31 || linux_guest_store(process, args[2], 4u, 1000u) ? 0 : linux_error(LINUX_EFAULT);
+                return bsd_foreground(process, (args[1] >> 31) != 0, args[2]);
             }
             return freebsd_ioctl(process, fd, args[1], args[2]);
-        case 59: return netbsd_execve(process);
+        case 59: return netbsd_execve(process, args[0], args[1], args[2]);
         case 73: return linux_munmap(process, args[0], args[1]);
         case 74: return freebsd_mprotect(args[0], args[1], wide);
         case 79: return !args[0] || linux_guest_store(process, args[1], 4u, 1000u) ? 1 : linux_error(LINUX_EFAULT); /* getgroups */
@@ -896,17 +896,23 @@ static uint64_t netbsd_dispatch(xxemul_linux_process *process, uint32_t number)
         case 98: return linux_sys_connect(process, fd, args[1], args[2]);
         case 104: return linux_sys_bind(process, fd, args[1], args[2]);
         case 106: return linux_sys_listen(process, fd, args[1]);
-        case 30: return linux_sys_accept(process, fd, args[1], args[2], 0);
-        case 456: return linux_sys_accept(process, fd, args[1], args[2], args[4] & UINT32_C(0x20000000) ? 0x800u : 0u);
+        case 30:
+            bsd_socket_begin(process);
+            return bsd_socket_wait(process, fd, 0, linux_sys_accept(process, fd, args[1], args[2], 0));
+        case 456:
+            bsd_socket_begin(process);
+            return bsd_socket_wait(process, fd, 0, linux_sys_accept(process, fd, args[1], args[2], args[4] & UINT32_C(0x20000000) ? 0x800u : 0u));
         case 394: return linux_sys_socket(process, args[0], (args[1] & 0xffu) | (args[1] & UINT32_C(0x20000000) ? 0x800u : 0u), args[2]);
         case 133: return linux_sys_sendto(process, fd, args[1], args[2], args[4], args[5]);
-        case 29: return linux_sys_recvfrom(process, fd, args[1], args[2], args[4], args[5]);
+        case 29:
+            bsd_socket_begin(process);
+            return bsd_socket_wait(process, fd, args[3], linux_sys_recvfrom(process, fd, args[1], args[2], args[4], args[5]));
         case 134: return linux_sys_shutdown(process, fd, args[1]);
         case 32: return linux_sys_getsockname(process, fd, args[1], args[2], 0);
         case 31: return linux_sys_getsockname(process, fd, args[1], args[2], 1);
         case 105: return linux_sys_setsockopt(process, fd);
         case 118: return linux_sys_getsockopt(process, fd, args[3], args[4]);
-        case 121: return linux_writev(process, fd, args[1], args[2]);
+        case 121: return bsd_write(process, fd, args[1], args[2], 1);
         case 165: return netbsd_sysarch(process, args[0], args[1]);
         case 166: return netbsd_futex(process, args);
         case 173: return linux_pread(process, fd, args[1], args[2], args[4]);
@@ -964,9 +970,12 @@ static uint64_t netbsd_dispatch(xxemul_linux_process *process, uint32_t number)
             if (netbsd_wait_mask(process, value & ~(UINT64_C(1) << 8 | UINT64_C(1) << 16))) return linux_error(BSD_EINTR);
             return freebsd_wait(process, BSD_SLEEP_CHANNEL, BSD_FOREVER, BSD_EINTR, 0);
         case 296:                                         /* __getcwd returns the length */
-            value = process->cwd[0] == '/' && strncmp(process->cwd, "//w", 3) ? strlen(process->cwd) + 1u : 2u;
+        {
+            char folder[1100];
+            value = bsd_folder(process, folder) + 1u;
             deadline = freebsd_extra(process, 326, args);
             return deadline ? deadline : value;
+        }
         case 307: return netbsd_put_context(process, args[0], netbsd_resume(process), self->sigmask) ? 0 : linux_error(LINUX_EFAULT);
         case 308: return netbsd_setcontext(process, args[0]);
         case 309: return netbsd_lwp_create(process, args[0], args[1], args[2]);
@@ -1062,7 +1071,7 @@ static uint64_t netbsd_dispatch(xxemul_linux_process *process, uint32_t number)
             uint8_t none[144] = {0};
             return linux_guest_write(process, args[1], none, wide ? 144u : 80u) ? 0 : linux_error(LINUX_EFAULT);
         }
-        case 449: return linux_error(10);                 /* wait4: ECHILD */
+        case 449: return bsd_wait4(process, args);
         case 478: return netbsd_park(process, args);
         case 483:                                         /* getvfsstat: one file system */
             if (!args[0]) return 1;

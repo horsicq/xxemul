@@ -4,7 +4,16 @@
  *
  * A guest path is either absolute, below the folder of xxemul_linux_set_root,
  * or relative to the current folder. The program starts in the host's working
- * folder, which has no name below the root; "//w" stands for it here. */
+ * folder, which has no name below the root; "//w" stands for it here. NetBSD
+ * and OpenBSD programs see it as /workdir: a shell counts from the name that
+ * getcwd() gives it. */
+#define BSD_WORKDIR "/workdir"
+
+static size_t bsd_folder(const xxemul_linux_process *process, char folder[1100])
+{
+    const int home = !process->cwd[0] || !strncmp(process->cwd, "//w", 3);
+    return (size_t)snprintf(folder, 1100u, "%s%s", home ? BSD_WORKDIR : "", !home ? process->cwd : process->cwd[0] ? process->cwd + 3 : "");
+}
 
 /* Where `path` leads from the folder `at` (NULL: the current one), without
  * "." and "..". Returns 0 when it does not fit. */
@@ -14,7 +23,12 @@ static int freebsd_full_path(const xxemul_linux_process *process, const char *at
     size_t used = 0;
     const char *p = joined;
     int home;
+    char folder[1100];
     if (at == NULL) at = process->cwd[0] ? process->cwd : "//w";
+    if (process->family && !strncmp(at, "//w", 3)) { /* one can leave it upwards */
+        if (snprintf(folder, sizeof(folder), "%s%s", BSD_WORKDIR, at + 3) >= (int)sizeof(folder)) return 0;
+        at = folder;
+    }
     if (path[0] == '/') at = "";
     if (snprintf(joined, sizeof(joined), "%s%s%s", at, path[0] == '/' ? "" : "/", path) >= (int)sizeof(joined)) return 0;
     home = !strncmp(joined, "//w", 3) && (joined[3] == '/' || !joined[3]);
@@ -43,6 +57,10 @@ static int freebsd_full_path(const xxemul_linux_process *process, const char *at
         used += 3u;
     } else if (!used) full[used++] = '/';
     full[used] = '\0';
+    if (process->family && !strncmp(full, BSD_WORKDIR, sizeof(BSD_WORKDIR) - 1u) && (full[sizeof(BSD_WORKDIR) - 1u] == '/' || !full[sizeof(BSD_WORKDIR) - 1u])) {
+        memmove(full + 3, full + sizeof(BSD_WORKDIR) - 1u, used + 2u - sizeof(BSD_WORKDIR));
+        memcpy(full, "//w", 3u);
+    }
     return 1;
 }
 
@@ -80,6 +98,7 @@ static int freebsd_find(xxemul_linux_process *process, const char *guest, char *
     int kind;
     *size = 0;
     if (freebsd_host_path(process, guest, host, capacity)) {
+        if (bsd_family_others(process)) freebsd_flush(process, host, 0); /* what another one has written so far */
         kind = xxemul_host_path_kind(host);
         if (kind == 2) {
             *size = 512;
@@ -243,7 +262,7 @@ static uint64_t freebsd_statfs(xxemul_linux_process *process, uint64_t address)
 static void freebsd_flush(xxemul_linux_process *process, const char *host, int forget)
 {
     int i;
-    for (i = 3; i < LINUX_MAX_FDS; ++i) {
+    for (i = 3; i < LINUX_FILES_END(process); ++i) {
         linux_file *file = &process->files[i];
         if (!file->used || !file->host_path[0] || strcmp(file->host_path, host)) continue;
         if (forget) {
