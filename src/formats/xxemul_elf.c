@@ -734,6 +734,7 @@ static int shared_headers(shared_input *input, uint64_t *dynamic_address, uint64
             module->emulator->x86.gpr[XXEMUL_X86_RSP] = (module->info.image_address + total) & ~UINT64_C(15);
         } else if (module->info.arch == XXEMUL_ARCH_ARM) {
             module->emulator->arm.pc = module->info.load_bias + first_exec;
+            module->emulator->arm_flat = module->info.mode == XXEMUL_MODE_ARM_A64;
             module->emulator->arm.sp = (module->info.image_address + total) & ~UINT64_C(15);
         } else if (module->info.arch == XXEMUL_ARCH_RISCV) {
 #if XXEMUL_ENABLE_RISCV

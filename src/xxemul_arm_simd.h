@@ -149,7 +149,7 @@ static int xxemul_arm_simd(xxemul *e, const cdisasm_arm_instruction *in, uint64_
             }
             return 1;
         }
-        if ((e->windows || e->linux_process) && system->imm == UINT64_C(0xde82)) {
+        if ((e->windows || e->linux_process || e->arm_flat) && system->imm == UINT64_C(0xde82)) {
             /* TPIDR_EL0 is user TLS state: the TLS pointer on Linux, while
              * Windows ARM64's TEB is X18. */
             if (name == CDISASM_ARM_NAME_MRS) *status = xxemul_arm_write_register(e, reg->reg, e->arm_thread_pointer_valid ? e->arm_thread_pointer : 0u);

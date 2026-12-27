@@ -2202,10 +2202,30 @@ xxemul_status xxemul_run_alone(xxemul *emulator, uint64_t instruction_limit, uin
         if ((emulator->windows || emulator->linux_process) && emulator->arch == XXEMUL_ARCH_X86) {
             executed += xxemul_x86_run_fast(emulator, instruction_limit - executed);
             if (executed >= instruction_limit) break;
+#if XXEMUL_ENABLE_WINDOWS
+            /* A compare return is one retired step. Resume the interpreter
+             * here so it can spend the remaining budget on the next call. */
+            if (emulator->windows && xxemul_windows_try_crt_return(emulator->windows, &status)) {
+                if (emulator->windows_fault_dispatch && xxemul_windows_fault_status(status)) {
+                    /* The compare continuations change registers only on success. */
+                    xxemul_x86_state before = emulator->x86;
+                    info = (xxemul_step_info){0};
+                    if (xxemul_windows_try_exception(emulator->windows, &before, status, &info)) status = XXEMUL_STATUS_OK;
+                }
+                emulator->x86_fetching = 0u;
+                emulator->in_step = 0u;
+                if (status == XXEMUL_STATUS_OK) {
+                    ++executed;
+                    continue;
+                }
+                if (instructions_executed != NULL) *instructions_executed = executed;
+                return status;
+            }
+#endif
         }
 #endif
 #if (XXEMUL_ENABLE_WINDOWS || XXEMUL_ENABLE_ELF || XXEMUL_ENABLE_DARWIN) && XXEMUL_ENABLE_ARM
-        if ((emulator->windows || emulator->linux_process || emulator->darwin) && emulator->arch == XXEMUL_ARCH_ARM) {
+        if ((emulator->windows || emulator->linux_process || emulator->darwin || emulator->arm_flat) && emulator->arch == XXEMUL_ARCH_ARM) {
             executed += xxemul_arm64_run_fast(emulator, instruction_limit - executed);
             if (executed >= instruction_limit) break;
         }

@@ -8,7 +8,7 @@
 typedef struct xxemul_arm64_view {
     uintptr_t block_start;
     unsigned block_length;
-    int flat; /* macOS: one region without permissions */
+    int flat; /* macOS, host-driven libraries: one region without permissions */
 #if XXEMUL_ENABLE_WINDOWS
     xxemul_windows_fast_view windows;
 #endif
@@ -584,15 +584,15 @@ static inline int xxemul_arm64_memory(xxemul *emulator, xxemul_arm64_view *view,
 static int xxemul_arm64_code(const xxemul *emulator, xxemul_arm64_view *view, uint64_t pc, uint64_t *code_low, uint64_t *code_high, const uint8_t **code)
 {
     (void)emulator;
-#if XXEMUL_ENABLE_DARWIN
     if (view->flat) {
         if (pc < emulator->region_address || emulator->region_size < 4u || pc - emulator->region_address > emulator->region_size - 4u) return 0;
         *code_low = emulator->region_address;
         *code_high = emulator->region_address + emulator->region_size - 3u;
-        if (!xxemul_darwin_fast_code(emulator->darwin, pc, code_low, code_high)) return 0;
+#if XXEMUL_ENABLE_DARWIN
+        if (emulator->darwin != NULL && !xxemul_darwin_fast_code(emulator->darwin, pc, code_low, code_high)) return 0;
+#endif
         *code = emulator->region_data + (size_t)(*code_low - emulator->region_address);
     } else
-#endif
 #if XXEMUL_ENABLE_ELF
     if (view->linux_process != NULL) {
         const struct xxemul_arm64_range *range = xxemul_arm64_linux_range(view, pc);
@@ -1006,6 +1006,7 @@ uint64_t xxemul_arm64_run_fast(xxemul *emulator, uint64_t limit)
         view.next = 0u;
         view.hot = 0u;
     } else if (emulator->elf_primary != NULL) return 0u;
+    else if (emulator->arm_flat && emulator->windows == NULL) view.flat = 1;
     else
 #endif
     {

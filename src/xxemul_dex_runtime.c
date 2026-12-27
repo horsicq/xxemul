@@ -15,6 +15,8 @@
 #define DEX_ACC_PRIVATE 2u
 #define DEX_ACC_STATIC 8u
 #define DEX_NO_INDEX UINT32_MAX
+/* Internal unwinding status: vm->exception holds the thrown reference. */
+#define DEX_THROWN ((xxemul_status)0x7d45)
 
 typedef struct dex_field {
     const char *owner, *name, *type;
@@ -95,6 +97,7 @@ struct xxemul_dex_vm {
     xxemul_status allocation_status;
     uint32_t depth;
     uint32_t initialization_depth;
+    uint32_t exception; /* pending Java exception, or 0 */
     unsigned running;
 };
 
@@ -409,6 +412,159 @@ xxemul_status xxemul_dex_vm_write_byte_array(xxemul_dex_vm *vm, uint32_t referen
     if (offset > array->length || size > array->length - offset) return XXEMUL_STATUS_ADDRESS_FAULT;
     for (i = 0; i < size; ++i) array->elements[offset + i] = data[i];
     return XXEMUL_STATUS_OK;
+}
+
+static unsigned array_width(const char *descriptor);
+
+xxemul_status xxemul_dex_vm_new_array(xxemul_dex_vm *vm, const char *descriptor, size_t length, uint32_t *reference)
+{
+    if (reference) *reference = 0;
+    if (!vm || !reference || !descriptor || descriptor[0] != '[' || !array_width(descriptor)) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (length > INT32_MAX) return XXEMUL_STATUS_LIMIT_REACHED;
+    return allocate_object(vm, descriptor, 1, length, reference);
+}
+
+xxemul_status xxemul_dex_vm_array_length(const xxemul_dex_vm *vm, uint32_t reference, size_t *length)
+{
+    dex_object *array = vm ? get_object(vm, reference) : NULL;
+    if (length) *length = 0;
+    if (!vm || !length) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!array) return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (array->kind != 1) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    *length = array->length;
+    return XXEMUL_STATUS_OK;
+}
+
+static xxemul_status primitive_range(const xxemul_dex_vm *vm, uint32_t reference, size_t offset, size_t count, dex_object **array, unsigned *width)
+{
+    dex_object *object = vm ? get_object(vm, reference) : NULL;
+    if (!object) return vm ? XXEMUL_STATUS_ADDRESS_FAULT : XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (object->kind != 1 || object->descriptor[1] == 'L' || object->descriptor[1] == '[') return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (offset > object->length || count > object->length - offset) return XXEMUL_STATUS_ADDRESS_FAULT;
+    *array = object;
+    *width = array_width(object->descriptor);
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_dex_vm_read_array(const xxemul_dex_vm *vm, uint32_t reference, size_t offset, uint8_t *data, size_t count)
+{
+    dex_object *array;
+    unsigned width, j;
+    size_t i;
+    xxemul_status status = primitive_range(vm, reference, offset, count, &array, &width);
+    if (status != XXEMUL_STATUS_OK) return status;
+    if (count && !data) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    for (i = 0; i < count; ++i)
+        for (j = 0; j < width; ++j) *data++ = (uint8_t)(array->elements[offset + i] >> (j * 8));
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_dex_vm_write_array(xxemul_dex_vm *vm, uint32_t reference, size_t offset, const uint8_t *data, size_t count)
+{
+    dex_object *array;
+    unsigned width, j;
+    size_t i;
+    xxemul_status status = primitive_range(vm, reference, offset, count, &array, &width);
+    if (status != XXEMUL_STATUS_OK) return status;
+    if (count && !data) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    for (i = 0; i < count; ++i) {
+        uint64_t value = 0;
+        for (j = 0; j < width; ++j) value |= (uint64_t)*data++ << (j * 8);
+        array->elements[offset + i] = value;
+    }
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_dex_vm_copy_array(xxemul_dex_vm *vm, uint32_t from, size_t from_offset, uint32_t to, size_t to_offset, size_t count)
+{
+    dex_object *source = vm ? get_object(vm, from) : NULL, *target = vm ? get_object(vm, to) : NULL;
+    if (!source || !target) return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (source->kind != 1 || target->kind != 1 || strcmp(source->descriptor, target->descriptor)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if (from_offset > source->length || count > source->length - from_offset || to_offset > target->length || count > target->length - to_offset)
+        return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (count) memmove(target->elements + to_offset, source->elements + from_offset, count * sizeof(*target->elements));
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_dex_vm_get_element(const xxemul_dex_vm *vm, uint32_t reference, size_t index, uint64_t *value)
+{
+    dex_object *array = vm ? get_object(vm, reference) : NULL;
+    if (!array || !value || array->kind != 1 || index >= array->length) return XXEMUL_STATUS_ADDRESS_FAULT;
+    *value = array->elements[index];
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_dex_vm_class_object(xxemul_dex_vm *vm, const char *descriptor, uint32_t *reference)
+{
+    size_t i, size;
+    char *name;
+    xxemul_status status;
+    if (!vm || !descriptor || !reference) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    for (i = 0; i < vm->object_count; ++i)
+        if (vm->objects[i]->kind == 3 && vm->objects[i]->string && !strcmp(vm->objects[i]->string, descriptor)) {
+            *reference = (uint32_t)(i + 1);
+            return XXEMUL_STATUS_OK;
+        }
+    size = strlen(descriptor) + 1;
+    name = (char *)heap_alloc(vm, size);
+    if (!name) return vm->allocation_status;
+    memcpy(name, descriptor, size);
+    status = allocate_object(vm, "Ljava/lang/Class;", 3, 0, reference);
+    if (status != XXEMUL_STATUS_OK) {
+        free(name);
+        vm->heap_bytes -= size;
+        return status;
+    }
+    vm->objects[*reference - 1]->string = name;
+    vm->objects[*reference - 1]->owns_string = 1;
+    return XXEMUL_STATUS_OK;
+}
+
+const char *xxemul_dex_vm_class_descriptor(const xxemul_dex_vm *vm, uint32_t reference)
+{
+    dex_object *object = vm ? get_object(vm, reference) : NULL;
+    return object && object->kind == 3 ? object->string : NULL;
+}
+
+xxemul_status xxemul_dex_vm_set_message(xxemul_dex_vm *vm, uint32_t reference, const char *message)
+{
+    dex_object *object = vm ? get_object(vm, reference) : NULL;
+    size_t size;
+    char *copy;
+    if (!object || object->kind || !message) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    size = strlen(message) + 1;
+    copy = (char *)heap_alloc(vm, size);
+    if (!copy) return vm->allocation_status;
+    memcpy(copy, message, size);
+    if (object->owns_string) free((void *)object->string);
+    object->string = copy;
+    object->owns_string = 1;
+    return XXEMUL_STATUS_OK;
+}
+
+const char *xxemul_dex_vm_get_message(const xxemul_dex_vm *vm, uint32_t reference)
+{
+    dex_object *object = vm ? get_object(vm, reference) : NULL;
+    return object && !object->kind ? object->string : NULL;
+}
+
+xxemul_status xxemul_dex_vm_throw_new(xxemul_dex_vm *vm, const char *descriptor, const char *message)
+{
+    uint32_t reference;
+    xxemul_status status = xxemul_dex_vm_new_object(vm, descriptor, &reference);
+    if (status == XXEMUL_STATUS_OK && message) status = xxemul_dex_vm_set_message(vm, reference, message);
+    if (status == XXEMUL_STATUS_OK) vm->exception = reference;
+    return status;
+}
+
+uint32_t xxemul_dex_vm_exception(const xxemul_dex_vm *vm)
+{
+    return vm ? vm->exception : 0;
+}
+
+void xxemul_dex_vm_set_exception(xxemul_dex_vm *vm, uint32_t reference)
+{
+    if (vm) vm->exception = reference;
 }
 
 static xxemul_status intern_string(xxemul_dex_vm *vm, const char *string, uint32_t *reference)
@@ -778,6 +934,11 @@ xxemul_dex_vm *xxemul_dex_vm_create(const xxemul_dex_program *program, const xxe
     }
     if (status) *status = XXEMUL_STATUS_OK;
     return vm;
+}
+
+const xxemul_dex_program *xxemul_dex_vm_program(const xxemul_dex_vm *vm)
+{
+    return vm ? vm->program : NULL;
 }
 
 void xxemul_dex_vm_destroy(xxemul_dex_vm *vm)
@@ -1263,6 +1424,57 @@ static xxemul_status collect_arguments(xxemul_dex_vm *vm, const xxbyte_instructi
     return found ? XXEMUL_STATUS_OK : vm_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "missing invoke index");
 }
 
+/* Find the handler of the pending exception for an instruction. Offsets are in
+ * code units; the loader has checked the shape of the try and handler lists. */
+static xxemul_status find_handler(xxemul_dex_vm *vm, const xxemul_dex_method *method, uint32_t pc, uint32_t *handler)
+{
+    const xxemul_dex_file *file = &vm->program->dex_files[method->info.dex_index];
+    size_t insns = (size_t)(method->code - file->data), tries_offset, handlers, i;
+    unsigned tries = insns >= 16 ? xxemul_dex_u16(method->code - 10) : 0;
+    dex_object *thrown = get_object(vm, vm->exception);
+    if (!thrown) return vm_fail(vm, XXEMUL_STATUS_ADDRESS_FAULT, "invalid exception reference");
+    tries_offset = insns + (size_t)method->info.code_units * 2;
+    if (method->info.code_units & 1u) tries_offset += 2;
+    if (!tries || tries_offset > file->size || (size_t)tries * 8 > file->size - tries_offset) return DEX_THROWN;
+    handlers = tries_offset + (size_t)tries * 8;
+    for (i = 0; i < tries; ++i) {
+        const uint8_t *item = file->data + tries_offset + i * 8;
+        uint32_t start = item[0] | (uint32_t)item[1] << 8 | (uint32_t)item[2] << 16 | (uint32_t)item[3] << 24;
+        uint32_t count, raw = 0, type, address, shift = 0;
+        size_t offset = handlers + xxemul_dex_u16(item + 6);
+        int32_t size;
+        uint8_t byte;
+        if (pc / 2 < start || pc / 2 - start >= xxemul_dex_u16(item + 4)) continue;
+        do { /* sleb128 */
+            if (offset >= file->size || shift > 28) return vm_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "invalid exception handler list");
+            byte = file->data[offset++];
+            raw |= (uint32_t)(byte & 127u) << shift;
+            shift += 7;
+        } while (byte & 128u);
+        if ((byte & 64u) && shift < 32) raw |= ~UINT32_C(0) << shift;
+        size = signed32(raw);
+        for (count = size < 0 ? 0u - raw : raw; count; --count) {
+            int matches;
+            if (!read_uleb(file, &offset, &type) || !read_uleb(file, &offset, &address) || type >= file->header.type_ids_size)
+                return vm_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "invalid exception handler");
+            matches = is_assignable(vm, thrown->descriptor, file->types[type]);
+            if (matches < 0)
+                return vm_fail(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "unknown external type relationship: %s -> %s (catch)", thrown->descriptor, file->types[type]);
+            if (matches) {
+                *handler = address * 2;
+                return XXEMUL_STATUS_OK;
+            }
+        }
+        if (size <= 0) {
+            if (!read_uleb(file, &offset, &address)) return vm_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "invalid catch-all handler");
+            *handler = address * 2;
+            return XXEMUL_STATUS_OK;
+        }
+        break;
+    }
+    return DEX_THROWN;
+}
+
 static xxemul_status perform_invoke(xxemul_dex_vm *vm, const xxemul_dex_method *caller, const xxbyte_instruction *instruction, const uint32_t *registers,
                                     xxemul_dex_value *return_value)
 {
@@ -1297,6 +1509,7 @@ static xxemul_status perform_invoke(xxemul_dex_vm *vm, const xxemul_dex_method *
     if (resolved == SIZE_MAX) resolved = find_implementation(vm, target->class_descriptor, target->name, target->prototype, base != 2);
     if (resolved != SIZE_MAX) method_index = resolved;
     status = execute_method(vm, method_index, arguments, argument_count, static_call, return_value);
+    if (status == DEX_THROWN) return status;
     if (status != XXEMUL_STATUS_OK && !vm->program->methods[method_index].code && vm->result->method_index == method_index) {
         vm->result->method_index = file->method_map[caller->info.method_id];
         vm->result->pc = (uint32_t)instruction->address;
@@ -1312,6 +1525,7 @@ static xxemul_status execute_body(xxemul_dex_vm *vm, size_t method_index, uint32
     uint32_t pc = 0;
     xxemul_dex_value pending = {0, XXEMUL_DEX_VALUE_VOID};
     unsigned pending_valid = 0;
+    uint32_t caught = 0;
     xxemul_status status = prepare_code(vm, method_index);
     if (status != XXEMUL_STATUS_OK) return status;
     while (pc < code_size) {
@@ -1426,6 +1640,7 @@ static xxemul_status execute_body(xxemul_dex_vm *vm, size_t method_index, uint32
             }
         } else if ((opcode >= 0x6e && opcode <= 0x72) || (opcode >= 0x74 && opcode <= 0x78)) {
             status = perform_invoke(vm, method, &instruction, registers, &pending);
+            if (status == DEX_THROWN) goto thrown;
             if (status != XXEMUL_STATUS_OK) return status;
             pending_valid = 1;
         } else if (opcode >= 0x32 && opcode <= 0x3d) {
@@ -1621,7 +1836,18 @@ static xxemul_status execute_body(xxemul_dex_vm *vm, size_t method_index, uint32
                     }
                     break;
                 }
-                case 0x27: return vm_fail(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "throw/DEX exception handlers are not implemented (reference 0x%x)", registers[a]);
+                case 0x0d:
+                    if (!caught) return vm_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "move-exception outside an exception handler");
+                    registers[a] = caught;
+                    caught = 0;
+                    break;
+                case 0x27: {
+                    dex_object *object;
+                    status = require_object(vm, registers[a], &object);
+                    if (status != XXEMUL_STATUS_OK) return status;
+                    vm->exception = registers[a];
+                    goto thrown;
+                }
                 case 0x28:
                 case 0x29:
                 case 0x2a:
@@ -1691,6 +1917,15 @@ static xxemul_status execute_body(xxemul_dex_vm *vm, size_t method_index, uint32
                 default: return vm_fail(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "unsupported DEX instruction %s (opcode 0x%02x)", instruction.mnemonic, opcode);
             }
         pc = next_pc;
+        continue;
+    thrown:
+        status = find_handler(vm, method, pc, &next_pc);
+        if (status != XXEMUL_STATUS_OK) return status;
+        status = branch_to(vm, method_index, next_pc, &pc);
+        if (status != XXEMUL_STATUS_OK) return status;
+        caught = vm->exception;
+        vm->exception = 0;
+        pending_valid = 0;
     }
     return vm_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "method falls off its instruction array without return");
 }
@@ -1729,6 +1964,10 @@ static xxemul_status execute_method(xxemul_dex_vm *vm, size_t method_index, cons
     if (vm->config.intercept_callback) {
         bool handled = false;
         status = vm->config.intercept_callback(vm->config.intercept_context, vm, &method->info, arguments, argument_count, return_value, &handled);
+        if (status == XXEMUL_STATUS_OK && vm->exception) {
+            status = DEX_THROWN;
+            goto finished;
+        }
         if (status != XXEMUL_STATUS_OK) {
             status = vm_fail(vm, status, "intercept callback rejected %s (status %u)", method->info.selector, (unsigned)status);
             goto finished;
@@ -1745,7 +1984,8 @@ static xxemul_status execute_method(xxemul_dex_vm *vm, size_t method_index, cons
             status = vm_fail(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "external/native method is not implemented: %s", method->info.selector);
         else {
             status = vm->config.external_callback(vm->config.external_context, vm, &method->info, arguments, argument_count, return_value);
-            if (status != XXEMUL_STATUS_OK) status = vm_fail(vm, status, "external callback rejected %s (status %u)", method->info.selector, (unsigned)status);
+            if (status == XXEMUL_STATUS_OK && vm->exception) status = DEX_THROWN;
+            else if (status != XXEMUL_STATUS_OK) status = vm_fail(vm, status, "external callback rejected %s (status %u)", method->info.selector, (unsigned)status);
             else status = validate_host_return(vm, method, return_value, "external callback");
         }
         goto finished;
@@ -1774,6 +2014,53 @@ finished:
     return status;
 }
 
+static void describe_uncaught(xxemul_dex_vm *vm, xxemul_dex_result *result)
+{
+    const char *type = xxemul_dex_vm_object_type(vm, vm->exception), *message = xxemul_dex_vm_get_message(vm, vm->exception);
+    (void)snprintf(result->diagnostic, sizeof(result->diagnostic), "uncaught exception %s%s%s", type ? type : "?", message ? ": " : "", message ? message : "");
+    vm->exception = 0;
+}
+
+xxemul_status xxemul_dex_vm_call(xxemul_dex_vm *vm, size_t method_index, const uint32_t *words, size_t count, xxemul_dex_value *value)
+{
+    xxemul_status status;
+    size_t saved_method;
+    uint32_t saved_pc;
+    if (!vm || !vm->running || !value || vm->exception || method_index >= vm->program->method_count || (count && !words)) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    saved_method = vm->result->method_index;
+    saved_pc = vm->result->pc;
+    memset(value, 0, sizeof(*value));
+    status = execute_method(vm, method_index, words, count, (vm->program->methods[method_index].info.access_flags & DEX_ACC_STATIC) != 0, value);
+    if (status == DEX_THROWN) {
+        memset(value, 0, sizeof(*value));
+        status = XXEMUL_STATUS_OK;
+    }
+    if (status == XXEMUL_STATUS_OK) {
+        vm->result->method_index = saved_method;
+        vm->result->pc = saved_pc;
+    }
+    return status;
+}
+
+void xxemul_dex_vm_exchange(xxemul_dex_vm *vm, xxemul_dex_vm_activity *activity)
+{
+    xxemul_dex_vm_activity now;
+    if (!vm || !activity) return;
+    now.result = vm->result;
+    now.limit = vm->instruction_limit;
+    now.depth = vm->depth;
+    now.initialization_depth = vm->initialization_depth;
+    now.exception = vm->exception;
+    now.running = vm->running;
+    vm->result = activity->result;
+    vm->instruction_limit = activity->limit;
+    vm->depth = activity->depth;
+    vm->initialization_depth = activity->initialization_depth;
+    vm->exception = activity->exception;
+    vm->running = activity->running;
+    *activity = now;
+}
+
 xxemul_status xxemul_dex_vm_invoke_with_limit(xxemul_dex_vm *vm, size_t method_index, const uint32_t *argument_words, size_t argument_word_count,
                                               uint64_t instruction_limit, xxemul_dex_result *result)
 {
@@ -1791,7 +2078,12 @@ xxemul_status xxemul_dex_vm_invoke_with_limit(xxemul_dex_vm *vm, size_t method_i
     vm->result = result;
     vm->instruction_limit = instruction_limit ? instruction_limit : vm->config.max_instructions;
     vm->depth = 0;
+    vm->exception = 0;
     status = execute_method(vm, method_index, argument_words, argument_word_count, (vm->program->methods[method_index].info.access_flags & DEX_ACC_STATIC) != 0, &value);
+    if (status == DEX_THROWN) {
+        describe_uncaught(vm, result);
+        status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    }
     result->status = status;
     if (status == XXEMUL_STATUS_OK) {
         result->value = value.value;

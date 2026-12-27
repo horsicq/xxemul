@@ -37,6 +37,7 @@ void xxemul_windows_destroy(xxemul_windows *process);
 /* Call before normal x86/ARM instruction decoding. A nonzero return means
  * the guest PC was a synthetic Windows API thunk and status is authoritative. */
 int xxemul_windows_step_quiet(xxemul_windows *process);
+int xxemul_windows_try_crt_return(xxemul_windows *process, xxemul_status *status);
 
 typedef struct xxemul_windows_page {
     uint64_t allocation;

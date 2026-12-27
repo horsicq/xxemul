@@ -117,6 +117,7 @@ XXEMUL_API xxemul_status xxemul_dex_debug_set_register(xxemul_dex_debug *debug, 
  * invokes; each invocation receives a fresh instruction budget. */
 XXEMUL_API xxemul_dex_vm *xxemul_dex_vm_create(const xxemul_dex_program *program, const xxemul_dex_vm_config *config, xxemul_status *status);
 XXEMUL_API void xxemul_dex_vm_destroy(xxemul_dex_vm *vm);
+XXEMUL_API const xxemul_dex_program *xxemul_dex_vm_program(const xxemul_dex_vm *vm);
 XXEMUL_API xxemul_status xxemul_dex_vm_invoke(xxemul_dex_vm *vm, size_t method_index, const uint32_t *argument_words, size_t argument_word_count,
                                               xxemul_dex_result *result);
 /** An explicit nonzero instruction limit applies to this invocation only.
@@ -155,6 +156,47 @@ XXEMUL_API xxemul_status xxemul_dex_vm_is_instance(xxemul_dex_vm *vm, uint32_t r
  * reference is not a string. */
 XXEMUL_API const char *xxemul_dex_vm_get_string(const xxemul_dex_vm *vm, uint32_t reference);
 XXEMUL_API const char *xxemul_dex_vm_object_type(const xxemul_dex_vm *vm, uint32_t reference);
+
+/** Arrays of any type. Primitive elements are transferred little-endian in
+ * their Java width; offsets and counts are elements. Copy needs equal types
+ * and allows overlap. */
+XXEMUL_API xxemul_status xxemul_dex_vm_new_array(xxemul_dex_vm *vm, const char *descriptor, size_t length, uint32_t *reference);
+XXEMUL_API xxemul_status xxemul_dex_vm_array_length(const xxemul_dex_vm *vm, uint32_t reference, size_t *length);
+XXEMUL_API xxemul_status xxemul_dex_vm_read_array(const xxemul_dex_vm *vm, uint32_t reference, size_t offset, uint8_t *data, size_t count);
+XXEMUL_API xxemul_status xxemul_dex_vm_write_array(xxemul_dex_vm *vm, uint32_t reference, size_t offset, const uint8_t *data, size_t count);
+XXEMUL_API xxemul_status xxemul_dex_vm_copy_array(xxemul_dex_vm *vm, uint32_t from, size_t from_offset, uint32_t to, size_t to_offset, size_t count);
+XXEMUL_API xxemul_status xxemul_dex_vm_get_element(const xxemul_dex_vm *vm, uint32_t reference, size_t index, uint64_t *value);
+
+/** The java.lang.Class object of a descriptor, and the reverse. */
+XXEMUL_API xxemul_status xxemul_dex_vm_class_object(xxemul_dex_vm *vm, const char *descriptor, uint32_t *reference);
+XXEMUL_API const char *xxemul_dex_vm_class_descriptor(const xxemul_dex_vm *vm, uint32_t reference);
+
+/** Java exceptions. A callback throws by leaving an exception pending and
+ * returning OK; its return value is then ignored. Exceptions raised by DEX code
+ * unwind to its handlers. One that leaves the outermost invocation ends it
+ * with UNSUPPORTED_INSTRUCTION and a diagnostic. The message belongs to an
+ * ordinary object, normally a Throwable modelled by the host. */
+XXEMUL_API xxemul_status xxemul_dex_vm_throw_new(xxemul_dex_vm *vm, const char *descriptor, const char *message);
+XXEMUL_API uint32_t xxemul_dex_vm_exception(const xxemul_dex_vm *vm);
+XXEMUL_API void xxemul_dex_vm_set_exception(xxemul_dex_vm *vm, uint32_t reference);
+XXEMUL_API xxemul_status xxemul_dex_vm_set_message(xxemul_dex_vm *vm, uint32_t reference, const char *message);
+XXEMUL_API const char *xxemul_dex_vm_get_message(const xxemul_dex_vm *vm, uint32_t reference);
+
+/** Call a method from inside a callback, on the budget of the running
+ * invocation. OK with a pending exception means that the method threw. */
+XXEMUL_API xxemul_status xxemul_dex_vm_call(xxemul_dex_vm *vm, size_t method_index, const uint32_t *words, size_t count, xxemul_dex_value *value);
+
+/** Execution state of an invocation that a host has parked inside a callback
+ * on another stack. Exchange a zeroed activity to run other invocations on the
+ * same heap, and exchange it again before the parked one continues. The host
+ * serializes all access; a parked invocation must be resumed or unwound. */
+typedef struct xxemul_dex_vm_activity {
+    xxemul_dex_result *result;
+    uint64_t limit;
+    uint32_t depth, initialization_depth, exception;
+    unsigned running;
+} xxemul_dex_vm_activity;
+XXEMUL_API void xxemul_dex_vm_exchange(xxemul_dex_vm *vm, xxemul_dex_vm_activity *activity);
 
 #ifdef __cplusplus
 }

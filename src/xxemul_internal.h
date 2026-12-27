@@ -654,6 +654,7 @@ struct xxemul {
     uint8_t dos_dpmi_resume_host;
     uint8_t dos_dpmi_owner_depth; /* EXEC depth of the process that entered protected mode */
     xxemul_elf_shared *elf_primary;
+    uint8_t arm_flat; /* a host-driven shared library: one region without permissions */
     struct xxemul_elf_names *elf_names;
     struct xxemul_elf_image *elf_images;
     char *linux_root; /* host folder with the system files of FreeBSD programs, or NULL */

@@ -214,7 +214,7 @@ typedef struct win_api {
     uint16_t export_ordinal;           /* zero retains the existing sorted named exports */
     uint16_t effective_export_ordinal; /* committed ordinal in the emitted EAT */
     uint8_t export_unnamed, unsupported, abi_ready, modeled;
-    uint8_t abi_word_size, abi_x86_32;
+    uint8_t abi_word_size, abi_x86_32, call_route;
 } win_api;
 
 typedef struct win_tls_image {
@@ -982,6 +982,13 @@ struct xxemul_windows {
     win_api apis[WIN_MAX_APIS];
     size_t api_count;
     uint16_t api_heads[WIN_API_BUCKETS], api_next[WIN_MAX_APIS]; /* API indices plus one */
+    struct {
+        uint64_t address;
+        size_t api_count;
+        uint32_t module_generation;
+        uint16_t index_plus_one;
+        uint8_t x86_64;
+    } api_step_cache[64];
     char data_qualified[WIN_CRT_DATA_SYMBOL_COUNT][145];
     win_module modules[WIN_MAX_MODULES];
     size_t module_count;
@@ -1267,6 +1274,35 @@ static void win_guest_memory_fault(xxemul_windows *process, uint64_t address, si
     e->windows_exception_code = 0xc0000005u;
 }
 
+/* Return only bytes on this readable or writable flat page. Leave sparse,
+ * synthetic, traced and faulting accesses to the regular memory helpers. */
+static inline uint8_t *win_guest_page(xxemul_windows *process, uint64_t address, unsigned access, size_t *available)
+{
+    const xxemul *e = process->emulator;
+    const uint64_t offset = address - e->region_address;
+    const size_t page_offset = (size_t)(offset & 4095u);
+    const win_memory_page *page;
+    uint32_t protect;
+    size_t span;
+
+    if (address < e->region_address || offset >= e->region_size || !e->in_step || e->windows != process ||
+        (e->arch != XXEMUL_ARCH_X86 && e->arch != XXEMUL_ARCH_ARM) || process->memory_pages == NULL ||
+        (XXEMUL_ENABLE_ELF && e->linux_process != NULL)) return NULL;
+    span = 4096u - page_offset;
+    if (span > e->region_size - (size_t)offset) span = e->region_size - (size_t)offset;
+    if (access == 0u &&
+        ((address < XXEMUL_WINDOWS_KUSER_SHARED_ADDRESS + XXEMUL_WINDOWS_KUSER_SHARED_SIZE &&
+          (address >= XXEMUL_WINDOWS_KUSER_SHARED_ADDRESS || XXEMUL_WINDOWS_KUSER_SHARED_ADDRESS - address < span)) ||
+         (process->runtime_base && address < process->runtime_base + 0x20000u &&
+          (address >= process->runtime_base || process->runtime_base - address < span)))) return NULL;
+    page = &process->memory_pages[(size_t)(offset / 4096u)];
+    protect = page->protect & 0x1ffu;
+    if (page->state != 0x1000u || !(protect & (access == 1u ? 0x44u : access == 8u && process->memory_dep ? 0x60u : 0x66u)) ||
+        (protect & (protect - 1u))) return NULL;
+    *available = span;
+    return e->region_data + (size_t)offset;
+}
+
 static int win_write(xxemul_windows *process, uint64_t address, const void *bytes, size_t count)
 {
     if (xxemul_write_memory(process->emulator, address, bytes, count) == XXEMUL_STATUS_OK) return 1;
@@ -1283,6 +1319,16 @@ static int win_read(xxemul_windows *process, uint64_t address, void *bytes, size
 
 static int win_store(xxemul_windows *process, uint64_t address, uint8_t size, uint64_t value)
 {
+    size_t span;
+    uint8_t *bytes = win_guest_page(process, address, 1u, &span);
+    if (bytes != NULL && size != 0u && size <= sizeof(value) && size <= span) {
+#if XXEMUL_LITTLE_ENDIAN_HOST
+        memcpy(bytes, &value, size);
+#else
+        for (unsigned i = 0u; i < size; ++i) bytes[i] = (uint8_t)(value >> (i * 8u));
+#endif
+        return 1;
+    }
     if (xxemul_store_integer(process->emulator, address, size, value) == XXEMUL_STATUS_OK) return 1;
     win_guest_memory_fault(process, address, size, 1u);
     return 0;
@@ -1290,6 +1336,18 @@ static int win_store(xxemul_windows *process, uint64_t address, uint8_t size, ui
 
 static int win_load(xxemul_windows *process, uint64_t address, uint8_t size, uint64_t *value)
 {
+    size_t span;
+    const uint8_t *bytes = win_guest_page(process, address, 0u, &span);
+    if (bytes != NULL && size != 0u && size <= sizeof(*value) && size <= span) {
+        uint64_t result = 0u;
+#if XXEMUL_LITTLE_ENDIAN_HOST
+        memcpy(&result, bytes, size);
+#else
+        for (unsigned i = 0u; i < size; ++i) result |= (uint64_t)bytes[i] << (i * 8u);
+#endif
+        *value = result;
+        return 1;
+    }
     if (xxemul_load_integer(process->emulator, address, size, value) == XXEMUL_STATUS_OK) return 1;
     win_guest_memory_fault(process, address, size, 0u);
     return 0;
@@ -1297,16 +1355,27 @@ static int win_load(xxemul_windows *process, uint64_t address, uint8_t size, uin
 
 static int win_guest_string(xxemul_windows *process, uint64_t address, char *buffer, size_t capacity, int wide)
 {
-    size_t i;
-    for (i = 0; i + 1 < capacity; ++i) {
-        uint64_t ch;
-        if (!win_load(process, address + i * (wide ? 2u : 1u), (uint8_t)(wide ? 2u : 1u), &ch)) return 0;
-        if (ch == 0) {
-            buffer[i] = '\0';
-            return 1;
+    const uint8_t unit = wide ? 2u : 1u;
+    size_t i = 0u;
+    while (i + 1u < capacity) {
+        const uint64_t cursor = address + i * unit;
+        size_t span;
+        const uint8_t *bytes = win_guest_page(process, cursor, 0u, &span);
+        if (bytes != NULL && span >= unit) {
+            size_t units = span / unit;
+            if (units > capacity - i - 1u) units = capacity - i - 1u;
+            for (size_t j = 0u; j < units; ++j) {
+                uint16_t ch = wide ? win_le16(bytes + j * 2u) : bytes[j];
+                if (ch > 0x7fu) return 0;
+                buffer[i++] = (char)ch;
+                if (ch == 0u) return 1;
+            }
+        } else {
+            uint64_t ch;
+            if (!win_load(process, cursor, unit, &ch) || ch > 0x7fu) return 0;
+            buffer[i++] = (char)ch;
+            if (ch == 0u) return 1;
         }
-        if (ch > 0x7f) return 0;
-        buffer[i] = (char)ch;
     }
     return 0;
 }
@@ -3630,9 +3699,31 @@ static size_t win_api_index(const xxemul_windows *process, uint64_t address)
     return SIZE_MAX;
 }
 
+static size_t win_api_step_index(xxemul_windows *process, uint64_t address)
+{
+    const size_t slot = (size_t)((address / WIN_THUNK_STRIDE ^ address / WIN_MODULE_STRIDE) & 63u);
+    const uint8_t x86_64 = (uint8_t)(process->emulator->mode == XXEMUL_MODE_X86_64);
+    size_t index;
+    /* Cache only the lookup, including the mode used for truncated x64
+     * aliases. The dispatcher still decides whether guest code runs here. */
+    if (process->api_step_cache[slot].index_plus_one && process->api_step_cache[slot].address == address &&
+        process->api_step_cache[slot].module_generation == process->module_lifecycle_generation &&
+        process->api_step_cache[slot].api_count == process->api_count && process->api_step_cache[slot].x86_64 == x86_64)
+        return (size_t)process->api_step_cache[slot].index_plus_one - 1u;
+    index = win_api_index(process, address);
+    if (index != SIZE_MAX) {
+        process->api_step_cache[slot].address = address;
+        process->api_step_cache[slot].module_generation = process->module_lifecycle_generation;
+        process->api_step_cache[slot].api_count = process->api_count;
+        process->api_step_cache[slot].x86_64 = x86_64;
+        process->api_step_cache[slot].index_plus_one = (uint16_t)(index + 1u);
+    }
+    return index;
+}
+
 int xxemul_windows_is_api_thunk(xxemul_windows *process, uint64_t address)
 {
-    return process != NULL && win_api_index(process, address) != SIZE_MAX;
+    return process != NULL && win_api_step_index(process, address) != SIZE_MAX;
 }
 
 /* Runtime trampolines live in the emulator's private arena, not in guest
@@ -5032,6 +5123,7 @@ static const win_api *win_api_named(const xxemul_windows *process, size_t bucket
  * suffix in reverse order so an older name in the same bucket survives. */
 static void win_api_rollback(xxemul_windows *process, size_t checkpoint)
 {
+    if (process->api_count > checkpoint) memset(process->api_step_cache, 0, sizeof(process->api_step_cache));
     while (process->api_count > checkpoint) {
         const size_t index = --process->api_count;
         process->api_heads[win_api_bucket(process->apis[index].name)] = process->api_next[index];
@@ -10204,6 +10296,27 @@ static int win_get_arg(xxemul_windows *process, uint8_t index, uint64_t *argumen
     return win_load(process, sp + 40u + (uint64_t)(index - 4u) * 8u, 8u, argument);
 }
 
+static int win_x86_stack_args(xxemul_windows *process, uint8_t first, uint8_t count, uint64_t *arg)
+{
+    const xxemul *e = process->emulator;
+    const uint64_t sp = e->x86.gpr[XXEMUL_X86_RSP];
+    if (first < count && (e->mode == XXEMUL_MODE_X86_32 || e->mode == XXEMUL_MODE_X86_64)) {
+        const uint8_t word = first == 0u ? 4u : 8u;
+        size_t span;
+        const uint8_t *bytes = win_guest_page(process, sp + (word == 4u ? 4u : 40u), 0u, &span);
+        if (bytes != NULL && span >= (size_t)(count - first) * word) {
+            for (uint8_t i = first; i < count; ++i, bytes += word)
+                arg[i] = word == 4u ? win_le32(bytes) : win_le64(bytes);
+            return 1;
+        }
+    }
+    /* A split or inaccessible stack must still fault on the first denied word. */
+    for (uint8_t i = first; i < count; ++i) {
+        if (!win_get_arg(process, i, &arg[i])) return 0;
+    }
+    return 1;
+}
+
 static void win_thread_shadow(xxemul *shadow, const win_thread_context *thread)
 {
     shadow->x86 = thread->cpu;
@@ -11180,10 +11293,36 @@ static xxemul_status win_crt_fill(xxemul_windows *process, uint64_t destination,
 
 static xxemul_status win_crt_string_length(xxemul_windows *process, uint64_t address, uint8_t unit_size, uint64_t *length)
 {
-    uint64_t ch;
-    for (*length = 0u; *length < WIN_MAX_IO / unit_size; ++*length) {
-        if (!win_load(process, address + *length * unit_size, unit_size, &ch)) return XXEMUL_STATUS_ADDRESS_FAULT;
-        if (ch == 0u) return XXEMUL_STATUS_OK;
+    const uint64_t limit = WIN_MAX_IO / unit_size;
+    *length = 0u;
+    while (*length < limit) {
+        const uint64_t cursor = address + *length * unit_size;
+        size_t span;
+        const uint8_t *bytes = win_guest_page(process, cursor, 0u, &span);
+        if (bytes != NULL && span >= unit_size) {
+            size_t units = span / unit_size;
+            if (units > limit - *length) units = (size_t)(limit - *length);
+            if (unit_size == 1u) {
+                const uint8_t *end = (const uint8_t *)memchr(bytes, 0, units);
+                if (end != NULL) {
+                    *length += (size_t)(end - bytes);
+                    return XXEMUL_STATUS_OK;
+                }
+            } else {
+                size_t i = 0u;
+                while (i < units && win_le16(bytes + 2u * i) != 0u) ++i;
+                if (i < units) {
+                    *length += i;
+                    return XXEMUL_STATUS_OK;
+                }
+            }
+            *length += units;
+        } else {
+            uint64_t ch;
+            if (!win_load(process, cursor, unit_size, &ch)) return XXEMUL_STATUS_ADDRESS_FAULT;
+            if (ch == 0u) return XXEMUL_STATUS_OK;
+            ++*length;
+        }
     }
     return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
 }
@@ -11255,18 +11394,24 @@ static xxemul_status win_crt_read_string(xxemul_windows *process, uint64_t addre
 
 static xxemul_status win_crt_parse_number(xxemul_windows *process, const uint64_t *arg, uint8_t word_size, int unsigned_value, uint64_t *result)
 {
-    char *text = NULL, *end = NULL;
-    size_t length = 0u;
+    char *owned = NULL, *end = NULL;
+    const char *text, *parsed_end;
+    size_t span;
     int base = (int32_t)arg[2];
     uint32_t guest_error = 0u;
-    xxemul_status status;
+    xxemul_status status = XXEMUL_STATUS_OK;
     if (base != 0 && (base < 2 || base > 36)) {
         guest_error = 22u;
         if (arg[1] != 0u && !win_store(process, arg[1], word_size, arg[0])) return XXEMUL_STATUS_ADDRESS_FAULT;
         return win_crt_errno(process, guest_error);
     }
-    status = win_crt_read_string(process, arg[0], &text, &length);
-    if (status != XXEMUL_STATUS_OK || text == NULL) return status;
+    text = (const char *)win_guest_page(process, arg[0], 0u, &span);
+    if (text == NULL || memchr(text, 0, span) == NULL) {
+        size_t length;
+        status = win_crt_read_string(process, arg[0], &owned, &length);
+        if (status != XXEMUL_STATUS_OK || owned == NULL) return status;
+        text = owned;
+    }
     if (unsigned_value) {
         const char *digits = text;
         unsigned long long parsed;
@@ -11276,11 +11421,11 @@ static xxemul_status win_crt_parse_number(xxemul_windows *process, const uint64_
         if (*digits == '-' || *digits == '+') ++digits;
         errno = 0;
         parsed = strtoull(digits, &end, base);
-        if (end == digits) end = text;
-        else if (errno == ERANGE || parsed > UINT32_MAX) {
+        parsed_end = end == digits ? text : end;
+        if (end != digits && (errno == ERANGE || parsed > UINT32_MAX)) {
             *result = UINT32_MAX;
             guest_error = 34u;
-        } else {
+        } else if (end != digits) {
             uint32_t narrowed = (uint32_t)parsed;
             *result = negative ? (uint32_t)(0u - narrowed) : narrowed;
         }
@@ -11288,6 +11433,7 @@ static xxemul_status win_crt_parse_number(xxemul_windows *process, const uint64_
         long long parsed;
         errno = 0;
         parsed = strtoll(text, &end, base);
+        parsed_end = end;
         if (errno == ERANGE || parsed > INT32_MAX) {
             *result = INT32_MAX;
             guest_error = 34u;
@@ -11296,10 +11442,9 @@ static xxemul_status win_crt_parse_number(xxemul_windows *process, const uint64_
             guest_error = 34u;
         } else *result = (uint32_t)(int32_t)parsed;
     }
-    if (arg[1] != 0u && !win_store(process, arg[1], word_size, arg[0] + (size_t)(end - text))) status = XXEMUL_STATUS_ADDRESS_FAULT;
+    if (arg[1] != 0u && !win_store(process, arg[1], word_size, arg[0] + (size_t)(parsed_end - text))) status = XXEMUL_STATUS_ADDRESS_FAULT;
     if (status == XXEMUL_STATUS_OK && guest_error != 0u) status = win_crt_errno(process, guest_error);
-    free(text);
-    (void)length;
+    free(owned);
     return status;
 }
 
@@ -11458,17 +11603,54 @@ done:
     return status;
 }
 
+static xxemul_status win_format_plain_integer(win_format_buffer *out, uint64_t value, char type, int is_signed)
+{
+    const char *digits = type == 'X' ? "0123456789ABCDEF" : "0123456789abcdef";
+    const unsigned radix = type == 'o' ? 8u : type == 'x' || type == 'X' ? 16u : 10u;
+    const int negative = is_signed && (value >> 63) != 0u;
+    /* Octal needs 22 digits for a 64-bit value. */
+    char text[24];
+    char *start = text + sizeof(text);
+    size_t count;
+    xxemul_status status;
+    if (negative) value = 0u - value;
+    do {
+        *--start = digits[value % radix];
+        value /= radix;
+    } while (value != 0u);
+    if (negative) *--start = '-';
+    count = win_format_fit(out, (size_t)(text + sizeof(text) - start));
+    status = win_format_reserve(out, count);
+    if (status != XXEMUL_STATUS_OK || count == 0u) return status;
+    if (out->wide) {
+        for (size_t i = 0u; i < count; ++i) win_put16(out->bytes + (out->length + i) * 2u, (uint8_t)start[i]);
+    } else memcpy(out->bytes + out->length, start, count);
+    out->length += count;
+    return XXEMUL_STATUS_OK;
+}
+
 static xxemul_status win_format_guest(xxemul_windows *process, uint64_t format, int format_wide, win_format_args *args, win_format_buffer *out)
 {
     uint64_t cursor = format, character, value;
-    size_t format_count = 0u;
+    size_t format_count = 0u, format_left = 0u;
+    const uint8_t *format_bytes = NULL;
     uint8_t word = (uint8_t)win_word_size(process->emulator), format_unit = format_wide ? 2u : 1u;
     xxemul_status status;
-    /* One lookahead unit; do not read past the terminating NUL. */
+    /* Keep a checked view of the current page. Consume only one lookahead
+     * unit, so a terminator at the end of a page never touches the next. */
 #define FORMAT_READ()                                                                                                                               \
     do {                                                                                                                                            \
-        if (format_count++ >= WIN_MAX_IO / format_unit || cursor > UINT64_MAX - format_unit || !win_load(process, cursor, format_unit, &character)) \
+        if (format_count++ >= WIN_MAX_IO / format_unit || cursor > UINT64_MAX - format_unit)                                                         \
             return XXEMUL_STATUS_ADDRESS_FAULT;                                                                                                     \
+        if (format_left < format_unit) format_bytes = win_guest_page(process, cursor, 0u, &format_left);                                             \
+        if (format_bytes != NULL && format_left >= format_unit) {                                                                                   \
+            character = format_wide ? win_le16(format_bytes) : *format_bytes;                                                                        \
+            format_bytes += format_unit;                                                                                                            \
+            format_left -= format_unit;                                                                                                             \
+        } else {                                                                                                                                   \
+            format_left = 0u;                                                                                                                       \
+            if (!win_load(process, cursor, format_unit, &character)) return XXEMUL_STATUS_ADDRESS_FAULT;                                            \
+        }                                                                                                                                          \
         cursor += format_unit;                                                                                                                      \
     } while (0)
 #define FORMAT_NEXT(bits)                                        \
@@ -11627,6 +11809,12 @@ static xxemul_status win_format_guest(xxemul_windows *process, uint64_t format, 
             if (bits == 8u) value = is_signed ? (uint64_t)(int64_t)(int8_t)value : (uint8_t)value;
             else if (bits == 16u) value = is_signed ? (uint64_t)(int64_t)(int16_t)value : (uint16_t)value;
             else if (bits == 32u) value = is_signed ? (uint64_t)(int64_t)(int32_t)value : (uint32_t)value;
+            if (!floating && flag_count == 0u && width == 0u && precision < 0) {
+                status = win_format_plain_integer(out, value, type, is_signed);
+                if (status != XXEMUL_STATUS_OK) return status;
+                FORMAT_READ();
+                continue;
+            }
             /* Normalise the host specifier and argument type; never forward
              * a guest %l or x64 %d to a mismatched host vararg. */
             if (!alternate) {
@@ -13798,6 +13986,58 @@ static uint32_t win_safearray_element_size(uint16_t, uint8_t);
 #include "xxemul_windows_nt.inc"
 #include "xxemul_windows_crypto.inc"
 
+enum {
+    WIN_CALL_UNRESOLVED, WIN_CALL_GENERAL, WIN_CALL_SPRINTF, WIN_CALL_PRINTF,
+    WIN_CALL_STRLEN, WIN_CALL_WCSLEN, WIN_CALL_STRTOL, WIN_CALL_STRTOUL,
+    WIN_CALL_UCRT_STDIO, WIN_CALL_CRT_IOB
+};
+
+static void win_call_resolve(win_api *api)
+{
+    const char *name = api->name;
+    api->call_route = WIN_CALL_GENERAL;
+    /* These CRT exports have no earlier module-specific handler. Other
+     * DLLs can export the same name and must retain the general dispatch. */
+    if (!win_equal(api->module, "msvcrt.dll") && !win_equal(api->module, "ucrtbase.dll") &&
+        !win_equal(api->module, "crtdll.dll")) return;
+    if (strcmp(name, "sprintf") == 0) api->call_route = WIN_CALL_SPRINTF;
+    else if (strcmp(name, "printf") == 0) api->call_route = WIN_CALL_PRINTF;
+    else if (strcmp(name, "strlen") == 0) api->call_route = WIN_CALL_STRLEN;
+    else if (strcmp(name, "wcslen") == 0) api->call_route = WIN_CALL_WCSLEN;
+    else if (strcmp(name, "strtol") == 0) api->call_route = WIN_CALL_STRTOL;
+    else if (strcmp(name, "strtoul") == 0) api->call_route = WIN_CALL_STRTOUL;
+    else if (strcmp(name, "__acrt_iob_func") == 0) api->call_route = WIN_CALL_CRT_IOB;
+    else if (win_prefix(name, "__stdio_common_")) api->call_route = WIN_CALL_UCRT_STDIO;
+}
+
+static void win_call_trace(const win_api *api, const uint64_t *arg)
+{
+    if (getenv("XXEMUL_WIN_API_TRACE"))
+        fprintf(stderr, "[xxemul API] %s::%s arg0=%llx arg1=%llx\n", api->module, api->name,
+                (unsigned long long)arg[0], (unsigned long long)arg[1]);
+}
+
+static xxemul_status win_call_sprintf(xxemul_windows *process, const uint64_t *arg, uint64_t *result,
+                                      int wide, int valist, int user)
+{
+    win_format_args arguments = {valist ? arg[2] : 0u, 2u, !valist};
+    /* wsprintf and wvsprintf truncate to 1023 characters plus the terminator. */
+    return win_format_result(process, arg[0], arg[1], wide, &arguments, user ? 1024u : WIN_MAX_IO, user, result);
+}
+
+static xxemul_status win_call_printf(xxemul_windows *process, const uint64_t *arg, uint64_t *result, int explicit_stream)
+{
+    win_format_args arguments = {0u, explicit_stream ? 2u : 1u, 1};
+    uint64_t stride = win_word_size(process->emulator) == 8u ? 48u : 32u;
+    return win_stdio_format(process, explicit_stream ? arg[0] : process->iob_address + stride,
+                            arg[explicit_stream ? 1u : 0u], &arguments, result);
+}
+
+static uint64_t win_crt_iob(const xxemul_windows *process, uint64_t stream)
+{
+    return process->iob_address + stream * (win_word_size(process->emulator) == 8u ? 48u : 32u);
+}
+
 static xxemul_status win_call(xxemul_windows *process, const win_api *api, const uint64_t *arg, uint64_t *result)
 {
     const char *name = api->name;
@@ -13808,9 +14048,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
     int wide;
 
     *result = 0;
-    if (getenv("XXEMUL_WIN_API_TRACE"))
-        fprintf(stderr, "[xxemul API] %s::%s arg0=%llx arg1=%llx\n", api->module, name,
-                (unsigned long long)arg[0], (unsigned long long)arg[1]);
+    win_call_trace(api, arg);
     if (win_equal(api->module, "advapi32.dll") && win_prefix(name, "Crypt"))
         return win_crypto_call(process, name, arg, result);
     if (win_equal(api->module, "imm32.dll") && win_equal(name, "ImmAssociateContext")) {
@@ -15671,8 +15909,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "__acrt_iob_func") == 0) {
-        uint64_t stride = word_size == 8u ? 48u : 32u;
-        *result = process->iob_address + arg[0] * stride;
+        *result = win_crt_iob(process, arg[0]);
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "sscanf") == 0) return win_scan_sscanf(process, arg[0], arg[1], result);
@@ -15718,19 +15955,10 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         strcmp(name, "wvsprintfA") == 0 || strcmp(name, "wvsprintfW") == 0) {
         int wide = win_suffix(name, "W") || win_equal(name, "swprintf");
         int valist = strcmp(name, "vsprintf") == 0 || win_prefix(name, "wvsprintf");
-        win_format_args arguments = {valist ? arg[2] : 0u, 2u, !valist};
-        /* wsprintfA/W and wvsprintfA/W write at most 1024 characters (bytes
-         * or WCHARs) including the terminator: longer output is truncated to
-         * 1023 + NUL and 1023 is returned. */
-        int user = win_prefix(name, "w");
-        size_t limit = user ? 1024u : WIN_MAX_IO;
-        return win_format_result(process, arg[0], arg[1], wide, &arguments, limit, user, result);
+        return win_call_sprintf(process, arg, result, wide, valist, win_prefix(name, "w"));
     }
     if (strcmp(name, "printf") == 0 || strcmp(name, "fprintf") == 0) {
-        int explicit_stream = strcmp(name, "fprintf") == 0;
-        win_format_args arguments = {0u, explicit_stream ? 2u : 1u, 1};
-        uint64_t stride = word_size == 8u ? 48u : 32u;
-        return win_stdio_format(process, explicit_stream ? arg[0] : process->iob_address + stride, arg[explicit_stream ? 1u : 0u], &arguments, result);
+        return win_call_printf(process, arg, result, strcmp(name, "fprintf") == 0);
     }
     if (win_prefix(name, "__stdio_common_")) return win_ucrt_stdio(process, name + 15u, arg, result);
     if (strcmp(name, "vfprintf") == 0) {
@@ -19515,14 +19743,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         }
         return XXEMUL_STATUS_OK;
     }
-    if (strcmp(name, "strlen") == 0) {
-        uint64_t character;
-        for (*result = 0u; *result < WIN_MAX_IO; ++*result) {
-            if (!win_load(process, arg[0] + *result, 1u, &character)) return XXEMUL_STATUS_ADDRESS_FAULT;
-            if (character == 0u) return XXEMUL_STATUS_OK;
-        }
-        return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    }
+    if (strcmp(name, "strlen") == 0) return win_crt_string_length(process, arg[0], 1u, result);
     if (strcmp(name, "wcslen") == 0) return win_crt_string_length(process, arg[0], 2u, result);
     if (strcmp(name, "strcmp") == 0 || strcmp(name, "strncmp") == 0 || strcmp(name, "_strcmpi") == 0 ||
         strcmp(name, "_stricmp") == 0 || strcmp(name, "_strnicmp") == 0)
@@ -20526,20 +20747,32 @@ static xxemul_status win_initterm_continue(xxemul_windows *process, uint64_t cur
     return XXEMUL_STATUS_OK;
 }
 
-static xxemul_status win_qsort_swap(xxemul_windows *process, const win_qsort_frame *frame, uint64_t left, uint64_t right)
+static xxemul_status win_qsort_swap_large(xxemul_windows *process, uint64_t left_address, uint64_t right_address, uint64_t size)
 {
     uint8_t first[4096], second[4096];
     uint64_t offset;
-    uint64_t left_address = frame->base + left * frame->size;
-    uint64_t right_address = frame->base + right * frame->size;
-    if (left == right) return XXEMUL_STATUS_OK;
-    for (offset = 0u; offset < frame->size;) {
-        size_t chunk = (size_t)(frame->size - offset > sizeof(first) ? sizeof(first) : frame->size - offset);
+    for (offset = 0u; offset < size;) {
+        size_t chunk = (size_t)(size - offset > sizeof(first) ? sizeof(first) : size - offset);
         if (!win_read(process, left_address + offset, first, chunk) || !win_read(process, right_address + offset, second, chunk) ||
             !win_write(process, left_address + offset, second, chunk) || !win_write(process, right_address + offset, first, chunk))
             return XXEMUL_STATUS_ADDRESS_FAULT;
         offset += chunk;
     }
+    return XXEMUL_STATUS_OK;
+}
+
+static xxemul_status win_qsort_swap(xxemul_windows *process, const win_qsort_frame *frame, uint64_t left, uint64_t right)
+{
+    const uint64_t left_address = frame->base + left * frame->size;
+    const uint64_t right_address = frame->base + right * frame->size;
+    uint64_t first, second;
+    uint8_t size;
+    if (left == right) return XXEMUL_STATUS_OK;
+    if (frame->size > sizeof(first)) return win_qsort_swap_large(process, left_address, right_address, frame->size);
+    size = (uint8_t)frame->size;
+    if (!win_load(process, left_address, size, &first) || !win_load(process, right_address, size, &second) ||
+        !win_store(process, left_address, size, second) || !win_store(process, right_address, size, first))
+        return XXEMUL_STATUS_ADDRESS_FAULT;
     return XXEMUL_STATUS_OK;
 }
 
@@ -20553,12 +20786,24 @@ static xxemul_status win_crt_call_compare(xxemul_windows *process, uint64_t call
                                         uint64_t left, uint64_t right)
 {
     const uint8_t word_size = win_word_size(process->emulator);
-    if (!callback_sp || !win_store(process, callback_sp, word_size, process->runtime_base + return_offset)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    const uint64_t return_ip = process->runtime_base + return_offset;
+    size_t span;
+    uint8_t *stack;
+    if (!callback_sp) return XXEMUL_STATUS_ADDRESS_FAULT;
+    stack = win_guest_page(process, callback_sp, 1u, &span);
     if (word_size == 8u) {
+        if (stack != NULL && span >= 8u) win_put64(stack, return_ip);
+        else if (!win_store(process, callback_sp, 8u, return_ip)) return XXEMUL_STATUS_ADDRESS_FAULT;
         process->emulator->x86.gpr[XXEMUL_X86_RCX] = left;
         process->emulator->x86.gpr[XXEMUL_X86_RDX] = right;
-    } else if (!win_store(process, callback_sp + 4u, 4u, left) || !win_store(process, callback_sp + 8u, 4u, right)) {
-        return XXEMUL_STATUS_ADDRESS_FAULT;
+    } else {
+        if (stack != NULL && span >= 12u) {
+            win_put32(stack, (uint32_t)return_ip);
+            win_put32(stack + 4u, (uint32_t)left);
+            win_put32(stack + 8u, (uint32_t)right);
+        } else if (!win_store(process, callback_sp, 4u, return_ip) ||
+                   !win_store(process, callback_sp + 4u, 4u, left) ||
+                   !win_store(process, callback_sp + 8u, 4u, right)) return XXEMUL_STATUS_ADDRESS_FAULT;
     }
     process->emulator->x86.ip = comparator;
     process->emulator->x86.gpr[XXEMUL_X86_RSP] = callback_sp;
@@ -20587,6 +20832,26 @@ static int win_seh_cxx_finish_target(xxemul_windows *, win_seh_frame *, xxemul_s
 static xxemul_status win_thread_yield(xxemul_windows *process, xxemul_step_info *info);
 static xxemul_status win_thread_finish(xxemul_windows *process, uint32_t code, xxemul_step_info *info);
 static void win_seh_abandon(xxemul_windows *process);
+static xxemul_status win_call_routed(xxemul_windows *process, const win_api *api, const uint64_t *arg, uint64_t *result)
+{
+    if (api->call_route == WIN_CALL_GENERAL) return win_call(process, api, arg, result);
+    *result = 0u;
+    win_call_trace(api, arg);
+    switch (api->call_route) {
+        case WIN_CALL_SPRINTF: return win_call_sprintf(process, arg, result, 0, 0, 0);
+        case WIN_CALL_PRINTF: return win_call_printf(process, arg, result, 0);
+        case WIN_CALL_STRLEN: return win_crt_string_length(process, arg[0], 1u, result);
+        case WIN_CALL_WCSLEN: return win_crt_string_length(process, arg[0], 2u, result);
+        case WIN_CALL_STRTOL:
+        case WIN_CALL_STRTOUL: return win_crt_parse_number(process, arg, win_word_size(process->emulator), api->call_route == WIN_CALL_STRTOUL, result);
+        case WIN_CALL_UCRT_STDIO: return win_ucrt_stdio(process, api->name + 15u, arg, result);
+        case WIN_CALL_CRT_IOB:
+            *result = win_crt_iob(process, arg[0]);
+            return XXEMUL_STATUS_OK;
+        default: return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    }
+}
+
 static int win_exception_api_name(const char *name)
 {
     return win_equal(name, "DebugBreak") || win_equal(name, "RtlAcquirePebLock") || win_equal(name, "RtlReleasePebLock") || win_equal(name, "InitializeCriticalSection") ||
@@ -20697,7 +20962,7 @@ static int win_arm_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
         *status = win_initterm_continue(process, ip, info);
         return 1;
     }
-    index = win_api_index(process, ip);
+    index = win_api_step_index(process, ip);
     if (index == SIZE_MAX) return 0;
     api = &process->apis[index];
     if (api->unsupported) {
@@ -20769,7 +21034,8 @@ static int win_arm_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
         arguments[index] = 0u;
     }
     dll_sequence_before = process->dll_sequence;
-    call_status = win_call(process, api, arguments, &result);
+    if (api->call_route == WIN_CALL_UNRESOLVED) win_call_resolve(api);
+    call_status = win_call_routed(process, api, arguments, &result);
     (void)win_store(process, win_current_teb(process) + (word_size == 8u ? 0x68u : 0x34u), 4u, process->last_error);
     if (info != NULL) {
         info->address = ip;
@@ -24063,13 +24329,13 @@ int xxemul_windows_ia64_try_step(xxemul_windows *process, xxemul_step_info *info
  * address nor an API thunk. The clocks are advanced here in that case, and the
  * guest state is untouched. Keep the conditions in step with that function. */
 /* The part of the test below that no ordinary instruction can change. */
-static int win_step_quiet_state(const xxemul_windows *process)
+static inline int win_step_quiet_state(const xxemul_windows *process, int allow_bsearch)
 {
     const win_thread_context *thread = &process->threads[process->thread_current];
     if (!process->process_initialized || process->startup_pending || process->dll_depth || process->seh_depth || !process->tls_started ||
         !thread->notify_started || (process->structures_ready && process->loader_lock_held)) return 0;
-    if (thread->bsearch_depth | thread->variant_reference_depth | thread->locale_enum_depth | thread->font_enum_depth | thread->apc_depth |
-        thread->image_list_read_depth) return 0;
+    if ((!allow_bsearch && thread->bsearch_depth) || (thread->variant_reference_depth | thread->locale_enum_depth | thread->font_enum_depth | thread->apc_depth |
+        thread->image_list_read_depth)) return 0;
     if (process->fdi || process->setup_queue_frames[process->thread_current]) return 0;
     return process->dll_scan_generation == process->module_lifecycle_generation && !process->dll_scan_slot;
 }
@@ -24077,7 +24343,7 @@ static int win_step_quiet_state(const xxemul_windows *process)
 int xxemul_windows_step_quiet(xxemul_windows *process)
 {
     const uint64_t ip = process->emulator->x86.ip, offset = ip - process->runtime_base;
-    if (!win_step_quiet_state(process)) return 0;
+    if (!win_step_quiet_state(process, 0)) return 0;
     if (offset >= WIN_RUNTIME_DISPATCH_MIN && offset <= WIN_RUNTIME_DISPATCH_MAX) return 0;
     if (ip == process->process_return || ip == process->thread_return || ip == process->image_base) return 0;
     if (((process->child_tick + 1u) & 63u) == 0u || win_api_index(process, ip) != SIZE_MAX) return 0;
@@ -24092,7 +24358,7 @@ int xxemul_windows_fast_begin(const xxemul_windows *process, xxemul_windows_fast
 {
     static int trace_memory = -1;
     if (trace_memory < 0) trace_memory = getenv("XXEMUL_TRACE_MEM") != NULL;
-    if (trace_memory || process == NULL || process->memory_pages == NULL || !win_step_quiet_state(process)) return 0;
+    if (trace_memory || process == NULL || process->memory_pages == NULL || !win_step_quiet_state(process, 0)) return 0;
     view->pages = process->memory_pages;
     view->span = process->emulator->region_size;
     /* Every 64th instruction does the periodic work of xxemul_windows_try_step(). */
@@ -24147,6 +24413,7 @@ int xxemul_windows_fast_code(const xxemul_windows *process, uint64_t ip, uint64_
     const win_memory_page *page;
     uint32_t protect;
 
+    if (ip - runtime >= WIN_RUNTIME_DISPATCH_MIN && ip - runtime <= WIN_RUNTIME_DISPATCH_MAX) return 0;
     if (ip < base || span < 15u || ip - base > span - 15u) return 0;
     page = &process->memory_pages[(size_t)((ip - base) / 4096u)];
     protect = page->protect & 0x1ffu;
@@ -24154,7 +24421,8 @@ int xxemul_windows_fast_code(const xxemul_windows *process, uint64_t ip, uint64_
     *low = page_start;
     *high = page_start + 4096u;
     if (*high > base + span - 14u) *high = base + span - 14u;
-    if (emulator->mode == XXEMUL_MODE_X86_64 && ip <= UINT32_MAX) {
+    if (emulator->mode == XXEMUL_MODE_X86_64 && ip <= UINT32_MAX &&
+        (api_low > UINT32_MAX || api_high > UINT64_C(0x100000000))) {
         /* Truncated thunk addresses, see win_api_index(). */
         const uint64_t alias_low = api_low & UINT32_MAX, alias_high = (api_high - 1u) & UINT32_MAX;
         if (alias_low > alias_high || !win_fast_avoid(ip, alias_low, alias_high + 1u, low, high)) return 0;
@@ -24167,13 +24435,44 @@ int xxemul_windows_fast_code(const xxemul_windows *process, uint64_t ip, uint64_
            win_fast_avoid(ip, process->image_base, process->image_base + 1u, low, high);
 }
 
+int xxemul_windows_try_crt_return(xxemul_windows *process, xxemul_status *status)
+{
+    xxemul *e = process->emulator;
+    const uint64_t ip = e->x86.ip, offset = ip - process->runtime_base;
+    const int search = offset == WIN_BSEARCH_RETURN_OFFSET;
+    size_t span;
+    if (!search && offset != WIN_QSORT_RETURN_OFFSET) return 0;
+    if (e->halted || e->step_trace >= 0 || e->elf_primary || e->linux_process || e->dos_mode || e->dos_hlt_waiting || e->win16 || e->os2 ||
+        e->memory_hook || e->debug_traps || (e->x86_debug[5] & 0xffu) || (e->x86.flags & 0x10100u) ||
+        !win_step_quiet_state(process, search)) return 0;
+    if (!search && (((process->child_tick + 1u) & 63u) == 0u || ip == process->process_return ||
+                    ip == process->thread_return || ip == process->image_base)) return 0;
+
+    /* The normal step checks execute permission even for runtime sentinels.
+     * Run that check here as well because a guard page records a fault. */
+    e->windows_native_policy_locked = 1u;
+    e->in_step = 1u;
+    e->x86_rep_partial = 0u;
+    e->fault_address_valid = 0u;
+    e->windows_exception_code = 0u;
+    if (win_guest_page(process, ip, 8u, &span) == NULL) (void)xxemul_windows_memory_access(process, ip, 1u, 8u, 1);
+    ++process->tick_clock;
+    if (search) {
+        (void)win_bsearch_try_step(process, ip, NULL, status);
+    } else {
+        ++process->child_tick;
+        *status = win_qsort_continue(process, ip, NULL);
+    }
+    return 1;
+}
+
 int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxemul_status *status)
 {
     uint64_t ip, return_address, value = 0;
     uint64_t dll_sequence_before;
     size_t index;
     uint64_t arguments[16] = {0};
-    uint8_t word_size, i;
+    uint8_t word_size, first_stack_arg = 0u, count;
     win_api *api;
     xxemul_status call_status;
     uint32_t wait_timeout = 0u;
@@ -24366,7 +24665,7 @@ int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
 #endif
         }
     }
-    index = win_api_index(process, ip);
+    index = win_api_step_index(process, ip);
     if (index == SIZE_MAX) return 0;
     api = &process->apis[index];
     xxemul_windows_trace_record(process->emulator);
@@ -24386,24 +24685,17 @@ int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
         return 1;
     }
     win_api_prepare_call(api);
+    count = api->argument_count < 16u ? api->argument_count : 16u;
     if (process->emulator->mode == XXEMUL_MODE_X86_64) {
         arguments[0] = process->emulator->x86.gpr[XXEMUL_X86_RCX];
         arguments[1] = process->emulator->x86.gpr[XXEMUL_X86_RDX];
         arguments[2] = process->emulator->x86.gpr[XXEMUL_X86_R8];
         arguments[3] = process->emulator->x86.gpr[XXEMUL_X86_R9];
-        for (i = 4; i < api->argument_count && i < 16; ++i) {
-            if (!win_get_arg(process, i, &arguments[i])) {
-                *status = XXEMUL_STATUS_ADDRESS_FAULT;
-                return 1;
-            }
-        }
-    } else {
-        for (i = 0; i < api->argument_count && i < 16; ++i) {
-            if (!win_get_arg(process, i, &arguments[i])) {
-                *status = XXEMUL_STATUS_ADDRESS_FAULT;
-                return 1;
-            }
-        }
+        first_stack_arg = 4u;
+    }
+    if (!win_x86_stack_args(process, first_stack_arg, count, arguments)) {
+        *status = XXEMUL_STATUS_ADDRESS_FAULT;
+        return 1;
     }
     if (getenv("XXEMUL_WIN_TRACE_APIS") != NULL) {
         fprintf(stderr, "[xxemul API] %s!%s ip=%llx return=%llx sp=%llx a0=%llx a1=%llx a2=%llx a3=%llx\n",
@@ -24423,6 +24715,8 @@ int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
                 fprintf(stderr, "[xxemul window] class=\"%s\" title=\"%s\"\n", window_class, window_title);
         }
     }
+    if (api->call_route == WIN_CALL_UNRESOLVED) win_call_resolve(api);
+    if (api->call_route != WIN_CALL_GENERAL) goto read_teb_error;
     if (win_version_9x_stub(process, api, &value)) {
         process->last_error = 120u;
         (void)win_store(process, win_current_teb(process) + 0x34u, 4u, 120u);
@@ -24516,16 +24810,18 @@ int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
         wait_timeout = (uint32_t)arguments[timeout_index];
         arguments[timeout_index] = 0u;
     }
+read_teb_error:
     {
         uint64_t teb_error;
         if (win_load(process, win_current_teb(process) + (word_size == 8u ? 0x68u : 0x34u), 4u, &teb_error)) process->last_error = (uint32_t)teb_error;
     }
-    if ((win_equal(api->name, "ExitProcess") || win_equal(api->name, "exit") || win_equal(api->name, "_exit")) && win_dll_exit_needed(process)) {
+    if (api->call_route == WIN_CALL_GENERAL &&
+        (win_equal(api->name, "ExitProcess") || win_equal(api->name, "exit") || win_equal(api->name, "_exit")) && win_dll_exit_needed(process)) {
         *status = win_dll_exit(process, (uint32_t)arguments[0], info);
         return 1;
     }
     dll_sequence_before = process->dll_sequence;
-    call_status = win_call(process, api, arguments, &value);
+    call_status = win_call_routed(process, api, arguments, &value);
     (void)win_store(process, win_current_teb(process) + (word_size == 8u ? 0x68u : 0x34u), 4u, process->last_error);
     if (call_status != XXEMUL_STATUS_OK && call_status != XXEMUL_STATUS_HALTED) {
         *status = call_status;
