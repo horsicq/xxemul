@@ -1,0 +1,363 @@
+/* Copyright (c) 2026 hors<horsicq@gmail.com> */
+
+/* Paths and folders of FreeBSD programs. Included by xxemul_freebsd.inc.
+ *
+ * A guest path is either absolute, below the folder of xxemul_linux_set_root,
+ * or relative to the current folder. The program starts in the host's working
+ * folder, which has no name below the root; "//w" stands for it here. */
+
+/* Where `path` leads from the folder `at` (NULL: the current one), without
+ * "." and "..". Returns 0 when it does not fit. */
+static int freebsd_full_path(const xxemul_linux_process *process, const char *at, const char *path, char *full, size_t capacity)
+{
+    char joined[2200];
+    size_t used = 0;
+    const char *p = joined;
+    int home;
+    if (at == NULL) at = process->cwd[0] ? process->cwd : "//w";
+    if (path[0] == '/') at = "";
+    if (snprintf(joined, sizeof(joined), "%s%s%s", at, path[0] == '/' ? "" : "/", path) >= (int)sizeof(joined)) return 0;
+    home = !strncmp(joined, "//w", 3) && (joined[3] == '/' || !joined[3]);
+    if (home) p += 3;
+    while (*p) {
+        size_t length;
+        while (*p == '/') ++p;
+        length = strcspn(p, "/");
+        if (!length || (length == 1u && p[0] == '.')) {
+            p += length;
+            continue;
+        }
+        if (length == 2u && p[0] == '.' && p[1] == '.') {
+            while (used && full[--used] != '/') {}
+        } else {
+            if (used + length + 5u > capacity) return 0;
+            full[used++] = '/';
+            memcpy(full + used, p, length);
+            used += length;
+        }
+        p += length;
+    }
+    if (home) {
+        memmove(full + 3, full, used);
+        memcpy(full, "//w", 3u);
+        used += 3u;
+    } else if (!used) full[used++] = '/';
+    full[used] = '\0';
+    return 1;
+}
+
+/* The host path of a guest path, there or not. */
+static int freebsd_host_path(const xxemul_linux_process *process, const char *guest, char *host, size_t capacity)
+{
+    char full[1100];
+    const char *relative = full, *root = process->root;
+    size_t length;
+    if (!*guest || !freebsd_full_path(process, NULL, guest, full, sizeof(full))) return 0;
+    if (!strncmp(full, "//w", 3)) {
+        relative += 3;
+        root = process->workdir;
+    } else {
+        const char *mounted = xxemul_host_mounts_unix(&process->mounts, full, &relative);
+        if (mounted) root = mounted;
+        else if (!full[1] && !root[0]) root = process->workdir;
+        else relative = full;
+    }
+    if (!root[0]) return 0;
+    while (*relative == '/') ++relative;
+    if (!*relative || xxemul_host_resolve(root, relative, host, capacity, 2) == 0u) {
+        length = strlen(root);
+        if (*relative) return 1;
+        if (length >= capacity) return 0;
+        memcpy(host, root, length + 1u);
+        return 1;
+    }
+    return xxemul_host_resolve(root, relative, host, capacity, 1) == 0u;
+}
+
+/* 0 when there is nothing, 1 for a file, 2 for a folder. */
+static int freebsd_find(xxemul_linux_process *process, const char *guest, char *host, size_t capacity, uint64_t *size)
+{
+    int kind;
+    *size = 0;
+    if (freebsd_host_path(process, guest, host, capacity)) {
+        kind = xxemul_host_path_kind(host);
+        if (kind == 2) {
+            *size = 512;
+            return 2;
+        }
+        if (kind == 1) return linux_host_size(process, guest, size);
+    }
+    snprintf(host, capacity, "%s", guest);
+    return linux_host_size(process, guest, size); /* the program itself */
+}
+
+/* A guest path argument that may count from an open folder. */
+static uint64_t freebsd_path_at(xxemul_linux_process *process, uint64_t directory, uint64_t address, char *path, size_t capacity)
+{
+    char given[1024];
+    linux_file *file = linux_fd(process, (int)(int32_t)directory);
+    if (!linux_guest_string(process, address, given, sizeof(given))) return linux_error(LINUX_EFAULT);
+    if (!given[0]) return linux_error(LINUX_ENOENT);
+    if (given[0] == '/' || (int32_t)directory == -100) snprintf(path, capacity, "%s", given);
+    else if (file == NULL) return linux_error(LINUX_EBADF);
+    else if (!file->directory) return linux_error(20); /* ENOTDIR */
+    else if (!freebsd_full_path(process, file->guest_path, given, path, capacity)) return linux_error(36); /* ENAMETOOLONG */
+    return 0;
+}
+
+static uint64_t freebsd_path_limit(uint64_t name)
+{
+    switch (name) {
+        case 1: return 32767;  /* LINK_MAX */
+        case 4: return 255;    /* NAME_MAX */
+        case 5: return 1024;   /* PATH_MAX */
+        case 6: return 512;    /* PIPE_BUF */
+        case 7: case 8: return 1; /* CHOWN_RESTRICTED, NO_TRUNC */
+        case 12: return 64;    /* FILESIZEBITS */
+        case 10: case 14: case 16: case 17: return 4096; /* sizes and alignment of transfers */
+        case 15: return 65536;
+        case 18: return 1023;  /* SYMLINK_MAX */
+        case 21: return 0;     /* no sparse files; below: no ACLs, no labels */
+        case 58: case 59: case 60: case 63: case 64: return 0;
+        default: return linux_error(LINUX_EINVAL);
+    }
+}
+
+typedef struct freebsd_listing {
+    linux_file *file;
+    uint64_t parent; /* inode number base */
+    int failed;
+} freebsd_listing;
+
+/* Append one struct dirent of FreeBSD 12. */
+static void freebsd_add_entry(void *context, const char *name, int directory)
+{
+    freebsd_listing *listing = (freebsd_listing *)context;
+    linux_file *file = listing->file;
+    size_t length = strlen(name), record = (24u + length + 1u + 7u) & ~(size_t)7;
+    uint64_t inode = listing->parent, next;
+    uint8_t *p;
+    const size_t at = file->size;
+    size_t i;
+    if (listing->failed || length > 255u) return;
+    if (!linux_file_reserve(file, at + record)) { /* this sets the size too */
+        listing->failed = 1;
+        return;
+    }
+    if (strcmp(name, ".") && strcmp(name, "..")) { /* the number freebsd_inode gives for the whole path */
+        inode = file->inode_hash;
+        inode = (inode ^ '/') * UINT64_C(0x100000001b3);
+        for (i = 0; i < length; ++i) inode = (inode ^ (uint8_t)name[i]) * UINT64_C(0x100000001b3);
+        inode = (inode & UINT32_MAX) + 2u;
+    }
+    p = file->data + at;
+    next = at + record;
+    for (i = 0; i < 8u; ++i) {
+        p[i] = (uint8_t)(inode >> (i * 8u));
+        p[8u + i] = (uint8_t)(next >> (i * 8u));
+    }
+    p[16] = (uint8_t)record;
+    p[17] = (uint8_t)(record >> 8);
+    p[18] = directory ? 4u : 8u;
+    p[20] = (uint8_t)length;
+    memcpy(p + 24, name, length);
+}
+
+static uint64_t freebsd_open_directory(xxemul_linux_process *process, const char *guest, const char *host)
+{
+    freebsd_listing listing;
+    uint64_t fd = linux_open(process, "", 0, 1);
+    linux_file *file = linux_fd(process, (int)fd);
+    if (file == NULL) return fd;
+    memset(&listing, 0, sizeof(listing));
+    file->directory = 1;
+    file->writable = 0;
+    if (!freebsd_full_path(process, NULL, guest, file->guest_path, sizeof(file->guest_path))) return linux_open_failed(process, (int)fd, 36);
+    snprintf(file->host_path, sizeof(file->host_path), "%s", host);
+    file->inode_hash = freebsd_path_hash(host);
+    listing.file = file;
+    listing.parent = freebsd_inode(host);
+    freebsd_add_entry(&listing, ".", 1);
+    freebsd_add_entry(&listing, "..", 1);
+    if (!xxemul_host_directory_list(host, freebsd_add_entry, &listing) || listing.failed) return linux_open_failed(process, (int)fd, LINUX_EIO);
+    return fd;
+}
+
+/* Whole records only, from the position of the descriptor. */
+static uint64_t freebsd_getdirentries(xxemul_linux_process *process, int fd, uint64_t address, uint64_t count, uint64_t base)
+{
+    linux_file *file = linux_fd(process, fd);
+    size_t at, length = 0;
+    if (file == NULL || !file->open) return linux_error(LINUX_EBADF);
+    if (!file->directory) return linux_error(LINUX_EINVAL);
+    if (base && !linux_guest_store(process, base, 8u, file->offset)) return linux_error(LINUX_EFAULT);
+    if (file->offset >= file->size) return 0;
+    at = (size_t)file->offset;
+    while (at + length + 24u <= file->size) {
+        const uint8_t *p = file->data + at + length;
+        const size_t record = p[16] | (size_t)p[17] << 8;
+        if (record < 24u || length + record > count || at + length + record > file->size) break;
+        length += record;
+    }
+    if (!length) return linux_error(LINUX_EINVAL);
+    if (!linux_guest_write(process, address, file->data + at, length)) return linux_error(LINUX_EFAULT);
+    file->offset += length;
+    return length;
+}
+
+static uint64_t freebsd_statfs(xxemul_linux_process *process, uint64_t address)
+{
+    uint8_t data[2344];
+    memset(data, 0, sizeof(data));
+    linux_put_value(process, data, 0, UINT32_C(0x20140518), 4);
+    linux_put_value(process, data, 4, 0x35, 4);
+    linux_put_value(process, data, 16, 4096, 8);
+    linux_put_value(process, data, 24, 4096, 8);
+    linux_put_value(process, data, 32, 1u << 20, 8);
+    linux_put_value(process, data, 40, 1u << 19, 8);
+    linux_put_value(process, data, 48, 1u << 19, 8);
+    linux_put_value(process, data, 56, 1u << 20, 8);
+    linux_put_value(process, data, 64, 1u << 19, 8);
+    linux_put_value(process, data, 184, 255, 4);
+    linux_put_value(process, data, 192, 1, 8);
+    memcpy(data + 280, "ufs", 3u);
+    memcpy(data + 296, "/dev/ada0p2", 11u);
+    memcpy(data + 1320, "/", 1u);
+    return linux_guest_write(process, address, data, sizeof(data)) ? 0 : linux_error(LINUX_EFAULT);
+}
+
+/* Files are written when they are closed: write those with this path now. */
+static void freebsd_flush(xxemul_linux_process *process, const char *host, int forget)
+{
+    int i;
+    for (i = 3; i < LINUX_MAX_FDS; ++i) {
+        linux_file *file = &process->files[i];
+        if (!file->used || !file->host_path[0] || strcmp(file->host_path, host)) continue;
+        if (forget) {
+            file->dirty = 0;
+            file->host_path[0] = '\0';
+        } else (void)linux_file_save(file);
+    }
+}
+
+static uint64_t freebsd_open_path(xxemul_linux_process *process, const char *path, uint64_t guest_flags)
+{
+    char host[1100];
+    uint64_t flags = guest_flags & 3u, size, fd;
+    linux_file *file;
+    int kind;
+    /* Known and without an effect here: NONBLOCK, SYNC, NOFOLLOW, NOCTTY, DIRECT, CLOEXEC, VERIFY, SEARCH, PATH, RESOLVE_BENEATH. */
+    if ((guest_flags & ~UINT64_C(0xf79f8f)) || (guest_flags & 3u) == 3u) return linux_error(LINUX_EINVAL);
+    if (guest_flags & 0x200u) flags |= 0x40u;
+    if (guest_flags & 0x400u) flags |= 0x200u;
+    if (guest_flags & 0x8u) flags |= 0x400u;
+    if (!strcmp(path, "/dev/null")) {
+        fd = linux_open(process, "", 0, 1);
+        file = linux_fd(process, (int)fd);
+        if (file != NULL) file->discard = 1;
+        return fd;
+    }
+    kind = strncmp(path, "/dev/", 5) ? freebsd_find(process, path, host, sizeof(host), &size) : 0;
+    if (kind == 2) {
+        if (guest_flags & 3u) return linux_error(21); /* EISDIR */
+        return freebsd_open_directory(process, path, host);
+    }
+    if (kind == 1) {
+        if (guest_flags & 0x20000u) return linux_error(20); /* DIRECTORY: ENOTDIR */
+        if ((guest_flags & 0xa00u) == 0xa00u) return linux_error(17); /* CREAT and EXCL: EEXIST */
+        freebsd_flush(process, host, 0);
+    }
+    fd = linux_open(process, path, flags, 0);
+    if (fd == linux_error(LINUX_EPERM)) return linux_error(LINUX_ENOENT); /* outside the folders the guest may see */
+    file = linux_fd(process, (int)fd);
+    if (file != NULL && file->dirty && !kind) (void)linux_file_save(file); /* the name is there from now on */
+    return fd;
+}
+
+static uint64_t freebsd_open(xxemul_linux_process *process, uint64_t directory, uint64_t address, uint64_t guest_flags)
+{
+    char path[1100];
+    uint64_t error = freebsd_path_at(process, directory, address, path, sizeof(path));
+    return error ? error : freebsd_open_path(process, path, guest_flags);
+}
+
+/* The calls about names. Returns 0 when `number` is not one of them. */
+static int freebsd_path_call(xxemul_linux_process *process, uint32_t number, const uint64_t *args, uint64_t *result)
+{
+    const uint64_t here = (uint32_t)-100;
+    char path[1100], host[1100], other[1100];
+    uint64_t size, directory = here, address = args[0];
+    linux_file *file;
+    int kind, done = 1;
+    switch (number) {
+        case 10: case 12: case 15: case 16: case 33: case 58: case 128: case 136: case 137: case 138: case 191: case 513: case 376: case 555: break;
+        case 489: case 490: case 491: case 496: case 500: case 501: case 503: case 547: case 552:
+            directory = args[0];
+            address = args[1];
+            break;
+        case 13: /* fchdir */
+            file = linux_fd(process, (int)(int32_t)args[0]);
+            if (file == NULL) *result = linux_error(LINUX_EBADF);
+            else if (!file->directory) *result = linux_error(20);
+            else {
+                snprintf(process->cwd, sizeof(process->cwd), "%s", file->guest_path);
+                *result = 0;
+            }
+            return 1;
+        default: return 0;
+    }
+    if (number == 552 && (args[3] & 0x4000u) && linux_guest_string(process, address, path, sizeof(path)) && !path[0]) { /* EMPTY_PATH */
+        *result = freebsd_fstat(process, (int)(int32_t)args[0], args[2]);
+        return 1;
+    }
+    *result = freebsd_path_at(process, directory, address, path, sizeof(path));
+    if (*result) return 1;
+    if (!strcmp(path, "/dev/null") || !strcmp(path, "/dev/tty")) {
+        *result = number == 552 ? freebsd_stat(process, args[2], 0, 0020666u, 3u) : number == 33 || number == 376 || number == 489 ? 0 : linux_error(LINUX_EINVAL);
+        return 1;
+    }
+    kind = freebsd_find(process, path, host, sizeof(host), &size);
+    if ((number == 58 || number == 500) && !strcmp(path, "/proc/curproc/file")) return 0;
+    if (!kind && number != 136 && number != 496) {
+        *result = linux_error(LINUX_ENOENT);
+        return 1;
+    }
+    *result = 0;
+    switch (number) {
+        case 191: case 513: *result = freebsd_path_limit(args[1]); break; /* pathconf, lpathconf */
+        case 552: *result = freebsd_stat(process, args[2], size, kind == 2 ? 0040755u : 0100755u, freebsd_inode(host)); break;
+        case 555: *result = freebsd_statfs(process, args[1]); break;
+        case 58: case 500: *result = linux_error(LINUX_EINVAL); break; /* no symbolic links here */
+        case 12: /* chdir */
+            if (kind != 2) *result = linux_error(20);
+            else if (!freebsd_full_path(process, NULL, path, other, sizeof(other)) || !linux_copy_string(process->cwd, sizeof(process->cwd), other)) *result = linux_error(36);
+            break;
+        case 136: case 496: /* mkdir */
+            if (kind) *result = linux_error(17);
+            else if (!freebsd_host_path(process, path, host, sizeof(host))) *result = linux_error(LINUX_ENOENT);
+            else if (xxemul_host_directory_create(host)) *result = linux_error(LINUX_EACCES);
+            break;
+        case 503: case 10: case 137: /* unlink, rmdir */
+            if (number == 137 || (number == 503 && (args[2] & 0x800u))) {
+                if (kind != 2) *result = linux_error(20);
+                else if (xxemul_host_directory_remove(host)) *result = linux_error(39); /* ENOTEMPTY */
+            } else if (kind == 2) *result = linux_error(LINUX_EPERM);
+            else {
+                freebsd_flush(process, host, 1);
+                if (xxemul_host_file_remove(host)) *result = linux_error(LINUX_EACCES);
+            }
+            break;
+        case 128: case 501: /* rename */
+            *result = freebsd_path_at(process, number == 501 ? args[2] : here, args[number == 501 ? 3 : 1], path, sizeof(path));
+            if (*result) break;
+            freebsd_flush(process, host, 0);
+            if (!freebsd_host_path(process, path, other, sizeof(other))) *result = linux_error(LINUX_ENOENT);
+            else {
+                freebsd_flush(process, other, 1);
+                if (strcmp(host, other) && !(kind == 2 ? xxemul_host_file_rename(host, other) == 0 : xxemul_host_file_replace(host, other, 1))) *result = linux_error(LINUX_EACCES);
+            }
+            break;
+        default: break; /* access, chmod, chown and utimes: nothing to refuse, nothing kept */
+    }
+    return done;
+}
