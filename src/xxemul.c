@@ -951,6 +951,18 @@ xxemul_status xxemul_windows_set_registry_file(xxemul *emulator, const char *pat
     return xxemul_windows_attach_registry_file(emulator->windows, path);
 }
 
+xxemul_status xxemul_windows_set_version(xxemul *emulator, xxemul_windows_version version)
+{
+    if (!emulator || emulator->in_step || emulator->windows || (unsigned)version > (unsigned)XXEMUL_WINDOWS_VERSION_11) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!XXEMUL_ENABLE_WINDOWS) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    if ((version == XXEMUL_WINDOWS_VERSION_95 || version == XXEMUL_WINDOWS_VERSION_98) &&
+        (emulator->arch != XXEMUL_ARCH_X86 || emulator->mode != XXEMUL_MODE_X86_32)) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    if ((version == XXEMUL_WINDOWS_VERSION_XP || version == XXEMUL_WINDOWS_VERSION_7) && emulator->arch == XXEMUL_ARCH_ARM) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    emulator->windows_version = (uint8_t)version;
+    emulator->windows_error[0] = '\0';
+    return XXEMUL_STATUS_OK;
+}
+
 xxemul_status xxemul_windows_set_guest_administrator(xxemul *emulator, int enabled)
 {
     if (!emulator || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
@@ -965,6 +977,14 @@ xxemul_status xxemul_windows_set_native_amd64(xxemul *emulator, int enabled)
     if (!XXEMUL_ENABLE_WINDOWS || !emulator->windows || emulator->arch != XXEMUL_ARCH_X86)
         return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
     emulator->windows_native_amd64 = enabled != 0;
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_windows_set_managed_limit(xxemul *emulator, uint64_t instructions)
+{
+    if (!emulator || emulator->in_step || !instructions) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!XXEMUL_ENABLE_WINDOWS || !emulator->windows) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    emulator->windows_managed_limit = instructions;
     return XXEMUL_STATUS_OK;
 }
 
@@ -1029,6 +1049,7 @@ int xxemul_process_exit_code(const xxemul *emulator)
 const char *xxemul_process_error(const xxemul *emulator)
 {
     const char *elf_error = XXEMUL_ENABLE_ELF ? xxemul_elf_primary_error(emulator) : NULL;
+    if (XXEMUL_ENABLE_WINDOWS && emulator != NULL && emulator->windows_error[0]) return emulator->windows_error;
     if (XXEMUL_ENABLE_AMIGAOS && emulator != NULL && emulator->amigaos != NULL) return xxemul_amigaos_error(emulator->amigaos);
     if (XXEMUL_ENABLE_OS2 && emulator != NULL && emulator->os2 != NULL) return xxemul_os2_error(emulator->os2);
 #if XXEMUL_ENABLE_WIN16
@@ -1788,7 +1809,10 @@ xxemul_status xxemul_set_mips64_state(xxemul *emulator, const xxemul_mips64_stat
     return XXEMUL_STATUS_OK;
 }
 
-static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info);
+static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info, uint64_t limit, uint64_t *retired);
+#if XXEMUL_ENABLE_WINDOWS && XXEMUL_ENABLE_X86
+uint64_t xxemul_x86_run_fast_accounted(xxemul *emulator, uint64_t limit);
+#endif
 
 static void xxemul_step_ring_record(xxemul *emulator)
 {
@@ -1831,7 +1855,7 @@ void xxemul_dump_step_history(xxemul *emulator)
     xxemul_step_ring_dump(emulator);
 }
 
-xxemul_status xxemul_step(xxemul *emulator, xxemul_step_info *info)
+static xxemul_status xxemul_step_impl(xxemul *emulator, xxemul_step_info *info, uint64_t limit, uint64_t *retired)
 {
     xxemul_status status;
 
@@ -1850,7 +1874,7 @@ xxemul_status xxemul_step(xxemul *emulator, xxemul_step_info *info)
         }
         status = XXEMUL_STATUS_OK;
     } else {
-        status = xxemul_step_inner(emulator, info);
+        status = xxemul_step_inner(emulator, info, limit, retired);
         if (XXEMUL_ENABLE_ELF && status == XXEMUL_STATUS_ADDRESS_FAULT && emulator->linux_process != NULL && xxemul_linux_memory_fault(emulator->linux_process))
             status = XXEMUL_STATUS_OK;
     }
@@ -1880,6 +1904,11 @@ xxemul_status xxemul_step(xxemul *emulator, xxemul_step_info *info)
     }
     emulator->in_step = 0;
     return status;
+}
+
+xxemul_status xxemul_step(xxemul *emulator, xxemul_step_info *info)
+{
+    return xxemul_step_impl(emulator, info, 0u, NULL);
 }
 
 static int xxemul_windows_fault_status(xxemul_status status)
@@ -1914,12 +1943,14 @@ static int xxemul_windows_x86_debug_break(xxemul *emulator, uint64_t ip)
 }
 #endif
 
-static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info)
+static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info, uint64_t limit, uint64_t *retired)
 {
     xxemul_status status;
     xxemul_x86_state api_before;
     xxemul_arm_state api_before_arm;
     int quiet = 0; /* the Windows layer has nothing to do before this x86 instruction */
+    (void)limit;
+    (void)retired;
     if (emulator == NULL) {
         return XXEMUL_STATUS_INVALID_ARGUMENT;
     }
@@ -2015,6 +2046,14 @@ static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info)
         return status;
     }
     if (emulator->arch == XXEMUL_ARCH_X86) {
+#if XXEMUL_ENABLE_WINDOWS
+        /* Periodic Windows service counted the first instruction already.
+         * Keep its successors in the same fast run. */
+        if (retired != NULL && emulator->windows != NULL && !quiet) {
+            *retired = xxemul_x86_run_fast_accounted(emulator, limit);
+            if (*retired != 0u) return XXEMUL_STATUS_OK;
+        }
+#endif
         uint64_t fault_ip;
         xxemul_x86_state before;
         xxemul_x86_segment_cache before_segments[6];
@@ -2155,9 +2194,10 @@ xxemul_status xxemul_run(xxemul *emulator, uint64_t instruction_limit, uint64_t 
             }
         }
 #endif
-        status = xxemul_step(emulator, &info);
+        uint64_t retired = 0u;
+        status = xxemul_step_impl(emulator, &info, instruction_limit - executed, &retired);
         if (status == XXEMUL_STATUS_OK || (status == XXEMUL_STATUS_HALTED && info.size != 0u)) {
-            ++executed;
+            executed += retired != 0u ? retired : 1u;
         }
         if (status != XXEMUL_STATUS_OK) {
             if (instructions_executed != NULL) {

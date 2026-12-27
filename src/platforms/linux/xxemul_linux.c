@@ -775,7 +775,12 @@ static int linux_initial_stack(xxemul_linux_process *process, int argc, const ch
     }
     if (process->emulator->arch == XXEMUL_ARCH_X86) {
         process->emulator->x86.gpr[XXEMUL_X86_RSP] = sp;
-        if (process->freebsd && process->is_64) process->emulator->x86.gpr[XXEMUL_X86_RDI] = sp;
+        if (process->freebsd && process->is_64) {
+            /* As in exec_setregs(): the entry point is entered like a called
+             * function, so RSP + 8 is a multiple of 16. */
+            process->emulator->x86.gpr[XXEMUL_X86_RSP] = sp - 8u;
+            process->emulator->x86.gpr[XXEMUL_X86_RDI] = sp;
+        }
         process->emulator->x86.segment[XXEMUL_X86_CS] = process->is_64 ? 0x33u : 0x23u;
         process->emulator->x86.segment[XXEMUL_X86_SS] = 0x2bu;
         process->emulator->x86.segment[XXEMUL_X86_DS] = 0x2bu;

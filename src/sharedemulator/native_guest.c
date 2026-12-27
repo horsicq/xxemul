@@ -326,6 +326,15 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
         }
     }
 #endif
+#if defined(CX_NATIVE_WINDOWS) && XXEMUL_ENABLE_WINDOWS
+    status = options->windows_version ? xxemul_windows_set_version(machine->emulator, options->windows_version) : XXEMUL_STATUS_OK;
+    if (status != XXEMUL_STATUS_OK) {
+        snprintf(error, error_size, options->windows_version >= XXEMUL_WINDOWS_VERSION_XP ? "This Windows version does not run programs for this processor" :
+                 "Windows 95 and 98 run 32-bit x86 programs only");
+        guest_close(machine);
+        return NULL;
+    }
+#endif
     const char *fallback_argv[] = {options->path};
     int argc = options->argc > 0 ? options->argc : 1;
     const char *const *argv = options->argc > 0 ? options->argv : fallback_argv;
@@ -346,6 +355,8 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
         status = xxemul_windows_set_guest_administrator(machine->emulator, 1);
     if (status == XXEMUL_STATUS_OK && options->native_amd64)
         status = xxemul_windows_set_native_amd64(machine->emulator, 1);
+    if (status == XXEMUL_STATUS_OK && options->managed_limit)
+        status = xxemul_windows_set_managed_limit(machine->emulator, options->managed_limit);
     if (status == XXEMUL_STATUS_OK && (options->registry_file || options->registry_in_memory)) {
         status = xxemul_windows_set_registry_file(machine->emulator, options->registry_file);
         if (status != XXEMUL_STATUS_OK) {

@@ -558,6 +558,10 @@ typedef struct xxemul_arm_decode_cache_entry {
     cdisasm_arm_instruction instruction;
 } xxemul_arm_decode_cache_entry;
 
+/* Defined in xxemul_arm64_fast.inc: the entries above and, behind them, the
+ * blocks of the fast loops. NULL without memory. */
+static xxemul_arm_decode_cache_entry *xxemul_arm_cache(xxemul *emulator);
+
 static xxemul_status xxemul_arm_decode_current(xxemul *emulator, cdisasm_arm_instruction *instruction)
 {
     xxemul_arm_decode_cache_entry *cached = NULL;
@@ -583,11 +587,9 @@ static xxemul_status xxemul_arm_decode_current(xxemul *emulator, cdisasm_arm_ins
     if (emulator->mode == XXEMUL_MODE_ARM_T32 && (xxemul_arm_itstate(emulator) & 15u))
         flags.bitmap[CDISASM_ARM_DECODE_FLAGS_OPTION_BITMAP] |= CDISASM_ARM_DECODE_OPTION_IN_IT_BLOCK;
     if (available == 4u) {
-        /* An ARM emulator has no x86 cache; its slot holds this one. */
-        if (!emulator->x86_decode_cache)
-            emulator->x86_decode_cache = (xxemul_x86_decode_cache_entry *)xx_mem_calloc(XXEMUL_ARM_DECODE_CACHE_SIZE, sizeof(xxemul_arm_decode_cache_entry));
-        if (emulator->x86_decode_cache) {
-            cached = (xxemul_arm_decode_cache_entry *)(void *)emulator->x86_decode_cache + ((emulator->arm.pc >> 1u) & (XXEMUL_ARM_DECODE_CACHE_SIZE - 1u));
+        cached = xxemul_arm_cache(emulator);
+        if (cached) {
+            cached += ((emulator->arm.pc >> 1u) & (XXEMUL_ARM_DECODE_CACHE_SIZE - 1u));
             cached_word = (uint32_t)code[0] | ((uint32_t)code[1] << 8u) | ((uint32_t)code[2] << 16u) | ((uint32_t)code[3] << 24u);
             cached_key = 1u | ((uint32_t)emulator->mode << 1u) | ((flags.bitmap[CDISASM_ARM_DECODE_FLAGS_OPTION_BITMAP] & CDISASM_ARM_DECODE_OPTION_IN_IT_BLOCK) ? UINT32_C(0x80000000) : 0u);
         }

@@ -499,6 +499,7 @@ struct xxemul {
     int windows_fault_dispatch;
     int windows_guest_administrator;
     int windows_native_amd64;
+    uint64_t windows_managed_limit; /* CIL instructions; zero for the default */
     uint8_t windows_native_dll_count;
     uint8_t windows_native_policy_locked;
     uint8_t windows_default_actctx;
@@ -660,6 +661,8 @@ struct xxemul {
     uint64_t mips_thread_pointer; /* set_thread_area; RDHWR $29 reads it */
     uint64_t arm_exclusive_address, arm_exclusive_value[2]; /* A64 load-exclusive */
     unsigned arm_exclusive_size;                            /* bytes, 0 for no reservation */
+    uint8_t windows_version;                                /* xxemul_windows_version */
+    char windows_error[256];                                /* why the chosen Windows cannot start the program */
 };
 
 cdisasm_cpu_id xxemul_default_cpu(xxemul_arch arch);

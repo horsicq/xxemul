@@ -70,12 +70,10 @@
 
 #define WIN_RUNTIME_SIZE UINT64_C(0x200000)
 #define WIN_ALLOCATION_GRANULARITY UINT64_C(0x10000)
-#define WIN_OS_VERSION_MAJOR 10u
-#define WIN_OS_VERSION_MINOR 0u
-#define WIN_OS_VERSION_BUILD 19045u
 #define WIN_MODULE_THUNK_RVA UINT64_C(0x8000)
 #define WIN_THUNK_STRIDE UINT64_C(16)
 #define WIN_MAX_APIS 8192u
+#define WIN_API_BUCKETS (WIN_MAX_APIS * 2u)
 #define WIN_MAX_MODULE_APIS 1024u
 #define WIN_MAX_THREADS 32u
 /* Per-worker TEBs occupy the reserved gap after modeled DLLs, before CRT data. */
@@ -215,7 +213,8 @@ typedef struct win_api {
     uint8_t caller_cleans;
     uint16_t export_ordinal;           /* zero retains the existing sorted named exports */
     uint16_t effective_export_ordinal; /* committed ordinal in the emitted EAT */
-    uint8_t export_unnamed, unsupported;
+    uint8_t export_unnamed, unsupported, abi_ready, modeled;
+    uint8_t abi_word_size, abi_x86_32;
 } win_api;
 
 typedef struct win_tls_image {
@@ -233,7 +232,7 @@ typedef struct win_module {
     uint64_t base;
     uint16_t api_indices[WIN_MAX_MODULE_APIS];
     uint16_t api_count;
-    uint8_t building;
+    uint8_t building, catalogue, modeled, strict;
     uint64_t image_size, allocation, init_order, ldr_name, ldr_name_capacity;
     uint32_t generation, references, entry_rva, code_rva, export_rva, export_size, resource_rva, resource_size, dependencies;
     uint8_t real, live, initialized, initializing, data_only, thread_callbacks_disabled, primary;
@@ -981,6 +980,8 @@ struct xxemul_windows {
     win_registry registry;
     win_registry_file *registry_file;
     int registry_shared;
+    uint8_t version_loading;        /* the program is being loaded: explain missing system functions */
+    uint8_t version_registry_ready; /* see win_version_registry */
     win_reg_handle registry_handles[WIN_REG_HANDLES];
     uint32_t registry_next_handle, temp_counter;
     char program_path[1024], guest_program_path[1024];
@@ -993,7 +994,7 @@ struct xxemul_windows {
     char *drive_roots[26]; /* host folders mounted on D..Z, '/' separators */
     win_api apis[WIN_MAX_APIS];
     size_t api_count;
-    uint32_t api_hashes[WIN_MAX_APIS]; /* win_name_hash of apis[i].name */
+    uint16_t api_heads[WIN_API_BUCKETS], api_next[WIN_MAX_APIS]; /* API indices plus one */
     char data_qualified[WIN_CRT_DATA_SYMBOL_COUNT][145];
     win_module modules[WIN_MAX_MODULES];
     size_t module_count;
@@ -3073,6 +3074,10 @@ static uint8_t win_argument_count(const char *name)
         return 1u;
     if (win_equal(name, "NtQueryInformationThread") || win_equal(name, "ZwQueryInformationThread") || win_equal(name, "ZwQueryInformationProcess")) return 5u;
     if (win_equal(name, "NtQueryInformationProcess")) return 5u;
+    if (win_equal(name, "RtlGetVersion")) return 1u;
+    if (win_equal(name, "GetStringTypeExA") || win_equal(name, "GetStringTypeExW") || win_equal(name, "ReadConsoleA")) return 5u;
+    if (win_equal(name, "ExpandEnvironmentStringsA")) return 3u;
+    if (win_equal(name, "RtlGetNtVersionNumbers")) return 3u;
     if (win_equal(name, "IsBadReadPtr") || win_equal(name, "IsBadWritePtr")) return 2u;
     if (win_equal(name, "CompareFileTime")) return 2u;
     if (win_equal(name, "WriteProcessMemory")) return 5u;
@@ -4980,82 +4985,50 @@ static const win_export_spec *win_explicit_export(const char *module, uint16_t o
     return NULL;
 }
 static int win_export_for_module(const char *module, const char *name);
-static uint64_t win_resolve_entry(xxemul_windows *process, const char *module, const char *name, const win_export_spec *explicit_export)
+static uint32_t win_registry_find_path(win_registry *registry, const uint16_t *path, int create, int volatile_key, int *key);
+static int win_reg_name_equal(const uint16_t *a, const uint16_t *b);
+#include "xxemul_windows_version.inc"
+
+static size_t win_api_bucket(const char *name)
 {
-    size_t i;
-    win_api *api;
-    uint64_t address;
-    uint32_t name_hash;
+    return win_name_hash(name) & (WIN_API_BUCKETS - 1u);
+}
+
+static const win_api *win_api_named(const xxemul_windows *process, size_t bucket, const char *module, const char *name)
+{
+    for (uint16_t entry = process->api_heads[bucket]; entry; entry = process->api_next[entry - 1u]) {
+        const win_api *api = &process->apis[entry - 1u];
+        if (!strcmp(api->name, name) && win_equal(api->module, module)) return api;
+    }
+    return NULL;
+}
+
+/* Module setup appends thunks in guest address order. Unlink a failed
+ * suffix in reverse order so an older name in the same bucket survives. */
+static void win_api_rollback(xxemul_windows *process, size_t checkpoint)
+{
+    while (process->api_count > checkpoint) {
+        const size_t index = --process->api_count;
+        process->api_heads[win_api_bucket(process->apis[index].name)] = process->api_next[index];
+    }
+}
+
+/* Most synthetic exports are never called. Keep their guest addresses
+ * and PE entries eager, and fill in the host calling convention once. */
+static void win_api_prepare_call(win_api *api)
+{
+    const char *module = api->module, *name = api->name;
     int is_crt;
-    win_module *mapped = win_find_module(process, module, 0);
-    if (mapped == NULL) {
-        if (win_loadable_module(process, module)) mapped = win_find_module(process, module, 1);
-        else mapped = win_dll_at(process, win_dll_load(process, module, 0u));
-    }
-    if (mapped == NULL) return 0;
-    if (mapped->real) return win_dll_export(process, mapped, name, 0u, explicit_export && !explicit_export->name);
-    module = mapped->name;
-    if (strcmp(name, "GetProcAddressA") == 0) name = "GetProcAddress";
-    if (win_catalogue_case_mismatch(name)) return 0u;
-    /* Only a module we actually model is held to the catalogue's ownership
-     * rules. An unmodeled dependency (MSVBVM60.DLL, vbrun, a third-party
-     * runtime) must still bind: its exports are not in our catalogue, and
-     * refusing them makes the whole image unloadable (46 VB6 protectors). */
-    if (win_catalogue_module(module) && win_catalogue_export_of(name) && !win_export_for_module(module, name)) return 0u;
-    if (!explicit_export) explicit_export = win_explicit_export(module, 0u, name);
-    if (win_strict_exports_module(module) && !explicit_export) return 0u;
-    if (!explicit_export && win_explicit_module(module) && name[0] == '#') return 0u;
-    /* Known new names keep their actual DLL ownership; do not create a lazy
-     * alias in another modeled module. Real DLL exports were handled above. */
-    /* A modeled module may not claim another module's documented export. An
-     * unmodeled dependency (olepro32, a vendor DLL) has no catalogue identity
-     * to conflict with, so it must still get a lazy thunk. */
-    if ((win_catalogue_module(module) || win_explicit_module(module)) &&
-        (!win_index_ready() || win_index_find(name, WIN_INDEX_EXPLICIT, NULL))) {
-        for (i = 0u; i < sizeof(win_explicit_exports) / sizeof(win_explicit_exports[0]); ++i)
-            if (win_explicit_exports[i].name && !strcmp(name, win_explicit_exports[i].name) && !win_equal(module, win_explicit_exports[i].module)) {
-                /* CE's coredll intentionally aggregates existing non-CRT services;
-                 * retain the callable policy without claiming their NT ordinals. */
-                if (!win_equal(module, "coredll.dll")) return 0u;
-                explicit_export = &win_explicit_exports[i];
-            }
-    }
+
+    if (api->abi_ready) return;
     is_crt = win_crt_api(name) || win_equal(module, "crtdll.dll") || win_suffix(module, "msvcrt.dll") ||
              win_suffix(module, "ucrtbase.dll") || strstr(module, "api-ms-win-crt-") != NULL;
     /* A name lazily bound from a completely unmodeled dependency (MSVBVM60,
      * vbrun, a vendor runtime) has no known calling convention. Default to
      * caller-cleans so a never-called thunk cannot corrupt the stack; a wrong
      * stdcall count is worse than a one-off stack drift. */
-    if (!win_catalogue_module(module) && !win_explicit_module(module) && !win_equal(module, "shfolder.dll")) is_crt = 1;
-    {
-        int crtdll = win_equal(module, "crtdll.dll");
-        unsigned data_index;
-        for (data_index = 0; data_index < sizeof(win_crt_data_exports) / sizeof(win_crt_data_exports[0]); ++data_index) {
-            const char *crtdll_name = win_crt_data_exports[data_index].crtdll_name;
-            if (win_equal(name, win_crt_data_exports[data_index].name) || (crtdll && crtdll_name && win_equal(name, crtdll_name))) {
-                snprintf(process->data_qualified[data_index], sizeof(process->data_qualified[data_index]), "%s!%s", module, name);
-                return win_data_address(process, data_index);
-            }
-        }
-    }
-    name_hash = win_name_hash(name);
-    for (i = 0; i < process->api_count; ++i) {
-        if (process->api_hashes[i] == name_hash && strcmp(process->apis[i].name, name) == 0 && win_equal(process->apis[i].module, module))
-            return process->apis[i].address;
-    }
-    if (process->api_count >= WIN_MAX_APIS || mapped->api_count >= WIN_MAX_MODULE_APIS) return 0;
-    api = &process->apis[process->api_count];
-    /* A failed module construction can roll api_count back to a used slot. */
-    memset(api, 0, sizeof(*api));
-    process->api_hashes[process->api_count] = name_hash;
-    if (!win_copy(api->module, sizeof(api->module), module) || !win_copy(api->name, sizeof(api->name), name)) return 0;
-    snprintf(api->qualified, sizeof(api->qualified), "%s!%s", api->module, api->name);
-    if (explicit_export) {
-        api->export_ordinal = win_equal(module, explicit_export->module) ? explicit_export->ordinal : 0u;
-        api->export_unnamed = (uint8_t)(explicit_export->name == NULL);
-        api->unsupported = explicit_export->unsupported;
-    }
-    api->argument_count = api->unsupported ? 0u : win_argument_count(name);
+    if (!api->modeled && !win_equal(module, "shfolder.dll")) is_crt = 1;
+    api->argument_count = win_argument_count(name);
     if (win_equal(module, "gdiplus.dll")) {
         if (win_equal(name, "GdipAlloc") || win_equal(name, "GdipFree") || win_equal(name, "GdipDisposeImage") ||
             win_equal(name, "GdiplusShutdown")) api->argument_count = 1u;
@@ -5067,22 +5040,98 @@ static uint64_t win_resolve_entry(xxemul_windows *process, const char *module, c
         if (win_equal(name, "UuidCreate") || win_equal(name, "RpcStringFreeW")) api->argument_count = 1u;
         if (win_equal(name, "UuidToStringW")) api->argument_count = 2u;
     }
-    if (process->emulator->mode == XXEMUL_MODE_X86_32 && win_equal(name, "WindowFromPoint")) api->argument_count = 2u;
-    if (win_word_size(process->emulator) == 4u && win_equal(name, "PtInRect")) api->argument_count = 3u;
-    if (process->emulator->mode == XXEMUL_MODE_X86_32 && strcmp(name, "SetFilePointerEx") == 0) api->argument_count = 5u;
-    if (process->emulator->mode == XXEMUL_MODE_X86_32 &&
+    if (api->abi_x86_32 && win_equal(name, "WindowFromPoint")) api->argument_count = 2u;
+    if (api->abi_word_size == 4u && win_equal(name, "PtInRect")) api->argument_count = 3u;
+    if (api->abi_x86_32 && strcmp(name, "SetFilePointerEx") == 0) api->argument_count = 5u;
+    if (api->abi_x86_32 &&
         (win_equal(name, "VerSetConditionMask") || win_equal(name, "VerifyVersionInfoA") || win_equal(name, "VerifyVersionInfoW")))
         api->argument_count = 4u; /* The 64-bit condition mask occupies two stack words. */
-    if (process->emulator->mode == XXEMUL_MODE_X86_32 && win_equal(name, "EventUnregister")) api->argument_count = 2u;
-    if (process->emulator->mode == XXEMUL_MODE_X86_32 && (win_equal(name, "EventSetInformation") || win_equal(name, "EventWrite")))
+    if (api->abi_x86_32 && win_equal(name, "EventUnregister")) api->argument_count = 2u;
+    if (api->abi_x86_32 && (win_equal(name, "EventSetInformation") || win_equal(name, "EventWrite")))
         api->argument_count = 5u; /* ETW REGHANDLE (first arg) is a 64-bit value: one extra x86 stack word. */
-    if (process->emulator->mode == XXEMUL_MODE_X86_32 && win_equal(name, "EventWriteTransfer")) api->argument_count = 7u;
-    if (win_word_size(process->emulator) == 8u && strcmp(name, "_lseeki64") == 0) api->argument_count = 3u;
-    if (process->emulator->mode == XXEMUL_MODE_X86_32 && strcmp(name, "_isnan") == 0) api->argument_count = 2u; /* One double in two stack words. */
-    if (win_word_size(process->emulator) == 8u && strcmp(name, "_chsize_s") == 0) api->argument_count = 2u;
-    if (process->emulator->mode == XXEMUL_MODE_X86_32 && win_unmodelled_stack_words(module, name, &api->argument_count))
+    if (api->abi_x86_32 && win_equal(name, "EventWriteTransfer")) api->argument_count = 7u;
+    if (api->abi_word_size == 8u && strcmp(name, "_lseeki64") == 0) api->argument_count = 3u;
+    if (api->abi_x86_32 && strcmp(name, "_isnan") == 0) api->argument_count = 2u; /* One double in two stack words. */
+    if (api->abi_word_size == 8u && strcmp(name, "_chsize_s") == 0) api->argument_count = 2u;
+    if (api->abi_x86_32 && win_unmodelled_stack_words(module, name, &api->argument_count))
         is_crt = 0; /* WINAPI, unlike the caller-cleans default for unmodelled modules. */
     api->caller_cleans = (uint8_t)(is_crt || win_equal(name, "wsprintfA") || win_equal(name, "wsprintfW") || win_equal(module, "cabinet.dll"));
+    api->abi_ready = 1u;
+}
+
+/* The caller can reuse a module it has already looked up by name. */
+static uint64_t win_resolve_entry_mapped(xxemul_windows *process, const char *module, const char *name, const win_export_spec *explicit_export,
+                                         win_module *mapped)
+{
+    size_t i;
+    win_api *api;
+    uint64_t address;
+    size_t bucket;
+    const win_api *existing;
+    if (!mapped) mapped = win_find_module(process, module, 0);
+    if (mapped == NULL) {
+        if (win_loadable_module(process, module)) mapped = win_find_module(process, module, 1);
+        else mapped = win_dll_at(process, win_dll_load(process, module, 0u));
+    }
+    if (mapped == NULL) return 0;
+    if (mapped->real) return win_dll_export(process, mapped, name, 0u, explicit_export && !explicit_export->name);
+    module = mapped->name;
+    if (win_version_hides_export(process, module, name)) {
+        win_version_missing(process, module, name);
+        return 0u;
+    }
+    if (strcmp(name, "GetProcAddressA") == 0) name = "GetProcAddress";
+    if (win_catalogue_case_mismatch(name)) return 0u;
+    /* Only a module we actually model is held to the catalogue's ownership
+     * rules. An unmodeled dependency (MSVBVM60.DLL, vbrun, a third-party
+     * runtime) must still bind: its exports are not in our catalogue, and
+     * refusing them makes the whole image unloadable (46 VB6 protectors). */
+    if (mapped->catalogue && win_catalogue_export_of(name) && !win_export_for_module(module, name)) return 0u;
+    if (!explicit_export) explicit_export = win_explicit_export(module, 0u, name);
+    if (mapped->strict && !explicit_export) return 0u;
+    if (!explicit_export && mapped->modeled && name[0] == '#') return 0u;
+    /* Known new names keep their actual DLL ownership; do not create a lazy
+     * alias in another modeled module. Real DLL exports were handled above. */
+    /* A modeled module may not claim another module's documented export. An
+     * unmodeled dependency (olepro32, a vendor DLL) has no catalogue identity
+     * to conflict with, so it must still get a lazy thunk. */
+    if (mapped->modeled && (!win_index_ready() || win_index_find(name, WIN_INDEX_EXPLICIT, NULL))) {
+        for (i = 0u; i < sizeof(win_explicit_exports) / sizeof(win_explicit_exports[0]); ++i)
+            if (win_explicit_exports[i].name && !strcmp(name, win_explicit_exports[i].name) && !win_equal(module, win_explicit_exports[i].module)) {
+                /* CE's coredll intentionally aggregates existing non-CRT services;
+                 * retain the callable policy without claiming their NT ordinals. */
+                if (!win_equal(module, "coredll.dll")) return 0u;
+                explicit_export = &win_explicit_exports[i];
+            }
+    }
+    {
+        int crtdll = win_equal(module, "crtdll.dll");
+        unsigned data_index;
+        for (data_index = 0; data_index < sizeof(win_crt_data_exports) / sizeof(win_crt_data_exports[0]); ++data_index) {
+            const char *crtdll_name = win_crt_data_exports[data_index].crtdll_name;
+            if (win_equal(name, win_crt_data_exports[data_index].name) || (crtdll && crtdll_name && win_equal(name, crtdll_name))) {
+                snprintf(process->data_qualified[data_index], sizeof(process->data_qualified[data_index]), "%s!%s", module, name);
+                return win_data_address(process, data_index);
+            }
+        }
+    }
+    bucket = win_api_bucket(name);
+    existing = win_api_named(process, bucket, module, name);
+    if (existing) return existing->address;
+    if (process->api_count >= WIN_MAX_APIS || mapped->api_count >= WIN_MAX_MODULE_APIS) return 0;
+    api = &process->apis[process->api_count];
+    /* A failed module construction can roll api_count back to a used slot. */
+    memset(api, 0, sizeof(*api));
+    if (!win_copy(api->module, sizeof(api->module), module) || !win_copy(api->name, sizeof(api->name), name)) return 0;
+    snprintf(api->qualified, sizeof(api->qualified), "%s!%s", api->module, api->name);
+    api->modeled = mapped->modeled;
+    api->abi_word_size = (uint8_t)win_word_size(process->emulator);
+    api->abi_x86_32 = (uint8_t)(process->emulator->mode == XXEMUL_MODE_X86_32);
+    if (explicit_export) {
+        api->export_ordinal = win_equal(module, explicit_export->module) ? explicit_export->ordinal : 0u;
+        api->export_unnamed = (uint8_t)(explicit_export->name == NULL);
+        api->unsupported = explicit_export->unsupported;
+    }
     address = mapped->base + WIN_MODULE_THUNK_RVA + mapped->api_count * WIN_THUNK_STRIDE;
     /* Dispatch is address based; an INT3 byte would falsely trip guest
      * anti-debug checks that inspect the imported function's prologue. */
@@ -5092,14 +5141,19 @@ static uint64_t win_resolve_entry(xxemul_windows *process, const char *module, c
     } else if (!win_store(process, address, 1u, 0x90u) || !win_store(process, address + 1u, 1u, 0xc3u)) return 0;
     api->address = address;
     mapped->api_indices[mapped->api_count++] = (uint16_t)process->api_count;
-    ++process->api_count;
+    process->api_next[process->api_count] = process->api_heads[bucket];
+    process->api_heads[bucket] = (uint16_t)++process->api_count;
     if (!mapped->building && !win_module_exports(process, mapped)) {
         --mapped->api_count;
-        --process->api_count;
+        win_api_rollback(process, process->api_count - 1u);
         memset(api, 0, sizeof(*api));
         return 0;
     }
     return address;
+}
+static uint64_t win_resolve_entry(xxemul_windows *process, const char *module, const char *name, const win_export_spec *explicit_export)
+{
+    return win_resolve_entry_mapped(process, module, name, explicit_export, NULL);
 }
 static uint64_t win_resolve_spec(xxemul_windows *process, const win_export_spec *spec)
 {
@@ -5109,21 +5163,25 @@ static uint64_t win_resolve_spec(xxemul_windows *process, const win_export_spec 
     snprintf(label, sizeof(label), "#%u", (unsigned)spec->ordinal);
     return win_resolve_entry(process, spec->module, label, spec);
 }
-static uint64_t win_resolve(xxemul_windows *process, const char *module, const char *name)
+static uint64_t win_resolve_mapped(xxemul_windows *process, const char *module, const char *name, win_module *mapped)
 {
     if (win_native_required(process, module)) {
         win_module *native = win_native_module(process, module);
         return native ? win_dll_export(process, native, name, 0u, 0) : 0u;
     }
     /* A named lookup of the literal "#8" is not an ordinal selector. */
-    win_module *mapped = win_find_module(process, module, 0);
+    if (!mapped) mapped = win_find_module(process, module, 0);
     const char *canonical = mapped ? mapped->name : module;
     if (!mapped || !mapped->real) {
         const win_export_spec *spec = win_explicit_export(canonical, 0u, name);
         if (spec) return win_resolve_spec(process, spec);
-        if (win_strict_exports_module(canonical)) return 0u;
+        if (mapped ? mapped->strict : win_strict_exports_module(canonical)) return 0u;
     }
-    return win_resolve_entry(process, module, name, NULL);
+    return win_resolve_entry_mapped(process, module, name, NULL, mapped);
+}
+static uint64_t win_resolve(xxemul_windows *process, const char *module, const char *name)
+{
+    return win_resolve_mapped(process, module, name, NULL);
 }
 static uint64_t win_resolve_ordinal(xxemul_windows *process, const char *module, uint16_t ordinal)
 {
@@ -5170,7 +5228,7 @@ static uint64_t win_resolve_ordinal(xxemul_windows *process, const char *module,
         spec.module = module;
         spec.ordinal = ordinal;
         snprintf(label, sizeof(label), "#%u", (unsigned)ordinal);
-        return win_resolve_entry(process, module, label, &spec);
+        return win_resolve_entry_mapped(process, module, label, &spec, mapped);
     }
 }
 static uint64_t win_resolve_ordinal_label(xxemul_windows *process, const char *module, const char *label)
@@ -5301,6 +5359,7 @@ static int win_bind_imports(xxemul_windows *process, const uint8_t *optional, si
                 dependency = win_find_module(process, module, 1);
         }
         if (!dependency) {
+            if (win_version_hides_module(process, module)) win_version_missing(process, module, NULL);
             if (win_trace_enabled()) fprintf(stderr, "[xxemul PE loader] could not register import module %s\n", module);
             return 0;
         }
@@ -5551,10 +5610,10 @@ static int win_process_description(xxemul_windows *process, xxemul_windows_proce
     description->standard_input = 0x10u;
     description->standard_output = 0x11u;
     description->standard_error = 0x12u;
-    description->major_version = WIN_OS_VERSION_MAJOR;
-    description->minor_version = WIN_OS_VERSION_MINOR;
-    description->build_number = WIN_OS_VERSION_BUILD;
-    description->platform_id = 2u;
+    description->major_version = win_version(process)->major;
+    description->minor_version = win_version(process)->minor;
+    description->build_number = win_version_build(process);
+    description->platform_id = win_version_9x(process) ? 1u : 2u;
     description->processor_count = 1u;
     description->affinity_mask = process->process_affinity;
     description->heap_flags = 2u;
@@ -5564,7 +5623,7 @@ static int win_process_description(xxemul_windows *process, xxemul_windows_proce
     description->subsystem_major = process->image_subsystem_major;
     description->subsystem_minor = process->image_subsystem_minor;
     description->dll_path.address = description->heap + 0xc00u;
-    description->dll_path.length = 38u;
+    description->dll_path.length = (uint16_t)(strlen(win_system_directory(process)) * 2u);
     description->dll_path.maximum_length = 40u;
     return win_process_unicode(process, params + (width == 8u ? 0x60u : 0x38u), &description->image_path) &&
            win_process_unicode(process, params + (width == 8u ? 0x70u : 0x40u), &description->command_line) &&
@@ -5649,7 +5708,7 @@ static int win_process_initialize_structures(xxemul_windows *process)
     xxemul_windows_process_description description;
     xxemul_windows_process_memory memory = win_process_memory(process);
     uint64_t heap = process->runtime_base + WIN_THREAD_TEB_OFFSET;
-    if (!win_write_wide(process, heap + 0xc00u, "C:\\Windows\\System32", 20u) || !win_process_description(process, &description)) return 0;
+    if (!win_write_wide(process, heap + 0xc00u, win_system_directory(process), 20u) || !win_process_description(process, &description)) return 0;
     if (xxemul_windows_process_initialize(&memory, &description) != XXEMUL_STATUS_OK ||
         win_thread_initialize_structures(process, &process->threads[0]) != XXEMUL_STATUS_OK)
         return 0;
@@ -5712,11 +5771,12 @@ static void win_kuser_shared_init(xxemul_windows *process)
               (process->emulator->windows_native_amd64 || win_word_size(process->emulator) == 8u ? 0x8664u : 0x014cu)));
     for (i = 0u; i < sizeof(system_root) - 1u; ++i) win_put16(shared + 0x030u + i * 2u, (uint16_t)(unsigned char)system_root[i]);
     win_put32(shared + 0x244u, 0x00200000u); /* LargePageMinimum */
-    win_put32(shared + 0x260u, WIN_OS_VERSION_BUILD);
+    /* NtBuildNumber, since Windows 10 */
+    win_put32(shared + 0x260u, win_version(process)->major >= 10u ? win_version(process)->build : 0u);
     win_put32(shared + 0x264u, 1u); /* NtProductWinNt */
     win_put32(shared + 0x268u, 1u); /* ProductTypeIsValid */
-    win_put32(shared + 0x26cu, WIN_OS_VERSION_MAJOR);
-    win_put32(shared + 0x270u, WIN_OS_VERSION_MINOR);
+    win_put32(shared + 0x26cu, win_version(process)->major);
+    win_put32(shared + 0x270u, win_version(process)->minor);
     /* KUSER_SHARED_DATA.ProcessorFeatures (0x274, one byte per CPUID feature
      * bit) mirrors CPUID.01H:EDX. VMProtect 3.8 checks SSE2 here during VM
      * initialization and reports "Initialization error 3" when the field is
@@ -5732,7 +5792,7 @@ int xxemul_windows_kuser_shared_read(const xxemul_windows *process, uint64_t add
     uint64_t offset;
     if (process == NULL || buffer == NULL || size == 0u || address < XXEMUL_WINDOWS_KUSER_SHARED_ADDRESS) return 0;
     offset = address - XXEMUL_WINDOWS_KUSER_SHARED_ADDRESS;
-    if (offset >= XXEMUL_WINDOWS_KUSER_SHARED_SIZE || size > (size_t)(XXEMUL_WINDOWS_KUSER_SHARED_SIZE - offset)) return 0;
+    if (offset >= XXEMUL_WINDOWS_KUSER_SHARED_SIZE || size > (size_t)(XXEMUL_WINDOWS_KUSER_SHARED_SIZE - offset) || win_version_9x(process)) return 0;
     {static int trace_kuser=-1;if(trace_kuser<0)trace_kuser=getenv("XXEMUL_TRACE_MEM")!=NULL;
      if(trace_kuser)
         fprintf(stderr, "[xxemul kuser] %llx+%llu ip=%llx\n", (unsigned long long)address, (unsigned long long)size,
@@ -5832,7 +5892,7 @@ static int win_prepare_runtime(xxemul_windows *process, const char *const *argum
     /* The loader lists are circular LIST_ENTRYs with genuine-sized Unicode
      * descriptors, allowing guest PEB walks and PE export-name resolution. */
     if (emulator->arch != XXEMUL_ARCH_IA64 &&
-        (win_find_module(process, "ntdll.dll", 1) == NULL || win_find_module(process, "kernel32.dll", 1) == NULL || win_find_module(process, "kernelbase.dll", 1) == NULL))
+        (win_find_module(process, "ntdll.dll", 1) == NULL || win_find_module(process, "kernel32.dll", 1) == NULL || (win_find_module(process, "kernelbase.dll", 1) == NULL && !win_version_hides_module(process, "kernelbase.dll"))))
         return 0;
     process->loader_ready = 1u;
     if (!win_loader_lists(process)) return 0;
@@ -5874,9 +5934,10 @@ static int win_prepare_runtime(xxemul_windows *process, const char *const *argum
          * (0x68) during VM initialization; a zero CPU count is treated as an
          * unsupported host ("Initialization error 3"). */
         uint64_t version = peb + (word_size == 8u ? 0x118u : 0xa4u);
-        if (!win_store(process, version, 4u, WIN_OS_VERSION_MAJOR) || !win_store(process, version + 4u, 4u, WIN_OS_VERSION_MINOR) ||
-            !win_store(process, version + 8u, 2u, WIN_OS_VERSION_BUILD) || !win_store(process, version + 10u, 2u, 0u) ||
-            !win_store(process, version + 12u, 4u, 2u))
+        if (!win_store(process, version, 4u, win_version(process)->major) || !win_store(process, version + 4u, 4u, win_version(process)->minor) ||
+            !win_store(process, version + 8u, 2u, win_version(process)->build) ||
+            !win_store(process, version + 10u, 2u, (uint32_t)win_version(process)->service_pack_major << 8u) ||
+            !win_store(process, version + 12u, 4u, win_version_9x(process) ? 1u : 2u))
             return 0;
         if (word_size == 4u) {
             if (!win_store(process, peb + 0x64u, 4u, 1u) || !win_store(process, peb + 0x68u, 4u, 0u) ||
@@ -6059,6 +6120,12 @@ xxemul_windows *xxemul_windows_create(xxemul *emulator, const char *program_path
     process->image_subsystem = optional_size >= 70u ? win_le16(optional + 68u) : 0u;
     process->image_subsystem_major = win_le16(optional + 48u);
     process->image_subsystem_minor = win_le16(optional + 50u);
+    if (!win_version_accepts_image(process)) {
+        emulator->windows = NULL;
+        free(process);
+        if (status) *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+        return NULL;
+    }
     process->image_is_dll = (uint8_t)win_image_runs_as_dll(win_le16(bytes + pe_offset + 22u), process->image_subsystem);
     {
         size_t dir_off = is_64 ? 112u : 96u;
@@ -6123,7 +6190,16 @@ xxemul_windows *xxemul_windows_create(xxemul *emulator, const char *program_path
         /* Packed stubs (NoobyProtect and friends) often ship a deliberately
          * broken import/TLS table that they repair at run time. Rejecting the
          * whole image prevents unpacking; bind what is valid and continue. */
-        int imports_bound = emulator->arch == XXEMUL_ARCH_IA64 ? 1 : win_bind_imports(process, optional, optional_size, is_64);
+        int imports_bound;
+        process->version_loading = emulator->windows_version != 0u;
+        imports_bound = emulator->arch == XXEMUL_ARCH_IA64 ? 1 : win_bind_imports(process, optional, optional_size, is_64);
+        process->version_loading = 0u;
+        if (!imports_bound && emulator->windows_error[0]) {
+            xxemul_windows_destroy(process);
+            if (status) *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+            return NULL;
+        }
+        emulator->windows_error[0] = '\0';
         int tls_bound = emulator->arch == XXEMUL_ARCH_IA64 ? 1 : win_bind_tls(process, optional, optional_size, is_64);
         if ((!imports_bound || !tls_bound) && win_trace_enabled())
             fprintf(stderr, "[xxemul PE loader] %s tolerated (imports=%d tls=%d)\n",
@@ -6741,6 +6817,7 @@ xxemul_status xxemul_windows_mount_image(xxemul *emulator, char drive, const cha
  * modeled exports must exist in each synthetic module table. */
 typedef struct win_nested_export { const char *module, *name; } win_nested_export;
 static const win_nested_export win_nested_exports[] = {
+    {"ntdll.dll", "RtlGetVersion"}, {"ntdll.dll", "RtlGetNtVersionNumbers"},
     {"shell32.dll", "ShellExecuteExW"}, {"shlwapi.dll", "SHDeleteKeyW"}, {"shlwapi.dll", "SHDeleteValueW"},
     {"comctl32.dll", "_TrackMouseEvent"}, {"msimg32.dll", "AlphaBlend"}, {"msvcrt.dll", "_CxxThrowException"},
     {"msvcrt.dll", "_vsnwprintf"}, {"msvcrt.dll", "wcscmp"}, {"msvcrt.dll", "iswdigit"}, {"msvcrt.dll", "wcstoul"},
@@ -6836,8 +6913,13 @@ static const char *win_export_owner_search(const char *name)
         win_equal(name, "CreatePopupMenu") || win_prefix(name, "AppendMenu") || win_equal(name, "SetMenu") || win_prefix(name, "GetMenu") ||
         win_equal(name, "DestroyMenu"))
         return "user32.dll";
-    for (explicit_index = 0u; explicit_index < sizeof(win_explicit_exports) / sizeof(win_explicit_exports[0]); ++explicit_index)
-        if (win_explicit_exports[explicit_index].name && !strcmp(name, win_explicit_exports[explicit_index].name)) return win_explicit_exports[explicit_index].module;
+    if (win_index_ready()) {
+        const win_index_entry *entry = win_index_find(name, WIN_INDEX_EXPLICIT, NULL);
+        if (entry) return win_explicit_exports[entry->position].module;
+    } else {
+        for (explicit_index = 0u; explicit_index < sizeof(win_explicit_exports) / sizeof(win_explicit_exports[0]); ++explicit_index)
+            if (win_explicit_exports[explicit_index].name && !strcmp(name, win_explicit_exports[explicit_index].name)) return win_explicit_exports[explicit_index].module;
+    }
     /* Retain NTDLL ownership and the separately admitted Kernel32 alias. */
     if (win_equal(name, "RtlUnwind")) return "ntdll.dll";
     catalogue = win_catalogue_export_of(name);
@@ -6909,10 +6991,8 @@ static const char *win_export_owner_search(const char *name)
     return "kernel32.dll";
 }
 
-static int win_export_for_module(const char *module, const char *name)
+static int win_export_matches_module(const char *module, const char *name, const win_catalogue_export *catalogue, const char *owner)
 {
-    const win_catalogue_export *catalogue = win_catalogue_export_of(name);
-    const char *owner = win_export_owner(name);
     /* A catalogue entry that explicitly names ntdll owns that export there,
      * even when the generic owner table would alias a CRT-style name into
      * msvcrt.dll (ntdll really exports memcpy/_chkstk and friends). */
@@ -6927,7 +7007,16 @@ static int win_export_for_module(const char *module, const char *name)
     return win_equal(module, owner);
 }
 
-/* Windows 10 22H2 x64 service numbers, matching WIN_OS_VERSION_BUILD.
+static int win_export_for_module(const char *module, const char *name)
+{
+    if (win_index_ready() && WIN_INDEX_LOAD(&win_index_state) == 3L) {
+        const win_index_entry *entry = win_index_find(name, -1, NULL);
+        if (entry) return win_export_matches_module(module, name, entry->catalogue, entry->owner);
+    }
+    return win_export_matches_module(module, name, win_catalogue_export_of(name), win_export_owner_search(name));
+}
+
+/* Windows 10 22H2 x64 service numbers; win64_service_id() has the other versions.
  * https://github.com/j00ru/windows-syscalls/blob/master/x64/csv/nt.csv */
 enum win64_service_number {
     WIN64_NT_WAIT_FOR_SINGLE_OBJECT = 0x04,
@@ -6957,12 +7046,37 @@ static const win64_service win64_services[] = {
     {"NtCreateThreadEx", WIN64_NT_CREATE_THREAD_EX, 11u}
 };
 
+/* The number in EAX changes with the Windows version. */
+static uint32_t win64_service_id(const xxemul_windows *process, const win64_service *service)
+{
+    switch (process->emulator->windows_version) {
+        case XXEMUL_WINDOWS_VERSION_XP:
+        case XXEMUL_WINDOWS_VERSION_7: return service->number == WIN64_NT_CREATE_THREAD_EX ? 0xa5u : (uint32_t)service->number - 3u;
+        case XXEMUL_WINDOWS_VERSION_11: return service->number == WIN64_NT_CREATE_THREAD_EX ? 0xc9u : (uint32_t)service->number;
+        default: return (uint32_t)service->number;
+    }
+}
+
 static const win64_service *win64_service_export(const xxemul_windows *process, const char *module, const char *name)
 {
     if (process->emulator->arch != XXEMUL_ARCH_X86 || process->emulator->mode != XXEMUL_MODE_X86_64 || !win_equal(module, "ntdll.dll")) return NULL;
     for (size_t i = 0u; i < sizeof(win64_services) / sizeof(win64_services[0]); ++i)
         if (strcmp(name, win64_services[i].name) == 0) return &win64_services[i];
     return NULL;
+}
+
+typedef struct win_export_order {
+    const char *name;
+    size_t index;
+} win_export_order;
+
+static int win_export_order_compare(const void *left, const void *right)
+{
+    const win_export_order *a = (const win_export_order *)left, *b = (const win_export_order *)right;
+    const int cmp = strcmp(a->name, b->name);
+    if (cmp) return cmp;
+    /* Identical names retain their order from the original PE builder. */
+    return (a->index > b->index) - (a->index < b->index);
 }
 
 static int win_module_exports(xxemul_windows *process, win_module *module)
@@ -6972,9 +7086,11 @@ static int win_module_exports(xxemul_windows *process, win_module *module)
         uint64_t address;
         uint16_t ordinal;
         win_api *api;
-    } entries[WIN_MAX_APIS + WIN_CRT_DATA_SYMBOL_COUNT];
+    } entries[WIN_MAX_MODULE_APIS + WIN_CRT_DATA_SYMBOL_COUNT];
     uint8_t *image;
-    size_t order[WIN_MAX_APIS + WIN_CRT_DATA_SYMBOL_COUNT], count = 0u, named_count = 0u, i, j, cursor;
+    win_export_order order[WIN_MAX_MODULE_APIS + WIN_CRT_DATA_SYMBOL_COUNT];
+    uint8_t occupied[UINT16_MAX / 8u + 1u] = {0};
+    size_t count = 0u, named_count = 0u, i, j, cursor;
     uint32_t ordinal_base = UINT16_MAX, ordinal_end = 0u, next_ordinal = 1u;
     uint32_t optional, directories, section, thunk_rva;
     uint32_t ordinal_slots, name_table, ordinal_table;
@@ -6985,19 +7101,19 @@ static int win_module_exports(xxemul_windows *process, win_module *module)
     uint64_t image_size = slot_size;
     image = (uint8_t *)calloc(1u, slot_size);
     if (image == NULL) return 0;
-    for (i = 0u; i < process->api_count; ++i) {
-        if (!win_equal(process->apis[i].module, module->name)) continue;
-        entries[count].name = process->apis[i].export_unnamed ? NULL : process->apis[i].name;
-        entries[count].address = process->apis[i].address;
-        entries[count].ordinal = process->apis[i].export_ordinal;
-        entries[count].api = &process->apis[i];
+    for (i = 0u; i < module->api_count; ++i) {
+        win_api *api = &process->apis[module->api_indices[i]];
+        entries[count].name = api->export_unnamed ? NULL : api->name;
+        entries[count].address = api->address;
+        entries[count].ordinal = api->export_ordinal;
+        entries[count].api = api;
         {
             size_t at = (size_t)(entries[count].address - module->base);
-            const win64_service *service = win64_service_export(process, module->name, process->apis[i].name);
+            const win64_service *service = win64_service_export(process, module->name, api->name);
             if (service) {
                 static const uint8_t stub[] = {0x4c, 0x8b, 0xd1, 0xb8, 0, 0, 0, 0, 0x0f, 0x05, 0xc3};
                 memcpy(image + at, stub, sizeof(stub)); /* mov r10,rcx; mov eax,number; syscall; ret */
-                win_put32(image + at + 4u, (uint32_t)service->number);
+                win_put32(image + at + 4u, win64_service_id(process, service));
             } else if (process->emulator->arch == XXEMUL_ARCH_X86) {
                 /* Copied non-native thunks jump to their owning API entry. */
                 if (wide) {
@@ -7040,44 +7156,31 @@ static int win_module_exports(xxemul_windows *process, win_module *module)
     /* The name table is sorted independently from the sparse ordinal table.
      * Existing named-only modules keep their alphabetical Base=1 ordinals. */
     for (i = 0u; i < count; ++i) {
-        if (!entries[i].name) continue;
-        j = named_count;
-        while (j > 0u && strcmp(entries[order[j - 1u]].name, entries[i].name) > 0) {
-            order[j] = order[j - 1u];
-            --j;
+        uint32_t ordinal = entries[i].ordinal;
+        if (entries[i].name) {
+            order[named_count].name = entries[i].name;
+            order[named_count++].index = i;
         }
-        order[j] = i;
-        ++named_count;
-    }
-    for (i = 0u; i < count; ++i)
-        if (entries[i].ordinal) {
-            for (j = 0u; j < i; ++j)
-                if (entries[j].ordinal == entries[i].ordinal) {
-                    free(image);
-                    return 0;
-                }
-        }
-    /* Fixed high ordinals must anchor the synthetic range. Starting named
-     * allocation at 1 while also retaining (for example) #502 and #836 makes
-     * the span exceed the 512-slot EAT even though only a few exports exist.
-     * Named-only modules still start at 1 as before. */
-    for (i = 0u; i < count; ++i)
-        if (entries[i].ordinal && (next_ordinal == 1u || entries[i].ordinal < next_ordinal)) next_ordinal = entries[i].ordinal;
-    for (i = 0u; i < named_count; ++i) {
-        size_t index = order[i];
-        if (entries[index].ordinal) continue;
-        for (;;) {
-            int used = 0;
-            for (j = 0u; j < count; ++j)
-                if (entries[j].ordinal == next_ordinal) {
-                    used = 1;
-                    break;
-                }
-            if (!used) break;
-            if (++next_ordinal > UINT16_MAX) {
+        if (ordinal) {
+            uint8_t bit = (uint8_t)(1u << (ordinal % 8u));
+            if (occupied[ordinal / 8u] & bit) {
                 free(image);
                 return 0;
             }
+            occupied[ordinal / 8u] |= bit;
+            /* Keep the original starting point for sparse fixed ordinals. */
+            if (next_ordinal == 1u || ordinal < next_ordinal) next_ordinal = ordinal;
+        }
+    }
+    qsort(order, named_count, sizeof(order[0]), win_export_order_compare);
+    for (i = 0u; i < named_count; ++i) {
+        size_t index = order[i].index;
+        if (entries[index].ordinal) continue;
+        /* The cursor only advances, so only fixed ordinal slots can collide. */
+        while (next_ordinal <= UINT16_MAX && (occupied[next_ordinal / 8u] & (1u << (next_ordinal % 8u)))) ++next_ordinal;
+        if (next_ordinal > UINT16_MAX) {
+            free(image);
+            return 0;
         }
         entries[index].ordinal = (uint16_t)next_ordinal++;
     }
@@ -7175,14 +7278,14 @@ static int win_module_exports(xxemul_windows *process, win_module *module)
     for (i = 0u; i < count; ++i) win_put32(image + 0x1100u + (entries[i].ordinal - ordinal_base) * 4u, (uint32_t)(entries[i].address - module->base));
     cursor = ordinal_table + 0x400u;
     for (i = 0u; i < named_count; ++i) {
-        const char *name = entries[order[i]].name;
+        const char *name = order[i].name;
         size_t bytes = strlen(name) + 1u;
         if (cursor > (size_t)WIN_MODULE_THUNK_RVA || bytes > (size_t)WIN_MODULE_THUNK_RVA - cursor) {
             free(image);
             return 0;
         }
         win_put32(image + name_table + i * 4u, (uint32_t)cursor);
-        win_put16(image + ordinal_table + i * 2u, (uint16_t)(entries[order[i]].ordinal - ordinal_base));
+        win_put16(image + ordinal_table + i * 2u, (uint16_t)(entries[order[i].index].ordinal - ordinal_base));
         memcpy(image + cursor, name, bytes);
         cursor += bytes;
     }
@@ -7213,7 +7316,7 @@ static int win_loader_module_path(xxemul_windows *process, const win_module *mod
     size_t index, length;
     const char *relative;
     char root[2048];
-    if (!module->real) return snprintf(path, capacity, "C:\\Windows\\System32\\%s", module->name) < (int)capacity;
+    if (!module->real) return snprintf(path, capacity, "%s\\%s", win_system_directory(process), module->name) < (int)capacity;
     if (!win_working_root(process, root, sizeof(root))) return 0;
     length = strlen(root);
     while (length > 1u && root[length - 1u] == '/') --length;
@@ -7389,7 +7492,7 @@ static win_module *win_find_module(xxemul_windows *process, const char *name, in
         process->last_error = 120u;
         return NULL;
     }
-    if (!create || process->module_count == WIN_MAX_MODULES) return NULL;
+    if (!create || process->module_count == WIN_MAX_MODULES || win_version_hides_module(process, normalized)) return NULL;
     module = &process->modules[process->module_count];
     memcpy(module->name, normalized, strlen(normalized) + 1u);
     module->base = process->runtime_base + WIN_MODULE_OFFSET + process->module_count * WIN_MODULE_STRIDE;
@@ -7399,31 +7502,50 @@ static win_module *win_find_module(xxemul_windows *process, const char *name, in
         for (i = 0u; i < process->module_count; ++i)
             if (process->modules[i].live && !process->modules[i].real && win_equal(process->modules[i].name, "kernel32.dll")) module->base += WIN_MODULE_STRIDE;
     }
+    module->catalogue = (uint8_t)win_catalogue_module(module->name);
+    module->modeled = (uint8_t)(module->catalogue || win_explicit_module(module->name));
+    module->strict = (uint8_t)win_strict_exports_module(module->name);
     module->building = 1u;
     module->live = 1u;
     ++process->module_lifecycle_generation;
     ++process->module_count;
     checkpoint = process->api_count;
     for (i = 0u; i < sizeof(win_explicit_exports) / sizeof(win_explicit_exports[0]); ++i)
-        if (win_equal(module->name, win_explicit_exports[i].module) && !win_resolve_spec(process, &win_explicit_exports[i])) goto failed;
+        if (win_equal(module->name, win_explicit_exports[i].module) && !win_version_hides_export(process, module->name, win_explicit_exports[i].name) &&
+            !win_resolve_spec(process, &win_explicit_exports[i])) goto failed;
     /* Legacy CE aggregation keeps its prior surface/budget. The documented
      * NT DLL catalogue and existing KernelBase/core aliases are initialized
      * before any guest manual export-table walk or lazy named lookup. */
-    if (!win_equal(module->name, "coredll.dll"))
-        for (i = 0u; i < sizeof(win_catalogue_exports) / sizeof(win_catalogue_exports[0]); ++i)
-            if (win_export_for_module(module->name, win_catalogue_exports[i].name) && !win_resolve(process, module->name, win_catalogue_exports[i].name)) goto failed;
-    for (i = 0u; i < sizeof(win_export_names) / sizeof(win_export_names[0]); ++i)
-        if (win_export_for_module(module->name, win_export_names[i]) && !win_resolve(process, module->name, win_export_names[i])) goto failed;
-    for (i = 0u; i < sizeof(win_extra_export_names) / sizeof(win_extra_export_names[0]); ++i)
-        if (win_export_for_module(module->name, win_extra_export_names[i]) && !win_resolve(process, module->name, win_extra_export_names[i])) goto failed;
-    for (i = 0u; i < sizeof(win_crt_names) / sizeof(win_crt_names[0]); ++i)
-        if (win_export_for_module(module->name, win_crt_names[i]) && !win_resolve(process, module->name, win_crt_names[i])) goto failed;
+    if (win_index_ready() && WIN_INDEX_LOAD(&win_index_state) == 3L) {
+        const int ce = win_equal(module->name, "coredll.dll");
+        /* The index entries retain the four tables' declaration order,
+         * which fixes each thunk address before the PE sorts its names. */
+        for (i = 0u; i < win_index_entry_count; ++i) {
+            const win_index_entry *entry = &win_index_entries[i];
+            if (entry->kind == WIN_INDEX_EXPLICIT || (ce && entry->kind == WIN_INDEX_CATALOGUE)) continue;
+            if (win_export_matches_module(module->name, entry->name, entry->catalogue, entry->owner) &&
+                !win_version_hides_export(process, module->name, entry->name) && !win_resolve_mapped(process, module->name, entry->name, module)) goto failed;
+        }
+    } else {
+        if (!win_equal(module->name, "coredll.dll"))
+            for (i = 0u; i < sizeof(win_catalogue_exports) / sizeof(win_catalogue_exports[0]); ++i)
+                if (win_export_for_module(module->name, win_catalogue_exports[i].name) && !win_version_hides_export(process, module->name, win_catalogue_exports[i].name) &&
+                    !win_resolve_mapped(process, module->name, win_catalogue_exports[i].name, module)) goto failed;
+        for (i = 0u; i < sizeof(win_export_names) / sizeof(win_export_names[0]); ++i)
+            if (win_export_for_module(module->name, win_export_names[i]) && !win_version_hides_export(process, module->name, win_export_names[i]) &&
+                    !win_resolve_mapped(process, module->name, win_export_names[i], module)) goto failed;
+        for (i = 0u; i < sizeof(win_extra_export_names) / sizeof(win_extra_export_names[0]); ++i)
+            if (win_export_for_module(module->name, win_extra_export_names[i]) && !win_version_hides_export(process, module->name, win_extra_export_names[i]) &&
+                    !win_resolve_mapped(process, module->name, win_extra_export_names[i], module)) goto failed;
+        for (i = 0u; i < sizeof(win_crt_names) / sizeof(win_crt_names[0]); ++i)
+            if (win_export_for_module(module->name, win_crt_names[i]) && !win_resolve_mapped(process, module->name, win_crt_names[i], module)) goto failed;
+    }
     for (i = 0u; i < sizeof(win_nested_exports) / sizeof(win_nested_exports[0]); ++i)
-        if (win_equal(module->name, win_nested_exports[i].module) &&
+        if (win_equal(module->name, win_nested_exports[i].module) && !win_version_hides_export(process, module->name, win_nested_exports[i].name) &&
             !win_resolve(process, module->name, win_nested_exports[i].name)) goto failed;
     if (process->emulator->arch == XXEMUL_ARCH_X86 && process->emulator->mode == XXEMUL_MODE_X86_64 && win_equal(module->name, "ntdll.dll")) {
         for (i = 0u; i < sizeof(win64_services) / sizeof(win64_services[0]); ++i)
-            if (!win_resolve(process, module->name, win64_services[i].name)) goto failed;
+            if (!win_version_hides_export(process, module->name, win64_services[i].name) && !win_resolve(process, module->name, win64_services[i].name)) goto failed;
     }
     module->building = 0u;
     /* A native DLL's dependency graph is created while its own LDR entry is
@@ -7438,7 +7560,7 @@ static win_module *win_find_module(xxemul_windows *process, const char *name, in
     }
     return module;
 failed:
-    process->api_count = checkpoint;
+    win_api_rollback(process, checkpoint);
     --process->module_count;
     free(module->canonical_file);
     memset(module, 0, sizeof(*module));
@@ -7469,6 +7591,7 @@ static int win_loadable_module(xxemul_windows *process, const char *name)
     if (!name || !*name) return 0;
     if (win_native_required(process, name)) return 0;
     if (win_find_module(process, name, 0)) return 1;
+    if (win_version_hides_module(process, name)) return 0;
     for (at = name; *at; ++at)
         if (*at == '/' || *at == '\\') base = at + 1;
     if (!win_copy(normalized, sizeof(normalized), base)) return 0;
@@ -7564,17 +7687,15 @@ static char win_host_drive_root(xxemul_windows *process, const char *host, char 
 
 static win_module *win_module_file_at(xxemul_windows *process, const char *path, char *canonical, size_t capacity)
 {
-    static const char prefix[] = "C:\\Windows\\System32\\";
-    char normalized[sizeof(prefix) + 48u], declared[sizeof(prefix) + 48u];
-    size_t i, length;
-    if (!path || (length = strlen(path)) >= sizeof(normalized)) return NULL;
-    for (i = 0u; i <= length; ++i) normalized[i] = path[i] == '/' ? '\\' : path[i];
-    if (!win_prefix(normalized, prefix)) return NULL;
+    const char *file = path ? win_system_file(process, path) : NULL;
+    char declared[80];
+    size_t i;
+    if (!file) return NULL;
     for (i = 0u; i < process->module_count; ++i) {
         win_module *module = &process->modules[i];
         if (!module->live || module->real || !module->canonical_file) continue;
-        if (snprintf(declared, sizeof(declared), "%s%s", prefix, module->name) < 0) return NULL;
-        if (win_equal(normalized, declared)) {
+        if (win_equal(file, module->name)) {
+            if (snprintf(declared, sizeof(declared), "%s\\%s", win_system_directory(process), module->name) >= (int)sizeof(declared)) return NULL;
             if (canonical && !win_copy(canonical, capacity, declared)) return NULL;
             return module;
         }
@@ -7955,6 +8076,7 @@ static uint32_t win_registry_call(xxemul_windows *process, const char *name, con
     if (!owner->registry_shared) owner = process;
     win_registry *registry = &owner->registry;
     int wide = win_suffix(name, "W"), key;
+    win_version_registry(owner, registry);
     uint16_t value_name[WIN_REG_NAME] = {0}, path[WIN_REG_PATH];
     size_t i, slot;
     uint32_t error;
@@ -13377,7 +13499,7 @@ static xxemul_status win_managed_entry(xxemul_windows *process, uint64_t *return
         status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
         goto done;
     }
-    config.max_instructions = UINT64_C(0x100000);
+    config.max_instructions = process->emulator->windows_managed_limit ? process->emulator->windows_managed_limit : UINT64_C(0x100000);
     config.max_heap_bytes = 0x4000000;
     config.max_native_bytes = 0x4000000;
     config.max_image_bytes = 0x1000000;
@@ -13499,11 +13621,14 @@ static int win_version_compare(uint32_t actual, uint32_t requested, unsigned ope
     return 0;
 }
 
+#include "xxemul_windows_ansi_text.inc"
+
 static xxemul_status win_verify_version(xxemul_windows *process, uint64_t address, uint32_t types,
                                         uint64_t mask, int wide, uint64_t *result)
 {
-    static const uint32_t actual[] = {WIN_OS_VERSION_MINOR, WIN_OS_VERSION_MAJOR, WIN_OS_VERSION_BUILD,
-                                      2u, 0u, 0u, 0u, 1u};
+    const win_version_profile *version = win_version(process);
+    const uint32_t actual[] = {version->minor, version->major, version->build,
+                               2u, 0u, version->service_pack_major, 0u, 1u};
     static const unsigned version_fields[] = {1u, 0u, 5u, 4u}; /* Major, minor, then service pack. */
     const uint32_t version_types = 0x33u;
     uint8_t bytes[284];
@@ -15109,7 +15234,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
                             break;
                         }
                     }
-                if (!module && (win_prefix(text, "C:\\Windows\\System32\\") || win_prefix(text, "C:/Windows/System32/"))) {
+                if (!module && win_system_file(process, text)) {
                     win_module *candidate = win_find_module(process, text, 0);
                     if (candidate && !candidate->real) module = candidate;
                 }
@@ -15251,17 +15376,17 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
             return XXEMUL_STATUS_OK;
         }
         if (module != NULL && arg[1] >= 0x10000u) {
-            size_t export_index;
+            win_module *mapped;
             int available;
             /* Lazy thunks permit importing APIs that the guest never calls.
              * An executed unsupported API is reported by the dispatcher.
              * CRT modules must still reject Windows-only function names. */
             available = !win_equal(module, "msvcrt.dll") && !win_equal(module, "ucrtbase.dll") && !win_prefix(module, "api-ms-win-crt-");
-            if (win_find_module(process, module, 1) != NULL) {
-                for (export_index = 0u; export_index < process->api_count; ++export_index)
-                    if (win_equal(process->apis[export_index].module, module) && strcmp(process->apis[export_index].name, text) == 0) available = 1;
-                if (win_crt_api(text) && win_export_for_module(module, text)) available = 1;
-                if (win_crt_data_export_name(text)) available = 1;
+            mapped = win_find_module(process, module, 1);
+            if (mapped) {
+                if (!available)
+                    available = win_api_named(process, win_api_bucket(text), module, text) != NULL ||
+                                (win_crt_api(text) && win_export_for_module(module, text)) || win_crt_data_export_name(text);
                 if (available) *result = win_resolve(process, module, text);
             }
         }
@@ -16870,7 +16995,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
                 }
                 for (path_index = 0u; path[path_index]; ++path_index)
                     if (path[path_index] == '/') path[path_index] = '\\';
-            } else if (snprintf(path, sizeof(path), "C:\\Windows\\System32\\%s", module) >= (int)sizeof(path)) {
+            } else if (snprintf(path, sizeof(path), "%s\\%s", win_system_directory(process), module) >= (int)sizeof(path)) {
                 process->last_error = 206u;
                 return XXEMUL_STATUS_OK;
             }
@@ -17585,7 +17710,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
     }
     if (strcmp(name, "GetSystemDirectoryA") == 0 || strcmp(name, "GetSystemDirectoryW") == 0 || strcmp(name, "GetSystemWindowsDirectoryA") == 0 ||
         strcmp(name, "GetSystemWindowsDirectoryW") == 0 || strcmp(name, "GetWindowsDirectoryA") == 0 || strcmp(name, "GetWindowsDirectoryW") == 0) {
-        const char *path = win_prefix(name, "GetSystemDirectory") ? "C:\\Windows\\System32" : "C:\\Windows";
+        const char *path = win_prefix(name, "GetSystemDirectory") ? win_system_directory(process) : "C:\\Windows";
         uint8_t bytes[40] = {0};
         size_t length = strlen(path), width = win_suffix(name, "W") ? 2u : 1u, i;
         size_t written = (length + 1u) * width;
@@ -18516,8 +18641,23 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         *result = strcmp(name, "GetCurrentThreadId") == 0 ? process->threads[process->thread_current].id : process->process_id;
         return XXEMUL_STATUS_OK;
     }
+    if (strcmp(name, "RtlGetVersion") == 0) {
+        uint8_t bytes[284] = {0};
+        uint64_t length;
+        if (!arg[0] || !win_load(process, arg[0], 4u, &length)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        win_version_info(process, bytes, 1, length == 284u);
+        if (!win_write(process, arg[0], bytes, length == 284u ? 284u : 276u)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        *result = 0u;
+        return XXEMUL_STATUS_OK;
+    }
+    if (strcmp(name, "RtlGetNtVersionNumbers") == 0) {
+        const win_version_profile *version = win_version(process);
+        if ((arg[0] && !win_store(process, arg[0], 4u, version->major)) || (arg[1] && !win_store(process, arg[1], 4u, version->minor)) ||
+            (arg[2] && !win_store(process, arg[2], 4u, version->build | UINT32_C(0xf0000000)))) return XXEMUL_STATUS_ADDRESS_FAULT;
+        return XXEMUL_STATUS_OK;
+    }
     if (strcmp(name, "GetVersion") == 0) {
-        *result = (WIN_OS_VERSION_BUILD << 16u) | (WIN_OS_VERSION_MINOR << 8u) | WIN_OS_VERSION_MAJOR;
+        *result = win_version_packed(process);
         return XXEMUL_STATUS_OK;
     }
     if (win_equal(name, "GetProcessVersion")) {
@@ -18738,13 +18878,12 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
             process->last_error = 87u;
             return XXEMUL_STATUS_OK;
         }
+        if (length != basic && win_version_9x(process)) {
+            process->last_error = 122u; /* OSVERSIONINFOEX came with Windows NT 4 SP6 */
+            return XXEMUL_STATUS_OK;
+        }
         if (!win_memory_span(process, arg[0], length)) return XXEMUL_STATUS_ADDRESS_FAULT;
-        win_put32(bytes, (uint32_t)length);
-        win_put32(bytes + 4u, WIN_OS_VERSION_MAJOR);
-        win_put32(bytes + 8u, WIN_OS_VERSION_MINOR);
-        win_put32(bytes + 12u, WIN_OS_VERSION_BUILD);
-        win_put32(bytes + 16u, 2u);
-        if (length != basic) bytes[basic + 6u] = 1u; /* VER_NT_WORKSTATION */
+        win_version_info(process, bytes, basic == 276u, length != basic);
         if (!win_write(process, arg[0], bytes, (size_t)length)) return XXEMUL_STATUS_ADDRESS_FAULT;
         *result = 1u;
         return XXEMUL_STATUS_OK;
@@ -19685,7 +19824,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
     }
     if (strcmp(name, "GetFullPathNameA") == 0 || strcmp(name, "GetFullPathNameW") == 0)
         return win_full_path_name_call(process, name, arg, result);
-    if (strcmp(name, "GetLongPathNameW") == 0 || strcmp(name, "ExpandEnvironmentStringsW") == 0) {
+    if (strcmp(name, "GetLongPathNameW") == 0) {
         uint64_t len = 0;
         for (;; ++len) {
             uint64_t w = 0;
@@ -19731,31 +19870,12 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         *result = (uint32_t)count;
         return XXEMUL_STATUS_OK;
     }
-    if (strcmp(name, "GetStringTypeW") == 0) {
-        int count = (int)arg[2];
-        if (count < 0) {
-            uint64_t len = 0;
-            for (;; ++len) {
-                uint64_t w = 0;
-                if (!win_load(process, arg[1] + len * 2u, 2u, &w) || w == 0) break;
-            }
-            count = (int)len;
-        }
-        if (arg[3] != 0 && count > 0) {
-            int i;
-            for (i = 0; i < count; ++i) {
-                uint64_t w = 0;
-                uint16_t type = 0;
-                win_load(process, arg[1] + (uint64_t)i * 2u, 2u, &w);
-                if ((w >= 'a' && w <= 'z') || (w >= 'A' && w <= 'Z')) type |= 0x0001u | 0x0004u;
-                if (w >= '0' && w <= '9') type |= 0x0004u;
-                if (w == ' ' || w == '\t' || w == '\r' || w == '\n') type |= 0x0008u;
-                win_store(process, arg[3] + (uint64_t)i * 2u, 2u, type);
-            }
-        }
-        *result = 1u;
-        return XXEMUL_STATUS_OK;
-    }
+    if (strcmp(name, "GetStringTypeW") == 0) return win_string_type(process, (uint32_t)arg[0], arg[1], arg[2], arg[3], 2u, result);
+    if (strcmp(name, "GetStringTypeA") == 0 || strcmp(name, "GetStringTypeExA") == 0 || strcmp(name, "GetStringTypeExW") == 0)
+        return win_string_type(process, (uint32_t)arg[1], arg[2], arg[3], arg[4], win_suffix(name, "W") ? 2u : 1u, result);
+    if (strcmp(name, "LCMapStringA") == 0) return win_map_ansi(process, arg, result);
+    if (strcmp(name, "ExpandEnvironmentStringsA") == 0 || strcmp(name, "ExpandEnvironmentStringsW") == 0)
+        return win_expand_environment(process, arg, win_suffix(name, "W"), result);
     if (strcmp(name, "IsValidCodePage") == 0) {
         *result = 1u;
         return XXEMUL_STATUS_OK;
@@ -19837,7 +19957,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         *result = win_console_write_w(process, arg[0], arg[1], arg[2], arg[3]);
         return XXEMUL_STATUS_OK;
     }
-    if (strcmp(name, "ReadConsoleW") == 0) {
+    if (strcmp(name, "ReadConsoleW") == 0 || strcmp(name, "ReadConsoleA") == 0) {
         /* arg: handle, lpBuffer, nNumberOfCharsToRead, lpNumberOfCharsRead, pInputControl.
          * Only the console input handle supplies keystrokes; any other handle has none. */
         if (arg[0] != 0x10u) {
@@ -19845,7 +19965,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
             process->last_error = 6u;
             return XXEMUL_STATUS_OK;
         }
-        return win_console_read_cooked(process, arg[1], (uint32_t)arg[2], arg[3], 1, result);
+        return win_console_read_cooked(process, arg[1], (uint32_t)arg[2], arg[3], win_suffix(name, "W"), result);
     }
     if (strcmp(name, "CharLowerW") == 0) {
         if (arg[0] < 0x10000u) {
@@ -20612,6 +20732,7 @@ static int win_arm_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
         *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         return 1;
     }
+    win_api_prepare_call(api);
     for (i = 0; i < api->argument_count && i < 16; ++i) {
         if (i < register_count) arguments[i] = emulator->arm.gpr[i] & (word_size == 8u ? UINT64_MAX : UINT32_MAX);
         else if (!win_load(process, emulator->arm.sp + (uint64_t)(i - register_count) * word_size, word_size, &arguments[i])) {
@@ -24281,6 +24402,7 @@ int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
         *status = XXEMUL_STATUS_ADDRESS_FAULT;
         return 1;
     }
+    win_api_prepare_call(api);
     if (process->emulator->mode == XXEMUL_MODE_X86_64) {
         arguments[0] = process->emulator->x86.gpr[XXEMUL_X86_RCX];
         arguments[1] = process->emulator->x86.gpr[XXEMUL_X86_RDX];
@@ -24317,6 +24439,16 @@ int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
                 win_guest_string(process, arguments[2], window_title, sizeof(window_title), window_wide))
                 fprintf(stderr, "[xxemul window] class=\"%s\" title=\"%s\"\n", window_class, window_title);
         }
+    }
+    if (win_version_9x_stub(process, api, &value)) {
+        process->last_error = 120u;
+        (void)win_store(process, win_current_teb(process) + 0x34u, 4u, 120u);
+        process->emulator->x86.ip = return_address;
+        process->emulator->x86.gpr[XXEMUL_X86_RSP] += 4u + (api->caller_cleans ? 0u : (uint64_t)api->argument_count * 4u);
+        process->emulator->x86.gpr[XXEMUL_X86_RAX] = value;
+        win_seh_step_info(process, info, ip);
+        *status = XXEMUL_STATUS_OK;
+        return 1;
     }
     if (win_exception_api(process, api, arguments, return_address, info, status)) return 1;
     if (win_variant_reference_api(process, api, arguments, return_address, info, status)) return 1;

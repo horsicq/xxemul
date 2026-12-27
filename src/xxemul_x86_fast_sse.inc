@@ -48,6 +48,12 @@ static int xxemul_x86_fast_translate_xmm(const xxemul *emulator, const cdisasm_x
         if (!into || instruction->opcode[2].type != CDISASM_OPERAND_IMMEDIATE) return 0;
         fast->immediate = (uint8_t)instruction->opcode[2].imm;
         switch (instruction->name_id) {
+            case CDISASM_X86_NAME_PSHUFLW:
+            case CDISASM_X86_NAME_PSHUFHW:
+                fast->kind = XXEMUL_FAST_XMM_SHUFFLE_WORDS;
+                fast->address_size = instruction->name_id == CDISASM_X86_NAME_PSHUFHW ? 8u : 0u;
+                break;
+            case CDISASM_X86_NAME_PALIGNR: fast->kind = XXEMUL_FAST_XMM_ALIGN_RIGHT; break;
             case CDISASM_X86_NAME_PSHUFD: fast->kind = XXEMUL_FAST_XMM_SHUFFLE_DWORDS; break;
             case CDISASM_X86_NAME_SHUFPS: fast->kind = XXEMUL_FAST_XMM_SHUFFLE_SINGLES; break;
             case CDISASM_X86_NAME_SHUFPD: fast->kind = XXEMUL_FAST_XMM_SHUFFLE_DOUBLES; break;
@@ -59,8 +65,14 @@ static int xxemul_x86_fast_translate_xmm(const xxemul *emulator, const cdisasm_x
     }
 
     switch (instruction->name_id) {
+        case CDISASM_X86_NAME_PSHUFB:
+            fast->kind = XXEMUL_FAST_XMM_SHUFFLE_BYTES;
+            return into && xxemul_x86_fast_xmm_source(emulator, second, 16u, fast);
         case CDISASM_X86_NAME_MOVUPS: case CDISASM_X86_NAME_MOVAPS: case CDISASM_X86_NAME_MOVUPD: case CDISASM_X86_NAME_MOVAPD:
         case CDISASM_X86_NAME_MOVDQU: case CDISASM_X86_NAME_MOVDQA:
+            fast->address_size = instruction->name_id == CDISASM_X86_NAME_MOVAPS ||
+                                 instruction->name_id == CDISASM_X86_NAME_MOVAPD ||
+                                 instruction->name_id == CDISASM_X86_NAME_MOVDQA;
             if (into) {
                 fast->kind = XXEMUL_FAST_XMM_LOAD_ALL;
                 return xxemul_x86_fast_xmm_source(emulator, second, 16u, fast);
@@ -164,7 +176,8 @@ static int xxemul_x86_fast_translate_xmm(const xxemul *emulator, const cdisasm_x
             }
         default:
             operation = xxemul_x86_packed_operation(instruction->name_id);
-            if (operation < 0 || !into || !xxemul_packed128_available()) return 0;
+            if (operation < 0 || !into || (!xxemul_packed128_available() &&
+                (!XXEMUL_LITTLE_ENDIAN_HOST || operation >= XXEMUL_PACKED128_ADDPS))) return 0;
             fast->address_size = (uint8_t)operation;
             if (second->type == CDISASM_OPERAND_IMMEDIATE) {
                 if (operation < XXEMUL_PACKED128_PSLLW || operation > XXEMUL_PACKED128_PSRAD) return 0;
@@ -174,6 +187,21 @@ static int xxemul_x86_fast_translate_xmm(const xxemul *emulator, const cdisasm_x
             }
             fast->kind = XXEMUL_FAST_XMM_PACKED;
             return xxemul_x86_fast_xmm_source(emulator, second, 16u, fast);
+    }
+}
+
+/* The unaligned move encodings can run whenever all bytes are accessible. */
+static inline int xxemul_x86_fast_xmm_needs_alignment(const xxemul_x86_fast_operation *fast)
+{
+    switch (fast->kind) {
+        case XXEMUL_FAST_XMM_LOAD_ALL:
+        case XXEMUL_FAST_XMM_STORE_ALL: return fast->address_size != 0u;
+        case XXEMUL_FAST_XMM_PACKED: return fast->address_size < XXEMUL_PACKED128_ADDPS;
+        case XXEMUL_FAST_XMM_SHUFFLE_DWORDS:
+        case XXEMUL_FAST_XMM_SHUFFLE_WORDS:
+        case XXEMUL_FAST_XMM_SHUFFLE_BYTES:
+        case XXEMUL_FAST_XMM_ALIGN_RIGHT: return 1;
+        default: return 0;
     }
 }
 
@@ -248,6 +276,14 @@ static int xxemul_x86_fast_execute_xmm(xxemul *emulator, const xxemul_x86_fast_o
         case XXEMUL_FAST_XMM_STORE_HIGH: memcpy(data, other + 8u, 8u); return 0;
         case XXEMUL_FAST_XMM_TO_INTEGER: *result = xxemul_x86_fast_load(other, fast->size); return 1;
         case XXEMUL_FAST_XMM_BYTE_SIGNS: *result = xxemul_packed128_byte_signs(other); return 1;
+        case XXEMUL_FAST_XMM_SHUFFLE_WORDS: {
+            const unsigned start = fast->address_size;
+            xxemul_x86_fast_shuffle_words(xmm + start, source + start, (unsigned)fast->immediate);
+            if (xmm != source) memcpy(xmm + (start ^ 8u), source + (start ^ 8u), 8u);
+            return 0;
+        }
+        case XXEMUL_FAST_XMM_SHUFFLE_BYTES: xxemul_x86_fast_shuffle_bytes(xmm, source, 16u); return 0;
+        case XXEMUL_FAST_XMM_ALIGN_RIGHT: xxemul_x86_fast_align_right(xmm, source, 16u, (unsigned)fast->immediate); return 0;
         case XXEMUL_FAST_XMM_SHUFFLE_DWORDS:
         case XXEMUL_FAST_XMM_SHUFFLE_SINGLES: {
             const uint8_t *const low = fast->kind == XXEMUL_FAST_XMM_SHUFFLE_DWORDS ? source : xmm;

@@ -324,8 +324,9 @@ static xxemul_status win_start_guest_process(xxemul_windows *process, const uint
     if(!application[0] && !win_copy(application,sizeof(application),argv[0])) { process->last_error=206u;return XXEMUL_STATUS_OK; }
     int builtin_rundll32=0;
     if(!win_child_program(process,application,host,sizeof(host))) {
-        if(!win_rundll32_builtin_path(application) ||
-           !win_guest_path(process,"C:\\Windows\\System32\\rundll32.exe",host,sizeof(host))) {
+        char rundll32[48];
+        (void)snprintf(rundll32,sizeof(rundll32),"%s\\rundll32.exe",win_system_directory(process));
+        if(!win_rundll32_builtin_path(process,application) || !win_guest_path(process,rundll32,host,sizeof(host))) {
             process->last_error=2u;return XXEMUL_STATUS_OK;
         }
         builtin_rundll32=!xx_io_file_exists_a(host);
@@ -386,10 +387,14 @@ static xxemul_status win_start_guest_process(xxemul_windows *process, const uint
     if(emulator->region_size>UINT64_C(0x10000000)-process->process_tree->memory) {
         xxemul_destroy(emulator);process->last_error=8u;return XXEMUL_STATUS_OK;
     }
+    if(process->emulator->windows_version && xxemul_windows_set_version(emulator,(xxemul_windows_version)process->emulator->windows_version)!=XXEMUL_STATUS_OK) {
+        xxemul_destroy(emulator);process->last_error=193u;return XXEMUL_STATUS_OK;
+    }
     status=xxemul_start_process(emulator,format,host,process->working_directory,(int)argc,argv);
     if(status!=XXEMUL_STATUS_OK) {xxemul_destroy(emulator);process->last_error=193u;return XXEMUL_STATUS_OK;}
     emulator->windows_guest_administrator=process->emulator->windows_guest_administrator;
     emulator->windows_native_amd64 = process->emulator->windows_native_amd64;
+    emulator->windows_managed_limit = process->emulator->windows_managed_limit;
     child_process=emulator->windows;
     child_process->device_enabled=process->device_enabled;
     for(i=0u;i<26u;++i) if(process->drive_roots[i]) {

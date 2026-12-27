@@ -130,6 +130,8 @@ int main(int argc, char **argv)
     options.guest.argc = argc - index;        /* argv[0] is the program itself */
     options.guest.argv = (const char *const *)(argv + index);
     options.guest.enable_display = 0;
+    /* A .NET program runs to its end within one step. */
+    options.guest.managed_limit = options.max_steps ? options.max_steps : UINT64_MAX;
 
     return retro_terminal_run(&options);
 }

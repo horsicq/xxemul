@@ -16,6 +16,7 @@ struct win_setup_inf {
     win_setup_inf_line *lines;
     uint32_t count, handle;
     char source_directory[2048];
+    char system_directory[24], driver_directory[32];
     win_setup_inf *appended;
     win_setup_inf_directory directories[WIN_INF_DIRECTORY_LIMIT];
 };
@@ -119,7 +120,7 @@ static win_setup_inf *win_setup_inf_load(xxemul_windows *process, const char *gu
     if (!win_copy(resolved_guest, sizeof(resolved_guest), guest)) { process->last_error = 206u; return NULL; }
     xx_io_device *file = NULL;
     if (!strpbrk(guest, "\\/:")) {
-        static const char *const locations[] = {"C:\\Windows\\Inf", "C:\\Windows\\System32"};
+        const char *const locations[] = {"C:\\Windows\\Inf", win_system_directory(process)};
         for (size_t i = 0u; i < sizeof(locations) / sizeof(*locations); ++i) {
             char full[2048];
             int length = snprintf(full, sizeof(full), "%s\\%s", locations[i], guest);
@@ -155,6 +156,8 @@ static win_setup_inf *win_setup_inf_load(xxemul_windows *process, const char *gu
         while (end > resolved_guest && end[-1] != '\\' && end[-1] != '/') --end;
         *end = 0;
         (void)win_copy(inf->source_directory, sizeof(inf->source_directory), resolved_guest);
+        (void)win_copy(inf->system_directory, sizeof(inf->system_directory), win_system_directory(process));
+        (void)snprintf(inf->driver_directory, sizeof(inf->driver_directory), "%s\\drivers", inf->system_directory);
         return inf;
     }
     win_setup_inf_destroy(inf);
@@ -257,8 +260,8 @@ static int win_setup_inf_field(const win_setup_inf_line *line, uint32_t field, c
 static const char *win_setup_inf_dirid(const win_setup_inf *inf, const char *token)
 {
     if (win_equal(token, "10")) return "C:\\Windows";
-    if (win_equal(token, "11")) return "C:\\Windows\\System32";
-    if (win_equal(token, "12")) return "C:\\Windows\\System32\\drivers";
+    if (win_equal(token, "11")) return inf->system_directory;
+    if (win_equal(token, "12")) return inf->driver_directory;
     if (win_equal(token, "17")) return "C:\\Windows\\Inf";
     if (win_equal(token, "24") || win_equal(token, "30")) return "C:\\";
     if (*token < '0' || *token > '9') return NULL;

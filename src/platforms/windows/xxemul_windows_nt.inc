@@ -73,7 +73,7 @@ static uint32_t win_nt_mapped_path(xxemul_windows *process, uint64_t address, ch
         else {
             const char *module = win_module_name(process, base);
             if (!module) return UINT32_C(0xc000000d);
-            if (snprintf(output, capacity, "C:\\Windows\\System32\\%s", module) >= (int)capacity) return UINT32_C(0xc000000d);
+            if (snprintf(output, capacity, "%s\\%s", win_system_directory(process), module) >= (int)capacity) return UINT32_C(0xc000000d);
             path = output;
         }
     }

@@ -1,6 +1,7 @@
 #include "retro_frontend.h"
 #include "retro_disasm.h"
 #include "guest_mounts.h"
+#include "windows_versions.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -157,6 +158,7 @@ static void usage(void)
 #ifdef CX_NATIVE_WINDOWS
     puts("  --guest-admin     Use an administrator token in the Windows guest");
     puts("  --guest-native-amd64  Report an AMD64 system to x86 Windows guests");
+    puts("  --windows-version VERSION  Run under win95, win98, winxp, win7, win10 or win11, with only the system functions it has");
     puts("  --native-dll NAME  Execute a guest DLL from the guest filesystem. Repeat for more DLLs.");
     puts("  --registry-file PATH  Use a guest registry INI. UI scripts default to Registry.ini in --workdir.");
     puts("  --image X=IMAGE   Mount a FAT12/16/32 disk image as drive X with file access (writable).");
@@ -183,6 +185,7 @@ static void usage(void)
     puts("  --no-8087         DOS: run with no x87 math coprocessor");
     puts("  --guest-admin     Windows: use an administrator token in the guest");
     puts("  --guest-native-amd64  Windows: report an AMD64 system to x86 guests");
+    puts("  --windows-version VERSION  Windows: run under win95, win98, winxp, win7, win10 or win11, with only the system functions it has");
     puts("  --native-dll NAME  Windows: execute a guest DLL from the guest filesystem. Repeat for more DLLs.");
     puts("  --registry-file PATH  Windows: use a guest registry INI");
     puts("  --win16-profile PROFILE  Win16: report win31 (default) or win95 Windows and DOS versions");
@@ -576,6 +579,12 @@ static int start(int argc, const char *const *argv)
             options.guest.environment[options.guest.environment_count++] = assignment;
         }
 #endif
+#if defined(CX_NATIVE_WINDOWS) || defined(CX_RETRO_UNIVERSAL)
+        else if (strcmp(argument, "--windows-version") == 0) {
+            if (!windows_version_parse(argv[index++], &options.guest.windows_version)) goto invalid;
+            options.guest.windows_version_set = 1;
+        }
+#endif
 #if defined(CX_NATIVE_WIN16) || defined(CX_RETRO_UNIVERSAL)
         else if (strcmp(argument, "--win16-profile") == 0) {
             const char *profile = argv[index++];
@@ -807,6 +816,15 @@ static int start(int argc, const char *const *argv)
         }
         options.default_registry_file = script_registry;
     }
+#endif
+#if defined(CX_NATIVE_WINDOWS) || defined(CX_RETRO_UNIVERSAL)
+    /* A .NET program runs to its end within one step, where the step count of
+     * the frontend cannot stop it. */
+    options.guest.managed_limit = options.max_steps ? options.max_steps : UINT64_MAX;
+#ifdef CX_RETRO_GUI
+    /* The window does not answer meanwhile, so it always needs an end. */
+    if (!options.max_steps) options.guest.managed_limit = UINT64_C(100000000);
+#endif
 #endif
     if (options.script_path) {
         int frontend_output = options.smoke || options.frame_path || options.trace_limit || options.disasm_path ||

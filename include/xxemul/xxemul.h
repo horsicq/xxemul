@@ -782,11 +782,35 @@ XXEMUL_API xxemul_status xxemul_amigaos_mount_volume(xxemul *emulator, const cha
 /** Select the modeled Windows guest administrator account profile before
  * executing the guest. The standard profile is the default. Windows child
  * processes inherit the profile. Host privileges are unaffected. */
+/* The Windows version a PE guest runs under. DEFAULT is Windows 10 with every
+ * function the emulator has; the others also hide the system DLLs and functions
+ * that version does not have yet, so a program that needs a newer Windows fails
+ * as it does there, and xxemul_process_error() names what is missing.
+ * Windows 95 and 98 run 32-bit x86 programs only, XP and 7 no ARM programs.
+ * XP is version 5.1 SP3 for 32-bit programs and 5.2 SP2 for 64-bit ones.
+ * Call before xxemul_start_process(). Child processes inherit it. */
+typedef enum xxemul_windows_version {
+    XXEMUL_WINDOWS_VERSION_DEFAULT = 0,
+    XXEMUL_WINDOWS_VERSION_95 = 1,
+    XXEMUL_WINDOWS_VERSION_98 = 2,
+    XXEMUL_WINDOWS_VERSION_XP = 3,
+    XXEMUL_WINDOWS_VERSION_7 = 4,
+    XXEMUL_WINDOWS_VERSION_10 = 5,
+    XXEMUL_WINDOWS_VERSION_11 = 6
+} xxemul_windows_version;
+XXEMUL_API xxemul_status xxemul_windows_set_version(xxemul *emulator, xxemul_windows_version version);
+
 XXEMUL_API xxemul_status xxemul_windows_set_guest_administrator(xxemul *emulator, int enabled);
 /** Model an AMD64 system for Windows guest architecture queries. A 32-bit
  * x86 process still executes x86 code. Windows child processes inherit the
  * setting. Call after xxemul_start_process and before executing the guest. */
 XXEMUL_API xxemul_status xxemul_windows_set_native_amd64(xxemul *emulator, int enabled);
+/** Limit the CIL instructions of a managed (.NET) Windows program. The whole
+ * program runs within one xxemul_step(), so the limit of xxemul_run() does not
+ * stop it. The default is 1048576; UINT64_MAX removes the limit, and a program
+ * that never ends then never returns. Zero is rejected. Windows child
+ * processes inherit the setting. */
+XXEMUL_API xxemul_status xxemul_windows_set_managed_limit(xxemul *emulator, uint64_t instructions);
 /** Save the shared Windows session registry as Registry.ini in an existing
  * guest C: directory. The UTF-8 destination must stay inside the guest working
  * directory. This also exports an empty registry and preserves an existing

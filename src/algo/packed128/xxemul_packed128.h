@@ -4,9 +4,9 @@
 #ifndef XXEMUL_PACKED128_H
 #define XXEMUL_PACKED128_H
 
-/* Two-operand operations on 16-byte registers, done by the host's own vector
- * unit. Without one xxemul_packed128_available() is 0 and the caller keeps to
- * its general code. */
+/* Two-operand packed operations on guest byte arrays. Integer operations
+ * have a portable implementation. Packed floating point still requires a
+ * vector backend, which xxemul_packed128_available() checks. */
 #include <stdint.h>
 #include <string.h>
 #include "platforms/xxemul_packed128_platform.h"
@@ -92,7 +92,31 @@ enum { XXEMUL_PACKED128_SCALAR_ADD = 0, XXEMUL_PACKED128_SCALAR_SUB, XXEMUL_PACK
 
 #if defined(XXEMUL_PACKED128_SSE2)
 #include "platforms/xxemul_packed128_sse2.h"
+#else
+#include "xxemul_packed128_portable.h"
 #endif
+
+static inline void xxemul_packed64_binary(unsigned operation, uint8_t *destination, const uint8_t *source, unsigned source_size)
+{
+#if defined(XXEMUL_PACKED128_SSE2)
+    xxemul_packed64_binary_sse2(operation, destination, source, source_size);
+#else
+    /* Only the low unpack forms use the four-byte source. */
+    (void)source_size;
+    xxemul_packed_binary_portable(operation, destination, source, 8u);
+#endif
+}
+
+static inline unsigned xxemul_packed64_byte_signs(const uint8_t *source)
+{
+#if defined(XXEMUL_PACKED128_SSE2)
+    return xxemul_packed64_byte_signs_sse2(source);
+#else
+    unsigned result = 0u;
+    for (unsigned i = 0u; i < 8u; ++i) result |= (unsigned)(source[i] >> 7u) << i;
+    return result;
+#endif
+}
 
 static inline int xxemul_packed128_available(void)
 {
@@ -108,9 +132,7 @@ static inline void xxemul_packed128_binary(unsigned operation, uint8_t destinati
 #if defined(XXEMUL_PACKED128_SSE2)
     xxemul_packed128_binary_sse2(operation, destination, source);
 #else
-    (void)operation;
-    (void)destination;
-    (void)source;
+    xxemul_packed_binary_portable(operation, destination, source, 16u);
 #endif
 }
 

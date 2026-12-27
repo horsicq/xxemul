@@ -57,6 +57,10 @@ struct bcl_module {
     int owned, invoking;
     char *location;
 };
+typedef struct bcl_method_binding {
+    const xxemul_dotnet_method_info *method;
+    int supported;
+} bcl_method_binding;
 struct xxemul_dotnet_bcl_host {
     xxemul_dotnet_bcl_config config;
     xxemul_dotnet_bcl_statistics statistics;
@@ -69,6 +73,7 @@ struct xxemul_dotnet_bcl_host {
     uint64_t max_native_instructions, remaining_native_instructions;
     uint32_t native_last_error;
     unsigned executing, invoke_depth;
+    bcl_method_binding bindings[64];
     char *entry_path, *filesystem_root;
     char diagnostic[512];
 };
@@ -1007,6 +1012,22 @@ static int supported_signature(const xxemul_dotnet_method_info *method)
     return 0;
 }
 
+static int bcl_bound_method(xxemul_dotnet_bcl_host *h, const xxemul_dotnet_method_info *method)
+{
+    size_t index = ((uintptr_t)method >> 4) % (sizeof(h->bindings) / sizeof(h->bindings[0]));
+    bcl_method_binding *binding = &h->bindings[index];
+    /* Registered programs and their immutable method records outlive the
+     * dispatch cache, including during recursive loads and calls. */
+    if (binding->method != method) {
+        int permitted = !strcmp(method->type_name, "ICSharpCode.SharpZipLib.Zip.Compression.Streams.InflaterInputStream")
+                            ? (h->config.flags & XXEMUL_DOTNET_BCL_SHARPZIP_STREAMS) != 0
+                            : framework_scope(method);
+        binding->supported = permitted && supported_signature(method);
+        binding->method = method;
+    }
+    return binding->supported;
+}
+
 /* Service implementation below intentionally selects explicit types/methods.
  * An unrecognized overload or service returns UNSUPPORTED_INSTRUCTION. */
 static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxemul_dotnet_method_info *m, const xxemul_dotnet_value *a, size_t count,
@@ -1084,10 +1105,7 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
         if (binding->flags & 0x40u) h->native_last_error = last_error;
         return XXEMUL_STATUS_OK;
     }
-    if (!strcmp(t, "ICSharpCode.SharpZipLib.Zip.Compression.Streams.InflaterInputStream")) {
-        if (!(h->config.flags & XXEMUL_DOTNET_BCL_SHARPZIP_STREAMS)) goto unsupported;
-    } else if (!framework_scope(m)) goto unsupported;
-    if (!supported_signature(m)) goto unsupported;
+    if (!bcl_bound_method(h, m)) goto unsupported;
     if (!strcmp(t, "System.Runtime.InteropServices.Marshal") && !strcmp(name, "GetLastWin32Error") && !count) {
         *out = value(XXEMUL_DOTNET_VALUE_I4, h->native_last_error);
         return XXEMUL_STATUS_OK;

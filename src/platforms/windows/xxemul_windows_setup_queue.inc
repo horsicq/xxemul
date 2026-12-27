@@ -167,7 +167,7 @@ static uint32_t win_setup_destination(const win_setup_inf *inf, const char *sect
 {
     const win_setup_inf_line *line = section ? win_setup_inf_lookup(inf, "DestinationDirs", section) : NULL;
     if (!line) line = win_setup_inf_lookup(inf, "DestinationDirs", "DefaultDestDir");
-    if (!line) return win_copy(target, size, "C:\\Windows\\System32") ? 0u : 206u;
+    if (!line) return win_copy(target, size, inf->system_directory) ? 0u : 206u;
     char id[32], subdirectory[2048];
     if (!win_setup_inf_get_field(inf, line, 1u, id, sizeof(id))) return 13u;
     (void)win_setup_inf_get_field(inf, line, 2u, subdirectory, sizeof(subdirectory));

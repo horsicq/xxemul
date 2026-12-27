@@ -43,6 +43,7 @@ typedef struct xxemul_dotnet_class {
     int is_generic, has_method_impl;
     char *name;
     uint32_t field_begin, field_end, method_begin, method_end; /* 1-based list slots (Ptr rows when present). */
+    uint32_t initializer_rid;
 } xxemul_dotnet_class;
 
 typedef struct xxemul_dotnet_field {
@@ -75,12 +76,14 @@ struct xxemul_dotnet_program {
     uint32_t entry_point_token;
     xxemul_dotnet_method *methods;
     size_t method_count, method_def_count;
+    int initializers_indexed;
     size_t *memberref_map;
     size_t memberref_count;
     size_t *methodspec_map;      /* MethodSpec rid-1 -> underlying method index (SIZE_MAX if none) */
     uint8_t *methodspec_element; /* MethodSpec rid-1 -> first generic-arg ELEMENT_TYPE byte (0 if none) */
     size_t methodspec_count;
     xxemul_dotnet_class *types; /* TypeDef rows, followed by TypeRef rows. */
+    const xxemul_dotnet_class **types_by_name;
     size_t type_count, type_def_count;
     size_t type_ref_count, type_spec_count;
     xxemul_dotnet_field *fields;

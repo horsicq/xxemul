@@ -92,6 +92,9 @@ typedef struct guest_options {
     int registry_in_memory;
     int administrator;
     int native_amd64;
+    uint64_t managed_limit; /* CIL instructions of a .NET program; 0 = library default */
+    xxemul_windows_version windows_version;
+    int windows_version_set; /* chosen on the command line, the default too */
 #endif
 #if defined(CX_NATIVE_WIN16) || defined(CX_RETRO_UNIVERSAL)
     xxemul_win16_profile win16_profile;

@@ -18,12 +18,9 @@ static inline __m128i xxemul_packed128_first_nan_pd(__m128i first, __m128i resul
     return _mm_or_si128(_mm_andnot_si128(nan, result), _mm_and_si128(nan, _mm_or_si128(first, _mm_set_epi32(0x00080000, 0, 0x00080000, 0))));
 }
 
-/* destination = destination op source; a shift takes its count from the low
- * eight bytes of source, as the processor does. */
-static inline void xxemul_packed128_binary_sse2(unsigned operation, uint8_t destination[16], const uint8_t source[16])
+/* A packed shift takes its count from the low eight bytes of r. */
+static inline __m128i xxemul_packed_binary_sse2(unsigned operation, __m128i l, __m128i r)
 {
-    const __m128i l = _mm_loadu_si128((const __m128i *)(const void *)destination);
-    const __m128i r = _mm_loadu_si128((const __m128i *)(const void *)source);
     __m128i result;
 
     switch (operation) {
@@ -100,9 +97,48 @@ static inline void xxemul_packed128_binary_sse2(unsigned operation, uint8_t dest
         case XXEMUL_PACKED128_UNPCKHPS: result = _mm_castps_si128(_mm_unpackhi_ps(_mm_castsi128_ps(l), _mm_castsi128_ps(r))); break;
         case XXEMUL_PACKED128_UNPCKLPD: result = _mm_castpd_si128(_mm_unpacklo_pd(_mm_castsi128_pd(l), _mm_castsi128_pd(r))); break;
         case XXEMUL_PACKED128_UNPCKHPD: result = _mm_castpd_si128(_mm_unpackhi_pd(_mm_castsi128_pd(l), _mm_castsi128_pd(r))); break;
-        default: return;
+        default: return l;
     }
-    _mm_storeu_si128((__m128i *)(void *)destination, result);
+    return result;
+}
+
+static inline void xxemul_packed128_binary_sse2(unsigned operation, uint8_t destination[16], const uint8_t source[16])
+{
+    const __m128i l = _mm_loadu_si128((const __m128i *)(const void *)destination);
+    const __m128i r = _mm_loadu_si128((const __m128i *)(const void *)source);
+    _mm_storeu_si128((__m128i *)(void *)destination, xxemul_packed_binary_sse2(operation, l, r));
+}
+
+/* MMX packs both input registers into eight bytes. The high unpack forms
+ * start four bytes into each operand, even though the host has wider lanes. */
+static inline void xxemul_packed64_binary_sse2(unsigned operation, uint8_t *destination, const uint8_t *source, unsigned source_size)
+{
+    __m128i l = _mm_loadl_epi64((const __m128i *)(const void *)destination);
+    __m128i r;
+    if (source_size == 4u) {
+        int32_t low;
+        memcpy(&low, source, sizeof(low));
+        r = _mm_cvtsi32_si128(low);
+    } else {
+        r = _mm_loadl_epi64((const __m128i *)(const void *)source);
+    }
+    switch (operation) {
+        case XXEMUL_PACKED128_PACKUSWB: case XXEMUL_PACKED128_PACKSSWB: case XXEMUL_PACKED128_PACKSSDW:
+            r = l = _mm_unpacklo_epi64(l, r);
+            break;
+        case XXEMUL_PACKED128_PUNPCKHBW: case XXEMUL_PACKED128_PUNPCKHWD: case XXEMUL_PACKED128_PUNPCKHDQ:
+            l = _mm_srli_si128(l, 4);
+            r = _mm_srli_si128(r, 4);
+            operation -= XXEMUL_PACKED128_PUNPCKHBW - XXEMUL_PACKED128_PUNPCKLBW;
+            break;
+        default: break;
+    }
+    _mm_storel_epi64((__m128i *)(void *)destination, xxemul_packed_binary_sse2(operation, l, r));
+}
+
+static inline unsigned xxemul_packed64_byte_signs_sse2(const uint8_t *source)
+{
+    return (unsigned)_mm_movemask_epi8(_mm_loadl_epi64((const __m128i *)(const void *)source));
 }
 
 /* destination = destination op value in the low 4 or 8 bytes only. */

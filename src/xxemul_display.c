@@ -1,6 +1,7 @@
 /* Copyright (c) 2026 hors<horsicq@gmail.com> */
 
 #include "xxemul_internal.h"
+#include "xxemul_vga_repeat.h"
 #include "xxemul_state.h"
 #include "xxemul_devices_internal.h"
 
@@ -511,6 +512,56 @@ void xxemul_vga_planar_store(xxemul_vga_planar *vga, size_t offset, uint64_t val
 {
     unsigned i;
     for (i = 0u; i < size; ++i) planar_write(vga, offset + i, (uint8_t)(value >> (i * 8u)));
+}
+
+/* A contiguous REP transfer with settings that do not combine each byte
+ * with the previous latch. The caller has checked the edges of the window. */
+int xxemul_vga_planar_repeat(xxemul_vga_planar *vga, uint8_t *ram, const uint32_t *source, uint32_t target,
+                            uint64_t value, uint32_t bytes, uint8_t element, int down)
+{
+    const uint32_t begin = XXEMUL_GRAPHICS_BASE, end = begin + XXEMUL_VGA_PLANE_SIZE;
+    const int from_screen = source && *source >= begin && *source < end;
+    const int to_screen = target >= begin && target < end;
+    const unsigned selected = vga->sequencer[2] & 15u;
+    const unsigned mode = vga->graphics[5] & 3u;
+    unsigned plane;
+
+    if (from_screen) {
+        const uint32_t from = *source - begin, last = from + (down ? (uint32_t)element - 1u : bytes - 1u);
+        if (!to_screen) {
+            if (vga->graphics[5] & 8u) return 0;
+            memcpy(ram + target, vga->planes[vga->graphics[4] & 3u] + from, bytes);
+        } else {
+            const uint32_t to = target - begin;
+            /* Mode 1 copies the latches. A wider MOVS updates the latches
+             * for the whole element before it writes, so keep that order. */
+            if (mode != 1u || element != 1u || (from < to + bytes && to < from + bytes)) return 0;
+            for (plane = 0u; plane < 4u; ++plane)
+                if (selected & (1u << plane)) memcpy(vga->planes[plane] + to, vga->planes[plane] + from, bytes);
+        }
+        for (plane = 0u; plane < 4u; ++plane) vga->latch[plane] = vga->planes[plane][last];
+        return 1;
+    }
+    if (!to_screen || (mode != 1u && (mode != 0u || (vga->graphics[1] & selected) || (vga->graphics[3] & 31u) || vga->graphics[8] != 0xffu)))
+        return 0;
+    for (plane = 0u; plane < 4u; ++plane) {
+        uint8_t *destination;
+        if (!(selected & (1u << plane))) continue;
+        destination = vga->planes[plane] + (target - begin);
+        if (mode == 1u) memset(destination, vga->latch[plane], bytes);
+        else if (source) memcpy(destination, ram + *source, bytes);
+        else if (element == 1u) memset(destination, (uint8_t)value, bytes);
+        else {
+            uint32_t filled = element;
+            for (unsigned i = 0u; i < element; ++i) destination[i] = (uint8_t)(value >> (i * 8u));
+            while (filled < bytes) {
+                const uint32_t step = bytes - filled < filled ? bytes - filled : filled;
+                memcpy(destination + filled, destination, step);
+                filled += step;
+            }
+        }
+    }
+    return 1;
 }
 
 int xxemul_vga_planar_active(const xxemul *emulator)

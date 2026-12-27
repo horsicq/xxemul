@@ -29,7 +29,8 @@ enum { WIN_INDEX_CATALOGUE, WIN_INDEX_EXPLICIT, WIN_INDEX_EXPORT, WIN_INDEX_EXTR
 
 typedef struct win_index_entry {
     const char *name;
-    const char *owner; /* win_export_owner(name) */
+    const char *owner; /* win_export_owner_search(name) */
+    const win_catalogue_export *catalogue; /* first exact catalogue match */
     uint32_t hash;     /* of the case-folded name */
     uint32_t next;     /* entry number plus one, in table order */
     uint32_t position; /* index in the source table */
@@ -42,10 +43,11 @@ static struct {
     const char *name;
     uint8_t catalogue, explicit_module, strict;
 } win_index_modules[WIN_INDEX_MODULES];
-static size_t win_index_module_count;
+static size_t win_index_module_count, win_index_entry_count;
 static volatile long win_index_state; /* 0 empty, 1 being built, 2 names usable, 3 owners usable */
 
 static const char *win_export_owner_search(const char *name);
+static const win_index_entry *win_index_find(const char *name, int kind, const win_index_entry *previous);
 
 static uint32_t win_name_hash(const char *name)
 {
@@ -102,7 +104,13 @@ static int win_index_ready(void)
         win_index_add_module(win_explicit_exports[i].module, WIN_INDEX_EXPLICIT, win_explicit_exports[i].strict_module);
     if (win_index_module_count >= WIN_INDEX_MODULES) return 0; /* table too small: keep the scans */
     WIN_INDEX_STORE(&win_index_state, 2L);
-    for (i = 0u; i < count; ++i) win_index_entries[i].owner = win_export_owner_search(win_index_entries[i].name);
+    for (i = 0u; i < count; ++i) {
+        win_index_entry *entry = &win_index_entries[i];
+        const win_index_entry *catalogue = win_index_find(entry->name, WIN_INDEX_CATALOGUE, NULL);
+        entry->catalogue = catalogue ? &win_catalogue_exports[catalogue->position] : NULL;
+        entry->owner = win_export_owner_search(entry->name);
+    }
+    win_index_entry_count = count;
     WIN_INDEX_STORE(&win_index_state, 3L);
     return 1;
 }
@@ -131,13 +139,4 @@ static int win_index_case_mismatch(const char *name)
         if (win_equal(name, win_index_entries[at - 1u].name)) folded = 1;
     }
     return folded;
-}
-
-static const char *win_export_owner(const char *name)
-{
-    if (win_index_ready() && WIN_INDEX_LOAD(&win_index_state) == 3L) {
-        const win_index_entry *entry = win_index_find(name, -1, NULL);
-        if (entry) return entry->owner;
-    }
-    return win_export_owner_search(name);
 }

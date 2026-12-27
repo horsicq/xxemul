@@ -7,6 +7,7 @@
 #include "display_input.h"
 #include "retro_disasm.h"
 #include "guest_mounts.h"
+#include "windows_versions.h"
 #ifdef CX_NATIVE_WINDOWS
 #include "windows_ui_automation.h"
 #include "windows_script.h"
@@ -138,19 +139,20 @@ typedef struct retro_settings {
     int ram_kib;     /* Conventional memory in KB (DOS); 0 = the 640 KiB default */
     int volume;      /* host playback level 0..100 */
     int muted;       /* nonzero mutes host playback */
+    int windows;     /* xxemul_windows_version (Windows) */
 } retro_settings;
 
 /* The modal Options or Mount Folder window while it is open. Options has a CPU
  * section for every emulator, Display and Sound sections for DOS. */
-enum { OPTIONS_MAX_CONTROLS = 20, OPTIONS_MAX_CPUS = 64 };
+enum { OPTIONS_MAX_CONTROLS = 24, OPTIONS_MAX_CPUS = 64 };
 typedef struct retro_options_dialog {
     xxwidgets_widget *window, *ok, *cancel;
-    xxwidgets_widget *cpu_combo, *cycles_combo, *adapter_combo, *sound_check, *ram_combo;
+    xxwidgets_widget *cpu_combo, *cycles_combo, *adapter_combo, *sound_check, *ram_combo, *windows_combo;
     xxwidgets_widget *controls[OPTIONS_MAX_CONTROLS]; /* every control, for the smoke test */
     size_t control_count;
     const xxemul_cpu_info *cpus; /* borrowed catalog of the guest's family */
     size_t cpu_count;
-    int cpu_index, cycles_index, adapter_index, sound, ram_index; /* the values shown when it opened */
+    int cpu_index, cycles_index, adapter_index, sound, ram_index, windows_index; /* the values shown when it opened */
     int done, accepted;
     xxwidgets_widget *browse, *note; /* Browse button + note label, shared by dialogs */
     xxwidgets_widget *run_prog_edit, *run_args_edit; /* Open with Arguments */
@@ -166,6 +168,7 @@ typedef struct retro_window {
     const retro_options *options;
     guest_options program;
     retro_settings settings;
+    int windows_session;  /* the version from the command line, in place of settings.windows; else -1 */
     xxemul_arch cpu_arch; /* family of the last loaded guest, else RETRO_DEFAULT_ARCH */
     retro_options_dialog *dialog;
 #define RETRO_MAX_ARGV 64u
@@ -1921,8 +1924,18 @@ static int adapter_index(int adapter)
 }
 #endif
 
+#ifdef CX_HAS_WINDOWS_VERSION
+static const char *const windows_version_labels[WINDOWS_VERSION_COUNT] = {
+    "Windows 10, all functions (default)", "Windows 95 (32-bit programs)", "Windows 98 (32-bit programs)", "Windows XP", "Windows 7", "Windows 10", "Windows 11"};
+
+static int windows_effective(const retro_window *ui)
+{
+    return ui->windows_session >= 0 ? ui->windows_session : ui->settings.windows;
+}
+#endif
+
 /* One "key=value" setting, as stored in the options file: cpu=<cdisasm id>,
- * adapter=cga|ega|vga, sound=0|1. Unknown keys and bad values are ignored. */
+ * adapter=cga|ega|vga, sound=0|1, windows=win95|...|win11. Unknown keys and bad values are ignored. */
 static void settings_parse(retro_settings *settings, const char *text)
 {
     if (!strncmp(text, "cpu=", 4)) {
@@ -1938,6 +1951,11 @@ static void settings_parse(retro_settings *settings, const char *text)
             unsigned long value = strtoul(text + 7, &end, 10);
             if (end != text + 7 && !*end) settings->cycles = (size_t)value;
         }
+#ifdef CX_HAS_WINDOWS_VERSION
+    } else if (!strncmp(text, "windows=", 8)) {
+        xxemul_windows_version version;
+        if (windows_version_parse(text + 8, &version)) settings->windows = (int)version;
+#endif
     } else if (!strncmp(text, "volume=", 7)) {
         char *vend = NULL;
         long vvalue = strtol(text + 7, &vend, 10);
@@ -1984,6 +2002,9 @@ static void settings_save(const retro_window *ui)
     if (!file) return;
     if (ui->settings.cpu_id) fprintf(file, "cpu=%lu\n", (unsigned long)ui->settings.cpu_id);
     fprintf(file, "cycles=%zu\n", ui->settings.cycles);
+#ifdef CX_HAS_WINDOWS_VERSION
+    if (ui->settings.windows) fprintf(file, "windows=%s\n", windows_version_names[ui->settings.windows]);
+#endif
     fprintf(file, "volume=%d\n", ui->settings.volume);
     fprintf(file, "muted=%d\n", ui->settings.muted != 0);
 #ifdef CX_RETRO_DOS
@@ -2053,6 +2074,8 @@ static void settings_to_program(retro_window *ui)
     ui->program.conventional_kib_set = ui->settings.ram_kib > 0;
     ui->program.conventional_kib = (uint16_t)(ui->settings.ram_kib > 0 ? ui->settings.ram_kib : 0);
     guest_unlock(ui);
+#elif defined(CX_HAS_WINDOWS_VERSION)
+    ui->program.windows_version = (xxemul_windows_version)windows_effective(ui);
 #else
     (void)ui;
 #endif
@@ -2168,6 +2191,17 @@ static int options_build(retro_window *ui, retro_options_dialog *dialog, int hid
         xxwidgets_widget_set_value(dialog->ram_combo, dialog->ram_index) != XXWIDGETS_OK) return 0;
     y += ROW + GAP;
 #endif
+#ifdef CX_HAS_WINDOWS_VERSION
+    /* The Windows whose version numbers and system functions a program sees. */
+    dialog->windows_index = windows_effective(ui);
+    if (!options_add(ui, dialog, XXWIDGETS_LABEL, "Windows", (xxwidgets_rect){LEFT, y, WIDTH - 2 * LEFT, TITLE}, NULL)) return 0;
+    y += TITLE + 4;
+    if (!options_add(ui, dialog, XXWIDGETS_LABEL, "Version:", (xxwidgets_rect){INDENT, y, FIELD - INDENT - 8, ROW}, NULL) ||
+        !options_add(ui, dialog, XXWIDGETS_COMBOBOX, "", (xxwidgets_rect){FIELD, y, field_width, ROW}, &dialog->windows_combo) ||
+        xxwidgets_combobox_set_items(dialog->windows_combo, windows_version_labels, WINDOWS_VERSION_COUNT) != XXWIDGETS_OK ||
+        xxwidgets_widget_set_value(dialog->windows_combo, dialog->windows_index) != XXWIDGETS_OK) return 0;
+    y += ROW + GAP;
+#endif
 
     if (!options_add(ui, dialog, XXWIDGETS_LABEL, "Changes restart the running program.", (xxwidgets_rect){LEFT, y, WIDTH - 2 * LEFT, TITLE}, NULL)) return 0;
     y += TITLE + GAP;
@@ -2181,7 +2215,7 @@ static int options_build(retro_window *ui, retro_options_dialog *dialog, int hid
 /* Take over what OK accepted; a changed setting restarts the guest, the only
  * point where a CPU model, a display adapter or the sound device can change. */
 static void options_accept(retro_window *ui, const retro_options_dialog *dialog, int cpu_index, int cycles_index,
-                           int adapter, int sound, int ram)
+                           int adapter, int sound, int ram, int windows)
 {
     int changed = 0;      /* needs a guest restart (CPU, adapter, sound, RAM). */
     int soft_changed = 0; /* persisted but applied live (CPU speed). */
@@ -2211,6 +2245,15 @@ static void options_accept(retro_window *ui, const retro_options_dialog *dialog,
     (void)sound;
     (void)ram;
 #endif
+#ifdef CX_HAS_WINDOWS_VERSION
+    if (windows >= 0 && windows < WINDOWS_VERSION_COUNT && windows != dialog->windows_index) {
+        ui->settings.windows = windows;
+        ui->windows_session = -1;
+        changed = 1;
+    }
+#else
+    (void)windows;
+#endif
     if (!changed && !soft_changed) return;
 #ifdef CX_RETRO_RECENT
     if (!ui->options->smoke) settings_save(ui);
@@ -2233,7 +2276,7 @@ static void options_destroy(retro_window *ui, retro_options_dialog *dialog, int 
 static int options_dialog(retro_window *ui)
 {
     retro_options_dialog dialog = {0};
-    int cpu_index = -1, cycles_index = -1, adapter = -1, sound = 0, ram = -1, modal = 0, ok;
+    int cpu_index = -1, cycles_index = -1, adapter = -1, sound = 0, ram = -1, windows = -1, modal = 0, ok;
     release_input(ui);
     ui->dialog = &dialog;
     ok = options_build(ui, &dialog, 0) &&
@@ -2249,10 +2292,11 @@ static int options_dialog(retro_window *ui)
         if (dialog.adapter_combo) (void)xxwidgets_widget_get_value(dialog.adapter_combo, &adapter);
         if (dialog.sound_check) (void)xxwidgets_widget_get_value(dialog.sound_check, &sound);
         if (dialog.ram_combo) (void)xxwidgets_widget_get_value(dialog.ram_combo, &ram);
+        if (dialog.windows_combo) (void)xxwidgets_widget_get_value(dialog.windows_combo, &windows);
     }
     options_destroy(ui, &dialog, modal);
     if (!ok) status(ui, "Cannot show the Options window");
-    else if (dialog.accepted) options_accept(ui, &dialog, cpu_index, cycles_index, adapter, sound, ram);
+    else if (dialog.accepted) options_accept(ui, &dialog, cpu_index, cycles_index, adapter, sound, ram, windows);
     return ok;
 }
 
@@ -2261,7 +2305,7 @@ static int options_dialog(retro_window *ui)
  * inside the window, none overlapping, and the lists filled and preselected.
  * It then closes as Cancel does. The environment variable
  * CX_RETRO_SMOKE_OPTIONS scripts the OK path instead: space-separated
- * "cpu=<id>", "adapter=cga|ega|vga" and "sound=0|1" are entered into the
+ * "cpu=<id>", "adapter=cga|ega|vga", "sound=0|1" and "windows=win95|..." are entered into the
  * controls and accepted (which restarts the guest), and "list" prints the
  * dialog's contents to stderr. Nothing is persisted in a smoke test. */
 static int smoke_check_options(retro_window *ui)
@@ -2270,11 +2314,12 @@ static int smoke_check_options(retro_window *ui)
     xxwidgets_rect frames[OPTIONS_MAX_CONTROLS];
     const char *script = getenv("CX_RETRO_SMOKE_OPTIONS");
     retro_settings wanted = {0};
-    int cw = 0, ch = 0, cpu_index = -1, cycles_index = -1, adapter = -1, sound = 0, ram = -1, modal = 0, accept = 0, list = 0, ok;
+    int cw = 0, ch = 0, cpu_index = -1, cycles_index = -1, adapter = -1, sound = 0, ram = -1, windows = -1, modal = 0, accept = 0, list = 0, ok;
     wanted.cycles = (size_t)-1; /* sentinel: the script did not request a CPU speed */
     wanted.adapter = -1;
     wanted.sound = -1;
     wanted.ram_kib = -1;
+    wanted.windows = -1;
     ui->dialog = &dialog;
     ok = options_build(ui, &dialog, 1) &&
          (modal = xxwidgets_window_set_modality(dialog.window, ui->window, XXWIDGETS_WINDOW_MODAL) == XXWIDGETS_OK) &&
@@ -2305,6 +2350,12 @@ static int smoke_check_options(retro_window *ui)
 #else
     ok = ok && !dialog.adapter_combo && !dialog.sound_check && !dialog.ram_combo;
 #endif
+#ifdef CX_HAS_WINDOWS_VERSION
+    ok = ok && dialog.windows_combo && xxwidgets_combobox_count(dialog.windows_combo) == (size_t)WINDOWS_VERSION_COUNT &&
+         xxwidgets_widget_get_value(dialog.windows_combo, &windows) == XXWIDGETS_OK && windows == dialog.windows_index;
+#else
+    ok = ok && !dialog.windows_combo;
+#endif
     if (ok && script) {
         char text[256], *token = text;
         snprintf(text, sizeof(text), "%s", script);
@@ -2321,6 +2372,9 @@ static int smoke_check_options(retro_window *ui)
             for (size_t i = 0; i < dialog.cpu_count; ++i)
                 fprintf(stderr, "  CPU %s%s (cpu=%lu)\n", (int)i == dialog.cpu_index ? "* " : "  ", dialog.cpus[i].name, (unsigned long)dialog.cpus[i].cpu_id);
             fprintf(stderr, "  CPU speed: %s\n", cycles_labels[dialog.cycles_index]);
+#ifdef CX_HAS_WINDOWS_VERSION
+            for (int i = 0; i < WINDOWS_VERSION_COUNT; ++i) fprintf(stderr, "  Windows %s%s\n", i == dialog.windows_index ? "* " : "  ", windows_version_labels[i]);
+#endif
 #ifdef CX_RETRO_DOS
             for (int i = 0; i < ADAPTER_COUNT; ++i) fprintf(stderr, "  Adapter %s%s\n", i == dialog.adapter_index ? "* " : "  ", adapter_names[i]);
             fprintf(stderr, "  Sound: %s%s\n", dialog.sound ? "on" : "off", sound_available(ui) ? "" : " (no audio device in a smoke test)");
@@ -2338,6 +2392,12 @@ static int smoke_check_options(retro_window *ui)
             ok = xxwidgets_widget_set_value(dialog.cycles_combo, cycles_catalog_index(wanted.cycles)) == XXWIDGETS_OK;
             accept = 1;
         }
+#ifdef CX_HAS_WINDOWS_VERSION
+        if (ok && wanted.windows >= 0) {
+            ok = xxwidgets_widget_set_value(dialog.windows_combo, wanted.windows) == XXWIDGETS_OK;
+            accept = 1;
+        }
+#endif
 #ifdef CX_RETRO_DOS
         if (ok && adapter_index(wanted.adapter) >= 0) {
             ok = xxwidgets_widget_set_value(dialog.adapter_combo, adapter_index(wanted.adapter)) == XXWIDGETS_OK;
@@ -2358,11 +2418,12 @@ static int smoke_check_options(retro_window *ui)
             if (ok && dialog.adapter_combo) ok = xxwidgets_widget_get_value(dialog.adapter_combo, &adapter) == XXWIDGETS_OK;
             if (ok && dialog.sound_check) ok = xxwidgets_widget_get_value(dialog.sound_check, &sound) == XXWIDGETS_OK;
             if (ok && dialog.ram_combo) ok = xxwidgets_widget_get_value(dialog.ram_combo, &ram) == XXWIDGETS_OK;
+            if (ok && dialog.windows_combo) ok = xxwidgets_widget_get_value(dialog.windows_combo, &windows) == XXWIDGETS_OK;
         }
     }
     options_destroy(ui, &dialog, modal);
     if (ok && accept) {
-        options_accept(ui, &dialog, cpu_index, cycles_index, adapter, sound, ram);
+        options_accept(ui, &dialog, cpu_index, cycles_index, adapter, sound, ram, windows);
         if (list) {
 #ifdef CX_RETRO_GUEST_CPU
             xxemul *cpu = ui->guest ? guest_cpu(ui->guest) : NULL;
@@ -2759,6 +2820,9 @@ int retro_gui_run(const retro_options *options)
 #ifdef CX_RETRO_RECENT
     if (!options->smoke) recent_load(&ui);
     if (!options->smoke) settings_load(&ui);
+#ifdef CX_HAS_WINDOWS_VERSION
+    ui.windows_session = options->guest.windows_version_set ? (int)options->guest.windows_version : -1;
+#endif
 #endif
     if (!rebuild_menu(&ui) && options->smoke) goto done;
     if (options->smoke && !smoke_check_controls(&ui)) goto done;

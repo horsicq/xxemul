@@ -136,25 +136,25 @@ case XXEMUL_FAST_ROR: {
 case XXEMUL_FAST_RCL:
 case XXEMUL_FAST_RCR: {
     const uint64_t sign = UINT64_C(1) << (size * 8u - 1u);
-    const unsigned count = ((unsigned)right & (size == 8u ? 63u : 31u)) % (size * 8u + 1u);
-    unsigned carry, i;
+    const unsigned bits = size * 8u, count = ((unsigned)right & (size == 8u ? 63u : 31u)) % (bits + 1u);
+    uint64_t carry, carry_in;
+    unsigned back;
     result = left;
     if (count == 0u) break;
     XXEMUL_FAST_FLAGS_NOW();
-    carry = (emulator->x86.flags & XXEMUL_X86_FLAG_CF) != 0u;
-    for (i = 0u; i < count; ++i) {
-        const unsigned in = carry;
-        if (fast->kind == XXEMUL_FAST_RCL) {
-            carry = (result & sign) != 0u;
-            result = ((result << 1u) | in) & xxemul_mask_for_size(size);
-        } else {
-            carry = (unsigned)(result & 1u);
-            result = (result >> 1u) | (in ? sign : 0u);
-        }
+    carry_in = (emulator->x86.flags & XXEMUL_X86_FLAG_CF) != 0u;
+    back = bits - count;
+    /* Across the carry bit, the wrapped part travels one bit farther. */
+    if (fast->kind == XXEMUL_FAST_RCL) {
+        carry = (left >> back) & 1u;
+        result = ((left << count) | (carry_in << (count - 1u)) | ((left >> back) >> 1u)) & xxemul_mask_for_size(size);
+    } else {
+        carry = (left >> (count - 1u)) & 1u;
+        result = ((left >> count) | (carry_in << back) | ((left << back) << 1u)) & xxemul_mask_for_size(size);
     }
     emulator->x86.flags = (emulator->x86.flags & ~XXEMUL_X86_FLAG_CF) | (carry ? XXEMUL_X86_FLAG_CF : 0u);
     if (count == 1u) {
-        const unsigned second = fast->kind == XXEMUL_FAST_RCL ? carry : (result & (sign >> 1u)) != 0u;
+        const int second = fast->kind == XXEMUL_FAST_RCL ? carry != 0u : (result & (sign >> 1u)) != 0u;
         emulator->x86.flags = (emulator->x86.flags & ~XXEMUL_X86_FLAG_OF) | (((result & sign) != 0u) != second ? XXEMUL_X86_FLAG_OF : 0u);
     }
     break;

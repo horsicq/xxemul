@@ -1,12 +1,13 @@
 /* SPDX-License-Identifier: MIT */
 
-static int win_rundll32_builtin_path(const char *application)
+static int win_rundll32_builtin_path(const xxemul_windows *process, const char *application)
 {
     char normalized[128];
+    const char *system = win_system_file(process, application);
     if (!win_copy(normalized, sizeof(normalized), application)) return 0;
     for (char *at = normalized; *at; ++at) if (*at == '/') *at = '\\';
     return win_equal(normalized, "rundll32") || win_equal(normalized, "rundll32.exe") ||
-           win_equal(normalized, "C:\\Windows\\System32\\rundll32.exe") ||
+           (system && win_equal(system, "rundll32.exe")) ||
            win_equal(normalized, "C:\\Windows\\rundll32.exe");
 }
 
