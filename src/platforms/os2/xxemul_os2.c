@@ -208,8 +208,6 @@ struct xxemul_os2 {
     } dll_init;
     xxemul_os2_suballoc suballoc;
     uint64_t elapsed_ms;
-    uint8_t input_line[4096];
-    size_t input_length;
 };
 
 xxemul_status xxemul_os2_device_frame(const xxemul_os2 *process, xxemul_devices *devices)
@@ -849,6 +847,13 @@ static unsigned os2_open(xxemul_os2 *process, const uint32_t *args)
     return OS2_TOO_MANY_OPEN_FILES;
 }
 
+static void os2_console_echo(void *context, const uint8_t *bytes, size_t size)
+{
+    xxemul_os2 *process = (xxemul_os2 *)context;
+    if (!xxemul_emit_output(process->emulator, 1, bytes, size)) fwrite(bytes, 1u, size, stdout);
+    os2_vio_ansi_feed(&process->vio_ansi, process->vio_cells, &process->vio_row, &process->vio_column, bytes, size, 1);
+}
+
 static unsigned os2_transfer(xxemul_os2 *process, const uint32_t *args, int writing, xxemul_status *status)
 {
     xxemul *emulator = process->emulator;
@@ -882,25 +887,11 @@ static unsigned os2_transfer(xxemul_os2 *process, const uint32_t *args, int writ
         if (transferred > 0) os2_vio_ansi_feed(&process->vio_ansi, process->vio_cells, &process->vio_row,
                                                &process->vio_column, buffer, (size_t)transferred, 1);
     } else if (args[2]) {
-        size_t count = sizeof(emulator->key_queue) / sizeof(emulator->key_queue[0]);
-        size_t limit = args[2] < sizeof(process->input_line) ? args[2] : sizeof(process->input_line);
-        int newline = 0;
-        while (emulator->key_count && process->input_length < limit && !newline) {
-            uint8_t byte = (uint8_t)emulator->key_queue[emulator->key_head];
-            process->input_line[process->input_length++] = byte;
-            emulator->key_head = (uint8_t)((emulator->key_head + 1u) % count);
-            --emulator->key_count;
-            newline = byte == '\r' || byte == '\n';
-        }
-        if (!newline && process->input_length < limit) {
-            *status = XXEMUL_STATUS_INPUT_REQUIRED;
-            return OS2_OK;
-        }
-        if (limit > process->input_length) limit = process->input_length;
-        memcpy(buffer, process->input_line, limit);
-        process->input_length -= limit;
-        if (process->input_length) memmove(process->input_line, process->input_line + limit, process->input_length);
-        transferred = (ssize_t)limit;
+        size_t got;
+        *status = xxemul_console_read(emulator, buffer, args[2], "\r\n", 0,
+                                      xxemul_console_interactive(emulator) ? os2_console_echo : NULL, process, &got);
+        if (*status != XXEMUL_STATUS_OK) return OS2_OK;
+        transferred = (ssize_t)got;
     }
     os2_put32(actual, (uint32_t)transferred);
     return OS2_OK;

@@ -846,10 +846,97 @@ xxemul_status xxemul_dos_mount_image(xxemul *emulator, char drive, const char *i
     return xxemul_dos_files_mount_image(emulator, drive, image_path, writable);
 }
 
+xxemul_status xxemul_console_set_mode(xxemul *emulator, xxemul_console_mode mode)
+{
+    if (!emulator || emulator->in_step || (unsigned)mode > XXEMUL_CONSOLE_ENDED) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!xxemul_console_program(emulator)) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    emulator->console_mode = (uint8_t)mode;
+    return XXEMUL_STATUS_OK;
+}
+
+int xxemul_console_program(const xxemul *emulator)
+{
+    if (!emulator) return 0;
+#if XXEMUL_ENABLE_WINDOWS
+    if (emulator->windows) return xxemul_windows_is_console(emulator->windows) ? 2 : 0;
+#endif
+#if XXEMUL_ENABLE_AMIGAOS
+    if (emulator->amigaos) return 1;
+#endif
+    return emulator->os2 || emulator->linux_process || emulator->darwin;
+}
+
+int xxemul_console_interactive(const xxemul *emulator)
+{
+    return emulator->console_mode == XXEMUL_CONSOLE_INTERACTIVE;
+}
+
+xxemul_status xxemul_console_read(xxemul *emulator, uint8_t *bytes, size_t size, const char *newline, int raw,
+                                  xxemul_console_echo echo, void *context, size_t *count)
+{
+    const size_t capacity = sizeof(emulator->key_queue) / sizeof(emulator->key_queue[0]);
+    *count = 0;
+    if (!size) return XXEMUL_STATUS_OK;
+    emulator->console_used = 1;
+    while (!emulator->console_ready && emulator->key_count) {
+        uint8_t key = (uint8_t)emulator->key_queue[emulator->key_head];
+        int after_cr = emulator->console_after_cr;
+        emulator->key_head = (uint8_t)((emulator->key_head + 1u) % capacity);
+        --emulator->key_count;
+        if (!key) continue; /* arrows and function keys have no character */
+        emulator->console_after_cr = key == '\r';
+        if (key == '\n' && after_cr) continue;
+        if (key == '\r' || key == '\n') {
+            size_t length = strlen(newline);
+            memcpy(emulator->console_line + emulator->console_size, newline, length);
+            emulator->console_size = (uint16_t)(emulator->console_size + length);
+            if (echo) echo(context, (const uint8_t *)"\r\n", 2u);
+            emulator->console_ready = !raw;
+        } else if (!raw && (key == '\b' || key == 127)) {
+            if (!emulator->console_size) continue;
+            --emulator->console_size;
+            if (echo) echo(context, (const uint8_t *)"\b \b", 3u);
+        } else if (!raw && key == 4) { /* Ctrl+D: hand over the line as it is; an empty one is end of file */
+            emulator->console_ready = 1;
+        } else {
+            emulator->console_line[emulator->console_size++] = key;
+            if (echo) echo(context, &key, 1u);
+        }
+        if (emulator->console_size > sizeof(emulator->console_line) - 4u) emulator->console_ready = 1;
+    }
+    if (!emulator->console_ready && !(raw && emulator->console_size)) {
+        int ended = emulator->console_mode == XXEMUL_CONSOLE_ENDED ||
+                    (emulator->console_mode == XXEMUL_CONSOLE_DEFAULT && !emulator->windows && !emulator->os2);
+        if (!ended) return XXEMUL_STATUS_INPUT_REQUIRED;
+    }
+    *count = (size_t)(emulator->console_size - emulator->console_taken);
+    if (*count > size) *count = size;
+    memcpy(bytes, emulator->console_line + emulator->console_taken, *count);
+    emulator->console_taken = (uint16_t)(emulator->console_taken + *count);
+    if (emulator->console_taken == emulator->console_size) {
+        emulator->console_taken = emulator->console_size = 0;
+        emulator->console_ready = 0;
+    } else {
+        emulator->console_ready = 1;
+    }
+    return XXEMUL_STATUS_OK;
+}
+
 xxemul_status xxemul_windows_push_console_key(xxemul *emulator, uint8_t ascii, uint8_t scan_code)
 {
-    if (!emulator || !emulator->windows || emulator->in_step || (!ascii && !scan_code)) return XXEMUL_STATUS_INVALID_ARGUMENT;
-    if (emulator->key_count == sizeof(emulator->key_queue) / sizeof(emulator->key_queue[0])) return XXEMUL_STATUS_LIMIT_REACHED;
+    if (!emulator || !emulator->windows) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    return xxemul_console_push_key(emulator, ascii, scan_code);
+}
+
+xxemul_status xxemul_console_push_key(xxemul *emulator, uint8_t ascii, uint8_t scan_code)
+{
+    if (!emulator || emulator->in_step || (!ascii && !scan_code)) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (emulator->key_count == sizeof(emulator->key_queue) / sizeof(emulator->key_queue[0])) {
+        if (!emulator->windows || emulator->console_used) return XXEMUL_STATUS_LIMIT_REACHED;
+        /* It has only read its windows so far: keep the latest keys. */
+        emulator->key_head = (uint8_t)((emulator->key_head + 1u) % (sizeof(emulator->key_queue) / sizeof(emulator->key_queue[0])));
+        --emulator->key_count;
+    }
     size_t tail = (emulator->key_head + emulator->key_count) % (sizeof(emulator->key_queue) / sizeof(emulator->key_queue[0]));
     emulator->key_queue[tail] = (uint16_t)(ascii | ((uint16_t)scan_code << 8u));
     ++emulator->key_count;
@@ -999,6 +1086,16 @@ xxemul *xxemul_create_exec_successor(xxemul *emulator, xxemul_status *status)
         successor->memory_hook = emulator->memory_hook;
         successor->memory_hook_context = emulator->memory_hook_context;
         successor->debug_traps = emulator->debug_traps;
+        /* The new program keeps the terminal and what has been typed ahead. */
+        memcpy(successor->key_queue, emulator->key_queue, sizeof(successor->key_queue));
+        successor->key_head = emulator->key_head;
+        successor->key_count = emulator->key_count;
+        successor->console_mode = emulator->console_mode;
+        successor->console_ready = emulator->console_ready;
+        successor->console_after_cr = emulator->console_after_cr;
+        successor->console_size = emulator->console_size;
+        successor->console_taken = emulator->console_taken;
+        memcpy(successor->console_line, emulator->console_line, sizeof(successor->console_line));
 #if XXEMUL_ENABLE_X86
         if (emulator->arch == XXEMUL_ARCH_X86 && successor->arch == XXEMUL_ARCH_X86 &&
             !cdisasm_decode_flags_test_bit(&emulator->decode_flags, CDISASM_X86_DECODE_BIT_UNDOCUMENTED)) {

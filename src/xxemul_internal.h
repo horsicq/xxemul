@@ -464,6 +464,10 @@ struct xxemul {
     uint8_t dos_pending_scan;
     uint8_t key_count;
     uint8_t dos_key_hint, dos_hid_modifiers;
+    /* The line editor of terminal guests (xxemul_console_read). */
+    uint8_t console_mode, console_used, console_ready, console_after_cr;
+    uint16_t console_size, console_taken;
+    uint8_t console_line[1024];
     xxemul_dos_mouse dos_mouse;
     xxemul_dos_joystick dos_joystick;
     xxemul_dos_sb dos_sb;
@@ -935,6 +939,13 @@ size_t xxemul_m68k_format_current(xxemul *emulator, char *buffer, size_t buffer_
 xxemul_status xxemul_mips_step(xxemul *emulator, xxemul_step_info *info);
 size_t xxemul_mips_format_current(xxemul *emulator, char *buffer, size_t buffer_size);
 xxemul_status xxemul_mips64_step(xxemul *emulator, xxemul_step_info *info);
+typedef void (*xxemul_console_echo)(void *context, const uint8_t *bytes, size_t size);
+/* Read from the keyboard of a terminal guest: a line ending in newline (or, raw,
+ * whatever has been typed). OK with *count 0 is end of file. INPUT_REQUIRED
+ * leaves everything as it was; the guest's read has to be repeated. */
+xxemul_status xxemul_console_read(xxemul *emulator, uint8_t *bytes, size_t size, const char *newline, int raw,
+                                  xxemul_console_echo echo, void *context, size_t *count);
+int xxemul_console_interactive(const xxemul *emulator);
 size_t xxemul_mips64_format_current(xxemul *emulator, char *buffer, size_t buffer_size);
 
 /* Real-mode DOS/BIOS services return 16-bit values: only the low word of the

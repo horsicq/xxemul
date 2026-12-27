@@ -595,8 +595,13 @@ xxemul_status xxemul_riscv_step(xxemul *e, xxemul_step_info *info)
             if (w == 0x73) { /* ecall */
 #if XXEMUL_ENABLE_ELF
                 if (!e->linux_process) RV_UNSUPPORTED;
+                const uint64_t call = r->pc;
                 r->pc = next;
-                            status = xxemul_linux_dispatch(e->linux_process);
+                status = xxemul_linux_dispatch(e->linux_process);
+                if (status == XXEMUL_STATUS_INPUT_REQUIRED) { /* repeat the call */
+                    r->pc = call;
+                    return status;
+                }
                 if (xxemul_linux_has_exited(e->linux_process)) {
                     e->halted = 1;
                     status = XXEMUL_STATUS_HALTED;

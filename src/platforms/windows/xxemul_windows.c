@@ -10652,6 +10652,7 @@ static xxemul_status win_console_read_input(xxemul_windows *process, const uint6
         process->last_error = 87u;
         return XXEMUL_STATUS_OK;
     }
+    emulator->console_used = 1;
     if (!emulator->key_count) return XXEMUL_STATUS_INPUT_REQUIRED;
     size_t count = (uint32_t)arg[2];
     if (count > emulator->key_count) count = emulator->key_count;
@@ -10694,21 +10695,32 @@ static void win_console_echo(xxemul_windows *process, const uint8_t *bytes, size
     fflush(stdout);
 }
 
+static void win_console_echo_line(void *context, const uint8_t *bytes, size_t count)
+{
+    win_console_echo((xxemul_windows *)context, bytes, count);
+}
+
+int xxemul_windows_is_console(const xxemul_windows *process)
+{
+    return process->image_subsystem == 3u;
+}
+
 /* Cooked console input shared by ReadConsoleW and the stdin CRT read paths. The
  * frontend feeds host keystrokes into emulator->key_queue via
  * xxemul_windows_push_console_key; this drains them into the guest buffer. When
  * no line is available yet it returns XXEMUL_STATUS_INPUT_REQUIRED so the guest
  * yields and the frontend forwards more keys -- the same contract the raw
- * ReadConsoleInput path (win_console_read_input) relies on. In line mode a
- * carriage return ends the line and is delivered as CR+LF, matching how a real
- * console returns a typed line to ReadConsoleW. */
+ * ReadConsoleInput path (win_console_read_input) relies on. Line mode uses the
+ * line editor of all terminal guests and delivers Enter as CR+LF, matching how a
+ * real console returns a typed line to ReadConsoleW. */
 static xxemul_status win_console_read_cooked(xxemul_windows *process, uint64_t buffer, uint32_t want,
                                              uint64_t chars_read, int wide, uint64_t *result)
 {
     xxemul *emulator = process->emulator;
     const size_t capacity = sizeof(emulator->key_queue) / sizeof(emulator->key_queue[0]);
     const int line_mode = (process->console_input_mode & 2u) != 0; /* ENABLE_LINE_INPUT */
-    const int echo = (process->console_input_mode & 4u) != 0;      /* ENABLE_ECHO_INPUT */
+    const int echo = (process->console_input_mode & 4u) != 0 && /* ENABLE_ECHO_INPUT; redirected input is not echoed */
+                     (emulator->console_mode == XXEMUL_CONSOLE_DEFAULT || xxemul_console_interactive(emulator));
     const unsigned stride = wide ? 2u : 1u;
     uint32_t produced = 0u;
     if (chars_read != 0u && !win_store(process, chars_read, 4u, 0u)) return XXEMUL_STATUS_ADDRESS_FAULT;
@@ -10716,6 +10728,27 @@ static xxemul_status win_console_read_cooked(xxemul_windows *process, uint64_t b
         *result = 1u;
         return XXEMUL_STATUS_OK;
     }
+    if (line_mode) {
+        uint8_t line[256];
+        while (produced < want) {
+            size_t got, i, room = want - produced < sizeof(line) ? want - produced : sizeof(line);
+            int first = !emulator->console_taken;
+            xxemul_status status = xxemul_console_read(emulator, line, room, "\r\n", 0, echo ? win_console_echo_line : NULL, process, &got);
+            if (status != XXEMUL_STATUS_OK) return status;
+            if (first && got && line[0] == 26) { /* Ctrl+Z at the start of a line is end of file */
+                emulator->console_ready = 0;
+                emulator->console_size = emulator->console_taken = 0;
+                break;
+            }
+            for (i = 0; i < got; ++i, ++produced)
+                if (!win_store(process, buffer + (uint64_t)produced * stride, (uint8_t)stride, line[i])) return XXEMUL_STATUS_ADDRESS_FAULT;
+            if (!emulator->console_ready) break;
+        }
+        if (chars_read != 0u && !win_store(process, chars_read, 4u, produced)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        *result = 1u;
+        return XXEMUL_STATUS_OK;
+    }
+    emulator->console_used = 1;
     if (!emulator->key_count) return XXEMUL_STATUS_INPUT_REQUIRED;
     while (emulator->key_count && produced < want) {
         uint16_t key = emulator->key_queue[emulator->key_head];
@@ -10734,7 +10767,6 @@ static xxemul_status win_console_read_cooked(xxemul_windows *process, uint64_t b
                 ++produced;
             }
             if (echo) win_console_echo(process, crlf, 2u);
-            if (line_mode) break;
             continue;
         }
         if (!win_store(process, buffer + (uint64_t)produced * stride, (uint8_t)stride, ascii))

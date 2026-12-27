@@ -346,6 +346,11 @@ xxemul_status xxemul_mips_step(xxemul *e, xxemul_step_info *info)
                     e->mips = r;
                     e->mips_delay_pending = 0;
                     status = xxemul_linux_dispatch(e->linux_process);
+                    if (status == XXEMUL_STATUS_INPUT_REQUIRED) { /* repeat the call */
+                        e->mips.pc = pc;
+                        e->mips_delay_pending = delayed;
+                        return status;
+                    }
                     if (xxemul_linux_has_exited(e->linux_process)) {
                         e->halted = 1;
                         status = XXEMUL_STATUS_HALTED;

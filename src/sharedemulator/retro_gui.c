@@ -189,6 +189,8 @@ typedef struct retro_window {
     char keys[COMMAND_COUNT][XXWIDGETS_SHORTCUT_TEXT_MAX]; /* each command's shortcut, "" for none */
     unsigned int shortcut_usage; /* the key of a shortcut pressed during capture, kept from the guest */
     int shortcuts_ignored;       /* the shortcuts file could not be used */
+    const char *smoke_keys; /* CX_RETRO_SMOKE_KEYS: the text still to type */
+    uint64_t smoke_keys_ms; /* when its last key was typed */
     int menu_dirty; /* the File menu (recent list / enables) needs rebuilding */
     int fullscreen; /* the window is in borderless-fullscreen (View -> Fullscreen) */
     xxwidgets_disasm_browser *disasm;
@@ -341,7 +343,7 @@ static int configure_input(retro_window *ui)
     uint32_t caps = XXEMUL_DEVICE_VIDEO;
     guest_lock(ui);
     if (ui->guest && !ui->paused && ui->state <= GUEST_WAITING) {
-#if defined(CX_RETRO_DOS) || defined(CX_RETRO_NATIVE)
+#if defined(CX_RETRO_DOS) || defined(CX_RETRO_NATIVE) || defined(CX_RETRO_UNIVERSAL)
         caps |= guest_device_caps(ui->guest);
 #elif defined(CX_RETRO_CPM)
         caps |= XXEMUL_DEVICE_KEYBOARD;
@@ -467,6 +469,9 @@ static void start_guest(retro_window *ui, char *path, char *directory)
     char error[512] = {0};
     guest_machine *guest = guest_open(&ui->program, retro_screen_output, &ui->screen, error, sizeof(error));
     int cpu_rejected = guest && !apply_cpu(ui, guest);
+#ifdef CX_RETRO_GUEST_CPU
+    if (guest && guest_cpu(guest)) (void)xxemul_console_set_mode(guest_cpu(guest), XXEMUL_CONSOLE_INTERACTIVE);
+#endif
 #ifdef CX_NATIVE_WIN16
     if (guest && !ui->options->smoke) {
         int sound = 0;
@@ -737,7 +742,63 @@ static void display_input(xxwidgets_widget *widget, const xxwidgets_display_inpu
     else wake_guest(ui);
 }
 
-#if defined(CX_RETRO_CPM) || defined(CX_NATIVE_OS2)
+/* CX_RETRO_SMOKE_KEYS=TEXT types TEXT (US keyboard) in a smoke test, through the
+ * callback that gets the real keys. A newline is Enter, ^X is Ctrl+X, ^^ is ^.
+ * One key at a time: when the guest waits for input, or after 200 ms for a
+ * guest that polls the keyboard. */
+static void smoke_type(retro_window *ui, uint64_t now)
+{
+    static const char shifted[] = "!@#$%^&*()", symbols[] = "-=[]\\\0;'`,./", shifted_symbols[] = "_+{}|\0:\"~<>?";
+    const char *text = ui->smoke_keys, *found;
+    xxwidgets_display_input input = {0};
+    unsigned usage = 0, modifiers = 0;
+    int waiting;
+    if (!text || !*text) return;
+    guest_lock(ui);
+    waiting = ui->state == GUEST_WAITING;
+    guest_unlock(ui);
+    if (now < ui->smoke_keys_ms + (waiting ? 10u : 200u)) return;
+    ui->smoke_keys_ms = now;
+    int c = (unsigned char)*text++;
+    if (c == '^' && *text) {
+        c = (unsigned char)*text++;
+        if (c != '^') modifiers = 1u; /* left Ctrl */
+    }
+    ui->smoke_keys = text;
+    if (c >= 'a' && c <= 'z') usage = 4u + (unsigned)(c - 'a');
+    else if (c >= 'A' && c <= 'Z') { usage = 4u + (unsigned)(c - 'A'); if (!modifiers) modifiers = 2u; }
+    else if (c >= '1' && c <= '9') usage = 0x1eu + (unsigned)(c - '1');
+    else if (c == '0') usage = 0x27u;
+    else if (c == '\n') usage = 0x28u;
+    else if (c == 27) usage = 0x29u;
+    else if (c == '\b') usage = 0x2au;
+    else if (c == '\t') usage = 0x2bu;
+    else if (c == ' ') usage = 0x2cu;
+    else if ((found = strchr(shifted, c)) != NULL) { usage = 0x1eu + (unsigned)(found - shifted); modifiers = 2u; }
+    else if ((found = memchr(symbols, c, sizeof(symbols) - 1u)) != NULL) usage = 0x2du + (unsigned)(found - symbols);
+    else if ((found = memchr(shifted_symbols, c, sizeof(shifted_symbols) - 1u)) != NULL) {
+        usage = 0x2du + (unsigned)(found - shifted_symbols);
+        modifiers = 2u;
+    } else return;
+    input.type = XXWIDGETS_DISPLAY_KEY;
+    for (int step = 0; step < 4; ++step) { /* modifier down, key down, key up, modifier up */
+        int key = step == 1 || step == 2;
+        if (!key && !modifiers) continue;
+        input.usage = key ? usage : modifiers == 1u ? 0xe0u : 0xe1u;
+        input.modifiers = step == 3 ? 0u : modifiers;
+        input.pressed = step < 2;
+        display_input(ui->canvas, &input, ui);
+        if (step == 1 && modifiers != 1u && usage != 0x28u && usage != 0x29u && usage != 0x2au && usage != 0x2bu) {
+            char character[2] = {(char)c, 0};
+            input.type = XXWIDGETS_DISPLAY_TEXT;
+            input.text = character;
+            display_input(ui->canvas, &input, ui);
+            input.type = XXWIDGETS_DISPLAY_KEY;
+            input.text = NULL;
+        }
+    }
+}
+
 static xxemul_status terminal_input_event(guest_machine *guest, const xxemul_input_event *event)
 {
     uint8_t ascii = 0, scan = 0;
@@ -764,22 +825,38 @@ static xxemul_status terminal_input_event(guest_machine *guest, const xxemul_inp
         return retro_forward_key(guest, ascii, scan) ? XXEMUL_STATUS_OK : XXEMUL_STATUS_LIMIT_REACHED;
     return XXEMUL_STATUS_OK;
 }
+
+/* 0: the guest takes device events, 1: characters (a terminal), 2: both. */
+static int guest_console_program(guest_machine *guest)
+{
+#if defined(CX_RETRO_CPM)
+    (void)guest;
+    return 1;
+#elif defined(CX_RETRO_GUEST_CPU)
+    xxemul *cpu = guest_cpu(guest);
+    if (!cpu) return 1; /* CP/M in the universal emulator */
+    return xxemul_console_program(cpu);
+#else
+    (void)guest;
+    return 0;
 #endif
+}
 
 static void deliver_input(retro_window *ui)
 {
     xxemul_input_event event;
     while (xxemul_devices_peek_input(ui->devices, &event)) {
         xxemul_status delivered = XXEMUL_STATUS_OK;
-#if defined(CX_RETRO_CPM) || defined(CX_NATIVE_OS2)
-        delivered = terminal_input_event(ui->guest, &event);
-#elif defined(CX_RETRO_DOS) || defined(CX_RETRO_NATIVE)
-        delivered = guest_device_input(ui->guest, &event);
+        int program = guest_console_program(ui->guest);
+        if (program) delivered = terminal_input_event(ui->guest, &event);
+#if !defined(CX_RETRO_CPM)
+        /* A Windows console program that shows windows gets their events too. */
+        if (program != 1 && delivered == XXEMUL_STATUS_OK) delivered = guest_device_input(ui->guest, &event);
 #endif
-#if defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_ANDROID)
+#if defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_ANDROID) || defined(CX_RETRO_UNIVERSAL)
         if (delivered == XXEMUL_STATUS_OK && (event.type == XXEMUL_INPUT_POINTER_BUTTON ||
             event.type == XXEMUL_INPUT_TEXT || event.type == XXEMUL_INPUT_RESET ||
-#if defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_ANDROID)
+#if defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_ANDROID) || defined(CX_RETRO_UNIVERSAL)
             event.type == XXEMUL_INPUT_POINTER_ABSOLUTE ||
 #endif
             (event.type == XXEMUL_INPUT_KEY && event.pressed))) ui->dirty = 1;
@@ -1012,7 +1089,7 @@ static int save_frame(const char *path, const xxemul_video_frame *frame,
 static int read_frame(retro_window *ui, xxemul_video_frame *frame)
 {
     xxemul_status result = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-#if defined(CX_RETRO_DOS) || defined(CX_RETRO_NATIVE)
+#if defined(CX_RETRO_DOS) || defined(CX_RETRO_NATIVE) || defined(CX_RETRO_UNIVERSAL)
     if (ui->guest) result = guest_publish_video(ui->guest, ui->devices);
 #endif
     if (result == XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION) result = retro_screen_publish(&ui->screen, ui->devices);
@@ -2212,7 +2289,7 @@ static int smoke_check_options(retro_window *ui)
          xxwidgets_widget_get_value(dialog.cpu_combo, &cpu_index) == XXWIDGETS_OK && cpu_index == (dialog.cpu_count ? dialog.cpu_index : 0);
     if (RETRO_DEFAULT_ARCH) ok = ok && dialog.cpu_count >= 1u;
 #ifdef CX_RETRO_GUEST_CPU
-    if (ui->guest) ok = ok && dialog.cpu_index >= 0;
+    if (ui->guest && guest_cpu(ui->guest)) ok = ok && dialog.cpu_index >= 0;
 #endif
     /* CPU speed: present in every emulator, the full catalog, preselected. */
     ok = ok && dialog.cycles_combo &&
@@ -2655,7 +2732,7 @@ int retro_gui_run(const retro_options *options)
     ui.cpu_arch = RETRO_DEFAULT_ARCH;
     ui.settings.adapter = -1;
     ui.settings.sound = 1;
-#ifdef CX_RETRO_DOS
+#if defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)
     ui.program.enable_pointer = 1;
     ui.program.enable_audio = 0;
 #endif
@@ -2733,10 +2810,11 @@ int retro_gui_run(const retro_options *options)
         }
     }
 #endif
+    if (options->smoke) ui.smoke_keys = getenv("CX_RETRO_SMOKE_KEYS");
     ui.result = 0;
     ui.dirty = 1;
 #ifdef CX_DOS_AUDIO_WORKER
-    if (!options->smoke) (void)start_worker(&ui); /* without it there is no sound */
+    if (!options->smoke || getenv("CX_RETRO_SMOKE_WORKER")) (void)start_worker(&ui); /* without it there is no sound */
 #endif
     settings_to_program(&ui);
     start_guest(&ui, NULL, NULL);
@@ -2850,6 +2928,7 @@ int retro_gui_run(const retro_options *options)
 #ifdef CX_NATIVE_WINDOWS
         }
 #endif
+        if (ui.smoke_keys) smoke_type(&ui, retro_gui_now_ms());
         /* The audio worker runs the guest while it makes sound; else this thread does. */
         if (!worker_runs_guest(&ui) && ui.guest && !ui.paused && ui.state <= GUEST_WAITING) {
             size_t pace_batch = RETRO_BATCH;

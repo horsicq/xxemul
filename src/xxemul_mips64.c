@@ -154,6 +154,11 @@ xxemul_status xxemul_mips64_step(xxemul *e, xxemul_step_info *info)
                     e->mips64 = r;
                     e->mips64_delay_pending = 0;
                     status = xxemul_linux_dispatch(e->linux_process);
+                    if (status == XXEMUL_STATUS_INPUT_REQUIRED) { /* repeat the call */
+                        e->mips64.pc = pc;
+                        e->mips64_delay_pending = delayed;
+                        return status;
+                    }
                     if (xxemul_linux_has_exited(e->linux_process)) {
                         e->halted = 1;
                         status = XXEMUL_STATUS_HALTED;

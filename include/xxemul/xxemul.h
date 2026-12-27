@@ -737,6 +737,24 @@ XXEMUL_API xxemul_status xxemul_set_windows_activation_context(xxemul *emulator,
  * in this session share the registry. Only one session may write the same file
  * at a time. Pass NULL to share an in-memory registry without opening a file. */
 XXEMUL_API xxemul_status xxemul_windows_push_console_key(xxemul *emulator, uint8_t ascii, uint8_t scan_code);
+
+/** Keyboard of a guest that reads its standard input as a terminal: Windows
+ * console, OS/2, Linux, FreeBSD, Darwin and AmigaDOS programs. All of them share
+ * one line editor (Enter, Backspace, Ctrl+D). Without a mode, Unix and AmigaDOS
+ * guests read end of file at once, the others wait. In the live modes a read
+ * without a complete line stops the run with XXEMUL_STATUS_INPUT_REQUIRED and
+ * is repeated by the next run. */
+typedef enum xxemul_console_mode {
+    XXEMUL_CONSOLE_DEFAULT = 0,
+    XXEMUL_CONSOLE_LIVE = 1,        /* keys arrive through xxemul_console_push_key */
+    XXEMUL_CONSOLE_INTERACTIVE = 2, /* the same, typed by a person: echo the keys, report a terminal */
+    XXEMUL_CONSOLE_ENDED = 3        /* no more keys: queued text, then end of file */
+} xxemul_console_mode;
+XXEMUL_API xxemul_status xxemul_console_set_mode(xxemul *emulator, xxemul_console_mode mode);
+/** LIMIT_REACHED when the queue is full: offer the key again after a run. */
+XXEMUL_API xxemul_status xxemul_console_push_key(xxemul *emulator, uint8_t ascii, uint8_t scan_code);
+/** 0: takes no console keys, 1: takes nothing else, 2: may also open windows. */
+XXEMUL_API int xxemul_console_program(const xxemul *emulator);
 XXEMUL_API xxemul_status xxemul_windows_set_registry_file(xxemul *emulator, const char *path);
 /* Mount a FAT12/16/32 disk image as drive `drive` (A..Z) with file-level access. */
 XXEMUL_API xxemul_status xxemul_windows_mount_image(xxemul *emulator, char drive, const char *image_path, int writable);

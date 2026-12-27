@@ -58,6 +58,18 @@ int retro_forward_key(guest_machine *guest, uint8_t ascii, uint8_t scan)
     }
 #elif defined(CX_RETRO_DOS)
     if (!scan) scan = retro_pc_scan(ascii);
+#elif defined(CX_RETRO_UNIVERSAL)
+    /* The loaded guest decides: DOS wants scan codes, CP/M (no CPU to borrow)
+     * the escape sequences of a terminal. */
+    xxemul *cpu = guest_cpu(guest);
+    if (cpu && !scan && !xxemul_console_program(cpu)) scan = retro_pc_scan(ascii);
+    if (!cpu && !ascii) {
+        int suffix = scan == 0x48 ? 'A' : scan == 0x50 ? 'B' : scan == 0x4d ? 'C' : scan == 0x4b ? 'D' : 0;
+        if (!suffix) return 1;
+        guest_key(guest, 27, 0);
+        guest_key(guest, '[', 0);
+        ascii = (uint8_t)suffix;
+    }
 #endif
     return guest_key(guest, ascii, scan);
 }
@@ -157,6 +169,21 @@ static void usage(void)
     puts("  --image-ro X=IMAGE  Mount a FAT disk image at guest path /mnt/x read-only.");
 #endif
 #endif
+#ifdef CX_RETRO_UNIVERSAL
+    printf("  --format FORMAT   %s (default: inspect the file)\n", guest_format_names());
+    puts("  --image X=IMAGE   Mount a FAT12/16/32 disk image as drive X (/mnt/x for Unix guests; writable).");
+    puts("  --image-ro X=IMAGE  Mount a FAT disk image as drive X read-only.");
+    puts("  --env NAME=VALUE  Set an environment variable of a DOS or OS/2 guest. Repeat for more variables.");
+    puts("  --floppy A=IMAGE  DOS: attach a writable raw floppy image. Repeat in disk order.");
+    puts("  --load-address N  DOS: set the paragraph-aligned image address (e.g. 0x10000)");
+    puts("  --dpmi-memory MIB  DOS: DPMI heap size in MiB (default 16, maximum 254)");
+    puts("  --no-8087         DOS: run with no x87 math coprocessor");
+    puts("  --guest-admin     Windows: use an administrator token in the guest");
+    puts("  --guest-native-amd64  Windows: report an AMD64 system to x86 guests");
+    puts("  --native-dll NAME  Windows: execute a guest DLL from the guest filesystem. Repeat for more DLLs.");
+    puts("  --registry-file PATH  Windows: use a guest registry INI");
+    puts("  --win16-profile PROFILE  Win16: report win31 (default) or win95 Windows and DOS versions");
+#endif
 #ifdef CX_HAS_FOLDER_MOUNTS
 #if defined(CX_RETRO_CPM)
     puts("  --mount B=DIR     Map a host folder as CP/M drive B: through P:. Repeat for more drives.");
@@ -202,7 +229,11 @@ static void usage(void)
     puts("  --save-state PATH  Save the whole machine state to PATH when the run ends");
     puts("  --load-state PATH  Restore a saved machine state right after PROGRAM is loaded");
     puts("  --state-slot N    Slot N (0-99) is the file PROGRAM.N.xst, for both of the above");
+#ifdef CX_RETRO_UNIVERSAL
+    puts("                    (MS-DOS, CP/M, Linux and FreeBSD guests; the others report an error)");
+#else
     puts("                    (not supported for this guest system yet: reports an error)");
+#endif
 #endif
 #endif
 #if defined(CX_RETRO_GUI)
@@ -216,14 +247,14 @@ static void usage(void)
 #elif defined(CX_RETRO_TUI)
     puts("  --smoke-test     Exit after guest termination");
     puts("  Ctrl+]          Close the terminal display");
-#elif defined(CX_RETRO_DOS)
+#elif defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)
     puts("  --screen-text PATH  Save the final DOS VGA text screen as OEM bytes");
     puts("  --screenshot PATH   Save the final video frame as a 640x480 PPM image");
     puts("  --run-ms N          Stop after N ms of run time, keeping the current frame");
     puts("  --autokey N         Inject Space/Enter every N ms (advance input-gated titles)");
     puts("  --autokeys TEXT     Keys --autokey cycles through instead of Space/Enter");
 #endif
-#if defined(CX_RETRO_DOS) && !defined(CX_RETRO_GUI)
+#if (defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)) && !defined(CX_RETRO_GUI)
     puts("  --audio-wav PATH   Save the guest's sound (speaker, AdLib, Sound Blaster) in guest time");
 #endif
 #if (defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)) && !defined(CX_RETRO_GUI)
@@ -312,7 +343,7 @@ static int start(int argc, const char *const *argv)
             puts(CX_RETRO_NAME " " CX_RETRO_VERSION);
             return 0;
         }
-#ifdef CX_RETRO_DOS
+#if defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)
         if (strcmp(argument, "--no-8087") == 0) {
             options.guest.no_8087 = 1;
             continue;
@@ -433,7 +464,7 @@ static int start(int argc, const char *const *argv)
             continue;
         }
 #endif
-#ifdef CX_NATIVE_WINDOWS
+#if defined(CX_NATIVE_WINDOWS) || defined(CX_RETRO_UNIVERSAL)
         if (strcmp(argument, "--guest-admin") == 0) {
             options.guest.administrator = 1;
             continue;
@@ -491,18 +522,20 @@ static int start(int argc, const char *const *argv)
             state_slot = slot[1] ? (slot[0] - '0') * 10 + (slot[1] - '0') : slot[0] - '0';
         }
 #endif
-#ifdef CX_NATIVE_WINDOWS
+#if defined(CX_NATIVE_WINDOWS) || defined(CX_RETRO_UNIVERSAL)
         else if (strcmp(argument, "--native-dll") == 0) {
             if (!argv[index][0] || options.guest.native_dll_count == sizeof(options.guest.native_dlls) / sizeof(options.guest.native_dlls[0])) goto invalid;
             options.guest.native_dlls[options.guest.native_dll_count++] = argv[index++];
         }
-        else if (strcmp(argument, "--ui-script") == 0) {
-            if (options.ui_script_path || !argv[index][0]) goto invalid;
-            options.ui_script_path = argv[index++];
-        }
         else if (strcmp(argument, "--registry-file") == 0) {
             if (options.guest.registry_file || !argv[index][0]) goto invalid;
             options.guest.registry_file = argv[index++];
+        }
+#endif
+#ifdef CX_NATIVE_WINDOWS
+        else if (strcmp(argument, "--ui-script") == 0) {
+            if (options.ui_script_path || !argv[index][0]) goto invalid;
+            options.ui_script_path = argv[index++];
         }
 #endif
 #ifdef CX_NATIVE_ANDROID
@@ -528,7 +561,7 @@ static int start(int argc, const char *const *argv)
             options.guest.resource_density = value;
         }
 #endif
-#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_OS2)
+#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_OS2) || defined(CX_RETRO_UNIVERSAL)
         else if (strcmp(argument, "--env") == 0) {
             const char *assignment = argv[index++];
             const char *equals = strchr(assignment, '=');
@@ -537,7 +570,7 @@ static int start(int argc, const char *const *argv)
             options.guest.environment[options.guest.environment_count++] = assignment;
         }
 #endif
-#ifdef CX_NATIVE_WIN16
+#if defined(CX_NATIVE_WIN16) || defined(CX_RETRO_UNIVERSAL)
         else if (strcmp(argument, "--win16-profile") == 0) {
             const char *profile = argv[index++];
             if (strcmp(profile, "win31") == 0) options.guest.win16_profile = XXEMUL_WIN16_PROFILE_WIN31;
@@ -594,7 +627,7 @@ static int start(int argc, const char *const *argv)
             options.guest.disk_bytes = (uint64_t)mib * 1024u * 1024u;
         }
 #endif
-#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_RETRO_CPM) || defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_MACOS)
+#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_RETRO_CPM) || defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_MACOS) || defined(CX_RETRO_UNIVERSAL)
         else if (strcmp(argument, "--image") == 0 || strcmp(argument, "--image-ro") == 0) {
             int writable = strcmp(argument, "--image") == 0;
             const char *spec = argv[index++];
@@ -610,7 +643,7 @@ static int start(int argc, const char *const *argv)
             ++options.guest.image_count;
         }
 #endif
-#ifdef CX_RETRO_DOS
+#if defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)
         else if (strcmp(argument, "--floppy") == 0) {
             const char *mount = argv[index++];
             char drive = mount[0];
@@ -638,7 +671,7 @@ static int start(int argc, const char *const *argv)
             options.guest.dpmi_memory_mib = (uint32_t)parsed;
         }
 #endif
-#if defined(CX_RETRO_DOS) && !defined(CX_RETRO_GUI)
+#if (defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)) && !defined(CX_RETRO_GUI)
         else if (strcmp(argument, "--audio-wav") == 0) {
             if (!argv[index][0] || options.audio_wav_path) goto invalid;
             options.audio_wav_path = argv[index++];
@@ -668,7 +701,7 @@ static int start(int argc, const char *const *argv)
             if (!options.host_key) goto invalid;
             options.host_key_name = name;
         }
-#elif defined(CX_RETRO_CONSOLE) && defined(CX_RETRO_DOS)
+#elif defined(CX_RETRO_CONSOLE) && (defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL))
         else if (strcmp(argument, "--screen-text") == 0) options.screen_text_path = argv[index++];
         else if (strcmp(argument, "--screenshot") == 0) {
             if (!argv[index] || !argv[index][0]) goto invalid;
@@ -778,7 +811,7 @@ static int start(int argc, const char *const *argv)
         frontend_output |= options.ui_tree_path || options.ui_input_path;
 #endif
 #endif
-#ifdef CX_RETRO_DOS
+#if defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)
         frontend_output |= options.screen_text_path || options.screenshot_path || options.audio_wav_path;
 #endif
         if (frontend_output) {

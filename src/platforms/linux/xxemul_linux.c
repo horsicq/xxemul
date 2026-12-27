@@ -126,6 +126,10 @@ struct xxemul_linux_process {
     uint32_t thread_next_tid;
     uint64_t bsd_time_skipped, bsd_calls, bsd_epoch, bsd_random;
     int legacy_stat;
+    int console_blocked;      /* read(0) has to wait for the keyboard: repeat the call */
+    int stat_terminal;        /* linux_stat_buffer describes the terminal */
+    int terminal_stored;      /* the guest has set console_termios */
+    uint8_t console_termios[44];
     int argument_fault;
     int exited;
     int exit_code;
@@ -1396,11 +1400,72 @@ static uint64_t linux_write(xxemul_linux_process *process, int fd, uint64_t addr
     }
 }
 
+static void linux_console_echo(void *context, const uint8_t *bytes, size_t size)
+{
+    xxemul_linux_process *process = (xxemul_linux_process *)context;
+    if (process->output != NULL) process->output(process->output_context, 1, bytes, size);
+}
+
+/* The local flags the guest last set: 1 canonical (line) input, 2 echo. */
+static unsigned linux_console_flags(const xxemul_linux_process *process)
+{
+    uint32_t flags;
+    if (!process->terminal_stored) return 3u;
+    memcpy(&flags, process->console_termios + 12, 4);
+    return ((flags & (process->freebsd ? 0x100u : 2u)) ? 1u : 0u) | ((flags & 8u) ? 2u : 0u);
+}
+
+/* ioctl on standard input, output or error while a person types: a terminal.
+ * Only the generic Linux request codes and the FreeBSD ones are known. */
+static uint64_t linux_console_ioctl(xxemul_linux_process *process, uint64_t request, uint64_t arg)
+{
+    const uint32_t code = (uint32_t)request;
+    const size_t size = process->freebsd ? 44u : 36u;
+    if (!xxemul_console_interactive(process->emulator)) return linux_error(LINUX_ENOTTY);
+    if (code == (process->freebsd ? 0x402C7413u : 0x5401u)) { /* TIOCGETA / TCGETS */
+        uint8_t data[44] = {0};
+        if (process->terminal_stored) memcpy(data, process->console_termios, size);
+        else {
+            linux_put_value(process, data, 0, process->freebsd ? 0x2B02u : 0x500u, 4);      /* ICRNL, IXON */
+            linux_put_value(process, data, 4, process->freebsd ? 3u : 5u, 4);               /* OPOST, ONLCR */
+            linux_put_value(process, data, 8, process->freebsd ? 0x4B00u : 0xBFu, 4);       /* CS8, CREAD */
+            linux_put_value(process, data, 12, process->freebsd ? 0x5CBu : 0x8A3Bu, 4);     /* ICANON, ECHO, ISIG */
+        }
+        return linux_guest_write(process, arg, data, size) ? 0 : linux_error(LINUX_EFAULT);
+    }
+    if (process->freebsd ? code >= 0x802C7414u && code <= 0x802C7416u : code >= 0x5402u && code <= 0x5404u) {
+        if (!linux_guest_read(process, arg, process->console_termios, size)) return linux_error(LINUX_EFAULT);
+        process->terminal_stored = 1;
+        return 0;
+    }
+    if (code == (process->freebsd ? 0x40087468u : 0x5413u)) { /* TIOCGWINSZ */
+        uint8_t data[8] = {0};
+        linux_put_value(process, data, 0, 25, 2);
+        linux_put_value(process, data, 2, 80, 2);
+        return linux_guest_write(process, arg, data, sizeof(data)) ? 0 : linux_error(LINUX_EFAULT);
+    }
+    return linux_error(LINUX_ENOTTY);
+}
+
+static uint64_t linux_console_read(xxemul_linux_process *process, uint64_t address, uint64_t count)
+{
+    uint8_t bytes[1024];
+    size_t got;
+    const unsigned flags = linux_console_flags(process);
+    const int echo = (flags & 2u) && xxemul_console_interactive(process->emulator);
+    if (count > sizeof(bytes)) count = sizeof(bytes);
+    if (xxemul_console_read(process->emulator, bytes, (size_t)count, "\n", !(flags & 1u), echo ? linux_console_echo : NULL, process, &got) != XXEMUL_STATUS_OK) {
+        process->console_blocked = 1;
+        return 0;
+    }
+    return linux_guest_write(process, address, bytes, got) ? got : linux_error(LINUX_EFAULT);
+}
+
 static uint64_t linux_read(xxemul_linux_process *process, int fd, uint64_t address, uint64_t count)
 {
     linux_file *file = linux_fd(process, fd);
     size_t available;
-    if (linux_stdio(process, fd) == 0) return 0;
+    if (linux_stdio(process, fd) == 0) return linux_console_read(process, address, count);
     if (file == NULL || !file->open) return linux_error(LINUX_EBADF);
     if (file->comm_port >= 0) {
         uint8_t *bytes;
@@ -1441,7 +1506,7 @@ static uint64_t linux_ioctl(xxemul_linux_process *process, int fd, uint64_t requ
     linux_file *file = linux_fd(process, fd);
     if (file == NULL) {
         /* stdio (and other valid non-file fds) exist but are not serial devices. */
-        if (linux_stdio(process, fd) >= 0) return linux_error(LINUX_ENOTTY);
+        if (linux_stdio(process, fd) >= 0) return linux_console_ioctl(process, request, arg);
         return linux_error(LINUX_EBADF);
     }
     if (!file->open) return linux_error(LINUX_EBADF);
@@ -1903,6 +1968,10 @@ static uint64_t linux_readv(xxemul_linux_process *process, int fd, uint64_t vect
             return result ? result : linux_error(LINUX_EFAULT);
         if (size > 1024u * 1024u || result > 1024u * 1024u - size) return result ? result : linux_error(LINUX_EINVAL);
         got = linux_read(process, fd, address, size);
+        if (process->console_blocked) {
+            if (result) process->console_blocked = 0; /* a short read of what was there */
+            return result;
+        }
         if ((int64_t)got < 0) return result ? result : got;
         result += got;
         if (got != size) break;
@@ -1955,12 +2024,13 @@ static int linux_stat_buffer(xxemul_linux_process *process, uint64_t address, ui
 {
     uint8_t data[144];
     size_t length;
+    uint32_t mode = process->stat_terminal ? 0020620u : 0100644u;
     memset(data, 0, sizeof(data));
     if (process->emulator->arch == XXEMUL_ARCH_MIPS) {
         length = process->legacy_stat ? 144u : 104u;
         linux_put_value(process, data, 0, 1, 4);
         linux_put_value(process, data, 16, 1, process->legacy_stat ? 4 : 8);
-        linux_put_value(process, data, process->legacy_stat ? 20 : 24, 0100644u, 4);
+        linux_put_value(process, data, process->legacy_stat ? 20 : 24, mode, 4);
         linux_put_value(process, data, process->legacy_stat ? 24 : 28, 1, 4);
         linux_put_value(process, data, process->legacy_stat ? 48 : 56, size, process->legacy_stat ? 4 : 8);
         linux_put_value(process, data, process->legacy_stat ? 80 : 88, 4096, 4);
@@ -1970,7 +2040,7 @@ static int linux_stat_buffer(xxemul_linux_process *process, uint64_t address, ui
             length = 128u;
             linux_put_value(process, data, 0, 1, 8);
             linux_put_value(process, data, 8, 1, 8);
-            linux_put_value(process, data, 16, 0100644u, 4);
+            linux_put_value(process, data, 16, mode, 4);
             linux_put_value(process, data, 20, 1, 4);
             linux_put_value(process, data, 48, size, 8);
             linux_put_value(process, data, 56, 4096, 4);
@@ -1979,7 +2049,7 @@ static int linux_stat_buffer(xxemul_linux_process *process, uint64_t address, ui
             length = 64u;
             linux_put_value(process, data, 0, 1, 4);
             linux_put_value(process, data, 4, 1, 4);
-            linux_put_value(process, data, 8, 0100644u, 2);
+            linux_put_value(process, data, 8, mode, 2);
             linux_put_value(process, data, 10, 1, 2);
             linux_put_value(process, data, 20, size, 4);
             linux_put_value(process, data, 24, 4096, 4);
@@ -1988,7 +2058,7 @@ static int linux_stat_buffer(xxemul_linux_process *process, uint64_t address, ui
             length = 104u;
             linux_put_value(process, data, 0, 1, 8);
             linux_put_value(process, data, 12, 1, 4);
-            linux_put_value(process, data, 16, 0100644u, 4);
+            linux_put_value(process, data, 16, mode, 4);
             linux_put_value(process, data, 20, 1, 4);
             linux_put_value(process, data, 48, size, 8);
             linux_put_value(process, data, 56, 4096, 4);
@@ -2000,7 +2070,7 @@ static int linux_stat_buffer(xxemul_linux_process *process, uint64_t address, ui
         linux_put_value(process, data, 0, 1, 8);
         linux_put_value(process, data, 8, 1, 8);
         linux_put_value(process, data, 16, 1, 8);
-        linux_put_value(process, data, 24, 0100644u, 4);
+        linux_put_value(process, data, 24, mode, 4);
         linux_put_value(process, data, 48, size, 8);
         linux_put_value(process, data, 56, 4096, 8);
         linux_put_value(process, data, 64, (size + 511u) / 512u, 8);
@@ -2008,7 +2078,7 @@ static int linux_stat_buffer(xxemul_linux_process *process, uint64_t address, ui
         length = 96u;
         linux_put_value(process, data, 0, 1, 8);
         linux_put_value(process, data, 12, 1, 4);
-        linux_put_value(process, data, 16, 0100644u, 4);
+        linux_put_value(process, data, 16, mode, 4);
         linux_put_value(process, data, 20, 1, 4);
         linux_put_value(process, data, 44, size, 8);
         linux_put_value(process, data, 52, 4096, 4);
@@ -2040,7 +2110,13 @@ static int linux_host_size(xxemul_linux_process *process, const char *guest, uin
 static uint64_t linux_fstat(xxemul_linux_process *process, int fd, uint64_t address)
 {
     linux_file *file;
-    if (linux_stdio(process, fd) >= 0) return linux_stat_buffer(process, address, 0) ? 0 : linux_error(LINUX_EFAULT);
+    if (linux_stdio(process, fd) >= 0) {
+        int stored;
+        process->stat_terminal = xxemul_console_interactive(process->emulator);
+        stored = linux_stat_buffer(process, address, 0);
+        process->stat_terminal = 0;
+        return stored ? 0 : linux_error(LINUX_EFAULT);
+    }
     file = linux_fd(process, fd);
     if (file == NULL || !file->open) return linux_error(LINUX_EBADF);
     return linux_stat_buffer(process, address, file->size) ? 0 : linux_error(LINUX_EFAULT);
@@ -3026,7 +3102,7 @@ static uint64_t freebsd_ioctl(xxemul_linux_process *process, int fd, uint64_t re
 {
     linux_file *file = linux_fd(process, fd);
     if (file == NULL) {
-        if (linux_stdio(process, fd) >= 0) return linux_error(LINUX_ENOTTY);
+        if (linux_stdio(process, fd) >= 0) return linux_console_ioctl(process, request, arg);
         return linux_error(LINUX_EBADF);
     }
     if (!file->open) return linux_error(LINUX_EBADF);
@@ -3317,6 +3393,7 @@ xxemul_status xxemul_linux_dispatch(xxemul_linux_process *process)
     }
     process->argument_fault = 0;
     process->legacy_stat = 0;
+    process->console_blocked = 0;
     if (process->freebsd) {
         freebsd_threads_begin(process);
         ++process->bsd_calls;
@@ -3328,6 +3405,10 @@ xxemul_status xxemul_linux_dispatch(xxemul_linux_process *process)
     else if (emulator->arch == XXEMUL_ARCH_SPARC) result = linux_dispatch_ppc(process, number == 188 ? 1 : number); /* The old numbers, as far as that table goes; exit_group is 188. */
     else if (emulator->arch == XXEMUL_ARCH_MIPS) result = process->is_64 ? linux_dispatch_mips64(process, number) : linux_dispatch_mips32(process, number);
     else result = process->is_64 ? linux_dispatch_amd64(process, number) : linux_dispatch_i386(process, number);
+    if (process->console_blocked) { /* nothing has changed; the CPU stays at the call */
+        if (process->freebsd) --process->bsd_calls;
+        return XXEMUL_STATUS_INPUT_REQUIRED;
+    }
     if (process->argument_fault) result = linux_error(LINUX_EFAULT);
     if (process->signal_return) process->signal_return = 0; /* rt_sigreturn set the registers itself */
     else if (!process->freebsd || !process->threads[process->thread_current].retry || process->threads[process->thread_current].state != BSD_THREAD_WAITING)

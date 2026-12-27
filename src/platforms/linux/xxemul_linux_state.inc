@@ -69,6 +69,7 @@ static void linux_state_clear_pointers(xxemul_linux_process *process)
     for (index = 0u; index < LINUX_MAX_MAPS; ++index) process->maps[index].data = NULL;
     process->output = NULL;
     process->output_context = NULL;
+    memset(&process->mounts, 0, sizeof(process->mounts));
     process->syscall_stats_enabled = 0; /* a diagnostic switch of the host environment */
     process->image = NULL;
 }
@@ -414,6 +415,7 @@ void xxemul_linux_state_commit(xxemul *emulator, void *opaque)
     process->emulator = emulator;
     process->self_data = live->self_data;
     process->self_size = live->self_size;
+    process->mounts = live->mounts; /* the folders of this run */
     process->output = live->output;
     process->output_context = live->output_context;
     process->syscall_stats_enabled = live->syscall_stats_enabled;

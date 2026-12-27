@@ -280,13 +280,13 @@ xxemul *guest_debug_target(guest_machine *machine, xxemul_image_format *format, 
 
 xxemul_status guest_publish_video(guest_machine *machine, xxemul_devices *devices)
 {
-    if (!machine->vt->publish_video) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!machine->vt->publish_video) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION; /* text output only */
     return machine->vt->publish_video((guest_machine *)machine->backend, devices);
 }
 
 uint32_t guest_device_caps(const guest_machine *machine)
 {
-    if (!machine->vt->device_caps) return 0u;
+    if (!machine->vt->device_caps) return XXEMUL_DEVICE_VIDEO | XXEMUL_DEVICE_KEYBOARD; /* a terminal: guest_takes_characters */
     return machine->vt->device_caps((const guest_machine *)machine->backend);
 }
 

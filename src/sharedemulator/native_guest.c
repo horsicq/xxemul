@@ -594,7 +594,7 @@ guest_result guest_run(guest_machine *machine, size_t instructions, uint64_t *ex
     case XXEMUL_STATUS_OK:
     case XXEMUL_STATUS_LIMIT_REACHED: return GUEST_RUNNING;
     case XXEMUL_STATUS_HALTED: return GUEST_EXITED;
-#if defined(CX_NATIVE_OS2) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16)
+#if !defined(CX_NATIVE_ANDROID)
     case XXEMUL_STATUS_INPUT_REQUIRED: return GUEST_WAITING;
 #endif
     default: {
@@ -630,8 +630,8 @@ int guest_key(guest_machine *machine, uint8_t ascii, uint8_t scan_code)
     (void)scan_code;
 #if defined(CX_NATIVE_OS2)
     return (!ascii && !scan_code) || xxemul_os2_push_key_event(machine->emulator, ascii, scan_code) == XXEMUL_STATUS_OK;
-#elif defined(CX_NATIVE_WINDOWS)
-    return (!ascii && !scan_code) || xxemul_windows_push_console_key(machine->emulator, ascii, scan_code) == XXEMUL_STATUS_OK;
+#elif defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_MACOS) || defined(CX_NATIVE_AMIGAOS)
+    return (!ascii && !scan_code) || xxemul_console_push_key(machine->emulator, ascii, scan_code) == XXEMUL_STATUS_OK;
 #elif defined(CX_NATIVE_WIN16)
     if (!ascii) return 1;
     xxemul_win16_dialog dialog;
@@ -728,10 +728,10 @@ uint32_t guest_device_caps(const guest_machine *machine)
     (void)machine;
 #if defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16)
     return XXEMUL_DEVICE_VIDEO | XXEMUL_DEVICE_KEYBOARD | XXEMUL_DEVICE_MOUSE_ABSOLUTE;
-#elif defined(CX_NATIVE_OS2)
-    return XXEMUL_DEVICE_VIDEO | XXEMUL_DEVICE_KEYBOARD;
-#else
+#elif defined(CX_NATIVE_ANDROID)
     return 0;
+#else
+    return XXEMUL_DEVICE_VIDEO | XXEMUL_DEVICE_KEYBOARD;
 #endif
 }
 

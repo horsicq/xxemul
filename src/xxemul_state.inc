@@ -69,8 +69,14 @@
  *   m68k_trap_hook/context      platform trap hook (Atari ST, AmigaOS)
  *   audio                       host PCM output queue of the PC speaker
  *   m68k_labels                 debug labels derived from the input image
- *   elf_primary, elf_names      ELF loader graph and symbol-name table, derived
+ *   elf_primary, elf_names,     ELF loader graph and symbol-name table, derived
+ *   elf_images
  *                               from the image; the loader's run cursor is in "LNX "
+ *   pending_windows_drives      folders requested before the Windows process exists
+ *   dos_ems, dos_xms            expanded/extended memory; their content is "EMS "
+ *                               and "XMS ", and a load builds new ones
+ *   dos_printer_file, net       host file of the printer, loopback sockets
+ *   console_mode                how this run feeds the guest's keyboard
  *   debug_traps, step_trace     debugger / diagnostic switches of this process */
 #define XXEMUL_STATE_HOST_FIELDS(X) \
     X(x86_decode_cache) \
@@ -97,7 +103,14 @@
     X(audio) \
     X(elf_primary) \
     X(elf_names) \
+    X(elf_images) \
+    X(pending_windows_drives) \
+    X(dos_ems) \
+    X(dos_xms) \
+    X(dos_printer_file) \
+    X(net) \
     X(debug_traps) \
+    X(console_mode) \
     X(step_trace)
 
 #define XXEMUL_STATE_CLEAR_FIELD(field) memset(&target->field, 0, sizeof(target->field));
@@ -256,10 +269,11 @@ static int xxemul_state_page_stored(const uint8_t *page, size_t size)
     return 0;
 }
 
-static void xxemul_state_put_ram(xxemul_state_buffer *out, const xxemul *emulator)
+/* A block of guest memory: a bitmap of its pages, then the ones that are not all zero. */
+static void xxemul_state_put_memory(xxemul_state_buffer *out, const uint8_t *data, size_t total)
 {
     const size_t page = XXEMUL_STATE_PAGE;
-    size_t pages = emulator->region_size / page + (emulator->region_size % page != 0u);
+    size_t pages = total / page + (total % page != 0u);
     size_t bitmap_size = (pages + 7u) / 8u;
     size_t bitmap_offset, index;
     xxemul_state_put_u32(out, XXEMUL_STATE_PAGE);
@@ -269,9 +283,9 @@ static void xxemul_state_put_ram(xxemul_state_buffer *out, const xxemul *emulato
     memset(out->data + bitmap_offset, 0, bitmap_size);
     for (index = 0u; index < pages; ++index) {
         size_t offset = index * page;
-        size_t size = emulator->region_size - offset < page ? emulator->region_size - offset : page;
-        if (!xxemul_state_page_stored(emulator->region_data + offset, size)) continue;
-        xxemul_state_put(out, emulator->region_data + offset, size);
+        size_t size = total - offset < page ? total - offset : page;
+        if (!xxemul_state_page_stored(data + offset, size)) continue;
+        xxemul_state_put(out, data + offset, size);
         if (out->failed) return;
         out->data[bitmap_offset + index / 8u] |= (uint8_t)(1u << (index % 8u));
     }
@@ -302,6 +316,138 @@ static int xxemul_state_get_ram(const uint8_t *payload, size_t payload_size, siz
         }
     }
     return cursor.offset == cursor.size;
+}
+
+static void xxemul_state_put_ems(xxemul_state_buffer *out, const xxemul_dos_ems *ems)
+{
+    size_t index;
+    xxemul_state_put_u32(out, ems->frame_seg);
+    for (index = 0u; index < 4u; ++index) xxemul_state_put_u32(out, (uint32_t)ems->phys_page[index]);
+    for (index = 0u; index < 4u; ++index) xxemul_state_put_u32(out, (uint32_t)ems->saved_phys[index]);
+    xxemul_state_put(out, ems->page_owner, sizeof(ems->page_owner));
+    for (index = 0u; index < XXEMUL_EMS_HANDLES; ++index) {
+        xxemul_state_put_u32(out, ems->handle[index].used);
+        xxemul_state_put_u32(out, ems->handle[index].base);
+        xxemul_state_put_u32(out, ems->handle[index].count);
+    }
+    xxemul_state_put_memory(out, ems->mem, (size_t)XXEMUL_EMS_TOTAL_PAGES * XXEMUL_EMS_PAGE_SIZE);
+}
+
+static void xxemul_state_free_ems(xxemul_dos_ems *ems)
+{
+    if (ems) free(ems->mem);
+    free(ems);
+}
+
+/* NULL with *status set when the section is malformed or memory runs out. */
+static xxemul_dos_ems *xxemul_state_get_ems(const uint8_t *data, size_t size, size_t region_size, xxemul_status *status)
+{
+    const size_t total = (size_t)XXEMUL_EMS_TOTAL_PAGES * XXEMUL_EMS_PAGE_SIZE;
+    xxemul_state_cursor cursor = {data, size, 0u, 0};
+    xxemul_dos_ems *ems = (xxemul_dos_ems *)calloc(1u, sizeof(*ems));
+    const uint8_t *owners;
+    uint32_t frame;
+    size_t index;
+    int valid;
+    *status = XXEMUL_STATUS_OUT_OF_MEMORY;
+    if (!ems || !(ems->mem = (uint8_t *)malloc(total))) goto fail;
+    *status = XXEMUL_STATUS_INVALID_IMAGE;
+    frame = xxemul_state_get_u32(&cursor);
+    valid = frame <= 0xffffu && (size_t)frame * 16u + 4u * (size_t)XXEMUL_EMS_PAGE_SIZE <= region_size;
+    ems->frame_seg = (uint16_t)frame;
+    for (index = 0u; index < 8u; ++index) {
+        int32_t page = (int32_t)xxemul_state_get_u32(&cursor);
+        if (page < -1 || page >= (int32_t)XXEMUL_EMS_TOTAL_PAGES) valid = 0;
+        if (index < 4u) ems->phys_page[index] = page;
+        else ems->saved_phys[index - 4u] = page;
+    }
+    owners = xxemul_state_take(&cursor, sizeof(ems->page_owner));
+    if (!owners) goto fail;
+    memcpy(ems->page_owner, owners, sizeof(ems->page_owner));
+    for (index = 0u; index < XXEMUL_EMS_HANDLES; ++index) {
+        uint32_t used = xxemul_state_get_u32(&cursor), base = xxemul_state_get_u32(&cursor), count = xxemul_state_get_u32(&cursor);
+        if (used > 1u || base > XXEMUL_EMS_TOTAL_PAGES || count > XXEMUL_EMS_TOTAL_PAGES || base + count > XXEMUL_EMS_TOTAL_PAGES) valid = 0;
+        ems->handle[index].used = (uint8_t)used;
+        ems->handle[index].base = (uint16_t)base;
+        ems->handle[index].count = (uint16_t)count;
+    }
+    if (valid && !cursor.failed && xxemul_state_get_ram(data + cursor.offset, size - cursor.offset, total, ems->mem)) {
+        *status = XXEMUL_STATUS_OK;
+        return ems;
+    }
+fail:
+    xxemul_state_free_ems(ems);
+    return NULL;
+}
+
+static void xxemul_state_put_xms(xxemul_state_buffer *out, const xxemul_dos_xms *xms)
+{
+    size_t index;
+    xxemul_state_put_u32(out, xms->a20);
+    xxemul_state_put_u32(out, xms->hma_allocated);
+    for (index = 0u; index < XXEMUL_XMS_HANDLES; ++index) {
+        size_t size_offset;
+        uint64_t size;
+        unsigned byte;
+        xxemul_state_put_u32(out, xms->handle[index].used);
+        if (!xms->handle[index].used) continue;
+        xxemul_state_put_u32(out, xms->handle[index].lock);
+        xxemul_state_put_u32(out, xms->handle[index].size_kb);
+        size_offset = out->size;
+        xxemul_state_put_u64(out, 0u);
+        xxemul_state_put_memory(out, xms->handle[index].mem, (size_t)xms->handle[index].size_kb * 1024u);
+        if (out->failed) return;
+        size = (uint64_t)(out->size - size_offset - 8u);
+        for (byte = 0u; byte < 8u; ++byte) out->data[size_offset + byte] = (uint8_t)(size >> (byte * 8u));
+    }
+}
+
+static void xxemul_state_free_xms(xxemul_dos_xms *xms)
+{
+    size_t index;
+    for (index = 0u; xms && index < XXEMUL_XMS_HANDLES; ++index) free(xms->handle[index].mem);
+    free(xms);
+}
+
+static xxemul_dos_xms *xxemul_state_get_xms(const uint8_t *data, size_t size, xxemul_status *status)
+{
+    xxemul_state_cursor cursor = {data, size, 0u, 0};
+    xxemul_dos_xms *xms = (xxemul_dos_xms *)calloc(1u, sizeof(*xms));
+    uint32_t total = 0u;
+    size_t index;
+    *status = XXEMUL_STATUS_OUT_OF_MEMORY;
+    if (!xms) return NULL;
+    *status = XXEMUL_STATUS_INVALID_IMAGE;
+    xms->a20 = (uint8_t)(xxemul_state_get_u32(&cursor) != 0u);
+    xms->hma_allocated = (uint8_t)(xxemul_state_get_u32(&cursor) != 0u);
+    for (index = 0u; index < XXEMUL_XMS_HANDLES; ++index) {
+        uint32_t used = xxemul_state_get_u32(&cursor), lock, kib;
+        uint64_t stored;
+        const uint8_t *memory;
+        if (!used) continue;
+        lock = xxemul_state_get_u32(&cursor);
+        kib = xxemul_state_get_u32(&cursor);
+        stored = xxemul_state_get_u64(&cursor);
+        if (cursor.failed || used != 1u || lock > 0xffffu || !kib || kib > 0x10000u - total || stored > (uint64_t)(cursor.size - cursor.offset)) goto fail;
+        total += kib;
+        memory = xxemul_state_take(&cursor, (size_t)stored);
+        xms->handle[index].mem = (uint8_t *)malloc((size_t)kib * 1024u);
+        if (!xms->handle[index].mem) {
+            *status = XXEMUL_STATUS_OUT_OF_MEMORY;
+            goto fail;
+        }
+        if (!memory || !xxemul_state_get_ram(memory, (size_t)stored, (size_t)kib * 1024u, xms->handle[index].mem)) goto fail;
+        xms->handle[index].used = 1u;
+        xms->handle[index].lock = (uint16_t)lock;
+        xms->handle[index].size_kb = kib;
+    }
+    if (!cursor.failed && cursor.offset == cursor.size) {
+        *status = XXEMUL_STATUS_OK;
+        return xms;
+    }
+fail:
+    xxemul_state_free_xms(xms);
+    return NULL;
 }
 
 static xxemul_status xxemul_state_write_file(const char *path, const xxemul_state_buffer *buffer)
@@ -414,12 +560,22 @@ xxemul_status xxemul_save_state_ex(xxemul *emulator, const char *path, const voi
     xxemul_state_chunk_end(&out, chunk);
 
     chunk = xxemul_state_chunk_begin(&out, "RAM ");
-    xxemul_state_put_ram(&out, emulator);
+    xxemul_state_put_memory(&out, emulator->region_data, emulator->region_size);
     xxemul_state_chunk_end(&out, chunk);
 
     if (emulator->vga_planar) {
         chunk = xxemul_state_chunk_begin(&out, "VGAP");
         xxemul_state_put(&out, emulator->vga_planar, xxemul_vga_planar_state_size());
+        xxemul_state_chunk_end(&out, chunk);
+    }
+    if (emulator->dos_ems && emulator->dos_ems->mem) {
+        chunk = xxemul_state_chunk_begin(&out, "EMS ");
+        xxemul_state_put_ems(&out, emulator->dos_ems);
+        xxemul_state_chunk_end(&out, chunk);
+    }
+    if (emulator->dos_xms) {
+        chunk = xxemul_state_chunk_begin(&out, "XMS ");
+        xxemul_state_put_xms(&out, emulator->dos_xms);
         xxemul_state_chunk_end(&out, chunk);
     }
 #if XXEMUL_ENABLE_MSDOS
@@ -476,10 +632,12 @@ xxemul_status xxemul_load_state_ex(xxemul *emulator, const char *path, xxemul_st
     uint8_t *file = NULL;
     size_t file_size = 0u;
     xxemul_state_cursor cursor;
-    xxemul_state_chunk core = {0}, ram = {0}, vga = {0}, dos = {0}, lnx = {0}, extra = {0};
+    xxemul_state_chunk core = {0}, ram = {0}, vga = {0}, ems = {0}, xms = {0}, dos = {0}, lnx = {0}, extra = {0};
     xxemul_status status;
     xxemul *shadow = NULL;
     xxemul_vga_planar *new_vga = NULL;
+    xxemul_dos_ems *new_ems = NULL;
+    xxemul_dos_xms *new_xms = NULL;
     void *dos_prepared = NULL;
     void *linux_prepared = NULL;
     uint32_t live_backend;
@@ -607,6 +765,8 @@ xxemul_status xxemul_load_state_ex(xxemul *emulator, const char *path, xxemul_st
         } else if (!memcmp(tag, "CORE", 4u)) slot = &core;
         else if (!memcmp(tag, "RAM ", 4u)) slot = &ram;
         else if (!memcmp(tag, "VGAP", 4u)) slot = &vga;
+        else if (!memcmp(tag, "EMS ", 4u)) slot = &ems;
+        else if (!memcmp(tag, "XMS ", 4u)) slot = &xms;
         else if (!memcmp(tag, "DOSS", 4u)) slot = &dos;
         else if (!memcmp(tag, "LNX ", 4u)) slot = &lnx;
         else if (!memcmp(tag, "XTRA", 4u)) slot = &extra;
@@ -652,6 +812,19 @@ xxemul_status xxemul_load_state_ex(xxemul *emulator, const char *path, xxemul_st
             goto done;
         }
     }
+    if (shadow->key_head >= sizeof(shadow->key_queue) / sizeof(shadow->key_queue[0]) ||
+        shadow->key_count > sizeof(shadow->key_queue) / sizeof(shadow->key_queue[0]) ||
+        shadow->console_size > sizeof(shadow->console_line) || shadow->console_taken > shadow->console_size) {
+        status = XXEMUL_STATUS_INVALID_IMAGE;
+        xxemul_state_message(error, error_size, "The state file is malformed");
+        goto done;
+    }
+    if ((ems.present && !(new_ems = xxemul_state_get_ems(ems.data, ems.size, emulator->region_size, &status))) ||
+        (xms.present && !(new_xms = xxemul_state_get_xms(xms.data, xms.size, &status)))) {
+        xxemul_state_message(error, error_size, status == XXEMUL_STATUS_OUT_OF_MEMORY ? "Out of memory while loading the machine state"
+                                                                                     : "The state file is malformed");
+        goto done;
+    }
     if (accept_extra && !accept_extra(extra_context, extra.present ? extra.data : NULL, extra.present ? extra.size : 0u)) {
         status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
         xxemul_state_message(error, error_size, "The state file does not belong to this kind of machine");
@@ -683,6 +856,12 @@ xxemul_status xxemul_load_state_ex(xxemul *emulator, const char *path, xxemul_st
 
     /* 4. Commit. Pointer fix-up: take the saved structure, then put back every
      * host-owned field of the live emulator (XXEMUL_STATE_HOST_FIELDS). */
+    xxemul_state_free_ems(emulator->dos_ems);
+    xxemul_state_free_xms(emulator->dos_xms);
+    emulator->dos_ems = new_ems;
+    emulator->dos_xms = new_xms;
+    new_ems = NULL;
+    new_xms = NULL;
     xxemul_state_copy_host_fields(shadow, emulator);
     memcpy(emulator, shadow, sizeof(*emulator));
     (void)xxemul_state_get_ram(ram.data, ram.size, emulator->region_size, emulator->region_data);
@@ -719,6 +898,8 @@ xxemul_status xxemul_load_state_ex(xxemul *emulator, const char *path, xxemul_st
 
 done:
     xx_mem_free(new_vga);
+    xxemul_state_free_ems(new_ems);
+    xxemul_state_free_xms(new_xms);
     free(shadow);
     free(file);
     return status;

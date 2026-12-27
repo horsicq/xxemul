@@ -2460,6 +2460,11 @@ static int64_t console_write(xxemul_darwin_posix *p, int descriptor, const void 
     return fwrite(bytes, 1, size, stream) == size && fflush(stream) == 0 ? (int64_t)size : -1;
 }
 
+static void console_echo(void *context, const uint8_t *bytes, size_t size)
+{
+    (void)console_write((xxemul_darwin_posix *)context, 1, bytes, size);
+}
+
 static unsigned console_io(xxemul_darwin_posix *p, uint64_t number, uint64_t *result)
 {
     const uint64_t *registers = p->emulator->arm.gpr;
@@ -2478,7 +2483,7 @@ static unsigned console_io(xxemul_darwin_posix *p, uint64_t number, uint64_t *re
     if (!size) return 0;
     bytes = console_guest_bytes(p->emulator, registers[1], size, NULL);
     if (!bytes) return DARWIN_CONSOLE_EFAULT;
-    if (number == 3) return 0; /* The modeled stdin is at EOF. */
+    if (number == 3) return 0; /* the caller reads the keyboard */
     transferred = console_write(p, (int)descriptor, bytes, (size_t)size);
     if (transferred < 0) return DARWIN_CONSOLE_EIO;
     *result = (uint64_t)transferred;
@@ -2545,7 +2550,15 @@ int xxemul_darwin_posix_dispatch(xxemul_darwin_posix *p, const char *name, xxemu
     unsigned error = 0;
     if (!p || !status || !xxemul_darwin_posix_supports(name)) return 0;
     registers = p->emulator->arm.gpr;
-    if (!strcmp(name, "_read")) error = console_io(p, 3, &result);
+    if (!strcmp(name, "_read") && !registers[0] && console_descriptor(p, 0) && registers[2]) {
+        unsigned char bytes[1024];
+        size_t got, size = registers[2] < sizeof(bytes) ? (size_t)registers[2] : sizeof(bytes);
+        *status = xxemul_console_read(p->emulator, bytes, size, "\n", 0,
+                                      xxemul_console_interactive(p->emulator) ? console_echo : NULL, p, &got);
+        if (*status != XXEMUL_STATUS_OK) return 1; /* wait for the keyboard and repeat the call */
+        if (got && xxemul_write_memory(p->emulator, registers[1], bytes, got) != XXEMUL_STATUS_OK) error = DARWIN_CONSOLE_EFAULT;
+        else result = got;
+    } else if (!strcmp(name, "_read")) error = console_io(p, 3, &result);
     else if (!strcmp(name, "_write")) error = console_io(p, 4, &result);
     else if (!strcmp(name, "_close")) error = console_io(p, 6, &result);
     else if (!strcmp(name, "_puts") || !strcmp(name, "_fputs")) {

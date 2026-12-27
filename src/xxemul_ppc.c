@@ -583,9 +583,12 @@ xxemul_status xxemul_ppc_step(xxemul *e, xxemul_step_info *info)
     }
 #if XXEMUL_ENABLE_ELF
     if (e->linux_process && !vle && word == UINT32_C(0x44000002)) {
+        const uint64_t call = e->ppc.pc;
         e->ppc.pc = next;
         if (info) info->next_address = next;
-        return xxemul_linux_dispatch(e->linux_process);
+        status = xxemul_linux_dispatch(e->linux_process);
+        if (status == XXEMUL_STATUS_INPUT_REQUIRED) e->ppc.pc = call; /* repeat the call */
+        return status;
     }
 #endif
     if (vle) status = execute_vle(e, &insn, &next);

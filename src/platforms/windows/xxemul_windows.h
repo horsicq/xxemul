@@ -76,6 +76,7 @@ uint32_t xxemul_windows_exit_code(const xxemul_windows *process);
 void xxemul_windows_device_enable(xxemul_windows *process);
 xxemul_status xxemul_windows_device_frame(xxemul_windows *process, xxemul_devices *devices);
 xxemul_status xxemul_windows_device_event(xxemul_windows *process, const xxemul_input_event *event);
+int xxemul_windows_is_console(const xxemul_windows *process);
 xxemul_status xxemul_windows_object_snapshot(xxemul_windows *process, xxemul_windows_gui_object *out, size_t capacity, size_t *count);
 xxemul_status xxemul_windows_object_event(xxemul_windows *process, const char *uuid, const xxemul_input_event *event);
 xxemul_status xxemul_windows_drop_event(xxemul_windows *process, int32_t x, int32_t y, const char *const *paths, size_t count);

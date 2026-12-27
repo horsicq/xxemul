@@ -39,6 +39,8 @@ struct xxemul_amigaos {
     xxemul_host_mounts mounts; /* host folders as volumes ("DH1:") */
     FILE *files[FILE_COUNT];
     uint8_t console[FILE_COUNT]; /* 1: input, 2: output */
+    int waiting;                 /* Read() needs the keyboard: repeat the call at wait_pc */
+    uint32_t wait_pc;
     uint8_t comm[FILE_COUNT];    /* 0: none, else COM port + 1 (SER:/AUX: over the shared UART) */
     amiga_block *blocks;
 };
@@ -201,6 +203,12 @@ static uint32_t write_bytes(xxemul_amigaos *p, uint32_t fh, const void *data, si
     p->ioerr = 0;
     return (uint32_t)size;
 }
+static void console_echo(void *context, const uint8_t *bytes, size_t size)
+{
+    xxemul_amigaos *p = context;
+    if (!xxemul_emit_output(p->e, 1, bytes, size)) fwrite(bytes, 1, size, stdout);
+}
+
 static uint32_t transfer(xxemul_amigaos *p, uint32_t fh, uint32_t address, uint32_t size, int writing)
 {
     uint8_t buffer[4096];
@@ -243,9 +251,19 @@ static uint32_t transfer(xxemul_amigaos *p, uint32_t fh, uint32_t address, uint3
             if (!read_guest(p, address + done, buffer, n) || write_bytes(p, fh, buffer, n) == UINT32_MAX) return UINT32_MAX;
         } else {
             if (p->console[i]) {
+                size_t got;
+                if (p->console[i] != 1) { /* an output window has no keyboard */
+                    p->ioerr = 0;
+                    return done;
+                }
+                if (xxemul_console_read(p->e, buffer, n, "\n", 0, xxemul_console_interactive(p->e) ? console_echo : NULL, p, &got) != XXEMUL_STATUS_OK) {
+                    p->waiting = 1;
+                    return 0;
+                }
+                if (got && !write_guest(p, address, buffer, got)) return UINT32_MAX;
                 p->ioerr = 0;
-                return done;
-            } /* CLI stdin has deterministic EOF. */
+                return (uint32_t)got;
+            }
             n = fread(buffer, 1, n, p->files[i]);
             if (!n) {
                 if (ferror(p->files[i])) {
@@ -588,7 +606,11 @@ static void dos_call(xxemul_amigaos *p, unsigned lvo)
             }
             break;
         case 48:
-        case 42: r->d[0] = transfer(p, d1, d2, d3, lvo == 48); break;
+        case 42: {
+            uint32_t moved = transfer(p, d1, d2, d3, lvo == 48);
+            if (!p->waiting) r->d[0] = moved;
+            break;
+        }
         case 66:
             i = file_index(p, d1);
             r->d[0] = UINT32_MAX;
@@ -651,6 +673,7 @@ static xxemul_status trap(xxemul *e, uint32_t vector, uint16_t opcode, void *con
     xxemul_amigaos *p = context;
     uint32_t id = opcode & 0xfffu;
     if (vector != 10) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    p->wait_pc = e->m68k.pc;
     if (e->m68k.pc == EXIT_STUB && opcode == 0xafff) {
         p->exit_code = (int32_t)e->m68k.d[0];
         stop(p, XXEMUL_STATUS_HALTED, NULL);
@@ -797,8 +820,13 @@ const char *xxemul_amigaos_error(const xxemul_amigaos *p)
 {
     return p->error[0] ? p->error : NULL;
 }
-xxemul_status xxemul_amigaos_after_step(const xxemul_amigaos *p, xxemul_status status)
+xxemul_status xxemul_amigaos_after_step(xxemul_amigaos *p, xxemul_status status)
 {
+    if (p && p->waiting) {
+        p->waiting = 0;
+        p->e->m68k.pc = p->wait_pc;
+        return XXEMUL_STATUS_INPUT_REQUIRED;
+    }
     return p && p->terminal ? p->terminal : status;
 }
 const char *xxemul_amigaos_symbol(const xxemul_amigaos *p, uint64_t address)

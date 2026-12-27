@@ -458,9 +458,15 @@ xxemul_status xxemul_sparc_step(xxemul *e, xxemul_step_info *info)
                     if (number == 3) break; /* Flush the windows: they are in memory. */
 #if XXEMUL_ENABLE_ELF
                     if ((number == 0x6d || number == 0x10) && e->linux_process) {
+                        const uint64_t call = s->pc, following = s->npc;
                         s->pc = next;
                         s->npc = after;
                         status = xxemul_linux_dispatch(e->linux_process);
+                        if (status == XXEMUL_STATUS_INPUT_REQUIRED) { /* repeat the call */
+                            s->pc = call;
+                            s->npc = following;
+                            return status;
+                        }
                         if (xxemul_linux_has_exited(e->linux_process)) {
                             e->halted = 1;
                             status = XXEMUL_STATUS_HALTED;

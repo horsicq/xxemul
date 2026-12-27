@@ -9,15 +9,15 @@
 #include <stdio.h>
 #include <string.h>
 
-#if defined(CX_RETRO_TUI) || (defined(CX_RETRO_CONSOLE) && defined(CX_RETRO_DOS))
+#if defined(CX_RETRO_TUI) || (defined(CX_RETRO_CONSOLE) && (defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)))
 #include "retro_screen.h"
 #endif
-#if defined(CX_RETRO_CONSOLE) && defined(CX_RETRO_DOS)
+#if defined(CX_RETRO_CONSOLE) && (defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL))
 #include <xxfclib/io/xx_io.h>
 #include <stdlib.h>
 #include <xxemul/xxemul.h>
 #endif
-#ifdef CX_RETRO_DOS
+#if defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)
 #include <xxemul/xxemul_audio.h>
 #endif
 
@@ -303,7 +303,7 @@ static void native_trace_hook(void *context, xxemul *cpu)
 }
 #endif
 
-#if defined(CX_RETRO_CONSOLE) && defined(CX_RETRO_DOS)
+#if defined(CX_RETRO_CONSOLE) && (defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL))
 static int save_text_display(guest_machine *guest, const char *path)
 {
     uint8_t cells[RETRO_ROWS * RETRO_COLS * 2];
@@ -412,7 +412,7 @@ int retro_terminal_run(const retro_options *options)
     guest_result state = GUEST_RUNNING;
     retro_trace trace = {0};
     guest_options program = options->guest;
-#ifdef CX_RETRO_DOS
+#if defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)
     xxemul_audio_wav *wav = NULL;
 #endif
 #ifndef _WIN32
@@ -422,7 +422,7 @@ int retro_terminal_run(const retro_options *options)
     int restore_int = sigaction(SIGINT, &action, &original_int) == 0;
     int restore_term = sigaction(SIGTERM, &action, &original_term) == 0;
 #endif
-#if defined(CX_RETRO_NATIVE) && defined(CX_RETRO_CONSOLE) && !defined(CX_NATIVE_OS2) && !defined(CX_NATIVE_WIN16)
+#if defined(CX_NATIVE_ANDROID)
     terminal_input input = input_start(0);
 #else
     terminal_input input = input_start(1);
@@ -481,7 +481,10 @@ int retro_terminal_run(const retro_options *options)
     state_ready = 1;
 #endif
     if (!retro_trace_open(&trace, options->trace_limit, options->trace_path, error, sizeof(error))) goto done;
-#ifdef CX_RETRO_DOS
+#ifdef CX_RETRO_GUEST_CPU
+    if (guest_cpu(guest)) (void)xxemul_console_set_mode(guest_cpu(guest), input.tty ? XXEMUL_CONSOLE_INTERACTIVE : XXEMUL_CONSOLE_LIVE);
+#endif
+#if defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)
     if (options->audio_wav_path) {
         xxemul_status open_status;
         wav = xxemul_audio_wav_open(options->audio_wav_path, &open_status);
@@ -564,9 +567,20 @@ int retro_terminal_run(const retro_options *options)
         int available = pending ? 1 : eof ? 0 : input_key(&input, state == GUEST_WAITING, &ascii, &scan);
         if (available < 0) {
             eof = 1;
+#ifdef CX_RETRO_GUEST_CPU
+            /* A terminal guest now reads what is left and then end of file. */
+            if (guest_cpu(guest) && xxemul_console_set_mode(guest_cpu(guest), XXEMUL_CONSOLE_ENDED) == XXEMUL_STATUS_OK) state = GUEST_RUNNING;
+#endif
             if (state == GUEST_WAITING) continue;
         }
         if (available > 0) {
+#ifdef CX_RETRO_GUEST_CPU
+            /* Raw keyboard: Ctrl+C stops a terminal guest, as it would its shell job. */
+            if (input.tty && ascii == 3 && guest_cpu(guest) && xxemul_console_program(guest_cpu(guest))) {
+                terminal_interrupted = SIGINT;
+                break;
+            }
+#endif
 #ifdef CX_RETRO_TUI
             if (display && ascii == 29) {
                 result = 0;
@@ -610,7 +624,7 @@ int retro_terminal_run(const retro_options *options)
         total_instr += executed;
         live_accum += executed;
         if (options->cycles) pace_budget -= executed < pace_budget ? (size_t)executed : pace_budget;
-#ifdef CX_RETRO_DOS
+#if defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)
         if (wav) {
             int16_t pcm[1024];
             size_t frames;
@@ -686,7 +700,7 @@ int retro_terminal_run(const retro_options *options)
         switch (state) {
         case GUEST_EXITED:
             result = guest_exit_code(guest);
-#if defined(CX_RETRO_CONSOLE) && defined(CX_RETRO_DOS)
+#if defined(CX_RETRO_CONSOLE) && (defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL))
             if (options->screen_text_path && !save_text_display(guest, options->screen_text_path)) {
                 snprintf(error, sizeof(error), "cannot save the VGA text screen to '%s'", options->screen_text_path);
                 if (!result) result = 2;
@@ -741,7 +755,7 @@ done:
 #if defined(CX_RETRO_TUI) && defined(CX_NATIVE_OS2)
     xxemul_devices_destroy(vio_devices);
 #endif
-#ifdef CX_RETRO_DOS
+#if defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)
     if (wav && xxemul_audio_wav_close(wav) != XXEMUL_STATUS_OK && !*error) {
         snprintf(error, sizeof(error), "Cannot finalize audio capture");
         if (!result) result = 2;
@@ -759,7 +773,7 @@ done:
         if (!*error) snprintf(error, sizeof(error), "cannot write the instruction trace");
         if (!result) result = 2;
     }
-#if defined(CX_RETRO_CONSOLE) && defined(CX_RETRO_DOS)
+#if defined(CX_RETRO_CONSOLE) && (defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL))
     if (guest && options->screenshot_path && !save_screenshot(guest, options->screenshot_path)) {
         if (!*error) snprintf(error, sizeof(error), "cannot save the screenshot to '%s'", options->screenshot_path);
         if (!result) result = 2;
