@@ -4014,6 +4014,99 @@ static void xxemul_x87_result(xxemul *emulator, size_t logical)
     emulator->x87_tags |= (uint16_t)(3u << (((emulator->x87_top + logical) & 7u) * 2u));
 }
 
+/* The functions of one or two stack operands, computed as doubles. An integer
+ * in the register file is a number like any other here: x87_stack has its
+ * value. An operation that is not valid gives a NaN when the program masks
+ * the exception and changes nothing when it does not. */
+static xxemul_status xxemul_x87_function(xxemul *emulator, cdisasm_x86_name_id name)
+{
+    double *stack = emulator->x87_stack;
+    const int binary = name == CDISASM_X86_NAME_FPREM || name == CDISASM_X86_NAME_FPREM1 || name == CDISASM_X86_NAME_FPATAN ||
+                       name == CDISASM_X86_NAME_FYL2XP1 || name == CDISASM_X86_NAME_FSCALE;
+    const double x = stack[0], y = stack[1];
+    double value = x, pushed = 0.0;
+    int push = 0, pop = 0, invalid = 0;
+    if (emulator->x87_depth < (binary ? 2u : 1u)) return XXEMUL_STATUS_OK;
+    switch (name) {
+        case CDISASM_X86_NAME_FSQRT:
+            invalid = x < 0.0;
+            value = sqrt(x);
+            break;
+        case CDISASM_X86_NAME_FSIN:
+        case CDISASM_X86_NAME_FCOS:
+        case CDISASM_X86_NAME_FSINCOS:
+        case CDISASM_X86_NAME_FPTAN:
+            emulator->x87_status &= (uint16_t)~0x0400u;
+            invalid = isinf(x);
+            if (!invalid && fabs(x) >= 9223372036854775808.0) { /* C2: out of range, the operand stays */
+                emulator->x87_status |= 0x0400u;
+                return XXEMUL_STATUS_OK;
+            }
+            push = name == CDISASM_X86_NAME_FSINCOS || name == CDISASM_X86_NAME_FPTAN;
+            pushed = name == CDISASM_X86_NAME_FSINCOS ? cos(x) : isnan(x) || invalid ? NAN : 1.0;
+            value = name == CDISASM_X86_NAME_FPTAN ? tan(x) : name == CDISASM_X86_NAME_FCOS ? cos(x) : sin(x);
+            break;
+        case CDISASM_X86_NAME_F2XM1: value = expm1(x * 0.69314718055994530942); break;
+        case CDISASM_X86_NAME_FXTRACT: { /* the exponent, and above it the significand from 1 to 2 */
+            int exponent = 0;
+            push = 1;
+            pushed = x;
+            if (x == 0.0) {
+                if (emulator->x87_control & 4u) emulator->x87_status |= 4u;
+                value = -INFINITY;
+            } else if (!isfinite(x)) value = fabs(x);
+            else {
+                pushed = 2.0 * frexp(x, &exponent);
+                value = exponent - 1;
+            }
+            break;
+        }
+        case CDISASM_X86_NAME_FSCALE:
+            if (isnan(x) || isnan(y)) value = x + y;
+            else {
+                invalid = (x == 0.0 && y == INFINITY) || (isinf(x) && y == -INFINITY);
+                value = scalbn(x, y >= 4096.0 ? 4096 : y <= -4096.0 ? -4096 : (int)y);
+            }
+            break;
+        case CDISASM_X86_NAME_FPATAN:
+            pop = 1;
+            value = atan2(y, x);
+            break;
+        case CDISASM_X86_NAME_FYL2XP1:
+            pop = 1;
+            invalid = x < -1.0 || (x == 0.0 && isinf(y));
+            value = y * (log1p(x) * 1.44269504088896340736);
+            break;
+        default: { /* FPREM, FPREM1: always the whole reduction, C2 clear; C0, C3, C1 are the low bits of the quotient */
+            int quotient = 0;
+            emulator->x87_status &= (uint16_t)~0x4700u;
+            invalid = !isnan(x) && !isnan(y) && (isinf(x) || y == 0.0);
+            if (invalid || isnan(x) || isnan(y)) value = x + y;
+            else if (name == CDISASM_X86_NAME_FPREM1) value = remquo(x, y, &quotient);
+            else {
+                const double wide = fabs(y) * 8.0;
+                value = fmod(x, y);
+                if (isfinite(y)) quotient = (int)((isinf(wide) ? fabs(x) : fmod(fabs(x), wide)) / fabs(y) - fabs(value) / fabs(y) + 0.5);
+            }
+            if (quotient < 0) quotient = -quotient;
+            emulator->x87_status |= (uint16_t)((quotient & 4 ? 0x0100u : 0u) | (quotient & 2 ? 0x4000u : 0u) | (quotient & 1 ? 0x0200u : 0u));
+            break;
+        }
+    }
+    if (invalid) {
+        if (!(emulator->x87_control & 1u)) return XXEMUL_STATUS_OK;
+        emulator->x87_status |= 1u;
+        value = -NAN;
+        if (push) pushed = -NAN;
+    }
+    if (push && emulator->x87_depth == 8u) return XXEMUL_STATUS_OK;
+    if (value != x || isnan(value) || pop) {
+        stack[pop] = value;
+        emulator->x87_is_int[pop] = 0u;
+    }
+    return pop ? xxemul_x87_pop(emulator) : push ? xxemul_x87_push(emulator, pushed) : XXEMUL_STATUS_OK;
+}
+
 static int xxemul_x87_numeric_instruction(const cdisasm_x86_instruction *i)
 {
     if ((i->name_id == CDISASM_X86_NAME_FLD || i->name_id == CDISASM_X86_NAME_FSTP) && i->operand_count == 1u &&
@@ -6298,32 +6391,6 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             break;
         case CDISASM_X86_NAME_FPREM:
         case CDISASM_X86_NAME_FPREM1:
-            /* Partial remainder. When the true quotient is representable
-             * the reduction completes (C2=0); the modeled core only needs
-             * the complete-reduction path. Packers interleave FPREM as
-             * junk on an empty/invalid register file (after FNINIT), so
-             * an underflowed stack is a no-op rather than an error. */
-            if (instruction->operand_count != 0u ||
-                (emulator->x87_status & (uint16_t)~emulator->x87_control & 0x003fu))
-                return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            emulator->x87_status &= (uint16_t)~0x0200u;
-            if (emulator->x87_depth >= 2u && !emulator->x87_is_int[0] && !emulator->x87_is_int[1] &&
-                isfinite(emulator->x87_stack[0]) && isfinite(emulator->x87_stack[1])) {
-                double dividend = emulator->x87_stack[0];
-                double divisor = emulator->x87_stack[1];
-                if (divisor != 0.0) {
-                    double quotient = dividend / divisor;
-                    if (fabs(quotient) < 9007199254740992.0 /* 2^53 */) {
-                        emulator->x87_stack[0] = fmod(dividend, divisor);
-                        emulator->x87_status &= (uint16_t)~0x4100u; /* C2=0 (complete), C0=0 */
-                        emulator->x87_status &= (uint16_t)~0x4000u; /* C3=0 */
-                    } else {
-                        emulator->x87_status |= 0x0400u; /* C2=1: reduction incomplete */
-                    }
-                }
-            }
-            status = XXEMUL_STATUS_OK;
-            break;
         case CDISASM_X86_NAME_F2XM1:
         case CDISASM_X86_NAME_FPTAN:
         case CDISASM_X86_NAME_FPATAN:
@@ -6334,76 +6401,12 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         case CDISASM_X86_NAME_FSCALE:
         case CDISASM_X86_NAME_FSIN:
         case CDISASM_X86_NAME_FCOS:
-            /* Junk-tolerant unary x87 ops. Packer sleds interleave these on
-             * an empty register file (after FNINIT): an underflowed stack is
-             * a no-op rather than an error; real operands get real math. */
+            /* Packer sleds interleave these on an empty register file (after
+             * FNINIT): a missing operand is a no-op rather than an error. */
             if (instruction->operand_count != 0u || (emulator->x87_status & (uint16_t)~emulator->x87_control & 0x003fu))
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             emulator->x87_status &= (uint16_t)~0x0200u;
-            status = XXEMUL_STATUS_OK;
-            if (emulator->x87_depth >= 1u && !emulator->x87_is_int[0]) {
-                double v = emulator->x87_stack[0];
-                switch (instruction->name_id) {
-                    case CDISASM_X86_NAME_FSQRT:
-                        emulator->x87_stack[0] = sqrt(v);
-                        emulator->x87_is_int[0] = 0u;
-                        break;
-                    case CDISASM_X86_NAME_FSIN:
-                        emulator->x87_stack[0] = sin(v);
-                        emulator->x87_is_int[0] = 0u;
-                        break;
-                    case CDISASM_X86_NAME_FCOS:
-                        emulator->x87_stack[0] = cos(v);
-                        emulator->x87_is_int[0] = 0u;
-                        break;
-                    case CDISASM_X86_NAME_F2XM1:
-                        emulator->x87_stack[0] = pow(2.0, v) - 1.0;
-                        emulator->x87_is_int[0] = 0u;
-                        break;
-                    case CDISASM_X86_NAME_FPTAN:
-                        emulator->x87_stack[0] = tan(v);
-                        emulator->x87_is_int[0] = 0u;
-                        if (emulator->x87_depth < 8u) status = xxemul_x87_push(emulator, 1.0);
-                        break;
-                    case CDISASM_X86_NAME_FSINCOS:
-                        emulator->x87_stack[0] = sin(v);
-                        emulator->x87_is_int[0] = 0u;
-                        if (emulator->x87_depth < 8u) status = xxemul_x87_push(emulator, cos(v));
-                        break;
-                    case CDISASM_X86_NAME_FXTRACT: {
-                        int exponent = 0;
-                        double mantissa = frexp(v, &exponent);
-                        emulator->x87_stack[0] = (double)exponent;
-                        emulator->x87_is_int[0] = 0u;
-                        if (emulator->x87_depth < 8u) status = xxemul_x87_push(emulator, mantissa);
-                        break;
-                    }
-                    case CDISASM_X86_NAME_FSCALE: {
-                        if (emulator->x87_depth >= 2u && !emulator->x87_is_int[1]) {
-                            double raw = emulator->x87_stack[1];
-                            long scale = raw >= 4096.0 ? 4096 : raw <= -4096.0 ? -4096 : (long)raw;
-                            emulator->x87_stack[0] = scalbn(emulator->x87_stack[0], (int)scale);
-                        }
-                        break;
-                    }
-                    case CDISASM_X86_NAME_FYL2XP1:
-                    case CDISASM_X86_NAME_FPATAN:
-                        if (emulator->x87_depth >= 2u && !emulator->x87_is_int[1]) {
-                            if (instruction->name_id == CDISASM_X86_NAME_FPATAN) {
-                                emulator->x87_stack[1] = atan2(emulator->x87_stack[1], v);
-                                emulator->x87_is_int[1] = 0u;
-                            } else {
-                                double arg = v + 1.0;
-                                emulator->x87_stack[1] = arg > 0.0 ? emulator->x87_stack[1] * log(arg) * 1.4426950408889634 : -NAN;
-                                emulator->x87_is_int[1] = 0u;
-                            }
-                            status = xxemul_x87_pop(emulator);
-                        }
-                        break;
-                    default:
-                        break;
-                }
-            }
+            status = xxemul_x87_function(emulator, instruction->name_id);
             break;
         case CDISASM_X86_NAME_FBSTP:
             page_fault_error = UINT32_MAX;

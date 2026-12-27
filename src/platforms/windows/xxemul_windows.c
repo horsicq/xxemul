@@ -2412,6 +2412,16 @@ static const char *const win_extra_export_names[] = {
     "__set_app_type",
     "__setusermatherr",
     "__stdio_common_vfprintf",
+    "__stdio_common_vfprintf_s",
+    "__stdio_common_vfwprintf",
+    "__stdio_common_vfwprintf_s",
+    "__stdio_common_vsnprintf_s",
+    "__stdio_common_vsnwprintf_s",
+    "__stdio_common_vsprintf",
+    "__stdio_common_vsprintf_s",
+    "__stdio_common_vsscanf",
+    "__stdio_common_vswprintf",
+    "__stdio_common_vswprintf_s",
     "_acmdln",
     "_c_exit",
     "_cexit",
@@ -2552,12 +2562,14 @@ static const char *const win_extra_export_names[] = {
     "mktime",
     "perror",
     "putc",
+    "puts",
     "bsearch",
     "qsort",
     "rand",
     "realloc",
     "_realloc_crt",
     "remove",
+    "rewind",
     "setlocale",
     "setvbuf",
     "srand",
@@ -2883,6 +2895,26 @@ static const char *const win_crt_names[] = {"_mbscmp",
                                             "towlower",
                                             "towupper"};
 static int win_index_crt(const char *name, int *found);
+/* Stack words of cdecl functions of the C library that no other table counts; a
+ * 32-bit program would pass them zeros. Whatever DLL exports such a name, the
+ * caller cleans the stack. */
+static uint8_t win_crt_cdecl_words(const char *name)
+{
+    static const struct {
+        const char *name;
+        uint8_t words;
+    } functions[] = {
+        {"__acrt_iob_func", 1u}, {"_crt_atexit", 1u}, {"_exit", 1u},      {"_set_app_type", 1u}, {"isalpha", 1u},  {"iscntrl", 1u},   {"isdigit", 1u},     {"ispunct", 1u},
+        {"perror", 1u}, {"puts", 1u}, {"rewind", 1u},          {"strerror", 1u},    {"toupper", 1u},    {"strnlen", 2u},       {"strpbrk", 2u},  {"strspn", 2u},    {"wcsnlen", 2u},     {"__dllonexit", 3u},
+        {"_fullpath", 3u},       {"_strnicmp", 3u},   {"fgets", 3u},      {"mbrlen", 3u},        {"strtoll", 3u},  {"strtoull", 3u},  {"wcrtomb", 3u},     {"_fseeki64", 4u},
+        {"mbrtowc", 4u},         {"strftime", 4u}};
+    size_t index;
+    for (index = 0u; index < sizeof(functions) / sizeof(functions[0]); ++index) {
+        if (strcmp(name, functions[index].name) == 0) return functions[index].words;
+    }
+    return 0u;
+}
+
 static int win_crt_api(const char *name)
 {
     size_t index;
@@ -2890,6 +2922,7 @@ static int win_crt_api(const char *name)
     if (win_equal(name, "_beginthread") || win_equal(name, "_endthread")) return 1;
     if (win_equal(name, "_isctype") || win_equal(name, "_pctype") || win_equal(name, "_putw") || win_equal(name, "sscanf") ||
         win_equal(name, "fclose") || win_equal(name, "fgetc") || win_equal(name, "fopen")) return 1;
+    if (win_crt_cdecl_words(name) != 0u) return 1;
     if (win_index_crt(name, &found)) return found;
     for (index = 0u; index < sizeof(win_crt_names) / sizeof(win_crt_names[0]); ++index) {
         if (strcmp(name, win_crt_names[index]) == 0) return 1;
@@ -3234,6 +3267,11 @@ static uint8_t win_argument_count(const char *name)
     if (win_equal(name, "wvsprintfA") || win_equal(name, "wvsprintfW") || win_equal(name, "vsprintf") || win_equal(name, "vfprintf")) return 3u;
     if (win_equal(name, "sprintf") || win_equal(name, "swprintf") || win_equal(name, "fprintf")) return 2u;
     if (win_equal(name, "_vsnprintf") || win_equal(name, "_vsnwprintf")) return 4u;
+    {
+        uint8_t words = win_crt_cdecl_words(name);
+        if (words != 0u) return words;
+    }
+    if (win_prefix(name, "__stdio_common_")) return 8u; /* the longest form; its first argument takes two words of a 32-bit stack */
     if (win_prefix(name, "isw") || win_equal(name, "isalnum") || win_equal(name, "isgraph") || win_equal(name, "isprint") ||
         win_equal(name, "towlower") || win_equal(name, "towupper") || win_equal(name, "abs") || win_equal(name, "labs") ||
         win_equal(name, "atan") || win_equal(name, "ceil") || win_equal(name, "cos") || win_equal(name, "fabs") ||
@@ -3308,7 +3346,7 @@ static uint8_t win_argument_count(const char *name)
         win_equal(name, "ScrollConsoleScreenBufferA") || win_equal(name, "__getmainargs") || win_equal(name, "CreateConsoleScreenBuffer") ||
         win_equal(name, "EnumResourceLanguagesA") || win_equal(name, "ReadProcessMemory") || win_equal(name, "WriteConsoleOutputW") ||
         win_equal(name, "WriteConsoleOutputAttribute") || win_equal(name, "WriteConsoleA") || win_equal(name, "VariantChangeTypeEx") || win_equal(name, "RegOpenKeyExA") || win_equal(name, "RegOpenKeyExW") || win_equal(name, "WriteConsoleW") ||
-        win_equal(name, "ReadConsoleW") || win_equal(name, "FoldStringW") || win_equal(name, "GetTokenInformation") || win_equal(name, "__stdio_common_vfprintf") ||
+        win_equal(name, "ReadConsoleW") || win_equal(name, "FoldStringW") || win_equal(name, "GetTokenInformation") ||
         win_equal(name, "bsearch"))
         return 5u;
     if (win_equal(name, "VirtualProtect") || win_equal(name, "VirtualAlloc") || win_equal(name, "qsort") || win_equal(name, "CreateEventA") ||
@@ -11292,6 +11330,7 @@ typedef struct win_format_buffer {
     size_t length, capacity, limit;
     int wide;
     int truncate; /* wsprintf family: keep limit-1 units, drop the rest */
+    int standard; /* UCRT without its legacy option: %s of a wide format is a narrow string */
 } win_format_buffer;
 
 /* Units of count that still fit; only a truncating buffer clips. */
@@ -11539,7 +11578,7 @@ static xxemul_status win_format_guest(xxemul_windows *process, uint64_t format, 
             length = (char)character;
             bits = character == 'j' ? 64u : word * 8u;
             FORMAT_READ();
-        } else if (character == 'w' || character == 'L') {
+        } else if (character == 'w' || character == 'L' || character == 'T') {
             length = (char)character;
             FORMAT_READ();
         } else if (character == 'I') {
@@ -11558,9 +11597,10 @@ static xxemul_status win_format_guest(xxemul_windows *process, uint64_t format, 
         if (character == 0u || character > 0x7fu) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         type = (char)character;
         if (type == 's' || type == 'S' || type == 'c' || type == 'C') {
-            int source_wide = (type == 's' || type == 'c') ? format_wide : !format_wide;
+            int source_wide = (type == 's' || type == 'c') ? format_wide && !out->standard : !format_wide || out->standard;
             if (length == 'h') source_wide = 0;
             else if (length == 'l' || length == 'w') source_wide = 1;
+            else if (length == 'T') source_wide = format_wide;
             else if (length != 0) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             FORMAT_NEXT(type == 's' || type == 'S' ? word * 8u : 32u);
             if (type == 's' || type == 'S') {
@@ -11652,12 +11692,12 @@ static xxemul_status win_format_result(xxemul_windows *process, uint64_t destina
     return status;
 }
 
-static xxemul_status win_stdio_format(xxemul_windows *process, uint64_t stream, uint64_t format, win_format_args *args, uint64_t *result)
+static xxemul_status win_stdio_format_ex(xxemul_windows *process, uint64_t stream, uint64_t format, int wide, int standard, win_format_args *args, uint64_t *result)
 {
-    win_format_buffer out = {NULL, 0u, 0u, WIN_MAX_IO, 0};
+    win_format_buffer out = {NULL, 0u, 0u, WIN_MAX_IO, 0, 0, standard};
     uint64_t stride = win_word_size(process->emulator) == 8u ? 48u : 32u;
     uint64_t offset = stream >= process->iob_address ? stream - process->iob_address : UINT64_MAX;
-    xxemul_status status = win_format_guest(process, format, 0, args, &out);
+    xxemul_status status = win_format_guest(process, format, wide, args, &out);
     if (status == XXEMUL_STATUS_OK) {
         if (offset == stride || offset == stride * 2u) {
             int channel = offset == stride ? 1 : 2;
@@ -11686,11 +11726,18 @@ static xxemul_status win_stdio_format(xxemul_windows *process, uint64_t stream, 
     return status;
 }
 
+static xxemul_status win_stdio_format(xxemul_windows *process, uint64_t stream, uint64_t format, win_format_args *args, uint64_t *result)
+{
+    return win_stdio_format_ex(process, stream, format, 0, 0, args, result);
+}
+
 static xxemul_status win_stdio_vfprintf(xxemul_windows *process, uint64_t stream, uint64_t format, uint64_t valist, uint64_t *result)
 {
     win_format_args args = {valist, 0u, 0};
     return win_stdio_format(process, stream, format, &args, result);
 }
+
+#include "xxemul_windows_ucrt_stdio.inc"
 
 static uint64_t win_crt_fopen(xxemul_windows *process, const char *filename, const char *mode)
 {
@@ -11736,7 +11783,9 @@ static xxemul_status win_crt_fputc(xxemul_windows *process, uint8_t ch, uint64_t
     uint64_t stride = word_size == 8u ? 48u : 32u;
     if (stream == process->iob_address || stream == process->iob_address + stride || stream == process->iob_address + 2u * stride) {
         FILE *target_file = (stream == process->iob_address + 2u * stride) ? stderr : stdout;
-        if (process->emulator->output_callback != NULL) {
+        if (xxemul_emit_output(process->emulator, target_file == stderr ? 2 : 1, &ch, 1u)) {
+            /* a frontend took it */
+        } else if (process->emulator->output_callback != NULL) {
             process->emulator->output_callback(process->emulator->output_context, ch);
         } else {
             fputc(ch, target_file);
@@ -15696,9 +15745,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         uint64_t stride = word_size == 8u ? 48u : 32u;
         return win_stdio_format(process, explicit_stream ? arg[0] : process->iob_address + stride, arg[explicit_stream ? 1u : 0u], &arguments, result);
     }
-    if (strcmp(name, "__stdio_common_vfprintf") == 0) {
-        return win_stdio_vfprintf(process, arg[1], arg[2], arg[4], result);
-    }
+    if (win_prefix(name, "__stdio_common_")) return win_ucrt_stdio(process, name + 15u, arg, result);
     if (strcmp(name, "vfprintf") == 0) {
         return win_stdio_vfprintf(process, arg[0], arg[1], arg[2], result);
     }
@@ -15717,14 +15764,26 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         *result = (uint32_t)arg[0];
         return XXEMUL_STATUS_OK;
     }
-    if (strcmp(name, "perror") == 0) {
-        char *msg = NULL;
-        size_t mlen = 0;
-        if (arg[0] != 0 && win_crt_read_string(process, arg[0], &msg, &mlen) == XXEMUL_STATUS_OK && msg != NULL) {
-            fprintf(stderr, "%s: error\n", msg);
-            free(msg);
+    if (strcmp(name, "perror") == 0 || strcmp(name, "puts") == 0) {
+        int is_puts = name[1] == 'u';
+        uint64_t stream = process->iob_address + (is_puts ? 1u : 2u) * (word_size == 8u ? 48u : 32u), error = 0u, ignored;
+        const char *parts[3] = {"", "", "\n"};
+        char *text = NULL;
+        size_t length = 0u, part;
+        xxemul_status status = arg[0] != 0u ? win_crt_read_string(process, arg[0], &text, &length) : XXEMUL_STATUS_OK;
+        if (status != XXEMUL_STATUS_OK) return status;
+        if (!is_puts) {
+            if (length != 0u) parts[0] = ": ";
+            if (!win_load(process, win_errno_address(process), 4u, &error)) status = XXEMUL_STATUS_ADDRESS_FAULT;
+            parts[1] = strerror((int)error);
         }
-        return XXEMUL_STATUS_OK;
+        for (size_t index = 0u; status == XXEMUL_STATUS_OK && text != NULL && index < length; ++index) status = win_crt_fputc(process, (uint8_t)text[index], stream, &ignored);
+        for (part = 0u; part < 3u; ++part) {
+            for (const char *c = parts[part]; c != NULL && *c != 0 && status == XXEMUL_STATUS_OK; ++c) status = win_crt_fputc(process, (uint8_t)*c, stream, &ignored);
+        }
+        free(text);
+        *result = 0u;
+        return status;
     }
     if (strcmp(name, "strerror") == 0) {
         char *err_msg = strerror((int)arg[0]);
@@ -15779,7 +15838,9 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
                 size_t chunk = (size_t)(total - done);
                 if (chunk > sizeof(buf)) chunk = sizeof(buf);
                 if (!win_read(process, arg[0] + done, buf, chunk)) break;
-                if (process->emulator->output_callback != NULL) {
+                if (xxemul_emit_output(process->emulator, tgt == stderr ? 2 : 1, buf, chunk)) {
+                    /* a frontend took it */
+                } else if (process->emulator->output_callback != NULL) {
                     size_t k;
                     for (k = 0; k < chunk; ++k) process->emulator->output_callback(process->emulator->output_context, buf[k]);
                 } else {
@@ -15966,7 +16027,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         *result = 0x8000; /* _O_BINARY */
         return XXEMUL_STATUS_OK;
     }
-    if (strcmp(name, "_fseeki64") == 0 || strcmp(name, "fseek") == 0) {
+    if (strcmp(name, "_fseeki64") == 0 || strcmp(name, "fseek") == 0 || strcmp(name, "rewind") == 0) {
         uint64_t stride = word_size == 8u ? 48u : 32u;
         uint64_t stream = arg[0];
         uint64_t offset = stream >= process->iob_address ? (stream - process->iob_address) : UINT64_MAX;
@@ -15975,8 +16036,11 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
             uint64_t handle = win_crt_handle(process, fd);
             xx_io_device *opened = win_handle_io(process, handle);
             if (opened != NULL) {
-                int whence = arg[2] == 0 ? SEEK_SET : arg[2] == 1 ? SEEK_CUR : SEEK_END;
-                int64_t seek_off = (strcmp(name, "fseek") == 0) ? (int64_t)(int32_t)arg[1] : (int64_t)arg[1];
+                int split = word_size == 4u && name[0] == '_'; /* the 64-bit offset takes two words */
+                int start = name[0] == 'r';
+                uint64_t origin = start ? 0u : arg[split ? 3u : 2u];
+                int whence = origin == 0 ? SEEK_SET : origin == 1 ? SEEK_CUR : SEEK_END;
+                int64_t seek_off = start ? 0 : split ? (int64_t)((arg[2] << 32u) | (uint32_t)arg[1]) : name[0] != '_' ? (int64_t)(int32_t)arg[1] : (int64_t)arg[1];
                 process->crt_fd_eof[fd] = 0;
                 *result = (uint64_t)xx_io_seek64(opened, seek_off, whence);
                 return XXEMUL_STATUS_OK;
@@ -16471,7 +16535,9 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
         uint64_t stride = word_size == 8u ? 48u : 32u;
         if (stream == process->iob_address || stream == process->iob_address + stride || stream == process->iob_address + 2u * stride) {
             FILE *target_file = (stream == process->iob_address + 2u * stride) ? stderr : stdout;
-            if (process->emulator->output_callback != NULL) {
+            if (xxemul_emit_output(process->emulator, target_file == stderr ? 2 : 1, str, len)) {
+                /* a frontend took it */
+            } else if (process->emulator->output_callback != NULL) {
                 size_t k;
                 for (k = 0; k < len; ++k) process->emulator->output_callback(process->emulator->output_context, (uint8_t)str[k]);
             } else {
@@ -19580,6 +19646,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
             win_store(process, arg[1], word_size, arg[0] + (size_t)(endp - str));
         }
         free(str);
+        if (word_size == 4u && process->emulator->arch == XXEMUL_ARCH_X86) process->emulator->x86.gpr[XXEMUL_X86_RDX] = (uint32_t)(*result >> 32u);
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "mbrlen") == 0) {

@@ -28,7 +28,7 @@ void xxemul_linux_set_output(xxemul_linux_process *process, xxemul_linux_output_
  * or svc #0 (Linux ARM EABI/AArch64), after instruction decode.
  * The CPU still owns advancement of IP and the final HALTED step result. */
 xxemul_status xxemul_linux_dispatch(xxemul_linux_process *process);
-/* Between instructions: a NetBSD program that makes no calls gets its SIGALRM. */
+/* Between instructions: a NetBSD or OpenBSD program that makes no calls gets its SIGALRM. */
 void xxemul_linux_tick(xxemul_linux_process *process);
 int xxemul_linux_memory_fault(xxemul_linux_process *process);
 int xxemul_elf_freebsd_dynamic(const uint8_t *image, size_t size); /* xxemul_elf.c */

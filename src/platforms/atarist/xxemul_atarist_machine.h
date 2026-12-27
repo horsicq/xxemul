@@ -138,6 +138,13 @@ static inline void put32(uint8_t *p, uint32_t v)
     put16(p + 2, v);
 }
 
+/* The video chip owns every other pair of cycles on the bus. */
+static inline uint64_t atari_instruction_clock(uint64_t clock, uint32_t extra, uint32_t lead, uint32_t words)
+{
+    uint64_t start = (clock + lead + 3u) & ~(uint64_t)3;
+    return start + words * 4u + extra - lead;
+}
+
 /* Host accesses to guest memory (RAM and ROM; nothing happens elsewhere). */
 uint8_t *atari_memory(xxemul_atari *at, uint32_t address, uint32_t size, int writing);
 uint32_t atari_peek(xxemul_atari *at, uint32_t address, unsigned size);

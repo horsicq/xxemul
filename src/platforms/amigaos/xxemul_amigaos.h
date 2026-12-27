@@ -10,4 +10,5 @@ int xxemul_amigaos_exit_code(const xxemul_amigaos *p);
 const char *xxemul_amigaos_error(const xxemul_amigaos *p);
 const char *xxemul_amigaos_symbol(const xxemul_amigaos *p, uint64_t address);
 xxemul_status xxemul_amigaos_after_step(xxemul_amigaos *p, xxemul_status status);
+int xxemul_amigaos_step_quiet(const xxemul_amigaos *p);
 #endif

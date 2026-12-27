@@ -53,6 +53,7 @@
  *
  *   x86_decode_cache            rebuildable decode cache; dropped on load (it is
  *                               reallocated lazily), never serialized
+ *   m68k_fast_cache             the same for the fast loop of the 68000
  *   region_data                 guest RAM buffer; its content is the "RAM " chunk
  *   amigaos, windows, darwin,   OS personality object graphs (the backend); a
  *   os2, win16                  state is only saved and loaded when all are NULL
@@ -78,7 +79,13 @@
  *   dos_printer_file, net       host file of the printer, loopback sockets
  *   console_mode                how this run feeds the guest's keyboard
  *   debug_traps, step_trace     debugger / diagnostic switches of this process */
+#if XXEMUL_ENABLE_M68K
+#define XXEMUL_STATE_M68K_FIELDS(X) X(m68k_fast_cache)
+#else
+#define XXEMUL_STATE_M68K_FIELDS(X)
+#endif
 #define XXEMUL_STATE_HOST_FIELDS(X) \
+    XXEMUL_STATE_M68K_FIELDS(X) \
     X(x86_decode_cache) \
     X(region_data) \
     X(m68k_labels) \
@@ -884,6 +891,10 @@ xxemul_status xxemul_load_state_ex(xxemul *emulator, const char *path, xxemul_st
     /* Decoded instructions of the replaced memory are stale; the cache is rebuilt lazily. */
     xx_mem_free(emulator->x86_decode_cache);
     emulator->x86_decode_cache = NULL;
+#if XXEMUL_ENABLE_M68K
+    xx_mem_free(emulator->m68k_fast_cache);
+    emulator->m68k_fast_cache = NULL;
+#endif
 #if XXEMUL_ENABLE_MSDOS
     if (dos_prepared) {
         xxemul_dos_files_state_commit(emulator, dos_prepared);

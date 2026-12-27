@@ -63,7 +63,7 @@ static void usage(const char *argv0)
             "Usage: %s [OPTIONS] [--] PROGRAM [ARG ...]\n"
             "  --format FMT     force the image format (%s)\n"
             "  --workdir DIR    guest working directory\n"
-            "  --root DIR       FreeBSD or NetBSD system files (libexec, lib, ...) for dynamically linked programs\n"
+            "  --root DIR       FreeBSD, NetBSD or OpenBSD system files (libexec, lib, ...) for dynamically linked programs\n"
             "  --max-steps N    instruction limit (0 or 'max' = unlimited)\n"
             "  --cycles N       DOSBox-style pacing, guest instructions per ms (0 = full speed)\n"
             "  --trace[=N]      trace instructions (N limits the count)\n"

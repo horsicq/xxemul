@@ -457,6 +457,27 @@ static int netbsd_wait_again(xxemul_linux_process *process, uint64_t *deadline)
     return 1;
 }
 
+/* ppoll and pselect wait with this signal mask. Returns 1 when a signal that it lets in is there already. */
+static int netbsd_wait_mask(xxemul_linux_process *process, uint64_t mask)
+{
+    freebsd_thread *self = freebsd_self(process);
+    self->saved_mask = self->sigmask;
+    self->mask_saved = 1;
+    self->sigmask = mask;
+    return ((self->pending | process->bsd_pending) >> 1 & ~mask) != 0;
+}
+
+/* And when they did not wait, the old one is back at once. */
+static uint64_t netbsd_wait_done(xxemul_linux_process *process, uint64_t result)
+{
+    freebsd_thread *self = freebsd_self(process);
+    if (self->state != BSD_THREAD_WAITING && self->mask_saved) {
+        self->sigmask = self->saved_mask;
+        self->mask_saved = 0;
+    }
+    return result;
+}
+
 static uint64_t netbsd_poll(xxemul_linux_process *process, uint64_t list, uint64_t count, uint64_t deadline)
 {
     uint64_t i, ready = 0, value;
@@ -638,7 +659,9 @@ static uint64_t netbsd_open(xxemul_linux_process *process, uint64_t directory, u
     /* The low bits are FreeBSD's; of the others only DIRECTORY matters. SHLOCK,
      * EXLOCK and ASYNC change nothing: no other program is there. */
     if (flags & ~UINT64_C(0x3efffff)) return linux_error(LINUX_EINVAL);
-    return freebsd_open(process, directory, path, (flags & 0xf8fu) | (flags & 0x200000u ? 0x20000u : 0u));
+    const uint64_t fd = freebsd_open(process, directory, path, (flags & 0xf8fu) | (flags & 0x200000u ? 0x20000u : 0u));
+    if (fd < LINUX_MAX_FDS) process->fd_cloexec[fd] = (uint8_t)bsd_cloexec(process, flags);
+    return fd;
 }
 
 static uint64_t netbsd_mmap(xxemul_linux_process *process, const uint64_t *args)
@@ -700,11 +723,12 @@ static uint64_t netbsd_path_name(uint64_t name) /* _PC_*, as FreeBSD numbers the
     return name < 16u ? names[name] : 0;
 }
 
+/* OpenBSD uses it too. */
 static uint64_t netbsd_execve(xxemul_linux_process *process)
 {
     const uint64_t result = linux_execve(process, 0);
     const uint8_t *image = process->exec_owned_image;
-    if (result || (image != NULL && process->exec_owned_size >= 64u && xxemul_elf_netbsd(image, process->exec_owned_size))) return result;
+    if (result || (image != NULL && process->exec_owned_size >= 64u && (process->openbsd ? xxemul_elf_openbsd : xxemul_elf_netbsd)(image, process->exec_owned_size))) return result;
     if (image == NULL && process->exec_fd >= 0) return result;
     /* A script or a program of another system: this one goes on. */
     linux_clear_exec_vectors(process);
@@ -840,7 +864,7 @@ static uint64_t netbsd_dispatch(xxemul_linux_process *process, uint32_t number)
             process->exit_code = (int)(args[0] & 255u);
             cpu->halted = 1;
             return 0;
-        case 3: return linux_read(process, fd, args[1], args[2]);
+        case 3: return bsd_read(process, fd, args[1], args[2], 0);
         case 4: return linux_write(process, fd, args[1], args[2]);
         case 5: return netbsd_open(process, here, args[0], args[1]);
         case 468: return netbsd_open(process, args[0], args[1], args[2]);
@@ -910,7 +934,12 @@ static uint64_t netbsd_dispatch(xxemul_linux_process *process, uint32_t number)
             return netbsd_poll(process, args[0], args[1], deadline);
         case 437:
             value = netbsd_deadline(process, args[2], 0, 0, &deadline);
-            return value ? value : netbsd_poll(process, args[0], args[1], deadline);
+            if (value) return value;
+            if (args[3]) {
+                if (!linux_guest_value(process, args[3], 8u, &value)) return linux_error(LINUX_EFAULT);
+                if (netbsd_wait_mask(process, value & ~(UINT64_C(1) << 8 | UINT64_C(1) << 16))) return linux_error(BSD_EINTR);
+            }
+            return netbsd_wait_done(process, netbsd_poll(process, args[0], args[1], deadline));
         case 417:
             deadline = BSD_FOREVER;
             if (args[4]) {
@@ -921,16 +950,18 @@ static uint64_t netbsd_dispatch(xxemul_linux_process *process, uint32_t number)
             return netbsd_select(process, args, deadline);
         case 436:
             value = netbsd_deadline(process, args[4], 0, 0, &deadline);
-            return value ? value : netbsd_select(process, args, deadline);
+            if (value) return value;
+            if (args[5]) {
+                if (!linux_guest_value(process, args[5], 8u, &value)) return linux_error(LINUX_EFAULT);
+                if (netbsd_wait_mask(process, value & ~(UINT64_C(1) << 8 | UINT64_C(1) << 16))) return linux_error(BSD_EINTR);
+            }
+            return netbsd_wait_done(process, netbsd_select(process, args, deadline));
         case 247: case 251: case 252: case 253: case 254: case 255: case 256: return netbsd_semaphore(process, number, args);
         case 292:                                         /* sigpending */
-            return linux_guest_store(process, args[0], 8u, self->pending >> 1) && linux_guest_store(process, args[0] + 8u, 8u, 0) ? 0 : linux_error(LINUX_EFAULT);
+            return linux_guest_store(process, args[0], 8u, (self->pending | process->bsd_pending) >> 1) && linux_guest_store(process, args[0] + 8u, 8u, 0) ? 0 : linux_error(LINUX_EFAULT);
         case 294:                                         /* sigsuspend: with this mask until a handler has run */
             if (!linux_guest_value(process, args[0], 8u, &value)) return linux_error(LINUX_EFAULT);
-            self->saved_mask = self->sigmask;
-            self->mask_saved = 1;
-            self->sigmask = value & ~(UINT64_C(1) << 8 | UINT64_C(1) << 16);
-            if ((self->pending >> 1) & ~self->sigmask) return linux_error(BSD_EINTR);
+            if (netbsd_wait_mask(process, value & ~(UINT64_C(1) << 8 | UINT64_C(1) << 16))) return linux_error(BSD_EINTR);
             return freebsd_wait(process, BSD_SLEEP_CHANNEL, BSD_FOREVER, BSD_EINTR, 0);
         case 296:                                         /* __getcwd returns the length */
             value = process->cwd[0] == '/' && strncmp(process->cwd, "//w", 3) ? strlen(process->cwd) + 1u : 2u;
@@ -1016,7 +1047,10 @@ static uint64_t netbsd_dispatch(xxemul_linux_process *process, uint32_t number)
             if (netbsd_clock(args[0]) < 0 || !args[2]) return LINUX_EINVAL;
             value = netbsd_deadline(process, args[2], netbsd_clock(args[0]), (args[1] & 1u) != 0, &deadline);
             self->plain_error = 1;
-            return value ? 0u - value : freebsd_wait(process, BSD_SLEEP_CHANNEL, deadline, 0, 0);
+            if (value) return 0u - value;
+            (void)freebsd_wait(process, BSD_SLEEP_CHANNEL, deadline, 0, 0);
+            self->remain_at = args[1] & 1u ? 0u : args[3];
+            return 0;
         case 435: case 501: return freebsd_kevent(process, args, number == 435);
         case 439: case 441:                               /* stat, lstat */
             call[0] = here;

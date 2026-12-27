@@ -30,12 +30,11 @@ static const char *win_scan_set(const char *directive, uint8_t accepted[256])
     return (const char *)item + 1u;
 }
 
-static xxemul_status win_scan_input(xxemul_windows *process, char *source, size_t input_size, const char *directive, uint64_t *result)
+static xxemul_status win_scan_input(xxemul_windows *process, char *source, size_t input_size, const char *directive, win_format_args arguments, uint64_t *result)
 {
     char *text = source;
     unsigned assigned = 0u;
     int exhausted = 0, converted = 0;
-    win_format_args arguments = {0u, 2u, 1};
     while (*directive) {
         if (win_scan_space(*directive)) {
             while (win_scan_space(*directive)) ++directive;
@@ -142,7 +141,7 @@ static xxemul_status win_scan_input(xxemul_windows *process, char *source, size_
     return XXEMUL_STATUS_OK;
 }
 
-static xxemul_status win_scan_sscanf(xxemul_windows *process, uint64_t input_address, uint64_t format_address, uint64_t *result)
+static xxemul_status win_scan_string(xxemul_windows *process, uint64_t input_address, uint64_t limit, uint64_t format_address, win_format_args arguments, uint64_t *result)
 {
     char *source = NULL, format[1024];
     size_t input_size;
@@ -153,7 +152,17 @@ static xxemul_status win_scan_sscanf(xxemul_windows *process, uint64_t input_add
         *result = UINT32_MAX;
         return XXEMUL_STATUS_OK;
     }
-    status = win_scan_input(process, source, input_size, format, result);
+    if (input_size > limit) {
+        input_size = (size_t)limit;
+        source[input_size] = '\0';
+    }
+    status = win_scan_input(process, source, input_size, format, arguments, result);
     free(source);
     return status;
+}
+
+static xxemul_status win_scan_sscanf(xxemul_windows *process, uint64_t input_address, uint64_t format_address, uint64_t *result)
+{
+    win_format_args arguments = {0u, 2u, 1};
+    return win_scan_string(process, input_address, UINT64_MAX, format_address, arguments, result);
 }

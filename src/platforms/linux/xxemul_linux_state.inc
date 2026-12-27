@@ -249,7 +249,7 @@ xxemul_status xxemul_linux_state_prepare(xxemul *emulator, const uint8_t *data, 
     self_hash = xxemul_state_get_u64(&cursor);
     if (cursor.failed) goto failed;
     if (live->exec_successor || process->exec_successor || !process->is_64 != !live->is_64 || !process->big_endian != !live->big_endian ||
-        !process->freebsd != !live->freebsd || !process->netbsd != !live->netbsd || self_size != (uint64_t)live->self_size ||
+        !process->freebsd != !live->freebsd || !process->netbsd != !live->netbsd || !process->openbsd != !live->openbsd || self_size != (uint64_t)live->self_size ||
         self_hash != linux_state_hash(live->self_data, live->self_size)) {
         xxemul_state_message(error, error_size, "The state file was saved from another program than the one loaded now");
         status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;

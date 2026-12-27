@@ -28,7 +28,7 @@ typedef enum guest_mount_style {
 #define GUEST_MOUNT_STYLE(options) GUEST_MOUNTS_ATARI
 #elif defined(CX_RETRO_CPM)
 #define GUEST_MOUNT_STYLE(options) GUEST_MOUNTS_CPM
-#elif defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD) || defined(CX_NATIVE_MACOS)
+#elif defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD) || defined(CX_NATIVE_OPENBSD) || defined(CX_NATIVE_MACOS)
 #define GUEST_MOUNT_STYLE(options) GUEST_MOUNTS_UNIX
 #elif defined(CX_NATIVE_AMIGAOS)
 #define GUEST_MOUNT_STYLE(options) GUEST_MOUNTS_AMIGA

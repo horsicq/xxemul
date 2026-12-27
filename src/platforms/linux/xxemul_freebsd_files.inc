@@ -127,10 +127,10 @@ typedef struct freebsd_listing {
     linux_file *file;
     uint64_t parent; /* inode number base */
     int failed;
-    int netbsd;
+    int netbsd, openbsd;
 } freebsd_listing;
 
-/* Append one struct dirent of FreeBSD 12, or of NetBSD. */
+/* Append one struct dirent of FreeBSD 12, OpenBSD or NetBSD. */
 static void freebsd_add_entry(void *context, const char *name, int directory)
 {
     freebsd_listing *listing = (freebsd_listing *)context;
@@ -169,7 +169,7 @@ static void freebsd_add_entry(void *context, const char *name, int directory)
     p[16] = (uint8_t)record;
     p[17] = (uint8_t)(record >> 8);
     p[18] = directory ? 4u : 8u;
-    p[20] = (uint8_t)length;
+    p[listing->openbsd ? 19 : 20] = (uint8_t)length;
     memcpy(p + 24, name, length);
 }
 
@@ -182,6 +182,7 @@ static uint64_t freebsd_open_directory(xxemul_linux_process *process, const char
     memset(&listing, 0, sizeof(listing));
     file->directory = 1;
     listing.netbsd = process->netbsd;
+    listing.openbsd = process->openbsd;
     file->writable = 0;
     if (!freebsd_full_path(process, NULL, guest, file->guest_path, sizeof(file->guest_path))) return linux_open_failed(process, (int)fd, 36);
     snprintf(file->host_path, sizeof(file->host_path), "%s", host);
@@ -290,7 +291,13 @@ static uint64_t freebsd_open(xxemul_linux_process *process, uint64_t directory, 
 {
     char path[1100];
     uint64_t error = freebsd_path_at(process, directory, address, path, sizeof(path));
-    return error ? error : freebsd_open_path(process, path, guest_flags);
+    linux_file *file;
+    if (error) return error;
+    error = freebsd_open_path(process, path, guest_flags); /* or the descriptor */
+    file = error < LINUX_MAX_FDS ? linux_fd(process, (int)error) : NULL;
+    if (file != NULL) file->status = (unsigned)(((guest_flags & 3u) ^ 2u) | (guest_flags & 12u));
+    if (error < LINUX_MAX_FDS && !process->netbsd && !process->openbsd) process->fd_cloexec[error] = (guest_flags & 0x100000u) != 0;
+    return error;
 }
 
 /* The calls about names. Returns 0 when `number` is not one of them. */

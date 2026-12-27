@@ -1,6 +1,6 @@
 /* Copyright (c) 2026 hors<horsicq@gmail.com> */
 
-#include "xxemul_internal.h"
+#include "xxemul_m68k_ops.h"
 #if XXEMUL_ENABLE_ATARIST
 #include "platforms/atarist/xxemul_atarist.h"
 #endif
@@ -14,13 +14,6 @@
  * No prefetch queue is modeled. On its own the core has no external devices or
  * interrupt source, and RESET is a privileged no-op; an Atari ST (e->atari)
  * adds its 24-bit bus, interrupts and an approximate cycle count. */
-#define C XXEMUL_M68K_SR_C
-#define V XXEMUL_M68K_SR_V
-#define Z XXEMUL_M68K_SR_Z
-#define N XXEMUL_M68K_SR_N
-#define X XXEMUL_M68K_SR_X
-#define S XXEMUL_M68K_SR_S
-#define T XXEMUL_M68K_SR_T
 #define SR_MASK UINT16_C(0xa71f)
 
 static int original_frames(const xxemul *e)
@@ -65,35 +58,7 @@ xxemul_status xxemul_set_m68k_state(xxemul *e, const xxemul_m68k_state *state)
     return XXEMUL_STATUS_OK;
 }
 
-static uint32_t mask_for(unsigned size)
-{
-    return size == 1 ? UINT32_C(0xff) : size == 2 ? UINT32_C(0xffff) : UINT32_MAX;
-}
-
-static uint32_t sext(uint32_t value, unsigned size)
-{
-    uint32_t sign = UINT32_C(1) << (size * 8u - 1u);
-    return ((value & mask_for(size)) ^ sign) - sign;
-}
-
-/* The instructions execute() tells apart. */
-#define M68K_OPERATIONS(X) \
-    X(nop) X(reset) X(illegal) X(trap) X(trapv) X(stop) X(rts) X(rtr) X(rte) X(link) \
-    X(unlk) X(lea) X(pea) X(jmp) X(jsr) X(movem) X(movep) X(move) X(movea) X(moveq) \
-    X(exg) X(swap) X(ext) X(extb) X(btst) X(bchg) X(bclr) X(bset) X(mulu) X(muls) \
-    X(divu) X(divs) X(chk) X(abcd) X(sbcd) X(nbcd) X(clr) X(tst) X(tas) X(not) \
-    X(neg) X(negx) X(adda) X(suba) X(cmpa) X(add) X(addi) X(addq) X(addx) X(sub) \
-    X(subi) X(subq) X(subx) X(cmp) X(cmpi) X(cmpm) X(and) X(andi) X(or) X(ori) \
-    X(eor) X(eori)
-enum {
-    OP_other,
-#define X_ENUM(name) OP_##name,
-    M68K_OPERATIONS(X_ENUM)
-#undef X_ENUM
-    OP_count
-};
-
-static uint8_t operation_of(unsigned name_id)
+uint8_t xxemul_m68k_operation(unsigned name_id)
 {
     static const char *const names[] = {
 #define X_NAME(name) #name,
@@ -188,11 +153,9 @@ static int is_memory(const cdisasm_m68k_operand *op)
 
 /* The low bits hold the cycles, this one says that two of them come before the
  * first access to the bus. */
-#define LEAD 0x80u
-
 /* Cycles of an MC68000 besides four for each word on the bus (MC68000 User's
  * Manual, section 8). What depends on data is added in execute(). */
-static uint8_t internal_cycles(const cdisasm_m68k_instruction *ins, unsigned operation)
+uint8_t xxemul_m68k_internal_cycles(const cdisasm_m68k_instruction *ins, unsigned operation)
 {
     const cdisasm_m68k_operand *ops = ins->operand, *last = ins->operand_count ? &ops[ins->operand_count - 1] : ops;
     const unsigned opcode = ins->opcode, count = ins->operand_count;
@@ -201,18 +164,18 @@ static uint8_t internal_cycles(const cdisasm_m68k_instruction *ins, unsigned ope
     if (operation == OP_lea || operation == OP_pea || operation == OP_jmp || operation == OP_jsr) {
         unsigned mode = ops[0].ea_mode;
         int index = mode == CDISASM_M68K_EA_INDEX || mode == CDISASM_M68K_EA_PC_INDEX;
-        if (operation == OP_lea || operation == OP_pea) return index ? LEAD | 4 : 0;
-        return index ? LEAD | 6 : mode == CDISASM_M68K_EA_IND ? 4 : mode == CDISASM_M68K_EA_ABS_L ? 0 : LEAD | 2;
+        if (operation == OP_lea || operation == OP_pea) return index ? M68K_LEAD | 4 : 0;
+        return index ? M68K_LEAD | 6 : mode == CDISASM_M68K_EA_IND ? 4 : mode == CDISASM_M68K_EA_ABS_L ? 0 : M68K_LEAD | 2;
     }
     for (unsigned i = 0; i < count && i < 2; ++i) {
         unsigned mode = ops[i].type == CDISASM_M68K_OP_PREDEC ? CDISASM_M68K_EA_PREDEC : ops[i].type == CDISASM_M68K_OP_EA ? ops[i].ea_mode : 0xffu;
         int first = i == 0 || ops[0].type == CDISASM_M68K_OP_DREG || ops[0].type == CDISASM_M68K_OP_AREG || ops[0].type == CDISASM_M68K_OP_QUICK;
         if (mode == CDISASM_M68K_EA_INDEX || mode == CDISASM_M68K_EA_PC_INDEX) {
             cycles += first ? 2 : 4;
-            if (first) lead = LEAD;
+            if (first) lead = M68K_LEAD;
         } else if (mode == CDISASM_M68K_EA_PREDEC && operation != OP_movem && !(i == 1 && (operation == OP_move || operation == OP_abcd || operation == OP_sbcd || operation == OP_addx || operation == OP_subx))) {
             cycles += first ? 2 : 4;
-            if (first) lead = LEAD;
+            if (first) lead = M68K_LEAD;
         }
     }
     switch (operation) {
@@ -291,9 +254,9 @@ static xxemul_status decode(xxemul *e, cache_entry *scratch, const cache_entry *
     memset(scratch, 0, sizeof(*scratch));
     if (cdisasm_m68k_decode(e->cpu_id, 0, bytes, available, pc, NULL, ins)) {
         scratch->cpu_id = e->cpu_id;
-        scratch->operation = operation_of(ins->name_id);
+        scratch->operation = xxemul_m68k_operation(ins->name_id);
 #if XXEMUL_ENABLE_ATARIST
-        if (e->atari) scratch->internal = internal_cycles(ins, scratch->operation);
+        if (e->atari) scratch->internal = xxemul_m68k_internal_cycles(ins, scratch->operation);
 #endif
         if (entry) {
             *entry = *scratch;
@@ -400,59 +363,6 @@ static xxemul_status write_ref(xxemul *e, operand_ref ref, uint32_t value)
     return XXEMUL_STATUS_OK;
 }
 
-static void logic_flags(xxemul_m68k_state *r, uint32_t value, unsigned size)
-{
-    value &= mask_for(size);
-    r->sr &= (uint16_t)~(N | Z | V | C);
-    if (!value) r->sr |= Z;
-    if (value & (UINT32_C(1) << (size * 8u - 1u))) r->sr |= N;
-}
-
-static uint32_t arithmetic(xxemul_m68k_state *r, uint32_t dst, uint32_t src, unsigned size, int sub, int extend, int compare)
-{
-    uint32_t mask = mask_for(size), sign = UINT32_C(1) << (size * 8u - 1u);
-    unsigned carry_in = extend && (r->sr & X) ? 1u : 0u;
-    uint16_t old = r->sr;
-    uint64_t wide;
-    uint32_t result;
-    int carry, overflow;
-    dst &= mask;
-    src &= mask;
-    wide = sub ? (uint64_t)dst - src - carry_in : (uint64_t)dst + src + carry_in;
-    result = (uint32_t)wide & mask;
-    carry = sub ? (uint64_t)src + carry_in > dst : wide > mask;
-    overflow = sub ? ((dst ^ src) & (dst ^ result) & sign) != 0 : ((~(dst ^ src)) & (dst ^ result) & sign) != 0;
-    logic_flags(r, result, size);
-    if (extend && !(old & Z)) r->sr &= (uint16_t)~Z;
-    if (overflow) r->sr |= V;
-    if (carry) r->sr |= C;
-    if (!compare) r->sr = (uint16_t)((r->sr & ~X) | (carry ? X : 0));
-    return result;
-}
-
-static int condition(uint16_t sr, unsigned cc)
-{
-    int c = !!(sr & C), z = !!(sr & Z), n = !!(sr & N), v = !!(sr & V);
-    switch (cc) {
-        case 0: return 1;
-        case 1: return 0;
-        case 2: return !c && !z;
-        case 3: return c || z;
-        case 4: return !c;
-        case 5: return c;
-        case 6: return !z;
-        case 7: return z;
-        case 8: return !v;
-        case 9: return v;
-        case 10: return !n;
-        case 11: return n;
-        case 12: return n == v;
-        case 13: return n != v;
-        case 14: return !z && n == v;
-        default: return z || n != v;
-    }
-}
-
 static xxemul_status push(xxemul *e, unsigned size, uint32_t value)
 {
     e->m68k.a[7] -= size;
@@ -521,28 +431,6 @@ xxemul_status xxemul_m68k_interrupt(xxemul *e, unsigned level, unsigned vector)
     status = exception(e, vector, 0, e->m68k.pc);
     if (status == XXEMUL_STATUS_OK) e->m68k.sr = (uint16_t)((e->m68k.sr & ~0x0700u) | (level << 8));
     return status;
-}
-
-static uint32_t shift_value(xxemul_m68k_state *r, uint32_t value, unsigned size, unsigned count, unsigned type, int left)
-{
-    uint32_t mask = mask_for(size), sign = UINT32_C(1) << (size * 8u - 1u);
-    unsigned i, carry = type == 2 && (r->sr & X) ? 1 : 0, extend = !!(r->sr & X), overflow = 0;
-    value &= mask;
-    for (i = 0; i < count; ++i) {
-        uint32_t old = value;
-        carry = left ? !!(value & sign) : value & 1u;
-        value = left ? (value << 1) & mask : value >> 1;
-        if (type == 0 && !left) value |= old & sign;
-        if (type == 0 && left && ((old ^ value) & sign)) overflow = 1;
-        if (type == 2) value |= left ? extend : (extend ? sign : 0);
-        if (type == 3) value |= left ? carry : (carry ? sign : 0);
-        if (type != 3) extend = carry;
-    }
-    logic_flags(r, value, size);
-    if (carry) r->sr |= C;
-    if (overflow) r->sr |= V;
-    if (type != 3 && count) r->sr = (uint16_t)((r->sr & ~X) | (extend ? X : 0));
-    return value;
 }
 
 static uint32_t decimal(xxemul_m68k_state *r, uint32_t dst, uint32_t src, int sub)
@@ -753,7 +641,7 @@ static xxemul_status execute(xxemul *e, const cdisasm_m68k_instruction *ins, uns
         SOURCE(0, size);
         dst = resolve(r, &ops[1], size, 1);
         WRITE(a);
-        if (IS(moveq) || (IS(move) && src.kind != 4 && src.kind != 5 && src.kind != 6 && dst.kind < 4)) logic_flags(r, a, size);
+        if (IS(moveq) || (IS(move) && src.kind != 4 && src.kind != 5 && src.kind != 6 && dst.kind < 4)) logic_flags(&r->sr, a, size);
         return XXEMUL_STATUS_OK;
     }
     if (IS(exg)) {
@@ -767,7 +655,7 @@ static xxemul_status execute(xxemul *e, const cdisasm_m68k_instruction *ins, uns
         DEST(0, IS(swap) ? 4 : size);
         result = IS(swap) ? (b << 16) | (b >> 16) : sext(b, size == 2 || IS(extb) ? 1 : 2);
         WRITE(result);
-        logic_flags(r, result, dst.size);
+        logic_flags(&r->sr, result, dst.size);
         return XXEMUL_STATUS_OK;
     }
     if (IS(btst) || IS(bchg) || IS(bclr) || IS(bset)) {
@@ -795,7 +683,7 @@ static xxemul_status execute(xxemul *e, const cdisasm_m68k_instruction *ins, uns
             type = (opcode >> 3) & 3u;
         }
         e->m68k_extra_cycles += count == 1 ? 0u : 2u * shifts + (size == 4 ? 4u : 2u);
-        result = shift_value(r, b, dst.size, shifts, type, left);
+        result = shift_value(&r->sr, b, dst.size, shifts, type, left);
         WRITE(result);
         return XXEMUL_STATUS_OK;
     }
@@ -807,7 +695,7 @@ static xxemul_status execute(xxemul *e, const cdisasm_m68k_instruction *ins, uns
             for (uint32_t bits = IS(mulu) ? a & 0xffffu : (a ^ (a << 1)) & 0xffffu; bits; bits &= bits - 1u) e->m68k_extra_cycles += 2;
             result = IS(mulu) ? a * (b & 0xffffu) : (uint32_t)((int32_t)(int16_t)a * (int32_t)(int16_t)b);
             WRITE(result);
-            logic_flags(r, result, 4);
+            logic_flags(&r->sr, result, 4);
         } else {
             int64_t dividend = IS(divs) ? (int32_t)b : (int64_t)b;
             int64_t divisor = IS(divs) ? (int16_t)a : (int64_t)a;
@@ -821,7 +709,7 @@ static xxemul_status execute(xxemul *e, const cdisasm_m68k_instruction *ins, uns
             else {
                 result = ((uint32_t)remainder << 16) | ((uint32_t)quotient & 0xffffu);
                 WRITE(result);
-                logic_flags(r, (uint32_t)quotient, 2);
+                logic_flags(&r->sr, (uint32_t)quotient, 2);
             }
         }
         return XXEMUL_STATUS_OK;
@@ -852,10 +740,10 @@ static xxemul_status execute(xxemul *e, const cdisasm_m68k_instruction *ins, uns
         /* MC68000 CLR performs a read bus cycle even though it discards data. */
         if (IS(clr) && !original_frames(e)) dst = resolve(r, &ops[0], size, 1);
         else DEST(0, size);
-        if (IS(neg) || IS(negx)) result = arithmetic(r, 0, b, size, 1, IS(negx), 0);
+        if (IS(neg) || IS(negx)) result = arithmetic(&r->sr, 0, b, size, 1, IS(negx), 0);
         else {
             result = IS(clr) ? 0 : IS(not) ? ~b : b;
-            logic_flags(r, result, size);
+            logic_flags(&r->sr, result, size);
         }
         if (IS(tas)) result |= 128u;
         if (!IS(tst)) WRITE(result);
@@ -865,7 +753,7 @@ static xxemul_status execute(xxemul *e, const cdisasm_m68k_instruction *ins, uns
         SOURCE(0, size);
         DEST(1, 4);
         if (size == 2) a = sext(a, 2);
-        if (IS(cmpa)) (void)arithmetic(r, b, a, 4, 1, 0, 1);
+        if (IS(cmpa)) (void)arithmetic(&r->sr, b, a, 4, 1, 0, 1);
         else WRITE(IS(adda) ? b + a : b - a);
         return XXEMUL_STATUS_OK;
     }
@@ -875,7 +763,7 @@ static xxemul_status execute(xxemul *e, const cdisasm_m68k_instruction *ins, uns
         dst = resolve(r, &ops[1], size, 1);
         if (dst.kind == 2) dst.size = 4; /* ADDQ/SUBQ An is always long. */
         TRY(read_ref(e, dst, &b));
-        result = dst.kind == 2 ? (sub ? b - a : b + a) : arithmetic(r, b, a, size, sub, extended, compare);
+        result = dst.kind == 2 ? (sub ? b - a : b + a) : arithmetic(&r->sr, b, a, size, sub, extended, compare);
         if (!compare) WRITE(result);
         return XXEMUL_STATUS_OK;
     }
@@ -884,7 +772,7 @@ static xxemul_status execute(xxemul *e, const cdisasm_m68k_instruction *ins, uns
         DEST(1, size);
         result = IS(and) || IS(andi) ? b & a : IS(or) || IS(ori) ? b | a : b ^ a;
         WRITE(result);
-        if (dst.kind < 4) logic_flags(r, result, size);
+        if (dst.kind < 4) logic_flags(&r->sr, result, size);
         return XXEMUL_STATUS_OK;
     }
     return exception(e, 4, ins->opcode, r->pc);
@@ -971,8 +859,8 @@ xxemul_status xxemul_m68k_step(xxemul *e, xxemul_step_info *info)
     else if ((ins->opcode & 0xfff0u) == 0x4e40u) trap_vector = 32u + (ins->opcode & 15u);
 #if XXEMUL_ENABLE_ATARIST
     if (e->atari) {
-        e->m68k_extra_cycles += 2u * ins->length + (decoded->internal & ~LEAD);
-        e->m68k_lead_cycles = decoded->internal & LEAD ? 2u : 0u;
+        e->m68k_extra_cycles += 2u * ins->length + (decoded->internal & ~M68K_LEAD);
+        e->m68k_lead_cycles = decoded->internal & M68K_LEAD ? 2u : 0u;
         int handled = trap_vector ? xxemul_atari_trap(e, trap_vector, ins->opcode) : 0;
         if (handled) { /* 2: the call waits and is made again */
             if (e->m68k.pc == pc && handled != 2) e->m68k.pc = next;

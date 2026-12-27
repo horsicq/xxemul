@@ -136,13 +136,15 @@ static void usage(void)
     puts("  --win16-profile PROFILE  Report win31 (default) or win95 Windows and DOS versions");
 #else
     puts("  --workdir DIR     Map this host directory as the guest working directory");
-#if defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD) || defined(CX_RETRO_UNIVERSAL)
+#if defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD) || defined(CX_NATIVE_OPENBSD) || defined(CX_RETRO_UNIVERSAL)
 #if defined(CX_NATIVE_FREEBSD)
     puts("  --root DIR        Folder with the FreeBSD system files (libexec, lib, ...), for dynamically linked programs");
+#elif defined(CX_NATIVE_OPENBSD)
+    puts("  --root DIR        Folder with the OpenBSD system files (usr/libexec, usr/lib, ...), for dynamically linked programs");
 #elif defined(CX_NATIVE_NETBSD)
     puts("  --root DIR        Folder with the NetBSD system files (libexec, lib, usr/lib, ...), for dynamically linked programs");
 #else
-    puts("  --root DIR        Folder with the FreeBSD or NetBSD system files (libexec, lib, ...), for dynamically linked programs");
+    puts("  --root DIR        Folder with the FreeBSD, NetBSD or OpenBSD system files (libexec, lib, ...), for dynamically linked programs");
 #endif
 #endif
 #endif
@@ -175,7 +177,7 @@ static void usage(void)
     puts("  --image X=IMAGE   Mount a FAT12/16/32 disk image as drive X with file access (writable).");
     puts("  --image-ro X=IMAGE  Mount a FAT disk image as drive X read-only.");
 #endif
-#if defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD) || defined(CX_NATIVE_MACOS)
+#if defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD) || defined(CX_NATIVE_OPENBSD) || defined(CX_NATIVE_MACOS)
     puts("  --image X=IMAGE   Mount a FAT12/16/32 disk image at guest path /mnt/x (writable).");
     puts("  --image-ro X=IMAGE  Mount a FAT disk image at guest path /mnt/x read-only.");
 #endif
@@ -208,7 +210,7 @@ static void usage(void)
     puts("  --mount D=DIR     Map a host folder as drive D: through P: (not with --tos). Repeat for more drives.");
 #elif defined(CX_RETRO_CPM)
     puts("  --mount B=DIR     Map a host folder as CP/M drive B: through P:. Repeat for more drives.");
-#elif defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD) || defined(CX_NATIVE_MACOS)
+#elif defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD) || defined(CX_NATIVE_OPENBSD) || defined(CX_NATIVE_MACOS)
     puts("  --mount D=DIR     Map a host folder at guest path /mnt/d (C to Z). Repeat for more folders.");
 #elif defined(CX_NATIVE_AMIGAOS)
     puts("  --mount DH1=DIR   Map a host folder as volume DH1: through DH9:. Repeat for more volumes.");
@@ -239,7 +241,7 @@ static void usage(void)
     puts("                    then continue from there. Use the same PROGRAM and options");
     puts("  --state-slot N    Slot N (0-99) is the file PROGRAM.N.xst: resume from it when it");
     puts("                    exists and save to it when the run ends");
-#elif defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD)
+#elif defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD) || defined(CX_NATIVE_OPENBSD)
     puts("  --save-state PATH  Save the whole machine state (CPU, memory, mappings, open files)");
     puts("                    to PATH when the run ends: guest exit, --max-steps limit or close");
     puts("  --load-state PATH  Restore a saved machine state right after PROGRAM is loaded,");
@@ -251,7 +253,7 @@ static void usage(void)
     puts("  --load-state PATH  Restore a saved machine state right after PROGRAM is loaded");
     puts("  --state-slot N    Slot N (0-99) is the file PROGRAM.N.xst, for both of the above");
 #ifdef CX_RETRO_UNIVERSAL
-    puts("                    (MS-DOS, CP/M, Linux, FreeBSD and NetBSD guests; the others report an error)");
+    puts("                    (MS-DOS, CP/M, Linux and BSD guests; the others report an error)");
 #else
     puts("                    (not supported for this guest system yet: reports an error)");
 #endif
@@ -295,7 +297,7 @@ static void usage(void)
 #if defined(CX_NATIVE_WINDOWS) || defined(CX_RETRO_UNIVERSAL)
     puts("  --drop PATH      Drop a file on the window (WM_DROPFILES); repeatable. PATH is a guest path, e.g. C:\\FILE.EXE");
 #endif
-#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD) || defined(CX_NATIVE_MACOS) || defined(CX_NATIVE_AMIGAOS) || defined(CX_RETRO_UNIVERSAL)
+#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD) || defined(CX_NATIVE_OPENBSD) || defined(CX_NATIVE_MACOS) || defined(CX_NATIVE_AMIGAOS) || defined(CX_RETRO_UNIVERSAL)
     puts("  --serial [LIST]  Echo COM transmit to stdout; a list (e.g. 3,4) also enables those ports");
     puts("  --serial-stdin [LIST]  Feed host stdin into COM receive FIFOs (e.g. 2 or 3,4; default COM1)");
     puts("  --serial-error N[:MASK]  Raise a COM line-status error (N=1-4; MASK hex OE/PE/FE/BI, default PE+FE)");
@@ -409,7 +411,7 @@ static int start(int argc, const char *const *argv)
             continue;
         }
 #endif
-#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD) || defined(CX_NATIVE_MACOS) || defined(CX_NATIVE_AMIGAOS) || defined(CX_RETRO_UNIVERSAL)
+#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD) || defined(CX_NATIVE_OPENBSD) || defined(CX_NATIVE_MACOS) || defined(CX_NATIVE_AMIGAOS) || defined(CX_RETRO_UNIVERSAL)
         if (strcmp(argument, "--serial") == 0) {
             options.guest.echo_serial = 1;
             /* Optional COM list 1-4 echoes transmit on those ports, bringing
@@ -524,7 +526,7 @@ static int start(int argc, const char *const *argv)
 #endif
         if (index == argc) goto invalid;
         if (strcmp(argument, "--workdir") == 0) options.guest.workdir = argv[index++];
-#if defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD) || defined(CX_RETRO_UNIVERSAL)
+#if defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD) || defined(CX_NATIVE_OPENBSD) || defined(CX_RETRO_UNIVERSAL)
         else if (strcmp(argument, "--root") == 0) options.guest.system_root = argv[index++];
 #endif
         else if (strcmp(argument, "--format") == 0) options.guest.format = argv[index++];
@@ -665,7 +667,7 @@ static int start(int argc, const char *const *argv)
             options.guest.disk_bytes = (uint64_t)mib * 1024u * 1024u;
         }
 #endif
-#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_RETRO_CPM) || defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD) || defined(CX_NATIVE_MACOS) || defined(CX_RETRO_UNIVERSAL)
+#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_OS2) || defined(CX_RETRO_CPM) || defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD) || defined(CX_NATIVE_OPENBSD) || defined(CX_NATIVE_MACOS) || defined(CX_RETRO_UNIVERSAL)
         else if (strcmp(argument, "--image") == 0 || strcmp(argument, "--image-ro") == 0) {
             int writable = strcmp(argument, "--image") == 0;
             const char *spec = argv[index++];

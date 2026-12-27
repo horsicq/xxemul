@@ -435,6 +435,9 @@ void xxemul_destroy(xxemul *emulator)
     xx_mem_free(emulator->audio);
     xx_mem_free(emulator->vga_planar);
     xx_mem_free(emulator->x86_decode_cache);
+#if XXEMUL_ENABLE_M68K
+    xx_mem_free(emulator->m68k_fast_cache);
+#endif
     xx_mem_free(emulator->region_data);
     xx_mem_free(emulator);
 }
@@ -2167,6 +2170,12 @@ xxemul_status xxemul_run(xxemul *emulator, uint64_t instruction_limit, uint64_t 
     if (emulator->linux_process) xxemul_linux_tick(emulator->linux_process);
 #endif
     while (executed < instruction_limit) {
+#if XXEMUL_ENABLE_M68K
+        if (emulator->arch == XXEMUL_ARCH_M68K) {
+            executed += xxemul_m68k_run_fast(emulator, instruction_limit - executed);
+            if (executed >= instruction_limit) break;
+        }
+#endif
 #if XXEMUL_ENABLE_Z80
         if (emulator->arch == XXEMUL_ARCH_Z80) {
             executed += xxemul_z80_run_fast(emulator, instruction_limit - executed);

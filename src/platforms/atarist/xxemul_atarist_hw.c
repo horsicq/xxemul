@@ -3,6 +3,7 @@
  * YM2149 and floppy disks. Time is counted in 8 MHz CPU cycles, about four
  * for a bus access; lines, timers and transfers are events on that clock. */
 #include "xxemul_atarist_machine.h"
+#include "xxemul_atarist_planar.h"
 #include "xxemul_atarist_tos.h"
 #include <xxemul/xxemul_audio.h>
 #include <xxemul/xxemul_devices.h>
@@ -901,8 +902,7 @@ static uint32_t color(uint16_t value)
  * owns every other pair of cycles, so the bus is free at multiples of four. */
 static uint64_t instruction_clock(const xxemul_atari *at)
 {
-    uint64_t start = (at->h.clock + at->e->m68k_lead_cycles + 3u) & ~(uint64_t)3;
-    return start + at->h.bus_words * 4u + at->e->m68k_extra_cycles - at->e->m68k_lead_cycles;
+    return atari_instruction_clock(at->h.clock, at->e->m68k_extra_cycles, at->e->m68k_lead_cycles, at->h.bus_words);
 }
 
 static uint32_t video_position(const xxemul_atari *at)
@@ -934,20 +934,9 @@ static void render_line(xxemul_atari *at, unsigned y)
         return;
     }
     for (unsigned i = 0; i < 16; ++i) colors[i] = color(h->palette[i]);
-    if ((h->resolution & 3) == 1) {
-        at->line_seen[1] = 1;
-        for (unsigned x = 0; x < 640; x += 16, p += 4) {
-            uint32_t a = get16(p), b = get16(p + 2);
-            for (unsigned i = 0; i < 16; ++i, a <<= 1, b <<= 1) out[x + i] = colors[((a >> 15) & 1u) | ((b >> 14) & 2u)];
-        }
-        return;
-    }
-    at->line_seen[0] = 1;
-    for (unsigned x = 0; x < 640; x += 32, p += 8) {
-        uint32_t a = get16(p), b = get16(p + 2), c = get16(p + 4), d = get16(p + 6);
-        for (unsigned i = 0; i < 32; i += 2, a <<= 1, b <<= 1, c <<= 1, d <<= 1)
-            out[x + i] = out[x + i + 1] = colors[((a >> 15) & 1u) | ((b >> 14) & 2u) | ((c >> 13) & 4u) | ((d >> 12) & 8u)];
-    }
+    int medium = (h->resolution & 3) == 1;
+    at->line_seen[medium] = 1;
+    atari_render_planar(out, p, colors, medium);
 }
 
 static void frame_done(xxemul_atari *at)

@@ -153,6 +153,8 @@ XXEMUL_API xxemul_status xxemul_elf_primary_load_cursor(xxemul *emulator, const 
  * dynamic linker of the system, 2 yes and it is static. The start of the file
  * (its headers and notes) is enough. */
 XXEMUL_API int xxemul_elf_netbsd(const uint8_t *image, size_t size);
+/** The same for OpenBSD, whose linker is /usr/libexec/ld.so. */
+XXEMUL_API int xxemul_elf_openbsd(const uint8_t *image, size_t size);
 
 #ifdef __cplusplus
 }

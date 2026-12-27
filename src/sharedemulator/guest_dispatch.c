@@ -11,7 +11,7 @@
 #include "guest_backend.h"
 #include "guest_machine.h"
 #include "guest_mounts.h"
-#ifdef CX_UNIVERSAL_HAS_NETBSD
+#if defined(CX_UNIVERSAL_HAS_NETBSD) || defined(CX_UNIVERSAL_HAS_OPENBSD)
 #include <xxemul/xxemul_elf.h>
 #endif
 
@@ -46,6 +46,9 @@ CX_DECL_BACKEND(freebsd)
 #endif
 #ifdef CX_UNIVERSAL_HAS_NETBSD
 CX_DECL_BACKEND(netbsd)
+#endif
+#ifdef CX_UNIVERSAL_HAS_OPENBSD
+CX_DECL_BACKEND(openbsd)
 #endif
 #ifdef CX_UNIVERSAL_HAS_OS2
 CX_DECL_BACKEND(os2)
@@ -86,6 +89,9 @@ static const guest_backend *const *cx_universal_backends(size_t *count)
 #endif
 #ifdef CX_UNIVERSAL_HAS_NETBSD
         list[n++] = netbsd_backend();
+#endif
+#ifdef CX_UNIVERSAL_HAS_OPENBSD
+        list[n++] = openbsd_backend();
 #endif
 #ifdef CX_UNIVERSAL_HAS_OS2
         list[n++] = os2_backend();
@@ -133,13 +139,16 @@ static int freebsd_linker(FILE *f, const uint8_t *head)
     return 0;
 }
 
-/* A NetBSD program: a note or the name of its dynamic linker tells it. */
-static int netbsd_program(FILE *f)
+/* A NetBSD or OpenBSD program: a note or the name of its dynamic linker tells it. */
+static const char *bsd_program(FILE *f)
 {
-    int kind = 0;
-#ifdef CX_UNIVERSAL_HAS_NETBSD
+    const char *kind = NULL;
+#if defined(CX_UNIVERSAL_HAS_NETBSD) || defined(CX_UNIVERSAL_HAS_OPENBSD)
     uint8_t *head = malloc(65536u);
-    if (head && fseek(f, 0, SEEK_SET) == 0) kind = xxemul_elf_netbsd(head, fread(head, 1, 65536u, f));
+    if (head && fseek(f, 0, SEEK_SET) == 0) {
+        const size_t size = fread(head, 1, 65536u, f);
+        kind = xxemul_elf_netbsd(head, size) ? "elf-netbsd" : xxemul_elf_openbsd(head, size) ? "elf-openbsd" : NULL;
+    }
     free(head);
 #else
     (void)f;
@@ -196,11 +205,10 @@ static const char *sniff_format(const char *path)
         }
     } else if (got >= 8 && !memcmp(head, "\177ELF", 4)) {
         /* EI_OSABI 9 (ELFOSABI_FREEBSD) or FreeBSD's dynamic linker routes to the
-         * FreeBSD backend, a NetBSD note or linker to the NetBSD one; everything
+         * FreeBSD backend, a NetBSD or OpenBSD note or linker to that one; everything
          * else is treated as Linux ELF. */
         if ((head[4] == 1 || head[4] == 2) && (head[7] == 9 || (got == sizeof(head) && head[7] == 0 && freebsd_linker(f, head)))) result = "elf-freebsd";
-        else if (netbsd_program(f)) result = "elf-netbsd";
-        else result = (head[4] == 2) ? "elf64" : "elf32";
+        else if ((result = bsd_program(f)) == NULL) result = (head[4] == 2) ? "elf64" : "elf32";
     } else if (got >= 8 && !memcmp(head, "dex\n", 4)) {
         result = "dex";
     } else if (got >= 4 && (!memcmp(head, "\xcf\xfa\xed\xfe", 4) ||

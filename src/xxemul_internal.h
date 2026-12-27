@@ -396,6 +396,9 @@ struct xxemul {
     uint16_t z80_af_alt;
     uint8_t z80_i, z80_r, z80_iff1, z80_iff2;
     xxemul_x86_decode_cache_entry *x86_decode_cache;
+#if XXEMUL_ENABLE_M68K
+    struct xxemul_m68k_fast_entry *m68k_fast_cache;
+#endif
     uint64_t region_address;
     size_t region_size;
     uint8_t *region_data;
@@ -957,6 +960,7 @@ size_t xxemul_arm_format_current(xxemul *emulator, char *buffer, size_t buffer_s
 
 xxemul_m68k_state *xxemul_m68k_regs(xxemul *emulator);
 xxemul_status xxemul_m68k_step(xxemul *emulator, xxemul_step_info *info);
+uint64_t xxemul_m68k_run_fast(xxemul *emulator, uint64_t limit);
 /* Enter the handler of an accepted interrupt. */
 xxemul_status xxemul_m68k_interrupt(xxemul *emulator, unsigned level, unsigned vector);
 size_t xxemul_m68k_format_current(xxemul *emulator, char *buffer, size_t buffer_size);

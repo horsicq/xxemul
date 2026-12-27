@@ -820,6 +820,11 @@ const char *xxemul_amigaos_error(const xxemul_amigaos *p)
 {
     return p->error[0] ? p->error : NULL;
 }
+int xxemul_amigaos_step_quiet(const xxemul_amigaos *p)
+{
+    return !p || (!p->waiting && !p->terminal);
+}
+
 xxemul_status xxemul_amigaos_after_step(xxemul_amigaos *p, xxemul_status status)
 {
     if (p && p->waiting) {
