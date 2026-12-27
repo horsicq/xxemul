@@ -19,6 +19,8 @@ uint16_t xxemul_host_resolve(const char *root, const char *guest, char *host, si
 int xxemul_host_dos_short_pattern(const char *name, uint8_t fields[11], int pattern);
 
 int xxemul_host_path_kind(const char *path);
+/* Every entry of a folder except ".", ".." and links, in name order; UTF-8 names. */
+int xxemul_host_directory_list(const char *path, void (*entry)(void *context, const char *name, int directory), void *context);
 
 /* Use the resolver's native filename encoding for operations on resolved paths. */
 struct xx_io_device *xxemul_host_file_open(const char *path, const char *mode);

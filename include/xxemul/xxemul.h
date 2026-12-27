@@ -769,6 +769,10 @@ XXEMUL_API xxemul_status xxemul_linux_mount_image(xxemul *emulator, const char *
 /* Expose a host folder at a guest path prefix such as "/mnt/d" (Linux and
  * FreeBSD guests). Call after the process has been started. */
 XXEMUL_API xxemul_status xxemul_linux_mount_directory(xxemul *emulator, const char *prefix, const char *host_directory);
+/* The host folder with the system files of a dynamically linked FreeBSD program,
+ * laid out as on the system: libexec/ld-elf.so.1, lib/libc.so.7, ... The guest
+ * sees it as "/". Call before the process is started. */
+XXEMUL_API xxemul_status xxemul_linux_set_root(xxemul *emulator, const char *host_directory);
 /* As above, for the Darwin/macOS (Mach-O) guest. Call after the process starts. */
 XXEMUL_API xxemul_status xxemul_darwin_mount_image(xxemul *emulator, const char *prefix, const char *image_path, int writable);
 XXEMUL_API xxemul_status xxemul_darwin_mount_directory(xxemul *emulator, const char *prefix, const char *host_directory);

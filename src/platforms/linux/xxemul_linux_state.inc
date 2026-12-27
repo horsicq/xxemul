@@ -62,6 +62,7 @@ static void linux_state_clear_pointers(xxemul_linux_process *process)
     }
     process->exec_owned_image = NULL;
     process->self_data = NULL;
+    process->fast_memory = NULL;
     for (index = 0u; index < LINUX_MAX_FDS; ++index) {
         process->files[index].image = NULL;
         process->files[index].data = NULL;
@@ -281,6 +282,7 @@ xxemul_status xxemul_linux_state_prepare(xxemul *emulator, const uint8_t *data, 
             goto failed;
         file->capacity = 0u; /* until the content is allocated */
     }
+    process->map_limit = LINUX_MAX_MAPS; /* a file is not trusted with it */
     for (index = 0u; index < LINUX_MAX_MAPS; ++index) {
         linux_map *map = &process->maps[index];
         if (!map->used) {
@@ -409,6 +411,7 @@ void xxemul_linux_state_commit(xxemul *emulator, void *opaque)
     for (index = 0u; index < live->exec_argc; ++index) free(live->exec_argv[index]);
     for (index = 0u; index < live->exec_envc; ++index) free(live->exec_envp[index]);
     free(live->exec_owned_image);
+    free(live->fast_memory);
     if (live->image && !prepared->image_reused) xxemul_fat_close(live->image);
 
     /* Pointer fix-up: host-owned members stay those of the live process. */

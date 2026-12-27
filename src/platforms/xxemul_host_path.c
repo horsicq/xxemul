@@ -165,6 +165,98 @@ int xxemul_host_path_kind(const char *path)
 #endif
 }
 
+typedef struct host_entry {
+    char *name;
+    int directory;
+} host_entry;
+
+static int host_entry_order(const void *left, const void *right)
+{
+    return strcmp(((const host_entry *)left)->name, ((const host_entry *)right)->name);
+}
+
+static int host_entry_add(host_entry **list, size_t *count, size_t *room, const char *name, int directory)
+{
+    size_t length = strlen(name) + 1u;
+    char *copy;
+    if (*count == *room) {
+        size_t larger = *room ? *room * 2u : 64u;
+        host_entry *moved = (host_entry *)realloc(*list, larger * sizeof(**list));
+        if (!moved) return 0;
+        *list = moved;
+        *room = larger;
+    }
+    copy = (char *)malloc(length);
+    if (!copy) return 0;
+    memcpy(copy, name, length);
+    (*list)[*count].name = copy;
+    (*list)[(*count)++].directory = directory;
+    return 1;
+}
+
+int xxemul_host_directory_list(const char *path, void (*entry)(void *context, const char *name, int directory), void *context)
+{
+    host_entry *list = NULL;
+    size_t count = 0, room = 0, i, length = strlen(path);
+    int ok = 1;
+    char *pattern = (char *)malloc(length + 3u);
+    if (!pattern) return 0;
+    memcpy(pattern, path, length + 1u);
+#if defined(_WIN32)
+    {
+        WIN32_FIND_DATAW info;
+        HANDLE handle;
+        wchar_t buffer[MAX_PATH], *wide;
+        memcpy(pattern + length, "/*", 3u);
+        wide = native_path(pattern, buffer, MAX_PATH);
+        if (!wide) {
+            free(pattern);
+            return 0;
+        }
+        handle = FindFirstFileW(wide, &info);
+        if (wide != buffer) free(wide);
+        if (handle == INVALID_HANDLE_VALUE) {
+            free(pattern);
+            return 0;
+        }
+        do {
+            char name[1024];
+            if (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)) continue;
+            if (!WideCharToMultiByte(CP_UTF8, 0, info.cFileName, -1, name, sizeof(name), NULL, NULL)) continue;
+            if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+            ok = host_entry_add(&list, &count, &room, name, (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u);
+        } while (ok && FindNextFileW(handle, &info));
+        FindClose(handle);
+    }
+#else
+    {
+        DIR *handle = opendir(path);
+        struct dirent *next;
+        if (!handle) {
+            free(pattern);
+            return 0;
+        }
+        while (ok && (next = readdir(handle)) != NULL) {
+            char full[4096];
+            int kind;
+            if (!strcmp(next->d_name, ".") || !strcmp(next->d_name, "..") ||
+                snprintf(full, sizeof(full), "%s/%s", path, next->d_name) >= (int)sizeof(full)) continue;
+            kind = xxemul_host_path_kind(full);
+            if (kind > 0) ok = host_entry_add(&list, &count, &room, next->d_name, kind == 2);
+        }
+        closedir(handle);
+    }
+#endif
+    free(pattern);
+    if (count) qsort(list, count, sizeof(*list), host_entry_order);
+    for (i = 0; i < count; ++i) {
+        if (ok) entry(context, list[i].name, list[i].directory);
+        free(list[i].name);
+    }
+    free(list);
+    return ok;
+}
+
 /* Resolve DOS paths component by component; no symlink or reparse point may
  * redirect an xxfclib open outside the configured workspace. */
 uint16_t xxemul_host_resolve(const char *root, const char *guest, char *host, size_t capacity, int creating)

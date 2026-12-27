@@ -649,12 +649,15 @@ struct xxemul {
     xxemul_elf_shared *elf_primary;
     struct xxemul_elf_names *elf_names;
     struct xxemul_elf_image *elf_images;
+    char *linux_root; /* host folder with the system files of FreeBSD programs, or NULL */
     xxemul_mips64_state mips64;
     uint64_t mips64_branch_target;
     uint64_t mips64_reservation;
     int mips64_delay_pending;
     int mips64_reservation_valid;
     unsigned mips64_reservation_size;
+    uint64_t mips64_fpr[32]; /* See xxemul_mips64_fp.h; the conditions are mips_fcc. */
+    uint64_t mips_thread_pointer; /* set_thread_area; RDHWR $29 reads it */
     uint64_t arm_exclusive_address, arm_exclusive_value[2]; /* A64 load-exclusive */
     unsigned arm_exclusive_size;                            /* bytes, 0 for no reservation */
 };

@@ -24,7 +24,15 @@ enum {
     XXEMUL_FAST_DIV, XXEMUL_FAST_IDIV, XXEMUL_FAST_RCL, XXEMUL_FAST_RCR,
     XXEMUL_FAST_LOAD_SEGMENT, XXEMUL_FAST_POP_SEGMENT, XXEMUL_FAST_LOAD_FAR, /* from here on DOS only */
     XXEMUL_FAST_CALL_FAR, XXEMUL_FAST_JMP_FAR, XXEMUL_FAST_RET_FAR, XXEMUL_FAST_ENTER, XXEMUL_FAST_PUSHA, XXEMUL_FAST_POPA, XXEMUL_FAST_CLI, XXEMUL_FAST_XLAT, XXEMUL_FAST_REP_STOS, XXEMUL_FAST_REP_MOVS,
-    XXEMUL_FAST_IN, XXEMUL_FAST_OUT
+    XXEMUL_FAST_IN, XXEMUL_FAST_OUT,
+    XXEMUL_FAST_BIT_TEST, XXEMUL_FAST_BIT_SET, XXEMUL_FAST_BIT_RESET, XXEMUL_FAST_BIT_COMPLEMENT, /* from here on flat guests only */
+    XXEMUL_FAST_BIT_FORWARD, XXEMUL_FAST_BIT_REVERSE, XXEMUL_FAST_TRAILING_ZEROS, XXEMUL_FAST_LEADING_ZEROS, XXEMUL_FAST_ONES,
+    XXEMUL_FAST_XMM_LOAD_ALL, XXEMUL_FAST_XMM_STORE_ALL, XXEMUL_FAST_XMM_PACKED, XXEMUL_FAST_XMM_SHIFT, XXEMUL_FAST_XMM_LOAD,
+    XXEMUL_FAST_XMM_LOAD_LOW, XXEMUL_FAST_XMM_STORE_LOW, XXEMUL_FAST_XMM_STORE_HIGH, XXEMUL_FAST_XMM_MERGE_LOW, XXEMUL_FAST_XMM_MERGE_HIGH,
+    XXEMUL_FAST_XMM_TO_INTEGER, XXEMUL_FAST_XMM_BYTE_SIGNS, XXEMUL_FAST_XMM_SHUFFLE_DWORDS, XXEMUL_FAST_XMM_SHUFFLE_SINGLES, XXEMUL_FAST_XMM_SHUFFLE_DOUBLES,
+    XXEMUL_FAST_XMM_BYTES_LEFT, XXEMUL_FAST_XMM_BYTES_RIGHT, XXEMUL_FAST_XMM_SCALAR_SINGLE, XXEMUL_FAST_XMM_SCALAR_DOUBLE, XXEMUL_FAST_XMM_FLAGS_SINGLE,
+    XXEMUL_FAST_XMM_FLAGS_DOUBLE, XXEMUL_FAST_XMM_COMPARE_SINGLE, XXEMUL_FAST_XMM_COMPARE_DOUBLE, XXEMUL_FAST_XMM_INTEGER_TO_SINGLE, XXEMUL_FAST_XMM_INTEGER_TO_DOUBLE,
+    XXEMUL_FAST_XMM_SINGLE_TO_DOUBLE, XXEMUL_FAST_XMM_DOUBLE_TO_SINGLE, XXEMUL_FAST_XMM_TO_ROUNDED
 };
 
 #define XXEMUL_FAST_NO_REGISTER 0xffu
@@ -54,7 +62,7 @@ static int xxemul_x86_fast_memory_operand(const xxemul *emulator, const cdisasm_
         if (operand->segment_reg >= CDISASM_X86_REG_ES && operand->segment_reg <= CDISASM_X86_REG_GS) fast->segment = (uint8_t)(operand->segment_reg - CDISASM_X86_REG_ES);
         else if (operand->base_reg == CDISASM_X86_REG_BP || operand->base_reg == CDISASM_X86_REG_SP || operand->base_reg == CDISASM_X86_REG_EBP ||
                  operand->base_reg == CDISASM_X86_REG_ESP) fast->segment = XXEMUL_X86_SS;
-    } else if (operand->segment_reg == CDISASM_X86_REG_FS || operand->segment_reg == CDISASM_X86_REG_GS) return 0;
+    } else if (operand->segment_reg == CDISASM_X86_REG_FS || operand->segment_reg == CDISASM_X86_REG_GS) fast->segment = (uint8_t)(operand->segment_reg - CDISASM_X86_REG_ES);
     if ((operand->flags & CDISASM_OPERAND_FLAG_HAS_ADDRESS) != 0u) {
         fast->displacement = operand->address;
         return 1;
@@ -172,6 +180,10 @@ static uint8_t xxemul_x86_fast_string_size(const cdisasm_x86_instruction *instru
     return memory->size == 1u || memory->size == 2u || memory->size == 4u || memory->size == 8u ? memory->size : 0u;
 }
 
+static inline uint64_t xxemul_x86_fast_load(const uint8_t *data, uint8_t size);
+static inline void xxemul_x86_fast_store(uint8_t *data, uint64_t value, uint8_t size);
+#include "xxemul_x86_fast_sse.inc"
+
 /* Translate a decoded instruction, or leave kind at XXEMUL_FAST_NONE. */
 static void xxemul_x86_fast_translate(const xxemul *emulator, const cdisasm_x86_instruction *instruction, const uint8_t *code, xxemul_x86_fast_operation *result)
 {
@@ -182,7 +194,8 @@ static void xxemul_x86_fast_translate(const xxemul *emulator, const cdisasm_x86_
     const uint8_t largest = dos ? 4u : width; /* operand */
     const int resized = (instruction->opcode_flags & CDISASM_PREFIX_OPERAND_SIZE) != 0u;
     uint8_t stack = width;
-    int kind, code_number, valid = 0, repeated = 0;
+    int kind, code_number, valid = 0, repeated = 0, vector;
+    uint32_t accepted = CDISASM_PREFIX_SEGMENT | CDISASM_PREFIX_OPERAND_SIZE;
 
     memset(result, 0, sizeof(*result));
     if (dos) {
@@ -196,7 +209,11 @@ static void xxemul_x86_fast_translate(const xxemul *emulator, const cdisasm_x86_
             default: return;
         }
     }
-    if (!repeated && (instruction->opcode_flags & ~(uint32_t)((dos ? CDISASM_PREFIX_ADDRESS_SIZE | CDISASM_PREFIX_SEGMENT : 0u) | CDISASM_PREFIX_OPERAND_SIZE | CDISASM_PREFIX_REX | CDISASM_PREFIX_REX_W |
+    vector = !dos && xxemul_x86_fast_uses_xmm(instruction);
+    if (dos) accepted |= CDISASM_PREFIX_ADDRESS_SIZE;
+    else if (instruction->name_id == CDISASM_X86_NAME_TZCNT || instruction->name_id == CDISASM_X86_NAME_LZCNT || instruction->name_id == CDISASM_X86_NAME_POPCNT)
+        accepted |= CDISASM_PREFIX_REP | CDISASM_PREFIX_EFFECTIVE_REP; /* a part of the opcode */
+    if (!repeated && !vector && (instruction->opcode_flags & ~(uint32_t)(accepted | CDISASM_PREFIX_REX | CDISASM_PREFIX_REX_W |
                                                          CDISASM_X86_INSTRUCTION_FLAG_READS_STATUS_FLAGS | CDISASM_X86_INSTRUCTION_FLAG_WRITES_STATUS_FLAGS)) != 0u) return;
     /* xxemul_run() offers these to the loop matcher first. */
 #if XXEMUL_ENABLE_WINDOWS
@@ -211,7 +228,43 @@ static void xxemul_x86_fast_translate(const xxemul *emulator, const cdisasm_x86_
     fast.segment = XXEMUL_X86_DS;
     fast.address_size = dos ? (uint8_t)((instruction->opcode_flags & CDISASM_PREFIX_ADDRESS_SIZE) != 0u ? 6u - width : width) : width;
 
+    if (vector) {
+        fast.stack_size = 0u;
+        if (xxemul_x86_fast_translate_xmm(emulator, instruction, &fast)) *result = fast;
+        return;
+    }
+
     switch (instruction->name_id) {
+        case CDISASM_X86_NAME_BT: kind = XXEMUL_FAST_BIT_TEST; goto bits;
+        case CDISASM_X86_NAME_BTS: kind = XXEMUL_FAST_BIT_SET; goto bits;
+        case CDISASM_X86_NAME_BTR: kind = XXEMUL_FAST_BIT_RESET; goto bits;
+        case CDISASM_X86_NAME_BTC: kind = XXEMUL_FAST_BIT_COMPLEMENT;
+        bits:
+            if (dos || instruction->operand_count != 2u || first->size < 2u) return;
+            if (first->type == CDISASM_OPERAND_MEMORY) {
+                /* A register may select a bit far from the operand. */
+                if (second->type != CDISASM_OPERAND_IMMEDIATE) return;
+                if (kind == XXEMUL_FAST_BIT_TEST) {
+                    fast.size = first->size;
+                    valid = xxemul_x86_fast_source(emulator, first, &fast);
+                    fast.immediate = second->imm;
+                    break;
+                }
+            }
+            goto two;
+        case CDISASM_X86_NAME_BSF: kind = XXEMUL_FAST_BIT_FORWARD; goto count;
+        case CDISASM_X86_NAME_BSR: kind = XXEMUL_FAST_BIT_REVERSE; goto count;
+        case CDISASM_X86_NAME_TZCNT: kind = XXEMUL_FAST_TRAILING_ZEROS; goto count;
+        case CDISASM_X86_NAME_LZCNT: kind = XXEMUL_FAST_LEADING_ZEROS; goto count;
+        case CDISASM_X86_NAME_POPCNT: kind = XXEMUL_FAST_ONES;
+        count:
+            if (dos || first->type != CDISASM_OPERAND_REGISTER || first->size < 2u || second->type == CDISASM_OPERAND_IMMEDIATE) return;
+            goto two;
+        case CDISASM_X86_NAME_MOVNTI:
+        case CDISASM_X86_NAME_MOVABS:
+            if (dos) return;
+            kind = XXEMUL_FAST_MOV;
+            goto two;
         case CDISASM_X86_NAME_NOP: kind = XXEMUL_FAST_NOP; valid = 1; break;
         case CDISASM_X86_NAME_MOV:
             kind = XXEMUL_FAST_MOV;
@@ -527,35 +580,48 @@ typedef struct xxemul_x86_flat_view {
 #endif
 #if XXEMUL_ENABLE_ELF
     xxemul_linux_process *linux_process;
-    struct xxemul_x86_linux_range {
-        uint64_t low, high;
-        uint8_t *data;
-        int writable;
-    } range[4]; /* the mappings used last: image, stack, heap */
-    unsigned next;
+    xxemul_linux_fast_memory *memory; /* kept by the process until its mappings change */
 #endif
 } xxemul_x86_flat_view;
 
 #if XXEMUL_ENABLE_ELF
-static const struct xxemul_x86_linux_range *xxemul_x86_fast_linux_range(xxemul_x86_flat_view *view, uint64_t address)
+static const xxemul_linux_fast_mapping *xxemul_x86_fast_linux_range(xxemul_x86_flat_view *view, uint64_t address)
 {
+    xxemul_linux_fast_memory *memory = view->memory;
+    xxemul_linux_fast_mapping *range;
     unsigned i;
-    struct xxemul_x86_linux_range *range;
 
-    for (i = 0u; i < 4u; ++i)
-        if (address >= view->range[i].low && address < view->range[i].high) return &view->range[i];
-    range = &view->range[view->next++ & 3u];
+    for (i = 0u; i < XXEMUL_LINUX_FAST_MAPPINGS; ++i)
+        if (address >= memory->mapping[i].low && address < memory->mapping[i].high) return &memory->mapping[i];
+    range = &memory->mapping[memory->next++ % XXEMUL_LINUX_FAST_MAPPINGS];
     if (xxemul_linux_fast_range(view->linux_process, address, &range->low, &range->high, &range->data, &range->writable)) return range;
     range->low = range->high = 0u;
     return NULL;
 }
 
-static inline uint8_t *xxemul_x86_fast_linux_data(xxemul_x86_flat_view *view, uint64_t address, uint8_t size, int writing)
+/* What the page table below does not answer. */
+static uint8_t *xxemul_x86_fast_linux_lookup(xxemul_x86_flat_view *view, uint64_t address, uint8_t size, int writing)
 {
-    const struct xxemul_x86_linux_range *range = xxemul_x86_fast_linux_range(view, address);
+    const xxemul_linux_fast_mapping *range = xxemul_x86_fast_linux_range(view, address);
+    const uint64_t page = address & ~UINT64_C(4095);
 
     if (range == NULL || size > range->high - address || (writing && !range->writable)) return NULL;
+    if (page >= range->low && range->high - page >= 4096u) {
+        xxemul_linux_fast_page *entry = &view->memory->page[(page >> 12u) % XXEMUL_LINUX_FAST_PAGES];
+        entry->tag = page;
+        entry->data = range->data + (size_t)(page - range->low);
+        entry->writable = range->writable;
+    }
     return range->data + (size_t)(address - range->low);
+}
+
+static inline uint8_t *xxemul_x86_fast_linux_data(xxemul_x86_flat_view *view, uint64_t address, uint8_t size, int writing)
+{
+    const xxemul_linux_fast_page *entry = &view->memory->page[(address >> 12u) % XXEMUL_LINUX_FAST_PAGES];
+    const unsigned offset = (unsigned)address & 4095u;
+
+    if (entry->tag == address - offset && offset + size <= 4096u && (!writing || entry->writable)) return entry->data + offset;
+    return xxemul_x86_fast_linux_lookup(view, address, size, writing);
 }
 #endif
 
@@ -575,7 +641,7 @@ static inline uint8_t *xxemul_x86_fast_data(const xxemul *emulator, xxemul_x86_f
         page = &view->windows.pages[offset >> 12u];
         protect = page->protect & 0x1ffu; /* bit 8 is PAGE_GUARD */
         if (page->state != 0x1000u || !(protect & allowed) || (protect & (protect - 1u))) return NULL;
-        if (address - (XXEMUL_WINDOWS_KUSER_SHARED_ADDRESS - 7u) < (uint64_t)XXEMUL_WINDOWS_KUSER_SHARED_SIZE + 7u) return NULL;
+        if (address - (XXEMUL_WINDOWS_KUSER_SHARED_ADDRESS - 15u) < (uint64_t)XXEMUL_WINDOWS_KUSER_SHARED_SIZE + 15u) return NULL;
         return emulator->region_data + (size_t)offset;
     }
 #else
@@ -698,6 +764,50 @@ static int xxemul_x86_fast_avoid_breakpoints(const xxemul *emulator, uint64_t ip
     return 1;
 }
 
+#define XXEMUL_X86_FAST_STATUS (XXEMUL_X86_FLAG_CF | XXEMUL_X86_FLAG_PF | XXEMUL_X86_FLAG_AF | XXEMUL_X86_FLAG_ZF | XXEMUL_X86_FLAG_SF | XXEMUL_X86_FLAG_OF)
+
+/* Of a value that is not 0. */
+static inline unsigned xxemul_x86_fast_lowest_bit(uint64_t value)
+{
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+    unsigned long index;
+    (void)_BitScanForward64(&index, value);
+    return (unsigned)index;
+#elif defined(__GNUC__)
+    return (unsigned)__builtin_ctzll(value);
+#else
+    unsigned index = 0u;
+    while ((value >> index & 1u) == 0u) ++index;
+    return index;
+#endif
+}
+
+static inline unsigned xxemul_x86_fast_highest_bit(uint64_t value)
+{
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+    unsigned long index;
+    (void)_BitScanReverse64(&index, value);
+    return (unsigned)index;
+#elif defined(__GNUC__)
+    return 63u - (unsigned)__builtin_clzll(value);
+#else
+    unsigned index = 63u;
+    while ((value >> index & 1u) == 0u) --index;
+    return index;
+#endif
+}
+
+/* As xxemul_x86_flat_segment_address(); LEA does not use segments. */
+static uint64_t xxemul_x86_fast_segment_address(const xxemul *emulator, const xxemul_x86_fast_operation *fast, uint64_t address)
+{
+    uint64_t base = 0u;
+    if (fast->memory == XXEMUL_FAST_MEMORY_NONE) return address;
+    (void)xxemul_x86_get_segment_base(emulator, fast->segment, &base);
+    address += base;
+    if (emulator->linux_process != NULL && emulator->mode != XXEMUL_MODE_X86_64) address = (uint32_t)address;
+    return address;
+}
+
 uint64_t xxemul_x86_run_fast(xxemul *emulator, uint64_t limit)
 {
     xxemul_x86_flat_view view;
@@ -716,8 +826,8 @@ uint64_t xxemul_x86_run_fast(xxemul *emulator, uint64_t limit)
         /* The system only acts on system calls, which end a run. */
         if (emulator->windows != NULL || !xxemul_elf_primary_quiet(emulator)) return 0u;
         view.linux_process = emulator->linux_process;
-        memset(view.range, 0, sizeof(view.range));
-        view.next = 0u;
+        view.memory = xxemul_linux_fast_memory_get(emulator->linux_process);
+        if (view.memory == NULL) return 0u;
     } else if (emulator->elf_primary != NULL) return 0u;
     else
 #endif
@@ -740,7 +850,7 @@ uint64_t xxemul_x86_run_fast(xxemul *emulator, uint64_t limit)
         if (ip < code_low || ip >= code_high) {
 #if XXEMUL_ENABLE_ELF
             if (view.linux_process != NULL) {
-                const struct xxemul_x86_linux_range *range = xxemul_x86_fast_linux_range(&view, ip);
+                const xxemul_linux_fast_mapping *range = xxemul_x86_fast_linux_range(&view, ip);
                 if (range == NULL || range->high - range->low < 15u) break;
                 code_low = range->low;
                 code_high = range->high - 14u; /* a whole fetch fits */
@@ -763,6 +873,7 @@ uint64_t xxemul_x86_run_fast(xxemul *emulator, uint64_t limit)
         if (fast->base != XXEMUL_FAST_NO_REGISTER) address = gpr[fast->base] & address_mask;
         if (fast->index != XXEMUL_FAST_NO_REGISTER) address += (gpr[fast->index] & address_mask) * fast->scale;
         address = (address + fast->displacement) & address_mask;
+        if (fast->segment != XXEMUL_X86_DS) address = xxemul_x86_fast_segment_address(emulator, fast, address);
 
         right = fast->immediate;
         if (fast->memory == XXEMUL_FAST_MEMORY_SOURCE) {
@@ -847,7 +958,41 @@ uint64_t xxemul_x86_run_fast(xxemul *emulator, uint64_t limit)
             case XXEMUL_FAST_JCC:
                 if (xxemul_x86_fast_condition(emulator->x86.flags, fast->condition)) next = right & address_mask;
                 goto finished;
-            default: goto stopped;
+            case XXEMUL_FAST_BIT_TEST:
+            case XXEMUL_FAST_BIT_SET:
+            case XXEMUL_FAST_BIT_RESET:
+            case XXEMUL_FAST_BIT_COMPLEMENT: {
+                const uint64_t bit = UINT64_C(1) << ((fast->memory == XXEMUL_FAST_MEMORY_SOURCE ? fast->immediate : right) & (size * 8u - 1u));
+                if (fast->memory == XXEMUL_FAST_MEMORY_SOURCE) left = right;
+                emulator->x86.flags = (emulator->x86.flags & ~XXEMUL_X86_FLAG_CF) | ((left & bit) != 0u ? XXEMUL_X86_FLAG_CF : 0u);
+                if (fast->kind == XXEMUL_FAST_BIT_TEST) goto finished;
+                result = fast->kind == XXEMUL_FAST_BIT_SET ? left | bit : fast->kind == XXEMUL_FAST_BIT_RESET ? left & ~bit : left ^ bit;
+                break;
+            }
+            case XXEMUL_FAST_BIT_FORWARD:
+            case XXEMUL_FAST_BIT_REVERSE:
+                if (right == 0u) {
+                    emulator->x86.flags |= XXEMUL_X86_FLAG_ZF;
+                    goto finished;
+                }
+                emulator->x86.flags &= ~XXEMUL_X86_FLAG_ZF;
+                result = fast->kind == XXEMUL_FAST_BIT_FORWARD ? xxemul_x86_fast_lowest_bit(right) : xxemul_x86_fast_highest_bit(right);
+                break;
+            case XXEMUL_FAST_TRAILING_ZEROS:
+            case XXEMUL_FAST_LEADING_ZEROS:
+                result = right == 0u ? size * 8u : fast->kind == XXEMUL_FAST_TRAILING_ZEROS ? xxemul_x86_fast_lowest_bit(right) : size * 8u - 1u - xxemul_x86_fast_highest_bit(right);
+                emulator->x86.flags = (emulator->x86.flags & ~XXEMUL_X86_FAST_STATUS) | (right == 0u ? XXEMUL_X86_FLAG_CF : 0u) | (result == 0u ? XXEMUL_X86_FLAG_ZF : 0u);
+                break;
+            case XXEMUL_FAST_ONES:
+                emulator->x86.flags = (emulator->x86.flags & ~XXEMUL_X86_FAST_STATUS) | (right == 0u ? XXEMUL_X86_FLAG_ZF : 0u);
+                right -= right >> 1u & UINT64_C(0x5555555555555555);
+                right = (right & UINT64_C(0x3333333333333333)) + (right >> 2u & UINT64_C(0x3333333333333333));
+                result = ((right + (right >> 4u)) & UINT64_C(0x0f0f0f0f0f0f0f0f)) * UINT64_C(0x0101010101010101) >> 56u;
+                break;
+            default:
+                if (fast->kind < XXEMUL_FAST_XMM_LOAD_ALL) goto stopped;
+                if (!xxemul_x86_fast_execute_xmm(emulator, fast, data, right, &result)) goto finished;
+                break;
         }
         if (fast->memory == XXEMUL_FAST_MEMORY_DESTINATION) xxemul_x86_fast_store(data, result, size);
         else xxemul_x86_fast_set_register(&gpr[fast->destination], result, size, fast->destination_shift, address_mask);

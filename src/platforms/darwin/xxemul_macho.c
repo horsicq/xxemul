@@ -42,6 +42,7 @@ static int xxemul_macho_is_pagezero(const xx_macho_segment *segment)
 }
 
 #include "xxemul_macho_fixups.h"
+#include "xxemul_macho_opcodes.h"
 
 static xxemul_status macho_unixthread(const uint8_t *image, size_t size, xxemul_arm_state *state, int *found)
 {
@@ -197,9 +198,12 @@ xxemul *xxemul_load_macho(xxemul_image_format format, const uint8_t *image, size
     *status = macho_linkedit(image, image_size, format == XXEMUL_IMAGE_MACHO64, &linkedit);
     if (*status != XXEMUL_STATUS_OK) goto done;
     darwin = arch == XXEMUL_ARCH_ARM && mode == XXEMUL_MODE_ARM_A64;
-    /* 32-bit chains and dyld opcode streams need
-     * separate implementations; never execute an image with encoded pointers. */
-    if ((linkedit.has_fixups && !darwin) || (darwin && (linkedit.has_old_fixups || linkedit.has_initializers))) {
+    /* An x86-64 program that asks for dyld and a library is a macOS one; the
+     * others are static images, which run without a system. */
+    if (mode == XXEMUL_MODE_X86_64 && macho.has_main_entry && (macho_u32(image + 24u) & 4u) && linkedit.dylib_count) darwin = 1;
+    /* 32-bit chains need a separate implementation; never execute an image
+     * with encoded pointers. */
+    if ((linkedit.has_fixups && !darwin) || (darwin && (linkedit.has_special_initializers || (linkedit.has_fixups && linkedit.has_old_fixups)))) {
         *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
         goto done;
     }
@@ -251,6 +255,15 @@ xxemul *xxemul_load_macho(xxemul_image_format format, const uint8_t *image, size
         }
         if (linkedit.has_fixups) {
             *status = macho_chained_fixups(emulator, image, &linkedit, &macho, base, 0);
+            if (*status != XXEMUL_STATUS_OK) goto failed;
+        }
+        if (linkedit.has_old_fixups) {
+            *status = macho_opcode_fixups(emulator, image, &linkedit, &macho, 0);
+            if (*status != XXEMUL_STATUS_OK) goto failed;
+        }
+        if (linkedit.has_initializers) {
+            /* A program entered through LC_UNIXTHREAD calls its own. */
+            *status = has_thread ? XXEMUL_STATUS_UNSUPPORTED_IMAGE : macho_initializers(emulator, image, base);
             if (*status != XXEMUL_STATUS_OK) goto failed;
         }
     }
@@ -356,7 +369,7 @@ xxemul_status xxemul_macho_bind_restored(xxemul *emulator, uint64_t header_addre
     if (!xx_macho_handle_base_info(&macho.format, NULL) || !macho.has_main_entry || !xx_macho_is_64(&macho)) goto done;
     status = macho_linkedit(image, (size_t)file_size, 1, &linkedit);
     if (status != XXEMUL_STATUS_OK) goto done;
-    if (linkedit.has_old_fixups || linkedit.has_initializers) {
+    if (linkedit.has_old_fixups || linkedit.has_initializers || linkedit.has_special_initializers) {
         status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
         goto done;
     }

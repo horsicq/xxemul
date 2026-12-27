@@ -86,7 +86,10 @@ struct xxemul_darwin_posix {
     uint64_t errno_address;
 #ifdef _WIN32
     uint64_t streams[3];
-    int open[3];
+    int open[3], stream_end[3], stream_error[3];
+    uint64_t read_progress; /* of a stdin call that waits for the keyboard */
+    xxemul_darwin_posix_allocate allocate;
+    void *allocate_context;
 #else
     uint64_t base, tm_address, zone_address, text_address;
     xxemul_darwin_posix_allocate allocate;
@@ -849,6 +852,14 @@ int xxemul_darwin_posix_supports(const char *name)
     return 0;
 }
 
+/* The int after the named arguments: arm64 has it on the stack, x86-64 in the next register. */
+static int variadic_argument(xxemul_darwin_posix *p, unsigned index, uint64_t *value)
+{
+    if (p->emulator->arch != XXEMUL_ARCH_X86) return get(p, p->emulator->arm.sp, 4, value);
+    *value = (uint32_t)p->emulator->arm.gpr[index];
+    return 1;
+}
+
 int xxemul_darwin_posix_dispatch(xxemul_darwin_posix *p, const char *name, xxemul_status *status)
 {
     uint64_t a, b, c, d, result = 0;
@@ -910,7 +921,7 @@ int xxemul_darwin_posix_dispatch(xxemul_darwin_posix *p, const char *name, xxemu
         struct guest_file *file;
         if (!descriptor_valid(p, a)) BAD(EBADF, UINT64_MAX);
         file = &p->files[a];
-        if ((b == 2u || b == 4u) && !get(p, p->emulator->arm.sp, 4, &value)) BAD(EFAULT, UINT64_MAX);
+        if ((b == 2u || b == 4u) && !variadic_argument(p, 2u, &value)) BAD(EFAULT, UINT64_MAX);
         if (b == 1u) result = file->descriptor_flags;                    /* F_GETFD */
         else if (b == 2u) file->descriptor_flags = (unsigned)value & 1u; /* F_SETFD: host CLOEXEC remains enforced */
         else if (b == 3u) {                                              /* F_GETFL */
@@ -1317,7 +1328,7 @@ int xxemul_darwin_posix_dispatch(xxemul_darwin_posix *p, const char *name, xxemu
         if (requested & 0x8u) flags |= O_APPEND;
         if (requested & 0x200u) {
             flags |= O_CREAT;
-            if (!get(p, p->emulator->arm.sp, 4, &mode)) BAD(EFAULT, UINT64_MAX);
+            if (!variadic_argument(p, IS("_openat") ? 3u : 2u, &mode)) BAD(EFAULT, UINT64_MAX);
         }
         if (requested & 0x400u) flags |= O_TRUNC;
         if (requested & 0x800u) flags |= O_EXCL;
@@ -2408,7 +2419,11 @@ finished:
 enum darwin_console_error {
     DARWIN_CONSOLE_EIO = 5,
     DARWIN_CONSOLE_EBADF = 9,
+    DARWIN_CONSOLE_ENOMEM = 12,
     DARWIN_CONSOLE_EFAULT = 14,
+    DARWIN_CONSOLE_EINVAL = 22,
+    DARWIN_CONSOLE_ENOTTY = 25,
+    DARWIN_CONSOLE_ERANGE = 34,
     DARWIN_CONSOLE_ENOSYS = 78,
     DARWIN_CONSOLE_EOVERFLOW = 84
 };
@@ -2449,6 +2464,14 @@ static const unsigned char *console_guest_bytes(const xxemul *emulator, uint64_t
     if (relative > emulator->region_size || size > emulator->region_size - relative) return NULL;
     if (available) *available = emulator->region_size - (size_t)relative;
     return emulator->region_data + (size_t)relative;
+}
+
+static const char *console_text(const xxemul_darwin_posix *p, uint64_t address)
+{
+    size_t available = 0;
+    const unsigned char *text = console_guest_bytes(p->emulator, address, 1, &available);
+    if (available > GUEST_STRING_MAX) available = GUEST_STRING_MAX;
+    return text && memchr(text, '\0', available) ? (const char *)text : NULL;
 }
 
 static int64_t console_write(xxemul_darwin_posix *p, int descriptor, const void *bytes, size_t size)
@@ -2511,13 +2534,13 @@ xxemul_darwin_posix *xxemul_darwin_posix_create(xxemul *emulator, uint64_t runti
 {
     xxemul_darwin_posix *p;
     unsigned descriptor;
-    (void)allocate;
-    (void)allocate_context;
     if (!emulator || !workdir || !darwin_directory(workdir)) return NULL;
     p = calloc(1, sizeof(*p));
     if (!p) return NULL;
     p->emulator = emulator;
     p->errno_address = errno_address;
+    p->allocate = allocate;
+    p->allocate_context = allocate_context;
     for (descriptor = 0; descriptor < 3; ++descriptor) {
         uint64_t stream = runtime_base + 0x1100u + descriptor * 0x100u;
         unsigned flags = descriptor == 0 ? 4u | 0x20u : 8u;
@@ -2536,7 +2559,9 @@ xxemul_darwin_posix *xxemul_darwin_posix_create(xxemul *emulator, uint64_t runti
 
 int xxemul_darwin_posix_supports(const char *name)
 {
-    static const char *const names[] = {"_read", "_write", "_close", "_puts", "_fputs", "_fflush", "_open", "_openat", "_fopen"};
+    static const char *const names[] = {"_read", "_write", "_close", "_puts", "_fputs", "_fflush", "_open", "_openat", "_fopen",
+                                        "_fgets", "_getc", "_fgetc", "_getchar", "_fread", "_fwrite", "_putc", "_fputc", "_putchar", "_feof", "_ferror", "_clearerr",
+                                        "_fileno", "_fclose", "_setvbuf", "_isatty", "_strcspn", "_strdup", "_strtol"};
     size_t index;
     if (!name) return 0;
     for (index = 0; index < sizeof(names) / sizeof(*names); ++index)
@@ -2574,6 +2599,103 @@ int xxemul_darwin_posix_dispatch(xxemul_darwin_posix *p, const char *name, xxemu
                  (newline && xxemul_darwin_posix_write_stream(p, stream, "\n", 1) < 0)) result = UINT64_MAX;
     } else if (!strcmp(name, "_fflush")) {
         if (registers[0] && xxemul_darwin_posix_flush_stream(p, registers[0]) != 0) result = UINT64_MAX;
+    } else if (!strcmp(name, "_fgets") || !strcmp(name, "_getc") || !strcmp(name, "_fgetc") || !strcmp(name, "_getchar") || !strcmp(name, "_fread")) {
+        const uint64_t address = registers[0], item = registers[1];
+        const int line = !strcmp(name, "_fgets"), block = !strcmp(name, "_fread");
+        const uint64_t stream = line ? registers[2] : block ? registers[3] : !strcmp(name, "_getchar") ? p->streams[0] : registers[0];
+        uint64_t wanted = 1;
+        if (line) wanted = (int32_t)item > 0 ? (uint64_t)(int32_t)item - 1u : 0;
+        if (block) {
+            if (item && registers[2] > INT64_MAX / item) error = DARWIN_CONSOLE_EOVERFLOW;
+            wanted = item * registers[2];
+        }
+        if (!error && (console_stream(p, stream) != 0)) error = DARWIN_CONSOLE_EBADF;
+        else if (!error && (line || block) && wanted && !console_guest_bytes(p->emulator, address, wanted + (unsigned)line, NULL)) error = DARWIN_CONSOLE_EFAULT;
+        if (error) p->stream_error[0] = 1;
+        else if (wanted) {
+            unsigned char bytes[1024];
+            size_t got;
+            do {
+                uint64_t left = wanted - p->read_progress;
+                *status = xxemul_console_read(p->emulator, bytes, left < sizeof(bytes) ? (size_t)left : sizeof(bytes), "\n", 0,
+                                              xxemul_console_interactive(p->emulator) ? console_echo : NULL, p, &got);
+                if (*status != XXEMUL_STATUS_OK) return 1; /* the call is repeated and goes on from read_progress */
+                if (!got) p->stream_end[0] = 1;
+                else if (line || block) (void)xxemul_write_memory(p->emulator, address + p->read_progress, bytes, got);
+                p->read_progress += got;
+            } while (got && p->read_progress < wanted && !(line && bytes[got - 1u] == '\n'));
+            result = p->read_progress;
+            p->read_progress = 0;
+            if (line) {
+                (void)xxemul_store_integer(p->emulator, address + result, 1, 0);
+                result = result ? address : 0;
+            } else if (block) result /= item;
+            else result = got ? bytes[0] : UINT32_MAX;
+        } else if (line && (int32_t)item == 1) {
+            (void)xxemul_store_integer(p->emulator, address, 1, 0);
+            result = address;
+        }
+        if (error && (line || block)) {
+            console_error(p, error);
+            error = 0;
+        }
+    } else if (!strcmp(name, "_putc") || !strcmp(name, "_fputc") || !strcmp(name, "_putchar")) {
+        const unsigned char byte = (unsigned char)registers[0];
+        const uint64_t stream = !strcmp(name, "_putchar") ? p->streams[1] : registers[1];
+        result = xxemul_darwin_posix_write_stream(p, stream, &byte, 1) == 1 ? byte : UINT32_MAX;
+    } else if (!strcmp(name, "_fwrite")) {
+        const uint64_t item = registers[1], count = registers[2];
+        const unsigned char *bytes;
+        if (item && count > INT64_MAX / item) error = DARWIN_CONSOLE_EOVERFLOW;
+        else if (item && count) {
+            bytes = console_guest_bytes(p->emulator, registers[0], item * count, NULL);
+            if (!bytes) error = DARWIN_CONSOLE_EFAULT;
+            else if (xxemul_darwin_posix_write_stream(p, registers[3], bytes, (size_t)(item * count)) >= 0) result = count;
+        }
+        if (error) {
+            console_error(p, error);
+            error = 0;
+        }
+    } else if (!strcmp(name, "_feof") || !strcmp(name, "_ferror") || !strcmp(name, "_clearerr") || !strcmp(name, "_fileno") || !strcmp(name, "_fclose") ||
+               !strcmp(name, "_setvbuf")) {
+        const int descriptor = console_stream(p, registers[0]);
+        if (descriptor < 0) error = DARWIN_CONSOLE_EBADF;
+        else if (!strcmp(name, "_feof")) result = p->stream_end[descriptor];
+        else if (!strcmp(name, "_ferror")) result = p->stream_error[descriptor];
+        else if (!strcmp(name, "_clearerr")) p->stream_end[descriptor] = p->stream_error[descriptor] = 0;
+        else if (!strcmp(name, "_fileno")) result = (uint64_t)descriptor;
+        else if (!strcmp(name, "_fclose")) p->open[descriptor] = 0;
+    } else if (!strcmp(name, "_isatty")) {
+        if (!console_descriptor(p, registers[0])) {
+            console_error(p, DARWIN_CONSOLE_EBADF);
+        } else if (xxemul_console_interactive(p->emulator)) result = 1;
+        else console_error(p, DARWIN_CONSOLE_ENOTTY);
+    } else if (!strcmp(name, "_strcspn") || !strcmp(name, "_strdup") || !strcmp(name, "_strtol")) {
+        const char *text = console_text(p, registers[0]), *other = !strcmp(name, "_strcspn") ? console_text(p, registers[1]) : "";
+        if (!text || !other) {
+            *status = XXEMUL_STATUS_ADDRESS_FAULT;
+            return 1;
+        }
+        if (!strcmp(name, "_strcspn")) result = strcspn(text, other);
+        else if (!strcmp(name, "_strdup")) {
+            const size_t size = strlen(text) + 1u;
+            result = p->allocate ? p->allocate(p->allocate_context, size) : 0;
+            if (!result) console_error(p, DARWIN_CONSOLE_ENOMEM);
+            else (void)xxemul_write_memory(p->emulator, result, text, size);
+        } else {
+            char *stop = (char *)text;
+            const int base = (int32_t)registers[2];
+            if (base < 0 || base == 1 || base > 36) console_error(p, DARWIN_CONSOLE_EINVAL);
+            else {
+                errno = 0;
+                result = (uint64_t)strtoll(text, &stop, base);
+                if (errno == ERANGE) console_error(p, DARWIN_CONSOLE_ERANGE);
+            }
+            if (registers[1] && xxemul_store_integer(p->emulator, registers[1], 8, registers[0] + (uint64_t)(stop - text)) != XXEMUL_STATUS_OK) {
+                *status = XXEMUL_STATUS_ADDRESS_FAULT;
+                return 1;
+            }
+        }
     } else error = DARWIN_CONSOLE_ENOSYS;
     if (error) {
         console_error(p, error);

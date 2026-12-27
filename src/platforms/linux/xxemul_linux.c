@@ -55,6 +55,11 @@ typedef struct linux_file {
     int comm_port;            /* -1 = not a serial device; else 0-based COM index. */
     int net_sock;             /* -1 = not a socket; else loopback socket id. */
     int kqueue;               /* a FreeBSD event queue */
+    int directory;            /* data holds the directory entries of guest_path */
+    int discard;              /* /dev/null */
+    int pipe;                 /* reads take from the front of data, writes append */
+    uint64_t inode_hash;
+    char guest_path[1024];
     uint8_t comm_termios[44]; /* struct termios blob, round-tripped by TCGETS/TCSETS. */
     int async;                /* O_ASYNC: deliver SIGIO to the owner on serial input. */
     int rx_idle;             /* edge detector: 1 while the receive queue is empty. */
@@ -160,6 +165,8 @@ struct xxemul_linux_process {
     linux_file files[LINUX_MAX_FDS];
     int fd_table[LINUX_MAX_FDS];
     linux_map maps[LINUX_MAX_MAPS];
+    int map_limit; /* all used entries are below it */
+    xxemul_linux_fast_memory *fast_memory;
     xxemul_linux_output_callback output;
     void *output_context;
     int syscall_stats_enabled;
@@ -172,6 +179,9 @@ struct xxemul_linux_process {
     char image_prefix[64];     /* guest path prefix, e.g. "/mnt/a" (no trailing slash) */
     char image_path[1024];     /* host path of the mounted image, for a save-state; empty when too long */
     xxemul_host_mounts mounts; /* host folders at "/mnt/x" */
+    char root[1024];           /* host folder that is "/" for a FreeBSD program, or empty */
+    char cwd[1024];            /* its current folder once it changed it (xxemul_freebsd_files.inc) */
+    uint64_t interpreter;      /* where its dynamic linker is mapped, or 0 */
     int exec_successor;        /* created from an execve image (xxemul_linux_create_image) */
     /* Signal handling, enough for SIGIO async serial notification (amd64). */
     struct {
@@ -422,7 +432,7 @@ static int linux_file_save(linux_file *file)
     if (!file->dirty || file->host_path[0] == '\0') return 1;
     io = xx_io_file_open(file->host_path, "wb");
     if (io == NULL) return 0;
-    if (xx_io_write(io, file->data, file->size) != (ssize_t)file->size) {
+    if (file->size && xx_io_write(io, file->data, file->size) != (ssize_t)file->size) {
         xx_io_close(io);
         return 0;
     }
@@ -436,11 +446,28 @@ static linux_map *linux_find_map(xxemul_linux_process *process, uint64_t address
     int index;
     linux_map *best = NULL;
     if (!process->map_generation) return NULL; /* nothing was ever mapped: every access comes here */
-    for (index = 0; index < LINUX_MAX_MAPS; ++index) {
+    for (index = 0; index < process->map_limit; ++index) {
         linux_map *map = &process->maps[index];
         if (map->used && address >= map->base && address - map->base < map->size && (best == NULL || map->generation > best->generation)) best = map;
     }
     return best;
+}
+
+static void linux_forget_fast_memory(xxemul_linux_process *process)
+{
+    size_t index;
+    if (process->fast_memory == NULL) return;
+    memset(process->fast_memory, 0, sizeof(*process->fast_memory));
+    for (index = 0; index < XXEMUL_LINUX_FAST_PAGES; ++index) process->fast_memory->page[index].tag = 1u; /* no page starts there */
+}
+
+xxemul_linux_fast_memory *xxemul_linux_fast_memory_get(xxemul_linux_process *process)
+{
+    if (process->fast_memory == NULL) {
+        process->fast_memory = (xxemul_linux_fast_memory *)malloc(sizeof(*process->fast_memory));
+        linux_forget_fast_memory(process);
+    }
+    return process->fast_memory;
 }
 
 /* The addresses around address, up to 4 GB of them, that the same mapping (or
@@ -460,7 +487,7 @@ int xxemul_linux_fast_range(xxemul_linux_process *process, uint64_t address, uin
     }
     if (address < *low || address >= *high) return 0;
     if (process->map_generation) {
-        for (index = 0; index < LINUX_MAX_MAPS; ++index) {
+        for (index = 0; index < process->map_limit; ++index) {
             const linux_map *map = &process->maps[index];
             if (!map->used || map == best) continue;
             if (address < map->base) {
@@ -711,6 +738,7 @@ static int linux_initial_stack(xxemul_linux_process *process, int argc, const ch
     aux_values[2] = phnum;
     aux_values[3] = LINUX_PAGE;
     aux_values[6] = entry;
+    if (process->interpreter) aux_values[4] = process->interpreter; /* AT_BASE */
     if (hwcap) aux_values[5] = UINT32_C(0x6e0d6); /* half, Thumb, fast multiply, VFP, EDSP, VFPv3, VFPv3-D16, TLS, IDIV */
     if (process->freebsd) {
         aux_values[11] = execfn_address; /* AT_EXECPATH */
@@ -818,7 +846,8 @@ static xxemul_linux_process *linux_new_process(xxemul *emulator, const char *gue
     process->syscall_stats_enabled = getenv("XXEMUL_LINUX_SYSCALL_STATS") != NULL;
 #endif
     if (!linux_copy_string(process->self_path, sizeof(process->self_path), guest_executable_path) ||
-        !linux_copy_string(process->workdir, sizeof(process->workdir), working_directory))
+        !linux_copy_string(process->workdir, sizeof(process->workdir), working_directory) ||
+        (emulator->linux_root && !linux_copy_string(process->root, sizeof(process->root), emulator->linux_root)))
         goto failed;
     return process;
 failed:
@@ -835,6 +864,10 @@ static int elf_process_abi(xxemul_linux_process *process)
     size_t size = process->self_size;
     uint64_t phoff, count, entry_size, index;
     if (size < 52u || memcmp(image, "\177ELF", 4) || (image[4] != 1 && image[4] != 2)) return 0;
+    if (xxemul_elf_freebsd_dynamic(image, size)) {
+        process->freebsd = 1;
+        return 1;
+    }
     if (image[7] == 0 && !memcmp(image + 8, "FreeBSD", 7)) return 0;
     if (image[7] == 0 || image[7] == 3) return 1;
     if (image[7] == 97 && image[4] == 1 && image[5] == 1 && process->emulator->arch == XXEMUL_ARCH_ARM && !process->is_64) return 1; /* ELFOSABI_ARM */
@@ -864,12 +897,72 @@ static int elf_process_abi(xxemul_linux_process *process)
     return 1;
 }
 
+static int linux_host_path(xxemul_linux_process *process, const char *guest, char *host, size_t capacity);
+static int freebsd_host_path(const xxemul_linux_process *process, const char *guest, char *host, size_t capacity);
+static uint64_t linux_mmap(xxemul_linux_process *process, uint64_t address, uint64_t length, uint64_t flags, int fd, uint64_t offset);
+
+/* Map the dynamic linker of a FreeBSD program and start in it. It maps and
+ * relocates the libraries and the program itself. */
+static int freebsd_map_interpreter(xxemul_linux_process *process)
+{
+    const char *name = "/libexec/ld-elf.so.1";
+    const int wide = process->is_64;
+    const unsigned width = wide ? 8u : 4u, entry_size = wide ? 56u : 32u;
+    char path[1024];
+    uint8_t *image;
+    size_t size = 0;
+    uint64_t table, count, i, end = 0, base, entry;
+    linux_map *map;
+    int ok = 0;
+    if (!process->freebsd || !xxemul_elf_freebsd_dynamic(process->self_data, process->self_size)) return 1;
+    if (!process->root[0] || !linux_host_path(process, name, path, sizeof(path))) return 0;
+    image = linux_read_file(path, &size);
+    if (image == NULL) return 0;
+    if (size < 64u || memcmp(image, process->self_data, 6u) || linux_load_value(process, image + 16, 2) != 3u ||
+        linux_load_value(process, image + 18, 2) != linux_load_value(process, process->self_data + 18, 2))
+        goto done;
+    table = linux_load_value(process, image + (wide ? 32 : 28), width);
+    count = linux_load_value(process, image + (wide ? 56 : 44), 2);
+    if (linux_load_value(process, image + (wide ? 54 : 42), 2) != entry_size || table > size || count > (size - table) / entry_size) goto done;
+    for (i = 0; i < count; ++i) {
+        const uint8_t *p = image + (size_t)table + (size_t)i * entry_size;
+        const uint64_t offset = linux_load_value(process, p + (wide ? 8 : 4), width), address = linux_load_value(process, p + (wide ? 16 : 8), width);
+        const uint64_t file_size = linux_load_value(process, p + (wide ? 32 : 16), width), memory = linux_load_value(process, p + (wide ? 40 : 20), width);
+        if (linux_load_value(process, p, 4) != 1u) continue;
+        if (offset > size || file_size > size - offset || file_size > memory || address > LINUX_MAX_FILE || memory > LINUX_MAX_FILE) goto done;
+        if (address + memory > end) end = address + memory;
+    }
+    base = linux_mmap(process, 0, end, 0x22u, -1, 0);
+    map = base >= (uint64_t)-(int64_t)4095 ? NULL : linux_find_map(process, base);
+    if (map == NULL) goto done;
+    for (i = 0; i < count; ++i) {
+        const uint8_t *p = image + (size_t)table + (size_t)i * entry_size;
+        if (linux_load_value(process, p, 4) != 1u) continue;
+        memcpy(map->data + (size_t)linux_load_value(process, p + (wide ? 16 : 8), width), image + (size_t)linux_load_value(process, p + (wide ? 8 : 4), width),
+               (size_t)linux_load_value(process, p + (wide ? 32 : 16), width));
+    }
+    process->interpreter = base;
+    entry = base + linux_load_value(process, image + 24, width);
+    if (process->emulator->arch == XXEMUL_ARCH_X86) process->emulator->x86.ip = entry;
+    else {
+        process->emulator->arm.pc = wide ? entry : entry & ~UINT64_C(1);
+        if (!wide) {
+            process->emulator->mode = (entry & 1u) ? XXEMUL_MODE_ARM_T32 : XXEMUL_MODE_ARM_A32;
+            process->emulator->arm.pstate = (process->emulator->arm.pstate & ~UINT32_C(0x20)) | ((entry & 1u) ? 0x20u : 0u);
+        }
+    }
+    ok = 1;
+done:
+    free(image);
+    return ok;
+}
+
 xxemul_linux_process *xxemul_linux_create(xxemul *emulator, const char *executable_path, const char *working_directory, int argc, const char *const *argv)
 {
     xxemul_linux_process *process = linux_new_process(emulator, executable_path, working_directory);
     if (process == NULL) return NULL;
     process->self_data = linux_read_file(executable_path, &process->self_size);
-    if (process->self_data == NULL || !elf_process_abi(process) || !linux_initial_stack(process, argc, argv, 0, NULL)) goto failed;
+    if (process->self_data == NULL || !elf_process_abi(process) || !freebsd_map_interpreter(process) || !linux_initial_stack(process, argc, argv, 0, NULL)) goto failed;
     return process;
 failed:
     xxemul_linux_destroy(process);
@@ -888,7 +981,7 @@ xxemul_linux_process *xxemul_linux_create_image(xxemul *emulator, const uint8_t 
     memcpy(process->self_data, image, image_size);
     process->self_size = image_size;
     process->exec_successor = 1;
-    if (!elf_process_abi(process) || !linux_initial_stack(process, argc, argv, envc, envp)) goto failed;
+    if (!elf_process_abi(process) || !freebsd_map_interpreter(process) || !linux_initial_stack(process, argc, argv, envc, envp)) goto failed;
     return process;
 failed:
     xxemul_linux_destroy(process);
@@ -927,6 +1020,7 @@ void xxemul_linux_destroy(xxemul_linux_process *process)
     for (index = 0; index < LINUX_MAX_MAPS; ++index) free(process->maps[index].data);
     for (index = 0; index < (int)process->exec_argc; ++index) free(process->exec_argv[index]);
     for (index = 0; index < (int)process->exec_envc; ++index) free(process->exec_envp[index]);
+    free(process->fast_memory);
     free(process->exec_owned_image);
     free(process->self_data);
     if (process->image) xxemul_fat_close(process->image);
@@ -965,6 +1059,21 @@ xxemul_status xxemul_linux_mount_directory(xxemul *emulator, const char *prefix,
     if (!emulator || !emulator->linux_process || !prefix || prefix[0] != '/' || !prefix[1]) return XXEMUL_STATUS_INVALID_ARGUMENT;
     if (emulator->linux_process->image && strcmp(emulator->linux_process->image_prefix, prefix) == 0) return XXEMUL_STATUS_INVALID_ARGUMENT;
     return xxemul_host_mounts_add(&emulator->linux_process->mounts, prefix, host_directory) ? XXEMUL_STATUS_OK : XXEMUL_STATUS_INVALID_ARGUMENT;
+}
+
+xxemul_status xxemul_linux_set_root(xxemul *emulator, const char *host_directory)
+{
+    char *copy;
+    size_t length;
+    if (emulator == NULL || host_directory == NULL || !*host_directory || emulator->linux_process) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    length = strlen(host_directory) + 1u;
+    if (length > sizeof(((xxemul_linux_process *)0)->root)) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    copy = (char *)malloc(length);
+    if (copy == NULL) return XXEMUL_STATUS_OUT_OF_MEMORY;
+    memcpy(copy, host_directory, length);
+    free(emulator->linux_root);
+    emulator->linux_root = copy;
+    return XXEMUL_STATUS_OK;
 }
 
 int xxemul_linux_copy_mounts(xxemul_linux_process *process, const xxemul_linux_process *previous)
@@ -1149,7 +1258,9 @@ static int linux_host_path(xxemul_linux_process *process, const char *guest, cha
     size_t root_size = strlen(process->workdir);
     size_t name_size;
     const char *relative = NULL;
-    const char *mounted = xxemul_host_mounts_unix(&process->mounts, guest, &relative);
+    const char *mounted;
+    if (process->freebsd) return freebsd_host_path(process, guest, host, capacity);
+    mounted = xxemul_host_mounts_unix(&process->mounts, guest, &relative);
     /* A missing file resolves too (mode 1): the caller decides whether to create it. */
     if (mounted) return xxemul_host_resolve(mounted, relative, host, capacity, 1) == 0u;
     if (name[0] == '.' && name[1] == '/') name += 2;
@@ -1332,6 +1443,8 @@ static uint64_t linux_file_write(xxemul_linux_process *process, int fd, uint64_t
     linux_file *file = linux_fd(process, fd);
     uint8_t *buffer;
     if (file == NULL || !file->open) return linux_error(LINUX_EBADF);
+    if (file->discard) return count;
+    if (file->pipe) offset = file->size;
     if (!file->writable) return linux_error(LINUX_EACCES);
     if (count > LINUX_MAX_FILE || offset > LINUX_MAX_FILE || count > LINUX_MAX_FILE - offset) return linux_error(LINUX_EFBIG);
     if (count == 0) return 0;
@@ -1349,7 +1462,7 @@ static uint64_t linux_file_write(xxemul_linux_process *process, int fd, uint64_t
     linux_sync_file_maps(process, fd, offset, (size_t)count);
     free(buffer);
     file->dirty = file->host_path[0] != '\0';
-    if (advance) file->offset = offset + count;
+    if (advance && !file->pipe) file->offset = offset + count;
     return count;
 }
 
@@ -1490,6 +1603,8 @@ static uint64_t linux_read(xxemul_linux_process *process, int fd, uint64_t addre
         free(bytes);
         return got < 0 ? linux_error((int)-got) : (uint64_t)got;
     }
+    if (file->directory) return linux_error(21); /* EISDIR */
+    if (file->pipe && file->offset >= file->size) return file->refs > 1 ? linux_error(11) : 0; /* EAGAIN while the other end is open */
     if (file->offset >= file->size) return 0;
     available = file->size - (size_t)file->offset;
     if (count < available) available = (size_t)count;
@@ -2216,6 +2331,8 @@ static uint64_t linux_mmap(xxemul_linux_process *process, uint64_t address, uint
     map->shared = file != NULL && (flags & 1u) != 0u;
     map->generation = ++process->map_generation;
     map->used = 1;
+    if (index >= process->map_limit) process->map_limit = index + 1;
+    linux_forget_fast_memory(process);
     if (file != NULL && offset < file->size) {
         size_t available = file->size - (size_t)offset;
         if (available > (size_t)size) available = (size_t)size;
@@ -2236,6 +2353,7 @@ static uint64_t linux_munmap(xxemul_linux_process *process, uint64_t address, ui
             memset(map, 0, sizeof(*map));
         }
     }
+    linux_forget_fast_memory(process);
     return 0;
 }
 
@@ -2823,6 +2941,11 @@ static uint64_t linux_dispatch_arm32(xxemul_linux_process *process, uint32_t num
         case 338:
         case 369:
         case 0xf0002: return 0; /* cacheflush: instruction memory is coherent */
+        case 0xf0005: /* set_tls: TPIDRURO, which the program only reads */
+            process->emulator->arm_thread_pointer = (uint32_t)a;
+            process->emulator->arm_thread_pointer_valid = 1u;
+            return 0;
+        case 0xf0006: return process->emulator->arm_thread_pointer_valid ? (uint32_t)process->emulator->arm_thread_pointer : 0; /* get_tls */
         case 181: {
             /* EABI aligns a 64-bit syscall argument to an even register pair. */
             uint64_t offset = linux_arg(process, 4) | linux_arg(process, 5) << 32;
@@ -2957,7 +3080,6 @@ static uint64_t linux_dispatch_mips32(xxemul_linux_process *process, uint32_t nu
         case 194:
         case 195:
         case 252:
-        case 283:
         case 309:
         case 338: return 0;
         case 90: return linux_mips_mmap(process, 0);
@@ -2987,6 +3109,7 @@ static uint64_t linux_dispatch_mips32(xxemul_linux_process *process, uint32_t nu
         case 214: return linux_stat(process, a, b);
         case 215: return linux_fstat(process, (int)a, b);
         case 246: service = 1; break;
+        case 283: process->emulator->mips_thread_pointer = (uint32_t)a; return 0; /* set_thread_area */
         case 263: return linux_guest_store(process, b, 4, 0) && linux_guest_store(process, b + 4, 4, 0) ? 0 : linux_error(LINUX_EFAULT);
         case 288: service = 295; break;
         case 293: return linux_dispatch_amd64(process, 262);
@@ -3053,6 +3176,7 @@ static uint64_t linux_dispatch_mips64(xxemul_linux_process *process, uint32_t nu
         case 105:
         case 106: return 0;
         case 222: service = 228; break;
+        case 242: process->emulator->mips_thread_pointer = linux_arg(process, 0); return 0; /* set_thread_area */
         case 247: service = 257; break;
         case 252: service = 262; break;
         case 257: service = 267; break;
@@ -3280,7 +3404,10 @@ static uint64_t freebsd_dispatch(xxemul_linux_process *process, uint32_t number)
         case 118: count = 5; break; /* getsockopt(s, level, name, val, avalsize) */
         default: {
             int extra = freebsd_extra_count(process, number);
-            if (extra < 0) return linux_error(LINUX_ENOSYS);
+            if (extra < 0) {
+                if (process->syscall_stats_enabled) fprintf(stderr, "freebsd: system call %u is not there\n", number);
+                return linux_error(LINUX_ENOSYS);
+            }
             count = (unsigned)extra;
             break;
         }
@@ -3305,10 +3432,10 @@ static uint64_t freebsd_dispatch(xxemul_linux_process *process, uint32_t number)
         case 3: return linux_read(process, (int)(int32_t)args[0], args[1], args[2]);
         case 4: return linux_write(process, (int)(int32_t)args[0], args[1], args[2]);
         case 5:
-            return freebsd_open(process, args[0], args[1]);
+            return freebsd_open(process, (uint32_t)-100, args[0], args[1]);
         case 6: return linux_close(process, (int)(int32_t)args[0]);
         case 54: return freebsd_ioctl(process, (int)(int32_t)args[0], args[1], args[2]);
-        case 92: return linux_fcntl(process, (int)(int32_t)args[0], args[1], args[2]);
+        case 92: return freebsd_fcntl(process, (int)(int32_t)args[0], args[1], args[2]);
         case 416: return freebsd_sigaction(process, args[0], args[1], args[2]);
         case 417: return arm ? freebsd_sigreturn_arm(process, args[0]) : process->is_64 ? freebsd_rt_sigreturn(process, args[0]) : freebsd_sigreturn32(process, args[0]);
         case 20: return 1000;
@@ -3352,6 +3479,14 @@ static uint64_t linux_dispatch_ppc(xxemul_linux_process *process, uint32_t numbe
         case 20: case 64: case 207: return 1000; /* getpid, getppid, gettid */
         case 24: case 47: case 49: case 50: return 0; /* uid/gid */
         case 146: return linux_writev(process, (int)linux_arg(process, 0), linux_arg(process, 1), linux_arg(process, 2));
+        default: break;
+    }
+    if (process->emulator->arch != XXEMUL_ARCH_PPC) return linux_error(LINUX_ENOSYS); /* SPARC's numbers part here */
+    switch (number) {
+        case 5: case 19: case 45: case 85: case 91: case 125: case 140: case 174: case 192: /* files and memory: i386's numbers */
+            return linux_dispatch_i386(process, number);
+        case 90: return linux_mmap(process, linux_arg(process, 0), linux_arg(process, 1), linux_arg(process, 3), (int)(int32_t)linux_arg(process, 4), linux_arg(process, 5));
+        case 232: return 1000; /* set_tid_address */
         default: return linux_error(LINUX_ENOSYS);
     }
 }

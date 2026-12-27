@@ -63,6 +63,9 @@ enum darwin_call {
     CALL_ARCHIVE_RETURN,
     CALL_ZLIB,
     CALL_BZIP2,
+    CALL_INITIALIZER_RETURN,
+    CALL_ATEXIT,
+    CALL_ATEXIT_RETURN,
     CALL_UNSUPPORTED
 };
 
@@ -105,6 +108,17 @@ struct xxemul_darwin {
     uint64_t getopt_next, getopt_argv;
     unsigned getopt_first, getopt_last, getopt_index, getopt_argc;
     int getopt_finished;
+    uint64_t initializers[256], main_entry;
+    unsigned initializer_count, initializer_next;
+    struct {
+        uint64_t function, argument;
+    } atexits[256];
+    unsigned atexit_count;
+    struct {
+        uint32_t gp, fp;
+        uint64_t overflow, save;
+        int in_registers;
+    } varargs; /* x86-64: see xxemul_darwin_x86.inc */
     char error[256];
 };
 
@@ -132,6 +146,8 @@ static int load(xxemul_darwin *process, uint64_t address, unsigned bytes, uint64
 {
     return xxemul_load_integer(process->emulator, address, (uint8_t)bytes, value) == XXEMUL_STATUS_OK;
 }
+
+#include "xxemul_darwin_x86.inc"
 
 static uint64_t allocate_guest(xxemul_darwin *process, uint64_t count)
 {
@@ -209,7 +225,7 @@ xxemul_darwin *xxemul_darwin_create(xxemul *emulator, uint64_t runtime_base, xxe
     uint64_t unsupported, xsputn, overflow, sync, widen;
     unsigned i;
     if (status != NULL) *status = XXEMUL_STATUS_INVALID_ARGUMENT;
-    if (emulator == NULL || emulator->arch != XXEMUL_ARCH_ARM || emulator->mode != XXEMUL_MODE_ARM_A64 || runtime_base < emulator->region_address ||
+    if (emulator == NULL || (emulator->mode != XXEMUL_MODE_ARM_A64 && emulator->mode != XXEMUL_MODE_X86_64) || runtime_base < emulator->region_address ||
         (runtime_base & 15u) != 0u || runtime_base - emulator->region_address > emulator->region_size ||
         DARWIN_ARENA_SIZE > emulator->region_size - (runtime_base - emulator->region_address))
         return NULL;
@@ -354,6 +370,8 @@ xxemul_status xxemul_darwin_resolve_import(xxemul_darwin *process, const char *n
                      {"_write", CALL_WRITE},
                      {"_exit", CALL_EXIT},
                      {"__exit", CALL_EXIT},
+                     {"_atexit", CALL_ATEXIT},
+                     {"___cxa_atexit", CALL_ATEXIT},
                      {"__ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE6sentryC1ERS3_", CALL_SENTRY_CTOR},
                      {"__ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE6sentryC2ERS3_", CALL_SENTRY_CTOR},
                      {"__ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE6sentryD1Ev", CALL_SENTRY_DTOR},
@@ -375,7 +393,23 @@ xxemul_status xxemul_darwin_resolve_import(xxemul_darwin *process, const char *n
                      {"__ZSt9terminatev", CALL_UNSUPPORTED},
                      {"_abort", CALL_UNSUPPORTED}};
     size_t i;
+    char plain[192];
     if (process == NULL || name == NULL || address == NULL) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (darwin_is_x86(process)) {
+        /* x86-64 names the variant of a function which arm64 has under its plain name. */
+        static const char *const variants[] = {"$INODE64", "$UNIX2003", "$NOCANCEL", "$1050"};
+        size_t length = strlen(name);
+        for (i = 0; i < sizeof(variants) / sizeof(variants[0]) && length < sizeof(plain);) {
+            size_t tail = strlen(variants[i]);
+            if (length > tail && memcmp(name + length - tail, variants[i], tail) == 0) {
+                length -= tail;
+                memmove(plain, name, length);
+                plain[length] = '\0';
+                name = plain;
+                i = 0;
+            } else ++i;
+        }
+    }
     if (strcmp(name, "__DefaultRuneLocale") == 0) {
         *address = process->base + 0x5000u;
         return XXEMUL_STATUS_OK;
@@ -472,6 +506,7 @@ xxemul_status xxemul_darwin_resolve_import(xxemul_darwin *process, const char *n
                                            "___toupper",
                                            "___tolower",
                                            "___chkstk_darwin",
+                                           "____chkstk_darwin",
                                            "_rand",
                                            "_srand",
                                            "_qsort",
@@ -513,6 +548,62 @@ xxemul_status xxemul_darwin_resolve_import(xxemul_darwin *process, const char *n
         *address = add_thunk(process, name, call);
         return *address != 0 ? XXEMUL_STATUS_OK : XXEMUL_STATUS_OUT_OF_MEMORY;
     }
+}
+
+/* A pointer to guest code, which an arm64e program may have signed. */
+static int darwin_code_pointer(xxemul_darwin *process, uint64_t *address)
+{
+    if (!guest_range(process, *address, 4u) &&
+        (darwin_is_x86(process) || xxemul_arm_auth_check(process->emulator, *address, 0, 0, address) != XXEMUL_STATUS_OK || !guest_range(process, *address, 4u)))
+        return 0;
+    return darwin_is_x86(process) || !(*address & 3u);
+}
+
+int xxemul_darwin_add_initializer(xxemul_darwin *process, uint64_t address)
+{
+    if (process == NULL || process->started || process->initializer_count == sizeof(process->initializers) / sizeof(process->initializers[0]) ||
+        !darwin_code_pointer(process, &address))
+        return 0;
+    process->initializers[process->initializer_count++] = address;
+    return 1;
+}
+
+/* Go on with the next initializer, or with main after the last one. */
+static xxemul_status darwin_next_initializer(xxemul_darwin *process)
+{
+    xxemul_arm_state *state = &process->emulator->arm;
+    state->gpr[0] = process->main_argc;
+    state->gpr[1] = process->main_argv;
+    state->gpr[2] = process->main_envp;
+    state->gpr[3] = process->main_apple;
+    if (process->initializer_next < process->initializer_count) {
+        state->pc = process->initializers[process->initializer_next++];
+        state->gpr[30] = add_thunk(process, "<Darwin initializer return>", CALL_INITIALIZER_RETURN);
+        if (!state->gpr[30]) return XXEMUL_STATUS_OUT_OF_MEMORY;
+    } else {
+        state->pc = process->main_entry;
+        state->gpr[30] = process->return_address;
+    }
+    process->redirect = 1;
+    return XXEMUL_STATUS_OK;
+}
+
+/* The functions for the end of the program, the latest first, and the end. */
+static xxemul_status darwin_finish(xxemul_darwin *process)
+{
+    xxemul_arm_state *state = &process->emulator->arm;
+    if (process->atexit_count) {
+        const unsigned n = --process->atexit_count;
+        state->gpr[0] = process->atexits[n].argument;
+        state->pc = process->atexits[n].function;
+        state->gpr[30] = add_thunk(process, "<Darwin atexit return>", CALL_ATEXIT_RETURN);
+        if (!state->gpr[30]) return XXEMUL_STATUS_OUT_OF_MEMORY;
+        process->redirect = 1;
+        return XXEMUL_STATUS_OK;
+    }
+    process->exited = 1;
+    process->emulator->halted = 1;
+    return XXEMUL_STATUS_HALTED;
 }
 
 xxemul_status xxemul_darwin_start(xxemul_darwin *process, const char *path, const char *workdir, int argc, const char *const *argv)
@@ -594,11 +685,11 @@ xxemul_status xxemul_darwin_start(xxemul_darwin *process, const char *path, cons
         process->main_apple = process->main_envp + 8u;
         process->emulator->arm.sp = stack;
     } else {
-        process->emulator->arm.gpr[0] = process->main_argc;
-        process->emulator->arm.gpr[1] = process->main_argv;
-        process->emulator->arm.gpr[2] = process->main_envp;
-        process->emulator->arm.gpr[3] = process->main_apple;
-        process->emulator->arm.gpr[30] = process->return_address;
+        if (darwin_is_x86(process)) process->emulator->arm.sp = process->emulator->x86.gpr[XXEMUL_X86_RSP] & ~UINT64_C(15);
+        process->main_entry = darwin_is_x86(process) ? process->emulator->x86.ip : process->emulator->arm.pc;
+        process->initializer_next = 0;
+        if (darwin_next_initializer(process) != XXEMUL_STATUS_OK || (darwin_is_x86(process) && !darwin_x86_leave(process))) goto failed;
+        process->redirect = 0;
     }
     process->emulator->arm.sp &= ~UINT64_C(15);
     process->started = 1;
@@ -925,8 +1016,9 @@ static xxemul_status qsort_next(xxemul_darwin *process, int returned)
 }
 
 /* Darwin ARM64 passes unnamed varargs in 8-byte stack slots. */
-static int next_vararg(xxemul_darwin *process, uint64_t *cursor, uint64_t *value)
+static int next_vararg(xxemul_darwin *process, uint64_t *cursor, int floating, uint64_t *value)
 {
+    if (darwin_is_x86(process)) return darwin_x86_next_vararg(process, floating, value);
     if (*cursor > UINT64_MAX - 8u || !load(process, *cursor, 8, value)) return 0;
     *cursor += 8u;
     return 1;
@@ -951,6 +1043,7 @@ static xxemul_status format_output(xxemul_darwin *process, const char *name)
     size_t used = 0;
     char *result;
     xxemul_status status = XXEMUL_STATUS_OK;
+    if (darwin_is_x86(process) && !darwin_x86_varargs(process, format_index + 1u, uses_va_list ? cursor : 0)) return XXEMUL_STATUS_ADDRESS_FAULT;
     if (allocated && !guest_range(process, destination, 8u)) return XXEMUL_STATUS_ADDRESS_FAULT;
     if (bounded && checked && capacity > state->gpr[3]) return darwin_error(process, XXEMUL_STATUS_ADDRESS_FAULT, "Checked snprintf limit exceeds destination size");
     format = guest_string(process, state->gpr[format_index]);
@@ -996,7 +1089,7 @@ static xxemul_status format_output(xxemul_darwin *process, const char *name)
         }
         flags[nf] = '\0';
         if (*format == '*') {
-            if (!next_vararg(process, &cursor, &value)) {
+            if (!next_vararg(process, &cursor, 0, &value)) {
                 status = XXEMUL_STATUS_ADDRESS_FAULT;
                 break;
             }
@@ -1014,7 +1107,7 @@ static xxemul_status format_output(xxemul_darwin *process, const char *name)
             ++format;
             precision = 0;
             if (*format == '*') {
-                if (!next_vararg(process, &cursor, &value)) {
+                if (!next_vararg(process, &cursor, 0, &value)) {
                     status = XXEMUL_STATUS_ADDRESS_FAULT;
                     break;
                 }
@@ -1046,7 +1139,7 @@ static xxemul_status format_output(xxemul_darwin *process, const char *name)
             status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             break;
         }
-        if (!next_vararg(process, &cursor, &value)) {
+        if (!next_vararg(process, &cursor, strchr("fFeEgGaA", conversion) != NULL, &value)) {
             status = XXEMUL_STATUS_ADDRESS_FAULT;
             break;
         }
@@ -1138,7 +1231,7 @@ static xxemul_status scan_input(xxemul_darwin *process)
     const char *begin = input;
     uint64_t cursor = state->sp;
     int assigned = 0, converted = 0, input_failure = 0;
-    if (input == NULL || format == NULL) return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (input == NULL || format == NULL || (darwin_is_x86(process) && !darwin_x86_varargs(process, 2u, 0))) return XXEMUL_STATUS_ADDRESS_FAULT;
     while (*format) {
         int suppress = 0, width = 0, long_value = 0;
         uint64_t target = 0;
@@ -1181,7 +1274,7 @@ static xxemul_status scan_input(xxemul_darwin *process)
             if (*format == 'l') ++format;
         }
         conversion = *format++;
-        if (!suppress && !next_vararg(process, &cursor, &target)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        if (!suppress && !next_vararg(process, &cursor, 0, &target)) return XXEMUL_STATUS_ADDRESS_FAULT;
         if (strchr("diuoxX", conversion) != NULL && conversion != 0) {
             char text[128], *end;
             size_t count = 0;
@@ -1245,7 +1338,7 @@ static xxemul_status call_libc(xxemul_darwin *process, const char *name)
         state->gpr[0] = process->base + 0x1400u;
         return XXEMUL_STATUS_OK;
     }
-    if (strcmp(name, "___chkstk_darwin") == 0) return XXEMUL_STATUS_OK;
+    if (strstr(name, "_chkstk_darwin") != NULL) return XXEMUL_STATUS_OK;
     if (strcmp(name, "_getenv") == 0) {
         state->gpr[0] = 0;
         return XXEMUL_STATUS_OK;
@@ -1518,8 +1611,7 @@ static xxemul_status call_libc(xxemul_darwin *process, const char *name)
         uint64_t comparator = d;
         if (b < 2u || c == 0) return XXEMUL_STATUS_OK;
         if (process->sort_depth == 8u || b > UINT64_MAX / c || !guest_range(process, a, b * c)) return XXEMUL_STATUS_ADDRESS_FAULT;
-        if (!guest_range(process, comparator, 4) && xxemul_arm_auth_check(process->emulator, d, 0, 0, &comparator) != XXEMUL_STATUS_OK)
-            return XXEMUL_STATUS_ADDRESS_FAULT;
+        if (!darwin_code_pointer(process, &comparator)) return XXEMUL_STATUS_ADDRESS_FAULT;
         n = process->sort_depth++;
         process->sorts[n].base = a;
         process->sorts[n].count = b;
@@ -1599,8 +1691,7 @@ static xxemul_status archive_callback(xxemul_darwin *process, int returned)
     if (xxemul_darwin_archive_take_callback(process->archive, &target, arguments, &count)) {
         if (count > 3u || (!returned && process->archive_callback_active))
             return darwin_error(process, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "Nested archive callbacks are unsupported");
-        if (!guest_range(process, target, 4u) && xxemul_arm_auth_check(process->emulator, target, 0, 0, &target) != XXEMUL_STATUS_OK) return XXEMUL_STATUS_ADDRESS_FAULT;
-        if ((target & 3u) || !guest_range(process, target, 4u)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        if (!darwin_code_pointer(process, &target)) return XXEMUL_STATUS_ADDRESS_FAULT;
         callback = add_thunk(process, "<Darwin archive callback return>", CALL_ARCHIVE_RETURN);
         if (!callback) return XXEMUL_STATUS_OUT_OF_MEMORY;
         if (!returned) {
@@ -1652,9 +1743,20 @@ static xxemul_status call_import(xxemul_darwin *process, const struct darwin_thu
         case CALL_RETURN:
         case CALL_EXIT:
             process->exit_code = (int)(uint32_t)a;
-            process->exited = 1;
-            process->emulator->halted = 1;
-            return XXEMUL_STATUS_HALTED;
+            if (strcmp(thunk->name, "__exit") == 0) process->atexit_count = 0;
+            return darwin_finish(process);
+        case CALL_ATEXIT_RETURN: return darwin_finish(process);
+        case CALL_INITIALIZER_RETURN: return darwin_next_initializer(process);
+        case CALL_ATEXIT: /* atexit(function), __cxa_atexit(function, argument, library) */
+            if (process->atexit_count == sizeof(process->atexits) / sizeof(process->atexits[0])) {
+                state->gpr[0] = UINT64_MAX;
+                return XXEMUL_STATUS_OK;
+            }
+            if (!darwin_code_pointer(process, &a)) return XXEMUL_STATUS_ADDRESS_FAULT;
+            process->atexits[process->atexit_count].function = a;
+            process->atexits[process->atexit_count++].argument = strcmp(thunk->name, "_atexit") == 0 ? 0 : b;
+            state->gpr[0] = 0;
+            return XXEMUL_STATUS_OK;
         case CALL_STRLEN:
             for (value = 0; value < DARWIN_MAX_STRING; ++value) {
                 uint64_t ch;
@@ -1707,8 +1809,10 @@ static xxemul_status call_import(xxemul_darwin *process, const struct darwin_thu
             uint64_t remaining = b, offset = 0;
             if (!guest_range(process, a, sizeof(object)) || b >= DARWIN_ARENA_SIZE) return XXEMUL_STATUS_ADDRESS_FAULT;
             if (b <= 22u) {
-                memset(object, (int)(unsigned char)c, (size_t)b);
-                object[23] = (unsigned char)b;
+                /* x86-64 keeps libc++'s first layout: the length in front, a flag for the long form in bit 0. */
+                memset(object + darwin_is_x86(process), (int)(unsigned char)c, (size_t)b);
+                if (darwin_is_x86(process)) object[0] = (unsigned char)(b << 1);
+                else object[23] = (unsigned char)b;
                 return xxemul_write_memory(process->emulator, a, object, sizeof(object));
             }
             data = allocate_guest(process, b + 1u);
@@ -1719,6 +1823,12 @@ static xxemul_status call_import(xxemul_darwin *process, const struct darwin_thu
                 if (xxemul_write_memory(process->emulator, data + offset, block, amount) != XXEMUL_STATUS_OK) return XXEMUL_STATUS_ADDRESS_FAULT;
                 remaining -= amount;
                 offset += amount;
+            }
+            if (darwin_is_x86(process)) {
+                uint64_t capacity = (b + 16u) & ~UINT64_C(15); /* the block has as much */
+                return store(process, data + b, 1, 0) && store(process, a, 8, capacity | 1u) && store(process, a + 8u, 8, b) && store(process, a + 16u, 8, data)
+                           ? XXEMUL_STATUS_OK
+                           : XXEMUL_STATUS_ADDRESS_FAULT;
             }
             if (!store(process, data + b, 1, 0) || !store(process, a, 8, data) || !store(process, a + 8u, 8, b) ||
                 !store(process, a + 16u, 8, (b + 1u) | (UINT64_C(1) << 63)))
@@ -1750,7 +1860,7 @@ int xxemul_darwin_fast_code(const xxemul_darwin *process, uint64_t pc, uint64_t 
     return 1;
 }
 
-int xxemul_darwin_try_step(xxemul_darwin *process, xxemul_step_info *info, xxemul_status *status)
+static int darwin_step(xxemul_darwin *process, xxemul_step_info *info, xxemul_status *status)
 {
     uint64_t pc;
     unsigned index;
@@ -1796,6 +1906,23 @@ int xxemul_darwin_try_step(xxemul_darwin *process, xxemul_step_info *info, xxemu
         info->next_address = state->pc;
         if (*status == XXEMUL_STATUS_OK || *status == XXEMUL_STATUS_HALTED) info->size = 4;
     }
+    return 1;
+}
+
+int xxemul_darwin_try_step(xxemul_darwin *process, xxemul_step_info *info, xxemul_status *status)
+{
+    uint64_t offset;
+    if (process == NULL || !process->started || status == NULL) return 0;
+    if (!darwin_is_x86(process)) return darwin_step(process, info, status);
+    offset = process->emulator->x86.ip - (process->base + DARWIN_THUNK_OFFSET); /* wraps below it */
+    if (offset >= process->thunk_count * 16u || (offset & 15u)) return 0;
+    if (!darwin_x86_enter(process, &process->thunks[(size_t)(offset / 16u)])) {
+        if (info != NULL) memset(info, 0, sizeof(*info));
+        *status = darwin_error(process, XXEMUL_STATUS_ADDRESS_FAULT, "The stack is outside guest memory");
+        return 1;
+    }
+    if (!darwin_step(process, info, status)) return 0;
+    if (*status == XXEMUL_STATUS_OK && !darwin_x86_leave(process)) *status = XXEMUL_STATUS_ADDRESS_FAULT;
     return 1;
 }
 

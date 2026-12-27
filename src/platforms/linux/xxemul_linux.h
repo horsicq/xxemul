@@ -29,6 +29,7 @@ void xxemul_linux_set_output(xxemul_linux_process *process, xxemul_linux_output_
  * The CPU still owns advancement of IP and the final HALTED step result. */
 xxemul_status xxemul_linux_dispatch(xxemul_linux_process *process);
 int xxemul_linux_memory_fault(xxemul_linux_process *process);
+int xxemul_elf_freebsd_dynamic(const uint8_t *image, size_t size); /* xxemul_elf.c */
 int xxemul_linux_has_exited(const xxemul_linux_process *process);
 int xxemul_linux_exit_code(const xxemul_linux_process *process);
 
@@ -52,6 +53,26 @@ const char *xxemul_linux_exec_environment(const xxemul_linux_process *process, s
 /* Call these before the original flat-region memory access. A return value
  * of 0 means the address is not in a Linux mmap; 1 means success; -1 means
  * a partial/invalid mapping. MAP_FIXED can intentionally cover the image. */
+/* Host addresses of guest memory that the fast paths have looked up. */
+#define XXEMUL_LINUX_FAST_MAPPINGS 16u
+#define XXEMUL_LINUX_FAST_PAGES 256u
+typedef struct xxemul_linux_fast_mapping {
+    uint64_t low, high;
+    uint8_t *data; /* of low */
+    int writable;
+} xxemul_linux_fast_mapping;
+typedef struct xxemul_linux_fast_page {
+    uint64_t tag; /* guest address, 1 for none */
+    uint8_t *data;
+    int writable;
+} xxemul_linux_fast_page;
+typedef struct xxemul_linux_fast_memory {
+    xxemul_linux_fast_mapping mapping[XXEMUL_LINUX_FAST_MAPPINGS];
+    unsigned next;
+    xxemul_linux_fast_page page[XXEMUL_LINUX_FAST_PAGES];
+} xxemul_linux_fast_memory;
+/* Emptied whenever a mapping appears or goes; NULL without memory for it. */
+xxemul_linux_fast_memory *xxemul_linux_fast_memory_get(xxemul_linux_process *process);
 int xxemul_linux_fast_range(xxemul_linux_process *process, uint64_t address, uint64_t *low, uint64_t *high, uint8_t **data, int *writable);
 int xxemul_linux_mapping_read(xxemul_linux_process *process, uint64_t address, void *buffer, size_t size);
 int xxemul_linux_mapping_write(xxemul_linux_process *process, uint64_t address, const void *buffer, size_t size);

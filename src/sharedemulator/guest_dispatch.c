@@ -93,6 +93,27 @@ static uint32_t rd_u32(const uint8_t *p)
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 
+/* Some toolchains leave the ABI byte of a FreeBSD program zero; the name of its
+ * dynamic linker still tells it from a Linux one. */
+static int freebsd_linker(FILE *f, const uint8_t *head)
+{
+    static const char name[] = "/libexec/ld-elf";
+    const int wide = head[4] == 2;
+    const uint32_t table = rd_u32(head + (wide ? 0x20 : 0x1c));
+    const uint32_t size = head[wide ? 0x36 : 0x2a] | (uint32_t)head[wide ? 0x37 : 0x2b] << 8;
+    const uint32_t count = head[wide ? 0x38 : 0x2c] | (uint32_t)head[wide ? 0x39 : 0x2d] << 8;
+    uint32_t i;
+    for (i = 0; i < count && i < 128u; ++i) {
+        uint8_t entry[32];
+        char text[sizeof(name)];
+        if (fseek(f, (long)(table + i * size), SEEK_SET) != 0 || fread(entry, 1, sizeof(entry), f) != sizeof(entry)) return 0;
+        if (rd_u32(entry) != 3u) continue; /* PT_INTERP */
+        return fseek(f, (long)rd_u32(entry + (wide ? 8 : 4)), SEEK_SET) == 0 &&
+               fread(text, 1, sizeof(text) - 1u, f) == sizeof(text) - 1u && !memcmp(text, name, sizeof(text) - 1u);
+    }
+    return 0;
+}
+
 /* Returns a static format-name string, or NULL when unrecognised. */
 static const char *sniff_format(const char *path)
 {
@@ -118,9 +139,9 @@ static const char *sniff_format(const char *path)
             }
         }
     } else if (got >= 8 && !memcmp(head, "\177ELF", 4)) {
-        /* EI_OSABI 9 (ELFOSABI_FREEBSD) routes to the FreeBSD backend;
-         * everything else is treated as Linux ELF. */
-        if (head[7] == 9 && (head[4] == 1 || head[4] == 2)) result = "elf-freebsd";
+        /* EI_OSABI 9 (ELFOSABI_FREEBSD) or FreeBSD's dynamic linker routes to the
+         * FreeBSD backend; everything else is treated as Linux ELF. */
+        if ((head[4] == 1 || head[4] == 2) && (head[7] == 9 || (got == sizeof(head) && head[7] == 0 && freebsd_linker(f, head)))) result = "elf-freebsd";
         else result = (head[4] == 2) ? "elf64" : "elf32";
     } else if (got >= 8 && !memcmp(head, "dex\n", 4)) {
         result = "dex";

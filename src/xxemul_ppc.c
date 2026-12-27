@@ -428,6 +428,35 @@ static xxemul_status execute_classic(xxemul *e, uint32_t word, uint64_t *next)
                     else result = (uint64_t)((int64_t)a / (int64_t)b);
                     break;
                 case 457: result = b ? a / b : 0; break;
+                case 52: case 116: case 20: case 84: { /* lbarx, lharx, lwarx, ldarx */
+                    const unsigned size = xo == 52 ? 1u : xo == 116 ? 2u : xo == 20 ? 4u : 8u;
+                    const uint64_t address = address_width(e, (ra ? a : 0) + b);
+                    xxemul_status status;
+                    if (size == 8u && !wide) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                    status = ppc_load(e, address, size, 0, &result);
+                    if (status != XXEMUL_STATUS_OK) return status;
+                    /* One machine runs at a time, so PowerPC shares the reservation with MIPS64. */
+                    e->mips64_reservation = address;
+                    e->mips64_reservation_size = size;
+                    e->mips64_reservation_valid = 1;
+                    record = 0;
+                    break;
+                }
+                case 694: case 726: case 150: case 214: { /* stbcx., sthcx., stwcx., stdcx. */
+                    const unsigned size = xo == 694 ? 1u : xo == 726 ? 2u : xo == 150 ? 4u : 8u;
+                    const uint64_t address = address_width(e, (ra ? a : 0) + b);
+                    const int held = e->mips64_reservation_valid && e->mips64_reservation == address && e->mips64_reservation_size == size;
+                    if (!record || (size == 8u && !wide)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                    if (held) {
+                        xxemul_status status = ppc_store(e, address, size, 0, s);
+                        if (status != XXEMUL_STATUS_OK) return status;
+                    }
+                    e->mips64_reservation_valid = 0;
+                    ppc_field(e, 0, (held ? 2u : 0u) | (r->xer >> 31 & 1u));
+                    return XXEMUL_STATUS_OK;
+                }
+                case 598: case 854: case 54: case 86: case 246: case 278: case 982:
+                    return XXEMUL_STATUS_OK; /* sync, eieio and the cache hints: memory is always in order */
                 case 28: dest = ra; result = s & b; break;
                 case 60: dest = ra; result = s & ~b; break;
                 case 444: dest = ra; result = s | b; break;

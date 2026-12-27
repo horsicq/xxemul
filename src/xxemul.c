@@ -410,6 +410,7 @@ void xxemul_destroy(xxemul *emulator)
     if (XXEMUL_ENABLE_WINDOWS) xxemul_windows_destroy(emulator->windows);
     if (XXEMUL_ENABLE_ELF) xxemul_elf_primary_destroy(emulator);
     if (XXEMUL_ENABLE_ELF) xxemul_linux_destroy(emulator->linux_process);
+    free(emulator->linux_root);
     if (XXEMUL_ENABLE_DARWIN) xxemul_darwin_destroy(emulator->darwin);
     if (XXEMUL_ENABLE_OS2) xxemul_os2_destroy(emulator->os2);
 #if XXEMUL_ENABLE_WIN16
@@ -1078,6 +1079,7 @@ xxemul *xxemul_create_exec_successor(xxemul *emulator, xxemul_status *status)
     if (path == NULL || *path == '\0') path = argc == 0u ? "upx" : argv[0];
     successor = xxemul_create_image(format, image, image_size, status);
     if (successor == NULL) goto done;
+    if (emulator->linux_root) (void)xxemul_linux_set_root(successor, emulator->linux_root);
     successor->linux_process = xxemul_linux_create_image(successor, image, image_size, path, xxemul_linux_working_directory(previous), (int)argc, argv, (int)envc, envp);
     if (successor->linux_process != NULL) {
         (void)xxemul_linux_copy_mounts(successor->linux_process, previous);
@@ -2008,6 +2010,10 @@ static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info)
         return status;
     }
 #if XXEMUL_ENABLE_X86
+    if (XXEMUL_ENABLE_DARWIN && emulator->arch == XXEMUL_ARCH_X86 && emulator->darwin != NULL && xxemul_darwin_try_step(emulator->darwin, info, &status)) {
+        if (status == XXEMUL_STATUS_HALTED) emulator->halted = 1;
+        return status;
+    }
     if (emulator->arch == XXEMUL_ARCH_X86) {
         uint64_t fault_ip;
         xxemul_x86_state before;

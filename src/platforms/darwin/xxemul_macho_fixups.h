@@ -8,7 +8,11 @@ typedef struct xxemul_macho_linkedit {
     uint32_t fixups_offset, fixups_size;
     uint32_t symbols_offset, symbols_count, strings_offset, strings_size;
     uint32_t dylib_count;
+    struct {
+        uint32_t offset, size;
+    } streams[4]; /* LC_DYLD_INFO: rebase, bind, weak bind, lazy bind */
     int has_fixups, has_symbols, has_old_fixups, has_initializers;
+    int has_special_initializers; /* thread-local ones and LC_ROUTINES: not supported */
 } xxemul_macho_linkedit;
 
 static uint16_t macho_u16(const uint8_t *p)
@@ -63,9 +67,15 @@ static xxemul_status macho_linkedit(const uint8_t *image, size_t size, int is64,
                 !macho_range(size, result->strings_offset, result->strings_size))
                 return XXEMUL_STATUS_INVALID_IMAGE;
         } else if (command == 0x22u || command == UINT32_C(0x80000022)) { /* LC_DYLD_INFO[_ONLY] */
-            if (length < 48) return XXEMUL_STATUS_INVALID_IMAGE;
-            if (macho_u32(image + offset + 12) || macho_u32(image + offset + 20) || macho_u32(image + offset + 28) || macho_u32(image + offset + 36))
+            unsigned stream;
+            if (length < 48 || result->has_old_fixups) return XXEMUL_STATUS_INVALID_IMAGE;
+            for (stream = 0; stream < 4u; ++stream) {
+                result->streams[stream].offset = macho_u32(image + offset + 8 + stream * 8u);
+                result->streams[stream].size = macho_u32(image + offset + 12 + stream * 8u);
+                if (!result->streams[stream].size) continue;
+                if (!macho_range(size, result->streams[stream].offset, result->streams[stream].size)) return XXEMUL_STATUS_INVALID_IMAGE;
                 result->has_old_fixups = 1;
+            }
         } else if (command == 0xcu || command == UINT32_C(0x80000018) || command == UINT32_C(0x8000001f) || command == UINT32_C(0x80000023)) {
             ++result->dylib_count;
         } else if (command == 0x19u && is64) { /* LC_SEGMENT_64 */
@@ -77,11 +87,12 @@ static xxemul_status macho_linkedit(const uint8_t *image, size_t size, int is64,
                 const uint8_t *record = image + offset + 72u + (size_t)section * 80u;
                 uint32_t kind = macho_u32(record + 64u) & 0xffu;
                 /* Constructors, TLS constructors, compact constructor offsets. */
-                if (macho_u64(record + 40u) && (kind == 9u || kind == 0x15u || kind == 0x16u)) result->has_initializers = 1;
+                if (macho_u64(record + 40u) && (kind == 9u || kind == 0x16u)) result->has_initializers = 1;
+                if (macho_u64(record + 40u) && kind == 0x15u) result->has_special_initializers = 1;
             }
         } else if (command == 0x1au) { /* LC_ROUTINES_64 */
             if (length < 72u) return XXEMUL_STATUS_INVALID_IMAGE;
-            if (macho_u64(image + offset + 8u)) result->has_initializers = 1;
+            if (macho_u64(image + offset + 8u)) result->has_special_initializers = 1;
         }
         offset += length;
     }
@@ -146,6 +157,20 @@ static int macho_rebase_target(const xx_macho *macho, uint64_t value, int64_t sl
     return 0;
 }
 
+/* The address of an imported name: the program's own definition or a runtime service. */
+static xxemul_status macho_import_address(xxemul *emulator, const uint8_t *image, const xxemul_macho_linkedit *linkedit, const xx_macho *macho, const char *name,
+                                          int ordinal, int64_t slide, uint64_t *value)
+{
+    int found = 0;
+    xxemul_status status = XXEMUL_STATUS_OK;
+    if (ordinal < -3 || (ordinal > 0 && (uint32_t)ordinal > linkedit->dylib_count)) return XXEMUL_STATUS_INVALID_IMAGE;
+    if (ordinal <= 0) status = macho_defined_symbol(image, linkedit, macho, name, value, &found);
+    if (status != XXEMUL_STATUS_OK) return status;
+    if (found) return macho_add_signed(*value, slide, value);
+    if (ordinal == 0 || ordinal == -1) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    return xxemul_darwin_resolve_import(emulator->darwin, name, value);
+}
+
 static xxemul_status macho_chained_imports(xxemul *emulator, const uint8_t *image, const xxemul_macho_linkedit *linkedit, const xx_macho *macho, const uint8_t *data,
                                            size_t size, int64_t slide, uint64_t **out_values, uint32_t *out_count)
 {
@@ -167,7 +192,7 @@ static xxemul_status macho_chained_imports(xxemul *emulator, const uint8_t *imag
     for (i = 0; i < count; ++i) {
         const uint8_t *record = data + imports_offset + (size_t)i * item_size;
         uint64_t name_offset, raw = macho_u32(record);
-        int ordinal, found = 0;
+        int ordinal;
         int64_t addend = 0;
         const char *name;
         if (format == 3u) {
@@ -203,20 +228,8 @@ static xxemul_status macho_chained_imports(xxemul *emulator, const uint8_t *imag
             status = XXEMUL_STATUS_INVALID_IMAGE;
             break;
         }
-        if (ordinal <= 0) status = macho_defined_symbol(image, linkedit, macho, name, &values[i], &found);
+        status = macho_import_address(emulator, image, linkedit, macho, name, ordinal, slide, &values[i]);
         if (status != XXEMUL_STATUS_OK) break;
-        if (found) {
-            status = macho_add_signed(values[i], slide, &values[i]);
-            if (status != XXEMUL_STATUS_OK) break;
-        }
-        if (!found) {
-            if (ordinal == 0 || ordinal == -1) {
-                status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
-                break;
-            }
-            status = xxemul_darwin_resolve_import(emulator->darwin, name, &values[i]);
-            if (status != XXEMUL_STATUS_OK) break;
-        }
         status = macho_add_signed(values[i], addend, &values[i]);
         if (status != XXEMUL_STATUS_OK) break;
     }

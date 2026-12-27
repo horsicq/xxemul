@@ -84,6 +84,11 @@ static int mz_header_offset(xx_io_device *file, uint32_t minimum, uint32_t *offs
 #endif
 
 #if defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD)
+#ifdef CX_NATIVE_FREEBSD
+#define DYNAMIC_REFUSED "'%s' is dynamically linked and needs %s. Name the folder with the FreeBSD system files for this processor: --root DIR"
+#else
+#define DYNAMIC_REFUSED "'%s' is dynamically linked and needs %s. Only statically linked programs can run"
+#endif
 /* The dynamic linker a little-endian ELF program asks for (PT_INTERP), if any. */
 static int elf_interpreter(const char *path, char *name, size_t size)
 {
@@ -222,6 +227,14 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
         return NULL;
     }
     xxemul_image_format format = detect_format(file);
+#if defined(CX_NATIVE_FREEBSD)
+    if (!format) { /* the linker of some toolchains leaves the ABI byte zero */
+        char linker[128];
+        uint8_t id[5];
+        if (elf_interpreter(options->path, linker, sizeof(linker)) && !strncmp(linker, "/libexec/ld-elf", 15) && xx_io_read_at(file, 0, id, sizeof(id)))
+            format = id[4] == 2 ? XXEMUL_IMAGE_ELF64 : XXEMUL_IMAGE_ELF32;
+    }
+#endif
     xx_io_close(file);
     const char *name = format_name(format);
     if (!name) {
@@ -230,7 +243,7 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
         {
             char linker[128];
             if (elf_interpreter(options->path, linker, sizeof(linker)))
-                snprintf(error, error_size, "'%s' is dynamically linked and needs %s. Only statically linked programs can run", options->path, linker[0] ? linker : "a dynamic linker");
+                snprintf(error, error_size, DYNAMIC_REFUSED, options->path, linker[0] ? linker : "a dynamic linker");
         }
 #endif
         return NULL;
@@ -322,6 +335,9 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
         xxemul_get_current_address(machine->emulator, &machine->image_entry);
 #endif
     status = xxemul_set_output_callback(machine->emulator, output, context);
+#ifdef CX_NATIVE_FREEBSD
+    if (status == XXEMUL_STATUS_OK && options->system_root && options->system_root[0]) status = xxemul_linux_set_root(machine->emulator, options->system_root);
+#endif
     if (status == XXEMUL_STATUS_OK) {
         status = xxemul_start_process(machine->emulator, format, options->path, workdir, argc, argv);
     }
@@ -443,7 +459,7 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
         {
             char linker[128];
             if (elf_interpreter(options->path, linker, sizeof(linker)))
-                snprintf(error, error_size, "'%s' is dynamically linked and needs %s. Only statically linked programs can run", options->path, linker[0] ? linker : "a dynamic linker");
+                snprintf(error, error_size, DYNAMIC_REFUSED, options->path, linker[0] ? linker : "a dynamic linker");
         }
 #endif
         guest_close(machine);

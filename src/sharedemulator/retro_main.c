@@ -135,6 +135,9 @@ static void usage(void)
     puts("  --win16-profile PROFILE  Report win31 (default) or win95 Windows and DOS versions");
 #else
     puts("  --workdir DIR     Map this host directory as the guest working directory");
+#if defined(CX_NATIVE_FREEBSD) || defined(CX_RETRO_UNIVERSAL)
+    puts("  --root DIR        Folder with the FreeBSD system files (libexec, lib, ...), for dynamically linked programs");
+#endif
 #endif
 #ifdef CX_RETRO_CPM
     puts("  --format FORMAT   cpm, 8080, or z80");
@@ -495,6 +498,9 @@ static int start(int argc, const char *const *argv)
 #endif
         if (index == argc) goto invalid;
         if (strcmp(argument, "--workdir") == 0) options.guest.workdir = argv[index++];
+#if defined(CX_NATIVE_FREEBSD) || defined(CX_RETRO_UNIVERSAL)
+        else if (strcmp(argument, "--root") == 0) options.guest.system_root = argv[index++];
+#endif
         else if (strcmp(argument, "--format") == 0) options.guest.format = argv[index++];
         else if (strcmp(argument, "--script") == 0) {
             if (options.script_path || !argv[index][0]) goto invalid;

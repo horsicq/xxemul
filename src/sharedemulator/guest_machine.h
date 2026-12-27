@@ -78,6 +78,9 @@ typedef struct guest_machine guest_machine;
 typedef struct guest_options {
     const char *path;
     const char *workdir;
+#if defined(CX_NATIVE_FREEBSD) || defined(CX_RETRO_UNIVERSAL)
+    const char *system_root; /* folder with FreeBSD's libexec/ld-elf.so.1 and lib, for dynamically linked programs */
+#endif
     const char *format;
     int enable_display;
     int argc;

@@ -70,7 +70,7 @@
  *   audio                       host PCM output queue of the PC speaker
  *   m68k_labels                 debug labels derived from the input image
  *   elf_primary, elf_names,     ELF loader graph and symbol-name table, derived
- *   elf_images
+ *   elf_images, linux_root
  *                               from the image; the loader's run cursor is in "LNX "
  *   pending_windows_drives      folders requested before the Windows process exists
  *   dos_ems, dos_xms            expanded/extended memory; their content is "EMS "
@@ -104,6 +104,7 @@
     X(elf_primary) \
     X(elf_names) \
     X(elf_images) \
+    X(linux_root) \
     X(pending_windows_drives) \
     X(dos_ems) \
     X(dos_xms) \

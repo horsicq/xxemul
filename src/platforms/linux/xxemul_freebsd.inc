@@ -653,7 +653,7 @@ static const freebsd_sysctl_name freebsd_sysctls[] = {
     {"kern.argmax", {1, 8}}, {"kern.hostname", {1, 10}}, {"kern.osreldate", {1, 24}}, {"kern.maxfilesperproc", {1, 27}},
     {"kern.usrstack", {1, 33}}, {"kern.arandom", {1, 37}}, {"hw.machine", {6, 1}}, {"hw.model", {6, 2}}, {"hw.ncpu", {6, 3}},
     {"hw.byteorder", {6, 4}}, {"hw.physmem", {6, 5}}, {"hw.pagesize", {6, 7}}, {"hw.machine_arch", {6, 11}}, {"hw.realmem", {6, 12}},
-    {"kern.smp.cpus", {1, 1000}}, {"kern.smp.maxcpus", {1, 1001}}, {"hw.pagesizes", {6, 1000}}, {"kern.ipc.somaxconn", {1, 32, 3}},
+    {"kern.smp.cpus", {1, 1000}}, {"kern.smp.maxcpus", {1, 1001}}, {"hw.pagesizes", {6, 1000}}, {"hw.availpages", {6, 1001}}, {"kern.ipc.somaxconn", {1, 32, 3}},
     {"vm.overcommit", {2, 1000}}};
 
 static uint64_t freebsd_sysctl(xxemul_linux_process *process, const int32_t *id, uint64_t count, uint64_t old, uint64_t old_size,
@@ -699,6 +699,7 @@ static uint64_t freebsd_sysctl(xxemul_linux_process *process, const int32_t *id,
     else if (BSD_KEY(6, 4)) length = 4u, number = 1234u;
     else if (BSD_KEY(6, 5) || BSD_KEY(6, 12)) length = width, number = UINT32_C(0x40000000);
     else if (BSD_KEY(6, 7)) length = 4u, number = LINUX_PAGE;
+    else if (BSD_KEY(6, 1001)) length = width, number = UINT32_C(0x40000000) / LINUX_PAGE;
     else if (BSD_KEY(6, 1000)) length = 2u * width, number = LINUX_PAGE;
     else if (BSD_KEY(2, 1000)) length = 4u, number = 0;
     else return linux_error(LINUX_ENOENT);
@@ -723,14 +724,24 @@ static uint64_t freebsd_sysctl(xxemul_linux_process *process, const int32_t *id,
 /* ---- files, memory and thread memory ------------------------------------ */
 
 /* struct stat with 64-bit inodes (FreeBSD 12). */
-static uint64_t freebsd_stat(xxemul_linux_process *process, uint64_t address, uint64_t size, unsigned mode)
+static uint64_t freebsd_path_hash(const char *path)
+{
+    uint64_t hash = UINT64_C(0xcbf29ce484222325);
+    for (; *path; ++path) hash = (hash ^ (*path == '\\' ? '/' : (uint8_t)*path)) * UINT64_C(0x100000001b3);
+    return hash;
+}
+static uint64_t freebsd_inode(const char *path) /* the dynamic linker tells files apart by it */
+{
+    return (freebsd_path_hash(path) & UINT32_MAX) + 2u;
+}
+static uint64_t freebsd_stat(xxemul_linux_process *process, uint64_t address, uint64_t size, unsigned mode, uint64_t inode)
 {
     uint8_t data[224];
     int i386 = !process->is_64 && process->emulator->arch == XXEMUL_ARCH_X86;
     unsigned at = i386 ? 96u : 112u;
     memset(data, 0, sizeof(data));
     linux_put_value(process, data, 0, 1, 8);
-    linux_put_value(process, data, 8, 1, 8);
+    linux_put_value(process, data, 8, inode, 8);
     linux_put_value(process, data, 16, 1, 8);
     linux_put_value(process, data, 24, mode, 2);
     linux_put_value(process, data, at, size, 8);
@@ -742,25 +753,12 @@ static uint64_t freebsd_stat(xxemul_linux_process *process, uint64_t address, ui
 static uint64_t freebsd_fstat(xxemul_linux_process *process, int fd, uint64_t address)
 {
     linux_file *file = linux_fd(process, fd);
-    if (linux_stdio(process, fd) >= 0) return freebsd_stat(process, address, 0, 0020620u); /* a terminal */
+    if (linux_stdio(process, fd) >= 0) return freebsd_stat(process, address, 0, 0020620u, 1u); /* a terminal */
     if (file == NULL || !file->open) return linux_error(LINUX_EBADF);
-    return freebsd_stat(process, address, file->size, file->comm_port >= 0 ? 0020620u : file->net_sock >= 0 ? 0140666u : file->kqueue ? 0010600u : 0100644u);
+    return freebsd_stat(process, address, file->size, file->comm_port >= 0 ? 0020620u : file->net_sock >= 0 ? 0140666u : file->kqueue || file->pipe ? 0010600u : file->directory ? 0040755u : file->discard ? 0020666u : 0100755u, freebsd_inode(file->host_path));
 }
 
-static uint64_t freebsd_open(xxemul_linux_process *process, uint64_t address, uint64_t guest_flags)
-{
-    char path[1024];
-    uint64_t flags = guest_flags & 3u;
-    if (!linux_guest_string(process, address, path, sizeof(path))) return linux_error(LINUX_EFAULT);
-    /* Known and without an effect here: NONBLOCK, SYNC, NOFOLLOW, EXCL, NOCTTY, DIRECT, DIRECTORY, CLOEXEC. */
-    if ((guest_flags & ~UINT64_C(0x139f8f)) || (guest_flags & 3u) == 3u) return linux_error(LINUX_EINVAL);
-    if (guest_flags & 0x200u) flags |= 0x40u;
-    if (guest_flags & 0x400u) flags |= 0x200u;
-    if (guest_flags & 0x8u) flags |= 0x400u;
-    flags = linux_open(process, path, flags, 0);
-    /* A path outside the folders the guest may see does not exist for it. */
-    return flags == linux_error(LINUX_EPERM) && !(guest_flags & 0x200u) ? linux_error(LINUX_ENOENT) : flags;
-}
+#include "xxemul_freebsd_files.inc"
 
 static uint64_t freebsd_mmap(xxemul_linux_process *process, const uint64_t *args, uint64_t offset)
 {
@@ -785,6 +783,23 @@ static uint64_t freebsd_mmap(xxemul_linux_process *process, const uint64_t *args
                 memset(data + (size_t)(args[0] - low), 0, (size_t)size);
                 return args[0];
             }
+        }
+    }
+    if (!anonymous && (kind & 0x10u) && (kind & 2u) && args[1] <= LINUX_MAX_FILE && !(args[0] & (LINUX_PAGE - 1u))) {
+        /* The dynamic linker reserves a range for a library and maps the parts of the file over it. */
+        uint64_t low, high, size = linux_align_up(args[1], LINUX_PAGE);
+        uint8_t *data;
+        int writable;
+        const linux_file *file = linux_fd(process, (int)(int32_t)args[4]);
+        const linux_map *map = linux_find_map(process, args[0]);
+        if (file != NULL && file->open && map != NULL && !map->shared && size && xxemul_linux_fast_range(process, args[0], &low, &high, &data, &writable) &&
+            size <= high - args[0]) {
+            size_t available = offset < file->size ? file->size - (size_t)offset : 0u;
+            if (available > size) available = (size_t)size;
+            data += (size_t)(args[0] - low);
+            if (available) memcpy(data, file->data + offset, available);
+            memset(data + available, 0, (size_t)size - available);
+            return args[0];
         }
     }
     if (!(kind & 0x10u) && align) {
@@ -844,8 +859,17 @@ static int freebsd_extra_count(const xxemul_linux_process *process, uint32_t num
     int wide = process->is_64, arm32 = !wide && process->emulator->arch == XXEMUL_ARCH_ARM;
     switch (number) {
         case 24: case 25: case 39: case 43: case 47: case 89: case 253: case 331: case 362: return 0;
+        case 10: case 12: case 13: case 95: case 124: case 137: return number == 124 ? 2 : 1;
+        case 15: case 117: case 128: case 136: case 542: case 546: case 555: case 556: return 2;
+        case 191: case 192: case 206: case 138: case 513: return 2;
+        case 16: case 123: case 496: case 503: case 557: return 3;
+        case 490: case 501: case 547: case 554: return 4;
+        case 491: return 5;
+        case 347: case 348: case 349: case 350: case 351: case 352: case 353: case 354: case 355: case 356: case 357: case 358:
+        case 371: case 372: case 373: case 412: case 413: case 414: case 437: case 438: case 439: return 0;
+        case 569: return 6;
         case 41: case 60: case 431: case 432: case 442: case 443: case 509: return 1;
-        case 33: case 37: case 53: case 90: case 116: case 165: case 194: case 195: case 203: case 204: case 232: case 234: case 240: case 433:
+        case 33: case 376: case 37: case 53: case 90: case 116: case 165: case 194: case 195: case 203: case 204: case 232: case 234: case 240: case 433:
         case 455: case 464: case 551: return 2;
         case 58: case 65: case 75: case 120: case 250: case 340: case 466: case 563: case 575: return 3;
         case 326: return 2;
@@ -859,6 +883,27 @@ static int freebsd_extra_count(const xxemul_linux_process *process, uint32_t num
     }
 }
 
+/* fcntl with FreeBSD's numbers. */
+static uint64_t freebsd_fcntl(xxemul_linux_process *process, int fd, uint64_t command, uint64_t argument)
+{
+    const int standard = linux_stdio(process, fd);
+    int i;
+    if (fd < 0 || fd >= LINUX_MAX_FDS || process->fd_table[fd] < 0) return linux_error(LINUX_EBADF);
+    switch (command) {
+        case 0: case 17: /* DUPFD, DUPFD_CLOEXEC: the lowest free number from the argument on */
+            if (argument >= LINUX_MAX_FDS) return linux_error(LINUX_EINVAL);
+            for (i = (int)argument; i < LINUX_MAX_FDS; ++i)
+                if (process->fd_table[i] < 0) return linux_dup(process, fd, i, 2, 0);
+            return linux_error(LINUX_EMFILE);
+        case 10: case 18: return linux_dup(process, fd, (int)(int32_t)argument, 2, 0); /* DUP2FD */
+        case 3: return standard >= 0 ? 2u : linux_fcntl(process, fd, command, argument);
+        case 7: case 8: case 9: return 0; /* locks: nobody else is there */
+        case 11: return linux_guest_store(process, argument + 20u, 2u, 2u) ? 0 : linux_error(LINUX_EFAULT); /* GETLK: F_UNLCK */
+        case 12: case 13: case 15: case 16: return 0;
+        default: return linux_fcntl(process, fd, command, argument);
+    }
+}
+
 static uint64_t freebsd_extra(xxemul_linux_process *process, uint32_t number, const uint64_t *args)
 {
     freebsd_thread *self = freebsd_self(process), *thread;
@@ -868,6 +913,7 @@ static uint64_t freebsd_extra(xxemul_linux_process *process, uint32_t number, co
     char path[1024];
     int fd = (int)(int32_t)args[0], got;
     linux_file *file;
+    if (freebsd_path_call(process, number, args, &value)) return value;
     switch (number) {
         case 24: case 25: case 43: case 47: return 1000; /* uid, euid, egid, gid */
         case 39: return 999;                             /* getppid */
@@ -884,27 +930,42 @@ static uint64_t freebsd_extra(xxemul_linux_process *process, uint32_t number, co
             if (number == 575 && (args[2] & 4u)) return 0; /* only marks them close-on-exec */
             for (i = (uint32_t)args[0]; i <= value && i < LINUX_MAX_FDS; ++i) (void)linux_close(process, (int)i);
             return 0;
-        case 33: case 489:                               /* access, faccessat */
-            if (!linux_guest_string(process, args[number == 489], path, sizeof(path))) return linux_error(LINUX_EFAULT);
-            return linux_host_size(process, path, &size) ? 0 : linux_error(LINUX_ENOENT);
         case 58: case 500: {                             /* readlink, readlinkat */
             const uint64_t *a = args + (number == 500);
             if (!linux_guest_string(process, a[0], path, sizeof(path))) return linux_error(LINUX_EFAULT);
-            if (strcmp(path, "/proc/curproc/file") != 0) return linux_host_size(process, path, &size) ? linux_error(LINUX_EINVAL) : linux_error(LINUX_ENOENT);
+            if (strcmp(path, "/proc/curproc/file") != 0) return linux_error(LINUX_EINVAL);
             size = strlen(process->self_path);
             if (a[2] < size) size = a[2];
             return linux_guest_write(process, a[1], process->self_path, (size_t)size) ? size : linux_error(LINUX_EFAULT);
         }
         case 326:                                        /* __getcwd: the working folder is the root of the guest */
-            if (args[1] < 2u) return linux_error(LINUX_EINVAL);
-            return linux_guest_write(process, args[0], "/", 2u) ? 0 : linux_error(LINUX_EFAULT);
-        case 499: return freebsd_open(process, args[1], args[2]);
+            size = process->cwd[0] == '/' && strncmp(process->cwd, "//w", 3) ? strlen(process->cwd) + 1u : 2u;
+            if (args[1] < size) return linux_error(args[1] ? 34 : LINUX_EINVAL); /* ERANGE */
+            return linux_guest_write(process, args[0], size > 2u ? process->cwd : "/", (size_t)size) ? 0 : linux_error(LINUX_EFAULT);
+        case 499: return freebsd_open(process, args[0], args[1], args[2]);
+        case 347: case 348: case 349: case 350: case 351: case 352: case 353: case 354: /* access lists */
+        case 355: case 356: case 357: case 358: case 371: case 372: case 373: case 412: case 413: case 414: case 437: case 438: case 439: /* extended attributes */
+            return linux_error(95);                      /* EOPNOTSUPP */
+        case 554: return freebsd_getdirentries(process, fd, args[1], args[2], args[3]);
+        case 556: return freebsd_statfs(process, args[1]);
+        case 557: return !args[0] ? 1 : args[1] < 2344u ? 0 : freebsd_statfs(process, args[0]) ? linux_error(LINUX_EFAULT) : 1; /* getfsstat */
+        case 192: return linux_stdio(process, fd) >= 0 || linux_fd(process, fd) != NULL ? freebsd_path_limit(args[1]) : linux_error(LINUX_EBADF);
+        case 95: case 123: case 124: case 206: case 546:           /* fsync, fchown, fchmod, futimens */
+            return linux_stdio(process, fd) >= 0 || linux_fd(process, fd) != NULL ? 0 : linux_error(LINUX_EBADF);
+        case 117: {                                      /* getrusage: nothing is counted */
+            uint8_t none[144] = {0};
+            return linux_guest_write(process, args[1], none, process->is_64 ? 144u : arm32 ? 88u : 72u) ? 0 : linux_error(LINUX_EFAULT);
+        }
+        case 542:                                        /* pipe2: one buffer, two descriptors */
+            value = linux_open(process, "", 0, 1);
+            file = linux_fd(process, (int)value);
+            if (file == NULL) return value;
+            file->pipe = 1;
+            size = linux_dup(process, (int)value, -1, 0, 0);
+            if (size > UINT32_MAX) { (void)linux_close(process, (int)value); return size; }
+            return linux_guest_store(process, args[0], 4u, value) && linux_guest_store(process, args[0] + 4u, 4u, size) ? 0 : linux_error(LINUX_EFAULT);
+        case 569: return linux_error(LINUX_EINVAL);      /* copy_file_range: programs then read and write */
         case 551: return freebsd_fstat(process, fd, args[1]);
-        case 552:                                        /* fstatat */
-            if (!linux_guest_string(process, args[1], path, sizeof(path))) return linux_error(LINUX_EFAULT);
-            if (path[0] == '\0' && (args[3] & 0x4000u)) return freebsd_fstat(process, fd, args[2]);
-            if (!strcmp(path, "/") || !strcmp(path, ".")) return freebsd_stat(process, args[2], 4096u, 0040755u);
-            return linux_host_size(process, path, &size) ? freebsd_stat(process, args[2], size, 0100755u) : linux_error(LINUX_ENOENT);
         case 120: return linux_readv(process, fd, args[1], args[2]);
         case 475: case 476:                              /* pread, pwrite */
             value = process->is_64 ? args[3] : arm32 ? args[4] | args[5] << 32 : args[3] | args[4] << 32;

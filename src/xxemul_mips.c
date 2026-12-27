@@ -492,7 +492,13 @@ xxemul_status xxemul_mips_step(xxemul *e, xxemul_step_info *info)
             } else if (fn == 32u && sa == 2u) r.gpr[rd] = ((b & 0x00ff00ffu) << 8) | ((b & 0xff00ff00u) >> 8);
             else if (fn == 32u && sa == 16u) r.gpr[rd] = (uint32_t)(int32_t)(int8_t)b;
             else if (fn == 32u && sa == 24u) r.gpr[rd] = (uint32_t)(int32_t)(int16_t)b;
-            else return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            else if (fn == 59u && !rs && !sa && e->linux_process) { /* rdhwr: what Linux lets a program read */
+                if (rd == 29u) r.gpr[rt] = (uint32_t)e->mips_thread_pointer;
+                else if (rd == 0u) r.gpr[rt] = 0u;       /* the processor's number */
+                else if (rd == 1u) r.gpr[rt] = 32u;      /* the step of synci */
+                else if (rd == 3u) r.gpr[rt] = 1u;       /* cycles for a tick of the counter */
+                else return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            } else return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             break;
         case 32:
         case 33:

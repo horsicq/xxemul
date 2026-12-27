@@ -99,6 +99,71 @@ static int riscv_entry_backed(const uint8_t *code, uint64_t available)
     return available >= 2u && ((code[0] & 3u) != 3u || available >= 4u);
 }
 
+/* The FreeBSD dynamic linker's path in PT_INTERP: such a program is mapped as it
+ * is, and the linker (xxemul_linux.c maps that) relocates it in the guest. */
+int xxemul_elf_freebsd_dynamic(const uint8_t *image, size_t size)
+{
+    const int wide = size > 64u && image[4] == 2u;
+    uint64_t table, i, count;
+    if (size < 64u || memcmp(image, "\177ELF", 4) || image[5] != 1u || (image[4] != 1u && image[4] != 2u) || (image[7] != 9u && image[7] != 0u) ||
+        (image[16] != 2u && image[16] != 3u) || image[17])
+        return 0;
+    table = shared_word(image + (wide ? 32 : 28), wide ? 8 : 4, 0);
+    count = shared_word(image + (wide ? 56 : 44), 2, 0);
+    if (shared_word(image + (wide ? 54 : 42), 2, 0) != (wide ? 56u : 32u) || table > size || count > (size - table) / (wide ? 56u : 32u)) return 0;
+    for (i = 0; i < count; ++i) {
+        const uint8_t *p = image + (size_t)table + (size_t)i * (wide ? 56u : 32u);
+        uint64_t offset = shared_word(p + (wide ? 8 : 4), wide ? 8 : 4, 0), length = shared_word(p + (wide ? 32 : 16), wide ? 8 : 4, 0);
+        if (shared_word(p, 4, 0) != 3u || offset > size || length > size - offset || length < 2u || image[offset + length - 1u]) continue;
+        return !strcmp((const char *)image + (size_t)offset, "/libexec/ld-elf.so.1") || !strcmp((const char *)image + (size_t)offset, "/libexec/ld-elf32.so.1");
+    }
+    return 0;
+}
+
+static xxemul *elf_map_dynamic(const uint8_t *image, size_t size, const char *path, xxemul_status *status)
+{
+    const int wide = image[4] == 2u;
+    const unsigned width = wide ? 8u : 4u, entry_size = wide ? 56u : 32u;
+    const uint64_t table = shared_word(image + (wide ? 32 : 28), width, 0), count = shared_word(image + (wide ? 56 : 44), 2, 0);
+    uint64_t entry = shared_word(image + 24, width, 0), low = UINT64_MAX, high = 0, bias = 0, i;
+    xxemul_arch arch;
+    xxemul_mode mode;
+    xxemul *emulator;
+    int pass;
+    *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    if (!xxemul_elf_machine_mode((uint16_t)shared_word(image + 18, 2, 0), wide ? XXEMUL_IMAGE_ELF64 : XXEMUL_IMAGE_ELF32, &entry, &arch, &mode) ||
+        (arch != XXEMUL_ARCH_X86 && arch != XXEMUL_ARCH_ARM))
+        return NULL;
+    *status = XXEMUL_STATUS_INVALID_IMAGE;
+    emulator = NULL;
+    for (pass = 0; pass < 2; ++pass) {
+        for (i = 0; i < count; ++i) {
+            const uint8_t *p = image + (size_t)table + (size_t)i * entry_size;
+            const uint64_t offset = shared_word(p + (wide ? 8 : 4), width, 0), address = shared_word(p + (wide ? 16 : 8), width, 0);
+            const uint64_t file_size = shared_word(p + (wide ? 32 : 16), width, 0), memory = shared_word(p + (wide ? 40 : 20), width, 0);
+            if (shared_word(p, 4, 0) != 1u || !memory) continue;
+            if (file_size > memory || offset > size || file_size > size - offset || address > (UINT64_C(1) << 46) || memory > (UINT64_C(1) << 46)) goto invalid;
+            if (pass) xx_mem_copy(emulator->region_data + (size_t)(address - low), image + (size_t)offset, (size_t)file_size);
+            else {
+                if (address < low) low = address;
+                if (address + memory > high) high = address + memory;
+            }
+        }
+        if (pass) break;
+        if (high <= low) goto invalid;
+        low &= ~UINT64_C(0xfff);
+        if (image[16] == 3u) bias = (wide ? UINT64_C(0x200000) : UINT64_C(0x400000)) - (low < 0x200000u ? 0u : low);
+        emulator = xxemul_image_allocate(arch, mode, low + bias, high - low, entry + bias, 1, status);
+        if (emulator == NULL) return NULL;
+    }
+    elf_record_image(emulator, path, low + bias, high + bias, entry + bias);
+    *status = XXEMUL_STATUS_OK;
+    return emulator;
+invalid:
+    xxemul_destroy(emulator);
+    return NULL;
+}
+
 xxemul *xxemul_load_elf(xxemul_image_format format, const uint8_t *image, size_t image_size, xx_io_device *io, uint64_t image_base, const char *path, xxemul_status *status)
 {
     xx_elf elf;
@@ -114,6 +179,11 @@ xxemul *xxemul_load_elf(xxemul_image_format format, const uint8_t *image, size_t
     int entry_mapped = 0, needs_libraries = 0;
 
     xx_elf_init(&elf, io, 0);
+    if (xxemul_elf_freebsd_dynamic(image, image_size)) {
+        emulator = image_base ? NULL : elf_map_dynamic(image, image_size, path, status);
+        if (image_base) *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+        goto done;
+    }
     *status = XXEMUL_STATUS_INVALID_IMAGE;
     /* Runtime loading of ET_DYN is governed by its program/dynamic tables.
      * Packed objects can retain an out-of-file section table that the full

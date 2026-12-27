@@ -7,6 +7,7 @@
 
 #include <limits.h>
 #include <string.h>
+#include "xxemul_mips64_fp.h"
 
 /* Standard fixed-width MIPS64r2 integer execution. This has an independent
  * register/branch state; MIPS32's public layout and execution stay intact. */
@@ -169,6 +170,12 @@ xxemul_status xxemul_mips64_step(xxemul *e, xxemul_step_info *info)
 #else
                     return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
 #endif
+                case 1: /* movf, movt */
+                    if ((e->mips_fcc >> (rt >> 2) & 1u) == (rt & 1u)) r.gpr[rd] = a;
+                    break;
+                case 52: /* teq: a trap ends the program, as a fault does */
+                    if (a == b) return XXEMUL_STATUS_ADDRESS_FAULT;
+                    break;
                 case 13:
                     r.pc = next;
                     e->mips64 = r;
@@ -357,7 +364,13 @@ xxemul_status xxemul_mips64_step(xxemul *e, xxemul_step_info *info)
             else if (fn == 36u && sa == 2u) r.gpr[rd] = ((b & UINT64_C(0x00ff00ff00ff00ff)) << 8u) | ((b & UINT64_C(0xff00ff00ff00ff00)) >> 8u);
             else if (fn == 36u && sa == 5u)
                 r.gpr[rd] = ((b & UINT64_C(0xffff)) << 48u) | ((b & UINT64_C(0xffff0000)) << 16u) | ((b >> 16u) & UINT64_C(0xffff0000)) | (b >> 48u);
-            else return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            else if (fn == 59u && !rs && !sa && e->linux_process) { /* rdhwr: what Linux lets a program read */
+                if (rd == 29u) r.gpr[rt] = e->mips_thread_pointer;
+                else if (rd == 0u) r.gpr[rt] = 0u;       /* the processor's number */
+                else if (rd == 1u) r.gpr[rt] = 32u;      /* the step of synci */
+                else if (rd == 3u) r.gpr[rt] = 1u;       /* cycles for a tick of the counter */
+                else return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            } else return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             break;
         case 32:
         case 33:
@@ -420,6 +433,35 @@ xxemul_status xxemul_mips64_step(xxemul *e, xxemul_step_info *info)
                 r.gpr[rt] = reserved != 0;
             } else M64_MEMORY(m64_store(e, address, size, b));
             break;
+        case 17:
+            if (rs == 8u) { /* bc1f, bc1t and their likely forms */
+                M64_BRANCH((e->mips_fcc >> (rt >> 2) & 1u) == (rt & 1u));
+                likely = (rt & 2u) != 0u;
+            } else if (!m64_fp_cop1(e, instruction, r.gpr)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            break;
+        case 19:
+            if (fn >= 32u) {
+                if (!m64_fp_multiply_add(e, instruction)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                break;
+            }
+            if (fn != 0u && fn != 1u && fn != 8u && fn != 9u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            address = a + b;
+            /* fall through */
+        case 49:
+        case 53:
+        case 57:
+        case 61: {
+            const int store = op == 19u ? fn >= 8u : op >= 57u;
+            const unsigned f = op != 19u ? rt : store ? rd : sa;
+            size = (op == 19u ? (fn & 1u) != 0u : op == 53u || op == 61u) ? 8u : 4u;
+            if (address & (size - 1u)) return XXEMUL_STATUS_ADDRESS_FAULT;
+            if (store) M64_MEMORY(m64_store(e, address, size, e->mips64_fpr[f]));
+            else {
+                M64_MEMORY(m64_load(e, address, size, &value));
+                e->mips64_fpr[f] = value;
+            }
+            break;
+        }
         case 47:
         case 51: break; /* CACHE / PREF */
         default: return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
