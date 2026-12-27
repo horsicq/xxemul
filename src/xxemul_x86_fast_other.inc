@@ -21,16 +21,23 @@ static XXEMUL_ALWAYS_INLINE int XXEMUL_FLAT_OTHER(xxemul *emulator, XXEMUL_FLAT_
     if (fast->memory == XXEMUL_FAST_MEMORY_SOURCE) {
         data = XXEMUL_FLAT_OTHER_DATA(emulator, view, address, fast->source_size, 0x66u);
         if (data == NULL) goto stopped;
-        if (fast->source_size < 16u) right = xxemul_x86_fast_load(data, fast->source_size);
+        if (fast->source_size <= 8u) right = xxemul_x86_fast_load(data, fast->source_size);
     } else if (fast->source != XXEMUL_FAST_NO_REGISTER) {
         right = (gpr[fast->source] >> fast->source_shift) & xxemul_mask_for_size(fast->source_size);
     }
     if (fast->memory == XXEMUL_FAST_MEMORY_DESTINATION) {
-        /* CMP and TEST only read. */
-        data = XXEMUL_FLAT_OTHER_DATA(emulator, view, address, size, fast->kind == XXEMUL_FAST_CMP || fast->kind == XXEMUL_FAST_TEST ? 0x66u : 0x44u);
+        const int read_only = fast->kind == XXEMUL_FAST_CMP || fast->kind == XXEMUL_FAST_TEST || fast->kind == XXEMUL_FAST_BIT_TEST;
+        if (fast->kind >= XXEMUL_FAST_BIT_TEST && fast->kind <= XXEMUL_FAST_BIT_COMPLEMENT && fast->source != XXEMUL_FAST_NO_REGISTER) {
+            const uint64_t byte_offset = (right >> 3u) & ~(uint64_t)(size - 1u);
+            const uint64_t sign = UINT64_C(1) << (fast->source_size * 8u - 4u);
+            /* Round down to the containing operand and sign-extend the byte
+             * displacement. Step adds this after applying the FS/GS base. */
+            address = (address + (byte_offset ^ sign) - sign) & address_mask;
+        }
+        data = XXEMUL_FLAT_OTHER_DATA(emulator, view, address, size, read_only ? 0x66u : 0x44u);
         if (data == NULL) goto stopped;
-        *written = data;
-        if (size < 16u) left = xxemul_x86_fast_load(data, size);
+        if (!read_only) *written = data;
+        if (size <= 8u) left = xxemul_x86_fast_load(data, size);
     } else if (fast->destination != XXEMUL_FAST_NO_REGISTER) {
         left = (gpr[fast->destination] >> fast->destination_shift) & xxemul_mask_for_size(size);
     }
@@ -85,16 +92,18 @@ static XXEMUL_ALWAYS_INLINE int XXEMUL_FLAT_OTHER(xxemul *emulator, XXEMUL_FLAT_
             goto finished;
         case XXEMUL_FAST_CALL:
         case XXEMUL_FAST_PUSHF:
-        case XXEMUL_FAST_PUSH:
-            address = (gpr[XXEMUL_X86_RSP] - width) & address_mask;
-            data = XXEMUL_FLAT_OTHER_DATA(emulator, view, address, width, 0x44u);
+        case XXEMUL_FAST_PUSH: {
+            const uint8_t bytes = fast->kind == XXEMUL_FAST_PUSHF ? fast->stack_size : width;
+            address = (gpr[XXEMUL_X86_RSP] - bytes) & address_mask;
+            data = XXEMUL_FLAT_OTHER_DATA(emulator, view, address, bytes, 0x44u);
             if (data == NULL) goto stopped;
             *written = data;
             if (fast->kind == XXEMUL_FAST_PUSHF) XXEMUL_FAST_FLAGS_NOW();
-            xxemul_x86_fast_store(data, fast->kind == XXEMUL_FAST_CALL ? *next : fast->kind == XXEMUL_FAST_PUSHF ? emulator->x86.flags : right, width);
+            xxemul_x86_fast_store(data, fast->kind == XXEMUL_FAST_CALL ? *next : fast->kind == XXEMUL_FAST_PUSHF ? emulator->x86.flags : right, bytes);
             gpr[XXEMUL_X86_RSP] = address;
             if (fast->kind == XXEMUL_FAST_CALL) *next = right & address_mask;
             goto finished;
+        }
         case XXEMUL_FAST_POP:
         case XXEMUL_FAST_RET:
             address = gpr[XXEMUL_X86_RSP] & address_mask;
@@ -113,13 +122,70 @@ static XXEMUL_ALWAYS_INLINE int XXEMUL_FLAT_OTHER(xxemul *emulator, XXEMUL_FLAT_
         case XXEMUL_FAST_BIT_SET:
         case XXEMUL_FAST_BIT_RESET:
         case XXEMUL_FAST_BIT_COMPLEMENT: {
-            const uint64_t bit = UINT64_C(1) << ((fast->memory == XXEMUL_FAST_MEMORY_SOURCE ? fast->immediate : right) & (size * 8u - 1u));
-            if (fast->memory == XXEMUL_FAST_MEMORY_SOURCE) left = right;
+            const uint64_t bit = UINT64_C(1) << (right & (size * 8u - 1u));
             XXEMUL_FAST_FLAGS_NOW();
             emulator->x86.flags = (emulator->x86.flags & ~XXEMUL_X86_FLAG_CF) | ((left & bit) != 0u ? XXEMUL_X86_FLAG_CF : 0u);
             if (fast->kind == XXEMUL_FAST_BIT_TEST) goto finished;
             result = fast->kind == XXEMUL_FAST_BIT_SET ? left | bit : fast->kind == XXEMUL_FAST_BIT_RESET ? left & ~bit : left ^ bit;
             break;
+        }
+        case XXEMUL_FAST_SHLD:
+        case XXEMUL_FAST_SHRD: {
+            const unsigned bits = size * 8u;
+            unsigned count = (unsigned)(fast->condition ? gpr[XXEMUL_X86_RCX] : fast->immediate) & (size == 8u ? 63u : 31u);
+            const int is_left = fast->kind == XXEMUL_FAST_SHLD;
+            const int single = count == 1u;
+            uint64_t carry, overflow;
+            if (count == 0u) {
+                if (width == 8u && size == 4u && data == NULL) gpr[fast->destination] = left;
+                goto finished;
+            }
+            if (count > bits) {
+                /* The same 16-bit source rotation as in step. */
+                count -= bits;
+                left = right;
+            }
+            if (is_left) {
+                result = count == bits ? right : (left << count) | (right >> (bits - count));
+                carry = (left >> (bits - count)) & 1u;
+            } else {
+                result = count == bits ? right : (left >> count) | (right << (bits - count));
+                carry = (left >> (count - 1u)) & 1u;
+            }
+            overflow = single ? ((left ^ result) >> (bits - 1u)) & 1u : 0u;
+            XXEMUL_FAST_FLAGS_NOW();
+            emulator->x86.flags = (emulator->x86.flags & ~(XXEMUL_X86_FLAG_CF | XXEMUL_X86_FLAG_OF)) |
+                                  (carry * XXEMUL_X86_FLAG_CF) | (overflow * XXEMUL_X86_FLAG_OF);
+            xxemul_x86_set_szp_flags(emulator, result, size);
+            break;
+        }
+        case XXEMUL_FAST_XADD:
+            result = (left + right) & xxemul_mask_for_size(size);
+            XXEMUL_FAST_ADD_FLAGS(left, right, result, size);
+            xxemul_x86_fast_set_register(&gpr[fast->source], left, size, fast->source_shift, address_mask);
+            break;
+        case XXEMUL_FAST_CMPXCHG: {
+            const uint64_t accumulator = gpr[XXEMUL_X86_RAX] & xxemul_mask_for_size(size);
+            XXEMUL_FAST_SUB_FLAGS(accumulator, left, (accumulator - left) & xxemul_mask_for_size(size), size);
+            if (accumulator != left) {
+                xxemul_x86_fast_set_register(&gpr[XXEMUL_X86_RAX], left, size, 0u, address_mask);
+                goto finished;
+            }
+            result = right;
+            break;
+        }
+        case XXEMUL_FAST_CMPXCHG8B: {
+            const uint64_t compare = ((uint64_t)(uint32_t)gpr[XXEMUL_X86_RDX] << 32u) | (uint32_t)gpr[XXEMUL_X86_RAX];
+            XXEMUL_FAST_FLAGS_NOW();
+            if (left == compare) {
+                result = ((uint64_t)(uint32_t)gpr[XXEMUL_X86_RCX] << 32u) | (uint32_t)gpr[XXEMUL_X86_RBX];
+                emulator->x86.flags |= XXEMUL_X86_FLAG_ZF;
+                break;
+            }
+            gpr[XXEMUL_X86_RAX] = (uint32_t)left;
+            gpr[XXEMUL_X86_RDX] = left >> 32u;
+            emulator->x86.flags &= ~XXEMUL_X86_FLAG_ZF;
+            goto finished;
         }
         case XXEMUL_FAST_BIT_FORWARD:
         case XXEMUL_FAST_BIT_REVERSE:
@@ -144,6 +210,16 @@ static XXEMUL_ALWAYS_INLINE int XXEMUL_FLAT_OTHER(xxemul *emulator, XXEMUL_FLAT_
             right = (right & UINT64_C(0x3333333333333333)) + (right >> 2u & UINT64_C(0x3333333333333333));
             result = ((right + (right >> 4u)) & UINT64_C(0x0f0f0f0f0f0f0f0f)) * UINT64_C(0x0101010101010101) >> 56u;
             break;
+        case XXEMUL_FAST_X87:
+            if (!xxemul_x86_fast_execute_x87(emulator, fast, data, right)) goto stopped;
+            goto finished;
+        case XXEMUL_FAST_X87_FLAGS:
+            if (!xxemul_x86_fast_compare_x87(emulator, fast)) goto stopped;
+            pending.kind = XXEMUL_PENDING_NONE; /* FCOMI replaces all deferred status flags. */
+            goto finished;
+        case XXEMUL_FAST_X87_GET_STATUS: result = xxemul_x87_status_word(emulator); break;
+        case XXEMUL_FAST_X87_GET_CONTROL: result = emulator->x87_control; break;
+        case XXEMUL_FAST_X87_SET_CONTROL: emulator->x87_control = (uint16_t)right; goto finished;
         case XXEMUL_FAST_MMX_MOVE:
         case XXEMUL_FAST_MMX_LOAD:
         case XXEMUL_FAST_MMX_STORE:

@@ -100,13 +100,13 @@ static unsigned high_bit(uint64_t value)
 
 /* Convert the core's represented binary64/exact signed integers to the
  * architectural little-endian 80-bit register format without host ABI casts. */
-static void encode80(const win_fp_context *fp, unsigned index, uint8_t *out)
+static void encode80(const double *value, uint64_t integer, uint8_t is_integer, uint8_t *out)
 {
     uint64_t mantissa = 0, bits;
     uint16_t exponent = 0;
     unsigned sign, bit, exp;
-    if (fp->is_integer[index]) {
-        bits = fp->integer[index];
+    if (is_integer) {
+        bits = integer;
         sign = (unsigned)(bits >> 63u);
         if (sign) bits = ~bits + 1u;
         if (bits) {
@@ -115,7 +115,7 @@ static void encode80(const win_fp_context *fp, unsigned index, uint8_t *out)
             exponent = (uint16_t)(16383u + bit);
         }
     } else {
-        memcpy(&bits, &fp->stack[index], sizeof(bits));
+        memcpy(&bits, value, sizeof(bits));
         sign = (unsigned)(bits >> 63u);
         exp = (unsigned)((bits >> 52u) & 0x7ffu);
         bits &= UINT64_C(0x000fffffffffffff);
@@ -135,37 +135,36 @@ static void encode80(const win_fp_context *fp, unsigned index, uint8_t *out)
     put(out + 8u, 2u, exponent | (sign << 15u));
 }
 
-static void decode80(win_fp_context *fp, unsigned index, const uint8_t *in)
+static void decode80(const uint8_t *in, double *stack, uint64_t *integer, uint8_t *is_integer)
 {
     uint64_t mantissa = get(in, 8u), magnitude = 0;
     uint16_t se = (uint16_t)get(in + 8u, 2u);
     unsigned exp = se & 0x7fffu, sign = se >> 15u;
     int power = (int)exp - 16383;
     double value;
-    fp->is_integer[index] = 0;
-    fp->integer[index] = 0;
+    *is_integer = 0;
+    *integer = 0;
     if (exp == 0x7fffu) value = (mantissa & UINT64_C(0x7fffffffffffffff)) ? NAN : INFINITY;
     else value = ldexp((double)mantissa, (exp ? power : 1 - 16383) - 63);
     if (sign) value = -value;
-    fp->stack[index] = value;
+    *stack = value;
     if (exp && exp != 0x7fffu && power >= 0 && power <= 63) {
         unsigned shift = 63u - (unsigned)power;
         uint64_t fraction = shift ? mantissa & ((UINT64_C(1) << shift) - 1u) : 0;
         if (!fraction) {
             magnitude = mantissa >> shift;
             if ((!sign && magnitude <= INT64_MAX) || (sign && magnitude <= UINT64_C(0x8000000000000000))) {
-                fp->integer[index] = sign ? ~magnitude + 1u : magnitude;
-                fp->is_integer[index] = 1;
+                *integer = sign ? ~magnitude + 1u : magnitude;
+                *is_integer = 1;
             }
         }
     }
 }
 
-static unsigned fp_tag(const win_fp_context *fp, unsigned logical)
+static unsigned fp_tag(double value, uint64_t integer, uint8_t is_integer)
 {
-    if (logical >= fp->depth) return 3u;
-    if (fp->is_integer[logical]) return fp->integer[logical] ? 0u : 1u;
-    return fp->stack[logical] == 0.0 ? 1u : isfinite(fp->stack[logical]) ? 0u : 2u;
+    if (is_integer) return integer ? 0u : 1u;
+    return value == 0.0 ? 1u : isfinite(value) ? 0u : 2u;
 }
 
 static unsigned raw_tag(const uint8_t raw[10])
@@ -213,23 +212,21 @@ static xxemul_status decode_stack(win_fp_context *fp, const uint8_t *registers, 
  * before an arithmetic instruction can mutate guest registers or memory. */
 xxemul_status xxemul_x87_prepare_numeric(xxemul *e)
 {
-    win_fp_context fp;
+    double stack[8] = {0};
+    uint64_t integer[8] = {0};
+    uint8_t is_integer[8] = {0}, depth = 0u;
     unsigned i;
     int empty = 0;
     uint8_t encoded[10];
-    fp_load(e, &fp);
     /* Every physical tag empty means there is no raw register state to bridge.
      * Keep the numeric cache untouched so a faulting arithmetic instruction
      * (e.g. FDIV m32fp that raises #PF on its operand read) leaves the register
      * file, and therefore a restart, exactly as it found it. */
-    if (fp.tags == UINT16_C(0xffff) && e->x87_depth != 0u) return XXEMUL_STATUS_OK;
-    fp.depth = 0;
-    memset(fp.stack, 0, sizeof(fp.stack));
-    memset(fp.integer, 0, sizeof(fp.integer));
-    memset(fp.is_integer, 0, sizeof(fp.is_integer));
-    for (i = 0; i < 8u; ++i) {
-        unsigned physical = (fp.top + i) & 7u;
-        unsigned tag = (fp.tags >> (physical * 2u)) & 3u;
+    if (e->x87_tags == UINT16_C(0xffff) && e->x87_depth != 0u) return XXEMUL_STATUS_OK;
+    for (i = 0; e->x87_tags != UINT16_C(0xffff) && i < 8u; ++i) {
+        unsigned physical = (e->x87_top + i) & 7u;
+        unsigned tag = (e->x87_tags >> (physical * 2u)) & 3u;
+        const uint8_t *const raw = e->x87_raw[physical];
         if (tag == 3u) {
             empty = 1;
             continue;
@@ -242,35 +239,37 @@ xxemul_status xxemul_x87_prepare_numeric(xxemul *e)
             e->x87_depth = 0u;
             return XXEMUL_STATUS_OK;
         }
-        decode80(&fp, i, fp.raw[physical]);
-        ++fp.depth;
+        decode80(raw, &stack[i], &integer[i], &is_integer[i]);
+        ++depth;
         /* An ordinary number with more precision or range than a double only
          * loses that in the cache; commit keeps its raw bits while the value
          * stays untouched. */
-        if (tag == 0u && raw_tag(fp.raw[physical]) == 0u) continue;
-        encode80(&fp, i, encoded);
-        if (fp_tag(&fp, i) != tag || memcmp(encoded, fp.raw[physical], 10u)) {
+        if (tag == 0u && raw_tag(raw) == 0u) continue;
+        encode80(&stack[i], integer[i], is_integer[i], encoded);
+        if (fp_tag(stack[i], integer[i], is_integer[i]) != tag || memcmp(encoded, raw, 10u)) {
             e->x87_depth = 0u;
             return XXEMUL_STATUS_OK;
         }
     }
-    memcpy(e->x87_stack, fp.stack, sizeof(fp.stack));
-    memcpy(e->x87_int_val, fp.integer, sizeof(fp.integer));
-    memcpy(e->x87_is_int, fp.is_integer, sizeof(fp.is_integer));
-    e->x87_depth = fp.depth;
+    memcpy(e->x87_stack, stack, sizeof(stack));
+    memcpy(e->x87_int_val, integer, sizeof(integer));
+    memcpy(e->x87_is_int, is_integer, sizeof(is_integer));
+    e->x87_depth = depth;
     return XXEMUL_STATUS_OK;
 }
 
 /* A live register (by the tags from before the instruction) whose 80-bit
  * value the double cache could not hold and which the instruction left alone. */
-static int keep_extended(const win_fp_context *fp, unsigned logical, unsigned physical)
+static int keep_extended(const xxemul *e, unsigned logical, unsigned physical)
 {
-    const uint8_t *raw = fp->raw[physical];
-    win_fp_context old;
-    if (((fp->tags >> (physical * 2u)) & 3u) != 0u || raw_tag(raw) != 0u) return 0;
-    decode80(&old, 0u, raw);
-    if (memcmp(&old.stack[0], &fp->stack[logical], sizeof(double)) || old.is_integer[0] != fp->is_integer[logical] ||
-        (old.is_integer[0] && old.integer[0] != fp->integer[logical])) return 0;
+    const uint8_t *raw = e->x87_raw[physical];
+    double old_value;
+    uint64_t old_integer;
+    uint8_t old_is_integer;
+    if (((e->x87_tags >> (physical * 2u)) & 3u) != 0u || raw_tag(raw) != 0u) return 0;
+    decode80(raw, &old_value, &old_integer, &old_is_integer);
+    if (memcmp(&old_value, &e->x87_stack[logical], sizeof(double)) || old_is_integer != e->x87_is_int[logical] ||
+        (old_is_integer && old_integer != e->x87_int_val[logical])) return 0;
     return 1;
 }
 
@@ -278,20 +277,17 @@ static int keep_extended(const win_fp_context *fp, unsigned logical, unsigned ph
  * payloads retain their previous bits, including a just-popped register. */
 void xxemul_x87_commit_numeric(xxemul *e)
 {
-    win_fp_context fp;
     uint16_t tags = UINT16_C(0xffff);
     unsigned i;
-    fp_load(e, &fp);
-    for (i = 0; i < fp.depth; ++i) {
-        unsigned physical = (fp.top + i) & 7u;
+    for (i = 0; i < e->x87_depth; ++i) {
+        unsigned physical = (e->x87_top + i) & 7u;
         unsigned tag = 0u;
-        if (!keep_extended(&fp, i, physical)) {
-            encode80(&fp, i, fp.raw[physical]);
-            tag = fp_tag(&fp, i);
+        if (!keep_extended(e, i, physical)) {
+            encode80(&e->x87_stack[i], e->x87_int_val[i], e->x87_is_int[i], e->x87_raw[physical]);
+            tag = fp_tag(e->x87_stack[i], e->x87_int_val[i], e->x87_is_int[i]);
         }
         tags = (uint16_t)((tags & ~(3u << (physical * 2u))) | (tag << (physical * 2u)));
     }
-    memcpy(e->x87_raw, fp.raw, sizeof(fp.raw));
     e->x87_tags = tags;
 }
 

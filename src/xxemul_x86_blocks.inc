@@ -6,7 +6,8 @@
  * flags are computed only when something reads them. */
 
 /* What the last instruction that set all status flags did. */
-enum { XXEMUL_PENDING_NONE = 0, XXEMUL_PENDING_ADD, XXEMUL_PENDING_SUB, XXEMUL_PENDING_LOGIC, XXEMUL_PENDING_INC, XXEMUL_PENDING_DEC, XXEMUL_PENDING_ADC };
+enum { XXEMUL_PENDING_NONE = 0, XXEMUL_PENDING_ADD, XXEMUL_PENDING_SUB, XXEMUL_PENDING_LOGIC, XXEMUL_PENDING_INC, XXEMUL_PENDING_DEC, XXEMUL_PENDING_ADC,
+       XXEMUL_PENDING_SBB };
 typedef struct xxemul_x86_pending_flags {
     uint64_t left, right, result; /* INC and DEC keep the carry flag: it is in right */
     uint8_t kind, size;
@@ -29,6 +30,11 @@ static XXEMUL_ALWAYS_INLINE uint64_t xxemul_x86_adc_carry(const xxemul_x86_pendi
            (pending->result == pending->left && pending->right == xxemul_x86_size_mask[pending->size]);
 }
 
+static XXEMUL_ALWAYS_INLINE uint64_t xxemul_x86_sbb_carry(const xxemul_x86_pending_flags *pending)
+{
+    return pending->left < pending->right || (pending->left == pending->right && pending->result != 0u);
+}
+
 /* Write the flags that are still owed. */
 static inline void xxemul_x86_settle_flags(xxemul *emulator, xxemul_x86_pending_flags *pending)
 {
@@ -37,11 +43,15 @@ static inline void xxemul_x86_settle_flags(xxemul *emulator, xxemul_x86_pending_
         case XXEMUL_PENDING_ADD: xxemul_x86_set_add_flags(emulator, pending->left, pending->right, pending->result, pending->size); break;
         case XXEMUL_PENDING_SUB: xxemul_x86_set_sub_flags(emulator, pending->left, pending->right, pending->result, pending->size); break;
         case XXEMUL_PENDING_LOGIC: xxemul_x86_set_logic_flags(emulator, pending->result, pending->size); break;
-        case XXEMUL_PENDING_ADC: {
+        case XXEMUL_PENDING_ADC:
+        case XXEMUL_PENDING_SBB: {
             const uint64_t sign = UINT64_C(1) << (pending->size * 8u - 1u);
-            const uint64_t overflow = (~(pending->left ^ pending->right) & (pending->left ^ pending->result)) & sign;
+            const uint64_t difference = pending->left ^ pending->right;
+            const int subtracting = pending->kind == XXEMUL_PENDING_SBB;
+            const uint64_t overflow = ((subtracting ? difference : ~difference) & (pending->left ^ pending->result)) & sign;
+            const uint64_t carry = subtracting ? xxemul_x86_sbb_carry(pending) : xxemul_x86_adc_carry(pending);
             emulator->x86.flags = (emulator->x86.flags & ~(XXEMUL_X86_FLAG_CF | XXEMUL_X86_FLAG_OF | XXEMUL_X86_FLAG_AF)) |
-                                  (xxemul_x86_adc_carry(pending) * XXEMUL_X86_FLAG_CF) | ((overflow != 0u) ? XXEMUL_X86_FLAG_OF : 0u) |
+                                  (carry * XXEMUL_X86_FLAG_CF) | ((overflow != 0u) ? XXEMUL_X86_FLAG_OF : 0u) |
                                   ((pending->left ^ pending->right ^ pending->result) & XXEMUL_X86_FLAG_AF);
             xxemul_x86_set_szp_flags(emulator, pending->result, pending->size);
             break;
@@ -67,6 +77,7 @@ static XXEMUL_ALWAYS_INLINE uint64_t xxemul_x86_pending_carry(const xxemul *emul
         }
         case XXEMUL_PENDING_LOGIC: return 0u;
         case XXEMUL_PENDING_ADC: return xxemul_x86_adc_carry(pending);
+        case XXEMUL_PENDING_SBB: return xxemul_x86_sbb_carry(pending);
         default: return pending->right;
     }
 }
@@ -114,23 +125,37 @@ static inline xxemul_x86_block *xxemul_x86_blocks(const xxemul *emulator)
 }
 static inline size_t xxemul_x86_block_slot(uint64_t ip) { return (size_t)((ip ^ (ip >> 12u)) & (XXEMUL_X86_BLOCKS - 1u)); }
 
-/* A flat guest compares a whole fetch for the last instruction, a DOS guest
- * only the instructions: the bytes after them often are variables. */
+static XXEMUL_ALWAYS_INLINE uint64_t xxemul_x86_code_difference(const uint8_t *saved, const uint8_t *code)
+{
+    uint64_t a, b;
+    memcpy(&a, saved, 8u);
+    memcpy(&b, code, 8u);
+    return a ^ b;
+}
+
+static XXEMUL_FAST_OUT_OF_LINE int xxemul_x86_same_long_block(const uint8_t *saved, const uint8_t *code, size_t last)
+{
+    size_t i;
+    for (i = 0u; i < last; i += 8u) {
+        if (xxemul_x86_code_difference(saved + i, code + i) != 0u) return 0;
+    }
+    return xxemul_x86_code_difference(saved + last, code + last) == 0u;
+}
+
+/* Compare short blocks from both ends. The loads can overlap so they never
+ * read outside the saved span, even at the end of a guest page. */
 static XXEMUL_ALWAYS_INLINE int xxemul_x86_same_block(const xxemul_x86_block *block, const uint8_t *code)
 {
-    size_t last, i;
-    uint64_t a, b;
-
-    if (block->compared < 8u) return memcmp(block->code, code, block->compared) == 0;
-    last = block->compared - 8u;
-    for (i = 0u; i < last; i += 8u) {
-        memcpy(&a, block->code + i, 8u);
-        memcpy(&b, code + i, 8u);
-        if (a != b) return 0;
-    }
-    memcpy(&a, block->code + last, 8u);
-    memcpy(&b, code + last, 8u);
-    return a == b;
+    const uint8_t *saved = block->code;
+    const size_t count = block->compared;
+    if (count < 8u) return memcmp(saved, code, count) == 0;
+    if (count <= 16u)
+        return (xxemul_x86_code_difference(saved, code) | xxemul_x86_code_difference(saved + count - 8u, code + count - 8u)) == 0u;
+    if (count <= 32u)
+        return (xxemul_x86_code_difference(saved, code) | xxemul_x86_code_difference(saved + 8u, code + 8u) |
+                xxemul_x86_code_difference(saved + count - 16u, code + count - 16u) |
+                xxemul_x86_code_difference(saved + count - 8u, code + count - 8u)) == 0u;
+    return xxemul_x86_same_long_block(saved, code, count - 8u);
 }
 
 /* Whether a write of up to 16 bytes to data may change the code of the block. */
@@ -167,7 +192,9 @@ static void xxemul_x86_quicken(xxemul_x86_fast_operation *fast)
     if (fast->segment != XXEMUL_X86_DS) return;
     switch (fast->kind) {
         case XXEMUL_FAST_NOP: fast->kind = XXEMUL_FAST_QUICK_NOP; return;
-        case XXEMUL_FAST_PUSHF: fast->kind = XXEMUL_FAST_QUICK_PUSHF; return;
+        case XXEMUL_FAST_PUSHF:
+            if (fast->stack_size == fast->address_size) fast->kind = XXEMUL_FAST_QUICK_PUSHF;
+            return;
         case XXEMUL_FAST_JCC: fast->kind = XXEMUL_FAST_QUICK_JCC; return;
         case XXEMUL_FAST_RET: fast->kind = XXEMUL_FAST_QUICK_RET; return;
         case XXEMUL_FAST_JMP: if (constant) fast->kind = XXEMUL_FAST_QUICK_JMP; return;
@@ -186,6 +213,10 @@ static void xxemul_x86_quicken(xxemul_x86_fast_operation *fast)
         return;
     }
     if (fast->memory == XXEMUL_FAST_MEMORY_DESTINATION) {
+        if (fast->kind == XXEMUL_FAST_MOV && fast->size == 1u && fast->source == XXEMUL_FAST_NO_REGISTER) {
+            fast->kind = XXEMUL_FAST_QUICK_STORE_IMMEDIATE_1;
+            return;
+        }
         if (fast->kind == XXEMUL_FAST_CMP || fast->kind == XXEMUL_FAST_TEST) {
             const int compare = fast->kind == XXEMUL_FAST_CMP;
             if (fast->source != XXEMUL_FAST_NO_REGISTER) {
@@ -224,13 +255,17 @@ static void xxemul_x86_quicken(xxemul_x86_fast_operation *fast)
                 else quick = XXEMUL_FAST_QUICK_LOAD_8;
                 break;
             case XXEMUL_FAST_MOVSX: quick = from_register ? XXEMUL_FAST_QUICK_MOVSX : XXEMUL_FAST_QUICK_MOVSX_LOAD; break;
+            case XXEMUL_FAST_SHL: if (constant) quick = XXEMUL_FAST_QUICK_SHL_CONSTANT; break;
             case XXEMUL_FAST_SHR: if (constant) quick = XXEMUL_FAST_QUICK_SHR_CONSTANT; break;
+            case XXEMUL_FAST_SAR: if (constant) quick = XXEMUL_FAST_QUICK_SAR_CONSTANT; break;
             case XXEMUL_FAST_IMUL: if (from_register && fast->size == 4u) quick = XXEMUL_FAST_QUICK_IMUL_4; break;
+            case XXEMUL_FAST_IMUL_IMMEDIATE: if (from_register && fast->size == 4u) quick = XXEMUL_FAST_QUICK_IMUL_IMMEDIATE_4; break;
             case XXEMUL_FAST_INC: quick = XXEMUL_FAST_QUICK_INC; break;
             case XXEMUL_FAST_DEC: quick = XXEMUL_FAST_QUICK_DEC; break;
             case XXEMUL_FAST_LEA: quick = XXEMUL_FAST_QUICK_LEA; break;
             case XXEMUL_FAST_ADD: quick = from_register ? XXEMUL_FAST_QUICK_ADD : constant ? XXEMUL_FAST_QUICK_ADD_CONSTANT : XXEMUL_FAST_QUICK_ADD_LOAD; break;
             case XXEMUL_FAST_ADC: if (from_register) quick = XXEMUL_FAST_QUICK_ADC; break;
+            case XXEMUL_FAST_SBB: quick = from_register ? XXEMUL_FAST_QUICK_SBB : constant ? XXEMUL_FAST_QUICK_SBB_CONSTANT : quick; break;
             case XXEMUL_FAST_SUB: quick = from_register ? XXEMUL_FAST_QUICK_SUB : constant ? XXEMUL_FAST_QUICK_SUB_CONSTANT : XXEMUL_FAST_QUICK_SUB_LOAD; break;
             case XXEMUL_FAST_AND: quick = from_register ? XXEMUL_FAST_QUICK_AND : constant ? XXEMUL_FAST_QUICK_AND_CONSTANT : XXEMUL_FAST_QUICK_AND_LOAD; break;
             case XXEMUL_FAST_OR: quick = from_register ? XXEMUL_FAST_QUICK_OR : constant ? quick : XXEMUL_FAST_QUICK_OR_LOAD; break;
@@ -240,6 +275,33 @@ static void xxemul_x86_quicken(xxemul_x86_fast_operation *fast)
     }
     if (quick != fast->kind && constant) fast->immediate &= xxemul_x86_size_mask[fast->size];
     fast->kind = quick;
+}
+
+/* Leave the second operation in place for exact limits, faults and refetches. */
+static void xxemul_x86_fuse_pairs(xxemul_x86_fast_operation *operation, unsigned count)
+{
+    unsigned i;
+    for (i = 1u; i < count; ++i) {
+        uint8_t kind = operation[i - 1u].kind;
+        const uint8_t second = operation[i].kind;
+        if (kind == XXEMUL_FAST_QUICK_LOAD_4 && second == kind) kind = XXEMUL_FAST_QUICK_LOAD_PAIR_4;
+        else if (kind == XXEMUL_FAST_QUICK_PUSH && second == kind) kind = XXEMUL_FAST_QUICK_PUSH_PAIR;
+        else if (kind == XXEMUL_FAST_QUICK_POP && second == kind) kind = XXEMUL_FAST_QUICK_POP_PAIR;
+        else if (kind == XXEMUL_FAST_QUICK_POP && second == XXEMUL_FAST_QUICK_RET) kind = XXEMUL_FAST_QUICK_POP_RET;
+        else if (kind == XXEMUL_FAST_QUICK_ADD && second == XXEMUL_FAST_QUICK_CMP_CONSTANT) kind = XXEMUL_FAST_QUICK_ADD_CMP_CONSTANT;
+        else if (kind == XXEMUL_FAST_QUICK_CMP_LOAD && second == XXEMUL_FAST_QUICK_SET) kind = XXEMUL_FAST_QUICK_CMP_LOAD_SET;
+        else if (kind == XXEMUL_FAST_QUICK_MOVE && second == kind) kind = XXEMUL_FAST_QUICK_MOVE_PAIR;
+        else if (kind == XXEMUL_FAST_QUICK_MOVE && second == XXEMUL_FAST_QUICK_SUB) kind = XXEMUL_FAST_QUICK_MOVE_SUB;
+        else if (kind == XXEMUL_FAST_QUICK_PUSH && second == XXEMUL_FAST_QUICK_MOVE) kind = XXEMUL_FAST_QUICK_PUSH_MOVE;
+        else if (kind == XXEMUL_FAST_QUICK_STORE_IMMEDIATE_1 && second == XXEMUL_FAST_QUICK_ADD) kind = XXEMUL_FAST_QUICK_STORE_ADD;
+        else continue;
+        operation[i - 1u].kind = kind;
+        /* A store and a run of stack operations check for a stop before
+         * each continuation, including where two fusions share an operation. */
+        if (kind == XXEMUL_FAST_QUICK_STORE_ADD && i + 1u < count && operation[i + 1u].kind == XXEMUL_FAST_QUICK_CMP_CONSTANT)
+            operation[i].kind = XXEMUL_FAST_QUICK_ADD_CMP_CONSTANT;
+        if (kind != XXEMUL_FAST_QUICK_PUSH_PAIR && kind != XXEMUL_FAST_QUICK_POP_PAIR) ++i;
+    }
 }
 
 /* A DOS block can skip general operand decoding for these common forms. */
@@ -321,7 +383,7 @@ static int xxemul_x86_build_block(const xxemul *emulator, xxemul_x86_block *bloc
         }
         block->operation[count] = entry->fast;
         if (!dos) xxemul_x86_quicken(&block->operation[count]);
-        else if (emulator->win16 == NULL) xxemul_x86_quicken_dos(&block->operation[count]);
+        else xxemul_x86_quicken_dos(&block->operation[count]);
         start = length;
         length += entry->fast.length;
         if (start + entry->compared > compared) compared = start + entry->compared;
@@ -350,6 +412,7 @@ static int xxemul_x86_build_block(const xxemul *emulator, xxemul_x86_block *bloc
     block->count = 0u;
     block->complete = 0u;
     if (count == 0u) return 0;
+    if (!dos) xxemul_x86_fuse_pairs(block->operation, count);
     block->ip = ip;
     block->fetch_address = fetch_address;
     block->mode = emulator->mode;

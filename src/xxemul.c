@@ -879,18 +879,23 @@ int xxemul_console_program(const xxemul *emulator)
     return emulator->os2 || emulator->linux_process || emulator->darwin;
 }
 
+int xxemul_console_signals(const xxemul *emulator)
+{
+#if XXEMUL_ENABLE_ELF
+    if (emulator && emulator->linux_process) return xxemul_console_interactive(emulator) && xxemul_linux_job_control(emulator->linux_process);
+#endif
+    (void)emulator;
+    return 0;
+}
+
 int xxemul_console_interactive(const xxemul *emulator)
 {
     return emulator->console_mode == XXEMUL_CONSOLE_INTERACTIVE;
 }
 
-xxemul_status xxemul_console_read(xxemul *emulator, uint8_t *bytes, size_t size, const char *newline, int raw,
-                                  xxemul_console_echo echo, void *context, size_t *count)
+void xxemul_console_edit(xxemul *emulator, size_t size, const char *newline, int raw, xxemul_console_echo echo, void *context)
 {
     const size_t capacity = sizeof(emulator->key_queue) / sizeof(emulator->key_queue[0]);
-    *count = 0;
-    if (!size) return XXEMUL_STATUS_OK;
-    emulator->console_used = 1;
     /* Without lines only the keys that were asked for: the next reader may want a line. */
     while (!emulator->console_ready && emulator->key_count && !(raw && (size_t)(emulator->console_size - emulator->console_taken) >= size)) {
         uint8_t key = (uint8_t)emulator->key_queue[emulator->key_head];
@@ -918,6 +923,15 @@ xxemul_status xxemul_console_read(xxemul *emulator, uint8_t *bytes, size_t size,
         }
         if (emulator->console_size > sizeof(emulator->console_line) - 4u) emulator->console_ready = 1;
     }
+}
+
+xxemul_status xxemul_console_read(xxemul *emulator, uint8_t *bytes, size_t size, const char *newline, int raw,
+                                  xxemul_console_echo echo, void *context, size_t *count)
+{
+    *count = 0;
+    if (!size) return XXEMUL_STATUS_OK;
+    emulator->console_used = 1;
+    xxemul_console_edit(emulator, size, newline, raw, echo, context);
     if (!emulator->console_ready && !(raw && emulator->console_size)) {
         int ended = emulator->console_mode == XXEMUL_CONSOLE_ENDED ||
                     (emulator->console_mode == XXEMUL_CONSOLE_DEFAULT && !emulator->windows && !emulator->os2);
@@ -946,6 +960,11 @@ xxemul_status xxemul_console_push_key(xxemul *emulator, uint8_t ascii, uint8_t s
 {
     if (!emulator || emulator->in_step || (!ascii && !scan_code)) return XXEMUL_STATUS_INVALID_ARGUMENT;
     if (emulator->key_count == sizeof(emulator->key_queue) / sizeof(emulator->key_queue[0])) {
+        if ((ascii == 3u || ascii == 26u || ascii == 28u) && xxemul_console_signals(emulator)) {
+            --emulator->key_count; /* a signal key gets through to a program that reads nothing */
+            emulator->key_queue[(emulator->key_head + emulator->key_count++) % (sizeof(emulator->key_queue) / sizeof(emulator->key_queue[0]))] = ascii;
+            return XXEMUL_STATUS_OK;
+        }
         if (!emulator->windows || emulator->console_used) return XXEMUL_STATUS_LIMIT_REACHED;
         /* It has only read its windows so far: keep the latest keys. */
         emulator->key_head = (uint8_t)((emulator->key_head + 1u) % (sizeof(emulator->key_queue) / sizeof(emulator->key_queue[0])));

@@ -415,11 +415,14 @@ static uint64_t netbsd_semaphore(xxemul_linux_process *process, uint32_t number,
 
 /* ---- waiting for files ---------------------------------------------------- */
 
+static int tux_typed(xxemul_linux_process *process);
+
 static int netbsd_file_ready(xxemul_linux_process *process, int fd, int writing)
 {
     const linux_file *file = linux_fd(process, fd);
     freebsd_event event;
     uint64_t data;
+    if (file == NULL && process->tux && !writing && linux_stdio(process, fd) == 0 && xxemul_console_interactive(process->emulator)) return tux_typed(process);
     if (file == NULL) return linux_stdio(process, fd) >= 0; /* reading the console waits for the keys itself */
     if (file->kqueue) return !writing && freebsd_kq_ready(process, process->fd_table[fd]);
     if (file->pipe > 1) return bsd_pipe_ready(process, file, writing, &data);
@@ -720,6 +723,7 @@ static uint64_t netbsd_truncate(xxemul_linux_process *process, int fd, uint64_t 
     file->size = (size_t)size;
     bsd_same_file(process, file, file->size, 0);
     file->dirty = file->host_path[0] != '\0';
+    linux_file_changed(process, file);
     return 0;
 }
 
@@ -733,13 +737,16 @@ static int bsd_own_program(const xxemul_linux_process *process, const uint8_t *i
 {
     if (process->netbsd) return xxemul_elf_netbsd(image, size) != 0;
     if (process->openbsd) return xxemul_elf_openbsd(image, size) != 0;
+    if (process->tux)
+        return !memcmp(image, "\177ELF", 4) && image[5] == 1u && !image[19] && (image[18] == 3u || image[18] == 62u || image[18] == 40u || image[18] == 183u) &&
+               (image[7] == 0u || image[7] == 3u || image[7] == 97u) && !xxemul_elf_netbsd(image, size) && !xxemul_elf_openbsd(image, size) && !xxemul_elf_freebsd_dynamic(image, size);
     return !memcmp(image, "\177ELF", 4) && (image[7] == 9u || xxemul_elf_freebsd_dynamic(image, size));
 }
 
 /* All three systems use it. */
-static uint64_t netbsd_execve(xxemul_linux_process *process, uint64_t path, uint64_t arguments, uint64_t environment)
+static uint64_t bsd_execve(xxemul_linux_process *process, int at, uint64_t path, uint64_t arguments, uint64_t environment, uint64_t flags)
 {
-    const uint64_t result = linux_exec(process, 0, path, arguments, environment, 0);
+    const uint64_t result = linux_exec(process, at, path, arguments, environment, flags);
     const uint8_t *image;
     unsigned error;
     if (result) return result;
@@ -756,6 +763,11 @@ static uint64_t netbsd_execve(xxemul_linux_process *process, uint64_t path, uint
     process->exited = 0;
     process->emulator->halted = 0;
     return linux_error(error ? error : 8u); /* ENOEXEC */
+}
+
+static uint64_t netbsd_execve(xxemul_linux_process *process, uint64_t path, uint64_t arguments, uint64_t environment)
+{
+    return bsd_execve(process, 0, path, arguments, environment, 0);
 }
 
 static uint64_t netbsd_sysarch(xxemul_linux_process *process, uint64_t operation, uint64_t parameter)

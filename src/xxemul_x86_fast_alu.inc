@@ -163,8 +163,15 @@ case XXEMUL_FAST_DIV:
 case XXEMUL_FAST_IDIV: {
     const uint8_t operand = fast->source_size;
     const uint64_t mask = xxemul_mask_for_size(operand), low = gpr[XXEMUL_X86_RAX], high = gpr[XXEMUL_X86_RDX];
-    const uint64_t dividend = operand == 1u ? low & UINT16_MAX : ((high & mask) << (operand * 8u)) | (low & mask);
     uint64_t quotient, remainder;
+    uint64_t dividend;
+    if (operand == 8u) {
+        if (!xxemul_x86_divide_wide(high, low, right, fast->kind == XXEMUL_FAST_IDIV, &quotient, &remainder)) goto stopped;
+        gpr[XXEMUL_X86_RAX] = quotient;
+        gpr[XXEMUL_X86_RDX] = remainder;
+        goto finished;
+    }
+    dividend = operand == 1u ? low & UINT16_MAX : ((high & mask) << (operand * 8u)) | (low & mask);
     right &= mask;
     if (right == 0u) goto stopped; /* a divide error */
     if (fast->kind == XXEMUL_FAST_DIV) {

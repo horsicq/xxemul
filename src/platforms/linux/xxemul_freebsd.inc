@@ -57,7 +57,7 @@ static void freebsd_threads_begin(xxemul_linux_process *process)
     for (i = 0; i < BSD_MAX_THREADS; ++i) process->threads[i].deadline = BSD_FOREVER;
     process->thread_current = 0;
     process->threads[0].state = BSD_THREAD_READY;
-    process->threads[0].tid = 100101u;
+    process->threads[0].tid = process->tux ? process->pid : 100101u;
     process->thread_next_tid = 100102u;
 }
 
@@ -81,6 +81,7 @@ static uint64_t freebsd_epoch(xxemul_linux_process *process)
 /* time_t and long are 32 bits on i386 only; ARM has a 64-bit time_t and pads the pair. */
 static unsigned freebsd_time_width(const xxemul_linux_process *process)
 {
+    if (process->tux) return process->is_64 || process->wide_time ? 8u : 4u;
     return !process->is_64 && process->emulator->arch == XXEMUL_ARCH_X86 && !process->netbsd && !process->openbsd ? 4u : 8u;
 }
 
@@ -126,6 +127,7 @@ static uint64_t freebsd_wait(xxemul_linux_process *process, uint64_t channel, ui
     self->late = late;
     self->retry = (uint8_t)(retry != 0);
     self->remain_at = 0;
+    self->remain_wide = process->wide_time;
     return 0;
 }
 
@@ -138,6 +140,12 @@ static unsigned freebsd_waiters(const xxemul_linux_process *process, uint64_t ch
 
 static void freebsd_result_in(xxemul_linux_process *process, freebsd_thread *thread, unsigned error)
 {
+    if (process->tux) {
+        const uint64_t value = 0u - (uint64_t)error;
+        if (process->emulator->arch == XXEMUL_ARCH_ARM) thread->arm.gpr[0] = process->is_64 ? value : (uint32_t)value;
+        else thread->x86.gpr[XXEMUL_X86_RAX] = process->is_64 ? value : (uint32_t)value;
+        return;
+    }
     error = error ? freebsd_errno(error) : 0;
     if (process->emulator->arch == XXEMUL_ARCH_ARM) {
         thread->arm.gpr[0] = error;
@@ -164,6 +172,7 @@ static void freebsd_ready(xxemul_linux_process *process, freebsd_thread *thread,
     }
     if (error == BSD_EINTR && thread->remain_at) { /* the rest of a nanosleep */
         const uint64_t now = freebsd_now(process);
+        process->wide_time = thread->remain_wide;
         (void)freebsd_put_time(process, thread->remain_at, thread->deadline > now ? thread->deadline - now : 0u, 1u);
     }
     thread->deadline = BSD_FOREVER;
@@ -219,6 +228,7 @@ static void freebsd_context_save(xxemul_linux_process *process, freebsd_thread *
         thread->mxcsr = e->x86_mxcsr;
         thread->fs_base = process->fs_base;
         thread->gs_base = process->gs_base;
+        memcpy(thread->tls_base, process->tls_base, sizeof(thread->tls_base));
     }
 }
 
@@ -245,6 +255,7 @@ static void freebsd_context_load(xxemul_linux_process *process, const freebsd_th
         e->x86_mxcsr = thread->mxcsr;
         process->fs_base = thread->fs_base;
         process->gs_base = thread->gs_base;
+        memcpy(process->tls_base, thread->tls_base, sizeof(process->tls_base));
         e->dos_context_transfer = 1u; /* the core resumes at x86.ip after this call */
     }
 }
@@ -253,6 +264,7 @@ static int freebsd_kq_ready(xxemul_linux_process *process, int kq);
 static uint64_t freebsd_signal(xxemul_linux_process *process, freebsd_thread *thread, uint64_t sig);
 static int bsd_family_others(const xxemul_linux_process *process);
 static int bsd_signal_due(const xxemul_linux_process *process);
+static void tux_continue(xxemul_linux_process *process);
 static uint64_t bsd_fork(xxemul_linux_process *process, int wait);
 static uint64_t bsd_wait4(xxemul_linux_process *process, const uint64_t *args);
 static uint64_t freebsd_wait6(xxemul_linux_process *process, const uint64_t *args);
@@ -364,7 +376,7 @@ static int freebsd_next(xxemul_linux_process *process)
         if (next != NULL) break;
         if (process->bsd_alarm < first && bsd_alarm_counts(process)) first = process->bsd_alarm;
         process->park_until = first;
-        if (first == BSD_FOREVER || bsd_family_others(process)) return 0;
+        if (first == BSD_FOREVER || bsd_family_others(process) || (process->tux && xxemul_console_interactive(process->emulator))) return 0;
         process->bsd_time_skipped += first > now ? first - now : 0u;
         bsd_alarm_check(process);
         if (process->exited) return 1;
@@ -491,6 +503,13 @@ static uint64_t freebsd_signal(xxemul_linux_process *process, freebsd_thread *th
     if (sig >= LINUX_NSIG) return linux_error(LINUX_EINVAL);
     if (sig == 0) return 0;
     bit = UINT64_C(1) << sig;
+    if (process->tux && (sig == 18u || bsd_signal_stops(process, sig))) { /* CONT and the ones that stop undo each other */
+        const uint64_t undone = sig == 18u ? UINT64_C(0xf) << 19 : UINT64_C(1) << 18;
+        process->bsd_pending &= ~undone;
+        for (i = 0; i < BSD_MAX_THREADS; ++i) process->threads[i].pending &= ~undone;
+        if (sig == 18u) tux_continue(process); /* also when it is blocked or ignored */
+        if (process->exited) return 0;
+    }
     for (i = 0; i < BSD_MAX_EVENTS; ++i)
         if (process->events[i].used && process->events[i].filter == -6 && process->events[i].ident == sig) ++process->events[i].data;
     waiter = thread == NULL ? bsd_sigwait_thread(process, sig) : thread->state == BSD_THREAD_WAITING && (thread->sigwait & bit) ? thread : NULL;
@@ -500,7 +519,13 @@ static uint64_t freebsd_signal(xxemul_linux_process *process, freebsd_thread *th
         return 0;
     }
     handler = process->sigaction_table[sig].handler;
-    if (handler == 1u || (handler == 0u && bsd_signal_harmless(sig))) return 0;
+    if (handler == 1u || (handler == 0u && bsd_signal_harmless(process, sig))) return 0;
+    if (process->stopped && sig != 9u) { /* it finds the signal when it goes on */
+        if (handler == 0u && bsd_signal_stops(process, sig)) return 0;
+        if (thread != NULL) thread->pending |= bit;
+        else process->bsd_pending |= bit;
+        return 0;
+    }
     if (thread == NULL) {
         thread = bsd_signal_thread(process, sig);
         if (thread == NULL) {
@@ -509,12 +534,13 @@ static uint64_t freebsd_signal(xxemul_linux_process *process, freebsd_thread *th
         }
     }
     if (handler == 0u && !(thread->sigmask >> (sig - 1u) & 1u)) {
-        bsd_signal_end(process, sig);
+        if (bsd_signal_stops(process, sig)) (void)tux_stop(process, sig);
+        else bsd_signal_end(process, sig);
         return 0;
     }
     thread->pending |= bit;
     if (thread->state == BSD_THREAD_WAITING && !(thread->sigmask >> (sig - 1u) & 1u)) {
-        const int again = thread->channel == BSD_CHANGE_CHANNEL && (process->sigaction_table[sig].flags & 2u); /* SA_RESTART */
+        const int again = thread->channel == BSD_CHANGE_CHANNEL && (process->sigaction_table[sig].flags & (process->tux ? 0x10000000u : 2u)); /* SA_RESTART */
         freebsd_ready(process, thread, again ? 0 : BSD_EINTR);
         thread->retrying = 0;
     }
@@ -1134,7 +1160,7 @@ static uint64_t bsd_read(xxemul_linux_process *process, int fd, uint64_t address
 /* O_CLOEXEC of open and pipe2. */
 static int bsd_cloexec(const xxemul_linux_process *process, uint64_t flags)
 {
-    return (flags & (process->openbsd ? 0x10000u : process->netbsd ? 0x400000u : 0x100000u)) != 0;
+    return (flags & (process->tux ? 0x80000u : process->openbsd ? 0x10000u : process->netbsd ? 0x400000u : 0x100000u)) != 0;
 }
 
 static uint64_t netbsd_poll(xxemul_linux_process *process, uint64_t list, uint64_t count, uint64_t deadline);
@@ -1349,6 +1375,7 @@ static uint64_t freebsd_extra(xxemul_linux_process *process, uint32_t number, co
             file->size = (size_t)value;
             bsd_same_file(process, file, file->size, 0);
             file->dirty = file->host_path[0] != '\0';
+            linux_file_changed(process, file);
             return 0;
         case 165: return freebsd_sysarch(process, args[0], args[1]);
         case 194:                                        /* getrlimit */

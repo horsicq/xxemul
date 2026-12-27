@@ -155,6 +155,9 @@ XXEMUL_API xxemul_status xxemul_elf_primary_load_cursor(xxemul *emulator, const 
 XXEMUL_API int xxemul_elf_netbsd(const uint8_t *image, size_t size);
 /** The same for OpenBSD, whose linker is /usr/libexec/ld.so. */
 XXEMUL_API int xxemul_elf_openbsd(const uint8_t *image, size_t size);
+/* A Linux program for x86, x86-64, ARM or ARM64 that names a dynamic linker: 1,
+ * and its path goes to `name`. */
+XXEMUL_API int xxemul_elf_linux_dynamic(const uint8_t *image, size_t size, char *name, size_t capacity);
 
 #ifdef __cplusplus
 }

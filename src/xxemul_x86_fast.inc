@@ -30,6 +30,7 @@ enum {
     XXEMUL_FAST_WAIT, XXEMUL_FAST_SAHF, XXEMUL_FAST_FSTSW, XXEMUL_FAST_FXCH, XXEMUL_FAST_FCOMPP, XXEMUL_FAST_FLD_QWORD, XXEMUL_FAST_FILD_DWORD,
     XXEMUL_FAST_BIT_TEST, XXEMUL_FAST_BIT_SET, XXEMUL_FAST_BIT_RESET, XXEMUL_FAST_BIT_COMPLEMENT, /* from here on flat guests only */
     XXEMUL_FAST_BIT_FORWARD, XXEMUL_FAST_BIT_REVERSE, XXEMUL_FAST_TRAILING_ZEROS, XXEMUL_FAST_LEADING_ZEROS, XXEMUL_FAST_ONES,
+    XXEMUL_FAST_X87, XXEMUL_FAST_X87_FLAGS, XXEMUL_FAST_X87_GET_STATUS, XXEMUL_FAST_X87_GET_CONTROL, XXEMUL_FAST_X87_SET_CONTROL,
     XXEMUL_FAST_MMX_MOVE, XXEMUL_FAST_MMX_LOAD, XXEMUL_FAST_MMX_STORE, XXEMUL_FAST_MMX_SIGNS,
     XXEMUL_FAST_MMX_PACKED, XXEMUL_FAST_MMX_SHIFT, XXEMUL_FAST_EMMS,
     XXEMUL_FAST_MMX_SHUFFLE_WORDS, XXEMUL_FAST_MMX_SHUFFLE_BYTES, XXEMUL_FAST_MMX_ALIGN_RIGHT,
@@ -39,7 +40,8 @@ enum {
     XXEMUL_FAST_XMM_SHUFFLE_WORDS, XXEMUL_FAST_XMM_SHUFFLE_BYTES, XXEMUL_FAST_XMM_ALIGN_RIGHT,
     XXEMUL_FAST_XMM_BYTES_LEFT, XXEMUL_FAST_XMM_BYTES_RIGHT, XXEMUL_FAST_XMM_SCALAR_SINGLE, XXEMUL_FAST_XMM_SCALAR_DOUBLE, XXEMUL_FAST_XMM_FLAGS_SINGLE,
     XXEMUL_FAST_XMM_FLAGS_DOUBLE, XXEMUL_FAST_XMM_COMPARE_SINGLE, XXEMUL_FAST_XMM_COMPARE_DOUBLE, XXEMUL_FAST_XMM_INTEGER_TO_SINGLE, XXEMUL_FAST_XMM_INTEGER_TO_DOUBLE,
-    XXEMUL_FAST_XMM_SINGLE_TO_DOUBLE, XXEMUL_FAST_XMM_DOUBLE_TO_SINGLE, XXEMUL_FAST_XMM_TO_ROUNDED,
+    XXEMUL_FAST_XMM_SINGLE_TO_DOUBLE, XXEMUL_FAST_XMM_DOUBLE_TO_SINGLE, XXEMUL_FAST_XMM_TO_ROUNDED, XXEMUL_FAST_XMM_SQRT,
+    XXEMUL_FAST_XADD, XXEMUL_FAST_CMPXCHG, XXEMUL_FAST_CMPXCHG8B, XXEMUL_FAST_SHLD, XXEMUL_FAST_SHRD,
     /* Common forms of the above, which only a block holds (xxemul_x86_blocks.inc). */
     XXEMUL_FAST_QUICK_MOVE, XXEMUL_FAST_QUICK_CONSTANT, XXEMUL_FAST_QUICK_LEA,
     XXEMUL_FAST_QUICK_LOAD_1, XXEMUL_FAST_QUICK_LOAD_2, XXEMUL_FAST_QUICK_LOAD_4, XXEMUL_FAST_QUICK_LOAD_8,
@@ -54,15 +56,30 @@ enum {
     XXEMUL_FAST_QUICK_CALL, XXEMUL_FAST_QUICK_RET, XXEMUL_FAST_QUICK_JMP, XXEMUL_FAST_QUICK_JCC,
     XXEMUL_FAST_QUICK_NOP, XXEMUL_FAST_QUICK_STORE_2,
     /* Flat guests only. The flat dispatch uses all kinds from QUICK_MOVE to
-     * FLAT_POPF, so that its jump table has no holes. */
+     * FLAT_STRING, so that its jump table has no holes. */
     XXEMUL_FAST_QUICK_PARTIAL_MOVE, XXEMUL_FAST_QUICK_PARTIAL_CONSTANT, XXEMUL_FAST_QUICK_SHR_CONSTANT, XXEMUL_FAST_QUICK_IMUL_4,
     XXEMUL_FAST_QUICK_ADC, XXEMUL_FAST_QUICK_CALL_LOAD, XXEMUL_FAST_QUICK_SET, XXEMUL_FAST_QUICK_PUSHF,
-    XXEMUL_FAST_FLAT_LAHF, XXEMUL_FAST_FLAT_SAHF, XXEMUL_FAST_FLAT_POPF,
+    XXEMUL_FAST_QUICK_STORE_IMMEDIATE_1, XXEMUL_FAST_QUICK_SBB, XXEMUL_FAST_QUICK_SBB_CONSTANT, XXEMUL_FAST_QUICK_IMUL_IMMEDIATE_4,
+    XXEMUL_FAST_QUICK_SHL_CONSTANT, XXEMUL_FAST_QUICK_SAR_CONSTANT,
+    XXEMUL_FAST_QUICK_LOAD_PAIR_4, XXEMUL_FAST_QUICK_PUSH_PAIR, XXEMUL_FAST_QUICK_POP_PAIR, XXEMUL_FAST_QUICK_POP_RET,
+    XXEMUL_FAST_QUICK_ADD_CMP_CONSTANT, XXEMUL_FAST_QUICK_CMP_LOAD_SET,
+    XXEMUL_FAST_QUICK_MOVE_PAIR, XXEMUL_FAST_QUICK_MOVE_SUB, XXEMUL_FAST_QUICK_PUSH_MOVE, XXEMUL_FAST_QUICK_STORE_ADD,
+    XXEMUL_FAST_FLAT_LAHF, XXEMUL_FAST_FLAT_SAHF, XXEMUL_FAST_FLAT_POPF, XXEMUL_FAST_FLAT_STRING,
     XXEMUL_FAST_QUICK_STORE_CONSTANT, XXEMUL_FAST_QUICK_OR_CONSTANT, XXEMUL_FAST_QUICK_XOR_CONSTANT, /* DOS only */
     XXEMUL_FAST_QUICK_LOOP, XXEMUL_FAST_QUICK_JCXZ, XXEMUL_FAST_QUICK_PUSH_CONSTANT, XXEMUL_FAST_QUICK_PUSH_SEGMENT
 };
 
 #define XXEMUL_FAST_NO_REGISTER 0xffu
+
+/* For larger operations that would cost the common ones registers and code
+ * space if a compiler put them into the loop. */
+#if defined(_MSC_VER)
+#define XXEMUL_FAST_OUT_OF_LINE __declspec(noinline)
+#elif defined(__GNUC__)
+#define XXEMUL_FAST_OUT_OF_LINE __attribute__((noinline))
+#else
+#define XXEMUL_FAST_OUT_OF_LINE
+#endif
 
 #if XXEMUL_ENABLE_WINDOWS || XXEMUL_ENABLE_ELF || XXEMUL_ENABLE_MSDOS || XXEMUL_ENABLE_WIN16 || XXEMUL_ENABLE_OS2 || XXEMUL_ENABLE_DARWIN
 /* Which operand is in memory, or that the source is a segment register (DOS). */
@@ -207,10 +224,70 @@ static uint8_t xxemul_x86_fast_string_size(const cdisasm_x86_instruction *instru
     return memory->size == 1u || memory->size == 2u || memory->size == 4u || memory->size == 8u ? memory->size : 0u;
 }
 
+enum {
+    XXEMUL_STRING_MOVS = 0xa4u, XXEMUL_STRING_CMPS = 0xa6u, XXEMUL_STRING_STOS = 0xaau, XXEMUL_STRING_LODS = 0xacu, XXEMUL_STRING_SCAS = 0xaeu
+};
+enum { XXEMUL_STRING_ONCE, XXEMUL_STRING_REPE, XXEMUL_STRING_REPNE };
+
+static int xxemul_x86_translate_flat_string(const cdisasm_x86_instruction *instruction, const uint8_t *code, uint8_t width,
+                                            xxemul_x86_fast_operation *fast)
+{
+    const uint32_t flags = instruction->opcode_flags;
+    const uint32_t repeat = flags & (CDISASM_PREFIX_EFFECTIVE_REP | CDISASM_PREFIX_EFFECTIVE_REPNE);
+    const uint8_t prefix = instruction->encoding.prefix_size;
+    const cdisasm_x86_operand *memory, *source;
+    uint8_t opcode;
+
+    if (instruction->operand_count != 2u || (unsigned)prefix + 1u != instruction->opcode_size ||
+        (flags & (CDISASM_PREFIX_ADDRESS_SIZE | CDISASM_PREFIX_LOCK)) != 0u ||
+        repeat == (CDISASM_PREFIX_EFFECTIVE_REP | CDISASM_PREFIX_EFFECTIVE_REPNE)) return 0;
+    opcode = code[prefix] & 0xfeu;
+    switch (opcode) {
+        case XXEMUL_STRING_MOVS:
+        case XXEMUL_STRING_CMPS:
+        case XXEMUL_STRING_STOS: memory = &instruction->opcode[0]; break;
+        case XXEMUL_STRING_LODS:
+        case XXEMUL_STRING_SCAS: memory = &instruction->opcode[1]; break;
+        default: return 0;
+    }
+    if (memory->type != CDISASM_OPERAND_MEMORY || (memory->flags & CDISASM_OPERAND_FLAG_IMPLICIT) == 0u || memory->size > width ||
+        (memory->size != 1u && memory->size != 2u && memory->size != 4u && memory->size != 8u)) return 0;
+    if (opcode == XXEMUL_STRING_MOVS && instruction->opcode[1].type != CDISASM_OPERAND_MEMORY) return 0;
+
+    source = &instruction->opcode[opcode == XXEMUL_STRING_CMPS ? 0 : 1];
+    fast->destination = fast->source = fast->base = fast->index = XXEMUL_FAST_NO_REGISTER;
+    fast->segment = XXEMUL_X86_DS;
+    if (source->segment_reg == CDISASM_X86_REG_FS || source->segment_reg == CDISASM_X86_REG_GS)
+        fast->segment = (uint8_t)(source->segment_reg - CDISASM_X86_REG_ES);
+    fast->kind = XXEMUL_FAST_FLAT_STRING;
+    fast->length = (uint8_t)instruction->opcode_size;
+    fast->size = memory->size;
+    fast->immediate = opcode;
+    fast->condition = repeat == CDISASM_PREFIX_EFFECTIVE_REP ? XXEMUL_STRING_REPE :
+                      repeat == CDISASM_PREFIX_EFFECTIVE_REPNE ? XXEMUL_STRING_REPNE : XXEMUL_STRING_ONCE;
+    return 1;
+}
+
 static XXEMUL_ALWAYS_INLINE uint64_t xxemul_x86_fast_load(const uint8_t *data, uint8_t size);
 static XXEMUL_ALWAYS_INLINE void xxemul_x86_fast_store(uint8_t *data, uint64_t value, uint8_t size);
 #include "xxemul_x86_fast_mmx.inc"
 #include "xxemul_x86_fast_sse.inc"
+#include "xxemul_x86_fast_x87.inc"
+
+/* LOCK memory operations are indivisible within a guest instruction. The
+ * guest's threads are scheduled between instructions and never run in parallel. */
+static int xxemul_x86_fast_lockable(cdisasm_x86_name_id name)
+{
+    switch (name) {
+        case CDISASM_X86_NAME_ADD: case CDISASM_X86_NAME_ADC: case CDISASM_X86_NAME_SUB: case CDISASM_X86_NAME_SBB:
+        case CDISASM_X86_NAME_AND: case CDISASM_X86_NAME_OR: case CDISASM_X86_NAME_XOR:
+        case CDISASM_X86_NAME_INC: case CDISASM_X86_NAME_DEC: case CDISASM_X86_NAME_NOT: case CDISASM_X86_NAME_NEG:
+        case CDISASM_X86_NAME_BTS: case CDISASM_X86_NAME_BTR: case CDISASM_X86_NAME_BTC:
+        case CDISASM_X86_NAME_XADD: case CDISASM_X86_NAME_XCHG: case CDISASM_X86_NAME_CMPXCHG:
+        case CDISASM_X86_NAME_CMPXCHG8B: return 1;
+        default: return 0;
+    }
+}
 
 /* Translate a decoded instruction, or leave kind at XXEMUL_FAST_NONE. */
 static void xxemul_x86_fast_translate(const xxemul *emulator, const cdisasm_x86_instruction *instruction, const uint8_t *code, xxemul_x86_fast_operation *result)
@@ -223,7 +300,7 @@ static void xxemul_x86_fast_translate(const xxemul *emulator, const cdisasm_x86_
     const uint8_t largest = dos ? 4u : width; /* operand */
     const int resized = (instruction->opcode_flags & CDISASM_PREFIX_OPERAND_SIZE) != 0u;
     uint8_t stack = width;
-    int kind, code_number, valid = 0, repeated = 0, vector, mmx;
+    int kind, code_number, valid = 0, repeated = 0, vector, mmx, x87;
     uint32_t accepted = CDISASM_PREFIX_SEGMENT | CDISASM_PREFIX_OPERAND_SIZE;
 
     memset(result, 0, sizeof(*result));
@@ -233,6 +310,7 @@ static void xxemul_x86_fast_translate(const xxemul *emulator, const cdisasm_x86_
     } else if (emulator->dos_mode || emulator->x86_segmented || (width != 4u && width != 8u) ||
                (emulator->windows == NULL && emulator->linux_process == NULL &&
                 !(XXEMUL_ENABLE_OS2 && emulator->os2 != NULL) && !(XXEMUL_ENABLE_DARWIN && emulator->darwin != NULL))) return;
+    if (!dos && xxemul_x86_translate_flat_string(instruction, code, width, result)) return;
     if (dos && instruction->name_id != CDISASM_X86_NAME_NONE && (instruction->opcode_flags & (CDISASM_PREFIX_EFFECTIVE_REP | CDISASM_PREFIX_EFFECTIVE_REPNE)) != 0u) {
         switch (instruction->name_id) {
             case CDISASM_X86_NAME_MOVSB: case CDISASM_X86_NAME_MOVSW: case CDISASM_X86_NAME_MOVSD:
@@ -247,13 +325,18 @@ static void xxemul_x86_fast_translate(const xxemul *emulator, const cdisasm_x86_
     }
     mmx = !dos && xxemul_x86_fast_uses_mmx(instruction);
     vector = !dos && !mmx && xxemul_x86_fast_uses_xmm(instruction);
+    x87 = !dos && width == 4u && cdisasm_instruction_has_x86_group(instruction, CDISASM_X86_GROUP_X87);
     /* The generated decoder also supplies fully described legacy MMX operands. */
-    if (mmx) accepted |= CDISASM_X86_INSTRUCTION_FLAG_GENERATED_FALLBACK;
+    if (mmx || x87) accepted |= CDISASM_X86_INSTRUCTION_FLAG_GENERATED_FALLBACK;
     if (dos) accepted |= CDISASM_PREFIX_ADDRESS_SIZE;
     else if (instruction->name_id == CDISASM_X86_NAME_TZCNT || instruction->name_id == CDISASM_X86_NAME_LZCNT || instruction->name_id == CDISASM_X86_NAME_POPCNT)
         accepted |= CDISASM_PREFIX_REP | CDISASM_PREFIX_EFFECTIVE_REP; /* a part of the opcode */
-    if (native_dos && (instruction->name_id == CDISASM_X86_NAME_FSTSW || instruction->name_id == CDISASM_X86_NAME_FNSTSW))
+    if (((native_dos || x87) && (instruction->name_id == CDISASM_X86_NAME_FSTSW || instruction->name_id == CDISASM_X86_NAME_FNSTSW)) ||
+        (x87 && instruction->name_id == CDISASM_X86_NAME_FSTCW))
         accepted |= CDISASM_PREFIX_WAIT;
+    if (!dos && (instruction->opcode_flags & CDISASM_PREFIX_LOCK) != 0u &&
+        first->type == CDISASM_OPERAND_MEMORY && xxemul_x86_fast_lockable(instruction->name_id))
+        accepted |= CDISASM_PREFIX_LOCK | CDISASM_PREFIX_EFFECTIVE_LOCK;
     if (!repeated && !vector && (instruction->opcode_flags & ~(uint32_t)(accepted | CDISASM_PREFIX_REX | CDISASM_PREFIX_REX_W |
                                                          CDISASM_X86_INSTRUCTION_FLAG_READS_STATUS_FLAGS | CDISASM_X86_INSTRUCTION_FLAG_WRITES_STATUS_FLAGS)) != 0u) return;
     /* xxemul_run() offers these to the loop matcher first. */
@@ -277,6 +360,10 @@ static void xxemul_x86_fast_translate(const xxemul *emulator, const cdisasm_x86_
     if (vector) {
         fast.stack_size = 0u;
         if (xxemul_x86_fast_translate_xmm(emulator, instruction, &fast)) *result = fast;
+        return;
+    }
+    if (x87) {
+        if (xxemul_x86_fast_translate_x87(emulator, instruction, &fast)) *result = fast;
         return;
     }
 
@@ -322,17 +409,7 @@ static void xxemul_x86_fast_translate(const xxemul *emulator, const cdisasm_x86_
         case CDISASM_X86_NAME_BTR: kind = XXEMUL_FAST_BIT_RESET; goto bits;
         case CDISASM_X86_NAME_BTC: kind = XXEMUL_FAST_BIT_COMPLEMENT;
         bits:
-            if (dos || instruction->operand_count != 2u || first->size < 2u) return;
-            if (first->type == CDISASM_OPERAND_MEMORY) {
-                /* A register may select a bit far from the operand. */
-                if (second->type != CDISASM_OPERAND_IMMEDIATE) return;
-                if (kind == XXEMUL_FAST_BIT_TEST) {
-                    fast.size = first->size;
-                    valid = xxemul_x86_fast_source(emulator, first, &fast);
-                    fast.immediate = second->imm;
-                    break;
-                }
-            }
+            if (dos || first->size < 2u || (second->type != CDISASM_OPERAND_IMMEDIATE && second->type != CDISASM_OPERAND_REGISTER)) return;
             goto two;
         case CDISASM_X86_NAME_BSF: kind = XXEMUL_FAST_BIT_FORWARD; goto count;
         case CDISASM_X86_NAME_BSR: kind = XXEMUL_FAST_BIT_REVERSE; goto count;
@@ -459,14 +536,30 @@ static void xxemul_x86_fast_translate(const xxemul *emulator, const cdisasm_x86_
         case CDISASM_X86_NAME_RCR: kind = XXEMUL_FAST_RCR; goto shift;
         case CDISASM_X86_NAME_XCHG:
             kind = XXEMUL_FAST_XCHG;
-            /* The order of the operands does not matter: keep memory first. */
-            if (second->type == CDISASM_OPERAND_MEMORY) {
-                const cdisasm_x86_operand *swapped = first;
-                first = second;
-                second = swapped;
-            }
             if (second->type == CDISASM_OPERAND_REGISTER) goto two;
             break;
+        case CDISASM_X86_NAME_XADD:
+        case CDISASM_X86_NAME_CMPXCHG:
+            if (dos || second->type != CDISASM_OPERAND_REGISTER) return;
+            kind = instruction->name_id == CDISASM_X86_NAME_XADD ? XXEMUL_FAST_XADD : XXEMUL_FAST_CMPXCHG;
+            goto two;
+        case CDISASM_X86_NAME_CMPXCHG8B:
+            kind = XXEMUL_FAST_CMPXCHG8B;
+            valid = !dos && instruction->operand_count == 1u && first->size == 8u && first->type == CDISASM_OPERAND_MEMORY &&
+                    xxemul_x86_fast_destination(emulator, first, &fast);
+            break;
+        case CDISASM_X86_NAME_SHLD:
+        case CDISASM_X86_NAME_SHRD: {
+            const cdisasm_x86_operand *count = &instruction->opcode[2];
+            if (dos || first->size < 2u || second->type != CDISASM_OPERAND_REGISTER || first->size != second->size ||
+                instruction->operand_count != 3u || count->size != 1u) return;
+            kind = instruction->name_id == CDISASM_X86_NAME_SHLD ? XXEMUL_FAST_SHLD : XXEMUL_FAST_SHRD;
+            if (count->type == CDISASM_OPERAND_IMMEDIATE) fast.immediate = count->imm;
+            else if (count->type == CDISASM_OPERAND_REGISTER && count->reg == CDISASM_X86_REG_CL) fast.condition = 1u;
+            else return;
+            valid = xxemul_x86_fast_destination(emulator, first, &fast) && xxemul_x86_fast_source(emulator, second, &fast);
+            break;
+        }
         case CDISASM_X86_NAME_IMUL:
             if (instruction->operand_count == 1u) {
                 kind = XXEMUL_FAST_IMUL_WIDE;
@@ -484,7 +577,6 @@ static void xxemul_x86_fast_translate(const xxemul *emulator, const cdisasm_x86_
             break;
         case CDISASM_X86_NAME_DIV:
         case CDISASM_X86_NAME_IDIV:
-            if (first->size == 8u) return;
             kind = instruction->name_id == CDISASM_X86_NAME_DIV ? XXEMUL_FAST_DIV : XXEMUL_FAST_IDIV;
             goto wide;
         case CDISASM_X86_NAME_MUL:
@@ -536,7 +628,7 @@ static void xxemul_x86_fast_translate(const xxemul *emulator, const cdisasm_x86_
         case CDISASM_X86_NAME_PUSHF:
             kind = XXEMUL_FAST_PUSHF;
             fast.stack_size = 2u;
-            valid = dos;
+            valid = 1;
             break;
         case CDISASM_X86_NAME_PUSHFD:
             kind = XXEMUL_FAST_PUSHF;
@@ -549,8 +641,8 @@ static void xxemul_x86_fast_translate(const xxemul *emulator, const cdisasm_x86_
         case CDISASM_X86_NAME_POPFD:
         case CDISASM_X86_NAME_POPFQ:
             kind = dos ? XXEMUL_FAST_POPF : XXEMUL_FAST_FLAT_POPF;
-            fast.stack_size = instruction->name_id == CDISASM_X86_NAME_POPF ? 2u : 4u;
-            if (!dos) fast.size = instruction->name_id == CDISASM_X86_NAME_POPF ? 2u : width;
+            fast.stack_size = instruction->name_id == CDISASM_X86_NAME_POPF ? 2u : instruction->name_id == CDISASM_X86_NAME_POPFD ? 4u : 8u;
+            if (!dos) fast.size = fast.stack_size;
             valid = !dos || (native_dos && instruction->operand_count == 0u);
             break;
         case CDISASM_X86_NAME_IRET:
@@ -836,6 +928,8 @@ static inline void xxemul_x86_fast_store(uint8_t *data, uint64_t value, uint8_t 
     for (uint8_t i = 0u; i < size; ++i) data[i] = (uint8_t)(value >> (i * 8u));
 #endif
 }
+
+#include "xxemul_x86_fast_string.inc"
 
 static XXEMUL_ALWAYS_INLINE void xxemul_x86_fast_set_register(uint64_t *reg, uint64_t value, uint8_t size, uint8_t shift, uint64_t address_mask)
 {

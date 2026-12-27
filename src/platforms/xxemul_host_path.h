@@ -30,6 +30,8 @@ int xxemul_host_directory_remove(const char *path);
 int xxemul_host_file_rename(const char *source, const char *destination);
 int xxemul_host_file_replace(const char *source, const char *destination, int overwrite);
 int xxemul_host_file_dos_attributes(const char *path, uint16_t *attributes, int set);
+/* The time of the last change of a file or folder, in nanoseconds since 1970. 0 on failure. */
+int xxemul_host_file_modified(const char *path, uint64_t *nanoseconds, int set);
 /* Set creation time in Unix seconds where the host filesystem supports it. */
 int xxemul_host_file_set_creation_time(const char *path, int64_t seconds);
 /* Model DOS allocation units as 4 KiB clusters. */
@@ -55,5 +57,9 @@ void xxemul_host_mounts_free(xxemul_host_mounts *mounts);
 const char *xxemul_host_mounts_unix(const xxemul_host_mounts *mounts, const char *guest, const char **relative);
 /* As above for "VOLUME:rest"; the volume name is case-insensitive. */
 const char *xxemul_host_mounts_volume(const xxemul_host_mounts *mounts, const char *guest, const char **relative);
+
+/* A clock of the host that only goes on, and a short rest for one that has nothing to do. */
+uint64_t xxemul_host_milliseconds(void);
+void xxemul_host_pause(unsigned milliseconds);
 
 #endif

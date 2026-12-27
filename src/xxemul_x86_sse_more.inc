@@ -167,6 +167,21 @@ static double sse_square_root(double value)
     return sqrt(value);
 }
 
+static void xxemul_x86_sse_sqrt(uint8_t *xmm, uint64_t bits, size_t width)
+{
+    if (width == 8u) {
+        double value;
+        memcpy(&value, &bits, sizeof(value));
+        value = sse_square_root(value);
+        memcpy(xmm, &value, sizeof(value));
+    } else {
+        float value;
+        memcpy(&value, &bits, sizeof(value));
+        value = (float)sse_square_root(value);
+        memcpy(xmm, &value, sizeof(value));
+    }
+}
+
 /* mode: 0 nearest even, 1 down, 2 up, 3 to zero. The host rounds to nearest. */
 static double sse_round(double value, unsigned mode)
 {
@@ -291,15 +306,17 @@ static xxemul_status xxemul_x86_sse_more(xxemul *e, const cdisasm_x86_instructio
             if (x == NULL) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             status = xxemul_x86_read_xmm_scalar(e, insn, src, next_ip, width, &value);
             if (status != XXEMUL_STATUS_OK) return status;
-            if (width == 8u) {
+            if (name == CDISASM_X86_NAME_SQRTSD || name == CDISASM_X86_NAME_SQRTSS) {
+                xxemul_x86_sse_sqrt(x, value, width);
+            } else if (width == 8u) {
                 double d;
                 memcpy(&d, &value, 8u);
-                d = name == CDISASM_X86_NAME_SQRTSD ? sse_square_root(d) : sse_round(d, mode);
+                d = sse_round(d, mode);
                 memcpy(x, &d, 8u);
             } else {
                 float f;
                 memcpy(&f, &value, 4u);
-                f = name == CDISASM_X86_NAME_SQRTSS ? (float)sse_square_root(f) : name == CDISASM_X86_NAME_RCPSS ? 1.0f / f :
+                f = name == CDISASM_X86_NAME_RCPSS ? 1.0f / f :
                     name == CDISASM_X86_NAME_RSQRTSS ? (float)(1.0 / sse_square_root(f)) : (float)sse_round(f, mode);
                 memcpy(x, &f, 4u);
             }

@@ -19,6 +19,7 @@ const guest_backend *win16_backend(void)
         .exit_code = guest_exit_code,
         .error = guest_error,
         .key = guest_key,
+        .answer_default = guest_answer_default,
         .cpu = guest_cpu,
         .publish_video = guest_publish_video,
         .device_caps = guest_device_caps,

@@ -8,6 +8,15 @@
 #include "xxemul/xxemul_dotnet_runtime.h"
 xxemul_status xxemul_dotnet_debug_console_call(void *context, xxemul_dotnet_vm *vm, const xxemul_dotnet_method_info *method,
                                                const xxemul_dotnet_value *arguments, size_t count, xxemul_dotnet_value *result);
+typedef int (*xxemul_dotnet_intrinsic_filter)(void *context, const xxemul_dotnet_method_info *method);
+void xxemul_dotnet_vm_filter_intrinsics(xxemul_dotnet_vm *vm, xxemul_dotnet_intrinsic_filter filter);
+xxemul_status xxemul_dotnet_vm_alloc_string(xxemul_dotnet_vm *vm, size_t bytes, uint32_t *reference, char **text);
+void xxemul_dotnet_vm_finish_string(xxemul_dotnet_vm *vm, uint32_t reference);
+size_t xxemul_dotnet_vm_string_units(const xxemul_dotnet_vm *vm, uint32_t reference, int *ascii);
+enum { XXEMUL_DOTNET_STRING_LENGTH = 1, XXEMUL_DOTNET_STRING_CHAR = 2 };
+void xxemul_dotnet_vm_bind_bcl(xxemul_dotnet_vm *vm, uint64_t *calls, const size_t *native_bytes, size_t native_limit);
+uint32_t *xxemul_dotnet_vm_bcl_binding(xxemul_dotnet_vm *vm, const xxemul_dotnet_method_info *method);
+
 
 /* element_type uses the ECMA-335 ELEMENT_TYPE_* byte values. */
 typedef struct xxemul_dotnet_type {

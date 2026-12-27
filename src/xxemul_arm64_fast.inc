@@ -833,7 +833,18 @@ static void xxemul_arm64_decode(xxemul_arm_block_op *op, uint32_t word, uint64_t
     }
 }
 
-static void xxemul_arm64_build_block(xxemul_arm_block *block, const uint8_t *code, uint64_t pc, uint64_t end)
+/* The functions for the floating-point and vector registers do not look at
+ * every reserved bit: the decoder, which a step asks first, does. */
+static int xxemul_arm64_valid(xxemul *emulator, uint32_t word, uint64_t pc)
+{
+    cdisasm_arm_instruction instruction;
+    cdisasm_arm_decode_flags flags = CDISASM_ARM_DECODE_FLAGS_NONE_INITIALIZER;
+    const uint8_t bytes[4] = {(uint8_t)word, (uint8_t)(word >> 8u), (uint8_t)(word >> 16u), (uint8_t)(word >> 24u)};
+    return cdisasm_arm_decode(emulator->cpu_id, xxemul_arm_cdisasm_mode(emulator), bytes, sizeof(bytes), pc, &flags, &instruction) == 4u &&
+           !(instruction.instruction_flags & (CDISASM_ARM_INSTRUCTION_FLAG_ILLEGAL | CDISASM_ARM_INSTRUCTION_FLAG_UNPREDICTABLE));
+}
+
+static void xxemul_arm64_build_block(xxemul *emulator, xxemul_arm_block *block, const uint8_t *code, uint64_t pc, uint64_t end)
 {
     unsigned count = 0u;
     do {
@@ -841,6 +852,8 @@ static void xxemul_arm64_build_block(xxemul_arm_block *block, const uint8_t *cod
         const unsigned offset = count * 4u;
         const uint32_t word = (uint32_t)xxemul_arm64_load(code + offset, 4u);
         xxemul_arm64_decode(op, word, pc + offset);
+        if ((op->kind == XXEMUL_A64_FP || (op->kind == XXEMUL_A64_MEMORY && ((word >> 26u) & 1u))) && !xxemul_arm64_valid(emulator, word, pc + offset))
+            op->kind = XXEMUL_A64_STOP;
         ++count;
         if (op->kind == XXEMUL_A64_B || op->kind == XXEMUL_A64_BR || op->kind == XXEMUL_A64_STOP) break;
     } while (count < XXEMUL_ARM_BLOCK_LENGTH && count * 4u < end - pc);
@@ -870,7 +883,7 @@ static uint64_t xxemul_arm64_run_blocks(xxemul *emulator, xxemul_arm64_view *vie
         if ((pc < code_low || pc >= code_high) && ((pc & 3u) != 0u || !xxemul_arm64_code(emulator, view, pc, &code_low, &code_high, &code))) break;
         start = code + (size_t)(pc - code_low);
         if (block->key != key || block->length - 4u >= code_high - pc || !xxemul_arm_same_block(block, start)) {
-            xxemul_arm64_build_block(block, start, pc, code_high);
+            xxemul_arm64_build_block(emulator, block, start, pc, code_high);
             block->key = key;
         }
         view->block_start = (uintptr_t)start;

@@ -35,6 +35,7 @@ typedef struct guest_backend {
     int (*key)(guest_machine *guest, uint8_t ascii, uint8_t scan_code);
 
     /* Optional (NULL when the backend does not provide it). */
+    int (*answer_default)(guest_machine *guest);
     xxemul *(*cpu)(guest_machine *guest);
     xxemul *(*debug_target)(guest_machine *guest, xxemul_image_format *format, uint64_t *entry);
 

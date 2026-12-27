@@ -72,6 +72,7 @@ static void linux_state_clear_pointers(xxemul_linux_process *process)
     memset(&process->mounts, 0, sizeof(process->mounts));
     process->syscall_stats_enabled = 0; /* a diagnostic switch of the host environment */
     process->image = NULL;
+    process->stopped = process->stop_report = 0; /* alone, it runs */
 }
 
 static int linux_state_page_stored(const uint8_t *page)
@@ -258,7 +259,7 @@ xxemul_status xxemul_linux_state_prepare(xxemul *emulator, const uint8_t *data, 
     self_hash = xxemul_state_get_u64(&cursor);
     if (cursor.failed) goto failed;
     if (live->exec_successor || process->exec_successor || !process->is_64 != !live->is_64 || !process->big_endian != !live->big_endian ||
-        !process->freebsd != !live->freebsd || !process->netbsd != !live->netbsd || !process->openbsd != !live->openbsd || self_size != (uint64_t)live->self_size ||
+        !process->freebsd != !live->freebsd || !process->netbsd != !live->netbsd || !process->openbsd != !live->openbsd || !process->tux != !live->tux || self_size != (uint64_t)live->self_size ||
         self_hash != linux_state_hash(live->self_data, live->self_size)) {
         xxemul_state_message(error, error_size, "The state file was saved from another program than the one loaded now");
         status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;

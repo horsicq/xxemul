@@ -9,6 +9,7 @@
  * address_size the operation (of XXEMUL_FAST_XMM_PACKED and _SCALAR_*). */
 
 static uint64_t xxemul_x86_sse_convert_to_integer(xxemul *emulator, double value, size_t width, int truncate);
+static void xxemul_x86_sse_sqrt(uint8_t *xmm, uint64_t bits, size_t width);
 
 static int xxemul_x86_fast_is_xmm(const cdisasm_x86_operand *operand)
 {
@@ -157,6 +158,10 @@ static int xxemul_x86_fast_translate_xmm(const xxemul *emulator, const cdisasm_x
         case CDISASM_X86_NAME_CVTSD2SS:
             fast->kind = XXEMUL_FAST_XMM_DOUBLE_TO_SINGLE;
             return into && xxemul_x86_fast_xmm_source(emulator, second, 8u, fast);
+        case CDISASM_X86_NAME_SQRTSS:
+        case CDISASM_X86_NAME_SQRTSD:
+            fast->kind = XXEMUL_FAST_XMM_SQRT;
+            return into && xxemul_x86_fast_xmm_source(emulator, second, instruction->name_id == CDISASM_X86_NAME_SQRTSS ? 4u : 8u, fast);
         case CDISASM_X86_NAME_ADDSS: case CDISASM_X86_NAME_ADDSD: operation = XXEMUL_PACKED128_SCALAR_ADD; goto scalar;
         case CDISASM_X86_NAME_SUBSS: case CDISASM_X86_NAME_SUBSD: operation = XXEMUL_PACKED128_SCALAR_SUB; goto scalar;
         case CDISASM_X86_NAME_MULSS: case CDISASM_X86_NAME_MULSD: operation = XXEMUL_PACKED128_SCALAR_MUL; goto scalar;
@@ -309,6 +314,13 @@ static int xxemul_x86_fast_execute_xmm(xxemul *emulator, const xxemul_x86_fast_o
             memcpy(xmm, copy, 16u);
             return 0;
         }
+        case XXEMUL_FAST_XMM_SQRT:
+            if (fast->memory != XXEMUL_FAST_MEMORY_SOURCE) {
+                right = 0u;
+                memcpy(&right, other, fast->source_size);
+            }
+            xxemul_x86_sse_sqrt(xmm, right, fast->source_size);
+            return 0;
         default: break;
     }
 

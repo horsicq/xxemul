@@ -17,6 +17,8 @@
 #include <windows.h>
 #else
 #include <dirent.h>
+#include <sys/time.h>
+#include <time.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -552,6 +554,54 @@ int xxemul_host_file_dos_attributes(const char *path, uint16_t *attributes, int 
 #endif
 }
 
+int xxemul_host_file_modified(const char *path, uint64_t *nanoseconds, int set)
+{
+#if defined(_WIN32)
+    const uint64_t epoch = UINT64_C(116444736000000000);
+    wchar_t buffer[MAX_PATH];
+    wchar_t *wide = native_path(path, buffer, MAX_PATH);
+    ULARGE_INTEGER ticks;
+    FILETIME time;
+    int ok = 0;
+    if (!wide) return 0;
+    if (set) {
+        HANDLE handle = CreateFileW(wide, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        if (handle != INVALID_HANDLE_VALUE) {
+            ticks.QuadPart = *nanoseconds / 100u + epoch;
+            time.dwLowDateTime = ticks.LowPart; time.dwHighDateTime = ticks.HighPart;
+            ok = SetFileTime(handle, NULL, NULL, &time) != 0;
+            CloseHandle(handle);
+        }
+    } else {
+        WIN32_FILE_ATTRIBUTE_DATA info;
+        if (GetFileAttributesExW(wide, GetFileExInfoStandard, &info)) {
+            ticks.LowPart = info.ftLastWriteTime.dwLowDateTime; ticks.HighPart = info.ftLastWriteTime.dwHighDateTime;
+            *nanoseconds = ticks.QuadPart > epoch ? (ticks.QuadPart - epoch) * 100u : 0u;
+            ok = 1;
+        }
+    }
+    if (wide != buffer) free(wide);
+    return ok;
+#else
+    struct stat info;
+    if (lstat(path, &info) != 0 || S_ISLNK(info.st_mode)) return 0;
+    if (set) {
+        struct timeval times[2];
+        times[0].tv_sec = info.st_atime; times[0].tv_usec = 0;
+        times[1].tv_sec = (time_t)(*nanoseconds / 1000000000u);
+        times[1].tv_usec = (suseconds_t)(*nanoseconds % 1000000000u / 1000u);
+        return utimes(path, times) == 0;
+    }
+#if defined(__APPLE__)
+    *nanoseconds = (uint64_t)info.st_mtimespec.tv_sec * 1000000000u + (uint64_t)info.st_mtimespec.tv_nsec;
+#else
+    *nanoseconds = (uint64_t)info.st_mtim.tv_sec * 1000000000u + (uint64_t)info.st_mtim.tv_nsec;
+#endif
+    return 1;
+#endif
+}
+
 int xxemul_host_file_set_creation_time(const char *path, int64_t seconds)
 {
 #if defined(_WIN32)
@@ -683,4 +733,27 @@ const char *xxemul_host_mounts_volume(const xxemul_host_mounts *mounts, const ch
         return mounts->items[i].root;
     }
     return NULL;
+}
+
+uint64_t xxemul_host_milliseconds(void)
+{
+#if defined(_WIN32)
+    return GetTickCount64();
+#else
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) return 0;
+    return (uint64_t)now.tv_sec * 1000u + (uint64_t)now.tv_nsec / 1000000u;
+#endif
+}
+
+void xxemul_host_pause(unsigned milliseconds)
+{
+#if defined(_WIN32)
+    Sleep(milliseconds);
+#else
+    struct timespec rest;
+    rest.tv_sec = (time_t)(milliseconds / 1000u);
+    rest.tv_nsec = (long)(milliseconds % 1000u) * 1000000L;
+    (void)nanosleep(&rest, NULL);
+#endif
 }

@@ -1227,6 +1227,29 @@ static uint32_t win_fold(char value)
     return code - 'A' < 26u ? code + 32u : code;
 }
 
+/* A trace variable of the environment is read once: getenv() searches the whole
+ * environment, and some of these places are passed at every API call. */
+static int win_trace_option(int *state, const char *name)
+{
+    if (*state < 0) *state = getenv(name) != NULL;
+    return *state;
+}
+static int win_trace_apis(void)
+{
+    static int state = -1;
+    return win_trace_option(&state, "XXEMUL_WIN_TRACE_APIS");
+}
+static int win_trace_memory(void)
+{
+    static int state = -1;
+    return win_trace_option(&state, "XXEMUL_TRACE_MEM");
+}
+static int win_trace_seh(void)
+{
+    static int state = -1;
+    return win_trace_option(&state, "XXEMUL_SEH_TRACE");
+}
+
 static int win_equal(const char *left, const char *right)
 {
     while (*left != '\0' && *right != '\0') {
@@ -14012,7 +14035,8 @@ static void win_call_resolve(win_api *api)
 
 static void win_call_trace(const win_api *api, const uint64_t *arg)
 {
-    if (getenv("XXEMUL_WIN_API_TRACE"))
+    static int state = -1;
+    if (win_trace_option(&state, "XXEMUL_WIN_API_TRACE"))
         fprintf(stderr, "[xxemul API] %s::%s arg0=%llx arg1=%llx\n", api->module, api->name,
                 (unsigned long long)arg[0], (unsigned long long)arg[1]);
 }
@@ -15120,7 +15144,7 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
                 handle = win_file_open(process, text, (uint32_t)arg[1], 3u);
                 status = handle != invalid ? 0u : win_nt_status(process->last_error);
             }
-            if (getenv("XXEMUL_WIN_TRACE_APIS") != NULL)
+            if (win_trace_apis())
                 fprintf(stderr, "[xxemul NtOpenFile] path=%s handle=%llx status=%x\n", text, (unsigned long long)handle, (unsigned)status);
             if (!win_store(process, arg[0], word_size, handle)) status = UINT32_C(0xc0000005);
         }
@@ -21023,7 +21047,7 @@ static int win_arm_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
         *status = win_initterm_continue(process, ip, info);
         return 1;
     }
-    if (getenv("XXEMUL_WIN_TRACE_APIS") != NULL)
+    if (win_trace_apis())
         fprintf(stderr, "[xxemul API] %s!%s return=%llx a0=%llx a1=%llx a2=%llx a3=%llx\n", api->module, api->name, (unsigned long long)return_address, (unsigned long long)arguments[0],
                 (unsigned long long)arguments[1], (unsigned long long)arguments[2], (unsigned long long)arguments[3]);
     wait_single = win_equal(api->name, "WaitForSingleObject");
@@ -21242,7 +21266,7 @@ static int win_seh_x86_registration(xxemul_windows *process, uint64_t address, u
      * bounds and readability checks below still apply. */
     if (!address || address == UINT32_MAX || !win_load(process, win_current_teb(process) + 4u, 4u, &high) ||
         !win_load(process, win_current_teb(process) + 8u, 4u, &low)) {
-        if (getenv("XXEMUL_SEH_TRACE"))
+        if (win_trace_seh())
             fprintf(stderr, "[seh] bad address/teb reg=%llx\n", (unsigned long long)address);
         return 0;
     }
@@ -21255,12 +21279,12 @@ static int win_seh_x86_registration(xxemul_windows *process, uint64_t address, u
     bottom = thread->stack_allocation && thread->stack_allocation < low ? thread->stack_allocation : (low >= 0x40000u ? low - 0x40000u : 0u);
     if (high < bottom || high - bottom < 8u || address < bottom || address > high - 8u ||
         !win_load(process, address, 4u, next) || !win_load(process, address + 4u, 4u, handler)) {
-        if (getenv("XXEMUL_SEH_TRACE"))
+        if (win_trace_seh())
             fprintf(stderr, "[seh] out of stack reg=%llx high=%llx low=%llx bottom=%llx\n",
                     (unsigned long long)address, (unsigned long long)high, (unsigned long long)low, (unsigned long long)bottom);
         return 0;
     }
-    if (getenv("XXEMUL_SEH_TRACE"))
+    if (win_trace_seh())
         fprintf(stderr, "[seh] reg=%llx next=%llx handler=%llx\n",
                 (unsigned long long)address, (unsigned long long)*next, (unsigned long long)*handler);
     return 1;
@@ -24144,8 +24168,10 @@ static uint64_t win_run_length_wrapper(xxemul_windows *process, uint64_t budget,
 #include "../../algo/dword_set/xxemul_dword_set.h"
 
 /* Can one of the loops of xxemul_windows_run_byte_loop() start with this code?
- * The table holds the first four bytes of its patterns, little-endian. Almost
- * no instruction passes, so the long comparisons stay rare. */
+ * The table holds the first four bytes of its patterns, little-endian. Some of
+ * them are common code (MOVZX ECX,CL before a XOR), and a match keeps the
+ * instruction out of the fast loop, so those patterns must also have their next
+ * four bytes. The caller has at least eight bytes of code. */
 int xxemul_windows_loop_head(const uint8_t *code)
 {
     static const uint32_t heads[XXEMUL_DWORD_SET_SIZE] = {
@@ -24165,7 +24191,17 @@ int xxemul_windows_loop_head(const uint8_t *code)
         UINT32_C(0x33c9b60f), /* win_length_entry */
         UINT32_C(0x8b424041), UINT32_C(0x75003880), /* padding: repeats */
     };
-    return xxemul_dword_set_contains(heads, win_le32(code));
+    if (!xxemul_dword_set_contains(heads, win_le32(code))) return 0;
+    switch (win_le32(code)) {
+        case UINT32_C(0x33c9b60f): return win_le32(code + 4u) == UINT32_C(0x524252d2); /* win_length_entry */
+        case UINT32_C(0x3bfc458b): return win_le32(code + 4u) == UINT32_C(0x04720845); /* symbol_head */
+        case UINT32_C(0x0100fa81): return win_le32(code + 4u) == UINT32_C(0x11730000); /* literal_bits_head */
+        case UINT32_C(0x0302e0c1): return win_le32(code + 4u) == UINT32_C(0xc88b0c43); /* range_bit */
+        case UINT32_C(0x0002c281): return win_le32(code + 4u) == UINT32_C(0xca8b0000); /* win_match_feeder */
+        case UINT32_C(0x05ec458b): return win_le32(code + 4u) == UINT32_C(0x000000c0); /* match_dispatch */
+        case UINT32_C(0x00000550): return win_le32(code + 4u) == UINT32_C(0x7ae80000); /* length_class */
+        default: return 1;
+    }
 }
 
 uint64_t xxemul_windows_run_byte_loop(xxemul_windows *process, uint64_t budget)
@@ -24376,7 +24412,7 @@ void xxemul_windows_fast_commit(xxemul_windows *process, uint64_t count)
  * scan and otherwise only acts on runtime addresses and API thunks. */
 int xxemul_windows_fast_begin_arm(const xxemul_windows *process, xxemul_windows_fast_view *view)
 {
-    if (process == NULL || process->memory_pages == NULL || getenv("XXEMUL_TRACE_MEM") != NULL || !process->process_initialized || process->startup_pending ||
+    if (process == NULL || process->memory_pages == NULL || win_trace_memory() || !process->process_initialized || process->startup_pending ||
         process->dll_depth || process->seh_depth || (process->structures_ready && process->loader_lock_held)) return 0;
     view->pages = process->memory_pages;
     view->span = process->emulator->region_size;
@@ -24697,7 +24733,7 @@ int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
         *status = XXEMUL_STATUS_ADDRESS_FAULT;
         return 1;
     }
-    if (getenv("XXEMUL_WIN_TRACE_APIS") != NULL) {
+    if (win_trace_apis()) {
         fprintf(stderr, "[xxemul API] %s!%s ip=%llx return=%llx sp=%llx a0=%llx a1=%llx a2=%llx a3=%llx\n",
                 api->module, api->name, (unsigned long long)ip, (unsigned long long)return_address,
                 (unsigned long long)process->emulator->x86.gpr[XXEMUL_X86_RSP],

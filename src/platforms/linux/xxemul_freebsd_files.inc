@@ -146,7 +146,7 @@ typedef struct freebsd_listing {
     linux_file *file;
     uint64_t parent; /* inode number base */
     int failed;
-    int netbsd, openbsd;
+    int netbsd, openbsd, tux;
 } freebsd_listing;
 
 /* Append one struct dirent of FreeBSD 12, OpenBSD or NetBSD. */
@@ -154,7 +154,7 @@ static void freebsd_add_entry(void *context, const char *name, int directory)
 {
     freebsd_listing *listing = (freebsd_listing *)context;
     linux_file *file = listing->file;
-    size_t length = strlen(name), record = ((listing->netbsd ? 13u : 24u) + length + 1u + 7u) & ~(size_t)7;
+    size_t length = strlen(name), record = ((listing->netbsd ? 13u : listing->tux ? 19u : 24u) + length + 1u + 7u) & ~(size_t)7;
     uint64_t inode = listing->parent, next;
     uint8_t *p;
     const size_t at = file->size;
@@ -188,6 +188,10 @@ static void freebsd_add_entry(void *context, const char *name, int directory)
     p[16] = (uint8_t)record;
     p[17] = (uint8_t)(record >> 8);
     p[18] = directory ? 4u : 8u;
+    if (listing->tux) {
+        memcpy(p + 19, name, length);
+        return;
+    }
     p[listing->openbsd ? 19 : 20] = (uint8_t)length;
     memcpy(p + 24, name, length);
 }
@@ -202,6 +206,7 @@ static uint64_t freebsd_open_directory(xxemul_linux_process *process, const char
     file->directory = 1;
     listing.netbsd = process->netbsd;
     listing.openbsd = process->openbsd;
+    listing.tux = process->tux;
     file->writable = 0;
     if (!freebsd_full_path(process, NULL, guest, file->guest_path, sizeof(file->guest_path))) return linux_open_failed(process, (int)fd, 36);
     snprintf(file->host_path, sizeof(file->host_path), "%s", host);

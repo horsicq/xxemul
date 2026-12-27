@@ -136,15 +136,17 @@ static void usage(void)
     puts("  --win16-profile PROFILE  Report win31 (default) or win95 Windows and DOS versions");
 #else
     puts("  --workdir DIR     Map this host directory as the guest working directory");
-#if defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD) || defined(CX_NATIVE_OPENBSD) || defined(CX_RETRO_UNIVERSAL)
-#if defined(CX_NATIVE_FREEBSD)
+#if defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD) || defined(CX_NATIVE_OPENBSD) || defined(CX_RETRO_UNIVERSAL)
+#if defined(CX_NATIVE_LINUX)
+    puts("  --root DIR        Folder with the Linux system files (lib, bin, ...), for dynamically linked programs");
+#elif defined(CX_NATIVE_FREEBSD)
     puts("  --root DIR        Folder with the FreeBSD system files (libexec, lib, ...), for dynamically linked programs");
 #elif defined(CX_NATIVE_OPENBSD)
     puts("  --root DIR        Folder with the OpenBSD system files (usr/libexec, usr/lib, ...), for dynamically linked programs");
 #elif defined(CX_NATIVE_NETBSD)
     puts("  --root DIR        Folder with the NetBSD system files (libexec, lib, usr/lib, ...), for dynamically linked programs");
 #else
-    puts("  --root DIR        Folder with the FreeBSD, NetBSD or OpenBSD system files (libexec, lib, ...), for dynamically linked programs");
+    puts("  --root DIR        Folder with the Linux, FreeBSD, NetBSD or OpenBSD system files (lib, libexec, ...), for dynamically linked programs");
 #endif
 #endif
 #endif
@@ -526,7 +528,7 @@ static int start(int argc, const char *const *argv)
 #endif
         if (index == argc) goto invalid;
         if (strcmp(argument, "--workdir") == 0) options.guest.workdir = argv[index++];
-#if defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD) || defined(CX_NATIVE_OPENBSD) || defined(CX_RETRO_UNIVERSAL)
+#if defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD) || defined(CX_NATIVE_OPENBSD) || defined(CX_RETRO_UNIVERSAL)
         else if (strcmp(argument, "--root") == 0) options.guest.system_root = argv[index++];
 #endif
         else if (strcmp(argument, "--format") == 0) options.guest.format = argv[index++];

@@ -349,6 +349,11 @@ int guest_key(guest_machine *machine, uint8_t ascii, uint8_t scan_code)
     return machine->vt->key((guest_machine *)machine->backend, ascii, scan_code);
 }
 
+int guest_answer_default(guest_machine *machine)
+{
+    return machine->vt->answer_default && machine->vt->answer_default((guest_machine *)machine->backend);
+}
+
 xxemul *guest_cpu(guest_machine *machine)
 {
     if (!machine->vt->cpu) return NULL;

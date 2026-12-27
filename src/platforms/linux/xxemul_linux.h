@@ -32,6 +32,7 @@ xxemul_status xxemul_linux_dispatch(xxemul_linux_process *process);
 void xxemul_linux_tick(xxemul_linux_process *process);
 /* NetBSD, OpenBSD: is it the first process of such a program? Then xxemul_run() runs all of them (xxemul_bsd_processes.inc). */
 int xxemul_linux_in_family(const xxemul_linux_process *process);
+int xxemul_linux_job_control(const xxemul_linux_process *process);
 xxemul_status xxemul_linux_run_family(xxemul *machine, uint64_t limit, uint64_t *executed);
 int xxemul_linux_memory_fault(xxemul_linux_process *process);
 int xxemul_elf_freebsd_dynamic(const uint8_t *image, size_t size); /* xxemul_elf.c */

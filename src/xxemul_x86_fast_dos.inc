@@ -186,31 +186,6 @@ static int xxemul_x86_fast_dos_remaps(const xxemul *emulator, const xxemul_x86_d
     return 0;
 }
 
-/* REP MOVS and REP STOS of count elements from the lowest address up, or down. */
-static void xxemul_x86_fast_repeat(uint8_t *target, const uint8_t *source, uint64_t value, uint64_t count, uint8_t size, int down)
-{
-    const uint64_t bytes = count * size;
-    uint64_t at;
-
-    if (source == NULL) {
-        uint64_t pattern = value & xxemul_mask_for_size(size);
-        if (size == 1u) {
-            memset(target, (int)pattern, (size_t)bytes);
-            return;
-        }
-        if (size == 2u) pattern |= pattern << 16u;
-        pattern |= pattern << 32u;
-        for (at = 0u; at + 8u <= bytes; at += 8u) xxemul_x86_fast_store(target + at, pattern, 8u);
-        for (; at < bytes; at += size) xxemul_x86_fast_store(target + at, value, size);
-    } else if (target + bytes <= source || source + bytes <= target) {
-        memcpy(target, source, (size_t)bytes);
-    } else if (down) { /* overlapping: later elements may read earlier ones */
-        for (at = bytes; at != 0u; at -= size) xxemul_x86_fast_store(target + at - size, xxemul_x86_fast_load(source + at - size, size), size);
-    } else {
-        for (at = 0u; at < bytes; at += size) xxemul_x86_fast_store(target + at, xxemul_x86_fast_load(source + at, size), size);
-    }
-}
-
 /* The offsets [low, high) around ip where a whole 15-byte fetch comes from one
  * piece of ordinary memory; code + offset is the host address there. */
 static int xxemul_x86_fast_dos_code(const xxemul *emulator, xxemul_x86_dos_fast_view *view, uint64_t ip, uint64_t *low, uint64_t *high, const uint8_t **code)
@@ -1052,9 +1027,11 @@ stopped:
         emulator->dos_pending_segment_fault = 0u;
         emulator->dos_pending_page_fault_error = UINT32_MAX;
         emulator->windows_native_policy_locked = 1u;
+#if XXEMUL_ENABLE_WIN16
         if (emulator->win16 != NULL) emulator->win16->error[0] = 0;
+#endif
 #if XXEMUL_ENABLE_MSDOS
-        else xxemul_dos_advance_quiet(emulator, done - clocked);
+        if (emulator->win16 == NULL) xxemul_dos_advance_quiet(emulator, done - clocked);
 #endif
     }
     return done;

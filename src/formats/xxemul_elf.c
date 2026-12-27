@@ -120,6 +120,32 @@ int xxemul_elf_freebsd_dynamic(const uint8_t *image, size_t size)
     return 0;
 }
 
+/* A Linux program for x86 or ARM with a dynamic linker: its path goes to `name`. */
+int xxemul_elf_linux_dynamic(const uint8_t *image, size_t size, char *name, size_t capacity)
+{
+    const int wide = size > 64u && image[4] == 2u;
+    uint64_t table, i, count, machine;
+    if (size < 64u || memcmp(image, "\177ELF", 4) || image[5] != 1u || (image[4] != 1u && image[4] != 2u) || (image[7] && image[7] != 3u && image[7] != 97u) ||
+        (image[16] != 2u && image[16] != 3u) || image[17])
+        return 0;
+    machine = shared_word(image + 18, 2, 0);
+    if (machine != (wide ? 62u : 3u) && machine != (wide ? 183u : 40u)) return 0;
+    table = shared_word(image + (wide ? 32 : 28), wide ? 8 : 4, 0);
+    count = shared_word(image + (wide ? 56 : 44), 2, 0);
+    if (shared_word(image + (wide ? 54 : 42), 2, 0) != (wide ? 56u : 32u) || table > size || count > (size - table) / (wide ? 56u : 32u)) return 0;
+    for (i = 0; i < count; ++i) {
+        const uint8_t *p = image + (size_t)table + (size_t)i * (wide ? 56u : 32u);
+        const uint64_t offset = shared_word(p + (wide ? 8 : 4), wide ? 8 : 4, 0), length = shared_word(p + (wide ? 32 : 16), wide ? 8 : 4, 0);
+        if (shared_word(p, 4, 0) != 3u) continue;
+        if (offset > size || length > size - offset || length < 6u || length > capacity || image[offset + length - 1u] || memcmp(image + (size_t)offset, "/lib", 4) ||
+            strstr((const char *)image + (size_t)offset, "/ld") == NULL)
+            return 0;
+        memcpy(name, image + (size_t)offset, (size_t)length);
+        return 1;
+    }
+    return 0;
+}
+
 /* A NetBSD or OpenBSD program names its dynamic linker, or carries the note of that system:
  * 0 none, 1 with the linker, 2 static. Both are mapped as they are; the start
  * code of a static one relocates itself. */
@@ -200,6 +226,7 @@ static xxemul *elf_map_dynamic(const uint8_t *image, size_t size, const char *pa
         if (emulator == NULL) return NULL;
     }
     elf_record_image(emulator, path, low + bias, high + bias, entry + bias);
+    emulator->elf_as_is = 1u;
     *status = XXEMUL_STATUS_OK;
     return emulator;
 invalid:
@@ -220,11 +247,17 @@ xxemul *xxemul_load_elf(xxemul_image_format format, const uint8_t *image, size_t
     uint64_t ppc_toc = 0;
     int ppc_descriptor = 0;
     int entry_mapped = 0, needs_libraries = 0;
+    char linker[256];
 
     xx_elf_init(&elf, io, 0);
     if (xxemul_elf_freebsd_dynamic(image, image_size) || xxemul_elf_netbsd(image, image_size) || xxemul_elf_openbsd(image, image_size)) {
         emulator = image_base ? NULL : elf_map_dynamic(image, image_size, path, status);
         if (image_base) *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+        goto done;
+    }
+    if (image_base == 0u && xxemul_elf_linux_dynamic(image, image_size, linker, sizeof(linker)) && (path == NULL || image[18] == 3u || image[18] == 62u)) {
+        /* Its dynamic linker does the work. For ARM the libraries next to the program come first (arm_link_executable). */
+        emulator = elf_map_dynamic(image, image_size, path, status);
         goto done;
     }
     *status = XXEMUL_STATUS_INVALID_IMAGE;
@@ -451,6 +484,9 @@ xxemul *xxemul_load_elf(xxemul_image_format format, const uint8_t *image, size_t
     elf_record_image(emulator, path, base, end, entry);
     elf_index_static(emulator, &elf, image, image_size, NULL, NULL, ppc_descriptor);
 done:
+    if (emulator == NULL && image_base == 0u) { /* a Linux program that needs its dynamic linker */
+        if (xxemul_elf_linux_dynamic(image, image_size, linker, sizeof(linker))) emulator = elf_map_dynamic(image, image_size, path, status);
+    }
     xx_elf_destroy(&elf);
     return emulator;
 }

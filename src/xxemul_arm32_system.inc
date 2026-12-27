@@ -90,12 +90,12 @@ static int xxemul_arm32_system(xxemul *emulator, uint64_t pc, unsigned length, x
         if ((w & UINT32_C(0xffffffc0)) == UINT32_C(0xf3bf8f40) && (w & 0x30u) != 0x30u) goto done;
         if ((w & UINT32_C(0xffe00000)) == UINT32_C(0xe8400000)) {
             const unsigned load = (w >> 20) & 1u, n = (w >> 16) & 15u, t = (w >> 12) & 15u, d = (w >> 8) & 15u;
-            if (n == 15u || t >= 13u || (load ? d != 15u : d >= 13u || d == n || d == t)) return 0;
+            if (n == 15u || t == 13u || t == 15u || (load ? d != 15u : d == 13u || d == 15u || d == n || d == t)) return 0;
             return xxemul_arm32_exclusive(emulator, load, 4u, n, t, 0u, d, (w & 0xffu) * 4u, status);
         }
         if ((w & UINT32_C(0xffe000c0)) == UINT32_C(0xe8c00040)) {
             const unsigned load = (w >> 20) & 1u, n = (w >> 16) & 15u, t = (w >> 12) & 15u, t2 = (w >> 8) & 15u, d = w & 15u, op = (w >> 4) & 3u;
-            if (op == 2u || n == 15u || t >= 13u || (op == 3u ? t2 >= 13u : t2 != 15u) || (load ? d != 15u || t == t2 : d >= 13u || d == n || d == t || d == t2)) return 0;
+            if (op == 2u || n == 15u || t == 13u || t == 15u || (op == 3u ? t2 == 13u || t2 == 15u : t2 != 15u) || (load ? d != 15u || t == t2 : d == 13u || d == 15u || d == n || d == t || d == t2)) return 0;
             return xxemul_arm32_exclusive(emulator, load, op == 3u ? 8u : op + 1u, n, t, t2, d, 0u, status);
         }
         if ((w & UINT32_C(0xfff000c0)) == UINT32_C(0xfb100000) || (w & UINT32_C(0xfff000e0)) == UINT32_C(0xfb300000) || (w & UINT32_C(0xfff000c0)) == UINT32_C(0xfbc00080)) {

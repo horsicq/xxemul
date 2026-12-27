@@ -208,10 +208,15 @@ static int input_key(terminal_input *input, int wait, uint8_t *ascii, uint8_t *s
     return 1;
 }
 
+/* A person sits at the terminal of a guest that writes escape sequences. */
+static int console_escapes;
+
 static void console_output(void *context, int stream, const void *bytes, size_t size)
 {
     (void)context;
     FILE *target = stream == 2 ? stderr : stdout;
+    /* A shell asks where the cursor is before it reads a line. Nobody answers: the reply would come as typed keys. */
+    if (console_escapes && size >= 4u && !memcmp((const char *)bytes + size - 4u, "\033[6n", 4u)) size -= 4u;
     fwrite(bytes, 1, size, target);
     fflush(target);
 }
@@ -456,6 +461,10 @@ int retro_terminal_run(const retro_options *options)
      * DOS/OS2/Win16 frontends. Do not pre-mark non-tty stdin as EOF: a pipe or a
      * redirected file is valid input and must be forwarded, not discarded. */
     guest_machine *guest = NULL;
+#ifdef _WIN32
+    HANDLE plain_output = NULL; /* its mode is to be put back */
+    DWORD plain_mode = 0;
+#endif
 #ifdef CX_NATIVE_ANDROID
     if (options->trace_limit) {
         program.native_trace = native_trace_hook;
@@ -510,6 +519,21 @@ int retro_terminal_run(const retro_options *options)
     if (!retro_trace_open(&trace, options->trace_limit, options->trace_path, error, sizeof(error))) goto done;
 #ifdef CX_RETRO_GUEST_CPU
     if (guest_cpu(guest)) (void)xxemul_console_set_mode(guest_cpu(guest), input.tty ? XXEMUL_CONSOLE_INTERACTIVE : XXEMUL_CONSOLE_LIVE);
+    console_escapes = input.tty && guest_cpu(guest) && xxemul_console_signals(guest_cpu(guest));
+#ifdef _WIN32
+    if (console_escapes) {
+        HANDLE plain = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (GetConsoleMode(plain, &plain_mode) && SetConsoleMode(plain, plain_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING)) plain_output = plain;
+    }
+#else
+    if (input.restore && guest_cpu(guest) && xxemul_console_signals(guest_cpu(guest))) { /* Ctrl+C and Ctrl+Z are keys for the guest */
+        struct termios raw;
+        if (tcgetattr(STDIN_FILENO, &raw) == 0) {
+            raw.c_lflag &= (tcflag_t)~ISIG;
+            (void)tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+        }
+    }
+#endif
 #endif
 #ifdef CX_HAS_FLOPPIES
     if (options->audio_wav_path) {
@@ -527,6 +551,8 @@ int retro_terminal_run(const retro_options *options)
     unsigned serial_deliver = 0u; /* COM ports still awaiting the current stdin byte. */
 #endif
     uint8_t ascii = 0, scan = 0;
+    uint16_t ahead[1024];
+    size_t ahead_first = 0, ahead_count = 0;
     /* DOSBox-style pacing: run at most (cycles * slice) instructions per time
      * slice, then sleep out the rest of the slice. 0 cycles disables it. */
     const unsigned pace_slice_ms = 10u;
@@ -575,6 +601,9 @@ int retro_terminal_run(const retro_options *options)
             pace_slice_start = retro_now_ms();
             pace_budget = options->cycles * pace_slice_ms;
         }
+#if defined(CX_NATIVE_WIN16) || defined(CX_RETRO_UNIVERSAL)
+        if (state == GUEST_WAITING && eof && guest_answer_default(guest)) state = GUEST_RUNNING;
+#endif
         if (state == GUEST_WAITING && eof) {
             /* Under --run-ms (headless frame grab), a title that reaches a
              * "press a key" wait has already drawn: keep it on screen until the
@@ -590,8 +619,26 @@ int retro_terminal_run(const retro_options *options)
                 break;
             }
         }
+        /* A program that reads nothing: what is typed waits here, but Ctrl+C, Ctrl+Z and Ctrl+\ reach it. */
+        uint8_t next, next_scan;
+        while (pending && console_escapes && !eof && input_key(&input, 0, &next, &next_scan) > 0) {
+            if (next == 3 || next == 26 || next == 28) {
+                ascii = next;
+                scan = 0;
+                ahead_count = 0;
+                break;
+            }
+            if (ahead_count < sizeof(ahead) / sizeof(ahead[0])) ahead[(ahead_first + ahead_count++) % (sizeof(ahead) / sizeof(ahead[0]))] = (uint16_t)(next | next_scan << 8);
+        }
+        int typed_ahead = !pending && ahead_count;
+        if (typed_ahead) {
+            ascii = (uint8_t)ahead[ahead_first];
+            scan = (uint8_t)(ahead[ahead_first] >> 8);
+            ahead_first = (ahead_first + 1u) % (sizeof(ahead) / sizeof(ahead[0]));
+            --ahead_count;
+        }
         /* Fill one character per batch so long-running keyboard polls also see input. */
-        int available = pending ? 1 : eof ? 0 : input_key(&input, state == GUEST_WAITING, &ascii, &scan);
+        int available = pending || typed_ahead ? 1 : eof ? 0 : input_key(&input, state == GUEST_WAITING, &ascii, &scan);
         if (available < 0) {
             eof = 1;
 #ifdef CX_RETRO_GUEST_CPU
@@ -602,8 +649,9 @@ int retro_terminal_run(const retro_options *options)
         }
         if (available > 0) {
 #ifdef CX_RETRO_GUEST_CPU
-            /* Raw keyboard: Ctrl+C stops a terminal guest, as it would its shell job. */
-            if (input.tty && ascii == 3 && guest_cpu(guest) && xxemul_console_program(guest_cpu(guest))) {
+            /* Raw keyboard: Ctrl+C stops a terminal guest, as it would its shell job. A Linux
+             * guest gets the key: its own terminal sends the signal to the program in front. */
+            if (input.tty && ascii == 3 && guest_cpu(guest) && xxemul_console_program(guest_cpu(guest)) && !xxemul_console_signals(guest_cpu(guest))) {
                 terminal_interrupted = SIGINT;
                 break;
             }
@@ -792,6 +840,9 @@ done:
         snprintf(error, sizeof(error), "Cannot finalize audio capture");
         if (!result) result = 2;
     }
+#endif
+#ifdef _WIN32
+    if (plain_output) SetConsoleMode(plain_output, plain_mode);
 #endif
 #if defined(CX_RETRO_TUI) && defined(_WIN32)
     if (display) SetConsoleMode(output_handle, output_mode);

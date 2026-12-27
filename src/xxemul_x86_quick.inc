@@ -20,30 +20,64 @@ case XXEMUL_FAST_QUICK_PARTIAL_MOVE:
 case XXEMUL_FAST_QUICK_PARTIAL_CONSTANT:
     xxemul_x86_fast_set_register(&gpr[fast->destination], fast->immediate, size, 0u, address_mask);
     goto finished;
-case XXEMUL_FAST_QUICK_SHR_CONSTANT: {
+case XXEMUL_FAST_QUICK_SHL_CONSTANT:
+case XXEMUL_FAST_QUICK_SHR_CONSTANT:
+case XXEMUL_FAST_QUICK_SAR_CONSTANT: {
     const unsigned count = (unsigned)fast->immediate & (size * 8u - 1u);
-    left = gpr[fast->destination] & xxemul_x86_size_mask[size];
-    result = left >> count;
+    const uint64_t mask = xxemul_x86_size_mask[size];
+    const unsigned sign_bit = size * 8u - 1u;
+    left = gpr[fast->destination] & mask;
+    result = left;
     if (count != 0u) {
-        const uint64_t carry = (left >> (count - 1u)) & 1u;
+        uint64_t carry, overflow = 0u;
+        if (fast->kind == XXEMUL_FAST_QUICK_SHL_CONSTANT) {
+            carry = (left >> (sign_bit + 1u - count)) & 1u;
+            result = (left << count) & mask;
+            overflow = (result >> sign_bit) ^ carry;
+        } else {
+            carry = (left >> (count - 1u)) & 1u;
+            if (fast->kind == XXEMUL_FAST_QUICK_SAR_CONSTANT) {
+                const uint64_t sign_fill = UINT64_C(0) - (left >> sign_bit);
+                result = (((left ^ (sign_fill & mask)) >> count) ^ sign_fill) & mask;
+            } else {
+                result = left >> count;
+                overflow = left >> sign_bit;
+            }
+        }
         xxemul_x86_settle_flags(emulator, &pending);
         emulator->x86.flags = (emulator->x86.flags & ~XXEMUL_X86_FLAG_CF) | carry;
         xxemul_x86_set_szp_flags(emulator, result, size);
         if (count == 1u)
-            emulator->x86.flags = (emulator->x86.flags & ~XXEMUL_X86_FLAG_OF) | ((left >> (size * 8u - 1u)) * XXEMUL_X86_FLAG_OF);
+            emulator->x86.flags = (emulator->x86.flags & ~XXEMUL_X86_FLAG_OF) | (overflow * XXEMUL_X86_FLAG_OF);
     }
     gpr[fast->destination] = result;
     goto finished;
 }
-case XXEMUL_FAST_QUICK_IMUL_4: {
-    const int64_t product = (int64_t)xxemul_sign_extend(gpr[fast->destination], 4u) * (int64_t)xxemul_sign_extend(gpr[fast->source], 4u);
+case XXEMUL_FAST_QUICK_IMUL_4:
+case XXEMUL_FAST_QUICK_IMUL_IMMEDIATE_4: {
+    const uint64_t factor = fast->kind == XXEMUL_FAST_QUICK_IMUL_4 ? gpr[fast->destination] : fast->immediate;
+    const int64_t product = (int64_t)xxemul_sign_extend(factor, 4u) * (int64_t)xxemul_sign_extend(gpr[fast->source], 4u);
     const uint64_t bits = XXEMUL_X86_FLAG_CF | XXEMUL_X86_FLAG_OF;
     xxemul_x86_settle_flags(emulator, &pending);
     emulator->x86.flags = (emulator->x86.flags & ~bits) | (product < INT32_MIN || product > INT32_MAX ? bits : 0u);
     gpr[fast->destination] = (uint32_t)product;
     goto finished;
 }
-case XXEMUL_FAST_QUICK_MOVE: gpr[fast->destination] = gpr[fast->source] & xxemul_x86_size_mask[fast->source_size]; goto finished;
+case XXEMUL_FAST_QUICK_MOVE_PAIR:
+    gpr[fast->destination] = gpr[fast->source] & xxemul_x86_size_mask[fast->source_size];
+    if (fast + 1 == last) goto finished;
+    ++fast;
+    /* fall through */
+case XXEMUL_FAST_QUICK_MOVE:
+quick_move:
+    gpr[fast->destination] = gpr[fast->source] & xxemul_x86_size_mask[fast->source_size];
+    goto finished;
+case XXEMUL_FAST_QUICK_MOVE_SUB:
+    gpr[fast->destination] = gpr[fast->source] & xxemul_x86_size_mask[fast->source_size];
+    if (fast + 1 == last) goto finished;
+    ++fast;
+    size = fast->size;
+    goto quick_sub;
 case XXEMUL_FAST_QUICK_CONSTANT: gpr[fast->destination] = fast->immediate; goto finished;
 case XXEMUL_FAST_QUICK_LEA:
     gpr[fast->destination] = xxemul_x86_quick_address(gpr, fast) & address_mask & xxemul_x86_size_mask[size];
@@ -58,6 +92,13 @@ case XXEMUL_FAST_QUICK_LOAD_2:
     if (data == NULL) goto stopped;
     gpr[fast->destination] = xxemul_x86_fast_load(data, 2u);
     goto finished;
+case XXEMUL_FAST_QUICK_LOAD_PAIR_4:
+    data = XXEMUL_FLAT_DATA(emulator, view, xxemul_x86_quick_address(gpr, fast) & address_mask, 4u, 0x66u);
+    if (data == NULL) goto stopped;
+    gpr[fast->destination] = xxemul_x86_fast_load(data, 4u);
+    if (fast + 1 == last) goto finished;
+    ++fast;
+    /* fall through */
 case XXEMUL_FAST_QUICK_LOAD_4:
     data = XXEMUL_FLAT_DATA(emulator, view, xxemul_x86_quick_address(gpr, fast) & address_mask, 4u, 0x66u);
     if (data == NULL) goto stopped;
@@ -73,6 +114,18 @@ case XXEMUL_FAST_QUICK_STORE_1:
     if (data == NULL) goto stopped;
     if (xxemul_x86_block_holds(block, here, data)) last = fast + 1;
     xxemul_x86_fast_store(data, gpr[fast->source], 1u);
+    goto finished;
+case XXEMUL_FAST_QUICK_STORE_IMMEDIATE_1:
+case XXEMUL_FAST_QUICK_STORE_ADD:
+    data = XXEMUL_FLAT_DATA(emulator, view, xxemul_x86_quick_address(gpr, fast) & address_mask, 1u, 0x44u);
+    if (data == NULL) goto stopped;
+    if (xxemul_x86_block_holds(block, here, data)) last = fast + 1;
+    xxemul_x86_fast_store(data, fast->immediate, 1u);
+    if (fast->kind == XXEMUL_FAST_QUICK_STORE_ADD && fast + 1 != last) {
+        ++fast;
+        size = fast->size;
+        goto quick_add;
+    }
     goto finished;
 case XXEMUL_FAST_QUICK_STORE_2:
     data = XXEMUL_FLAT_DATA(emulator, view, xxemul_x86_quick_address(gpr, fast) & address_mask, 2u, 0x44u);
@@ -93,11 +146,19 @@ case XXEMUL_FAST_QUICK_STORE_8:
     xxemul_x86_fast_store(data, gpr[fast->source], 8u);
     goto finished;
 case XXEMUL_FAST_QUICK_ADD:
+case XXEMUL_FAST_QUICK_ADD_CMP_CONSTANT:
+quick_add:
     left = gpr[fast->destination] & xxemul_x86_size_mask[size];
     right = gpr[fast->source] & xxemul_x86_size_mask[size];
     result = (left + right) & xxemul_x86_size_mask[size];
-    XXEMUL_FAST_PENDING(XXEMUL_PENDING_ADD, left, right, result, size);
     gpr[fast->destination] = result;
+    if (fast->kind == XXEMUL_FAST_QUICK_ADD_CMP_CONSTANT && fast + 1 != last) {
+        /* The non-faulting compare replaces all of the add's status flags. */
+        ++fast;
+        size = fast->size;
+        goto quick_cmp_constant;
+    }
+    XXEMUL_FAST_PENDING(XXEMUL_PENDING_ADD, left, right, result, size);
     goto finished;
 case XXEMUL_FAST_QUICK_ADD_CONSTANT:
     left = gpr[fast->destination] & xxemul_x86_size_mask[size];
@@ -113,11 +174,21 @@ case XXEMUL_FAST_QUICK_ADC:
     XXEMUL_FAST_PENDING(XXEMUL_PENDING_ADC, left, right, result, size);
     gpr[fast->destination] = result;
     goto finished;
+case XXEMUL_FAST_QUICK_SBB:
+case XXEMUL_FAST_QUICK_SBB_CONSTANT:
+    left = gpr[fast->destination] & xxemul_x86_size_mask[size];
+    right = fast->kind == XXEMUL_FAST_QUICK_SBB ? gpr[fast->source] & xxemul_x86_size_mask[size] : fast->immediate;
+    result = (left - right - xxemul_x86_pending_carry(emulator, &pending)) & xxemul_x86_size_mask[size];
+    XXEMUL_FAST_PENDING(XXEMUL_PENDING_SBB, left, right, result, size);
+    gpr[fast->destination] = result;
+    goto finished;
 case XXEMUL_FAST_QUICK_SET:
+quick_set:
     result = (uint64_t)xxemul_x86_pending_condition(emulator, &pending, fast->condition);
     xxemul_x86_fast_set_register(&gpr[fast->destination], result, 1u, 0u, address_mask);
     goto finished;
 case XXEMUL_FAST_QUICK_SUB:
+quick_sub:
     left = gpr[fast->destination] & xxemul_x86_size_mask[size];
     right = gpr[fast->source] & xxemul_x86_size_mask[size];
     result = (left - right) & xxemul_x86_size_mask[size];
@@ -167,6 +238,7 @@ case XXEMUL_FAST_QUICK_CMP:
     XXEMUL_FAST_JUMP_NEXT();
     goto finished;
 case XXEMUL_FAST_QUICK_CMP_CONSTANT:
+quick_cmp_constant:
     left = gpr[fast->destination] & xxemul_x86_size_mask[size];
     right = fast->immediate;
     result = (left - right) & xxemul_x86_size_mask[size];
@@ -188,12 +260,17 @@ case XXEMUL_FAST_QUICK_TEST_CONSTANT:
     XXEMUL_FAST_JUMP_NEXT();
     goto finished;
 case XXEMUL_FAST_QUICK_CMP_LOAD:
+case XXEMUL_FAST_QUICK_CMP_LOAD_SET:
     data = XXEMUL_FLAT_DATA(emulator, view, xxemul_x86_quick_address(gpr, fast) & address_mask, size, 0x66u);
     if (data == NULL) goto stopped;
     left = gpr[fast->destination] & xxemul_x86_size_mask[size];
     right = xxemul_x86_fast_load(data, size);
     result = (left - right) & xxemul_x86_size_mask[size];
     XXEMUL_FAST_PENDING(XXEMUL_PENDING_SUB, left, right, result, size);
+    if (fast->kind == XXEMUL_FAST_QUICK_CMP_LOAD_SET && fast + 1 != last) {
+        ++fast;
+        goto quick_set;
+    }
     XXEMUL_FAST_JUMP_NEXT();
     goto finished;
 case XXEMUL_FAST_QUICK_CMP_MEMORY:
@@ -315,6 +392,9 @@ case XXEMUL_FAST_QUICK_PUSHF:
     result = emulator->x86.flags;
     goto quick_push;
 case XXEMUL_FAST_QUICK_PUSH:
+case XXEMUL_FAST_QUICK_PUSH_PAIR:
+case XXEMUL_FAST_QUICK_PUSH_MOVE:
+quick_push_register:
     result = gpr[fast->source];
 quick_push:
     address = (gpr[XXEMUL_X86_RSP] - width) & address_mask;
@@ -323,15 +403,39 @@ quick_push:
     if (xxemul_x86_block_holds(block, here, data)) last = fast + 1;
     xxemul_x86_fast_store(data, result, width);
     gpr[XXEMUL_X86_RSP] = address;
+    if (fast + 1 != last) {
+        if (fast->kind == XXEMUL_FAST_QUICK_PUSH_PAIR) {
+            ++fast;
+            goto quick_push_register;
+        }
+        if (fast->kind == XXEMUL_FAST_QUICK_PUSH_MOVE) {
+            ++fast;
+            goto quick_move;
+        }
+    }
     goto finished;
 case XXEMUL_FAST_QUICK_POP:
+case XXEMUL_FAST_QUICK_POP_PAIR:
+case XXEMUL_FAST_QUICK_POP_RET:
+quick_pop:
     address = gpr[XXEMUL_X86_RSP] & address_mask;
     data = XXEMUL_FLAT_DATA(emulator, view, address, width, 0x66u);
     if (data == NULL) goto stopped;
     gpr[XXEMUL_X86_RSP] = (address + width) & address_mask;
     gpr[fast->destination] = xxemul_x86_fast_load(data, width); /* last: it may be the stack pointer */
+    if (fast + 1 != last) {
+        if (fast->kind == XXEMUL_FAST_QUICK_POP_PAIR) {
+            ++fast;
+            goto quick_pop;
+        }
+        if (fast->kind == XXEMUL_FAST_QUICK_POP_RET) {
+            ++fast;
+            goto quick_ret;
+        }
+    }
     goto finished;
 case XXEMUL_FAST_QUICK_RET:
+quick_ret:
     address = gpr[XXEMUL_X86_RSP] & address_mask;
     data = XXEMUL_FLAT_DATA(emulator, view, address, width, 0x66u);
     if (data == NULL) goto stopped;

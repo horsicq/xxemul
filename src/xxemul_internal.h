@@ -657,7 +657,8 @@ struct xxemul {
     uint8_t arm_flat; /* a host-driven shared library: one region without permissions */
     struct xxemul_elf_names *elf_names;
     struct xxemul_elf_image *elf_images;
-    char *linux_root; /* host folder with the system files of FreeBSD programs, or NULL */
+    char *linux_root; /* host folder with the system files of BSD and Linux programs, or NULL */
+    uint8_t elf_as_is; /* the program is mapped as it is in the file: its own dynamic linker relocates it */
     xxemul_mips64_state mips64;
     uint64_t mips64_branch_target;
     uint64_t mips64_reservation;
@@ -975,6 +976,8 @@ xxemul_status xxemul_mips_step(xxemul *emulator, xxemul_step_info *info);
 size_t xxemul_mips_format_current(xxemul *emulator, char *buffer, size_t buffer_size);
 xxemul_status xxemul_mips64_step(xxemul *emulator, xxemul_step_info *info);
 typedef void (*xxemul_console_echo)(void *context, const uint8_t *bytes, size_t size);
+/* The first half of the read below: typed keys go into the line and are shown. */
+void xxemul_console_edit(xxemul *emulator, size_t size, const char *newline, int raw, xxemul_console_echo echo, void *context);
 /* Read from the keyboard of a terminal guest: a line ending in newline (or, raw,
  * whatever has been typed). OK with *count 0 is end of file. INPUT_REQUIRED
  * leaves everything as it was; the guest's read has to be repeated. */

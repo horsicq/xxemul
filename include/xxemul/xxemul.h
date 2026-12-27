@@ -484,6 +484,8 @@ XXEMUL_API xxemul *xxemul_create_dos_file_at(xxemul_dos_format format, const cha
  * supported. FreeBSD interpreters, dependencies and legacy branding fail.
  * NetBSD (10 and 11) and OpenBSD (7.8 and 8.0) programs for i386 and amd64 are known by their note or by
  * their dynamic linker, which xxemul_linux_set_root supplies.
+ * Linux programs for x86, x86-64, ARM and AArch64 may be dynamically linked, too: their linker
+ * (/lib/ld-*) comes from the same folder. They can start other programs.
  * Mach-O starts at LC_MAIN with modeled Darwin libc/stdio/libc++ imports and
  * guest instruction execution. Its bounded filesystem bridge uses working_directory;
  * it does not run dyld, arbitrary host libraries, or host subprocesses. */
@@ -757,6 +759,8 @@ XXEMUL_API xxemul_status xxemul_console_set_mode(xxemul *emulator, xxemul_consol
 XXEMUL_API xxemul_status xxemul_console_push_key(xxemul *emulator, uint8_t ascii, uint8_t scan_code);
 /** 0: takes no console keys, 1: takes nothing else, 2: may also open windows. */
 XXEMUL_API int xxemul_console_program(const xxemul *emulator);
+/** Whether the terminal of the guest itself makes signals of Ctrl+C and Ctrl+Z (Linux programs). */
+XXEMUL_API int xxemul_console_signals(const xxemul *emulator);
 XXEMUL_API xxemul_status xxemul_windows_set_registry_file(xxemul *emulator, const char *path);
 /* Mount a FAT12/16/32 disk image as drive `drive` (A..Z) with file-level access. */
 XXEMUL_API xxemul_status xxemul_windows_mount_image(xxemul *emulator, char drive, const char *image_path, int writable);
@@ -771,7 +775,7 @@ XXEMUL_API xxemul_status xxemul_linux_mount_image(xxemul *emulator, const char *
 /* Expose a host folder at a guest path prefix such as "/mnt/d" (Linux and
  * FreeBSD guests). Call after the process has been started. */
 XXEMUL_API xxemul_status xxemul_linux_mount_directory(xxemul *emulator, const char *prefix, const char *host_directory);
-/* The host folder with the system files of a dynamically linked FreeBSD or
+/* The host folder with the system files of a dynamically linked Linux, FreeBSD,
  * NetBSD or OpenBSD program, laid out as on the system: libexec/ld-elf.so.1, lib/libc.so.7, ... The guest
  * sees it as "/". Call before the process is started. */
 XXEMUL_API xxemul_status xxemul_linux_set_root(xxemul *emulator, const char *host_directory);

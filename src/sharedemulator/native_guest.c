@@ -30,7 +30,7 @@ struct guest_machine {
     guest_output output;
     void *output_context;
     int display_enabled, dialog_reported, window_reported;
-    unsigned reported_resource;
+    unsigned reported_resource, answered_resource;
     win16_display display;
 #endif
 #ifdef CX_RETRO_DEBUG_TARGET
@@ -109,7 +109,7 @@ static int mz_header_offset(xx_io_device *file, uint32_t minimum, uint32_t *offs
 #elif defined(CX_NATIVE_OPENBSD)
 #define DYNAMIC_REFUSED "'%s' is dynamically linked and needs %s. Name the folder with the OpenBSD system files for this processor: --root DIR"
 #else
-#define DYNAMIC_REFUSED "'%s' is dynamically linked and needs %s. Only statically linked programs can run"
+#define DYNAMIC_REFUSED "'%s' is dynamically linked and needs %s. Name the folder with the Linux system files for this processor (x86, x86-64, ARM or ARM64): --root DIR"
 #endif
 #if (defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_NETBSD) || defined(CX_NATIVE_OPENBSD)) && XXEMUL_ENABLE_ELF
 /* NetBSD and OpenBSD programs may have no ABI byte: a note or the name of the dynamic linker tells them. */
@@ -455,7 +455,7 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
         xxemul_get_current_address(machine->emulator, &machine->image_entry);
 #endif
     status = xxemul_set_output_callback(machine->emulator, output, context);
-#if defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD) || defined(CX_NATIVE_OPENBSD)
+#if defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD) || defined(CX_NATIVE_OPENBSD)
     if (status == XXEMUL_STATUS_OK && options->system_root && options->system_root[0]) status = xxemul_linux_set_root(machine->emulator, options->system_root);
 #endif
     if (status == XXEMUL_STATUS_OK) {
@@ -681,33 +681,15 @@ guest_result guest_run(guest_machine *machine, size_t instructions, uint64_t *ex
             win16_console_dialog(&dialog, machine->output, machine->output_context);
             machine->dialog_reported = 1;
         }
-        if (message_box) {
-            /* Headless auto-answer: press the dialog's default button, the same
-             * policy the Win32 backend uses to auto-dismiss a MessageBox. The
-             * guest's WndProc then returns the exit value (the Win16 test GUIs
-             * post a MessageBox and expect OK). Without this the terminal loop
-             * blocks on exhausted stdin and the run is scored as a failure. */
-            xxemul_win16_respond_dialog(machine->emulator, dialog.default_button);
-            machine->dialog_reported = 0;
-            return GUEST_RUNNING;
-        }
         xxemul_win16_resource_dialog resource;
         unsigned reported = 0;
         if (status == XXEMUL_STATUS_INPUT_REQUIRED && !message_box &&
             xxemul_win16_get_resource_dialog(machine->emulator, &resource)) {
             reported = 1u + resource.resource_id;
-            if (reported != machine->reported_resource) {
-                win16_console_resource_dialog(machine, &resource);
-                /* Dismiss a modal resource dialog once by clicking its default
-                 * (IDOK); only on first sighting so a dialog that ignores the
-                 * click cannot spin. */
-                if (xxemul_win16_dialog_click(machine->emulator, 1u) == XXEMUL_STATUS_OK) {
-                    machine->reported_resource = reported;
-                    return GUEST_RUNNING;
-                }
-            }
+            if (reported != machine->reported_resource) win16_console_resource_dialog(machine, &resource);
         }
         machine->reported_resource = reported;
+        if (reported != machine->answered_resource) machine->answered_resource = 0;
     }
 #endif
 #if defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD) || defined(CX_NATIVE_OPENBSD)
@@ -820,6 +802,27 @@ int guest_key(guest_machine *machine, uint8_t ascii, uint8_t scan_code)
 }
 
 #ifdef CX_NATIVE_WIN16
+/* Batch runs have nobody to answer a dialog, so the run would stop there. The
+ * front end asks for this only after the input has ended: a script, piped keys
+ * and a person at the terminal all answer for themselves. */
+int guest_answer_default(guest_machine *machine)
+{
+    xxemul_win16_dialog dialog;
+    xxemul_win16_resource_dialog resource;
+    if (machine->display_enabled) return 0;
+    if (xxemul_win16_get_dialog(machine->emulator, &dialog)) {
+        if (xxemul_win16_respond_dialog(machine->emulator, dialog.default_button) != XXEMUL_STATUS_OK) return 0;
+        machine->dialog_reported = 0;
+        return 1;
+    }
+    /* IDOK, and only once, so that a dialog that ignores it cannot spin. */
+    if (!xxemul_win16_get_resource_dialog(machine->emulator, &resource) ||
+        machine->answered_resource == 1u + resource.resource_id ||
+        xxemul_win16_dialog_click(machine->emulator, 1u) != XXEMUL_STATUS_OK) return 0;
+    machine->answered_resource = 1u + resource.resource_id;
+    return 1;
+}
+
 int guest_win16_dialog(const guest_machine *machine, xxemul_win16_dialog *dialog)
 {
     return xxemul_win16_get_dialog(machine->emulator, dialog);

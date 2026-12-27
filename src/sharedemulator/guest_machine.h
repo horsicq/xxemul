@@ -22,6 +22,7 @@ extern "C" {
 #define guest_exit_code GUEST_SYM(_exit_code)
 #define guest_error GUEST_SYM(_error)
 #define guest_key GUEST_SYM(_key)
+#define guest_answer_default GUEST_SYM(_answer_default)
 #define guest_cpu GUEST_SYM(_cpu)
 #define guest_debug_target GUEST_SYM(_debug_target)
 #define guest_select_floppy GUEST_SYM(_select_floppy)
@@ -87,8 +88,8 @@ typedef struct guest_machine guest_machine;
 typedef struct guest_options {
     const char *path;
     const char *workdir;
-#if defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD) || defined(CX_NATIVE_OPENBSD) || defined(CX_RETRO_UNIVERSAL)
-    const char *system_root; /* folder with the libexec and lib of a BSD system, for dynamically linked programs */
+#if defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD) || defined(CX_NATIVE_OPENBSD) || defined(CX_RETRO_UNIVERSAL)
+    const char *system_root; /* folder with the system files of Linux or a BSD system, for dynamically linked programs */
 #endif
     const char *format;
     int enable_display;
@@ -212,6 +213,11 @@ xxemul *guest_cpu(guest_machine *guest);
 int guest_select_floppy(guest_machine *machine, unsigned drive, unsigned disk);
 #endif
 int guest_key(guest_machine *guest, uint8_t ascii, uint8_t scan_code);
+#if defined(CX_NATIVE_WIN16) || defined(CX_RETRO_UNIVERSAL)
+/* The input is over and nobody can answer: press the default button of the
+ * dialog the guest waits on. 0 when there is none to press. */
+int guest_answer_default(guest_machine *guest);
+#endif
 #ifndef CX_NATIVE_ANDROID
 /* Machine save-state (xxemul_save_state): write the whole guest machine to a
  * file, or restore it into this guest, between guest_run calls. Self-contained

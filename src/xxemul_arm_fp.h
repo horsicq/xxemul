@@ -457,6 +457,7 @@ static int fp_structures(xxemul *e, uint32_t w, xxemul_status *status)
                 uint8_t one[8];
                 if (!load) return 0;
                 *status = xxemul_read_memory(e, at, one, size);
+                if (*status != XXEMUL_STATUS_OK) break; /* a fault leaves the register as it was */
                 memset(v, 0, 16);
                 for (unsigned i = 0; i < total; i += size) memcpy(v + i, one, size);
             } else *status = load ? xxemul_read_memory(e, at, v + index * size, size) : xxemul_write_memory(e, at, v + index * size, size);
