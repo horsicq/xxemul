@@ -129,6 +129,11 @@ static int xxemul_arm_simd(xxemul *e, const cdisasm_arm_instruction *in, uint64_
             *status = xxemul_arm_write_register(e, reg->reg, UINT64_C(0x8004c004));
             return 1;
         }
+        /* DCZID_EL0 (S3_3_C0_C0_7): DC ZVA is not modeled, and DZP says so. */
+        if (system->imm == UINT64_C(0xd807) && name == CDISASM_ARM_NAME_MRS) {
+            *status = xxemul_arm_write_register(e, reg->reg, UINT64_C(0x14));
+            return 1;
+        }
         if (system->imm == UINT64_C(0xda20) || system->imm == UINT64_C(0xda21)) {
             uint32_t *fp_status = system->imm == UINT64_C(0xda20) ? &e->arm.fpcr : &e->arm.fpsr;
             if (name == CDISASM_ARM_NAME_MRS) *status = xxemul_arm_write_register(e, reg->reg, *fp_status);
@@ -138,8 +143,9 @@ static int xxemul_arm_simd(xxemul *e, const cdisasm_arm_instruction *in, uint64_
             }
             return 1;
         }
-        if (e->windows && system->imm == UINT64_C(0xde82)) {
-            /* TPIDR_EL0 is user TLS state; Windows ARM64's TEB is X18. */
+        if ((e->windows || e->linux_process) && system->imm == UINT64_C(0xde82)) {
+            /* TPIDR_EL0 is user TLS state: the TLS pointer on Linux, while
+             * Windows ARM64's TEB is X18. */
             if (name == CDISASM_ARM_NAME_MRS) *status = xxemul_arm_write_register(e, reg->reg, e->arm_thread_pointer_valid ? e->arm_thread_pointer : 0u);
             else {
                 *status = xxemul_arm_read_register(e, reg->reg, pc, &value, NULL);

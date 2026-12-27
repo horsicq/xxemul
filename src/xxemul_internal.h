@@ -649,6 +649,8 @@ struct xxemul {
     int mips64_delay_pending;
     int mips64_reservation_valid;
     unsigned mips64_reservation_size;
+    uint64_t arm_exclusive_address, arm_exclusive_value[2]; /* A64 load-exclusive */
+    unsigned arm_exclusive_size;                            /* bytes, 0 for no reservation */
 };
 
 cdisasm_cpu_id xxemul_default_cpu(xxemul_arch arch);
@@ -837,11 +839,16 @@ void xxemul_video_scroll_text(xxemul *emulator, uint16_t upper_left, uint16_t lo
 void xxemul_video_putc(xxemul *emulator, uint8_t character);
 void xxemul_video_putc_stream(xxemul *emulator, int stream, uint8_t character);
 void xxemul_video_teletype(xxemul *emulator, int stream, uint8_t character, uint8_t color);
+/* One character of INT 10h/AH=13h: only BEL, BS, LF and CR act as controls. */
+void xxemul_video_write_char(xxemul *emulator, uint8_t character, uint8_t attribute);
+/* The character and attribute at the cursor (INT 10h/AH=08h). */
+uint8_t xxemul_video_read_char(xxemul *emulator, uint8_t *attribute);
 void xxemul_video_cursor_load(xxemul *emulator);
 void xxemul_video_cursor_store(xxemul *emulator);
 xxemul_status xxemul_video_set_mode(xxemul *emulator, uint8_t mode);
 void xxemul_dos_video_dimensions(const xxemul *emulator, unsigned *width, unsigned *height);
 void xxemul_vga_reset_attribute_index(xxemul *emulator);
+uint8_t xxemul_vga_status_in(xxemul *emulator);
 void xxemul_vga_reset_attribute(xxemul *emulator);
 void xxemul_vga_load_text_font(xxemul *emulator, unsigned block, unsigned first, unsigned count, unsigned height, const uint8_t *glyphs);
 void xxemul_vga_set_display_start(xxemul *emulator, unsigned byte_offset);
@@ -853,6 +860,8 @@ void xxemul_video_scroll_graphics(xxemul *emulator, uint16_t upper_left, uint16_
 /* The graphics window goes to the planes, not to ordinary memory. */
 int xxemul_vga_planar_active(const xxemul *emulator);
 int xxemul_vga_planar_transfer(xxemul *emulator, uint32_t physical, void *buffer, size_t size, int writing);
+uint64_t xxemul_vga_planar_load(xxemul_vga_planar *vga, size_t offset, uint8_t size);
+void xxemul_vga_planar_store(xxemul_vga_planar *vga, size_t offset, uint64_t value, uint8_t size);
 int xxemul_vga_port_in(xxemul *emulator, uint16_t port, uint8_t *value);
 int xxemul_vga_port_out(xxemul *emulator, uint16_t port, uint8_t value);
 /* Deliver guest console bytes to the stream callback; returns 0 when none. */
@@ -898,6 +907,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info);
 /* Runs ordinary instructions of a Windows guest; returns how many (0: use xxemul_step()). */
 uint64_t xxemul_x86_run_fast(xxemul *emulator, uint64_t limit);
 uint64_t xxemul_x86_run_fast_dos(xxemul *emulator, uint64_t limit);
+uint64_t xxemul_arm64_run_fast(xxemul *emulator, uint64_t limit);
 xxemul_status xxemul_x86_load_segment(xxemul *emulator, uint8_t segment_index, uint16_t selector);
 xxemul_status xxemul_x87_push(xxemul *emulator, double value);
 xxemul_status xxemul_x87_pop(xxemul *emulator);

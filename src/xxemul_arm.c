@@ -486,6 +486,7 @@ static int xxemul_arm_condition_passed(const xxemul *emulator, cdisasm_arm_condi
         case CDISASM_ARM_CONDITION_GT: return !z && n == v;
         case CDISASM_ARM_CONDITION_LE: return z || n != v;
         case CDISASM_ARM_CONDITION_AL: return 1;
+        case CDISASM_ARM_CONDITION_NV: return emulator->mode == XXEMUL_MODE_ARM_A64; /* another AL there */
         default: return 0;
     }
 }
@@ -1671,6 +1672,8 @@ static int xxemul_arm_writes_pc(const cdisasm_arm_instruction *instruction)
     return 0;
 }
 
+#include "xxemul_arm64_atomic.inc"
+
 xxemul_status xxemul_arm_step(xxemul *emulator, xxemul_step_info *info)
 {
     cdisasm_arm_instruction instruction;
@@ -1689,6 +1692,23 @@ xxemul_status xxemul_arm_step(xxemul *emulator, xxemul_step_info *info)
     emulator->x86_fetching = 1;
     status = xxemul_arm_decode_current(emulator, &instruction);
     emulator->x86_fetching = 0;
+    if (status == XXEMUL_STATUS_DECODE_ERROR && emulator->mode == XXEMUL_MODE_ARM_A64) {
+        /* The decoder lacks LD1R to LD4R with post-index, which the interpreter
+         * knows. Nothing else that it rejects may get there. */
+        xxemul_status vector_status = XXEMUL_STATUS_OK;
+        uint8_t bytes[4];
+        if (xxemul_read_memory(emulator, current_pc, bytes, 4u) == XXEMUL_STATUS_OK && (bytes[3] & 0xbfu) == 0x0du && (bytes[2] & 0xc0u) == 0xc0u &&
+            (bytes[1] & 0xd0u) == 0xc0u && xxemul_arm_fp(emulator, current_pc, &vector_status)) {
+            if (vector_status == XXEMUL_STATUS_OK) emulator->arm.pc = current_pc + 4u;
+            if (info != NULL) {
+                info->address = current_pc;
+                info->next_address = emulator->arm.pc;
+                info->size = 4u;
+                info->instruction_id = 0u;
+            }
+            return vector_status;
+        }
+    }
     if (status != XXEMUL_STATUS_OK) {
         if (emulator->windows && status == XXEMUL_STATUS_DECODE_ERROR && instruction.last_error_id == CDISASM_STATUS_INVALID_INSTRUCTION)
             emulator->windows_exception_code = UINT32_C(0xc000001d);
@@ -1724,7 +1744,9 @@ xxemul_status xxemul_arm_step(xxemul *emulator, xxemul_step_info *info)
     }
 
     emulator->arm.pc = next_pc;
-    if (emulator->mode == XXEMUL_MODE_ARM_A64 && xxemul_arm_auth_execute(emulator, &instruction, current_pc, &status)) {
+    if (emulator->mode == XXEMUL_MODE_ARM_A64 && xxemul_arm64_atomic(emulator, (uint32_t)instruction.raw_instruction, &status)) {
+        /* Exclusive, ordered and atomic memory instructions. */
+    } else if (emulator->mode == XXEMUL_MODE_ARM_A64 && xxemul_arm_auth_execute(emulator, &instruction, current_pc, &status)) {
         /* Pointer authentication uses the same decoded instruction as tracing. */
     } else if (emulator->mode == XXEMUL_MODE_ARM_A64 && xxemul_arm_simd(emulator, &instruction, current_pc, &status)) {
         /* Vector and floating-point instructions share the normal step accounting. */
@@ -2156,3 +2178,5 @@ size_t xxemul_arm_format_current(xxemul *emulator, char *buffer, size_t buffer_s
     }
     return cdisasm_arm_format(&instruction, CDISASM_FORMAT_SYNTAX_ARM_CANONICAL, buffer, buffer_size);
 }
+
+#include "xxemul_arm64_fast.inc"

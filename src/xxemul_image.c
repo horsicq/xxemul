@@ -518,6 +518,12 @@ xxemul_status xxemul_dos_set_no_8087(xxemul *emulator, int disabled)
         return XXEMUL_STATUS_INVALID_ARGUMENT;
     }
     emulator->dos_no_8087 = disabled != 0;
+    if (emulator->region_size > 0x411u) {
+        /* Programs also read the equipment word from the BIOS data area. */
+        const uint16_t equipment = xxemul_equipment_word(emulator);
+        emulator->region_data[0x410u] = (uint8_t)equipment;
+        emulator->region_data[0x411u] = (uint8_t)(equipment >> 8u);
+    }
     return XXEMUL_STATUS_OK;
 }
 

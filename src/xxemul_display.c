@@ -51,7 +51,7 @@ typedef struct xxemul_vga_scanout {
 static const uint32_t xxemul_vga_colors[16] = {0xff000000u, 0xff0000aau, 0xff00aa00u, 0xff00aaaau, 0xffaa0000u, 0xffaa00aau, 0xffaa5500u, 0xffaaaaaau,
                                                0xff555555u, 0xff5555ffu, 0xff55ff55u, 0xff55ffffu, 0xffff5555u, 0xffff55ffu, 0xffffff55u, 0xffffffffu};
 
-/* Five-column raster glyphs; lower-case is distinct and all other bytes fall back to '?'. */
+/* Five-column raster glyphs of the ASCII characters. */
 static const uint8_t xxemul_font[95][7] = {
     ['!' - 32] = {4, 4, 4, 4, 4, 0, 4},        ['"' - 32] = {10, 10, 10, 0, 0, 0, 0},     ['#' - 32] = {10, 31, 10, 10, 31, 10, 0},
     ['$' - 32] = {4, 15, 20, 14, 5, 30, 4},    ['%' - 32] = {17, 2, 4, 8, 17, 0, 0},      ['&' - 32] = {12, 18, 20, 8, 21, 18, 13},
@@ -450,49 +450,67 @@ xxemul_status xxemul_video_pixel(xxemul *emulator, unsigned x, unsigned y, uint8
     return XXEMUL_STATUS_OK;
 }
 
+/* The four planes are handled together, plane 0 in the low byte. */
+static const uint32_t plane_bytes[16] = {
+    UINT32_C(0x00000000), UINT32_C(0x000000ff), UINT32_C(0x0000ff00), UINT32_C(0x0000ffff), UINT32_C(0x00ff0000), UINT32_C(0x00ff00ff),
+    UINT32_C(0x00ffff00), UINT32_C(0x00ffffff), UINT32_C(0xff000000), UINT32_C(0xff0000ff), UINT32_C(0xff00ff00), UINT32_C(0xff00ffff),
+    UINT32_C(0xffff0000), UINT32_C(0xffff00ff), UINT32_C(0xffffff00), UINT32_C(0xffffffff)};
+
 static uint8_t planar_read(xxemul_vga_planar *vga, size_t offset)
 {
-    uint8_t result = 0xffu;
+    uint32_t differs;
     unsigned plane;
-    for (plane = 0u; plane < 4u; ++plane) {
-        vga->latch[plane] = vga->planes[plane][offset];
-        if (vga->graphics[7] & (1u << plane)) {
-            uint8_t compare = (vga->graphics[2] & (1u << plane)) ? 0xffu : 0u;
-            result &= (uint8_t)~(vga->latch[plane] ^ compare);
-        }
-    }
-    return (vga->graphics[5] & 8u) ? result : vga->latch[vga->graphics[4] & 3u];
+    for (plane = 0u; plane < 4u; ++plane) vga->latch[plane] = vga->planes[plane][offset];
+    if (!(vga->graphics[5] & 8u)) return vga->latch[vga->graphics[4] & 3u];
+    differs = vga->latch[0] | (uint32_t)vga->latch[1] << 8u | (uint32_t)vga->latch[2] << 16u | (uint32_t)vga->latch[3] << 24u;
+    differs = (differs ^ plane_bytes[vga->graphics[2] & 15u]) & plane_bytes[vga->graphics[7] & 15u];
+    differs |= differs >> 16u;
+    return (uint8_t)~(differs | differs >> 8u);
 }
 
 static void planar_write(xxemul_vga_planar *vga, size_t offset, uint8_t value)
 {
-    unsigned plane;
-    unsigned mode = vga->graphics[5] & 3u;
-    unsigned rotate = vga->graphics[3] & 7u;
-    uint8_t rotated = (uint8_t)((value >> rotate) | (value << (8u - rotate)));
-    uint8_t mask = vga->graphics[8];
+    const uint32_t latch = vga->latch[0] | (uint32_t)vga->latch[1] << 8u | (uint32_t)vga->latch[2] << 16u | (uint32_t)vga->latch[3] << 24u;
+    const unsigned mode = vga->graphics[5] & 3u, rotate = vga->graphics[3] & 7u, selected = vga->sequencer[2];
+    uint32_t source = latch;
 
-    if (mode == 3u) mask &= rotated;
-    for (plane = 0u; plane < 4u; ++plane) {
-        unsigned select = 1u << plane;
-        uint8_t latch = vga->latch[plane];
-        uint8_t source;
-        if (!(vga->sequencer[2] & select)) continue;
-        if (mode == 1u) {
-            vga->planes[plane][offset] = latch;
-            continue;
+    if (mode != 1u) {
+        const uint8_t rotated = (uint8_t)((value >> rotate) | (value << (8u - rotate)));
+        const uint32_t mask = (uint32_t)(mode == 3u ? vga->graphics[8] & rotated : vga->graphics[8]) * UINT32_C(0x01010101);
+        if (mode == 2u) {
+            source = plane_bytes[value & 15u];
+        } else {
+            const uint32_t set = mode == 3u ? UINT32_MAX : plane_bytes[vga->graphics[1] & 15u];
+            source = (plane_bytes[vga->graphics[0] & 15u] & set) | (rotated * UINT32_C(0x01010101) & ~set);
         }
-        if (mode == 2u) source = (value & select) ? 0xffu : 0u;
-        else if (mode == 3u || (vga->graphics[1] & select)) source = (vga->graphics[0] & select) ? 0xffu : 0u;
-        else source = rotated;
         switch ((vga->graphics[3] >> 3u) & 3u) {
             case 1u: source &= latch; break;
             case 2u: source |= latch; break;
             case 3u: source ^= latch; break;
             default: break;
         }
-        vga->planes[plane][offset] = (uint8_t)((source & mask) | (latch & ~mask));
+        source = (source & mask) | (latch & ~mask);
     }
+    if (selected & 1u) vga->planes[0][offset] = (uint8_t)source;
+    if (selected & 2u) vga->planes[1][offset] = (uint8_t)(source >> 8u);
+    if (selected & 4u) vga->planes[2][offset] = (uint8_t)(source >> 16u);
+    if (selected & 8u) vga->planes[3][offset] = (uint8_t)(source >> 24u);
+}
+
+/* What xxemul_vga_planar_transfer() does when the caller knows that the window
+ * is planar and that the access is inside it. */
+uint64_t xxemul_vga_planar_load(xxemul_vga_planar *vga, size_t offset, uint8_t size)
+{
+    uint64_t value = 0u;
+    unsigned i;
+    for (i = 0u; i < size; ++i) value |= (uint64_t)planar_read(vga, offset + i) << (i * 8u);
+    return value;
+}
+
+void xxemul_vga_planar_store(xxemul_vga_planar *vga, size_t offset, uint64_t value, uint8_t size)
+{
+    unsigned i;
+    for (i = 0u; i < size; ++i) planar_write(vga, offset + i, (uint8_t)(value >> (i * 8u)));
 }
 
 int xxemul_vga_planar_active(const xxemul *emulator)
@@ -535,6 +553,15 @@ static uint8_t *indexed_register(xxemul_vga_planar *vga, uint16_t port)
 void xxemul_vga_reset_attribute_index(xxemul *emulator)
 {
     emulator->vga_attribute.data_phase = 0u;
+}
+
+/* Input status register 1 (3DAh). DOS text drivers poll display-disable bit
+ * zero as well as vertical retrace bit three. */
+uint8_t xxemul_vga_status_in(xxemul *emulator)
+{
+    static const uint8_t status_cycle[4] = {0u, 1u, 0u, 9u};
+    xxemul_vga_reset_attribute_index(emulator);
+    return status_cycle[emulator->dos_vga_retrace++ & 3u];
 }
 
 /* Set the planar CRTC display-start (byte offset into a plane), as our scanout
@@ -761,7 +788,22 @@ void xxemul_video_putc_stream(xxemul *emulator, int stream, uint8_t character)
 
 /* Teletype output (INT 10h AH=0Eh and the DOS console). In a graphics mode the
  * BIOS paints the glyph cell in the given color on background 0. */
+static void video_teletype(xxemul *emulator, int stream, uint8_t character, uint8_t color, int all_glyphs);
+
 void xxemul_video_teletype(xxemul *emulator, int stream, uint8_t character, uint8_t color)
+{
+    video_teletype(emulator, stream, character, color, 0);
+}
+
+void xxemul_video_write_char(xxemul *emulator, uint8_t character, uint8_t attribute)
+{
+    const uint8_t saved = emulator->text_attribute;
+    emulator->text_attribute = attribute;
+    video_teletype(emulator, 1, character, attribute, 1);
+    emulator->text_attribute = saved;
+}
+
+static void video_teletype(xxemul *emulator, int stream, uint8_t character, uint8_t color, int all_glyphs)
 {
     uint8_t *text = emulator->region_data + xxemul_video_text_base(emulator->video_mode);
     size_t cell;
@@ -783,10 +825,10 @@ void xxemul_video_teletype(xxemul *emulator, int stream, uint8_t character, uint
         if (emulator->cursor_column > 0u) {
             --emulator->cursor_column;
         }
-    } else if (character == '\t') {
+    } else if (character == '\t' && !all_glyphs) {
         column = ((size_t)emulator->cursor_column + 8u) & ~7u;
         emulator->cursor_column = (uint8_t)(column > columns - 1u ? columns - 1u : column);
-    } else if (character >= 32u) {
+    } else if (character >= 32u || (all_glyphs && character != 7u)) {
         cell = (size_t)emulator->cursor_row * columns + emulator->cursor_column;
         /* The CGA graphics modes have their frame buffer where the text cells are. */
         if (cell < (size_t)columns * XXEMUL_TEXT_ROWS && !xxemul_video_is_cga(mode)) {
@@ -823,6 +865,51 @@ static const uint8_t *graphics_glyph(const xxemul *emulator, uint8_t character, 
     if (address < 0x500u) return NULL;
     address += (upper ? character - 0x80u : character) * cell_height;
     return address + cell_height <= emulator->region_size ? memory + address : NULL;
+}
+
+/* One row of a character cell in the current graphics font. */
+static uint8_t graphics_glyph_row(const uint8_t *glyph, uint8_t character, unsigned y, unsigned cell_height)
+{
+    uint8_t bits = 0u;
+    if (glyph) return glyph[y];
+    if (character == 0u) return 0u;
+    for (unsigned x = 0u; x < 8u; ++x)
+        if (text_pixel(character, x, y * XXEMUL_TEXT_CELL_HEIGHT / cell_height)) bits |= (uint8_t)(0x80u >> x);
+    return bits;
+}
+
+uint8_t xxemul_video_read_char(xxemul *emulator, uint8_t *attribute)
+{
+    const uint8_t mode = emulator->video_mode;
+    const unsigned columns = xxemul_video_text_columns(mode);
+    const unsigned cell_height = graphics_cell_height(mode);
+    uint8_t rows[32] = {0};
+    *attribute = 0u;
+    if (emulator->cursor_row >= XXEMUL_TEXT_ROWS || emulator->cursor_column >= columns) return 0u;
+    if (xxemul_video_is_text(mode)) {
+        const uint8_t *cell = emulator->region_data + xxemul_video_text_base(mode) +
+                              ((size_t)emulator->cursor_row * columns + emulator->cursor_column) * 2u;
+        *attribute = cell[1];
+        return cell[0];
+    }
+    /* A graphics mode has no cells: the BIOS compares the picture with the font. */
+    if (cell_height > sizeof(rows)) return 0u;
+    for (unsigned y = 0u; y < cell_height; ++y) {
+        for (unsigned x = 0u; x < 8u; ++x) {
+            uint8_t color = 0u;
+            if (xxemul_video_pixel(emulator, emulator->cursor_column * 8u + x, emulator->cursor_row * cell_height + y, &color, 0) != XXEMUL_STATUS_OK) return 0u;
+            if (color) rows[y] |= (uint8_t)(0x80u >> x);
+        }
+    }
+    for (unsigned order = 0u; order < 256u; ++order) {
+        /* Blank cells are spaces, not one of the other blank glyphs. */
+        const uint8_t character = (uint8_t)(order == 0u ? 32u : order <= 32u ? order - 1u : order);
+        const uint8_t *glyph = graphics_glyph(emulator, character, cell_height);
+        unsigned y = 0u;
+        while (y < cell_height && graphics_glyph_row(glyph, character, y, cell_height) == rows[y]) ++y;
+        if (y == cell_height) return character;
+    }
+    return 0u;
 }
 
 void xxemul_video_draw_char(xxemul *emulator, unsigned row, unsigned column, uint8_t character, uint8_t color)
@@ -1108,6 +1195,64 @@ static const uint8_t control_font[31][7] = {
     {0x1f, 0x1f, 0x0e, 0x0e, 0x04, 0x04, 0x00}
 };
 
+/* Code page 437 characters 7Fh-AFh: accented letters, currency, fractions, quotes. */
+static const uint8_t letter_font[49][7] = {
+    {0x00, 0x04, 0x0a, 0x11, 0x11, 0x1f, 0x00}, {0x0e, 0x11, 0x10, 0x10, 0x11, 0x0e, 0x04},
+    {0x0a, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0d}, {0x02, 0x04, 0x0e, 0x11, 0x1f, 0x10, 0x0e},
+    {0x04, 0x0a, 0x0e, 0x01, 0x0f, 0x11, 0x0f}, {0x0a, 0x00, 0x0e, 0x01, 0x0f, 0x11, 0x0f},
+    {0x08, 0x04, 0x0e, 0x01, 0x0f, 0x11, 0x0f}, {0x04, 0x0a, 0x04, 0x0f, 0x11, 0x11, 0x0f},
+    {0x00, 0x00, 0x0e, 0x10, 0x11, 0x0e, 0x04}, {0x04, 0x0a, 0x0e, 0x11, 0x1f, 0x10, 0x0e},
+    {0x0a, 0x00, 0x0e, 0x11, 0x1f, 0x10, 0x0e}, {0x08, 0x04, 0x0e, 0x11, 0x1f, 0x10, 0x0e},
+    {0x0a, 0x00, 0x0c, 0x04, 0x04, 0x04, 0x0e}, {0x04, 0x0a, 0x00, 0x0c, 0x04, 0x04, 0x0e},
+    {0x08, 0x04, 0x00, 0x0c, 0x04, 0x04, 0x0e}, {0x0a, 0x00, 0x0e, 0x11, 0x1f, 0x11, 0x11},
+    {0x04, 0x0a, 0x04, 0x0e, 0x11, 0x1f, 0x11}, {0x02, 0x04, 0x1f, 0x10, 0x1e, 0x10, 0x1f},
+    {0x00, 0x00, 0x1a, 0x05, 0x0f, 0x14, 0x0f}, {0x0f, 0x14, 0x14, 0x1f, 0x14, 0x14, 0x17},
+    {0x04, 0x0a, 0x0e, 0x11, 0x11, 0x11, 0x0e}, {0x0a, 0x00, 0x0e, 0x11, 0x11, 0x11, 0x0e},
+    {0x08, 0x04, 0x0e, 0x11, 0x11, 0x11, 0x0e}, {0x04, 0x0a, 0x00, 0x11, 0x11, 0x13, 0x0d},
+    {0x08, 0x04, 0x00, 0x11, 0x11, 0x13, 0x0d}, {0x0a, 0x00, 0x11, 0x11, 0x0f, 0x01, 0x0e},
+    {0x11, 0x0e, 0x11, 0x11, 0x11, 0x11, 0x0e}, {0x11, 0x00, 0x11, 0x11, 0x11, 0x11, 0x0e},
+    {0x04, 0x04, 0x0f, 0x14, 0x14, 0x0f, 0x04}, {0x06, 0x09, 0x08, 0x1c, 0x08, 0x08, 0x1f},
+    {0x11, 0x0a, 0x1f, 0x04, 0x1f, 0x04, 0x04}, {0x1c, 0x14, 0x1c, 0x12, 0x17, 0x12, 0x11},
+    {0x02, 0x05, 0x04, 0x0e, 0x04, 0x14, 0x08}, {0x02, 0x04, 0x0e, 0x01, 0x0f, 0x11, 0x0f},
+    {0x02, 0x04, 0x00, 0x0c, 0x04, 0x04, 0x0e}, {0x02, 0x04, 0x0e, 0x11, 0x11, 0x11, 0x0e},
+    {0x02, 0x04, 0x00, 0x11, 0x11, 0x13, 0x0d}, {0x0d, 0x12, 0x00, 0x16, 0x19, 0x11, 0x11},
+    {0x0d, 0x12, 0x00, 0x19, 0x15, 0x13, 0x11}, {0x0e, 0x01, 0x0f, 0x11, 0x0f, 0x00, 0x1f},
+    {0x0e, 0x11, 0x11, 0x11, 0x0e, 0x00, 0x1f}, {0x04, 0x00, 0x04, 0x08, 0x10, 0x11, 0x0e},
+    {0x00, 0x00, 0x00, 0x1f, 0x10, 0x10, 0x00}, {0x00, 0x00, 0x00, 0x1f, 0x01, 0x01, 0x00},
+    {0x11, 0x12, 0x14, 0x0a, 0x15, 0x02, 0x07}, {0x11, 0x12, 0x14, 0x0a, 0x16, 0x0f, 0x02},
+    {0x04, 0x00, 0x04, 0x04, 0x04, 0x04, 0x04}, {0x00, 0x05, 0x0a, 0x14, 0x0a, 0x05, 0x00},
+    {0x00, 0x14, 0x0a, 0x05, 0x0a, 0x14, 0x00}
+};
+
+/* Code page 437 characters E0h-FDh: Greek and mathematics. text_pixel draws the dots F9h and FAh. */
+static const uint8_t symbol_font[30][7] = {
+    {0x00, 0x00, 0x0d, 0x12, 0x12, 0x12, 0x0d}, {0x0e, 0x11, 0x11, 0x16, 0x11, 0x11, 0x16},
+    {0x1f, 0x11, 0x10, 0x10, 0x10, 0x10, 0x10}, {0x00, 0x1f, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a},
+    {0x1f, 0x11, 0x08, 0x04, 0x08, 0x11, 0x1f}, {0x00, 0x00, 0x0f, 0x12, 0x12, 0x12, 0x0c},
+    {0x00, 0x00, 0x11, 0x11, 0x11, 0x1e, 0x10}, {0x00, 0x00, 0x1f, 0x04, 0x04, 0x04, 0x02},
+    {0x0e, 0x04, 0x0e, 0x11, 0x0e, 0x04, 0x0e}, {0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x0e},
+    {0x0e, 0x11, 0x11, 0x11, 0x0a, 0x0a, 0x1b}, {0x07, 0x08, 0x04, 0x0e, 0x11, 0x11, 0x0e},
+    {0x00, 0x00, 0x0a, 0x15, 0x15, 0x0a, 0x00}, {0x01, 0x0e, 0x13, 0x15, 0x19, 0x0e, 0x10},
+    {0x06, 0x08, 0x10, 0x1e, 0x10, 0x08, 0x06}, {0x00, 0x0e, 0x11, 0x11, 0x11, 0x11, 0x11},
+    {0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f, 0x00}, {0x04, 0x04, 0x1f, 0x04, 0x04, 0x00, 0x1f},
+    {0x08, 0x04, 0x02, 0x04, 0x08, 0x00, 0x1f}, {0x02, 0x04, 0x08, 0x04, 0x02, 0x00, 0x1f},
+    {0x02, 0x05, 0x04, 0x04, 0x04, 0x04, 0x04}, {0x04, 0x04, 0x04, 0x04, 0x04, 0x14, 0x08},
+    {0x00, 0x04, 0x00, 0x1f, 0x00, 0x04, 0x00}, {0x00, 0x09, 0x16, 0x00, 0x09, 0x16, 0x00},
+    {0x06, 0x09, 0x09, 0x06, 0x00, 0x00, 0x00}, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, {0x07, 0x04, 0x04, 0x04, 0x14, 0x0c, 0x04},
+    {0x1c, 0x12, 0x12, 0x12, 0x00, 0x00, 0x00}, {0x0c, 0x12, 0x04, 0x08, 0x1e, 0x00, 0x00}
+};
+
+/* The 5x7 glyph of a character that text_pixel does not draw as lines or blocks. */
+static const uint8_t *glyph_rows(uint8_t character)
+{
+    if (character >= 1u && character < 32u) return control_font[character - 1u];
+    if (character >= 32u && character < 127u) return xxemul_font[character - 32u];
+    if (character >= 0x7fu && character <= 0xafu) return letter_font[character - 0x7fu];
+    if (character >= 0xe0u && character <= 0xfdu && character != 0xf9u && character != 0xfau) return symbol_font[character - 0xe0u];
+    return NULL;
+}
+
 static int text_pixel(uint8_t character, unsigned x, unsigned y)
 {
 #define BOX(n, e, s, w) (((n) << 6) | ((e) << 4) | ((s) << 2) | (w))
@@ -1149,19 +1294,18 @@ static int text_pixel(uint8_t character, unsigned x, unsigned y)
     case 0xde: return x >= 4u;
     case 0xdf: return y < center_y;
     default:
-        if (character > 126u) character = '?';
         if (x < 1u || x > 5u || y < 2u || y >= 17u) return 0;
-        return ((character < 32u ? control_font[character - 1u] : xxemul_font[character - 32u])[(y - 2u) * 7u / 15u] & (1u << (5u - x))) != 0u;
+        return (glyph_rows(character)[(y - 2u) * 7u / 15u] & (1u << (5u - x))) != 0u;
     }
 }
 
 uint8_t xxemul_display_font_row(uint8_t character, unsigned height, unsigned row)
 {
     uint8_t bits = 0u;
-    if (character == 0u || character == 127u || row >= height) return 0u;
+    const uint8_t *glyph = glyph_rows(character);
+    if (character == 0u || row >= height) return 0u;
     /* The 8x8 font keeps every row of the 5x7 glyphs instead of sampling the tall cell. */
-    if (height == 8u && character < 127u)
-        return row < 7u ? (uint8_t)((character < 32u ? control_font[character - 1u] : xxemul_font[character - 32u])[row] << 2u) : 0u;
+    if (height == 8u && glyph) return row < 7u ? (uint8_t)(glyph[row] << 2u) : 0u;
     for (unsigned x = 0u; x < 8u; ++x)
         if (text_pixel(character, x, row * XXEMUL_TEXT_CELL_HEIGHT / height)) bits |= (uint8_t)(0x80u >> x);
     return bits;

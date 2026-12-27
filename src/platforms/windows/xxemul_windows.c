@@ -5077,9 +5077,9 @@ static uint64_t win_resolve_entry(xxemul_windows *process, const char *module, c
     if (process->emulator->mode == XXEMUL_MODE_X86_32 && (win_equal(name, "EventSetInformation") || win_equal(name, "EventWrite")))
         api->argument_count = 5u; /* ETW REGHANDLE (first arg) is a 64-bit value: one extra x86 stack word. */
     if (process->emulator->mode == XXEMUL_MODE_X86_32 && win_equal(name, "EventWriteTransfer")) api->argument_count = 7u;
-    if (process->emulator->mode == XXEMUL_MODE_X86_64 && strcmp(name, "_lseeki64") == 0) api->argument_count = 3u;
+    if (win_word_size(process->emulator) == 8u && strcmp(name, "_lseeki64") == 0) api->argument_count = 3u;
     if (process->emulator->mode == XXEMUL_MODE_X86_32 && strcmp(name, "_isnan") == 0) api->argument_count = 2u; /* One double in two stack words. */
-    if (process->emulator->mode == XXEMUL_MODE_X86_64 && strcmp(name, "_chsize_s") == 0) api->argument_count = 2u;
+    if (win_word_size(process->emulator) == 8u && strcmp(name, "_chsize_s") == 0) api->argument_count = 2u;
     if (process->emulator->mode == XXEMUL_MODE_X86_32 && win_unmodelled_stack_words(module, name, &api->argument_count))
         is_crt = 0; /* WINAPI, unlike the caller-cleans default for unmodelled modules. */
     api->caller_cleans = (uint8_t)(is_crt || win_equal(name, "wsprintfA") || win_equal(name, "wsprintfW") || win_equal(module, "cabinet.dll"));
@@ -6135,6 +6135,10 @@ xxemul_windows *xxemul_windows_create(xxemul *emulator, const char *program_path
         return NULL;
     }
     if (emulator->arch == XXEMUL_ARCH_ARM) {
+        if (process->image_is_managed && !process->image_is_dll) { /* as for x86 below */
+            uint64_t managed_entry = win_resolve(process, "mscoree.dll", "_CorExeMain");
+            if (managed_entry) emulator->arm.pc = managed_entry;
+        }
         if (process->main_dll_slot) process->modules[process->main_dll_slot - 1u].init_order = ++process->dll_sequence;
         ++process->module_lifecycle_generation;
         process->startup_pending = (uint8_t)(process->main_dll_slot || process->main_tls.callbacks);
@@ -9169,7 +9173,7 @@ static uint64_t win_duplicate_handle(xxemul_windows *process, uint64_t source, i
 {
     win_handle *root;
     win_handle *entry;
-    uint64_t pseudo_process = process->emulator->mode == XXEMUL_MODE_X86_64 ? UINT64_MAX : UINT32_MAX;
+    uint64_t pseudo_process = win_word_size(process->emulator) == 8u ? UINT64_MAX : UINT32_MAX;
     size_t slot;
     if (source == 0x10u || source == 0x11u || source == 0x12u) return source;
     if (source == pseudo_process - 1u) {
@@ -10028,6 +10032,11 @@ static int win_get_arg(xxemul_windows *process, uint8_t index, uint64_t *argumen
 {
     xxemul *emulator = process->emulator;
     uint64_t sp = emulator->x86.gpr[XXEMUL_X86_RSP];
+    if (emulator->mode == XXEMUL_MODE_ARM_A64) { /* X0-X7, then the stack; also for variable arguments */
+        if (index >= 8u) return win_load(process, emulator->arm.sp + (uint64_t)(index - 8u) * 8u, 8u, argument);
+        *argument = emulator->arm.gpr[index];
+        return 1;
+    }
     if (emulator->mode == XXEMUL_MODE_X86_32) return win_load(process, sp + 4u + (uint64_t)index * 4u, 4u, argument);
     if (index == 0u) {
         *argument = emulator->x86.gpr[XXEMUL_X86_RCX];
@@ -20260,18 +20269,26 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
 static xxemul_status win_initterm_continue(xxemul_windows *process, uint64_t current_ip, xxemul_step_info *info)
 {
     win_initterm_frame *frame;
+    const int arm = process->emulator->arch == XXEMUL_ARCH_ARM;
     uint8_t word_size = (uint8_t)(win_word_size(process->emulator));
     uint64_t next_ip;
     uint32_t callback_result = 0u;
     if (process->initterm_depth == 0u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     frame = &process->initterm_frames[process->initterm_depth - 1u];
     /* Returning from an _initterm_e callback: its int result is in EAX. */
-    if (frame->is_e && current_ip == process->runtime_base + WIN_INITTERM_RETURN_OFFSET) callback_result = (uint32_t)process->emulator->x86.gpr[XXEMUL_X86_RAX];
+    if (frame->is_e && current_ip == process->runtime_base + WIN_INITTERM_RETURN_OFFSET) callback_result = (uint32_t)(arm ? process->emulator->arm.gpr[0] : process->emulator->x86.gpr[XXEMUL_X86_RAX]);
     for (;;) {
         uint64_t callback;
         uint64_t callback_sp;
         if (frame->cursor == frame->end || callback_result != 0u) {
             next_ip = frame->return_address;
+            if (arm) {
+                process->emulator->arm.pc = next_ip;
+                process->emulator->arm.sp = frame->call_sp;
+                process->emulator->arm.gpr[0] = callback_result;
+                --process->initterm_depth;
+                break;
+            }
             process->emulator->x86.ip = next_ip;
             process->emulator->x86.gpr[XXEMUL_X86_RSP] = frame->call_sp + word_size;
             process->emulator->x86.gpr[XXEMUL_X86_RAX] = callback_result;
@@ -20281,6 +20298,12 @@ static xxemul_status win_initterm_continue(xxemul_windows *process, uint64_t cur
         if (!win_load(process, frame->cursor, word_size, &callback)) return XXEMUL_STATUS_ADDRESS_FAULT;
         frame->cursor += word_size;
         if (callback == 0u) continue;
+        if (arm) {
+            process->emulator->arm.pc = next_ip = callback;
+            process->emulator->arm.sp = frame->call_sp;
+            process->emulator->arm.gpr[30] = process->runtime_base + WIN_INITTERM_RETURN_OFFSET;
+            break;
+        }
         callback_sp = frame->call_sp - (word_size == 8u ? 48u : 16u);
         if (!win_store(process, callback_sp, word_size, process->runtime_base + WIN_INITTERM_RETURN_OFFSET)) return XXEMUL_STATUS_ADDRESS_FAULT;
         next_ip = callback;
@@ -20465,6 +20488,28 @@ static int win_exception_api_name(const char *name)
            win_equal(name, "ZwQueryInformationProcess") || win_equal(name, "NtQueryInformationThread") || win_equal(name, "ZwQueryInformationThread");
 }
 
+/* On ARM64 the shared implementations see the same arguments and structures as
+ * on x64. Left out are the ones that call back into the guest, which are written
+ * for x86 registers. */
+static int win_arm64_api_supported(const win_api *api)
+{
+    static const char *const callbacks[] = {"qsort", "qsort_s", "bsearch", "bsearch_s", "_lfind", "_lsearch", "setjmp", "_setjmp", "_setjmpex", "longjmp", "__CxxFrameHandler",
+                                            "__CxxFrameHandler2", "__CxxFrameHandler3", "__CxxFrameHandler4", "_CxxThrowException", "QueueUserAPC", "NtQueueApcThread",
+                                            "ReadFileEx", "WriteFileEx", "SleepEx", "WaitForSingleObjectEx", "FDICopy", "SetupCommitFileQueueA", "SetupCommitFileQueueW",
+                                            "SetupInstallFromInfSectionA", "GetQueuedCompletionStatus", "GetQueuedCompletionStatusEx", "PostQueuedCompletionStatus",
+                                            "SwitchToFiber", "InitOnceExecuteOnce"};
+    size_t i;
+
+    for (i = 0u; i < sizeof(callbacks) / sizeof(callbacks[0]); ++i)
+        if (strcmp(api->name, callbacks[i]) == 0) return 0;
+    if (strncmp(api->name, "Enum", 4u) == 0) return 0;
+    if (win_equal(api->module, "user32.dll") || win_equal(api->module, "comctl32.dll") || win_equal(api->module, "comdlg32.dll") || win_equal(api->module, "ole32.dll") ||
+        win_equal(api->module, "oleaut32.dll"))
+        return strncmp(api->name, "MessageBox", 10u) == 0 || strncmp(api->name, "Get", 3u) == 0 || strncmp(api->name, "Load", 4u) == 0 ||
+               strncmp(api->name, "wsprintf", 8u) == 0 || strncmp(api->name, "Char", 4u) == 0;
+    return 1;
+}
+
 static int win_arm_try_step(xxemul_windows *process, xxemul_step_info *info, xxemul_status *status)
 {
     xxemul *emulator = process->emulator;
@@ -20513,6 +20558,10 @@ static int win_arm_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
         *status = win_seh_return(process, info);
         return 1;
     }
+    if (word_size == 8u && ip == process->runtime_base + WIN_INITTERM_RETURN_OFFSET) {
+        *status = win_initterm_continue(process, ip, info);
+        return 1;
+    }
     index = win_api_index(process, ip);
     if (index == SIZE_MAX) return 0;
     api = &process->apis[index];
@@ -20523,7 +20572,7 @@ static int win_arm_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
     /* The shared implementations below use guest-memory addresses and
      * scalar arguments. Register-context and guest-callback APIs require
      * architecture-specific implementations and are deliberately rejected. */
-    if (strcmp(api->name, "LoadLibraryA") && strcmp(api->name, "LoadLibraryW") && strcmp(api->name, "LoadLibraryExA") && strcmp(api->name, "LoadLibraryExW") &&
+    if (word_size == 8u ? !win_arm64_api_supported(api) : strcmp(api->name, "LoadLibraryA") && strcmp(api->name, "LoadLibraryW") && strcmp(api->name, "LoadLibraryExA") && strcmp(api->name, "LoadLibraryExW") &&
         strcmp(api->name, "FreeLibrary") && strcmp(api->name, "GetLastError") && strcmp(api->name, "SetLastError") &&
         strcmp(api->name, "GetProcAddress") && strcmp(api->name, "VirtualProtect") && strcmp(api->name, "FlushInstructionCache") && strcmp(api->name, "CacheSync") &&
         strcmp(api->name, "ExitProcess") && strcmp(api->name, "GetStdHandle") && strcmp(api->name, "WriteFile") && strcmp(api->name, "GetCurrentProcess") &&
@@ -20557,6 +20606,25 @@ static int win_arm_try_step(xxemul_windows *process, xxemul_step_info *info, xxe
         *status = win_thread_finish(process, exit_code, info);
         return 1;
     }
+    if (strcmp(api->name, "_initterm") == 0 || strcmp(api->name, "_initterm_e") == 0) {
+        win_initterm_frame *frame;
+        if (word_size != 8u || process->initterm_depth >= WIN_MAX_INITTERM_DEPTH || arguments[1] < arguments[0] || arguments[1] - arguments[0] > (uint64_t)word_size * 4096u ||
+            (arguments[1] - arguments[0]) % word_size != 0u) {
+            *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            return 1;
+        }
+        frame = &process->initterm_frames[process->initterm_depth++];
+        frame->cursor = arguments[0];
+        frame->end = arguments[1];
+        frame->call_sp = emulator->arm.sp;
+        frame->return_address = return_address;
+        frame->is_e = strcmp(api->name, "_initterm_e") == 0;
+        *status = win_initterm_continue(process, ip, info);
+        return 1;
+    }
+    if (getenv("XXEMUL_WIN_TRACE_APIS") != NULL)
+        fprintf(stderr, "[xxemul API] %s!%s return=%llx a0=%llx a1=%llx a2=%llx a3=%llx\n", api->module, api->name, (unsigned long long)return_address, (unsigned long long)arguments[0],
+                (unsigned long long)arguments[1], (unsigned long long)arguments[2], (unsigned long long)arguments[3]);
     wait_single = win_equal(api->name, "WaitForSingleObject");
     wait_multiple = win_equal(api->name, "WaitForMultipleObjects");
     if (wait_single || wait_multiple) {
@@ -20937,7 +21005,8 @@ static int win_seh_arena(xxemul_windows *process, win_seh_frame *frame, uint64_t
     if (sp < 0x1000u) return 0;
     frame->frame_base = (sp - 0x1000u) & ~UINT64_C(15);
     if (!win_memory_span(process, frame->frame_base, 0x1000u)) return 0;
-    frame->call_sp = frame->frame_base + (width == 8u ? 0x18u : 0x10u);
+    /* ARM64 needs an aligned SP: nested unwinds find this frame by it. */
+    frame->call_sp = frame->frame_base + (process->emulator->arch == XXEMUL_ARCH_ARM && width == 8u ? 0x20u : width == 8u ? 0x18u : 0x10u);
     frame->record = frame->frame_base + 0x80u;
     frame->pointers = frame->frame_base + 0x120u;
     frame->dispatcher = frame->frame_base + 0x140u;
@@ -21655,7 +21724,20 @@ static xxemul_status win_seh_return(xxemul_windows *process, xxemul_step_info *i
                 if (!win_store(process, win_current_teb(process), 4u, frame->registration)) return XXEMUL_STATUS_ADDRESS_FAULT;
             }
             frame->flags &= ~0x40u;
-            status = win_seh_next(process, frame);
+            status = XXEMUL_STATUS_OK;
+            if (frame->at_target && !(process->emulator->arch == XXEMUL_ARCH_X86 && win_word_size(process->emulator) == 4u)) {
+                /* The target runs with the dispatcher's context record, where a
+                 * handler may have set registers: libunwind and libgcc pass the
+                 * catch selector in RDX, R1 or X1 this way. */
+                uint8_t bytes[XXEMUL_WINDOWS_CONTEXT64_SIZE];
+                xxemul shadow = *process->emulator;
+                size_t size = xxemul_windows_context_size(&shadow);
+                if (!win_read(process, frame->walk_context, bytes, size)) return XXEMUL_STATUS_ADDRESS_FAULT;
+                status = xxemul_windows_context_restore(&shadow, bytes, size);
+                frame->walk = shadow.x86;
+                frame->walk_arm = shadow.arm;
+            }
+            if (status == XXEMUL_STATUS_OK) status = win_seh_next(process, frame);
         }
     } else if (frame->call_kind == WIN_SEH_CALL_FRAME) {
         if (result == 0u) {
@@ -23885,6 +23967,23 @@ int xxemul_windows_fast_begin(const xxemul_windows *process, xxemul_windows_fast
 void xxemul_windows_fast_commit(xxemul_windows *process, uint64_t count)
 {
     process->child_tick += (uint32_t)count;
+    process->tick_clock += count;
+}
+
+/* The same for win_arm_try_step(), which has no periodic work, no TLS or DLL
+ * scan and otherwise only acts on runtime addresses and API thunks. */
+int xxemul_windows_fast_begin_arm(const xxemul_windows *process, xxemul_windows_fast_view *view)
+{
+    if (process == NULL || process->memory_pages == NULL || getenv("XXEMUL_TRACE_MEM") != NULL || !process->process_initialized || process->startup_pending ||
+        process->dll_depth || process->seh_depth || (process->structures_ready && process->loader_lock_held)) return 0;
+    view->pages = process->memory_pages;
+    view->span = process->emulator->region_size;
+    view->budget = UINT64_MAX;
+    return 1;
+}
+
+void xxemul_windows_fast_commit_arm(xxemul_windows *process, uint64_t count)
+{
     process->tick_clock += count;
 }
 

@@ -23,7 +23,8 @@ enum {
     XXEMUL_FAST_LODS, XXEMUL_FAST_STOS, XXEMUL_FAST_MOVS, XXEMUL_FAST_LOOP, XXEMUL_FAST_JCXZ,
     XXEMUL_FAST_DIV, XXEMUL_FAST_IDIV, XXEMUL_FAST_RCL, XXEMUL_FAST_RCR,
     XXEMUL_FAST_LOAD_SEGMENT, XXEMUL_FAST_POP_SEGMENT, XXEMUL_FAST_LOAD_FAR, /* from here on DOS only */
-    XXEMUL_FAST_CALL_FAR, XXEMUL_FAST_JMP_FAR, XXEMUL_FAST_RET_FAR, XXEMUL_FAST_ENTER, XXEMUL_FAST_PUSHA, XXEMUL_FAST_POPA, XXEMUL_FAST_CLI, XXEMUL_FAST_XLAT, XXEMUL_FAST_REP_STOS, XXEMUL_FAST_REP_MOVS
+    XXEMUL_FAST_CALL_FAR, XXEMUL_FAST_JMP_FAR, XXEMUL_FAST_RET_FAR, XXEMUL_FAST_ENTER, XXEMUL_FAST_PUSHA, XXEMUL_FAST_POPA, XXEMUL_FAST_CLI, XXEMUL_FAST_XLAT, XXEMUL_FAST_REP_STOS, XXEMUL_FAST_REP_MOVS,
+    XXEMUL_FAST_IN, XXEMUL_FAST_OUT
 };
 
 #define XXEMUL_FAST_NO_REGISTER 0xffu
@@ -463,6 +464,24 @@ static void xxemul_x86_fast_translate(const xxemul *emulator, const cdisasm_x86_
             valid = dos;
             break;
         case CDISASM_X86_NAME_CLI: kind = XXEMUL_FAST_CLI; valid = dos; break;
+        case CDISASM_X86_NAME_IN:
+        case CDISASM_X86_NAME_OUT: {
+            /* The port is what the address comes to. */
+            const cdisasm_x86_operand *port = instruction->name_id == CDISASM_X86_NAME_IN ? second : first;
+            kind = instruction->name_id == CDISASM_X86_NAME_IN ? XXEMUL_FAST_IN : XXEMUL_FAST_OUT;
+            if (!dos || instruction->operand_count != 2u) return;
+            fast.address_size = 2u;
+            fast.size = (kind == XXEMUL_FAST_IN ? first : second)->size;
+            if (port->type == CDISASM_OPERAND_IMMEDIATE) fast.displacement = (uint8_t)port->imm;
+            else if (port->type == CDISASM_OPERAND_REGISTER && port->reg == CDISASM_X86_REG_DX) fast.base = XXEMUL_X86_RDX;
+            else return;
+            if (kind == XXEMUL_FAST_IN) {
+                fast.destination = XXEMUL_X86_RAX;
+                fast.destination_shift = 0u;
+            }
+            valid = 1;
+            break;
+        }
         case CDISASM_X86_NAME_XLATB:
             kind = XXEMUL_FAST_XLAT;
             valid = dos && (instruction->opcode_flags & CDISASM_PREFIX_SEGMENT) == 0u;

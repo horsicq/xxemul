@@ -244,6 +244,10 @@ xxemul_status xxemul_x87_prepare_numeric(xxemul *e)
         }
         decode80(&fp, i, fp.raw[physical]);
         ++fp.depth;
+        /* An ordinary number with more precision or range than a double only
+         * loses that in the cache; commit keeps its raw bits while the value
+         * stays untouched. */
+        if (tag == 0u && raw_tag(fp.raw[physical]) == 0u) continue;
         encode80(&fp, i, encoded);
         if (fp_tag(&fp, i) != tag || memcmp(encoded, fp.raw[physical], 10u)) {
             e->x87_depth = 0u;
@@ -257,21 +261,38 @@ xxemul_status xxemul_x87_prepare_numeric(xxemul *e)
     return XXEMUL_STATUS_OK;
 }
 
+/* A live register (by the tags from before the instruction) whose 80-bit
+ * value the double cache could not hold and which the instruction left alone. */
+static int keep_extended(const win_fp_context *fp, unsigned logical, unsigned physical)
+{
+    const uint8_t *raw = fp->raw[physical];
+    win_fp_context old;
+    if (((fp->tags >> (physical * 2u)) & 3u) != 0u || raw_tag(raw) != 0u) return 0;
+    decode80(&old, 0u, raw);
+    if (memcmp(&old.stack[0], &fp->stack[logical], sizeof(double)) || old.is_integer[0] != fp->is_integer[logical] ||
+        (old.is_integer[0] && old.integer[0] != fp->integer[logical])) return 0;
+    return 1;
+}
+
 /* Called only after a completed numeric x87 instruction. Empty physical
  * payloads retain their previous bits, including a just-popped register. */
 void xxemul_x87_commit_numeric(xxemul *e)
 {
     win_fp_context fp;
+    uint16_t tags = UINT16_C(0xffff);
     unsigned i;
     fp_load(e, &fp);
-    fp.tags = UINT16_C(0xffff);
     for (i = 0; i < fp.depth; ++i) {
         unsigned physical = (fp.top + i) & 7u;
-        encode80(&fp, i, fp.raw[physical]);
-        fp.tags = (uint16_t)((fp.tags & ~(3u << (physical * 2u))) | (fp_tag(&fp, i) << (physical * 2u)));
+        unsigned tag = 0u;
+        if (!keep_extended(&fp, i, physical)) {
+            encode80(&fp, i, fp.raw[physical]);
+            tag = fp_tag(&fp, i);
+        }
+        tags = (uint16_t)((tags & ~(3u << (physical * 2u))) | (tag << (physical * 2u)));
     }
     memcpy(e->x87_raw, fp.raw, sizeof(fp.raw));
-    e->x87_tags = fp.tags;
+    e->x87_tags = tags;
 }
 
 static void encode_fx(const win_fp_context *fp, uint8_t *out, unsigned xmm_count)

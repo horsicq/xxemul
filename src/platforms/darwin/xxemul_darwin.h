@@ -47,6 +47,9 @@ xxemul_status xxemul_macho_bind_restored(xxemul *emulator, uint64_t header_addre
 void xxemul_darwin_destroy(xxemul_darwin *process);
 xxemul_status xxemul_darwin_resolve_import(xxemul_darwin *process, const char *name, uint64_t *address);
 xxemul_status xxemul_darwin_start(xxemul_darwin *process, const char *path, const char *workdir, int argc, const char *const *argv);
+/* Shrink [low, high) around pc so that no runtime address lies in it; 0 if pc
+ * is one, or if xxemul_darwin_try_step() would do anything for another reason. */
+int xxemul_darwin_fast_code(const xxemul_darwin *process, uint64_t pc, uint64_t *low, uint64_t *high);
 int xxemul_darwin_try_step(xxemul_darwin *process, xxemul_step_info *info, xxemul_status *status);
 /* Called only after cdisasm decodes an A64 SVC instruction. */
 xxemul_status xxemul_darwin_handle_svc(xxemul_darwin *process, uint64_t immediate);

@@ -1560,7 +1560,8 @@ uint16_t xxemul_equipment_word(const xxemul *emulator)
     /* Base: floppy present, 80x25 colour. Bits 9-11 = serial ports, 14-15 = parallel. */
     unsigned serial = emulator->serial_ports > 7u ? 7u : emulator->serial_ports;
     unsigned parallel = emulator->parallel_ports > 3u ? 3u : emulator->parallel_ports;
-    return (uint16_t)(0x0021u | (serial << 9u) | (parallel << 14u));
+    /* Bit 1: a math coprocessor is installed. */
+    return (uint16_t)(0x0021u | (emulator->dos_no_8087 ? 0u : 2u) | (serial << 9u) | (parallel << 14u));
 }
 
 xxemul_status xxemul_get_x86_state(const xxemul *emulator, xxemul_x86_state *state)
@@ -2010,6 +2011,12 @@ xxemul_status xxemul_run(xxemul *emulator, uint64_t instruction_limit, uint64_t 
 #if (XXEMUL_ENABLE_WINDOWS || XXEMUL_ENABLE_ELF) && XXEMUL_ENABLE_X86
         if ((emulator->windows || emulator->linux_process) && emulator->arch == XXEMUL_ARCH_X86) {
             executed += xxemul_x86_run_fast(emulator, instruction_limit - executed);
+            if (executed >= instruction_limit) break;
+        }
+#endif
+#if (XXEMUL_ENABLE_WINDOWS || XXEMUL_ENABLE_ELF || XXEMUL_ENABLE_DARWIN) && XXEMUL_ENABLE_ARM
+        if ((emulator->windows || emulator->linux_process || emulator->darwin) && emulator->arch == XXEMUL_ARCH_ARM) {
+            executed += xxemul_arm64_run_fast(emulator, instruction_limit - executed);
             if (executed >= instruction_limit) break;
         }
 #endif

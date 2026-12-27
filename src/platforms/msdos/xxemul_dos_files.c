@@ -54,6 +54,9 @@
 #define DOS_FCB_TOKEN_OFFSET 24u
 #define DOS_INITIAL_ENV_ADDRESS 0x7000u
 #define DOS_INITIAL_ENV_SIZE 512u
+/* COMSPEC. EXEC falls back to the built-in interpreter when the drive has no such file. */
+#define DOS_SHELL_PATH "C:\\COMMAND.COM"
+#include "xxemul_dos_command_com.inc"
 
 static uint16_t dos_word(const uint8_t *p);
 
@@ -76,16 +79,19 @@ static int dos_handle_open(const dos_handle *handle)
     return handle->device != NULL || handle->standard != 0u;
 }
 
+static void dos_standard_handle(dos_handle *handle, unsigned index)
+{
+    memset(handle, 0, sizeof(*handle));
+    handle->standard = (uint8_t)(index + 1u);
+    handle->sft = (uint8_t)index;
+    handle->access = 2u;
+    handle->device_info = index == 4u ? 0xa0c0u : index == 3u ? 0x80c0u : 0x80d3u;
+}
+
 static void dos_standard_handles(dos_handle *handles)
 {
     unsigned index;
-    for (index = 0u; index < 5u; ++index) {
-        memset(&handles[index], 0, sizeof(handles[index]));
-        handles[index].standard = (uint8_t)(index + 1u);
-        handles[index].sft = (uint8_t)index;
-        handles[index].access = 2u;
-        handles[index].device_info = index == 4u ? 0xa0c0u : index == 3u ? 0x80c0u : 0x80d3u;
-    }
+    for (index = 0u; index < 5u; ++index) dos_standard_handle(&handles[index], index);
 }
 
 typedef struct dos_search {
@@ -511,6 +517,14 @@ static uint16_t dos_character_device(const char *relative)
     return 0u;
 }
 
+static int dos_is_console(const char *relative)
+{
+    const char *separator = strrchr(relative, '\\');
+    const char *name = separator ? separator + 1u : relative;
+    return strcspn(name, ".") == 3u && toupper((unsigned char)name[0]) == 'C' && toupper((unsigned char)name[1]) == 'O' &&
+           toupper((unsigned char)name[2]) == 'N';
+}
+
 static uint16_t dos_open_file_path(xxemul *emulator, dos_session *session, const char *guest, uint8_t access, int creating)
 {
     char host[DOS_MAX_PATH], relative[DOS_MAX_GUEST_PATH];
@@ -537,6 +551,17 @@ static uint16_t dos_open_file_path(xxemul *emulator, dos_session *session, const
     if (error) return error;
     device_info = dos_character_device(relative);
     if (device_info && creating == 3) return 80u;
+    if (dos_is_console(relative)) {
+        /* Another handle for the console, like a duplicate of the standard ones. */
+        handle = dos_free_handle(emulator, session);
+        if (handle == DOS_MAX_HANDLES) return 4u;
+        if (creating == 3) return 80u;
+        dos_standard_handle(&session->handles[handle], access == 0u && !creating ? 0u : 1u);
+        dos_set_jft_entry(emulator, handle, session->handles[handle].sft);
+        dos_sft_update(emulator, session, handle);
+        dos_result(emulator, handle, 0);
+        return 0u;
+    }
     xxemul_fat *image = device_info ? NULL : dos_drive_image(session, drive);
     if (!device_info && !image) {
         error = xxemul_host_resolve(session->drives[drive].root, relative, host, sizeof(host), creating);
@@ -1064,6 +1089,12 @@ void xxemul_dos_files_initialize_kernel(xxemul *emulator)
     }
 }
 
+static int dos_same_name(const char *a, const char *b)
+{
+    while (*a && toupper((unsigned char)*a) == toupper((unsigned char)*b)) ++a, ++b;
+    return toupper((unsigned char)*a) == toupper((unsigned char)*b);
+}
+
 static uint16_t dos_file_attributes(xxemul *emulator, const dos_session *session)
 {
     char guest[DOS_MAX_GUEST_PATH];
@@ -1086,8 +1117,12 @@ static uint16_t dos_file_attributes(xxemul *emulator, const dos_session *session
         dos_result(emulator, 0u, 0);
         return 0u;
     }
-    if (xxemul_host_resolve(session->drives[adrive].root, arel, host, sizeof(host), XXEMUL_HOST_RESOLVE_ENTRY)) return 3u;
-    if (!dos_metadata(session, host, &metadata)) return 5u;
+    if (xxemul_host_resolve(session->drives[adrive].root, arel, host, sizeof(host), XXEMUL_HOST_RESOLVE_ENTRY)) error = 3u;
+    else if (!dos_metadata(session, host, &metadata)) error = 5u;
+    if (error) {
+        if (adrive != DOS_WORKDIR_DRIVE || !dos_same_name(arel, DOS_SHELL_PATH + 3)) return error;
+        metadata.attributes = 0x20u; /* the built-in COMMAND.COM: programs look for it before EXEC */
+    }
     emulator->x86.gpr[XXEMUL_X86_RCX] = (emulator->x86.gpr[XXEMUL_X86_RCX] & ~UINT64_C(0xffff)) | metadata.attributes;
     dos_result(emulator, 0u, 0);
     return 0u;
@@ -1590,22 +1625,21 @@ static const char *dos_initial_program_name(const char *root, const char *progra
 
 static int dos_environment(uint8_t environment[DOS_INITIAL_ENV_SIZE], const char *guest_exe_name)
 {
+    /* The strings, the empty string that ends them, the count of one and the drive of the program. */
+    static const char strings[] = "PATH=C:\\\0COMSPEC=" DOS_SHELL_PATH "\0\0\1\0C:\\";
     size_t length = strlen(guest_exe_name);
     size_t index;
 
     if (length == 0u || length >= DOS_MAX_GUEST_PATH - 3u) return 0;
     memset(environment, 0, DOS_INITIAL_ENV_SIZE);
-    memcpy(environment, "PATH=C:\\\0", 9u);
-    environment[10] = 1u;
-    environment[12] = 'C';
-    environment[13] = ':';
-    environment[14] = '\\';
+    memcpy(environment, strings, sizeof(strings) - 1u);
+    environment += sizeof(strings) - 1u;
     for (index = 0u; index < length; ++index) {
         unsigned char c = (unsigned char)guest_exe_name[index];
         if (c < 32u || c == ':') {
             return 0;
         }
-        environment[15u + index] = c == '/' ? '\\' : (uint8_t)toupper(c);
+        environment[index] = c == '/' ? '\\' : (uint8_t)toupper(c);
     }
     return 1;
 }
@@ -2325,10 +2359,26 @@ static uint16_t dos_child_read(dos_session *session, const char *name, char *hos
     xx_io_device *file;
     int64_t size;
     size_t done = 0, i;
-    uint16_t error = dos_resolve_drive(session, name, host, DOS_MAX_PATH, 0, drive);
+    xxemul_fat *volume;
+    /* On a mounted disk image, host receives the path inside the image. */
+    uint16_t error = dos_drive_path(session, name, drive, host, DOS_MAX_GUEST_PATH);
     if (error) return error;
-    file = xxemul_host_file_open(host, "rb");
-    if (!file) return errno == ENOENT ? 2u : 5u;
+    volume = dos_drive_image(session, *drive);
+    if (volume) {
+        xxemul_fat_file *fat_file = NULL;
+        error = xxemul_fat_file_open(volume, host, XXEMUL_FAT_O_READ, &fat_file);
+        if (error) return dos_fat_error(error);
+        file = xxemul_fat_file_as_io(fat_file);
+        if (!file) {
+            xxemul_fat_file_close(fat_file);
+            return 8u;
+        }
+    } else {
+        error = dos_resolve_drive(session, name, host, DOS_MAX_PATH, 0, drive);
+        if (error) return error;
+        file = xxemul_host_file_open(host, "rb");
+        if (!file) return errno == ENOENT ? 2u : 5u;
+    }
     size = xx_io_size(file);
     if (size <= 0 || size > DOS_MAX_FILE_SIZE) {
         xx_io_close(file);
@@ -2518,7 +2568,7 @@ xxemul_status xxemul_dos_files_exec(xxemul *emulator)
     unsigned drive;
     xxemul_x86_state state;
     uint8_t function;
-    int shell = 0;
+    int shell = 0, builtin_shell = 0;
 
     if (!emulator || !emulator->dos_mode) return XXEMUL_STATUS_INVALID_ARGUMENT;
     function = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
@@ -2543,8 +2593,9 @@ xxemul_status xxemul_dos_files_exec(xxemul *emulator)
         return XXEMUL_STATUS_OK;
     }
     error = dos_child_read(session, name, host, &drive, &image, function == 3u, emulator->dos_exe_rules);
-    if (error == 2u && function == 0u && dos_is_shell_name(name)) {
-        /* No command interpreter is installed: start the program of "COMMAND.COM /C program args" directly. */
+    if ((error == 2u || error == 3u) && function == 0u && dos_is_shell_name(name)) {
+        /* No command interpreter is on the drive. The program of a plain "COMMAND.COM /C program args"
+         * starts directly, with all the memory; everything else goes to the built-in interpreter. */
         dos_real_read(emulator, emulator->x86.segment[XXEMUL_X86_ES], (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX], block, sizeof(block));
         dos_real_read(emulator, dos_word(block + 4u), dos_word(block + 2u), tail, sizeof(tail));
         shell = dos_shell_program(tail, name);
@@ -2552,12 +2603,28 @@ xxemul_status xxemul_dos_files_exec(xxemul *emulator)
             static const char *const extensions[] = {".COM", ".EXE"};
             const size_t length = strlen(name);
             const char *leaf = name;
+            error = 2u;
             for (i = 0; i < length; ++i) if (name[i] == '\\' || name[i] == '/' || name[i] == ':') leaf = name + i + 1u;
-            if (strchr(leaf, '.')) error = dos_child_read(session, name, host, &drive, &image, 0, emulator->dos_exe_rules);
+            if (strchr(leaf, '.')) {
+                /* a batch file is no program image */
+                if (dos_same_name(strrchr(leaf, '.'), extensions[0]) || dos_same_name(strrchr(leaf, '.'), extensions[1]))
+                    error = dos_child_read(session, name, host, &drive, &image, 0, emulator->dos_exe_rules);
+            }
             else for (i = 0; i < 2u && error == 2u; ++i) {
                 strcpy(name + length, extensions[i]);
                 error = dos_child_read(session, name, host, &drive, &image, 0, emulator->dos_exe_rules);
             }
+        }
+        if (!shell || error) {
+            free(image.bytes);
+            memset(&image, 0, sizeof(image));
+            image.bytes = (uint8_t *)malloc(sizeof(dos_command_com));
+            error = image.bytes ? 0u : 8u;
+            if (image.bytes) memcpy(image.bytes, dos_command_com, sizeof(dos_command_com));
+            image.size = image.body = sizeof(dos_command_com);
+            drive = DOS_WORKDIR_DRIVE;
+            shell = 0;
+            builtin_shell = 1;
         }
     }
     if (function == 3u) {
@@ -2600,7 +2667,7 @@ xxemul_status xxemul_dos_files_exec(xxemul *emulator)
     environment[env_size++] = 1u;
     environment[env_size++] = 0u;
     {
-        const char *relative = host + strlen(session->drives[drive].root);
+        const char *relative = builtin_shell ? DOS_SHELL_PATH + 3 : dos_drive_image(session, drive) ? host : host + strlen(session->drives[drive].root);
         while (*relative == '/' || *relative == '\\') ++relative;
         if (strlen(relative) > DOS_MAX_GUEST_PATH - 4u) {
             error = 10u;
@@ -3089,6 +3156,30 @@ static uint16_t dos_make_directory(xxemul *emulator, const dos_session *session)
     return 0u;
 }
 
+static uint16_t dos_remove_directory(xxemul *emulator, const dos_session *session)
+{
+    char guest[DOS_MAX_GUEST_PATH], relative[DOS_MAX_GUEST_PATH], host[DOS_MAX_PATH];
+    unsigned drive;
+    uint16_t error;
+    xxemul_fat *image;
+
+    if (!session || !dos_guest_name(emulator, guest, sizeof(guest)) || !guest[0]) return 3u;
+    error = dos_drive_path(session, guest, &drive, relative, sizeof(relative));
+    if (error) return error;
+    if (!relative[0]) return 5u;
+    if (dos_same_name(session->drives[drive].directory, relative)) return 16u; /* the current directory */
+    image = dos_drive_image(session, drive);
+    if (image) {
+        error = xxemul_fat_rmdir(image, relative);
+        if (error) return dos_fat_error(error);
+    } else {
+        if (xxemul_host_resolve(session->drives[drive].root, relative, host, sizeof(host), 2)) return 3u;
+        if (xxemul_host_directory_remove(host) != 0) return errno == ENOENT ? 3u : 5u;
+    }
+    dos_result(emulator, 0u, 0);
+    return 0u;
+}
+
 static uint16_t dos_change_directory(xxemul *emulator, dos_session *session)
 {
     char guest[DOS_MAX_GUEST_PATH], host[DOS_MAX_PATH], relative[DOS_CURRENT_DIRECTORY_SIZE];
@@ -3153,6 +3244,7 @@ xxemul_status xxemul_dos_files_interrupt(xxemul *emulator, uint8_t function)
             break;
         }
         case 0x39u: error = dos_make_directory(emulator, session); break;
+        case 0x3au: error = dos_remove_directory(emulator, session); break;
         case 0x3bu: error = dos_change_directory(emulator, session); break;
         case 0x47u: error = dos_get_current_directory(emulator, session); break;
         case 0x0fu:

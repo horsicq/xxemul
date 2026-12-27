@@ -57,56 +57,108 @@ static inline int xxemul_x86_fast_dos_page(const xxemul_x86_dos_fast_view *view,
     return 1;
 }
 
-/* Host address of guest data inside one page of ordinary memory, or NULL. */
-static inline uint8_t *xxemul_x86_fast_dos_data(const xxemul *emulator, const xxemul_x86_dos_fast_view *view, uint8_t index, uint64_t offset, uint8_t size, int writing)
+/* Physical address of guest data inside one page, or 0 when it is not simple. */
+static inline int xxemul_x86_fast_dos_address(const xxemul *emulator, const xxemul_x86_dos_fast_view *view, uint8_t index, uint64_t offset, uint8_t size, int writing,
+                                              uint32_t *physical)
 {
     const xxemul_x86_segment_cache *segment = &emulator->dos_segments[index];
     uint32_t address;
 
     if (segment->valid) {
-        if (!xxemul_x86_dos_segment_contains(segment, offset, size)) return NULL;
+        if (!xxemul_x86_dos_segment_contains(segment, offset, size)) return 0;
         address = segment->base + (uint32_t)offset;
     } else {
         address = ((uint32_t)emulator->x86.segment[index] << 4u) + ((uint32_t)offset & view->offset);
     }
-    if ((address & 0xfffu) + size > 0x1000u) return NULL;
-    if (view->paging && !xxemul_x86_fast_dos_page(view, &address, writing)) return NULL;
-    address &= view->a20;
-    if ((uint64_t)address + size > view->size) return NULL;
+    if ((address & 0xfffu) + size > 0x1000u) return 0;
+    if (view->paging && !xxemul_x86_fast_dos_page(view, &address, writing)) return 0;
+    *physical = address & view->a20;
+    return (uint64_t)*physical + size <= view->size;
+}
+
+/* Host address of guest data inside one page of ordinary memory, or NULL. */
+static inline uint8_t *xxemul_x86_fast_dos_data(const xxemul *emulator, const xxemul_x86_dos_fast_view *view, uint8_t index, uint64_t offset, uint8_t size, int writing)
+{
+    uint32_t address;
+
+    if (!xxemul_x86_fast_dos_address(emulator, view, index, offset, size, writing, &address)) return NULL;
     if (view->planar && address >= XXEMUL_X86_FAST_GRAPHICS_BASE && address < XXEMUL_X86_FAST_GRAPHICS_END) return NULL;
     return view->data + address;
 }
 
-/* As above for a longer piece, which may cross pages but not an edge of the segment. */
-static uint8_t *xxemul_x86_fast_dos_range(const xxemul *emulator, const xxemul_x86_dos_fast_view *view, uint8_t index, uint64_t offset, uint64_t bytes, int writing)
+/* The same for data in the planar graphics window: where it is in the planes. */
+static int xxemul_x86_fast_dos_screen(const xxemul *emulator, const xxemul_x86_dos_fast_view *view, uint8_t index, uint64_t offset, uint8_t size, int writing, uint32_t *place)
+{
+    if (!view->planar || !xxemul_x86_fast_dos_address(emulator, view, index, offset, size, writing, place) || *place < XXEMUL_X86_FAST_GRAPHICS_BASE ||
+        *place >= XXEMUL_X86_FAST_GRAPHICS_END) return 0;
+    *place -= XXEMUL_X86_FAST_GRAPHICS_BASE;
+    return 1;
+}
+
+/* As xxemul_x86_fast_dos_address() for a longer piece, which may cross pages but not an edge of the segment. */
+static int xxemul_x86_fast_dos_piece(const xxemul *emulator, const xxemul_x86_dos_fast_view *view, uint8_t index, uint64_t offset, uint64_t bytes, int writing, uint32_t *physical_address)
 {
     const xxemul_x86_segment_cache *segment = &emulator->dos_segments[index];
     uint64_t address;
 
     if (segment->valid) {
-        if (!xxemul_x86_dos_segment_contains(segment, offset, (size_t)bytes)) return NULL;
+        if (!xxemul_x86_dos_segment_contains(segment, offset, (size_t)bytes)) return 0;
         address = (uint64_t)segment->base + offset;
     } else {
-        if (offset + bytes > (uint64_t)view->offset + 1u) return NULL;
+        if (offset + bytes > (uint64_t)view->offset + 1u) return 0;
         address = ((uint64_t)emulator->x86.segment[index] << 4u) + offset;
     }
-    if (address + bytes > UINT64_C(0x100000000)) return NULL;
+    if (address + bytes > UINT64_C(0x100000000)) return 0;
     if (view->paging) { /* all pages, and they have to be neighbours */
         uint32_t physical = (uint32_t)address, page;
         uint64_t at = 0x1000u - (address & 0xfffu);
-        if (!xxemul_x86_fast_dos_page(view, &physical, writing)) return NULL;
+        if (!xxemul_x86_fast_dos_page(view, &physical, writing)) return 0;
         for (; at < bytes; at += 0x1000u) {
             page = (uint32_t)(address + at);
-            if (!xxemul_x86_fast_dos_page(view, &page, writing) || page != physical + (uint32_t)at) return NULL;
+            if (!xxemul_x86_fast_dos_page(view, &page, writing) || page != physical + (uint32_t)at) return 0;
         }
         address = physical;
-        if (address + bytes > UINT64_C(0x100000000)) return NULL;
+        if (address + bytes > UINT64_C(0x100000000)) return 0;
     }
-    if (view->a20 != UINT32_MAX && (address >> 20u) != ((address + bytes - 1u) >> 20u)) return NULL;
+    if (view->a20 != UINT32_MAX && (address >> 20u) != ((address + bytes - 1u) >> 20u)) return 0;
     address &= view->a20;
-    if (address + bytes > view->size) return NULL;
+    if (address + bytes > view->size) return 0;
+    *physical_address = (uint32_t)address;
+    return 1;
+}
+
+/* Its host address when all of it is ordinary memory, or NULL. */
+static uint8_t *xxemul_x86_fast_dos_range(const xxemul *emulator, const xxemul_x86_dos_fast_view *view, uint8_t index, uint64_t offset, uint64_t bytes, int writing)
+{
+    uint32_t address;
+
+    if (!xxemul_x86_fast_dos_piece(emulator, view, index, offset, bytes, writing, &address)) return NULL;
     if (view->planar && address + bytes > XXEMUL_X86_FAST_GRAPHICS_BASE && address < XXEMUL_X86_FAST_GRAPHICS_END) return NULL;
     return view->data + address;
+}
+
+/* REP STOS and REP MOVS (source is not NULL) to or from the planar window, one
+ * element at a time: each goes through the latches. The addresses are of the
+ * lowest byte. Without paging only, so no write moves a page. */
+static int xxemul_x86_fast_dos_screen_repeat(xxemul *emulator, const xxemul_x86_dos_fast_view *view, uint32_t target, const uint32_t *source, uint64_t value, uint64_t count,
+                                             uint8_t size, int down)
+{
+    const uint64_t bytes = count * size;
+    const uint32_t begin = XXEMUL_X86_FAST_GRAPHICS_BASE, end = XXEMUL_X86_FAST_GRAPHICS_END;
+    const int to_screen = target >= begin && target < end, from_screen = source != NULL && *source >= begin && *source < end;
+    uint64_t i;
+
+    /* Each piece is on one side of the window's edges. */
+    if (target < end && target + bytes > (to_screen ? end : begin)) return 0;
+    if (source != NULL && *source < end && *source + bytes > (from_screen ? end : begin)) return 0;
+    for (i = 0u; i < count; ++i) {
+        const uint32_t at = (uint32_t)((down ? count - 1u - i : i) * size);
+        if (source != NULL)
+            value = from_screen ? xxemul_vga_planar_load(emulator->vga_planar, *source - begin + at, size) : xxemul_x86_fast_load(view->data + *source + at, size);
+        if (to_screen) xxemul_vga_planar_store(emulator->vga_planar, target - begin + at, value, size);
+        else xxemul_x86_fast_store(view->data + target + at, value, size);
+    }
+    return 1;
 }
 
 /* Whether a write of size bytes at target changes the translation of the bytes
@@ -209,6 +261,22 @@ static int xxemul_x86_fast_dos_code(const xxemul *emulator, xxemul_x86_dos_fast_
     return 1;
 }
 
+/* Whether a shift or a rotation comes to nothing; then it does not write either. */
+static int xxemul_x86_fast_shifts_nothing(uint8_t kind, uint64_t count, uint8_t size)
+{
+    count &= 31u;
+    switch (kind) {
+        case XXEMUL_FAST_SHL:
+        case XXEMUL_FAST_SHR:
+        case XXEMUL_FAST_SAR: return count == 0u;
+        case XXEMUL_FAST_ROL:
+        case XXEMUL_FAST_ROR: return count % (size * 8u) == 0u;
+        case XXEMUL_FAST_RCL:
+        case XXEMUL_FAST_RCR: return count % (size * 8u + 1u) == 0u;
+        default: return 0;
+    }
+}
+
 /* A run within one code segment; *again is set when it ended by leaving it. */
 static uint64_t xxemul_x86_run_dos_segment(xxemul *emulator, uint64_t limit, int *again)
 {
@@ -263,6 +331,7 @@ static uint64_t xxemul_x86_run_dos_segment(xxemul *emulator, uint64_t limit, int
         const uint8_t size = fast->size;
         uint64_t next, left = 0u, right, result, address = 0u;
         uint8_t *data = NULL;
+        uint32_t place = 0u; /* in the planes, of a destination without data */
 
         if ((ip < code_low || ip >= code_high ||
              (view.paging && ((uint32_t)xxemul_x86_fast_load(view.code_entry[0], 4u) != view.code_value[0] || (uint32_t)xxemul_x86_fast_load(view.code_entry[1], 4u) != view.code_value[1]))) && !xxemul_x86_fast_dos_code(emulator, &view, ip, &code_low, &code_high, &code)) break;
@@ -277,8 +346,10 @@ static uint64_t xxemul_x86_run_dos_segment(xxemul *emulator, uint64_t limit, int
         right = fast->immediate;
         if (fast->memory == XXEMUL_FAST_MEMORY_SOURCE) {
             data = xxemul_x86_fast_dos_data(emulator, &view, fast->segment, address, fast->source_size, 0);
-            if (data == NULL) break;
-            right = xxemul_x86_fast_load(data, fast->source_size);
+            if (data != NULL) right = xxemul_x86_fast_load(data, fast->source_size);
+            else if (xxemul_x86_fast_dos_screen(emulator, &view, fast->segment, address, fast->source_size, 0, &place))
+                right = xxemul_vga_planar_load(emulator->vga_planar, place, fast->source_size);
+            else break;
         } else if (fast->memory == XXEMUL_FAST_SEGMENT_SOURCE) {
             right = emulator->x86.segment[fast->source];
         } else if (fast->source != XXEMUL_FAST_NO_REGISTER) {
@@ -286,8 +357,11 @@ static uint64_t xxemul_x86_run_dos_segment(xxemul *emulator, uint64_t limit, int
         }
         if (fast->memory == XXEMUL_FAST_MEMORY_DESTINATION) {
             data = xxemul_x86_fast_dos_data(emulator, &view, fast->segment, address, size, fast->kind != XXEMUL_FAST_CMP && fast->kind != XXEMUL_FAST_TEST);
-            if (data == NULL) break;
-            left = xxemul_x86_fast_load(data, size);
+            if (data != NULL) left = xxemul_x86_fast_load(data, size);
+            else if (!xxemul_x86_fast_dos_screen(emulator, &view, fast->segment, address, size, fast->kind != XXEMUL_FAST_CMP && fast->kind != XXEMUL_FAST_TEST, &place)) break;
+            else if (xxemul_x86_fast_shifts_nothing(fast->kind, right, size)) break; /* a write would matter here */
+            /* A read fills the latches, so there is none unless the instruction reads. */
+            else if (fast->kind != XXEMUL_FAST_MOV && fast->kind != XXEMUL_FAST_SET) left = xxemul_vga_planar_load(emulator->vga_planar, place, size);
         } else if (fast->destination != XXEMUL_FAST_NO_REGISTER) {
             left = (gpr[fast->destination] >> fast->destination_shift) & xxemul_mask_for_size(size);
         }
@@ -301,21 +375,23 @@ static uint64_t xxemul_x86_run_dos_segment(xxemul *emulator, uint64_t limit, int
                 const uint64_t mask = xxemul_mask_for_size(fast->address_size);
                 uint64_t *const source = &gpr[XXEMUL_X86_RSI], *const destination = &gpr[XXEMUL_X86_RDI];
                 uint8_t *target = NULL;
+                uint32_t from = 0u;
                 result = gpr[XXEMUL_X86_RAX];
                 if (fast->kind != XXEMUL_FAST_STOS) {
                     data = xxemul_x86_fast_dos_data(emulator, &view, fast->segment, *source & mask, size, 0);
-                    if (data == NULL) goto stopped;
+                    if (data == NULL && !xxemul_x86_fast_dos_screen(emulator, &view, fast->segment, *source & mask, size, 0, &from)) goto stopped;
                 }
                 if (fast->kind != XXEMUL_FAST_LODS) {
                     target = xxemul_x86_fast_dos_data(emulator, &view, XXEMUL_X86_ES, *destination & mask, size, 1);
-                    if (target == NULL) goto stopped;
+                    if (target == NULL && !xxemul_x86_fast_dos_screen(emulator, &view, XXEMUL_X86_ES, *destination & mask, size, 1, &place)) goto stopped;
                 }
-                if (data != NULL) {
-                    result = xxemul_x86_fast_load(data, size);
+                if (fast->kind != XXEMUL_FAST_STOS) {
+                    result = data != NULL ? xxemul_x86_fast_load(data, size) : xxemul_vga_planar_load(emulator->vga_planar, from, size);
                     *source = (*source & ~mask) | ((*source + advance) & mask);
                 }
-                if (target != NULL) {
-                    xxemul_x86_fast_store(target, result, size);
+                if (fast->kind != XXEMUL_FAST_LODS) {
+                    if (target != NULL) xxemul_x86_fast_store(target, result, size);
+                    else xxemul_vga_planar_store(emulator->vga_planar, place, result, size);
                     *destination = (*destination & ~mask) | ((*destination + advance) & mask);
                 } else {
                     xxemul_x86_fast_set_register(&gpr[XXEMUL_X86_RAX], result, size, 0u, address_mask);
@@ -333,6 +409,20 @@ static uint64_t xxemul_x86_run_dos_segment(xxemul *emulator, uint64_t limit, int
                 if (count > 65536u) goto stopped; /* more than one step */
                 address = *destination & mask;
                 if (address < back || address - back + bytes > mask + 1u) goto stopped;
+                if (view.planar && !view.paging) {
+                    const uint64_t origin = *source & mask;
+                    const int moves = fast->kind == XXEMUL_FAST_REP_MOVS;
+                    uint32_t from = 0u;
+                    if (!xxemul_x86_fast_dos_piece(emulator, &view, XXEMUL_X86_ES, address - back, bytes, 1, &place)) goto stopped;
+                    if (moves && (origin < back || origin - back + bytes > mask + 1u ||
+                                  !xxemul_x86_fast_dos_piece(emulator, &view, fast->segment, origin - back, bytes, 0, &from))) goto stopped;
+                    if ((place < XXEMUL_X86_FAST_GRAPHICS_END && place + bytes > XXEMUL_X86_FAST_GRAPHICS_BASE) ||
+                        (moves && from < XXEMUL_X86_FAST_GRAPHICS_END && from + bytes > XXEMUL_X86_FAST_GRAPHICS_BASE)) {
+                        if (!xxemul_x86_fast_dos_screen_repeat(emulator, &view, place, moves ? &from : NULL, gpr[XXEMUL_X86_RAX], count, size, down)) goto stopped;
+                        if (moves) *source = (*source & ~mask) | ((*source + advance) & mask);
+                        goto repeated_all;
+                    }
+                }
                 target = xxemul_x86_fast_dos_range(emulator, &view, XXEMUL_X86_ES, address - back, bytes, 1);
                 if (target == NULL || xxemul_x86_fast_dos_remaps(emulator, &view, target, bytes, XXEMUL_X86_ES, address - back, bytes)) goto stopped;
                 if (fast->kind == XXEMUL_FAST_REP_MOVS) {
@@ -345,6 +435,7 @@ static uint64_t xxemul_x86_run_dos_segment(xxemul *emulator, uint64_t limit, int
                 /* As xxemul_x86_win16_string_block() does. */
                 if (emulator->win16 != NULL && fast->kind == XXEMUL_FAST_REP_STOS && !down && bytes >= 4096u && address + bytes <= mask) emulator->win16_filled_bytes += bytes;
                 xxemul_x86_fast_repeat(target, data, gpr[XXEMUL_X86_RAX], count, size, down);
+            repeated_all:
                 *destination = (*destination & ~mask) | ((*destination + advance) & mask);
                 gpr[XXEMUL_X86_RCX] &= ~mask;
                 repeated = done + 1u;
@@ -482,6 +573,34 @@ static uint64_t xxemul_x86_run_dos_segment(xxemul *emulator, uint64_t limit, int
                 goto finished;
             }
             case XXEMUL_FAST_CLI: emulator->x86.flags &= ~XXEMUL_X86_FLAG_IF; goto finished;
+            case XXEMUL_FAST_IN:
+            case XXEMUL_FAST_OUT: {
+                /* The display adapter has no clock here; all other ports are left to xxemul_step(). */
+                const uint16_t port = (uint16_t)address;
+                uint8_t value;
+                if (port < 0x3b0u || port > 0x3dfu || emulator->win16 != NULL) goto stopped;
+                if (fast->kind == XXEMUL_FAST_IN) {
+                    if (port == 0x3dau || port == 0x3bau) {
+                        result = xxemul_vga_status_in(emulator);
+                        break;
+                    }
+                    if (!xxemul_vga_port_in(emulator, port, &value)) goto stopped;
+                    result = value;
+                    if (size >= 2u) {
+                        if (!xxemul_vga_port_in(emulator, (uint16_t)(port + 1u), &value)) value = 0xffu;
+                        result |= (uint64_t)value << 8u;
+                    }
+                    break;
+                }
+                if (!xxemul_vga_port_out(emulator, port, (uint8_t)gpr[XXEMUL_X86_RAX])) goto stopped;
+                if (size >= 2u) xxemul_vga_port_out(emulator, (uint16_t)(port + 1u), (uint8_t)(gpr[XXEMUL_X86_RAX] >> 8u));
+                if (view.planar != xxemul_vga_planar_active(emulator)) {
+                    view.planar = !view.planar;
+                    code_low = 1u; /* the code may be in the window */
+                    code_high = 0u;
+                }
+                goto finished;
+            }
             case XXEMUL_FAST_XLAT:
                 address = (gpr[XXEMUL_X86_RBX] + (uint8_t)gpr[XXEMUL_X86_RAX]) & xxemul_mask_for_size(fast->address_size);
                 data = xxemul_x86_fast_dos_data(emulator, &view, XXEMUL_X86_DS, address, 1u, 0);
@@ -498,7 +617,10 @@ static uint64_t xxemul_x86_run_dos_segment(xxemul *emulator, uint64_t limit, int
                 goto branched;
             default: goto stopped;
         }
-        if (fast->memory == XXEMUL_FAST_MEMORY_DESTINATION) xxemul_x86_fast_store(data, result, size);
+        if (fast->memory == XXEMUL_FAST_MEMORY_DESTINATION) {
+            if (data != NULL) xxemul_x86_fast_store(data, result, size);
+            else xxemul_vga_planar_store(emulator->vga_planar, place, result, size);
+        }
         else xxemul_x86_fast_set_register(&gpr[fast->destination], result, size, fast->destination_shift, address_mask);
     finished:
         fallen = next;

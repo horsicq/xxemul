@@ -224,7 +224,7 @@ static void usage(void)
     puts("  --autokeys TEXT     Keys --autokey cycles through instead of Space/Enter");
 #endif
 #if defined(CX_RETRO_DOS) && !defined(CX_RETRO_GUI)
-    puts("  --audio-wav PATH   Save the guest's sound (speaker, AdLib, Sound Blaster)");
+    puts("  --audio-wav PATH   Save the guest's sound (speaker, AdLib, Sound Blaster) in guest time");
 #endif
 #if (defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)) && !defined(CX_RETRO_GUI)
     puts("  --mouse / --no-mouse  Attach or detach the emulated mouse (INT 33h);");

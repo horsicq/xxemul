@@ -590,6 +590,49 @@ static xxemul_status xxemul_bios_video_service(xxemul *emulator)
                                              (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX], (uint8_t)(emulator->x86.gpr[XXEMUL_X86_RBX] >> 8u), function == 0x07u);
             }
             return XXEMUL_STATUS_OK;
+        case 0x08u: {
+            /* Read the character (AL) and attribute (AH) at the cursor. */
+            uint8_t attribute = 0u;
+            character = xxemul_video_read_char(emulator, &attribute);
+            xxemul_bios_set_ax(emulator, (uint16_t)(((uint16_t)attribute << 8u) | character));
+            return XXEMUL_STATUS_OK;
+        }
+        case 0x13u: {
+            /* Write a string: ES:BP = text, CX = characters, DH/DL = position, BL = attribute.
+             * AL bit 0 leaves the cursor after the text; bit 1 means the text holds
+             * character/attribute pairs. */
+            const uint8_t mode_bits = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
+            const uint16_t segment = emulator->x86.segment[XXEMUL_X86_ES];
+            const uint8_t old_row = emulator->cursor_row, old_column = emulator->cursor_column;
+            uint8_t attribute = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RBX];
+            uint16_t offset = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBP];
+            if (mode_bits > 3u) return XXEMUL_STATUS_OK;
+            y = (uint16_t)((emulator->x86.gpr[XXEMUL_X86_RDX] >> 8u) & 0xffu);
+            x = (uint16_t)(emulator->x86.gpr[XXEMUL_X86_RDX] & 0xffu);
+            if (y < 25u) {
+                const unsigned columns = xxemul_video_text_columns(emulator->video_mode);
+                emulator->cursor_row = (uint8_t)y;
+                emulator->cursor_column = (uint8_t)(x < columns ? x : columns - 1u);
+            }
+            xxemul_video_cursor_store(emulator);
+            count = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RCX];
+            for (index = 0u; index < count; ++index) {
+                uint64_t at = xxemul_dos_guest_address(emulator, segment, offset++);
+                if (at >= emulator->region_size) break;
+                character = emulator->region_data[at];
+                if (mode_bits & 2u) {
+                    at = xxemul_dos_guest_address(emulator, segment, offset++);
+                    if (at >= emulator->region_size) break;
+                    attribute = emulator->region_data[at];
+                }
+                xxemul_video_write_char(emulator, character, attribute);
+            }
+            if (!(mode_bits & 1u)) {
+                emulator->cursor_row = old_row;
+                emulator->cursor_column = old_column;
+            }
+            return XXEMUL_STATUS_OK;
+        }
         case 0x09u:
         case 0x0au:
             character = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];

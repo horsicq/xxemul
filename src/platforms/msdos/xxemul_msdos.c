@@ -621,6 +621,7 @@ static xxemul_status xxemul_msdos_interrupt_inner(xxemul *emulator, uint8_t vect
         case 0x0eu:
         case 0x19u:
         case 0x39u:
+        case 0x3au:
         case 0x3bu:
         case 0x47u:
         case 0x0fu:
@@ -655,6 +656,15 @@ static xxemul_status xxemul_msdos_interrupt_inner(xxemul *emulator, uint8_t vect
             const uint8_t *entry = emulator->region_data + (size_t)interrupt * 4u;
             xxemul_x86_set_reg16(emulator, XXEMUL_X86_RBX, xxemul_dos_read_word(entry));
             emulator->x86.segment[XXEMUL_X86_ES] = xxemul_dos_read_word(entry + 2u);
+            break;
+        }
+        case 0x37u: {
+            /* Switch character and device-name prefix. DOS 5 always answers '/' and "not needed", and ignores
+             * the set calls. C libraries build the "/C command" of system() with it. */
+            uint8_t subfunction = (uint8_t)emulator->x86.gpr[XXEMUL_X86_RAX];
+            if (subfunction == 0u || subfunction == 2u)
+                emulator->x86.gpr[XXEMUL_X86_RDX] = (emulator->x86.gpr[XXEMUL_X86_RDX] & ~UINT64_C(0xff)) | (subfunction ? 0xffu : (uint8_t)'/');
+            emulator->x86.gpr[XXEMUL_X86_RAX] = (emulator->x86.gpr[XXEMUL_X86_RAX] & ~UINT64_C(0xff)) | (subfunction <= 3u ? 0u : 0xffu);
             break;
         }
         case 0x33u:

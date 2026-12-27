@@ -3851,6 +3851,43 @@ static xxemul_status xxemul_mmx_execute(xxemul *e, const cdisasm_x86_instruction
     return XXEMUL_STATUS_OK;
 }
 
+/* FLD/FST/FSTP between registers move all 80 bits. Stack faults are left to
+ * the numeric path. */
+static int xxemul_x87_move_register(xxemul *emulator, const cdisasm_x86_instruction *instruction, xxemul_status *status)
+{
+    const cdisasm_opcode *operand = &instruction->opcode[0];
+    int load = instruction->name_id == CDISASM_X86_NAME_FLD;
+    unsigned top = emulator->x87_top;
+    unsigned other, source, dest;
+
+    if (instruction->operand_count != 1u || operand->type != CDISASM_OPERAND_REGISTER ||
+        operand->reg < CDISASM_X86_REG_ST0 || operand->reg > CDISASM_X86_REG_ST7) return 0;
+    other = (top + operand->reg - CDISASM_X86_REG_ST0) & 7u;
+    source = load ? other : top;
+    dest = load ? (top + 7u) & 7u : other;
+    if (((emulator->x87_tags >> (source * 2u)) & 3u) == 3u) return 0;
+    if (load && ((emulator->x87_tags >> (dest * 2u)) & 3u) != 3u) return 0;
+    if (dest != source) {
+        unsigned tag = (emulator->x87_tags >> (source * 2u)) & 3u;
+        memcpy(emulator->x87_raw[dest], emulator->x87_raw[source], sizeof(emulator->x87_raw[dest]));
+        emulator->x87_tags = (uint16_t)((emulator->x87_tags & ~(3u << (dest * 2u))) | (tag << (dest * 2u)));
+    }
+    if (load) emulator->x87_top = (uint8_t)dest;
+    else if (instruction->name_id == CDISASM_X86_NAME_FSTP) {
+        emulator->x87_tags |= (uint16_t)(3u << (top * 2u));
+        emulator->x87_top = (uint8_t)((top + 1u) & 7u);
+    }
+    emulator->x87_depth = 0u; /* The numeric cache is rebuilt from the registers. */
+    *status = XXEMUL_STATUS_OK;
+    return 1;
+}
+
+/* FRNDINT: the old 80-bit payload with its fraction must not survive. */
+static void xxemul_x87_result(xxemul *emulator, size_t logical)
+{
+    emulator->x87_tags |= (uint16_t)(3u << (((emulator->x87_top + logical) & 7u) * 2u));
+}
+
 static int xxemul_x87_numeric_instruction(const cdisasm_x86_instruction *i)
 {
     if ((i->name_id == CDISASM_X86_NAME_FLD || i->name_id == CDISASM_X86_NAME_FSTP) && i->operand_count == 1u &&
@@ -4097,6 +4134,9 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         status = xxemul_x86_dos_page_fault(emulator, status, page_fault_error, current_ip, &next_ip);
         goto instruction_complete;
     }
+    if ((instruction->name_id == CDISASM_X86_NAME_FLD || instruction->name_id == CDISASM_X86_NAME_FST ||
+         instruction->name_id == CDISASM_X86_NAME_FSTP) && xxemul_x87_move_register(emulator, instruction, &status))
+        goto instruction_complete;
     numeric_x87 = !plain && xxemul_x87_numeric_instruction(instruction);
     if (numeric_x87) {
         status = xxemul_x87_prepare_numeric(emulator);
@@ -4195,11 +4235,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 else if (port == 0x60u) {
                     in_result = xxemul_dos_keyboard_port_read(emulator);
                 } else if (port == 0x3dau || port == 0x3bau) {
-                    /* DOS text drivers poll display-disable bit zero as
-                     * well as vertical retrace bit three. */
-                    static const uint8_t status_cycle[4] = {0u, 1u, 0u, 9u};
-                    xxemul_vga_reset_attribute_index(emulator);
-                    in_result = status_cycle[emulator->dos_vga_retrace++ & 3u];
+                    in_result = xxemul_vga_status_in(emulator);
                 } else if (xxemul_dos_pit0_in(emulator, port, &value) || xxemul_dos_speaker_in(emulator, port, &value) ||
                            xxemul_dos_gameport_in(emulator, port, &value) || xxemul_dos_sb_in(emulator, port, &value) ||
                            xxemul_dos_opl_in(emulator, port, &value) || xxemul_dos_cmos_in(emulator, port, &value) ||
@@ -6133,6 +6169,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     if (fabs(rounded) > fabs(value)) emulator->x87_status |= 0x0200u;
                     emulator->x87_stack[0] = rounded;
                 }
+                xxemul_x87_result(emulator, 0u);
             }
             status = XXEMUL_STATUS_OK;
             break;

@@ -52,6 +52,8 @@ typedef struct xxemul_windows_fast_view {
 int xxemul_windows_fast_begin(const xxemul_windows *process, xxemul_windows_fast_view *view);
 int xxemul_windows_fast_code(const xxemul_windows *process, uint64_t ip, uint64_t *low, uint64_t *high);
 void xxemul_windows_fast_commit(xxemul_windows *process, uint64_t count);
+int xxemul_windows_fast_begin_arm(const xxemul_windows *process, xxemul_windows_fast_view *view);
+void xxemul_windows_fast_commit_arm(xxemul_windows *process, uint64_t count);
 int xxemul_windows_loop_head(const uint8_t *code);
 int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxemul_status *status);
 uint64_t xxemul_windows_run_byte_loop(xxemul_windows *process, uint64_t budget);

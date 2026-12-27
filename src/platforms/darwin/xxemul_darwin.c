@@ -1738,6 +1738,18 @@ static xxemul_status call_import(xxemul_darwin *process, const struct darwin_thu
     }
 }
 
+int xxemul_darwin_fast_code(const xxemul_darwin *process, uint64_t pc, uint64_t *low, uint64_t *high)
+{
+    const uint64_t first = process->base + DARWIN_THUNK_OFFSET, end = first + (uint64_t)process->thunk_count * 16u;
+    if (!process->started || process->packed_entry || (pc >= first && pc < end)) return 0;
+    if (pc < first) {
+        if (*high > first) *high = first;
+    } else if (*low < end) {
+        *low = end;
+    }
+    return 1;
+}
+
 int xxemul_darwin_try_step(xxemul_darwin *process, xxemul_step_info *info, xxemul_status *status)
 {
     uint64_t pc;

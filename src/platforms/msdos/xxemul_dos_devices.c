@@ -885,7 +885,7 @@ static void xxemul_dos_cmos_seed(xxemul *emulator)
     c[0x0bu] = 0x02u; /* status B: 24-hour mode, BCD */
     c[0x0du] = 0x80u; /* status D: battery/CMOS valid */
     c[0x10u] = 0x40u; /* floppy drive type: A: = 1.44 MiB */
-    c[0x14u] = 0x21u; /* equipment byte */
+    c[0x14u] = (uint8_t)(0x21u | (emulator->dos_no_8087 ? 0u : 2u)); /* equipment byte; bit 1 = coprocessor */
     c[0x15u] = 0x80u; c[0x16u] = 0x02u; /* base memory = 640 KiB */
     extk = emulator->region_size > 0x100000u ? (uint32_t)((emulator->region_size - 0x100000u) / 1024u) : 0u;
     if (extk > 0xffffu) extk = 0xffffu;
