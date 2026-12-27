@@ -526,6 +526,19 @@ const char *xxemul_dex_vm_class_descriptor(const xxemul_dex_vm *vm, uint32_t ref
     return object && object->kind == 3 ? object->string : NULL;
 }
 
+xxemul_status xxemul_dex_vm_init_string(xxemul_dex_vm *vm, uint32_t reference, const char *value)
+{
+    dex_object *object = vm ? get_object(vm, reference) : NULL;
+    char *copy;
+    if (!object || object->kind || !value || strcmp(object->descriptor, "Ljava/lang/String;")) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    copy = copy_utf8_as_mutf8(vm, value);
+    if (!copy) return vm->allocation_status;
+    object->string = copy;
+    object->owns_string = 1;
+    object->kind = 2;
+    return XXEMUL_STATUS_OK;
+}
+
 xxemul_status xxemul_dex_vm_set_message(xxemul_dex_vm *vm, uint32_t reference, const char *message)
 {
     dex_object *object = vm ? get_object(vm, reference) : NULL;

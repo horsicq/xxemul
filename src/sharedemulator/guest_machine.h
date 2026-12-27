@@ -248,7 +248,7 @@ uint64_t guest_time_us(const guest_machine *guest);
 /* Change the floppy disk in drive 0 or 1 while the guest runs; a NULL path takes it out. */
 int guest_insert_disk(guest_machine *guest, unsigned drive, const char *path);
 #endif
-#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WIN16) || defined(CX_HAS_ATARI)
+#if defined(CX_RETRO_DOS) || defined(CX_NATIVE_WIN16) || defined(CX_HAS_ATARI) || defined(CX_NATIVE_ANDROID)
 size_t guest_audio_read(guest_machine *guest, int16_t *samples, size_t frames);
 void guest_audio_discard(guest_machine *guest);
 void guest_audio_idle(guest_machine *guest, size_t instructions);

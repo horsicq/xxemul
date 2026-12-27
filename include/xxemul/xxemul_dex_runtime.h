@@ -138,6 +138,8 @@ XXEMUL_API xxemul_status xxemul_dex_vm_new_byte_array(xxemul_dex_vm *vm, const u
 /** Copy a NUL-terminated UTF-8 string into a VM-owned Java String, charged
  * to the VM heap budget. Clears reference on failure. */
 XXEMUL_API xxemul_status xxemul_dex_vm_new_string(xxemul_dex_vm *vm, const char *value, uint32_t *reference);
+/** Give a String made by new-instance its value, as its constructors do. */
+XXEMUL_API xxemul_status xxemul_dex_vm_init_string(xxemul_dex_vm *vm, uint32_t reference, const char *value);
 /** Copy NUL-terminated UTF-8 strings into a VM-owned String[] charged
  * to the heap budget. A NULL element denotes a Java null, and values may be
  * NULL when count is zero. Clears reference on failure. */

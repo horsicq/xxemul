@@ -28,7 +28,7 @@
 #include "retro_audio.h"
 #define CX_UI_AUDIO 1
 #endif
-#if defined(_WIN32) && defined(CX_NATIVE_ATARIST)
+#if defined(_WIN32) && (defined(CX_NATIVE_ATARIST) || defined(CX_NATIVE_ANDROID))
 #include "retro_audio.h"
 #define CX_UI_AUDIO 1
 #endif
@@ -489,13 +489,15 @@ static void start_guest(retro_window *ui, char *path, char *directory)
     }
     retro_screen_clear(&ui->screen);
     char error[512] = {0};
-#ifdef CX_NATIVE_ATARIST
+#if defined(CX_NATIVE_ATARIST) || defined(CX_NATIVE_ANDROID)
 #ifdef CX_UI_AUDIO
     if (!ui->options->smoke) {
         if (!ui->audio) ui->audio = retro_audio_create();
         if (ui->audio) retro_audio_set_volume(ui->audio, ui->settings.volume, ui->settings.muted);
         retro_audio_drop(ui->audio);
+#ifdef CX_NATIVE_ATARIST
         ui->program.enable_audio = ui->audio != NULL;
+#endif
     }
 #endif
 #endif
@@ -3127,7 +3129,7 @@ int retro_gui_run(const retro_options *options)
     const unsigned pace_slice_ms = 10u;
     uint64_t pace_slice_start = 0u;
     size_t pace_budget = 0u;
-#if defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_WINDOWS)
+#if defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_ANDROID)
 #define CX_UI_LONG_SLICES 1
     /* Give the guest most of the time. Scripted runs keep one batch per pass. */
     uint64_t drawn_ms = 0u;
