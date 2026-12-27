@@ -144,6 +144,7 @@ struct xxemul_linux_process {
     int parked;               /* every thread waits; what the processor holds is of no use */
     int tried;                /* waits for a key that was not there in this run */
     int end_signal;           /* the signal that ended it */
+    int reaper;               /* FreeBSD: orphans among its descendants become its children */
     uint64_t park_until, seen_changes;
     int is_64;
     int big_endian;
@@ -218,7 +219,7 @@ struct xxemul_linux_process {
     uint64_t interpreter;      /* where its dynamic linker is mapped, or 0 */
     int exec_successor;        /* created from an execve image (xxemul_linux_create_image) */
     /* Signal handling, enough for SIGIO async serial notification (amd64). */
-    struct {
+    struct linux_sigaction {
         uint64_t handler;      /* SIG_DFL=0, SIG_IGN=1, else guest handler address */
         uint64_t flags;        /* sa_flags (SA_SIGINFO, SA_RESTORER, ...) */
         uint64_t restorer;     /* sa_restorer: trampoline that issues rt_sigreturn */
@@ -1948,7 +1949,7 @@ static uint64_t linux_rt_sigreturn(xxemul_linux_process *process)
 /* The i386 frame: arguments for the handler, a trampoline that ends in
  * sigreturn, siginfo_t and ucontext_t. */
 static const uint8_t freebsd_i386_registers[] = {XXEMUL_X86_RDI, XXEMUL_X86_RSI, XXEMUL_X86_RBP, 255u, XXEMUL_X86_RBX, XXEMUL_X86_RDX, XXEMUL_X86_RCX, XXEMUL_X86_RAX}; /* from mc_edi on */
-static void freebsd_deliver32(xxemul_linux_process *process, unsigned sig, uint64_t resume, unsigned code, uint64_t fault)
+static void freebsd_deliver32(xxemul_linux_process *process, unsigned sig, uint64_t resume, unsigned code, uint64_t fault, uint64_t handler, uint64_t returns)
 {
     xxemul *e = process->emulator;
     uint64_t *g = e->x86.gpr, sp = (uint32_t)g[XXEMUL_X86_RSP];
@@ -1968,12 +1969,12 @@ static void freebsd_deliver32(xxemul_linux_process *process, unsigned sig, uint6
     linux_guest_store(process, sf + 4u, 4u, si);
     linux_guest_store(process, sf + 8u, 4u, uc);
     linux_guest_store(process, sf + 12u, 4u, fault);
-    linux_guest_store(process, sf + 16u, 4u, process->sigaction_table[sig].handler);
+    linux_guest_store(process, sf + 16u, 4u, handler);
     linux_guest_write(process, sf + 32u, tramp, sizeof(tramp));
     linux_guest_store(process, si, 4u, sig);
     linux_guest_store(process, si + 8u, 4u, code);
     linux_guest_store(process, si + 24u, 4u, fault);
-    linux_guest_store(process, uc, 8u, self->sigmask);
+    linux_guest_store(process, uc, 8u, returns);
     linux_guest_store(process, mctx + 4u, 4u, e->x86.segment[XXEMUL_X86_GS]);
     linux_guest_store(process, mctx + 8u, 4u, e->x86.segment[XXEMUL_X86_FS]);
     linux_guest_store(process, mctx + 12u, 4u, e->x86.segment[XXEMUL_X86_ES]);
@@ -1990,7 +1991,6 @@ static void freebsd_deliver32(xxemul_linux_process *process, unsigned sig, uint6
     g[XXEMUL_X86_RSP] = sf;
     e->x86.ip = sf + 32u;
     e->dos_context_transfer = 1u;
-    self->in_signal = 1;
 }
 static uint64_t freebsd_sigreturn32(xxemul_linux_process *process, uint64_t ucp)
 {
@@ -2016,7 +2016,7 @@ static uint64_t freebsd_sigreturn32(xxemul_linux_process *process, uint64_t ucp)
 
 /* ARM, both widths: siginfo_t at SP, ucontext_t after it, and LR points at
  * code that calls sigreturn. */
-static void freebsd_deliver_arm(xxemul_linux_process *process, unsigned sig, uint64_t resume, unsigned code, uint64_t fault)
+static void freebsd_deliver_arm(xxemul_linux_process *process, unsigned sig, uint64_t resume, unsigned code, uint64_t fault, uint64_t handler, uint64_t returns)
 {
     static const uint32_t tramp64[] = {UINT32_C(0x910143e0), UINT32_C(0xd2803428), UINT32_C(0xd4000001)}; /* add x0,sp,#80; mov x8,#417; svc #0 */
     static const uint32_t tramp32[] = {UINT32_C(0xe28d0040), UINT32_C(0xe30071a1), UINT32_C(0xef000000)}; /* add r0,sp,#64; movw r7,#417; svc #0 */
@@ -2024,7 +2024,7 @@ static void freebsd_deliver_arm(xxemul_linux_process *process, unsigned sig, uin
     freebsd_thread *self = &process->threads[process->thread_current];
     const int wide = process->is_64;
     const unsigned width = wide ? 8u : 4u;
-    const uint64_t sp = e->arm.sp, handler = process->sigaction_table[sig].handler;
+    const uint64_t sp = e->arm.sp;
     int alternate = (process->sigaction_table[sig].flags & 1u) && self->alt_size && (sp <= self->alt_stack || sp - self->alt_stack > self->alt_size); /* SA_ONSTACK */
     const uint64_t sf = ((alternate ? self->alt_stack + self->alt_size : sp) - 0x400u) & ~UINT64_C(15);
     const uint64_t uc = sf + (wide ? 80u : 64u), mctx = uc + 16u, tramp = sf + 1000u;
@@ -2033,7 +2033,7 @@ static void freebsd_deliver_arm(xxemul_linux_process *process, unsigned sig, uin
     linux_guest_store(process, sf, 4u, sig);
     linux_guest_store(process, sf + 8u, 4u, code);
     linux_guest_store(process, sf + 24u, width, fault);
-    linux_guest_store(process, uc, 8u, self->sigmask);
+    linux_guest_store(process, uc, 8u, returns);
     for (k = 0; k < (wide ? 31u : 15u); ++k) linux_guest_store(process, mctx + k * width, width, k == 13u && !wide ? sp : e->arm.gpr[k]);
     if (wide) linux_guest_store(process, mctx + 248u, 8u, sp);
     linux_guest_store(process, mctx + (wide ? 256u : 60u), width, resume);
@@ -2057,7 +2057,6 @@ static void freebsd_deliver_arm(xxemul_linux_process *process, unsigned sig, uin
         e->arm.pstate = (e->arm.pstate & ~UINT32_C(0x0600fc20)) | ((handler & 1u) ? UINT32_C(0x20) : 0u); /* not inside an IT block */
     }
     e->arm_exclusive_size = 0u;
-    self->in_signal = 1;
 }
 static uint64_t freebsd_sigreturn_arm(xxemul_linux_process *process, uint64_t ucp)
 {
@@ -2100,6 +2099,8 @@ static void freebsd_deliver(xxemul_linux_process *process, unsigned sig, uint64_
     uint64_t *g = e->x86.gpr;
     uint64_t sp = g[XXEMUL_X86_RSP];
     freebsd_thread *self = &process->threads[process->thread_current];
+    struct linux_sigaction *action = &process->sigaction_table[sig];
+    uint64_t handler, returns;
     int alternate = (process->sigaction_table[sig].flags & 1u) && self->alt_size && (sp <= self->alt_stack || sp - self->alt_stack > self->alt_size); /* SA_ONSTACK */
     uint64_t sf = ((alternate ? self->alt_stack + self->alt_size : sp) - 0x400u) & ~UINT64_C(15);
     uint64_t si = sf + 32u, uc = sf + 160u, mctx = uc + 16u; /* uc_sigmask(16) then mcontext */
@@ -2118,16 +2119,24 @@ static void freebsd_deliver(xxemul_linux_process *process, unsigned sig, uint64_
         openbsd_deliver(process, sig, resume, code, fault);
         return;
     }
+    if (self->mask_saved) self->sigmask = self->saved_mask; /* the handler returns to the mask before sigsuspend */
+    self->mask_saved = 0;
+    self->retrying = 0;
+    returns = self->sigmask;
+    self->sigmask |= action->mask & ~(UINT64_C(1) << 8 | UINT64_C(1) << 16);
+    if (!(action->flags & 0x10u)) self->sigmask |= UINT64_C(1) << (sig - 1u); /* SA_NODEFER */
+    handler = action->handler;
+    if (action->flags & 4u) action->handler = 0;                              /* SA_RESETHAND */
     if (e->arch == XXEMUL_ARCH_ARM) {
-        freebsd_deliver_arm(process, sig, resume, code, fault);
+        freebsd_deliver_arm(process, sig, resume, code, fault, handler, returns);
         return;
     }
     if (!process->is_64) {
-        freebsd_deliver32(process, sig, resume, code, fault);
+        freebsd_deliver32(process, sig, resume, code, fault, handler, returns);
         return;
     }
     for (k = 0; k < 0x400u; k += 8u) linux_guest_store(process, sf + k, 8u, 0);
-    linux_guest_store(process, sf + 0u, 8u, process->sigaction_table[sig].handler); /* SIGF_HANDLER */
+    linux_guest_store(process, sf + 0u, 8u, handler);          /* SIGF_HANDLER */
     linux_guest_write(process, sf + 8u, tramp, sizeof(tramp));
     linux_guest_store(process, mctx + 8u,   8u, g[XXEMUL_X86_RDI]);
     linux_guest_store(process, mctx + 16u,  8u, g[XXEMUL_X86_RSI]);
@@ -2152,7 +2161,7 @@ static void freebsd_deliver(xxemul_linux_process *process, unsigned sig, uint64_
     linux_guest_store(process, mctx + 192u, 8u, 0x3bu);        /* mc_ss */
     linux_guest_store(process, mctx + 200u, 8u, 800u);         /* mc_len */
     linux_guest_write(process, mctx + 224u + 160u, e->x86.xmm, sizeof(e->x86.xmm)); /* in mc_fpstate, laid out as by FXSAVE */
-    linux_guest_store(process, uc, 8u, self->sigmask);
+    linux_guest_store(process, uc, 8u, returns);
     linux_guest_store(process, si, 4u, sig);
     linux_guest_store(process, si + 8u, 4u, code);
     linux_guest_store(process, si + 24u, 8u, fault);           /* si_addr */
@@ -2162,7 +2171,6 @@ static void freebsd_deliver(xxemul_linux_process *process, unsigned sig, uint64_
     g[XXEMUL_X86_RDX] = uc;
     e->x86.ip = sf + 8u; /* the trampoline calls the handler, then sigreturn(&uc) */
     e->dos_context_transfer = 1u;
-    self->in_signal = 1;
 }
 
 /* BSD: the default is to end the program, but not for URG, STOP, TSTP, CONT, CHLD, TTIN, TTOU, IO, WINCH and INFO. */
@@ -2214,7 +2222,7 @@ static void linux_signal_poll(xxemul_linux_process *process)
         if (!file->used || !file->open || file->comm_port < 0) continue;
         rx = xxemul_serial_rx_count(e, (unsigned)file->comm_port);
         if (rx == 0u) { file->rx_idle = 1; continue; }
-        if (file->async && file->rx_idle && handler > 1u) {
+        if (file->async && file->rx_idle && handler > 1u && !(process->freebsd && (process->threads[process->thread_current].sigmask >> (sig - 1u) & 1u))) {
             file->rx_idle = 0;
             if (process->freebsd) freebsd_deliver(process, sig, resume, 0, 0);
             else linux_deliver_sigio(process, sig);
@@ -3523,6 +3531,7 @@ static uint64_t freebsd_random(xxemul_linux_process *process)
 static uint64_t freebsd_dispatch(xxemul_linux_process *process, uint32_t number)
 {
     xxemul *cpu = process->emulator;
+    freebsd_thread *self = freebsd_self(process);
     int arm = cpu->arch == XXEMUL_ARCH_ARM;
     int arm32 = arm && !process->is_64;
     unsigned registers = arm ? (arm32 ? 4u : 8u) : (process->is_64 ? 6u : 0u);
@@ -3533,6 +3542,12 @@ static uint64_t freebsd_dispatch(xxemul_linux_process *process, uint32_t number)
     uint64_t *args = process->freebsd_arguments;
     uint64_t value, offset;
     memset(args, 0, sizeof(process->freebsd_arguments));
+    self->sigwait = 0;
+    self->plain_error = 0;
+    if (self->mask_saved) { /* sigsuspend ended without a handler */
+        self->sigmask = self->saved_mask;
+        self->mask_saved = 0;
+    }
     /* SYS_syscall consumes a word, __syscall consumes a quad. i386 starts
      * on the stack, ARM starts at R0/X0, and amd64 starts at RDI. */
     if (number == 0 || number == 198) {
@@ -3611,18 +3626,25 @@ static uint64_t freebsd_dispatch(xxemul_linux_process *process, uint32_t number)
             process->emulator->halted = 1;
             return 0;
         case 3: return bsd_read(process, (int)(int32_t)args[0], args[1], args[2], 0);
-        case 4: return linux_write(process, (int)(int32_t)args[0], args[1], args[2]);
+        case 4: return bsd_write(process, (int)(int32_t)args[0], args[1], args[2], 0);
         case 5:
+            value = bsd_open_terminal(process, args[0]);
+            if (value) return value - 1u;
             return freebsd_open(process, (uint32_t)-100, args[0], args[1]);
         case 6: return linux_close(process, (int)(int32_t)args[0]);
-        case 54: return freebsd_ioctl(process, (int)(int32_t)args[0], args[1], args[2]);
+        case 54:
+            if (args[1] == UINT32_C(0x40047477) || args[1] == UINT32_C(0x80047476)) { /* TIOCGPGRP, TIOCSPGRP */
+                if (linux_stdio(process, (int)(int32_t)args[0]) < 0 || !xxemul_console_interactive(cpu)) return linux_error(LINUX_ENOTTY);
+                return bsd_foreground(process, (args[1] >> 31) != 0, args[2]);
+            }
+            return freebsd_ioctl(process, (int)(int32_t)args[0], args[1], args[2]);
         case 92: return freebsd_fcntl(process, (int)(int32_t)args[0], args[1], args[2]);
         case 416: return freebsd_sigaction(process, args[0], args[1], args[2]);
         case 417: return arm ? freebsd_sigreturn_arm(process, args[0]) : process->is_64 ? freebsd_rt_sigreturn(process, args[0]) : freebsd_sigreturn32(process, args[0]);
-        case 20: return 1000;
+        case 20: return process->pid;
         case 73: return linux_munmap(process, args[0], args[1]);
         case 74: return freebsd_mprotect(args[0], args[1], process->is_64);
-        case 121: return linux_writev(process, (int)(int32_t)args[0], args[1], args[2]);
+        case 121: return bsd_write(process, (int)(int32_t)args[0], args[1], args[2], 1);
         case 197:
         case 477:
             offset = process->is_64 ? args[5] : (arm32 || number == 197) ? (args[7] << 32) | args[6] : (args[6] << 32) | args[5];
@@ -3634,14 +3656,25 @@ static uint64_t freebsd_dispatch(xxemul_linux_process *process, uint32_t number)
             value = linux_lseek(process, (int)(int32_t)args[0], (int64_t)offset, args[4]);
             if (!arm && value < (uint64_t)-(int64_t)4095) process->emulator->x86.gpr[XXEMUL_X86_RDX] = (uint32_t)(value >> 32);
             return value;
-        case 97: return linux_sys_socket(process, args[0], (args[1] & 0xffu) | (args[1] & UINT32_C(0x20000000) ? 0x800u : 0u), args[2]); /* socket, with SOCK_NONBLOCK */
+        case 97: /* socket, with SOCK_NONBLOCK, SOCK_CLOEXEC */
+            value = linux_sys_socket(process, args[0], (args[1] & 0xffu) | (args[1] & UINT32_C(0x20000000) ? 0x800u : 0u), args[2]);
+            if (value < LINUX_MAX_FDS) process->fd_cloexec[value] = (args[1] & UINT32_C(0x10000000)) != 0;
+            return value;
         case 98: return linux_sys_connect(process, (int)(int32_t)args[0], args[1], args[2]);
         case 104: return linux_sys_bind(process, (int)(int32_t)args[0], args[1], args[2]);
         case 106: return linux_sys_listen(process, (int)(int32_t)args[0], args[1]);
-        case 30: return linux_sys_accept(process, (int)(int32_t)args[0], args[1], args[2], 0);
-        case 541: return linux_sys_accept(process, (int)(int32_t)args[0], args[1], args[2], args[3] & UINT32_C(0x20000000) ? 0x800u : 0u);
+        case 30:
+            bsd_socket_begin(process);
+            return bsd_socket_wait(process, (int)(int32_t)args[0], 0, linux_sys_accept(process, (int)(int32_t)args[0], args[1], args[2], 0));
+        case 541:
+            bsd_socket_begin(process);
+            value = bsd_socket_wait(process, (int)(int32_t)args[0], 0, linux_sys_accept(process, (int)(int32_t)args[0], args[1], args[2], args[3] & UINT32_C(0x20000000) ? 0x800u : 0u));
+            if (self->state != BSD_THREAD_WAITING && value < LINUX_MAX_FDS) process->fd_cloexec[value] = (args[3] & UINT32_C(0x10000000)) != 0;
+            return value;
         case 133: return linux_sys_sendto(process, (int)(int32_t)args[0], args[1], args[2], args[4], args[5]);
-        case 29: return linux_sys_recvfrom(process, (int)(int32_t)args[0], args[1], args[2], args[4], args[5]);
+        case 29:
+            bsd_socket_begin(process);
+            return bsd_socket_wait(process, (int)(int32_t)args[0], args[3], linux_sys_recvfrom(process, (int)(int32_t)args[0], args[1], args[2], args[4], args[5]));
         case 134: return linux_sys_shutdown(process, (int)(int32_t)args[0], args[1]);
         case 32: return linux_sys_getsockname(process, (int)(int32_t)args[0], args[1], args[2], 0);
         case 31: return linux_sys_getsockname(process, (int)(int32_t)args[0], args[1], args[2], 1);
@@ -3752,7 +3785,7 @@ xxemul_status xxemul_linux_dispatch(xxemul_linux_process *process)
 void xxemul_linux_tick(xxemul_linux_process *process)
 {
     uint32_t transfer;
-    if ((!process->netbsd && !process->openbsd) || process->exited) return;
+    if (process->family == NULL || process->exited) return;
     if ((!process->bsd_alarm || process->bsd_alarm > freebsd_now(process)) && !bsd_signal_due(process)) return;
     bsd_alarm_check(process);
     if (process->exited) return;

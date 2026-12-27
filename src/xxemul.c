@@ -891,7 +891,8 @@ xxemul_status xxemul_console_read(xxemul *emulator, uint8_t *bytes, size_t size,
     *count = 0;
     if (!size) return XXEMUL_STATUS_OK;
     emulator->console_used = 1;
-    while (!emulator->console_ready && emulator->key_count) {
+    /* Without lines only the keys that were asked for: the next reader may want a line. */
+    while (!emulator->console_ready && emulator->key_count && !(raw && (size_t)(emulator->console_size - emulator->console_taken) >= size)) {
         uint8_t key = (uint8_t)emulator->key_queue[emulator->key_head];
         int after_cr = emulator->console_after_cr;
         emulator->key_head = (uint8_t)((emulator->key_head + 1u) % capacity);

@@ -1,6 +1,6 @@
 /* Copyright (c) 2026 hors<horsicq@gmail.com> */
 
-/* Processes of NetBSD and OpenBSD programs: fork, vfork, posix_spawn, wait4,
+/* Processes of FreeBSD, NetBSD and OpenBSD programs: fork, vfork, posix_spawn, wait4,
  * exec, kill, process groups and pipes. Included by xxemul_linux.c.
  *
  * Every process is a machine of its own (struct xxemul) with a copy of the
@@ -33,7 +33,7 @@ struct bsd_family {
 static int bsd_family_new(xxemul_linux_process *process)
 {
     bsd_family *family;
-    if (!process->netbsd && !process->openbsd) return 1;
+    if (!process->freebsd) return 1; /* set for all three */
     family = (bsd_family *)calloc(1u, sizeof(*family));
     if (family == NULL) return 0;
     family->member[0] = process;
@@ -442,6 +442,7 @@ static xxemul_linux_process *bsd_clone(xxemul_linux_process *process, unsigned *
     memset(child->events, 0, sizeof(child->events));
     child->pid = family->next_pid++;
     child->parent = process->pid;
+    child->reaper = 0;
     family->member[family->count++] = child;
     child->self_data = (uint8_t *)malloc(process->self_size ? process->self_size : 1u);
     if (child->self_data == NULL || !xxemul_host_mounts_copy(&child->mounts, &process->mounts)) goto failed;
@@ -454,10 +455,15 @@ static xxemul_linux_process *bsd_clone(xxemul_linux_process *process, unsigned *
     /* One thread: the one that made the call. */
     thread = process->threads[process->thread_current];
     freebsd_context_save(process, &thread);
-    thread.x86.ip = netbsd_resume(process);
-    thread.x86.gpr[XXEMUL_X86_RAX] = 0;
-    thread.x86.gpr[XXEMUL_X86_RDX] = 1; /* NetBSD's fork() makes 0 of it */
-    thread.x86.flags &= ~UINT64_C(1);
+    if (process->emulator->arch == XXEMUL_ARCH_ARM) { /* PC is past the call already */
+        thread.arm.gpr[0] = thread.arm.gpr[1] = 0;
+        thread.arm.pstate &= ~(UINT32_C(1) << 29);
+    } else {
+        thread.x86.ip = netbsd_resume(process);
+        thread.x86.gpr[XXEMUL_X86_RAX] = 0;
+        thread.x86.gpr[XXEMUL_X86_RDX] = 1; /* NetBSD's fork() makes 0 of it */
+        thread.x86.flags &= ~UINT64_C(1);
+    }
     thread.pending = 0;
     thread.lwpctl = 0;
     thread.state = BSD_THREAD_READY;
@@ -484,7 +490,8 @@ static uint64_t bsd_fork(xxemul_linux_process *process, int wait)
     unsigned error;
     xxemul_linux_process *child = bsd_clone(process, &error);
     if (child == NULL) return linux_error(error);
-    process->emulator->x86.gpr[XXEMUL_X86_RDX] = 0;
+    if (process->emulator->arch == XXEMUL_ARCH_ARM) process->emulator->arm.gpr[1] = 0;
+    else process->emulator->x86.gpr[XXEMUL_X86_RDX] = 0;
     if (wait) {
         process->vfork_child = child;
         child->vfork_parent = process;
@@ -494,7 +501,7 @@ static uint64_t bsd_fork(xxemul_linux_process *process, int wait)
 }
 
 /* The child of vfork has a new program or has ended: the parent goes on.
- * NetBSD's child has used the parent's memory, which stays as it left it;
+ * The child of FreeBSD and NetBSD has used the parent's memory, which stays as it left it;
  * OpenBSD's has a copy (its stack guard in vfork() counts on that). */
 static void bsd_vfork_return(xxemul_linux_process *child)
 {
@@ -528,17 +535,31 @@ static void bsd_vfork_return(xxemul_linux_process *child)
         thread = &parent->threads[i];
         if (thread->state != BSD_THREAD_WAITING || thread->channel != BSD_VFORK_CHANNEL) continue;
         freebsd_ready(parent, thread, 0);
-        thread->x86.gpr[XXEMUL_X86_RAX] = child->pid;
+        if (to->arch == XXEMUL_ARCH_ARM) thread->arm.gpr[0] = child->pid;
+        else thread->x86.gpr[XXEMUL_X86_RAX] = child->pid;
     }
 }
 
 /* ---- the end, and wait4 ---------------------------------------------------- */
 
+/* Who gets the orphans: the nearest reaper from `pid` up, or init. */
+static uint32_t bsd_reaper(const xxemul_linux_process *process, uint32_t pid)
+{
+    unsigned steps;
+    for (steps = 0; steps <= BSD_MAX_PROCESSES; ++steps) {
+        const xxemul_linux_process *member = bsd_find(process, pid);
+        if (member == NULL) break;
+        if (member->reaper && !member->exited) return member->pid;
+        pid = member->parent;
+    }
+    return 1u;
+}
+
 static void bsd_end(xxemul_linux_process *process)
 {
     bsd_family *family = process->family;
     xxemul_linux_process *parent = bsd_find(process, process->parent);
-    const uint32_t pid = process->pid;
+    const uint32_t pid = process->pid, reaper = bsd_reaper(process, process->parent);
     bsd_zombie zombie;
     unsigned i;
     zombie.pid = pid;
@@ -554,9 +575,10 @@ static void bsd_end(xxemul_linux_process *process)
     bsd_close_all(process);
     if (process != family->member[0]) process->emulator->net = NULL;
     for (i = 0; i < family->count; ++i)
-        if (family->member[i]->parent == pid) family->member[i]->parent = 1u;
+        if (family->member[i]->parent == pid) family->member[i]->parent = reaper;
     for (i = 0; i < family->zombies;) {
-        if (family->zombie[i].parent == pid) family->zombie[i] = family->zombie[--family->zombies];
+        if (family->zombie[i].parent == pid && reaper != 1u) family->zombie[i++].parent = reaper;
+        else if (family->zombie[i].parent == pid) family->zombie[i] = family->zombie[--family->zombies];
         else ++i;
     }
     ++family->changes;
@@ -570,27 +592,94 @@ static void bsd_end(xxemul_linux_process *process)
     if (parent != NULL && !parent->exited) (void)freebsd_signal(parent, NULL, BSD_SIGCHLD);
 }
 
+/* Whether the process `parent` is `root` or comes from it. */
+static int bsd_below(const xxemul_linux_process *process, uint32_t parent, uint32_t root)
+{
+    unsigned steps;
+    for (steps = 0; steps <= BSD_MAX_PROCESSES; ++steps) {
+        const xxemul_linux_process *member;
+        if (parent == root) return 1;
+        member = bsd_find(process, parent);
+        if (member == NULL) return 0;
+        parent = member->parent;
+    }
+    return 0;
+}
+
+/* procctl(P_PID, itself, command, data): the reaper commands, which timeout(1) uses. */
+static uint64_t freebsd_procctl(xxemul_linux_process *process, uint64_t kind, uint64_t id, uint64_t command, uint64_t data)
+{
+    const bsd_family *family = process->family;
+    uint64_t sig, flags, subtree;
+    uint32_t reaper = process->pid, killed = 0, children = 0, below = 0, some = UINT32_MAX;
+    unsigned i;
+    if ((uint32_t)kind != 0) return linux_error(LINUX_EINVAL);
+    if ((uint32_t)id != 0 && (uint32_t)id != process->pid) return linux_error(LINUX_EPERM);
+    switch ((uint32_t)command) {
+        case 2: /* PROC_REAP_ACQUIRE */
+            if (process->reaper) return linux_error(16); /* EBUSY */
+            process->reaper = 1;
+            return 0;
+        case 3: /* PROC_REAP_RELEASE */
+            if (!process->reaper) return linux_error(LINUX_EINVAL);
+            process->reaper = 0;
+            return 0;
+        case 4: { /* PROC_REAP_STATUS */
+            uint8_t status[80];
+            if (!process->reaper) reaper = bsd_reaper(process, process->parent);
+            for (i = family->first_gone ? 1u : 0u; i < family->count; ++i) {
+                const xxemul_linux_process *member = family->member[i];
+                if (member->pid == reaper || !bsd_below(process, member->parent, reaper)) continue;
+                ++below;
+                if (member->parent == reaper) {
+                    ++children;
+                    some = member->pid;
+                }
+            }
+            memset(status, 0, sizeof(status));
+            linux_put_value(process, status, 0, process->reaper ? 1u : 0u, 4u); /* OWNED */
+            linux_put_value(process, status, 4u, children, 4u);
+            linux_put_value(process, status, 8u, below, 4u);
+            linux_put_value(process, status, 12u, reaper, 4u);
+            linux_put_value(process, status, 16u, some, 4u);
+            return linux_guest_write(process, data, status, sizeof(status)) ? 0 : linux_error(LINUX_EFAULT);
+        }
+        case 6: /* PROC_REAP_KILL */
+            if (!linux_guest_value(process, data, 4u, &sig) || !linux_guest_value(process, data + 4u, 4u, &flags) || !linux_guest_value(process, data + 8u, 4u, &subtree)) return linux_error(LINUX_EFAULT);
+            if (!process->reaper) return linux_error(LINUX_EPERM);
+            if (!sig || sig >= LINUX_NSIG || (flags & ~UINT64_C(3)) || flags == 3u) return linux_error(LINUX_EINVAL);
+            for (i = family->first_gone ? 1u : 0u; i < family->count; ++i) {
+                xxemul_linux_process *member = family->member[i];
+                if (member == process || member->exited) continue;
+                if (flags & 1u ? member->parent != reaper : !bsd_below(process, member->parent, reaper)) continue;
+                if ((flags & 2u) && member->pid != (uint32_t)subtree && !bsd_below(process, member->parent, (uint32_t)subtree)) continue;
+                (void)freebsd_signal(member, NULL, sig);
+                ++killed;
+            }
+            if (!linux_guest_store(process, data + 12u, 4u, killed) || !linux_guest_store(process, data + 16u, 4u, UINT32_MAX)) return linux_error(LINUX_EFAULT);
+            return killed ? 0 : linux_error(BSD_ESRCH);
+        default: return linux_error(LINUX_EINVAL);
+    }
+}
+
 static int bsd_wait_match(const xxemul_linux_process *process, int32_t which, uint32_t pid, uint32_t parent, uint32_t group)
 {
     if (parent != process->pid) return 0;
     return which > 0 ? pid == (uint32_t)which : which == -1 ? 1 : group == (which ? 0u - (uint32_t)which : process->group);
 }
 
-/* wait4(which, status *, options, rusage *) */
-static uint64_t bsd_wait4(xxemul_linux_process *process, const uint64_t *args)
+/* The number of a process that has ended, 0 for none yet (or the call waits). */
+static uint64_t bsd_wait_for(xxemul_linux_process *process, int32_t which, int now, int keep, uint32_t *status)
 {
     bsd_family *family = process->family;
-    const int32_t which = (int32_t)(uint32_t)args[0];
-    uint8_t none[144] = {0};
     uint64_t data;
     unsigned i;
     (void)netbsd_wait_again(process, &data);
     for (i = 0; i < family->zombies; ++i) {
         const bsd_zombie zombie = family->zombie[i];
         if (!bsd_wait_match(process, which, zombie.pid, zombie.parent, zombie.group)) continue;
-        if (args[1] && !linux_guest_store(process, args[1], 4u, zombie.status)) return linux_error(LINUX_EFAULT);
-        if (args[3] && !linux_guest_write(process, args[3], none, process->is_64 ? 144u : 80u)) return linux_error(LINUX_EFAULT);
-        if (!(args[2] & (process->openbsd ? 0x10u : 0x10000u))) { /* WNOWAIT */
+        *status = zombie.status;
+        if (!keep) {
             --family->zombies;
             memmove(&family->zombie[i], &family->zombie[i + 1u], (family->zombies - i) * sizeof(family->zombie[0]));
         }
@@ -599,8 +688,76 @@ static uint64_t bsd_wait4(xxemul_linux_process *process, const uint64_t *args)
     for (i = family->first_gone ? 1u : 0u; i < family->count; ++i)
         if (bsd_wait_match(process, which, family->member[i]->pid, family->member[i]->parent, family->member[i]->group)) break;
     if (i == family->count) return linux_error(10); /* ECHILD */
-    if (args[2] & 1u) return 0;                     /* WNOHANG */
-    return bsd_wait_change(process);
+    return now ? 0 : bsd_wait_change(process);
+}
+
+/* struct rusage: nothing is counted. */
+static unsigned bsd_usage_size(const xxemul_linux_process *process)
+{
+    return process->is_64 ? 144u : process->netbsd || process->openbsd ? 80u : process->emulator->arch == XXEMUL_ARCH_ARM ? 88u : 72u;
+}
+
+/* wait4(which, status *, options, rusage *) */
+static uint64_t bsd_wait4(xxemul_linux_process *process, const uint64_t *args)
+{
+    static const uint8_t none[144] = {0};
+    const unsigned nowait = process->openbsd ? 0x10u : process->netbsd ? 0x10000u : 8u; /* WNOWAIT */
+    uint32_t status = 0;
+    const uint64_t pid = bsd_wait_for(process, (int32_t)(uint32_t)args[0], (args[2] & 1u) != 0 /* WNOHANG */, (args[2] & nowait) != 0, &status);
+    if (!pid || pid > UINT32_MAX) return pid;
+    if (args[1] && !linux_guest_store(process, args[1], 4u, status)) return linux_error(LINUX_EFAULT);
+    if (args[3] && !linux_guest_write(process, args[3], none, bsd_usage_size(process))) return linux_error(LINUX_EFAULT);
+    return pid;
+}
+
+/* FreeBSD's wait6(kind, number, status *, options, usage[2] *, siginfo *) */
+static uint64_t freebsd_wait6(xxemul_linux_process *process, const uint64_t *args)
+{
+    static const uint8_t none[144] = {0};
+    const int wide = process->is_64;
+    const uint64_t *rest = args + (wide ? 2 : process->emulator->arch == XXEMUL_ARCH_ARM ? 4 : 3);
+    const uint64_t number = wide ? args[1] : rest[-2] | rest[-1] << 32;
+    const unsigned size = bsd_usage_size(process);
+    uint8_t info[80] = {0};
+    uint32_t status = 0;
+    uint64_t pid;
+    int32_t which;
+    if (((uint32_t)rest[1] & ~UINT32_C(0x3f)) || !(rest[1] & 0x36u)) return linux_error(LINUX_EINVAL);
+    if ((uint32_t)args[0] == 7u) which = -1;                                        /* P_ALL */
+    else if (number > INT32_MAX || ((uint32_t)args[0] == 2u && number == 1u)) return linux_error(10); /* ECHILD */
+    else if ((uint32_t)args[0] == 0u) which = number ? (int32_t)number : INT32_MAX; /* P_PID */
+    else if ((uint32_t)args[0] == 2u) which = -(int32_t)number;                     /* P_PGID */
+    else return linux_error(LINUX_EINVAL);
+    pid = bsd_wait_for(process, which, (rest[1] & 1u) != 0, (rest[1] & 8u) != 0, &status);
+    if (pid > UINT32_MAX || freebsd_self(process)->state == BSD_THREAD_WAITING) return pid;
+    if (pid) {
+        linux_put_value(process, info, 0, BSD_SIGCHLD, 4);
+        linux_put_value(process, info, 8, status & 127u ? 2 : 1, 4); /* CLD_KILLED, CLD_EXITED */
+        linux_put_value(process, info, 12, pid, 4);
+        linux_put_value(process, info, 16, 1000, 4);
+        linux_put_value(process, info, 20, status & 127u ? status & 127u : status >> 8, 4);
+        if (rest[0] && !linux_guest_store(process, rest[0], 4u, status)) return linux_error(LINUX_EFAULT);
+        if (rest[2] && (!linux_guest_write(process, rest[2], none, size) || !linux_guest_write(process, rest[2] + size, none, size))) return linux_error(LINUX_EFAULT);
+    }
+    if (rest[3] && !linux_guest_write(process, rest[3], info, wide ? 80u : 64u)) return linux_error(LINUX_EFAULT);
+    return pid;
+}
+
+/* FreeBSD's rfork: only what fork and vfork do, and RFSPAWN for posix_spawn. */
+static uint64_t freebsd_rfork(xxemul_linux_process *process, uint64_t flags)
+{
+    uint64_t pid;
+    unsigned i;
+    flags = (uint32_t)flags;
+    if (flags == UINT32_C(0x80000000)) { /* RFSPAWN: the child has no handlers */
+        pid = bsd_fork(process, 1);
+        for (i = 1; pid <= UINT32_MAX && i < LINUX_NSIG; ++i)
+            if (process->vfork_child->sigaction_table[i].handler > 1u) process->vfork_child->sigaction_table[i].handler = 0;
+        return pid;
+    }
+    if (flags == 0x14u) return bsd_fork(process, 0);                                        /* RFPROC | RFFDG */
+    if ((flags & ~UINT64_C(0x20)) == UINT32_C(0x80000014)) return bsd_fork(process, 1); /* RFMEM, RFPPWAIT */
+    return linux_error(LINUX_EINVAL);
 }
 
 /* ---- exec ------------------------------------------------------------------ */
@@ -688,6 +845,7 @@ static xxemul_status bsd_exec(xxemul_linux_process *old)
     memcpy(process->fd_table, old->fd_table, sizeof(process->fd_table));
     process->pid = old->pid;
     process->parent = old->parent;
+    process->reaper = old->reaper;
     process->group = old->group;
     process->session = old->session;
     memcpy(process->cwd, old->cwd, sizeof(process->cwd));
@@ -928,10 +1086,12 @@ xxemul_status xxemul_linux_run_family(xxemul *machine, uint64_t limit, uint64_t 
         }
         if (process->exited) status = XXEMUL_STATUS_HALTED;
         else {
-            if (bsd_family_others(process) && slice > BSD_PROCESS_SLICE) slice = BSD_PROCESS_SLICE;
+            /* ARM has no counter of its own for the time: it goes on after each part. */
+            if ((bsd_family_others(process) || process->bsd_alarm || process->emulator->arch == XXEMUL_ARCH_ARM) && slice > BSD_PROCESS_SLICE) slice = BSD_PROCESS_SLICE;
             process->tried = 0;
             bsd_hand_over(first, process);
             status = xxemul_run_alone(process->emulator, slice, &count);
+            if (process->emulator->arch == XXEMUL_ARCH_ARM) process->bsd_time_skipped += count * 10u;
             bsd_hand_over(process, first);
             done += count ? count : 1u; /* one that looks and waits again takes time, too */
             if (freebsd_now(process) > family->clock) family->clock = freebsd_now(process);

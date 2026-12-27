@@ -279,7 +279,7 @@ static uint64_t freebsd_open_path(xxemul_linux_process *process, const char *pat
     linux_file *file;
     int kind;
     /* Known and without an effect here: NONBLOCK, SYNC, NOFOLLOW, NOCTTY, DIRECT, CLOEXEC, VERIFY, SEARCH, PATH, RESOLVE_BENEATH. */
-    if ((guest_flags & ~UINT64_C(0xf79f8f)) || (guest_flags & 3u) == 3u) return linux_error(LINUX_EINVAL);
+    if ((guest_flags & ~UINT64_C(0xf79fbf) /* with SHLOCK, EXLOCK: nobody else has a lock */) || (guest_flags & 3u) == 3u) return linux_error(LINUX_EINVAL);
     if (guest_flags & 0x200u) flags |= 0x40u;
     if (guest_flags & 0x400u) flags |= 0x200u;
     if (guest_flags & 0x8u) flags |= 0x400u;

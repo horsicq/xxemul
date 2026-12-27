@@ -497,6 +497,71 @@ static inline int xxemul_arm64_immediate(xxemul *emulator, uint32_t word, uint64
 }
 
 /* Loads and stores of general registers. */
+/* Loads and stores of the S, D and Q registers. */
+static int xxemul_arm64_vector_memory(xxemul *emulator, xxemul_arm64_view *view, uint32_t word)
+{
+    const unsigned t = word & 31u, n = (word >> 5u) & 31u, top = word >> 30u;
+    uint64_t address, base, next;
+    uint8_t *data;
+    unsigned size;
+    int load, writeback;
+
+    base = address = next = xxemul_arm64_x_sp(emulator, n);
+    if ((word & UINT32_C(0x3e000000)) == UINT32_C(0x2c000000)) { /* pairs */
+        const unsigned t2 = (word >> 10u) & 31u, mode = (word >> 23u) & 3u;
+        load = (word >> 22u) & 1u;
+        if (top == 3u || mode == 0u || (load && t == t2)) return 0;
+        size = 4u << top;
+        next = base + xxemul_arm64_extend((word >> 15u) & 127u, 7u) * size;
+        if (mode != 1u) address = next;
+        data = xxemul_arm64_data(emulator, view, address, size * 2u, !load);
+        if (data == NULL) return 0;
+        if (load) {
+            memset(emulator->arm.v[t], 0, 16u);
+            memset(emulator->arm.v[t2], 0, 16u);
+            memcpy(emulator->arm.v[t], data, size);
+            memcpy(emulator->arm.v[t2], data + size, size);
+        } else {
+            memcpy(data, emulator->arm.v[t], size);
+            memcpy(data + size, emulator->arm.v[t2], size);
+            xxemul_arm_block_written(view, data, size * 2u);
+        }
+        if (mode != 2u) xxemul_arm64_set_sp(emulator, n, next);
+        return 1;
+    }
+    if ((word & UINT32_C(0x3e000000)) != UINT32_C(0x3c000000)) return 0;
+    {
+        const unsigned quad = (word >> 23u) & 1u, scale = quad ? 4u : top;
+        if (scale < 2u || (quad && top != 0u)) return 0;
+        size = 1u << scale;
+        load = (word >> 22u) & 1u;
+        writeback = 0;
+        if ((word >> 24u) & 1u) address += (uint64_t)((word >> 10u) & 4095u) << scale;
+        else if ((word >> 21u) & 1u) {
+            const unsigned option = (word >> 13u) & 7u;
+            if (((word >> 10u) & 3u) != 2u || !(option & 2u)) return 0;
+            address += xxemul_arm64_extend_register(xxemul_arm64_x(emulator, (word >> 16u) & 31u), option) << ((word >> 12u) & 1u ? scale : 0u);
+        } else {
+            const unsigned mode = (word >> 10u) & 3u;
+            if (mode == 2u) return 0;
+            next = base + xxemul_arm64_extend((word >> 12u) & 511u, 9u);
+            writeback = mode != 0u;
+            if (mode != 1u) address = next;
+        }
+    }
+    data = xxemul_arm64_data(emulator, view, address, size, !load);
+    if (data == NULL) return 0;
+    if (load) {
+        memset(emulator->arm.v[t], 0, 16u);
+        memcpy(emulator->arm.v[t], data, size);
+    } else {
+        memcpy(data, emulator->arm.v[t], size);
+        xxemul_arm_block_written(view, data, size);
+    }
+    if (writeback) xxemul_arm64_set_sp(emulator, n, next);
+    return 1;
+}
+
 static inline int xxemul_arm64_memory(xxemul *emulator, xxemul_arm64_view *view, uint32_t word, uint64_t pc)
 {
     const unsigned t = word & 31u, n = (word >> 5u) & 31u;
@@ -504,7 +569,7 @@ static inline int xxemul_arm64_memory(xxemul *emulator, xxemul_arm64_view *view,
     uint8_t *data;
     int writeback = 0;
 
-    if ((word >> 26u) & 1u) return 0; /* vector registers */
+    if ((word >> 26u) & 1u) return xxemul_arm64_vector_memory(emulator, view, word);
     if ((word & UINT32_C(0x38000000)) == UINT32_C(0x28000000)) { /* pairs */
         const unsigned t2 = (word >> 10u) & 31u, operation = word >> 30u, mode = (word >> 23u) & 3u, size = operation == 2u ? 8u : 4u;
         const int load = (word >> 22u) & 1u;
@@ -613,7 +678,7 @@ static int xxemul_arm64_code(const xxemul *emulator, xxemul_arm64_view *view, ui
 }
 
 enum {
-    XXEMUL_A64_STOP, XXEMUL_A64_IMMEDIATE, XXEMUL_A64_REGISTERS, XXEMUL_A64_MEMORY,
+    XXEMUL_A64_STOP, XXEMUL_A64_FP, XXEMUL_A64_IMMEDIATE, XXEMUL_A64_REGISTERS, XXEMUL_A64_MEMORY,
     XXEMUL_A64_NOP, XXEMUL_A64_MOVE, XXEMUL_A64_ADDI, XXEMUL_A64_ADD_X, XXEMUL_A64_ADD_W,
     XXEMUL_A64_LOGIC, XXEMUL_A64_LOGICI, XXEMUL_A64_FIELD,
     XXEMUL_A64_LOAD, XXEMUL_A64_STORE, XXEMUL_A64_LOAD_REG, XXEMUL_A64_STORE_REG,
@@ -762,6 +827,8 @@ static void xxemul_arm64_decode(xxemul_arm_block_op *op, uint32_t word, uint64_t
                 op->aux = (uint8_t)(((word >> 21u) & 3u) == 1u);
             } else op->kind = word == 0xd503201fu ? XXEMUL_A64_NOP : XXEMUL_A64_STOP;
             break;
+        case 7u:
+        case 15u: op->kind = XXEMUL_A64_FP; break;
         default: op->kind = XXEMUL_A64_STOP; break;
     }
 }
@@ -955,6 +1022,11 @@ static uint64_t xxemul_arm64_run_blocks(xxemul *emulator, xxemul_arm64_view *vie
                 case XXEMUL_A64_REGISTERS:
                     xxemul_arm_settle_comparison(emulator, &cmp);
                     if (!xxemul_arm64_registers(emulator, (uint32_t)imm)) goto stopped;
+                    break;
+                case XXEMUL_A64_FP:
+                    /* The same functions as in a step, without its decoding. */
+                    xxemul_arm_settle_comparison(emulator, &cmp);
+                    if (!fp_scalar(emulator, (uint32_t)imm) && !fp_vector(emulator, (uint32_t)imm)) goto stopped;
                     break;
                 case XXEMUL_A64_MEMORY:
                     if (!xxemul_arm64_memory(emulator, view, (uint32_t)imm, pc)) goto stopped;

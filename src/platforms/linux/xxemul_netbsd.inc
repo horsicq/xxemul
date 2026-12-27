@@ -91,7 +91,9 @@ static uint64_t netbsd_deadline(xxemul_linux_process *process, uint64_t address,
 static int netbsd_get_timeval(xxemul_linux_process *process, uint64_t address, uint64_t *nanoseconds)
 {
     uint64_t seconds, fraction;
-    if (!linux_guest_value(process, address, 8u, &seconds) || !linux_guest_value(process, address + 8u, 4u, &fraction)) return 0;
+    const unsigned width = freebsd_time_width(process);
+    if (!linux_guest_value(process, address, width, &seconds) || !linux_guest_value(process, address + width, 4u, &fraction)) return 0;
+    if (width == 4u) seconds = (uint64_t)(int64_t)(int32_t)(uint32_t)seconds;
     if ((int64_t)seconds < 0 || fraction >= 1000000u) return -1;
     *nanoseconds = seconds > UINT64_C(4000000000) ? UINT64_C(4000000000000000000) : seconds * 1000000000u + fraction * 1000u;
     return 1;
@@ -99,8 +101,9 @@ static int netbsd_get_timeval(xxemul_linux_process *process, uint64_t address, u
 
 static int netbsd_put_timeval(xxemul_linux_process *process, uint64_t address, uint64_t nanoseconds)
 {
-    return linux_guest_store(process, address, 8u, nanoseconds / 1000000000u) &&
-           linux_guest_store(process, address + 8u, process->is_64 ? 8u : 4u, nanoseconds % 1000000000u / 1000u);
+    const unsigned width = freebsd_time_width(process);
+    return linux_guest_store(process, address, width, nanoseconds / 1000000000u) &&
+           linux_guest_store(process, address + width, process->is_64 ? 8u : 4u, nanoseconds % 1000000000u / 1000u);
 }
 
 /* ---- machine contexts and signals ----------------------------------------- */
@@ -726,7 +729,14 @@ static uint64_t netbsd_path_name(uint64_t name) /* _PC_*, as FreeBSD numbers the
     return name < 16u ? names[name] : 0;
 }
 
-/* OpenBSD uses it too. */
+static int bsd_own_program(const xxemul_linux_process *process, const uint8_t *image, size_t size)
+{
+    if (process->netbsd) return xxemul_elf_netbsd(image, size) != 0;
+    if (process->openbsd) return xxemul_elf_openbsd(image, size) != 0;
+    return !memcmp(image, "\177ELF", 4) && (image[7] == 9u || xxemul_elf_freebsd_dynamic(image, size));
+}
+
+/* All three systems use it. */
 static uint64_t netbsd_execve(xxemul_linux_process *process, uint64_t path, uint64_t arguments, uint64_t environment)
 {
     const uint64_t result = linux_exec(process, 0, path, arguments, environment, 0);
@@ -736,7 +746,7 @@ static uint64_t netbsd_execve(xxemul_linux_process *process, uint64_t path, uint
     if (process->exec_owned_image == NULL && process->exec_fd >= 0) return 0;
     error = bsd_exec_script(process);
     image = process->exec_owned_image;
-    if (!error && image != NULL && process->exec_owned_size >= 64u && (process->openbsd ? xxemul_elf_openbsd : xxemul_elf_netbsd)(image, process->exec_owned_size)) return 0;
+    if (!error && image != NULL && process->exec_owned_size >= 64u && bsd_own_program(process, image, process->exec_owned_size)) return 0;
     /* A program of another system, or a text: this one goes on. */
     linux_clear_exec_vectors(process);
     free(process->exec_owned_image);
@@ -763,7 +773,7 @@ static uint64_t netbsd_sysarch(xxemul_linux_process *process, uint64_t operation
 /* setitimer: only the timer of real time, which sends SIGALRM. */
 static uint64_t netbsd_timer(xxemul_linux_process *process, uint64_t which, uint64_t fresh, uint64_t old)
 {
-    const unsigned size = process->is_64 ? 16u : 12u;
+    const unsigned size = process->netbsd || process->openbsd ? (process->is_64 ? 16u : 12u) : freebsd_time_width(process) * 2u;
     uint64_t period = 0, first = 0;
     if (which > 3u) return linux_error(LINUX_EINVAL);
     if (fresh) {
