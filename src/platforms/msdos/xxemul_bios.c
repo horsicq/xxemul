@@ -6,6 +6,7 @@
 
 #include <xxemul/xxemul_legacy.h>
 #include "xxemul_internal.h"
+#include "xxemul_dos_bios_status.h"
 #include "xxemul_dos_files.h"
 
 #include <string.h>
@@ -219,12 +220,6 @@ const char *xxemul_dos_timer_label(const xxemul *emulator, uint64_t address, cha
     return n >= 0 && (size_t)n < capacity ? buffer : NULL;
 }
 
-static uint32_t bios_ticks(const xxemul *emulator)
-{
-    const uint8_t *p = emulator->region_data + 0x46cu;
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8u) | ((uint32_t)p[2] << 16u) | ((uint32_t)p[3] << 24u);
-}
-
 static void bios_store_ticks(xxemul *emulator, uint32_t ticks)
 {
     uint8_t *p = emulator->region_data + 0x46cu;
@@ -234,7 +229,7 @@ static void bios_store_ticks(xxemul *emulator, uint32_t ticks)
 
 void xxemul_bios_service_timer(xxemul *emulator)
 {
-    uint32_t ticks = bios_ticks(emulator) + 1u;
+    uint32_t ticks = xxemul_dos_bios_ticks(emulator) + 1u;
     /* Bounded DPMI default-BIOS host service. The dispatcher has checked
      * ownership/IF/PIC/shadow/in-service and consumes this pending period;
      * this does not manufacture a protected interrupt frame or a second IRQ. */
@@ -969,12 +964,7 @@ static xxemul_status xxemul_bios_keyboard(xxemul *emulator)
             return XXEMUL_STATUS_OK;
         case 0x01u:
         case 0x11u:
-            if (emulator->key_count == 0u) {
-                emulator->x86.flags |= UINT64_C(0x40);
-            } else {
-                emulator->x86.flags &= ~UINT64_C(0x40);
-                xxemul_bios_set_ax(emulator, emulator->key_queue[emulator->key_head]);
-            }
+            xxemul_dos_bios_peek_key(emulator);
             return XXEMUL_STATUS_OK;
         case 0x02u:
             xxemul_bios_set_ax(emulator, (uint16_t)((emulator->x86.gpr[XXEMUL_X86_RAX] & 0xff00u) | emulator->region_data[0x417u]));
@@ -1524,12 +1514,7 @@ static xxemul_status xxemul_bios_interrupt_inner(xxemul *emulator, uint8_t vecto
             return XXEMUL_STATUS_OK;
         case 0x1au:
             if (xxemul_bios_ah(emulator) == 0u) {
-                uint32_t ticks = bios_ticks(emulator);
-                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RCX, ticks >> 16u);
-                xxemul_x86_set_reg16(emulator, XXEMUL_X86_RDX, ticks & 0xffffu);
-                emulator->x86.gpr[XXEMUL_X86_RAX] = (emulator->x86.gpr[XXEMUL_X86_RAX] & ~UINT64_C(0xff)) | emulator->region_data[0x470u];
-                emulator->region_data[0x470u] = 0;
-                emulator->x86.flags &= ~UINT64_C(1);
+                xxemul_dos_bios_read_clock(emulator);
                 return XXEMUL_STATUS_OK;
             }
             if (xxemul_bios_ah(emulator) == 1u) {

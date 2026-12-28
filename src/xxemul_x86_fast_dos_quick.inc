@@ -9,19 +9,39 @@
 #define DOS_QUICK_ADDRESS() (xxemul_x86_quick_address(gpr, fast) & xxemul_x86_size_mask[fast->address_size])
 
 case XXEMUL_FAST_QUICK_NOP: goto finished;
+case XXEMUL_FAST_QUICK_DELAY: {
+    const uint64_t mask = xxemul_x86_size_mask[queued->address_size];
+    const uint64_t count = gpr[XXEMUL_X86_RCX] & mask;
+    const uint64_t remaining = count ? count : mask + 1u;
+    uint64_t pairs = (limit - done) / 2u;
+    if (pairs == 0u) goto finished;
+    if (pairs > remaining) pairs = remaining;
+    gpr[XXEMUL_X86_RCX] = (gpr[XXEMUL_X86_RCX] & ~mask) | ((count - pairs) & mask);
+    fallen = (next + queued->length) & ip_mask;
+    next = pairs == remaining ? fallen : ip;
+    queued = last;
+    done += 2u * pairs - 1u;
+    goto branched;
+}
+
 case XXEMUL_FAST_QUICK_MOVE: DOS_QUICK_WRITE(DOS_QUICK_SOURCE()); goto finished;
 case XXEMUL_FAST_QUICK_CONSTANT: DOS_QUICK_WRITE(fast->immediate); goto finished;
 case XXEMUL_FAST_QUICK_MOVSX: DOS_QUICK_WRITE(xxemul_sign_extend(DOS_QUICK_SOURCE(), fast->source_size)); goto finished;
 case XXEMUL_FAST_QUICK_LEA: DOS_QUICK_WRITE(DOS_QUICK_ADDRESS()); goto finished;
 
-#define DOS_QUICK_LOAD(width)                                                                                         \
+#define DOS_QUICK_READ(width)                                                                                         \
     do {                                                                                                              \
-        address = DOS_QUICK_ADDRESS();                                                                                \
+        address = DOS_QUICK_ADDRESS();                                                                                 \
         data = xxemul_x86_fast_dos_data(emulator, &view, fast->segment, address, (width), 0);                            \
         if (data != NULL) result = xxemul_x86_fast_load(data, (width));                                                 \
         else if (xxemul_x86_fast_dos_screen(emulator, &view, fast->segment, address, (width), 0, &place))                \
             result = xxemul_vga_planar_load(emulator->vga_planar, place, (width));                                       \
         else goto stopped;                                                                                            \
+    } while (0)
+
+#define DOS_QUICK_LOAD(width)                                                                                         \
+    do {                                                                                                              \
+        DOS_QUICK_READ(width);                                                                                        \
         DOS_QUICK_WRITE(result);                                                                                      \
         goto finished;                                                                                                \
     } while (0)
@@ -79,15 +99,67 @@ DOS_QUICK_BINARY(TEST, &, XXEMUL_FAST_LOGIC_FLAGS(result, size), (void)0, quick_
 
 #undef DOS_QUICK_BINARY
 
+case XXEMUL_FAST_QUICK_ADC:
+    left = DOS_QUICK_LEFT();
+    right = (fast->source == XXEMUL_FAST_NO_REGISTER ? fast->immediate : DOS_QUICK_SOURCE()) & xxemul_x86_size_mask[size];
+    result = (left + right + xxemul_x86_pending_carry(emulator, &pending)) & xxemul_x86_size_mask[size];
+    XXEMUL_FAST_PENDING(XXEMUL_PENDING_ADC, left, right, result, size);
+    DOS_QUICK_WRITE(result);
+    goto finished;
+case XXEMUL_FAST_QUICK_XCHG:
+    left = DOS_QUICK_LEFT();
+    right = DOS_QUICK_SOURCE();
+    xxemul_x86_fast_dos_set_register(&gpr[fast->source], left, size, fast->source_shift);
+    DOS_QUICK_WRITE(right);
+    goto finished;
+case XXEMUL_FAST_QUICK_ADD_LOAD:
+    DOS_QUICK_READ(size);
+    right = result;
+    left = DOS_QUICK_LEFT();
+    result = (left + right) & xxemul_x86_size_mask[size];
+    XXEMUL_FAST_ADD_FLAGS(left, right, result, size);
+    DOS_QUICK_WRITE(result);
+    goto finished;
+
+#define DOS_QUICK_RMW(width)                                                                                          \
+    do {                                                                                                              \
+        address = DOS_QUICK_ADDRESS();                                                                                \
+        data = xxemul_x86_fast_dos_data(emulator, &view, fast->segment, address, (width), 1);                            \
+        if (data != NULL) {                                                                                           \
+            if (xxemul_x86_block_holds(block, block_code, data)) {                                                     \
+                queued = last;                                                                                        \
+                block_code = NULL;                                                                                    \
+            }                                                                                                        \
+            left = xxemul_x86_fast_load(data, (width));                                                                \
+        } else if (xxemul_x86_fast_dos_screen(emulator, &view, fast->segment, address, (width), 1, &place))            \
+            left = xxemul_vga_planar_load(emulator->vga_planar, place, (width));                                        \
+        else goto stopped;                                                                                            \
+    } while (0)
+
+case XXEMUL_FAST_QUICK_ADD_TO_MEMORY:
+    DOS_QUICK_RMW(size);
+    right = fast->source == XXEMUL_FAST_NO_REGISTER ? fast->immediate : DOS_QUICK_SOURCE();
+    result = (left + right) & xxemul_x86_size_mask[size];
+    XXEMUL_FAST_ADD_FLAGS(left, right, result, size);
+    if (data != NULL) xxemul_x86_fast_store(data, result, size);
+    else xxemul_vga_planar_store(emulator->vga_planar, place, result, size);
+    goto finished;
+case XXEMUL_FAST_QUICK_RCL_BYTE_ONE:
+    DOS_QUICK_RMW(1u);
+    XXEMUL_FAST_FLAGS_NOW();
+    result = (uint8_t)((left << 1u) | (emulator->x86.flags & XXEMUL_X86_FLAG_CF));
+    emulator->x86.flags = (emulator->x86.flags & ~(XXEMUL_X86_FLAG_CF | XXEMUL_X86_FLAG_OF)) |
+                          ((left >> 7u) & 1u) | ((((left >> 7u) ^ (left >> 6u)) & 1u) * XXEMUL_X86_FLAG_OF);
+    if (data != NULL) xxemul_x86_fast_store(data, result, 1u);
+    else xxemul_vga_planar_store(emulator->vga_planar, place, result, 1u);
+    goto finished;
+
+#undef DOS_QUICK_RMW
+
 case XXEMUL_FAST_QUICK_CMP_LOAD:
 case XXEMUL_FAST_QUICK_CMP_MEMORY:
 case XXEMUL_FAST_QUICK_CMP_MEMORY_CONSTANT:
-    address = DOS_QUICK_ADDRESS();
-    data = xxemul_x86_fast_dos_data(emulator, &view, fast->segment, address, size, 0);
-    if (data != NULL) result = xxemul_x86_fast_load(data, size);
-    else if (xxemul_x86_fast_dos_screen(emulator, &view, fast->segment, address, size, 0, &place))
-        result = xxemul_vga_planar_load(emulator->vga_planar, place, size);
-    else goto stopped;
+    DOS_QUICK_READ(size);
     if (fast->kind == XXEMUL_FAST_QUICK_CMP_LOAD) {
         left = DOS_QUICK_LEFT();
         right = result;
@@ -100,16 +172,28 @@ case XXEMUL_FAST_QUICK_CMP_MEMORY_CONSTANT:
 quick_compare_next:
     /* A following conditional branch can use the pending flags within the same
      * dispatch. The quiet limit still applies to both instructions. */
-    if (queued != last && done + 1u < limit && queued->kind == XXEMUL_FAST_QUICK_JCC) {
+    if (queued != last && done + 1u < limit &&
+        (queued->kind == XXEMUL_FAST_QUICK_JCC || queued->kind == XXEMUL_FAST_QUICK_SPIN_JCC)) {
         const xxemul_x86_fast_operation *branch = queued++;
         const int taken = branch->condition == 4u ? pending.result == 0u : branch->condition == 5u ? pending.result != 0u :
                           XXEMUL_FAST_CONDITION(branch->condition);
         next = (next + branch->length) & ip_mask;
         ++done;
-        if (!taken) goto quick_not_taken;
         fallen = next;
-        next = branch->immediate & ip_mask;
-        if (next == ip) done += ((limit - done - 1u) / 2u) * 2u;
+        if (taken) next = branch->immediate & ip_mask;
+        if (taken && branch->kind == XXEMUL_FAST_QUICK_SPIN_JCC && !view.planar && !view.paging) {
+            const uint64_t trip = block->count;
+            done += ((limit - done - 1u) / trip) * trip;
+        } else if (next == ip) {
+            done += ((limit - done - 1u) / 2u) * 2u;
+        } else if (done + 1u < limit && next >= code_low && next < code_high &&
+                   xxemul_x86_fast_dos_jump(code, next, ip_mask, &next, &fallen)) {
+            ++done;
+            /* The comparison, conditional branch and direct jump back can
+             * only read ordinary memory and leave the same flags each time. */
+            if (next == ip && (fast->memory == XXEMUL_FAST_MEMORY_NONE || data != NULL))
+                done += ((limit - done - 1u) / 3u) * 3u;
+        }
         goto branched;
     }
     goto finished;
@@ -125,6 +209,33 @@ case XXEMUL_FAST_QUICK_DEC: {
     DOS_QUICK_WRITE(result);
     goto finished;
 }
+#define DOS_QUICK_PUSH_VALUE(op)                                                                                     \
+    ((op)->source == XXEMUL_FAST_NO_REGISTER ? (op)->immediate :                                                      \
+     (op)->memory == XXEMUL_FAST_SEGMENT_SOURCE ? emulator->x86.segment[(op)->source] : gpr[(op)->source])
+
+case XXEMUL_FAST_QUICK_DOS_PUSH_PAIR: {
+    const uint64_t sp = gpr[XXEMUL_X86_RSP] & stack_mask;
+    result = DOS_QUICK_PUSH_VALUE(fast);
+    if (!paging && done + 1u < limit && sp >= 4u) {
+        address = sp - 4u;
+        data = xxemul_x86_fast_dos_data(emulator, &view, XXEMUL_X86_SS, address, 4u, 1);
+        /* A store to either instruction must go through the ordinary PUSH. */
+        if (data != NULL && !xxemul_x86_block_holds(block, block_code, data)) {
+            const uint32_t first = (uint16_t)result;
+            const uint32_t second = (uint16_t)DOS_QUICK_PUSH_VALUE(queued);
+            xxemul_x86_fast_store(data, (first << 16u) | second, 4u);
+            gpr[XXEMUL_X86_RSP] = address;
+            next = (next + queued->length) & ip_mask;
+            ++queued;
+            ++done;
+            goto finished;
+        }
+    }
+    goto quick_push;
+}
+
+#undef DOS_QUICK_PUSH_VALUE
+
 case XXEMUL_FAST_QUICK_PUSH:
     result = DOS_QUICK_SOURCE();
     goto quick_push;
@@ -153,6 +264,23 @@ quick_push: {
     next = fast->immediate & ip_mask;
     goto branched;
 }
+case XXEMUL_FAST_QUICK_DOS_POP_PAIR: {
+    const uint64_t sp = gpr[XXEMUL_X86_RSP] & stack_mask;
+    if (!paging && done + 1u < limit && sp + 4u <= stack_mask + 1u) {
+        data = xxemul_x86_fast_dos_data(emulator, &view, XXEMUL_X86_SS, sp, 4u, 0);
+        if (data != NULL) {
+            result = xxemul_x86_fast_load(data, 4u);
+            xxemul_x86_fast_dos_set_register(&gpr[fast->destination], result, 2u, 0u);
+            xxemul_x86_fast_dos_set_register(&gpr[queued->destination], result >> 16u, 2u, 0u);
+            gpr[XXEMUL_X86_RSP] = (sp + 4u) & stack_mask;
+            next = (next + queued->length) & ip_mask;
+            ++queued;
+            ++done;
+            goto finished;
+        }
+    }
+    /* A short budget or stack boundary still allows the first POP. */
+} /* fall through */
 case XXEMUL_FAST_QUICK_POP:
 case XXEMUL_FAST_QUICK_RET: {
     const uint8_t slot = fast->stack_size;
@@ -160,7 +288,7 @@ case XXEMUL_FAST_QUICK_RET: {
     data = xxemul_x86_fast_dos_data(emulator, &view, XXEMUL_X86_SS, address, slot, 0);
     if (data == NULL) goto stopped;
     result = slot == 2u ? xxemul_x86_fast_load(data, 2u) : xxemul_x86_fast_load(data, 4u);
-    if (fast->kind == XXEMUL_FAST_QUICK_POP) {
+    if (fast->kind != XXEMUL_FAST_QUICK_RET) {
         gpr[XXEMUL_X86_RSP] = (address + slot) & stack_mask;
         DOS_QUICK_WRITE(result);
         goto finished;
@@ -175,6 +303,7 @@ case XXEMUL_FAST_QUICK_JMP:
     next = fast->immediate & ip_mask;
     if (next == ip) done = limit - 1u;
     goto branched;
+case XXEMUL_FAST_QUICK_SPIN_JCC:
 case XXEMUL_FAST_QUICK_JCC:
     if (!XXEMUL_FAST_CONDITION(fast->condition)) goto quick_not_taken;
     fallen = next;
@@ -200,16 +329,9 @@ case XXEMUL_FAST_QUICK_JCC:
 quick_not_taken:
     /* A forward conditional branch over a backward JMP is common in DOS
      * loops. Its unprefixed relative JMP is in the already checked window. */
-    if (done + 1u < limit && next >= code_low && next < code_high) {
-        const uint8_t *jump = code + (size_t)next;
-        if (*jump == 0xebu || *jump == 0xe9u) {
-            const uint8_t width = *jump == 0xebu ? 1u : ip_mask == UINT16_MAX ? 2u : 4u;
-            const uint64_t displacement = xxemul_sign_extend(xxemul_x86_fast_load(jump + 1u, width), width);
-            fallen = (next + width + 1u) & ip_mask;
-            next = (fallen + displacement) & ip_mask;
-            ++done;
-            goto branched;
-        }
+    if (done + 1u < limit && next >= code_low && next < code_high && xxemul_x86_fast_dos_jump(code, next, ip_mask, &next, &fallen)) {
+        ++done;
+        goto branched;
     }
     goto finished;
 case XXEMUL_FAST_QUICK_LOOP: {
@@ -235,3 +357,4 @@ case XXEMUL_FAST_QUICK_JCXZ:
 #undef DOS_QUICK_LEFT
 #undef DOS_QUICK_WRITE
 #undef DOS_QUICK_ADDRESS
+#undef DOS_QUICK_READ

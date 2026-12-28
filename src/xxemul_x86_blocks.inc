@@ -475,6 +475,15 @@ static void xxemul_x86_quicken_dos(xxemul_x86_fast_operation *fast)
         fast->kind = XXEMUL_FAST_QUICK_PUSH_SEGMENT;
         return;
     }
+    if (fast->kind == XXEMUL_FAST_ADD && fast->memory != XXEMUL_FAST_MEMORY_NONE) {
+        fast->kind = fast->memory == XXEMUL_FAST_MEMORY_SOURCE ? XXEMUL_FAST_QUICK_ADD_LOAD : XXEMUL_FAST_QUICK_ADD_TO_MEMORY;
+        return;
+    }
+    if (fast->kind == XXEMUL_FAST_RCL && fast->size == 1u && fast->memory == XXEMUL_FAST_MEMORY_DESTINATION && constant &&
+        (fast->immediate & 31u) == 1u) {
+        fast->kind = XXEMUL_FAST_QUICK_RCL_BYTE_ONE;
+        return;
+    }
     if (fast->memory != XXEMUL_FAST_MEMORY_NONE) return;
     switch (fast->kind) {
         case XXEMUL_FAST_NOP: fast->kind = XXEMUL_FAST_QUICK_NOP; break;
@@ -484,6 +493,8 @@ static void xxemul_x86_quicken_dos(xxemul_x86_fast_operation *fast)
         case XXEMUL_FAST_INC: fast->kind = XXEMUL_FAST_QUICK_INC; break;
         case XXEMUL_FAST_DEC: fast->kind = XXEMUL_FAST_QUICK_DEC; break;
         case XXEMUL_FAST_ADD: fast->kind = constant ? XXEMUL_FAST_QUICK_ADD_CONSTANT : XXEMUL_FAST_QUICK_ADD; break;
+        case XXEMUL_FAST_ADC: fast->kind = XXEMUL_FAST_QUICK_ADC; break;
+        case XXEMUL_FAST_XCHG: fast->kind = XXEMUL_FAST_QUICK_XCHG; break;
         case XXEMUL_FAST_SUB: fast->kind = constant ? XXEMUL_FAST_QUICK_SUB_CONSTANT : XXEMUL_FAST_QUICK_SUB; break;
         case XXEMUL_FAST_AND: fast->kind = constant ? XXEMUL_FAST_QUICK_AND_CONSTANT : XXEMUL_FAST_QUICK_AND; break;
         case XXEMUL_FAST_OR: fast->kind = constant ? XXEMUL_FAST_QUICK_OR_CONSTANT : XXEMUL_FAST_QUICK_OR; break;
@@ -499,6 +510,83 @@ static void xxemul_x86_quicken_dos(xxemul_x86_fast_operation *fast)
         case XXEMUL_FAST_LOOP: fast->kind = XXEMUL_FAST_QUICK_LOOP; break;
         case XXEMUL_FAST_JCXZ: fast->kind = XXEMUL_FAST_QUICK_JCXZ; break;
         default: break;
+    }
+}
+
+static void xxemul_x86_fuse_dos_loop(xxemul_x86_fast_operation *operation, unsigned count, uint64_t ip, uint64_t mask)
+{
+    xxemul_x86_fast_operation *const branch = operation + count - 1u;
+    uint32_t inputs[8] = {0u}, written[8] = {0u};
+
+    if (count < 2u || (branch->immediate & mask) != ip) return;
+    if (count == 2u && operation->kind == XXEMUL_FAST_QUICK_NOP && branch->kind == XXEMUL_FAST_QUICK_LOOP) {
+        operation->kind = XXEMUL_FAST_QUICK_DELAY;
+        return;
+    }
+    if (count < 3u || branch->kind != XXEMUL_FAST_QUICK_JCC) return;
+    switch (branch[-1].kind) {
+        case XXEMUL_FAST_QUICK_CMP:
+        case XXEMUL_FAST_QUICK_CMP_CONSTANT:
+        case XXEMUL_FAST_QUICK_CMP_LOAD:
+        case XXEMUL_FAST_QUICK_CMP_MEMORY:
+        case XXEMUL_FAST_QUICK_CMP_MEMORY_CONSTANT:
+        case XXEMUL_FAST_QUICK_TEST:
+        case XXEMUL_FAST_QUICK_TEST_CONSTANT: break;
+        default: return;
+    }
+    /* Each trip must see the same inputs. Track which bits of each register
+     * are read before any instruction in the trip has written them. */
+    for (const xxemul_x86_fast_operation *op = operation; op != branch; ++op) {
+        const uint32_t address = (uint32_t)xxemul_x86_size_mask[op->address_size];
+        if (op != branch - 1) {
+            switch (op->kind) {
+                case XXEMUL_FAST_QUICK_NOP:
+                case XXEMUL_FAST_QUICK_MOVE:
+                case XXEMUL_FAST_QUICK_CONSTANT:
+                case XXEMUL_FAST_QUICK_LEA:
+                case XXEMUL_FAST_QUICK_LOAD_1:
+                case XXEMUL_FAST_QUICK_LOAD_2:
+                case XXEMUL_FAST_QUICK_LOAD_4:
+                case XXEMUL_FAST_QUICK_MOVSX: break;
+                default: return;
+            }
+        }
+        if (op->source != XXEMUL_FAST_NO_REGISTER)
+            inputs[op->source] |= ((uint32_t)xxemul_x86_size_mask[op->source_size] << op->source_shift) & ~written[op->source];
+        if (op->base != XXEMUL_FAST_NO_REGISTER) inputs[op->base] |= address & ~written[op->base];
+        if (op->index != XXEMUL_FAST_NO_REGISTER) inputs[op->index] |= address & ~written[op->index];
+        if (op->destination != XXEMUL_FAST_NO_REGISTER) {
+            const uint32_t bits = (uint32_t)xxemul_x86_size_mask[op->size] << op->destination_shift;
+            if (op == branch - 1) inputs[op->destination] |= bits & ~written[op->destination];
+            else written[op->destination] |= bits;
+        }
+    }
+    for (unsigned index = 0u; index < 8u; ++index)
+        if ((inputs[index] & written[index]) != 0u) return;
+    branch->kind = XXEMUL_FAST_QUICK_SPIN_JCC;
+}
+
+static int xxemul_x86_dos_word_push(const xxemul_x86_fast_operation *fast)
+{
+    return fast->stack_size == 2u &&
+           (fast->kind == XXEMUL_FAST_QUICK_PUSH_CONSTANT || fast->kind == XXEMUL_FAST_QUICK_PUSH_SEGMENT ||
+            (fast->kind == XXEMUL_FAST_QUICK_PUSH && fast->source != XXEMUL_X86_RSP));
+}
+
+static void xxemul_x86_fuse_dos_stack(xxemul_x86_fast_operation *operation, unsigned count)
+{
+    for (unsigned index = 1u; index < count; ++index) {
+        xxemul_x86_fast_operation *first = operation + index - 1u;
+        const xxemul_x86_fast_operation *second = first + 1;
+        if (xxemul_x86_dos_word_push(first) && xxemul_x86_dos_word_push(second)) {
+            first->kind = XXEMUL_FAST_QUICK_DOS_PUSH_PAIR;
+            ++index;
+        } else if (first->kind == XXEMUL_FAST_QUICK_POP && second->kind == XXEMUL_FAST_QUICK_POP &&
+                   first->stack_size == 2u && second->stack_size == 2u &&
+                   first->destination != XXEMUL_X86_RSP && second->destination != XXEMUL_X86_RSP) {
+            first->kind = XXEMUL_FAST_QUICK_DOS_POP_PAIR;
+            ++index;
+        }
     }
 }
 
@@ -552,6 +640,10 @@ static int xxemul_x86_build_block(const xxemul *emulator, xxemul_x86_block *bloc
     block->complete = 0u;
     if (count == 0u) return 0;
     if (!dos) xxemul_x86_fuse_pairs(block->operation, count);
+    else {
+        xxemul_x86_fuse_dos_loop(block->operation, count, ip, xxemul_x86_address_mask(emulator));
+        xxemul_x86_fuse_dos_stack(block->operation, count);
+    }
     block->ip = ip;
     block->fetch_address = fetch_address;
     block->mode = emulator->mode;
@@ -560,6 +652,7 @@ static int xxemul_x86_build_block(const xxemul *emulator, xxemul_x86_block *bloc
     block->length = (uint8_t)length;
     block->start = (uint8_t)start;
     block->compared = (uint8_t)compared;
+    memset(block->code, 0, 8u); /* the DOS loop compares a short block as one word */
     memcpy(block->code, code, compared);
     return 1;
 }
