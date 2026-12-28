@@ -20,11 +20,22 @@ static void win_bsearch_step_info(const xxemul *emulator, uint64_t ip, xxemul_st
     }
 }
 
-static xxemul_status win_bsearch_compare(xxemul_windows *process, win_bsearch_frame *frame)
+static uint64_t win_bsearch_element(win_bsearch_frame *frame)
 {
     frame->middle = frame->first + (frame->last - frame->first) / 2u;
-    const uint64_t element = frame->base + frame->middle * frame->width;
-    return win_crt_call_compare(process, frame->callback_sp, WIN_BSEARCH_RETURN_OFFSET, frame->comparator, frame->key, element);
+    return frame->base + frame->middle * frame->width;
+}
+
+static int win_bsearch_advance(win_bsearch_frame *frame, int32_t comparison)
+{
+    if (comparison < 0) frame->last = frame->middle;
+    else if (comparison > 0) frame->first = frame->middle + 1u;
+    return comparison && frame->first < frame->last;
+}
+
+static xxemul_status win_bsearch_compare(xxemul_windows *process, win_bsearch_frame *frame)
+{
+    return win_crt_call_compare(process, frame->callback_sp, WIN_BSEARCH_RETURN_OFFSET, frame->comparator, frame->key, win_bsearch_element(frame));
 }
 
 static int win_bsearch_try_step(xxemul_windows *process, uint64_t ip, xxemul_step_info *info, xxemul_status *status)
@@ -43,9 +54,7 @@ static int win_bsearch_try_step(xxemul_windows *process, uint64_t ip, xxemul_ste
     if (sp != frame->callback_sp + win_word_size(emulator)) return 1;
 
     const int32_t comparison = (int32_t)emulator->x86.gpr[XXEMUL_X86_RAX];
-    if (comparison < 0) frame->last = frame->middle;
-    else if (comparison > 0) frame->first = frame->middle + 1u;
-    if (!comparison || frame->first == frame->last) {
+    if (!win_bsearch_advance(frame, comparison)) {
         const uint64_t match = comparison ? 0u : frame->base + frame->middle * frame->width;
         emulator->x86.gpr[XXEMUL_X86_RSP] = frame->caller_sp;
         win_bsearch_return(emulator, frame->return_ip, match);

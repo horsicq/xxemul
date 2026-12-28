@@ -88,8 +88,17 @@ case XXEMUL_FAST_SAR: {
     uint64_t carry;
     int overflow = 0;
     if (count == 0u) {
-        result = left; /* a 32-bit register is still zero-extended */
+#ifdef XXEMUL_FLAT_OTHER
+    zero_shift:
+        /* Step skips the write when the count is zero, except for a dword
+         * register in long mode, which still clears its high half. */
+        if (address_mask == UINT64_MAX && size == 4u && fast->memory == XXEMUL_FAST_MEMORY_NONE)
+            gpr[fast->destination] = left;
+        goto finished;
+#else
+        result = left;
         break;
+#endif
     }
     XXEMUL_FAST_FLAGS_NOW();
     if (fast->kind == XXEMUL_FAST_SHL) {
@@ -116,8 +125,12 @@ case XXEMUL_FAST_ROR: {
     const unsigned bits = size * 8u, count = ((unsigned)right & (size == 8u ? 63u : 31u)) % bits;
     int carry, overflow;
     if (count == 0u) {
+#ifdef XXEMUL_FLAT_OTHER
+        goto zero_shift;
+#else
         result = left;
         break;
+#endif
     }
     XXEMUL_FAST_FLAGS_NOW();
     if (fast->kind == XXEMUL_FAST_ROL) {
@@ -139,8 +152,12 @@ case XXEMUL_FAST_RCR: {
     const unsigned bits = size * 8u, count = ((unsigned)right & (size == 8u ? 63u : 31u)) % (bits + 1u);
     uint64_t carry, carry_in;
     unsigned back;
+#ifdef XXEMUL_FLAT_OTHER
+    if (count == 0u) goto zero_shift;
+#else
     result = left;
     if (count == 0u) break;
+#endif
     XXEMUL_FAST_FLAGS_NOW();
     carry_in = (emulator->x86.flags & XXEMUL_X86_FLAG_CF) != 0u;
     back = bits - count;

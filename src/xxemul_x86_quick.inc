@@ -85,7 +85,7 @@ case XXEMUL_FAST_QUICK_SAR_REGISTER: {
         if (count == 1u)
             emulator->x86.flags = (emulator->x86.flags & ~XXEMUL_X86_FLAG_OF) | (overflow * XXEMUL_X86_FLAG_OF);
     }
-    gpr[fast->destination] = result;
+    if (width == 8u || count != 0u) gpr[fast->destination] = result;
     goto finished;
 }
 case XXEMUL_FAST_QUICK_IMUL_4:

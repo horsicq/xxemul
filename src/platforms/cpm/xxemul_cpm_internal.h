@@ -34,6 +34,14 @@ public:
     xxemul_status saveState(const char *path, char *error, size_t errorSize) const;
     xxemul_status loadState(const char *path, char *error, size_t errorSize);
 
+    /* Guest addresses of the system. A DPB is followed by its DPH, 16 bytes later. */
+    struct Layout {
+        uint16_t bdos;       /* the word at 0006h: the end of program memory */
+        uint16_t bios;       /* one address for each BIOS call */
+        uint16_t disk;       /* disk parameter block */
+        uint16_t allocation; /* allocation vector */
+    };
+
 private:
     using Fcb = std::array<uint8_t, 36>;
     using FileName = std::array<uint8_t, 11>;
@@ -55,11 +63,13 @@ private:
         bool exited = false;
         int32_t exitCode = 0;
         bool valid = false;
+        bool firstVersion = false;
     };
     std::vector<uint8_t> snapshotBytes() const;
     static bool parseSnapshot(const uint8_t *bytes, size_t size, Snapshot &snapshot);
     static int acceptSnapshot(void *context, const void *extra, size_t size);
 
+    static std::array<uint8_t, 5> clockNow();
     Result bdos(xxemul_z80_state &registers);
     Result bios(xxemul_z80_state &registers);
     Result returnToGuest(xxemul_z80_state &registers);
@@ -93,6 +103,7 @@ private:
     bool onImage() const { return activeDrive_ == 0 && image_ != nullptr; }
     uint16_t loginVector() const;
 
+    Layout layout_; /* set by create, and by a loaded state */
     std::filesystem::path drive_;
     std::array<std::filesystem::path, 16> mounts_; /* B: through P: at 1..15 */
     unsigned currentDrive_ = 0;

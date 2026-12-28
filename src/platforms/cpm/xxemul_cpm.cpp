@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <exception>
 #include <sstream>
 #include <utility>
@@ -18,14 +19,14 @@ namespace fs = std::filesystem;
 
 constexpr uint16_t programEntry = 0x0100;
 constexpr uint16_t dmaDefault = 0x0080;
-constexpr uint16_t bdosEntry = 0xf100;
-constexpr uint16_t allocationVector = 0xf200;
-constexpr uint16_t diskParameterBlock = 0xf400;
-constexpr uint16_t directoryBuffer = 0xf500;
-constexpr uint16_t biosTable = 0xfe00;
-constexpr uint16_t biosHandlers = 0xfe40;
+/* A program gets all memory below the BDOS entry, so everything the system
+ * needs is packed into the last page. The BIOS table must start a page. */
+constexpr CpmMachine::Layout currentLayout{0xfefc, 0xff34, 0xff48, 0xff70};
+/* Saved states of version 1 hold a guest with these addresses. */
+constexpr CpmMachine::Layout firstLayout{0xf100, 0xfe40, 0xf400, 0xf200};
+constexpr uint16_t biosTable = 0xff00;
 constexpr unsigned biosCallCount = 17;
-constexpr uint16_t stackTop = bdosEntry - 2;
+constexpr uint16_t stackTop = currentLayout.bdos - 2;
 constexpr size_t recordSize = 128;
 constexpr uint32_t driveRecords = 65536;
 constexpr uint16_t fileError = 0xff;
@@ -97,6 +98,7 @@ bool CpmMachine::load(const fs::path &program, const fs::path &drive, const std:
     user_ = 0;
     currentDrive_ = activeDrive_ = 0;
     readOnly_ = false;
+    layout_ = currentLayout;
     exited_ = false;
     exitCode_ = 0;
     output_ = output;
@@ -153,22 +155,24 @@ bool CpmMachine::load(const fs::path &program, const fs::path &drive, const std:
     }
 
     const auto warmBoot = jump(biosTable + 3);
-    const auto bdosJump = jump(bdosEntry);
+    const auto bdosJump = jump(layout_.bdos);
     write(0, warmBoot.data(), warmBoot.size());
     write(5, bdosJump.data(), bdosJump.size());
     for (unsigned index = 0; index < biosCallCount; ++index) {
-        const auto vector = jump(static_cast<uint16_t>(biosHandlers + index));
+        const auto vector = jump(static_cast<uint16_t>(layout_.bios + index));
         write(static_cast<uint16_t>(biosTable + 3 * index), vector.data(), vector.size());
     }
-    // 26 sectors per track, 2 KiB blocks, 8 MiB disk, 128 directory entries.
-    constexpr std::array<uint8_t, 15> dpb{26, 0, 4, 15, 0, 0xff, 0x0f, 127, 0, 0xc0, 0, 0, 0, 0, 0};
-    write(diskParameterBlock, dpb.data(), dpb.size());
+    // 26 sectors per track, 2 KiB blocks, 2 MiB disk, 128 directory entries.
+    // A bigger disk needs a bigger allocation vector, which costs program memory.
+    constexpr std::array<uint8_t, 15> dpb{26, 0, 4, 15, 0, 0xff, 0x03, 127, 0, 0xc0, 0, 0, 0, 0, 0};
+    write(layout_.disk, dpb.data(), dpb.size());
+    // The directory buffer is only for raw sectors, which a directory mount has not.
     constexpr std::array<uint8_t, 16> dph{
         0, 0, 0, 0, 0, 0, 0, 0,
-        directoryBuffer & 0xff, directoryBuffer >> 8,
-        diskParameterBlock & 0xff, diskParameterBlock >> 8,
-        0, 0, allocationVector & 0xff, allocationVector >> 8};
-    write(diskParameterBlock + 16, dph.data(), dph.size());
+        dmaDefault & 0xff, dmaDefault >> 8,
+        currentLayout.disk & 0xff, currentLayout.disk >> 8,
+        0, 0, currentLayout.allocation & 0xff, currentLayout.allocation >> 8};
+    write(layout_.disk + 16, dph.data(), dph.size());
 
     std::string tail;
     for (const auto &argument : arguments) {
@@ -217,14 +221,14 @@ CpmMachine::Result CpmMachine::run(uint64_t budget, uint64_t &executed)
     if (exited_) return Result::Exited;
     while (executed < budget) {
         executed += xxemul_z80_run_fast_until(cpu_.get(), budget - executed,
-                                              bdosEntry, biosHandlers, biosCallCount);
+                                              layout_.bdos, layout_.bios, biosCallCount);
         if (executed == budget) break;
         xxemul_z80_state registers{};
         xxemul_get_z80_state(cpu_.get(), &registers);
         Result result;
-        if (registers.pc == bdosEntry) {
+        if (registers.pc == layout_.bdos) {
             result = bdos(registers);
-        } else if (registers.pc >= biosHandlers && registers.pc < biosHandlers + biosCallCount) {
+        } else if (registers.pc >= layout_.bios && registers.pc < layout_.bios + biosCallCount) {
             result = bios(registers);
         } else {
             const auto status = xxemul_step(cpu_.get(), nullptr);
@@ -289,7 +293,7 @@ struct SnapshotReader {
 };
 
 constexpr char snapshotMagic[4] = {'C', 'P', 'M', 'S'};
-constexpr uint32_t snapshotVersion = 1;
+constexpr uint32_t snapshotVersion = 2; // 1 had other system addresses, see firstLayout.
 } // namespace
 
 /* "CPMS", u32 version, u16 DMA, u8 user, u8 read-only, u8 exited, u32 exit code,
@@ -298,7 +302,7 @@ constexpr uint32_t snapshotVersion = 1;
 std::vector<uint8_t> CpmMachine::snapshotBytes() const
 {
     std::vector<uint8_t> out(snapshotMagic, snapshotMagic + 4);
-    putLe(out, snapshotVersion, 4);
+    putLe(out, layout_.bdos == firstLayout.bdos ? 1 : snapshotVersion, 4);
     putLe(out, dma_, 2);
     out.push_back(static_cast<uint8_t>(user_ | (currentDrive_ << 4)));
     out.push_back(readOnly_ ? 1 : 0);
@@ -323,7 +327,10 @@ bool CpmMachine::parseSnapshot(const uint8_t *bytes, size_t size, Snapshot &snap
 {
     SnapshotReader in{bytes, size};
     const uint8_t *magic = in.take(4);
-    if (!magic || std::memcmp(magic, snapshotMagic, 4) != 0 || in.le(4) != snapshotVersion) return false;
+    if (!magic || std::memcmp(magic, snapshotMagic, 4) != 0) return false;
+    const auto version = in.le(4);
+    if (version < 1 || version > snapshotVersion) return false;
+    snapshot.firstVersion = version == 1;
     snapshot.dma = static_cast<uint16_t>(in.le(2));
     snapshot.user = static_cast<uint8_t>(in.le(1));
     snapshot.readOnly = in.le(1) != 0;
@@ -381,6 +388,7 @@ xxemul_status CpmMachine::loadState(const char *path, char *error, size_t errorS
     searchPosition_ = static_cast<size_t>(snapshot.searchPosition);
     searchExtent_ = snapshot.searchExtent;
     lineLength_ = static_cast<size_t>(snapshot.lineLength);
+    layout_ = snapshot.firstVersion ? firstLayout : currentLayout;
     dma_ = snapshot.dma;
     user_ = snapshot.user & 15;
     currentDrive_ = drivePresent(snapshot.user >> 4) ? snapshot.user >> 4 : 0;
@@ -471,6 +479,22 @@ CpmMachine::Result CpmMachine::readLine(uint16_t address)
     return Result::Input;
 }
 
+/* Day number (1 = 1 January 1978), then hour, minute and second in BCD. */
+std::array<uint8_t, 5> CpmMachine::clockNow()
+{
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+#ifdef _WIN32
+    if (localtime_s(&local, &now) != 0) local = {};
+#else
+    if (localtime_r(&now, &local) == nullptr) local = {};
+#endif
+    const int years = std::max(local.tm_year - 78, 0);
+    const int day = years * 365 + (years + 1) / 4 + local.tm_yday + 1; // Good until 2099.
+    const auto bcd = [](int value) { return static_cast<uint8_t>(value / 10 * 16 + value % 10); };
+    return {static_cast<uint8_t>(day), static_cast<uint8_t>(day >> 8), bcd(local.tm_hour), bcd(local.tm_min), bcd(std::min(local.tm_sec, 59))};
+}
+
 CpmMachine::Result CpmMachine::bdos(xxemul_z80_state &registers)
 {
     const auto function = static_cast<uint8_t>(registers.bc);
@@ -533,10 +557,10 @@ CpmMachine::Result CpmMachine::bdos(xxemul_z80_state &registers)
     case 24: result = loginVector(); break;
     case 25: result = static_cast<uint16_t>(currentDrive_); break;
     case 26: dma_ = parameter; break;
-    case 27: result = allocationVector; break;
+    case 27: result = layout_.allocation; break;
     case 28: readOnly_ = true; break;
     case 29: result = readOnly_ ? loginVector() : 0; break;
-    case 31: result = diskParameterBlock; break;
+    case 31: result = layout_.disk; break;
     case 32:
         if (character != 0xff && character < 16) {
             user_ = character;
@@ -556,6 +580,12 @@ CpmMachine::Result CpmMachine::bdos(xxemul_z80_state &registers)
         if (parameter == 0xffff) result = static_cast<uint16_t>(exitCode_);
         else exitCode_ = parameter;
         break;
+    case 105: case 155: { // Date and time of CP/M Plus (seconds in A) and of MP/M (seconds stored too).
+        const auto clock = clockNow();
+        write(parameter, clock.data(), function == 155 ? 5 : 4);
+        result = clock[4];
+        break;
+    }
     default:
         return fail("Unsupported CP/M BDOS function " + std::to_string(function));
     }
@@ -567,7 +597,7 @@ CpmMachine::Result CpmMachine::bdos(xxemul_z80_state &registers)
 
 CpmMachine::Result CpmMachine::bios(xxemul_z80_state &registers)
 {
-    const auto function = registers.pc - biosHandlers;
+    const auto function = registers.pc - layout_.bios;
     switch (function) {
     case 0: case 1: return exit();
     case 2: registers.a = keys_.empty() ? 0 : 0xff; break;
@@ -577,7 +607,7 @@ CpmMachine::Result CpmMachine::bios(xxemul_z80_state &registers)
         break;
     case 4: case 5: case 6: put(static_cast<uint8_t>(registers.bc)); break;
     case 8: case 10: case 11: break;
-    case 9: registers.hl = drivePresent(uint8_t(registers.bc)) ? diskParameterBlock + 16 : 0; break;
+    case 9: registers.hl = drivePresent(uint8_t(registers.bc)) ? layout_.disk + 16 : 0; break;
     case 12: dma_ = static_cast<uint16_t>(registers.bc); break;
     case 13: case 14: registers.a = 1; break; // No raw sectors for a directory mount.
     case 15: registers.a = 0xff; break;

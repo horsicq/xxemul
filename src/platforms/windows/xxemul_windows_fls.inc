@@ -93,7 +93,8 @@ static xxemul_status win_fls_api(xxemul_windows *process, const char *name,
     win_fls_slot *entry;
     unsigned owner;
     *result = 0u;
-    if (process->emulator->arch != XXEMUL_ARCH_X86) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if (process->emulator->arch != XXEMUL_ARCH_X86 && process->emulator->arch != XXEMUL_ARCH_ARM)
+        return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     if (!strcmp(name, "FlsAlloc")) {
         for (index = 1u; index < WIN_FLS_SLOTS; ++index)
             if (!process->fls_slots[index].allocated && process->fls_slots[index].generation != UINT64_MAX) break;
@@ -158,6 +159,19 @@ static xxemul_status win_fls_invoke(xxemul_windows *process, win_fls_frame *fram
     xxemul *emulator = process->emulator;
     uint8_t width = win_word_size(emulator), bytes[8] = {0};
     uint64_t stack = frame->caller.gpr[XXEMUL_X86_RSP], sp;
+    if (emulator->arch == XXEMUL_ARCH_ARM) {
+        if (frame->arm_caller.sp < 32u) return XXEMUL_STATUS_ADDRESS_FAULT;
+        frame->call_sp = (frame->arm_caller.sp & ~((uint64_t)width * 2u - 1u)) - 32u;
+        xxemul_status status = win_arm_invoke(process, frame->call_sp, callback, WIN_FLS_RETURN_OFFSET, &value, 1u);
+        if (status != XXEMUL_STATUS_OK) return status;
+        frame->invoking = 1u;
+        if (info) {
+            memset(info, 0, sizeof(*info));
+            info->address = frame->arm_caller.pc;
+            info->next_address = emulator->arm.pc;
+        }
+        return XXEMUL_STATUS_OK;
+    }
     if (stack < 0x40u) return XXEMUL_STATUS_ADDRESS_FAULT;
     sp = (stack & ~UINT64_C(15)) - (width == 8u ? 40u : 16u);
     if (width == 8u) win_put64(bytes, process->runtime_base + WIN_FLS_RETURN_OFFSET);
@@ -185,7 +199,13 @@ static xxemul_status win_fls_continue(xxemul_windows *process, int returned, xxe
     xxemul *emulator = process->emulator;
     unsigned index;
     if (!frame) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    if (returned) {
+    if (returned && emulator->arch == XXEMUL_ARCH_ARM) {
+        if (!frame->invoking || emulator->arm.sp != frame->call_sp) return XXEMUL_STATUS_INVALID_IMAGE;
+        frame->invoking = 0u;
+        emulator->arm = frame->arm_caller;
+        const uint64_t thumb = win_word_size(emulator) == 4u && (emulator->arm.pstate & 0x20u) ? 1u : 0u;
+        win_arm_branch(emulator, emulator->arm.pc | thumb);
+    } else if (returned) {
         static const unsigned nonvolatile32[] = {3u,5u,6u,7u};
         static const unsigned nonvolatile64[] = {3u,5u,6u,7u,12u,13u,14u,15u};
         uint8_t width = win_word_size(emulator);
@@ -250,14 +270,26 @@ static xxemul_status win_fls_start_exit(xxemul_windows *process, unsigned kind, 
 {
     win_fls_frame *frame;
     unsigned index;
-    if (win_fls_current(process) || process->emulator->arch != XXEMUL_ARCH_X86)
+    if (win_fls_current(process) || (process->emulator->arch != XXEMUL_ARCH_X86 && process->emulator->arch != XXEMUL_ARCH_ARM))
         return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     frame = win_fls_new_frame(process, kind);
     if (!frame) return XXEMUL_STATUS_LIMIT_REACHED;
     frame->caller = process->emulator->x86;
+    if (process->emulator->arch == XXEMUL_ARCH_ARM) frame->arm_caller = process->emulator->arm;
     frame->cursor = 1u;
     frame->exit_code = code;
     for (index = 1u; index < WIN_FLS_SLOTS; ++index)
         frame->generations[index] = process->fls_slots[index].generation;
+    return win_fls_continue(process, 0, info);
+}
+
+static xxemul_status win_fls_resume_api(xxemul_windows *process, xxemul_step_info *info)
+{
+    win_fls_frame *frame = win_fls_current(process);
+    if (!frame || process->fls_pending != (unsigned)(frame - process->fls_frames) + 1u)
+        return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    process->fls_pending = 0u;
+    frame->caller = process->emulator->x86;
+    if (process->emulator->arch == XXEMUL_ARCH_ARM) frame->arm_caller = process->emulator->arm;
     return win_fls_continue(process, 0, info);
 }

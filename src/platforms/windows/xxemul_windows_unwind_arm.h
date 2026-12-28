@@ -12,6 +12,7 @@ typedef struct xxemul_windows_runtime_function_arm {
 
 typedef struct xxemul_windows_unwind_arm_result {
     uint64_t establisher_frame, handler, handler_data;
+    uint64_t frame_pointer; /* ARM64: value used by set_fp/add_fp, if present. */
     uint64_t integer_save[31], vfp_save[32];
     unsigned in_prologue, in_epilogue, chained_records;
 } xxemul_windows_unwind_arm_result;

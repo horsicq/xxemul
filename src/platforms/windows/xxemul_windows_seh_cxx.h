@@ -17,6 +17,8 @@ typedef struct win_seh_cxx_state {
     int32_t level;
     unsigned visited;
     uint8_t active, transferring, catching, is_cxx, wide;
+    uint8_t compressed, continuation_count;
+    uint64_t continuations[2];
 } win_seh_cxx_state;
 
 #define WIN_SEH_CALL_CXX_COPY 19u

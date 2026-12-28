@@ -517,6 +517,7 @@ static xxemul_status execute(xxemul_windows_unwind64_read read, void *context, i
         } else if (op->action == A_SETSP) {
             value = op->reg == 13u && !is64 ? state->sp : op->reg == 15u && !is64 ? state->pc : state->gpr[op->reg];
             if (value < op->offset) return XXEMUL_STATUS_INVALID_IMAGE;
+            if (is64 && op->reg == 29u) out->frame_pointer = value;
             state->sp = value - op->offset;
             out->establisher_frame = state->sp;
         } else if (op->action == A_GPR || op->action == A_VECTOR) {
