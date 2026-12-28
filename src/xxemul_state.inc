@@ -51,8 +51,8 @@
  * verbatim. Keep this list exhaustive: a pointer missing here would be restored
  * from the file as a dangling address.
  *
- *   x86_decode_cache            rebuildable decode cache; dropped on load (it is
- *                               reallocated lazily), never serialized
+ *   x86_decode_cache            architecture's rebuildable decode cache; dropped
+ *                               on load and reallocated lazily
  *   m68k_fast_cache             the same for the fast loop of the 68000
  *   region_data                 guest RAM buffer; its content is the "RAM " chunk
  *   amigaos, windows, darwin,   OS personality object graphs (the backend); a
