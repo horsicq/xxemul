@@ -13,7 +13,6 @@
 #define BSD_FIRST_PID 1000u
 #define BSD_PROCESS_SLICE UINT64_C(100000)
 #define BSD_PIPE_ROOM 65536u
-#define BSD_SIGCHLD(process) ((process)->tux ? 17u : 20u)
 
 typedef struct bsd_zombie {
     uint32_t pid, parent, group, status;
@@ -139,7 +138,7 @@ static void bsd_close_all(xxemul_linux_process *process)
 static int bsd_signal_due(const xxemul_linux_process *process)
 {
     const freebsd_thread *self = &process->threads[process->thread_current];
-    return !self->in_signal && ((process->bsd_pending | self->pending) & ~self->sigwait & ~(self->sigmask << 1)) != 0;
+    return !self->in_signal && ((process->bsd_pending | self->pending) & ~self->sigwait & ~(self->sigmask << 1) & ~bsd_held(process)) != 0;
 }
 
 static void bsd_family_time(xxemul_linux_process *process)
@@ -178,11 +177,11 @@ static uint64_t bsd_kill(xxemul_linux_process *process, uint64_t target, uint64_
     return found ? 0 : linux_error(BSD_ESRCH);
 }
 
-/* ---- Linux: processes that stop and go on ----------------------------------- */
+/* ---- processes that stop and go on ----------------------------------- */
 
 /* Nobody could let a process of this group go on: no member has a parent in another group of
  * its session. `outside`: the shell that started the first program counts as such a parent. */
-static int tux_orphaned(const bsd_family *family, uint32_t group, int outside)
+static int bsd_orphaned(const bsd_family *family, uint32_t group, int outside)
 {
     unsigned i;
     for (i = family->first_gone ? 1u : 0u; i < family->count; ++i) {
@@ -196,42 +195,38 @@ static int tux_orphaned(const bsd_family *family, uint32_t group, int outside)
 }
 
 /* Its parent hears that it has stopped or goes on, unless it does not want to (SA_NOCLDSTOP). */
-static int tux_in_front(const xxemul_linux_process *process)
+static int bsd_in_front(const xxemul_linux_process *process)
 {
     return process->family != NULL && process->group == process->family->foreground;
 }
 
-static void tux_stop_report(xxemul_linux_process *process, unsigned what)
+static void bsd_stop_report(xxemul_linux_process *process, unsigned what)
 {
     xxemul_linux_process *parent = bsd_find(process, process->parent);
     process->stop_report = what;
     ++process->family->changes;
-    if (parent != NULL && !parent->exited && !(parent->sigaction_table[17].flags & 1u)) (void)freebsd_signal(parent, NULL, 17u);
+    if (parent != NULL && !parent->exited && !(parent->sigaction_table[BSD_SIGCHLD(parent)].flags & (parent->tux ? 1u : 8u))) (void)freebsd_signal(parent, NULL, BSD_SIGCHLD(parent));
 }
 
 /* The default action of STOP, TSTP, TTIN and TTOU. 0: it is ignored here. */
-static int tux_stop(xxemul_linux_process *process, uint64_t sig)
+static int bsd_stop(xxemul_linux_process *process, uint64_t sig)
 {
     if (process->family == NULL || process->exited || process->stopped) return 0;
-    if (sig != 19u && tux_orphaned(process->family, process->group, 0)) return 0;
+    if (sig != BSD_SIGSTOP(process) && bsd_orphaned(process->family, process->group, 0)) return 0;
     process->stopped = (unsigned)sig;
-    tux_stop_report(process, 1u);
+    bsd_stop_report(process, 1u);
     return 1;
 }
 
-static void tux_continue(xxemul_linux_process *process)
+static void bsd_continue(xxemul_linux_process *process)
 {
     uint64_t due;
     unsigned sig, i;
     if (!process->stopped) return;
     process->stopped = 0;
     process->tried = 0;
-    tux_stop_report(process, 2u);
-    /* what has come in the meantime */
-    due = process->bsd_pending;
-    process->bsd_pending = 0;
-    for (sig = 1; sig < LINUX_NSIG && !process->exited; ++sig)
-        if (due >> sig & 1u) (void)freebsd_signal(process, NULL, sig);
+    bsd_stop_report(process, 2u);
+    /* what has come in the meantime, each once: a signal of the process moves to a thread */
     for (i = 0; i < BSD_MAX_THREADS; ++i) {
         freebsd_thread *thread = &process->threads[i];
         due = thread->pending & ~thread->sigwait;
@@ -239,10 +234,14 @@ static void tux_continue(xxemul_linux_process *process)
         for (sig = 1; sig < LINUX_NSIG && !process->exited; ++sig)
             if (thread->state && (due >> sig & 1u)) (void)freebsd_signal(process, thread, sig);
     }
+    due = process->bsd_pending;
+    process->bsd_pending = 0;
+    for (sig = 1; sig < LINUX_NSIG && !process->exited; ++sig)
+        if (due >> sig & 1u) (void)freebsd_signal(process, NULL, sig);
 }
 
 /* It has stopped in a call of its own: it goes on after that call. */
-static xxemul_status tux_park(xxemul_linux_process *process)
+static xxemul_status bsd_park(xxemul_linux_process *process)
 {
     freebsd_thread *self = freebsd_self(process);
     const uint64_t resume = process->emulator->arch == XXEMUL_ARCH_ARM ? 0u : netbsd_resume(process);
@@ -253,7 +252,7 @@ static xxemul_status tux_park(xxemul_linux_process *process)
     return XXEMUL_STATUS_INPUT_REQUIRED;
 }
 
-static void tux_signal_group(bsd_family *family, uint32_t group, uint32_t session, uint64_t sig)
+static void bsd_signal_group(bsd_family *family, uint32_t group, uint32_t session, uint64_t sig)
 {
     unsigned i;
     for (i = family->first_gone ? 1u : 0u; i < family->count; ++i)
@@ -263,20 +262,21 @@ static void tux_signal_group(bsd_family *family, uint32_t group, uint32_t sessio
 
 /* A process that is not in the foreground group reads the terminal (TTIN) or changes it (TTOU).
  * 0: it may, or, with console_blocked, it has stopped and makes the call again when it goes on. */
-static uint64_t tux_background(xxemul_linux_process *process, uint64_t sig)
+static uint64_t bsd_background(xxemul_linux_process *process, uint64_t sig)
 {
     bsd_family *family = process->family;
     if (family == NULL || process->session != BSD_FIRST_PID || process->group == family->foreground) return 0;
     if (process->sigaction_table[sig].handler == 1u || (freebsd_self(process)->sigmask >> (sig - 1u) & 1u)) return sig == 22u ? 0 : linux_error(5); /* EIO */
-    if (tux_orphaned(family, process->group, 0)) return linux_error(5);
-    tux_signal_group(family, process->group, 0, sig);
-    if (!process->stopped) return linux_error(BSD_EINTR); /* it has a handler */
+    if (bsd_orphaned(family, process->group, 0)) return linux_error(5);
+    if (BSD_GUEST(process) && process->vfork_parent != NULL) return process->netbsd || process->openbsd ? 0 : linux_error(5);
+    bsd_signal_group(family, process->group, 0, sig);
+    if (!process->stopped && (!(process->sigaction_table[sig].flags & BSD_SA_RESTART(process)) || !bsd_signal_due(process))) return linux_error(BSD_EINTR); /* it has a handler */
     process->console_blocked = 1;
     return 0;
 }
 
 /* read() of the terminal waits, and a handler is about to run that does not want the call made again. */
-static void tux_interrupt_read(xxemul_linux_process *process)
+static void bsd_interrupt_read(xxemul_linux_process *process)
 {
     const freebsd_thread *self = freebsd_self(process);
     const uint64_t due = (process->bsd_pending | self->pending) & ~self->sigwait & ~(self->sigmask << 1);
@@ -284,39 +284,36 @@ static void tux_interrupt_read(xxemul_linux_process *process)
     unsigned sig;
     for (sig = 1; sig < LINUX_NSIG; ++sig)
         if ((due >> sig & 1u) && process->sigaction_table[sig].handler > 1u) break;
-    if (sig == LINUX_NSIG || (process->sigaction_table[sig].flags & 0x10000000u)) return; /* SA_RESTART */
+    if (sig == LINUX_NSIG || (process->sigaction_table[sig].flags & BSD_SA_RESTART(process))) return;
     process->console_blocked = 0;
-    if (e->arch == XXEMUL_ARCH_ARM) {
-        e->arm.gpr[0] = process->is_64 ? linux_error(BSD_EINTR) : (uint32_t)linux_error(BSD_EINTR);
-        e->arm.pc += e->mode == XXEMUL_MODE_ARM_T32 ? 2u : 4u;
-    } else {
-        e->x86.gpr[XXEMUL_X86_RAX] = process->is_64 ? linux_error(BSD_EINTR) : (uint32_t)linux_error(BSD_EINTR);
-        e->x86.ip += 2u;
-    }
+    linux_result(process, linux_error(BSD_EINTR));
+    if (e->arch == XXEMUL_ARCH_ARM) e->arm.pc += e->mode == XXEMUL_MODE_ARM_T32 ? 2u : 4u;
+    else e->x86.ip += 2u;
 }
 
 /* The keys of the terminal that are signals for the foreground group: Ctrl+C, Ctrl+\, Ctrl+Z.
  * They act when they are typed, not when somebody reads. */
-static void tux_terminal_signals(bsd_family *family)
+static void bsd_terminal_signals(bsd_family *family)
 {
     xxemul_linux_process *first = family->member[0];
     xxemul *e = first->emulator;
     const unsigned capacity = sizeof(e->key_queue) / sizeof(e->key_queue[0]);
-    const uint8_t *keys = first->terminal_stored ? first->console_termios + 17 : tux_terminal_keys;
-    uint32_t flags = 0x8A3Bu;
+    const uint8_t *keys = first->terminal_stored ? first->console_termios + (first->tux ? 17 : 16) : first->tux ? tux_terminal_keys : bsd_terminal_keys;
+    const uint8_t interrupt = keys[first->tux ? 0 : 8], quit = keys[first->tux ? 1 : 9], suspend = keys[10], none = first->tux ? 0u : 255u;
+    uint32_t flags = first->tux ? 0x8A3Bu : 0x5CBu;
     unsigned i;
     if (first->terminal_stored) memcpy(&flags, first->console_termios + 12, 4);
-    if (!(flags & 1u)) return; /* ISIG */
+    if (!(flags & (first->tux ? 1u : 0x80u))) return; /* ISIG */
     for (i = 0; i < e->key_count;) {
         const uint8_t key = (uint8_t)e->key_queue[(e->key_head + i) % capacity];
-        const unsigned sig = !key ? 0u : key == keys[0] ? 2u : key == keys[1] ? 3u : key == keys[10] ? 20u : 0u;
+        const unsigned sig = !key || key == none ? 0u : key == interrupt ? 2u : key == quit ? 3u : key == suspend ? BSD_SIGTSTP(first) : 0u;
         ++i;
         if (!sig) continue;
         if ((flags & 8u) && first->output != NULL) { /* ECHO */
             const char text[2] = {'^', (char)(key ^ 64u)};
             first->output(first->output_context, 1, text, sizeof(text));
         }
-        if (!(flags & 0x80u)) { /* without NOFLSH what was typed before is gone */
+        if (!(flags & (first->tux ? 0x80u : 0x80000000u))) { /* without NOFLSH what was typed before is gone */
             e->console_size = e->console_taken = 0;
             e->console_ready = e->console_after_cr = 0;
             e->key_head = (uint8_t)((e->key_head + i) % capacity);
@@ -328,7 +325,7 @@ static void tux_terminal_signals(bsd_family *family)
             --e->key_count;
             --i;
         }
-        tux_signal_group(family, family->foreground, BSD_FIRST_PID, sig);
+        bsd_signal_group(family, family->foreground, BSD_FIRST_PID, sig);
     }
 }
 
@@ -364,6 +361,24 @@ static uint64_t bsd_foreground(xxemul_linux_process *process, int set, uint64_t 
     if (!linux_guest_value(process, address, 4u, &value)) return linux_error(LINUX_EFAULT);
     process->family->foreground = (uint32_t)value;
     return 0;
+}
+
+/* The BSD requests for it: TIOCGPGRP, TIOCSPGRP and TIOCGSID. */
+static int bsd_is_foreground(uint64_t request)
+{
+    return (uint32_t)request == UINT32_C(0x40047477) || (uint32_t)request == UINT32_C(0x80047476) || (uint32_t)request == UINT32_C(0x40047463);
+}
+
+static uint64_t bsd_foreground_ioctl(xxemul_linux_process *process, int fd, uint64_t request, uint64_t address)
+{
+    const int set = (uint32_t)request >> 31;
+    if (linux_stdio(process, fd) < 0 || !xxemul_console_interactive(process->emulator)) return linux_error(LINUX_ENOTTY);
+    if ((uint32_t)request == UINT32_C(0x40047463)) return linux_guest_store(process, address, 4u, process->session) ? 0 : linux_error(LINUX_EFAULT);
+    if (set) {
+        const uint64_t error = bsd_background(process, 22u); /* TTOU */
+        if (error || process->console_blocked) return error;
+    }
+    return bsd_foreground(process, set, address);
 }
 
 /* /dev/tty: a descriptor for the terminal, for both directions. /dev/stdin and
@@ -720,13 +735,13 @@ static uint32_t bsd_reaper(const xxemul_linux_process *process, uint32_t pid)
 }
 
 /* Stopped processes that nobody can let go on any more get HUP and CONT. */
-static void tux_left_alone(bsd_family *family, const uint32_t *groups, unsigned count)
+static void bsd_left_alone(bsd_family *family, const uint32_t *groups, unsigned count)
 {
     unsigned i;
     for (i = 0; i < count; ++i)
-        if (tux_orphaned(family, groups[i], 1)) {
-            tux_signal_group(family, groups[i], 0, 1u);
-            tux_signal_group(family, groups[i], 0, 18u);
+        if (bsd_orphaned(family, groups[i], 1)) {
+            bsd_signal_group(family, groups[i], 0, 1u);
+            bsd_signal_group(family, groups[i], 0, BSD_SIGCONT(family->member[0]));
         }
 }
 
@@ -743,7 +758,7 @@ static void bsd_end(xxemul_linux_process *process)
         const xxemul_linux_process *member = family->member[i];
         if (member == process || !member->stopped || (member->parent != pid && member->group != process->group)) continue;
         for (k = 0; k < lefts && left[k] != member->group; ++k) {}
-        if (k == lefts && !tux_orphaned(family, member->group, 1)) left[lefts++] = member->group;
+        if (k == lefts && !bsd_orphaned(family, member->group, 1)) left[lefts++] = member->group;
     }
     zombie.pid = pid;
     zombie.parent = process->parent;
@@ -767,14 +782,14 @@ static void bsd_end(xxemul_linux_process *process)
     ++family->changes;
     if (process == family->member[0]) {
         family->first_gone = 1;
-        tux_left_alone(family, left, lefts);
+        bsd_left_alone(family, left, lefts);
         return;
     }
     if (parent != NULL && parent->sigaction_table[BSD_SIGCHLD(parent)].handler != 1u && !(parent->sigaction_table[BSD_SIGCHLD(parent)].flags & (parent->tux ? 2u : 0x20u)) /* SA_NOCLDWAIT */ &&
         family->zombies < sizeof(family->zombie) / sizeof(family->zombie[0])) family->zombie[family->zombies++] = zombie;
     xxemul_destroy(process->emulator);
     if (parent != NULL && !parent->exited) (void)freebsd_signal(parent, NULL, BSD_SIGCHLD(parent));
-    tux_left_alone(family, left, lefts);
+    bsd_left_alone(family, left, lefts);
 }
 
 /* Whether the process `parent` is `root` or comes from it. */
@@ -856,6 +871,7 @@ static int bsd_wait_match(const xxemul_linux_process *process, int32_t which, ui
 #define BSD_WAIT_ENDED 1u
 #define BSD_WAIT_STOPPED 2u
 #define BSD_WAIT_CONTINUED 4u
+#define BSD_WENT_ON(process) (BSD_GUEST(process) && !(process)->netbsd && !(process)->openbsd ? 19u : 0xffffu) /* the status of one that goes on */
 
 /* The number of a process that has ended (or stopped, or goes on again), 0 for none yet (or the call waits). */
 static uint64_t bsd_wait_for(xxemul_linux_process *process, int32_t which, unsigned events, int now, int keep, uint32_t *status)
@@ -880,7 +896,7 @@ static uint64_t bsd_wait_for(xxemul_linux_process *process, int32_t which, unsig
         if (!bsd_wait_match(process, which, member->pid, member->parent, member->group)) continue;
         any = 1;
         if (member->exited || !(member->stop_report == 1u ? events & BSD_WAIT_STOPPED : member->stop_report == 2u ? events & BSD_WAIT_CONTINUED : 0u)) continue;
-        *status = member->stop_report == 1u ? member->stopped << 8 | 0x7fu : 0xffffu;
+        *status = member->stop_report == 1u ? member->stopped << 8 | 0x7fu : BSD_WENT_ON(process);
         if (!keep) member->stop_report = 0;
         return member->pid;
     }
@@ -900,7 +916,8 @@ static uint64_t bsd_wait4(xxemul_linux_process *process, const uint64_t *args)
     static const uint8_t none[144] = {0};
     const unsigned nowait = process->tux ? 0x1000000u : process->openbsd ? 0x10u : process->netbsd ? 0x10000u : 8u; /* WNOWAIT */
     uint32_t status = 0;
-    const unsigned events = BSD_WAIT_ENDED | (process->tux && (args[2] & 2u) ? BSD_WAIT_STOPPED : 0u) | (process->tux && (args[2] & 8u) ? BSD_WAIT_CONTINUED : 0u); /* WUNTRACED, WCONTINUED */
+    const unsigned went_on = process->tux || process->openbsd ? 8u : process->netbsd ? 16u : 4u; /* WCONTINUED */
+    const unsigned events = BSD_WAIT_ENDED | (args[2] & 2u ? BSD_WAIT_STOPPED : 0u) /* WUNTRACED */ | (args[2] & went_on ? BSD_WAIT_CONTINUED : 0u);
     const uint64_t pid = bsd_wait_for(process, (int32_t)(uint32_t)args[0], events, (args[2] & 1u) != 0 /* WNOHANG */, (args[2] & nowait) != 0, &status);
     if (!pid || pid > UINT32_MAX) return pid;
     if (args[1] && !linux_guest_store(process, args[1], 4u, status)) return linux_error(LINUX_EFAULT);
@@ -926,14 +943,15 @@ static uint64_t freebsd_wait6(xxemul_linux_process *process, const uint64_t *arg
     else if ((uint32_t)args[0] == 0u) which = number ? (int32_t)number : INT32_MAX; /* P_PID */
     else if ((uint32_t)args[0] == 2u) which = -(int32_t)number;                     /* P_PGID */
     else return linux_error(LINUX_EINVAL);
-    pid = bsd_wait_for(process, which, BSD_WAIT_ENDED, (rest[1] & 1u) != 0, (rest[1] & 8u) != 0, &status);
+    pid = bsd_wait_for(process, which, (rest[1] & 16u ? BSD_WAIT_ENDED : 0u) | (rest[1] & 2u ? BSD_WAIT_STOPPED : 0u) | (rest[1] & 4u ? BSD_WAIT_CONTINUED : 0u), (rest[1] & 1u) != 0, (rest[1] & 8u) != 0, &status);
     if (pid > UINT32_MAX || freebsd_self(process)->state == BSD_THREAD_WAITING) return pid;
     if (pid) {
+        const int went_on = status == BSD_WENT_ON(process), stopped = (status & 255u) == 127u;
         linux_put_value(process, info, 0, BSD_SIGCHLD(process), 4);
-        linux_put_value(process, info, 8, status & 127u ? 2 : 1, 4); /* CLD_KILLED, CLD_EXITED */
+        linux_put_value(process, info, 8, went_on ? 6 : stopped ? 5 : status & 127u ? 2 : 1, 4); /* CLD_CONTINUED, CLD_STOPPED, CLD_KILLED, CLD_EXITED */
         linux_put_value(process, info, 12, pid, 4);
         linux_put_value(process, info, 16, 1000, 4);
-        linux_put_value(process, info, 20, status & 127u ? status & 127u : status >> 8, 4);
+        linux_put_value(process, info, 20, stopped || !(status & 127u) ? status >> 8 : status & 127u, 4);
         if (rest[0] && !linux_guest_store(process, rest[0], 4u, status)) return linux_error(LINUX_EFAULT);
         if (rest[2] && (!linux_guest_write(process, rest[2], none, size) || !linux_guest_write(process, rest[2] + size, none, size))) return linux_error(LINUX_EFAULT);
     }
@@ -1079,6 +1097,11 @@ static xxemul_status bsd_exec(xxemul_linux_process *old)
     old->emulator = next;
     ++family->changes;
     xxemul_destroy(next);
+    for (i = 17; i <= 22u; ++i) { /* what the child of vfork had to put off */
+        if (!BSD_GUEST(process) || !bsd_signal_stops(process, i) || !(process->bsd_pending >> i & 1u)) continue;
+        process->bsd_pending &= ~(UINT64_C(1) << i);
+        (void)freebsd_signal(process, NULL, i);
+    }
     return XXEMUL_STATUS_OK;
 }
 
@@ -1228,7 +1251,7 @@ static void bsd_explain(const bsd_family *family)
 
 int xxemul_linux_job_control(const xxemul_linux_process *process)
 {
-    return process != NULL && process->tux && process->family != NULL;
+    return process != NULL && process->freebsd && process->family != NULL;
 }
 
 int xxemul_linux_in_family(const xxemul_linux_process *process)
@@ -1243,14 +1266,14 @@ xxemul_status xxemul_linux_run_family(xxemul *machine, uint64_t limit, uint64_t 
     unsigned i;
     xxemul_status result = XXEMUL_STATUS_LIMIT_REACHED;
     for (i = 0; i < family->count; ++i) family->member[i]->tried = 0;
-    if (family->member[0]->tux && machine->key_count) ++family->changes; /* poll() of the terminal looks again */
+    if (machine->key_count) ++family->changes; /* poll() of the terminal looks again */
     while (done < limit) {
         xxemul_linux_process *process = NULL, *first = family->member[0];
         uint64_t until = BSD_FOREVER, slice = limit - done, count = 0;
         int console = 0, waits;
         xxemul *other;
         xxemul_status status;
-        if (first->tux && first->emulator->key_count && xxemul_console_interactive(first->emulator)) tux_terminal_signals(family);
+        if (first->emulator->key_count && xxemul_console_interactive(first->emulator)) bsd_terminal_signals(family);
         if (family->first_gone && family->count == 1u) {
             result = XXEMUL_STATUS_HALTED;
             break;
@@ -1274,7 +1297,7 @@ xxemul_status xxemul_linux_run_family(xxemul *machine, uint64_t limit, uint64_t 
                 family->turn = index + 1u;
             } else if (member->park_until < until) until = member->park_until;
         }
-        if (process == NULL && until != BSD_FOREVER && first->tux && !family->first_gone && xxemul_console_interactive(machine)) {
+        if (process == NULL && until != BSD_FOREVER && !family->first_gone && xxemul_console_interactive(machine)) {
             /* A person is there: time passes as on the host, so that a sleep can be stopped with a key. */
             const uint64_t now = xxemul_host_milliseconds() + 1u;
             uint64_t passed = family->idle_at && now > family->idle_at ? now - family->idle_at : 0u;
@@ -1296,7 +1319,7 @@ xxemul_status xxemul_linux_run_family(xxemul *machine, uint64_t limit, uint64_t 
             result = XXEMUL_STATUS_INPUT_REQUIRED;
             break;
         }
-        if (process == NULL && first->tux && !family->first_gone && xxemul_console_interactive(machine)) { /* a key may wake or end one that waits */
+        if (process == NULL && !family->first_gone && xxemul_console_interactive(machine)) { /* a key may wake or end one that waits */
             for (i = 0; i < family->count && family->member[i]->stopped; ++i) {}
             if (i < family->count) {
                 result = XXEMUL_STATUS_INPUT_REQUIRED;

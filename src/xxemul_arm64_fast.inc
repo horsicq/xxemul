@@ -1,9 +1,8 @@
 /* Copyright (c) 2026 hors<horsicq@gmail.com> */
 
 /* Fast path for ordinary A64 instructions of Windows, Linux and macOS guests,
- * included by xxemul_arm.c. Common instructions are decoded once per block. Whatever is not
- * plain integer work inside ordinary memory ends the run, with the machine as it
- * was before that instruction, and is left to xxemul_step(). */
+ * included by xxemul_arm.c. Common instructions are decoded once per block.
+ * The run stops before any instruction that needs xxemul_step(). */
 #if XXEMUL_ENABLE_WINDOWS || XXEMUL_ENABLE_ELF || XXEMUL_ENABLE_DARWIN
 typedef struct xxemul_arm64_view {
     uintptr_t block_start;
@@ -677,6 +676,8 @@ static int xxemul_arm64_code(const xxemul *emulator, xxemul_arm64_view *view, ui
     return 1;
 }
 
+#include "xxemul_arm_structure.inc"
+
 enum {
     XXEMUL_A64_STOP, XXEMUL_A64_FP, XXEMUL_A64_IMMEDIATE, XXEMUL_A64_REGISTERS, XXEMUL_A64_MEMORY,
     XXEMUL_A64_NOP, XXEMUL_A64_MOVE, XXEMUL_A64_ADDI, XXEMUL_A64_ADD_X, XXEMUL_A64_ADD_W,
@@ -684,7 +685,9 @@ enum {
     XXEMUL_A64_LOAD, XXEMUL_A64_STORE, XXEMUL_A64_LOAD_REG, XXEMUL_A64_STORE_REG,
     XXEMUL_A64_B, XXEMUL_A64_BCOND, XXEMUL_A64_CB, XXEMUL_A64_TB, XXEMUL_A64_BR,
     XXEMUL_A64_MOV_X, XXEMUL_A64_MOV_W, XXEMUL_A64_SUBSI, XXEMUL_A64_SUBSR, XXEMUL_A64_SELECT, XXEMUL_A64_MADD,
-    XXEMUL_A64_LOAD_INDEX, XXEMUL_A64_STORE_INDEX, XXEMUL_A64_ADDI_X, XXEMUL_A64_ADDI_W
+    XXEMUL_A64_LOAD_INDEX, XXEMUL_A64_STORE_INDEX, XXEMUL_A64_ADDI_X, XXEMUL_A64_ADDI_W,
+    XXEMUL_A64_FP_ELEMENT, XXEMUL_A64_FP_SCALAR, XXEMUL_A64_FP_FUSED, XXEMUL_A64_FP_BINARY, XXEMUL_A64_FP_COMPARE,
+    XXEMUL_A64_VECTOR_MEMORY, XXEMUL_A64_VECTOR, XXEMUL_A64_VECTOR_IMM, XXEMUL_A64_FCSEL, XXEMUL_A64_STRUCTURE, XXEMUL_A64_PAIR_Q, XXEMUL_A64_COPY, XXEMUL_A64_TABLE
 };
 
 static void xxemul_arm64_decode(xxemul_arm_block_op *op, uint32_t word, uint64_t pc)
@@ -781,8 +784,28 @@ static void xxemul_arm64_decode(xxemul_arm_block_op *op, uint32_t word, uint64_t
         case 14u: {
             const unsigned scale = word >> 30u;
             op->kind = XXEMUL_A64_MEMORY;
+            if ((word & 0xbe000000u) == 0x0c000000u) {
+                if (xxemul_arm64_decode_structure(op, word)) op->kind = XXEMUL_A64_STRUCTURE;
+                break;
+            }
             operation = (word >> 22u) & 3u;
-            if ((word & 0x3f000000u) == 0x39000000u && operation < 2u) {
+            if ((word & 0xff800000u) == 0xad000000u && (!(word & 0x00400000u) || d != (amount & 31u))) {
+                op->kind = XXEMUL_A64_PAIR_Q;
+                op->m = (uint8_t)(amount & 31u);
+                op->flags = (uint8_t)(word >> 22u & 1u);
+                op->immediate = xxemul_arm64_extend(word >> 15u & 127u, 7u) * 16u;
+            } else if ((word & 0x3f000000u) == 0x3d000000u && scale >= 2u && operation < 2u) {
+                op->kind = XXEMUL_A64_VECTOR_MEMORY;
+                op->size = (uint8_t)(1u << scale);
+                op->flags = (uint8_t)operation;
+                op->immediate = (uint64_t)((word >> 10u) & 4095u) << scale;
+            } else if ((word & 0x3f20ec00u) == 0x3c206800u && scale >= 2u && operation < 2u) {
+                /* S or D with a register offset and optional LSL. */
+                op->kind = XXEMUL_A64_VECTOR_MEMORY;
+                op->size = (uint8_t)(1u << scale);
+                op->flags = (uint8_t)(operation | 2u);
+                op->immediate = (word & 0x1000u) ? scale : 0u;
+            } else if ((word & 0x3f000000u) == 0x39000000u && operation < 2u) {
                 op->kind = operation ? XXEMUL_A64_LOAD : XXEMUL_A64_STORE;
                 op->aux = (uint8_t)(1u << scale);
                 op->immediate = (uint64_t)((word >> 10u) & 4095u) << scale;
@@ -828,19 +851,60 @@ static void xxemul_arm64_decode(xxemul_arm_block_op *op, uint32_t word, uint64_t
             } else op->kind = word == 0xd503201fu ? XXEMUL_A64_NOP : XXEMUL_A64_STOP;
             break;
         case 7u:
-        case 15u: op->kind = XXEMUL_A64_FP; break;
+        case 15u: {
+            const fp_element_operation element = fp_element_decode(word);
+            const fp_scalar_operation scalar = fp_scalar_decode(word);
+            op->kind = XXEMUL_A64_FP;
+            if (element.kind) {
+                op->kind = XXEMUL_A64_FP_ELEMENT;
+                op->aux = element.kind;
+                op->size = element.size;
+                op->flags = element.count;
+                op->immediate = element.index;
+            } else if (scalar.kind) {
+                op->kind = XXEMUL_A64_FP_SCALAR;
+                if (scalar.kind == FP_SCALAR_FUSED) op->kind = XXEMUL_A64_FP_FUSED;
+                else if (scalar.kind == FP_SCALAR_BINARY) op->kind = XXEMUL_A64_FP_BINARY;
+                else if (scalar.kind == FP_SCALAR_COMPARE) op->kind = XXEMUL_A64_FP_COMPARE;
+                op->aux = scalar.kind;
+                op->size = scalar.size;
+                op->flags = scalar.control;
+                op->immediate = scalar.argument;
+            } else if ((word & 0xffa00c00u) == 0x1e200c00u) {
+                op->kind = XXEMUL_A64_FCSEL;
+                op->size = (uint8_t)(word & 0x00400000u ? 8u : 4u);
+                op->aux = (uint8_t)(word >> 12u & 15u);
+            } else if ((word & 0xbfe08c00u) == 0x0e000000u) {
+                op->kind = XXEMUL_A64_TABLE;
+                op->aux = (uint8_t)((word >> 13u & 3u) + 1u);
+                op->size = (uint8_t)(word & 0x40000000u ? 16u : 8u);
+                op->flags = (uint8_t)(word >> 12u & 1u);
+            } else {
+                arm_vec_op vector = arm_vec_a64_copy(word);
+                if (vector.kind) {
+                    op->kind = XXEMUL_A64_COPY;
+                    xxemul_arm_set_vector(op, &vector);
+                    break;
+                }
+                vector = arm_vec_a64_decode(word);
+                if (vector.kind) {
+                    op->kind = vector.kind == ARM_VEC_IMMEDIATE ? XXEMUL_A64_VECTOR_IMM : XXEMUL_A64_VECTOR;
+                    xxemul_arm_set_vector(op, &vector);
+                }
+            }
+            break;
+        }
         default: op->kind = XXEMUL_A64_STOP; break;
     }
 }
 
 /* The functions for the floating-point and vector registers do not look at
  * every reserved bit: the decoder, which a step asks first, does. */
-static int xxemul_arm64_valid(xxemul *emulator, uint32_t word, uint64_t pc)
+static int xxemul_arm_fast_valid(xxemul *emulator, cdisasm_arm_mode mode, const uint8_t *bytes, uint64_t pc)
 {
     cdisasm_arm_instruction instruction;
     cdisasm_arm_decode_flags flags = CDISASM_ARM_DECODE_FLAGS_NONE_INITIALIZER;
-    const uint8_t bytes[4] = {(uint8_t)word, (uint8_t)(word >> 8u), (uint8_t)(word >> 16u), (uint8_t)(word >> 24u)};
-    return cdisasm_arm_decode(emulator->cpu_id, xxemul_arm_cdisasm_mode(emulator), bytes, sizeof(bytes), pc, &flags, &instruction) == 4u &&
+    return cdisasm_arm_decode(emulator->cpu_id, mode, bytes, 4u, pc, &flags, &instruction) == 4u &&
            !(instruction.instruction_flags & (CDISASM_ARM_INSTRUCTION_FLAG_ILLEGAL | CDISASM_ARM_INSTRUCTION_FLAG_UNPREDICTABLE));
 }
 
@@ -852,7 +916,12 @@ static void xxemul_arm64_build_block(xxemul *emulator, xxemul_arm_block *block, 
         const unsigned offset = count * 4u;
         const uint32_t word = (uint32_t)xxemul_arm64_load(code + offset, 4u);
         xxemul_arm64_decode(op, word, pc + offset);
-        if ((op->kind == XXEMUL_A64_FP || (op->kind == XXEMUL_A64_MEMORY && ((word >> 26u) & 1u))) && !xxemul_arm64_valid(emulator, word, pc + offset))
+        if ((op->kind == XXEMUL_A64_FP || (op->kind >= XXEMUL_A64_FP_SCALAR && op->kind <= XXEMUL_A64_FP_COMPARE) ||
+             op->kind == XXEMUL_A64_VECTOR_MEMORY || op->kind == XXEMUL_A64_VECTOR ||
+             op->kind == XXEMUL_A64_FCSEL || op->kind == XXEMUL_A64_STRUCTURE ||
+             op->kind == XXEMUL_A64_COPY || op->kind == XXEMUL_A64_TABLE ||
+             (op->kind == XXEMUL_A64_MEMORY && ((word >> 26u) & 1u))) &&
+            !xxemul_arm_fast_valid(emulator, CDISASM_ARM_MODE_A64, code + offset, pc + offset))
             op->kind = XXEMUL_A64_STOP;
         ++count;
         if (op->kind == XXEMUL_A64_B || op->kind == XXEMUL_A64_BR || op->kind == XXEMUL_A64_STOP) break;
@@ -1038,9 +1107,94 @@ static uint64_t xxemul_arm64_run_blocks(xxemul *emulator, xxemul_arm64_view *vie
                     break;
                 case XXEMUL_A64_FP:
                     /* The same functions as in a step, without its decoding. */
+                    if (emulator->arm.fpcr) goto stopped;
                     xxemul_arm_settle_comparison(emulator, &cmp);
                     if (!fp_scalar(emulator, (uint32_t)imm) && !fp_vector(emulator, (uint32_t)imm)) goto stopped;
                     break;
+                case XXEMUL_A64_FP_ELEMENT:
+                    if (emulator->arm.fpcr) goto stopped;
+                    fp_element_execute(emulator, aux, d, n, m, op->size, (unsigned)imm, op->flags);
+                    break;
+                case XXEMUL_A64_FP_FUSED:
+                    if (emulator->arm.fpcr) goto stopped;
+                    fp_scalar_fused(emulator, d, n, m, op->size, op->flags, (unsigned)imm);
+                    break;
+                case XXEMUL_A64_FP_BINARY:
+                    if (emulator->arm.fpcr) goto stopped;
+                    fp_scalar_binary(emulator, d, n, m, op->size, (unsigned)imm);
+                    break;
+                case XXEMUL_A64_FP_COMPARE:
+                    if (emulator->arm.fpcr) goto stopped;
+                    cmp.width = 0u;
+                    fp_scalar_compare(emulator, n, m, op->size, op->flags);
+                    break;
+                case XXEMUL_A64_FP_SCALAR:
+                    if (emulator->arm.fpcr) goto stopped;
+                    fp_scalar_execute(emulator, aux, d, n, m, op->size, op->flags, (unsigned)imm);
+                    break;
+                case XXEMUL_A64_FCSEL: {
+                    if (emulator->arm.fpcr) goto stopped;
+                    const unsigned from = xxemul_arm_compare_condition(emulator, &cmp, aux) ? n : m;
+                    memmove(emulator->arm.v[d], emulator->arm.v[from], op->size);
+                    memset(emulator->arm.v[d] + op->size, 0, 16u - op->size);
+                    break;
+                }
+                case XXEMUL_A64_VECTOR_IMM:
+                    arm_vec_immediate(emulator->arm.v[d], imm, aux, op->flags & ARM_VEC_QUAD ? 16u : 8u);
+                    if (!(op->flags & ARM_VEC_QUAD)) memset(emulator->arm.v[d] + 8u, 0, 8u);
+                    break;
+                case XXEMUL_A64_COPY:
+                    arm_vec_a64_move(emulator, d, n, m, aux, op->size, op->flags & ARM_VEC_QUAD ? 16u : 8u, (unsigned)imm);
+                    break;
+                case XXEMUL_A64_TABLE:
+                    arm_vec_table(emulator->arm.v[d], (const uint8_t *)(const void *)&emulator->arm.v,
+                                  emulator->arm.v[m], n, aux, op->size, 16u, op->flags);
+                    break;
+                case XXEMUL_A64_VECTOR:
+                    if ((op->condition == ARM_VEC_FLOAT || op->condition == ARM_VEC_CONVERT) && emulator->arm.fpcr) goto stopped;
+                    arm_vec_execute(emulator->arm.v[d], emulator->arm.v[n], emulator->arm.v[m],
+                                    op->condition, aux, op->size, op->flags, imm, 1);
+                    break;
+                case XXEMUL_A64_STRUCTURE:
+                    if (!xxemul_arm_structure(emulator, view, op, 1)) goto stopped;
+                    if (!view->block_length) { target = pc + 4u; goto jump; }
+                    break;
+                case XXEMUL_A64_PAIR_Q:
+                    address = xxemul_arm64_x_sp(emulator, n) + imm;
+                    data = xxemul_arm64_data(emulator, view, address, 32u, !op->flags);
+                    if (data == NULL) goto stopped;
+                    if (op->flags) {
+                        memcpy(emulator->arm.v[d], data, 16u);
+                        memcpy(emulator->arm.v[m], data + 16u, 16u);
+                    } else {
+                        memcpy(data, emulator->arm.v[d], 16u);
+                        memcpy(data + 16u, emulator->arm.v[m], 16u);
+                        xxemul_arm_block_written(view, data, 32u);
+                        if (!view->block_length) { target = pc + 4u; goto jump; }
+                    }
+                    break;
+                case XXEMUL_A64_VECTOR_MEMORY: {
+                    const unsigned size = op->size, flags = op->flags;
+                    base = xxemul_arm64_x_sp(emulator, n);
+                    address = base + (flags & 2u ? xxemul_arm64_x(emulator, m) << imm : imm);
+                    data = xxemul_arm64_data(emulator, view, address, size, !(flags & 1u));
+                    if (data == NULL) goto stopped;
+                    if (flags & 1u) {
+                        if (size == 8u) {
+                            memcpy(emulator->arm.v[d], data, 8u);
+                            memset(emulator->arm.v[d] + 8, 0, 8u);
+                        } else {
+                            memcpy(emulator->arm.v[d], data, 4u);
+                            memset(emulator->arm.v[d] + 4, 0, 12u);
+                        }
+                    } else {
+                        if (size == 8u) memcpy(data, emulator->arm.v[d], 8u);
+                        else memcpy(data, emulator->arm.v[d], 4u);
+                        xxemul_arm_block_written(view, data, size);
+                        if (!view->block_length) { target = pc + 4u; goto jump; }
+                    }
+                    break;
+                }
                 case XXEMUL_A64_MEMORY:
                     if (!xxemul_arm64_memory(emulator, view, (uint32_t)imm, pc)) goto stopped;
                     if (!view->block_length) { target = pc + 4u; goto jump; }

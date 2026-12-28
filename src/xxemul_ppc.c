@@ -206,8 +206,7 @@ static xxemul_status ppc_memory(xxemul *e, uint32_t word, ppc_access m, int inde
     uint64_t value;
     xxemul_status status;
     if (m.store) {
-        if (m.real == 1) value = ppc_fp_single_bits(e->ppc_vsr[rt][0]);
-        else if (m.real) value = e->ppc_vsr[rt][0];
+        if (m.real) value = ppc_fp_store_vsr(e->ppc_vsr[rt], m.real == 1);
         else value = r->gpr[rt];
         status = ppc_store(e, address, m.bytes, m.reverse, value);
         if (status != XXEMUL_STATUS_OK) return status;
@@ -215,8 +214,7 @@ static xxemul_status ppc_memory(xxemul *e, uint32_t word, ppc_access m, int inde
         status = ppc_load(e, address, m.bytes, m.reverse, &value);
         if (status != XXEMUL_STATUS_OK) return status;
         if (m.sign) value = xxemul_sign_extend(value, m.bytes);
-        if (m.real == 1) e->ppc_vsr[rt][0] = ppc_fp_double_bits((uint32_t)value), e->ppc_vsr[rt][1] = 0;
-        else if (m.real) e->ppc_vsr[rt][0] = value, e->ppc_vsr[rt][1] = 0;
+        if (m.real) ppc_fp_load_vsr(e->ppc_vsr[rt], value, m.real == 1);
         else r->gpr[rt] = register_width(e, value);
     }
     if (m.update) r->gpr[ra] = address;

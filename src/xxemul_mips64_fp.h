@@ -8,6 +8,15 @@
 #define XXEMUL_MIPS64_FP_H
 #include <math.h>
 
+/* Both execution paths use the same compiled arithmetic, including NaNs. */
+#if defined(_MSC_VER)
+#define M64_FP_OUT_OF_LINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define M64_FP_OUT_OF_LINE __attribute__((noinline))
+#else
+#define M64_FP_OUT_OF_LINE
+#endif
+
 static double m64_fp_get(const xxemul *e, unsigned f, int wide)
 {
     double value;
@@ -44,7 +53,7 @@ static uint64_t m64_fp_long(double value)
     return value >= -9223372036854775808.0 && value < 9223372036854775808.0 ? (uint64_t)(int64_t)value : (uint64_t)INT64_MAX;
 }
 /* COP1 but its branches; 0 when it is not described. */
-static int m64_fp_cop1(xxemul *e, uint32_t w, uint64_t *general)
+static M64_FP_OUT_OF_LINE int m64_fp_cop1(xxemul *e, uint32_t w, uint64_t *general)
 {
     const unsigned form = w >> 21 & 31u, ft = w >> 16 & 31u, fs = w >> 11 & 31u, fd = w >> 6 & 31u, fn = w & 63u;
     const int wide = form == 17u;
@@ -137,7 +146,7 @@ static int m64_fp_cop1(xxemul *e, uint32_t w, uint64_t *general)
     }
 }
 /* COP1X: indexed memory is the caller's; 1 done, 0 not described. */
-static int m64_fp_multiply_add(xxemul *e, uint32_t w)
+static M64_FP_OUT_OF_LINE int m64_fp_multiply_add(xxemul *e, uint32_t w)
 {
     const unsigned fr = w >> 21 & 31u, ft = w >> 16 & 31u, fs = w >> 11 & 31u, fd = w >> 6 & 31u, kind = w >> 3 & 7u, form = w & 7u;
     const int wide = form == 1u;
@@ -155,4 +164,5 @@ static int m64_fp_multiply_add(xxemul *e, uint32_t w)
     }
     return 1;
 }
+#undef M64_FP_OUT_OF_LINE
 #endif

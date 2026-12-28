@@ -1,8 +1,8 @@
 /* Copyright (c) 2026 hors<horsicq@gmail.com>
  * SPDX-License-Identifier: MIT */
 /* RV32/RV64 IMAFDC with Zicsr (floating-point CSRs) and Zifencei, user mode.
- * Arithmetic rounds to nearest even; other rounding modes are accepted only
- * where a conversion to integer names one. Exception flags are never raised. */
+ * Static rounding is supported for F and D. Exception flags are stored
+ * in fcsr but are not raised by arithmetic. */
 
 #include "xxemul_internal.h"
 #if XXEMUL_ENABLE_ELF
@@ -238,7 +238,7 @@ static uint64_t rv_to_integer(double x, unsigned kind, unsigned mode)
     else {
         switch (mode) {
             case 0: x = nearbyint(x); break;
-            case 1: x = trunc(x); break;
+            case 1: break; /* The checked integer cast truncates. */
             case 2: x = floor(x); break;
             case 3: x = ceil(x); break;
             default: x = round(x); break;
@@ -261,8 +261,8 @@ static float rv_single(uint64_t value, int is_unsigned)
     if (magnitude >> 53) { /* keep a sticky bit, then double holds it exactly */
         while (magnitude >> shift >> 40) ++shift;
         magnitude = magnitude >> shift | ((magnitude & ((UINT64_C(1) << shift) - 1)) != 0);
-    }
-    r = (float)ldexp((double)magnitude, (int)shift);
+        r = (float)ldexp((double)magnitude, (int)shift);
+    } else r = (float)(int64_t)magnitude;
     return negative ? -r : r;
 }
 static double rv_double(uint64_t value, int is_unsigned)
@@ -284,101 +284,134 @@ static uint64_t rv_minmax(uint64_t ra, uint64_t rb, int twice, int maximum)
     return first ? (twice ? ra : rv_box(rv_f32_bits(ra))) : (twice ? rb : rv_box(rv_f32_bits(rb)));
 }
 
-/* OP-FP. Returns 0 when the encoding is not one of F or D. */
-static int rv_float(xxemul_riscv_state *r, uint32_t w, int wide, uint64_t *general, int *to_general)
+#if defined(_MSC_VER)
+#define RV_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define RV_NOINLINE __attribute__((noinline))
+#else
+#define RV_NOINLINE
+#endif
+
+#include "xxemul_riscv_round.inc"
+
+static inline uint64_t rv_fp_arithmetic(uint64_t a, uint64_t b, int twice, unsigned op, unsigned rm)
 {
-    const unsigned rd = rv_field(w, 11, 7), rs1 = rv_field(w, 19, 15), rs2 = rv_field(w, 24, 20), funct5 = rv_field(w, 31, 27), format = rv_field(w, 26, 25);
-    const int twice = format == 1;
-    unsigned rm = rv_field(w, 14, 12);
-    const unsigned small = rm;
-    const uint64_t a = r->f[rs1], b = r->f[rs2];
     uint64_t value;
-    if (format > 1) return 0;
-    if (rm == 7) rm = r->fcsr >> 5 & 7;
-    *to_general = 0;
-    switch (funct5) {
+    if (rm && rv_fp_round_arithmetic(a, b, twice, op, rm, &value)) return value;
+    if (twice) {
+        const double x = rv_f64(a), y = rv_f64(b);
+        return rv_put64(op == 0 ? x + y : op == 1 ? x - y : op == 2 ? x * y : op == 3 ? x / y : sqrt(x));
+    }
+    {
+        const float x = rv_f32(a), y = rv_f32(b);
+        return rv_put32(op == 0 ? x + y : op == 1 ? x - y : op == 2 ? x * y : op == 3 ? x / y : sqrtf(x));
+    }
+}
+
+static inline uint64_t rv_fp_fused(uint64_t a, uint64_t b, uint64_t c, int twice, unsigned op, unsigned rm)
+{
+    const uint64_t sign = twice ? UINT64_C(1) << 63 : UINT64_C(1) << 31;
+    uint64_t value;
+    if (rm && rv_fp_round_fused(a, b, c, twice, op, rm, &value)) return value;
+    if (op >= 2u) a ^= sign;
+    if (op & 1u) c ^= sign;
+    if (twice) return rv_put64(fma(rv_f64(a), rv_f64(b), rv_f64(c)));
+    return rv_put32(fmaf(rv_f32(a), rv_f32(b), rv_f32(c)));
+}
+
+static inline uint64_t rv_fp_convert_int(uint64_t value, unsigned kind, int twice, unsigned rm)
+{
+    if (kind < 2u) value = kind ? (uint32_t)value : rv_sext(value, 32);
+    if (rm) return rv_fp_from_integer(value, kind & 1u, twice, rm);
+    return twice ? rv_put64(rv_double(value, kind & 1u)) : rv_put32(rv_single(value, kind & 1u));
+}
+
+static int rv_fp_writes_integer(unsigned op)
+{
+    return op == 20u || op == 24u || op == 28u;
+}
+
+/* Preserve the stepper's accepted dynamic modes. The static rounding
+ * encodings 0 through 4 use the same operation at either entry point. */
+static int rv_fp_valid(unsigned op, unsigned rs2, unsigned field, unsigned rm, int twice, int wide)
+{
+    switch (op) {
         case 0:
         case 1:
         case 2:
         case 3:
-        case 11: {
-            if (rm) return 0;
-            if (twice) {
-                const double x = rv_f64(a), y = rv_f64(b);
-                if (funct5 == 11 && rs2) return 0;
-                value = rv_put64(funct5 == 0 ? x + y : funct5 == 1 ? x - y : funct5 == 2 ? x * y : funct5 == 3 ? x / y : sqrt(x));
-            } else {
-                const float x = rv_f32(a), y = rv_f32(b);
-                if (funct5 == 11 && rs2) return 0;
-                value = rv_put32(funct5 == 0 ? x + y : funct5 == 1 ? x - y : funct5 == 2 ? x * y : funct5 == 3 ? x / y : sqrtf(x));
-            }
-            break;
-        }
+        case 11: return rm <= 4u && (field != 7u || !rm) && (op != 11u || !rs2);
+        case 4:
+        case 20: return field <= 2u;
+        case 5: return field <= 1u;
+        case 8: return rs2 == (unsigned)!twice && field != 5u && field != 6u && (twice || field != 7u || !rm);
+        case 24: return rs2 <= (wide ? 3u : 1u) && rm <= 4u;
+        case 26: return rs2 <= (wide ? 3u : 1u) && rm <= 4u && (field != 7u || !rm);
+        case 28: return !rs2 && field <= 1u && (field || !twice || wide);
+        case 30: return !rs2 && !field && (!twice || wide);
+        default: return 0;
+    }
+}
+
+static RV_NOINLINE uint64_t rv_fp_value(const xxemul_riscv_state *r, unsigned rs1, unsigned rs2,
+                                        unsigned op, int twice, unsigned mode)
+{
+    const uint64_t a = r->f[rs1], b = r->f[rs2];
+    switch (op) {
+        case 0:
+        case 1:
+        case 2:
+        case 3:
+        case 11: return rv_fp_arithmetic(a, b, twice, op, mode);
         case 4: { /* fsgnj, fsgnjn, fsgnjx */
             const uint64_t sign = twice ? UINT64_C(1) << 63 : UINT64_C(1) << 31;
             const uint64_t x = twice ? a : rv_f32_bits(a), y = twice ? b : rv_f32_bits(b);
-            if (small > 2) return 0;
-            value = (x & ~sign) | ((small == 0 ? y : small == 1 ? ~y : x ^ y) & sign);
-            if (!twice) value = rv_box((uint32_t)value);
-            break;
+            const uint64_t value = (x & ~sign) | ((mode == 0 ? y : mode == 1 ? ~y : x ^ y) & sign);
+            return twice ? value : rv_box((uint32_t)value);
         }
-        case 5:
-            if (small > 1) return 0;
-            value = rv_minmax(a, b, twice, (int)small);
-            break;
+        case 5: return rv_minmax(a, b, twice, (int)mode);
         case 8: /* fcvt.s.d, fcvt.d.s */
-            if (rs2 == (unsigned)twice || rs2 > 1) return 0;
-            if (twice) value = rv_put64((double)rv_f32(a));
-            else {
-                if (rm) return 0;
-                value = rv_put32((float)rv_f64(a));
-            }
-            break;
+            if (twice) return rv_put64((double)rv_f32(a));
+            return mode ? rv_fp_narrow(a, mode) : rv_put32((float)rv_f64(a));
         case 20: {
             const double x = rv_get(a, twice), y = rv_get(b, twice);
-            if (small > 2) return 0;
-            *general = (uint64_t)(small == 0 ? x <= y : small == 1 ? x < y : x == y);
-            *to_general = 1;
-            return 1;
+            return (uint64_t)(mode == 0 ? x <= y : mode == 1 ? x < y : x == y);
         }
-        case 24:
-            if (rs2 > (wide ? 3u : 1u) || rm > 4) return 0;
-            *general = rv_to_integer(rv_get(a, twice), rs2, rm);
-            *to_general = 1;
-            return 1;
-        case 26: {
-            uint64_t x = r->x[rs1];
-            if (rs2 > (wide ? 3u : 1u) || rm) return 0;
-            if (rs2 < 2) x = rs2 ? (uint32_t)x : rv_sext(x, 32);
-            value = twice ? rv_put64(rv_double(x, rs2 & 1)) : rv_put32(rv_single(x, rs2 & 1));
-            break;
-        }
-        case 28:
-            if (rs2 || small > 1 || (small == 0 && twice && !wide)) return 0;
-            *general = small ? rv_class(a, twice) : twice ? a : rv_sext(a, 32);
-            *to_general = 1;
-            return 1;
-        case 30:
-            if (rs2 || small || (twice && !wide)) return 0;
-            value = twice ? r->x[rs1] : rv_box((uint32_t)r->x[rs1]);
-            break;
+        case 24: return rv_to_integer(rv_get(a, twice), rs2, mode);
+        case 26: return rv_fp_convert_int(r->x[rs1], rs2, twice, mode);
+        case 28: return mode ? rv_class(a, twice) : twice ? a : rv_sext(a, 32);
+        case 30: return twice ? r->x[rs1] : rv_box((uint32_t)r->x[rs1]);
         default: return 0;
     }
-    r->f[rd] = value;
+}
+
+/* OP-FP. Returns 0 when the encoding is not one of F or D. */
+static int rv_float(xxemul_riscv_state *r, uint32_t w, int wide, uint64_t *general, int *to_general)
+{
+    const unsigned rd = rv_field(w, 11, 7), rs1 = rv_field(w, 19, 15), rs2 = rv_field(w, 24, 20);
+    const unsigned op = rv_field(w, 31, 27), format = rv_field(w, 26, 25), field = rv_field(w, 14, 12);
+    const unsigned rm = field == 7u ? r->fcsr >> 5 & 7u : field;
+    uint64_t value;
+    if (format > 1 || !rv_fp_valid(op, rs2, field, rm, (int)format, wide)) return 0;
+    value = rv_fp_value(r, rs1, rs2, op, (int)format, rm);
+    *to_general = rv_fp_writes_integer(op);
+    if (*to_general) *general = value;
+    else r->f[rd] = value;
     return 1;
 }
 
 static int rv_fused(xxemul_riscv_state *r, uint32_t w)
 {
     const unsigned rd = rv_field(w, 11, 7), format = rv_field(w, 26, 25), op = rv_field(w, 3, 2);
-    const uint64_t a = r->f[rv_field(w, 19, 15)], b = r->f[rv_field(w, 24, 20)], c = r->f[rv_field(w, 31, 27)];
     unsigned rm = rv_field(w, 14, 12);
     /* fmadd a*b+c, fmsub a*b-c, fnmsub -(a*b)+c, fnmadd -(a*b)-c */
-    const int negate_product = op >= 2, negate_addend = op == 1 || op == 3;
-    if (rm == 7) rm = r->fcsr >> 5 & 7;
-    if (format > 1 || rm) return 0;
-    if (format) r->f[rd] = rv_put64(fma(negate_product ? -rv_f64(a) : rv_f64(a), rv_f64(b), negate_addend ? -rv_f64(c) : rv_f64(c)));
-    else r->f[rd] = rv_put32(fmaf(negate_product ? -rv_f32(a) : rv_f32(a), rv_f32(b), negate_addend ? -rv_f32(c) : rv_f32(c)));
+    if (rm == 7u) {
+        if (r->fcsr >> 5 & 7u) return 0;
+        rm = 0;
+    }
+    if (format > 1 || rm > 4u) return 0;
+    r->f[rd] = rv_fp_fused(r->f[rv_field(w, 19, 15)], r->f[rv_field(w, 24, 20)], r->f[rv_field(w, 31, 27)],
+                           (int)format, op, rm);
     return 1;
 }
 

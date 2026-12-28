@@ -812,6 +812,10 @@ xxemul_status xxemul_load_state_ex(xxemul *emulator, const char *path, xxemul_st
         goto done;
     }
     memcpy(shadow, core.data, sizeof(*shadow));
+    if (shadow->arch == XXEMUL_ARCH_X86) {
+        xxemul_x87_check_env_layout(shadow);
+        shadow->x87_status = xxemul_x87_summarize(shadow->x87_status, shadow->x87_control);
+    }
     if (shadow->in_step) {
         xxemul_state_message(error, error_size, "The state file is malformed");
         goto done;

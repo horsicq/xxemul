@@ -69,6 +69,7 @@ typedef struct terminal_input {
 #ifdef _WIN32
     HANDLE handle;
     DWORD original_mode;
+    ULONGLONG empty_at; /* when there was no key */
     unsigned repetitions;
     uint8_t ascii, scan;
 #else
@@ -134,11 +135,17 @@ static int windows_console_key(terminal_input *input, int wait, uint8_t *ascii, 
     while (!input->repetitions) {
         DWORD count;
         if (!wait) {
+            /* Asking the console takes long when the computer is busy. */
+            if (input->empty_at && GetTickCount64() - input->empty_at < 20u) return 0;
             if (!GetNumberOfConsoleInputEvents(input->handle, &count)) return -1;
-            if (!count) return 0;
+            if (!count) {
+                input->empty_at = GetTickCount64();
+                return 0;
+            }
         }
         INPUT_RECORD event;
         if (!ReadConsoleInputW(input->handle, &event, 1, &count)) return -1;
+        input->empty_at = 0;
         if (event.EventType != KEY_EVENT || !event.Event.KeyEvent.bKeyDown) continue;
 
         const KEY_EVENT_RECORD *key = &event.Event.KeyEvent;
@@ -649,7 +656,7 @@ int retro_terminal_run(const retro_options *options)
         }
         if (available > 0) {
 #ifdef CX_RETRO_GUEST_CPU
-            /* Raw keyboard: Ctrl+C stops a terminal guest, as it would its shell job. A Linux
+            /* Raw keyboard: Ctrl+C stops a terminal guest, as it would its shell job. A Linux or BSD
              * guest gets the key: its own terminal sends the signal to the program in front. */
             if (input.tty && ascii == 3 && guest_cpu(guest) && xxemul_console_program(guest_cpu(guest)) && !xxemul_console_signals(guest_cpu(guest))) {
                 terminal_interrupted = SIGINT;

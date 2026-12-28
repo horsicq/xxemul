@@ -135,8 +135,22 @@ static XXEMUL_ALWAYS_INLINE uint64_t xxemul_x86_code_difference(const uint8_t *s
 
 static XXEMUL_FAST_OUT_OF_LINE int xxemul_x86_same_long_block(const uint8_t *saved, const uint8_t *code, size_t last)
 {
-    size_t i;
-    for (i = 0u; i < last; i += 8u) {
+    size_t i = 0u;
+#if defined(XXEMUL_PACKED128_SSE2)
+    for (; i + 56u <= last; i += 64u) {
+        const __m128i a = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(saved + i)),
+                                        _mm_loadu_si128((const __m128i *)(const void *)(code + i)));
+        const __m128i b = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(saved + i + 16u)),
+                                        _mm_loadu_si128((const __m128i *)(const void *)(code + i + 16u)));
+        const __m128i c = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(saved + i + 32u)),
+                                        _mm_loadu_si128((const __m128i *)(const void *)(code + i + 32u)));
+        const __m128i d = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(saved + i + 48u)),
+                                        _mm_loadu_si128((const __m128i *)(const void *)(code + i + 48u)));
+        const __m128i bits = _mm_or_si128(_mm_or_si128(a, b), _mm_or_si128(c, d));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(bits, _mm_setzero_si128())) != 0xffff) return 0;
+    }
+#endif
+    for (; i < last; i += 8u) {
         if (xxemul_x86_code_difference(saved + i, code + i) != 0u) return 0;
     }
     return xxemul_x86_code_difference(saved + last, code + last) == 0u;
@@ -173,6 +187,13 @@ static XXEMUL_ALWAYS_INLINE uint64_t xxemul_x86_quick_address(const uint64_t *gp
     return address;
 }
 
+static XXEMUL_ALWAYS_INLINE int xxemul_x86_block_overlaps(const xxemul_x86_block *block, const uint8_t *code,
+                                                       const uint8_t *data, unsigned size)
+{
+    /* Shift the unsigned interval to include stores that start before the block. */
+    return (uintptr_t)data - (uintptr_t)code + size - 1u < (uintptr_t)block->compared + size - 1u;
+}
+
 /* The guest address of an instruction of the block. */
 static inline uint64_t xxemul_x86_block_address(const xxemul_x86_block *block, const xxemul_x86_fast_operation *fast)
 {
@@ -187,9 +208,13 @@ static void xxemul_x86_quicken(xxemul_x86_fast_operation *fast)
 {
     const int from_register = fast->memory == XXEMUL_FAST_MEMORY_NONE && fast->source != XXEMUL_FAST_NO_REGISTER;
     const int constant = fast->memory == XXEMUL_FAST_MEMORY_NONE && fast->source == XXEMUL_FAST_NO_REGISTER;
-    uint8_t quick = fast->kind;
+    uint16_t quick = fast->kind;
 
     if (fast->segment != XXEMUL_X86_DS) return;
+    if (fast->kind >= XXEMUL_FAST_XMM_LOAD_ALL && fast->kind <= XXEMUL_FAST_XMM_TEST) {
+        xxemul_x86_quicken_xmm(fast);
+        return;
+    }
     switch (fast->kind) {
         case XXEMUL_FAST_NOP: fast->kind = XXEMUL_FAST_QUICK_NOP; return;
         case XXEMUL_FAST_PUSHF:
@@ -202,8 +227,30 @@ static void xxemul_x86_quicken(xxemul_x86_fast_operation *fast)
             if (constant) fast->kind = XXEMUL_FAST_QUICK_CALL;
             else if (fast->memory == XXEMUL_FAST_MEMORY_SOURCE) fast->kind = XXEMUL_FAST_QUICK_CALL_LOAD;
             return;
-        case XXEMUL_FAST_PUSH: if (from_register && fast->source_shift == 0u) fast->kind = XXEMUL_FAST_QUICK_PUSH; return;
+        case XXEMUL_FAST_PUSH:
+            if (from_register && fast->source_shift == 0u) fast->kind = XXEMUL_FAST_QUICK_PUSH;
+            else if (fast->memory == XXEMUL_FAST_MEMORY_SOURCE && fast->source_size == fast->address_size)
+                fast->kind = XXEMUL_FAST_QUICK_PUSH_LOAD;
+            else if (constant) fast->kind = XXEMUL_FAST_QUICK_FLAT_PUSH_CONSTANT;
+            return;
         case XXEMUL_FAST_POP: fast->kind = XXEMUL_FAST_QUICK_POP; return;
+        case XXEMUL_FAST_TEST:
+            if (constant && fast->destination_shift == 8u) {
+                fast->immediate &= UINT8_MAX;
+                fast->kind = XXEMUL_FAST_QUICK_TEST_HIGH_CONSTANT;
+                return;
+            }
+            break;
+        case XXEMUL_FAST_DIV:
+            if (from_register && fast->source_size == 4u) fast->kind = XXEMUL_FAST_QUICK_DIV_4;
+            return;
+        case XXEMUL_FAST_MUL_WIDE:
+            if (from_register && fast->source_size == 4u) fast->kind = XXEMUL_FAST_QUICK_MUL_WIDE_4;
+            return;
+        case XXEMUL_FAST_SHLD: case XXEMUL_FAST_SHRD:
+            if (from_register && fast->size == 4u)
+                fast->kind = fast->kind == XXEMUL_FAST_SHLD ? XXEMUL_FAST_QUICK_SHLD_4 : XXEMUL_FAST_QUICK_SHRD_4;
+            return;
         default: break;
     }
     if (fast->memory != XXEMUL_FAST_MEMORY_DESTINATION && fast->destination == XXEMUL_FAST_NO_REGISTER) return;
@@ -255,9 +302,9 @@ static void xxemul_x86_quicken(xxemul_x86_fast_operation *fast)
                 else quick = XXEMUL_FAST_QUICK_LOAD_8;
                 break;
             case XXEMUL_FAST_MOVSX: quick = from_register ? XXEMUL_FAST_QUICK_MOVSX : XXEMUL_FAST_QUICK_MOVSX_LOAD; break;
-            case XXEMUL_FAST_SHL: if (constant) quick = XXEMUL_FAST_QUICK_SHL_CONSTANT; break;
-            case XXEMUL_FAST_SHR: if (constant) quick = XXEMUL_FAST_QUICK_SHR_CONSTANT; break;
-            case XXEMUL_FAST_SAR: if (constant) quick = XXEMUL_FAST_QUICK_SAR_CONSTANT; break;
+            case XXEMUL_FAST_SHL: quick = constant ? XXEMUL_FAST_QUICK_SHL_CONSTANT : from_register ? XXEMUL_FAST_QUICK_SHL_REGISTER : quick; break;
+            case XXEMUL_FAST_SHR: quick = constant ? XXEMUL_FAST_QUICK_SHR_CONSTANT : from_register ? XXEMUL_FAST_QUICK_SHR_REGISTER : quick; break;
+            case XXEMUL_FAST_SAR: quick = constant ? XXEMUL_FAST_QUICK_SAR_CONSTANT : from_register ? XXEMUL_FAST_QUICK_SAR_REGISTER : quick; break;
             case XXEMUL_FAST_IMUL: if (from_register && fast->size == 4u) quick = XXEMUL_FAST_QUICK_IMUL_4; break;
             case XXEMUL_FAST_IMUL_IMMEDIATE: if (from_register && fast->size == 4u) quick = XXEMUL_FAST_QUICK_IMUL_IMMEDIATE_4; break;
             case XXEMUL_FAST_INC: quick = XXEMUL_FAST_QUICK_INC; break;
@@ -277,14 +324,78 @@ static void xxemul_x86_quicken(xxemul_x86_fast_operation *fast)
     fast->kind = quick;
 }
 
+static int xxemul_x86_adjacent_vectors(const xxemul_x86_fast_operation *fast)
+{
+    return fast[0].base == fast[1].base && fast[0].index == fast[1].index &&
+           fast[0].scale == fast[1].scale && fast[0].displacement + 16u == fast[1].displacement;
+}
+
+/* Four adjacent single-precision loads feeding a max reduction. Leave the
+ * individual operations available for a short budget or a failed lookup. */
+static int xxemul_x86_maxss_chain(const xxemul_x86_fast_operation *operation)
+{
+    for (unsigned i = 0u; i < 8u; i += 2u) {
+        const xxemul_x86_fast_operation *load = operation + i, *maximum = load + 1;
+        if (load->kind != XXEMUL_FAST_QUICK_XMM_LOAD_4 || maximum->kind != XXEMUL_FAST_QUICK_XMM_MAXSS ||
+            maximum->condition != load->condition || maximum->stack_size == load->condition ||
+            load->base != operation->base || load->index != operation->index || load->scale != operation->scale ||
+            load->displacement != operation->displacement + i * 2u ||
+            (i != 0u && maximum->stack_size != load[-2].condition)) return 0;
+    }
+    return 1;
+}
+
+/* These first forms do not use the general-purpose source register field. */
+static inline void xxemul_x86_fuse_x87_pair(xxemul_x86_fast_operation *first, const xxemul_x86_fast_operation *second)
+{
+    if (second->kind == XXEMUL_FAST_X87_BINARY) {
+        if (first->kind == XXEMUL_FAST_X87_LOAD && first->immediate == CDISASM_X86_NAME_FLD && first->source_size == 8u &&
+            second->immediate == XXEMUL_X87_MUL && second->source_size == 8u && second->memory == XXEMUL_FAST_MEMORY_SOURCE &&
+            second->segment == XXEMUL_X86_DS && second->condition == 0u) first->source = 1u;
+        else if (first->kind == XXEMUL_FAST_X87_MOVE && first->immediate == CDISASM_X86_NAME_FLD &&
+                 second->immediate == XXEMUL_X87_MUL && second->condition == 0u && !second->destination_shift &&
+                 second->memory == XXEMUL_FAST_MEMORY_NONE) first->source = 2u;
+        else if ((first->kind == XXEMUL_FAST_X87_MOVE && (first->immediate == CDISASM_X86_NAME_FXCH ||
+             (first->immediate == CDISASM_X86_NAME_FLD && second->immediate == XXEMUL_X87_MUL))) ||
+            (first->kind == XXEMUL_FAST_X87_LOAD && first->immediate == CDISASM_X86_NAME_FLD &&
+             first->source_size == 8u && second->immediate == XXEMUL_X87_MUL) ||
+            (first->kind == XXEMUL_FAST_X87_BINARY && first->immediate == XXEMUL_X87_MUL && first->destination_shift &&
+             second->immediate == XXEMUL_X87_ADD && second->destination_shift)) first->source = 0u;
+    } else if (first->kind == XXEMUL_FAST_X87_GET_STATUS && first->memory == XXEMUL_FAST_MEMORY_NONE) {
+        if (second->kind == XXEMUL_FAST_FLAT_SAHF ||
+            (second->kind == XXEMUL_FAST_QUICK_TEST_HIGH_CONSTANT && second->destination == XXEMUL_X86_RAX)) first->source = 0u;
+    }
+}
+
 /* Leave the second operation in place for exact limits, faults and refetches. */
 static void xxemul_x86_fuse_pairs(xxemul_x86_fast_operation *operation, unsigned count)
 {
     unsigned i;
     for (i = 1u; i < count; ++i) {
-        uint8_t kind = operation[i - 1u].kind;
-        const uint8_t second = operation[i].kind;
-        if (kind == XXEMUL_FAST_QUICK_LOAD_4 && second == kind) kind = XXEMUL_FAST_QUICK_LOAD_PAIR_4;
+        uint16_t kind = operation[i - 1u].kind;
+        const uint16_t second = operation[i].kind;
+        if (kind >= XXEMUL_FAST_X87_MOVE && kind <= XXEMUL_FAST_X87_SET_CONTROL) {
+            xxemul_x86_fuse_x87_pair(&operation[i - 1u], &operation[i]);
+            continue;
+        }
+        if (kind == XXEMUL_FAST_QUICK_XMM_UCOMISS && second == XXEMUL_FAST_QUICK_JCC) kind = XXEMUL_FAST_QUICK_XMM_UCOMISS_JCC;
+        else if (kind == XXEMUL_FAST_QUICK_XMM_UCOMISD && second == XXEMUL_FAST_QUICK_JCC) kind = XXEMUL_FAST_QUICK_XMM_UCOMISD_JCC;
+        else if (kind == XXEMUL_FAST_QUICK_XMM_LOAD_4 && second == XXEMUL_FAST_QUICK_XMM_MAXSS) {
+            if (i + 6u < count && xxemul_x86_maxss_chain(operation + i - 1u)) {
+                operation[i - 1u].kind = XXEMUL_FAST_QUICK_XMM_MAXSS_CHAIN;
+                i += 6u;
+                continue;
+            }
+            kind = XXEMUL_FAST_QUICK_XMM_LOAD_MAXSS;
+        }
+        else if (kind == XXEMUL_FAST_QUICK_XMM_PMOVZXBD_MEM && second == XXEMUL_FAST_QUICK_XMM_PADDD) kind = XXEMUL_FAST_QUICK_XMM_ZXBD_PADDD;
+        else if ((kind == XXEMUL_FAST_QUICK_XMM_ALIGNED_LOAD || kind == XXEMUL_FAST_QUICK_XMM_LOAD_16) &&
+                 second == kind && xxemul_x86_adjacent_vectors(operation + i - 1u)) kind = XXEMUL_FAST_QUICK_XMM_LOAD_PAIR_16;
+        else if ((kind == XXEMUL_FAST_QUICK_XMM_ALIGNED_STORE || kind == XXEMUL_FAST_QUICK_XMM_STORE_16) &&
+                 second == kind && xxemul_x86_adjacent_vectors(operation + i - 1u)) kind = XXEMUL_FAST_QUICK_XMM_STORE_PAIR_16;
+        else if (kind == XXEMUL_FAST_QUICK_XMM_MOVE_16 && second == XXEMUL_FAST_QUICK_XMM_PADDD) kind = XXEMUL_FAST_QUICK_XMM_MOVE_PADDD;
+        else if (kind == XXEMUL_FAST_QUICK_XMM_PADDD && second == kind) kind = XXEMUL_FAST_QUICK_XMM_PADDD_PAIR;
+        else if (kind == XXEMUL_FAST_QUICK_LOAD_4 && second == kind) kind = XXEMUL_FAST_QUICK_LOAD_PAIR_4;
         else if (kind == XXEMUL_FAST_QUICK_PUSH && second == kind) kind = XXEMUL_FAST_QUICK_PUSH_PAIR;
         else if (kind == XXEMUL_FAST_QUICK_POP && second == kind) kind = XXEMUL_FAST_QUICK_POP_PAIR;
         else if (kind == XXEMUL_FAST_QUICK_POP && second == XXEMUL_FAST_QUICK_RET) kind = XXEMUL_FAST_QUICK_POP_RET;

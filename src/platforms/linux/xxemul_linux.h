@@ -35,6 +35,8 @@ int xxemul_linux_in_family(const xxemul_linux_process *process);
 int xxemul_linux_job_control(const xxemul_linux_process *process);
 xxemul_status xxemul_linux_run_family(xxemul *machine, uint64_t limit, uint64_t *executed);
 int xxemul_linux_memory_fault(xxemul_linux_process *process);
+int xxemul_linux_has_fpe_handler(xxemul_linux_process *process);
+void xxemul_linux_fpe(xxemul_linux_process *process, unsigned code);
 int xxemul_elf_freebsd_dynamic(const uint8_t *image, size_t size); /* xxemul_elf.c */
 int xxemul_linux_has_exited(const xxemul_linux_process *process);
 int xxemul_linux_exit_code(const xxemul_linux_process *process);

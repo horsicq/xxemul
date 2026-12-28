@@ -431,7 +431,7 @@ static uint64_t tux_ioctl(xxemul_linux_process *process, int fd, uint64_t reques
             if (file != NULL || !xxemul_console_interactive(process->emulator)) return linux_error(LINUX_ENOTTY);
             if ((uint32_t)request == 0x5429u) return linux_guest_store(process, argument, 4u, process->session) ? 0 : linux_error(LINUX_EFAULT);
             if ((uint32_t)request == 0x5410u) {
-                value = tux_background(process, 22u); /* TTOU */
+                value = bsd_background(process, 22u); /* TTOU */
                 if (value || process->console_blocked) return value;
             }
             return bsd_foreground(process, (uint32_t)request == 0x5410u, argument);

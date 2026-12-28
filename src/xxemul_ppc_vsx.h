@@ -497,11 +497,11 @@ static xxemul_status ppc_vsx_indexed(xxemul *e, uint32_t word)
         case 12: /* lxsdx, lxsspx, lxsiwax, lxsiwzx */
             status = ppc_load(e, address, xo == 588 ? 8 : 4, 0, &value);
             if (status != XXEMUL_STATUS_OK) return status;
-            v[0] = xo == 588 ? value : xo == 524 ? ppc_fp_double_bits((uint32_t)value) : xo == 76 ? (uint64_t)(int64_t)(int32_t)value : value;
-            v[1] = 0;
+            if (xo == 76) value = (uint64_t)(int64_t)(int32_t)value;
+            ppc_fp_load_vsr(v, value, xo == 524);
             return XXEMUL_STATUS_OK;
         case 716: return ppc_store(e, address, 8, 0, v[0]);
-        case 652: return ppc_store(e, address, 4, 0, ppc_fp_single_bits(v[0]));
+        case 652: return ppc_store(e, address, 4, 0, ppc_fp_store_vsr(v, 1));
         case 140: return ppc_store(e, address, 4, 0, (uint32_t)v[0]);
         case 103:
         case 231: { /* lvx, stvx: sixteen bytes in the order of the memory */

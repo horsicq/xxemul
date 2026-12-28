@@ -2,8 +2,8 @@
 
 #include "xxemul_windows_context.h"
 #include "xxemul_internal.h"
+#include "xxemul_x86_x87_env.h"
 
-#include <math.h>
 #include <string.h>
 
 typedef struct win_fp_context {
@@ -71,7 +71,7 @@ static void fp_load(const xxemul *e, win_fp_context *fp)
     fp->depth = e->x87_depth;
     fp->top = e->x87_top;
     fp->control = e->x87_control;
-    fp->status = e->x87_status;
+    fp->status = xxemul_x87_status_word(e);
     fp->mxcsr = e->x86_mxcsr;
     memcpy(fp->xmm, e->x86.xmm, sizeof(fp->xmm));
 }
@@ -85,86 +85,10 @@ static void fp_store(xxemul *e, const win_fp_context *fp)
     memcpy(e->x87_is_int, fp->is_integer, sizeof(fp->is_integer));
     e->x87_depth = fp->depth;
     e->x87_top = fp->top;
-    e->x87_control = fp->control;
     e->x87_status = fp->status;
+    xxemul_x87_set_control(e, fp->control);
     e->x86_mxcsr = fp->mxcsr;
     memcpy(e->x86.xmm, fp->xmm, sizeof(fp->xmm));
-}
-
-static unsigned high_bit(uint64_t value)
-{
-    unsigned bit = 0;
-    while (value >>= 1u) ++bit;
-    return bit;
-}
-
-/* Convert the core's represented binary64/exact signed integers to the
- * architectural little-endian 80-bit register format without host ABI casts. */
-static void encode80(const double *value, uint64_t integer, uint8_t is_integer, uint8_t *out)
-{
-    uint64_t mantissa = 0, bits;
-    uint16_t exponent = 0;
-    unsigned sign, bit, exp;
-    if (is_integer) {
-        bits = integer;
-        sign = (unsigned)(bits >> 63u);
-        if (sign) bits = ~bits + 1u;
-        if (bits) {
-            bit = high_bit(bits);
-            mantissa = bits << (63u - bit);
-            exponent = (uint16_t)(16383u + bit);
-        }
-    } else {
-        memcpy(&bits, value, sizeof(bits));
-        sign = (unsigned)(bits >> 63u);
-        exp = (unsigned)((bits >> 52u) & 0x7ffu);
-        bits &= UINT64_C(0x000fffffffffffff);
-        if (exp == 0x7ffu) {
-            exponent = 0x7fffu;
-            mantissa = UINT64_C(0x8000000000000000) | (bits << 11u);
-        } else if (exp) {
-            exponent = (uint16_t)(exp + 16383u - 1023u);
-            mantissa = (UINT64_C(0x0010000000000000) | bits) << 11u;
-        } else if (bits) {
-            bit = high_bit(bits);
-            exponent = (uint16_t)(16383 + (int)bit - 1074);
-            mantissa = bits << (63u - bit);
-        }
-    }
-    put(out, 8u, mantissa);
-    put(out + 8u, 2u, exponent | (sign << 15u));
-}
-
-static void decode80(const uint8_t *in, double *stack, uint64_t *integer, uint8_t *is_integer)
-{
-    uint64_t mantissa = get(in, 8u), magnitude = 0;
-    uint16_t se = (uint16_t)get(in + 8u, 2u);
-    unsigned exp = se & 0x7fffu, sign = se >> 15u;
-    int power = (int)exp - 16383;
-    double value;
-    *is_integer = 0;
-    *integer = 0;
-    if (exp == 0x7fffu) value = (mantissa & UINT64_C(0x7fffffffffffffff)) ? NAN : INFINITY;
-    else value = ldexp((double)mantissa, (exp ? power : 1 - 16383) - 63);
-    if (sign) value = -value;
-    *stack = value;
-    if (exp && exp != 0x7fffu && power >= 0 && power <= 63) {
-        unsigned shift = 63u - (unsigned)power;
-        uint64_t fraction = shift ? mantissa & ((UINT64_C(1) << shift) - 1u) : 0;
-        if (!fraction) {
-            magnitude = mantissa >> shift;
-            if ((!sign && magnitude <= INT64_MAX) || (sign && magnitude <= UINT64_C(0x8000000000000000))) {
-                *integer = sign ? ~magnitude + 1u : magnitude;
-                *is_integer = 1;
-            }
-        }
-    }
-}
-
-static unsigned fp_tag(double value, uint64_t integer, uint8_t is_integer)
-{
-    if (is_integer) return integer ? 0u : 1u;
-    return value == 0.0 ? 1u : isfinite(value) ? 0u : 2u;
 }
 
 static unsigned raw_tag(const uint8_t raw[10])
@@ -206,97 +130,12 @@ static xxemul_status decode_stack(win_fp_context *fp, const uint8_t *registers, 
     return XXEMUL_STATUS_OK;
 }
 
-/* Bridge only the previously supported numeric subset. Raw state is never
- * rounded or canonicalized merely by a save, restore, MMX op or context copy.
- * Holes, inconsistent full tags and unrepresented extended precision fail
- * before an arithmetic instruction can mutate guest registers or memory. */
-xxemul_status xxemul_x87_prepare_numeric(xxemul *e)
-{
-    double stack[8] = {0};
-    uint64_t integer[8] = {0};
-    uint8_t is_integer[8] = {0}, depth = 0u;
-    unsigned i;
-    int empty = 0;
-    uint8_t encoded[10];
-    /* Every physical tag empty means there is no raw register state to bridge.
-     * Keep the numeric cache untouched so a faulting arithmetic instruction
-     * (e.g. FDIV m32fp that raises #PF on its operand read) leaves the register
-     * file, and therefore a restart, exactly as it found it. */
-    if (e->x87_tags == UINT16_C(0xffff) && e->x87_depth != 0u) return XXEMUL_STATUS_OK;
-    for (i = 0; e->x87_tags != UINT16_C(0xffff) && i < 8u; ++i) {
-        unsigned physical = (e->x87_top + i) & 7u;
-        unsigned tag = (e->x87_tags >> (physical * 2u)) & 3u;
-        const uint8_t *const raw = e->x87_raw[physical];
-        if (tag == 3u) {
-            empty = 1;
-            continue;
-        }
-        /* Packer sleds leave non-contiguous register files (holes below live
-         * registers) and non-canonical payloads (pseudo-denormals written by
-         * FLD tbyte of arbitrary bytes). Bridge those to an empty numeric
-         * cache instead of faulting: junk arithmetic then runs as a no-op. */
-        if (empty) {
-            e->x87_depth = 0u;
-            return XXEMUL_STATUS_OK;
-        }
-        decode80(raw, &stack[i], &integer[i], &is_integer[i]);
-        ++depth;
-        /* An ordinary number with more precision or range than a double only
-         * loses that in the cache; commit keeps its raw bits while the value
-         * stays untouched. */
-        if (tag == 0u && raw_tag(raw) == 0u) continue;
-        encode80(&stack[i], integer[i], is_integer[i], encoded);
-        if (fp_tag(stack[i], integer[i], is_integer[i]) != tag || memcmp(encoded, raw, 10u)) {
-            e->x87_depth = 0u;
-            return XXEMUL_STATUS_OK;
-        }
-    }
-    memcpy(e->x87_stack, stack, sizeof(stack));
-    memcpy(e->x87_int_val, integer, sizeof(integer));
-    memcpy(e->x87_is_int, is_integer, sizeof(is_integer));
-    e->x87_depth = depth;
-    return XXEMUL_STATUS_OK;
-}
-
-/* A live register (by the tags from before the instruction) whose 80-bit
- * value the double cache could not hold and which the instruction left alone. */
-static int keep_extended(const xxemul *e, unsigned logical, unsigned physical)
-{
-    const uint8_t *raw = e->x87_raw[physical];
-    double old_value;
-    uint64_t old_integer;
-    uint8_t old_is_integer;
-    if (((e->x87_tags >> (physical * 2u)) & 3u) != 0u || raw_tag(raw) != 0u) return 0;
-    decode80(raw, &old_value, &old_integer, &old_is_integer);
-    if (memcmp(&old_value, &e->x87_stack[logical], sizeof(double)) || old_is_integer != e->x87_is_int[logical] ||
-        (old_is_integer && old_integer != e->x87_int_val[logical])) return 0;
-    return 1;
-}
-
-/* Called only after a completed numeric x87 instruction. Empty physical
- * payloads retain their previous bits, including a just-popped register. */
-void xxemul_x87_commit_numeric(xxemul *e)
-{
-    uint16_t tags = UINT16_C(0xffff);
-    unsigned i;
-    for (i = 0; i < e->x87_depth; ++i) {
-        unsigned physical = (e->x87_top + i) & 7u;
-        unsigned tag = 0u;
-        if (!keep_extended(e, i, physical)) {
-            encode80(&e->x87_stack[i], e->x87_int_val[i], e->x87_is_int[i], e->x87_raw[physical]);
-            tag = fp_tag(e->x87_stack[i], e->x87_int_val[i], e->x87_is_int[i]);
-        }
-        tags = (uint16_t)((tags & ~(3u << (physical * 2u))) | (tag << (physical * 2u)));
-    }
-    e->x87_tags = tags;
-}
-
 static void encode_fx(const win_fp_context *fp, uint8_t *out, unsigned xmm_count)
 {
     unsigned i;
     memset(out, 0, 512u);
     put(out, 2u, fp->control);
-    put(out + 2u, 2u, (fp->status & 0xc7ffu) | ((unsigned)fp->top << 11u));
+    put(out + 2u, 2u, fp->status);
     for (i = 0; i < 8u; ++i)
         if (((fp->tags >> (i * 2u)) & 3u) != 3u) out[4] |= (uint8_t)(1u << i);
     put(out + 24u, 4u, fp->mxcsr);
@@ -353,43 +192,86 @@ xxemul_status xxemul_windows_fxrstor(xxemul *e, const uint8_t bytes[512])
     return status;
 }
 
+static void encode_environment(const xxemul *e, const win_fp_context *fp, uint8_t *bytes, size_t size)
+{
+    const unsigned stride = size == 14u ? 2u : 4u;
+    const uint32_t reserved = size == 14u ? 0u : UINT32_C(0xffff0000);
+    put(bytes, stride, reserved | fp->control);
+    put(bytes + stride, stride, reserved | fp->status);
+    put(bytes + stride * 2u, stride, reserved | full_tag(fp));
+    if (size == 14u) {
+        put(bytes + 6u, 2u, e->x87_env.ip);
+        put(bytes + 8u, 2u, e->x87_env.cs);
+        put(bytes + 10u, 2u, e->x87_env.data);
+        put(bytes + 12u, 2u, e->x87_env.ds);
+    } else {
+        put(bytes + 12u, 4u, e->x87_env.ip);
+        put(bytes + 16u, 4u, e->x87_env.cs | ((uint32_t)e->x87_env.opcode << 16u));
+        put(bytes + 20u, 4u, e->x87_env.data);
+        put(bytes + 24u, 4u, reserved | e->x87_env.ds);
+    }
+}
+
+void xxemul_x87_environment_save(const xxemul *e, uint8_t *bytes, size_t size, uint64_t ip,
+                                 uint16_t previous_opcode, unsigned distance)
+{
+    win_fp_context fp;
+    const unsigned stride = size == 14u ? 2u : 4u;
+    fp_load(e, &fp);
+    encode_environment(e, &fp, bytes, size);
+    if (distance || !e->x87_env.ip) {
+        put(bytes + stride * 3u, stride, ip - distance);
+        put(bytes + stride * 4u, 2u, e->x86.segment[XXEMUL_X86_CS]);
+        if (stride == 4u && distance) put(bytes + 18u, 2u, previous_opcode);
+    }
+}
+
+static void decode_environment_pointers(xxemul *e, const uint8_t *bytes, size_t size)
+{
+    if (size == 14u) {
+        e->x87_env.ip = get(bytes + 6u, 2u);
+        e->x87_env.cs = (uint16_t)get(bytes + 8u, 2u);
+        e->x87_env.data = get(bytes + 10u, 2u);
+        e->x87_env.ds = (uint16_t)get(bytes + 12u, 2u);
+        e->x87_env.opcode = 0u;
+    } else {
+        e->x87_env.ip = get(bytes + 12u, 4u);
+        e->x87_env.cs = (uint16_t)get(bytes + 16u, 2u);
+        e->x87_env.opcode = (uint16_t)get(bytes + 18u, 2u) & 0x07ffu;
+        e->x87_env.data = get(bytes + 20u, 4u);
+        e->x87_env.ds = (uint16_t)get(bytes + 24u, 2u);
+    }
+}
+
+void xxemul_x87_environment_restore(xxemul *e, const uint8_t *bytes, size_t size)
+{
+    const unsigned stride = size == 14u ? 2u : 4u;
+    e->x87_status = (uint16_t)get(bytes + stride, 2u);
+    e->x87_top = (uint8_t)((e->x87_status >> 11u) & 7u);
+    e->x87_tags = (uint16_t)get(bytes + stride * 2u, 2u);
+    xxemul_x87_set_control(e, (uint16_t)get(bytes, 2u));
+    decode_environment_pointers(e, bytes, size);
+}
+
 xxemul_status xxemul_x87_legacy_save(const xxemul *e, uint8_t *bytes, size_t size)
 {
     win_fp_context fp;
-    unsigned stride, environment, i;
+    unsigned environment, i;
     if (!e || !bytes || e->arch != XXEMUL_ARCH_X86 || (size != 94u && size != 108u)) return XXEMUL_STATUS_INVALID_ARGUMENT;
     fp_load(e, &fp);
-    stride = size == 94u ? 2u : 4u;
     environment = size == 94u ? 14u : 28u;
-    memset(bytes, 0, size);
-    put(bytes, 2u, fp.control);
-    put(bytes + stride, 2u, (fp.status & 0xc7ffu) | ((unsigned)fp.top << 11u));
-    put(bytes + stride * 2u, 2u, full_tag(&fp));
+    encode_environment(e, &fp, bytes, environment);
     for (i = 0u; i < 8u; ++i) memcpy(bytes + environment + i * 10u, fp.raw[(fp.top + i) & 7u], 10u);
     return XXEMUL_STATUS_OK;
 }
 
 xxemul_status xxemul_x87_legacy_restore(xxemul *e, const uint8_t *bytes, size_t size)
 {
-    win_fp_context fp;
-    uint16_t tag;
-    unsigned stride, environment, i;
-    xxemul_status status;
+    unsigned environment, i;
     if (!e || !bytes || e->arch != XXEMUL_ARCH_X86 || (size != 94u && size != 108u)) return XXEMUL_STATUS_INVALID_ARGUMENT;
-    stride = size == 94u ? 2u : 4u;
     environment = size == 94u ? 14u : 28u;
-    /* The current core does not retain x87 instruction/data pointers or the
-     * last opcode. Refuse a nonzero image instead of silently discarding it. */
-    for (i = stride * 3u; i < environment; ++i)
-        if (bytes[i]) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    fp_load(e, &fp);
-    fp.control = (uint16_t)get(bytes, 2u);
-    fp.status = (uint16_t)get(bytes + stride, 2u);
-    fp.top = (uint8_t)((fp.status >> 11u) & 7u);
-    tag = (uint16_t)get(bytes + stride * 2u, 2u);
-    status = decode_stack(&fp, bytes + environment, 10u, tag);
-    if (status != XXEMUL_STATUS_OK) return status;
-    fp_store(e, &fp);
+    xxemul_x87_environment_restore(e, bytes, environment);
+    for (i = 0u; i < 8u; ++i) memcpy(e->x87_raw[(e->x87_top + i) & 7u], bytes + environment + i * 10u, 10u);
     return XXEMUL_STATUS_OK;
 }
 
@@ -429,11 +311,9 @@ xxemul_status xxemul_windows_context_capture(const xxemul *e, const xxemul_x86_s
             for (i = 0; i < 6u; ++i)
                 if (i != 1u && i != 2u) put(bytes + segment32[i], 4u, cpu->segment[i]);
         if (flags & 8u) {
-            memset(bytes + 0x1cu, 0, 0x70u);
-            put(bytes + 0x1cu, 4u, fp.control);
-            put(bytes + 0x20u, 4u, (fp.status & 0xc7ffu) | ((unsigned)fp.top << 11u));
-            put(bytes + 0x24u, 4u, full_tag(&fp));
+            encode_environment(e, &fp, bytes + 0x1cu, 28u);
             for (i = 0; i < 8u; ++i) memcpy(bytes + 0x38u + i * 10u, fp.raw[(fp.top + i) & 7u], 10u);
+            put(bytes + 0x88u, 4u, 0u);
         }
         if (flags & 0x10u)
             for (i = 0; i < 6u; ++i) put(bytes + 4u + i * 4u, 4u, e->x86_debug[i]);
@@ -698,6 +578,8 @@ xxemul_status xxemul_windows_context_restore(xxemul *e, const uint8_t *bytes, si
     if (status == XXEMUL_STATUS_OK) {
         e->x86 = cpu;
         fp_store(e, &fp);
+        if (e->mode == XXEMUL_MODE_X86_32 && (get(bytes, 4u) & 8u))
+            decode_environment_pointers(e, bytes + 0x1cu, 28u);
         memcpy(e->x86_debug, debug, sizeof(debug));
         e->halted = 0;
     }

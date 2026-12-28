@@ -65,25 +65,11 @@ static void win_crt_raise_x87(xxemul *emulator, uint16_t flags)
     if (flags & (uint16_t)~emulator->x87_control & 0x3fu) emulator->x87_status |= 0x8080u;
 }
 
+/* Use all 64 significand bits before truncating a value near an integer. */
 static xxemul_status win_crt_ftol(xxemul *emulator, uint64_t *result)
 {
-    if (!emulator->x87_depth) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    if (emulator->x87_is_int[0]) {
-        *result = emulator->x87_int_val[0];
-    } else {
-        double input = emulator->x87_stack[0];
-        const double limit = 9223372036854775808.0;
-        if (!(input >= -limit && input < limit)) {
-            win_crt_raise_x87(emulator, 1u);
-            *result = UINT64_C(0x8000000000000000);
-        } else {
-            int64_t integer = (int64_t)input;
-            if ((double)integer != input) win_crt_raise_x87(emulator, 0x20u);
-            *result = (uint64_t)integer;
-        }
-    }
-    (void)xxemul_x87_pop(emulator);
-    xxemul_x87_commit_numeric(emulator);
+    const xxemul_status status = xxemul_x87_pop_truncated(emulator, result);
+    if (status != XXEMUL_STATUS_OK) return status;
     emulator->x86.gpr[XXEMUL_X86_RDX] = (uint32_t)(*result >> 32u);
     return XXEMUL_STATUS_OK;
 }
@@ -96,11 +82,11 @@ static xxemul_status win_crt_fp_math(xxemul_windows *process, const char *name, 
     const int scale = strcmp(name, "ldexp") == 0;
     double input, exponent = 0.0;
     if (power) {
-        if (emulator->x87_depth < 2u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-        input = emulator->x87_stack[1];
-        exponent = emulator->x87_stack[0];
+        if (!xxemul_x87_read_double(emulator, 1u, &input) || !xxemul_x87_read_double(emulator, 0u, &exponent))
+            return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     } else {
-        if (emulator->x87_depth == 8u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        const unsigned slot = (emulator->x87_top + 7u) & 7u;
+        if (((emulator->x87_tags >> (slot * 2u)) & 3u) != 3u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         const uint64_t bits = ((uint64_t)(uint32_t)arguments[1] << 32u) | (uint32_t)arguments[0];
         memcpy(&input, &bits, sizeof(input));
     }
@@ -123,13 +109,7 @@ static xxemul_status win_crt_fp_math(xxemul_windows *process, const char *name, 
         (exceptions & FE_INEXACT ? 0x20u : 0u);
     if (fpclassify(input) == FP_SUBNORMAL || (power && fpclassify(exponent) == FP_SUBNORMAL)) flags |= 2u;
     win_crt_raise_x87(emulator, flags);
-    if (power) {
-        (void)xxemul_x87_pop(emulator);
-        (void)xxemul_x87_pop(emulator);
-    }
-    xxemul_status status = xxemul_x87_push(emulator, value);
-    if (status != XXEMUL_STATUS_OK) return status;
-    xxemul_x87_commit_numeric(emulator);
+    xxemul_x87_write_double(emulator, value, power);
 
     if (power && (math_errno == EDOM || (flags & 1u))) return win_crt_errno(process, 33u);
     if ((power && (math_errno == ERANGE || (flags & 0x1cu))) ||
@@ -162,14 +142,6 @@ static xxemul_status win_crt_fp_call(xxemul_windows *process, const char *name, 
         return XXEMUL_STATUS_OK;
     }
     if (emulator->x87_status & (uint16_t)~emulator->x87_control & 0x3fu) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    /* _ftol and the _CI* math helpers read the x87 numeric cache (x87_depth /
-     * x87_stack), which is rebuilt lazily from the authoritative raw/tag model
-     * only by numeric instructions. A CRT FP helper is an API call, not a
-     * numeric instruction, so the cache can still be invalidated (x87_depth==0)
-     * from the last arithmetic op (e.g. FADDP via the extended path sets it to
-     * 0). Rebuild it here, or _ftol on a live but uncached stack wrongly aborts
-     * (MSVC 6.0 /MD builds: fldz/fild/faddp accumulate, then call _ftol). */
-    xxemul_x87_prepare_numeric(emulator);
     if (strcmp(name, "_ftol") == 0) return win_crt_ftol(emulator, result);
     return win_crt_fp_math(process, name, arguments);
 }

@@ -3,6 +3,7 @@
 #include "platforms/windows/xxemul_windows_context.h"
 #include "xxemul_linux.h"
 #include "xxemul_internal.h"
+#include "xxemul_x86_x87_env.h"
 #include "xxemul_state.h"
 #include <xxemul/xxemul_elf.h>
 #include "../xxemul_fat.h"
@@ -239,6 +240,14 @@ struct xxemul_linux_process {
 
 /* FreeBSD, NetBSD or OpenBSD itself: not only its shared code. */
 #define BSD_GUEST(process) ((process)->freebsd && !(process)->tux)
+/* The numbers of the signals that Linux and the BSDs count differently. TTIN is 21 and TTOU 22 everywhere. */
+#define BSD_SIGSTOP(process) ((process)->tux ? 19u : 17u)
+#define BSD_SIGTSTP(process) ((process)->tux ? 20u : 18u)
+#define BSD_SIGCONT(process) ((process)->tux ? 18u : 19u)
+#define BSD_SIGCHLD(process) ((process)->tux ? 17u : 20u)
+#define BSD_SA_RESTART(process) ((process)->tux ? 0x10000000u : 2u)
+/* A family of processes at a terminal where a person types. */
+#define BSD_AT_TERMINAL(process) ((process)->freebsd && (process)->family != NULL && xxemul_console_interactive((process)->emulator))
 
 /* Guest byte order applies to ELF headers, auxv, iovec and syscall structs. */
 static uint64_t linux_load_value(const xxemul_linux_process *process, const uint8_t *data, unsigned width)
@@ -1692,7 +1701,11 @@ static unsigned linux_console_flags(const xxemul_linux_process *process)
  * SUSP ^Z, EOL, REPRINT ^R, DISCARD ^O, WERASE ^W, LNEXT ^V. */
 static const uint8_t tux_terminal_keys[16] = {3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22};
 
-static uint64_t tux_background(xxemul_linux_process *process, uint64_t sig);
+/* The same for a BSD terminal, whose c_cc has another order: EOF, EOL, EOL2, ERASE, WERASE, KILL, REPRINT, ERASE2 (FreeBSD),
+ * INTR, QUIT, SUSP, DSUSP, START, STOP, LNEXT, DISCARD, MIN, TIME, STATUS ^T, -. 255 is none. */
+static const uint8_t bsd_terminal_keys[20] = {4, 255, 255, 127, 23, 21, 18, 8, 3, 28, 26, 25, 17, 19, 22, 15, 1, 0, 20, 255};
+
+static uint64_t bsd_background(xxemul_linux_process *process, uint64_t sig);
 
 /* ioctl on standard input, output or error while a person types: a terminal.
  * Only the generic Linux request codes and the FreeBSD ones are known. */
@@ -1710,12 +1723,13 @@ static uint64_t linux_console_ioctl(xxemul_linux_process *process, uint64_t requ
             linux_put_value(process, data, 8, BSD_GUEST(process) ? 0x4B00u : 0xBFu, 4);       /* CS8, CREAD */
             linux_put_value(process, data, 12, BSD_GUEST(process) ? 0x5CBu : 0x8A3Bu, 4);     /* ICANON, ECHO, ISIG */
             if (process->tux) memcpy(data + 17, tux_terminal_keys, sizeof(tux_terminal_keys));
+            else if (BSD_GUEST(process)) memcpy(data + 16, bsd_terminal_keys, sizeof(bsd_terminal_keys));
         }
         return linux_guest_write(process, arg, data, size) ? 0 : linux_error(LINUX_EFAULT);
     }
     if (BSD_GUEST(process) ? code >= 0x802C7414u && code <= 0x802C7416u : code >= 0x5402u && code <= 0x5404u) {
-        if (process->tux) {
-            const uint64_t error = tux_background(process, 22u); /* TTOU */
+        if (BSD_AT_TERMINAL(process)) {
+            const uint64_t error = bsd_background(process, 22u); /* TTOU */
             if (error || process->console_blocked) return error;
         }
         if (!linux_guest_read(process, arg, process->console_termios, size)) return linux_error(LINUX_EFAULT);
@@ -1732,15 +1746,15 @@ static uint64_t linux_console_ioctl(xxemul_linux_process *process, uint64_t requ
 }
 
 /* poll() of the terminal: whether read() would get something, without lines any key. */
-static int tux_in_front(const xxemul_linux_process *process);
+static int bsd_in_front(const xxemul_linux_process *process);
 
-static int tux_typed(xxemul_linux_process *process)
+static int bsd_typed(xxemul_linux_process *process)
 {
     xxemul *e = process->emulator;
     const unsigned capacity = sizeof(e->key_queue) / sizeof(e->key_queue[0]);
     const int lines = (linux_console_flags(process) & 1u) != 0;
     unsigned i;
-    if (lines && tux_in_front(process)) { /* the line is shown while it is typed */
+    if (lines && bsd_in_front(process)) { /* the line is shown while it is typed */
         xxemul_console_edit(e, 1u, "\n", 0, (linux_console_flags(process) & 2u) ? linux_console_echo : NULL, process);
         return e->console_ready;
     }
@@ -1759,8 +1773,8 @@ static uint64_t linux_console_read(xxemul_linux_process *process, uint64_t addre
     const unsigned flags = linux_console_flags(process);
     const int echo = (flags & 2u) && xxemul_console_interactive(process->emulator);
     if (count > sizeof(bytes)) count = sizeof(bytes);
-    if (process->tux && xxemul_console_interactive(process->emulator)) {
-        const uint64_t error = tux_background(process, 21u); /* TTIN */
+    if (BSD_AT_TERMINAL(process)) {
+        const uint64_t error = bsd_background(process, 21u); /* TTIN */
         if (error || process->console_blocked) return error;
     }
     if (xxemul_console_read(process->emulator, bytes, (size_t)count, "\n", !(flags & 1u), echo ? linux_console_echo : NULL, process, &got) != XXEMUL_STATUS_OK) {
@@ -2171,7 +2185,7 @@ static uint64_t freebsd_sigreturn_arm(xxemul_linux_process *process, uint64_t uc
 }
 
 static void tux_deliver(xxemul_linux_process *process, unsigned sig, uint64_t resume, unsigned code, uint64_t fault);
-static int tux_stop(xxemul_linux_process *process, uint64_t sig);
+static int bsd_stop(xxemul_linux_process *process, uint64_t sig);
 
 static void freebsd_deliver(xxemul_linux_process *process, unsigned sig, uint64_t resume, unsigned code, uint64_t fault)
 {
@@ -2191,6 +2205,7 @@ static void freebsd_deliver(xxemul_linux_process *process, unsigned sig, uint64_
         0x0F, 0x05                                      /* syscall                          */
     };
     unsigned k;
+    process->console_blocked = 0; /* a read is over, or made again after the handler */
     if (process->netbsd) {
         netbsd_deliver(process, sig, resume, code, fault);
         return;
@@ -2257,17 +2272,28 @@ static void freebsd_deliver(xxemul_linux_process *process, unsigned sig, uint64_
     e->dos_context_transfer = 1u;
 }
 
-/* The default is to end the program, but not for URG, STOP, TSTP, CONT, CHLD, TTIN, TTOU, IO, WINCH and INFO.
- * On Linux STOP, TSTP, TTIN and TTOU stop it (bsd_signal_stops). */
+/* The default is to end the program, but not for URG, CONT, CHLD, IO, WINCH and INFO (Linux: not IO);
+ * STOP, TSTP, TTIN and TTOU stop it (bsd_signal_stops). */
 static int bsd_signal_harmless(const xxemul_linux_process *process, uint64_t sig)
 {
     if (process->tux) return sig == 17u || sig == 18u || sig == 23u || sig == 28u; /* CHLD, CONT, URG, WINCH */
-    return (sig >= 16u && sig <= 23u) || sig == 28u || sig == 29u;
+    return sig == 16u || sig == 19u || sig == 20u || sig == 23u || sig == 28u || sig == 29u;
 }
 
 static int bsd_signal_stops(const xxemul_linux_process *process, uint64_t sig)
 {
-    return process->tux && sig >= 19u && sig <= 22u; /* STOP, TSTP, TTIN, TTOU */
+    return sig == BSD_SIGSTOP(process) || sig == BSD_SIGTSTP(process) || sig == 21u || sig == 22u;
+}
+
+/* The child of vfork, which has its parent's memory while that waits, stops only after exec: the signals that wait for it. */
+static uint64_t bsd_held(const xxemul_linux_process *process)
+{
+    uint64_t held = 0;
+    unsigned sig;
+    if (!BSD_GUEST(process) || process->vfork_parent == NULL) return 0;
+    for (sig = 17; sig <= 22u; ++sig)
+        if (bsd_signal_stops(process, sig) && process->sigaction_table[sig].handler == 0u) held |= UINT64_C(1) << sig;
+    return held;
 }
 
 static void bsd_signal_end(xxemul_linux_process *process, uint64_t sig)
@@ -2291,14 +2317,14 @@ static void linux_signal_poll(xxemul_linux_process *process)
     resume = e->arch == XXEMUL_ARCH_ARM ? e->arm.pc : e->dos_context_transfer ? e->x86.ip : process->is_64 ? e->x86.gpr[XXEMUL_X86_RCX] : (uint32_t)(e->x86.ip + 2u);
     if (process->freebsd && (process->bsd_pending | process->threads[process->thread_current].pending)) {
         freebsd_thread *self = &process->threads[process->thread_current];
-        const uint64_t due = (process->bsd_pending | self->pending) & ~self->sigwait;
+        const uint64_t due = (process->bsd_pending | self->pending) & ~self->sigwait & ~bsd_held(process);
         for (sig = 1; sig < LINUX_NSIG; ++sig) {
             const uint64_t bit = UINT64_C(1) << sig;
             if (!(due & bit) || (self->sigmask >> (sig - 1u) & 1u)) continue;
             if (self->pending & bit) self->pending &= ~bit;
             else process->bsd_pending &= ~bit;
             if (process->sigaction_table[sig].handler == 0u && bsd_signal_stops(process, sig)) {
-                if (tux_stop(process, sig)) return;
+                if (bsd_stop(process, sig)) return;
                 continue;
             }
             if (process->sigaction_table[sig].handler == 0u && !bsd_signal_harmless(process, sig)) {
@@ -3558,7 +3584,7 @@ static uint64_t freebsd_sigaction(xxemul_linux_process *process, uint64_t sig, u
     uint64_t handler, flags, mask;
     unsigned width = process->is_64 ? 8u : 4u;
     if (sig > 63u && sig <= 128u) return 0; /* real-time signals are not modelled */
-    if (sig < 1u || sig >= LINUX_NSIG) return linux_error(LINUX_EINVAL);
+    if (sig < 1u || sig >= LINUX_NSIG || (act && (sig == 9u || sig == 17u))) return linux_error(LINUX_EINVAL); /* KILL, STOP */
     if (oact) {
         if (!linux_guest_store(process, oact, width, process->sigaction_table[sig].handler) ||
             !linux_guest_store(process, oact + width, 4u, process->sigaction_table[sig].flags) ||
@@ -3734,10 +3760,7 @@ static uint64_t freebsd_dispatch(xxemul_linux_process *process, uint32_t number)
             return freebsd_open(process, (uint32_t)-100, args[0], args[1]);
         case 6: return linux_close(process, (int)(int32_t)args[0]);
         case 54:
-            if (args[1] == UINT32_C(0x40047477) || args[1] == UINT32_C(0x80047476)) { /* TIOCGPGRP, TIOCSPGRP */
-                if (linux_stdio(process, (int)(int32_t)args[0]) < 0 || !xxemul_console_interactive(cpu)) return linux_error(LINUX_ENOTTY);
-                return bsd_foreground(process, (args[1] >> 31) != 0, args[2]);
-            }
+            if (bsd_is_foreground(args[1])) return bsd_foreground_ioctl(process, (int)(int32_t)args[0], args[1], args[2]);
             return freebsd_ioctl(process, (int)(int32_t)args[0], args[1], args[2]);
         case 92: return freebsd_fcntl(process, (int)(int32_t)args[0], args[1], args[2]);
         case 416: return freebsd_sigaction(process, args[0], args[1], args[2]);
@@ -3819,6 +3842,20 @@ int xxemul_linux_memory_fault(xxemul_linux_process *process)
     return 1;
 }
 
+int xxemul_linux_has_fpe_handler(xxemul_linux_process *process)
+{
+    /* The BSD frame supports synchronous exceptions with a restart address. */
+    if (!process->freebsd || process->exited || process->sigaction_table[8].handler <= 1u) return 0;
+    freebsd_threads_begin(process);
+    return !freebsd_self(process)->in_signal && !(freebsd_self(process)->sigmask >> 7u & 1u);
+}
+
+void xxemul_linux_fpe(xxemul_linux_process *process, unsigned code)
+{
+    xxemul *e = process->emulator;
+    freebsd_deliver(process, 8u, e->x86.ip, code, e->x86.ip);
+}
+
 xxemul_status xxemul_linux_dispatch(xxemul_linux_process *process)
 {
     xxemul *emulator;
@@ -3870,7 +3907,7 @@ xxemul_status xxemul_linux_dispatch(xxemul_linux_process *process)
     if (process->freebsd && !process->exited) {
         if (process->family && process->threads[process->thread_current].state != BSD_THREAD_WAITING) ++process->family->changes;
         if (!freebsd_schedule(process)) {
-            if (bsd_family_others(process) || (process->tux && xxemul_console_interactive(emulator))) { /* one of them, or a key, may change something */
+            if (bsd_family_others(process) || BSD_AT_TERMINAL(process)) { /* one of them, or a key, may change something */
                 process->parked = 1;
                 return XXEMUL_STATUS_INPUT_REQUIRED;
             }
@@ -3881,7 +3918,7 @@ xxemul_status xxemul_linux_dispatch(xxemul_linux_process *process)
         }
     }
     linux_signal_poll(process); /* deliver SIGIO if a serial fd just became readable */
-    if (process->stopped && !process->exited) return tux_park(process);
+    if (process->stopped && !process->exited) return bsd_park(process);
     return process->exited ? XXEMUL_STATUS_HALTED : XXEMUL_STATUS_OK;
 }
 
@@ -3892,7 +3929,7 @@ void xxemul_linux_tick(xxemul_linux_process *process)
     if ((!process->bsd_alarm || process->bsd_alarm > freebsd_now(process)) && !bsd_signal_due(process)) return;
     bsd_alarm_check(process);
     if (process->exited) return;
-    if (process->tux && process->console_blocked) tux_interrupt_read(process);
+    if (process->console_blocked) bsd_interrupt_read(process);
     transfer = process->emulator->dos_context_transfer;
     process->emulator->dos_context_transfer = 1u; /* the program goes on at IP itself: no call is being made */
     linux_signal_poll(process);

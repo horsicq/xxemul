@@ -724,10 +724,7 @@ static uint64_t openbsd_dispatch(xxemul_linux_process *process, uint32_t number)
             return number == 73 ? openbsd_munmap(process, args[0], args[1]) : freebsd_mprotect(args[0] - value, args[1] + value, wide);
         case 86: return openbsd_kbind(process, args[0], args[1]);
         case 54:
-            if (args[1] == UINT32_C(0x40047477) || args[1] == UINT32_C(0x80047476)) { /* TIOCGPGRP, TIOCSPGRP */
-                if (linux_stdio(process, fd) < 0 || !xxemul_console_interactive(cpu)) return linux_error(LINUX_ENOTTY);
-                return bsd_foreground(process, (args[1] >> 31) != 0, args[2]);
-            }
+            if (bsd_is_foreground(args[1])) return bsd_foreground_ioctl(process, fd, args[1], args[2]);
             return freebsd_ioctl(process, fd, args[1], args[2]);
         case 59: return netbsd_execve(process, args[0], args[1], args[2]);
         case 62:                                          /* getfsstat: one file system */

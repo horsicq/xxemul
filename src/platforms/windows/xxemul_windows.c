@@ -935,6 +935,7 @@ struct xxemul_windows {
     win_process_tree *process_tree;
     win_child_process children[WIN_MAX_CHILDREN];
     uint32_t child_tick;
+    uint8_t children_started; /* set by the first child process; until then the periodic pump has nothing to do */
     uint8_t tree_owner, process_depth, process_terminated, child_waiting;
     uint8_t ia64_exit_bound;
     uint8_t process_handles_closed;
@@ -6239,6 +6240,9 @@ xxemul_windows *xxemul_windows_create(xxemul *emulator, const char *program_path
         return NULL;
     }
     process->emulator = emulator;
+    /* Windows starts every thread with 53-bit precision, not the 64 bits
+     * FNINIT selects. Packers depend on the exact rounding. */
+    emulator->x87_control = XXEMUL_WINDOWS_X87_CONTROL;
     /* Startup DLLs may be mapped outside the region, which the core reaches
      * through this pointer. xxemul_windows_destroy clears it on failure. */
     emulator->windows = process;
@@ -11390,6 +11394,9 @@ static xxemul_status win_crt_compare_strings(xxemul_windows *process, uint64_t l
         }
         difference = (int)a - (int)b;
         if (difference != 0) {
+            /* strcmp and strncmp of Windows return only the sign, the forms
+             * that ignore case return the difference of the letters. */
+            if (!folded) difference = difference < 0 ? -1 : 1;
             *result = (uint32_t)difference;
             return XXEMUL_STATUS_OK;
         }
@@ -21169,6 +21176,11 @@ static xxemul_status win_seh_terminate(xxemul_windows *process, uint32_t code)
     return XXEMUL_STATUS_HALTED;
 }
 
+static int win_seh_x87_fault(uint32_t code)
+{
+    return code >= 0xc000008du && code <= 0xc0000093u;
+}
+
 static int win_seh_capture(xxemul_windows *process, win_seh_frame *frame)
 {
     xxemul_status status;
@@ -21177,7 +21189,16 @@ static int win_seh_capture(xxemul_windows *process, win_seh_frame *frame)
     if (process->emulator->arch == XXEMUL_ARCH_ARM)
         status = xxemul_windows_context_capture_arm(process->emulator, &frame->saved_arm, frame->saved_context, size, xxemul_windows_context_all(process->emulator));
     else status = xxemul_windows_context_capture(process->emulator, &frame->saved, frame->saved_context, size, xxemul_windows_context_all(process->emulator));
-    return status == XXEMUL_STATUS_OK && win_write(process, frame->context, frame->saved_context, size);
+    if (status != XXEMUL_STATUS_OK) return 0;
+    if (frame->saved_mode == XXEMUL_MODE_X86_32 && frame->original_status == XXEMUL_STATUS_ADDRESS_FAULT &&
+        win_seh_x87_fault(frame->code)) {
+        /* The Win32 trap CONTEXT expands the x87 control, status and tag
+         * words to DWORDs. The legacy FNSAVE reserved bits read as ones. */
+        memset(frame->saved_context + 0x1eu, 0, 2u);
+        memset(frame->saved_context + 0x22u, 0, 2u);
+        memset(frame->saved_context + 0x26u, 0, 2u);
+    }
+    return win_write(process, frame->context, frame->saved_context, size);
 }
 
 static int win_seh_record(xxemul_windows *process, win_seh_frame *frame)
@@ -22220,6 +22241,7 @@ int xxemul_windows_try_exception(xxemul_windows *process, const xxemul_x86_state
 {
     uint64_t parameters[2];
     uint32_t code;
+    unsigned parameter_count;
     xxemul_x86_state state;
     xxemul_status dispatch;
     if (!process || !before || process->emulator->arch != XXEMUL_ARCH_X86) return 0;
@@ -22231,6 +22253,8 @@ int xxemul_windows_try_exception(xxemul_windows *process, const xxemul_x86_state
     if (!code && status == XXEMUL_STATUS_BREAKPOINT) code = 0x80000003u;
     if (!code && status == XXEMUL_WINDOWS_SINGLE_STEP_FAULT) code = 0x80000004u;
     if (!code) return 0;
+    /* Win32 reports the x87 denormal-operand trap as invalid operation. */
+    if (code == 0xc000008du && win_word_size(process->emulator) == 4u) code = 0xc0000090u;
     state = *before;
     if (status == XXEMUL_STATUS_ADDRESS_FAULT && process->emulator->x86_rep_partial) {
         state = process->emulator->x86;
@@ -22240,9 +22264,13 @@ int xxemul_windows_try_exception(xxemul_windows *process, const xxemul_x86_state
     else if (code == 0x80000003u && process->emulator->x86.ip > before->ip) state.ip = process->emulator->x86.ip - 1u;
     parameters[0] = process->emulator->fault_access;
     parameters[1] = process->emulator->fault_address_valid ? process->emulator->fault_address : 0u;
+    parameter_count = code == 0xc0000005u || code == 0x80000001u ? 2u : 0u;
+    if (win_seh_x87_fault(code)) {
+        parameters[0] = 0u;
+        parameter_count = 1u;
+    }
     dispatch = win_seh_begin(process, &state, NULL, code, 0u, code == 0x80000003u || code == 0x80000004u || code == 0xc0000095u ? state.ip : before->ip, 0u,
-                             code == 0xc0000005u || code == 0x80000001u ? 2u : 0u,
-                             parameters, status, 1);
+                             parameter_count, parameters, status, 1);
     if (dispatch != XXEMUL_STATUS_OK && dispatch != XXEMUL_STATUS_HALTED) {
         if (process->seh_depth) --process->seh_depth;
         return 0;
@@ -23046,7 +23074,7 @@ static xxemul_status win_thread_create(xxemul_windows *process, const uint64_t *
         process->last_error = 8u;
         return XXEMUL_STATUS_OK;
     }
-    thread->x87_control = 0x37fu;
+    thread->x87_control = XXEMUL_WINDOWS_X87_CONTROL;
     thread->x87_tags = UINT16_C(0xffff);
     thread->x86_mxcsr = 0x1f80u;
     thread->cpu.flags = 0x202u;
@@ -24364,6 +24392,12 @@ int xxemul_windows_ia64_try_step(xxemul_windows *process, xxemul_step_info *info
  * no start-up, unwind or callback state is pending and ip is neither a runtime
  * address nor an API thunk. The clocks are advanced here in that case, and the
  * guest state is untouched. Keep the conditions in step with that function. */
+/* Every 64th instruction runs the child processes. Without one that step is like any other. */
+static inline int win_children_due(const xxemul_windows *process)
+{
+    return process->children_started && ((process->child_tick + 1u) & 63u) == 0u;
+}
+
 /* The part of the test below that no ordinary instruction can change. */
 static inline int win_step_quiet_state(const xxemul_windows *process, int allow_bsearch)
 {
@@ -24382,7 +24416,7 @@ int xxemul_windows_step_quiet(xxemul_windows *process)
     if (!win_step_quiet_state(process, 0)) return 0;
     if (offset >= WIN_RUNTIME_DISPATCH_MIN && offset <= WIN_RUNTIME_DISPATCH_MAX) return 0;
     if (ip == process->process_return || ip == process->thread_return || ip == process->image_base) return 0;
-    if (((process->child_tick + 1u) & 63u) == 0u || win_api_index(process, ip) != SIZE_MAX) return 0;
+    if (win_children_due(process) || win_api_index(process, ip) != SIZE_MAX) return 0;
     ++process->child_tick;
     ++process->tick_clock;
     return 1;
@@ -24397,8 +24431,9 @@ int xxemul_windows_fast_begin(const xxemul_windows *process, xxemul_windows_fast
     if (trace_memory || process == NULL || process->memory_pages == NULL || !win_step_quiet_state(process, 0)) return 0;
     view->pages = process->memory_pages;
     view->span = process->emulator->region_size;
-    /* Every 64th instruction does the periodic work of xxemul_windows_try_step(). */
-    view->budget = 63u - (process->child_tick & 63u);
+    /* Every 64th instruction does the periodic work of xxemul_windows_try_step(),
+     * which is only for child processes. */
+    view->budget = process->children_started ? 63u - (process->child_tick & 63u) : UINT32_MAX;
     return view->budget != 0u;
 }
 
@@ -24481,7 +24516,7 @@ int xxemul_windows_try_crt_return(xxemul_windows *process, xxemul_status *status
     if (e->halted || e->step_trace >= 0 || e->elf_primary || e->linux_process || e->dos_mode || e->dos_hlt_waiting || e->win16 || e->os2 ||
         e->memory_hook || e->debug_traps || (e->x86_debug[5] & 0xffu) || (e->x86.flags & 0x10100u) ||
         !win_step_quiet_state(process, search)) return 0;
-    if (!search && (((process->child_tick + 1u) & 63u) == 0u || ip == process->process_return ||
+    if (!search && (win_children_due(process) || ip == process->process_return ||
                     ip == process->thread_return || ip == process->image_base)) return 0;
 
     /* The normal step checks execute permission even for runtime sentinels.

@@ -18,16 +18,32 @@ static int arm_vector_index(cdisasm_arm_reg_id reg)
 
 static uint64_t arm_vector_lane(const uint8_t *bytes, unsigned offset, unsigned size)
 {
+#if XXEMUL_LITTLE_ENDIAN_HOST
+    switch (size) {
+        case 1u: return bytes[offset];
+        case 2u: { uint16_t value; memcpy(&value, bytes + offset, 2u); return value; }
+        case 4u: { uint32_t value; memcpy(&value, bytes + offset, 4u); return value; }
+        case 8u: { uint64_t value; memcpy(&value, bytes + offset, 8u); return value; }
+        default: break;
+    }
+#endif
     uint64_t value = 0;
-    unsigned i;
-    for (i = 0; i < size; ++i) value |= (uint64_t)bytes[offset + i] << (i * 8u);
+    for (unsigned i = 0; i < size; ++i) value |= (uint64_t)bytes[offset + i] << (i * 8u);
     return value;
 }
 
 static void arm_vector_put(uint8_t *bytes, unsigned offset, unsigned size, uint64_t value)
 {
-    unsigned i;
-    for (i = 0; i < size; ++i) bytes[offset + i] = (uint8_t)(value >> (i * 8u));
+#if XXEMUL_LITTLE_ENDIAN_HOST
+    switch (size) {
+        case 1u: bytes[offset] = (uint8_t)value; return;
+        case 2u: { const uint16_t lane = (uint16_t)value; memcpy(bytes + offset, &lane, 2u); return; }
+        case 4u: { const uint32_t lane = (uint32_t)value; memcpy(bytes + offset, &lane, 4u); return; }
+        case 8u: memcpy(bytes + offset, &value, 8u); return;
+        default: break;
+    }
+#endif
+    for (unsigned i = 0; i < size; ++i) bytes[offset + i] = (uint8_t)(value >> (i * 8u));
 }
 
 static int arm_vector_operand(xxemul *e, const cdisasm_arm_operand *o, uint64_t pc, uint64_t *value)

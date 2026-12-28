@@ -12,6 +12,8 @@ static uint64_t XXEMUL_FLAT_LOOP(xxemul *emulator, XXEMUL_FLAT_VIEW *view, uint6
     uint64_t *const gpr = emulator->x86.gpr;
     uint64_t ip = emulator->x86.ip, done = 0u, repeated = 0u, code_low = 1u, code_high = 0u, code_base = 0u;
     xxemul_x86_block *const blocks = xxemul_x86_blocks(emulator);
+    /* No instruction in a flat block can change the MXCSR control bits. */
+    const int default_mxcsr = xxemul_x86_rounds_to_nearest(emulator);
     xxemul_x86_pending_flags pending;
     pending.kind = XXEMUL_PENDING_NONE;
 
@@ -61,7 +63,116 @@ static uint64_t XXEMUL_FLAT_LOOP(xxemul *emulator, XXEMUL_FLAT_VIEW *view, uint6
 
             switch (fast->kind) {
 #include "xxemul_x86_quick.inc"
+#include "xxemul_x86_quick_sse.inc"
 #include "xxemul_x86_fast_flags.inc"
+#if XXEMUL_FLAT_WIDTH == 4u
+                case XXEMUL_FAST_X87_MOVE:
+                    if (fast->source == 2u && fast + 1 != last && xxemul_x86_fast_x87_register_multiply(emulator, fast)) {
+                        ++fast;
+                        goto x87_next;
+                    }
+                    if (!xxemul_x86_fast_x87_move(emulator, fast)) goto stopped;
+                    goto x87_next;
+                case XXEMUL_FAST_X87_SIMPLE:
+                    if (!xxemul_x87_simple_finite(emulator, (cdisasm_x86_name_id)fast->immediate)) {
+                        if ((emulator->x87_control & 0x3fu) != 0x3fu) goto stopped;
+                        switch (fast->immediate) {
+                            case CDISASM_X86_NAME_FSQRT: case CDISASM_X86_NAME_FRNDINT: case CDISASM_X86_NAME_FSCALE:
+                            case CDISASM_X86_NAME_FPREM: case CDISASM_X86_NAME_FPREM1: case CDISASM_X86_NAME_FXTRACT:
+                                if (xxemul_x87_special_arithmetic(emulator, (cdisasm_x86_name_id)fast->immediate) == XXEMUL_STATUS_OK) break;
+                                goto stopped;
+                            default: goto stopped;
+                        }
+                    }
+                    goto finished;
+                case XXEMUL_FAST_X87_FLAGS:
+                    if (!xxemul_x86_fast_compare_x87(emulator, fast)) goto stopped;
+                    pending.kind = XXEMUL_PENDING_NONE; /* FCOMI replaces the arithmetic flags. */
+                    goto finished;
+                case XXEMUL_FAST_X87_GET_STATUS:
+                    if (fast->immediate == CDISASM_X86_NAME_FSTSW && xxemul_x87_pending_exception(emulator)) goto stopped;
+                    if (fast->memory == XXEMUL_FAST_MEMORY_NONE) {
+                        const uint16_t status = xxemul_x87_status_word(emulator);
+                        xxemul_x86_fast_set_register(&gpr[XXEMUL_X86_RAX], status, 2u, 0u, address_mask);
+                        if (fast->source == 0u && fast + 1 != last) {
+                            ++fast;
+                            if (fast->kind == XXEMUL_FAST_QUICK_TEST_HIGH_CONSTANT) {
+                                result = (status >> 8u) & fast->immediate;
+                                XXEMUL_FAST_PENDING(XXEMUL_PENDING_LOGIC, 0u, 0u, result, 1u);
+                                if (fast + 1 != last && fast[1].kind == XXEMUL_FAST_QUICK_JCC) {
+                                    ++fast;
+                                    if (xxemul_x86_pending_condition(emulator, &pending, fast->condition)) next = fast->immediate & address_mask;
+                                }
+                            } else {
+                                const uint64_t mask = XXEMUL_X86_FAST_STATUS & ~XXEMUL_X86_FLAG_OF;
+                                xxemul_x86_settle_flags(emulator, &pending);
+                                emulator->x86.flags = (emulator->x86.flags & ~mask) | ((status >> 8u) & mask) | 2u;
+                            }
+                        }
+                        goto finished;
+                    }
+                    /* Fall through for the memory form. */
+                case XXEMUL_FAST_X87_GET_CONTROL:
+                case XXEMUL_FAST_X87_SET_CONTROL: {
+                    const int load_control = fast->kind == XXEMUL_FAST_X87_SET_CONTROL;
+                    if ((load_control || fast->immediate == CDISASM_X86_NAME_FSTCW) && xxemul_x87_pending_exception(emulator)) goto stopped;
+                    address = xxemul_x86_quick_address(gpr, fast) & address_mask;
+                    if (fast->segment != XXEMUL_X86_DS) address = xxemul_x86_fast_segment_address(emulator, fast, address);
+                    data = XXEMUL_FLAT_DATA(emulator, view, address, 2u, load_control ? 0x66u : 0x44u);
+                    if (data == NULL) goto stopped;
+                    if (load_control) xxemul_x87_set_control(emulator, (uint16_t)xxemul_x86_fast_load(data, 2u));
+                    else {
+                        xxemul_x86_fast_store(data, fast->kind == XXEMUL_FAST_X87_GET_CONTROL ? emulator->x87_control :
+                                              xxemul_x87_status_word(emulator), 2u);
+                        if (xxemul_x86_block_overlaps(block, here, data, 2u)) last = fast + 1;
+                    }
+                    goto finished;
+                }
+                case XXEMUL_FAST_X87_BINARY:
+                case XXEMUL_FAST_X87_COMPARE:
+                x87_binary:
+                    if (fast->memory != XXEMUL_FAST_MEMORY_NONE) {
+                        address = xxemul_x86_quick_address(gpr, fast) & address_mask;
+                        if (fast->segment != XXEMUL_X86_DS) address = xxemul_x86_fast_segment_address(emulator, fast, address);
+                        data = XXEMUL_FLAT_DATA(emulator, view, address, fast->source_size, 0x66u);
+                        if (data == NULL) goto stopped;
+                    }
+                    if (!xxemul_x86_fast_x87_binary(emulator, fast, data) &&
+                        !xxemul_x86_fast_x87_raw_binary(emulator, fast, data)) goto stopped;
+                x87_next:
+                    /* Account for the first operation before testing the second one's operands. */
+                    if (fast->source != XXEMUL_FAST_NO_REGISTER && fast + 1 != last) {
+                        ++fast;
+                        data = NULL;
+                        goto x87_binary;
+                    }
+                    goto finished;
+                case XXEMUL_FAST_X87_LOAD:
+                case XXEMUL_FAST_X87_STORE: {
+                    const int store = fast->kind == XXEMUL_FAST_X87_STORE;
+                    const uint8_t bytes = store ? size : fast->source_size;
+                    address = xxemul_x86_quick_address(gpr, fast) & address_mask;
+                    if (fast->segment != XXEMUL_X86_DS) address = xxemul_x86_fast_segment_address(emulator, fast, address);
+                    data = XXEMUL_FLAT_DATA(emulator, view, address, bytes, store ? 0x44u : 0x66u);
+                    if (data == NULL) goto stopped;
+                    if (!store && fast->source == 1u && fast + 1 != last) {
+                        const uint64_t second_address = xxemul_x86_quick_address(gpr, fast + 1) & address_mask;
+                        const uint8_t *factor = XXEMUL_FLAT_DATA(emulator, view, second_address, 8u, 0x66u);
+                        if (factor != NULL && xxemul_x86_fast_x87_load_multiply(emulator, data, factor)) {
+                            ++fast;
+                            goto x87_next;
+                        }
+                    }
+                    if (store ? !xxemul_x86_fast_x87_store_normal(emulator, fast, data) :
+                        bytes == 10u || !xxemul_x87_load_finite(emulator, xxemul_x86_fast_load(data, bytes), bytes,
+                                                               fast->immediate == CDISASM_X86_NAME_FILD)) {
+                        if (!xxemul_x86_fast_x87_memory(emulator, fast, data)) goto stopped;
+                    }
+                    if (!store) goto x87_next;
+                    if (xxemul_x86_block_overlaps(block, here, data, bytes)) last = fast + 1;
+                    goto finished;
+                }
+#endif
                 case XXEMUL_FAST_FLAT_STRING: {
                     const unsigned retired = xxemul_x86_fast_flat_string(emulator, view, fast, &pending, address_mask, here, block->compared);
                     if (retired == 0u) goto stopped;

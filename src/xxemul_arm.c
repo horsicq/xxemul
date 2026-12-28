@@ -16,6 +16,14 @@
 #include <stdint.h>
 #include <string.h>
 
+#if defined(_MSC_VER)
+#define XXEMUL_ARM_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define XXEMUL_ARM_NOINLINE __attribute__((noinline))
+#else
+#define XXEMUL_ARM_NOINLINE
+#endif
+
 #define XXEMUL_ARM_FLAG_N (UINT32_C(1) << 31)
 #define XXEMUL_ARM_FLAG_Z (UINT32_C(1) << 30)
 #define XXEMUL_ARM_FLAG_C (UINT32_C(1) << 29)
@@ -1693,6 +1701,15 @@ static xxemul_status xxemul_arm_branch_target(xxemul *emulator, const cdisasm_ar
 #include "xxemul_arm_fp.h"
 #include "xxemul_arm_vfp.h"
 
+static int xxemul_arm64_vector_immediate(xxemul *e, uint32_t word)
+{
+    const arm_vec_op op = arm_vec_a64_immediate(word);
+    if (!op.kind) return 0;
+    arm_vec_immediate(e->arm.v[op.d], op.immediate, op.aux, op.flags & ARM_VEC_QUAD ? 16u : 8u);
+    if (!(op.flags & ARM_VEC_QUAD)) memset(e->arm.v[op.d] + 8u, 0, 8u);
+    return 1;
+}
+
 static int xxemul_arm_writes_pc(const cdisasm_arm_instruction *instruction)
 {
     unsigned i;
@@ -1728,12 +1745,23 @@ xxemul_status xxemul_arm_step(xxemul *emulator, xxemul_step_info *info)
     status = xxemul_arm_decode_current(emulator, &instruction);
     emulator->x86_fetching = 0;
     if (status == XXEMUL_STATUS_DECODE_ERROR && emulator->mode == XXEMUL_MODE_ARM_A64) {
-        /* The decoder lacks LD1R to LD4R with post-index, which the interpreter
-         * knows. Nothing else that it rejects may get there. */
+        /* The raw decoder also knows the FP by-element forms and the
+         * post-indexed LD1R to LD4R forms missing from the disassembler. */
         xxemul_status vector_status = XXEMUL_STATUS_OK;
         uint8_t bytes[4];
-        if (xxemul_read_memory(emulator, current_pc, bytes, 4u) == XXEMUL_STATUS_OK && (bytes[3] & 0xbfu) == 0x0du && (bytes[2] & 0xc0u) == 0xc0u &&
-            (bytes[1] & 0xd0u) == 0xc0u && xxemul_arm_fp(emulator, current_pc, &vector_status)) {
+        int handled = 0;
+        if (xxemul_read_memory(emulator, current_pc, bytes, 4u) == XXEMUL_STATUS_OK) {
+            const uint32_t word = (uint32_t)arm_vector_lane(bytes, 0, 4);
+            if (fp_element_decode(word).kind || arm_vec_a64_immediate(word).kind) {
+#if XXEMUL_ENABLE_WINDOWS
+                if (emulator->windows && emulator->in_step && !xxemul_windows_memory_access(emulator->windows, current_pc, 4u, 8u, 1))
+                    return XXEMUL_STATUS_ADDRESS_FAULT;
+#endif
+                handled = xxemul_arm64_vector_immediate(emulator, word) || fp_element_step(emulator, word);
+            } else if ((bytes[3] & 0xbfu) == 0x0du && (bytes[2] & 0xc0u) == 0xc0u && (bytes[1] & 0xd0u) == 0xc0u)
+                handled = xxemul_arm_fp(emulator, current_pc, &vector_status);
+        }
+        if (handled) {
             if (vector_status == XXEMUL_STATUS_OK) emulator->arm.pc = current_pc + 4u;
             if (info != NULL) {
                 info->address = current_pc;
@@ -1785,6 +1813,10 @@ xxemul_status xxemul_arm_step(xxemul *emulator, xxemul_step_info *info)
         /* The same for A32 and T32, and their thread pointers. */
     } else if (emulator->mode == XXEMUL_MODE_ARM_A64 && xxemul_arm_auth_execute(emulator, &instruction, current_pc, &status)) {
         /* Pointer authentication uses the same decoded instruction as tracing. */
+    } else if (emulator->mode == XXEMUL_MODE_ARM_A64 &&
+               (xxemul_arm64_vector_immediate(emulator, (uint32_t)instruction.raw_instruction) ||
+                fp_element_step(emulator, (uint32_t)instruction.raw_instruction))) {
+        status = XXEMUL_STATUS_OK;
     } else if (emulator->mode == XXEMUL_MODE_ARM_A64 && xxemul_arm_simd(emulator, &instruction, current_pc, &status)) {
         /* Vector and floating-point instructions share the normal step accounting. */
     } else switch (instruction.name_id) {

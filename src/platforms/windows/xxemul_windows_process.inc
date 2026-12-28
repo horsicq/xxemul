@@ -433,6 +433,7 @@ static xxemul_status win_start_guest_process(xxemul_windows *process, const uint
     }
     xxemul_set_output_callback(emulator,win_child_output,process);
     child=&process->children[slot];memset(child,0,sizeof(*child));
+    process->children_started=1u;
     child->active=1u;child->emulator=emulator;child->suspended=(flags&4u)!=0u;
     child_process->threads[0].suspended=child->suspended;
     child->process_id=++process->process_tree->next_id;child->thread_id=++process->process_tree->next_id;

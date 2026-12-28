@@ -4,7 +4,7 @@
  * Operand preparation and the less common cases of the flat loop. Keep this
  * out of the quick dispatch so the latter has fewer live values. */
 
-static XXEMUL_ALWAYS_INLINE int XXEMUL_FLAT_OTHER(xxemul *emulator, XXEMUL_FLAT_VIEW *view, const xxemul_x86_fast_operation *fast,
+static XXEMUL_FAST_OUT_OF_LINE int XXEMUL_FLAT_OTHER(xxemul *emulator, XXEMUL_FLAT_VIEW *view, const xxemul_x86_fast_operation *fast,
                                 xxemul_x86_pending_flags *deferred, uint64_t address_mask, uint8_t width, uint64_t *next, uint8_t **written)
 {
     uint64_t *const gpr = emulator->x86.gpr;
@@ -210,16 +210,6 @@ static XXEMUL_ALWAYS_INLINE int XXEMUL_FLAT_OTHER(xxemul *emulator, XXEMUL_FLAT_
             right = (right & UINT64_C(0x3333333333333333)) + (right >> 2u & UINT64_C(0x3333333333333333));
             result = ((right + (right >> 4u)) & UINT64_C(0x0f0f0f0f0f0f0f0f)) * UINT64_C(0x0101010101010101) >> 56u;
             break;
-        case XXEMUL_FAST_X87:
-            if (!xxemul_x86_fast_execute_x87(emulator, fast, data, right)) goto stopped;
-            goto finished;
-        case XXEMUL_FAST_X87_FLAGS:
-            if (!xxemul_x86_fast_compare_x87(emulator, fast)) goto stopped;
-            pending.kind = XXEMUL_PENDING_NONE; /* FCOMI replaces all deferred status flags. */
-            goto finished;
-        case XXEMUL_FAST_X87_GET_STATUS: result = xxemul_x87_status_word(emulator); break;
-        case XXEMUL_FAST_X87_GET_CONTROL: result = emulator->x87_control; break;
-        case XXEMUL_FAST_X87_SET_CONTROL: emulator->x87_control = (uint16_t)right; goto finished;
         case XXEMUL_FAST_MMX_MOVE:
         case XXEMUL_FAST_MMX_LOAD:
         case XXEMUL_FAST_MMX_STORE:
@@ -234,7 +224,10 @@ static XXEMUL_ALWAYS_INLINE int XXEMUL_FLAT_OTHER(xxemul *emulator, XXEMUL_FLAT_
             if (!xxemul_x86_fast_execute_mmx(emulator, fast, data, right, &result)) goto finished;
             break;
         default:
-            if (fast->kind < XXEMUL_FAST_XMM_LOAD_ALL) goto stopped;
+            if (fast->kind < XXEMUL_FAST_XMM_LOAD_ALL || fast->kind > XXEMUL_FAST_XMM_SQRT) goto stopped;
+            if ((fast->kind >= XXEMUL_FAST_XMM_SCALAR_SINGLE && !xxemul_x86_rounds_to_nearest(emulator)) ||
+                (fast->kind == XXEMUL_FAST_XMM_PACKED && xxemul_x86_xmm_packed_float(fast->address_size) &&
+                 !xxemul_x86_rounds_to_nearest(emulator))) goto stopped;
             if (data != NULL && (address & 15u) != 0u && xxemul_x86_fast_xmm_needs_alignment(fast)) goto stopped;
             if (fast->kind == XXEMUL_FAST_XMM_FLAGS_SINGLE || fast->kind == XXEMUL_FAST_XMM_FLAGS_DOUBLE) pending.kind = XXEMUL_PENDING_NONE;
             if (!xxemul_x86_fast_execute_xmm(emulator, fast, data, right, &result)) goto finished;

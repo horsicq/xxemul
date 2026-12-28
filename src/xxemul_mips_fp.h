@@ -8,6 +8,16 @@
 #define XXEMUL_MIPS_FP_H
 #include <math.h>
 
+/* Keep the arithmetic out of the integer loop and use the same compiled
+ * operations in both paths, including the host's choice of NaN operand. */
+#if defined(_MSC_VER)
+#define MIPS_FP_OUT_OF_LINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define MIPS_FP_OUT_OF_LINE __attribute__((noinline))
+#else
+#define MIPS_FP_OUT_OF_LINE
+#endif
+
 static uint64_t mips_fp_pair(const xxemul *e, unsigned f)
 {
     return (uint64_t)e->mips_fpr[f | 1u] << 32 | e->mips_fpr[f & 30u];
@@ -45,7 +55,7 @@ static uint32_t mips_fp_word(double value)
     return value >= -2147483648.0 && value < 2147483648.0 ? (uint32_t)(int32_t)value : 0x7fffffffu;
 }
 /* COP1 but its branches; 0 when it is not described. */
-static int mips_fp_cop1(xxemul *e, uint32_t w, uint32_t *general)
+static MIPS_FP_OUT_OF_LINE int mips_fp_cop1(xxemul *e, uint32_t w, uint32_t *general)
 {
     const unsigned form = w >> 21 & 31u, ft = w >> 16 & 31u, fs = w >> 11 & 31u, fd = w >> 6 & 31u, fn = w & 63u;
     const int wide = form == 17u;
@@ -123,7 +133,7 @@ static int mips_fp_cop1(xxemul *e, uint32_t w, uint32_t *general)
     }
 }
 /* COP1X: indexed memory is the caller's; 1 done, 0 not described. */
-static int mips_fp_multiply_add(xxemul *e, uint32_t w)
+static MIPS_FP_OUT_OF_LINE int mips_fp_multiply_add(xxemul *e, uint32_t w)
 {
     const unsigned fr = w >> 21 & 31u, ft = w >> 16 & 31u, fs = w >> 11 & 31u, fd = w >> 6 & 31u, kind = w >> 3 & 7u, form = w & 7u;
     const int wide = form == 1u;
@@ -138,4 +148,5 @@ static int mips_fp_multiply_add(xxemul *e, uint32_t w)
     }
     return 1;
 }
+#undef MIPS_FP_OUT_OF_LINE
 #endif

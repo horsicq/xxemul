@@ -4,9 +4,7 @@
 #ifndef XXEMUL_PACKED128_H
 #define XXEMUL_PACKED128_H
 
-/* Two-operand packed operations on guest byte arrays. Integer operations
- * have a portable implementation. Packed floating point still requires a
- * vector backend, which xxemul_packed128_available() checks. */
+/* Two-operand packed operations on guest register byte arrays. */
 #include <stdint.h>
 #include <string.h>
 #include "platforms/xxemul_packed128_platform.h"
@@ -118,21 +116,14 @@ static inline unsigned xxemul_packed64_byte_signs(const uint8_t *source)
 #endif
 }
 
-static inline int xxemul_packed128_available(void)
-{
-#if defined(XXEMUL_PACKED128_SSE2)
-    return 1;
-#else
-    return 0;
-#endif
-}
-
 static inline void xxemul_packed128_binary(unsigned operation, uint8_t destination[16], const uint8_t source[16])
 {
 #if defined(XXEMUL_PACKED128_SSE2)
     xxemul_packed128_binary_sse2(operation, destination, source);
 #else
-    xxemul_packed_binary_portable(operation, destination, source, 16u);
+    if (operation >= XXEMUL_PACKED128_ADDPS && operation <= XXEMUL_PACKED128_MINPD)
+        xxemul_packed_float_portable(operation, destination, source);
+    else xxemul_packed_binary_portable(operation, destination, source, 16u);
 #endif
 }
 

@@ -759,7 +759,7 @@ XXEMUL_API xxemul_status xxemul_console_set_mode(xxemul *emulator, xxemul_consol
 XXEMUL_API xxemul_status xxemul_console_push_key(xxemul *emulator, uint8_t ascii, uint8_t scan_code);
 /** 0: takes no console keys, 1: takes nothing else, 2: may also open windows. */
 XXEMUL_API int xxemul_console_program(const xxemul *emulator);
-/** Whether the terminal of the guest itself makes signals of Ctrl+C and Ctrl+Z (Linux programs). */
+/** Whether the terminal of the guest itself makes signals of Ctrl+C and Ctrl+Z (Linux and BSD programs). */
 XXEMUL_API int xxemul_console_signals(const xxemul *emulator);
 XXEMUL_API xxemul_status xxemul_windows_set_registry_file(xxemul *emulator, const char *path);
 /* Mount a FAT12/16/32 disk image as drive `drive` (A..Z) with file-level access. */

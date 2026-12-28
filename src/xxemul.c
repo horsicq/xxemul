@@ -1,6 +1,7 @@
 /* Copyright (c) 2026 hors<horsicq@gmail.com> */
 
 #include "xxemul_internal.h"
+#include "xxemul_x86_x87_env.h"
 #include "platforms/windows/xxemul_windows.h"
 #include "platforms/linux/xxemul_linux.h"
 #include "platforms/amigaos/xxemul_amigaos.h"
@@ -162,6 +163,7 @@ static xxemul *xxemul_allocate_cpu(xxemul_arch arch, xxemul_mode mode, cdisasm_c
     emulator->text_attribute = 7u;
     emulator->x87_control = 0x037fu;
     emulator->x87_tags = UINT16_C(0xffff);
+    xxemul_x87_check_env_layout(emulator);
     emulator->x86_mxcsr = UINT32_C(0x1f80);
     emulator->x86_debug[4] = UINT32_C(0xffff0ff0);
     emulator->x86_debug[5] = UINT32_C(0x400);

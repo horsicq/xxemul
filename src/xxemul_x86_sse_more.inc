@@ -60,7 +60,7 @@ static int sse_packed(unsigned name, const uint8_t *a, const uint8_t *b, unsigne
         case CDISASM_X86_NAME_PMULHW: LANES(2u, 1, (x * y) >> 16);
         case CDISASM_X86_NAME_PMULHUW: LANES(2u, 0, (x * y) >> 16);
         case CDISASM_X86_NAME_PMULHRSW: LANES(2u, 1, (((x * y) >> 14) + 1) >> 1);
-        case CDISASM_X86_NAME_PMULLD: LANES(4u, 1, (int64_t)(uint32_t)x * (int64_t)(uint32_t)y & UINT32_MAX);
+        case CDISASM_X86_NAME_PMULLD: LANES(4u, 1, (uint32_t)x * (uint32_t)y);
         case CDISASM_X86_NAME_PAVGB: LANES(1u, 0, (x + y + 1) >> 1);
         case CDISASM_X86_NAME_PAVGW: LANES(2u, 0, (x + y + 1) >> 1);
         case CDISASM_X86_NAME_PMINUB: LANES(1u, 0, x < y ? x : y);
@@ -340,25 +340,30 @@ static xxemul_status xxemul_x86_sse_more(xxemul *e, const cdisasm_x86_instructio
         case CDISASM_X86_NAME_PMOVSXWD: case CDISASM_X86_NAME_PMOVSXWQ: case CDISASM_X86_NAME_PMOVSXDQ:
         case CDISASM_X86_NAME_PMOVZXBW: case CDISASM_X86_NAME_PMOVZXBD: case CDISASM_X86_NAME_PMOVZXBQ:
         case CDISASM_X86_NAME_PMOVZXWD: case CDISASM_X86_NAME_PMOVZXWQ: case CDISASM_X86_NAME_PMOVZXDQ: {
+            const unsigned operation = (unsigned)xxemul_x86_xmm_widen_operation(name);
+            const unsigned bytes = xxemul_x86_xmm_widen_bytes[operation];
+            if (x == NULL) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (src->type == CDISASM_OPERAND_REGISTER) memcpy(b, e->x86.xmm[(src->reg - CDISASM_X86_REG_XMM0) & 15u], bytes);
+            else {
+                status = xxemul_x86_effective_address(e, insn, src, next_ip, &value);
+                if (status == XXEMUL_STATUS_OK) status = xxemul_x86_guest_memory(e, value, b, bytes, 0);
+                if (status != XXEMUL_STATUS_OK) return status;
+            }
+#if XXEMUL_LITTLE_ENDIAN_HOST
+            xxemul_x86_xmm_widen(x, b, operation);
+#else
             const int is_signed = name == CDISASM_X86_NAME_PMOVSXBW || name == CDISASM_X86_NAME_PMOVSXBD || name == CDISASM_X86_NAME_PMOVSXBQ ||
                                   name == CDISASM_X86_NAME_PMOVSXWD || name == CDISASM_X86_NAME_PMOVSXWQ || name == CDISASM_X86_NAME_PMOVSXDQ;
             const unsigned from = name == CDISASM_X86_NAME_PMOVSXDQ || name == CDISASM_X86_NAME_PMOVZXDQ ? 4u :
                                   name == CDISASM_X86_NAME_PMOVSXWD || name == CDISASM_X86_NAME_PMOVSXWQ || name == CDISASM_X86_NAME_PMOVZXWD || name == CDISASM_X86_NAME_PMOVZXWQ ? 2u : 1u;
             const unsigned to = name == CDISASM_X86_NAME_PMOVSXBW || name == CDISASM_X86_NAME_PMOVZXBW ? 2u :
                                 name == CDISASM_X86_NAME_PMOVSXBD || name == CDISASM_X86_NAME_PMOVZXBD || name == CDISASM_X86_NAME_PMOVSXWD || name == CDISASM_X86_NAME_PMOVZXWD ? 4u : 8u;
-            if (x == NULL) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            memset(b, 0, sizeof(b));
-            if (src->type == CDISASM_OPERAND_REGISTER) memcpy(b, e->x86.xmm[(src->reg - CDISASM_X86_REG_XMM0) & 15u], 8u);
-            else {
-                status = xxemul_x86_effective_address(e, insn, src, next_ip, &value);
-                if (status == XXEMUL_STATUS_OK) status = xxemul_x86_guest_memory(e, value, b, 16u / to * from, 0);
-                if (status != XXEMUL_STATUS_OK) return status;
-            }
             for (i = 0; i < 16u / to; ++i) {
                 const int64_t v = from == 4u && !is_signed ? (int64_t)(uint32_t)sse_get(b, i, 4u, 1) : sse_get(b, i, from, is_signed);
                 memcpy(r + i * to, &v, to);
             }
             memcpy(x, r, 16u);
+#endif
             return XXEMUL_STATUS_OK;
         }
         case CDISASM_X86_NAME_LDDQU:
@@ -408,7 +413,8 @@ static xxemul_status xxemul_x86_sse_more(xxemul *e, const cdisasm_x86_instructio
                 for (i = 0; i < 2u; ++i) memcpy(r + i * 8u, (imm >> i & 1u ? b : a) + i * 8u, 8u);
                 break;
             case CDISASM_X86_NAME_PBLENDVB: /* the mask is XMM0 */
-                for (i = 0; i < 16u; ++i) r[i] = e->x86.xmm[0][i] & 0x80u ? b[i] : a[i];
+                memcpy(r, a, sizeof(r));
+                xxemul_x86_xmm_blend_bytes(r, b, e->x86.xmm[0]);
                 break;
             case CDISASM_X86_NAME_BLENDVPS:
                 for (i = 0; i < 16u; ++i) r[i] = e->x86.xmm[0][i | 3u] & 0x80u ? b[i] : a[i];

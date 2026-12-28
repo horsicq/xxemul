@@ -415,14 +415,14 @@ static uint64_t netbsd_semaphore(xxemul_linux_process *process, uint32_t number,
 
 /* ---- waiting for files ---------------------------------------------------- */
 
-static int tux_typed(xxemul_linux_process *process);
+static int bsd_typed(xxemul_linux_process *process);
 
 static int netbsd_file_ready(xxemul_linux_process *process, int fd, int writing)
 {
     const linux_file *file = linux_fd(process, fd);
     freebsd_event event;
     uint64_t data;
-    if (file == NULL && process->tux && !writing && linux_stdio(process, fd) == 0 && xxemul_console_interactive(process->emulator)) return tux_typed(process);
+    if (file == NULL && !writing && linux_stdio(process, fd) == 0 && BSD_AT_TERMINAL(process)) return bsd_typed(process);
     if (file == NULL) return linux_stdio(process, fd) >= 0; /* reading the console waits for the keys itself */
     if (file->kqueue) return !writing && freebsd_kq_ready(process, process->fd_table[fd]);
     if (file->pipe > 1) return bsd_pipe_ready(process, file, writing, &data);
@@ -905,10 +905,7 @@ static uint64_t netbsd_dispatch(xxemul_linux_process *process, uint32_t number)
             return value;
         case 49: return args[1] < 5u ? linux_error(34) : linux_guest_write(process, args[0], "user", 5u) ? 0 : linux_error(LINUX_EFAULT); /* __getlogin */
         case 54:
-            if (args[1] == UINT32_C(0x40047477) || args[1] == UINT32_C(0x80047476)) { /* TIOCGPGRP, TIOCSPGRP */
-                if (linux_stdio(process, fd) < 0 || !xxemul_console_interactive(cpu)) return linux_error(LINUX_ENOTTY);
-                return bsd_foreground(process, (args[1] >> 31) != 0, args[2]);
-            }
+            if (bsd_is_foreground(args[1])) return bsd_foreground_ioctl(process, fd, args[1], args[2]);
             return freebsd_ioctl(process, fd, args[1], args[2]);
         case 59: return netbsd_execve(process, args[0], args[1], args[2]);
         case 73: return linux_munmap(process, args[0], args[1]);

@@ -136,6 +136,16 @@ static inline void xxemul_packed_binary_portable(unsigned operation, uint8_t *de
         case XXEMUL_PACKED128_PSRAW: case XXEMUL_PACKED128_PSRAD:
             xxemul_packed_shift(operation, dest, size, xxemul_packed_get(src, 8u));
             return;
+        case XXEMUL_PACKED128_UNPCKLPS: case XXEMUL_PACKED128_UNPCKHPS:
+        case XXEMUL_PACKED128_UNPCKLPD: case XXEMUL_PACKED128_UNPCKHPD: {
+            const unsigned width = operation <= XXEMUL_PACKED128_UNPCKHPS ? 4u : 8u;
+            const unsigned start = ((operation - XXEMUL_PACKED128_UNPCKLPS) & 1u) * 8u;
+            for (unsigned i = 0u; i < 8u; i += width) {
+                memcpy(result + i * 2u, dest + start + i, width);
+                memcpy(result + i * 2u + width, src + start + i, width);
+            }
+            break;
+        }
         case XXEMUL_PACKED128_PUNPCKLBW: case XXEMUL_PACKED128_PUNPCKLWD:
         case XXEMUL_PACKED128_PUNPCKLDQ: case XXEMUL_PACKED128_PUNPCKLQDQ:
         case XXEMUL_PACKED128_PUNPCKHBW: case XXEMUL_PACKED128_PUNPCKHWD:
@@ -165,6 +175,37 @@ static inline void xxemul_packed_binary_portable(unsigned operation, uint8_t *de
         default: return;
     }
     memcpy(dest, result, size);
+}
+
+/* Use native floating values, as in the general interpreter. The block
+ * translator leaves these instructions to step on big-endian hosts. */
+static inline void xxemul_packed_float_portable(unsigned operation, uint8_t *destination, const uint8_t *source)
+{
+#define FLOAT_LANES(type, expression) \
+    { \
+        type left[16u / sizeof(type)], right[16u / sizeof(type)]; \
+        memcpy(left, destination, 16u); \
+        memcpy(right, source, 16u); \
+        for (unsigned i = 0u; i < 16u / sizeof(type); ++i) left[i] = (expression); \
+        memcpy(destination, left, 16u); \
+    } \
+    break
+    switch (operation) {
+        case XXEMUL_PACKED128_ADDPS: FLOAT_LANES(float, left[i] + right[i]);
+        case XXEMUL_PACKED128_ADDPD: FLOAT_LANES(double, left[i] + right[i]);
+        case XXEMUL_PACKED128_SUBPS: FLOAT_LANES(float, left[i] - right[i]);
+        case XXEMUL_PACKED128_SUBPD: FLOAT_LANES(double, left[i] - right[i]);
+        case XXEMUL_PACKED128_MULPS: FLOAT_LANES(float, left[i] * right[i]);
+        case XXEMUL_PACKED128_MULPD: FLOAT_LANES(double, left[i] * right[i]);
+        case XXEMUL_PACKED128_DIVPS: FLOAT_LANES(float, left[i] / right[i]);
+        case XXEMUL_PACKED128_DIVPD: FLOAT_LANES(double, left[i] / right[i]);
+        case XXEMUL_PACKED128_MINPS: FLOAT_LANES(float, left[i] < right[i] ? left[i] : right[i]);
+        case XXEMUL_PACKED128_MINPD: FLOAT_LANES(double, left[i] < right[i] ? left[i] : right[i]);
+        case XXEMUL_PACKED128_MAXPS: FLOAT_LANES(float, left[i] > right[i] ? left[i] : right[i]);
+        case XXEMUL_PACKED128_MAXPD: FLOAT_LANES(double, left[i] > right[i] ? left[i] : right[i]);
+        default: break;
+    }
+#undef FLOAT_LANES
 }
 
 #endif /* XXEMUL_PACKED128_PORTABLE_H */

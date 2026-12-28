@@ -27,13 +27,12 @@ xxemul_status xxemul_windows_context_restore(xxemul *emulator, const uint8_t *by
 /* FXSAVE-compatible region, used by CONTEXT and native FX instructions. */
 xxemul_status xxemul_windows_fxsave(const xxemul *emulator, uint8_t bytes[512]);
 xxemul_status xxemul_windows_fxrstor(xxemul *emulator, const uint8_t bytes[512]);
-/* Canonical physical bits are shared with MMX. Legacy images retain all
- * eight logical register payloads and full tags; untracked IP/DP/opcode
- * fields remain a fail-closed restriction. Numeric arithmetic separately
- * requires the inherited exactly represented contiguous-stack subset. */
+/* Canonical physical bits are shared with MMX. Legacy images retain the
+ * full environment and all eight logical register payloads. */
 uint16_t xxemul_x87_saved_tags(const xxemul *emulator);
-xxemul_status xxemul_x87_prepare_numeric(xxemul *emulator);
-void xxemul_x87_commit_numeric(xxemul *emulator);
+void xxemul_x87_environment_save(const xxemul *emulator, uint8_t *bytes, size_t size, uint64_t ip, uint16_t previous_opcode, unsigned distance);
+#define XXEMUL_WINDOWS_X87_CONTROL 0x027fu
+void xxemul_x87_environment_restore(xxemul *emulator, const uint8_t *bytes, size_t size);
 xxemul_status xxemul_x87_legacy_save(const xxemul *emulator, uint8_t *bytes, size_t size);
 xxemul_status xxemul_x87_legacy_restore(xxemul *emulator, const uint8_t *bytes, size_t size);
 

@@ -240,7 +240,7 @@ static int xxemul_x86_fast_dos_code(const xxemul *emulator, xxemul_x86_dos_fast_
 }
 
 /* Whether a shift or a rotation comes to nothing; then it does not write either. */
-static int xxemul_x86_fast_shifts_nothing(uint8_t kind, uint64_t count, uint8_t size)
+static int xxemul_x86_fast_shifts_nothing(uint16_t kind, uint64_t count, uint8_t size)
 {
     count &= 31u;
     switch (kind) {

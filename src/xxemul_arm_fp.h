@@ -57,9 +57,14 @@ static double fp_binary(unsigned op, double x, double y, unsigned size)
 }
 static uint64_t fp_to_integer(double x, unsigned bits, int is_signed, unsigned mode)
 {
-    x = mode == 0 ? nearbyint(x) : mode == 1 ? ceil(x) : mode == 2 ? floor(x) : mode == 4 ? (x < 0 ? ceil(x - 0.5) : floor(x + 0.5)) : trunc(x);
+    /* A C cast already truncates. The saturation checks can use the
+     * unrounded input for that mode, including values just below `low`. */
+    if (mode != 3)
+        x = mode == 0 ? nearbyint(x) : mode == 1 ? ceil(x) : mode == 2 ? floor(x) : mode == 4 ? (x < 0 ? ceil(x - 0.5) : floor(x + 0.5)) : trunc(x);
     if (x != x) return 0;
-    const double top = ldexp(1.0, (int)(is_signed ? bits - 1 : bits)), low = is_signed ? -top : 0;
+    const double top = bits == 32 ? (is_signed ? 2147483648.0 : 4294967296.0)
+                                  : (is_signed ? 9223372036854775808.0 : 18446744073709551616.0);
+    const double low = is_signed ? -top : 0;
     if (x >= top) return is_signed ? (UINT64_C(1) << (bits - 1)) - 1 : bits == 64 ? UINT64_MAX : (UINT64_C(1) << bits) - 1;
     if (x <= low) return is_signed ? (bits == 64 ? UINT64_C(1) << 63 : UINT64_C(0x80000000)) : 0;
     return is_signed ? (uint64_t)(int64_t)x & (bits == 64 ? UINT64_MAX : UINT32_MAX) : (uint64_t)x;
@@ -67,13 +72,27 @@ static uint64_t fp_to_integer(double x, unsigned bits, int is_signed, unsigned m
 static void fp_from_integer(uint8_t *v, unsigned i, unsigned size, uint64_t value, int is_signed, unsigned fraction)
 {
     if (size == 4) {
-        const float f = ldexpf(is_signed ? (float)(int64_t)value : (float)value, -(int)fraction);
+        float f = is_signed ? (float)(int64_t)value : (float)value;
+        if (fraction) f = ldexpf(f, -(int)fraction);
         memcpy(v + i * 4, &f, 4);
-    } else fp_put(v, i, 8, ldexp(is_signed ? (double)(int64_t)value : (double)value, -(int)fraction));
+    } else {
+        double d = is_signed ? (double)(int64_t)value : (double)value;
+        if (fraction) d = ldexp(d, -(int)fraction);
+        fp_put(v, i, 8, d);
+    }
+}
+static uint32_t fp_nzcv(double x, double y)
+{
+    return x != x || y != y ? UINT32_C(0x30000000) : x == y ? UINT32_C(0x60000000)
+                                          : x < y ? UINT32_C(0x80000000) : UINT32_C(0x20000000);
 }
 static void fp_flags(xxemul *e, double x, double y)
 {
-    e->arm.pstate = (e->arm.pstate & UINT32_C(0x0fffffff)) | (x != x || y != y ? UINT32_C(0x30000000) : x == y ? UINT32_C(0x60000000) : x < y ? UINT32_C(0x80000000) : UINT32_C(0x20000000));
+    e->arm.pstate = (e->arm.pstate & UINT32_C(0x0fffffff)) | fp_nzcv(x, y);
+}
+static double fp_sqrt(double x, unsigned size)
+{
+    return x < 0 ? (double)NAN : size == 4 ? (double)sqrtf((float)x) : sqrt(x);
 }
 static uint64_t fp_constant(unsigned v, unsigned size)
 {
@@ -86,81 +105,264 @@ static uint64_t fp_lane(const uint8_t *v, unsigned i, unsigned size, int is_sign
     const uint64_t value = arm_vector_lane(v, i * size, size);
     return is_signed ? (uint64_t)xxemul_sign_extend(value, (uint8_t)size) : value;
 }
+
+enum { FP_ELEMENT_MUL = 1, FP_ELEMENT_MLA, FP_ELEMENT_MLS, FP_ELEMENT_MULX };
+typedef struct fp_element_operation {
+    uint8_t kind, d, n, m, size, index, count;
+} fp_element_operation;
+
+static fp_element_operation fp_element_decode(uint32_t w)
+{
+    const unsigned scalar = (w >> 28) & 1;
+    const unsigned q = (w >> 30) & 1, u = (w >> 29) & 1;
+    const unsigned wide = (w >> 22) & 1, l = (w >> 21) & 1, h = (w >> 11) & 1;
+    const unsigned opcode = (w >> 12) & 15;
+    fp_element_operation op = {0};
+    /* H:L names the S lane. D uses H alone and requires L to be zero.
+     * The vector D arrangement requires Q, as does the scalar encoding. */
+    if ((w & 0x8f800400u) != 0x0f800000u || (scalar && !q) || (wide && (!q || l))) return op;
+    if (opcode == 9) op.kind = u ? FP_ELEMENT_MULX : FP_ELEMENT_MUL;
+    else if (!u && opcode == 1) op.kind = FP_ELEMENT_MLA;
+    else if (!u && opcode == 5) op.kind = FP_ELEMENT_MLS;
+    else return op;
+    op.d = (uint8_t)(w & 31);
+    op.n = (uint8_t)(w >> 5 & 31);
+    op.m = (uint8_t)(w >> 16 & 31);
+    op.size = wide ? 8 : 4;
+    op.index = (uint8_t)(wide ? h : h * 2 + l);
+    op.count = (uint8_t)(scalar ? 1 : (q ? 16 : 8) / op.size);
+    return op;
+}
+
+static inline double fp_element_get(const uint8_t *v, unsigned index, unsigned size)
+{
+#if XXEMUL_LITTLE_ENDIAN_HOST
+    return fp_get(v, index, size);
+#else
+    const uint64_t bits = arm_vector_lane(v, index * size, size);
+    if (size == 4) {
+        const uint32_t word = (uint32_t)bits;
+        float f;
+        memcpy(&f, &word, 4);
+        return f;
+    }
+    double d;
+    memcpy(&d, &bits, 8);
+    return d;
+#endif
+}
+
+static inline void fp_element_put(uint8_t *v, unsigned index, unsigned size, double value)
+{
+#if XXEMUL_LITTLE_ENDIAN_HOST
+    fp_put(v, index, size, value);
+#else
+    uint64_t bits;
+    if (size == 4) {
+        const float single = (float)value;
+        uint32_t word;
+        memcpy(&word, &single, 4);
+        bits = word;
+    } else memcpy(&bits, &value, 8);
+    arm_vector_put(v, index * size, size, bits);
+#endif
+}
+
+static void fp_element_execute(xxemul *e, unsigned op, unsigned d, unsigned n, unsigned m,
+                               unsigned size, unsigned index, unsigned count)
+{
+    uint8_t out[16] = {0};
+    const double y = fp_element_get(e->arm.v[m], index, size);
+    for (unsigned i = 0; i < count; ++i) {
+        const double x = fp_element_get(e->arm.v[n], i, size);
+        double result;
+        if (op == FP_ELEMENT_MLA || op == FP_ELEMENT_MLS)
+            result = fp_fused(op == FP_ELEMENT_MLS ? -x : x, y, fp_element_get(e->arm.v[d], i, size), size);
+        else if (op == FP_ELEMENT_MULX && ((x == 0.0 && isinf(y)) || (y == 0.0 && isinf(x))))
+            result = !!signbit(x) == !!signbit(y) ? 2.0 : -2.0;
+        else result = fp_binary(0, x, y, size);
+        fp_element_put(out, i, size, result);
+    }
+    memcpy(e->arm.v[d], out, sizeof(out));
+}
+
+static int fp_element_step(xxemul *e, uint32_t w)
+{
+    const fp_element_operation op = fp_element_decode(w);
+    if (!op.kind) return 0;
+    fp_element_execute(e, op.kind, op.d, op.n, op.m, op.size, op.index, op.count);
+    return 1;
+}
+
+enum {
+    FP_SCALAR_NONE, FP_SCALAR_FUSED, FP_SCALAR_BINARY, FP_SCALAR_COMPARE,
+    FP_SCALAR_MOVE, FP_SCALAR_ABS, FP_SCALAR_NEG, FP_SCALAR_SQRT,
+    FP_SCALAR_WIDTH, FP_SCALAR_FROM_INT, FP_SCALAR_TO_INT,
+    FP_SCALAR_READ, FP_SCALAR_WRITE, FP_SCALAR_IMMEDIATE
+};
+enum { FP_SCALAR_SIGNED = 1, FP_SCALAR_WIDE = 2, FP_SCALAR_ZERO = 1 };
+typedef struct fp_scalar_operation {
+    uint8_t kind, size, control, argument;
+} fp_scalar_operation;
+
+static fp_scalar_operation fp_scalar_decode(uint32_t w)
+{
+    fp_scalar_operation op = {0};
+    op.size = w >> 22 & 1 ? 8 : 4;
+    if (w & 0x00800000u) return op;
+    if ((w & 0x7f000000u) == 0x1f000000u) {
+        op.kind = FP_SCALAR_FUSED;
+        op.argument = (uint8_t)(w >> 10 & 31);
+        op.control = (uint8_t)((w >> 14 & 2) | (w >> 21 & 1));
+    } else if ((w & 0x7f200000u) == 0x1e200000u) {
+        if (!(w >> 10 & 63)) {
+            const unsigned code = w >> 16 & 7, mode = w >> 19 & 3;
+            op.control = (uint8_t)((code & 1 ? 0 : FP_SCALAR_SIGNED) | (w >> 31 ? FP_SCALAR_WIDE : 0));
+            if (code == 2 || code == 3) op.kind = FP_SCALAR_FROM_INT;
+            else if (code == 6 && !mode) op.kind = FP_SCALAR_READ;
+            else if (code == 7 && !mode) op.kind = FP_SCALAR_WRITE;
+            else if (code < 2 || code == 4 || code == 5) {
+                op.kind = FP_SCALAR_TO_INT;
+                op.argument = (uint8_t)(code >= 4 ? 4 : mode);
+            }
+        } else if ((w & 0xfc07u) == 0x2000u) {
+            op.kind = FP_SCALAR_COMPARE;
+            if (w & 8) op.control = FP_SCALAR_ZERO;
+        } else if ((w & 0x1fe0u) == 0x1000u) {
+            op.kind = FP_SCALAR_IMMEDIATE;
+            op.argument = (uint8_t)(w >> 13);
+        } else if ((w & 0x7c00u) == 0x4000u) {
+            const unsigned code = w >> 15 & 63;
+            if (code <= 3) op.kind = (uint8_t)(FP_SCALAR_MOVE + code);
+            else if (code == 4 || code == 5) {
+                op.kind = FP_SCALAR_WIDTH;
+                op.argument = code == 4 ? 4 : 8;
+            }
+        } else if ((w >> 10 & 3) == 2 && (w >> 12 & 15) <= 8) {
+            op.kind = FP_SCALAR_BINARY;
+            op.argument = (uint8_t)(w >> 12 & 15);
+        }
+    }
+    return op;
+}
+
+static inline void fp_scalar_put(uint8_t *v, unsigned size, double value)
+{
+    fp_put(v, 0, size, value);
+    if (size == 8) memset(v + 8, 0, 8);
+    else memset(v + 4, 0, 12);
+}
+
+static inline void fp_scalar_fused(xxemul *e, unsigned d, unsigned n, unsigned m, unsigned size, unsigned control, unsigned addend)
+{
+    const double x = fp_get(e->arm.v[n], 0, size), y = fp_get(e->arm.v[m], 0, size);
+    const double a = fp_get(e->arm.v[addend], 0, size);
+    fp_scalar_put(e->arm.v[d], size, fp_fused(control == 1 || control == 2 ? -x : x, y, control & 1 ? -a : a, size));
+}
+
+static inline void fp_scalar_binary(xxemul *e, unsigned d, unsigned n, unsigned m, unsigned size, unsigned op)
+{
+    const double x = fp_get(e->arm.v[n], 0, size), y = fp_get(e->arm.v[m], 0, size);
+    fp_scalar_put(e->arm.v[d], size, fp_binary(op, x, y, size));
+}
+
+static inline void fp_scalar_compare(xxemul *e, unsigned n, unsigned m, unsigned size, unsigned control)
+{
+    fp_flags(e, fp_get(e->arm.v[n], 0, size), control & FP_SCALAR_ZERO ? 0.0 : fp_get(e->arm.v[m], 0, size));
+}
+
+static void fp_scalar_execute(xxemul *e, unsigned kind, unsigned d, unsigned n, unsigned m,
+                              unsigned size, unsigned control, unsigned argument)
+{
+    uint8_t *to = e->arm.v[d];
+    const uint8_t *from = e->arm.v[n];
+    uint64_t value;
+    switch (kind) {
+        case FP_SCALAR_FUSED:
+            fp_scalar_fused(e, d, n, m, size, control, argument);
+            return;
+        case FP_SCALAR_BINARY:
+            fp_scalar_binary(e, d, n, m, size, argument);
+            return;
+        case FP_SCALAR_COMPARE:
+            fp_scalar_compare(e, n, m, size, control);
+            return;
+        case FP_SCALAR_MOVE:
+        case FP_SCALAR_ABS:
+        case FP_SCALAR_NEG:
+            memmove(to, from, size);
+            if (kind == FP_SCALAR_ABS) to[size - 1] &= 0x7f;
+            else if (kind == FP_SCALAR_NEG) to[size - 1] ^= 0x80;
+            break;
+        case FP_SCALAR_SQRT:
+            fp_scalar_put(to, size, fp_sqrt(fp_get(from, 0, size), size));
+            return;
+        case FP_SCALAR_WIDTH:
+            fp_scalar_put(to, argument, fp_get(from, 0, size));
+            return;
+        case FP_SCALAR_FROM_INT:
+            value = fp_x(e, n);
+            if (!(control & FP_SCALAR_WIDE)) value = control & FP_SCALAR_SIGNED ? (uint64_t)(int64_t)(int32_t)value : (uint32_t)value;
+            fp_from_integer(to, 0, size, value, control & FP_SCALAR_SIGNED, 0);
+            break;
+        case FP_SCALAR_TO_INT:
+            if (d != 31) e->arm.gpr[d] = fp_to_integer(fp_get(from, 0, size), control & FP_SCALAR_WIDE ? 64 : 32, control & FP_SCALAR_SIGNED, argument);
+            return;
+        case FP_SCALAR_READ:
+            if (d != 31) e->arm.gpr[d] = arm_vector_lane(from, 0, size);
+            return;
+        case FP_SCALAR_WRITE:
+            arm_vector_put(to, 0, size, fp_x(e, n));
+            break;
+        case FP_SCALAR_IMMEDIATE:
+            arm_vector_put(to, 0, size, fp_constant(argument, size));
+            break;
+        default: return;
+    }
+    memset(to + size, 0, 16 - size);
+}
+
 static int fp_scalar(xxemul *e, uint32_t w)
 {
-    const unsigned rd = w & 31, rn = w >> 5 & 31, rm = w >> 16 & 31, ra = w >> 10 & 31, size = w >> 22 & 1 ? 8 : 4, whole = w >> 31 ? 64 : 32;
-    uint8_t out[16] = {0};
-    const uint8_t *n = e->arm.v[rn], *m = e->arm.v[rm];
+    const unsigned rd = w & 31, rn = w >> 5 & 31, rm = w >> 16 & 31;
+    const unsigned size = w >> 22 & 1 ? 8 : 4, whole = w >> 31 ? 64 : 32;
+    const fp_scalar_operation decoded = fp_scalar_decode(w);
+    uint8_t *to = e->arm.v[rd];
+    const uint8_t *from = e->arm.v[rn], *m = e->arm.v[rm];
     uint64_t value;
-    if (w >> 23 & 1) return 0;
-    if ((w & 0x7f000000u) == 0x1f000000u) {
-        const int minus = w >> 15 & 1, negated = w >> 21 & 1;
-        double x = fp_get(n, 0, size), a = fp_get(e->arm.v[ra], 0, size);
-        if (minus != negated) x = -x;
-        fp_put(out, 0, size, fp_fused(x, fp_get(m, 0, size), negated ? -a : a, size));
-        memcpy(e->arm.v[rd], out, 16);
+    if (decoded.kind) {
+        fp_scalar_execute(e, decoded.kind, rd, rn, rm, decoded.size, decoded.control, decoded.argument);
         return 1;
     }
-    if ((w & 0x7f000000u) != 0x1e000000u) return 0;
+    if ((w & 0x7f800000u) != 0x1e000000u) return 0;
     if (!(w >> 21 & 1)) { /* Fixed point */
-        const unsigned op = w >> 16 & 31, fraction = 64 - ra - ((w >> 15 & 1) ? 32 : 0);
-        const unsigned scale = 64 - (w >> 10 & 63);
-        (void)fraction;
+        const unsigned op = w >> 16 & 31, scale = 64 - (w >> 10 & 63);
         if (op == 2 || op == 3) {
             value = fp_x(e, rn);
             if (whole == 32) value = op == 2 ? (uint64_t)(int64_t)(int32_t)value : (uint32_t)value;
-            fp_from_integer(out, 0, size, value, op == 2, scale);
-            memcpy(e->arm.v[rd], out, 16);
+            fp_from_integer(to, 0, size, value, op == 2, scale);
+            memset(to + size, 0, 16 - size);
             return 1;
         }
         if (op != 24 && op != 25) return 0;
-        value = fp_to_integer(ldexp(fp_get(n, 0, size), (int)scale), whole, op == 24, 3);
+        value = fp_to_integer(ldexp(fp_get(from, 0, size), (int)scale), whole, op == 24, 3);
         if (rd != 31) e->arm.gpr[rd] = value;
         return 1;
     }
-    if (!(w >> 10 & 63)) {
-        const unsigned op = w >> 16 & 7, mode = w >> 19 & 3;
-        if (op == 2 || op == 3) {
-            value = fp_x(e, rn);
-            if (whole == 32) value = op == 2 ? (uint64_t)(int64_t)(int32_t)value : (uint32_t)value;
-            fp_from_integer(out, 0, size, value, op == 2, 0);
-        } else if (op == 7 && !mode) {
-            value = fp_x(e, rn);
-            memcpy(out, &value, size);
-        } else {
-            if (op == 6 && !mode) value = arm_vector_lane(n, 0, size);
-            else if (op < 2 || op == 4 || op == 5) value = fp_to_integer(fp_get(n, 0, size), whole, !(op & 1), op >= 4 ? 4 : mode);
-            else return 0;
-            if (rd != 31) e->arm.gpr[rd] = value;
-            return 1;
-        }
-    } else if ((w & 0xfc07u) == 0x2000u) {
-        fp_flags(e, fp_get(n, 0, size), w >> 3 & 1 ? 0.0 : fp_get(m, 0, size));
-        return 1;
-    } else if ((w & 0x1fe0u) == 0x1000u) {
-        value = fp_constant(w >> 13 & 255, size);
-        memcpy(out, &value, size);
-    } else if ((w & 0x7c00u) == 0x4000u) {
+    if (!(w >> 10 & 63) || (w >> 10 & 3) == 2) return 0;
+    if ((w & 0x7c00u) == 0x4000u) {
         const unsigned op = w >> 15 & 63;
-        const double x = fp_get(n, 0, size);
-        memcpy(out, n, size);
-        if (op == 1) out[size - 1] &= 0x7f;
-        else if (op == 2) out[size - 1] ^= 0x80;
-        else if (op == 3) fp_put(out, 0, size, x < 0 ? (double)NAN : size == 4 ? (double)sqrtf((float)x) : sqrt(x));
-        else if (op == 4 || op == 5) memset(out, 0, 16), fp_put(out, 0, op == 4 ? 4 : 8, x);
-        else if (op >= 8 && op <= 15 && op != 13) fp_put(out, 0, size, op == 9 ? ceil(x) : op == 10 ? floor(x) : op == 11 ? trunc(x) : op == 12 ? copysign(x < 0 ? ceil(x - 0.5) : floor(x + 0.5), x) : nearbyint(x));
-        else if (op) return 0;
-    } else if ((w >> 10 & 3) == 2) {
-        if ((w >> 12 & 15) > 8) return 0;
-        fp_put(out, 0, size, fp_binary(w >> 12 & 15, fp_get(n, 0, size), fp_get(m, 0, size), size));
+        const double x = fp_get(from, 0, size);
+        if (op < 8 || op > 15 || op == 13) return 0;
+        fp_scalar_put(to, size, op == 9 ? ceil(x) : op == 10 ? floor(x) : op == 11 ? trunc(x)
+                         : op == 12 ? copysign(x < 0 ? ceil(x - 0.5) : floor(x + 0.5), x) : nearbyint(x));
     } else if ((w >> 10 & 3) == 3) {
-        memcpy(out, xxemul_arm_condition_passed(e, (cdisasm_arm_condition)(w >> 12 & 15)) ? n : m, size);
+        memmove(to, xxemul_arm_condition_passed(e, (cdisasm_arm_condition)(w >> 12 & 15)) ? from : m, size);
+        memset(to + size, 0, 16 - size);
     } else {
-        if (xxemul_arm_condition_passed(e, (cdisasm_arm_condition)(w >> 12 & 15))) fp_flags(e, fp_get(n, 0, size), fp_get(m, 0, size));
+        if (xxemul_arm_condition_passed(e, (cdisasm_arm_condition)(w >> 12 & 15))) fp_flags(e, fp_get(from, 0, size), fp_get(m, 0, size));
         else e->arm.pstate = (e->arm.pstate & UINT32_C(0x0fffffff)) | (w & 15) << 28;
-        return 1;
     }
-    memcpy(e->arm.v[rd], out, 16);
     return 1;
 }
 /* An integer operation on two lanes; *ok is cleared for an unknown one. */
@@ -193,6 +395,8 @@ static uint64_t fp_lanes(unsigned op, int u, uint64_t a, uint64_t b, uint64_t d,
     *ok = 0;
     return 0;
 }
+#include "xxemul_arm_vectors.h"
+
 static int fp_vector(xxemul *e, uint32_t w)
 {
     const unsigned rd = w & 31, rn = w >> 5 & 31, rm = w >> 16 & 31, total = w >> 30 & 1 ? 16 : 8;
@@ -200,6 +404,12 @@ static int fp_vector(xxemul *e, uint32_t w)
     const unsigned size = 1u << (w >> 22 & 3);
     uint8_t out[16] = {0}, n[16], m[16], d[16];
     int ok = 1;
+    const arm_vec_op decoded = arm_vec_a64_decode(w);
+    if (decoded.kind) {
+        arm_vec_execute(e->arm.v[decoded.d], e->arm.v[decoded.n], e->arm.v[decoded.m],
+                        decoded.kind, decoded.aux, decoded.size, decoded.flags, decoded.immediate, 1);
+        return 1;
+    }
     memcpy(n, e->arm.v[rn], 16);
     memcpy(m, e->arm.v[rm], 16);
     memcpy(d, e->arm.v[rd], 16);
@@ -402,24 +612,28 @@ static int fp_vector(xxemul *e, uint32_t w)
             }
     } else if ((w & 0x9f000400u) == 0x0f000000u) { /* By an element */
         const unsigned op = w >> 12 & 15, high = w >> 11 & 1, low = w >> 21 & 1, third = w >> 20 & 1;
-        if ((op == 1 || op == 5 || op == 9) && !u) {
+        /* The S and D forms have their own decoder. Keep the existing
+         * interpretation of FP encodings outside that decoder, including H. */
+        if (!u && (op == 1 || op == 5 || op == 9)) {
             const unsigned width = w >> 22 & 1 ? 8 : 4;
             const double y = fp_get(e->arm.v[rm], width == 8 ? high : high << 1 | low, width);
-            for (unsigned i = 0; i < total / width; i++) {
+            for (unsigned i = 0; i < total / width; ++i) {
                 const double x = fp_get(n, i, width);
-                fp_put(out, i, width, op == 9 ? fp_binary(0, x, y, width) : fp_fused(op == 5 ? -x : x, y, fp_get(d, i, width), width));
+                fp_put(out, i, width, op == 9 ? fp_binary(0, x, y, width)
+                                             : fp_fused(op == 5 ? -x : x, y, fp_get(d, i, width), width));
             }
-        } else {
-            if (size != 2 && size != 4) return 0;
-            const uint8_t *element = size == 2 ? e->arm.v[rm & 15] : m;
-            const unsigned at = size == 2 ? high << 2 | low << 1 | third : high << 1 | low;
-            const int wide = op == 2 || op == 6 || op == 10;
-            const uint64_t b = fp_lane(element, at, size, wide && !u);
-            if (!wide && !(op == 8 && !u) && !((op == 0 || op == 4) && u)) return 0;
-            for (unsigned i = 0; i < (wide ? 8 : total) / size; i++) {
-                const uint64_t a = fp_lane(n, i + (wide && total == 16 ? 8 / size : 0), size, wide && !u), c = fp_lane(d, i, wide ? size * 2 : size, 0);
-                arm_vector_put(out, i * (wide ? size * 2 : size), wide ? size * 2 : size, op == 8 || op == 10 ? a * b : op == 0 || op == 2 ? c + a * b : c - a * b);
-            }
+            memcpy(e->arm.v[rd], out, 16);
+            return 1;
+        }
+        if (size != 2 && size != 4) return 0;
+        const uint8_t *element = size == 2 ? e->arm.v[rm & 15] : m;
+        const unsigned at = size == 2 ? high << 2 | low << 1 | third : high << 1 | low;
+        const int wide = op == 2 || op == 6 || op == 10;
+        const uint64_t b = fp_lane(element, at, size, wide && !u);
+        if (!wide && !(op == 8 && !u) && !((op == 0 || op == 4) && u)) return 0;
+        for (unsigned i = 0; i < (wide ? 8 : total) / size; i++) {
+            const uint64_t a = fp_lane(n, i + (wide && total == 16 ? 8 / size : 0), size, wide && !u), c = fp_lane(d, i, wide ? size * 2 : size, 0);
+            arm_vector_put(out, i * (wide ? size * 2 : size), wide ? size * 2 : size, op == 8 || op == 10 ? a * b : op == 0 || op == 2 ? c + a * b : c - a * b);
         }
     } else return 0;
     if (ok) memcpy(e->arm.v[rd], out, 16);

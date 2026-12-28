@@ -42,6 +42,15 @@ static uint64_t ppc_fp_double_bits(uint32_t bits)
 {
     return ppc_fp_bits((double)ppc_fp_get32(bits));
 }
+static inline uint64_t ppc_fp_store_vsr(const uint64_t vsr[2], int single)
+{
+    return single ? ppc_fp_single_bits(vsr[0]) : vsr[0];
+}
+static inline void ppc_fp_load_vsr(uint64_t vsr[2], uint64_t value, int single)
+{
+    vsr[0] = single ? ppc_fp_double_bits((uint32_t)value) : value;
+    vsr[1] = 0;
+}
 static uint64_t ppc_fp_to_int(double v, int wide, int is_signed)
 {
     if (v != v) return is_signed ? (wide ? UINT64_C(0x8000000000000000) : UINT64_C(0xffffffff80000000)) : 0;

@@ -30,7 +30,6 @@ enum {
     XXEMUL_FAST_WAIT, XXEMUL_FAST_SAHF, XXEMUL_FAST_FSTSW, XXEMUL_FAST_FXCH, XXEMUL_FAST_FCOMPP, XXEMUL_FAST_FLD_QWORD, XXEMUL_FAST_FILD_DWORD,
     XXEMUL_FAST_BIT_TEST, XXEMUL_FAST_BIT_SET, XXEMUL_FAST_BIT_RESET, XXEMUL_FAST_BIT_COMPLEMENT, /* from here on flat guests only */
     XXEMUL_FAST_BIT_FORWARD, XXEMUL_FAST_BIT_REVERSE, XXEMUL_FAST_TRAILING_ZEROS, XXEMUL_FAST_LEADING_ZEROS, XXEMUL_FAST_ONES,
-    XXEMUL_FAST_X87, XXEMUL_FAST_X87_FLAGS, XXEMUL_FAST_X87_GET_STATUS, XXEMUL_FAST_X87_GET_CONTROL, XXEMUL_FAST_X87_SET_CONTROL,
     XXEMUL_FAST_MMX_MOVE, XXEMUL_FAST_MMX_LOAD, XXEMUL_FAST_MMX_STORE, XXEMUL_FAST_MMX_SIGNS,
     XXEMUL_FAST_MMX_PACKED, XXEMUL_FAST_MMX_SHIFT, XXEMUL_FAST_EMMS,
     XXEMUL_FAST_MMX_SHUFFLE_WORDS, XXEMUL_FAST_MMX_SHUFFLE_BYTES, XXEMUL_FAST_MMX_ALIGN_RIGHT,
@@ -41,6 +40,8 @@ enum {
     XXEMUL_FAST_XMM_BYTES_LEFT, XXEMUL_FAST_XMM_BYTES_RIGHT, XXEMUL_FAST_XMM_SCALAR_SINGLE, XXEMUL_FAST_XMM_SCALAR_DOUBLE, XXEMUL_FAST_XMM_FLAGS_SINGLE,
     XXEMUL_FAST_XMM_FLAGS_DOUBLE, XXEMUL_FAST_XMM_COMPARE_SINGLE, XXEMUL_FAST_XMM_COMPARE_DOUBLE, XXEMUL_FAST_XMM_INTEGER_TO_SINGLE, XXEMUL_FAST_XMM_INTEGER_TO_DOUBLE,
     XXEMUL_FAST_XMM_SINGLE_TO_DOUBLE, XXEMUL_FAST_XMM_DOUBLE_TO_SINGLE, XXEMUL_FAST_XMM_TO_ROUNDED, XXEMUL_FAST_XMM_SQRT,
+    XXEMUL_FAST_XMM_EXTENDED, XXEMUL_FAST_XMM_WIDEN, XXEMUL_FAST_XMM_CONVERT, XXEMUL_FAST_XMM_COMPARE,
+    XXEMUL_FAST_XMM_INSERT, XXEMUL_FAST_XMM_EXTRACT, XXEMUL_FAST_XMM_TEST,
     XXEMUL_FAST_XADD, XXEMUL_FAST_CMPXCHG, XXEMUL_FAST_CMPXCHG8B, XXEMUL_FAST_SHLD, XXEMUL_FAST_SHRD,
     /* Common forms of the above, which only a block holds (xxemul_x86_blocks.inc). */
     XXEMUL_FAST_QUICK_MOVE, XXEMUL_FAST_QUICK_CONSTANT, XXEMUL_FAST_QUICK_LEA,
@@ -61,9 +62,105 @@ enum {
     XXEMUL_FAST_QUICK_ADC, XXEMUL_FAST_QUICK_CALL_LOAD, XXEMUL_FAST_QUICK_SET, XXEMUL_FAST_QUICK_PUSHF,
     XXEMUL_FAST_QUICK_STORE_IMMEDIATE_1, XXEMUL_FAST_QUICK_SBB, XXEMUL_FAST_QUICK_SBB_CONSTANT, XXEMUL_FAST_QUICK_IMUL_IMMEDIATE_4,
     XXEMUL_FAST_QUICK_SHL_CONSTANT, XXEMUL_FAST_QUICK_SAR_CONSTANT,
+    XXEMUL_FAST_QUICK_PUSH_LOAD, XXEMUL_FAST_QUICK_FLAT_PUSH_CONSTANT, XXEMUL_FAST_QUICK_DIV_4,
+    XXEMUL_FAST_QUICK_SHLD_4, XXEMUL_FAST_QUICK_SHRD_4, XXEMUL_FAST_QUICK_MUL_WIDE_4,
+    XXEMUL_FAST_QUICK_SHL_REGISTER, XXEMUL_FAST_QUICK_SHR_REGISTER, XXEMUL_FAST_QUICK_SAR_REGISTER,
+    XXEMUL_FAST_QUICK_TEST_HIGH_CONSTANT,
     XXEMUL_FAST_QUICK_LOAD_PAIR_4, XXEMUL_FAST_QUICK_PUSH_PAIR, XXEMUL_FAST_QUICK_POP_PAIR, XXEMUL_FAST_QUICK_POP_RET,
     XXEMUL_FAST_QUICK_ADD_CMP_CONSTANT, XXEMUL_FAST_QUICK_CMP_LOAD_SET,
     XXEMUL_FAST_QUICK_MOVE_PAIR, XXEMUL_FAST_QUICK_MOVE_SUB, XXEMUL_FAST_QUICK_PUSH_MOVE, XXEMUL_FAST_QUICK_STORE_ADD,
+    /* Register/source-memory pairs are adjacent for quickening. */
+    XXEMUL_FAST_QUICK_XMM_MOVE_4,
+    XXEMUL_FAST_QUICK_XMM_MOVE_8,
+    XXEMUL_FAST_QUICK_XMM_MOVE_16,
+    XXEMUL_FAST_QUICK_XMM_LOAD_4,
+    XXEMUL_FAST_QUICK_XMM_LOAD_8,
+    XXEMUL_FAST_QUICK_XMM_LOAD_16,
+    XXEMUL_FAST_QUICK_XMM_ALIGNED_LOAD,
+    XXEMUL_FAST_QUICK_XMM_STORE_4,
+    XXEMUL_FAST_QUICK_XMM_STORE_8,
+    XXEMUL_FAST_QUICK_XMM_STORE_16,
+    XXEMUL_FAST_QUICK_XMM_ALIGNED_STORE,
+    XXEMUL_FAST_QUICK_XMM_UCOMISS_JCC,
+    XXEMUL_FAST_QUICK_XMM_ADDSS, XXEMUL_FAST_QUICK_XMM_ADDSS_MEM,
+    XXEMUL_FAST_QUICK_XMM_SUBSS, XXEMUL_FAST_QUICK_XMM_SUBSS_MEM,
+    XXEMUL_FAST_QUICK_XMM_MULSS, XXEMUL_FAST_QUICK_XMM_MULSS_MEM,
+    XXEMUL_FAST_QUICK_XMM_DIVSS, XXEMUL_FAST_QUICK_XMM_DIVSS_MEM,
+    XXEMUL_FAST_QUICK_XMM_ADDSD, XXEMUL_FAST_QUICK_XMM_ADDSD_MEM,
+    XXEMUL_FAST_QUICK_XMM_SUBSD, XXEMUL_FAST_QUICK_XMM_SUBSD_MEM,
+    XXEMUL_FAST_QUICK_XMM_MULSD, XXEMUL_FAST_QUICK_XMM_MULSD_MEM,
+    XXEMUL_FAST_QUICK_XMM_DIVSD, XXEMUL_FAST_QUICK_XMM_DIVSD_MEM,
+    XXEMUL_FAST_QUICK_XMM_SQRTSS, XXEMUL_FAST_QUICK_XMM_SQRTSS_MEM,
+    XXEMUL_FAST_QUICK_XMM_SQRTSD, XXEMUL_FAST_QUICK_XMM_SQRTSD_MEM,
+    XXEMUL_FAST_QUICK_XMM_UCOMISS, XXEMUL_FAST_QUICK_XMM_UCOMISS_MEM,
+    XXEMUL_FAST_QUICK_XMM_UCOMISD, XXEMUL_FAST_QUICK_XMM_UCOMISD_MEM,
+    XXEMUL_FAST_QUICK_XMM_XOR, XXEMUL_FAST_QUICK_XMM_XOR_MEM,
+    XXEMUL_FAST_QUICK_XMM_UNPCKLPD, XXEMUL_FAST_QUICK_XMM_UNPCKLPD_MEM,
+    XXEMUL_FAST_QUICK_XMM_SHUFPS, XXEMUL_FAST_QUICK_XMM_SHUFPS_MEM,
+    XXEMUL_FAST_QUICK_XMM_CVTI32SS, XXEMUL_FAST_QUICK_XMM_CVTI32SS_MEM,
+    XXEMUL_FAST_QUICK_XMM_CVTI64SS, XXEMUL_FAST_QUICK_XMM_CVTI64SS_MEM,
+    XXEMUL_FAST_QUICK_XMM_CVTI32SD, XXEMUL_FAST_QUICK_XMM_CVTI32SD_MEM,
+    XXEMUL_FAST_QUICK_XMM_CVTI64SD, XXEMUL_FAST_QUICK_XMM_CVTI64SD_MEM,
+    XXEMUL_FAST_QUICK_XMM_CVTTSS32, XXEMUL_FAST_QUICK_XMM_CVTTSS32_MEM,
+    XXEMUL_FAST_QUICK_XMM_CVTTSS64, XXEMUL_FAST_QUICK_XMM_CVTTSS64_MEM,
+    XXEMUL_FAST_QUICK_XMM_CVTTSD32, XXEMUL_FAST_QUICK_XMM_CVTTSD32_MEM,
+    XXEMUL_FAST_QUICK_XMM_CVTTSD64, XXEMUL_FAST_QUICK_XMM_CVTTSD64_MEM,
+    XXEMUL_FAST_QUICK_XMM_CVTSD2SS, XXEMUL_FAST_QUICK_XMM_CVTSD2SS_MEM,
+    XXEMUL_FAST_QUICK_XMM_CVTSS2SD, XXEMUL_FAST_QUICK_XMM_CVTSS2SD_MEM,
+    XXEMUL_FAST_QUICK_XMM_ADDPS, XXEMUL_FAST_QUICK_XMM_ADDPS_MEM,
+    XXEMUL_FAST_QUICK_XMM_ADDPD, XXEMUL_FAST_QUICK_XMM_ADDPD_MEM,
+    XXEMUL_FAST_QUICK_XMM_MULPS, XXEMUL_FAST_QUICK_XMM_MULPS_MEM,
+    XXEMUL_FAST_QUICK_XMM_MULPD, XXEMUL_FAST_QUICK_XMM_MULPD_MEM,
+    XXEMUL_FAST_QUICK_XMM_OR, XXEMUL_FAST_QUICK_XMM_OR_MEM,
+    XXEMUL_FAST_QUICK_XMM_AND, XXEMUL_FAST_QUICK_XMM_AND_MEM,
+    XXEMUL_FAST_QUICK_XMM_ANDN, XXEMUL_FAST_QUICK_XMM_ANDN_MEM,
+    XXEMUL_FAST_QUICK_XMM_PADDB, XXEMUL_FAST_QUICK_XMM_PADDB_MEM,
+    XXEMUL_FAST_QUICK_XMM_PADDW, XXEMUL_FAST_QUICK_XMM_PADDW_MEM,
+    XXEMUL_FAST_QUICK_XMM_PADDD, XXEMUL_FAST_QUICK_XMM_PADDD_MEM,
+    XXEMUL_FAST_QUICK_XMM_PSUBW, XXEMUL_FAST_QUICK_XMM_PSUBW_MEM,
+    XXEMUL_FAST_QUICK_XMM_PSUBD, XXEMUL_FAST_QUICK_XMM_PSUBD_MEM,
+    XXEMUL_FAST_QUICK_XMM_PCMPEQB, XXEMUL_FAST_QUICK_XMM_PCMPEQB_MEM,
+    XXEMUL_FAST_QUICK_XMM_PCMPGTW, XXEMUL_FAST_QUICK_XMM_PCMPGTW_MEM,
+    XXEMUL_FAST_QUICK_XMM_PUNPCKLBW, XXEMUL_FAST_QUICK_XMM_PUNPCKLBW_MEM,
+    XXEMUL_FAST_QUICK_XMM_PUNPCKLWD, XXEMUL_FAST_QUICK_XMM_PUNPCKLWD_MEM,
+    XXEMUL_FAST_QUICK_XMM_PUNPCKLDQ, XXEMUL_FAST_QUICK_XMM_PUNPCKLDQ_MEM,
+    XXEMUL_FAST_QUICK_XMM_PUNPCKHBW, XXEMUL_FAST_QUICK_XMM_PUNPCKHBW_MEM,
+    XXEMUL_FAST_QUICK_XMM_PUNPCKHWD, XXEMUL_FAST_QUICK_XMM_PUNPCKHWD_MEM,
+    XXEMUL_FAST_QUICK_XMM_PAVGB, XXEMUL_FAST_QUICK_XMM_PAVGB_MEM,
+    XXEMUL_FAST_QUICK_XMM_MAXSS, XXEMUL_FAST_QUICK_XMM_MAXSS_MEM,
+    XXEMUL_FAST_QUICK_XMM_MINSS, XXEMUL_FAST_QUICK_XMM_MINSS_MEM,
+    XXEMUL_FAST_QUICK_XMM_MAXSD, XXEMUL_FAST_QUICK_XMM_MAXSD_MEM,
+    XXEMUL_FAST_QUICK_XMM_MINSD, XXEMUL_FAST_QUICK_XMM_MINSD_MEM,
+    XXEMUL_FAST_QUICK_XMM_SUBPS, XXEMUL_FAST_QUICK_XMM_SUBPS_MEM,
+    XXEMUL_FAST_QUICK_XMM_SUBPD, XXEMUL_FAST_QUICK_XMM_SUBPD_MEM,
+    XXEMUL_FAST_QUICK_XMM_DIVPS, XXEMUL_FAST_QUICK_XMM_DIVPS_MEM,
+    XXEMUL_FAST_QUICK_XMM_DIVPD, XXEMUL_FAST_QUICK_XMM_DIVPD_MEM,
+    XXEMUL_FAST_QUICK_XMM_MINPS, XXEMUL_FAST_QUICK_XMM_MINPS_MEM,
+    XXEMUL_FAST_QUICK_XMM_MINPD, XXEMUL_FAST_QUICK_XMM_MINPD_MEM,
+    XXEMUL_FAST_QUICK_XMM_MAXPS, XXEMUL_FAST_QUICK_XMM_MAXPS_MEM,
+    XXEMUL_FAST_QUICK_XMM_MAXPD, XXEMUL_FAST_QUICK_XMM_MAXPD_MEM,
+    XXEMUL_FAST_QUICK_XMM_PSRAD_IMM,
+    XXEMUL_FAST_QUICK_XMM_PSHUFD, XXEMUL_FAST_QUICK_XMM_PSHUFD_MEM,
+    XXEMUL_FAST_QUICK_XMM_PMOVZXBD, XXEMUL_FAST_QUICK_XMM_PMOVZXBD_MEM,
+    XXEMUL_FAST_QUICK_XMM_PBLENDVB, XXEMUL_FAST_QUICK_XMM_PBLENDVB_MEM,
+    XXEMUL_FAST_QUICK_XMM_MOVD_IN, XXEMUL_FAST_QUICK_XMM_MOVD_IN_MEM,
+    XXEMUL_FAST_QUICK_XMM_MOVQ_IN, XXEMUL_FAST_QUICK_XMM_MOVQ_IN_MEM,
+    XXEMUL_FAST_QUICK_XMM_PACKED_REG,
+    XXEMUL_FAST_QUICK_XMM_PACKED_ALIGNED,
+    XXEMUL_FAST_QUICK_XMM_PACKED_UNALIGNED,
+    XXEMUL_FAST_QUICK_XMM_SHIFT_IMM,
+    XXEMUL_FAST_QUICK_XMM_PINSR,
+    XXEMUL_FAST_QUICK_XMM_PEXTR,
+    XXEMUL_FAST_QUICK_XMM_SIGNS,
+    XXEMUL_FAST_QUICK_XMM_MAXSS_CHAIN, XXEMUL_FAST_QUICK_XMM_LOAD_MAXSS, XXEMUL_FAST_QUICK_XMM_ZXBD_PADDD,
+    XXEMUL_FAST_QUICK_XMM_LOAD_PAIR_16, XXEMUL_FAST_QUICK_XMM_STORE_PAIR_16,
+    XXEMUL_FAST_QUICK_XMM_MOVE_PADDD, XXEMUL_FAST_QUICK_XMM_PADDD_PAIR,
+    XXEMUL_FAST_QUICK_XMM_TO_GPR,
+    XXEMUL_FAST_QUICK_XMM_TO_MEMORY,
+    XXEMUL_FAST_QUICK_XMM_OTHER,
+    XXEMUL_FAST_QUICK_XMM_UCOMISD_JCC,
+    XXEMUL_FAST_X87_MOVE, XXEMUL_FAST_X87_LOAD, XXEMUL_FAST_X87_STORE, XXEMUL_FAST_X87_BINARY, XXEMUL_FAST_X87_COMPARE,
+    XXEMUL_FAST_X87_SIMPLE, XXEMUL_FAST_X87_FLAGS, XXEMUL_FAST_X87_GET_STATUS, XXEMUL_FAST_X87_GET_CONTROL, XXEMUL_FAST_X87_SET_CONTROL,
     XXEMUL_FAST_FLAT_LAHF, XXEMUL_FAST_FLAT_SAHF, XXEMUL_FAST_FLAT_POPF, XXEMUL_FAST_FLAT_STRING,
     XXEMUL_FAST_QUICK_STORE_CONSTANT, XXEMUL_FAST_QUICK_OR_CONSTANT, XXEMUL_FAST_QUICK_XOR_CONSTANT, /* DOS only */
     XXEMUL_FAST_QUICK_LOOP, XXEMUL_FAST_QUICK_JCXZ, XXEMUL_FAST_QUICK_PUSH_CONSTANT, XXEMUL_FAST_QUICK_PUSH_SEGMENT
@@ -80,6 +177,61 @@ enum {
 #else
 #define XXEMUL_FAST_OUT_OF_LINE
 #endif
+
+static XXEMUL_FAST_OUT_OF_LINE void xxemul_x86_xmm_packed_general(uint8_t *destination, const uint8_t *source, unsigned operation)
+{
+    xxemul_packed128_binary(operation, destination, source);
+}
+
+static XXEMUL_ALWAYS_INLINE uint64_t xxemul_x86_fast_load(const uint8_t *data, uint8_t size)
+{
+#if XXEMUL_LITTLE_ENDIAN_HOST
+    switch (size) {
+        case 1u: return *data;
+        case 2u: { uint16_t value; memcpy(&value, data, 2u); return value; }
+        case 4u: { uint32_t value; memcpy(&value, data, 4u); return value; }
+        case 6u: {
+            uint32_t offset;
+            uint16_t selector;
+            memcpy(&offset, data, 4u);
+            memcpy(&selector, data + 4u, 2u);
+            return offset | ((uint64_t)selector << 32u);
+        }
+        default: { uint64_t value; memcpy(&value, data, 8u); return value; }
+    }
+#else
+    uint64_t value = 0u;
+    for (uint8_t i = 0u; i < size; ++i) value |= (uint64_t)data[i] << (i * 8u);
+    return value;
+#endif
+}
+
+static XXEMUL_ALWAYS_INLINE void xxemul_x86_fast_store(uint8_t *data, uint64_t value, uint8_t size)
+{
+#if XXEMUL_LITTLE_ENDIAN_HOST
+    xxemul_copy_small(data, &value, size);
+#else
+    for (uint8_t i = 0u; i < size; ++i) data[i] = (uint8_t)(value >> (i * 8u));
+#endif
+}
+
+static inline unsigned xxemul_x86_fast_highest_bit(uint64_t value)
+{
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+    unsigned long index;
+    (void)_BitScanReverse64(&index, value);
+    return (unsigned)index;
+#elif defined(__GNUC__)
+    return 63u - (unsigned)__builtin_clzll(value);
+#else
+    unsigned index = 63u;
+    while ((value >> index & 1u) == 0u) --index;
+    return index;
+#endif
+}
+
+static inline int xxemul_x87_pending_exception(const xxemul *emulator);
+#include "xxemul_x86_x87_finite.inc"
 
 #if XXEMUL_ENABLE_WINDOWS || XXEMUL_ENABLE_ELF || XXEMUL_ENABLE_MSDOS || XXEMUL_ENABLE_WIN16 || XXEMUL_ENABLE_OS2 || XXEMUL_ENABLE_DARWIN
 /* Which operand is in memory, or that the source is a segment register (DOS). */
@@ -255,7 +407,8 @@ static int xxemul_x86_translate_flat_string(const cdisasm_x86_instruction *instr
     if (opcode == XXEMUL_STRING_MOVS && instruction->opcode[1].type != CDISASM_OPERAND_MEMORY) return 0;
 
     source = &instruction->opcode[opcode == XXEMUL_STRING_CMPS ? 0 : 1];
-    fast->destination = fast->source = fast->base = fast->index = XXEMUL_FAST_NO_REGISTER;
+    fast->destination = fast->source = XXEMUL_FAST_NO_REGISTER;
+    fast->base = fast->index = XXEMUL_FAST_NO_REGISTER;
     fast->segment = XXEMUL_X86_DS;
     if (source->segment_reg == CDISASM_X86_REG_FS || source->segment_reg == CDISASM_X86_REG_GS)
         fast->segment = (uint8_t)(source->segment_reg - CDISASM_X86_REG_ES);
@@ -268,8 +421,6 @@ static int xxemul_x86_translate_flat_string(const cdisasm_x86_instruction *instr
     return 1;
 }
 
-static XXEMUL_ALWAYS_INLINE uint64_t xxemul_x86_fast_load(const uint8_t *data, uint8_t size);
-static XXEMUL_ALWAYS_INLINE void xxemul_x86_fast_store(uint8_t *data, uint64_t value, uint8_t size);
 #include "xxemul_x86_fast_mmx.inc"
 #include "xxemul_x86_fast_sse.inc"
 #include "xxemul_x86_fast_x87.inc"
@@ -346,7 +497,8 @@ static void xxemul_x86_fast_translate(const xxemul *emulator, const cdisasm_x86_
     (void)code;
 #endif
     memset(&fast, 0, sizeof(fast));
-    fast.destination = fast.source = fast.base = fast.index = XXEMUL_FAST_NO_REGISTER;
+    fast.destination = fast.source = XXEMUL_FAST_NO_REGISTER;
+    fast.base = fast.index = XXEMUL_FAST_NO_REGISTER;
     fast.length = (uint8_t)instruction->opcode_size;
     fast.stack_size = stack;
     fast.segment = XXEMUL_X86_DS;
@@ -373,6 +525,7 @@ static void xxemul_x86_fast_translate(const xxemul *emulator, const cdisasm_x86_
         case CDISASM_X86_NAME_FNSTSW:
         case CDISASM_X86_NAME_FSTSW:
             kind = XXEMUL_FAST_FSTSW;
+            fast.immediate = instruction->name_id == CDISASM_X86_NAME_FSTSW || (instruction->opcode_flags & CDISASM_PREFIX_WAIT);
             valid = native_dos && instruction->operand_count == 1u && first->size == 2u &&
                     (first->type == CDISASM_OPERAND_MEMORY || (first->type == CDISASM_OPERAND_REGISTER && first->reg == CDISASM_X86_REG_AX)) &&
                     xxemul_x86_fast_destination(emulator, first, &fast);
@@ -806,7 +959,7 @@ static void xxemul_x86_fast_translate(const xxemul *emulator, const cdisasm_x86_
             break;
     }
     if (!valid) return;
-    fast.kind = (uint8_t)kind;
+    fast.kind = (uint16_t)kind;
     *result = fast;
 }
 
@@ -896,38 +1049,6 @@ static XXEMUL_ALWAYS_INLINE uint8_t *xxemul_x86_fast_data(const xxemul *emulator
 #endif
 }
 #endif
-
-static inline uint64_t xxemul_x86_fast_load(const uint8_t *data, uint8_t size)
-{
-#if XXEMUL_LITTLE_ENDIAN_HOST
-    switch (size) {
-        case 1u: return *data;
-        case 2u: { uint16_t value; memcpy(&value, data, 2u); return value; }
-        case 4u: { uint32_t value; memcpy(&value, data, 4u); return value; }
-        case 6u: {
-            uint32_t offset;
-            uint16_t selector;
-            memcpy(&offset, data, 4u);
-            memcpy(&selector, data + 4u, 2u);
-            return offset | ((uint64_t)selector << 32u);
-        }
-        default: { uint64_t value; memcpy(&value, data, 8u); return value; }
-    }
-#else
-    uint64_t value = 0u;
-    for (uint8_t i = 0u; i < size; ++i) value |= (uint64_t)data[i] << (i * 8u);
-    return value;
-#endif
-}
-
-static inline void xxemul_x86_fast_store(uint8_t *data, uint64_t value, uint8_t size)
-{
-#if XXEMUL_LITTLE_ENDIAN_HOST
-    xxemul_copy_small(data, &value, size);
-#else
-    for (uint8_t i = 0u; i < size; ++i) data[i] = (uint8_t)(value >> (i * 8u));
-#endif
-}
 
 #include "xxemul_x86_fast_string.inc"
 
@@ -1044,21 +1165,6 @@ static inline unsigned xxemul_x86_fast_lowest_bit(uint64_t value)
 #else
     unsigned index = 0u;
     while ((value >> index & 1u) == 0u) ++index;
-    return index;
-#endif
-}
-
-static inline unsigned xxemul_x86_fast_highest_bit(uint64_t value)
-{
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
-    unsigned long index;
-    (void)_BitScanReverse64(&index, value);
-    return (unsigned)index;
-#elif defined(__GNUC__)
-    return 63u - (unsigned)__builtin_clzll(value);
-#else
-    unsigned index = 63u;
-    while ((value >> index & 1u) == 0u) --index;
     return index;
 #endif
 }

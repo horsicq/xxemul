@@ -9,10 +9,6 @@
 
 static uint8_t *vfp_d(xxemul *e, unsigned i) { return e->arm.v[0] + (i & 31) * 8; }
 static uint8_t *vfp_s(xxemul *e, unsigned i) { return e->arm.v[0] + (i & 31) * 4; }
-static double vfp_get(xxemul *e, unsigned four, unsigned one, unsigned size)
-{
-    return fp_get(size == 8 ? vfp_d(e, one << 4 | four) : vfp_s(e, four << 1 | one), 0, size);
-}
 static uint64_t vfp_core(const xxemul *e, unsigned r) { return (uint32_t)(r == 13 ? e->arm.sp : e->arm.gpr[r]); }
 static void vfp_core_put(xxemul *e, unsigned r, uint64_t value)
 {
@@ -96,112 +92,199 @@ static int vfp_transfer(xxemul *e, uint32_t w)
     }
     return 0;
 }
-static int vfp_data(xxemul *e, uint32_t w)
+enum {
+    VFP_NONE, VFP_MLA, VFP_MLS, VFP_NMLA, VFP_NMLS, VFP_MUL, VFP_NMUL,
+    VFP_ADD, VFP_SUB, VFP_DIV, VFP_FNMA, VFP_FNMS, VFP_FMA, VFP_FMS,
+    VFP_IMMEDIATE, VFP_MOV, VFP_ABS, VFP_NEG, VFP_SQRT, VFP_CMP, VFP_CMP_ZERO,
+    VFP_CHANGE_WIDTH, VFP_FROM_UNSIGNED, VFP_FROM_SIGNED,
+    VFP_TO_UNSIGNED, VFP_TO_SIGNED, VFP_FIXED
+};
+
+typedef struct vfp_operation {
+    uint8_t kind, d, n, m, size;
+} vfp_operation;
+
+/* Use byte offsets into the register bank so that S writes preserve their
+ * sibling S register and D writes can use either half of the bank. */
+static vfp_operation vfp_decode(uint32_t w)
 {
-    const unsigned size = w >> 8 & 1 ? 8 : 4, vd = w >> 12 & 15, d = w >> 22 & 1, vn = w >> 16 & 15, n = w >> 7 & 1, vm = w & 15, m = w >> 5 & 1;
-    const int op = w >> 6 & 1;
-    uint8_t *to = size == 8 ? vfp_d(e, d << 4 | vd) : vfp_s(e, vd << 1 | d);
-    const double x = vfp_get(e, vn, n, size), y = vfp_get(e, vm, m, size), a = fp_get(to, 0, size);
-    double r;
-    if ((w & 0x0f000e10u) != 0x0e000a00u) return 0;
-    switch (w >> 20 & 11) {
-        case 0:
-        case 1: /* Two roundings. */
-            r = fp_binary(0, x, y, size);
-            r = fp_binary(2, w >> 20 & 1 ? vfp_negated(a) : a, op ? vfp_negated(r) : r, size);
-            break;
-        case 2: r = fp_binary(op ? 8 : 0, x, y, size); break;
-        case 3: r = fp_binary(op ? 3 : 2, x, y, size); break;
-        case 8:
-            if (op) return 0;
-            r = fp_binary(1, x, y, size);
-            break;
-        case 9: r = fp_fused(op ? vfp_negated(x) : x, y, vfp_negated(a), size); break;
-        case 10: r = fp_fused(op ? vfp_negated(x) : x, y, a, size); break;
-        default: {
-            const uint8_t *from = size == 8 ? vfp_d(e, m << 4 | vm) : vfp_s(e, vm << 1 | m);
-            uint8_t out[8] = {0};
-            uint64_t value;
-            if (!op) { /* VMOV immediate */
-                value = fp_constant(vn << 4 | vm, size);
-                arm_vector_put(to, 0, size, value);
-                return 1;
-            }
-            memcpy(out, from, size);
-            switch (vn) {
-                case 0: if (n) out[size - 1] &= 0x7f; break;
-                case 1:
-                    if (n) fp_put(out, 0, size, y < 0 ? (double)NAN : size == 4 ? (double)sqrtf((float)y) : sqrt(y));
-                    else out[size - 1] ^= 0x80;
-                    break;
-                case 4:
-                case 5: {
-                    const double z = vn == 5 ? 0.0 : y;
-                    e->arm.fpsr = (e->arm.fpsr & UINT32_C(0x0fffffff)) | (a != a || z != z ? UINT32_C(0x30000000) : a == z ? UINT32_C(0x60000000) : a < z ? UINT32_C(0x80000000) : UINT32_C(0x20000000));
-                    return 1;
-                }
-                case 7:
-                    if (!n) return 0;
-                    if (size == 8) fp_put(vfp_s(e, vd << 1 | d), 0, 4, y);
-                    else fp_put(vfp_d(e, d << 4 | vd), 0, 8, y);
-                    return 1;
-                case 8:
-                    value = arm_vector_lane(vfp_s(e, vm << 1 | m), 0, 4);
-                    fp_from_integer(out, 0, size, n ? (uint64_t)(int64_t)(int32_t)value : value, (int)n, 0);
-                    break;
-                case 12:
-                case 13:
-                    value = fp_to_integer(y, 32, vn & 1, n ? 3 : 0);
-                    arm_vector_put(vfp_s(e, vd << 1 | d), 0, 4, value);
-                    return 1;
-                case 10:
-                case 11:
-                case 14:
-                case 15: { /* Fixed point, in place */
-                    const unsigned width = n ? 32 : 16;
-                    const int fraction = (int)width - (int)(vm << 1 | m);
-                    if (fraction < 0) return 0;
-                    if (vn & 4) {
-                        value = fp_to_integer(ldexp(a, fraction), 64, 1, 3);
-                        value = simd_saturate((int64_t)value, width / 8, !(vn & 1));
-                        if (!(vn & 1)) value = (uint64_t)xxemul_sign_extend(value, (uint8_t)(width / 8));
-                        memset(to, 0, size);
-                        arm_vector_put(to, 0, size, value);
-                    } else {
-                        value = fp_lane(to, 0, width / 8, !(vn & 1));
-                        fp_from_integer(to, 0, size, value, !(vn & 1), (unsigned)fraction);
-                    }
-                    return 1;
-                }
-                default: return 0;
-            }
-            memcpy(to, out, size);
-            return 1;
+    static const uint8_t arithmetic[12][2] = {
+        {VFP_MLA, VFP_MLS}, {VFP_NMLS, VFP_NMLA},
+        {VFP_MUL, VFP_NMUL}, {VFP_ADD, VFP_SUB},
+        {0, 0}, {0, 0}, {0, 0}, {0, 0}, {VFP_DIV, 0},
+        {VFP_FNMA, VFP_FNMS}, {VFP_FMA, VFP_FMS}, {0, 0}
+    };
+    const unsigned size = w >> 8 & 1 ? 8 : 4;
+    const unsigned vd = w >> 12 & 15, vd_high = w >> 22 & 1;
+    const unsigned vn = w >> 16 & 15, vn_high = w >> 7 & 1;
+    const unsigned vm = w & 15, vm_high = w >> 5 & 1;
+    const unsigned op = w >> 20 & 11, bit = w >> 6 & 1;
+    vfp_operation result = {0};
+    if ((w & 0x0f000e10u) != 0x0e000a00u) return result;
+    result.size = (uint8_t)size;
+    result.d = (uint8_t)((size == 8 ? vd_high << 4 | vd : vd << 1 | vd_high) * size);
+    result.n = (uint8_t)((size == 8 ? vn_high << 4 | vn : vn << 1 | vn_high) * size);
+    result.m = (uint8_t)((size == 8 ? vm_high << 4 | vm : vm << 1 | vm_high) * size);
+    if (op != 11) result.kind = arithmetic[op][bit];
+    else if (!bit) {
+        result.kind = VFP_IMMEDIATE;
+        result.m = (uint8_t)(vn << 4 | vm);
+    } else {
+        switch (vn) {
+            case 0: result.kind = vn_high ? VFP_ABS : VFP_MOV; break;
+            case 1: result.kind = vn_high ? VFP_SQRT : VFP_NEG; break;
+            case 4: result.kind = VFP_CMP; break;
+            case 5: result.kind = VFP_CMP_ZERO; break;
+            case 7:
+                if (!vn_high) break;
+                result.kind = VFP_CHANGE_WIDTH;
+                result.d = (uint8_t)(size == 8 ? (vd << 1 | vd_high) * 4 : (vd_high << 4 | vd) * 8);
+                break;
+            case 8:
+                result.kind = vn_high ? VFP_FROM_SIGNED : VFP_FROM_UNSIGNED;
+                result.m = (uint8_t)((vm << 1 | vm_high) * 4);
+                break;
+            case 12:
+            case 13:
+                result.kind = vn == 12 ? VFP_TO_UNSIGNED : VFP_TO_SIGNED;
+                result.d = (uint8_t)((vd << 1 | vd_high) * 4);
+                result.n = (uint8_t)(vn_high ? 3 : 0);
+                break;
+            case 10:
+            case 11:
+            case 14:
+            case 15: result.kind = VFP_FIXED; break;
         }
     }
-    fp_put(to, 0, size, r);
+    return result;
+}
+
+static void vfp_execute(xxemul *e, unsigned op, unsigned d, unsigned n, unsigned m, unsigned size)
+{
+    uint8_t *bank = (uint8_t *)(void *)&e->arm.v;
+    uint8_t *to = bank + d;
+    const uint8_t *from = bank + m;
+    double x, y, a, r;
+    uint64_t value;
+    if (op <= VFP_FMS) {
+        x = fp_get(bank + n, 0, size);
+        y = fp_get(from, 0, size);
+        if (op >= VFP_MUL && op <= VFP_DIV) {
+            static const uint8_t binary[] = {0, 8, 2, 3, 1};
+            r = fp_binary(binary[op - VFP_MUL], x, y, size);
+        } else {
+            a = fp_get(to, 0, size);
+            if (op <= VFP_NMLS) {
+                r = fp_binary(0, x, y, size);
+                if (op == VFP_NMLS || op == VFP_NMLA) a = vfp_negated(a);
+                if (op == VFP_MLS || op == VFP_NMLA) r = vfp_negated(r);
+                r = fp_binary(2, a, r, size);
+            } else {
+                if (op == VFP_FNMS || op == VFP_FMS) x = vfp_negated(x);
+                if (op == VFP_FNMA || op == VFP_FNMS) a = vfp_negated(a);
+                r = fp_fused(x, y, a, size);
+            }
+        }
+        fp_put(to, 0, size, r);
+        return;
+    }
+    switch (op) {
+        case VFP_IMMEDIATE:
+            arm_vector_put(to, 0, size, fp_constant(m, size));
+            break;
+        case VFP_MOV:
+        case VFP_ABS:
+        case VFP_NEG:
+            memmove(to, from, size);
+            if (op == VFP_ABS) to[size - 1] &= 0x7f;
+            else if (op == VFP_NEG) to[size - 1] ^= 0x80;
+            break;
+        case VFP_SQRT:
+            fp_put(to, 0, size, fp_sqrt(fp_get(from, 0, size), size));
+            break;
+        case VFP_CMP:
+        case VFP_CMP_ZERO:
+            e->arm.fpsr = (e->arm.fpsr & UINT32_C(0x0fffffff)) |
+                          fp_nzcv(fp_get(to, 0, size), op == VFP_CMP ? fp_get(from, 0, size) : 0.0);
+            break;
+        case VFP_CHANGE_WIDTH:
+            fp_put(to, 0, 12 - size, fp_get(from, 0, size));
+            break;
+        case VFP_FROM_UNSIGNED:
+        case VFP_FROM_SIGNED:
+            value = arm_vector_lane(from, 0, 4);
+            if (op == VFP_FROM_SIGNED) value = (uint64_t)(int64_t)(int32_t)value;
+            fp_from_integer(to, 0, size, value, op == VFP_FROM_SIGNED, 0);
+            break;
+        case VFP_TO_UNSIGNED:
+        case VFP_TO_SIGNED:
+            arm_vector_put(to, 0, 4, fp_to_integer(fp_get(from, 0, size), 32, op == VFP_TO_SIGNED, n));
+            break;
+    }
+}
+
+static int vfp_data(xxemul *e, uint32_t w)
+{
+    const vfp_operation op = vfp_decode(w);
+    if (!op.kind) return 0;
+    if (op.kind == VFP_FIXED) {
+        const unsigned vn = w >> 16 & 15, width = w >> 7 & 1 ? 32 : 16;
+        const int fraction = (int)width - (int)((w & 15) << 1 | (w >> 5 & 1));
+        uint8_t *to = (uint8_t *)(void *)&e->arm.v + op.d;
+        uint64_t value;
+        if (fraction < 0) return 0;
+        if (vn & 4) {
+            value = fp_to_integer(ldexp(fp_get(to, 0, op.size), fraction), 64, 1, 3);
+            value = simd_saturate((int64_t)value, width / 8, !(vn & 1));
+            if (!(vn & 1)) value = (uint64_t)xxemul_sign_extend(value, (uint8_t)(width / 8));
+            arm_vector_put(to, 0, op.size, value);
+        } else {
+            value = fp_lane(to, 0, width / 8, !(vn & 1));
+            fp_from_integer(to, 0, op.size, value, !(vn & 1), (unsigned)fraction);
+        }
+    } else vfp_execute(e, op.kind, op.d, op.n, op.m, op.size);
     return 1;
 }
-static int vfp_memory(xxemul *e, uint32_t w, uint64_t pc, xxemul_status *status)
+
+enum { VFP_LOAD = 1, VFP_WRITEBACK = 2, VFP_INCREMENT_AFTER = 4 };
+typedef struct vfp_mem_operation {
+    uint32_t offset;
+    uint8_t d, n, size_words, flags;
+} vfp_mem_operation;
+
+static vfp_mem_operation vfp_mem_decode(uint32_t w)
 {
     const unsigned rn = w >> 16 & 15, wide = w >> 8 & 1, bytes = (w & 255) * 4;
-    const int up = w >> 23 & 1, before = w >> 24 & 1, back = w >> 21 & 1, load = w >> 20 & 1;
+    const int up = w >> 23 & 1, before = w >> 24 & 1, back = w >> 21 & 1;
     const unsigned first = wide ? (w >> 22 & 1) << 4 | (w >> 12 & 15) : (w >> 12 & 15) << 1 | (w >> 22 & 1);
-    const uint64_t base = rn == 15 ? (e->mode == XXEMUL_MODE_ARM_T32 ? pc + 4 : pc + 8) & ~UINT64_C(3) : vfp_core(e, rn);
-    if ((w & 0x0e000e00u) != 0x0c000a00u || (!before && !up)) return 0;
-    if (before && !back) { /* VLDR, VSTR */
-        const uint64_t at = (uint32_t)(up ? base + bytes : base - bytes);
-        uint8_t *v = wide ? vfp_d(e, first) : vfp_s(e, first);
-        *status = load ? xxemul_arm_guest_read_memory(e, at, v, wide ? 8 : 4) : xxemul_arm_guest_write_memory(e, at, v, wide ? 8 : 4);
-        return 1;
+    const unsigned reg_size = wide ? 8 : 4;
+    vfp_mem_operation op = {0};
+    if ((w & 0x0e000e00u) != 0x0c000a00u || (!before && !up)) return op;
+    op.n = (uint8_t)rn;
+    op.d = (uint8_t)(first * reg_size);
+    op.flags = (uint8_t)((w >> 20) & VFP_LOAD);
+    op.offset = up ? bytes : 0u - bytes;
+    if (before && !back) op.size_words = (uint8_t)(reg_size / 4);
+    else if (before != up && rn != 15) {
+        const unsigned size = bytes & ~(wide ? 7u : 0u);
+        if (op.d + size <= (wide ? 256u : 128u)) op.size_words = (uint8_t)(size / 4);
+        if (back) op.flags |= VFP_WRITEBACK;
+        if (up) op.flags |= VFP_INCREMENT_AFTER;
     }
-    if (before == up || rn == 15) return 0;
-    const unsigned size = bytes & ~(wide ? 7u : 0u);
-    const uint64_t at = (uint32_t)(up ? base : base - bytes);
-    uint8_t *v = wide ? vfp_d(e, first) : vfp_s(e, first);
-    if (!size || first * (wide ? 8 : 4) + size > (wide ? 256u : 128u)) return 0;
-    *status = load ? xxemul_arm_guest_read_memory(e, at, v, size) : xxemul_arm_guest_write_memory(e, at, v, size);
-    if (*status == XXEMUL_STATUS_OK && back) vfp_core_put(e, rn, up ? base + bytes : base - bytes);
+    return op;
+}
+
+static int vfp_memory(xxemul *e, uint32_t w, uint64_t pc, xxemul_status *status)
+{
+    const vfp_mem_operation op = vfp_mem_decode(w);
+    if (!op.size_words) return 0;
+    const uint32_t base = op.n == 15 ? (uint32_t)(pc + (e->mode == XXEMUL_MODE_ARM_T32 ? 4u : 8u)) & ~3u : (uint32_t)vfp_core(e, op.n);
+    const uint32_t next = base + op.offset;
+    const uint32_t at = op.flags & VFP_INCREMENT_AFTER ? base : next;
+    uint8_t *v = (uint8_t *)(void *)&e->arm.v + op.d;
+    const unsigned size = op.size_words * 4u;
+    *status = op.flags & VFP_LOAD ? xxemul_arm_guest_read_memory(e, at, v, size) : xxemul_arm_guest_write_memory(e, at, v, size);
+    if (*status == XXEMUL_STATUS_OK && (op.flags & VFP_WRITEBACK)) vfp_core_put(e, op.n, next);
     return 1;
 }
 static int simd_memory(xxemul *e, uint32_t w, xxemul_status *status)
@@ -266,6 +349,12 @@ static int simd_data(xxemul *e, uint32_t w)
     uint8_t n[16], m[16], d[16], out[16] = {0};
     unsigned written = total;
     int ok = 1;
+    const arm_vec_op decoded = arm_vec_a32_decode(w);
+    if (decoded.kind) {
+        arm_vec_execute(vfp_d(e, decoded.d), vfp_d(e, decoded.n), vfp_d(e, decoded.m),
+                        decoded.kind, decoded.aux, decoded.size, decoded.flags, decoded.immediate, 0);
+        return 1;
+    }
     memcpy(n, vfp_d(e, vn), vn == 31 ? 8 : 16);
     memcpy(m, vfp_d(e, vm), vm == 31 ? 8 : 16);
     memcpy(d, vfp_d(e, vd), vd == 31 ? 8 : 16);
@@ -577,6 +666,14 @@ static int arm32_core(xxemul *e, uint32_t w, uint64_t pc, xxemul_status *status)
     return 0;
 }
 /* 0: not one of these. */
+static uint32_t arm_neon_word(uint32_t w, int thumb)
+{
+    if (!thumb) return w;
+    if ((w >> 24u & 0xefu) == 0xefu) return (w & 0x00ffffffu) | 0xf2000000u | (w >> 28u & 1u) << 24u;
+    if (w >> 24u == 0xf9u) return (w & 0x00ffffffu) | 0xf4000000u;
+    return w;
+}
+
 static int xxemul_arm_vfp(xxemul *e, uint64_t pc, xxemul_status *status)
 {
     uint8_t b[4];
@@ -586,8 +683,8 @@ static int xxemul_arm_vfp(xxemul *e, uint64_t pc, xxemul_status *status)
         w = (uint32_t)b[1] << 24 | (uint32_t)b[0] << 16 | (uint32_t)b[3] << 8 | b[2];
         if (w >> 29 != 7 || !(w >> 27 & 3)) return 0;
         if (arm32_core(e, w, pc, status)) return 1;
-        if ((w >> 24 & 0xef) == 0xef) w = (w & 0x00ffffffu) | 0xf2000000u | (w >> 28 & 1) << 24;
-        else if (w >> 24 == 0xf9) w = (w & 0x00ffffffu) | 0xf4000000u;
+        const uint32_t neon = arm_neon_word(w, 1);
+        if (neon != w) w = neon;
         else if (w >> 28 != 0xe) return 0;
     } else w = b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
     if (e->mode == XXEMUL_MODE_ARM_A32 && arm32_core(e, w, pc, status)) return 1;

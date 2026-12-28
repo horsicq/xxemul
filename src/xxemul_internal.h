@@ -525,12 +525,17 @@ struct xxemul {
     } step_ring[64];
     unsigned step_ring_pos;
     int step_trace;
-    /* Canonical physical x87/MMX bits. Numeric arrays below are derived
-     * contiguous-stack caches, with the inherited binary64/exact-int precision.
-     * Never serialize arbitrary register bits through those numeric caches. */
+    /* Canonical physical x87/MMX bits. The old numeric cache slots stay at
+     * their original offsets so existing machine and thread states can load. */
     uint8_t x87_raw[8][10];
     uint16_t x87_tags;
-    double x87_stack[8];
+    union {
+        double x87_stack[8];
+        struct {
+            uint64_t ip, data;
+            uint16_t cs, ds, opcode;
+        } x87_env;
+    };
     uint64_t x87_int_val[8];
     uint8_t x87_is_int[8];
     uint8_t x87_depth;
@@ -948,8 +953,10 @@ uint64_t xxemul_mips64_run_fast(xxemul *emulator, uint64_t limit);
 uint64_t xxemul_ppc_run_fast(xxemul *emulator, uint64_t limit);
 uint64_t xxemul_riscv_run_fast(xxemul *emulator, uint64_t limit);
 xxemul_status xxemul_x86_load_segment(xxemul *emulator, uint8_t segment_index, uint16_t selector);
-xxemul_status xxemul_x87_push(xxemul *emulator, double value);
-xxemul_status xxemul_x87_pop(xxemul *emulator);
+int xxemul_x87_read_double(const xxemul *emulator, unsigned index, double *value);
+void xxemul_x87_write_double(xxemul *emulator, double value, int replace_pair);
+/* Pop ST(0) truncated to 64 bits, from all 80 bits of the register. */
+xxemul_status xxemul_x87_pop_truncated(xxemul *emulator, uint64_t *value);
 void xxemul_x86_reset_x87(xxemul *emulator);
 xxemul_status xxemul_x86_dispatch_pending_page_fault(xxemul *emulator, xxemul_step_info *info, uint64_t fault_ip);
 int xxemul_dpmi_wants_exception(const xxemul *emulator, uint32_t fault);
