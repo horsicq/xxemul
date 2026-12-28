@@ -63,7 +63,15 @@ static uint64_t XXEMUL_FLAT_LOOP(xxemul *emulator, XXEMUL_FLAT_VIEW *view, uint6
 
             switch (fast->kind) {
 #include "xxemul_x86_quick.inc"
+#ifdef XXEMUL_FLAT_VECTOR_DATA
+#undef XXEMUL_FLAT_DATA
+#define XXEMUL_FLAT_DATA(emulator, view, address, size, allowed) XXEMUL_FLAT_VECTOR_DATA(view, address, size, (allowed) == 0x44u)
+#endif
 #include "xxemul_x86_quick_sse.inc"
+#ifdef XXEMUL_FLAT_VECTOR_DATA
+#undef XXEMUL_FLAT_DATA
+#define XXEMUL_FLAT_DATA(emulator, view, address, size, allowed) XXEMUL_FLAT_SCALAR_DATA(view, address, size, (allowed) == 0x44u)
+#endif
 #include "xxemul_x86_fast_flags.inc"
 #if XXEMUL_FLAT_WIDTH == 4u
                 case XXEMUL_FAST_X87_MOVE:

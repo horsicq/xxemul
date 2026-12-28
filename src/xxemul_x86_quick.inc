@@ -14,6 +14,38 @@
     } while (0)
 
 case XXEMUL_FAST_QUICK_NOP: goto finished;
+case XXEMUL_FAST_QUICK_PARTIAL_LOAD:
+    data = XXEMUL_FLAT_DATA(emulator, view, xxemul_x86_quick_address(gpr, fast) & address_mask, fast->source_size, 0x66u);
+    if (data == NULL) goto stopped;
+    xxemul_x86_fast_set_register(&gpr[fast->destination], xxemul_x86_fast_load(data, fast->source_size), size,
+                                 fast->destination_shift, address_mask);
+    goto finished;
+case XXEMUL_FAST_QUICK_NOT:
+    gpr[fast->destination] = ~gpr[fast->destination] & xxemul_x86_size_mask[size];
+    goto finished;
+case XXEMUL_FAST_QUICK_XCHG:
+    left = gpr[fast->destination];
+    gpr[fast->destination] = gpr[fast->source] & xxemul_x86_size_mask[size];
+    gpr[fast->source] = left & xxemul_x86_size_mask[size];
+    goto finished;
+case XXEMUL_FAST_QUICK_ROTATE: {
+    const unsigned count = (unsigned)fast->immediate;
+    const uint64_t value = gpr[fast->destination];
+    uint64_t flags;
+    if (size == 4u) {
+        const uint32_t word = (uint32_t)value;
+        result = (word >> count) | (word << (32u - count));
+    } else result = (value >> count) | (value << (64u - count));
+    xxemul_x86_settle_flags(emulator, &pending);
+    flags = (emulator->x86.flags & ~XXEMUL_X86_FLAG_CF) | ((result >> fast->source_shift) & 1u);
+    if (fast->condition != 255u) {
+        const uint64_t overflow = (result >> (size * 8u - 1u)) ^ (result >> fast->condition);
+        flags = (flags & ~XXEMUL_X86_FLAG_OF) | ((overflow & 1u) * XXEMUL_X86_FLAG_OF);
+    }
+    emulator->x86.flags = flags;
+    gpr[fast->destination] = result;
+    goto finished;
+}
 case XXEMUL_FAST_QUICK_PARTIAL_MOVE:
     xxemul_x86_fast_set_register(&gpr[fast->destination], gpr[fast->source] & xxemul_x86_size_mask[fast->source_size], size, 0u, address_mask);
     goto finished;

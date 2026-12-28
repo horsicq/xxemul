@@ -66,6 +66,7 @@ enum {
     XXEMUL_FAST_QUICK_SHLD_4, XXEMUL_FAST_QUICK_SHRD_4, XXEMUL_FAST_QUICK_MUL_WIDE_4,
     XXEMUL_FAST_QUICK_SHL_REGISTER, XXEMUL_FAST_QUICK_SHR_REGISTER, XXEMUL_FAST_QUICK_SAR_REGISTER,
     XXEMUL_FAST_QUICK_TEST_HIGH_CONSTANT,
+    XXEMUL_FAST_QUICK_PARTIAL_LOAD, XXEMUL_FAST_QUICK_XCHG, XXEMUL_FAST_QUICK_NOT, XXEMUL_FAST_QUICK_ROTATE,
     XXEMUL_FAST_QUICK_LOAD_PAIR_4, XXEMUL_FAST_QUICK_PUSH_PAIR, XXEMUL_FAST_QUICK_POP_PAIR, XXEMUL_FAST_QUICK_POP_RET,
     XXEMUL_FAST_QUICK_ADD_CMP_CONSTANT, XXEMUL_FAST_QUICK_CMP_LOAD_SET,
     XXEMUL_FAST_QUICK_MOVE_PAIR, XXEMUL_FAST_QUICK_MOVE_SUB, XXEMUL_FAST_QUICK_PUSH_MOVE, XXEMUL_FAST_QUICK_STORE_ADD,
@@ -975,6 +976,8 @@ typedef struct xxemul_x86_flat_view {
 #if XXEMUL_ENABLE_ELF
     xxemul_linux_process *linux_process;
     xxemul_linux_fast_memory *memory; /* kept by the process until its mappings change */
+    uint64_t stack_low, stack_span;
+    uint8_t *stack_data;
 #endif
 } xxemul_x86_flat_view;
 
@@ -1016,6 +1019,44 @@ static XXEMUL_ALWAYS_INLINE uint8_t *xxemul_x86_fast_linux_data(xxemul_x86_flat_
 
     if (entry->tag == address - offset && offset + size <= 4096u && (!writing || entry->writable)) return entry->data + offset;
     return xxemul_x86_fast_linux_lookup(view, address, size, writing);
+}
+
+static XXEMUL_FAST_OUT_OF_LINE uint8_t *xxemul_x86_fast_linux_outside_stack(
+    xxemul_x86_flat_view *view, uint64_t address, uint8_t size, int writing)
+{
+    return xxemul_x86_fast_linux_data(view, address, size, writing);
+}
+
+static XXEMUL_ALWAYS_INLINE uint8_t *xxemul_x86_fast_linux_stack_data(xxemul_x86_flat_view *view, uint64_t address, uint8_t size, int writing)
+{
+    const uint64_t offset = address - view->stack_low;
+    if (size <= 16u && offset < view->stack_span) return view->stack_data + (size_t)offset;
+    return xxemul_x86_fast_linux_outside_stack(view, address, size, writing);
+}
+
+/* x86-64 vector loops also stream through data outside the stack mapping.
+ * Keep the page-table hit inline for those accesses. */
+static XXEMUL_ALWAYS_INLINE uint8_t *xxemul_x86_fast_linux_vector_data(
+    xxemul_x86_flat_view *view, uint64_t address, uint8_t size, int writing)
+{
+    const uint64_t offset = address - view->stack_low;
+    if (size <= 16u && offset < view->stack_span) return view->stack_data + (size_t)offset;
+    return xxemul_x86_fast_linux_data(view, address, size, writing);
+}
+
+/* The process cannot remap memory until it leaves the flat loop. A writable
+ * span remains usable even if a different address displaces its page tag. */
+static XXEMUL_FAST_OUT_OF_LINE void xxemul_x86_fast_linux_stack(xxemul_x86_flat_view *view, uint64_t sp)
+{
+    const xxemul_linux_fast_mapping *range = xxemul_x86_fast_linux_range(view, sp);
+    view->stack_low = 0u;
+    view->stack_span = 0u;
+    view->stack_data = NULL;
+    if (range != NULL && range->writable && range->high - range->low >= 16u) {
+        view->stack_low = range->low;
+        view->stack_span = range->high - range->low - 15u;
+        view->stack_data = range->data;
+    }
 }
 #endif
 
@@ -1208,7 +1249,7 @@ static uint64_t xxemul_x86_fast_segment_address(const xxemul *emulator, const xx
 
 #if XXEMUL_ENABLE_ELF
 #define XXEMUL_FLAT_WINDOWS 0
-#define XXEMUL_FLAT_DATA(emulator, view, address, size, allowed) xxemul_x86_fast_linux_data(view, address, size, (allowed) == 0x44u)
+#define XXEMUL_FLAT_DATA(emulator, view, address, size, allowed) xxemul_x86_fast_linux_stack_data(view, address, size, (allowed) == 0x44u)
 
 #define XXEMUL_FLAT_LOOP xxemul_x86_run_linux32
 #define XXEMUL_FLAT_WIDTH 4u
@@ -1216,12 +1257,21 @@ static uint64_t xxemul_x86_fast_segment_address(const xxemul *emulator, const xx
 #undef XXEMUL_FLAT_LOOP
 #undef XXEMUL_FLAT_WIDTH
 
+#undef XXEMUL_FLAT_DATA
+#define XXEMUL_FLAT_DATA(emulator, view, address, size, allowed) xxemul_x86_fast_linux_data(view, address, size, (allowed) == 0x44u)
+
+/* Use the stack span for vector accesses. Scalar x86-64 accesses
+ * retain the shorter page-cache path for other mappings. */
+#define XXEMUL_FLAT_SCALAR_DATA xxemul_x86_fast_linux_data
+#define XXEMUL_FLAT_VECTOR_DATA xxemul_x86_fast_linux_vector_data
 #define XXEMUL_FLAT_LOOP xxemul_x86_run_linux64
 #define XXEMUL_FLAT_WIDTH 8u
 #include "xxemul_x86_flat_loop.inc"
 #undef XXEMUL_FLAT_LOOP
 #undef XXEMUL_FLAT_WIDTH
 #undef XXEMUL_FLAT_DATA
+#undef XXEMUL_FLAT_SCALAR_DATA
+#undef XXEMUL_FLAT_VECTOR_DATA
 #undef XXEMUL_FLAT_WINDOWS
 #endif
 
@@ -1241,6 +1291,7 @@ static uint64_t xxemul_x86_run_fast_impl(xxemul *emulator, uint64_t limit, int a
         view.linux_process = emulator->linux_process;
         view.memory = xxemul_linux_fast_memory_get(emulator->linux_process);
         if (view.memory == NULL) return 0u;
+        xxemul_x86_fast_linux_stack(&view, emulator->x86.gpr[XXEMUL_X86_RSP] & xxemul_x86_size_mask[width]);
     } else if (emulator->elf_primary != NULL) return 0u;
     else
 #endif

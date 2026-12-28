@@ -254,6 +254,10 @@ static void xxemul_x86_quicken(xxemul_x86_fast_operation *fast)
         default: break;
     }
     if (fast->memory != XXEMUL_FAST_MEMORY_DESTINATION && fast->destination == XXEMUL_FAST_NO_REGISTER) return;
+    if (fast->kind == XXEMUL_FAST_MOV && fast->memory == XXEMUL_FAST_MEMORY_SOURCE && fast->size < 4u) {
+        fast->kind = XXEMUL_FAST_QUICK_PARTIAL_LOAD;
+        return;
+    }
     if (fast->destination_shift != 0u || fast->source_shift != 0u) return;
     if (fast->kind == XXEMUL_FAST_SET && fast->memory == XXEMUL_FAST_MEMORY_NONE) {
         fast->kind = XXEMUL_FAST_QUICK_SET;
@@ -311,6 +315,30 @@ static void xxemul_x86_quicken(xxemul_x86_fast_operation *fast)
             case XXEMUL_FAST_DEC: quick = XXEMUL_FAST_QUICK_DEC; break;
             case XXEMUL_FAST_LEA: quick = XXEMUL_FAST_QUICK_LEA; break;
             case XXEMUL_FAST_ADD: quick = from_register ? XXEMUL_FAST_QUICK_ADD : constant ? XXEMUL_FAST_QUICK_ADD_CONSTANT : XXEMUL_FAST_QUICK_ADD_LOAD; break;
+            case XXEMUL_FAST_XCHG: if (from_register) quick = XXEMUL_FAST_QUICK_XCHG; break;
+            case XXEMUL_FAST_NOT: if (constant) quick = XXEMUL_FAST_QUICK_NOT; break;
+            case XXEMUL_FAST_ROL:
+            case XXEMUL_FAST_ROR:
+                if (constant) {
+                    const unsigned bits = fast->size * 8u, count = (unsigned)fast->immediate & (bits - 1u);
+                    if (count == 0u) {
+                        /* Step only writes a zero-count result for a dword
+                         * register in long mode, to clear its high half. */
+                        if (fast->size == 4u && fast->address_size == 8u) {
+                            fast->source = fast->destination;
+                            fast->source_size = fast->size;
+                            fast->kind = XXEMUL_FAST_QUICK_MOVE;
+                        } else fast->kind = XXEMUL_FAST_QUICK_NOP;
+                        return;
+                    }
+                    /* Both directions use a right rotate. Retain the positions
+                     * of the carry and overflow bits for the original direction. */
+                    fast->source_shift = (uint8_t)(fast->kind == XXEMUL_FAST_ROL ? 0u : bits - 1u);
+                    fast->condition = (uint8_t)(count != 1u ? 255u : fast->kind == XXEMUL_FAST_ROL ? 0u : bits - 2u);
+                    fast->immediate = fast->kind == XXEMUL_FAST_ROL ? bits - count : count;
+                    quick = XXEMUL_FAST_QUICK_ROTATE;
+                }
+                break;
             case XXEMUL_FAST_ADC: if (from_register) quick = XXEMUL_FAST_QUICK_ADC; break;
             case XXEMUL_FAST_SBB: quick = from_register ? XXEMUL_FAST_QUICK_SBB : constant ? XXEMUL_FAST_QUICK_SBB_CONSTANT : quick; break;
             case XXEMUL_FAST_SUB: quick = from_register ? XXEMUL_FAST_QUICK_SUB : constant ? XXEMUL_FAST_QUICK_SUB_CONSTANT : XXEMUL_FAST_QUICK_SUB_LOAD; break;

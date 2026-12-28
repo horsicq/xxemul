@@ -3878,6 +3878,12 @@ xxemul_status xxemul_linux_dispatch(xxemul_linux_process *process)
         if (process->first_syscall_count < sizeof(process->first_syscalls) / sizeof(process->first_syscalls[0]))
             process->first_syscalls[process->first_syscall_count++] = number;
     }
+    /* The Thumb interpreter keeps ranges between runs. Drop them before
+     * an ARM32 syscall, which can partially change mappings before failing. */
+    if (process->fast_memory != NULL && emulator->arch == XXEMUL_ARCH_ARM && !process->is_64) {
+        memset(process->fast_memory->mapping, 0, sizeof(process->fast_memory->mapping));
+        process->fast_memory->next = 0u;
+    }
     process->argument_fault = 0;
     process->legacy_stat = 0;
     process->console_blocked = 0;
