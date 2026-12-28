@@ -108,14 +108,14 @@ function(cx_universal_frontends name build_console build_tui build_gui)
 
     if(build_console)
         add_executable(${name} "${shared}/retro_main.c" "${shared}/retro_terminal.c"
-            "${shared}/guest_dispatch.c" ${_objs})
+            "${shared}/guest_dispatch.c" "${shared}/com_kind.c" ${_objs})
         target_compile_definitions(${name} PRIVATE ${_common} CX_RETRO_CONSOLE=1)
         _cx_universal_finish(${name} "${shared}" "${_cpm}" CONSOLE)
     endif()
 
     if(build_tui)
         add_executable(${name}TUI "${shared}/retro_main.c" "${shared}/retro_terminal.c"
-            "${shared}/retro_screen.c" "${shared}/guest_dispatch.c" ${_objs})
+            "${shared}/retro_screen.c" "${shared}/guest_dispatch.c" "${shared}/com_kind.c" ${_objs})
         target_compile_definitions(${name}TUI PRIVATE ${_common} CX_RETRO_TUI=1)
         _cx_universal_finish(${name}TUI "${shared}" "${_cpm}" TUI)
     endif()
@@ -129,7 +129,7 @@ function(cx_universal_frontends name build_console build_tui build_gui)
         endif()
         add_executable(${name}GUI WIN32 MACOSX_BUNDLE "${shared}/retro_main.c"
             "${shared}/retro_gui.c" "${shared}/retro_screen.c" "${shared}/display_input.c"
-            "${shared}/guest_dispatch.c" ${_objs})
+            "${shared}/guest_dispatch.c" "${shared}/com_kind.c" ${_objs})
         target_compile_definitions(${name}GUI PRIVATE ${_common} CX_RETRO_GUI=1)
         target_link_libraries(${name}GUI PRIVATE xxwidgets::settings xxwidgets::xxwidgets xxvis::xxvis)
         _cx_universal_finish(${name}GUI "${shared}" "${_cpm}" GUI)

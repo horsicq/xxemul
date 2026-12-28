@@ -11,6 +11,9 @@
 #include "guest_backend.h"
 #include "guest_machine.h"
 #include "guest_mounts.h"
+#ifdef CX_UNIVERSAL_HAS_CPM
+#include "com_kind.h"
+#endif
 #if defined(CX_UNIVERSAL_HAS_NETBSD) || defined(CX_UNIVERSAL_HAS_OPENBSD)
 #include <xxemul/xxemul_elf.h>
 #endif
@@ -179,6 +182,20 @@ static int atari_image(FILE *f, const uint8_t *head, const char *path)
 #endif
 }
 
+/* A .COM file is raw code of DOS or CP/M: the code itself tells which. */
+static const char *com_program(FILE *f)
+{
+    const char *kind = "com";
+#ifdef CX_UNIVERSAL_HAS_CPM
+    uint8_t *image = malloc(65536u);
+    if (image && fseek(f, 0, SEEK_SET) == 0 && com_is_cpm(image, fread(image, 1, 65536u, f))) kind = "cpm";
+    free(image);
+#else
+    (void)f;
+#endif
+    return kind;
+}
+
 /* Returns a static format-name string, or NULL when unrecognised. */
 static const char *sniff_format(const char *path)
 {
@@ -226,7 +243,7 @@ static const char *sniff_format(const char *path)
         const char *dot = strrchr(path, '.');
         if (dot && (dot[1] == 'c' || dot[1] == 'C') && (dot[2] == 'o' || dot[2] == 'O') &&
             (dot[3] == 'm' || dot[3] == 'M') && dot[4] == '\0')
-            result = "com";
+            result = com_program(f);
     }
     fclose(f);
     return result;
