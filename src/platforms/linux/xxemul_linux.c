@@ -1028,7 +1028,7 @@ static int freebsd_map_interpreter(xxemul_linux_process *process)
     linux_map *map;
     int ok = 0;
     if (process->tux) {
-        if (!process->emulator->elf_as_is) return 1;
+        if (!process->emulator->elf_as_is || xxemul_elf_linux_linker(process->self_data, process->self_size)) return 1;
         if (!xxemul_elf_linux_dynamic(process->self_data, process->self_size, asked, sizeof(asked))) return 0;
         names[0] = asked;
     } else if (!process->freebsd || !(process->netbsd ? xxemul_elf_netbsd(process->self_data, process->self_size) == 1 : process->openbsd ? xxemul_elf_openbsd(process->self_data, process->self_size) == 1 : xxemul_elf_freebsd_dynamic(process->self_data, process->self_size)))

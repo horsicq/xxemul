@@ -146,6 +146,57 @@ int xxemul_elf_linux_dynamic(const uint8_t *image, size_t size, char *name, size
     return 0;
 }
 
+/* The Linux dynamic linker started as a program: a library with an entry whose
+ * own name is that of a linker (musl has it in its C library). It relocates
+ * itself and maps the program from its arguments. */
+int xxemul_elf_linux_linker(const uint8_t *image, size_t size)
+{
+    static const char *const names[] = {"ld-linux", "ld-musl-", "libc.musl-", "ld.so.", "ld64.so."};
+    const int wide = size > 64u && image[4] == 2u;
+    const unsigned width = wide ? 8u : 4u, entry_size = wide ? 56u : 32u;
+    uint64_t table, i, count, machine, dynamic = 0, length = 0, strings = 0, name = 0;
+    size_t k;
+    if (size < 64u || memcmp(image, "\177ELF", 4) || image[5] != 1u || (image[4] != 1u && image[4] != 2u) || (image[7] && image[7] != 3u) || image[16] != 3u || image[17])
+        return 0;
+    machine = shared_word(image + 18, 2, 0);
+    if (machine != (wide ? 62u : 3u) && machine != (wide ? 183u : 40u)) return 0;
+    if (!shared_word(image + 24, width, 0)) return 0;
+    table = shared_word(image + (wide ? 32 : 28), width, 0);
+    count = shared_word(image + (wide ? 56 : 44), 2, 0);
+    if (shared_word(image + (wide ? 54 : 42), 2, 0) != entry_size || table > size || count > (size - table) / entry_size) return 0;
+    for (i = 0; i < count; ++i) {
+        const uint8_t *p = image + (size_t)table + (size_t)i * entry_size;
+        const uint64_t type = shared_word(p, 4, 0);
+        if (type == 3u) return 0;
+        if (type != 2u) continue;
+        dynamic = shared_word(p + (wide ? 8 : 4), width, 0);
+        length = shared_word(p + (wide ? 32 : 16), width, 0);
+        if (dynamic > size || length > size - dynamic) return 0;
+    }
+    for (i = 0; i + 2u * width <= length; i += 2u * width) {
+        const uint64_t tag = shared_word(image + (size_t)(dynamic + i), width, 0), value = shared_word(image + (size_t)(dynamic + i) + width, width, 0);
+        if (!tag) break;
+        if (tag == 5u) strings = value; /* DT_STRTAB */
+        else if (tag == 14u) name = value; /* DT_SONAME */
+    }
+    if (!strings || !name) return 0;
+    for (i = 0; i < count; ++i) { /* the address of the string table in the file */
+        const uint8_t *p = image + (size_t)table + (size_t)i * entry_size;
+        const uint64_t offset = shared_word(p + (wide ? 8 : 4), width, 0), address = shared_word(p + (wide ? 16 : 8), width, 0);
+        const uint64_t file_size = shared_word(p + (wide ? 32 : 16), width, 0);
+        if (shared_word(p, 4, 0) != 1u || strings < address || strings - address >= file_size || offset > size || file_size > size - offset) continue;
+        length = file_size - (strings - address);
+        if (name >= length) return 0;
+        length -= name;
+        p = image + (size_t)(offset + (strings - address) + name);
+        if (memchr(p, 0, (size_t)length) == NULL) return 0;
+        for (k = 0; k < sizeof(names) / sizeof(names[0]); ++k)
+            if (!strncmp((const char *)p, names[k], strlen(names[k]))) return 1;
+        return !strcmp((const char *)p, "libc.so");
+    }
+    return 0;
+}
+
 /* A NetBSD or OpenBSD program names its dynamic linker, or carries the note of that system:
  * 0 none, 1 with the linker, 2 static. Both are mapped as they are; the start
  * code of a static one relocates itself. */
@@ -222,6 +273,8 @@ static xxemul *elf_map_dynamic(const uint8_t *image, size_t size, const char *pa
         if (high <= low) goto invalid;
         low &= ~UINT64_C(0xfff);
         if (image[16] == 3u) bias = (wide ? UINT64_C(0x200000) : UINT64_C(0x400000)) - (low < 0x200000u ? 0u : low);
+        /* A linker leaves the usual place to the program it is going to map. */
+        if (xxemul_elf_linux_linker(image, size)) bias = UINT64_C(0x40000000) - low;
         emulator = xxemul_image_allocate(arch, mode, low + bias, high - low, entry + bias, 1, status);
         if (emulator == NULL) return NULL;
     }
@@ -257,6 +310,10 @@ xxemul *xxemul_load_elf(xxemul_image_format format, const uint8_t *image, size_t
     }
     if (image_base == 0u && xxemul_elf_linux_dynamic(image, image_size, linker, sizeof(linker)) && (path == NULL || image[18] == 3u || image[18] == 62u)) {
         /* Its dynamic linker does the work. For ARM the libraries next to the program come first (arm_link_executable). */
+        emulator = elf_map_dynamic(image, image_size, path, status);
+        goto done;
+    }
+    if (image_base == 0u && xxemul_elf_linux_linker(image, image_size)) {
         emulator = elf_map_dynamic(image, image_size, path, status);
         goto done;
     }

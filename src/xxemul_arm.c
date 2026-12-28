@@ -1105,6 +1105,11 @@ static xxemul_status xxemul_arm_reverse(xxemul *emulator, const cdisasm_arm_inst
             uint64_t half = (value >> (index * 8u)) & UINT16_MAX;
             result |= ((half >> 8u) | ((half & UINT8_MAX) << 8u)) << (index * 8u);
         }
+    } else if (instruction->name_id == CDISASM_ARM_NAME_REV32) { /* only of X registers; the vector form has the same name */
+        if (size != 8u || instruction->operand_count != 2u || instruction->operand[0].type != CDISASM_OPERAND_REGISTER ||
+            instruction->operand[1].type != CDISASM_OPERAND_REGISTER || instruction->operand[1].size != 8u)
+            return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        result = xxemul_arm_reverse_bytes(value & UINT32_MAX, 4u) | (xxemul_arm_reverse_bytes(value >> 32u, 4u) << 32u);
     } else if (instruction->name_id == CDISASM_ARM_NAME_REVSH) {
         uint64_t half = ((value & UINT8_MAX) << 8u) | ((value >> 8u) & UINT8_MAX);
         result = xxemul_sign_extend(half, 2u);
@@ -2079,6 +2084,7 @@ xxemul_status xxemul_arm_step(xxemul *emulator, xxemul_step_info *info)
             case CDISASM_ARM_NAME_RBIT:
             case CDISASM_ARM_NAME_REV:
             case CDISASM_ARM_NAME_REV16:
+            case CDISASM_ARM_NAME_REV32:
             case CDISASM_ARM_NAME_REVSH: status = xxemul_arm_reverse(emulator, &instruction, current_pc); break;
             case CDISASM_ARM_NAME_CSEL:
             case CDISASM_ARM_NAME_CSINC:

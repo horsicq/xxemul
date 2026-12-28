@@ -117,7 +117,10 @@ static inline void xxemul_arm64_store(uint8_t *data, uint64_t value, unsigned si
 
 /* Entries retain decoded values and the original bytes, and are used only
  * after checking address, instruction set and bytes. */
-enum { XXEMUL_ARM_BLOCK_LENGTH = 16, XXEMUL_ARM_BLOCK_SLOTS = 2048 };
+enum {
+    XXEMUL_ARM_BLOCK_LENGTH = 16, XXEMUL_ARM_BLOCK_SLOTS = 2048,
+    XXEMUL_ARM64_BLOCK_BITS = 13, XXEMUL_ARM64_BLOCK_SLOTS = 1u << XXEMUL_ARM64_BLOCK_BITS
+};
 /* The blocks follow the decoded instructions, on a 16-byte boundary. */
 #define XXEMUL_ARM_BLOCKS_OFFSET ((XXEMUL_ARM_DECODE_CACHE_SIZE * sizeof(xxemul_arm_decode_cache_entry) + 15u) & ~(size_t)15u)
 
@@ -163,6 +166,12 @@ static inline int xxemul_arm_same_block(const xxemul_arm_block *block, const uin
         return saved == actual;
     }
     return 1;
+}
+
+static inline unsigned xxemul_arm64_block_slot(uint64_t pc)
+{
+    /* Multiplication also mixes the high bits of the shared libraries. */
+    return (unsigned)(((pc >> 2u) * UINT64_C(0x9e3779b97f4a7c15)) >> (64u - XXEMUL_ARM64_BLOCK_BITS));
 }
 
 static inline unsigned xxemul_arm_block_slot(uint64_t key)
@@ -689,7 +698,9 @@ enum {
     XXEMUL_A64_MOV_X, XXEMUL_A64_MOV_W, XXEMUL_A64_SUBSI, XXEMUL_A64_SUBSR, XXEMUL_A64_SELECT, XXEMUL_A64_CSET, XXEMUL_A64_CSELECT_ONES, XXEMUL_A64_MADD,
     XXEMUL_A64_LOAD_INDEX, XXEMUL_A64_STORE_INDEX, XXEMUL_A64_PAIR, XXEMUL_A64_LOAD_W, XXEMUL_A64_LOAD_B, XXEMUL_A64_STORE_POST_B, XXEMUL_A64_ADDI_X, XXEMUL_A64_ADDI_W,
     XXEMUL_A64_FP_ELEMENT, XXEMUL_A64_FP_SCALAR, XXEMUL_A64_FP_FUSED, XXEMUL_A64_FP_BINARY, XXEMUL_A64_FP_COMPARE,
-    XXEMUL_A64_VECTOR_MEMORY, XXEMUL_A64_VECTOR, XXEMUL_A64_VECTOR_IMM, XXEMUL_A64_FCSEL, XXEMUL_A64_STRUCTURE, XXEMUL_A64_PAIR_Q, XXEMUL_A64_COPY, XXEMUL_A64_TABLE
+    XXEMUL_A64_VECTOR_MEMORY, XXEMUL_A64_VECTOR, XXEMUL_A64_VECTOR_IMM, XXEMUL_A64_FCSEL, XXEMUL_A64_STRUCTURE, XXEMUL_A64_PAIR_Q, XXEMUL_A64_COPY, XXEMUL_A64_TABLE,
+    XXEMUL_A64_REV_W, XXEMUL_A64_RBIT_W, XXEMUL_A64_CLZ, XXEMUL_A64_UMULH,
+    XXEMUL_A64_MULL, XXEMUL_A64_SYS_READ, XXEMUL_A64_FMOV_LANE, XXEMUL_A64_EXCLUSIVE
 };
 
 static void xxemul_arm64_decode(xxemul_arm_block_op *op, uint32_t word, uint64_t pc)
@@ -766,6 +777,18 @@ static void xxemul_arm64_decode(xxemul_arm_block_op *op, uint32_t word, uint64_t
             op->kind = XXEMUL_A64_REGISTERS;
             if ((word & 0x7fe0ffe0u) == 0x2a0003e0u && d != 31u && m != 31u) {
                 op->kind = wide ? XXEMUL_A64_MOV_X : XXEMUL_A64_MOV_W;
+            } else if ((word & 0xfffffc00u) == 0x5ac00800u) {
+                op->kind = XXEMUL_A64_REV_W;
+            } else if ((word & 0xfffffc00u) == 0x5ac00000u) {
+                op->kind = XXEMUL_A64_RBIT_W;
+            } else if ((word & 0x7ffffc00u) == 0x5ac01000u) {
+                op->kind = XXEMUL_A64_CLZ;
+                op->aux = (uint8_t)wide;
+            } else if ((word & 0xffe0fc00u) == 0x9bc07c00u) {
+                op->kind = XXEMUL_A64_UMULH;
+            } else if ((word & 0xff60fc00u) == 0x9b207c00u) {
+                op->kind = XXEMUL_A64_MULL;
+                op->aux = (uint8_t)((word >> 23u) & 1u);
             } else if ((word & 0x7fe0fc00u) == 0x6b000000u) {
                 op->kind = XXEMUL_A64_SUBSR;
                 op->aux = (uint8_t)(wide << 2u);
@@ -796,6 +819,14 @@ static void xxemul_arm64_decode(xxemul_arm_block_op *op, uint32_t word, uint64_t
         case 14u: {
             const unsigned scale = word >> 30u;
             op->kind = XXEMUL_A64_MEMORY;
+            if ((word & 0x3fa07c00u) == 0x08007c00u &&
+                ((word & 0x00400000u) ? m == 31u : (m == 31u || (m != d && m != n)))) {
+                /* Single exclusive transfers, including acquire/release. */
+                op->kind = XXEMUL_A64_EXCLUSIVE;
+                op->size = (uint8_t)(1u << scale);
+                op->aux = (uint8_t)((word >> 22u) & 1u);
+                break;
+            }
             if ((word & 0xbe000000u) == 0x0c000000u) {
                 if (xxemul_arm64_decode_structure(op, word)) op->kind = XXEMUL_A64_STRUCTURE;
                 break;
@@ -848,7 +879,8 @@ static void xxemul_arm64_decode(xxemul_arm_block_op *op, uint32_t word, uint64_t
             } else if ((word & 0x3f200000u) == 0x38000000u && operation < 2u) {
                 const unsigned mode = (word >> 10u) & 3u;
                 if (mode != 2u && (mode == 0u || n != d || n == 31u)) {
-                    op->kind = operation ? XXEMUL_A64_LOAD_INDEX : XXEMUL_A64_STORE_INDEX;
+                    op->kind = mode == 0u ? (operation ? XXEMUL_A64_LOAD : XXEMUL_A64_STORE) :
+                               (operation ? XXEMUL_A64_LOAD_INDEX : XXEMUL_A64_STORE_INDEX);
                     if (!operation && mode == 1u && scale == 0u && d != 31u) op->kind = XXEMUL_A64_STORE_POST_B;
                     op->n = xxemul_arm64_sp_slot(n);
                     op->aux = (uint8_t)(1u << scale);
@@ -880,7 +912,20 @@ static void xxemul_arm64_decode(xxemul_arm_block_op *op, uint32_t word, uint64_t
             } else if ((word & 0xff9ffc1fu) == 0xd61f0000u && ((word >> 21u) & 3u) != 3u) {
                 op->kind = XXEMUL_A64_BR;
                 op->aux = (uint8_t)(((word >> 21u) & 3u) == 1u);
-            } else op->kind = word == 0xd503201fu ? XXEMUL_A64_NOP : XXEMUL_A64_STOP;
+            } else if ((word & 0xffffffe0u) == 0xd53bd040u ||
+                       (word & 0xffffffe0u) == 0xd53b4400u ||
+                       (word & 0xffffffe0u) == 0xd53b4420u) {
+                op->kind = XXEMUL_A64_SYS_READ;
+                op->aux = (uint8_t)((word >> 5u) & 3u);
+            } else if ((word & 0xffffffe0u) == 0xd53b00e0u ||
+                       (word & 0xffffffe0u) == 0xd53b0020u) {
+                op->kind = XXEMUL_A64_MOVE;
+                op->immediate = (word & 0x80u) ? UINT64_C(0x14) : UINT64_C(0x8004c004);
+            } else if (word == 0xd503201fu || (word & 0xffffff3fu) == 0xd503241fu ||
+                       (word & 0xfffff0ffu) == 0xd50330bfu ||
+                       (word & 0xfffff0ffu) == 0xd503309fu || word == 0xd5033fdfu) {
+                op->kind = XXEMUL_A64_NOP;
+            } else op->kind = XXEMUL_A64_STOP;
             break;
         case 7u:
         case 15u: {
@@ -902,6 +947,8 @@ static void xxemul_arm64_decode(xxemul_arm_block_op *op, uint32_t word, uint64_t
                 op->size = scalar.size;
                 op->flags = scalar.control;
                 op->immediate = scalar.argument;
+            } else if ((word & 0xfffffc00u) == 0x9eaf0000u) {
+                op->kind = XXEMUL_A64_FMOV_LANE;
             } else if ((word & 0xffa00c00u) == 0x1e200c00u) {
                 op->kind = XXEMUL_A64_FCSEL;
                 op->size = (uint8_t)(word & 0x00400000u ? 8u : 4u);
@@ -1044,6 +1091,120 @@ static XXEMUL_ARM_NOINLINE int xxemul_arm64_pair(xxemul *emulator, xxemul_arm64_
     return 1;
 }
 
+/* Use the same reservation and comparison as the step path. A write to a
+ * file-backed shared range still needs the guest memory path. */
+static XXEMUL_ARM_NOINLINE int xxemul_arm64_exclusive(xxemul *emulator, xxemul_arm64_view *view, xxemul_arm64_data_cache *cache,
+                                                     const xxemul_arm_block_op *op)
+{
+    const unsigned size = op->size;
+    const uint64_t address = xxemul_arm64_x_sp(emulator, op->n);
+    uint8_t *data;
+    uint64_t value;
+    int stored = 0;
+    if (address & (size - 1u)) return 0;
+    if (op->aux || (emulator->arm_exclusive_size == size && emulator->arm_exclusive_address == address)) {
+        data = xxemul_arm64_cached_data(emulator, view, &cache->read, address, size, 0);
+        if (data == NULL) return 0;
+        value = xxemul_arm64_load(data, size);
+        if (op->aux) {
+            xxemul_arm64_set(emulator, op->d, value);
+            emulator->arm_exclusive_address = address;
+            emulator->arm_exclusive_value[0] = value;
+            emulator->arm_exclusive_value[1] = 0u;
+            emulator->arm_exclusive_size = size;
+            return 1;
+        }
+        if (value == emulator->arm_exclusive_value[0] && emulator->arm_exclusive_value[1] == 0u) {
+            data = xxemul_arm64_cached_data(emulator, view, &cache->write, address, size, 1);
+            if (data == NULL) return 0;
+            xxemul_arm64_store(data, xxemul_arm64_x(emulator, op->d), size);
+            xxemul_arm_block_written(view, data, size);
+            stored = 1;
+        }
+    }
+    emulator->arm_exclusive_size = 0u;
+    xxemul_arm64_set(emulator, op->m, (unsigned)!stored);
+    return 1;
+}
+
+static inline uint32_t xxemul_arm64_rev_w(uint32_t value)
+{
+    value = ((value & UINT32_C(0x00ff00ff)) << 8u) | ((value >> 8u) & UINT32_C(0x00ff00ff));
+    return (value << 16u) | (value >> 16u);
+}
+
+static unsigned xxemul_arm64_clz(uint64_t value, unsigned wide)
+{
+    unsigned count = 0u;
+    if (!wide) value = (uint32_t)value;
+    if (value == 0u) return wide ? 64u : 32u;
+    if (wide && value <= UINT32_MAX) count += 32u;
+    else if (wide) value >>= 32u;
+    if (value <= UINT16_MAX) count += 16u;
+    else value >>= 16u;
+    if (value <= UINT8_MAX) count += 8u;
+    else value >>= 8u;
+    if (value <= 15u) count += 4u;
+    else value >>= 4u;
+    if (value <= 3u) count += 2u;
+    else value >>= 2u;
+    return count + (value == 1u);
+}
+
+/* Keep the less frequent operations out of the dispatch loop. */
+static XXEMUL_ARM_NOINLINE int xxemul_arm64_other(xxemul *emulator, xxemul_arm64_view *view, xxemul_arm64_data_cache *cache,
+                                                const xxemul_arm_block_op *op)
+{
+    xxemul_arm_state *const state = &emulator->arm;
+    const unsigned d = op->d, n = op->n, m = op->m, aux = op->aux;
+    uint64_t value, right;
+    switch (op->kind) {
+        case XXEMUL_A64_REV_W:
+            xxemul_arm64_set(emulator, d, xxemul_arm64_rev_w((uint32_t)xxemul_arm64_x(emulator, n)));
+            break;
+        case XXEMUL_A64_RBIT_W:
+            value = (uint32_t)xxemul_arm64_x(emulator, n);
+            value = ((value & UINT32_C(0x55555555)) << 1u) | ((value >> 1u) & UINT32_C(0x55555555));
+            value = ((value & UINT32_C(0x33333333)) << 2u) | ((value >> 2u) & UINT32_C(0x33333333));
+            value = ((value & UINT32_C(0x0f0f0f0f)) << 4u) | ((value >> 4u) & UINT32_C(0x0f0f0f0f));
+            xxemul_arm64_set(emulator, d, xxemul_arm64_rev_w((uint32_t)value));
+            break;
+        case XXEMUL_A64_CLZ:
+            xxemul_arm64_set(emulator, d, xxemul_arm64_clz(xxemul_arm64_x(emulator, n), aux));
+            break;
+        case XXEMUL_A64_UMULH:
+            value = xxemul_arm_unsigned_multiply_high(xxemul_arm64_x(emulator, n), xxemul_arm64_x(emulator, m));
+            xxemul_arm64_set(emulator, d, value);
+            break;
+        case XXEMUL_A64_MULL:
+            value = (uint32_t)xxemul_arm64_x(emulator, n);
+            right = (uint32_t)xxemul_arm64_x(emulator, m);
+            if (!aux) {
+                value = xxemul_arm64_extend(value, 32u);
+                right = xxemul_arm64_extend(right, 32u);
+            }
+            value *= right;
+            xxemul_arm64_set(emulator, d, value);
+            break;
+        case XXEMUL_A64_SYS_READ:
+            if (aux == 2u) {
+                if (!emulator->windows && !emulator->linux_process && !emulator->arm_flat) return 0;
+                value = emulator->arm_thread_pointer_valid ? emulator->arm_thread_pointer : 0u;
+            } else value = aux ? state->fpsr : state->fpcr;
+            xxemul_arm64_set(emulator, d, value);
+            break;
+        case XXEMUL_A64_FMOV_LANE:
+            if (state->fpcr) return 0;
+            xxemul_arm64_store(state->v[d] + 8u, xxemul_arm64_x(emulator, n), 8u);
+            break;
+        case XXEMUL_A64_EXCLUSIVE:
+            if (!xxemul_arm64_exclusive(emulator, view, cache, op)) return 0;
+            break;
+        default: return 0;
+    }
+    return 1;
+}
+
 static uint64_t xxemul_arm64_run_blocks(xxemul *emulator, xxemul_arm64_view *view, uint64_t *at, uint64_t limit)
 {
     xxemul_arm_block *const blocks = xxemul_arm_blocks(emulator);
@@ -1051,6 +1212,8 @@ static uint64_t xxemul_arm64_run_blocks(xxemul *emulator, xxemul_arm64_view *vie
     uint64_t pc = *at, done = 0u, code_low = 1u, code_high = 0u;
     xxemul_arm_state *const state = &emulator->arm;
     uint64_t *const r = state->gpr;
+    /* A write to FPCR ends the run before the step changes it. */
+    const uint32_t fpcr = state->fpcr;
     xxemul_arm_comparison cmp = {0};
     xxemul_arm64_data_cache cache = {0};
     unsigned i = 0u;
@@ -1059,7 +1222,7 @@ static uint64_t xxemul_arm64_run_blocks(xxemul *emulator, xxemul_arm64_view *vie
     while (done < limit) {
         const uint64_t block_pc = pc;
         const uint64_t key = pc + 3u; /* A32 uses pc + 1 and Thumb pc + 2 */
-        const unsigned slot = xxemul_arm_block_slot(pc >> 2u);
+        const unsigned slot = xxemul_arm64_block_slot(pc);
         xxemul_arm_block *block = &blocks[slot];
         const uint8_t *start;
         unsigned count;
@@ -1253,33 +1416,33 @@ static uint64_t xxemul_arm64_run_blocks(xxemul *emulator, xxemul_arm64_view *vie
                     break;
                 case XXEMUL_A64_FP:
                     /* The same functions as in a step, without its decoding. */
-                    if (emulator->arm.fpcr) goto stopped;
+                    if (fpcr) goto stopped;
                     xxemul_arm_settle_comparison(emulator, &cmp);
                     if (!fp_scalar(emulator, (uint32_t)imm) && !fp_vector(emulator, (uint32_t)imm)) goto stopped;
                     break;
                 case XXEMUL_A64_FP_ELEMENT:
-                    if (emulator->arm.fpcr) goto stopped;
+                    if (fpcr) goto stopped;
                     fp_element_execute(emulator, aux, d, n, m, op->size, (unsigned)imm, op->flags);
                     break;
                 case XXEMUL_A64_FP_FUSED:
-                    if (emulator->arm.fpcr) goto stopped;
+                    if (fpcr) goto stopped;
                     fp_scalar_fused(emulator, d, n, m, op->size, op->flags, (unsigned)imm);
                     break;
                 case XXEMUL_A64_FP_BINARY:
-                    if (emulator->arm.fpcr) goto stopped;
+                    if (fpcr) goto stopped;
                     fp_scalar_binary(emulator, d, n, m, op->size, (unsigned)imm);
                     break;
                 case XXEMUL_A64_FP_COMPARE:
-                    if (emulator->arm.fpcr) goto stopped;
+                    if (fpcr) goto stopped;
                     cmp.width = 0u;
                     fp_scalar_compare(emulator, n, m, op->size, op->flags);
                     break;
                 case XXEMUL_A64_FP_SCALAR:
-                    if (emulator->arm.fpcr) goto stopped;
+                    if (fpcr) goto stopped;
                     fp_scalar_execute(emulator, aux, d, n, m, op->size, op->flags, (unsigned)imm);
                     break;
                 case XXEMUL_A64_FCSEL: {
-                    if (emulator->arm.fpcr) goto stopped;
+                    if (fpcr) goto stopped;
                     const unsigned from = xxemul_arm_compare_condition(emulator, &cmp, aux) ? n : m;
                     memmove(emulator->arm.v[d], emulator->arm.v[from], op->size);
                     memset(emulator->arm.v[d] + op->size, 0, 16u - op->size);
@@ -1297,7 +1460,7 @@ static uint64_t xxemul_arm64_run_blocks(xxemul *emulator, xxemul_arm64_view *vie
                                   emulator->arm.v[m], n, aux, op->size, 16u, op->flags);
                     break;
                 case XXEMUL_A64_VECTOR:
-                    if ((op->condition == ARM_VEC_FLOAT || op->condition == ARM_VEC_CONVERT) && emulator->arm.fpcr) goto stopped;
+                    if ((op->condition == ARM_VEC_FLOAT || op->condition == ARM_VEC_CONVERT) && fpcr) goto stopped;
                     arm_vec_execute(emulator->arm.v[d], emulator->arm.v[n], emulator->arm.v[m],
                                     op->condition, aux, op->size, op->flags, imm, 1);
                     break;
@@ -1349,7 +1512,10 @@ static uint64_t xxemul_arm64_run_blocks(xxemul *emulator, xxemul_arm64_view *vie
                     if (!xxemul_arm64_memory(emulator, view, (uint32_t)imm, block_pc + i * 4u)) goto stopped;
                     if (!view->block_length) { target = block_pc + (i + 1u) * 4u; goto jump; }
                     break;
-                default: goto stopped;
+                default:
+                    if (op->kind == XXEMUL_A64_STOP || !xxemul_arm64_other(emulator, view, &cache, op)) goto stopped;
+                    if (!view->block_length) { target = block_pc + (i + 1u) * 4u; goto jump; }
+                    break;
             }
             continue;
         jump:
@@ -1443,7 +1609,9 @@ static xxemul_arm_decode_cache_entry *xxemul_arm_cache(xxemul *emulator)
     /* An ARM emulator has no x86 cache; its slot holds this one. */
     if (emulator->x86_decode_cache == NULL) {
 #if XXEMUL_ENABLE_WINDOWS || XXEMUL_ENABLE_ELF || XXEMUL_ENABLE_DARWIN
-        const size_t size = XXEMUL_ARM_BLOCKS_OFFSET + XXEMUL_ARM_BLOCK_SLOTS * sizeof(xxemul_arm_block);
+        /* Room for the A64 blocks in every mode, so that no change of the mode
+         * can index past the end. A32 never touches the rest. */
+        const size_t size = XXEMUL_ARM_BLOCKS_OFFSET + (size_t)XXEMUL_ARM64_BLOCK_SLOTS * sizeof(xxemul_arm_block);
 #else
         const size_t size = XXEMUL_ARM_DECODE_CACHE_SIZE * sizeof(xxemul_arm_decode_cache_entry);
 #endif
