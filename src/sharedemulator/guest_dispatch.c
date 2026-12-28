@@ -322,6 +322,13 @@ int guest_raw_line_feed(const guest_machine *machine)
     return !strcmp(machine->vt->name, "dos") || !strcmp(machine->vt->name, "cpm");
 }
 
+guest_pace_kind guest_pace(const guest_machine *machine)
+{
+    const char *name = machine->vt->name;
+    if (!strcmp(name, "dos") || !strcmp(name, "atari")) return GUEST_PACE_SHORT; /* sound or a clock of its own */
+    return !strcmp(name, "win32") || !strcmp(name, "win16") ? GUEST_PACE_WINDOWS : GUEST_PACE_FULL;
+}
+
 void guest_close(guest_machine *machine)
 {
     if (!machine) return;

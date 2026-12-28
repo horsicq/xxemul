@@ -3129,11 +3129,19 @@ int retro_gui_run(const retro_options *options)
     const unsigned pace_slice_ms = 10u;
     uint64_t pace_slice_start = 0u;
     size_t pace_budget = 0u;
-#if defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_ANDROID)
+#if defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD) || defined(CX_NATIVE_OPENBSD) || defined(CX_NATIVE_MACOS) || \
+    defined(CX_NATIVE_OS2) || defined(CX_NATIVE_AMIGAOS) || defined(CX_RETRO_CPM)
+#define CX_UI_GUEST_PACE(guest) GUEST_PACE_FULL
+#elif defined(CX_RETRO_UNIVERSAL)
+#define CX_UI_GUEST_PACE(guest) guest_pace(guest)
+#endif
+#if defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_WINDOWS) || defined(CX_NATIVE_ANDROID) || defined(CX_UI_GUEST_PACE)
 #define CX_UI_LONG_SLICES 1
     /* Give the guest most of the time. Scripted runs keep one batch per pass. */
     uint64_t drawn_ms = 0u;
-#ifdef CX_NATIVE_WINDOWS
+#if defined(CX_UI_GUEST_PACE)
+    int long_slices = 0; /* set on each pass: the program can change */
+#elif defined(CX_NATIVE_WINDOWS)
     const int long_slices = !script && !automation && !options->smoke;
 #else
     const int long_slices = !options->smoke;
@@ -3141,7 +3149,17 @@ int retro_gui_run(const retro_options *options)
 #endif
     while (!ui.closed) {
         int poll_ms = 16;
-#ifdef CX_UI_LONG_SLICES
+#if defined(CX_UI_GUEST_PACE)
+        /* A shell runs millions of instructions before its prompt. A program that
+         * waits for a key needs no short rests: the key itself ends the poll. The
+         * universal emulator treats Windows programs as their own emulators do. */
+        guest_pace_kind pace = ui.guest ? CX_UI_GUEST_PACE(ui.guest) : GUEST_PACE_SHORT;
+        long_slices = pace == GUEST_PACE_FULL || (pace == GUEST_PACE_WINDOWS && !options->smoke);
+        if (long_slices && !ui.paused && !ui.settings.cycles) {
+            if (ui.state == GUEST_RUNNING) poll_ms = 0;
+            else if (ui.state == GUEST_WAITING && pace == GUEST_PACE_WINDOWS) poll_ms = 4;
+        }
+#elif defined(CX_UI_LONG_SLICES)
         /* Windows 3.1 multimedia programs poll the clock and stream sound, and
          * protected programs decrypt for minutes: no long rests. */
         if (long_slices && ui.guest && !ui.paused && !ui.settings.cycles && ui.state <= GUEST_WAITING) poll_ms = ui.state == GUEST_WAITING ? 4 : 0;

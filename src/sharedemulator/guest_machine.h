@@ -72,6 +72,13 @@ enum { GUEST_DOS_AUDIO_CLOCKS_PER_INSTRUCTION = 3 };
 
 typedef struct guest_machine guest_machine;
 
+/* How the window shares its thread with the program. */
+typedef enum guest_pace_kind {
+    GUEST_PACE_SHORT,  /* one short batch between two polls */
+    GUEST_PACE_FULL,   /* nearly all the time while the program runs */
+    GUEST_PACE_WINDOWS /* the same, but not in a scripted run */
+} guest_pace_kind;
+
 #if defined(CX_NATIVE_ATARIST) || defined(CX_RETRO_UNIVERSAL)
 #define CX_HAS_ATARI 1
 #endif
@@ -262,6 +269,7 @@ void guest_audio_idle(guest_machine *guest, size_t instructions);
 #if defined(CX_RETRO_NATIVE) || defined(CX_RETRO_UNIVERSAL)
 #ifdef CX_RETRO_UNIVERSAL
 int guest_raw_line_feed(const guest_machine *machine); /* DOS and CP/M programs end a line with CR and LF */
+guest_pace_kind guest_pace(const guest_machine *machine);
 #endif
 const char *guest_format_names(void);
 #endif
