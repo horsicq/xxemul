@@ -2637,6 +2637,15 @@ xxemul_status xxemul_x86_get_segment_base(const xxemul *emulator, unsigned segme
     return XXEMUL_STATUS_OK;
 }
 
+xxemul_status xxemul_get_windows_teb(const xxemul *emulator, uint64_t *address)
+{
+    if (emulator == NULL || address == NULL) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    *address = 0;
+    if (!XXEMUL_ENABLE_WINDOWS || emulator->windows == NULL) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    *address = xxemul_windows_teb_address(emulator->windows);
+    return XXEMUL_STATUS_OK;
+}
+
 int xxemul_is_halted(const xxemul *emulator)
 {
     return emulator == NULL || emulator->halted;

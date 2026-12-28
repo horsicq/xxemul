@@ -836,6 +836,9 @@ XXEMUL_API xxemul_status xxemul_get_stack_address(const xxemul *emulator, uint64
  * Includes DOS descriptor/real-mode bases and Windows/Linux FS/GS TLS bases.
  * segment_index uses XXEMUL_X86_ES through XXEMUL_X86_GS. */
 XXEMUL_API xxemul_status xxemul_x86_get_segment_base(const xxemul *emulator, unsigned segment_index, uint64_t *base);
+/** Current Windows thread environment block on x86, ARM32 and AArch64.
+ * Returns UNSUPPORTED_IMAGE when no Windows process is active. */
+XXEMUL_API xxemul_status xxemul_get_windows_teb(const xxemul *emulator, uint64_t *address);
 /** Linear address of segment:offset using the current segment state. */
 XXEMUL_API xxemul_status xxemul_x86_linear_address(const xxemul *emulator, unsigned segment_index, uint64_t offset, uint64_t *address);
 XXEMUL_API int xxemul_is_halted(const xxemul *emulator);
