@@ -10,8 +10,14 @@
 /* What became of an instruction. */
 enum { XXEMUL_ARM32_STOP = 0, XXEMUL_ARM32_NEXT = 1, XXEMUL_ARM32_JUMP = 2 };
 
+typedef struct xxemul_arm32_data_range {
+    uint32_t low, length;
+    uint8_t *data;
+} xxemul_arm32_data_range;
+
 typedef struct xxemul_arm32_run {
     xxemul_arm64_view view;
+    xxemul_arm32_data_range read, write;
     uint32_t pc;     /* of the current instruction */
     uint32_t target; /* of a jump; bit 0 selects Thumb */
 } xxemul_arm32_run;
@@ -96,20 +102,52 @@ static inline uint32_t xxemul_arm32_alu(xxemul *emulator, unsigned operation, ui
     return result;
 }
 
+/* Keep data lookups independent of instruction fetches. A cached range
+ * cannot change until the fast run returns to the guest system. */
+static XXEMUL_ARM_NOINLINE uint8_t *xxemul_arm32_find_data(const xxemul *emulator, xxemul_arm32_run *run, xxemul_arm32_data_range *cached,
+                                                       uint64_t address, unsigned size, int writing)
+{
+#if XXEMUL_ENABLE_ELF
+    if (run->view.linux_process != NULL) {
+        const struct xxemul_arm64_range *range = xxemul_arm64_linux_range(&run->view, address);
+        if (range == NULL || (writing && !range->writable)) return NULL;
+        /* A 32-bit offset below low wraps past the end of this range. */
+        if (range->high <= (uint64_t)UINT32_MAX + 1u && range->high - range->low <= UINT32_MAX) {
+            cached->low = (uint32_t)range->low;
+            cached->length = (uint32_t)(range->high - range->low);
+            cached->data = range->data;
+        }
+        return size <= range->high - address ? range->data + (size_t)(address - range->low) : NULL;
+    }
+#endif
+    (void)cached;
+    return xxemul_arm64_data(emulator, &run->view, address, size, writing);
+}
+
+static inline uint8_t *xxemul_arm32_data(const xxemul *emulator, xxemul_arm32_run *run, uint32_t address, unsigned size, int writing)
+{
+    xxemul_arm32_data_range *cached = writing ? &run->write : &run->read;
+    const uint32_t offset = address - cached->low;
+    if ((uint64_t)offset + size <= cached->length) return cached->data + offset;
+    return xxemul_arm32_find_data(emulator, run, cached, address, size, writing);
+}
+
 static inline int xxemul_arm32_load(const xxemul *emulator, xxemul_arm32_run *run, uint32_t address, unsigned size, int is_signed, uint32_t *value)
 {
-    const uint8_t *data = xxemul_arm64_data(emulator, &run->view, address, size, 0);
+    const uint8_t *data = xxemul_arm32_data(emulator, run, address, size, 0);
     if (data == NULL) return 0;
-    *value = (uint32_t)xxemul_arm64_load(data, size);
+    *value = size == 4u ? (uint32_t)xxemul_arm64_load(data, 4u) : size == 1u ? *data : (uint32_t)xxemul_arm64_load(data, 2u);
     if (is_signed && size < 4u) *value = (uint32_t)xxemul_arm64_extend(*value, size * 8u);
     return 1;
 }
 
 static inline int xxemul_arm32_save(const xxemul *emulator, xxemul_arm32_run *run, uint32_t address, unsigned size, uint32_t value)
 {
-    uint8_t *data = xxemul_arm64_data(emulator, &run->view, address, size, 1);
+    uint8_t *data = xxemul_arm32_data(emulator, run, address, size, 1);
     if (data == NULL) return 0;
-    xxemul_arm64_store(data, value, size);
+    if (size == 1u) *data = (uint8_t)value;
+    else if (size == 4u) xxemul_arm64_store(data, value, 4u);
+    else xxemul_arm64_store(data, value, 2u);
     xxemul_arm_block_written(&run->view, data, size);
     return 1;
 }
@@ -134,7 +172,7 @@ static int xxemul_arm32_multiple(xxemul *emulator, xxemul_arm32_run *run, unsign
     if (count == 0u || (list & (load ? 0x2000u : 0xa000u)) != 0u || (writeback && ((list >> base_register) & 1u))) return XXEMUL_ARM32_STOP;
     address = up ? base + (before ? 4u : 0u) : base - count * 4u + (before ? 0u : 4u);
     if (address > UINT32_MAX - count * 4u) return XXEMUL_ARM32_STOP;
-    data = xxemul_arm64_data(emulator, &run->view, address, count * 4u, !load);
+    data = xxemul_arm32_data(emulator, run, address, count * 4u, !load);
     if (data == NULL) return XXEMUL_ARM32_STOP;
     if (load && (list >> 15u) != 0u) {
         target = (uint32_t)xxemul_arm64_load(data + (count - 1u) * 4u, 4u);
@@ -204,7 +242,7 @@ static inline uint32_t xxemul_arm32_insert(uint32_t old, uint32_t value, unsigne
 #define XXEMUL_ARM32_IF_CONDITION                                                                                     \
     if (!passed) return XXEMUL_ARM32_NEXT
 
-static int xxemul_arm32_a32(xxemul *emulator, xxemul_arm32_run *run, uint32_t word)
+static XXEMUL_ARM_NOINLINE int xxemul_arm32_a32(xxemul *emulator, xxemul_arm32_run *run, uint32_t word)
 {
     const unsigned rn = (word >> 16u) & 15u, rd = (word >> 12u) & 15u, rs = (word >> 8u) & 15u, rm = word & 15u;
     const uint32_t pc = run->pc + 8u;
@@ -390,7 +428,7 @@ static int xxemul_arm32_a32(xxemul *emulator, xxemul_arm32_run *run, uint32_t wo
 }
 
 /* ---- T32 ---- */
-static int xxemul_arm32_t16(xxemul *emulator, xxemul_arm32_run *run, uint32_t word, int in_it)
+static XXEMUL_ARM_NOINLINE int xxemul_arm32_t16(xxemul *emulator, xxemul_arm32_run *run, uint32_t word, int in_it)
 {
     const unsigned a = word & 7u, b = (word >> 3u) & 7u, c = (word >> 6u) & 7u, imm5 = (word >> 6u) & 31u, high = (word >> 8u) & 7u;
     uint64_t *const r = emulator->arm.gpr;
@@ -526,7 +564,7 @@ static int xxemul_arm32_t16(xxemul *emulator, xxemul_arm32_run *run, uint32_t wo
 static inline int xxemul_arm32_plain(unsigned index) { return index != 13u && index != 15u; }
 
 /* Both halfwords, the first one on top. */
-static int xxemul_arm32_t32(xxemul *emulator, xxemul_arm32_run *run, uint32_t word, int in_it)
+static XXEMUL_ARM_NOINLINE int xxemul_arm32_t32(xxemul *emulator, xxemul_arm32_run *run, uint32_t word, int in_it)
 {
     static const uint8_t operations[16] = {0, 14, 12, 16, 1, 255, 255, 255, 4, 255, 5, 6, 255, 2, 3, 255};
     const unsigned rn = (word >> 16u) & 15u, rt = (word >> 12u) & 15u, rd = (word >> 8u) & 15u, rm = word & 15u;
@@ -740,13 +778,82 @@ enum {
     XXEMUL_A32_EXCHANGE, XXEMUL_A32_CB, XXEMUL_A32_LOAD_INDEX, XXEMUL_A32_STORE_INDEX,
     XXEMUL_A32_MOVE_REG, XXEMUL_A32_MOVE_IMM, XXEMUL_A32_ADD_REG, XXEMUL_A32_ADD_IMM, XXEMUL_A32_SUB_REG, XXEMUL_A32_SUB_IMM, XXEMUL_A32_ALU_NO_FLAGS,
     XXEMUL_A32_VFP, XXEMUL_A32_VFP_MEMORY, XXEMUL_A32_VFP_READ, XXEMUL_A32_VFP_WRITE, XXEMUL_A32_VMRS,
-    XXEMUL_A32_VECTOR, XXEMUL_A32_STRUCTURE, XXEMUL_A32_NEON
+    XXEMUL_A32_VECTOR, XXEMUL_A32_STRUCTURE, XXEMUL_A32_NEON, XXEMUL_A32_MULTIPLE,
+    XXEMUL_A32_MOVW, XXEMUL_A32_MOVT, XXEMUL_A32_UXTB, XXEMUL_A32_MUL, XXEMUL_A32_MLA,
+    XXEMUL_A32_EOR_REG, XXEMUL_A32_EOR_LSL, XXEMUL_A32_EOR_LSR, XXEMUL_A32_EOR_ASR
 };
 
 enum {
-    XXEMUL_A32_FLAGS = 1u, XXEMUL_A32_CONSTANT = 2u, XXEMUL_A32_SET_CARRY = 4u,
-    XXEMUL_A32_LINK = 1u, XXEMUL_A32_BRANCH_ALWAYS = 2u, XXEMUL_A32_POST_INDEX = 1u
+    XXEMUL_A32_FLAGS = 1u, XXEMUL_A32_CONSTANT = 2u, XXEMUL_A32_SET_CARRY = 4u, XXEMUL_A32_FOLLOW_BRANCH = 64u,
+    XXEMUL_A32_LINK = 1u, XXEMUL_A32_BRANCH_ALWAYS = 2u, XXEMUL_A32_REPLAY = 4u, XXEMUL_A32_POST_INDEX = 1u
 };
+
+/* Small register lists fit in five nibbles. The execution path checks the
+ * entire range and the loaded PC before it changes any registers. */
+static void xxemul_arm32_decode_multiple(xxemul_arm_block_op *op, unsigned base, unsigned list, unsigned flags)
+{
+    const unsigned load = flags & 1u, writeback = flags & 2u;
+    unsigned count = 0u, registers = 0u;
+    if (base == 15u || list == 0u || (list & (load ? 0x2000u : 0xa000u)) ||
+        (writeback && ((list >> base) & 1u))) return;
+    for (unsigned index = 0u; list; list >>= 1u, ++index) {
+        if (!(list & 1u)) continue;
+        if (count == 5u) return;
+        registers |= index << (count++ * 4u);
+    }
+    op->kind = XXEMUL_A32_MULTIPLE;
+    op->n = (uint8_t)base;
+    op->flags = (uint8_t)flags;
+    op->aux = (uint8_t)count;
+    op->immediate = registers;
+}
+
+static XXEMUL_ARM_NOINLINE int xxemul_arm32_small_multiple(xxemul *emulator, xxemul_arm32_run *run, const xxemul_arm_block_op *op)
+{
+    const unsigned flags = op->flags, count = op->aux, bytes = count * 4u;
+    const unsigned base_register = op->n;
+    const uint32_t base = xxemul_arm32_r(emulator, base_register);
+    const uint32_t next = (flags & 4u) ? base + bytes : base - bytes;
+    const uint32_t address = ((flags & 4u) ? base : next) + ((1u ^ (flags >> 2u) ^ (flags >> 3u)) & 1u) * 4u;
+    const unsigned registers = (unsigned)op->immediate;
+    unsigned transfer = count;
+    uint32_t target = 0u;
+    int jump = 0;
+    uint8_t *data;
+
+    if (address > UINT32_MAX - bytes) return XXEMUL_ARM32_STOP;
+    data = xxemul_arm32_data(emulator, run, address, bytes, !(flags & 1u));
+    if (data == NULL) return XXEMUL_ARM32_STOP;
+    if (flags & 1u) {
+        if ((registers >> ((count - 1u) * 4u)) == 15u) {
+            target = (uint32_t)xxemul_arm64_load(data + (--transfer * 4u), 4u);
+            if ((target & 3u) == 2u) return XXEMUL_ARM32_STOP;
+            jump = 1;
+        }
+        switch (transfer) {
+            case 5u: emulator->arm.gpr[registers >> 16u] = xxemul_arm64_load(data + 16, 4u); /* fall through */
+            case 4u: emulator->arm.gpr[(registers >> 12u) & 15u] = xxemul_arm64_load(data + 12, 4u); /* fall through */
+            case 3u: emulator->arm.gpr[(registers >> 8u) & 15u] = xxemul_arm64_load(data + 8, 4u); /* fall through */
+            case 2u: emulator->arm.gpr[(registers >> 4u) & 15u] = xxemul_arm64_load(data + 4, 4u); /* fall through */
+            case 1u: emulator->arm.gpr[registers & 15u] = xxemul_arm64_load(data, 4u); /* fall through */
+            default: break;
+        }
+    } else {
+        xxemul_arm_block_written(&run->view, data, bytes);
+        switch (transfer) {
+            case 5u: xxemul_arm64_store(data + 16, emulator->arm.gpr[registers >> 16u], 4u); /* fall through */
+            case 4u: xxemul_arm64_store(data + 12, emulator->arm.gpr[(registers >> 12u) & 15u], 4u); /* fall through */
+            case 3u: xxemul_arm64_store(data + 8, emulator->arm.gpr[(registers >> 8u) & 15u], 4u); /* fall through */
+            case 2u: xxemul_arm64_store(data + 4, emulator->arm.gpr[(registers >> 4u) & 15u], 4u); /* fall through */
+            case 1u: xxemul_arm64_store(data, emulator->arm.gpr[registers & 15u], 4u); /* fall through */
+            default: break;
+        }
+    }
+    if (flags & 2u) xxemul_arm32_set(emulator, base_register, next);
+    if (!jump) return XXEMUL_ARM32_NEXT;
+    run->target = target;
+    return XXEMUL_ARM32_JUMP;
+}
 
 static void xxemul_arm32_decode_a32(xxemul_arm_block_op *op, uint32_t word, uint32_t pc)
 {
@@ -765,6 +872,18 @@ static void xxemul_arm32_decode_a32(xxemul_arm_block_op *op, uint32_t word, uint
     } else if ((word & 0x0fffffd0u) == 0x012fff10u && m != 15u) {
         op->kind = XXEMUL_A32_EXCHANGE;
         op->flags = (uint8_t)((word >> 5u) & 1u);
+    } else if ((word & 0x0fb00000u) == 0x03000000u && xxemul_arm32_plain(d)) {
+        op->kind = (word & 0x00400000u) ? XXEMUL_A32_MOVT : XXEMUL_A32_MOVW;
+        op->immediate = n << 12u | (word & 0xfffu);
+    } else if ((word & 0x0fff0ff0u) == 0x06ef0070u && xxemul_arm32_plain(d) && xxemul_arm32_plain(m)) {
+        op->kind = XXEMUL_A32_UXTB;
+    } else if ((word & 0x0fd000f0u) == 0x00000090u) {
+        const unsigned source = (word >> 8u) & 15u;
+        if (xxemul_arm32_plain(n) && xxemul_arm32_plain(d) && xxemul_arm32_plain(m) && xxemul_arm32_plain(source) &&
+            ((word & 0x00200000u) || d == 0u)) {
+            op->kind = (word & 0x00200000u) ? XXEMUL_A32_MLA : XXEMUL_A32_MUL;
+            op->aux = (uint8_t)source;
+        }
     } else if ((group < 2u) && (group == 1u || (word & 0x10u) == 0u) && (word & 0x01900000u) != 0x01000000u) {
         const unsigned operation = (word >> 21u) & 15u;
         const int compare = operation - 8u < 4u;
@@ -783,6 +902,8 @@ static void xxemul_arm32_decode_a32(xxemul_arm_block_op *op, uint32_t word, uint
             op->immediate = rotation != 0u ? low >> rotation | low << (32u - rotation) : low;
             op->flags |= (uint8_t)(XXEMUL_A32_CONSTANT | (rotation != 0u ? XXEMUL_A32_SET_CARRY : 0u));
         }
+    } else if (group == 4u && !(word & 0x00400000u)) {
+        xxemul_arm32_decode_multiple(op, n, word & 0xffffu, ((word >> 20u) & 3u) | ((word >> 21u) & 12u));
     } else if (group == 2u && ((word & 0x01200000u) != 0x00200000u) &&
                d != 13u && d != 15u && n != 15u && n != d && (word & 0x01200000u) != 0x01000000u) {
         const uint32_t offset = word & 4095u;
@@ -917,6 +1038,10 @@ static void xxemul_arm32_decode_t16(xxemul_arm_block_op *op, uint32_t word, uint
                 op->kind = XXEMUL_A32_CB;
                 op->flags = (uint8_t)((word >> 11u) & 1u);
                 op->immediate = (pc + 4u + ((word >> 3u & 0x40u) | (word >> 2u & 0x3eu))) | 1u;
+            } else if ((word & 0xf600u) == 0xb400u) {
+                const unsigned load = (word >> 11u) & 1u;
+                const unsigned list = (word & 255u) | (((word >> 8u) & 1u) << (14u + load));
+                xxemul_arm32_decode_multiple(op, 13u, list, load ? 7u : 10u);
             } else if ((word & 0xff00u) == 0xbf00u && (word & 15u) != 0u) op->kind = XXEMUL_A32_IT;
             break;
         case 26u:
@@ -1040,6 +1165,29 @@ static int xxemul_arm32_decode_vfp(xxemul_arm_block_op *op, uint32_t word)
     return 1;
 }
 
+/* Resolve the stack pointer as a register slot at decode time. */
+#define XXEMUL_ARM32_PC_SLOT (15u * sizeof(uint64_t))
+_Static_assert(offsetof(xxemul_arm_state, sp) <= UINT8_MAX, "ARM32 register slot must fit");
+_Static_assert(offsetof(xxemul_arm_state, gpr) == 0u && sizeof(((xxemul_arm_state *)0)->gpr[0]) == sizeof(uint64_t) &&
+                   offsetof(xxemul_arm_state, sp) != XXEMUL_ARM32_PC_SLOT, "ARM32 slots are offsets of 64-bit registers");
+static inline uint8_t xxemul_arm32_slot(unsigned reg)
+{
+    return (uint8_t)(reg == 13u ? offsetof(xxemul_arm_state, sp) : reg * sizeof(uint64_t));
+}
+
+static inline uint32_t xxemul_arm32_slot_get(const xxemul_arm_state *state, unsigned slot)
+{
+    uint64_t value;
+    memcpy(&value, (const uint8_t *)(const void *)state + slot, sizeof(value));
+    return (uint32_t)value;
+}
+
+static inline void xxemul_arm32_slot_set(xxemul_arm_state *state, unsigned slot, uint32_t value)
+{
+    const uint64_t wide = value;
+    memcpy((uint8_t *)(void *)state + slot, &wide, sizeof(wide));
+}
+
 static void xxemul_arm32_build_block(xxemul *emulator, xxemul_arm_block *block, const uint8_t *code, uint32_t pc, uint64_t end, int thumb)
 {
     unsigned count = 0u, length = 0u;
@@ -1100,6 +1248,12 @@ static void xxemul_arm32_build_block(xxemul *emulator, xxemul_arm_block *block, 
                 else if (op->aux == 13u && !(op->flags & XXEMUL_A32_FLAGS)) op->kind = constant ? XXEMUL_A32_MOVE_IMM : XXEMUL_A32_MOVE_REG;
                 else if (op->aux == 4u && !(op->flags & XXEMUL_A32_FLAGS)) op->kind = constant ? XXEMUL_A32_ADD_IMM : XXEMUL_A32_ADD_REG;
             }
+            if (op->kind == XXEMUL_A32_ALU && op->aux == 1u && !constant &&
+                !(op->flags & XXEMUL_A32_FLAGS) && op->d != 13u && op->n != 13u && op->m != 13u) {
+                const unsigned shift = op->flags >> 3u;
+                if (op->immediate == 0u && shift == 0u) op->kind = XXEMUL_A32_EOR_REG;
+                else if (op->immediate != 0u && shift < 3u) op->kind = (uint8_t)(XXEMUL_A32_EOR_LSL + shift);
+            }
             if (op->kind == XXEMUL_A32_ALU && !(op->flags & XXEMUL_A32_FLAGS) &&
                 (op->aux < 5u || op->aux > 11u) &&
                 (constant || (op->flags >> 3u) != 3u || op->immediate != 0u))
@@ -1107,6 +1261,32 @@ static void xxemul_arm32_build_block(xxemul *emulator, xxemul_arm_block *block, 
         } else if (op->kind == XXEMUL_A32_RAW) {
             op->condition = 14u;
             op->immediate = word;
+        }
+        if (op->kind == XXEMUL_A32_BRANCH && op->immediate == (pc | (unsigned)thumb)) op->flags |= XXEMUL_A32_REPLAY;
+        if (count != 0u && op->kind == XXEMUL_A32_BRANCH && !(op->flags & XXEMUL_A32_LINK)) {
+            xxemul_arm_block_op *prev = op - 1;
+            if ((prev->kind == XXEMUL_A32_SUB_REG || prev->kind == XXEMUL_A32_SUB_IMM) && (prev->flags & XXEMUL_A32_FLAGS))
+                prev->flags |= XXEMUL_A32_FOLLOW_BRANCH;
+        }
+        switch (op->kind) {
+            case XXEMUL_A32_MOVE_REG:
+            case XXEMUL_A32_MOVE_IMM:
+            case XXEMUL_A32_ADD_REG:
+            case XXEMUL_A32_ADD_IMM:
+            case XXEMUL_A32_SUB_REG:
+            case XXEMUL_A32_SUB_IMM:
+                op->d = xxemul_arm32_slot(op->d);
+                op->m = xxemul_arm32_slot(op->m);
+                /* fall through */
+            case XXEMUL_A32_LOAD:
+            case XXEMUL_A32_LOAD_REG:
+            case XXEMUL_A32_LOAD_INDEX:
+            case XXEMUL_A32_STORE:
+            case XXEMUL_A32_STORE_REG:
+            case XXEMUL_A32_STORE_INDEX:
+                op->n = xxemul_arm32_slot(op->n);
+                break;
+            default: break;
         }
         ++count;
         length += op->size;
@@ -1174,6 +1354,36 @@ static XXEMUL_ARM_NOINLINE int xxemul_arm32_vfp_memory(xxemul *emulator, xxemul_
     return 1;
 }
 
+/* Keep the 32-bit operands of a subtraction for later conditions. This
+ * includes the signed result and overflow tests, so a branch need not write
+ * flags that the next iteration will replace. */
+typedef struct xxemul_arm32_comparison {
+    uint32_t left, right;
+    int pending;
+} xxemul_arm32_comparison;
+
+static XXEMUL_ARM_NOINLINE void xxemul_arm32_settle(xxemul *emulator, xxemul_arm32_comparison *cmp)
+{
+    (void)xxemul_arm64_add(emulator, cmp->left, ~cmp->right, 1u, 0, 1);
+    cmp->pending = 0;
+}
+
+static inline unsigned xxemul_arm32_compare(uint32_t left, uint32_t right, unsigned condition)
+{
+    unsigned passed;
+    if (condition < 2u) return (left == right) ^ condition;
+    switch (condition >> 1u) {
+        case 1u: passed = left >= right; break;
+        case 2u: passed = (left - right) >> 31u; break;
+        case 3u: passed = ((left ^ right) & (left ^ (left - right))) >> 31u; break;
+        case 4u: passed = left > right; break;
+        case 5u: passed = (left ^ XXEMUL_ARM_FLAG_N) >= (right ^ XXEMUL_ARM_FLAG_N); break;
+        case 6u: passed = (left ^ XXEMUL_ARM_FLAG_N) > (right ^ XXEMUL_ARM_FLAG_N); break;
+        default: return 1u;
+    }
+    return passed ^ (condition & 1u);
+}
+
 static uint64_t xxemul_arm32_run_fast(xxemul *emulator, xxemul_arm32_run *run, uint64_t limit)
 {
     xxemul_arm_block *const blocks = xxemul_arm_blocks(emulator);
@@ -1183,9 +1393,11 @@ static uint64_t xxemul_arm32_run_fast(xxemul *emulator, xxemul_arm32_run *run, u
     int thumb = emulator->mode == XXEMUL_MODE_ARM_T32;
     unsigned i = 0u;
     uint32_t pc;
-    xxemul_arm_comparison cmp = {0};
+    xxemul_arm32_comparison cmp = {0};
 
     if (blocks == NULL || emulator->arm.pc > UINT32_MAX) return 0u;
+    run->read.length = run->write.length = 0u;
+    run->read.low = run->write.low = 0u;
     pc = (uint32_t)emulator->arm.pc;
     while (done < limit) {
         const uint32_t block_pc = pc;
@@ -1204,7 +1416,7 @@ static uint64_t xxemul_arm32_run_fast(xxemul *emulator, xxemul_arm32_run *run, u
         if (thumb && (emulator->arm.pstate & XXEMUL_ARM_IT_MASK) != 0u) {
             unsigned size = 0u;
             int outcome;
-            xxemul_arm_settle_comparison(emulator, &cmp);
+            if (cmp.pending) xxemul_arm32_settle(emulator, &cmp);
             run->pc = pc;
             /* code_high is where the last whole word may start, except on
              * Windows, where it is the end of the page. Only there can the
@@ -1219,7 +1431,7 @@ static uint64_t xxemul_arm32_run_fast(xxemul *emulator, xxemul_arm32_run *run, u
             ++done;
             continue;
         }
-        if (block->key != key || block->fetch_offset >= code_high - pc || !xxemul_arm_same_block(block, start)) {
+        if (block->key != key || block->fetch_offset >= code_high - pc || memcmp(block->bytes, start, block->length) != 0) {
             uint64_t end = code_high;
 #if XXEMUL_ENABLE_ELF
             if (run->view.linux_process != NULL) end += 3u;
@@ -1240,7 +1452,9 @@ static uint64_t xxemul_arm32_run_fast(xxemul *emulator, xxemul_arm32_run *run, u
             uint32_t value, address, base;
             unsigned carry;
             int outcome;
-            if (op->condition != 14u && !xxemul_arm_compare_condition(emulator, &cmp, op->condition)) goto next;
+            if (op->condition != 14u &&
+                !(cmp.pending ? xxemul_arm32_compare(cmp.left, cmp.right, op->condition) :
+                  (unsigned)xxemul_arm64_condition(emulator->arm.pstate, op->condition))) goto next;
             switch (op->kind) {
                 case XXEMUL_A32_VECTOR: {
                     const unsigned kind = flags >> 2u & 15u;
@@ -1271,27 +1485,36 @@ static uint64_t xxemul_arm32_run_fast(xxemul *emulator, xxemul_arm32_run *run, u
                     break;
                 case XXEMUL_A32_VMRS:
                     if (d == 15u) {
-                        cmp.width = 0u;
+                        cmp.pending = 0;
                         emulator->arm.pstate = (emulator->arm.pstate & UINT32_C(0x0fffffff)) | (emulator->arm.fpsr & UINT32_C(0xf0000000));
                     } else xxemul_arm32_set(emulator, d, emulator->arm.fpsr);
                     break;
-                case XXEMUL_A32_MOVE_REG: xxemul_arm32_set(emulator, d, xxemul_arm32_r(emulator, m)); break;
-                case XXEMUL_A32_MOVE_IMM: xxemul_arm32_set(emulator, d, imm); break;
-                case XXEMUL_A32_ADD_REG: xxemul_arm32_set(emulator, d, xxemul_arm32_r(emulator, n) + xxemul_arm32_r(emulator, m)); break;
-                case XXEMUL_A32_ADD_IMM: xxemul_arm32_set(emulator, d, xxemul_arm32_r(emulator, n) + imm); break;
+                case XXEMUL_A32_MOVW: r[d] = imm; break;
+                case XXEMUL_A32_MOVT: r[d] = (uint32_t)(imm << 16u) | ((uint32_t)r[d] & 0xffffu); break;
+                case XXEMUL_A32_UXTB: r[d] = (uint8_t)r[m]; break;
+                case XXEMUL_A32_MUL: r[n] = (uint32_t)r[m] * (uint32_t)r[aux]; break;
+                case XXEMUL_A32_MLA: r[n] = (uint32_t)r[m] * (uint32_t)r[aux] + (uint32_t)r[d]; break;
+                case XXEMUL_A32_EOR_REG: r[d] = (uint32_t)r[n] ^ (uint32_t)r[m]; break;
+                case XXEMUL_A32_EOR_LSL: r[d] = (uint32_t)r[n] ^ ((uint32_t)r[m] << imm); break;
+                case XXEMUL_A32_EOR_LSR: r[d] = (uint32_t)r[n] ^ ((uint32_t)r[m] >> imm); break;
+                case XXEMUL_A32_EOR_ASR: r[d] = (uint32_t)r[n] ^ (uint32_t)xxemul_arm64_extend((uint32_t)r[m] >> imm, 32u - imm); break;
+                case XXEMUL_A32_MOVE_REG: xxemul_arm32_slot_set(&emulator->arm, d, xxemul_arm32_slot_get(&emulator->arm, m)); break;
+                case XXEMUL_A32_MOVE_IMM: xxemul_arm32_slot_set(&emulator->arm, d, imm); break;
+                case XXEMUL_A32_ADD_REG: xxemul_arm32_slot_set(&emulator->arm, d, xxemul_arm32_slot_get(&emulator->arm, n) + xxemul_arm32_slot_get(&emulator->arm, m)); break;
+                case XXEMUL_A32_ADD_IMM: xxemul_arm32_slot_set(&emulator->arm, d, xxemul_arm32_slot_get(&emulator->arm, n) + imm); break;
                 case XXEMUL_A32_SUB_REG:
                 case XXEMUL_A32_SUB_IMM:
-                    base = xxemul_arm32_r(emulator, n);
-                    value = op->kind == XXEMUL_A32_SUB_IMM ? imm : xxemul_arm32_r(emulator, m);
-                    if (d != 15u) xxemul_arm32_set(emulator, d, base - value);
+                    base = xxemul_arm32_slot_get(&emulator->arm, n);
+                    value = op->kind == XXEMUL_A32_SUB_IMM ? imm : xxemul_arm32_slot_get(&emulator->arm, m);
+                    if (d != XXEMUL_ARM32_PC_SLOT) xxemul_arm32_slot_set(&emulator->arm, d, base - value);
                     if (flags & XXEMUL_A32_FLAGS) {
                         cmp.left = base;
                         cmp.right = value;
-                        cmp.width = 32u;
-                        if (i + 1u < count && block->op[i + 1u].kind == XXEMUL_A32_BRANCH &&
-                            !(block->op[i + 1u].flags & XXEMUL_A32_LINK)) {
+                        cmp.pending = 1;
+                        if ((flags & XXEMUL_A32_FOLLOW_BRANCH) && i + 1u < count) {
                             const xxemul_arm_block_op *branch = &block->op[++i];
-                            if (branch->condition == 14u || xxemul_arm_compare_condition(emulator, &cmp, branch->condition)) {
+                            if (xxemul_arm32_compare(base, value, branch->condition)) {
+                                if (branch->flags & XXEMUL_A32_REPLAY) goto restart;
                                 run->target = (uint32_t)branch->immediate;
                                 goto jump;
                             }
@@ -1309,7 +1532,7 @@ static uint64_t xxemul_arm32_run_fast(xxemul *emulator, xxemul_arm32_run *run, u
                     xxemul_arm32_set(emulator, d, value);
                     break;
                 case XXEMUL_A32_ALU:
-                    xxemul_arm_settle_comparison(emulator, &cmp);
+                    if (cmp.pending) xxemul_arm32_settle(emulator, &cmp);
                     carry = xxemul_arm32_carry(emulator);
                     if (flags & XXEMUL_A32_CONSTANT) {
                         value = imm;
@@ -1322,17 +1545,17 @@ static uint64_t xxemul_arm32_run_fast(xxemul *emulator, xxemul_arm32_run *run, u
                     if (d != 15u) xxemul_arm32_set(emulator, d, value);
                     break;
                 case XXEMUL_A32_LOAD_INDEX:
-                    base = xxemul_arm32_r(emulator, n);
+                    base = xxemul_arm32_slot_get(&emulator->arm, n);
                     address = base + (flags ? 0u : imm);
                     if (!xxemul_arm32_load(emulator, run, address, aux, 0, &value)) goto stopped;
                     r[d] = value;
-                    xxemul_arm32_set(emulator, n, base + imm);
+                    xxemul_arm32_slot_set(&emulator->arm, n, base + imm);
                     break;
                 case XXEMUL_A32_LOAD_REG:
-                    address = xxemul_arm32_r(emulator, n) + ((uint32_t)r[m] << imm);
+                    address = xxemul_arm32_slot_get(&emulator->arm, n) + ((uint32_t)r[m] << imm);
                     goto load;
                 case XXEMUL_A32_LOAD:
-                    address = xxemul_arm32_r(emulator, n) + imm;
+                    address = xxemul_arm32_slot_get(&emulator->arm, n) + imm;
                     goto load;
                 case XXEMUL_A32_LITERAL:
                     address = imm;
@@ -1341,16 +1564,16 @@ static uint64_t xxemul_arm32_run_fast(xxemul *emulator, xxemul_arm32_run *run, u
                     r[d] = value;
                     break;
                 case XXEMUL_A32_STORE_INDEX:
-                    base = xxemul_arm32_r(emulator, n);
+                    base = xxemul_arm32_slot_get(&emulator->arm, n);
                     address = base + (flags ? 0u : imm);
                     if (!xxemul_arm32_save(emulator, run, address, aux, (uint32_t)r[d])) goto stopped;
-                    xxemul_arm32_set(emulator, n, base + imm);
+                    xxemul_arm32_slot_set(&emulator->arm, n, base + imm);
                     goto written;
                 case XXEMUL_A32_STORE_REG:
-                    address = xxemul_arm32_r(emulator, n) + ((uint32_t)r[m] << imm);
+                    address = xxemul_arm32_slot_get(&emulator->arm, n) + ((uint32_t)r[m] << imm);
                     goto store;
                 case XXEMUL_A32_STORE:
-                    address = xxemul_arm32_r(emulator, n) + imm;
+                    address = xxemul_arm32_slot_get(&emulator->arm, n) + imm;
                 store:
                     if (!xxemul_arm32_save(emulator, run, address, aux, (uint32_t)r[d])) goto stopped;
                     goto written;
@@ -1360,6 +1583,7 @@ static uint64_t xxemul_arm32_run_fast(xxemul *emulator, xxemul_arm32_run *run, u
                     goto jump;
                 case XXEMUL_A32_BRANCH:
                     if (flags & XXEMUL_A32_LINK) r[14] = (pc + op->size) | (unsigned)thumb;
+                    if (flags & XXEMUL_A32_REPLAY) goto restart;
                     run->target = imm;
                     goto jump;
                 case XXEMUL_A32_EXCHANGE:
@@ -1368,12 +1592,17 @@ static uint64_t xxemul_arm32_run_fast(xxemul *emulator, xxemul_arm32_run *run, u
                     if (flags & XXEMUL_A32_LINK) r[14] = (pc + op->size) | (unsigned)thumb;
                     run->target = value;
                     goto jump;
+                case XXEMUL_A32_MULTIPLE:
+                    outcome = xxemul_arm32_small_multiple(emulator, run, op);
+                    if (outcome == XXEMUL_ARM32_STOP) goto stopped;
+                    if (outcome == XXEMUL_ARM32_JUMP) goto jump;
+                    goto written;
                 case XXEMUL_A32_IT:
                     if (((imm >> 4u) & 15u) >= 14u) goto stopped;
                     xxemul_arm_set_itstate(emulator, (uint8_t)imm);
                     break;
                 default:
-                    xxemul_arm_settle_comparison(emulator, &cmp);
+                    if (cmp.pending) xxemul_arm32_settle(emulator, &cmp);
                     run->pc = pc;
                     if (!thumb) outcome = xxemul_arm32_a32(emulator, run, imm);
                     else if (op->size == 4u) outcome = xxemul_arm32_t32(emulator, run, imm, 0);
@@ -1392,6 +1621,12 @@ static uint64_t xxemul_arm32_run_fast(xxemul *emulator, xxemul_arm32_run *run, u
             thumb = (int)(run->target & 1u);
             pc = run->target & ~1u;
             break;
+        restart:
+            done += i + 1u;
+            pc = block_pc;
+            if (done < limit) goto replay;
+            i = 0u;
+            break;
         }
     block_done:
         done += i;
@@ -1399,7 +1634,7 @@ static uint64_t xxemul_arm32_run_fast(xxemul *emulator, xxemul_arm32_run *run, u
         if (done < limit && pc == block_pc && thumb == block_thumb && run->view.block_length) goto replay;
     }
 stopped:
-    xxemul_arm_settle_comparison(emulator, &cmp);
+    if (cmp.pending) xxemul_arm32_settle(emulator, &cmp);
     done += i;
     if (done != 0u) {
         emulator->arm.pc = pc;
