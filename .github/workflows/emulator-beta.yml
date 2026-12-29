@@ -2,6 +2,11 @@ name: Build and publish emulator Beta
 
 on:
   workflow_call:
+    inputs:
+      rolling_beta:
+        description: Update the existing Beta prerelease on each build
+        type: boolean
+        default: false
 
 jobs:
   package:
@@ -78,10 +83,23 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          tag="beta-$GITHUB_RUN_NUMBER"
+          if [[ "${{ inputs.rolling_beta }}" == "true" ]]; then
+            tag=Beta
+            title=Beta
+            notes=(--notes "Build from $GITHUB_SHA")
+          else
+            tag="beta-$GITHUB_RUN_NUMBER"
+            title="Beta $GITHUB_RUN_NUMBER"
+            notes=(--generate-notes)
+          fi
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" artifacts/* --clobber
+            if [[ "$tag" == Beta ]]; then
+              gh api --method PATCH "repos/$GH_REPO/git/refs/tags/Beta" \
+                -f sha="$GITHUB_SHA" -F force=true --silent
+              gh release edit "$tag" --title "$title" --prerelease "${notes[@]}"
+            fi
           else
             gh release create "$tag" artifacts/* --target "$GITHUB_SHA" \
-              --title "Beta $GITHUB_RUN_NUMBER" --prerelease --generate-notes
+              --title "$title" --prerelease "${notes[@]}"
           fi
