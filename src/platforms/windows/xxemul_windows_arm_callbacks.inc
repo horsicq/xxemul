@@ -166,29 +166,18 @@ static xxemul_status win_arm_callback_next(xxemul_windows *process, win_arm_call
             if (!win_store(process, frame->data.once.once, width, finish ? value | 2u : 0u)) return XXEMUL_STATUS_ADDRESS_FAULT;
             break;
         }
-        case WIN_ARM_ONEXIT:
-            if (process->onexit_count && frame->context < WIN_MAX_ONEXIT) {
-                uint64_t target = process->onexit_callbacks[process->onexit_count - 1u];
-                xxemul_status status = win_arm_invoke(process, frame->callback_sp, target, WIN_ARM_CALLBACK_RETURN_OFFSET, NULL, 0u);
-                if (status == XXEMUL_STATUS_OK) {
-                    --process->onexit_count;
-                    ++frame->context;
-                }
-                return status;
-            }
-            if (process->onexit_count) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        case WIN_ARM_ONEXIT: {
+            uint64_t target;
+            xxemul_status status = win_onexit_pop(process, frame->context, &target, &finish);
+            if (status != XXEMUL_STATUS_OK) return status;
+            if (target) return win_arm_invoke(process, frame->callback_sp, target, WIN_ARM_CALLBACK_RETURN_OFFSET, NULL, 0u);
             if (frame->data.exit.terminate) {
                 uint32_t code = frame->data.exit.code;
                 win_arm_callback_finish(process, frame, 0u);
-                if (win_dll_exit_needed(process)) return win_dll_exit(process, code, NULL);
-                process->exit_code = code;
-                process->emulator->exit_code = (uint8_t)code;
-                process->emulator->halted = 1u;
-                win_runtime_abandon_process(process);
-                process->process_terminated = 1u;
-                return XXEMUL_STATUS_HALTED;
+                return win_onexit_terminate(process, code, NULL);
             }
             break;
+        }
     }
     win_arm_callback_finish(process, frame, finish);
     return XXEMUL_STATUS_OK;
@@ -215,7 +204,7 @@ static unsigned win_arm_callback_signature(const char *name, win_arm_callback_ki
     if (!strcmp(name, "_initterm")) { *kind = WIN_ARM_INITTERM; return 2u; }
     if (!strcmp(name, "_initterm_e")) { *kind = WIN_ARM_INITTERM_E; return 2u; }
     if (!strcmp(name, "InitOnceExecuteOnce")) { *kind = WIN_ARM_INIT_ONCE; return 4u; }
-    if (!strcmp(name, "exit") || !strcmp(name, "_cexit")) { *kind = WIN_ARM_ONEXIT; return 1u; }
+    if (win_onexit_execution(name) != WIN_ONEXIT_NONE) { *kind = WIN_ARM_ONEXIT; return 1u; }
     return 0u;
 }
 
@@ -302,10 +291,13 @@ static xxemul_status win_arm_callback_begin(xxemul_windows *process, win_arm_cal
             else (void)win_store(process, args[0], width, 0u);
             return status;
         }
-        case WIN_ARM_ONEXIT:
-            frame->data.exit.terminate = (uint8_t)(name[0] == 'e');
+        case WIN_ARM_ONEXIT: {
+            const win_onexit_kind execution = win_onexit_execution(name);
+            frame->context = execution == WIN_ONEXIT_TABLE ? args[0] : win_onexit_table_address(process, execution == WIN_ONEXIT_QUICK);
+            frame->data.exit.terminate = (uint8_t)(execution == WIN_ONEXIT_FULL || execution == WIN_ONEXIT_QUICK);
             frame->data.exit.code = (uint32_t)args[0];
             break;
+        }
     }
     ++thread->arm_callback_depth;
     status = win_arm_callback_next(process, frame, 0);

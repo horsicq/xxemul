@@ -363,7 +363,7 @@ static const struct { const char *name; uint8_t since; } win_version_exports[] =
     {"NotifyTeredoPortChange", WIN_SINCE_VISTA}, {"NotifyUILanguageChange", WIN_SINCE_VISTA}, {"NotifyUnicastIpAddressChange", WIN_SINCE_VISTA},
     {"NpGetUserName", WIN_SINCE_8}, {"NtAlertThreadByThreadId", WIN_SINCE_8}, {"NtCreateThreadEx", WIN_SINCE_VISTA},
     {"NtCreateUserProcess", WIN_SINCE_VISTA}, {"NtGetNextProcess", WIN_SINCE_VISTA}, {"NtGetNextThread", WIN_SINCE_VISTA},
-    {"NtWaitForAlertByThreadId", WIN_SINCE_8}, {"OOBEComplete", WIN_SINCE_8}, {"OaEnablePerUserTLibRegistration", WIN_SINCE_VISTA},
+    {"NtQueryDirectoryFileEx", WIN_SINCE_8}, {"NtWaitForAlertByThreadId", WIN_SINCE_8}, {"OOBEComplete", WIN_SINCE_8}, {"OaEnablePerUserTLibRegistration", WIN_SINCE_VISTA},
     {"OfferVirtualMemory", WIN_SINCE_8}, {"OleGetClipboardWithEnterpriseInfo", WIN_SINCE_8}, {"OpenEncryptedFileRawA", WIN_SINCE_NT},
     {"OpenEncryptedFileRawW", WIN_SINCE_NT}, {"OpenFileById", WIN_SINCE_VISTA}, {"OpenPrinter2A", WIN_SINCE_VISTA},
     {"OpenPrinter2W", WIN_SINCE_VISTA}, {"OpenPrivateNamespaceA", WIN_SINCE_VISTA}, {"OpenPrivateNamespaceW", WIN_SINCE_VISTA},
@@ -625,7 +625,7 @@ static const struct { const char *name; uint8_t since; } win_version_exports[] =
     {"Wow64DisableWow64FsRedirection", WIN_SINCE_XP64}, {"Wow64EnableWow64FsRedirection", WIN_SINCE_NT}, {"Wow64GetThreadContext", WIN_SINCE_VISTA},
     {"Wow64GetThreadSelectorEntry", WIN_SINCE_VISTA}, {"Wow64RevertWow64FsRedirection", WIN_SINCE_XP64}, {"Wow64SetThreadContext", WIN_SINCE_VISTA},
     {"Wow64SuspendThread", WIN_SINCE_VISTA}, {"Wow64Win32ApiEntry", WIN_SINCE_NT}, {"WriteEncryptedFileRaw", WIN_SINCE_NT},
-    {"ZombifyActCtx", WIN_SINCE_NT}, {"ZwCreateThreadEx", WIN_SINCE_VISTA}, {"hread", WIN_SINCE_8}, {"hwrite", WIN_SINCE_8},
+    {"ZombifyActCtx", WIN_SINCE_NT}, {"ZwCreateThreadEx", WIN_SINCE_VISTA}, {"ZwQueryDirectoryFileEx", WIN_SINCE_8}, {"hread", WIN_SINCE_8}, {"hwrite", WIN_SINCE_8},
     {"if_indextoname", WIN_SINCE_VISTA}, {"if_nametoindex", WIN_SINCE_VISTA}, {"inet_ntop", WIN_SINCE_VISTA}, {"inet_pton", WIN_SINCE_VISTA},
     {"lclose", WIN_SINCE_8}, {"lcreat", WIN_SINCE_8}, {"llseek", WIN_SINCE_8}, {"lopen", WIN_SINCE_8}, {"lread", WIN_SINCE_8},
     {"lwrite", WIN_SINCE_8}

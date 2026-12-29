@@ -14,7 +14,7 @@ static void win_resource_update_release(win_resource_update *update)
     if (!update) return;
     if (update->editor) (void)EndUpdateResourceW(update->editor, TRUE);
     if (update->source != INVALID_HANDLE_VALUE) CloseHandle(update->source);
-    if (update->stage[0]) (void)DeleteFileA(update->stage);
+    if (update->stage[0]) (void)xxemul_host_file_remove(update->stage);
     free(update);
 }
 
@@ -35,7 +35,7 @@ static uint32_t win_resource_transfer(HANDLE source, HANDLE target, int64_t size
 
 static int64_t win_resource_image_extent(const char *file)
 {
-    xx_io_device *io = xx_io_file_open(file, "rb");
+    xx_io_device *io = xxemul_host_file_open(file, "rb");
     if (!io) return -1;
     xx_pe pe;
     xx_pe_init(&pe, io, 0);
@@ -46,11 +46,10 @@ static int64_t win_resource_image_extent(const char *file)
     return length;
 }
 
-static uint32_t win_resource_update_stage(win_resource_update *update, uint32_t process_id, uint32_t sequence)
+static uint32_t win_resource_update_stage(xxemul_windows *process, win_resource_update *update, uint32_t sequence)
 {
     LARGE_INTEGER size;
-    update->source = CreateFileA(update->target, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL,
-                                 OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    update->source = win_host_create_file(update->target, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT);
     if (update->source == INVALID_HANDLE_VALUE) return (uint32_t)GetLastError();
     if (!GetFileInformationByHandle(update->source, &update->identity) || !GetFileSizeEx(update->source, &size))
         return (uint32_t)GetLastError();
@@ -60,11 +59,13 @@ static uint32_t win_resource_update_stage(win_resource_update *update, uint32_t 
     update->overlay_size = size.QuadPart - update->image_size;
 
     char stage[sizeof(update->stage)];
+    win_scratch *journal = win_scratch_at(process);
+    const char *prefix = journal ? journal->root : update->target;
     for (unsigned attempt = 0u; attempt < 32u; ++attempt) {
-        int length = snprintf(stage, sizeof(stage), "%s.xxemul-res-%lu-%lu-%lu-%u.exe", update->target,
-                              (unsigned long)GetCurrentProcessId(), (unsigned long)process_id, (unsigned long)sequence, attempt);
+        int length = snprintf(stage, sizeof(stage), "%s%s.xxemul-res-%lu-%lu-%lu-%u.exe", prefix, journal ? "/" : "",
+                              (unsigned long)GetCurrentProcessId(), (unsigned long)process->process_id, (unsigned long)sequence, attempt);
         if (length < 0 || (size_t)length >= sizeof(stage)) return ERROR_FILENAME_EXCED_RANGE;
-        HANDLE output = CreateFileA(stage, GENERIC_WRITE, 0u, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        HANDLE output = win_host_create_file(stage, GENERIC_WRITE, 0u, CREATE_NEW, FILE_ATTRIBUTE_NORMAL);
         if (output == INVALID_HANDLE_VALUE) {
             uint32_t error = (uint32_t)GetLastError();
             if (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS) continue;
@@ -81,13 +82,17 @@ static uint32_t win_resource_update_stage(win_resource_update *update, uint32_t 
 static uint32_t win_resource_update_commit(xxemul_windows *process, win_resource_update *update)
 {
     char validated[sizeof(update->stage)];
-    if (!win_guest_path(process, update->target, validated, sizeof(validated)) || !win_equal(validated, update->target) ||
-        !win_guest_path(process, update->stage, validated, sizeof(validated)) || !win_equal(validated, update->stage))
+    win_scratch *journal = win_scratch_at(process);
+    if (journal) {
+        if (!win_scratch_inside(update->target, journal->root) || !win_scratch_inside(update->stage, journal->root) ||
+            !win_host_no_reparse(update->target, 0) || !win_host_no_reparse(update->stage, 0)) return ERROR_ACCESS_DENIED;
+    } else if (!win_guest_path(process, update->target, validated, sizeof(validated)) || !win_equal(validated, update->target) ||
+               !win_guest_path(process, update->stage, validated, sizeof(validated)) || !win_equal(validated, update->stage))
         return ERROR_ACCESS_DENIED;
     int64_t extent = win_resource_image_extent(update->stage);
     if (extent < 0) return ERROR_BAD_EXE_FORMAT;
     if (update->overlay_size) {
-        HANDLE file = CreateFileA(update->stage, GENERIC_WRITE, 0u, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        HANDLE file = win_host_create_file(update->stage, GENERIC_WRITE, 0u, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
         if (file == INVALID_HANDLE_VALUE) return (uint32_t)GetLastError();
         LARGE_INTEGER image, tail;
         image.QuadPart = extent;
@@ -102,8 +107,7 @@ static uint32_t win_resource_update_commit(xxemul_windows *process, win_resource
 
     /* A replacement made while updating the private copy must never be
      * mistaken for the file opened at BeginUpdateResource. */
-    HANDLE target = CreateFileA(update->target, 0u, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                                OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    HANDLE target = win_host_create_file(update->target, 0u, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT);
     if (target == INVALID_HANDLE_VALUE) return (uint32_t)GetLastError();
     BY_HANDLE_FILE_INFORMATION info;
     BOOL valid = GetFileInformationByHandle(target, &info);
@@ -118,10 +122,10 @@ static uint32_t win_resource_update_commit(xxemul_windows *process, win_resource
      * only after staging and identity validation have completed. */
     if (!CloseHandle(update->source)) return (uint32_t)GetLastError();
     update->source = INVALID_HANDLE_VALUE;
-    if (!MoveFileExA(update->stage, update->target, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    if (!win_host_transfer_file(update->stage, update->target,0, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         return (uint32_t)GetLastError();
     update->stage[0] = 0;
-    return 0u;
+    return win_scratch_record(process, update->target, XXEMUL_WINDOWS_SCRATCH_WRITE, NULL) ? 0u : ERROR_DISK_FULL;
 }
 
 static LPCWSTR win_resource_update_name(xxemul_windows *process, uint64_t address, int wide, uint16_t *text, size_t capacity)
@@ -135,7 +139,10 @@ static LPCWSTR win_resource_update_name(xxemul_windows *process, uint64_t addres
 static void win_resource_updates_destroy(xxemul_windows *process)
 {
 #if defined(_WIN32)
-    for (size_t i = 0u; i < WIN_RESOURCE_UPDATE_HANDLES; ++i) win_resource_update_release(process->resource_updates[i]);
+    for (size_t i = 0u; i < WIN_RESOURCE_UPDATE_HANDLES; ++i) {
+        win_resource_update_release(process->resource_updates[i]);
+        process->resource_updates[i] = NULL;
+    }
 #else
     (void)process;
 #endif
@@ -149,9 +156,12 @@ static xxemul_status win_resource_update_call(xxemul_windows *process, const cha
     if (win_prefix(name, "BeginUpdateResource")) {
         char guest[1024], target[2048];
         if (!args[0]) error = ERROR_INVALID_PARAMETER;
-        else if (!win_guest_string(process, args[0], guest, sizeof(guest), wide)) error = ERROR_NOACCESS;
-        else if (!win_guest_path(process, guest, target, sizeof(target)) || win_equal(target, process->program_path)) error = ERROR_ACCESS_DENIED;
         else {
+            win_path_read read = win_guest_path_text(process, args[0], guest, sizeof(guest), wide);
+            if (read != WIN_PATH_OK) error = win_path_error(read, ERROR_FILENAME_EXCED_RANGE);
+        }
+        if (!error && (!win_guest_path(process, guest, target, sizeof(target)) || win_equal(target, process->program_path))) error = ERROR_ACCESS_DENIED;
+        if (!error) {
             size_t slot = WIN_RESOURCE_UPDATE_HANDLES;
             for (size_t i = 0u; i < WIN_RESOURCE_UPDATE_HANDLES; ++i) {
                 win_resource_update *current = process->resource_updates[i];
@@ -159,6 +169,7 @@ static xxemul_status win_resource_update_call(xxemul_windows *process, const cha
                 if (current && win_equal(current->target, target)) { error = ERROR_SHARING_VIOLATION; break; }
             }
             if (!error && (slot == WIN_RESOURCE_UPDATE_HANDLES || process->resource_update_sequence == 0x00ffffffu)) error = ERROR_NOT_ENOUGH_MEMORY;
+            if (!error && !win_scratch_prepare(process)) error = ERROR_DISK_FULL;
             if (!error) {
                 win_resource_update *update = calloc(1u, sizeof(*update));
                 if (!update) error = ERROR_NOT_ENOUGH_MEMORY;
@@ -166,9 +177,12 @@ static xxemul_status win_resource_update_call(xxemul_windows *process, const cha
                     uint32_t sequence = ++process->resource_update_sequence;
                     update->source = INVALID_HANDLE_VALUE;
                     (void)win_copy(update->target, sizeof(update->target), target);
-                    error = win_resource_update_stage(update, process->process_id, sequence);
+                    error = win_resource_update_stage(process, update, sequence);
                     if (!error) {
-                        update->editor = BeginUpdateResourceA(update->stage, args[1] != 0u);
+                        wchar_t buffer[MAX_PATH];
+                        wchar_t *native = win_host_native_long(update->stage, buffer, MAX_PATH);
+                        update->editor = native ? BeginUpdateResourceW(native, args[1] != 0u) : NULL;
+                        win_host_native_free(native, buffer);
                         if (!update->editor) error = (uint32_t)GetLastError();
                     }
                     if (error) win_resource_update_release(update);
@@ -188,7 +202,11 @@ static xxemul_status win_resource_update_call(xxemul_windows *process, const cha
             win_resource_update *update = process->resource_updates[slot];
             if (win_prefix(name, "EndUpdateResource")) {
                 int discard = args[1] != 0u;
-                if (!EndUpdateResourceW(update->editor, discard)) error = (uint32_t)GetLastError();
+                if (!discard && !win_scratch_prepare(process)) {
+                    discard = 1;
+                    error = ERROR_DISK_FULL;
+                }
+                if (!EndUpdateResourceW(update->editor, discard) && !error) error = (uint32_t)GetLastError();
                 update->editor = NULL;
                 if (!error && !discard) error = win_resource_update_commit(process, update);
                 process->resource_updates[slot] = NULL;

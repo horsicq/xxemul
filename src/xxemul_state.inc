@@ -36,10 +36,12 @@
  * file in memory between open and close, so the content is in "LNX ".) */
 
 #include "xxemul_state.h"
+#include "xxemul_state_avx.inc"
 
 #define XXEMUL_STATE_MAGIC "XXEMULST"
 #define XXEMUL_STATE_FORMAT_VERSION UINT32_C(1)
-#define XXEMUL_STATE_LAYOUT UINT32_C(1)
+#define XXEMUL_STATE_LAYOUT UINT32_C(2)
+#define XXEMUL_STATE_LAYOUT_NO_YMM UINT32_C(1) /* the same structures without the YMM upper halves */
 #define XXEMUL_STATE_PAGE UINT32_C(4096)
 #define XXEMUL_STATE_HEADER_SIZE 64u
 #define XXEMUL_STATE_CHUNK_HEADER 16u
@@ -728,7 +730,10 @@ xxemul_status xxemul_load_state_ex(xxemul *emulator, const char *path, xxemul_st
                              xxemul_state_backend_name(backend), xxemul_state_backend_name(live_backend));
         goto done;
     }
-    if (struct_size != (uint32_t)sizeof(*emulator) || pointer_size != (uint32_t)sizeof(void *) || layout != XXEMUL_STATE_LAYOUT) {
+    if (pointer_size != (uint32_t)sizeof(void *) ||
+        !(layout == XXEMUL_STATE_LAYOUT ? struct_size == sizeof(*emulator) :
+          layout == XXEMUL_STATE_LAYOUT_NO_YMM && struct_size != sizeof(*emulator) &&
+          xxemul_state_avx_size(struct_size, sizeof(*emulator), 1u + XXEMUL_DPMI_TRANSITIONS))) {
         xxemul_state_message(error, error_size, "The state file was written by a different emulator build");
         goto done;
     }
@@ -798,7 +803,7 @@ xxemul_status xxemul_load_state_ex(xxemul *emulator, const char *path, xxemul_st
             slot->present = 1;
         }
     }
-    if (!core.present || core.size != sizeof(*emulator) || !ram.present ||
+    if (!core.present || core.size != struct_size || !ram.present ||
         !xxemul_state_get_ram(ram.data, ram.size, emulator->region_size, NULL) ||
         (vga.present && vga.size != xxemul_vga_planar_state_size()) ||
         !lnx.present != (backend != XXEMUL_STATE_BACKEND_LINUX) || (lnx.present && dos.present)) {
@@ -813,7 +818,7 @@ xxemul_status xxemul_load_state_ex(xxemul *emulator, const char *path, xxemul_st
         xxemul_state_message(error, error_size, "Out of memory while loading the machine state");
         goto done;
     }
-    memcpy(shadow, core.data, sizeof(*shadow));
+    xxemul_state_avx_core(shadow, core.data, core.size);
     if (shadow->arch == XXEMUL_ARCH_X86) {
         xxemul_x87_check_env_layout(shadow);
         shadow->x87_status = xxemul_x87_summarize(shadow->x87_status, shadow->x87_control);

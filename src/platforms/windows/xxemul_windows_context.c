@@ -53,12 +53,14 @@ uint32_t xxemul_windows_context_all(const xxemul *e)
 static xxemul_status flags_valid(const xxemul *e, uint32_t flags)
 {
     uint32_t all = xxemul_windows_context_all(e);
+    if (e && e->arch == XXEMUL_ARCH_X86) all |= 0x40u;
     uint32_t architecture = all & UINT32_C(0xffff0000);
     if (!all || (flags & UINT32_C(0x00ff0000)) != architecture || !(flags & (all & 0xffu))) return XXEMUL_STATUS_INVALID_ARGUMENT;
     /* Exception/service annotations do not request additional CPU registers. */
     if (flags & ~(all | UINT32_C(0xd8000000))) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     return XXEMUL_STATUS_OK;
 }
+#include "xxemul_windows_avx_context.inc"
 #endif
 
 static void fp_load(const xxemul *e, win_fp_context *fp)
@@ -293,6 +295,10 @@ xxemul_status xxemul_windows_context_capture(const xxemul *e, const xxemul_x86_s
     if (!bytes || !needed || size < needed) return XXEMUL_STATUS_INVALID_ARGUMENT;
     if (status != XXEMUL_STATUS_OK) return status;
     cpu = override_cpu ? override_cpu : &e->x86;
+    if (flags & 0x40u) {
+        status = win_xstate_capture(e, cpu, bytes, size);
+        if (status != XXEMUL_STATUS_OK) return status;
+    }
     fp_load(e, &fp);
     memcpy(fp.xmm, cpu->xmm, sizeof(fp.xmm));
     if (e->mode == XXEMUL_MODE_X86_32) {
@@ -543,6 +549,7 @@ static xxemul_status decode_context(const xxemul *e, const uint8_t *bytes, size_
     }
     if (flags & 1u) cpu->flags = (cpu->flags & UINT64_C(0x00250dd5)) | UINT64_C(0x202);
     memcpy(cpu->xmm, fp->xmm, sizeof(cpu->xmm));
+    if (flags & 0x40u) return win_xstate_restore(e, bytes, size, cpu);
     return XXEMUL_STATUS_OK;
 }
 

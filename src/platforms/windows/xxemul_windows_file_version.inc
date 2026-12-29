@@ -49,7 +49,7 @@ static uint8_t *win_version_resource(xxemul_windows *process, const char *path, 
     char host[2048];
     process->last_error = 3u; /* ERROR_PATH_NOT_FOUND */
     if (!win_guest_path(process, path, host, sizeof(host))) return NULL;
-    xx_io_device *file = xx_io_file_open(host, "rb");
+    xx_io_device *file = xxemul_host_file_open(host, "rb");
     if (!file) { process->last_error = 2u; return NULL; }
     xx_pe pe;
     xx_pe_init(&pe, file, 0);
@@ -97,7 +97,8 @@ static xxemul_status win_file_version_info(xxemul_windows *process, const uint64
     char path[1024];
     *result = 0u;
     if (!args[0] || (!size_only && (!args[2] || !args[3]))) { process->last_error = 87u; return XXEMUL_STATUS_OK; }
-    if (!win_guest_string(process, args[0], path, sizeof(path), wide)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    win_path_read read = win_guest_path_text(process, args[0], path, sizeof(path), wide);
+    if (read != WIN_PATH_OK) return win_path_fault_or_error(process, read, 206u);
     if (size_only && args[1] && !win_store(process, args[1], 4u, 0u)) return XXEMUL_STATUS_ADDRESS_FAULT;
     size_t size;
     uint8_t *bytes = win_version_resource(process, path, &size);

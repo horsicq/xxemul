@@ -253,7 +253,7 @@ static xxemul_status win_scan_string(xxemul_windows *process, uint64_t address, 
             directive = win_scan_set(directive + inverted, accepted, last);
             if (!directive) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         }
-        if (!legacy && has_width && !limit) break;
+        if (has_width && !limit && (!legacy || strchr("aAeEfFgG", (int)conversion))) break;
         if (conversion != 'n') {
             c = win_text_peek(process, &source);
             if (!characters && !scan_set) {

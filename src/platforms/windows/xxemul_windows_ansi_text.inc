@@ -136,14 +136,29 @@ static xxemul_status win_map_ansi(xxemul_windows *process, const uint64_t *arg, 
 }
 
 /* The value of an environment variable named by length characters, or NULL. */
-static const char *win_environment_lookup(const xxemul_windows *process, const char *name, size_t length)
+static const char *win_environment_lookup(const xxemul_windows *process, const uint16_t *name, size_t length, int wide)
 {
     size_t offset = 0u;
     while (offset + 1u < process->environment_size && process->environment_data[offset]) {
         const char *entry = process->environment_data + offset;
-        size_t i = 0u;
-        while (i < length && entry[i] && tolower((unsigned char)entry[i]) == tolower((unsigned char)name[i])) ++i;
-        if (i == length && entry[i] == '=') return entry + i + 1u;
+        const char *separator = win_environment_separator(entry);
+        if (separator) {
+            char key[WIN_ENV_MAX_BYTES];
+            uint8_t encoded[WIN_ENV_MAX_BYTES * 2u];
+            size_t bytes = (size_t)(separator - entry);
+            memcpy(key, entry, bytes);
+            key[bytes] = 0;
+            size_t count = win_path_to_utf16(key, encoded, sizeof(encoded) / 2u);
+            if (count == length) {
+                size_t i = 0u;
+                for (; i < length; ++i) {
+                    uint16_t left = win_le16(encoded + i * 2u);
+                    uint16_t right = wide ? name[i] : win_reg_ansi((uint8_t)name[i]);
+                    if (win_reg_fold(left) != win_reg_fold(right)) break;
+                }
+                if (i == length) return separator + 1u;
+            }
+        }
         offset += strlen(entry) + 1u;
     }
     return NULL;
@@ -157,22 +172,32 @@ static xxemul_status win_expand_environment(xxemul_windows *process, const uint6
     uint64_t used = 0u, at = 0u, c = 1u;
     while (c) {
         const char *value = NULL;
+        uint8_t encoded[WIN_ENV_MAX_BYTES * 2u];
+        size_t count = 1u;
         if (at > WIN_MAX_IO || used > WIN_MAX_IO) return XXEMUL_STATUS_LIMIT_REACHED;
         if (!win_load(process, arg[0] + at++ * width, width, &c)) return XXEMUL_STATUS_ADDRESS_FAULT;
         if (c == '%') {
-            char name[1024];
+            uint16_t name[1024];
             size_t length = 0u;
-            for (; length < sizeof(name); ++length) {
+            for (; length < sizeof(name) / sizeof(*name); ++length) {
                 uint64_t next;
                 if (!win_load(process, arg[0] + (at + length) * width, width, &next)) return XXEMUL_STATUS_ADDRESS_FAULT;
-                if (next == '%') value = win_environment_lookup(process, name, length);
-                if (!next || next == '%' || next > 0xffu) break;
-                name[length] = (char)next;
+                if (next == '%') value = win_environment_lookup(process, name, length, wide);
+                if (!next || next == '%') break;
+                name[length] = (uint16_t)next;
             }
-            if (value) at += length + 1u;
+            if (value) {
+                at += length + 1u;
+                count = wide ? win_path_to_utf16(value, encoded, sizeof(encoded) / 2u) :
+                               win_path_to_ansi(value, (char *)encoded, sizeof(encoded));
+                if (count == SIZE_MAX) return XXEMUL_STATUS_INVALID_ARGUMENT;
+            }
         }
-        for (size_t i = 0u; value ? value[i] != '\0' : i < 1u; ++i, ++used)
-            if (arg[1] && used < (uint32_t)arg[2] && !win_store(process, arg[1] + used * width, width, value ? (uint8_t)value[i] : c)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        for (size_t i = 0u; i < count; ++i, ++used) {
+            uint64_t character = value ? (wide ? win_le16(encoded + i * 2u) : encoded[i]) : c;
+            if (arg[1] && used < (uint32_t)arg[2] && !win_store(process, arg[1] + used * width, width, character))
+                return XXEMUL_STATUS_ADDRESS_FAULT;
+        }
     }
     if (!wide && used > (uint32_t)arg[2]) ++used; /* the ANSI function asks for one more than it needs */
     *result = used;

@@ -138,8 +138,8 @@ static xxemul_status win_seh_cxx64_unwind(xxemul_windows *process, win_seh_frame
 static xxemul_status win_seh_cxx64_catch(xxemul_windows *process, win_seh_frame *frame)
 {
     win_seh_cxx_state *state = &frame->cxx;
-    size_t size = xxemul_windows_context_size(process->emulator);
-    uint8_t bytes[XXEMUL_WINDOWS_CONTEXT64_SIZE];
+    size_t size = win_avx_context_size(process->emulator);
+    uint8_t bytes[XXEMUL_WINDOWS_CONTEXT_XSTATE_SIZE];
     uint32_t entry[2];
     uint64_t arguments[2];
     xxemul_status status;
@@ -150,7 +150,11 @@ static xxemul_status win_seh_cxx64_catch(xxemul_windows *process, win_seh_frame 
     if (state->target_state < 0 || state->target_state >= state->max_state) return XXEMUL_STATUS_INVALID_IMAGE;
     /* An exception leaving the catch block finds the function outside this try
      * block, but still inside the enclosing ones. */
-    if (state->compressed) {
+    if (state->compressed && process->emulator->arch == XXEMUL_ARCH_X86) {
+        /* FH4 resumes unwinding the parent at the state where it stopped.
+         * Its search state on a new throw from the catch is catchHigh. */
+        state->level = state->target_state;
+    } else if (state->compressed) {
         win_fh4_action unused;
         if (!win_fh4_unwind_entry(process, state, state->target_state, &state->level, &unused)) return XXEMUL_STATUS_INVALID_IMAGE;
     } else {
@@ -176,7 +180,7 @@ static xxemul_status win_seh_cxx64_catch(xxemul_windows *process, win_seh_frame 
 
 static xxemul_status win_seh_cxx64_resume(xxemul_windows *process, win_seh_frame *frame)
 {
-    size_t size = xxemul_windows_context_size(process->emulator);
+    size_t size = win_avx_context_size(process->emulator);
     xxemul_status status;
     if (process->emulator->arch == XXEMUL_ARCH_ARM && win_word_size(process->emulator) == 4u && !(frame->cxx.continuation & 1u))
         win_put32(frame->saved_context + 68u, win_le32(frame->saved_context + 68u) & ~UINT32_C(0x20));
@@ -216,6 +220,8 @@ static xxemul_status win_seh_cxx64_return(xxemul_windows *process, win_seh_frame
         state->continuation = process->emulator->arch == XXEMUL_ARCH_ARM ? process->emulator->arm.gpr[0] : process->emulator->x86.gpr[XXEMUL_X86_RAX];
         if (state->compressed && state->continuation < state->continuation_count)
             state->continuation = state->continuations[state->continuation];
+        else if (state->compressed && process->emulator->arch == XXEMUL_ARCH_X86 && state->continuation < 2u)
+            return XXEMUL_STATUS_INVALID_IMAGE;
         if (process->emulator->arch == XXEMUL_ARCH_ARM && !win_arm_valid_target(process, state->continuation)) return XXEMUL_STATUS_INVALID_IMAGE;
         if (state->is_cxx && state->object && state->throw_info && win_seh_cxx64_words(process, state->throw_info, info, 2u) && info[1] &&
             !win_seh_cxx64_object_shared(process, frame))
@@ -323,7 +329,7 @@ static int win_seh_cxx64_match(xxemul_windows *process, const win_seh_frame *fra
     return 0;
 }
 
-static int win_seh_cxx64_api(xxemul_windows *process, xxemul_status *status)
+static int win_seh_cxx64_api(xxemul_windows *process, int compressed, xxemul_status *status)
 {
     const uint64_t *gpr = process->emulator->x86.gpr;
     win_seh_frame *frame;
@@ -335,6 +341,10 @@ static int win_seh_cxx64_api(xxemul_windows *process, xxemul_status *status)
     if (frame->call_kind != WIN_SEH_CALL_FRAME || gpr[XXEMUL_X86_RCX] != frame->record || gpr[XXEMUL_X86_RDX] != frame->establisher_frame ||
         gpr[XXEMUL_X86_R8] != frame->context || gpr[XXEMUL_X86_R9] != frame->dispatcher || !frame->handler_data)
         return 0;
+    if (compressed) {
+        *status = win_fh4_dispatch(process, frame);
+        return 1;
+    }
     state = &frame->cxx;
     memset(state, 0, sizeof(*state));
     state->active = state->wide = 1u;
@@ -355,7 +365,7 @@ static int win_seh_cxx64_api(xxemul_windows *process, xxemul_status *status)
         state->throw_base = frame->information[3];
     }
     /* Functions compiled without asynchronous EH ignore foreign exceptions. */
-    if (!state->is_cxx && (function[0] & 0x1fffffffu) >= 0x19930522u && (function[9] & 1u)) {
+    if (!state->is_cxx && !frame->longjmp_buffer && (function[0] & 0x1fffffffu) >= 0x19930522u && (function[9] & 1u)) {
         *status = win_seh_cxx_disposition(process, frame, 1u);
         return 1;
     }
@@ -380,6 +390,9 @@ static int win_seh_cxx64_api(xxemul_windows *process, xxemul_status *status)
     }
     if (frame->flags & 6u) { /* unwinding: destroy the live locals of this frame */
         state->target_state = low;
+        if (frame->at_target && frame->longjmp_buffer &&
+            !win_seh_cxx64_state(process, frame, frame->target_ip, function[5], state->image_base + function[6], &state->target_state))
+            return 1;
         if (frame->at_target && frame->cxx_target.transferring && frame->cxx_target.wide) state->target_state = frame->cxx_target.target_state;
         if (!win_seh_cxx64_drop_left(process, frame, status)) *status = win_seh_cxx64_local(process, frame);
         return 1;

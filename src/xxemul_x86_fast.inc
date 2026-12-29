@@ -58,18 +58,24 @@ enum {
     XXEMUL_FAST_QUICK_NOP, XXEMUL_FAST_QUICK_STORE_2,
     /* Flat guests only. The flat dispatch uses all kinds from QUICK_MOVE to
      * FLAT_STRING, so that its jump table has no holes. */
-    XXEMUL_FAST_QUICK_PARTIAL_MOVE, XXEMUL_FAST_QUICK_PARTIAL_CONSTANT, XXEMUL_FAST_QUICK_SHR_CONSTANT, XXEMUL_FAST_QUICK_IMUL_4,
+    XXEMUL_FAST_QUICK_PARTIAL_MOVE, XXEMUL_FAST_QUICK_PARTIAL_CONSTANT,
     XXEMUL_FAST_QUICK_ADC, XXEMUL_FAST_QUICK_CALL_LOAD, XXEMUL_FAST_QUICK_SET, XXEMUL_FAST_QUICK_PUSHF,
-    XXEMUL_FAST_QUICK_STORE_IMMEDIATE_1, XXEMUL_FAST_QUICK_SBB, XXEMUL_FAST_QUICK_SBB_CONSTANT, XXEMUL_FAST_QUICK_IMUL_IMMEDIATE_4,
-    XXEMUL_FAST_QUICK_SHL_CONSTANT, XXEMUL_FAST_QUICK_SAR_CONSTANT,
+    XXEMUL_FAST_QUICK_STORE_IMMEDIATE_1, XXEMUL_FAST_QUICK_SBB, XXEMUL_FAST_QUICK_SBB_CONSTANT,
     XXEMUL_FAST_QUICK_PUSH_LOAD, XXEMUL_FAST_QUICK_FLAT_PUSH_CONSTANT, XXEMUL_FAST_QUICK_DIV_4,
     XXEMUL_FAST_QUICK_SHLD_4, XXEMUL_FAST_QUICK_SHRD_4, XXEMUL_FAST_QUICK_MUL_WIDE_4,
-    XXEMUL_FAST_QUICK_SHL_REGISTER, XXEMUL_FAST_QUICK_SHR_REGISTER, XXEMUL_FAST_QUICK_SAR_REGISTER,
     XXEMUL_FAST_QUICK_TEST_HIGH_CONSTANT,
     XXEMUL_FAST_QUICK_PARTIAL_LOAD, XXEMUL_FAST_QUICK_XCHG, XXEMUL_FAST_QUICK_NOT, XXEMUL_FAST_QUICK_ROTATE,
     XXEMUL_FAST_QUICK_LOAD_PAIR_4, XXEMUL_FAST_QUICK_PUSH_PAIR, XXEMUL_FAST_QUICK_POP_PAIR, XXEMUL_FAST_QUICK_POP_RET,
     XXEMUL_FAST_QUICK_ADD_CMP_CONSTANT, XXEMUL_FAST_QUICK_CMP_LOAD_SET,
     XXEMUL_FAST_QUICK_MOVE_PAIR, XXEMUL_FAST_QUICK_MOVE_SUB, XXEMUL_FAST_QUICK_PUSH_MOVE, XXEMUL_FAST_QUICK_STORE_ADD,
+    XXEMUL_FAST_QUICK_IMUL, XXEMUL_FAST_QUICK_IMUL_SAR_4, XXEMUL_FAST_QUICK_INC_PAIR,
+    XXEMUL_FAST_QUICK_RMW_ADD_4, XXEMUL_FAST_QUICK_RMW_INC_DEC_4, XXEMUL_FAST_QUICK_INTEGER_ALU,
+    XXEMUL_FAST_QUICK_SHIFT, XXEMUL_FAST_QUICK_ROTATE_OTHER, XXEMUL_FAST_QUICK_MOVSX_WORD_4,
+    XXEMUL_FAST_QUICK_MOVSX_WORD_BASE_4, XXEMUL_FAST_QUICK_MOVSX_WORD_INDEX_4,
+    XXEMUL_FAST_QUICK_STORE_IMMEDIATE, XXEMUL_FAST_QUICK_STORE_HIGH_BYTE, XXEMUL_FAST_QUICK_LEA_MOV,
+    XXEMUL_FAST_QUICK_XCHG_OTHER, XXEMUL_FAST_QUICK_BSWAP, XXEMUL_FAST_QUICK_BT,
+    XXEMUL_FAST_QUICK_CMOV, XXEMUL_FAST_QUICK_SET_OTHER, XXEMUL_FAST_QUICK_CALL_REGISTER,
+    XXEMUL_FAST_QUICK_JMP_REGISTER,
     /* Register/source-memory pairs are adjacent for quickening. */
     XXEMUL_FAST_QUICK_XMM_MOVE_4,
     XXEMUL_FAST_QUICK_XMM_MOVE_8,
@@ -990,6 +996,8 @@ static inline int xxemul_x86_fast_condition(uint64_t flags, uint8_t code);
 typedef struct xxemul_x86_flat_view {
 #if XXEMUL_ENABLE_WINDOWS
     xxemul_windows_fast_view windows;
+    uint64_t windows_stack_low, windows_stack_span;
+    uint8_t *windows_stack_data;
 #endif
 #if XXEMUL_ENABLE_ELF
     xxemul_linux_process *linux_process;
@@ -1092,6 +1100,28 @@ static XXEMUL_ALWAYS_INLINE uint8_t *xxemul_x86_fast_windows_data(const xxemul *
     if (address - (XXEMUL_WINDOWS_KUSER_SHARED_ADDRESS - 15u) < (uint64_t)XXEMUL_WINDOWS_KUSER_SHARED_SIZE + 15u) return NULL;
     return emulator->region_data + (size_t)offset;
 }
+
+/* No instruction in a flat run can remap the page or change its protection. */
+static void xxemul_x86_fast_windows_stack(const xxemul *emulator, xxemul_x86_flat_view *view, uint64_t sp)
+{
+    const uint64_t page = sp & ~UINT64_C(4095);
+    const uint64_t offset = page - emulator->region_address;
+    view->windows_stack_low = page;
+    view->windows_stack_data = NULL;
+    if ((offset & 4095u) == 0u && offset < view->windows.span && view->windows.span - offset >= 4096u)
+        view->windows_stack_data = xxemul_x86_fast_windows_data(emulator, view, page, 1u, 0x44u);
+    view->windows_stack_span = view->windows_stack_data != NULL ? 4096u - 15u : 0u;
+}
+
+static XXEMUL_ALWAYS_INLINE uint8_t *xxemul_x86_fast_windows_stack_data(const xxemul *emulator, xxemul_x86_flat_view *view,
+                                                                       uint64_t address, uint8_t size, uint32_t allowed)
+{
+    const uint64_t offset = address - view->windows_stack_low;
+    if (offset < view->windows_stack_span) return view->windows_stack_data + (size_t)offset;
+    return xxemul_x86_fast_windows_data(emulator, view, address, size, allowed);
+}
+
+#include "xxemul_x86_fast_repeat.inc"
 #endif
 
 /* Host address of guest data inside one ordinary page, or NULL. */
@@ -1317,6 +1347,7 @@ static uint64_t xxemul_x86_run_fast_impl(xxemul *emulator, uint64_t limit, int a
 #if XXEMUL_ENABLE_WINDOWS
         if (!xxemul_windows_fast_begin(emulator->windows, &view.windows)) return 0u;
         if (limit > view.windows.budget + (unsigned)accounted) limit = view.windows.budget + (unsigned)accounted;
+        xxemul_x86_fast_windows_stack(emulator, &view, emulator->x86.gpr[XXEMUL_X86_RSP] & xxemul_x86_size_mask[width]);
 #else
         return 0u;
 #endif

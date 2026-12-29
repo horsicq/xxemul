@@ -4,7 +4,7 @@
  * each lookup returns exactly what the first-match linear scan returned. */
 #if defined(_MSC_VER)
 #include <intrin.h>
-#define WIN_INDEX_LOAD(p) _InterlockedCompareExchange((p), 0L, 0L)
+#define WIN_INDEX_LOAD(p) ReadAcquire(p)
 #define WIN_INDEX_STORE(p, v) (void)_InterlockedExchange((p), (v))
 #define WIN_INDEX_CLAIM(p) (_InterlockedCompareExchange((p), 1L, 0L) == 0L)
 #else
@@ -56,12 +56,15 @@ static uint32_t win_name_hash(const char *name)
     return hash;
 }
 
-static void win_index_add_module(const char *name, int kind, int strict)
+static size_t win_index_add_module(const char *name, int kind, int strict, size_t previous)
 {
-    size_t i;
-    for (i = 0u; i < win_index_module_count; ++i)
-        if (win_equal(win_index_modules[i].name, name)) break;
-    if (i == WIN_INDEX_MODULES) return; /* reported by win_index_ready */
+    size_t i = previous;
+    /* Most adjacent catalogue entries belong to the same module. */
+    if (i >= win_index_module_count || win_index_modules[i].name != name) {
+        for (i = 0u; i < win_index_module_count; ++i)
+            if (win_equal(win_index_modules[i].name, name)) break;
+    }
+    if (i == WIN_INDEX_MODULES) return i; /* reported by win_index_ready */
     if (i == win_index_module_count) {
         win_index_modules[i].name = name;
         ++win_index_module_count;
@@ -69,13 +72,14 @@ static void win_index_add_module(const char *name, int kind, int strict)
     if (kind == WIN_INDEX_CATALOGUE) win_index_modules[i].catalogue = 1u;
     else win_index_modules[i].explicit_module = 1u;
     if (strict) win_index_modules[i].strict = 1u;
+    return i;
 }
 
 /* Returns 0 while another thread builds the index; the caller then scans the
  * tables itself, so no thread ever waits. */
 static int win_index_ready(void)
 {
-    size_t i, count = 0u;
+    size_t i, count = 0u, previous = WIN_INDEX_MODULES;
     if (WIN_INDEX_LOAD(&win_index_state) >= 2L) return 1;
     if (!WIN_INDEX_CLAIM(&win_index_state)) return 0;
 #define WIN_INDEX_ADD(array, label, expression)              \
@@ -99,9 +103,10 @@ static int win_index_ready(void)
         win_index_entries[i - 1u].next = *head;
         *head = (uint32_t)i;
     }
-    for (i = 0u; i < WIN_INDEX_COUNT(win_catalogue_exports); ++i) win_index_add_module(win_catalogue_exports[i].module, WIN_INDEX_CATALOGUE, 0);
+    for (i = 0u; i < WIN_INDEX_COUNT(win_catalogue_exports); ++i)
+        previous = win_index_add_module(win_catalogue_exports[i].module, WIN_INDEX_CATALOGUE, 0, previous);
     for (i = 0u; i < WIN_INDEX_COUNT(win_explicit_exports); ++i)
-        win_index_add_module(win_explicit_exports[i].module, WIN_INDEX_EXPLICIT, win_explicit_exports[i].strict_module);
+        previous = win_index_add_module(win_explicit_exports[i].module, WIN_INDEX_EXPLICIT, win_explicit_exports[i].strict_module, previous);
     if (win_index_module_count >= WIN_INDEX_MODULES) return 0; /* table too small: keep the scans */
     WIN_INDEX_STORE(&win_index_state, 2L);
     for (i = 0u; i < count; ++i) {

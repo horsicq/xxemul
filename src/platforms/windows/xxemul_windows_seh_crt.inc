@@ -35,7 +35,7 @@ static xxemul_status win_seh_crt_cookies(xxemul_windows *process, win_seh_frame 
 {
     win_seh_crt_state *state = &frame->crt;
     state->resume_action = resume;
-    if (state->version4) {
+    if (state->version4 && state->cookie_function) {
         while (state->check_index < 2u) {
             unsigned index = state->check_index++ * 2u;
             uint64_t slot, xor_address, stored, expected;
@@ -92,7 +92,7 @@ static xxemul_status win_seh_crt_transfer(xxemul_windows *process, win_seh_frame
         return XXEMUL_STATUS_INVALID_IMAGE;
     if (!win_store(process, state->registration + 12u, 4u, (uint32_t)state->selected_parent) ||
         !win_store(process, win_current_teb(process), 4u, state->registration)) return XXEMUL_STATUS_ADDRESS_FAULT;
-    status = xxemul_windows_context_restore(emulator, frame->saved_context, xxemul_windows_context_size(emulator));
+    status = win_avx_restore_saved(emulator, frame->saved_context);
     if (status != XXEMUL_STATUS_OK) return status;
     emulator->x86.gpr[XXEMUL_X86_RBP] = state->frame_pointer;
     emulator->x86.gpr[XXEMUL_X86_RSP] = saved_sp;
@@ -137,6 +137,11 @@ static xxemul_status win_seh_crt_continue(xxemul_windows *process, win_seh_frame
     for (;;) {
         if (state->action == WIN_CRT_LOCAL && state->level == state->goal) {
             if (state->transferring) return win_seh_crt_cookies(process, frame, WIN_CRT_TRANSFER);
+            if (frame->longjmp_buffer && state->registration == frame->target_frame) {
+                uint8_t jump[WIN_JUMP_DATA];
+                status = win_longjmp_read(process, frame->longjmp_buffer, jump);
+                return status == XXEMUL_STATUS_OK ? win_longjmp_commit(process, frame, jump) : status;
+            }
             return win_seh_crt_disposition(process, frame, 1u);
         }
         if (state->level == state->terminal) {
@@ -206,6 +211,39 @@ static int win_seh_crt_finish_target(xxemul_windows *process, win_seh_frame *fra
     return 1;
 }
 
+static xxemul_status win_seh_crt_longjmp(xxemul_windows *process, win_seh_frame *frame, int version4)
+{
+    uint8_t jump[WIN_JUMP_DATA];
+    win_seh_crt_state *state = &frame->crt;
+    uint64_t table, level, slot, cookie;
+    xxemul_status status = win_longjmp_read(process, frame->longjmp_buffer, jump);
+    if (status != XXEMUL_STATUS_OK) return status;
+
+    /* The target is still linked. Its saved try level bounds local cleanup.
+     * EH4 records the address of the image's cookie in the extra data. */
+    memset(state, 0, sizeof(*state));
+    state->registration = frame->target_frame;
+    state->frame_pointer = win_le32(jump);
+    state->version4 = (uint8_t)version4;
+    state->terminal = version4 ? -2 : -1;
+    state->goal = (int32_t)win_le32(jump + WIN_JUMP_TRY_LEVEL);
+    if (!win_load(process, state->registration + 12u, 4u, &level)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    state->level = (int32_t)level;
+    if (!win_seh_crt_level(state, state->goal) || !win_seh_crt_level(state, state->level)) return XXEMUL_STATUS_INVALID_IMAGE;
+    if (state->level == state->goal) return win_longjmp_commit(process, frame, jump);
+
+    if (!win_load(process, state->registration + 8u, 4u, &table)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (version4) {
+        if (!win_load(process, frame->longjmp_buffer + WIN_JUMP_DATA, 4u, &slot) ||
+            !win_load(process, slot, 4u, &cookie)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        table = (table ^ cookie) + 16u;
+    }
+    state->table = table;
+    state->active = 1u;
+    state->action = WIN_CRT_LOCAL;
+    return win_seh_crt_continue(process, frame);
+}
+
 static int win_seh_crt_api(xxemul_windows *process, const char *name,
                            const uint64_t *arguments, xxemul_status *status)
 {
@@ -214,6 +252,13 @@ static int win_seh_crt_api(xxemul_windows *process, const char *name,
     uint64_t table, level, low, high;
     unsigned first, index;
     int version4 = win_equal(name, "_except_handler4_common");
+    if (win_equal(name, "_seh_longjmp_unwind4") || win_equal(name, "_seh_longjmp_unwind")) {
+        if (process->emulator->arch != XXEMUL_ARCH_X86 || win_word_size(process->emulator) != 4u || !process->seh_depth) return 0;
+        frame = &process->seh_frames[process->seh_depth - 1u];
+        if (frame->call_kind != WIN_SEH_CALL_LONGJMP) return 0;
+        *status = win_seh_crt_longjmp(process, frame, win_equal(name, "_seh_longjmp_unwind4"));
+        return 1;
+    }
     if (!win_equal(name, "_except_handler3") && !version4) return 0;
     if (process->emulator->arch != XXEMUL_ARCH_X86 || win_word_size(process->emulator) != 4u || !process->seh_depth) {
         *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE; return 1;

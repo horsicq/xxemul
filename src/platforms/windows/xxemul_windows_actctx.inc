@@ -90,17 +90,42 @@ static int win_actctx_host_path(xxemul_windows *p,const char *name,char *host,si
     if(!win_dll_host_path(p,file->guest,host,capacity)){p->last_error=126u;return -1;}
     return 1;
 }
+static int win_actctx_read_xml(const char *host, uint8_t **bytes, uint32_t *size)
+{
+    FILE *stream = xxemul_fopen_utf8(host, "rb");
+    long length;
+    if (!stream) return errno == ENOENT ? 2 : 5;
+    if (fseek(stream, 0, SEEK_END) || (length = ftell(stream)) <= 0 ||
+        length > WIN_ACTCTX_XML_MAX || fseek(stream, 0, SEEK_SET)) {
+        fclose(stream);
+        return 14001;
+    }
+    uint8_t *raw = malloc((size_t)length);
+    if (!raw) { fclose(stream); return 8; }
+    size_t read = fread(raw, 1u, (size_t)length, stream);
+    fclose(stream);
+    if (read != (size_t)length) { free(raw); return 14001; }
+    *bytes = raw;
+    *size = (uint32_t)length;
+    return 0;
+}
+
 static int win_actctx_read_document(xxemul_windows *p,const char *guest,win_actctx_document **out)
 {
-    char host[0x800];FILE *stream;long length;uint8_t *raw;win_actctx_document *doc;int error;
-    *out=NULL;if(!win_dll_host_path(p,guest,host,sizeof(host)))return 14001;
-    stream=fopen(host,"rb");if(!stream)return 14001;
-    if(fseek(stream,0,SEEK_END)||((length=ftell(stream))<=0)||length>WIN_ACTCTX_XML_MAX||fseek(stream,0,SEEK_SET)){fclose(stream);return 14001;}
-    raw=(uint8_t*)malloc((size_t)length);doc=(win_actctx_document*)calloc(1,sizeof(*doc));
-    if(!raw||!doc){free(raw);free(doc);fclose(stream);return 8;}
-    if(fread(raw,1,(size_t)length,stream)!=(size_t)length){free(raw);free(doc);fclose(stream);return 14001;}
-    fclose(stream);error=win_actctx_parse_xml(raw,(size_t)length,doc,0);free(raw);
-    if(error){free(doc);return error;}*out=doc;return 0;
+    char host[2048];
+    uint8_t *raw;
+    uint32_t size;
+    *out = NULL;
+    if (!win_dll_host_path(p, guest, host, sizeof(host))) return 14001;
+    int error = win_actctx_read_xml(host, &raw, &size);
+    if (error) return error == 8 ? 8 : 14001;
+    win_actctx_document *doc = calloc(1u, sizeof(*doc));
+    if (!doc) { free(raw); return 8; }
+    error = win_actctx_parse_xml(raw, size, doc, 0);
+    free(raw);
+    if (error) { free(doc); return error; }
+    *out = doc;
+    return 0;
 }
 static int win_actctx_store_add(win_actctx_builder *b,const char *leaf)
 {
@@ -145,30 +170,34 @@ static int win_actctx_scan_store(win_actctx_builder *b,const win_actctx_document
     if(!win_guest_path(b->process,"C:\\Windows\\WinSxS\\Manifests",host,sizeof(host)))return 14001;
 #if defined(_WIN32)
     {
-        WIN32_FIND_DATAA data;HANDLE search;char pattern[0x820];
+        WIN32_FIND_DATAW data;HANDLE search;char pattern[0x820];
+        wchar_t buffer[MAX_PATH], *native;
         /* The guest tree has no shadow of the system store; read the host
          * WinSxS\Manifests list instead (manifests are configuration data,
          * the staged DLL bytes still come from the native-DLL policy). */
         {
-            char windir[1024];DWORD used=GetWindowsDirectoryA(windir,sizeof(windir));
-            if(used>0u&&used<sizeof(windir)){
+            char windir[1024];
+            if(win_host_windows_directory(windir,sizeof(windir))){
                 char probe[0x820];
                 if(snprintf(probe,sizeof(probe),"%s\\WinSxS\\Manifests",windir)<(int)sizeof(probe)){
-                    DWORD attributes=GetFileAttributesA(probe);
+                    DWORD attributes=win_host_get_attributes(probe);
                     if(attributes!=INVALID_FILE_ATTRIBUTES&&(attributes&FILE_ATTRIBUTE_DIRECTORY))snprintf(host,sizeof(host),"%s",probe);
                 }
             }
         }
         if(snprintf(pattern,sizeof(pattern),"%s\\*",host)>=(int)sizeof(pattern))return 50;
-        search=FindFirstFileA(pattern,&data);
+        native=win_host_native(pattern,buffer,MAX_PATH);
+        search=native?FindFirstFileW(native,&data):INVALID_HANDLE_VALUE;
+        win_host_native_free(native,buffer);
         if(search==INVALID_HANDLE_VALUE){DWORD code=GetLastError();return code==ERROR_FILE_NOT_FOUND||code==ERROR_PATH_NOT_FOUND?0:14001;}
         do{
             if(data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)continue;
             if(data.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT){error=14001;break;}
-            if(!win_actctx_store_relevant(main_doc,data.cFileName))continue;
-            error=win_actctx_store_add(b,data.cFileName);
+            char leaf[MAX_PATH * 4u];
+            if(!win_host_wide_utf8(data.cFileName,leaf,sizeof(leaf)) || !win_actctx_store_relevant(main_doc,leaf))continue;
+            error=win_actctx_store_add(b,leaf);
             if(error){if(error==8)break;error=0;}
-        }while(FindNextFileA(search,&data));
+        }while(FindNextFileW(search,&data));
         FindClose(search);
     }
 #else
@@ -343,21 +372,25 @@ static int win_actctx_build_section(xxemul_windows *p,win_actctx_state *c)
     uint32_t total=44u+c->file_count*24u,cursor;unsigned i;uint8_t *raw;win_allocation *allocation;
     for(i=0u;i<c->file_count;++i){
         total+=win_actctx_align4((uint32_t)(strlen(c->files[i].name)+1u)*2u)+28u+
-            win_actctx_align4((uint32_t)strlen(c->files[i].guest)*2u);
+            win_actctx_align4((uint32_t)win_path_to_utf16(c->files[i].guest,NULL,0u)*2u);
     }
     total=(total+15u)&~UINT32_C(15);if(total>WIN_MAX_IO)return 50;
     raw=(uint8_t*)calloc(1,total);if(!raw)return 8;
     win_put32(raw,0x64487353u);win_put32(raw+4u,44u);win_put32(raw+20u,c->file_count);win_put32(raw+24u,44u);
     cursor=44u+c->file_count*24u;
     for(i=0u;i<c->file_count;++i){
-        win_actctx_file *file=&c->files[i];uint8_t *index=raw+44u+i*24u,*data;uint32_t name_bytes=(uint32_t)strlen(file->name)*2u,path_bytes=(uint32_t)strlen(file->guest)*2u;
+        win_actctx_file *file=&c->files[i];uint8_t *index=raw+44u+i*24u,*data;
+        uint8_t path[WIN_ACTCTX_PATH * 2u];
+        size_t path_units=win_path_to_utf16(file->guest,path,WIN_ACTCTX_PATH);
+        uint32_t name_bytes=(uint32_t)strlen(file->name)*2u,path_bytes=(uint32_t)path_units*2u;
+        if(path_units==SIZE_MAX){free(raw);return 14001;}
         win_put32(index,win_actctx_hash(file->name));win_put32(index+4u,cursor);win_put32(index+8u,name_bytes);
         win_actctx_utf16(raw+cursor,file->name);cursor+=win_actctx_align4(name_bytes+2u);
         file->data_offset=cursor;win_put32(index+12u,cursor);
         win_put32(index+16u,20u); /* Wine raw index describes the base record. */
         win_put32(index+20u,file->roster);data=raw+cursor;
         win_put32(data,28u);win_put32(data+4u,0u);win_put32(data+8u,win_actctx_align4(path_bytes));win_put32(data+12u,1u);win_put32(data+16u,cursor+20u);
-        win_put32(data+20u,path_bytes);win_put32(data+24u,cursor+28u);win_actctx_utf16(data+28u,file->guest);
+        win_put32(data+20u,path_bytes);win_put32(data+24u,cursor+28u);memcpy(data+28u,path,path_bytes);
         cursor+=28u+win_actctx_align4(path_bytes);
     }
     if(cursor>total){free(raw);return 14001;}
@@ -418,7 +451,7 @@ static int win_actctx_prepare(xxemul_windows *p)
     {
         const char *dump = getenv("XXEMUL_ACTCTX_DUMP");
         if (dump != NULL && dump[0] != '\0') {
-            FILE *file = fopen(dump, "wb");
+            FILE *file = xxemul_fopen_utf8(dump, "wb");
             if (file != NULL) { fwrite(xml, 1u, size, file); fclose(file); }
         }
     }
@@ -483,30 +516,54 @@ static xxemul_status win_actctx_create(xxemul_windows *p,uint64_t pointer,int an
     if(!win_read(p,pointer,raw,(size_t)cb))return XXEMUL_STATUS_ADDRESS_FAULT;
     flags=win_le32(raw+4u);
     if(flags&~UINT32_C(0xff)){p->last_error=87u;return XXEMUL_STATUS_OK;}
-    if(flags!=0x88u)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    if(ansi){
-        uint64_t source=width==8u?win_le64(raw+8u):win_le32(raw+8u);
-        xxemul_status status=win_actctx_ansi_source(p,source);
-        if(status!=XXEMUL_STATUS_OK)return status;
+    if (!flags) {
+        char guest[WIN_ACTCTX_PATH], host[2048], root[2048], drive = 'C';
+        uint64_t source = width == 8u ? win_le64(raw + 8u) : win_le32(raw + 8u);
+        win_path_read read = win_guest_path_text(p, source, guest, sizeof(guest), !ansi);
+        if (read != WIN_PATH_OK) return win_path_fault_or_error(p, read, 206u);
+        if (!win_guest_path(p, guest, host, sizeof(host))) {
+            p->last_error = 3u;
+            return XXEMUL_STATUS_OK;
+        }
+        const char *base = win_mounted_root(p, guest, &drive);
+        if (!base && win_working_root(p, root, sizeof(root))) base = root;
+        const char *relative = base ? xxemul_host_path_relative(base, host) : NULL;
+        int length = relative ? snprintf(directory, sizeof(directory), "%c:\\%s", drive, relative) : -1;
+        if (length < 0 || (size_t)length >= sizeof(directory)) {
+            p->last_error = 206u;
+            return XXEMUL_STATUS_OK;
+        }
+        for (char *at = directory; *at; ++at) if (*at == '/') *at = '\\';
+        tail = strrchr(directory, '\\');
+        tail[1] = 0;
+        error = win_actctx_read_xml(host, &xml, &size);
+        if (error) { p->last_error = (uint32_t)error; return XXEMUL_STATUS_OK; }
+    } else {
+        if (flags != 0x88u) { p->last_error = 50u; return XXEMUL_STATUS_OK; }
+        if(ansi){
+            uint64_t source=width==8u?win_le64(raw+8u):win_le32(raw+8u);
+            xxemul_status status=win_actctx_ansi_source(p,source);
+            if(status!=XXEMUL_STATUS_OK)return status;
+        }
+        resource=width==8u?win_le64(raw+0x20u):win_le32(raw+0x14u);
+        module=width==8u?win_le64(raw+0x30u):win_le32(raw+0x1cu);
+        if(!resource){p->last_error=87u;return XXEMUL_STATUS_OK;}
+        if(resource>UINT16_MAX)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        loaded=win_dll_at(p,module);
+        if(!module||(module!=p->image_base&&(!loaded||!loaded->real))){p->last_error=6u;return XXEMUL_STATUS_OK;}
+        memset(&type_key,0,sizeof(type_key));memset(&name_key,0,sizeof(name_key));type_key.id=24u;name_key.id=(uint16_t)resource;
+        if(!win_resource_lookup(p,module,&type_key,&name_key,0,0u,&image,&entry,&address,&size)){
+            if(p->emulator->fault_address_valid&&p->emulator->windows_exception_code==0xc0000005u)return XXEMUL_STATUS_ADDRESS_FAULT;
+            return XXEMUL_STATUS_OK;
+        }
+        if(!size){p->last_error=14001u;return XXEMUL_STATUS_OK;}
+        if(size>WIN_ACTCTX_XML_MAX)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        xml=(uint8_t*)malloc(size);if(!xml){p->last_error=8u;return XXEMUL_STATUS_OK;}
+        if(!win_read(p,address,xml,size)){free(xml);return XXEMUL_STATUS_ADDRESS_FAULT;}
+        if(module==p->image_base){if(!win_copy(directory,sizeof(directory),p->guest_program_path)){free(xml);p->last_error=206u;return XXEMUL_STATUS_OK;}}
+        else if(!win_loader_module_path(p,loaded,directory,sizeof(directory))){free(xml);p->last_error=206u;return XXEMUL_STATUS_OK;}
+        tail=strrchr(directory,'\\');if(!tail){free(xml);p->last_error=14001u;return XXEMUL_STATUS_OK;}tail[1]=0;
     }
-    resource=width==8u?win_le64(raw+0x20u):win_le32(raw+0x14u);
-    module=width==8u?win_le64(raw+0x30u):win_le32(raw+0x1cu);
-    if(!resource){p->last_error=87u;return XXEMUL_STATUS_OK;}
-    if(resource>UINT16_MAX)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    loaded=win_dll_at(p,module);
-    if(!module||(module!=p->image_base&&(!loaded||!loaded->real))){p->last_error=6u;return XXEMUL_STATUS_OK;}
-    memset(&type_key,0,sizeof(type_key));memset(&name_key,0,sizeof(name_key));type_key.id=24u;name_key.id=(uint16_t)resource;
-    if(!win_resource_lookup(p,module,&type_key,&name_key,0,0u,&image,&entry,&address,&size)){
-        if(p->emulator->fault_address_valid&&p->emulator->windows_exception_code==0xc0000005u)return XXEMUL_STATUS_ADDRESS_FAULT;
-        return XXEMUL_STATUS_OK;
-    }
-    if(!size){p->last_error=14001u;return XXEMUL_STATUS_OK;}
-    if(size>WIN_ACTCTX_XML_MAX)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    xml=(uint8_t*)malloc(size);if(!xml){p->last_error=8u;return XXEMUL_STATUS_OK;}
-    if(!win_read(p,address,xml,size)){free(xml);return XXEMUL_STATUS_ADDRESS_FAULT;}
-    if(module==p->image_base){if(!win_copy(directory,sizeof(directory),p->guest_program_path)){free(xml);p->last_error=206u;return XXEMUL_STATUS_OK;}}
-    else if(!win_loader_module_path(p,loaded,directory,sizeof(directory))){free(xml);p->last_error=206u;return XXEMUL_STATUS_OK;}
-    tail=strrchr(directory,'\\');if(!tail){free(xml);p->last_error=14001u;return XXEMUL_STATUS_OK;}tail[1]=0;
     for(slot=0u;slot<sizeof(p->actctx_created)/sizeof(p->actctx_created[0]);++slot)if(!p->actctx_created[slot])break;
     if(slot==sizeof(p->actctx_created)/sizeof(p->actctx_created[0])){free(xml);p->last_error=8u;return XXEMUL_STATUS_OK;}
     error=win_actctx_make(p,xml,size,directory,&c);free(xml);

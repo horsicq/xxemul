@@ -318,7 +318,8 @@ xxemul_status xxemul_dos_files_state_prepare(xxemul *emulator, const uint8_t *da
     const char *problem = "The DOS session of the state file is malformed";
 
     *result = NULL;
-    if (xxemul_state_get_u32(&cursor) != (uint32_t)sizeof(*session) || !(raw = xxemul_state_take(&cursor, sizeof(*session)))) {
+    size_t raw_size = xxemul_state_get_u32(&cursor);
+    if (!xxemul_state_avx_size(raw_size, sizeof(*session), DOS_MAX_PROCESS_DEPTH) || !(raw = xxemul_state_take(&cursor, raw_size))) {
         xxemul_state_message(error, error_size, "The DOS session of the state file was written by a different emulator build");
         return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
     }
@@ -333,7 +334,13 @@ xxemul_status xxemul_dos_files_state_prepare(xxemul *emulator, const uint8_t *da
         problem = "Out of memory while loading the DOS session";
         goto failed;
     }
-    memcpy(session, raw, sizeof(*session));
+    {
+        size_t offsets[DOS_MAX_PROCESS_DEPTH];
+        for (size_t i = 0; i < DOS_MAX_PROCESS_DEPTH; ++i)
+            offsets[i] = offsetof(dos_session, parents) + i * sizeof(dos_parent) +
+                         offsetof(dos_parent, state) + offsetof(xxemul_x86_state, ymm_hi);
+        xxemul_state_avx_expand(session, sizeof(*session), raw, raw_size, offsets, DOS_MAX_PROCESS_DEPTH);
+    }
     dos_state_clear_pointers(session);
     prepared->session = session;
     if (session->depth > DOS_MAX_PROCESS_DEPTH || session->current_drive >= DOS_DRIVE_COUNT) {

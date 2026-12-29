@@ -12,7 +12,7 @@ static int win_shell_executable_at(xxemul_windows *process, const char *director
     } else if (!win_copy(candidate, capacity, file)) {
         return 0;
     }
-    return win_guest_path(process, candidate, host, sizeof(host)) && xx_io_file_exists_a(host);
+    return win_guest_path(process, candidate, host, sizeof(host)) && win_host_file_exists(host);
 }
 
 static int win_shell_executable(xxemul_windows *process, const char *file, const char *directory,
@@ -101,13 +101,18 @@ static xxemul_status win_shell_execute_ex_a(xxemul_windows *process, uint64_t in
 
     if (mask & ~(uint64_t)(shell_keep_process | shell_no_async | shell_no_ui | shell_async_ok)) error = 50u;
     else if (!file_ptr) error = 87u;
-    else if ((verb_ptr && !win_guest_string(process, verb_ptr, verb, sizeof(verb), 0)) ||
-             !win_guest_string(process, file_ptr, file, sizeof(file), 0) ||
-             (params_ptr && !win_guest_string(process, params_ptr, parameters, sizeof(parameters), 0)) ||
-             (directory_ptr && !win_guest_string(process, directory_ptr, directory, sizeof(directory), 0))) error = 998u;
-    else if (verb[0] && !win_equal(verb, "open")) error = 1155u;
-    else if (!file[0]) error = 87u;
-    else if (!win_shell_executable(process, file, directory, executable, sizeof(executable))) error = 2u;
+    else if (verb_ptr && !win_guest_string(process, verb_ptr, verb, sizeof(verb), 0)) error = 998u;
+    else {
+        win_path_read read = win_guest_path_text(process, file_ptr, file, sizeof(file), 0);
+        if (read == WIN_PATH_OK && params_ptr)
+            read = win_guest_path_text(process, params_ptr, parameters, sizeof(parameters), 0);
+        if (read == WIN_PATH_OK && directory_ptr)
+            read = win_guest_path_text(process, directory_ptr, directory, sizeof(directory), 0);
+        if (read != WIN_PATH_OK) error = win_path_error(read, 206u);
+        else if (verb[0] && !win_equal(verb, "open")) error = 1155u;
+        else if (!file[0]) error = 87u;
+        else if (!win_shell_executable(process, file, directory, executable, sizeof(executable))) error = 2u;
+    }
 
     size_t command_length = 0u;
     if (!error && !win_append_quoted(command, sizeof(command), &command_length, executable)) error = 206u;
@@ -124,25 +129,29 @@ static xxemul_status win_shell_execute_ex_a(xxemul_windows *process, uint64_t in
 
     if (!error) {
         uint8_t startup[104] = {0};
-        size_t exe_size = strlen(executable) + 1u, command_size = strlen(command) + 1u;
-        size_t directory_size = strlen(directory) + 1u;
+        size_t exe_units = win_path_to_utf16(executable, NULL, 0u);
+        size_t command_units = win_path_to_utf16(command, NULL, 0u);
+        size_t directory_units = win_path_to_utf16(directory, NULL, 0u);
         size_t process_info_size = width * 2u + 8u;
-        uint64_t storage = win_heap_alloc(process, process_info_size + startup_size + exe_size + command_size + directory_size);
+        uint64_t storage = 0u;
+        if (exe_units != SIZE_MAX && command_units != SIZE_MAX && directory_units != SIZE_MAX)
+            storage = win_heap_alloc(process, process_info_size + startup_size + (exe_units + command_units + directory_units + 3u) * 2u);
         if (!storage) error = 8u;
         else {
             uint64_t startup_ptr = storage + process_info_size;
-            uint64_t exe = startup_ptr + startup_size, cmd = exe + exe_size;
-            uint64_t cwd = directory[0] ? cmd + command_size : 0u;
+            uint64_t exe = startup_ptr + startup_size, cmd = exe + (exe_units + 1u) * 2u;
+            uint64_t cwd = directory[0] ? cmd + (command_units + 1u) * 2u : 0u;
             uint64_t argv[10] = {exe, cmd, 0u, 0u, 0u, 0u, 0u, cwd, startup_ptr, storage};
             uint64_t started = 0u;
             win_put32(startup, startup_size);
             win_put32(startup + (width == 8u ? 60u : 44u), 1u); /* STARTF_USESHOWWINDOW */
             win_put16(startup + (width == 8u ? 64u : 48u), (uint16_t)show);
-            if (!win_write(process, startup_ptr, startup, startup_size) || !win_write(process, exe, executable, exe_size) ||
-                !win_write(process, cmd, command, command_size) || (cwd && !win_write(process, cwd, directory, directory_size)))
+            if (!win_write(process, startup_ptr, startup, startup_size) || !win_write_path(process, exe, executable, exe_units + 1u, 1) ||
+                !win_write_path(process, cmd, command, command_units + 1u, 1) ||
+                (cwd && !win_write_path(process, cwd, directory, directory_units + 1u, 1)))
                 status = XXEMUL_STATUS_ADDRESS_FAULT;
             else {
-                status = win_start_guest_process(process, argv, 0, 0, &started);
+                status = win_start_guest_process(process, argv, 1, 0, &started);
                 if (!started) error = process->last_error;
                 else if (!win_load(process, storage, width, &child_process) ||
                          !win_load(process, storage + width, width, &child_thread)) status = XXEMUL_STATUS_ADDRESS_FAULT;

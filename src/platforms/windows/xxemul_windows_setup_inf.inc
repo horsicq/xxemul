@@ -92,25 +92,41 @@ static win_setup_inf *win_setup_inf_at(xxemul_windows *process, uint64_t handle,
 
 static int win_setup_inf_field(const win_setup_inf_line *line, uint32_t field, char *out, size_t capacity);
 
-static int win_setup_inf_decode(char *data, size_t size)
+static int win_setup_inf_decode(char **data, size_t size)
 {
-    uint8_t *bytes = (uint8_t *)data;
+    uint8_t *bytes = (uint8_t *)*data;
+    char *utf8;
+    int decoded;
     if (size >= 2u && ((bytes[0] == 0xffu && bytes[1] == 0xfeu) || (bytes[0] == 0xfeu && bytes[1] == 0xffu))) {
         if (size % 2u) return 0;
         int big_endian = bytes[0] == 0xfeu;
-        size_t output = 0u;
-        for (size_t i = 2u; i < size; i += 2u) {
-            uint16_t value = big_endian ? (uint16_t)(((uint16_t)bytes[i] << 8u) | bytes[i + 1u]) : win_le16(bytes + i);
-            if (!value) return 0;
-            bytes[output++] = win_reg_unansi(value);
+        size_t count = size / 2u - 1u, used = 0u;
+        uint16_t *units = malloc((count + 1u) * sizeof(*units));
+        if (!units) return 0;
+        for (; used < count; ++used) {
+            const uint8_t *input = bytes + 2u + used * 2u;
+            units[used] = big_endian ? (uint16_t)(((uint16_t)input[0] << 8u) | input[1]) : win_le16(input);
+            if (!units[used]) break;
         }
-        data[output] = 0;
+        utf8 = used == count ? malloc(count * 3u + 1u) : NULL;
+        decoded = utf8 && win_path_from_utf16(units, count, utf8, count * 3u + 1u);
+        free(units);
+    } else {
+        if (memchr(bytes, 0, size)) return 0;
+        if (size >= 3u && bytes[0] == 0xefu && bytes[1] == 0xbbu && bytes[2] == 0xbfu) {
+            memmove(bytes, bytes + 3u, size - 2u);
+            return 1;
+        }
+        utf8 = malloc(size * 3u + 1u);
+        decoded = utf8 && win_path_from_ansi(*data, utf8, size * 3u + 1u);
+    }
+    if (decoded) {
+        free(*data);
+        *data = utf8;
         return 1;
     }
-    if (memchr(data, 0, size)) return 0;
-    if (size >= 3u && bytes[0] == 0xefu && bytes[1] == 0xbbu && bytes[2] == 0xbfu)
-        memmove(data, data + 3u, size - 2u);
-    return 1;
+    free(utf8);
+    return 0;
 }
 
 static win_setup_inf *win_setup_inf_load(xxemul_windows *process, const char *guest, unsigned *error_line)
@@ -125,7 +141,7 @@ static win_setup_inf *win_setup_inf_load(xxemul_windows *process, const char *gu
             char full[2048];
             int length = snprintf(full, sizeof(full), "%s\\%s", locations[i], guest);
             if (length >= 0 && (size_t)length < sizeof(full) && win_guest_path(process, full, path, sizeof(path)))
-                file = xx_io_file_open(path, "rb");
+                file = xxemul_host_file_open(path, "rb");
             if (file) {
                 (void)win_copy(resolved_guest, sizeof(resolved_guest), full);
                 break;
@@ -134,7 +150,7 @@ static win_setup_inf *win_setup_inf_load(xxemul_windows *process, const char *gu
     }
     if (!file) {
         if (!win_guest_path(process, guest, path, sizeof(path))) { process->last_error = 3u; return NULL; }
-        file = xx_io_file_open(path, "rb");
+        file = xxemul_host_file_open(path, "rb");
     }
     if (!file) { process->last_error = 2u; return NULL; }
     int64_t size = xx_io_size(file);
@@ -147,7 +163,7 @@ static win_setup_inf *win_setup_inf_load(xxemul_windows *process, const char *gu
             inf->lines = calloc(WIN_INF_LINE_LIMIT, sizeof(*inf->lines));
         }
         if (!inf || !inf->data || !inf->lines) process->last_error = 8u;
-        else if (xx_io_read(file, inf->data, (size_t)size) == (ssize_t)size && win_setup_inf_decode(inf->data, (size_t)size) &&
+        else if (xx_io_read(file, inf->data, (size_t)size) == (ssize_t)size && win_setup_inf_decode(&inf->data, (size_t)size) &&
                  win_setup_inf_parse(inf, error_line)) process->last_error = 0u;
     }
     xx_io_close(file);
@@ -164,14 +180,15 @@ static win_setup_inf *win_setup_inf_load(xxemul_windows *process, const char *gu
     return NULL;
 }
 
-static xxemul_status win_setup_inf_open(xxemul_windows *process, const uint64_t *args, uint64_t *result)
+static xxemul_status win_setup_inf_open(xxemul_windows *process, const uint64_t *args, int wide, uint64_t *result)
 {
     char guest[1024], class_name[256] = {0};
     *result = win_word_size(process->emulator) == 8u ? UINT64_MAX : UINT32_MAX;
     if (args[3] && !win_store(process, args[3], 4u, 0u)) return XXEMUL_STATUS_ADDRESS_FAULT;
-    if (!args[0] || !(args[2] & 3u) || (args[2] & ~UINT64_C(3))) { process->last_error = 87u; return XXEMUL_STATUS_OK; }
-    if (!win_guest_string(process, args[0], guest, sizeof(guest), 0) ||
-        (args[1] && !win_guest_string(process, args[1], class_name, sizeof(class_name), 0))) return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (!args[0] || !((uint32_t)args[2] & 3u) || ((uint32_t)args[2] & ~3u)) { process->last_error = 87u; return XXEMUL_STATUS_OK; }
+    win_path_read read = win_guest_path_text(process, args[0], guest, sizeof(guest), wide);
+    if (read == WIN_PATH_OK && args[1]) read = win_guest_path_text(process, args[1], class_name, sizeof(class_name), wide);
+    if (read != WIN_PATH_OK) return win_path_fault_or_error(process, read, 206u);
     size_t slot = 0u;
     while (slot < WIN_SETUP_INF_FILES && process->setup_inf[slot]) ++slot;
     if (slot == WIN_SETUP_INF_FILES || process->setup_inf_sequence == 0x00ffffffu) { process->last_error = 8u; return XXEMUL_STATUS_OK; }
@@ -313,11 +330,11 @@ static int win_setup_inf_expand(const win_setup_inf *inf, const char *source, ch
 
 static xxemul_status win_setup_inf_string(xxemul_windows *process, const char *value, const uint64_t *args, uint64_t *result)
 {
-    size_t size = strlen(value) + 1u;
+    size_t size = win_path_to_ansi(value, NULL, 0u) + 1u;
     if (args[2] && !win_store(process, args[2], 4u, size)) return XXEMUL_STATUS_ADDRESS_FAULT;
     if (args[0]) {
         if ((uint32_t)args[1] < size) { process->last_error = 122u; return XXEMUL_STATUS_OK; }
-        if (!win_write(process, args[0], value, size)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        if (!win_write_path(process, args[0], value, size, 0)) return XXEMUL_STATUS_ADDRESS_FAULT;
     }
     *result = 1u;
     return XXEMUL_STATUS_OK;
@@ -337,8 +354,9 @@ static xxemul_status win_setup_inf_line_text(xxemul_windows *process, const uint
         char section[256], key[256];
         if (!inf) { process->last_error = 6u; return XXEMUL_STATUS_OK; }
         if (!args[2] || !args[3]) { process->last_error = 87u; return XXEMUL_STATUS_OK; }
-        if (!win_guest_string(process, args[2], section, sizeof(section), 0) ||
-            !win_guest_string(process, args[3], key, sizeof(key), 0)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        win_path_read read = win_guest_path_text(process, args[2], section, sizeof(section), 0);
+        if (read == WIN_PATH_OK) read = win_guest_path_text(process, args[3], key, sizeof(key), 0);
+        if (read != WIN_PATH_OK) return win_path_fault_or_error(process, read, 206u);
         for (uint32_t i = 0u; i < inf->count; ++i) {
             const win_setup_inf_line *candidate = &inf->lines[i];
             if (candidate->key && win_equal(candidate->section, section) && win_equal(candidate->key, key)) {
@@ -367,14 +385,15 @@ static xxemul_status win_setup_inf_line_text(xxemul_windows *process, const uint
     return win_setup_inf_string(process, expanded, args + 4u, result);
 }
 
-static xxemul_status win_setup_inf_append(xxemul_windows *process, const uint64_t *args, uint64_t *result)
+static xxemul_status win_setup_inf_append(xxemul_windows *process, const uint64_t *args, int wide, uint64_t *result)
 {
     win_setup_inf *inf = win_setup_inf_at(process, args[1], NULL);
     if (!inf) { process->last_error = 6u; return XXEMUL_STATUS_OK; }
     if (args[2] && !win_store(process, args[2], 4u, 0u)) return XXEMUL_STATUS_ADDRESS_FAULT;
     char guest[1024] = {0};
     if (args[0]) {
-        if (!win_guest_string(process, args[0], guest, sizeof(guest), 0)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        win_path_read read = win_guest_path_text(process, args[0], guest, sizeof(guest), wide);
+        if (read != WIN_PATH_OK) return win_path_fault_or_error(process, read, 206u);
     } else {
         for (uint32_t i = inf->count; i > 0u; --i) {
             const win_setup_inf_line *line = &inf->lines[i - 1u];
@@ -430,7 +449,8 @@ static xxemul_status win_setup_inf_set_directory(xxemul_windows *process, const 
     if (args[2]) {
         char path[2048];
         if (!slot) { process->last_error = 8u; return XXEMUL_STATUS_OK; }
-        if (!win_guest_string(process, args[2], path, sizeof(path), 0)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        win_path_read read = win_guest_path_text(process, args[2], path, sizeof(path), 0);
+        if (read != WIN_PATH_OK) return win_path_fault_or_error(process, read, 206u);
         size_t length = strlen(path) + 1u;
         char *replacement = malloc(length);
         if (!replacement) { process->last_error = 8u; return XXEMUL_STATUS_OK; }
@@ -447,8 +467,10 @@ static xxemul_status win_setup_inf_set_directory(xxemul_windows *process, const 
 
 static xxemul_status win_setup_inf_call(xxemul_windows *process, const char *name, const uint64_t *args, uint64_t *result)
 {
-    if (win_equal(name, "SetupOpenInfFileA")) return win_setup_inf_open(process, args, result);
-    if (win_equal(name, "SetupOpenAppendInfFileA")) return win_setup_inf_append(process, args, result);
+    if (win_equal(name, "SetupOpenInfFileA") || win_equal(name, "SetupOpenInfFileW"))
+        return win_setup_inf_open(process, args, win_suffix(name, "W"), result);
+    if (win_equal(name, "SetupOpenAppendInfFileA") || win_equal(name, "SetupOpenAppendInfFileW"))
+        return win_setup_inf_append(process, args, win_suffix(name, "W"), result);
     if (win_equal(name, "SetupGetLineTextA")) return win_setup_inf_line_text(process, args, result);
     if (win_equal(name, "SetupSetDirectoryIdA")) return win_setup_inf_set_directory(process, args, result);
     if (win_equal(name, "SetupCloseInfFile")) {
@@ -464,8 +486,9 @@ static xxemul_status win_setup_inf_call(xxemul_windows *process, const char *nam
         char section[256], key[256] = {0};
         if (count_only) *result = UINT32_MAX;
         if (!inf) { process->last_error = 6u; return XXEMUL_STATUS_OK; }
-        if (!win_guest_string(process, args[1], section, sizeof(section), 0) ||
-            (!count_only && !by_index && args[2] && !win_guest_string(process, args[2], key, sizeof(key), 0))) return XXEMUL_STATUS_ADDRESS_FAULT;
+        win_path_read read = win_guest_path_text(process, args[1], section, sizeof(section), 0);
+        if (read == WIN_PATH_OK && !count_only && !by_index && args[2]) read = win_guest_path_text(process, args[2], key, sizeof(key), 0);
+        if (read != WIN_PATH_OK) return win_path_fault_or_error(process, read, 206u);
         uint32_t count = 0u;
         for (uint32_t i = 0u; i < inf->count; ++i) {
             const win_setup_inf_line *line = &inf->lines[i];

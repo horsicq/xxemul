@@ -58,8 +58,30 @@ static XXEMUL_FAST_OUT_OF_LINE uint64_t XXEMUL_FLAT_BODY(xxemul *emulator, XXEMU
         }
         here = code + (size_t)(ip - code_base);
         if ((block->ip != ip || block->mode != emulator->mode || !block->complete ||
+#if XXEMUL_FLAT_WINDOWS && XXEMUL_FLAT_WIDTH == 4u
+             (block->repeat == XXEMUL_REPEAT_CLAMP && XXEMUL_CLAMP_BYTES > code_high - ip) ||
+#endif
              block->length > code_high - ip || !xxemul_x86_same_block(block, here)) &&
             !xxemul_x86_build_block(emulator, block, ip, ip, here, code_high)) break;
+    execute_block:
+#if XXEMUL_FLAT_WINDOWS && XXEMUL_FLAT_WIDTH == 4u
+        if (block->repeat != XXEMUL_REPEAT_NONE && limit - done >= block->count) {
+            uint64_t retired;
+            if (block->repeat == XXEMUL_REPEAT_CLAMP)
+                retired = xxemul_x86_repeat_clamp(emulator, view, block, here, limit - done, &pending, &next);
+            else if (block->repeat == XXEMUL_REPEAT_DOUBLE_ACCUMULATE)
+                retired = xxemul_x86_repeat_double_accumulate(emulator, view, block, here, limit - done, &pending, &next);
+            else if (block->repeat == XXEMUL_REPEAT_MULTIPLY_ACCUMULATE)
+                retired = xxemul_x86_repeat_accumulate(emulator, view, block, here, limit - done, &pending, &next);
+            else retired = xxemul_x86_repeat_store_multiply(emulator, view, block, here, limit - done, &pending, &next);
+            if (retired != 0u) {
+                done += retired;
+                if (next == ip && done < limit) goto execute_block;
+                ip = next;
+                continue;
+            }
+        }
+#endif
         last = block->operation + (block->count < limit - done ? block->count : (size_t)(limit - done));
         next = (ip + block->length) & address_mask;
         for (fast = block->operation; fast != last; ++fast) {
@@ -115,7 +137,7 @@ static XXEMUL_FAST_OUT_OF_LINE uint64_t XXEMUL_FLAT_BODY(xxemul *emulator, XXEMU
                                 XXEMUL_FAST_PENDING(XXEMUL_PENDING_LOGIC, 0u, 0u, result, 1u);
                                 if (fast + 1 != last && fast[1].kind == XXEMUL_FAST_QUICK_JCC) {
                                     ++fast;
-                                    if (xxemul_x86_pending_condition(emulator, &pending, fast->condition)) next = fast->immediate & address_mask;
+                                    if (xxemul_x86_pending_condition(emulator, &pending, fast->condition)) goto branch_taken;
                                 }
                             } else {
                                 const uint64_t mask = XXEMUL_X86_FAST_STATUS & ~XXEMUL_X86_FLAG_OF;
@@ -209,9 +231,20 @@ static XXEMUL_FAST_OUT_OF_LINE uint64_t XXEMUL_FLAT_BODY(xxemul *emulator, XXEMU
         finished:;
         }
         done += (uint64_t)(fast - block->operation);
-        if (fast == block->operation + block->count) ip = next;
-        else ip = xxemul_x86_block_address(block, fast);
+        if (fast == block->operation + block->count) {
+            /* A store into this block ends it before the branch. A direct
+             * branch back to its start can reuse the validated bytes. */
+            if (next == ip && done < limit && fast[-1].kind == XXEMUL_FAST_QUICK_JMP) goto execute_block;
+            if (block->complete == 2u) block->complete = 0u;
+            ip = next;
+        } else ip = xxemul_x86_block_address(block, fast);
     next_block:
+        continue;
+    branch_taken:
+        done += (uint64_t)(fast - block->operation) + 1u;
+        next = fast->immediate & address_mask;
+        if (next == ip && done < limit) goto execute_block;
+        ip = next;
         continue;
     stopped:
         done += (uint64_t)(fast - block->operation);

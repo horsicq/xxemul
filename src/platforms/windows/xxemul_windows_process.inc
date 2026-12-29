@@ -236,20 +236,16 @@ static int win_child_environment(xxemul_windows *parent, xxemul_windows *child, 
         return win_sync_environment(child);
     }
     for(;;) {
-        char entry[WIN_ENV_MAX_BYTES];size_t length;
+        char entry[WIN_ENV_MAX_BYTES];size_t length,units;
         if(!win_environment_text(parent,source,wide,entry,sizeof(entry))) return 0;
         length=strlen(entry);
         if(!length) { if(!used)block[used++]=0;block[used++]=0;break; }
         if(!strchr(entry,'=') || entry[0]=='=' || ++entries>WIN_ENV_MAX_ENTRIES ||
            length+2u>sizeof(block)-used) { parent->last_error=87u;return 0; }
         memcpy(block+used,entry,length+1u);used+=length+1u;
-        /* The current environment model is CP1252/ASCII. Count source UTF16
-         * units explicitly rather than advancing by encoded UTF8 length. */
-        if(wide) {
-            uint64_t character;size_t units=0u;
-            do { if(!win_load(parent,source+units*2u,2u,&character)||units>=WIN_ENV_MAX_BYTES) { parent->last_error=998u;return 0; }++units; }while(character);
-            source+=units*2u;
-        } else source+=length+1u;
+        units=wide?win_path_to_utf16(entry,NULL,0u):win_path_to_ansi(entry,NULL,0u);
+        if(units==SIZE_MAX || source>UINT64_MAX-(units+1u)*(wide?2u:1u)) { parent->last_error=998u;return 0; }
+        source+=(units+1u)*(wide?2u:1u);
     }
     memcpy(child->environment_data,block,used);child->environment_size=used;
     return win_sync_environment(child);
@@ -270,10 +266,10 @@ static int win_child_program(xxemul_windows *process, const char *application, c
         length=(size_t)(last-process->program_path);
         if(length && length+strlen(candidate)+2u<=sizeof(directory)) {
             memcpy(directory,process->program_path,length);directory[length]='/';strcpy(directory+length+1u,candidate);
-            if(win_guest_path(process,directory,host,capacity) && xx_io_file_exists_a(host))return 1;
+            if(win_guest_path(process,directory,host,capacity) && win_host_file_exists(host))return 1;
         }
     }
-    if(win_guest_path(process,candidate,host,capacity) && xx_io_file_exists_a(host))return 1;
+    if(win_guest_path(process,candidate,host,capacity) && win_host_file_exists(host))return 1;
     return 0;
 }
 
@@ -314,8 +310,14 @@ static xxemul_status win_start_guest_process(xxemul_windows *process, const uint
     }
     command[0]=application[0]=0;
     value=legacy?arg[0]:arg[1];
-    if(value && !win_guest_string(process,value,command,sizeof(command),wide)) { process->last_error=998u;return XXEMUL_STATUS_OK; }
-    if(!legacy && arg[0] && !win_guest_string(process,arg[0],application,sizeof(application),wide)) { process->last_error=998u;return XXEMUL_STATUS_OK; }
+    if (value) {
+        win_path_read read = win_guest_path_text(process,value,command,sizeof(command),wide);
+        if (read != WIN_PATH_OK) { process->last_error = win_path_error(read, 206u); return XXEMUL_STATUS_OK; }
+    }
+    if (!legacy && arg[0]) {
+        win_path_read read = win_guest_path_text(process,arg[0],application,sizeof(application),wide);
+        if (read != WIN_PATH_OK) { process->last_error = win_path_error(read, 206u); return XXEMUL_STATUS_OK; }
+    }
     if(!command[0]) {
         size_t length=0u;
         if(!application[0] || !win_append_quoted(command,sizeof(command),&length,application)) { process->last_error=87u;return XXEMUL_STATUS_OK; }
@@ -329,14 +331,15 @@ static xxemul_status win_start_guest_process(xxemul_windows *process, const uint
         if(!win_rundll32_builtin_path(process,application) || !win_guest_path(process,rundll32,host,sizeof(host))) {
             process->last_error=2u;return XXEMUL_STATUS_OK;
         }
-        builtin_rundll32=!xx_io_file_exists_a(host);
+        builtin_rundll32=!win_host_file_exists(host);
     }
     if(!legacy && arg[7]) {
-        if(!win_guest_string(process,arg[7],cwd,sizeof(cwd),wide)) { process->last_error=998u;return XXEMUL_STATUS_OK; }
+        win_path_read read = win_guest_path_text(process, arg[7], cwd, sizeof(cwd), wide);
+        if (read != WIN_PATH_OK) { process->last_error = win_path_error(read, 206u); return XXEMUL_STATUS_OK; }
     } else if(!win_copy(cwd,sizeof(cwd),process->guest_directory)) { process->last_error=206u;return XXEMUL_STATUS_OK; }
     if(!builtin_rundll32) {
         uint8_t dos[64],header[26];uint32_t nt;
-        xx_io_device *file=xx_io_file_open(host,"rb");
+        xx_io_device *file=xxemul_host_file_open(host,"rb");
         if(!file) { process->last_error=2u;return XXEMUL_STATUS_OK; }
         if(xx_io_read(file,dos,sizeof(dos))!=(ssize_t)sizeof(dos) || dos[0]!='M'||dos[1]!='Z') {xx_io_close(file);process->last_error=193u;return XXEMUL_STATUS_OK;}
         nt=win_le32(dos+60u);
@@ -415,23 +418,15 @@ static xxemul_status win_start_guest_process(xxemul_windows *process, const uint
     if(!win_child_environment(process,child_process,legacy?0u:arg[6],(flags&0x400u)!=0u)) {
         xxemul_destroy(emulator);return XXEMUL_STATUS_OK;
     }
-    if(!win_write(child_process,child_process->command_line_a,command,strlen(command)+1u) ||
-       !win_write_wide(child_process,child_process->command_line_w,command,2048u)) {
+    if(!win_set_startup_command_line(child_process,command)) {
         xxemul_destroy(emulator);process->last_error=8u;return XXEMUL_STATUS_OK;
     }
     {
-        uint8_t child_width=win_word_size(emulator);
-        uint64_t descriptor=child_process->runtime_base+0x4000u+(child_width==8u?0x70u:0x40u);
         uint64_t cursor=child_process->runtime_base+WIN_CRT_STRINGS_OFFSET;
-        (void)win_store(child_process,descriptor,2u,strlen(command)*2u);
-        (void)win_store(child_process,descriptor+2u,2u,(strlen(command)+1u)*2u);
         for(i=0u;i<argc;++i) {
-            size_t size=strlen(argv[i])+1u;
-            if(!win_write(child_process,cursor,argv[i],size) ||
-               !win_store(child_process,child_process->argv_address+i*child_width,child_width,cursor)) {
+            if(!win_write_startup_argument(child_process,i,&cursor,argv[i])) {
                 xxemul_destroy(emulator);process->last_error=8u;return XXEMUL_STATUS_OK;
             }
-            cursor+=size;
         }
     }
     xxemul_set_output_callback(emulator,win_child_output,process);
@@ -581,15 +576,11 @@ static xxemul_status win_process_module_name(xxemul_windows *process, const uint
         process->last_error=122u;
         return XXEMUL_STATUS_OK;
     }
-    size_t length=strlen(name);
-    if(length>=capacity) {
-        length=capacity-1u;
-        path[(size_t)(name-path)+length]=0;
-    }
-    if(!arg[2] || !(wide?win_write_wide(process,arg[2],name,length+1u):win_write(process,arg[2],name,length+1u))) {
+    size_t length=win_write_truncated_path(process,arg[2],name,capacity,wide);
+    if(length==SIZE_MAX) {
         process->last_error=998u;
         return XXEMUL_STATUS_OK;
     }
-    *result=length;
+    *result=length<capacity?length:capacity-1u;
     return XXEMUL_STATUS_OK;
 }

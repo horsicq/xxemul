@@ -82,8 +82,18 @@ xxemul_status win16_enum_font_return(xxemul_win16 *process);
 xxemul_status win16_draw_text(xxemul_win16 *process, const uint8_t *args, uint32_t *value);
 xxemul_status win16_draw_user_rect(xxemul_win16 *process, uint16_t handle, uint32_t address,
                                   uint16_t brush, int focus, uint32_t *value);
+struct win16_message;
+struct win16_message_filter;
+/* The next WM_PAINT for the filter. A window is asked once for each invalidation. */
+int win16_receive_paint(xxemul_win16 *process, const struct win16_message_filter *filter, int remove, uint32_t time,
+                        struct win16_message *message);
+int win16_window_invalid(xxemul_win16 *process, uint16_t window);
+/* Offers WM_PAINT again to windows that did not validate. */
+void win16_repeat_paints(xxemul_win16 *process);
+xxemul_status win16_default_paint(xxemul_win16 *process, uint16_t window, int *callback);
+int win16_erase_background(xxemul_win16 *process, uint16_t window, uint16_t dc_handle, uint32_t color);
 xxemul_status win16_paint_window(xxemul_win16 *process, uint16_t window, uint32_t address, int begin,
-                                 uint32_t *value);
+                                 uint32_t *value, int *callback);
 xxemul_status win16_invalidate_rect(xxemul_win16 *process, uint16_t window, uint32_t rect_address, int erase);
 xxemul_status win16_validate_rect(xxemul_win16 *process, uint16_t window, uint32_t address);
 xxemul_status win16_get_update_rect(xxemul_win16 *process, uint16_t window, uint32_t address, uint32_t *value);

@@ -263,8 +263,13 @@ static uint32_t win_setup_queue_copy_one(xxemul_windows *process, const win_setu
     uint32_t error = win_copy_file(process, copy->source, copy->target, 0);
     if (!error && (copy->style & WIN_SP_COPY_DELETESOURCE)) {
         char source[2048];
-        if (win_guest_path(process, copy->source, source, sizeof(source)) && !win_equal(source, process->program_path) &&
-            xx_io_file_remove_a(source)) win_forget_file_attributes(process, source);
+        if (win_guest_path(process, copy->source, source, sizeof(source)) && !win_equal(source, process->program_path)) {
+            if (!win_scratch_prepare(process)) return 112u;
+            if (win_host_file_delete(source)) {
+                win_forget_file_attributes(process, source);
+                if (!win_scratch_record(process, source, XXEMUL_WINDOWS_SCRATCH_DELETE, NULL)) return 112u;
+            }
+        }
     }
     return error;
 }
@@ -287,7 +292,7 @@ static int win_setup_queue_should_copy(xxemul_windows *process, const win_setup_
 {
     char target[2048];
     *conflict = 0u;
-    if (!win_guest_path(process, copy->target, target, sizeof(target)) || !xx_io_file_exists_a(target))
+    if (!win_guest_path(process, copy->target, target, sizeof(target)) || !win_host_file_exists(target))
         return !(copy->style & WIN_SP_COPY_REPLACEONLY);
     if (copy->style & WIN_SP_COPY_FORCE_NOOVERWRITE) return 0;
     if (copy->style & WIN_SP_COPY_NOOVERWRITE) *conflict = WIN_SETUP_TARGETEXISTS;
@@ -299,10 +304,10 @@ static int win_setup_queue_should_copy(xxemul_windows *process, const win_setup_
                 *conflict |= WIN_SETUP_TARGETNEWER;
             }
         } else if (copy->style & WIN_SP_COPY_FORCE_NEWER) {
-            struct stat source_info, target_info;
+            win_host_stat_info source_info, target_info;
             char source[2048];
-            if (win_guest_path(process, copy->source, source, sizeof(source)) && !stat(source, &source_info) &&
-                !stat(target, &target_info) && source_info.st_mtime < target_info.st_mtime) return 0;
+            if (win_guest_path(process, copy->source, source, sizeof(source)) && !win_host_stat(source, &source_info) &&
+                !win_host_stat(target, &target_info) && source_info.st_mtime < target_info.st_mtime) return 0;
         }
     }
     return 1;
@@ -355,8 +360,11 @@ static xxemul_status win_setup_queue_call(xxemul_windows *process, const char *n
         } else {
             char paths[5][2048] = {{0}};
             static const unsigned index[] = {1u, 2u, 3u, 6u, 7u};
-            for (size_t i = 0u; i < sizeof(index) / sizeof(*index); ++i)
-                if (args[index[i]] && !win_guest_string(process, args[index[i]], paths[i], sizeof(paths[i]), 0)) return XXEMUL_STATUS_ADDRESS_FAULT;
+            for (size_t i = 0u; i < sizeof(index) / sizeof(*index); ++i) {
+                if (!args[index[i]]) continue;
+                win_path_read read = win_guest_path_text(process, args[index[i]], paths[i], sizeof(paths[i]), 0);
+                if (read != WIN_PATH_OK) return win_path_fault_or_error(process, read, 206u);
+            }
             error = win_setup_queue_add(*slot, paths[0], paths[1], paths[2], paths[3], paths[4], (uint32_t)args[8]);
             *result = !error;
         }
@@ -367,9 +375,12 @@ static xxemul_status win_setup_queue_call(xxemul_windows *process, const char *n
         char section[256], root[2048];
         if (!slot || !inf || !layout) error = 6u;
         else if (!args[3]) error = 87u;
-        else if (!win_guest_string(process, args[3], section, sizeof(section), 0) ||
-                 (args[4] && !win_guest_string(process, args[4], root, sizeof(root), 0))) return XXEMUL_STATUS_ADDRESS_FAULT;
-        else error = win_setup_queue_inf(*slot, inf, layout, section, args[4] ? root : inf->source_directory, (uint32_t)args[5]);
+        else {
+            win_path_read read = win_guest_path_text(process, args[3], section, sizeof(section), 0);
+            if (read == WIN_PATH_OK && args[4]) read = win_guest_path_text(process, args[4], root, sizeof(root), 0);
+            if (read != WIN_PATH_OK) return win_path_fault_or_error(process, read, 206u);
+            error = win_setup_queue_inf(*slot, inf, layout, section, args[4] ? root : inf->source_directory, (uint32_t)args[5]);
+        }
         *result = !error;
     } else if (win_equal(name, "SetupInstallFromInfSectionA")) {
         win_setup_inf *inf = win_setup_inf_at(process, args[1], NULL);
@@ -378,8 +389,11 @@ static xxemul_status win_setup_queue_call(xxemul_windows *process, const char *n
         if (!inf) error = 6u;
         else if (!args[2]) error = 87u;
         else if (flags & ~(uint32_t)(WIN_SETUP_PROFILE | WIN_SETUP_REGISTRY)) error = 120u;
-        else if (!win_guest_string(process, args[2], section, sizeof(section), 0)) return XXEMUL_STATUS_ADDRESS_FAULT;
-        else if (flags) error = win_setup_inf_apply_settings(process, inf, section, flags, args[4]);
+        else {
+            win_path_read read = win_guest_path_text(process, args[2], section, sizeof(section), 0);
+            if (read != WIN_PATH_OK) return win_path_fault_or_error(process, read, 206u);
+            if (flags) error = win_setup_inf_apply_settings(process, inf, section, flags, args[4]);
+        }
         *result = !error;
     } else error = 120u;
     if (error) process->last_error = error;
@@ -418,16 +432,18 @@ static xxemul_status win_setup_queue_notify(xxemul_windows *process, win_setup_q
              (notification & WIN_SETUP_COPY_CONFLICT)) {
         const win_setup_queue_copy *copy = &frame->queue->copies[frame->index];
         const char *source_name = frame->source_override[0] ? frame->source_override : copy->source;
-        uint64_t paths = frame->call_sp + 48u, target = paths + 24u, source = target + strlen(copy->target) + 1u;
-        if (!win_write(process, target, copy->target, strlen(copy->target) + 1u) ||
-            !win_write(process, source, source_name, strlen(source_name) + 1u) ||
+        size_t target_size = win_path_to_ansi(copy->target, NULL, 0u) + 1u;
+        size_t source_size = win_path_to_ansi(source_name, NULL, 0u) + 1u;
+        uint64_t paths = frame->call_sp + 48u, target = paths + 24u, source = target + target_size;
+        if (!win_write_path(process, target, copy->target, target_size, 0) ||
+            !win_write_path(process, source, source_name, source_size, 0) ||
             !win_store(process, paths, width, target) || !win_store(process, paths + width, width, source) ||
             !win_store(process, paths + 2u * width, 4u, frame->copy_error) ||
             !win_store(process, paths + 2u * width + 4u, 4u, copy->style)) return XXEMUL_STATUS_ADDRESS_FAULT;
         params[2] = paths;
         if (notification == WIN_SETUP_COPYERROR) {
             char empty_path[260] = {0};
-            frame->new_path = source + strlen(source_name) + 1u;
+            frame->new_path = source + source_size;
             if (!win_write(process, frame->new_path, empty_path, sizeof(empty_path))) return XXEMUL_STATUS_ADDRESS_FAULT;
             params[3] = frame->new_path;
         }
@@ -513,7 +529,9 @@ static int win_setup_queue_try_step(xxemul_windows *process, uint64_t ip, xxemul
     case WIN_SETUP_COPYERROR:
         if (decision == WIN_SETUP_NEWPATH && frame->retries++ < 3u) {
             char directory[260];
-            if (!win_guest_string(process, frame->new_path, directory, sizeof(directory), 0)) { *status = XXEMUL_STATUS_ADDRESS_FAULT; return 1; }
+            win_path_read read = win_guest_path_text(process, frame->new_path, directory, sizeof(directory), 0);
+            if (read == WIN_PATH_BAD_POINTER) { *status = XXEMUL_STATUS_ADDRESS_FAULT; return 1; }
+            if (read != WIN_PATH_OK) { frame->error = win_path_error(read, 206u); break; }
             const char *name = win_setup_basename(frame->queue->copies[frame->index].source);
             if (*directory && win_setup_join_path(frame->source_override, sizeof(frame->source_override), directory, name)) {
                 *status = win_setup_queue_run_copy(process, frame, info);
@@ -558,13 +576,15 @@ static int win_setup_queue_api(xxemul_windows *process, const win_api *api, cons
         char section[256], root[2048];
         if (!inf) error = 6u;
         else if (!args[2] || args[9] || args[10]) error = 87u;
-        else if (!win_guest_string(process, args[2], section, sizeof(section), 0) ||
-                 (args[5] && !win_guest_string(process, args[5], root, sizeof(root), 0))) {
-            *status = XXEMUL_STATUS_ADDRESS_FAULT;
-            return 1;
-        } else {
-            queue = calloc(1u, sizeof(*queue));
-            error = queue ? win_setup_queue_inf(queue, inf, inf, section, args[5] ? root : inf->source_directory, (uint32_t)args[6]) : 8u;
+        else {
+            win_path_read read = win_guest_path_text(process, args[2], section, sizeof(section), 0);
+            if (read == WIN_PATH_OK && args[5]) read = win_guest_path_text(process, args[5], root, sizeof(root), 0);
+            if (read == WIN_PATH_BAD_POINTER) { *status = XXEMUL_STATUS_ADDRESS_FAULT; return 1; }
+            if (read != WIN_PATH_OK) error = win_path_error(read, 206u);
+            else {
+                queue = calloc(1u, sizeof(*queue));
+                error = queue ? win_setup_queue_inf(queue, inf, inf, section, args[5] ? root : inf->source_directory, (uint32_t)args[6]) : 8u;
+            }
         }
     } else {
         win_setup_file_queue **slot = win_setup_queue_find(process, args[1]);

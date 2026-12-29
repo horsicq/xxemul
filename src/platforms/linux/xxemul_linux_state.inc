@@ -234,7 +234,8 @@ xxemul_status xxemul_linux_state_prepare(xxemul *emulator, const uint8_t *data, 
         xxemul_state_message(error, error_size, "The machine has no Linux/FreeBSD process");
         return XXEMUL_STATUS_INVALID_ARGUMENT;
     }
-    if (xxemul_state_get_u32(&cursor) != (uint32_t)sizeof(*process) || !(raw = xxemul_state_take(&cursor, sizeof(*process)))) {
+    size_t raw_size = xxemul_state_get_u32(&cursor);
+    if (!xxemul_state_avx_size(raw_size, sizeof(*process), BSD_MAX_THREADS) || !(raw = xxemul_state_take(&cursor, raw_size))) {
         xxemul_state_message(error, error_size, "The Linux process of the state file was written by a different emulator build");
         return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
     }
@@ -246,7 +247,13 @@ xxemul_status xxemul_linux_state_prepare(xxemul *emulator, const uint8_t *data, 
         xxemul_state_message(error, error_size, "Out of memory while loading the Linux process");
         return XXEMUL_STATUS_OUT_OF_MEMORY;
     }
-    memcpy(process, raw, sizeof(*process));
+    {
+        size_t offsets[BSD_MAX_THREADS];
+        for (size_t i = 0; i < BSD_MAX_THREADS; ++i)
+            offsets[i] = offsetof(xxemul_linux_process, threads) + i * sizeof(freebsd_thread) +
+                         offsetof(freebsd_thread, x86) + offsetof(xxemul_x86_state, ymm_hi);
+        xxemul_state_avx_expand(process, sizeof(*process), raw, raw_size, offsets, BSD_MAX_THREADS);
+    }
     linux_state_clear_pointers(process);
     prepared->process = process;
     if (process->exec_argc > LINUX_MAX_EXEC_STRINGS || process->exec_envc > LINUX_MAX_EXEC_STRINGS) {

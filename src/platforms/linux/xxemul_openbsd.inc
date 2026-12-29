@@ -128,7 +128,7 @@ static void openbsd_deliver(xxemul_linux_process *process, unsigned sig, uint64_
     const uint64_t top = alternate ? self->alt_stack + self->alt_size : sp - (wide ? 128u : 0u);
     /* From the bottom: return address, on i386 the arguments, the context, siginfo_t, the FPU state. */
     const unsigned head = wide ? 0u : 16u, info_at = head + 240u, fx_at = info_at + 144u;
-    const uint64_t base = ((top - 0x400u) & ~UINT64_C(15)) & limit, context = base + head, info = base + info_at, fx = base + fx_at;
+    const uint64_t base = ((top - (bsd_avx_signal(process) ? 0x500u : 0x400u)) & ~UINT64_C(15)) & limit, context = base + head, info = base + info_at, fx = base + fx_at;
     const uint64_t mask = self->mask_saved ? self->saved_mask : self->sigmask;
     uint8_t data[16u + 240u + 144u + 512u];
     unsigned i;
@@ -169,7 +169,8 @@ static void openbsd_deliver(xxemul_linux_process *process, unsigned sig, uint64_
         linux_put_value(process, data, info_at + (wide ? 20u : 16u), 1000, 4);
     }
     (void)xxemul_get_x86_fxsave(e, data + fx_at);
-    if (!linux_guest_write(process, base, data, fx_at + 512u) || !linux_guest_store(process, base - (wide ? 8u : 4u), wide ? 8u : 4u, openbsd_trampoline(process))) {
+    if (!linux_guest_write(process, base, data, fx_at + 512u) || !bsd_avx_save_private(process, fx, fx + 512u) ||
+        !linux_guest_store(process, base - (wide ? 8u : 4u), wide ? 8u : 4u, openbsd_trampoline(process))) {
         process->exited = 1; /* no stack for it */
         process->exit_code = 128 + 11;
         e->halted = 1;
@@ -204,6 +205,7 @@ static uint64_t openbsd_sigreturn(xxemul_linux_process *process, uint64_t addres
     if (!linux_guest_read(process, address, data, size)) return linux_error(LINUX_EFAULT);
     state = linux_load_value(process, data + (wide ? 208 : 80), wide ? 8 : 4);
     if (state && !linux_guest_read(process, state, fx, sizeof(fx))) return linux_error(LINUX_EFAULT);
+    if (state && !bsd_avx_restore_private(process, fx, x)) return linux_error(LINUX_EFAULT);
     if (wide) {
         for (i = 0; i < 15u; ++i) x->gpr[openbsd_registers64[i]] = linux_load_value(process, data + i * 8u, 8);
         x->ip = linux_load_value(process, data + 21u * 8u, 8);

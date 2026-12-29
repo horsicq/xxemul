@@ -9,7 +9,7 @@
     do {                                                                                                                    \
         if (fast + 1 != last && fast[1].kind == XXEMUL_FAST_QUICK_JCC) {                                                    \
             ++fast;                                                                                                         \
-            if (xxemul_x86_pending_condition(emulator, &pending, fast->condition)) next = fast->immediate & address_mask;                       \
+            if (xxemul_x86_pending_condition(emulator, &pending, fast->condition)) goto branch_taken;                       \
         }                                                                                                                   \
     } while (0)
 
@@ -47,57 +47,12 @@ case XXEMUL_FAST_QUICK_ROTATE: {
     goto finished;
 }
 case XXEMUL_FAST_QUICK_PARTIAL_MOVE:
-    xxemul_x86_fast_set_register(&gpr[fast->destination], gpr[fast->source] & xxemul_x86_size_mask[fast->source_size], size, 0u, address_mask);
+    xxemul_x86_fast_set_register(&gpr[fast->destination], (gpr[fast->source] >> fast->source_shift) & xxemul_x86_size_mask[fast->source_size],
+                                 size, fast->destination_shift, address_mask);
     goto finished;
 case XXEMUL_FAST_QUICK_PARTIAL_CONSTANT:
-    xxemul_x86_fast_set_register(&gpr[fast->destination], fast->immediate, size, 0u, address_mask);
+    xxemul_x86_fast_set_register(&gpr[fast->destination], fast->immediate, size, fast->destination_shift, address_mask);
     goto finished;
-case XXEMUL_FAST_QUICK_SHL_CONSTANT:
-case XXEMUL_FAST_QUICK_SHR_CONSTANT:
-case XXEMUL_FAST_QUICK_SAR_CONSTANT:
-case XXEMUL_FAST_QUICK_SHL_REGISTER:
-case XXEMUL_FAST_QUICK_SHR_REGISTER:
-case XXEMUL_FAST_QUICK_SAR_REGISTER: {
-    const unsigned count = (unsigned)(fast->source == XXEMUL_FAST_NO_REGISTER ? fast->immediate : gpr[fast->source]) & (size * 8u - 1u);
-    const uint64_t mask = xxemul_x86_size_mask[size];
-    const unsigned sign_bit = size * 8u - 1u;
-    left = gpr[fast->destination] & mask;
-    result = left;
-    if (count != 0u) {
-        uint64_t carry, overflow = 0u;
-        if (fast->kind == XXEMUL_FAST_QUICK_SHL_CONSTANT || fast->kind == XXEMUL_FAST_QUICK_SHL_REGISTER) {
-            carry = (left >> (sign_bit + 1u - count)) & 1u;
-            result = (left << count) & mask;
-            overflow = (result >> sign_bit) ^ carry;
-        } else {
-            carry = (left >> (count - 1u)) & 1u;
-            if (fast->kind == XXEMUL_FAST_QUICK_SAR_CONSTANT || fast->kind == XXEMUL_FAST_QUICK_SAR_REGISTER) {
-                const uint64_t sign_fill = UINT64_C(0) - (left >> sign_bit);
-                result = (((left ^ (sign_fill & mask)) >> count) ^ sign_fill) & mask;
-            } else {
-                result = left >> count;
-                overflow = left >> sign_bit;
-            }
-        }
-        xxemul_x86_settle_flags(emulator, &pending);
-        emulator->x86.flags = (emulator->x86.flags & ~XXEMUL_X86_FLAG_CF) | carry;
-        xxemul_x86_set_szp_flags(emulator, result, size);
-        if (count == 1u)
-            emulator->x86.flags = (emulator->x86.flags & ~XXEMUL_X86_FLAG_OF) | (overflow * XXEMUL_X86_FLAG_OF);
-    }
-    if (width == 8u || count != 0u) gpr[fast->destination] = result;
-    goto finished;
-}
-case XXEMUL_FAST_QUICK_IMUL_4:
-case XXEMUL_FAST_QUICK_IMUL_IMMEDIATE_4: {
-    const uint64_t factor = fast->kind == XXEMUL_FAST_QUICK_IMUL_4 ? gpr[fast->destination] : fast->immediate;
-    const int64_t product = (int64_t)(int32_t)factor * (int32_t)gpr[fast->source];
-    const uint64_t bits = XXEMUL_X86_FLAG_CF | XXEMUL_X86_FLAG_OF;
-    xxemul_x86_settle_flags(emulator, &pending);
-    emulator->x86.flags = (emulator->x86.flags & ~bits) | (product < INT32_MIN || product > INT32_MAX ? bits : 0u);
-    gpr[fast->destination] = (uint32_t)product;
-    goto finished;
-}
 case XXEMUL_FAST_QUICK_MUL_WIDE_4: {
     const uint64_t product = (uint64_t)(uint32_t)gpr[XXEMUL_X86_RAX] * (uint32_t)gpr[fast->source];
     const uint64_t flags = XXEMUL_X86_FLAG_CF | XXEMUL_X86_FLAG_OF;
@@ -178,6 +133,16 @@ case XXEMUL_FAST_QUICK_MOVE_SUB:
     size = fast->size;
     goto quick_sub;
 case XXEMUL_FAST_QUICK_CONSTANT: gpr[fast->destination] = fast->immediate; goto finished;
+case XXEMUL_FAST_QUICK_LEA_MOV:
+    gpr[fast->destination] = xxemul_x86_quick_address(gpr, fast) & address_mask & xxemul_x86_size_mask[size];
+    if (fast + 1 == last) goto finished;
+    ++fast;
+    switch (fast->kind) {
+        case XXEMUL_FAST_QUICK_LOAD_4: goto quick_load_4;
+        case XXEMUL_FAST_QUICK_LOAD_8: goto quick_load_8;
+        case XXEMUL_FAST_QUICK_STORE_4: goto quick_store_4;
+        default: goto quick_store_8;
+    }
 case XXEMUL_FAST_QUICK_LEA:
     gpr[fast->destination] = xxemul_x86_quick_address(gpr, fast) & address_mask & xxemul_x86_size_mask[size];
     goto finished;
@@ -199,11 +164,13 @@ case XXEMUL_FAST_QUICK_LOAD_PAIR_4:
     ++fast;
     /* fall through */
 case XXEMUL_FAST_QUICK_LOAD_4:
+quick_load_4:
     data = XXEMUL_FLAT_DATA(emulator, view, xxemul_x86_quick_address(gpr, fast) & address_mask, 4u, 0x66u);
     if (data == NULL) goto stopped;
     gpr[fast->destination] = xxemul_x86_fast_load(data, 4u);
     goto finished;
 case XXEMUL_FAST_QUICK_LOAD_8:
+quick_load_8:
     data = XXEMUL_FLAT_DATA(emulator, view, xxemul_x86_quick_address(gpr, fast) & address_mask, 8u, 0x66u);
     if (data == NULL) goto stopped;
     gpr[fast->destination] = xxemul_x86_fast_load(data, 8u);
@@ -233,12 +200,14 @@ case XXEMUL_FAST_QUICK_STORE_2:
     xxemul_x86_fast_store(data, gpr[fast->source], 2u);
     goto finished;
 case XXEMUL_FAST_QUICK_STORE_4:
+quick_store_4:
     data = XXEMUL_FLAT_DATA(emulator, view, xxemul_x86_quick_address(gpr, fast) & address_mask, 4u, 0x44u);
     if (data == NULL) goto stopped;
     if (xxemul_x86_block_holds(block, here, data)) last = fast + 1;
     xxemul_x86_fast_store(data, gpr[fast->source], 4u);
     goto finished;
 case XXEMUL_FAST_QUICK_STORE_8:
+quick_store_8:
     data = XXEMUL_FLAT_DATA(emulator, view, xxemul_x86_quick_address(gpr, fast) & address_mask, 8u, 0x44u);
     if (data == NULL) goto stopped;
     if (xxemul_x86_block_holds(block, here, data)) last = fast + 1;
@@ -458,13 +427,22 @@ case XXEMUL_FAST_QUICK_XOR_LOAD:
     XXEMUL_FAST_PENDING(XXEMUL_PENDING_LOGIC, 0u, 0u, result, size);
     gpr[fast->destination] = result;
     goto finished;
-case XXEMUL_FAST_QUICK_INC:
+case XXEMUL_FAST_QUICK_INC_PAIR:
+case XXEMUL_FAST_QUICK_INC: {
+    const int flags_dead = fast->stack_size != 0u && fast->stack_size < last - fast;
     left = gpr[fast->destination] & xxemul_x86_size_mask[size];
-    right = xxemul_x86_pending_carry(emulator, &pending);
+    if (fast->kind == XXEMUL_FAST_QUICK_INC_PAIR && fast + 1 != last) {
+        ++fast;
+        left = (left + 1u) & xxemul_x86_size_mask[size];
+    }
     result = (left + 1u) & xxemul_x86_size_mask[size];
-    XXEMUL_FAST_PENDING(XXEMUL_PENDING_INC, left, right, result, size);
+    if (!flags_dead) {
+        right = xxemul_x86_pending_carry(emulator, &pending);
+        XXEMUL_FAST_PENDING(XXEMUL_PENDING_INC, left, right, result, size);
+    }
     gpr[fast->destination] = result;
     goto finished;
+}
 case XXEMUL_FAST_QUICK_DEC:
     left = gpr[fast->destination] & xxemul_x86_size_mask[size];
     right = xxemul_x86_pending_carry(emulator, &pending);
@@ -475,15 +453,32 @@ case XXEMUL_FAST_QUICK_DEC:
 case XXEMUL_FAST_QUICK_MOVSX:
     gpr[fast->destination] = xxemul_sign_extend(gpr[fast->source] & xxemul_x86_size_mask[fast->source_size], fast->source_size) & xxemul_x86_size_mask[size];
     goto finished;
+case XXEMUL_FAST_QUICK_MOVSX_WORD_4:
+    address = xxemul_x86_quick_address(gpr, fast);
+    goto quick_movsx_word;
+case XXEMUL_FAST_QUICK_MOVSX_WORD_BASE_4:
+    address = gpr[fast->base] + fast->displacement;
+    goto quick_movsx_word;
+case XXEMUL_FAST_QUICK_MOVSX_WORD_INDEX_4:
+    address = gpr[fast->base] + gpr[fast->index] + fast->displacement;
+quick_movsx_word:
+    data = XXEMUL_FLAT_DATA(emulator, view, address & address_mask, 2u, 0x66u);
+    if (data == NULL) goto stopped;
+    gpr[fast->destination] = (uint32_t)(int32_t)(int16_t)xxemul_x86_fast_load(data, 2u);
+    goto finished;
 case XXEMUL_FAST_QUICK_MOVSX_LOAD:
     data = XXEMUL_FLAT_DATA(emulator, view, xxemul_x86_quick_address(gpr, fast) & address_mask, fast->source_size, 0x66u);
     if (data == NULL) goto stopped;
-    gpr[fast->destination] = xxemul_sign_extend(xxemul_x86_fast_load(data, fast->source_size), fast->source_size) & xxemul_x86_size_mask[size];
+    xxemul_x86_fast_set_register(&gpr[fast->destination], xxemul_sign_extend(xxemul_x86_fast_load(data, fast->source_size), fast->source_size),
+                                 size, 0u, address_mask);
     goto finished;
 case XXEMUL_FAST_QUICK_CALL_LOAD:
     data = XXEMUL_FLAT_DATA(emulator, view, xxemul_x86_quick_address(gpr, fast) & address_mask, width, 0x66u);
     if (data == NULL) goto stopped;
     right = xxemul_x86_fast_load(data, width);
+    goto quick_call;
+case XXEMUL_FAST_QUICK_CALL_REGISTER:
+    right = gpr[fast->source];
     goto quick_call;
 case XXEMUL_FAST_QUICK_CALL:
     right = fast->immediate;
@@ -546,8 +541,11 @@ quick_ret:
     gpr[XXEMUL_X86_RSP] = (address + width + fast->immediate) & address_mask;
     next = xxemul_x86_fast_load(data, width);
     goto finished;
+case XXEMUL_FAST_QUICK_JMP_REGISTER: next = gpr[fast->source] & address_mask; goto finished;
 case XXEMUL_FAST_QUICK_JMP: next = fast->immediate & address_mask; goto finished;
 case XXEMUL_FAST_QUICK_JCC:
-    if (xxemul_x86_pending_condition(emulator, &pending, fast->condition)) next = fast->immediate & address_mask;
+    if (xxemul_x86_pending_condition(emulator, &pending, fast->condition)) goto branch_taken;
     goto finished;
+#include "xxemul_x86_quick_integer.inc"
+
 #undef XXEMUL_FAST_JUMP_NEXT

@@ -20,6 +20,119 @@ static void win_storage_release_native(void *native)
     if (object) object->lpVtbl->Release(object);
 }
 
+typedef struct win_storage_file {
+    ILockBytes *bytes;
+    char path[2048];
+    size_t references;
+    int transacted, delete_on_release;
+} win_storage_file;
+
+/* Lock-bytes storage has no native file handle to enforce exclusive access.
+ * Keep the path reserved until the last guest storage or stream releases it. */
+static int win_storage_journal_busy(const xxemul_windows *process, const char *path, int subtree)
+{
+    for (size_t i = 0u; i < process->storage_count; ++i) {
+        const win_storage_file *file = process->storage_objects[i].file;
+        if (file && (subtree ? win_scratch_inside(file->path, path) : win_scratch_same_path(file->path, path))) return 1;
+    }
+    for (size_t i = 0u; i < WIN_MAX_CHILDREN; ++i)
+        if (process->children[i].active && process->children[i].emulator &&
+            win_storage_journal_busy(process->children[i].emulator->windows, path, subtree)) return 1;
+    return 0;
+}
+
+static void win_storage_file_release(xxemul_windows *process, win_storage_file *file)
+{
+    if (file && !--file->references) {
+        win_scratch *journal = win_scratch_at(process);
+        if (file->delete_on_release && journal && !journal->committed && win_scratch_prepare(process) &&
+            (!win_host_no_reparse(file->path, 0) || !win_host_file_delete(file->path) ||
+             !win_scratch_record(process, file->path, XXEMUL_WINDOWS_SCRATCH_DELETE, NULL)))
+            win_scratch_fail(process, XXEMUL_STATUS_IO_ERROR);
+        file->bytes->lpVtbl->Release(file->bytes);
+        free(file);
+    }
+}
+
+static HRESULT win_storage_file_store(xxemul_windows *process, win_storage_file *file)
+{
+    STATSTG stat = {0};
+    HGLOBAL global;
+    HRESULT result = file->bytes->lpVtbl->Stat(file->bytes, &stat, STATFLAG_NONAME);
+    if (FAILED(result)) return result;
+    if (stat.cbSize.QuadPart > WIN_MAX_IO) return STG_E_MEDIUMFULL;
+    result = GetHGlobalFromILockBytes(file->bytes, &global);
+    if (FAILED(result)) return result;
+    void *bytes = GlobalLock(global);
+    if (!bytes) return E_OUTOFMEMORY;
+    int ok = win_host_no_reparse(file->path, 1) &&
+             win_guest_file_replace(process, file->path, bytes, (size_t)stat.cbSize.QuadPart);
+    GlobalUnlock(global);
+    if (!ok) {
+        win_scratch_fail(process, XXEMUL_STATUS_IO_ERROR);
+        return STG_E_WRITEFAULT;
+    }
+    return S_OK;
+}
+
+/* Native structured storage holds the file exclusively. Use its lock-bytes
+ * interface in journal mode so each published version is a complete file. */
+static HRESULT win_storage_file_open(xxemul_windows *process, const char *path, DWORD mode, int create,
+                                     IStorage **storage, win_storage_file **backing)
+{
+    if ((create || (mode & 3u)) && !win_scratch_prepare(process)) return STG_E_MEDIUMFULL;
+    DWORD attributes = win_host_get_attributes(path);
+    if (attributes != INVALID_FILE_ATTRIBUTES) {
+        if (create && !(mode & STGM_CREATE)) return STG_E_FILEALREADYEXISTS;
+        if ((create || (mode & 3u)) && (attributes & FILE_ATTRIBUTE_READONLY)) return STG_E_ACCESSDENIED;
+    }
+    win_storage_file *file = calloc(1u, sizeof(*file));
+    if (!file) return E_OUTOFMEMORY;
+    file->references = 1u;
+    file->transacted = (mode & STGM_TRANSACTED) != 0;
+    (void)win_copy(file->path, sizeof(file->path), path);
+    HRESULT result = CreateILockBytesOnHGlobal(NULL, TRUE, &file->bytes);
+    if (FAILED(result)) { free(file); return result; }
+    if (!create) {
+        xx_io_device *input = xxemul_host_file_open(path, "rb");
+        if (!input) result = STG_E_FILENOTFOUND;
+        else {
+            int64_t size = xx_io_total_size(input);
+            if (size < 0 || size > WIN_MAX_IO) result = STG_E_MEDIUMFULL;
+            else {
+                ULARGE_INTEGER offset = {0};
+                uint8_t bytes[32768];
+                while (offset.QuadPart < (uint64_t)size && SUCCEEDED(result)) {
+                    uint64_t remaining = (uint64_t)size - offset.QuadPart;
+                    ULONG count = remaining < sizeof(bytes) ? (ULONG)remaining : (ULONG)sizeof(bytes);
+                    ULONG written = 0u;
+                    if (xx_io_read(input, bytes, count) != (int64_t)count) { result = STG_E_READFAULT; break; }
+                    result = file->bytes->lpVtbl->WriteAt(file->bytes, offset, bytes, count, &written);
+                    if (written != count && SUCCEEDED(result)) result = STG_E_WRITEFAULT;
+                    offset.QuadPart += written;
+                }
+            }
+            xx_io_close(input);
+        }
+    }
+    int delete_on_release = (mode & STGM_DELETEONRELEASE) != 0;
+    if (SUCCEEDED(result)) {
+        mode = (mode & ~(DWORD)(0x70u | STGM_DELETEONRELEASE)) | STGM_SHARE_EXCLUSIVE;
+        result = create ? StgCreateDocfileOnILockBytes(file->bytes, mode, 0u, storage) :
+                          StgOpenStorageOnILockBytes(file->bytes, NULL, mode, NULL, 0u, storage);
+    }
+    if (SUCCEEDED(result) && create) result = win_storage_file_store(process, file);
+    if (SUCCEEDED(result)) {
+        file->delete_on_release = delete_on_release;
+        *backing = file;
+    } else {
+        win_storage_release_native(*storage);
+        *storage = NULL;
+        win_storage_file_release(process, file);
+    }
+    return result;
+}
+
 static void win_storage_destroy(xxemul_windows *process)
 {
     for (size_t i = 0u; i < process->storage_count; ++i) {
@@ -27,6 +140,7 @@ static void win_storage_destroy(xxemul_windows *process)
         if (object->memory) win_storage_memory_release(process, object->memory);
         else win_storage_release_native(object->native);
         free(object->guest_name);
+        win_storage_file_release(process, object->file);
     }
     free(process->storage_objects);
 }
@@ -42,7 +156,7 @@ static win_storage_object *win_storage_at(xxemul_windows *process, uint64_t addr
 
 /* A host stream or storage is retained only inside the guest process. */
 static HRESULT win_storage_publish_object(xxemul_windows *process, void *native, int stream, uint64_t output,
-                                          WCHAR *guest_name, win_storage_memory *memory, uint64_t position)
+                                          WCHAR *guest_name, win_storage_file *file, win_storage_memory *memory, uint64_t position)
 {
     uint8_t width = win_word_size(process->emulator);
     size_t i, methods = stream ? sizeof(win_stream_abi) : sizeof(win_storage_abi);
@@ -68,9 +182,10 @@ static HRESULT win_storage_publish_object(xxemul_windows *process, void *native,
     for (size_t j = 0u; j < methods; ++j)
         if (!win_store(process, vtable + j * width, width, thunks + j * WIN_THUNK_STRIDE)) goto fail;
     if (!win_store(process, address, width, vtable) || !win_store(process, output, width, address)) goto fail;
-    process->storage_objects[i] = (win_storage_object){.native = native, .guest_name = guest_name, .memory = memory,
+    process->storage_objects[i] = (win_storage_object){.native = native, .guest_name = guest_name, .file = file, .memory = memory,
         .address = address, .position = position, .references = 1u, .stream = stream};
     if (memory) ++memory->references;
+    if (file) ++file->references;
     if (i == process->storage_count) ++process->storage_count;
     return S_OK;
 
@@ -81,14 +196,14 @@ fail:
     return error;
 }
 
-static HRESULT win_storage_publish(xxemul_windows *process, void *native, int stream, uint64_t output)
+static HRESULT win_storage_publish(xxemul_windows *process, void *native, int stream, uint64_t output, win_storage_file *file)
 {
-    return win_storage_publish_object(process, native, stream, output, NULL, NULL, 0u);
+    return win_storage_publish_object(process, native, stream, output, NULL, file, NULL, 0u);
 }
 
 static HRESULT win_storage_publish_memory(xxemul_windows *process, win_storage_memory *memory, uint64_t position, uint64_t output)
 {
-    return win_storage_publish_object(process, NULL, 1, output, NULL, memory, position);
+    return win_storage_publish_object(process, NULL, 1, output, NULL, NULL, memory, position);
 }
 
 static HRESULT win_storage_get_global(xxemul_windows *process, const uint64_t *args)
@@ -100,26 +215,49 @@ static HRESULT win_storage_get_global(xxemul_windows *process, const uint64_t *a
     return win_store(process, args[1], width, object->memory->handle) ? S_OK : E_INVALIDARG;
 }
 
+static int win_storage_name(xxemul_windows *process, uint64_t address, WCHAR *name, size_t capacity);
+
 static HRESULT win_storage_file_call(xxemul_windows *process, const uint64_t *args, int create)
 {
     char guest[1024], path[2048];
-    WCHAR native_path[2048];
+    WCHAR native_path[MAX_PATH], guest_path[1024];
     IStorage *storage = NULL;
     uint8_t width = win_word_size(process->emulator);
     uint64_t output = args[create ? 3u : 5u];
     if (!win_memory_span(process, output, width) || !win_store(process, output, width, 0u)) return STG_E_INVALIDPOINTER;
     if (process->emulator->arch != XXEMUL_ARCH_X86 || !args[0]) return E_NOTIMPL;
     if (!create && (args[1] || args[3])) return E_NOTIMPL;
-    if (!win_guest_string(process, args[0], guest, sizeof(guest), 1)) return STG_E_INVALIDNAME;
+    if (win_guest_path_text(process, args[0], guest, sizeof(guest), 1) != WIN_PATH_OK) return STG_E_INVALIDNAME;
     if (!win_guest_path(process, guest, path, sizeof(path)) || win_equal(path, process->program_path)) return STG_E_ACCESSDENIED;
-    if (!MultiByteToWideChar(CP_ACP, 0, path, -1, native_path, (int)(sizeof(native_path) / sizeof(*native_path)))) return STG_E_INVALIDNAME;
-    size_t length = strlen(guest) + 1u;
+    if (!win_storage_name(process, args[0], guest_path, sizeof(guest_path) / sizeof(*guest_path))) return STG_E_INVALIDNAME;
+    size_t length = wcslen(guest_path) + 1u;
     WCHAR *guest_name = (WCHAR *)malloc(length * sizeof(*guest_name));
     if (!guest_name) return E_OUTOFMEMORY;
-    for (size_t i = 0u; i < length; ++i) guest_name[i] = (unsigned char)guest[i];
-    HRESULT result = create ? StgCreateDocfile(native_path, (DWORD)args[1], (DWORD)args[2], &storage) :
-                              StgOpenStorage(native_path, NULL, (DWORD)args[2], NULL, (DWORD)args[4], &storage);
-    if (SUCCEEDED(result)) return win_storage_publish_object(process, storage, 0, output, guest_name, NULL, 0u);
+    memcpy(guest_name, guest_path, length * sizeof(*guest_name));
+    if (win_scratch_at(process)) {
+        DWORD mode = (DWORD)args[create ? 1u : 2u];
+        if ((!create && (mode & STGM_DELETEONRELEASE)) || (create ? args[2] : args[4])) {
+            free(guest_name);
+            return STG_E_INVALIDFLAG;
+        }
+        win_storage_file *backing = NULL;
+        HRESULT status = win_storage_file_open(process, path, mode, create, &storage, &backing);
+        if (SUCCEEDED(status)) {
+            status = win_storage_publish_object(process, storage, 0, output, guest_name, backing, NULL, 0u);
+            win_storage_file_release(process, backing);
+            if (FAILED(status) && create) win_scratch_fail(process, XXEMUL_STATUS_IO_ERROR);
+        } else free(guest_name);
+        return status;
+    }
+    WCHAR *native = win_host_native(path, native_path, MAX_PATH);
+    if (!native) {
+        free(guest_name);
+        return STG_E_INVALIDNAME;
+    }
+    HRESULT result = create ? StgCreateDocfile(native, (DWORD)args[1], (DWORD)args[2], &storage) :
+                              StgOpenStorage(native, NULL, (DWORD)args[2], NULL, (DWORD)args[4], &storage);
+    win_host_native_free(native, native_path);
+    if (SUCCEEDED(result)) return win_storage_publish_object(process, storage, 0, output, guest_name, NULL, NULL, 0u);
     free(guest_name);
     return result;
 }
@@ -170,8 +308,9 @@ fail:
 #include "xxemul_windows_storage_stream.inc"
 #include "xxemul_windows_storage_memory.inc"
 
-static HRESULT win_storage_open_child(xxemul_windows *process, IStorage *storage, unsigned method, const uint64_t *args)
+static HRESULT win_storage_open_child(xxemul_windows *process, win_storage_object *object, unsigned method, const uint64_t *args)
 {
+    IStorage *storage = (IStorage *)object->native;
     WCHAR name[1024];
     uint64_t output = args[method == 6u ? 6u : 5u];
     uint8_t width = win_word_size(process->emulator);
@@ -183,20 +322,20 @@ static HRESULT win_storage_open_child(xxemul_windows *process, IStorage *storage
         if (method == 3u) result = storage->lpVtbl->CreateStream(storage, name, (DWORD)args[2], (DWORD)args[3], (DWORD)args[4], &child);
         else if (args[2]) return STG_E_INVALIDPARAMETER;
         else result = storage->lpVtbl->OpenStream(storage, name, NULL, (DWORD)args[3], (DWORD)args[4], &child);
-        return FAILED(result) ? result : win_storage_publish(process, child, 1, output);
+        return FAILED(result) ? result : win_storage_publish(process, child, 1, output, object->file);
     }
     IStorage *child = NULL;
     HRESULT result;
     if (method == 5u) result = storage->lpVtbl->CreateStorage(storage, name, (DWORD)args[2], (DWORD)args[3], (DWORD)args[4], &child);
     else if (args[2] || args[4]) return E_NOTIMPL;
     else result = storage->lpVtbl->OpenStorage(storage, name, NULL, (DWORD)args[3], NULL, (DWORD)args[5], &child);
-    return FAILED(result) ? result : win_storage_publish(process, child, 0, output);
+    return FAILED(result) ? result : win_storage_publish(process, child, 0, output, object->file);
 }
 
 static HRESULT win_storage_call(xxemul_windows *process, win_storage_object *object, unsigned method, const uint64_t *args)
 {
     IStorage *storage = (IStorage *)object->native;
-    if (method >= 3u && method <= 6u) return win_storage_open_child(process, storage, method, args);
+    if (method >= 3u && method <= 6u) return win_storage_open_child(process, object, method, args);
     switch (method) {
     case 7u: {
         win_storage_object *other = win_storage_at(process, args[4], 0);
@@ -260,13 +399,28 @@ static uint32_t win_storage_interface(xxemul_windows *process, win_storage_objec
         if (object->memory) win_storage_memory_release(process, object->memory);
         else win_storage_release_native(object->native);
         free(object->guest_name);
+        win_storage_file_release(process, object->file);
         win_find_allocation(process, object->address)->active = 0u;
         memset(object, 0, sizeof(*object));
         return 0u;
     }
     if (object->memory) return (uint32_t)win_storage_memory_call(process, object, method, args);
-    return (uint32_t)(object->stream ? win_storage_stream_call(process, (IStream *)object->native, method, args) :
-                                            win_storage_call(process, object, method, args));
+    win_storage_file *file = object->file;
+    int stream = object->stream;
+    if (file && !stream && method == 7u) {
+        win_storage_object *destination = win_storage_at(process, args[4], 0);
+        file = destination ? destination->file : NULL;
+    }
+    int mutating = stream ? method == 4u || method == 6u || method == 8u :
+                            method == 3u || method == 5u || method == 7u || method == 9u ||
+                            method == 12u || method == 13u || method == 15u || method == 16u;
+    if (file && mutating && (!win_scratch_at(process) || !win_scratch_prepare(process))) return (uint32_t)STG_E_MEDIUMFULL;
+    int publish = file && mutating && (!file->transacted || (!stream && method == 9u && object->guest_name));
+    HRESULT status = stream ? win_storage_stream_call(process, object, method, args) : win_storage_call(process, object, method, args);
+    if (publish && SUCCEEDED(status)) status = win_storage_file_store(process, file);
+    if (file && mutating && (status == E_OUTOFMEMORY || status == STG_E_WRITEFAULT || status == STG_E_MEDIUMFULL))
+        win_scratch_fail(process, XXEMUL_STATUS_IO_ERROR);
+    return (uint32_t)status;
 }
 
 static int win_storage_try_step(xxemul_windows *process, uint64_t ip, xxemul_step_info *info, xxemul_status *status)

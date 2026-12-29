@@ -1239,12 +1239,33 @@ static xxemul_status xxemul_bios_xms(xxemul *emulator)
             xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 1u);
             return XXEMUL_STATUS_OK;
         }
+        case 0x0fu: { /* reallocate EMB DX to BX KB */
+            uint16_t h = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RDX];
+            uint32_t kb = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RBX], old;
+            uint8_t *mem, error = 0u;
+            if (kb == 0u) kb = 1u;
+            if (h == 0u || h >= XXEMUL_XMS_HANDLES || !xms->handle[h].used) error = 0xa2u;
+            else if (xms->handle[h].lock) error = 0xabu;
+            else if (kb > xms->handle[h].size_kb + xxemul_xms_free_kb(xms)) error = 0xa0u;
+            else if ((mem = (uint8_t *)realloc(xms->handle[h].mem, (size_t)kb * 1024u)) == NULL) error = 0xa0u;
+            else {
+                old = xms->handle[h].size_kb;
+                if (kb > old) memset(mem + (size_t)old * 1024u, 0, (size_t)(kb - old) * 1024u);
+                xms->handle[h].mem = mem;
+                xms->handle[h].size_kb = kb;
+            }
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, error ? 0u : 1u);
+            if (error) xxemul_bios_set_bl(emulator, error);
+            return XXEMUL_STATUS_OK;
+        }
         case 0x10u: case 0x11u: /* request / release UMB: no UMBs modelled */
             xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 0u);
             xxemul_bios_set_bl(emulator, 0xb1u); /* no UMBs available */
             return XXEMUL_STATUS_OK;
         default:
-            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 1u); /* Report success for unmodelled XMS calls. */
+            /* Let callers fall back to supported XMS functions. */
+            xxemul_x86_set_reg16(emulator, XXEMUL_X86_RAX, 0u);
+            xxemul_bios_set_bl(emulator, 0x80u);
             return XXEMUL_STATUS_OK;
     }
 }

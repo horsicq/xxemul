@@ -211,11 +211,14 @@ static const char *sniff_format(const char *path)
         if (got >= 0x40) {
             uint32_t off = rd_u32(head + 0x3c);
             if (off >= 4u) {
-                uint8_t sig[26];
+                uint8_t sig[0x78];
                 if (fseek(f, (long)off, SEEK_SET) == 0) {
                     size_t sg = fread(sig, 1, sizeof(sig), f);
                     if (sg >= 2 && sig[0] == 'N' && sig[1] == 'E') result = "ne";
-                    else if (sg >= 2 && sig[0] == 'L' && (sig[1] == 'X' || sig[1] == 'E')) result = "lx";
+                    else if (sg >= 2 && sig[0] == 'L' && (sig[1] == 'X' || sig[1] == 'E'))
+                        /* An OS/2 program always imports its system calls; one without any
+                         * import module is run by the DOS extender in its stub. */
+                        result = sg == sizeof(sig) && rd_u32(sig + 0x74) == 0u ? "mz" : "lx";
                     else if (sg >= 26 && !memcmp(sig, "PE\0\0", 4) && sig[24] == 0x0b)
                         result = (sig[25] == 2) ? "pe64" : "pe32";
                 }

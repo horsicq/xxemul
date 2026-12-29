@@ -6,10 +6,10 @@ enum { WIN_PICKER_ROWS = 13, WIN_PICKER_FILTERS = 12, WIN_PICKER_COLS = 76, WIN_
 
 typedef struct win_file_picker {
     uint64_t record; /* OPENFILENAME */
-    char directory[1024], name[512], extension[16];
-    char labels[WIN_PICKER_FILTERS][64], patterns[WIN_PICKER_FILTERS][128];
+    char directory[1024], name[1024], extension[64];
+    char labels[WIN_PICKER_FILTERS][256], patterns[WIN_PICKER_FILTERS][1024];
     const char *note;
-    win_find_state list; /* 320-byte WIN32_FIND_DATAA records */
+    win_find_state list;
     size_t selected, top;
     unsigned filters, filter;
     uint8_t wide, save, done;
@@ -25,12 +25,12 @@ static void win_file_picker_destroy(win_message_box *box)
 
 static const char *win_picker_name(const win_file_picker *picker, size_t index)
 {
-    return (const char *)picker->list.records + index * 320u + 44u;
+    return picker->list.records[index].name;
 }
 
 static int win_picker_folder(const win_file_picker *picker, size_t index)
 {
-    return (win_le32(picker->list.records + index * 320u) & 0x10u) != 0;
+    return (win_le32(picker->list.records[index].metadata) & 0x10u) != 0;
 }
 
 /* "C:\" and "\" are the only roots; every other directory has no trailing separator. */
@@ -49,7 +49,7 @@ static int win_picker_collect(xxemul_windows *p, const char *directory, const ch
         if (*at == '\\') *at = '/';
     struct xxemul_fat *image = win_drive_image(p, guest, &relative);
     if (image) return win_find_collect_fat(p, image, relative, pattern, state);
-    return win_guest_path(p, guest, host, sizeof(host)) && win_find_collect(p, host, pattern, state);
+    return win_guest_path(p, guest, host, sizeof(host)) && win_find_collect(p, host, pattern, state, 0);
 }
 
 /* As above, but an existing directory without a match is an empty list, not an error. */
@@ -62,7 +62,7 @@ static int win_picker_list(xxemul_windows *p, const char *directory, const char 
 /* A filter is a list of patterns such as "*.exe;*.dll". */
 static int win_picker_matches(const char *patterns, const char *name)
 {
-    char pattern[128];
+    char pattern[1024];
     while (*patterns) {
         size_t length = strcspn(patterns, ";");
         while (length && *patterns == ' ') ++patterns, --length;
@@ -81,18 +81,18 @@ static int win_picker_matches(const char *patterns, const char *name)
 static int win_picker_open_directory(xxemul_windows *p, win_file_picker *picker, const char *directory)
 {
     win_find_state all = {0}, list = {0};
-    uint8_t parent[320] = {0};
+    win_find_record parent = {0};
     int ok = win_picker_list(p, directory, "*", &all);
     if (ok && !win_picker_root(directory)) {
-        win_put32(parent, 0x10u);
-        memcpy(parent + 44u, "..", 3u);
-        ok = win_find_add(p, &list, parent);
+        win_put32(parent.metadata, 0x10u);
+        memcpy(parent.name, "..", 3u);
+        ok = win_find_add(p, &list, &parent);
     }
     for (int files = 0; ok && files < 2; ++files) {
         for (size_t i = 0; ok && i < all.count; ++i) {
-            const uint8_t *record = all.records + i * 320u;
-            int folder = (win_le32(record) & 0x10u) != 0;
-            if (folder == files || (files && picker->filters && !win_picker_matches(picker->patterns[picker->filter], (const char *)record + 44u))) continue;
+            const win_find_record *record = &all.records[i];
+            int folder = (win_le32(record->metadata) & 0x10u) != 0;
+            if (folder == files || (files && picker->filters && !win_picker_matches(picker->patterns[picker->filter], record->name))) continue;
             ok = win_find_add(p, &list, record);
         }
     }
@@ -120,14 +120,9 @@ static void win_picker_select(win_file_picker *picker, size_t index)
     picker->note = NULL;
 }
 
-static int win_picker_store_text(xxemul_windows *p, uint64_t address, const char *text, int wide)
+static size_t win_picker_units(const char *text, int wide)
 {
-    for (size_t i = 0;; ++i) {
-        uint16_t ch = (uint8_t)text[i];
-        if (wide && ch >= 0x80u && ch < 0xa0u) ch = win_cp1252_upper[ch - 0x80u];
-        if (!win_store(p, address + i * (wide ? 2u : 1u), wide ? 2u : 1u, ch)) return 0;
-        if (!text[i]) return 1;
-    }
+    return wide ? win_path_to_utf16(text, NULL, 0u) : win_path_to_ansi(text, NULL, 0u);
 }
 
 /* Store the chosen path; a buffer that is too small fails the call as FNERR_BUFFERTOOSMALL. */
@@ -138,20 +133,27 @@ static void win_picker_finish(xxemul_windows *p, win_file_picker *picker, const 
     const uint64_t record = picker->record;
     uint64_t file = 0, capacity = 0, title = 0, title_capacity = 0;
     const char *slash = strrchr(path, '\\'), *base = slash ? slash + 1 : path, *dot = strrchr(base, '.');
+    size_t units = win_picker_units(path, picker->wide);
+    size_t title_units = win_picker_units(base, picker->wide);
+    size_t extension_units = dot ? win_picker_units(dot + 1, picker->wide) : 0u;
     if (!win_load(p, record + (big ? 48u : 28u), width, &file) || !win_load(p, record + (big ? 56u : 32u), 4u, &capacity) ||
         !win_load(p, record + (big ? 64u : 36u), width, &title) || !win_load(p, record + (big ? 72u : 40u), 4u, &title_capacity)) {
         p->dialog_error = 0xffffu;
         return;
     }
-    if (file && strlen(path) >= capacity) {
-        p->dialog_error = 0x3003u;
-        if (capacity * (picker->wide ? 2u : 1u) >= 2u) (void)win_store(p, file, 2u, strlen(path) + 1u);
+    if (units == SIZE_MAX || title_units == SIZE_MAX || extension_units == SIZE_MAX) {
+        p->dialog_error = 0xffffu;
         return;
     }
-    if ((file && !win_picker_store_text(p, file, path, picker->wide)) ||
-        (title && strlen(base) < title_capacity && !win_picker_store_text(p, title, base, picker->wide)) ||
-        !win_store(p, record + (big ? 100u : 56u), 2u, (uint64_t)(base - path)) ||
-        !win_store(p, record + (big ? 102u : 58u), 2u, dot ? (uint64_t)(dot + 1 - path) : 0u) ||
+    if (file && units >= capacity) {
+        p->dialog_error = 0x3003u;
+        if (capacity * (picker->wide ? 2u : 1u) >= 2u) (void)win_store(p, file, 2u, units + 1u);
+        return;
+    }
+    if ((file && !win_write_path(p, file, path, (size_t)capacity, picker->wide)) ||
+        (title && title_units < title_capacity && !win_write_path(p, title, base, (size_t)title_capacity, picker->wide)) ||
+        !win_store(p, record + (big ? 100u : 56u), 2u, units - title_units) ||
+        !win_store(p, record + (big ? 102u : 58u), 2u, dot ? units - extension_units : 0u) ||
         !win_store(p, record + (big ? 44u : 24u), 4u, picker->filters ? picker->filter + 1u : 0u)) {
         p->dialog_error = 0xffffu;
         return;
@@ -164,7 +166,7 @@ static void win_picker_finish(xxemul_windows *p, win_file_picker *picker, const 
 static int win_file_picker_accept(xxemul_windows *p, win_message_box *box)
 {
     win_file_picker *picker = box->picker;
-    char path[1600], folder[1600], *slash;
+    char path[2048], folder[2048], *slash;
     win_find_state found = {0};
     picker->note = NULL;
     if (!picker->name[0]) return 0;
@@ -234,10 +236,15 @@ static int win_file_picker_input(xxemul_windows *p, win_message_box *box, const 
     if (!root) return 0;
     if (event->type == XXEMUL_INPUT_TEXT) {
         size_t length = strlen(picker->name);
-        if (event->codepoint >= 32u && event->codepoint < 127u && length + 1u < sizeof(picker->name)) {
-            picker->name[length] = (char)event->codepoint;
-            picker->name[length + 1u] = 0;
-            picker->note = NULL;
+        uint32_t scalar = event->codepoint;
+        if (scalar >= 32u && scalar != 127u && scalar <= 0x10ffffu && (scalar < 0xd800u || scalar > 0xdfffu)) {
+            uint8_t bytes[4];
+            size_t byte_count = win_encode_utf8(scalar, bytes);
+            if (byte_count < sizeof(picker->name) - length) {
+                memcpy(picker->name + length, bytes, byte_count);
+                picker->name[length + byte_count] = 0;
+                picker->note = NULL;
+            }
         }
         return 1;
     }
@@ -271,7 +278,10 @@ static int win_file_picker_input(xxemul_windows *p, win_message_box *box, const 
         return 1;
     case 0x2a: { /* Backspace */
         size_t length = strlen(picker->name);
-        if (length) picker->name[length - 1u] = 0;
+        if (length) {
+            do { --length; } while (length && ((uint8_t)picker->name[length] & 0xc0u) == 0x80u);
+            picker->name[length] = 0;
+        }
         return 1;
     }
     case 0x4a: win_picker_select(picker, 0); return 1;
@@ -290,14 +300,21 @@ static void win_picker_line(uint8_t *cells, int x, int y, int width, const char 
 {
     int column = 0;
     win_message_fill(cells, x, y, width, 1, color);
-    for (int part = 0; part < 2; ++part)
-        for (const char *at = part ? text : label; *at && column < width; ++at)
-            win_message_put(cells, x + column++, y, *at >= 32 && *at < 127 ? (uint8_t)*at : '?', color);
+    for (int part = 0; part < 2; ++part) {
+        const char *at = part ? text : label;
+        while (*at && column < width) {
+            uint32_t scalar;
+            size_t length;
+            if (!win_utf8_scalar((const uint8_t *)at, 4u, &scalar, &length)) scalar = '?', length = 1u;
+            win_message_put(cells, x + column++, y, scalar >= 32u && scalar < 127u ? (uint8_t)scalar : '?', color);
+            at += length;
+        }
+    }
 }
 
 static void win_file_picker_paint(const win_file_picker *picker, uint8_t *cells, int x, int y)
 {
-    char text[600];
+    char text[1284];
     const int width = WIN_PICKER_COLS - 2;
     win_picker_line(cells, x + 1, y + 1, width, "Folder: ", picker->directory, 0x70u);
     for (int row = 0; row < WIN_PICKER_ROWS; ++row) {
@@ -316,11 +333,15 @@ static void win_file_picker_paint(const win_file_picker *picker, uint8_t *cells,
     if (picker->note) win_picker_line(cells, x + 1, y + 19, width, "", picker->note, 0x74u);
 }
 
-static int win_picker_text(xxemul_windows *p, uint64_t record, unsigned offset, char *out, size_t capacity, int wide)
+static win_path_read win_picker_text(xxemul_windows *p, uint64_t record, unsigned offset, char *out, size_t capacity, int wide)
 {
     uint64_t address = 0;
     out[0] = 0;
-    return win_load(p, record + offset, win_word_size(p->emulator), &address) && (!address || win_guest_text(p, address, out, capacity, wide));
+    if (!win_load(p, record + offset, win_word_size(p->emulator), &address)) return WIN_PATH_BAD_POINTER;
+    if (!address) return WIN_PATH_OK;
+    win_path_read read = win_guest_path_text(p, address, out, capacity, wide);
+    if (read != WIN_PATH_OK) out[0] = 0;
+    return read;
 }
 
 static void win_picker_filters(xxemul_windows *p, win_file_picker *picker, uint64_t address)
@@ -330,13 +351,15 @@ static void win_picker_filters(xxemul_windows *p, win_file_picker *picker, uint6
         for (int part = 0; part < 2; ++part) {
             char *out = part ? picker->patterns[picker->filters] : picker->labels[picker->filters];
             const size_t capacity = part ? sizeof(picker->patterns[0]) : sizeof(picker->labels[0]);
-            for (size_t i = 0;; ++i, address += unit) {
-                uint64_t ch;
-                if (i > 1024u || !win_load(p, address, unit, &ch)) return;
-                if (i < capacity) out[i] = i + 1u == capacity || ch > 255u ? (ch ? (i + 1u == capacity ? 0 : '?') : 0) : (char)ch;
-                if (!ch) break;
+            uint64_t start = address, ch;
+            do {
+                if (address - start > 1024u * unit || !win_load(p, address, unit, &ch)) return;
+                address += unit;
+            } while (ch);
+            if (win_guest_path_text(p, start, out, capacity, picker->wide) != WIN_PATH_OK) {
+                out[0] = 0;
+                return;
             }
-            address += unit;
             if (!part && !out[0]) return; /* the list ends with an empty string */
         }
         ++picker->filters;
@@ -349,7 +372,7 @@ static xxemul_status win_file_picker_begin(xxemul_windows *p, uint64_t record, i
     const uint8_t width = win_word_size(p->emulator);
     const unsigned big = width == 8u;
     uint64_t owner = 0, filter = 0, index = 0, structure = 0;
-    char title[256], directory[1024], name[512];
+    char title[256], directory[1024], name[1024];
     p->dialog_error = 0;
     if (!record || !win_load(p, record, 4u, &structure) || !win_load(p, record + width, width, &owner) ||
         !win_load(p, record + (big ? 24u : 12u), width, &filter) || !win_load(p, record + (big ? 44u : 24u), 4u, &index))
@@ -359,9 +382,14 @@ static xxemul_status win_file_picker_begin(xxemul_windows *p, uint64_t record, i
         return XXEMUL_STATUS_OK;
     }
     if (!p->device_enabled) return XXEMUL_STATUS_OK; /* without a display the dialog is cancelled */
-    if (!win_picker_text(p, record, big ? 88u : 48u, title, sizeof(title), wide) ||
-        !win_picker_text(p, record, big ? 80u : 44u, directory, sizeof(directory), wide) ||
-        !win_picker_text(p, record, big ? 48u : 28u, name, sizeof(name), wide)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    win_path_read read = win_picker_text(p, record, big ? 88u : 48u, title, sizeof(title), wide);
+    if (read == WIN_PATH_OK) read = win_picker_text(p, record, big ? 80u : 44u, directory, sizeof(directory), wide);
+    if (read == WIN_PATH_OK) read = win_picker_text(p, record, big ? 48u : 28u, name, sizeof(name), wide);
+    if (read == WIN_PATH_BAD_POINTER) return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (read != WIN_PATH_OK) {
+        p->dialog_error = read == WIN_PATH_TOO_LONG ? 0x3003u : 0x3002u;
+        return XXEMUL_STATUS_OK;
+    }
     win_file_picker *picker = calloc(1u, sizeof(*picker));
     if (!picker) {
         p->dialog_error = 2u;
@@ -383,7 +411,7 @@ static xxemul_status win_file_picker_begin(xxemul_windows *p, uint64_t record, i
     size_t length = strlen(directory);
     if (length > 1u && directory[length - 1u] == '\\' && !win_picker_root(directory)) directory[length - 1u] = 0;
     if (!(slash && win_picker_open_directory(p, picker, name)) && !(directory[0] && win_picker_open_directory(p, picker, directory)) &&
-        !win_picker_open_directory(p, picker, p->working_directory) && !win_picker_open_directory(p, picker, "C:\\")) {
+        !win_picker_open_directory(p, picker, p->guest_directory) && !win_picker_open_directory(p, picker, "C:\\")) {
         free(picker);
         p->dialog_error = 2u; /* CDERR_INITIALIZATION */
         return XXEMUL_STATUS_OK;

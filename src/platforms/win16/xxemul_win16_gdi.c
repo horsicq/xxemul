@@ -1,11 +1,14 @@
 /* SPDX-License-Identifier: MIT */
 #include "xxemul_win16_gdi.h"
 #include "xxemul_win16_dialogs.h"
+#include "xxemul_win16_messages.h"
 #include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
 
 enum {
+    WM_PAINT = 0x000f,
+    WM_ERASEBKGND = 0x0014,
     FIRST_DC_HANDLE = 0x0700,
     FIRST_BITMAP_HANDLE = 0x0800,
     STOCK_MONO_BITMAP = FIRST_BITMAP_HANDLE - 1,
@@ -100,7 +103,7 @@ enum {
 struct win16_invalid_window {
     uint16_t handle;
     int32_t rect[4];
-    int erase;
+    int erase, sent;
     struct win16_invalid_window *next;
 };
 
@@ -1683,20 +1686,14 @@ static uint16_t draw_line(xxemul_win16 *process, win16_dc *dc, int16_t end_x, in
     return 1u;
 }
 
-xxemul_status win16_draw_user_rect(xxemul_win16 *process, uint16_t handle, uint32_t address,
-                                  uint16_t brush, int focus, uint32_t *value)
+/* Fills a rectangle given in DC pixels, or inverts its dotted frame for the focus. */
+static xxemul_status fill_dc_rect(xxemul_win16 *process, const win16_dc *dc, const int32_t rect[4],
+                                  uint32_t color, int focus, uint32_t *value)
 {
-    const win16_dc *dc = get_dc_slot(process, handle);
     struct win16_blit_surface target = {0};
     if (!live_dc(process, dc) || !blit_surface(process, dc, &target) || (focus && target.dib)) return XXEMUL_STATUS_OK;
     int32_t width = target.width, height = target.height, origin_y = target.origin_y;
-    const uint8_t *rect = win16_guest_pointer(process, address, 8u, 0);
-    if (!rect) return XXEMUL_STATUS_ADDRESS_FAULT;
-    uint32_t color = focus ? 0u : brush_argb(process, dc, brush);
-    if (!focus && !color && brush != STOCK_NULL_BRUSH) return XXEMUL_STATUS_OK;
-
-    int32_t left = (int16_t)win16_u16(rect), top = (int16_t)win16_u16(rect + 2u) + origin_y;
-    int32_t right = (int16_t)win16_u16(rect + 4u), bottom = (int16_t)win16_u16(rect + 6u) + origin_y;
+    int32_t left = rect[0], top = rect[1] + origin_y, right = rect[2], bottom = rect[3] + origin_y;
     int32_t x0 = left > 0 ? left : 0, y0 = top > origin_y ? top : origin_y;
     int32_t x1 = right < width ? right : width, y1 = bottom < height ? bottom : height;
     clip_dc_bounds(dc, 0, -origin_y, &x0, &y0, &x1, &y1);
@@ -1726,6 +1723,20 @@ xxemul_status win16_draw_user_rect(xxemul_win16 *process, uint16_t handle, uint3
         }
     }
     return XXEMUL_STATUS_OK;
+}
+
+xxemul_status win16_draw_user_rect(xxemul_win16 *process, uint16_t handle, uint32_t address,
+                                  uint16_t brush, int focus, uint32_t *value)
+{
+    const win16_dc *dc = get_dc_slot(process, handle);
+    if (!live_dc(process, dc)) return XXEMUL_STATUS_OK;
+    const uint8_t *guest = win16_guest_pointer(process, address, 8u, 0);
+    if (!guest) return XXEMUL_STATUS_ADDRESS_FAULT;
+    uint32_t color = focus ? 0u : brush_argb(process, dc, brush);
+    if (!focus && !color && brush != STOCK_NULL_BRUSH) return XXEMUL_STATUS_OK;
+    const int32_t rect[4] = {(int16_t)win16_u16(guest), (int16_t)win16_u16(guest + 2u),
+                             (int16_t)win16_u16(guest + 4u), (int16_t)win16_u16(guest + 6u)};
+    return fill_dc_rect(process, dc, rect, color, focus, value);
 }
 
 static uint32_t surface_mask(const struct win16_blit_surface *surface)
@@ -2413,10 +2424,103 @@ xxemul_status win16_get_update_rect(xxemul_win16 *process, uint16_t window, uint
     return XXEMUL_STATUS_OK;
 }
 
+int win16_window_invalid(xxemul_win16 *process, uint16_t window)
+{
+    return *find_invalid_window(process, window) != NULL;
+}
+
+int win16_receive_paint(xxemul_win16 *process, const win16_message_filter *filter, int remove, uint32_t time,
+                        win16_message *message)
+{
+    for (struct win16_invalid_window *entry = process->invalid_windows; entry; entry = entry->next) {
+        *message = (win16_message){.hwnd = entry->handle, .id = WM_PAINT, .time = time,
+                                   .x = process->pointer_x, .y = process->pointer_y};
+        if (entry->sent || !win16_message_matches(filter, message) || !win16_window_paints(process, entry->handle)) continue;
+        if (remove) entry->sent = 1;
+        return 1;
+    }
+    return 0;
+}
+
+void win16_repeat_paints(xxemul_win16 *process)
+{
+    for (struct win16_invalid_window *entry = process->invalid_windows; entry; entry = entry->next) entry->sent = 0;
+}
+
+/* Undrawn pixels already show the class background, so only a window with a canvas needs the fill. */
+int win16_erase_background(xxemul_win16 *process, uint16_t window, uint16_t dc_handle, uint32_t color)
+{
+    if (!color) return 0;
+    int32_t client[4], bounds[4];
+    if (!win16_resource_window_rect(process, window, 0, client) || !win16_resource_window_rect(process, window, 1, bounds)) return 1;
+    const win16_dc *dc = get_dc_slot(process, dc_handle);
+    if (dc && live_dc(process, dc) && dc->window != window) {
+        uint32_t drawn = 0u;
+        (void)fill_dc_rect(process, dc, client, color, 0, &drawn);
+        return drawn != 0u;
+    }
+    struct win16_window_pixels *surface = *window_pixels_link(process, window);
+    if (!surface || surface->window != window) return 1;
+    const struct win16_invalid_window *entry = dc && dc->painting ? *find_invalid_window(process, window) : NULL;
+    const int32_t *rect = entry ? entry->rect : client;
+    int32_t caption = bounds[3] - bounds[1] - client[3];
+    int32_t x1 = minimum(minimum(rect[2], client[2]), (int32_t)surface->width);
+    int32_t y1 = minimum(minimum(rect[3], client[3]) + caption, (int32_t)surface->height);
+    for (int32_t y = maximum(rect[1], 0) + caption; y < y1; ++y)
+        for (int32_t x = maximum(rect[0], 0); x < x1; ++x) surface->pixels[(size_t)y * surface->width + (size_t)x] = color;
+    return 1;
+}
+
+/* Opens the paint DC and lets the window erase itself. The mark is cleared first: a nested paint must not erase again.
+ * *callback set: the same API comes back here after the window procedure. */
+static xxemul_status open_paint(xxemul_win16 *process, uint16_t window, uint16_t *handle, int *not_erased, int *callback)
+{
+    uint32_t erased = 0u;
+    *handle = 0u;
+    *not_erased = 0;
+    if (win16_finish_erase(process, &erased, handle)) {
+        const win16_dc *dc = get_dc_slot(process, *handle);
+        if (!live_dc(process, dc) || dc->window != window) *handle = 0u; /* the window was destroyed */
+        *not_erased = !(uint16_t)erased;
+        return XXEMUL_STATUS_OK;
+    }
+    if (!window || !valid_window(process, window)) return XXEMUL_STATUS_OK;
+    *handle = allocate_dc(process, window);
+    if (!*handle) return XXEMUL_STATUS_OK;
+    get_dc_slot(process, *handle)->painting = 1u;
+    struct win16_invalid_window *entry = *find_invalid_window(process, window);
+    if (!entry || !entry->erase) return XXEMUL_STATUS_OK;
+    if (win16_window_has_procedure(process, window)) {
+        entry->erase = 0;
+        xxemul_status status = win16_send_erase(process, window, *handle, &erased, callback);
+        if (status != XXEMUL_STATUS_OK || *callback) return status;
+    }
+    *not_erased = !(uint16_t)erased;
+    return XXEMUL_STATUS_OK;
+}
+
+/* DefWindowProc(WM_PAINT) is a BeginPaint and an EndPaint. */
+xxemul_status win16_default_paint(xxemul_win16 *process, uint16_t window, int *callback)
+{
+    uint16_t handle;
+    int not_erased;
+    xxemul_status status = open_paint(process, window, &handle, &not_erased, callback);
+    if (status != XXEMUL_STATUS_OK || *callback) return status;
+    if (handle) release_dc_state(get_dc_slot(process, handle)); /* as EndPaint: ReleaseDC refuses a paint DC */
+    if (window && valid_window(process, window)) discard_invalid_window(process, window);
+    return XXEMUL_STATUS_OK;
+}
+
 xxemul_status win16_paint_window(xxemul_win16 *process, uint16_t window, uint32_t address, int begin,
-                                 uint32_t *value)
+                                 uint32_t *value, int *callback)
 {
     *value = 0u;
+    uint16_t handle = 0u;
+    int not_erased = 0;
+    if (begin) {
+        xxemul_status status = open_paint(process, window, &handle, &not_erased, callback);
+        if (status != XXEMUL_STATUS_OK || *callback || !handle) return status;
+    }
     if (!window || !valid_window(process, window)) return XXEMUL_STATUS_OK;
     uint8_t *paint = win16_guest_pointer(process, address, PAINTSTRUCT_SIZE, begin);
     if (!paint) return XXEMUL_STATUS_ADDRESS_FAULT;
@@ -2426,15 +2530,12 @@ xxemul_status win16_paint_window(xxemul_win16 *process, uint16_t window, uint32_
         return XXEMUL_STATUS_OK;
     }
 
-    uint16_t handle = allocate_dc(process, window);
-    if (!handle) return XXEMUL_STATUS_OK;
-    get_dc_slot(process, handle)->painting = 1u;
     memset(paint, 0, PAINTSTRUCT_SIZE);
     win16_put16(paint, handle);
+    win16_put16(paint + 2u, not_erased ? 1u : 0u);
 
     const struct win16_invalid_window *entry = *find_invalid_window(process, window);
     if (entry) {
-        win16_put16(paint + 2u, entry->erase ? 1u : 0u);
         for (unsigned index = 0; index < 4u; ++index)
             win16_put16(paint + 4u + 2u * index, (uint16_t)entry->rect[index]);
         discard_invalid_window(process, window);
@@ -2447,10 +2548,7 @@ xxemul_status win16_invalidate_rect(xxemul_win16 *process, uint16_t window, uint
 {
     int32_t rect[4] = {0, 0, WIN16_SCREEN_WIDTH, WIN16_SCREEN_HEIGHT};
     if (!window) window = DESKTOP_WINDOW;
-    if (window == process->window_handle) {
-        rect[2] = process->window_width;
-        rect[3] = process->window_height;
-    } else if (window != DESKTOP_WINDOW && !win16_resource_window_rect(process, window, 0, rect)) {
+    if (window != DESKTOP_WINDOW && !win16_resource_window_rect(process, window, 0, rect)) {
         return XXEMUL_STATUS_OK;
     }
 
@@ -2469,7 +2567,7 @@ xxemul_status win16_invalidate_rect(xxemul_win16 *process, uint16_t window, uint
     if (!entry) {
         entry = malloc(sizeof(*entry));
         if (!entry) return XXEMUL_STATUS_OUT_OF_MEMORY;
-        *entry = (struct win16_invalid_window){window, {rect[0], rect[1], rect[2], rect[3]}, erase, NULL};
+        *entry = (struct win16_invalid_window){window, {rect[0], rect[1], rect[2], rect[3]}, erase, 0, NULL};
         *link = entry;
     } else {
         entry->rect[0] = minimum(entry->rect[0], rect[0]);
@@ -2477,6 +2575,7 @@ xxemul_status win16_invalidate_rect(xxemul_win16 *process, uint16_t window, uint
         entry->rect[2] = maximum(entry->rect[2], rect[2]);
         entry->rect[3] = maximum(entry->rect[3], rect[3]);
         entry->erase |= erase;
+        entry->sent = 0;
     }
     return XXEMUL_STATUS_OK;
 }
@@ -2515,6 +2614,7 @@ xxemul_status win16_validate_rect(xxemul_win16 *process, uint16_t window, uint32
 int win16_gdi_update_window(xxemul_win16 *process, uint16_t window)
 {
     if (!window || !valid_window(process, window)) return 0;
+    if (win16_window_has_procedure(process, window)) return 1; /* hidden: it paints once it is shown */
     /* Built-in controls publish their current state through the display model. */
     discard_invalid_window(process, window);
     return 1;

@@ -7,6 +7,9 @@
 
 #define XXEMUL_WINDOWS_CONTEXT32_SIZE 0x2ccu
 #define XXEMUL_WINDOWS_CONTEXT64_SIZE 0x4d0u
+/* Room for a guest's own layout: the 64-byte aligned XSTATE area may start up
+ * to 0x50 bytes behind the legacy context. */
+#define XXEMUL_WINDOWS_CONTEXT_XSTATE_SIZE 0x660u
 #define XXEMUL_WINDOWS_CONTEXT_ARM32_SIZE 0x1a0u
 #define XXEMUL_WINDOWS_CONTEXT_ARM64_SIZE 0x390u
 #define XXEMUL_WINDOWS_CONTEXT32_ALL UINT32_C(0x1003f)
@@ -19,7 +22,7 @@ uint32_t xxemul_windows_context_all(const xxemul *emulator);
 /* Buffers use Windows little-endian CONTEXT layouts. Capture changes only
  * requested groups and ContextFlags, preserving other caller-owned bytes.
  * Restore validates all selected groups before committing any CPU state.
- * XSTATE/AVX extensions are outside the modeled architectural state. */
+ * CONTEXT_XSTATE uses a trailing CONTEXT_EX and the AVX XSTATE component. */
 xxemul_status xxemul_windows_context_validate(const xxemul *emulator, const uint8_t *bytes, size_t size);
 xxemul_status xxemul_windows_context_capture(const xxemul *emulator, const xxemul_x86_state *override_cpu, uint8_t *bytes, size_t size, uint32_t flags);
 xxemul_status xxemul_windows_context_capture_arm(const xxemul *emulator, const xxemul_arm_state *override_cpu, uint8_t *bytes, size_t size, uint32_t flags);

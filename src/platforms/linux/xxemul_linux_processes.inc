@@ -678,6 +678,10 @@ static const uint8_t tux_registers32[8] = {XXEMUL_X86_RDI, XXEMUL_X86_RSI, XXEMU
 static const uint8_t tux_segments32[4] = {XXEMUL_X86_GS, XXEMUL_X86_FS, XXEMUL_X86_ES, XXEMUL_X86_DS};
 
 /* Where the parts of a frame lie, from the stack pointer of the handler. */
+#if XXEMUL_ENABLE_X86
+#include "xxemul_linux_avx.inc"
+#endif
+
 typedef struct tux_frame {
     unsigned size, info, context, machine, mask, fpu, code; /* 0: not there */
 } tux_frame;
@@ -704,7 +708,8 @@ static void tux_deliver(xxemul_linux_process *process, unsigned sig, uint64_t re
     const uint64_t handler = action->handler, flags = action->flags, sp = tux_stack_pointer(process);
     const uint64_t mask = self->mask_saved ? self->saved_mask : self->sigmask;
     const int alternate = (flags & 0x08000000u) && self->alt_size && (sp <= self->alt_stack || sp - self->alt_stack > self->alt_size); /* SA_ONSTACK */
-    const tux_frame f = tux_frame_of(process, with_info);
+    tux_frame f = tux_frame_of(process, with_info);
+    if (!arm) f.size += 384u;
     uint64_t base = (alternate ? self->alt_stack + self->alt_size : sp - (wide && !arm ? 128u : 0u)) - f.size, returns = flags & 0x04000000u ? action->restorer : 0u;
     uint8_t data[4720];
     unsigned i;
@@ -712,6 +717,7 @@ static void tux_deliver(xxemul_linux_process *process, unsigned sig, uint64_t re
     base &= arm && !wide ? ~UINT64_C(7) : ~UINT64_C(15);
     if (!arm) base -= wide ? 8u : 4u; /* as after a call */
     if (!wide) base = (uint32_t)base;
+    if (!arm) f.fpu += (0u - (unsigned)(base + f.fpu + (wide ? 0u : 112u))) & 63u;
     if (with_info) {
         const unsigned width = wide ? 8u : 4u;
         tux_put_info(process, data + f.info, sig, code, fault);
@@ -761,6 +767,10 @@ static void tux_deliver(xxemul_linux_process *process, unsigned sig, uint64_t re
         linux_put_value(process, data, f.machine + 176u, code == 0x10007u || simd_fault ? 0u : fault, 8);
         linux_put_value(process, data, f.machine + 184u, base + f.fpu, 8);
         (void)xxemul_get_x86_fxsave(e, data + f.fpu);
+#if XXEMUL_ENABLE_X86
+        tux_avx_save(process, data + f.fpu, 0u);
+        linux_put_value(process, data, f.context, 1u, 8u);
+#endif
     } else {
         static const uint8_t code_info[] = {0xb8, 0xad, 0, 0, 0, 0xcd, 0x80, 0}, code_plain[] = {0x58, 0xb8, 0x77, 0, 0, 0, 0xcd, 0x80}; /* mov $173,%eax; int $0x80 */
         if (!returns) returns = base + f.code;
@@ -784,6 +794,10 @@ static void tux_deliver(xxemul_linux_process *process, unsigned sig, uint64_t re
         linux_put_value(process, data, f.machine + 84u, code == 0x10007u || simd_fault ? 0u : fault, 4);
         memcpy(data + f.code, with_info ? code_info : code_plain, 8u);
         (void)xxemul_get_x86_fxsave(e, data + f.fpu + 112u);
+#if XXEMUL_ENABLE_X86
+        tux_avx_save(process, data + f.fpu + 112u, 112u);
+        if (with_info) linux_put_value(process, data, f.context, 1u, 4u);
+#endif
     }
     if (!linux_guest_write(process, base, data, f.size)) {
         bsd_signal_end(process, 11u); /* no stack for it */
@@ -882,7 +896,10 @@ static uint64_t tux_sigreturn(xxemul_linux_process *process, int with_info)
             if (state) state += 112u;
         }
 #if XXEMUL_ENABLE_X86
-        if (state && linux_guest_read(process, state, fx, sizeof(fx))) (void)xxemul_windows_fxrstor(e, fx);
+        if (state && (!linux_guest_read(process, state, fx, sizeof(fx)) || !tux_avx_restore(process, state, fx))) {
+            bsd_signal_end(process, 11u);
+            return 0;
+        }
 #else
         (void)fx;
         (void)state;

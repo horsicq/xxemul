@@ -75,15 +75,24 @@ static uint32_t win_move_file(xxemul_windows *process,const char *source,const c
     if(!*source||!*destination)return 3u;
     if(!win_guest_path(process,source,from,sizeof(from))||!win_guest_path(process,destination,to,sizeof(to)))return 5u;
     if(win_equal(from,process->program_path)||win_equal(to,process->program_path))return 5u;
+    if(win_scratch_at(process)){
+        char root[2048];
+#if defined(_WIN32)
+        xxemul_windows *owner=process->process_tree?process->process_tree->root:process;
+        if(win_storage_journal_busy(owner,from,1)||win_storage_journal_busy(owner,to,1))return 32u;
+#endif
+        if((win_scratch_drive_root(process,from,root,sizeof(root))&&win_scratch_same_path(from,root))||
+           (win_scratch_drive_root(process,to,root,sizeof(root))&&win_scratch_same_path(to,root)))return 5u;
+    }
     if(!win_scratch_prepare(process))return 112u;
 #if defined(_WIN32)
     {
-        DWORD attributes=GetFileAttributesA(from);
+        DWORD attributes=win_host_get_attributes(from);
         if(attributes==INVALID_FILE_ATTRIBUTES)return (uint32_t)GetLastError();
         if(attributes&FILE_ATTRIBUTE_REPARSE_POINT)return 5u;
         directory=(attributes&FILE_ATTRIBUTE_DIRECTORY)!=0u;
         if(!win_move_paths_fit(process,from,to,directory))return 206u;
-        if(!MoveFileExA(from,to,(DWORD)flags))return (uint32_t)GetLastError();
+        if(!win_host_transfer_file(from,to,0,(DWORD)flags))return (uint32_t)GetLastError();
     }
 #else
     {
@@ -117,7 +126,8 @@ static uint32_t win_move_file(xxemul_windows *process,const char *source,const c
     }
 #endif
     win_move_paths_commit(process,from,to,directory);
-    if(!win_scratch_record(process,from,XXEMUL_WINDOWS_SCRATCH_DELETE,to)||
-       !win_scratch_record(process,to,XXEMUL_WINDOWS_SCRATCH_RENAME,from))return 112u;
+    if((!win_scratch_at(process) || !win_scratch_same_path(from,to)) &&
+       !win_scratch_record(process,from,XXEMUL_WINDOWS_SCRATCH_DELETE,to))return 112u;
+    if(!win_scratch_record(process,to,XXEMUL_WINDOWS_SCRATCH_RENAME,from))return 112u;
     return 0u;
 }

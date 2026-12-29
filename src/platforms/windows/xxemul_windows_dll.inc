@@ -42,7 +42,7 @@ static int win_dll_host_path(xxemul_windows *process,const char *name,char *host
     /* Windows searches the application directory before anything else for
      * dependent-DLL names. Bare names must also resolve beside the image. */
     {int bare=1;const char *bp;
-     for(bp=guest;*bp;++bp)if(*bp=='/'||*bp=='\\'){bare=0;break;}
+     for(bp=guest;*bp;++bp)if(*bp=='/'||*bp=='\\'||*bp==':'){bare=0;break;}
      if(bare&&process->program_path[0]){
          char directory[2048],candidate[2048];char *slash;size_t di;
          if(win_copy(directory,sizeof(directory),process->program_path)){
@@ -52,7 +52,7 @@ static int win_dll_host_path(xxemul_windows *process,const char *name,char *host
                  *slash=0;
 #if defined(_WIN32)
                  if(snprintf(candidate,sizeof(candidate),"%s/%s",directory,guest)<(int)sizeof(candidate)){
-                     DWORD attributes=GetFileAttributesA(candidate);
+                     DWORD attributes=win_host_get_attributes(candidate);
                      if(attributes!=INVALID_FILE_ATTRIBUTES&&!(attributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))
                          return win_copy(host,capacity,candidate);}
 #else
@@ -74,7 +74,7 @@ static int win_dll_host_path(xxemul_windows *process,const char *name,char *host
     }
 #if defined(_WIN32)
     if (win_guest_path(process,guest,host,capacity)) {
-        DWORD attributes=GetFileAttributesA(host);
+        DWORD attributes=win_host_get_attributes(host);
         if (attributes!=INVALID_FILE_ATTRIBUTES && !(attributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))) return 1;
     }
     /* Real system components live under the host Windows directory. A guest
@@ -85,13 +85,14 @@ static int win_dll_host_path(xxemul_windows *process,const char *name,char *host
      if(!_strnicmp(guest,"C:\\Windows\\",11u))rest=guest+11;
      else if(!_strnicmp(guest,"C:/Windows/",11u))rest=guest+11;
      if(rest&&*rest){
-         char windir[1024],candidate[2048];DWORD used=GetWindowsDirectoryA(windir,sizeof(windir));
-         if(used>0u&&used<sizeof(windir)){
-             size_t k;for(k=0u;k<used;++k)if(windir[k]=='\\')windir[k]='/';
-             if(snprintf(candidate,sizeof(candidate),"%s/%s",windir,rest)<(int)sizeof(candidate)){
-                 DWORD attributes=GetFileAttributesA(candidate);
+         char windir[1024],candidate[2048],absolute[2048];
+         if(win_host_windows_directory(windir,sizeof(windir))){
+             size_t k;for(k=0u;windir[k];++k)if(windir[k]=='\\')windir[k]='/';
+             if(snprintf(candidate,sizeof(candidate),"%s/%s",windir,rest)<(int)sizeof(candidate) &&
+                win_host_full_path(candidate,absolute,sizeof(absolute)) && xxemul_host_path_relative(windir,absolute)){
+                 DWORD attributes=win_host_get_attributes(absolute);
                  if(attributes!=INVALID_FILE_ATTRIBUTES&&!(attributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))
-                     return win_copy(host,capacity,candidate);
+                     return win_copy(host,capacity,absolute);
              }
          }
      }}
@@ -252,7 +253,7 @@ static uint64_t win_dll_load(xxemul_windows *process,const char *name,uint32_t f
     slot=process->module_count;
     for(i=0u;i<process->module_count;++i)if(process->modules[i].real&&!process->modules[i].live){slot=i;break;}
     if(slot==WIN_MAX_MODULES){process->last_error=8u;return 0u;}
-    file=fopen(host,"rb");if(!file){process->last_error=5u;return 0u;}
+    file=xxemul_fopen_utf8(host,"rb");if(!file){process->last_error=5u;return 0u;}
     if(fseek(file,0,SEEK_END)!=0||(length=ftell(file))<0 || length>WIN_MAX_IO || fseek(file,0,SEEK_SET)!=0){fclose(file);process->last_error=193u;return 0u;}
     if(length<64 || !(raw=(uint8_t*)malloc((size_t)length))){fclose(file);process->last_error=length<64?193u:8u;return 0u;}
     if(fread(raw,1,(size_t)length,file)!=(size_t)length){fclose(file);free(raw);process->last_error=193u;return 0u;}fclose(file);

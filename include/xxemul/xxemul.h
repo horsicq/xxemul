@@ -179,6 +179,10 @@ typedef struct xxemul_x86_state {
     uint64_t flags;
     uint16_t segment[XXEMUL_X86_SEGMENT_COUNT];
     uint8_t xmm[16][16];
+    union {
+        uint8_t ymm_hi[16][16];
+        uint64_t ymm_hi_alignment[32];
+    };
 } xxemul_x86_state;
 
 #define XXEMUL_ARM_GPR_COUNT 31u
@@ -743,7 +747,9 @@ XXEMUL_API xxemul_status xxemul_set_windows_api_set_compatibility(xxemul *emulat
  * snapshot and every guest mutation are confined to a private temporary
  * directory. Budgets include the initial files and bytes; zero selects the
  * defaults (256 MiB, 16384 files and 65536 operations). parent_directory is
- * an optional existing host directory outside every mounted guest root. */
+ * an optional existing host directory outside every mounted guest root.
+ * Paths passed to or reported by the scratch API are UTF-8 on Windows
+ * hosts and native byte paths on other hosts. */
 typedef struct xxemul_windows_scratch_config {
     const char *parent_directory;
     uint64_t max_bytes;
@@ -762,7 +768,7 @@ typedef enum xxemul_windows_scratch_operation {
 } xxemul_windows_scratch_operation;
 
 /* Paths and operation names are borrowed for the duration of the callback.
- * A missing original/new file has existed=0 and an all-zero digest. metadata
+ * A missing original/new file has exists=0 and an all-zero digest. metadata
  * contains the portable host mode bits or Windows file attributes. */
 typedef struct xxemul_windows_scratch_entry {
     const char *path;          /* Drive-qualified, for example C:/payload.bin. */
@@ -778,7 +784,7 @@ typedef int (*xxemul_windows_scratch_visitor)(void *user, const xxemul_windows_s
 XXEMUL_API xxemul_status xxemul_windows_scratch_enable(xxemul *emulator, const xxemul_windows_scratch_config *config);
 XXEMUL_API xxemul_status xxemul_windows_scratch_visit(xxemul *emulator, xxemul_windows_scratch_visitor visitor, void *user);
 /* Commit publishes a complete drive-directory snapshot (C/, D/, ...) beneath
- * a fresh destination. The destination is removed if any copy fails. */
+ * a fresh destination outside the mounted roots. */
 XXEMUL_API xxemul_status xxemul_windows_scratch_commit(xxemul *emulator, const char *destination);
 XXEMUL_API xxemul_status xxemul_windows_scratch_discard(xxemul *emulator);
 

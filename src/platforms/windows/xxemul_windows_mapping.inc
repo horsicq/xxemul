@@ -13,10 +13,14 @@ static int win_mapping_flush(xxemul_windows *process, win_handle *mapping, uint6
     if (count > mapping->view_size - offset) { process->last_error = 87u; return 0; }
     if (!(mapping->view_access & 2u) || (mapping->view_access & 1u)) return 1;
     bytes = process->emulator->region_data + (size_t)(address - process->emulator->region_address);
-    if (mapping->io && *mapping->file_path && !win_scratch_prepare(process)) return 0;
+    if (mapping->io && *mapping->file_path) {
+        if (win_scratch_at(process) && !memcmp(mapping->mapping_data + mapping->view_offset + offset, bytes, (size_t)count)) return 1;
+        if (!win_scratch_prepare(process)) return 0;
+    }
     if (mapping->io && (xx_io_seek64(mapping->io, (int64_t)(mapping->view_offset + offset), SEEK_SET) != 0 ||
                         xx_io_write(mapping->io, bytes, (size_t)count) != (int64_t)count ||
                         xx_io_seek64(mapping->io, 0, SEEK_CUR) != 0 || !xx_io_file_flush(mapping->io))) {
+        if (*mapping->file_path) win_scratch_fail(process, XXEMUL_STATUS_IO_ERROR);
         process->last_error = 29u; return 0;
     }
     memcpy(mapping->mapping_data + mapping->view_offset + offset, bytes, (size_t)count);
@@ -86,18 +90,22 @@ static uint64_t win_mapping_create(xxemul_windows *process, const char *api_name
         /* Independent readonly/COW section storage outlives the file handle. */
         if(!xx_io_read_at(file->io,0,data,(size_t)size)){free(data);process->last_error=30u;return 0;}
     }else if (file) {
-        backing = xx_io_file_open(file->file_path, writable ? "r+b" : "rb");
+        int extended = 0;
+        backing = xxemul_host_file_open(file->file_path, writable ? "r+b" : "rb");
         if (!backing) { free(data); process->last_error = 5u; return 0; }
         if ((uint64_t)xx_io_total_size(backing) < size) {
-            if (!win_scratch_prepare(process)) { xx_io_close(backing); free(data); return 0; }
+            if (!win_scratch_resize_allowed(process, backing, (int64_t)size)) { xx_io_close(backing); free(data); return 0; }
             if (xx_io_resize(backing, (int64_t)size) != 0) {
+                win_scratch_fail(process, XXEMUL_STATUS_IO_ERROR);
                 xx_io_close(backing); free(data); process->last_error = 112u; return 0;
             }
+            extended = 1;
             if (!win_scratch_record(process, file->file_path, XXEMUL_WINDOWS_SCRATCH_WRITE, NULL)) {
                 xx_io_close(backing); free(data); process->last_error = 112u; return 0;
             }
         }
         if (!xx_io_read_at(backing, 0, data, (size_t)size)) {
+            if (extended) win_scratch_fail(process, XXEMUL_STATUS_IO_ERROR);
             xx_io_close(backing); free(data); process->last_error = 30u; return 0;
         }
     }

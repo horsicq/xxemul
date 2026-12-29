@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "xxemul_state_avx.h"
 
 typedef struct xxemul_state_buffer {
     uint8_t *data;
@@ -229,6 +230,7 @@ static inline void xxemul_state_scrub_x86(xxemul_x86_state *state)
     XXEMUL_STATE_SCRUB_FIELD(flags)
     XXEMUL_STATE_SCRUB_FIELD(segment)
     XXEMUL_STATE_SCRUB_FIELD(xmm)
+    XXEMUL_STATE_SCRUB_FIELD(ymm_hi)
     XXEMUL_STATE_SCRUB_END();
 }
 #endif

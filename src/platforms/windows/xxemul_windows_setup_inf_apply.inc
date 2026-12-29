@@ -46,8 +46,8 @@ static uint32_t win_setup_inf_addreg(xxemul_windows *process, const win_setup_in
     uint64_t key = 0u, path = scratch, name = scratch + WIN_SETUP_TEMP, data = name + WIN_SETUP_TEMP;
     uint64_t key_out = data + WIN_SETUP_TEMP;
     uint8_t width = win_word_size(process->emulator);
-    if (!win_write(process, path, values[1], strlen(values[1]) + 1u) ||
-        !win_write(process, name, values[2], strlen(values[2]) + 1u)) return 998u;
+    if (!win_write_path(process, path, values[1], WIN_SETUP_TEMP, 0) ||
+        !win_write_path(process, name, values[2], WIN_SETUP_TEMP, 0)) return 998u;
     uint32_t error;
     if (flags & 0x20u) {
         uint64_t args[] = {root, path, 0u, 3u, key_out};
@@ -65,13 +65,13 @@ static uint32_t win_setup_inf_addreg(xxemul_windows *process, const win_setup_in
         int should_write = !((flags & 2u) && query == 0u) && !((flags & 0x20u) && query == 2u);
         if (query && query != 2u) error = query;
         else if (should_write) {
-            size_t bytes = strlen(values[4]) + 1u;
+            size_t bytes = win_path_to_ansi(values[4], NULL, 0u) + 1u;
             if (type == 4u) {
                 unsigned long long value = strtoull(values[4], &end, 0);
                 if (*end || value > UINT32_MAX) error = 13u;
                 else if (!win_store(process, data, 4u, value)) error = 998u;
                 bytes = 4u;
-            } else if (!win_write(process, data, values[4], bytes)) error = 998u;
+            } else if (!win_write_path(process, data, values[4], WIN_SETUP_TEMP, 0)) error = 998u;
             if (!error) {
                 uint64_t args[] = {key, name, 0u, type, data, bytes};
                 error = win_registry_call(process, "RegSetValueExA", args);
@@ -97,10 +97,10 @@ static char *win_setup_ini_key(char *entry)
 static uint32_t win_setup_ini_value(xxemul_windows *process, uint64_t filename, uint64_t section, const char *key,
                                     const char *value, uint64_t key_addr, uint64_t value_addr)
 {
-    if (!win_write(process, key_addr, key, strlen(key) + 1u) ||
-        (value && !win_write(process, value_addr, value, strlen(value) + 1u))) return 998u;
+    if (!win_write_path(process, key_addr, key, WIN_SETUP_TEMP, 1) ||
+        (value && !win_write_path(process, value_addr, value, WIN_SETUP_TEMP, 1))) return 998u;
     uint64_t args[] = {section, key_addr, value ? value_addr : 0u, filename}, result = 0u;
-    xxemul_status status = win_private_profile_write(process, args, 0, &result);
+    xxemul_status status = win_private_profile_write(process, args, 1, &result);
     if (status == XXEMUL_STATUS_OUT_OF_MEMORY) return 8u;
     if (status != XXEMUL_STATUS_OK) return 998u;
     return result ? 0u : (process->last_error ? process->last_error : 5u);
@@ -119,9 +119,9 @@ static uint32_t win_setup_inf_update_ini(xxemul_windows *process, const win_setu
         int size = snprintf(filename, sizeof(filename), "C:\\Windows\\%s", values[0]);
         if (size < 0 || (size_t)size >= sizeof(filename)) return 206u;
     }
-    uint64_t section = scratch + WIN_SETUP_TEMP, key = section + WIN_SETUP_TEMP, value = key + WIN_SETUP_TEMP;
-    if (!win_write(process, scratch, filename, strlen(filename) + 1u) ||
-        !win_write(process, section, values[1], strlen(values[1]) + 1u)) return 998u;
+    uint64_t section = scratch + 2u * WIN_SETUP_TEMP, key = section + 2u * WIN_SETUP_TEMP, value = key + 2u * WIN_SETUP_TEMP;
+    if (!win_write_path(process, scratch, filename, WIN_SETUP_TEMP, 1) ||
+        !win_write_path(process, section, values[1], WIN_SETUP_TEMP, 1)) return 998u;
     (void)win_setup_ini_key(values[2]);
     char *replacement = win_setup_ini_key(values[3]);
     if (strchr(values[2], '*')) return 120u;
@@ -137,7 +137,7 @@ static uint32_t win_setup_inf_apply_settings(xxemul_windows *process, const win_
                                              uint32_t flags, uint64_t relative)
 {
     if (!win_setup_inf_lookup(inf, section, NULL)) return 0xe0000101u;
-    uint64_t scratch = win_heap_alloc(process, WIN_SETUP_TEMP * 4u);
+    uint64_t scratch = win_heap_alloc(process, WIN_SETUP_TEMP * ((flags & WIN_SETUP_PROFILE) ? 8u : 4u));
     if (!scratch) return 8u;
     uint32_t error = 0u;
     for (uint32_t i = 0u; i < inf->count && !error; ++i) {

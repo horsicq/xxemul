@@ -47,8 +47,9 @@ static HRESULT win_storage_stream_transfer(xxemul_windows *process, IStream *str
     return status;
 }
 
-static HRESULT win_storage_stream_call(xxemul_windows *process, IStream *stream, unsigned method, const uint64_t *args)
+static HRESULT win_storage_stream_call(xxemul_windows *process, win_storage_object *object, unsigned method, const uint64_t *args)
 {
+    IStream *stream = (IStream *)object->native;
     switch (method) {
     case 3u: /* Read */
     case 4u: /* Write */
@@ -94,7 +95,7 @@ static HRESULT win_storage_stream_call(xxemul_windows *process, IStream *stream,
             return status;
         }
         if (!clone) return E_UNEXPECTED;
-        return win_storage_publish(process, clone, 1, args[1]);
+        return win_storage_publish(process, clone, 1, args[1], object->file);
     }
     default:
         return E_NOTIMPL;

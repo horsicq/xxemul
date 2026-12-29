@@ -2185,7 +2185,7 @@ static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info,
             xxemul_dpmi_wants_exception(emulator, emulator->dos_pending_segment_fault)) {
             uint32_t fault = emulator->dos_pending_segment_fault;
             /* A fault restarts the instruction: undo its register and segment changes. */
-            emulator->x86 = before;
+            if (!emulator->x86_rep_partial) emulator->x86 = before;
             memcpy(emulator->dos_segments, before_segments, sizeof(before_segments));
             emulator->mode = before_mode;
             emulator->dos_pending_segment_fault = 0u;

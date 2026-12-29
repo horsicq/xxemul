@@ -205,7 +205,7 @@ XXEMUL_QX_SOURCE(UCOMISS, 4u)
     emulator->x86.flags = (emulator->x86.flags & ~XXEMUL_X86_FAST_STATUS) | result;
     if (fast->kind == XXEMUL_FAST_QUICK_XMM_UCOMISS_JCC && fast + 1 != last) {
         ++fast;
-        if (xxemul_x86_pending_condition(emulator, &pending, fast->condition)) next = fast->immediate & address_mask;
+        if (xxemul_x86_pending_condition(emulator, &pending, fast->condition)) goto branch_taken;
     }
     goto finished;
 case XXEMUL_FAST_QUICK_XMM_UCOMISD_JCC:
@@ -218,7 +218,7 @@ XXEMUL_QX_SOURCE(UCOMISD, 8u)
     emulator->x86.flags = (emulator->x86.flags & ~XXEMUL_X86_FAST_STATUS) | result;
     if (fast->kind == XXEMUL_FAST_QUICK_XMM_UCOMISD_JCC && fast + 1 != last) {
         ++fast;
-        if (xxemul_x86_pending_condition(emulator, &pending, fast->condition)) next = fast->immediate & address_mask;
+        if (xxemul_x86_pending_condition(emulator, &pending, fast->condition)) goto branch_taken;
     }
     goto finished;
 

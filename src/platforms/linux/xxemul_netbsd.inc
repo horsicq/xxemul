@@ -174,6 +174,7 @@ static int netbsd_get_context(xxemul_linux_process *process, uint64_t address, x
     unsigned i;
     if (!linux_guest_read(process, address, data, wide ? NETBSD_UC_SIZE64 : NETBSD_UC_SIZE32)) return 0;
     *flags = (uint32_t)linux_load_value(process, data, 4);
+    if ((*flags & NETBSD_UC_FPU) && !bsd_avx_restore_private(process, data + (wide ? 272u : 112u), x)) return 0;
     thread->context_link = linux_load_value(process, data + (wide ? 8 : 4), wide ? 8 : 4);
     if (*flags & NETBSD_UC_SIGMASK) thread->sigmask = linux_load_value(process, data + (wide ? 16 : 8), 8) & ~(UINT64_C(1) << 8 | UINT64_C(1) << 16);
     if (*flags & NETBSD_UC_CPU) {
@@ -241,7 +242,8 @@ static void netbsd_deliver(xxemul_linux_process *process, unsigned sig, uint64_t
         linux_put_value(process, data, head + (wide ? 16u : 12u), 1000, 4);
         linux_put_value(process, data, head + (wide ? 20u : 16u), 1000, 4);
     }
-    if (!linux_guest_write(process, frame, data, head + 128u) || !netbsd_put_context(process, context, resume, self->mask_saved ? self->saved_mask : self->sigmask)) {
+    if (!linux_guest_write(process, frame, data, head + 128u) || !netbsd_put_context(process, context, resume, self->mask_saved ? self->saved_mask : self->sigmask) ||
+        !bsd_avx_save_private(process, context + (wide ? 272u : 112u), context + NETBSD_UC_SIZE64)) {
         process->exited = 1; /* no stack for it */
         process->exit_code = 128 + 11;
         e->halted = 1;

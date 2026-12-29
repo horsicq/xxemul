@@ -84,3 +84,172 @@ static int win_fh4_unwind_entry(xxemul_windows *process, const win_seh_cxx_state
     }
     return 0;
 }
+
+enum {
+    WIN_FH4_CATCH = 1u,
+    WIN_FH4_SEPARATED = 2u,
+    WIN_FH4_BBT = 4u,
+    WIN_FH4_UNWIND = 8u,
+    WIN_FH4_TRIES = 16u,
+    WIN_FH4_EHS = 32u,
+    WIN_FH4_NOEXCEPT = 64u
+};
+
+typedef struct win_fh4_function {
+    uint32_t flags, start, parent_offset;
+    uint64_t ip_map, unwind_map, try_map;
+} win_fh4_function;
+
+static int win_fh4_function_info(xxemul_windows *process, const win_seh_frame *frame, win_fh4_function *function)
+{
+    uint32_t info, start, flags, bbt, unwind = 0u, tries = 0u, ip, parent = 0u;
+    uint64_t cursor = frame->function_entry;
+    const uint64_t base = frame->image_base;
+    if (!cursor || !win_fh4_read(process, &cursor, 4u, &start)) return 0;
+    cursor = frame->handler_data;
+    if (!win_fh4_read(process, &cursor, 4u, &info) || !info) return 0;
+    cursor = base + info;
+    if (!win_fh4_read(process, &cursor, 1u, &flags) || (flags & 0x80u) ||
+        ((flags & WIN_FH4_BBT) && !win_fh4_unsigned(process, &cursor, &bbt)) ||
+        ((flags & WIN_FH4_UNWIND) && !win_fh4_read(process, &cursor, 4u, &unwind)) ||
+        ((flags & WIN_FH4_TRIES) && !win_fh4_read(process, &cursor, 4u, &tries)) ||
+        !win_fh4_read(process, &cursor, 4u, &ip) ||
+        ((flags & WIN_FH4_CATCH) && !win_fh4_unsigned(process, &cursor, &parent))) return 0;
+    if ((flags & WIN_FH4_SEPARATED) && ip) {
+        uint32_t count;
+        cursor = base + ip;
+        ip = 0u;
+        if (!win_fh4_unsigned(process, &cursor, &count) || count > WIN_FH4_ENTRY_LIMIT) return 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t segment, table;
+            if (!win_fh4_read(process, &cursor, 4u, &segment) || !win_fh4_read(process, &cursor, 4u, &table)) return 0;
+            if (segment == start) { ip = table; break; }
+        }
+    }
+    *function = (win_fh4_function){
+        .flags = flags, .start = start, .parent_offset = parent,
+        .ip_map = ip ? base + ip : 0u, .unwind_map = unwind ? base + unwind : 0u, .try_map = tries ? base + tries : 0u
+    };
+    return 1;
+}
+
+typedef struct win_fh4_handler {
+    uint32_t fields[4]; /* adjectives, type RVA, object displacement, handler RVA */
+    uint64_t continuations[2];
+    uint8_t has_object, continuation_count;
+} win_fh4_handler;
+
+static int win_fh4_handler_info(xxemul_windows *process, const win_fh4_function *function, uint64_t base, uint64_t *cursor,
+                               win_fh4_handler *handler)
+{
+    uint32_t flags;
+    memset(handler, 0, sizeof(*handler));
+    if (!win_fh4_read(process, cursor, 1u, &flags) || (flags & 0xc0u) ||
+        ((flags & 1u) && !win_fh4_unsigned(process, cursor, &handler->fields[0])) ||
+        ((flags & 2u) && !win_fh4_read(process, cursor, 4u, &handler->fields[1])) ||
+        ((flags & 4u) && !win_fh4_unsigned(process, cursor, &handler->fields[2])) ||
+        !win_fh4_read(process, cursor, 4u, &handler->fields[3]) || !handler->fields[3]) return 0;
+    handler->has_object = (uint8_t)((flags >> 2u) & 1u);
+    handler->continuation_count = (uint8_t)((flags >> 4u) & 3u);
+    if (handler->continuation_count > 2u) return 0;
+    for (unsigned i = 0; i < handler->continuation_count; ++i) {
+        uint32_t address;
+        if (flags & 8u) {
+            if (!win_fh4_read(process, cursor, 4u, &address)) return 0;
+            handler->continuations[i] = base + address;
+        } else {
+            if (!win_fh4_unsigned(process, cursor, &address)) return 0;
+            handler->continuations[i] = base + function->start + address;
+        }
+    }
+    return 1;
+}
+
+static int win_seh_cxx64_is_cxx(const win_seh_frame *frame);
+static int win_seh_cxx64_match(xxemul_windows *process, const win_seh_frame *frame, const uint32_t *handler, uint32_t *catchable, int *typed);
+static int win_seh_cxx64_build_object(xxemul_windows *process, win_seh_frame *frame, uint32_t adjectives, int32_t displacement,
+                                      const uint32_t *catchable, xxemul_status *status);
+static int win_seh_cxx64_drop_left(xxemul_windows *process, win_seh_frame *frame, xxemul_status *status);
+static xxemul_status win_seh_cxx64_local(xxemul_windows *process, win_seh_frame *frame);
+static xxemul_status win_seh_cxx64_unwind(xxemul_windows *process, win_seh_frame *frame);
+
+static xxemul_status win_fh4_dispatch(xxemul_windows *process, win_seh_frame *frame)
+{
+    win_fh4_function function;
+    win_seh_cxx_state *state = &frame->cxx;
+    const uint64_t base = frame->image_base;
+    uint32_t count;
+    const int unwinding = frame->kind == WIN_SEH_UNWIND;
+    if (!win_fh4_function_info(process, frame, &function)) return XXEMUL_STATUS_INVALID_IMAGE;
+    memset(state, 0, sizeof(*state));
+    state->wide = state->active = state->compressed = 1u;
+    state->image_base = base;
+    state->frame_pointer = frame->establisher_frame;
+    state->is_cxx = (uint8_t)win_seh_cxx64_is_cxx(frame);
+    if (state->is_cxx) {
+        state->object = frame->information[1];
+        state->throw_info = frame->information[2];
+        state->throw_base = frame->information[3];
+    } else if ((function.flags & WIN_FH4_EHS) && frame->code != 0x80000026u && frame->code != 0x80000029u) {
+        return win_seh_cxx_disposition(process, frame, 1u);
+    }
+    if ((function.flags & WIN_FH4_CATCH) &&
+        !win_load(process, frame->establisher_frame + function.parent_offset, 8u, &state->frame_pointer))
+        return XXEMUL_STATUS_ADDRESS_FAULT;
+
+    state->unwind_map = function.unwind_map;
+    if (state->unwind_map) {
+        if (!win_fh4_unsigned(process, &state->unwind_map, &count) || count > WIN_FH4_ENTRY_LIMIT) return XXEMUL_STATUS_INVALID_IMAGE;
+        state->max_state = (int32_t)count;
+    }
+    if (frame->cxx_level_state) state->level = frame->cxx_level;
+    else if (!win_fh4_ip_state(process, function.ip_map, function.start, (uint32_t)(frame->control_pc - base), &state->level))
+        return XXEMUL_STATUS_INVALID_IMAGE;
+
+    if (unwinding) {
+        xxemul_status status;
+        state->target_state = -1;
+        if (frame->at_target && frame->cxx_target.transferring) state->target_state = frame->cxx_target.target_state;
+        else if (frame->at_target && frame->code == 0x80000026u &&
+                 !win_fh4_ip_state(process, function.ip_map, function.start, (uint32_t)(frame->target_ip - base), &state->target_state))
+            return XXEMUL_STATUS_INVALID_IMAGE;
+        if (win_seh_cxx64_drop_left(process, frame, &status)) return status;
+        return win_seh_cxx64_local(process, frame);
+    }
+
+    uint64_t tries = function.try_map;
+    uint32_t blocks = 0u, budget = WIN_FH4_ENTRY_LIMIT;
+    if (tries && (!win_fh4_unsigned(process, &tries, &blocks) || blocks > WIN_FH4_ENTRY_LIMIT)) return XXEMUL_STATUS_INVALID_IMAGE;
+    for (uint32_t i = 0; i < blocks; ++i) {
+        uint32_t low, high, catch_high, rva;
+        if (!win_fh4_unsigned(process, &tries, &low) || !win_fh4_unsigned(process, &tries, &high) ||
+            !win_fh4_unsigned(process, &tries, &catch_high) || !win_fh4_read(process, &tries, 4u, &rva) ||
+            low > high || high > catch_high || catch_high > WIN_FH4_ENTRY_LIMIT) return XXEMUL_STATUS_INVALID_IMAGE;
+        if (state->level < (int32_t)low || state->level > (int32_t)high) continue;
+        uint64_t cursor = base + rva;
+        if (!rva || !win_fh4_unsigned(process, &cursor, &count) || count > budget) return XXEMUL_STATUS_INVALID_IMAGE;
+        budget -= count;
+        for (uint32_t j = 0; j < count; ++j) {
+            win_fh4_handler handler;
+            uint32_t catchable[7] = {0};
+            int typed;
+            if (!win_fh4_handler_info(process, &function, base, &cursor, &handler)) return XXEMUL_STATUS_INVALID_IMAGE;
+            if (!win_seh_cxx64_match(process, frame, handler.fields, catchable, &typed)) continue;
+            state->target_state = (int32_t)low;
+            state->try_high = (int32_t)catch_high;
+            state->catch_handler = base + handler.fields[3];
+            state->continuation_count = handler.continuation_count;
+            memcpy(state->continuations, handler.continuations, sizeof(state->continuations));
+            if (typed && handler.has_object) {
+                xxemul_status status;
+                if (!catchable[5] || catchable[5] > WIN_MAX_IO) return XXEMUL_STATUS_INVALID_IMAGE;
+                if (win_seh_cxx64_build_object(process, frame, handler.fields[0], (int32_t)handler.fields[2], catchable, &status) ||
+                    status != XXEMUL_STATUS_OK) return status;
+            }
+            return win_seh_cxx64_unwind(process, frame);
+        }
+    }
+    if (state->is_cxx && (function.flags & (WIN_FH4_CATCH | WIN_FH4_NOEXCEPT)) == WIN_FH4_NOEXCEPT)
+        return win_seh_terminate(process, 0xc0000409u);
+    return win_seh_cxx_disposition(process, frame, 1u);
+}

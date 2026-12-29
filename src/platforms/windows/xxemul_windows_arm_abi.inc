@@ -13,11 +13,14 @@ static int win_arm_import_abi(const win_api *api, uint8_t width, win_arm_import_
         "_CorExeMain", "LoadLibraryA", "LoadLibraryW", "LoadLibraryExA", "LoadLibraryExW", "FreeLibrary",
         "GetProcAddress", "GetModuleHandleA", "GetModuleHandleW", "GetModuleHandleExA", "GetModuleHandleExW",
         "VirtualAlloc", "VirtualFree", "VirtualProtect", "VirtualQuery", "FlushInstructionCache", "CacheSync",
-        "ExitProcess", "TerminateProcess", "GetStdHandle", "SetStdHandle", "GetCurrentProcess", "GetCurrentProcessId", "SwitchToThread",
+        "ExitProcess", "TerminateProcess", "GetStdHandle", "SetStdHandle", "GetCurrentProcess", "GetCurrentProcessId", "SwitchToThread", "SetErrorMode",
         "GetConsoleMode", "SetConsoleMode", "GetConsoleCP", "GetConsoleOutputCP", "GetFileType", "IsProcessorFeaturePresent",
         "AreFileApisANSI", "CreateFileA", "CreateFileW", "ReadFile", "WriteFile", "WriteConsoleA", "WriteConsoleW", "FlushFileBuffers",
-        "FindFirstFileA", "FindFirstFileW", "FindFirstFileExW", "FindNextFileA", "FindNextFileW", "FindClose",
+        "FindFirstFileA", "FindFirstFileW", "FindFirstFileExA", "FindFirstFileExW", "FindNextFileA", "FindNextFileW", "FindClose",
+        "NtOpenFile", "ZwOpenFile", "NtClose", "ZwClose", "NtQueryDirectoryFile", "ZwQueryDirectoryFile",
+        "NtQueryDirectoryFileEx", "ZwQueryDirectoryFileEx",
         "GetFileSize", "GetFileSizeEx", "SetFilePointer", "SetEndOfFile", "GetFileAttributesA", "GetFileAttributesW",
+        "GetFileAttributesExA", "GetFileAttributesExW", "SearchPathA", "SearchPathW",
         "GetStartupInfoA", "GetStartupInfoW", "QueryPerformanceCounter", "QueryPerformanceFrequency",
         "GetSystemTime", "GetSystemTimeAsFileTime", "GetSystemTimePreciseAsFileTime", "GetLocalTime", "GetTickCount",
         "MultiByteToWideChar", "WideCharToMultiByte", "GetACP", "GetOEMCP", "GetCPInfo", "IsValidCodePage",
@@ -31,23 +34,33 @@ static int win_arm_import_abi(const win_api *api, uint8_t width, win_arm_import_
         "_get_initial_narrow_environment", "_get_initial_wide_environment", "_get_narrow_winmain_command_line",
         "_get_wide_winmain_command_line", "_initialize_narrow_environment", "_initialize_wide_environment",
         "_configure_narrow_argv", "_configure_wide_argv", "_set_fmode", "_set_app_type", "__set_app_type",
-        "_set_new_mode", "_set_invalid_parameter_handler", "_configthreadlocale", "_errno", "_c_exit", "_exit", "_XcptFilter",
+        "_set_new_mode", "_set_invalid_parameter_handler", "_get_invalid_parameter_handler",
+        "_set_thread_local_invalid_parameter_handler", "_get_thread_local_invalid_parameter_handler",
+        "_invalid_parameter", "_invalid_parameter_noinfo", "_invalid_parameter_noinfo_noreturn", "_invoke_watson",
+        "_configthreadlocale", "_errno", "_c_exit", "_exit", "exit", "_XcptFilter",
         "atexit", "_onexit", "_crt_atexit", "_cexit", "__dllonexit", "_lock", "_unlock",
         "malloc", "calloc", "realloc", "free", "_msize", "_recalloc", "_aligned_malloc", "_aligned_free",
         "memcpy", "memmove", "memset", "memcmp", "memchr", "memcpy_s", "memmove_s",
-        "strlen", "strnlen", "strcpy", "strncpy", "strcmp", "strncmp", "strcat", "strchr", "strrchr", "strstr", "_strdup",
-        "wcslen", "wcsnlen", "wcscpy", "wcsncpy", "wcscmp", "wcsncmp", "wcschr", "wcsrchr",
+        "strlen", "strnlen", "strcpy", "strncpy", "strcmp", "strncmp", "strcat", "strncat", "strchr", "strrchr", "strstr", "_strdup",
+        "wcslen", "wcsnlen", "wcscpy", "wcsncpy", "wcscmp", "wcsncmp", "wcschr", "wcsrchr", "wcsncat",
+        "wcsspn", "wcscspn", "wcspbrk", "wcstombs", "mbstowcs", "_wcsdup", "vfprintf",
         "strtol", "strtoul", "atoi", "rand", "srand", "isalpha", "isdigit", "isspace", "toupper", "tolower",
         "puts", "putchar", "fopen", "fopen_s", "_wfopen", "fclose", "fread", "fwrite", "fgets", "fputs", "fgetc", "fputc",
+        "fread_s", "gets_s", "getc", "getchar", "putc", "ungetc",
         "_lock_file", "_unlock_file", "fflush", "fseek", "ftell", "rewind", "feof", "ferror", "clearerr", "setvbuf",
-        "printf", "wprintf", "fprintf", "sprintf", "_snprintf", "_snwprintf", "vsprintf", "_vsnprintf", "_vsnwprintf", "sscanf", "swscanf",
+        "printf", "wprintf", "fprintf", "sprintf", "swprintf", "_snprintf", "_snwprintf", "vsprintf", "_vsnprintf", "_vsnwprintf", "sscanf", "swscanf",
         "_snprintf_s", "_snwprintf_s", "_vsnprintf_s", "_vsnwprintf_s", "sscanf_s", "swscanf_s", "_snscanf", "_snscanf_s",
         "_open", "_wopen", "_close", "_read", "_write", "_lseek", "_fileno", "_isatty", "_get_osfhandle", "_setmode",
         "_localtime64", "_gmtime64", "_localtime64_s", "_gmtime64_s", "_beginthread", "_beginthreadex", "_endthread", "_endthreadex",
+        "strtok", "_itoa", "_splitpath", "_makepath", "asctime", "_ctime64", "wcstombs_s", "mbstowcs_s",
+        "_wcsnicmp", "_access_s", "_waccess_s", "getenv_s", "_dupenv_s", "strerror_s", "_strdate_s", "_strtime_s", "tmpnam_s",
         "_abnormal_termination", "__abnormal_termination", "_purecall", "__std_type_info_destroy_list"
     };
 
     signature->count = api->argument_count;
+    /* A 64-bit integer conversion begins with r0:r1, matching the first
+     * two argument words expected by the common secure CRT handler. */
+    if (api->print_flags || api->secure_call || win_crt_find_words(name) || win_ucrt_onexit_words(name)) return 1;
     if (!strcmp(name, "setjmp") || !strcmp(name, "_setjmp") || !strcmp(name, "_setjmpex") || !strcmp(name, "__intrinsic_setjmp") || !strcmp(name, "longjmp") ||
         !strcmp(name, "_CxxThrowException")) signature->count = 2u;
     else if (!strcmp(name, "__CxxFrameHandler") || !strcmp(name, "__CxxFrameHandler2") ||
@@ -125,8 +138,6 @@ static int win_arm_import_special(xxemul_windows *process, const char *name, con
     }
     else if (!strcmp(name, "_set_fmode")) {
         if (!win_store(process, process->runtime_base + WIN_CRT_DATA_OFFSET + 28u, 4u, bits)) *status = XXEMUL_STATUS_ADDRESS_FAULT;
-    } else if ((!strcmp(name, "atexit") || !strcmp(name, "_crt_atexit")) &&
-               (!bits || process->onexit_count == WIN_MAX_ONEXIT)) *result = UINT32_MAX;
-    else return 0;
+    } else return 0;
     return 1;
 }

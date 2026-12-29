@@ -39,6 +39,14 @@ xxemul_status win16_window_api(xxemul_win16 *process, uint16_t ordinal, const ui
 xxemul_status win16_show_window(xxemul_win16 *process, uint16_t handle, uint16_t command, uint32_t *value, int *callback);
 xxemul_status win16_window_callback(xxemul_win16 *process);
 xxemul_status win16_window_call_return(xxemul_win16 *process);
+/* Sends WM_ERASEBKGND for a paint DC. The resumed API takes the answer and the DC with win16_finish_erase(). */
+xxemul_status win16_send_erase(xxemul_win16 *process, uint16_t handle, uint16_t dc, uint32_t *value, int *callback);
+int win16_finish_erase(xxemul_win16 *process, uint32_t *value, uint16_t *dc);
+/* Takes the result when the current API resumes after a window procedure it called. */
+int win16_finish_window_call(xxemul_win16 *process, uint32_t *value);
+int win16_window_has_procedure(const xxemul_win16 *process, uint16_t handle);
+int win16_window_paints(const xxemul_win16 *process, uint16_t handle);
+xxemul_status win16_update_window(xxemul_win16 *process, uint16_t handle, uint32_t *value, int *callback);
 xxemul_status win16_dispatch_message(xxemul_win16 *process, uint16_t handle, uint16_t message,
                                     uint16_t wparam, uint32_t lparam, uint32_t *value, int *callback);
 xxemul_status win16_dispatch_timer(xxemul_win16 *process, const win16_message *message, uint32_t *value, int *callback);

@@ -430,7 +430,7 @@ static int host_native_bytes(const wchar_t *path, char *out, size_t capacity)
     return matches;
 }
 
-static int host_root_path_windows(char *root, size_t capacity, const char *workdir, int dos)
+static int host_root_path_windows(char *root, size_t capacity, const char *workdir)
 {
     wchar_t buffer[MAX_PATH];
     wchar_t *wide = xxemul_host_native_path(workdir, buffer, MAX_PATH);
@@ -446,7 +446,7 @@ static int host_root_path_windows(char *root, size_t capacity, const char *workd
     int matches = 0;
     if (attributes == INVALID_FILE_ATTRIBUTES) host_windows_errno(GetLastError());
     else if ((attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)) || !(attributes & FILE_ATTRIBUTE_DIRECTORY)) errno = EACCES;
-    else matches = dos ? host_native_bytes(absolute, root, capacity) : host_utf8_bytes(absolute, root, capacity);
+    else matches = host_utf8_bytes(absolute, root, capacity);
     free(absolute);
     return matches;
 }
@@ -455,7 +455,7 @@ static int host_root_path_windows(char *root, size_t capacity, const char *workd
 int xxemul_host_root_path(char *root, size_t capacity, const char *workdir)
 {
 #if defined(_WIN32)
-    return host_root_path_windows(root, capacity, workdir, 0);
+    return host_root_path_windows(root, capacity, workdir);
 #else
     struct stat info;
     char *resolved = realpath(workdir, NULL);
@@ -472,15 +472,6 @@ int xxemul_host_root_path(char *root, size_t capacity, const char *workdir)
     memcpy(root, resolved, length + 1u);
     free(resolved);
     return stat(root, &info) == 0 && S_ISDIR(info.st_mode);
-#endif
-}
-
-int xxemul_host_dos_root_path(char *root, size_t capacity, const char *workdir)
-{
-#if defined(_WIN32)
-    return host_root_path_windows(root, capacity, workdir, 1);
-#else
-    return xxemul_host_root_path(root, capacity, workdir);
 #endif
 }
 

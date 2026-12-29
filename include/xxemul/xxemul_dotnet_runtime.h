@@ -56,8 +56,8 @@ typedef int (*xxemul_dotnet_assignability_callback)(void *context, const char *s
 
 typedef struct xxemul_dotnet_vm_config {
     uint64_t max_instructions; /* Zero selects 100000 per invocation. */
-    uint32_t max_call_depth;   /* Zero selects 128; values above 128 rejected. */
-    size_t max_stack_values;   /* Zero selects 65536 reserved slots across frames. */
+    uint32_t max_call_depth;   /* Zero selects 32768; active frames also use the frame and stack budgets. */
+    size_t max_stack_values;   /* Zero derives the slot limit from the frame byte budget. */
     size_t max_frame_bytes;    /* Zero selects 8 MiB of active frame storage. */
     size_t max_heap_bytes;     /* Zero selects 16 MiB; includes code boundary maps. */
     xxemul_dotnet_external_callback external_callback;

@@ -1335,6 +1335,7 @@ static unsigned netbsd_errno(unsigned number);
 static unsigned openbsd_errno(unsigned number);
 static void openbsd_deliver(xxemul_linux_process *process, unsigned sig, uint64_t resume, unsigned code, uint64_t fault);
 static void netbsd_deliver(xxemul_linux_process *process, unsigned sig, uint64_t resume, unsigned code, uint64_t fault);
+static void bsd_signal_end(xxemul_linux_process *process, uint64_t sig);
 
 static void linux_result(xxemul_linux_process *process, uint64_t result)
 {
@@ -2052,6 +2053,8 @@ static uint64_t linux_rt_sigreturn(xxemul_linux_process *process)
  * trampoline and use FreeBSD's real mcontext_t field order. */
 /* The i386 frame: arguments for the handler, a trampoline that ends in
  * sigreturn, siginfo_t and ucontext_t. */
+#include "xxemul_bsd_avx.inc"
+
 static const uint8_t freebsd_i386_registers[] = {XXEMUL_X86_RDI, XXEMUL_X86_RSI, XXEMUL_X86_RBP, 255u, XXEMUL_X86_RBX, XXEMUL_X86_RDX, XXEMUL_X86_RCX, XXEMUL_X86_RAX}; /* from mc_edi on */
 static void freebsd_deliver32(xxemul_linux_process *process, unsigned sig, uint64_t resume, unsigned code, uint64_t fault, uint64_t handler, uint64_t returns)
 {
@@ -2059,7 +2062,8 @@ static void freebsd_deliver32(xxemul_linux_process *process, unsigned sig, uint6
     uint64_t *g = e->x86.gpr, sp = (uint32_t)g[XXEMUL_X86_RSP];
     freebsd_thread *self = &process->threads[process->thread_current];
     int alternate = (process->sigaction_table[sig].flags & 1u) && self->alt_size && (sp <= self->alt_stack || sp - self->alt_stack > self->alt_size); /* SA_ONSTACK */
-    uint64_t sf = (uint32_t)((alternate ? self->alt_stack + self->alt_size : sp) - 0x400u) & ~UINT64_C(15);
+    uint64_t sf = (uint32_t)((alternate ? self->alt_stack + self->alt_size : sp) - (bsd_avx_signal(process) ? 0x600u : 0x400u)) &
+                  ~(uint64_t)(bsd_avx_signal(process) ? 63u : 15u);
     uint64_t si = sf + 64u, uc = sf + 128u, mctx = uc + 16u;
     static const uint8_t tramp[] = {
         0xFF, 0x54, 0x24, 0x10,                   /* call *16(%esp)       -> handler        */
@@ -2094,6 +2098,7 @@ static void freebsd_deliver32(xxemul_linux_process *process, unsigned sig, uint6
     linux_guest_store(process, mctx + 96u + 24u, 4u, e->x86_mxcsr);
     linux_guest_store(process, mctx + 96u + 28u, 4u, 0xffffu);
     linux_guest_write(process, mctx + 96u + 160u, e->x86.xmm, 128u); /* in mc_fpstate, laid out as by FXSAVE */
+    if (!freebsd_avx_save(process, mctx, sf + 0x440u)) { bsd_signal_end(process, 11u); return; }
     g[XXEMUL_X86_RSP] = sf;
     e->x86.ip = sf + 32u;
     e->dos_context_transfer = 1u;
@@ -2102,7 +2107,9 @@ static uint64_t freebsd_sigreturn32(xxemul_linux_process *process, uint64_t ucp)
 {
     xxemul *e = process->emulator;
     uint64_t mctx = ucp + 16u, v = 0;
+    unsigned error = freebsd_avx_restore(process, mctx);
     unsigned k;
+    if (error) return linux_error(error);
 #define FREEBSD_MC(off) (linux_guest_value(process, mctx + (off), 4u, &v) ? v : 0u)
     for (k = 0; k < 8u; ++k)
         if (freebsd_i386_registers[k] != 255u) e->x86.gpr[freebsd_i386_registers[k]] = FREEBSD_MC(20u + k * 4u);
@@ -2212,7 +2219,8 @@ static void freebsd_deliver(xxemul_linux_process *process, unsigned sig, uint64_
     struct linux_sigaction *action = &process->sigaction_table[sig];
     uint64_t handler, returns;
     int alternate = (process->sigaction_table[sig].flags & 1u) && self->alt_size && (sp <= self->alt_stack || sp - self->alt_stack > self->alt_size); /* SA_ONSTACK */
-    uint64_t sf = ((alternate ? self->alt_stack + self->alt_size : sp) - 0x400u) & ~UINT64_C(15);
+    uint64_t sf = ((alternate ? self->alt_stack + self->alt_size : sp) - (bsd_avx_signal(process) ? 0x600u : 0x400u)) &
+                  ~(uint64_t)(bsd_avx_signal(process) ? 63u : 15u);
     uint64_t si = sf + 32u, uc = sf + 160u, mctx = uc + 16u; /* uc_sigmask(16) then mcontext */
     static const uint8_t tramp[] = {
         0xFF, 0x14, 0x24,                               /* call *(%rsp)   -> handler        */
@@ -2278,6 +2286,7 @@ static void freebsd_deliver(xxemul_linux_process *process, unsigned sig, uint64_
     linux_guest_store(process, mctx + 224u + 24u, 4u, e->x86_mxcsr);
     linux_guest_store(process, mctx + 224u + 28u, 4u, 0xffffu);
     linux_guest_write(process, mctx + 224u + 160u, e->x86.xmm, sizeof(e->x86.xmm)); /* in mc_fpstate, laid out as by FXSAVE */
+    if (!freebsd_avx_save(process, mctx, sf + 0x440u)) { bsd_signal_end(process, 11u); return; }
     linux_guest_store(process, uc, 8u, returns);
     linux_guest_store(process, si, 4u, sig);
     linux_guest_store(process, si + 8u, 4u, code);
@@ -2675,8 +2684,13 @@ static uint64_t linux_munmap(xxemul_linux_process *process, uint64_t address, ui
 static uint64_t linux_brk(xxemul_linux_process *process, uint64_t requested)
 {
     if (process->brk_base == 0u) {
-        uint64_t result = linux_mmap(process, 0, 16u * 1024u * 1024u, 0x22u, -1, 0);
+        /* Some 32-bit start code (Watcom) takes the first break as the lowest stack address, so it
+         * must lie below the stack, which is at the end of the image region. */
+        const uint64_t size = 16u * 1024u * 1024u, region = process->emulator->region_address, next = process->next_map;
+        const int below = !process->is_64 && region >= 2u * size;
+        uint64_t result = linux_mmap(process, below ? (region - size - LINUX_PAGE) & ~(uint64_t)(LINUX_PAGE - 1u) : 0, size, 0x22u, -1, 0);
         if ((int64_t)result < 0) return 0;
+        if (result < region) process->next_map = next;
         process->brk_base = result;
         process->brk_current = result;
     }
@@ -3630,6 +3644,8 @@ static uint64_t freebsd_rt_sigreturn(xxemul_linux_process *process, uint64_t ucp
     xxemul *e = process->emulator;
     uint64_t *g = e->x86.gpr;
     uint64_t mctx = ucp + 16u, v = 0;
+    unsigned error = freebsd_avx_restore(process, mctx);
+    if (error) return linux_error(error);
 #define FREEBSD_MC(off) (linux_guest_value(process, mctx + (off), 8u, &v) ? v : 0u)
     g[XXEMUL_X86_RDI] = FREEBSD_MC(8u);
     g[XXEMUL_X86_RSI] = FREEBSD_MC(16u);

@@ -135,6 +135,7 @@ typedef struct xxemul_x86_block {
     uint8_t length;   /* of the instructions */
     uint8_t start;    /* of the last instruction */
     uint8_t compared; /* bytes of code that must be the same */
+    uint8_t repeat;   /* a flat block that can retire whole iterations */
     uint8_t code[XXEMUL_X86_BLOCK_OPERATIONS * 15u];
     xxemul_x86_fast_operation operation[XXEMUL_X86_BLOCK_OPERATIONS];
 } xxemul_x86_block;
@@ -1903,10 +1904,11 @@ decoded:
         const uint8_t *escape = code + instruction->encoding.prefix_size;
         if (escape[0] >= 0xd8u && escape[0] <= 0xdfu) *x87_opcode = xxemul_x87_instruction_opcode(escape);
     }
-    /* XLAT has no explicit operand in cdisasm. Its implicit memory lookup
-     * still uses the last segment prefix in the decoded instruction. */
-    if (xlat_segment && (instruction->opcode_flags & CDISASM_PREFIX_SEGMENT) != 0u && instruction->name_id == CDISASM_X86_NAME_XLATB) {
+    /* Implicit memory operands still use the last segment prefix. */
+    if (xlat_segment && (instruction->opcode_flags & CDISASM_PREFIX_SEGMENT) != 0u &&
+        (instruction->name_id == CDISASM_X86_NAME_XLATB || instruction->name_id == CDISASM_X86_NAME_VMASKMOVDQU)) {
         for (size_t i = 0; i < instruction->encoding.prefix_size; ++i) {
+            if (code[i] == 0xc4u || code[i] == 0xc5u) break;
             switch (code[i]) {
                 case 0x26u: *xlat_segment = CDISASM_X86_REG_ES; break;
                 case 0x2eu: *xlat_segment = CDISASM_X86_REG_CS; break;
@@ -3897,6 +3899,8 @@ static int xxemul_x86_bcd_available(const xxemul *emulator)
     return emulator->dos_mode || (emulator->arch == XXEMUL_ARCH_X86 && emulator->mode != XXEMUL_MODE_X86_64);
 }
 
+#include "xxemul_x86_avx.inc"
+
 xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
 {
     cdisasm_x86_instruction decoded;
@@ -4008,19 +4012,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             case CDISASM_X86_NAME_WBINVD:
             case CDISASM_X86_NAME_RDMSR:
             case CDISASM_X86_NAME_WRMSR: return xxemul_x86_windows_fault(emulator, UINT32_C(0xc0000096));
-            /* The emulated CPU does not advertise OSXSAVE/XSAVE (CPUID.01H:
-             * ECX bit 26/27) or RDRAND (bit 30). Real hardware raises #UD;
-             * deliver STATUS_ILLEGAL_INSTRUCTION so a protector's SEH can
-             * consume the probe instead of aborting the guest. */
-            case CDISASM_X86_NAME_XGETBV:
-            case CDISASM_X86_NAME_XSAVE:
-            case CDISASM_X86_NAME_XSAVE64:
-            case CDISASM_X86_NAME_XRSTOR:
-            case CDISASM_X86_NAME_XRSTOR64:
-            case CDISASM_X86_NAME_XSAVEOPT:
-            case CDISASM_X86_NAME_XSAVEOPT64:
-            case CDISASM_X86_NAME_XSAVEC:
-            case CDISASM_X86_NAME_XSAVEC64:
+            /* Supervisor XSTATE and random-number instructions are not advertised. */
             case CDISASM_X86_NAME_XSAVES:
             case CDISASM_X86_NAME_XSAVES64:
             case CDISASM_X86_NAME_XRSTORS:
@@ -4076,7 +4068,16 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
         status = XXEMUL_STATUS_OK;
         goto instruction_complete;
     }
+    if (instruction->opcode_flags & CDISASM_PREFIX_VEX) {
+        int handled;
+        status = avx_execute(emulator, instruction, next_ip, &handled, xlat_segment);
+        if (handled) goto instruction_complete;
+    }
     switch (instruction->name_id) {
+#include "xxemul_x86_avx_dispatch.inc"
+        case CDISASM_X86_NAME_XGETBV:
+            status = avx_execute(emulator, instruction, next_ip, NULL, xlat_segment);
+            break;
         case CDISASM_X86_NAME_VSTMXCSR:
         case CDISASM_X86_NAME_VLDMXCSR:
         case CDISASM_X86_NAME_STMXCSR:
@@ -4537,6 +4538,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             } else if (leaf == UINT32_C(0x80000008)) {
                 eax = UINT32_C(0x00003027); /* 39-bit phys, 48-bit virt */
             }
+            xxemul_x86_avx_cpuid(emulator->mode, leaf, subleaf, &eax, &ebx, &ecx, &edx);
             status = xxemul_x86_write_register(emulator, CDISASM_X86_REG_EAX, eax);
             if (status == XXEMUL_STATUS_OK) status = xxemul_x86_write_register(emulator, CDISASM_X86_REG_EBX, ebx);
             if (status == XXEMUL_STATUS_OK) status = xxemul_x86_write_register(emulator, CDISASM_X86_REG_ECX, ecx);
@@ -7445,6 +7447,11 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
     }
 
 instruction_complete:
+    if (status == XXEMUL_STATUS_OK && (instruction->opcode_flags & CDISASM_PREFIX_VEX) &&
+        instruction->opcode[0].type == CDISASM_OPERAND_REGISTER &&
+        instruction->opcode[0].reg >= CDISASM_X86_REG_XMM0 && instruction->opcode[0].reg <= CDISASM_X86_REG_XMM15 &&
+        (instruction->opcode[0].access & CDISASM_OPERAND_ACCESS_WRITE))
+        memset(emulator->x86.ymm_hi[instruction->opcode[0].reg - CDISASM_X86_REG_XMM0], 0, 16u);
 #if XXEMUL_ENABLE_ELF
     /* A synchronous SIGFPE has already installed the signal frame. */
     if (status == XXEMUL_STATUS_ADDRESS_FAULT && emulator->linux_process && emulator->dos_context_transfer) {

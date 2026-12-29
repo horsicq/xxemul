@@ -15,6 +15,7 @@
 
 static const uint8_t win_link_clsid[16] = {1, 0x14, 2, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46};
 static const uint8_t win_link_iid_ansi[16] = {0xee, 0x14, 2, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46};
+static const uint8_t win_link_iid_wide[16] = {0xf9, 0x14, 2, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46};
 static const uint8_t win_link_iid_persist[16] = {0x0c, 1, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46};
 static const uint8_t win_link_iid_persist_file[16] = {0x0b, 1, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46};
 static const uint8_t win_link_abi[] = {3, 1, 1, 5, 2, 2, 3, 2, 3, 2, 3, 2, 2, 2, 2, 2, 4, 3, 3, 3, 2};
@@ -34,8 +35,8 @@ struct win_shell_link {
     uint32_t references, show, icon_index;
     uint16_t hotkey;
     uint8_t dirty;
-    char target[WIN_LINK_PATH], description[WIN_LINK_PATH], directory[WIN_LINK_PATH];
-    char arguments[WIN_LINK_ARGUMENTS], icon[WIN_LINK_PATH], filename[WIN_LINK_PATH];
+    char target[WIN_LINK_PATH * 3u], description[WIN_LINK_PATH * 3u], directory[WIN_LINK_PATH * 3u];
+    char arguments[WIN_LINK_ARGUMENTS * 3u], icon[WIN_LINK_PATH * 3u], filename[WIN_LINK_PATH * 3u];
 };
 
 static void win_shell_links_destroy(xxemul_windows *process)
@@ -47,44 +48,31 @@ static void win_shell_links_destroy(xxemul_windows *process)
     }
 }
 
-static uint32_t win_link_read_text(xxemul_windows *process, uint64_t address, char *out, size_t capacity, uint8_t width)
+static int win_link_path(xxemul_windows *process, const char *input, char canonical[WIN_LINK_PATH * 3u], char host[2048])
 {
-    if (!address) return WIN_LINK_E_POINTER;
-    for (size_t i = 0u; i < capacity; ++i) {
-        uint64_t value;
-        if (address > UINT64_MAX - i * width || !win_load(process, address + i * width, width, &value)) return WIN_LINK_E_POINTER;
-        /* PersistFile paths use the same ANSI guest filesystem namespace as
-         * the other file APIs. Preserve only round-trippable path characters. */
-        uint8_t byte = width == 1u ? (uint8_t)value : win_reg_unansi((uint16_t)value);
-        if (width == 2u && win_reg_ansi(byte) != value) return WIN_LINK_E_INVALIDARG;
-        out[i] = (char)byte;
-        if (!value) return 0u;
-    }
-    return WIN_LINK_E_INVALIDARG;
-}
-
-static int win_link_path(xxemul_windows *process, const char *input, char canonical[WIN_LINK_PATH], char host[2048])
-{
+    uint8_t encoded[WIN_LINK_PATH * 2u];
     uint16_t wide[WIN_LINK_PATH], full[sizeof(process->guest_directory) + WIN_LINK_PATH];
-    size_t count = strlen(input), part;
-    if (!count || count >= WIN_LINK_PATH || strpbrk(input, "*?")) return 0;
-    for (size_t i = 0u; i < count; ++i) wide[i] = win_reg_ansi((uint8_t)input[i]);
+    size_t count = win_path_to_utf16(input, encoded, WIN_LINK_PATH), part;
+    if (!count || count == SIZE_MAX || strpbrk(input, "*?")) return 0;
+    for (size_t i = 0u; i < count; ++i) wide[i] = win_le16(encoded + i * 2u);
     size_t length = win_full_path_normalize(process->guest_directory, wide, count, full, &part);
     if (length < 3u || length >= WIN_LINK_PATH || (full[0] != 'c' && full[0] != 'C') || full[1] != ':' || full[2] != '\\') return 0;
-    for (size_t i = 0u; i < length; ++i) canonical[i] = (char)win_reg_unansi(full[i]);
-    canonical[length] = '\0';
-    return win_guest_path(process, canonical, host, 2048u);
+    return win_path_from_utf16(full, length, canonical, WIN_LINK_PATH * 3u) &&
+           win_guest_path(process, canonical, host, 2048u);
 }
 
 static size_t win_link_encode(const win_shell_link *link, uint8_t *bytes)
 {
     /* MS-SHLLINK: local fixed-volume LinkInfo followed by UTF-16 StringData.
      * The LocalBasePath carries the whole guest target and the suffix is empty. */
-    enum { HEADER = 76u, INFO_HEADER = 28u, VOLUME = 17u };
+    enum { HEADER = 76u, INFO_HEADER = 36u, VOLUME = 17u };
     const char *strings[] = {link->description, link->directory, link->arguments, link->icon};
     const uint32_t string_flags[] = {4u, 16u, 32u, 64u};
-    const size_t path_bytes = strlen(link->target) + 1u;
-    const size_t info_bytes = INFO_HEADER + VOLUME + path_bytes + 1u;
+    const size_t path_bytes = win_path_to_ansi(link->target, NULL, 0u) + 1u;
+    const size_t wide_path = win_path_to_utf16(link->target, NULL, 0u) + 1u;
+    const size_t suffix_offset = INFO_HEADER + VOLUME + path_bytes;
+    const size_t wide_offset = (suffix_offset + 2u) & ~(size_t)1u;
+    const size_t info_bytes = wide_offset + (wide_path + 1u) * 2u;
     size_t position = HEADER + info_bytes;
     uint32_t flags = 0x82u; /* HasLinkInfo | IsUnicode */
     uint8_t *info = bytes + HEADER;
@@ -98,21 +86,22 @@ static size_t win_link_encode(const win_shell_link *link, uint8_t *bytes)
     win_put32(info + 8u, 1u); /* VolumeIDAndLocalBasePath */
     win_put32(info + 12u, INFO_HEADER);
     win_put32(info + 16u, INFO_HEADER + VOLUME);
-    win_put32(info + 24u, (uint32_t)(info_bytes - 1u));
+    win_put32(info + 24u, (uint32_t)suffix_offset);
+    win_put32(info + 28u, (uint32_t)wide_offset);
+    win_put32(info + 32u, (uint32_t)(info_bytes - 2u));
     win_put32(info + INFO_HEADER, VOLUME);
     win_put32(info + INFO_HEADER + 4u, 3u); /* DRIVE_FIXED */
     win_put32(info + INFO_HEADER + 12u, 16u);
-    memcpy(info + INFO_HEADER + VOLUME, link->target, path_bytes);
+    (void)win_path_to_ansi(link->target, (char *)info + INFO_HEADER + VOLUME, path_bytes);
+    (void)win_path_to_utf16(link->target, info + wide_offset, wide_path);
     for (size_t field = 0u; field < sizeof(strings) / sizeof(strings[0]); ++field) {
-        size_t length = strlen(strings[field]);
+        size_t length = win_path_to_utf16(strings[field], NULL, 0u);
         if (!length) continue;
         flags |= string_flags[field];
         win_put16(bytes + position, (uint16_t)length);
         position += 2u;
-        for (size_t i = 0u; i < length; ++i) {
-            win_put16(bytes + position, win_reg_ansi((uint8_t)strings[field][i]));
-            position += 2u;
-        }
+        (void)win_path_to_utf16(strings[field], bytes + position, length + 1u);
+        position += length * 2u;
     }
     win_put32(bytes + 20u, flags);
     return position + 4u; /* Zero terminal ExtraData block. */
@@ -120,17 +109,16 @@ static size_t win_link_encode(const win_shell_link *link, uint8_t *bytes)
 
 static uint32_t win_link_save(xxemul_windows *process, win_shell_link *link, uint64_t filename, int remember)
 {
-    char input[WIN_LINK_PATH], canonical[WIN_LINK_PATH], host[2048];
-    uint8_t bytes[256u + 7u * WIN_LINK_PATH + 2u * WIN_LINK_ARGUMENTS] = {0};
+    char input[WIN_LINK_PATH * 3u], canonical[WIN_LINK_PATH * 3u], host[2048];
+    uint8_t bytes[256u + 11u * WIN_LINK_PATH + 2u * WIN_LINK_ARGUMENTS] = {0};
     if (!link->target[0]) return UINT32_C(0x800300fc); /* STG_E_INVALIDNAME */
     if (filename) {
-        uint32_t error = win_link_read_text(process, filename, input, sizeof(input), 2u);
-        if (error) return error;
+        if (win_guest_path_text(process, filename, input, sizeof(input), 1) != WIN_PATH_OK) return WIN_LINK_E_INVALIDARG;
     } else memcpy(input, link->filename, sizeof(input));
     if (!win_link_path(process, input, canonical, host) || win_equal(host, process->program_path))
         return UINT32_C(0x80030005); /* STG_E_ACCESSDENIED */
     size_t length = win_link_encode(link, bytes);
-    if (!win_guest_file_replace(host, (const char *)bytes, length)) return UINT32_C(0x8003001d); /* STG_E_WRITEFAULT */
+    if (!win_guest_file_replace(process, host, (const char *)bytes, length)) return UINT32_C(0x8003001d); /* STG_E_WRITEFAULT */
     if (remember) {
         memcpy(link->filename, canonical, strlen(canonical) + 1u);
         link->dirty = 0u;
@@ -142,6 +130,7 @@ static unsigned win_link_interface(const uint8_t iid[16])
 {
     if (!memcmp(iid, win_rpc_iunknown, 16u) || !memcmp(iid, win_link_iid_ansi, 16u)) return 1u;
     if (!memcmp(iid, win_link_iid_persist, 16u) || !memcmp(iid, win_link_iid_persist_file, 16u)) return 2u;
+    if (!memcmp(iid, win_link_iid_wide, 16u)) return 3u;
     return 0u;
 }
 
@@ -180,7 +169,7 @@ static uint32_t win_shell_create_instance(xxemul_windows *process, const uint64_
     if (count >= WIN_LINK_LIMIT) return WIN_LINK_E_OUTOFMEMORY;
     win_shell_link *link = calloc(1u, sizeof(*link));
     if (!link) return WIN_LINK_E_OUTOFMEMORY;
-    link->address = win_heap_alloc(process, 2u * width);
+    link->address = win_heap_alloc(process, 3u * width);
     if (!link->address) {
         free(link);
         return WIN_LINK_E_OUTOFMEMORY;
@@ -195,7 +184,9 @@ static uint32_t win_shell_create_instance(xxemul_windows *process, const uint64_
         if (!win_store(process, primary + i * width, width, thunks + i * WIN_THUNK_STRIDE)) goto fault;
     for (size_t i = 0u; i < sizeof(win_link_persist_abi); ++i)
         if (!win_store(process, persist + i * width, width, thunks + (sizeof(win_link_abi) + i) * WIN_THUNK_STRIDE)) goto fault;
-    if (!win_store(process, link->address, width, primary) || !win_store(process, link->address + width, width, persist)) goto fault;
+    if (!win_store(process, link->address, width, primary) ||
+        !win_store(process, link->address + width, width, persist) ||
+        !win_store(process, link->address + 2u * width, width, primary)) goto fault;
     uint32_t result = win_link_publish(process, link, iface, args[4]);
     if (!result) return 0u;
 fault:
@@ -203,9 +194,10 @@ fault:
     return WIN_LINK_E_POINTER;
 }
 
-static uint32_t win_link_ansi_call(xxemul_windows *process, win_shell_link *link, unsigned method, const uint64_t *args)
+static uint32_t win_link_primary_call(xxemul_windows *process, win_shell_link *link, unsigned method, const uint64_t *args)
 {
-    char input[WIN_LINK_ARGUMENTS], path[WIN_LINK_PATH], host[2048];
+    char input[WIN_LINK_ARGUMENTS * 3u], path[WIN_LINK_PATH * 3u], host[2048];
+    int wide = args[0] != link->address;
     char *destination;
     switch (method) {
         case 7u: destination = link->description; break;
@@ -217,8 +209,10 @@ static uint32_t win_link_ansi_call(xxemul_windows *process, win_shell_link *link
         case 15u: link->show = args[1] == 3u || args[1] == 7u ? (uint32_t)args[1] : 1u; link->dirty = 1u; return 0u;
         default: return WIN_LINK_E_NOTIMPL;
     }
-    uint32_t result = win_link_read_text(process, args[1], input, method == 11u ? sizeof(input) : WIN_LINK_PATH, 1u);
-    if (result) return result;
+    size_t units = method == 11u ? WIN_LINK_ARGUMENTS : WIN_LINK_PATH;
+    win_path_read read = win_guest_path_text(process, args[1], input, units * 3u, wide);
+    if (read == WIN_PATH_BAD_POINTER) return WIN_LINK_E_POINTER;
+    if (read != WIN_PATH_OK || win_path_to_utf16(input, NULL, 0u) >= units) return WIN_LINK_E_INVALIDARG;
     const char *value = input;
     if (method == 20u || ((method == 9u || method == 17u) && input[0])) {
         if (!win_link_path(process, input, path, host)) return WIN_LINK_E_INVALIDARG;
@@ -246,7 +240,7 @@ static uint32_t win_link_method(xxemul_windows *process, win_shell_link **slot, 
         if (!remaining) win_link_drop(process, slot);
         return remaining;
     }
-    if (!persist) return win_link_ansi_call(process, link, method, args);
+    if (!persist) return win_link_primary_call(process, link, method, args);
     switch (method) {
         case 3u: return args[1] && win_write(process, args[1], win_link_clsid, sizeof(win_link_clsid)) ? 0u : WIN_LINK_E_POINTER;
         case 4u: return !link->dirty; /* S_OK when dirty, S_FALSE otherwise. */
@@ -271,7 +265,8 @@ static int win_shell_link_try_step(xxemul_windows *process, uint64_t ip, xxemul_
     for (uint8_t i = 0u; i < count; ++i)
         if (!win_get_arg(process, i, &args[i])) return 1;
     win_shell_link **slot = &process->shell_links;
-    while (*slot && (*slot)->address + (persist ? width : 0u) != args[0]) slot = &(*slot)->next;
+    while (*slot && (persist ? (*slot)->address + width != args[0] :
+           (*slot)->address != args[0] && (*slot)->address + 2u * width != args[0])) slot = &(*slot)->next;
     if (!*slot) return 1;
     cpu->gpr[XXEMUL_X86_RAX] = win_link_method(process, slot, persist, method, args);
     cpu->ip = return_address;

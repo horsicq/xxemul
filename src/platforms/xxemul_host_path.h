@@ -14,9 +14,6 @@ struct xx_io_device;
 
 /* Canonical root, UTF-8 on Windows (UTF-8 input, with legacy ANSI fallback). */
 int xxemul_host_root_path(char *root, size_t capacity, const char *workdir);
-/* Only for the Windows guest, whose host filesystem calls still use ANSI APIs:
- * return a canonical root as lossless ANSI bytes, or fail if unrepresentable. */
-int xxemul_host_dos_root_path(char *root, size_t capacity, const char *workdir);
 /* Upgrade a bounded state-file host path from legacy ANSI to UTF-8 on Windows.
  * Terminates the field first. Valid UTF-8 stays unchanged; fails when it would not fit. */
 int xxemul_host_path_upgrade(char *path, size_t capacity);

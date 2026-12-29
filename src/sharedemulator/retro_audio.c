@@ -22,7 +22,9 @@ enum {
     WASAPI_TARGET_MS = 120,
     WASAPI_REFILL_MS = 10,
     WASAPI_RETRY_MS = 250,
-    WASAPI_TRANSFER_FRAMES = 1024
+    WASAPI_TRANSFER_FRAMES = 1024,
+    QUIET_STEP = 32, /* about -60 dB */
+    QUIET_MS = 50
 };
 
 struct retro_audio {
@@ -35,6 +37,8 @@ struct retro_audio {
     int16_t pending[WASAPI_TRANSFER_FRAMES];
     UINT32 pending_offset;
     UINT32 pending_frames;
+    int16_t last_sample; /* the level the sound has stayed at, before the volume */
+    UINT32 quiet_frames; /* for how long */
     int needs_work;
     int com_initialized;
     int started;
@@ -57,6 +61,7 @@ static void lost_device(retro_audio *audio)
 {
     release_device(audio);
     audio->pending_frames = 0;
+    audio->quiet_frames = 0;
     audio->needs_work = 0;
     audio->retry_at = GetTickCount64() + WASAPI_RETRY_MS;
 }
@@ -132,6 +137,23 @@ int retro_audio_needs_work(const retro_audio *audio)
     return audio && audio->client && audio->needs_work;
 }
 
+/* True when leaving out the samples just read cannot be heard: the sound has stayed at one level for longer
+ * than half a wave of the lowest tone, so this is silence and not the flat top of a square wave. */
+static int is_silence(retro_audio *audio)
+{
+    for (UINT32 i = 0; i < audio->pending_frames; ++i) {
+        const int step = (int)audio->pending[i] - audio->last_sample;
+        if (step > QUIET_STEP || step < -QUIET_STEP) {
+            audio->last_sample = audio->pending[audio->pending_frames - 1u];
+            audio->quiet_frames = 0;
+            return 0;
+        }
+    }
+    if (audio->quiet_frames >= XXEMUL_AUDIO_SAMPLE_RATE * QUIET_MS / 1000) return 1;
+    audio->quiet_frames += audio->pending_frames;
+    return 0;
+}
+
 void retro_audio_pump(retro_audio *audio, guest_machine *guest, int guest_finished)
 {
     if (!audio || !guest) return;
@@ -161,6 +183,13 @@ void retro_audio_pump(retro_audio *audio, guest_machine *guest, int guest_finish
             if (!audio->pending_frames) break;
             {
                 int level = audio->muted ? 0 : audio->volume;
+                const int silence = is_silence(audio);
+                /* A guest on the host's clock makes sound before the device starts to play, and would stay that far
+                 * ahead: late, and with no room left to catch up after a delay. Silence beyond the reserve is dropped. */
+                if (padding >= audio->target_frames && (silence || !level)) {
+                    audio->pending_frames = 0;
+                    continue;
+                }
                 if (level != 100) {
                     UINT32 i, count = audio->pending_frames;
                     for (i = 0; i < count; ++i) audio->pending[i] = (int16_t)((int)audio->pending[i] * level / 100);
@@ -215,6 +244,7 @@ void retro_audio_drop(retro_audio *audio)
     audio->started = 0;
     audio->paused = 0;
     audio->pending_frames = 0;
+    audio->quiet_frames = 0;
     if (audio->client && FAILED(IAudioClient_Reset(audio->client))) {
         lost_device(audio);
         return;

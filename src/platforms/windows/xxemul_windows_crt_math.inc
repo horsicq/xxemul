@@ -65,30 +65,32 @@ struct win_crt_math {
 static double win_math_chgsign(double value) { return -value; }
 static float win_math_chgsignf(float value) { return -value; }
 
-#if defined(_WIN32)
+#if defined(_WIN32) && defined(_MSC_VER)
 #define WIN_MATH_SCALB _scalb
+#else
+#define WIN_MATH_SCALB scalbln
+#endif
+
+#if defined(_WIN32) && defined(_MSC_VER)
 #define WIN_MATH_J0 _j0
 #define WIN_MATH_J1 _j1
 #define WIN_MATH_JN _jn
 #define WIN_MATH_Y0 _y0
 #define WIN_MATH_Y1 _y1
 #define WIN_MATH_YN _yn
+#define WIN_MATH_BESSEL(entry, name, kind, host) entry(name, kind, host, C, EXPORT_SET_9, 3u)
 #elif defined(__unix__) || defined(__APPLE__)
-#define WIN_MATH_SCALB scalbln
 #define WIN_MATH_J0 j0
 #define WIN_MATH_J1 j1
 #define WIN_MATH_JN jn
 #define WIN_MATH_Y0 y0
 #define WIN_MATH_Y1 y1
 #define WIN_MATH_YN yn
+#define WIN_MATH_BESSEL(entry, name, kind, host) entry(name, kind, host, C, EXPORT_SET_9, 3u)
 #else
-#define WIN_MATH_SCALB scalbln
-#define WIN_MATH_J0 NULL
-#define WIN_MATH_J1 NULL
-#define WIN_MATH_JN NULL
-#define WIN_MATH_Y0 NULL
-#define WIN_MATH_Y1 NULL
-#define WIN_MATH_YN NULL
+/* Strict C11 MinGW hides the Bessel declarations. Retain the guest export
+ * slots and refuse calls on hosts without a declared implementation. */
+#define WIN_MATH_BESSEL(entry, name, kind, host) entry(name, REFUSE, NULL, C, EXPORT_SET_9, 3u)
 #endif
 
 #define MATH_HOST_CABS(fn, data) {.CABS = fn}
@@ -308,9 +310,9 @@ static float win_math_chgsignf(float value) { return -value; }
     MATH_ENTRY(_hypotf, F2, hypotf, C, EXPORT_SET_14, 3u) \
     MATH_ENTRY(_isnan, ISNAN, none, C, EXPORT_SET_9, 0u) \
     MATH_ENTRY(_isnanf, ISNANF, none, C, EXPORT_SET_13, 0u) \
-    MATH_ENTRY(_j0, D1, WIN_MATH_J0, C, EXPORT_SET_9, 3u) \
-    MATH_ENTRY(_j1, D1, WIN_MATH_J1, C, EXPORT_SET_9, 3u) \
-    MATH_ENTRY(_jn, ID, WIN_MATH_JN, C, EXPORT_SET_9, 3u) \
+    WIN_MATH_BESSEL(MATH_ENTRY, _j0, D1, WIN_MATH_J0) \
+    WIN_MATH_BESSEL(MATH_ENTRY, _j1, D1, WIN_MATH_J1) \
+    WIN_MATH_BESSEL(MATH_ENTRY, _jn, ID, WIN_MATH_JN) \
     MATH_ENTRY(_ld_int, REFUSE, none, C, EXPORT_SET_3, 3u) \
     MATH_ENTRY(_ldclass, CLASS, none, C, EXPORT_SET_2, 3u) \
     MATH_ENTRY(_ldexp, REFUSE, none, C, EXPORT_SET_3, 3u) \
@@ -349,9 +351,9 @@ static float win_math_chgsignf(float value) { return -value; }
     MATH_ENTRY(_wcstold_l, TEXT, WIN_TEXT_END | WIN_TEXT_WIDE | WIN_TEXT_LOCALE | WIN_TEXT_MODERN, C, EXPORT_SET_2, 3u) \
     MATH_ENTRY(_wtof, TEXT, WIN_TEXT_WIDE, C, EXPORT_SET_7, 3u) \
     MATH_ENTRY(_wtof_l, TEXT, WIN_TEXT_WIDE | WIN_TEXT_LOCALE, C, EXPORT_SET_6, 3u) \
-    MATH_ENTRY(_y0, D1, WIN_MATH_Y0, C, EXPORT_SET_9, 3u) \
-    MATH_ENTRY(_y1, D1, WIN_MATH_Y1, C, EXPORT_SET_9, 3u) \
-    MATH_ENTRY(_yn, ID, WIN_MATH_YN, C, EXPORT_SET_9, 3u) \
+    WIN_MATH_BESSEL(MATH_ENTRY, _y0, D1, WIN_MATH_Y0) \
+    WIN_MATH_BESSEL(MATH_ENTRY, _y1, D1, WIN_MATH_Y1) \
+    WIN_MATH_BESSEL(MATH_ENTRY, _yn, ID, WIN_MATH_YN) \
     MATH_ENTRY(abs, ABS, none, C, EXPORT_SET_18, 0u) \
     MATH_ENTRY(acos, D1, acos, C, EXPORT_SET_9, 3u) \
     MATH_ENTRY(acosf, F1, acosf, C, EXPORT_SET_17, 2u) \

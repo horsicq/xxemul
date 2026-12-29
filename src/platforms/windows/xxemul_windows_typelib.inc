@@ -139,7 +139,7 @@ static BOOL CALLBACK win_typelib_first_resource(HMODULE module, LPCWSTR type, LP
     return FALSE;
 }
 
-static HRESULT win_typelib_reflect_resource(HMODULE module, ITypeLib **library)
+static HRESULT win_typelib_reflect_resource(xxemul_windows *process, HMODULE module, ITypeLib **library)
 {
     HRSRC resource = NULL;
     (void)EnumResourceNamesW(module, L"TYPELIB", win_typelib_first_resource, (LONG_PTR)&resource);
@@ -150,6 +150,29 @@ static HRESULT win_typelib_reflect_resource(HMODULE module, ITypeLib **library)
 
     /* OleAut32 sees only a standalone type-library blob. A PE resource is
      * never passed to the executable loader or registered on the host. */
+    win_scratch *journal = win_scratch_at(process);
+    if (journal) {
+        char directory[2048], path[2048];
+        if (!win_scratch_prepare(process) || !win_scratch_make_directory(journal->root, directory, sizeof(directory)))
+            return TYPE_E_IOERROR;
+        HRESULT status = TYPE_E_IOERROR;
+        if (win_scratch_join(path, sizeof(path), directory, "type.tlb")) {
+            HANDLE file = win_host_create_file(path, GENERIC_WRITE, 0u, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY);
+            if (file != INVALID_HANDLE_VALUE) {
+                DWORD written = 0u;
+                BOOL stored = WriteFile(file, bytes, size, &written, NULL);
+                CloseHandle(file);
+                if (stored && written == size) {
+                    wchar_t buffer[MAX_PATH];
+                    wchar_t *native = win_host_native_long(path, buffer, MAX_PATH);
+                    if (native) status = LoadTypeLibEx(native, REGKIND_NONE, library);
+                    win_host_native_free(native, buffer);
+                }
+            }
+        }
+        (void)win_scratch_remove_tree(directory);
+        return status;
+    }
     WCHAR directory[MAX_PATH + 1u], path[MAX_PATH + 1u];
     DWORD length = GetTempPathW(MAX_PATH + 1u, directory);
     if (!length || length >= MAX_PATH + 1u || !GetTempFileNameW(directory, L"cxt", 0u, path)) return TYPE_E_IOERROR;
@@ -165,7 +188,7 @@ static HRESULT win_typelib_reflect_resource(HMODULE module, ITypeLib **library)
     return result;
 }
 
-static HRESULT win_typelib_reflect(const WCHAR *path, ITypeLib **library)
+static HRESULT win_typelib_reflect(xxemul_windows *process, const WCHAR *path, ITypeLib **library)
 {
     HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (file == INVALID_HANDLE_VALUE) return TYPE_E_CANTLOADLIBRARY;
@@ -178,7 +201,7 @@ static HRESULT win_typelib_reflect(const WCHAR *path, ITypeLib **library)
         } else if (bytes[0] == 'M' && bytes[1] == 'Z') {
             HMODULE resource = LoadLibraryExW(path, NULL, LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
             if (resource) {
-                result = win_typelib_reflect_resource(resource, library);
+                result = win_typelib_reflect_resource(process, resource, library);
                 FreeLibrary(resource);
             }
         }
@@ -190,21 +213,18 @@ static HRESULT win_typelib_reflect(const WCHAR *path, ITypeLib **library)
 static HRESULT win_typelib_load(xxemul_windows *process, const uint64_t *args, int extended)
 {
     char guest[1024], path[2048];
-    WCHAR guest_path[1024], native_path[2048];
+    WCHAR native_path[MAX_PATH];
     uint64_t output = args[extended ? 2u : 1u];
     if (!output || !win_store(process, output, win_word_size(process->emulator), 0u)) return E_INVALIDARG;
     if (process->emulator->arch != XXEMUL_ARCH_X86) return E_NOTIMPL;
     if (extended && (uint32_t)args[1] != REGKIND_DEFAULT && (uint32_t)args[1] != REGKIND_NONE) return E_NOTIMPL;
-    if (!win_storage_name(process, args[0], guest_path, sizeof(guest_path) / sizeof(*guest_path))) return E_INVALIDARG;
-    const UINT acp = GetACP();
-    BOOL changed = FALSE;
-    if (!WideCharToMultiByte(acp, acp == CP_UTF8 ? WC_ERR_INVALID_CHARS : WC_NO_BEST_FIT_CHARS, guest_path, -1,
-                             guest, (int)sizeof(guest), NULL, acp == CP_UTF8 ? NULL : &changed) || changed) return TYPE_E_CANTLOADLIBRARY;
-    if (!win_guest_path(process, guest, path, sizeof(path)) ||
-        !MultiByteToWideChar(CP_ACP, 0, path, -1, native_path, (int)(sizeof(native_path) / sizeof(*native_path))))
-        return TYPE_E_CANTLOADLIBRARY;
+    if (win_guest_path_text(process, args[0], guest, sizeof(guest), 1) != WIN_PATH_OK) return E_INVALIDARG;
+    if (!win_guest_path(process, guest, path, sizeof(path))) return TYPE_E_CANTLOADLIBRARY;
+    WCHAR *native = win_host_native_long(path, native_path, MAX_PATH);
+    if (!native) return TYPE_E_CANTLOADLIBRARY;
     ITypeLib *library = NULL;
-    HRESULT result = win_typelib_reflect(native_path, &library);
+    HRESULT result = win_typelib_reflect(process, native, &library);
+    win_host_native_free(native, native_path);
     return SUCCEEDED(result) ? win_typelib_publish(process, (IUnknown *)library, 0, output) : result;
 }
 

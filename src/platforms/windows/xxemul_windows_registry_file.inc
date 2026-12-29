@@ -10,6 +10,7 @@ typedef char win_registry_native_path;
 
 struct win_registry_file {
     win_registry_native_path *path;
+    char *journal_path;
 #if defined(_WIN32)
     HANDLE lock;
 #else
@@ -167,6 +168,7 @@ static void win_registry_file_close(win_registry_file *file)
     if (file->lock >= 0) close(file->lock);
 #endif
     free(file->path);
+    free(file->journal_path);
     free(file);
 }
 
@@ -200,7 +202,7 @@ static xxemul_status win_registry_file_load(const win_registry_file *file, win_r
     return status;
 }
 
-static xxemul_status win_registry_file_open(const char *utf8_path, win_registry *registry, win_registry_file **out)
+static xxemul_status win_registry_file_open(const char *utf8_path, win_registry *registry, win_registry_file **out, int scratch)
 {
     if (!out) return XXEMUL_STATUS_INVALID_ARGUMENT;
     *out = NULL;
@@ -216,23 +218,32 @@ static xxemul_status win_registry_file_open(const char *utf8_path, win_registry 
     xxemul_status status = XXEMUL_STATUS_INVALID_ARGUMENT;
     file->path = win_registry_file_absolute(utf8_path, &status);
     if (!file->path) goto failed;
-    win_registry_native_path *lock_path = win_registry_file_suffix(file->path, ".lock");
-    status = XXEMUL_STATUS_OUT_OF_MEMORY;
-    if (!lock_path) goto failed;
+    if (scratch) {
+        /* The journal is already private. A lock sibling would become a
+         * guest file and could be copied to the published snapshot. */
+        size_t length = strlen(utf8_path) + 1u;
+        file->journal_path = malloc(length);
+        if (!file->journal_path) { status = XXEMUL_STATUS_OUT_OF_MEMORY; goto failed; }
+        memcpy(file->journal_path, utf8_path, length);
+    } else {
+        win_registry_native_path *lock_path = win_registry_file_suffix(file->path, ".lock");
+        status = XXEMUL_STATUS_OUT_OF_MEMORY;
+        if (!lock_path) goto failed;
 
-    status = XXEMUL_STATUS_IO_ERROR;
+        status = XXEMUL_STATUS_IO_ERROR;
 #if defined(_WIN32)
-    file->lock = CreateFileW(lock_path, GENERIC_READ | GENERIC_WRITE | DELETE, 0u, NULL, CREATE_NEW,
-                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_DELETE_ON_CLOSE, NULL);
-    free(lock_path);
-    if (file->lock == INVALID_HANDLE_VALUE || GetFileType(file->lock) != FILE_TYPE_DISK) goto failed;
+        file->lock = CreateFileW(lock_path, GENERIC_READ | GENERIC_WRITE | DELETE, 0u, NULL, CREATE_NEW,
+                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+        free(lock_path);
+        if (file->lock == INVALID_HANDLE_VALUE || GetFileType(file->lock) != FILE_TYPE_DISK) goto failed;
 #else
-    file->lock = open(lock_path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
-    free(lock_path);
-    struct stat information;
-    if (file->lock < 0 || fstat(file->lock, &information) != 0 || !S_ISREG(information.st_mode) ||
-        flock(file->lock, LOCK_EX | LOCK_NB) != 0) goto failed;
+        file->lock = open(lock_path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
+        free(lock_path);
+        struct stat information;
+        if (file->lock < 0 || fstat(file->lock, &information) != 0 || !S_ISREG(information.st_mode) ||
+            flock(file->lock, LOCK_EX | LOCK_NB) != 0) goto failed;
 #endif
+    }
     status = win_registry_file_load(file, registry);
     if (status != XXEMUL_STATUS_OK) goto failed;
     *out = file;
@@ -344,8 +355,13 @@ xxemul_status xxemul_windows_export_registry_file(xxemul_windows *process, const
 #endif
     if (same && win_registry_file_kind(target) == WIN_REGISTRY_PATH_REGULAR)
         status = XXEMUL_STATUS_OK;
-    else
+    else if (!win_scratch_prepare(process)) status = XXEMUL_STATUS_LIMIT_REACHED;
+    else {
         status = win_registry_file_write(target, &process->registry, 0);
+        if (status != XXEMUL_STATUS_OK) win_scratch_fail(process, status);
+        else if (!win_scratch_record(process, host, XXEMUL_WINDOWS_SCRATCH_WRITE, NULL))
+            status = XXEMUL_STATUS_LIMIT_REACHED;
+    }
     free(target);
     return status;
 }

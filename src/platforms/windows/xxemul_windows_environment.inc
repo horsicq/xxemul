@@ -3,8 +3,8 @@
 static int win_set_guest_directory(xxemul_windows *process, const char *guest)
 {
     char host[2048], original[2048], root[2048], normalized[1024], drive = 'C';
-    const char *mounted;
-    size_t root_length, suffix_length, i, length;
+    const char *mounted, *suffix;
+    size_t suffix_length, i, length;
     uint8_t width = win_word_size(process->emulator);
     uint64_t descriptor = process->runtime_base + 0x4000u + (width == 8u ? 0x38u : 0x24u);
     if (!guest || !*guest) { process->last_error = 87u; return 0; }
@@ -15,64 +15,49 @@ static int win_set_guest_directory(xxemul_windows *process, const char *guest)
     if ((mounted = win_mounted_root(process, guest, &drive)) != NULL) (void)win_copy(root, sizeof(root), mounted);
 #if defined(_WIN32)
     {
-        DWORD attributes = GetFileAttributesA(host);
+        DWORD attributes = win_host_get_attributes(host);
         if (attributes == INVALID_FILE_ATTRIBUTES) { process->last_error = GetLastError(); return 0; }
         if (!(attributes & FILE_ATTRIBUTE_DIRECTORY)) { process->last_error = 267u; return 0; }
     }
 #else
     {
-        struct stat attributes;
-        if (stat(host, &attributes)) { process->last_error = errno == EACCES ? 5u : 3u; return 0; }
-        if (!S_ISDIR(attributes.st_mode)) { process->last_error = 267u; return 0; }
+        int kind = xxemul_host_path_kind(host);
+        if (!kind) { process->last_error = errno == EACCES ? 5u : 3u; return 0; }
+        if (kind != 2) { process->last_error = 267u; return 0; }
     }
 #endif
-    root_length = strlen(root);
-    while (root_length > 1u && root[root_length - 1u] == '/') --root_length;
     /* The redirected host may live under a private journal outside the drive.
      * Confinement and the guest-visible suffix always use the original path. */
-    if (strncmp(original, root, root_length) || (original[root_length] && original[root_length] != '/')) {
+    suffix = xxemul_host_path_relative(root, original);
+    if (!suffix) {
         process->last_error = 5u; return 0;
     }
-    suffix_length = strlen(original + root_length);
-    if (suffix_length && original[root_length] == '/') --suffix_length;
+    suffix_length = strlen(suffix);
     if (suffix_length > sizeof(normalized) - 4u) { process->last_error = 206u; return 0; }
     memcpy(normalized, "C:\\", 4u);
     normalized[0] = drive;
     for (i = 0u; i < suffix_length; ++i) {
-        char character = original[root_length + 1u + i];
+        char character = suffix[i];
         normalized[3u + i] = character == '/' ? '\\' : character;
     }
     normalized[3u + suffix_length] = 0;
-    length = strlen(normalized);
-    if (!win_write_wide(process, process->runtime_base + 0x18c00u, normalized, 1024u) ||
+    length = win_path_to_utf16(normalized, NULL, 0u);
+    if (length == SIZE_MAX || !win_write_path(process, process->runtime_base + 0x18c00u, normalized, 1024u, 1) ||
         !win_store(process, descriptor, 2u, length * 2u) ||
         !win_store(process, descriptor + 2u, 2u, (length + 1u) * 2u) ||
         !win_store(process, descriptor + (width == 8u ? 8u : 4u), width, process->runtime_base + 0x18c00u)) {
         process->last_error = 998u; return 0;
     }
-    memcpy(process->guest_directory, normalized, length + 1u);
+    memcpy(process->guest_directory, normalized, suffix_length + 4u);
     return 1;
 }
 
-/* The existing environment block uses the modeled ANSI code page (1252).
- * Unrepresentable Unicode fails explicitly rather than silently changing it. */
 static int win_environment_text(xxemul_windows *process, uint64_t address, int wide, char *out, size_t capacity)
 {
-    size_t i;
     if (!address) { process->last_error = 87u; return 0; }
-    for (i = 0u; i < capacity; ++i) {
-        uint64_t value;
-        uint8_t encoded;
-        if (address > UINT64_MAX - i * (wide ? 2u : 1u) ||
-            !win_load(process, address + i * (wide ? 2u : 1u), wide ? 2u : 1u, &value)) {
-            process->last_error = 998u; return 0;
-        }
-        encoded = wide ? win_reg_unansi((uint16_t)value) : (uint8_t)value;
-        if (wide && win_reg_ansi(encoded) != value) { process->last_error = 1113u; return 0; }
-        out[i] = (char)encoded;
-        if (!value) return 1;
-    }
-    process->last_error = 206u;
+    win_path_read status = win_guest_path_read(process, address, out, capacity, wide, 1);
+    if (status == WIN_PATH_OK) return 1;
+    process->last_error = win_path_error(status, 206u);
     return 0;
 }
 
@@ -80,7 +65,7 @@ static xxemul_status win_environment_call(xxemul_windows *process, const char *n
 {
     char key[WIN_ENV_MAX_BYTES], value[WIN_ENV_MAX_BYTES];
     int wide = win_suffix(name, "W");
-    size_t offset = 0u, length, i;
+    size_t offset = 0u, length;
     *result = 0u;
     if (!win_environment_text(process, arg[0], wide, key, sizeof(key))) return XXEMUL_STATUS_OK;
     if (!key[0] || win_environment_separator(key)) { process->last_error = 87u; return XXEMUL_STATUS_OK; }
@@ -96,15 +81,13 @@ static xxemul_status win_environment_call(xxemul_windows *process, const char *n
         const char *entry = process->environment_data + offset;
         if (win_environment_match(entry, key)) {
             const char *contents = entry + strlen(key) + 1u;
-            length = strlen(contents);
+            length = wide ? win_path_to_utf16(contents, NULL, 0u) : win_path_to_ansi(contents, NULL, 0u);
+            if (length == SIZE_MAX) { process->last_error = 1113u; return XXEMUL_STATUS_OK; }
             if ((uint32_t)arg[2] <= length) { *result = length + 1u; return XXEMUL_STATUS_OK; }
             if (!arg[1] || !win_memory_span(process, arg[1], (length + 1u) * (wide ? 2u : 1u))) {
                 process->last_error = 998u; return XXEMUL_STATUS_OK;
             }
-            if (wide) {
-                for (i = 0u; i <= length; ++i)
-                    if (!win_store(process, arg[1] + i * 2u, 2u, win_reg_ansi((uint8_t)contents[i]))) return XXEMUL_STATUS_ADDRESS_FAULT;
-            } else if (!win_write(process, arg[1], contents, length + 1u)) return XXEMUL_STATUS_ADDRESS_FAULT;
+            if (!win_write_path(process, arg[1], contents, length + 1u, wide)) return XXEMUL_STATUS_ADDRESS_FAULT;
             *result = length;
             if (!length) process->last_error = 0u;
             return XXEMUL_STATUS_OK;
@@ -118,24 +101,75 @@ static xxemul_status win_environment_call(xxemul_windows *process, const char *n
 static xxemul_status win_current_directory_call(xxemul_windows *process, const char *name, const uint64_t *arg, uint64_t *result)
 {
     int wide = win_suffix(name, "W");
-    size_t length = strlen(process->guest_directory);
+    size_t length;
     char directory[1024];
     *result = 0u;
     if (win_prefix(name, "SetCurrentDirectory")) {
-        if (!arg[0] || !win_guest_string(process, arg[0], directory, sizeof(directory), wide)) {
-            process->last_error = arg[0] ? 998u : 87u; return XXEMUL_STATUS_OK;
+        win_path_read status = win_guest_path_text(process, arg[0], directory, sizeof(directory), wide);
+        if (status != WIN_PATH_OK) {
+            process->last_error = win_path_error(status, 206u);
+            return XXEMUL_STATUS_OK;
         }
         *result = win_set_guest_directory(process, directory) ? 1u : 0u;
         return XXEMUL_STATUS_OK;
     }
+    length = wide ? win_path_to_utf16(process->guest_directory, NULL, 0u) : win_path_to_ansi(process->guest_directory, NULL, 0u);
+    if (length == SIZE_MAX) { process->last_error = 1113u; return XXEMUL_STATUS_OK; }
     if ((uint32_t)arg[0] <= length) { *result = length + 1u; return XXEMUL_STATUS_OK; }
     if (!arg[1] || !win_memory_span(process, arg[1], (length + 1u) * (wide ? 2u : 1u))) {
         process->last_error = 998u; return XXEMUL_STATUS_OK;
     }
-    if (wide) {
-        if (!win_write_wide(process, arg[1], process->guest_directory, length + 1u)) return XXEMUL_STATUS_ADDRESS_FAULT;
-    } else if (!win_write(process, arg[1], process->guest_directory, length + 1u)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (!win_write_path(process, arg[1], process->guest_directory, length + 1u, wide)) return XXEMUL_STATUS_ADDRESS_FAULT;
     *result = length;
+    return XXEMUL_STATUS_OK;
+}
+
+static size_t win_write_truncated_path(xxemul_windows *process, uint64_t output, const char *path, size_t capacity, int wide)
+{
+    uint8_t encoded[2048u * 2u];
+    size_t unit = wide ? 2u : 1u;
+    size_t length = wide ? win_path_to_utf16(path, encoded, sizeof(encoded) / 2u) :
+                           win_path_to_ansi(path, (char *)encoded, sizeof(encoded));
+    if (!output || !capacity || length == SIZE_MAX) return SIZE_MAX;
+    size_t copied = length < capacity ? length : capacity - 1u;
+    memset(encoded + copied * unit, 0, unit);
+    if (!win_write(process, output, encoded, (copied + 1u) * unit)) return SIZE_MAX;
+    return length;
+}
+
+static uint32_t win_drive_mask(xxemul_windows *process);
+
+static xxemul_status win_query_dos_device(xxemul_windows *process, const char *name, const uint64_t *arg, uint64_t *result)
+{
+    uint8_t output[(26u * 3u + 1u) * 2u] = {0};
+    char device[32];
+    int wide = win_suffix(name, "W");
+    size_t units = 0u, width = wide ? 2u : 1u;
+    uint32_t mask = win_drive_mask(process);
+    *result = 0u;
+    if (arg[0]) {
+        if (!win_environment_text(process, arg[0], wide, device, sizeof(device))) return XXEMUL_STATUS_OK;
+        unsigned drive = (unsigned)toupper((unsigned char)device[0]) - 'A';
+        if (drive >= 26u || device[1] != ':' || device[2] || !(mask & (UINT32_C(1) << drive))) {
+            process->last_error = 2u;
+            return XXEMUL_STATUS_OK;
+        }
+        /* Drive letter mappings belong to the guest's object namespace. */
+        int length = snprintf(device, sizeof(device), "\\Device\\HarddiskVolume%u", drive + 1u);
+        for (int i = 0; i < length; ++i) output[units++ * width] = (uint8_t)device[i];
+        ++units;
+    } else {
+        for (unsigned drive = 0u; drive < 26u; ++drive) {
+            if (!(mask & (UINT32_C(1) << drive))) continue;
+            output[units++ * width] = (uint8_t)('A' + drive);
+            output[units++ * width] = ':';
+            ++units;
+        }
+    }
+    ++units; /* Final empty string of the MULTI_SZ. */
+    if ((uint32_t)arg[2] < units) process->last_error = 122u;
+    else if (!arg[1] || !win_write(process, arg[1], output, units * width)) process->last_error = 998u;
+    else *result = units;
     return XXEMUL_STATUS_OK;
 }
 
@@ -194,10 +228,10 @@ static size_t win_full_path_normalize(const char *directory, const uint16_t *inp
         }
     }
     if (!length && use_current_directory && directory[0]) {
-        while (directory[length]) {
-            output[length] = win_reg_ansi((uint8_t)directory[length]);
-            ++length;
-        }
+        uint8_t encoded[sizeof(((xxemul_windows *)0)->guest_directory) * 2u];
+        length = win_path_to_utf16(directory, encoded, sizeof(encoded) / 2u);
+        if (length == SIZE_MAX) return 0u;
+        for (size_t j = 0u; j < length; ++j) output[j] = win_le16(encoded + j * 2u);
     }
     if (!length) {
         output[length++] = drive ? drive : cwd_drive;
@@ -291,6 +325,19 @@ static xxemul_status win_full_path_name_call(xxemul_windows *process, const char
         process->last_error = count ? 206u : 123u;
         goto done;
     }
+    if (width == 1u) {
+        size_t ansi_length = 0u, ansi_part = 0u;
+        for (i = 0u; i < length; ++i) {
+            uint16_t unit = output[i];
+            if (i == file_part) ansi_part = ansi_length;
+            if (unit >= 0xd800u && unit <= 0xdbffu && i + 1u < length &&
+                output[i + 1u] >= 0xdc00u && output[i + 1u] <= 0xdfffu) ++i;
+            output[ansi_length++] = win_reg_unansi(unit);
+        }
+        output[ansi_length] = 0u;
+        length = ansi_length;
+        file_part = ansi_part;
+    }
     if (capacity <= length) {
         if (width == 2u) {
             if (capacity && arg[2] && win_memory_span(process, arg[2], width))
@@ -307,7 +354,7 @@ static xxemul_status win_full_path_name_call(xxemul_windows *process, const char
         goto done;
     }
     for (i = 0u; i <= length; ++i) {
-        if (!win_store(process, arg[2] + i * width, width, width == 2u ? output[i] : win_reg_unansi(output[i]))) {
+        if (!win_store(process, arg[2] + i * width, width, output[i])) {
             status = XXEMUL_STATUS_ADDRESS_FAULT;
             goto done;
         }

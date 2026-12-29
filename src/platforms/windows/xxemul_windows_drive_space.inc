@@ -2,7 +2,7 @@
 static unsigned win_drive_directory_status(const char *path, unsigned missing_error)
 {
 #if defined(_WIN32)
-    DWORD attributes = GetFileAttributesA(path);
+    DWORD attributes = win_host_get_attributes(path);
     if (attributes != INVALID_FILE_ATTRIBUTES) return (attributes & FILE_ATTRIBUTE_DIRECTORY) ? 0u : 267u;
     {
         DWORD error = GetLastError();

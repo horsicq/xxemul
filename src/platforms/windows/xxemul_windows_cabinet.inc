@@ -461,12 +461,12 @@ static int win_fdi_api(xxemul_windows *process, const win_api *api, const uint64
         args[2] = WIN_FDI_HEADER;
         *status = win_fdi_invoke(process, frame, WIN_FDI_INSPECT, context->callback[WIN_FDI_READ], args, 3u, info);
     } else {
-        char path[WIN_FDI_NAME] = {0}, name[WIN_FDI_NAME], full[WIN_FDI_NAME];
+        char path[WIN_FDI_NAME * 3u] = {0}, name[WIN_FDI_NAME * 3u], full[WIN_FDI_NAME * 3u];
         frame->notify = arguments[4];
         frame->user = arguments[6];
         if (!frame->notify || arguments[3] || arguments[5] ||
-            (arguments[2] && !win_guest_string(process, arguments[2], path, sizeof(path), 0)) ||
-            !win_guest_string(process, arguments[1], name, sizeof(name), 0)) {
+            (arguments[2] && win_guest_path_text(process, arguments[2], path, sizeof(path), 0) != WIN_PATH_OK) ||
+            win_guest_path_text(process, arguments[1], name, sizeof(name), 0) != WIN_PATH_OK) {
             *status = win_fdi_finish(process, &process->fdi->frames, 0u, WIN_FDI_NOT_FOUND, info);
             return 1;
         }
@@ -474,8 +474,8 @@ static int win_fdi_api(xxemul_windows *process, const win_api *api, const uint64
         const char *separator = length && path[length - 1u] != '\\' && path[length - 1u] != '/' && name[0] != '\\' && name[0] != '/' ? "\\" : "";
         int written = snprintf(full, sizeof(full), "%s%s%s", path, separator, name);
         if (written < 0 || (size_t)written >= sizeof(full) ||
-            !win_write(process, frame->work + WIN_FDI_CHUNK, full, (size_t)written + 1u) ||
-            !win_write(process, frame->work + WIN_FDI_CHUNK + WIN_FDI_NAME, path, length + 1u)) {
+            !win_write_path(process, frame->work + WIN_FDI_CHUNK, full, WIN_FDI_NAME, 0) ||
+            !win_write_path(process, frame->work + WIN_FDI_CHUNK + WIN_FDI_NAME, path, WIN_FDI_NAME, 0)) {
             *status = win_fdi_finish(process, &process->fdi->frames, 0u, WIN_FDI_NOT_FOUND, info);
             return 1;
         }

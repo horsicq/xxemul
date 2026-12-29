@@ -73,6 +73,15 @@ static void win_longjmp_restore(xxemul *emulator, const uint8_t *jump, uint32_t 
     emulator->x86.ip = win_le32(jump + WIN_JUMP_EIP);
 }
 
+static xxemul_status win_longjmp_commit(xxemul_windows *process, win_seh_frame *frame, const uint8_t *jump)
+{
+    if (!win_store(process, win_current_teb(process), 4u, win_le32(jump + WIN_JUMP_REGISTRATION))) return XXEMUL_STATUS_ADDRESS_FAULT;
+    win_longjmp_restore(process->emulator, jump, (uint32_t)frame->return_value);
+    --process->seh_depth;
+    win_seh_abandon(process);
+    return XXEMUL_STATUS_OK;
+}
+
 static xxemul_status win_longjmp_finish_unwind(xxemul_windows *process, win_seh_frame *frame)
 {
     uint8_t jump[WIN_JUMP_DATA];
@@ -91,8 +100,39 @@ static xxemul_status win_longjmp_finish_unwind(xxemul_windows *process, win_seh_
             return status;
         }
     }
-    win_longjmp_restore(emulator, jump, (uint32_t)frame->return_value);
-    --process->seh_depth;
-    win_seh_abandon(process);
+    return win_longjmp_commit(process, frame, jump);
+}
+
+enum { WIN_JUMP64_SIZE = 256, WIN_JUMP64_RSP = 16, WIN_JUMP64_RIP = 80 };
+static const unsigned win_jump64_registers[] = {
+    XXEMUL_X86_RBX, XXEMUL_X86_RSP, XXEMUL_X86_RBP, XXEMUL_X86_RSI, XXEMUL_X86_RDI,
+    XXEMUL_X86_R12, XXEMUL_X86_R13, XXEMUL_X86_R14, XXEMUL_X86_R15
+};
+
+static xxemul_status win_setjmp64_capture(xxemul_windows *process, const uint64_t *args, const xxemul_x86_state *caller)
+{
+    xxemul *emulator = process->emulator;
+    uint8_t jump[WIN_JUMP64_SIZE] = {0};
+    win_put64(jump, args[1]);
+    for (unsigned i = 0u; i < sizeof(win_jump64_registers) / sizeof(*win_jump64_registers); ++i)
+        win_put64(jump + 8u + i * 8u, caller->gpr[win_jump64_registers[i]]);
+    win_put64(jump + WIN_JUMP64_RIP, caller->ip);
+    win_put32(jump + 88u, emulator->x86_mxcsr);
+    win_put16(jump + 92u, emulator->x87_control);
+    memcpy(jump + 96u, caller->xmm[6], 160u);
+    if (!args[0] || !win_write(process, args[0], jump, sizeof(jump))) return XXEMUL_STATUS_ADDRESS_FAULT;
+    emulator->x86 = *caller;
+    emulator->x86.gpr[XXEMUL_X86_RAX] = 0u;
     return XXEMUL_STATUS_OK;
+}
+
+static void win_longjmp64_restore(xxemul *emulator, const uint8_t *jump, uint32_t result)
+{
+    for (unsigned i = 0u; i < sizeof(win_jump64_registers) / sizeof(*win_jump64_registers); ++i)
+        emulator->x86.gpr[win_jump64_registers[i]] = win_le64(jump + 8u + i * 8u);
+    emulator->x86.ip = win_le64(jump + WIN_JUMP64_RIP);
+    emulator->x86.gpr[XXEMUL_X86_RAX] = result ? result : 1u;
+    emulator->x86_mxcsr = win_le32(jump + 88u);
+    emulator->x87_control = win_le16(jump + 92u);
+    memcpy(emulator->x86.xmm[6], jump + 96u, 160u);
 }

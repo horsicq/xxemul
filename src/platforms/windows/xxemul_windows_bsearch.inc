@@ -35,7 +35,8 @@ static int win_bsearch_advance(win_bsearch_frame *frame, int32_t comparison)
 
 static xxemul_status win_bsearch_compare(xxemul_windows *process, win_bsearch_frame *frame)
 {
-    return win_crt_call_compare(process, frame->callback_sp, WIN_BSEARCH_RETURN_OFFSET, frame->comparator, frame->key, win_bsearch_element(frame));
+    return win_crt_call_compare(process, frame->callback_sp, WIN_BSEARCH_RETURN_OFFSET, frame->comparator, frame->key,
+                                win_bsearch_element(frame), 0, 0u);
 }
 
 static int win_bsearch_try_step(xxemul_windows *process, uint64_t ip, xxemul_step_info *info, xxemul_status *status)

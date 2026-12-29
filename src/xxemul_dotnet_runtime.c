@@ -13,7 +13,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define NET_MAX_CALL_DEPTH 128u
+#define NET_MAX_CALL_DEPTH 32768u
+#define NET_FRAME_PAGE_SIZE 64u
+#define NET_INLINE_FRAMES 16u
+#define NET_NATIVE_REENTRY_LIMIT 32u
+#define NET_FRAME_ENTERED ((xxemul_status)-1)
 #define NET_REGION_CHANGE 2u
 #define NET_OPERAND_BOUND 4u
 #define NET_TYPE_NAMES 256u
@@ -21,15 +25,30 @@
 #define NET_DECODED_LIMIT (8u * 1024u * 1024u)
 #define NET_SCALAR_REGISTERS 16u
 #define NET_SCALAR_OPERATIONS 8u
+#define NET_VALUE_F32 ((xxemul_dotnet_value_kind)7)
+#define NET_VALUE_STRUCT ((xxemul_dotnet_value_kind)8)
+#define NET_BEFORE_FIELD_INIT UINT32_C(0x00100000)
+#define NET_OBJECT_DELEGATE 4
+#define NET_OBJECT_RECTANGULAR_ARRAY 5
+#define NET_OBJECT_STRUCT 6
+#define NET_ARRAY_MAX_RANK 32u
+#define NET_STRUCT_MAX_DEPTH 32u
+
+enum { NET_EXCEPTION_DIVIDE_FAULT = 1, NET_EXCEPTION_NULL_FAULT = 2 };
 
 typedef struct net_property {
     size_t field;
     xxemul_dotnet_value value;
     struct net_property *next;
 } net_property;
+typedef struct net_array_dimension {
+    int32_t lower;
+    uint32_t length;
+} net_array_dimension;
 typedef struct net_object {
     char *type_name;
     uint16_t kind, type_id; /* instance=0, string=1, vector=2, boxed=3 */
+    uint8_t addressed;
     char *string;
     size_t length;
     union {
@@ -40,12 +59,29 @@ typedef struct net_object {
         } text;
     };
     xxemul_dotnet_value *elements;
-    xxemul_dotnet_value boxed;
+    union {
+        xxemul_dotnet_value boxed;
+        struct {
+            net_array_dimension *dimensions;
+            uint8_t array_rank;
+        };
+    };
     net_property *properties;
-    size_t throw_method;
+    union {
+        size_t throw_method;
+        size_t delegate_method;
+    };
     uint32_t throw_pc;
-    unsigned thrown;
+    uint8_t thrown, exception_fault, literal, marked;
+    uint32_t inner_exception, exception_message;
+    uint32_t initializer_token;
+    struct net_object *mark_next;
 } net_object;
+typedef struct net_heap_slot {
+    xxemul_dotnet_value *value;
+    const xxemul_dotnet_type *type;
+    net_object *owner;
+} net_heap_slot;
 typedef struct net_operation {
     uint64_t operand;
     union {
@@ -66,7 +102,8 @@ typedef struct net_scalar_operation {
 typedef struct net_scalar_leaf {
     uint32_t registers[NET_SCALAR_REGISTERS];
     net_scalar_operation operations[NET_SCALAR_OPERATIONS];
-    uint8_t count, result, steps;
+    const net_operation *field;
+    uint8_t count, result, steps, field_register;
 } net_scalar_leaf;
 typedef struct net_code_cache {
     uint8_t *boundaries;
@@ -77,10 +114,10 @@ typedef struct net_code_cache {
     xxemul_status status;
     int owner_known;
     uint16_t receiver_id, parameters[2];
-    uint8_t intrinsic, signature_checked, is_initializer;
-    uint8_t small_frame, initial_local_kind, leaf_access;
+    uint8_t intrinsic, signature_checked, is_initializer, is_constructor, entry_checked, value_storage;
+    uint8_t small_frame, initial_local_kind, leaf_access, reference_parameters;
     uint32_t bcl_binding;
-    size_t frame_bytes, finalizer_count;
+    size_t frame_bytes, finalizer_count, filter_count;
 } net_code_cache;
 typedef struct net_virtual_binding {
     size_t requested, target;
@@ -94,23 +131,40 @@ typedef struct net_type_relation {
     uint32_t pair;
     int answer;
 } net_type_relation;
+typedef struct net_exception_path {
+    struct net_frame *handler;
+    size_t clause;
+    int searched;
+} net_exception_path;
 typedef struct net_transfer {
     uint32_t origin, target, exception;
     size_t catch_clause, active_finally, previous_finally;
     unsigned exceptional;
+    net_exception_path path;
 } net_transfer;
 typedef struct net_frame {
     struct net_frame *caller;
     xxemul_dotnet_frame location;
     xxemul_dotnet_value *stack, *locals, *arguments;
+    void *allocation;
     size_t count, capacity;
     net_transfer *transfers;
     uint32_t *caught;
     size_t transfer_count, transfer_capacity;
+    size_t bytes, callback_restore;
+    size_t call_target, call_begin, call_argument_bytes;
+    size_t call_list_index;
+    uint32_t call_new_object;
+    uint32_t call_list_reference;
+    uint32_t constrained_token;
+    uint16_t call_receiver_id;
+    uint8_t call_delegate;
+    size_t filter_clause;
 } net_frame;
 typedef struct net_frame_storage {
     void *data;
     size_t capacity;
+    net_frame frame;
 } net_frame_storage;
 struct xxemul_dotnet_debug {
     xxemul_dotnet_bcl_host *console;
@@ -123,21 +177,29 @@ struct xxemul_dotnet_debug {
 
 struct xxemul_dotnet_vm {
     xxemul_dotnet_debug *debug;
-    net_frame *frame;
+    net_frame *frame, *exception_boundary;
     const xxemul_dotnet_program *program;
+    unsigned pointer_size;
     xxemul_dotnet_vm_config config;
     xxemul_dotnet_intrinsic_filter intrinsic_filter;
     uint64_t *bcl_calls;
     const size_t *bcl_native_bytes;
     size_t bcl_native_limit;
     net_object **objects;
-    size_t object_count, object_capacity, heap_bytes, frame_bytes, stack_values;
+    net_heap_slot *heap_slots;
+    size_t heap_slot_count, heap_slot_capacity, heap_slot_used;
+    size_t object_count, object_capacity, next_object_slot, heap_bytes, frame_bytes, stack_values;
+    size_t collect_at;
+    xxemul_dotnet_heap_roots heap_roots;
+    xxemul_dotnet_heap_records heap_records;
     xxemul_dotnet_value *static_fields;
     uint8_t *static_written, *class_states;
+    uint32_t *class_exceptions;
     net_code_cache *code_cache;
     size_t decoded_bytes;
-    net_frame_storage frames[NET_MAX_CALL_DEPTH];
-    net_virtual_binding virtual_calls[32][2];
+    net_frame_storage inline_frames[NET_INLINE_FRAMES];
+    net_frame_storage *frame_pages[NET_MAX_CALL_DEPTH / NET_FRAME_PAGE_SIZE];
+    net_virtual_binding virtual_calls[256];
     net_type_alias type_aliases[256];
     net_type_relation type_relations[512];
     uint16_t type_offsets[NET_TYPE_NAMES];
@@ -146,11 +208,20 @@ struct xxemul_dotnet_vm {
     size_t retained_frame_bytes;
     xxemul_dotnet_result *result;
     xxemul_status allocation_status;
-    uint32_t depth, initialization_depth;
+    uint32_t depth, initialization_depth, native_reentry_depth;
+    uint32_t limit_exit_code;
     unsigned running;
     uint32_t exception_reference;
+    net_exception_path exception_path;
     size_t callback_caller;
 };
+
+static inline net_frame_storage *net_frame_slot(xxemul_dotnet_vm *vm, uint32_t depth)
+{
+    if (depth < NET_INLINE_FRAMES) return &vm->inline_frames[depth];
+    net_frame_storage *page = vm->frame_pages[depth / NET_FRAME_PAGE_SIZE];
+    return page ? page + depth % NET_FRAME_PAGE_SIZE : NULL;
+}
 
 static int32_t net_s32(uint32_t bits)
 {
@@ -176,6 +247,22 @@ static uint64_t net_double_bits(double v)
     memcpy(&bits, &v, 8);
     return bits;
 }
+static double net_round_single(double value)
+{
+    if (value >= 0x1.ffffffp127) return INFINITY;
+    if (value <= -0x1.ffffffp127) return -INFINITY;
+    if (value > FLT_MAX) return FLT_MAX;
+    if (value < -FLT_MAX) return -FLT_MAX;
+    return (float)value;
+}
+static inline int net_floating(xxemul_dotnet_value_kind kind)
+{
+    return kind == XXEMUL_DOTNET_VALUE_F || kind == NET_VALUE_F32;
+}
+static inline xxemul_dotnet_value_kind net_public_kind(xxemul_dotnet_value_kind kind)
+{
+    return kind == NET_VALUE_F32 ? XXEMUL_DOTNET_VALUE_F : kind;
+}
 static xxemul_dotnet_value net_value(xxemul_dotnet_value_kind kind, uint64_t bits)
 {
     xxemul_dotnet_value value;
@@ -185,7 +272,7 @@ static xxemul_dotnet_value net_value(xxemul_dotnet_value_kind kind, uint64_t bit
 }
 static uint64_t net_native_mask(const xxemul_dotnet_vm *vm, uint64_t bits)
 {
-    return vm->program->pointer_size == 4 ? (uint32_t)bits : bits;
+    return vm->pointer_size == 4 ? (uint32_t)bits : bits;
 }
 static xxemul_status net_fail(xxemul_dotnet_vm *vm, xxemul_status status, const char *format, ...)
 {
@@ -198,11 +285,17 @@ static xxemul_status net_fail(xxemul_dotnet_vm *vm, xxemul_status status, const 
     }
     return status;
 }
+static xxemul_status net_heap_limit(xxemul_dotnet_vm *vm)
+{
+    vm->limit_exit_code = UINT32_C(0xe0434352);
+    return net_fail(vm, XXEMUL_STATUS_LIMIT_REACHED, "CIL heap budget reached");
+}
+
 static void *net_alloc(xxemul_dotnet_vm *vm, size_t size)
 {
     void *memory;
     if (size > vm->config.max_heap_bytes - vm->heap_bytes) {
-        vm->allocation_status = XXEMUL_STATUS_LIMIT_REACHED;
+        vm->allocation_status = net_heap_limit(vm);
         return NULL;
     }
     memory = calloc(size ? size : 1, 1);
@@ -215,8 +308,21 @@ static void *net_alloc(xxemul_dotnet_vm *vm, size_t size)
 }
 static xxemul_status net_allocation_failure(xxemul_dotnet_vm *vm, xxemul_status status)
 {
+    if (status == XXEMUL_STATUS_LIMIT_REACHED) (void)net_heap_limit(vm);
     return net_fail(vm, status, status == XXEMUL_STATUS_LIMIT_REACHED ? "CIL heap budget reached" : "CIL allocation failed");
 }
+
+static xxemul_status net_frame_limit(xxemul_dotnet_vm *vm, const char *message)
+{
+    vm->limit_exit_code = UINT32_C(0xc00000fd);
+    return net_fail(vm, XXEMUL_STATUS_LIMIT_REACHED, "%s", message);
+}
+
+uint32_t xxemul_dotnet_vm_limit_exit_code(const xxemul_dotnet_vm *vm)
+{
+    return vm->limit_exit_code;
+}
+
 static net_object *net_object_at(const xxemul_dotnet_vm *vm, uint64_t reference)
 {
     return reference && reference <= vm->object_count ? vm->objects[(size_t)reference - 1] : NULL;
@@ -276,8 +382,8 @@ static uint16_t net_type_id(xxemul_dotnet_vm *vm, const char *name)
     return (uint16_t)(i + 1);
 }
 
-/* Use pointer keys only for metadata, literals and successfully published
- * vector element names. They remain valid until this VM is destroyed. */
+/* Use pointer keys only for metadata, literals and published type names.
+ * The collector clears this cache before freeing any of its keys. */
 static inline uint16_t net_stable_type_id(xxemul_dotnet_vm *vm, const char *name)
 {
     uintptr_t key = (uintptr_t)name;
@@ -289,65 +395,344 @@ static inline uint16_t net_stable_type_id(xxemul_dotnet_vm *vm, const char *name
     return alias->id;
 }
 
+static xxemul_dotnet_type net_named_type(const xxemul_dotnet_vm *vm, const char *name);
+static int net_array_assignable(xxemul_dotnet_vm *vm, const char *source, const char *destination, int *cacheable);
+
+/* Scan backward from the end of one array shape. Quoted metadata names can
+ * contain these characters too, so callers must prefer a declared type. */
+static const char *net_array_suffix_at(const char *name, const char *end)
+{
+    const char *suffix;
+    if (end - name < 3 || end[-1] != ']') return NULL;
+    suffix = end - 2;
+    if (*suffix == '*') --suffix;
+    else while (suffix > name && *suffix == ',') --suffix;
+    return suffix > name && *suffix == '[' ? suffix : NULL;
+}
+
+static const char *net_array_suffix(const char *name)
+{
+    return net_array_suffix_at(name, name + strlen(name));
+}
+
+static inline int net_is_array(const net_object *object)
+{
+    return object->kind == 2 || object->kind == NET_OBJECT_RECTANGULAR_ARRAY;
+}
+
+static int net_assignable(xxemul_dotnet_vm *, const char *, const char *, int *);
+
+static int net_generic_argument(const char *name, const char *definition, const char **arg, size_t *length)
+{
+    size_t prefix = strlen(definition), size = strlen(name);
+    if (size <= prefix + 2 || strncmp(name, definition, prefix) || name[prefix] != '<' || name[size - 1] != '>') return 0;
+    *arg = name + prefix + 1;
+    *length = size - prefix - 2;
+    return 1;
+}
+
+static int net_generic_matches(const char *name, const char *definition, const char *element)
+{
+    const char *arg;
+    size_t length;
+    return net_generic_argument(name, definition, &arg, &length) && strlen(element) == length && !memcmp(arg, element, length);
+}
+
+static int net_framework_delegate(const char *name)
+{
+    const char *arity;
+    unsigned capacity, count;
+    if (!strcmp(name, "System.Action") || !strcmp(name, "System.EventHandler")) return 1;
+    if (!strncmp(name, "System.Action`", 14)) {
+        arity = name + 14;
+        capacity = 16;
+    } else if (!strncmp(name, "System.Func`", 12)) {
+        arity = name + 12;
+        capacity = 17;
+    } else return 0;
+    if (*arity < '1' || *arity > '9') return 0;
+    count = (unsigned)(*arity++ - '0');
+    if (*arity >= '0' && *arity <= '9') count = count * 10 + (unsigned)(*arity++ - '0');
+    return count <= capacity && (!*arity || (*arity == '<' && arity[strlen(arity) - 1] == '>'));
+}
+
+static int net_delegate_variance_unknown(const char *source, const char *destination)
+{
+    const char *left = strchr(source, '<'), *right = strchr(destination, '<');
+    return left && right && left - source == right - destination &&
+           !memcmp(source, destination, (size_t)(left - source)) && net_framework_delegate(source);
+}
+
+static const char *const vector_interfaces[] = {
+    "System.Collections.Generic.IList`1", "System.Collections.Generic.ICollection`1",
+    "System.Collections.Generic.IReadOnlyList`1", "System.Collections.Generic.IReadOnlyCollection`1",
+    "System.Collections.Generic.IEnumerable`1"
+};
+
+static int net_vector_interface(xxemul_dotnet_vm *vm, const char *source, const char *destination, int *cacheable)
+{
+    size_t i, length;
+    const char *arg;
+    for (i = 0; i < sizeof(vector_interfaces) / sizeof(*vector_interfaces); ++i) {
+        char local[256], *array = local;
+        int answer;
+        if (!net_generic_argument(destination, vector_interfaces[i], &arg, &length)) continue;
+        if (length + 3 > sizeof(local) && !(array = malloc(length + 3))) {
+            *cacheable = 0;
+            return -1;
+        }
+        memcpy(array, arg, length);
+        memcpy(array + length, "[]", 3);
+        answer = net_array_assignable(vm, source, array, cacheable);
+        if (array != local) free(array);
+        return answer;
+    }
+    return 0;
+}
+
+/* Return zero only for framework interfaces whose inheritance is known.
+ * Variance between different constructed interface types needs more type
+ * information than a name alone supplies. */
+static int net_framework_interface(const char *source, const char *destination)
+{
+    static const char *const leaf_interfaces[] = {
+        "System.IComparable", "System.ICloneable", "System.IConvertible", "System.IDisposable", "System.IFormattable",
+        "System.Runtime.Serialization.ISerializable", "System.Runtime.Serialization.IDeserializationCallback",
+        "System.Runtime.InteropServices._Exception", "System.Collections.IEnumerable",
+        "System.Collections.IStructuralComparable", "System.Collections.IStructuralEquatable"
+    };
+    const char *arg, *other;
+    size_t size, length, i, j;
+    if (!strcmp(source, "System.Collections.IList"))
+        return !strcmp(destination, "System.Collections.ICollection") || !strcmp(destination, "System.Collections.IEnumerable");
+    if (!strcmp(source, "System.Collections.ICollection")) return !strcmp(destination, "System.Collections.IEnumerable");
+    for (i = 0; i < sizeof(leaf_interfaces) / sizeof(*leaf_interfaces); ++i)
+        if (!strcmp(source, leaf_interfaces[i])) return 0;
+    for (i = 0; i < sizeof(vector_interfaces) / sizeof(*vector_interfaces); ++i) {
+        if (!net_generic_argument(source, vector_interfaces[i], &arg, &size)) continue;
+        if (!strcmp(destination, "System.Collections.IEnumerable")) return 1;
+        for (j = i; j < sizeof(vector_interfaces) / sizeof(*vector_interfaces); ++j) {
+            if (j != i && j != 4 && !((i == 0 && j == 1) || (i == 2 && j == 3))) continue;
+            if (net_generic_argument(destination, vector_interfaces[j], &other, &length))
+                return length == size && !memcmp(arg, other, size) ? 1 : (j >= 2 ? -1 : 0);
+        }
+        return 0;
+    }
+    if (net_generic_argument(source, "System.IEquatable`1", &arg, &size)) return 0;
+    if (net_generic_argument(source, "System.IComparable`1", &arg, &size))
+        return net_generic_argument(destination, "System.IComparable`1", &other, &length) ? -1 : 0;
+    return -1;
+}
+
+enum {
+    NET_COMPARABLE = 1, NET_FORMATTABLE = 2, NET_CONVERTIBLE = 4, NET_EQUATABLE = 8,
+    NET_SERIALIZABLE = 16, NET_CLONEABLE = 32, NET_DESERIALIZATION = 64
+};
+
+static const char *net_framework_parent(xxemul_dotnet_vm *vm, const char *source, const char *destination, int *match)
+{
+    static const struct { const char *name, *parent; } parents[] = {
+        {"System.Exception", "System.Object"},
+        {"System.SystemException", "System.Exception"},
+        {"System.ApplicationException", "System.Exception"},
+        {"System.Reflection.TargetInvocationException", "System.ApplicationException"},
+        {"System.Reflection.TargetParameterCountException", "System.ApplicationException"},
+        {"System.Reflection.AmbiguousMatchException", "System.SystemException"},
+        {"System.ArithmeticException", "System.SystemException"},
+        {"System.DivideByZeroException", "System.ArithmeticException"},
+        {"System.OverflowException", "System.ArithmeticException"},
+        {"System.NullReferenceException", "System.SystemException"},
+        {"System.InvalidCastException", "System.SystemException"},
+        {"System.IndexOutOfRangeException", "System.SystemException"},
+        {"System.ArrayTypeMismatchException", "System.SystemException"},
+        {"System.ArgumentException", "System.SystemException"},
+        {"System.ArgumentNullException", "System.ArgumentException"},
+        {"System.ArgumentOutOfRangeException", "System.ArgumentException"},
+        {"System.InvalidOperationException", "System.SystemException"},
+        {"System.FormatException", "System.SystemException"},
+        {"System.TypeInitializationException", "System.SystemException"},
+        {"System.NotSupportedException", "System.SystemException"},
+        {"System.NotImplementedException", "System.SystemException"},
+        {"System.IO.IOException", "System.SystemException"},
+        {"System.IO.InvalidDataException", "System.SystemException"},
+        {"System.IO.FileNotFoundException", "System.IO.IOException"},
+        {"System.IO.DirectoryNotFoundException", "System.IO.IOException"},
+        {"System.IO.EndOfStreamException", "System.IO.IOException"},
+        {"System.UnauthorizedAccessException", "System.SystemException"},
+        {"System.ObjectDisposedException", "System.InvalidOperationException"},
+        {"System.StackOverflowException", "System.SystemException"},
+        {"System.OutOfMemoryException", "System.SystemException"},
+        {"System.BadImageFormatException", "System.SystemException"},
+        {"System.MemberAccessException", "System.SystemException"},
+        {"System.FieldAccessException", "System.MemberAccessException"},
+        {"System.Resources.MissingManifestResourceException", "System.SystemException"},
+        {"System.Collections.Generic.KeyNotFoundException", "System.SystemException"},
+        {"System.String", "System.Object"},
+        {"System.ValueType", "System.Object"},
+        {"System.Enum", "System.ValueType"},
+        {"System.MulticastDelegate", "System.Delegate"},
+        {"System.Delegate", "System.Object"},
+        {"System.Array", "System.Object"}
+    };
+    static const char *const interfaces[] = {
+        "System.IComparable", "System.IFormattable", "System.IConvertible", NULL,
+        "System.Runtime.Serialization.ISerializable", "System.ICloneable", "System.Runtime.Serialization.IDeserializationCallback"
+    };
+    const char *parent = NULL;
+    unsigned flags = 0;
+    size_t i;
+    if (net_framework_delegate(source)) return "System.MulticastDelegate";
+    for (i = 0; i < sizeof(parents) / sizeof(*parents); ++i)
+        if (!strcmp(source, parents[i].name)) {
+            parent = parents[i].parent;
+            break;
+        }
+    if (!parent && !strncmp(source, "System.", 7)) {
+        const xxemul_dotnet_type scalar = net_named_type(vm, source);
+        if (scalar.element_type >= 2 && scalar.element_type <= 13) {
+            flags = NET_COMPARABLE | NET_CONVERTIBLE | NET_EQUATABLE;
+            if (scalar.element_type >= 4) flags |= NET_FORMATTABLE;
+        } else if (!strcmp(source, "System.IntPtr") || !strcmp(source, "System.UIntPtr")) flags = NET_SERIALIZABLE;
+        else if (!strcmp(source, "System.Decimal"))
+            flags = NET_COMPARABLE | NET_CONVERTIBLE | NET_EQUATABLE | NET_FORMATTABLE | NET_DESERIALIZATION;
+        else if (!strcmp(source, "System.DateTime"))
+            flags = NET_COMPARABLE | NET_CONVERTIBLE | NET_EQUATABLE | NET_FORMATTABLE | NET_SERIALIZABLE;
+        else if (!strcmp(source, "System.Guid") || !strcmp(source, "System.TimeSpan"))
+            flags = NET_COMPARABLE | NET_EQUATABLE | NET_FORMATTABLE;
+        if (flags) parent = "System.ValueType";
+    }
+    if (!strcmp(source, "System.String")) {
+        flags = NET_COMPARABLE | NET_CONVERTIBLE | NET_EQUATABLE | NET_CLONEABLE;
+        *match = !strcmp(destination, "System.Collections.IEnumerable") ||
+                 net_generic_matches(destination, vector_interfaces[4], "System.Char");
+    } else if (!strcmp(source, "System.Enum")) flags = NET_COMPARABLE | NET_CONVERTIBLE | NET_FORMATTABLE;
+    else if (!strcmp(source, "System.Exception")) {
+        flags = NET_SERIALIZABLE;
+        *match = !strcmp(destination, "System.Runtime.InteropServices._Exception");
+    } else if (!strcmp(source, "System.Delegate")) flags = NET_SERIALIZABLE | NET_CLONEABLE;
+    else if (!strcmp(source, "System.Array"))
+        *match = !strcmp(destination, "System.ICloneable") || !strcmp(destination, "System.Collections.IList") ||
+                 !strcmp(destination, "System.Collections.ICollection") || !strcmp(destination, "System.Collections.IEnumerable") ||
+                 !strcmp(destination, "System.Collections.IStructuralComparable") || !strcmp(destination, "System.Collections.IStructuralEquatable");
+    if ((flags & NET_EQUATABLE) &&
+        (net_generic_matches(destination, "System.IComparable`1", source) ||
+         net_generic_matches(destination, "System.IEquatable`1", source))) *match = 1;
+    for (i = 0; i < sizeof(interfaces) / sizeof(*interfaces); ++i)
+        if ((flags & (1u << i)) && interfaces[i] && !strcmp(destination, interfaces[i])) *match = 1;
+    return parent;
+}
+/* Explore local interface edges once, including diamonds and cycles in
+ * malformed input. Call the provider only for external interface edges. */
+static int net_interface_assignable(xxemul_dotnet_vm *vm, const xxemul_dotnet_class *type, const char *destination,
+                                   int *cacheable)
+{
+    const xxemul_dotnet_program *program = vm->program;
+    size_t pending_count = 0, count = program->type_def_count;
+    uint32_t *pending = NULL, row = type->first_interface;
+    uint8_t *visited = NULL;
+    int answer = 0;
+    while (row || pending_count) {
+        if (!row) {
+            row = program->types[pending[--pending_count]].first_interface;
+            continue;
+        }
+        {
+            const xxemul_dotnet_interface_impl *edge = &program->interfaces[row - 1];
+            uint32_t token = edge->interface_token;
+            size_t index = (token & 0x00ffffff) - 1;
+            const char *name = xxemul_dotnet_type_name(program, token);
+            row = edge->next;
+            if (!name) {
+                answer = -1;
+                continue;
+            }
+            if (!strcmp(name, destination)) {
+                answer = 1;
+                break;
+            }
+            if ((token >> 24) == 2 && index < count) {
+                if (!program->types[index].first_interface) continue;
+                if (!pending) {
+                    pending = calloc(count, sizeof(*pending) + 1);
+                    if (!pending) {
+                        *cacheable = 0;
+                        answer = -1;
+                        break;
+                    }
+                    visited = (uint8_t *)(pending + count);
+                }
+                if (!visited[index]) {
+                    visited[index] = 1;
+                    pending[pending_count++] = (uint32_t)index;
+                }
+            } else {
+                int external = net_framework_interface(name, destination);
+                if (external < 0 && vm->config.assignability_callback) {
+                    *cacheable = 0;
+                    external = vm->config.assignability_callback(vm->config.assignability_context, name, destination);
+                }
+                if (external > 0) {
+                    answer = 1;
+                    break;
+                }
+                if (external < 0) answer = -1;
+            }
+        }
+    }
+    free(pending);
+    return answer;
+}
+
 static int net_assignable(xxemul_dotnet_vm *vm, const char *source, const char *destination, int *cacheable)
 {
     size_t depth;
+    int incomplete = 0;
     if (!strcmp(source, destination) || !strcmp(destination, "System.Object")) return 1;
     for (depth = 0; depth <= vm->program->type_count + 32; ++depth) {
         const xxemul_dotnet_class *type = net_class_named(vm, source);
-        const char *parent = type && type->extends_token ? xxemul_dotnet_type_name(vm->program, type->extends_token) : NULL;
+        const char *parent = NULL, *shape;
+        int answer = -1;
+        if (type && (type->token >> 24) == 2) {
+            if (type->first_interface) {
+                answer = net_interface_assignable(vm, type, destination, cacheable);
+                if (answer > 0) return 1;
+                if (answer < 0) incomplete = 1;
+            }
+            if (!type->extends_token) return incomplete ? -1 : 0;
+            parent = xxemul_dotnet_type_name(vm->program, type->extends_token);
+        } else if ((shape = net_array_suffix(source)) != NULL) {
+            const xxemul_dotnet_class *target = net_class_named(vm, destination);
+            if (!(target && (target->token >> 24) == 2) && net_array_suffix(destination))
+                return net_array_assignable(vm, source, destination, cacheable);
+            if (!strcmp(shape, "[]")) {
+                answer = net_vector_interface(vm, source, destination, cacheable);
+                if (answer > 0) return 1;
+                if (answer < 0) incomplete = 1;
+            }
+            parent = "System.Array";
+        } else {
+            int match = 0;
+            if (!strcmp(source, "System.Object")) return incomplete ? -1 : 0;
+            parent = net_framework_parent(vm, source, destination, &match);
+            if (match) return 1;
+            if (parent && !strcmp(parent, "System.MulticastDelegate") && net_delegate_variance_unknown(source, destination))
+                incomplete = 1;
+            if (!parent) {
+                answer = net_framework_interface(source, destination);
+                if (answer > 0) return 1;
+                if (answer == 0) return incomplete ? -1 : 0;
+            }
+        }
         if (parent) {
             if (!strcmp(parent, destination)) return 1;
             source = parent;
         } else {
-            static const struct {
-                const char *name, *parent;
-            } parents[] = {{"System.Exception", "System.Object"},
-                           {"System.SystemException", "System.Exception"},
-                           {"System.ApplicationException", "System.Exception"},
-                           {"System.Reflection.TargetInvocationException", "System.ApplicationException"},
-                           {"System.ArithmeticException", "System.SystemException"},
-                           {"System.DivideByZeroException", "System.ArithmeticException"},
-                           {"System.OverflowException", "System.ArithmeticException"},
-                           {"System.NullReferenceException", "System.SystemException"},
-                           {"System.InvalidCastException", "System.SystemException"},
-                           {"System.IndexOutOfRangeException", "System.SystemException"},
-                           {"System.ArgumentException", "System.SystemException"},
-                           {"System.ArgumentNullException", "System.ArgumentException"},
-                           {"System.ArgumentOutOfRangeException", "System.ArgumentException"},
-                           {"System.InvalidOperationException", "System.SystemException"},
-                           {"System.FormatException", "System.SystemException"},
-                           {"System.TypeInitializationException", "System.SystemException"},
-                           {"System.NotSupportedException", "System.SystemException"},
-                           {"System.IO.IOException", "System.SystemException"},
-                           {"System.IO.InvalidDataException", "System.SystemException"},
-                           {"System.ObjectDisposedException", "System.InvalidOperationException"},
-                           {"System.String", "System.Object"},
-                           {"System.Array", "System.Object"}};
-            size_t i;
-            for (i = 0; i < sizeof(parents) / sizeof(parents[0]); ++i)
-                if (!strcmp(source, parents[i].name)) {
-                    parent = parents[i].parent;
-                    break;
-                }
-            if (!parent) {
-                size_t n = strlen(source);
-                if (n >= 2 && source[n - 2] == '[' && source[n - 1] == ']') parent = "System.Array";
-            }
-            if (parent) {
-                if (!strcmp(parent, destination)) return 1;
-                source = parent;
-                continue;
-            }
-            int answer = -1;
             if (vm->config.assignability_callback) {
-                *cacheable = 0;
+                /* The framework host always gives the same answer. */
+                if (!vm->bcl_calls) *cacheable = 0;
                 answer = vm->config.assignability_callback(vm->config.assignability_context, source, destination);
             }
-            if (answer >= 0) return answer > 0;
-            if (!strcmp(source, "System.Object")) return 0;
-            type = net_class_named(vm, destination);
-            return type && (type->token >> 24) == 2 ? 0 : -1;
+            return answer > 0 ? 1 : answer == 0 && !incomplete ? 0 : -1;
         }
     }
     return -1;
@@ -401,8 +786,9 @@ static inline xxemul_dotnet_value_kind net_type_kind(const xxemul_dotnet_type *t
 #define O XXEMUL_DOTNET_VALUE_OBJECT
 #define R XXEMUL_DOTNET_VALUE_BYREF
 #define N XXEMUL_DOTNET_VALUE_NATIVE
+#define V NET_VALUE_STRUCT
     static const uint8_t kinds[] = {
-        0, 0, I4, I4, I4, I4, I4, I4, I4, I4, I8, I8, F, F, O, R, R, 0, O, 0, 0, 0, 0, 0, N, N, 0, 0, O, O
+        0, 0, I4, I4, I4, I4, I4, I4, I4, I4, I8, I8, F, F, O, R, R, V, O, 0, O, 0, 0, 0, N, N, 0, 0, O, O
     };
 #undef I4
 #undef I8
@@ -410,32 +796,119 @@ static inline xxemul_dotnet_value_kind net_type_kind(const xxemul_dotnet_type *t
 #undef O
 #undef R
 #undef N
+#undef V
     return type->supported && type->element_type < sizeof(kinds)
                ? (xxemul_dotnet_value_kind)kinds[type->element_type] : XXEMUL_DOTNET_VALUE_VOID;
 }
-
-static xxemul_dotnet_type net_named_type(const char *name)
+static inline xxemul_dotnet_value_kind net_storage_kind(const xxemul_dotnet_vm *vm, const xxemul_dotnet_type *type)
 {
-    static const char *const names[] = {"System.Void",  "System.Boolean", "System.Char",  "System.SByte",  "System.Byte",   "System.Int16", "System.UInt16",
+    if (type->supported && type->element_type == 12 && vm->pointer_size == 8) return NET_VALUE_F32;
+    return net_type_kind(type);
+}
+
+/* The bounded VM can copy and box zero-initialized framework values even
+ * when their constructors and fields are unavailable. */
+int xxemul_dotnet_framework_struct(const char *name)
+{
+    return !strcmp(name, "System.Decimal") || !strcmp(name, "System.DateTime") ||
+           !strcmp(name, "System.Guid") || !strcmp(name, "System.TimeSpan");
+}
+
+uint8_t xxemul_dotnet_primitive_type(const char *name)
+{
+    static const char *const names[] = {"System.Boolean", "System.Char", "System.SByte", "System.Byte", "System.Int16", "System.UInt16",
                                         "System.Int32", "System.UInt32",  "System.Int64", "System.UInt64", "System.Single", "System.Double"};
-    xxemul_dotnet_type type;
     size_t i;
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); ++i)
+        if (!strcmp(name, names[i])) return (uint8_t)(i + 2);
+    if (!strcmp(name, "System.IntPtr")) return 24;
+    if (!strcmp(name, "System.UIntPtr")) return 25;
+    return 0;
+}
+
+static xxemul_dotnet_type net_named_type(const xxemul_dotnet_vm *vm, const char *name)
+{
+    xxemul_dotnet_type type;
+    const xxemul_dotnet_class *defined;
     memset(&type, 0, sizeof(type));
     type.name = (char *)name;
     type.supported = 1;
-    type.element_type = 18;
-    for (i = 0; i < sizeof(names) / sizeof(names[0]); ++i)
-        if (!strcmp(name, names[i])) {
-            type.element_type = (uint8_t)(i + 1);
-            return type;
-        }
+    type.element_type = xxemul_dotnet_primitive_type(name);
+    if (type.element_type) return type;
+    type.element_type = !strcmp(name, "System.Void") ? 1 : 18;
     if (!strcmp(name, "System.String")) type.element_type = 14;
     if (!strcmp(name, "System.Object")) type.element_type = 28;
-    if (!strcmp(name, "System.IntPtr") || !strcmp(name, "System.RuntimeTypeHandle") || !strcmp(name, "System.RuntimeFieldHandle") ||
+    if (!strcmp(name, "System.RuntimeTypeHandle") || !strcmp(name, "System.RuntimeFieldHandle") ||
         !strcmp(name, "System.RuntimeMethodHandle"))
         type.element_type = 24;
-    if (!strcmp(name, "System.UIntPtr")) type.element_type = 25;
+    defined = type.element_type == 18 ? net_class_named(vm, name) : NULL;
+    if (defined && defined->enum_kind) type.element_type = defined->enum_kind;
+    else if (defined && defined->is_value_type) {
+        type.element_type = 17;
+        type.supported = !defined->is_generic && (defined->flags & 0x18) != 0x10;
+    } else if (xxemul_dotnet_framework_struct(name)) type.element_type = 17;
+    else if (defined && defined->extends_token) {
+        const char *parent = xxemul_dotnet_type_name(vm->program, defined->extends_token);
+        if (parent && (!strcmp(parent, "System.ValueType") || !strcmp(parent, "System.Enum"))) type.supported = 0;
+    }
     return type;
+}
+
+static int net_array_storage_equivalent(const xxemul_dotnet_vm *vm, const xxemul_dotnet_type *source, const xxemul_dotnet_type *destination)
+{
+    static const uint8_t reduced[] = {0, 0, 2, 3, 4, 4, 6, 6, 8, 8, 10, 10, 12, 13};
+    unsigned from = source->element_type, to = destination->element_type;
+    if (!source->supported || !destination->supported) return 0;
+    if ((from == 24 && strcmp(source->name, "System.IntPtr")) ||
+        (to == 24 && strcmp(destination->name, "System.IntPtr"))) return 0;
+    if (from == 24 || from == 25) from = vm->pointer_size == 4 ? 8 : 10;
+    if (to == 24 || to == 25) to = vm->pointer_size == 4 ? 8 : 10;
+    return from >= 2 && from < sizeof(reduced) && to < sizeof(reduced) && reduced[from] == reduced[to];
+}
+
+static int net_array_assignable(xxemul_dotnet_vm *vm, const char *source, const char *destination, int *cacheable)
+{
+    const char *from_end = source + strlen(source), *to_end = destination + strlen(destination);
+    const char *from = net_array_suffix_at(source, from_end), *to = net_array_suffix_at(destination, to_end);
+    size_t left, right;
+    char names[256], *space = names, *target;
+    unsigned depth = 0;
+    int answer;
+
+    /* Signature nesting is limited by the loader. Literal metadata names
+     * can still carry long runs of brackets, so bound this walk as well. */
+    do {
+        size_t shape = (size_t)(from_end - from);
+        if ((size_t)(to_end - to) != shape || memcmp(from, to, shape)) return 0;
+        if (++depth > 64) return -1;
+        from_end = from;
+        to_end = to;
+        from = net_array_suffix_at(source, from_end);
+        to = net_array_suffix_at(destination, to_end);
+    } while (from && to);
+    left = (size_t)(from_end - source);
+    right = (size_t)(to_end - destination);
+    if (left == right && !memcmp(source, destination, left)) return 1;
+    if (left + right + 2 > sizeof(names)) {
+        space = (char *)malloc(left + right + 2);
+        if (!space) {
+            *cacheable = 0;
+            return -1;
+        }
+    }
+    target = space + left + 1;
+    memcpy(space, source, left);
+    space[left] = 0;
+    memcpy(target, destination, right);
+    target[right] = 0;
+    {
+        xxemul_dotnet_type source_type = net_named_type(vm, space), target_type = net_named_type(vm, target);
+        if (net_type_kind(&source_type) == XXEMUL_DOTNET_VALUE_OBJECT && net_type_kind(&target_type) == XXEMUL_DOTNET_VALUE_OBJECT)
+            answer = net_assignable(vm, space, target, cacheable);
+        else answer = net_array_storage_equivalent(vm, &source_type, &target_type);
+    }
+    if (space != names) free(space);
+    return answer;
 }
 static inline uint32_t net_coerce_i4(unsigned element, uint32_t bits)
 {
@@ -449,21 +922,128 @@ static inline uint32_t net_coerce_i4(unsigned element, uint32_t bits)
     }
 }
 
+static xxemul_status net_add_object(xxemul_dotnet_vm *vm, const char *type_name, unsigned kind, uint32_t *reference);
+
+static net_property *net_get_property(net_object *object, size_t field)
+{
+    net_property *property;
+    for (property = object ? object->properties : NULL; property; property = property->next)
+        if (property->field == field) break;
+    return property;
+}
+
+static net_property *net_new_property(xxemul_dotnet_vm *vm, net_object *object, size_t field, const xxemul_dotnet_type *type)
+{
+    net_property *property = net_alloc(vm, sizeof(*property));
+    if (property) {
+        *property = (net_property){.field = field, .next = object->properties, .value = {0, net_storage_kind(vm, type)}};
+        object->properties = property;
+    }
+    return property;
+}
+
+static net_object *net_struct_at(xxemul_dotnet_vm *vm, xxemul_dotnet_value value, const xxemul_dotnet_type *type)
+{
+    net_object *object = value.kind == NET_VALUE_STRUCT ? net_object_at(vm, value.bits) : NULL;
+    return object && object->kind == NET_OBJECT_STRUCT && !strcmp(object->type_name, type->name) ? object : NULL;
+}
+
+static xxemul_status net_materialize_struct(xxemul_dotnet_vm *vm, const xxemul_dotnet_type *type,
+                                           xxemul_dotnet_value *slot, net_object **object)
+{
+    uint32_t reference;
+    xxemul_status status;
+    if (slot->kind == NET_VALUE_STRUCT && slot->bits) {
+        *object = net_struct_at(vm, *slot, type);
+        return *object ? XXEMUL_STATUS_OK : net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "invalid value type storage for %s", type->name);
+    }
+    status = net_add_object(vm, type->name, NET_OBJECT_STRUCT, &reference);
+    if (status != XXEMUL_STATUS_OK) return net_allocation_failure(vm, status);
+    *slot = net_value(NET_VALUE_STRUCT, reference);
+    *object = net_object_at(vm, reference);
+    return XXEMUL_STATUS_OK;
+}
+
+/* Preserve the addresses of fields already exposed by ldflda. Allocate all
+ * missing slots before replacing any existing field values. */
+static xxemul_status net_prepare_struct_copy(xxemul_dotnet_vm *vm, net_object *destination, net_object *source, unsigned depth)
+{
+    net_property *from;
+    if (depth == NET_STRUCT_MAX_DEPTH)
+        return net_fail(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "value type nesting exceeds %u", NET_STRUCT_MAX_DEPTH);
+    for (from = source->properties; from; from = from->next) {
+        const xxemul_dotnet_type *type = &vm->program->fields[from->field].type;
+        net_property *to = net_get_property(destination, from->field);
+        if (!to) to = net_new_property(vm, destination, from->field, type);
+        if (!to) return net_allocation_failure(vm, vm->allocation_status);
+        if (from->value.kind == NET_VALUE_STRUCT && from->value.bits) {
+            net_object *child, *source_child = net_struct_at(vm, from->value, type);
+            xxemul_status status;
+            if (!source_child) return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "invalid nested value type");
+            status = net_materialize_struct(vm, type, &to->value, &child);
+            if (status == XXEMUL_STATUS_OK) status = net_prepare_struct_copy(vm, child, source_child, depth + 1);
+            if (status != XXEMUL_STATUS_OK) return status;
+        }
+    }
+    return XXEMUL_STATUS_OK;
+}
+
+static void net_apply_struct_copy(xxemul_dotnet_vm *vm, net_object *destination, net_object *source)
+{
+    net_property *to;
+    for (to = destination->properties; to; to = to->next) {
+        const xxemul_dotnet_type *type = &vm->program->fields[to->field].type;
+        const net_property *from = net_get_property(source, to->field);
+        if (to->value.kind == NET_VALUE_STRUCT && to->value.bits)
+            net_apply_struct_copy(vm, net_struct_at(vm, to->value, type), from ? net_struct_at(vm, from->value, type) : NULL);
+        else to->value = from ? from->value : net_value(net_storage_kind(vm, type), 0);
+    }
+}
+
+static xxemul_status net_store_struct(xxemul_dotnet_vm *vm, const xxemul_dotnet_type *type,
+                                     xxemul_dotnet_value input, xxemul_dotnet_value *output)
+{
+    net_object *source = net_struct_at(vm, input, type), *destination;
+    xxemul_status status;
+    if (input.kind != NET_VALUE_STRUCT || (input.bits && !source))
+        return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "value does not match %s", type->name);
+    if (output->kind == NET_VALUE_STRUCT && output->bits == input.bits) return XXEMUL_STATUS_OK;
+    if (!source && (output->kind != NET_VALUE_STRUCT || !output->bits)) {
+        *output = input;
+        return XXEMUL_STATUS_OK;
+    }
+    status = net_materialize_struct(vm, type, output, &destination);
+    if (status == XXEMUL_STATUS_OK && source) status = net_prepare_struct_copy(vm, destination, source, 0);
+    if (status == XXEMUL_STATUS_OK) net_apply_struct_copy(vm, destination, source);
+    return status;
+}
+
+static xxemul_status net_copy_struct(xxemul_dotnet_vm *vm, const xxemul_dotnet_type *type,
+                                    xxemul_dotnet_value input, xxemul_dotnet_value *output)
+{
+    xxemul_dotnet_value copy = {0, NET_VALUE_STRUCT};
+    xxemul_status status = net_store_struct(vm, type, input, &copy);
+    if (status == XXEMUL_STATUS_OK) *output = copy;
+    return status;
+}
+
 static inline xxemul_status net_coerce_type(xxemul_dotnet_vm *vm, const xxemul_dotnet_type *type, uint16_t type_id,
                                     xxemul_dotnet_value input, xxemul_dotnet_value *output)
 {
     xxemul_dotnet_value_kind expected = net_type_kind(type);
     if (!type->supported || (!expected && type->element_type != 1))
         return net_fail(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "unsupported signature type %s", type->name);
-    if (input.kind != expected) return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "value kind %u does not match %s", (unsigned)input.kind, type->name);
+    if (input.kind != expected && (input.kind != NET_VALUE_F32 || expected != XXEMUL_DOTNET_VALUE_F))
+        return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "value kind %u does not match %s", (unsigned)input.kind, type->name);
+    if (expected == NET_VALUE_STRUCT) return net_copy_struct(vm, type, input, output);
     *output = input;
     if (expected == XXEMUL_DOTNET_VALUE_I4) {
         output->bits = net_coerce_i4(type->element_type, (uint32_t)input.bits);
     } else if (expected == XXEMUL_DOTNET_VALUE_NATIVE) output->bits = net_native_mask(vm, input.bits);
-    else if (expected == XXEMUL_DOTNET_VALUE_F && type->element_type == 12) {
-        double value = net_double(input.bits);
-        float narrow = value > FLT_MAX ? INFINITY : value < -FLT_MAX ? -INFINITY : (float)value;
-        output->bits = net_double_bits(narrow);
+    else if (expected == XXEMUL_DOTNET_VALUE_F) {
+        output->kind = net_storage_kind(vm, type);
+        if (type->element_type == 12 && input.kind != NET_VALUE_F32)
+            output->bits = net_double_bits(net_round_single(net_double(input.bits)));
     } else if (expected == XXEMUL_DOTNET_VALUE_OBJECT && input.bits) {
         net_object *object;
         xxemul_status status = net_require_object(vm, input, &object);
@@ -476,16 +1056,24 @@ static inline xxemul_status net_coerce(xxemul_dotnet_vm *vm, const xxemul_dotnet
 {
     return net_coerce_type(vm, type, 0, input, output);
 }
+
+static inline xxemul_status net_store_typed(xxemul_dotnet_vm *vm, const xxemul_dotnet_type *type, uint16_t type_id,
+                                           xxemul_dotnet_value input, xxemul_dotnet_value *slot)
+{
+    return net_type_kind(type) == NET_VALUE_STRUCT ? net_store_struct(vm, type, input, slot)
+                                                  : net_coerce_type(vm, type, type_id, input, slot);
+}
 static xxemul_status net_reserve_object(xxemul_dotnet_vm *vm)
 {
-    if (vm->object_count >= UINT32_MAX) return XXEMUL_STATUS_LIMIT_REACHED;
-    if (vm->object_count == vm->object_capacity) {
+    while (vm->next_object_slot < vm->object_count && vm->objects[vm->next_object_slot]) ++vm->next_object_slot;
+    if (vm->next_object_slot >= UINT32_MAX) return net_heap_limit(vm);
+    if (vm->next_object_slot == vm->object_capacity) {
         size_t capacity = vm->object_capacity ? vm->object_capacity * 2 : 32;
         size_t extra;
         net_object **objects;
-        if (capacity < vm->object_capacity || capacity > SIZE_MAX / sizeof(*objects)) return XXEMUL_STATUS_LIMIT_REACHED;
+        if (capacity < vm->object_capacity || capacity > SIZE_MAX / sizeof(*objects)) return net_heap_limit(vm);
         extra = (capacity - vm->object_capacity) * sizeof(*objects);
-        if (extra > vm->config.max_heap_bytes - vm->heap_bytes) return XXEMUL_STATUS_LIMIT_REACHED;
+        if (extra > vm->config.max_heap_bytes - vm->heap_bytes) return net_heap_limit(vm);
         objects = (net_object **)realloc(vm->objects, capacity * sizeof(*objects));
         if (!objects) return XXEMUL_STATUS_OUT_OF_MEMORY;
         vm->objects = objects;
@@ -494,28 +1082,30 @@ static xxemul_status net_reserve_object(xxemul_dotnet_vm *vm)
     }
     return XXEMUL_STATUS_OK;
 }
+static uint32_t net_publish_object(xxemul_dotnet_vm *vm, net_object *object)
+{
+    size_t slot = vm->next_object_slot++;
+    vm->objects[slot] = object;
+    if (slot == vm->object_count) ++vm->object_count;
+    return (uint32_t)(slot + 1);
+}
 static xxemul_status net_add_object(xxemul_dotnet_vm *vm, const char *name, unsigned kind, uint32_t *reference)
 {
     net_object *object;
     size_t bytes;
     xxemul_status status;
     if (!vm || !name || !*name || !reference) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    bytes = strlen(name) + 1;
+    if (bytes > SIZE_MAX - sizeof(*object)) return XXEMUL_STATUS_LIMIT_REACHED;
     status = net_reserve_object(vm);
     if (status != XXEMUL_STATUS_OK) return status;
-    object = (net_object *)net_alloc(vm, sizeof(*object));
+    object = (net_object *)net_alloc(vm, sizeof(*object) + bytes);
     if (!object) return vm->allocation_status;
-    bytes = strlen(name) + 1;
-    object->type_name = (char *)net_alloc(vm, bytes);
-    if (!object->type_name) {
-        free(object);
-        vm->heap_bytes -= sizeof(*object);
-        return vm->allocation_status;
-    }
+    object->type_name = (char *)(object + 1);
     memcpy(object->type_name, name, bytes);
     object->kind = (uint16_t)kind;
     object->type_id = net_type_id(vm, name);
-    vm->objects[vm->object_count++] = object;
-    *reference = (uint32_t)vm->object_count;
+    *reference = net_publish_object(vm, object);
     return XXEMUL_STATUS_OK;
 }
 xxemul_status xxemul_dotnet_vm_new_object(xxemul_dotnet_vm *vm, const char *type_name, uint32_t *reference)
@@ -524,25 +1114,41 @@ xxemul_status xxemul_dotnet_vm_new_object(xxemul_dotnet_vm *vm, const char *type
 }
 static void net_release_object_text(net_object *object)
 {
-    if (object->kind != 1 || !object->text.inline_storage) {
-        free(object->type_name);
-        free(object->string);
-    }
+    if (object->kind == 1 && !object->text.inline_storage) free(object->string);
 }
 
-static void net_discard_last_object(xxemul_dotnet_vm *vm, uint32_t *reference)
+static void net_release_object(xxemul_dotnet_vm *vm, net_object *object)
 {
-    net_object *object = vm->objects[--vm->object_count];
+    net_property *property = object->properties;
+    while (property) {
+        net_property *next = property->next;
+        free(property);
+        vm->heap_bytes -= sizeof(*property);
+        property = next;
+    }
     vm->heap_bytes -= sizeof(*object) + strlen(object->type_name) + 1;
     if (object->string) vm->heap_bytes -= object->length + 1;
     if (object->elements) vm->heap_bytes -= object->length * sizeof(*object->elements);
-    if (object->kind == 2 && object->element_type.name) {
+    if (net_is_array(object) && object->element_type.name) {
         vm->heap_bytes -= strlen(object->element_type.name) + 1;
         free(object->element_type.name);
     }
     net_release_object_text(object);
     free(object->elements);
+    if (object->kind == NET_OBJECT_RECTANGULAR_ARRAY && object->dimensions) {
+        vm->heap_bytes -= object->array_rank * sizeof(*object->dimensions);
+        free(object->dimensions);
+    }
     free(object);
+}
+
+static void net_discard_last_object(xxemul_dotnet_vm *vm, uint32_t *reference)
+{
+    size_t slot = *reference - 1;
+    net_release_object(vm, vm->objects[slot]);
+    vm->objects[slot] = NULL;
+    vm->next_object_slot = slot;
+    if (slot + 1 == vm->object_count) --vm->object_count;
     *reference = 0;
 }
 xxemul_status xxemul_dotnet_vm_alloc_string(xxemul_dotnet_vm *vm, size_t byte_count, uint32_t *reference, char **text)
@@ -566,8 +1172,7 @@ xxemul_status xxemul_dotnet_vm_alloc_string(xxemul_dotnet_vm *vm, size_t byte_co
                 object->text.inline_storage = 1;
                 object->string = object->type_name + sizeof("System.String");
                 object->length = byte_count;
-                vm->objects[vm->object_count++] = object;
-                *reference = (uint32_t)vm->object_count;
+                *reference = net_publish_object(vm, object);
                 *text = object->string;
                 return XXEMUL_STATUS_OK;
             }
@@ -609,7 +1214,7 @@ void xxemul_dotnet_vm_finish_string(xxemul_dotnet_vm *vm, uint32_t reference)
 size_t xxemul_dotnet_vm_string_units(const xxemul_dotnet_vm *vm, uint32_t reference, int *ascii)
 {
     const net_object *object = vm->objects[reference - 1];
-    *ascii = object->text.ascii;
+    if (ascii) *ascii = object->text.ascii;
     return object->text.units;
 }
 xxemul_status xxemul_dotnet_vm_new_string(xxemul_dotnet_vm *vm, const char *utf8, size_t byte_count, uint32_t *reference)
@@ -636,61 +1241,103 @@ const char *xxemul_dotnet_vm_object_type(const xxemul_dotnet_vm *vm, uint32_t re
     net_object *object = vm ? net_object_at(vm, reference) : NULL;
     return object ? object->type_name : NULL;
 }
-xxemul_status xxemul_dotnet_vm_new_array(xxemul_dotnet_vm *vm, const char *element_type_name, size_t length, uint32_t *reference)
+static xxemul_status net_create_array(xxemul_dotnet_vm *vm, const char *name, size_t element_bytes, size_t length,
+                                       const net_array_dimension *dimensions, unsigned rank, uint32_t *reference)
 {
-    char *name;
-    size_t bytes, i;
+    char *element_name;
+    size_t i;
     net_object *object;
     xxemul_status status;
     xxemul_dotnet_type element;
-    if (!vm || !element_type_name || !*element_type_name || !reference) return XXEMUL_STATUS_INVALID_ARGUMENT;
-    element = net_named_type(element_type_name);
+    if (length > INT32_MAX || length > SIZE_MAX / sizeof(xxemul_dotnet_value)) return XXEMUL_STATUS_LIMIT_REACHED;
+    status = net_add_object(vm, name, rank ? NET_OBJECT_RECTANGULAR_ARRAY : 2, reference);
+    if (status != XXEMUL_STATUS_OK) return status;
+    object = net_object_at(vm, *reference);
+    element_name = (char *)net_alloc(vm, element_bytes + 1);
+    if (!element_name) goto allocation_failed;
+    memcpy(element_name, name, element_bytes);
+    element = net_named_type(vm, element_name);
+    object->element_type = element;
     {
-        const xxemul_dotnet_class *type = net_class_named(vm, element_type_name);
-        const char *parent = type && type->extends_token ? xxemul_dotnet_type_name(vm->program, type->extends_token) : NULL;
-        if ((type && type->is_generic) || (parent && (!strcmp(parent, "System.ValueType") || !strcmp(parent, "System.Enum"))))
+        const xxemul_dotnet_class *type = net_class_named(vm, element_name);
+        if ((type && type->is_generic) || !element.supported || element.element_type == 1) {
+            net_discard_last_object(vm, reference);
             return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        }
     }
-    if (element.element_type == 1 || length > INT32_MAX || length > SIZE_MAX / sizeof(xxemul_dotnet_value)) return XXEMUL_STATUS_LIMIT_REACHED;
+    if (rank) {
+        object->dimensions = (net_array_dimension *)net_alloc(vm, rank * sizeof(*object->dimensions));
+        if (!object->dimensions) goto allocation_failed;
+        object->array_rank = (uint8_t)rank;
+        memcpy(object->dimensions, dimensions, rank * sizeof(*dimensions));
+    }
+    object->length = length;
+    if (length) {
+        object->elements = (xxemul_dotnet_value *)net_alloc(vm, length * sizeof(*object->elements));
+        if (!object->elements) goto allocation_failed;
+        for (i = 0; i < length; ++i) object->elements[i].kind = net_storage_kind(vm, &element);
+    }
+    /* A synthesized element type has no metadata token. Use that slot for
+     * the stable ID once the vector and its element name are published. */
+    if (net_type_kind(&element) == XXEMUL_DOTNET_VALUE_OBJECT)
+        object->element_type.token = net_type_id(vm, object->element_type.name);
+    return XXEMUL_STATUS_OK;
+allocation_failed:
+    net_discard_last_object(vm, reference);
+    return vm->allocation_status;
+}
+
+xxemul_status xxemul_dotnet_vm_new_array(xxemul_dotnet_vm *vm, const char *element_type_name, size_t length, uint32_t *reference)
+{
+    char *name;
+    size_t bytes;
+    xxemul_status status;
+    if (!vm || !element_type_name || !*element_type_name || !reference) return XXEMUL_STATUS_INVALID_ARGUMENT;
     bytes = strlen(element_type_name);
     if (bytes > SIZE_MAX - 3) return XXEMUL_STATUS_LIMIT_REACHED;
     name = (char *)malloc(bytes + 3);
     if (!name) return XXEMUL_STATUS_OUT_OF_MEMORY;
     memcpy(name, element_type_name, bytes);
     memcpy(name + bytes, "[]", 3);
-    status = net_add_object(vm, name, 2, reference);
+    status = net_create_array(vm, name, bytes, length, NULL, 0, reference);
     free(name);
-    if (status != XXEMUL_STATUS_OK) return status;
-    object = vm->objects[*reference - 1];
-    object->length = length;
-    object->element_type = element;
-    object->element_type.name = NULL;
-    /* Keep a separately terminated element name for storage checks. */
-    object->element_type.name = (char *)net_alloc(vm, bytes + 1);
-    if (!object->element_type.name) {
-        net_discard_last_object(vm, reference);
-        return vm->allocation_status;
-    }
-    memcpy(object->element_type.name, element_type_name, bytes + 1);
-    if (length) {
-        object->elements = (xxemul_dotnet_value *)net_alloc(vm, length * sizeof(*object->elements));
-        if (!object->elements) {
-            net_discard_last_object(vm, reference);
-            return vm->allocation_status;
-        }
-        for (i = 0; i < length; ++i) object->elements[i].kind = net_type_kind(&element);
-    }
-    /* A synthesized element type has no metadata token. Use that slot for
-     * the stable ID once the vector and its element name are published. */
-    if (net_type_kind(&element) == XXEMUL_DOTNET_VALUE_OBJECT)
-        object->element_type.token = net_stable_type_id(vm, object->element_type.name);
-    return XXEMUL_STATUS_OK;
+    return status;
 }
 xxemul_status xxemul_dotnet_vm_array_set(xxemul_dotnet_vm *vm, uint32_t reference, size_t index, xxemul_dotnet_value value)
 {
     net_object *array = vm ? net_object_at(vm, reference) : NULL;
-    if (!array || array->kind != 2 || index >= array->length) return XXEMUL_STATUS_ADDRESS_FAULT;
-    return net_coerce_type(vm, &array->element_type, (uint16_t)array->element_type.token, value, &array->elements[index]);
+    if (!array || !net_is_array(array) || index >= array->length) return XXEMUL_STATUS_ADDRESS_FAULT;
+    return net_store_typed(vm, &array->element_type, (uint16_t)array->element_type.token, value, &array->elements[index]);
+}
+
+xxemul_status xxemul_dotnet_vm_initialize_array(xxemul_dotnet_vm *vm, uint32_t reference, uint32_t token)
+{
+    static const uint8_t widths[] = {0, 0, 1, 2, 1, 1, 2, 2, 4, 4, 8, 8, 4, 8};
+    net_object *array = net_object_at(vm, reference);
+    uint32_t rid = token & 0x00ffffff;
+    const xxemul_dotnet_field *field;
+    unsigned element, width;
+    size_t i;
+    if (!reference) return net_managed_fail(vm, "System.ArgumentNullException");
+    if (!array || !net_is_array(array) || (token >> 24) != 4 || !rid || rid > vm->program->field_count)
+        return net_managed_fail(vm, "System.ArgumentException");
+    field = &vm->program->fields[rid - 1];
+    element = array->element_type.element_type;
+    if (element >= sizeof(widths) || !(width = widths[element]) || !field->initial_data || array->length > field->initial_data_size / width)
+        return net_managed_fail(vm, "System.ArgumentException");
+    for (i = 0; i < array->length; ++i) {
+        const uint8_t *p = field->initial_data + i * width;
+        uint64_t bits = width == 1 ? p[0] : width == 2 ? xxemul_dotnet_u16(p) : xxemul_dotnet_u32(p);
+        if (width == 8) bits |= (uint64_t)xxemul_dotnet_u32(p + 4) << 32;
+        if (element == 12) {
+            uint32_t packed = (uint32_t)bits;
+            float number;
+            memcpy(&number, &packed, sizeof(number));
+            bits = net_double_bits(number);
+        } else if (element <= 9) bits = net_coerce_i4(element, (uint32_t)bits);
+        array->elements[i].bits = bits;
+    }
+    return XXEMUL_STATUS_OK;
 }
 const xxemul_dotnet_program *xxemul_dotnet_vm_get_program(const xxemul_dotnet_vm *vm)
 {
@@ -704,7 +1351,7 @@ xxemul_status xxemul_dotnet_vm_array_length(const xxemul_dotnet_vm *vm, uint32_t
 {
     net_object *object = vm ? net_object_at(vm, reference) : NULL;
     if (length) *length = 0;
-    if (!object || object->kind != 2 || !length) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!object || !net_is_array(object) || !length) return XXEMUL_STATUS_INVALID_ARGUMENT;
     *length = object->length;
     return XXEMUL_STATUS_OK;
 }
@@ -712,9 +1359,10 @@ xxemul_status xxemul_dotnet_vm_array_get(const xxemul_dotnet_vm *vm, uint32_t re
 {
     net_object *object = vm ? net_object_at(vm, reference) : NULL;
     if (value) memset(value, 0, sizeof(*value));
-    if (!object || object->kind != 2 || !value) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!object || !net_is_array(object) || !value) return XXEMUL_STATUS_INVALID_ARGUMENT;
     if (index >= object->length) return XXEMUL_STATUS_ADDRESS_FAULT;
     *value = object->elements[index];
+    value->kind = net_public_kind(value->kind);
     return XXEMUL_STATUS_OK;
 }
 xxemul_status xxemul_dotnet_vm_box(xxemul_dotnet_vm *vm, const char *type_name, xxemul_dotnet_value value, uint32_t *reference)
@@ -724,7 +1372,7 @@ xxemul_status xxemul_dotnet_vm_box(xxemul_dotnet_vm *vm, const char *type_name, 
     xxemul_status status;
     if (reference) *reference = 0;
     if (!vm || !type_name || !reference) return XXEMUL_STATUS_INVALID_ARGUMENT;
-    type = net_named_type(type_name);
+    type = net_named_type(vm, type_name);
     if (net_type_kind(&type) == XXEMUL_DOTNET_VALUE_OBJECT || net_type_kind(&type) == XXEMUL_DOTNET_VALUE_VOID) return XXEMUL_STATUS_INVALID_ARGUMENT;
     status = net_coerce_type(vm, &type, 0, value, &normalized);
     if (status != XXEMUL_STATUS_OK) return status;
@@ -738,8 +1386,92 @@ xxemul_status xxemul_dotnet_vm_unbox(const xxemul_dotnet_vm *vm, uint32_t refere
     if (value) memset(value, 0, sizeof(*value));
     if (!object || object->kind != 3 || !value) return XXEMUL_STATUS_INVALID_ARGUMENT;
     *value = object->boxed;
+    value->kind = net_public_kind(value->kind);
     return XXEMUL_STATUS_OK;
 }
+
+const xxemul_dotnet_class *xxemul_dotnet_vm_enum_type(const xxemul_dotnet_vm *vm, uint32_t reference)
+{
+    const net_object *object = net_object_at(vm, reference);
+    const xxemul_dotnet_class *type = object && object->kind == 3 ? net_class_named(vm, object->type_name) : NULL;
+    return type && type->enum_kind ? type : NULL;
+}
+
+/* 1 yes, 0 no, -1 unknown */
+int xxemul_dotnet_vm_object_is(xxemul_dotnet_vm *vm, uint32_t reference, const char *type)
+{
+    const net_object *object = net_object_at(vm, reference);
+    int cacheable = 1;
+    return object ? net_assignable(vm, object->type_name, type, &cacheable) : 0;
+}
+
+xxemul_status xxemul_dotnet_vm_boxed_array_item(xxemul_dotnet_vm *vm, uint32_t reference, size_t index, uint32_t *item)
+{
+    const net_object *array = net_object_at(vm, reference);
+    xxemul_dotnet_value element;
+    xxemul_status status;
+    if (!array || !net_is_array(array)) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (index >= array->length) return net_managed_fail(vm, "System.IndexOutOfRangeException");
+    element = array->elements[index];
+    if (element.kind == XXEMUL_DOTNET_VALUE_OBJECT) {
+        *item = (uint32_t)element.bits;
+        return XXEMUL_STATUS_OK;
+    }
+    status = xxemul_dotnet_vm_box(vm, array->element_type.name, element, item);
+    return status == XXEMUL_STATUS_OK ? status : net_allocation_failure(vm, status);
+}
+
+static int64_t net_signed(unsigned width, uint64_t bits);
+
+xxemul_status xxemul_dotnet_vm_compare_boxed(xxemul_dotnet_vm *vm, uint32_t left, uint32_t right, int32_t *order)
+{
+    const net_object *a = net_object_at(vm, left), *b = net_object_at(vm, right);
+    const xxemul_dotnet_class *type;
+    xxemul_dotnet_type scalar;
+    uint64_t x, y;
+    if (!a || (a->kind != 1 && a->kind != 3)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if (!right) {
+        *order = 1;
+        return XXEMUL_STATUS_OK;
+    }
+    if (!b || b->kind != a->kind || strcmp(a->type_name, b->type_name))
+        return net_managed_fail(vm, "System.ArgumentException");
+    if (a->kind == 1) {
+        if (a->length != b->length || memcmp(a->string, b->string, a->length))
+            return net_fail(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "culture-sensitive string comparison is unsupported");
+        *order = 0;
+        return XXEMUL_STATUS_OK;
+    }
+    x = a->boxed.bits;
+    y = b->boxed.bits;
+    scalar = net_named_type(vm, a->type_name);
+    type = net_class_named(vm, a->type_name);
+    switch (scalar.element_type) {
+        case 2: case 5: case 7: case 9: case 11:
+            if (scalar.element_type < 11) {
+                x = (uint32_t)x;
+                y = (uint32_t)y;
+            }
+            if (scalar.element_type < 8 && !(type && type->enum_kind)) *order = (int32_t)x - (int32_t)y;
+            else *order = (x > y) - (x < y);
+            break;
+        case 3: case 4: case 6: case 8: case 10: {
+            unsigned width = scalar.element_type == 10 ? 64 : 32;
+            int64_t u = net_signed(width, x), v = net_signed(width, y);
+            if (scalar.element_type < 8 && !(type && type->enum_kind)) *order = (int32_t)(u - v);
+            else *order = (u > v) - (u < v);
+            break;
+        }
+        case 12: case 13: {
+            double u = net_double(x), v = net_double(y);
+            *order = isnan(u) || isnan(v) ? !!isnan(v) - !!isnan(u) : (u > v) - (u < v);
+            break;
+        }
+        default: return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    }
+    return XXEMUL_STATUS_OK;
+}
+
 xxemul_status xxemul_dotnet_vm_raise(xxemul_dotnet_vm *vm, uint32_t reference)
 {
     net_object *object;
@@ -749,6 +1481,7 @@ xxemul_status xxemul_dotnet_vm_raise(xxemul_dotnet_vm *vm, uint32_t reference)
     object->throw_pc = vm->result ? vm->result->pc : 0;
     object->thrown = 1;
     vm->exception_reference = reference;
+    vm->exception_path = (net_exception_path){0};
     if (vm->result && vm->result->status == XXEMUL_STATUS_OK) {
         static const char prefix[] = "managed exception: ";
         size_t length = strlen(object->type_name);
@@ -768,11 +1501,47 @@ xxemul_status xxemul_dotnet_vm_raise_type(xxemul_dotnet_vm *vm, const char *type
     if (!vm || !vm->running || !type_name) return XXEMUL_STATUS_INVALID_ARGUMENT;
     status = net_add_object(vm, type_name, 0, &reference);
     if (status != XXEMUL_STATUS_OK) return net_allocation_failure(vm, status);
+    if (!strcmp(type_name, "System.DivideByZeroException"))
+        net_object_at(vm, reference)->exception_fault = NET_EXCEPTION_DIVIDE_FAULT;
+    else if (!strcmp(type_name, "System.NullReferenceException"))
+        net_object_at(vm, reference)->exception_fault = NET_EXCEPTION_NULL_FAULT;
     return xxemul_dotnet_vm_raise(vm, reference);
 }
 uint32_t xxemul_dotnet_vm_exception(const xxemul_dotnet_vm *vm)
 {
     return vm ? vm->exception_reference : 0;
+}
+uint32_t xxemul_dotnet_vm_exception_exit_code(const xxemul_dotnet_vm *vm, uint32_t reference)
+{
+    const net_object *object = net_object_at(vm, reference);
+    if (object && object->exception_fault == NET_EXCEPTION_DIVIDE_FAULT) return UINT32_C(0xc0000094);
+    if (object && object->exception_fault == NET_EXCEPTION_NULL_FAULT) return UINT32_C(0xc0000005);
+    return UINT32_C(0xe0434352);
+}
+
+uint32_t xxemul_dotnet_vm_exception_inner(const xxemul_dotnet_vm *vm, uint32_t reference)
+{
+    const net_object *object = net_object_at(vm, reference);
+    return object ? object->inner_exception : 0;
+}
+uint32_t xxemul_dotnet_vm_exception_message(const xxemul_dotnet_vm *vm, uint32_t reference)
+{
+    const net_object *object = net_object_at(vm, reference);
+    return object ? object->exception_message : 0;
+}
+
+void xxemul_dotnet_vm_set_exception(xxemul_dotnet_vm *vm, uint32_t reference, uint32_t message, uint32_t inner)
+{
+    net_object *object = net_object_at(vm, reference);
+    if (object) {
+        object->exception_message = message;
+        object->inner_exception = inner;
+    }
+}
+const char *xxemul_dotnet_vm_exception_initializer(const xxemul_dotnet_vm *vm, uint32_t reference)
+{
+    const net_object *object = net_object_at(vm, reference);
+    return object && object->initializer_token ? xxemul_dotnet_type_name(vm->program, object->initializer_token) : NULL;
 }
 uint64_t xxemul_dotnet_vm_instruction_count(const xxemul_dotnet_vm *vm)
 {
@@ -798,23 +1567,26 @@ xxemul_dotnet_vm *xxemul_dotnet_vm_create(const xxemul_dotnet_program *program, 
         return NULL;
     }
     vm->program = program;
+    vm->pointer_size = program->managed_pointer_size ? program->managed_pointer_size : program->pointer_size;
     vm->callback_caller = SIZE_MAX;
     if (config) vm->config = *config;
     if (!vm->config.max_instructions) vm->config.max_instructions = 100000;
     if (!vm->config.max_call_depth) vm->config.max_call_depth = NET_MAX_CALL_DEPTH;
-    if (!vm->config.max_stack_values) vm->config.max_stack_values = 65536;
     if (!vm->config.max_frame_bytes) vm->config.max_frame_bytes = 8u * 1024u * 1024u;
+    if (!vm->config.max_stack_values) vm->config.max_stack_values = vm->config.max_frame_bytes / sizeof(xxemul_dotnet_value);
     if (!vm->config.max_heap_bytes) vm->config.max_heap_bytes = 16u * 1024u * 1024u;
+    vm->collect_at = SIZE_MAX;
     vm->static_fields = (xxemul_dotnet_value *)calloc(program->field_count ? program->field_count : 1, sizeof(*vm->static_fields));
     vm->static_written = (uint8_t *)calloc(program->field_count ? program->field_count : 1, 1);
     vm->class_states = (uint8_t *)calloc(program->type_count ? program->type_count : 1, 1);
+    vm->class_exceptions = (uint32_t *)calloc(program->type_count ? program->type_count : 1, sizeof(*vm->class_exceptions));
     vm->code_cache = (net_code_cache *)calloc(program->method_count ? program->method_count : 1, sizeof(*vm->code_cache));
-    if (!vm->static_fields || !vm->static_written || !vm->class_states || !vm->code_cache) {
+    if (!vm->static_fields || !vm->static_written || !vm->class_states || !vm->class_exceptions || !vm->code_cache) {
         xxemul_dotnet_vm_destroy(vm);
         if (status) *status = XXEMUL_STATUS_OUT_OF_MEMORY;
         return NULL;
     }
-    for (i = 0; i < program->field_count; ++i) vm->static_fields[i].kind = net_type_kind(&program->fields[i].type);
+    for (i = 0; i < program->field_count; ++i) vm->static_fields[i].kind = net_storage_kind(vm, &program->fields[i].type);
     if (status) *status = XXEMUL_STATUS_OK;
     return vm;
 }
@@ -822,35 +1594,34 @@ void xxemul_dotnet_vm_destroy(xxemul_dotnet_vm *vm)
 {
     size_t i;
     if (!vm) return;
-    for (i = 0; i < vm->object_count; ++i) {
-        net_object *object = vm->objects[i];
-        net_property *property = object->properties;
-        while (property) {
-            net_property *next = property->next;
-            free(property);
-            property = next;
-        }
-        net_release_object_text(object);
-        free(object->elements);
-        if (object->kind == 2) free(object->element_type.name);
-        free(object);
-    }
+    for (i = 0; i < vm->object_count; ++i)
+        if (vm->objects[i]) net_release_object(vm, vm->objects[i]);
     if (vm->code_cache)
         for (i = 0; i < vm->program->method_count; ++i) {
             free(vm->code_cache[i].boundaries);
             free(vm->code_cache[i].operations);
             free(vm->code_cache[i].scalar_leaf);
         }
-    for (i = 0; i < NET_MAX_CALL_DEPTH; ++i) free(vm->frames[i].data);
+    for (i = 0; i < NET_INLINE_FRAMES; ++i) free(vm->inline_frames[i].data);
+    for (i = 0; i < sizeof(vm->frame_pages) / sizeof(*vm->frame_pages); ++i) {
+        net_frame_storage *page = vm->frame_pages[i];
+        size_t j;
+        if (!page) continue;
+        for (j = 0; j < NET_FRAME_PAGE_SIZE; ++j) free(page[j].data);
+        free(page);
+    }
     free(vm->objects);
+    free(vm->heap_slots);
     free(vm->static_fields);
     free(vm->static_written);
     free(vm->class_states);
+    free(vm->class_exceptions);
     free(vm->code_cache);
     free(vm);
 }
 
 static xxemul_status net_execute_call(xxemul_dotnet_vm *, size_t, const xxemul_dotnet_value *, size_t, xxemul_dotnet_value *, int);
+static xxemul_status net_enter_call(xxemul_dotnet_vm *, size_t, const xxemul_dotnet_value *, size_t, xxemul_dotnet_value *, int);
 static inline xxemul_status net_execute(xxemul_dotnet_vm *vm, size_t index, const xxemul_dotnet_value *arguments,
                                         size_t count, xxemul_dotnet_value *result)
 {
@@ -877,7 +1648,9 @@ static size_t net_initializer_owner(const xxemul_dotnet_program *program, uint32
         if (program->types[owner].token == token) return owner;
     return SIZE_MAX;
 }
-static xxemul_status net_initialize(xxemul_dotnet_vm *vm, uint32_t token)
+static void net_clear_exception_result(xxemul_dotnet_vm *vm);
+
+static xxemul_status net_initialize(xxemul_dotnet_vm *vm, uint32_t token, int field_access)
 {
     size_t i, owner = net_initializer_owner(vm->program, token);
     xxemul_status status = XXEMUL_STATUS_OK;
@@ -885,21 +1658,38 @@ static xxemul_status net_initialize(xxemul_dotnet_vm *vm, uint32_t token)
     uint32_t caller_pc = vm->result->pc;
     if (owner == SIZE_MAX) return XXEMUL_STATUS_OK;
     if (vm->class_states[owner] == 2 || vm->class_states[owner] == 1) return XXEMUL_STATUS_OK;
-    if (vm->class_states[owner] == 3) return net_fail(vm, XXEMUL_STATUS_ADDRESS_FAULT, "type initializer previously failed: %s", vm->program->types[owner].name);
-    if (vm->initialization_depth >= vm->config.max_call_depth) return net_fail(vm, XXEMUL_STATUS_LIMIT_REACHED, "type initialization depth limit reached");
+    if (!field_access && (vm->program->types[owner].flags & NET_BEFORE_FIELD_INIT) &&
+        net_initializer_index(vm->program, owner) != SIZE_MAX) return XXEMUL_STATUS_OK;
+    if (vm->class_states[owner] == 3) return xxemul_dotnet_vm_raise(vm, vm->class_exceptions[owner]);
+    if (vm->class_states[owner] == 4)
+        return net_fail(vm, XXEMUL_STATUS_LIMIT_REACHED, "type initialization previously stopped: %s", vm->program->types[owner].name);
+    if (vm->initialization_depth >= vm->config.max_call_depth) return net_frame_limit(vm, "type initialization depth limit reached");
     ++vm->initialization_depth;
     vm->class_states[owner] = 1;
-    /* Only local parent initializers can be executed without a CLR host. */
-    if (vm->program->types[owner].extends_token) status = net_initialize(vm, vm->program->types[owner].extends_token);
-    if (status == XXEMUL_STATUS_OK && (i = net_initializer_index(vm->program, owner)) != SIZE_MAX) {
+    if ((i = net_initializer_index(vm->program, owner)) != SIZE_MAX) {
         const xxemul_dotnet_method *method = &vm->program->methods[i];
         xxemul_dotnet_value ignored;
         if (method->signature.has_this || method->signature.parameter_count || method->signature.return_type.element_type != 1)
             status = net_fail(vm, XXEMUL_STATUS_INVALID_IMAGE, "invalid type initializer signature");
         else status = net_execute(vm, i, NULL, 0, &ignored);
     }
-    vm->class_states[owner] = status == XXEMUL_STATUS_OK ? 2 : 3;
     --vm->initialization_depth;
+    vm->class_states[owner] = status == XXEMUL_STATUS_OK ? 2 : 4;
+    if (vm->exception_reference) {
+        uint32_t inner = vm->exception_reference, wrapper;
+        net_object *exception;
+        net_clear_exception_result(vm);
+        status = net_add_object(vm, "System.TypeInitializationException", 0, &wrapper);
+        if (status != XXEMUL_STATUS_OK) return net_allocation_failure(vm, status);
+        exception = net_object_at(vm, wrapper);
+        exception->inner_exception = inner;
+        exception->initializer_token = token;
+        vm->class_exceptions[owner] = wrapper;
+        vm->class_states[owner] = 3;
+        vm->result->method_index = caller_method;
+        vm->result->pc = caller_pc;
+        return xxemul_dotnet_vm_raise(vm, wrapper);
+    }
     if (status == XXEMUL_STATUS_OK) {
         vm->result->method_index = caller_method;
         vm->result->pc = caller_pc;
@@ -950,6 +1740,14 @@ enum net_fast_opcode {
     NET_FAST_I4_ADD_STORE,
     NET_FAST_I4_BRANCH_LESS,
     NET_FAST_TWO_ARG_FIELDS,
+    NET_FAST_LOCAL_ARRAY_ELEMENT,
+    NET_FAST_LOCAL_PAIR,
+    NET_FAST_STATIC_LEAF_CALL,
+    NET_FAST_DIRECT_FRAME_CALL,
+    NET_FAST_VIRTUAL_FRAME_CALL,
+    NET_FAST_ACCESSOR_CALL,
+    NET_FAST_I4_ARRAY_ADD,
+    NET_FAST_I4_MUL_ADD_STORE,
 };
 
 enum net_load_kind {
@@ -988,7 +1786,7 @@ static uint16_t net_pack_opcode(uint32_t opcode)
         case 0x38: case 0x39: case 0x3a: case 0x3b: case 0x3c: case 0x3d: case 0x3e:
         case 0x3f: case 0x40: case 0x41: case 0x42: case 0x43: case 0x44:
             fast = NET_FAST_BRANCH; break;
-        case 0x69: case 0x6a: case 0x6c: case 0x6d: case 0x6e: case 0xd1: case 0xd2:
+        case 0x69: case 0x6a: case 0x6b: case 0x6c: case 0x6d: case 0x6e: case 0xd1: case 0xd2:
             fast = NET_FAST_CONVERT; break;
         case 0x25:
             fast = NET_FAST_DUP; break;
@@ -1060,7 +1858,8 @@ static void net_set_fast_opcode(net_operation *operation, unsigned opcode)
     operation->opcode = (uint16_t)((operation->opcode & 0x3ffu) | (opcode << 10));
 }
 
-static void net_prepare_sequences(const xxemul_dotnet_method *method, net_code_cache *cache, uint32_t count)
+static void net_prepare_sequences(const xxemul_dotnet_program *program, const xxemul_dotnet_method *method,
+                                   net_code_cache *cache, uint32_t count)
 {
     uint32_t i, code_size = method->info.code_size;
     int takes_address = 0;
@@ -1085,6 +1884,17 @@ static void net_prepare_sequences(const xxemul_dotnet_method *method, net_code_c
         }
         opcode = net_opcode(last);
         if (!net_sequence_edge(cache, last, code_size)) continue;
+        if (right && opcode == 0x5a && !takes_address && i + length + 2 < count &&
+            net_load_is_i4(method, first, left) && net_load_is_i4(method, first + 1, right) &&
+            net_load_kind_at(method, last + 1) == NET_LOAD_I4 && net_opcode(last + 2) == 0x58 &&
+            last[3].opcode >> 10 == NET_FAST_STORE && last[3].operand < method->local_count &&
+            method->locals[last[3].operand].supported && (method->locals[last[3].operand].element_type & ~1u) == 8 &&
+            net_sequence_edge(cache, last + 1, code_size) && net_sequence_edge(cache, last + 2, code_size) &&
+            net_sequence_edge(cache, last + 3, code_size)) {
+            first->binding.method = left | (right << 3);
+            net_set_fast_opcode(first, NET_FAST_I4_MUL_ADD_STORE);
+            continue;
+        }
         if (right && opcode >= 0x58 && opcode <= 0x64) {
             tail = NET_LOAD_BINARY;
             if (i + length < count && last[1].opcode >> 10 == NET_FAST_STORE &&
@@ -1101,6 +1911,9 @@ static void net_prepare_sequences(const xxemul_dotnet_method *method, net_code_c
             tail = NET_LOAD_BRANCH;
         } else if (right && (opcode == 0x94 || opcode == 0x95)) {
             tail = NET_LOAD_ELEMENT;
+        } else if (left == NET_LOAD_LOCAL && right == NET_LOAD_LOCAL) {
+            net_set_fast_opcode(first, NET_FAST_LOCAL_PAIR);
+            continue;
         } else continue;
         /* Loads have no binding of their own. Keep every original entry for
          * branches into the sequence and stops between its instructions. */
@@ -1112,6 +1925,8 @@ static void net_prepare_sequences(const xxemul_dotnet_method *method, net_code_c
             net_set_fast_opcode(first, NET_FAST_I4_ADD_STORE);
         else if (typed && tail == NET_LOAD_BRANCH && (opcode == 0x32 || opcode == 0x3f))
             net_set_fast_opcode(first, NET_FAST_I4_BRANCH_LESS);
+        else if (tail == NET_LOAD_ELEMENT && left == NET_LOAD_LOCAL && right == NET_LOAD_LOCAL)
+            net_set_fast_opcode(first, NET_FAST_LOCAL_ARRAY_ELEMENT);
         else net_set_fast_opcode(first, typed ? NET_FAST_I4_SEQUENCE : NET_FAST_LOAD_SEQUENCE);
     }
     for (i = 0; i < count; ++i) {
@@ -1137,6 +1952,20 @@ static void net_prepare_sequences(const xxemul_dotnet_method *method, net_code_c
         } else if (fast == NET_FAST_ARG_FIELD && i + 3 < count && operation[2].opcode >> 10 == NET_FAST_ARG_FIELD &&
                    operation->operand == operation[2].operand) {
             net_set_fast_opcode(operation, NET_FAST_TWO_ARG_FIELDS);
+        } else if (net_opcode(operation) == 0x8f && i + 5 < count &&
+                   net_opcode(operation + 1) == 0x25 && net_load_kind_at(method, operation + 3) && net_opcode(operation + 4) == 0x58) {
+            const char *name = xxemul_dotnet_type_name(program, (uint32_t)operation->operand);
+            uint32_t load = net_opcode(operation + 2), store = net_opcode(operation + 5);
+            unsigned j;
+            if (!name || (strcmp(name, "System.Int32") && strcmp(name, "System.UInt32"))) continue;
+            if ((load != 0x4a && (load != 0x71 || operation[2].operand != operation->operand)) ||
+                (store != 0x54 && (store != 0x81 || operation[5].operand != operation->operand))) continue;
+            for (j = 0; j < 6; ++j)
+                if (!net_sequence_edge(cache, operation + j, code_size)) break;
+            if (j == 6) {
+                operation->operand |= (uint64_t)net_load_kind_at(method, operation + 3) << 48;
+                net_set_fast_opcode(operation, NET_FAST_I4_ARRAY_ADD);
+            }
         }
     }
 }
@@ -1166,15 +1995,16 @@ static void net_bind_operation(xxemul_dotnet_vm *vm, const xxemul_dotnet_method 
             if (token < method->local_count && net_type_kind(&method->locals[token]) == XXEMUL_DOTNET_VALUE_OBJECT)
                 operation->binding.valid_token = net_stable_type_id(vm, method->locals[token].name);
             break;
-        case 0x28: case 0x6f: case 0x73: case 0xfe06:
+        case 0x28: case 0x6f: case 0x73: case 0xfe06: case 0xfe07:
             operation->binding.method = xxemul_dotnet_resolve_token(program, token);
             break;
         case 0x72: operation->binding.string_reference = 0; break;
-        case 0x74: case 0x75: case 0x8c: case 0x8d: case 0xa3: case 0xa4: case 0xa5:
+        case 0x70: case 0x71: case 0x74: case 0x75: case 0x79: case 0x81: case 0x8c: case 0x8d:
+        case 0x8f: case 0xa3: case 0xa4: case 0xa5: case 0xfe15: case 0xfe16:
             operation->binding.type_name = xxemul_dotnet_type_name(program, token);
             if (operation->binding.type_name) operation->operand |= (uint64_t)net_stable_type_id(vm, operation->binding.type_name) << 32;
             break;
-        case 0x7b: case 0x7d: case 0x7e: case 0x80: {
+        case 0x7b: case 0x7c: case 0x7d: case 0x7e: case 0x7f: case 0x80: {
             uint32_t rid = token & 0xffffff;
             if ((token >> 24) == 10 && (net_opcode(operation) == 0x7e || net_opcode(operation) == 0x80))
                 operation->binding.field_ref = xxemul_dotnet_field_info_token(program, token);
@@ -1201,6 +2031,50 @@ static void net_bind_operation(xxemul_dotnet_vm *vm, const xxemul_dotnet_method 
         default: break;
     }
 }
+static uint32_t net_field_initializer(const xxemul_dotnet_program *program, uint32_t token)
+{
+    uint32_t rid = token & 0x00ffffff;
+    size_t owner;
+    if ((token >> 24) != 4 || !rid || rid > program->field_count) return 0;
+    token = program->fields[rid - 1].owner_token;
+    owner = net_initializer_owner(program, token);
+    return owner != SIZE_MAX && (program->types[owner].flags & NET_BEFORE_FIELD_INIT) &&
+           net_initializer_index(program, owner) != SIZE_MAX ? token : 0;
+}
+
+/* The CLR can start beforefieldinit constructors while preparing a caller.
+ * Keep the failure recorded on its owner until a field instruction uses it. */
+static xxemul_status net_entry_initializers(xxemul_dotnet_vm *vm, const xxemul_dotnet_method *method, net_code_cache *callee)
+{
+    uint32_t pc = 0;
+    while (pc < method->info.code_size) {
+        net_operation decoded;
+        const net_operation *operation;
+        uint32_t opcode, token;
+        if (callee->operations) operation = &callee->operations[callee->positions[pc]];
+        else {
+            if (!net_decode_operation(method, pc, &decoded))
+                return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "invalid CIL encoding at IL_%04x", pc);
+            operation = &decoded;
+        }
+        opcode = net_opcode(operation);
+        if ((opcode == 0x7e || opcode == 0x7f || opcode == 0x80) &&
+            (token = net_field_initializer(vm->program, (uint32_t)operation->operand)) != 0) {
+            size_t owner = net_initializer_owner(vm->program, token);
+            if (!vm->class_states[owner]) {
+                xxemul_status status = net_initialize(vm, token, 1);
+                if (status != XXEMUL_STATUS_OK) {
+                    if (vm->class_states[owner] != 3 || status != XXEMUL_STATUS_ADDRESS_FAULT) return status;
+                    net_clear_exception_result(vm);
+                }
+            }
+        }
+        pc = operation->next;
+    }
+    callee->entry_checked = 1;
+    return XXEMUL_STATUS_OK;
+}
+
 static xxemul_status net_prepare_code(xxemul_dotnet_vm *vm, size_t index)
 {
     const xxemul_dotnet_method *method = &vm->program->methods[index];
@@ -1220,6 +2094,7 @@ static xxemul_status net_prepare_code(xxemul_dotnet_vm *vm, size_t index)
             vm->decoded_bytes += bytes;
         }
     }
+    cache->entry_checked = 1;
     while (pc < method->info.code_size) {
         net_operation operation;
         if (!net_decode_operation(method, pc, &operation)) {
@@ -1227,6 +2102,13 @@ static xxemul_status net_prepare_code(xxemul_dotnet_vm *vm, size_t index)
             return net_fail(vm, cache->status, "invalid CIL encoding at IL_%04x", pc);
         }
         cache->boundaries[pc] = 1;
+        if (net_opcode(&operation) == 0x7b || net_opcode(&operation) == 0x7d) {
+            uint32_t token = (uint32_t)operation.operand, rid = token & 0x00ffffff;
+            if ((token >> 24) == 4 && rid && rid <= vm->program->field_count && vm->program->fields[rid - 1].type.element_type == 17)
+                cache->value_storage = 1;
+        }
+        if (cache->entry_checked && (net_opcode(&operation) == 0x7e || net_opcode(&operation) == 0x7f || net_opcode(&operation) == 0x80) &&
+            net_field_initializer(vm->program, (uint32_t)operation.operand)) cache->entry_checked = 0;
         if (cache->operations) {
             cache->positions[pc] = count;
             cache->operations[count++] = operation;
@@ -1266,10 +2148,15 @@ static xxemul_status net_prepare_code(xxemul_dotnet_vm *vm, size_t index)
                 return net_fail(vm, cache->status, "invalid exception clause instruction boundaries");
             }
             if (clause->flags == 1) {
-                cache->status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-                return net_fail(vm, cache->status, "exception filters are unsupported");
-            }
-            if (clause->flags != 0 && clause->flags != 2 && clause->flags != 4) {
+                uint32_t filter = clause->class_token_or_filter_offset;
+                if (filter >= clause->handler_offset || !cache->boundaries[filter] ||
+                    (filter < try_end && clause->try_offset < clause->handler_offset)) {
+                    cache->status = XXEMUL_STATUS_INVALID_IMAGE;
+                    return net_fail(vm, cache->status, "invalid filter instruction boundaries");
+                }
+                cache->boundaries[filter] |= NET_REGION_CHANGE;
+                ++cache->filter_count;
+            } else if (clause->flags != 0 && clause->flags != 2 && clause->flags != 4) {
                 cache->status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
                 return net_fail(vm, cache->status, "unsupported exception clause flags");
             }
@@ -1287,7 +2174,7 @@ static xxemul_status net_prepare_code(xxemul_dotnet_vm *vm, size_t index)
         }
     }
     if (cache->operations) {
-        net_prepare_sequences(method, cache, count);
+        net_prepare_sequences(vm->program, method, cache, count);
         if (method->clause_count) {
             uint32_t i;
             /* The checked dispatcher handles protected-region edges before
@@ -1295,8 +2182,13 @@ static xxemul_status net_prepare_code(xxemul_dotnet_vm *vm, size_t index)
             for (i = 0; i < count; ++i) {
                 net_operation *operation = &cache->operations[i];
                 unsigned fast = operation->opcode >> 10;
+                /* Sequence construction has already checked every edge it
+                 * consumes, including the first load's outgoing edge. */
                 if (!net_sequence_edge(cache, operation, method->info.code_size) &&
-                    fast != NET_FAST_LEAVE && fast != NET_FAST_END_FINALLY)
+                    fast != NET_FAST_LEAVE && fast != NET_FAST_END_FINALLY &&
+                    fast != NET_FAST_LOAD_SEQUENCE && fast != NET_FAST_I4_SEQUENCE &&
+                    fast != NET_FAST_I4_ADD_STORE && fast != NET_FAST_I4_BRANCH_LESS &&
+                    fast != NET_FAST_LOCAL_ARRAY_ELEMENT && fast != NET_FAST_LOCAL_PAIR)
                     net_set_fast_opcode(operation, NET_FAST_NONE);
             }
         }
@@ -1316,7 +2208,7 @@ static xxemul_status net_branch(xxemul_dotnet_vm *vm, size_t method, int64_t tar
 }
 static unsigned net_width(const xxemul_dotnet_vm *vm, xxemul_dotnet_value value)
 {
-    return value.kind == XXEMUL_DOTNET_VALUE_I4 || (value.kind == XXEMUL_DOTNET_VALUE_NATIVE && vm->program->pointer_size == 4) ? 32 : 64;
+    return value.kind == XXEMUL_DOTNET_VALUE_I4 || (value.kind == XXEMUL_DOTNET_VALUE_NATIVE && vm->pointer_size == 4) ? 32 : 64;
 }
 static int net_integer(xxemul_dotnet_value value)
 {
@@ -1336,7 +2228,7 @@ static xxemul_status net_binary(xxemul_dotnet_vm *vm, uint32_t opcode, xxemul_do
     uint64_t x, y, z = 0, mask;
     int64_t sx, sy;
     int checked = 0, unsign = 0;
-    if (a.kind == XXEMUL_DOTNET_VALUE_F && b.kind == a.kind) {
+    if (net_floating(a.kind) && net_floating(b.kind)) {
         double xfloat = net_double(a.bits), yfloat = net_double(b.bits), result;
         switch (opcode) {
             case 0x58: result = xfloat + yfloat; break;
@@ -1346,7 +2238,8 @@ static xxemul_status net_binary(xxemul_dotnet_vm *vm, uint32_t opcode, xxemul_do
             case 0x5d: result = fmod(xfloat, yfloat); break;
             default: return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "integer operands required");
         }
-        *out = net_value(a.kind, net_double_bits(result));
+        if (a.kind == NET_VALUE_F32 && b.kind == NET_VALUE_F32) *out = net_value(NET_VALUE_F32, net_double_bits(net_round_single(result)));
+        else *out = net_value(XXEMUL_DOTNET_VALUE_F, net_double_bits(result));
         return XXEMUL_STATUS_OK;
     }
     if (!net_integer(a) || !net_integer(b)) return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "numeric operands required");
@@ -1410,8 +2303,8 @@ static xxemul_status net_binary(xxemul_dotnet_vm *vm, uint32_t opcode, xxemul_do
 /* Relation: 0 equal, 1 greater, 2 less; unsigned floating comparisons include unordered. */
 static xxemul_status net_compare(xxemul_dotnet_vm *vm, xxemul_dotnet_value a, xxemul_dotnet_value b, unsigned relation, int unsign, int *answer)
 {
-    if (a.kind != b.kind) return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "comparison operand types differ");
-    if (a.kind == XXEMUL_DOTNET_VALUE_F) {
+    if (net_public_kind(a.kind) != net_public_kind(b.kind)) return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "comparison operand types differ");
+    if (net_floating(a.kind)) {
         double x = net_double(a.bits), y = net_double(b.bits);
         *answer = (unsign && (isnan(x) || isnan(y))) || (relation == 0 ? x == y : relation == 1 ? x > y : x < y);
     } else if (a.kind == XXEMUL_DOTNET_VALUE_OBJECT) {
@@ -1428,14 +2321,33 @@ static xxemul_status net_compare(xxemul_dotnet_vm *vm, xxemul_dotnet_value a, xx
     } else return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "invalid comparison operands");
     return XXEMUL_STATUS_OK;
 }
+static int64_t net_truncate_signed(double number, unsigned width)
+{
+    if (width == 32) {
+        number = trunc(number);
+        return number >= -0x1p31 && number < 0x1p31 ? (int32_t)number : INT32_MIN;
+    }
+    return number >= -0x1p63 && number < 0x1p63 ? (int64_t)number : INT64_MIN;
+}
+
+static uint64_t net_unchecked_float_integer(double number, unsigned width, int sign)
+{
+    if (width == 64 && !sign) {
+        /* CLR unsigned 64-bit conversion adjusts the upper half before
+         * using the signed conversion, including on an unordered input. */
+        if (!(number < 0x1p63)) return (uint64_t)net_truncate_signed(number - 0x1p63, 64) ^ (UINT64_C(1) << 63);
+        return (uint64_t)net_truncate_signed(number, 64);
+    }
+    return (uint64_t)net_truncate_signed(number, width == 64 || (width == 32 && !sign) ? 64 : 32);
+}
+
 static xxemul_status net_convert(xxemul_dotnet_vm *vm, uint32_t opcode, xxemul_dotnet_value input, xxemul_dotnet_value *out)
 {
     unsigned width = 0;
     int sign = 1, checked = 0, source_unsigned = 0, floating = 0;
     xxemul_dotnet_value_kind kind = XXEMUL_DOTNET_VALUE_I4;
     uint64_t bits;
-    long double numeric;
-    if (!net_integer(input) && input.kind != XXEMUL_DOTNET_VALUE_F) return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "conversion requires a numeric operand");
+    if (!net_integer(input) && !net_floating(input.kind)) return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "conversion requires a numeric operand");
     switch (opcode) {
         case 0x67: width = 8; break;
         case 0x68: width = 16; break;
@@ -1469,13 +2381,13 @@ static xxemul_status net_convert(xxemul_dotnet_vm *vm, uint32_t opcode, xxemul_d
             break;
         case 0xd3:
         case 0xe0:
-            width = vm->program->pointer_size * 8;
+            width = vm->pointer_size * 8;
             sign = opcode == 0xd3;
             kind = XXEMUL_DOTNET_VALUE_NATIVE;
             break;
         case 0xd4:
         case 0xd5:
-            width = vm->program->pointer_size * 8;
+            width = vm->pointer_size * 8;
             sign = opcode == 0xd4;
             kind = XXEMUL_DOTNET_VALUE_NATIVE;
             checked = 1;
@@ -1491,7 +2403,7 @@ static xxemul_status net_convert(xxemul_dotnet_vm *vm, uint32_t opcode, xxemul_d
                 if (index == 3 || index == 7) kind = XXEMUL_DOTNET_VALUE_I8;
                 if (index >= 8) {
                     kind = XXEMUL_DOTNET_VALUE_NATIVE;
-                    width = vm->program->pointer_size * 8;
+                    width = vm->pointer_size * 8;
                 }
             } else if (opcode >= 0xb3 && opcode <= 0xba) {
                 unsigned index = opcode - 0xb3;
@@ -1500,23 +2412,27 @@ static xxemul_status net_convert(xxemul_dotnet_vm *vm, uint32_t opcode, xxemul_d
                 if (index >= 6) kind = XXEMUL_DOTNET_VALUE_I8;
             } else return net_fail(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "unsupported conversion");
     }
-    if (input.kind == XXEMUL_DOTNET_VALUE_F) numeric = (long double)net_double(input.bits);
-    else {
-        unsigned source_width = net_width(vm, input);
-        uint64_t source = input.bits & net_mask(source_width);
-        numeric = source_unsigned ? (long double)source : (long double)net_signed(source_width, source);
-    }
     if (floating) {
-        double number = (double)numeric;
-        if (floating == 4) number = number > FLT_MAX ? INFINITY : number < -FLT_MAX ? -INFINITY : (float)number;
-        *out = net_value(XXEMUL_DOTNET_VALUE_F, net_double_bits(number));
+        double number;
+        if (net_floating(input.kind)) {
+            number = net_double(input.bits);
+            if (floating == 4) number = net_round_single(number);
+        } else {
+            unsigned source_width = net_width(vm, input);
+            if (source_unsigned) number = (double)(input.bits & net_mask(source_width));
+            else {
+                int64_t source = net_signed(source_width, input.bits);
+                number = floating == 4 ? (double)(float)source : (double)source;
+            }
+        }
+        *out = net_value(floating == 4 && vm->pointer_size == 8 ? NET_VALUE_F32 : XXEMUL_DOTNET_VALUE_F, net_double_bits(number));
         return XXEMUL_STATUS_OK;
     }
     if (checked && net_integer(input)) {
         unsigned source_width = net_width(vm, input);
         uint64_t source = input.bits & net_mask(source_width);
         int64_t signed_source = net_signed(source_width, source);
-        uint64_t maximum = sign ? (width == 64 ? (uint64_t)INT64_MAX : (UINT64_C(1) << (width - 1)) - 1) : net_mask(width);
+        uint64_t maximum = UINT64_MAX >> (64u - width + (unsigned)sign);
         int overflow;
         if (source_unsigned) {
             overflow = source > maximum;
@@ -1530,24 +2446,127 @@ static xxemul_status net_convert(xxemul_dotnet_vm *vm, uint32_t opcode, xxemul_d
             bits = (uint64_t)signed_source;
         }
         if (overflow) return net_managed_fail(vm, "System.OverflowException");
-    } else if (input.kind == XXEMUL_DOTNET_VALUE_F) {
-        long double lower = sign ? -ldexpl(1.0L, (int)width - 1) : 0;
-        long double upper = ldexpl(1.0L, (int)width - (sign ? 1 : 0));
-        numeric = truncl(numeric);
-        if (!isfinite(numeric) || numeric < lower || numeric >= upper) return net_managed_fail(vm, "System.OverflowException");
-        bits = numeric < 0 ? (uint64_t)(int64_t)numeric : (uint64_t)numeric;
+    } else if (net_floating(input.kind)) {
+        double number = net_double(input.bits);
+        if (checked) {
+            double upper = ldexp(1.0, (int)width - sign), lower = sign ? -upper : 0.0;
+            if (vm->pointer_size == 4 && source_unsigned && width < 32) lower = 0.0;
+            number = trunc(number);
+            if (!(number >= lower && number < upper)) return net_managed_fail(vm, "System.OverflowException");
+            bits = number < 0 ? (uint64_t)(int64_t)number : (uint64_t)number;
+        } else bits = net_unchecked_float_integer(number, width, sign);
     } else {
         unsigned source_width = net_width(vm, input);
-        bits = (uint64_t)net_signed(source_width, input.bits);
+        bits = sign ? (uint64_t)net_signed(source_width, input.bits) : input.bits & net_mask(source_width);
     }
     if (width < 64) {
         uint64_t mask = (UINT64_C(1) << width) - 1;
         bits &= mask;
         if (sign && (bits & (UINT64_C(1) << (width - 1)))) bits |= ~mask;
     }
-    if (kind == XXEMUL_DOTNET_VALUE_I4) bits = (uint32_t)bits;
+    if (kind == XXEMUL_DOTNET_VALUE_I4 || width == 32) bits = (uint32_t)bits;
     *out = net_value(kind, bits);
     return XXEMUL_STATUS_OK;
+}
+
+static xxemul_dotnet_value *net_managed_slot(xxemul_dotnet_vm *vm, xxemul_dotnet_value address, const xxemul_dotnet_type **type);
+
+static xxemul_dotnet_value net_address_of(xxemul_dotnet_value *slot)
+{
+    return net_value(XXEMUL_DOTNET_VALUE_BYREF, (uint64_t)(uintptr_t)slot);
+}
+
+static const xxemul_dotnet_type net_deleted_slot = {0};
+
+static inline size_t net_heap_slot_index(uintptr_t address, size_t capacity)
+{
+    return (size_t)((address >> 4) ^ (address >> 13) ^ (address >> 22)) & (capacity - 1);
+}
+
+static inline const net_heap_slot *net_find_heap_slot(const xxemul_dotnet_vm *vm, uintptr_t address)
+{
+    size_t index, mask;
+    if (!vm->heap_slot_capacity) return NULL;
+    mask = vm->heap_slot_capacity - 1;
+    index = net_heap_slot_index(address, vm->heap_slot_capacity);
+    while (vm->heap_slots[index].type) {
+        const net_heap_slot *slot = &vm->heap_slots[index];
+        if ((uintptr_t)slot->value == address) return slot;
+        index = (index + 1) & mask;
+    }
+    return NULL;
+}
+
+static xxemul_status net_grow_heap_slots(xxemul_dotnet_vm *vm)
+{
+    size_t old_capacity = vm->heap_slot_capacity;
+    size_t capacity = old_capacity ? old_capacity : 32, i, extra;
+    net_heap_slot *slots;
+    if (vm->heap_slot_count >= capacity / 2) {
+        if (capacity > SIZE_MAX / 2 / sizeof(*slots)) return net_heap_limit(vm);
+        capacity *= 2;
+    }
+    extra = (capacity - old_capacity) * sizeof(*slots);
+    if (extra > vm->config.max_heap_bytes - vm->heap_bytes) return net_heap_limit(vm);
+    slots = calloc(capacity, sizeof(*slots));
+    if (!slots) return XXEMUL_STATUS_OUT_OF_MEMORY;
+    for (i = 0; i < old_capacity; ++i) {
+        net_heap_slot entry = vm->heap_slots[i];
+        if (entry.owner) {
+            size_t index = net_heap_slot_index((uintptr_t)entry.value, capacity);
+            while (slots[index].owner) index = (index + 1) & (capacity - 1);
+            slots[index] = entry;
+        }
+    }
+    free(vm->heap_slots);
+    vm->heap_slots = slots;
+    vm->heap_slot_capacity = capacity;
+    vm->heap_slot_used = vm->heap_slot_count;
+    vm->heap_bytes += extra;
+    return XXEMUL_STATUS_OK;
+}
+
+/* Preserve the actual slot address for native callbacks. The index supplies
+ * its type and owner without searching all previously addressed objects. */
+static xxemul_status net_register_heap_slot(xxemul_dotnet_vm *vm, net_object *owner,
+                                             xxemul_dotnet_value *value, const xxemul_dotnet_type *type)
+{
+    size_t index, capacity = vm->heap_slot_capacity;
+    xxemul_status status;
+    if (net_find_heap_slot(vm, (uintptr_t)value)) return XXEMUL_STATUS_OK;
+    if (!capacity || vm->heap_slot_used >= capacity / 2) {
+        status = net_grow_heap_slots(vm);
+        if (status != XXEMUL_STATUS_OK) return net_allocation_failure(vm, status);
+        capacity = vm->heap_slot_capacity;
+    }
+    index = net_heap_slot_index((uintptr_t)value, capacity);
+    while (vm->heap_slots[index].owner) index = (index + 1) & (capacity - 1);
+    if (!vm->heap_slots[index].type) ++vm->heap_slot_used;
+    vm->heap_slots[index] = (net_heap_slot){value, type, owner};
+    ++vm->heap_slot_count;
+    return XXEMUL_STATUS_OK;
+}
+
+static xxemul_status net_address_box(xxemul_dotnet_vm *vm, net_object *object, xxemul_dotnet_value *out)
+{
+    if (!object->addressed) {
+        xxemul_status status;
+        object->element_type = net_named_type(vm, object->type_name);
+        status = net_register_heap_slot(vm, object, &object->boxed, &object->element_type);
+        if (status != XXEMUL_STATUS_OK) return status;
+        object->addressed = 1;
+    }
+    *out = net_address_of(&object->boxed);
+    return XXEMUL_STATUS_OK;
+}
+
+static xxemul_status net_load_slot(xxemul_dotnet_vm *vm, net_frame *frame, const xxemul_dotnet_type *type, xxemul_dotnet_value value)
+{
+    if (value.kind == NET_VALUE_STRUCT) {
+        xxemul_status status = net_copy_struct(vm, type, value, &value);
+        if (status != XXEMUL_STATUS_OK) return status;
+    }
+    return net_push(vm, frame, value);
 }
 
 static xxemul_status net_field(xxemul_dotnet_vm *vm, net_frame *frame, const net_operation *operation)
@@ -1556,16 +2575,19 @@ static xxemul_status net_field(xxemul_dotnet_vm *vm, net_frame *frame, const net
     size_t index;
     const xxemul_dotnet_field *field;
     xxemul_dotnet_value value = {0, XXEMUL_DOTNET_VALUE_VOID}, receiver;
-    net_object *object;
+    net_object *object = NULL;
+    const char *owner;
     net_property *property;
     xxemul_status status;
-    int store = opcode == 0x7d || opcode == 0x80, is_static = opcode == 0x7e || opcode == 0x80;
+    int store = opcode == 0x7d || opcode == 0x80, is_static = opcode >= 0x7e;
+    int address = opcode == 0x7c || opcode == 0x7f;
     if ((token >> 24) == 10 && is_static) {
         const xxemul_dotnet_field_info *info = operation->binding.field_ref;
         xxemul_dotnet_type type;
         int handled = 0;
-        if (!info || !vm->config.field_callback) return net_fail(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "external field requires callback: 0x%08x", token);
+        if (address || !info || !vm->config.field_callback) return net_fail(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "external field requires callback: 0x%08x", token);
         if (store && (status = net_pop(vm, frame, &value)) != XXEMUL_STATUS_OK) return status;
+        value.kind = net_public_kind(value.kind);
         status = vm->config.field_callback(vm->config.field_context, vm, info, store, &value, &handled);
         if (!handled) {
             vm->exception_reference = 0;
@@ -1574,7 +2596,7 @@ static xxemul_status net_field(xxemul_dotnet_vm *vm, net_frame *frame, const net
         if (vm->exception_reference && status == XXEMUL_STATUS_OK) status = XXEMUL_STATUS_ADDRESS_FAULT;
         if (status != XXEMUL_STATUS_OK) return net_fail(vm, status, "external field callback failed: %s::%s", info->type_name, info->name);
         if (store) return XXEMUL_STATUS_OK;
-        type = net_named_type(info->signature);
+        type = net_named_type(vm, info->signature);
         if ((status = net_coerce(vm, &type, value, &receiver)) != XXEMUL_STATUS_OK) return status;
         return net_push(vm, frame, receiver);
     }
@@ -1585,39 +2607,82 @@ static xxemul_status net_field(xxemul_dotnet_vm *vm, net_frame *frame, const net
     if (!field->type.supported) return net_fail(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "unsupported field type %s", field->type.name);
     if (store && (status = net_pop(vm, frame, &value)) != XXEMUL_STATUS_OK) return status;
     if (is_static) {
-        if ((status = net_initialize(vm, field->owner_token)) != XXEMUL_STATUS_OK) return status;
+        if ((status = net_initialize(vm, field->owner_token, 1)) != XXEMUL_STATUS_OK) return status;
         if (store) {
-            if ((status = net_coerce(vm, &field->type, value, &vm->static_fields[index])) == XXEMUL_STATUS_OK) vm->static_written[index] = 1;
+            if ((status = net_store_typed(vm, &field->type, 0, value, &vm->static_fields[index])) == XXEMUL_STATUS_OK) vm->static_written[index] = 1;
             return status;
         }
         if ((field->flags & (0x8000 | 0x100)) && !vm->static_written[index])
             return net_fail(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "constant/RVA field initialization unsupported: %s", field->name);
-        return net_push(vm, frame, vm->static_fields[index]);
+        if (address) return net_push(vm, frame, net_address_of(&vm->static_fields[index]));
+        return net_load_slot(vm, frame, &field->type, vm->static_fields[index]);
     }
-    if ((status = net_pop(vm, frame, &receiver)) != XXEMUL_STATUS_OK || (status = net_require_object(vm, receiver, &object)) != XXEMUL_STATUS_OK) return status;
-    if ((status = net_require_assignable(vm, object,
-                                         field->info.type_name ? field->info.type_name : xxemul_dotnet_type_name(vm->program, field->owner_token),
-                                         (uint16_t)(operation->operand >> 32))) != XXEMUL_STATUS_OK)
-        return status;
-    for (property = object->properties; property; property = property->next)
-        if (property->field == index) break;
-    if (store) {
-        xxemul_dotnet_value coerced;
-        if ((status = net_coerce_type(vm, &field->type, (uint16_t)(operation->operand >> 48), value, &coerced)) != XXEMUL_STATUS_OK) return status;
-        if (!property) {
-            property = (net_property *)net_alloc(vm, sizeof(*property));
-            if (!property) return net_allocation_failure(vm, vm->allocation_status);
-            property->field = index;
-            property->next = object->properties;
-            object->properties = property;
+    if ((status = net_pop(vm, frame, &receiver)) != XXEMUL_STATUS_OK) return status;
+    owner = field->info.type_name ? field->info.type_name : xxemul_dotnet_type_name(vm->program, field->owner_token);
+    if (receiver.kind == XXEMUL_DOTNET_VALUE_BYREF || receiver.kind == NET_VALUE_STRUCT) {
+        xxemul_dotnet_type declared = net_named_type(vm, owner);
+        xxemul_dotnet_value *slot = &receiver;
+        const xxemul_dotnet_type *actual = &declared;
+        if (receiver.kind == XXEMUL_DOTNET_VALUE_BYREF) slot = net_managed_slot(vm, receiver, &actual);
+        if (!slot || net_type_kind(actual) != NET_VALUE_STRUCT || strcmp(actual->name, owner))
+            return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "invalid value type receiver for field %s", field->name);
+        if (store || address) {
+            if (slot == &receiver) return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "value type field write requires an address");
+            if ((status = net_materialize_struct(vm, actual, slot, &object)) != XXEMUL_STATUS_OK) return status;
+        } else {
+            if (slot->kind != NET_VALUE_STRUCT) return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "uninitialized value type receiver");
+            object = net_struct_at(vm, *slot, actual);
         }
-        property->value = coerced;
-        return XXEMUL_STATUS_OK;
+    } else {
+        if ((status = net_require_object(vm, receiver, &object)) != XXEMUL_STATUS_OK) return status;
+        if ((status = net_require_assignable(vm, object, owner, (uint16_t)(operation->operand >> 32))) != XXEMUL_STATUS_OK) return status;
+        if (object->kind == 3 && object->boxed.kind == NET_VALUE_STRUCT) {
+            xxemul_dotnet_type declared = net_named_type(vm, owner);
+            if (store || address) {
+                if ((status = net_materialize_struct(vm, &declared, &object->boxed, &object)) != XXEMUL_STATUS_OK) return status;
+            } else object = net_struct_at(vm, object->boxed, &declared);
+        }
+    }
+    property = net_get_property(object, index);
+    if (!property && (store || address)) {
+        property = net_new_property(vm, object, index, &field->type);
+        if (!property) return net_allocation_failure(vm, vm->allocation_status);
+    }
+    if (store) return net_store_typed(vm, &field->type, (uint16_t)(operation->operand >> 48), value, &property->value);
+    if (address) {
+        status = net_register_heap_slot(vm, object, &property->value, &field->type);
+        if (status != XXEMUL_STATUS_OK) return status;
+        return net_push(vm, frame, net_address_of(&property->value));
     }
     if (!property && (field->flags & (0x8000 | 0x100)))
         return net_fail(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "constant/RVA field initialization unsupported: %s", field->name);
-    return net_push(vm, frame, property ? property->value : net_value(net_type_kind(&field->type), 0));
+    return net_load_slot(vm, frame, &field->type, property ? property->value : net_value(net_storage_kind(vm, &field->type), 0));
 }
+static xxemul_status net_store_array_element(xxemul_dotnet_vm *vm, net_object *array, size_t index, xxemul_dotnet_value value)
+{
+    uint16_t element_id = (uint16_t)array->element_type.token;
+    if (value.kind == XXEMUL_DOTNET_VALUE_OBJECT && value.bits && net_type_kind(&array->element_type) == XXEMUL_DOTNET_VALUE_OBJECT) {
+        const net_object *object = net_object_at(vm, value.bits);
+        if (object) {
+            int relation = net_object_assignable(vm, object, array->element_type.name, element_id);
+            if (relation < 0)
+                return net_fail(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "unknown external type relationship: %s -> %s",
+                                object->type_name, array->element_type.name);
+            if (!relation) return net_managed_fail(vm, "System.ArrayTypeMismatchException");
+            array->elements[index] = value;
+            return XXEMUL_STATUS_OK;
+        }
+    }
+    return net_store_typed(vm, &array->element_type, element_id, value, &array->elements[index]);
+}
+
+static xxemul_status net_address_array_element(xxemul_dotnet_vm *vm, net_frame *frame, net_object *array, size_t index)
+{
+    xxemul_dotnet_value *slot = &array->elements[index];
+    xxemul_status status = net_register_heap_slot(vm, array, slot, &array->element_type);
+    return status == XXEMUL_STATUS_OK ? net_push(vm, frame, net_address_of(slot)) : status;
+}
+
 static xxemul_status net_array(xxemul_dotnet_vm *vm, net_frame *frame, const net_operation *operation)
 {
     uint32_t opcode = net_opcode(operation);
@@ -1634,11 +2699,17 @@ static xxemul_status net_array(xxemul_dotnet_vm *vm, net_frame *frame, const net
     if (!net_integer(index) || index.kind == XXEMUL_DOTNET_VALUE_I8) return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "array index must be int32 or native int");
     if (array->kind != 2) return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "array opcode requires a vector");
     if (index.bits >= array->length) return net_managed_fail(vm, "System.IndexOutOfRangeException");
-    if (opcode == 0xa3 || opcode == 0xa4) {
+    if (opcode == 0x8f || opcode == 0xa3 || opcode == 0xa4) {
         const char *name = operation->binding.type_name;
         if (!name) return net_fail(vm, XXEMUL_STATUS_INVALID_IMAGE, "invalid array element type token");
-        requested = net_named_type(name);
-        if (strcmp(name, array->element_type.name)) return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "array element token/type mismatch");
+        requested = net_named_type(vm, name);
+        if (opcode == 0x8f) {
+            if (strcmp(name, array->element_type.name) && !net_array_storage_equivalent(vm, &array->element_type, &requested))
+                return net_managed_fail(vm, "System.ArrayTypeMismatchException");
+            return net_address_array_element(vm, frame, array, (size_t)index.bits);
+        }
+        if (strcmp(name, array->element_type.name) && !net_array_storage_equivalent(vm, &array->element_type, &requested))
+            return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "array element token/type mismatch");
     } else {
         static const uint8_t load_types[] = {4, 5, 6, 7, 8, 9, 10, 24, 12, 13, 28};
         static const uint8_t store_types[] = {24, 4, 6, 8, 10, 12, 13, 28};
@@ -1653,22 +2724,29 @@ static xxemul_status net_array(xxemul_dotnet_vm *vm, net_frame *frame, const net
                                     : actual == 3 || actual == 6 || actual == 7    ? 2
                                     : actual == 8 || actual == 9 || actual == 12   ? 4
                                     : actual == 10 || actual == 11 || actual == 13 ? 8
-                                                                                   : vm->program->pointer_size;
+                                                                                   : vm->pointer_size;
             unsigned expected_width = element == 4 || element == 5                    ? 1
                                       : element == 6 || element == 7                  ? 2
                                       : element == 8 || element == 9 || element == 12 ? 4
                                       : element == 10 || element == 13                ? 8
-                                                                                      : vm->program->pointer_size;
-            if (actual_width != expected_width || net_type_kind(&requested) != net_type_kind(&array->element_type))
+                                                                                      : vm->pointer_size;
+            int native_alias = ((actual == 24 || actual == 25) && (element == 8 || element == 9 || element == 10)) ||
+                               (element == 24 && actual >= 8 && actual <= 11);
+            if (actual_width != expected_width || (!native_alias && net_type_kind(&requested) != net_type_kind(&array->element_type)))
                 return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "array opcode/type mismatch");
         }
     }
     if (store) {
-        if ((status = net_coerce(vm, &array->element_type, value, &normalized)) != XXEMUL_STATUS_OK) return status;
-        array->elements[(size_t)index.bits] = normalized;
-        return XXEMUL_STATUS_OK;
+        if (value.kind == net_storage_kind(vm, &requested) &&
+            (requested.element_type >= 24 || array->element_type.element_type >= 24) && net_integer(value))
+            value.kind = net_storage_kind(vm, &array->element_type);
+        return net_store_array_element(vm, array, (size_t)index.bits, value);
     }
-    if ((status = net_coerce(vm, &requested, array->elements[(size_t)index.bits], &normalized)) != XXEMUL_STATUS_OK) return status;
+    value = array->elements[(size_t)index.bits];
+    if (net_integer(value) && (requested.element_type == 24 || requested.element_type == 25 ||
+                               array->element_type.element_type == 24 || array->element_type.element_type == 25))
+        value.kind = net_storage_kind(vm, &requested);
+    if ((status = net_coerce(vm, &requested, value, &normalized)) != XXEMUL_STATUS_OK) return status;
     return net_push(vm, frame, normalized);
 }
 static size_t net_virtual_target(xxemul_dotnet_vm *vm, size_t target, const net_object *object)
@@ -1697,31 +2775,182 @@ static size_t net_virtual_target(xxemul_dotnet_vm *vm, size_t target, const net_
     }
     return target; /* Missing external ancestry cannot prove local slot dispatch. */
 }
+
+static const xxemul_dotnet_class *net_base_class(const xxemul_dotnet_vm *vm, const xxemul_dotnet_class *type)
+{
+    const char *name = type->extends_token ? xxemul_dotnet_type_name(vm->program, type->extends_token) : NULL;
+    return name ? net_class_named(vm, name) : NULL;
+}
+
+static int net_same_method(const xxemul_dotnet_method *a, const xxemul_dotnet_method *b)
+{
+    return !strcmp(a->info.name, b->info.name) && !strcmp(a->info.signature, b->info.signature);
+}
+
+static size_t net_interface_target(xxemul_dotnet_vm *vm, const net_object *object, size_t requested,
+                                   const xxemul_dotnet_class *receiver, int *is_interface, int *cacheable)
+{
+    const xxemul_dotnet_program *program = vm->program;
+    const xxemul_dotnet_method *slot = &program->methods[requested];
+    const xxemul_dotnet_class *owner = net_method_owner(vm, requested), *type;
+    size_t depth;
+    *is_interface = owner && (owner->flags & 0x20);
+    for (type = receiver, depth = 0; type && depth <= program->type_def_count; type = net_base_class(vm, type), ++depth) {
+        uint32_t row;
+        for (row = type->first_method_impl; row; row = program->method_impls[row - 1].next) {
+            const xxemul_dotnet_method_impl *impl = &program->method_impls[row - 1];
+            size_t declaration = xxemul_dotnet_resolve_token(program, impl->declaration_token);
+            if (declaration == requested ||
+                (declaration != SIZE_MAX && program->methods[declaration].owner_token == slot->owner_token &&
+                 net_same_method(slot, &program->methods[declaration]))) {
+                size_t body = xxemul_dotnet_resolve_token(program, impl->body_token);
+                *is_interface = 1; /* A matching override must have a body. */
+                if (body == SIZE_MAX || !program->methods[body].signature.has_this ||
+                    strcmp(program->methods[body].info.signature, slot->info.signature)) return SIZE_MAX;
+                return net_virtual_target(vm, body, object);
+            }
+        }
+        if (type->first_interface && (!owner || (owner->token >> 24) != 2 || *is_interface) &&
+            net_interface_assignable(vm, type, slot->info.type_name, cacheable) > 0) {
+            const xxemul_dotnet_class *base;
+            size_t levels;
+            *is_interface = 1;
+            for (base = type, levels = depth; base && levels <= program->type_def_count; base = net_base_class(vm, base), ++levels) {
+                size_t i;
+                for (i = 0; i < program->method_def_count; ++i) {
+                    const xxemul_dotnet_method *candidate = &program->methods[i];
+                    if (candidate->owner_token == base->token && candidate->signature.has_this &&
+                        (candidate->info.flags & 7) == 6 && net_same_method(candidate, slot))
+                        return net_virtual_target(vm, i, object);
+                }
+            }
+        }
+    }
+    return *is_interface ? SIZE_MAX : requested;
+}
+
+static inline net_virtual_binding *net_virtual_binding_at(xxemul_dotnet_vm *vm, size_t requested, uint16_t type_id)
+{
+    return &vm->virtual_calls[((requested * 31u) ^ type_id) & 255u];
+}
+
+static inline size_t net_cached_virtual_target(const net_virtual_binding *binding, uint16_t type_id, size_t requested)
+{
+    return type_id && binding->type_id == type_id && binding->requested == requested ? binding->target : SIZE_MAX;
+}
+
+static const char *const net_object_slot_names[] = {NULL, "ToString", "Equals", "GetHashCode"};
+static const char *const net_object_slot_signatures[] = {NULL, "()System.String", "(System.Object)System.Boolean", "()System.Int32"};
+
+static unsigned net_object_slot(const xxemul_dotnet_method *method)
+{
+    unsigned slot;
+    if (method->info.is_defined || !method->signature.has_this ||
+        (strcmp(method->info.type_name, "System.Object") && strcmp(method->info.type_name, "System.ValueType")) ||
+        !xxemul_dotnet_is_core_assembly(method->info.assembly_name)) return 0;
+    for (slot = 1; slot < sizeof(net_object_slot_names) / sizeof(*net_object_slot_names); ++slot)
+        if (!strcmp(method->info.name, net_object_slot_names[slot]) && !strcmp(method->info.signature, net_object_slot_signatures[slot])) return slot;
+    return 0;
+}
+
+static size_t net_object_override_target(xxemul_dotnet_vm *vm, const net_object *object, unsigned slot)
+{
+    const xxemul_dotnet_program *program = vm->program;
+    size_t requested = program->method_count + slot, selected;
+    net_virtual_binding *binding = net_virtual_binding_at(vm, requested, object->type_id);
+    const xxemul_dotnet_class *type;
+    size_t depth = 0;
+    if (object->kind && (object->kind != 3 || object->boxed.kind != NET_VALUE_STRUCT)) return requested;
+    selected = net_cached_virtual_target(binding, object->type_id, requested);
+    if (selected != SIZE_MAX) return selected;
+    selected = requested;
+    type = net_class_named(vm, object->type_name);
+    while (type && (type->token >> 24) == 2 && depth++ < program->type_def_count) {
+        uint32_t row;
+        size_t i;
+        for (row = type->first_method_impl; row; row = program->method_impls[row - 1].next) {
+            const xxemul_dotnet_method_impl *impl = &program->method_impls[row - 1];
+            size_t declaration = xxemul_dotnet_resolve_token(program, impl->declaration_token);
+            if (declaration < program->method_count && net_object_slot(&program->methods[declaration]) == slot) {
+                size_t body = xxemul_dotnet_resolve_token(program, impl->body_token);
+                if (body < program->method_def_count && program->methods[body].signature.has_this &&
+                    !strcmp(program->methods[body].info.signature, net_object_slot_signatures[slot]))
+                    selected = net_virtual_target(vm, body, object);
+                goto bound;
+            }
+        }
+        for (i = 0; i < program->method_def_count; ++i) {
+            const xxemul_dotnet_method *method = &program->methods[i];
+            if (method->owner_token == type->token && method->signature.has_this && (method->info.flags & 0x40) &&
+                !strcmp(method->info.name, net_object_slot_names[slot]) && !strcmp(method->info.signature, net_object_slot_signatures[slot])) {
+                if (method->info.flags & 0x100) selected = requested;
+                else if (selected == requested) selected = i;
+                break;
+            }
+        }
+        if ((type->extends_token >> 24) != 2) break;
+        type = &program->types[(type->extends_token & 0xffffff) - 1];
+    }
+bound:
+    if (object->type_id) *binding = (net_virtual_binding){requested, selected, object->type_id};
+    return selected;
+}
+
+xxemul_status xxemul_dotnet_vm_object_override(xxemul_dotnet_vm *vm, unsigned slot, const xxemul_dotnet_value *arguments,
+                                               size_t count, xxemul_dotnet_value *result, int *handled)
+{
+    xxemul_dotnet_value unboxed[2];
+    xxemul_dotnet_result invoked;
+    net_object *object = net_object_at(vm, arguments[0].bits);
+    size_t target;
+    xxemul_status status;
+    *handled = 0;
+    if (!object) return XXEMUL_STATUS_OK;
+    target = net_object_override_target(vm, object, slot);
+    if (target >= vm->program->method_count) return XXEMUL_STATUS_OK;
+    *handled = 1;
+    if (object->kind == 3) {
+        memcpy(unboxed, arguments, count * sizeof(*unboxed));
+        status = net_address_box(vm, object, &unboxed[0]);
+        if (status != XXEMUL_STATUS_OK) return status;
+        arguments = unboxed;
+    }
+    status = xxemul_dotnet_vm_invoke_nested(vm, target, arguments, count, &invoked);
+    if (status == XXEMUL_STATUS_OK) *result = invoked.value;
+    return status;
+}
+
 static xxemul_status net_virtual_call_target(xxemul_dotnet_vm *vm, const net_object *object, size_t requested, size_t *target)
 {
-    const char *name = object->type_name;
-    const xxemul_dotnet_class *type, *receiver_type;
-    size_t depth;
-    net_virtual_binding *bindings = vm->virtual_calls[requested % (sizeof(vm->virtual_calls) / sizeof(vm->virtual_calls[0]))];
-    /* Two receivers at the same slot are common. Only cache metadata-backed
-     * names and dispatch decisions. The caller still checks assignability. */
-    for (depth = 0; depth < 2; ++depth)
-        if (object->type_id && bindings[depth].type_id == object->type_id && bindings[depth].requested == requested) {
-            *target = bindings[depth].target;
+    const xxemul_dotnet_method *slot = &vm->program->methods[requested];
+    uint32_t flags = slot->info.flags;
+    const xxemul_dotnet_class *receiver_type;
+    int interface_slot = 0, cacheable = 1;
+    net_virtual_binding *binding = net_virtual_binding_at(vm, requested, object->type_id);
+    if (!slot->info.is_defined) {
+        unsigned object_slot = net_object_slot(slot);
+        if (object_slot) {
+            size_t implementation = net_object_override_target(vm, object, object_slot);
+            *target = implementation < vm->program->method_count ? implementation : requested;
             return XXEMUL_STATUS_OK;
         }
-    receiver_type = type = net_class_named(vm, name);
-    for (depth = 0; name && depth <= vm->program->type_count; ++depth) {
-        if (type && type->has_method_impl)
-            return net_fail(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "explicit MethodImpl virtual slots unsupported: %s", name);
-        name = type && type->extends_token ? xxemul_dotnet_type_name(vm->program, type->extends_token) : NULL;
-        type = name ? net_class_named(vm, name) : NULL;
     }
-    *target = net_virtual_target(vm, requested, object);
-    if (receiver_type && object->type_id) {
-        bindings[1] = bindings[0];
-        bindings[0] = (net_virtual_binding){requested, *target, object->type_id};
+    if ((slot->info.is_defined && !(flags & 0x40)) || (flags & 0x20) ||
+        (!slot->info.is_defined && (object->kind || (!vm->program->interfaces && !vm->program->method_impls)))) {
+        *target = requested;
+        return XXEMUL_STATUS_OK;
     }
+    /* Key by receiver as well as requested slot so several implementations
+     * at the same call site can stay cached. */
+    *target = net_cached_virtual_target(binding, object->type_id, requested);
+    if (*target != SIZE_MAX) return XXEMUL_STATUS_OK;
+    receiver_type = net_class_named(vm, object->type_name);
+    *target = net_interface_target(vm, object, requested, receiver_type, &interface_slot, &cacheable);
+    if (*target == SIZE_MAX)
+        return net_fail(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "unresolved implementation of %s on %s", slot->info.selector, object->type_name);
+    if (!interface_slot) *target = net_virtual_target(vm, requested, object);
+    if (cacheable && receiver_type && object->type_id && slot->info.is_defined)
+        *binding = (net_virtual_binding){requested, *target, object->type_id};
     return XXEMUL_STATUS_OK;
 }
 void xxemul_dotnet_vm_bind_bcl(xxemul_dotnet_vm *vm, uint64_t *calls, const size_t *native_bytes, size_t native_limit)
@@ -1745,61 +2974,485 @@ uint32_t *xxemul_dotnet_vm_bcl_binding(xxemul_dotnet_vm *vm, const xxemul_dotnet
     return &vm->code_cache[index].bcl_binding;
 }
 
+static int net_is_delegate(xxemul_dotnet_vm *vm, size_t index)
+{
+    const xxemul_dotnet_method_info *method = &vm->program->methods[index].info;
+    const xxemul_dotnet_class *type = net_method_owner(vm, index);
+    const char *parent = type && type->extends_token ? xxemul_dotnet_type_name(vm->program, type->extends_token) : NULL;
+    if (!method->is_defined && xxemul_dotnet_is_core_assembly(method->assembly_name) && net_framework_delegate(method->type_name)) return 1;
+    return parent && !type->is_generic && (type->token >> 24) == 2 && !strcmp(parent, "System.MulticastDelegate");
+}
+
+static xxemul_status net_new_delegate(xxemul_dotnet_vm *vm, net_frame *frame, const xxemul_dotnet_method *constructor)
+{
+    xxemul_dotnet_value *arguments = frame->stack + frame->count - 2;
+    net_object *object;
+    size_t target;
+    uint32_t reference;
+    xxemul_status status;
+    if (arguments[0].kind != XXEMUL_DOTNET_VALUE_OBJECT || arguments[1].kind != XXEMUL_DOTNET_VALUE_NATIVE ||
+        arguments[1].bits > UINT32_MAX)
+        return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "delegate constructor requires object and managed method pointer");
+    target = xxemul_dotnet_resolve_token(vm->program, (uint32_t)arguments[1].bits);
+    if (target == SIZE_MAX || !!arguments[0].bits != !!vm->program->methods[target].signature.has_this)
+        return net_fail(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "unsupported open or bound delegate target");
+    status = net_add_object(vm, constructor->info.type_name, NET_OBJECT_DELEGATE, &reference);
+    if (status != XXEMUL_STATUS_OK) return net_allocation_failure(vm, status);
+    object = net_object_at(vm, reference);
+    object->boxed = arguments[0];
+    object->delegate_method = target;
+    frame->count -= 2;
+    return net_push(vm, frame, net_value(XXEMUL_DOTNET_VALUE_OBJECT, reference));
+}
+
+static xxemul_status net_rectangular_array_call(xxemul_dotnet_vm *vm, net_frame *frame, const xxemul_dotnet_method *method,
+                                                const char *suffix, unsigned rank, size_t count, uint32_t opcode)
+{
+    size_t i, begin, index = 0;
+    xxemul_dotnet_value *arguments, value;
+    net_object *object;
+    xxemul_status status;
+    if (rank > NET_ARRAY_MAX_RANK) return net_fail(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "rectangular array rank exceeds 32");
+    if (opcode == 0x73 && !strcmp(method->info.name, ".ctor") && method->signature.has_this) {
+        net_array_dimension dimensions[NET_ARRAY_MAX_RANK];
+        size_t length = 1;
+        uint32_t reference;
+        int bounded = count == 2u * rank + 1u;
+        if ((!bounded && count != rank + 1u) || frame->count < count - 1) goto invalid;
+        begin = frame->count - count + 1;
+        arguments = frame->stack + begin;
+        for (i = 0; i < rank; ++i) {
+            size_t slot = bounded ? i * 2 : i;
+            xxemul_dotnet_value extent = arguments[slot + (unsigned)bounded];
+            int32_t lower = bounded ? net_s32((uint32_t)arguments[slot].bits) : 0;
+            if (extent.kind != XXEMUL_DOTNET_VALUE_I4 || (bounded && arguments[slot].kind != XXEMUL_DOTNET_VALUE_I4)) goto invalid;
+            if (extent.bits > INT32_MAX || (extent.bits && lower + (int64_t)extent.bits - 1 > INT32_MAX))
+                return net_managed_fail(vm, "System.OverflowException");
+            dimensions[i] = (net_array_dimension){lower, (uint32_t)extent.bits};
+            if (!extent.bits) length = 0;
+        }
+        for (i = 0; length && i < rank; ++i) {
+            if (length > INT32_MAX / dimensions[i].length) return net_managed_fail(vm, "System.OverflowException");
+            length *= dimensions[i].length;
+        }
+        status = net_create_array(vm, method->info.type_name, (size_t)(suffix - method->info.type_name), length, dimensions, rank, &reference);
+        if (status == XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION)
+            return net_fail(vm, status, "unsupported rectangular array element type in %s", method->info.type_name);
+        if (status != XXEMUL_STATUS_OK) return net_allocation_failure(vm, status);
+        frame->count = begin;
+        return net_push(vm, frame, net_value(XXEMUL_DOTNET_VALUE_OBJECT, reference));
+    }
+    if (opcode == 0x73 || !method->signature.has_this || frame->count < count) goto invalid;
+    begin = frame->count - count;
+    arguments = frame->stack + begin;
+    if ((status = net_require_object(vm, arguments[0], &object)) != XXEMUL_STATUS_OK) return status;
+    if (object->kind != NET_OBJECT_RECTANGULAR_ARRAY || object->array_rank != rank) goto invalid;
+    if ((status = net_require_assignable(vm, object, method->info.type_name, 0)) != XXEMUL_STATUS_OK) return status;
+    if (count < rank + 1u) goto invalid;
+    for (i = 0; i < rank; ++i) {
+        const net_array_dimension *dimension = &object->dimensions[i];
+        int64_t offset;
+        if (arguments[i + 1].kind != XXEMUL_DOTNET_VALUE_I4) goto invalid;
+        offset = (int64_t)net_s32((uint32_t)arguments[i + 1].bits) - dimension->lower;
+        if (offset < 0 || (uint64_t)offset >= dimension->length) return net_managed_fail(vm, "System.IndexOutOfRangeException");
+        index = index * dimension->length + (size_t)offset;
+    }
+    frame->count = begin;
+    if (count == rank + 2u && !strcmp(method->info.name, "Set"))
+        return net_store_array_element(vm, object, index, arguments[rank + 1]);
+    if (count == rank + 1u && !strcmp(method->info.name, "Get")) {
+        status = net_coerce(vm, &method->signature.return_type, object->elements[index], &value);
+        return status == XXEMUL_STATUS_OK ? net_push(vm, frame, value) : status;
+    }
+    if (count == rank + 1u && !strcmp(method->info.name, "Address")) {
+        if (strcmp(object->type_name, method->info.type_name)) return net_managed_fail(vm, "System.ArrayTypeMismatchException");
+        return net_address_array_element(vm, frame, object, index);
+    }
+    return net_fail(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "unsupported rectangular array member %s", method->info.name);
+invalid:
+    return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "invalid rectangular array call %s", method->info.selector);
+}
+
+static xxemul_status net_array_query(xxemul_dotnet_vm *vm, net_frame *frame, const xxemul_dotnet_method *method, size_t count)
+{
+    net_object *object;
+    size_t begin = frame->count - count;
+    unsigned rank;
+    uint64_t bits;
+    xxemul_dotnet_value_kind kind = XXEMUL_DOTNET_VALUE_I4;
+    const char *name = method->info.name;
+    xxemul_status status = net_require_object(vm, frame->stack[begin], &object);
+    if (status != XXEMUL_STATUS_OK) return status;
+    if (!net_is_array(object)) return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "System.Array member requires an array");
+    rank = object->array_rank ? object->array_rank : 1;
+    if (count == 1 && (!strcmp(name, "get_Length") || !strcmp(name, "get_LongLength") || !strcmp(name, "get_Rank"))) {
+        bits = !strcmp(name, "get_Rank") ? rank : object->length;
+        if (!strcmp(name, "get_LongLength")) kind = XXEMUL_DOTNET_VALUE_I8;
+    } else if (count == 2 && (!strcmp(name, "GetLength") || !strcmp(name, "GetLongLength") ||
+                             !strcmp(name, "GetLowerBound") || !strcmp(name, "GetUpperBound"))) {
+        xxemul_dotnet_value dimension = frame->stack[begin + 1];
+        uint32_t length, lower;
+        if (dimension.kind != XXEMUL_DOTNET_VALUE_I4) return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "array dimension must be int32");
+        if (dimension.bits >= rank) return net_managed_fail(vm, "System.IndexOutOfRangeException");
+        length = object->array_rank ? object->dimensions[dimension.bits].length : (uint32_t)object->length;
+        lower = object->array_rank ? (uint32_t)object->dimensions[dimension.bits].lower : 0;
+        if (!strcmp(name, "GetUpperBound")) bits = lower + length - 1u;
+        else if (!strcmp(name, "GetLowerBound")) bits = lower;
+        else {
+            bits = length;
+            if (!strcmp(name, "GetLongLength")) kind = XXEMUL_DOTNET_VALUE_I8;
+        }
+    } else return net_fail(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "unsupported System.Array member %s", name);
+    frame->count = begin;
+    return net_push(vm, frame, net_value(kind, bits));
+}
+
+static xxemul_dotnet_value net_delegate_item(xxemul_dotnet_value reference, const net_object *object, size_t index)
+{
+    return object->length ? object->elements[index] : reference;
+}
+
+static int net_delegate_items_equal(xxemul_dotnet_vm *vm, xxemul_dotnet_value left, xxemul_dotnet_value right)
+{
+    const net_object *a = net_object_at(vm, left.bits), *b = net_object_at(vm, right.bits);
+    return left.bits == right.bits || (a->delegate_method == b->delegate_method && a->boxed.bits == b->boxed.bits);
+}
+
+/* Find the last complete invocation-list match, including overlapping
+ * matches. Equality here is the target method and target object. */
+static xxemul_status net_find_delegate_list(xxemul_dotnet_vm *vm, xxemul_dotnet_value left, const net_object *source,
+                                           xxemul_dotnet_value right, const net_object *pattern, size_t *at)
+{
+    size_t i, matched = 0, count = source->length ? source->length : 1, length = pattern->length ? pattern->length : 1;
+    size_t *prefix;
+    *at = SIZE_MAX;
+    if (length > count) return XXEMUL_STATUS_OK;
+    if (length == 1) {
+        while (count--)
+            if (net_delegate_items_equal(vm, net_delegate_item(left, source, count), right)) {
+                *at = count;
+                break;
+            }
+        return XXEMUL_STATUS_OK;
+    }
+    if (length > (vm->config.max_frame_bytes - vm->frame_bytes) / sizeof(*prefix))
+        return net_frame_limit(vm, "delegate removal exceeds frame budget");
+    prefix = malloc(length * sizeof(*prefix));
+    if (!prefix) return net_allocation_failure(vm, XXEMUL_STATUS_OUT_OF_MEMORY);
+    prefix[0] = 0;
+    for (i = 1; i < length; ++i) {
+        xxemul_dotnet_value key = pattern->elements[i];
+        while (matched && !net_delegate_items_equal(vm, key, pattern->elements[matched])) matched = prefix[matched - 1];
+        if (net_delegate_items_equal(vm, key, pattern->elements[matched])) ++matched;
+        prefix[i] = matched;
+    }
+    matched = 0;
+    for (i = 0; i < count; ++i) {
+        xxemul_dotnet_value item = net_delegate_item(left, source, i);
+        while (matched && !net_delegate_items_equal(vm, item, pattern->elements[matched])) matched = prefix[matched - 1];
+        if (net_delegate_items_equal(vm, item, pattern->elements[matched])) ++matched;
+        if (matched == length) {
+            *at = i + 1 - length;
+            matched = prefix[matched - 1];
+        }
+    }
+    free(prefix);
+    return XXEMUL_STATUS_OK;
+}
+
+static xxemul_status net_delegate_combine_remove(xxemul_dotnet_vm *vm, net_frame *frame, int remove)
+{
+    xxemul_dotnet_value left, right, result;
+    const net_object *a, *b;
+    size_t count, left_count, right_count, at = 0, i;
+    uint32_t reference;
+    net_object *list;
+    xxemul_status status;
+    if ((status = net_pop(vm, frame, &right)) != XXEMUL_STATUS_OK ||
+        (status = net_pop(vm, frame, &left)) != XXEMUL_STATUS_OK) return status;
+    if (left.kind != XXEMUL_DOTNET_VALUE_OBJECT || right.kind != XXEMUL_DOTNET_VALUE_OBJECT)
+        return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "delegate operation requires two references");
+    if (!left.bits || !right.bits) {
+        result = left.bits || remove ? left : right;
+        if (!result.bits) return net_push(vm, frame, result);
+        a = net_object_at(vm, result.bits);
+        return a && a->kind == NET_OBJECT_DELEGATE ? net_push(vm, frame, result)
+                                                   : net_fail(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "unsupported delegate type");
+    }
+    a = net_object_at(vm, left.bits);
+    b = net_object_at(vm, right.bits);
+    if (!a || !b || a->kind != NET_OBJECT_DELEGATE || b->kind != NET_OBJECT_DELEGATE)
+        return net_fail(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "unsupported delegate type");
+    if (strcmp(a->type_name, b->type_name)) return net_managed_fail(vm, "System.ArgumentException");
+    left_count = a->length ? a->length : 1;
+    right_count = b->length ? b->length : 1;
+    if (remove) {
+        status = net_find_delegate_list(vm, left, a, right, b, &at);
+        if (status != XXEMUL_STATUS_OK) return status;
+        if (at == SIZE_MAX) return net_push(vm, frame, left);
+        count = left_count - right_count;
+        if (!count) return net_push(vm, frame, net_value(XXEMUL_DOTNET_VALUE_OBJECT, 0));
+        if (count == 1) return net_push(vm, frame, net_delegate_item(left, a, at ? 0 : right_count));
+    } else {
+        if (right_count > SIZE_MAX - left_count) return net_allocation_failure(vm, XXEMUL_STATUS_LIMIT_REACHED);
+        count = left_count + right_count;
+    }
+    if (count > SIZE_MAX / sizeof(*list->elements)) return net_allocation_failure(vm, XXEMUL_STATUS_LIMIT_REACHED);
+    status = net_add_object(vm, a->type_name, NET_OBJECT_DELEGATE, &reference);
+    if (status != XXEMUL_STATUS_OK) return net_allocation_failure(vm, status);
+    list = net_object_at(vm, reference);
+    list->elements = net_alloc(vm, count * sizeof(*list->elements));
+    if (!list->elements) {
+        net_discard_last_object(vm, &reference);
+        return net_allocation_failure(vm, vm->allocation_status);
+    }
+    list->length = count;
+    for (i = 0; i < count; ++i) {
+        if (remove) list->elements[i] = net_delegate_item(left, a, i < at ? i : i + right_count);
+        else list->elements[i] = i < left_count ? net_delegate_item(left, a, i) : net_delegate_item(right, b, i - left_count);
+    }
+    return net_push(vm, frame, net_value(XXEMUL_DOTNET_VALUE_OBJECT, reference));
+}
+
+static xxemul_status net_call_delegate_list(xxemul_dotnet_vm *vm, net_frame *frame, const xxemul_dotnet_method *invoke,
+                                            xxemul_dotnet_value *result)
+{
+    size_t previous = vm->callback_caller;
+    xxemul_dotnet_value reference = net_value(XXEMUL_DOTNET_VALUE_OBJECT, frame->call_list_reference);
+    const net_object *list = net_object_at(vm, reference.bits);
+    size_t length = list->length ? list->length : 1;
+    xxemul_status status = XXEMUL_STATUS_OK;
+    while (frame->call_list_index < length) {
+        xxemul_dotnet_value entry = net_delegate_item(reference, list, frame->call_list_index++);
+        const net_object *object = net_object_at(vm, entry.bits);
+        const xxemul_dotnet_method *destination = &vm->program->methods[object->delegate_method];
+        size_t offset = destination->signature.has_this ? 0 : 1;
+        size_t count = destination->signature.parameter_count + (offset ? 0u : 1u);
+        xxemul_dotnet_value *arguments = frame->stack + frame->call_begin;
+        if (destination->signature.parameter_count != invoke->signature.parameter_count)
+            return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "delegate argument count does not match target");
+        if (!offset) {
+            net_object *receiver = net_object_at(vm, object->boxed.bits);
+            arguments[0] = object->boxed;
+            if (receiver && receiver->kind == 3 && receiver->boxed.kind == NET_VALUE_STRUCT) {
+                status = net_address_box(vm, receiver, &arguments[0]);
+                if (status != XXEMUL_STATUS_OK) return status;
+            }
+        }
+        frame->call_target = object->delegate_method;
+        vm->callback_caller = frame->location.method_index;
+        status = net_enter_call(vm, object->delegate_method, arguments + offset, count, result, 0);
+        if (status == NET_FRAME_ENTERED) {
+            vm->frame->callback_restore = previous;
+            return status;
+        }
+        vm->callback_caller = previous;
+        if (status != XXEMUL_STATUS_OK) return status;
+    }
+    return status;
+}
+
+static inline xxemul_status net_finish_call(xxemul_dotnet_vm *vm, net_frame *frame, net_operation *operation,
+                                    xxemul_status status, xxemul_dotnet_value result)
+{
+    size_t target = frame->call_target, caller_method = frame->location.method_index;
+    const xxemul_dotnet_method *method = &vm->program->methods[operation->binding.method];
+    size_t count = method->signature.parameter_count + (method->signature.has_this ? 1u : 0u);
+    uint32_t opcode = net_opcode(operation), token = (uint32_t)operation->operand;
+    uint16_t receiver_id = frame->call_receiver_id;
+    if (status == XXEMUL_STATUS_OK && frame->call_delegate) {
+        const net_object *list = net_object_at(vm, frame->call_list_reference);
+        if (frame->call_list_index < list->length) {
+            status = net_call_delegate_list(vm, frame, method, &result);
+            if (status == NET_FRAME_ENTERED) return status;
+        }
+    }
+    vm->frame_bytes -= frame->call_argument_bytes;
+    frame->call_argument_bytes = 0;
+    frame->count = frame->call_begin;
+    if (status != XXEMUL_STATUS_OK) return status;
+    vm->result->method_index = caller_method;
+    vm->result->pc = frame->location.pc;
+    if (opcode == 0x73) {
+        net_object *object = net_object_at(vm, frame->call_new_object);
+        if (object->kind == 3) return net_load_slot(vm, frame, &object->element_type, object->boxed);
+        return net_push(vm, frame, net_value(XXEMUL_DOTNET_VALUE_OBJECT, frame->call_new_object));
+    }
+    if (frame->call_delegate) {
+        status = net_coerce(vm, &method->signature.return_type, result, &result);
+        return status != XXEMUL_STATUS_OK || result.kind == XXEMUL_DOTNET_VALUE_VOID ? status : net_push(vm, frame, result);
+    }
+    if (receiver_id && vm->bcl_calls && !method->info.is_executable && !method->local_count && !method->clause_count &&
+        vm->code_cache[target].intrinsic == 1) {
+        unsigned service = vm->code_cache[target].bcl_binding >> 24;
+        if (service && ((service == XXEMUL_DOTNET_STRING_LENGTH && count == 1) ||
+                        (service == XXEMUL_DOTNET_STRING_CHAR && count == 2 && method->signature.parameters[0].element_type == 8)))
+            operation->operand = token | ((uint64_t)receiver_id << 32) | ((uint64_t)service << 48);
+    }
+    if (vm->code_cache[target].small_frame) {
+        const net_code_cache *caller = &vm->code_cache[caller_method];
+        const net_code_cache *callee = &vm->code_cache[target];
+        if (caller->operations && net_sequence_edge(caller, operation, vm->program->methods[caller_method].info.code_size)) {
+            if (opcode == 0x28 || (target == operation->binding.method && opcode == 0x6f &&
+                                  ((method->info.flags & 0x20) || !(method->info.flags & 0x40)))) {
+                unsigned fast_opcode = callee->scalar_leaf ? NET_FAST_STATIC_LEAF_CALL :
+                                       callee->leaf_access ? NET_FAST_ACCESSOR_CALL : NET_FAST_DIRECT_FRAME_CALL;
+                net_set_fast_opcode(operation, fast_opcode);
+            } else if (opcode == 0x6f && method->info.is_defined) net_set_fast_opcode(operation, NET_FAST_VIRTUAL_FRAME_CALL);
+        }
+    }
+    return result.kind == XXEMUL_DOTNET_VALUE_VOID ? XXEMUL_STATUS_OK : net_push(vm, frame, result);
+}
+
+static inline xxemul_status net_start_call(xxemul_dotnet_vm *vm, net_frame *frame, net_operation *operation,
+                                   size_t target, const xxemul_dotnet_value *arguments, size_t count, int receiver_checked)
+{
+    xxemul_dotnet_value result = {0, XXEMUL_DOTNET_VALUE_VOID};
+    size_t previous_caller = vm->callback_caller;
+    xxemul_status status;
+    frame->location.pc = vm->result->pc;
+    frame->call_target = target;
+    vm->callback_caller = frame->location.method_index;
+    status = net_enter_call(vm, target, arguments, count, &result, receiver_checked);
+    if (status == NET_FRAME_ENTERED) {
+        vm->frame->callback_restore = previous_caller;
+        return status;
+    }
+    vm->callback_caller = previous_caller;
+    return net_finish_call(vm, frame, operation, status, result);
+}
+
 static xxemul_status net_call(xxemul_dotnet_vm *vm, net_frame *frame, net_operation *operation)
 {
     uint32_t opcode = net_opcode(operation), token = (uint32_t)operation->operand;
     size_t target = operation->binding.method, count, begin;
     const xxemul_dotnet_method *method;
-    xxemul_dotnet_value result;
     xxemul_status status;
     size_t caller_method = vm->result->method_index;
     uint32_t caller_pc = vm->result->pc;
     uint16_t receiver_id = 0;
     int receiver_checked = 0;
-    size_t previous_caller = vm->callback_caller;
+    uint32_t constrained = frame->constrained_token;
+    frame->constrained_token = 0;
+    frame->call_delegate = 0;
+    frame->call_receiver_id = 0;
     if (target == SIZE_MAX) return net_fail(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "unresolved method token 0x%08x", token);
     method = &vm->program->methods[target];
     count = method->signature.parameter_count + (method->signature.has_this ? 1u : 0u);
+    if (opcode == 0x28 && vm->code_cache[target].small_frame && !method->signature.has_this) {
+        if (frame->count < count) return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "call argument stack underflow");
+        frame->call_begin = frame->count - count;
+        return net_start_call(vm, frame, operation, target, frame->stack + frame->call_begin, count, 0);
+    }
+    if (opcode == 0x28 && count == 2 && !method->signature.has_this && (method->owner_token >> 24) == 1 &&
+        !strcmp(method->info.type_name, "System.Delegate") &&
+        (!strcmp(method->info.name, "Combine") || !strcmp(method->info.name, "Remove")) &&
+        !strcmp(method->info.signature, "(System.Delegate,System.Delegate)System.Delegate"))
+        return net_delegate_combine_remove(vm, frame, !strcmp(method->info.name, "Remove"));
+    if (constrained) {
+        const char *name = xxemul_dotnet_type_name(vm->program, constrained);
+        const xxemul_dotnet_type *type;
+        const xxemul_dotnet_value *slot;
+        xxemul_dotnet_value *receiver;
+        if (!method->signature.has_this || frame->count < count)
+            return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "invalid constrained. call stack");
+        begin = frame->count - count;
+        receiver = &frame->stack[begin];
+        slot = net_managed_slot(vm, *receiver, &type);
+        if (!slot || strcmp(type->name, name) || slot->kind == XXEMUL_DOTNET_VALUE_VOID)
+            return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "constrained. requires an initialized %s address", name);
+        if (slot->kind == XXEMUL_DOTNET_VALUE_OBJECT) *receiver = *slot;
+        else {
+            uint32_t reference;
+            if ((method->owner_token >> 24) == 1 && !strcmp(name, method->info.type_name) &&
+                xxemul_dotnet_primitive_type(name)) {
+                if (slot->kind != net_storage_kind(vm, type))
+                    return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "primitive method requires an initialized %s address", name);
+                *receiver = *slot;
+                frame->call_begin = begin;
+                return net_start_call(vm, frame, operation, target, receiver, count, 1);
+            }
+            if (slot->kind == NET_VALUE_STRUCT) {
+                net_object unboxed = {.type_name = type->name, .type_id = net_stable_type_id(vm, type->name)};
+                size_t implementation;
+                if ((status = net_virtual_call_target(vm, &unboxed, target, &implementation)) != XXEMUL_STATUS_OK) return status;
+                if (net_method_owner(vm, implementation) && net_method_owner(vm, implementation)->is_value_type) {
+                    frame->call_begin = begin;
+                    return net_start_call(vm, frame, operation, implementation, receiver, count, 0);
+                }
+            }
+            status = xxemul_dotnet_vm_box(vm, name, *slot, &reference);
+            if (status != XXEMUL_STATUS_OK) return net_allocation_failure(vm, status);
+            *receiver = net_value(XXEMUL_DOTNET_VALUE_OBJECT, reference);
+        }
+    }
+    if ((method->owner_token >> 24) == 27) {
+        const char *suffix = net_array_suffix(method->info.type_name);
+        if (suffix && suffix[1] != ']') {
+            unsigned rank = suffix[1] == '*' ? 1u : (unsigned)strlen(suffix) - 1u;
+            return net_rectangular_array_call(vm, frame, method, suffix, rank, count, opcode);
+        }
+    }
+    if (method->signature.has_this && (method->owner_token >> 24) == 1 && !strcmp(method->info.type_name, "System.Array") &&
+        opcode != 0x73 && frame->count >= count && strcmp(method->info.name, "GetEnumerator")) return net_array_query(vm, frame, method, count);
     if (opcode == 0x73) {
         xxemul_dotnet_value small_arguments[8];
         xxemul_dotnet_value *arguments;
         uint32_t reference;
         size_t bytes;
+        const xxemul_dotnet_class *type = net_method_owner(vm, target);
+        int value_type = type && type->is_value_type;
         if (strcmp(method->info.name, ".ctor") || !method->signature.has_this || method->signature.return_type.element_type != 1)
             return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "newobj requires an instance constructor");
         if (!count || frame->count < count - 1) return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "constructor argument stack underflow");
-        if (count > SIZE_MAX / sizeof(*arguments)) return net_fail(vm, XXEMUL_STATUS_LIMIT_REACHED, "constructor arguments exceed frame budget");
+        if (count == 3 && net_is_delegate(vm, target)) return net_new_delegate(vm, frame, method);
+        if (count > SIZE_MAX / sizeof(*arguments)) return net_frame_limit(vm, "constructor arguments exceed frame budget");
         bytes = count * sizeof(*arguments);
-        if (bytes > vm->config.max_frame_bytes - vm->frame_bytes) return net_fail(vm, XXEMUL_STATUS_LIMIT_REACHED, "constructor arguments exceed frame budget");
-        if ((status = net_initialize(vm, method->owner_token)) != XXEMUL_STATUS_OK) return status;
+        if (bytes > vm->config.max_frame_bytes - vm->frame_bytes) return net_frame_limit(vm, "constructor arguments exceed frame budget");
+        if ((status = net_initialize(vm, method->owner_token, 0)) != XXEMUL_STATUS_OK) return status;
         {
-            const xxemul_dotnet_class *type = net_method_owner(vm, target);
             const char *parent = type && type->extends_token ? xxemul_dotnet_type_name(vm->program, type->extends_token) : NULL;
-            if ((type && (type->is_generic || (type->flags & (0x20 | 0x80)))) || (parent && (!strcmp(parent, "System.ValueType") || !strcmp(parent, "System.Enum"))))
+            if ((type && (type->is_generic || (type->flags & (0x20 | 0x80)))) ||
+                (value_type && (type->flags & 0x18) == 0x10) || (parent && !strcmp(parent, "System.Enum")))
                 return net_fail(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "abstract/interface/generic/value-type construction unsupported");
         }
-        status = xxemul_dotnet_vm_new_object(vm, method->info.type_name, &reference);
+        status = net_add_object(vm, method->info.type_name, value_type ? 3u : 0u, &reference);
         if (status != XXEMUL_STATUS_OK) return net_allocation_failure(vm, status);
         arguments = bytes <= sizeof(small_arguments) ? small_arguments : (xxemul_dotnet_value *)malloc(bytes);
         if (!arguments) return net_allocation_failure(vm, XXEMUL_STATUS_OUT_OF_MEMORY);
         vm->frame_bytes += bytes;
-        arguments[0] = net_value(XXEMUL_DOTNET_VALUE_OBJECT, reference);
+        if (value_type) {
+            net_object *object = net_object_at(vm, reference);
+            object->boxed = net_value(NET_VALUE_STRUCT, 0);
+            status = net_address_box(vm, object, &arguments[0]);
+            if (status != XXEMUL_STATUS_OK) {
+                vm->frame_bytes -= bytes;
+                if (arguments != small_arguments) free(arguments);
+                return status;
+            }
+        } else arguments[0] = net_value(XXEMUL_DOTNET_VALUE_OBJECT, reference);
         begin = frame->count - (count - 1);
         if (count > 1) memcpy(arguments + 1, frame->stack + begin, (count - 1) * sizeof(*arguments));
-        frame->count = begin;
-        vm->callback_caller = caller_method;
-        status = net_execute(vm, target, arguments, count, &result);
-        vm->callback_caller = previous_caller;
-        vm->frame_bytes -= bytes;
+        frame->call_begin = begin;
+        frame->call_new_object = reference;
+        frame->call_argument_bytes = bytes;
+        status = net_start_call(vm, frame, operation, target, arguments, count, 0);
         if (arguments != small_arguments) free(arguments);
-        if (status == XXEMUL_STATUS_OK) {
-            vm->result->method_index = caller_method;
-            vm->result->pc = caller_pc;
-        }
-        return status == XXEMUL_STATUS_OK ? net_push(vm, frame, net_value(XXEMUL_DOTNET_VALUE_OBJECT, reference)) : status;
+        return status;
     }
     if (frame->count < count) return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "call argument stack underflow");
     begin = frame->count - count;
+    if (opcode == 0x28 && method->signature.has_this && frame->stack[begin].kind == XXEMUL_DOTNET_VALUE_BYREF &&
+        (method->owner_token >> 24) == 1 && xxemul_dotnet_primitive_type(method->info.type_name)) {
+        const xxemul_dotnet_type *type;
+        const xxemul_dotnet_value *slot = net_managed_slot(vm, frame->stack[begin], &type);
+        if (!slot || strcmp(type->name, method->info.type_name) || slot->kind != net_storage_kind(vm, type))
+            return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "primitive method requires an initialized %s address", method->info.type_name);
+        /* Pass a scalar snapshot to the BCL after checking the address and its type. */
+        frame->stack[begin] = *slot;
+        frame->call_begin = begin;
+        return net_start_call(vm, frame, operation, target, frame->stack + begin, count, 1);
+    }
     /* FSharp.Core Array.zeroCreate<T>(n): a generic method instantiation whose
      * generic return type the bounded signature model cannot describe. Handle
      * it directly from the MethodSpec's recorded element type (every F# sample
@@ -1830,34 +3483,41 @@ static xxemul_status net_call(xxemul_dotnet_vm *vm, net_frame *frame, net_operat
         vm->result->pc = caller_pc;
         return net_push(vm, frame, net_value(XXEMUL_DOTNET_VALUE_OBJECT, reference));
     }
-    if (opcode == 0x6f) {
+    if (opcode == 0x6f || (method->signature.has_this && !strcmp(method->info.name, "Invoke") && net_is_delegate(vm, target))) {
         net_object *object;
         net_code_cache *callee = &vm->code_cache[target];
         if (!method->signature.has_this) return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "callvirt requires instance method");
         if ((status = net_require_object(vm, frame->stack[begin], &object)) != XXEMUL_STATUS_OK) return status;
         if (!callee->receiver_id) callee->receiver_id = net_stable_type_id(vm, method->info.type_name);
-        if ((status = net_require_assignable(vm, object, method->info.type_name, callee->receiver_id)) != XXEMUL_STATUS_OK) return status;
+        if (object->type_id && object->type_id == callee->receiver_id) receiver_checked = 1;
+        else if ((status = net_require_assignable(vm, object, method->info.type_name, callee->receiver_id)) != XXEMUL_STATUS_OK) return status;
+        if (object->kind == NET_OBJECT_DELEGATE && !strcmp(method->info.name, "Invoke") && net_is_delegate(vm, target)) {
+            xxemul_dotnet_value result = {0, XXEMUL_DOTNET_VALUE_VOID};
+            frame->location.pc = caller_pc;
+            frame->call_begin = begin;
+            frame->call_delegate = 1;
+            frame->call_list_reference = (uint32_t)frame->stack[begin].bits;
+            frame->call_list_index = 0;
+            status = net_call_delegate_list(vm, frame, method, &result);
+            return status == NET_FRAME_ENTERED ? status : net_finish_call(vm, frame, operation, status, result);
+        }
         if ((status = net_virtual_call_target(vm, object, target, &target)) != XXEMUL_STATUS_OK) return status;
+        if (object->kind == 3 && object->boxed.kind == NET_VALUE_STRUCT) {
+            const xxemul_dotnet_class *owner = net_method_owner(vm, target);
+            if (owner && owner->is_value_type) {
+                status = net_address_box(vm, object, &frame->stack[begin]);
+                if (status != XXEMUL_STATUS_OK) return status;
+            }
+        }
         if (target == operation->binding.method && object->kind == 1) receiver_id = object->type_id;
         /* A hit proves that repeating this check cannot call an external
          * assignability provider. Misses still run in the callee. */
-        receiver_checked = net_cached_relation(vm, object->type_id, vm->code_cache[target].receiver_id) == 1;
+        if (!receiver_checked || target != operation->binding.method)
+            receiver_checked = net_cached_relation(vm, object->type_id, vm->code_cache[target].receiver_id) == 1;
     }
-    vm->callback_caller = caller_method;
-    status = net_execute_call(vm, target, frame->stack + begin, count, &result, receiver_checked);
-    vm->callback_caller = previous_caller;
-    frame->count = begin;
-    if (status != XXEMUL_STATUS_OK) return status;
-    if (receiver_id && vm->bcl_calls && !method->info.is_executable && !method->local_count && !method->clause_count &&
-        vm->code_cache[target].intrinsic == 1) {
-        unsigned service = vm->code_cache[target].bcl_binding >> 24;
-        if (service && ((service == XXEMUL_DOTNET_STRING_LENGTH && count == 1) ||
-                        (service == XXEMUL_DOTNET_STRING_CHAR && count == 2 && method->signature.parameters[0].element_type == 8)))
-            operation->operand = token | ((uint64_t)receiver_id << 32) | ((uint64_t)service << 48);
-    }
-    vm->result->method_index = caller_method;
-    vm->result->pc = caller_pc;
-    return result.kind == XXEMUL_DOTNET_VALUE_VOID ? XXEMUL_STATUS_OK : net_push(vm, frame, result);
+    frame->call_begin = begin;
+    frame->call_receiver_id = receiver_id;
+    return net_start_call(vm, frame, operation, target, frame->stack + begin, count, receiver_checked);
 }
 
 static int net_inside(uint32_t pc, uint32_t at, uint32_t size)
@@ -1888,12 +3548,23 @@ static int net_finally_before(const xxemul_dotnet_method *method, size_t a, size
     if (x->try_offset != y->try_offset) return x->try_offset > y->try_offset;
     return a < b;
 }
-static size_t net_next_finally(const xxemul_dotnet_method *method, const net_transfer *transfer)
+static int net_filter_contains_handler(const xxemul_dotnet_method *method, const net_frame *frame,
+                                       const xxemul_dotnet_exception_clause *clause)
+{
+    const xxemul_dotnet_exception_clause *filter;
+    if (!frame->filter_clause) return 1;
+    filter = &method->clauses[frame->filter_clause - 1];
+    return clause->handler_offset >= filter->class_token_or_filter_offset &&
+           (uint64_t)clause->handler_offset + clause->handler_length <= filter->handler_offset;
+}
+
+static size_t net_next_finally(const xxemul_dotnet_method *method, const net_frame *frame, const net_transfer *transfer)
 {
     size_t i, selected = SIZE_MAX;
     for (i = 0; i < method->clause_count; ++i) {
         const xxemul_dotnet_exception_clause *clause = &method->clauses[i];
         if (clause->flags != 2 && !(transfer->exceptional && clause->flags == 4)) continue;
+        if (!net_filter_contains_handler(method, frame, clause)) continue;
         if (!net_protected(method, i, transfer->origin) || (transfer->target != UINT32_MAX && net_protected(method, i, transfer->target))) continue;
         if (net_inside(transfer->origin, clause->handler_offset, clause->handler_length)) continue;
         if (transfer->previous_finally != SIZE_MAX && !net_finally_before(method, transfer->previous_finally, i)) continue;
@@ -1903,6 +3574,7 @@ static size_t net_next_finally(const xxemul_dotnet_method *method, const net_tra
 }
 static void net_clear_exception_result(xxemul_dotnet_vm *vm)
 {
+    if (vm->exception_reference) vm->exception_path = (net_exception_path){0};
     vm->exception_reference = 0;
     vm->result->status = XXEMUL_STATUS_OK;
     vm->result->diagnostic[0] = 0;
@@ -1916,7 +3588,7 @@ static xxemul_status net_continue_transfer(xxemul_dotnet_vm *vm, const xxemul_do
     if (!frame->transfer_count) return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "endfinally has no active unwind");
     transfer = &frame->transfers[frame->transfer_count - 1];
     finalizer = transfer->previous_finally != SIZE_MAX && vm->code_cache[frame->location.method_index].finalizer_count == 1
-                    ? SIZE_MAX : net_next_finally(method, transfer);
+                    ? SIZE_MAX : net_next_finally(method, frame, transfer);
     frame->count = 0;
     if (finalizer != SIZE_MAX) {
         transfer->active_finally = finalizer;
@@ -1925,22 +3597,20 @@ static xxemul_status net_continue_transfer(xxemul_dotnet_vm *vm, const xxemul_do
         net_clear_exception_result(vm);
         return XXEMUL_STATUS_OK;
     }
-    {
-        net_transfer finished = *transfer;
-        --frame->transfer_count;
-        if (!finished.exceptional) {
-            *next = finished.target;
-            return XXEMUL_STATUS_OK;
-        }
-        if (finished.catch_clause != SIZE_MAX) {
-            frame->caught[finished.catch_clause] = finished.exception;
-            *next = method->clauses[finished.catch_clause].handler_offset;
-            net_clear_exception_result(vm);
-            return net_push(vm, frame, net_value(XXEMUL_DOTNET_VALUE_OBJECT, finished.exception));
-        }
-        vm->exception_reference = finished.exception;
-        return XXEMUL_STATUS_ADDRESS_FAULT;
+    --frame->transfer_count;
+    if (!transfer->exceptional) {
+        *next = transfer->target;
+        return XXEMUL_STATUS_OK;
     }
+    if (transfer->catch_clause != SIZE_MAX) {
+        frame->caught[transfer->catch_clause] = transfer->exception;
+        *next = method->clauses[transfer->catch_clause].handler_offset;
+        net_clear_exception_result(vm);
+        return net_push(vm, frame, net_value(XXEMUL_DOTNET_VALUE_OBJECT, transfer->exception));
+    }
+    vm->exception_reference = transfer->exception;
+    vm->exception_path = transfer->path;
+    return XXEMUL_STATUS_ADDRESS_FAULT;
 }
 static xxemul_status net_begin_transfer(xxemul_dotnet_vm *vm, const xxemul_dotnet_method *method, net_frame *frame, uint32_t origin, uint32_t target, size_t catch_clause,
                                         uint32_t exception, uint32_t *next)
@@ -1964,27 +3634,88 @@ static xxemul_status net_begin_transfer(xxemul_dotnet_vm *vm, const xxemul_dotne
     transfer->catch_clause = catch_clause;
     transfer->exceptional = exception != 0;
     transfer->active_finally = transfer->previous_finally = SIZE_MAX;
+    if (exception) transfer->path = vm->exception_path;
     return net_continue_transfer(vm, method, frame, next);
 }
-static xxemul_status net_dispatch_exception(xxemul_dotnet_vm *vm, const xxemul_dotnet_method *method, net_frame *frame, uint32_t pc, uint32_t *next)
+
+static xxemul_status net_run_filter(xxemul_dotnet_vm *, net_frame *, size_t, int *);
+
+static xxemul_status net_search_frame(xxemul_dotnet_vm *vm, net_frame *frame, uint32_t pc, size_t *selected)
 {
     net_object *exception = net_object_at(vm, vm->exception_reference);
-    size_t i, selected = SIZE_MAX;
+    const xxemul_dotnet_method *method = &vm->program->methods[frame->location.method_index];
+    int has_filters = vm->code_cache[frame->location.method_index].filter_count != 0;
+    size_t previous = SIZE_MAX, i;
     if (!exception) return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "invalid pending exception object");
-    for (i = 0; i < method->clause_count; ++i) {
-        const xxemul_dotnet_exception_clause *clause = &method->clauses[i];
-        const char *name;
-        int match;
-        if (clause->flags || !net_inside(pc, clause->try_offset, clause->try_length)) continue;
-        name = xxemul_dotnet_type_name(vm->program, clause->class_token_or_filter_offset);
-        if (!name) return net_fail(vm, XXEMUL_STATUS_INVALID_IMAGE, "invalid catch class");
-        match = net_object_assignable(vm, exception, name, net_stable_type_id(vm, name));
-        if (match < 0) return net_fail(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "unknown exception type relationship: %s -> %s", exception->type_name, name);
-        if (match && (selected == SIZE_MAX || clause->try_length < method->clauses[selected].try_length)) selected = i;
+    for (;;) {
+        *selected = SIZE_MAX;
+        for (i = 0; i < method->clause_count; ++i) {
+            const xxemul_dotnet_exception_clause *clause = &method->clauses[i];
+            if (clause->flags > 1 || !net_inside(pc, clause->try_offset, clause->try_length) ||
+                !net_filter_contains_handler(method, frame, clause) ||
+                (previous != SIZE_MAX && !net_finally_before(method, previous, i)) ||
+                (*selected != SIZE_MAX && !net_finally_before(method, i, *selected))) continue;
+            if (!has_filters) {
+                const char *name = xxemul_dotnet_type_name(vm->program, clause->class_token_or_filter_offset);
+                int match = net_object_assignable(vm, exception, name, net_stable_type_id(vm, name));
+                if (match < 0) {
+                    net_clear_exception_result(vm);
+                    return net_fail(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "unknown exception type relationship: %s -> %s", exception->type_name, name);
+                }
+                if (!match) continue;
+            }
+            *selected = i;
+        }
+        if (!has_filters || *selected == SIZE_MAX) return XXEMUL_STATUS_OK;
+        {
+            const xxemul_dotnet_exception_clause *clause = &method->clauses[*selected];
+            int match;
+            if (clause->flags == 1) {
+                xxemul_status status = net_run_filter(vm, frame, *selected, &match);
+                if (status != XXEMUL_STATUS_OK) return status;
+            } else {
+                const char *name = xxemul_dotnet_type_name(vm->program, clause->class_token_or_filter_offset);
+                match = net_object_assignable(vm, exception, name, net_stable_type_id(vm, name));
+                if (match < 0) {
+                    net_clear_exception_result(vm);
+                    return net_fail(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "unknown exception type relationship: %s -> %s", exception->type_name, name);
+                }
+            }
+            if (match) return XXEMUL_STATUS_OK;
+        }
+        previous = *selected;
     }
+}
+
+static xxemul_status net_dispatch_exception(xxemul_dotnet_vm *vm, const xxemul_dotnet_method *method, net_frame *frame, uint32_t pc, uint32_t *next)
+{
+    size_t selected = SIZE_MAX;
+    if (!vm->exception_path.searched) {
+        net_frame *search = frame;
+        uint32_t origin = pc;
+        for (; search && search != vm->exception_boundary; search = search->caller) {
+            size_t handler;
+            xxemul_status status = net_search_frame(vm, search, origin, &handler);
+            if (status != XXEMUL_STATUS_OK) return status;
+            if (handler != SIZE_MAX) {
+                vm->exception_path.handler = search;
+                vm->exception_path.clause = handler;
+                break;
+            }
+            if (search->caller) origin = search->caller->location.pc;
+        }
+        vm->exception_path.searched = 1;
+    }
+    if (vm->exception_path.handler == frame) selected = vm->exception_path.clause;
     return net_begin_transfer(vm, method, frame, pc, selected == SIZE_MAX ? UINT32_MAX : method->clauses[selected].handler_offset, selected, vm->exception_reference,
                               next);
 }
+
+static int net_in_filter(const xxemul_dotnet_exception_clause *clause, uint32_t pc)
+{
+    return clause->flags == 1 && pc >= clause->class_token_or_filter_offset && pc < clause->handler_offset;
+}
+
 static xxemul_status net_eh_branch(xxemul_dotnet_vm *vm, const xxemul_dotnet_method *method, uint32_t origin, uint32_t target, int leave, size_t stack_count)
 {
     size_t i;
@@ -1996,7 +3727,8 @@ static xxemul_status net_eh_branch(xxemul_dotnet_vm *vm, const xxemul_dotnet_met
         /* A compiler may branch to a try's first instruction, including a
          * leave from an adjacent catch. Its entry stack must be empty. Jumps
          * into the protected interior or directly into handlers stay invalid. */
-        if ((!from_try && to_try && (target != clause->try_offset || (!leave && stack_count))) || (!from_handler && to_handler) ||
+        if (net_in_filter(clause, origin) != net_in_filter(clause, target) ||
+            (!from_try && to_try && (target != clause->try_offset || (!leave && stack_count))) || (!from_handler && to_handler) ||
             (!leave && ((from_try && !to_try) || from_handler != to_handler)) || (leave && from_handler && !to_handler && (clause->flags == 2 || clause->flags == 4)))
             return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "branch crosses an exception region without valid leave");
     }
@@ -2009,7 +3741,7 @@ static xxemul_status net_eh_fallthrough(xxemul_dotnet_vm *vm, const xxemul_dotne
         const xxemul_dotnet_exception_clause *clause = &method->clauses[i];
         int from_handler = net_inside(origin, clause->handler_offset, clause->handler_length);
         int to_handler = net_inside(target, clause->handler_offset, clause->handler_length);
-        if (from_handler != to_handler ||
+        if (from_handler != to_handler || net_in_filter(clause, origin) != net_in_filter(clause, target) ||
             (!net_inside(origin, clause->try_offset, clause->try_length) && net_inside(target, clause->try_offset, clause->try_length) && stack_count) ||
             (net_inside(origin, clause->try_offset, clause->try_length) && !net_inside(target, clause->try_offset, clause->try_length)))
             return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "fallthrough crosses an exception region");
@@ -2017,8 +3749,8 @@ static xxemul_status net_eh_fallthrough(xxemul_dotnet_vm *vm, const xxemul_dotne
     return XXEMUL_STATUS_OK;
 }
 
-/* Only ldloca/ldarga slots from a live call are addressable here. Resolve
- * the identity to a real slot before reading or writing its typed value. */
+/* Resolve pointers to live frame slots and arrays whose addresses were
+ * taken before reading or writing their typed values. */
 static xxemul_dotnet_value *net_managed_slot(xxemul_dotnet_vm *vm, xxemul_dotnet_value address, const xxemul_dotnet_type **type)
 {
     net_frame *frame;
@@ -2040,20 +3772,147 @@ static xxemul_dotnet_value *net_managed_slot(xxemul_dotnet_vm *vm, xxemul_dotnet
         *type = &method->locals[index];
         return &frame->locals[index];
     }
+    {
+        uint64_t offset = address.bits - (uint64_t)(uintptr_t)vm->static_fields;
+        const net_heap_slot *slot;
+        if (offset < vm->program->field_count * sizeof(*vm->static_fields) && !(offset % sizeof(*vm->static_fields))) {
+            size_t i = (size_t)(offset / sizeof(*vm->static_fields));
+            if (!(vm->program->fields[i].flags & 0x10)) return NULL;
+            *type = &vm->program->fields[i].type;
+            return &vm->static_fields[i];
+        }
+        slot = address.bits <= UINTPTR_MAX ? net_find_heap_slot(vm, (uintptr_t)address.bits) : NULL;
+        if (slot) {
+            *type = slot->type;
+            return slot->value;
+        }
+    }
     return NULL;
+}
+
+typedef struct net_mark_state {
+    xxemul_dotnet_vm *vm;
+    net_object *pending;
+} net_mark_state;
+
+static void net_mark_object(net_mark_state *state, net_object *object)
+{
+    if (object && !object->marked) {
+        object->marked = 1;
+        object->mark_next = state->pending;
+        state->pending = object;
+    }
+}
+
+static void net_mark_reference(void *context, uint32_t reference)
+{
+    net_mark_state *state = context;
+    net_mark_object(state, net_object_at(state->vm, reference));
+}
+
+static void net_mark_value(net_mark_state *state, xxemul_dotnet_value value)
+{
+    if (value.kind == XXEMUL_DOTNET_VALUE_OBJECT || value.kind == NET_VALUE_STRUCT)
+        net_mark_object(state, net_object_at(state->vm, value.bits));
+    else if (value.kind == XXEMUL_DOTNET_VALUE_BYREF && value.bits && value.bits <= UINTPTR_MAX) {
+        const net_heap_slot *slot = net_find_heap_slot(state->vm, (uintptr_t)value.bits);
+        if (slot) net_mark_object(state, slot->owner);
+    }
+}
+
+static int net_is_marked(void *context, uint32_t reference)
+{
+    const net_mark_state *state = context;
+    const net_object *object = net_object_at(state->vm, reference);
+    return object && object->marked;
+}
+
+void xxemul_dotnet_vm_collect_heap(xxemul_dotnet_vm *vm, xxemul_dotnet_heap_roots roots, xxemul_dotnet_heap_records records)
+{
+    vm->heap_roots = roots;
+    vm->heap_records = records;
+    vm->collect_at = roots ? vm->config.max_heap_bytes / 2 : SIZE_MAX;
+}
+
+/* Collect only between managed instructions, outside native reentry. A
+ * provider can hold borrowed pointers or handles on its own stack there. */
+static void net_collect(xxemul_dotnet_vm *vm)
+{
+    net_mark_state state = {vm, NULL};
+    net_frame *frame;
+    size_t i, before = vm->heap_bytes, remaining, interval;
+    for (i = 0; i < vm->object_count; ++i)
+        if (vm->objects[i] && vm->objects[i]->literal) net_mark_object(&state, vm->objects[i]);
+    for (i = 0; i < vm->program->field_count; ++i) net_mark_value(&state, vm->static_fields[i]);
+    for (i = 0; i < vm->program->type_count; ++i) net_mark_reference(&state, vm->class_exceptions[i]);
+    net_mark_reference(&state, vm->exception_reference);
+    for (frame = vm->frame; frame; frame = frame->caller) {
+        const xxemul_dotnet_method *method = &vm->program->methods[frame->location.method_index];
+        for (i = 0; i < frame->location.argument_count; ++i) net_mark_value(&state, frame->arguments[i]);
+        for (i = 0; i < method->local_count; ++i) net_mark_value(&state, frame->locals[i]);
+        for (i = 0; i < frame->count; ++i) net_mark_value(&state, frame->stack[i]);
+        for (i = 0; i < frame->transfer_count; ++i) net_mark_reference(&state, frame->transfers[i].exception);
+        for (i = 0; i < method->clause_count; ++i) net_mark_reference(&state, frame->caught[i]);
+        net_mark_reference(&state, frame->call_new_object);
+        net_mark_reference(&state, frame->call_list_reference);
+    }
+    vm->heap_roots(vm->config.external_context, vm, net_mark_reference, &state);
+    do {
+        while (state.pending) {
+            net_object *object = state.pending;
+            net_property *property;
+            state.pending = object->mark_next;
+            for (property = object->properties; property; property = property->next) net_mark_value(&state, property->value);
+            if (object->elements && (object->kind == NET_OBJECT_DELEGATE ||
+                net_storage_kind(vm, &object->element_type) == NET_VALUE_STRUCT ||
+                net_type_kind(&object->element_type) == XXEMUL_DOTNET_VALUE_OBJECT))
+                for (i = 0; i < object->length; ++i) net_mark_value(&state, object->elements[i]);
+            if (object->kind == 3 || object->kind == NET_OBJECT_DELEGATE) net_mark_value(&state, object->boxed);
+            net_mark_reference(&state, object->inner_exception);
+            net_mark_reference(&state, object->exception_message);
+        }
+        vm->heap_records(vm->config.external_context, vm, net_is_marked, net_mark_reference, &state);
+    } while (state.pending);
+    vm->heap_records(vm->config.external_context, vm, net_is_marked, NULL, &state);
+    memset(vm->type_aliases, 0, sizeof(vm->type_aliases));
+    for (i = 0; i < vm->heap_slot_capacity; ++i) {
+        net_heap_slot *slot = &vm->heap_slots[i];
+        if (slot->owner && !slot->owner->marked) {
+            *slot = (net_heap_slot){NULL, &net_deleted_slot, NULL};
+            --vm->heap_slot_count;
+        }
+    }
+    for (i = 0; i < vm->object_count; ++i) {
+        net_object *object = vm->objects[i];
+        if (!object) continue;
+        if (object->marked) object->marked = 0;
+        else {
+            net_release_object(vm, object);
+            vm->objects[i] = NULL;
+        }
+    }
+    while (vm->object_count && !vm->objects[vm->object_count - 1]) --vm->object_count;
+    vm->next_object_slot = 0;
+    remaining = vm->config.max_heap_bytes - vm->heap_bytes;
+    interval = vm->config.max_heap_bytes / 16 + vm->heap_bytes / 4;
+    if (interval > remaining / 2) interval = before == vm->heap_bytes ? remaining : remaining / 2;
+    vm->collect_at = vm->heap_bytes + interval;
 }
 
 static xxemul_status net_indirect(xxemul_dotnet_vm *vm, net_frame *frame, uint32_t opcode)
 {
-    xxemul_dotnet_value address, value, normalized, *slot;
+    xxemul_dotnet_value address, value = {0, XXEMUL_DOTNET_VALUE_VOID}, normalized, *slot;
     const xxemul_dotnet_type *type;
     xxemul_status status;
     int store = opcode >= 0x51;
     int compatible;
+    xxemul_dotnet_value_kind alias = XXEMUL_DOTNET_VALUE_VOID, kind, fixed;
     if (store && (status = net_pop(vm, frame, &value)) != XXEMUL_STATUS_OK) return status;
     if ((status = net_pop(vm, frame, &address)) != XXEMUL_STATUS_OK) return status;
     slot = net_managed_slot(vm, address, &type);
     if (!slot) return net_fail(vm, XXEMUL_STATUS_ADDRESS_FAULT, "indirect operation requires a live argument or local");
+    kind = net_storage_kind(vm, type);
+    fixed = vm->pointer_size == 4 ? XXEMUL_DOTNET_VALUE_I4 : XXEMUL_DOTNET_VALUE_I8;
     switch (opcode) {
         case 0x46: case 0x47: case 0x52: compatible = type->element_type == 2 || type->element_type == 4 || type->element_type == 5; break;
         case 0x48: case 0x49: case 0x53: compatible = type->element_type == 3 || type->element_type == 6 || type->element_type == 7; break;
@@ -2065,19 +3924,71 @@ static xxemul_status net_indirect(xxemul_dotnet_vm *vm, net_frame *frame, uint32
         case 0x50: case 0x51: compatible = net_type_kind(type) == XXEMUL_DOTNET_VALUE_OBJECT; break;
         default: compatible = 0; break;
     }
+    if (!compatible) {
+        if ((opcode == 0x4d || opcode == 0xdf) && kind == fixed && type->element_type >= 8 && type->element_type <= 11)
+            alias = XXEMUL_DOTNET_VALUE_NATIVE;
+        if (kind == XXEMUL_DOTNET_VALUE_NATIVE &&
+            (!strcmp(type->name, "System.IntPtr") || !strcmp(type->name, "System.UIntPtr")) &&
+            ((fixed == XXEMUL_DOTNET_VALUE_I4 && (opcode == 0x4a || opcode == 0x4b || opcode == 0x54)) ||
+             (fixed == XXEMUL_DOTNET_VALUE_I8 && (opcode == 0x4c || opcode == 0x55))))
+            alias = fixed;
+        compatible = alias != XXEMUL_DOTNET_VALUE_VOID;
+    }
     if (!compatible) return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "indirect operation does not match the slot type");
     if (store) {
+        if (compatible && alias != XXEMUL_DOTNET_VALUE_VOID && value.kind == alias) value.kind = kind;
         status = net_coerce(vm, type, value, &normalized);
         if (status == XXEMUL_STATUS_OK) *slot = normalized;
         return status;
     }
-    if (slot->kind != net_type_kind(type)) return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "uninitialized indirect slot");
+    if (slot->kind != kind) return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "uninitialized indirect slot");
     value = *slot;
+    if (alias != XXEMUL_DOTNET_VALUE_VOID) value.kind = alias;
     if (opcode == 0x46) value.bits = (uint32_t)(int32_t)(int8_t)value.bits;
     if (opcode == 0x47) value.bits = (uint8_t)value.bits;
     if (opcode == 0x48) value.bits = (uint32_t)(int32_t)(int16_t)value.bits;
     if (opcode == 0x49) value.bits = (uint16_t)value.bits;
     return net_push(vm, frame, value);
+}
+
+static xxemul_status net_typed_indirect(xxemul_dotnet_vm *vm, net_frame *frame, uint32_t opcode, const char *name)
+{
+    xxemul_dotnet_type requested;
+    const xxemul_dotnet_type *actual;
+    xxemul_dotnet_value address, value, *slot;
+    xxemul_status status;
+    if (!name) return net_fail(vm, XXEMUL_STATUS_INVALID_IMAGE, "invalid indirect type token");
+    requested = net_named_type(vm, name);
+    if (!requested.supported) return net_fail(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "unsupported indirect type %s", name);
+    value = net_value(net_storage_kind(vm, &requested), 0);
+    if (opcode == 0x70 || opcode == 0x81) {
+        status = net_pop(vm, frame, &value);
+        if (status != XXEMUL_STATUS_OK) return status;
+    }
+    if ((status = net_pop(vm, frame, &address)) != XXEMUL_STATUS_OK) return status;
+    slot = net_managed_slot(vm, address, &actual);
+    if (!slot) return net_fail(vm, XXEMUL_STATUS_ADDRESS_FAULT, "typed indirect operation requires a live slot");
+    if (strcmp(actual->name, name) && !net_array_storage_equivalent(vm, actual, &requested))
+        return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "typed indirect operation does not match %s", actual->name);
+    if (opcode == 0x71) {
+        if (slot->kind == XXEMUL_DOTNET_VALUE_VOID)
+            return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "uninitialized indirect slot");
+        value = *slot;
+        if (net_integer(value)) value.kind = net_storage_kind(vm, &requested);
+        return net_load_slot(vm, frame, &requested, value);
+    }
+    if (opcode == 0x70) {
+        const xxemul_dotnet_type *source_type;
+        const xxemul_dotnet_value *source = net_managed_slot(vm, value, &source_type);
+        if (!source) return net_fail(vm, XXEMUL_STATUS_ADDRESS_FAULT, "cpobj requires a live source slot");
+        if (source->kind == XXEMUL_DOTNET_VALUE_VOID ||
+            (strcmp(source_type->name, name) && !net_array_storage_equivalent(vm, source_type, &requested)))
+            return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "cpobj source does not match %s", name);
+        value = *source;
+    }
+    if (net_integer(value) && (opcode == 0x70 || value.kind == net_storage_kind(vm, &requested)))
+        value.kind = net_storage_kind(vm, actual);
+    return net_store_typed(vm, actual, 0, value, slot);
 }
 
 
@@ -2138,17 +4049,30 @@ static inline int net_fast_binary(uint32_t opcode, xxemul_dotnet_value *left, co
     return 1;
 }
 
-static inline int net_fast_convert_i4(uint32_t opcode, xxemul_dotnet_value *value)
+static inline int net_fast_convert(xxemul_dotnet_vm *vm, uint32_t opcode, xxemul_dotnet_value *value)
 {
     uint32_t bits = (uint32_t)value->bits;
+    if (opcode == 0x6b || opcode == 0x6c) {
+        double result;
+        if (net_floating(value->kind)) {
+            result = net_double(value->bits);
+            if (opcode == 0x6b) result = net_round_single(result);
+        } else if (value->kind == XXEMUL_DOTNET_VALUE_I4) {
+            int32_t number = net_s32(bits);
+            result = opcode == 0x6b ? (double)(float)number : (double)number;
+        } else return 0;
+        *value = net_value(opcode == 0x6b && vm->pointer_size == 8 ? NET_VALUE_F32 : XXEMUL_DOTNET_VALUE_F,
+                           net_double_bits(result));
+        return 1;
+    }
     if (value->kind != XXEMUL_DOTNET_VALUE_I4) {
         if (value->kind != XXEMUL_DOTNET_VALUE_I8 || (opcode != 0x69 && opcode != 0x6d)) return 0;
         *value = net_value(XXEMUL_DOTNET_VALUE_I4, bits);
         return 1;
     }
     switch (opcode) {
-        case 0x6c: *value = net_value(XXEMUL_DOTNET_VALUE_F, net_double_bits((double)net_s32(bits))); break;
-        case 0x6a: case 0x6e: *value = net_value(XXEMUL_DOTNET_VALUE_I8, (uint64_t)(int64_t)net_s32(bits)); break;
+        case 0x6a: *value = net_value(XXEMUL_DOTNET_VALUE_I8, (uint64_t)(int64_t)net_s32(bits)); break;
+        case 0x6e: *value = net_value(XXEMUL_DOTNET_VALUE_I8, bits); break;
         case 0xd1: value->bits = (uint16_t)bits; break;
         case 0xd2: value->bits = (uint8_t)bits; break;
         default: value->bits = bits; break;
@@ -2274,13 +4198,17 @@ static inline int net_fast_load_value(const net_frame *frame, const net_operatio
 static inline int net_fast_coerce(xxemul_dotnet_vm *vm, const xxemul_dotnet_type *type, uint16_t type_id, xxemul_dotnet_value *value)
 {
     xxemul_dotnet_value_kind expected = net_type_kind(type);
-    if (!expected || value->kind != expected) return 0;
+    if (!expected || (value->kind != expected && (value->kind != NET_VALUE_F32 || expected != XXEMUL_DOTNET_VALUE_F))) return 0;
     if (expected == XXEMUL_DOTNET_VALUE_I4) value->bits = net_coerce_i4(type->element_type, (uint32_t)value->bits);
     else if (expected == XXEMUL_DOTNET_VALUE_OBJECT && value->bits) {
         const net_object *object = net_object_at(vm, value->bits);
         if (!object || net_cached_relation(vm, object->type_id, type_id) != 1) return 0;
     } else if (expected == XXEMUL_DOTNET_VALUE_NATIVE) value->bits = net_native_mask(vm, value->bits);
-    else if (expected == XXEMUL_DOTNET_VALUE_F && type->element_type == 12) return 0;
+    else if (expected == XXEMUL_DOTNET_VALUE_F) {
+        if (type->element_type == 12 && value->kind != NET_VALUE_F32)
+            value->bits = net_double_bits(net_round_single(net_double(value->bits)));
+        value->kind = net_storage_kind(vm, type);
+    }
     return 1;
 }
 
@@ -2344,12 +4272,13 @@ static inline int net_fast_field_index(xxemul_dotnet_vm *vm, const xxemul_dotnet
     const xxemul_dotnet_value *index;
     if (loaded->kind != XXEMUL_DOTNET_VALUE_OBJECT) return 0;
     if (index_kind == NET_FAST_LOAD_SEQUENCE || index_kind == NET_FAST_I4_SEQUENCE ||
-        index_kind == NET_FAST_I4_ADD_STORE || index_kind == NET_FAST_I4_BRANCH_LESS) {
+        index_kind == NET_FAST_I4_ADD_STORE || index_kind == NET_FAST_I4_BRANCH_LESS || index_kind == NET_FAST_LOCAL_ARRAY_ELEMENT) {
         unsigned kind = (unsigned)index_op->binding.method & 7u;
         index_kind = kind == NET_LOAD_ARG ? NET_FAST_ARG : kind == NET_LOAD_LOCAL ? NET_FAST_LOCAL : NET_FAST_NONE;
     }
     if (index_kind == NET_FAST_ARG && slot < frame->location.argument_count) index = &frame->arguments[slot];
-    else if ((index_kind == NET_FAST_LOCAL || index_kind == NET_FAST_INITIAL_LOCAL) && slot < method->local_count)
+    else if ((index_kind == NET_FAST_LOCAL || index_kind == NET_FAST_INITIAL_LOCAL || index_kind == NET_FAST_LOCAL_PAIR) &&
+             slot < method->local_count)
         index = &frame->locals[slot];
     else return 0;
     return net_fast_read_int_element(vm, loaded, index);
@@ -2366,6 +4295,7 @@ static inline int net_fast_string_call(xxemul_dotnet_vm *vm, const net_operation
     const xxemul_dotnet_method *method;
     xxemul_dotnet_value *base;
     size_t slots, bytes, result;
+    const net_frame_storage *storage;
     if (!service || *count < arguments || vm->depth >= vm->config.max_call_depth) return 0;
     base = stack + *count - arguments;
     if (base[0].kind != XXEMUL_DOTNET_VALUE_OBJECT) return 0;
@@ -2374,8 +4304,9 @@ static inline int net_fast_string_call(xxemul_dotnet_vm *vm, const net_operation
     method = &vm->program->methods[operation->binding.method];
     slots = method->info.max_stack;
     bytes = (slots + arguments) * sizeof(*base);
-    if (slots > vm->config.max_stack_values - vm->stack_values || bytes > vm->config.max_frame_bytes - vm->frame_bytes ||
-        bytes > vm->frames[vm->depth].capacity) return 0;
+    storage = net_frame_slot(vm, vm->depth);
+    if (!storage || slots > vm->config.max_stack_values - vm->stack_values || bytes > vm->config.max_frame_bytes - vm->frame_bytes ||
+        bytes > storage->capacity) return 0;
     result = object->text.units;
     if (arguments == 2) {
         uint32_t index = (uint32_t)base[1].bits;
@@ -2405,9 +4336,49 @@ static inline uint32_t net_fast_leave(xxemul_dotnet_vm *vm, const xxemul_dotnet_
     return target;
 }
 
+/* The decoded registers represent only Int32 values. Each destination
+ * follows its sources, and the operations have no exceptional cases. */
+static inline int net_eval_scalar_leaf(xxemul_dotnet_vm *vm, const net_scalar_leaf *leaf, const xxemul_dotnet_value *arguments,
+                                      size_t argument_count, xxemul_dotnet_value *result)
+{
+    uint32_t registers[NET_SCALAR_REGISTERS];
+    unsigned i;
+    if (leaf->count == 1 && !leaf->field) {
+        const net_scalar_operation *binary = &leaf->operations[0];
+        unsigned left = binary->left, right = binary->right;
+        uint32_t a = left < argument_count ? (uint32_t)arguments[left].bits : leaf->registers[left];
+        uint32_t b = right < argument_count ? (uint32_t)arguments[right].bits : leaf->registers[right];
+        uint32_t value;
+        if (!net_binary_i4(binary->opcode, a, b, &value)) return 0;
+        *result = net_value(XXEMUL_DOTNET_VALUE_I4, value);
+        return 1;
+    }
+    memcpy(registers, leaf->registers, sizeof(registers));
+    for (i = 0; i < argument_count; ++i) registers[i] = (uint32_t)arguments[i].bits;
+    if (leaf->field) {
+        xxemul_dotnet_value field = arguments[0];
+        if (!net_fast_field(vm, leaf->field, &field, 0) || field.kind != XXEMUL_DOTNET_VALUE_I4) return 0;
+        registers[leaf->field_register] = (uint32_t)field.bits;
+    }
+    for (i = 0; i < leaf->count; ++i) {
+        const net_scalar_operation *binary = &leaf->operations[i];
+        if (!net_binary_i4(binary->opcode, registers[binary->left], registers[binary->right], &registers[binary->destination]))
+            return 0;
+    }
+    *result = net_value(XXEMUL_DOTNET_VALUE_I4, registers[leaf->result]);
+    return 1;
+}
+
 /* Execute straight-line stack operations and ordinary integer branches with
  * the counters held locally. Before an operation that can fail or call out,
  * return its original IL offset and let the checked dispatcher execute it. */
+static int net_small_frame_arguments(xxemul_dotnet_vm *, const xxemul_dotnet_method *, const net_code_cache *,
+                                     const xxemul_dotnet_value *, size_t, int);
+static xxemul_status net_enter_small_frame(xxemul_dotnet_vm *, size_t, const xxemul_dotnet_method *, const net_code_cache *,
+                                           net_frame_storage *, const xxemul_dotnet_value *, size_t, size_t);
+static unsigned net_accessor_steps(const net_code_cache *);
+static int net_eval_accessor(xxemul_dotnet_vm *, const net_code_cache *, const xxemul_dotnet_value *, xxemul_dotnet_value *);
+
 static uint32_t net_fast_steps(xxemul_dotnet_vm *vm, const xxemul_dotnet_method *method, const net_code_cache *cache, net_frame *frame, uint32_t pc,
                                xxemul_dotnet_value *returned, int *did_return)
 {
@@ -2415,10 +4386,18 @@ static uint32_t net_fast_steps(xxemul_dotnet_vm *vm, const xxemul_dotnet_method 
     uint64_t *shared = vm->config.shared_instruction_budget;
     uint64_t available, initial;
     const net_operation *previous = NULL;
+    net_frame_storage *call_storage = vm->depth < vm->config.max_call_depth ? net_frame_slot(vm, vm->depth) : NULL;
+    size_t call_bytes = vm->config.max_frame_bytes - vm->frame_bytes;
+    size_t call_stack = vm->config.max_stack_values - vm->stack_values;
     size_t count = frame->count;
     int has_eh = method->clause_count != 0;
     xxemul_dotnet_value *stack = frame->stack;
     const net_operation *operation = &cache->operations[cache->positions[pc]];
+    /* A batch ends when it enters another frame. Leaf calls can reuse this
+     * frame-budget check while they keep executing in the current batch. */
+    if (call_storage && call_storage->data) {
+        if (call_bytes > call_storage->capacity) call_bytes = call_storage->capacity;
+    } else call_storage = NULL;
     if (result->instructions >= vm->config.max_instructions) return pc;
     available = vm->config.max_instructions - result->instructions;
     if (shared && *shared < available) available = *shared;
@@ -2431,6 +4410,18 @@ static uint32_t net_fast_steps(xxemul_dotnet_vm *vm, const xxemul_dotnet_method 
         const net_operation *following = operation + 1;
         const net_operation *last = operation;
         switch (fast_opcode) {
+            case NET_FAST_I4_MUL_ADD_STORE: {
+                unsigned plan = (unsigned)operation->binding.method;
+                uint32_t product, sum;
+                if (available < 6 || frame->capacity - count < 2) goto done;
+                product = net_load_i4(frame, operation, plan & 7u) * net_load_i4(frame, operation + 1, plan >> 3);
+                sum = product + (uint32_t)operation[3].operand;
+                last = operation + 5;
+                frame->locals[(uint32_t)last->operand] = net_value(XXEMUL_DOTNET_VALUE_I4, sum);
+                following = last + 1;
+                available -= 5;
+                break;
+            }
             case NET_FAST_I4_ADD_STORE: {
                 unsigned plan = (unsigned)operation->binding.method;
                 uint32_t sum;
@@ -2477,6 +4468,98 @@ static uint32_t net_fast_steps(xxemul_dotnet_vm *vm, const xxemul_dotnet_method 
                     else stack[count++] = net_value(XXEMUL_DOTNET_VALUE_I4, value);
                 }
                 available -= length - 1;
+                break;
+            }
+            case NET_FAST_LOCAL_ARRAY_ELEMENT: {
+                xxemul_dotnet_value array;
+                if (available < 3 || frame->capacity - count < 2) goto done;
+                array = frame->locals[offset];
+                if (!net_fast_read_int_element(vm, &array, &frame->locals[(uint32_t)following->operand])) goto done;
+                stack[count++] = array;
+                last = operation + 2;
+                following = last + 1;
+                available -= 2;
+                break;
+            }
+            case NET_FAST_LOCAL_PAIR: {
+                const xxemul_dotnet_value *first = &frame->locals[offset], *second = &frame->locals[(uint32_t)following->operand];
+                if (available < 2 || frame->capacity - count < 2 ||
+                    first->kind == XXEMUL_DOTNET_VALUE_VOID || second->kind == XXEMUL_DOTNET_VALUE_VOID) goto done;
+                stack[count] = *first;
+                stack[count + 1] = *second;
+                count += 2;
+                last = following++;
+                --available;
+                break;
+            }
+            case NET_FAST_DIRECT_FRAME_CALL: case NET_FAST_VIRTUAL_FRAME_CALL: case NET_FAST_ACCESSOR_CALL: {
+                size_t target = operation->binding.method;
+                const xxemul_dotnet_method *called;
+                const net_code_cache *callee;
+                unsigned steps;
+                size_t argc, bytes;
+                int receiver_checked = 0;
+                const xxemul_dotnet_value *arguments;
+                if (fast_opcode == NET_FAST_VIRTUAL_FRAME_CALL) {
+                    size_t requested = target, signature_count = vm->program->methods[requested].signature.parameter_count + 1;
+                    const net_object *receiver;
+                    if (count < signature_count || stack[count - signature_count].kind != XXEMUL_DOTNET_VALUE_OBJECT) goto done;
+                    receiver = net_object_at(vm, stack[count - signature_count].bits);
+                    if (!receiver ||
+                        net_cached_relation(vm, receiver->type_id, vm->code_cache[requested].receiver_id) != 1) goto done;
+                    target = net_cached_virtual_target(net_virtual_binding_at(vm, requested, receiver->type_id), receiver->type_id, requested);
+                    if (target == SIZE_MAX || vm->code_cache[target].small_frame != signature_count + 1) goto done;
+                    if (target != requested && net_cached_relation(vm, receiver->type_id, vm->code_cache[target].receiver_id) != 1) goto done;
+                    receiver_checked = 1;
+                }
+                called = &vm->program->methods[target];
+                callee = &vm->code_cache[target];
+                steps = callee->leaf_access ? net_accessor_steps(callee) : callee->scalar_leaf ? callee->scalar_leaf->steps : 0;
+                argc = (size_t)callee->small_frame - 1;
+                bytes = callee->frame_bytes - 1;
+                if (available <= steps || count < argc || !call_storage || bytes > call_bytes || called->info.max_stack > call_stack) goto done;
+                arguments = stack + count - argc;
+                if (!net_small_frame_arguments(vm, called, callee, arguments, argc, receiver_checked)) goto done;
+                if (steps) {
+                    xxemul_dotnet_value value;
+                    if (callee->leaf_access ? !net_eval_accessor(vm, callee, arguments, &value)
+                                            : !net_eval_scalar_leaf(vm, callee->scalar_leaf, arguments, argc, &value)) goto done;
+                    count -= argc;
+                    if (value.kind != XXEMUL_DOTNET_VALUE_VOID) stack[count++] = value;
+                    available -= steps;
+                    break;
+                }
+                frame->location.pc = operation == cache->operations ? 0 : operation[-1].next;
+                frame->call_begin = count - argc;
+                frame->call_target = target;
+                frame->call_delegate = 0;
+                frame->call_receiver_id = 0;
+                (void)net_enter_small_frame(vm, target, called, callee, call_storage, arguments, argc, bytes);
+                vm->frame->callback_restore = vm->callback_caller;
+                vm->callback_caller = frame->location.method_index;
+                *did_return = 2;
+                --available;
+                previous = operation;
+                goto done;
+            }
+            case NET_FAST_STATIC_LEAF_CALL: {
+                size_t target = operation->binding.method, argc, bytes, i;
+                const net_code_cache *callee = &vm->code_cache[target];
+                const net_scalar_leaf *leaf = callee->scalar_leaf;
+                const xxemul_dotnet_value *arguments;
+                xxemul_dotnet_value value;
+                if (available <= leaf->steps || !call_storage) goto done;
+                argc = (size_t)callee->small_frame - 1;
+                if (count < argc || (!argc && count == frame->capacity)) goto done;
+                bytes = callee->frame_bytes - 1;
+                if (bytes > call_bytes || vm->program->methods[target].info.max_stack > call_stack) goto done;
+                arguments = stack + count - argc;
+                for (i = 0; i < argc; ++i)
+                    if (arguments[i].kind != XXEMUL_DOTNET_VALUE_I4 || arguments[i].bits > UINT32_MAX) goto done;
+                if (!net_eval_scalar_leaf(vm, leaf, arguments, argc, &value)) goto done;
+                count -= argc;
+                stack[count++] = value;
+                available -= leaf->steps;
                 break;
             }
             case NET_FAST_LOAD_SEQUENCE: {
@@ -2655,7 +4738,7 @@ static uint32_t net_fast_steps(xxemul_dotnet_vm *vm, const xxemul_dotnet_method 
                 --count;
                 break;
             case NET_FAST_CONVERT:
-                if (!count || !net_fast_convert_i4(opcode, &stack[count - 1])) goto done;
+                if (!count || !net_fast_convert(vm, opcode, &stack[count - 1])) goto done;
                 break;
             case NET_FAST_BRANCH: {
                 unsigned branch = net_branch_kind(opcode);
@@ -2687,6 +4770,7 @@ static uint32_t net_fast_steps(xxemul_dotnet_vm *vm, const xxemul_dotnet_method 
                 } else {
                     if (count != 1) goto done;
                     value = stack[0];
+                    if (vm->pointer_size == 4 && method->signature.return_type.element_type == 12) goto done;
                     if (!net_fast_coerce(vm, &method->signature.return_type, 0, &value)) goto done;
                 }
                 *returned = value;
@@ -2713,7 +4797,7 @@ static uint32_t net_fast_steps(xxemul_dotnet_vm *vm, const xxemul_dotnet_method 
                 if (transfer->exceptional || transfer->active_finally == SIZE_MAX) goto done;
                 active = &method->clauses[transfer->active_finally];
                 if (!net_inside(current_pc, active->handler_offset, active->handler_length)) goto done;
-                finalizer = cache->finalizer_count == 1 ? SIZE_MAX : net_next_finally(method, transfer);
+                finalizer = cache->finalizer_count == 1 ? SIZE_MAX : net_next_finally(method, frame, transfer);
                 if (finalizer == SIZE_MAX) {
                     next = transfer->target;
                     --frame->transfer_count;
@@ -2748,8 +4832,13 @@ static uint32_t net_fast_steps(xxemul_dotnet_vm *vm, const xxemul_dotnet_method 
                 if (!array || array->kind != 2 || base[1].bits >= array->length || !array->element_type.token) goto done;
                 at = (size_t)base[1].bits;
                 item = consumed == 3 ? base[2] : array->elements[at];
-                if (!net_fast_coerce(vm, &array->element_type, (uint16_t)array->element_type.token, &item)) goto done;
+                if (item.kind != XXEMUL_DOTNET_VALUE_OBJECT) goto done;
                 if (consumed == 3) {
+                    if (item.bits) {
+                        const net_object *object = net_object_at(vm, item.bits);
+                        if (!object || (array->element_type.element_type != 28 &&
+                            net_cached_relation(vm, object->type_id, (uint16_t)array->element_type.token) != 1)) goto done;
+                    }
                     array->elements[at] = item;
                     count -= 3;
                 } else {
@@ -2778,6 +4867,27 @@ static uint32_t net_fast_steps(xxemul_dotnet_vm *vm, const xxemul_dotnet_method 
                     *base = array->elements[at];
                     --count;
                 }
+                break;
+            }
+            case NET_FAST_I4_ARRAY_ADD: {
+                const net_operation *load = operation + 3;
+                xxemul_dotnet_value *base, value, *element;
+                net_object *array;
+                /* The element address stays within this sequence. A short
+                 * budget or any failed check uses the individual opcodes. */
+                if (available < 6 || count < 2 || count == frame->capacity) goto done;
+                base = stack + count - 2;
+                if (base[0].kind != XXEMUL_DOTNET_VALUE_OBJECT || base[1].kind != XXEMUL_DOTNET_VALUE_I4) goto done;
+                array = net_object_at(vm, base[0].bits);
+                if (!array || array->kind != 2 || base[1].bits >= array->length || (array->element_type.element_type & ~1u) != 8) goto done;
+                if (!net_fast_load_value(frame, load, (unsigned)(operand >> 48), &value) || value.kind != XXEMUL_DOTNET_VALUE_I4) goto done;
+                element = &array->elements[(size_t)base[1].bits];
+                if (element->kind != XXEMUL_DOTNET_VALUE_I4) goto done;
+                element->bits = (uint32_t)element->bits + (uint32_t)value.bits;
+                count -= 2;
+                available -= 5;
+                last = operation + 5;
+                following = last + 1;
                 break;
             }
             case NET_FAST_INT_ARRAY: {
@@ -2819,17 +4929,35 @@ done:
     return operation == cache->operations ? 0 : operation[-1].next;
 }
 
-static xxemul_status net_body(xxemul_dotnet_vm *vm, size_t method_index, net_frame *frame, xxemul_dotnet_value *result)
+/* Keep the dispatch loop active when a managed call changes frames. */
+static xxemul_status net_run_frames(xxemul_dotnet_vm *vm, net_frame *parent, xxemul_dotnet_value *output)
 {
-    const xxemul_dotnet_method *method = &vm->program->methods[method_index];
-    const net_code_cache *cache = &vm->code_cache[method_index];
-    int fast = cache->operations && !vm->debug && !vm->config.trace_callback;
-    uint32_t pc = 0;
+    net_frame *frame;
+    size_t method_index;
+    const xxemul_dotnet_method *method;
+    const net_code_cache *cache;
+    xxemul_dotnet_value frame_value = {0, XXEMUL_DOTNET_VALUE_VOID}, *result = &frame_value;
+    xxemul_status completed_status = XXEMUL_STATUS_OK;
+    int resuming = 0, fast;
+    uint32_t pc;
+#define NET_FRAME_RETURN(value)           \
+    do {                                 \
+        completed_status = (value);      \
+        goto frame_complete;             \
+    } while (0)
 #define NET_BODY_FAIL(...)              \
     do {                                \
         status = net_fail(__VA_ARGS__); \
         goto instruction_failed;        \
     } while (0)
+next_frame:
+    frame = vm->frame;
+    method_index = frame->location.method_index;
+    method = &vm->program->methods[method_index];
+    cache = &vm->code_cache[method_index];
+    fast = cache->operations && !cache->value_storage && !vm->debug && !vm->config.trace_callback && !frame->filter_clause;
+    pc = frame->location.pc;
+    if (!resuming) frame_value = net_value(XXEMUL_DOTNET_VALUE_VOID, 0);
     while (pc < method->info.code_size) {
         net_operation decoded;
         net_operation *operation = &decoded;
@@ -2839,12 +4967,27 @@ static xxemul_status net_body(xxemul_dotnet_vm *vm, size_t method_index, net_fra
         xxemul_dotnet_value a, b, value;
         size_t index;
         int answer, eh_transfer = 0;
-        if (fast) {
+        if (resuming) {
+            if (cache->operations) operation = &cache->operations[cache->positions[pc]];
+            else {
+                if (!net_decode_operation(method, pc, &decoded))
+                    NET_FRAME_RETURN(net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "invalid CIL call continuation"));
+                net_bind_operation(vm, method, operation);
+            }
+            next = sequential = operation->next;
+            status = net_finish_call(vm, frame, operation, completed_status, frame_value);
+            resuming = 0;
+            if (status == NET_FRAME_ENTERED) goto next_frame;
+            goto instruction_failed;
+        }
+        if (fast && !frame->constrained_token) {
             int returned = 0;
             pc = net_fast_steps(vm, method, cache, frame, pc, result, &returned);
-            if (returned) return XXEMUL_STATUS_OK;
+            if (returned == 2) goto next_frame;
+            if (returned) NET_FRAME_RETURN(XXEMUL_STATUS_OK);
             if (pc == method->info.code_size) break;
         }
+        if (vm->heap_bytes >= vm->collect_at && vm->heap_roots && vm->native_reentry_depth == 1) net_collect(vm);
         next = sequential = pc;
         vm->result->method_index = method_index;
         vm->result->pc = pc;
@@ -2859,7 +5002,7 @@ static xxemul_status net_body(xxemul_dotnet_vm *vm, size_t method_index, net_fra
         if (vm->debug) {
             frame->location.pc = pc;
             status = vm_step_pause(&vm->debug->control);
-            if (status != XXEMUL_STATUS_OK) return status;
+            if (status != XXEMUL_STATUS_OK) NET_FRAME_RETURN(status);
         }
         ++vm->result->instructions;
         if (vm->config.shared_instruction_budget) --*vm->config.shared_instruction_budget;
@@ -2872,6 +5015,7 @@ static xxemul_status net_body(xxemul_dotnet_vm *vm, size_t method_index, net_fra
         operand = operation->operand;
         token = (uint32_t)operand;
         next = sequential = operation->next;
+        if (frame->constrained_token && opcode != 0x6f) NET_BODY_FAIL(vm, XXEMUL_STATUS_DECODE_ERROR, "constrained. requires callvirt");
         /* Map the FE prefix next to the single-byte opcodes for dispatch. */
         switch (opcode >= 0xfe00 ? opcode - 0xfd00 : opcode) {
             case 0x00: {
@@ -2883,7 +5027,9 @@ static xxemul_status net_body(xxemul_dotnet_vm *vm, size_t method_index, net_fra
                 index = (size_t)operand;
                 if (index >= method->signature.parameter_count + (method->signature.has_this ? 1u : 0u))
                     NET_BODY_FAIL(vm, XXEMUL_STATUS_DECODE_ERROR, "argument index out of bounds");
-                status = net_push(vm, frame, frame->arguments[index]);
+                if (frame->arguments[index].kind == NET_VALUE_STRUCT && (!method->signature.has_this || index))
+                    status = net_load_slot(vm, frame, &method->signature.parameters[index - (method->signature.has_this ? 1u : 0u)], frame->arguments[index]);
+                else status = net_push(vm, frame, frame->arguments[index]);
                 break;
             }
             case 0x10: case 0x10b: {
@@ -2892,9 +5038,9 @@ static xxemul_status net_body(xxemul_dotnet_vm *vm, size_t method_index, net_fra
                     NET_BODY_FAIL(vm, XXEMUL_STATUS_DECODE_ERROR, "argument index out of bounds");
                 if ((status = net_pop(vm, frame, &value)) == XXEMUL_STATUS_OK) {
                     if (method->signature.has_this && !index) {
-                        xxemul_dotnet_type receiver = net_named_type(method->info.type_name);
+                        xxemul_dotnet_type receiver = net_named_type(vm, method->info.type_name);
                         status = net_coerce(vm, &receiver, value, &frame->arguments[index]);
-                    } else status = net_coerce(vm, &method->signature.parameters[index - (method->signature.has_this ? 1u : 0u)], value, &frame->arguments[index]);
+                    } else status = net_store_typed(vm, &method->signature.parameters[index - (method->signature.has_this ? 1u : 0u)], 0, value, &frame->arguments[index]);
                 }
                 break;
             }
@@ -2903,14 +5049,14 @@ static xxemul_status net_body(xxemul_dotnet_vm *vm, size_t method_index, net_fra
                 index = (size_t)operand;
                 if (index >= method->local_count) NET_BODY_FAIL(vm, XXEMUL_STATUS_DECODE_ERROR, "local index out of bounds");
                 if (frame->locals[index].kind == XXEMUL_DOTNET_VALUE_VOID) NET_BODY_FAIL(vm, XXEMUL_STATUS_DECODE_ERROR, "read of uninitialized local");
-                status = net_push(vm, frame, frame->locals[index]);
+                status = net_load_slot(vm, frame, &method->locals[index], frame->locals[index]);
                 break;
             }
             case 0x0a: case 0x0b: case 0x0c: case 0x0d: case 0x13:
             case 0x10e: {
                 index = (size_t)operand;
                 if (index >= method->local_count) NET_BODY_FAIL(vm, XXEMUL_STATUS_DECODE_ERROR, "local index out of bounds");
-                if ((status = net_pop(vm, frame, &value)) == XXEMUL_STATUS_OK) status = net_coerce_type(vm, &method->locals[index], (uint16_t)operation->binding.valid_token, value, &frame->locals[index]);
+                if ((status = net_pop(vm, frame, &value)) == XXEMUL_STATUS_OK) status = net_store_typed(vm, &method->locals[index], (uint16_t)operation->binding.valid_token, value, &frame->locals[index]);
                 break;
             }
             case 0x12: case 0x10d: { /* ldloca[.s]: managed pointer to a local slot */
@@ -2944,7 +5090,7 @@ static xxemul_status net_body(xxemul_dotnet_vm *vm, size_t method_index, net_fra
                     memcpy(&narrow, &bits, 4);
                     operand = net_double_bits(narrow);
                 }
-                status = net_push(vm, frame, net_value(XXEMUL_DOTNET_VALUE_F, operand));
+                status = net_push(vm, frame, net_value(opcode == 0x22 && vm->pointer_size == 8 ? NET_VALUE_F32 : XXEMUL_DOTNET_VALUE_F, operand));
                 break;
             }
             case 0x25: {
@@ -2957,8 +5103,10 @@ static xxemul_status net_body(xxemul_dotnet_vm *vm, size_t method_index, net_fra
                 break;
             case 0x28: case 0x6f: case 0x73:
                 status = net_call(vm, frame, operation);
+                if (status == NET_FRAME_ENTERED) goto next_frame;
                 break;
             case 0x2a: {
+                if (frame->filter_clause) NET_BODY_FAIL(vm, XXEMUL_STATUS_DECODE_ERROR, "ret inside exception filter");
                 for (index = 0; index < method->clause_count; ++index) {
                     const xxemul_dotnet_exception_clause *clause = &method->clauses[index];
                     if (net_inside(pc, clause->try_offset, clause->try_length) || net_inside(pc, clause->handler_offset, clause->handler_length))
@@ -2968,9 +5116,16 @@ static xxemul_status net_body(xxemul_dotnet_vm *vm, size_t method_index, net_fra
                 if (frame->count != expected) NET_BODY_FAIL(vm, XXEMUL_STATUS_DECODE_ERROR, "ret requires exactly %u evaluation stack values", (unsigned)expected);
                 if (!expected) {
                     *result = net_value(XXEMUL_DOTNET_VALUE_VOID, 0);
-                    return XXEMUL_STATUS_OK;
+                    NET_FRAME_RETURN(XXEMUL_STATUS_OK);
                 }
-                return net_coerce(vm, &method->signature.return_type, frame->stack[0], result);
+                if (vm->pointer_size == 4 && method->signature.return_type.element_type == 12 &&
+                    frame->stack[0].kind == XXEMUL_DOTNET_VALUE_F) {
+                    /* The x86 CLR can return the live x87 value. Coercion
+                     * still rounds actual storage and argument slots. */
+                    *result = frame->stack[0];
+                    NET_FRAME_RETURN(XXEMUL_STATUS_OK);
+                }
+                NET_FRAME_RETURN(net_coerce(vm, &method->signature.return_type, frame->stack[0], result));
             }
             case 0x2b: case 0x2c: case 0x2d: case 0x2e: case 0x2f:
             case 0x30: case 0x31: case 0x32: case 0x33: case 0x34:
@@ -3022,7 +5177,7 @@ static xxemul_status net_body(xxemul_dotnet_vm *vm, size_t method_index, net_fra
                     }
                     /* >= and <= invert the complementary comparison. For floating
                        operands invert unordered as well to preserve ordered branches. */
-                    if (invert && branch != 8 && a.kind == XXEMUL_DOTNET_VALUE_F) unsign = !unsign;
+                    if (invert && branch != 8 && net_floating(a.kind)) unsign = !unsign;
                     if ((status = net_compare(vm, a, b, relation, unsign, &answer)) != XXEMUL_STATUS_OK) goto instruction_failed;
                     if (invert) answer = !answer;
                 }
@@ -3063,7 +5218,7 @@ static xxemul_status net_body(xxemul_dotnet_vm *vm, size_t method_index, net_fra
             }
             case 0x65: case 0x66: {
                 if ((status = net_pop(vm, frame, &value)) != XXEMUL_STATUS_OK) goto instruction_failed;
-                if (value.kind == XXEMUL_DOTNET_VALUE_F && opcode == 0x65) value.bits = net_double_bits(-net_double(value.bits));
+                if (net_floating(value.kind) && opcode == 0x65) value.bits = net_double_bits(-net_double(value.bits));
                 else if (net_integer(value)) value.bits = (opcode == 0x65 ? UINT64_C(0) - value.bits : ~value.bits) & net_mask(net_width(vm, value));
                 else NET_BODY_FAIL(vm, XXEMUL_STATUS_DECODE_ERROR, "invalid unary numeric operand");
                 status = net_push(vm, frame, value);
@@ -3096,16 +5251,17 @@ static xxemul_status net_body(xxemul_dotnet_vm *vm, size_t method_index, net_fra
                     size_t bytes, i;
                     const char *text = xxemul_dotnet_user_string(vm->program, token, &bytes);
                     if (!text) NET_BODY_FAIL(vm, XXEMUL_STATUS_INVALID_IMAGE, "invalid user string token 0x%08x", token);
-                    /* The first use must still pick the oldest equal string,
-                     * including strings created by a host callback. */
+                    /* Keep the same interned object across decoded and
+                     * traced execution, even when heap slots are reused. */
                     for (i = 0; i < vm->object_count; ++i) {
                         net_object *object = vm->objects[i];
-                        if (object->kind == 1 && object->length == bytes && !memcmp(object->string, text, bytes)) {
-                            reference = (uint32_t)i + 1;
-                            break;
+                        if (object && object->kind == 1 && object->length == bytes && !memcmp(object->string, text, bytes)) {
+                            if (!reference || object->literal) reference = (uint32_t)i + 1;
+                            if (object->literal) break;
                         }
                     }
-                    if (!reference && (status = xxemul_dotnet_vm_new_string(vm, text, bytes, &reference)) != XXEMUL_STATUS_OK) return net_allocation_failure(vm, status);
+                    if (!reference && (status = xxemul_dotnet_vm_new_string(vm, text, bytes, &reference)) != XXEMUL_STATUS_OK) NET_FRAME_RETURN(net_allocation_failure(vm, status));
+                    vm->objects[reference - 1]->literal = 1;
                     operation->binding.string_reference = reference;
                 }
                 status = net_push(vm, frame, net_value(XXEMUL_DOTNET_VALUE_OBJECT, reference));
@@ -3132,7 +5288,7 @@ static xxemul_status net_body(xxemul_dotnet_vm *vm, size_t method_index, net_fra
                 status = net_push(vm, frame, value);
                 break;
             }
-            case 0x7b: case 0x7d: case 0x7e: case 0x80:
+            case 0x7b: case 0x7c: case 0x7d: case 0x7e: case 0x7f: case 0x80:
                 status = net_field(vm, frame, operation);
                 break;
             case 0x8d: {
@@ -3144,8 +5300,13 @@ static xxemul_status net_body(xxemul_dotnet_vm *vm, size_t method_index, net_fra
                     status = net_managed_fail(vm, "System.OverflowException");
                     goto instruction_failed;
                 }
+                if (vm->heap_roots && vm->native_reentry_depth == 1 &&
+                    value.bits > (vm->config.max_heap_bytes - vm->heap_bytes) / sizeof(xxemul_dotnet_value))
+                    net_collect(vm);
                 status = xxemul_dotnet_vm_new_array(vm, name, (size_t)value.bits, &reference);
-                if (status != XXEMUL_STATUS_OK) return net_allocation_failure(vm, status);
+                if (status == XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION)
+                    NET_BODY_FAIL(vm, status, "unsupported array element type %s", name);
+                if (status != XXEMUL_STATUS_OK) NET_FRAME_RETURN(net_allocation_failure(vm, status));
                 status = net_push(vm, frame, net_value(XXEMUL_DOTNET_VALUE_OBJECT, reference));
                 break;
             }
@@ -3153,11 +5314,11 @@ static xxemul_status net_body(xxemul_dotnet_vm *vm, size_t method_index, net_fra
                 net_object *array;
                 if ((status = net_pop(vm, frame, &value)) != XXEMUL_STATUS_OK || (status = net_require_object(vm, value, &array)) != XXEMUL_STATUS_OK)
                     goto instruction_failed;
-                if (array->kind != 2) NET_BODY_FAIL(vm, XXEMUL_STATUS_DECODE_ERROR, "ldlen requires vector");
+                if (!net_is_array(array)) NET_BODY_FAIL(vm, XXEMUL_STATUS_DECODE_ERROR, "ldlen requires an array");
                 status = net_push(vm, frame, net_value(XXEMUL_DOTNET_VALUE_NATIVE, array->length));
                 break;
             }
-            case 0x90: case 0x91: case 0x92: case 0x93: case 0x94:
+            case 0x8f: case 0x90: case 0x91: case 0x92: case 0x93: case 0x94:
             case 0x95: case 0x96: case 0x97: case 0x98: case 0x99:
             case 0x9a: case 0x9b: case 0x9c: case 0x9d: case 0x9e:
             case 0x9f: case 0xa0: case 0xa1: case 0xa2: case 0xa3:
@@ -3177,6 +5338,12 @@ static xxemul_status net_body(xxemul_dotnet_vm *vm, size_t method_index, net_fra
                 }
                 break;
             }
+            case 0x111:
+                if (!frame->filter_clause || !net_in_filter(&method->clauses[frame->filter_clause - 1], pc) ||
+                    frame->count != 1 || frame->stack[0].kind != XXEMUL_DOTNET_VALUE_I4)
+                    NET_BODY_FAIL(vm, XXEMUL_STATUS_DECODE_ERROR, "endfilter requires one int32 inside an active filter");
+                *result = frame->stack[0];
+                NET_FRAME_RETURN(XXEMUL_STATUS_OK);
             case 0xdc: {
                 eh_transfer = 1;
                 if (!frame->transfer_count || frame->count) NET_BODY_FAIL(vm, XXEMUL_STATUS_DECODE_ERROR, "endfinally requires an active handler and empty stack");
@@ -3186,7 +5353,7 @@ static xxemul_status net_body(xxemul_dotnet_vm *vm, size_t method_index, net_fra
                         NET_BODY_FAIL(vm, XXEMUL_STATUS_DECODE_ERROR, "endfinally outside its active handler");
                 }
                 status = net_continue_transfer(vm, method, frame, &next);
-                if (status != XXEMUL_STATUS_OK) return status; /* Already searched this frame. */
+                if (status != XXEMUL_STATUS_OK) NET_FRAME_RETURN(status); /* Already searched this frame. */
                 break;
             }
             case 0x7a: {
@@ -3199,12 +5366,13 @@ static xxemul_status net_body(xxemul_dotnet_vm *vm, size_t method_index, net_fra
                 size_t caught = SIZE_MAX;
                 for (index = 0; index < method->clause_count; ++index) {
                     const xxemul_dotnet_exception_clause *clause = &method->clauses[index];
-                    if (!clause->flags && frame->caught[index] && net_inside(pc, clause->handler_offset, clause->handler_length) &&
+                    if (clause->flags <= 1 && frame->caught[index] && net_inside(pc, clause->handler_offset, clause->handler_length) &&
                         (caught == SIZE_MAX || clause->handler_length < method->clauses[caught].handler_length))
                         caught = index;
                 }
                 if (caught == SIZE_MAX) NET_BODY_FAIL(vm, XXEMUL_STATUS_DECODE_ERROR, "rethrow outside a catch handler");
                 vm->exception_reference = frame->caught[caught];
+                vm->exception_path = (net_exception_path){0};
                 status = net_fail(vm, XXEMUL_STATUS_ADDRESS_FAULT, "managed exception rethrow");
                 break;
             }
@@ -3213,25 +5381,56 @@ static xxemul_status net_body(xxemul_dotnet_vm *vm, size_t method_index, net_fra
                 status = net_push(vm, frame, net_value(XXEMUL_DOTNET_VALUE_NATIVE, token));
                 break;
             }
+            case 0x107: {
+                net_object *object;
+                size_t target = operation->binding.method;
+                if (target == SIZE_MAX) NET_BODY_FAIL(vm, XXEMUL_STATUS_INVALID_IMAGE, "invalid ldvirtftn token");
+                if ((status = net_pop(vm, frame, &value)) != XXEMUL_STATUS_OK ||
+                    (status = net_require_object(vm, value, &object)) != XXEMUL_STATUS_OK) break;
+                if (!vm->program->methods[target].signature.has_this)
+                    NET_BODY_FAIL(vm, XXEMUL_STATUS_DECODE_ERROR, "ldvirtftn requires an instance method");
+                status = net_require_assignable(vm, object, vm->program->methods[target].info.type_name, 0);
+                if (status == XXEMUL_STATUS_OK) status = net_virtual_call_target(vm, object, target, &target);
+                if (status == XXEMUL_STATUS_OK) status = net_push(vm, frame, net_value(XXEMUL_DOTNET_VALUE_NATIVE, vm->program->methods[target].info.token));
+                break;
+            }
             case 0xd0: {
                 if (!operation->binding.valid_token) NET_BODY_FAIL(vm, XXEMUL_STATUS_INVALID_IMAGE, "invalid ldtoken metadata handle");
                 status = net_push(vm, frame, net_value(XXEMUL_DOTNET_VALUE_NATIVE, token));
                 break;
             }
-            case 0x8c: case 0xa5: {
+            case 0x70: case 0x71: case 0x81: case 0x115:
+                status = net_typed_indirect(vm, frame, opcode, operation->binding.type_name);
+                break;
+            case 0x116:
+                if (!operation->binding.type_name) NET_BODY_FAIL(vm, XXEMUL_STATUS_INVALID_IMAGE, "invalid constrained. type token");
+                frame->constrained_token = token;
+                break;
+            case 0x79: case 0x8c: case 0xa5: {
                 const char *name = operation->binding.type_name;
                 xxemul_dotnet_type type;
                 net_object *object;
                 if (!name) NET_BODY_FAIL(vm, XXEMUL_STATUS_INVALID_IMAGE, "invalid boxing type token");
-                type = net_named_type(name);
+                type = net_named_type(vm, name);
                 if ((status = net_pop(vm, frame, &value)) != XXEMUL_STATUS_OK) goto instruction_failed;
+                if (!type.supported) NET_BODY_FAIL(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "unsupported boxing type %s", name);
                 if (net_type_kind(&type) == XXEMUL_DOTNET_VALUE_OBJECT) {
-                    status = net_coerce(vm, &type, value, &a);
-                    if (status == XXEMUL_STATUS_OK) status = net_push(vm, frame, a);
+                    if (opcode == 0x79 || value.kind != XXEMUL_DOTNET_VALUE_OBJECT)
+                        NET_BODY_FAIL(vm, XXEMUL_STATUS_DECODE_ERROR, "invalid reference boxing operand");
+                    if (opcode == 0xa5 && value.bits) {
+                        if ((status = net_require_object(vm, value, &object)) != XXEMUL_STATUS_OK) break;
+                        answer = net_object_assignable(vm, object, name, (uint16_t)(operation->operand >> 32));
+                        if (answer < 0) NET_BODY_FAIL(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "unknown cast relationship: %s -> %s", object->type_name, name);
+                        if (!answer) {
+                            status = net_managed_fail(vm, "System.InvalidCastException");
+                            break;
+                        }
+                    }
+                    status = net_push(vm, frame, value);
                 } else if (opcode == 0x8c) {
                     uint32_t reference;
                     if ((status = net_coerce(vm, &type, value, &a)) != XXEMUL_STATUS_OK) goto instruction_failed;
-                    if ((status = net_add_object(vm, name, 3, &reference)) != XXEMUL_STATUS_OK) return net_allocation_failure(vm, status);
+                    if ((status = net_add_object(vm, name, 3, &reference)) != XXEMUL_STATUS_OK) NET_FRAME_RETURN(net_allocation_failure(vm, status));
                     vm->objects[reference - 1]->boxed = a;
                     status = net_push(vm, frame, net_value(XXEMUL_DOTNET_VALUE_OBJECT, reference));
                 } else {
@@ -3240,13 +5439,16 @@ static xxemul_status net_body(xxemul_dotnet_vm *vm, size_t method_index, net_fra
                         status = net_managed_fail(vm, "System.InvalidCastException");
                         goto instruction_failed;
                     }
-                    status = net_push(vm, frame, object->boxed);
+                    if (opcode == 0x79) {
+                        status = net_address_box(vm, object, &value);
+                        if (status == XXEMUL_STATUS_OK) status = net_push(vm, frame, value);
+                    } else status = net_load_slot(vm, frame, &type, object->boxed);
                 }
                 break;
             }
             case 0xc3: {
                 if ((status = net_pop(vm, frame, &value)) != XXEMUL_STATUS_OK) goto instruction_failed;
-                if (value.kind != XXEMUL_DOTNET_VALUE_F) NET_BODY_FAIL(vm, XXEMUL_STATUS_DECODE_ERROR, "ckfinite requires floating operand");
+                if (!net_floating(value.kind)) NET_BODY_FAIL(vm, XXEMUL_STATUS_DECODE_ERROR, "ckfinite requires floating operand");
                 if (!isfinite(net_double(value.bits))) {
                     status = net_managed_fail(vm, "System.ArithmeticException");
                     goto instruction_failed;
@@ -3260,21 +5462,45 @@ static xxemul_status net_body(xxemul_dotnet_vm *vm, size_t method_index, net_fra
         }
     instruction_failed:
         if (status != XXEMUL_STATUS_OK) {
-            if (!vm->exception_reference || !method->clause_count) return status;
+            if (!vm->exception_reference || !method->clause_count) NET_FRAME_RETURN(status);
             eh_transfer = 1;
             status = net_dispatch_exception(vm, method, frame, pc, &next);
-            if (status != XXEMUL_STATUS_OK) return status;
+            if (status != XXEMUL_STATUS_OK) NET_FRAME_RETURN(status);
         }
         if (!eh_transfer && method->clause_count && (next != sequential || next == method->info.code_size || (cache->boundaries[next] & NET_REGION_CHANGE)) &&
-            (status = net_eh_fallthrough(vm, method, pc, next, frame->count)) != XXEMUL_STATUS_OK) return status;
+            (status = net_eh_fallthrough(vm, method, pc, next, frame->count)) != XXEMUL_STATUS_OK) NET_FRAME_RETURN(status);
         /* Branch legality depends on the stack only when entering a try.
          * A checked nonempty edge is also valid with an empty stack. */
         if (status == XXEMUL_STATUS_OK && !eh_transfer && method->clause_count && next != sequential && opcode >= 0x2b && opcode <= 0x44)
             operation->binding.method = frame->count ? 2 : 1;
         pc = next;
     }
-    return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "method falls off the end without ret");
+    NET_FRAME_RETURN(net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "method falls off the end without ret"));
+frame_complete:
+    {
+        net_frame_storage *storage = net_frame_slot(vm, --vm->depth);
+        vm->frame_bytes -= frame->bytes;
+        vm->stack_values -= frame->capacity;
+        vm->callback_caller = frame->callback_restore;
+        vm->frame = frame->caller;
+        if (frame->allocation != storage->data) free(frame->allocation);
+    }
+    if (vm->frame != parent) {
+        resuming = 1;
+        goto next_frame;
+    }
+    if (completed_status == XXEMUL_STATUS_OK) *output = frame_value;
+    return completed_status;
+#undef NET_FRAME_RETURN
 #undef NET_BODY_FAIL
+}
+
+static net_frame_storage *net_acquire_frame_slot(xxemul_dotnet_vm *vm)
+{
+    size_t index = vm->depth / NET_FRAME_PAGE_SIZE;
+    if (vm->depth < NET_INLINE_FRAMES) return &vm->inline_frames[vm->depth];
+    if (!vm->frame_pages[index]) vm->frame_pages[index] = calloc(NET_FRAME_PAGE_SIZE, sizeof(net_frame_storage));
+    return net_frame_slot(vm, vm->depth);
 }
 
 static void *net_acquire_frame(xxemul_dotnet_vm *vm, net_frame_storage *storage, size_t bytes)
@@ -3329,8 +5555,8 @@ static void net_cache_scalar_leaf(xxemul_dotnet_vm *vm, const xxemul_dotnet_meth
 {
     net_scalar_leaf leaf = {0};
     uint8_t stack[NET_SCALAR_REGISTERS];
-    unsigned next_register = 2, depth = 0, i;
-    if (!callee->operations || method->signature.has_this || method->local_count || !method->signature.return_type.supported ||
+    unsigned next_register = arguments > 2 ? (unsigned)arguments : 2, depth = 0, i;
+    if (!callee->operations || method->local_count || !method->signature.return_type.supported ||
         (method->signature.return_type.element_type & ~1u) != 8 || sizeof(leaf) > NET_DECODED_LIMIT - vm->decoded_bytes)
         return;
     for (i = 0; i < UINT8_MAX; ++i) {
@@ -3351,6 +5577,18 @@ static void net_cache_scalar_leaf(xxemul_dotnet_vm *vm, const xxemul_dotnet_meth
         if ((opcode >= 0x02 && opcode <= 0x05) || opcode == 0x0e || opcode == 0xfe09) {
             if (operation->operand >= arguments) return;
             slot = (unsigned)operation->operand;
+            if (slot == 0 && method->signature.has_this) {
+                net_operation *field = callee->operations + i + 1;
+                if (leaf.field || operation->next >= method->info.code_size || net_opcode(field) != 0x7b ||
+                    next_register == NET_SCALAR_REGISTERS) return;
+                net_bind_operation(vm, method, field);
+                if (!field->binding.field || !field->binding.field->type.supported ||
+                    (field->binding.field->type.element_type & ~1u) != 8) return;
+                slot = next_register++;
+                leaf.field = field;
+                leaf.field_register = (uint8_t)slot;
+                ++i;
+            }
         } else if (opcode >= 0x15 && opcode <= 0x20) {
             if (next_register == NET_SCALAR_REGISTERS) return;
             slot = next_register++;
@@ -3373,20 +5611,28 @@ static void net_cache_scalar_leaf(xxemul_dotnet_vm *vm, const xxemul_dotnet_meth
 static void net_cache_small_frame(xxemul_dotnet_vm *vm, const xxemul_dotnet_method *method, net_code_cache *callee, size_t count)
 {
     size_t i;
+    unsigned references = 0;
     if (callee->small_frame || callee->intrinsic != 1 || method->clause_count || count > 3 || method->local_count > 2 ||
         method->signature.parameter_count > 2 || vm->debug || vm->config.trace_callback) return;
-    for (i = 0; i < method->signature.parameter_count; ++i)
-        if ((method->signature.parameters[i].element_type & ~1u) != 8) return;
+    for (i = 0; i < method->signature.parameter_count; ++i) {
+        const xxemul_dotnet_type *parameter = &method->signature.parameters[i];
+        if ((parameter->element_type & ~1u) == 8) continue;
+        if (net_type_kind(parameter) != XXEMUL_DOTNET_VALUE_OBJECT || !callee->parameters[i]) return;
+        references |= 1u << i;
+    }
     for (i = 0; i < method->local_count; ++i)
         if ((method->locals[i].element_type & ~1u) != 8) return;
-    if (!method->signature.has_this && !callee->is_initializer) {
+    if ((!method->signature.has_this && !callee->is_initializer) || callee->is_constructor) {
         size_t owner = net_initializer_owner(vm->program, method->owner_token);
         /* Success while a type initializer is running is provisional. */
         if (owner != SIZE_MAX && vm->class_states[owner] != 2) return;
     }
     callee->initial_local_kind = method->info.init_locals ? XXEMUL_DOTNET_VALUE_I4 : XXEMUL_DOTNET_VALUE_VOID;
-    callee->leaf_access = (uint8_t)net_classify_leaf_access(method, callee->operations);
-    if (!callee->leaf_access) net_cache_scalar_leaf(vm, method, callee, count);
+    callee->reference_parameters = (uint8_t)references;
+    if (!references) {
+        callee->leaf_access = (uint8_t)net_classify_leaf_access(method, callee->operations);
+        if (!callee->leaf_access) net_cache_scalar_leaf(vm, method, callee, count);
+    }
     callee->small_frame = (uint8_t)(count + 1);
 }
 
@@ -3404,6 +5650,19 @@ static int net_small_frame_arguments(xxemul_dotnet_vm *vm, const xxemul_dotnet_m
             if (!object || net_cached_relation(vm, object->type_id, callee->receiver_id) != 1) return 0;
         }
         ++i;
+    }
+    if (callee->reference_parameters) {
+        size_t parameter = 0;
+        for (; i < count; ++i, ++parameter) {
+            if (callee->reference_parameters & (1u << parameter)) {
+                const net_object *object;
+                if (arguments[i].kind != XXEMUL_DOTNET_VALUE_OBJECT) return 0;
+                if (!arguments[i].bits) continue;
+                object = net_object_at(vm, arguments[i].bits);
+                if (!object || net_cached_relation(vm, object->type_id, callee->parameters[parameter]) != 1) return 0;
+            } else if (arguments[i].kind != XXEMUL_DOTNET_VALUE_I4 || arguments[i].bits > UINT32_MAX) return 0;
+        }
+        return 1;
     }
     for (; i < count; ++i)
         if (arguments[i].kind != XXEMUL_DOTNET_VALUE_I4 || arguments[i].bits > UINT32_MAX) return 0;
@@ -3424,37 +5683,30 @@ static void net_charge_leaf(xxemul_dotnet_vm *vm, const net_code_cache *callee, 
     if (vm->config.shared_instruction_budget) *vm->config.shared_instruction_budget -= steps;
 }
 
-/* The decoded registers represent only Int32 values. Each destination
- * follows its sources, and the operations have no exceptional cases. */
 static int net_execute_scalar_leaf(xxemul_dotnet_vm *vm, const net_code_cache *callee, const xxemul_dotnet_value *arguments,
                                    size_t argument_count, xxemul_dotnet_value *result)
 {
     const net_scalar_leaf *leaf = callee->scalar_leaf;
-    uint32_t registers[NET_SCALAR_REGISTERS];
-    unsigned i;
-    if (!net_leaf_fits(vm, leaf->steps)) return 0;
-    memcpy(registers, leaf->registers, sizeof(registers));
-    for (i = 0; i < argument_count; ++i) registers[i] = (uint32_t)arguments[i].bits;
-    for (i = 0; i < leaf->count; ++i) {
-        const net_scalar_operation *binary = &leaf->operations[i];
-        if (!net_binary_i4(binary->opcode, registers[binary->left], registers[binary->right], &registers[binary->destination]))
-            return 0;
-    }
-    *result = net_value(XXEMUL_DOTNET_VALUE_I4, registers[leaf->result]);
+    if (!net_leaf_fits(vm, leaf->steps) || !net_eval_scalar_leaf(vm, leaf, arguments, argument_count, result)) return 0;
     net_charge_leaf(vm, callee, leaf->steps);
     return 1;
 }
 
 /* A warm accessor can skip the frame only if its complete body fits the
  * remaining budget and its sole read or write can use the checked cache. */
-static int net_execute_leaf_access(xxemul_dotnet_vm *vm, const net_code_cache *callee, const xxemul_dotnet_value *arguments,
-                                   xxemul_dotnet_value *result)
+static unsigned net_accessor_steps(const net_code_cache *callee)
 {
     unsigned kind = callee->leaf_access;
-    unsigned steps = kind == NET_LEAF_FIELD_READ ? 3u : kind == NET_LEAF_FIELD_WRITE ? 4u : kind == NET_LEAF_ELEMENT_READ ? 5u : 6u;
+    return kind == NET_LEAF_FIELD_READ ? 3u : kind == NET_LEAF_FIELD_WRITE ? 4u : kind == NET_LEAF_ELEMENT_READ ? 5u : 6u;
+}
+
+static int net_eval_accessor(xxemul_dotnet_vm *vm, const net_code_cache *callee, const xxemul_dotnet_value *arguments,
+                             xxemul_dotnet_value *result)
+{
+    unsigned kind = callee->leaf_access;
     xxemul_dotnet_value value = arguments[0];
     const net_operation *field = callee->operations + (kind == NET_LEAF_FIELD_WRITE ? 2 : 1);
-    if (!field->binding.field || !(uint16_t)(field->operand >> 32) || !net_leaf_fits(vm, steps)) return 0;
+    if (!field->binding.field || !(uint16_t)(field->operand >> 32)) return 0;
     if (kind == NET_LEAF_FIELD_WRITE) {
         xxemul_dotnet_value pair[2] = {value, arguments[1]};
         if (!net_fast_field(vm, field, pair, 1)) return 0;
@@ -3476,59 +5728,55 @@ static int net_execute_leaf_access(xxemul_dotnet_vm *vm, const net_code_cache *c
         }
     }
     *result = value;
+    return 1;
+}
+
+static int net_execute_leaf_access(xxemul_dotnet_vm *vm, const net_code_cache *callee, const xxemul_dotnet_value *arguments,
+                                   xxemul_dotnet_value *result)
+{
+    unsigned steps = net_accessor_steps(callee);
+    if (!net_leaf_fits(vm, steps) || !net_eval_accessor(vm, callee, arguments, result)) return 0;
     net_charge_leaf(vm, callee, steps);
     return 1;
 }
 
-static xxemul_status net_execute_small_frame(xxemul_dotnet_vm *vm, size_t index, const xxemul_dotnet_method *method,
-                                             const net_code_cache *callee, xxemul_dotnet_value *data,
-                                             const xxemul_dotnet_value *arguments, size_t count, size_t bytes,
-                                             xxemul_dotnet_value *result)
+static xxemul_status net_enter_small_frame(xxemul_dotnet_vm *vm, size_t index, const xxemul_dotnet_method *method,
+                                           const net_code_cache *callee, net_frame_storage *storage,
+                                           const xxemul_dotnet_value *arguments, size_t count, size_t bytes)
 {
-    net_frame frame = {
-        .caller = vm->frame, .location = {.method_index = index, .argument_count = count, .local_count = method->local_count},
-        .arguments = data, .locals = data + count, .stack = data + count + method->local_count, .capacity = method->info.max_stack
-    };
-    xxemul_status status;
+    xxemul_dotnet_value *data = storage->data;
+    net_frame *frame = &storage->frame;
     size_t i;
+    frame->caller = vm->frame;
+    frame->location = (xxemul_dotnet_frame){.method_index = index, .argument_count = count, .local_count = method->local_count};
+    frame->arguments = data;
+    frame->locals = data + count;
+    frame->stack = frame->locals + method->local_count;
+    frame->allocation = data;
+    frame->capacity = method->info.max_stack;
+    frame->bytes = bytes;
+    frame->count = frame->transfer_count = frame->call_argument_bytes = frame->filter_clause = 0;
+    frame->call_new_object = frame->call_list_reference = 0;
+    frame->constrained_token = 0;
     if (count) memcpy(data, arguments, count * sizeof(*data));
     for (i = 0; i < method->local_count; ++i)
-        frame.locals[i] = net_value((xxemul_dotnet_value_kind)callee->initial_local_kind, 0);
+        frame->locals[i] = net_value((xxemul_dotnet_value_kind)callee->initial_local_kind, 0);
     ++vm->depth;
     vm->frame_bytes += bytes;
-    vm->stack_values += frame.capacity;
-    vm->frame = &frame;
-    status = net_body(vm, index, &frame, result);
-    vm->frame = frame.caller;
-    vm->stack_values -= frame.capacity;
-    vm->frame_bytes -= bytes;
-    --vm->depth;
-    return status;
+    vm->stack_values += frame->capacity;
+    vm->frame = frame;
+    return NET_FRAME_ENTERED;
 }
 
-static xxemul_status net_execute_call(xxemul_dotnet_vm *vm, size_t index, const xxemul_dotnet_value *arguments,
-                                      size_t argument_count, xxemul_dotnet_value *result, int receiver_checked)
+static xxemul_status net_enter_full_frame(xxemul_dotnet_vm *vm, size_t index, const xxemul_dotnet_value *arguments,
+                                            size_t argument_count, xxemul_dotnet_value *result, int receiver_checked)
 {
     const xxemul_dotnet_method *method = &vm->program->methods[index];
     net_code_cache *callee = &vm->code_cache[index];
-    net_frame frame = {0};
+    net_frame *frame;
     net_frame_storage *storage;
     size_t count, bytes, i;
     xxemul_status status;
-    vm->result->method_index = index;
-    vm->result->pc = 0;
-    if (vm->depth >= vm->config.max_call_depth) return net_fail(vm, XXEMUL_STATUS_LIMIT_REACHED, "CIL call depth limit reached");
-    if (callee->small_frame) {
-        bytes = callee->frame_bytes - 1;
-        storage = &vm->frames[vm->depth];
-        if (storage->data && bytes <= storage->capacity && bytes <= vm->config.max_frame_bytes - vm->frame_bytes &&
-            method->info.max_stack <= vm->config.max_stack_values - vm->stack_values &&
-            net_small_frame_arguments(vm, method, callee, arguments, argument_count, receiver_checked)) {
-            if (callee->leaf_access && net_execute_leaf_access(vm, callee, arguments, result)) return XXEMUL_STATUS_OK;
-            if (callee->scalar_leaf && net_execute_scalar_leaf(vm, callee, arguments, argument_count, result)) return XXEMUL_STATUS_OK;
-            return net_execute_small_frame(vm, index, method, callee, storage->data, arguments, argument_count, bytes, result);
-        }
-    }
     if (!callee->signature_checked) {
         if (!method->signature.supported || method->signature.generic || method->signature.vararg || method->signature.explicit_this)
             return net_fail(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "unsupported method signature: %s", method->info.selector);
@@ -3541,27 +5789,55 @@ static xxemul_status net_execute_call(xxemul_dotnet_vm *vm, size_t index, const 
             if (net_type_kind(type) == XXEMUL_DOTNET_VALUE_OBJECT && type->name)
                 callee->parameters[i] = net_stable_type_id(vm, type->name);
         }
+        for (i = 0; i < method->signature.parameter_count; ++i)
+            if (method->signature.parameters[i].element_type == 17) callee->value_storage = 1;
+        for (i = 0; i < method->local_count; ++i)
+            if (method->locals[i].element_type == 17) callee->value_storage = 1;
+        if (method->signature.return_type.element_type == 17) callee->value_storage = 1;
         callee->is_initializer = (uint8_t)(!method->signature.has_this && method->info.name && !strcmp(method->info.name, ".cctor"));
+        callee->is_constructor = (uint8_t)(method->signature.has_this && method->info.name && !strcmp(method->info.name, ".ctor"));
         callee->signature_checked = 1;
     }
     count = method->signature.parameter_count + (method->signature.has_this ? 1u : 0u);
     if (argument_count != count)
         return net_fail(vm, XXEMUL_STATUS_INVALID_ARGUMENT, "method expects %u arguments, received %u", (unsigned)count, (unsigned)argument_count);
     if (method->signature.has_this && !receiver_checked) {
-        net_object *object;
-        if ((status = net_require_object(vm, arguments[0], &object)) != XXEMUL_STATUS_OK) return status;
-        if (!callee->receiver_id) callee->receiver_id = net_stable_type_id(vm, method->info.type_name);
-        if ((status = net_require_assignable(vm, object, method->info.type_name, callee->receiver_id)) != XXEMUL_STATUS_OK) return status;
+        const xxemul_dotnet_class *owner = net_method_owner(vm, index);
+        if (owner && owner->is_value_type) {
+            const xxemul_dotnet_type *receiver;
+            if (!net_managed_slot(vm, arguments[0], &receiver) || net_type_kind(receiver) != NET_VALUE_STRUCT || strcmp(receiver->name, owner->name))
+                return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "value type method requires a %s address", owner->name);
+        } else {
+            net_object *object;
+            if ((status = net_require_object(vm, arguments[0], &object)) != XXEMUL_STATUS_OK) return status;
+            if (!callee->receiver_id) callee->receiver_id = net_stable_type_id(vm, method->info.type_name);
+            if ((status = net_require_assignable(vm, object, method->info.type_name, callee->receiver_id)) != XXEMUL_STATUS_OK) return status;
+        }
     }
     if (!callee->intrinsic)
         callee->intrinsic = (uint8_t)(vm->config.intrinsic_callback &&
             (!vm->intrinsic_filter || vm->intrinsic_filter(vm->config.intrinsic_context, &method->info)) ? 2 : 1);
     if (callee->intrinsic == 2) {
+        xxemul_dotnet_value scratch[8], *copy = NULL;
+        const xxemul_dotnet_value *passed = arguments;
         int handled = 0;
+        for (i = 0; i < count; ++i) {
+            if (arguments[i].kind == NET_VALUE_F32) {
+                if (count > (vm->config.max_frame_bytes - vm->frame_bytes) / sizeof(*copy))
+                    return net_frame_limit(vm, "intrinsic argument buffer exceeds frame budget");
+                copy = count <= sizeof(scratch) / sizeof(*scratch) ? scratch : malloc(count * sizeof(*copy));
+                if (!copy) return net_allocation_failure(vm, XXEMUL_STATUS_OUT_OF_MEMORY);
+                memcpy(copy, arguments, count * sizeof(*copy));
+                for (; i < count; ++i) copy[i].kind = net_public_kind(copy[i].kind);
+                passed = copy;
+                break;
+            }
+        }
         *result = net_value(XXEMUL_DOTNET_VALUE_VOID, 0);
         ++vm->depth; /* Native intrinsics cannot bypass the shared reentry cap. */
-        status = vm->config.intrinsic_callback(vm->config.intrinsic_context, vm, &method->info, arguments, count, result, &handled);
+        status = vm->config.intrinsic_callback(vm->config.intrinsic_context, vm, &method->info, passed, count, result, &handled);
         --vm->depth;
+        if (copy && copy != scratch) free(copy);
         if (handled) {
             if (vm->exception_reference && status == XXEMUL_STATUS_OK) status = XXEMUL_STATUS_ADDRESS_FAULT;
             if (status != XXEMUL_STATUS_OK) return net_fail(vm, status, "intrinsic method failed: %s", method->info.selector);
@@ -3580,47 +5856,51 @@ static xxemul_status net_execute_call(xxemul_dotnet_vm *vm, size_t index, const 
         if (method->info.has_exception_handlers && !method->clause_count) return net_fail(vm, XXEMUL_STATUS_INVALID_IMAGE, "exception metadata is missing");
         if (count > SIZE_MAX - method->local_count || count + method->local_count > SIZE_MAX - method->info.max_stack ||
             count + method->local_count + method->info.max_stack > SIZE_MAX / sizeof(xxemul_dotnet_value))
-            return net_fail(vm, XXEMUL_STATUS_LIMIT_REACHED, "CIL frame size overflow");
+            return net_frame_limit(vm, "CIL frame size overflow");
         bytes = (count + method->local_count + method->info.max_stack) * sizeof(xxemul_dotnet_value);
         if (method->clause_count) {
             size_t extra;
             if (method->clause_count == SIZE_MAX || method->clause_count + 1 > SIZE_MAX / sizeof(net_transfer))
-                return net_fail(vm, XXEMUL_STATUS_LIMIT_REACHED, "exception frame size overflow");
+                return net_frame_limit(vm, "exception frame size overflow");
             extra = (method->clause_count + 1) * sizeof(net_transfer);
             if (method->clause_count > (SIZE_MAX - extra) / sizeof(uint32_t) || bytes > SIZE_MAX - extra - method->clause_count * sizeof(uint32_t))
-                return net_fail(vm, XXEMUL_STATUS_LIMIT_REACHED, "exception frame size overflow");
+                return net_frame_limit(vm, "exception frame size overflow");
             bytes += extra + method->clause_count * sizeof(uint32_t);
         }
         if (bytes != SIZE_MAX) callee->frame_bytes = bytes + 1;
     }
-    if (bytes > vm->config.max_frame_bytes - vm->frame_bytes) return net_fail(vm, XXEMUL_STATUS_LIMIT_REACHED, "CIL frame byte limit reached");
-    if (method->info.max_stack > vm->config.max_stack_values - vm->stack_values) return net_fail(vm, XXEMUL_STATUS_LIMIT_REACHED, "CIL stack slot limit reached");
-    storage = &vm->frames[vm->depth];
-    frame.arguments = (xxemul_dotnet_value *)net_acquire_frame(vm, storage, bytes ? bytes : 1);
-    if (!frame.arguments) return net_allocation_failure(vm, XXEMUL_STATUS_OUT_OF_MEMORY);
-    frame.locals = frame.arguments + count;
-    frame.stack = frame.locals + method->local_count;
-    frame.capacity = method->info.max_stack;
+    if (bytes > vm->config.max_frame_bytes - vm->frame_bytes) return net_frame_limit(vm, "CIL frame byte limit reached");
+    if (method->info.max_stack > vm->config.max_stack_values - vm->stack_values) return net_frame_limit(vm, "CIL stack slot limit reached");
+    storage = net_acquire_frame_slot(vm);
+    if (!storage) return net_allocation_failure(vm, XXEMUL_STATUS_OUT_OF_MEMORY);
+    frame = &storage->frame;
+    *frame = (net_frame){0};
+    frame->arguments = (xxemul_dotnet_value *)net_acquire_frame(vm, storage, bytes ? bytes : 1);
+    if (!frame->arguments) return net_allocation_failure(vm, XXEMUL_STATUS_OUT_OF_MEMORY);
+    frame->allocation = frame->arguments;
+    frame->locals = frame->arguments + count;
+    frame->stack = frame->locals + method->local_count;
+    frame->capacity = method->info.max_stack;
     if (method->clause_count) {
-        frame.transfers = (net_transfer *)(frame.stack + method->info.max_stack);
-        frame.transfer_capacity = method->clause_count + 1;
-        frame.caught = (uint32_t *)(frame.transfers + frame.transfer_capacity);
-        memset(frame.caught, 0, method->clause_count * sizeof(*frame.caught));
+        frame->transfers = (net_transfer *)(frame->stack + method->info.max_stack);
+        frame->transfer_capacity = method->clause_count + 1;
+        frame->caught = (uint32_t *)(frame->transfers + frame->transfer_capacity);
+        memset(frame->caught, 0, method->clause_count * sizeof(*frame->caught));
     }
     vm->frame_bytes += bytes;
-    vm->stack_values += frame.capacity;
+    vm->stack_values += frame->capacity;
     ++vm->depth;
-    if (method->signature.has_this) frame.arguments[0] = arguments[0];
+    if (method->signature.has_this) frame->arguments[0] = arguments[0];
     status = XXEMUL_STATUS_OK;
     for (i = 0; i < method->signature.parameter_count; ++i) {
         size_t offset = i + (method->signature.has_this ? 1u : 0u);
         const xxemul_dotnet_type *type = &method->signature.parameters[i];
         xxemul_dotnet_value input = arguments[offset];
         if (input.kind == XXEMUL_DOTNET_VALUE_I4 && type->supported && (type->element_type == 8 || type->element_type == 9)) {
-            frame.arguments[offset] = net_value(XXEMUL_DOTNET_VALUE_I4, (uint32_t)input.bits);
+            frame->arguments[offset] = net_value(XXEMUL_DOTNET_VALUE_I4, (uint32_t)input.bits);
         } else {
             uint16_t id = i < sizeof(callee->parameters) / sizeof(*callee->parameters) ? callee->parameters[i] : 0;
-            status = net_coerce_type(vm, type, id, input, &frame.arguments[offset]);
+            status = net_coerce_type(vm, type, id, input, &frame->arguments[offset]);
         }
         if (status != XXEMUL_STATUS_OK) break;
     }
@@ -3630,9 +5910,10 @@ static xxemul_status net_execute_call(xxemul_dotnet_vm *vm, size_t index, const 
                 status = net_fail(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "unsupported local type %s", method->locals[i].name);
                 break;
             }
-            frame.locals[i] = net_value(method->info.init_locals ? net_type_kind(&method->locals[i]) : XXEMUL_DOTNET_VALUE_VOID, 0);
+            frame->locals[i] = net_value(method->info.init_locals ? net_storage_kind(vm, &method->locals[i]) : XXEMUL_DOTNET_VALUE_VOID, 0);
         }
-    if (status == XXEMUL_STATUS_OK && !method->signature.has_this && !callee->is_initializer) status = net_initialize(vm, method->owner_token);
+    if (status == XXEMUL_STATUS_OK && ((!method->signature.has_this && !callee->is_initializer) || callee->is_constructor))
+        status = net_initialize(vm, method->owner_token, 0);
     if (status == XXEMUL_STATUS_OK) {
         if (method->local_reference && !method->info.is_defined) {
             status = net_fail(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "unresolved local method reference: %s", method->info.selector);
@@ -3641,7 +5922,8 @@ static xxemul_status net_execute_call(xxemul_dotnet_vm *vm, size_t index, const 
                 status = net_fail(vm, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "external method requires callback: %s", method->info.selector);
             else {
                 *result = net_value(XXEMUL_DOTNET_VALUE_VOID, 0);
-                status = vm->config.external_callback(vm->config.external_context, vm, &method->info, frame.arguments, count, result);
+                for (i = 0; i < count; ++i) frame->arguments[i].kind = net_public_kind(frame->arguments[i].kind);
+                status = vm->config.external_callback(vm->config.external_context, vm, &method->info, frame->arguments, count, result);
                 if (vm->exception_reference && status == XXEMUL_STATUS_OK) status = XXEMUL_STATUS_ADDRESS_FAULT;
                 if (status != XXEMUL_STATUS_OK) status = net_fail(vm, status, "external callback failed: %s", method->info.selector);
                 else {
@@ -3649,29 +5931,131 @@ static xxemul_status net_execute_call(xxemul_dotnet_vm *vm, size_t index, const 
                     status = net_coerce(vm, &method->signature.return_type, returned, result);
                 }
             }
-        } else if ((callee->boundaries && callee->status == XXEMUL_STATUS_OK) || (status = net_prepare_code(vm, index)) == XXEMUL_STATUS_OK) {
+        } else if (((callee->boundaries && callee->status == XXEMUL_STATUS_OK) || (status = net_prepare_code(vm, index)) == XXEMUL_STATUS_OK) &&
+                   (callee->entry_checked || (status = net_entry_initializers(vm, method, callee)) == XXEMUL_STATUS_OK)) {
             net_cache_small_frame(vm, method, callee, count);
-            frame.caller = vm->frame;
-            frame.location.method_index = index;
-            frame.location.argument_count = count;
-            frame.location.local_count = method->local_count;
-            vm->frame = &frame;
-            status = net_body(vm, index, &frame, result);
-            vm->frame = frame.caller;
+            frame->caller = vm->frame;
+            frame->location.method_index = index;
+            frame->location.argument_count = count;
+            frame->location.local_count = method->local_count;
+            frame->bytes = bytes;
+            vm->frame = frame;
+            return NET_FRAME_ENTERED;
         }
     }
     --vm->depth;
     vm->frame_bytes -= bytes;
-    vm->stack_values -= frame.capacity;
-    if (frame.arguments != storage->data) free(frame.arguments);
+    vm->stack_values -= frame->capacity;
+    if (frame->allocation != storage->data) free(frame->allocation);
     return status;
 }
+
+static xxemul_status net_enter_call(xxemul_dotnet_vm *vm, size_t index, const xxemul_dotnet_value *arguments,
+                                     size_t argument_count, xxemul_dotnet_value *result, int receiver_checked)
+{
+    const net_code_cache *callee = &vm->code_cache[index];
+    vm->result->method_index = index;
+    vm->result->pc = 0;
+    if (vm->depth >= vm->config.max_call_depth) return net_frame_limit(vm, "CIL call depth limit reached");
+    if (callee->small_frame) {
+        const xxemul_dotnet_method *method = &vm->program->methods[index];
+        net_frame_storage *storage = net_frame_slot(vm, vm->depth);
+        size_t bytes = callee->frame_bytes - 1;
+        if (storage && storage->data && bytes <= storage->capacity && bytes <= vm->config.max_frame_bytes - vm->frame_bytes &&
+            method->info.max_stack <= vm->config.max_stack_values - vm->stack_values &&
+            net_small_frame_arguments(vm, method, callee, arguments, argument_count, receiver_checked)) {
+            if (callee->leaf_access && net_execute_leaf_access(vm, callee, arguments, result)) return XXEMUL_STATUS_OK;
+            if (callee->scalar_leaf && net_execute_scalar_leaf(vm, callee, arguments, argument_count, result)) return XXEMUL_STATUS_OK;
+            return net_enter_small_frame(vm, index, method, callee, storage, arguments, argument_count, bytes);
+        }
+    }
+    return net_enter_full_frame(vm, index, arguments, argument_count, result, receiver_checked);
+}
+static xxemul_status net_run_filter(xxemul_dotnet_vm *vm, net_frame *searched, size_t clause, int *matched)
+{
+    const xxemul_dotnet_method *method = &vm->program->methods[searched->location.method_index];
+    net_frame *parent = vm->frame, *boundary = vm->exception_boundary, *frame;
+    net_frame_storage *storage;
+    xxemul_dotnet_result saved = *vm->result;
+    xxemul_dotnet_value outcome, *data;
+    xxemul_status status;
+    uint32_t exception = vm->exception_reference;
+
+    /* The filter executes with the original locals and arguments, and an
+     * independent evaluation stack. Suspended frames stay live for byrefs. */
+    net_clear_exception_result(vm);
+    if (vm->native_reentry_depth >= NET_NATIVE_REENTRY_LIMIT || vm->depth >= vm->config.max_call_depth ||
+        searched->bytes > vm->config.max_frame_bytes - vm->frame_bytes ||
+        searched->capacity > vm->config.max_stack_values - vm->stack_values)
+        return net_frame_limit(vm, "exception filter exceeds frame budget");
+    if (!searched->capacity) return net_fail(vm, XXEMUL_STATUS_INVALID_IMAGE, "exception filter has an empty stack allocation");
+    storage = net_acquire_frame_slot(vm);
+    if (!storage) return net_allocation_failure(vm, XXEMUL_STATUS_OUT_OF_MEMORY);
+    data = net_acquire_frame(vm, storage, searched->bytes);
+    if (!data) return net_allocation_failure(vm, XXEMUL_STATUS_OUT_OF_MEMORY);
+    frame = &storage->frame;
+    *frame = (net_frame){
+        .caller = parent, .location = searched->location, .arguments = searched->arguments, .locals = searched->locals,
+        .allocation = data, .stack = data, .count = 1, .capacity = searched->capacity, .bytes = searched->bytes,
+        .callback_restore = vm->callback_caller, .filter_clause = clause + 1,
+        .transfer_capacity = method->clause_count + 1
+    };
+    frame->location.pc = method->clauses[clause].class_token_or_filter_offset;
+    frame->stack[0] = net_value(XXEMUL_DOTNET_VALUE_OBJECT, exception);
+    frame->transfers = (net_transfer *)(frame->stack + frame->capacity);
+    frame->caught = (uint32_t *)(frame->transfers + frame->transfer_capacity);
+    memset(frame->caught, 0, method->clause_count * sizeof(*frame->caught));
+    vm->exception_boundary = parent;
+    vm->frame = frame;
+    vm->frame_bytes += frame->bytes;
+    vm->stack_values += frame->capacity;
+    ++vm->depth;
+    ++vm->native_reentry_depth;
+    status = net_run_frames(vm, parent, &outcome);
+    --vm->native_reentry_depth;
+    vm->exception_boundary = boundary;
+    if (status != XXEMUL_STATUS_OK &&
+        (status != XXEMUL_STATUS_ADDRESS_FAULT || !vm->exception_reference)) {
+        vm->exception_reference = 0;
+        return status;
+    }
+    *matched = status == XXEMUL_STATUS_OK && outcome.bits == 1;
+    saved.instructions = vm->result->instructions;
+    *vm->result = saved;
+    vm->exception_reference = exception;
+    vm->exception_path = (net_exception_path){0};
+    return XXEMUL_STATUS_OK;
+}
+
+/* Managed calls suspend their caller's evaluation stack in a stable frame.
+ * Native providers and synchronous class initialization can reenter this
+ * driver under a separate bound. They see exceptions at their own boundary. */
+static xxemul_status net_execute_call(xxemul_dotnet_vm *vm, size_t index, const xxemul_dotnet_value *arguments,
+                                     size_t argument_count, xxemul_dotnet_value *result, int receiver_checked)
+{
+    net_frame *parent = vm->frame, *boundary = vm->exception_boundary;
+    size_t callback_caller = vm->callback_caller;
+    xxemul_status status;
+    if (vm->native_reentry_depth >= NET_NATIVE_REENTRY_LIMIT) return net_frame_limit(vm, "CIL native reentry limit reached");
+    ++vm->native_reentry_depth;
+    vm->exception_boundary = parent;
+    status = net_enter_call(vm, index, arguments, argument_count, result, receiver_checked);
+    if (status == NET_FRAME_ENTERED) {
+        vm->frame->callback_restore = callback_caller;
+        status = net_run_frames(vm, parent, result);
+    }
+    vm->exception_boundary = boundary;
+    if (vm->exception_reference) vm->exception_path = (net_exception_path){0};
+    --vm->native_reentry_depth;
+    return status;
+}
+
 static xxemul_status net_initialize_module(xxemul_dotnet_vm *vm)
 {
     /* ECMA-335's global module type is TypeDef 1. Some old synthetic test
      * assemblies omit it; do not mistake their ordinary first type for it. */
     if (vm->program->type_def_count && vm->program->types[0].token == UINT32_C(0x02000001) && !strcmp(vm->program->types[0].name, "<Module>"))
-        return net_initialize(vm, UINT32_C(0x02000001));
+        return net_initialize(vm, UINT32_C(0x02000001), 1);
     return XXEMUL_STATUS_OK;
 }
 static int net_is_module_initializer(const xxemul_dotnet_vm *vm, size_t index)
@@ -3710,6 +6094,7 @@ xxemul_status xxemul_dotnet_vm_invoke_nested(xxemul_dotnet_vm *vm, size_t method
     *result = *outer;
     result->instructions = outer->instructions - before;
     result->status = status;
+    value.kind = net_public_kind(value.kind);
     result->value = value;
     if (status == XXEMUL_STATUS_OK) {
         outer->method_index = parent_method;
@@ -3732,6 +6117,8 @@ xxemul_status xxemul_dotnet_vm_invoke(xxemul_dotnet_vm *vm, size_t method_index,
     }
     vm->running = 1;
     vm->exception_reference = 0;
+    vm->limit_exit_code = 0;
+    vm->exception_path = (net_exception_path){0};
     vm->callback_caller = SIZE_MAX;
     vm->result = result;
     if (argument_count != vm->program->methods[method_index].signature.parameter_count + (vm->program->methods[method_index].signature.has_this ? 1u : 0u))
@@ -3749,6 +6136,7 @@ xxemul_status xxemul_dotnet_vm_invoke(xxemul_dotnet_vm *vm, size_t method_index,
         }
         (void)snprintf(result->diagnostic, sizeof(result->diagnostic), "unhandled managed exception: %s", exception ? exception->type_name : "invalid exception object");
     }
+    result->value.kind = net_public_kind(result->value.kind);
     result->status = status;
     vm->result = NULL;
     vm->running = 0;
@@ -3895,6 +6283,7 @@ int xxemul_dotnet_debug_read(const xxemul_dotnet_debug *debug, size_t depth, xxe
     const xxemul_dotnet_value *source = net_debug_slot(net_debug_frame(debug, depth), slot, index);
     if (!source || !value) return 0;
     *value = *source;
+    value->kind = net_public_kind(value->kind);
     if (value->kind == XXEMUL_DOTNET_VALUE_BYREF) value->bits = 0;
     return 1;
 }
@@ -3904,13 +6293,17 @@ xxemul_status xxemul_dotnet_debug_write(xxemul_dotnet_debug *debug, xxemul_dotne
     net_frame *frame = net_debug_frame(debug, 0);
     xxemul_dotnet_value *destination = net_debug_slot(frame, slot, index);
     const xxemul_dotnet_method *method;
-    if (!destination || destination->kind != value.kind) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!destination || net_public_kind(destination->kind) != value.kind) return XXEMUL_STATUS_INVALID_ARGUMENT;
     if (!net_integer(value) && value.kind != XXEMUL_DOTNET_VALUE_F) return XXEMUL_STATUS_INVALID_ARGUMENT;
     if (net_width(debug->vm, value) == 32 && value.bits > UINT32_MAX) return XXEMUL_STATUS_INVALID_ARGUMENT;
     method = &debug->vm->program->methods[frame->location.method_index];
     if (slot == XXEMUL_DOTNET_LOCAL) return net_coerce(debug->vm, &method->locals[index], value, destination);
     if (slot == XXEMUL_DOTNET_ARGUMENT)
         return net_coerce(debug->vm, &method->signature.parameters[index - (size_t)method->signature.has_this], value, destination);
+    if (destination->kind == NET_VALUE_F32) {
+        value.kind = NET_VALUE_F32;
+        value.bits = net_double_bits(net_round_single(net_double(value.bits)));
+    }
     *destination = value;
     return XXEMUL_STATUS_OK;
 }

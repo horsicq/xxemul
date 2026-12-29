@@ -53,6 +53,7 @@ enum win16_api {
     API_DDE, API_DESKTOP_WINDOW, API_LOAD_CURSOR, API_DESTROY_CURSOR, API_STOCK_OBJECT, API_SYSTEM_COLOR,
     API_CREATE_SOLID_BRUSH, API_CREATE_BRUSH_INDIRECT, API_SET_CURSOR,
     API_WINDOWS_DIRECTORY, API_SYSTEM_DIRECTORY, API_TEMP_DRIVE, API_TEMP_FILE_NAME,
+    API_KEYBOARD_TYPE, API_KEYBOARD_CODE_PAGE,
     API_TICK_COUNT, API_ANSI_TO_OEM, API_OEM_TO_ANSI, API_ANSI_TO_OEM_BUFFER, API_OEM_TO_ANSI_BUFFER,
     API_IS_DBCS_LEAD_BYTE, API_WIN_EXEC,
     API_SHELL_EXECUTE,
@@ -357,6 +358,8 @@ static const win16_api_entry known_apis[] = {
     {"DDEML", "DdeFreeStringHandle", 22, 8, API_DDE},
     {"DDEML", "DdeQueryString", 23, 18, API_DDE},
     {"DDEML", "DdeNameService", 27, 14, API_DDE},
+    {"KEYBOARD", "GetKeyboardType", 130, 2, API_KEYBOARD_TYPE},
+    {"KEYBOARD", "GetKBCodePage", 132, 0, API_KEYBOARD_CODE_PAGE},
     {"KEYBOARD", "AnsiToOemBuff", 134, 10, API_ANSI_TO_OEM_BUFFER},
     {"KEYBOARD", "OemToAnsiBuff", 135, 10, API_OEM_TO_ANSI_BUFFER},
     {"GDI", "SetBkColor", 1, 6, API_GDI_DC},
@@ -3630,6 +3633,12 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
             if (status != XXEMUL_STATUS_OK) return status;
             break;
         }
+        case API_KEYBOARD_TYPE: { /* an enhanced 101-key keyboard with 12 function keys */
+            uint16_t kind = win16_u16(args);
+            result = kind == 0u ? 4u : kind == 2u ? 12u : 0u;
+            break;
+        }
+        case API_KEYBOARD_CODE_PAGE: result = 437u; break;
         case API_TICK_COUNT: result = win16_tick_count(process); large = 1; break;
         case API_SET_TIMER:
             result = win16_set_timer(process, win16_u16(args + 8u), win16_u16(args + 6u),
@@ -3686,7 +3695,12 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
             if (status != XXEMUL_STATUS_OK || callback || process->callback_active) return status;
             break;
         }
-        case API_UPDATE_WINDOW: result = win16_gdi_update_window(process, win16_u16(args)); break;
+        case API_UPDATE_WINDOW: {
+            int callback = 0;
+            xxemul_status status = win16_update_window(process, win16_u16(args), &result, &callback);
+            if (status != XXEMUL_STATUS_OK || callback) return status;
+            break;
+        }
         case API_INVALIDATE_RECT: {
             xxemul_status status = win16_invalidate_rect(process, win16_u16(args + 6u), win16_u32(args + 2u),
                                                         win16_u16(args) != 0u);
@@ -3821,12 +3835,16 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
         }
         case API_MOVE_WINDOW: case API_SET_WINDOW_POS: {
             uint16_t handle = win16_u16(args + (api->api == API_MOVE_WINDOW ? 10u : 12u));
-            uint16_t flags = api->api == API_SET_WINDOW_POS ? win16_u16(args) : 0u;
+            /* MoveWindow without a repaint is SWP_NOREDRAW. */
+            uint16_t flags = api->api == API_SET_WINDOW_POS ? win16_u16(args) : win16_u16(args) ? 0u : 8u;
             if (!process->window_handle || handle != process->window_handle) {
                 result = win16_resource_window_move(process, handle, flags, (int16_t)win16_u16(args + 8u),
                     (int16_t)win16_u16(args + 6u), (int16_t)win16_u16(args + 4u), (int16_t)win16_u16(args + 2u));
                 break;
             }
+            int repaint = (!(flags & 1u) && (process->window_width != (int16_t)win16_u16(args + 4u) ||
+                                             process->window_height != (int16_t)win16_u16(args + 2u))) ||
+                          ((flags & 0x0040u) && !process->window_visible);
             if (!(flags & 1u)) {
                 process->window_width = (int16_t)win16_u16(args + 4u);
                 process->window_height = (int16_t)win16_u16(args + 2u);
@@ -3838,6 +3856,7 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
             if (flags & 0x0040u) process->window_style |= WIN16_WS_VISIBLE;
             if (flags & 0x0080u) process->window_style &= ~(uint32_t)WIN16_WS_VISIBLE;
             if (flags & 0x00c0u) process->window_visible = (process->window_style & WIN16_WS_VISIBLE) != 0u;
+            if (repaint && !(flags & 8u)) (void)win16_invalidate_rect(process, handle, 0u, 1);
             result = 1u;
             break;
         }
@@ -3960,8 +3979,10 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
         case API_GET_WINDOW_DC: result = win16_get_window_dc(process, win16_u16(args)); break;
         case API_RELEASE_DC: result = win16_release_dc(process, win16_u16(args + 2u), win16_u16(args)); break;
         case API_PAINT_WINDOW: {
-            xxemul_status status = win16_paint_window(process, win16_u16(args + 4u), win16_u32(args), api->ordinal == 39u, &result);
-            if (status != XXEMUL_STATUS_OK) return status;
+            int callback = 0;
+            xxemul_status status = win16_paint_window(process, win16_u16(args + 4u), win16_u32(args), api->ordinal == 39u,
+                                                      &result, &callback);
+            if (status != XXEMUL_STATUS_OK || callback) return status;
             break;
         }
         case API_GDI_DC: {
@@ -4091,6 +4112,8 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
             /* A pending serial receive delivers WM_COMMNOTIFY, ahead of timers. */
             int comm = queued == WIN16_MESSAGE_NONE && win16_receive_comm(process, &filter, 0, &message);
             if (comm) queued = WIN16_MESSAGE_READY;
+            int paint = queued == WIN16_MESSAGE_NONE && win16_receive_paint(process, &filter, 0, tick, &message);
+            if (paint) queued = WIN16_MESSAGE_READY;
             int timer = queued == WIN16_MESSAGE_NONE;
             if (timer) {
                 if (!peeking && process->child_schedule == WIN16_PARENT_RUNNING) {
@@ -4107,7 +4130,9 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
             uint8_t *target = pointer_at(process, win16_u32(filter_args + 6u), WIN16_MSG16_SIZE, 1);
             if (!target) return XXEMUL_STATUS_ADDRESS_FAULT;
             if (remove) {
+                if (!paint && queued != WIN16_MESSAGE_NONE) win16_repeat_paints(process);
                 if (comm) (void)win16_receive_comm(process, &filter, 1, &message);
+                else if (paint) (void)win16_receive_paint(process, &filter, 1, tick, &message);
                 else if (timer) (void)win16_receive_timer(process, &filter, 0, 1, &message);
                 else (void)win16_messages_receive(process, &filter, 1, tick, &message);
             }

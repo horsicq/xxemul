@@ -407,6 +407,7 @@ static xxemul_status win_dll_exit(xxemul_windows *process, uint32_t code, xxemul
 {
     win_dll_frame *frame;
     size_t i;
+    win_fls_discard_crt(process, 1);
     if (win_fls_current(process)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     if (!process->fls_process_exiting) {
         /* ExitProcess ends the other threads before the calling thread's

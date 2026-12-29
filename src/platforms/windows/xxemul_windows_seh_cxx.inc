@@ -160,6 +160,11 @@ static xxemul_status win_seh_cxx_local(xxemul_windows *process, win_seh_frame *f
         if (!win_store(process, state->registration + 8u, 4u, entry[0])) return XXEMUL_STATUS_ADDRESS_FAULT;
         if (entry[1]) return win_seh_cxx_funclet(process, frame, entry[1], WIN_SEH_CALL_CXX_ACTION, NULL, 0u);
     }
+    if (frame->longjmp_buffer && state->registration == frame->target_frame) {
+        uint8_t jump[WIN_JUMP_DATA];
+        status = win_longjmp_read(process, frame->longjmp_buffer, jump);
+        return status == XXEMUL_STATUS_OK ? win_longjmp_commit(process, frame, jump) : status;
+    }
     if (!state->catching) return win_seh_cxx_disposition(process, frame, 1u);
     /* The catch funclet runs on the handler's stack with the function's frame
      * pointer; the function's own registration is the chain head, so a throw
@@ -349,10 +354,43 @@ static int win_seh_cxx_api(xxemul_windows *process, const char *name, xxemul_sta
     win_seh_cxx_state *state;
     uint32_t stack[5], function[5], flags = 0u, try_index, catch_index;
     uint64_t level;
-    if (emulator->arch == XXEMUL_ARCH_ARM && win_equal(name, "__CxxFrameHandler4")) return win_seh_cxx_arm_api(process, 1, status);
+    if (win_equal(name, "__CxxLongjmpUnwind") && emulator->arch == XXEMUL_ARCH_X86 &&
+        win_word_size(emulator) == 4u && process->seh_depth) {
+        frame = &process->seh_frames[process->seh_depth - 1u];
+        if (frame->call_kind != WIN_SEH_CALL_LONGJMP) return 0;
+        /* _setjmp3 recorded the target C++ state and FuncInfo in the
+         * jump buffer. Run the same local cleanups as the frame handler. */
+        uint32_t metadata[3];
+        uint64_t info, target;
+        if (!win_load(process, frame->longjmp_buffer + WIN_JUMP_DATA, 4u, &info) ||
+            !win_load(process, frame->longjmp_buffer + WIN_JUMP_TRY_LEVEL, 4u, &target) ||
+            !win_seh_cxx_words(process, info, metadata, 3u)) {
+            *status = XXEMUL_STATUS_ADDRESS_FAULT;
+            return 1;
+        }
+        const uint32_t magic = metadata[0] & UINT32_C(0x1fffffff);
+        if (magic < UINT32_C(0x19930520) || magic > UINT32_C(0x19930522) || metadata[1] > WIN_CXX_MAX_ENTRIES) {
+            *status = XXEMUL_STATUS_INVALID_IMAGE;
+            return 1;
+        }
+        state = &frame->cxx;
+        memset(state, 0, sizeof(*state));
+        state->registration = frame->target_frame;
+        state->frame_pointer = state->registration + 12u;
+        state->target_state = (int32_t)target;
+        state->max_state = (int32_t)metadata[1];
+        state->unwind_map = metadata[2];
+        state->active = 1u;
+        *status = win_seh_cxx_local(process, frame);
+        return 1;
+    }
+    if (win_equal(name, "__CxxFrameHandler4")) {
+        if (emulator->arch == XXEMUL_ARCH_ARM) return win_seh_cxx_arm_api(process, 1, status);
+        return emulator->arch == XXEMUL_ARCH_X86 && win_word_size(emulator) == 8u && win_seh_cxx64_api(process, 1, status);
+    }
     if (!win_equal(name, "__CxxFrameHandler3") && !win_equal(name, "__CxxFrameHandler2") && !win_equal(name, "__CxxFrameHandler")) return 0;
     if (emulator->arch == XXEMUL_ARCH_ARM) return win_seh_cxx_arm_api(process, 0, status);
-    if (emulator->arch == XXEMUL_ARCH_X86 && win_word_size(emulator) == 8u) return win_seh_cxx64_api(process, status);
+    if (emulator->arch == XXEMUL_ARCH_X86 && win_word_size(emulator) == 8u) return win_seh_cxx64_api(process, 0, status);
     if (emulator->arch != XXEMUL_ARCH_X86 || win_word_size(emulator) != 4u || !process->seh_depth) return 0;
     frame = &process->seh_frames[process->seh_depth - 1u];
     /* cdecl (record, registration, context, dispatcher); EAX = FuncInfo. */
@@ -380,7 +418,7 @@ static int win_seh_cxx_api(xxemul_windows *process, const char *name, xxemul_sta
     }
     /* Functions compiled without asynchronous EH ignore foreign exceptions,
      * in the search pass and in the unwind pass alike. */
-    if (!state->is_cxx && (flags & 1u)) {
+    if (!state->is_cxx && !frame->longjmp_buffer && (flags & 1u)) {
         *status = win_seh_cxx_disposition(process, frame, 1u);
         return 1;
     }
