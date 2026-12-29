@@ -15,6 +15,8 @@ typedef int64_t mips_fast_signed;
 #define MIPS_FAST_LE XXEMUL_MODE_MIPS64
 #define MIPS_FAST_BE XXEMUL_MODE_MIPS64_BE
 #define MIPS_FAST_ISA CDISASM_MIPS_DECODE_FLAG_ISA_64R2
+#define MIPS_FAST_SECTION_LE ".m64le"
+#define MIPS_FAST_SECTION_BE ".m64be"
 #define MIPS_FAST_ROR_WORD m64_ror_word
 #define MIPS_FAST_COP1 m64_fp_cop1
 #define MIPS_FAST_MADD m64_fp_multiply_add
@@ -29,6 +31,8 @@ typedef int32_t mips_fast_signed;
 #define MIPS_FAST_LE XXEMUL_MODE_MIPS32_LE
 #define MIPS_FAST_BE XXEMUL_MODE_MIPS32_BE
 #define MIPS_FAST_ISA CDISASM_MIPS_DECODE_FLAG_ISA_32R2
+#define MIPS_FAST_SECTION_LE ".m32le"
+#define MIPS_FAST_SECTION_BE ".m32be"
 #define MIPS_FAST_ROR_WORD mips_ror
 #define MIPS_FAST_COP1 mips_fp_cop1
 #define MIPS_FAST_MADD mips_fp_multiply_add
@@ -79,7 +83,7 @@ static uint8_t *mips_fast_lookup(xxemul_linux_process *process, xxemul_linux_fas
     return range->data + (size_t)(address - range->low);
 }
 
-static inline uint8_t *mips_fast_data(xxemul_linux_process *process, xxemul_linux_fast_memory *memory,
+static XXEMUL_ALWAYS_INLINE uint8_t *mips_fast_data(xxemul_linux_process *process, xxemul_linux_fast_memory *memory,
                                      uint64_t address, unsigned size, int writing)
 {
     const unsigned offset = (unsigned)address & 4095u;
@@ -91,18 +95,16 @@ static inline uint8_t *mips_fast_data(xxemul_linux_process *process, xxemul_linu
     return mips_fast_lookup(process, memory, address, size, writing);
 }
 
+static inline uint32_t mips_fast_swap_word(uint32_t value)
+{
+    return value << 24u | (value & 0x0000ff00u) << 8u | (value & 0x00ff0000u) >> 8u | value >> 24u;
+}
+
 static inline uint32_t mips_fast_load_word(const uint8_t *data, int big)
 {
-#if XXEMUL_LITTLE_ENDIAN_HOST
-    if (!big) {
-        uint32_t value;
-        memcpy(&value, data, sizeof(value));
-        return value;
-    }
-#else
-    if (!big) return (uint32_t)data[3] << 24u | (uint32_t)data[2] << 16u | (uint32_t)data[1] << 8u | data[0];
-#endif
-    return (uint32_t)data[0] << 24u | (uint32_t)data[1] << 16u | (uint32_t)data[2] << 8u | data[3];
+    uint32_t value;
+    memcpy(&value, data, sizeof(value));
+    return big == XXEMUL_LITTLE_ENDIAN_HOST ? mips_fast_swap_word(value) : value;
 }
 
 static inline uint64_t mips_fast_load_doubleword(const uint8_t *data, int big)
@@ -130,34 +132,73 @@ static inline mips_fast_reg mips_fast_load_data(const uint8_t *data, unsigned si
     }
 }
 
+static inline mips_fast_reg mips_fast_load_gpr(const uint8_t *data, unsigned size, int big)
+{
+#ifdef XXEMUL_MIPS_FAST_64
+    if (size == 8u) return mips_fast_load_doubleword(data, big);
+#else
+    (void)size;
+#endif
+    return mips_fast_word(mips_fast_load_word(data, big));
+}
+
 static inline void mips_fast_store_data(uint8_t *data, unsigned size, uint64_t value, int big)
 {
-#if XXEMUL_LITTLE_ENDIAN_HOST
-    if (!big) {
-        xxemul_copy_small(data, &value, size);
-        return;
+    if (size == 2u) {
+        uint16_t half = (uint16_t)value;
+        if (big == XXEMUL_LITTLE_ENDIAN_HOST) half = (uint16_t)(half << 8u | half >> 8u);
+        memcpy(data, &half, sizeof(half));
+    } else if (size == 4u) {
+        uint32_t word = (uint32_t)value;
+        if (big == XXEMUL_LITTLE_ENDIAN_HOST) word = mips_fast_swap_word(word);
+        memcpy(data, &word, sizeof(word));
+    } else {
+        if (big == XXEMUL_LITTLE_ENDIAN_HOST)
+            value = (uint64_t)mips_fast_swap_word((uint32_t)value) << 32u | mips_fast_swap_word((uint32_t)(value >> 32u));
+        memcpy(data, &value, sizeof(value));
     }
-#endif
-    for (unsigned i = 0u; i < size; ++i) data[i] = (uint8_t)(value >> (8u * (big ? size - 1u - i : i)));
 }
 
 enum {
     MIPS_BLOCK_LENGTH = 16, MIPS_BLOCK_SLOTS = 2048, MIPS_SPECIAL = 64,
     MIPS_FP_MOVE = 128, MIPS_FP_BRANCH, MIPS_FP_ARITHMETIC, MIPS_FP_MADD,
-    MIPS_FP_LOAD_INDEXED, MIPS_FP_STORE_INDEXED
+    MIPS_FP_LOAD_INDEXED, MIPS_FP_STORE_INDEXED, MIPS_NOP, MIPS_AND_AND, MIPS_AND_SB, MIPS_SB_ADD
 };
 
 typedef struct {
     uint32_t imm;
-    uint8_t kind, rs, rt, dest, shift, branch, compare_branch;
+    uint8_t kind, rs, rt, dest, shift, branch, paired;
 } mips_fast_op;
 
 typedef struct {
-    uint64_t key;
+    uint64_t key, generation;
+    const uint8_t *code;
     mips_fast_op op[MIPS_BLOCK_LENGTH];
     uint8_t bytes[4u * MIPS_BLOCK_LENGTH];
     unsigned count;
 } mips_fast_block;
+
+typedef struct {
+    uint64_t generation;
+    mips_fast_block block[MIPS_BLOCK_SLOTS];
+} mips_fast_cache;
+
+static inline uint64_t mips_fast_generation(mips_fast_cache *cache)
+{
+    if (++cache->generation == 0u) {
+        memset(cache->block, 0, sizeof(cache->block));
+        cache->generation = 1u;
+    }
+    return cache->generation;
+}
+
+/* A set bit means a host page may contain checked code. Collisions only
+ * cause revalidation. Host addresses also cover aliases of guest mappings. */
+static inline uint64_t mips_fast_code_page(uintptr_t address)
+{
+    const uintptr_t page = address >> 12u;
+    return UINT64_C(1) << ((page ^ (page >> 6u)) & 63u);
+}
 
 /* The decoded kind is the primary opcode, or the SPECIAL function plus 64.
  * Zero marks an instruction that must be left to single stepping. */
@@ -176,7 +217,10 @@ static mips_fast_op mips_fast_decode(uint32_t word)
             result.kind = (uint8_t)(MIPS_SPECIAL + fn);
             result.dest = (uint8_t)rd;
             switch (fn) {
-                case 0: valid = !rs && word != 0x40u && word != 0xc0u && word != 0x140u; break;
+                case 0:
+                    if (!word) result.kind = MIPS_NOP;
+                    valid = !rs && word != 0x40u && word != 0xc0u && word != 0x140u;
+                    break;
                 case 1:
                     result.kind = MIPS_FP_MOVE;
                     valid = !sa && !(rt & 2u);
@@ -294,9 +338,9 @@ static void mips_fast_build(const xxemul *e, mips_fast_block *block, const uint8
     unsigned count = 0u;
     int delay_slot = 0;
     while (count < available) {
-        const mips_fast_op op = mips_fast_decode(mips_fast_load_word(code + count * 4u, big));
+        mips_fast_op op = mips_fast_decode(mips_fast_load_word(code + count * 4u, big));
         if (!op.kind || (delay_slot && op.branch)) break;
-        if (op.kind >= MIPS_FP_MOVE || op.kind == 31u) {
+        if ((op.kind >= MIPS_FP_MOVE && op.kind <= MIPS_FP_STORE_INDEXED) || op.kind == 31u) {
             cdisasm_mips_instruction decoded;
             /* Check the operand encoding once when building the block. The
              * same FP word can be reserved on another CPU profile. */
@@ -304,13 +348,21 @@ static void mips_fast_build(const xxemul *e, mips_fast_block *block, const uint8
                                   (key & ~UINT64_C(3)) + count * 4u, &e->decode_flags, &decoded) != 4u)
                 break;
         }
-        if (count && (op.kind == 4u || op.kind == 5u)) {
+        if (count) {
             mips_fast_op *const previous = &block->op[count - 1u];
             const unsigned kind = previous->kind;
-            if ((kind == MIPS_SPECIAL + 42u || kind == MIPS_SPECIAL + 43u || kind == 10u || kind == 11u) &&
-                previous->dest && (op.rs == previous->dest || op.rt == previous->dest))
-                previous->compare_branch = 1u;
+            if ((op.kind == 4u || op.kind == 5u) &&
+                (kind == MIPS_SPECIAL + 42u || kind == MIPS_SPECIAL + 43u || kind == 9u || kind == 10u || kind == 11u || kind == 25u))
+                previous->paired = 1u;
+            if (kind == op.kind && (kind == 35u || kind == 55u)) previous->paired = 1u;
+            if (kind == MIPS_SPECIAL + 36u) {
+                if (op.kind == MIPS_SPECIAL + 36u) previous->kind = MIPS_AND_AND;
+                if (op.kind == 40u) previous->kind = MIPS_AND_SB;
+            }
+            if (kind == 40u && (op.kind == 9u || op.kind == 25u)) previous->kind = MIPS_SB_ADD;
         }
+        /* Branches use this field for their byte offset in the block. */
+        if (op.branch) op.shift = (uint8_t)(count * 4u);
         block->op[count++] = op;
         if (delay_slot) break;
         delay_slot = op.branch;
@@ -341,25 +393,51 @@ static inline int mips_fast_same_block(const mips_fast_block *block, const uint8
     return 1;
 }
 
-#define MIPS_FAST_LOOP mips_run_integer
+#if defined(__clang__) || defined(__GNUC__)
+#define MIPS_FAST_ALIGN(section) __attribute__((noinline, aligned(64)))
+#elif defined(_MSC_VER)
+#define MIPS_FAST_ALIGN(section) __declspec(noinline) __declspec(code_seg(section))
+#else
+#define MIPS_FAST_ALIGN(section)
+#endif
+
+#define MIPS_FAST_LOOP mips_run_integer_le
 #define MIPS_FAST_FLOAT 0
+#define MIPS_FAST_BIG 0
+#define MIPS_FAST_ATTRIBUTES MIPS_FAST_ALIGN(MIPS_FAST_SECTION_LE)
 #include "xxemul_mips_fast_loop.inc"
+#undef MIPS_FAST_ATTRIBUTES
+#undef MIPS_FAST_BIG
+#undef MIPS_FAST_FLOAT
+#undef MIPS_FAST_LOOP
+
+#define MIPS_FAST_LOOP mips_run_integer_be
+#define MIPS_FAST_FLOAT 0
+#define MIPS_FAST_BIG 1
+#define MIPS_FAST_ATTRIBUTES MIPS_FAST_ALIGN(MIPS_FAST_SECTION_BE)
+#include "xxemul_mips_fast_loop.inc"
+#undef MIPS_FAST_ATTRIBUTES
+#undef MIPS_FAST_BIG
 #undef MIPS_FAST_FLOAT
 #undef MIPS_FAST_LOOP
 
 #define MIPS_FAST_LOOP mips_run_mixed
 #define MIPS_FAST_FLOAT 1
+#define MIPS_FAST_ATTRIBUTES
 #include "xxemul_mips_fast_loop.inc"
+#undef MIPS_FAST_ATTRIBUTES
 #undef MIPS_FAST_FLOAT
 #undef MIPS_FAST_LOOP
 
 uint64_t MIPS_FAST_RUN(xxemul *e, uint64_t limit)
 {
     int needs_mixed_loop = 0;
-    const uint64_t done = mips_run_integer(e, limit, &needs_mixed_loop);
+    const uint64_t done = e->mode == MIPS_FAST_BE ? mips_run_integer_be(e, limit, &needs_mixed_loop) :
+                                                  mips_run_integer_le(e, limit, &needs_mixed_loop);
     return needs_mixed_loop ? done + mips_run_mixed(e, limit - done) : done;
 }
 
+#undef MIPS_FAST_ALIGN
 #undef MIPS_FAST_RUN
 #undef MIPS_FAST_STATE
 #undef MIPS_FAST_STATE_TYPE
@@ -368,6 +446,8 @@ uint64_t MIPS_FAST_RUN(xxemul *e, uint64_t limit)
 #undef MIPS_FAST_LE
 #undef MIPS_FAST_BE
 #undef MIPS_FAST_ISA
+#undef MIPS_FAST_SECTION_LE
+#undef MIPS_FAST_SECTION_BE
 #undef MIPS_FAST_ROR_WORD
 #undef MIPS_FAST_COP1
 #undef MIPS_FAST_MADD

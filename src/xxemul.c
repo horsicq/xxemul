@@ -721,6 +721,15 @@ xxemul_status xxemul_set_windows_activation_context(xxemul *emulator, int enable
     return XXEMUL_STATUS_OK;
 }
 
+xxemul_status xxemul_set_windows_api_set_compatibility(xxemul *emulator, int enabled)
+{
+    if (!emulator || (enabled != 0 && enabled != 1) || emulator->windows || emulator->linux_process || emulator->in_step || emulator->windows_native_policy_locked)
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!XXEMUL_ENABLE_WINDOWS && enabled) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    emulator->windows_api_set_compatibility = (uint8_t)enabled;
+    return XXEMUL_STATUS_OK;
+}
+
 xxemul_status xxemul_start_process(xxemul *emulator, xxemul_image_format format, const char *program_path, const char *working_directory, int argc,
                                    const char *const *argv)
 {
@@ -772,6 +781,11 @@ xxemul_status xxemul_start_process(xxemul *emulator, xxemul_image_format format,
             if (getenv("XXEMUL_WIN_TRACE") != NULL)
                 fprintf(stderr, "[xxemul actctx] env enable status=%d\n", (int)actctx_status);
         }
+    }
+    if ((format == XXEMUL_IMAGE_PE32 || format == XXEMUL_IMAGE_PE64) && !emulator->windows_api_set_compatibility) {
+        const char *compatibility = getenv("XXEMUL_API_SET_COMPATIBILITY");
+        if (compatibility && (compatibility[0] == '1' || compatibility[0] == 'y' || compatibility[0] == 'Y'))
+            (void)xxemul_set_windows_api_set_compatibility(emulator, 1);
     }
 #endif
     emulator->windows_native_policy_locked = 1u;
@@ -1003,6 +1017,34 @@ xxemul_status xxemul_console_push_key(xxemul *emulator, uint8_t ascii, uint8_t s
     emulator->key_queue[tail] = (uint16_t)(ascii | ((uint16_t)scan_code << 8u));
     ++emulator->key_count;
     return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_windows_scratch_enable(xxemul *emulator, const xxemul_windows_scratch_config *config)
+{
+    if (!emulator || !config || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!XXEMUL_ENABLE_WINDOWS || !emulator->windows) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    return xxemul_windows_scratch_process_enable(emulator->windows, config);
+}
+
+xxemul_status xxemul_windows_scratch_visit(xxemul *emulator, xxemul_windows_scratch_visitor visitor, void *user)
+{
+    if (!emulator || !visitor) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!XXEMUL_ENABLE_WINDOWS || !emulator->windows) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    return xxemul_windows_scratch_process_visit(emulator->windows, visitor, user);
+}
+
+xxemul_status xxemul_windows_scratch_commit(xxemul *emulator, const char *destination)
+{
+    if (!emulator || !destination || !*destination || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!XXEMUL_ENABLE_WINDOWS || !emulator->windows) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    return xxemul_windows_scratch_process_commit(emulator->windows, destination);
+}
+
+xxemul_status xxemul_windows_scratch_discard(xxemul *emulator)
+{
+    if (!emulator || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!XXEMUL_ENABLE_WINDOWS || !emulator->windows) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    return xxemul_windows_scratch_process_discard(emulator->windows);
 }
 
 xxemul_status xxemul_windows_set_registry_file(xxemul *emulator, const char *path)

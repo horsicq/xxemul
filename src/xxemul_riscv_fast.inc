@@ -10,11 +10,14 @@ enum { RV_BLOCK_LENGTH = 16, RV_BLOCK_SLOTS = 2048 };
 
 enum rv_block_kind {
     RV_NOP, RV_VALUE, RV_MOVE, RV_MOVEW, RV_ADDI, RV_ADDIW, RV_ADD, RV_ADDW, RV_SUB, RV_XOR, RV_OR, RV_AND,
-    RV_XORI, RV_ORI, RV_ANDI, RV_SLLI, RV_SRLI,
+    RV_XORI, RV_ORI, RV_ANDI, RV_SLLI, RV_SRLI, RV_SLT, RV_SLTU,
     RV_ALUI, RV_ALU, RV_MUL, RV_LOAD, RV_LOAD_BYTE, RV_LOAD_WORD, RV_LOAD_DOUBLE,
     RV_STORE, RV_STORE_BYTE, RV_STORE_WORD, RV_STORE_DOUBLE, RV_JAL, RV_JALR,
     RV_BEQ, RV_BNE, RV_BLT, RV_BGE, RV_BLTU, RV_BGEU,
-    RV_FLOAD, RV_FSTORE, RV_FP, RV_FP_INT, RV_FP_FUSED
+    RV_FLOAD, RV_FSTORE, RV_FP, RV_FP_INT, RV_FP_FUSED,
+    RV_ADDI_BRANCH, RV_ADD_BRANCH, RV_XOR_BRANCH, RV_VALUE_PAIR, RV_MOVE_PAIR, RV_ADDI_PAIR, RV_ADD_PAIR,
+    RV_LOAD_BYTE_PAIR, RV_LOAD_WORD_PAIR, RV_LOAD_DOUBLE_PAIR, RV_LOAD_BYTE_STORE,
+    RV_STORE_BYTE_PAIR, RV_STORE_BYTE_BRANCH
 };
 
 typedef struct {
@@ -23,11 +26,16 @@ typedef struct {
 } rv_block_op;
 
 typedef struct {
-    rv_block_op op[RV_BLOCK_LENGTH];
-    uint64_t pc;
+    uint64_t pc, generation;
     uint8_t wide, count, length;
+    rv_block_op op[RV_BLOCK_LENGTH];
     uint8_t bytes[RV_BLOCK_LENGTH * 4];
 } rv_block;
+
+typedef struct {
+    uint64_t generation;
+    rv_block block[RV_BLOCK_SLOTS];
+} rv_block_cache;
 
 static inline uint64_t rv_fast_width(uint64_t value, int wide)
 {
@@ -76,7 +84,7 @@ static int rv_decode_block_op(rv_block_op *op, uint32_t word, uint64_t pc, int w
         }
         case 0x03:
             if (funct3 == 7u || (!wide && (funct3 == 3u || funct3 == 6u))) return 0;
-            op->kind = funct3 == 2u ? RV_LOAD_WORD : funct3 == 3u ? RV_LOAD_DOUBLE : funct3 == 4u ? RV_LOAD_BYTE : RV_LOAD;
+            op->kind = !op->d ? RV_LOAD : funct3 == 2u ? RV_LOAD_WORD : funct3 == 3u ? RV_LOAD_DOUBLE : funct3 == 4u ? RV_LOAD_BYTE : RV_LOAD;
             op->bits = (uint8_t)(1u << (funct3 & 3u));
             return 1;
         case 0x23:
@@ -145,7 +153,7 @@ static int rv_decode_block_op(rv_block_op *op, uint32_t word, uint64_t pc, int w
             }
             if (funct7 == 1u) op->kind = RV_MUL;
             else if (!funct7 || (funct7 == 0x20u && (funct3 == 0u || funct3 == 5u))) {
-                static const uint8_t alu[] = {RV_ADD, RV_ALU, RV_ALU, RV_ALU, RV_XOR, RV_ALU, RV_OR, RV_AND};
+                static const uint8_t alu[] = {RV_ADD, RV_ALU, RV_SLT, RV_SLTU, RV_XOR, RV_ALU, RV_OR, RV_AND};
                 op->kind = alu[funct3];
                 if (!funct3) {
                     if (funct7) op->kind = opcode == 0x33 ? RV_SUB : RV_ALU;
@@ -164,6 +172,31 @@ static int rv_decode_block_op(rv_block_op *op, uint32_t word, uint64_t pc, int w
     return 1;
 }
 
+static inline void rv_pair_ops(rv_block_op *previous, const rv_block_op *op)
+{
+    if (op->kind >= RV_BEQ && op->kind <= RV_BGEU) {
+        switch (previous->kind) {
+            case RV_ADDI: case RV_ADDIW: previous->kind = RV_ADDI_BRANCH; break;
+            case RV_ADD: case RV_ADDW: previous->kind = RV_ADD_BRANCH; break;
+            case RV_XOR: previous->kind = RV_XOR_BRANCH; break;
+            case RV_STORE_BYTE: previous->kind = RV_STORE_BYTE_BRANCH; break;
+        }
+    } else if (op->kind == previous->kind) {
+        switch (op->kind) {
+            case RV_VALUE: previous->kind = RV_VALUE_PAIR; break;
+            case RV_MOVE: case RV_MOVEW: previous->kind = RV_MOVE_PAIR; break;
+            case RV_ADDI: case RV_ADDIW: previous->kind = RV_ADDI_PAIR; break;
+            case RV_ADD: case RV_ADDW: previous->kind = RV_ADD_PAIR; break;
+            case RV_LOAD_BYTE: previous->kind = RV_LOAD_BYTE_PAIR; break;
+            case RV_LOAD_WORD: previous->kind = RV_LOAD_WORD_PAIR; break;
+            case RV_LOAD_DOUBLE: previous->kind = RV_LOAD_DOUBLE_PAIR; break;
+            case RV_STORE_BYTE: previous->kind = RV_STORE_BYTE_PAIR; break;
+        }
+    } else if (previous->kind == RV_LOAD_BYTE && op->kind == RV_STORE_BYTE) {
+        previous->kind = RV_LOAD_BYTE_STORE;
+    }
+}
+
 static void rv_build_block(rv_block *block, const uint8_t *start, unsigned available, uint64_t pc, int wide)
 {
     unsigned count = 0u, length = 0u;
@@ -175,6 +208,7 @@ static void rv_build_block(rv_block *block, const uint8_t *start, unsigned avail
         if (size > available - length) break;
         word = size == 4u ? xxemul_integer_word(p, 1) : (uint32_t)xxemul_integer_load(p, 2u, 1);
         if (!rv_decode_block_op(op, word, pc + length, wide)) break;
+        if (count) rv_pair_ops(op - 1, op);
         length += size;
         op->end = (uint8_t)length;
         ++count;
@@ -185,6 +219,62 @@ static void rv_build_block(rv_block *block, const uint8_t *start, unsigned avail
     block->count = (uint8_t)count;
     block->length = (uint8_t)length;
     memcpy(block->bytes, start, length);
+}
+
+static inline uint64_t rv_block_generation(rv_block_cache *cache)
+{
+    if (++cache->generation == 0) {
+        memset(cache->block, 0, sizeof(cache->block));
+        cache->generation = 1u;
+    }
+    return cache->generation;
+}
+
+/* A naturally aligned transfer also stays within its guest page. */
+static inline uint8_t *rv_fast_data(const xxemul_linux_integer_view *view, uint64_t address, unsigned size, int write)
+{
+    const unsigned offset = (unsigned)address & 4095u;
+    const xxemul_linux_fast_page *entry;
+    if (offset & (size - 1u)) return NULL;
+    entry = &view->memory->page[(address >> 12u) % XXEMUL_LINUX_FAST_PAGES];
+    if (entry->tag == address - offset) return write && !entry->writable ? NULL : entry->data + offset;
+    return xxemul_linux_integer_lookup(view, address, size, write);
+}
+
+static inline int rv_fast_load(const xxemul_linux_integer_view *view, const rv_block_op *op,
+                               uint64_t *x, uint64_t mask, unsigned size)
+{
+    const uint64_t address = (x[op->a] + op->imm) & mask;
+    const uint8_t *data = rv_fast_data(view, address, size, 0);
+    if (!data) return 0;
+    if (size == 4u) x[op->d] = rv_fast_width(xxemul_integer_word(data, 1), 0);
+    else x[op->d] = xxemul_integer_load(data, size, 1);
+    return 1;
+}
+
+static inline uint8_t *rv_fast_store_byte(const xxemul_linux_integer_view *view, const rv_block_op *op,
+                                          const uint64_t *x, uint64_t mask)
+{
+    const uint64_t address = (x[op->a] + op->imm) & mask;
+    uint8_t *data = rv_fast_data(view, address, 1u, 1);
+    if (data) *data = (uint8_t)x[op->b];
+    return data;
+}
+
+static inline int rv_fast_code_written(uintptr_t low, uintptr_t high, const uint8_t *data, unsigned size)
+{
+    return (uintptr_t)data < high && (uintptr_t)(data + size) > low;
+}
+
+static inline int rv_branch_taken(const rv_block_op *op, const uint64_t *x, int wide)
+{
+    const uint64_t a = x[op->a], b = x[op->b];
+    const uint64_t mask = wide ? UINT64_MAX : UINT32_MAX;
+    int take;
+    if (op->funct < 4u) take = !((a ^ b) & mask);
+    else if (op->funct < 6u) take = (int64_t)rv_fast_width(a, wide) < (int64_t)rv_fast_width(b, wide);
+    else take = (a & mask) < (b & mask);
+    return take ^ (int)(op->funct & 1u);
 }
 
 /* Resolve the bytes anew on entry. The current page is reusable, but a
@@ -212,17 +302,37 @@ static inline const uint8_t *rv_block_code(const xxemul *e, const xxemul_linux_i
     return code->data + offset;
 }
 
+#if defined(_MSC_VER)
+/* Separate PE code sections give both entry points section alignment. */
+#define RV_BLOCK_ALIGN
+#pragma code_seg(push, ".rv64")
+#elif defined(__GNUC__) || defined(__clang__)
+#define RV_BLOCK_ALIGN __attribute__((aligned(64)))
+#else
+#define RV_BLOCK_ALIGN
+#endif
+
 #define RV_BLOCK_RUN rv_run_fast64
 #define RV_BLOCK_WIDE 1
 #include "xxemul_riscv_fast_run.inc"
 #undef RV_BLOCK_WIDE
 #undef RV_BLOCK_RUN
 
+#if defined(_MSC_VER)
+#pragma code_seg(pop)
+#pragma code_seg(push, ".rv32")
+#endif
+
 #define RV_BLOCK_RUN rv_run_fast32
 #define RV_BLOCK_WIDE 0
 #include "xxemul_riscv_fast_run.inc"
 #undef RV_BLOCK_WIDE
 #undef RV_BLOCK_RUN
+
+#if defined(_MSC_VER)
+#pragma code_seg(pop)
+#endif
+#undef RV_BLOCK_ALIGN
 
 uint64_t xxemul_riscv_run_fast(xxemul *e, uint64_t limit)
 {

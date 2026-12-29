@@ -33,7 +33,9 @@ static uint64_t ppc_fast_run_integer64(xxemul *e, uint64_t limit)
     uint8_t cr[8];
     ppc_fast_cache *cache;
     uint64_t generation;
-    uintptr_t code_low = UINTPTR_MAX, code_high = 0;
+    uint64_t code_pages = 0;
+    ppc_fast_code_ranges ranges;
+    ppc_fast_code_range *code_range = NULL;
 #if PPC_FAST_INCLUDE_FP
     int default_fp = 0;
 #endif
@@ -50,6 +52,7 @@ static uint64_t ppc_fast_run_integer64(xxemul *e, uint64_t limit)
     }
     ppc_fast_cr_unpack(cr, r->cr);
     generation = ppc_fast_generation(cache);
+    ranges.count = 0;
 
     while (done < limit) {
         ppc_fast_block *block = &cache->block[((pc >> 2u) ^ (pc >> 11u) ^ (pc >> 17u)) & (PPC_FAST_BLOCK_SLOTS - 1u)];
@@ -68,9 +71,23 @@ static uint64_t ppc_fast_run_integer64(xxemul *e, uint64_t limit)
                 if (capacity > PPC_FAST_BLOCK_LENGTH) capacity = PPC_FAST_BLOCK_LENGTH;
                 ppc_fast_build(block, pc, start, capacity, little, wide && wide_registers);
             }
-            if ((uintptr_t)start < code_low) code_low = (uintptr_t)start;
+            if (!code_range || (uintptr_t)start - code_range->backing >= code_range->backing_size) {
+                code_range = ppc_fast_find_code_range(&ranges, e, pc, start);
+                if (!code_range) {
+                    /* Recheck blocks as they are entered after the table fills. */
+                    generation = ppc_fast_generation(cache);
+                    ranges.count = 0;
+                    code_pages = 0;
+                    continue;
+                }
+            }
+            if ((uintptr_t)start < code_range->low) code_range->low = (uintptr_t)start;
             end = (uintptr_t)(start + 4u * block->count);
-            if (end > code_high) code_high = end;
+            if (end > code_range->high) code_range->high = end;
+            if (code_range != ranges.range) {
+                /* Include preceding bytes where a 16-byte store could start. */
+                code_pages |= ppc_fast_code_page((uintptr_t)start - 15u) | ppc_fast_code_page(end - 1u);
+            }
             block->generation = generation;
         }
     execute_block:
@@ -230,7 +247,7 @@ static uint64_t ppc_fast_run_integer64(xxemul *e, uint64_t limit)
                     uint8_t *data = ppc_fast_data(&view, (gpr[a] + insn->immediate) & address_mask, 4u, 1);
                     if (!data) goto stop_before_op;
                     xxemul_integer_store(data, 4u, gpr[d], little);
-                    if (ppc_fast_code_written(code_low, code_high, data, 4u)) goto code_written;
+                    if (ppc_fast_code_written(code_pages, &ranges, data, 4u)) goto code_written;
                     continue;
                 }
                 case PPC_FAST_LBZX: {
@@ -243,7 +260,7 @@ static uint64_t ppc_fast_run_integer64(xxemul *e, uint64_t limit)
                     uint8_t *data = ppc_fast_data(&view, (gpr[a] + gpr[b]) & address_mask, 1u, 1);
                     if (!data) goto stop_before_op;
                     *data = (uint8_t)gpr[d];
-                    if (ppc_fast_code_written(code_low, code_high, data, 1u)) goto code_written;
+                    if (ppc_fast_code_written(code_pages, &ranges, data, 1u)) goto code_written;
                     continue;
                 }
                 case PPC_FAST_LD: {
@@ -256,7 +273,7 @@ static uint64_t ppc_fast_run_integer64(xxemul *e, uint64_t limit)
                     uint8_t *data = ppc_fast_data(&view, (gpr[a] + insn->immediate) & address_mask, 8u, 1);
                     if (!data) goto stop_before_op;
                     xxemul_integer_store(data, 8u, gpr[d], little);
-                    if (ppc_fast_code_written(code_low, code_high, data, 8u)) goto code_written;
+                    if (ppc_fast_code_written(code_pages, &ranges, data, 8u)) goto code_written;
                     continue;
                 }
                 case PPC_FAST_LOAD_IMMEDIATE: address = gpr[a] + insn->immediate; goto plain_load;
@@ -276,7 +293,7 @@ static uint64_t ppc_fast_run_integer64(xxemul *e, uint64_t limit)
                         gpr[d] = value & register_mask;
                     } else {
                         xxemul_integer_store(data, size, gpr[d], order);
-                        if (ppc_fast_code_written(code_low, code_high, data, size)) {
+                        if (ppc_fast_code_written(code_pages, &ranges, data, size)) {
                             if (flags & PPC_FAST_UPDATE) gpr[a] = effective;
                             goto code_written;
                         }
@@ -323,7 +340,7 @@ static uint64_t ppc_fast_run_integer64(xxemul *e, uint64_t limit)
                             xxemul_integer_store(data, size == 16u ? 8u : size, ppc_fp_store_vsr(vsr, single), little);
                             if (size == 16u) xxemul_integer_store(data + 8, 8, vsr[1], little);
                             if (flags & PPC_FAST_UPDATE) gpr[a] = effective;
-                            if (ppc_fast_code_written(code_low, code_high, data, size)) goto code_written;
+                            if (ppc_fast_code_written(code_pages, &ranges, data, size)) goto code_written;
                         } else {
                             value = xxemul_integer_load(data, size == 16u ? 8u : size, little);
                             if (size == 16u) {
@@ -387,8 +404,9 @@ branch:
 code_written:
         ++insn;
         generation = ppc_fast_generation(cache);
-        code_low = UINTPTR_MAX;
-        code_high = 0;
+        ranges.count = 0;
+        code_range = NULL;
+        code_pages = 0;
 next_op:
         done += (uint64_t)(insn - block->op);
         pc = (pc + 4u * (uint64_t)(insn - block->op)) & address_mask;

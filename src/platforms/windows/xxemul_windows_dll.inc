@@ -222,17 +222,6 @@ static uint32_t win_dll_delay_validate(const uint8_t *raw,size_t length,uint32_t
     }
     return 193u; /* Descriptor array must terminate inside its declared directory. */
 }
-/* Real images use API-set names as contracts. Bind them to the modeled
- * implementation rather than building duplicate export tables for each set. */
-static const char *win_dll_api_set_host(const char *contract)
-{
-    if (win_prefix(contract, "api-ms-win-crt-")) return "ucrtbase.dll";
-    if (win_prefix(contract, "api-ms-win-core-rtlsupport-")) return "ntdll.dll";
-    if (win_prefix(contract, "api-ms-win-core-com-")) return "ole32.dll";
-    if (win_prefix(contract, "api-ms-win-core-")) return "kernel32.dll";
-    return contract;
-}
-
 static int win_dll_machine_matches(xxemul_windows *process, uint16_t machine)
 {
     int wide = win_word_size(process->emulator) == 8u;
@@ -342,9 +331,11 @@ static uint64_t win_dll_load(xxemul_windows *process,const char *name,uint32_t f
                 /* The classifier excludes explicitly native-required names;
                  * those retain this normal real-DLL ownership/rollback path. */
                 if(!dep){
-                    const char *target = win_native_required(process, dependency) ? dependency : win_dll_api_set_host(dependency);
-                    if(win_loadable_module(process,target))dep=win_find_module(process,target,1);
-                    else{uint64_t handle=win_dll_load(process,target,0u);dep=win_dll_at(process,handle);}}
+                    /* An admitted API set remains a contract-owned synthetic
+                     * module even for a native DLL dependency. This preserves
+                     * the contract!export identity in its reconstructed IAT. */
+                    if(win_loadable_module(process,dependency))dep=win_find_module(process,dependency,1);
+                    else{uint64_t handle=win_dll_load(process,dependency,0u);dep=win_dll_at(process,handle);}}
                 else if(dep->real && !dep->init_order && !dep->data_only){process->last_error=120u;goto module_failed;}
                 else if(dep->real && !(module->dependencies&(UINT32_C(1)<<(size_t)(dep-process->modules)))){
                     if(dep->references==UINT32_MAX-1u)goto module_failed;

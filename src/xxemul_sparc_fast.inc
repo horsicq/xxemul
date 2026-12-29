@@ -18,7 +18,8 @@ enum sp_fast_kind {
     SP_FAST_LOAD, SP_FAST_LOAD_SIGNED, SP_FAST_LOAD_PAIR, SP_FAST_STORE, SP_FAST_STORE_PAIR,
     SP_FAST_LOAD_FLOAT, SP_FAST_LOAD_DOUBLE, SP_FAST_LOAD_FSR,
     SP_FAST_STORE_FLOAT, SP_FAST_STORE_DOUBLE, SP_FAST_STORE_FSR,
-    SP_FAST_LDSTUB, SP_FAST_SWAP,
+    SP_FAST_LDSTUB, SP_FAST_SWAP, SP_FAST_CAS,
+    SP_FAST_FLUSH,
     SP_FAST_SAVE, SP_FAST_RESTORE,
     SP_FAST_JMPL, SP_FAST_RETURN, SP_FAST_CALL,
     SP_FAST_BRANCH_CC, SP_FAST_BRANCH_FCC, SP_FAST_BRANCH_R
@@ -115,10 +116,11 @@ static void sp_fast_condition(sp_fast_op *op, unsigned condition, unsigned which
     op->size = (uint8_t)(which >= 4 ? (which == 4 ? 0u : 4u) : (which ? 30u + 2u * which : 10u));
 }
 
-static int sp_fast_decode(sp_fast_op *op, uint32_t w)
+static int sp_fast_decode(sp_fast_op *op, uint32_t w, int wide)
 {
     const unsigned rd = w >> 25 & 31u, rs1 = w >> 14 & 31u, op3 = w >> 19 & 63u;
     const unsigned immediate = w >> 13 & 1u;
+    if (!wide && !sp_v8_instruction(w)) return 0;
     *op = (sp_fast_op){immediate ? (uint32_t)sp_sext(w, 13) : 0u, 0, 0,
                        (uint8_t)rd, (uint8_t)rs1, (uint8_t)(immediate ? 0u : w & 31u), 0, 0};
     switch (w >> 30) {
@@ -202,7 +204,8 @@ static int sp_fast_decode(sp_fast_op *op, uint32_t w)
                     op->immediate = w;
                     return 1;
                 case 0x38: op->kind = SP_FAST_JMPL; return 1;
-                case 0x39: op->kind = SP_FAST_RETURN; return 1;
+                case 0x39: op->kind = SP_FAST_RETURN; return rd == 0;
+                case 0x3b: op->kind = SP_FAST_FLUSH; return 1;
                 case 0x3c: op->kind = SP_FAST_SAVE; return 1;
                 case 0x3d: op->kind = SP_FAST_RESTORE; return 1;
                 default: return 0;
@@ -229,6 +232,14 @@ static int sp_fast_decode(sp_fast_op *op, uint32_t w)
                 op->kind = SP_FAST_NOP; /* prefetch */
                 return 1;
             }
+            if (op3 == 0x3c || op3 == 0x3e) {
+                const int little = sp_cas_order(w);
+                if (little < 0) return 0;
+                op->kind = SP_FAST_CAS;
+                op->size = (uint8_t)(op3 == 0x3c ? 4u : 8u);
+                op->flags = (uint8_t)little;
+                return 1;
+            }
             if (op3 == 0x21 || op3 == 0x25) {
                 op->kind = op3 == 0x21 ? SP_FAST_LOAD_FSR : SP_FAST_STORE_FSR;
                 op->size = rd ? 8 : 4;
@@ -241,11 +252,11 @@ static int sp_fast_decode(sp_fast_op *op, uint32_t w)
     }
 }
 
-static void sp_fast_build(sp_fast_block *block, uint64_t pc, const uint8_t *code, unsigned available)
+static void sp_fast_build(sp_fast_block *block, uint64_t pc, const uint8_t *code, unsigned available, int wide)
 {
     unsigned count = 0;
     int slot = 0;
-    while (count < available && sp_fast_decode(&block->op[count], sp_fast_word(code + count * 4u))) {
+    while (count < available && sp_fast_decode(&block->op[count], sp_fast_word(code + count * 4u), wide)) {
         const unsigned kind = block->op[count++].kind;
         if (slot) break;
         slot = kind >= SP_FAST_JMPL;
@@ -319,7 +330,7 @@ uint64_t xxemul_sparc_run_fast(xxemul *e, uint64_t limit)
         if (!code) break;
         if (block->pc != pc || !block->count || block->count > available ||
             memcmp(block->bytes, code, block->count * 4u) != 0)
-            sp_fast_build(block, pc, code, available);
+            sp_fast_build(block, pc, code, available, window_size == 8u);
         if (!block->count) break;
 
     execute_block:
@@ -374,20 +385,10 @@ uint64_t xxemul_sparc_run_fast(xxemul *e, uint64_t limit)
                     value = a == (uint64_t)INT64_MIN && b == UINT64_MAX ? a : (uint64_t)((int64_t)a / (int64_t)b);
                     break;
                 case SP_FAST_UDIV:
+                case SP_FAST_SDIV:
                     if (!(uint32_t)b) goto unsupported;
-                    value = (s->y << 32 | (uint32_t)a) / (uint32_t)b;
-                    if (value > UINT32_MAX) value = UINT32_MAX;
-                    goto logic_flags;
-                case SP_FAST_SDIV: {
-                    const int64_t dividend = (int64_t)(s->y << 32 | (uint32_t)a);
-                    int64_t quotient;
-                    if (!(uint32_t)b) goto unsupported;
-                    quotient = dividend == INT64_MIN && (int32_t)b == -1 ? INT64_MAX : dividend / (int32_t)b;
-                    if (quotient > INT32_MAX) quotient = INT32_MAX;
-                    if (quotient < INT32_MIN) quotient = INT32_MIN;
-                    value = (uint64_t)quotient;
-                    goto logic_flags;
-                }
+                    value = sp_divide_word(s, a, (uint32_t)b, kind == SP_FAST_SDIV, op->flags != 0);
+                    break;
                 case SP_FAST_SLL:
                     value = a << (b & (op->flags ? 63u : 31u));
                     break;
@@ -395,7 +396,7 @@ uint64_t xxemul_sparc_run_fast(xxemul *e, uint64_t limit)
                     value = op->flags ? a >> (b & 63u) : (uint32_t)a >> (b & 31u);
                     break;
                 case SP_FAST_SRA:
-                    value = op->flags ? (uint64_t)((int64_t)a >> (b & 63u)) : (uint64_t)(int64_t)((int32_t)a >> (b & 31u));
+                    value = sp_shift_right_arithmetic(a, b, op->flags != 0);
                     break;
                 case SP_FAST_SETHI: value = op->immediate; break;
                 case SP_FAST_NOP: continue;
@@ -429,7 +430,9 @@ uint64_t xxemul_sparc_run_fast(xxemul *e, uint64_t limit)
 
                 case SP_FAST_LOAD: case SP_FAST_LOAD_SIGNED: case SP_FAST_LOAD_PAIR:
                 case SP_FAST_LOAD_FLOAT: case SP_FAST_LOAD_DOUBLE: case SP_FAST_LOAD_FSR:
-                    data = sp_fast_data(&memory, (a + b) & mask, op->size, 0);
+                    address = (a + b) & mask;
+                    if (address & (op->size - 1u)) goto unsupported;
+                    data = sp_fast_data(&memory, address, op->size, 0);
                     if (!data) goto unsupported;
                     value = sp_fast_load(data, op->size);
                     switch (kind) {
@@ -449,7 +452,9 @@ uint64_t xxemul_sparc_run_fast(xxemul *e, uint64_t limit)
                 case SP_FAST_STORE: case SP_FAST_STORE_PAIR: case SP_FAST_STORE_FLOAT:
                 case SP_FAST_STORE_DOUBLE: case SP_FAST_STORE_FSR: case SP_FAST_LDSTUB: case SP_FAST_SWAP:
                     write_size = op->size;
-                    data = sp_fast_data(&memory, (a + b) & mask, write_size, 1);
+                    address = (a + b) & mask;
+                    if (address & (write_size - 1u)) goto unsupported;
+                    data = sp_fast_data(&memory, address, write_size, 1);
                     if (!data) goto unsupported;
                     switch (kind) {
                         case SP_FAST_STORE_PAIR: value = s->r[rd] << 32 | (uint32_t)s->r[rd + 1]; break;
@@ -464,17 +469,38 @@ uint64_t xxemul_sparc_run_fast(xxemul *e, uint64_t limit)
                     }
                     sp_fast_store(data, write_size, value);
                     goto check_write;
+                case SP_FAST_CAS: {
+                    const uint64_t compare = op->size == 4u ? (uint32_t)b : b;
+                    const uint64_t replacement = s->r[rd];
+                    write_size = op->size;
+                    if (a & (write_size - 1u)) goto unsupported;
+                    data = sp_fast_data(&memory, a, write_size, 0);
+                    if (!data) goto unsupported;
+                    if (op->flags) {
+                        value = 0;
+                        for (unsigned j = write_size; j; --j) value = value << 8 | data[j - 1u];
+                    } else value = sp_fast_load(data, write_size);
+                    if (value != compare) break;
+                    data = sp_fast_data(&memory, a, write_size, 1);
+                    if (!data) goto unsupported;
+                    if (op->flags) {
+                        for (unsigned j = 0; j < write_size; ++j) data[j] = (uint8_t)(replacement >> (8u * j));
+                    } else sp_fast_store(data, write_size, replacement);
+                    if (rd) s->r[rd] = value;
+                    goto check_write;
+                }
                 case SP_FAST_SAVE: case SP_FAST_RESTORE: case SP_FAST_RETURN:
                     /* RESTORE and RETURN fill using the caller's stack
                      * pointer, which is still in the incoming registers. */
+                    value = a + b;
+                    if (kind == SP_FAST_RETURN && (value & 3u)) goto unsupported;
                     write_size = window_size * 16u;
                     address = s->r[kind == SP_FAST_SAVE ? 14 : 30];
                     if (window_size == 8u) address += 2047u;
                     address &= mask;
-                    if (write_size - 1u > mask - address) goto unsupported;
+                    if ((address & (window_size - 1u)) || write_size - 1u > mask - address) goto unsupported;
                     data = sp_fast_data(&memory, address, write_size, kind == SP_FAST_SAVE);
                     if (!data) goto unsupported;
-                    value = a + b;
                     if (kind == SP_FAST_SAVE) {
                         for (unsigned r = 0; r < 16u; ++r)
                             sp_fast_store(data + r * window_size, window_size, s->r[16u + r]);
@@ -490,8 +516,11 @@ uint64_t xxemul_sparc_run_fast(xxemul *e, uint64_t limit)
                     goto take_branch;
                 case SP_FAST_JMPL:
                     target = a + b;
+                    if (target & 3u) goto unsupported;
                     if (rd) s->r[rd] = here;
                     goto take_branch;
+                case SP_FAST_FLUSH:
+                    goto reload_code;
                 case SP_FAST_CALL:
                     s->r[15] = here;
                     target = here + disp;
@@ -521,8 +550,9 @@ uint64_t xxemul_sparc_run_fast(xxemul *e, uint64_t limit)
             goto write_register;
         check_write:
             if (!xxemul_risc_block_written(code, block->count * 4u, data, write_size)) continue;
-            /* The write retired. Return to fetch before using more decoded
-             * operations, even when the changed bytes are in a delay slot. */
+        reload_code:
+            /* Revalidate instruction bytes after FLUSH or a store into
+             * this block, including either instruction in a delay slot. */
             changed = 1;
             ++i;
             break;

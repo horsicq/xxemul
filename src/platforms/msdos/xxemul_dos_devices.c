@@ -1268,6 +1268,7 @@ xxemul_status xxemul_dos_mouse_interrupt(xxemul *emulator)
     mouse_check_mode(emulator);
     switch (function) {
         case 0x0000u:
+        case 0x0021u: /* software reset */
             reset_mouse(emulator, mouse->enabled);
             mouse_output(emulator, XXEMUL_X86_RAX, mouse->enabled ? 0xffffu : 0u);
             /* Standard Microsoft two-button mouse: INT 33h AX=0 returns BX=2.

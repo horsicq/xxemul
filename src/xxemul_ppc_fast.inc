@@ -34,7 +34,8 @@ enum {
     PPC_FAST_UPDATE = 2u, PPC_FAST_REVERSE = 4u, PPC_FAST_INDEXED = 8u,
     PPC_FAST_SINGLE = 16u,
     PPC_FAST_BLOCK_LENGTH = 16,
-    PPC_FAST_BLOCK_SLOTS = 2048
+    PPC_FAST_BLOCK_SLOTS = 2048,
+    PPC_FAST_CODE_RANGES = 16
 };
 
 typedef struct ppc_fast_op {
@@ -54,6 +55,16 @@ typedef struct ppc_fast_cache {
     unsigned mode;
     ppc_fast_block block[PPC_FAST_BLOCK_SLOTS];
 } ppc_fast_cache;
+
+typedef struct {
+    uintptr_t backing, backing_size;
+    uintptr_t low, high;
+} ppc_fast_code_range;
+
+typedef struct {
+    unsigned count;
+    ppc_fast_code_range range[PPC_FAST_CODE_RANGES];
+} ppc_fast_code_ranges;
 
 static inline uint64_t ppc_fast_sext(uint64_t value, unsigned bits)
 {
@@ -468,10 +479,56 @@ static inline uint64_t ppc_fast_generation(ppc_fast_cache *cache)
     return cache->generation;
 }
 
-/* Use host addresses so stores through aliases also invalidate the decoding. */
-static inline int ppc_fast_code_written(uintptr_t low, uintptr_t high, const uint8_t *data, unsigned size)
+static inline uint64_t ppc_fast_code_page(uintptr_t address)
 {
-    return (uintptr_t)data < high && (uintptr_t)(data + size) > low;
+    return UINT64_C(1) << ((address >> 12u) & 63u);
+}
+
+/* Check the first allocation directly. A host page bitmap filters stores
+ * against the remaining spans, including stores through guest aliases. */
+static XXEMUL_ALWAYS_INLINE int ppc_fast_code_written(uint64_t pages, const ppc_fast_code_ranges *ranges,
+                                                      const uint8_t *data, unsigned size)
+{
+    const uintptr_t start = (uintptr_t)data, end = (uintptr_t)(data + size);
+    if (start < ranges->range[0].high && end > ranges->range[0].low) return 1;
+    if (!pages || !(pages & ppc_fast_code_page(start))) return 0;
+    for (unsigned i = 1; i < ranges->count; ++i) {
+        const ppc_fast_code_range *range = &ranges->range[i];
+        if (start < range->high && end > range->low) return 1;
+    }
+    return 0;
+}
+
+static ppc_fast_code_range *ppc_fast_find_code_range(ppc_fast_code_ranges *ranges, const xxemul *e,
+                                                    uint64_t pc, const uint8_t *start)
+{
+    const uintptr_t host = (uintptr_t)start, image = (uintptr_t)e->region_data;
+    ppc_fast_code_range *range;
+
+    for (unsigned i = 0; i < ranges->count; ++i) {
+        range = &ranges->range[i];
+        if (host - range->backing < range->backing_size) return range;
+    }
+    if (ranges->count == PPC_FAST_CODE_RANGES) return NULL;
+    range = &ranges->range[ranges->count++];
+    range->low = UINTPTR_MAX;
+    range->high = 0;
+    if (host - image < e->region_size) {
+        range->backing = image;
+        range->backing_size = e->region_size;
+    } else {
+        uint64_t low, high;
+        uint8_t *data;
+        int writable;
+        if (xxemul_linux_fast_range(e->linux_process, pc, &low, &high, &data, &writable)) {
+            range->backing = (uintptr_t)data;
+            range->backing_size = (uintptr_t)(high - low);
+        } else {
+            range->backing = host;
+            range->backing_size = 4u;
+        }
+    }
+    return range;
 }
 
 static void ppc_fast_build(ppc_fast_block *block, uint64_t pc, const uint8_t *start,

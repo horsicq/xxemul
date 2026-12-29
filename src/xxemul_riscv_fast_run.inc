@@ -3,7 +3,7 @@
 /* Included once for each XLEN so address wrapping and register width are
  * constants in the dispatch loop. The decoder and cached blocks are shared. */
 
-static RV_NOINLINE uint64_t RV_BLOCK_RUN(xxemul *e, uint64_t limit)
+static RV_NOINLINE RV_BLOCK_ALIGN uint64_t RV_BLOCK_RUN(xxemul *e, uint64_t limit)
 {
     xxemul_linux_integer_view view;
     xxemul_linux_integer_code code = {1u, NULL};
@@ -12,30 +12,44 @@ static RV_NOINLINE uint64_t RV_BLOCK_RUN(xxemul *e, uint64_t limit)
     const int fp_ready = (r->fcsr & ~UINT32_C(31)) == 0;
     const int wide = RV_BLOCK_WIDE;
     const uint64_t address_mask = wide ? UINT64_MAX : UINT32_MAX;
-    rv_block *blocks, *block;
+    rv_block_cache *cache;
     uint64_t pc = e->riscv.pc, done = 0;
-    unsigned i = 0u;
+    uint64_t generation;
+    uintptr_t code_low = UINTPTR_MAX, code_high = 0;
 
     if (!xxemul_linux_integer_begin(e, &view)) return 0;
-    blocks = xxemul_risc_blocks(e, RV_BLOCK_SLOTS * sizeof(*blocks));
-    if (blocks == NULL) return 0;
+    cache = xxemul_risc_blocks(e, sizeof(*cache));
+    if (cache == NULL) return 0;
+    generation = rv_block_generation(cache);
 
     while (done < limit) {
-        block = &blocks[((pc >> 1) ^ (pc >> 12)) & (RV_BLOCK_SLOTS - 1u)];
-        unsigned available, count;
-        const uint8_t *start = rv_block_code(e, &view, &code, pc, &available);
+        rv_block *const block = &cache->block[((pc >> 1) ^ (pc >> 12)) & (RV_BLOCK_SLOTS - 1u)];
+        const rv_block_op *op, *last;
+        unsigned count;
 
-        if (start == NULL) break;
-        if (block->pc != pc || block->wide != wide || !block->length || block->length > available ||
-            memcmp(block->bytes, start, block->length) != 0)
-            rv_build_block(block, start, available, pc, wide);
+        /* A direct store is the only way to change checked bytes while this
+         * run owns the Linux memory view. Compare again on the next run. */
+        if (block->pc != pc || block->generation != generation) {
+            unsigned available;
+            const uint8_t *start = rv_block_code(e, &view, &code, pc, &available);
+            uintptr_t end;
+
+            if (start == NULL) break;
+            if (block->pc != pc || block->wide != wide || !block->length || block->length > available ||
+                memcmp(block->bytes, start, block->length) != 0)
+                rv_build_block(block, start, available, pc, wide);
+            end = (uintptr_t)(start + block->length);
+            if ((uintptr_t)start < code_low) code_low = (uintptr_t)start;
+            if (end > code_high) code_high = end;
+            block->generation = generation;
+        }
     execute_block:
         count = block->count;
         if (!count) break;
         if (limit - done < count) count = (unsigned)(limit - done);
+        last = block->op + count;
 
-        for (i = 0u; i < count; ++i) {
-            const rv_block_op *op = &block->op[i];
+        for (op = block->op; op != last; ++op) {
             uint64_t value, address, target;
             unsigned width;
             uint8_t *data;
@@ -43,14 +57,56 @@ static RV_NOINLINE uint64_t RV_BLOCK_RUN(xxemul *e, uint64_t limit)
             switch (op->kind) {
                 case RV_NOP: break;
                 case RV_VALUE: x[op->d] = op->imm; break;
+                case RV_VALUE_PAIR:
+                    x[op->d] = op->imm;
+                    if (op + 1 != last) {
+                        ++op;
+                        x[op->d] = op->imm;
+                    }
+                    break;
                 case RV_MOVE: x[op->d] = x[op->b]; break;
                 case RV_MOVEW: x[op->d] = rv_fast_width(x[op->b], 0); break;
+                case RV_MOVE_PAIR:
+                    x[op->d] = rv_fast_width(x[op->b], wide && op->bits == 64u);
+                    if (op + 1 != last) {
+                        ++op;
+                        x[op->d] = rv_fast_width(x[op->b], wide && op->bits == 64u);
+                    }
+                    break;
                 case RV_ADDI: x[op->d] = x[op->a] + op->imm; break;
                 case RV_ADDIW: x[op->d] = rv_fast_width(x[op->a] + op->imm, 0); break;
+                case RV_ADDI_PAIR:
+                    x[op->d] = rv_fast_width(x[op->a] + op->imm, wide && op->bits == 64u);
+                    if (op + 1 != last) {
+                        ++op;
+                        x[op->d] = rv_fast_width(x[op->a] + op->imm, wide && op->bits == 64u);
+                    }
+                    break;
+                case RV_ADDI_BRANCH:
+                    x[op->d] = rv_fast_width(x[op->a] + op->imm, wide && op->bits == 64u);
+                    goto paired_branch;
                 case RV_ADD: x[op->d] = x[op->a] + x[op->b]; break;
                 case RV_ADDW: x[op->d] = rv_fast_width(x[op->a] + x[op->b], 0); break;
+                case RV_ADD_PAIR:
+                    x[op->d] = rv_fast_width(x[op->a] + x[op->b], wide && op->bits == 64u);
+                    if (op + 1 != last) {
+                        ++op;
+                        x[op->d] = rv_fast_width(x[op->a] + x[op->b], wide && op->bits == 64u);
+                    }
+                    break;
+                case RV_ADD_BRANCH:
+                    x[op->d] = rv_fast_width(x[op->a] + x[op->b], wide && op->bits == 64u);
+                    goto paired_branch;
                 case RV_SUB: value = x[op->a] - x[op->b]; goto write;
                 case RV_XOR: value = x[op->a] ^ x[op->b]; goto write;
+                case RV_XOR_BRANCH:
+                    x[op->d] = rv_fast_width(x[op->a] ^ x[op->b], wide);
+                paired_branch:
+                    if (op + 1 != last) {
+                        ++op;
+                        if (rv_branch_taken(op, x, wide)) goto taken;
+                    }
+                    break;
                 case RV_OR: value = x[op->a] | x[op->b]; goto write;
                 case RV_AND: value = x[op->a] & x[op->b]; goto write;
                 case RV_XORI: value = x[op->a] ^ op->imm; goto write;
@@ -64,6 +120,12 @@ static RV_NOINLINE uint64_t RV_BLOCK_RUN(xxemul *e, uint64_t limit)
                     value = op->bits == 64u ? x[op->a] >> op->imm : (uint32_t)x[op->a] >> op->imm;
                     x[op->d] = rv_fast_width(value, op->bits == 64u);
                     break;
+                case RV_SLT:
+                    x[op->d] = (int64_t)rv_fast_width(x[op->a], wide) < (int64_t)rv_fast_width(x[op->b], wide);
+                    break;
+                case RV_SLTU:
+                    x[op->d] = (x[op->a] & address_mask) < (x[op->b] & address_mask);
+                    break;
                 case RV_ALUI:
                     x[op->d] = rv_alu(op->funct, op->alternate, rv_fast_width(x[op->a], wide), op->imm, op->bits);
                     break;
@@ -73,54 +135,71 @@ static RV_NOINLINE uint64_t RV_BLOCK_RUN(xxemul *e, uint64_t limit)
                 case RV_MUL:
                     x[op->d] = rv_multiply(op->funct, x[op->a], x[op->b], op->bits);
                     break;
+                case RV_LOAD_BYTE_STORE:
+                    if (!rv_fast_load(&view, op, x, address_mask, 1u)) goto stopped;
+                    if (op + 1 == last) break;
+                    ++op;
+                    goto store_byte;
+                case RV_LOAD_BYTE_PAIR:
+                    if (!rv_fast_load(&view, op, x, address_mask, 1u)) goto stopped;
+                    if (op + 1 == last) break;
+                    ++op;
+                    /* fall through */
                 case RV_LOAD_BYTE:
-                    address = (x[op->a] + op->imm) & address_mask;
-                    data = xxemul_linux_integer_data(&view, address, 1u, 0);
-                    if (data == NULL) goto stopped;
-                    if (op->d) x[op->d] = *data;
+                    if (!rv_fast_load(&view, op, x, address_mask, 1u)) goto stopped;
                     break;
+                case RV_LOAD_WORD_PAIR:
+                    if (!rv_fast_load(&view, op, x, address_mask, 4u)) goto stopped;
+                    if (op + 1 == last) break;
+                    ++op;
+                    /* fall through */
                 case RV_LOAD_WORD:
-                    address = (x[op->a] + op->imm) & address_mask;
-                    if (address & 3u) goto stopped;
-                    data = xxemul_linux_integer_data(&view, address, 4u, 0);
-                    if (data == NULL) goto stopped;
-                    if (op->d) x[op->d] = rv_fast_width(xxemul_integer_word(data, 1), 0);
+                    if (!rv_fast_load(&view, op, x, address_mask, 4u)) goto stopped;
                     break;
+                case RV_LOAD_DOUBLE_PAIR:
+                    if (!rv_fast_load(&view, op, x, address_mask, 8u)) goto stopped;
+                    if (op + 1 == last) break;
+                    ++op;
+                    /* fall through */
                 case RV_LOAD_DOUBLE:
-                    address = x[op->a] + op->imm;
-                    if (address & 7u) goto stopped;
-                    data = xxemul_linux_integer_data(&view, address, 8u, 0);
-                    if (data == NULL) goto stopped;
-                    if (op->d) x[op->d] = xxemul_integer_load(data, 8u, 1);
+                    if (!rv_fast_load(&view, op, x, address_mask, 8u)) goto stopped;
                     break;
                 case RV_LOAD:
                     width = op->bits;
                     address = (x[op->a] + op->imm) & address_mask;
-                    if (address & (width - 1u)) goto stopped;
-                    data = xxemul_linux_integer_data(&view, address, width, 0);
+                    data = rv_fast_data(&view, address, width, 0);
                     if (data == NULL) goto stopped;
                     value = xxemul_integer_load(data, width, 1);
                     if (op->d) x[op->d] = op->funct & 4u ? value : rv_sext(value, 8u * width);
                     break;
-                case RV_STORE_BYTE:
-                    address = (x[op->a] + op->imm) & address_mask;
-                    data = xxemul_linux_integer_data(&view, address, 1u, 1);
+                case RV_STORE_BYTE_BRANCH:
+                    data = rv_fast_store_byte(&view, op, x, address_mask);
                     if (data == NULL) goto stopped;
-                    *data = (uint8_t)x[op->b];
-                    width = 1u;
-                    goto stored;
+                    if (rv_fast_code_written(code_low, code_high, data, 1u)) goto code_written;
+                    goto paired_branch;
+                case RV_STORE_BYTE_PAIR:
+                    data = rv_fast_store_byte(&view, op, x, address_mask);
+                    if (data == NULL) goto stopped;
+                    if (rv_fast_code_written(code_low, code_high, data, 1u)) goto code_written;
+                    if (op + 1 == last) break;
+                    ++op;
+                    /* fall through */
+                case RV_STORE_BYTE:
+                store_byte:
+                    data = rv_fast_store_byte(&view, op, x, address_mask);
+                    if (data == NULL) goto stopped;
+                    if (rv_fast_code_written(code_low, code_high, data, 1u)) goto code_written;
+                    break;
                 case RV_STORE_WORD:
                     address = (x[op->a] + op->imm) & address_mask;
-                    if (address & 3u) goto stopped;
-                    data = xxemul_linux_integer_data(&view, address, 4u, 1);
+                    data = rv_fast_data(&view, address, 4u, 1);
                     if (data == NULL) goto stopped;
                     xxemul_integer_store(data, 4u, x[op->b], 1);
                     width = 4u;
                     goto stored;
                 case RV_STORE_DOUBLE:
                     address = x[op->a] + op->imm;
-                    if (address & 7u) goto stopped;
-                    data = xxemul_linux_integer_data(&view, address, 8u, 1);
+                    data = rv_fast_data(&view, address, 8u, 1);
                     if (data == NULL) goto stopped;
                     xxemul_integer_store(data, 8u, x[op->b], 1);
                     width = 8u;
@@ -128,8 +207,7 @@ static RV_NOINLINE uint64_t RV_BLOCK_RUN(xxemul *e, uint64_t limit)
                 case RV_STORE:
                     width = op->bits;
                     address = (x[op->a] + op->imm) & address_mask;
-                    if (address & (width - 1u)) goto stopped;
-                    data = xxemul_linux_integer_data(&view, address, width, 1);
+                    data = rv_fast_data(&view, address, width, 1);
                     if (data == NULL) goto stopped;
                     xxemul_integer_store(data, width, x[op->b], 1);
                     goto stored;
@@ -137,22 +215,17 @@ static RV_NOINLINE uint64_t RV_BLOCK_RUN(xxemul *e, uint64_t limit)
                     if (!fp_ready) goto stopped;
                     width = op->bits;
                     address = (x[op->a] + op->imm) & address_mask;
-                    if (address & (width - 1u)) goto stopped;
-                    data = xxemul_linux_integer_data(&view, address, width, 1);
+                    data = rv_fast_data(&view, address, width, 1);
                     if (data == NULL) goto stopped;
                     xxemul_integer_store(data, width, r->f[op->b], 1);
                 stored:
-                    if (xxemul_risc_block_written(start, block->length, data, width)) {
-                        target = pc + op->end;
-                        goto jumped;
-                    }
+                    if (rv_fast_code_written(code_low, code_high, data, width)) goto code_written;
                     break;
                 case RV_FLOAD:
                     if (!fp_ready) goto stopped;
                     width = op->bits;
                     address = (x[op->a] + op->imm) & address_mask;
-                    if (address & (width - 1u)) goto stopped;
-                    data = xxemul_linux_integer_data(&view, address, width, 0);
+                    data = rv_fast_data(&view, address, width, 0);
                     if (data == NULL) goto stopped;
                     value = xxemul_integer_load(data, width, 1);
                     r->f[op->d] = width == 8u ? value : rv_box((uint32_t)value);
@@ -204,29 +277,32 @@ static RV_NOINLINE uint64_t RV_BLOCK_RUN(xxemul *e, uint64_t limit)
         taken:
             target = op->imm;
         jumped:
-            ++i;
+            done += (uint64_t)(op + 1 - block->op);
             target &= address_mask;
-            /* A store to this block jumps to the following instruction.
-             * Only a guest branch can return to the start without validation. */
-            if (target == pc && i < limit - done) {
-                done += i;
-                goto execute_block;
-            }
+            if (target == pc && done < limit) goto execute_block;
             pc = target;
-            goto next_block;
+            goto enter_block;
         }
-        pc = (pc + block->op[i - 1u].end) & address_mask;
-    next_block:
-        done += i;
-        i = 0u;
+        pc = (pc + op[-1].end) & address_mask;
+        done += (uint64_t)(op - block->op);
+    enter_block:
+        continue;
+    code_written:
+        /* Restart after this store so even the rest of the current block
+         * is checked again. The host range also catches writable aliases. */
+        pc = (pc + op->end) & address_mask;
+        done += (uint64_t)(op + 1 - block->op);
+        generation = rv_block_generation(cache);
+        code_low = UINTPTR_MAX;
+        code_high = 0;
+        continue;
+    stopped:
+        /* A failing operation has made no changes. Its offset is the end
+         * of the last instruction completed in this block. */
+        if (op != block->op) pc = (pc + op[-1].end) & address_mask;
+        done += (uint64_t)(op - block->op);
+        break;
     }
-    goto complete;
-stopped:
-    /* The failing operation has made no changes. Its offset is the end
-     * of the last instruction completed in this block. */
-    if (i) pc = (pc + block->op[i - 1u].end) & address_mask;
-    done += i;
-complete:
     if (done) {
         e->riscv.pc = pc;
         xxemul_linux_integer_end(e);

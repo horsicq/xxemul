@@ -396,6 +396,9 @@ static xxemul_status win_start_guest_process(xxemul_windows *process, const uint
     emulator->windows_native_amd64 = process->emulator->windows_native_amd64;
     emulator->windows_managed_limit = process->emulator->windows_managed_limit;
     child_process=emulator->windows;
+    /* Guest path validation below must already resolve through the root
+     * transaction; attaching only after CWD setup bypasses scratch redirection. */
+    child_process->process_tree=process->process_tree;
     child_process->device_enabled=process->device_enabled;
     for(i=0u;i<26u;++i) if(process->drive_roots[i]) {
         size_t root_size=strlen(process->drive_roots[i])+1u;

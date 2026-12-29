@@ -734,6 +734,54 @@ XXEMUL_API xxemul_status xxemul_set_windows_native_dlls(xxemul *emulator, const 
  * does not probe manifests or an assembly store. Enable/unset before process
  * start only. PE32/PE64 x86 EXEs; DLL-as-main and other architectures unsupported. */
 XXEMUL_API xxemul_status xxemul_set_windows_activation_context(xxemul *emulator, int enabled);
+/** Opt in to legacy prefix-based API-set resolution. The default profile accepts
+ * only exact versioned contract/export mappings. Compatibility mode also emits
+ * a diagnostic for every fallback. Enable before xxemul_start_process(). */
+XXEMUL_API xxemul_status xxemul_set_windows_api_set_compatibility(xxemul *emulator, int enabled);
+
+/** Opt-in copy-on-write storage for a Windows process tree. The initial
+ * snapshot and every guest mutation are confined to a private temporary
+ * directory. Budgets include the initial files and bytes; zero selects the
+ * defaults (256 MiB, 16384 files and 65536 operations). parent_directory is
+ * an optional existing host directory outside every mounted guest root. */
+typedef struct xxemul_windows_scratch_config {
+    const char *parent_directory;
+    uint64_t max_bytes;
+    uint64_t max_files;
+    uint64_t max_operations;
+} xxemul_windows_scratch_config;
+
+typedef enum xxemul_windows_scratch_operation {
+    XXEMUL_WINDOWS_SCRATCH_CREATE = 1,
+    XXEMUL_WINDOWS_SCRATCH_WRITE = 2,
+    XXEMUL_WINDOWS_SCRATCH_DELETE = 3,
+    XXEMUL_WINDOWS_SCRATCH_RENAME = 4,
+    XXEMUL_WINDOWS_SCRATCH_METADATA = 5,
+    XXEMUL_WINDOWS_SCRATCH_MKDIR = 6,
+    XXEMUL_WINDOWS_SCRATCH_RMDIR = 7
+} xxemul_windows_scratch_operation;
+
+/* Paths and operation names are borrowed for the duration of the callback.
+ * A missing original/new file has existed=0 and an all-zero digest. metadata
+ * contains the portable host mode bits or Windows file attributes. */
+typedef struct xxemul_windows_scratch_entry {
+    const char *path;          /* Drive-qualified, for example C:/payload.bin. */
+    const char *related_path;  /* Rename destination/source when applicable. */
+    xxemul_windows_scratch_operation operation;
+    uint8_t original_sha256[32], new_sha256[32];
+    uint64_t original_size, new_size;
+    uint32_t original_metadata, new_metadata;
+    uint8_t original_exists, new_exists;
+} xxemul_windows_scratch_entry;
+typedef int (*xxemul_windows_scratch_visitor)(void *user, const xxemul_windows_scratch_entry *entry);
+
+XXEMUL_API xxemul_status xxemul_windows_scratch_enable(xxemul *emulator, const xxemul_windows_scratch_config *config);
+XXEMUL_API xxemul_status xxemul_windows_scratch_visit(xxemul *emulator, xxemul_windows_scratch_visitor visitor, void *user);
+/* Commit publishes a complete drive-directory snapshot (C/, D/, ...) beneath
+ * a fresh destination. The destination is removed if any copy fails. */
+XXEMUL_API xxemul_status xxemul_windows_scratch_commit(xxemul *emulator, const char *destination);
+XXEMUL_API xxemul_status xxemul_windows_scratch_discard(xxemul *emulator);
+
 /** Attach an opt-in Windows guest registry INI. Call after xxemul_start_process
  * and before running the guest. The UTF-8 path is resolved from the host working
  * directory and copied. An existing snapshot is loaded. A missing file starts

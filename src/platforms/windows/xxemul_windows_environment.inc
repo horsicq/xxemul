@@ -2,13 +2,14 @@
  * helpers; no host process environment or host chdir is used. */
 static int win_set_guest_directory(xxemul_windows *process, const char *guest)
 {
-    char host[2048], root[2048], normalized[1024], drive = 'C';
+    char host[2048], original[2048], root[2048], normalized[1024], drive = 'C';
     const char *mounted;
     size_t root_length, suffix_length, i, length;
     uint8_t width = win_word_size(process->emulator);
     uint64_t descriptor = process->runtime_base + 0x4000u + (width == 8u ? 0x38u : 0x24u);
     if (!guest || !*guest) { process->last_error = 87u; return 0; }
-    if (!win_guest_path(process, guest, host, sizeof(host)) || !win_working_root(process, root, sizeof(root))) {
+    if (!win_guest_path_original(process, guest, original, sizeof(original)) ||
+        !win_guest_path(process, guest, host, sizeof(host)) || !win_working_root(process, root, sizeof(root))) {
         process->last_error = 3u; return 0;
     }
     if ((mounted = win_mounted_root(process, guest, &drive)) != NULL) (void)win_copy(root, sizeof(root), mounted);
@@ -27,16 +28,18 @@ static int win_set_guest_directory(xxemul_windows *process, const char *guest)
 #endif
     root_length = strlen(root);
     while (root_length > 1u && root[root_length - 1u] == '/') --root_length;
-    if (strncmp(host, root, root_length) || (host[root_length] && host[root_length] != '/')) {
+    /* The redirected host may live under a private journal outside the drive.
+     * Confinement and the guest-visible suffix always use the original path. */
+    if (strncmp(original, root, root_length) || (original[root_length] && original[root_length] != '/')) {
         process->last_error = 5u; return 0;
     }
-    suffix_length = strlen(host + root_length);
-    if (suffix_length && host[root_length] == '/') --suffix_length;
+    suffix_length = strlen(original + root_length);
+    if (suffix_length && original[root_length] == '/') --suffix_length;
     if (suffix_length > sizeof(normalized) - 4u) { process->last_error = 206u; return 0; }
     memcpy(normalized, "C:\\", 4u);
     normalized[0] = drive;
     for (i = 0u; i < suffix_length; ++i) {
-        char character = host[root_length + 1u + i];
+        char character = original[root_length + 1u + i];
         normalized[3u + i] = character == '/' ? '\\' : character;
     }
     normalized[3u + suffix_length] = 0;

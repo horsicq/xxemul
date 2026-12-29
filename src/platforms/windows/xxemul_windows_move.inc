@@ -75,6 +75,7 @@ static uint32_t win_move_file(xxemul_windows *process,const char *source,const c
     if(!*source||!*destination)return 3u;
     if(!win_guest_path(process,source,from,sizeof(from))||!win_guest_path(process,destination,to,sizeof(to)))return 5u;
     if(win_equal(from,process->program_path)||win_equal(to,process->program_path))return 5u;
+    if(!win_scratch_prepare(process))return 112u;
 #if defined(_WIN32)
     {
         DWORD attributes=GetFileAttributesA(from);
@@ -116,5 +117,7 @@ static uint32_t win_move_file(xxemul_windows *process,const char *source,const c
     }
 #endif
     win_move_paths_commit(process,from,to,directory);
+    if(!win_scratch_record(process,from,XXEMUL_WINDOWS_SCRATCH_DELETE,to)||
+       !win_scratch_record(process,to,XXEMUL_WINDOWS_SCRATCH_RENAME,from))return 112u;
     return 0u;
 }

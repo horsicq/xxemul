@@ -33,6 +33,7 @@
 #include <xxfclib/formats/executable/pe/xx_pe_make.h>
 #include <xxfclib/formats/image/bmp/xx_bmp_rle.h>
 #include <xxfclib/codepages/xx_codepage.h>
+#include <xxfclib/algo/sha/xx_sha.h>
 #if XXEMUL_ENABLE_DOTNET
 #include "xxemul/xxemul_dotnet_bcl.h"
 #endif
@@ -885,6 +886,11 @@ _Static_assert(WIN_CBT_RETURN_OFFSET == 0x8ee0u && (WIN_CBT_RETURN_OFFSET & 15u)
 _Static_assert(WIN_VARIANT_REF_RETURN_OFFSET == WIN_CBT_RETURN_OFFSET + WIN_THUNK_STRIDE &&
                    WIN_VARIANT_REF_RETURN_OFFSET + WIN_THUNK_STRIDE == WIN_FLS_RETURN_OFFSET,
                "VARIANT reference callback return must have a private runtime slot");
+typedef struct win_scratch win_scratch;
+static void win_scratch_free(win_scratch *journal, int remove_files);
+static int win_scratch_prepare(xxemul_windows *process);
+static int win_scratch_record(xxemul_windows *process, const char *host, xxemul_windows_scratch_operation operation, const char *related_host);
+static int win_guest_path(xxemul_windows *process, const char *guest, char *host, size_t capacity);
 typedef struct win_process_tree {
     uint32_t next_id, processes;
     uint64_t memory;
@@ -967,6 +973,7 @@ struct xxemul_windows {
     uint32_t startup_flags;
     uint16_t startup_show;
     win_process_tree *process_tree;
+    win_scratch *scratch; /* Root-owned; children resolve it through process_tree. */
     win_child_process children[WIN_MAX_CHILDREN];
     uint32_t child_tick;
     uint8_t children_started; /* set by the first child process; until then the periodic pump has nothing to do */
@@ -3574,7 +3581,6 @@ static int win_memory_api(xxemul_windows *, const char *, const uint64_t *, uint
 static int win_loadable_module(xxemul_windows *process, const char *name);
 static win_module *win_dll_at(xxemul_windows *process, uint64_t handle);
 static uint64_t win_dll_load(xxemul_windows *process, const char *name, uint32_t flags);
-static const char *win_dll_api_set_host(const char *contract);
 static uint64_t win_dll_export(xxemul_windows *process, win_module *module, const char *name, unsigned depth, int by_ordinal);
 static int win_actctx_prepare(xxemul_windows *process);
 static void win_actctx_destroy(xxemul_windows *process);
@@ -4999,6 +5005,89 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"user32.dll", "GetProcessDefaultLayout"},
     {"user32.dll", "IsDialogMessageW"},
 };
+/* Exact, versioned API-set contracts. The export list describes the contract;
+ * the host is selected only after that list and the modeled host export have
+ * both been validated. Keep real but unimplemented exports in this table so
+ * callers can distinguish them from an unknown contract or a wrong pairing. */
+typedef enum win_api_set_status {
+    WIN_API_SET_NOT_CONTRACT = 0,
+    WIN_API_SET_OK,
+    WIN_API_SET_UNKNOWN_CONTRACT,
+    WIN_API_SET_EXPORT_MISMATCH,
+    WIN_API_SET_UNIMPLEMENTED_EXPORT
+} win_api_set_status;
+
+typedef struct win_api_set_mapping {
+    const char *contract, *host, *exports;
+} win_api_set_mapping;
+
+static const win_api_set_mapping win_api_set_mappings[] = {
+    {"api-ms-win-core-com-l1-1-0.dll", "ole32.dll", "CoCreateInstance;CoInitialize;CoInitializeEx;CoTaskMemAlloc;CoTaskMemFree;CoUninitialize"},
+    {"api-ms-win-core-debug-l1-1-0.dll", "kernel32.dll", "DebugBreak;IsDebuggerPresent;OutputDebugStringA;OutputDebugStringW"},
+    {"api-ms-win-core-errorhandling-l1-1-0.dll", "kernel32.dll", "GetLastError;RaiseException;SetLastError;SetUnhandledExceptionFilter"},
+    {"api-ms-win-core-file-l1-1-0.dll", "kernel32.dll", "CreateFileA;CreateFileW;FlushFileBuffers;GetFileSize;GetFileSizeEx;ReadFile;SetEndOfFile;SetFilePointer;SetFilePointerEx;WriteFile"},
+    {"api-ms-win-core-handle-l1-1-0.dll", "kernel32.dll", "CloseHandle;DuplicateHandle;GetHandleInformation;SetHandleInformation"},
+    {"api-ms-win-core-heap-l1-1-0.dll", "kernel32.dll", "GetProcessHeap;HeapAlloc;HeapCompact;HeapCreate;HeapDestroy;HeapFree;HeapReAlloc;HeapSize;HeapValidate"},
+    {"api-ms-win-core-libraryloader-l1-1-0.dll", "kernel32.dll", "FreeLibrary;GetModuleFileNameA;GetModuleFileNameW;GetModuleHandleA;GetModuleHandleW;GetProcAddress;LoadLibraryA;LoadLibraryExA;LoadLibraryExW;LoadLibraryW"},
+    {"api-ms-win-core-libraryloader-l1-2-0.dll", "kernel32.dll", "LoadPackagedLibrary"},
+    {"api-ms-win-core-memory-l1-1-0.dll", "kernel32.dll", "VirtualAlloc;VirtualFree;VirtualProtect;VirtualQuery"},
+    {"api-ms-win-core-processenvironment-l1-1-0.dll", "kernel32.dll", "FreeEnvironmentStringsA;FreeEnvironmentStringsW;GetCommandLineA;GetCommandLineW;GetEnvironmentVariableA;GetEnvironmentVariableW;SetEnvironmentVariableA;SetEnvironmentVariableW"},
+    {"api-ms-win-core-processthreads-l1-1-0.dll", "kernel32.dll", "CreateProcessA;CreateProcessW;CreateThread;ExitProcess;ExitThread;GetCurrentProcess;GetCurrentProcessId;GetCurrentThread;GetCurrentThreadId;ResumeThread;SuspendThread;TerminateProcess"},
+    {"api-ms-win-core-rtlsupport-l1-1-0.dll", "ntdll.dll", "RtlCaptureContext;RtlLookupFunctionEntry;RtlPcToFileHeader;RtlUnwind;RtlUnwindEx;RtlVirtualUnwind"},
+    {"api-ms-win-core-string-l1-1-0.dll", "kernel32.dll", "lstrcmpA;lstrcmpW;lstrcpyA;lstrcpyW;lstrlenA;lstrlenW"},
+    {"api-ms-win-core-synch-l1-1-0.dll", "kernel32.dll", "CreateEventA;CreateEventW;CreateMutexA;CreateMutexW;ReleaseMutex;ResetEvent;SetEvent;WaitForMultipleObjects;WaitForSingleObject"},
+    {"api-ms-win-core-sysinfo-l1-1-0.dll", "kernel32.dll", "GetLocalTime;GetNativeSystemInfo;GetSystemInfo;GetSystemTime;GetTickCount;GetVersionExA;GetVersionExW"},
+    {"api-ms-win-crt-heap-l1-1-0.dll", "ucrtbase.dll", "calloc;free;malloc;realloc"},
+    {"api-ms-win-crt-runtime-l1-1-0.dll", "ucrtbase.dll", "_c_exit;_cexit;_exit;_initterm;exit"},
+    {"api-ms-win-crt-stdio-l1-1-0.dll", "ucrtbase.dll", "_fileno;fclose;feof;ferror;fflush;fopen;fprintf;fread;ftell;fwrite;printf"},
+    {"api-ms-win-crt-string-l1-1-0.dll", "ucrtbase.dll", "strcmp;strlen;wcscmp;wcslen"},
+    {"ext-ms-win-gdi-draw-l1-1-0.dll", "gdi32.dll", "BitBlt;CreateCompatibleBitmap;CreateCompatibleDC;DeleteDC;DeleteObject;SelectObject;StretchBlt"},
+    {"ext-ms-win-ntuser-window-l1-1-0.dll", "user32.dll", "CreateWindowExA;CreateWindowExW;DestroyWindow;ShowWindow;UpdateWindow"}
+};
+
+static int win_api_set_name(const char *module)
+{
+    return module && (win_prefix(module, "api-ms-win-") || win_prefix(module, "ext-ms-win-"));
+}
+
+static const win_api_set_mapping *win_api_set_mapping_find(const char *contract)
+{
+    size_t i;
+    if (!win_api_set_name(contract)) return NULL;
+    for (i = 0u; i < sizeof(win_api_set_mappings) / sizeof(win_api_set_mappings[0]); ++i)
+        if (win_equal(contract, win_api_set_mappings[i].contract)) return &win_api_set_mappings[i];
+    return NULL;
+}
+
+static int win_api_set_export_listed(const win_api_set_mapping *mapping, const char *name)
+{
+    const char *at;
+    size_t length;
+    if (!mapping || !name || !*name) return 0;
+    length = strlen(name);
+    for (at = mapping->exports; *at;) {
+        const char *end = strchr(at, ';');
+        size_t item = end ? (size_t)(end - at) : strlen(at);
+        if (item == length && !memcmp(at, name, length)) return 1;
+        if (!end) break;
+        at = end + 1;
+    }
+    return 0;
+}
+
+static const char *win_api_set_fallback_host(const char *contract)
+{
+    if (win_prefix(contract, "api-ms-win-crt-")) return "ucrtbase.dll";
+    if (win_prefix(contract, "api-ms-win-core-rtlsupport-")) return "ntdll.dll";
+    if (win_prefix(contract, "api-ms-win-core-com-") || win_prefix(contract, "ext-ms-win-com-")) return "ole32.dll";
+    if (win_prefix(contract, "ext-ms-win-ntuser-")) return "user32.dll";
+    if (win_prefix(contract, "ext-ms-win-gdi-")) return "gdi32.dll";
+    if (win_prefix(contract, "ext-ms-win-advapi32-")) return "advapi32.dll";
+    if (win_prefix(contract, "ext-ms-win-shell32-")) return "shell32.dll";
+    if (win_prefix(contract, "ext-ms-win-oleaut32-")) return "oleaut32.dll";
+    return "kernel32.dll";
+}
+
 #include "xxemul_windows_export_index.inc"
 
 static int win_index_crt(const char *name, int *found)
@@ -5046,7 +5135,10 @@ static int win_catalogue_module(const char *module)
             if (win_index_modules[i].catalogue && win_profile_module_equal(module, win_index_modules[i].name)) return 1;
     } else for (i = 0u; i < sizeof(win_catalogue_exports) / sizeof(win_catalogue_exports[0]); ++i)
         if (win_profile_module_equal(module, win_catalogue_exports[i].module)) return 1;
-    return win_profile_module_equal(module, "kernelbase.dll") || win_prefix(module, "api-ms-win-core-");
+    /* API-set admission is checked separately. Once admitted, the contract
+     * itself owns the synthetic EAT so import provenance never collapses to
+     * the implementation host's name. */
+    return win_profile_module_equal(module, "kernelbase.dll") || win_api_set_name(module);
 }
 static int win_catalogue_case_mismatch(const char *name)
 {
@@ -5136,7 +5228,9 @@ static const win_export_spec *win_explicit_export(const char *module, uint16_t o
     }
     return NULL;
 }
-static int win_export_for_module(const char *module, const char *name);
+static int win_export_for_module(xxemul_windows *process, const char *module, const char *name);
+static int win_host_export_known(xxemul_windows *process, const char *host, const char *name);
+static win_api_set_status win_api_set_validate(xxemul_windows *process, const char *contract, const char *name, const char **host);
 static uint32_t win_registry_find_path(win_registry *registry, const uint16_t *path, int create, int volatile_key, int *key);
 static int win_reg_name_equal(const uint16_t *a, const uint16_t *b);
 #include "xxemul_windows_version.inc"
@@ -5235,6 +5329,7 @@ static uint64_t win_resolve_entry_mapped(xxemul_windows *process, const char *mo
     if (mapped == NULL) return 0;
     if (mapped->real) return win_dll_export(process, mapped, name, 0u, explicit_export && !explicit_export->name);
     module = mapped->name;
+    if (win_api_set_name(module) && win_api_set_validate(process, module, name, NULL) != WIN_API_SET_OK) return 0u;
     if (win_version_hides_export(process, module, name)) {
         win_version_missing(process, module, name);
         return 0u;
@@ -5271,7 +5366,7 @@ static uint64_t win_resolve_entry_mapped(xxemul_windows *process, const char *mo
      * rules. An unmodeled dependency (MSVBVM60.DLL, vbrun, a third-party
      * runtime) must still bind: its exports are not in our catalogue, and
      * refusing them makes the whole image unloadable (46 VB6 protectors). */
-    if (mapped->catalogue && win_catalogue_export_of(name) && !win_export_for_module(module, name)) return 0u;
+    if (mapped->catalogue && win_catalogue_export_of(name) && !win_export_for_module(process, module, name)) return 0u;
     if (!explicit_export) explicit_export = win_explicit_export(module, 0u, name);
     if (mapped->strict && !explicit_export) return 0u;
     if (!explicit_export && mapped->modeled && name[0] == '#') return 0u;
@@ -5381,6 +5476,12 @@ static uint64_t win_resolve_ordinal(xxemul_windows *process, const char *module,
     const win_export_spec *spec = win_explicit_export(module, ordinal, NULL);
     win_module *mapped;
     size_t i;
+    if (win_api_set_name(module) && !process->emulator->windows_api_set_compatibility) {
+        char label[16];
+        snprintf(label, sizeof(label), "#%u", (unsigned)ordinal);
+        (void)win_api_set_validate(process, module, label, NULL);
+        return 0u;
+    }
     if (spec) return win_resolve_spec(process, spec);
     if (!ordinal) return 0u;
     if (!win_explicit_module(module)) {
@@ -5541,7 +5642,7 @@ static int win_bind_imports(xxemul_windows *process, const uint8_t *optional, si
              * callable thunks, so synthesize an API-only module for such a
              * dependency instead of failing process creation outright. */
             if (!dependency && process->emulator->arch != XXEMUL_ARCH_ARM &&
-                !win_native_required(process, module) && !win_equal(module, "cabinet.dll"))
+                !win_native_required(process, module) && !win_equal(module, "cabinet.dll") && !win_api_set_name(module))
                 dependency = win_find_module(process, module, 1);
         }
         if (!dependency) {
@@ -6549,6 +6650,10 @@ void xxemul_windows_destroy(xxemul_windows *process)
     }
     for (i = 0u; i < 26u; ++i) if (process->drive_images[i]) xxemul_fat_close(process->drive_images[i]);
     for (i = 0u; i < 26u; ++i) free(process->drive_roots[i]);
+    if (process->scratch) {
+        win_scratch_free(process->scratch, 1);
+        process->scratch = NULL;
+    }
     for (i = 0u; i < process->registry.value_count; ++i) free(process->registry.values[i].data);
     win_registry_file_close(process->registry_file);
     for (i = 0u; i < process->module_count; ++i) {
@@ -7180,8 +7285,14 @@ static const char *win_export_owner_search(const char *name)
     return "kernel32.dll";
 }
 
-static int win_export_matches_module(const char *module, const char *name, const win_catalogue_export *catalogue, const char *owner)
+static int win_export_matches_module(xxemul_windows *process, const char *module, const char *name, const win_catalogue_export *catalogue, const char *owner)
 {
+    const win_api_set_mapping *mapping = win_api_set_mapping_find(module);
+    /* Exact contracts expose only their own listed exports, and only when the
+     * selected host actually models that name. Compatibility mode deliberately
+     * retains the former prefix behavior for packer/manual-EAT consumers. */
+    if (mapping && !process->emulator->windows_api_set_compatibility)
+        return win_api_set_export_listed(mapping, name) && win_host_export_known(process, mapping->host, name);
     /* A catalogue entry that explicitly names ntdll owns that export there,
      * even when the generic owner table would alias a CRT-style name into
      * msvcrt.dll (ntdll really exports memcpy/_chkstk and friends). */
@@ -7197,18 +7308,82 @@ static int win_export_matches_module(const char *module, const char *name, const
     if (win_math_msvcrt(module) && win_prefix(name, "__stdio_common_")) return 0;
     if (win_math_crt_name(module) && win_crt_api(name)) return 1;
     if (win_equal(module, "coredll.dll")) return !win_equal(owner, "msvcrt.dll");
-    if (win_equal(module, "kernelbase.dll") || win_prefix(module, "api-ms-win-core-")) return win_equal(owner, "kernel32.dll");
+    if (win_equal(module, "kernelbase.dll") || (win_api_set_name(module) && process->emulator->windows_api_set_compatibility &&
+                                               win_equal(win_api_set_fallback_host(module), "kernel32.dll")))
+        return win_equal(owner, "kernel32.dll");
     if (win_equal(module, "ucrtbase.dll") || win_prefix(module, "api-ms-win-crt-")) return win_equal(owner, "msvcrt.dll");
+    if (win_api_set_name(module)) {
+        const char *host = mapping ? mapping->host : win_api_set_fallback_host(module);
+        return win_export_for_module(process, host, name);
+    }
     return win_equal(module, owner);
 }
 
-static int win_export_for_module(const char *module, const char *name)
+static int win_export_for_module(xxemul_windows *process, const char *module, const char *name)
 {
     if (win_index_ready() && WIN_INDEX_LOAD(&win_index_state) == 3L) {
         const win_index_entry *entry = win_index_find(name, -1, NULL);
-        if (entry) return win_export_matches_module(module, name, entry->catalogue, entry->owner);
+        if (entry) return win_export_matches_module(process, module, name, entry->catalogue, entry->owner);
     }
-    return win_export_matches_module(module, name, win_catalogue_export_of(name), win_export_owner_search(name));
+    return win_export_matches_module(process, module, name, win_catalogue_export_of(name), win_export_owner_search(name));
+}
+
+static int win_host_export_known(xxemul_windows *process, const char *host, const char *name)
+{
+    const win_export_spec *spec;
+    size_t i;
+    int known = 0;
+    if (win_version_hides_export(process, host, name)) return 0;
+    spec = win_explicit_export(host, 0u, name);
+    if (spec) return !spec->unsupported;
+    if (win_index_ready() && WIN_INDEX_LOAD(&win_index_state) == 3L) known = win_index_find(name, -1, NULL) != NULL;
+    if (!known) {
+        known = win_catalogue_export_of(name) != NULL;
+        for (i = 0u; !known && i < sizeof(win_explicit_exports) / sizeof(win_explicit_exports[0]); ++i)
+            known = win_explicit_exports[i].name && !strcmp(name, win_explicit_exports[i].name);
+        for (i = 0u; !known && i < sizeof(win_export_names) / sizeof(win_export_names[0]); ++i) known = !strcmp(name, win_export_names[i]);
+        for (i = 0u; !known && i < sizeof(win_extra_export_names) / sizeof(win_extra_export_names[0]); ++i) known = !strcmp(name, win_extra_export_names[i]);
+        for (i = 0u; !known && i < sizeof(win_crt_names) / sizeof(win_crt_names[0]); ++i) known = !strcmp(name, win_crt_names[i]);
+    }
+    for (i = 0u; i < sizeof(win_nested_exports) / sizeof(win_nested_exports[0]); ++i)
+        if (win_equal(host, win_nested_exports[i].module) && !strcmp(name, win_nested_exports[i].name)) return 1;
+    if ((win_equal(host, "msvcrt.dll") || win_equal(host, "ucrtbase.dll")) && win_crt_data_export_name(name)) return 1;
+    return known && win_export_for_module(process, host, name);
+}
+
+static win_api_set_status win_api_set_validate(xxemul_windows *process, const char *contract, const char *name, const char **host)
+{
+    const win_api_set_mapping *mapping = win_api_set_mapping_find(contract);
+    const char *selected;
+    win_api_set_status status = WIN_API_SET_OK;
+    if (!win_api_set_name(contract)) return WIN_API_SET_NOT_CONTRACT;
+    if (!mapping) status = WIN_API_SET_UNKNOWN_CONTRACT;
+    else if (name && !win_api_set_export_listed(mapping, name)) status = WIN_API_SET_EXPORT_MISMATCH;
+    else if (name && !win_host_export_known(process, mapping->host, name)) status = WIN_API_SET_UNIMPLEMENTED_EXPORT;
+    selected = mapping ? mapping->host : win_api_set_fallback_host(contract);
+    if (status != WIN_API_SET_OK && process->emulator->windows_api_set_compatibility) {
+        /* EAT construction probes every catalogued name; report the fallback
+         * when an actual import/lookup uses it, not for each harmless probe. */
+        win_module *mapped = win_find_module(process, contract, 0);
+        if (!mapped || !mapped->building)
+            fprintf(stderr, "[xxemul api-set] compatibility fallback: %s!%s -> %s\n", contract, name ? name : "<module>", selected);
+        if (host) *host = selected;
+        return WIN_API_SET_OK;
+    }
+    if (status == WIN_API_SET_UNKNOWN_CONTRACT) {
+        process->last_error = 126u;
+        snprintf(process->emulator->windows_error, sizeof(process->emulator->windows_error),
+                 "Unknown Windows API-set contract '%s'; prefix fallback requires the opt-in compatibility profile.", contract);
+    } else if (status == WIN_API_SET_EXPORT_MISMATCH) {
+        process->last_error = 127u;
+        snprintf(process->emulator->windows_error, sizeof(process->emulator->windows_error), "Windows API-set contract '%s' does not export '%s'.", contract, name);
+    } else if (status == WIN_API_SET_UNIMPLEMENTED_EXPORT) {
+        process->last_error = 127u;
+        snprintf(process->emulator->windows_error, sizeof(process->emulator->windows_error),
+                 "Windows API-set contract '%s' export '%s' is known but unimplemented in modeled host '%s'.", contract, name, selected);
+    }
+    if (status == WIN_API_SET_OK && host) *host = selected;
+    return status;
 }
 
 /* Windows 10 22H2 x64 service numbers; win64_service_id() has the other versions.
@@ -7338,7 +7513,7 @@ static int win_module_exports(xxemul_windows *process, win_module *module)
     }
     for (i = 0u; i < sizeof(win_crt_data_exports) / sizeof(win_crt_data_exports[0]); ++i) {
         const char *name = crtdll ? win_crt_data_exports[i].crtdll_name : win_crt_data_exports[i].name;
-        if (!name || (!crtdll && !win_export_for_module(module->name, name))) continue;
+        if (!name || (!crtdll && !win_export_for_module(process, module->name, name))) continue;
         entries[count].name = name;
         entries[count].address = win_resolve(process, module->name, name);
         entries[count].ordinal = 0u;
@@ -7666,12 +7841,12 @@ static win_module *win_find_module(xxemul_windows *process, const char *name, in
     }
     for (i = 0u; i < process->module_count; ++i)
         if (process->modules[i].live && win_equal(process->modules[i].name, normalized)) return &process->modules[i];
-    /* A UCRT API-set import uses the host module's handle and exports.
-     * Keep an explicitly selected guest DLL eligible for native binding. */
-    if (win_prefix(normalized, "api-ms-win-crt-") && !win_native_required(process, normalized)) {
-        const char *host = win_dll_api_set_host(normalized);
-        if (create && win_native_required(process, host)) return win_native_module(process, host);
-        return win_find_module(process, host, create);
+    /* Keep the versioned contract as the synthetic module identity. The exact
+     * mapping selects and validates its implementation without rewriting import
+     * provenance to kernel32/ucrtbase. Unknown contracts require opt-in fallback. */
+    if (win_api_set_name(normalized) && !win_api_set_mapping_find(normalized) && !process->emulator->windows_api_set_compatibility) {
+        if (create) (void)win_api_set_validate(process, normalized, NULL, NULL);
+        return NULL;
     }
     if (create && win_native_required(process, normalized)) {
         process->last_error = 120u;
@@ -7708,22 +7883,22 @@ static win_module *win_find_module(xxemul_windows *process, const char *name, in
         for (i = 0u; i < win_index_entry_count; ++i) {
             const win_index_entry *entry = &win_index_entries[i];
             if (entry->kind == WIN_INDEX_EXPLICIT || (ce && entry->kind == WIN_INDEX_CATALOGUE)) continue;
-            if (win_export_matches_module(module->name, entry->name, entry->catalogue, entry->owner) &&
+            if (win_export_matches_module(process, module->name, entry->name, entry->catalogue, entry->owner) &&
                 !win_version_hides_export(process, module->name, entry->name) && !win_resolve_mapped(process, module->name, entry->name, module)) goto failed;
         }
     } else {
         if (!win_equal(module->name, "coredll.dll"))
             for (i = 0u; i < sizeof(win_catalogue_exports) / sizeof(win_catalogue_exports[0]); ++i)
-                if (win_export_for_module(module->name, win_catalogue_exports[i].name) && !win_version_hides_export(process, module->name, win_catalogue_exports[i].name) &&
+                if (win_export_for_module(process, module->name, win_catalogue_exports[i].name) && !win_version_hides_export(process, module->name, win_catalogue_exports[i].name) &&
                     !win_resolve_mapped(process, module->name, win_catalogue_exports[i].name, module)) goto failed;
         for (i = 0u; i < sizeof(win_export_names) / sizeof(win_export_names[0]); ++i)
-            if (win_export_for_module(module->name, win_export_names[i]) && !win_version_hides_export(process, module->name, win_export_names[i]) &&
+            if (win_export_for_module(process, module->name, win_export_names[i]) && !win_version_hides_export(process, module->name, win_export_names[i]) &&
                     !win_resolve_mapped(process, module->name, win_export_names[i], module)) goto failed;
         for (i = 0u; i < sizeof(win_extra_export_names) / sizeof(win_extra_export_names[0]); ++i)
-            if (win_export_for_module(module->name, win_extra_export_names[i]) && !win_version_hides_export(process, module->name, win_extra_export_names[i]) &&
+            if (win_export_for_module(process, module->name, win_extra_export_names[i]) && !win_version_hides_export(process, module->name, win_extra_export_names[i]) &&
                     !win_resolve_mapped(process, module->name, win_extra_export_names[i], module)) goto failed;
         for (i = 0u; i < sizeof(win_crt_names) / sizeof(win_crt_names[0]); ++i)
-            if (win_export_for_module(module->name, win_crt_names[i]) && !win_resolve_mapped(process, module->name, win_crt_names[i], module)) goto failed;
+            if (win_export_for_module(process, module->name, win_crt_names[i]) && !win_resolve_mapped(process, module->name, win_crt_names[i], module)) goto failed;
     }
     for (i = 0u; i < sizeof(win_nested_exports) / sizeof(win_nested_exports[0]); ++i)
         if (win_equal(module->name, win_nested_exports[i].module) && !win_version_hides_export(process, module->name, win_nested_exports[i].name) &&
@@ -7788,6 +7963,7 @@ static int win_loadable_module(xxemul_windows *process, const char *name)
     for (at = name; *at; ++at)
         if (*at == '/' || *at == '\\') base = at + 1;
     if (!win_copy(normalized, sizeof(normalized), base)) return 0;
+    for (index = 0u; normalized[index]; ++index) normalized[index] = (char)tolower((unsigned char)normalized[index]);
     if (!strchr(normalized, '.')) {
         length = strlen(normalized);
         if (length + 5u > sizeof(normalized)) return 0;
@@ -7799,8 +7975,12 @@ static int win_loadable_module(xxemul_windows *process, const char *name)
 #if XXEMUL_ENABLE_DOTNET
     if (win_equal(normalized, "mscoree.dll")) return 1;
 #endif
-    return win_suffix(normalized, ".dll") && (win_prefix(normalized, "api-ms-win-") || win_prefix(normalized, "ext-ms-win-") || win_math_crt_name(normalized) ||
-                                              win_prefix(normalized, "msvcp") || win_prefix(normalized, "vcruntime"));
+    if (win_api_set_name(normalized)) {
+        if (win_api_set_mapping_find(normalized) || process->emulator->windows_api_set_compatibility) return 1;
+        (void)win_api_set_validate(process, normalized, NULL, NULL);
+        return 0;
+    }
+    return win_suffix(normalized, ".dll") && (win_math_crt_name(normalized) || win_prefix(normalized, "msvcp") || win_prefix(normalized, "vcruntime"));
 }
 
 static const char *win_module_name(xxemul_windows *process, uint64_t handle)
@@ -7859,11 +8039,14 @@ static const char *win_mounted_root(const xxemul_windows *process, const char *g
     return process->drive_roots[drive - 'A'];
 }
 
+static char win_scratch_drive_root(xxemul_windows *process, const char *host, char *root, size_t capacity);
 /* The root of the guest drive a host path lies in; returns its letter or 0.
  * The working directory (C:) comes first. */
 static char win_host_drive_root(xxemul_windows *process, const char *host, char *root, size_t capacity)
 {
     size_t i, length;
+    char scratch_letter = win_scratch_drive_root(process, host, root, capacity);
+    if (scratch_letter) return scratch_letter;
     if (!win_working_root(process, root, capacity)) return 0;
     length = strlen(root);
     while (length > 1u && root[length - 1u] == '/') --length;
@@ -7896,7 +8079,7 @@ static win_module *win_module_file_at(xxemul_windows *process, const char *path,
     return NULL;
 }
 
-static int win_guest_path(xxemul_windows *process, const char *guest, char *host, size_t capacity)
+static int win_guest_path_original(xxemul_windows *process, const char *guest, char *host, size_t capacity)
 {
     char relative[1024], combined[2048], program[1024], working[1024], root[2048];
     const char *suffix, *mounted = win_mounted_root(process, guest, NULL);
@@ -8489,12 +8672,13 @@ static uint32_t win_create_empty_file(xxemul_windows *process, const char *guest
 {
     char host[2048];
     if (!win_guest_path(process, guest, host, sizeof(host))) return 3u;
+    if (!win_scratch_prepare(process)) return 112u;
 #if defined(_WIN32)
     {
         HANDLE file = CreateFileA(host, GENERIC_WRITE, 0, NULL, CREATE_NEW, attributes | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
         if (file == INVALID_HANDLE_VALUE) return (uint32_t)GetLastError();
         CloseHandle(file);
-        return 0u;
+        return win_scratch_record(process, host, XXEMUL_WINDOWS_SCRATCH_CREATE, NULL) ? 0u : 112u;
     }
 #else
     {
@@ -8523,7 +8707,7 @@ static uint32_t win_create_empty_file(xxemul_windows *process, const char *guest
         close(directory);
         if (file < 0) return win_temp_error(saved);
         if (close(file)) return win_temp_error(errno);
-        return 0u;
+        return win_scratch_record(process, host, XXEMUL_WINDOWS_SCRATCH_CREATE, NULL) ? 0u : 112u;
     }
 #endif
 }
@@ -8645,7 +8829,7 @@ static uint32_t win_fat_last_error(uint16_t err);
 
 static xxemul_status win_change_host_directory(xxemul_windows *process, const char *name, const uint64_t *arg, uint64_t *result)
 {
-    char guest[1024], host[2048], root[2048];
+    char guest[1024], original[2048], host[2048], root[2048];
     int removing = win_prefix(name, "RemoveDirectory");
     const char *relative = NULL;
     struct xxemul_fat *image = NULL;
@@ -8660,23 +8844,30 @@ static xxemul_status win_change_host_directory(xxemul_windows *process, const ch
         else *result = 1u;
         return XXEMUL_STATUS_OK;
     }
-    if (!win_guest_path(process, guest, host, sizeof(host)) || !win_working_root(process, root, sizeof(root))) {
+    if (!win_guest_path_original(process, guest, original, sizeof(original)) ||
+        !win_guest_path(process, guest, host, sizeof(host)) || !win_working_root(process, root, sizeof(root))) {
         process->last_error = 3u;
         return XXEMUL_STATUS_OK;
     }
     if (win_mounted_root(process, guest, NULL)) (void)win_copy(root, sizeof(root), win_mounted_root(process, guest, NULL));
     size_t root_length = strlen(root);
     while (root_length > 1u && root[root_length - 1u] == '/') root[--root_length] = '\0';
-    if (win_equal(root, host)) {
+    if (win_equal(root, original)) {
         process->last_error = removing ? 5u : 183u;
         return XXEMUL_STATUS_OK;
     }
 
+    if (!win_scratch_prepare(process)) return XXEMUL_STATUS_OK;
 #if defined(_WIN32)
-    if (removing ? RemoveDirectoryA(host) : CreateDirectoryA(host, NULL)) *result = 1u;
-    else process->last_error = (uint32_t)GetLastError();
+    if (removing ? RemoveDirectoryA(host) : CreateDirectoryA(host, NULL)) {
+        if (win_scratch_record(process, host, removing ? XXEMUL_WINDOWS_SCRATCH_RMDIR : XXEMUL_WINDOWS_SCRATCH_MKDIR, NULL)) *result = 1u;
+        else process->last_error = 112u;
+    } else process->last_error = (uint32_t)GetLastError();
 #else
-    if ((removing ? rmdir(host) : mkdir(host, 0700)) == 0) *result = 1u;
+    if ((removing ? rmdir(host) : mkdir(host, 0700)) == 0) {
+        if (win_scratch_record(process, host, removing ? XXEMUL_WINDOWS_SCRATCH_RMDIR : XXEMUL_WINDOWS_SCRATCH_MKDIR, NULL)) *result = 1u;
+        else process->last_error = 112u;
+    }
     else if (errno == EEXIST) process->last_error = removing ? 145u : 183u;
     else if (errno == ENOTEMPTY) process->last_error = 145u;
     else if (errno == ENOTDIR && removing) process->last_error = 267u;
@@ -8742,6 +8933,8 @@ static int win_commit_open(xxemul_windows *process, const char *host, int flags,
 }
 #endif
 
+#include "xxemul_windows_journal.inc"
+
 #if !defined(_WIN32)
 static win_file_attribute *win_file_attribute_at(xxemul_windows *process, const char *path, const struct stat *info, int create)
 {
@@ -8792,8 +8985,10 @@ static uint32_t win_set_file_attributes(xxemul_windows *process, const char *gue
 {
     char host[2048];
     if (!win_guest_path(process, guest, host, sizeof(host))) return 5u;
+    if (!win_scratch_prepare(process)) return 112u;
 #if defined(_WIN32)
-    return SetFileAttributesA(host, flags) ? 0u : (uint32_t)GetLastError();
+    if (!SetFileAttributesA(host, flags)) return (uint32_t)GetLastError();
+    return win_scratch_record(process, host, XXEMUL_WINDOWS_SCRATCH_METADATA, NULL) ? 0u : 112u;
 #else
     {
         struct stat info;
@@ -8827,7 +9022,7 @@ static uint32_t win_set_file_attributes(xxemul_windows *process, const char *gue
         }
         if (close(fd)) return win_commit_error(errno);
         entry->logical = flags & 0x20u;
-        return 0u;
+        return win_scratch_record(process, host, XXEMUL_WINDOWS_SCRATCH_METADATA, NULL) ? 0u : 112u;
     }
 #endif
 }
@@ -8837,8 +9032,10 @@ static uint32_t win_copy_file(xxemul_windows *process, const char *source, const
     char from[2048], to[2048];
     if (!win_guest_path(process, source, from, sizeof(from)) || !win_guest_path(process, destination, to, sizeof(to))) return 5u;
     if (win_equal(to, process->program_path)) return 5u;
+    if (!win_scratch_prepare(process)) return 112u;
 #if defined(_WIN32)
-    return CopyFileA(from, to, fail_if_exists) ? 0u : (uint32_t)GetLastError();
+    if (!CopyFileA(from, to, fail_if_exists)) return (uint32_t)GetLastError();
+    return win_scratch_record(process, to, XXEMUL_WINDOWS_SCRATCH_WRITE, from) ? 0u : 112u;
 #else
     {
         int input = -1, output = -1;
@@ -8896,6 +9093,7 @@ static uint32_t win_copy_file(xxemul_windows *process, const char *source, const
     done:
         if (output >= 0 && close(output) && !error) error = win_commit_error(errno);
         if (input >= 0 && close(input) && !error) error = win_commit_error(errno);
+        if (!error && !win_scratch_record(process, to, XXEMUL_WINDOWS_SCRATCH_WRITE, from)) error = 112u;
         return error;
     }
 #endif
@@ -9237,6 +9435,10 @@ static uint64_t win_file_open(xxemul_windows *process, const char *guest_path, u
         process->last_error = 4u;
         return WIN_INVALID_HANDLE;
     }
+    if ((disposition == 2u || disposition == 5u) && !win_scratch_prepare(process)) {
+        process->last_error = 112u;
+        return WIN_INVALID_HANDLE;
+    }
     if (disposition == 1u || (disposition == 4u && !exists)) {
         /* Create exclusively, then open with the caller's requested stream access. */
         uint32_t error = win_create_empty_file(process, guest_path, 0x80u); /* FILE_ATTRIBUTE_NORMAL */
@@ -9253,6 +9455,11 @@ static uint64_t win_file_open(xxemul_windows *process, const char *guest_path, u
         io = xx_io_file_open(host_path, "rb");
     }
     if (io == NULL) goto fail;
+    if ((disposition == 2u || disposition == 5u) && !win_scratch_record(process, host_path, XXEMUL_WINDOWS_SCRATCH_WRITE, NULL)) {
+        xx_io_close(io);
+        process->last_error = 112u;
+        return WIN_INVALID_HANDLE;
+    }
     memset(&process->handles[i], 0, sizeof(process->handles[i]));
     process->handles[i].io = io;
     (void)win_copy(process->handles[i].file_path, sizeof(process->handles[i].file_path), host_path);
@@ -9430,6 +9637,10 @@ static xxemul_status win_set_file_times(xxemul_windows *process, win_handle *ent
     for (index = 0u; index < 3u; ++index) {
         if (arg[index + 1u] != 0u && !win_load(process, arg[index + 1u], 8u, &values[index])) return XXEMUL_STATUS_ADDRESS_FAULT;
     }
+    if (!win_scratch_prepare(process)) {
+        process->last_error = 112u;
+        return XXEMUL_STATUS_OK;
+    }
 #if defined(_WIN32)
     {
         HANDLE host;
@@ -9442,8 +9653,8 @@ static xxemul_status win_set_file_times(xxemul_windows *process, win_handle *ent
                 selected[index] = &times[index];
             }
         }
-        host = CreateFileA(entry->file_path, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
-                           NULL);
+        host = CreateFileA(entry->file_path, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
         if (host == INVALID_HANDLE_VALUE) {
             process->last_error = GetLastError();
             return XXEMUL_STATUS_OK;
@@ -9481,6 +9692,10 @@ static xxemul_status win_set_file_times(xxemul_windows *process, win_handle *ent
         else *result = 1u;
     }
 #endif
+    if (*result && !win_scratch_record(process, entry->file_path, XXEMUL_WINDOWS_SCRATCH_METADATA, NULL)) {
+        *result = 0u;
+        process->last_error = 112u;
+    }
     return XXEMUL_STATUS_OK;
 }
 
@@ -10203,7 +10418,9 @@ static uint64_t win_file_write(xxemul_windows *process, uint64_t handle, uint64_
             fflush(stream);
         }
     } else {
-        result = io == NULL ? -1 : xx_io_write(io, bytes, (size_t)count);
+        win_handle *file = win_handle_at(process, handle);
+        const char *path = file && file->kind == WIN_HANDLE_FILE && file->file_path[0] ? file->file_path : NULL;
+        result = (ssize_t)win_scratch_io_write(process, io, path, bytes, (size_t)count);
     }
     free(bytes);
     if (result >= 0 && bytes_written != 0 && !win_store(process, bytes_written, 4u, (uint32_t)result)) result = -1;
@@ -12006,8 +12223,11 @@ static xxemul_status win_stdio_format_ex(xxemul_windows *process, uint64_t strea
                 }
             }
         } else if (offset < WIN_MAX_CRT_FDS * stride && offset % stride == 0u) {
-            xx_io_device *opened = win_handle_io(process, win_crt_handle(process, offset / stride));
-            if (opened == NULL || xx_io_write(opened, out.bytes, out.length) != (int64_t)out.length) {
+            uint64_t handle = win_crt_handle(process, offset / stride);
+            win_handle *file = win_handle_at(process, handle);
+            xx_io_device *opened = win_handle_io(process, handle);
+            const char *path = file && file->kind == WIN_HANDLE_FILE ? file->file_path : NULL;
+            if (win_scratch_io_write(process, opened, path, out.bytes, out.length) != (int64_t)out.length) {
                 *result = UINT32_MAX;
                 status = win_crt_errno(process, 9u);
             }
@@ -12093,12 +12313,12 @@ static xxemul_status win_crt_fputc(xxemul_windows *process, uint8_t ch, uint64_t
     if (offset < (uint64_t)WIN_MAX_CRT_FDS * stride && offset % stride == 0u) {
         size_t fd = (size_t)(offset / stride);
         uint64_t handle = win_crt_handle(process, fd);
+        win_handle *file = win_handle_at(process, handle);
         xx_io_device *opened = win_handle_io(process, handle);
-        if (opened != NULL) {
-            if (xx_io_write(opened, &ch, 1) == 1) {
-                *result = ch;
-                return XXEMUL_STATUS_OK;
-            }
+        const char *path = file && file->kind == WIN_HANDLE_FILE ? file->file_path : NULL;
+        if (win_scratch_io_write(process, opened, path, &ch, 1) == 1) {
+            *result = ch;
+            return XXEMUL_STATUS_OK;
         }
     }
     *result = UINT32_MAX;
@@ -12930,7 +13150,9 @@ static xxemul_status win_open_file_legacy(xxemul_windows *process, const uint64_
             char host[2048];
             if (!win_guest_path(process, path, host, sizeof(host)) || win_equal(host, process->program_path)) error = 5u;
             else if (!xx_io_file_exists_a(host)) error = 2u;
+            else if (!win_scratch_prepare(process)) error = 112u;
             else if (!xx_io_file_remove_a(host)) error = 5u;
+            else if (!win_scratch_record(process, host, XXEMUL_WINDOWS_SCRATCH_DELETE, NULL)) error = 112u;
             else *result = 1u;
         } else {
             uint32_t access = operation == WIN_OF_CREATE || mode == 2u ? 0xc0000000u : mode == 1u ? 0x40000000u : 0x80000000u;
@@ -13038,7 +13260,9 @@ static xxemul_status win_legacy_write(xxemul_windows *process, const uint64_t *a
     }
     if (count == 0u) {
         int64_t position = xx_io_tell(handle->io);
-        if (position < 0 || xx_io_resize(handle->io, position) != 0) process->last_error = 5u;
+        if (!win_scratch_prepare(process)) process->last_error = 112u;
+        else if (position < 0 || xx_io_resize(handle->io, position) != 0) process->last_error = 5u;
+        else if (!win_scratch_record(process, handle->file_path, XXEMUL_WINDOWS_SCRATCH_WRITE, NULL)) process->last_error = 112u;
         else *result = 0u;
         return XXEMUL_STATUS_OK;
     }
@@ -13051,9 +13275,9 @@ static xxemul_status win_legacy_write(xxemul_windows *process, const uint64_t *a
         free(buffer);
         return XXEMUL_STATUS_ADDRESS_FAULT;
     }
-    written = xx_io_write(handle->io, buffer, count);
+    written = (ssize_t)win_scratch_io_write(process, handle->io, handle->file_path, buffer, count);
     free(buffer);
-    if (written < 0) process->last_error = 5u;
+    if (written < 0) process->last_error = win_scratch_at(process) && win_scratch_at(process)->failed ? 112u : 5u;
     else *result = (uint64_t)written;
     return XXEMUL_STATUS_OK;
 }
@@ -15781,12 +16005,13 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
             /* Lazy thunks permit importing APIs that the guest never calls.
              * An executed unsupported API is reported by the dispatcher.
              * CRT modules must still reject Windows-only function names. */
-            available = !win_equal(module, "msvcrt.dll") && !win_equal(module, "ucrtbase.dll") && !win_prefix(module, "api-ms-win-crt-");
+            available = win_api_set_name(module) ||
+                        (!win_equal(module, "msvcrt.dll") && !win_equal(module, "ucrtbase.dll") && !win_prefix(module, "api-ms-win-crt-"));
             mapped = win_find_module(process, module, 1);
             if (mapped) {
                 if (!available)
                     available = win_api_named(process, win_api_bucket(text), module, text) != NULL ||
-                                (win_crt_api(text) && win_export_for_module(module, text)) || win_crt_data_export_name(text);
+                                (win_crt_api(text) && win_export_for_module(process, module, text)) || win_crt_data_export_name(text);
                 if (available) *result = win_resolve(process, module, text);
             }
         }
@@ -16167,16 +16392,21 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
                 size_t fd = (size_t)(offset / stride);
                 process->crt_fd_eof[fd] = 0;
                 uint64_t handle = win_crt_handle(process, fd);
+                win_handle *file = win_handle_at(process, handle);
                 xx_io_device *opened = win_handle_io(process, handle);
+                const char *path = file && file->kind == WIN_HANDLE_FILE ? file->file_path : NULL;
                 if (opened != NULL) {
                     uint8_t buf[4096];
                     uint64_t done = 0;
                     while (done < total) {
                         size_t chunk = (size_t)(total - done);
+                        int64_t written;
                         if (chunk > sizeof(buf)) chunk = sizeof(buf);
                         if (!win_read(process, arg[0] + done, buf, chunk)) break;
-                        xx_io_write(opened, buf, chunk);
-                        done += chunk;
+                        written = win_scratch_io_write(process, opened, path, buf, chunk);
+                        if (written <= 0) break;
+                        done += (uint64_t)written;
+                        if ((size_t)written != chunk) break;
                     }
                     *result = arg[1] > 0 ? (done / arg[1]) : 0;
                     return XXEMUL_STATUS_OK;
@@ -16460,9 +16690,10 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
             *result = UINT32_MAX;
             return win_crt_errno(process, 2u);
         }
-        if (remove(host_path) != 0) {
+        if (!win_scratch_prepare(process) || remove(host_path) != 0 ||
+            !win_scratch_record(process, host_path, XXEMUL_WINDOWS_SCRATCH_DELETE, NULL)) {
             *result = UINT32_MAX;
-            return win_crt_errno(process, 2u);
+            return win_crt_errno(process, win_scratch_at(process) && win_scratch_at(process)->failed ? 112u : 2u);
         }
         *result = 0;
         return XXEMUL_STATUS_OK;
@@ -16487,7 +16718,9 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
                          : !(entry->file_access & (UINT32_C(0x40000000) | UINT32_C(0x10000000))) ? (secure ? 9u : 13u)
                          : win_file_host_protected(process, entry)                               ? 13u
                                                                                                  : 0u;
+        if (error == 0u && !win_scratch_prepare(process)) error = 112u;
         if (error == 0u && xx_io_resize(entry->io, length) != 0) error = errno == ENOSPC ? 28u : errno == EACCES || errno == EPERM ? 13u : 5u;
+        if (error == 0u && !win_scratch_record(process, entry->file_path, XXEMUL_WINDOWS_SCRATCH_WRITE, NULL)) error = 112u;
         *result = error ? (secure ? error : UINT32_MAX) : 0u;
         return error ? win_crt_errno(process, error) : XXEMUL_STATUS_OK;
     }
@@ -16814,7 +17047,9 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
                 count = (ssize_t)fwrite(bytes, 1u, (size_t)arg[2], arg[0] == 1u ? stdout : stderr);
             }
         } else {
-            count = xx_io_write(opened, bytes, (size_t)arg[2]);
+            win_handle *file = win_handle_at(process, handle);
+            const char *path = file && file->kind == WIN_HANDLE_FILE ? file->file_path : NULL;
+            count = (ssize_t)win_scratch_io_write(process, opened, path, bytes, (size_t)arg[2]);
         }
         free(bytes);
         if (count < 0) {
@@ -16859,9 +17094,13 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
             if (offset < (uint64_t)WIN_MAX_CRT_FDS * stride && offset % stride == 0u) {
                 size_t fd = (size_t)(offset / stride);
                 uint64_t handle = win_crt_handle(process, fd);
+                win_handle *file = win_handle_at(process, handle);
                 xx_io_device *opened = win_handle_io(process, handle);
-                if (opened != NULL) {
-                    xx_io_write(opened, str, len);
+                const char *path = file && file->kind == WIN_HANDLE_FILE ? file->file_path : NULL;
+                if (win_scratch_io_write(process, opened, path, str, len) != (int64_t)len) {
+                    free(str);
+                    *result = UINT32_MAX;
+                    return win_crt_errno(process, 9u);
                 }
             }
         }
@@ -16930,9 +17169,10 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
             *result = UINT32_MAX;
             return win_crt_errno(process, 2u);
         }
-        if (!xx_io_file_remove_a(host_path)) {
+        if (!win_scratch_prepare(process) || !xx_io_file_remove_a(host_path) ||
+            !win_scratch_record(process, host_path, XXEMUL_WINDOWS_SCRATCH_DELETE, NULL)) {
             *result = UINT32_MAX;
-            return win_crt_errno(process, 13u);
+            return win_crt_errno(process, win_scratch_at(process) && win_scratch_at(process)->failed ? 112u : 13u);
         }
         return XXEMUL_STATUS_OK;
     }
@@ -16944,15 +17184,19 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
             *result = UINT32_MAX;
             return win_crt_errno(process, 13u);
         }
+        if (!win_scratch_prepare(process)) {
+            *result = UINT32_MAX;
+            return win_crt_errno(process, 112u);
+        }
 #if defined(_WIN32)
         success = _chmod(host_path, (int)(uint32_t)arg[1]) == 0;
 #else
         struct stat attributes;
         success = stat(host_path, &attributes) == 0 && chmod(host_path, (attributes.st_mode & ~S_IWUSR) | (((uint32_t)arg[1] & 0x80u) != 0u ? S_IWUSR : 0u)) == 0;
 #endif
-        if (!success) {
+        if (!success || !win_scratch_record(process, host_path, XXEMUL_WINDOWS_SCRATCH_METADATA, NULL)) {
             *result = UINT32_MAX;
-            return win_crt_errno(process, errno == ENOENT ? 2u : errno == EACCES ? 13u : 22u);
+            return win_crt_errno(process, win_scratch_at(process) && win_scratch_at(process)->failed ? 112u : errno == ENOENT ? 2u : errno == EACCES ? 13u : 22u);
         }
         return XXEMUL_STATUS_OK;
     }
@@ -18122,9 +18366,12 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
             process->last_error = 5u;
         } else if (!xx_io_file_exists_a(host)) {
             process->last_error = 2u;
+        } else if (!win_scratch_prepare(process)) {
+            process->last_error = 112u;
         } else if (xx_io_file_remove_a(host)) {
             win_forget_file_attributes(process, host);
-            *result = 1u;
+            if (win_scratch_record(process, host, XXEMUL_WINDOWS_SCRATCH_DELETE, NULL)) *result = 1u;
+            else process->last_error = 112u;
         } else process->last_error = 5u;
         return XXEMUL_STATUS_OK;
     }
@@ -18221,8 +18468,10 @@ static xxemul_status win_call(xxemul_windows *process, const win_api *api, const
             }
         }
         position = xx_io_tell(file->io);
-        if (position < 0) process->last_error = 87u;
+        if (!win_scratch_prepare(process)) process->last_error = 112u;
+        else if (position < 0) process->last_error = 87u;
         else if (xx_io_resize(file->io, position)) process->last_error = win_commit_error(errno);
+        else if (!win_scratch_record(process, file->file_path, XXEMUL_WINDOWS_SCRATCH_WRITE, NULL)) process->last_error = 112u;
         else *result = 1u;
         return XXEMUL_STATUS_OK;
     }

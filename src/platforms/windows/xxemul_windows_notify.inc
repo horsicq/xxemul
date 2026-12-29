@@ -31,6 +31,11 @@ static xxemul_status win_dll_invoke(xxemul_windows *process, win_dll_frame *fram
     uint64_t base = frame->current_slot < WIN_MAX_MODULES ? process->modules[frame->current_slot].base : process->image_base;
     /* TLS callback Reserved is always NULL; DllMain has loader-specific data. */
     uint64_t reserved = tls ? 0u : (((frame->startup && frame->reason == 1u) || frame->exiting) ? 1u : 0u);
+    if (tls) {
+        frame->tls_seh_depth = process->seh_depth;
+        if (process->emulator->arch == XXEMUL_ARCH_X86 && width == 4u &&
+            !win_load(process, win_current_teb(process), 4u, &frame->tls_registration)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    }
     if (process->emulator->arch == XXEMUL_ARCH_ARM) {
         xxemul *e = process->emulator;
         uint64_t from = e->arm.pc;
@@ -51,6 +56,7 @@ static xxemul_status win_dll_invoke(xxemul_windows *process, win_dll_frame *fram
             address &= ~UINT64_C(1);
         }
         e->arm.pc = address;
+        frame->callback_sp = e->arm.sp;
         frame->invoking_tls = (uint8_t)tls;
         if (info) {
             memset(info, 0, sizeof(*info));

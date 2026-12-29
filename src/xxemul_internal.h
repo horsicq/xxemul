@@ -506,6 +506,7 @@ struct xxemul {
     uint8_t windows_native_dll_count;
     uint8_t windows_native_policy_locked;
     uint8_t windows_default_actctx;
+    uint8_t windows_api_set_compatibility;
     char windows_native_dlls[XXEMUL_WINDOWS_NATIVE_DLL_MAX_NAMES][XXEMUL_WINDOWS_NATIVE_DLL_NAME_CAPACITY];
     uint64_t fault_address;
     unsigned fault_access;
