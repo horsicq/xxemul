@@ -29,6 +29,9 @@ const guest_backend *dos_backend(void)
         .audio_read = guest_audio_read,
         .audio_discard = guest_audio_discard,
         .audio_idle = guest_audio_idle,
+        .time_us = guest_time_us,
+        .set_speed = guest_set_speed,
+        .instructions_in = guest_instructions_in,
         .save_state = guest_save_state,
         .load_state = guest_load_state,
     };

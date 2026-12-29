@@ -169,8 +169,10 @@ endif()
 
 add_library(xxemul
     include/xxemul/xxemul.h
+    include/xxemul/xxemul_file.h
     src/xxemul_internal.h
     src/xxemul.c
+    src/xxemul_file.c
     src/xxemul_audio.c
     src/xxemul_opl.c
     src/xxemul_cpu.c
@@ -400,6 +402,13 @@ if(XXEMUL_BUILD_VIEWER)
 endif()
 
 if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests)
+    add_executable(xxemul_host_path_tests
+        tests/test_host_path.c
+        src/platforms/xxemul_host_path.c)
+    target_compile_features(xxemul_host_path_tests PRIVATE c_std_11)
+    target_include_directories(xxemul_host_path_tests PRIVATE src)
+    target_link_libraries(xxemul_host_path_tests PRIVATE xxemul::xxemul xxfclib::xxfclib)
+    add_test(NAME xxemul_host_path_tests COMMAND xxemul_host_path_tests)
     if(XXEMUL_ENABLE_M68K AND NOT (WIN32 AND BUILD_SHARED_LIBS))
         add_executable(xxemul_m68k_fast_tests tests/test_m68k_fast.c)
         target_include_directories(xxemul_m68k_fast_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -573,7 +582,7 @@ if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests AND _xxemul_full_p
             add_test(NAME xxemul_mips_fast_path COMMAND xxemul_mips_fast_path_tests)
             set_tests_properties(xxemul_mips_fast_path PROPERTIES TIMEOUT 300)
         endif()
-        foreach(cpu ppc riscv)
+        foreach(cpu ppc riscv sparc)
             string(TOUPPER ${cpu} CPU)
             if(NOT (XXEMUL_ENABLE_${CPU} AND XXEMUL_ENABLE_ELF))
                 continue()
@@ -733,7 +742,7 @@ if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests AND _xxemul_full_p
     target_link_libraries(xxemul_windows_runtime_tests PRIVATE xxemul::xxemul)
     add_test(NAME xxemul_windows_runtime_tests COMMAND xxemul_windows_runtime_tests)
     set_tests_properties(xxemul_windows_runtime_tests PROPERTIES TIMEOUT 30)
-    foreach(component format version heap crt_startup ucrt_stdio mapping memory_status locale startup_abi runtime_services cxx_exceptions)
+    foreach(component format version heap crt_startup crt_math ucrt_stdio mapping memory_status locale startup_abi runtime_services cxx_exceptions)
         add_executable(xxemul_windows_${component}_tests tests/test_windows_${component}.c)
         target_link_libraries(xxemul_windows_${component}_tests PRIVATE xxemul::xxemul)
         add_test(NAME xxemul_windows_${component}_tests COMMAND xxemul_windows_${component}_tests)

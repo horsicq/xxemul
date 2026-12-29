@@ -270,10 +270,12 @@ xxemul_status xxemul_linux_state_prepare(xxemul *emulator, const uint8_t *data, 
     /* 2. The plain part: every index and size the dispatcher trusts. */
     LINUX_STATE_TERMINATE(process->exec_path);
     LINUX_STATE_TERMINATE(process->self_path);
-    LINUX_STATE_TERMINATE(process->workdir);
     LINUX_STATE_TERMINATE(process->cwd);
     LINUX_STATE_TERMINATE(process->image_prefix);
-    LINUX_STATE_TERMINATE(process->image_path);
+    if (!xxemul_host_path_upgrade(process->workdir, sizeof(process->workdir)) ||
+        !xxemul_host_path_upgrade(process->root, sizeof(process->root)) ||
+        !xxemul_host_path_upgrade(process->image_path, sizeof(process->image_path)))
+        goto failed;
     if (process->thread_current >= BSD_MAX_THREADS || process->auxv_size > sizeof(process->auxv_data) ||
         process->first_syscall_count > sizeof(process->first_syscalls) / sizeof(process->first_syscalls[0]) ||
         (process->exec_fd != -1 && (process->exec_fd < 3 || process->exec_fd >= LINUX_MAX_FILES)))
@@ -326,7 +328,8 @@ xxemul_status xxemul_linux_state_prepare(xxemul *emulator, const uint8_t *data, 
         file->image = NULL;
         file->data = NULL;
         file->capacity = 0u; /* until the content is allocated */
-        LINUX_STATE_TERMINATE(file->host_path);
+        if (file->image_backed) LINUX_STATE_TERMINATE(file->host_path);
+        else if (!xxemul_host_path_upgrade(file->host_path, sizeof(file->host_path))) goto failed;
         LINUX_STATE_TERMINATE(file->guest_path);
         if (!file->used || file->size > LINUX_MAX_FILE || file->refs < 0 || file->refs > LINUX_MAX_FDS || file->comm_port < -1 || file->comm_port > 3 ||
             file->pipe < 0 || file->pipe > BSD_PIPE_WRITE || (file->pipe > 1 && (file->peer < -1 || file->peer >= LINUX_MAX_FILES)) ||
@@ -387,7 +390,7 @@ xxemul_status xxemul_linux_state_prepare(xxemul *emulator, const uint8_t *data, 
             process->image = live->image;
             prepared->image_reused = 1;
         } else {
-            xx_io_device *io = xx_io_file_open(process->image_path, process->image_writable ? "r+b" : "rb");
+            xx_io_device *io = xxemul_host_file_open(process->image_path, process->image_writable ? "r+b" : "rb");
             process->image = io ? xxemul_fat_open(io, process->image_writable) : NULL;
             if (!process->image) {
                 if (io) xx_io_close(io);

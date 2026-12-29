@@ -941,7 +941,7 @@ xxemul_status xxemul_win16_mount_drive(xxemul *emulator, char drive, const char 
     if (process->started || process->parent_task || letter < 'D' || letter > 'Z' || process->drive_roots[letter - 'A'])
         return XXEMUL_STATUS_INVALID_ARGUMENT;
     char normalized[sizeof(process->workdir)];
-    if (!xxemul_host_dos_root_path(normalized, sizeof(normalized), host_directory)) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!xxemul_host_root_path(normalized, sizeof(normalized), host_directory)) return XXEMUL_STATUS_INVALID_ARGUMENT;
     size_t length = strlen(normalized) + 1u;
     char *root = malloc(length);
     if (!root) return XXEMUL_STATUS_OUT_OF_MEMORY;
@@ -968,15 +968,6 @@ xxemul_status xxemul_win16_mount_image(xxemul *emulator, char drive, const char 
     return XXEMUL_STATUS_OK;
 }
 
-static const char *mounted_path_suffix(const char *root, const char *host_path)
-{
-    size_t length = strlen(root);
-    if (strncmp(root, host_path, length) || (host_path[length] && !dos_separator(host_path[length]))) return NULL;
-    const char *relative = host_path + length;
-    while (dos_separator(*relative)) ++relative;
-    return relative;
-}
-
 static unsigned host_name_character(char c)
 {
     if (dos_separator(c)) return '\\';
@@ -990,8 +981,11 @@ static unsigned host_name_character(char c)
 const char *win16_directory_entry_name(const xxemul_win16 *process, unsigned drive, const char *host_directory, const char *name)
 {
     const char *root = drive_root(process, drive);
-    const char *directory = root ? mounted_path_suffix(root, host_directory) : NULL;
-    if (!directory) return name;
+    const char *directory = root ? xxemul_host_path_relative(root, host_directory) : NULL;
+    char native_directory[sizeof(process->image_long_path)], native_name[sizeof(process->image_long_path)];
+    if (!directory || !xxemul_host_dos_filename(native_directory, sizeof(native_directory), directory) ||
+        !xxemul_host_dos_filename(native_name, sizeof(native_name), name)) return name;
+    directory = native_directory;
     const size_t length = strlen(directory);
     for (; process; process = process->parent_task) {
         if (process->image_long_path[0] != (char)('A' + drive)) continue;
@@ -1000,9 +994,9 @@ const char *win16_directory_entry_name(const xxemul_win16 *process, unsigned dri
         const size_t prefix = (size_t)(base - path);
         if ((prefix ? prefix - 1u : 0u) != length) continue;
 #ifdef _WIN32
-        if (!equal_name(base, name)) continue;
+        if (!equal_name(base, native_name)) continue;
 #else
-        if (strcmp(base, name) != 0) continue;
+        if (strcmp(base, native_name) != 0) continue;
 #endif
         size_t i = 0;
         while (i < length && host_name_character(path[i]) == host_name_character(directory[i])) ++i;
@@ -1033,9 +1027,11 @@ static void set_image_path(xxemul_win16 *process, const char *path)
 
     char host[sizeof(process->workdir)];
     const char *root = drive_root(process, upper((uint8_t)path[0]) - 'A');
-    if (!root || xxemul_host_resolve(root, path, host, sizeof(host), 0)) return;
-    const char *relative = mounted_path_suffix(root, host);
-    if (!relative) return;
+    if (!root || xxemul_host_resolve_dos(root, path, host, sizeof(host), 0)) return;
+    const char *relative = xxemul_host_path_relative(root, host);
+    char native_relative[sizeof(process->image_path) - 3u];
+    if (!relative || !xxemul_host_dos_filename(native_relative, sizeof(native_relative), relative)) return;
+    relative = native_relative;
     size_t relative_length = strlen(relative);
     char long_path[sizeof(process->image_path)];
     if (relative_length >= sizeof(long_path) - 3u) return;
@@ -1070,7 +1066,7 @@ static void set_image_path(xxemul_win16 *process, const char *path)
                               *extension ? "." : "", extension);
         if (length < 0 || (size_t)length >= capacity) return;
         if (image_alias_owner(process->parent_task, candidate) ||
-            xxemul_host_resolve(root, candidate, host, sizeof(host), XXEMUL_HOST_RESOLVE_ENTRY) != 2u) continue;
+            xxemul_host_resolve_dos(root, candidate, host, sizeof(host), XXEMUL_HOST_RESOLVE_ENTRY) != 2u) continue;
 
         memcpy(process->image_long_path, long_path, strlen(long_path) + 1u);
         memcpy(process->image_path, candidate, directory_length + (size_t)length + 1u);
@@ -1088,7 +1084,7 @@ xxemul_status xxemul_win16_start(xxemul_win16 *process, const char *path, const 
         process->current_drive = process->parent_task->current_drive;
         set_image_path(process, path);
     } else {
-        if (!xxemul_host_dos_root_path(process->workdir, sizeof(process->workdir), workdir)) return XXEMUL_STATUS_INVALID_ARGUMENT;
+        if (!xxemul_host_root_path(process->workdir, sizeof(process->workdir), workdir)) return XXEMUL_STATUS_INVALID_ARGUMENT;
         process->current_drive = WIN16_BOOT_DRIVE;
         const char *base = path_basename(path);
         char guest_path[sizeof(process->image_path)];
@@ -1117,8 +1113,10 @@ xxemul_status xxemul_win16_start(xxemul_win16 *process, const char *path, const 
     win16_put32(psp + 0x34u, far_pointer(win16_selector(WIN16_PSP_SLOT), 0x18u));
     size_t used = 0;
     for (int i = 1; i < argc; ++i) {
+        char native_arg[127];
         const char *arg = argv[i];
         if (!arg) return XXEMUL_STATUS_INVALID_ARGUMENT;
+        if (!process->parent_task && xxemul_host_dos_filename(native_arg, sizeof(native_arg), arg)) arg = native_arg;
         size_t length = strlen(arg);
         int quoted = !*arg || strpbrk(arg, " \t") != NULL;
         if (length + (quoted ? 2u : 0u) + (used ? 1u : 0u) > 126u - used) return XXEMUL_STATUS_INVALID_ARGUMENT;
@@ -1274,7 +1272,7 @@ uint16_t win16_absolute_path(const xxemul_win16 *process, const char *path, char
 static uint16_t resolve_absolute_path(const xxemul_win16 *process, const char *normalized, char *host, size_t capacity, int mode)
 {
     const xxemul_win16 *owner = image_alias_owner(process, normalized);
-    return xxemul_host_resolve(drive_root(process, (unsigned)(normalized[0] - 'A')),
+    return xxemul_host_resolve_dos(drive_root(process, (unsigned)(normalized[0] - 'A')),
                                owner ? owner->image_long_path : normalized, host, capacity, mode);
 }
 

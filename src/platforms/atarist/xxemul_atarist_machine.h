@@ -57,6 +57,7 @@ typedef struct atari_disk {
 /* Everything here is plain data, so that a saved state can copy it. */
 typedef struct atari_hardware {
     uint64_t clock, next_event;
+    uint32_t speed, clock_part; /* a processor of so many times 8 MHz, and its cycles that are not a whole one of the clock yet */
     uint32_t bus_words;
     uint8_t stopped, irq_level;
     uint32_t ram_size;
@@ -143,6 +144,17 @@ static inline uint64_t atari_instruction_clock(uint64_t clock, uint32_t extra, u
 {
     uint64_t start = (clock + lead + 3u) & ~(uint64_t)3;
     return start + words * 4u + extra - lead;
+}
+
+/* The same for a processor of any speed. A faster one does not wait for the bus. */
+static inline uint64_t atari_processor_clock(uint64_t clock, uint32_t extra, uint32_t lead, uint32_t words, uint32_t speed, uint32_t *part)
+{
+    if (speed > 1u) {
+        uint64_t cycles = atari_instruction_clock(0, extra, lead, words) + *part;
+        *part = (uint32_t)(cycles % speed);
+        return clock + cycles / speed;
+    }
+    return atari_instruction_clock(clock, extra, lead, words);
 }
 
 /* Host accesses to guest memory (RAM and ROM; nothing happens elsewhere). */

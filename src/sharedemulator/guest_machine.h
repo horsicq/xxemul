@@ -28,7 +28,10 @@ extern "C" {
 #define guest_select_floppy GUEST_SYM(_select_floppy)
 #define guest_text GUEST_SYM(_text)
 #define guest_time_us GUEST_SYM(_time_us)
+#define guest_set_speed GUEST_SYM(_set_speed)
+#define guest_instructions_in GUEST_SYM(_instructions_in)
 #define guest_insert_disk GUEST_SYM(_insert_disk)
+#define guest_win16_set_interactive GUEST_SYM(_win16_set_interactive)
 #define guest_audio_read GUEST_SYM(_audio_read)
 #define guest_audio_discard GUEST_SYM(_audio_discard)
 #define guest_audio_idle GUEST_SYM(_audio_idle)
@@ -235,9 +238,12 @@ int guest_answer_default(guest_machine *guest);
 xxemul_status guest_save_state(guest_machine *guest, const char *path, char *error, size_t error_size);
 xxemul_status guest_load_state(guest_machine *guest, const char *path, char *error, size_t error_size);
 #endif
-#ifdef CX_NATIVE_WIN16
-/* For a window on the host's desktop: waiting takes real time, and sound is produced when asked for. */
+#if defined(CX_NATIVE_WIN16) || defined(CX_RETRO_UNIVERSAL)
+/* For a window on the host's desktop: waiting takes real time, and sound is produced when asked for.
+ * The universal emulator leaves its other guests as they are. */
 xxemul_status guest_win16_set_interactive(guest_machine *guest, int sound);
+#endif
+#ifdef CX_NATIVE_WIN16
 int guest_win16_dialog(const guest_machine *guest, xxemul_win16_dialog *dialog);
 int guest_win16_resource_dialog(const guest_machine *guest, xxemul_win16_resource_dialog *dialog);
 int guest_win16_dialog_control(const guest_machine *guest, uint16_t index, xxemul_win16_dialog_control *control);
@@ -254,10 +260,29 @@ xxemul_status guest_win16_dialog_select(guest_machine *guest, uint16_t id, const
  * them, other backends leave the matching vtable slots NULL.) */
 int guest_text(guest_machine *guest, uint8_t *cells, size_t size);
 #endif
-#ifdef CX_HAS_ATARI
+#if defined(CX_HAS_ATARI) || defined(CX_RETRO_DOS)
+#define CX_HAS_GUEST_CLOCK 1
+/* The next number of steps between two looks at the guest's clock. A step is one instruction, or the whole time
+ * to the next event when the guest waits for one: follow what the last steps took. */
+static inline size_t guest_clock_steps(size_t steps, uint64_t took_us)
+{
+    if (took_us > 2000u) steps /= 4u;
+    else if (took_us < 500u) steps *= 2u;
+    return steps < 1u ? 1u : steps > 1000u ? 1000u : steps;
+}
 /* Guest time in microseconds of a machine whose programs count on its speed: a
- * window runs it no faster than the host clock. 0 for the other guests. */
+ * window runs it no faster than the host clock. 0 for the other guests, and for
+ * a DOS machine before guest_set_speed. */
 uint64_t guest_time_us(const guest_machine *guest);
+/* The processor speed of such a machine, about so many instructions in a millisecond
+ * of its clock; 0 is its usual speed. Returns 0 for the other guests. */
+int guest_set_speed(guest_machine *guest, size_t instructions_per_ms);
+#endif
+#if defined(CX_RETRO_DOS) || defined(CX_RETRO_UNIVERSAL)
+/* About how many instructions the guest runs in some PIT clocks; 0 for the guests other than DOS. */
+uint64_t guest_instructions_in(const guest_machine *guest, uint64_t pit_clocks);
+#endif
+#ifdef CX_HAS_ATARI
 /* Change the floppy disk in drive 0 or 1 while the guest runs; a NULL path takes it out. */
 int guest_insert_disk(guest_machine *guest, unsigned drive, const char *path);
 #endif
@@ -270,6 +295,7 @@ void guest_audio_idle(guest_machine *guest, size_t instructions);
 #ifdef CX_RETRO_UNIVERSAL
 int guest_raw_line_feed(const guest_machine *machine); /* DOS and CP/M programs end a line with CR and LF */
 guest_pace_kind guest_pace(const guest_machine *machine);
+int guest_has_sound(const guest_machine *machine);
 #endif
 const char *guest_format_names(void);
 #endif

@@ -2022,7 +2022,7 @@ int xxemul_darwin_posix_mount_image(xxemul_darwin_posix *p, const char *prefix, 
     size_t n;
     if (!p || !prefix || !*prefix || !image_path || !*image_path) return 0;
     if (p->image || strlen(prefix) >= sizeof(p->image_prefix)) return 0;
-    device = xx_io_file_open(image_path, writable ? "r+b" : "rb");
+    device = xxemul_host_file_open(image_path, writable ? "r+b" : "rb");
     if (!device) return 0;
     image = xxemul_fat_open(device, writable);
     if (!image) { xx_io_close(device); return 0; }

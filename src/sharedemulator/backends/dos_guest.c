@@ -16,6 +16,7 @@
 struct guest_machine {
     xxemul *emulator;
     uint64_t typed_key_left;
+    int own_clock; /* guest_set_speed was called */
     xxemul_image_format format;
     uint32_t device_caps;
     const char *floppies[2][GUEST_MAX_FLOPPY_MEDIA];
@@ -338,6 +339,25 @@ void guest_audio_discard(guest_machine *machine)
 void guest_audio_idle(guest_machine *machine, size_t instructions)
 {
     xxemul_audio_idle(machine->emulator, instructions);
+}
+
+int guest_set_speed(guest_machine *machine, size_t instructions_per_ms)
+{
+    /* The usual speed is that of a fast 386. Programs for a DOS extender are for a 486 or a Pentium. */
+    const unsigned speed = instructions_per_ms > 1000000u ? 1000000u : (unsigned)instructions_per_ms;
+    machine->own_clock = xxemul_dos_set_speed(machine->emulator, speed ? speed : 3000u, speed ? speed : 12000u) == XXEMUL_STATUS_OK;
+    return machine->own_clock;
+}
+
+uint64_t guest_time_us(const guest_machine *machine)
+{
+    const uint64_t clock = xxemul_dos_clock(machine->emulator);
+    return machine->own_clock ? 1u + clock / XXEMUL_DOS_AUDIO_PIT_HZ * 1000000u + clock % XXEMUL_DOS_AUDIO_PIT_HZ * 1000000u / XXEMUL_DOS_AUDIO_PIT_HZ : 0u;
+}
+
+uint64_t guest_instructions_in(const guest_machine *machine, uint64_t pit_clocks)
+{
+    return xxemul_dos_instructions_in(machine->emulator, pit_clocks);
 }
 
 int guest_text(guest_machine *machine, uint8_t *cells, size_t size)

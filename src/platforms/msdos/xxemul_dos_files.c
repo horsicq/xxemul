@@ -447,7 +447,7 @@ static uint16_t dos_resolve_drive(const dos_session *session, const char *guest,
     char relative[DOS_MAX_GUEST_PATH];
     if (!session) return 3u;
     uint16_t error = dos_drive_path(session, guest, drive, relative, sizeof(relative));
-    return error ? error : xxemul_host_resolve(session->drives[*drive].root, relative, host, capacity, creating);
+    return error ? error : xxemul_host_resolve_dos(session->drives[*drive].root, relative, host, capacity, creating);
 }
 
 static uint16_t dos_resolve(const dos_session *session, const char *guest, char *host, size_t capacity, int creating)
@@ -564,7 +564,7 @@ static uint16_t dos_open_file_path(xxemul *emulator, dos_session *session, const
     }
     xxemul_fat *image = device_info ? NULL : dos_drive_image(session, drive);
     if (!device_info && !image) {
-        error = xxemul_host_resolve(session->drives[drive].root, relative, host, sizeof(host), creating);
+        error = xxemul_host_resolve_dos(session->drives[drive].root, relative, host, sizeof(host), creating);
         if (error) return error;
     }
     handle = dos_free_handle(emulator, session);
@@ -707,7 +707,7 @@ static uint16_t dos_open_extended(xxemul *emulator, dos_session *session)
     if (error) return error;
     existing = dos_character_device(relative) != 0u;
     if (!existing) {
-        error = xxemul_host_resolve(session->drives[drive].root, relative, host, sizeof(host), 1);
+        error = xxemul_host_resolve_dos(session->drives[drive].root, relative, host, sizeof(host), 1);
         if (error) return error;
         existing = xxemul_host_path_kind(host) == 1;
     }
@@ -742,7 +742,12 @@ static int dos_host_metadata(const char *host, dos_file_metadata *metadata)
     {
         WIN32_FILE_ATTRIBUTE_DATA info;
         FILETIME local_time;
-        if (!GetFileAttributesExA(host, GetFileExInfoStandard, &info)) return 0;
+        wchar_t buffer[MAX_PATH];
+        wchar_t *wide = xxemul_host_native_path(host, buffer, MAX_PATH);
+        if (!wide) return 0;
+        int ok = GetFileAttributesExW(wide, GetFileExInfoStandard, &info) != 0;
+        if (wide != buffer) free(wide);
+        if (!ok) return 0;
         metadata->attributes = (uint16_t)(info.dwFileAttributes & 0x37u);
         metadata->size = info.nFileSizeHigh == 0u ? info.nFileSizeLow : UINT32_MAX;
         if (FileTimeToLocalFileTime(&info.ftLastWriteTime, &local_time)) FileTimeToDosDateTime(&local_time, &metadata->date, &metadata->time);
@@ -817,7 +822,8 @@ static uint16_t dos_create_temporary(xxemul *emulator, dos_session *session)
         }
         handle = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RAX];
 #if defined(_WIN32)
-        if (!SetFileAttributesA(host, attributes | FILE_ATTRIBUTE_ARCHIVE)) error = 5u;
+        uint16_t host_attributes = attributes | 0x20u;
+        if (!xxemul_host_file_dos_attributes(host, &host_attributes, 1)) error = 5u;
 #else
         if (attributes & 1u) {
             struct stat info;
@@ -874,7 +880,8 @@ static uint16_t dos_create_new(xxemul *emulator, dos_session *session)
     }
     handle = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RAX];
 #if defined(_WIN32)
-    if (!SetFileAttributesA(host, attributes | FILE_ATTRIBUTE_ARCHIVE)) error = 5u;
+    uint16_t host_attributes = attributes | 0x20u;
+    if (!xxemul_host_file_dos_attributes(host, &host_attributes, 1)) error = 5u;
 #else
     if (attributes & 1u) {
         struct stat info;
@@ -914,7 +921,11 @@ static int dos_set_host_time(const char *host, uint16_t date, uint16_t clock)
         if (!DosDateTimeToFileTime(date, clock, &local_time) || !LocalFileTimeToFileTime(&local_time, &utc_time)) {
             return 0;
         }
-        file = CreateFileA(host, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        wchar_t buffer[MAX_PATH];
+        wchar_t *wide = xxemul_host_native_path(host, buffer, MAX_PATH);
+        if (!wide) return 0;
+        file = CreateFileW(wide, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (wide != buffer) free(wide);
         if (file == INVALID_HANDLE_VALUE) {
             return 0;
         }
@@ -960,6 +971,7 @@ static void dos_sft_fill(xxemul *emulator, const dos_session *session, uint16_t 
     uint8_t *entry = dos_sft_entry(emulator, handle);
     const dos_handle *file = NULL;
     dos_file_metadata metadata;
+    char native_name[DOS_MAX_GUEST_PATH];
     const char *name;
     const char *dot;
     int have_metadata;
@@ -1023,8 +1035,13 @@ static void dos_sft_fill(xxemul *emulator, const dos_session *session, uint16_t 
         xxemul_dos_write_word(entry + 0x17u, (uint16_t)((uint64_t)position >> 16u));
     }
     memset(entry + 0x20u, ' ', 11u);
-    name = strrchr(file->host_path, '/');
-    name = name == NULL ? file->host_path : name + 1u;
+    name = file->host_path;
+    for (const char *cursor = name; *cursor; ++cursor)
+        if (dos_path_separator(*cursor)) name = cursor + 1u;
+    if (!dos_drive_image(session, file->drive)) {
+        if (!xxemul_host_dos_filename(native_name, sizeof(native_name), name)) return;
+        name = native_name;
+    }
     dot = strrchr(name, '.');
     for (index = 0u; index < 8u && name[index] != '\0' && (dot == NULL || name + index < dot); ++index) {
         entry[0x20u + index] = (uint8_t)toupper((unsigned char)name[index]);
@@ -1117,7 +1134,7 @@ static uint16_t dos_file_attributes(xxemul *emulator, const dos_session *session
         dos_result(emulator, 0u, 0);
         return 0u;
     }
-    if (xxemul_host_resolve(session->drives[adrive].root, arel, host, sizeof(host), XXEMUL_HOST_RESOLVE_ENTRY)) error = 3u;
+    if (xxemul_host_resolve_dos(session->drives[adrive].root, arel, host, sizeof(host), XXEMUL_HOST_RESOLVE_ENTRY)) error = 3u;
     else if (!dos_metadata(session, host, &metadata)) error = 5u;
     if (error) {
         if (adrive != DOS_WORKDIR_DRIVE || !dos_same_name(arel, DOS_SHELL_PATH + 3)) return error;
@@ -1150,7 +1167,7 @@ static uint16_t dos_delete_file(xxemul *emulator, dos_session *session)
         dos_result(emulator, 0u, 0);
         return 0u;
     }
-    error = xxemul_host_resolve(session->drives[ddrive].root, drel, host, sizeof(host), 0);
+    error = xxemul_host_resolve_dos(session->drives[ddrive].root, drel, host, sizeof(host), 0);
     if (error != 0u) {
         /* Propagate the resolver's DOS code (2 = file not found, 3 = path not
          * found, 5 = access/special) instead of collapsing everything to 3. */
@@ -1179,7 +1196,14 @@ static uint16_t dos_search_add(const dos_session *session, dos_search *search, c
     char host[DOS_MAX_PATH];
     uint8_t(*grown)[43];
     size_t i;
-    if (!xxemul_host_dos_short_pattern(name, fields, 0)) return 0u;
+#if defined(_WIN32)
+    char guest_name[MAX_PATH];
+    if (!xxemul_host_dos_filename(guest_name, sizeof(guest_name), name)) return 0u;
+    const char *entry_name = guest_name;
+#else
+    const char *entry_name = name;
+#endif
+    if (!xxemul_host_dos_short_pattern(entry_name, fields, 0)) return 0u;
     for (i = 0; i < 11u; ++i)
         if (pattern[i] != '?' && pattern[i] != fields[i]) return 0u;
     if (snprintf(host, sizeof(host), "%s/%s", directory, name) >= (int)sizeof(host)) return 0u;
@@ -1195,7 +1219,7 @@ static uint16_t dos_search_add(const dos_session *session, dos_search *search, c
     xxemul_dos_write_word(record + 0x16u, metadata.time);
     xxemul_dos_write_word(record + 0x18u, metadata.date);
     for (i = 0; i < 4u; ++i) record[0x1au + i] = (uint8_t)(metadata.size >> (8u * i));
-    for (i = 0; name[i]; ++i) record[0x1eu + i] = (uint8_t)toupper((unsigned char)name[i]);
+    for (i = 0; entry_name[i]; ++i) record[0x1eu + i] = (uint8_t)toupper((unsigned char)entry_name[i]);
     memcpy(search->records[search->count++], record, sizeof(record));
     return 0u;
 }
@@ -1294,20 +1318,27 @@ static uint16_t dos_find_first(xxemul *emulator, dos_session *session)
                 error = dos_search_add_fat(search, &fentry, pattern, attributes);
             xxemul_fat_closedir(fdir);
         }
-    } else if ((error = xxemul_host_resolve(session->drives[fdrive].root, reldir, directory, sizeof(directory), 2)) == 0u) {
+    } else if ((error = xxemul_host_resolve_dos(session->drives[fdrive].root, reldir, directory, sizeof(directory), 2)) == 0u) {
 #if defined(_WIN32)
         {
-            WIN32_FIND_DATAA data;
+            WIN32_FIND_DATAW data;
             HANDLE handle;
             char wildcard[DOS_MAX_PATH];
             if (snprintf(wildcard, sizeof(wildcard), "%s/*", directory) >= (int)sizeof(wildcard)) error = 3u;
             else {
-                handle = FindFirstFileA(wildcard, &data);
+                wchar_t buffer[MAX_PATH];
+                wchar_t *wide = xxemul_host_native_path(wildcard, buffer, MAX_PATH);
+                if (!wide) { free(search); return 3u; }
+                handle = FindFirstFileW(wide, &data);
+                if (wide != buffer) free(wide);
                 if (handle == INVALID_HANDLE_VALUE) error = 18u;
                 else {
                     do {
-                        error = dos_search_add(session, search, directory, data.cFileName, pattern, attributes);
-                    } while (!error && FindNextFileA(handle, &data));
+                        char name_utf8[4u * MAX_PATH];
+                        if (data.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)) continue;
+                        if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, data.cFileName, -1, name_utf8, sizeof(name_utf8), NULL, NULL)) continue;
+                        error = dos_search_add(session, search, directory, name_utf8, pattern, attributes);
+                    } while (!error && FindNextFileW(handle, &data));
                     FindClose(handle);
                 }
             }
@@ -1534,6 +1565,7 @@ static int dos_tail(uint8_t tail[128], uint16_t fcb_offsets[2], size_t argc, con
 
     memset(tail, 0, 128u);
     for (argument = 0u; argument < argc; ++argument) {
+        char native_value[127];
         const char *value = argv[argument];
         size_t index;
         size_t count;
@@ -1542,6 +1574,7 @@ static int dos_tail(uint8_t tail[128], uint16_t fcb_offsets[2], size_t argc, con
         if (value == NULL) {
             return 0;
         }
+        if (xxemul_host_dos_filename(native_value, sizeof(native_value), value)) value = native_value;
         count = strlen(value);
         /* Preserve an empty argument as a quoted pair in the PSP. */
         quote = !count || strpbrk(value, " \t") != NULL;
@@ -1586,41 +1619,31 @@ static const char *dos_program_basename(const char *program_path)
 
 static const char *dos_initial_program_name(const char *root, const char *program_path, char relative[DOS_MAX_GUEST_PATH], int *inside)
 {
-    char parent[DOS_MAX_PATH], absolute[DOS_MAX_PATH];
+    char parent[DOS_MAX_PATH], absolute[DOS_MAX_PATH], candidate[DOS_MAX_PATH];
     const char *base = dos_program_basename(program_path);
-    const char *cursor;
-    size_t root_length = strlen(root);
-    size_t parent_length;
-    int written;
+    size_t parent_length = (size_t)(base - program_path);
 
-    parent_length = (size_t)(base - program_path);
-    if (parent_length == 0u || parent_length >= sizeof(parent)) return base;
-    memcpy(parent, program_path, parent_length);
-    parent[parent_length] = '\0';
-    if (!xxemul_host_dos_root_path(absolute, sizeof(absolute), parent)) return base;
-    while (root_length && (root[root_length - 1u] == '/' || root[root_length - 1u] == '\\')) {
-        --root_length;
+    if (parent_length && parent_length < sizeof(parent)) {
+        memcpy(parent, program_path, parent_length);
+        parent[parent_length] = '\0';
+        if (xxemul_host_root_path(absolute, sizeof(absolute), parent)) {
+            const char *cursor = xxemul_host_path_relative(root, absolute);
+            if (cursor) {
+                /* A guest name may fall back to its basename, but the host
+                 * program still belongs to this drive when its parent is inside. */
+                if (inside) *inside = 1;
+                parent_length = strlen(cursor);
+                while (parent_length && dos_path_separator(cursor[parent_length - 1u])) --parent_length;
+                if (parent_length) {
+                    int written = snprintf(candidate, sizeof(candidate), "%.*s/%s", (int)parent_length, cursor, base);
+                    if (written >= 0 && (size_t)written < sizeof(candidate) &&
+                        xxemul_host_dos_filename(relative, DOS_MAX_GUEST_PATH, candidate) &&
+                        strlen(relative) < DOS_MAX_GUEST_PATH - 3u) return relative;
+                }
+            }
+        }
     }
-#if defined(_WIN32)
-    if (_strnicmp(absolute, root, root_length) != 0) return base;
-#else
-    if (strncmp(absolute, root, root_length) != 0) return base;
-#endif
-    if (absolute[root_length] == '\0') {
-        /* The program sits at the drive root. */
-        if (inside) *inside = 1;
-        return base;
-    }
-    if (absolute[root_length] != '/' && absolute[root_length] != '\\') return base;
-    if (inside) *inside = 1;
-    cursor = absolute + root_length + 1u;
-    parent_length = strlen(cursor);
-    while (parent_length && (cursor[parent_length - 1u] == '/' || cursor[parent_length - 1u] == '\\')) {
-        --parent_length;
-    }
-    if (!parent_length) return base;
-    written = snprintf(relative, DOS_MAX_GUEST_PATH, "%.*s/%s", (int)parent_length, cursor, base);
-    return written >= 0 && (size_t)written < DOS_MAX_GUEST_PATH - 3u ? relative : base;
+    return xxemul_host_dos_filename(relative, DOS_MAX_GUEST_PATH, base) ? relative : base;
 }
 
 static int dos_environment(uint8_t environment[DOS_INITIAL_ENV_SIZE], const char *guest_exe_name)
@@ -1699,7 +1722,7 @@ xxemul_status xxemul_dos_files_start(xxemul *emulator, const char *workdir, cons
     }
     session->current_drive = DOS_WORKDIR_DRIVE;
     char *root = session->drives[DOS_WORKDIR_DRIVE].root;
-    if (!xxemul_host_dos_root_path(root, DOS_MAX_PATH, workdir)) {
+    if (!xxemul_host_root_path(root, DOS_MAX_PATH, workdir)) {
         free(session);
         return XXEMUL_STATUS_IO_ERROR;
     }
@@ -1744,7 +1767,7 @@ xxemul_status xxemul_dos_files_mount(xxemul *emulator, char letter, const char *
 {
     char root[DOS_MAX_PATH];
     unsigned drive = dos_drive_index((unsigned char)letter);
-    if (drive <= DOS_WORKDIR_DRIVE || drive >= DOS_DRIVE_COUNT || !xxemul_host_dos_root_path(root, sizeof(root), host_directory))
+    if (drive <= DOS_WORKDIR_DRIVE || drive >= DOS_DRIVE_COUNT || !xxemul_host_root_path(root, sizeof(root), host_directory))
         return XXEMUL_STATUS_INVALID_ARGUMENT;
     dos_lock();
     dos_session *session = dos_find(emulator);
@@ -2667,7 +2690,15 @@ xxemul_status xxemul_dos_files_exec(xxemul *emulator)
     environment[env_size++] = 1u;
     environment[env_size++] = 0u;
     {
-        const char *relative = builtin_shell ? DOS_SHELL_PATH + 3 : dos_drive_image(session, drive) ? host : host + strlen(session->drives[drive].root);
+        char native_relative[DOS_MAX_GUEST_PATH];
+        const char *relative = builtin_shell ? DOS_SHELL_PATH + 3 : dos_drive_image(session, drive) ? host :
+                               xxemul_host_path_relative(session->drives[drive].root, host);
+        if (!relative || (!builtin_shell && !dos_drive_image(session, drive) &&
+                          !xxemul_host_dos_filename(native_relative, sizeof(native_relative), relative))) {
+            error = 10u;
+            goto fail;
+        }
+        if (!builtin_shell && !dos_drive_image(session, drive)) relative = native_relative;
         while (*relative == '/' || *relative == '\\') ++relative;
         if (strlen(relative) > DOS_MAX_GUEST_PATH - 4u) {
             error = 10u;
@@ -3150,7 +3181,7 @@ static uint16_t dos_make_directory(xxemul *emulator, const dos_session *session)
         dos_result(emulator, 0u, 0);
         return 0u;
     }
-    if (xxemul_host_resolve(session->drives[mdrive].root, mrel, host, sizeof(host), 1)) return 3u;
+    if (xxemul_host_resolve_dos(session->drives[mdrive].root, mrel, host, sizeof(host), 1)) return 3u;
     if (xxemul_host_directory_create(host) != 0) return errno == ENOENT ? 3u : 5u;
     dos_result(emulator, 0u, 0);
     return 0u;
@@ -3173,7 +3204,7 @@ static uint16_t dos_remove_directory(xxemul *emulator, const dos_session *sessio
         error = xxemul_fat_rmdir(image, relative);
         if (error) return dos_fat_error(error);
     } else {
-        if (xxemul_host_resolve(session->drives[drive].root, relative, host, sizeof(host), 2)) return 3u;
+        if (xxemul_host_resolve_dos(session->drives[drive].root, relative, host, sizeof(host), 2)) return 3u;
         if (xxemul_host_directory_remove(host) != 0) return errno == ENOENT ? 3u : 5u;
     }
     dos_result(emulator, 0u, 0);
@@ -3196,7 +3227,7 @@ static uint16_t dos_change_directory(xxemul *emulator, dos_session *session)
             if (ferr) return dos_fat_error(ferr);
             if (!(centry.attributes & XXEMUL_FAT_ATTR_DIRECTORY)) return 3u;
         }
-    } else if (xxemul_host_resolve(session->drives[drive].root, relative, host, sizeof(host), 2)) {
+    } else if (xxemul_host_resolve_dos(session->drives[drive].root, relative, host, sizeof(host), 2)) {
         return 3u;
     }
     memcpy(session->drives[drive].directory, relative, strlen(relative) + 1u);

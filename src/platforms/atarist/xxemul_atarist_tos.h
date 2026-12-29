@@ -68,7 +68,7 @@ typedef struct tos_file {
     uint8_t opened;          /* its handle (slot + 6) is valid */
     int8_t owner;            /* the process that opened it */
     int8_t duplicate;        /* 1 + the file that Fdup gave this handle for */
-    char path[TOS_PATH];     /* host path, for its time */
+    char path[4096];         /* host path, for its time */
 } tos_file;
 
 typedef struct tos_entry {

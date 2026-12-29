@@ -561,6 +561,8 @@ xxemul_status xxemul_sparc_step(xxemul *e, xxemul_step_info *info)
     return status;
 }
 
+#include "xxemul_sparc_fast.inc"
+
 xxemul_status xxemul_get_sparc_state(const xxemul *e, xxemul_sparc_state *state)
 {
     if (!e || !state || e->arch != XXEMUL_ARCH_SPARC) return XXEMUL_STATUS_INVALID_ARGUMENT;

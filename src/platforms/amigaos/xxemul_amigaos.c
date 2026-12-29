@@ -3,6 +3,7 @@
 #include "xxemul_amigaos.h"
 #include "xxemul_internal.h"
 #include "../xxemul_host_path.h"
+#include <xxemul/xxemul_file.h>
 
 #include <errno.h>
 #include <inttypes.h>
@@ -291,7 +292,7 @@ static int resolve(xxemul_amigaos *p, uint32_t address, char host[2048], int cre
         p->ioerr = 205;
         return 0;
     }
-    error = xxemul_host_resolve(root ? root : p->root, relative, host, 2048, creating);
+    error = xxemul_host_resolve_dos(root ? root : p->root, relative, host, 2048, creating);
     if (error) {
         p->ioerr = error == 2 ? 205 : 214;
         return 0;
@@ -324,9 +325,9 @@ static uint32_t open_file(xxemul_amigaos *p, uint32_t name_address, uint32_t mod
     }
     else {
         if (!resolve(p, name_address, host, mode != 1005)) return 0;
-        p->files[i] = fopen(host, mode == 1006 ? "w+b" : "r+b");
-        if (!p->files[i] && mode == 1005 && (errno == EACCES || errno == EROFS)) p->files[i] = fopen(host, "rb");
-        if (!p->files[i] && mode == 1004 && errno == ENOENT) p->files[i] = fopen(host, "w+b");
+        p->files[i] = xxemul_fopen_utf8(host, mode == 1006 ? "w+b" : "r+b");
+        if (!p->files[i] && mode == 1005 && (errno == EACCES || errno == EROFS)) p->files[i] = xxemul_fopen_utf8(host, "rb");
+        if (!p->files[i] && mode == 1004 && errno == ENOENT) p->files[i] = xxemul_fopen_utf8(host, "w+b");
         if (!p->files[i]) {
             p->ioerr = errno == ENOENT ? 205 : 214;
             return 0;
@@ -627,7 +628,7 @@ static void dos_call(xxemul_amigaos *p, unsigned lvo)
         case 72:
             r->d[0] = 0;
             if (resolve(p, d1, host, 0)) {
-                if (!remove(host)) {
+                if (!xxemul_host_file_remove(host)) {
                     r->d[0] = UINT32_MAX;
                     p->ioerr = 0;
                 } else p->ioerr = 222;

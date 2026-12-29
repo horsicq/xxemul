@@ -55,7 +55,7 @@ typedef struct fast_memory {
 
 typedef struct fast_timing {
     uint64_t clock, event;
-    uint32_t extra, lead, words;
+    uint32_t extra, lead, words, speed, part;
     int atari;
 } fast_timing;
 
@@ -479,11 +479,13 @@ static XXEMUL_ALWAYS_INLINE int advance_clock(fast_timing *t)
 {
 #if XXEMUL_ENABLE_ATARIST
     if (t->atari) {
-        uint64_t end = atari_instruction_clock(t->clock, t->extra, t->lead, t->words);
+        uint32_t part = t->part;
+        uint64_t end = atari_processor_clock(t->clock, t->extra, t->lead, t->words, t->speed, &part);
         /* Equality also goes through the interpreter, which delivers the event
          * after the instruction has completed and before accepting interrupts. */
         if (end >= t->event) return 0;
         t->clock = end;
+        t->part = part;
     }
 #else
     (void)t;
@@ -661,6 +663,8 @@ uint64_t xxemul_m68k_run_fast(xxemul *e, uint64_t limit)
             at->h.irq_level > ((sr >> 8) & 7u) || at->h.next_event <= at->h.clock) return 0;
         timing.atari = 1;
         timing.clock = at->h.clock;
+        timing.speed = at->h.speed;
+        timing.part = at->h.clock_part;
         timing.event = at->h.next_event;
         memory.base = 0;
         memory.mask = UINT32_C(0xffffff);
@@ -900,6 +904,7 @@ finish:
 #if XXEMUL_ENABLE_ATARIST
         if (at) {
             at->h.clock = timing.clock;
+            at->h.clock_part = timing.part;
             at->h.bus_words = last_words;
             at->waiting = 0;
         }

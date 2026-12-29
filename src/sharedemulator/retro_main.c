@@ -2,6 +2,7 @@
 #include "retro_disasm.h"
 #include "guest_mounts.h"
 #include "windows_versions.h"
+#include <xxemul/xxemul_file.h>
 
 #include <errno.h>
 #include <stdio.h>
@@ -75,6 +76,47 @@ int retro_forward_key(guest_machine *guest, uint8_t ascii, uint8_t scan)
     return guest_key(guest, ascii, scan);
 }
 
+#if defined(CX_RETRO_CPM) || defined(CX_RETRO_UNIVERSAL)
+static int file_exists(const char *path)
+{
+#ifdef _WIN32
+    /* Arguments are UTF-8 here, which fopen does not take. */
+    int result = 0;
+    const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
+    wchar_t *wide = length > 0 ? malloc((size_t)length * sizeof(*wide)) : NULL;
+    if (wide && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, length)) {
+        const DWORD attributes = GetFileAttributesW(wide);
+        result = attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+    }
+    free(wide);
+    return result;
+#else
+    FILE *file = fopen(path, "rb");
+    if (file) fclose(file);
+    return file != NULL;
+#endif
+}
+
+/* As at the CP/M prompt, NAME runs NAME.COM. NULL: use the name as it is, because
+ * it has an extension, or such a file exists, or there is no .com file either. */
+static char *program_with_extension(const char *path)
+{
+    const size_t length = strlen(path);
+    size_t name = length;
+    while (name && path[name - 1] != '/' && path[name - 1] != '\\' && path[name - 1] != ':') --name;
+    if (name == length || strchr(path + name, '.') || file_exists(path)) return NULL;
+    char *program = malloc(length + 5);
+    if (!program) return NULL;
+    memcpy(program, path, length);
+    memcpy(program + length, ".com", 5);
+    if (file_exists(program)) return program;
+    memcpy(program + length, ".COM", 5);
+    if (file_exists(program)) return program;
+    free(program);
+    return NULL;
+}
+#endif
+
 #if !defined(CX_NATIVE_ANDROID) && !defined(CX_RETRO_DOS)
 static char *program_directory(const char *path)
 {
@@ -116,6 +158,9 @@ static void usage(void)
 {
     puts(CX_RETRO_NAME " " CX_RETRO_VERSION);
     puts("Usage: " CX_RETRO_NAME " [OPTIONS] [--] PROGRAM [ARG ...]");
+#if defined(CX_RETRO_CPM) || defined(CX_RETRO_UNIVERSAL)
+    puts("  The .COM at the end of PROGRAM may be left out.");
+#endif
     puts("  --script PATH     Run a .ds script with this emulator's guest");
     puts("  --script-options NAME=value[;NAME=value...]  Override .ds script options");
 #ifdef CX_NATIVE_WINDOWS
@@ -230,6 +275,9 @@ static void usage(void)
 #endif
     puts("  --cycles N        Throttle to ~N instructions per millisecond (DOSBox-style);");
     puts("                    0 or 'max' runs unthrottled (default)");
+#if defined(CX_RETRO_DOS) || defined(CX_HAS_ATARI)
+    puts("                    A DOS or Atari ST program then runs in real time");
+#endif
     puts("  --trace[=N]       Print each executed instruction (address, bytes, cdisasm text),");
     puts("                    at most N (default 100000). Off by default");
     puts("  --trace-file PATH  Write the --trace lines to PATH instead of stderr");
@@ -338,6 +386,7 @@ static int start(int argc, const char *const *argv)
     retro_options options = {0};
     char *directory = NULL;
     char *state_slot_path = NULL; /* owned: PROGRAM.N.xst of --state-slot */
+    char *program = NULL; /* owned: PROGRAM with .com added */
     int state_slot = -1;
     (void)state_slot;
 #ifdef CX_NATIVE_WINDOWS
@@ -803,10 +852,17 @@ static int start(int argc, const char *const *argv)
         options.guest.path = argv[index];
         options.guest.argc = argc - index;
         options.guest.argv = argv + index;
+#if defined(CX_RETRO_CPM) || defined(CX_RETRO_UNIVERSAL)
+        program = program_with_extension(options.guest.path);
+        if (program) options.guest.path = program;
+#endif
 #if !defined(CX_NATIVE_ANDROID) && !defined(CX_RETRO_DOS)
         if (!options.guest.workdir) {
             directory = program_directory(options.guest.path);
-            if (!directory) return 2;
+            if (!directory) {
+                free(program);
+                return 2;
+            }
             options.guest.workdir = directory;
         }
 #endif
@@ -822,11 +878,12 @@ static int start(int argc, const char *const *argv)
         state_slot_path = malloc(size);
         if (!state_slot_path) {
             free(directory);
+            free(program);
             return 2;
         }
         snprintf(state_slot_path, size, "%s.%d.xst", options.guest.path, state_slot);
         if (!options.save_state_path) options.save_state_path = state_slot_path;
-        existing = options.load_state_path ? NULL : fopen(state_slot_path, "rb");
+        existing = options.load_state_path ? NULL : xxemul_fopen_utf8(state_slot_path, "rb");
         if (existing) {
             fclose(existing);
             options.load_state_path = state_slot_path;
@@ -848,6 +905,7 @@ static int start(int argc, const char *const *argv)
             fputs(CX_RETRO_NAME ": cannot allocate the guest registry path\n", stderr);
             free(directory);
             free(state_slot_path);
+            free(program);
             return 2;
         }
         options.default_registry_file = script_registry;
@@ -878,6 +936,7 @@ static int start(int argc, const char *const *argv)
             fputs(CX_RETRO_NAME ": --script cannot be combined with interactive frontend or capture options\n", stderr);
             free(directory);
             free(state_slot_path);
+            free(program);
             return 2;
         }
         result = retro_script_run(&options);
@@ -902,6 +961,7 @@ static int start(int argc, const char *const *argv)
 #endif
     free(directory);
     free(state_slot_path);
+    free(program);
     return result;
 
 invalid:
@@ -910,6 +970,7 @@ invalid:
 #endif
     free(directory);
     free(state_slot_path);
+    free(program);
     fputs(CX_RETRO_NAME ": invalid arguments (see --help)\n", stderr);
     return 2;
 }

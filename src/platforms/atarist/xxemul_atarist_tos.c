@@ -285,15 +285,33 @@ static void list_host(void *context, const char *name, int directory)
 {
     list_context *c = (list_context *)context;
     char path[4096];
+#if defined(_WIN32)
+    struct _stat64 info;
+    char guest_name[260];
+#else
     struct stat info;
+#endif
     uint8_t fields[11];
     uint16_t date = 0, time_of_day = 0, attributes = 0;
-    if (!xxemul_host_dos_short_pattern(name, fields, 0)) return;
+#if defined(_WIN32)
+    if (!xxemul_host_dos_filename(guest_name, sizeof(guest_name), name)) return;
+    const char *entry_name = guest_name;
+#else
+    const char *entry_name = name;
+#endif
+    if (!xxemul_host_dos_short_pattern(entry_name, fields, 0)) return;
     if (snprintf(path, sizeof(path), "%s/%s", c->directory, name) >= (int)sizeof(path)) return;
     memset(&info, 0, sizeof(info));
+#if defined(_WIN32)
+    wchar_t buffer[260];
+    wchar_t *wide = xxemul_host_native_path(path, buffer, 260);
+    if (wide && _wstat64(wide, &info) == 0) host_time((time_t)info.st_mtime, &date, &time_of_day);
+    if (wide != buffer) free(wide);
+#else
     if (stat(path, &info) == 0) host_time(info.st_mtime, &date, &time_of_day);
+#endif
     if (!xxemul_host_file_dos_attributes(path, &attributes, 0)) attributes = 0;
-    list_add(c, name, (uint8_t)((attributes & 0x27) | (directory ? 0x10 : 0)), directory ? 0 : (uint32_t)info.st_size, date, time_of_day);
+    list_add(c, entry_name, (uint8_t)((attributes & 0x27) | (directory ? 0x10 : 0)), directory ? 0 : (uint32_t)info.st_size, date, time_of_day);
 }
 
 int tos_list(xxemul_atari *at, unsigned drive, const char *directory, const char *pattern, unsigned attributes, tos_entry **entries)
@@ -326,7 +344,7 @@ int tos_list(xxemul_atari *at, unsigned drive, const char *directory, const char
         xxemul_fat_closedir(dir);
     } else {
         char host[4096];
-        if (!at->tos->root[drive] || xxemul_host_resolve(at->tos->root[drive], directory, host, sizeof(host), 2)) {
+        if (!at->tos->root[drive] || xxemul_host_resolve_dos(at->tos->root[drive], directory, host, sizeof(host), 2)) {
             free(c.entries);
             return E_PTHNF;
         }
@@ -373,9 +391,8 @@ static int32_t open_file(xxemul_atari *at, const char *name, int mode, int creat
     } else {
         uint16_t error;
         if (!t->root[drive]) return E_DRIVE;
-        error = xxemul_host_resolve(t->root[drive], path, host, sizeof(host), create);
+        error = xxemul_host_resolve_dos(t->root[drive], path, host, sizeof(host), create);
         if (error) return error == 2 ? E_FILNF : error == 3 ? E_PTHNF : E_ACCDN;
-        if (strlen(host) >= TOS_PATH) return E_PTHNF;
         io = xxemul_host_file_open(host, create ? "w+b" : mode ? "r+b" : "rb");
         if (!io && !create && mode) io = xxemul_host_file_open(host, "rb"); /* read-only: writes fail later */
         if (!io) return create ? E_ACCDN : E_FILNF;
@@ -1334,7 +1351,7 @@ static int32_t change_entry(xxemul_atari *at, unsigned function, const char *nam
         return fat_error(error);
     }
     if (!at->tos->root[drive]) return E_DRIVE;
-    error = xxemul_host_resolve(at->tos->root[drive], path, host, sizeof(host), function == 0x39 ? 1 : XXEMUL_HOST_RESOLVE_ENTRY);
+    error = xxemul_host_resolve_dos(at->tos->root[drive], path, host, sizeof(host), function == 0x39 ? 1 : XXEMUL_HOST_RESOLVE_ENTRY);
     if (error) return error == 2 ? (function == 0x3a ? E_PTHNF : E_FILNF) : error == 3 ? E_PTHNF : E_ACCDN;
     kind = xxemul_host_path_kind(host);
     switch (function) {
@@ -1342,7 +1359,7 @@ static int32_t change_entry(xxemul_atari *at, unsigned function, const char *nam
         case 0x3a: return kind == 2 && xxemul_host_directory_remove(host) ? E_OK : kind == 2 ? E_ACCDN : E_PTHNF;
         case 0x41: return kind == 1 && xxemul_host_file_remove(host) ? E_OK : E_ACCDN;
         default:
-            error = xxemul_host_resolve(at->tos->root[drive], target, host_target, sizeof(host_target), 1);
+            error = xxemul_host_resolve_dos(at->tos->root[drive], target, host_target, sizeof(host_target), 1);
             if (error) return error == 3 ? E_PTHNF : E_ACCDN;
             if (xxemul_host_path_kind(host_target) != 0) return E_ACCDN;
             return xxemul_host_file_rename(host, host_target) ? E_OK : E_ACCDN;
@@ -1364,7 +1381,7 @@ static int32_t file_attributes(xxemul_atari *at, const char *name, int set, uint
         return error ? fat_error(error) : value;
     }
     if (!at->tos->root[drive]) return E_DRIVE;
-    error = xxemul_host_resolve(at->tos->root[drive], path, host, sizeof(host), XXEMUL_HOST_RESOLVE_ENTRY);
+    error = xxemul_host_resolve_dos(at->tos->root[drive], path, host, sizeof(host), XXEMUL_HOST_RESOLVE_ENTRY);
     if (error) return error == 2 ? E_FILNF : error == 3 ? E_PTHNF : E_ACCDN;
     return xxemul_host_file_dos_attributes(host, &value, set) ? value & 0x37 : E_ACCDN;
 }
@@ -1709,7 +1726,9 @@ static int gemdos(xxemul_atari *at)
             return 1;
         case 0x4f: *d0 = (uint32_t)search_next(at); return 1;
         case 0x57: {
+#if !defined(_WIN32)
             struct stat info;
+#endif
             uint16_t date = 0, time_of_day = 0;
             target = handle_target(at, (int16_t)peek(at, args + 6, 2));
             if (target < 0) {
@@ -1717,7 +1736,13 @@ static int gemdos(xxemul_atari *at)
                 return 1;
             }
             if (!peek(at, args + 8, 2)) {
+#if defined(_WIN32)
+                uint64_t nanoseconds;
+                if (t->file[target].path[0] && xxemul_host_file_modified(t->file[target].path, &nanoseconds, 0))
+                    host_time((time_t)(nanoseconds / UINT64_C(1000000000)), &date, &time_of_day);
+#else
                 if (t->file[target].path[0] && stat(t->file[target].path, &info) == 0) host_time(info.st_mtime, &date, &time_of_day);
+#endif
                 poke(at, l1, 2, time_of_day);
                 poke(at, l1 + 2, 2, date);
             }
@@ -2258,8 +2283,15 @@ int atari_tos_start(xxemul_atari *at, const char *program, const char *workdir, 
         const char *base = program, *p;
         uint8_t fields[11];
         char name[14], *out = name;
+#if defined(_WIN32)
+        char guest_base[260];
+#endif
         for (p = program; *p; ++p)
             if (*p == '/' || *p == '\\' || *p == ':') base = p + 1;
+#if defined(_WIN32)
+        if (!xxemul_host_dos_filename(guest_base, sizeof(guest_base), base)) guest_base[0] = 0;
+        base = guest_base;
+#endif
         if (!xxemul_host_dos_short_pattern(base, fields, 0)) memcpy(fields, "PROGRAM PRG", 11);
         for (unsigned i = 0; i < 8 && fields[i] != ' '; ++i) *out++ = (char)fields[i];
         if (fields[8] != ' ') *out++ = '.';

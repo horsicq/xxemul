@@ -31,6 +31,8 @@ XXEMUL_API xxemul_status xxemul_atari_insert_disk(xxemul *emulator, unsigned dri
 /* Call between guest instructions. */
 XXEMUL_API xxemul_status xxemul_atari_device_input(xxemul *emulator, const xxemul_input_event *event);
 XXEMUL_API xxemul_status xxemul_atari_publish_video(xxemul *emulator, xxemul_devices *devices);
+/* A processor of 1 to 8 times 8 MHz; the rest of the machine keeps its time. */
+XXEMUL_API xxemul_status xxemul_atari_set_speed(xxemul *emulator, unsigned times);
 /* Elapsed guest time in cycles of XXEMUL_ATARI_CLOCK_HZ. */
 #define XXEMUL_ATARI_CLOCK_HZ 8021247u
 XXEMUL_API uint64_t xxemul_atari_clock(const xxemul *emulator);

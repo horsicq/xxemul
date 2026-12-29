@@ -3,7 +3,7 @@
  * expects that argument split into two slots, as its i386 callers pass it. */
 typedef struct win_arm_import_signature {
     unsigned count, pair_mask, split_mask;
-    uint8_t input_fp, result_fp, result_pair;
+    uint8_t result_pair;
 } win_arm_import_signature;
 
 static int win_arm_import_abi(const win_api *api, uint8_t width, win_arm_import_signature *signature)
@@ -37,10 +37,11 @@ static int win_arm_import_abi(const win_api *api, uint8_t width, win_arm_import_
         "memcpy", "memmove", "memset", "memcmp", "memchr", "memcpy_s", "memmove_s",
         "strlen", "strnlen", "strcpy", "strncpy", "strcmp", "strncmp", "strcat", "strchr", "strrchr", "strstr", "_strdup",
         "wcslen", "wcsnlen", "wcscpy", "wcsncpy", "wcscmp", "wcsncmp", "wcschr", "wcsrchr",
-        "strtol", "strtoul", "atoi", "abs", "rand", "srand", "isalpha", "isdigit", "isspace", "toupper", "tolower",
+        "strtol", "strtoul", "atoi", "rand", "srand", "isalpha", "isdigit", "isspace", "toupper", "tolower",
         "puts", "putchar", "fopen", "fopen_s", "_wfopen", "fclose", "fread", "fwrite", "fgets", "fputs", "fgetc", "fputc",
         "_lock_file", "_unlock_file", "fflush", "fseek", "ftell", "rewind", "feof", "ferror", "clearerr", "setvbuf",
-        "printf", "wprintf", "fprintf", "sprintf", "_snprintf", "_snwprintf", "vsprintf", "_vsnprintf", "_vsnwprintf", "sscanf",
+        "printf", "wprintf", "fprintf", "sprintf", "_snprintf", "_snwprintf", "vsprintf", "_vsnprintf", "_vsnwprintf", "sscanf", "swscanf",
+        "_snprintf_s", "_snwprintf_s", "_vsnprintf_s", "_vsnwprintf_s", "sscanf_s", "swscanf_s", "_snscanf", "_snscanf_s",
         "_open", "_wopen", "_close", "_read", "_write", "_lseek", "_fileno", "_isatty", "_get_osfhandle", "_setmode",
         "_localtime64", "_gmtime64", "_localtime64_s", "_gmtime64_s", "_beginthread", "_beginthreadex", "_endthread", "_endthreadex",
         "_abnormal_termination", "__abnormal_termination", "_purecall", "__std_type_info_destroy_list"
@@ -51,11 +52,7 @@ static int win_arm_import_abi(const win_api *api, uint8_t width, win_arm_import_
         !strcmp(name, "_CxxThrowException")) signature->count = 2u;
     else if (!strcmp(name, "__CxxFrameHandler") || !strcmp(name, "__CxxFrameHandler2") ||
              !strcmp(name, "__CxxFrameHandler3") || !strcmp(name, "__CxxFrameHandler4")) signature->count = 4u;
-    else if (!strcmp(name, "_isnan") || !strcmp(name, "floor") || !strcmp(name, "fabs") || !strcmp(name, "fabsf")) {
-        signature->count = 1u;
-        signature->input_fp = (uint8_t)(!strcmp(name, "fabsf") ? 4u : 8u);
-        signature->result_fp = !strcmp(name, "_isnan") ? 0u : signature->input_fp;
-    } else if (!strcmp(name, "AppPolicyGetProcessTerminationMethod")) signature->count = 2u;
+    else if (!strcmp(name, "AppPolicyGetProcessTerminationMethod")) signature->count = 2u;
     else if (!strcmp(name, "__crtSetUnhandledExceptionFilter") || !strcmp(name, "__setusermatherr") || !strcmp(name, "_set_fmode")) signature->count = 1u;
     else if (!strcmp(name, "_calloc_crt")) signature->count = 2u;
     else if (width == 8u) return 1;
@@ -91,13 +88,6 @@ static int win_arm_import_abi(const win_api *api, uint8_t width, win_arm_import_
 static int win_arm_import_arguments(xxemul_windows *process, const win_arm_import_signature *signature, uint64_t *arguments)
 {
     unsigned slot = 0u, out = 0u;
-    if (signature->input_fp) {
-        /* S0 aliases the low half of D0 on ARM32. The CPU stores vector
-         * register bytes in little-endian order on both host endians. */
-        const uint8_t *fp = process->emulator->arm.v[0];
-        arguments[0] = signature->input_fp == 4u ? win_le32(fp) : win_le64(fp);
-        return 1;
-    }
     for (unsigned i = 0u; i < signature->count; ++i) {
         uint64_t low, high;
         const int pair = (signature->pair_mask & (1u << i)) != 0u;
@@ -118,28 +108,15 @@ static int win_arm_import_arguments(xxemul_windows *process, const win_arm_impor
 
 static void win_arm_import_result(xxemul *e, const win_arm_import_signature *signature, uint64_t result)
 {
-    if (signature->result_fp == 8u) win_put64(e->arm.v[0], result);
-    else if (signature->result_fp == 4u) win_put32(e->arm.v[0], (uint32_t)result);
-    else {
-        e->arm.gpr[0] = win_word_size(e) == 8u ? result : (uint32_t)result;
-        if (signature->result_pair) e->arm.gpr[1] = (uint32_t)(result >> 32u);
-    }
+    e->arm.gpr[0] = win_word_size(e) == 8u ? result : (uint32_t)result;
+    if (signature->result_pair) e->arm.gpr[1] = (uint32_t)(result >> 32u);
 }
 
 static int win_arm_import_special(xxemul_windows *process, const char *name, const uint64_t *arguments, uint64_t *result, xxemul_status *status)
 {
     const uint64_t bits = arguments[0];
     *status = XXEMUL_STATUS_OK;
-    if (!strcmp(name, "_isnan"))
-        *result = (bits & UINT64_C(0x7fffffffffffffff)) > UINT64_C(0x7ff0000000000000);
-    else if (!strcmp(name, "fabs")) *result = bits & UINT64_C(0x7fffffffffffffff);
-    else if (!strcmp(name, "fabsf")) *result = bits & UINT32_C(0x7fffffff);
-    else if (!strcmp(name, "floor")) {
-        double value;
-        memcpy(&value, &bits, sizeof(value));
-        value = floor(value);
-        memcpy(result, &value, sizeof(value));
-    } else if (!strcmp(name, "_get_initial_narrow_environment")) *result = process->envp_address;
+    if (!strcmp(name, "_get_initial_narrow_environment")) *result = process->envp_address;
     else if (!strcmp(name, "__crtSetUnhandledExceptionFilter")) process->unhandled_filter = bits;
     else if (!strcmp(name, "AppPolicyGetProcessTerminationMethod")) {
         /* These are desktop processes. A static UCRT consults this API

@@ -8,6 +8,7 @@
 #include "retro_disasm.h"
 #include "guest_mounts.h"
 #include "windows_versions.h"
+#include <xxemul/xxemul_file.h>
 #ifdef CX_NATIVE_WINDOWS
 #include "windows_ui_automation.h"
 #include "windows_script.h"
@@ -22,15 +23,19 @@
 #include "retro_audio.h"
 #include <process.h>
 #define CX_DOS_AUDIO_WORKER 1
+#include <xxemul/xxemul_audio.h>
 #endif
 #if defined(_WIN32) && defined(CX_NATIVE_WIN16)
 /* Wave output follows the clock, so the UI thread can feed the device between guest batches. */
 #include "retro_audio.h"
 #define CX_UI_AUDIO 1
 #endif
-#if defined(_WIN32) && (defined(CX_NATIVE_ATARIST) || defined(CX_NATIVE_ANDROID))
+#if defined(_WIN32) && (defined(CX_NATIVE_ATARIST) || defined(CX_NATIVE_ANDROID) || defined(CX_RETRO_UNIVERSAL))
 #include "retro_audio.h"
 #define CX_UI_AUDIO 1
+#endif
+#ifdef CX_RETRO_UNIVERSAL
+#include <xxemul/xxemul_audio.h>
 #endif
 
 #include <stdio.h>
@@ -61,6 +66,8 @@
 enum { OPEN = 1, RESTART, PAUSE, DISASSEMBLY, TRACE, MOUNT, QUIT, OPTIONS, FULLSCREEN, SAVE_STATE, LOAD_STATE, SCREENSHOT, MOUNT_FOLDER, SHORTCUTS, OPEN_ARGS, VOLUME_UP, VOLUME_DOWN, MUTE, DISK_A, DISK_B, TOS_ROM, TOS_BUILT_IN, MONITOR };
 #define RETRO_RECENT_MAX 8u
 #define RETRO_RECENT_ACTION_BASE 100 /* recent slot i -> this + i */
+/* The largest config directory plus the longest config/shortcuts filename. */
+#define RETRO_CONFIG_PATH_SIZE (1536u + sizeof("/shortcuts-" CX_RETRO_NAME ".txt") - 1u)
 
 /* Every menu command, in menu order: its name in the shortcuts file, the
  * standard shortcut and whether a separator precedes it. Ctrl+Alt keeps the
@@ -199,7 +206,11 @@ typedef struct retro_window {
 #endif
 #ifdef CX_HAS_ATARI
     char *disk_paths[2];  /* owned backing store for program.floppies[][0] */
+#endif
+#ifdef CX_HAS_GUEST_CLOCK
     uint64_t clock_guest, clock_host; /* the two clocks when the guest was last in step, us */
+    size_t clock_steps;               /* between two looks at the guest's clock */
+    int own_speed;                    /* the guest keeps the chosen speed itself */
 #endif
 #ifdef CX_HAS_FOLDER_MOUNTS
     char *mount_paths[GUEST_MOUNT_SLOTS]; /* owned backing store for program.mounts[] */
@@ -456,6 +467,29 @@ static int apply_cpu(retro_window *ui, guest_machine *guest)
 #endif
 }
 
+/* A machine with a clock takes the speed itself, and runs in step with the host's
+ * time. Scripted runs keep the engine's own clock and do not wait. */
+static void apply_speed(retro_window *ui, guest_machine *guest)
+{
+#ifdef CX_HAS_GUEST_CLOCK
+    ui->own_speed = guest && (!ui->options->smoke || getenv("CX_RETRO_SMOKE_REALTIME")) && guest_set_speed(guest, ui->settings.cycles);
+    ui->clock_guest = 0;
+    ui->clock_steps = 1u;
+#else
+    (void)ui;
+    (void)guest;
+#endif
+}
+
+/* The instructions per millisecond this window paces the guest to; 0 = no pacing. */
+static size_t paced_cycles(const retro_window *ui)
+{
+#ifdef CX_HAS_GUEST_CLOCK
+    if (ui->own_speed) return 0u;
+#endif
+    return ui->settings.cycles;
+}
+
 static void start_guest(retro_window *ui, char *path, char *directory)
 {
     if (!path && !ui->program.path) return;
@@ -489,23 +523,34 @@ static void start_guest(retro_window *ui, char *path, char *directory)
     }
     retro_screen_clear(&ui->screen);
     char error[512] = {0};
-#if defined(CX_NATIVE_ATARIST) || defined(CX_NATIVE_ANDROID)
+#if defined(CX_NATIVE_ATARIST) || defined(CX_NATIVE_ANDROID) || defined(CX_RETRO_UNIVERSAL)
 #ifdef CX_UI_AUDIO
     if (!ui->options->smoke) {
         if (!ui->audio) ui->audio = retro_audio_create();
         if (ui->audio) retro_audio_set_volume(ui->audio, ui->settings.volume, ui->settings.muted);
         retro_audio_drop(ui->audio);
-#ifdef CX_NATIVE_ATARIST
+#ifndef CX_NATIVE_ANDROID
         ui->program.enable_audio = ui->audio != NULL;
 #endif
     }
 #endif
 #endif
-#ifdef CX_HAS_ATARI
-    ui->clock_guest = 0;
-#endif
     guest_machine *guest = guest_open(&ui->program, retro_screen_output, &ui->screen, error, sizeof(error));
+    apply_speed(ui, guest);
+#if defined(CX_RETRO_UNIVERSAL) && defined(CX_UI_AUDIO)
+    if (!guest || !guest_has_sound(guest)) {
+        retro_audio_destroy(ui->audio);
+        ui->audio = NULL;
+    }
+#endif
 #ifdef CX_RETRO_UNIVERSAL
+    if (guest && !ui->options->smoke) {
+        int sound = 0;
+#ifdef CX_UI_AUDIO
+        sound = ui->audio != NULL;
+#endif
+        (void)guest_win16_set_interactive(guest, sound);
+    }
     if (guest) ui->screen.raw_line_feed = guest_raw_line_feed(guest);
 #endif
     int cpu_rejected = guest && !apply_cpu(ui, guest);
@@ -561,11 +606,14 @@ static void start_guest(retro_window *ui, char *path, char *directory)
 static int config_path(char *out, size_t size, const char *kind)
 {
 #ifdef _WIN32
-    const char *base = getenv("APPDATA");
-    char dir[512];
-    if (!base || !base[0]) return 0;
-    if ((size_t)snprintf(dir, sizeof(dir), "%s\\CXEmulator", base) >= sizeof(dir)) return 0;
-    CreateDirectoryA(dir, NULL); /* ignored when it already exists */
+    wchar_t folder[512];
+    static const wchar_t suffix[] = L"\\CXEmulator";
+    char dir[1536];
+    DWORD length = GetEnvironmentVariableW(L"APPDATA", folder, 512);
+    if (!length || length + sizeof(suffix) / sizeof(suffix[0]) > 512u) return 0;
+    memcpy(folder + length, suffix, sizeof(suffix));
+    CreateDirectoryW(folder, NULL); /* ignored when it already exists */
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, folder, -1, dir, sizeof(dir), NULL, NULL)) return 0;
     return (size_t)snprintf(out, size, "%s\\%s-%s.txt", dir, kind, CX_RETRO_NAME) < size;
 #else
     const char *xdg = getenv("XDG_CONFIG_HOME");
@@ -589,10 +637,10 @@ static int config_path(char *out, size_t size, const char *kind)
 #ifdef CX_RETRO_RECENT
 static void recent_load(retro_window *ui)
 {
-    char path[600], line[1024];
+    char path[RETRO_CONFIG_PATH_SIZE], line[1024];
     FILE *file;
     if (!config_path(path, sizeof(path), "recent")) return;
-    file = fopen(path, "r");
+    file = xxemul_fopen_utf8(path, "r");
     if (!file) return;
     while (ui->recent_count < RETRO_RECENT_MAX && fgets(line, sizeof(line), file)) {
         size_t length = strlen(line);
@@ -609,11 +657,11 @@ static void recent_load(retro_window *ui)
 
 static void recent_save(retro_window *ui)
 {
-    char path[600];
+    char path[RETRO_CONFIG_PATH_SIZE];
     FILE *file;
     size_t i;
     if (!config_path(path, sizeof(path), "recent")) return;
-    file = fopen(path, "w");
+    file = xxemul_fopen_utf8(path, "w");
     if (!file) return;
     for (i = 0; i < ui->recent_count; ++i) fprintf(file, "%s\n", ui->recent[i]);
     fclose(file);
@@ -1018,7 +1066,7 @@ static int load_shortcuts(retro_window *ui)
 {
     xx_shortcut defaults[COMMAND_COUNT];
     xx_shortcuts *list = NULL;
-    char path[1400];
+    char path[RETRO_CONFIG_PATH_SIZE];
     int okay;
     default_shortcuts(defaults);
     okay = shortcuts_path(ui, path, sizeof(path)) && xx_shortcuts_load(path, defaults, COMMAND_COUNT, &list) == XXFC_OK && install_shortcuts(ui, list);
@@ -1038,7 +1086,7 @@ static int load_shortcuts(retro_window *ui)
 static int save_shortcuts(retro_window *ui, const xxwidgets_shortcut_edit *edits)
 {
     xx_shortcut defaults[COMMAND_COUNT], chosen[COMMAND_COUNT];
-    char path[1400];
+    char path[RETRO_CONFIG_PATH_SIZE];
     default_shortcuts(defaults);
     for (size_t i = 0; i < COMMAND_COUNT; ++i) chosen[i] = (xx_shortcut){commands[i].name, edits[i].key};
     return shortcuts_path(ui, path, sizeof(path)) && xx_shortcuts_save(path, chosen, COMMAND_COUNT, defaults, COMMAND_COUNT) == XXFC_OK;
@@ -1081,26 +1129,10 @@ static void shortcuts_dialog(retro_window *ui)
     }
 }
 
-static FILE *open_frame_file(const char *path)
-{
-#ifdef _WIN32
-    int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
-    if (!len) return NULL;
-    wchar_t *wide = malloc((size_t)len * sizeof(*wide));
-    if (!wide) return NULL;
-    FILE *file = NULL;
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, len)) file = _wfopen(wide, L"wb");
-    free(wide);
-    return file;
-#else
-    return fopen(path, "wb");
-#endif
-}
-
 static int save_frame(const char *path, const xxemul_video_frame *frame,
                       const uint32_t *pixels, unsigned width, unsigned height)
 {
-    FILE *file = open_frame_file(path);
+    FILE *file = xxemul_fopen_utf8(path, "wb");
     if (!file) return 0;
     unsigned view_width = GUEST_VGA_WIDTH, view_height = GUEST_VGA_HEIGHT;
     unsigned aspect_width = frame->aspect_width ? frame->aspect_width : width;
@@ -1210,7 +1242,7 @@ static int save_image(const xx_image *image, const char *path, char *message, si
         if (saved != XX_IMAGE_OK) {
             snprintf(message, message_size, "Cannot save the screenshot. %s", xx_image_status_string(saved));
         } else {
-            FILE *file = open_frame_file(full);
+            FILE *file = xxemul_fopen_utf8(full, "wb");
             ok = file && fwrite(data, 1, size, file) == size;
             if (file && fclose(file) != 0) ok = 0;
             snprintf(message, message_size, ok ? "Screenshot saved to %.500s" : "Cannot write %.500s", full);
@@ -1495,7 +1527,7 @@ static int disasm_save(retro_window *ui)
 #ifdef CX_RETRO_GUEST_CPU
     if (ok) {
         int verified = disasm_verify(ui, &rows);
-        FILE *file = fopen(ui->options->disasm_path, "ab");
+        FILE *file = xxemul_fopen_utf8(ui->options->disasm_path, "ab");
         ok = file && fprintf(file, "; Disassembly window rows: %zu, %s\n", rows, verified ? "match" : "MISMATCH") > 0;
         if (file && fclose(file) != 0) ok = 0;
         ok = ok && verified;
@@ -1549,7 +1581,73 @@ static void update_guest_status(retro_window *ui)
     }
 }
 
+#ifdef CX_HAS_GUEST_CLOCK
+static uint64_t host_time_us(void)
+{
+#ifdef _WIN32
+    LARGE_INTEGER count, frequency;
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&count);
+    return (uint64_t)(count.QuadPart / frequency.QuadPart * 1000000 + count.QuadPart % frequency.QuadPart * 1000000 / frequency.QuadPart);
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts)) return 0;
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+#endif
+}
+
+/* Run a machine with a clock of its own up to the host's time, for at most 20 ms
+ * of it. Returns 1 when that was not enough. */
+static int run_in_real_time(retro_window *ui)
+{
+    uint64_t guest = guest_time_us(ui->guest), start = host_time_us(), target;
+    if (!ui->clock_guest || guest < ui->clock_guest || start - ui->clock_host > guest - ui->clock_guest + 200000u ||
+        guest - ui->clock_guest > start - ui->clock_host + 200000u) { /* started, or was held up */
+        ui->clock_guest = guest;
+        ui->clock_host = start;
+    }
+    target = ui->clock_guest + (start - ui->clock_host);
+    while (ui->state <= GUEST_WAITING && guest < target && host_time_us() - start < 20000u) {
+        const uint64_t before = guest;
+        (void)advance_guest(ui, guest_batch(ui, ui->clock_steps));
+        guest = guest_time_us(ui->guest);
+        ui->clock_steps = guest_clock_steps(ui->clock_steps, guest - before);
+        if (guest <= before && ui->state != GUEST_RUNNING) { /* a DOS program that waits for a key: its time stands still */
+            ui->clock_guest = 0;
+#if defined(CX_RETRO_UNIVERSAL) && defined(CX_UI_AUDIO)
+            if (ui->audio && target > guest) { /* but its sound goes on */
+                guest_audio_idle(ui->guest, (size_t)guest_instructions_in(ui->guest, (target - guest) * XXEMUL_DOS_AUDIO_PIT_HZ / 1000000u));
+                ui->clock_guest = guest;
+                ui->clock_host = start;
+            }
+#endif
+            return 0;
+        }
+    }
+    return guest < target && ui->state <= GUEST_WAITING;
+}
+#endif
+
 #ifdef CX_DOS_AUDIO_WORKER
+/* Run the guest for the time the sound device needs, by the guest's clock: the time of a step changes on the way. */
+static void run_sound_clocks(retro_window *ui, uint64_t clocks)
+{
+    const uint64_t begin = guest_time_us(ui->guest), need = clocks * 1000000u / XXEMUL_DOS_AUDIO_PIT_HZ + 1u, start = host_time_us();
+    uint64_t now = begin;
+    while (ui->state <= GUEST_WAITING && now - begin < need && now - begin < 20000u && host_time_us() - start < 4000u) {
+        const uint64_t before = now;
+        const size_t batch = guest_batch(ui, ui->clock_steps);
+        const uint64_t executed = advance_guest(ui, batch);
+        now = guest_time_us(ui->guest);
+        ui->clock_steps = guest_clock_steps(ui->clock_steps, now - before);
+        if (ui->state == GUEST_WAITING && executed < batch) { /* for a key: the guest's time stands still, the sound goes on */
+            if (now - begin < need)
+                guest_audio_idle(ui->guest, (size_t)guest_instructions_in(ui->guest, (need - (now - begin)) * XXEMUL_DOS_AUDIO_PIT_HZ / 1000000u));
+            break;
+        }
+    }
+}
+
 static unsigned __stdcall run_worker(void *context)
 {
     retro_window *ui = context;
@@ -1580,7 +1678,16 @@ static unsigned __stdcall run_worker(void *context)
         /* With sound off the UI thread runs the guest unpaced by audio. */
         if (ui->guest && !paused && ui->program.enable_audio) {
             if (ui->state <= GUEST_WAITING) {
-                size_t batch = retro_audio_step_limit(audio, guest_batch(ui, 8192u));
+                const uint64_t clocks = retro_audio_missing_clocks(audio);
+                size_t batch = ui->own_speed ? 0u : guest_batch(ui, 8192u);
+                if (ui->own_speed) {
+                    if (clocks == UINT64_MAX) (void)run_in_real_time(ui); /* no device: keep the host's time */
+                    else if (clocks) run_sound_clocks(ui, clocks);
+                }
+                if (clocks != UINT64_MAX) {
+                    const uint64_t instructions = clocks ? guest_instructions_in(ui->guest, clocks) : 0u;
+                    if (instructions < batch) batch = (size_t)instructions;
+                }
                 if (batch) {
                     uint64_t executed = advance_guest(ui, batch);
                     if (ui->state == GUEST_WAITING && executed < batch)
@@ -1779,6 +1886,7 @@ static int load_state_from(retro_window *ui, const char *path, char *message, si
     if (ui->guest) loaded = guest_load_state(ui->guest, path, detail, sizeof(detail));
     if (loaded == XXEMUL_STATUS_OK) {
         /* The restored machine may be anywhere, also past a guest exit: run it again. */
+        apply_speed(ui, ui->guest); /* the saved machine may have had another */
         ui->state = ui->shown_state = GUEST_RUNNING;
         ui->remaining = ui->options->max_steps;
         ui->limit_reached = 0;
@@ -1787,6 +1895,9 @@ static int load_state_from(retro_window *ui, const char *path, char *message, si
         ui->force_present = 1;
 #ifdef CX_DOS_AUDIO_WORKER
         ui->worker.reset_audio = 1;
+#endif
+#ifdef CX_UI_AUDIO
+        retro_audio_drop(ui->audio);
 #endif
     }
     guest_unlock(ui);
@@ -1901,9 +2012,23 @@ static int smoke_check_controls(retro_window *ui)
 /* Options > CPU speed. DOSBox-style pacing target in guest instructions per
  * millisecond; 0 runs as fast as the host allows (the default, unchanged
  * behaviour). Honoured by the GUI run loop below, like --cycles on the CLI. */
+#if defined(CX_NATIVE_ATARIST)
+static const size_t cycles_values[] = {0u, 3000u, 5000u, 10000u};
+static const char *const cycles_labels[] = {"8 MHz (as in the Atari ST)", "16 MHz", "32 MHz", "64 MHz"};
+enum { CYCLES_COUNT = 4 };
+#else
 static const size_t cycles_values[] = {0u, 100000u, 50000u, 20000u, 10000u, 5000u, 3000u, 1000u};
-static const char *const cycles_labels[] = {"Maximum (full speed)", "100000", "50000", "20000", "10000", "5000", "3000", "1000"};
+static const char *const cycles_labels[] = {
+#if defined(CX_RETRO_DOS)
+    "Automatic (3000; protected mode 12000)",
+#elif defined(CX_RETRO_UNIVERSAL)
+    "Automatic",
+#else
+    "Maximum (full speed)",
+#endif
+    "100000", "50000", "20000", "10000", "5000", "3000", "1000"};
 enum { CYCLES_COUNT = 8 };
+#endif
 
 static int cycles_catalog_index(size_t cycles)
 {
@@ -2026,10 +2151,10 @@ static void settings_parse(retro_settings *settings, const char *text)
 #ifdef CX_RETRO_RECENT
 static void settings_load(retro_window *ui)
 {
-    char path[600], line[700];
+    char path[RETRO_CONFIG_PATH_SIZE], line[700];
     FILE *file;
     if (!config_path(path, sizeof(path), "options")) return;
-    file = fopen(path, "r");
+    file = xxemul_fopen_utf8(path, "r");
     if (!file) return;
     while (fgets(line, sizeof(line), file)) {
         size_t length = strlen(line);
@@ -2037,14 +2162,17 @@ static void settings_load(retro_window *ui)
         settings_parse(&ui->settings, line);
     }
     fclose(file);
+#ifdef CX_NATIVE_ATARIST
+    if (cycles_catalog_index(ui->settings.cycles) == 0) ui->settings.cycles = 0u; /* a speed from before the list was in MHz */
+#endif
 }
 
 static void settings_save(const retro_window *ui)
 {
-    char path[600];
+    char path[RETRO_CONFIG_PATH_SIZE];
     FILE *file;
     if (!config_path(path, sizeof(path), "options")) return;
-    file = fopen(path, "w");
+    file = xxemul_fopen_utf8(path, "w");
     if (!file) return;
     if (ui->settings.cpu_id) fprintf(file, "cpu=%lu\n", (unsigned long)ui->settings.cpu_id);
     fprintf(file, "cycles=%zu\n", ui->settings.cycles);
@@ -2238,39 +2366,8 @@ static int smoke_atari(retro_window *ui)
     return okay;
 }
 
-static uint64_t host_time_us(void)
-{
-#ifdef _WIN32
-    LARGE_INTEGER count, frequency;
-    QueryPerformanceFrequency(&frequency);
-    QueryPerformanceCounter(&count);
-    return (uint64_t)(count.QuadPart / frequency.QuadPart * 1000000 + count.QuadPart % frequency.QuadPart * 1000000 / frequency.QuadPart);
-#else
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts)) return 0;
-    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
 #endif
-}
 
-/* Run a machine with a clock of its own up to the host's time, for at most 20 ms
- * of it. Returns 0 for a guest without such a clock. */
-static int run_in_real_time(retro_window *ui)
-{
-    uint64_t guest = guest_time_us(ui->guest), start = host_time_us(), target;
-    if (!guest) return 0;
-    if (!ui->clock_guest || guest < ui->clock_guest || start - ui->clock_host > guest - ui->clock_guest + 200000u ||
-        guest - ui->clock_guest > start - ui->clock_host + 200000u) { /* started, or was held up */
-        ui->clock_guest = guest;
-        ui->clock_host = start;
-    }
-    target = ui->clock_guest + (start - ui->clock_host);
-    while (ui->state <= GUEST_WAITING && guest < target && host_time_us() - start < 20000u) {
-        (void)advance_guest(ui, 200u); /* a waiting guest steps from event to event */
-        guest = guest_time_us(ui->guest);
-    }
-    return 1;
-}
-#endif
 
 static int options_add(retro_window *ui, retro_options_dialog *dialog, xxwidgets_kind kind, const char *text,
                        xxwidgets_rect frame, xxwidgets_widget **out)
@@ -2417,6 +2514,9 @@ static void options_accept(retro_window *ui, const retro_options_dialog *dialog,
     if (cycles_index >= 0 && cycles_index < CYCLES_COUNT && cycles_values[cycles_index] != ui->settings.cycles) {
         ui->settings.cycles = cycles_values[cycles_index];
         soft_changed = 1;
+        guest_lock(ui);
+        apply_speed(ui, ui->guest);
+        guest_unlock(ui);
     }
 #ifdef CX_RETRO_DOS
     if (adapter >= 0 && adapter < ADAPTER_COUNT && adapter != dialog->adapter_index) {
@@ -2825,13 +2925,23 @@ static int smoke_check_mount_folder(retro_window *ui)
 }
 #endif
 
+static void remove_shortcuts_file(const char *path)
+{
+#ifdef _WIN32
+    wchar_t wide[1400];
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, 1400)) (void)_wremove(wide);
+#else
+    (void)remove(path);
+#endif
+}
+
 /* Smoke test: every command has a shortcut of its own, and a change made in the
  * editor's list survives saving and loading. CX_RETRO_SMOKE_SHORTCUTS=1 also
  * leaves the editor open on the screen until it is closed. */
 static int smoke_check_shortcuts(retro_window *ui)
 {
     xxwidgets_shortcut_edit edits[COMMAND_COUNT];
-    char path[1400];
+    char path[RETRO_CONFIG_PATH_SIZE];
     int action = 0, okay = xxwidgets_window_shortcut_count(ui->window) == COMMAND_COUNT && !ui->shortcuts_ignored;
     for (size_t i = 0; okay && i < COMMAND_COUNT; ++i) okay = !strcmp(ui->keys[i], commands[i].key);
     list_shortcuts(ui, edits);
@@ -2841,10 +2951,10 @@ static int smoke_check_shortcuts(retro_window *ui)
            xxwidgets_window_shortcut_count(ui->window) == COMMAND_COUNT - 1u && !strcmp(ui->keys[0], "Ctrl+Shift+F9") &&
            xxwidgets_window_find_shortcut(ui->window, XXWIDGETS_KEY_F1 + 8, XXWIDGETS_MOD_CTRL | XXWIDGETS_MOD_SHIFT, &action) && action == commands[0].action &&
            !xxwidgets_window_find_shortcut(ui->window, XXWIDGETS_KEY_F1 + 10, 0, &action) && rebuild_menu(ui);
-    (void)remove(path);
+    remove_shortcuts_file(path);
     okay = okay && load_shortcuts(ui) && xxwidgets_window_shortcut_count(ui->window) == COMMAND_COUNT && rebuild_menu(ui);
     if (okay && getenv("CX_RETRO_SMOKE_SHORTCUTS")) shortcuts_dialog(ui);
-    (void)remove(path);
+    remove_shortcuts_file(path);
     return okay;
 }
 
@@ -3129,6 +3239,9 @@ int retro_gui_run(const retro_options *options)
     const unsigned pace_slice_ms = 10u;
     uint64_t pace_slice_start = 0u;
     size_t pace_budget = 0u;
+#ifdef CX_HAS_GUEST_CLOCK
+    int behind = 0; /* the guest needs more time than it got */
+#endif
 #if defined(CX_NATIVE_LINUX) || defined(CX_NATIVE_FREEBSD) || defined(CX_NATIVE_NETBSD) || defined(CX_NATIVE_OPENBSD) || defined(CX_NATIVE_MACOS) || \
     defined(CX_NATIVE_OS2) || defined(CX_NATIVE_AMIGAOS) || defined(CX_RETRO_CPM)
 #define CX_UI_GUEST_PACE(guest) GUEST_PACE_FULL
@@ -3155,17 +3268,17 @@ int retro_gui_run(const retro_options *options)
          * universal emulator treats Windows programs as their own emulators do. */
         guest_pace_kind pace = ui.guest ? CX_UI_GUEST_PACE(ui.guest) : GUEST_PACE_SHORT;
         long_slices = pace == GUEST_PACE_FULL || (pace == GUEST_PACE_WINDOWS && !options->smoke);
-        if (long_slices && !ui.paused && !ui.settings.cycles) {
+        if (long_slices && !ui.paused && !paced_cycles(&ui)) {
             if (ui.state == GUEST_RUNNING) poll_ms = 0;
             else if (ui.state == GUEST_WAITING && pace == GUEST_PACE_WINDOWS) poll_ms = 4;
         }
 #elif defined(CX_UI_LONG_SLICES)
         /* Windows 3.1 multimedia programs poll the clock and stream sound, and
          * protected programs decrypt for minutes: no long rests. */
-        if (long_slices && ui.guest && !ui.paused && !ui.settings.cycles && ui.state <= GUEST_WAITING) poll_ms = ui.state == GUEST_WAITING ? 4 : 0;
+        if (long_slices && ui.guest && !ui.paused && !paced_cycles(&ui) && ui.state <= GUEST_WAITING) poll_ms = ui.state == GUEST_WAITING ? 4 : 0;
 #endif
-#ifdef CX_HAS_ATARI
-        if (!options->smoke && ui.guest && !ui.paused && ui.state <= GUEST_WAITING && guest_time_us(ui.guest)) poll_ms = 4;
+#ifdef CX_HAS_GUEST_CLOCK
+        if (ui.guest && ui.own_speed && !ui.paused && ui.state <= GUEST_WAITING && !worker_runs_guest(&ui)) poll_ms = behind ? 0 : 4;
 #endif
         if (xxwidgets_app_poll(ui.app, poll_ms) != XXWIDGETS_OK) {
             ui.result = 2;
@@ -3222,27 +3335,28 @@ int retro_gui_run(const retro_options *options)
         /* The audio worker runs the guest while it makes sound; else this thread does. */
         if (!worker_runs_guest(&ui) && ui.guest && !ui.paused && ui.state <= GUEST_WAITING) {
             size_t pace_batch = RETRO_BATCH;
-            /* Throttle to ui.settings.cycles guest instructions per millisecond,
+            /* Throttle to paced_cycles(&ui) guest instructions per millisecond,
              * sleeping out each slice. cycles == 0 keeps the old full-speed path. */
-            if (ui.settings.cycles && ui.state == GUEST_RUNNING) {
+            if (paced_cycles(&ui) && ui.state == GUEST_RUNNING) {
                 uint64_t now = retro_gui_now_ms();
-                if (!pace_slice_start) { pace_slice_start = now; pace_budget = ui.settings.cycles * pace_slice_ms; }
+                if (!pace_slice_start) { pace_slice_start = now; pace_budget = paced_cycles(&ui) * pace_slice_ms; }
                 if (pace_budget == 0u) {
                     uint64_t slice_end = pace_slice_start + pace_slice_ms;
                     if (now < slice_end) retro_gui_sleep_ms((unsigned)(slice_end - now));
                     pace_slice_start = retro_gui_now_ms();
-                    pace_budget = ui.settings.cycles * pace_slice_ms;
+                    pace_budget = paced_cycles(&ui) * pace_slice_ms;
                 }
                 if (pace_budget < pace_batch) pace_batch = pace_budget;
             }
             guest_lock(&ui);
             uint64_t ran = 0;
-#ifdef CX_HAS_ATARI
-            if ((options->smoke && !getenv("CX_RETRO_SMOKE_REALTIME")) || ui.settings.cycles || !run_in_real_time(&ui))
+#ifdef CX_HAS_GUEST_CLOCK
+            if (ui.own_speed) behind = run_in_real_time(&ui);
+            else
 #endif
             ran = advance_guest(&ui, guest_batch(&ui, pace_batch));
 #ifdef CX_UI_LONG_SLICES
-            if (!ui.settings.cycles && long_slices) {
+            if (!paced_cycles(&ui) && long_slices) {
                 uint64_t until = retro_gui_now_ms() + 16u;
                 while (ui.state == GUEST_RUNNING && retro_gui_now_ms() < until) {
                     (void)advance_guest(&ui, guest_batch(&ui, pace_batch));
@@ -3256,7 +3370,7 @@ int retro_gui_run(const retro_options *options)
 #ifdef CX_UI_AUDIO
             if (ui.audio) retro_audio_pump(ui.audio, ui.guest, ui.state >= GUEST_EXITED);
 #endif
-            if (ui.settings.cycles) pace_budget -= (size_t)ran < pace_budget ? (size_t)ran : pace_budget;
+            if (paced_cycles(&ui)) pace_budget -= (size_t)ran < pace_budget ? (size_t)ran : pace_budget;
         }
 #ifdef CX_UI_AUDIO
         retro_audio_pause(ui.audio, ui.paused);

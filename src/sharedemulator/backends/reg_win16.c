@@ -27,6 +27,7 @@ const guest_backend *win16_backend(void)
         .audio_read = guest_audio_read,
         .audio_discard = guest_audio_discard,
         .audio_idle = guest_audio_idle,
+        .win16_set_interactive = guest_win16_set_interactive,
         .save_state = guest_save_state,
         .load_state = guest_load_state,
     };

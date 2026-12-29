@@ -44,14 +44,17 @@ typedef struct guest_backend {
     uint32_t (*device_caps)(const guest_machine *guest);
     xxemul_status (*device_input)(guest_machine *guest, const xxemul_input_event *event);
 
-    /* DOS text screen + PC-speaker audio (DOS backend only; NULL elsewhere). */
+    /* DOS text screen, and the sound of DOS, Atari ST and Win16 (NULL elsewhere). */
     int (*text)(guest_machine *guest, uint8_t *cells, size_t size);
     size_t (*audio_read)(guest_machine *guest, int16_t *samples, size_t frames);
     void (*audio_discard)(guest_machine *guest);
     void (*audio_idle)(guest_machine *guest, size_t instructions);
+    xxemul_status (*win16_set_interactive)(guest_machine *guest, int sound); /* Win16 only */
 
-    /* A machine that runs in real time, with floppy drives (Atari ST only). */
+    /* A machine with a clock of its own (DOS and Atari ST), and floppy drives (Atari ST only). */
     uint64_t (*time_us)(const guest_machine *guest);
+    int (*set_speed)(guest_machine *guest, size_t instructions_per_ms);
+    uint64_t (*instructions_in)(const guest_machine *guest, uint64_t pit_clocks); /* DOS only */
     int (*insert_disk)(guest_machine *guest, unsigned drive, const char *path);
 
     /* Machine save-state (guest_save_state / guest_load_state). */

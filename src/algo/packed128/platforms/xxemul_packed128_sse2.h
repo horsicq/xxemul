@@ -8,13 +8,19 @@
  * multiplication need this said: compilers swap their operands. */
 static inline __m128i xxemul_packed128_first_nan_ps(__m128i first, __m128i result)
 {
-    const __m128i nan = _mm_castps_si128(_mm_cmpunord_ps(_mm_castsi128_ps(first), _mm_castsi128_ps(first)));
+    const __m128i magnitude = _mm_and_si128(first, _mm_set1_epi32(0x7fffffff));
+    const __m128i nan = _mm_cmpgt_epi32(magnitude, _mm_set1_epi32(0x7f800000));
     return _mm_or_si128(_mm_andnot_si128(nan, result), _mm_and_si128(nan, _mm_or_si128(first, _mm_set1_epi32(0x00400000))));
 }
 
 static inline __m128i xxemul_packed128_first_nan_pd(__m128i first, __m128i result)
 {
-    const __m128i nan = _mm_castpd_si128(_mm_cmpunord_pd(_mm_castsi128_pd(first), _mm_castsi128_pd(first)));
+    /* An FP classification here would add denormal flags of its own. */
+    const __m128i high = _mm_and_si128(_mm_shuffle_epi32(first, _MM_SHUFFLE(3, 3, 1, 1)), _mm_set1_epi32(0x7fffffff));
+    const __m128i low = _mm_shuffle_epi32(first, _MM_SHUFFLE(2, 2, 0, 0));
+    const __m128i infinity = _mm_set1_epi32(0x7ff00000);
+    const __m128i nan = _mm_or_si128(_mm_cmpgt_epi32(high, infinity),
+                                    _mm_andnot_si128(_mm_cmpeq_epi32(low, _mm_setzero_si128()), _mm_cmpeq_epi32(high, infinity)));
     return _mm_or_si128(_mm_andnot_si128(nan, result), _mm_and_si128(nan, _mm_or_si128(first, _mm_set_epi32(0x00080000, 0, 0x00080000, 0))));
 }
 

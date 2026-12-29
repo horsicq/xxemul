@@ -7,19 +7,19 @@
 #define WIN_UCRT_LEGACY_WIDE 4u        /* %s of a wide format is a wide string */
 
 /* Returns -2 when the text and its terminator do not fit. */
-static xxemul_status win_ucrt_print(xxemul_windows *process, uint64_t options, uint64_t destination, uint64_t count, uint64_t format, int wide, uint64_t valist,
-                                    int32_t *result)
+static xxemul_status win_buffer_print(xxemul_windows *process, uint64_t options, uint64_t destination, uint64_t count,
+                                      uint64_t format, int wide, win_format_args *arguments, int32_t *result)
 {
     static const uint8_t zero[2] = {0u, 0u};
     win_format_buffer out = {NULL, 0u, 0u, WIN_MAX_IO, wide, 0, wide && !(options & WIN_UCRT_LEGACY_WIDE)};
-    win_format_args arguments = {valist, 0u, 0};
     uint64_t unit = wide ? 2u : 1u, written, end;
     xxemul_status status;
     if (format == 0u || (destination == 0u && count != 0u)) {
         *result = -1;
         return win_crt_errno(process, 22u);
     }
-    status = win_format_guest(process, format, wide, &arguments, &out);
+    *result = -1;
+    status = win_format_guest(process, format, wide, arguments, &out);
     if (status == XXEMUL_STATUS_OK) {
         *result = (int32_t)out.length;
         if (destination != 0u) {
@@ -33,6 +33,9 @@ static xxemul_status win_ucrt_print(xxemul_windows *process, uint64_t options, u
             }
             if (written != 0u && !win_write(process, destination, out.bytes, (size_t)(written * unit))) status = XXEMUL_STATUS_ADDRESS_FAULT;
             if (status == XXEMUL_STATUS_OK && end < count && !win_write(process, destination + end * unit, zero, (size_t)unit)) status = XXEMUL_STATUS_ADDRESS_FAULT;
+            if (status == XXEMUL_STATUS_OK && !(options & WIN_FORMAT_UCRT) &&
+                (((options & WIN_UCRT_LEGACY_TERMINATION) && out.length >= count) || (wide && out.length == count)))
+                status = win_crt_errno(process, 34u);
         }
     }
     free(out.bytes);
@@ -40,8 +43,9 @@ static xxemul_status win_ucrt_print(xxemul_windows *process, uint64_t options, u
 }
 
 /* vsprintf_s and vsnprintf_s; the latter keeps at most maximum characters. */
-static xxemul_status win_ucrt_print_s(xxemul_windows *process, uint64_t options, uint64_t destination, uint64_t count, uint64_t maximum, int bounded, uint64_t format,
-                                      int wide, uint64_t valist, int32_t *result)
+static xxemul_status win_buffer_print_s(xxemul_windows *process, uint64_t options, uint64_t destination, uint64_t count,
+                                        uint64_t maximum, int bounded, uint64_t format, int wide,
+                                        win_format_args *arguments, int32_t *result)
 {
     static const uint8_t zero[2] = {0u, 0u};
     uint64_t unit = wide ? 2u : 1u, all = win_word_size(process->emulator) == 8u ? UINT64_MAX : UINT32_MAX;
@@ -53,12 +57,14 @@ static xxemul_status win_ucrt_print_s(xxemul_windows *process, uint64_t options,
         return XXEMUL_STATUS_OK;
     }
     if (format == 0u || destination == 0u || count == 0u) return win_crt_errno(process, 22u);
-    status = win_ucrt_print(process, options, destination, bounded && count > maximum ? maximum + 1u : count, format, wide, valist, result);
+    status = win_buffer_print(process, options, destination, bounded && count > maximum ? maximum + 1u : count,
+                              format, wide, arguments, result);
     if (status != XXEMUL_STATUS_OK) return status;
     if (bounded && count <= maximum && !win_write(process, destination + (count - 1u) * unit, zero, (size_t)unit)) return XXEMUL_STATUS_ADDRESS_FAULT;
     if (*result >= 0) return XXEMUL_STATUS_OK;
     if (*result == -2 && cut) {
         *result = -1;
+        if (!(options & WIN_FORMAT_UCRT) && !wide) return win_crt_errno(process, 34u);
         return XXEMUL_STATUS_OK;
     }
     if (!win_write(process, destination, zero, (size_t)unit)) return XXEMUL_STATUS_ADDRESS_FAULT;
@@ -75,20 +81,25 @@ static xxemul_status win_ucrt_stdio(xxemul_windows *process, const char *name, c
     xxemul_status status;
     if (win_word_size(process->emulator) == 4u) ++arg; /* options took two words */
     ++arg;
+    options |= WIN_FORMAT_UCRT;
     if (win_prefix(name, "vf")) {
         int wide = win_prefix(name, "vfw");
-        win_format_args arguments = {arg[3], 0u, 0};
+        win_format_args arguments = {arg[3], 0u, 0, options | WIN_FORMAT_UCRT};
         return win_stdio_format_ex(process, arg[0], arg[1], wide, wide && !(options & WIN_UCRT_LEGACY_WIDE), &arguments, result);
     }
-    if (strcmp(name, "vsscanf") == 0) {
-        win_format_args arguments = {arg[4], 0u, 0};
-        return win_scan_string(process, arg[0], arg[1], arg[2], arguments, result);
+    if (strcmp(name, "vsscanf") == 0 || strcmp(name, "vswscanf") == 0) {
+        win_format_args arguments = {arg[4], 0u, 0, 0u};
+        return win_scan_string(process, arg[0], arg[1], arg[2], arguments, name[2] == 'w', 0, (unsigned)options, result);
     }
-    if (win_prefix(name, "vsn")) status = win_ucrt_print_s(process, options, arg[0], arg[1], arg[2], 1, arg[3], name[3] == 'w', arg[5], &value);
+    if (win_prefix(name, "vsn")) {
+        win_format_args arguments = {arg[5], 0u, 0, options};
+        status = win_buffer_print_s(process, options, arg[0], arg[1], arg[2], 1, arg[3], name[3] == 'w', &arguments, &value);
+    }
     else {
         int wide = name[2] == 'w';
-        if (win_suffix(name, "_s")) status = win_ucrt_print_s(process, options, arg[0], arg[1], 0u, 0, arg[2], wide, arg[4], &value);
-        else status = win_ucrt_print(process, options, arg[0], arg[1], arg[2], wide, arg[4], &value);
+        win_format_args arguments = {arg[4], 0u, 0, options};
+        if (win_suffix(name, "_s")) status = win_buffer_print_s(process, options, arg[0], arg[1], 0u, 0, arg[2], wide, &arguments, &value);
+        else status = win_buffer_print(process, options, arg[0], arg[1], arg[2], wide, &arguments, &value);
     }
     *result = (uint32_t)value;
     return status;

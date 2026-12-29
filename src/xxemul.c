@@ -19,6 +19,7 @@
 #include <string.h>
 #include <time.h>
 #include <xxemul/xxemul_audio.h>
+#include <xxemul/xxemul_file.h>
 
 static void xxemul_linux_output_bridge(void *context, int descriptor, const void *bytes, size_t size)
 {
@@ -49,7 +50,7 @@ int xxemul_set_printer_file(xxemul *emulator, const char *path)
     if (emulator == NULL) return 1;
     if (emulator->dos_printer_file != NULL) { fclose((FILE *)emulator->dos_printer_file); emulator->dos_printer_file = NULL; }
     if (path == NULL) return 0;
-    emulator->dos_printer_file = (void *)fopen(path, "wb");
+    emulator->dos_printer_file = (void *)xxemul_fopen_utf8(path, "wb");
     return emulator->dos_printer_file != NULL ? 0 : 1;
 }
 
@@ -191,6 +192,32 @@ xxemul_status xxemul_dos_set_clock_quantum(xxemul *emulator, unsigned pit_clocks
         return XXEMUL_STATUS_INVALID_ARGUMENT;
     emulator->dos_pit_clocks_per_instruction = pit_clocks_per_instruction;
     return XXEMUL_STATUS_OK;
+}
+
+static uint32_t dos_speed_step(unsigned instructions_per_ms)
+{
+    const uint64_t step = (UINT64_C(1193182) << 20) / (UINT64_C(1000) * instructions_per_ms);
+    return step > 16u * XXEMUL_DOS_CLOCK_ONE ? 16u * XXEMUL_DOS_CLOCK_ONE : (uint32_t)step;
+}
+
+xxemul_status xxemul_dos_set_speed(xxemul *emulator, unsigned instructions_per_ms, unsigned protected_mode_instructions_per_ms)
+{
+    if (!emulator || !emulator->dos_mode || emulator->in_step || instructions_per_ms > 1000000u || protected_mode_instructions_per_ms > 1000000u ||
+        !instructions_per_ms != !protected_mode_instructions_per_ms) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    emulator->dos_clock_step = instructions_per_ms ? dos_speed_step(instructions_per_ms) : 0u;
+    emulator->dos_clock_step_protected = instructions_per_ms ? dos_speed_step(protected_mode_instructions_per_ms) : 0u;
+    emulator->dos_clock_part = 0u;
+    return XXEMUL_STATUS_OK;
+}
+
+uint64_t xxemul_dos_clock(const xxemul *emulator)
+{
+    return emulator && emulator->dos_mode ? emulator->dos_clock_total : 0u;
+}
+
+uint64_t xxemul_dos_instructions_in(const xxemul *emulator, uint64_t pit_clocks)
+{
+    return emulator && emulator->dos_mode && pit_clocks < (UINT64_C(1) << 40) ? (pit_clocks << 20) / xxemul_dos_clock_step(emulator) + 1u : 0u;
 }
 
 xxemul_status xxemul_dos_set_programmed_clock_limit(xxemul *emulator, unsigned pit_clocks_per_instruction)
@@ -2275,6 +2302,12 @@ xxemul_status xxemul_run_alone(xxemul *emulator, uint64_t instruction_limit, uin
 #if XXEMUL_ENABLE_ELF && XXEMUL_ENABLE_RISCV
         if (emulator->linux_process && emulator->arch == XXEMUL_ARCH_RISCV) {
             executed += xxemul_riscv_run_fast(emulator, instruction_limit - executed);
+            if (executed >= instruction_limit) break;
+        }
+#endif
+#if XXEMUL_ENABLE_SPARC
+        if (emulator->arch == XXEMUL_ARCH_SPARC) {
+            executed += xxemul_sparc_run_fast(emulator, instruction_limit - executed);
             if (executed >= instruction_limit) break;
         }
 #endif

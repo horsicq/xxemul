@@ -394,6 +394,46 @@ static XXEMUL_FAST_OUT_OF_LINE int xxemul_x87_binary_finite(xxemul *emulator, un
     return xxemul_x87_nearest_control(emulator) && xxemul_x87_binary_finite_core(emulator, slot, right, operation, pop);
 }
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma float_control(precise, on, push)
+#pragma fenv_access(on)
+#elif defined(__clang__)
+#pragma STDC FENV_ACCESS ON
+#elif defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC optimize ("rounding-math", "trapping-math", "fp-contract=off")
+#endif
+static XXEMUL_FAST_OUT_OF_LINE uint64_t xxemul_x87_sqrt_seed(uint64_t high)
+{
+    /* A flat x86 loop can be running with the guest's MXCSR. The seed
+     * must neither depend on that rounding mode nor add guest flags. */
+#if defined(XXEMUL_PACKED128_SSE2)
+    const unsigned saved = _mm_getcsr();
+    _mm_setcsr(0x1f80u);
+#else
+    fenv_t saved;
+    (void)feholdexcept(&saved);
+    (void)fesetround(FE_TONEAREST);
+#endif
+    const double seed = sqrt((double)high * (1.0 / 4611686018427387904.0)) *
+                        9223372036854775808.0 + 8192.0;
+    const uint64_t root = seed >= 18446744073709551616.0 ? UINT64_MAX : (uint64_t)seed;
+#if defined(XXEMUL_PACKED128_SSE2)
+    _mm_setcsr(saved);
+#else
+    (void)fesetenv(&saved);
+#endif
+    return root;
+}
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma fenv_access(off)
+#pragma float_control(pop)
+#elif defined(__clang__)
+#pragma STDC FENV_ACCESS OFF
+#elif defined(__GNUC__)
+#pragma GCC pop_options
+#endif
+
 static inline xxemul_x87_wide xxemul_x87_calculate_sqrt(uint64_t significand, int exponent)
 {
     uint64_t high, low, root, remainder;
@@ -408,9 +448,7 @@ static inline xxemul_x87_wide xxemul_x87_calculate_sqrt(uint64_t significand, in
     }
     /* A binary64 seed with an upward margin makes one integer Newton step
      * sufficient. Check the square in full before making the rounding decision. */
-    const double seed = sqrt((double)high * (1.0 / 4611686018427387904.0)) *
-                        9223372036854775808.0 + 8192.0;
-    root = seed >= 18446744073709551616.0 ? UINT64_MAX : (uint64_t)seed;
+    root = xxemul_x87_sqrt_seed(high);
     if (high < root) {
         const uint64_t quotient = xxemul_x87_wide_divide(high, low, root, &remainder);
         if (quotient < root) root -= ((root - quotient) + 1u) >> 1u;

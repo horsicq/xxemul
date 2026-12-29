@@ -4,8 +4,6 @@
  * Register operations shared by the block executor and xxemul_step().
  * Callers read and validate guest memory before entering these routines. */
 
-static uint64_t xxemul_x86_sse_convert_to_integer(xxemul *emulator, double value, size_t width, int truncate);
-
 enum {
     XXEMUL_X86_WIDEN_ZXBW, XXEMUL_X86_WIDEN_ZXBD, XXEMUL_X86_WIDEN_ZXBQ,
     XXEMUL_X86_WIDEN_ZXWD, XXEMUL_X86_WIDEN_ZXWQ, XXEMUL_X86_WIDEN_ZXDQ,
@@ -108,93 +106,58 @@ static XXEMUL_ALWAYS_INLINE void xxemul_x86_shuffle_dwords(uint8_t *destination,
     memcpy(destination, words, sizeof(words));
 }
 
-static void xxemul_x86_xmm_convert_packed(xxemul *emulator, unsigned name, uint8_t *destination, const uint8_t *source)
+static xxemul_status xxemul_x86_xmm_convert_packed(xxemul *e, unsigned name, uint8_t *destination, const uint8_t *source)
 {
     uint8_t result[16] = {0};
-    switch (name) {
-        case CDISASM_X86_NAME_CVTDQ2PS:
-#if defined(XXEMUL_PACKED128_SSE2)
-            _mm_storeu_ps((float *)(void *)result, _mm_cvtepi32_ps(_mm_loadu_si128((const __m128i *)(const void *)source)));
-#else
-            for (unsigned i = 0u; i < 4u; ++i) {
-                int32_t integer;
-                float converted;
-                memcpy(&integer, source + i * 4u, 4u);
-                converted = (float)integer;
-                memcpy(result + i * 4u, &converted, 4u);
-            }
-#endif
-            break;
-        case CDISASM_X86_NAME_CVTPS2PD:
-        case CDISASM_X86_NAME_CVTDQ2PD:
-            for (unsigned i = 0u; i < 2u; ++i) {
-                uint32_t bits;
-                double converted;
-                memcpy(&bits, source + i * 4u, 4u);
-                if (name == CDISASM_X86_NAME_CVTPS2PD) {
-                    float value;
-                    memcpy(&value, &bits, 4u);
-                    converted = (double)value;
-                } else converted = (double)(int32_t)bits;
-                memcpy(result + i * 8u, &converted, 8u);
-            }
-            break;
-        case CDISASM_X86_NAME_CVTPD2PS:
-            for (unsigned i = 0u; i < 2u; ++i) {
-                double value;
-                float converted;
-                memcpy(&value, source + i * 8u, 8u);
-                converted = (float)value;
-                memcpy(result + i * 4u, &converted, 4u);
-            }
-            break;
-        default: {
-            const int single = name == CDISASM_X86_NAME_CVTPS2DQ || name == CDISASM_X86_NAME_CVTTPS2DQ;
-            const int truncate = name == CDISASM_X86_NAME_CVTTPS2DQ || name == CDISASM_X86_NAME_CVTTPD2DQ;
-            for (unsigned i = 0u; i < (single ? 4u : 2u); ++i) {
-                double value;
-                uint32_t converted;
-                if (single) {
-                    float sc;
-                    memcpy(&sc, source + i * 4u, 4u);
-                    value = (double)sc;
-                } else memcpy(&value, source + i * 8u, 8u);
-                converted = (uint32_t)xxemul_x86_sse_convert_to_integer(emulator, value, 4u, truncate);
-                memcpy(result + i * 4u, &converted, 4u);
-            }
-            break;
+    unsigned flags = 0u;
+    const unsigned from = name == CDISASM_X86_NAME_CVTPD2PS || name == CDISASM_X86_NAME_CVTPD2DQ ||
+                          name == CDISASM_X86_NAME_CVTTPD2DQ ? 8u : 4u;
+    const unsigned to = name == CDISASM_X86_NAME_CVTPS2PD || name == CDISASM_X86_NAME_CVTDQ2PD ? 8u : 4u;
+    const unsigned lanes = 16u / (from > to ? from : to);
+    const uint32_t control = e->x86_mxcsr;
+    for (unsigned i = 0u; i < lanes; ++i) {
+        const uint64_t bits = sse_read(source + i * from, from);
+        uint64_t converted;
+        switch (name) {
+            case CDISASM_X86_NAME_CVTDQ2PS:
+            case CDISASM_X86_NAME_CVTDQ2PD:
+                converted = sse_from_integer(control, (int32_t)bits, to, &flags);
+                break;
+            case CDISASM_X86_NAME_CVTPS2PD:
+            case CDISASM_X86_NAME_CVTPD2PS:
+                converted = sse_convert(control, bits, from, to, &flags);
+                break;
+            default:
+                converted = sse_to_integer(control, bits, from, to,
+                                           name == CDISASM_X86_NAME_CVTTPS2DQ || name == CDISASM_X86_NAME_CVTTPD2DQ, &flags);
+                break;
         }
+        sse_write(result + i * to, to, converted);
     }
-    memcpy(destination, result, sizeof(result));
+    const xxemul_status status = xxemul_x86_sse_complete(e, flags);
+    if (status == XXEMUL_STATUS_OK) memcpy(destination, result, sizeof(result));
+    return status;
 }
 
-static void xxemul_x86_xmm_compare(uint8_t *destination, const uint8_t *source, unsigned width, unsigned lanes, unsigned predicate)
+static xxemul_status xxemul_x86_xmm_compare(xxemul *e, uint8_t *destination, const uint8_t *source,
+                                           unsigned width, unsigned lanes, unsigned predicate)
 {
+    static const uint8_t accepted[] = {
+        SSE_EQUAL, SSE_LESS, SSE_LESS | SSE_EQUAL, SSE_UNORDERED,
+        SSE_LESS | SSE_GREATER | SSE_UNORDERED, SSE_EQUAL | SSE_GREATER | SSE_UNORDERED,
+        SSE_GREATER | SSE_UNORDERED, SSE_LESS | SSE_EQUAL | SSE_GREATER,
+        SSE_EQUAL | SSE_UNORDERED, SSE_LESS | SSE_UNORDERED, SSE_LESS | SSE_EQUAL | SSE_UNORDERED, 0,
+        SSE_LESS | SSE_GREATER, SSE_EQUAL | SSE_GREATER, SSE_GREATER, 15
+    };
+    const unsigned signaling = (UINT32_C(0x99996666) >> predicate) & 1u;
+    uint8_t result[16];
+    unsigned flags = 0u;
     for (unsigned i = 0u; i < lanes; ++i) {
-        uint8_t *const a = destination + i * width;
-        const uint8_t *const b = source + i * width;
-        int unordered, less, equal, result;
-        if (width == 4u) {
-            float left, right;
-            memcpy(&left, a, 4u);
-            memcpy(&right, b, 4u);
-            unordered = left != left || right != right;
-            less = left < right;
-            equal = left == right;
-        } else {
-            double left, right;
-            memcpy(&left, a, 8u);
-            memcpy(&right, b, 8u);
-            unordered = left != left || right != right;
-            less = left < right;
-            equal = left == right;
-        }
-        switch (predicate & 3u) {
-            case 0u: result = equal; break;
-            case 1u: result = less; break;
-            case 2u: result = less || equal; break;
-            default: result = unordered; break;
-        }
-        memset(a, (result ^ (int)((predicate >> 2u) & 1u)) ? 0xff : 0, width);
+        const unsigned relation = sse_relation(e->x86_mxcsr, sse_read(destination + i * width, width),
+                                               sse_read(source + i * width, width), width, (int)signaling, &flags);
+        memset(result + i * width, (accepted[predicate & 15u] & relation) ? 0xff : 0, width);
     }
+    const xxemul_status status = xxemul_x86_sse_complete(e, flags);
+    if (status == XXEMUL_STATUS_OK) memcpy(destination, result, lanes * width);
+    return status;
 }

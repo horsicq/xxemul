@@ -597,6 +597,9 @@ struct xxemul {
     uint8_t dos_pit_counter;
     uint32_t dos_pit_clocks_per_instruction;
     uint32_t dos_pit_programmed_limit; /* 0 = none; see xxemul_dos_set_programmed_clock_limit. */
+    uint32_t dos_clock_step, dos_clock_step_protected; /* parts of a PIT clock per instruction; 0 = the quantum above */
+    uint32_t dos_clock_part;                           /* the part of a PIT clock that has run */
+    uint64_t dos_clock_total;                          /* PIT clocks since the start */
     xxemul_pit0 dos_pit0;
     xxemul_pc_speaker pc_speaker;
     xxemul_audio_state *audio;
@@ -816,7 +819,9 @@ int xxemul_dos_uart_irq4_active(const xxemul *emulator);
 int xxemul_dos_uart_irq3_active(const xxemul *emulator);
 xxemul_status xxemul_x86_dos_read_segment(xxemul *emulator, uint8_t segment, uint32_t offset, void *buffer, uint8_t size);
 xxemul_status xxemul_x86_dos_write_segment(xxemul *emulator, uint8_t segment, uint32_t offset, const void *buffer, uint8_t size);
-static inline uint32_t xxemul_dos_clock_quantum(const xxemul *emulator)
+/* The DOS clock runs in parts of a PIT clock, so that a fast processor does several instructions in one. */
+#define XXEMUL_DOS_CLOCK_ONE (UINT32_C(1) << 20)
+static inline uint32_t xxemul_dos_clock_step(const xxemul *emulator)
 {
     /* The normal DOS clock is deliberately coarse. A fast IRQ0 timer needs
      * a finer instruction clock so a typical ISR can return to the guest. */
@@ -825,12 +830,28 @@ static inline uint32_t xxemul_dos_clock_quantum(const xxemul *emulator)
      * handler chains to the BIOS). Closer ticks than that never let the handler return, and the extender's
      * interrupt frames nest until its stack is gone. */
     const uint32_t instructions_per_irq = emulator->dos_dpmi_next_selector ? 4096u : 300u;
-    if (!emulator->dos_pit0.reload) return emulator->dos_pit_clocks_per_instruction;
-    uint32_t limit = emulator->dos_pit0.reload / instructions_per_irq;
+    const uint32_t reload = emulator->dos_pit0.reload;
+    if (emulator->dos_clock_step) { /* xxemul_dos_set_speed() */
+        uint32_t step = emulator->dos_dpmi_next_selector || (emulator->dos_cr0 & 1u) ? emulator->dos_clock_step_protected : emulator->dos_clock_step;
+        if (emulator->dos_hlt_waiting) step = 16u * XXEMUL_DOS_CLOCK_ONE; /* nothing runs: no need for small steps */
+        if (reload) {
+            uint32_t limit = (uint32_t)(((uint64_t)reload << 20) / instructions_per_irq);
+            if (limit < XXEMUL_DOS_CLOCK_ONE / 32u) limit = XXEMUL_DOS_CLOCK_ONE / 32u; /* 38 million instructions a second */
+            if (step > limit) step = limit;
+        }
+        return step;
+    }
+    if (!reload) return emulator->dos_pit_clocks_per_instruction * XXEMUL_DOS_CLOCK_ONE;
+    uint32_t limit = reload / instructions_per_irq;
     if (emulator->dos_pit_programmed_limit && limit > emulator->dos_pit_programmed_limit) limit = emulator->dos_pit_programmed_limit;
     if (!limit) limit = 1u;
-    return emulator->dos_pit_clocks_per_instruction < limit
-        ? emulator->dos_pit_clocks_per_instruction : limit;
+    return (emulator->dos_pit_clocks_per_instruction < limit
+        ? emulator->dos_pit_clocks_per_instruction : limit) * XXEMUL_DOS_CLOCK_ONE;
+}
+/* The PIT clocks the next instructions take; the part left over stays in dos_clock_part. */
+static inline uint64_t xxemul_dos_clocks(const xxemul *emulator, uint64_t instructions)
+{
+    return (emulator->dos_clock_part + instructions * xxemul_dos_clock_step(emulator)) >> 20;
 }
 void xxemul_bios_advance_clock(xxemul *emulator);
 int xxemul_dos_pit0_in(xxemul *emulator, uint16_t port, uint8_t *value);
@@ -952,8 +973,10 @@ uint64_t xxemul_mips_run_fast(xxemul *emulator, uint64_t limit);
 uint64_t xxemul_mips64_run_fast(xxemul *emulator, uint64_t limit);
 uint64_t xxemul_ppc_run_fast(xxemul *emulator, uint64_t limit);
 uint64_t xxemul_riscv_run_fast(xxemul *emulator, uint64_t limit);
+uint64_t xxemul_sparc_run_fast(xxemul *emulator, uint64_t limit);
 xxemul_status xxemul_x86_load_segment(xxemul *emulator, uint8_t segment_index, uint16_t selector);
 int xxemul_x87_read_double(const xxemul *emulator, unsigned index, double *value);
+uint64_t xxemul_x87_sqrt_double(uint64_t bits, uint16_t control, uint16_t *status);
 void xxemul_x87_write_double(xxemul *emulator, double value, int replace_pair);
 /* Pop ST(0) truncated to 64 bits, from all 80 bits of the register. */
 xxemul_status xxemul_x87_pop_truncated(xxemul *emulator, uint64_t *value);

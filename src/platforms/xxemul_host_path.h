@@ -4,17 +4,33 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#if defined(_WIN32)
+#include <wchar.h>
+/* Return buffer or an allocated path; the caller frees an allocated result. */
+wchar_t *xxemul_host_native_path(const char *path, wchar_t *buffer, size_t capacity);
+#endif
 
 struct xx_io_device;
 
-/* Shared host path confinement: canonical root; reject symlinks/reparse points
- * and parent traversal, resolve existing components case-insensitively. */
+/* Canonical root, UTF-8 on Windows (UTF-8 input, with legacy ANSI fallback). */
 int xxemul_host_root_path(char *root, size_t capacity, const char *workdir);
-/* Windows DOS front ends also accept UTF-8 host paths. Return native bytes. */
+/* Only for the Windows guest, whose host filesystem calls still use ANSI APIs:
+ * return a canonical root as lossless ANSI bytes, or fail if unrepresentable. */
 int xxemul_host_dos_root_path(char *root, size_t capacity, const char *workdir);
+/* Upgrade a bounded state-file host path from legacy ANSI to UTF-8 on Windows.
+ * Terminates the field first. Valid UTF-8 stays unchanged; fails when it would not fit. */
+int xxemul_host_path_upgrade(char *path, size_t capacity);
+/* Return the relative suffix inside root (skip separators), or NULL outside.
+ * Windows compares UTF-8 host paths with Unicode case-insensitive rules. */
+const char *xxemul_host_path_relative(const char *root, const char *path);
+/* Convert a host filename to lossless ANSI bytes for a Windows-hosted guest. */
 int xxemul_host_dos_filename(char *target, size_t capacity, const char *name);
 #define XXEMUL_HOST_RESOLVE_ENTRY 4
+/* Confine paths, rejecting parent traversal and symlinks/reparse points.
+ * Guest components are UTF-8 on Windows, with ANSI fallback for invalid UTF-8. */
 uint16_t xxemul_host_resolve(const char *root, const char *guest, char *host, size_t capacity, int creating);
+/* As above, but decode DOS/Win16/Atari guest components strictly as ANSI. */
+uint16_t xxemul_host_resolve_dos(const char *root, const char *guest, char *host, size_t capacity, int creating);
 /* Convert an 8.3 name, or a DOS wildcard, to the padded FCB fields. */
 int xxemul_host_dos_short_pattern(const char *name, uint8_t fields[11], int pattern);
 
@@ -22,7 +38,7 @@ int xxemul_host_path_kind(const char *path);
 /* Every entry of a folder except ".", ".." and links, in name order; UTF-8 names. */
 int xxemul_host_directory_list(const char *path, void (*entry)(void *context, const char *name, int directory), void *context);
 
-/* Use the resolver's native filename encoding for operations on resolved paths. */
+/* Use the resolver's UTF-8 encoding on Windows, native bytes elsewhere. */
 struct xx_io_device *xxemul_host_file_open(const char *path, const char *mode);
 int xxemul_host_file_remove(const char *path);
 int xxemul_host_directory_create(const char *path);
@@ -43,7 +59,7 @@ int xxemul_host_dos_drive_space(const char *root, uint16_t *available, uint16_t 
 typedef struct xxemul_host_mounts {
     struct {
         char name[32];
-        char *root; /* native bytes; owned */
+        char *root; /* UTF-8 on Windows, native bytes elsewhere; owned */
     } items[XXEMUL_HOST_MOUNT_LIMIT];
     size_t count;
 } xxemul_host_mounts;

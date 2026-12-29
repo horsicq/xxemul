@@ -271,8 +271,29 @@ done:
     return status;
 }
 
-/* Force a terminator into a fixed path field read from a file. */
+/* Guest directory fields retain their legacy byte representation. */
 #define DOS_STATE_TERMINATE(field) ((field)[sizeof(field) - 1u] = '\0')
+
+/* State strings have exact-sized allocations; ACP to UTF-8 can grow them. */
+static int dos_state_upgrade_path(char **path)
+{
+    char upgraded[DOS_MAX_PATH];
+    size_t length;
+    char *replacement;
+    if (!*path) return 1;
+    length = strlen(*path);
+    if (length >= sizeof(upgraded)) return 0;
+    memcpy(upgraded, *path, length + 1u);
+    if (!xxemul_host_path_upgrade(upgraded, sizeof(upgraded))) return 0;
+    if (!strcmp(upgraded, *path)) return 1;
+    length = strlen(upgraded) + 1u;
+    replacement = (char *)malloc(length);
+    if (!replacement) return 0;
+    memcpy(replacement, upgraded, length);
+    free(*path);
+    *path = replacement;
+    return 1;
+}
 
 void xxemul_dos_files_state_discard(void *opaque)
 {
@@ -319,15 +340,16 @@ xxemul_status xxemul_dos_files_state_prepare(xxemul *emulator, const uint8_t *da
         session->depth = 0u; /* keeps the teardown inside the parent array */
         goto failed;
     }
-    DOS_STATE_TERMINATE(session->program_host);
-    DOS_STATE_TERMINATE(session->floppy_path[0]);
-    DOS_STATE_TERMINATE(session->floppy_path[1]);
+    if (!xxemul_host_path_upgrade(session->program_host, sizeof(session->program_host)) ||
+        !xxemul_host_path_upgrade(session->floppy_path[0], sizeof(session->floppy_path[0])) ||
+        !xxemul_host_path_upgrade(session->floppy_path[1], sizeof(session->floppy_path[1]))) goto failed;
     for (drive = 0u; drive < DOS_DRIVE_COUNT; ++drive) {
-        DOS_STATE_TERMINATE(session->drives[drive].root);
+        if (!xxemul_host_path_upgrade(session->drives[drive].root, sizeof(session->drives[drive].root)) ||
+            !xxemul_host_path_upgrade(session->drives[drive].image_path, sizeof(session->drives[drive].image_path))) goto failed;
         DOS_STATE_TERMINATE(session->drives[drive].directory);
-        DOS_STATE_TERMINATE(session->drives[drive].image_path);
     }
-    for (index = 0u; index < DOS_MAX_FCB_FILES; ++index) DOS_STATE_TERMINATE(session->fcb_files[index].host_path);
+    for (index = 0u; index < DOS_MAX_FCB_FILES; ++index)
+        if (!xxemul_host_path_upgrade(session->fcb_files[index].host_path, sizeof(session->fcb_files[index].host_path))) goto failed;
 
     /* Mounted FAT images: keep the live image object when it is the same file
      * with the same access, else mount the saved path. */
@@ -369,7 +391,8 @@ xxemul_status xxemul_dos_files_state_prepare(xxemul *emulator, const uint8_t *da
         uint64_t position = xxemul_state_get_u64(&cursor);
         char *path = xxemul_state_get_string(&cursor, DOS_MAX_PATH - 1u, NULL);
         xx_io_device *device = NULL;
-        if (cursor.failed || access > 2u || position > (uint64_t)INT64_MAX) {
+        if (cursor.failed || access > 2u || position > (uint64_t)INT64_MAX ||
+            (kind == DOS_STATE_HOST_FILE && !dos_state_upgrade_path(&path))) {
             free(path);
             goto failed;
         }
@@ -411,7 +434,8 @@ xxemul_status xxemul_dos_files_state_prepare(xxemul *emulator, const uint8_t *da
         for (index = 0u; index < DOS_MAX_HANDLES; ++index) {
             uint32_t known = xxemul_state_get_u32(&cursor);
             char *path = xxemul_state_get_string(&cursor, DOS_MAX_PATH - 1u, NULL);
-            if (cursor.failed || (known != UINT32_MAX && known >= device_count)) {
+            if (cursor.failed || (known != UINT32_MAX && known >= device_count) ||
+                (!dos_drive_image(session, handles[index].drive) && !dos_state_upgrade_path(&path))) {
                 free(path);
                 goto failed;
             }
@@ -492,6 +516,10 @@ xxemul_status xxemul_dos_files_state_prepare(xxemul *emulator, const uint8_t *da
             }
             memcpy(entry->path, path, strlen(path) + 1u);
             free(path);
+            if (!xxemul_host_path_upgrade(entry->path, sizeof(entry->path))) {
+                free(entry);
+                goto failed;
+            }
             entry->attributes = xxemul_state_get_u16(&cursor);
             *tail = entry;
             tail = &entry->next;
@@ -505,8 +533,7 @@ xxemul_status xxemul_dos_files_state_prepare(xxemul *emulator, const uint8_t *da
         if (saved[0] && emulator->dos_floppy[drive] && !strcmp(saved, prepared->live_floppy[drive])) continue;
         if (!saved[0] && !emulator->dos_floppy[drive]) continue;
         if (saved[0]) {
-            char host[4096];
-            if (!xxemul_host_dos_filename(host, sizeof(host), saved) || xxemul_host_path_kind(host) != 1) {
+            if (xxemul_host_path_kind(saved) != 1) {
                 xxemul_state_message(error, error_size, "Cannot re-attach the floppy image '%s' as drive %c:", saved, (int)('A' + drive));
                 status = XXEMUL_STATUS_IO_ERROR;
                 problem = NULL;

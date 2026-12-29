@@ -25,7 +25,10 @@ xxemul_status xxemul_dos_attach_floppy(xxemul *emulator, char drive, const char 
     int64_t size;
     if (!emulator || !emulator->dos_mode || emulator->in_step || (drive != 'A' && drive != 'B') || !path)
         return XXEMUL_STATUS_INVALID_ARGUMENT;
-    if (!xxemul_host_dos_filename(host, sizeof(host), path) || xxemul_host_path_kind(host) != 1)
+    size_t length = strlen(path);
+    if (length >= sizeof(host)) return XXEMUL_STATUS_IO_ERROR;
+    memcpy(host, path, length + 1u);
+    if (xxemul_host_path_kind(host) != 1)
         return XXEMUL_STATUS_IO_ERROR;
     image = xxemul_host_file_open(host, "r+b");
     if (!image) return XXEMUL_STATUS_IO_ERROR;

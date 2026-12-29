@@ -954,6 +954,13 @@ uint64_t guest_time_us(const guest_machine *machine)
     return 1u + clock / XXEMUL_ATARI_CLOCK_HZ * 1000000u + clock % XXEMUL_ATARI_CLOCK_HZ * 1000000u / XXEMUL_ATARI_CLOCK_HZ;
 }
 
+int guest_set_speed(guest_machine *machine, size_t instructions_per_ms)
+{
+    /* The 68000 at 8 MHz does about a thousand instructions in a millisecond. */
+    const unsigned times = instructions_per_ms < 2000u ? 1u : instructions_per_ms < 4000u ? 2u : instructions_per_ms < 8000u ? 4u : 8u;
+    return xxemul_atari_set_speed(machine->emulator, times) == XXEMUL_STATUS_OK;
+}
+
 int guest_insert_disk(guest_machine *machine, unsigned drive, const char *path)
 {
     return xxemul_atari_insert_disk(machine->emulator, drive, path, 1) == XXEMUL_STATUS_OK;

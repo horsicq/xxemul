@@ -142,7 +142,7 @@ static void advance_speaker(xxemul *emulator, uint64_t clocks)
     bool clock_speaker = speaker->reload && (speaker->flags & 1u);
     bool speaker_enabled = (speaker->flags & 2u) != 0;
     if (clock_speaker) speaker->phase = speaker_advance_phase(speaker, clocks);
-    if (!audio) return;
+    if (!audio || !clocks) return;
 
     uint64_t begin = audio->sample_fraction;
     uint64_t scaled = clocks * XXEMUL_AUDIO_SAMPLE_RATE + begin;
@@ -194,17 +194,19 @@ void xxemul_dos_audio_advance(xxemul *emulator, uint32_t clocks)
 
 void xxemul_dos_audio_step(xxemul *emulator)
 {
-    xxemul_dos_audio_advance(emulator, xxemul_dos_clock_quantum(emulator));
+    xxemul_dos_audio_advance(emulator, (uint32_t)xxemul_dos_clocks(emulator, 1u));
 }
 
 void xxemul_audio_idle(xxemul *emulator, size_t instruction_quanta)
 {
     if (!emulator || !emulator->dos_mode || emulator->in_step) return;
     /* Keep intermediate arithmetic in range even with adversarial callers. */
-    const uint32_t quantum = xxemul_dos_clock_quantum(emulator);
-    const uint64_t max_quanta = (UINT64_MAX / XXEMUL_AUDIO_SAMPLE_RATE - PIT_HZ) / quantum;
-    if (instruction_quanta > max_quanta) instruction_quanta = (size_t)max_quanta;
-    advance_speaker(emulator, (uint64_t)instruction_quanta * quantum);
+    const uint32_t step = xxemul_dos_clock_step(emulator);
+    const uint64_t max_clocks = UINT64_MAX / XXEMUL_AUDIO_SAMPLE_RATE - PIT_HZ;
+    uint64_t clocks = (uint64_t)instruction_quanta / XXEMUL_DOS_CLOCK_ONE;
+    clocks = clocks > max_clocks / step ? max_clocks
+        : clocks * step + (((uint64_t)instruction_quanta % XXEMUL_DOS_CLOCK_ONE * step) >> 20);
+    advance_speaker(emulator, clocks < max_clocks ? clocks : max_clocks);
 }
 
 int xxemul_dos_speaker_in(xxemul *emulator, uint16_t port, uint8_t *value)

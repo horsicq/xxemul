@@ -113,19 +113,27 @@ static uint16_t collect_entries(const xxemul_win16 *process, win16_search *searc
     uint16_t error = 0u;
     char host[4096];
 #ifdef _WIN32
-    WIN32_FIND_DATAA info;
+    WIN32_FIND_DATAW info;
     if (snprintf(host, sizeof(host), "%s/*", directory) >= (int)sizeof(host)) return 3u;
-    HANDLE handle = FindFirstFileA(host, &info);
-    if (handle == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND ? 18u : 3u;
+    wchar_t buffer[MAX_PATH];
+    wchar_t *wide = xxemul_host_native_path(host, buffer, MAX_PATH);
+    if (!wide) return 3u;
+    HANDLE handle = FindFirstFileW(wide, &info);
+    DWORD find_error = handle == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+    if (wide != buffer) free(wide);
+    if (handle == INVALID_HANDLE_VALUE) return find_error == ERROR_FILE_NOT_FOUND ? 18u : 3u;
     do {
+        char name_utf8[4u * MAX_PATH], guest_name[MAX_PATH];
         uint16_t flags = (uint16_t)(info.dwFileAttributes & 0x37u);
-        const char *name = win16_directory_entry_name(process, drive, directory, info.cFileName);
-        if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || !matches_entry(name, pattern, flags, attributes)) continue;
+        if (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)) continue;
+        if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, info.cFileName, -1, name_utf8, sizeof(name_utf8), NULL, NULL)) continue;
+        const char *name = win16_directory_entry_name(process, drive, directory, name_utf8);
+        if (!xxemul_host_dos_filename(guest_name, sizeof(guest_name), name) || !matches_entry(guest_name, pattern, flags, attributes)) continue;
         FILETIME local;
         uint16_t date = 0u, clock = 0u;
         if (FileTimeToLocalFileTime(&info.ftLastWriteTime, &local)) FileTimeToDosDateTime(&local, &date, &clock);
-        error = append_result(search, name, flags, clock, date, info.nFileSizeHigh ? UINT32_MAX : info.nFileSizeLow);
-    } while (!error && FindNextFileA(handle, &info));
+        error = append_result(search, guest_name, flags, clock, date, info.nFileSizeHigh ? UINT32_MAX : info.nFileSizeLow);
+    } while (!error && FindNextFileW(handle, &info));
     if (!error && GetLastError() != ERROR_NO_MORE_FILES) error = 5u;
     FindClose(handle);
 #else

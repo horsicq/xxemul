@@ -9,18 +9,20 @@
 #include "xxemul_risc_block.h"
 
 enum ppc_fast_kind {
-    PPC_FAST_MULLI, PPC_FAST_SUBFIC, PPC_FAST_ADDIC, PPC_FAST_LI, PPC_FAST_ADDI,
-    PPC_FAST_CMPI, PPC_FAST_CMP, PPC_FAST_B, PPC_FAST_BC_CR, PPC_FAST_BC, PPC_FAST_BCLR, PPC_FAST_BCCTR,
+    PPC_FAST_MULLI, PPC_FAST_SUBFIC, PPC_FAST_ADDIC, PPC_FAST_LI, PPC_FAST_ADDI, PPC_FAST_ADDI_CTR,
+    PPC_FAST_CMPI, PPC_FAST_CMP, PPC_FAST_B, PPC_FAST_BC_CR, PPC_FAST_BC_CTR, PPC_FAST_BC, PPC_FAST_BCLR, PPC_FAST_BCCTR,
+    PPC_FAST_BLR, PPC_FAST_BCTR,
     PPC_FAST_RLW, PPC_FAST_RLW_INSERT, PPC_FAST_RLW_VAR,
     PPC_FAST_RLD, PPC_FAST_RLD_INSERT, PPC_FAST_RLD_VAR,
-    PPC_FAST_ORI, PPC_FAST_XORI, PPC_FAST_ANDI, PPC_FAST_ISEL,
+    PPC_FAST_ORI, PPC_FAST_ORI_PAIR, PPC_FAST_XORI, PPC_FAST_ANDI, PPC_FAST_ISEL,
     PPC_FAST_ADD, PPC_FAST_SUBF, PPC_FAST_NEG, PPC_FAST_ADDC, PPC_FAST_ADDE,
     PPC_FAST_SUBFC, PPC_FAST_SUBFE, PPC_FAST_MULLW, PPC_FAST_MULLD,
-    PPC_FAST_AND, PPC_FAST_ANDC, PPC_FAST_OR, PPC_FAST_ORC, PPC_FAST_XOR,
+    PPC_FAST_AND, PPC_FAST_ANDC, PPC_FAST_MOVE, PPC_FAST_MOVE_PAIR, PPC_FAST_OR, PPC_FAST_ORC, PPC_FAST_XOR,
     PPC_FAST_NAND, PPC_FAST_NOR, PPC_FAST_EQV,
     PPC_FAST_SLW, PPC_FAST_SRW, PPC_FAST_SLD, PPC_FAST_SRD,
     PPC_FAST_SRAW, PPC_FAST_SRAWI, PPC_FAST_EXTSB, PPC_FAST_EXTSH, PPC_FAST_EXTSW,
     PPC_FAST_MFXER, PPC_FAST_MFLR, PPC_FAST_MFCTR, PPC_FAST_MTXER, PPC_FAST_MTLR, PPC_FAST_MTCTR,
+    PPC_FAST_LW, PPC_FAST_LWX, PPC_FAST_STW, PPC_FAST_LBZX, PPC_FAST_STBX, PPC_FAST_LD, PPC_FAST_STD,
     PPC_FAST_LOAD_IMMEDIATE, PPC_FAST_LOAD_INDEXED, PPC_FAST_LOAD, PPC_FAST_STORE,
     PPC_FAST_FP, PPC_FAST_VSX, PPC_FAST_VSX_MOVE, PPC_FAST_FP_LOAD, PPC_FAST_FP_STORE
 };
@@ -41,13 +43,14 @@ typedef struct ppc_fast_op {
 } ppc_fast_op;
 
 typedef struct ppc_fast_block {
+    uint64_t pc, generation;
+    unsigned count;
     ppc_fast_op op[PPC_FAST_BLOCK_LENGTH];
     uint8_t bytes[4u * PPC_FAST_BLOCK_LENGTH];
-    uint64_t pc;
-    unsigned count;
 } ppc_fast_block;
 
 typedef struct ppc_fast_cache {
+    uint64_t generation;
     unsigned mode;
     ppc_fast_block block[PPC_FAST_BLOCK_SLOTS];
 } ppc_fast_cache;
@@ -97,17 +100,19 @@ static int ppc_fast_decode(ppc_fast_op *out, uint32_t word, uint64_t pc, int wid
         case 19:
             if (op != 18 && !ppc_fast_bo(rt)) return 0;
             out->flags = (uint8_t)rc;
-            out->a = (uint8_t)(31u - ra);
+            out->a = (uint8_t)(ra >> 2u);
+            out->b = (uint8_t)(8u >> (ra & 3u));
             if (op == 19) {
                 const unsigned xo = (word >> 1) & 1023u;
                 if ((xo != 16u && xo != 528u) || rb || (xo == 528u && !(rt & 4u))) return 0;
-                out->kind = xo == 16u ? PPC_FAST_BCLR : PPC_FAST_BCCTR;
+                if ((rt & 20u) == 20u) out->kind = xo == 16u ? PPC_FAST_BLR : PPC_FAST_BCTR;
+                else out->kind = xo == 16u ? PPC_FAST_BCLR : PPC_FAST_BCCTR;
             } else {
                 if (op == 18 || (rt & 20u) == 20u) out->kind = PPC_FAST_B;
                 else if (rt & 4u) {
                     out->kind = PPC_FAST_BC_CR;
                     out->d = (uint8_t)((rt >> 3) & 1u);
-                } else out->kind = PPC_FAST_BC;
+                } else out->kind = rt & 16u ? PPC_FAST_BC_CTR : PPC_FAST_BC;
                 out->immediate = (word & 2u ? 0u : pc) + (op == 16
                     ? ppc_fast_sext(word & 0xfffcu, 16u) : ppc_fast_sext(word & 0x03fffffcu, 26u));
             }
@@ -185,7 +190,8 @@ static int ppc_fast_decode(ppc_fast_op *out, uint32_t word, uint64_t pc, int wid
             if ((xo & 31u) == 15u) {
                 if (rc) return 0;
                 out->kind = PPC_FAST_ISEL;
-                out->immediate = 31u - (xo >> 5);
+                out->immediate = xo >> 7;
+                out->size = (uint8_t)(8u >> ((xo >> 5) & 3u));
                 return 1;
             }
             access = indexed_access[xo];
@@ -212,7 +218,7 @@ static int ppc_fast_decode(ppc_fast_op *out, uint32_t word, uint64_t pc, int wid
                 case 233: if (!wide) return 0; out->kind = PPC_FAST_MULLD; break;
                 case 28: out->kind = PPC_FAST_AND; goto logical_fields;
                 case 60: out->kind = PPC_FAST_ANDC; goto logical_fields;
-                case 444: out->kind = PPC_FAST_OR; goto logical_fields;
+                case 444: out->kind = !rc && rt == rb ? PPC_FAST_MOVE : PPC_FAST_OR; goto logical_fields;
                 case 412: out->kind = PPC_FAST_ORC; goto logical_fields;
                 case 316: out->kind = PPC_FAST_XOR; goto logical_fields;
                 case 476: out->kind = PPC_FAST_NAND; goto logical_fields;
@@ -256,6 +262,20 @@ logical_fields:
 memory_fields:
     if (access.update && (!ra || (!access.store && ra == rt))) return 0;
     out->size = access.bytes;
+    if (ra && !access.update && !access.reverse && !access.sign) {
+        if (access.bytes == 4 && (!indexed || !access.store)) {
+            out->kind = access.store ? PPC_FAST_STW : indexed ? PPC_FAST_LWX : PPC_FAST_LW;
+            return 1;
+        }
+        if (access.bytes == 1 && indexed) {
+            out->kind = access.store ? PPC_FAST_STBX : PPC_FAST_LBZX;
+            return 1;
+        }
+        if (access.bytes == 8 && !indexed) {
+            out->kind = access.store ? PPC_FAST_STD : PPC_FAST_LD;
+            return 1;
+        }
+    }
     if (!access.store && ra && !access.sign && !access.update && !access.reverse) {
         out->kind = indexed ? PPC_FAST_LOAD_INDEXED : PPC_FAST_LOAD_IMMEDIATE;
         return 1;
@@ -391,7 +411,7 @@ static int ppc_fast_decode_fp(ppc_fast_op *out, uint32_t word, int wide)
     return 1;
 }
 
-static inline uint8_t *ppc_fast_data(const xxemul_linux_integer_view *view, uint64_t address, unsigned size, int store)
+static XXEMUL_ALWAYS_INLINE uint8_t *ppc_fast_data(const xxemul_linux_integer_view *view, uint64_t address, unsigned size, int store)
 {
     const uint64_t page = address & ~UINT64_C(4095);
     const unsigned offset = (unsigned)address & 4095u;
@@ -403,6 +423,57 @@ static inline uint8_t *ppc_fast_data(const xxemul_linux_integer_view *view, uint
     return xxemul_linux_integer_lookup(view, address, size, store);
 }
 
+/* A byte holds one CR field so updating it does not depend on the other
+ * fields. Pack the architectural CR before returning to the general step. */
+static inline void ppc_fast_cr_unpack(uint8_t cr[8], uint32_t value)
+{
+    for (unsigned i = 0; i < 8u; ++i) cr[i] = (uint8_t)((value >> (28u - 4u * i)) & 15u);
+}
+
+static inline uint32_t ppc_fast_cr_pack(const uint8_t cr[8])
+{
+    uint32_t value = 0;
+    for (unsigned i = 0; i < 8u; ++i) value = value << 4u | cr[i];
+    return value;
+}
+
+static inline uint8_t ppc_fast_relation(uint64_t a, uint64_t b, uint32_t xer, int wide, int sign)
+{
+    if (!wide) {
+        a = (uint32_t)a;
+        b = (uint32_t)b;
+    }
+    if (sign) {
+        const uint64_t bias = wide ? UINT64_C(1) << 63u : UINT32_C(1) << 31u;
+        a ^= bias;
+        b ^= bias;
+    }
+    return (uint8_t)(2u + 6u * (unsigned)(a < b) + 2u * (unsigned)(a > b) + (xer >> 31u));
+}
+
+static inline uint64_t ppc_fast_sum(uint64_t a, uint64_t b, unsigned carry, unsigned high_bit, uint32_t *xer)
+{
+    const uint64_t result = a + b + carry;
+    const uint64_t carries = (a & b) | ((a | b) & ~result);
+    *xer = (*xer & ~UINT32_C(0x20000000)) | (uint32_t)((carries >> high_bit) & 1u) << 29u;
+    return result;
+}
+
+static inline uint64_t ppc_fast_generation(ppc_fast_cache *cache)
+{
+    if (++cache->generation == 0) {
+        memset(cache->block, 0, sizeof(cache->block));
+        cache->generation = 1u;
+    }
+    return cache->generation;
+}
+
+/* Use host addresses so stores through aliases also invalidate the decoding. */
+static inline int ppc_fast_code_written(uintptr_t low, uintptr_t high, const uint8_t *data, unsigned size)
+{
+    return (uintptr_t)data < high && (uintptr_t)(data + size) > low;
+}
+
 static void ppc_fast_build(ppc_fast_block *block, uint64_t pc, const uint8_t *start,
                            unsigned capacity, int little, int wide)
 {
@@ -412,11 +483,17 @@ static void ppc_fast_build(ppc_fast_block *block, uint64_t pc, const uint8_t *st
         ppc_fast_op *out = &block->op[count];
         if (!ppc_fast_decode(out, word, pc + 4u * count, wide) &&
             !ppc_fast_decode_fp(out, word, wide)) break;
-        if (count && out->kind == PPC_FAST_BC_CR &&
-            (out[-1].kind == PPC_FAST_CMP || out[-1].kind == PPC_FAST_CMPI))
-            out[-1].flags |= PPC_FAST_COMPARE_BRANCH;
+        if (count) {
+            ppc_fast_op *previous = out - 1;
+            if (out->kind == PPC_FAST_BC_CR && out->a == previous->d &&
+                (previous->kind == PPC_FAST_CMP || previous->kind == PPC_FAST_CMPI))
+                previous->flags |= PPC_FAST_COMPARE_BRANCH;
+            else if (out->kind == PPC_FAST_BC_CTR && previous->kind == PPC_FAST_ADDI) previous->kind = PPC_FAST_ADDI_CTR;
+            else if (out->kind == PPC_FAST_MOVE && previous->kind == PPC_FAST_MOVE) previous->kind = PPC_FAST_MOVE_PAIR;
+            else if (out->kind == PPC_FAST_ORI && previous->kind == PPC_FAST_ORI) previous->kind = PPC_FAST_ORI_PAIR;
+        }
         ++count;
-        if (out->kind >= PPC_FAST_B && out->kind <= PPC_FAST_BCCTR) break;
+        if (out->kind >= PPC_FAST_B && out->kind <= PPC_FAST_BCTR) break;
     }
     block->pc = pc;
     block->count = count;
@@ -448,16 +525,20 @@ static inline int ppc_fast_same_block(const ppc_fast_block *block, const uint8_t
 #undef PPC_FAST_INCLUDE_FP
 
 #define PPC_FAST_INCLUDE_FP 0
+#define PPC_FAST_64LE
 #include "xxemul_ppc_run.inc"
-#define PPC_FAST_32
+#undef PPC_FAST_64LE
+#define PPC_FAST_32BE
 #include "xxemul_ppc_run.inc"
-#undef PPC_FAST_32
+#undef PPC_FAST_32BE
 #undef PPC_FAST_INCLUDE_FP
 
 uint64_t xxemul_ppc_run_fast(xxemul *e, uint64_t limit)
 {
-    if (e->cpu_id == CDISASM_PPC_CPU_PPC32 && e->decode_mode == 32)
+    if (e->cpu_id == CDISASM_PPC_CPU_PPC32 && e->decode_mode == 32 && !ppc_little(e))
         return ppc_fast_run_integer32(e, limit);
-    return ppc_fast_run_integer(e, limit);
+    if (e->cpu_id == CDISASM_PPC_CPU_PPC64 && e->decode_mode == 64 && ppc_little(e))
+        return ppc_fast_run_integer64(e, limit);
+    return ppc_fast_run_mixed(e, limit);
 }
 #endif

@@ -88,6 +88,8 @@
     XXEMUL_STATE_M68K_FIELDS(X) \
     X(x86_decode_cache) \
     X(region_data) \
+    X(dos_clock_step) \
+    X(dos_clock_step_protected) \
     X(m68k_labels) \
     X(amigaos) \
     X(atari) \
@@ -880,6 +882,7 @@ xxemul_status xxemul_load_state_ex(xxemul *emulator, const char *path, xxemul_st
     new_xms = NULL;
     xxemul_state_copy_host_fields(shadow, emulator);
     memcpy(emulator, shadow, sizeof(*emulator));
+    if (!emulator->dos_clock_step) emulator->dos_clock_part = 0u; /* whole clocks */
     (void)xxemul_state_get_ram(ram.data, ram.size, emulator->region_size, emulator->region_data);
     if (vga.present) {
         if (!emulator->vga_planar) {

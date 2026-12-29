@@ -8,17 +8,8 @@
  * Fields: condition is the first XMM register, stack_size the second, and
  * address_size the operation (of XXEMUL_FAST_XMM_PACKED and _SCALAR_*). */
 
-static void xxemul_x86_sse_sqrt(uint8_t *xmm, uint64_t bits, size_t width);
 static int sse_packed(unsigned name, const uint8_t *a, const uint8_t *b, unsigned n, uint8_t *r);
 static int xxemul_x86_fast_xmm_needs_alignment(const xxemul_x86_fast_operation *fast);
-
-/* xxemul_step() reads no MXCSR control except the rounding mode. Exception
- * masks, flush-to-zero and denormals-are-zero must not send a program to it:
- * code built with -ffast-math has the last two on all the time. */
-static inline int xxemul_x86_rounds_to_nearest(const xxemul *emulator)
-{
-    return (emulator->x86_mxcsr & UINT32_C(0x6000)) == 0u;
-}
 
 static inline int xxemul_x86_xmm_packed_float(unsigned operation)
 {
@@ -297,9 +288,11 @@ static int xxemul_x86_fast_translate_xmm(const xxemul *emulator, const cdisasm_x
             return into && second->type == CDISASM_OPERAND_IMMEDIATE;
         case CDISASM_X86_NAME_UCOMISS: case CDISASM_X86_NAME_COMISS:
             fast->kind = XXEMUL_FAST_XMM_FLAGS_SINGLE;
+            fast->address_size = instruction->name_id == CDISASM_X86_NAME_COMISS;
             return into && xxemul_x86_fast_xmm_source(emulator, second, 4u, fast);
         case CDISASM_X86_NAME_UCOMISD: case CDISASM_X86_NAME_COMISD:
             fast->kind = XXEMUL_FAST_XMM_FLAGS_DOUBLE;
+            fast->address_size = instruction->name_id == CDISASM_X86_NAME_COMISD;
             return into && xxemul_x86_fast_xmm_source(emulator, second, 8u, fast);
         case CDISASM_X86_NAME_CVTSI2SS:
         case CDISASM_X86_NAME_CVTSI2SD:
@@ -497,14 +490,6 @@ static void xxemul_x86_quicken_xmm(xxemul_x86_fast_operation *fast)
     fast->kind = (uint16_t)(quick == XXEMUL_FAST_QUICK_XMM_OTHER ? quick : quick + memory);
 }
 
-static XXEMUL_ALWAYS_INLINE uint64_t xxemul_x86_quick_xmm_flags(double left, double right)
-{
-    if (left > right) return 0u;
-    if (left < right) return XXEMUL_X86_FLAG_CF;
-    if (left == right) return XXEMUL_X86_FLAG_ZF;
-    return XXEMUL_X86_FLAG_CF | XXEMUL_X86_FLAG_PF | XXEMUL_X86_FLAG_ZF;
-}
-
 /* The unaligned move encodings can run whenever all bytes are accessible. */
 static inline int xxemul_x86_fast_xmm_needs_alignment(const xxemul_x86_fast_operation *fast)
 {
@@ -520,46 +505,30 @@ static inline int xxemul_x86_fast_xmm_needs_alignment(const xxemul_x86_fast_oper
     }
 }
 
-static inline float xxemul_x86_fast_single(uint64_t bits)
+/* The quick loop only uses these primitives with all traps masked. */
+static XXEMUL_FAST_OUT_OF_LINE uint64_t xxemul_x86_quick_comi_exact(xxemul *e, uint64_t left, uint64_t right, unsigned width, int signaling)
 {
-    const uint32_t low = (uint32_t)bits;
-    float value;
-    memcpy(&value, &low, sizeof(value));
-    return value;
+    unsigned flags = 0u;
+    const uint64_t result = sse_comi(e->x86_mxcsr, left, right, width, signaling, &flags);
+    e->x86_mxcsr |= flags;
+    return result;
 }
 
-static inline double xxemul_x86_fast_double(uint64_t bits)
+/* Zeros, normal numbers and infinities order like sign-magnitude integers and raise nothing.
+ * Denormals and NaNs, which can set flags, take the exact path. */
+static XXEMUL_ALWAYS_INLINE uint64_t xxemul_x86_quick_comi(xxemul *e, uint64_t left, uint64_t right, unsigned width, int signaling)
 {
-    double value;
-    memcpy(&value, &bits, sizeof(value));
-    return value;
-}
-
-static inline void xxemul_x86_fast_store_single(uint8_t *xmm, float value)
-{
-    uint32_t bits;
-    memcpy(&bits, &value, sizeof(bits));
-    xxemul_x86_fast_store(xmm, bits, 4u);
-}
-
-static inline void xxemul_x86_fast_store_double(uint8_t *xmm, double value)
-{
-    uint64_t bits;
-    memcpy(&bits, &value, sizeof(bits));
-    xxemul_x86_fast_store(xmm, bits, 8u);
-}
-
-/* Predicates 0 to 7 of CMPSS and CMPSD. */
-static inline uint64_t xxemul_x86_fast_predicate(unsigned predicate, int unordered, int less, int equal)
-{
-    int result;
-    switch (predicate & 3u) {
-        case 0u: result = equal; break;
-        case 1u: result = less; break;
-        case 2u: result = less || equal; break;
-        default: result = unordered; break;
-    }
-    return (predicate & 4u) != 0u ? (result ? UINT64_C(0) : UINT64_MAX) : (result ? UINT64_MAX : UINT64_C(0));
+    const unsigned top = width * 8u - 1u;
+    const uint64_t magnitude = (UINT64_C(1) << top) - 1u;
+    const uint64_t infinity = width == 4u ? UINT64_C(0x7f800000) : UINT64_C(0x7ff0000000000000);
+    const uint64_t denormals = width == 4u ? UINT64_C(0x7fffff) : UINT64_C(0xfffffffffffff);
+    const uint64_t a = left & magnitude, b = right & magnitude;
+    const uint64_t a_sign = 0u - (left >> top), b_sign = 0u - (right >> top);
+    /* Biased so that an unsigned comparison orders the signed values. */
+    const uint64_t a_key = ((a ^ a_sign) - a_sign) ^ (UINT64_C(1) << 63), b_key = ((b ^ b_sign) - b_sign) ^ (UINT64_C(1) << 63);
+    if ((a - 1u < denormals) | (b - 1u < denormals) | (a > infinity) | (b > infinity))
+        return xxemul_x86_quick_comi_exact(e, left, right, width, signaling);
+    return (a_key < b_key ? XXEMUL_X86_FLAG_CF : 0u) | (a_key == b_key ? XXEMUL_X86_FLAG_ZF : 0u);
 }
 
 /* data is the operand in memory or NULL, and right its low bytes. Returns 1
@@ -624,13 +593,6 @@ static XXEMUL_FAST_OUT_OF_LINE int xxemul_x86_fast_execute_xmm(xxemul *emulator,
             memcpy(xmm, copy, 16u);
             return 0;
         }
-        case XXEMUL_FAST_XMM_SQRT:
-            if (fast->memory != XXEMUL_FAST_MEMORY_SOURCE) {
-                right = 0u;
-                memcpy(&right, other, fast->source_size);
-            }
-            xxemul_x86_sse_sqrt(xmm, right, fast->source_size);
-            return 0;
         default: break;
     }
 
@@ -644,33 +606,63 @@ static XXEMUL_FAST_OUT_OF_LINE int xxemul_x86_fast_execute_xmm(xxemul *emulator,
             return 0;
         case XXEMUL_FAST_XMM_MERGE_LOW: xxemul_x86_fast_store(xmm, right, fast->source_size); return 0;
         case XXEMUL_FAST_XMM_MERGE_HIGH: xxemul_x86_fast_store(xmm + 8u, right, 8u); return 0;
-        case XXEMUL_FAST_XMM_SCALAR_SINGLE: xxemul_packed128_scalar(fast->address_size, 1, xmm, right); return 0;
-        case XXEMUL_FAST_XMM_SCALAR_DOUBLE: xxemul_packed128_scalar(fast->address_size, 0, xmm, right); return 0;
-        case XXEMUL_FAST_XMM_FLAGS_SINGLE:
-        case XXEMUL_FAST_XMM_COMPARE_SINGLE:
-        case XXEMUL_FAST_XMM_FLAGS_DOUBLE:
-        case XXEMUL_FAST_XMM_COMPARE_DOUBLE: {
-            const int single = fast->kind == XXEMUL_FAST_XMM_FLAGS_SINGLE || fast->kind == XXEMUL_FAST_XMM_COMPARE_SINGLE;
-            /* Every single is exact as a double. */
-            const double left = single ? (double)xxemul_x86_fast_single(xxemul_x86_fast_load(xmm, 4u)) : xxemul_x86_fast_double(xxemul_x86_fast_load(xmm, 8u));
-            const double value = single ? (double)xxemul_x86_fast_single(right) : xxemul_x86_fast_double(right);
-            const int unordered = left != left || value != value, less = left < value, equal = left == value;
-            if (fast->kind == XXEMUL_FAST_XMM_COMPARE_SINGLE || fast->kind == XXEMUL_FAST_XMM_COMPARE_DOUBLE) {
-                xxemul_x86_fast_store(xmm, xxemul_x86_fast_predicate((unsigned)fast->immediate, unordered, less, equal), fast->source_size);
-                return 0;
-            }
-            emulator->x86.flags &= ~(XXEMUL_X86_FLAG_OF | XXEMUL_X86_FLAG_SF | XXEMUL_X86_FLAG_AF | XXEMUL_X86_FLAG_CF | XXEMUL_X86_FLAG_PF | XXEMUL_X86_FLAG_ZF);
-            emulator->x86.flags |= unordered ? XXEMUL_X86_FLAG_CF | XXEMUL_X86_FLAG_PF | XXEMUL_X86_FLAG_ZF : less ? XXEMUL_X86_FLAG_CF : equal ? XXEMUL_X86_FLAG_ZF : 0u;
+#if defined(XXEMUL_PACKED128_SSE2)
+        case XXEMUL_FAST_XMM_SCALAR_SINGLE:
+        case XXEMUL_FAST_XMM_SCALAR_DOUBLE: {
+            const unsigned width = fast->kind == XXEMUL_FAST_XMM_SCALAR_SINGLE ? 4u : 8u;
+            const uint64_t left = sse_read(xmm, width);
+            const unsigned op = fast->address_size;
+            xxemul_packed128_scalar(op, width == 4u, xmm, right);
+            if ((op == XXEMUL_PACKED128_SCALAR_ADD || op == XXEMUL_PACKED128_SCALAR_MUL) &&
+                (left & ~sse_sign(width)) > sse_infinity(width))
+                sse_write(xmm, width, left | (UINT64_C(1) << (sse_fraction_bits(width) - 1u)));
             return 0;
         }
-        case XXEMUL_FAST_XMM_INTEGER_TO_SINGLE: xxemul_x86_fast_store_single(xmm, (float)(int64_t)xxemul_sign_extend(right, fast->source_size)); return 0;
-        case XXEMUL_FAST_XMM_INTEGER_TO_DOUBLE: xxemul_x86_fast_store_double(xmm, (double)(int64_t)xxemul_sign_extend(right, fast->source_size)); return 0;
-        case XXEMUL_FAST_XMM_SINGLE_TO_DOUBLE: xxemul_x86_fast_store_double(xmm, (double)xxemul_x86_fast_single(right)); return 0;
-        case XXEMUL_FAST_XMM_DOUBLE_TO_SINGLE: xxemul_x86_fast_store_single(xmm, (float)xxemul_x86_fast_double(right)); return 0;
-        default: /* XXEMUL_FAST_XMM_TO_ROUNDED */
-            *result = xxemul_x86_sse_convert_to_integer(emulator, fast->source_size == 4u ? (double)xxemul_x86_fast_single(right) : xxemul_x86_fast_double(right),
-                                                        fast->size, fast->address_size);
+        case XXEMUL_FAST_XMM_SQRT:
+            sse_native_sqrt(xmm, right, fast->source_size);
+            return 0;
+#endif
+        case XXEMUL_FAST_XMM_COMPARE_SINGLE:
+        case XXEMUL_FAST_XMM_COMPARE_DOUBLE:
+#if defined(XXEMUL_PACKED128_SSE2)
+            sse_native_compare(xmm, source, fast->source_size, 1, (unsigned)fast->immediate & 7u);
+#else
+            (void)xxemul_x86_xmm_compare(emulator, xmm, source, fast->source_size, 1u, (unsigned)fast->immediate & 7u);
+#endif
+            return 0;
+        case XXEMUL_FAST_XMM_FLAGS_SINGLE:
+        case XXEMUL_FAST_XMM_FLAGS_DOUBLE: {
+            const unsigned width = fast->source_size;
+            const uint64_t comparison = xxemul_x86_quick_comi(emulator, xxemul_x86_fast_load(xmm, (uint8_t)width), right, width, fast->address_size);
+            emulator->x86.flags = (emulator->x86.flags & ~UINT64_C(0x8d5)) | comparison;
+            return 0;
+        }
+        case XXEMUL_FAST_XMM_INTEGER_TO_SINGLE:
+        case XXEMUL_FAST_XMM_INTEGER_TO_DOUBLE: {
+            const unsigned width = fast->kind == XXEMUL_FAST_XMM_INTEGER_TO_SINGLE ? 4u : 8u;
+            unsigned flags = 0u;
+            const uint64_t bits = sse_from_integer(emulator->x86_mxcsr, (int64_t)xxemul_sign_extend(right, fast->source_size),
+                                                  width, &flags);
+            emulator->x86_mxcsr |= flags;
+            sse_write(xmm, width, bits);
+            return 0;
+        }
+        case XXEMUL_FAST_XMM_SINGLE_TO_DOUBLE:
+        case XXEMUL_FAST_XMM_DOUBLE_TO_SINGLE: {
+            const unsigned width = fast->kind == XXEMUL_FAST_XMM_SINGLE_TO_DOUBLE ? 8u : 4u;
+            unsigned flags = 0u;
+            const uint64_t bits = sse_convert(emulator->x86_mxcsr, right, fast->source_size, width, &flags);
+            emulator->x86_mxcsr |= flags;
+            sse_write(xmm, width, bits);
+            return 0;
+        }
+        case XXEMUL_FAST_XMM_TO_ROUNDED: {
+            unsigned flags = 0u;
+            *result = sse_to_integer(emulator->x86_mxcsr, right, fast->source_size, fast->size, fast->address_size, &flags);
+            emulator->x86_mxcsr |= flags;
             return 1;
+        }
+        default: return 0;
     }
 }
 
@@ -691,10 +683,18 @@ static XXEMUL_FAST_OUT_OF_LINE void xxemul_x86_xmm_execute_extended(xxemul *emul
             emulator->x86.flags = (emulator->x86.flags & ~UINT64_C(0x8d5)) | xxemul_x86_xmm_test_flags(destination, source);
             return;
         case XXEMUL_FAST_XMM_COMPARE:
-            xxemul_x86_xmm_compare(destination, source, fast->address_size, 16u / fast->address_size, name);
+#if defined(XXEMUL_PACKED128_SSE2)
+            sse_native_compare(destination, source, fast->address_size, 0, name & 7u);
+#else
+            (void)xxemul_x86_xmm_compare(emulator, destination, source, fast->address_size, 16u / fast->address_size, name & 7u);
+#endif
             return;
         case XXEMUL_FAST_XMM_CONVERT:
-            xxemul_x86_xmm_convert_packed(emulator, name, destination, source);
+#if defined(XXEMUL_PACKED128_SSE2)
+            sse_native_convert(name, destination, source);
+#else
+            (void)xxemul_x86_xmm_convert_packed(emulator, name, destination, source);
+#endif
             return;
         default: break;
     }
@@ -723,14 +723,62 @@ static XXEMUL_FAST_OUT_OF_LINE void xxemul_x86_xmm_execute_extended(xxemul *emul
     memcpy(destination, result, sizeof(result));
 }
 
-/* The C cast already truncates. Check the original value against the open
- * bounds of the inputs whose truncated integer is representable. */
-static XXEMUL_ALWAYS_INLINE uint64_t xxemul_x86_quick_xmm_truncate(xxemul *emulator, double value, unsigned size)
+static XXEMUL_ALWAYS_INLINE void xxemul_x86_quick_cvti(xxemul *e, uint8_t *xmm, int64_t integer, unsigned from, unsigned to)
 {
-    const uint64_t indefinite = UINT64_C(1) << (size * 8u - 1u);
-    if (size == 4u) {
-        if (value > -2147483649.0 && value < 2147483648.0) return (uint32_t)(int32_t)value;
-    } else if (value >= -9223372036854775808.0 && value < 9223372036854775808.0) return (uint64_t)(int64_t)value;
-    emulator->x86_mxcsr |= 1u;
-    return indefinite;
+#if defined(XXEMUL_PACKED128_SSE2)
+    if (from == 4u) {
+        if (to == 4u) _mm_store_ss((float *)(void *)xmm, _mm_cvtsi32_ss(_mm_setzero_ps(), (int32_t)integer));
+        else _mm_store_sd((double *)(void *)xmm, _mm_cvtsi32_sd(_mm_setzero_pd(), (int32_t)integer));
+        return;
+    }
+#if defined(_M_X64) || defined(__x86_64__)
+    if (to == 4u) _mm_store_ss((float *)(void *)xmm, _mm_cvtsi64_ss(_mm_setzero_ps(), integer));
+    else _mm_store_sd((double *)(void *)xmm, _mm_cvtsi64_sd(_mm_setzero_pd(), integer));
+    return;
+#endif
+#else
+    (void)from;
+#endif
+#if !defined(XXEMUL_PACKED128_SSE2) || !(defined(_M_X64) || defined(__x86_64__))
+    unsigned flags = 0u;
+    sse_write(xmm, to, sse_from_integer(e->x86_mxcsr, integer, to, &flags));
+    e->x86_mxcsr |= flags;
+#else
+    (void)e;
+#endif
+}
+
+static XXEMUL_ALWAYS_INLINE uint64_t xxemul_x86_quick_cvtt(xxemul *e, uint64_t bits, unsigned from, unsigned to)
+{
+#if defined(XXEMUL_PACKED128_SSE2)
+    const __m128i input = _mm_loadl_epi64((const __m128i *)(const void *)&bits);
+    if (to == 4u) return from == 4u ? (uint32_t)_mm_cvttss_si32(_mm_castsi128_ps(input)) :
+                                     (uint32_t)_mm_cvttsd_si32(_mm_castsi128_pd(input));
+#if defined(_M_X64) || defined(__x86_64__)
+    (void)e;
+    return from == 4u ? (uint64_t)_mm_cvttss_si64(_mm_castsi128_ps(input)) :
+                        (uint64_t)_mm_cvttsd_si64(_mm_castsi128_pd(input));
+#endif
+#endif
+#if !defined(XXEMUL_PACKED128_SSE2) || !(defined(_M_X64) || defined(__x86_64__))
+    unsigned flags = 0u;
+    const uint64_t result = sse_to_integer(e->x86_mxcsr, bits, from, to, 1, &flags);
+    e->x86_mxcsr |= flags;
+    return result;
+#endif
+}
+
+static XXEMUL_ALWAYS_INLINE void xxemul_x86_quick_cvtfp(xxemul *e, uint8_t *xmm, uint64_t bits, unsigned from)
+{
+#if defined(XXEMUL_PACKED128_SSE2)
+    const __m128i input = _mm_loadl_epi64((const __m128i *)(const void *)&bits);
+    (void)e;
+    if (from == 4u) _mm_store_sd((double *)(void *)xmm, _mm_cvtss_sd(_mm_setzero_pd(), _mm_castsi128_ps(input)));
+    else _mm_store_ss((float *)(void *)xmm, _mm_cvtsd_ss(_mm_setzero_ps(), _mm_castsi128_pd(input)));
+#else
+    const unsigned to = from == 4u ? 8u : 4u;
+    unsigned flags = 0u;
+    sse_write(xmm, to, sse_convert(e->x86_mxcsr, bits, from, to, &flags));
+    e->x86_mxcsr |= flags;
+#endif
 }

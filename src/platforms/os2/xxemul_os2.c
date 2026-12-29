@@ -525,7 +525,7 @@ xxemul_status xxemul_os2_mount_image(xxemul *emulator, char drive, const char *i
     process = emulator->os2;
     letter = (unsigned char)toupper((unsigned char)drive);
     if (letter < 'A' || letter > 'Z' || process->drive_images[letter - 'A'] || process->drive_roots[letter - 'A']) return XXEMUL_STATUS_INVALID_ARGUMENT;
-    device = xx_io_file_open(image_path, writable ? "r+b" : "rb");
+    device = xxemul_host_file_open(image_path, writable ? "r+b" : "rb");
     if (!device) return XXEMUL_STATUS_INVALID_ARGUMENT;
     image = xxemul_fat_open(device, writable);
     if (!image) { xx_io_close(device); return XXEMUL_STATUS_INVALID_ARGUMENT; }
@@ -541,7 +541,7 @@ xxemul_status xxemul_os2_mount_drive(xxemul *emulator, char drive, const char *h
     char *copy;
     if (!emulator || !emulator->os2 || !host_directory || !*host_directory || letter < 'D' || letter > 'Z' ||
         emulator->os2->drive_images[letter - 'A'] || emulator->os2->drive_roots[letter - 'A'] ||
-        !xxemul_host_dos_root_path(root, sizeof(root), host_directory)) return XXEMUL_STATUS_INVALID_ARGUMENT;
+        !xxemul_host_root_path(root, sizeof(root), host_directory)) return XXEMUL_STATUS_INVALID_ARGUMENT;
     copy = malloc(strlen(root) + 1u);
     if (!copy) return XXEMUL_STATUS_OUT_OF_MEMORY;
     strcpy(copy, root);
@@ -697,7 +697,7 @@ static unsigned os2_file_path(xxemul_os2 *process, uint32_t guest, char *host, s
              component[3] >= '0' && component[3] <= '9')) return OS2_ACCESS_DENIED;
         component += length;
     }
-    return xxemul_host_resolve(root, path, host, capacity, creating);
+    return xxemul_host_resolve_dos(root, path, host, capacity, creating);
 }
 
 /* If the guest path names a letter mounted from a FAT image, return that image
@@ -832,7 +832,7 @@ static unsigned os2_open(xxemul_os2 *process, const uint32_t *args)
         action = 2u;
         mode = "w+b";
     }
-    io = xx_io_file_open(host, mode);
+    io = xxemul_host_file_open(host, mode);
     if (!io) return OS2_ACCESS_DENIED;
     if (action != 1u && args[3] != 0u && xx_io_resize(io, args[3]) != 0) {
         xx_io_close(io);
@@ -1038,7 +1038,11 @@ static unsigned os2_query_file(xxemul_os2 *process, xx_io_device *io, uint32_t l
     if (path) {
 #if defined(_WIN32)
         struct _stat64 info;
-        if (_stat64(path, &info) == 0) {
+        wchar_t wide_buffer[260];
+        wchar_t *wide = xxemul_host_native_path(path, wide_buffer, 260);
+        int found = wide && _wstat64(wide, &info) == 0;
+        if (wide != wide_buffer) free(wide);
+        if (found) {
 #else
         struct stat info;
         if (stat(path, &info) == 0) {
@@ -1121,7 +1125,10 @@ static unsigned os2_find_first(xxemul_os2 *process, const uint32_t *args, xxemul
             if ((attrs & (2u | 4u | 16u)) & ~args[2]) { os2_put32(count, 0); return OS2_NO_MORE_FILES; }
             memset(output, 0, needed);
 #if defined(_WIN32)
-            { struct _stat64 info; if (_stat64(host, &info) == 0) modified = (time_t)info.st_mtime; }
+            {
+                uint64_t nanoseconds;
+                if (xxemul_host_file_modified(host, &nanoseconds, 0)) modified = (time_t)(nanoseconds / UINT64_C(1000000000));
+            }
             if (modified && localtime_s(&tm_value, &modified) == 0)
 #else
             { struct stat info; if (stat(host, &info) == 0) modified = info.st_mtime; }
@@ -2268,10 +2275,18 @@ static unsigned os2_api_call(xxemul_os2 *process, unsigned ordinal, const uint32
 #if defined(_WIN32)
                 struct _stat64 info;
                 struct __utimbuf64 times;
-                if (_stat64(path, &info) != 0) return OS2_ACCESS_DENIED;
+                wchar_t wide_buffer[260];
+                wchar_t *wide = xxemul_host_native_path(path, wide_buffer, 260);
+                if (!wide) return OS2_ACCESS_DENIED;
+                if (_wstat64(wide, &info) != 0) {
+                    if (wide != wide_buffer) free(wide);
+                    return OS2_ACCESS_DENIED;
+                }
                 times.actime = access_set ? (__time64_t)access_time : info.st_atime;
                 times.modtime = write_set ? (__time64_t)write_time : info.st_mtime;
-                if (_utime64(path, &times) != 0) return OS2_ACCESS_DENIED;
+                int ok = _wutime64(wide, &times) == 0;
+                if (wide != wide_buffer) free(wide);
+                if (!ok) return OS2_ACCESS_DENIED;
 #else
                 struct stat info;
                 struct utimbuf times;
@@ -2301,7 +2316,7 @@ static unsigned os2_api_call(xxemul_os2 *process, unsigned ordinal, const uint32
             }
             rc = os2_file_path(process, args[0], path, sizeof(path), 0);
             if (rc != OS2_OK) return rc;
-            io = xx_io_file_open(path, "rb");
+            io = xxemul_host_file_open(path, "rb");
             if (!io) return OS2_ACCESS_DENIED;
             rc = os2_query_file(process, io, args[1], args[2], args[3], path);
             xx_io_close(io);

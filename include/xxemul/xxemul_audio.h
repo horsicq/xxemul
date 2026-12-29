@@ -27,6 +27,15 @@ XXEMUL_API xxemul_status xxemul_dos_set_clock_quantum(xxemul *emulator, unsigned
  * as 65536. A limit of 2 looks fast enough to it. */
 XXEMUL_API xxemul_status xxemul_dos_set_programmed_clock_limit(xxemul *emulator, unsigned pit_clocks_per_instruction);
 
+/* The speed of an active DOS guest in instructions per millisecond of its own
+ * clock, for real and for protected mode (both 0 = the quanta above). Several
+ * instructions can take one PIT clock then, and the video status port follows
+ * the clock: a program that waits for the retrace gets 60 or 70 in a second. */
+XXEMUL_API xxemul_status xxemul_dos_set_speed(xxemul *emulator, unsigned instructions_per_ms, unsigned protected_mode_instructions_per_ms);
+/* PIT clocks (XXEMUL_DOS_AUDIO_PIT_HZ in a second) the guest has run, and about how many instructions some take now. */
+XXEMUL_API uint64_t xxemul_dos_clock(const xxemul *emulator);
+XXEMUL_API uint64_t xxemul_dos_instructions_in(const xxemul *emulator, uint64_t pit_clocks);
+
 /* A session supplies signed, 16-bit mono PCM. The caller drains it from the
  * emulation thread. On overflow the queue retains the most recent frames.
  * Sessions start disabled (the null sink). */

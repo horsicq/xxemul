@@ -699,9 +699,21 @@ static uint64_t XXEMUL_DOS_RUN_SEGMENT(xxemul *emulator, uint64_t limit, int *ag
                 if (port < 0x3b0u || port > 0x3dfu || win16) goto stopped;
                 if (fast->kind == XXEMUL_FAST_IN) {
                     if (port == 0x3dau || port == 0x3bau) {
+#if XXEMUL_ENABLE_MSDOS
+                        if (emulator->dos_clock_step && clocked != done) { /* the beam follows the clock */
+                            xxemul_dos_advance_quiet(emulator, done - clocked);
+                            clocked = done;
+                        }
+#endif
                         result = xxemul_vga_status_in(emulator);
                         break;
                     }
+#if XXEMUL_ENABLE_MSDOS
+                    if (emulator->dos_clock_step && clocked != done && size >= 2u && (port == 0x3d9u || port == 0x3b9u)) { /* its high byte is that status */
+                        xxemul_dos_advance_quiet(emulator, done - clocked);
+                        clocked = done;
+                    }
+#endif
                     if (!xxemul_vga_port_in(emulator, port, &value)) goto stopped;
                     result = value;
                     if (size >= 2u) {

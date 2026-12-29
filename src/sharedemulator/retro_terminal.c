@@ -565,6 +565,13 @@ int retro_terminal_run(const retro_options *options)
     const unsigned pace_slice_ms = 10u;
     uint64_t pace_slice_start = options->cycles ? retro_now_ms() : 0u;
     size_t pace_budget = options->cycles ? options->cycles * pace_slice_ms : 0u;
+#ifdef CX_HAS_GUEST_CLOCK
+    /* A machine with a clock takes the speed itself, and waits when its time is ahead of the host's. */
+    const int own_speed = options->cycles && guest_set_speed(guest, options->cycles);
+    size_t clock_steps = 1u;
+    int hold = 0; /* the guest is ahead of the host */
+    uint64_t clock_host = pace_slice_start, clock_guest = own_speed ? guest_time_us(guest) / 1000u : 0u;
+#endif
     uint64_t run_start_ms = options->max_ms ? retro_now_ms() : 0u;
     uint64_t autokey_next_ms = options->autokey_ms ? retro_now_ms() + options->autokey_ms : 0u;
     speed_start_ms = retro_now_ms();
@@ -601,6 +608,15 @@ int retro_terminal_run(const retro_options *options)
             if (result == 2) result = 0;
             break;
         }
+#ifdef CX_HAS_GUEST_CLOCK
+        if (own_speed) {
+            const uint64_t guest_ms = guest_time_us(guest) / 1000u - clock_guest, host_ms = retro_now_ms() - clock_host;
+            hold = guest_ms > host_ms + 20u;
+            if (guest_ms > host_ms) retro_sleep_ms(hold ? 20u : (unsigned)(guest_ms - host_ms));
+            else if (host_ms > guest_ms + 200u) clock_host += host_ms - guest_ms; /* it was held up */
+            pace_budget = RETRO_BATCH;
+        } else
+#endif
         if (options->cycles && state == GUEST_RUNNING && pace_budget == 0u) {
             uint64_t now = retro_now_ms();
             uint64_t slice_end = pace_slice_start + pace_slice_ms;
@@ -702,9 +718,25 @@ int retro_terminal_run(const retro_options *options)
         size_t batch = remaining && remaining < RETRO_BATCH ? remaining : RETRO_BATCH;
         if (options->cycles && pace_budget && pace_budget < batch) batch = pace_budget;
 #ifdef CX_HAS_ATARI
-        if (wav && batch > 100u && guest_time_us(guest)) batch = 100u; /* a waiting guest steps from event to event */
+        if (!own_speed && wav && batch > 100u && guest_time_us(guest)) batch = 100u; /* a waiting guest steps from event to event */
 #endif
         uint64_t executed = 0;
+#ifdef CX_HAS_GUEST_CLOCK
+        if (own_speed) { /* in small parts: the time of a step changes on the way */
+            const uint64_t begin = guest_time_us(guest);
+            uint64_t now = begin;
+            while (!hold && executed < batch && now - begin < 10000u) {
+                const uint64_t before = now;
+                const size_t steps = batch - (size_t)executed < clock_steps ? batch - (size_t)executed : clock_steps;
+                uint64_t done = 0;
+                state = retro_trace_run(&trace, guest, steps, &done);
+                executed += done;
+                now = guest_time_us(guest);
+                clock_steps = guest_clock_steps(clock_steps, now - before);
+                if (state > GUEST_WAITING || done < steps) break;
+            }
+        } else
+#endif
         state = retro_trace_run(&trace, guest, batch, &executed);
         total_instr += executed;
         live_accum += executed;

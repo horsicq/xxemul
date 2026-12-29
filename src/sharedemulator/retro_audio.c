@@ -1,7 +1,7 @@
 #include "retro_audio.h"
 #include "guest_machine.h"
 
-#if defined(_WIN32) && (defined(CX_RETRO_DOS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_ATARIST) || defined(CX_NATIVE_ANDROID))
+#if defined(_WIN32) && (defined(CX_RETRO_DOS) || defined(CX_NATIVE_WIN16) || defined(CX_NATIVE_ATARIST) || defined(CX_NATIVE_ANDROID) || defined(CX_RETRO_UNIVERSAL))
 #define COBJMACROS
 #include <windows.h>
 #include <mmdeviceapi.h>
@@ -112,20 +112,17 @@ retro_audio *retro_audio_create(void)
 }
 
 #ifdef CX_RETRO_DOS
-size_t retro_audio_step_limit(retro_audio *audio, size_t requested)
+uint64_t retro_audio_missing_clocks(retro_audio *audio)
 {
-    if (!audio || !ensure_device(audio)) return requested;
+    if (!audio || !ensure_device(audio)) return UINT64_MAX;
     UINT32 padding;
     if (FAILED(IAudioClient_GetCurrentPadding(audio->client, &padding))) {
         lost_device(audio);
-        return requested;
+        return UINT64_MAX;
     }
     const uint64_t queued = (uint64_t)padding + audio->pending_frames;
     if (queued >= audio->target_frames) return 0;
-    const uint64_t scale = (uint64_t)XXEMUL_AUDIO_SAMPLE_RATE * GUEST_DOS_AUDIO_CLOCKS_PER_INSTRUCTION;
-    const uint64_t missing_frames = audio->target_frames - queued;
-    const uint64_t instructions = (missing_frames * XXEMUL_DOS_AUDIO_PIT_HZ + scale - 1u) / scale;
-    return instructions < requested ? (size_t)instructions : requested;
+    return ((audio->target_frames - queued) * XXEMUL_DOS_AUDIO_PIT_HZ + XXEMUL_AUDIO_SAMPLE_RATE - 1u) / XXEMUL_AUDIO_SAMPLE_RATE;
 }
 
 #endif
@@ -246,10 +243,10 @@ retro_audio *retro_audio_create(void)
     return NULL;
 }
 
-size_t retro_audio_step_limit(retro_audio *audio, size_t requested)
+uint64_t retro_audio_missing_clocks(retro_audio *audio)
 {
     (void)audio;
-    return requested;
+    return UINT64_MAX;
 }
 
 int retro_audio_needs_work(const retro_audio *audio)

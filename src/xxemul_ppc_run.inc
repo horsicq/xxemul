@@ -1,38 +1,46 @@
 /* Copyright (c) 2026 hors<horsicq@gmail.com> */
 
 /* Integer-only execution keeps its own switch and register allocation. The
- * PPC32 loop also uses constant register and address widths. */
+ * Common Linux modes also use constant byte order and register widths. */
 #if PPC_FAST_INCLUDE_FP
 static uint64_t ppc_fast_run_mixed(xxemul *e, uint64_t limit)
-#elif defined(PPC_FAST_32)
+#elif defined(PPC_FAST_32BE)
 static uint64_t ppc_fast_run_integer32(xxemul *e, uint64_t limit)
 #else
-static uint64_t ppc_fast_run_integer(xxemul *e, uint64_t limit)
+static uint64_t ppc_fast_run_integer64(xxemul *e, uint64_t limit)
 #endif
 {
     xxemul_linux_integer_view view;
     xxemul_linux_integer_code code = {1u, NULL};
     xxemul_ppc_state *const r = &e->ppc;
     uint64_t *const gpr = r->gpr;
-    const int little = ppc_little(e);
-#ifdef PPC_FAST_32
-    const int wide = 0, wide_registers = 0;
+#if defined(PPC_FAST_32BE)
+    const int little = 0, wide = 0, wide_registers = 0;
+#elif defined(PPC_FAST_64LE)
+    const int little = 1, wide = 1, wide_registers = 1;
 #else
+    const int little = ppc_little(e);
     const int wide = e->decode_mode == 64;
     const int wide_registers = e->cpu_id == CDISASM_PPC_CPU_PPC64;
 #endif
     const uint64_t address_mask = wide ? UINT64_MAX : UINT32_MAX;
     const uint64_t register_mask = wide_registers ? UINT64_MAX : UINT32_MAX;
     const unsigned mode = (unsigned)(wide | (little << 1) | (wide_registers << 2));
+    const unsigned carry_bit = wide ? 63u : 31u;
     uint64_t pc = r->pc, done = 0;
+    uint64_t lr = r->lr, ctr = r->ctr;
+    uint32_t xer = r->xer;
+    uint8_t cr[8];
     ppc_fast_cache *cache;
+    uint64_t generation;
+    uintptr_t code_low = UINTPTR_MAX, code_high = 0;
 #if PPC_FAST_INCLUDE_FP
     int default_fp = 0;
 #endif
 
     if ((!wide_registers && e->cpu_id != CDISASM_PPC_CPU_PPC32) ||
         (e->decode_flags.bitmap[0] & CDISASM_PPC_DECODE_VLE) ||
-        !limit || !xxemul_linux_integer_begin(e, &view))
+        (pc & 3u) || pc > address_mask || !limit || !xxemul_linux_integer_begin(e, &view))
         return 0;
     cache = xxemul_risc_blocks(e, sizeof(*cache));
     if (!cache) return 0;
@@ -40,22 +48,30 @@ static uint64_t ppc_fast_run_integer(xxemul *e, uint64_t limit)
         memset(cache->block, 0, sizeof(cache->block));
         cache->mode = mode;
     }
+    ppc_fast_cr_unpack(cr, r->cr);
+    generation = ppc_fast_generation(cache);
 
     while (done < limit) {
-        const uint8_t *start;
-        ppc_fast_block *block;
+        ppc_fast_block *block = &cache->block[((pc >> 2u) ^ (pc >> 11u) ^ (pc >> 17u)) & (PPC_FAST_BLOCK_SLOTS - 1u)];
         const ppc_fast_op *insn, *last;
         unsigned count;
-        int full_page;
-        if (pc & 3u) break;
-        start = xxemul_linux_integer_fetch(e, &view, &code, pc, 4u);
-        if (!start) break;
-        full_page = (pc & ~UINT64_C(4095)) == code.tag && pc <= address_mask;
-        block = &cache->block[((pc >> 2u) ^ (pc >> 11u) ^ (pc >> 17u)) & (PPC_FAST_BLOCK_SLOTS - 1u)];
-        if (block->pc != pc || !block->count || (block->count > 1u && !full_page) || !ppc_fast_same_block(block, start)) {
-            unsigned capacity = full_page ? (4096u - ((unsigned)pc & 4095u)) / 4u : 1u;
-            if (capacity > PPC_FAST_BLOCK_LENGTH) capacity = PPC_FAST_BLOCK_LENGTH;
-            ppc_fast_build(block, pc, start, capacity, little, wide && wide_registers);
+        /* Within this run, direct guest stores are the only way to change
+         * previously checked code. Recheck bytes on entry from the caller. */
+        if (block->pc != pc || block->generation != generation) {
+            const uint8_t *start = xxemul_linux_integer_fetch(e, &view, &code, pc, 4u);
+            uintptr_t end;
+            int full_page;
+            if (!start) break;
+            full_page = (pc & ~UINT64_C(4095)) == code.tag;
+            if (block->pc != pc || !block->count || (block->count > 1u && !full_page) || !ppc_fast_same_block(block, start)) {
+                unsigned capacity = full_page ? (4096u - ((unsigned)pc & 4095u)) / 4u : 1u;
+                if (capacity > PPC_FAST_BLOCK_LENGTH) capacity = PPC_FAST_BLOCK_LENGTH;
+                ppc_fast_build(block, pc, start, capacity, little, wide && wide_registers);
+            }
+            if ((uintptr_t)start < code_low) code_low = (uintptr_t)start;
+            end = (uintptr_t)(start + 4u * block->count);
+            if (end > code_high) code_high = end;
+            block->generation = generation;
         }
     execute_block:
         count = block->count;
@@ -67,40 +83,58 @@ static uint64_t ppc_fast_run_integer(xxemul *e, uint64_t limit)
             const unsigned d = insn->d, a = insn->a, b = insn->b;
             uint64_t value, address;
             switch (insn->kind) {
-                case PPC_FAST_LI: value = insn->immediate; break;
-                case PPC_FAST_ADDI: value = gpr[a] + insn->immediate; break;
-                case PPC_FAST_MULLI: value = gpr[a] * insn->immediate; break;
-                case PPC_FAST_SUBFIC: value = ppc_sum(e, ~gpr[a], insn->immediate, 1, 1, 0); break;
-                case PPC_FAST_ADDIC: value = ppc_sum(e, gpr[a], insn->immediate, 0, 1, 0); break;
+                case PPC_FAST_LI: gpr[d] = insn->immediate & register_mask; continue;
+                case PPC_FAST_ADDI: gpr[d] = (gpr[a] + insn->immediate) & register_mask; continue;
+                case PPC_FAST_ADDI_CTR:
+                    gpr[d] = (gpr[a] + insn->immediate) & register_mask;
+                    if (insn + 1 == last) continue;
+                    ++insn;
+                    goto branch_ctr;
+                case PPC_FAST_MULLI: gpr[d] = (gpr[a] * insn->immediate) & register_mask; continue;
+                case PPC_FAST_SUBFIC: value = ppc_fast_sum(~gpr[a], insn->immediate, 1, carry_bit, &xer); break;
+                case PPC_FAST_ADDIC: value = ppc_fast_sum(gpr[a], insn->immediate, 0, carry_bit, &xer); break;
                 case PPC_FAST_CMPI:
-                case PPC_FAST_CMP:
-                    compare(r, d, gpr[a], insn->kind == PPC_FAST_CMPI ? insn->immediate : gpr[b],
-                            insn->flags & PPC_FAST_WIDE, insn->flags & PPC_FAST_SIGN);
+                case PPC_FAST_CMP: {
+                    const uint8_t relation = ppc_fast_relation(gpr[a], insn->kind == PPC_FAST_CMPI ? insn->immediate : gpr[b],
+                                                                xer, insn->flags & PPC_FAST_WIDE, insn->flags & PPC_FAST_SIGN);
+                    cr[d] = relation;
                     /* Retire the compare by itself when the budget ends here. */
                     if ((insn->flags & PPC_FAST_COMPARE_BRANCH) && insn + 1 != last) {
                         ++insn;
-                        goto branch_cr;
+                        value = ((relation & insn->b) != 0) == insn->d ? insn->immediate : pc + 4u * count;
+                        goto branch;
                     }
                     continue;
+                }
                 case PPC_FAST_B:
                     value = insn->immediate;
                     goto branch;
                 case PPC_FAST_BC_CR:
-                branch_cr:
-                    value = ((r->cr >> insn->a) & 1u) == insn->d ? insn->immediate : pc + 4u * count;
+                    value = ((cr[a] & b) != 0) == (int)d ? insn->immediate : pc + 4u * count;
+                    goto branch;
+                case PPC_FAST_BC_CTR:
+                branch_ctr:
+                    ctr = (ctr - 1u) & register_mask;
+                    value = ((ctr & address_mask) != 0) != ((insn->d & 2u) != 0) ? insn->immediate : pc + 4u * count;
+                    goto branch;
+                case PPC_FAST_BLR:
+                    value = lr & ~UINT64_C(3);
+                    goto branch;
+                case PPC_FAST_BCTR:
+                    value = ctr & ~UINT64_C(3);
                     goto branch;
                 case PPC_FAST_BC:
                 case PPC_FAST_BCLR:
                 case PPC_FAST_BCCTR: {
                     int take = 1;
                     if (!(d & 4u)) {
-                        r->ctr = (r->ctr - 1u) & register_mask;
-                        take = ((r->ctr & address_mask) != 0) != ((d & 2u) != 0);
+                        ctr = (ctr - 1u) & register_mask;
+                        take = ((ctr & address_mask) != 0) != ((d & 2u) != 0);
                     }
-                    take = take && ((d & 16u) || ((r->cr >> a) & 1u) == ((d >> 3) & 1u));
+                    take = take && ((d & 16u) || ((cr[a] & b) != 0) == (int)((d >> 3) & 1u));
                     if (!take) value = pc + 4u * count;
-                    else if (insn->kind == PPC_FAST_BCLR) value = r->lr & ~UINT64_C(3);
-                    else if (insn->kind == PPC_FAST_BCCTR) value = r->ctr & ~UINT64_C(3);
+                    else if (insn->kind == PPC_FAST_BCLR) value = lr & ~UINT64_C(3);
+                    else if (insn->kind == PPC_FAST_BCCTR) value = ctr & ~UINT64_C(3);
                     else value = insn->immediate;
                     goto branch;
                 }
@@ -114,23 +148,38 @@ static uint64_t ppc_fast_run_integer(xxemul *e, uint64_t limit)
                     value = (ppc_turn(gpr[a], b) & insn->immediate) | (gpr[d] & ~insn->immediate);
                     break;
                 case PPC_FAST_RLD_VAR: value = ppc_turn(gpr[a], (unsigned)gpr[b] & 63u) & insn->immediate; break;
-                case PPC_FAST_ORI: value = gpr[a] | insn->immediate; break;
-                case PPC_FAST_XORI: value = gpr[a] ^ insn->immediate; break;
+                case PPC_FAST_ORI: gpr[d] = (gpr[a] | insn->immediate) & register_mask; continue;
+                case PPC_FAST_ORI_PAIR:
+                    gpr[d] = (gpr[a] | insn->immediate) & register_mask;
+                    if (insn + 1 != last) {
+                        ++insn;
+                        gpr[insn->d] = (gpr[insn->a] | insn->immediate) & register_mask;
+                    }
+                    continue;
+                case PPC_FAST_XORI: gpr[d] = (gpr[a] ^ insn->immediate) & register_mask; continue;
                 case PPC_FAST_ANDI: value = gpr[a] & insn->immediate; break;
                 case PPC_FAST_ISEL:
-                    value = (r->cr >> (unsigned)insn->immediate) & 1u ? (a ? gpr[a] : 0) : gpr[b];
-                    break;
+                    gpr[d] = (cr[insn->immediate] & insn->size ? (a ? gpr[a] : 0) : gpr[b]) & register_mask;
+                    continue;
                 case PPC_FAST_ADD: value = gpr[a] + gpr[b]; break;
                 case PPC_FAST_SUBF: value = gpr[b] - gpr[a]; break;
                 case PPC_FAST_NEG: value = 0u - gpr[a]; break;
-                case PPC_FAST_ADDC: value = ppc_sum(e, gpr[a], gpr[b], 0, 1, 0); break;
-                case PPC_FAST_ADDE: value = ppc_sum(e, gpr[a], gpr[b], (r->xer >> 29) & 1u, 1, 0); break;
-                case PPC_FAST_SUBFC: value = ppc_sum(e, ~gpr[a], gpr[b], 1, 1, 0); break;
-                case PPC_FAST_SUBFE: value = ppc_sum(e, ~gpr[a], gpr[b], (r->xer >> 29) & 1u, 1, 0); break;
+                case PPC_FAST_ADDC: value = ppc_fast_sum(gpr[a], gpr[b], 0, carry_bit, &xer); break;
+                case PPC_FAST_ADDE: value = ppc_fast_sum(gpr[a], gpr[b], (xer >> 29) & 1u, carry_bit, &xer); break;
+                case PPC_FAST_SUBFC: value = ppc_fast_sum(~gpr[a], gpr[b], 1, carry_bit, &xer); break;
+                case PPC_FAST_SUBFE: value = ppc_fast_sum(~gpr[a], gpr[b], (xer >> 29) & 1u, carry_bit, &xer); break;
                 case PPC_FAST_MULLW: value = (uint64_t)((int64_t)(int32_t)gpr[a] * (int64_t)(int32_t)gpr[b]); break;
                 case PPC_FAST_MULLD: value = gpr[a] * gpr[b]; break;
                 case PPC_FAST_AND: value = gpr[a] & gpr[b]; break;
                 case PPC_FAST_ANDC: value = gpr[a] & ~gpr[b]; break;
+                case PPC_FAST_MOVE: gpr[d] = gpr[a] & register_mask; continue;
+                case PPC_FAST_MOVE_PAIR:
+                    gpr[d] = gpr[a] & register_mask;
+                    if (insn + 1 != last) {
+                        ++insn;
+                        gpr[insn->d] = gpr[insn->a] & register_mask;
+                    }
+                    continue;
                 case PPC_FAST_OR: value = gpr[a] | gpr[b]; break;
                 case PPC_FAST_ORC: value = gpr[a] | ~gpr[b]; break;
                 case PPC_FAST_XOR: value = gpr[a] ^ gpr[b]; break;
@@ -162,18 +211,54 @@ static uint64_t ppc_fast_run_integer(xxemul *e, uint64_t limit)
                     const unsigned n = insn->kind == PPC_FAST_SRAWI ? b : (unsigned)gpr[b] & 63u;
                     const int32_t v = (int32_t)gpr[a];
                     value = (uint64_t)(int64_t)(n > 31 ? v >> 31 : v >> n);
-                    ppc_carry(e, v < 0 && n && (n > 31 || ((uint32_t)v & (UINT32_MAX >> (32u - n)))));
+                    xer = (xer & ~UINT32_C(0x20000000)) |
+                          (v < 0 && n && (n > 31 || ((uint32_t)v & (UINT32_MAX >> (32u - n)))) ? UINT32_C(0x20000000) : 0u);
                     break;
                 }
                 case PPC_FAST_EXTSB: value = ppc_fast_sext(gpr[a], 8u); break;
                 case PPC_FAST_EXTSH: value = ppc_fast_sext(gpr[a], 16u); break;
                 case PPC_FAST_EXTSW: value = ppc_fast_sext(gpr[a], 32u); break;
-                case PPC_FAST_MFXER: value = r->xer; break;
-                case PPC_FAST_MFLR: value = r->lr; break;
-                case PPC_FAST_MFCTR: value = r->ctr; break;
-                case PPC_FAST_MTXER: r->xer = (uint32_t)gpr[d]; continue;
-                case PPC_FAST_MTLR: r->lr = gpr[d] & register_mask; continue;
-                case PPC_FAST_MTCTR: r->ctr = gpr[d] & register_mask; continue;
+                case PPC_FAST_MFXER: gpr[d] = xer; continue;
+                case PPC_FAST_MFLR: gpr[d] = lr & register_mask; continue;
+                case PPC_FAST_MFCTR: gpr[d] = ctr & register_mask; continue;
+                case PPC_FAST_MTXER: xer = (uint32_t)gpr[d]; continue;
+                case PPC_FAST_MTLR: lr = gpr[d] & register_mask; continue;
+                case PPC_FAST_MTCTR: ctr = gpr[d] & register_mask; continue;
+                case PPC_FAST_LW: address = gpr[a] + insn->immediate; goto load_word;
+                case PPC_FAST_LWX: address = gpr[a] + gpr[b]; goto load_word;
+                case PPC_FAST_STW: {
+                    uint8_t *data = ppc_fast_data(&view, (gpr[a] + insn->immediate) & address_mask, 4u, 1);
+                    if (!data) goto stop_before_op;
+                    xxemul_integer_store(data, 4u, gpr[d], little);
+                    if (ppc_fast_code_written(code_low, code_high, data, 4u)) goto code_written;
+                    continue;
+                }
+                case PPC_FAST_LBZX: {
+                    const uint8_t *data = ppc_fast_data(&view, (gpr[a] + gpr[b]) & address_mask, 1u, 0);
+                    if (!data) goto stop_before_op;
+                    gpr[d] = *data;
+                    continue;
+                }
+                case PPC_FAST_STBX: {
+                    uint8_t *data = ppc_fast_data(&view, (gpr[a] + gpr[b]) & address_mask, 1u, 1);
+                    if (!data) goto stop_before_op;
+                    *data = (uint8_t)gpr[d];
+                    if (ppc_fast_code_written(code_low, code_high, data, 1u)) goto code_written;
+                    continue;
+                }
+                case PPC_FAST_LD: {
+                    const uint8_t *data = ppc_fast_data(&view, (gpr[a] + insn->immediate) & address_mask, 8u, 0);
+                    if (!data) goto stop_before_op;
+                    gpr[d] = xxemul_integer_load(data, 8u, little);
+                    continue;
+                }
+                case PPC_FAST_STD: {
+                    uint8_t *data = ppc_fast_data(&view, (gpr[a] + insn->immediate) & address_mask, 8u, 1);
+                    if (!data) goto stop_before_op;
+                    xxemul_integer_store(data, 8u, gpr[d], little);
+                    if (ppc_fast_code_written(code_low, code_high, data, 8u)) goto code_written;
+                    continue;
+                }
                 case PPC_FAST_LOAD_IMMEDIATE: address = gpr[a] + insn->immediate; goto plain_load;
                 case PPC_FAST_LOAD_INDEXED: address = gpr[a] + gpr[b]; goto plain_load;
                 case PPC_FAST_LOAD:
@@ -191,10 +276,9 @@ static uint64_t ppc_fast_run_integer(xxemul *e, uint64_t limit)
                         gpr[d] = value & register_mask;
                     } else {
                         xxemul_integer_store(data, size, gpr[d], order);
-                        if (xxemul_risc_block_written(start, 4u * count, data, size)) {
+                        if (ppc_fast_code_written(code_low, code_high, data, size)) {
                             if (flags & PPC_FAST_UPDATE) gpr[a] = effective;
-                            ++insn;
-                            goto next_op;
+                            goto code_written;
                         }
                     }
                     if (flags & PPC_FAST_UPDATE) gpr[a] = effective;
@@ -215,9 +299,12 @@ static uint64_t ppc_fast_run_integer(xxemul *e, uint64_t limit)
                     }
                     if (kind < PPC_FAST_FP_LOAD) {
                         const uint32_t word = (uint32_t)insn->immediate;
-                        const xxemul_status status = kind == PPC_FAST_FP ? ppc_fp_execute(e, word) :
-                                                     kind == PPC_FAST_VSX ? ppc_vsx_execute(e, word) : ppc_vsx_indexed(e, word);
+                        xxemul_status status;
+                        r->cr = ppc_fast_cr_pack(cr);
+                        status = kind == PPC_FAST_FP ? ppc_fp_execute(e, word) :
+                                 kind == PPC_FAST_VSX ? ppc_vsx_execute(e, word) : ppc_vsx_indexed(e, word);
                         if (status != XXEMUL_STATUS_OK) goto stop_before_op;
+                        ppc_fast_cr_unpack(cr, r->cr);
                     } else {
                         const unsigned flags = insn->flags, size = insn->size;
                         const int store = kind == PPC_FAST_FP_STORE, single = (flags & PPC_FAST_SINGLE) != 0;
@@ -236,10 +323,7 @@ static uint64_t ppc_fast_run_integer(xxemul *e, uint64_t limit)
                             xxemul_integer_store(data, size == 16u ? 8u : size, ppc_fp_store_vsr(vsr, single), little);
                             if (size == 16u) xxemul_integer_store(data + 8, 8, vsr[1], little);
                             if (flags & PPC_FAST_UPDATE) gpr[a] = effective;
-                            if (xxemul_risc_block_written(start, 4u * count, data, size)) {
-                                ++insn;
-                                goto next_op;
-                            }
+                            if (ppc_fast_code_written(code_low, code_high, data, size)) goto code_written;
                         } else {
                             value = xxemul_integer_load(data, size == 16u ? 8u : size, little);
                             if (size == 16u) {
@@ -261,6 +345,10 @@ static uint64_t ppc_fast_run_integer(xxemul *e, uint64_t limit)
                     done += retired;
                     if (done) {
                         r->pc = retired ? (pc + 4u * retired) & address_mask : pc;
+                        r->cr = ppc_fast_cr_pack(cr);
+                        r->xer = xer;
+                        r->lr = lr;
+                        r->ctr = ctr;
                         xxemul_linux_integer_end(e);
                     }
                     return done + ppc_fast_run_mixed(e, limit - done);
@@ -268,8 +356,17 @@ static uint64_t ppc_fast_run_integer(xxemul *e, uint64_t limit)
 #endif
             }
             gpr[d] = value & register_mask;
-            if (insn->flags & PPC_FAST_RECORD) compare(r, 0, gpr[d], 0, wide, 1);
+            if (insn->flags & PPC_FAST_RECORD) {
+                const uint64_t result = gpr[d] & address_mask;
+                cr[0] = (uint8_t)(2u + 2u * (unsigned)(result != 0) + 4u * (unsigned)(result >> carry_bit) + (xer >> 31u));
+            }
             continue;
+load_word: {
+            const uint8_t *data = ppc_fast_data(&view, address & address_mask, 4u, 0);
+            if (!data) goto stop_before_op;
+            gpr[d] = xxemul_integer_word(data, little);
+            continue;
+        }
 plain_load: {
             const unsigned size = insn->size;
             const uint8_t *data = ppc_fast_data(&view, address & address_mask, size, 0);
@@ -278,15 +375,20 @@ plain_load: {
             continue;
         }
 branch:
-            if (insn->flags & PPC_FAST_LINK) r->lr = (pc + 4u * count) & address_mask;
+            if (insn->flags & PPC_FAST_LINK) lr = (pc + 4u * count) & address_mask;
             done += count;
             value &= address_mask;
-            /* A store to the block takes next_op and revalidates the bytes.
-             * A back edge here can use the current decoding again. */
+            /* A store to checked code leaves the block at code_written. */
             if (value == pc && done < limit) goto execute_block;
             pc = value;
             goto enter_block;
         }
+        goto next_op;
+code_written:
+        ++insn;
+        generation = ppc_fast_generation(cache);
+        code_low = UINTPTR_MAX;
+        code_high = 0;
 next_op:
         done += (uint64_t)(insn - block->op);
         pc = (pc + 4u * (uint64_t)(insn - block->op)) & address_mask;
@@ -299,6 +401,10 @@ stop_before_op:
     }
     if (done) {
         r->pc = pc;
+        r->cr = ppc_fast_cr_pack(cr);
+        r->xer = xer;
+        r->lr = lr;
+        r->ctr = ctr;
         xxemul_linux_integer_end(e);
     }
     return done;

@@ -157,66 +157,122 @@ static int sse_packed(unsigned name, const uint8_t *a, const uint8_t *b, unsigne
     }
 }
 
-static double sse_square_root(double value)
+/* The bitwise moves share this decoder with the less common SSE operations. */
+static int sse_float_move(unsigned name, const uint8_t *a, const uint8_t *b, uint8_t *r)
 {
-    if (value < 0.0) { /* the invalid operation gives the negative quiet NaN */
-        const uint64_t bits = UINT64_C(0xfff8000000000000);
-        memcpy(&value, &bits, 8u);
-        return value;
-    }
-    return sqrt(value);
-}
-
-static void xxemul_x86_sse_sqrt(uint8_t *xmm, uint64_t bits, size_t width)
-{
-    if (width == 8u) {
-        double value;
-        memcpy(&value, &bits, sizeof(value));
-        value = sse_square_root(value);
-        memcpy(xmm, &value, sizeof(value));
-    } else {
-        float value;
-        memcpy(&value, &bits, sizeof(value));
-        value = (float)sse_square_root(value);
-        memcpy(xmm, &value, sizeof(value));
-    }
-}
-
-/* mode: 0 nearest even, 1 down, 2 up, 3 to zero. The host rounds to nearest. */
-static double sse_round(double value, unsigned mode)
-{
-    double r = mode == 1u ? floor(value) : mode == 2u ? ceil(value) : mode == 3u ? trunc(value) : nearbyint(value);
-    return r == 0.0 ? copysign(0.0, value) : r;
-}
-
-static int sse_float(unsigned name, const uint8_t *a, const uint8_t *b, uint8_t *r)
-{
-    unsigned i;
-    float x[4], y[4], f[4];
-    double dx[2], dy[2], d[2];
-    memcpy(x, a, 16u); memcpy(y, b, 16u); memcpy(f, a, 16u);
-    memcpy(dx, a, 16u); memcpy(dy, b, 16u); memcpy(d, a, 16u);
     switch (name) {
         case CDISASM_X86_NAME_UNPCKLPS: memcpy(r, a, 4u); memcpy(r + 4, b, 4u); memcpy(r + 8, a + 4, 4u); memcpy(r + 12, b + 4, 4u); return 1;
         case CDISASM_X86_NAME_UNPCKHPS: memcpy(r, a + 8, 4u); memcpy(r + 4, b + 8, 4u); memcpy(r + 8, a + 12, 4u); memcpy(r + 12, b + 12, 4u); return 1;
         case CDISASM_X86_NAME_UNPCKLPD: memcpy(r, a, 8u); memcpy(r + 8, b, 8u); return 1;
         case CDISASM_X86_NAME_UNPCKHPD: memcpy(r, a + 8, 8u); memcpy(r + 8, b + 8, 8u); return 1;
-        case CDISASM_X86_NAME_MOVSHDUP: for (i = 0; i < 4u; ++i) memcpy(r + i * 4u, b + (i | 1u) * 4u, 4u); return 1;
-        case CDISASM_X86_NAME_MOVSLDUP: for (i = 0; i < 4u; ++i) memcpy(r + i * 4u, b + (i & 2u) * 4u, 4u); return 1;
-        case CDISASM_X86_NAME_HADDPS: f[0] = x[0] + x[1]; f[1] = x[2] + x[3]; f[2] = y[0] + y[1]; f[3] = y[2] + y[3]; break;
-        case CDISASM_X86_NAME_HSUBPS: f[0] = x[0] - x[1]; f[1] = x[2] - x[3]; f[2] = y[0] - y[1]; f[3] = y[2] - y[3]; break;
-        case CDISASM_X86_NAME_ADDSUBPS: for (i = 0; i < 4u; ++i) f[i] = i & 1u ? x[i] + y[i] : x[i] - y[i]; break;
-        case CDISASM_X86_NAME_SQRTPS: for (i = 0; i < 4u; ++i) f[i] = (float)sse_square_root(y[i]); break;
-        case CDISASM_X86_NAME_RCPPS: for (i = 0; i < 4u; ++i) f[i] = 1.0f / y[i]; break; /* the processor gives 12 bits only */
-        case CDISASM_X86_NAME_RSQRTPS: for (i = 0; i < 4u; ++i) f[i] = (float)(1.0 / sse_square_root(y[i])); break;
-        case CDISASM_X86_NAME_HADDPD: d[0] = dx[0] + dx[1]; d[1] = dy[0] + dy[1]; memcpy(r, d, 16u); return 1;
-        case CDISASM_X86_NAME_HSUBPD: d[0] = dx[0] - dx[1]; d[1] = dy[0] - dy[1]; memcpy(r, d, 16u); return 1;
-        case CDISASM_X86_NAME_ADDSUBPD: d[0] = dx[0] - dy[0]; d[1] = dx[1] + dy[1]; memcpy(r, d, 16u); return 1;
-        case CDISASM_X86_NAME_SQRTPD: d[0] = sse_square_root(dy[0]); d[1] = sse_square_root(dy[1]); memcpy(r, d, 16u); return 1;
+        case CDISASM_X86_NAME_MOVSHDUP: for (unsigned i = 0; i < 4u; ++i) memcpy(r + i * 4u, b + (i | 1u) * 4u, 4u); return 1;
+        case CDISASM_X86_NAME_MOVSLDUP: for (unsigned i = 0; i < 4u; ++i) memcpy(r + i * 4u, b + (i & 2u) * 4u, 4u); return 1;
         default: return 0;
     }
-    memcpy(r, f, 16u);
-    return 1;
+}
+
+enum { SSE_FP_ARITHMETIC, SSE_FP_APPROX, SSE_FP_ROUND, SSE_FP_HORIZONTAL, SSE_FP_COMPARE };
+
+static xxemul_status sse_float_instruction(xxemul *e, const cdisasm_x86_instruction *insn, uint64_t next_ip, int *handled)
+{
+    const cdisasm_x86_operand *dest = &insn->opcode[0], *src;
+    unsigned form, operation = 0u, width = 4u, scalar = 0u, merge = 0u, immediate = 0u;
+    xxemul_status status;
+    uint8_t a[16], b[16], r[16];
+    *handled = 0;
+    if (dest->type != CDISASM_OPERAND_REGISTER || dest->reg < CDISASM_X86_REG_XMM0 || dest->reg > CDISASM_X86_REG_XMM15)
+        return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+
+    switch (insn->name_id) {
+        case CDISASM_X86_NAME_VCMPPD: width = 8u; /* fall through */
+        case CDISASM_X86_NAME_VCMPPS: form = SSE_FP_COMPARE; merge = immediate = 1u; break;
+        case CDISASM_X86_NAME_VCMPSD: width = 8u; /* fall through */
+        case CDISASM_X86_NAME_VCMPSS: form = SSE_FP_COMPARE; merge = scalar = immediate = 1u; break;
+        case CDISASM_X86_NAME_VSQRTSD: width = 8u; /* fall through */
+        case CDISASM_X86_NAME_VSQRTSS: merge = 1u; scalar = 1u; form = SSE_FP_ARITHMETIC; operation = SSE_SQRT; break;
+        case CDISASM_X86_NAME_SQRTSD: width = 8u; /* fall through */
+        case CDISASM_X86_NAME_SQRTSS: scalar = 1u; form = SSE_FP_ARITHMETIC; operation = SSE_SQRT; break;
+        case CDISASM_X86_NAME_SQRTPD: case CDISASM_X86_NAME_VSQRTPD: width = 8u; /* fall through */
+        case CDISASM_X86_NAME_SQRTPS: case CDISASM_X86_NAME_VSQRTPS: form = SSE_FP_ARITHMETIC; operation = SSE_SQRT; break;
+#define SSE_VEX_ARITH(ps, pd, op) \
+        case CDISASM_X86_NAME_##pd: width = 8u; /* fall through */ \
+        case CDISASM_X86_NAME_##ps: form = SSE_FP_ARITHMETIC; operation = XXEMUL_PACKED128_SCALAR_##op; merge = 1u; break
+        SSE_VEX_ARITH(VADDPS, VADDPD, ADD);
+        SSE_VEX_ARITH(VSUBPS, VSUBPD, SUB);
+        SSE_VEX_ARITH(VMULPS, VMULPD, MUL);
+        SSE_VEX_ARITH(VDIVPS, VDIVPD, DIV);
+        SSE_VEX_ARITH(VMINPS, VMINPD, MIN);
+        SSE_VEX_ARITH(VMAXPS, VMAXPD, MAX);
+#undef SSE_VEX_ARITH
+        case CDISASM_X86_NAME_VRCPSS: case CDISASM_X86_NAME_VRSQRTSS: merge = 1u; /* fall through */
+        case CDISASM_X86_NAME_RCPSS: case CDISASM_X86_NAME_RSQRTSS: scalar = 1u; /* fall through */
+        case CDISASM_X86_NAME_RCPPS: case CDISASM_X86_NAME_RSQRTPS: case CDISASM_X86_NAME_VRCPPS: case CDISASM_X86_NAME_VRSQRTPS:
+            form = SSE_FP_APPROX;
+            operation = insn->name_id == CDISASM_X86_NAME_RSQRTSS || insn->name_id == CDISASM_X86_NAME_RSQRTPS ||
+                        insn->name_id == CDISASM_X86_NAME_VRSQRTSS || insn->name_id == CDISASM_X86_NAME_VRSQRTPS;
+            break;
+        case CDISASM_X86_NAME_VROUNDSD: width = 8u; /* fall through */
+        case CDISASM_X86_NAME_VROUNDSS: merge = 1u; scalar = immediate = 1u; form = SSE_FP_ROUND; break;
+        case CDISASM_X86_NAME_ROUNDSD: width = 8u; /* fall through */
+        case CDISASM_X86_NAME_ROUNDSS: scalar = immediate = 1u; form = SSE_FP_ROUND; break;
+        case CDISASM_X86_NAME_ROUNDPD: case CDISASM_X86_NAME_VROUNDPD: width = 8u; /* fall through */
+        case CDISASM_X86_NAME_ROUNDPS: case CDISASM_X86_NAME_VROUNDPS: immediate = 1u; form = SSE_FP_ROUND; break;
+#define SSE_HORIZONTAL_CASE(ps, pd, vps, vpd, op) \
+        case CDISASM_X86_NAME_##vpd: width = 8u; /* fall through */ \
+        case CDISASM_X86_NAME_##vps: merge = 1u; operation = op; form = SSE_FP_HORIZONTAL; break; \
+        case CDISASM_X86_NAME_##pd: width = 8u; /* fall through */ \
+        case CDISASM_X86_NAME_##ps: operation = op; form = SSE_FP_HORIZONTAL; break
+        SSE_HORIZONTAL_CASE(ADDSUBPS, ADDSUBPD, VADDSUBPS, VADDSUBPD, SSE_ADDSUB);
+        SSE_HORIZONTAL_CASE(HADDPS, HADDPD, VHADDPS, VHADDPD, SSE_HADD);
+        SSE_HORIZONTAL_CASE(HSUBPS, HSUBPD, VHSUBPS, VHSUBPD, SSE_HSUB);
+#undef SSE_HORIZONTAL_CASE
+        case CDISASM_X86_NAME_VDPPD: width = 8u; /* fall through */
+        case CDISASM_X86_NAME_VDPPS: merge = 1u; operation = SSE_DOT; immediate = 1u; form = SSE_FP_HORIZONTAL; break;
+        case CDISASM_X86_NAME_DPPD: width = 8u; /* fall through */
+        case CDISASM_X86_NAME_DPPS: operation = SSE_DOT; immediate = 1u; form = SSE_FP_HORIZONTAL; break;
+        default: return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    }
+    *handled = 1;
+    if (insn->operand_count != 2u + merge + immediate) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    src = &insn->opcode[1u + merge];
+    unsigned imm = 0u;
+    if (immediate) {
+        const cdisasm_x86_operand *op = src + 1;
+        if (op->type != CDISASM_OPERAND_IMMEDIATE) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        imm = (unsigned)op->imm & 255u;
+    }
+    uint8_t *const xmm = e->x86.xmm[dest->reg - CDISASM_X86_REG_XMM0];
+    if (merge) {
+        status = xxemul_x86_read_xmm_operand(e, insn, &insn->opcode[1], next_ip, a);
+        if (status != XXEMUL_STATUS_OK) return status;
+    } else memcpy(a, xmm, sizeof(a));
+    if (scalar) {
+        uint64_t bits;
+        status = xxemul_x86_read_xmm_scalar(e, insn, src, next_ip, width, &bits);
+        if (status == XXEMUL_STATUS_OK) sse_write(b, width, bits);
+    } else status = xxemul_x86_read_xmm_operand(e, insn, src, next_ip, b);
+    if (status != XXEMUL_STATUS_OK) return status;
+
+    const unsigned lanes = scalar ? 1u : 16u / width;
+    memcpy(r, a, sizeof(r));
+    switch (form) {
+        case SSE_FP_ARITHMETIC: status = xxemul_x86_sse_arithmetic(e, operation, width, lanes, r, b); break;
+        case SSE_FP_COMPARE: status = xxemul_x86_xmm_compare(e, r, b, width, lanes, imm & 31u); break;
+        case SSE_FP_HORIZONTAL: status = sse_horizontal(e, operation, width, imm, a, b, r); break;
+        case SSE_FP_ROUND: {
+            unsigned flags = 0u;
+            for (unsigned i = 0u; i < lanes; ++i)
+                sse_write(r + i * width, width, sse_round_integral(e->x86_mxcsr, sse_read(b + i * width, width), width, imm, &flags));
+            status = xxemul_x86_sse_complete(e, flags);
+            break;
+        }
+        default:
+            for (unsigned i = 0u; i < lanes; ++i)
+                sse_write(r + i * width, width, sse_approximate((uint32_t)sse_read(b + i * width, width), (int)operation));
+            break;
+    }
+    if (status == XXEMUL_STATUS_OK) memcpy(xmm, r, 16u);
+    return status;
 }
 
 static xxemul_status xxemul_x86_sse_more(xxemul *e, const cdisasm_x86_instruction *insn, uint64_t next_ip)
@@ -293,35 +349,14 @@ static xxemul_status xxemul_x86_sse_more(xxemul *e, const cdisasm_x86_instructio
     }
     if (x == NULL && mm == 8u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
 
+    if (x != NULL) {
+        int handled;
+        status = sse_float_instruction(e, insn, next_ip, &handled);
+        if (handled) return status;
+    }
+
     /* One value into a register. */
     switch (name) {
-        case CDISASM_X86_NAME_SQRTSD:
-        case CDISASM_X86_NAME_SQRTSS:
-        case CDISASM_X86_NAME_RCPSS:
-        case CDISASM_X86_NAME_RSQRTSS:
-        case CDISASM_X86_NAME_ROUNDSD:
-        case CDISASM_X86_NAME_ROUNDSS: {
-            const unsigned mode = imm & 4u ? e->x86_mxcsr >> 13 & 3u : (unsigned)imm & 3u;
-            width = name == CDISASM_X86_NAME_SQRTSD || name == CDISASM_X86_NAME_ROUNDSD ? 8u : 4u;
-            if (x == NULL) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            status = xxemul_x86_read_xmm_scalar(e, insn, src, next_ip, width, &value);
-            if (status != XXEMUL_STATUS_OK) return status;
-            if (name == CDISASM_X86_NAME_SQRTSD || name == CDISASM_X86_NAME_SQRTSS) {
-                xxemul_x86_sse_sqrt(x, value, width);
-            } else if (width == 8u) {
-                double d;
-                memcpy(&d, &value, 8u);
-                d = sse_round(d, mode);
-                memcpy(x, &d, 8u);
-            } else {
-                float f;
-                memcpy(&f, &value, 4u);
-                f = name == CDISASM_X86_NAME_RCPSS ? 1.0f / f :
-                    name == CDISASM_X86_NAME_RSQRTSS ? (float)(1.0 / sse_square_root(f)) : (float)sse_round(f, mode);
-                memcpy(x, &f, 4u);
-            }
-            return XXEMUL_STATUS_OK;
-        }
         case CDISASM_X86_NAME_PINSRW:
         case CDISASM_X86_NAME_PINSRB:
         case CDISASM_X86_NAME_PINSRD:
@@ -391,7 +426,7 @@ static xxemul_status xxemul_x86_sse_more(xxemul *e, const cdisasm_x86_instructio
         width = 8u;
     }
     if (status != XXEMUL_STATUS_OK) return status;
-    if (!sse_packed(name, a, b, width, r) && (width == 8u || !sse_float(name, a, b, r))) {
+    if (!sse_packed(name, a, b, width, r) && (width == 8u || !sse_float_move(name, a, b, r))) {
         switch (name) {
             case CDISASM_X86_NAME_PALIGNR:
                 for (i = 0; i < width; ++i) {
@@ -422,23 +457,6 @@ static xxemul_status xxemul_x86_sse_more(xxemul *e, const cdisasm_x86_instructio
             case CDISASM_X86_NAME_BLENDVPD:
                 for (i = 0; i < 16u; ++i) r[i] = e->x86.xmm[0][i | 7u] & 0x80u ? b[i] : a[i];
                 break;
-            case CDISASM_X86_NAME_ROUNDPS:
-            case CDISASM_X86_NAME_ROUNDPD: {
-                const unsigned mode = imm & 4u ? e->x86_mxcsr >> 13 & 3u : (unsigned)imm & 3u;
-                for (i = 0; i < 4u && name == CDISASM_X86_NAME_ROUNDPS; ++i) {
-                    float f;
-                    memcpy(&f, b + i * 4u, 4u);
-                    f = (float)sse_round(f, mode);
-                    memcpy(r + i * 4u, &f, 4u);
-                }
-                for (i = 0; i < 2u && name == CDISASM_X86_NAME_ROUNDPD; ++i) {
-                    double d;
-                    memcpy(&d, b + i * 8u, 8u);
-                    d = sse_round(d, mode);
-                    memcpy(r + i * 8u, &d, 8u);
-                }
-                break;
-            }
             default: return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         }
     }

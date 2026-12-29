@@ -4,7 +4,14 @@
  * The same block executor for each system at both address widths. The host can fold
  * address truncation, stack widths and the choice of guest memory lookup. */
 
-static uint64_t XXEMUL_FLAT_LOOP(xxemul *emulator, XXEMUL_FLAT_VIEW *view, uint64_t limit)
+#define XXEMUL_FLAT_BODY_NAME_(name) name##_body
+#define XXEMUL_FLAT_BODY_NAME(name) XXEMUL_FLAT_BODY_NAME_(name)
+#define XXEMUL_FLAT_BODY XXEMUL_FLAT_BODY_NAME(XXEMUL_FLAT_LOOP)
+
+/* The call boundary keeps the compiler from moving arithmetic outside
+ * the host MXCSR scope. Block construction only reads cached decodes. */
+static XXEMUL_FAST_OUT_OF_LINE uint64_t XXEMUL_FLAT_BODY(xxemul *emulator, XXEMUL_FLAT_VIEW *view,
+                                                        uint64_t limit, int fast_sse)
 {
     const uint8_t width = XXEMUL_FLAT_WIDTH;
     const uint64_t address_mask = xxemul_mask_for_size(width);
@@ -12,8 +19,6 @@ static uint64_t XXEMUL_FLAT_LOOP(xxemul *emulator, XXEMUL_FLAT_VIEW *view, uint6
     uint64_t *const gpr = emulator->x86.gpr;
     uint64_t ip = emulator->x86.ip, done = 0u, repeated = 0u, code_low = 1u, code_high = 0u, code_base = 0u;
     xxemul_x86_block *const blocks = xxemul_x86_blocks(emulator);
-    /* No instruction in a flat block can change the MXCSR control bits. */
-    const int default_mxcsr = xxemul_x86_rounds_to_nearest(emulator);
     xxemul_x86_pending_flags pending;
     pending.kind = XXEMUL_PENDING_NONE;
 
@@ -52,7 +57,8 @@ static uint64_t XXEMUL_FLAT_LOOP(xxemul *emulator, XXEMUL_FLAT_VIEW *view, uint6
 #endif
         }
         here = code + (size_t)(ip - code_base);
-        if ((block->ip != ip || block->mode != emulator->mode || !block->complete || block->length > code_high - ip || !xxemul_x86_same_block(block, here)) &&
+        if ((block->ip != ip || block->mode != emulator->mode || !block->complete ||
+             block->length > code_high - ip || !xxemul_x86_same_block(block, here)) &&
             !xxemul_x86_build_block(emulator, block, ip, ip, here, code_high)) break;
         last = block->operation + (block->count < limit - done ? block->count : (size_t)(limit - done));
         next = (ip + block->length) & address_mask;
@@ -227,3 +233,24 @@ static uint64_t XXEMUL_FLAT_LOOP(xxemul *emulator, XXEMUL_FLAT_VIEW *view, uint6
     }
     return done;
 }
+
+static uint64_t XXEMUL_FLAT_LOOP(xxemul *emulator, XXEMUL_FLAT_VIEW *view, uint64_t limit)
+{
+#if defined(XXEMUL_PACKED128_SSE2)
+    if (xxemul_x86_sse_masked(emulator)) {
+        const unsigned saved = _mm_getcsr();
+        const unsigned control = sse_host_control(emulator->x86_mxcsr);
+        if (saved != control) _mm_setcsr(control);
+        const uint64_t done = XXEMUL_FLAT_BODY(emulator, view, limit, 1);
+        const unsigned retired_mxcsr = _mm_getcsr();
+        emulator->x86_mxcsr |= retired_mxcsr & SSE_FLAGS;
+        if (saved != retired_mxcsr) _mm_setcsr(saved);
+        return done;
+    }
+#endif
+    return XXEMUL_FLAT_BODY(emulator, view, limit, 0);
+}
+
+#undef XXEMUL_FLAT_BODY
+#undef XXEMUL_FLAT_BODY_NAME
+#undef XXEMUL_FLAT_BODY_NAME_

@@ -687,7 +687,7 @@ int atari_disk_sector(atari_disk *disk, unsigned track, unsigned side, unsigned 
 
 static void fdc_finish(xxemul_atari *at, uint64_t delay)
 {
-    at->h.fdc_event = at->h.clock + delay;
+    at->h.fdc_event = at->h.clock + delay / at->h.speed;
     at->h.fdc_status |= 1;
     schedule(at);
 }
@@ -902,7 +902,8 @@ static uint32_t color(uint16_t value)
  * owns every other pair of cycles, so the bus is free at multiples of four. */
 static uint64_t instruction_clock(const xxemul_atari *at)
 {
-    return atari_instruction_clock(at->h.clock, at->e->m68k_extra_cycles, at->e->m68k_lead_cycles, at->h.bus_words);
+    uint32_t part = at->h.clock_part;
+    return atari_processor_clock(at->h.clock, at->e->m68k_extra_cycles, at->e->m68k_lead_cycles, at->h.bus_words, at->h.speed, &part);
 }
 
 static uint32_t video_position(const xxemul_atari *at)
@@ -1088,7 +1089,7 @@ xxemul_status xxemul_atari_step(xxemul *e, xxemul_step_info *info)
         h->bus_words = 0;
         at->waiting = 0;
         status = xxemul_m68k_step(e, info);
-        h->clock = instruction_clock(at);
+        h->clock = atari_processor_clock(h->clock, e->m68k_extra_cycles, e->m68k_lead_cycles, h->bus_words, h->speed, &h->clock_part);
         if (h->next_event <= h->clock) run_events(at);
         if (at->waiting) { /* nothing happens before the next event; at most a frame passes */
             uint64_t limit = h->clock + ATARI_CLOCK / 50;
@@ -1356,10 +1357,11 @@ const uint8_t *xxemul_atari_code(xxemul *e, uint32_t address, size_t *available)
 void atari_reset(xxemul_atari *at)
 {
     atari_hardware *h = &at->h;
-    uint32_t ram = h->ram_size;
+    uint32_t ram = h->ram_size, speed = h->speed;
     uint8_t mono = h->mono;
     memset(h, 0, sizeof(*h));
     h->ram_size = ram;
+    h->speed = speed ? speed : 1u;
     h->mono = mono;
     h->resolution = mono ? 2 : 0;
     h->sync = 2;
@@ -1469,6 +1471,14 @@ xxemul_status xxemul_atari_publish_video(xxemul *e, xxemul_devices *devices)
     }
     frame.pixels = e->atari->frame;
     return xxemul_devices_publish_frame(devices, &frame);
+}
+
+xxemul_status xxemul_atari_set_speed(xxemul *e, unsigned times)
+{
+    if (!e || !e->atari || e->in_step || !times || times > 8u) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    e->atari->h.speed = times;
+    e->atari->h.clock_part = 0u;
+    return XXEMUL_STATUS_OK;
 }
 
 uint64_t xxemul_atari_clock(const xxemul *e)

@@ -16,10 +16,9 @@
     if ((address & 15u) != 0u) goto stopped; \
     data = XXEMUL_FLAT_DATA(emulator, view, address, 16u, allowed); \
     if (data == NULL) goto stopped
-/* See xxemul_x86_rounds_to_nearest(). The low six bits of MXCSR only record
- * past exceptions; they do not change how anything is computed. */
-#define XXEMUL_QX_DEFAULT_MXCSR() \
-    if (!default_mxcsr) goto stopped
+/* The slow instruction must handle any unmasked exception before writeback. */
+#define XXEMUL_QX_REQUIRE_MASKED() \
+    if (!fast_sse) goto stopped
 
 /* A scalar register move preserves its upper bytes. A memory load zeros
  * them. Read each register source before writing, including self-moves. */
@@ -40,7 +39,7 @@ case XXEMUL_FAST_QUICK_XMM_MOVE_16: {
     goto finished;
 }
 case XXEMUL_FAST_QUICK_XMM_MAXSS_CHAIN:
-    if (last - fast >= 8 && default_mxcsr) {
+    if (last - fast >= 8 && fast_sse) {
         address = xxemul_x86_quick_address(gpr, fast) & address_mask;
         if (address <= address_mask - 15u) data = XXEMUL_FLAT_DATA(emulator, view, address, 16u, 0x66u);
         if (data != NULL) {
@@ -63,7 +62,7 @@ case XXEMUL_FAST_QUICK_XMM_LOAD_4:
     memset(XXEMUL_QX_DEST + 8u, 0, 8u);
     if (fast->kind != XXEMUL_FAST_QUICK_XMM_LOAD_4 && fast + 1 != last) {
         ++fast;
-        XXEMUL_QX_DEFAULT_MXCSR();
+        XXEMUL_QX_REQUIRE_MASKED();
         xxemul_x86_xmm_maxss(XXEMUL_QX_DEST, XXEMUL_QX_SRC);
     }
     goto finished;
@@ -157,7 +156,7 @@ xmm_##name:
  * sources to the general interpreter to retain its operand priority. */
 #define XXEMUL_QX_ARITH(name, op, single, bytes, nan) \
     XXEMUL_QX_SOURCE(name, bytes) \
-    XXEMUL_QX_DEFAULT_MXCSR(); \
+    XXEMUL_QX_REQUIRE_MASKED(); \
     right = xxemul_x86_fast_load(data, bytes); \
     nan(right); \
     xxemul_packed128_scalar(XXEMUL_PACKED128_SCALAR_##op, single, XXEMUL_QX_DEST, right); \
@@ -177,38 +176,31 @@ XXEMUL_QX_ARITH(MAXSD, MAX, 0, 8u, XXEMUL_QX_NAN_NONE);
 XXEMUL_QX_ARITH(MINSD, MIN, 0, 8u, XXEMUL_QX_NAN_NONE);
 #undef XXEMUL_QX_ARITH
 XXEMUL_QX_SOURCE(MAXSS, 4u)
-    XXEMUL_QX_DEFAULT_MXCSR();
+    XXEMUL_QX_REQUIRE_MASKED();
     xxemul_x86_xmm_maxss(XXEMUL_QX_DEST, data);
     goto finished;
 #undef XXEMUL_QX_NAN_8
 #undef XXEMUL_QX_NAN_4
 #undef XXEMUL_QX_NAN_NONE
 
-/* The old register path copies into a native-order bit container. */
+#if defined(XXEMUL_PACKED128_SSE2)
 #define XXEMUL_QX_SQRT(name, bytes) \
-case XXEMUL_FAST_QUICK_XMM_##name##_MEM: \
-    XXEMUL_QX_LOAD(bytes); \
-    right = xxemul_x86_fast_load(data, bytes); \
-    goto xmm_##name; \
-case XXEMUL_FAST_QUICK_XMM_##name: \
-    right = 0u; \
-    memcpy(&right, XXEMUL_QX_SRC, bytes); \
-xmm_##name: \
-    XXEMUL_QX_DEFAULT_MXCSR(); \
-    xxemul_x86_sse_sqrt(XXEMUL_QX_DEST, right, bytes); \
+    XXEMUL_QX_SOURCE(name, bytes) \
+    XXEMUL_QX_REQUIRE_MASKED(); \
+    sse_native_sqrt(XXEMUL_QX_DEST, xxemul_x86_fast_load(data, bytes), bytes); \
     goto finished
 
 XXEMUL_QX_SQRT(SQRTSS, 4u);
 XXEMUL_QX_SQRT(SQRTSD, 8u);
 #undef XXEMUL_QX_SQRT
+#endif
 
 case XXEMUL_FAST_QUICK_XMM_UCOMISS_JCC:
     data = XXEMUL_QX_SRC;
     goto xmm_UCOMISS;
 XXEMUL_QX_SOURCE(UCOMISS, 4u)
-    XXEMUL_QX_DEFAULT_MXCSR();
-    result = xxemul_x86_quick_xmm_flags(xxemul_x86_fast_single(xxemul_x86_fast_load(XXEMUL_QX_DEST, 4u)),
-                                       xxemul_x86_fast_single(xxemul_x86_fast_load(data, 4u)));
+    XXEMUL_QX_REQUIRE_MASKED();
+    result = xxemul_x86_quick_comi(emulator, xxemul_x86_fast_load(XXEMUL_QX_DEST, 4u), xxemul_x86_fast_load(data, 4u), 4u, fast->address_size);
     pending.kind = XXEMUL_PENDING_NONE;
     emulator->x86.flags = (emulator->x86.flags & ~XXEMUL_X86_FAST_STATUS) | result;
     if (fast->kind == XXEMUL_FAST_QUICK_XMM_UCOMISS_JCC && fast + 1 != last) {
@@ -220,9 +212,8 @@ case XXEMUL_FAST_QUICK_XMM_UCOMISD_JCC:
     data = XXEMUL_QX_SRC;
     goto xmm_UCOMISD;
 XXEMUL_QX_SOURCE(UCOMISD, 8u)
-    XXEMUL_QX_DEFAULT_MXCSR();
-    result = xxemul_x86_quick_xmm_flags(xxemul_x86_fast_double(xxemul_x86_fast_load(XXEMUL_QX_DEST, 8u)),
-                                       xxemul_x86_fast_double(xxemul_x86_fast_load(data, 8u)));
+    XXEMUL_QX_REQUIRE_MASKED();
+    result = xxemul_x86_quick_comi(emulator, xxemul_x86_fast_load(XXEMUL_QX_DEST, 8u), xxemul_x86_fast_load(data, 8u), 8u, fast->address_size);
     pending.kind = XXEMUL_PENDING_NONE;
     emulator->x86.flags = (emulator->x86.flags & ~XXEMUL_X86_FAST_STATUS) | result;
     if (fast->kind == XXEMUL_FAST_QUICK_XMM_UCOMISD_JCC && fast + 1 != last) {
@@ -255,13 +246,13 @@ XXEMUL_QX_SOURCE(SHUFPS, 16u)
     goto finished;
 
 #if defined(XXEMUL_PACKED128_SSE2)
-#define XXEMUL_QX_PACKED_BINARY xxemul_packed128_binary
+#define XXEMUL_QX_PACKED_BINARY sse_native_packed
 #else
 #define XXEMUL_QX_PACKED_BINARY(operation, destination, source) xxemul_x86_xmm_packed_general(destination, source, operation)
 #endif
 #define XXEMUL_QX_PACKED(name) \
     XXEMUL_QX_SOURCE(name, 16u) \
-    XXEMUL_QX_DEFAULT_MXCSR(); \
+    XXEMUL_QX_REQUIRE_MASKED(); \
     XXEMUL_QX_PACKED_BINARY(XXEMUL_PACKED128_##name, XXEMUL_QX_DEST, data); \
     goto finished
 
@@ -344,7 +335,7 @@ case XXEMUL_FAST_QUICK_XMM_PACKED_REG:
     data = XXEMUL_QX_SRC;
 xmm_packed:
     if (xxemul_x86_xmm_packed_float(fast->address_size)) {
-        XXEMUL_QX_DEFAULT_MXCSR();
+        XXEMUL_QX_REQUIRE_MASKED();
     }
     xxemul_x86_xmm_packed_general(XXEMUL_QX_DEST, data, fast->address_size);
     goto finished;
@@ -404,7 +395,7 @@ case XXEMUL_FAST_QUICK_XMM_PEXTR:
 
 case XXEMUL_FAST_QUICK_XMM_OTHER:
     if (fast->destination_shift == XXEMUL_FAST_XMM_CONVERT || fast->destination_shift == XXEMUL_FAST_XMM_COMPARE) {
-        XXEMUL_QX_DEFAULT_MXCSR();
+        XXEMUL_QX_REQUIRE_MASKED();
     }
     if (fast->memory == XXEMUL_FAST_MEMORY_SOURCE) {
         XXEMUL_QX_LOAD(fast->source_size);
@@ -413,7 +404,7 @@ case XXEMUL_FAST_QUICK_XMM_OTHER:
     xxemul_x86_xmm_execute_extended(emulator, fast, data, fast->destination_shift);
     goto finished;
 
-#define XXEMUL_QX_CVTI(name, bytes, integer, fp, store) \
+#define XXEMUL_QX_CVTI(name, bytes, integer, target_bytes) \
 case XXEMUL_FAST_QUICK_XMM_##name##_MEM: \
     XXEMUL_QX_LOAD(bytes); \
     right = xxemul_x86_fast_load(data, bytes); \
@@ -421,41 +412,41 @@ case XXEMUL_FAST_QUICK_XMM_##name##_MEM: \
 case XXEMUL_FAST_QUICK_XMM_##name: \
     right = gpr[fast->source]; \
 xmm_##name: \
-    XXEMUL_QX_DEFAULT_MXCSR(); \
-    store(XXEMUL_QX_DEST, (fp)(integer)right); \
+    XXEMUL_QX_REQUIRE_MASKED(); \
+    xxemul_x86_quick_cvti(emulator, XXEMUL_QX_DEST, (integer)right, bytes, target_bytes); \
     goto finished
 
-XXEMUL_QX_CVTI(CVTI32SS, 4u, int32_t, float, xxemul_x86_fast_store_single);
-XXEMUL_QX_CVTI(CVTI64SS, 8u, int64_t, float, xxemul_x86_fast_store_single);
-XXEMUL_QX_CVTI(CVTI32SD, 4u, int32_t, double, xxemul_x86_fast_store_double);
-XXEMUL_QX_CVTI(CVTI64SD, 8u, int64_t, double, xxemul_x86_fast_store_double);
+XXEMUL_QX_CVTI(CVTI32SS, 4u, int32_t, 4u);
+XXEMUL_QX_CVTI(CVTI64SS, 8u, int64_t, 4u);
+XXEMUL_QX_CVTI(CVTI32SD, 4u, int32_t, 8u);
+XXEMUL_QX_CVTI(CVTI64SD, 8u, int64_t, 8u);
 #undef XXEMUL_QX_CVTI
 
-#define XXEMUL_QX_CVTT(name, source_bytes, target_bytes, fp) \
+#define XXEMUL_QX_CVTT(name, source_bytes, target_bytes) \
     XXEMUL_QX_SOURCE(name, source_bytes) \
-    XXEMUL_QX_DEFAULT_MXCSR(); \
+    XXEMUL_QX_REQUIRE_MASKED(); \
     right = xxemul_x86_fast_load(data, source_bytes); \
-    result = xxemul_x86_quick_xmm_truncate(emulator, (double)fp(right), target_bytes); \
+    result = xxemul_x86_quick_cvtt(emulator, right, source_bytes, target_bytes); \
     xxemul_x86_fast_set_register(&gpr[fast->destination], result, target_bytes, 0u, address_mask); \
     goto finished
 
-XXEMUL_QX_CVTT(CVTTSS32, 4u, 4u, xxemul_x86_fast_single);
-XXEMUL_QX_CVTT(CVTTSS64, 4u, 8u, xxemul_x86_fast_single);
-XXEMUL_QX_CVTT(CVTTSD32, 8u, 4u, xxemul_x86_fast_double);
-XXEMUL_QX_CVTT(CVTTSD64, 8u, 8u, xxemul_x86_fast_double);
+XXEMUL_QX_CVTT(CVTTSS32, 4u, 4u);
+XXEMUL_QX_CVTT(CVTTSS64, 4u, 8u);
+XXEMUL_QX_CVTT(CVTTSD32, 8u, 4u);
+XXEMUL_QX_CVTT(CVTTSD64, 8u, 8u);
 #undef XXEMUL_QX_CVTT
 
 XXEMUL_QX_SOURCE(CVTSS2SD, 4u)
-    XXEMUL_QX_DEFAULT_MXCSR();
-    xxemul_x86_fast_store_double(XXEMUL_QX_DEST, (double)xxemul_x86_fast_single(xxemul_x86_fast_load(data, 4u)));
+    XXEMUL_QX_REQUIRE_MASKED();
+    xxemul_x86_quick_cvtfp(emulator, XXEMUL_QX_DEST, xxemul_x86_fast_load(data, 4u), 4u);
     goto finished;
 XXEMUL_QX_SOURCE(CVTSD2SS, 8u)
-    XXEMUL_QX_DEFAULT_MXCSR();
-    xxemul_x86_fast_store_single(XXEMUL_QX_DEST, (float)xxemul_x86_fast_double(xxemul_x86_fast_load(data, 8u)));
+    XXEMUL_QX_REQUIRE_MASKED();
+    xxemul_x86_quick_cvtfp(emulator, XXEMUL_QX_DEST, xxemul_x86_fast_load(data, 8u), 8u);
     goto finished;
 
 #undef XXEMUL_QX_SOURCE
-#undef XXEMUL_QX_DEFAULT_MXCSR
+#undef XXEMUL_QX_REQUIRE_MASKED
 #undef XXEMUL_QX_ALIGNED_DATA
 #undef XXEMUL_QX_LOAD
 #undef XXEMUL_QX_DATA

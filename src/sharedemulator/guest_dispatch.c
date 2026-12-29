@@ -11,6 +11,7 @@
 #include "guest_backend.h"
 #include "guest_machine.h"
 #include "guest_mounts.h"
+#include <xxemul/xxemul_file.h>
 #ifdef CX_UNIVERSAL_HAS_CPM
 #include "com_kind.h"
 #endif
@@ -199,7 +200,7 @@ static const char *com_program(FILE *f)
 /* Returns a static format-name string, or NULL when unrecognised. */
 static const char *sniff_format(const char *path)
 {
-    FILE *f = fopen(path, "rb");
+    FILE *f = xxemul_fopen_utf8(path, "rb");
     if (!f) return NULL;
     uint8_t head[64];
     size_t got = fread(head, 1, sizeof(head), f);
@@ -346,6 +347,11 @@ guest_pace_kind guest_pace(const guest_machine *machine)
     return !strcmp(name, "win32") || !strcmp(name, "win16") ? GUEST_PACE_WINDOWS : GUEST_PACE_FULL;
 }
 
+int guest_has_sound(const guest_machine *machine)
+{
+    return machine->vt->audio_read != NULL;
+}
+
 void guest_close(guest_machine *machine)
 {
     if (!machine) return;
@@ -431,6 +437,16 @@ uint64_t guest_time_us(const guest_machine *machine)
     return machine->vt->time_us ? machine->vt->time_us((const guest_machine *)machine->backend) : 0u;
 }
 
+uint64_t guest_instructions_in(const guest_machine *machine, uint64_t pit_clocks)
+{
+    return machine->vt->instructions_in ? machine->vt->instructions_in((const guest_machine *)machine->backend, pit_clocks) : 0u;
+}
+
+int guest_set_speed(guest_machine *machine, size_t instructions_per_ms)
+{
+    return machine->vt->set_speed && machine->vt->set_speed((guest_machine *)machine->backend, instructions_per_ms);
+}
+
 int guest_insert_disk(guest_machine *machine, unsigned drive, const char *path)
 {
     return machine->vt->insert_disk && machine->vt->insert_disk((guest_machine *)machine->backend, drive, path);
@@ -450,6 +466,12 @@ void guest_audio_discard(guest_machine *machine)
 void guest_audio_idle(guest_machine *machine, size_t instructions)
 {
     if (machine->vt->audio_idle) machine->vt->audio_idle((guest_machine *)machine->backend, instructions);
+}
+
+xxemul_status guest_win16_set_interactive(guest_machine *machine, int sound)
+{
+    return machine->vt->win16_set_interactive ? machine->vt->win16_set_interactive((guest_machine *)machine->backend, sound)
+                                              : XXEMUL_STATUS_OK;
 }
 
 /* ---- machine save-state ---------------------------------------------------- */

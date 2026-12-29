@@ -166,7 +166,7 @@ static uint64_t tux_by_name(xxemul_linux_process *process, uint64_t directory, u
         if (i < LINUX_MAX_FILES) found->mode = tux_file_mode(process->files[i].data, process->files[i].size);
         else {
             uint8_t head[4];
-            xx_io_device *io = on_host ? xx_io_file_open(host, "rb") : NULL;
+            xx_io_device *io = on_host ? xxemul_host_file_open(host, "rb") : NULL;
             found->mode = 0100644u;
             if (io != NULL) {
                 if (xx_io_read(io, head, sizeof(head)) == (ssize_t)sizeof(head)) found->mode = tux_file_mode(head, sizeof(head));
@@ -700,6 +700,7 @@ static void tux_deliver(xxemul_linux_process *process, unsigned sig, uint64_t re
     freebsd_thread *self = freebsd_self(process);
     struct linux_sigaction *action = &process->sigaction_table[sig];
     const int wide = process->is_64, arm = e->arch == XXEMUL_ARCH_ARM, with_info = wide || (action->flags & 4u); /* SA_SIGINFO */
+    const int simd_fault = sig == 8u && code >= 3u && code <= 7u;
     const uint64_t handler = action->handler, flags = action->flags, sp = tux_stack_pointer(process);
     const uint64_t mask = self->mask_saved ? self->saved_mask : self->sigmask;
     const int alternate = (flags & 0x08000000u) && self->alt_size && (sp <= self->alt_stack || sp - self->alt_stack > self->alt_size); /* SA_ONSTACK */
@@ -755,9 +756,9 @@ static void tux_deliver(xxemul_linux_process *process, unsigned sig, uint64_t re
         linux_put_value(process, data, f.machine + 136u, e->x86.flags, 8);
         linux_put_value(process, data, f.machine + 144u, 0x33u, 2);
         linux_put_value(process, data, f.machine + 150u, 0x2bu, 2);
-        linux_put_value(process, data, f.machine + 152u, code == 0x10007u ? 0u : 4u, 8);
-        linux_put_value(process, data, f.machine + 160u, code == 0x10007u ? 0u : 14u, 8);
-        linux_put_value(process, data, f.machine + 176u, code == 0x10007u ? 0u : fault, 8);
+        linux_put_value(process, data, f.machine + 152u, code == 0x10007u || simd_fault ? 0u : 4u, 8);
+        linux_put_value(process, data, f.machine + 160u, simd_fault ? 19u : code == 0x10007u ? 0u : 14u, 8);
+        linux_put_value(process, data, f.machine + 176u, code == 0x10007u || simd_fault ? 0u : fault, 8);
         linux_put_value(process, data, f.machine + 184u, base + f.fpu, 8);
         (void)xxemul_get_x86_fxsave(e, data + f.fpu);
     } else {
@@ -771,8 +772,8 @@ static void tux_deliver(xxemul_linux_process *process, unsigned sig, uint64_t re
         } else linux_put_value(process, data, f.mask, mask >> 32, 4);
         for (i = 0; i < 4u; ++i) linux_put_value(process, data, f.machine + i * 4u, e->x86.segment[tux_segments32[i]], 4);
         for (i = 0; i < 8u; ++i) linux_put_value(process, data, f.machine + 16u + i * 4u, e->x86.gpr[tux_registers32[i]], 4);
-        linux_put_value(process, data, f.machine + 48u, code == 0x10007u ? 0u : 14u, 4);
-        linux_put_value(process, data, f.machine + 52u, code == 0x10007u ? 0u : 4u, 4);
+        linux_put_value(process, data, f.machine + 48u, simd_fault ? 19u : code == 0x10007u ? 0u : 14u, 4);
+        linux_put_value(process, data, f.machine + 52u, code == 0x10007u || simd_fault ? 0u : 4u, 4);
         linux_put_value(process, data, f.machine + 56u, resume, 4);
         linux_put_value(process, data, f.machine + 60u, e->x86.segment[XXEMUL_X86_CS], 4);
         linux_put_value(process, data, f.machine + 64u, e->x86.flags, 4);
@@ -780,7 +781,7 @@ static void tux_deliver(xxemul_linux_process *process, unsigned sig, uint64_t re
         linux_put_value(process, data, f.machine + 72u, e->x86.segment[XXEMUL_X86_SS], 4);
         linux_put_value(process, data, f.machine + 76u, base + f.fpu, 4);
         linux_put_value(process, data, f.machine + 80u, mask, 4);
-        linux_put_value(process, data, f.machine + 84u, code == 0x10007u ? 0u : fault, 4);
+        linux_put_value(process, data, f.machine + 84u, code == 0x10007u || simd_fault ? 0u : fault, 4);
         memcpy(data + f.code, with_info ? code_info : code_plain, 8u);
         (void)xxemul_get_x86_fxsave(e, data + f.fpu + 112u);
     }

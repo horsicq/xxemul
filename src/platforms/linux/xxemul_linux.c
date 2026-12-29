@@ -289,7 +289,7 @@ static uint8_t *linux_read_file(const char *path, size_t *size)
     xx_io_device *io;
     int64_t length;
     uint8_t *data;
-    io = xx_io_file_open(path, "rb");
+    io = xxemul_host_file_open(path, "rb");
     if (io == NULL) return NULL;
     length = xx_io_total_size(io);
     if (length < 0 || length > (int64_t)LINUX_MAX_FILE) {
@@ -498,7 +498,7 @@ static int linux_file_save(linux_file *file)
         return 1;
     }
     if (!file->dirty || file->host_path[0] == '\0') return 1;
-    io = xx_io_file_open(file->host_path, "wb");
+    io = xxemul_host_file_open(file->host_path, "wb");
     if (io == NULL) return 0;
     if (file->size && xx_io_write(io, file->data, file->size) != (ssize_t)file->size) {
         xx_io_close(io);
@@ -949,6 +949,11 @@ static xxemul_linux_process *linux_new_process(xxemul *emulator, const char *gue
         !linux_copy_string(process->workdir, sizeof(process->workdir), working_directory) ||
         (emulator->linux_root && !linux_copy_string(process->root, sizeof(process->root), emulator->linux_root)))
         goto failed;
+#if defined(_WIN32)
+    if (!xxemul_host_path_upgrade(process->workdir, sizeof(process->workdir)) ||
+        !xxemul_host_path_upgrade(process->root, sizeof(process->root)))
+        goto failed;
+#endif
     return process;
 failed:
     xxemul_linux_destroy(process);
@@ -1166,14 +1171,17 @@ xxemul_status xxemul_linux_mount_image(xxemul *emulator, const char *prefix, con
         return XXEMUL_STATUS_INVALID_ARGUMENT;
     process = emulator->linux_process;
     if (process->image || strlen(prefix) >= sizeof(process->image_prefix)) return XXEMUL_STATUS_INVALID_ARGUMENT;
-    device = xx_io_file_open(image_path, writable ? "r+b" : "rb");
+    device = xxemul_host_file_open(image_path, writable ? "r+b" : "rb");
     if (!device) return XXEMUL_STATUS_INVALID_ARGUMENT;
     image = xxemul_fat_open(device, writable);
     if (!image) { xx_io_close(device); return XXEMUL_STATUS_INVALID_ARGUMENT; }
     process->image = image;
     process->image_writable = writable;
     process->image_path[0] = '\0';
-    if (strlen(image_path) < sizeof(process->image_path)) memcpy(process->image_path, image_path, strlen(image_path) + 1u);
+    if (strlen(image_path) < sizeof(process->image_path)) {
+        memcpy(process->image_path, image_path, strlen(image_path) + 1u);
+        if (!xxemul_host_path_upgrade(process->image_path, sizeof(process->image_path))) process->image_path[0] = '\0';
+    }
     snprintf(process->image_prefix, sizeof(process->image_prefix), "%s", prefix);
     n = strlen(process->image_prefix);
     while (n > 1u && process->image_prefix[n - 1u] == '/') process->image_prefix[--n] = '\0';
@@ -1379,11 +1387,8 @@ static void linux_result(xxemul_linux_process *process, uint64_t result)
 static int linux_host_path(xxemul_linux_process *process, const char *guest, char *host, size_t capacity)
 {
     const char *name = guest;
-    const char separator =
-#if defined(_WIN32)
-        '\\';
-#else
-        '/';
+#if !defined(_WIN32)
+    const char separator = '/';
 #endif
     size_t root_size = strlen(process->workdir);
     size_t name_size;
@@ -1398,10 +1403,14 @@ static int linux_host_path(xxemul_linux_process *process, const char *guest, cha
     if (name_size == 0 || name_size > 255u || strstr(name, "..") != NULL || strchr(name, '/') != NULL || strchr(name, '\\') != NULL || strchr(name, ':') != NULL ||
         root_size + name_size + 2u > capacity)
         return 0;
+#if defined(_WIN32)
+    return xxemul_host_resolve(root_size ? process->workdir : ".", name, host, capacity, 1) == 0u;
+#else
     memcpy(host, process->workdir, root_size);
     if (root_size > 0 && host[root_size - 1u] != '\\' && host[root_size - 1u] != '/') host[root_size++] = separator;
     memcpy(host + root_size, name, name_size + 1u);
     return 1;
+#endif
 }
 
 /* If `guest` is at or under the mounted image prefix, return the image-relative
@@ -1541,7 +1550,11 @@ static uint64_t linux_open(xxemul_linux_process *process, const char *guest, uin
         return linux_open_failed(process, fd, xxemul_host_mounts_unix(&process->mounts, guest, &relative) ? LINUX_ENOENT : LINUX_EPERM);
     }
     if (process->family) freebsd_flush(process, file->host_path, 0); /* what was written so far */
+#if defined(_WIN32)
+    exists = xxemul_host_path_kind(file->host_path) == 1;
+#else
     exists = xx_io_file_exists_a(file->host_path);
+#endif
     if (!exists && (flags & 0x40u) == 0u) {
         return linux_open_failed(process, fd, LINUX_ENOENT);
     }
@@ -2078,6 +2091,8 @@ static void freebsd_deliver32(xxemul_linux_process *process, unsigned sig, uint6
     linux_guest_store(process, mctx + 72u, 4u, sp);           /* mc_esp */
     linux_guest_store(process, mctx + 76u, 4u, e->x86.segment[XXEMUL_X86_SS]);
     linux_guest_store(process, mctx + 80u, 4u, 640u);         /* mc_len */
+    linux_guest_store(process, mctx + 96u + 24u, 4u, e->x86_mxcsr);
+    linux_guest_store(process, mctx + 96u + 28u, 4u, 0xffffu);
     linux_guest_write(process, mctx + 96u + 160u, e->x86.xmm, 128u); /* in mc_fpstate, laid out as by FXSAVE */
     g[XXEMUL_X86_RSP] = sf;
     e->x86.ip = sf + 32u;
@@ -2097,6 +2112,7 @@ static uint64_t freebsd_sigreturn32(xxemul_linux_process *process, uint64_t ucp)
     e->x86.flags = FREEBSD_MC(68u);
     e->x86.gpr[XXEMUL_X86_RSP] = FREEBSD_MC(72u);
 #undef FREEBSD_MC
+    if (linux_guest_value(process, mctx + 96u + 24u, 4u, &v) && v <= 0xffffu) e->x86_mxcsr = (uint32_t)v;
     linux_guest_read(process, mctx + 96u + 160u, e->x86.xmm, 128u);
     if (linux_guest_value(process, ucp, 8u, &v)) process->threads[process->thread_current].sigmask = v;
     e->dos_context_transfer = 1u;
@@ -2259,6 +2275,8 @@ static void freebsd_deliver(xxemul_linux_process *process, unsigned sig, uint64_
     linux_guest_store(process, mctx + 184u, 8u, sp);           /* mc_rsp */
     linux_guest_store(process, mctx + 192u, 8u, 0x3bu);        /* mc_ss */
     linux_guest_store(process, mctx + 200u, 8u, 800u);         /* mc_len */
+    linux_guest_store(process, mctx + 224u + 24u, 4u, e->x86_mxcsr);
+    linux_guest_store(process, mctx + 224u + 28u, 4u, 0xffffu);
     linux_guest_write(process, mctx + 224u + 160u, e->x86.xmm, sizeof(e->x86.xmm)); /* in mc_fpstate, laid out as by FXSAVE */
     linux_guest_store(process, uc, 8u, returns);
     linux_guest_store(process, si, 4u, sig);
@@ -2509,7 +2527,7 @@ static int linux_host_size(xxemul_linux_process *process, const char *guest, uin
         return 1;
     }
     if (!linux_host_path(process, guest, path, sizeof(path))) return 0;
-    io = xx_io_file_open(path, "rb");
+    io = xxemul_host_file_open(path, "rb");
     if (io == NULL) return 0;
     length = xx_io_total_size(io);
     xx_io_close(io);
@@ -3632,6 +3650,7 @@ static uint64_t freebsd_rt_sigreturn(xxemul_linux_process *process, uint64_t ucp
     e->x86.flags      = FREEBSD_MC(176u);
     g[XXEMUL_X86_RSP] = FREEBSD_MC(184u);
 #undef FREEBSD_MC
+    if (linux_guest_value(process, mctx + 224u + 24u, 4u, &v) && v <= 0xffffu) e->x86_mxcsr = (uint32_t)v;
     linux_guest_read(process, mctx + 224u + 160u, e->x86.xmm, sizeof(e->x86.xmm));
     if (linux_guest_value(process, ucp, 8u, &v)) process->threads[process->thread_current].sigmask = v;
     e->dos_context_transfer = 1u;
@@ -3854,6 +3873,16 @@ void xxemul_linux_fpe(xxemul_linux_process *process, unsigned code)
 {
     xxemul *e = process->emulator;
     freebsd_deliver(process, 8u, e->x86.ip, code, e->x86.ip);
+}
+
+int xxemul_linux_sse_fpe(xxemul_linux_process *process, unsigned code)
+{
+    /* Both of these frames can restore an updated MXCSR on sigreturn. */
+    if ((!process->freebsd && !process->tux) || process->exited || process->sigaction_table[8].handler <= 1u) return 0;
+    freebsd_threads_begin(process);
+    if (freebsd_self(process)->in_signal || (freebsd_self(process)->sigmask >> 7u & 1u)) return 0;
+    xxemul_linux_fpe(process, code);
+    return process->emulator->dos_context_transfer != 0u;
 }
 
 xxemul_status xxemul_linux_dispatch(xxemul_linux_process *process)

@@ -242,7 +242,7 @@ void xxemul_bios_service_timer(xxemul *emulator)
 
 static void bios_advance_clocks(xxemul *emulator, uint32_t clocks)
 {
-    if (!emulator->dos_mode || emulator->region_address != 0u || emulator->region_size <= 0x470u) return;
+    if (!clocks || !emulator->dos_mode || emulator->region_address != 0u || emulator->region_size <= 0x470u) return;
     xxemul_pit0 *timer = &emulator->dos_pit0;
     /* The AdLib/OPL timers run off the same PIT clock, independent of PIT0. */
     xxemul_dos_opl_advance(emulator, clocks);
@@ -268,46 +268,58 @@ static void bios_advance_clocks(xxemul *emulator, uint32_t clocks)
     timer->clocks_left -= clocks;
 }
 
-void xxemul_bios_advance_clock(xxemul *emulator)
+static void bios_advance_instructions(xxemul *emulator, uint64_t instructions)
 {
-    bios_advance_clocks(emulator, xxemul_dos_clock_quantum(emulator));
+    const uint64_t parts = emulator->dos_clock_part + instructions * xxemul_dos_clock_step(emulator);
+    emulator->dos_clock_part = (uint32_t)parts & (XXEMUL_DOS_CLOCK_ONE - 1u);
+    emulator->dos_clock_total += parts >> 20;
+    bios_advance_clocks(emulator, (uint32_t)(parts >> 20));
 }
 
-static uint64_t quiet_steps(uint64_t limit, uint64_t position, uint64_t end, uint64_t step)
+void xxemul_bios_advance_clock(xxemul *emulator)
 {
-    const uint64_t steps = position < end ? (end - 1u - position) / step : 0u;
-    return steps < limit ? steps : limit;
+    bios_advance_instructions(emulator, 1u);
+}
+
+/* The clocks that can pass before a counter at position reaches its end. */
+static int quiet_clocks(uint64_t *clocks, uint64_t position, uint64_t end, uint64_t scale)
+{
+    if (position >= end) return 0;
+    const uint64_t left = (end - 1u - position) / scale;
+    if (left < *clocks) *clocks = left;
+    return 1;
 }
 
 uint64_t xxemul_dos_quiet_instructions(const xxemul *emulator, uint64_t limit)
 {
-    const uint64_t clocks = xxemul_dos_clock_quantum(emulator);
+    const uint64_t step = xxemul_dos_clock_step(emulator);
+    uint64_t clocks = UINT32_MAX, steps;
     const xxemul_dos_sb *sb = &emulator->dos_sb;
 
-    if (!clocks || emulator->region_address != 0u || emulator->region_size <= 0x470u) return 0u;
+    if (!step || emulator->region_address != 0u || emulator->region_size <= 0x470u) return 0u;
     if (limit > 4096u) limit = 4096u;
-    if (emulator->dos_pit0.clocks_left) limit = quiet_steps(limit, 0u, emulator->dos_pit0.clocks_left, clocks);
+    if (emulator->dos_pit0.clocks_left) (void)quiet_clocks(&clocks, 0u, emulator->dos_pit0.clocks_left, 1u);
     if (emulator->dos_cmos_init) {
         const uint8_t enabled = emulator->dos_cmos_ram[0x0bu];
         /* The once-per-second flags follow the host's time. */
         if ((enabled & 0x30u) || emulator->dos_rtc_last_sec < 0) return 0u;
         if (enabled & 0x40u) {
             const uint32_t period = xxemul_dos_rtc_period(emulator);
-            if (period) limit = quiet_steps(limit, emulator->dos_rtc_accum, period, clocks);
+            if (period && !quiet_clocks(&clocks, emulator->dos_rtc_accum, period, 1u)) return 0u;
         }
     }
     if (sb->enabled && sb->playing) {
-        limit = quiet_steps(limit, 0u, sb->clocks_left, clocks);
-        limit = quiet_steps(limit, sb->dma_fraction, xxemul_dos_sb_sample_time(sb), clocks * UINT64_C(1000000));
+        if (!quiet_clocks(&clocks, 0u, sb->clocks_left, 1u) ||
+            !quiet_clocks(&clocks, sb->dma_fraction, xxemul_dos_sb_sample_time(sb), UINT64_C(1000000))) return 0u;
     }
-    return limit;
+    steps = (((clocks + 1u) << 20) - 1u - emulator->dos_clock_part) / step;
+    return steps < limit ? steps : limit;
 }
 
 void xxemul_dos_advance_quiet(xxemul *emulator, uint64_t instructions)
 {
-    const uint32_t clocks = (uint32_t)instructions * xxemul_dos_clock_quantum(emulator);
-    if (emulator->audio || emulator->pc_speaker.reload) xxemul_dos_audio_advance(emulator, clocks);
-    bios_advance_clocks(emulator, clocks);
+    if (emulator->audio || emulator->pc_speaker.reload) xxemul_dos_audio_advance(emulator, (uint32_t)xxemul_dos_clocks(emulator, instructions));
+    bios_advance_instructions(emulator, instructions);
 }
 
 static uint16_t pit0_count(const xxemul_pit0 *timer)

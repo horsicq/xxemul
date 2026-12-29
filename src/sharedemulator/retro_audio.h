@@ -2,13 +2,15 @@
 #define CX_RETRO_AUDIO_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 typedef struct guest_machine guest_machine;
 typedef struct retro_audio retro_audio;
 
 retro_audio *retro_audio_create(void);
 /* Live DOS playback advances the guest to maintain queued audio. */
-size_t retro_audio_step_limit(retro_audio *audio, size_t requested);
+/* PIT clocks of sound that the device can take now; UINT64_MAX without a device. */
+uint64_t retro_audio_missing_clocks(retro_audio *audio);
 int retro_audio_needs_work(const retro_audio *audio);
 void retro_audio_pump(retro_audio *audio, guest_machine *guest, int guest_finished);
 /* Preserve the submitted and generated samples while the guest is paused. */

@@ -612,6 +612,15 @@ uint8_t xxemul_vga_status_in(xxemul *emulator)
 {
     static const uint8_t status_cycle[4] = {0u, 1u, 0u, 9u};
     xxemul_vga_reset_attribute_index(emulator);
+    if (emulator->dos_clock_step) {
+        /* The beam: lines in a picture, lines shown, the retrace, PIT clocks in a picture. */
+        static const uint16_t vga70[5] = {449u, 400u, 412u, 414u, 17025u}, vga60[5] = {525u, 480u, 490u, 492u, 19886u}, tv[5] = {262u, 200u, 224u, 240u, 19912u};
+        xxemul_machine_profile profile;
+        const uint16_t *beam = emulator->video_mode == 0x11u || emulator->video_mode == 0x12u ? vga60 : vga70;
+        if (xxemul_get_machine_profile(emulator, &profile) == XXEMUL_STATUS_OK && profile.video_adapter != XXEMUL_VIDEO_ADAPTER_VGA) beam = tv;
+        const uint32_t position = (uint32_t)(emulator->dos_clock_total % beam[4]) * beam[0], line = position / beam[4];
+        return (uint8_t)((line >= beam[1] || position % beam[4] >= beam[4] / 5u * 4u ? 1u : 0u) | (line >= beam[2] && line < beam[3] ? 8u : 0u));
+    }
     return status_cycle[emulator->dos_vga_retrace++ & 3u];
 }
 

@@ -1,13 +1,10 @@
 /* SPDX-License-Identifier: MIT */
 #include "retro_disasm.h"
+#include <xxemul/xxemul_file.h>
 
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
-
-#ifdef _WIN32
-#include <windows.h>
-#endif
 
 static int wide_addresses(xxemul *cpu)
 {
@@ -210,31 +207,13 @@ void retro_disasm_format(xxemul *cpu, const retro_disasm_line *line, char *buffe
     snprintf(buffer, size, "%0*" PRIX64 "%s  %-23s  %s", (int)address_digits(cpu), line->address, location, bytes, line->text);
 }
 
-static FILE *open_utf8(const char *path, const char *mode)
-{
-#ifdef _WIN32
-    wchar_t wide_mode[8];
-    int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
-    if (!length || strlen(mode) >= sizeof(wide_mode) / sizeof(wide_mode[0])) return NULL;
-    wchar_t *wide = malloc((size_t)length * sizeof(*wide));
-    if (!wide) return NULL;
-    FILE *file = NULL;
-    for (size_t i = 0; i <= strlen(mode); ++i) wide_mode[i] = (wchar_t)(unsigned char)mode[i];
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, length)) file = _wfopen(wide, wide_mode);
-    free(wide);
-    return file;
-#else
-    return fopen(path, mode);
-#endif
-}
-
 #ifdef CX_RETRO_GUEST_CPU
 int retro_disasm_write_view(guest_machine *guest, const char *title, const char *path)
 {
     retro_disasm_line lines[64];
     char text[RETRO_DISASM_LINE];
     xxemul *cpu = guest ? guest_cpu(guest) : NULL;
-    FILE *file = open_utf8(path, "wb");
+    FILE *file = xxemul_fopen_utf8(path, "wb");
     if (!file) return 0;
     int ok;
     if (!cpu) {
@@ -255,7 +234,7 @@ int retro_disasm_write_view(guest_machine *guest, const char *title, const char 
 int retro_disasm_write_view(guest_machine *guest, const char *title, const char *path)
 {
     (void)guest;
-    FILE *file = open_utf8(path, "wb");
+    FILE *file = xxemul_fopen_utf8(path, "wb");
     if (!file) return 0;
     int ok = fprintf(file, "; %s Disassembly view: not available for this guest backend\n", title) > 0;
     return fclose(file) == 0 && ok;
@@ -270,7 +249,7 @@ int retro_trace_open(retro_trace *trace, uint64_t limit, const char *path, char 
     trace->enabled = 1;
     trace->registers = getenv("RETRO_TRACE_REGS") != NULL;
     if (path) {
-        trace->file = open_utf8(path, "wb");
+        trace->file = xxemul_fopen_utf8(path, "wb");
         if (!trace->file) {
             snprintf(error, error_size, "cannot create trace file '%s'", path);
             trace->enabled = 0;

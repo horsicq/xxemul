@@ -225,9 +225,14 @@ static XXEMUL_FAST_OUT_OF_LINE int XXEMUL_FLAT_OTHER(xxemul *emulator, XXEMUL_FL
             break;
         default:
             if (fast->kind < XXEMUL_FAST_XMM_LOAD_ALL || fast->kind > XXEMUL_FAST_XMM_SQRT) goto stopped;
-            if ((fast->kind >= XXEMUL_FAST_XMM_SCALAR_SINGLE && !xxemul_x86_rounds_to_nearest(emulator)) ||
-                (fast->kind == XXEMUL_FAST_XMM_PACKED && xxemul_x86_xmm_packed_float(fast->address_size) &&
-                 !xxemul_x86_rounds_to_nearest(emulator))) goto stopped;
+            if (fast->kind >= XXEMUL_FAST_XMM_SCALAR_SINGLE ||
+                (fast->kind == XXEMUL_FAST_XMM_PACKED && xxemul_x86_xmm_packed_float(fast->address_size))) {
+#if defined(XXEMUL_PACKED128_SSE2)
+                if (!xxemul_x86_sse_masked(emulator)) goto stopped;
+#else
+                goto stopped;
+#endif
+            }
             if (data != NULL && (address & 15u) != 0u && xxemul_x86_fast_xmm_needs_alignment(fast)) goto stopped;
             if (fast->kind == XXEMUL_FAST_XMM_FLAGS_SINGLE || fast->kind == XXEMUL_FAST_XMM_FLAGS_DOUBLE) pending.kind = XXEMUL_PENDING_NONE;
             if (!xxemul_x86_fast_execute_xmm(emulator, fast, data, right, &result)) goto finished;
