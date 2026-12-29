@@ -81,7 +81,8 @@ private:
     uint8_t takeKey();
     void put(uint8_t byte) const;
 
-    std::vector<DirectoryFile> files() const;
+    /* The files of the active drive that match a name, which may have '?'. */
+    std::vector<DirectoryFile> files(const FileName &pattern) const;
     uint16_t fileCall(uint8_t function, uint16_t address);
     uint16_t findNext();
     uint16_t transferRecord(uint8_t function, const DirectoryFile &entry, Fcb &fcb);
@@ -118,6 +119,7 @@ private:
     uint32_t searchExtent_ = 0;
     size_t lineLength_ = 0;
     uint16_t dma_ = 0x80;
+    uint8_t filler_ = 0x1a; /* follows the last byte of a host file in its record; set by load */
     uint8_t user_ = 0;
     bool readOnly_ = false;
     bool exited_ = false;

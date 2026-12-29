@@ -8,9 +8,9 @@ static uint64_t XXEMUL_DOS_RUN_SEGMENT(xxemul *emulator, uint64_t limit, int *ag
     uint64_t *const gpr = emulator->x86.gpr;
     const uint64_t address_mask = UINT32_MAX; /* of a register */
     const uint64_t ip_mask = XXEMUL_DOS_REAL ? UINT16_MAX : xxemul_x86_address_mask(emulator);
-    const int real_mode = XXEMUL_DOS_REAL || (emulator->dos_cr0 & 1u) == 0u;
-    const int paging = !XXEMUL_DOS_REAL && (emulator->dos_cr0 & UINT32_C(0x80000000)) != 0u;
-    const int win16 = !XXEMUL_DOS_REAL && emulator->win16 != NULL;
+    const int real_mode = XXEMUL_DOS_REAL || (!XXEMUL_DOS_PROTECTED && (emulator->dos_cr0 & 1u) == 0u);
+    const int paging = !XXEMUL_DOS_REAL && !XXEMUL_DOS_PROTECTED && (emulator->dos_cr0 & UINT32_C(0x80000000)) != 0u;
+    const int win16 = !XXEMUL_DOS_REAL && !XXEMUL_DOS_PROTECTED && emulator->win16 != NULL;
     const uint8_t *code = NULL;
     xxemul_x86_dos_fast_view view;
     uint64_t ip = emulator->x86.ip, done = 0u, code_low = 1u, code_high = 0u, base, stack_mask, fallen = 0u, repeated = UINT64_MAX;
@@ -23,6 +23,11 @@ static uint64_t XXEMUL_DOS_RUN_SEGMENT(xxemul *emulator, uint64_t limit, int *ag
     uint64_t clocked = 0u;
     uint64_t retired_tsc = 0u;
     int bios_clock = 0;
+#endif
+#if XXEMUL_DOS_PROTECTED
+#define XXEMUL_LOAD_DATA_SEGMENT(index, selector) xxemul_x86_fast_dos_load_data_segment(emulator, &view, index, selector)
+#else
+#define XXEMUL_LOAD_DATA_SEGMENT(index, selector) xxemul_x86_load_dos_segment(emulator, index, selector)
 #endif
 
     if (emulator->x86_decode_cache == NULL || emulator->halted || emulator->memory_hook != NULL || emulator->step_trace >= 0 || !emulator->dos_mode ||
@@ -62,6 +67,9 @@ static uint64_t XXEMUL_DOS_RUN_SEGMENT(xxemul *emulator, uint64_t limit, int *ag
     view.a20 = (emulator->dos_port_92 & 2u) != 0u ? UINT32_MAX : ~UINT32_C(0x100000);
     view.planar = xxemul_vga_planar_active(emulator);
     view.paging = paging;
+#if XXEMUL_DOS_PROTECTED
+    view.seen_descriptors = 0u;
+#endif
     if (paging) {
         const int user = !real_mode && (emulator->x86.segment[XXEMUL_X86_CS] & 3u) == 3u;
         view.directory = emulator->dos_cr3 & UINT32_C(0xfffff000);
@@ -150,7 +158,11 @@ static uint64_t XXEMUL_DOS_RUN_SEGMENT(xxemul *emulator, uint64_t limit, int *ag
 #define XXEMUL_FAST_FLAGS_NOW() xxemul_x86_settle_flags(emulator, &pending)
 #define XXEMUL_FAST_CONDITION(code) xxemul_x86_pending_condition(emulator, &pending, code)
 #include "xxemul_x86_fast_dos_quick.inc"
+#if XXEMUL_DOS_PROTECTED
+#define XXEMUL_FAST_DOS_MEMORY_FLAGS
+#endif
 #include "xxemul_x86_fast_alu.inc"
+#undef XXEMUL_FAST_DOS_MEMORY_FLAGS
 #include "xxemul_x86_fast_dos_alu.inc"
 #if XXEMUL_ENABLE_MSDOS
 #include "xxemul_x86_fast_dos_x87.inc"
@@ -404,14 +416,16 @@ static uint64_t XXEMUL_DOS_RUN_SEGMENT(xxemul *emulator, uint64_t limit, int *ag
                 if (data == NULL) goto stopped;
                 result = xxemul_x86_fast_load(data, fast->stack_size);
                 /* A segment load that faults changes nothing. */
-                if (fast->kind == XXEMUL_FAST_POP_SEGMENT && xxemul_x86_load_dos_segment(emulator, fast->destination, (uint16_t)result) != XXEMUL_STATUS_OK) goto stopped;
+                if (fast->kind == XXEMUL_FAST_POP_SEGMENT && XXEMUL_LOAD_DATA_SEGMENT(fast->destination, (uint16_t)result) != XXEMUL_STATUS_OK) goto stopped;
                 gpr[XXEMUL_X86_RSP] = (address + fast->stack_size) & stack_mask;
                 if (fast->kind == XXEMUL_FAST_POP_SEGMENT) {
+#if !XXEMUL_DOS_PROTECTED
                     xxemul_x86_fast_dos_direct(emulator, &view, fast->destination);
-                    if (!real_mode) { /* the load may have marked a descriptor in the code */
+                    if (!real_mode) { /* a paged read can write an accessed bit in the code */
                         queued = last;
                         block_code = NULL;
                     }
+#endif
                     goto finished;
                 }
                 if (fast->kind == XXEMUL_FAST_POP) break;
@@ -420,20 +434,24 @@ static uint64_t XXEMUL_DOS_RUN_SEGMENT(xxemul *emulator, uint64_t limit, int *ag
                 next = result & ip_mask;
                 goto branched;
             case XXEMUL_FAST_LOAD_SEGMENT:
-                if (xxemul_x86_load_dos_segment(emulator, fast->destination, (uint16_t)right) != XXEMUL_STATUS_OK) goto stopped;
+                if (XXEMUL_LOAD_DATA_SEGMENT(fast->destination, (uint16_t)right) != XXEMUL_STATUS_OK) goto stopped;
+#if !XXEMUL_DOS_PROTECTED
                 xxemul_x86_fast_dos_direct(emulator, &view, fast->destination);
                 if (!real_mode) {
                     queued = last;
                     block_code = NULL;
                 }
+#endif
                 goto finished;
             case XXEMUL_FAST_LOAD_FAR:
-                if (xxemul_x86_load_dos_segment(emulator, fast->condition, (uint16_t)(right >> (size * 8u))) != XXEMUL_STATUS_OK) goto stopped;
+                if (XXEMUL_LOAD_DATA_SEGMENT(fast->condition, (uint16_t)(right >> (size * 8u))) != XXEMUL_STATUS_OK) goto stopped;
+#if !XXEMUL_DOS_PROTECTED
                 xxemul_x86_fast_dos_direct(emulator, &view, fast->condition);
                 if (!real_mode) {
                     queued = last;
                     block_code = NULL;
                 }
+#endif
                 result = right;
                 break;
             case XXEMUL_FAST_CALL_FAR:
@@ -442,26 +460,37 @@ static uint64_t XXEMUL_DOS_RUN_SEGMENT(xxemul *emulator, uint64_t limit, int *ag
                 const uint16_t selector = (uint16_t)(right >> bits);
                 if (fast->kind == XXEMUL_FAST_CALL_FAR) {
                     const uint64_t caller = (gpr[XXEMUL_X86_RSP] - fast->stack_size) & stack_mask;
+#if !XXEMUL_DOS_REAL
                     xxemul_x86_segment_cache cache;
                     uint64_t segment_saved, offset_saved;
+#endif
                     uint8_t *segment_slot;
                     address = (caller - fast->stack_size) & stack_mask;
                     segment_slot = xxemul_x86_fast_dos_data(emulator, &view, XXEMUL_X86_SS, caller, fast->stack_size, 1);
                     data = xxemul_x86_fast_dos_data(emulator, &view, XXEMUL_X86_SS, address, fast->stack_size, 1);
-                    if (segment_slot == NULL || data == NULL || xxemul_x86_fast_dos_remaps(emulator, &view, segment_slot, fast->stack_size, XXEMUL_X86_SS, address, fast->stack_size) ||
+                    if (segment_slot == NULL || data == NULL) goto stopped;
+#if !XXEMUL_DOS_REAL
+                    if ((paging && xxemul_x86_fast_dos_remaps(emulator, &view, segment_slot, fast->stack_size, XXEMUL_X86_SS, address, fast->stack_size)) ||
                         xxemul_x86_decode_dos_segment(emulator, XXEMUL_X86_CS, selector, emulator->dos_ldtr_selector, emulator->dos_ldtr_base, emulator->dos_ldtr_limit, &cache) !=
                             XXEMUL_STATUS_OK) goto stopped;
                     /* A gate or a task is not a code segment, so it ended above. */
                     segment_saved = xxemul_x86_fast_load(segment_slot, fast->stack_size);
                     offset_saved = xxemul_x86_fast_load(data, fast->stack_size);
+#endif
                     xxemul_x86_fast_store(segment_slot, emulator->x86.segment[XXEMUL_X86_CS], fast->stack_size);
                     xxemul_x86_fast_store(data, next, fast->stack_size);
+#if XXEMUL_DOS_REAL
+                    /* A real-mode segment load cannot fault, and its segment
+                     * cache is independent of the bytes the frame overwrote. */
+                    (void)xxemul_x86_load_dos_segment(emulator, XXEMUL_X86_CS, selector);
+#else
                     if (xxemul_x86_load_dos_segment(emulator, XXEMUL_X86_CS, selector) != XXEMUL_STATUS_OK) {
                         /* The pushes hit the descriptor itself. */
                         xxemul_x86_fast_store(data, offset_saved, fast->stack_size);
                         xxemul_x86_fast_store(segment_slot, segment_saved, fast->stack_size);
                         goto stopped;
                     }
+#endif
                     gpr[XXEMUL_X86_RSP] = address;
                 } else if (xxemul_x86_load_dos_segment(emulator, XXEMUL_X86_CS, selector) != XXEMUL_STATUS_OK) goto stopped;
                 fallen = next;
@@ -774,6 +803,7 @@ stopped:
 #undef XXEMUL_FAST_LOGIC_FLAGS
 #undef XXEMUL_FAST_FLAGS_NOW
 #undef XXEMUL_FAST_CONDITION
+#undef XXEMUL_LOAD_DATA_SEGMENT
     xxemul_x86_settle_flags(emulator, &pending);
     if (done != 0u) {
         /* What xxemul_step() leaves behind after a successful instruction. */

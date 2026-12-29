@@ -590,6 +590,40 @@ static void xxemul_x86_fuse_dos_stack(xxemul_x86_fast_operation *operation, unsi
     }
 }
 
+/* A byte can select a word from a table, then that word updates a memory
+ * accumulator while ADD/ADC advances a two-register position. */
+static void xxemul_x86_fuse_dos_accumulator(xxemul_x86_fast_operation *operation, unsigned count)
+{
+    for (unsigned index = 0u; index + 4u < count; ++index) {
+        xxemul_x86_fast_operation *load = &operation[index];
+        const xxemul_x86_fast_operation *word = load + 1u, *memory = load + 2u, *add = load + 3u, *adc = load + 4u;
+        if (load->kind == XXEMUL_FAST_QUICK_LOAD_1 && load->size == 1u && load->destination_shift == 0u &&
+            word->kind == XXEMUL_FAST_QUICK_LOAD_2 && word->size == 2u &&
+            memory->kind == XXEMUL_FAST_QUICK_ADD_TO_MEMORY && memory->size == 2u && memory->source_size == 2u &&
+            memory->source != XXEMUL_FAST_NO_REGISTER &&
+            add->kind == XXEMUL_FAST_QUICK_ADD && add->size == 4u && add->source_size == 4u &&
+            adc->kind == XXEMUL_FAST_QUICK_ADC && adc->size == 4u && adc->source_size == 4u &&
+            adc->source != XXEMUL_FAST_NO_REGISTER) {
+            load->kind = XXEMUL_FAST_QUICK_DOS_LOAD_LOAD_ADD_ADC;
+            index += 4u;
+        }
+    }
+}
+
+static void xxemul_x86_fuse_dos_memory_compare(xxemul_x86_fast_operation *operation, unsigned count)
+{
+    for (unsigned index = 1u; index < count; ++index) {
+        xxemul_x86_fast_operation *write = &operation[index - 1u];
+        const xxemul_x86_fast_operation *compare = &operation[index];
+        if ((write->kind == XXEMUL_FAST_INC || write->kind == XXEMUL_FAST_DEC) &&
+            write->memory == XXEMUL_FAST_MEMORY_DESTINATION && compare->kind == XXEMUL_FAST_QUICK_CMP_MEMORY_CONSTANT &&
+            write->size == compare->size && write->address_size == compare->address_size &&
+            write->base == compare->base && write->index == compare->index && write->scale == compare->scale &&
+            write->segment == compare->segment && write->displacement == compare->displacement)
+            write->condition = 1u;
+    }
+}
+
 /* Collect the instructions from ip on that the decode cache already holds. */
 static int xxemul_x86_build_block(const xxemul *emulator, xxemul_x86_block *block, uint64_t fetch_address, uint64_t ip, const uint8_t *code, uint64_t code_high)
 {
@@ -643,6 +677,10 @@ static int xxemul_x86_build_block(const xxemul *emulator, xxemul_x86_block *bloc
     else {
         xxemul_x86_fuse_dos_loop(block->operation, count, ip, xxemul_x86_address_mask(emulator));
         xxemul_x86_fuse_dos_stack(block->operation, count);
+        if ((emulator->dos_cr0 & UINT32_C(0x80000001)) == 1u && !emulator->win16 && !emulator->x86_segmented) {
+            xxemul_x86_fuse_dos_accumulator(block->operation, count);
+            xxemul_x86_fuse_dos_memory_compare(block->operation, count);
+        }
     }
     block->ip = ip;
     block->fetch_address = fetch_address;

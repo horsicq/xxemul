@@ -3,6 +3,46 @@
  *
  * Integer instructions whose fast cases need DOS segments or paging. */
 
+#if XXEMUL_DOS_PROTECTED
+case XXEMUL_FAST_ADC:
+case XXEMUL_FAST_SBB: {
+    const uint64_t carry = xxemul_x86_pending_carry(emulator, &pending);
+    const int subtract = fast->kind == XXEMUL_FAST_SBB;
+    right &= xxemul_x86_size_mask[size];
+    result = (subtract ? left - right - carry : left + right + carry) & xxemul_x86_size_mask[size];
+    XXEMUL_FAST_PENDING(subtract ? XXEMUL_PENDING_SBB : XXEMUL_PENDING_ADC, left, right, result, size);
+    break;
+}
+case XXEMUL_FAST_INC:
+case XXEMUL_FAST_DEC: {
+    const int increments = fast->kind == XXEMUL_FAST_INC;
+    result = (increments ? left + 1u : left - 1u) & xxemul_x86_size_mask[size];
+    if (fast->condition && data != NULL && queued != last && limit - done >= 2u) {
+        const xxemul_x86_fast_operation *compare = queued++;
+        /* The compare reads exactly the word just written. A store that
+         * could change the next instruction has already discarded queued. */
+        xxemul_x86_fast_store(data, result, size);
+        right = compare->immediate;
+        if (compare->condition) XXEMUL_FAST_LOGIC_FLAGS(result & right, size);
+        else XXEMUL_FAST_SUB_FLAGS(result, right, (result - right) & xxemul_x86_size_mask[size], size);
+        next = (next + compare->length) & ip_mask;
+        ++done;
+        if (queued != last && limit - done >= 2u &&
+            (queued->kind == XXEMUL_FAST_QUICK_JCC || queued->kind == XXEMUL_FAST_QUICK_SPIN_JCC)) {
+            const xxemul_x86_fast_operation *branch = queued++;
+            fallen = (next + branch->length) & ip_mask;
+            next = XXEMUL_FAST_CONDITION(branch->condition) ? branch->immediate & ip_mask : fallen;
+            ++done;
+            goto branched;
+        }
+        goto finished;
+    }
+    right = xxemul_x86_pending_carry(emulator, &pending);
+    XXEMUL_FAST_PENDING(increments ? XXEMUL_PENDING_INC : XXEMUL_PENDING_DEC, left, right, result, size);
+    break;
+}
+#endif
+
 case XXEMUL_FAST_POP_MEMORY: {
     const uint64_t sp = gpr[XXEMUL_X86_RSP] & stack_mask, advanced = (sp + fast->stack_size) & stack_mask;
     const uint8_t *stack = xxemul_x86_fast_dos_data(emulator, &view, XXEMUL_X86_SS, sp, fast->stack_size, 0);

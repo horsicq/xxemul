@@ -46,6 +46,45 @@ case XXEMUL_FAST_QUICK_LEA: DOS_QUICK_WRITE(DOS_QUICK_ADDRESS()); goto finished;
         goto finished;                                                                                                \
     } while (0)
 
+case XXEMUL_FAST_QUICK_DOS_LOAD_LOAD_ADD_ADC:
+#if XXEMUL_DOS_PROTECTED
+    if (limit - done >= 5u) {
+        const xxemul_x86_fast_operation *word = queued, *memory = queued + 1, *add = queued + 2, *adc = queued + 3;
+        const uint64_t saved_byte = gpr[fast->destination], saved_word = gpr[word->destination];
+        const uint8_t *low = xxemul_x86_fast_dos_data(emulator, &view, fast->segment, DOS_QUICK_ADDRESS(), 1u, 0);
+        if (low != NULL) {
+            const uint8_t *high;
+            const uint64_t byte_value = (saved_byte & ~UINT64_C(0xff)) | *low;
+            gpr[fast->destination] = byte_value;
+            address = xxemul_x86_quick_address(gpr, word) & xxemul_x86_size_mask[word->address_size];
+            high = xxemul_x86_fast_dos_data(emulator, &view, word->segment, address, 2u, 0);
+            if (high != NULL) {
+                uint8_t *target;
+                gpr[word->destination] = (gpr[word->destination] & ~UINT64_C(0xffff)) | xxemul_x86_fast_load(high, 2u);
+                address = xxemul_x86_quick_address(gpr, memory) & xxemul_x86_size_mask[memory->address_size];
+                target = xxemul_x86_fast_dos_data(emulator, &view, memory->segment, address, 2u, 1);
+                if (target != NULL && !xxemul_x86_block_holds(block, block_code, target)) {
+                    const uint64_t sum = (uint64_t)(uint32_t)gpr[add->destination] + (uint32_t)gpr[add->source];
+                    xxemul_x86_fast_store(target, xxemul_x86_fast_load(target, 2u) + (uint16_t)gpr[memory->source], 2u);
+                    gpr[add->destination] = (uint32_t)sum;
+                    left = (uint32_t)gpr[adc->destination];
+                    right = (uint32_t)gpr[adc->source];
+                    result = (uint32_t)(left + right + (sum >> 32u));
+                    XXEMUL_FAST_PENDING(XXEMUL_PENDING_ADC, left, right, result, 4u);
+                    gpr[adc->destination] = result;
+                    next = (next + word->length + memory->length + add->length + adc->length) & ip_mask;
+                    done += 4u;
+                    queued += 4u;
+                    goto finished;
+                }
+                gpr[word->destination] = saved_word;
+            }
+            gpr[fast->destination] = saved_byte;
+        }
+    }
+#endif
+    /* A short budget or an exceptional operand starts with the plain load. */
+    /* fall through */
 case XXEMUL_FAST_QUICK_LOAD_1: DOS_QUICK_LOAD(1u);
 case XXEMUL_FAST_QUICK_LOAD_2: DOS_QUICK_LOAD(2u);
 case XXEMUL_FAST_QUICK_LOAD_4: DOS_QUICK_LOAD(4u);

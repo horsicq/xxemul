@@ -166,7 +166,8 @@ enum {
     XXEMUL_FAST_QUICK_STORE_CONSTANT, XXEMUL_FAST_QUICK_OR_CONSTANT, XXEMUL_FAST_QUICK_XOR_CONSTANT, /* DOS only */
     XXEMUL_FAST_QUICK_LOOP, XXEMUL_FAST_QUICK_JCXZ, XXEMUL_FAST_QUICK_PUSH_CONSTANT, XXEMUL_FAST_QUICK_PUSH_SEGMENT,
     XXEMUL_FAST_QUICK_DELAY, XXEMUL_FAST_QUICK_SPIN_JCC, XXEMUL_FAST_QUICK_ADD_TO_MEMORY,
-    XXEMUL_FAST_QUICK_RCL_BYTE_ONE, XXEMUL_FAST_QUICK_DOS_PUSH_PAIR, XXEMUL_FAST_QUICK_DOS_POP_PAIR
+    XXEMUL_FAST_QUICK_RCL_BYTE_ONE, XXEMUL_FAST_QUICK_DOS_PUSH_PAIR, XXEMUL_FAST_QUICK_DOS_POP_PAIR,
+    XXEMUL_FAST_DOS_FISTP, XXEMUL_FAST_QUICK_DOS_LOAD_LOAD_ADD_ADC
 };
 
 #define XXEMUL_FAST_NO_REGISTER 0xffu
@@ -537,15 +538,30 @@ static void xxemul_x86_fast_translate(const xxemul *emulator, const cdisasm_x86_
             kind = XXEMUL_FAST_FXCH;
             valid = native_dos && instruction->operand_count == 1u && first->type == CDISASM_OPERAND_REGISTER &&
                     first->reg >= CDISASM_X86_REG_ST0 && first->reg <= CDISASM_X86_REG_ST7;
-            if (valid) fast.immediate = (uint64_t)(first->reg - CDISASM_X86_REG_ST0);
-            break;
-        case CDISASM_X86_NAME_FCOMPP: kind = XXEMUL_FAST_FCOMPP; valid = native_dos; break;
+            if (valid) fast.condition = (uint8_t)(first->reg - CDISASM_X86_REG_ST0);
+            goto dos_x87_origin;
+        case CDISASM_X86_NAME_FCOMPP:
+            kind = XXEMUL_FAST_FCOMPP;
+            valid = native_dos;
+            goto dos_x87_origin;
         case CDISASM_X86_NAME_FLD:
         case CDISASM_X86_NAME_FILD:
             kind = instruction->name_id == CDISASM_X86_NAME_FLD ? XXEMUL_FAST_FLD_QWORD : XXEMUL_FAST_FILD_DWORD;
             fast.size = kind == XXEMUL_FAST_FLD_QWORD ? 8u : 4u;
             valid = native_dos && instruction->operand_count == 1u && first->type == CDISASM_OPERAND_MEMORY && first->size == fast.size &&
                     xxemul_x86_fast_memory_operand(emulator, first, &fast);
+            goto dos_x87_origin;
+        case CDISASM_X86_NAME_FISTP:
+            kind = XXEMUL_FAST_DOS_FISTP;
+            fast.size = first->size;
+            valid = native_dos && instruction->operand_count == 1u && first->type == CDISASM_OPERAND_MEMORY &&
+                    (fast.size == 2u || fast.size == 4u || fast.size == 8u) && xxemul_x86_fast_memory_operand(emulator, first, &fast);
+        dos_x87_origin:
+            if (valid && instruction->encoding.prefix_size + 1u < instruction->opcode_size) {
+                const uint8_t *escape = code + instruction->encoding.prefix_size;
+                if (escape[0] >= 0xd8u && escape[0] <= 0xdfu) fast.immediate = xxemul_x87_instruction_opcode(escape);
+                else valid = 0;
+            } else valid = 0;
             break;
         case CDISASM_X86_NAME_BT:
             if (native_dos) {

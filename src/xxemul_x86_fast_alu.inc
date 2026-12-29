@@ -22,6 +22,7 @@ case XXEMUL_FAST_SUB:
 case XXEMUL_FAST_CMP:
     XXEMUL_FAST_SUB_FLAGS(left, right, (left - right) & xxemul_mask_for_size(size), size);
     goto finished;
+#if !defined(XXEMUL_FAST_DOS_MEMORY_FLAGS)
 case XXEMUL_FAST_ADC:
 case XXEMUL_FAST_SBB: {
     const uint64_t mask = xxemul_mask_for_size(size), sign = UINT64_C(1) << (size * 8u - 1u);
@@ -44,6 +45,7 @@ case XXEMUL_FAST_SBB: {
     xxemul_x86_set_szp_flags(emulator, result, size);
     break;
 }
+#endif
 case XXEMUL_FAST_AND:
     result = (left & right) & xxemul_mask_for_size(size);
     XXEMUL_FAST_LOGIC_FLAGS(result, size);
@@ -59,6 +61,7 @@ case XXEMUL_FAST_XOR:
 case XXEMUL_FAST_TEST:
     XXEMUL_FAST_LOGIC_FLAGS((left & right) & xxemul_mask_for_size(size), size);
     goto finished;
+#if !defined(XXEMUL_FAST_DOS_MEMORY_FLAGS)
 case XXEMUL_FAST_INC:
 case XXEMUL_FAST_DEC: {
     uint64_t carry;
@@ -74,6 +77,7 @@ case XXEMUL_FAST_DEC: {
     emulator->x86.flags = (emulator->x86.flags & ~XXEMUL_X86_FLAG_CF) | carry;
     break;
 }
+#endif
 case XXEMUL_FAST_NOT: result = ~left; break;
 case XXEMUL_FAST_NEG:
     result = (UINT64_C(0) - left) & xxemul_mask_for_size(size);

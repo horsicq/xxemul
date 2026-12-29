@@ -138,6 +138,10 @@ bool CpmMachine::load(const fs::path &program, const fs::path &drive, const std:
         fail("Cannot read CP/M program");
         return false;
     }
+    // Host files need not end on a record. CP/M text ends with 1Ah, but the Cowgol tokeniser takes only zeros
+    // after the text. Its own message tells it from other programs, also under another file name.
+    constexpr char cowgolTokeniser[] = "unparsable byte 0x";
+    filler_ = std::search(bytes.begin(), bytes.end(), cowgolTokeniser, cowgolTokeniser + sizeof cowgolTokeniser - 1) != bytes.end() ? 0 : 0x1a;
 
     xxemul_config config{};
     config.arch = XXEMUL_ARCH_Z80;
@@ -153,6 +157,12 @@ bool CpmMachine::load(const fs::path &program, const fs::path &drive, const std:
         fail(std::string("Cannot initialize CP/M CPU: ") + xxemul_status_string(status));
         return false;
     }
+
+    // CP/M 2.2 keeps its command processor in the 2 KiB below the BDOS, so a program does not find zeros there.
+    // The Pascal/Z optimizer pasopt.com reads such a byte and never ends if it is zero.
+    std::array<uint8_t, 0x800> commandProcessor;
+    commandProcessor.fill(0x7f); // LD A,A: a program that runs past its end still reaches the BDOS and ends.
+    write(static_cast<uint16_t>(layout_.bdos - commandProcessor.size()), commandProcessor.data(), commandProcessor.size());
 
     const auto warmBoot = jump(biosTable + 3);
     const auto bdosJump = jump(layout_.bdos);
@@ -210,6 +220,8 @@ bool CpmMachine::load(const fs::path &program, const fs::path &drive, const std:
     xxemul_z80_state registers{};
     xxemul_get_z80_state(cpu_.get(), &registers);
     registers.sp = stackTop;
+    constexpr std::array<uint8_t, 2> returnAddress{}; // The last RET of a program goes to the warm boot at 0000h.
+    write(stackTop, returnAddress.data(), returnAddress.size());
     xxemul_set_z80_state(cpu_.get(), &registers);
     return true;
 }
@@ -684,12 +696,13 @@ uint16_t CpmMachine::loginVector() const
     return static_cast<uint16_t>(vector);
 }
 
-std::vector<CpmMachine::DirectoryFile> CpmMachine::files() const
+std::vector<CpmMachine::DirectoryFile> CpmMachine::files(const FileName &pattern) const
 {
     std::vector<DirectoryFile> entries;
     if (user_ != 0) return entries;
     if (onImage()) {
-        for (const auto &name : imageNames()) entries.push_back({name, {}});
+        for (const auto &name : imageNames())
+            if (matches(pattern, name)) entries.push_back({name, {}});
         return entries;
     }
     std::error_code error;
@@ -698,7 +711,8 @@ std::vector<CpmMachine::DirectoryFile> CpmMachine::files() const
         const auto utf8 = path.filename().u8string();
         const std::string spelling(utf8.begin(), utf8.end());
         const auto name = parseName(spelling);
-        if (!validName(name, false) || !directFile(path, folder())) continue;
+        // The checks of directFile open the file, so other files are left out first.
+        if (!matches(pattern, name) || !validName(name, false) || !directFile(path, folder())) continue;
         auto normalized = spelling;
         for (auto &byte : normalized) byte = static_cast<char>(upper(static_cast<uint8_t>(byte)));
         if (formatName(name) == normalized) entries.push_back({name, path});
@@ -823,7 +837,7 @@ uint16_t CpmMachine::transferRecord(uint8_t function, const DirectoryFile &entry
             xx_io_close(device.release()) != 0) return 2;
     } else {
         if (offset >= bytes) return 1;
-        buffer.fill(0x1a);
+        buffer.fill(filler_);
         const auto count = std::min<int64_t>(bytes - offset, buffer.size());
         if (xx_io_read(device.get(), buffer.data(), static_cast<size_t>(count)) != count || !write(dma_, buffer.data(), buffer.size())) return fileError;
     }
@@ -856,14 +870,14 @@ uint16_t CpmMachine::fileCall(uint8_t function, uint16_t address)
         fcb[35] = static_cast<uint8_t>(record >> 16);
         return write(static_cast<uint16_t>(address + 33), fcb.data() + 33, 3) ? 0 : fileError;
     }
-    auto entries = files();
+    FileName everything;
+    everything.fill('?');
+    auto entries = files(wholeDirectory ? everything : name);
     if (function == 17) {
         search_.clear();
         searchPosition_ = 0;
         searchExtent_ = 0;
-        for (auto &entry : entries) {
-            if (wholeDirectory || matches(name, entry.name)) search_.push_back(std::move(entry));
-        }
+        search_ = std::move(entries);
         return findNext();
     }
     if (function == 19) {
@@ -871,14 +885,13 @@ uint16_t CpmMachine::fileCall(uint8_t function, uint16_t address)
         bool removed = false;
         for (const auto &entry : entries) {
             std::error_code error;
-            if (!matches(name, entry.name)) continue;
             if (onImage()) { if (xxemul_fat_unlink(image_.get(), formatName(entry.name).c_str()) == XXEMUL_FAT_OK) removed = true; }
             else if (directFile(entry.path, folder()) && fs::remove(entry.path, error)) removed = true;
         }
         return removed ? 0 : fileError;
     }
     if (user_ != 0) return fileError;
-    const auto entry = std::find_if(entries.begin(), entries.end(), [&](const auto &candidate) { return candidate.name == name; });
+    const auto entry = entries.begin(); // No wildcard from here on: the one file of this name, if any.
     if (function == 22) {
         if (readOnly_ || entry != entries.end()) return fileError;
         if (onImage()) {
@@ -894,10 +907,10 @@ uint16_t CpmMachine::fileCall(uint8_t function, uint16_t address)
     if (entry == entries.end() || (!onImage() && !directFile(entry->path, folder()))) return fileError;
     if (function == 16) return 0; // Every record is committed before the next BDOS call.
     if (function == 23) {
-        const auto target = nameAt(17);
-        if (readOnly_ || (fcb[16] && fcb[16] != activeDrive_ + 1u) || !validName(target, false)) return fileError;
+        const auto target = nameAt(17); // CP/M 2.2 ignores the drive byte of the new name.
+        if (readOnly_ || !validName(target, false)) return fileError;
         if (target == name) return 0;
-        if (std::any_of(entries.begin(), entries.end(), [&](const auto &file) { return file.name == target; })) return fileError;
+        if (!files(target).empty()) return fileError;
         if (onImage())
             return xxemul_fat_rename(image_.get(), formatName(name).c_str(), formatName(target).c_str()) == XXEMUL_FAT_OK ? 0 : fileError;
         const auto destination = folder() / formatName(target);
@@ -919,10 +932,10 @@ uint16_t CpmMachine::fileCall(uint8_t function, uint16_t address)
             fcb[35] = static_cast<uint8_t>(records >> 16);
             return write(static_cast<uint16_t>(address + 33), fcb.data() + 33, 3) ? 0 : fileError;
         }
+        fcb[14] = 0; // CP/M 2.2 opens in module 0; programs leave other values here.
         const auto start = sequentialRecord(fcb) & ~uint32_t{127};
         if (start && start >= records) return fileError;
         fcb[13] = 0;
-        fcb[14] &= 0x3f;
         std::fill(fcb.begin() + 16, fcb.begin() + 32, uint8_t{0});
         setSequentialRecord(fcb, start, records);
         return write(address, fcb.data(), 33) ? 0 : fileError;

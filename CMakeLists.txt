@@ -534,6 +534,8 @@ if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests AND _xxemul_full_p
         target_link_libraries(xxemul_dos_fast_path_tests PRIVATE xxemul::xxemul cdisasm::cdisasm xxfclib::xxfclib)
         add_test(NAME xxemul_dos_fast_path COMMAND xxemul_dos_fast_path_tests)
         set_tests_properties(xxemul_dos_fast_path PROPERTIES TIMEOUT 300)
+        add_test(NAME xxemul_dos_fast_descriptors COMMAND xxemul_dos_fast_path_tests descriptors)
+        set_tests_properties(xxemul_dos_fast_descriptors PROPERTIES TIMEOUT 300)
         if(XXEMUL_ENABLE_WIN16)
             add_executable(xxemul_win16_x87_records_tests tests/test_win16_x87_records.c)
             target_compile_features(xxemul_win16_x87_records_tests PRIVATE c_std_11)

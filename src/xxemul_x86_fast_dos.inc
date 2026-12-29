@@ -34,6 +34,8 @@ typedef struct xxemul_x86_dos_fast_view {
     const uint8_t *code_entry[2]; /* where the entries of the current page of code are, */
     uint32_t code_value[2];       /* and what they were */
     xxemul_x86_dos_direct_segment direct[XXEMUL_X86_SEGMENT_COUNT];
+    uint64_t data_descriptor[XXEMUL_X86_SEGMENT_COUNT];
+    unsigned seen_descriptors;
 } xxemul_x86_dos_fast_view;
 
 #define XXEMUL_X86_FAST_GRAPHICS_BASE UINT32_C(0xa0000)
@@ -66,6 +68,62 @@ static void xxemul_x86_fast_dos_direct(const xxemul *emulator, xxemul_x86_dos_fa
     direct->base = view->data + physical;
     direct->span = span;
 }
+
+#if XXEMUL_ENABLE_MSDOS
+/* An unpaged data-segment load reads the current descriptor even when the
+ * selector did not change. Reuse its decoded span only if the bytes match. */
+static xxemul_status xxemul_x86_fast_dos_load_data_segment(xxemul *emulator, xxemul_x86_dos_fast_view *view,
+                                                         uint8_t segment, uint16_t selector)
+{
+    const uint32_t index = selector & ~UINT32_C(7);
+    const unsigned seen = 1u << segment;
+    uint32_t base = emulator->dos_gdtr_base;
+    uint32_t limit = emulator->dos_gdtr_limit;
+    uint32_t linear, physical;
+    uint64_t bytes;
+    const uint8_t *descriptor;
+    xxemul_x86_segment_cache *cache;
+    uint8_t access;
+
+    if ((selector & 4u) != 0u) {
+        if (emulator->dos_ldtr_selector == 0u) return XXEMUL_STATUS_ADDRESS_FAULT;
+        base = emulator->dos_ldtr_base;
+        limit = emulator->dos_ldtr_limit;
+    }
+    if ((selector & ~3u) == 0u) goto other;
+    if (index + 7u > limit) return XXEMUL_STATUS_ADDRESS_FAULT;
+    linear = base + index;
+    physical = linear & view->a20;
+    if ((linear & 0xfffu) > 0xff8u || (uint64_t)physical + 8u > view->size ||
+        (view->planar && physical >= XXEMUL_X86_FAST_GRAPHICS_BASE && physical < XXEMUL_X86_FAST_GRAPHICS_END))
+        goto other;
+    descriptor = view->data + physical;
+    bytes = xxemul_x86_fast_load(descriptor, 8u);
+    if (selector == emulator->x86.segment[segment] && (view->seen_descriptors & seen) != 0u && view->data_descriptor[segment] == bytes)
+        return XXEMUL_STATUS_OK;
+    access = descriptor[5];
+    if ((access & 0x90u) != 0x90u || (access & 0x0au) == 8u) return XXEMUL_STATUS_ADDRESS_FAULT;
+
+    cache = &emulator->dos_segments[segment];
+    cache->base = xxemul_x86_dos_descriptor_base(descriptor);
+    cache->limit = xxemul_x86_dos_descriptor_limit(descriptor);
+    cache->access = access;
+    cache->flags = descriptor[6] >> 4u;
+    cache->valid = 1u;
+    emulator->x86.segment[segment] = selector;
+    emulator->dos_pending_segment_fault = 0u;
+    view->seen_descriptors |= seen;
+    view->data_descriptor[segment] = bytes;
+    xxemul_x86_fast_dos_direct(emulator, view, segment);
+    return XXEMUL_STATUS_OK;
+
+other:
+    if (xxemul_x86_load_dos_segment(emulator, segment, selector) != XXEMUL_STATUS_OK) return XXEMUL_STATUS_ADDRESS_FAULT;
+    view->seen_descriptors &= ~seen;
+    xxemul_x86_fast_dos_direct(emulator, view, segment);
+    return XXEMUL_STATUS_OK;
+}
+#endif
 
 /* The entries of a linear address when nothing about them has to change: they
  * are read for every access, as xxemul_x86_dos_translate() does, so a guest
@@ -342,20 +400,90 @@ static uint64_t xxemul_x86_fast_dos_bios_clock(xxemul *emulator, uint8_t *saved_
     emulator->dos_int21_frame = 0u;
     return flags;
 }
+
+/* With any exception unmasked, the step path records the instruction and
+ * operand addresses in the x87 environment. Only ordinary operands and
+ * successful stack changes are handled here. */
+static XXEMUL_FAST_OUT_OF_LINE int xxemul_x86_fast_dos_x87(xxemul *emulator, const xxemul_x86_dos_fast_view *view,
+                                                         const xxemul_x86_fast_operation *fast, uint64_t ip, uint8_t **written)
+{
+    const unsigned top = emulator->x87_top;
+    const int track = (emulator->x87_control & 0x003fu) != 0x003fu;
+    uint64_t offset = 0u;
+    int memory = 0;
+
+    if (emulator->dos_no_8087 || (track && xxemul_x87_pending_exception(emulator))) return 0;
+    if (fast->kind == XXEMUL_FAST_FXCH) {
+        const unsigned other = (top + fast->condition) & 7u;
+        if (xxemul_x87_tag(emulator, top) >= 2u || xxemul_x87_tag(emulator, other) >= 2u) return 0;
+        xxemul_x87_exchange(emulator, fast->condition);
+    } else if (fast->kind == XXEMUL_FAST_FCOMPP) {
+        xxemul_x87_finite right;
+        if (!xxemul_x87_get_finite(emulator, (top + 1u) & 7u, &right) || !xxemul_x87_compare_finite(emulator, right, 2u)) {
+            if (track) return 0;
+            (void)xxemul_x87_compare_registers(emulator, 1u, 1, 2u, NULL);
+        }
+    } else {
+        uint8_t *data;
+        const int writing = fast->kind == XXEMUL_FAST_DOS_FISTP;
+        if (emulator->x86_segmented) return 0;
+        offset = xxemul_x86_quick_address(emulator->x86.gpr, fast) & xxemul_mask_for_size(fast->address_size);
+        data = xxemul_x86_fast_dos_data(emulator, view, fast->segment, offset, fast->size, writing);
+        if (data == NULL) return 0;
+        memory = 1;
+        if (writing) {
+            uint64_t bits;
+            uint16_t status = emulator->x87_status;
+            xxemul_x87_finite value;
+            if (!xxemul_x87_integer_store(emulator, fast->size, 0, &bits, &status) &&
+                (!xxemul_x87_get_finite(emulator, top, &value) ||
+                 !xxemul_x87_store_raw_integer(emulator, fast->size, 0, &bits, &status) || (status & XXEMUL_X87_IE))) return 0;
+            xxemul_x86_fast_store(data, bits, fast->size);
+            xxemul_x87_finish_ieee_store(emulator, status, 1);
+            *written = data;
+        } else {
+            const uint64_t bits = xxemul_x86_fast_load(data, fast->size);
+            xxemul_x87_finite value;
+            if (fast->kind == XXEMUL_FAST_FILD_DWORD) value = xxemul_x87_from_integer(bits, fast->size);
+            else if (!xxemul_x87_from_ieee(bits, fast->size, &value)) return 0;
+            if (!xxemul_x87_push_finite(emulator, value)) return 0;
+            emulator->x87_status &= 0xfdffu;
+        }
+    }
+    if (track) {
+        xxemul_x87_retire_register(emulator, ip, (uint16_t)fast->immediate);
+        if (memory) xxemul_x87_retire_memory(emulator, offset, fast->segment);
+    }
+    return 1;
+}
 #endif
 
+#define XXEMUL_DOS_PROTECTED 0
 #define XXEMUL_DOS_REAL 0
 #define XXEMUL_DOS_RUN_SEGMENT xxemul_x86_run_dos_segment
 #include "xxemul_x86_fast_dos_loop.inc"
 #undef XXEMUL_DOS_RUN_SEGMENT
 #undef XXEMUL_DOS_REAL
+#undef XXEMUL_DOS_PROTECTED
 
 #if XXEMUL_ENABLE_MSDOS
+#define XXEMUL_DOS_PROTECTED 0
 #define XXEMUL_DOS_REAL 1
 #define XXEMUL_DOS_RUN_SEGMENT xxemul_x86_run_dos_real
 #include "xxemul_x86_fast_dos_loop.inc"
 #undef XXEMUL_DOS_RUN_SEGMENT
 #undef XXEMUL_DOS_REAL
+#undef XXEMUL_DOS_PROTECTED
+
+/* Ordinary DOS protected-mode code keeps its current mode and paging state
+ * until a transfer or an instruction handled by the step path. */
+#define XXEMUL_DOS_PROTECTED 1
+#define XXEMUL_DOS_REAL 0
+#define XXEMUL_DOS_RUN_SEGMENT xxemul_x86_run_dos_protected
+#include "xxemul_x86_fast_dos_loop.inc"
+#undef XXEMUL_DOS_RUN_SEGMENT
+#undef XXEMUL_DOS_REAL
+#undef XXEMUL_DOS_PROTECTED
 #endif
 
 uint64_t xxemul_x86_run_fast_dos(xxemul *emulator, uint64_t limit)
@@ -370,6 +498,8 @@ uint64_t xxemul_x86_run_fast_dos(xxemul *emulator, uint64_t limit)
             emulator->win16 == NULL && emulator->x86.segment[XXEMUL_X86_CS] != XXEMUL_DOS_ROM_SEGMENT &&
             (!emulator->dos_segments[XXEMUL_X86_SS].valid || (emulator->dos_segments[XXEMUL_X86_SS].flags & 4u) == 0u))
             done += xxemul_x86_run_dos_real(emulator, limit - done, &again);
+        else if ((emulator->dos_cr0 & UINT32_C(0x80000001)) == 1u && emulator->win16 == NULL && !emulator->x86_segmented)
+            done += xxemul_x86_run_dos_protected(emulator, limit - done, &again);
         else
 #endif
             done += xxemul_x86_run_dos_segment(emulator, limit - done, &again);
