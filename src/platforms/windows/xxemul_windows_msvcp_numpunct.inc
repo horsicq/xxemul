@@ -17,8 +17,7 @@ static int win_stream_numpunct_facet(xxemul_windows *process, const win_api *api
     const uint64_t data = classic - WIN_LOC_CLASSIC_IMP;
     if (!win_locale_lookup_facet(process, data, impl, element == 2u ? WIN_LOC_ID_WNUMPUNCT : WIN_LOC_ID_NUMPUNCT,
                                  facet)) return 0;
-    if (*facet == data + (element == 2u ? WIN_LOC_WNUM_PUNCT : WIN_LOC_NUM_PUNCT) ||
-        *facet == data + (element == 2u ? WIN_LOC_NAMED_WNUM_PUNCT : WIN_LOC_NAMED_NUM_PUNCT))
+    if (*facet == data + (element == 2u ? WIN_LOC_WNUM_PUNCT : WIN_LOC_NUM_PUNCT))
         *facet = 0u;
     return 1;
 }

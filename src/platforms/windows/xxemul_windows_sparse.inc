@@ -297,7 +297,6 @@ static int win_sparse_api(xxemul_windows *p, win_sparse *s, const char *name, co
     int query = win_equal(name, "VirtualQuery"), release = win_equal(name, "VirtualFree") && (uint32_t)arg[2] == 0x8000u;
     uint64_t offset = arg[0] - s->base, size = query || release ? 1u : arg[1];
     size_t first, last, i;
-    uint32_t error = 87u;
     if (s->flat && win_equal(name, "VirtualFree")) {
         p->last_error = 87u; /* A mapped image is released by FreeLibrary only. */
         return 1;
@@ -347,8 +346,8 @@ static int win_sparse_api(xxemul_windows *p, win_sparse *s, const char *name, co
     }
     if (win_equal(name, "VirtualProtect")) {
         uint32_t old;
-        if (!win_memory_protect_valid((uint32_t)arg[2], &error)) {
-            p->last_error = error;
+        if (!win_memory_protect_valid((uint32_t)arg[2], s->flat ? 0x1000000u : 0x20000u, s->initial_protect)) {
+            p->last_error = 87u;
             return 1;
         }
         for (i = first; i < last; ++i) {

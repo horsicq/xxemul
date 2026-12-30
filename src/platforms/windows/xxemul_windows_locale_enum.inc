@@ -50,11 +50,12 @@ static const uint32_t win_locale_enum_modern[] = {
 static uint32_t win_locale_enum_next(const xxemul_windows *process, win_locale_enum_frame *frame)
 {
     if (frame->extended) {
-        /* Only the two supported format locales are advertised by name. */
-        while (frame->cursor < 2u) {
-            uint32_t lcid = frame->cursor++ == 0u ? WIN_NLS_ENGLISH : WIN_NLS_INVARIANT;
+        /* Advertise the supported format locales by name. */
+        while (frame->cursor < 3u) {
+            uint32_t idx = frame->cursor++;
+            uint32_t lcid = idx == 0u ? WIN_NLS_ENGLISH : idx == 1u ? WIN_NLS_GERMAN : WIN_NLS_INVARIANT;
             if ((frame->flags & 15u) && !(frame->flags & 1u)) continue;
-            uint32_t kind = lcid == WIN_NLS_ENGLISH ? 0x20u : 0x10u;
+            uint32_t kind = lcid == WIN_NLS_INVARIANT ? 0x10u : 0x20u;
             if (!(frame->flags & 0x30u) || (frame->flags & kind)) return lcid;
         }
         return 0u;
@@ -98,11 +99,11 @@ static xxemul_status win_locale_enum_invoke(xxemul_windows *process, const win_l
     const int arm = emulator->arch == XXEMUL_ARCH_ARM;
     const uint64_t text = frame->call_sp + (!arm && width == 8u ? 48u : frame->extended ? 16u : 8u);
     char lcid[9];
-    if (frame->extended) (void)win_copy(lcid, sizeof(lcid), value == WIN_NLS_ENGLISH ? "en-US" : "");
+    if (frame->extended) (void)win_copy(lcid, sizeof(lcid), value == WIN_NLS_ENGLISH ? "en-US" : value == WIN_NLS_GERMAN ? "de-DE" : "");
     else (void)snprintf(lcid, sizeof(lcid), "%08lx", (unsigned long)value);
     if (!(frame->wide ? win_write_wide(process, text, lcid, sizeof(lcid)) : win_write(process, text, lcid, sizeof(lcid))))
         return XXEMUL_STATUS_ADDRESS_FAULT;
-    uint64_t params[] = {text, value == WIN_NLS_ENGLISH ? 0x21u : 0x11u, frame->parameter};
+    uint64_t params[] = {text, value == WIN_NLS_INVARIANT ? 0x11u : 0x21u, frame->parameter};
     if (arm) return win_arm_invoke(process, frame->call_sp, frame->callback, WIN_LOCALE_ENUM_RETURN_OFFSET, params, frame->extended ? 3u : 1u);
     if (!xxemul_windows_memory_access(process, frame->callback, 1u, 8u, 1) ||
         !win_store(process, frame->call_sp, width, process->runtime_base + WIN_LOCALE_ENUM_RETURN_OFFSET) ||
@@ -163,7 +164,9 @@ static int win_locale_enum_api(xxemul_windows *process, const win_api *api, cons
 {
     const int extended = win_equal(api->name, "EnumSystemLocalesEx");
     const int wide = extended || win_equal(api->name, "EnumSystemLocalesW");
-    if (!win_equal(api->module, "kernel32.dll") || (!wide && !win_equal(api->name, "EnumSystemLocalesA"))) return 0;
+    if ((!win_equal(api->module, "kernel32.dll") && !win_equal(api->module, "kernelbase.dll") &&
+         !win_equal(api->module, "api-ms-win-core-localization-l1-2-1.dll")) ||
+        (!wide && !win_equal(api->name, "EnumSystemLocalesA"))) return 0;
     xxemul *emulator = process->emulator;
     const int arm = emulator->arch == XXEMUL_ARCH_ARM;
     const uint64_t ip = arm ? emulator->arm.pc : emulator->x86.ip;

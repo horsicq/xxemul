@@ -1,10 +1,11 @@
 /* Locale formatting uses code units rather than host wchar_t, locale or
  * floating point. Both ANSI and wide calls report sizes including NUL. */
-enum { WIN_NLS_ENGLISH = 0x409, WIN_NLS_INVARIANT = 0x7f, WIN_NLS_INPUT = 1024, WIN_NLS_OUTPUT = 4096 };
+enum { WIN_NLS_ENGLISH = 0x409, WIN_NLS_GERMAN = 0x407, WIN_NLS_INVARIANT = 0x7f, WIN_NLS_INPUT = 1024, WIN_NLS_OUTPUT = 4096 };
 
 static uint32_t win_nls_lcid(uint32_t locale)
 {
     if (locale == WIN_NLS_INVARIANT) return locale;
+    if (locale == WIN_NLS_GERMAN || locale == 7u) return WIN_NLS_GERMAN;
     if (!locale || locale == 9u || locale == 0x400u || locale == 0x800u || locale == WIN_NLS_ENGLISH)
         return WIN_NLS_ENGLISH;
     return 0u;
@@ -15,9 +16,11 @@ static uint32_t win_nls_named(xxemul_windows *p, uint64_t address)
     if (!address) return WIN_NLS_ENGLISH;
     uint16_t name[86];
     static const uint16_t english[] = {'e','n','-','U','S',0}, neutral[] = {'e','n',0};
+    static const uint16_t german[] = {'d','e','-','D','E',0}, german_neutral[] = {'d','e',0};
     static const uint16_t system[] = {'!','x','-','s','y','s','-','d','e','f','a','u','l','t','-','l','o','c','a','l','e',0};
     if (win_reg_name(p, address, 1, name, 86u, 0)) return 0u;
     if (!name[0]) return WIN_NLS_INVARIANT;
+    if (win_reg_name_equal(name, german) || win_reg_name_equal(name, german_neutral)) return WIN_NLS_GERMAN;
     return win_reg_name_equal(name, english) || win_reg_name_equal(name, neutral) || win_reg_name_equal(name, system)
         ? WIN_NLS_ENGLISH : 0u;
 }
@@ -35,9 +38,20 @@ static const win_locale_value *win_nls_value(uint32_t locale, uint32_t type)
         {0x1001, "Invariant Language", 0, 0}, {0x1002, "Invariant Country", 0, 0},
         {0x1003, "HH:mm:ss", 0, 0}, {0x1006, "yyyy MMMM", 0, 0}
     };
+    static const win_locale_value german[] = {
+        {1, "0407", 0x407, 1}, {2, "German (Germany)", 0, 0}, {3, "DEU", 0, 0},
+        {4, "German", 0, 0}, {6, "Germany", 0, 0}, {7, "DEU", 0, 0}, {8, "Germany", 0, 0},
+        {9, "0407", 0x407, 1}, {0x0e, ",", 0, 0}, {0x0f, ".", 0, 0}, {0x10, "3;0", 0, 0},
+        {0x14, "\x80", 0, 0}, {0x15, "EUR", 0, 0}, {0x16, ",", 0, 0}, {0x17, ".", 0, 0},
+        {0x59, "de", 0, 0}, {0x5a, "DE", 0, 0}, {0x5c, "de-DE", 0, 0},
+        {0x1001, "German", 0, 0}, {0x1002, "Germany", 0, 0}
+    };
     if (locale == WIN_NLS_INVARIANT)
         for (size_t i = 0u; i < sizeof(invariant) / sizeof(*invariant); ++i)
             if (invariant[i].type == type) return invariant + i;
+    if (locale == WIN_NLS_GERMAN)
+        for (size_t i = 0u; i < sizeof(german) / sizeof(*german); ++i)
+            if (german[i].type == type) return german + i;
     for (size_t i = 0u; i < sizeof(win_en_us) / sizeof(*win_en_us); ++i)
         if (win_en_us[i].type == type) return win_en_us + i;
     return NULL;

@@ -2083,7 +2083,7 @@ static uint64_t darwin_folder_open(xxemul_darwin_posix *p, const char *root, con
     for (slot = 0; slot < POSIX_FAT_HANDLES && p->fat_handles[slot].active; ++slot) {
     }
     if (slot == POSIX_FAT_HANDLES) { *error = EMFILE; return UINT64_MAX; }
-    if (kind == 0 || ((flags & 0x400u) && access)) {
+    if (kind == 0) {
         struct xx_io_device *created = xxemul_host_file_open(host, "w+b");
         if (!created) { *error = EACCES; return UINT64_MAX; }
         (void)xx_io_close(created);
@@ -2091,6 +2091,14 @@ static uint64_t darwin_folder_open(xxemul_darwin_posix *p, const char *root, con
     memset(&p->fat_handles[slot], 0, sizeof(p->fat_handles[slot]));
     p->fat_handles[slot].io = xxemul_host_file_open(host, access ? "r+b" : "rb");
     if (!p->fat_handles[slot].io) { *error = EACCES; return UINT64_MAX; }
+    /* On Windows "w+b" can clear the read-only attribute on an existing
+     * file. Truncate only through a handle opened with write access. */
+    if (kind == 1 && (flags & 0x400u) && access && xx_io_resize(p->fat_handles[slot].io, 0) != 0) {
+        (void)xx_io_close(p->fat_handles[slot].io);
+        p->fat_handles[slot].io = NULL;
+        *error = EIO;
+        return UINT64_MAX;
+    }
     p->fat_handles[slot].active = 1;
     p->fat_handles[slot].writable = access != 0u;
     p->fat_handles[slot].append = (flags & 8u) != 0u;

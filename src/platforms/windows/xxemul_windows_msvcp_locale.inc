@@ -84,10 +84,13 @@ static int win_locale_numpunct(xxemul_windows *process, uint64_t data, unsigned 
 {
     const uint8_t width = win_word_size(process->emulator), unit = wide ? 2u : 1u;
     const uint64_t object = data + offset;
+    const uint64_t group_ptr = classic ? data + WIN_LOC_CNAME + 1u : object + 6u * width;
+    if (!classic && (!win_store(process, object + 6u * width, 1u, 3u) || !win_store(process, object + 6u * width + 1u, 1u, 0u)))
+        return 0;
     return win_locale_facet(process, object, data + (wide ? WIN_LOC_WNUM_TABLE : WIN_LOC_NUM_TABLE), 1u) &&
-           win_store(process, object + 2u * width, width, data + WIN_LOC_CNAME + 1u) &&
+           win_store(process, object + 2u * width, width, group_ptr) &&
            win_store(process, object + 3u * width, unit, '.') &&
-           win_store(process, object + 3u * width + unit, unit, classic ? ',' : 0u) &&
+           win_store(process, object + 3u * width + unit, unit, classic ? 0u : ',') &&
            win_store(process, object + 4u * width, width, data + (wide ? WIN_LOC_WFALSE : WIN_LOC_FALSE_TEXT)) &&
            win_store(process, object + 5u * width, width, data + (wide ? WIN_LOC_WTRUE : WIN_LOC_TRUE_TEXT));
 }
@@ -114,6 +117,8 @@ static int win_locale_init(xxemul_windows *process, const win_module *module)
         "__xxemul_IostreamCategoryCondition", "__xxemul_IostreamCategoryEquivalent", "__xxemul_IostreamCategoryEquivalentCode"};
     static const char *const codecvt[] = {"__xxemul_CodecvtAlways", "__xxemul_CodecvtMax", "__xxemul_CodecvtEncoding",
         "__xxemul_CodecvtIn", "__xxemul_CodecvtOut", "__xxemul_CodecvtUnshift", "__xxemul_CodecvtLength"};
+    static const char *const wcodecvt[] = {"__xxemul_WCodecvtAlways", "__xxemul_WCodecvtMax", "__xxemul_CodecvtEncoding",
+        "__xxemul_WCodecvtIn", "__xxemul_WCodecvtOut", "__xxemul_CodecvtUnshift", "__xxemul_WCodecvtLength"};
     static const struct { unsigned cell, id, debug_id, object; } facets[] = {
         {WIN_LOC_ID_CTYPE, 1u, 4u, WIN_LOC_CLASSIC_CHAR}, {WIN_LOC_ID_WCTYPE, 3u, 5u, WIN_LOC_CLASSIC_WCHAR},
         {WIN_LOC_ID_COLLATE, 4u, 6u, WIN_LOC_CLASSIC_COLLATE}, {WIN_LOC_ID_WCOLLATE, 5u, 7u, WIN_LOC_CLASSIC_WCOLLATE},
@@ -122,14 +127,15 @@ static int win_locale_init(xxemul_windows *process, const win_module *module)
         {WIN_LOC_ID_TIME_PUT, 11u, 11u, WIN_LOC_TIME_PUT_FACET},
         {WIN_LOC_ID_WTIME_PUT, 12u, 12u, WIN_LOC_WTIME_PUT_FACET},
         {WIN_LOC_ID_TIME_GET, 13u, 13u, WIN_LOC_TIME_GET_FACET},
-        {WIN_LOC_ID_WTIME_GET, 14u, 14u, WIN_LOC_WTIME_GET_FACET}
+        {WIN_LOC_ID_WTIME_GET, 14u, 14u, WIN_LOC_WTIME_GET_FACET},
+        {WIN_LOC_ID_WCODECVT, 15u, 15u, WIN_LOC_WCODECVT_OBJECT}
     };
     static const struct { unsigned offset; const char *destroy; } tables[] = {
         {WIN_LOC_FACET_VTABLE, "__xxemul_FacetDelete"}, {WIN_LOC_IMP_VTABLE, "__xxemul_LocimpDelete"},
         {WIN_LOC_CHAR_VTABLE, "__xxemul_CtypeDelete"}, {WIN_LOC_WCHAR_VTABLE, "__xxemul_CtypeWDelete"},
         {WIN_LOC_COLLATE_VTABLE, "__xxemul_FacetDelete"}, {WIN_LOC_WCOLLATE_VTABLE, "__xxemul_FacetDelete"},
         {WIN_LOC_NUM_TABLE, "__xxemul_FacetDelete"}, {WIN_LOC_WNUM_TABLE, "__xxemul_FacetDelete"},
-        {WIN_LOC_CODECVT_TABLE, "__xxemul_FacetDelete"}
+        {WIN_LOC_CODECVT_TABLE, "__xxemul_FacetDelete"}, {WIN_LOC_WCODECVT_TABLE, "__xxemul_FacetDelete"}
     };
     const uint8_t width = win_word_size(process->emulator);
     const int is64 = width == 8u;
@@ -170,7 +176,9 @@ static int win_locale_init(xxemul_windows *process, const win_module *module)
            win_locale_vtable(process, module, data + WIN_LOC_NUM_TABLE + 3u * width, punct, 5u) &&
            win_locale_vtable(process, module, data + WIN_LOC_WNUM_TABLE + 3u * width, wpunct, 5u) &&
            win_locale_vtable(process, module, data + WIN_LOC_CODECVT_TABLE + 3u * width, codecvt, 7u) &&
+           win_locale_vtable(process, module, data + WIN_LOC_WCODECVT_TABLE + 3u * width, wcodecvt, 7u) &&
            win_locale_facet(process, data + WIN_LOC_CODECVT_OBJECT, data + WIN_LOC_CODECVT_TABLE, 1u) &&
+           win_locale_facet(process, data + WIN_LOC_WCODECVT_OBJECT, data + WIN_LOC_WCODECVT_TABLE, 1u) &&
            win_locale_facet(process, data + WIN_LOC_TIME_PUT_FACET, data + WIN_LOC_FACET_VTABLE, 1u) &&
            win_locale_facet(process, data + WIN_LOC_WTIME_PUT_FACET, data + WIN_LOC_FACET_VTABLE, 1u) &&
            win_locale_facet(process, data + WIN_LOC_TIME_GET_FACET, data + WIN_LOC_FACET_VTABLE, 1u) &&
@@ -332,22 +340,57 @@ static xxemul_status win_msvcp_locinfo(xxemul_windows *process, unsigned op, uin
     switch (op) {
         case WIN_LOC_INFO:
         case WIN_LOC_INFO_CAT: {
-            char name[64];
+            char name[128];
             uint8_t bytes[96] = {0};
             if (!win_guest_string(process, arg[op == WIN_LOC_INFO_CAT], name, sizeof(name), 0))
                 return XXEMUL_STATUS_ADDRESS_FAULT;
-            if (strcmp(name, "C")) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            int loc_id = win_crt_locale_name(name);
+            if (loc_id < 0) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            uint64_t lconv_addr = process->runtime_base + WIN_CRT_LOCALE_OFFSET;
+            if (loc_id != WIN_LOCALE_C) {
+                lconv_addr = win_heap_alloc(process, 0x340u);
+                if (!lconv_addr) return XXEMUL_STATUS_OUT_OF_MEMORY;
+                if (!win_crt_locale_write_lconv(process, lconv_addr, (uint8_t)loc_id, (uint8_t)loc_id)) {
+                    win_locale_free(process, lconv_addr);
+                    return XXEMUL_STATUS_ADDRESS_FAULT;
+                }
+            }
             if (!win_write(process, object + width, bytes, 12u * width) ||
-                !win_store(process, object + 11u * width, width, data + WIN_LOC_CNAME)) return XXEMUL_STATUS_ADDRESS_FAULT;
+                !win_store(process, object + 10u * width, width, lconv_addr) ||
+                !win_store(process, object + 11u * width, width, data + WIN_LOC_CNAME)) {
+                if (loc_id != WIN_LOCALE_C) win_locale_free(process, lconv_addr);
+                return XXEMUL_STATUS_ADDRESS_FAULT;
+            }
+            if (loc_id != WIN_LOCALE_C) {
+                const int is_de = loc_id == WIN_LOCALE_DE_DE || loc_id == WIN_LOCALE_DE_UTF8;
+                const uint16_t dec = is_de ? ',' : '.';
+                const uint16_t tho = is_de ? '.' : ',';
+                (void)win_store(process, data + WIN_LOC_NAMED_NUM_PUNCT + 3u * width, 1u, dec);
+                (void)win_store(process, data + WIN_LOC_NAMED_NUM_PUNCT + 3u * width + 1u, 1u, tho);
+                (void)win_store(process, data + WIN_LOC_NAMED_WNUM_PUNCT + 3u * width, 2u, dec);
+                (void)win_store(process, data + WIN_LOC_NAMED_WNUM_PUNCT + 3u * width + 2u, 2u, tho);
+            }
             *result = object;
             break;
         }
-        case WIN_LOC_INFO_DTOR: break;
+        case WIN_LOC_INFO_DTOR: {
+            uint64_t lconv_addr = 0u;
+            if (win_load(process, object + 10u * width, width, &lconv_addr) &&
+                lconv_addr && lconv_addr != process->runtime_base + WIN_CRT_LOCALE_OFFSET) {
+                win_locale_free(process, lconv_addr);
+            }
+            break;
+        }
         case WIN_LOC_INFO_NAME:
             return win_load(process, object + 11u * width, width, result) ? XXEMUL_STATUS_OK : XXEMUL_STATUS_ADDRESS_FAULT;
         case WIN_LOC_INFO_TRUE: *result = data + WIN_LOC_TRUE_TEXT; break;
         case WIN_LOC_INFO_FALSE: *result = data + WIN_LOC_FALSE_TEXT; break;
-        case WIN_LOC_INFO_LCONV: *result = process->runtime_base + WIN_CRT_LOCALE_OFFSET; break;
+        case WIN_LOC_INFO_LCONV: {
+            uint64_t lconv_addr = 0u;
+            if (win_load(process, object + 10u * width, width, &lconv_addr) && lconv_addr) *result = lconv_addr;
+            else *result = process->runtime_base + WIN_CRT_LOCALE_OFFSET;
+            break;
+        }
         case WIN_LOC_INFO_DATEORDER: *result = 2u; break; /* mdy */
         case WIN_LOC_INFO_TIMENAMES: {
             uint64_t names;
@@ -478,21 +521,71 @@ static xxemul_status win_locale_chars(xxemul_windows *process, const win_api *ap
             break;
         case WIN_LOC_GETCAT:
         case WIN_LOC_CODECVT_CAT:
+        case WIN_LOC_WCODECVT_CAT:
             if (arg[0]) {
                 if (!win_load(process, arg[0], width, &value)) return XXEMUL_STATUS_ADDRESS_FAULT;
-                if (!value) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                if (!value) {
+                    if (op == WIN_LOC_GETCAT) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                    const uint64_t facet = data + (op == WIN_LOC_WCODECVT_CAT ? WIN_LOC_WCODECVT_OBJECT : WIN_LOC_CODECVT_OBJECT);
+                    if (!win_store(process, arg[0], width, facet)) return XXEMUL_STATUS_ADDRESS_FAULT;
+                }
             }
             *result = 2u; /* LC_CTYPE */
             break;
         case WIN_LOC_CODECVT_ALWAYS:
+            *result = object == data + WIN_LOC_WCODECVT_OBJECT ? 0u : 1u;
+            break;
+        case WIN_LOC_WCODECVT_ALWAYS: *result = 0u; break;
         case WIN_LOC_CODECVT_MAX:
-        case WIN_LOC_CODECVT_ENCODING: *result = 1u; break;
+            *result = object == data + WIN_LOC_WCODECVT_OBJECT ? 4u : 1u;
+            break;
+        case WIN_LOC_WCODECVT_MAX: *result = 4u; break;
+        case WIN_LOC_CODECVT_ENCODING:
+            *result = object == data + WIN_LOC_WCODECVT_OBJECT ? 0u : 1u;
+            break;
         case WIN_LOC_CODECVT_IN:
         case WIN_LOC_CODECVT_OUT:
             if (!win_store(process, arg[3], width, arg[1]) || !win_store(process, arg[6], width, arg[4]))
                 return XXEMUL_STATUS_ADDRESS_FAULT;
             *result = 3u; /* noconv */
             break;
+        case WIN_LOC_WCODECVT_IN: {
+            uint64_t from = arg[1], from_end = arg[2], to = arg[4], to_end = arg[5];
+            if (from_end < from || to_end < to) return XXEMUL_STATUS_ADDRESS_FAULT;
+            while (from < from_end && to + 2u <= to_end) {
+                uint64_t b = 0u;
+                if (!win_load(process, from, 1u, &b)) return XXEMUL_STATUS_ADDRESS_FAULT;
+                if (!win_store(process, to, 2u, (uint16_t)b)) return XXEMUL_STATUS_ADDRESS_FAULT;
+                ++from;
+                to += 2u;
+            }
+            if (!win_store(process, arg[3], width, from) || !win_store(process, arg[6], width, to))
+                return XXEMUL_STATUS_ADDRESS_FAULT;
+            *result = from < from_end ? 1u : 0u;
+            break;
+        }
+        case WIN_LOC_WCODECVT_OUT: {
+            uint64_t from = arg[1], from_end = arg[2], to = arg[4], to_end = arg[5];
+            if (from_end < from || to_end < to) return XXEMUL_STATUS_ADDRESS_FAULT;
+            while (from + 2u <= from_end && to < to_end) {
+                uint64_t wc = 0u;
+                if (!win_load(process, from, 2u, &wc)) return XXEMUL_STATUS_ADDRESS_FAULT;
+                if (!win_store(process, to, 1u, wc < 0x100u ? (uint8_t)wc : (uint8_t)'?')) return XXEMUL_STATUS_ADDRESS_FAULT;
+                from += 2u;
+                ++to;
+            }
+            if (!win_store(process, arg[3], width, from) || !win_store(process, arg[6], width, to))
+                return XXEMUL_STATUS_ADDRESS_FAULT;
+            *result = from < from_end ? 1u : 0u;
+            break;
+        }
+        case WIN_LOC_WCODECVT_LENGTH: {
+            if (arg[2] < arg[1]) return XXEMUL_STATUS_ADDRESS_FAULT;
+            value = arg[2] - arg[1];
+            if (arg[3] < value) value = arg[3];
+            *result = value <= INT32_MAX ? value : INT32_MAX;
+            break;
+        }
         case WIN_LOC_CODECVT_UNSHIFT:
             if (!win_store(process, arg[3], width, arg[1])) return XXEMUL_STATUS_ADDRESS_FAULT;
             *result = 3u;
@@ -523,8 +616,12 @@ static xxemul_status win_locale_chars(xxemul_windows *process, const win_api *ap
         case WIN_LOC_NUM_TRUE: {
             const uint8_t text_unit = op == WIN_LOC_NUM_GROUPING ? 1u : unit;
             const unsigned offset = op == WIN_LOC_NUM_GROUPING ? 2u : op == WIN_LOC_NUM_FALSE ? 4u : 5u;
-            const unsigned count = op == WIN_LOC_NUM_GROUPING ? 0u : op == WIN_LOC_NUM_FALSE ? 5u : 4u;
+            unsigned count = op == WIN_LOC_NUM_GROUPING ? 0u : op == WIN_LOC_NUM_FALSE ? 5u : 4u;
             if (!win_load(process, object + offset * width, width, &value)) return XXEMUL_STATUS_ADDRESS_FAULT;
+            if (op == WIN_LOC_NUM_GROUPING) {
+                uint64_t ch = 0u;
+                while (count < 16u && win_load(process, value + count, 1u, &ch) && ch != 0u) ++count;
+            }
             *result = arg[0];
             return win_locale_string(process, win_equal(api->module, "msvcp140d.dll"), text_unit,
                                      arg[0], value, value + count * text_unit);

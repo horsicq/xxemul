@@ -89,13 +89,14 @@ static xxemul_status win_account_sid_allocate(xxemul_windows *process, const uin
 {
     uint8_t sid[40] = {1u};
     uint8_t width = win_word_size(process->emulator);
-    if (arg[1] > 8u) {
+    uint8_t count = (uint8_t)arg[1]; /* nSubAuthorityCount is a BYTE argument. */
+    if (count > 8u) {
         process->last_error = 87u;
         return XXEMUL_STATUS_OK;
     }
     if (!win_read(process, arg[0], sid + 2u, 6u) || !xxemul_windows_memory_access(process, arg[10], width, 1u, 0))
         return XXEMUL_STATUS_ADDRESS_FAULT;
-    sid[1] = (uint8_t)arg[1];
+    sid[1] = count;
     for (unsigned i = 0u; i < sid[1]; ++i) win_put32(sid + 8u + 4u * i, (uint32_t)arg[2u + i]);
     size_t size = 8u + 4u * sid[1];
     uint64_t address = win_heap_alloc(process, size);
