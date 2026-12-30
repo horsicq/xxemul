@@ -53,6 +53,7 @@ static void win_window_release(xxemul_windows *p,uint64_t h)
 {
     win_gui_object *o=win_hwnd_at(p,h);win_allocation *a;size_t i;if(!o)return;
     if(o->menu)win_menu_release(p,o->menu,0u);
+    if(o->system_menu)win_menu_release(p,o->system_menu,0u);
     if(o->canvas){win_gui_object *b=win_gui_at(p,o->canvas);if(b&&b->kind==WIN_GUI_BITMAP){win_allocation *a=win_find_allocation(p,b->resource);if(a)win_allocation_release(p, a);memset(b,0,sizeof(*b));}}
     if(o->window_region){win_gui_object *r=win_gui_at(p,o->window_region);if(r&&r->kind==WIN_GUI_REGION){free(r->region_rects);memset(r,0,sizeof(*r));}}
     a=win_find_allocation(p,o->extra);if(a)win_allocation_release(p, a);
@@ -592,6 +593,12 @@ static xxemul_status win_window_finish_result(xxemul_windows *p,win_window_frame
     uint32_t sender_id = f->sender_id;
     uint64_t deferred = f->deferred_position;
     xxemul_status status = XXEMUL_STATUS_OK;
+    if (f->timed_send) {
+        if (f->send_output && !win_store(p, f->send_output, width, result)) {
+            result = 0u;
+            p->last_error = 998u;
+        } else result = 1u;
+    }
     if(f->data){win_allocation *a=win_find_allocation(p,f->data);if(a)win_allocation_release(p, a);}
     memset(f,0,sizeof(*f));p->emulator->x86=caller;
     if (deferred) {
@@ -785,6 +792,10 @@ static int win_window_show_state(xxemul_windows *process, uint64_t handle, win_g
     int visible = command != 0u;
     int changed = visible != window->visible;
     uint64_t focus = win_window_focus_handle(process);
+    if (command == 3u) window->style = (window->style & ~0x20000000u) | 0x01000000u;
+    if (command == 2u || command == 6u || command == 7u || command == 11u)
+        window->style = (window->style & ~0x01000000u) | 0x20000000u;
+    if (command == 1u || command == 4u || command == 9u) window->style &= ~0x21000000u;
     window->visible = (uint8_t)visible;
     if (visible) window->style |= 0x10000000u;
     else window->style &= ~0x10000000u;
@@ -1058,6 +1069,7 @@ static int win_window_position_apply(xxemul_windows *p,win_window_frame *f)
         o->width=cx;
         o->height=cy;
     }
+    if (f->repaint_after_move && !(flags & 8u)) win_window_invalidate(p, o, NULL, 1);
     if(flags&0x40u){
         o->visible=1;
         o->style|=0x10000000u;
@@ -1691,6 +1703,11 @@ static xxemul_status win_window_return(xxemul_windows *p,xxemul_step_info *info)
             return win_window_invoke(p,f,info);
         }
         result=f->failed?0u:f->handle;
+        win_gui_object *created = win_window_frame_object(p, f);
+        if (result && created && (created->ex_style & 0x40u)) {
+            win_gui_object *client = win_hwnd_at(p, created->parent);
+            if (client && client->class_ordinal == WIN_GUI_MDI_ORDINAL) client->mdi_active = result;
+        }
         if(f->failed){
             win_window_release(p,f->handle);
             p->last_error=1407u;
@@ -2158,10 +2175,91 @@ static int win_window_button_try_step(xxemul_windows *process, xxemul_step_info 
 #include "xxemul_windows_tab.inc"
 #include "xxemul_windows_tree.inc"
 
+/* The guest desktop has a fixed 96-DPI profile. A sizing frame includes
+ * the padded border on systems with a composited desktop. */
+static uint32_t win_frame_size(const xxemul_windows *process)
+{
+    return win_version(process)->major >= 6u ? 8u : 4u;
+}
+
+static uint32_t win_caption_size(const xxemul_windows *process)
+{
+    return win_version(process)->major >= 6u ? 23u : 19u;
+}
+
+static xxemul_status win_adjust_window_rect(xxemul_windows *process, const uint64_t *arg, uint32_t ex_style, uint64_t *result)
+{
+    const uint32_t style = (uint32_t)arg[1];
+    uint32_t border = 0u, above = arg[2] ? 19u : 0u;
+    uint8_t bytes[16];
+    if (!arg[0]) { process->last_error = 87u; return XXEMUL_STATUS_OK; }
+    if (!win_read(process, arg[0], bytes, sizeof(bytes))) return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (style & 0x40000u) border = win_frame_size(process); /* WS_THICKFRAME */
+    else if ((style & 0x400000u) || (ex_style & 1u)) border = 3u; /* dialog frame */
+    else if (style & 0x800000u) border = 1u;
+    if ((ex_style & 0x100u) && border < 3u) border += 2u; /* WS_EX_WINDOWEDGE */
+    else if ((ex_style & 0x20000u) && !border) border = 1u; /* WS_EX_STATICEDGE */
+    if (ex_style & 0x200u) border += 2u; /* WS_EX_CLIENTEDGE */
+    if ((style & 0xc00000u) == 0xc00000u) above += (ex_style & 0x80u) ? 17u : win_caption_size(process);
+    win_put32(bytes, win_le32(bytes) - border);
+    win_put32(bytes + 4u, win_le32(bytes + 4u) - border - above);
+    win_put32(bytes + 8u, win_le32(bytes + 8u) + border);
+    win_put32(bytes + 12u, win_le32(bytes + 12u) + border);
+    if (!win_write(process, arg[0], bytes, sizeof(bytes))) return XXEMUL_STATUS_ADDRESS_FAULT;
+    *result = 1u;
+    return XXEMUL_STATUS_OK;
+}
+
+#include "xxemul_windows_mdi.inc"
+#include "xxemul_windows_menus.inc"
+#include "xxemul_windows_scroll.inc"
+
 static int win_window_call(xxemul_windows *p,const char *name,const uint64_t *arg,uint64_t *result,xxemul_status *status)
 {
     uint8_t width=win_word_size(p->emulator);win_gui_object *o;win_window_frame *f;size_t i;
     *status=XXEMUL_STATUS_OK;
+    uint64_t converted[12];
+    const uint64_t *mdi = NULL;
+    if (win_equal(name, "DefFrameProcA") || win_equal(name, "DefFrameProcW")) {
+        converted[0] = arg[0]; converted[1] = arg[2]; converted[2] = arg[3]; converted[3] = arg[4];
+        name = win_suffix(name, "W") ? "DefWindowProcW" : "DefWindowProcA";
+        arg = converted;
+    } else if (win_equal(name, "DefMDIChildProcA") || win_equal(name, "DefMDIChildProcW")) {
+        name = win_suffix(name, "W") ? "DefWindowProcW" : "DefWindowProcA";
+    } else if (win_equal(name, "CreateMDIWindowA") || win_equal(name, "CreateMDIWindowW")) {
+        win_gui_object *client = win_hwnd_at(p, arg[7]);
+        if (!client || client->class_ordinal != WIN_GUI_MDI_ORDINAL) { p->last_error = 1400u; return 1; }
+        mdi = arg;
+        converted[0] = 0x40u; /* WS_EX_MDICHILD */
+        converted[1] = arg[0];
+        converted[2] = arg[1];
+        converted[3] = (uint32_t)arg[2] | 0x54000000u; /* WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS */
+        if (!(client->style & 1u)) converted[3] |= 0x00cf0000u; /* Default child frame unless MDIS_ALLCHILDSTYLES */
+        for (i = 4u; i <= 8u; ++i) converted[i] = arg[i - 1u];
+        converted[9] = client->mdi_next_id++;
+        converted[10] = arg[8];
+        converted[11] = 0u;
+        name = win_suffix(name, "W") ? "CreateWindowExW" : "CreateWindowExA";
+        arg = converted;
+    }
+    if (win_scroll_call(p, name, arg, result, status)) return 1;
+    if (win_equal(name, "AdjustWindowRect") || win_equal(name, "AdjustWindowRectEx")) {
+        *status = win_adjust_window_rect(p, arg, win_suffix(name, "Ex") ? (uint32_t)arg[3] : 0u, result);
+        return 1;
+    }
+    if (win_equal(name, "GetMenuStringA") || win_equal(name, "GetMenuStringW")) {
+        o = win_gui_at(p, arg[0]);
+        if (!o || o->kind != WIN_GUI_MENU) { p->last_error = 1401u; return 1; }
+        const win_menu_item *item = win_find_menu_item(p, &o, (uint32_t)arg[1], (arg[4] & 0x400u) != 0u, 0u);
+        if (!item) { p->last_error = 1456u; return 1; }
+        if (!arg[2] || !(uint32_t)arg[3]) {
+            for (i = 0u; i < 255u && item->text[i]; ++i) {}
+            *result = i;
+        } else if ((int32_t)arg[3] > 0) {
+            *status = win_gui_write_text(p, item->text, arg[2], (uint32_t)arg[3], win_suffix(name, "W"), result);
+        }
+        return 1;
+    }
     if (win_equal(name, "IntersectRect")) {
         uint8_t a[16], b[16], intersection[16] = {0};
         int32_t edges[4];
@@ -2268,12 +2366,18 @@ static int win_window_call(xxemul_windows *p,const char *name,const uint64_t *ar
     }
     if (win_equal(name, "BeginDeferWindowPos") || win_equal(name, "DeferWindowPos") || win_equal(name, "EndDeferWindowPos"))
         return win_window_defer_position(p, name, arg, result, status);
+    if (win_equal(name, "MoveWindow")) {
+        uint64_t position[] = {arg[0], 0u, arg[1], arg[2], arg[3], arg[4], (uint32_t)arg[5] ? 0x14u : 0x1cu};
+        f = win_window_request_position(p, position, status);
+        if (f) f->repaint_after_move = (uint32_t)arg[5] != 0u;
+        return 1;
+    }
     if (win_equal(name, "SetWindowPos")) {
         (void)win_window_request_position(p, arg, status);
         return 1;
     }
     if(win_equal(name,"CreateWindowExA")||win_equal(name,"CreateWindowExW")){
-        uint32_t error;int wide=win_suffix(name,"W");uint64_t h;uint8_t cs[112]={0};unsigned off;
+        uint32_t error;int wide=win_suffix(name,"W");uint64_t h;uint8_t cs[168]={0};unsigned off;
         const win_gui_stock_class *stock;
         uint64_t class_instance = arg[10] ? arg[10] : p->image_base;
         win_gui_class *c = win_gui_class_find(p, class_instance, arg[1], wide, &error, &stock);
@@ -2308,6 +2412,15 @@ static int win_window_call(xxemul_windows *p,const char *name,const uint64_t *ar
             o->class_ordinal = stock->ordinal;
             o->stock_procedure = procedure;
             if (stock->ordinal == WIN_GUI_PROGRESS_ORDINAL) { o->maximum = 100; o->increment = 10; }
+            if (stock->ordinal == WIN_GUI_MDI_ORDINAL && arg[11]) {
+                uint64_t first;
+                if (!win_load(p, arg[11] + width, 4u, &first)) {
+                    memset(o, 0, sizeof(*o));
+                    *status = XXEMUL_STATUS_ADDRESS_FAULT;
+                    return 1;
+                }
+                o->mdi_next_id = (uint32_t)first;
+            }
         }
         o->procedure=procedure;o->instance=arg[10];o->owner_id=p->threads[p->thread_current].id;
         o->style=(uint32_t)arg[3];o->ex_style=(uint32_t)arg[0];o->wide=(uint8_t)procedure_wide;o->menu=child?0u:arg[9];o->id=child?(uint32_t)arg[9]:0u;o->x=(int32_t)arg[4]==INT32_MIN?0:(int32_t)arg[4];o->y=(int32_t)arg[5]==INT32_MIN?0:(int32_t)arg[5];
@@ -2320,6 +2433,7 @@ static int win_window_call(xxemul_windows *p,const char *name,const uint64_t *ar
         win_put32(cs+off,(uint32_t)o->height);win_put32(cs+off+4,(uint32_t)o->width);win_put32(cs+off+8,(uint32_t)o->y);win_put32(cs+off+12,(uint32_t)o->x);win_put32(cs+off+16,o->style);
         if(width==8u){win_put64(cs+56,arg[2]);win_put64(cs+64,arg[1]);win_put32(cs+72,(uint32_t)arg[0]);}else{win_put32(cs+36,(uint32_t)arg[2]);win_put32(cs+40,(uint32_t)arg[1]);win_put32(cs+44,(uint32_t)arg[0]);}
         win_put32(cs+88,(uint32_t)o->width);win_put32(cs+92,(uint32_t)o->height);
+        if (mdi) win_mdi_create_data(cs, width, f->data, mdi);
         memcpy(f->create_initial,cs,width==8u?80u:48u);f->cbt_wide=(uint8_t)wide;
         if(width==8u)win_put64(cs+96u,f->data);else win_put32(cs+96u,(uint32_t)f->data);
         if(!win_write(p,f->data,cs,sizeof(cs))){win_allocation_release(p, win_find_allocation(p, f->data));memset(f,0,sizeof(*f));p->window_pending=0;win_window_release(p,h);*status=XXEMUL_STATUS_ADDRESS_FAULT;return 1;}*result=h;return 1;
@@ -2342,8 +2456,11 @@ static int win_window_call(xxemul_windows *p,const char *name,const uint64_t *ar
             win_window_validate_paint(p, o);
             return 1;
         }
+        if (o->class_ordinal == WIN_GUI_MDI_ORDINAL && win_mdi_message(p, o, arg, result, status)) return 1;
         if (win_window_progress_message(o, (uint32_t)arg[1], arg[2], arg[3], result)) return 1;
         if (win_window_button_message(o, (uint32_t)arg[1], arg[2], result)) return 1;
+        if (o->class_ordinal == 0x85u && win_window_combobox_message(p, o, (uint32_t)arg[1], arg[2], arg[3],
+                                                                    win_suffix(name, "W"), result, status)) return 1;
         if (win_window_stock_listbox(o) && win_window_listbox_message(p, o, arg, win_suffix(name, "W"), 0, result, status)) return 1;
         if ((uint32_t)arg[1] == 0x00f5u && win_window_stock_button(o)) { /* BM_CLICK */
             (void)win_window_button_notify(p, o);
@@ -2518,18 +2635,45 @@ static int win_window_call(xxemul_windows *p,const char *name,const uint64_t *ar
         return 1;
     }
     if(win_equal(name,"CreateMenu")||win_equal(name,"CreatePopupMenu")){*result=win_gui_new(p,WIN_GUI_MENU,0u);if(!*result)p->last_error=8u;return 1;}
-    if(win_equal(name,"AppendMenuA")||win_equal(name,"AppendMenuW")){
-        win_gui_object *sub=NULL;
-        o=win_gui_at(p,arg[0]);if(!o||o->kind!=WIN_GUI_MENU){p->last_error=1401u;return 1;}if(arg[1]&~UINT64_C(0x813)){p->last_error=50u;return 1;}
-        if(o->menu_count==32u){p->last_error=8u;return 1;}if(arg[1]&0x10u){uint64_t ancestor=arg[0];unsigned depth=0;sub=win_gui_at(p,arg[2]);while(ancestor&&ancestor!=arg[2]&&depth++<WIN_GUI_OBJECTS){win_gui_object *a=win_gui_at(p,ancestor);ancestor=a?a->parent:0;}if(!sub||sub->kind!=WIN_GUI_MENU||ancestor==arg[2]||sub->parent){p->last_error=1401u;return 1;}}
-        if(!o->menu_items){o->menu_items=(win_menu_item*)calloc(32u,sizeof(*o->menu_items));if(!o->menu_items){p->last_error=8u;return 1;}}
-        {win_menu_item *item=&o->menu_items[o->menu_count];if(!(arg[1]&0x800u)&&!win_gui_text(p,arg[3],win_suffix(name,"W"),item->text)){*status=XXEMUL_STATUS_ADDRESS_FAULT;return 1;}item->id=arg[2];item->flags=(uint32_t)arg[1];if(sub)sub->parent=arg[0];++o->menu_count;}*result=1;return 1;
+    if (win_menu_edit(p, name, arg, result, status)) return 1;
+    if (win_equal(name, "GetSystemMenu")) {
+        o = win_hwnd_at(p, arg[0]);
+        if (o) *result = win_system_menu(p, o, (uint32_t)arg[1] != 0u);
+        else p->last_error = 1400u;
+        return 1;
+    }
+    if (win_equal(name, "DrawMenuBar")) {
+        o = win_hwnd_at(p, arg[0]);
+        if (o) *result = win_window_invalidate(p, o, NULL, 0);
+        else p->last_error = 1400u;
+        return 1;
+    }
+    if (win_equal(name, "IsMenu")) {
+        o = win_gui_at(p, arg[0]);
+        *result = o && o->kind == WIN_GUI_MENU;
+        return 1;
     }
     if(win_equal(name,"SetMenu")){o=win_hwnd_at(p,arg[0]);if(!o){p->last_error=1400u;return 1;}if(arg[1]){win_gui_object *m=win_gui_at(p,arg[1]);if(!m||m->kind!=WIN_GUI_MENU||(m->parent&&m->parent!=arg[0])){p->last_error=1401u;return 1;}}{win_gui_object *old=win_gui_at(p,o->menu);if(old&&old->kind==WIN_GUI_MENU)old->parent=0;}o->menu=arg[1];if(arg[1])win_gui_at(p,arg[1])->parent=arg[0];*result=1;return 1;}
     if(win_equal(name,"GetMenu")){o=win_hwnd_at(p,arg[0]);if(o)*result=o->menu;else p->last_error=1400u;return 1;}
-    if(win_equal(name,"GetMenuItemCount")||win_equal(name,"GetMenuItemID")||win_equal(name,"GetMenuState")){
-        o=win_gui_at(p,arg[0]);*result=UINT32_MAX;if(!o||o->kind!=WIN_GUI_MENU){p->last_error=1401u;return 1;}if(win_equal(name,"GetMenuItemCount")){*result=o->menu_count;return 1;}if(win_equal(name,"GetMenuState")&&!(arg[2]&0x400u)){for(i=0;i<o->menu_count;i++)if(o->menu_items[i].id==arg[1]){*result=o->menu_items[i].flags;break;}}else if(arg[1]<o->menu_count){win_menu_item *m=&o->menu_items[arg[1]];*result=win_equal(name,"GetMenuState")?m->flags:(m->flags&0x10u)?UINT32_MAX:(uint32_t)m->id;}return 1;
+    if (win_equal(name, "DestroyMenu")) {
+        o = win_gui_at(p, arg[0]);
+        if (!o || o->kind != WIN_GUI_MENU) { p->last_error = 1401u; return 1; }
+        win_gui_object *parent = win_gui_at(p, o->parent);
+        if (parent) {
+            if (parent->system_menu == arg[0]) parent->system_menu = 0u;
+            if (parent->menu == arg[0]) parent->menu = 0u;
+            for (i = 0u; i < parent->menu_count; ++i) {
+                win_menu_item *entry = &parent->menu_items[i];
+                if ((entry->flags & 0x10u) && entry->id == arg[0]) {
+                    --parent->menu_count;
+                    memmove(entry, entry + 1, (parent->menu_count - i) * sizeof(*entry));
+                    break;
+                }
+            }
+        }
+        win_menu_release(p, arg[0], 0u);
+        *result = 1u;
+        return 1;
     }
-    if(win_equal(name,"DestroyMenu")){o=win_gui_at(p,arg[0]);if(!o||o->kind!=WIN_GUI_MENU){p->last_error=1401u;return 1;}win_menu_release(p,arg[0],0u);*result=1;return 1;}
     return 0;
 }

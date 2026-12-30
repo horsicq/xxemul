@@ -133,7 +133,7 @@ typedef struct xxemul_arm_block {
     xxemul_arm_block_op op[XXEMUL_ARM_BLOCK_LENGTH];
     uint8_t bytes[4u * XXEMUL_ARM_BLOCK_LENGTH];
     uint64_t key; /* address and instruction set; zero for an unused block */
-    unsigned count, length, fetch_offset;
+    unsigned count, length, fetch_offset, uses_fp;
 } xxemul_arm_block;
 
 static inline xxemul_arm_block *xxemul_arm_blocks(xxemul *emulator)
@@ -697,7 +697,9 @@ enum {
     XXEMUL_A64_B, XXEMUL_A64_BCOND, XXEMUL_A64_B_EQNE, XXEMUL_A64_CB, XXEMUL_A64_TB, XXEMUL_A64_BR,
     XXEMUL_A64_MOV_X, XXEMUL_A64_MOV_W, XXEMUL_A64_SUBSI, XXEMUL_A64_SUBSR, XXEMUL_A64_SELECT, XXEMUL_A64_CSET, XXEMUL_A64_CSELECT_ONES, XXEMUL_A64_MADD,
     XXEMUL_A64_LOAD_INDEX, XXEMUL_A64_STORE_INDEX, XXEMUL_A64_PAIR, XXEMUL_A64_LOAD_W, XXEMUL_A64_LOAD_B, XXEMUL_A64_STORE_POST_B, XXEMUL_A64_ADDI_X, XXEMUL_A64_ADDI_W,
-    XXEMUL_A64_FP_ELEMENT, XXEMUL_A64_FP_SCALAR, XXEMUL_A64_FP_FUSED, XXEMUL_A64_FP_BINARY, XXEMUL_A64_FP_COMPARE,
+    XXEMUL_A64_FP_ELEMENT, XXEMUL_A64_FP_SCALAR, XXEMUL_A64_FP_FUSED, XXEMUL_A64_FP_BINARY,
+    XXEMUL_A64_FMUL_S, XXEMUL_A64_FDIV_S, XXEMUL_A64_FADD_S, XXEMUL_A64_FSUB_S,
+    XXEMUL_A64_FMUL_D, XXEMUL_A64_FDIV_D, XXEMUL_A64_FADD_D, XXEMUL_A64_FSUB_D, XXEMUL_A64_FP_COMPARE,
     XXEMUL_A64_VECTOR_MEMORY, XXEMUL_A64_VECTOR, XXEMUL_A64_VECTOR_IMM, XXEMUL_A64_FCSEL, XXEMUL_A64_STRUCTURE, XXEMUL_A64_PAIR_Q, XXEMUL_A64_COPY, XXEMUL_A64_TABLE,
     XXEMUL_A64_REV_W, XXEMUL_A64_RBIT_W, XXEMUL_A64_CLZ, XXEMUL_A64_UMULH,
     XXEMUL_A64_MULL, XXEMUL_A64_SYS_READ, XXEMUL_A64_FMOV_LANE, XXEMUL_A64_EXCLUSIVE
@@ -941,8 +943,11 @@ static void xxemul_arm64_decode(xxemul_arm_block_op *op, uint32_t word, uint64_t
             } else if (scalar.kind) {
                 op->kind = XXEMUL_A64_FP_SCALAR;
                 if (scalar.kind == FP_SCALAR_FUSED) op->kind = XXEMUL_A64_FP_FUSED;
-                else if (scalar.kind == FP_SCALAR_BINARY) op->kind = XXEMUL_A64_FP_BINARY;
-                else if (scalar.kind == FP_SCALAR_COMPARE) op->kind = XXEMUL_A64_FP_COMPARE;
+                else if (scalar.kind == FP_SCALAR_BINARY) {
+                    /* Scalar binary operations 0..3 are FMUL, FDIV, FADD, FSUB. */
+                    const unsigned first = scalar.size == 8 ? XXEMUL_A64_FMUL_D : XXEMUL_A64_FMUL_S;
+                    op->kind = scalar.argument < 4 ? (uint8_t)(first + scalar.argument) : XXEMUL_A64_FP_BINARY;
+                } else if (scalar.kind == FP_SCALAR_COMPARE) op->kind = XXEMUL_A64_FP_COMPARE;
                 op->aux = scalar.kind;
                 op->size = scalar.size;
                 op->flags = scalar.control;
@@ -990,11 +995,13 @@ static int xxemul_arm_fast_valid(xxemul *emulator, cdisasm_arm_mode mode, const 
 static void xxemul_arm64_build_block(xxemul *emulator, xxemul_arm_block *block, const uint8_t *code, uint64_t pc, uint64_t end)
 {
     unsigned count = 0u;
+    block->uses_fp = 0u;
     do {
         xxemul_arm_block_op *op = &block->op[count];
         const unsigned offset = count * 4u;
         const uint32_t word = (uint32_t)xxemul_arm64_load(code + offset, 4u);
         xxemul_arm64_decode(op, word, pc + offset);
+        if (arm_fp_data(word)) block->uses_fp = 1u;
         if ((op->kind == XXEMUL_A64_FP || (op->kind >= XXEMUL_A64_FP_SCALAR && op->kind <= XXEMUL_A64_FP_COMPARE) ||
              op->kind == XXEMUL_A64_VECTOR_MEMORY || op->kind == XXEMUL_A64_VECTOR ||
              op->kind == XXEMUL_A64_FCSEL || op->kind == XXEMUL_A64_STRUCTURE ||
@@ -1194,7 +1201,6 @@ static XXEMUL_ARM_NOINLINE int xxemul_arm64_other(xxemul *emulator, xxemul_arm64
             xxemul_arm64_set(emulator, d, value);
             break;
         case XXEMUL_A64_FMOV_LANE:
-            if (state->fpcr) return 0;
             xxemul_arm64_store(state->v[d] + 8u, xxemul_arm64_x(emulator, n), 8u);
             break;
         case XXEMUL_A64_EXCLUSIVE:
@@ -1212,8 +1218,10 @@ static uint64_t xxemul_arm64_run_blocks(xxemul *emulator, xxemul_arm64_view *vie
     uint64_t pc = *at, done = 0u, code_low = 1u, code_high = 0u;
     xxemul_arm_state *const state = &emulator->arm;
     uint64_t *const r = state->gpr;
-    /* A write to FPCR ends the run before the step changes it. */
-    const uint32_t fpcr = state->fpcr;
+    /* MSR ends the run, so a single host environment covers all the
+     * arithmetic until the next write to FPCR or FPSR. */
+    fenv_t saved;
+    int fp_active = 0;
     xxemul_arm_comparison cmp = {0};
     xxemul_arm64_data_cache cache = {0};
     unsigned i = 0u;
@@ -1232,6 +1240,10 @@ static uint64_t xxemul_arm64_run_blocks(xxemul *emulator, xxemul_arm64_view *vie
         if (block->key != key || block->length - 4u >= code_high - pc || !xxemul_arm_same_block(block, start)) {
             xxemul_arm64_build_block(emulator, block, start, pc, code_high);
             block->key = key;
+        }
+        if (block->uses_fp && !fp_active) {
+            arm_fp_begin(state, &saved);
+            fp_active = 1;
         }
         view->block_start = (uintptr_t)start;
         view->block_length = block->length;
@@ -1416,33 +1428,34 @@ static uint64_t xxemul_arm64_run_blocks(xxemul *emulator, xxemul_arm64_view *vie
                     break;
                 case XXEMUL_A64_FP:
                     /* The same functions as in a step, without its decoding. */
-                    if (fpcr) goto stopped;
                     xxemul_arm_settle_comparison(emulator, &cmp);
                     if (!fp_scalar(emulator, (uint32_t)imm) && !fp_vector(emulator, (uint32_t)imm)) goto stopped;
                     break;
                 case XXEMUL_A64_FP_ELEMENT:
-                    if (fpcr) goto stopped;
                     fp_element_execute(emulator, aux, d, n, m, op->size, (unsigned)imm, op->flags);
                     break;
                 case XXEMUL_A64_FP_FUSED:
-                    if (fpcr) goto stopped;
                     fp_scalar_fused(emulator, d, n, m, op->size, op->flags, (unsigned)imm);
                     break;
+                case XXEMUL_A64_FMUL_S: fp_scalar_arithmetic(emulator, d, n, m, 4, 0); break;
+                case XXEMUL_A64_FDIV_S: fp_scalar_arithmetic(emulator, d, n, m, 4, 1); break;
+                case XXEMUL_A64_FADD_S: fp_scalar_arithmetic(emulator, d, n, m, 4, 2); break;
+                case XXEMUL_A64_FSUB_S: fp_scalar_arithmetic(emulator, d, n, m, 4, 3); break;
+                case XXEMUL_A64_FMUL_D: fp_scalar_arithmetic(emulator, d, n, m, 8, 0); break;
+                case XXEMUL_A64_FDIV_D: fp_scalar_arithmetic(emulator, d, n, m, 8, 1); break;
+                case XXEMUL_A64_FADD_D: fp_scalar_arithmetic(emulator, d, n, m, 8, 2); break;
+                case XXEMUL_A64_FSUB_D: fp_scalar_arithmetic(emulator, d, n, m, 8, 3); break;
                 case XXEMUL_A64_FP_BINARY:
-                    if (fpcr) goto stopped;
                     fp_scalar_binary(emulator, d, n, m, op->size, (unsigned)imm);
                     break;
                 case XXEMUL_A64_FP_COMPARE:
-                    if (fpcr) goto stopped;
                     cmp.width = 0u;
                     fp_scalar_compare(emulator, n, m, op->size, op->flags);
                     break;
                 case XXEMUL_A64_FP_SCALAR:
-                    if (fpcr) goto stopped;
                     fp_scalar_execute(emulator, aux, d, n, m, op->size, op->flags, (unsigned)imm);
                     break;
                 case XXEMUL_A64_FCSEL: {
-                    if (fpcr) goto stopped;
                     const unsigned from = xxemul_arm_compare_condition(emulator, &cmp, aux) ? n : m;
                     memmove(emulator->arm.v[d], emulator->arm.v[from], op->size);
                     memset(emulator->arm.v[d] + op->size, 0, 16u - op->size);
@@ -1460,7 +1473,6 @@ static uint64_t xxemul_arm64_run_blocks(xxemul *emulator, xxemul_arm64_view *vie
                                   emulator->arm.v[m], n, aux, op->size, 16u, op->flags);
                     break;
                 case XXEMUL_A64_VECTOR:
-                    if ((op->condition == ARM_VEC_FLOAT || op->condition == ARM_VEC_CONVERT) && fpcr) goto stopped;
                     arm_vec_execute(emulator->arm.v[d], emulator->arm.v[n], emulator->arm.v[m],
                                     op->condition, aux, op->size, op->flags, imm, 1);
                     break;
@@ -1513,6 +1525,8 @@ static uint64_t xxemul_arm64_run_blocks(xxemul *emulator, xxemul_arm64_view *vie
                     if (!view->block_length) { target = block_pc + (i + 1u) * 4u; goto jump; }
                     break;
                 default:
+                    if (op->kind == XXEMUL_A64_SYS_READ && aux == 1u && fp_active)
+                        arm_fp_accrue(state, fetestexcept(FE_ALL_EXCEPT));
                     if (op->kind == XXEMUL_A64_STOP || !xxemul_arm64_other(emulator, view, &cache, op)) goto stopped;
                     if (!view->block_length) { target = block_pc + (i + 1u) * 4u; goto jump; }
                     break;
@@ -1530,6 +1544,7 @@ static uint64_t xxemul_arm64_run_blocks(xxemul *emulator, xxemul_arm64_view *vie
         if (done < limit && pc == block_pc && view->block_length) goto replay;
     }
 stopped:
+    if (fp_active) arm_fp_end(state, &saved);
     xxemul_arm_settle_comparison(emulator, &cmp);
     *at = pc + i * 4u;
     return done + i;

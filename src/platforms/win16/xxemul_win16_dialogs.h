@@ -33,6 +33,8 @@ typedef struct win16_window_look {
 int win16_get_window_look(const xxemul_win16 *process, uint16_t handle, win16_window_look *look);
 /* GetWindow with a GW_* command, across all tasks. */
 uint16_t win16_related_window(const xxemul_win16 *process, uint16_t handle, uint16_t command);
+int win16_bring_to_top(xxemul_win16 *process, uint16_t handle);
+void win16_scroll_children(xxemul_win16 *process, uint16_t window, int16_t dx, int16_t dy);
 int win16_resource_window_move(xxemul_win16 *process, uint16_t handle, uint16_t flags,
                                int16_t x, int16_t y, int16_t width, int16_t height);
 xxemul_status win16_window_api(xxemul_win16 *process, uint16_t ordinal, const uint8_t *args, uint32_t *value, int *callback);

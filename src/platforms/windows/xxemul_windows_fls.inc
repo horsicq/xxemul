@@ -1,7 +1,6 @@
-/* Ordinary-thread FLS profile: independent indices and actual guest callbacks.
- * FlsGetValue2 is handled as the apiset twin of FlsGetValue. Explicit fibers
- * remain unsupported. No guest callback runs on abrupt termination or host
- * emulator destruction. */
+/* Thread and fiber local storage with independent indices and guest callbacks.
+ * No callback runs on abrupt termination or host emulator destruction. */
+static void win_fiber_release(xxemul_windows *, win_fiber *);
 static xxemul_status win_fls_continue(xxemul_windows *, int, xxemul_step_info *);
 static xxemul_status win_seh_terminate(xxemul_windows *, uint32_t);
 static xxemul_status win_onexit_halt(xxemul_windows *, uint32_t);
@@ -75,9 +74,9 @@ static int win_fls_api_name(const char *name)
            !strcmp(name, "FlsGetValue") || !strcmp(name, "FlsGetValue2") || !strcmp(name, "FlsSetValue");
 }
 
-static int win_fls_unsupported_name(const char *name)
+static int win_fiber_api_name(const char *name)
 {
-    return !strcmp(name, "CreateFiber") ||
+    return !strcmp(name, "CreateFiber") || !strcmp(name, "IsThreadAFiber") ||
            !strcmp(name, "CreateFiberEx") || !strcmp(name, "DeleteFiber") ||
            !strcmp(name, "SwitchToFiber") || !strcmp(name, "ConvertThreadToFiber") ||
            !strcmp(name, "ConvertThreadToFiberEx") || !strcmp(name, "ConvertFiberToThread");
@@ -101,13 +100,25 @@ static win_fls_frame *win_fls_new_frame(xxemul_windows *process, unsigned kind)
     return frame;
 }
 
+static uint64_t *win_fls_storage(xxemul_windows *process, unsigned owner)
+{
+    return owner < WIN_MAX_THREADS ? process->threads[owner].fls_values : process->fibers[owner - WIN_MAX_THREADS].fls_values;
+}
+
+static uint64_t *win_fls_current_values(xxemul_windows *process, win_thread_context *thread)
+{
+    return thread->fiber && thread->fiber <= WIN_MAX_FIBERS ? process->fibers[thread->fiber - 1u].fls_values : thread->fls_values;
+}
+
 static int win_fls_has_values(const xxemul_windows *process)
 {
     const win_thread_context *thread = &process->threads[process->thread_current];
     unsigned index;
     if (thread->fls_cleanup_done) return 0;
+    const uint64_t *values = thread->fiber && thread->fiber <= WIN_MAX_FIBERS ?
+                             process->fibers[thread->fiber - 1u].fls_values : thread->fls_values;
     for (index = 1u; index < WIN_FLS_SLOTS; ++index)
-        if (thread->fls_values[index]) return 1;
+        if (values[index]) return 1;
     return 0;
 }
 
@@ -129,6 +140,12 @@ static void win_fls_abandon_thread(xxemul_windows *process, size_t slot)
         if (process->fls_pending == index + 1u) process->fls_pending = 0u;
         win_fls_release_report(process, frame);
         memset(frame, 0, sizeof(*frame));
+    }
+    if (thread->fiber && thread->fiber <= WIN_MAX_FIBERS) {
+        win_fiber *fiber = &process->fibers[thread->fiber - 1u];
+        fiber->owns_stack = 0u; /* Released by normal thread teardown. */
+        win_fiber_release(process, fiber);
+        thread->fiber = 0u;
     }
     memset(thread->fls_values, 0, sizeof(thread->fls_values));
     thread->fls_top = 0u;
@@ -161,7 +178,7 @@ static xxemul_status win_fls_api(xxemul_windows *process, const char *name,
         entry->callback = width == 4u ? (uint32_t)arguments[0] : arguments[0];
         entry->allocated = 1u;
         entry->retiring = 0u;
-        for (owner = 0u; owner < WIN_MAX_THREADS; ++owner) process->threads[owner].fls_values[index] = 0u;
+        for (owner = 0u; owner < WIN_MAX_THREADS + WIN_MAX_FIBERS; ++owner) win_fls_storage(process, owner)[index] = 0u;
         *result = index;
         return XXEMUL_STATUS_OK;
     }
@@ -173,18 +190,18 @@ static xxemul_status win_fls_api(xxemul_windows *process, const char *name,
     if (entry->retiring) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     if (!strcmp(name, "FlsGetValue") || !strcmp(name, "FlsGetValue2")) {
         /* The newer entry reads the slot without clearing a pending error. */
-        *result = thread->fls_values[index];
+        *result = win_fls_current_values(process, thread)[index];
         if (!strcmp(name, "FlsGetValue")) process->last_error = 0u;
     } else if (!strcmp(name, "FlsSetValue")) {
-        thread->fls_values[index] = width == 4u ? (uint32_t)arguments[1] : arguments[1];
+        win_fls_current_values(process, thread)[index] = width == 4u ? (uint32_t)arguments[1] : arguments[1];
         *result = 1u;
     } else {
         win_fls_frame *frame;
         int callbacks = 0;
-        for (owner = 0u; owner < WIN_MAX_THREADS; ++owner)
-            if (process->threads[owner].fls_values[index] && entry->callback) callbacks = 1;
+        for (owner = 0u; owner < WIN_MAX_THREADS + WIN_MAX_FIBERS; ++owner)
+            if (win_fls_storage(process, owner)[index] && entry->callback) callbacks = 1;
         if (!callbacks) {
-            for (owner = 0u; owner < WIN_MAX_THREADS; ++owner) process->threads[owner].fls_values[index] = 0u;
+            for (owner = 0u; owner < WIN_MAX_THREADS + WIN_MAX_FIBERS; ++owner) win_fls_storage(process, owner)[index] = 0u;
             entry->allocated = 0u;
             entry->callback = 0u;
             *result = 1u;
@@ -195,9 +212,9 @@ static xxemul_status win_fls_api(xxemul_windows *process, const char *name,
         frame->slot = (uint16_t)index;
         frame->generation = entry->generation;
         frame->callback = entry->callback;
-        for (owner = 0u; owner < WIN_MAX_THREADS; ++owner) {
-            frame->values[owner] = process->threads[owner].fls_values[index];
-            process->threads[owner].fls_values[index] = 0u;
+        for (owner = 0u; owner < WIN_MAX_THREADS + WIN_MAX_FIBERS; ++owner) {
+            frame->values[owner] = win_fls_storage(process, owner)[index];
+            win_fls_storage(process, owner)[index] = 0u;
         }
         entry->retiring = 1u;
         process->fls_pending = (uint8_t)(frame - process->fls_frames + 1u);
@@ -332,7 +349,7 @@ static xxemul_status win_fls_continue(xxemul_windows *process, int returned, xxe
             return status;
         }
     } else if (frame->kind == WIN_FLS_FREE) {
-        while (frame->cursor < WIN_MAX_THREADS) {
+        while (frame->cursor < WIN_MAX_THREADS + WIN_MAX_FIBERS) {
             uint64_t value = frame->values[frame->cursor++];
             if (value) return win_fls_invoke(process, frame, frame->callback, value, info);
         }
@@ -344,21 +361,27 @@ static xxemul_status win_fls_continue(xxemul_windows *process, int returned, xxe
             entry->callback = 0u;
         }
     } else {
+        uint64_t *values = win_fls_current_values(process, thread);
+        if (frame->kind == WIN_FLS_FIBER_DELETE) {
+            if (frame->exit_code >= WIN_MAX_FIBERS) return XXEMUL_STATUS_INVALID_ARGUMENT;
+            values = process->fibers[frame->exit_code].fls_values;
+        }
         while (frame->cursor < WIN_FLS_SLOTS) {
             uint64_t value;
             win_fls_slot *entry;
             index = frame->cursor++;
             entry = &process->fls_slots[index];
             if (!entry->allocated || entry->retiring || entry->generation != frame->generations[index]) continue;
-            value = thread->fls_values[index];
-            thread->fls_values[index] = 0u;
+            value = values[index];
+            values[index] = 0u;
             if (value && entry->callback) {
                 frame->slot = (uint16_t)index;
                 frame->generation = entry->generation;
                 return win_fls_invoke(process, frame, entry->callback, value, info);
             }
         }
-        thread->fls_cleanup_done = 1u;
+        if (frame->kind == WIN_FLS_FIBER_DELETE) win_fiber_release(process, &process->fibers[frame->exit_code]);
+        else thread->fls_cleanup_done = 1u;
     }
     {
         unsigned kind = frame->kind;

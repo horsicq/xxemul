@@ -79,7 +79,7 @@ static void draw_window(xxemul_win16 *root, uint16_t handle, screen_rect clip, u
     if (look.caption_height) {
         screen_rect caption = area;
         if (caption.bottom > client.top) caption.bottom = client.top;
-        fill(pixels, caption, caption_color);
+        fill(pixels, caption, task->flash_window == handle ? UINT32_C(0xff808080) : caption_color);
     }
     unsigned width, height;
     const uint32_t *source = win16_window_pixels(task, handle, &width, &height);
@@ -90,6 +90,18 @@ static void draw_window(xxemul_win16 *root, uint16_t handle, screen_rect clip, u
             for (int32_t x = area.left; x < area.right && x - rect[0] < (int32_t)width; ++x)
                 if (row[x - rect[0]] >> 24u) pixels[y * SCREEN_WIDTH + x] = row[x - rect[0]] | UINT32_C(0xff000000);
         }
+    }
+    int bounds[4] = {area.left, area.top, area.right, area.bottom};
+    if (win16_menu_bar(task, handle, rect[0], rect[1] + look.caption_height, bounds, pixels)) {
+        *drawn = 1;
+        int top = rect[1] + look.caption_height + win16_menu_height(task, handle);
+        if (client.top < top) client.top = top;
+    }
+    if (task->caret.window == handle && !task->caret.hidden) {
+        const int32_t origin[] = {rect[0] + task->caret.x,
+            rect[1] + look.caption_height + win16_menu_height(task, handle) + task->caret.y};
+        win16_draw_caret(task, pixels, origin, client.left, client.top, client.right, client.bottom);
+        *drawn = 1;
     }
     draw_children(root, handle, client, pixels, depth, drawn);
 }
@@ -134,8 +146,9 @@ int xxemul_win16_render_screen(const xxemul *emulator, uint32_t *pixels, int *ar
     screen_rect screen = {0, 0, SCREEN_WIDTH, SCREEN_HEIGHT};
     fill(pixels, screen, desktop_color);
     draw_children(root, DESKTOP, screen, pixels, 0u, &drawn);
-    if (!drawn) return 0;
     const xxemul_win16 *task = xxemul_win16_focused_task(emulator);
+    if (task->popup) win16_draw_popup(task, pixels);
+    else if (!drawn) return 0;
     int visible = task->cursor_count >= 0 && task->current_cursor;
     if (visible && draw_module_cursor(task, pixels)) visible = 0;
     if (arrow) *arrow = visible;
@@ -161,7 +174,8 @@ static uint16_t window_at(xxemul_win16 *root, uint16_t parent, int32_t x, int32_
         if (!task || !win16_get_window_look(task, handle, &look) || !look.visible || look.disabled ||
             !win16_resource_window_rect(task, handle, 1, rect) ||
             x < rect[0] || y < rect[1] || x >= rect[2] || y >= rect[3]) continue;
-        uint16_t child = y < rect[1] + look.caption_height ? 0u : window_at(root, handle, x, y, depth + 1u);
+        uint16_t child = y < rect[1] + look.caption_height + win16_menu_height(task, handle) ?
+            0u : window_at(root, handle, x, y, depth + 1u);
         return child ? child : handle;
     }
     return 0u;
@@ -177,6 +191,10 @@ static uint16_t button_flags(const xxemul_win16 *task)
 static xxemul_status post_mouse(xxemul_win16 *root, uint16_t id, unsigned button)
 {
     xxemul_win16 *focused = xxemul_win16_focused_task(root->cpu);
+    if (focused->popup) {
+        win16_menu_button(focused, 0u, focused->pointer_x, focused->pointer_y, id);
+        return XXEMUL_STATUS_OK;
+    }
     uint16_t handle = focused->window_capture;
     int captured = handle != 0u;
     if (!captured) handle = window_at(root, DESKTOP, focused->pointer_x, focused->pointer_y, 0u);
@@ -184,7 +202,10 @@ static xxemul_status post_mouse(xxemul_win16 *root, uint16_t id, unsigned button
     int32_t origin[2];
     if (!task || !win16_window_client_origin(task, handle, origin)) return XXEMUL_STATUS_OK;
     int32_t x = task->pointer_x - origin[0], y = task->pointer_y - origin[1];
-    if (!captured && y < 0) return XXEMUL_STATUS_OK; /* the caption */
+    if (!captured && y < 0) {
+        win16_menu_button(task, handle, task->pointer_x, task->pointer_y, id);
+        return XXEMUL_STATUS_OK;
+    }
     win16_window_look look;
     if (!win16_get_window_look(task, handle, &look)) return XXEMUL_STATUS_OK;
     if (!captured && look.cursor && id == WM_MOUSEMOVE) task->current_cursor = look.cursor;
@@ -281,6 +302,8 @@ static xxemul_status key_input(xxemul_win16 *task, const xxemul_input_event *eve
                       (was_down ? UINT32_C(0x40000000) : 0u) | (event->pressed ? 0u : UINT32_C(0x80000000));
     int system = alt || key == VK_MENU;
     if (event->pressed) task->last_key_lparam = lparam;
+    if (event->pressed && win16_menu_key(task, key, alt)) return XXEMUL_STATUS_OK;
+    if (task->popup) return XXEMUL_STATUS_OK;
     uint16_t id = event->pressed ? (system ? WM_SYSKEYDOWN : WM_KEYDOWN) : (system ? WM_SYSKEYUP : WM_KEYUP);
     xxemul_status status = post_key(task, id, key, lparam);
     if (status == XXEMUL_STATUS_OK && event->pressed && !system && (key == 0x0du || key == 0x08u || key == 0x09u || key == 0x1bu))
@@ -330,6 +353,7 @@ xxemul_status xxemul_win16_device_input(xxemul *emulator, const xxemul_input_eve
     }
     case XXEMUL_INPUT_KEY: return key_input(focused, event);
     case XXEMUL_INPUT_TEXT: {
+        if (focused->popup) return XXEMUL_STATUS_OK;
         uint16_t character = ansi_character(event->codepoint);
         if (character < 0x20u || character == 0x7fu || (event->modifiers & (XXEMUL_MOD_CTRL | XXEMUL_MOD_ALT)) == XXEMUL_MOD_CTRL)
             return XXEMUL_STATUS_OK;

@@ -2,8 +2,8 @@
  * SPDX-License-Identifier: MIT */
 /* AArch32 VFP and Advanced SIMD (A32 and T32), read from the instruction word.
  * D and S registers lie one after another in the low half of the vector
- * registers. Round to nearest, no exception flags; the status register keeps
- * its condition flags in fpsr. Included by xxemul_arm.c after xxemul_arm_fp.h. */
+ * registers. The FPSCR control and status fields share the A64 FPCR and
+ * FPSR storage. Included by xxemul_arm.c after xxemul_arm_fp.h. */
 #ifndef XXEMUL_ARM_VFP_H
 #define XXEMUL_ARM_VFP_H
 
@@ -41,17 +41,29 @@ static uint64_t simd_saturate(int64_t value, unsigned size, int is_signed)
     return (uint64_t)(value > top ? top : value < low ? low : value);
 }
 
+/* Use the same split as the saved ARM Linux signal context. */
+#define VFP_STATUS_MASK UINT32_C(0xf800009f)
+#define VFP_CONTROL_MASK UINT32_C(0x07f79f00)
+
+static inline uint32_t vfp_fpscr(const xxemul_arm_state *state)
+{
+    return (state->fpsr & VFP_STATUS_MASK) | (state->fpcr & VFP_CONTROL_MASK);
+}
+
 static int vfp_transfer(xxemul *e, uint32_t w)
 {
     const unsigned rt = w >> 12 & 15, vn = w >> 16 & 15, n = w >> 7 & 1;
     if ((w & 0x0fff0fffu) == 0x0ef10a10u) { /* VMRS */
         if (rt == 15) e->arm.pstate = (e->arm.pstate & UINT32_C(0x0fffffff)) | (e->arm.fpsr & UINT32_C(0xf0000000));
-        else vfp_core_put(e, rt, e->arm.fpsr);
+        else vfp_core_put(e, rt, vfp_fpscr(&e->arm));
         return 1;
     }
     if ((w & 0x0fff0fffu) == 0x0ee10a10u) { /* VMSR */
-        e->arm.fpsr = (uint32_t)vfp_core(e, rt);
-        return !(e->arm.fpsr & UINT32_C(0x07c00000)); /* Only the default rounding. */
+        if (rt == 15u) return 0;
+        const uint32_t value = (uint32_t)vfp_core(e, rt);
+        e->arm.fpsr = value & VFP_STATUS_MASK;
+        e->arm.fpcr = value & VFP_CONTROL_MASK;
+        return 1;
     }
     if ((w & 0x0fe00f7fu) == 0x0e000a10u) {
         uint8_t *s = vfp_s(e, vn << 1 | n);
@@ -133,8 +145,11 @@ static vfp_operation vfp_decode(uint32_t w)
         switch (vn) {
             case 0: result.kind = vn_high ? VFP_ABS : VFP_MOV; break;
             case 1: result.kind = vn_high ? VFP_SQRT : VFP_NEG; break;
-            case 4: result.kind = VFP_CMP; break;
-            case 5: result.kind = VFP_CMP_ZERO; break;
+            case 4:
+            case 5:
+                result.kind = vn == 4 ? VFP_CMP : VFP_CMP_ZERO;
+                result.n = (uint8_t)vn_high; /* VCMPE signals on any NaN. */
+                break;
             case 7:
                 if (!vn_high) break;
                 result.kind = VFP_CHANGE_WIDTH;
@@ -204,8 +219,10 @@ static void vfp_execute(xxemul *e, unsigned op, unsigned d, unsigned n, unsigned
             break;
         case VFP_CMP:
         case VFP_CMP_ZERO:
-            e->arm.fpsr = (e->arm.fpsr & UINT32_C(0x0fffffff)) |
-                          fp_nzcv(fp_get(to, 0, size), op == VFP_CMP ? fp_get(from, 0, size) : 0.0);
+            x = fp_get(to, 0, size);
+            y = op == VFP_CMP ? fp_get(from, 0, size) : 0.0;
+            if (n && (x != x || y != y)) e->arm.fpsr |= 1u;
+            e->arm.fpsr = (e->arm.fpsr & UINT32_C(0x0fffffff)) | fp_nzcv(x, y);
             break;
         case VFP_CHANGE_WIDTH:
             fp_put(to, 0, 12 - size, fp_get(from, 0, size));
@@ -218,7 +235,8 @@ static void vfp_execute(xxemul *e, unsigned op, unsigned d, unsigned n, unsigned
             break;
         case VFP_TO_UNSIGNED:
         case VFP_TO_SIGNED:
-            arm_vector_put(to, 0, 4, fp_to_integer(fp_get(from, 0, size), 32, op == VFP_TO_SIGNED, n));
+            /* VCVT truncates, VCVTR uses FPSCR.RMode. */
+            arm_vector_put(to, 0, 4, fp_to_integer(fp_get(from, 0, size), 32, op == VFP_TO_SIGNED, n ? 3u : (e->arm.fpcr >> 22 & 3u)));
             break;
     }
 }
@@ -690,12 +708,21 @@ static int xxemul_arm_vfp(xxemul *e, uint64_t pc, xxemul_status *status)
     if (e->mode == XXEMUL_MODE_ARM_A32 && arm32_core(e, w, pc, status)) return 1;
     if (w >> 28 == 15) {
         if (simd_memory(e, w, status)) return 1;
-        if (!simd_data(e, w)) return 0;
+        /* AArch32 Advanced SIMD always rounds to nearest. */
+        fenv_t saved;
+        xxemul_fp_begin(&saved, FE_TONEAREST);
+        const int handled = simd_data(e, w);
+        arm_fp_end(&e->arm, &saved);
+        if (!handled) return 0;
     } else {
         if ((w >> 25 & 7) != 6 && (w >> 24 & 15) != 14) return 0;
         if (!vfp_transfer(e, w)) {
             if (vfp_memory(e, w, pc, status)) return 1;
-            if (!vfp_data(e, w)) return 0;
+            fenv_t saved;
+            arm_fp_begin(&e->arm, &saved);
+            const int handled = vfp_data(e, w);
+            arm_fp_end(&e->arm, &saved);
+            if (!handled) return 0;
         }
     }
     *status = XXEMUL_STATUS_OK;

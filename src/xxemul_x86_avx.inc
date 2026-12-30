@@ -47,8 +47,10 @@ static xxemul_status avx_address(xxemul *e, const cdisasm_x86_instruction *in, c
 static xxemul_status avx_preflight_memory(xxemul *e, uint64_t address, unsigned n)
 {
     uint8_t probe[32];
-    if (XXEMUL_ENABLE_WINDOWS && e->windows)
+#if XXEMUL_ENABLE_WINDOWS
+    if (e->windows)
         return xxemul_windows_memory_access(e->windows, address, n, 1u, 1) ? XXEMUL_STATUS_OK : XXEMUL_STATUS_ADDRESS_FAULT;
+#endif
 #if XXEMUL_ENABLE_MSDOS
     if (e->dos_mode) {
         if (xxemul_x86_win16_memory(e, address, n)) return XXEMUL_STATUS_OK;

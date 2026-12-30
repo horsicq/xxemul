@@ -14,7 +14,7 @@ enum rv_block_kind {
     RV_ALUI, RV_ALU, RV_MUL, RV_LOAD, RV_LOAD_BYTE, RV_LOAD_WORD, RV_LOAD_DOUBLE,
     RV_STORE, RV_STORE_BYTE, RV_STORE_WORD, RV_STORE_DOUBLE, RV_JAL, RV_JALR,
     RV_BEQ, RV_BNE, RV_BLT, RV_BGE, RV_BLTU, RV_BGEU,
-    RV_FLOAD, RV_FSTORE, RV_FP, RV_FP_INT, RV_FP_FUSED,
+    RV_FLOAD, RV_FSTORE, RV_FP, RV_FP_INT, RV_FP_FUSED, RV_FP_FMADD_S, RV_FP_FMADD_D,
     RV_ADDI_BRANCH, RV_ADD_BRANCH, RV_XOR_BRANCH, RV_VALUE_PAIR, RV_MOVE_PAIR, RV_ADDI_PAIR, RV_ADD_PAIR,
     RV_LOAD_BYTE_PAIR, RV_LOAD_WORD_PAIR, RV_LOAD_DOUBLE_PAIR, RV_LOAD_BYTE_STORE,
     RV_STORE_BYTE_PAIR, RV_STORE_BYTE_BRANCH
@@ -27,7 +27,7 @@ typedef struct {
 
 typedef struct {
     uint64_t pc, generation;
-    uint8_t wide, count, length;
+    uint8_t wide, count, length, frm, uses_fp;
     rv_block_op op[RV_BLOCK_LENGTH];
     uint8_t bytes[RV_BLOCK_LENGTH * 4];
 } rv_block;
@@ -42,7 +42,7 @@ static inline uint64_t rv_fast_width(uint64_t value, int wide)
     return wide ? value : (uint64_t)(int64_t)(int32_t)value;
 }
 
-static int rv_decode_block_op(rv_block_op *op, uint32_t word, uint64_t pc, int wide)
+static int rv_decode_block_op(rv_block_op *op, uint32_t word, uint64_t pc, int wide, unsigned frm)
 {
     const unsigned size = (word & 3u) == 3u ? 4u : 2u, bits = wide ? 64u : 32u;
     unsigned opcode, funct3, funct7;
@@ -105,7 +105,7 @@ static int rv_decode_block_op(rv_block_op *op, uint32_t word, uint64_t pc, int w
             return 1;
         case 0x53: {
             const unsigned format = funct7 & 3u, operation = funct7 >> 2;
-            const unsigned rm = funct3 == 7u ? 0u : funct3;
+            const unsigned rm = funct3 == 7u ? frm : funct3;
             if (format > 1u || !rv_fp_valid(operation, op->b, funct3, rm, (int)format, wide)) return 0;
             op->kind = rv_fp_writes_integer(operation) ? RV_FP_INT : RV_FP;
             op->alternate = (uint8_t)format;
@@ -117,11 +117,13 @@ static int rv_decode_block_op(rv_block_op *op, uint32_t word, uint64_t pc, int w
         case 0x47:
         case 0x4b:
         case 0x4f:
-            if ((funct7 & 3u) > 1u || funct3 == 5u || funct3 == 6u) return 0;
+            if (funct3 == 7u) funct3 = frm;
+            if ((funct7 & 3u) > 1u || funct3 > 4u) return 0;
             op->kind = RV_FP_FUSED;
             op->alternate = (uint8_t)(funct7 & 1u);
             op->bits = (uint8_t)((opcode >> 2) & 3u);
-            op->funct = funct3 == 7u ? 0u : (uint8_t)funct3;
+            op->funct = (uint8_t)funct3;
+            if (!op->funct && !op->bits) op->kind = op->alternate ? RV_FP_FMADD_D : RV_FP_FMADD_S;
             op->imm = funct7 >> 2;
             return 1;
         case 0x13:
@@ -197,8 +199,9 @@ static inline void rv_pair_ops(rv_block_op *previous, const rv_block_op *op)
     }
 }
 
-static void rv_build_block(rv_block *block, const uint8_t *start, unsigned available, uint64_t pc, int wide)
+static void rv_build_block(rv_block *block, const uint8_t *start, unsigned available, uint64_t pc, int wide, unsigned frm)
 {
+    block->uses_fp = 0;
     unsigned count = 0u, length = 0u;
     while (count < RV_BLOCK_LENGTH && available - length >= 2u) {
         const uint8_t *p = start + length;
@@ -207,7 +210,8 @@ static void rv_build_block(rv_block *block, const uint8_t *start, unsigned avail
         rv_block_op *op = &block->op[count];
         if (size > available - length) break;
         word = size == 4u ? xxemul_integer_word(p, 1) : (uint32_t)xxemul_integer_load(p, 2u, 1);
-        if (!rv_decode_block_op(op, word, pc + length, wide)) break;
+        if (!rv_decode_block_op(op, word, pc + length, wide, frm)) break;
+        if (op->kind >= RV_FP && op->kind <= RV_FP_FMADD_D) block->uses_fp = 1;
         if (count) rv_pair_ops(op - 1, op);
         length += size;
         op->end = (uint8_t)length;
@@ -216,6 +220,7 @@ static void rv_build_block(rv_block *block, const uint8_t *start, unsigned avail
     }
     block->pc = pc;
     block->wide = (uint8_t)wide;
+    block->frm = (uint8_t)frm;
     block->count = (uint8_t)count;
     block->length = (uint8_t)length;
     memcpy(block->bytes, start, length);

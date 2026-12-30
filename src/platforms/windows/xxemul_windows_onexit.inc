@@ -106,7 +106,7 @@ static xxemul_status win_onexit_initialize(xxemul_windows *process, uint64_t add
     return XXEMUL_STATUS_OK;
 }
 
-static xxemul_status win_onexit_next(xxemul_windows *process, uint64_t address, win_onexit_cursor *cursor,
+static xxemul_status win_onexit_registered(xxemul_windows *process, uint64_t address, win_onexit_cursor *cursor,
                                     uint64_t *target, uint64_t *result)
 {
     const uint8_t width = win_word_size(process->emulator);
@@ -134,6 +134,21 @@ static xxemul_status win_onexit_next(xxemul_windows *process, uint64_t address, 
     if (!win_onexit_store(process, address, &(win_onexit_table){0})) return XXEMUL_STATUS_ADDRESS_FAULT;
     win_onexit_free(process, table.first);
     return XXEMUL_STATUS_OK;
+}
+
+static xxemul_status win_crt_exit_leaks(xxemul_windows *process, uint64_t *target);
+
+static xxemul_status win_onexit_next(xxemul_windows *process, uint64_t address, win_onexit_cursor *cursor,
+                                     uint64_t *target, uint64_t *result)
+{
+    xxemul_status status = win_onexit_registered(process, address, cursor, target, result);
+    /* Run the check after cleanup callbacks, which can release blocks or
+     * change the debug flags. The dump returns through this same walker. */
+    if (status == XXEMUL_STATUS_OK && !*target && cursor->check_leaks) {
+        cursor->check_leaks = 0;
+        return win_crt_exit_leaks(process, target);
+    }
+    return status;
 }
 
 static win_onexit_kind win_onexit_execution(const char *name)
@@ -243,6 +258,7 @@ static int win_onexit_x86_api(xxemul_windows *process, const char *name, uint64_
     }
     win_onexit_frame *frame = &thread->onexit_frames[thread->onexit_depth++];
     *frame = (win_onexit_frame){
+        .cursor.check_leaks = (uint8_t)(kind == WIN_ONEXIT_FULL),
         .table = kind == WIN_ONEXIT_TABLE ? argument : win_onexit_table_address(process, kind == WIN_ONEXIT_QUICK),
         .call_sp = call_sp, .callback_sp = aligned_sp - reserved, .return_ip = return_ip,
         .code = (uint32_t)argument, .terminate = (uint8_t)(kind == WIN_ONEXIT_FULL || kind == WIN_ONEXIT_QUICK)

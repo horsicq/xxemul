@@ -212,8 +212,11 @@ static void win_rtti_pre(win_rtti_parser *p, uint16_t id)
         break;
     case WIN_RTTI_POINTER:
         if (child->kind == WIN_RTTI_FUNCTION) {
+            const win_rtti_type *result = &p->types[child->child];
+            const int nested = result->kind == WIN_RTTI_POINTER &&
+                               p->types[result->child].kind == WIN_RTTI_FUNCTION;
             win_rtti_pre(p, child->child);
-            win_rtti_write(p, " (");
+            win_rtti_write(p, nested ? "(" : " (");
             win_rtti_write(p, child->label);
             if (type->name.size || (type->modifiers & WIN_RTTI_UNALIGNED))
                 win_rtti_write(p, " ");
@@ -284,6 +287,8 @@ static void win_rtti_post(win_rtti_parser *p, uint16_t id)
 static uint16_t win_rtti_parse_type(win_rtti_parser *p);
 static win_rtti_span win_rtti_qualified(win_rtti_parser *p);
 static uint16_t win_rtti_function(win_rtti_parser *p, int member);
+static uint8_t win_rtti_read_cv(win_rtti_parser *p, int *member);
+static uint8_t win_rtti_read_modifiers(win_rtti_parser *p);
 static win_rtti_span win_rtti_symbol(win_rtti_parser *p, int address);
 
 static win_rtti_span win_rtti_simple_name(win_rtti_parser *p)
@@ -369,7 +374,15 @@ static win_rtti_span win_rtti_symbol(win_rtti_parser *p, int address)
     const char *access = NULL;
     const char *storage = NULL;
     int member = 0;
-    if (function_class == 'Y' || function_class == 'Z') {
+    uint16_t symbol_type = 0u;
+    if (address && win_rtti_take(p, '3')) {
+        /* A global data address encodes its type and trailing qualifiers. */
+        symbol_type = win_rtti_parse_type(p);
+        win_rtti_type *object = &p->types[symbol_type];
+        if (!p->failed && object->kind == WIN_RTTI_POINTER)
+            object->modifiers |= win_rtti_read_modifiers(p);
+        if (!p->failed) object->cv |= win_rtti_read_cv(p, NULL);
+    } else if (function_class == 'Y' || function_class == 'Z') {
         ++p->at;
     } else if (function_class >= 'A' && function_class <= 'X') {
         static const char *const access_labels[] = {"private: ", "protected: ", "public: "};
@@ -383,18 +396,18 @@ static win_rtti_span win_rtti_symbol(win_rtti_parser *p, int address)
     } else {
         p->failed = 1;
     }
-    const uint16_t function = p->failed ? 0u : win_rtti_function(p, member);
+    if (!p->failed && !symbol_type) symbol_type = win_rtti_function(p, member);
     p->refs = scope;
     const size_t start = p->used;
     if (!p->failed) {
-        const win_rtti_type *signature = &p->types[function];
+        const win_rtti_type *signature = &p->types[symbol_type];
         if (address) win_rtti_write(p, "&");
         if (access) win_rtti_write(p, access);
         if (storage) win_rtti_write(p, storage);
-        win_rtti_pre(p, function);
+        win_rtti_pre(p, symbol_type);
         win_rtti_write(p, " ");
         win_rtti_write_span(p, name);
-        win_rtti_post(p, function);
+        win_rtti_post(p, symbol_type);
         if (member && signature->cv && !signature->modifiers && !signature->reference && !signature->no_throw)
             win_rtti_write(p, " ");
     }

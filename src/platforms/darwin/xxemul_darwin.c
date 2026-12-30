@@ -501,6 +501,15 @@ xxemul_status xxemul_darwin_resolve_import(xxemul_darwin *process, const char *n
                                            "_getenv",
                                            "_setlocale",
                                            "_atoi",
+                                           "_atol",
+                                           "_atoll",
+                                           "_atof",
+                                           "_strtof",
+                                           "_strtod",
+                                           "_strtold",
+                                           "_strtoll",
+                                           "_strtoull",
+                                           "_strtoul",
                                            "___error",
                                            "___maskrune",
                                            "___toupper",
@@ -1326,6 +1335,8 @@ static xxemul_status scan_input(xxemul_darwin *process)
     return XXEMUL_STATUS_OK;
 }
 
+#include "xxemul_darwin_number.inc"
+
 static xxemul_status call_libc(xxemul_darwin *process, const char *name)
 {
     xxemul_arm_state *state = &process->emulator->arm;
@@ -1632,6 +1643,53 @@ static xxemul_status call_libc(xxemul_darwin *process, const char *name)
     if (strcmp(name, "_atoi") == 0) {
         if (s == NULL) return XXEMUL_STATUS_ADDRESS_FAULT;
         state->gpr[0] = (uint32_t)strtol(s, NULL, 10);
+        return XXEMUL_STATUS_OK;
+    }
+    if (!strcmp(name, "_strtoul") || !strcmp(name, "_strtoll") || !strcmp(name, "_strtoull") ||
+        !strcmp(name, "_atol") || !strcmp(name, "_atoll")) {
+        enum { DARWIN_EINVAL = 22, DARWIN_ERANGE = 34 };
+        const int with_end = name[1] == 's';
+        const int base = with_end ? (int32_t)c : 10;
+        uint64_t value = 0, consumed = 0;
+        int error = 0;
+        if (s == NULL) return XXEMUL_STATUS_ADDRESS_FAULT;
+        if (base == 0 || (base >= 2 && base <= 36)) {
+            char *end;
+            /* Both long and long long are 64 bits for these Darwin targets. */
+            errno = 0;
+            if (!strcmp(name, "_strtoul") || !strcmp(name, "_strtoull")) value = (uint64_t)strtoull(s, &end, base);
+            else value = (uint64_t)strtoll(s, &end, base);
+            consumed = (uint64_t)(end - s);
+            if (errno == ERANGE) error = DARWIN_ERANGE;
+        }
+        if (!consumed) error = DARWIN_EINVAL;
+        if (error && !store(process, process->base + 0x1400u, 4, error)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        if (with_end && b && !store(process, b, 8, a + consumed)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        state->gpr[0] = value;
+        return XXEMUL_STATUS_OK;
+    }
+    if (!strcmp(name, "_atof") || !strcmp(name, "_strtof") || !strcmp(name, "_strtod") || !strcmp(name, "_strtold")) {
+        char *end;
+        const int single = !strcmp(name, "_strtof");
+        const int extended = darwin_is_x86(process) && !strcmp(name, "_strtold");
+        uint64_t significand = 0;
+        unsigned se = 0;
+        double dval = 0;
+        float fval = 0;
+        if (!s) return XXEMUL_STATUS_ADDRESS_FAULT;
+        errno = 0;
+        if (single) fval = strtof(s, &end);
+        else dval = strtod(s, &end);
+        int error = extended ? darwin_extended(s, end, &significand, &se) : errno;
+        if (error == ERANGE && !store(process, process->base + 0x1400u, 4, 34u)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        if (name[1] == 's' && b && !store(process, b, 8, a + (uint64_t)(end - s))) return XXEMUL_STATUS_ADDRESS_FAULT;
+        if (extended) {
+            xxemul_x87_push_extended(process->emulator, significand, se);
+        } else {
+            uint8_t *reg = darwin_is_x86(process) ? process->emulator->x86.xmm[0] : state->v[0];
+            if (single) memcpy(reg, &fval, sizeof(fval));
+            else memcpy(reg, &dval, sizeof(dval));
+        }
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "_strchr") == 0 || strcmp(name, "_strrchr") == 0) {

@@ -114,17 +114,23 @@ static int win_input_numeric_char(unsigned op, unsigned flags, const char *token
         const char *word = (!length ? ch == 't' : token[0] == 't') ? "true" : "false";
         return length < strlen(word) && ch == (uint8_t)word[length];
     }
-    if (ch == '+' || ch == '-') {
-        return !length || ((op == WIN_INPUT_DOUBLE || op == WIN_INPUT_FLOAT) &&
-                           (token[length - 1u] == 'e' || token[length - 1u] == 'E'));
-    }
+    const char *digits = token + (token[0] == '+' || token[0] == '-');
+    if (!length && (ch == '+' || ch == '-')) return 1;
     if (op == WIN_INPUT_DOUBLE || op == WIN_INPUT_FLOAT) {
+        const int hex = digits[0] == '0' && (digits[1] == 'x' || digits[1] == 'X');
+        const char *markers = hex ? "pP" : "eE";
         if (ch >= '0' && ch <= '9') return 1;
-        if (ch == '.') return !strpbrk(token, ".eE");
-        if (ch == 'e' || ch == 'E') return strpbrk(token, "0123456789") && !strpbrk(token, "eE");
+        if (ch == '+' || ch == '-') return length && strchr(markers, token[length - 1u]) != NULL;
+        if (ch == 'x' || ch == 'X') return digits[0] == '0' && !digits[1];
+        if (strpbrk(digits, markers)) return 0;
+        if (ch == '.') return !strchr(digits, '.');
+        if (hex && ((ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F'))) return 1;
+        if (ch == (uint8_t)markers[0] || ch == (uint8_t)markers[1]) {
+            if (hex) digits += 2;
+            return strpbrk(digits, hex ? "0123456789abcdefABCDEF" : "0123456789") != NULL;
+        }
         return 0;
     }
-    const char *digits = token + (token[0] == '+' || token[0] == '-');
     unsigned radix = win_input_radix(flags);
     if ((ch == 'x' || ch == 'X') && (radix == 0u || radix == 16u) && digits[0] == '0' && !digits[1]) return 1;
     if (!radix) {
@@ -136,20 +142,26 @@ static int win_input_numeric_char(unsigned op, unsigned flags, const char *token
 
 /* A token can have more digits than its buffer holds. Leading zeros and the
  * digits past the last place are not kept; for a floating-point number the
- * scale counts the powers of ten that they stand for. */
+ * scale counts decimal powers for decimal input or binary powers for hex. */
 static int win_input_keep_character(unsigned op, const char *token, size_t length, size_t capacity, uint64_t ch, int64_t *scale)
 {
     const char *digits = token + (token[0] == '+' || token[0] == '-');
     if (op == WIN_INPUT_DOUBLE || op == WIN_INPUT_FLOAT) {
+        const int hex = digits[0] == '0' && (digits[1] == 'x' || digits[1] == 'X');
+        const int step = hex ? 4 : 1;
         const int fraction = strchr(digits, '.') != NULL;
-        if (strpbrk(digits, "eE")) return length + 1u < capacity;
-        if (ch < '0' || ch > '9') return 1;
-        if (ch == '0' && *digits && !strpbrk(digits, "123456789")) {
-            *scale -= fraction;
+        if (hex) digits += 2;
+        if (strpbrk(digits, hex ? "pP" : "eE")) return length + 1u < capacity;
+        if (!(ch >= '0' && ch <= '9') &&
+            !(hex && ((ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')))) return 1;
+        /* Keep a significant zero in .0 and distinguish 00 from a possible 0x prefix. */
+        if (ch == '0' && strchr(digits, '0') && (hex || fraction || digits[1]) &&
+            !strpbrk(digits, hex ? "123456789abcdefABCDEF" : "123456789")) {
+            if (fraction) *scale -= step;
             return 0;
         }
         if (length + 32u < capacity) return 1;
-        *scale += !fraction;
+        if (!fraction) *scale += step;
         return 0;
     }
     if (digits[0] == '0' && (digits[1] == 'x' || digits[1] == 'X')) digits += 2;
@@ -161,14 +173,17 @@ static int win_input_keep_character(unsigned op, const char *token, size_t lengt
  * stays as it is and fails later. */
 static void win_input_scale_token(char *token, size_t capacity, int64_t scale)
 {
-    char *exponent = strpbrk(token, "eE"), *end = NULL;
+    const int hex = strpbrk(token, "xX") != NULL;
+    char *exponent = strpbrk(token, hex ? "pP" : "eE"), *end = NULL;
     const size_t length = exponent ? (size_t)(exponent - token) : strlen(token);
     if (exponent) {
         const long value = strtol(exponent + 1, &end, 10);
         if (end == exponent + 1 || *end) return;
-        scale += value;
+        if (value > 0 && scale > INT64_MAX - value) scale = INT64_MAX;
+        else if (value < 0 && scale < INT64_MIN - value) scale = INT64_MIN;
+        else scale += value;
     }
-    (void)snprintf(token + length, capacity - length, "e%lld", (long long)scale);
+    (void)snprintf(token + length, capacity - length, "%c%lld", hex ? 'p' : 'e', (long long)scale);
 }
 
 static int win_input_store_number(xxemul_windows *process, uint64_t destination, unsigned op,

@@ -2,11 +2,12 @@
  * SPDX-License-Identifier: MIT */
 /* The MIPS32r2 floating unit with registers in pairs (FR = 0, what o32 "fp32"
  * and "fpxx" programs run with): a double is an even register and the odd one
- * above it, its high half. Round to nearest, no exception flags; a multiply
- * and add rounds twice, as release 2 does. Included by xxemul_mips.c. */
+ * above it, its high half. A multiply and add rounds twice, as release 2
+ * does. Included by xxemul_mips.c. */
 #ifndef XXEMUL_MIPS_FP_H
 #define XXEMUL_MIPS_FP_H
 #include <math.h>
+#include "xxemul_mips_fcsr.h"
 
 /* Keep the arithmetic out of the integer loop and use the same compiled
  * operations in both paths, including the host's choice of NaN operand. */
@@ -50,10 +51,6 @@ static void mips_fp_put(xxemul *e, unsigned f, int wide, double value)
         memcpy(&e->mips_fpr[f], &narrow, 4);
     }
 }
-static uint32_t mips_fp_word(double value)
-{
-    return value >= -2147483648.0 && value < 2147483648.0 ? (uint32_t)(int32_t)value : 0x7fffffffu;
-}
 /* COP1 but its branches; 0 when it is not described. */
 static MIPS_FP_OUT_OF_LINE int mips_fp_cop1(xxemul *e, uint32_t w, uint32_t *general)
 {
@@ -62,9 +59,16 @@ static MIPS_FP_OUT_OF_LINE int mips_fp_cop1(xxemul *e, uint32_t w, uint32_t *gen
     double a, b;
     switch (form) {
         case 0: general[ft] = e->mips_fpr[fs]; return 1;
-        case 2: general[ft] = fs == 31u ? (uint32_t)(e->mips_fcc & 1u) << 23 | (uint32_t)(e->mips_fcc >> 1) << 25 : 0; return fs == 31u;
+        case 2:
+            if (fs != 31u) return 0;
+            general[ft] = mips_fcsr_read(e);
+            return 1;
         case 3: general[ft] = e->mips_fpr[fs | 1u]; return 1;
         case 4: e->mips_fpr[fs] = general[ft]; return 1;
+        case 6:
+            if (fs != 31u) return 0;
+            mips_fcsr_write(e, (uint32_t)general[ft]);
+            return 1;
         case 7: e->mips_fpr[fs | 1u] = general[ft]; return 1;
         case 20:
             if (fn != 32u && fn != 33u) return 0;
@@ -81,6 +85,7 @@ static MIPS_FP_OUT_OF_LINE int mips_fp_cop1(xxemul *e, uint32_t w, uint32_t *gen
         if (wide && ft & 1u) return 0;
         b = mips_fp_get(e, ft, wide);
         const int holds = a != a || b != b ? fn & 1u : ((fn & 2u) && a == b) || ((fn & 4u) && a < b);
+        if ((fn & 8u) && (a != a || b != b)) e->mips_fcsr |= MIPS_FP_INVALID;
         e->mips_fcc = (uint8_t)((e->mips_fcc & ~(1u << cc)) | (unsigned)holds << cc);
         return 1;
     }
@@ -111,7 +116,7 @@ static MIPS_FP_OUT_OF_LINE int mips_fp_cop1(xxemul *e, uint32_t w, uint32_t *gen
         case 13:
         case 14:
         case 15:
-        case 36: e->mips_fpr[fd] = a != a ? 0x7fffffffu : mips_fp_word(fn == 13u ? trunc(a) : fn == 14u ? ceil(a) : fn == 15u ? floor(a) : nearbyint(a)); return 1;
+        case 36: e->mips_fpr[fd] = (uint32_t)mips_fp_integer(e, a, 0, (fn == 36u ? e->mips_fcsr : fn) & 3u); return 1;
         case 17:
         case 18:
         case 19: {

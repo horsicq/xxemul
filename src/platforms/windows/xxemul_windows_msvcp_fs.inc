@@ -66,25 +66,28 @@ static uint32_t win_fs_handle_path(xxemul_windows *process, const win_handle *en
 }
 
 static xxemul_status win_fs_final_path(xxemul_windows *process, const uint64_t *arg,
-                                       uint64_t *length, uint32_t *error)
+                                       uint64_t *length, uint32_t *error, int wide)
 {
-    char path[2052] = "\\\\?\\";
-    uint8_t bytes[4104];
-    const uint32_t flags = (uint32_t)arg[3];
+    char path[2052] = "\\\\?\\", native[2080];
+    const uint32_t flags = (uint32_t)arg[3] & ~8u; /* FILE_NAME_OPENED */
     *error = win_fs_handle_path(process, win_fs_file_handle(process, arg[0]), path + 4u);
     if (*error) return XXEMUL_STATUS_OK;
     const char *text = path;
     if (flags == 4u) text += 6u; /* VOLUME_NAME_NONE */
-    else if (flags != 0u) {
-        *error = flags == 1u || flags == 2u ? 3u : 87u;
+    else if (flags == 2u) {
+        unsigned drive = (unsigned)(toupper((unsigned char)path[4]) - 'A');
+        snprintf(native, sizeof(native), "\\Device\\HarddiskVolume%u%s", drive + 1u, path + 6u);
+        text = native;
+    } else if (flags != 0u) {
+        *error = flags == 1u ? 3u : 87u;
         return XXEMUL_STATUS_OK;
     }
-    const size_t units = win_path_to_utf16(text, bytes, sizeof(bytes) / 2u);
+    const size_t units = wide ? win_path_to_utf16(text, NULL, 0u) : win_path_to_ansi(text, NULL, 0u);
     if (units == SIZE_MAX) {
         *error = 206u;
     } else {
         const int fits = (uint32_t)arg[2] > units;
-        if (fits && !win_write(process, arg[1], bytes, (units + 1u) * 2u)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        if (fits && !win_write_path(process, arg[1], text, units + 1u, wide)) return XXEMUL_STATUS_ADDRESS_FAULT;
         *length = fits ? units : units + 1u;
     }
     return XXEMUL_STATUS_OK;
@@ -380,7 +383,7 @@ static xxemul_status win_msvcp_fs_call(xxemul_windows *process, const win_msvcp_
             status = win_fs_handle_attributes(process, arg, &error);
             break;
         case WIN_FS_FINAL_PATH:
-            status = win_fs_final_path(process, arg, &value, &error);
+            status = win_fs_final_path(process, arg, &value, &error, 1);
             pair = 1;
             break;
         case WIN_FS_CLOSE_HANDLE:

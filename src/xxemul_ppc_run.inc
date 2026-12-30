@@ -37,7 +37,8 @@ static uint64_t ppc_fast_run_integer64(xxemul *e, uint64_t limit)
     ppc_fast_code_ranges ranges;
     ppc_fast_code_range *code_range = NULL;
 #if PPC_FAST_INCLUDE_FP
-    int default_fp = 0;
+    fenv_t saved_fp;
+    int fp_active = 0;
 #endif
 
     if ((!wide_registers && e->cpu_id != CDISASM_PPC_CPU_PPC32) ||
@@ -308,20 +309,21 @@ static uint64_t ppc_fast_run_integer64(xxemul *e, uint64_t limit)
                 case PPC_FAST_FP_LOAD:
                 case PPC_FAST_FP_STORE: {
                     const unsigned kind = insn->kind;
-                    /* Classic PPC inherits the host rounding mode. The run
-                     * cannot call guest services or hooks between operations. */
-                    if (!default_fp) {
-                        if (fegetround() != FE_TONEAREST) goto stop_before_op;
-                        default_fp = 1;
+                    /* FPSCR instructions end a block, so rounding stays
+                     * constant and flags can accrue until the run ends. */
+                    if (!fp_active) {
+                        ppc_fp_begin(e, &saved_fp);
+                        fp_active = 1;
                     }
                     if (kind < PPC_FAST_FP_LOAD) {
                         const uint32_t word = (uint32_t)insn->immediate;
                         xxemul_status status;
-                        r->cr = ppc_fast_cr_pack(cr);
+                        /* Only FP comparisons can transfer a result to CR. */
+                        if (insn->flags & PPC_FAST_RECORD) r->cr = ppc_fast_cr_pack(cr);
                         status = kind == PPC_FAST_FP ? ppc_fp_execute(e, word) :
                                  kind == PPC_FAST_VSX ? ppc_vsx_execute(e, word) : ppc_vsx_indexed(e, word);
                         if (status != XXEMUL_STATUS_OK) goto stop_before_op;
-                        ppc_fast_cr_unpack(cr, r->cr);
+                        if (insn->flags & PPC_FAST_RECORD) ppc_fast_cr_unpack(cr, r->cr);
                     } else {
                         const unsigned flags = insn->flags, size = insn->size;
                         const int store = kind == PPC_FAST_FP_STORE, single = (flags & PPC_FAST_SINGLE) != 0;
@@ -417,6 +419,9 @@ stop_before_op:
         if (insn != block->op) pc = (pc + 4u * (uint64_t)(insn - block->op)) & address_mask;
         break;
     }
+#if PPC_FAST_INCLUDE_FP
+    if (fp_active) ppc_fp_end(e, &saved_fp);
+#endif
     if (done) {
         r->pc = pc;
         r->cr = ppc_fast_cr_pack(cr);

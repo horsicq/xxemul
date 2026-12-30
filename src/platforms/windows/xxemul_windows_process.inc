@@ -46,6 +46,22 @@ static void win_child_discard(xxemul_windows *process, win_child_process *child)
     memset(child,0,sizeof(*child));
 }
 
+/* Either event can happen first: the child exits, or its last process
+ * and thread handles close. Release both the slot and the tree's memory
+ * charge as soon as neither the parent nor a descendant needs it. */
+static void win_child_collect(xxemul_windows *process, size_t slot)
+{
+    if (slot >= WIN_MAX_CHILDREN) return;
+    win_child_process *child = &process->children[slot];
+    if (!child->active || !child->finished || win_child_referenced(process, slot)) return;
+    if (child->emulator) {
+        const xxemul_windows *nested = child->emulator->windows;
+        for (size_t i = 0u; i < WIN_MAX_CHILDREN; ++i)
+            if (nested->children[i].active) return;
+    }
+    win_child_discard(process, child);
+}
+
 static void win_children_destroy(xxemul_windows *process)
 {
     size_t i;
@@ -97,6 +113,8 @@ static void win_child_finish(win_child_process *child, uint32_t code)
         }
     }
     process->exit_code=code;process->process_terminated=1u;
+    (void)win_current_filetime(process, &process->exited_filetime);
+    if (process->exited_filetime < process->created_filetime) process->exited_filetime = process->created_filetime;
     child->emulator->halted=1u;child->emulator->exit_code=(uint8_t)code;
     child->exit_code=code;child->finished=1u;
 }
@@ -149,9 +167,7 @@ static xxemul_status win_children_pump(xxemul_windows *process, unsigned quantum
                 xxemul_status nested=win_children_pump(child->emulator->windows,quantum);
                 if(nested!=XXEMUL_STATUS_OK) return nested;
             }
-            if(child->finished && !win_child_referenced(process,i) &&
-               (!child->emulator || (!win_children_runnable(child->emulator->windows) && !win_children_need_input(child->emulator->windows))))
-                win_child_discard(process,child);
+            win_child_collect(process, i);
             continue;
         }
         if(child->emulator->windows->threads[child->emulator->windows->thread_current].suspended) {
@@ -162,8 +178,10 @@ static xxemul_status win_children_pump(xxemul_windows *process, unsigned quantum
             xxemul_status status;
             if(++child->steps>UINT64_C(0x40000000)) { child->failure=XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION; return child->failure; }
             status=xxemul_step(child->emulator,NULL);
+            if (status == XXEMUL_STATUS_OK && child->emulator->windows->child_waiting) break;
             if(status==XXEMUL_STATUS_HALTED && child->emulator->windows->process_terminated) {
                 win_child_finish(child,xxemul_windows_exit_code(child->emulator->windows));
+                win_child_collect(process, i);
                 break;
             }
             if(status==XXEMUL_STATUS_INPUT_REQUIRED) {
@@ -370,11 +388,10 @@ static xxemul_status win_start_guest_process(xxemul_windows *process, const uint
         format=win_le16(header+24u)==0x20bu?XXEMUL_IMAGE_PE64:XXEMUL_IMAGE_PE32;
         xx_io_close(file);
     }
-    for(slot=0u;slot<WIN_MAX_CHILDREN;++slot) {
-        child=&process->children[slot];
-        if(child->active&&child->finished&&!win_child_referenced(process,slot)&&!win_children_runnable(child->emulator->windows)&&
-           !win_children_need_input(child->emulator->windows))win_child_discard(process,child);
-        if(!child->active)break;
+    slot = WIN_MAX_CHILDREN;
+    for (i = 0u; i < WIN_MAX_CHILDREN; ++i) {
+        win_child_collect(process, i);
+        if (!process->children[i].active && slot == WIN_MAX_CHILDREN) slot = i;
     }
     process_slot=thread_slot=WIN_MAX_HANDLES;
     if(!legacy) for(i=0u;i<WIN_MAX_HANDLES;++i)if(!process->handles[i].in_use) {if(process_slot==WIN_MAX_HANDLES)process_slot=i;else{thread_slot=i;break;}}
@@ -456,6 +473,7 @@ static xxemul_status win_start_guest_process(xxemul_windows *process, const uint
     child_process->next_thread_id=child->thread_id;
     ++process->process_tree->processes;process->process_tree->memory+=win_tree_memory(emulator);
     child_process->parent_process_id = process->process_id;
+    child_process->job_id = process->job_id;
     (void)win_store(child_process,child_process->runtime_base+(win_word_size(emulator)==8u?0x40u:0x20u),win_word_size(emulator),child->process_id);
     (void)win_store(child_process,child_process->runtime_base+(win_word_size(emulator)==8u?0x48u:0x24u),win_word_size(emulator),child->thread_id);
     if(legacy) {
@@ -520,7 +538,7 @@ static xxemul_status win_enum_processes(xxemul_windows *process, const uint64_t 
     return XXEMUL_STATUS_OK;
 }
 
-static xxemul_windows *win_psapi_target(xxemul_windows *process, uint64_t handle, int limited)
+static xxemul_windows *win_process_by_handle(xxemul_windows *process, uint64_t handle)
 {
     uint8_t width=win_word_size(process->emulator);
     win_handle *entry=win_handle_at(process,handle);
@@ -531,12 +549,21 @@ static xxemul_windows *win_psapi_target(xxemul_windows *process, uint64_t handle
         process->last_error=6u;
         return NULL;
     }
+    return target;
+}
+
+static xxemul_windows *win_psapi_target(xxemul_windows *process, uint64_t handle, int limited)
+{
+    xxemul_windows *target = win_process_by_handle(process, handle);
+    win_handle *entry = win_handle_at(process, handle);
+    uint8_t width = win_word_size(process->emulator);
+    if (!target) return NULL;
     if(entry && !(entry->process_access&0x12000000u) && (entry->process_access&0x410u)!=0x410u &&
        !(limited && (entry->process_access&0x1400u))) {
         process->last_error=5u;
         return NULL;
     }
-    if(width<win_word_size(target->emulator)) {
+    if(!limited && width<win_word_size(target->emulator)) {
         process->last_error=299u;
         return NULL;
     }
@@ -598,5 +625,98 @@ static xxemul_status win_process_module_name(xxemul_windows *process, const uint
         return XXEMUL_STATUS_OK;
     }
     *result=length<capacity?length:capacity-1u;
+    return XXEMUL_STATUS_OK;
+}
+
+static xxemul_status win_process_job(xxemul_windows *p, const uint64_t *arg, int assign, uint64_t *result)
+{
+    uint64_t handle = arg[assign ? 1 : 0], job = arg[assign ? 0 : 1];
+    win_handle *entry = win_handle_at(p, job);
+    xxemul_windows *target = assign ? win_process_by_handle(p, handle) : win_psapi_target(p, handle, 1);
+    if (!target) return XXEMUL_STATUS_OK;
+    if ((assign || job) && (!entry || entry->kind != WIN_HANDLE_JOB)) {
+        p->last_error = 6u;
+        return XXEMUL_STATUS_OK;
+    }
+    uint64_t id = entry ? ((uint64_t)p->process_id << 32u) | entry->object_id : 0u;
+    if (assign) {
+        win_handle *process = win_handle_at(p, handle);
+        /* PROCESS_SET_QUOTA | PROCESS_TERMINATE, or a full-access handle. */
+        if (target->process_terminated || target->job_id ||
+            (process && !(process->process_access & 0x12000000u) && (process->process_access & 0x101u) != 0x101u)) {
+            p->last_error = 5u;
+            return XXEMUL_STATUS_OK;
+        }
+        target->job_id = id;
+    } else if (!win_store(p, arg[2], 4u, id ? id == target->job_id : target->job_id != 0u)) {
+        p->last_error = 998u;
+        return XXEMUL_STATUS_OK;
+    }
+    *result = 1u;
+    return XXEMUL_STATUS_OK;
+}
+
+static xxemul_status win_process_image_name(xxemul_windows *p, const uint64_t *arg, int wide, uint64_t *result)
+{
+    xxemul_windows *target = win_psapi_target(p, arg[0], 1);
+    if (!target) return XXEMUL_STATUS_OK;
+    uint64_t capacity;
+    const char *path = target->guest_program_path;
+    char native[sizeof(target->guest_program_path) + 32u];
+    if ((uint32_t)arg[1] > 1u) { p->last_error = 87u; return XXEMUL_STATUS_OK; }
+    if (!win_load(p, arg[3], 4u, &capacity)) { p->last_error = 998u; return XXEMUL_STATUS_OK; }
+    if ((uint32_t)arg[1] && path[0] && path[1] == ':') {
+        unsigned drive = (unsigned)(toupper((unsigned char)path[0]) - 'A');
+        snprintf(native, sizeof(native), "\\Device\\HarddiskVolume%u%s", drive + 1u, path + 2u);
+        path = native;
+    }
+    size_t units = wide ? win_path_to_utf16(path, NULL, 0u) : win_path_to_ansi(path, NULL, 0u);
+    if (units >= capacity) { p->last_error = 122u; return XXEMUL_STATUS_OK; }
+    if (!win_write_path(p, arg[2], path, units + 1u, wide) || !win_store(p, arg[3], 4u, units)) {
+        p->last_error = 998u;
+        return XXEMUL_STATUS_OK;
+    }
+    *result = 1u;
+    return XXEMUL_STATUS_OK;
+}
+
+static xxemul_status win_process_times(xxemul_windows *p, const uint64_t *arg, uint64_t *result)
+{
+    xxemul_windows *target = win_psapi_target(p, arg[0], 1);
+    if (!target) return XXEMUL_STATUS_OK;
+    /* This model has a single guest instruction clock and no guest kernel execution. */
+    uint64_t times[] = {target->created_filetime, target->exited_filetime, 0u, target->tick_clock * 10u};
+    for (size_t i = 0; i < 4u; ++i) {
+        if (!win_store(p, arg[i + 1u], 8u, times[i])) { p->last_error = 998u; return XXEMUL_STATUS_OK; }
+    }
+    *result = 1u;
+    return XXEMUL_STATUS_OK;
+}
+
+static xxemul_status win_process_memory_info(xxemul_windows *p, const uint64_t *arg, uint64_t *result)
+{
+    xxemul_windows *target = win_psapi_target(p, arg[0], 1);
+    if (!target) return XXEMUL_STATUS_OK;
+    uint8_t width = win_word_size(p->emulator);
+    uint32_t size = 8u + width * ((uint32_t)arg[2] >= 8u + 9u * width ? 9u : 8u);
+    if ((uint32_t)arg[2] < size) { p->last_error = 122u; return XXEMUL_STATUS_OK; }
+    if (!win_memory_span(p, arg[1], size)) { p->last_error = 998u; return XXEMUL_STATUS_OK; }
+    /* Treat committed guest pages as resident, keeping observed peaks for each process. */
+    uint64_t working = 0u, private_bytes = 0u;
+    for (size_t i = 0; i < target->memory_page_count; ++i) {
+        const win_memory_page *page = &target->memory_pages[i];
+        if (page->state != 0x1000u) continue;
+        working += 4096u;
+        if (page->type == 0x20000u) private_bytes += 4096u;
+    }
+    if (working > target->peak_working_set) target->peak_working_set = working;
+    if (private_bytes > target->peak_private_bytes) target->peak_private_bytes = private_bytes;
+    uint64_t counters[] = {target->peak_working_set, working, 0u, 0u, 0u, 0u,
+                           private_bytes, target->peak_private_bytes, private_bytes};
+    if (!win_store(p, arg[1], 4u, size) || !win_store(p, arg[1] + 4u, 4u, 0u)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    for (uint32_t offset = 8u; offset < size; offset += width) {
+        if (!win_store(p, arg[1] + offset, width, counters[(offset - 8u) / width])) return XXEMUL_STATUS_ADDRESS_FAULT;
+    }
+    *result = 1u;
     return XXEMUL_STATUS_OK;
 }

@@ -181,7 +181,12 @@ static xxemul *parse_hunk(hunk_reader r, uint64_t base, xxemul_status *status)
         } else if (current >= count) goto fail;
         else if (type >= 0x3e9 && type <= 0x3eb) {
             uint64_t bytes;
-            if (body) goto fail;
+            /* A new body can delimit the preceding hunk without an
+             * intervening HUNK_END. The final body still needs its end. */
+            if (body) {
+                ++current;
+                if (current >= count) goto fail;
+            }
             n = take(&r, 4);
             bytes = (uint64_t)n * 4;
             if (r.failed || bytes > segments[current].size) goto fail;

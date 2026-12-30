@@ -2,6 +2,8 @@
  * Text services for both kinds of strings. Programs for Windows 95 and 98 use
  * the ANSI ones, because the wide ones fail there. */
 
+#include "xxemul_windows_ctype.inc"
+
 /* GetStringType as Windows answers it: 0..255 are the characters U+0000..U+00FF,
  * then come those of the code page 1252 bytes 0x80..0x9f. kind is 1, 2 or 4. */
 static uint16_t win_character_type(uint32_t kind, uint32_t c, int wide)
@@ -64,11 +66,25 @@ static uint16_t win_character_type(uint32_t kind, uint32_t c, int wide)
         0x8, 0x0, 0x0, 0x8000, 0x0, 0x0, 0x0, 0x0, 0xa, 0x0, 0x8002, 0x0, 0x8000, 0x0, 0x8002, 0x0,
         0x0, 0x80, 0x80, 0x80, 0x80, 0x0, 0x400, 0x400, 0x40a, 0x8, 0x8002, 0x0, 0x8000, 0x0, 0x8002, 0x8002};
     if (c >= 0x100u) {
-        uint16_t lower = win_reg_fold((uint16_t)c);
-        return (uint16_t)(kind == 1u ? 0x200u | (lower != c ? 0x101u : 0u) : 0u);
+        if (kind != 1u || c > 0xffffu) return 0u;
+        size_t lo = 0, hi = sizeof(win_ctype1_ranges) / sizeof(win_ctype1_ranges[0]) - 1;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (win_ctype1_ranges[mid].last < c) lo = mid + 1;
+            else hi = mid;
+        }
+        return win_ctype1_ranges[lo].flags;
     }
     if (!wide && c >= 0x80u && c < 0xa0u) c += 0x80u; /* 256.. */
     return kind == 1u ? type1[c] : kind == 2u ? type2[c] : type3[c];
+}
+
+static uint16_t win_crt_wctype(uint16_t c)
+{
+    uint16_t flags = win_character_type(1u, c, 1);
+    /* The UCRT uses its own table for the first 256 code units. */
+    if (c < 256u) flags &= (c == 9u || c == 0xa0u) ? 0x1bfu : 0x1ffu;
+    return flags;
 }
 
 /* A length of -1 stands for a terminated string, with its terminator. */

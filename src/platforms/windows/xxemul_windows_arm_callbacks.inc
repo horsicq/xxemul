@@ -294,6 +294,7 @@ static xxemul_status win_arm_callback_begin(xxemul_windows *process, win_arm_cal
         case WIN_ARM_ONEXIT: {
             const win_onexit_kind execution = win_onexit_execution(name);
             frame->context = execution == WIN_ONEXIT_TABLE ? args[0] : win_onexit_table_address(process, execution == WIN_ONEXIT_QUICK);
+            frame->data.exit.cursor.check_leaks = (uint8_t)(execution == WIN_ONEXIT_FULL);
             frame->data.exit.terminate = (uint8_t)(execution == WIN_ONEXIT_FULL || execution == WIN_ONEXIT_QUICK);
             frame->data.exit.code = (uint32_t)args[0];
             break;

@@ -1,4 +1,4 @@
-/* Guest-only anonymous pipes and selective standard-handle inheritance. */
+/* Guest-only byte pipes and selective standard-handle inheritance. */
 static int win_process_tree_prepare(xxemul_windows *process)
 {
     if (process->process_tree) return 1;
@@ -22,12 +22,40 @@ static win_pipe *win_pipe_at(xxemul_windows *process, const win_handle *entry)
     return &process->process_tree->pipes[entry->pipe_slot - 1u];
 }
 
+static win_pipe *win_pipe_peer(xxemul_windows *p, const win_handle *entry)
+{
+    if (!entry->pipe_peer || entry->pipe_peer > WIN_MAX_PIPES) return NULL;
+    return &p->process_tree->pipes[entry->pipe_peer - 1u];
+}
+
+static int win_pipe_disconnected(xxemul_windows *p, const win_handle *entry)
+{
+    if (!entry->pipe_peer || entry->pipe_server) return 0;
+    win_pipe *server = win_pipe_peer(p, entry);
+    return !server || entry->pipe_generation != server->generation;
+}
+
+static int win_pipe_pending(xxemul_windows *p, win_handle *entry, int connecting)
+{
+    win_pipe *pipe = win_pipe_at(p, entry);
+    if (!pipe || entry->pipe_write || pipe->nowait || win_pipe_disconnected(p, entry)) return 0;
+    if (connecting) return entry->pipe_server && !pipe->connected;
+    if (entry->pipe_peer && !(entry->file_access & 1u)) return 0;
+    if (entry->pipe_server && (!pipe->connected || !pipe->clients)) return 0;
+    return !pipe->count && pipe->writers;
+}
+
 static void win_pipe_acquire(xxemul_windows *process, const win_handle *entry)
 {
     win_pipe *pipe = win_pipe_at(process, entry);
     if (!pipe) return;
     if (entry->pipe_write) ++pipe->writers;
     else ++pipe->readers;
+    win_pipe *peer = win_pipe_peer(process, entry);
+    if (peer) {
+        ++peer->writers;
+        if (!entry->pipe_server && peer->generation == entry->pipe_generation) ++peer->clients;
+    }
 }
 
 static void win_pipe_release(xxemul_windows *process, const win_handle *entry, uint32_t references)
@@ -35,6 +63,13 @@ static void win_pipe_release(xxemul_windows *process, const win_handle *entry, u
     win_pipe *pipe = win_pipe_at(process, entry);
     uint32_t *count;
     if (!pipe || !references) return;
+    win_pipe *peer = win_pipe_peer(process, entry);
+    if (peer) {
+        if (!entry->pipe_server && peer->generation == entry->pipe_generation && peer->clients >= references)
+            peer->clients -= references;
+        if (peer->writers >= references) peer->writers -= references;
+        if (!peer->writers && !peer->readers) memset(peer, 0, sizeof(*peer));
+    }
     count = entry->pipe_write ? &pipe->writers : &pipe->readers;
     if (*count >= references) *count -= references;
     else *count = 0u;
@@ -98,7 +133,7 @@ static uint64_t win_pipe_read(xxemul_windows *process, uint64_t handle, uint64_t
     uint8_t *bytes;
     size_t take;
     if (bytes_read && !win_store(process, bytes_read, 4u, 0u)) return 0u;
-    if (!pipe || entry->pipe_write) {
+    if (!pipe || entry->pipe_write || (entry->pipe_peer && !(entry->file_access & 1u))) {
         process->last_error = 6u;
         return 0u;
     }
@@ -110,6 +145,9 @@ static uint64_t win_pipe_read(xxemul_windows *process, uint64_t handle, uint64_t
         process->last_error = 0u;
         return 1u;
     }
+    if (win_pipe_disconnected(process, entry)) { process->last_error = 109u; return 0u; }
+    if (entry->pipe_server && !pipe->connected) { process->last_error = 233u; return 0u; }
+    if (entry->pipe_server && !pipe->count && !pipe->clients) { process->last_error = 109u; return 0u; }
     for (unsigned attempt = 0u; !pipe->count; ++attempt) {
         xxemul_status status;
         if (!pipe->writers) {
@@ -159,7 +197,16 @@ static uint64_t win_pipe_write(xxemul_windows *process, uint64_t handle, uint64_
     uint8_t *bytes;
     size_t take, tail;
     if (bytes_written && !win_store(process, bytes_written, 4u, 0u)) return 0u;
-    if (!pipe || !entry->pipe_write) {
+    if (pipe && entry->pipe_peer) {
+        if (!(entry->file_access & 2u)) { process->last_error = 5u; return 0u; }
+        if (entry->pipe_server && !pipe->connected) { process->last_error = 233u; return 0u; }
+        if (win_pipe_disconnected(process, entry) || (entry->pipe_server && !pipe->clients)) {
+            process->last_error = 109u;
+            return 0u;
+        }
+        pipe = win_pipe_peer(process, entry);
+    }
+    if (!pipe || (!entry->pipe_write && !entry->pipe_peer)) {
         process->last_error = 6u;
         return 0u;
     }
@@ -212,10 +259,11 @@ static uint64_t win_pipe_peek(xxemul_windows *process, const uint64_t *arg)
     win_handle *entry = win_handle_at(process, arg[0]);
     win_pipe *pipe = win_pipe_at(process, entry);
     size_t take = 0u;
-    if (!pipe || entry->pipe_write) {
+    if (!pipe || entry->pipe_write || (entry->pipe_peer && !(entry->file_access & 1u))) {
         process->last_error = 6u;
         return 0u;
     }
+    if (win_pipe_disconnected(process, entry)) { process->last_error = 109u; return 0u; }
     if (arg[1] && arg[2]) {
         take = (size_t)(arg[2] < pipe->count ? arg[2] : pipe->count);
         if (!win_memory_span(process, arg[1], take)) {
@@ -276,6 +324,10 @@ static int win_pipe_inherit_one(xxemul_windows *parent, xxemul_windows *child, u
     if (source->kind == WIN_HANDLE_PIPE) {
         target->pipe_slot = source->pipe_slot;
         target->pipe_write = source->pipe_write;
+        target->pipe_peer = source->pipe_peer;
+        target->pipe_server = source->pipe_server;
+        target->pipe_generation = source->pipe_generation;
+        target->file_access = source->file_access;
         win_pipe_acquire(child, target);
     } else {
         int64_t position = source->io ? xx_io_tell(source->io) : -1;
@@ -337,11 +389,19 @@ static int win_pipe_count_references(xxemul_windows *process, win_process_tree *
             continue;
         }
         if (entry->kind != WIN_HANDLE_PIPE) {
-            if (entry->pipe_slot || entry->pipe_write) return 0;
+            if (entry->pipe_slot || entry->pipe_write || entry->pipe_peer) return 0;
             continue;
         }
         if (!entry->pipe_slot || entry->pipe_slot > WIN_MAX_PIPES || entry->pipe_write > 1u || !entry->references) return 0;
         slot = entry->pipe_slot - 1u;
+        if (entry->pipe_peer) {
+            if (entry->pipe_peer > WIN_MAX_PIPES || entry->pipe_peer == entry->pipe_slot || entry->pipe_write) return 0;
+            uint32_t peer = entry->pipe_peer - 1u;
+            const win_pipe *server = &tree->pipes[entry->pipe_server ? slot : peer];
+            if (!server->name[0] || server->peer != (entry->pipe_server ? entry->pipe_peer : entry->pipe_slot) ||
+                UINT32_MAX - writers[peer] < entry->references) return 0;
+            writers[peer] += entry->references;
+        } else if (entry->pipe_server || entry->pipe_connect) return 0;
         if (UINT32_MAX - (entry->pipe_write ? writers[slot] : readers[slot]) < entry->references) return 0;
         if (entry->pipe_write) writers[slot] += entry->references;
         else readers[slot] += entry->references;
@@ -365,7 +425,8 @@ static int win_pipe_validate_tree(xxemul_windows *process)
     if (tree->root != process || !win_pipe_count_references(process, tree, readers, writers, 0u)) return 0;
     for (size_t i = 0u; i < WIN_MAX_PIPES; ++i) {
         const win_pipe *pipe = &tree->pipes[i];
-        if (pipe->head >= WIN_PIPE_CAPACITY || pipe->count > WIN_PIPE_CAPACITY ||
+        if (!memchr(pipe->name, 0, sizeof(pipe->name)) || pipe->peer > WIN_MAX_PIPES ||
+            pipe->clients > pipe->writers || pipe->head >= WIN_PIPE_CAPACITY || pipe->count > WIN_PIPE_CAPACITY ||
             pipe->readers != readers[i] || pipe->writers != writers[i]) return 0;
     }
     return 1;

@@ -9,7 +9,9 @@ static RV_NOINLINE RV_BLOCK_ALIGN uint64_t RV_BLOCK_RUN(xxemul *e, uint64_t limi
     xxemul_linux_integer_code code = {1u, NULL};
     xxemul_riscv_state *const r = &e->riscv;
     uint64_t *const x = r->x;
-    const int fp_ready = (r->fcsr & ~UINT32_C(31)) == 0;
+    const unsigned frm = r->fcsr >> 5 & 7u;
+    fenv_t saved;
+    int fp_active = 0;
     const int wide = RV_BLOCK_WIDE;
     const uint64_t address_mask = wide ? UINT64_MAX : UINT32_MAX;
     rv_block_cache *cache;
@@ -35,13 +37,19 @@ static RV_NOINLINE RV_BLOCK_ALIGN uint64_t RV_BLOCK_RUN(xxemul *e, uint64_t limi
             uintptr_t end;
 
             if (start == NULL) break;
-            if (block->pc != pc || block->wide != wide || !block->length || block->length > available ||
+            if (block->pc != pc || block->wide != wide || block->frm != frm || !block->length || block->length > available ||
                 memcmp(block->bytes, start, block->length) != 0)
-                rv_build_block(block, start, available, pc, wide);
+                rv_build_block(block, start, available, pc, wide, frm);
             end = (uintptr_t)(start + block->length);
             if ((uintptr_t)start < code_low) code_low = (uintptr_t)start;
             if (end > code_high) code_high = end;
             block->generation = generation;
+        }
+        /* Writes to frm and reads of fflags end the run. The cached
+         * instructions are valid only for the frm they were decoded with. */
+        if (block->uses_fp && !fp_active) {
+            xxemul_fp_begin(&saved, FE_TONEAREST);
+            fp_active = 1;
         }
     execute_block:
         count = block->count;
@@ -212,7 +220,6 @@ static RV_NOINLINE RV_BLOCK_ALIGN uint64_t RV_BLOCK_RUN(xxemul *e, uint64_t limi
                     xxemul_integer_store(data, width, x[op->b], 1);
                     goto stored;
                 case RV_FSTORE:
-                    if (!fp_ready) goto stopped;
                     width = op->bits;
                     address = (x[op->a] + op->imm) & address_mask;
                     data = rv_fast_data(&view, address, width, 1);
@@ -222,7 +229,6 @@ static RV_NOINLINE RV_BLOCK_ALIGN uint64_t RV_BLOCK_RUN(xxemul *e, uint64_t limi
                     if (rv_fast_code_written(code_low, code_high, data, width)) goto code_written;
                     break;
                 case RV_FLOAD:
-                    if (!fp_ready) goto stopped;
                     width = op->bits;
                     address = (x[op->a] + op->imm) & address_mask;
                     data = rv_fast_data(&view, address, width, 0);
@@ -231,18 +237,25 @@ static RV_NOINLINE RV_BLOCK_ALIGN uint64_t RV_BLOCK_RUN(xxemul *e, uint64_t limi
                     r->f[op->d] = width == 8u ? value : rv_box((uint32_t)value);
                     break;
                 case RV_FP:
-                    if (!fp_ready) goto stopped;
                     r->f[op->d] = rv_fp_value(r, op->a, op->b, op->bits, op->alternate, op->funct);
                     break;
                 case RV_FP_INT:
-                    if (!fp_ready) goto stopped;
                     value = rv_fp_value(r, op->a, op->b, op->bits, op->alternate, op->funct);
                     if (op->d) x[op->d] = value;
                     break;
-                case RV_FP_FUSED:
-                    if (!fp_ready) goto stopped;
-                    r->f[op->d] = rv_fp_fused(r->f[op->a], r->f[op->b], r->f[op->imm], op->alternate, op->bits, op->funct);
+                /* For the ordinary FMADD path, precision, signs, and
+                 * rounding have already been resolved by the decoder. */
+                case RV_FP_FMADD_S:
+                    r->f[op->d] = rv_put32(fmaf(rv_f32(r->f[op->a]), rv_f32(r->f[op->b]), rv_f32(r->f[op->imm])));
                     break;
+                case RV_FP_FMADD_D:
+                    r->f[op->d] = rv_put64(fma(rv_f64(r->f[op->a]), rv_f64(r->f[op->b]), rv_f64(r->f[op->imm])));
+                    break;
+                case RV_FP_FUSED: {
+                    const rv_rounding rm = {op->funct, &r->fcsr};
+                    r->f[op->d] = rv_fp_fused(r->f[op->a], r->f[op->b], r->f[op->imm], op->alternate, op->bits, rm);
+                    break;
+                }
                 case RV_JALR:
                     target = (x[op->a] + op->imm) & ~UINT64_C(1);
                     goto link;
@@ -303,6 +316,7 @@ static RV_NOINLINE RV_BLOCK_ALIGN uint64_t RV_BLOCK_RUN(xxemul *e, uint64_t limi
         done += (uint64_t)(op - block->op);
         break;
     }
+    if (fp_active) rv_fp_end(r, &saved);
     if (done) {
         e->riscv.pc = pc;
         xxemul_linux_integer_end(e);

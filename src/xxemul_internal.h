@@ -574,7 +574,9 @@ struct xxemul {
     uint32_t mips_branch_target;
     int mips_delay_pending;
     uint32_t mips_fpr[32]; /* Pairs: see xxemul_mips_fp.h. */
+    uint32_t ppc_fpscr;
     uint64_t ppc_vsr[64][2]; /* The floating and vector registers: see xxemul_ppc_fp.h. */
+    uint32_t mips_fcsr; /* Except for the separately packed FCC bits. */
     uint8_t mips_fcc;
     /* Words the decoder has accepted, and for which processor: decoding every step again is most of the time. */
     struct {
@@ -985,6 +987,7 @@ uint64_t xxemul_sparc_run_fast(xxemul *emulator, uint64_t limit);
 xxemul_status xxemul_x86_load_segment(xxemul *emulator, uint8_t segment_index, uint16_t selector);
 int xxemul_x87_read_double(const xxemul *emulator, unsigned index, double *value);
 uint64_t xxemul_x87_sqrt_double(uint64_t bits, uint16_t control, uint16_t *status);
+void xxemul_x87_push_extended(xxemul *emulator, uint64_t significand, unsigned se);
 void xxemul_x87_write_double(xxemul *emulator, double value, int replace_pair);
 /* Pop ST(0) truncated to 64 bits, from all 80 bits of the register. */
 xxemul_status xxemul_x87_pop_truncated(xxemul *emulator, uint64_t *value);

@@ -75,6 +75,10 @@ static xxemul_status ppc_vsx_execute(xxemul *e, uint32_t word)
         case 56: {
             const unsigned what = xo >> 3 & 3u;
             const double v = what == 0 ? da + db : what == 1 ? da - db : what == 2 ? da * db : da / db;
+            if (isnan(v)) {
+                const unsigned cause = what < 2 ? PPC_VXISI : what == 2 ? PPC_VXIMZ : da == 0 ? PPC_VXZDZ : PPC_VXIDI;
+                ppc_fp_nan(e, da, db, cause);
+            }
             rt[0] = ppc_fp_bits(xo < 32 ? (double)(float)v : v);
             rt[1] = 0;
             return XXEMUL_STATUS_OK;
@@ -98,6 +102,7 @@ static xxemul_status ppc_vsx_execute(xxemul *e, uint32_t word)
             const int single = !(xo & 32u), second = xo >> 3 & 1u, minus = xo >> 4 & 1u, negate = xo >> 7 & 1u;
             const double x = da, y = second ? dt : db, z = second ? db : dt;
             double v = single ? (double)fmaf((float)x, (float)y, minus ? -(float)z : (float)z) : fma(x, y, minus ? -z : z);
+            if (isnan(v)) ppc_fp_fma_nan(e, x, y, z);
             if (negate) v = -v;
             rt[0] = ppc_fp_bits(v);
             rt[1] = 0;
@@ -106,7 +111,7 @@ static xxemul_status ppc_vsx_execute(xxemul *e, uint32_t word)
         case 35:
         case 43: { /* xscmpudp, xscmpodp */
             const unsigned shift = 28u - 4u * (word >> 23 & 7u);
-            e->ppc.cr = (e->ppc.cr & ~(UINT32_C(15) << shift)) | (uint32_t)ppc_fp_relation(da, db) << shift;
+            e->ppc.cr = (e->ppc.cr & ~(UINT32_C(15) << shift)) | (uint32_t)ppc_fp_relation(e, da, db, xo == 43) << shift;
             return XXEMUL_STATUS_OK;
         }
         case 160:
@@ -215,10 +220,10 @@ static xxemul_status ppc_vsx_execute(xxemul *e, uint32_t word)
 one:
     /* One source. */
     switch (xo2) {
-        case 72: out[0] = ppc_fp_to_int(db, 0, 0); break;
-        case 88: out[0] = ppc_fp_to_int(db, 0, 1) & UINT64_C(0xffffffff), out[0] |= out[0] << 32; break;
-        case 328: out[0] = ppc_fp_to_int(db, 1, 0); break;
-        case 344: out[0] = ppc_fp_to_int(db, 1, 1); break;
+        case 72: out[0] = ppc_fp_to_int(e, db, 0, 0, 0); break;
+        case 88: out[0] = ppc_fp_to_int(e, db, 0, 1, 0) & UINT64_C(0xffffffff), out[0] |= out[0] << 32; break;
+        case 328: out[0] = ppc_fp_to_int(e, db, 1, 0, 0); break;
+        case 344: out[0] = ppc_fp_to_int(e, db, 1, 1, 0); break;
         case 296: out[0] = ppc_fp_bits((double)(float)rb[0]); break;
         case 312: out[0] = ppc_fp_bits((double)(float)(int64_t)rb[0]); break;
         case 360: out[0] = ppc_fp_bits((double)rb[0]); break;
@@ -231,8 +236,12 @@ one:
         case 345: out[0] = rb[0] & ~UINT64_C(0x8000000000000000); break;
         case 361: out[0] = rb[0] | UINT64_C(0x8000000000000000); break;
         case 377: out[0] = rb[0] ^ UINT64_C(0x8000000000000000); break;
-        case 75: out[0] = ppc_fp_bits(sqrt(db)); break;
-        case 11: out[0] = ppc_fp_bits((double)(float)sqrt(db)); break;
+        case 75: case 11: {
+            const double v = sqrt(db);
+            if (isnan(v)) ppc_fp_nan(e, db, db, PPC_VXSQRT);
+            out[0] = ppc_fp_bits(xo2 == 11 ? (double)(float)v : v);
+            break;
+        }
         case 73: out[0] = ppc_fp_bits(round(db)); break;
         case 89: out[0] = ppc_fp_bits(trunc(db)); break;
         case 105: out[0] = ppc_fp_bits(ceil(db)); break;
@@ -244,7 +253,7 @@ one:
             break;
         case 216:
         case 200: /* xvcvdpsxws, xvcvdpuxws */
-            for (unsigned i = 0; i < 2; ++i) out[i] = ppc_fp_to_int(ppc_fp_get(rb[i]), 0, xo2 == 216) & UINT64_C(0xffffffff), out[i] |= out[i] << 32;
+            for (unsigned i = 0; i < 2; ++i) out[i] = ppc_fp_to_int(e, ppc_fp_get(rb[i]), 0, xo2 == 216, 0) & UINT64_C(0xffffffff), out[i] |= out[i] << 32;
             break;
         case 504:
         case 488:
@@ -252,7 +261,7 @@ one:
             break;
         case 472:
         case 456:
-            for (unsigned i = 0; i < 2; ++i) out[i] = ppc_fp_to_int(ppc_fp_get(rb[i]), 1, xo2 == 472);
+            for (unsigned i = 0; i < 2; ++i) out[i] = ppc_fp_to_int(e, ppc_fp_get(rb[i]), 1, xo2 == 472, 0);
             break;
         case 184:
         case 168:
@@ -260,7 +269,7 @@ one:
             break;
         case 152:
         case 136:
-            for (unsigned i = 0; i < 4; ++i) ppc_v_set(out, 4, i, ppc_fp_to_int((double)ppc_v_single(rb, i), 0, xo2 == 152));
+            for (unsigned i = 0; i < 4; ++i) ppc_v_set(out, 4, i, ppc_fp_to_int(e, (double)ppc_v_single(rb, i), 0, xo2 == 152, 0));
             break;
         case 457:
             for (unsigned i = 0; i < 2; ++i) out[i] = ppc_fp_double_bits((uint32_t)(rb[i] >> 32));
@@ -392,7 +401,7 @@ static xxemul_status ppc_vmx_execute(xxemul *e, uint32_t word)
                 goto done;
             case 970:
             case 906: /* vctsxs, vctuxs */
-                for (unsigned i = 0; i < 4; ++i) ppc_v_set(out, 4, i, ppc_fp_to_int(ldexp((double)ppc_v_single(rb, i), (int)immediate), 0, xo == 970));
+                for (unsigned i = 0; i < 4; ++i) ppc_v_set(out, 4, i, ppc_fp_to_int(NULL, ldexp((double)ppc_v_single(rb, i), (int)immediate), 0, xo == 970, 0));
                 goto done;
             default: break;
         }

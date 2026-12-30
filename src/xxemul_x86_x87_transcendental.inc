@@ -37,6 +37,14 @@ int xxemul_x87_read_double(const xxemul *emulator, unsigned index, double *value
     return 1;
 }
 
+void xxemul_x87_push_extended(xxemul *emulator, uint64_t significand, unsigned se)
+{
+    const xxemul_x87_finite raw = {significand, se};
+    const unsigned slot = (emulator->x87_top + 7u) & 7u;
+    xxemul_x87_put_raw(emulator, slot, raw);
+    emulator->x87_top = (uint8_t)slot;
+}
+
 /* The CRT has already checked the required source and destination tags. */
 void xxemul_x87_write_double(xxemul *emulator, double value, int replace_pair)
 {

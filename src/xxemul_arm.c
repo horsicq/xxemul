@@ -630,18 +630,6 @@ static xxemul_status xxemul_arm_decode_current(xxemul *emulator, cdisasm_arm_ins
             }
         }
     }
-    if (decoded_size == 0u && emulator->mode == XXEMUL_MODE_ARM_T32 && available == 4u && (code[1] & 0xf8u) == 0xf0u &&
-        ((code[3] & 0x90u) == 0x90u || ((code[3] & 0xd0u) == 0xc0u && (code[2] & 1u) == 0u))) {
-        /* The decoder takes B, BL and BLX with some offsets for MOVW or MOVT: decode it without those bits, then add them. */
-        const uint32_t offset = ((uint32_t)code[0] | ((uint32_t)code[1] & 3u) << 8u) << 12u;
-        code[0] = 0u;
-        code[1] &= 0xfcu;
-        decoded_size = cdisasm_arm_decode(emulator->cpu_id, CDISASM_ARM_MODE_T32, code, available, emulator->arm.pc, &flags, instruction);
-        if (decoded_size == 4u && (instruction->name_id == CDISASM_ARM_NAME_B || instruction->name_id == CDISASM_ARM_NAME_BL || instruction->name_id == CDISASM_ARM_NAME_BLX)) {
-            instruction->branch_target = (instruction->branch_target + offset) & UINT32_MAX;
-            if (instruction->operand_count != 0u) instruction->operand[0].imm = (instruction->operand[0].imm + offset) & UINT32_MAX;
-        } else decoded_size = 0u;
-    }
     emulator->x86_fetching = 0u;
 #if XXEMUL_ENABLE_WINDOWS
     if (emulator->windows && emulator->in_step && decoded_size && !xxemul_windows_memory_access(emulator->windows, emulator->arm.pc, decoded_size, 8u, 1))
@@ -1701,6 +1689,7 @@ static xxemul_status xxemul_arm_branch_target(xxemul *emulator, const cdisasm_ar
     }
 }
 
+#include "xxemul_fp_env.h"
 #include "xxemul_arm_auth_exec.h"
 #include "xxemul_arm_simd.h"
 #include "xxemul_arm_fp.h"
@@ -1762,7 +1751,10 @@ xxemul_status xxemul_arm_step(xxemul *emulator, xxemul_step_info *info)
                 if (emulator->windows && emulator->in_step && !xxemul_windows_memory_access(emulator->windows, current_pc, 4u, 8u, 1))
                     return XXEMUL_STATUS_ADDRESS_FAULT;
 #endif
+                fenv_t saved;
+                arm_fp_begin(&emulator->arm, &saved);
                 handled = xxemul_arm64_vector_immediate(emulator, word) || fp_element_step(emulator, word);
+                arm_fp_end(&emulator->arm, &saved);
             } else if ((bytes[3] & 0xbfu) == 0x0du && (bytes[2] & 0xc0u) == 0xc0u && (bytes[1] & 0xd0u) == 0xc0u)
                 handled = xxemul_arm_fp(emulator, current_pc, &vector_status);
         }
@@ -1811,6 +1803,11 @@ xxemul_status xxemul_arm_step(xxemul *emulator, xxemul_step_info *info)
         return XXEMUL_STATUS_OK;
     }
 
+    /* The data-processing class covers scalar FP and Advanced SIMD.
+     * Exclude memory operations and system register accesses. */
+    const int fp_data = emulator->mode == XXEMUL_MODE_ARM_A64 && arm_fp_data((uint32_t)instruction.raw_instruction);
+    fenv_t saved;
+    if (fp_data) arm_fp_begin(&emulator->arm, &saved);
     emulator->arm.pc = next_pc;
     if (emulator->mode == XXEMUL_MODE_ARM_A64 && xxemul_arm64_atomic(emulator, (uint32_t)instruction.raw_instruction, &status)) {
         /* Exclusive, ordered and atomic memory instructions. */
@@ -2237,6 +2234,7 @@ xxemul_status xxemul_arm_step(xxemul *emulator, xxemul_step_info *info)
                 break;
         }
     if (status == XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION && emulator->mode == XXEMUL_MODE_ARM_A64) (void)xxemul_arm_fp(emulator, current_pc, &status);
+    if (fp_data) arm_fp_end(&emulator->arm, &saved);
 
     if (status != XXEMUL_STATUS_OK && status != XXEMUL_STATUS_HALTED && status != XXEMUL_STATUS_BREAKPOINT) {
         emulator->arm.pc = current_pc;

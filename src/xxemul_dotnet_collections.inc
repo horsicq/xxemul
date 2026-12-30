@@ -14,6 +14,7 @@ typedef struct bcl_collection_entry {
 
 struct bcl_collection {
     bcl_collection_kind kind;
+    xxemul_dotnet_vm *vm;
     const xxemul_dotnet_type *type, *pair_type;
     xxemul_dotnet_value *items;
     bcl_collection_entry *entries;
@@ -70,6 +71,7 @@ static const char *collection_last_parameter(const char *signature)
 static bcl_collection_kind collection_kind(const char *name)
 {
     if (collection_type_is(name, "System.Collections.Generic.List`1")) return COLLECTION_LIST;
+    if (collection_type_is(name, "System.Collections.Concurrent.ConcurrentDictionary`2")) return COLLECTION_DICTIONARY;
     if (collection_type_is(name, "System.Collections.Generic.Dictionary`2")) return COLLECTION_DICTIONARY;
     if (collection_type_is(name, "System.Collections.Generic.HashSet`1")) return COLLECTION_SET;
     if (collection_type_is(name, "System.Collections.Generic.Queue`1")) return COLLECTION_QUEUE;
@@ -206,11 +208,10 @@ static xxemul_status collection_resize(xxemul_dotnet_bcl_host *h, bcl_collection
         c->entries = entries;
     } else {
         xxemul_dotnet_value *items = NULL;
-        if (capacity > SIZE_MAX / sizeof(*items)) return XXEMUL_STATUS_LIMIT_REACHED;
-        if (capacity) {
-            items = host_alloc(h, capacity * sizeof(*items));
-            if (!items) return XXEMUL_STATUS_LIMIT_REACHED;
-        }
+        /* A collection's backing array is guest storage. Keep the existing
+         * items and capacity intact if the replacement cannot be allocated. */
+        if (capacity && (capacity > SIZE_MAX / sizeof(*items) || !(items = host_alloc(h, capacity * sizeof(*items)))))
+            return c->vm ? xxemul_dotnet_vm_raise_type(c->vm, "System.OutOfMemoryException") : XXEMUL_STATUS_LIMIT_REACHED;
         if (c->kind == COLLECTION_QUEUE) {
             for (i = 0; i < c->count; ++i) items[i] = c->items[collection_item_index(c, i)];
             c->head = 0;
@@ -268,6 +269,9 @@ static xxemul_status collection_box(xxemul_dotnet_vm *vm, const xxemul_dotnet_ty
     if (status == XXEMUL_STATUS_OK) *item = object_value(reference);
     return status;
 }
+
+static xxemul_status collection_struct_equal(xxemul_dotnet_vm *vm, const char *name, xxemul_dotnet_value left,
+                                             xxemul_dotnet_value right, int *equal);
 
 static xxemul_status collection_equal(xxemul_dotnet_vm *vm, const xxemul_dotnet_type *type,
                                       xxemul_dotnet_value left, xxemul_dotnet_value right, int *equal)
@@ -341,11 +345,55 @@ static xxemul_status collection_equal(xxemul_dotnet_vm *vm, const xxemul_dotnet_
                 return status;
             }
             primitive = enumeration ? enumeration->enum_kind : xxemul_dotnet_primitive_type(name);
-            if (!primitive) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (!primitive) return collection_struct_equal(vm, name, left, right, equal);
             *equal = !strcmp(name, xxemul_dotnet_vm_object_type(vm, (uint32_t)right.bits)) &&
                      primitive_compare(vm, primitive, l.bits, r.bits) == 0;
         } else *equal = left.bits == right.bits;
     }
+    return XXEMUL_STATUS_OK;
+}
+
+/* ValueType.Equals includes private instance fields. Read the actual
+ * fields so the comparison also works for default and nested values. */
+static xxemul_status collection_struct_equal(xxemul_dotnet_vm *vm, const char *name, xxemul_dotnet_value left,
+                                             xxemul_dotnet_value right, int *equal)
+{
+    const xxemul_dotnet_program *program = xxemul_dotnet_vm_get_program(vm);
+    const char *other = xxemul_dotnet_vm_object_type(vm, (uint32_t)right.bits);
+    size_t i;
+    *equal = 0;
+    if (left.bits == right.bits) {
+        *equal = 1;
+        return XXEMUL_STATUS_OK;
+    }
+    if (!other || strcmp(name, other)) return XXEMUL_STATUS_OK;
+    for (i = 0; i < program->type_def_count; ++i)
+        if (!strcmp(program->types[i].name, name)) break;
+    if (i == program->type_def_count || !program->types[i].is_value_type || program->types[i].is_generic)
+        return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    {
+        uint32_t owner = program->types[i].token;
+        for (i = 0; i < program->field_count; ++i) {
+            const xxemul_dotnet_field *field = program->fields + i;
+            xxemul_dotnet_value a, b;
+            xxemul_dotnet_root root, second;
+            xxemul_status status;
+            int same = 0;
+            if (field->owner_token != owner || (field->flags & 0x10)) continue;
+            status = xxemul_dotnet_vm_read_field(vm, i, left, &a);
+            if (status != XXEMUL_STATUS_OK) return status;
+            xxemul_dotnet_vm_push_root(vm, &root, a);
+            status = xxemul_dotnet_vm_read_field(vm, i, right, &b);
+            if (status == XXEMUL_STATUS_OK) {
+                xxemul_dotnet_vm_push_root(vm, &second, b);
+                status = collection_equal(vm, &field->type, a, b, &same);
+                xxemul_dotnet_vm_pop_root(vm, &second);
+            }
+            xxemul_dotnet_vm_pop_root(vm, &root);
+            if (status != XXEMUL_STATUS_OK || !same) return status;
+        }
+    }
+    *equal = 1;
     return XXEMUL_STATUS_OK;
 }
 
@@ -2163,6 +2211,7 @@ static xxemul_status collection_create(xxemul_dotnet_bcl_host *h, xxemul_dotnet_
     c = host_alloc(h, sizeof(*c));
     if (!c) return XXEMUL_STATUS_LIMIT_REACHED;
     c->kind = kind;
+    c->vm = vm;
     c->type = type;
     c->comparer = comparer;
     c->owner = record->reference;
@@ -2207,6 +2256,7 @@ typedef struct collection_sorter {
     bcl_collection *c;
     xxemul_dotnet_value *keys, held; /* held: a key that is in no slot for a while */
     ptrdiff_t count;
+    size_t *order; /* Optional item permutation for Array.Sort(keys, items). */
     uint32_t comparison, comparer, version;
     int natural; /* IComparable<T> of the elements: the variant without a comparer */
     int stopped, bogus, modified;
@@ -2259,6 +2309,11 @@ static void collection_sort_swap(collection_sorter *s, ptrdiff_t a, ptrdiff_t b)
     xxemul_dotnet_value key = s->keys[a];
     s->keys[a] = s->keys[b];
     s->keys[b] = key;
+    if (s->order) {
+        size_t item = s->order[a];
+        s->order[a] = s->order[b];
+        s->order[b] = item;
+    }
 }
 
 static void collection_sort_swap_greater(collection_sorter *s, ptrdiff_t a, ptrdiff_t b)
@@ -2275,6 +2330,7 @@ static int collection_sort_below(collection_sorter *s, ptrdiff_t index)
 static void collection_sort_down_heap(collection_sorter *s, ptrdiff_t i, ptrdiff_t n, ptrdiff_t lo)
 {
     xxemul_dotnet_value *keys = s->keys;
+    size_t item = s->order ? s->order[lo + i - 1] : 0;
     s->held = keys[lo + i - 1];
     while (i <= n / 2 && !s->stopped) {
         ptrdiff_t child = 2 * i;
@@ -2282,9 +2338,11 @@ static void collection_sort_down_heap(collection_sorter *s, ptrdiff_t i, ptrdiff
         if (s->natural ? collection_sort_order(s, keys[lo + child - 1], s->held) < 0 :
                          !(collection_sort_order(s, s->held, keys[lo + child - 1]) < 0)) break;
         keys[lo + i - 1] = keys[lo + child - 1];
+        if (s->order) s->order[lo + i - 1] = s->order[lo + child - 1];
         i = child;
     }
     keys[lo + i - 1] = s->held;
+    if (s->order) s->order[lo + i - 1] = item;
 }
 
 static void collection_sort_heap(collection_sorter *s, ptrdiff_t lo, ptrdiff_t hi)
@@ -2302,13 +2360,16 @@ static void collection_sort_insertion(collection_sorter *s, ptrdiff_t lo, ptrdif
     xxemul_dotnet_value *keys = s->keys;
     ptrdiff_t i, j;
     for (i = lo; i < hi && !s->stopped; ++i) {
+        size_t item = s->order ? s->order[i + 1] : 0;
         j = i;
         s->held = keys[i + 1];
         while (j >= lo && collection_sort_order(s, s->held, keys[j]) < 0) {
             keys[j + 1] = keys[j];
+            if (s->order) s->order[j + 1] = s->order[j];
             --j;
         }
         keys[j + 1] = s->held;
+        if (s->order) s->order[j + 1] = item;
     }
 }
 
@@ -2406,7 +2467,7 @@ static xxemul_status collection_compare_failed(xxemul_dotnet_vm *vm, xxemul_stat
 /* storage: the length of the array that holds the keys (a list's capacity).
  * generic: not Array.Sort(Array), which compares through a comparer only. */
 static xxemul_status collection_sort(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, bcl_collection *c,
-                                      uint32_t comparison, uint32_t comparer, size_t storage, int generic)
+                                      uint32_t comparison, uint32_t comparer, size_t storage, int generic, size_t *order)
 {
     size_t bytes = c->count * sizeof(*c->items);
     const xxemul_dotnet_type *element = c->type->arguments;
@@ -2414,7 +2475,7 @@ static xxemul_status collection_sort(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm
     uint8_t primitive = collection_primitive(element);
     int modern = bcl_target_framework(h) >= 405, depth, numbers = 0;
     collection_sorter s = {.h = h, .vm = vm, .c = c, .count = (ptrdiff_t)c->count, .comparison = comparison,
-                           .comparer = comparer, .version = c->version};
+                           .comparer = comparer, .version = c->version, .order = order};
     bcl_root root = {.values = {&s.held}, .count = c->count, .stride = sizeof(*s.keys)};
     ptrdiff_t first = 0;
     unsigned scope;
@@ -2522,6 +2583,80 @@ static xxemul_status collection_predicate(xxemul_dotnet_bcl_host *h, xxemul_dotn
     if (all) *result = object_value(record->reference);
     else if (exists) *result = value(XXEMUL_DOTNET_VALUE_I4, (unsigned)found);
     return XXEMUL_STATUS_OK;
+}
+
+/* The managed scheduler is cooperative. A lookup and its update run as a
+ * single operation until a managed comparer or factory is called. A factory
+ * can re-enter this dictionary, so always recheck the version afterwards. */
+static xxemul_status collection_concurrent(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, bcl_collection *c,
+                                           const xxemul_dotnet_method_info *m, const xxemul_dotnet_value *a,
+                                           size_t count, xxemul_dotnet_value *result)
+{
+    const xxemul_dotnet_signature *sig = &((const xxemul_dotnet_method *)m)->signature;
+    int add = count == 3 && !strcmp(m->name, "TryAdd");
+    int remove = count == 3 && !strcmp(m->name, "TryRemove");
+    int update = count == 4 && !strcmp(m->name, "TryUpdate");
+    int get = count == 3 && !strcmp(m->name, "GetOrAdd");
+    int upsert = count == 4 && !strcmp(m->name, "AddOrUpdate");
+    int factory = (get || upsert) && collection_type_is(sig->parameters[1].name, "System.Func`2");
+    unsigned attempt;
+    if (count == 1 && !strcmp(m->name, "get_IsEmpty")) {
+        *result = value(XXEMUL_DOTNET_VALUE_I4, !c->count);
+        return XXEMUL_STATUS_OK;
+    }
+    if (!add && !remove && !update && !get && !upsert) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if ((factory && !a[2].bits) || (upsert && !a[3].bits)) return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentNullException");
+    for (attempt = 0; attempt < COLLECTION_RESTARTS; ++attempt) {
+        uint32_t hash, *link, version;
+        bcl_collection_entry *entry;
+        xxemul_dotnet_value next = a[2];
+        xxemul_status status = collection_find(h, vm, c, a[1], &hash, &link);
+        if (status != XXEMUL_STATUS_OK) return status;
+        entry = link && *link ? c->entries + *link - 1 : NULL;
+        version = c->version;
+        if (remove) {
+            xxemul_dotnet_value item = entry ? entry->value : xxemul_dotnet_vm_default_value(vm, c->type->arguments + 1);
+            status = xxemul_dotnet_vm_write_reference(vm, a[2], item);
+            if (status != XXEMUL_STATUS_OK) return status;
+            *result = value(XXEMUL_DOTNET_VALUE_I4, entry != NULL);
+            if (entry) collection_remove(c, link);
+            return XXEMUL_STATUS_OK;
+        }
+        if (entry && get) {
+            *result = entry->value;
+            return XXEMUL_STATUS_OK;
+        }
+        if ((entry && add) || (!entry && update)) {
+            *result = value(XXEMUL_DOTNET_VALUE_I4, 0);
+            return XXEMUL_STATUS_OK;
+        }
+        if (update) {
+            int equal;
+            status = collection_equal(vm, c->type->arguments + 1, entry->value, a[3], &equal);
+            if (status != XXEMUL_STATUS_OK) return status;
+            if (version != c->version) continue;
+            if (!equal) {
+                *result = value(XXEMUL_DOTNET_VALUE_I4, 0);
+                return XXEMUL_STATUS_OK;
+            }
+        }
+        if ((entry && upsert) || (!entry && factory)) {
+            xxemul_dotnet_value args[2] = {a[1], entry ? entry->value : object_value(0)};
+            status = xxemul_dotnet_vm_invoke_delegate(vm, (uint32_t)a[entry ? 3 : 2].bits, args, entry ? 2 : 1, &next);
+            if (status != XXEMUL_STATUS_OK) return status;
+            if (version != c->version) continue;
+        }
+        if (entry) {
+            entry->value = next;
+            ++c->version;
+        } else {
+            status = collection_insert(h, c, hash, a[1], next);
+            if (status != XXEMUL_STATUS_OK) return status;
+        }
+        *result = (get || upsert) ? next : value(XXEMUL_DOTNET_VALUE_I4, 1);
+        return XXEMUL_STATUS_OK;
+    }
+    return xxemul_dotnet_vm_raise_type(vm, "System.InvalidOperationException");
 }
 
 static xxemul_status collection_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, bcl_object *record,
@@ -2714,6 +2849,10 @@ static xxemul_status collection_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm
         xxemul_status status = collection_untyped_call(h, vm, c, m, a, count, result, &handled);
         if (status != XXEMUL_STATUS_OK || handled) return status;
     }
+    if (!view && collection_type_is(m->type_name, "System.Collections.Concurrent.ConcurrentDictionary`2")) {
+        xxemul_status status = collection_concurrent(h, vm, c, m, a, count, result);
+        if (status != XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION) return status;
+    }
     if (!view && c->kind == COLLECTION_LIST &&
         ((count == 2 && !strcmp(name, "get_Item")) || (count == 3 && !strcmp(name, "set_Item"))))
         return collection_vector_call(h, vm, c, name, a, count, result);
@@ -2815,14 +2954,14 @@ static xxemul_status collection_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm
     if (c->kind == COLLECTION_LIST && count == 1 && !strcmp(name, "AsReadOnly"))
         return collection_view(h, vm, record, return_name, COLLECTION_READONLY, result);
     if (c->kind == COLLECTION_LIST && !strcmp(name, "Sort")) {
-        if (count == 1) return collection_sort(h, vm, c, 0, 0, c->capacity, 1);
+        if (count == 1) return collection_sort(h, vm, c, 0, 0, c->capacity, 1, NULL);
         if (count == 2 && a[1].kind == XXEMUL_DOTNET_VALUE_OBJECT) {
             if (strstr(m->signature, "(System.Comparison`1<")) {
                 if (!a[1].bits) return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentNullException");
-                return collection_sort(h, vm, c, (uint32_t)a[1].bits, 0, c->capacity, 1);
+                return collection_sort(h, vm, c, (uint32_t)a[1].bits, 0, c->capacity, 1, NULL);
             }
             if (strstr(m->signature, "(System.Collections.Generic.IComparer`1<")) {
-                return collection_sort(h, vm, c, 0, (uint32_t)a[1].bits, c->capacity, 1);
+                return collection_sort(h, vm, c, 0, (uint32_t)a[1].bits, c->capacity, 1, NULL);
             }
         }
     }

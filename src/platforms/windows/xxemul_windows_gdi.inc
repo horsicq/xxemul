@@ -238,6 +238,7 @@ enum {
     WIN_GDI_WHITE_BRUSH = 0u,
     WIN_GDI_BLACK_BRUSH = 4u,
     WIN_GDI_NULL_BRUSH = 5u,
+    WIN_GDI_WHITE_PEN = 6u,
     WIN_GDI_BLACK_PEN = 7u,
     WIN_GDI_NULL_PEN = 8u,
     WIN_GDI_SYSTEM_FONT = 13u,
@@ -257,7 +258,7 @@ static uint64_t win_gdi_stock_pen(xxemul_windows *p, unsigned id)
 {
     for (size_t i = 0u; i < WIN_GUI_OBJECTS; ++i) {
         const win_gui_object *object = &p->gui_objects[i];
-        if (object->active && object->kind == WIN_GUI_PEN && object->id == id) return 0x10000u + i;
+        if (object->active && object->kind == WIN_GUI_PEN && !object->style && object->id == id) return 0x10000u + i;
     }
     const uint64_t handle = win_gui_new(p, WIN_GUI_PEN, 0u);
     if (handle) win_gui_at(p, handle)->id = id;
@@ -791,7 +792,7 @@ static unsigned win_gdi_save_dc(xxemul_windows *p, win_gui_object *dc)
     dc->dc_states[dc->dc_state_count++] = (win_gdi_dc_state){
         .bitmap = dc->resource, .font = dc->font, .brush = dc->brush, .pen = dc->pen,
         .palette = dc->palette, .realized_palette = dc->realized_palette,
-        .colors = {dc->icon[0], dc->icon[1]}, .x = dc->x, .y = dc->y, .background_mode = dc->id,
+        .colors = {dc->icon[0], dc->icon[1]}, .x = dc->x, .y = dc->y, .background_mode = dc->id, .rop2 = dc->rop2, .mapping = dc->mapping,
         .clip_region = dc->clip_region
     };
     if (dc->clip_region) ++dc->clip_region->references;
@@ -823,6 +824,8 @@ static int win_gdi_restore_dc(xxemul_windows *p, win_gui_object *dc, uint64_t ha
     dc->x = state->x;
     dc->y = state->y;
     dc->id = state->background_mode;
+    dc->rop2 = state->rop2;
+    dc->mapping = state->mapping;
     win_gdi_release_clip(dc->clip_region);
     dc->clip_region = state->clip_region;
     for (size_t i = (size_t)index + 1u; i < dc->dc_state_count; ++i)
@@ -830,6 +833,8 @@ static int win_gdi_restore_dc(xxemul_windows *p, win_gui_object *dc, uint64_t ha
     dc->dc_state_count = (size_t)index;
     return 1;
 }
+
+#include "xxemul_windows_gdi_map.inc"
 
 static uint64_t win_gdi_pat_blt(xxemul_windows *process, const uint64_t *arg, xxemul_status *status)
 {
@@ -849,8 +854,8 @@ static uint64_t win_gdi_pat_blt(xxemul_windows *process, const uint64_t *arg, xx
     if (!width || !height) return 1u;
     int64_t left = (int32_t)arg[1], top = (int32_t)arg[2];
     int64_t right = left + width, bottom = top + height;
-    if (width < 0) { right = left; left += width; }
-    if (height < 0) { bottom = top; top += height; }
+    win_region_rect mapped = win_gdi_map_box(dc, left, top, right, bottom, 0);
+    left = mapped.left; top = mapped.top; right = mapped.right; bottom = mapped.bottom;
     win_gui_object *dest = win_gdi_surface(process, dc, status);
     if (!dest) return 0u;
     int32_t start_x = (int32_t)(left < 0 ? 0 : left), start_y = (int32_t)(top < 0 ? 0 : top);
@@ -873,10 +878,20 @@ static uint64_t win_gdi_pat_blt(xxemul_windows *process, const uint64_t *arg, xx
     return 1u;
 }
 
+#include "xxemul_windows_emf.inc"
+#include "xxemul_windows_gdi_shapes.inc"
+#include "xxemul_windows_gdi_text.inc"
+
 static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,uint64_t *result,xxemul_status *status)
 {
     win_gui_object *o;
     uint8_t width=win_word_size(p->emulator);
+    if (win_emf_call(p, name, arg, result)) { *status = XXEMUL_STATUS_OK; return 1; }
+    if (win_equal(name, "TextOutA") || win_equal(name, "TextOutW") || win_equal(name, "DrawTextA") || win_equal(name, "DrawTextW")) {
+        *status = XXEMUL_STATUS_OK;
+        *result = win_gdi_draw_text(p, arg, win_prefix(name, "DrawText"), win_suffix(name, "W"), status);
+        return 1;
+    }
     if (win_equal(name, "GetTextExtentPointA") || win_equal(name, "GetTextExtentPointW") ||
         win_equal(name, "GetTextExtentPoint32A") || win_equal(name, "GetTextExtentPoint32W")) {
         *result = win_gdi_text_extent(p, arg, win_suffix(name, "W"));
@@ -906,6 +921,30 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
         return 1;
     }
     *status=XXEMUL_STATUS_OK;
+    if (win_gdi_map_call(p, name, arg, result, status)) return 1;
+    if (win_gdi_lines(p, name, arg, result, status)) return 1;
+    if (win_equal(name, "GetPixel") || win_equal(name, "Ellipse") || win_equal(name, "Polygon")) {
+        int read_pixel = win_equal(name, "GetPixel");
+        *result = read_pixel ? UINT32_MAX : 0u;
+        o = win_gui_at(p, arg[0]);
+        if (!o || o->kind != WIN_GUI_DC) { p->last_error = 6u; return 1; }
+        win_gui_object *dst = win_gdi_surface(p, o, status);
+        if (!dst) return 1;
+        if (read_pixel) {
+            int32_t x = win_gdi_dx(o, (int32_t)arg[1]), y = win_gdi_dy(o, (int32_t)arg[2]);
+            if (x >= 0 && y >= 0 && x < dst->width && y < dst->height && win_gdi_clip(p, o, x, y))
+                *result = win_gdi_rgb(win_gdi_pixel(p, dst, x, y));
+            return 1;
+        }
+        win_gdi_shape shape = win_gdi_shape_state(p, o, dst);
+        if (win_equal(name, "Polygon")) *result = win_gdi_polygon(&shape, arg[1], (int32_t)arg[2]);
+        else {
+            win_gdi_ellipse(&shape, win_gdi_dx(o, (int32_t)arg[1]), win_gdi_dy(o, (int32_t)arg[2]),
+                           win_gdi_dx(o, (int32_t)arg[3]), win_gdi_dy(o, (int32_t)arg[4]));
+            *result = 1u;
+        }
+        return 1;
+    }
     if (win_equal(name, "SaveDC") || win_equal(name, "RestoreDC")) {
         o = win_gui_at(p, arg[0]);
         if (!o || o->kind != WIN_GUI_DC || o->owner_id != p->threads[p->thread_current].id) {
@@ -995,6 +1034,9 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
         if (!dst) return 1;
         int32_t left = (int32_t)win_gdi_u32(bytes), top = (int32_t)win_gdi_u32(bytes + 4u);
         int32_t right = (int32_t)win_gdi_u32(bytes + 8u), bottom = (int32_t)win_gdi_u32(bytes + 12u);
+        if (right <= left || bottom <= top) { *result = 1u; return 1; }
+        win_region_rect mapped = win_gdi_map_box(o, left, top, right, bottom, 0);
+        left = mapped.left; top = mapped.top; right = mapped.right; bottom = mapped.bottom;
         if (left < 0) left = 0;
         if (top < 0) top = 0;
         if (right > dst->width) right = dst->width;
@@ -1161,6 +1203,7 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
         case WIN_GDI_NULL_BRUSH:
             *result = win_gdi_stock_brush(p, (unsigned)arg[0]);
             return 1;
+        case WIN_GDI_WHITE_PEN:
         case WIN_GDI_BLACK_PEN:
         case WIN_GDI_NULL_PEN:
             *result = win_gdi_stock_pen(p, (unsigned)arg[0]);
@@ -1398,10 +1441,11 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
         *result=amount;
         return 1;
     }
-    if(win_equal(name,"BitBlt")||win_equal(name,"StretchBlt")){
+    int blend = win_equal(name, "AlphaBlend") || win_equal(name, "GdiAlphaBlend");
+    if(blend||win_equal(name,"BitBlt")||win_equal(name,"StretchBlt")){
         win_gui_object *source_dc,*src,*dst;
-        int stretch=win_equal(name,"StretchBlt");
-        uint32_t rop=(uint32_t)arg[stretch?10u:8u],*copy,pattern=0u;
+        int stretch=blend||win_equal(name,"StretchBlt");
+        uint32_t rop=blend?0xcc0020u:(uint32_t)arg[stretch?10u:8u],*copy,pattern=0u;
         int32_t x=(int32_t)arg[1],y=(int32_t)arg[2],cx=(int32_t)arg[3],cy=(int32_t)arg[4],sx=(int32_t)arg[6],sy=(int32_t)arg[7];
         int32_t source_width=stretch?(int32_t)arg[8]:cx,source_height=stretch?(int32_t)arg[9]:cy;
         o=win_gui_at(p,arg[0]);
@@ -1416,6 +1460,11 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
             *status=XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             return 1;
         }
+        x = win_gdi_dx(o, x); y = win_gdi_dy(o, y);
+        sx = win_gdi_dx(source_dc, sx); sy = win_gdi_dy(source_dc, sy);
+        cx = win_gdi_axis(o, 0, cx, 0, 1); cy = win_gdi_axis(o, 1, cy, 0, 1);
+        source_width = win_gdi_axis(source_dc, 0, source_width, 0, 1);
+        source_height = win_gdi_axis(source_dc, 1, source_height, 0, 1);
         dst=win_gdi_surface(p,o,status);
         if(!dst)return 1;
         src=win_gdi_surface(p,source_dc,status);
@@ -1431,6 +1480,11 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
         if(cx<=0||cy<=0||source_width<=0||source_height<=0||x<0||y<0||sx<0||sy<0||x>dst->width||cx>dst->width-x||
            y>dst->height||cy>dst->height-y||sx>src->width||source_width>src->width-sx||sy>src->height||source_height>src->height-sy){
             p->last_error=87u;
+            return 1;
+        }
+        if (blend && (((uint32_t)arg[10] & 0xfe00ffffu) || ((arg[10] & 0x01000000u) && src->style != 32u) ||
+                      (src == dst && x < sx + source_width && sx < x + cx && y < sy + source_height && sy < y + cy))) {
+            p->last_error = 87u;
             return 1;
         }
         if((uint64_t)(uint32_t)cx*(uint32_t)cy>4u*1024u*1024u){
@@ -1463,7 +1517,8 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
         }
         for(int32_t row=0;row<cy;row++)for(int32_t col=0;col<cx;col++){
             uint32_t a=copy[(size_t)row*(uint32_t)cx+col],b=win_gdi_pixel(p,dst,x+col,y+row),v;
-            switch(rop){
+            if (blend) v = win_gdi_blend(a, b, (uint32_t)arg[10]);
+            else switch(rop){
                 case 0xcc0020u:v=a;
                 break;
                 case 0x8800c6u:v=a&b;
@@ -1680,8 +1735,9 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
                 win_put32(object, o->style == WIN_GDI_NULL_BRUSH + 1u ? 1u : 0u); /* BS_NULL, BS_SOLID */
                 win_put32(object + 4u, o->id);
             } else {
-                win_put32(object, o->id == WIN_GDI_NULL_PEN ? 5u : 0u); /* PS_NULL, PS_SOLID */
-                win_put32(object + 4u, o->id == WIN_GDI_NULL_PEN ? 0u : 1u);
+                win_put32(object, o->style ? o->style - 1u : o->id == WIN_GDI_NULL_PEN ? 5u : 0u);
+                win_put32(object + 4u, o->style ? (uint32_t)o->width : o->id == WIN_GDI_NULL_PEN ? 0u : 1u);
+                win_put32(object + 12u, o->style ? o->id : o->id == WIN_GDI_WHITE_PEN ? 0xffffffu : 0u);
             }
             if (arg[2] && (int32_t)arg[1] < (int32_t)amount) p->last_error = 87u;
             else if (arg[2] && !win_write(p, arg[2], object, amount)) *status = XXEMUL_STATUS_ADDRESS_FAULT;
@@ -1720,7 +1776,7 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
     }
     if(win_equal(name,"DeleteObject")){
         o=win_gui_at(p,arg[0]);
-        if (o && (o->kind == WIN_GUI_PEN || (o->kind == WIN_GUI_BRUSH && o->style) ||
+        if (o && ((o->kind == WIN_GUI_PEN && !o->style) || (o->kind == WIN_GUI_BRUSH && o->style) ||
                   (o->kind == WIN_GUI_FONT && o->id == WIN_GDI_SYSTEM_FONT && o->style == 1u))) {
             *result = 1u;
             return 1;
@@ -1743,9 +1799,10 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
             *result = 1u;
             return 1;
         }
-        if (o && o->kind == WIN_GUI_BRUSH) {
+        if (o && (o->kind == WIN_GUI_BRUSH || o->kind == WIN_GUI_PEN)) {
             for (size_t i = 0u; i < WIN_GUI_OBJECTS; ++i)
-                if (p->gui_objects[i].active && p->gui_objects[i].kind == WIN_GUI_DC && p->gui_objects[i].brush == arg[0]) {
+                if (p->gui_objects[i].active && p->gui_objects[i].kind == WIN_GUI_DC &&
+                    (p->gui_objects[i].brush == arg[0] || p->gui_objects[i].pen == arg[0])) {
                     p->last_error = 170u;
                     return 1;
                 }

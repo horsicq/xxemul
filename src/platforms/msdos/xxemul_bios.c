@@ -1275,9 +1275,8 @@ static xxemul_status xxemul_bios_multiplex(xxemul *emulator)
     uint16_t function = (uint16_t)emulator->x86.gpr[XXEMUL_X86_RAX];
 
     if (function == 0x1687u) {
-        /* One DPMI client at a time: a child may become the client (Borland's RTM.EXE, started by a
-         * stub) only while its parents run in real mode. */
-        if ((emulator->dos_dpmi_next_selector != 0u && emulator->dos_dpmi_owner_depth != xxemul_dos_files_depth(emulator)) || !xxemul_dpmi_prepare(emulator)) {
+        if ((emulator->dos_dpmi_next_selector && emulator->dos_dpmi_owner_depth != xxemul_dos_files_depth(emulator) &&
+             !xxemul_dos_suspend_dpmi(emulator)) || !xxemul_dpmi_prepare(emulator)) {
             xxemul_bios_set_ax(emulator, 1u);
             return XXEMUL_STATUS_OK;
         }

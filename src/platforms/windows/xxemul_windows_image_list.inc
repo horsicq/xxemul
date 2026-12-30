@@ -143,6 +143,87 @@ static uint32_t win_image_list_add(xxemul_windows *process, win_gui_object *list
     return (uint32_t)start;
 }
 
+static uint32_t win_image_list_add_masked(xxemul_windows *p, win_gui_object *list, const uint64_t *args)
+{
+    uint64_t add[] = {args[0], args[1], 0u};
+    uint32_t first = win_image_list_add(p, list, add);
+    if (first == UINT32_MAX || !(list->style & WIN_IL_HAS_MASK)) return first;
+    win_gui_object *color = win_gui_at(p, list->resource), *mask = win_gui_at(p, list->icon[0]);
+    int32_t columns = color->width / list->width;
+    uint32_t key = (uint32_t)args[2] == 0xff000000u ? win_gdi_pixel(p, win_gui_at(p, args[1]), 0, 0)
+                                                   : win_gdi_rgb((uint32_t)args[2]);
+    for (int32_t i = (int32_t)first; i < list->position; ++i) {
+        int32_t left = (i % columns) * list->width, top = (i / columns) * list->height;
+        for (int32_t y = top; y < top + list->height; ++y) {
+            for (int32_t x = left; x < left + list->width; ++x) {
+                if (((win_gdi_pixel(p, color, x, y) ^ key) & 0x00ffffffu) != 0u) continue;
+                win_gdi_pixel_store(p, color, x, y, 0u);
+                win_gdi_pixel_store(p, mask, x, y, 1u);
+            }
+        }
+    }
+    return first;
+}
+
+static void win_image_list_clear(xxemul_windows *p, win_gui_object *list)
+{
+    win_image_list_discard_bitmap(p, list->resource);
+    win_image_list_discard_bitmap(p, list->icon[0]);
+    list->resource = list->icon[0] = 0u;
+    list->position = 0;
+}
+
+static int win_image_list_remove(xxemul_windows *p, win_gui_object *list, int32_t index)
+{
+    if (index < -1 || index >= list->position) return 0;
+    if (index == -1 || list->position == 1) {
+        win_image_list_clear(p, list);
+        return 1;
+    }
+    win_gui_object *color = win_gui_at(p, list->resource), *mask = win_gui_at(p, list->icon[0]);
+    if (!color || list->width <= 0 || color->width < list->width) return 0;
+    int32_t columns = color->width / list->width;
+    /* The next cell may begin on a different row in the backing bitmaps. */
+    for (int32_t i = index; i < list->position - 1; ++i) {
+        int32_t dx = (i % columns) * list->width, dy = (i / columns) * list->height;
+        int32_t sx = ((i + 1) % columns) * list->width, sy = ((i + 1) / columns) * list->height;
+        for (int32_t y = 0; y < list->height; ++y) {
+            for (int32_t x = 0; x < list->width; ++x) {
+                win_gdi_pixel_store(p, color, dx + x, dy + y, win_gdi_pixel(p, color, sx + x, sy + y));
+                if (mask) win_gdi_pixel_store(p, mask, dx + x, dy + y, win_gdi_pixel(p, mask, sx + x, sy + y));
+            }
+        }
+    }
+    --list->position;
+    return 1;
+}
+
+static int win_image_list_info(xxemul_windows *p, win_gui_object *list, int32_t index, uint64_t output, xxemul_status *status)
+{
+    win_gui_object *color = win_gui_at(p, list->resource);
+    if (!color || !output || index < 0 || index >= list->position || list->width <= 0 || color->width < list->width)
+        return 0;
+    int32_t columns = color->width / list->width;
+    int32_t left = (index % columns) * list->width, top = (index / columns) * list->height;
+    uint8_t bytes[40] = {0};
+    unsigned width = win_word_size(p->emulator);
+    unsigned rect = width * 2u + 8u;
+    if (width == 8u) {
+        win_put64(bytes, list->resource);
+        win_put64(bytes + 8u, list->icon[0]);
+    } else {
+        win_put32(bytes, (uint32_t)list->resource);
+        win_put32(bytes + 4u, (uint32_t)list->icon[0]);
+    }
+    win_put32(bytes + rect, (uint32_t)left);
+    win_put32(bytes + rect + 4u, (uint32_t)top);
+    win_put32(bytes + rect + 8u, (uint32_t)(left + list->width));
+    win_put32(bytes + rect + 12u, (uint32_t)(top + list->height));
+    if (win_write(p, output, bytes, rect + 16u)) return 1;
+    *status = XXEMUL_STATUS_ADDRESS_FAULT;
+    return 0;
+}
+
 static int win_image_list_replace(xxemul_windows *process, win_gui_object *list, const uint64_t *args)
 {
     int32_t index = (int32_t)args[1];
@@ -409,14 +490,27 @@ static int win_image_list_call(xxemul_windows *process, const char *name, const 
     int valid = list && list->kind == WIN_GUI_IMAGE_LIST;
     if (win_equal(name, "ImageList_Create")) {
         *result = win_image_list_new(process, (uint32_t)args[0], (uint32_t)args[1], (uint32_t)args[2]);
+    } else if (win_equal(name, "ImageList_AddMasked")) {
+        *result = valid ? win_image_list_add_masked(process, list, args) : UINT32_MAX;
+    } else if (win_equal(name, "ImageList_GetImageInfo")) {
+        if (valid) *result = win_image_list_info(process, list, (int32_t)args[1], args[2], status);
+    } else if (win_equal(name, "ImageList_Remove")) {
+        if (valid) *result = win_image_list_remove(process, list, (int32_t)args[1]);
+    } else if (win_equal(name, "ImageList_SetIconSize")) {
+        if (valid && (uint32_t)args[1] > 0u && (uint32_t)args[1] <= 8192u &&
+            (uint32_t)args[2] > 0u && (uint32_t)args[2] <= 8192u) {
+            win_image_list_clear(process, list);
+            list->width = (int32_t)args[1];
+            list->height = (int32_t)args[2];
+            *result = 1u;
+        }
     } else if (win_equal(name, "ImageList_Add")) {
         *result = valid ? win_image_list_add(process, list, args) : UINT32_MAX;
     } else if (win_equal(name, "ImageList_LoadImage") || win_equal(name, "ImageList_LoadImageA") || win_equal(name, "ImageList_LoadImageW")) {
         *result = win_image_list_load_bitmap(process, args, win_suffix(name, "W"));
     } else if (win_equal(name, "ImageList_Destroy")) {
         if (valid) {
-            win_image_list_discard_bitmap(process, list->resource);
-            win_image_list_discard_bitmap(process, list->icon[0]);
+            win_image_list_clear(process, list);
             memset(list, 0, sizeof(*list));
             *result = 1u;
         }

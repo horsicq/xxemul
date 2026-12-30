@@ -154,16 +154,35 @@ static xxemul_status win_crt_lowio_read(xxemul_windows *process, size_t fd, xx_i
     return XXEMUL_STATUS_OK;
 }
 
-static int64_t win_crt_write_file(xxemul_windows *process, size_t fd, const uint8_t *bytes, size_t size)
+static int64_t win_crt_write_raw(xxemul_windows *process, int channel, win_handle *entry, xx_io_device *opened,
+                                 const uint8_t *bytes, size_t size)
+{
+    if (!channel) return win_scratch_io_write(process, opened, entry->file_path, bytes, size);
+    if (!xxemul_emit_output(process->emulator, channel, bytes, size)) {
+        if (process->emulator->output_callback == NULL)
+            return (int64_t)fwrite(bytes, 1u, size, channel == 1 ? stdout : stderr);
+        for (size_t i = 0u; i < size; ++i)
+            process->emulator->output_callback(process->emulator->output_context, bytes[i]);
+    }
+    return (int64_t)size;
+}
+
+static int64_t win_crt_write_bytes(xxemul_windows *process, size_t fd, const uint8_t *bytes, size_t size)
 {
     const uint64_t handle = win_crt_handle(process, fd);
     win_handle *entry = win_handle_at(process, handle);
     xx_io_device *opened = win_handle_io(process, handle);
     const win_crt_file_state *file = &process->crt_file_state[fd];
-    if (opened && !size) return 0;
-    if (!opened || (file->append && !(entry->flags & WIN_FILE_NULL_DEVICE) && xx_io_seek64(opened, 0, SEEK_END) != 0)) return -1;
+    const int channel = win_crt_console_channel(process, fd);
+    if (!channel && !opened) return -1;
+    if (!size) return 0;
+    if (!channel && file->append && !(entry->flags & WIN_FILE_NULL_DEVICE) && xx_io_seek64(opened, 0, SEEK_END) != 0)
+        return -1;
 
-    if (file->binary) return win_scratch_io_write(process, opened, entry->file_path, bytes, size);
+    /* Redirected output also receives physical bytes. Keep the CRT return
+     * value in source bytes, before expanding a text descriptor's LFs. */
+    if (file->binary || (channel && !memchr(bytes, '\n', size)))
+        return win_crt_write_raw(process, channel, entry, opened, bytes, size);
     size_t written = 0u;
     uint8_t chunk[4096];
     while (written < size) {
@@ -172,7 +191,7 @@ static int64_t win_crt_write_file(xxemul_windows *process, size_t fd, const uint
             if (bytes[next] == '\n') chunk[used++] = '\r';
             chunk[used++] = bytes[next++];
         }
-        const int64_t count = win_scratch_io_write(process, opened, entry->file_path, chunk, used);
+        const int64_t count = win_crt_write_raw(process, channel, entry, opened, chunk, used);
         if (count < 0) return written ? (int64_t)written : -1;
         if ((size_t)count != used) {
             size_t offset = 0u;
@@ -186,6 +205,14 @@ static int64_t win_crt_write_file(xxemul_windows *process, size_t fd, const uint
         written = next;
     }
     return (int64_t)written;
+}
+
+static int64_t win_crt_write_file(xxemul_windows *process, size_t fd, const uint8_t *bytes, size_t size)
+{
+    if (fd >= WIN_MAX_CRT_FDS) return -1;
+    const int64_t written = win_crt_write_bytes(process, fd, bytes, size);
+    if (written < 0 || (uint64_t)written < size) process->crt_file_state[fd].error = 1u;
+    return written;
 }
 
 static int64_t win_crt_stream_position(const xxemul_windows *process, size_t fd, xx_io_device *opened)

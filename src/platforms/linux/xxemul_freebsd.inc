@@ -96,7 +96,7 @@ static int freebsd_get_time(xxemul_linux_process *process, uint64_t address, uin
 {
     unsigned width = freebsd_time_width(process);
     uint64_t seconds, fraction;
-    if (!linux_guest_value(process, address, width, &seconds) || !linux_guest_value(process, address + width, process->is_64 ? 8u : 4u, &fraction)) return 0;
+    if (!linux_guest_value(process, address, width, &seconds) || !linux_guest_value(process, address + width, process->is_64 || (process->tux && process->wide_time) ? 8u : 4u, &fraction)) return 0;
     if (width == 4u) seconds = (uint64_t)(int64_t)(int32_t)seconds;
     if ((int64_t)seconds < 0) seconds = 0, fraction = 0;
     if (fraction >= 1000000000u) return -1;
@@ -143,6 +143,9 @@ static void freebsd_result_in(xxemul_linux_process *process, freebsd_thread *thr
     if (process->tux) {
         const uint64_t value = 0u - (uint64_t)error;
         if (process->emulator->arch == XXEMUL_ARCH_ARM) thread->arm.gpr[0] = process->is_64 ? value : (uint32_t)value;
+        else if (process->emulator->arch == XXEMUL_ARCH_PPC) linux_ppc_result(&thread->ppc, process->is_64, value);
+        else if (process->emulator->arch == XXEMUL_ARCH_RISCV) thread->riscv.x[10] = value;
+        else if (TUX_MIPS(process)) linux_mips_result(&thread->mips, &thread->mips64, process->is_64, value);
         else thread->x86.gpr[XXEMUL_X86_RAX] = process->is_64 ? value : (uint32_t)value;
         return;
     }
@@ -166,6 +169,10 @@ static void freebsd_ready(xxemul_linux_process *process, freebsd_thread *thread,
     thread->channel = 0;
     if (thread->retry && !error) {
         if (process->emulator->arch == XXEMUL_ARCH_ARM) thread->arm.pc = thread->retry_ip;
+        else if (process->emulator->arch == XXEMUL_ARCH_PPC) thread->ppc.pc = thread->retry_ip;
+        else if (process->emulator->arch == XXEMUL_ARCH_RISCV) thread->riscv.pc = thread->retry_ip;
+        else if (TUX_MIPS(process) && process->is_64) thread->mips64.pc = thread->retry_ip;
+        else if (TUX_MIPS(process)) thread->mips.pc = (uint32_t)thread->retry_ip;
         else thread->x86.ip = thread->retry_ip;
         thread->retrying = 1; /* keeps its deadline */
         return;
@@ -214,6 +221,23 @@ static void freebsd_context_save(xxemul_linux_process *process, freebsd_thread *
         thread->arm = e->arm;
         thread->arm_pointer = e->arm_thread_pointer;
         thread->arm_pointer_valid = e->arm_thread_pointer_valid;
+    } else if (e->arch == XXEMUL_ARCH_PPC) {
+        thread->ppc = e->ppc;
+        thread->ppc_fpscr = e->ppc_fpscr;
+        memcpy(thread->ppc_vsr, e->ppc_vsr, sizeof(thread->ppc_vsr));
+    } else if (e->arch == XXEMUL_ARCH_RISCV) {
+        thread->riscv = e->riscv;
+    } else if (TUX_MIPS(process)) {
+        if (process->is_64) {
+            thread->mips64 = e->mips64;
+            memcpy(thread->mips64_fpr, e->mips64_fpr, sizeof(thread->mips64_fpr));
+        } else {
+            thread->mips = e->mips;
+            memcpy(thread->mips_fpr, e->mips_fpr, sizeof(thread->mips_fpr));
+        }
+        thread->mips_thread_pointer = e->mips_thread_pointer;
+        thread->mips_fcsr = e->mips_fcsr;
+        thread->mips_fcc = e->mips_fcc;
     } else {
         thread->x86 = e->x86;
         memcpy(thread->x87_raw, e->x87_raw, sizeof(thread->x87_raw));
@@ -241,6 +265,27 @@ static void freebsd_context_load(xxemul_linux_process *process, const freebsd_th
         e->arm_thread_pointer = thread->arm_pointer;
         e->arm_thread_pointer_valid = thread->arm_pointer_valid;
         e->arm_exclusive_size = 0u;
+    } else if (e->arch == XXEMUL_ARCH_PPC) {
+        e->ppc = thread->ppc;
+        e->ppc_fpscr = thread->ppc_fpscr;
+        memcpy(e->ppc_vsr, thread->ppc_vsr, sizeof(e->ppc_vsr));
+        e->mips64_reservation_valid = 0; /* shared by lwarx and ldarx */
+    } else if (e->arch == XXEMUL_ARCH_RISCV) {
+        e->riscv = thread->riscv;
+        e->riscv.reservation_size = 0;
+    } else if (TUX_MIPS(process)) {
+        if (process->is_64) {
+            e->mips64 = thread->mips64;
+            memcpy(e->mips64_fpr, thread->mips64_fpr, sizeof(e->mips64_fpr));
+            e->mips64_reservation_valid = e->mips64_delay_pending = 0;
+        } else {
+            e->mips = thread->mips;
+            memcpy(e->mips_fpr, thread->mips_fpr, sizeof(e->mips_fpr));
+            e->mips_reservation_valid = e->mips_delay_pending = 0;
+        }
+        e->mips_thread_pointer = thread->mips_thread_pointer;
+        e->mips_fcsr = thread->mips_fcsr;
+        e->mips_fcc = thread->mips_fcc;
     } else {
         e->x86 = thread->x86;
         memcpy(e->x87_raw, thread->x87_raw, sizeof(thread->x87_raw));
@@ -284,7 +329,7 @@ static void bsd_socket_begin(xxemul_linux_process *process);
 static uint64_t bsd_socket_wait(xxemul_linux_process *process, int fd, uint64_t flags, uint64_t result);
 static unsigned bsd_exec_script(xxemul_linux_process *process);
 static uint64_t netbsd_resume(const xxemul_linux_process *process);
-static uint64_t netbsd_open(xxemul_linux_process *process, uint64_t directory, uint64_t path, uint64_t flags);
+static uint64_t netbsd_open(xxemul_linux_process *process, uint64_t directory, uint64_t path, uint64_t flags, uint64_t mode);
 static uint64_t netbsd_execve(xxemul_linux_process *process, uint64_t path, uint64_t arguments, uint64_t environment);
 static uint64_t netbsd_spawn(xxemul_linux_process *process, const uint64_t *arguments);
 
@@ -415,8 +460,8 @@ static int freebsd_schedule(xxemul_linux_process *process)
     if (self->state) {
         uint64_t resume, call;
         freebsd_context_save(process, self);
-        if (e->arch == XXEMUL_ARCH_ARM) {
-            resume = e->arm.pc; /* already past the SVC */
+        if (e->arch != XXEMUL_ARCH_X86) {
+            resume = linux_current_pc(e); /* already past the system call */
             call = resume - (e->mode == XXEMUL_MODE_ARM_T32 ? 2u : 4u);
         } else {
             resume = e->dos_context_transfer ? e->x86.ip : process->is_64 ? e->x86.gpr[XXEMUL_X86_RCX] : (uint32_t)(e->x86.ip + 2u);
@@ -508,7 +553,7 @@ static uint64_t freebsd_signal(xxemul_linux_process *process, freebsd_thread *th
     bit = UINT64_C(1) << sig;
     if (sig == BSD_SIGCONT(process) || bsd_signal_stops(process, sig)) { /* CONT and the ones that stop undo each other */
         const uint64_t undone = sig != BSD_SIGCONT(process) ? UINT64_C(1) << BSD_SIGCONT(process)
-                                                            : UINT64_C(1) << BSD_SIGSTOP(process) | UINT64_C(1) << BSD_SIGTSTP(process) | UINT64_C(3) << 21;
+                                                            : UINT64_C(1) << BSD_SIGSTOP(process) | UINT64_C(1) << BSD_SIGTSTP(process) | UINT64_C(3) << BSD_SIGTTIN(process);
         process->bsd_pending &= ~undone;
         for (i = 0; i < BSD_MAX_THREADS; ++i) process->threads[i].pending &= ~undone;
         if (sig == BSD_SIGCONT(process)) bsd_continue(process); /* also when it is blocked or ignored */
@@ -682,6 +727,10 @@ static int freebsd_event_ready(xxemul_linux_process *process, const freebsd_even
             file = linux_fd(process, (int)event->ident);
             if (file == NULL || !file->open) return linux_stdio(process, (int)event->ident) >= 0 && event->filter == -2;
             if (file->net_sock >= 0) return xxemul_net_ready(process->emulator, file->net_sock, event->filter == -2, data);
+            if (BSD_LOCAL_FILE(file)) {
+                if (event->filter == -1) *data = bsd_local_available(process, file);
+                return (bsd_local_ready(process, file) & (event->filter == -2 ? 4u : 1u)) != 0;
+            }
             if (file->pipe > 1) return bsd_pipe_ready(process, file, event->filter == -2, data);
             if (event->filter == -2) return 1;
             if (file->comm_port >= 0) return (*data = xxemul_serial_rx_count(process->emulator, (unsigned)file->comm_port)) != 0;
@@ -713,7 +762,7 @@ static uint64_t freebsd_kqueue(xxemul_linux_process *process)
     int fd = linux_new_fd(process);
     unsigned i;
     if (fd < 0) return linux_error(LINUX_EMFILE);
-    linux_fd(process, fd)->kqueue = 1;
+    linux_fd(process, fd)->kind = BSD_KQUEUE;
     for (i = 0; i < BSD_MAX_EVENTS; ++i)
         if (process->events[i].used && process->events[i].kq == process->fd_table[fd]) memset(&process->events[i], 0, sizeof(process->events[i]));
     return (uint64_t)fd;
@@ -747,7 +796,7 @@ static uint64_t freebsd_kevent(xxemul_linux_process *process, const uint64_t *ar
     uint64_t deadline = BSD_FOREVER, n, count = 0, value, data;
     unsigned i;
     int kq;
-    if (file == NULL || !file->open || !file->kqueue) return linux_error(LINUX_EBADF);
+    if (file == NULL || !file->open || file->kind != BSD_KQUEUE) return linux_error(LINUX_EBADF);
     kq = process->fd_table[(int)(int32_t)args[0]];
     if (args[2] > 1024u || args[4] > 4096u) return linux_error(LINUX_EINVAL);
     if (args[5]) {
@@ -939,6 +988,8 @@ static uint64_t freebsd_inode(const char *path) /* the dynamic linker tells file
 {
     return (freebsd_path_hash(path) & UINT32_MAX) + 2u;
 }
+static uint64_t bsd_file_inode(const xxemul_linux_process *process, const char *path);
+static unsigned bsd_link_count(const xxemul_linux_process *process, uint64_t inode);
 static uint64_t netbsd_stat(xxemul_linux_process *process, uint64_t address, uint64_t size, unsigned mode, uint64_t inode);
 static uint64_t openbsd_stat(xxemul_linux_process *process, uint64_t address, uint64_t size, unsigned mode, uint64_t inode);
 static uint64_t freebsd_stat(xxemul_linux_process *process, uint64_t address, uint64_t size, unsigned mode, uint64_t inode)
@@ -951,7 +1002,7 @@ static uint64_t freebsd_stat(xxemul_linux_process *process, uint64_t address, ui
     memset(data, 0, sizeof(data));
     linux_put_value(process, data, 0, 1, 8);
     linux_put_value(process, data, 8, inode, 8);
-    linux_put_value(process, data, 16, 1, 8);
+    linux_put_value(process, data, 16, bsd_link_count(process, inode), 8);
     linux_put_value(process, data, 24, mode, 2);
     linux_put_value(process, data, at, size, 8);
     linux_put_value(process, data, at + 8u, (size + 511u) / 512u, 8);
@@ -959,12 +1010,22 @@ static uint64_t freebsd_stat(xxemul_linux_process *process, uint64_t address, ui
     return linux_guest_write(process, address, data, i386 ? 208u : 224u) ? 0 : linux_error(LINUX_EFAULT);
 }
 
+static unsigned bsd_get_mode(const xxemul_linux_process *process, const char *path);
+static uint64_t bsd_set_mode(xxemul_linux_process *process, const char *path, uint64_t mode);
+static void bsd_forget_mode(xxemul_linux_process *process, const char *path);
+static void bsd_move_modes(xxemul_linux_process *process, const char *from, const char *to);
+
 static uint64_t freebsd_fstat(xxemul_linux_process *process, int fd, uint64_t address)
 {
     linux_file *file = linux_fd(process, fd);
     if (linux_stdio(process, fd) >= 0) return freebsd_stat(process, address, 0, 0020620u, 1u); /* a terminal */
     if (file == NULL || !file->open) return linux_error(LINUX_EBADF);
-    return freebsd_stat(process, address, file->size, file->comm_port >= 0 ? 0020620u : file->net_sock >= 0 ? 0140666u : file->kqueue || file->pipe ? 0010600u : file->directory ? 0040755u : file->discard ? 0020666u : 0100755u, freebsd_inode(file->host_path));
+    if (BSD_LOCAL_FILE(file)) return freebsd_stat(process, address, 0, file->kind >= BSD_PTY_MASTER ? 0020620u : 0140666u, 8u + process->fd_table[fd]);
+    if (BSD_GUEST(process) && (file->host_path[0] || file->detached_mode)) {
+        const unsigned mode = file->detached_mode ? file->detached_mode & 07777u : bsd_get_mode(process, file->host_path);
+        return freebsd_stat(process, address, file->size, mode | (file->directory ? 0040000u : 0100000u), bsd_file_inode(process, file->host_path));
+    }
+    return freebsd_stat(process, address, file->size, file->comm_port >= 0 ? 0020620u : file->net_sock >= 0 ? 0140666u : file->kind || file->pipe ? 0010600u : file->directory ? 0040755u : file->discard ? 0020666u : 0100755u, freebsd_inode(file->host_path));
 }
 
 #include "xxemul_freebsd_files.inc"
@@ -1079,20 +1140,20 @@ static int freebsd_extra_count(const xxemul_linux_process *process, uint32_t num
         case 532: return wide ? 6 : arm32 ? 8 : 7;
         case 544: return wide ? 4 : arm32 ? 6 : 5;
         case 10: case 12: case 13: case 95: case 124: case 137: return number == 124 ? 2 : 1;
-        case 15: case 117: case 128: case 136: case 542: case 546: case 555: case 556: return 2;
+        case 9: case 57: case 15: case 117: case 128: case 136: case 542: case 546: case 555: case 556: return 2;
         case 191: case 192: case 206: case 138: case 513: return 2;
-        case 16: case 123: case 496: case 503: case 557: return 3;
+        case 16: case 123: case 496: case 502: case 503: case 557: return 3;
         case 490: case 501: case 547: case 554: return 4;
-        case 491: return 5;
+        case 491: case 495: return 5;
         case 347: case 348: case 349: case 350: case 351: case 352: case 353: case 354: case 355: case 356: case 357: case 358:
         case 371: case 372: case 373: case 412: case 413: case 414: case 437: case 438: case 439: return 0;
         case 569: return 6;
-        case 41: case 60: case 431: case 432: case 442: case 443: case 509: return 1;
+        case 41: case 60: case 431: case 432: case 442: case 443: case 504: case 509: return 1;
         case 33: case 376: case 37: case 53: case 90: case 116: case 165: case 194: case 195: case 203: case 204: case 232: case 234: case 240: case 433:
         case 455: case 464: case 551: return 2;
         case 58: case 65: case 75: case 120: case 250: case 340: case 466: case 563: case 575: return 3;
         case 326: return 2;
-        case 244: case 489: case 499: case 500: case 552: return 4;
+        case 135: case 244: case 489: case 499: case 500: case 552: return 4;
         case 454: return 5;
         case 475: case 476: return wide ? 4 : arm32 ? 6 : 5;
         case 480: return wide ? 2 : arm32 ? 4 : 3;
@@ -1161,6 +1222,8 @@ static uint64_t bsd_read(xxemul_linux_process *process, int fd, uint64_t address
     if (file != NULL && file->open && file->pipe == 1 && count && file->offset >= file->size && file->refs > 1 && !(file->status & 4u))
         return netbsd_wait_files(process, BSD_FOREVER);
     forever = vector ? linux_readv(process, fd, address, count) : linux_read(process, fd, address, count);
+    if (process->tux && file && file->pipe == BSD_PIPE_READ && file->offset == file->size)
+        tux_epoll_reset(process, file, 1u);
     return process->family ? bsd_socket_wait(process, fd, 0, forever) : forever;
 }
 
@@ -1215,6 +1278,10 @@ static uint64_t freebsd_extra(xxemul_linux_process *process, uint32_t number, co
     linux_file *file;
     if (freebsd_path_call(process, number, args, &value)) return value;
     switch (number) {
+        case 135: return bsd_local_pair(process, args);
+        case 504: /* posix_openpt */
+            if ((args[0] & 3u) != 2u || (args[0] & ~UINT64_C(0x108006))) return linux_error(LINUX_EINVAL);
+            return bsd_pty_open(process, "/dev/ptmx", (args[0] & 4u) != 0, bsd_cloexec(process, args[0]));
         case 24: case 25: case 43: case 47: return 1000; /* uid, euid, egid, gid */
         case 39: return process->parent;
         case 2: return bsd_fork(process, 0);
@@ -1296,12 +1363,15 @@ static uint64_t freebsd_extra(xxemul_linux_process *process, uint32_t number, co
             return linux_guest_store(process, args[1], 4u, value) ? 0 : freebsd_errno(LINUX_EFAULT);
         case 479:                                        /* truncate */
             size = process->is_64 ? args[1] : arm32 ? args[2] | args[3] << 32 : args[1] | args[2] << 32;
-            value = freebsd_open(process, (uint32_t)-100, args[0], 1);
+            value = freebsd_open(process, (uint32_t)-100, args[0], 1, 0);
             if (value >= LINUX_MAX_FDS) return value;
             i = netbsd_truncate(process, (int)value, size);
             (void)linux_close(process, (int)value);
             return i;
-        case 60: return 022;                             /* umask */
+        case 60: /* umask */
+            value = process->bsd_umask ^ 022u;
+            process->bsd_umask = ((unsigned)args[0] & 0777u) ^ 022u;
+            return value;
         case 89: return LINUX_MAX_FDS;                   /* getdtablesize */
         case 253: return 0;                              /* issetugid */
         case 65: case 75: case 203: case 204: case 250: return 0; /* msync, madvise, mlock, munlock, minherit */
@@ -1337,7 +1407,7 @@ static uint64_t freebsd_extra(xxemul_linux_process *process, uint32_t number, co
         case 499:
             value = bsd_open_terminal(process, args[1]);
             if (value) return value - 1u;
-            return freebsd_open(process, args[0], args[1], args[2]);
+            return freebsd_open(process, args[0], args[1], args[2], args[3]);
         case 347: case 348: case 349: case 350: case 351: case 352: case 353: case 354: /* access lists */
         case 355: case 356: case 357: case 358: case 371: case 372: case 373: case 412: case 413: case 414: case 437: case 438: case 439: /* extended attributes */
             return linux_error(95);                      /* EOPNOTSUPP */
@@ -1345,7 +1415,13 @@ static uint64_t freebsd_extra(xxemul_linux_process *process, uint32_t number, co
         case 556: return freebsd_statfs(process, args[1]);
         case 557: return !args[0] ? 1 : args[1] < 2344u ? 0 : freebsd_statfs(process, args[0]) ? linux_error(LINUX_EFAULT) : 1; /* getfsstat */
         case 192: return linux_stdio(process, fd) >= 0 || linux_fd(process, fd) != NULL ? freebsd_path_limit(args[1]) : linux_error(LINUX_EBADF);
-        case 95: case 123: case 124: case 206: case 546:           /* fsync, fchown, fchmod, futimens */
+        case 124: /* fchmod */
+            file = linux_fd(process, fd);
+            if (!file) return linux_error(LINUX_EBADF);
+            if (!file->detached_mode) return bsd_set_mode(process, file->host_path, args[1]);
+            file->detached_mode = 010000u | ((unsigned)args[1] & 07777u);
+            return 0;
+        case 95: case 123: case 206: case 546:           /* fsync, fchown, futimens */
             return linux_stdio(process, fd) >= 0 || linux_fd(process, fd) != NULL ? 0 : linux_error(LINUX_EBADF);
         case 117: {                                      /* getrusage: nothing is counted */
             uint8_t none[144] = {0};

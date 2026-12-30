@@ -105,7 +105,7 @@ static xxemul_status legacy_collection_call(xxemul_dotnet_bcl_host *h, xxemul_do
             return status;
         }
         if (count == 2 && !strcmp(name, "Sort") && !strcmp(sig, "(System.Collections.IComparer)System.Void"))
-            return collection_sort(h, vm, c, 0, (uint32_t)a[1].bits, c->capacity, 0);
+            return collection_sort(h, vm, c, 0, (uint32_t)a[1].bits, c->capacity, 0, NULL);
         if (count == 2 && !strcmp(name, "ToArray") && !strcmp(sig, "(System.Type)System.Array")) {
             bcl_object *element = lookup(h, vm, (uint32_t)a[1].bits);
             everyday_array array;

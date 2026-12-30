@@ -437,11 +437,21 @@ xxemul_status xxemul_mips64_step(xxemul *e, xxemul_step_info *info)
             if (rs == 8u) { /* bc1f, bc1t and their likely forms */
                 M64_BRANCH((e->mips_fcc >> (rt >> 2) & 1u) == (rt & 1u));
                 likely = (rt & 2u) != 0u;
-            } else if (!m64_fp_cop1(e, instruction, r.gpr)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            } else {
+                fenv_t saved;
+                mips_fp_begin(e, &saved);
+                const int handled = m64_fp_cop1(e, instruction, r.gpr);
+                mips_fp_end(e, &saved);
+                if (!handled) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            }
             break;
         case 19:
             if (fn >= 32u) {
-                if (!m64_fp_multiply_add(e, instruction)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                fenv_t saved;
+                mips_fp_begin(e, &saved);
+                const int handled = m64_fp_multiply_add(e, instruction);
+                mips_fp_end(e, &saved);
+                if (!handled) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
                 break;
             }
             if (fn != 0u && fn != 1u && fn != 8u && fn != 9u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;

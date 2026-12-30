@@ -250,6 +250,9 @@ static xxemul_status execute_classic(xxemul *e, uint32_t word, uint64_t *next)
         case 19: {
             const uint64_t fallthrough = *next, here = *next - 4;
             uint64_t target;
+            /* isync ends a cached run. Execution here is already ordered
+             * and the next instruction will be fetched again. */
+            if (word == UINT32_C(0x4c00012c)) return XXEMUL_STATUS_OK;
             if (major == 19 && xo != 16 && xo != 528) {
                 const unsigned x = ppc_bit(e, ra), y = ppc_bit(e, rb);
                 switch (xo) {
@@ -371,8 +374,17 @@ static xxemul_status execute_classic(xxemul *e, uint32_t word, uint64_t *next)
             return ppc_memory(e, word, m, 0, (int16_t)(word & 0xfffcu));
         }
         case 59:
-        case 63: return ppc_fp_execute(e, word);
-        case 60: return ppc_vsx_execute(e, word);
+        case 63:
+        case 60: {
+            fenv_t saved;
+            xxemul_status status;
+            ppc_fp_begin(e, &saved);
+            status = major == 60 ? ppc_vsx_execute(e, word) : ppc_fp_execute(e, word);
+            ppc_fp_end(e, &saved);
+            if (major != 60 && (word & 1u) && status == XXEMUL_STATUS_OK)
+                r->cr = (r->cr & ~UINT32_C(0x0f000000)) | ((e->ppc_fpscr >> 4) & UINT32_C(0x0f000000));
+            return status;
+        }
         case 4: return ppc_vmx_execute(e, word);
         case 31:
             record = (int)(word & 1u);

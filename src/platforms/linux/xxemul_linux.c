@@ -3,6 +3,7 @@
 #include "platforms/windows/xxemul_windows_context.h"
 #include "xxemul_linux.h"
 #include "xxemul_internal.h"
+#include "xxemul_x86_features.h"
 #include "xxemul_x86_x87_env.h"
 #include "xxemul_state.h"
 #include <xxemul/xxemul_elf.h>
@@ -39,6 +40,14 @@
 #define LINUX_EFBIG 27
 #define LINUX_ENOSYS 38
 
+/* Keep regular descriptions and kqueues at 0 and 1 for snapshots.
+ * Special descriptions own their state in data, shared by dup and fork. */
+enum {
+    BSD_REGULAR, BSD_KQUEUE, BSD_LOCAL_STREAM, BSD_LOCAL_DGRAM, BSD_LOCAL_SEQPACKET,
+    BSD_PTY_MASTER, BSD_PTY_SLAVE, TUX_EVENTFD, TUX_TIMERFD, TUX_SIGNALFD, TUX_EPOLL, TUX_INOTIFY
+};
+#define BSD_LOCAL_FILE(file) ((file)->kind >= BSD_LOCAL_STREAM && (file)->kind <= BSD_PTY_SLAVE)
+
 /* files[] holds open file descriptions (indexes 3..LINUX_MAX_FILES-1);
  * fd_table maps a descriptor number to one: 0..2 = host stdio stream,
  * 3.. = files[] index, -1 = closed. dup'd descriptors share a description
@@ -58,7 +67,7 @@ typedef struct linux_file {
     uint64_t offset;
     int comm_port;            /* -1 = not a serial device; else 0-based COM index. */
     int net_sock;             /* -1 = not a socket; else loopback socket id. */
-    int kqueue;               /* a FreeBSD event queue */
+    int kind;                 /* BSD_REGULAR, BSD_KQUEUE or a virtual device */
     int directory;            /* data holds the directory entries of guest_path */
     int discard;              /* 1 /dev/null, 2 /dev/zero, 3 /dev/urandom */
     unsigned status;          /* BSD: O_NONBLOCK (4), O_APPEND (8), and the access mode xor O_RDWR */
@@ -71,6 +80,7 @@ typedef struct linux_file {
     int async;                /* O_ASYNC: deliver SIGIO to the owner on serial input. */
     int rx_idle;             /* edge detector: 1 while the receive queue is empty. */
     char host_path[1024]; /* host path, or the FAT-relative path when image_backed */
+    unsigned detached_mode;   /* BSD: permissions retained by an unlinked description, plus 010000 */
 } linux_file;
 
 typedef struct linux_map {
@@ -106,16 +116,41 @@ typedef struct freebsd_thread {
     uint64_t channel, deadline, retry_ip;
     uint64_t sigmask, pending, alt_stack, alt_size;
     xxemul_mode mode;
-    xxemul_x86_state x86;
-    uint8_t x87_raw[8][10];
-    double x87_stack[8];
-    uint64_t x87_int[8];
-    uint8_t x87_is_int[8];
-    uint16_t x87_tags, x87_control, x87_status;
-    uint8_t x87_depth, x87_top;
-    uint32_t mxcsr;
-    uint64_t fs_base, gs_base;
-    xxemul_arm_state arm;
+    /* Preserve the original x86 and ARM offsets in Linux snapshots.
+     * Each process uses just one of these register sets. */
+    union {
+        struct {
+            xxemul_x86_state x86;
+            uint8_t x87_raw[8][10];
+            double x87_stack[8];
+            uint64_t x87_int[8];
+            uint8_t x87_is_int[8];
+            uint16_t x87_tags, x87_control, x87_status;
+            uint8_t x87_depth, x87_top;
+            uint32_t mxcsr;
+            uint64_t fs_base, gs_base;
+            xxemul_arm_state arm;
+        };
+        struct {
+            xxemul_ppc_state ppc;
+            uint64_t ppc_vsr[64][2];
+            uint32_t ppc_fpscr;
+        };
+        xxemul_riscv_state riscv;
+        struct {
+            union {
+                xxemul_mips_state mips;
+                xxemul_mips64_state mips64;
+            };
+            union {
+                uint32_t mips_fpr[32];
+                uint64_t mips64_fpr[32];
+            };
+            uint64_t mips_thread_pointer, mips_sigmask_high;
+            uint32_t mips_fcsr;
+            uint8_t mips_fcc;
+        };
+    };
     uint64_t arm_pointer;
     uint8_t arm_pointer_valid;
     uint8_t mask_saved;      /* NetBSD's sigsuspend: the handler returns to saved_mask */
@@ -158,8 +193,9 @@ struct xxemul_linux_process {
     int freebsd;
     int netbsd;               /* with freebsd: the shared code, but NetBSD's calls and structures */
     int openbsd;              /* the same for OpenBSD */
-    int tux;                  /* the same for Linux on x86 and ARM (xxemul_linux_processes.inc) */
+    int tux;                  /* the same for Linux (xxemul_linux_processes.inc) */
     int wide_time;            /* Linux, 32 bits: this call has times of 64 bits */
+    unsigned bsd_umask;       /* creation mask xor 022, so a zero-filled process has the usual default */
     uint64_t freebsd_arguments[8];
     freebsd_thread threads[BSD_MAX_THREADS];
     freebsd_event events[BSD_MAX_EVENTS];
@@ -231,7 +267,7 @@ struct xxemul_linux_process {
     struct linux_sigaction {
         uint64_t handler;      /* SIG_DFL=0, SIG_IGN=1, else guest handler address */
         uint64_t flags;        /* sa_flags (SA_SIGINFO, SA_RESTORER, ...) */
-        uint64_t restorer;     /* sa_restorer: trampoline that issues rt_sigreturn */
+        union { uint64_t restorer, mask_high; }; /* MIPS has a second mask word instead of a restorer. */
         uint64_t mask;         /* blocked-signal mask, round-tripped verbatim */
     } sigaction_table[LINUX_NSIG];
     int in_signal;             /* a handler frame is on the guest stack */
@@ -241,10 +277,13 @@ struct xxemul_linux_process {
 /* FreeBSD, NetBSD or OpenBSD itself: not only its shared code. */
 #define BSD_GUEST(process) ((process)->freebsd && !(process)->tux)
 /* The numbers of the signals that Linux and the BSDs count differently. TTIN is 21 and TTOU 22 everywhere. */
-#define BSD_SIGSTOP(process) ((process)->tux ? 19u : 17u)
-#define BSD_SIGTSTP(process) ((process)->tux ? 20u : 18u)
-#define BSD_SIGCONT(process) ((process)->tux ? 18u : 19u)
-#define BSD_SIGCHLD(process) ((process)->tux ? 17u : 20u)
+#define TUX_MIPS(process) ((process)->emulator->arch == XXEMUL_ARCH_MIPS)
+#define BSD_SIGSTOP(process) (TUX_MIPS(process) ? 23u : (process)->tux ? 19u : 17u)
+#define BSD_SIGTSTP(process) (TUX_MIPS(process) ? 24u : (process)->tux ? 20u : 18u)
+#define BSD_SIGCONT(process) (TUX_MIPS(process) ? 25u : (process)->tux ? 18u : 19u)
+#define BSD_SIGCHLD(process) (TUX_MIPS(process) ? 18u : (process)->tux ? 17u : 20u)
+#define BSD_SIGTTIN(process) (TUX_MIPS(process) ? 26u : 21u)
+#define BSD_SIGTTOU(process) (TUX_MIPS(process) ? 27u : 22u)
 #define BSD_SA_RESTART(process) ((process)->tux ? 0x10000000u : 2u)
 /* A family of processes at a terminal where a person types. */
 #define BSD_AT_TERMINAL(process) ((process)->freebsd && (process)->family != NULL && xxemul_console_interactive((process)->emulator))
@@ -364,6 +403,21 @@ static void linux_file_changed(xxemul_linux_process *process, linux_file *file);
 static xxemul_linux_process *bsd_member(const xxemul_linux_process *process, unsigned index);
 static void bsd_pipe_end(xxemul_linux_process *process, linux_file *file);
 
+static uint64_t bsd_local_io(xxemul_linux_process *process, linux_file *file, int writing, uint64_t address, uint64_t count, unsigned flags);
+static uint64_t bsd_local_pair(xxemul_linux_process *process, const uint64_t *args);
+static uint64_t bsd_socket_transfer(xxemul_linux_process *process, uint32_t number, const uint64_t *args);
+static linux_file *bsd_pty_master(xxemul_linux_process *process, const char *path);
+static uint64_t bsd_pty_open(xxemul_linux_process *process, const char *path, int nonblock, int cloexec);
+static uint64_t bsd_local_ioctl(xxemul_linux_process *process, linux_file *file, uint32_t request, uint64_t arg);
+static size_t bsd_local_available(const xxemul_linux_process *process, const linux_file *file);
+static unsigned bsd_local_ready(const xxemul_linux_process *process, const linux_file *file);
+static uint64_t tux_device_io(xxemul_linux_process *process, linux_file *file, int writing, uint64_t address, uint64_t count);
+static unsigned tux_device_ready(xxemul_linux_process *process, const linux_file *file);
+static uint64_t tux_next_timer(const xxemul_linux_process *process, uint64_t now);
+static void tux_epoll_reset(xxemul_linux_process *process, const linux_file *file, unsigned events);
+static void tux_notify_move(xxemul_linux_process *process, const char *from, const char *to, uint32_t dir);
+static void tux_notify(xxemul_linux_process *process, const char *path, uint32_t mask, uint32_t cookie);
+
 /* A description without descriptors stays alive while a shared mapping
  * writes through it or a pending exec image refers to it. */
 static int linux_file_referenced(const xxemul_linux_process *process, int index)
@@ -393,8 +447,12 @@ static void linux_file_release(xxemul_linux_process *process, int index)
     linux_file *file = &process->files[index];
     if (file->refs > 0) --file->refs;
     if (file->refs > 0) return;
+    if (process->tux) {
+        tux_epoll_reset(process, file, 0); /* final close removes all interests */
+        if (file->guest_path[0] && file->kind == BSD_REGULAR) tux_notify(process, file->guest_path, file->writable ? 8u : 16u, 0);
+    }
     file->open = 0;
-    if (file->pipe > 1) bsd_pipe_end(process, file);
+    if (file->pipe > 1 || BSD_LOCAL_FILE(file)) bsd_pipe_end(process, file);
     if (file->net_sock >= 0) { xxemul_net_close(process->emulator, file->net_sock); file->net_sock = -1; }
     if (!linux_file_referenced(process, index)) linux_file_reset(file);
 }
@@ -743,6 +801,15 @@ static int linux_phdr_info(const xxemul_linux_process *process, uint64_t *addres
 
 static int openbsd_start(xxemul_linux_process *process, uint64_t load_bias);
 
+/* Keep the kernel's rt_sigreturn instructions in the unused space
+ * above argv. A handler can run on a separately mapped thread stack,
+ * outside the flat region from which the interpreter fetches code. */
+static uint64_t linux_sigreturn_trampoline(const xxemul_linux_process *process)
+{
+    const xxemul *e = process->emulator;
+    return (e->region_address + e->region_size - 16u) & ~UINT64_C(15);
+}
+
 static int linux_initial_stack(xxemul_linux_process *process, int argc, const char *const *argv, int envc, const char *const *envp)
 {
     static const uint64_t linux_aux_types[] = {3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 16, 17, 23, 25, 31, 0};
@@ -752,8 +819,11 @@ static int linux_initial_stack(xxemul_linux_process *process, int argc, const ch
     /* AT_NULL is there several times: the table has one length. */
     static const uint64_t netbsd_aux_types[] = {3, 4, 5, 6, 7, 8, 9, 2000, 2001, 2002, 2003, 13, 2014, 0, 0, 0, 0};
     static const uint64_t openbsd_aux_types[] = {3, 4, 5, 6, 7, 8, 9, 2000, 2001, 2002, 2003, 0, 0, 0, 0, 0, 0};
-    const int hwcap = BSD_GUEST(process) && !process->is_64 && process->emulator->arch == XXEMUL_ARCH_ARM;
-    const uint64_t *aux_types = process->netbsd ? netbsd_aux_types : process->openbsd ? openbsd_aux_types : hwcap ? freebsd_arm_aux_types : BSD_GUEST(process) ? freebsd_aux_types : linux_aux_types;
+    const uint32_t arm32_hwcap = UINT32_C(0x6e0d6); /* half, Thumb, fast multiply, VFP, EDSP, VFPv3, VFPv3-D16, TLS, IDIV */
+    const uint32_t arm64_hwcap = 3u; /* FP, ASIMD */
+    const int freebsd_arm32 = BSD_GUEST(process) && !process->is_64 && process->emulator->arch == XXEMUL_ARCH_ARM;
+    const uint64_t *aux_types = process->netbsd ? netbsd_aux_types : process->openbsd ? openbsd_aux_types :
+                                freebsd_arm32 ? freebsd_arm_aux_types : BSD_GUEST(process) ? freebsd_aux_types : linux_aux_types;
     const size_t aux_count = sizeof(linux_aux_types) / sizeof(linux_aux_types[0]);
     uint64_t aux_values[sizeof(linux_aux_types) / sizeof(linux_aux_types[0])] = {0};
     uint64_t arg_address[LINUX_MAX_EXEC_STRINGS];
@@ -770,6 +840,12 @@ static int linux_initial_stack(xxemul_linux_process *process, int argc, const ch
     if (argc < 0 || argc > (int)LINUX_MAX_EXEC_STRINGS || envc < 0 || envc > (int)LINUX_MAX_EXEC_STRINGS || (argc > 0 && argv == NULL) || (envc > 0 && envp == NULL) ||
         !linux_phdr_info(process, &phdr, &phent, &phnum, &load_bias, &phdr_copy))
         return 0;
+    if (process->tux && (TUX_MIPS(process) || process->emulator->arch == XXEMUL_ARCH_RISCV)) {
+        const uint64_t code = linux_sigreturn_trampoline(process);
+        /* li v0,4193/5211; syscall or li a7,139; ecall */
+        const uint32_t load = TUX_MIPS(process) ? UINT32_C(0x24020000) | (process->is_64 ? 5211u : 4193u) : UINT32_C(0x08b00893);
+        if (!linux_guest_store(process, code, 4, load) || !linux_guest_store(process, code + 4u, 4, TUX_MIPS(process) ? 12u : 115u)) return 0;
+    }
     if (phdr_copy) {
         size_t length = (size_t)(phent * phnum);
         if (cursor < low + length) return 0;
@@ -817,7 +893,6 @@ static int linux_initial_stack(xxemul_linux_process *process, int argc, const ch
     aux_values[6] = entry;
     if (process->interpreter) aux_values[4] = process->interpreter; /* AT_BASE */
     else if (process->openbsd) aux_values[4] = load_bias; /* a static program relocates itself with it */
-    if (hwcap) aux_values[5] = UINT32_C(0x6e0d6); /* half, Thumb, fast multiply, VFP, EDSP, VFPv3, VFPv3-D16, TLS, IDIV */
     if (process->netbsd) {
         aux_values[7] = aux_values[8] = aux_values[9] = aux_values[10] = 1000u; /* user and group */
         aux_values[11] = stack_top;      /* AT_STACKBASE */
@@ -825,12 +900,16 @@ static int linux_initial_stack(xxemul_linux_process *process, int argc, const ch
     } else if (process->openbsd) {
         aux_values[7] = aux_values[8] = aux_values[9] = aux_values[10] = 1000u;
     } else if (BSD_GUEST(process)) {
+        if (freebsd_arm32) aux_values[5] = arm32_hwcap;
         aux_values[11] = execfn_address; /* AT_EXECPATH */
         aux_values[12] = random_address; /* AT_CANARY */
         aux_values[13] = sizeof(random_bytes);
         aux_values[14] = 1; /* AT_NCPUS */
         aux_values[15] = 3; /* AT_STACKPROT: read/write */
     } else {
+        /* Linux AT_HWCAP describes the guest CPU. Both x86 ABIs use CPUID(1).EDX. */
+        if (process->emulator->arch == XXEMUL_ARCH_X86) aux_values[11] = XXEMUL_X86_CPUID_1_EDX;
+        else if (process->emulator->arch == XXEMUL_ARCH_ARM) aux_values[11] = process->is_64 ? arm64_hwcap : arm32_hwcap;
         aux_values[12] = 100u;
         aux_values[14] = random_address;
         aux_values[15] = execfn_address;
@@ -984,7 +1063,9 @@ static int elf_process_abi(xxemul_linux_process *process)
     if (image[7] == 0 && !memcmp(image + 8, "FreeBSD", 7)) return 0;
     if (image[7] == 0 || image[7] == 3 ||
         (image[7] == 97 && image[4] == 1 && image[5] == 1 && process->emulator->arch == XXEMUL_ARCH_ARM && !process->is_64)) { /* ELFOSABI_ARM */
-        process->tux = process->freebsd = image[5] == 1 && (process->emulator->arch == XXEMUL_ARCH_X86 || process->emulator->arch == XXEMUL_ARCH_ARM);
+        process->tux = process->freebsd = TUX_MIPS(process) || process->emulator->arch == XXEMUL_ARCH_PPC ||
+            process->emulator->arch == XXEMUL_ARCH_RISCV ||
+            (image[5] == 1 && (process->emulator->arch == XXEMUL_ARCH_X86 || process->emulator->arch == XXEMUL_ARCH_ARM));
         return 1;
     }
     int wide = process->is_64;
@@ -1337,6 +1418,42 @@ static void openbsd_deliver(xxemul_linux_process *process, unsigned sig, uint64_
 static void netbsd_deliver(xxemul_linux_process *process, unsigned sig, uint64_t resume, unsigned code, uint64_t fault);
 static void bsd_signal_end(xxemul_linux_process *process, uint64_t sig);
 
+static uint64_t linux_current_pc(const xxemul *e)
+{
+    if (e->arch == XXEMUL_ARCH_ARM) return e->arm.pc;
+    if (e->arch == XXEMUL_ARCH_PPC) return e->ppc.pc;
+    if (e->arch == XXEMUL_ARCH_RISCV) return e->riscv.pc;
+    if (e->arch == XXEMUL_ARCH_MIPS)
+        return e->mode == XXEMUL_MODE_MIPS64 || e->mode == XXEMUL_MODE_MIPS64_BE ? e->mips64.pc : e->mips.pc;
+    return e->x86.ip;
+}
+
+/* Classic sc returns positive errno and signals failure in CR0.SO. */
+static void linux_ppc_result(xxemul_ppc_state *ppc, int wide, uint64_t result)
+{
+    const int error = result >= (uint64_t)-(int64_t)4095;
+    const uint64_t value = error ? UINT64_C(0) - result : result;
+    ppc->gpr[3] = wide ? value : (uint32_t)value;
+    ppc->cr = (ppc->cr & ~UINT32_C(0x10000000)) | (error ? UINT32_C(0x10000000) : 0);
+}
+
+/* The MIPS kernel returns a positive errno in v0 and a boolean in a3.
+ * In particular, futex timeouts use the MIPS errno namespace. */
+static void linux_mips_result(xxemul_mips_state *o32, xxemul_mips64_state *n64, int wide, uint64_t result)
+{
+    const int error = result >= (uint64_t)-(int64_t)4095;
+    uint64_t value = error ? UINT64_C(0) - result : result;
+    if (error && value == LINUX_ENOSYS) value = 89u;
+    if (error && value == 110u) value = 145u; /* ETIMEDOUT */
+    if (wide) {
+        n64->gpr[2] = value;
+        n64->gpr[7] = error ? 1u : 0u;
+    } else {
+        o32->gpr[2] = (uint32_t)value;
+        o32->gpr[7] = error ? 1u : 0u;
+    }
+}
+
 static void linux_result(xxemul_linux_process *process, uint64_t result)
 {
     xxemul *emulator = process->emulator;
@@ -1365,23 +1482,9 @@ static void linux_result(xxemul_linux_process *process, uint64_t result)
         emulator->sparc.r[8] = process->is_64 ? value : (uint32_t)value;
         emulator->sparc.ccr = (emulator->sparc.ccr & ~UINT32_C(0x11)) | (error ? UINT32_C(0x11) : 0);
     } else if (emulator->arch == XXEMUL_ARCH_PPC) {
-        /* Classic sc returns positive errno and signals failure in CR0.SO. */
-        int error = result >= (uint64_t)-(int64_t)4095;
-        uint64_t value = error ? UINT64_C(0) - result : result;
-        emulator->ppc.gpr[3] = process->is_64 ? value : (uint32_t)value;
-        emulator->ppc.cr = (emulator->ppc.cr & ~UINT32_C(0x10000000)) | (error ? UINT32_C(0x10000000) : 0);
+        linux_ppc_result(&emulator->ppc, process->is_64, result);
     } else if (emulator->arch == XXEMUL_ARCH_MIPS) {
-        int error = result >= (uint64_t)-(int64_t)4095;
-        uint64_t value = error ? UINT64_C(0) - result : result;
-        /* Most errno values used here are common; ENOSYS differs on MIPS. */
-        if (error && value == LINUX_ENOSYS) value = 89u;
-        if (process->is_64) {
-            emulator->mips64.gpr[2] = value;
-            emulator->mips64.gpr[7] = error ? 1u : 0u;
-        } else {
-            emulator->mips.gpr[2] = (uint32_t)value;
-            emulator->mips.gpr[7] = error ? 1u : 0u;
-        }
+        linux_mips_result(&emulator->mips, &emulator->mips64, process->is_64, result);
     } else emulator->x86.gpr[XXEMUL_X86_RAX] = process->is_64 ? result : (uint32_t)result;
 }
 
@@ -1477,6 +1580,8 @@ static int linux_comm_device(const char *guest)
 static void freebsd_flush(xxemul_linux_process *process, const char *host, int forget);
 static void bsd_same_file(xxemul_linux_process *process, const linux_file *file, uint64_t from, uint64_t count);
 
+#include "xxemul_linux_proc.inc"
+
 static uint64_t linux_open(xxemul_linux_process *process, const char *guest, uint64_t flags, int memfd)
 {
     linux_file *file;
@@ -1514,6 +1619,14 @@ static uint64_t linux_open(xxemul_linux_process *process, const char *guest, uin
         file->size = file->capacity = process->self_size;
         file->self = 1;
         file->writable = 0;
+        return (uint64_t)fd;
+    }
+    if (!BSD_GUEST(process) && linux_proc_path(guest)) {
+        if (flags & (process->emulator->arch == XXEMUL_ARCH_ARM && !process->is_64 ? 0x4000u : 0x10000u))
+            return linux_open_failed(process, fd, 20); /* ENOTDIR */
+        if ((flags & 3u) || (flags & 0x200u)) return linux_open_failed(process, fd, LINUX_EACCES);
+        if (!linux_proc_read(process, file, guest)) goto no_memory;
+        linux_copy_string(file->guest_path, sizeof(file->guest_path), guest);
         return (uint64_t)fd;
     }
     if (!BSD_GUEST(process) && strcmp(guest, "/proc/self/auxv") == 0) {
@@ -1620,7 +1733,7 @@ static uint64_t linux_file_write(xxemul_linux_process *process, int fd, uint64_t
     uint8_t *buffer;
     if (file == NULL || !file->open) return linux_error(LINUX_EBADF);
     if (file->discard) return count;
-    if (file->pipe > 1) return linux_error(29); /* ESPIPE */
+    if (file->pipe > 1 || file->kind >= BSD_LOCAL_STREAM) return linux_error(29); /* ESPIPE */
     if (file->pipe || (advance && (file->status & 8u))) offset = file->size;
     if (!file->writable) return linux_error(LINUX_EACCES);
     if (count > LINUX_MAX_FILE || offset > LINUX_MAX_FILE || count > LINUX_MAX_FILE - offset) return linux_error(LINUX_EFBIG);
@@ -1669,6 +1782,8 @@ static uint64_t linux_write(xxemul_linux_process *process, int fd, uint64_t addr
     {
         linux_file *file = linux_fd(process, fd);
         if (file == NULL) return linux_error(LINUX_EBADF);
+        if (BSD_LOCAL_FILE(file)) return bsd_local_io(process, file, 1, address, count, 0);
+        if (file->kind >= TUX_EVENTFD) return tux_device_io(process, file, 1, address, count);
         if (file->comm_port >= 0) {
             uint8_t *bytes;
             if (count == 0) return 0;
@@ -1719,6 +1834,20 @@ static const uint8_t tux_terminal_keys[16] = {3, 28, 127, 21, 4, 0, 1, 0, 17, 19
  * INTR, QUIT, SUSP, DSUSP, START, STOP, LNEXT, DISCARD, MIN, TIME, STATUS ^T, -. 255 is none. */
 static const uint8_t bsd_terminal_keys[20] = {4, 255, 255, 127, 23, 21, 18, 8, 3, 28, 26, 25, 17, 19, 22, 15, 1, 0, 20, 255};
 
+static void bsd_terminal_defaults(const xxemul_linux_process *process, uint8_t data[44])
+{
+    linux_put_value(process, data, 0, BSD_GUEST(process) ? 0x2B02u : 0x500u, 4);      /* ICRNL, IXON */
+    linux_put_value(process, data, 4, BSD_GUEST(process) ? 3u : 5u, 4);               /* OPOST, ONLCR */
+    linux_put_value(process, data, 8, BSD_GUEST(process) ? 0x4B00u : 0xBFu, 4);       /* CS8, CREAD */
+    linux_put_value(process, data, 12, BSD_GUEST(process) ? 0x5CBu : 0x8A3Bu, 4);     /* ICANON, ECHO, ISIG */
+    if (process->tux) memcpy(data + 17, tux_terminal_keys, sizeof(tux_terminal_keys));
+    else if (BSD_GUEST(process)) {
+        memcpy(data + 16, bsd_terminal_keys, sizeof(bsd_terminal_keys));
+        linux_put_value(process, data, 36, 38400u, 4);
+        linux_put_value(process, data, 40, 38400u, 4);
+    }
+}
+
 static uint64_t bsd_background(xxemul_linux_process *process, uint64_t sig);
 
 /* ioctl on standard input, output or error while a person types: a terminal.
@@ -1731,19 +1860,12 @@ static uint64_t linux_console_ioctl(xxemul_linux_process *process, uint64_t requ
     if (code == (BSD_GUEST(process) ? 0x402C7413u : 0x5401u)) { /* TIOCGETA / TCGETS */
         uint8_t data[44] = {0};
         if (process->terminal_stored) memcpy(data, process->console_termios, size);
-        else {
-            linux_put_value(process, data, 0, BSD_GUEST(process) ? 0x2B02u : 0x500u, 4);      /* ICRNL, IXON */
-            linux_put_value(process, data, 4, BSD_GUEST(process) ? 3u : 5u, 4);               /* OPOST, ONLCR */
-            linux_put_value(process, data, 8, BSD_GUEST(process) ? 0x4B00u : 0xBFu, 4);       /* CS8, CREAD */
-            linux_put_value(process, data, 12, BSD_GUEST(process) ? 0x5CBu : 0x8A3Bu, 4);     /* ICANON, ECHO, ISIG */
-            if (process->tux) memcpy(data + 17, tux_terminal_keys, sizeof(tux_terminal_keys));
-            else if (BSD_GUEST(process)) memcpy(data + 16, bsd_terminal_keys, sizeof(bsd_terminal_keys));
-        }
+        else bsd_terminal_defaults(process, data);
         return linux_guest_write(process, arg, data, size) ? 0 : linux_error(LINUX_EFAULT);
     }
     if (BSD_GUEST(process) ? code >= 0x802C7414u && code <= 0x802C7416u : code >= 0x5402u && code <= 0x5404u) {
         if (BSD_AT_TERMINAL(process)) {
-            const uint64_t error = bsd_background(process, 22u); /* TTOU */
+            const uint64_t error = bsd_background(process, BSD_SIGTTOU(process)); /* TTOU */
             if (error || process->console_blocked) return error;
         }
         if (!linux_guest_read(process, arg, process->console_termios, size)) return linux_error(LINUX_EFAULT);
@@ -1788,7 +1910,7 @@ static uint64_t linux_console_read(xxemul_linux_process *process, uint64_t addre
     const int echo = (flags & 2u) && xxemul_console_interactive(process->emulator);
     if (count > sizeof(bytes)) count = sizeof(bytes);
     if (BSD_AT_TERMINAL(process)) {
-        const uint64_t error = bsd_background(process, 21u); /* TTIN */
+        const uint64_t error = bsd_background(process, BSD_SIGTTIN(process)); /* TTIN */
         if (error || process->console_blocked) return error;
     }
     if (xxemul_console_read(process->emulator, bytes, (size_t)count, "\n", !(flags & 1u), echo ? linux_console_echo : NULL, process, &got) != XXEMUL_STATUS_OK) {
@@ -1807,6 +1929,8 @@ static uint64_t linux_read(xxemul_linux_process *process, int fd, uint64_t addre
     size_t available;
     if (linux_stdio(process, fd) == 0) return linux_console_read(process, address, count);
     if (file == NULL || !file->open) return linux_error(LINUX_EBADF);
+    if (BSD_LOCAL_FILE(file)) return bsd_local_io(process, file, 0, address, count, 0);
+    if (file->kind >= TUX_EVENTFD) return tux_device_io(process, file, 0, address, count);
     if (file->comm_port >= 0) {
         uint8_t *bytes;
         size_t got;
@@ -1851,6 +1975,7 @@ static uint64_t linux_read(xxemul_linux_process *process, int fd, uint64_t addre
     if (count < available) available = (size_t)count;
     if (!linux_guest_write(process, address, file->data + file->offset, available)) return linux_error(LINUX_EFAULT);
     file->offset += available;
+    if (available && process->tux && file->guest_path[0]) tux_notify(process, file->guest_path, 1u, 0); /* IN_ACCESS */
     return available;
 }
 
@@ -2303,13 +2428,14 @@ static void freebsd_deliver(xxemul_linux_process *process, unsigned sig, uint64_
  * STOP, TSTP, TTIN and TTOU stop it (bsd_signal_stops). */
 static int bsd_signal_harmless(const xxemul_linux_process *process, uint64_t sig)
 {
+    if (TUX_MIPS(process)) return sig == 18u || sig == 25u || sig == 21u || sig == 20u;
     if (process->tux) return sig == 17u || sig == 18u || sig == 23u || sig == 28u; /* CHLD, CONT, URG, WINCH */
     return sig == 16u || sig == 19u || sig == 20u || sig == 23u || sig == 28u || sig == 29u;
 }
 
 static int bsd_signal_stops(const xxemul_linux_process *process, uint64_t sig)
 {
-    return sig == BSD_SIGSTOP(process) || sig == BSD_SIGTSTP(process) || sig == 21u || sig == 22u;
+    return sig == BSD_SIGSTOP(process) || sig == BSD_SIGTSTP(process) || sig == BSD_SIGTTIN(process) || sig == BSD_SIGTTOU(process);
 }
 
 /* The child of vfork, which has its parent's memory while that waits, stops only after exec: the signals that wait for it. */
@@ -2341,7 +2467,7 @@ static void linux_signal_poll(xxemul_linux_process *process)
     uint64_t handler, resume;
     if (process->freebsd ? process->threads[process->thread_current].in_signal : process->in_signal) return;
     if (!process->freebsd && (e->arch != XXEMUL_ARCH_X86 || !process->is_64)) return; /* no frame for the others */
-    resume = e->arch == XXEMUL_ARCH_ARM ? e->arm.pc : e->dos_context_transfer ? e->x86.ip : process->is_64 ? e->x86.gpr[XXEMUL_X86_RCX] : (uint32_t)(e->x86.ip + 2u);
+    resume = e->arch != XXEMUL_ARCH_X86 || e->dos_context_transfer ? linux_current_pc(e) : process->is_64 ? e->x86.gpr[XXEMUL_X86_RCX] : (uint32_t)(e->x86.ip + 2u);
     if (process->freebsd && (process->bsd_pending | process->threads[process->thread_current].pending)) {
         freebsd_thread *self = &process->threads[process->thread_current];
         const uint64_t due = (process->bsd_pending | self->pending) & ~self->sigwait & ~bsd_held(process);
@@ -2363,7 +2489,7 @@ static void linux_signal_poll(xxemul_linux_process *process)
             return;
         }
     }
-    sig = BSD_GUEST(process) ? 23u : 29u; /* SIGIO */
+    sig = BSD_GUEST(process) ? 23u : TUX_MIPS(process) ? 22u : 29u; /* SIGIO */
     handler = process->sigaction_table[sig].handler;
     for (i = 3; i < (unsigned)LINUX_FILES_END(process); ++i) {
         linux_file *file = &process->files[i];
@@ -2385,7 +2511,7 @@ static uint64_t linux_pread(xxemul_linux_process *process, int fd, uint64_t addr
     linux_file *file = linux_fd(process, fd);
     size_t available;
     if (file == NULL || !file->open) return linux_error(LINUX_EBADF);
-    if (file->pipe > 1) return linux_error(29); /* ESPIPE */
+    if (file->pipe > 1 || file->kind >= BSD_LOCAL_STREAM) return linux_error(29); /* ESPIPE */
     if (offset > INT64_MAX) return linux_error(LINUX_EINVAL);
     if (offset >= file->size) return 0;
     available = file->size - (size_t)offset;
@@ -2441,7 +2567,7 @@ static uint64_t linux_lseek(xxemul_linux_process *process, int fd, int64_t displ
     uint64_t base;
     uint64_t position;
     if (file == NULL || !file->open) return linux_error(LINUX_EBADF);
-    if (file->pipe > 1) return linux_error(29); /* ESPIPE */
+    if (file->pipe > 1 || file->kind >= BSD_LOCAL_STREAM) return linux_error(29); /* ESPIPE */
     if (whence > 2u) return linux_error(LINUX_EINVAL);
     base = whence == 1u ? file->offset : (whence == 2u ? file->size : 0u);
     if (displacement < 0) {
@@ -2531,6 +2657,10 @@ static int linux_host_size(xxemul_linux_process *process, const char *guest, uin
     char path[1024];
     xx_io_device *io;
     int64_t length;
+    if (!BSD_GUEST(process) && linux_proc_path(guest)) {
+        *size = 0;
+        return 1;
+    }
     if (strcmp(guest, "/proc/self/exe") == 0 || strcmp(guest, process->self_path) == 0) {
         *size = process->self_size;
         return 1;
@@ -2609,6 +2739,7 @@ static uint64_t linux_mmap(xxemul_linux_process *process, uint64_t address, uint
     if ((flags & 0x20u) == 0u) {
         file = linux_fd(process, fd);
         if (file == NULL || !file->open) return linux_error(LINUX_EBADF);
+        if (file->kind >= BSD_LOCAL_STREAM) return linux_error(19); /* ENODEV */
     }
     if ((flags & 0x10u) != 0u) {
         if ((address & (LINUX_PAGE - 1u)) != 0u || address == 0u) return linux_error(LINUX_EINVAL);
@@ -3574,6 +3705,7 @@ static uint64_t freebsd_ioctl(xxemul_linux_process *process, int fd, uint64_t re
         return linux_error(LINUX_EBADF);
     }
     if (!file->open) return linux_error(LINUX_EBADF);
+    if (BSD_LOCAL_FILE(file)) return bsd_local_ioctl(process, file, (uint32_t)request, arg);
     if (file->comm_port < 0) return linux_error(LINUX_ENOTTY);
     switch (request & 0xFFFFFFFFu) {
         case 0x402C7413u: /* TIOCGETA: hand back the stored termios. */
@@ -3688,6 +3820,7 @@ static uint64_t freebsd_random(xxemul_linux_process *process)
 #include "xxemul_bsd_processes.inc"
 #include "xxemul_netbsd.inc"
 #include "xxemul_openbsd.inc"
+#include "xxemul_bsd_local.inc"
 #include "xxemul_linux_processes.inc"
 
 static uint64_t freebsd_dispatch(xxemul_linux_process *process, uint32_t number)
@@ -3792,7 +3925,7 @@ static uint64_t freebsd_dispatch(xxemul_linux_process *process, uint32_t number)
         case 5:
             value = bsd_open_terminal(process, args[0]);
             if (value) return value - 1u;
-            return freebsd_open(process, (uint32_t)-100, args[0], args[1]);
+            return freebsd_open(process, (uint32_t)-100, args[0], args[1], args[2]);
         case 6: return linux_close(process, (int)(int32_t)args[0]);
         case 54:
             if (bsd_is_foreground(args[1])) return bsd_foreground_ioctl(process, (int)(int32_t)args[0], args[1], args[2]);
@@ -3830,11 +3963,7 @@ static uint64_t freebsd_dispatch(xxemul_linux_process *process, uint32_t number)
             value = bsd_socket_wait(process, (int)(int32_t)args[0], 0, linux_sys_accept(process, (int)(int32_t)args[0], args[1], args[2], args[3] & UINT32_C(0x20000000) ? 0x800u : 0u));
             if (self->state != BSD_THREAD_WAITING && value < LINUX_MAX_FDS) process->fd_cloexec[value] = (args[3] & UINT32_C(0x10000000)) != 0;
             return value;
-        case 133: return linux_sys_sendto(process, (int)(int32_t)args[0], args[1], args[2], args[4], args[5]);
-        case 29:
-            bsd_socket_begin(process);
-            return bsd_socket_wait(process, (int)(int32_t)args[0], args[3], linux_sys_recvfrom(process, (int)(int32_t)args[0], args[1], args[2], args[4], args[5]));
-        case 134: return linux_sys_shutdown(process, (int)(int32_t)args[0], args[1]);
+        case 29: case 133: case 134: return bsd_socket_transfer(process, number, args);
         case 32: return linux_sys_getsockname(process, (int)(int32_t)args[0], args[1], args[2], 0);
         case 31: return linux_sys_getsockname(process, (int)(int32_t)args[0], args[1], args[2], 1);
         case 105: return linux_sys_setsockopt(process, (int)(int32_t)args[0]);
@@ -3872,7 +4001,7 @@ int xxemul_linux_memory_fault(xxemul_linux_process *process)
     if (!process->freebsd || process->exited || process->sigaction_table[11].handler <= 1u) return 0;
     freebsd_threads_begin(process);
     if (freebsd_self(process)->in_signal || (freebsd_self(process)->sigmask >> 10 & 1u)) return 0;
-    freebsd_deliver(process, 11u, e->arch == XXEMUL_ARCH_ARM ? e->arm.pc : e->x86.ip, 1u /* SEGV_MAPERR */, e->fault_address_valid ? e->fault_address : 0u);
+    freebsd_deliver(process, 11u, linux_current_pc(e), 1u /* SEGV_MAPERR */, e->fault_address_valid ? e->fault_address : 0u);
     e->dos_context_transfer = 0u; /* between instructions already */
     return 1;
 }

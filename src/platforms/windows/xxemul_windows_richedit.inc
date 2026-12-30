@@ -117,10 +117,37 @@ static int win_richedit_message(xxemul_windows *process, win_gui_object *editor,
     return 1;
 }
 
+/* All three edit messages count offsets in the stored text. The CR and
+ * LF of a CRLF pair belong to the preceding line, and a final line break
+ * starts one more (empty) line. */
+static int win_edit_line_message(const win_gui_object *editor, uint32_t message, int32_t index, uint64_t *result)
+{
+    enum { LINE_COUNT = 0xbau, LINE_INDEX = 0xbbu, LINE_FROM_CHAR = 0xc9u };
+    if (message != LINE_COUNT && message != LINE_INDEX && message != LINE_FROM_CHAR) return 0;
+    unsigned line = 0u, start = 0u;
+    unsigned position = index == -1 ? editor->rich_selection_start : (unsigned)index;
+    if (editor->style & 4u) {
+        for (unsigned i = 0u; i < 255u && editor->text[i]; ++i) {
+            if (editor->text[i] != '\r' && editor->text[i] != '\n') continue;
+            if (editor->text[i] == '\r' && editor->text[i + 1u] == '\n') ++i;
+            if (message == LINE_INDEX && index != -1) {
+                if (line == (unsigned)index) break;
+            } else if (message != LINE_COUNT && i >= position) break;
+            ++line;
+            start = i + 1u;
+        }
+    }
+    if (message == LINE_COUNT) *result = line + 1u;
+    else if (message == LINE_FROM_CHAR) *result = line;
+    else *result = index == -1 || line == (unsigned)index ? start : UINT64_MAX;
+    return 1;
+}
+
 static int win_edit_message(xxemul_windows *process, win_gui_object *editor, const uint64_t *args,
                             int wide, uint64_t *result, xxemul_status *status)
 {
     uint32_t message = (uint32_t)args[1];
+    if (win_edit_line_message(editor, message, (int32_t)args[2], result)) return 1;
     if (message == 0x102u) { /* WM_CHAR */
         uint32_t value = wide ? (uint16_t)args[2] : win_reg_ansi((uint8_t)args[2]);
         uint16_t high = editor->edit_pending_surrogate;

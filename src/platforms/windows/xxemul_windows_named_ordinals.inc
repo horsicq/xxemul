@@ -75,6 +75,16 @@ static const win_named_ordinal *win_named_ordinal_find(const xxemul_windows *pro
                                                      const char *module, const char *name, uint16_t ordinal)
 {
     size_t i;
+    /* Both Winsock import libraries use the same startup ordinal across
+     * architectures. Resolve it to the existing offline guest API. */
+    static const win_named_ordinal startup[] = {
+        {"ws2_32.dll", "WSAStartup", 115u},
+        {"wsock32.dll", "WSAStartup", 115u},
+    };
+    if (name ? !strcmp(name, "WSAStartup") : ordinal == 115u) {
+        for (i = 0u; i < sizeof(startup) / sizeof(startup[0]); ++i)
+            if (win_profile_module_equal(module, startup[i].module)) return &startup[i];
+    }
     if (process->emulator->arch != XXEMUL_ARCH_X86 || process->emulator->mode != XXEMUL_MODE_X86_32 ||
         process->emulator->windows_version != XXEMUL_WINDOWS_VERSION_DEFAULT) return NULL;
     for (i = 0u; i < sizeof(win_named_ordinals) / sizeof(win_named_ordinals[0]); ++i) {

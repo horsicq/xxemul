@@ -177,7 +177,7 @@ static void win_condition_notify(xxemul_windows *process, uint64_t condition, in
         if (!thread->active || thread->wait_handles[1] != condition) continue;
         /* A signaled waiter still needs to reacquire the associated lock. */
         if (thread->blocked == WIN_MSVC_COND_WAIT) thread->blocked = WIN_MSVC_MUTEX_WAIT;
-        else if (thread->blocked == WIN_WINDOWS_COND_WAIT) win_windows_srw_resume(thread);
+        else if (thread->blocked == WIN_WINDOWS_COND_WAIT) win_windows_lock_resume(thread);
         else continue;
         if (!broadcast) break;
     }

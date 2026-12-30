@@ -49,6 +49,16 @@ static const uint32_t win_locale_enum_modern[] = {
 
 static uint32_t win_locale_enum_next(const xxemul_windows *process, win_locale_enum_frame *frame)
 {
+    if (frame->extended) {
+        /* Only the two supported format locales are advertised by name. */
+        while (frame->cursor < 2u) {
+            uint32_t lcid = frame->cursor++ == 0u ? WIN_NLS_ENGLISH : WIN_NLS_INVARIANT;
+            if ((frame->flags & 15u) && !(frame->flags & 1u)) continue;
+            uint32_t kind = lcid == WIN_NLS_ENGLISH ? 0x20u : 0x10u;
+            if (!(frame->flags & 0x30u) || (frame->flags & kind)) return lcid;
+        }
+        return 0u;
+    }
     if (frame->wide || win_version(process)->major < 10u)
         return frame->cursor++ == 0u && frame->flags != WIN_LCID_ALTERNATE_SORTS ? WIN_DEFAULT_LANGID : 0u;
     while (frame->cursor < sizeof(win_locale_enum_modern) / sizeof(*win_locale_enum_modern)) {
@@ -68,7 +78,7 @@ static void win_locale_enum_info(xxemul *emulator, xxemul_step_info *info, uint6
     info->size = emulator->arch == XXEMUL_ARCH_ARM ? 4u : 1u;
 }
 
-static void win_locale_enum_return(xxemul_windows *process, uint64_t return_ip, unsigned value)
+static void win_locale_enum_return(xxemul_windows *process, uint64_t return_ip, unsigned value, int extended)
 {
     xxemul *emulator = process->emulator;
     if (emulator->arch == XXEMUL_ARCH_ARM) {
@@ -76,7 +86,7 @@ static void win_locale_enum_return(xxemul_windows *process, uint64_t return_ip, 
         win_arm_branch(emulator, return_ip);
     } else {
         emulator->x86.gpr[XXEMUL_X86_RAX] = value;
-        emulator->x86.gpr[XXEMUL_X86_RSP] += win_word_size(emulator) == 8u ? 8u : 12u;
+        emulator->x86.gpr[XXEMUL_X86_RSP] += win_word_size(emulator) == 8u ? 8u : extended ? 20u : 12u;
         emulator->x86.ip = return_ip;
     }
 }
@@ -86,17 +96,26 @@ static xxemul_status win_locale_enum_invoke(xxemul_windows *process, const win_l
     xxemul *emulator = process->emulator;
     const uint8_t width = win_word_size(emulator);
     const int arm = emulator->arch == XXEMUL_ARCH_ARM;
-    const uint64_t text = frame->call_sp + (!arm && width == 8u ? 48u : 8u);
+    const uint64_t text = frame->call_sp + (!arm && width == 8u ? 48u : frame->extended ? 16u : 8u);
     char lcid[9];
-    (void)snprintf(lcid, sizeof(lcid), "%08lx", (unsigned long)value);
+    if (frame->extended) (void)win_copy(lcid, sizeof(lcid), value == WIN_NLS_ENGLISH ? "en-US" : "");
+    else (void)snprintf(lcid, sizeof(lcid), "%08lx", (unsigned long)value);
     if (!(frame->wide ? win_write_wide(process, text, lcid, sizeof(lcid)) : win_write(process, text, lcid, sizeof(lcid))))
         return XXEMUL_STATUS_ADDRESS_FAULT;
-    if (arm) return win_arm_invoke(process, frame->call_sp, frame->callback, WIN_LOCALE_ENUM_RETURN_OFFSET, &text, 1u);
+    uint64_t params[] = {text, value == WIN_NLS_ENGLISH ? 0x21u : 0x11u, frame->parameter};
+    if (arm) return win_arm_invoke(process, frame->call_sp, frame->callback, WIN_LOCALE_ENUM_RETURN_OFFSET, params, frame->extended ? 3u : 1u);
     if (!xxemul_windows_memory_access(process, frame->callback, 1u, 8u, 1) ||
         !win_store(process, frame->call_sp, width, process->runtime_base + WIN_LOCALE_ENUM_RETURN_OFFSET) ||
         (width == 4u && !win_store(process, frame->call_sp + 4u, width, text))) return XXEMUL_STATUS_ADDRESS_FAULT;
     emulator->x86.gpr[XXEMUL_X86_RSP] = frame->call_sp;
-    if (width == 8u) emulator->x86.gpr[XXEMUL_X86_RCX] = text;
+    if (width == 8u) {
+        emulator->x86.gpr[XXEMUL_X86_RCX] = text;
+        if (frame->extended) {
+            emulator->x86.gpr[XXEMUL_X86_RDX] = params[1];
+            emulator->x86.gpr[XXEMUL_X86_R8] = params[2];
+        }
+    } else if (frame->extended && (!win_store(process, frame->call_sp + 8u, 4u, params[1]) ||
+                                   !win_store(process, frame->call_sp + 12u, 4u, params[2]))) return XXEMUL_STATUS_ADDRESS_FAULT;
     emulator->x86.ip = frame->callback;
     return XXEMUL_STATUS_OK;
 }
@@ -119,7 +138,7 @@ static int win_locale_enum_try_step(xxemul_windows *process, uint64_t ip, xxemul
     *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     if (!thread->locale_enum_depth) return 1;
     win_locale_enum_frame *frame = &thread->locale_enums[thread->locale_enum_depth - 1u];
-    if (sp != frame->call_sp + (arm ? 0u : 8u)) return 1;
+    if (sp != frame->call_sp + (arm ? 0u : frame->extended && win_word_size(emulator) == 4u ? 16u : 8u)) return 1;
     const uint32_t next = (uint32_t)(arm ? emulator->arm.gpr[0] : emulator->x86.gpr[XXEMUL_X86_RAX]) ?
         win_locale_enum_next(process, frame) : 0u;
     if (arm) emulator->arm = frame->arm_caller;
@@ -131,7 +150,7 @@ static int win_locale_enum_try_step(xxemul_windows *process, uint64_t ip, xxemul
     if (next) *status = win_locale_enum_invoke(process, frame, next);
     else {
         /* A FALSE callback stops enumeration without making the API fail. */
-        win_locale_enum_return(process, frame->return_ip, 1u);
+        win_locale_enum_return(process, frame->return_ip, 1u, frame->extended);
         --thread->locale_enum_depth;
         *status = XXEMUL_STATUS_OK;
     }
@@ -142,7 +161,8 @@ static int win_locale_enum_try_step(xxemul_windows *process, uint64_t ip, xxemul
 static int win_locale_enum_api(xxemul_windows *process, const win_api *api, const uint64_t *args, uint64_t return_ip,
                                xxemul_step_info *info, xxemul_status *status)
 {
-    const int wide = win_equal(api->name, "EnumSystemLocalesW");
+    const int extended = win_equal(api->name, "EnumSystemLocalesEx");
+    const int wide = extended || win_equal(api->name, "EnumSystemLocalesW");
     if (!win_equal(api->module, "kernel32.dll") || (!wide && !win_equal(api->name, "EnumSystemLocalesA"))) return 0;
     xxemul *emulator = process->emulator;
     const int arm = emulator->arch == XXEMUL_ARCH_ARM;
@@ -150,7 +170,10 @@ static int win_locale_enum_api(xxemul_windows *process, const win_api *api, cons
     const uint32_t flags = (uint32_t)args[1];
     const uint8_t width = win_word_size(emulator);
     unsigned error = 0u;
-    if (!args[0]) error = 87u;
+    if (!args[0] || (extended && args[3])) error = 87u;
+    else if (extended) {
+        if (flags & ~0x3fu) error = 1004u;
+    }
     else if ((flags & ~(uint32_t)(WIN_LCID_INSTALLED | WIN_LCID_SUPPORTED | WIN_LCID_ALTERNATE_SORTS)) ||
              (flags & (WIN_LCID_INSTALLED | WIN_LCID_SUPPORTED)) == (WIN_LCID_INSTALLED | WIN_LCID_SUPPORTED)) error = 1004u;
     if (error) {
@@ -159,7 +182,7 @@ static int win_locale_enum_api(xxemul_windows *process, const win_api *api, cons
             *status = XXEMUL_STATUS_ADDRESS_FAULT;
             return 1;
         }
-        win_locale_enum_return(process, return_ip, 0u);
+        win_locale_enum_return(process, return_ip, 0u, extended);
         win_locale_enum_info(emulator, info, ip);
         *status = XXEMUL_STATUS_OK;
         return 1;
@@ -172,9 +195,11 @@ static int win_locale_enum_api(xxemul_windows *process, const win_api *api, cons
     frame->cursor = 0u;
     frame->flags = (uint8_t)flags;
     frame->wide = (uint8_t)wide;
+    frame->extended = (uint8_t)extended;
+    frame->parameter = extended ? args[2] : 0u;
     const uint32_t first = win_locale_enum_next(process, frame);
     if (!first) {
-        win_locale_enum_return(process, return_ip, 1u);
+        win_locale_enum_return(process, return_ip, 1u, extended);
         *status = XXEMUL_STATUS_OK;
     } else {
         const uint64_t top = arm ? emulator->arm.sp : emulator->x86.gpr[XXEMUL_X86_RSP];
@@ -182,7 +207,7 @@ static int win_locale_enum_api(xxemul_windows *process, const win_api *api, cons
         if (top < 80u) return 1;
         frame->callback = args[0];
         frame->return_ip = return_ip;
-        frame->call_sp = (top & ~UINT64_C(15)) - (!arm && width == 8u ? 72u : 32u);
+        frame->call_sp = (top & ~UINT64_C(15)) - (!arm && width == 8u ? 72u : extended ? 48u : 32u);
         if (arm) frame->arm_caller = emulator->arm;
         else {
             frame->caller = emulator->x86;

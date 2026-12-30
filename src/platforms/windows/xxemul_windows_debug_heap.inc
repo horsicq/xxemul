@@ -518,6 +518,14 @@ static int win_crt_debug_leak_type(const xxemul_windows *process, unsigned type)
            (type == WIN_CRT_INTERNAL_BLOCK && (process->crt_debug_flags & WIN_CRT_CHECK_INTERNAL));
 }
 
+static xxemul_status win_crt_exit_leaks(xxemul_windows *process, uint64_t *target)
+{
+    if (!(process->crt_debug_flags & WIN_CRT_LEAK_CHECK)) return XXEMUL_STATUS_OK;
+    /* Use the public CRT path so report modes, files and hooks all apply. */
+    *target = win_resolve(process, "ucrtbased.dll", "_CrtDumpMemoryLeaks");
+    return *target ? XXEMUL_STATUS_OK : XXEMUL_STATUS_ADDRESS_FAULT;
+}
+
 static void win_crt_debug_dump_leaks(xxemul_windows *process, win_format_buffer *reports, uint64_t *result)
 {
     uint64_t state[WIN_CRT_STATE_WORDS] = {0};

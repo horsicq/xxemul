@@ -846,7 +846,7 @@ static uint64_t win_scratch_footprint(xxemul_windows *process, const char *path)
     return kind == 1u ? size + 1u : 0u;
 }
 
-static int win_scratch_record_change(xxemul_windows *process, const char *host, xxemul_windows_scratch_operation operation,
+static int win_scratch_record_entry(xxemul_windows *process, const char *host, xxemul_windows_scratch_operation operation,
                                      const char *related_host, uint64_t before)
 {
     win_scratch *journal = win_scratch_at(process);
@@ -937,6 +937,14 @@ io_error:
     return 0;
 }
 
+static int win_scratch_record_change(xxemul_windows *process, const char *host, xxemul_windows_scratch_operation operation,
+                                     const char *related_host, uint64_t before)
+{
+    if (!win_scratch_record_entry(process, host, operation, related_host, before)) return 0;
+    win_change_committed(process, host, operation, related_host);
+    return 1;
+}
+
 static int win_scratch_record(xxemul_windows *process, const char *host, xxemul_windows_scratch_operation operation, const char *related_host)
 {
     return win_scratch_record_change(process, host, operation, related_host, UINT64_MAX);
@@ -1015,6 +1023,7 @@ static int64_t win_scratch_io_write(xxemul_windows *process, xx_io_device *io, c
         process->last_error = 112u;
         return -1;
     }
+    if (!scratch && file && written > 0) win_change_notify(process, host, 0x18u);
     return written;
 }
 

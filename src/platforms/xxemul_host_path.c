@@ -1,6 +1,9 @@
 /* Copyright (c) 2026 hors<horsicq@gmail.com> */
 #if !defined(_WIN32)
 #define _XOPEN_SOURCE 700
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1 /* struct stat.st_mtimespec */
+#endif
 #endif
 #include "xxemul_host_path.h"
 

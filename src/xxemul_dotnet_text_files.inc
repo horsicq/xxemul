@@ -241,22 +241,86 @@ static xxemul_status vfs_path_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *
     return status;
 }
 
+static xxemul_status vfs_read_text(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm,
+                                   const bcl_virtual_file *entry, xxemul_dotnet_value *out)
+{
+    const uint8_t *bytes = (const uint8_t *)entry->text;
+    size_t n = entry->length;
+    if (n >= 2 && ((bytes[0] == 255 && bytes[1] == 254) || (bytes[0] == 254 && bytes[1] == 255))) {
+        size_t length = (n - 2) / 2, i;
+        uint16_t *units;
+        xxemul_status status;
+        if (!length) return text_result(vm, "", 0, out);
+        units = host_alloc(h, length * sizeof(*units));
+        if (!units) return XXEMUL_STATUS_LIMIT_REACHED;
+        for (i = 0; i < length; ++i) units[i] = (uint16_t)encoding_utf16_unit(bytes + 2 + i * 2, bytes[0] == 254);
+        status = units_to_text(h, vm, units, length, out);
+        host_free(h, units, length * sizeof(*units));
+        return status;
+    }
+    if (n >= 3 && !memcmp(bytes, "\xef\xbb\xbf", 3)) {
+        bytes += 3;
+        n -= 3;
+    }
+    return text_result(vm, (const char *)bytes, n, out);
+}
+
+/* Store the actual bytes so FileInfo.Length, ReadAllBytes and subsequent
+ * append operations all observe the same file. Write the preamble once. */
+static xxemul_status vfs_flush(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, bcl_object *writer)
+{
+    const uint16_t *units = (const uint16_t *)writer->bytes;
+    size_t used = 0, i, capacity;
+    int big = writer->codec == ENCODING_UTF16_BE;
+    uint8_t *bytes;
+    xxemul_status status;
+    if (!writer->length && !writer->insensitive) return XXEMUL_STATUS_OK;
+    if (writer->length > (SIZE_MAX - 3) / 3) return XXEMUL_STATUS_LIMIT_REACHED;
+    capacity = writer->length * 3 + 3;
+    bytes = host_alloc(h, capacity);
+    if (!bytes) return XXEMUL_STATUS_LIMIT_REACHED;
+    if (writer->insensitive) {
+        if (writer->codec == ENCODING_UTF8) {
+            memcpy(bytes, "\xef\xbb\xbf", 3);
+            used = 3;
+        } else if (writer->codec != ENCODING_ASCII) {
+            bytes[big] = 0xff;
+            bytes[!big] = 0xfe;
+            used = 2;
+        }
+    }
+    for (i = 0; i < writer->length; ++i) {
+        uint32_t ch = units[i];
+        if (writer->codec == ENCODING_UTF8) {
+            if (ch >= 0xd800 && ch <= 0xdbff && i + 1 < writer->length && units[i+1] >= 0xdc00 && units[i+1] <= 0xdfff)
+                ch = 0x10000 + ((ch - 0xd800) << 10) + units[++i] - 0xdc00;
+            else if (ch >= 0xd800 && ch <= 0xdfff) ch = 0xfffd;
+            used += utf8_write((char *)bytes + used, ch);
+        } else if (writer->codec == ENCODING_ASCII) bytes[used++] = ch > 127 ? '?' : (uint8_t)ch;
+        else {
+            bytes[used + big] = (uint8_t)ch;
+            bytes[used + !big] = (uint8_t)(ch >> 8);
+            used += 2;
+        }
+    }
+    status = vfs_save(h, vm, writer->name, (const char *)bytes, used, 1);
+    host_free(h, bytes, capacity);
+    if (status == XXEMUL_STATUS_OK) {
+        writer->length = 0;
+        writer->insensitive = 0;
+    }
+    return status;
+}
+
 static xxemul_status vfs_writer_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, bcl_object *writer,
                                      const xxemul_dotnet_method_info *m, const xxemul_dotnet_value *a,
                                      size_t count, xxemul_dotnet_value *out)
 {
     int close = !strcmp(m->name, "Close") || !strcmp(m->name, "Dispose");
     if (count == 1 && (close || !strcmp(m->name, "Flush"))) {
-        xxemul_dotnet_value result;
-        const char *text;
-        size_t length;
         xxemul_status status;
         if (writer->closed) return XXEMUL_STATUS_OK;
-        status = units_to_text(h, vm, (uint16_t *)writer->bytes, writer->length, &result);
-        if (status != XXEMUL_STATUS_OK) return status;
-        text = get_string(vm, result, &length);
-        if (!text) return XXEMUL_STATUS_DECODE_ERROR;
-        status = vfs_save(h, vm, writer->name, text, length, 0);
+        status = vfs_flush(h, vm, writer);
         if (status == XXEMUL_STATUS_OK && close) writer->closed = 1;
         return status;
     }
@@ -271,6 +335,7 @@ static xxemul_status bcl_text_file_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet
     const char *type = m->type_name, *name = m->name, *path;
     int file = !strcmp(type, "System.IO.File"), directory = !strcmp(type, "System.IO.Directory");
     int reader = !strcmp(type, "System.IO.StreamReader"), writer = !strcmp(type, "System.IO.StreamWriter");
+    int info = !strcmp(type, "System.IO.FileInfo");
     char *key;
     size_t length;
     bcl_virtual_file *entry, **link;
@@ -280,18 +345,41 @@ static xxemul_status bcl_text_file_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet
     if (!count) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     if (m->has_this && strcmp(name, ".ctor")) {
         record = lookup(h, vm, (uint32_t)a[0].bits);
+        if (record && record->kind == BCL_FILE_INFO && count == 1 && !strcmp(name, "get_Length")) {
+            if (record->module) xxemul_dotnet_data(record->module->program, &length);
+            else {
+                entry = *vfs_find(h, record->name, strlen(record->name));
+                if (!entry || entry->directory) return xxemul_dotnet_vm_raise_type(vm, "System.IO.FileNotFoundException");
+                length = entry->length;
+            }
+            *out = value(XXEMUL_DOTNET_VALUE_I8, length);
+            return XXEMUL_STATUS_OK;
+        }
         if (record && record->kind == BCL_UTILITY && record->channel == BCL_FILE_WRITER)
             return vfs_writer_call(h, vm, record, m, a, count, out);
         if (reader && record && record->kind == BCL_UTILITY && record->channel == BCL_STRING_READER)
             return string_reader_call(h, vm, record, m, a, count, out);
         return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     }
-    if (!file && !directory && !reader && !writer) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    if ((reader || writer) && (count != 2 || strcmp(m->signature, "(System.String)System.Void"))) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if (!file && !directory && !reader && !writer && !info) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if ((reader || writer || info) && !(count == 2 && !strcmp(m->signature, "(System.String)System.Void")) &&
+        !(writer && ((count == 3 && !strcmp(m->signature, "(System.String,System.Boolean)System.Void")) ||
+                     (count == 4 && !strcmp(m->signature, "(System.String,System.Boolean,System.Text.Encoding)System.Void")))))
+        return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     path = get_string(vm, a[m->has_this ? 1 : 0], &length);
     if (!path) {
         if (!strcmp(name, "Exists")) { *out = value(XXEMUL_DOTNET_VALUE_I4, 0); return XXEMUL_STATUS_OK; }
         return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentNullException", "Value cannot be null.", "path");
+    }
+    if (info) {
+        bcl_module *member;
+        for (member = h->modules; member; member = member->next)
+            if (length && strlen(member->location) == length && !memcmp(member->location, path, length)) {
+                record = attach(h, vm, (uint32_t)a[0].bits, BCL_FILE_INFO);
+                if (!record) return XXEMUL_STATUS_LIMIT_REACHED;
+                record->module = member;
+                return XXEMUL_STATUS_OK;
+            }
     }
     key = host_alloc(h, length + 1);
     if (!key) return XXEMUL_STATUS_LIMIT_REACHED;
@@ -299,7 +387,23 @@ static xxemul_status bcl_text_file_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet
     if (!*key && !directory) goto done;
     link = vfs_find(h, key, strlen(key));
     entry = *link;
-    if (!strcmp(name, "Exists") && count == 1) {
+    if (info) {
+        record = attach(h, vm, (uint32_t)a[0].bits, BCL_FILE_INFO);
+        if (!record) { status = XXEMUL_STATUS_LIMIT_REACHED; goto done; }
+        record->name = host_string(h, key, strlen(key));
+        status = record->name ? XXEMUL_STATUS_OK : XXEMUL_STATUS_LIMIT_REACHED;
+    } else if (file && count == 1 && !strcmp(name, "ReadAllBytes")) {
+        if (!entry || entry->directory) status = xxemul_dotnet_vm_raise_type(vm, "System.IO.FileNotFoundException");
+        else status = bytes_result(vm, (const uint8_t *)entry->text, entry->length, out);
+    } else if (file && count == 2 && !strcmp(name, "WriteAllBytes")) {
+        uint8_t *bytes;
+        size_t bytes_length;
+        status = byte_array(h, vm, a[1], &bytes, &bytes_length);
+        if (status == XXEMUL_STATUS_OK) {
+            status = vfs_save(h, vm, key, (const char *)bytes, bytes_length, 0);
+            host_free(h, bytes, bytes_length ? bytes_length : 1);
+        }
+    } else if (!strcmp(name, "Exists") && count == 1) {
         *out = value(XXEMUL_DOTNET_VALUE_I4, (entry && entry->directory == directory) || (directory && !*key));
         status = XXEMUL_STATUS_OK;
     } else if (directory && !strcmp(name, "CreateDirectory") && count == 1) {
@@ -344,8 +448,19 @@ static xxemul_status bcl_text_file_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet
         }
     } else if (file && (!strcmp(name, "ReadAllText") || !strcmp(name, "ReadAllLines")) && count == 1) {
         if (!entry || entry->directory) status = xxemul_dotnet_vm_raise_type(vm, "System.IO.FileNotFoundException");
-        else if (name[7] == 'T') status = text_result(vm, entry->text, entry->length, out);
-        else status = vfs_read_lines(vm, entry, out);
+        else if (name[7] == 'T') status = vfs_read_text(h, vm, entry, out);
+        else {
+            xxemul_dotnet_value text;
+            status = vfs_read_text(h, vm, entry, &text);
+            if (status == XXEMUL_STATUS_OK) {
+                xxemul_dotnet_root root;
+                bcl_virtual_file decoded = {0};
+                xxemul_dotnet_vm_push_root(vm, &root, text);
+                decoded.text = (char *)get_string(vm, text, &decoded.length);
+                status = decoded.text ? vfs_read_lines(vm, &decoded, out) : XXEMUL_STATUS_DECODE_ERROR;
+                xxemul_dotnet_vm_pop_root(vm, &root);
+            }
+        }
     } else if (file && (!strcmp(name, "WriteAllText") || !strcmp(name, "AppendAllText")) && count == 2 &&
                !strcmp(m->signature, "(System.String,System.String)System.Void")) {
         size_t size = 0;
@@ -372,17 +487,25 @@ static xxemul_status bcl_text_file_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet
             record = attach(h, vm, (uint32_t)a[0].bits, BCL_UTILITY);
             if (!record) { status = XXEMUL_STATUS_LIMIT_REACHED; goto done; }
             record->channel = BCL_STRING_READER;
-            status = text_result(vm, entry->text, entry->length, arguments + 1);
+            status = vfs_read_text(h, vm, entry, arguments + 1);
             if (status == XXEMUL_STATUS_OK) status = string_reader_call(h, vm, record, m, arguments, 2, out);
         }
     } else if (writer) {
+        int append = count >= 3 && a[2].bits;
+        bcl_object *encoding = count == 4 ? lookup(h, vm, (uint32_t)a[3].bits) : NULL;
+        if (count == 4 && (!encoding || encoding->kind != BCL_ENCODING)) {
+            if (!a[3].bits) status = xxemul_dotnet_vm_raise_type(vm, "System.ArgumentNullException");
+            goto done;
+        }
         record = attach(h, vm, (uint32_t)a[0].bits, BCL_UTILITY);
         if (!record) { status = XXEMUL_STATUS_LIMIT_REACHED; goto done; }
         record->channel = BCL_FILE_WRITER;
         record->name = host_string(h, key, strlen(key));
         if (!record->name) { status = XXEMUL_STATUS_LIMIT_REACHED; goto done; }
         status = builder_create(h, vm, record, a, 1);
-        if (status == XXEMUL_STATUS_OK) status = vfs_save(h, vm, key, NULL, 0, 0);
+        record->codec = encoding ? encoding->codec : ENCODING_UTF8;
+        record->insensitive = encoding && (encoding->index == 1 || encoding->channel) && !(append && entry && entry->length);
+        if (status == XXEMUL_STATUS_OK) status = vfs_save(h, vm, key, NULL, 0, append);
     }
 done:
     host_free(h, key, length + 1);

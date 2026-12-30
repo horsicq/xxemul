@@ -7,6 +7,8 @@ typedef enum win_tp_operation {
     WIN_TP_SET_TIMER, WIN_TP_SET_TIMER_EX, WIN_TP_IS_TIMER_SET, WIN_TP_SET_WAIT, WIN_TP_SET_WAIT_EX,
     WIN_TP_MAY_RUN_LONG, WIN_TP_DISASSOCIATE,
     WIN_TP_RETURN_EVENT, WIN_TP_RETURN_MUTEX, WIN_TP_RETURN_SEMAPHORE, WIN_TP_RETURN_CRITICAL, WIN_TP_RETURN_LIBRARY,
+    WIN_TP_LEGACY_WORK, WIN_TP_LEGACY_CREATE_QUEUE, WIN_TP_LEGACY_DELETE_QUEUE, WIN_TP_LEGACY_DELETE_QUEUE_EX,
+    WIN_TP_LEGACY_CREATE_TIMER, WIN_TP_LEGACY_CHANGE_TIMER, WIN_TP_LEGACY_DELETE_TIMER,
     WIN_TP_IO_UNSUPPORTED
 } win_tp_operation;
 
@@ -19,6 +21,13 @@ typedef struct win_tp_export {
 static const win_tp_export *win_tp_export_of(const char *name)
 {
     static const win_tp_export exports[] = {
+        {"QueueUserWorkItem", WIN_TP_LEGACY_WORK, 3u},
+        {"CreateTimerQueue", WIN_TP_LEGACY_CREATE_QUEUE, 0u},
+        {"DeleteTimerQueue", WIN_TP_LEGACY_DELETE_QUEUE, 1u},
+        {"DeleteTimerQueueEx", WIN_TP_LEGACY_DELETE_QUEUE_EX, 2u},
+        {"CreateTimerQueueTimer", WIN_TP_LEGACY_CREATE_TIMER, 7u},
+        {"ChangeTimerQueueTimer", WIN_TP_LEGACY_CHANGE_TIMER, 4u},
+        {"DeleteTimerQueueTimer", WIN_TP_LEGACY_DELETE_TIMER, 3u},
         {"CallbackMayRunLong", WIN_TP_MAY_RUN_LONG, 1u},
         {"CancelThreadpoolIo", WIN_TP_IO_UNSUPPORTED, 1u},
         {"CloseThreadpool", WIN_TP_CLOSE_POOL, 1u},
@@ -57,7 +66,8 @@ static const win_tp_export *win_tp_export_of(const char *name)
         {"WaitForThreadpoolWaitCallbacks", WIN_TP_WAIT_WAIT, 2u},
         {"WaitForThreadpoolWorkCallbacks", WIN_TP_WAIT_WORK, 2u},
     };
-    if (!strstr(name, "Threadpool") && !strstr(name, "Callback")) return NULL;
+    if (!strstr(name, "Threadpool") && !strstr(name, "Callback") &&
+        !strstr(name, "TimerQueue") && !win_equal(name, "QueueUserWorkItem")) return NULL;
     for (size_t i = 0u; i < sizeof(exports) / sizeof(exports[0]); ++i)
         if (win_equal(name, exports[i].name)) return &exports[i];
     return NULL;

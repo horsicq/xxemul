@@ -1093,7 +1093,11 @@ static XXEMUL_ALWAYS_INLINE uint8_t *xxemul_x86_fast_windows_data(const xxemul *
     const uint64_t offset = address - emulator->region_address;
     const xxemul_windows_page *page;
     uint32_t protect;
-    if (offset >= view->windows.span || (offset & 4095u) + size > 4096u) return NULL;
+    if (offset >= view->windows.span) {
+        const uint64_t within = address - view->windows_stack_low;
+        return view->windows_stack_data && within <= 4096u - size ? view->windows_stack_data + (size_t)within : NULL;
+    }
+    if ((offset & 4095u) + size > 4096u) return NULL;
     page = &view->windows.pages[offset >> 12u];
     protect = page->protect & 0x1ffu; /* bit 8 is PAGE_GUARD */
     if (page->state != 0x1000u || !(protect & allowed) || (protect & (protect - 1u))) return NULL;
@@ -1110,6 +1114,8 @@ static void xxemul_x86_fast_windows_stack(const xxemul *emulator, xxemul_x86_fla
     view->windows_stack_data = NULL;
     if ((offset & 4095u) == 0u && offset < view->windows.span && view->windows.span - offset >= 4096u)
         view->windows_stack_data = xxemul_x86_fast_windows_data(emulator, view, page, 1u, 0x44u);
+    else if (offset >= view->windows.span)
+        view->windows_stack_data = xxemul_windows_fast_stack_page(emulator->windows, page);
     view->windows_stack_span = view->windows_stack_data != NULL ? 4096u - 15u : 0u;
 }
 

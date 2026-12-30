@@ -144,7 +144,8 @@ static uint64_t freebsd_path_limit(uint64_t name)
 
 typedef struct freebsd_listing {
     linux_file *file;
-    uint64_t parent; /* inode number base */
+    uint64_t parent, link_inode;
+    int symbolic;
     int failed;
     int netbsd, openbsd, tux;
 } freebsd_listing;
@@ -170,6 +171,7 @@ static void freebsd_add_entry(void *context, const char *name, int directory)
         for (i = 0; i < length; ++i) inode = (inode ^ (uint8_t)name[i]) * UINT64_C(0x100000001b3);
         inode = (inode & UINT32_MAX) + 2u;
     }
+    if (listing->link_inode) inode = listing->link_inode;
     p = file->data + at;
     next = at + record;
     if (listing->netbsd) {
@@ -177,7 +179,7 @@ static void freebsd_add_entry(void *context, const char *name, int directory)
         p[8] = (uint8_t)record;
         p[9] = (uint8_t)(record >> 8);
         p[10] = (uint8_t)length;
-        p[12] = directory ? 4u : 8u;
+        p[12] = listing->symbolic ? 10u : directory ? 4u : 8u;
         memcpy(p + 13, name, length);
         return;
     }
@@ -187,7 +189,7 @@ static void freebsd_add_entry(void *context, const char *name, int directory)
     }
     p[16] = (uint8_t)record;
     p[17] = (uint8_t)(record >> 8);
-    p[18] = directory ? 4u : 8u;
+    p[18] = listing->symbolic ? 10u : directory ? 4u : 8u;
     if (listing->tux) {
         memcpy(p + 19, name, length);
         return;
@@ -195,6 +197,11 @@ static void freebsd_add_entry(void *context, const char *name, int directory)
     p[listing->openbsd ? 19 : 20] = (uint8_t)length;
     memcpy(p + 24, name, length);
 }
+
+static void bsd_list_links(const xxemul_linux_process *process, freebsd_listing *listing);
+static uint64_t bsd_open_links(xxemul_linux_process *process, char *path, uint64_t flags);
+static uint64_t bsd_create_link(xxemul_linux_process *process, uint32_t number, const uint64_t *args);
+static int bsd_link_call(xxemul_linux_process *process, uint32_t number, const uint64_t *args, char *path, uint64_t *result);
 
 static uint64_t freebsd_open_directory(xxemul_linux_process *process, const char *guest, const char *host)
 {
@@ -215,7 +222,9 @@ static uint64_t freebsd_open_directory(xxemul_linux_process *process, const char
     listing.parent = freebsd_inode(host);
     freebsd_add_entry(&listing, ".", 1);
     freebsd_add_entry(&listing, "..", 1);
-    if (!xxemul_host_directory_list(host, freebsd_add_entry, &listing) || listing.failed) return linux_open_failed(process, (int)fd, LINUX_EIO);
+    if (!xxemul_host_directory_list(host, freebsd_add_entry, &listing)) return linux_open_failed(process, (int)fd, LINUX_EIO);
+    if (BSD_GUEST(process)) bsd_list_links(process, &listing);
+    if (listing.failed) return linux_open_failed(process, (int)fd, LINUX_EIO);
     return fd;
 }
 
@@ -271,13 +280,14 @@ static void freebsd_flush(xxemul_linux_process *process, const char *host, int f
         linux_file *file = &process->files[i];
         if (!file->used || !file->host_path[0] || strcmp(file->host_path, host)) continue;
         if (forget) {
+            if (BSD_GUEST(process)) file->detached_mode = 010000u | bsd_get_mode(process, host);
             file->dirty = 0;
             file->host_path[0] = '\0';
         } else (void)linux_file_save(file);
     }
 }
 
-static uint64_t freebsd_open_path(xxemul_linux_process *process, const char *path, uint64_t guest_flags)
+static uint64_t freebsd_open_path(xxemul_linux_process *process, const char *path, uint64_t guest_flags, uint64_t mode)
 {
     char host[1100];
     uint64_t flags = guest_flags & 3u, size, fd;
@@ -288,10 +298,12 @@ static uint64_t freebsd_open_path(xxemul_linux_process *process, const char *pat
     if (guest_flags & 0x200u) flags |= 0x40u;
     if (guest_flags & 0x400u) flags |= 0x200u;
     if (guest_flags & 0x8u) flags |= 0x400u;
-    if (!strcmp(path, "/dev/null")) {
+    if (BSD_GUEST(process) && (!strcmp(path, "/dev/ptmx") || !strcmp(path, "/dev/ptm") || !strncmp(path, "/dev/pts/", 9)))
+        return bsd_pty_open(process, path, (guest_flags & 4u) != 0, 0);
+    if (!strcmp(path, "/dev/null") || (BSD_GUEST(process) && (!strcmp(path, "/dev/urandom") || !strcmp(path, "/dev/random")))) {
         fd = linux_open(process, "", 0, 1);
         file = linux_fd(process, (int)fd);
-        if (file != NULL) file->discard = 1;
+        if (file != NULL) file->discard = !strcmp(path, "/dev/null") ? 1 : 3;
         return fd;
     }
     kind = strncmp(path, "/dev/", 5) ? freebsd_find(process, path, host, sizeof(host), &size) : 0;
@@ -308,16 +320,30 @@ static uint64_t freebsd_open_path(xxemul_linux_process *process, const char *pat
     if (fd == linux_error(LINUX_EPERM)) return linux_error(LINUX_ENOENT); /* outside the folders the guest may see */
     file = linux_fd(process, (int)fd);
     if (file != NULL && file->dirty && !kind) (void)linux_file_save(file); /* the name is there from now on */
+    if (file && !kind && (flags & 0x40u)) {
+        if (process->tux) tux_notify(process, path, 0x100u, 0);
+        else if (file->host_path[0]) {
+            const uint64_t error = bsd_set_mode(process, file->host_path, mode & ~(process->bsd_umask ^ 022u));
+            if (error) {
+                (void)linux_close(process, (int)fd);
+                return error;
+            }
+        }
+    }
     return fd;
 }
 
-static uint64_t freebsd_open(xxemul_linux_process *process, uint64_t directory, uint64_t address, uint64_t guest_flags)
+static uint64_t freebsd_open(xxemul_linux_process *process, uint64_t directory, uint64_t address, uint64_t guest_flags, uint64_t mode)
 {
     char path[1100];
     uint64_t error = freebsd_path_at(process, directory, address, path, sizeof(path));
     linux_file *file;
     if (error) return error;
-    error = freebsd_open_path(process, path, guest_flags); /* or the descriptor */
+    if (BSD_GUEST(process)) {
+        error = bsd_open_links(process, path, guest_flags);
+        if (error) return error;
+    }
+    error = freebsd_open_path(process, path, guest_flags, mode); /* or the descriptor */
     file = error < LINUX_MAX_FDS ? linux_fd(process, (int)error) : NULL;
     if (file != NULL) file->status = (unsigned)(((guest_flags & 3u) ^ 2u) | (guest_flags & 12u));
     if (error < LINUX_MAX_FDS && !process->netbsd && !process->openbsd) process->fd_cloexec[error] = (guest_flags & 0x100000u) != 0;
@@ -333,6 +359,10 @@ static int freebsd_path_call(xxemul_linux_process *process, uint32_t number, con
     linux_file *file;
     int kind, done = 1;
     switch (number) {
+        case 9: case 57: case 495: case 502:
+            if (!BSD_GUEST(process)) return 0;
+            *result = bsd_create_link(process, number, args);
+            return 1;
         case 10: case 12: case 15: case 16: case 33: case 58: case 128: case 136: case 137: case 138: case 191: case 513: case 376: case 555: break;
         case 489: case 490: case 491: case 496: case 500: case 501: case 503: case 547: case 552:
             directory = args[0];
@@ -355,7 +385,9 @@ static int freebsd_path_call(xxemul_linux_process *process, uint32_t number, con
     }
     *result = freebsd_path_at(process, directory, address, path, sizeof(path));
     if (*result) return 1;
-    if (!strcmp(path, "/dev/null") || !strcmp(path, "/dev/tty")) {
+    if (BSD_GUEST(process) && bsd_link_call(process, number, args, path, result)) return 1;
+    if (!strcmp(path, "/dev/null") || !strcmp(path, "/dev/tty") ||
+        (BSD_GUEST(process) && (!strcmp(path, "/dev/urandom") || !strcmp(path, "/dev/random") || !strcmp(path, "/dev/ptmx") || !strcmp(path, "/dev/ptm") || bsd_pty_master(process, path)))) {
         *result = number == 552 ? freebsd_stat(process, args[2], 0, 0020666u, 3u) : number == 33 || number == 376 || number == 489 ? 0 : linux_error(LINUX_EINVAL);
         return 1;
     }
@@ -368,9 +400,12 @@ static int freebsd_path_call(xxemul_linux_process *process, uint32_t number, con
     *result = 0;
     switch (number) {
         case 191: case 513: *result = freebsd_path_limit(args[1]); break; /* pathconf, lpathconf */
-        case 552: *result = freebsd_stat(process, args[2], size, kind == 2 ? 0040755u : 0100755u, freebsd_inode(host)); break;
+        case 552: *result = freebsd_stat(process, args[2], size, (kind == 2 ? 0040000u : 0100000u) | bsd_get_mode(process, host), bsd_file_inode(process, host)); break;
+        case 15: case 490: /* chmod and fchmodat */
+            if (BSD_GUEST(process)) *result = bsd_set_mode(process, host, args[number == 490 ? 2 : 1]);
+            break;
         case 555: *result = freebsd_statfs(process, args[1]); break;
-        case 58: case 500: *result = linux_error(LINUX_EINVAL); break; /* no symbolic links here */
+        case 58: case 500: *result = linux_error(LINUX_EINVAL); break; /* the final component is a regular file */
         case 12: /* chdir */
             if (kind != 2) *result = linux_error(20);
             else if (!freebsd_full_path(process, NULL, path, other, sizeof(other)) || !linux_copy_string(process->cwd, sizeof(process->cwd), other)) *result = linux_error(36);
@@ -379,28 +414,37 @@ static int freebsd_path_call(xxemul_linux_process *process, uint32_t number, con
             if (kind) *result = linux_error(17);
             else if (!freebsd_host_path(process, path, host, sizeof(host))) *result = linux_error(LINUX_ENOENT);
             else if (xxemul_host_directory_create(host)) *result = linux_error(LINUX_EACCES);
+            else if (process->tux) tux_notify(process, path, 0x40000100u, 0);
+            else *result = bsd_set_mode(process, host, args[number == 496 ? 2 : 1] & ~(process->bsd_umask ^ 022u));
             break;
         case 503: case 10: case 137: /* unlink, rmdir */
             if (number == 137 || (number == 503 && (args[2] & 0x800u))) {
                 if (kind != 2) *result = linux_error(20);
                 else if (xxemul_host_directory_remove(host)) *result = linux_error(39); /* ENOTEMPTY */
             } else if (kind == 2) *result = linux_error(LINUX_EPERM);
-            else {
-                freebsd_flush(process, host, 1);
-                if (xxemul_host_file_remove(host)) *result = linux_error(LINUX_EACCES);
-            }
+            else if (xxemul_host_file_remove(host)) *result = linux_error(LINUX_EACCES);
+            if (!*result) freebsd_flush(process, host, 1);
+            if (process->tux && !*result) tux_notify(process, path, kind == 2 ? 0x40000200u : 0x200u, 0);
+            if (BSD_GUEST(process) && !*result) bsd_forget_mode(process, host);
             break;
-        case 128: case 501: /* rename */
+        case 128: case 501: { /* rename */
+            char source[1100];
+            if (process->tux) linux_copy_string(source, sizeof(source), path);
             *result = freebsd_path_at(process, number == 501 ? args[2] : here, args[number == 501 ? 3 : 1], path, sizeof(path));
             if (*result) break;
             freebsd_flush(process, host, 0);
             if (!freebsd_host_path(process, path, other, sizeof(other))) *result = linux_error(LINUX_ENOENT);
-            else {
-                freebsd_flush(process, other, 1);
-                if (strcmp(host, other) && !(kind == 2 ? xxemul_host_file_rename(host, other) == 0 : xxemul_host_file_replace(host, other, 1))) *result = linux_error(LINUX_EACCES);
+            else if (strcmp(host, other)) {
+                if (!(kind == 2 ? xxemul_host_file_rename(host, other) == 0 : xxemul_host_file_replace(host, other, 1))) *result = linux_error(LINUX_EACCES);
+                else {
+                    freebsd_flush(process, other, 1);
+                    if (BSD_GUEST(process)) bsd_move_modes(process, host, other);
+                }
             }
+            if (process->tux && !*result && strcmp(host, other)) tux_notify_move(process, source, path, kind == 2 ? 0x40000000u : 0);
             break;
-        default: break; /* access, chmod, chown and utimes: nothing to refuse, nothing kept */
+        }
+        default: break; /* access, chown and utimes: nothing to refuse, nothing kept */
     }
     return done;
 }

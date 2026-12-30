@@ -30,7 +30,7 @@ static const struct {
 
 enum win16_api {
     API_RESOURCE_DIALOG, API_WINDOW_CLASS, API_CAPTURE, API_POST_MESSAGE, API_TRANSLATE_MESSAGE, API_DISPATCH_MESSAGE,
-    API_EXIT, API_FATAL_EXIT, API_VERSION, API_INIT_TASK, API_WAIT_EVENT,
+    API_EXIT, API_FATAL_EXIT, API_VERSION, API_INIT_TASK, API_YIELD, API_WAIT_EVENT,
     API_INIT_APP, API_MESSAGE_BOX, API_MESSAGE_BEEP, API_WIN_HELP, API_POST_QUIT, API_GET_MESSAGE, API_REGISTER_WINDOW_MESSAGE,
     API_SET_TIMER, API_KILL_TIMER,
     API_MODULE_NAME, API_DOS_ENV, API_WIN_FLAGS, API_EXE_VERSION, API_WIN87_MATH,
@@ -48,10 +48,10 @@ enum win16_api {
     API_SYSTEM_MENU, API_SCROLL_BAR, API_ACCELERATOR, API_ENUM_FONT_FAMILIES, API_SYSTEM_PARAMETERS,
     API_WINDOW_RECT, API_CLIENT_RECT, API_CLIENT_TO_SCREEN, API_SCREEN_TO_CLIENT, API_MAP_WINDOW_POINTS,
     API_SET_RECT, API_RECT_OPERATION, API_INFLATE_RECT, API_INTERSECT_RECT, API_ADJUST_WINDOW_RECT,
-    API_DRAW_TEXT, API_MOVE_WINDOW, API_SET_WINDOW_POS,
+    API_DRAW_TEXT, API_MOVE_WINDOW, API_SET_WINDOW_POS, API_BRING_TO_TOP,
     API_SYSTEM_METRICS, API_DIALOG_BASE_UNITS,
     API_DDE, API_DESKTOP_WINDOW, API_LOAD_CURSOR, API_DESTROY_CURSOR, API_STOCK_OBJECT, API_SYSTEM_COLOR,
-    API_CREATE_SOLID_BRUSH, API_CREATE_BRUSH_INDIRECT, API_SET_CURSOR,
+    API_CREATE_SOLID_BRUSH, API_CREATE_HATCH_BRUSH, API_CREATE_BRUSH_INDIRECT, API_SET_CURSOR,
     API_WINDOWS_DIRECTORY, API_SYSTEM_DIRECTORY, API_TEMP_DRIVE, API_TEMP_FILE_NAME,
     API_KEYBOARD_TYPE, API_KEYBOARD_CODE_PAGE,
     API_TICK_COUNT, API_ANSI_TO_OEM, API_OEM_TO_ANSI, API_ANSI_TO_OEM_BUFFER, API_OEM_TO_ANSI_BUFFER,
@@ -73,7 +73,7 @@ enum win16_api {
     API_SET_COMM_STATE, API_GET_COMM_STATE, API_BUILD_COMM_DCB, API_FLUSH_COMM,
     API_TRANSMIT_COMM_CHAR, API_UNGET_COMM_CHAR, API_SET_COMM_BREAK, API_CLEAR_COMM_BREAK,
     API_SET_COMM_EVENT_MASK, API_GET_COMM_EVENT_MASK, API_ENABLE_COMM_NOTIFICATION,
-    API_MULTIMEDIA, API_SYSTEM, API_WING
+    API_MULTIMEDIA, API_SYSTEM, API_WING, API_CATCH, API_THROW, API_USER_DRAW, API_USER_TEXT
 };
 
 typedef struct win16_api_entry {
@@ -104,12 +104,15 @@ static const win16_api_entry known_apis[] = {
     {"KERNEL", "LockSegment", 23, 2, API_LOCK_SEGMENT},
     {"KERNEL", "UnlockSegment", 24, 2, API_UNLOCK_SEGMENT},
     {"KERNEL", "GlobalCompact", 25, 4, API_GLOBAL_COMPACT},
+    {"KERNEL", "Yield", 29, 0, API_YIELD},
     {"KERNEL", "WaitEvent", 30, 2, API_WAIT_EVENT},
     {"KERNEL", "GetCurrentTask", 36, 0, API_GET_CURRENT_TASK},
     {"KERNEL", "GetModuleHandle", 47, 4, API_MODULE_HANDLE},
     {"KERNEL", "GetModuleUsage", 48, 2, API_MODULE_USAGE},
     {"KERNEL", "GetModuleFileName", 49, 8, API_MODULE_NAME},
     {"KERNEL", "GetProcAddress", 50, 6, API_PROC_ADDRESS},
+    {"KERNEL", "Catch", 55, 4, API_CATCH},
+    {"KERNEL", "Throw", 56, 6, API_THROW},
     {"KERNEL", "FindResource", 60, 10, API_FIND_RESOURCE},
     {"KERNEL", "LoadResource", 61, 4, API_LOAD_RESOURCE},
     {"KERNEL", "FreeResource", 63, 2, API_FREE_RESOURCE},
@@ -192,18 +195,22 @@ static const win16_api_entry known_apis[] = {
     {"USER", "EndPaint", 40, 6, API_PAINT_WINDOW},
     {"USER", "CreateWindow", 41, 30, API_WINDOW_CLASS},
     {"USER", "ShowWindow", 42, 4, API_SHOW_WINDOW},
+    {"USER", "BringWindowToTop", 45, 2, API_BRING_TO_TOP},
     {"USER", "GetParent", 46, 2, API_RESOURCE_DIALOG},
     {"USER", "IsChild", 48, 4, API_RESOURCE_DIALOG},
     {"USER", "FindWindow", 50, 8, API_WINDOW_CLASS},
     {"USER", "IsWindow", 47, 2, API_IS_WINDOW},
     {"USER", "IsWindowVisible", 49, 2, API_IS_WINDOW_VISIBLE},
     {"USER", "DestroyWindow", 53, 2, API_DESTROY_WINDOW},
+    {"USER", "EnumWindows", 54, 8, API_WINDOW_CLASS},
     {"USER", "MoveWindow", 56, 12, API_MOVE_WINDOW},
     {"USER", "RegisterClass", 57, 4, API_WINDOW_CLASS},
     {"USER", "GetClassName", 58, 8, API_RESOURCE_DIALOG},
     {"USER", "SetActiveWindow", 59, 2, API_RESOURCE_DIALOG},
     {"USER", "GetActiveWindow", 60, 0, API_RESOURCE_DIALOG},
+    {"USER", "ScrollWindow", 61, 14, API_USER_DRAW},
     {"USER", "SetScrollPos", 62, 8, API_SCROLL_BAR},
+    {"USER", "GetScrollPos", 63, 4, API_SCROLL_BAR},
     {"USER", "SetScrollRange", 64, 10, API_SCROLL_BAR},
     {"USER", "GetDC", 66, 2, API_GET_DC},
     {"USER", "GetWindowDC", 67, 2, API_GET_WINDOW_DC},
@@ -218,6 +225,9 @@ static const win16_api_entry known_apis[] = {
     {"USER", "InflateRect", 78, 8, API_INFLATE_RECT},
     {"USER", "FillRect", 81, 8, API_FILL_RECT},
     {"USER", "IntersectRect", 79, 12, API_INTERSECT_RECT},
+    {"USER", "InvertRect", 82, 6, API_USER_DRAW},
+    {"USER", "FrameRect", 83, 8, API_USER_DRAW},
+    {"USER", "DrawIcon", 84, 8, API_USER_DRAW},
     {"USER", "DrawText", 85, 14, API_DRAW_TEXT},
     {"USER", "DialogBox", 87, 12, API_RESOURCE_DIALOG},
     {"USER", "EndDialog", 88, 4, API_RESOURCE_DIALOG},
@@ -234,6 +244,7 @@ static const win16_api_entry known_apis[] = {
     {"USER", "SendDlgItemMessage", 101, 12, API_RESOURCE_DIALOG},
     {"USER", "AdjustWindowRect", 102, 10, API_ADJUST_WINDOW_RECT},
     {"USER", "MessageBeep", 104, 2, API_MESSAGE_BEEP},
+    {"USER", "FlashWindow", 105, 4, API_SYSTEM},
     {"USER", "DefWindowProc", 107, 10, API_WINDOW_CLASS},
     {"USER", "GetMessage", 108, 10, API_GET_MESSAGE},
     {"USER", "PeekMessage", 109, 12, API_PEEK_MESSAGE},
@@ -242,6 +253,7 @@ static const win16_api_entry known_apis[] = {
     {"USER", "TranslateMessage", 113, 4, API_TRANSLATE_MESSAGE},
     {"USER", "DispatchMessage", 114, 4, API_DISPATCH_MESSAGE},
     {"USER", "RegisterWindowMessage", 118, 4, API_REGISTER_WINDOW_MESSAGE},
+    {"USER", "SetWindowsHook", 121, 6, API_SET_WINDOWS_HOOK},
     {"USER", "CallWindowProc", 122, 14, API_WINDOW_CLASS},
     {"USER", "UpdateWindow", 124, 2, API_UPDATE_WINDOW},
     {"USER", "InvalidateRect", 125, 8, API_INVALIDATE_RECT},
@@ -252,10 +264,22 @@ static const win16_api_entry known_apis[] = {
     {"USER", "GetWindowLong", 135, 4, API_WINDOW_CLASS},
     {"USER", "SetWindowLong", 136, 8, API_WINDOW_CLASS},
     /* Win16 registers clipboard formats and window messages in the same USER atom table. */
+    {"USER", "EmptyClipboard", 139, 0, API_SYSTEM},
+    {"USER", "GetClipboardOwner", 140, 0, API_SYSTEM},
     {"USER", "RegisterClipboardFormat", 145, 4, API_REGISTER_WINDOW_MESSAGE},
+    {"USER", "CreateMenu", 151, 0, API_SYSTEM_MENU},
+    {"USER", "DestroyMenu", 152, 2, API_SYSTEM_MENU},
+    {"USER", "CheckMenuItem", 154, 6, API_SYSTEM_MENU},
     {"USER", "EnableMenuItem", 155, 6, API_SYSTEM_MENU},
     {"USER", "GetSystemMenu", 156, 4, API_SYSTEM_MENU},
+    {"USER", "GetMenu", 157, 2, API_SYSTEM_MENU},
+    {"USER", "GetSubMenu", 159, 4, API_SYSTEM_MENU},
     {"USER", "GetMenuString", 161, 12, API_SYSTEM_MENU},
+    {"USER", "CreateCaret", 163, 8, API_SYSTEM},
+    {"USER", "DestroyCaret", 164, 0, API_SYSTEM},
+    {"USER", "SetCaretPos", 165, 4, API_SYSTEM},
+    {"USER", "HideCaret", 166, 2, API_SYSTEM},
+    {"USER", "ShowCaret", 167, 2, API_SYSTEM},
     {"USER", "WinHelp", 171, 12, API_WIN_HELP},
     {"USER", "LoadCursor", 173, 6, API_LOAD_CURSOR},
     {"USER", "LoadIcon", 174, 6, API_LOAD_ICON},
@@ -265,13 +289,17 @@ static const win16_api_entry known_apis[] = {
     {"USER", "TranslateAccelerator", 178, 8, API_ACCELERATOR},
     {"USER", "GetSystemMetrics", 179, 2, API_SYSTEM_METRICS},
     {"USER", "GetSysColor", 180, 2, API_SYSTEM_COLOR},
+    {"USER", "GetCaretPos", 183, 4, API_SYSTEM},
+    {"USER", "GrayString", 185, 22, API_USER_TEXT},
     {"USER", "GetUpdateRect", 190, 8, API_GET_UPDATE_RECT},
     {"USER", "DlgDirListComboBox", 195, 12, API_RESOURCE_DIALOG},
+    {"USER", "TabbedTextOut", 196, 20, API_USER_TEXT},
     {"USER", "CreateDialogIndirect", 219, 12, API_RESOURCE_DIALOG},
     {"USER", "GetWindowTask", 224, 2, API_GET_WINDOW_TASK},
     {"USER", "GetNextDlgGroupItem", 227, 6, API_RESOURCE_DIALOG},
     {"USER", "SetWindowPos", 232, 14, API_SET_WINDOW_POS},
     {"USER", "SetParent", 233, 4, API_RESOURCE_DIALOG},
+    {"USER", "UnhookWindowsHook", 234, 6, API_UNHOOK_WINDOWS_HOOK},
     {"USER", "GetCapture", 236, 0, API_CAPTURE},
     {"USER", "IsZoomed", 272, 2, API_IS_ZOOMED},
     {"USER", "DialogBoxParam", 239, 16, API_RESOURCE_DIALOG},
@@ -279,8 +307,11 @@ static const win16_api_entry known_apis[] = {
     {"USER", "CreateDialogParam", 241, 16, API_RESOURCE_DIALOG},
     {"USER", "GetDialogBaseUnits", 243, 0, API_DIALOG_BASE_UNITS},
     {"USER", "EqualRect", 244, 8, API_RECT_OPERATION},
+    {"USER", "GetMenuState", 250, 6, API_SYSTEM_MENU},
     {"USER", "MapWindowPoints", 258, 10, API_MAP_WINDOW_POINTS},
     {"USER", "GetWindow", 262, 4, API_RESOURCE_DIALOG},
+    {"USER", "GetMenuItemCount", 263, 2, API_SYSTEM_MENU},
+    {"USER", "GetMenuItemID", 264, 4, API_SYSTEM_MENU},
     {"USER", "ShowScrollBar", 267, 6, API_SCROLL_BAR},
     {"USER", "GlobalAddAtom", 268, 4, API_GLOBAL_ATOM},
     {"USER", "GlobalDeleteAtom", 269, 2, API_GLOBAL_ATOM},
@@ -295,9 +326,13 @@ static const win16_api_entry known_apis[] = {
     {"USER", "CallNextHookEx", 293, 12, API_CALL_NEXT_HOOK},
     {"USER", "GetWindowPlacement", 370, 6, API_RESOURCE_DIALOG},
     {"USER", "GetClassInfo", 404, 10, API_WINDOW_CLASS},
+    {"USER", "InsertMenu", 410, 12, API_SYSTEM_MENU},
     {"USER", "AppendMenu", 411, 10, API_SYSTEM_MENU},
     {"USER", "RemoveMenu", 412, 6, API_SYSTEM_MENU},
+    {"USER", "DeleteMenu", 413, 6, API_SYSTEM_MENU},
     {"USER", "ModifyMenu", 414, 12, API_SYSTEM_MENU},
+    {"USER", "CreatePopupMenu", 415, 0, API_SYSTEM_MENU},
+    {"USER", "TrackPopupMenu", 416, 16, API_SYSTEM_MENU},
     {"USER", "_wsprintf", 420, 0, API_WVSPRINTF},
     {"USER", "wvsprintf", 421, 12, API_WVSPRINTF},
     {"USER", "CreateWindowEx", 452, 34, API_WINDOW_CLASS},
@@ -372,20 +407,33 @@ static const win16_api_entry known_apis[] = {
     {"GDI", "SetViewportExt", 14, 6, API_GDI_DC},
     {"GDI", "LineTo", 19, 6, API_GDI_DC},
     {"GDI", "MoveTo", 20, 6, API_GDI_DC},
+    {"GDI", "ExcludeClipRect", 21, 10, API_GDI_DC},
+    {"GDI", "IntersectClipRect", 22, 10, API_GDI_DC},
+    {"GDI", "Arc", 23, 18, API_GDI_DC},
+    {"GDI", "Ellipse", 24, 10, API_GDI_DC},
+    {"GDI", "Pie", 26, 18, API_GDI_DC},
     {"GDI", "Rectangle", 27, 10, API_GDI_DC},
+    {"GDI", "RoundRect", 28, 14, API_GDI_DC},
     {"GDI", "SaveDC", 30, 2, API_GDI_DC},
+    {"GDI", "SetPixel", 31, 10, API_GDI_DC},
     {"GDI", "TextOut", 33, 12, API_GDI_DC},
     {"GDI", "BitBlt", 34, 20, API_GDI_DC},
+    {"GDI", "Polygon", 36, 8, API_GDI_DC},
+    {"GDI", "Polyline", 37, 8, API_GDI_DC},
+    {"GDI", "Escape", 38, 14, API_GDI_DC},
     {"GDI", "RestoreDC", 39, 4, API_GDI_DC},
     {"GDI", "SelectClipRgn", 44, 4, API_GDI_DC},
     {"GDI", "SelectObject", 45, 4, API_GDI_DC},
+    {"GDI", "CombineRgn", 47, 8, API_GDI_DC},
     {"GDI", "CreateBitmap", 48, 12, API_GDI_DC},
     {"GDI", "CreateBrushIndirect", 50, 4, API_CREATE_BRUSH_INDIRECT},
     {"GDI", "CreateCompatibleBitmap", 51, 6, API_GDI_DC},
     {"GDI", "CreateCompatibleDC", 52, 2, API_GDI_DC},
     {"GDI", "CreateDC", 53, 16, API_GDI_DC},
+    {"GDI", "CreateEllipticRgn", 54, 8, API_GDI_DC},
     {"GDI", "CreateFont", 56, 30, API_GDI_DC},
     {"GDI", "CreateFontIndirect", 57, 4, API_GDI_DC},
+    {"GDI", "CreateHatchBrush", 58, 6, API_CREATE_HATCH_BRUSH},
     {"GDI", "CreatePen", 61, 8, API_GDI_DC},
     {"GDI", "CreateRectRgn", 64, 8, API_GDI_DC},
     {"GDI", "CreateSolidBrush", 66, 4, API_CREATE_SOLID_BRUSH},
@@ -393,9 +441,11 @@ static const win16_api_entry known_apis[] = {
     {"GDI", "DeleteDC", 68, 2, API_GDI_DC},
     {"GDI", "DeleteObject", 69, 2, API_DELETE_OBJECT},
     {"GDI", "EnumFonts", 70, 14, API_ENUM_FONT_FAMILIES},
+    {"GDI", "GetClipBox", 77, 6, API_GDI_DC},
     {"GDI", "GetDeviceCaps", 80, 4, API_GDI_DC},
     {"GDI", "GetMapMode", 81, 2, API_GDI_DC},
     {"GDI", "GetObject", 82, 8, API_GDI_DC},
+    {"GDI", "GetPixel", 83, 6, API_GDI_DC},
     {"GDI", "GetStockObject", 87, 2, API_STOCK_OBJECT},
     {"GDI", "GetTextExtent", 91, 8, API_GDI_DC},
     {"GDI", "GetTextMetrics", 93, 6, API_GDI_DC},
@@ -404,8 +454,13 @@ static const win16_api_entry known_apis[] = {
     {"GDI", "GetWindowExt", 96, 2, API_GDI_DC},
     {"GDI", "GetWindowOrg", 97, 2, API_GDI_DC},
     {"GDI", "LPtoDP", 99, 8, API_GDI_DC},
+    {"GDI", "CreateMetaFile", 125, 4, API_GDI_DC},
+    {"GDI", "CloseMetaFile", 126, 2, API_GDI_DC},
+    {"GDI", "DeleteMetaFile", 127, 2, API_GDI_DC},
     {"GDI", "MulDiv", 128, 6, API_MUL_DIV},
+    {"GDI", "GetMetaFileBits", 159, 2, API_GDI_DC},
     {"GDI", "EnumFontFamilies", 330, 14, API_ENUM_FONT_FAMILIES},
+    {"GDI", "GetCharWidth", 350, 10, API_GDI_DC},
     {"GDI", "ExtTextOut", 351, 22, API_GDI_DC},
     {"GDI", "CreatePalette", 360, 4, API_GDI_DC},
     {"GDI", "GDISelectPalette", 361, 6, API_GDI_DC},
@@ -470,6 +525,7 @@ static const win16_api_entry known_apis[] = {
     {"GDI", "StretchBlt", 35, 24, API_GDI_DC},
     {"GDI", "GetBitmapBits", 74, 10, API_GDI_DC},
     {"GDI", "SetBitmapBits", 106, 10, API_GDI_DC},
+    {"GDI", "UnrealizeObject", 150, 2, API_GDI_DC},
     {"GDI", "GetNearestColor", 154, 6, API_GDI_DC},
     {"GDI", "SetPaletteEntries", 364, 10, API_GDI_DC},
     {"GDI", "AnimatePalette", 367, 10, API_GDI_DC},
@@ -792,7 +848,7 @@ void xxemul_win16_destroy(xxemul_win16 *process)
     win16_hooks_destroy(process);
     win16_find_destroy(process);
     win16_clear_window_properties(process);
-    win16_release_system_menus(process, 0u);
+    win16_release_menus(process, 0u);
     win16_release_accelerators(process, 0u);
     win16_release_scrollbars(process, 0u);
     win16_resource_dialog_destroy(process);
@@ -1451,6 +1507,17 @@ static uint16_t close_file(xxemul_win16 *process, uint16_t handle)
     return xx_io_close(file) == 0 ? 0u : UINT16_MAX;
 }
 
+xx_io_device *win16_create_output(xxemul_win16 *process, uint32_t name)
+{
+    uint16_t error;
+    if (!guest_string(process, name, NULL)) return NULL;
+    uint16_t handle = open_file(process, name, 0u, 1, &error);
+    if (handle == UINT16_MAX) return NULL;
+    xx_io_device *file = process->files[handle];
+    process->files[handle] = NULL;
+    return file;
+}
+
 static xxemul_status legacy_open_file(xxemul_win16 *process, const uint8_t *args, uint32_t *value)
 {
     enum { PATH_LENGTH = 128, OFSTRUCT_PATH = 8, OFSTRUCT_SIZE = OFSTRUCT_PATH + PATH_LENGTH,
@@ -1893,9 +1960,13 @@ void win16_clear_window_state_for(xxemul_win16 *process, uint16_t handle)
 {
     win16_discard_window_timers(process, handle);
     if (process->window_active == handle) process->window_active = 0u;
+    if (process->flash_window == handle) process->flash_window = 0u;
+    if (process->caret.window == handle) process->caret.window = 0u;
+    if (process->clipboard_owner == handle) process->clipboard_owner = 0u;
+    if (process->clipboard_window == handle) process->clipboard_open = 0u;
     if (process->window_focus == handle) process->window_focus = 0u;
     if (process->window_capture == handle) process->window_capture = 0u;
-    win16_release_system_menus(process, handle);
+    win16_release_menus(process, handle);
     win16_release_scrollbars(process, handle);
     win16_gdi_discard_window(process, handle);
     struct win16_property **link = &process->window_properties;
@@ -2963,8 +3034,6 @@ static xxemul_status create_dialog(xxemul_win16 *process, const uint8_t *args, u
     return XXEMUL_STATUS_OK;
 }
 
-enum { WIN16_MODULE_ICON_BASE = 0x0200, WIN16_SYSTEM_ICON_BASE = 0x0220, WIN16_SYSTEM_ICON_FIRST_ID = 32512 };
-
 static uint16_t load_icon(xxemul_win16 *process, uint16_t handle, uint32_t name)
 {
     if (!handle && name >= WIN16_SYSTEM_ICON_FIRST_ID) {
@@ -2986,6 +3055,7 @@ static uint16_t load_icon(xxemul_win16 *process, uint16_t handle, uint32_t name)
     for (unsigned i = 0; i < sizeof(process->module_icons) / sizeof(process->module_icons[0]); ++i) {
         if (!process->module_icons[i].resource || process->module_icons[i].resource == bytes) {
             process->module_icons[i].resource = bytes;
+            process->module_icons[i].length = length;
             if (process->module_icons[i].references != UINT32_MAX) ++process->module_icons[i].references;
             return (uint16_t)(WIN16_MODULE_ICON_BASE + i);
         }
@@ -3554,7 +3624,65 @@ static xxemul_status system_api(xxemul_win16 *process, const win16_api_entry *ap
             process->cursor_count = (int16_t)(process->cursor_count + (win16_u16(args) ? 1 : -1));
             *value = (uint16_t)process->cursor_count;
             break;
-        case 137u: case 138u: *value = 1u; break; /* OpenClipboard, CloseClipboard */
+        case 105u: { /* FlashWindow */
+            uint16_t window = win16_u16(args + 2u);
+            if (!window || (window != process->window_handle && !win16_resource_window_exists(process, window))) break;
+            int active = window == (process->window_active ? process->window_active : process->window_handle);
+            *value = active != (process->flash_window == window);
+            process->flash_window = win16_u16(args) && process->flash_window != window ? window : 0u;
+            break;
+        }
+        case 137u: { /* OpenClipboard */
+            uint16_t window = win16_u16(args);
+            if (process->clipboard_open ||
+                (window && window != process->window_handle && !win16_resource_window_exists(process, window))) break;
+            process->clipboard_window = window;
+            process->clipboard_open = 1u;
+            *value = 1u;
+            break;
+        }
+        case 138u: /* CloseClipboard */
+            *value = process->clipboard_open;
+            process->clipboard_open = 0u;
+            break;
+        case 139u: /* EmptyClipboard transfers ownership to the opener. */
+            if (process->clipboard_open) {
+                process->clipboard_owner = process->clipboard_window;
+                *value = 1u;
+            }
+            break;
+        case 140u: *value = process->clipboard_owner; break;
+        case 163u: { /* CreateCaret initially hides the new caret. */
+            uint16_t window = win16_u16(args + 6u);
+            if (!window || (window != process->window_handle && !win16_resource_window_exists(process, window))) break;
+            process->caret.window = window;
+            process->caret.bitmap = win16_u16(args + 4u);
+            process->caret.width = win16_u16(args + 2u) ? win16_u16(args + 2u) : 1u;
+            process->caret.height = win16_u16(args) ? win16_u16(args) : 1u;
+            process->caret.x = process->caret.y = 0;
+            process->caret.hidden = 1u;
+            break;
+        }
+        case 164u: process->caret.window = 0u; break;
+        case 165u:
+            if (process->caret.window) {
+                process->caret.x = (int16_t)win16_u16(args + 2u);
+                process->caret.y = (int16_t)win16_u16(args);
+            }
+            break;
+        case 166u: case 167u:
+            if (process->caret.window && (!win16_u16(args) || process->caret.window == win16_u16(args))) {
+                if (api->ordinal == 166u && process->caret.hidden < UINT16_MAX) ++process->caret.hidden;
+                if (api->ordinal == 167u && process->caret.hidden) --process->caret.hidden;
+            }
+            break;
+        case 183u: {
+            uint8_t *point = pointer_at(process, win16_u32(args), 4u, 1);
+            if (!point) return XXEMUL_STATUS_ADDRESS_FAULT;
+            win16_put16(point, process->caret.window ? (uint16_t)process->caret.x : 0u);
+            win16_put16(point + 2u, process->caret.window ? (uint16_t)process->caret.y : 0u);
+            break;
+        }
         default: break;
     }
     return XXEMUL_STATUS_OK;
@@ -3605,6 +3733,37 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
             break;
         }
         case API_INIT_APP: result = win16_u16(args) == instance ? 1u : 0u; break;
+        case API_CATCH: case API_THROW: {
+            /* The nine words of a Win16 CATCHBUF are guest values. Save
+             * the continuation after the Pascal callee pops its argument. */
+            xxemul_x86_state *state = &process->cpu->x86;
+            const unsigned regs[] = {XXEMUL_X86_RBP, XXEMUL_X86_RSI, XXEMUL_X86_RDI, XXEMUL_X86_RBX};
+            int saving = api->api == API_CATCH;
+            uint8_t *buf = pointer_at(process, win16_u32(args + (saving ? 0u : 2u)), 18u, saving);
+            if (!buf) return XXEMUL_STATUS_ADDRESS_FAULT;
+            if (saving) {
+                memmove(buf, frame, 4u);
+                win16_put16(buf + 4u, (uint16_t)(state->gpr[XXEMUL_X86_RSP] + 8u));
+                win16_put16(buf + 6u, state->segment[XXEMUL_X86_SS]);
+                win16_put16(buf + 8u, state->segment[XXEMUL_X86_DS]);
+                for (unsigned i = 0; i < 4u; ++i) win16_put16(buf + 10u + 2u * i, (uint16_t)state->gpr[regs[i]]);
+                result = 0u;
+                break;
+            }
+            if (!win16_guest_code(process, win16_u32(buf)) ||
+                !win16_load_register(process, XXEMUL_X86_SS, win16_u16(buf + 6u)) ||
+                !win16_load_register(process, XXEMUL_X86_DS, win16_u16(buf + 8u)) ||
+                !win16_load_register(process, XXEMUL_X86_CS, win16_u16(buf + 2u))) return XXEMUL_STATUS_ADDRESS_FAULT;
+            for (unsigned i = 0; i < 4u; ++i) set_register(process, regs[i], win16_u16(buf + 10u + 2u * i));
+            state->ip = win16_u16(buf);
+            set_register(process, XXEMUL_X86_RSP, win16_u16(buf + 4u));
+            set_register(process, XXEMUL_X86_RAX, win16_u16(args));
+            return XXEMUL_STATUS_OK;
+        }
+        case API_YIELD:
+            /* Switch tasks after the far return, at the same boundary as PeekMessage. */
+            result = (uint16_t)process->cpu->x86.gpr[XXEMUL_X86_RAX];
+            break;
         case API_WAIT_EVENT:
             if (!process->initial_event) {
                 snprintf(process->error, sizeof(process->error), "Win16 WaitEvent requires a task event source");
@@ -3825,6 +3984,18 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
             if (status != XXEMUL_STATUS_OK) return status;
             break;
         }
+        case API_USER_TEXT: {
+            int callback = 0;
+            xxemul_status status = win16_user_text(process, api->ordinal, args, &result, &callback);
+            if (status != XXEMUL_STATUS_OK || callback) return status;
+            large = api->ordinal == 196u;
+            break;
+        }
+        case API_USER_DRAW: {
+            xxemul_status status = win16_user_draw(process, api->ordinal, args, &result);
+            if (status != XXEMUL_STATUS_OK) return status;
+            break;
+        }
         case API_FILL_RECT: case API_DRAW_FOCUS_RECT: {
             int focus = api->api == API_DRAW_FOCUS_RECT;
             const uint8_t *rect_args = focus ? args : args + 2u;
@@ -3833,31 +4004,50 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
             if (status != XXEMUL_STATUS_OK) return status;
             break;
         }
+        case API_BRING_TO_TOP:
+            result = win16_bring_to_top(process, win16_u16(args));
+            break;
         case API_MOVE_WINDOW: case API_SET_WINDOW_POS: {
+            uint32_t ignored = 0u;
+            if (win16_finish_window_call(process, &ignored)) {
+                result = 1u;
+                break;
+            }
             uint16_t handle = win16_u16(args + (api->api == API_MOVE_WINDOW ? 10u : 12u));
             /* MoveWindow without a repaint is SWP_NOREDRAW. */
             uint16_t flags = api->api == API_SET_WINDOW_POS ? win16_u16(args) : win16_u16(args) ? 0u : 8u;
+            int32_t before[4], after[4];
+            int notify = !(flags & 1u) && win16_window_has_procedure(process, handle) &&
+                         win16_resource_window_rect(process, handle, 0, before);
             if (!process->window_handle || handle != process->window_handle) {
                 result = win16_resource_window_move(process, handle, flags, (int16_t)win16_u16(args + 8u),
                     (int16_t)win16_u16(args + 6u), (int16_t)win16_u16(args + 4u), (int16_t)win16_u16(args + 2u));
-                break;
+            } else {
+                int repaint = (!(flags & 1u) && (process->window_width != (int16_t)win16_u16(args + 4u) ||
+                                                 process->window_height != (int16_t)win16_u16(args + 2u))) ||
+                              ((flags & 0x0040u) && !process->window_visible);
+                if (!(flags & 1u)) {
+                    process->window_width = (int16_t)win16_u16(args + 4u);
+                    process->window_height = (int16_t)win16_u16(args + 2u);
+                }
+                if (!(flags & 2u)) {
+                    process->window_x = (int16_t)win16_u16(args + 8u);
+                    process->window_y = (int16_t)win16_u16(args + 6u);
+                }
+                if (flags & 0x0040u) process->window_style |= WIN16_WS_VISIBLE;
+                if (flags & 0x0080u) process->window_style &= ~(uint32_t)WIN16_WS_VISIBLE;
+                if (flags & 0x00c0u) process->window_visible = (process->window_style & WIN16_WS_VISIBLE) != 0u;
+                if (repaint && !(flags & 8u)) (void)win16_invalidate_rect(process, handle, 0u, 1);
+                result = 1u;
             }
-            int repaint = (!(flags & 1u) && (process->window_width != (int16_t)win16_u16(args + 4u) ||
-                                             process->window_height != (int16_t)win16_u16(args + 2u))) ||
-                          ((flags & 0x0040u) && !process->window_visible);
-            if (!(flags & 1u)) {
-                process->window_width = (int16_t)win16_u16(args + 4u);
-                process->window_height = (int16_t)win16_u16(args + 2u);
+            /* A child console computes its rows and columns in WM_SIZE before the first WM_PAINT. */
+            if (result && notify && win16_resource_window_rect(process, handle, 0, after) &&
+                (before[2] != after[2] || before[3] != after[3])) {
+                int callback = 0;
+                uint32_t size = (uint32_t)(uint16_t)after[3] << 16u | (uint16_t)after[2];
+                xxemul_status status = win16_dispatch_message(process, handle, 5u, 0u, size, &ignored, &callback);
+                if (status != XXEMUL_STATUS_OK || callback) return status;
             }
-            if (!(flags & 2u)) {
-                process->window_x = (int16_t)win16_u16(args + 8u);
-                process->window_y = (int16_t)win16_u16(args + 6u);
-            }
-            if (flags & 0x0040u) process->window_style |= WIN16_WS_VISIBLE;
-            if (flags & 0x0080u) process->window_style &= ~(uint32_t)WIN16_WS_VISIBLE;
-            if (flags & 0x00c0u) process->window_visible = (process->window_style & WIN16_WS_VISIBLE) != 0u;
-            if (repaint && !(flags & 8u)) (void)win16_invalidate_rect(process, handle, 0u, 1);
-            result = 1u;
             break;
         }
         case API_SYSTEM_METRICS: result = screen_metric(win16_u16(args)); break;
@@ -3865,12 +4055,21 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
         case API_SYSTEM_COLOR: result = system_color(win16_u16(args)); large = 1; break;
         case API_DESKTOP_WINDOW: result = 0x0101u; break;
         case API_SET_WINDOWS_HOOK:
+            if (api->ordinal == 121u) {
+                /* As with SetWindowsHookEx, dispatch only in this guest task. */
+                result = win16_set_windows_hook(process, (int16_t)win16_u16(args + 4u), win16_u32(args),
+                                                instance, win16_task_handle(process));
+                large = 1;
+                break;
+            }
             result = win16_set_windows_hook(process, (int16_t)win16_u16(args + 8u), win16_u32(args + 4u),
                                            win16_u16(args + 2u), win16_u16(args));
             large = 1;
             break;
         case API_UNHOOK_WINDOWS_HOOK:
-            result = win16_unhook_windows_hook(process, win16_u32(args));
+            result = api->ordinal == 234u ?
+                win16_remove_hook_proc(process, (int16_t)win16_u16(args + 4u), win16_u32(args)) :
+                win16_unhook_windows_hook(process, win16_u32(args));
             break;
         case API_CALL_NEXT_HOOK: {
             int callback = 0;
@@ -3990,7 +4189,8 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
             if (status != XXEMUL_STATUS_OK) return status;
             unsigned ordinal = api->ordinal;
             large = ordinal == 1u || ordinal == 9u || (ordinal >= 11u && ordinal <= 14u) ||
-                    ordinal == 20u || ordinal == 74u || ordinal == 91u || ordinal == 106u || ordinal == 154u || (ordinal >= 94u && ordinal <= 97u);
+                    ordinal == 20u || ordinal == 31u || ordinal == 74u || ordinal == 83u || ordinal == 91u ||
+                    ordinal == 106u || ordinal == 154u || (ordinal >= 94u && ordinal <= 97u);
             break;
         }
         case API_WING: {
@@ -4028,6 +4228,12 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
             break;
         }
         case API_CREATE_SOLID_BRUSH: result = create_brush(process, win16_u32(args), 0); break;
+        case API_CREATE_HATCH_BRUSH:
+            if (win16_u16(args + 4u) <= 5u) {
+                result = create_brush(process, win16_u32(args), 0);
+                if (result) process->brush_hatches[result - WIN16_SOLID_BRUSH_FIRST] = (uint8_t)(1u + win16_u16(args + 4u));
+            }
+            break;
         case API_CREATE_BRUSH_INDIRECT: {
             enum { BS_SOLID = 0, BS_NULL = 1, LOGBRUSH_SIZE = 8 };
             const uint8_t *brush = pointer_at(process, win16_u32(args), LOGBRUSH_SIZE, 0);
@@ -4047,6 +4253,7 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
                     process->solid_brushes_in_use &= (uint16_t)~mask;
                     process->hollow_brushes &= (uint16_t)~mask;
                     process->solid_brush_colors[index] = 0u;
+                    process->brush_hatches[index] = 0u;
                     result = 1u;
                 }
             } else if (handle >= WIN16_STOCK_OBJECT_FIRST && handle <= WIN16_STOCK_OBJECT_FIRST + 16u &&
@@ -4695,10 +4902,13 @@ static xxemul_status invoke_api(xxemul_win16 *process, const win16_api_entry *ap
             result = win16_comm_api(process, api, args, &large);
             break;
     }
-    const int yield_to_child = process->child_schedule == WIN16_PARENT_RUNNING && api->api == API_PEEK_MESSAGE &&
-                               !(win16_u16(args) & WIN16_PM_NOYIELD);
+    const int yield_to_child = process->child_schedule == WIN16_PARENT_RUNNING &&
+        (api->api == API_YIELD || (api->api == API_PEEK_MESSAGE && !(win16_u16(args) & WIN16_PM_NOYIELD)));
     xxemul_status status = api_return(process, frame, api->bytes, result, large, init);
-    if (yield_to_child && status == XXEMUL_STATUS_OK) process->child_schedule = WIN16_CHILD_RUNNING;
+    if (status == XXEMUL_STATUS_OK) {
+        if (yield_to_child) process->child_schedule = WIN16_CHILD_RUNNING;
+        else if (api->api == API_YIELD && process->parent_task) process->parent_task->child_schedule = WIN16_PARENT_RUNNING;
+    }
     return status;
 }
 
@@ -4755,6 +4965,13 @@ int xxemul_win16_try_step(xxemul_win16 *process, xxemul_status *status)
         if (offset == WIN16_WINDOW_CALL_GATE) { *status = win16_window_call_return(process); return 1; }
         if (offset == WIN16_LIBRARY_INIT_GATE) { *status = win16_library_finish_initialization(process); return 1; }
         if (offset == WIN16_HOOK_RETURN_GATE) { *status = win16_hook_return(process); return 1; }
+        if (offset == WIN16_GRAY_RETURN_GATE) {
+            const uint8_t *frame = stack_frame(process, 26u);
+            uint32_t result = 0;
+            *status = frame ? win16_gray_return(process, frame + 4u, &result) : XXEMUL_STATUS_ADDRESS_FAULT;
+            if (*status == XXEMUL_STATUS_OK) *status = api_return(process, frame, 22u, result, 0, 0);
+            return 1;
+        }
         if (offset == WIN16_FONT_ENUM_GATE) {
             *status = win16_enum_font_return(process);
             if (*status == XXEMUL_STATUS_OK) {

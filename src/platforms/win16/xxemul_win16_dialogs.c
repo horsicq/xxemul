@@ -163,6 +163,7 @@ struct win16_resource_dialog {
     xxemul_win16_dialog_control *controls;
     char (*control_class_names)[sizeof(((win16_dialog_control *)0)->class_name)];
     struct win16_listbox *listboxes;
+    int16_t scroll_x, scroll_y;
     uint16_t text_limits[255], check_states[255];
     uint32_t control_procedures[255], control_styles[255];
 };
@@ -578,6 +579,7 @@ static xxemul_status create_window(xxemul_win16 *process, uint16_t api, const ui
         window->next = process->child_windows;
         process->child_windows = window;
     }
+    if (!(style & UINT32_C(0x40000000))) win16_attach_menu(process, new_creation->handle, win16_u16(args + 6u));
     new_creation->previous = creation;
     new_creation->api_ip = (uint16_t)state->ip;
     new_creation->api_sp = sp;
@@ -712,7 +714,7 @@ xxemul_status win16_show_window(xxemul_win16 *process, uint16_t handle, uint16_t
 static uint16_t get_window(const xxemul_win16 *process, uint16_t handle, uint16_t command);
 
 /* The callback takes (HWND, LPARAM) and returns zero to stop. Each window is one nested guest call. */
-static xxemul_status enum_task_windows(xxemul_win16 *process, const uint8_t *args, uint32_t *value, int *callback)
+static xxemul_status enum_task_windows(xxemul_win16 *process, uint16_t task, const uint8_t *args, uint32_t *value, int *callback)
 {
     xxemul_x86_state *state = &process->cpu->x86;
     uint16_t sp = (uint16_t)state->gpr[XXEMUL_X86_RSP];
@@ -728,7 +730,6 @@ static xxemul_status enum_task_windows(xxemul_win16 *process, const uint8_t *arg
             return XXEMUL_STATUS_OK;
         }
     } else {
-        uint16_t task = win16_u16(args + 8u);
         *value = 1u;
         window = !task || task == win16_task_handle(process) ? get_window(process, DESKTOP_WINDOW, GW_CHILD) : 0u;
         if (!window) return XXEMUL_STATUS_OK;
@@ -901,7 +902,8 @@ xxemul_status win16_window_api(xxemul_win16 *process, uint16_t ordinal, const ui
         *value = get_window(process, parent ? parent : DESKTOP_WINDOW, GW_CHILD);
         return XXEMUL_STATUS_OK;
     }
-    if (ordinal == ENUM_TASK_WINDOWS) return enum_task_windows(process, args, value, callback);
+    if (ordinal == ENUM_TASK_WINDOWS || ordinal == 54u)
+        return enum_task_windows(process, ordinal == ENUM_TASK_WINDOWS ? win16_u16(args + 8u) : 0u, args, value, callback);
     if (ordinal == CREATE_WINDOW || ordinal == CREATE_WINDOW_EX) return create_window(process, ordinal, args, value, callback);
     if (ordinal == FIND_WINDOW) return find_window(process, args, value);
     if (ordinal == CALL_WINDOW_PROC)
@@ -1033,7 +1035,7 @@ xxemul_status win16_scroll_api(xxemul_win16 *process, uint16_t ordinal, const ui
 {
     enum { SB_HORZ = 0, SB_VERT = 1, SB_CTL = 2, SB_BOTH = 3, SHOW_SCROLL_BAR = 267, SCROLLBAR_CLASS = 0x84 };
     const int range = ordinal == 64u;
-    const unsigned window_offset = ordinal == SHOW_SCROLL_BAR ? 4u : range ? 8u : 6u;
+    const unsigned window_offset = ordinal == 63u ? 2u : ordinal == SHOW_SCROLL_BAR ? 4u : range ? 8u : 6u;
     const uint16_t window = win16_u16(args + window_offset);
     const uint16_t bar = win16_u16(args + window_offset - 2u);
     *result = 0u;
@@ -1069,6 +1071,10 @@ xxemul_status win16_scroll_api(xxemul_win16 *process, uint16_t ordinal, const ui
     }
     struct win16_scrollbar *state = process->scrollbars;
     while (state && (state->window != window || state->bar != bar)) state = state->next;
+    if (ordinal == 63u) {
+        *result = state ? (uint16_t)state->position : 0u;
+        return XXEMUL_STATUS_OK;
+    }
     if (!state) {
         state = malloc(sizeof(*state));
         if (!state) return XXEMUL_STATUS_OUT_OF_MEMORY;
@@ -1310,14 +1316,14 @@ static int local_window_geometry(const xxemul_win16 *process, uint16_t handle, s
 {
     if (handle == process->window_handle) {
         *geometry = (struct win16_geometry){process->window_order, process->window_x, process->window_y,
-            process->window_width, process->window_height, win16_window_caption_height(process->window_style), 0u};
+            process->window_width, process->window_height, win16_window_caption_height(process->window_style) + win16_menu_height(process, handle), 0u};
         return 1;
     }
     const struct win16_child_window *child = child_window(process, handle);
     if (child) {
         uint16_t parent = child->style & UINT32_C(0x40000000) ? child->parent : 0u;
         *geometry = (struct win16_geometry){child->order, child->x, child->y, child->width,
-            child->height, win16_window_caption_height(child->style), parent};
+            child->height, win16_window_caption_height(child->style) + win16_menu_height(process, handle), parent};
         return 1;
     }
     const struct win16_resource_dialog *dialog = dialog_by_handle(process, handle);
@@ -1330,7 +1336,7 @@ static int local_window_geometry(const xxemul_win16 *process, uint16_t handle, s
     dialog = control_by_handle(process, handle, &index);
     if (!dialog) return 0;
     const xxemul_win16_dialog_control *item = &dialog->controls[index];
-    *geometry = (struct win16_geometry){dialog->order + index + 1u, 2 * item->x, 2 * item->y,
+    *geometry = (struct win16_geometry){dialog->order + index + 1u, 2 * item->x + dialog->scroll_x, 2 * item->y + dialog->scroll_y,
         2 * item->width, 2 * item->height, 0, dialog->handle};
     return 1;
 }
@@ -1407,6 +1413,45 @@ static xxemul_status get_window_placement(xxemul_win16 *process, uint16_t handle
     win16_put16(placement + 20u, (uint16_t)(geometry.y + geometry.height));
     *value = 1u;
     return XXEMUL_STATUS_OK;
+}
+
+int win16_bring_to_top(xxemul_win16 *process, uint16_t handle)
+{
+    if (!handle) return 0;
+    struct win16_child_window *window = child_window(process, handle);
+    struct win16_resource_dialog *dialog = dialog_by_handle(process, handle);
+    if (handle == process->window_handle) process->window_order = win16_next_window_order(process);
+    else if (window) window->order = win16_next_window_order(process);
+    else if (dialog) dialog->order = win16_next_window_order(process);
+    else return 0;
+    struct win16_geometry geometry;
+    for (unsigned depth = 0; depth < WINDOW_ANCESTOR_LIMIT && local_window_geometry(process, handle, &geometry); ++depth) {
+        if (!geometry.parent || geometry.parent == DESKTOP_WINDOW) {
+            process->window_active = handle;
+            break;
+        }
+        handle = geometry.parent;
+    }
+    return 1;
+}
+
+void win16_scroll_children(xxemul_win16 *process, uint16_t window, int16_t dx, int16_t dy)
+{
+    for (struct win16_child_window *child = process->child_windows; child; child = child->next) {
+        if (child->parent != window || !(child->style & UINT32_C(0x40000000))) continue;
+        child->x = (int16_t)(child->x + dx);
+        child->y = (int16_t)(child->y + dy);
+    }
+    for (struct win16_resource_dialog *d = process->resource_dialog; d; d = d->previous) {
+        if (d->child && d->owner == window) {
+            d->x = (int16_t)(d->x + dx);
+            d->y = (int16_t)(d->y + dy);
+        }
+        if (d->handle == window) {
+            d->scroll_x = (int16_t)(d->scroll_x + dx);
+            d->scroll_y = (int16_t)(d->scroll_y + dy);
+        }
+    }
 }
 
 int win16_resource_window_move(xxemul_win16 *process, uint16_t handle, uint16_t flags,

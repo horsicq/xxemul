@@ -43,6 +43,12 @@ static MIPS_FAST_ATTRIBUTES uint64_t MIPS_FAST_LOOP(xxemul *e, uint64_t limit
     cache = xxemul_risc_blocks(e, sizeof(*cache));
     if (!cache) return 0u;
     generation = mips_fast_generation(cache);
+#if MIPS_FAST_FLOAT
+    /* CFC1 and CTC1 end the fast run. No guest can observe the pending
+     * arithmetic flags before control returns to the stepper. */
+    fenv_t saved;
+    mips_fp_begin(e, &saved);
+#endif
 
     while (done < limit) {
         const mips_fast_reg block_pc = pc;
@@ -479,6 +485,9 @@ static MIPS_FAST_ATTRIBUTES uint64_t MIPS_FAST_LOOP(xxemul *e, uint64_t limit
             goto execute_block;
         }
     }
+#if MIPS_FAST_FLOAT
+    mips_fp_end(e, &saved);
+#endif
     if (done) {
         if (stored_any) {
             e->mips_reservation_valid = 0;

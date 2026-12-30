@@ -33,7 +33,7 @@ static uint64_t netbsd_stat(xxemul_linux_process *process, uint64_t address, uin
     linux_put_value(process, data, 0, 1, 8);
     linux_put_value(process, data, 8, mode, 4);
     linux_put_value(process, data, wide ? 16 : 12, inode, 8);
-    linux_put_value(process, data, wide ? 24 : 20, 1, 4);
+    linux_put_value(process, data, wide ? 24 : 20, bsd_link_count(process, inode), 4);
     linux_put_value(process, data, wide ? 28 : 24, 1000, 4);
     linux_put_value(process, data, wide ? 32 : 28, 1000, 4);
     linux_put_value(process, data, wide ? 112 : 88, size, 8);
@@ -426,7 +426,9 @@ static int netbsd_file_ready(xxemul_linux_process *process, int fd, int writing)
     uint64_t data;
     if (file == NULL && !writing && linux_stdio(process, fd) == 0 && BSD_AT_TERMINAL(process)) return bsd_typed(process);
     if (file == NULL) return linux_stdio(process, fd) >= 0; /* reading the console waits for the keys itself */
-    if (file->kqueue) return !writing && freebsd_kq_ready(process, process->fd_table[fd]);
+    if (BSD_LOCAL_FILE(file)) return (bsd_local_ready(process, file) & (writing ? 4u : 1u)) != 0;
+    if (file->kind >= TUX_EVENTFD) return (tux_device_ready(process, file) & (writing ? 4u : 1u)) != 0;
+    if (file->kind == BSD_KQUEUE) return !writing && freebsd_kq_ready(process, process->fd_table[fd]);
     if (file->pipe > 1) return bsd_pipe_ready(process, file, writing, &data);
     if (file->pipe && !writing && file->refs <= 1) return 1; /* the end of it */
     if (file->net_sock < 0 && file->comm_port < 0 && !file->pipe) return 1;
@@ -452,6 +454,10 @@ static uint64_t netbsd_wait_files(xxemul_linux_process *process, uint64_t deadli
     }
     for (i = 3; i < (unsigned)LINUX_FILES_END(process) && !others; ++i) others = process->files[i].used && process->files[i].comm_port >= 0;
     if (others) step = soon;
+    if (process->tux) {
+        const uint64_t expiry = tux_next_timer(process, freebsd_now(process));
+        if (expiry < step) step = expiry;
+    }
     self->final_deadline = deadline;
     return freebsd_wait(process, BSD_SLEEP_CHANNEL, deadline < step ? deadline : step, BSD_LATE_RETRY, 1);
 }
@@ -505,6 +511,7 @@ static uint64_t netbsd_poll(xxemul_linux_process *process, uint64_t list, uint64
             else {
                 if ((events & 0x41u) && netbsd_file_ready(process, fd, 0)) found |= events & 0x41u; /* IN, RDNORM */
                 if ((events & 4u) && netbsd_file_ready(process, fd, 1)) found |= 4u;                /* OUT */
+                if (file != NULL && BSD_LOCAL_FILE(file)) found |= bsd_local_ready(process, file) & (0x18u | (events & 0x2000u));
                 if (file != NULL && (file->pipe > 1 ? file->peer < 0 : file->pipe && file->refs <= 1)) found |= 0x10u; /* HUP */
             }
         }
@@ -663,13 +670,13 @@ static uint64_t netbsd_sysctl(xxemul_linux_process *process, const uint64_t *arg
 
 /* ---- files and memory ----------------------------------------------------- */
 
-static uint64_t netbsd_open(xxemul_linux_process *process, uint64_t directory, uint64_t path, uint64_t flags)
+static uint64_t netbsd_open(xxemul_linux_process *process, uint64_t directory, uint64_t path, uint64_t flags, uint64_t mode)
 {
     /* The low bits are FreeBSD's; of the others only DIRECTORY matters. SHLOCK,
      * EXLOCK and ASYNC change nothing: no other program is there. */
     if (flags & ~UINT64_C(0x3efffff)) return linux_error(LINUX_EINVAL);
     const uint64_t terminal = bsd_open_terminal(process, path);
-    const uint64_t fd = terminal ? terminal - 1u : freebsd_open(process, directory, path, (flags & 0xf8fu) | (flags & 0x200000u ? 0x20000u : 0u));
+    const uint64_t fd = terminal ? terminal - 1u : freebsd_open(process, directory, path, (flags & 0xf8fu) | (flags & 0x200000u ? 0x20000u : 0u), mode);
     if (fd < LINUX_MAX_FDS) process->fd_cloexec[fd] = (uint8_t)bsd_cloexec(process, flags);
     return fd;
 }
@@ -719,7 +726,7 @@ static uint64_t netbsd_truncate(xxemul_linux_process *process, int fd, uint64_t 
 {
     linux_file *file = linux_fd(process, fd);
     if (file == NULL || !file->open) return linux_error(LINUX_EBADF);
-    if (!file->writable || file->pipe) return linux_error(LINUX_EINVAL);
+    if (!file->writable || file->pipe || file->kind >= BSD_LOCAL_STREAM) return linux_error(LINUX_EINVAL);
     if (size > LINUX_MAX_FILE) return linux_error(LINUX_EFBIG);
     if (!linux_file_reserve(file, (size_t)size)) return linux_error(LINUX_ENOMEM);
     file->size = (size_t)size;
@@ -814,12 +821,12 @@ typedef struct netbsd_call {
 } netbsd_call;
 
 static const netbsd_call netbsd_calls[] = {
-    {1, 0, "w"}, {2, 0, ""}, {3, 0, "www"}, {4, 0, "www"}, {5, 0, "www"}, {6, 0, "w"}, {10, 10, "w"}, {12, 12, "w"}, {13, 13, "w"}, {15, 15, "ww"}, {16, 16, "www"},
+    {1, 0, "w"}, {2, 0, ""}, {3, 0, "www"}, {4, 0, "www"}, {5, 0, "www"}, {6, 0, "w"}, {9, 9, "ww"}, {10, 10, "w"}, {12, 12, "w"}, {13, 13, "w"}, {15, 15, "ww"}, {16, 16, "www"},
     {17, 0, "w"}, {20, 0, ""}, {24, 24, ""}, {25, 25, ""}, {29, 0, "wwwwww"}, {30, 0, "www"}, {31, 0, "www"}, {32, 0, "www"}, {33, 33, "ww"}, {36, 0, ""},
-    {37, 0, "ww"}, {39, 0, ""}, {41, 41, "w"}, {42, 0, ""}, {43, 43, ""}, {47, 47, ""}, {49, 0, "ww"}, {54, 0, "www"}, {58, 58, "www"}, {59, 0, "www"},
+    {37, 0, "ww"}, {39, 0, ""}, {41, 41, "w"}, {42, 0, ""}, {43, 43, ""}, {47, 47, ""}, {49, 0, "ww"}, {54, 0, "www"}, {57, 57, "ww"}, {58, 58, "www"}, {59, 0, "www"},
     {60, 60, "w"}, {66, 0, ""}, {73, 0, "ww"}, {74, 0, "www"}, {75, 75, "www"}, {79, 0, "ww"}, {81, 0, ""}, {82, 0, "ww"}, {90, 90, "ww"}, {91, 563, "www"}, {92, 0, "www"},
     {95, 95, "w"}, {96, 0, "www"}, {98, 0, "www"}, {100, 0, "ww"}, {104, 0, "www"}, {105, 0, "wwwww"}, {106, 0, "ww"}, {118, 0, "wwwww"}, {120, 120, "www"},
-    {121, 0, "www"}, {123, 123, "www"}, {124, 124, "ww"}, {128, 128, "ww"}, {131, 0, "ww"}, {133, 0, "wwwwww"}, {134, 0, "ww"}, {136, 136, "ww"}, {137, 137, "w"},
+    {121, 0, "www"}, {123, 123, "www"}, {124, 124, "ww"}, {128, 128, "ww"}, {131, 0, "ww"}, {133, 0, "wwwwww"}, {134, 0, "ww"}, {135, 135, "wwww"}, {136, 136, "ww"}, {137, 137, "w"},
     {147, 0, ""}, {165, 0, "ww"}, {166, 0, "wwwwwww"}, {173, 0, "wwwwq"}, {174, 0, "wwwwq"}, {191, 0, "ww"}, {192, 0, "ww"}, {194, 194, "ww"}, {195, 195, "ww"},
     {197, 0, "wwwwwwq"}, {199, 0, "wwqw"}, {200, 0, "wwq"}, {201, 0, "wwq"}, {202, 0, "wwwwww"}, {203, 203, "ww"}, {204, 204, "ww"}, {207, 0, "w"}, {209, 0, "www"},
     {241, 95, "w"}, {242, 0, "w"}, {243, 0, ""}, {247, 0, "ww"}, {251, 0, "w"}, {252, 0, "w"}, {253, 0, "w"}, {254, 0, "ww"}, {255, 0, "w"}, {256, 0, "ww"},
@@ -830,8 +837,8 @@ static const netbsd_call netbsd_calls[] = {
     {348, 0, "wwww"}, {349, 0, "wwww"}, {350, 331, ""}, {354, 95, "w"}, {390, 0, "www"}, {394, 0, "www"}, {411, 0, "wwwww"}, {416, 0, "wwqqw"}, {417, 0, "wwwww"},
     {418, 0, "ww"}, {420, 138, "ww"}, {423, 206, "ww"}, {424, 138, "ww"}, {425, 0, "www"}, {426, 0, "ww"}, {427, 0, "ww"}, {429, 0, "ww"}, {430, 240, "ww"},
     {435, 0, "wwwwww"}, {436, 0, "wwwwww"}, {437, 0, "wwww"}, {439, 0, "ww"}, {440, 0, "ww"}, {441, 0, "ww"}, {445, 0, "ww"}, {449, 0, "wwww"}, {453, 542, "ww"},
-    {454, 90, "ww"}, {455, 0, "w"}, {456, 0, "wwwww"}, {458, 501, "wwww"}, {461, 496, "www"}, {462, 489, "wwww"}, {463, 490, "wwww"}, {464, 491, "wwwww"},
-    {466, 552, "wwww"}, {467, 547, "wwww"}, {468, 0, "wwww"}, {469, 500, "wwww"}, {471, 503, "www"}, {472, 546, "ww"}, {474, 0, "wwwwww"}, {477, 0, "wwww"}, {478, 0, "wwwwww"},
+    {454, 90, "ww"}, {455, 0, "w"}, {456, 0, "wwwww"}, {457, 495, "wwwww"}, {458, 501, "wwww"}, {461, 496, "www"}, {462, 489, "wwww"}, {463, 490, "wwww"}, {464, 491, "wwwww"},
+    {466, 552, "wwww"}, {467, 547, "wwww"}, {468, 0, "wwww"}, {469, 500, "wwww"}, {470, 502, "www"}, {471, 503, "www"}, {472, 546, "ww"}, {474, 0, "wwwwww"}, {477, 0, "wwww"}, {478, 0, "wwwwww"},
     {483, 0, "www"}, {484, 0, "www"}, {485, 0, "www"}, {499, 0, "ww"}, {501, 0, "wwwwww"}, {505, 90, "ww"}};
 
 static uint64_t netbsd_dispatch(xxemul_linux_process *process, uint32_t number)
@@ -884,8 +891,8 @@ static uint64_t netbsd_dispatch(xxemul_linux_process *process, uint32_t number)
             return 0;
         case 3: return bsd_read(process, fd, args[1], args[2], 0);
         case 4: return bsd_write(process, fd, args[1], args[2], 0);
-        case 5: return netbsd_open(process, here, args[0], args[1]);
-        case 468: return netbsd_open(process, args[0], args[1], args[2]);
+        case 5: return netbsd_open(process, here, args[0], args[1], args[2]);
+        case 468: return netbsd_open(process, args[0], args[1], args[2], args[3]);
         case 6: return linux_close(process, fd);
         case 17: return linux_error(LINUX_ENOMEM);        /* brk: the allocator then maps memory */
         case 2: return bsd_fork(process, 0);
@@ -924,11 +931,7 @@ static uint64_t netbsd_dispatch(xxemul_linux_process *process, uint32_t number)
             bsd_socket_begin(process);
             return bsd_socket_wait(process, fd, 0, linux_sys_accept(process, fd, args[1], args[2], args[4] & UINT32_C(0x20000000) ? 0x800u : 0u));
         case 394: return linux_sys_socket(process, args[0], (args[1] & 0xffu) | (args[1] & UINT32_C(0x20000000) ? 0x800u : 0u), args[2]);
-        case 133: return linux_sys_sendto(process, fd, args[1], args[2], args[4], args[5]);
-        case 29:
-            bsd_socket_begin(process);
-            return bsd_socket_wait(process, fd, args[3], linux_sys_recvfrom(process, fd, args[1], args[2], args[4], args[5]));
-        case 134: return linux_sys_shutdown(process, fd, args[1]);
+        case 29: case 133: case 134: return bsd_socket_transfer(process, number, args);
         case 32: return linux_sys_getsockname(process, fd, args[1], args[2], 0);
         case 31: return linux_sys_getsockname(process, fd, args[1], args[2], 1);
         case 105: return linux_sys_setsockopt(process, fd);
@@ -949,7 +952,7 @@ static uint64_t netbsd_dispatch(xxemul_linux_process *process, uint32_t number)
             if (!wide && value < (uint64_t)-(int64_t)4095) cpu->x86.gpr[XXEMUL_X86_RDX] = value >> 32;
             return value;
         case 200:                                         /* truncate */
-            value = netbsd_open(process, here, args[0], 1);
+            value = netbsd_open(process, here, args[0], 1, 0);
             if (value >= (uint64_t)-(int64_t)4095) return value;
             deadline = netbsd_truncate(process, (int)value, args[2]);
             (void)linux_close(process, (int)value);
@@ -1086,6 +1089,7 @@ static uint64_t netbsd_dispatch(xxemul_linux_process *process, uint32_t number)
             call[0] = here;
             call[1] = args[0];
             call[2] = args[1];
+            call[3] = number == 441 ? 0x200u : 0;
             return freebsd_extra(process, 552, call);
         case 440: return freebsd_fstat(process, fd, args[1]);
         case 445: {                                       /* getrusage: nothing is counted */

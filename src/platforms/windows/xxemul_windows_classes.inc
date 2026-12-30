@@ -16,6 +16,7 @@ typedef struct win_gui_stock_class {
 #define WIN_GUI_TAB_ORDINAL 0x101u
 #define WIN_GUI_TREE_ORDINAL 0x102u
 #define WIN_GUI_RICHEDIT_ORDINAL 0x103u
+#define WIN_GUI_MDI_ORDINAL 0x104u
 
 /* Private guest WndProc addresses, outside the modeled USER32 export table. */
 #define WIN_TAB_PROC_A_OFFSET UINT64_C(0x8e20)
@@ -135,7 +136,7 @@ static const win_gui_stock_class *win_gui_stock_class_find(xxemul_windows *proce
 {
     static const win_gui_stock_class classes[] = {
         {"Button", 0x80u}, {"Edit", 0x81u}, {"Static", 0x82u},
-        {"ListBox", 0x83u}, {"ScrollBar", 0x84u}, {"ComboBox", 0x85u},
+        {"ListBox", 0x83u}, {"ScrollBar", 0x84u}, {"ComboBox", 0x85u}, {"MDICLIENT", WIN_GUI_MDI_ORDINAL},
         {"RichEdit", WIN_GUI_RICHEDIT_ORDINAL}, {"msctls_progress32", WIN_GUI_PROGRESS_ORDINAL}, {"SysTabControl32", WIN_GUI_TAB_ORDINAL},
         {"SysTreeView32", WIN_GUI_TREE_ORDINAL}
     };

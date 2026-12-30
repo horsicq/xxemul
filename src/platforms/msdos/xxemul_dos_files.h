@@ -54,6 +54,7 @@ int xxemul_dos_files_return_to_parent(xxemul *emulator, uint8_t code, xxemul_sta
 int xxemul_dos_files_return_resident(xxemul *emulator, uint8_t code, uint16_t paragraphs, xxemul_status *status);
 uint16_t xxemul_dos_files_child_status(xxemul *emulator);
 uint16_t xxemul_dos_files_mcb_head(const xxemul *emulator);
+int xxemul_dos_suspend_dpmi(xxemul *emulator);
 int xxemul_dos_files_child_active(xxemul *emulator);
 
 #endif

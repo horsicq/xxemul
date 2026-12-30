@@ -1,16 +1,16 @@
 /* Copyright (c) 2026 hors<horsicq@gmail.com> */
 
-/* Linux programs for x86, x86-64, ARM and ARM64 as processes: fork, clone, exec,
+/* Linux programs for x86, ARM, PowerPC, RISC-V and MIPS as processes: fork, clone, exec,
  * wait, pipes, signals, threads and what a shell asks for, over the code shared
  * with the BSDs (xxemul_bsd_processes.inc). Included by xxemul_linux.c after
  * xxemul_openbsd.inc. Linux for the other processors stays with the dispatchers
  * of xxemul_linux.c: one process.
  *
- * The four processors number the calls differently. Here every call has the
+ * The processors number the calls differently. Here every call has the
  * number of x86-64; the tables translate the others. Calls whose 64-bit
  * arguments take two registers are handled before that (tux_narrow). */
 
-#define TUX_NEVER (UINT64_C(1) << 8 | UINT64_C(1) << 18) /* KILL and STOP are never blocked */
+#define TUX_NEVER(process) (UINT64_C(1) << 8 | UINT64_C(1) << (BSD_SIGSTOP(process) - 1u)) /* KILL and STOP are never blocked */
 #define TUX_HERE UINT64_C(0xffffff9c)                    /* AT_FDCWD */
 
 typedef struct tux_number {
@@ -40,17 +40,38 @@ static const tux_number tux_arm[] = {
     {285, 43}, {286, 51}, {287, 52}, {289, 44}, {290, 44}, {291, 45}, {292, 45}, {293, 48}, {294, 54}, {295, 55}, {322, 257}, {323, 258}, {324, 259}, {325, 260}, {327, 262},
     {328, 263}, {329, 264}, {330, 265}, {331, 266}, {332, 267}, {333, 268}, {334, 269}, {335, 270}, {336, 271}, {338, 273}, {348, 280}, {358, 292}, {359, 293}, {366, 288},
     {369, 302}, {382, 316}, {384, 318}, {385, 319}, {387, 322}, {397, 332}, {398, 334}};
-/* both: the calls with 64-bit times of the 32-bit systems */
+/* Linux on 32-bit and 64-bit PowerPC. The low numbers mostly follow
+ * i386, but the rt_signal, thread and later calls have their own numbers. */
+static const tux_number tux_ppc[] = {
+    {1, 60}, {2, 57}, {3, 0}, {4, 1}, {5, 2}, {6, 3}, {7, 61}, {19, 8}, {20, 39}, {24, 102}, {27, 37}, {29, 34}, {37, 62}, {41, 32}, {42, 22}, {45, 12},
+    {47, 104}, {49, 107}, {50, 108}, {54, 16}, {55, 72}, {57, 109}, {63, 33}, {64, 110}, {65, 111}, {66, 112}, {78, 96}, {85, 89}, {90, 9}, {91, 11}, {114, 61},
+    {119, 15}, {120, 56}, {122, 63}, {125, 10}, {132, 121}, {145, 19}, {146, 20}, {158, 24}, {162, 35}, {163, 25}, {171, 157}, {172, 15}, {173, 13}, {174, 14},
+    {175, 127}, {176, 128}, {178, 130}, {185, 131}, {189, 58}, {205, 28}, {207, 186}, {208, 200}, {221, 202}, {223, 204}, {232, 218}, {234, 231}, {246, 228},
+    {247, 229}, {248, 230}, {250, 234}, {272, 247}, {286, 257}, {296, 267}, {300, 273}, {316, 292}, {317, 293}, {325, 302}};
+/* MIPS has separate o32 and n64 number spaces. Keep file layouts,
+ * set_thread_area and mmap flags in the existing MIPS dispatchers. */
+static const tux_number tux_mips32[] = {
+    {4001, 60}, {4002, 57}, {4003, 0}, {4004, 1}, {4006, 3}, {4007, 61}, {4020, 39}, {4027, 37}, {4029, 34}, {4037, 62}, {4041, 32}, {4042, 22},
+    {4055, 72}, {4063, 33}, {4064, 110}, {4075, 160}, {4076, 97}, {4078, 96}, {4114, 61}, {4120, 56}, {4122, 63}, {4145, 19}, {4146, 20},
+    {4162, 24}, {4166, 35}, {4167, 25}, {4192, 157}, {4193, 15}, {4194, 13}, {4195, 14}, {4196, 127}, {4197, 128}, {4199, 130}, {4206, 131},
+    {4222, 186}, {4236, 200}, {4238, 202}, {4240, 204}, {4246, 231}, {4252, 218}, {4263, 228}, {4264, 229}, {4265, 230}, {4266, 234}, {4278, 247},
+    {4309, 273}, {4327, 292}, {4328, 293}, {4338, 302}};
+static const tux_number tux_mips64[] = {
+    {5000, 0}, {5001, 1}, {5003, 3}, {5013, 13}, {5014, 14}, {5018, 19}, {5019, 20}, {5021, 22}, {5023, 24}, {5024, 25}, {5031, 32}, {5032, 33}, {5033, 34}, {5034, 35},
+    {5037, 37}, {5038, 39}, {5055, 56}, {5056, 57}, {5058, 60}, {5059, 61}, {5060, 62}, {5061, 63}, {5094, 96}, {5108, 110}, {5125, 127},
+    {5126, 128}, {5128, 130}, {5129, 131}, {5153, 157}, {5178, 186}, {5192, 200}, {5194, 202}, {5196, 204}, {5205, 231}, {5211, 15}, {5212, 218},
+    {5222, 228}, {5223, 229}, {5224, 230}, {5225, 234}, {5237, 247}, {5268, 273}, {5286, 292}, {5287, 293}, {5297, 302}};
+/* The calls with 64-bit times of the 32-bit systems. */
 static const tux_number tux_time64[] = {{403, 228}, {406, 229}, {407, 230}, {412, 280}, {413, 270}, {414, 271}, {421, 128}, {422, 202}};
 static const tux_number tux_arm64[] = {
-    {17, 79}, {23, 32}, {24, 292}, {25, 72}, {29, 16}, {32, 73}, {33, 259}, {34, 258}, {35, 263}, {36, 266}, {37, 265}, {38, 264}, {43, 137}, {44, 138}, {45, 76},
+    {17, 79}, {19, 290}, {20, 291}, {21, 233}, {22, 281}, {23, 32}, {24, 292}, {25, 72}, {26, 294}, {27, 254}, {28, 255}, {29, 16}, {32, 73}, {33, 259}, {34, 258}, {35, 263}, {36, 266}, {37, 265}, {38, 264}, {43, 137}, {44, 138}, {45, 76},
     {46, 77}, {48, 269}, {49, 80}, {50, 81}, {52, 91}, {53, 268}, {54, 260}, {55, 93}, {56, 257}, {57, 3}, {59, 293}, {61, 217}, {62, 8}, {63, 0}, {64, 1}, {65, 19},
-    {66, 20}, {67, 17}, {68, 18}, {69, 295}, {70, 296}, {71, 40}, {72, 270}, {73, 271}, {78, 267}, {79, 262}, {80, 5}, {81, 162}, {82, 74}, {83, 75}, {88, 280},
+    {66, 20}, {67, 17}, {68, 18}, {69, 295}, {70, 296}, {71, 40}, {72, 270}, {73, 271}, {74, 289}, {78, 267}, {79, 262}, {80, 5}, {81, 162}, {82, 74}, {83, 75}, {85, 283}, {86, 286}, {87, 287}, {88, 280},
     {93, 60}, {94, 231}, {95, 247}, {96, 218}, {98, 202}, {99, 273}, {101, 35}, {102, 36}, {103, 38}, {113, 228}, {114, 229}, {115, 230}, {123, 204}, {124, 24},
     {129, 62}, {130, 200}, {131, 234}, {132, 131}, {133, 130}, {134, 13}, {135, 14}, {136, 127}, {137, 128}, {139, 15}, {140, 141}, {141, 140}, {143, 114}, {144, 106},
     {145, 113}, {146, 105}, {147, 117}, {148, 118}, {149, 119}, {150, 120}, {153, 100}, {154, 109}, {155, 121}, {156, 124}, {157, 112}, {158, 115}, {159, 116}, {160, 63},
-    {163, 97}, {164, 160}, {165, 98}, {166, 95}, {167, 157}, {169, 96}, {172, 39}, {173, 110}, {174, 102}, {175, 107}, {176, 104}, {177, 108}, {178, 186}, {179, 99},
-    {198, 41}, {200, 49}, {201, 50}, {202, 43}, {203, 42}, {204, 51}, {205, 52}, {206, 44}, {207, 45}, {208, 54}, {209, 55}, {210, 48}, {214, 12}, {215, 11}, {216, 25},
+    {163, 97}, {164, 160}, {165, 98}, {166, 95}, {167, 157}, {168, 309}, {169, 96}, {172, 39}, {173, 110}, {174, 102}, {175, 107}, {176, 104}, {177, 108}, {178, 186}, {179, 99},
+    {198, 41}, {199, 53}, {200, 49}, {201, 50}, {202, 43}, {203, 42}, {204, 51}, {205, 52}, {206, 44}, {207, 45}, {208, 54}, {209, 55}, {210, 48}, {214, 12}, {215, 11}, {216, 25},
     {220, 56}, {221, 59}, {222, 9}, {223, 221}, {226, 10}, {227, 26}, {228, 149}, {229, 150}, {230, 151}, {231, 152}, {233, 28}, {242, 288}, {260, 61}, {261, 302},
     {276, 316}, {278, 318}, {279, 319}, {281, 322}, {291, 332}, {293, 334}};
 
@@ -86,7 +107,10 @@ static uint64_t tux_now(xxemul_linux_process *process)
 
 static void linux_file_changed(xxemul_linux_process *process, linux_file *file)
 {
-    if (process->tux) file->modified = tux_now(process);
+    if (process->tux) {
+        file->modified = tux_now(process);
+        if (file->guest_path[0]) tux_notify(process, file->guest_path, 2u, 0); /* IN_MODIFY */
+    }
 }
 
 /* Whether `host`, as freebsd_find gave it, is a name on the host and not on a disk image. */
@@ -112,6 +136,11 @@ static uint64_t tux_by_descriptor(xxemul_linux_process *process, int fd, tux_fil
     if (file == NULL || !file->open) return linux_error(LINUX_EBADF);
     found->size = file->directory ? 4096u : file->pipe ? 0u : file->size;
     found->mode = file->comm_port >= 0 ? 0020620u : file->net_sock >= 0 ? 0140777u : file->pipe ? 0010600u : file->directory ? 0040755u : file->discard ? 0020666u : tux_file_mode(file->data, file->size);
+    if (file->kind >= BSD_LOCAL_STREAM) {
+        found->size = 0;
+        found->mode = file->kind >= TUX_EVENTFD ? 0600u : file->kind >= BSD_PTY_MASTER ? 0020620u : 0140777u;
+    }
+    if (linux_proc_path(file->guest_path)) found->mode = 0100444u;
     found->device = file->discard == 1 ? 0x103u : file->discard == 2 ? 0x105u : file->discard ? 0x109u : 0u;
     if (file->dirty && file->modified) found->modified = file->modified;
     else if (file->host_path[0] && !file->image_backed) (void)xxemul_host_file_modified(file->host_path, &found->modified, 0);
@@ -133,12 +162,17 @@ static uint64_t tux_by_name(xxemul_linux_process *process, uint64_t directory, u
     }
     memset(found, 0, sizeof(*found));
     found->modified = freebsd_epoch(process) * 1000000000u;
+    if (linux_proc_path(path)) {
+        found->mode = 0100444u;
+        found->inode = freebsd_inode(path);
+        return 0;
+    }
     if (!strncmp(path, "/proc/self/fd/", 14) || !strncmp(path, "/dev/fd/", 8)) {
         const char *digits = strrchr(path, '/') + 1;
         if (*digits >= '0' && *digits <= '9') return tux_by_descriptor(process, atoi(digits), found);
     }
     if (!strncmp(path, "/dev/", 5)) {
-        static const struct { const char *name; uint16_t device; } known[] = {{"null", 0x103}, {"zero", 0x105}, {"random", 0x108}, {"urandom", 0x109}, {"tty", 0x500}, {"console", 0x501}};
+        static const struct { const char *name; uint16_t device; } known[] = {{"null", 0x103}, {"zero", 0x105}, {"random", 0x108}, {"urandom", 0x109}, {"tty", 0x500}, {"console", 0x501}, {"ptmx", 0x502}};
         size_t i;
         for (i = 0; i < sizeof(known) / sizeof(known[0]); ++i)
             if (!strcmp(path + 5, known[i].name)) {
@@ -192,16 +226,16 @@ static void tux_put_times(const xxemul_linux_process *process, uint8_t *data, un
 /* struct stat; on the 32-bit systems struct stat64, or the old one. */
 static uint64_t tux_put_stat(xxemul_linux_process *process, uint64_t address, const tux_file *found, int old)
 {
-    const int arm = process->emulator->arch == XXEMUL_ARCH_ARM;
+    const int generic = process->emulator->arch == XXEMUL_ARCH_ARM || process->emulator->arch == XXEMUL_ARCH_RISCV;
     const uint64_t blocks = (found->size + 511u) / 512u;
     uint8_t data[144];
     size_t length;
     memset(data, 0, sizeof(data));
     if (process->is_64) {
-        length = arm ? 128u : 144u;
+        length = generic ? 128u : 144u;
         linux_put_value(process, data, 0, 1, 8);
         linux_put_value(process, data, 8, found->inode, 8);
-        if (arm) {
+        if (generic) {
             linux_put_value(process, data, 16, found->mode, 4);
             linux_put_value(process, data, 20, 1, 4);
             linux_put_value(process, data, 24, 1000, 4);
@@ -233,7 +267,7 @@ static uint64_t tux_put_stat(xxemul_linux_process *process, uint64_t address, co
         linux_put_value(process, data, 28, blocks, 4);
         tux_put_times(process, data, 32, 4, found->modified);
     } else {
-        length = arm ? 104u : 96u; /* ARM aligns 64-bit fields */
+        length = generic ? 104u : 96u; /* ARM aligns 64-bit fields */
         linux_put_value(process, data, 0, 1, 8);
         linux_put_value(process, data, 12, found->inode, 4);
         linux_put_value(process, data, 16, found->mode, 4);
@@ -241,11 +275,11 @@ static uint64_t tux_put_stat(xxemul_linux_process *process, uint64_t address, co
         linux_put_value(process, data, 24, 1000, 4);
         linux_put_value(process, data, 28, 1000, 4);
         linux_put_value(process, data, 32, found->device, 8);
-        linux_put_value(process, data, arm ? 48 : 44, found->size, 8);
-        linux_put_value(process, data, arm ? 56 : 52, 4096, 4);
-        linux_put_value(process, data, arm ? 64 : 56, blocks, 8);
-        tux_put_times(process, data, arm ? 72 : 64, 4, found->modified);
-        linux_put_value(process, data, arm ? 96 : 88, found->inode, 8);
+        linux_put_value(process, data, generic ? 48 : 44, found->size, 8);
+        linux_put_value(process, data, generic ? 56 : 52, 4096, 4);
+        linux_put_value(process, data, generic ? 64 : 56, blocks, 8);
+        tux_put_times(process, data, generic ? 72 : 64, 4, found->modified);
+        linux_put_value(process, data, generic ? 96 : 88, found->inode, 8);
     }
     return linux_guest_write(process, address, data, length) ? 0 : linux_error(LINUX_EFAULT);
 }
@@ -359,6 +393,8 @@ static uint64_t tux_statfs_of(xxemul_linux_process *process, int by_name, uint64
 
 /* ---- files ----------------------------------------------------------------- */
 
+#include "xxemul_linux_inotify.inc"
+
 static uint64_t tux_open(xxemul_linux_process *process, uint64_t directory, uint64_t address, uint64_t flags)
 {
     const int arm = process->emulator->arch == XXEMUL_ARCH_ARM;
@@ -366,8 +402,12 @@ static uint64_t tux_open(xxemul_linux_process *process, uint64_t directory, uint
     uint64_t result, plain = flags & 3u, moved = address;
     linux_file *file;
     if (!linux_guest_string(process, address, path, sizeof(path))) return linux_error(LINUX_EFAULT);
+    if (!strcmp(path, "/dev/ptmx") || !strncmp(path, "/dev/pts/", 9))
+        return bsd_pty_open(process, path, (flags & 0x800u) != 0, (flags & 0x80000u) != 0);
     if (flags & UINT64_C(0x400000)) { /* TMPFILE */
         if (arm && (flags & 0x4000u)) flags |= 0x10000u; /* what linux_open knows for ARM64 */
+        result = linux_open(process, path, flags, 0);
+    } else if (linux_proc_path(path)) {
         result = linux_open(process, path, flags, 0);
     } else if (!strncmp(path, "/dev/", 5) && (!strcmp(path + 5, "zero") || !strcmp(path + 5, "random") || !strcmp(path + 5, "urandom"))) {
         result = linux_open(process, "", 0, 1);
@@ -385,10 +425,11 @@ static uint64_t tux_open(xxemul_linux_process *process, uint64_t directory, uint
         if (moved != address) result = linux_dup(process, atoi(path + 14), -1, 0, 0);
         else {
             result = bsd_open_terminal(process, address);
-            result = result ? result - 1u : freebsd_open(process, directory, address, plain);
+            result = result ? result - 1u : freebsd_open(process, directory, address, plain, 0);
             file = result < LINUX_MAX_FDS ? linux_fd(process, (int)result) : NULL;
             if (file != NULL && !file->directory && !file->discard && !file->guest_path[0] && !freebsd_path_at(process, directory, address, host, sizeof(host)) &&
                 !freebsd_full_path(process, NULL, host, file->guest_path, sizeof(file->guest_path))) file->guest_path[0] = '\0'; /* for /proc/self/fd */
+            if (file && file->guest_path[0]) tux_notify(process, file->guest_path, 0x20u | (file->directory ? 0x40000000u : 0), 0);
         }
     }
     if (result < LINUX_MAX_FDS) process->fd_cloexec[result] = (flags & 0x80000u) != 0;
@@ -425,19 +466,23 @@ static uint64_t tux_ioctl(xxemul_linux_process *process, int fd, uint64_t reques
 {
     linux_file *file = linux_fd(process, fd);
     uint64_t value;
+    if (file && BSD_LOCAL_FILE(file) && request != 0x5421u && request != 0x5450u && request != 0x5451u)
+        return bsd_local_ioctl(process, file, (uint32_t)request, argument);
     switch ((uint32_t)request) {
         case 0x540Fu: case 0x5410u: case 0x5429u: /* TIOCGPGRP, TIOCSPGRP, TIOCGSID */
             if (file == NULL && linux_stdio(process, fd) < 0) return linux_error(LINUX_EBADF);
             if (file != NULL || !xxemul_console_interactive(process->emulator)) return linux_error(LINUX_ENOTTY);
             if ((uint32_t)request == 0x5429u) return linux_guest_store(process, argument, 4u, process->session) ? 0 : linux_error(LINUX_EFAULT);
             if ((uint32_t)request == 0x5410u) {
-                value = bsd_background(process, 22u); /* TTOU */
+                value = bsd_background(process, BSD_SIGTTOU(process)); /* TTOU */
                 if (value || process->console_blocked) return value;
             }
             return bsd_foreground(process, (uint32_t)request == 0x5410u, argument);
         case 0x541Bu: /* FIONREAD */
             if (file == NULL || !file->open || file->comm_port >= 0 || file->net_sock >= 0) break;
-            if (file->pipe > 1 && !bsd_pipe_ready(process, file, 0, &value)) value = 0;
+            if (file->kind == TUX_INOTIFY) value = file->size - sizeof(tux_inotify);
+            else if (file->kind >= TUX_EVENTFD) return linux_error(LINUX_ENOTTY);
+            else if (file->pipe > 1 && !bsd_pipe_ready(process, file, 0, &value)) value = 0;
             else if (file->pipe <= 1) value = file->offset < file->size ? file->size - file->offset : 0u;
             return linux_guest_store(process, argument, 4u, value) ? 0 : linux_error(LINUX_EFAULT);
         case 0x5421u: /* FIONBIO */
@@ -557,29 +602,59 @@ static uint64_t tux_mremap(xxemul_linux_process *process, uint64_t address, uint
 
 /* ---- signals ---------------------------------------------------------------- */
 
+/* Linux sigset_t is an array of native words. On a big-endian
+ * 32-bit guest the low word is stored before the high word. */
+static uint64_t tux_mask_words(const xxemul_linux_process *process, uint64_t value)
+{
+    return !process->is_64 && process->big_endian ? value << 32 | value >> 32 : value;
+}
+
+static int tux_read_mask(xxemul_linux_process *process, uint64_t address, uint64_t *value)
+{
+    if (!linux_guest_value(process, address, 8u, value)) return 0;
+    *value = tux_mask_words(process, *value);
+    return 1;
+}
+
+static unsigned tux_mask_size(const xxemul_linux_process *process)
+{
+    return TUX_MIPS(process) ? 16u : 8u;
+}
+
+/* Linux/RISC-V and Linux/MIPS provide a kernel return trampoline instead
+ * of the user restorer slot. On MIPS, flags precede the handler and the
+ * mask spans 128 bits. The shared scheduler queues signals 1 through 63. */
 static uint64_t tux_sigaction(xxemul_linux_process *process, const uint64_t *args)
 {
     const unsigned width = process->is_64 ? 8u : 4u;
+    const int mips = TUX_MIPS(process);
+    const int restorer = !mips && process->emulator->arch != XXEMUL_ARCH_RISCV;
+    const unsigned handler_at = mips ? width : 0u, flags_at = mips ? 0u : width;
+    const unsigned mask_at = restorer ? 3u * width : 2u * width;
+    const unsigned size = mask_at + tux_mask_size(process);
     const uint64_t sig = (uint32_t)args[0];
-    uint64_t field[4];
+    uint8_t fresh[32], old[32] = {0};
+    struct linux_sigaction *action;
     unsigned i;
-    if (sig < 1u || sig > 64u || (args[1] && (sig == 9u || sig == 19u))) return linux_error(LINUX_EINVAL);
-    for (i = 0; args[1] && i < 4u; ++i)
-        if (!linux_guest_value(process, args[1] + (uint64_t)i * width, i == 3u ? 8u : width, &field[i])) return linux_error(LINUX_EFAULT);
-    if (sig >= LINUX_NSIG) { /* the last real-time signal: nobody sends it */
-        static const uint8_t none[32] = {0};
-        return !args[2] || linux_guest_write(process, args[2], none, 3u * width + 8u) ? 0 : linux_error(LINUX_EFAULT);
+    if (sig < 1u || sig > 64u || (args[1] && (sig == 9u || sig == BSD_SIGSTOP(process)))) return linux_error(LINUX_EINVAL);
+    if (args[1] && !linux_guest_read(process, args[1], fresh, size)) return linux_error(LINUX_EFAULT);
+    if (sig >= LINUX_NSIG) return !args[2] || linux_guest_write(process, args[2], old, size) ? 0 : linux_error(LINUX_EFAULT);
+    action = &process->sigaction_table[sig];
+    if (args[2]) {
+        linux_put_value(process, old, handler_at, action->handler, width);
+        linux_put_value(process, old, flags_at, action->flags, mips ? 4u : width);
+        if (restorer) linux_put_value(process, old, 2u * width, action->restorer, width);
+        linux_put_value(process, old, mask_at, tux_mask_words(process, action->mask), 8);
+        if (mips) linux_put_value(process, old, mask_at + 8u, action->mask_high, 8);
+        if (!linux_guest_write(process, args[2], old, size)) return linux_error(LINUX_EFAULT);
     }
-    if (args[2] && (!linux_guest_store(process, args[2], width, process->sigaction_table[sig].handler) ||
-                    !linux_guest_store(process, args[2] + width, width, process->sigaction_table[sig].flags) ||
-                    !linux_guest_store(process, args[2] + 2u * width, width, process->sigaction_table[sig].restorer) ||
-                    !linux_guest_store(process, args[2] + 3u * width, 8u, process->sigaction_table[sig].mask))) return linux_error(LINUX_EFAULT);
     if (!args[1]) return 0;
-    process->sigaction_table[sig].handler = field[0];
-    process->sigaction_table[sig].flags = field[1];
-    process->sigaction_table[sig].restorer = field[2];
-    process->sigaction_table[sig].mask = field[3] & ~TUX_NEVER;
-    if (field[0] == 1u || (field[0] == 0u && bsd_signal_harmless(process, sig))) { /* what waited is gone */
+    action->handler = linux_load_value(process, fresh + handler_at, width);
+    action->flags = linux_load_value(process, fresh + flags_at, mips ? 4u : width);
+    action->restorer = restorer ? linux_load_value(process, fresh + 2u * width, width) : 0;
+    action->mask = tux_mask_words(process, linux_load_value(process, fresh + mask_at, 8)) & ~TUX_NEVER(process);
+    if (mips) action->mask_high = linux_load_value(process, fresh + mask_at + 8u, 8);
+    if (action->handler == 1u || (action->handler == 0u && bsd_signal_harmless(process, sig))) { /* what waited is gone */
         for (i = 0; i < BSD_MAX_THREADS; ++i) process->threads[i].pending &= ~(UINT64_C(1) << sig);
         process->bsd_pending &= ~(UINT64_C(1) << sig);
     }
@@ -589,18 +664,24 @@ static uint64_t tux_sigaction(xxemul_linux_process *process, const uint64_t *arg
 static uint64_t tux_sigprocmask(xxemul_linux_process *process, const uint64_t *args)
 {
     freebsd_thread *self = freebsd_self(process);
-    const uint64_t before = self->sigmask;
-    uint64_t set = 0;
-    if (args[3] != 8u) return linux_error(LINUX_EINVAL);
+    const int mips = TUX_MIPS(process);
+    const uint64_t before = self->sigmask, high = mips ? self->mips_sigmask_high : 0;
+    const unsigned how = (uint32_t)args[0] - (unsigned)mips;
+    uint64_t set = 0, upper = 0;
+    if (args[3] != tux_mask_size(process)) return linux_error(LINUX_EINVAL);
     if (args[1]) {
-        if (!linux_guest_value(process, args[1], 8u, &set)) return linux_error(LINUX_EFAULT);
-        set &= ~TUX_NEVER;
-        if ((uint32_t)args[0] == 0u) set |= before;
-        else if ((uint32_t)args[0] == 1u) set = before & ~set;
-        else if ((uint32_t)args[0] != 2u) return linux_error(LINUX_EINVAL);
+        if (!tux_read_mask(process, args[1], &set) || (mips && !linux_guest_value(process, args[1] + 8u, 8u, &upper))) return linux_error(LINUX_EFAULT);
+        set &= ~TUX_NEVER(process);
+        if (how == 0u) set |= before, upper |= high;
+        else if (how == 1u) set = before & ~set, upper = high & ~upper;
+        else if (how != 2u) return linux_error(LINUX_EINVAL);
     }
-    if (args[2] && !linux_guest_store(process, args[2], 8u, before)) return linux_error(LINUX_EFAULT);
-    if (args[1]) self->sigmask = set;
+    if (args[2] && (!linux_guest_store(process, args[2], 8u, tux_mask_words(process, before)) ||
+                    (mips && !linux_guest_store(process, args[2] + 8u, 8u, high)))) return linux_error(LINUX_EFAULT);
+    if (args[1]) {
+        self->sigmask = set;
+        if (mips) self->mips_sigmask_high = upper;
+    }
     return 0;
 }
 
@@ -610,7 +691,7 @@ static void tux_put_info(const xxemul_linux_process *process, uint8_t *data, uns
     const unsigned width = process->is_64 ? 8u : 4u, at = process->is_64 ? 16u : 12u;
     linux_put_value(process, data, 0, sig, 4);
     if (code != 0x10007u && code) {
-        linux_put_value(process, data, 8, code, 4);
+        linux_put_value(process, data, TUX_MIPS(process) ? 4u : 8u, code, 4);
         linux_put_value(process, data, at, fault, width);
         return;
     }
@@ -623,12 +704,12 @@ static uint64_t tux_sigwait(xxemul_linux_process *process, const uint64_t *args)
     freebsd_thread *self = freebsd_self(process);
     uint64_t set, deadline, found, error;
     unsigned sig;
-    if (args[3] != 8u) return linux_error(LINUX_EINVAL);
-    if (!linux_guest_value(process, args[0], 8u, &set)) return linux_error(LINUX_EFAULT);
+    if (args[3] != tux_mask_size(process)) return linux_error(LINUX_EINVAL);
+    if (!tux_read_mask(process, args[0], &set)) return linux_error(LINUX_EFAULT);
     error = netbsd_deadline(process, args[2], 0, 0, &deadline);
     if (error) return error;
     (void)netbsd_wait_again(process, &deadline);
-    set = (set & ~TUX_NEVER) << 1;
+    set = (set & ~TUX_NEVER(process)) << 1;
     found = (self->pending | process->bsd_pending) & set;
     if (found) {
         uint8_t info[128] = {0};
@@ -648,24 +729,29 @@ static uint64_t tux_sigwait(xxemul_linux_process *process, const uint64_t *args)
 static uint64_t tux_stack_pointer(const xxemul_linux_process *process)
 {
     const xxemul *e = process->emulator;
-    const uint64_t sp = e->arch == XXEMUL_ARCH_ARM ? e->arm.sp : e->x86.gpr[XXEMUL_X86_RSP];
+    if (TUX_MIPS(process)) return process->is_64 ? e->mips64.gpr[29] : e->mips.gpr[29];
+    if (e->arch == XXEMUL_ARCH_RISCV) return process->is_64 ? e->riscv.x[2] : (uint32_t)e->riscv.x[2];
+    const uint64_t sp = e->arch == XXEMUL_ARCH_ARM ? e->arm.sp :
+                        e->arch == XXEMUL_ARCH_PPC ? e->ppc.gpr[1] : e->x86.gpr[XXEMUL_X86_RSP];
     return process->is_64 ? sp : (uint32_t)sp;
 }
 
 static uint64_t tux_sigaltstack(xxemul_linux_process *process, uint64_t fresh, uint64_t old)
 {
     const unsigned width = process->is_64 ? 8u : 4u;
+    const unsigned size_at = TUX_MIPS(process) ? width : 2u * width;
+    const unsigned flags_at = TUX_MIPS(process) ? 2u * width : width;
     freebsd_thread *self = freebsd_self(process);
     const uint64_t sp = tux_stack_pointer(process);
     const int used = self->alt_size && sp > self->alt_stack && sp - self->alt_stack <= self->alt_size;
     uint64_t base = 0, flags = 0, size = 0;
-    if (fresh && (!linux_guest_value(process, fresh, width, &base) || !linux_guest_value(process, fresh + width, 4u, &flags) || !linux_guest_value(process, fresh + 2u * width, width, &size)))
+    if (fresh && (!linux_guest_value(process, fresh, width, &base) || !linux_guest_value(process, fresh + flags_at, 4u, &flags) || !linux_guest_value(process, fresh + size_at, width, &size)))
         return linux_error(LINUX_EFAULT);
-    if (old && (!linux_guest_store(process, old, width, self->alt_stack) || !linux_guest_store(process, old + width, 4u, used ? 1u : self->alt_size ? 0u : 2u) ||
-                !linux_guest_store(process, old + 2u * width, width, self->alt_size))) return linux_error(LINUX_EFAULT);
+    if (old && (!linux_guest_store(process, old, width, self->alt_stack) || !linux_guest_store(process, old + flags_at, 4u, used ? 1u : self->alt_size ? 0u : 2u) ||
+                !linux_guest_store(process, old + size_at, width, self->alt_size))) return linux_error(LINUX_EFAULT);
     if (!fresh) return 0;
     if (used) return linux_error(LINUX_EPERM);
-    if (!(flags & 2u) && size < 2048u) return linux_error(LINUX_ENOMEM); /* MINSIGSTKSZ */
+    if (!(flags & 2u) && size < (process->emulator->arch == XXEMUL_ARCH_PPC ? 4096u : 2048u)) return linux_error(LINUX_ENOMEM); /* MINSIGSTKSZ */
     self->alt_stack = flags & 2u ? 0 : base;
     self->alt_size = flags & 2u ? 0 : size;
     return 0;
@@ -686,6 +772,10 @@ typedef struct tux_frame {
     unsigned size, info, context, machine, mask, fpu, code; /* 0: not there */
 } tux_frame;
 
+#include "xxemul_linux_ppc.inc"
+#include "xxemul_linux_riscv.inc"
+#include "xxemul_linux_mips.inc"
+
 static tux_frame tux_frame_of(const xxemul_linux_process *process, int with_info)
 {
     static const tux_frame amd64 = {960, 312, 8, 48, 304, 448, 0};              /* return address, ucontext, siginfo, FXSAVE */
@@ -694,6 +784,9 @@ static tux_frame tux_frame_of(const xxemul_linux_process *process, int with_info
     static const tux_frame arm64 = {4720, 0, 128, 304, 168, 592, 4688};         /* siginfo, ucontext with the FPSIMD record, code */
     static const tux_frame arm_info = {880, 0, 128, 148, 232, 360, 872};        /* siginfo, ucontext, VFP, code */
     static const tux_frame arm = {752, 0, 0, 20, 104, 232, 744};                /* ucontext, VFP, code */
+    if (TUX_MIPS(process)) return tux_mips_frame(process->is_64);
+    if (process->emulator->arch == XXEMUL_ARCH_RISCV) return tux_riscv_frame(process->is_64);
+    if (process->emulator->arch == XXEMUL_ARCH_PPC) return tux_ppc_frame(process->is_64);
     if (process->emulator->arch == XXEMUL_ARCH_ARM) return process->is_64 ? arm64 : with_info ? arm_info : arm;
     return process->is_64 ? amd64 : with_info ? i386_info : i386;
 }
@@ -703,30 +796,38 @@ static void tux_deliver(xxemul_linux_process *process, unsigned sig, uint64_t re
     xxemul *e = process->emulator;
     freebsd_thread *self = freebsd_self(process);
     struct linux_sigaction *action = &process->sigaction_table[sig];
-    const int wide = process->is_64, arm = e->arch == XXEMUL_ARCH_ARM, with_info = wide || (action->flags & 4u); /* SA_SIGINFO */
+    const int wide = process->is_64, arm = e->arch == XXEMUL_ARCH_ARM, x86 = e->arch == XXEMUL_ARCH_X86;
+    const int with_info = wide || (!x86 && !arm) || (action->flags & 4u); /* SA_SIGINFO */
     const int simd_fault = sig == 8u && code >= 3u && code <= 7u;
     const uint64_t handler = action->handler, flags = action->flags, sp = tux_stack_pointer(process);
     const uint64_t mask = self->mask_saved ? self->saved_mask : self->sigmask;
     const int alternate = (flags & 0x08000000u) && self->alt_size && (sp <= self->alt_stack || sp - self->alt_stack > self->alt_size); /* SA_ONSTACK */
     tux_frame f = tux_frame_of(process, with_info);
-    if (!arm) f.size += 384u;
-    uint64_t base = (alternate ? self->alt_stack + self->alt_size : sp - (wide && !arm ? 128u : 0u)) - f.size, returns = flags & 0x04000000u ? action->restorer : 0u;
+    const unsigned red_zone = e->arch == XXEMUL_ARCH_PPC ? 288u : wide && x86 ? 128u : 0u;
+    if (x86) f.size += 384u;
+    uint64_t base = (alternate ? self->alt_stack + self->alt_size : sp - red_zone) - f.size, returns = flags & 0x04000000u ? action->restorer : 0u;
     uint8_t data[4720];
     unsigned i;
     memset(data, 0, sizeof(data));
     base &= arm && !wide ? ~UINT64_C(7) : ~UINT64_C(15);
-    if (!arm) base -= wide ? 8u : 4u; /* as after a call */
+    if (x86) base -= wide ? 8u : 4u; /* as after a call */
     if (!wide) base = (uint32_t)base;
-    if (!arm) f.fpu += (0u - (unsigned)(base + f.fpu + (wide ? 0u : 112u))) & 63u;
+    if (x86) f.fpu += (0u - (unsigned)(base + f.fpu + (wide ? 0u : 112u))) & 63u;
     if (with_info) {
         const unsigned width = wide ? 8u : 4u;
         tux_put_info(process, data + f.info, sig, code, fault);
         linux_put_value(process, data, f.context + 2u * width, self->alt_stack, width); /* uc_stack */
-        linux_put_value(process, data, f.context + 3u * width, self->alt_size ? 0u : 2u, 4);
-        linux_put_value(process, data, f.context + 4u * width, self->alt_size, width);
+        linux_put_value(process, data, f.context + (TUX_MIPS(process) ? 4u : 3u) * width, self->alt_size ? 0u : 2u, 4);
+        linux_put_value(process, data, f.context + (TUX_MIPS(process) ? 3u : 4u) * width, self->alt_size, width);
     }
-    if (with_info || arm) linux_put_value(process, data, f.mask, mask, 8);
-    if (arm && wide) {
+    if (with_info || arm) linux_put_value(process, data, f.mask, tux_mask_words(process, mask), 8);
+    if (TUX_MIPS(process)) {
+        tux_mips_save(process, data, f, resume);
+    } else if (e->arch == XXEMUL_ARCH_RISCV) {
+        tux_riscv_save(process, data, f, resume);
+    } else if (e->arch == XXEMUL_ARCH_PPC) {
+        tux_ppc_save(process, data, f, base, resume, sig);
+    } else if (arm && wide) {
         linux_put_value(process, data, f.machine, code == 0x10007u ? 0u : fault, 8);
         for (i = 0; i < 31u; ++i) linux_put_value(process, data, f.machine + 8u + i * 8u, e->arm.gpr[i], 8);
         linux_put_value(process, data, f.machine + 256u, sp, 8);
@@ -809,6 +910,32 @@ static void tux_deliver(xxemul_linux_process *process, unsigned sig, uint64_t re
     self->sigmask |= action->mask;
     if (!(flags & UINT64_C(0x40000000))) self->sigmask |= UINT64_C(1) << (sig - 1u); /* SA_NODEFER */
     if (flags & UINT64_C(0x80000000)) action->handler = 0;                           /* SA_RESETHAND */
+    if (TUX_MIPS(process)) {
+        self->mips_sigmask_high |= action->mask_high;
+        tux_mips_enter(process, f, base, sig, handler);
+        return;
+    }
+    if (e->arch == XXEMUL_ARCH_RISCV) {
+        e->riscv.x[1] = tux_riscv_register(wide, linux_sigreturn_trampoline(process));
+        e->riscv.x[2] = tux_riscv_register(wide, base);
+        e->riscv.x[10] = sig;
+        e->riscv.x[11] = tux_riscv_register(wide, base + f.info);
+        e->riscv.x[12] = tux_riscv_register(wide, base + f.context);
+        e->riscv.pc = handler;
+        e->riscv.reservation_size = 0;
+        return;
+    }
+    if (e->arch == XXEMUL_ARCH_PPC) {
+        e->ppc.gpr[1] = base;
+        e->ppc.gpr[3] = sig;
+        e->ppc.gpr[4] = base + f.info;
+        e->ppc.gpr[5] = base + f.context;
+        e->ppc.gpr[12] = handler; /* ELFv2 global entry */
+        e->ppc.lr = returns ? returns : base + f.code;
+        e->ppc.pc = handler;
+        e->mips64_reservation_valid = 0;
+        return;
+    }
     if (arm) {
         e->arm.gpr[0] = sig;
         if (with_info) {
@@ -847,7 +974,7 @@ static uint64_t tux_sigreturn(xxemul_linux_process *process, int with_info)
     xxemul *e = process->emulator;
     const int wide = process->is_64, arm = e->arch == XXEMUL_ARCH_ARM;
     const tux_frame f = tux_frame_of(process, with_info);
-    const uint64_t base = tux_stack_pointer(process) - (arm ? 0u : wide ? 8u : with_info ? 4u : 8u);
+    const uint64_t base = tux_stack_pointer(process) - (e->arch != XXEMUL_ARCH_X86 ? 0u : wide ? 8u : with_info ? 4u : 8u);
     uint64_t mask, state;
     uint8_t data[4720];
     unsigned i;
@@ -855,9 +982,15 @@ static uint64_t tux_sigreturn(xxemul_linux_process *process, int with_info)
         bsd_signal_end(process, 11u);
         return 0;
     }
-    if (with_info || arm) mask = linux_load_value(process, data + f.mask, 8);
+    if (with_info || e->arch != XXEMUL_ARCH_X86) mask = tux_mask_words(process, linux_load_value(process, data + f.mask, 8));
     else mask = linux_load_value(process, data + f.machine + 80u, 4) | linux_load_value(process, data + f.mask, 4) << 32;
-    if (arm && wide) {
+    if (TUX_MIPS(process)) {
+        tux_mips_restore(process, data, f);
+    } else if (e->arch == XXEMUL_ARCH_RISCV) {
+        tux_riscv_restore(process, data, f);
+    } else if (e->arch == XXEMUL_ARCH_PPC) {
+        tux_ppc_restore(process, data, f);
+    } else if (arm && wide) {
         for (i = 0; i < 31u; ++i) e->arm.gpr[i] = linux_load_value(process, data + f.machine + 8u + i * 8u, 8);
         e->arm.sp = linux_load_value(process, data + f.machine + 256u, 8);
         e->arm.pc = linux_load_value(process, data + f.machine + 264u, 8);
@@ -907,7 +1040,7 @@ static uint64_t tux_sigreturn(xxemul_linux_process *process, int with_info)
         e->dos_context_transfer = 1u;
     }
     if (arm) e->arm_exclusive_size = 0u;
-    freebsd_self(process)->sigmask = mask & ~TUX_NEVER;
+    freebsd_self(process)->sigmask = mask & ~TUX_NEVER(process);
     process->signal_return = 1; /* the registers are complete */
     return 0;
 }
@@ -922,7 +1055,7 @@ static uint64_t tux_clone(xxemul_linux_process *process, uint64_t flags, uint64_
     xxemul_linux_process *owner = process;
     uint64_t result, entry = 0, base = 0;
     unsigned i;
-    if ((flags & 0x80000u) && !arm && !wide && /* SETTLS: a struct user_desc */
+    if ((flags & 0x80000u) && e->arch == XXEMUL_ARCH_X86 && !wide && /* SETTLS: a struct user_desc */
         (!linux_guest_value(process, tls, 4u, &entry) || !linux_guest_value(process, tls + 4u, 4u, &base) || entry < 6u || entry > 8u)) return linux_error(LINUX_EINVAL);
     if (flags & 0x10000u) { /* THREAD */
         if ((flags & 0x900u) != 0x900u) return linux_error(LINUX_EINVAL); /* with VM and SIGHAND */
@@ -931,12 +1064,13 @@ static uint64_t tux_clone(xxemul_linux_process *process, uint64_t flags, uint64_
         if (thread == NULL) return linux_error(BSD_EAGAIN);
         memset(thread, 0, sizeof(*thread));
         freebsd_context_save(process, thread);
-        if (arm) thread->arm.gpr[0] = 0; /* PC is past the call already */
+        if (e->arch != XXEMUL_ARCH_X86) freebsd_result_in(process, thread, 0); /* PC is past the call already */
         else {
             thread->x86.ip = netbsd_resume(process);
             thread->x86.gpr[XXEMUL_X86_RAX] = 0;
         }
         thread->sigmask = self->sigmask;
+        if (TUX_MIPS(process)) thread->mips_sigmask_high = self->mips_sigmask_high;
         thread->tid = process->family->next_pid++;
         thread->deadline = BSD_FOREVER;
         thread->state = BSD_THREAD_READY;
@@ -950,13 +1084,20 @@ static uint64_t tux_clone(xxemul_linux_process *process, uint64_t flags, uint64_
     }
     if (stack) {
         if (arm) thread->arm.sp = stack;
+        else if (e->arch == XXEMUL_ARCH_PPC) thread->ppc.gpr[1] = stack;
+        else if (e->arch == XXEMUL_ARCH_RISCV) thread->riscv.x[2] = tux_riscv_register(wide, stack);
+        else if (TUX_MIPS(process) && wide) thread->mips64.gpr[29] = stack;
+        else if (TUX_MIPS(process)) thread->mips.gpr[29] = (uint32_t)stack;
         else thread->x86.gpr[XXEMUL_X86_RSP] = stack;
     }
     if (flags & 0x80000u) {
         if (arm) {
             thread->arm_pointer = tls;
             thread->arm_pointer_valid = 1u;
-        } else if (wide) thread->fs_base = tls;
+        } else if (e->arch == XXEMUL_ARCH_PPC) thread->ppc.gpr[wide ? 13 : 2] = tls;
+        else if (e->arch == XXEMUL_ARCH_RISCV) thread->riscv.x[4] = tux_riscv_register(wide, tls);
+        else if (TUX_MIPS(process)) thread->mips_thread_pointer = tls;
+        else if (wide) thread->fs_base = tls;
         else thread->tls_base[entry - 6u] = base;
     }
     if (flags & 0x100000u) (void)linux_guest_store(process, parent_tid, 4u, result);  /* PARENT_SETTID */
@@ -1002,12 +1143,12 @@ static uint64_t tux_waitid(xxemul_linux_process *process, const uint64_t *args)
     pid = bsd_wait_for(process, which, events, (args[3] & 1u) != 0, (args[3] & 0x1000000u) != 0, &status);
     if (pid > UINT32_MAX || freebsd_self(process)->state == BSD_THREAD_WAITING) return pid;
     if (pid) {
-        linux_put_value(process, info, 0, 17, 4);
+        linux_put_value(process, info, 0, BSD_SIGCHLD(process), 4);
         const int goes_on = status == 0xffffu, stopped = (status & 255u) == 127u;
-        linux_put_value(process, info, 8, goes_on ? 6 : stopped ? 5 : status & 127u ? 2 : 1, 4); /* CLD_CONTINUED, CLD_STOPPED, CLD_KILLED, CLD_EXITED */
+        linux_put_value(process, info, TUX_MIPS(process) ? 4u : 8u, goes_on ? 6 : stopped ? 5 : status & 127u ? 2 : 1, 4); /* CLD_CONTINUED, CLD_STOPPED, CLD_KILLED, CLD_EXITED */
         linux_put_value(process, info, at, pid, 4);
         linux_put_value(process, info, at + 4u, 1000, 4);
-        linux_put_value(process, info, at + 8u, goes_on ? 18u : stopped || !(status & 127u) ? status >> 8 : status & 127u, 4);
+        linux_put_value(process, info, at + 8u, goes_on ? BSD_SIGCONT(process) : stopped || !(status & 127u) ? status >> 8 : status & 127u, 4);
     }
     if (args[2] && !linux_guest_write(process, args[2], info, sizeof(info))) return linux_error(LINUX_EFAULT);
     if (args[4] && !linux_guest_write(process, args[4], none, bsd_usage_size(process))) return linux_error(LINUX_EFAULT);
@@ -1085,7 +1226,11 @@ static uint64_t tux_uname(xxemul_linux_process *process, uint64_t address)
     text[1] = "localhost";
     text[2] = "6.12.0";
     text[3] = "#1 SMP";
-    text[4] = arm ? process->is_64 ? "aarch64" : "armv7l" : process->is_64 ? "x86_64" : "i686";
+    if (process->emulator->arch == XXEMUL_ARCH_PPC)
+        text[4] = process->is_64 ? (process->big_endian ? "ppc64" : "ppc64le") : "ppc";
+    else if (process->emulator->arch == XXEMUL_ARCH_RISCV) text[4] = process->is_64 ? "riscv64" : "riscv32";
+    else if (TUX_MIPS(process)) text[4] = process->is_64 ? "mips64" : "mips";
+    else text[4] = arm ? process->is_64 ? "aarch64" : "armv7l" : process->is_64 ? "x86_64" : "i686";
     text[5] = "(none)";
     memset(data, 0, sizeof(data));
     for (i = 0; i < 6u; ++i) memcpy(data + i * 65u, text[i], strlen(text[i]));
@@ -1190,6 +1335,8 @@ static int tux_narrow(xxemul_linux_process *process, uint32_t number, uint64_t *
     }
 }
 
+#include "xxemul_linux_events.inc"
+
 static uint64_t tux_dispatch(xxemul_linux_process *process, uint32_t number)
 {
     xxemul *cpu = process->emulator;
@@ -1198,7 +1345,7 @@ static uint64_t tux_dispatch(xxemul_linux_process *process, uint32_t number)
     const uint64_t here = TUX_HERE;
     uint64_t args[8] = {0}, call[6] = {0}, value, deadline;
     uint32_t service = number;
-    unsigned index;
+    unsigned index, count = 6;
     int fd, got;
     self->plain_error = 0;
     self->sigwait = 0;
@@ -1207,8 +1354,48 @@ static uint64_t tux_dispatch(xxemul_linux_process *process, uint32_t number)
         self->sigmask = self->saved_mask;
         self->mask_saved = 0;
     }
-    for (index = 0; index < 6u; ++index) args[index] = linux_arg(process, index);
-    if (!wide) {
+    if (TUX_MIPS(process)) {
+        service = wide ? TUX_FIND(tux_mips64, number) : TUX_FIND(tux_mips32, number);
+        if (!wide && service == UINT32_MAX && number >= 4400u) {
+            service = TUX_FIND(tux_time64, number - 4000u);
+            process->wide_time = service != UINT32_MAX;
+        }
+        if (service == UINT32_MAX) return wide ? linux_dispatch_mips64(process, number) : linux_dispatch_mips32(process, number);
+        /* o32 arguments beyond a3 are on the caller's stack. */
+        if (!wide) count = service == 202 ? 6u : service == 56 || service == 247 ? 5u : 4u;
+    }
+    for (index = 0; index < count; ++index) args[index] = linux_arg(process, index);
+    if (process->argument_fault) return linux_error(LINUX_EFAULT);
+    if (TUX_MIPS(process)) {
+        if (number == 4007u) args[3] = 0; /* waitpid */
+        if (service == 22u) { /* pipe returns two descriptors in v0 and v1 */
+            uint64_t writer;
+            value = bsd_pipe(process, 0, &writer);
+            if (value <= UINT32_MAX) {
+                if (wide) cpu->mips64.gpr[3] = writer;
+                else cpu->mips.gpr[3] = (uint32_t)writer;
+            }
+            return value;
+        }
+        if (service == 293u && (args[1] & 0x80u)) args[1] = (args[1] & ~UINT64_C(0x80)) | 0x800u; /* O_NONBLOCK */
+    } else if (cpu->arch == XXEMUL_ARCH_RISCV) {
+        service = TUX_FIND(tux_arm64, number); /* asm-generic */
+        if (!wide) {
+            if (number == 222u) args[5] *= LINUX_PAGE; /* mmap2 */
+            if (number == 62u && tux_narrow(process, 140u, args, &value)) return value; /* llseek */
+            if (service == UINT32_MAX) service = TUX_FIND(tux_time64, number);
+            process->wide_time = number >= 403u && number <= 423u;
+        }
+        if (service == UINT32_MAX && number >= 424u && number < 512u) service = number;
+    } else if (cpu->arch == XXEMUL_ARCH_PPC) {
+        if (!wide && (number == 19u || number == 140u || number == 192u) && tux_narrow(process, number, args, &value)) return value;
+        if (number == 7u) args[3] = 0; /* waitpid */
+        service = TUX_FIND(tux_ppc, number);
+        if (!wide && service == UINT32_MAX) {
+            service = TUX_FIND(tux_time64, number);
+            process->wide_time = service != UINT32_MAX;
+        }
+    } else if (!wide) {
         if (tux_narrow(process, number, args, &value)) return value;
         service = TUX_FIND(tux_i386, number);
         if (service == UINT32_MAX || (arm && (number == 217u || number == 220u))) service = arm ? TUX_FIND(tux_arm, number) : TUX_FIND(tux_i386_high, number);
@@ -1228,6 +1415,10 @@ static uint64_t tux_dispatch(xxemul_linux_process *process, uint32_t number)
     }
     fd = (int)(int32_t)args[0];
     switch (service) {
+        case 53: return bsd_local_pair(process, args);
+        case 213: case 232: case 233: case 253: case 254: case 255: case 281: case 282:
+        case 283: case 284: case 286: case 287: case 289: case 290: case 291: case 294: case 309: case 441:
+            return tux_event_call(process, service, args);
         case 0: return bsd_read(process, fd, args[1], args[2], 0);
         case 1: return bsd_write(process, fd, args[1], args[2], 0);
         case 19: return bsd_read(process, fd, args[1], args[2], 1);
@@ -1311,8 +1502,8 @@ static uint64_t tux_dispatch(xxemul_linux_process *process, uint32_t number)
                 value = netbsd_deadline(process, args[2], 0, 0, &deadline);
                 if (value) return value;
                 if (args[3]) {
-                    if (!linux_guest_value(process, args[3], 8u, &value)) return linux_error(LINUX_EFAULT);
-                    if (netbsd_wait_mask(process, value & ~TUX_NEVER)) return linux_error(BSD_EINTR);
+                    if (!tux_read_mask(process, args[3], &value)) return linux_error(LINUX_EFAULT);
+                    if (netbsd_wait_mask(process, value & ~TUX_NEVER(process))) return linux_error(BSD_EINTR);
                 }
             }
             return netbsd_wait_done(process, netbsd_poll(process, args[0], args[1], deadline));
@@ -1328,8 +1519,8 @@ static uint64_t tux_dispatch(xxemul_linux_process *process, uint32_t number)
                 if (args[5]) { /* { the set, its size } */
                     if (!linux_guest_value(process, args[5], wide ? 8u : 4u, &value)) return linux_error(LINUX_EFAULT);
                     if (value) {
-                        if (!linux_guest_value(process, value, 8u, &value)) return linux_error(LINUX_EFAULT);
-                        if (netbsd_wait_mask(process, value & ~TUX_NEVER)) return linux_error(BSD_EINTR);
+                        if (!tux_read_mask(process, value, &value)) return linux_error(LINUX_EFAULT);
+                        if (netbsd_wait_mask(process, value & ~TUX_NEVER(process))) return linux_error(BSD_EINTR);
                     }
                 }
             }
@@ -1341,7 +1532,7 @@ static uint64_t tux_dispatch(xxemul_linux_process *process, uint32_t number)
         case 57: return bsd_fork(process, 0);
         case 58: return bsd_fork(process, 1);
         case 56:
-            if (wide && !arm) return tux_clone(process, args[0], args[1], args[2], args[3], args[4]);
+            if (wide && cpu->arch == XXEMUL_ARCH_X86) return tux_clone(process, args[0], args[1], args[2], args[3], args[4]);
             return tux_clone(process, args[0], args[1], args[2], args[4], args[3]);
         case 59: return netbsd_execve(process, args[0], args[1], args[2]);
         case 322: return bsd_execve(process, 1, args[1], args[2], args[3], args[4]);
@@ -1364,15 +1555,18 @@ static uint64_t tux_dispatch(xxemul_linux_process *process, uint32_t number)
         case 62: return (uint32_t)args[1] == 64u ? 0 : bsd_kill(process, args[0], args[1]);
         case 200: return tux_thread_kill(process, args[0], args[1]);
         case 234: return tux_thread_kill(process, args[1], args[2]);
-        case 13: return args[3] == 8u ? tux_sigaction(process, args) : linux_error(LINUX_EINVAL);
+        case 13: return args[3] == tux_mask_size(process) ? tux_sigaction(process, args) : linux_error(LINUX_EINVAL);
         case 14: return tux_sigprocmask(process, args);
         case 15: return tux_sigreturn(process, 1);
-        case 127: return linux_guest_store(process, args[0], 8u, (self->pending | process->bsd_pending) >> 1) ? 0 : linux_error(LINUX_EFAULT);
+        case 127:
+            if (args[1] != tux_mask_size(process)) return linux_error(LINUX_EINVAL);
+            if (TUX_MIPS(process) && !linux_guest_store(process, args[0] + 8u, 8u, 0)) return linux_error(LINUX_EFAULT);
+            return linux_guest_store(process, args[0], 8u, tux_mask_words(process, (self->pending | process->bsd_pending) >> 1)) ? 0 : linux_error(LINUX_EFAULT);
         case 128: return tux_sigwait(process, args);
         case 130: case 34:                                                           /* rt_sigsuspend, pause */
             if (service == 130) {
-                if (!linux_guest_value(process, args[0], 8u, &value)) return linux_error(LINUX_EFAULT);
-                if (netbsd_wait_mask(process, value & ~TUX_NEVER)) return linux_error(BSD_EINTR);
+                if (!tux_read_mask(process, args[0], &value)) return linux_error(LINUX_EFAULT);
+                if (netbsd_wait_mask(process, value & ~TUX_NEVER(process))) return linux_error(BSD_EINTR);
             }
             return freebsd_wait(process, BSD_SLEEP_CHANNEL, BSD_FOREVER, BSD_EINTR, 0);
         case 131: return tux_sigaltstack(process, args[0], args[1]);
@@ -1451,14 +1645,18 @@ static uint64_t tux_dispatch(xxemul_linux_process *process, uint32_t number)
             value = bsd_socket_wait(process, fd, 0, linux_sys_accept(process, fd, args[1], args[2], service == 288 ? args[3] : 0u));
             if (value < LINUX_MAX_FDS && self->state != BSD_THREAD_WAITING) process->fd_cloexec[value] = service == 288 && (args[3] & 0x80000u);
             return value;
-        case 44:
-            if (arm && !wide && number == 289u) args[4] = args[5] = 0;               /* send */
-            return linux_sys_sendto(process, fd, args[1], args[2], args[4], args[5]);
-        case 45:
-            if (arm && !wide && number == 291u) args[4] = args[5] = 0;               /* recv */
+        case 44: case 45: case 48: {
+            linux_file *file = linux_fd(process, fd);
+            if (service == 48) return file && BSD_LOCAL_FILE(file) ? bsd_local_shutdown(process, file, args[1]) : linux_sys_shutdown(process, fd, args[1]);
             bsd_socket_begin(process);
+            if (file && BSD_LOCAL_FILE(file)) {
+                if (file->kind >= BSD_PTY_MASTER) return linux_error(88); /* ENOTSOCK */
+                return bsd_local_io(process, file, service == 44, args[1], args[2], (unsigned)args[3]);
+            }
+            if (arm && !wide && (number == 289u || number == 291u)) args[4] = args[5] = 0; /* send, recv */
+            if (service == 44) return linux_sys_sendto(process, fd, args[1], args[2], args[4], args[5]);
             return bsd_socket_wait(process, fd, args[3] & 0x40u ? 0x80u : 0u, linux_sys_recvfrom(process, fd, args[1], args[2], args[4], args[5]));
-        case 48: return linux_sys_shutdown(process, fd, args[1]);
+        }
         case 49: return linux_sys_bind(process, fd, args[1], args[2]);
         case 50: return linux_sys_listen(process, fd, args[1]);
         case 51: return linux_sys_getsockname(process, fd, args[1], args[2], 0);

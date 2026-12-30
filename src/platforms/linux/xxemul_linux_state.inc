@@ -19,6 +19,8 @@
  *         (1 = stored), then the stored pages; absent pages are all zero
  *   u32   size of the ELF loader cursor (0 without a primary ET_DYN image) and
  *         the cursor (xxemul_elf_primary_save_cursor)
+ *   optional BSD metadata: u32 mode count, then pairs of u32 mode and path string
+ *         and optional u32 link count, then u32 kind, u64 inode, name and target strings
  *
  * The Linux file model reads a whole file at open and writes it back at close,
  * so a description owns no host handle: its content travels in the state and
@@ -35,6 +37,8 @@
 
 typedef struct linux_state_prepared {
     xxemul_linux_process *process; /* detached replacement; owns its buffers */
+    bsd_mode_entry *modes;
+    bsd_link_entry *links;
     int image_reused;              /* process->image is the live process's object */
     uint8_t *cursor;               /* ELF loader cursor, checked against the live loader */
     size_t cursor_size;
@@ -185,6 +189,28 @@ xxemul_status xxemul_linux_state_save(xxemul *emulator, xxemul_state_buffer *out
     cursor_size = xxemul_elf_primary_save_cursor(emulator, cursor, sizeof(cursor));
     xxemul_state_put_u32(out, (uint32_t)cursor_size);
     xxemul_state_put(out, cursor, cursor_size);
+    if (BSD_GUEST(process) && process->family && (process->family->modes || process->family->links)) {
+        const bsd_mode_entry *entry;
+        uint32_t count = 0;
+        for (entry = process->family->modes; entry; entry = entry->next) ++count;
+        xxemul_state_put_u32(out, count);
+        for (entry = process->family->modes; entry; entry = entry->next) {
+            xxemul_state_put_u32(out, entry->mode);
+            xxemul_state_put_string(out, entry->path);
+        }
+        if (process->family->links) {
+            const bsd_link_entry *link;
+            count = 0;
+            for (link = process->family->links; link; link = link->next) ++count;
+            xxemul_state_put_u32(out, count);
+            for (link = process->family->links; link; link = link->next) {
+                xxemul_state_put_u32(out, link->kind);
+                xxemul_state_put_u64(out, link->inode);
+                xxemul_state_put_string(out, link->name);
+                xxemul_state_put_string(out, link->target);
+            }
+        }
+    }
     return XXEMUL_STATUS_OK;
 }
 
@@ -195,6 +221,8 @@ void xxemul_linux_state_discard(void *opaque)
     xxemul_linux_process *process;
     size_t index;
     if (!prepared) return;
+    bsd_modes_free(prepared->modes);
+    bsd_links_free(prepared->links);
     process = prepared->process;
     if (process) {
         for (index = 0u; process->files && index < LINUX_MAX_FILES; ++index) free(process->files[index].data);
@@ -214,6 +242,61 @@ void xxemul_linux_state_discard(void *opaque)
 
 /* Force a terminator into a fixed text field read from a file. */
 #define LINUX_STATE_TERMINATE(field) ((field)[sizeof(field) - 1u] = '\0')
+
+/* A descriptor's stored contents and its references to other open
+ * descriptions must be usable immediately after restoring the state. */
+static int linux_state_device_valid(const xxemul_linux_process *process, const linux_file *file)
+{
+    size_t i;
+    if (BSD_LOCAL_FILE(file)) {
+        const linux_file *peer = bsd_local_peer(process, file);
+        if (file->size < sizeof(bsd_local_state)) return 0;
+        if (file->peer != -1) {
+            int kind = file->kind == BSD_PTY_MASTER ? BSD_PTY_SLAVE : file->kind == BSD_PTY_SLAVE ? BSD_PTY_MASTER : file->kind;
+            if (!peer || !peer->open || peer->kind != kind || peer->peer != (int)(file - process->files)) return 0;
+        }
+        if (file->kind == BSD_LOCAL_DGRAM || file->kind == BSD_LOCAL_SEQPACKET) {
+            for (i = sizeof(bsd_local_state); i < file->size;) {
+                uint32_t length;
+                if (file->size - i < 4u) return 0;
+                memcpy(&length, file->data + i, 4u);
+                if (length > file->size - i - 4u) return 0;
+                i += 4u + length;
+            }
+        }
+        return 1;
+    }
+    switch (file->kind) {
+        case BSD_REGULAR: case BSD_KQUEUE: return 1;
+        case TUX_EVENTFD: case TUX_TIMERFD: case TUX_SIGNALFD: return file->size == sizeof(tux_counter);
+        case TUX_EPOLL: {
+            const tux_epoll *queue = (const tux_epoll *)file->data;
+            if (file->size != sizeof(*queue)) return 0;
+            for (i = 0; i < LINUX_MAX_FDS; ++i) {
+                const tux_interest *item = &queue->items[i];
+                if (!item->file) continue;
+                if (item->fd < 0 || item->fd >= LINUX_MAX_FDS || item->file < 3 || item->file >= LINUX_MAX_FILES ||
+                    !process->files[item->file].open || process->files[item->file].kind == TUX_EPOLL) return 0;
+            }
+            return 1;
+        }
+        case TUX_INOTIFY: {
+            const tux_inotify *state = (const tux_inotify *)file->data;
+            if (file->size < sizeof(*state)) return 0;
+            for (i = 0; i < LINUX_MAX_FDS; ++i)
+                if (state->items[i].wd && !memchr(state->items[i].path, 0, sizeof(state->items[i].path))) return 0;
+            for (i = sizeof(*state); i < file->size;) {
+                size_t length;
+                if (file->size - i < 16u) return 0;
+                length = (size_t)linux_load_value(process, file->data + i + 12u, 4);
+                if (length > file->size - i - 16u) return 0;
+                i += 16u + length;
+            }
+            return 1;
+        }
+        default: return 0;
+    }
+}
 
 xxemul_status xxemul_linux_state_prepare(xxemul *emulator, const uint8_t *data, size_t size, void **result,
                                          char *error, size_t error_size)
@@ -358,6 +441,7 @@ xxemul_status xxemul_linux_state_prepare(xxemul *emulator, const uint8_t *data, 
     if (process->exec_fd >= 0 && !process->files[process->exec_fd].used) goto failed;
     for (index = 3u; index < LINUX_MAX_FILES; ++index) { /* the two ends of a pipe belong together */
         const linux_file *file = &process->files[index], *other;
+        if (!linux_state_device_valid(process, file)) goto failed;
         if (file->pipe <= 1 || file->peer < 0) continue;
         other = &process->files[file->peer];
         if (file->peer < 3 || other->peer != (int)index || other->pipe != (file->pipe == BSD_PIPE_READ ? BSD_PIPE_WRITE : BSD_PIPE_READ)) goto failed;
@@ -365,6 +449,7 @@ xxemul_status xxemul_linux_state_prepare(xxemul *emulator, const uint8_t *data, 
     for (index = 0u; index < LINUX_MAX_MAPS; ++index) {
         linux_map *map = &process->maps[index];
         if (!map->used) continue;
+        if (map->shared && map->fd >= 3 && process->files[map->fd].kind >= BSD_LOCAL_STREAM) goto failed;
         map->data = (uint8_t *)calloc(1u, (size_t)map->size);
         if (!map->data) goto no_memory;
         if (!linux_state_get_pages(&cursor, map->data, (size_t)map->size)) goto failed;
@@ -380,6 +465,48 @@ xxemul_status xxemul_linux_state_prepare(xxemul *emulator, const uint8_t *data, 
         if (!prepared->cursor) goto no_memory;
         memcpy(prepared->cursor, bytes, cursor_size);
         prepared->cursor_size = cursor_size;
+    }
+    if (BSD_GUEST(process) && cursor.offset < cursor.size) {
+        const uint32_t count = xxemul_state_get_u32(&cursor);
+        if (cursor.failed || !live->family || count > (cursor.size - cursor.offset) / 9u) goto failed;
+        for (index = 0; index < count; ++index) {
+            const unsigned mode = xxemul_state_get_u32(&cursor);
+            char *path = xxemul_state_get_string(&cursor, 1099u, NULL);
+            bsd_mode_entry *entry;
+            if (!path || !*path || mode > 07777u) { free(path); goto failed; }
+            entry = (bsd_mode_entry *)calloc(1u, sizeof(*entry));
+            if (!entry) { free(path); goto no_memory; }
+            entry->mode = mode;
+            memcpy(entry->path, path, strlen(path) + 1u);
+            free(path);
+            entry->next = prepared->modes;
+            prepared->modes = entry;
+        }
+    }
+    if (BSD_GUEST(process) && cursor.offset < cursor.size) {
+        const uint32_t count = xxemul_state_get_u32(&cursor);
+        bsd_link_entry **slot = &prepared->links;
+        if (cursor.failed || count > (cursor.size - cursor.offset) / 22u) goto failed;
+        for (index = 0; index < count; ++index) {
+            const unsigned kind = xxemul_state_get_u32(&cursor);
+            const uint64_t inode = xxemul_state_get_u64(&cursor);
+            char *name = xxemul_state_get_string(&cursor, 1099u, NULL);
+            char *target = xxemul_state_get_string(&cursor, 1099u, NULL);
+            if (!name || name[0] != '/' || !name[1] || !target || !*target || kind > BSD_LINK_SYMLINK || !inode) {
+                free(name);
+                free(target);
+                goto failed;
+            }
+            *slot = (bsd_link_entry *)calloc(1u, sizeof(**slot));
+            if (!*slot) { free(name); free(target); goto no_memory; }
+            (*slot)->kind = kind;
+            (*slot)->inode = inode;
+            strcpy((*slot)->name, name);
+            strcpy((*slot)->target, target);
+            free(name);
+            free(target);
+            slot = &(*slot)->next;
+        }
     }
     if (cursor.offset != cursor.size) goto failed;
     if (xxemul_elf_primary_check_cursor(emulator, prepared->cursor, prepared->cursor_size) != XXEMUL_STATUS_OK) {
@@ -452,6 +579,12 @@ void xxemul_linux_state_commit(xxemul *emulator, void *opaque)
     /* Pointer fix-up: host-owned members stay those of the live process. */
     process->emulator = emulator;
     process->family = live->family;
+    if (process->family) {
+        bsd_modes_free(process->family->modes);
+        process->family->modes = prepared->modes;
+        bsd_links_free(process->family->links);
+        process->family->links = prepared->links;
+    }
     process->self_data = live->self_data;
     process->self_size = live->self_size;
     process->mounts = live->mounts; /* the folders of this run */

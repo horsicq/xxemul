@@ -1,11 +1,35 @@
 /* Copyright (c) 2026 hors<horsicq@gmail.com>
  * SPDX-License-Identifier: MIT */
 /* AArch64 floating point and Advanced SIMD, read from the instruction word.
- * It serves what xxemul_arm_simd.h does not describe. Round to nearest, no
- * exception flags. Included by xxemul_arm.c. */
+ * It serves what xxemul_arm_simd.h does not describe. Included by xxemul_arm.c. */
 #ifndef XXEMUL_ARM_FP_H
 #define XXEMUL_ARM_FP_H
 #include <math.h>
+
+static inline int arm_fp_data(uint32_t word)
+{
+    return (word & 0x0e000000u) == 0x0e000000u;
+}
+
+static inline void arm_fp_begin(const xxemul_arm_state *state, fenv_t *saved)
+{
+    static const int modes[] = { FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO };
+    xxemul_fp_begin(saved, modes[state->fpcr >> 22 & 3u]);
+}
+
+static inline void arm_fp_accrue(xxemul_arm_state *state, int flags)
+{
+    if (flags & FE_INVALID) state->fpsr |= 1u;
+    if (flags & FE_DIVBYZERO) state->fpsr |= 2u;
+    if (flags & FE_OVERFLOW) state->fpsr |= 4u;
+    if (flags & FE_UNDERFLOW) state->fpsr |= 8u;
+    if (flags & FE_INEXACT) state->fpsr |= 16u;
+}
+
+static inline void arm_fp_end(xxemul_arm_state *state, const fenv_t *saved)
+{
+    arm_fp_accrue(state, xxemul_fp_end(saved));
+}
 
 static double fp_get(const uint8_t *v, unsigned i, unsigned size)
 {
@@ -55,19 +79,50 @@ static double fp_binary(unsigned op, double x, double y, unsigned size)
 #undef FP_DO
     return r != r ? (double)NAN : r;
 }
+/* Cached scalar arithmetic has a known width and operation. Test only the
+ * result on the common path. For a NaN, retain the same operand priority,
+ * quieting and default value as the general interpreter. */
+static inline double fp_arithmetic(unsigned op, double x, double y, unsigned size)
+{
+    double result;
+    switch (op) {
+        case 0: result = x * y; break;
+        case 1: result = x / y; break;
+        case 2: result = x + y; break;
+        default: result = x - y; break;
+    }
+    return result == result ? result : fp_binary(op, x, y, size);
+}
+
+/* Explicit rounding instructions ignore FPCR. Separating the fraction
+ * also avoids a spurious inexact from floor/ceil on invalid conversions. */
+static double fp_integral(double x, unsigned mode)
+{
+    double integral;
+    const double fraction = modf(x, &integral);
+    if (fraction == 0.0 || fraction != fraction) return integral;
+    const double magnitude = fabs(fraction);
+    /* With a nonzero fraction the integral part fits in int64_t. */
+    if ((mode == 0 && (magnitude > 0.5 || (magnitude == 0.5 && ((int64_t)integral & 1)))) ||
+        (mode == 1 && fraction > 0) || (mode == 2 && fraction < 0) || (mode == 4 && magnitude >= 0.5))
+        integral += copysign(1.0, fraction);
+    return copysign(integral, x);
+}
+
 static uint64_t fp_to_integer(double x, unsigned bits, int is_signed, unsigned mode)
 {
-    /* A C cast already truncates. The saturation checks can use the
-     * unrounded input for that mode, including values just below `low`. */
-    if (mode != 3)
-        x = mode == 0 ? nearbyint(x) : mode == 1 ? ceil(x) : mode == 2 ? floor(x) : mode == 4 ? (x < 0 ? ceil(x - 0.5) : floor(x + 0.5)) : trunc(x);
-    if (x != x) return 0;
     const double top = bits == 32 ? (is_signed ? 2147483648.0 : 4294967296.0)
                                   : (is_signed ? 9223372036854775808.0 : 18446744073709551616.0);
     const double low = is_signed ? -top : 0;
-    if (x >= top) return is_signed ? (UINT64_C(1) << (bits - 1)) - 1 : bits == 64 ? UINT64_MAX : (UINT64_C(1) << bits) - 1;
-    if (x <= low) return is_signed ? (bits == 64 ? UINT64_C(1) << 63 : UINT64_C(0x80000000)) : 0;
-    return is_signed ? (uint64_t)(int64_t)x & (bits == 64 ? UINT64_MAX : UINT32_MAX) : (uint64_t)x;
+    const double rounded = fp_integral(x, mode);
+    if (!(rounded >= low && rounded < top)) {
+        (void)feraiseexcept(FE_INVALID);
+        if (x != x) return 0;
+        if (rounded >= top) return is_signed ? (UINT64_C(1) << (bits - 1)) - 1 : bits == 64 ? UINT64_MAX : UINT32_MAX;
+        return is_signed ? UINT64_C(1) << (bits - 1) : 0;
+    }
+    if (rounded != x) (void)feraiseexcept(FE_INEXACT);
+    return is_signed ? (uint64_t)(int64_t)rounded & (bits == 64 ? UINT64_MAX : UINT32_MAX) : (uint64_t)rounded;
 }
 static void fp_from_integer(uint8_t *v, unsigned i, unsigned size, uint64_t value, int is_signed, unsigned fraction)
 {
@@ -86,13 +141,18 @@ static uint32_t fp_nzcv(double x, double y)
     return x != x || y != y ? UINT32_C(0x30000000) : x == y ? UINT32_C(0x60000000)
                                           : x < y ? UINT32_C(0x80000000) : UINT32_C(0x20000000);
 }
-static void fp_flags(xxemul *e, double x, double y)
+static void fp_flags(xxemul *e, double x, double y, int signal_nan)
 {
+    if (signal_nan && (x != x || y != y)) e->arm.fpsr |= 1u; /* FCMPE/FCCMPE */
     e->arm.pstate = (e->arm.pstate & UINT32_C(0x0fffffff)) | fp_nzcv(x, y);
 }
 static double fp_sqrt(double x, unsigned size)
 {
-    return x < 0 ? (double)NAN : size == 4 ? (double)sqrtf((float)x) : sqrt(x);
+    if (x < 0) {
+        (void)feraiseexcept(FE_INVALID);
+        return (double)NAN;
+    }
+    return size == 4 ? (double)sqrtf((float)x) : sqrt(x);
 }
 static uint64_t fp_constant(unsigned v, unsigned size)
 {
@@ -200,7 +260,7 @@ enum {
     FP_SCALAR_WIDTH, FP_SCALAR_FROM_INT, FP_SCALAR_TO_INT,
     FP_SCALAR_READ, FP_SCALAR_WRITE, FP_SCALAR_IMMEDIATE
 };
-enum { FP_SCALAR_SIGNED = 1, FP_SCALAR_WIDE = 2, FP_SCALAR_ZERO = 1 };
+enum { FP_SCALAR_SIGNED = 1, FP_SCALAR_WIDE = 2, FP_SCALAR_ZERO = 1, FP_SCALAR_SIGNAL_NAN = 2 };
 typedef struct fp_scalar_operation {
     uint8_t kind, size, control, argument;
 } fp_scalar_operation;
@@ -228,6 +288,7 @@ static fp_scalar_operation fp_scalar_decode(uint32_t w)
         } else if ((w & 0xfc07u) == 0x2000u) {
             op.kind = FP_SCALAR_COMPARE;
             if (w & 8) op.control = FP_SCALAR_ZERO;
+            if (w & 16) op.control |= FP_SCALAR_SIGNAL_NAN;
         } else if ((w & 0x1fe0u) == 0x1000u) {
             op.kind = FP_SCALAR_IMMEDIATE;
             op.argument = (uint8_t)(w >> 13);
@@ -266,9 +327,16 @@ static inline void fp_scalar_binary(xxemul *e, unsigned d, unsigned n, unsigned 
     fp_scalar_put(e->arm.v[d], size, fp_binary(op, x, y, size));
 }
 
+static inline void fp_scalar_arithmetic(xxemul *e, unsigned d, unsigned n, unsigned m, unsigned size, unsigned op)
+{
+    const double x = fp_get(e->arm.v[n], 0, size), y = fp_get(e->arm.v[m], 0, size);
+    fp_scalar_put(e->arm.v[d], size, fp_arithmetic(op, x, y, size));
+}
+
 static inline void fp_scalar_compare(xxemul *e, unsigned n, unsigned m, unsigned size, unsigned control)
 {
-    fp_flags(e, fp_get(e->arm.v[n], 0, size), control & FP_SCALAR_ZERO ? 0.0 : fp_get(e->arm.v[m], 0, size));
+    fp_flags(e, fp_get(e->arm.v[n], 0, size), control & FP_SCALAR_ZERO ? 0.0 : fp_get(e->arm.v[m], 0, size),
+             control & FP_SCALAR_SIGNAL_NAN);
 }
 
 static void fp_scalar_execute(xxemul *e, unsigned kind, unsigned d, unsigned n, unsigned m,
@@ -306,7 +374,8 @@ static void fp_scalar_execute(xxemul *e, unsigned kind, unsigned d, unsigned n, 
             fp_from_integer(to, 0, size, value, control & FP_SCALAR_SIGNED, 0);
             break;
         case FP_SCALAR_TO_INT:
-            if (d != 31) e->arm.gpr[d] = fp_to_integer(fp_get(from, 0, size), control & FP_SCALAR_WIDE ? 64 : 32, control & FP_SCALAR_SIGNED, argument);
+            value = fp_to_integer(fp_get(from, 0, size), control & FP_SCALAR_WIDE ? 64 : 32, control & FP_SCALAR_SIGNED, argument);
+            if (d != 31) e->arm.gpr[d] = value;
             return;
         case FP_SCALAR_READ:
             if (d != 31) e->arm.gpr[d] = arm_vector_lane(from, 0, size);
@@ -354,13 +423,15 @@ static int fp_scalar(xxemul *e, uint32_t w)
         const unsigned op = w >> 15 & 63;
         const double x = fp_get(from, 0, size);
         if (op < 8 || op > 15 || op == 13) return 0;
-        fp_scalar_put(to, size, op == 9 ? ceil(x) : op == 10 ? floor(x) : op == 11 ? trunc(x)
-                         : op == 12 ? copysign(x < 0 ? ceil(x - 0.5) : floor(x + 0.5), x) : nearbyint(x));
+        /* FRINTX and FRINTI use FPCR. Only FRINTX signals inexact. */
+        const double rounded = fp_integral(x, op >= 14 ? (e->arm.fpcr >> 22 & 3u) : op - 8);
+        if (op == 14 && x == x && rounded != x) (void)feraiseexcept(FE_INEXACT);
+        fp_scalar_put(to, size, rounded);
     } else if ((w >> 10 & 3) == 3) {
         memmove(to, xxemul_arm_condition_passed(e, (cdisasm_arm_condition)(w >> 12 & 15)) ? from : m, size);
         memset(to + size, 0, 16 - size);
     } else {
-        if (xxemul_arm_condition_passed(e, (cdisasm_arm_condition)(w >> 12 & 15))) fp_flags(e, fp_get(from, 0, size), fp_get(m, 0, size));
+        if (xxemul_arm_condition_passed(e, (cdisasm_arm_condition)(w >> 12 & 15))) fp_flags(e, fp_get(from, 0, size), fp_get(m, 0, size), w & 16u);
         else e->arm.pstate = (e->arm.pstate & UINT32_C(0x0fffffff)) | (w & 15) << 28;
     }
     return 1;

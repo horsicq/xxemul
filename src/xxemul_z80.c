@@ -4,6 +4,7 @@
 #include <string.h>
 
 enum { FC = 1, FN = 2, FP = 4, FX = 8, FH = 16, FY = 32, FZ = 64, FS = 128 };
+enum { UNUSED_PORT_VALUE = 0xff };
 
 static int intel(const xxemul *e)
 {
@@ -338,6 +339,38 @@ static xxemul_status block_memory(xxemul *e, unsigned op, uint32_t *next)
     return XXEMUL_STATUS_OK;
 }
 
+/* One block I/O step still accesses (HL) even when no device is attached. */
+static xxemul_status block_io(xxemul *e, unsigned op, uint32_t *next)
+{
+    const int input = !(op & 1);
+    const int delta = (op & 8) ? -1 : 1;
+    const unsigned count = ((e->z80.bc >> 8) - 1) & 0xffu;
+    uint32_t byte = UNUSED_PORT_VALUE;
+    unsigned sum, f, parity_bits;
+    xxemul_status status = memory(e, e->z80.hl, 1, &byte, input);
+    if (status != XXEMUL_STATUS_OK) return status;
+    e->z80.hl = (e->z80.hl + delta) & 0xffffu;
+    e->z80.bc = (count << 8) | (e->z80.bc & 0xffu);
+
+    /* Input adds C +/- 1 (wrapped to a byte), output adds the updated L. */
+    sum = byte + ((input ? e->z80.bc + delta : e->z80.hl) & 0xffu);
+    f = (byte & FS ? FN : 0) | (sum > 0xff ? FC : 0);
+    parity_bits = (sum & 7) ^ count;
+    if ((op & 0x10) && count) {
+        /* During the repeat cycle XY come from PC, and carry adjusts
+         * the counter used for half-carry and parity only. */
+        unsigned adjusted = count;
+        if (f & FC) adjusted += (f & FN) ? -1 : 1;
+        *next = e->z80.pc & 0xffffu;
+        f |= (count & FS) | ((*next >> 8) & (FX | FY)) | ((count ^ adjusted) & FH);
+        parity_bits ^= adjusted & 7;
+    } else {
+        f |= szxy(count) | (f & FC ? FH : 0);
+    }
+    set_flags(e, f | parity(parity_bits));
+    return XXEMUL_STATUS_OK;
+}
+
 static void decimal_adjust(xxemul *e)
 {
     unsigned f = flags(e);
@@ -414,8 +447,16 @@ static xxemul_status execute(xxemul *e, const cdisasm_z80_instruction *ins, uint
         e->z80_hl_alt = v;
         return XXEMUL_STATUS_OK;
     }
-    if (e->decode_mode == 16 && form->page == CDISASM_Z80_PAGE_ED && (op & 0xe6) == 0xa0)
-        return block_memory(e, op, next);
+    /* No port devices are attached. Immediate IN and all OUT preserve F. */
+    if (IS("out")) return XXEMUL_STATUS_OK;
+    if (IS("in")) {
+        v = UNUSED_PORT_VALUE;
+        if (form->page == CDISASM_Z80_PAGE_ED) set_flags(e, (f & FC) | szxy(v) | parity(v));
+        if (dst->reg == CDISASM_Z80_REG_F) return XXEMUL_STATUS_OK; /* IN F,(C) only sets flags */
+        return reg_access(e, dst->reg, &v, 1);
+    }
+    if (e->decode_mode == 16 && form->page == CDISASM_Z80_PAGE_ED && (op & 0xe4) == 0xa0)
+        return (op & 2) ? block_io(e, op, next) : block_memory(e, op, next);
     if (IS("rld") || IS("rrd")) {
         const unsigned a = e->z80.a;
         TRY(memory(e, e->z80.hl, 1, &v, 0));

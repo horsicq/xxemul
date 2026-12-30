@@ -11,7 +11,7 @@ typedef struct xxemul_riscv_state {
     uint64_t f[32];
     uint64_t pc;
     uint64_t reservation;
-    uint32_t fcsr; /* flags are stored, never raised */
+    uint32_t fcsr; /* frm in bits 7:5, accrued fflags in bits 4:0 */
     uint32_t reservation_size;
 } xxemul_riscv_state;
 

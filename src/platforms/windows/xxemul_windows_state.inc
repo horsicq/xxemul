@@ -1067,7 +1067,9 @@ static xxemul_status win_state_prepare_tree(xxemul *emulator, const uint8_t *dat
     }
     prepared->process = p;
     memcpy(p, raw, sizeof(*p));
-    if (p->module_count > WIN_MAX_MODULES || p->registry.value_count > WIN_REG_VALUES || p->registry.key_count > WIN_REG_KEYS ||
+    if (!memchr(p->console_title, 0, sizeof(p->console_title)) ||
+        p->crt_max_stdio < 3u || p->crt_max_stdio > WIN_MAX_CRT_FDS ||
+        p->module_count > WIN_MAX_MODULES || p->registry.value_count > WIN_REG_VALUES || p->registry.key_count > WIN_REG_KEYS ||
         p->process_tree || p->native_call_active || p->apartment || p->error_info_count > 65536u || p->tree_owner > 1u || depth > 4u || p->process_depth != depth ||
         (live ? p->memory_page_count != live->memory_page_count : p->memory_page_count != (emulator->region_size + 4095u) / 4096u) ||
         p->sparse_count > 4096u || p->sparse_reserved > WIN_SPARSE_MAX_RESERVED ||

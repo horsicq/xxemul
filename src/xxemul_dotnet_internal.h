@@ -6,6 +6,49 @@
 #include "xxemul/xxemul_dotnet.h"
 
 #include "xxemul/xxemul_dotnet_runtime.h"
+
+/* Validate the whole string before testing indexes, including bytes after the
+ * requested range. Surrogate extensions produce the same UTF16 units as
+ * supplementary UTF8 characters. */
+typedef struct utf16_reader {
+    const unsigned char *text;
+    size_t at, size;
+    uint16_t pending;
+} utf16_reader;
+
+static inline int utf16_next(utf16_reader *reader, uint16_t *unit)
+{
+    unsigned first, need, j;
+    uint32_t ch;
+    if (reader->pending) {
+        *unit = reader->pending;
+        reader->pending = 0;
+        return 1;
+    }
+    if (reader->at == reader->size) return 0;
+    first = reader->text[reader->at++];
+    if (first < 0x80) {
+        *unit = (uint16_t)first;
+        return 1;
+    }
+    need = first >= 0xc2 && first <= 0xdf ? 1u : first >= 0xe0 && first <= 0xef ? 2u : first >= 0xf0 && first <= 0xf4 ? 3u : 0u;
+    if (!need || need > reader->size - reader->at) return -1;
+    ch = first & ((1u << (6 - need)) - 1);
+    for (j = 0; j < need; ++j) {
+        unsigned b = reader->text[reader->at++];
+        if ((b & 0xc0) != 0x80) return -1;
+        ch = (ch << 6) | (b & 63);
+    }
+    if ((need == 1 && ch < 0x80) || (need == 2 && ch < 0x800) || (need == 3 && ch < 0x10000) || ch > 0x10ffff) return -1;
+    if (ch >= 0x10000) {
+        ch -= 0x10000;
+        reader->pending = (uint16_t)(0xdc00 + (ch & 1023));
+        ch = 0xd800 + (ch >> 10);
+    }
+    *unit = (uint16_t)ch;
+    return 1;
+}
+
 xxemul_status xxemul_dotnet_debug_console_call(void *context, xxemul_dotnet_vm *vm, const xxemul_dotnet_method_info *method,
                                                const xxemul_dotnet_value *arguments, size_t count, xxemul_dotnet_value *result);
 typedef int (*xxemul_dotnet_intrinsic_filter)(void *context, const xxemul_dotnet_method_info *method);
@@ -65,6 +108,12 @@ struct xxemul_dotnet_bcl_host;
 /* A reader can return UTF-16 units, -1 for EOF, -2 for an I/O error, or
  * tagged UTF-8 bytes that may continue from the host input stream. */
 enum { XXEMUL_DOTNET_BCL_INPUT_STDIN = -3, XXEMUL_DOTNET_BCL_INPUT_UTF8 = 0x10000 };
+void xxemul_dotnet_bcl_process_id(struct xxemul_dotnet_bcl_host *host, uint32_t process_id);
+xxemul_status xxemul_dotnet_vm_gc(xxemul_dotnet_vm *vm, const char *name, uint32_t reference);
+xxemul_status xxemul_dotnet_vm_exit_event(xxemul_dotnet_vm *vm, const xxemul_dotnet_value *arguments, int remove);
+void xxemul_dotnet_bcl_enable_windows_marshalling(struct xxemul_dotnet_bcl_host *host);
+int xxemul_dotnet_bcl_builder_buffer(xxemul_dotnet_vm *vm, uint32_t reference, uint16_t **units,
+                                     size_t **length, size_t *capacity);
 void xxemul_dotnet_bcl_input(struct xxemul_dotnet_bcl_host *host, int (*read_unit)(void *), void *context);
 const char *xxemul_dotnet_vm_type_name(const xxemul_dotnet_vm *vm, uint32_t token);
 
@@ -80,6 +129,7 @@ typedef struct xxemul_dotnet_type {
     uint8_t open, depth;
 } xxemul_dotnet_type;
 
+xxemul_status xxemul_dotnet_vm_async_resume(xxemul_dotnet_vm *vm, uint32_t reference);
 xxemul_status xxemul_dotnet_vm_async_start(xxemul_dotnet_vm *vm, const xxemul_dotnet_type *state_type, xxemul_dotnet_value address);
 const xxemul_dotnet_type *xxemul_dotnet_vm_closed_type(const xxemul_dotnet_vm *vm, const char *name);
 xxemul_status xxemul_dotnet_vm_compare_guest(xxemul_dotnet_vm *vm, const xxemul_dotnet_type *type,
@@ -108,6 +158,10 @@ xxemul_status xxemul_dotnet_vm_struct_field(xxemul_dotnet_vm *vm, const xxemul_d
                                           const xxemul_dotnet_type *type, size_t index, int store, xxemul_dotnet_value *value);
 xxemul_status xxemul_dotnet_vm_invoke_delegate(xxemul_dotnet_vm *vm, uint32_t reference, const xxemul_dotnet_value *arguments,
                                               size_t count, xxemul_dotnet_value *result);
+xxemul_status xxemul_dotnet_vm_write_field(xxemul_dotnet_vm *vm, size_t index, xxemul_dotnet_value receiver,
+                                          xxemul_dotnet_value value);
+xxemul_status xxemul_dotnet_vm_read_field(xxemul_dotnet_vm *vm, size_t index, xxemul_dotnet_value receiver,
+                                         xxemul_dotnet_value *result);
 xxemul_status xxemul_dotnet_vm_invoke_member(xxemul_dotnet_vm *vm, size_t index, const xxemul_dotnet_value *arguments,
                                             size_t count, xxemul_dotnet_value *result);
 
@@ -136,12 +190,13 @@ typedef struct xxemul_dotnet_method {
     xxemul_dotnet_signature signature;
     xxemul_dotnet_type *locals;
     size_t local_count;
-    uint32_t owner_token;
+    uint32_t owner_token, property_token;
     uint32_t first_generic_param;
     int local_reference;
     xxemul_dotnet_exception_clause *clauses;
     size_t clause_count;
     xxemul_dotnet_pinvoke_info pinvoke;
+    int windows_marshalling;
 } xxemul_dotnet_method;
 
 typedef struct xxemul_dotnet_enum_member {
@@ -158,7 +213,8 @@ typedef struct xxemul_dotnet_class {
     uint32_t first_interface, first_method_impl;
     uint32_t first_generic_param;
     uint32_t field_begin, field_end, method_begin, method_end; /* 1-based list slots (Ptr rows when present). */
-    uint32_t initializer_rid;
+    uint32_t initializer_rid, finalizer_rid, layout_size;
+    uint16_t layout_pack;
     uint32_t enum_member_count;
     xxemul_dotnet_enum_member *enum_members;
 } xxemul_dotnet_class;

@@ -442,8 +442,8 @@ static xxemul_status bcl_decimal_format(xxemul_dotnet_bcl_host *h, xxemul_dotnet
 {
     decimal_number number;
     primitive_digits digits = {{0}, 0, 0, 0};
-    char reversed[29], buffer[240], *out = buffer, prefix = 0;
-    int whole = 0, fraction = 0, required = 0, use_grouping = 0, i;
+    char reversed[29], buffer[240], *out = buffer;
+    int whole = 0, fraction = 0, use_grouping = 0, i;
     xxemul_status status;
     if (!length || (length == 1 && (format[0] == 'G' || format[0] == 'g')))
         return bcl_decimal_text(h, vm, input, text, size);
@@ -464,16 +464,9 @@ static xxemul_status bcl_decimal_format(xxemul_dotnet_bcl_host *h, xxemul_dotnet
         if (length == 1) fraction = 2;
         primitive_round_digits(&digits, digits.scale + fraction);
         whole = 1;
-    } else {
-        int present;
-        if (!primitive_custom_sections(format, length, &digits, &whole, &fraction, &required, &prefix))
-            return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-        present = digits.count - digits.scale;
-        if (fraction > present) fraction = present > required ? present : required;
-    }
+    } else return primitive_custom_format(h, format, length, digits, text, size);
     if (digits.scale > whole) whole = digits.scale;
     if (digits.negative) *out++ = '-';
-    if (prefix) *out++ = prefix;
     out = primitive_fixed_digits(out, &digits, whole, fraction, use_grouping);
     *size = (size_t)(out - buffer);
     *text = host_string(h, buffer, *size);

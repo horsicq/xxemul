@@ -1,7 +1,7 @@
 /* The guest scheduler owns pools and their workers. Queueing a callback never
  * runs guest code synchronously on the submitting thread. */
 enum { WIN_TP_IDLE = WIN_WINDOWS_ONCE_WAIT + 1u, WIN_TP_CALLBACK_WAIT };
-typedef enum win_tp_kind { WIN_TP_WORK, WIN_TP_TIMER, WIN_TP_WAIT, WIN_TP_SIMPLE } win_tp_kind;
+typedef enum win_tp_kind { WIN_TP_WORK, WIN_TP_TIMER, WIN_TP_WAIT, WIN_TP_SIMPLE, WIN_TP_QUEUE } win_tp_kind;
 
 struct win_tp_pool {
     win_tp_pool *next;
@@ -19,14 +19,15 @@ struct win_tp_group {
 };
 
 struct win_tp_object {
-    win_tp_object *next;
+    win_tp_object *next, *queue_owner;
+    uint64_t completion;
     win_tp_pool *pool;
     win_tp_group *group;
     win_tp_kind kind;
     uint64_t id, callback, context, cancel, finalizer, deadline, wait_handle;
     size_t pending, running, in_flight, waiters;
     uint32_t period;
-    uint8_t armed, closed, priority, flags, timer_set;
+    uint8_t armed, closed, priority, flags, timer_set, legacy;
 };
 
 struct win_tp_job {
@@ -290,12 +291,30 @@ static xxemul_status win_threadpool_schedule(xxemul_windows *process, uint64_t *
     return XXEMUL_STATUS_OK;
 }
 
-static void win_tp_finish_job(win_thread_context *thread)
+static void win_timer_queue_signal(xxemul_windows *p, win_tp_object *object)
+{
+    if (!object->running && object->completion) {
+        win_handle *event = win_handle_at(p, object->completion);
+        if (event && event->kind == WIN_HANDLE_EVENT) event->signaled = 1u;
+        object->completion = 0u;
+    }
+}
+
+static void win_tp_finish_job(xxemul_windows *process, win_thread_context *thread)
 {
     win_tp_job *job = thread->tp_job;
     if (!job) return;
     if (job->associated) --job->object->running;
     --job->object->in_flight;
+    if (job->object->legacy) {
+        win_timer_queue_signal(process, job->object);
+        win_tp_object *queue = job->object->queue_owner;
+        if (queue) {
+            --queue->running;
+            --queue->in_flight;
+            win_timer_queue_signal(process, queue);
+        }
+    }
     --job->object->pool->working;
     if (job->object->kind == WIN_TP_SIMPLE) {
         job->object->closed = 1u;
@@ -319,7 +338,7 @@ static void win_threadpool_abandon_thread(xxemul_windows *process, win_thread_co
         group->owner = 0u;
     }
     if (thread->tp_pool) {
-        win_tp_finish_job(thread);
+        win_tp_finish_job(process, thread);
         --thread->tp_pool->workers;
         thread->tp_pool = NULL;
     }
@@ -394,6 +413,10 @@ static xxemul_status win_tp_dispatch_job(xxemul_windows *process, win_thread_con
     win_tp_object *object = job->object;
     ++object->running;
     ++object->in_flight;
+    if (object->queue_owner) {
+        ++object->queue_owner->running;
+        ++object->queue_owner->in_flight;
+    }
     ++object->pool->working;
     job->associated = 1u;
     thread->tp_job = job;
@@ -405,6 +428,11 @@ static xxemul_status win_tp_dispatch_job(xxemul_windows *process, win_thread_con
     const uint64_t args[] = {job->id, object->context, object->id, job->wait_status};
     const unsigned count = object->kind == WIN_TP_SIMPLE ? 2u : object->kind == WIN_TP_WAIT ? 4u : 3u;
     const uint64_t anchor = thread->stack_base - 64u;
+    if (object->legacy) {
+        const uint64_t legacy[] = {object->context, 1u}; /* TimerOrWaitFired */
+        return win_tp_invoke(process, anchor, object->callback, WIN_TP_CALLBACK_RETURN_OFFSET, legacy,
+                             object->kind == WIN_TP_SIMPLE ? 1u : 2u);
+    }
     return win_tp_invoke(process, anchor, object->callback, WIN_TP_CALLBACK_RETURN_OFFSET, args, count);
 }
 
@@ -432,7 +460,7 @@ static xxemul_status win_tp_callback_return(xxemul_windows *process, win_thread_
         process->last_error = last_error;
         if (status != XXEMUL_STATUS_OK || win_dll_after_api(process, sequence, info, &status)) return status;
     }
-    win_tp_finish_job(thread);
+    win_tp_finish_job(process, thread);
     if (process->emulator->arch == XXEMUL_ARCH_ARM) win_arm_branch(process->emulator, process->runtime_base + WIN_TP_WORKER_OFFSET);
     else process->emulator->x86.ip = process->runtime_base + WIN_TP_WORKER_OFFSET;
     /* Run other guests between callbacks even if they consume no time. */
@@ -480,7 +508,7 @@ static uint32_t win_tp_create_object(xxemul_windows *process, win_tp_kind kind, 
     win_tp_state *state = process->threadpool;
     const uint8_t width = win_word_size(process->emulator);
     uint64_t pool_id = 0u, group_id = 0u, cancel = 0u, finalizer = 0u, flags = 0u, priority = 1u;
-    if (!args[0]) return 87u;
+    if (!args[0] && kind != WIN_TP_QUEUE) return 87u;
     if (args[2]) {
         uint64_t version;
         const uint64_t env = args[2];
@@ -689,6 +717,8 @@ static uint32_t win_tp_instance_call(xxemul_windows *process, win_tp_operation o
     return 0u;
 }
 
+#include "xxemul_windows_timer_queue.inc"
+
 static int win_threadpool_api(xxemul_windows *process, const win_api *api, const uint64_t *args, uint64_t return_ip,
                              xxemul_step_info *info, xxemul_status *status)
 {
@@ -704,6 +734,7 @@ static int win_threadpool_api(xxemul_windows *process, const win_api *api, const
     uint32_t error;
     const win_tp_operation op = entry->op;
     if (!win_threadpool_state(process)) error = 8u;
+    else if (op >= WIN_TP_LEGACY_WORK) error = win_timer_queue_call(process, op, args, &result);
     else if (op <= WIN_TP_MAXIMUM) error = win_tp_pool_call(process, op, args, &result);
     else if (op <= WIN_TP_CLOSE_MEMBERS) error = win_tp_group_call(process, op, args, &result);
     else if (op <= WIN_TP_SUBMIT_SIMPLE) error = win_tp_create_object(process, (win_tp_kind)(op - WIN_TP_CREATE_WORK), args, &result);

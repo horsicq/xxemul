@@ -40,10 +40,13 @@ typedef enum bcl_kind {
     BCL_ENCODING,
     BCL_ASSEMBLY,
     BCL_METHOD,
+    BCL_FIELD,
     BCL_TYPE,
     BCL_RESOURCE_MANAGER,
     BCL_WRITER,
     BCL_DOMAIN,
+    BCL_PROCESS,
+    BCL_FILE_INFO,
     BCL_DELEGATE,
     BCL_CONSTANT,
     BCL_ENUMERATOR,
@@ -61,11 +64,14 @@ typedef enum bcl_kind {
     BCL_THREAD,
     BCL_WORK_ITEM,
     BCL_WAIT_HANDLE,
+    BCL_TIMER,
+    BCL_SEMAPHORE,
     BCL_TASK,
+    BCL_PARALLEL_QUERY,
     BCL_REGEX,
     BCL_PROPERTY
 } bcl_kind;
-enum { BCL_NOT_STARTED, BCL_RUNNABLE, BCL_RUNNING, BCL_FINISHED };
+enum { BCL_NOT_STARTED, BCL_RUNNABLE, BCL_RUNNING, BCL_FINISHED, BCL_DELAYED, BCL_SUSPENDED };
 struct bcl_object {
     bcl_object *next, *same_hash;
     xxemul_dotnet_vm *vm;
@@ -238,6 +244,7 @@ enum {
     METHOD_OpenRead = 66,
     METHOD_Format = 67,
     METHOD_GetHashCode = 68,
+    METHOD_ReadByte, METHOD_WriteByte, METHOD_set_Position, METHOD_CopyTo,
 };
 static const char *const bcl_name_names[] = {
     NULL,
@@ -309,6 +316,10 @@ static const char *const bcl_name_names[] = {
     [METHOD_OpenRead] = "OpenRead",
     [METHOD_Format] = "Format",
     [METHOD_GetHashCode] = "GetHashCode",
+    [METHOD_ReadByte] = "ReadByte",
+    [METHOD_WriteByte] = "WriteByte",
+    [METHOD_set_Position] = "set_Position",
+    [METHOD_CopyTo] = "CopyTo",
 };
 
 struct xxemul_dotnet_bcl_host {
@@ -322,9 +333,12 @@ struct xxemul_dotnet_bcl_host {
     uint64_t remaining_instructions;
     xxemul_dotnet_bcl_pinvoke_callback pinvoke_callback;
     void *pinvoke_context;
+    int windows_marshalling;
     uint64_t max_native_instructions, remaining_native_instructions;
     uint32_t native_last_error, exit_code;
     uint32_t thread_id, thread_reference, next_thread_id;
+    uint64_t wait_milliseconds;
+    struct bcl_monitor_waiter *waiters;
     unsigned executing, invoke_depth, exit_requested, native_address_fault, linq_depth;
     struct bcl_root *roots;
     int (*input_callback)(void *);
@@ -332,6 +346,9 @@ struct xxemul_dotnet_bcl_host {
     int input_skip_lf;
     int input_pending;
     char *entry_path, *filesystem_root;
+    uint32_t process_id;
+    int argc;
+    const char *const *argv;
     bcl_virtual_file *files;
     char diagnostic[512];
 };
@@ -380,11 +397,14 @@ static xxemul_status bcl_tuple_string(xxemul_dotnet_bcl_host *, xxemul_dotnet_vm
 static xxemul_status bcl_keyvalue_text(xxemul_dotnet_bcl_host *, xxemul_dotnet_vm *, const xxemul_dotnet_type *,
     xxemul_dotnet_value, char **, size_t *);
 static xxemul_status bcl_builder_string(xxemul_dotnet_bcl_host *, xxemul_dotnet_vm *, uint32_t, char **, size_t *);
+static xxemul_status bcl_big_text(xxemul_dotnet_bcl_host *, xxemul_dotnet_vm *, xxemul_dotnet_value, char **, size_t *);
 static xxemul_status bcl_decimal_text(xxemul_dotnet_bcl_host *, xxemul_dotnet_vm *, xxemul_dotnet_value, char **, size_t *);
 static xxemul_status bcl_decimal_format(xxemul_dotnet_bcl_host *, xxemul_dotnet_vm *, xxemul_dotnet_value,
     const char *, size_t, char **, size_t *);
 static xxemul_status bcl_decimal_field(xxemul_dotnet_vm *, const char *, int, xxemul_dotnet_value *, int *);
 static xxemul_status bcl_clock_field(xxemul_dotnet_vm *, const char *, const char *, int, xxemul_dotnet_value *, int *);
+static xxemul_status bcl_guid_format(xxemul_dotnet_bcl_host *, xxemul_dotnet_vm *, xxemul_dotnet_value,
+                                     const char *, size_t, char **, size_t *);
 static xxemul_status bcl_clock_format(xxemul_dotnet_bcl_host *, xxemul_dotnet_vm *, const char *, xxemul_dotnet_value,
     int, const char *, size_t, char **, size_t *);
 static xxemul_status bcl_clock_order(xxemul_dotnet_vm *, const xxemul_dotnet_type *, xxemul_dotnet_value,
@@ -569,48 +589,6 @@ static xxemul_status text_result(xxemul_dotnet_vm *vm, const char *s, size_t n, 
     if (status == XXEMUL_STATUS_OK) *out = object_value(r);
     return status;
 }
-/* Validate the whole string before testing indexes, including bytes after the
- * requested range. Surrogate extensions produce the same UTF16 units as
- * supplementary UTF8 characters. */
-typedef struct utf16_reader {
-    const unsigned char *text;
-    size_t at, size;
-    uint16_t pending;
-} utf16_reader;
-
-static int utf16_next(utf16_reader *reader, uint16_t *unit)
-{
-    unsigned first, need, j;
-    uint32_t ch;
-    if (reader->pending) {
-        *unit = reader->pending;
-        reader->pending = 0;
-        return 1;
-    }
-    if (reader->at == reader->size) return 0;
-    first = reader->text[reader->at++];
-    if (first < 0x80) {
-        *unit = (uint16_t)first;
-        return 1;
-    }
-    need = first >= 0xc2 && first <= 0xdf ? 1u : first >= 0xe0 && first <= 0xef ? 2u : first >= 0xf0 && first <= 0xf4 ? 3u : 0u;
-    if (!need || need > reader->size - reader->at) return -1;
-    ch = first & ((1u << (6 - need)) - 1);
-    for (j = 0; j < need; ++j) {
-        unsigned b = reader->text[reader->at++];
-        if ((b & 0xc0) != 0x80) return -1;
-        ch = (ch << 6) | (b & 63);
-    }
-    if ((need == 1 && ch < 0x80) || (need == 2 && ch < 0x800) || (need == 3 && ch < 0x10000) || ch > 0x10ffff) return -1;
-    if (ch >= 0x10000) {
-        ch -= 0x10000;
-        reader->pending = (uint16_t)(0xdc00 + (ch & 1023));
-        ch = 0xd800 + (ch >> 10);
-    }
-    *unit = (uint16_t)ch;
-    return 1;
-}
-
 static size_t utf8_write(char *text, uint32_t ch)
 {
     if (ch < 0x80) {
@@ -783,8 +761,12 @@ static const char *parent_type(const char *type)
     if (!strcmp(type, "System.IO.TextReader")) return "System.IDisposable";
     if (!strcmp(type, "System.IO.StringWriter") || !strcmp(type, "System.IO.StreamWriter")) return "System.IO.TextWriter";
     if (!strcmp(type, "System.IO.TextWriter")) return "System.IDisposable";
-    if (!strcmp(type, "System.Threading.ManualResetEvent")) return "System.Threading.EventWaitHandle";
+    if (!strcmp(type, "System.Threading.ManualResetEvent") || !strcmp(type, "System.Threading.AutoResetEvent"))
+        return "System.Threading.EventWaitHandle";
+    if (!strcmp(type, "System.Threading.Timer") || !strcmp(type, "System.Threading.SemaphoreSlim")) return "System.IDisposable";
     if (!strcmp(type, "System.Threading.EventWaitHandle")) return "System.Threading.WaitHandle";
+    if (!strncmp(type, "System.Threading.Tasks.Task`1<", sizeof("System.Threading.Tasks.Task`1<") - 1))
+        return "System.Threading.Tasks.Task";
     if (!strcmp(type, "System.Threading.WaitHandle")) return "System.IDisposable";
     if (!strcmp(type, "System.Text.RegularExpressions.Match")) return "System.Text.RegularExpressions.Group";
     if (!strcmp(type, "System.Text.RegularExpressions.Group")) return "System.Text.RegularExpressions.Capture";
@@ -793,7 +775,8 @@ static const char *parent_type(const char *type)
         return "System.Security.Cryptography.HashAlgorithm";
     if (!strcmp(type, "System.Reflection.MethodInfo")) return "System.Reflection.MethodBase";
     if (!strcmp(type, "System.Reflection.MethodBase")) return "System.Reflection.MemberInfo";
-    if (!strcmp(type, "System.Reflection.PropertyInfo")) return "System.Reflection.MemberInfo";
+    if (!strcmp(type, "System.Reflection.PropertyInfo") || !strcmp(type, "System.Reflection.FieldInfo") ||
+        !strcmp(type, "System.Type")) return "System.Reflection.MemberInfo";
     if (!strcmp(type, "System.ResolveEventHandler")) return "System.MulticastDelegate";
     if (!strcmp(type, "System.MulticastDelegate")) return "System.Delegate";
     if (!strcmp(type, "System.ObjectDisposedException")) return "System.InvalidOperationException";
@@ -902,12 +885,54 @@ static int64_t decode_tell(xx_io_device *device)
 {
     return (int64_t)((bcl_decode_sink *)device->priv)->position;
 }
+enum { BCL_DEFLATE_WRITE = 4 };
+
+/* Finish a raw Deflate stream at Dispose. Keep the staging area within
+ * the host byte budget and respect a non-expandable MemoryStream. */
+static xxemul_status stream_finish_deflate(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, bcl_object *o)
+{
+    bcl_object *destination = lookup(h, vm, o->source);
+    size_t i, written, capacity;
+    uint8_t *compressed;
+    xxemul_status status = XXEMUL_STATUS_OK;
+    if (!destination || destination->closed) return xxemul_dotnet_vm_raise_type(vm, "System.ObjectDisposedException");
+    if (!o->length) return XXEMUL_STATUS_OK;
+    capacity = xx_zlib_stream_compress_bound(o->length);
+    if (capacity > h->config.max_native_bytes - h->native_bytes) return XXEMUL_STATUS_LIMIT_REACHED;
+    compressed = host_alloc(h, capacity);
+    if (!compressed) return XXEMUL_STATUS_LIMIT_REACHED;
+    if (!xx_deflate_compress_memory(o->bytes, o->length, compressed, capacity, &written, 6, false))
+        status = xxemul_dotnet_vm_raise_type(vm, "System.IO.IOException");
+    else if (destination->position > h->config.max_image_bytes || written > h->config.max_image_bytes - destination->position)
+        status = XXEMUL_STATUS_LIMIT_REACHED;
+    else if (destination->insensitive && destination->position + written > destination->length)
+        status = xxemul_dotnet_vm_raise_type(vm, "System.NotSupportedException");
+    else if ((status = buffer_reserve(h, destination, destination->position + written)) == XXEMUL_STATUS_OK) {
+        memcpy(destination->bytes + destination->position, compressed, written);
+        if (destination->insensitive) {
+            for (i = 0; i < written; ++i) {
+                status = xxemul_dotnet_vm_array_set(vm, destination->source, destination->position + i,
+                                                   value(XXEMUL_DOTNET_VALUE_I4, compressed[i]));
+                if (status != XXEMUL_STATUS_OK) break;
+            }
+        }
+        destination->position += written;
+        if (destination->length < destination->position) destination->length = destination->position;
+    }
+    host_free(h, compressed, capacity);
+    return status;
+}
+
 /* Iterative and stops at an already closed stream: a guest-built source
  * chain must not recurse on the host stack, and a cycle must terminate. */
-static void close_stream(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, bcl_object *o)
+static xxemul_status close_stream(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, bcl_object *o)
 {
     while (o && !o->closed) {
         bcl_object *source = NULL;
+        if (o->codec == BCL_DEFLATE_WRITE) {
+            xxemul_status status = stream_finish_deflate(h, vm, o);
+            if (status != XXEMUL_STATUS_OK) return status;
+        }
         o->closed = 1;
         if (o->codec) {
             if (!o->channel) source = lookup(h, vm, o->source);
@@ -917,6 +942,7 @@ static void close_stream(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, bcl_ob
         }
         o = source && source->kind == BCL_STREAM ? source : NULL;
     }
+    return XXEMUL_STATUS_OK;
 }
 /* Drop a stream's state before a .ctor runs again on an existing object. */
 static void reset_stream(xxemul_dotnet_bcl_host *h, bcl_object *o)
@@ -953,11 +979,16 @@ static xxemul_status stream_decode(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *
     int okay = 0;
     xxemul_status status;
     if (!o->codec || o->decoded) return XXEMUL_STATUS_OK;
+    if (o->codec == BCL_DEFLATE_WRITE) return xxemul_dotnet_vm_raise_type(vm, "System.NotSupportedException");
     source = lookup(h, vm, o->source);
     if (!source || source->kind != BCL_STREAM || source->closed) return xxemul_dotnet_vm_raise_type(vm, "System.ObjectDisposedException");
     if (source->position > source->length) return XXEMUL_STATUS_DECODE_ERROR;
     if ((status = sync_array_stream(vm, source)) != XXEMUL_STATUS_OK) return status;
     input_size = source->length - source->position;
+    if (!input_size && o->codec == 2) {
+        o->decoded = 1;
+        return XXEMUL_STATUS_OK;
+    }
     input = input_size ? source->bytes + source->position : (const uint8_t *)"";
     if (capacity > h->config.max_native_bytes - h->native_bytes) capacity = h->config.max_native_bytes - h->native_bytes;
     if (!capacity) return XXEMUL_STATUS_LIMIT_REACHED;
@@ -1172,7 +1203,8 @@ static int bcl_collectible(bcl_kind kind)
            kind == BCL_LINQ_SEQUENCE || kind == BCL_LINQ_ENUMERATOR || kind == BCL_TUPLE || kind == BCL_MONITOR ||
            kind == BCL_LINKED_NODE || kind == BCL_LAZY || kind == BCL_EXCEPTION_DETAILS ||
            kind == BCL_THREAD || kind == BCL_WORK_ITEM || kind == BCL_WAIT_HANDLE || kind == BCL_TASK ||
-           kind == BCL_REGEX || kind == BCL_PROPERTY;
+           kind == BCL_TIMER || kind == BCL_SEMAPHORE || kind == BCL_PARALLEL_QUERY ||
+           kind == BCL_FILE_INFO || kind == BCL_PROCESS || kind == BCL_REGEX || kind == BCL_PROPERTY || kind == BCL_FIELD || kind == BCL_METHOD;
 }
 
 static void bcl_heap_roots(void *context, const xxemul_dotnet_vm *vm,
@@ -1590,57 +1622,7 @@ static xxemul_status enum_compare(xxemul_dotnet_vm *vm, uint32_t left, uint32_t 
     return XXEMUL_STATUS_OK;
 }
 
-static int primitive_custom_format(const char *format, size_t length, int *whole, int *fraction, int *required)
-{
-    size_t i;
-    int dot = 0, digit = 0;
-    *whole = *fraction = *required = 0;
-    if (length > 99) return 0;
-    for (i = 0; i < length; ++i) {
-        if (format[i] == '.' && !dot) dot = 1;
-        else if (format[i] == '0' || format[i] == '#') {
-            digit = 1;
-            if (dot) {
-                ++*fraction;
-                if (format[i] == '0') *required = *fraction;
-            } else if (*whole || format[i] == '0') ++*whole;
-        } else return 0;
-    }
-    return digit;
-}
-
-static int primitive_custom_sections(const char *format, size_t length, primitive_digits *number,
-                                     int *whole, int *fraction, int *required, char *prefix)
-{
-    struct { int whole, fraction, required; char prefix; } sections[3] = {{0}};
-    size_t i, begin = 0;
-    unsigned section = 0, selected, distinct_negative = 0;
-    for (i = 0; i <= length; ++i) {
-        if (i != length && format[i] != ';') continue;
-        if (section == 3) return 0;
-        if (i == begin) {
-            if (!section) return 0;
-            sections[section] = sections[0];
-        } else {
-            size_t digits = begin;
-            if (format[digits] == '+' || format[digits] == '-') sections[section].prefix = format[digits++];
-            if (!primitive_custom_format(format + digits, i - digits, &sections[section].whole,
-                                         &sections[section].fraction, &sections[section].required)) return 0;
-            if (section == 1) distinct_negative = 1;
-        }
-        ++section;
-        begin = i + 1;
-    }
-    selected = number->negative ? distinct_negative : 0;
-    primitive_round_digits(number, number->scale + sections[selected].fraction);
-    if (!number->count) selected = section == 3 ? 2u : 0u;
-    if (selected) number->negative = 0;
-    *whole = sections[selected].whole;
-    *fraction = sections[selected].fraction;
-    *required = sections[selected].required;
-    *prefix = sections[selected].prefix;
-    return 1;
-}
+#include "xxemul_dotnet_custom_format.inc"
 
 static xxemul_status primitive_string(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, uint8_t kind, xxemul_dotnet_value input,
                                      const char *format, size_t length, char **text, size_t *size)
@@ -1648,7 +1630,7 @@ static xxemul_status primitive_string(xxemul_dotnet_bcl_host *h, xxemul_dotnet_v
     primitive_digits number = {{0}, 0, 0, 0};
     char buffer[640], *at = buffer;
     const char *result = buffer;
-    int precision = -1, format_code = 'G', lower = 0, fraction = 0, required = 0, whole = 0;
+    int precision = -1, format_code = 'G', lower = 0, fraction = 0, whole = 0;
     int floating = kind == 12 || kind == 13;
     uint64_t bits = input.bits, magnitude = 0;
     double absolute = 0.0;
@@ -1751,22 +1733,13 @@ static xxemul_status primitive_string(xxemul_dotnet_bcl_host *h, xxemul_dotnet_v
             at = primitive_fixed_digits(at, &number, number.scale > 0 ? number.scale : 1, fraction, 0);
         }
     } else {
-        char prefix = 0;
-        if (!format_code) {
-            int present;
-            if (!primitive_custom_sections(format, length, &number, &whole, &fraction, &required, &prefix))
-                return host_fail(h, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "unsupported custom numeric format");
-            present = number.count - number.scale;
-            if (fraction > present) fraction = present > required ? present : required;
-        } else {
-            fraction = precision < 0 ? 2 : precision;
-            if (format_code == 'P') number.scale += 2;
-            primitive_round_digits(&number, number.scale + fraction);
-            whole = 1;
-        }
+        if (!format_code) return primitive_custom_format(h, format, length, number, text, size);
+        fraction = precision < 0 ? 2 : precision;
+        if (format_code == 'P') number.scale += 2;
+        primitive_round_digits(&number, number.scale + fraction);
+        whole = 1;
         if (number.scale > whole) whole = number.scale;
         if (number.negative) *at++ = format_code == 'C' ? '(' : '-';
-        if (prefix) *at++ = prefix;
         if (format_code == 'C') {
             memcpy(at, "\xc2\xa4", 2);
             at += 2;
@@ -1810,6 +1783,8 @@ static xxemul_status stringify_core(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm 
         if (!type) return XXEMUL_STATUS_ADDRESS_FAULT;
         if (!strcmp(type, "System.Text.StringBuilder") || !strcmp(type, "System.IO.StringWriter"))
             return bcl_builder_string(h, vm, (uint32_t)in.bits, text, size);
+        if (!strcmp(type, "System.Guid")) return bcl_guid_format(h, vm, in, NULL, 0, text, size);
+        if (!strcmp(type, "System.Numerics.BigInteger")) return bcl_big_text(h, vm, in, text, size);
         if (!strcmp(type, "System.Decimal")) return bcl_decimal_text(h, vm, in, text, size);
         if (!strcmp(type, "System.DateTime") || !strcmp(type, "System.TimeSpan"))
             return bcl_clock_format(h, vm, type, in, 0, NULL, 0, text, size);
@@ -1842,6 +1817,8 @@ static xxemul_status stringify_core(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm 
             uint8_t primitive = xxemul_dotnet_primitive_type(type);
             if (enumeration) return enum_string(h, vm, enumeration, unboxed.bits, NULL, 0, text, size);
             if (primitive) return primitive_string(h, vm, primitive, unboxed, NULL, 0, text, size);
+            if (xxemul_dotnet_framework_struct(type) || xxemul_dotnet_framework_generic_struct(type))
+                return host_fail(h, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "ToString on %s is unsupported", type);
             if (integer(unboxed, &integer_value) || unboxed.kind == XXEMUL_DOTNET_VALUE_F)
                 return stringify_core(h, vm, unboxed, 0, text, size);
         }
@@ -1923,6 +1900,8 @@ static xxemul_status format_item(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm
     type = xxemul_dotnet_vm_enum_type(vm, (uint32_t)argument.bits);
     name = xxemul_dotnet_vm_object_type(vm, (uint32_t)argument.bits);
     primitive = name ? xxemul_dotnet_primitive_type(name) : 0;
+    if (name && !strcmp(name, "System.Guid"))
+        return bcl_guid_format(h, vm, argument, spec, spec_size, text, size);
     if (name && !strcmp(name, "System.Decimal") && spec_size)
         return bcl_decimal_format(h, vm, argument, spec, spec_size, text, size);
     if (name && (!strcmp(name, "System.DateTime") || !strcmp(name, "System.TimeSpan")))
@@ -2047,6 +2026,8 @@ invalid:
     return xxemul_dotnet_vm_raise_type(vm, "System.FormatException");
 }
 
+static const char console_newline[] = "\r\n";
+
 static xxemul_status emit(xxemul_dotnet_bcl_host *h, unsigned stream, const char *p, size_t n)
 {
     if (n > h->config.max_output_bytes - h->output_bytes) return host_fail(h, XXEMUL_STATUS_LIMIT_REACHED, "managed output budget reached");
@@ -2125,6 +2106,8 @@ static int framework_assembly(const char *assembly)
                                         "System.Console",
                                         "System",
                                         "System.Core",
+                                        "System.Numerics",
+                                        "System.Runtime.Numerics",
                                         "System.Text.Encoding",
                                         "System.Text.Encoding.Extensions",
                                         "System.Security.Cryptography",
@@ -2289,6 +2272,7 @@ static int supported_signature(const xxemul_dotnet_method_info *method)
         S("System.Type", "get_FullName", "()System.String"),
         S("System.Type", "GetTypeFromHandle", "(System.RuntimeTypeHandle)System.Type"),
         S("System.Environment", "get_NewLine", "()System.String"),
+        S("System.IO.TextWriter", "get_NewLine", "()System.String"),
         S("System.Version", "ToString", "()System.String"),
         S("System.Math", "Round", "(System.Double)System.Double"),
         S("System.Math", "Floor", "(System.Double)System.Double"),
@@ -2331,6 +2315,10 @@ static int supported_signature(const xxemul_dotnet_method_info *method)
         if ((!strcmp(method->name, "Close") || !strcmp(method->name, "Flush") || !strcmp(method->name, "Dispose")) && !strcmp(method->signature, "()System.Void"))
             return 1;
         if (!strcmp(method->name, "Dispose") && !strcmp(method->signature, "(System.Boolean)System.Void")) return 1;
+        if (!strcmp(method->name, "WriteByte") && !strcmp(method->signature, "(System.Byte)System.Void")) return 1;
+        if (!strcmp(method->name, "ReadByte") && !strcmp(method->signature, "()System.Int32")) return 1;
+        if (!strcmp(method->name, "set_Position") && !strcmp(method->signature, "(System.Int64)System.Void")) return 1;
+        if (!strcmp(method->name, "CopyTo") && !strcmp(method->signature, "(System.IO.Stream)System.Void")) return 1;
         if (!strcmp(method->name, "Seek") && !strcmp(method->signature, "(System.Int64,System.IO.SeekOrigin)System.Int64")) return 1;
         if ((!strcmp(method->name, "get_Length") || !strcmp(method->name, "get_Position")) && !strcmp(method->signature, "()System.Int64")) return 1;
         if (!strcmp(method->name, "Read") && !strcmp(method->signature, "(System.Byte[],System.Int32,System.Int32)System.Int32")) return 1;
@@ -2855,6 +2843,7 @@ static xxemul_status primitive_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm 
 #include "xxemul_dotnet_linq.inc"
 #include "xxemul_dotnet_utilities.inc"
 #include "xxemul_dotnet_guid.inc"
+#include "xxemul_dotnet_big_integer.inc"
 #include "xxemul_dotnet_generic_services.inc"
 #include "xxemul_dotnet_threading.inc"
 #include "xxemul_dotnet_text_files.inc"
@@ -2896,6 +2885,8 @@ static xxemul_status bcl_monitor_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_v
     int byref = count >= 2 && a[count - 1].kind == XXEMUL_DOTNET_VALUE_BYREF;
     uint32_t owner = h->thread_id ? h->thread_id : 1;
     xxemul_status status;
+    if (!strcmp(name, "Wait") || !strcmp(name, "Pulse") || !strcmp(name, "PulseAll"))
+        return bcl_monitor_signal(h, vm, m, a, count, result);
     if (!enter && !try_enter && !exit && !get) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     if (!count || !a[0].bits) return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentNullException");
     if (enter && strcmp(signature, "(System.Object)System.Void") && strcmp(signature, "(System.Object,System.Boolean&)System.Void"))
@@ -2990,12 +2981,13 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
             *out = value(XXEMUL_DOTNET_VALUE_I4, 1u); /* IDOK */
             return XXEMUL_STATUS_OK;
         }
-        if (!native_binding || !native_binding->supported || count != native_binding->parameter_count || !h->pinvoke_callback)
+        if (!native_binding || count != native_binding->parameter_count || !h->pinvoke_callback ||
+            (!native_binding->supported && !(h->windows_marshalling && ((const xxemul_dotnet_method *)m)->windows_marshalling)))
             return host_fail(h, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "unsupported native P/Invoke: %s", m->selector);
         if (!before) return host_fail(h, XXEMUL_STATUS_LIMIT_REACHED, "native P/Invoke instruction budget exhausted: %s", m->selector);
         ++h->statistics.native_calls;
         /* A caller-supplied provider can retain VM handles across calls. */
-        xxemul_dotnet_vm_collect_heap(vm, NULL, NULL);
+        if (!h->windows_marshalling) xxemul_dotnet_vm_collect_heap(vm, NULL, NULL);
         status = h->pinvoke_callback(h->pinvoke_context, vm, m, a, count, out, &last_error, &h->remaining_native_instructions);
         if (h->remaining_native_instructions > before)
             return host_fail(h, XXEMUL_STATUS_INVALID_ARGUMENT, "native provider increased instruction budget: %s", m->selector);
@@ -3138,6 +3130,46 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
         }
         /* Compiler-generated iterators compare these IDs before reusing the
          * enumerable as its own enumerator. */
+        if (!count && !strcmp(m->type_name, "System.Environment") && !strcmp(m->name, "GetCommandLineArgs") &&
+            !strcmp(m->signature, "()System.String[]")) {
+            xxemul_dotnet_root root;
+            uint32_t array;
+            status = xxemul_dotnet_vm_new_array(vm, "System.String", (size_t)h->argc + 1, &array);
+            if (status != XXEMUL_STATUS_OK) return status;
+            xxemul_dotnet_vm_push_root(vm, &root, object_value(array));
+            for (i = 0; i <= (size_t)h->argc; ++i) {
+                const char *argument = i ? h->argv[i - 1] : h->entry_path;
+                xxemul_dotnet_value text;
+                status = text_result(vm, argument, strlen(argument), &text);
+                if (status == XXEMUL_STATUS_OK) status = xxemul_dotnet_vm_array_set(vm, array, i, text);
+                if (status != XXEMUL_STATUS_OK) break;
+            }
+            xxemul_dotnet_vm_pop_root(vm, &root);
+            if (status == XXEMUL_STATUS_OK) *out = object_value(array);
+            return status;
+        }
+        if (!strcmp(m->type_name, "System.Diagnostics.Process")) {
+            if (!count && !strcmp(m->name, "GetCurrentProcess") && !strcmp(m->signature, "()System.Diagnostics.Process")) {
+                status = new_host_object(h, vm, m->type_name, BCL_PROCESS, &o);
+                if (status == XXEMUL_STATUS_OK) *out = object_value(o->reference);
+                return status;
+            }
+            if (count == 1 && !strcmp(m->name, "get_Id") && !strcmp(m->signature, "()System.Int32")) {
+                o = lookup(h, vm, (uint32_t)a[0].bits);
+                if (o && o->kind == BCL_PROCESS) {
+                    *out = value(XXEMUL_DOTNET_VALUE_I4, h->process_id ? h->process_id : 1);
+                    return XXEMUL_STATUS_OK;
+                }
+            }
+        }
+        if (count == 2 && !strcmp(m->type_name, "System.AppDomain") && !strcmp(m->signature, "(System.EventHandler)System.Void") &&
+            (!strcmp(m->name, "add_ProcessExit") || !strcmp(m->name, "remove_ProcessExit")))
+            return xxemul_dotnet_vm_exit_event(vm, a, !strcmp(m->name, "remove_ProcessExit"));
+        if (!strcmp(m->type_name, "System.GC") && ((!count && !strcmp(m->signature, "()System.Void")) ||
+            (count == 1 && !strcmp(m->signature, "(System.Object)System.Void"))))
+            return xxemul_dotnet_vm_gc(vm, m->name, count ? (uint32_t)a[0].bits : 0);
+        if (count == 1 && !strcmp(m->type_name, "System.Object") && !strcmp(m->name, "Finalize") &&
+            !strcmp(m->signature, "()System.Void")) return XXEMUL_STATUS_OK;
         if (!count && !strcmp(m->type_name, "System.Environment") &&
             !strcmp(m->name, "get_CurrentManagedThreadId") && !strcmp(m->signature, "()System.Int32")) {
             *out = value(XXEMUL_DOTNET_VALUE_I4, h->thread_id ? h->thread_id : 1);
@@ -3171,6 +3203,12 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
             h->exit_code = (uint32_t)a[0].bits;
             return XXEMUL_STATUS_HALTED;
         }
+        if (!count && !strcmp(m->type_name, "System.Runtime.CompilerServices.RuntimeHelpers") &&
+            !strcmp(m->name, "get_OffsetToStringData") && !strcmp(m->signature, "()System.Int32")) {
+            unsigned width = program->managed_pointer_size ? program->managed_pointer_size : program->pointer_size;
+            *out = value(XXEMUL_DOTNET_VALUE_I4, width + 4);
+            return XXEMUL_STATUS_OK;
+        }
         if (count == 2 && !strcmp(m->type_name, "System.Runtime.CompilerServices.RuntimeHelpers") &&
             !strcmp(m->name, "InitializeArray") && !strcmp(m->signature, "(System.Array,System.RuntimeFieldHandle)System.Void"))
             return xxemul_dotnet_vm_initialize_array(vm, (uint32_t)a[0].bits, (uint32_t)a[1].bits);
@@ -3193,6 +3231,7 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
             !strcmp(m->signature, "(System.String,System.IFormatProvider)System.String")) {
             const char *type = xxemul_dotnet_vm_object_type(vm, (uint32_t)a[0].bits);
             uint8_t primitive = type ? xxemul_dotnet_primitive_type(type) : 0;
+            if (type && !strcmp(type, "System.Guid")) return bcl_guid_call(vm, m, a, count, out);
             if (primitive >= 4 && primitive <= 13) return primitive_call(h, vm, m, primitive, a, count, out);
         }
         if (count == 1 && (!strcmp(m->type_name, "System.Collections.IEnumerable") || !strcmp(m->type_name, "System.Array") ||
@@ -3275,7 +3314,10 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
                         equal = dx == dy || (isnan(dx) && isnan(dy));
                     } else if (boxed_left.kind == XXEMUL_DOTNET_VALUE_I4 || boxed_left.kind == XXEMUL_DOTNET_VALUE_I8 || boxed_left.kind == XXEMUL_DOTNET_VALUE_NATIVE)
                         equal = boxed_left.bits == boxed_right.bits;
-                    else goto unsupported;
+                    else {
+                        status = collection_struct_equal(vm, xxemul_dotnet_vm_object_type(vm, (uint32_t)a[0].bits), a[0], a[1], &equal);
+                        if (status != XXEMUL_STATUS_OK) return status;
+                    }
                 }
             }
         }
@@ -3360,9 +3402,9 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
             return text_result(vm, o->name, strlen(o->name), out);
         }
     }
-    if (t == TYPE_System_Environment && !count) {
-        if (name == METHOD_get_NewLine) return text_result(vm, "\r\n", 2, out);
-    }
+    if (name == METHOD_get_NewLine && ((t == TYPE_System_Environment && !count) ||
+        (t == TYPE_System_IO_TextWriter && count == 1 && o && o->kind == BCL_WRITER)))
+        return text_result(vm, console_newline, sizeof(console_newline) - 1, out);
     if (t == TYPE_System_Math && count >= 1 && a[0].kind == XXEMUL_DOTNET_VALUE_F) {
         double number, r = 0;
         int done = 1;
@@ -3395,7 +3437,7 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
     }
     if (t == TYPE_System_Text_Encoding && name == METHOD_get_UTF8 && count == 0) {
         for (o = h->objects; o; o = o->next)
-            if (o->vm == vm && o->kind == BCL_ENCODING && o->index == 1) {
+            if (o->vm == vm && o->kind == BCL_ENCODING && o->index == 1 && o->codec == ENCODING_UTF8) {
                 *out = object_value(o->reference);
                 return XXEMUL_STATUS_OK;
             }
@@ -3470,7 +3512,7 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
             host_free(h, text, n + 1);
             if (status != XXEMUL_STATUS_OK) return status;
         }
-        if (name == METHOD_WriteLine) return emit(h, channel, "\n", 1);
+        if (name == METHOD_WriteLine) return emit(h, channel, console_newline, sizeof(console_newline) - 1);
         return XXEMUL_STATUS_OK;
     }
     if (t == TYPE_System_Reflection_Assembly) {
@@ -3546,6 +3588,8 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
             *out = object_value(array);
             return XXEMUL_STATUS_OK;
         }
+        if (name == METHOD_Invoke && count == 3 && o->module && o->module->program == program)
+            return reflection_invoke(h, vm, o->index, a[1], a[2], out);
         if (name == METHOD_Invoke) return reflected_invoke(h, vm, o, a, count, out);
     }
     if (t == TYPE_System_Resources_ResourceManager) {
@@ -3646,14 +3690,20 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
         name == METHOD__ctor) {
         bcl_object *source;
         if (count < 2 || count > 4 || !(source = lookup(h, vm, (uint32_t)a[1].bits)) || source->kind != BCL_STREAM) goto unsupported;
-        if (t != TYPE_ICSharpCode_SharpZipLib_Zip_Compression_Streams_InflaterInputStream && (count < 3 || a[2].bits != 0)) goto unsupported;
+        if (t != TYPE_ICSharpCode_SharpZipLib_Zip_Compression_Streams_InflaterInputStream) {
+            if (count < 3 || a[2].bits > 1) return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentException");
+            if (a[2].bits && t != TYPE_System_IO_Compression_DeflateStream) goto unsupported;
+            if (a[2].bits && (source->codec || source->closed || source->channel == 2))
+                return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentException");
+        }
         o = attach(h, vm, (uint32_t)a[0].bits, BCL_STREAM);
         if (!o) return XXEMUL_STATUS_LIMIT_REACHED;
         if (stream_source_cycle(h, vm, o, source)) /* self or a chain back to this stream */
             return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentException");
         reset_stream(h, o);
         o->source = (uint32_t)a[1].bits;
-        o->codec = t == TYPE_System_IO_Compression_DeflateStream ? 2 : t == TYPE_System_IO_Compression_GZipStream ? 3 : 1;
+        o->codec = t == TYPE_System_IO_Compression_DeflateStream ? (a[2].bits ? BCL_DEFLATE_WRITE : 2) :
+                   t == TYPE_System_IO_Compression_GZipStream ? 3 : 1;
         o->channel = count == 4 && a[3].bits ? 1 : 0;
         if (o->codec == 1) ++h->statistics.sharpzip_streams;
         return XXEMUL_STATUS_OK;
@@ -3663,14 +3713,55 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
          t == TYPE_System_IO_Compression_DeflateStream || t == TYPE_System_IO_Compression_GZipStream ||
          t == TYPE_ICSharpCode_SharpZipLib_Zip_Compression_Streams_InflaterInputStream)) {
         if ((name == METHOD_Close || name == METHOD_Dispose) && (count == 1 || count == 2)) {
-            close_stream(h, vm, o);
-            return XXEMUL_STATUS_OK;
+            return close_stream(h, vm, o);
         }
         if (name == METHOD_ToArray && count == 1 && !o->codec && t == TYPE_System_IO_MemoryStream) {
             if ((status = sync_array_stream(vm, o)) != XXEMUL_STATUS_OK) return status;
             return bytes_result(vm, o->bytes, o->length, out);
         }
         if (o->closed) return xxemul_dotnet_vm_raise_type(vm, "System.ObjectDisposedException");
+        if (name == METHOD_set_Position && count == 2 && !o->codec) {
+            if (a[1].bits > h->config.max_image_bytes) return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentOutOfRangeException");
+            o->position = (size_t)a[1].bits;
+            return XXEMUL_STATUS_OK;
+        }
+        if (name == METHOD_ReadByte || name == METHOD_CopyTo) {
+            if ((status = sync_array_stream(vm, o)) != XXEMUL_STATUS_OK) return status;
+            if ((status = stream_decode(h, vm, o)) != XXEMUL_STATUS_OK) return status;
+            if (name == METHOD_ReadByte) {
+                *out = value(XXEMUL_DOTNET_VALUE_I4, o->position < o->length ? o->bytes[o->position++] : UINT32_MAX);
+            } else {
+                bcl_object *destination = lookup(h, vm, (uint32_t)a[1].bits);
+                size_t bytes = o->position < o->length ? o->length - o->position : 0;
+                if (!a[1].bits) return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentNullException");
+                if (!destination || destination->kind != BCL_STREAM || destination == o || destination->insensitive) goto unsupported;
+                if (destination->closed) return xxemul_dotnet_vm_raise_type(vm, "System.ObjectDisposedException");
+                if ((destination->codec && destination->codec != BCL_DEFLATE_WRITE) || destination->channel == 2)
+                    return xxemul_dotnet_vm_raise_type(vm, "System.NotSupportedException");
+                if (destination->position > h->config.max_image_bytes || bytes > h->config.max_image_bytes - destination->position)
+                    return XXEMUL_STATUS_LIMIT_REACHED;
+                if ((status = buffer_reserve(h, destination, destination->position + bytes)) != XXEMUL_STATUS_OK) return status;
+                if (bytes) memcpy(destination->bytes + destination->position, o->bytes + o->position, bytes);
+                destination->position += bytes;
+                if (destination->length < destination->position) destination->length = destination->position;
+                o->position += bytes;
+                ++h->statistics.stream_writes;
+            }
+            ++h->statistics.stream_reads;
+            return XXEMUL_STATUS_OK;
+        }
+        if (name == METHOD_WriteByte && count == 2) {
+            if ((o->codec && o->codec != BCL_DEFLATE_WRITE) || o->channel == 2 || (o->insensitive && o->position >= o->length))
+                return xxemul_dotnet_vm_raise_type(vm, "System.NotSupportedException");
+            if (o->position >= h->config.max_image_bytes) return XXEMUL_STATUS_LIMIT_REACHED;
+            if ((status = buffer_reserve(h, o, o->position + 1)) != XXEMUL_STATUS_OK) return status;
+            if (o->insensitive && (status = xxemul_dotnet_vm_array_set(vm, o->source, o->position, a[1])) != XXEMUL_STATUS_OK)
+                return status;
+            o->bytes[o->position++] = (uint8_t)a[1].bits;
+            if (o->length < o->position) o->length = o->position;
+            ++h->statistics.stream_writes;
+            return XXEMUL_STATUS_OK;
+        }
         if (name == METHOD_Read && count == 4) {
             size_t array_length, read;
             xxemul_dotnet_value item;
@@ -3698,7 +3789,7 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
         if (name == METHOD_Write && count == 4) {
             size_t array_length;
             xxemul_dotnet_value item;
-            if (o->codec || o->channel == 2) return xxemul_dotnet_vm_raise_type(vm, "System.NotSupportedException");
+            if ((o->codec && o->codec != BCL_DEFLATE_WRITE) || o->channel == 2) return xxemul_dotnet_vm_raise_type(vm, "System.NotSupportedException");
             if (!integer(a[2], &x) || !integer(a[3], &y) || x < 0 || y < 0 || xxemul_dotnet_vm_array_length(vm, (uint32_t)a[1].bits, &array_length) != XXEMUL_STATUS_OK ||
                 (uint64_t)x > array_length || (uint64_t)y > array_length - (size_t)x || o->position > h->config.max_image_bytes ||
                 (uint64_t)y > h->config.max_image_bytes - o->position)
@@ -3770,8 +3861,7 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
     if ((t == TYPE_System_IDisposable || t == TYPE_System_Security_Cryptography_HashAlgorithm || t == TYPE_System_Security_Cryptography_SHA256) &&
         name == METHOD_Dispose && count == 1) {
         if (o && o->kind == BCL_STREAM) {
-            close_stream(h, vm, o);
-            return XXEMUL_STATUS_OK;
+            return close_stream(h, vm, o);
         }
         if (o && o->kind == BCL_HASH) {
             o->closed = 1;
@@ -3942,7 +4032,7 @@ unsupported:
             }
             status = bcl_decimal_text(h, vm, a[count - 1], &text, &length);
             if (status == XXEMUL_STATUS_OK) status = emit(h, channel, text, length);
-            if (status == XXEMUL_STATUS_OK && !strcmp(m->name, "WriteLine")) status = emit(h, channel, "\n", 1);
+            if (status == XXEMUL_STATUS_OK && !strcmp(m->name, "WriteLine")) status = emit(h, channel, console_newline, sizeof(console_newline) - 1);
             if (text) host_free(h, text, length + 1);
             return status;
         }
@@ -3950,6 +4040,10 @@ unsupported:
         if (handled && status != XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION) return status;
         if (!strcmp(m->type_name, "System.Threading.Monitor")) {
             status = bcl_monitor_call(h, vm, m, a, count, out);
+            if (status != XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION) return status;
+        }
+        if (!strcmp(m->type_name, "System.Numerics.BigInteger")) {
+            status = bcl_big_call(h, vm, m, a, count, out);
             if (status != XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION) return status;
         }
         if (!strcmp(m->type_name, "System.Guid")) {
@@ -3961,7 +4055,10 @@ unsupported:
             if (status != XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION) return status;
         }
         if (!strcmp(m->type_name, "System.Activator") || !strcmp(m->type_name, "System.Type") ||
-            !strcmp(m->type_name, "System.Reflection.MemberInfo") || !strcmp(m->type_name, "System.Reflection.PropertyInfo")) {
+            !strcmp(m->type_name, "System.Attribute") || !strcmp(m->type_name, "System.Reflection.FieldInfo") ||
+            !strcmp(m->type_name, "System.Reflection.MethodBase") || !strcmp(m->type_name, "System.Reflection.MethodInfo") ||
+            !strcmp(m->type_name, "System.Reflection.Assembly") || !strcmp(m->type_name, "System.Reflection.MemberInfo") ||
+            !strcmp(m->type_name, "System.Reflection.PropertyInfo")) {
             status = bcl_reflection_call(h, vm, m, a, count, out);
             if (status != XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION) return status;
         }
@@ -3974,6 +4071,8 @@ unsupported:
             if (status != XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION) return status;
         }
         if (!strcmp(m->type_name, "System.Threading.ThreadPool") || !strcmp(m->type_name, "System.Threading.ManualResetEvent") ||
+            !strcmp(m->type_name, "System.Threading.AutoResetEvent") || !strcmp(m->type_name, "System.Threading.Timer") ||
+            !strcmp(m->type_name, "System.Threading.SemaphoreSlim") ||
             !strcmp(m->type_name, "System.Threading.EventWaitHandle") || !strcmp(m->type_name, "System.Threading.WaitHandle") ||
             !strcmp(m->type_name, "System.IDisposable")) {
             status = bcl_thread_call(h, vm, m, a, count, out);
@@ -3983,7 +4082,14 @@ unsupported:
             status = bcl_task_call(h, vm, m, a, count, out);
             if (status != XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION) return status;
         }
-        if (collection_type_is(m->type_name, "System.Runtime.CompilerServices.AsyncTaskMethodBuilder`1") ||
+        if (!strcmp(m->type_name, "System.Threading.Tasks.Parallel") || !strcmp(m->type_name, "System.Threading.Tasks.ParallelLoopResult") ||
+            !strcmp(m->type_name, "System.Linq.ParallelEnumerable")) {
+            status = bcl_parallel_call(h, vm, m, a, count, out);
+            if (status != XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION) return status;
+        }
+        if (!strcmp(m->type_name, "System.Runtime.CompilerServices.TaskAwaiter") ||
+            !strcmp(m->type_name, "System.Runtime.CompilerServices.AsyncTaskMethodBuilder") ||
+            collection_type_is(m->type_name, "System.Runtime.CompilerServices.AsyncTaskMethodBuilder`1") ||
             collection_type_is(m->type_name, "System.Runtime.CompilerServices.TaskAwaiter`1")) {
             status = bcl_async_call(h, vm, m, a, count, out);
             if (status != XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION) return status;
@@ -4006,7 +4112,8 @@ xxemul_status xxemul_dotnet_debug_console_call(void *context, xxemul_dotnet_vm *
     if (method->is_defined || method->pinvoke || (method->flags & UINT32_C(0x2000))) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     int console = !method->has_this && !strcmp(method->type_name, "System.Console");
     int writer = method->has_this && !strcmp(method->type_name, "System.IO.TextWriter");
-    int getter = console && (!strcmp(method->name, "get_Out") || !strcmp(method->name, "get_Error"));
+    int getter = (console && (!strcmp(method->name, "get_Out") || !strcmp(method->name, "get_Error"))) ||
+                 (writer && !strcmp(method->name, "get_NewLine"));
     int write = (console || writer) && (!strcmp(method->name, "Write") || !strcmp(method->name, "WriteLine"));
     if (!getter && !write) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     return bcl_dispatch(context, vm, method, arguments, count, result);
@@ -4061,10 +4168,34 @@ void xxemul_dotnet_bcl_host_destroy(xxemul_dotnet_bcl_host *h)
     host_free(h, h->entry_path, strlen(h->entry_path) + 1);
     free(h);
 }
+void xxemul_dotnet_bcl_process_id(xxemul_dotnet_bcl_host *host, uint32_t process_id)
+{
+    host->process_id = process_id;
+}
+
+void xxemul_dotnet_bcl_enable_windows_marshalling(xxemul_dotnet_bcl_host *host)
+{
+    host->windows_marshalling = 1;
+}
+
+/* Borrow the UTF-16 storage only for the duration of a synchronous call. */
+int xxemul_dotnet_bcl_builder_buffer(xxemul_dotnet_vm *vm, uint32_t reference, uint16_t **units,
+                                     size_t **length, size_t *capacity)
+{
+    xxemul_dotnet_bcl_host *h = xxemul_dotnet_vm_bcl_context(vm);
+    bcl_object *o = h ? lookup(h, vm, reference) : NULL;
+    if (!o || o->kind != BCL_UTILITY || o->channel != BCL_BUILDER || !o->bytes) return 0;
+    *units = (uint16_t *)o->bytes;
+    *length = &o->length;
+    *capacity = o->capacity / sizeof(uint16_t);
+    return 1;
+}
+
 xxemul_status xxemul_dotnet_bcl_set_pinvoke_callback(xxemul_dotnet_bcl_host *h, xxemul_dotnet_bcl_pinvoke_callback callback, void *context,
                                                      uint64_t max_native_instructions)
 {
     if (!h || h->executing || h->entry_module || (!callback && (context || max_native_instructions))) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    h->windows_marshalling = 0;
     h->pinvoke_callback = callback;
     h->pinvoke_context = context;
     h->max_native_instructions = callback ? (max_native_instructions ? max_native_instructions : UINT64_C(0x100000)) : 0;
@@ -4104,6 +4235,8 @@ static xxemul_status bcl_execute_impl(xxemul_dotnet_bcl_host *h, const xxemul_do
             (status = xxemul_dotnet_vm_array_set(module->vm, array, i, text)) != XXEMUL_STATUS_OK)
             return status;
     }
+    h->argc = argc;
+    h->argv = argv;
     h->executing = 1;
     if (!h->next_thread_id) h->next_thread_id = 1;
     module->invoking = 1;
@@ -4111,6 +4244,8 @@ static xxemul_status bcl_execute_impl(xxemul_dotnet_bcl_host *h, const xxemul_do
     status = xxemul_dotnet_vm_invoke(module->vm, entry, &argument, program->methods[entry].signature.parameter_count ? 1 : 0, result);
     module->invoking = 0;
     h->executing = 0;
+    h->argc = 0;
+    h->argv = NULL;
     h->statistics.managed_instructions = h->config.max_instructions - h->remaining_instructions;
     if (status == XXEMUL_STATUS_OK && !h->exit_requested) {
         const bcl_object *thread;

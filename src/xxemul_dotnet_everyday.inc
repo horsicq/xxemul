@@ -1557,7 +1557,7 @@ static xxemul_status everyday_array_sort(xxemul_dotnet_bcl_host *h, xxemul_dotne
     }
     /* Struct elements live in the scratch array while they are compared. */
     host_root(h, vm, &root);
-    status = collection_sort(h, vm, &view, comparison, comparer, array->length, generic);
+    status = collection_sort(h, vm, &view, comparison, comparer, array->length, generic, NULL);
     host_unroot(h, &root);
     /* After an exception the array keeps the order it had then. */
     for (i = 0; i < length; ++i) {
@@ -1583,9 +1583,7 @@ static xxemul_status everyday_paired_sort(xxemul_dotnet_bcl_host *h, xxemul_dotn
     if (keys->rank != 1 || items->rank != 1 || keys->lower != items->lower)
         return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     if (length > items->length) return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentException");
-    /* Framework uses a three-comparison network for three members, then
-     * insertion sort for the rest of the small-array partition. */
-    if (length > 16) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if (length > UINT32_MAX || length > SIZE_MAX / sizeof(xxemul_dotnet_value)) return XXEMUL_STATUS_LIMIT_REACHED;
     if (length < 2) return XXEMUL_STATUS_OK;
     status = xxemul_dotnet_vm_new_array(vm, keys->type->name, length, &key_copy);
     if (status != XXEMUL_STATUS_OK) return status;
@@ -1599,45 +1597,23 @@ static xxemul_status everyday_paired_sort(xxemul_dotnet_bcl_host *h, xxemul_dotn
     if (status == XXEMUL_STATUS_OK)
         status = everyday_array_copy(vm, items, items->lower, &source_items, source_items.lower, (int64_t)length);
     if (status == XXEMUL_STATUS_OK) {
-        size_t order[16];
-        for (i = 0; i < length; ++i) order[i] = i;
-        if (length <= 3) {
-            static const unsigned pairs[][2] = {{0, 1}, {0, 2}, {1, 2}};
-            for (i = 0; status == XXEMUL_STATUS_OK && i < (length == 2 ? 1u : 3u); ++i) {
-                unsigned x = pairs[i][0], y = pairs[i][1];
-                int32_t comparison = 0;
-                xxemul_dotnet_value left = {0}, right = {0};
-                status = xxemul_dotnet_vm_array_get(vm, key_copy, order[x], &left);
-                if (status == XXEMUL_STATUS_OK) status = xxemul_dotnet_vm_array_get(vm, key_copy, order[y], &right);
-                if (status == XXEMUL_STATUS_OK) status = collection_order_by(h, vm, keys->type, 0, left, right, &comparison);
-                if (status == XXEMUL_STATUS_OK && comparison > 0) {
-                    size_t swap = order[x];
-                    order[x] = order[y];
-                    order[y] = swap;
-                }
-            }
-        } else {
-            for (i = 1; status == XXEMUL_STATUS_OK && i < length; ++i) {
-                xxemul_dotnet_value key;
-                size_t at = i;
-                status = xxemul_dotnet_vm_array_get(vm, key_copy, i, &key);
-                while (status == XXEMUL_STATUS_OK && at) {
-                    xxemul_dotnet_value previous;
-                    int32_t comparison = 0;
-                    status = xxemul_dotnet_vm_array_get(vm, key_copy, order[at - 1], &previous);
-                    if (status == XXEMUL_STATUS_OK) status = collection_order_by(h, vm, keys->type, 0, key, previous, &comparison);
-                    if (status != XXEMUL_STATUS_OK || comparison >= 0) break;
-                    order[at] = order[at - 1];
-                    --at;
-                }
-                order[at] = i;
-            }
+        xxemul_dotnet_type element = *keys->type, type = {.arguments = &element};
+        bcl_collection view = {.type = &type, .count = (uint32_t)length};
+        size_t *order = host_alloc(h, length * sizeof(*order));
+        view.items = host_alloc(h, length * sizeof(*view.items));
+        if (!order || !view.items) status = XXEMUL_STATUS_LIMIT_REACHED;
+        for (i = 0; status == XXEMUL_STATUS_OK && i < length; ++i) {
+            order[i] = i;
+            status = xxemul_dotnet_vm_array_get(vm, key_copy, i, view.items + i);
         }
+        if (status == XXEMUL_STATUS_OK) status = collection_sort(h, vm, &view, 0, 0, length, 1, order);
         for (i = 0; status == XXEMUL_STATUS_OK && i < length; ++i) {
             status = everyday_array_copy(vm, &source_keys, source_keys.lower + (int64_t)order[i], keys, keys->lower + (int64_t)i, 1);
             if (status == XXEMUL_STATUS_OK)
                 status = everyday_array_copy(vm, &source_items, source_items.lower + (int64_t)order[i], items, items->lower + (int64_t)i, 1);
         }
+        host_free(h, order, length * sizeof(*order));
+        host_free(h, view.items, length * sizeof(*view.items));
     }
     xxemul_dotnet_vm_pop_root(vm, &item_root);
 done:

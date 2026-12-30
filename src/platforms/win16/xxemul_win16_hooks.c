@@ -63,6 +63,14 @@ uint32_t win16_set_windows_hook(xxemul_win16 *process, int16_t type, uint32_t pr
     return hook->handle;
 }
 
+int win16_remove_hook_proc(xxemul_win16 *process, int16_t type, uint32_t procedure)
+{
+    for (struct win16_hook *hook = process->hooks; hook; hook = hook->next)
+        if (hook->type == type && hook->procedure == procedure)
+            return win16_unhook_windows_hook(process, hook->handle);
+    return 0;
+}
+
 int win16_unhook_windows_hook(xxemul_win16 *process, uint32_t handle)
 {
     struct win16_hook **link = &process->hooks;

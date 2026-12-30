@@ -1505,7 +1505,8 @@ static xxemul_status linq_terminal(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *
         return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     status = linq_source(vm, a[0], &cursor.source);
     if (status != XXEMUL_STATUS_OK) return status;
-    if (sequence->argument_count != 1 || !collection_type_is(sequence->name, linq_enumerable))
+    if (sequence->argument_count != 1 || (!collection_type_is(sequence->name, linq_enumerable) &&
+        !(operation == LINQ_SUM && collection_type_is(sequence->name, "System.Linq.ParallelQuery`1"))))
         return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     element = sequence->arguments;
     cursor.element = element;

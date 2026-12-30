@@ -24,6 +24,7 @@ enum {
     WIN16_PROC_THUNK_BASE = 0xf000,
     WIN16_PROC_THUNK_SIZE = 8,
     WIN16_PROC_THUNK_COUNT = 128,
+    WIN16_MODULE_ICON_BASE = 0x0200, WIN16_SYSTEM_ICON_BASE = 0x0220, WIN16_SYSTEM_ICON_FIRST_ID = 32512,
     WIN16_SELFLOAD_RETURN_GATE = 0xffd0,
     WIN16_UNHOOKED_EMS_GATE = 0xff00,
     WIN16_CALLBACK_GATE = 0xfffc,
@@ -142,12 +143,16 @@ struct xxemul_win16 {
     uint16_t window_handle;
     const struct win16_window_class *window_class;
     char window_dialog_class[64];
-    struct win16_system_menu *system_menus;
+    struct win16_menu *menus;
+    struct win16_menu *popup_root, *popup;
+    uint16_t popup_owner, popup_flags;
+    uint8_t tracking_popup;
     struct win16_accelerator_table *accelerator_tables;
     struct win16_scrollbar *scrollbars;
-    uint16_t next_system_menu;
+    uint16_t next_menu;
     struct {
         const uint8_t *resource;
+        size_t length;
         uint32_t references;
     } module_icons[16];
     uint32_t system_icon_references[6];
@@ -156,6 +161,9 @@ struct xxemul_win16 {
     uint8_t window_visible, callback_active, callback_arg_bytes;
     uint16_t solid_brushes_in_use, hollow_brushes;
     uint32_t solid_brush_colors[16];
+    uint8_t brush_hatches[16];
+    uint8_t stock_mono[WIN16_DC_COUNT][52]; /* header, black and white palette, one scanline */
+    struct win16_metafile *metafiles[WIN16_METAFILE_COUNT];
     win16_dc device_contexts[WIN16_DC_COUNT];
     win16_region regions[WIN16_REGION_COUNT];
     win16_font_enum_frame font_enum_frames[WIN16_FONT_ENUM_DEPTH];
@@ -211,6 +219,17 @@ struct xxemul_win16 {
     uint16_t next_window_class;
     uint16_t window_extra_size;
     uint16_t window_focus, window_active, window_capture;
+    uint16_t flash_window;
+    uint16_t clipboard_window, clipboard_owner;
+    uint8_t clipboard_open;
+    struct {
+        uint16_t window, bitmap, width, height, hidden;
+        int16_t x, y;
+    } caret;
+    struct {
+        uint16_t sp, ss, ds, dc, bitmap;
+    } gray_frames[8];
+    unsigned gray_depth;
     uint8_t dialog_shift_down, accelerator_modifiers;
     uint8_t screen_saver_active;
     uint8_t window_extra[256];
@@ -263,7 +282,13 @@ uint16_t win16_find_visit(const xxemul_win16 *process, const char *path, uint16_
 void win16_find_destroy(xxemul_win16 *process);
 void win16_clear_window_properties(xxemul_win16 *process);
 void win16_clear_window_state_for(xxemul_win16 *process, uint16_t handle);
-void win16_release_system_menus(xxemul_win16 *process, uint16_t window);
+void win16_attach_menu(xxemul_win16 *process, uint16_t window, uint16_t menu);
+int win16_menu_height(const xxemul_win16 *process, uint16_t window);
+int win16_menu_bar(const xxemul_win16 *process, uint16_t window, int x, int y, const int clip[4], uint32_t *pixels);
+void win16_draw_popup(const xxemul_win16 *process, uint32_t *pixels);
+int win16_menu_button(xxemul_win16 *process, uint16_t window, int x, int y, uint16_t message);
+int win16_menu_key(xxemul_win16 *process, uint16_t key, int alt);
+void win16_release_menus(xxemul_win16 *process, uint16_t window);
 void win16_release_accelerators(xxemul_win16 *process, uint16_t module);
 void win16_release_scrollbars(xxemul_win16 *process, uint16_t window);
 int win16_window_has_system_menu(const xxemul_win16 *process, uint16_t handle);
@@ -303,6 +328,7 @@ uint8_t *win16_huge_pointer(const xxemul_win16 *process, uint32_t address, size_
 xxemul_status win16_multimedia_api(xxemul_win16 *process, uint16_t ordinal, const uint8_t *args,
                                    uint32_t *value, int *large);
 uint32_t win16_tick_count(xxemul_win16 *process);
+xx_io_device *win16_create_output(xxemul_win16 *process, uint32_t name);
 uint16_t win16_global_allocate(xxemul_win16 *process, uint32_t size);
 void win16_global_release(xxemul_win16 *process, uint16_t handle);
 xxemul_status win16_wave_api(xxemul_win16 *process, uint16_t ordinal, const uint8_t *args, uint32_t *value);

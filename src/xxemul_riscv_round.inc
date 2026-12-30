@@ -66,12 +66,12 @@ static int rv_fp_unpack(rv_fp_parts *p, uint64_t raw, int twice)
     return field != bias * 2u + 1u;
 }
 
-static uint64_t rv_fp_pack(rv_fp_wide magnitude, int power, int negative, int twice, unsigned rm)
+static uint64_t rv_fp_pack(rv_fp_wide magnitude, int power, int negative, int twice, rv_rounding rm)
 {
     const int fraction = twice ? 52 : 23, bias = twice ? 1023 : 127;
     const uint64_t hidden = UINT64_C(1) << fraction;
     const uint64_t sign = (uint64_t)negative << (twice ? 63 : 31);
-    const int towards_sign = rm == (negative ? 2u : 3u);
+    const int towards_sign = rm.mode == (negative ? 2u : 3u);
     uint64_t bits = sign;
 
     if (magnitude.hi || magnitude.lo) {
@@ -94,17 +94,21 @@ static uint64_t rv_fp_pack(rv_fp_wide magnitude, int power, int negative, int tw
             mantissa = magnitude.lo << -shift;
             tail = 0;
         }
-        if (tail && (towards_sign || (rm == 4u && tail >= 2u))) ++mantissa;
+        if (tail) *rm.fcsr |= RV_NX;
+        if (tail && (towards_sign || (rm.mode == 4u && tail >= 2u))) ++mantissa;
         if (mantissa == hidden * 2u) {
             mantissa >>= 1;
             ++exponent;
         }
         if (exponent > bias) {
+            *rm.fcsr |= RV_OF | RV_NX;
             bits |= ((uint64_t)(bias * 2 + 1) << fraction);
-            if (rm != 4u && !towards_sign) --bits;
+            if (rm.mode != 4u && !towards_sign) --bits;
         } else if (mantissa >= hidden) {
             bits |= (uint64_t)(exponent + bias) << fraction | (mantissa - hidden);
         } else {
+            /* RISC-V detects tininess after rounding. */
+            if (tail) *rm.fcsr |= RV_UF;
             bits |= mantissa;
         }
     }
@@ -113,12 +117,12 @@ static uint64_t rv_fp_pack(rv_fp_wide magnitude, int power, int negative, int tw
 
 /* Align the operands at bit 126, leaving space for a carry. A shift that
  * loses low bits implies the operands are too far apart to cancel. */
-static uint64_t rv_fp_sum(rv_fp_wide a, int pa, int na, rv_fp_wide b, int pb, int nb, int twice, unsigned rm)
+static uint64_t rv_fp_sum(rv_fp_wide a, int pa, int na, rv_fp_wide b, int pb, int nb, int twice, rv_rounding rm)
 {
     rv_fp_wide result;
     int ta, tb, power, negative = na;
     if (!(a.hi | a.lo)) {
-        if (!(b.hi | b.lo)) nb = na == nb ? na : rm == 2u;
+        if (!(b.hi | b.lo)) nb = na == nb ? na : rm.mode == 2u;
         return rv_fp_pack(b, pb, nb, twice, rm);
     }
     if (!(b.hi | b.lo)) return rv_fp_pack(a, pa, na, twice, rm);
@@ -139,7 +143,7 @@ static uint64_t rv_fp_sum(rv_fp_wide a, int pa, int na, rv_fp_wide b, int pb, in
         }
         result.lo = a.lo - b.lo;
         result.hi = a.hi - b.hi - (a.lo < b.lo);
-        if (!(result.hi | result.lo)) negative = rm == 2u;
+        if (!(result.hi | result.lo)) negative = rm.mode == 2u;
     }
     return rv_fp_pack(result, power, negative, twice, rm);
 }
@@ -150,7 +154,7 @@ static rv_fp_wide rv_fp_product(uint64_t a, uint64_t b)
     return product;
 }
 
-static uint64_t rv_fp_quotient(rv_fp_parts a, rv_fp_parts b, int twice, unsigned rm)
+static uint64_t rv_fp_quotient(rv_fp_parts a, rv_fp_parts b, int twice, rv_rounding rm)
 {
     const int fraction = twice ? 52 : 23;
     const int negative = a.negative ^ b.negative;
@@ -173,7 +177,7 @@ static uint64_t rv_fp_quotient(rv_fp_parts a, rv_fp_parts b, int twice, unsigned
     return rv_fp_pack(quotient, a.power - b.power + shift_b - shift_a - fraction - 3, negative, twice, rm);
 }
 
-static uint64_t rv_fp_root(rv_fp_parts a, int twice, unsigned rm)
+static uint64_t rv_fp_root(rv_fp_parts a, int twice, rv_rounding rm)
 {
     const int fraction = twice ? 52 : 23;
     rv_fp_wide root = {0, 0}, radicand;
@@ -204,7 +208,7 @@ static uint64_t rv_fp_root(rv_fp_parts a, int twice, unsigned rm)
     return rv_fp_pack(root, a.power / 2 - scale, 0, twice, rm);
 }
 
-static RV_NOINLINE int rv_fp_round_arithmetic(uint64_t a, uint64_t b, int twice, unsigned op, unsigned rm, uint64_t *value)
+static RV_NOINLINE int rv_fp_round_arithmetic(uint64_t a, uint64_t b, int twice, unsigned op, rv_rounding rm, uint64_t *value)
 {
     rv_fp_parts x, y;
     if (!rv_fp_unpack(&x, a, twice)) return 0;
@@ -226,7 +230,7 @@ static RV_NOINLINE int rv_fp_round_arithmetic(uint64_t a, uint64_t b, int twice,
     return 1;
 }
 
-static RV_NOINLINE int rv_fp_round_fused(uint64_t a, uint64_t b, uint64_t c, int twice, unsigned op, unsigned rm, uint64_t *value)
+static RV_NOINLINE int rv_fp_round_fused(uint64_t a, uint64_t b, uint64_t c, int twice, unsigned op, rv_rounding rm, uint64_t *value)
 {
     rv_fp_parts x, y, z;
     rv_fp_wide addend;
@@ -238,14 +242,14 @@ static RV_NOINLINE int rv_fp_round_fused(uint64_t a, uint64_t b, uint64_t c, int
     return 1;
 }
 
-static RV_NOINLINE uint64_t rv_fp_from_integer(uint64_t value, int is_unsigned, int twice, unsigned rm)
+static RV_NOINLINE uint64_t rv_fp_from_integer(uint64_t value, int is_unsigned, int twice, rv_rounding rm)
 {
     const int negative = !is_unsigned && (int64_t)value < 0;
     const rv_fp_wide magnitude = {0, negative ? 0u - value : value};
     return rv_fp_pack(magnitude, 0, negative, twice, rm);
 }
 
-static RV_NOINLINE uint64_t rv_fp_narrow(uint64_t raw, unsigned rm)
+static RV_NOINLINE uint64_t rv_fp_narrow(uint64_t raw, rv_rounding rm)
 {
     rv_fp_parts x;
     if (rv_fp_unpack(&x, raw, 1)) {

@@ -592,6 +592,8 @@ static uint8_t dn_framework_scalar(dn_loader *loader, uint32_t token, const char
     row += 12 + loader->cli->nBlobIndexSize;
     assembly = dn_heap_string_view(loader, dn_index(&row, loader->cli->nStringIndexSize), &assembly_size);
     if (!assembly || !dn_work(loader, assembly_size)) return 0;
+    if (!strcmp(name, "System.Numerics.BigInteger") &&
+        (!strcmp(assembly, "System.Numerics") || !strcmp(assembly, "System.Runtime.Numerics"))) return 17;
     trusted = !strcmp(assembly, "mscorlib") || !strcmp(assembly, "System") || !strcmp(assembly, "System.Private.CoreLib") || !strcmp(assembly, "System.Runtime") ||
               !strcmp(assembly, "netstandard") || !strcmp(assembly, "System.IO") || !strcmp(assembly, "System.IO.Compression") ||
               !strcmp(assembly, "System.Reflection") || !strcmp(assembly, "System.Text.RegularExpressions");
@@ -676,6 +678,12 @@ static int dn_parse_type(dn_signature_reader *reader, xxemul_dotnet_type *type, 
         }
         if (!dn_parse_type(reader, &child, depth + 1, kind == 0x0f ? 1 : kind == 0x1d || kind == 0x10 || kind == 0x45 ? 0 : allow_void))
             goto invalid_child;
+        /* Managed objects do not move. A converted pointer also keeps
+         * its backing object live until the declaring frame returns. */
+        if (kind == 0x45) {
+            *type = child;
+            return 1;
+        }
         if (modifier && (!strcmp(modifier, "System.Runtime.CompilerServices.IsVolatile") ||
             (child.element_type == 0x10 && (!strcmp(modifier, "System.Runtime.InteropServices.InAttribute") ||
              !strcmp(modifier, "System.Runtime.CompilerServices.IsReadOnlyAttribute"))))) {
@@ -687,6 +695,8 @@ static int dn_parse_type(dn_signature_reader *reader, xxemul_dotnet_type *type, 
         /* SZARRAY (0x1d) and BYREF (0x10, a managed pointer the VM supports via
          * ldloca/ldarga + ldind/stind) of a supported, non-void element. */
         type->supported = (kind == 0x1d || kind == 0x10) && child.supported && child.element_type != 1;
+        if (kind == 0x0f && child.supported && (child.element_type <= 13 || child.element_type == 15 ||
+            child.element_type == 24 || child.element_type == 25)) type->supported = 1;
         type->name = dn_join(loader, child.name, suffix, "");
         type->open = child.open;
         if (type->supported) {
@@ -790,7 +800,10 @@ static int dn_signature_slot_supported(const xxemul_dotnet_type *type)
                                (type->argument_count && xxemul_dotnet_framework_generic_struct(type->name)) ||
                                !strcmp(type->name, "System.DateTime") || !strcmp(type->name, "System.TimeSpan") ||
                                !strcmp(type->name, "System.ValueTuple") || !strcmp(type->name, "System.Decimal") ||
-                               !strcmp(type->name, "System.Guid"));
+                               !strcmp(type->name, "System.Guid") || !strcmp(type->name, "System.Numerics.BigInteger") ||
+                               !strcmp(type->name, "System.Runtime.CompilerServices.TaskAwaiter") ||
+                               !strcmp(type->name, "System.Runtime.CompilerServices.AsyncTaskMethodBuilder") ||
+                               !strcmp(type->name, "System.Threading.Tasks.ParallelLoopResult"));
 }
 
 static int dn_check_variables(dn_loader *loader, const xxemul_dotnet_type *type, size_t type_arity, size_t method_arity, unsigned depth)
@@ -1509,6 +1522,19 @@ static int dn_load_enum_names(dn_loader *loader)
         xxemul_dotnet_class *type = &program->types[i];
         if (type->enum_member_count > 1) qsort(type->enum_members, type->enum_member_count, sizeof(*type->enum_members), dn_enum_member_order);
     }
+    /* MethodSemantics associates attribute-bearing Property rows with
+     * their accessors. The low bit distinguishes a Property from an Event. */
+    for (rid = 1; rid <= cli->pRows[24]; ++rid) {
+        const uint8_t *row = dn_row(loader, 24, rid);
+        uint32_t method, association;
+        if (!row) return 0;
+        row += 2;
+        method = dn_index(&row, cli->nMethodListSize);
+        association = dn_index(&row, cli->nHasSemanticsSize);
+        if ((association & 1) && (association >> 1) && (association >> 1) <= cli->pRows[23] &&
+            method && method <= program->method_def_count)
+            program->methods[method - 1].property_token = DN_TOKEN(23, association >> 1);
+    }
     for (rid = 1; rid <= cli->pRows[12]; ++rid) {
         const uint8_t *row = dn_row(loader, 12, rid);
         uint32_t parent, constructor;
@@ -1518,7 +1544,7 @@ static int dn_load_enum_names(dn_loader *loader)
             !dn_coded_token(loader, 5, dn_index(&row, cli->nCustomAttributeTypeSize), &constructor)) return 0;
         if ((parent >> 24) == 32 && (constructor >> 24) == 10)
             dn_target_framework(loader, constructor, dn_index(&row, cli->nBlobIndexSize));
-        if ((parent >> 24) != 2) continue;
+        if ((parent >> 24) != 2 && (parent >> 24) != 4 && (parent >> 24) != 6 && (parent >> 24) != 23) continue;
         if ((constructor >> 24) == 6) {
             const uint8_t *blob;
             size_t length, count = program->local_attribute_count;
@@ -1535,7 +1561,7 @@ static int dn_load_enum_names(dn_loader *loader)
             program->local_attribute_count = count + 1;
             continue;
         }
-        if (!program->types[(parent & 0xffffff) - 1].enum_kind || (constructor >> 24) != 10) continue;
+        if ((parent >> 24) != 2 || !program->types[(parent & 0xffffff) - 1].enum_kind || (constructor >> 24) != 10) continue;
         method = program->memberref_map[(constructor & 0xffffff) - 1];
         if (method >= program->method_count) continue;
         info = &program->methods[method].info;
@@ -1853,6 +1879,9 @@ static int dn_load_methods(dn_loader *loader)
         if (!dn_render_method(loader, method)) return 0;
         if (defined) {
             size_t i, type_arity = program->types[owner].is_generic, method_arity = (size_t)method->signature.generic;
+            if (!type_arity && !method_arity && method->signature.has_this && (method->info.flags & 0x40) &&
+                !strcmp(method->info.name, "Finalize") && !strcmp(method->info.signature, "()System.Void"))
+                program->types[owner].finalizer_rid = table_rid;
             if (!dn_load_body(loader, method) ||
                 !dn_check_variables(loader, &method->signature.return_type, type_arity, method_arity, 0)) return 0;
             for (i = 0; i < method->signature.parameter_count; ++i)
@@ -2110,6 +2139,19 @@ static int dn_load_pinvokes(dn_loader *loader)
             if (program->methods[rid].info.flags & 0x2000u) return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
         return 1;
     }
+    for (rid = 1u; rid <= cli->pRows[15]; ++rid) {
+        const uint8_t *row = dn_row(loader, 15, rid);
+        uint32_t owner, size;
+        uint16_t pack;
+        if (!row) return 0;
+        pack = xxemul_dotnet_u16(row);
+        size = xxemul_dotnet_u32(row + 2);
+        row += 6;
+        owner = dn_index(&row, cli->pIndexSize[2]);
+        if (!owner || owner > program->type_def_count) return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
+        program->types[owner - 1].layout_pack = pack;
+        program->types[owner - 1].layout_size = size;
+    }
     if (program->method_def_count) {
         marshaled = (uint8_t *)calloc(program->method_def_count, 1u);
         if (!marshaled) return dn_fail(loader, XXEMUL_STATUS_OUT_OF_MEMORY);
@@ -2163,9 +2205,19 @@ static int dn_load_pinvokes(dn_loader *loader)
                                     !marshaled[(member & 0xffffffu) - 1u] && (method->info.impl_flags & 0x87u) == 0x80u &&
                                     (convention == 0x0100u || convention == 0x0200u || convention == 0x0300u) && dn_native_scalar(&method->signature.return_type, 1);
         if ((method->owner_token >> 24) == 2u && program->types[(method->owner_token & 0xffffffu) - 1u].is_generic) method->pinvoke.supported = 0;
+        /* Keep the public provider contract scalar-only. The Windows
+         * provider additionally marshals these default-layout arguments. */
+        method->windows_marshalling = method->pinvoke.supported;
         for (i = 0u; i < method->signature.parameter_count; ++i) {
-            types[i] = dn_native_type(method->signature.parameters + i);
-            if (!dn_native_scalar(method->signature.parameters + i, 0)) method->pinvoke.supported = 0;
+            const xxemul_dotnet_type *type = method->signature.parameters + i;
+            types[i] = dn_native_type(type);
+            if (dn_native_scalar(type, 0)) continue;
+            method->pinvoke.supported = 0;
+            if (type->element_type == 14 ||
+                (type->element_type == 18 && (type->token >> 24) == 1 && !strcmp(type->name, "System.Text.StringBuilder"))) continue;
+            if (type->element_type == 16 && type->argument_count == 1) type = type->arguments;
+            if (type->element_type != 17 || (type->token >> 24) != 2 || cli->pRows[3])
+                method->windows_marshalling = 0;
         }
     }
     for (rid = 0u; rid < program->method_def_count; ++rid)

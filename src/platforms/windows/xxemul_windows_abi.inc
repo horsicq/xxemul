@@ -507,7 +507,7 @@ static uint8_t win_import_argument_count(const char *name)
     size_t i;
     for (i = 0u; i < sizeof(imports) / sizeof(imports[0]); ++i)
         if (win_equal(name, imports[i].name)) return imports[i].count;
-    return 0u;
+    return UINT8_MAX; /* Unknown signature, distinct from a known zero-argument function. */
 }
 
 /* These modules are not modelled, but language runtimes load them by name (the

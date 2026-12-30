@@ -364,14 +364,18 @@ static int ppc_fast_decode_fp(ppc_fast_op *out, uint32_t word, int wide)
             access = (ppc_access){op & 2u ? 8 : 4, 0, (uint8_t)(op & 1u), op >= 52, 0, op & 2u ? 2 : 1};
             break;
         case 59:
-        case 63:
+        case 63: {
+            const unsigned xo = (word >> 1) & 1023u;
             if (!ppc_fast_fp_word(word, op)) return 0;
             out->kind = PPC_FAST_FP;
+            if (xo == 0 || xo == 32) out->flags = PPC_FAST_RECORD; /* fcmpu, fcmpo */
             out->immediate = word;
             return 1;
+        }
         case 60:
             if (!wide || !ppc_fast_vsx_word(word)) return 0;
             out->kind = PPC_FAST_VSX;
+            if (((word >> 3) & 7u) == 3u) out->flags = PPC_FAST_RECORD; /* compare forms */
             out->immediate = word;
             return 1;
         case 31: {

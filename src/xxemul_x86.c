@@ -1,5 +1,9 @@
 /* Copyright (c) 2026 hors<horsicq@gmail.com> */
 
+#if defined(_WIN32) && !defined(_CRT_RAND_S)
+#define _CRT_RAND_S
+#endif
+
 #include "xxemul_internal.h"
 #include "xxemul_x86_x87_env.h"
 #if XXEMUL_ENABLE_WINDOWS
@@ -3940,6 +3944,7 @@ static int xxemul_x86_bcd_available(const xxemul *emulator)
 }
 
 #include "xxemul_x86_avx.inc"
+#include "xxemul_x86_extensions.inc"
 
 xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
 {
@@ -4052,13 +4057,11 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             case CDISASM_X86_NAME_WBINVD:
             case CDISASM_X86_NAME_RDMSR:
             case CDISASM_X86_NAME_WRMSR: return xxemul_x86_windows_fault(emulator, UINT32_C(0xc0000096));
-            /* Supervisor XSTATE and random-number instructions are not advertised. */
+            /* Supervisor XSTATE instructions are not advertised. */
             case CDISASM_X86_NAME_XSAVES:
             case CDISASM_X86_NAME_XSAVES64:
             case CDISASM_X86_NAME_XRSTORS:
-            case CDISASM_X86_NAME_XRSTORS64:
-            case CDISASM_X86_NAME_RDRAND:
-            case CDISASM_X86_NAME_RDSEED: return xxemul_x86_windows_fault(emulator, UINT32_C(0xc000001d));
+            case CDISASM_X86_NAME_XRSTORS64: return xxemul_x86_windows_fault(emulator, UINT32_C(0xc000001d));
             default: break;
         }
         for (operand = 0; operand < instruction->operand_count; ++operand) {
@@ -4549,7 +4552,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 eax = UINT32_C(0x0001067a); /* family 6, model 0x17, stepping 0xa */
                 ebx = UINT32_C(0x00100800);
                 ecx = UINT32_C(0x00000201); /* SSE3, SSSE3 */
-                edx = UINT32_C(0x078bfbff); /* FPU TSC MSR PAE CX8 APIC SEP MTRR PGE MCA CMOV PAT PSE36 CLFSH MMX FXSR SSE SSE2 */
+                edx = XXEMUL_X86_CPUID_1_EDX; /* FPU TSC MSR PAE CX8 APIC SEP MTRR PGE MCA CMOV PAT PSE36 CLFSH MMX FXSR SSE SSE2 */
             } else if (leaf == 2u) {
                 /* Cache/TLB descriptors of the same Penryn (32K L1I/L1D, 6M L2).
                  * AL is architecturally 1: it is the number of times the leaf
@@ -5040,6 +5043,40 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
             }
             status = xxemul_x86_write_xmm_operand(emulator, instruction, &instruction->opcode[0], next_ip, result);
         } break;
+        case CDISASM_X86_NAME_ADCX:
+        case CDISASM_X86_NAME_ADOX:
+            status = x86_adx(emulator, instruction, next_ip);
+            break;
+        case CDISASM_X86_NAME_RDRAND:
+        case CDISASM_X86_NAME_RDSEED: {
+            const uint64_t cleared = XXEMUL_X86_FLAG_OF | XXEMUL_X86_FLAG_SF | XXEMUL_X86_FLAG_ZF |
+                                     XXEMUL_X86_FLAG_AF | XXEMUL_X86_FLAG_PF | XXEMUL_X86_FLAG_CF;
+            const int ok = x86_random_word(&right);
+            status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, ok ? right : 0u);
+            if (status == XXEMUL_STATUS_OK)
+                emulator->x86.flags = (emulator->x86.flags & ~cleared) | (ok ? XXEMUL_X86_FLAG_CF : 0u);
+            break;
+        }
+        case CDISASM_X86_NAME_AESIMC:
+        case CDISASM_X86_NAME_AESDEC:
+        case CDISASM_X86_NAME_AESDECLAST:
+        case CDISASM_X86_NAME_VAESENC:
+        case CDISASM_X86_NAME_VAESENCLAST:
+        case CDISASM_X86_NAME_VAESIMC:
+        case CDISASM_X86_NAME_VAESDEC:
+        case CDISASM_X86_NAME_VAESDECLAST:
+        case CDISASM_X86_NAME_PCLMULQDQ:
+        case CDISASM_X86_NAME_VPCLMULQDQ:
+        case CDISASM_X86_NAME_SHA1MSG1:
+        case CDISASM_X86_NAME_SHA1MSG2:
+        case CDISASM_X86_NAME_SHA1NEXTE:
+        case CDISASM_X86_NAME_SHA1RNDS4:
+        case CDISASM_X86_NAME_SHA256MSG1:
+        case CDISASM_X86_NAME_SHA256MSG2:
+        case CDISASM_X86_NAME_SHA256RNDS2:
+            status = x86_vector_extension(emulator, instruction, next_ip);
+            break;
+        case CDISASM_X86_NAME_VAESKEYGENASSIST:
         case CDISASM_X86_NAME_AESKEYGENASSIST: {
             uint8_t source[16], result[16];
             unsigned pair, row;
@@ -5056,7 +5093,7 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                     result[pair + 4u + row] = result[pair + ((row + 1u) & 3u)];
                 result[pair + 4u] ^= (uint8_t)right;
             }
-            status = xxemul_x86_write_xmm_operand(emulator, instruction, &instruction->opcode[0], next_ip, result);
+            status = avx_write(emulator, instruction, &instruction->opcode[0], next_ip, result, 16u, 0u);
         } break;
         case CDISASM_X86_NAME_AESENC:
         case CDISASM_X86_NAME_AESENCLAST: {

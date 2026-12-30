@@ -3,7 +3,7 @@
 /* Save-state of the MS-DOS process session. Included by xxemul_dos_files.c.
  *
  * "DOSS" payload (little-endian):
- *   u32   sizeof(dos_session)
+ *   u32   size of the fixed dos_session prefix
  *   raw   dos_session with every pointer zeroed (drives with roots, current
  *         directories and image paths, PSP call records, FCB tokens and paths,
  *         the EXEC parent stack with its CPU states, floppy paths, counters)
@@ -18,6 +18,7 @@
  *   per handle table: u32 search count, each u32 DTA, u32 records, u32 next
  *         record, 43-byte records
  *   u32   temporary-attribute count, each string path, u16 attributes
+ *   optional suspended DPMI records: u32 parent level, u32 byte count, data
  *
  * Host resources are re-attached by path on load: host files are re-opened
  * (never truncated) and positioned, FAT images re-mounted (a live image with the
@@ -37,6 +38,7 @@ typedef struct dos_state_prepared {
 static void dos_state_clear_pointers(dos_session *session)
 {
     unsigned level, index;
+    memset(session->suspended, 0, sizeof(session->suspended));
     session->emulator = NULL;
     session->next = NULL;
     session->searches = NULL;
@@ -169,8 +171,8 @@ xxemul_status xxemul_dos_files_state_save(xxemul *emulator, xxemul_state_buffer 
     /* A floppy detached behind the session's back has no path to re-attach. */
     for (drive = 0u; drive < 2u; ++drive)
         if (!emulator->dos_floppy[drive]) copy->floppy_path[drive][0] = '\0';
-    xxemul_state_put_u32(out, (uint32_t)sizeof(*copy));
-    xxemul_state_put(out, copy, sizeof(*copy));
+    xxemul_state_put_u32(out, (uint32_t)offsetof(dos_session, suspended));
+    xxemul_state_put(out, copy, offsetof(dos_session, suspended));
 
     /* Open files, one record per open description. */
     tables = session->depth + 1u;
@@ -263,6 +265,15 @@ xxemul_status xxemul_dos_files_state_save(xxemul *emulator, xxemul_state_buffer 
         }
     }
 
+    /* Leave ordinary sessions byte compatible with existing DOSS files. */
+    for (table = 0; table < session->depth; ++table) {
+        const dos_suspended_client *saved = session->suspended[table];
+        if (!saved) continue;
+        xxemul_state_put_u32(out, table);
+        xxemul_state_put_u32(out, saved->bytes);
+        xxemul_state_put(out, saved, offsetof(dos_suspended_client, region) + saved->bytes);
+    }
+
 done:
     dos_unlock();
     free(devices);
@@ -319,7 +330,7 @@ xxemul_status xxemul_dos_files_state_prepare(xxemul *emulator, const uint8_t *da
 
     *result = NULL;
     size_t raw_size = xxemul_state_get_u32(&cursor);
-    if (!xxemul_state_avx_size(raw_size, sizeof(*session), DOS_MAX_PROCESS_DEPTH) || !(raw = xxemul_state_take(&cursor, raw_size))) {
+    if (!xxemul_state_avx_size(raw_size, offsetof(dos_session, suspended), DOS_MAX_PROCESS_DEPTH) || !(raw = xxemul_state_take(&cursor, raw_size))) {
         xxemul_state_message(error, error_size, "The DOS session of the state file was written by a different emulator build");
         return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
     }
@@ -339,7 +350,7 @@ xxemul_status xxemul_dos_files_state_prepare(xxemul *emulator, const uint8_t *da
         for (size_t i = 0; i < DOS_MAX_PROCESS_DEPTH; ++i)
             offsets[i] = offsetof(dos_session, parents) + i * sizeof(dos_parent) +
                          offsetof(dos_parent, state) + offsetof(xxemul_x86_state, ymm_hi);
-        xxemul_state_avx_expand(session, sizeof(*session), raw, raw_size, offsets, DOS_MAX_PROCESS_DEPTH);
+        xxemul_state_avx_expand(session, offsetof(dos_session, suspended), raw, raw_size, offsets, DOS_MAX_PROCESS_DEPTH);
     }
     dos_state_clear_pointers(session);
     prepared->session = session;
@@ -531,6 +542,29 @@ xxemul_status xxemul_dos_files_state_prepare(xxemul *emulator, const uint8_t *da
             *tail = entry;
             tail = &entry->next;
         }
+    }
+    while (!cursor.failed && cursor.offset < cursor.size) {
+        const uint32_t level = xxemul_state_get_u32(&cursor);
+        const uint32_t bytes = xxemul_state_get_u32(&cursor);
+        const size_t header = offsetof(dos_suspended_client, region);
+        const uint8_t *record;
+        dos_suspended_client *saved;
+        uint32_t limit, next;
+        if (level >= session->depth || session->suspended[level] ||
+            bytes < XXEMUL_DPMI_HEAP_BASE - DPMI_TABLE_START || bytes > SIZE_MAX - header ||
+            (uint64_t)bytes + DPMI_TABLE_START > emulator->region_size) goto failed;
+        record = xxemul_state_take(&cursor, header + bytes);
+        if (!record) goto failed;
+        saved = session->suspended[level] = (dos_suspended_client *)malloc(header + bytes);
+        if (!saved) { status = XXEMUL_STATUS_OUT_OF_MEMORY; goto failed; }
+        memcpy(saved, record, header + bytes);
+        memcpy(&limit, saved->allocation + (offsetof(xxemul, dos_dpmi_heap_limit) - offsetof(xxemul, dos_dpmi_next_selector)), sizeof(limit));
+        memcpy(&next, saved->allocation + (offsetof(xxemul, dos_dpmi_heap_next) - offsetof(xxemul, dos_dpmi_next_selector)), sizeof(next));
+        if (saved->bytes != bytes || next != bytes + DPMI_TABLE_START || limit > emulator->region_size ||
+            next > (limit ? limit : XXEMUL_DPMI_HEAP_DEFAULT_LIMIT) ||
+            saved->dispatch[offsetof(xxemul, dos_dpmi_owner_depth) - offsetof(xxemul, dos_dpmi_callbacks)] > level ||
+            saved->dispatch[offsetof(xxemul, dos_dpmi_transition_depth) - offsetof(xxemul, dos_dpmi_callbacks)] > XXEMUL_DPMI_TRANSITIONS)
+            goto failed;
     }
     if (cursor.failed || cursor.offset != cursor.size) goto failed;
 

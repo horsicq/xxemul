@@ -69,6 +69,9 @@ static int win_vcl_release_dc(xxemul_windows *process, uint64_t window, uint64_t
 
 /* Window state/subclassing profile. Stored values are guest pointers; callback
  * execution uses the same asynchronous guest engine as creation/destruction. */
+#include "xxemul_windows_window_tree.inc"
+#include "xxemul_windows_accelerators.inc"
+
 static int win_vcl_call(xxemul_windows *p,const char *name,const uint64_t *arg,uint64_t *result,xxemul_status *status)
 {
     int set,ptr,wide=win_suffix(name,"W");
@@ -77,6 +80,7 @@ static int win_vcl_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
     size_t i;
     int32_t index;
     *status=XXEMUL_STATUS_OK;
+    if (win_window_tree_call(p, name, arg, result, status)) return 1;
     if(win_equal(name,"IsWindow")){
         *result=arg[0] == WIN_DESKTOP_HWND || win_hwnd_at(p,arg[0])!=NULL;
         return 1;
@@ -461,9 +465,17 @@ static int win_vcl_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
             break;
             case 76:case 77:*result=0u;
             break;
-            /* Nominal classic dimensions at96DPI. These values do not
-             * implement style-dependent client/nonclient geometry. */
-            case 0x4:*result=19u;
+            case 0x4:*result=win_caption_size(p);
+            break;
+            case 15:*result=19u;
+            break;
+            case 32:case 33:*result=4u;
+            break;
+            case 45:case 46:*result=2u;
+            break;
+            case 51:*result=17u;
+            break;
+            case 92:*result=win_frame_size(p)-4u;
             break;
             case 0x5:case 0x6:*result=1u;
             break;
@@ -775,19 +787,42 @@ static int win_vcl_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
         *result=ptr&&width==8u?old:(uint32_t)old;
         return 1;
     }
-    if(win_equal(name,"SendMessageA")||win_equal(name,"SendMessageW")){
+    if (win_accelerator_call(p, name, arg, result, status)) return 1;
+    int timed = win_equal(name, "SendMessageTimeoutA") || win_equal(name, "SendMessageTimeoutW");
+    if(timed||win_equal(name,"SendMessageA")||win_equal(name,"SendMessageW")){
         win_window_frame *f;
         o=win_hwnd_at(p,arg[0]);
-        if(!o)return 0;
+        if (!o) {
+            if (!timed) return 0;
+            p->last_error = 1400u;
+            return 1;
+        }
+        if (timed && arg[6] && !xxemul_windows_memory_access(p, arg[6], width, 1u, 0)) {
+            p->last_error = 998u;
+            return 1;
+        }
         uint32_t sender = p->threads[p->thread_current].id;
         int cross_thread = o->owner_id != sender;
         if (p->emulator->arch != XXEMUL_ARCH_X86 ||
             (cross_thread && (!o->procedure || !win_window_can_receive_send(p, win_window_thread_slot(p, o->owner_id), arg[0])))) {
+            if (timed && cross_thread) { p->last_error = 1460u; return 1; }
             *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             return 1;
         }
+        /* The stock combo stores UTF-16 internally. Its entry point decodes
+           and writes message buffers, so use the sender's encoding even if
+           the control was created through the other API. Leave subclassed
+           controls on their registered procedure. */
+        uint64_t procedure = o->procedure;
+        if (o->class_ordinal == 0x85u && procedure && procedure == o->stock_procedure && wide != o->wide) {
+            procedure = win_resolve_entry(p, "user32.dll", wide ? "DefWindowProcW" : "DefWindowProcA", NULL);
+            if (!procedure) { p->last_error = 8u; return 1; }
+        }
         f=win_window_request(p,arg[0],3u);
         if(f){
+            f->procedure = procedure;
+            f->timed_send = (uint8_t)timed;
+            f->send_output = timed ? arg[6] : 0u;
             f->message=(uint32_t)arg[1];
             f->wparam=arg[2];
             f->lparam=arg[3];

@@ -58,6 +58,7 @@ typedef struct xxemul_windows_fast_view {
     uint64_t budget; /* instructions before the next periodic service */
 } xxemul_windows_fast_view;
 int xxemul_windows_fast_begin(const xxemul_windows *process, xxemul_windows_fast_view *view);
+uint8_t *xxemul_windows_fast_stack_page(xxemul_windows *process, uint64_t page);
 int xxemul_windows_fast_code(const xxemul_windows *process, uint64_t ip, uint64_t *low, uint64_t *high);
 void xxemul_windows_fast_commit(xxemul_windows *process, uint64_t count);
 int xxemul_windows_fast_begin_arm(const xxemul_windows *process, xxemul_windows_fast_view *view);

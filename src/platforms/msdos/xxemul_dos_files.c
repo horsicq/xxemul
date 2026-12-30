@@ -144,6 +144,19 @@ typedef struct dos_drive {
     char image_path[DOS_MAX_PATH]; /* host path of the mounted image, so a save-state can re-attach it */
 } dos_drive;
 
+/* A protected-mode parent can be suspended in a real-mode EXEC.
+ * Keep only the DPMI host tables, active heap and transition state.
+ * DOS handles, interrupts and conventional memory remain shared. */
+enum { DPMI_TABLE_START = 0x100000, DPMI_STACK_START = 0xe0000 };
+typedef struct dos_suspended_client {
+    uint8_t allocation[offsetof(xxemul, dos_segments) - offsetof(xxemul, dos_dpmi_next_selector)];
+    uint8_t dispatch[offsetof(xxemul, dos_dpmi_owner_depth) + 1u - offsetof(xxemul, dos_dpmi_callbacks)];
+    uint8_t stacks[XXEMUL_DPMI_TRANSITIONS * 0x1000u];
+    uint8_t prepared, client32;
+    uint32_t bytes;
+    uint8_t region[];
+} dos_suspended_client;
+
 typedef struct dos_session {
     xxemul *emulator;
     dos_drive drives[DOS_DRIVE_COUNT];
@@ -174,6 +187,8 @@ typedef struct dos_session {
     uint16_t child_status;
     char floppy_path[2][DOS_MAX_PATH]; /* raw floppy images attached to A: and B:, for a save-state */
     struct dos_session *next;
+    /* Kept out of the flat DOS session record, like other dynamic storage. */
+    dos_suspended_client *suspended[DOS_MAX_PROCESS_DEPTH];
 } dos_session;
 
 typedef struct dos_file_metadata {
@@ -1900,6 +1915,7 @@ static void dos_session_destroy(dos_session *session, const uint8_t *keep_images
         for (index = 0u; index < DOS_MAX_HANDLES; ++index) dos_drop_handle(session, (unsigned)index);
         if (!session->depth) break;
         --session->depth;
+        free(session->suspended[session->depth]);
         memcpy(session->handles, session->parents[session->depth].handles, sizeof(session->handles));
         while (session->parents[session->depth].searches) {
             dos_search *search = session->parents[session->depth].searches;
@@ -2952,7 +2968,7 @@ static int dos_return_to_parent(xxemul *emulator, uint8_t code, uint16_t residen
     session->flush_ds = parent->flush_ds;
     session->flush_dx = parent->flush_dx;
     session->child_status = (uint16_t)((resident_paragraphs ? 0x0300u : 0u) | code);
-    if (emulator->dos_dpmi_next_selector != 0u && emulator->dos_dpmi_owner_depth == session->depth + 1u && resident_paragraphs) {
+    if (emulator->dos_dpmi_next_selector != 0u && emulator->dos_dpmi_owner_depth == session->depth + 1u && resident_paragraphs && !session->suspended[session->depth]) {
         /* A client that stays resident (Borland's RTM.EXE) keeps its DPMI session: its protected-mode
          * code serves the parent, which enters it through the raw mode switch. The tables stay live,
          * and only the CPU mode comes back from the parent. */
@@ -2971,6 +2987,17 @@ static int dos_return_to_parent(xxemul *emulator, uint8_t code, uint16_t residen
         emulator->dos_tr_selector = parent->tr_selector;
         emulator->dos_tr_base = parent->tr_base;
         emulator->dos_tr_limit = parent->tr_limit;
+    }
+    if (session->suspended[session->depth]) {
+        dos_suspended_client *saved = session->suspended[session->depth];
+        memcpy((uint8_t *)emulator + offsetof(xxemul, dos_dpmi_next_selector), saved->allocation, sizeof(saved->allocation));
+        memcpy((uint8_t *)emulator + offsetof(xxemul, dos_dpmi_callbacks), saved->dispatch, sizeof(saved->dispatch));
+        memcpy(emulator->region_data + DPMI_STACK_START, saved->stacks, sizeof(saved->stacks));
+        memcpy(emulator->region_data + DPMI_TABLE_START, saved->region, saved->bytes);
+        emulator->dos_dpmi_prepared = saved->prepared;
+        emulator->dos_dpmi_client32 = saved->client32;
+        free(saved);
+        session->suspended[session->depth] = NULL;
     }
     if (emulator->dos_dpmi_next_selector == 0u) emulator->dos_dpmi_prepared = parent->dpmi_prepared;
     emulator->x86 = parent->state;
@@ -3140,6 +3167,36 @@ uint16_t xxemul_dos_files_child_status(xxemul *emulator)
     }
     dos_unlock();
     return result;
+}
+
+/* Only pay for a snapshot if the child actually probes for DPMI.
+ * At this point the parent is not executing and its transition stack
+ * must survive even if the child uses the same descriptor numbers. */
+int xxemul_dos_suspend_dpmi(xxemul *emulator)
+{
+    const uint32_t end = emulator->dos_dpmi_heap_next;
+    dos_suspended_client *saved = NULL;
+    dos_session *session;
+    if (end < XXEMUL_DPMI_HEAP_BASE || end > emulator->region_size) return 0;
+    dos_lock();
+    session = dos_find(emulator);
+    if (session && session->depth && !session->suspended[session->depth - 1u]) {
+        const uint32_t bytes = end - DPMI_TABLE_START;
+        saved = (dos_suspended_client *)calloc(1, sizeof(*saved) + bytes);
+        if (saved) {
+            saved->bytes = bytes;
+            saved->prepared = emulator->dos_dpmi_prepared;
+            saved->client32 = emulator->dos_dpmi_client32;
+            memcpy(saved->allocation, (uint8_t *)emulator + offsetof(xxemul, dos_dpmi_next_selector), sizeof(saved->allocation));
+            memcpy(saved->dispatch, (uint8_t *)emulator + offsetof(xxemul, dos_dpmi_callbacks), sizeof(saved->dispatch));
+            memcpy(saved->stacks, emulator->region_data + DPMI_STACK_START, sizeof(saved->stacks));
+            memcpy(saved->region, emulator->region_data + DPMI_TABLE_START, bytes);
+            session->suspended[session->depth - 1u] = saved;
+            xxemul_dpmi_release(emulator);
+        }
+    }
+    dos_unlock();
+    return saved != NULL;
 }
 
 unsigned xxemul_dos_files_depth(xxemul *emulator)

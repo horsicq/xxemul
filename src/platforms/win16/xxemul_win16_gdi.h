@@ -6,6 +6,7 @@
 
 enum {
     WIN16_DC_COUNT = 32,
+    WIN16_METAFILE_COUNT = 32,
     WIN16_BITMAP_COUNT = 256,
     WIN16_SCREEN_WIDTH = 640,
     WIN16_SCREEN_HEIGHT = 480,
@@ -21,11 +22,18 @@ enum {
     WIN16_FONT_COUNT = 32,
     WIN16_REGION_FIRST = 0x0580,
     WIN16_REGION_COUNT = 32,
+    WIN16_GRAY_RETURN_GATE = 0xffe0,
     WIN16_FONT_ENUM_GATE = 0xffe4,
     WIN16_FONT_ENUM_DEPTH = 8,
     WIN16_LOGFONT_SIZE = 50,
     WIN16_PALETTE_ENTRIES = 256
 };
+
+typedef struct win16_region {
+    int32_t bounds[4];
+    uint8_t active;
+    struct win16_spans *spans;
+} win16_region;
 
 typedef struct win16_dc {
     struct win16_saved_dc *saved;
@@ -33,16 +41,13 @@ typedef struct win16_dc {
     uint16_t save_level;
     int16_t current_x, current_y;
     int16_t window_origin[2], window_extent[2], viewport_origin[2], viewport_extent[2];
-    int32_t clip[4];
+    win16_region clip;
+    uint8_t *mono;
+    struct win16_metafile *recording;
     uint32_t background_color, text_color;
     uint8_t rop2; /* R2_COPYPEN until SetROP2 */
-    uint8_t painting, background_palette, palette_realized, whole_window, map_mode, clip_active, background_mode;
+    uint8_t painting, background_palette, palette_realized, whole_window, map_mode, background_mode;
 } win16_dc;
-
-typedef struct win16_region {
-    int32_t bounds[4];
-    uint8_t active;
-} win16_region;
 
 typedef struct win16_font_enum_frame {
     uint16_t stack, entry_sp, records_sp, data;
@@ -102,6 +107,11 @@ const uint32_t *win16_window_pixels(const xxemul_win16 *process, uint16_t window
 int win16_gdi_update_window(xxemul_win16 *process, uint16_t window);
 void win16_gdi_discard_window(xxemul_win16 *process, uint16_t window);
 xxemul_status win16_wing_api(xxemul_win16 *process, uint16_t ordinal, const uint8_t *args, uint32_t *value, int *large);
+xxemul_status win16_user_draw(xxemul_win16 *process, uint16_t ordinal, const uint8_t *args, uint32_t *value);
+xxemul_status win16_user_text(xxemul_win16 *process, uint16_t ordinal, const uint8_t *args, uint32_t *value, int *callback);
+xxemul_status win16_gray_return(xxemul_win16 *process, const uint8_t *args, uint32_t *value);
+void win16_draw_caret(const xxemul_win16 *process, uint32_t *pixels, const int32_t origin[2],
+                      int32_t left, int32_t top, int32_t right, int32_t bottom);
 void win16_gdi_destroy(xxemul_win16 *process);
 
 #endif

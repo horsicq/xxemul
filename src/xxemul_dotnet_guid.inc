@@ -19,10 +19,59 @@ static xxemul_status guid_fields(xxemul_dotnet_vm *vm, xxemul_dotnet_value *rece
     return XXEMUL_STATUS_OK;
 }
 
+/* X is the longest representation: 32 digits, eleven 0x prefixes,
+ * ten commas and four braces. The fields are already in display order. */
+enum { GUID_TEXT_CAPACITY = 68 };
+
+static xxemul_status guid_format(xxemul_dotnet_vm *vm, xxemul_dotnet_value receiver, const char *specifier,
+                                 size_t length, char text[GUID_TEXT_CAPACITY], size_t *written)
+{
+    static const char digits[] = "0123456789abcdef";
+    uint8_t bytes[16];
+    char format = length ? (char)(specifier[0] | 32) : 'd', *at = text;
+    xxemul_status status;
+    size_t i;
+    if (length > 1 || (format != 'n' && format != 'd' && format != 'b' && format != 'p' && format != 'x'))
+        goto invalid_format;
+    status = guid_fields(vm, &receiver, bytes, 0);
+    if (status != XXEMUL_STATUS_OK) return status;
+    if (format == 'b' || format == 'x') *at++ = '{';
+    if (format == 'p') *at++ = '(';
+    for (i = 0; i < sizeof(bytes); ++i) {
+        if (format == 'x') {
+            if (!i || i == 4 || i == 6 || i >= 8) {
+                if (i) *at++ = ',';
+                if (i == 8) *at++ = '{';
+                *at++ = '0';
+                *at++ = 'x';
+            }
+        } else if (format != 'n' && (i == 4 || i == 6 || i == 8 || i == 10)) *at++ = '-';
+        *at++ = digits[bytes[i] >> 4];
+        *at++ = digits[bytes[i] & 15];
+    }
+    if (format == 'x') *at++ = '}';
+    if (format == 'b' || format == 'x') *at++ = '}';
+    if (format == 'p') *at++ = ')';
+    *written = (size_t)(at - text);
+    return XXEMUL_STATUS_OK;
+invalid_format:
+    return xxemul_dotnet_vm_raise_detail(vm, "System.FormatException",
+        "Format String can be only \"D\", \"d\", \"N\", \"n\", \"P\", \"p\", \"B\", \"b\", \"X\" or \"x\".", NULL);
+}
+
+static xxemul_status bcl_guid_format(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, xxemul_dotnet_value receiver,
+                                     const char *specifier, size_t length, char **text, size_t *size)
+{
+    char buffer[GUID_TEXT_CAPACITY];
+    xxemul_status status = guid_format(vm, receiver, specifier, length, buffer, size);
+    if (status != XXEMUL_STATUS_OK) return status;
+    *text = host_string(h, buffer, *size);
+    return *text ? XXEMUL_STATUS_OK : XXEMUL_STATUS_LIMIT_REACHED;
+}
+
 static xxemul_status bcl_guid_call(xxemul_dotnet_vm *vm, const xxemul_dotnet_method_info *m,
                                    const xxemul_dotnet_value *a, size_t count, xxemul_dotnet_value *out)
 {
-    static const char digits[] = "0123456789abcdef";
     static const uint8_t little_endian[] = {3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15};
     const char *name = m->name, *sig = m->signature;
     uint8_t bytes[16], right[16];
@@ -73,27 +122,17 @@ static xxemul_status bcl_guid_call(xxemul_dotnet_vm *vm, const xxemul_dotnet_met
     if (!count) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     receiver = a[0];
     if (m->has_this && !strcmp(name, "ToString") && ((count == 1 && !strcmp(sig, "()System.String")) ||
-         (count == 2 && !strcmp(sig, "(System.String)System.String")))) {
-        char text[38], *at = text, format = 'd';
-        if (count == 2 && a[1].bits) {
-            size_t length;
-            const char *specifier = get_string(vm, a[1], &length);
+         (count == 2 && !strcmp(sig, "(System.String)System.String")) ||
+         (count == 3 && !strcmp(sig, "(System.String,System.IFormatProvider)System.String")))) {
+        char text[GUID_TEXT_CAPACITY];
+        size_t length = 0, written;
+        const char *specifier = NULL;
+        if (count > 1 && a[1].bits) {
+            specifier = get_string(vm, a[1], &length);
             if (!specifier) return XXEMUL_STATUS_DECODE_ERROR;
-            if (length > 1) goto invalid_format;
-            if (length) format = (char)(specifier[0] | 32);
         }
-        if (format == 'x') return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-        if (format != 'n' && format != 'd' && format != 'b' && format != 'p') goto invalid_format;
-        status = guid_fields(vm, &receiver, bytes, 0);
-        if (status != XXEMUL_STATUS_OK) return status;
-        if (format == 'b' || format == 'p') *at++ = format == 'b' ? '{' : '(';
-        for (i = 0; i < sizeof(bytes); ++i) {
-            if (format != 'n' && (i == 4 || i == 6 || i == 8 || i == 10)) *at++ = '-';
-            *at++ = digits[bytes[i] >> 4];
-            *at++ = digits[bytes[i] & 15];
-        }
-        if (format == 'b' || format == 'p') *at++ = format == 'b' ? '}' : ')';
-        return text_result(vm, text, (size_t)(at - text), out);
+        status = guid_format(vm, receiver, specifier, length, text, &written);
+        return status == XXEMUL_STATUS_OK ? text_result(vm, text, written, out) : status;
     }
     if (m->has_this && count == 1 && !strcmp(name, "ToByteArray") && !strcmp(sig, "()System.Byte[]")) {
         status = guid_fields(vm, &receiver, bytes, 0);
@@ -114,7 +153,4 @@ static xxemul_status bcl_guid_call(xxemul_dotnet_vm *vm, const xxemul_dotnet_met
     return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
 invalid:
     return xxemul_dotnet_vm_raise_detail(vm, "System.FormatException", "Unrecognized Guid format.", NULL);
-invalid_format:
-    return xxemul_dotnet_vm_raise_detail(vm, "System.FormatException",
-        "Format String can be only \"D\", \"d\", \"N\", \"n\", \"P\", \"p\", \"B\", \"b\", \"X\" or \"x\".", NULL);
 }

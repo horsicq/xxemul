@@ -3,6 +3,8 @@ enum {
     WIN_WINDOWS_SRW_WAIT_SHARED,
     WIN_WINDOWS_COND_WAIT,
     WIN_WINDOWS_ADDRESS_WAIT,
+    WIN_WINDOWS_PIPE_WAIT,
+    WIN_WINDOWS_BARRIER_WAIT,
     WIN_WINDOWS_ONCE_WAIT
 };
 
@@ -36,9 +38,15 @@ static xxemul_status win_windows_srw_release(xxemul_windows *process, uint64_t l
     return win_store(process, lock, width, shared ? state - 2u : 0u) ? XXEMUL_STATUS_OK : XXEMUL_STATUS_ADDRESS_FAULT;
 }
 
-static void win_windows_srw_resume(win_thread_context *thread)
+/* The third saved wait slot normally holds the SRW shared flag. */
+enum { WIN_WINDOWS_COND_CRITICAL = 2u };
+
+static void win_windows_lock_resume(win_thread_context *thread)
 {
-    thread->blocked = thread->wait_handles[2] ? WIN_WINDOWS_SRW_WAIT_SHARED : WIN_WINDOWS_SRW_WAIT_EXCLUSIVE;
+    if (thread->wait_handles[2] == WIN_WINDOWS_COND_CRITICAL)
+        thread->blocked = WIN_WINDOWS_CRITICAL_WAIT;
+    else
+        thread->blocked = thread->wait_handles[2] ? WIN_WINDOWS_SRW_WAIT_SHARED : WIN_WINDOWS_SRW_WAIT_EXCLUSIVE;
     thread->deadline = UINT64_MAX;
 }
 
@@ -48,7 +56,7 @@ static xxemul_status win_windows_sync_ready(xxemul_windows *process, win_thread_
         thread->deadline <= process->scheduler_tick) {
         thread->last_error = 1460u; /* ERROR_TIMEOUT */
         thread->cpu.gpr[XXEMUL_X86_RAX] = 0u;
-        if (thread->blocked == WIN_WINDOWS_COND_WAIT) win_windows_srw_resume(thread);
+        if (thread->blocked == WIN_WINDOWS_COND_WAIT) win_windows_lock_resume(thread);
         else thread->blocked = 0u;
     }
     if (thread->suspended) return XXEMUL_STATUS_OK;
@@ -60,13 +68,111 @@ static xxemul_status win_windows_sync_ready(xxemul_windows *process, win_thread_
     return XXEMUL_STATUS_OK;
 }
 
+static xxemul_status win_tp_invoke(xxemul_windows *process, uint64_t sp, uint64_t target, uint64_t trap,
+                                   const uint64_t *args, unsigned count);
+
+static void win_windows_sync_wake(xxemul_windows *process, unsigned reason, uint64_t object)
+{
+    for (size_t i = 0u; i < WIN_MAX_THREADS; ++i) {
+        win_thread_context *thread = &process->threads[i];
+        if (thread->active && thread->blocked == reason && thread->wait_handles[0] == object) thread->blocked = 0u;
+    }
+}
+
+static xxemul_status win_windows_once_invoke(xxemul_windows *process, const uint64_t *args, uint64_t return_ip)
+{
+    xxemul *emulator = process->emulator;
+    const uint8_t width = win_word_size(emulator);
+    uint64_t sp = emulator->x86.gpr[XXEMUL_X86_RSP];
+    /* Keep the continuation on this worker's stack so callbacks may yield or
+     * initialize a second object. The helper adds the Win64 home space below it. */
+    if (sp < 4u * width) return XXEMUL_STATUS_ADDRESS_FAULT;
+    uint64_t frame = (sp - 4u * width) & ~(uint64_t)(width == 8u ? 15u : 3u);
+    uint64_t callback[] = {args[0], args[2], args[3]};
+    if (!win_store(process, frame, width, sp) || !win_store(process, frame + width, width, return_ip) ||
+        !win_store(process, frame + 2u * width, width, args[0]) || !win_store(process, frame + 3u * width, width, args[3]) ||
+        (args[3] && !win_store(process, args[3], width, 0u)) || !win_store(process, args[0], width, 1u))
+        return XXEMUL_STATUS_ADDRESS_FAULT;
+    return win_tp_invoke(process, frame, args[1], WIN_ONCE_RETURN_OFFSET, callback, 3u);
+}
+
+static xxemul_status win_windows_once_return(xxemul_windows *process, xxemul_step_info *info)
+{
+    xxemul *emulator = process->emulator;
+    const uint8_t width = win_word_size(emulator);
+    uint64_t frame = emulator->x86.gpr[XXEMUL_X86_RSP] + (width == 8u ? 32u : 0u);
+    uint64_t sp, return_ip, once, output, context = 0u, ip = emulator->x86.ip;
+    int success = (uint32_t)emulator->x86.gpr[XXEMUL_X86_RAX] != 0u;
+    if (!win_load(process, frame, width, &sp) || !win_load(process, frame + width, width, &return_ip) ||
+        !win_load(process, frame + 2u * width, width, &once) || !win_load(process, frame + 3u * width, width, &output) ||
+        (success && output && !win_load(process, output, width, &context))) return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (context & 3u) {
+        success = 0;
+        if (win_set_last_error(process, width, 87u) != XXEMUL_STATUS_OK) return XXEMUL_STATUS_ADDRESS_FAULT;
+    }
+    if (!win_store(process, once, width, success ? context | 2u : 0u)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    win_windows_sync_wake(process, WIN_WINDOWS_ONCE_WAIT, once);
+    emulator->x86.gpr[XXEMUL_X86_RAX] = (uint64_t)success;
+    emulator->x86.gpr[XXEMUL_X86_RSP] = sp + (width == 8u ? 8u : 20u);
+    emulator->x86.ip = return_ip;
+    win_seh_step_info(process, info, ip);
+    return XXEMUL_STATUS_OK;
+}
+
+static xxemul_status win_windows_barrier_call(xxemul_windows *process, win_windows_sync_op operation, const win_api *api,
+                                             const uint64_t *args, uint64_t return_ip, xxemul_step_info *info)
+{
+    uint64_t barrier = args[0], total, arrived;
+    const uint8_t width = win_word_size(process->emulator);
+    int valid;
+    if (!barrier || !win_memory_span(process, barrier, 8u)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    /* The cooperative scheduler always yields instead of burning spin cycles.
+     * Store the participant count and number of arrivals in the guest barrier. */
+    if (operation == WIN_WINDOWS_BARRIER_INIT) {
+        total = (uint32_t)args[1];
+        valid = (int32_t)total > 0 && (int32_t)args[2] >= -1;
+        if (valid && (!win_store(process, barrier, 4u, total) || !win_store(process, barrier + 4u, 4u, 0u)))
+            return XXEMUL_STATUS_ADDRESS_FAULT;
+    } else {
+        if (!win_load(process, barrier, 4u, &total) || !win_load(process, barrier + 4u, 4u, &arrived))
+            return XXEMUL_STATUS_ADDRESS_FAULT;
+        valid = total && arrived < total;
+        if (operation == WIN_WINDOWS_BARRIER_DELETE) {
+            valid = valid && !arrived;
+            if (valid && !win_store(process, barrier, 4u, 0u)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        } else {
+            uint32_t flags = (uint32_t)args[1];
+            valid = valid && !(flags & ~7u) && (flags & 3u) != 3u;
+            if (valid && ++arrived < total) {
+                if (win_dll_thread_active(process)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                if (!win_store(process, barrier + 4u, 4u, arrived)) return XXEMUL_STATUS_ADDRESS_FAULT;
+                win_thread_context *thread = &process->threads[process->thread_current];
+                thread->blocked = WIN_WINDOWS_BARRIER_WAIT;
+                thread->wait_handles[0] = barrier;
+                thread->deadline = UINT64_MAX;
+                win_windows_sync_return(process->emulator, api, return_ip, 0u);
+                return win_thread_yield(process, info);
+            }
+            if (valid) {
+                /* Reset before waking this generation. Only the last arrival returns TRUE. */
+                if (!win_store(process, barrier + 4u, 4u, 0u)) return XXEMUL_STATUS_ADDRESS_FAULT;
+                win_windows_sync_wake(process, WIN_WINDOWS_BARRIER_WAIT, barrier);
+            }
+        }
+    }
+    if (!valid && win_set_last_error(process, width, 87u) != XXEMUL_STATUS_OK) return XXEMUL_STATUS_ADDRESS_FAULT;
+    win_windows_sync_return(process->emulator, api, return_ip, (uint64_t)valid);
+    return XXEMUL_STATUS_OK;
+}
+
 static xxemul_status win_windows_once_call(xxemul_windows *process, win_windows_sync_op operation, const win_api *api,
                                           const uint64_t *args, uint64_t return_ip, xxemul_step_info *info)
 {
     enum { CHECK_ONLY = 1u, ASYNC = 2u, INIT_FAILED = 4u, PENDING = 1u, COMPLETE = 2u, PENDING_ASYNC = 3u };
     const uint8_t width = (uint8_t)win_word_size(process->emulator);
     const uint64_t once = args[0];
-    const uint32_t flags = (uint32_t)args[1];
+    const int execute = operation == WIN_WINDOWS_ONCE_EXECUTE;
+    const uint32_t flags = execute ? 0u : (uint32_t)args[1];
     uint64_t value;
     uint64_t result = 1u;
     if (!once) return XXEMUL_STATUS_ADDRESS_FAULT;
@@ -75,12 +181,12 @@ static xxemul_status win_windows_once_call(xxemul_windows *process, win_windows_
     } else {
         if (!win_load(process, once, width, &value)) return XXEMUL_STATUS_ADDRESS_FAULT;
         const unsigned state = (unsigned)(value & 3u);
-        if (operation == WIN_WINDOWS_ONCE_BEGIN) {
+        if (operation == WIN_WINDOWS_ONCE_BEGIN || execute) {
             if ((flags & ~(uint32_t)(CHECK_ONLY | ASYNC)) || flags == (CHECK_ONLY | ASYNC)) {
                 result = 0u;
                 if (win_set_last_error(process, width, 87u) != XXEMUL_STATUS_OK) return XXEMUL_STATUS_ADDRESS_FAULT;
             } else if (state == COMPLETE) {
-                if (!win_store(process, args[2], 4u, 0u) ||
+                if ((!execute && !win_store(process, args[2], 4u, 0u)) ||
                     (args[3] && !win_store(process, args[3], width, value & ~UINT64_C(3)))) return XXEMUL_STATUS_ADDRESS_FAULT;
             } else if (flags == CHECK_ONLY || (state == PENDING_ASYNC && flags != ASYNC) ||
                        (state == PENDING && flags == ASYNC)) {
@@ -94,6 +200,8 @@ static xxemul_status win_windows_once_call(xxemul_windows *process, win_windows_
                 thread->deadline = UINT64_MAX;
                 /* Complete wakes the waiter to recheck the committed context. */
                 return win_thread_yield(process, info);
+            } else if (execute) {
+                return win_windows_once_invoke(process, args, return_ip);
             } else {
                 if (!win_store(process, args[2], 4u, 1u) ||
                     (args[3] && !win_store(process, args[3], width, 0u)) ||
@@ -111,11 +219,7 @@ static xxemul_status win_windows_once_call(xxemul_windows *process, win_windows_
             } else {
                 if (!win_store(process, once, width, flags & INIT_FAILED ? 0u : context | COMPLETE))
                     return XXEMUL_STATUS_ADDRESS_FAULT;
-                for (size_t i = 0u; i < WIN_MAX_THREADS; ++i) {
-                    win_thread_context *thread = &process->threads[i];
-                    if (thread->active && thread->blocked == WIN_WINDOWS_ONCE_WAIT && thread->wait_handles[0] == once)
-                        thread->blocked = 0u;
-                }
+                win_windows_sync_wake(process, WIN_WINDOWS_ONCE_WAIT, once);
             }
         }
     }
@@ -133,18 +237,32 @@ static xxemul_status win_windows_lock_call(xxemul_windows *process, win_windows_
     if (!object) return XXEMUL_STATUS_ADDRESS_FAULT;
     if (operation == WIN_WINDOWS_SRW_INIT || operation == WIN_WINDOWS_COND_INIT) {
         if (!win_store(process, object, width, 0u)) return XXEMUL_STATUS_ADDRESS_FAULT;
-    } else if (operation == WIN_WINDOWS_COND_SLEEP) {
-        if (args[3] & ~UINT64_C(1)) {
+    } else if (operation == WIN_WINDOWS_COND_SLEEP || operation == WIN_WINDOWS_COND_SLEEP_CS) {
+        const int critical = operation == WIN_WINDOWS_COND_SLEEP_CS;
+        if (!critical && (args[3] & ~UINT64_C(1))) {
             if (win_set_last_error(process, width, 87u) != XXEMUL_STATUS_OK) return XXEMUL_STATUS_ADDRESS_FAULT;
         } else {
             if (win_dll_thread_active(process)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            const xxemul_status released = win_windows_srw_release(process, args[1], args[3] != 0u);
-            if (released != XXEMUL_STATUS_OK) return released;
             win_thread_context *thread = &process->threads[process->thread_current];
+            xxemul_status released;
+            if (critical) {
+                win_critical_section *entry = win_critical_at(process, args[1]);
+                if (!entry || entry->owner_id != thread->id || entry->recursion != 1u) {
+                    if (win_set_last_error(process, width, 87u) != XXEMUL_STATUS_OK) return XXEMUL_STATUS_ADDRESS_FAULT;
+                    win_windows_sync_return(emulator, api, return_ip, 0u);
+                    return XXEMUL_STATUS_OK;
+                }
+                entry->recursion = 0u;
+                entry->owner_id = 0u;
+                released = win_critical_write(process, entry);
+            } else {
+                released = win_windows_srw_release(process, args[1], args[3] != 0u);
+            }
+            if (released != XXEMUL_STATUS_OK) return released;
             thread->blocked = WIN_WINDOWS_COND_WAIT;
             thread->wait_handles[0] = args[1];
             thread->wait_handles[1] = object;
-            thread->wait_handles[2] = args[3];
+            thread->wait_handles[2] = critical ? WIN_WINDOWS_COND_CRITICAL : args[3];
             thread->deadline = (uint32_t)args[2] == UINT32_MAX ? UINT64_MAX : process->scheduler_tick + (uint32_t)args[2];
             win_windows_sync_return(emulator, api, return_ip, 1u);
             return win_thread_yield(process, info);
@@ -165,7 +283,7 @@ static xxemul_status win_windows_lock_call(xxemul_windows *process, win_windows_
             win_thread_context *thread = &process->threads[process->thread_current];
             thread->wait_handles[0] = object;
             thread->wait_handles[2] = (uint64_t)shared;
-            win_windows_srw_resume(thread);
+            win_windows_lock_resume(thread);
             win_windows_sync_return(emulator, api, return_ip, 0u);
             return win_thread_yield(process, info);
         }
@@ -223,6 +341,8 @@ static int win_windows_sync_api(xxemul_windows *process, const win_api *api, con
     const uint64_t ip = process->emulator->x86.ip;
     if (entry->operation <= WIN_WINDOWS_ONCE_COMPLETE)
         *status = win_windows_once_call(process, entry->operation, api, args, return_ip, info);
+    else if (entry->operation <= WIN_WINDOWS_BARRIER_DELETE)
+        *status = win_windows_barrier_call(process, entry->operation, api, args, return_ip, info);
     else if (entry->operation <= WIN_WINDOWS_COND_WAKE_ALL)
         *status = win_windows_lock_call(process, entry->operation, api, args, return_ip, info);
     else {

@@ -172,7 +172,7 @@ static uint64_t stopwatch_frequency(void)
     return UINT64_C(1000000000);
 }
 
-static uint64_t stopwatch_stamp(void)
+static uint64_t stopwatch_host_stamp(void)
 {
     struct timespec now = {0};
 #ifdef _WIN32
@@ -186,9 +186,16 @@ static uint64_t stopwatch_stamp(void)
     return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
 }
 
-static uint64_t stopwatch_delta(uint64_t start)
+static uint64_t stopwatch_stamp(const xxemul_dotnet_bcl_host *h)
 {
-    uint64_t stamp = stopwatch_stamp();
+    uint64_t frequency = stopwatch_frequency();
+    return stopwatch_host_stamp() + h->wait_milliseconds / 1000 * frequency +
+           h->wait_milliseconds % 1000 * frequency / 1000;
+}
+
+static uint64_t stopwatch_delta(const xxemul_dotnet_bcl_host *h, uint64_t start)
+{
+    uint64_t stamp = stopwatch_stamp(h);
     return stamp >= start ? stamp - start : 0;
 }
 
@@ -213,7 +220,7 @@ static xxemul_status stopwatch_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm 
     uint64_t elapsed;
     xxemul_status status;
     if (!count && !strcmp(m->name, "GetTimestamp")) {
-        *out = value(XXEMUL_DOTNET_VALUE_I8, stopwatch_stamp());
+        *out = value(XXEMUL_DOTNET_VALUE_I8, stopwatch_stamp(h));
         return XXEMUL_STATUS_OK;
     }
     if ((!count && !strcmp(m->name, "StartNew")) || (o && count == 1 && !strcmp(m->name, ".ctor"))) {
@@ -229,7 +236,7 @@ static xxemul_status stopwatch_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm 
         state = (bcl_stopwatch_state *)o->bytes;
         if (!count) {
             state->running = 1;
-            state->start = stopwatch_stamp();
+            state->start = stopwatch_stamp(h);
             *out = object_value(o->reference);
         }
         return XXEMUL_STATUS_OK;
@@ -239,18 +246,18 @@ static xxemul_status stopwatch_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm 
     if (!strcmp(m->name, "Start") || !strcmp(m->name, "Restart")) {
         if (!state->running || !strcmp(m->name, "Restart")) {
             if (!strcmp(m->name, "Restart")) state->elapsed = 0;
-            state->start = stopwatch_stamp();
+            state->start = stopwatch_stamp(h);
             state->running = 1;
         }
         return XXEMUL_STATUS_OK;
     }
     if (!strcmp(m->name, "Stop") || !strcmp(m->name, "Reset")) {
         if (!strcmp(m->name, "Reset")) state->elapsed = 0;
-        else if (state->running) state->elapsed += stopwatch_delta(state->start);
+        else if (state->running) state->elapsed += stopwatch_delta(h, state->start);
         state->running = 0;
         return XXEMUL_STATUS_OK;
     }
-    elapsed = state->elapsed + (state->running ? stopwatch_delta(state->start) : 0);
+    elapsed = state->elapsed + (state->running ? stopwatch_delta(h, state->start) : 0);
     if (!strcmp(m->name, "get_IsRunning")) *out = value(XXEMUL_DOTNET_VALUE_I4, (unsigned)state->running);
     else if (!strcmp(m->name, "get_ElapsedTicks")) *out = value(XXEMUL_DOTNET_VALUE_I8, elapsed);
     else if (!strcmp(m->name, "get_ElapsedMilliseconds")) *out = value(XXEMUL_DOTNET_VALUE_I8, stopwatch_units(elapsed, 1000));
@@ -290,13 +297,18 @@ static void datetime_parts(uint64_t ticks, unsigned *year, unsigned *month, unsi
     *day = date + 1;
 }
 
-static xxemul_status datetime_now(xxemul_dotnet_vm *vm, int utc, int today, xxemul_dotnet_value *out)
+static xxemul_status datetime_now(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, int utc, int today, xxemul_dotnet_value *out)
 {
     struct timespec now;
     struct tm parts;
     unsigned year, month, day, i;
     uint64_t ticks;
     if (!utility_wall_clock(&now)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    now.tv_nsec += (long)(h->wait_milliseconds % 1000) * 1000000;
+    ticks = (uint64_t)now.tv_sec + h->wait_milliseconds / 1000 + (uint64_t)(now.tv_nsec / 1000000000);
+    now.tv_sec = (time_t)ticks;
+    if ((uint64_t)now.tv_sec != ticks) return XXEMUL_STATUS_LIMIT_REACHED;
+    now.tv_nsec %= 1000000000;
 #if defined(_WIN32) && defined(_MSC_VER)
     if ((utc ? gmtime_s(&parts, &now.tv_sec) : localtime_s(&parts, &now.tv_sec)) != 0) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
 #elif !defined(_WIN32) && defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 199506L
@@ -398,36 +410,120 @@ static int datetime_default_english(void)
 #endif
 }
 
-static xxemul_status datetime_text(uint64_t ticks, int invariant, const char *format, size_t format_length, char *text,
-                                  size_t capacity, size_t *written)
+static xxemul_status datetime_custom(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, uint64_t ticks,
+                                     int numeric_only, const char *format, size_t length, char **text, size_t *written)
 {
-    static const char *const weekday[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    static const char *const weekdays[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+    static const char *const months[] = {"January", "February", "March", "April", "May", "June", "July", "August",
+                                         "September", "October", "November", "December"};
+    unsigned year, month, day, hour = (unsigned)(ticks / (datetime_second * 3600) % 24);
+    custom_output out = {.host = h};
+    size_t at = 0;
+    datetime_parts(ticks, &year, &month, &day);
+    while (at < length && out.status == XXEMUL_STATUS_OK) {
+        char c = format[at++], buffer[32];
+        size_t run = 1;
+        unsigned field;
+        int n;
+        if (c == '%') {
+            if (at == length || format[at] == '%') goto invalid;
+            c = format[at++];
+        } else if (strchr("yMdHhmstfFg", c)) {
+            while (at < length && format[at] == c) { ++at; ++run; }
+        }
+        if (c == '\'' || c == '"') {
+            while (at < length && format[at] != c) {
+                if (format[at] == '\\' && ++at == length) goto invalid;
+                custom_append(&out, format + at++, 1);
+            }
+            if (at == length) goto invalid;
+            ++at;
+            continue;
+        }
+        if (c == '\\') {
+            if (at == length) goto invalid;
+            custom_append(&out, format + at++, 1);
+            continue;
+        }
+        /* Numeric Gregorian fields and literal separators need no localized
+         * strings. Quoting and escaping above make even '/' and ':' literal. */
+        if (numeric_only && (c == '/' || c == ':' || c == 'g' || c == 't' ||
+                             ((c == 'M' || c == 'd') && run >= 3))) {
+            out.status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            break;
+        }
+        if (c == 'y') {
+            field = run <= 2 ? year % 100 : year;
+            while (run > 4 && out.status == XXEMUL_STATUS_OK) {
+                custom_append(&out, "0", 1);
+                --run;
+            }
+        } else if ((c == 'd' || c == 'M') && run >= 3) {
+            const char *name = c == 'd' ? weekdays[(ticks / datetime_day + 1) % 7] : months[month - 1];
+            custom_append(&out, name, run == 3 ? 3 : strlen(name));
+            continue;
+        } else if (c == 'd') field = day;
+        else if (c == 'M') field = month;
+        else if (c == 'H') field = hour;
+        else if (c == 'h') field = (hour + 11) % 12 + 1;
+        else if (c == 'm') field = (unsigned)(ticks / (datetime_second * 60) % 60);
+        else if (c == 's') field = (unsigned)(ticks / datetime_second % 60);
+        else if (c == 'f' || c == 'F') {
+            if (run > 7) goto invalid;
+            snprintf(buffer, sizeof(buffer), "%07u", (unsigned)(ticks % datetime_second));
+            if (c == 'F') while (run && buffer[run - 1] == '0') --run;
+            if (!run && out.buffer.length && out.buffer.bytes[out.buffer.length - 1] == '.') --out.buffer.length;
+            custom_append(&out, buffer, run);
+            continue;
+        } else if (c == 't') {
+            custom_append(&out, hour < 12 ? "AM" : "PM", run == 1 ? 1 : 2);
+            continue;
+        } else if (c == 'g') {
+            custom_append(&out, "A.D.", 4);
+            continue;
+        } else if (c == 'z' || c == 'K') {
+            out.status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            break;
+        } else {
+            custom_append(&out, &c, 1);
+            continue;
+        }
+        if (out.status != XXEMUL_STATUS_OK) break;
+        n = snprintf(buffer, sizeof(buffer), "%0*u", c != 'y' && run > 2 ? 2 : (int)run, field);
+        if (n < 0 || (size_t)n >= sizeof(buffer)) out.status = XXEMUL_STATUS_DECODE_ERROR;
+        else custom_append(&out, buffer, (size_t)n);
+    }
+    return custom_finish(&out, text, written);
+invalid:
+    host_free(h, out.buffer.bytes, out.buffer.capacity);
+    return xxemul_dotnet_vm_raise_type(vm, "System.FormatException");
+}
+
+static xxemul_status datetime_text(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, uint64_t ticks, int invariant,
+                                   const char *format, size_t format_length, char **result, size_t *written)
+{
+    char text[64];
+    size_t capacity = sizeof(text);
     unsigned year, month, day, hours, minutes, seconds;
     char standard = format_length == 1 ? format[0] : format_length ? 0 : 'G';
     unsigned clock_hour;
     const char *period;
     int length;
-    if (!invariant && standard != 's' && !datetime_default_english()) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    const int numeric_only = !invariant && standard != 's' && !datetime_default_english();
+#ifdef _WIN32
+    /* Keep using the Windows locale and calendar check for the current culture. */
+    if (numeric_only) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+#endif
+    if (!standard) return datetime_custom(h, vm, ticks, numeric_only, format, format_length, result, written);
+    if (numeric_only) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     datetime_parts(ticks, &year, &month, &day);
     hours = (unsigned)(ticks / (datetime_second * 3600) % 24);
     minutes = (unsigned)(ticks / (datetime_second * 60) % 60);
     seconds = (unsigned)(ticks / datetime_second % 60);
     clock_hour = (hours + 11) % 12 + 1;
     period = hours < 12 ? "AM" : "PM";
-    if (format_length == 10 && !memcmp(format, "yyyy-MM-dd", 10))
-        length = snprintf(text, capacity, "%04u-%02u-%02u", year, month, day);
-    else if (format_length == 14 && !memcmp(format, "ddd yyyy-MM-dd", 14))
-        length = snprintf(text, capacity, "%s %04u-%02u-%02u", weekday[(ticks / datetime_day + 1) % 7], year, month, day);
-    else if (standard == 's')
+    if (standard == 's')
         length = snprintf(text, capacity, "%04u-%02u-%02uT%02u:%02u:%02u", year, month, day, hours, minutes, seconds);
-    else if (format_length == 19 && !memcmp(format, "yyyy-MM-dd HH:mm:ss", 19))
-        length = snprintf(text, capacity, "%04u-%02u-%02u %02u:%02u:%02u", year, month, day, hours, minutes, seconds);
-    else if (format_length == 16 && !memcmp(format, "yyyy-MM-dd HH:mm", 16))
-        length = snprintf(text, capacity, "%04u-%02u-%02u %02u:%02u", year, month, day, hours, minutes);
-    else if (format_length == 8 && !memcmp(format, "HH:mm:ss", 8))
-        length = snprintf(text, capacity, "%02u:%02u:%02u", hours, minutes, seconds);
-    else if (format_length == 5 && !memcmp(format, "HH:mm", 5))
-        length = snprintf(text, capacity, "%02u:%02u", hours, minutes);
     else if (standard == 'G') {
         if (invariant) length = snprintf(text, capacity, "%02u/%02u/%04u %02u:%02u:%02u", month, day, year, hours, minutes, seconds);
         else length = snprintf(text, capacity, "%u/%u/%04u %u:%02u:%02u %s", month, day, year, clock_hour, minutes, seconds, period);
@@ -446,7 +542,8 @@ static xxemul_status datetime_text(uint64_t ticks, int invariant, const char *fo
     else return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     if (length < 0 || (size_t)length >= capacity) return XXEMUL_STATUS_DECODE_ERROR;
     *written = (size_t)length;
-    return XXEMUL_STATUS_OK;
+    *result = host_string(h, text, *written);
+    return *result ? XXEMUL_STATUS_OK : XXEMUL_STATUS_LIMIT_REACHED;
 }
 
 static xxemul_status clock_read(xxemul_dotnet_vm *vm, const xxemul_dotnet_type *type, xxemul_dotnet_value receiver,
@@ -505,7 +602,7 @@ static xxemul_status datetime_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *
         !strcmp(sig, "(System.String,System.String,System.IFormatProvider)System.DateTime"))
         return datetime_parse_exact(h, vm, a, out);
     if (!count && (!strcmp(name, "get_Now") || !strcmp(name, "get_UtcNow") || !strcmp(name, "get_Today")))
-        return datetime_now(vm, !strcmp(name, "get_UtcNow"), !strcmp(name, "get_Today"), out);
+        return datetime_now(h, vm, !strcmp(name, "get_UtcNow"), !strcmp(name, "get_Today"), out);
     if (!m->has_this && ((count == 1 && !strcmp(name, "IsLeapYear") && !strcmp(sig, "(System.Int32)System.Boolean")) ||
         (count == 2 && !strcmp(name, "DaysInMonth") && !strcmp(sig, "(System.Int32,System.Int32)System.Int32")))) {
         int64_t y, mth = 1;
@@ -526,15 +623,20 @@ static xxemul_status datetime_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *
             if (a[1].bits > max_ticks) return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentOutOfRangeException");
             ticks = a[1].bits;
         } else if ((count == 4 && !strcmp(sig, "(System.Int32,System.Int32,System.Int32)System.Void")) ||
-                   (count == 7 && !strcmp(sig, "(System.Int32,System.Int32,System.Int32,System.Int32,System.Int32,System.Int32)System.Void"))) {
-            int64_t y, mth, d, hour = 0, minute = 0, second = 0;
+                   (count == 7 && !strcmp(sig, "(System.Int32,System.Int32,System.Int32,System.Int32,System.Int32,System.Int32)System.Void")) ||
+                   (count == 8 && !strcmp(sig, "(System.Int32,System.Int32,System.Int32,System.Int32,System.Int32,System.Int32,System.Int32)System.Void"))) {
+            int64_t y, mth, d, hour = 0, minute = 0, second = 0, millisecond = 0;
             uint64_t time_ticks;
             if (!integer(a[1], &y) || !integer(a[2], &mth) || !integer(a[3], &d) ||
-                (count == 7 && (!integer(a[4], &hour) || !integer(a[5], &minute) || !integer(a[6], &second))))
+                (count >= 7 && (!integer(a[4], &hour) || !integer(a[5], &minute) || !integer(a[6], &second))) ||
+                (count == 8 && !integer(a[7], &millisecond)))
                 return XXEMUL_STATUS_DECODE_ERROR;
             if (!datetime_date(y, mth, d, &ticks) || !datetime_time(hour, minute, second, &time_ticks))
                 return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentOutOfRangeException");
-            ticks += time_ticks;
+            if (millisecond < 0 || millisecond > 999)
+                return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentOutOfRangeException",
+                    "Millisecond must be between 0 and 999.", "millisecond");
+            ticks += time_ticks + (uint64_t)millisecond * (datetime_second / 1000);
         } else return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         data = value(XXEMUL_DOTNET_VALUE_I8, ticks);
         return xxemul_dotnet_vm_struct_field(vm, &clock_datetime, &receiver, &clock_i8, 0, 1, &data);
@@ -561,7 +663,7 @@ static xxemul_status datetime_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *
     }
     if (m->has_this && !strcmp(name, "ToString")) {
         const char *format = NULL;
-        char text[64];
+        char *text;
         size_t length = 0, written;
         int invariant = 0;
         if ((count == 2 && !strcmp(sig, "(System.String)System.String")) ||
@@ -572,8 +674,11 @@ static xxemul_status datetime_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *
             invariant = a[1].bits != 0;
         else if (!(count == 1 && !strcmp(sig, "()System.String")))
             return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-        status = datetime_text(ticks, invariant, format, length, text, sizeof(text), &written);
-        return status == XXEMUL_STATUS_OK ? text_result(vm, text, written, out) : status;
+        status = datetime_text(h, vm, ticks, invariant, format, length, &text, &written);
+        if (status != XXEMUL_STATUS_OK) return status;
+        status = text_result(vm, text, written, out);
+        host_free(h, text, written + 1);
+        return status;
     }
     if (count == 2) {
         int64_t delta;
@@ -909,7 +1014,7 @@ static xxemul_status bcl_clock_format(xxemul_dotnet_bcl_host *h, xxemul_dotnet_v
     if (!strcmp(type_name, "System.DateTime")) {
         status = clock_read(vm, &clock_datetime, item, &data);
         if (status != XXEMUL_STATUS_OK) return status;
-        status = datetime_text(data.bits & datetime_tick_mask, invariant, specifier, length, buffer, sizeof(buffer), size);
+        return datetime_text(h, vm, data.bits & datetime_tick_mask, invariant, specifier, length, text, size);
     } else if (!strcmp(type_name, "System.TimeSpan")) {
         int64_t ticks;
         status = clock_read(vm, &clock_timespan, item, &data);

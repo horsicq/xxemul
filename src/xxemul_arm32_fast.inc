@@ -23,7 +23,60 @@ typedef struct xxemul_arm32_run {
 #endif
     uint32_t pc;     /* of the current instruction */
     uint32_t target; /* of a jump; bit 0 selects Thumb */
+    fenv_t fp_saved;
+    unsigned fp_mode;
 } xxemul_arm32_run;
+
+/* VMSR ends a run. Within it, only switching between scalar VFP and NEON
+ * with a non-default rounding mode can require changing the host fenv. */
+static inline void xxemul_arm32_fp_enter(xxemul_arm_state *state, xxemul_arm32_run *run, int neon)
+{
+    enum { USE_VFP = 1, USE_NEON = 2 };
+    const unsigned mode = neon && (state->fpcr & 0x00c00000u) ? USE_NEON : USE_VFP;
+    if (run->fp_mode == mode) return;
+    if (run->fp_mode) arm_fp_end(state, &run->fp_saved);
+    if (mode == USE_NEON) xxemul_fp_begin(&run->fp_saved, FE_TONEAREST);
+    else arm_fp_begin(state, &run->fp_saved);
+    run->fp_mode = mode;
+}
+
+/* VFP register numbers in the block are byte offsets. Store only that
+ * register, preserving the adjacent S or D register in its vector. */
+static inline void xxemul_arm32_arithmetic(xxemul_arm_state *state, xxemul_arm32_run *run, const xxemul_arm_block_op *op, unsigned size)
+{
+    uint8_t *bank = (uint8_t *)(void *)&state->v;
+    double x, y, result;
+    xxemul_arm32_fp_enter(state, run, 0);
+    x = fp_get(bank + op->n, 0, size);
+    y = fp_get(bank + op->m, 0, size);
+    switch (op->aux) {
+        case VFP_MUL: result = fp_arithmetic(0, x, y, size); break;
+        case VFP_DIV: result = fp_arithmetic(1, x, y, size); break;
+        case VFP_ADD: result = fp_arithmetic(2, x, y, size); break;
+        case VFP_SUB: result = fp_arithmetic(3, x, y, size); break;
+        default: { /* VMLA/VMLS round the product before the add. */
+            const double acc = fp_get(bank + op->d, 0, size);
+            double product = fp_arithmetic(0, x, y, size);
+            if (size == 4) product = (float)product;
+            result = fp_arithmetic(2, acc, op->aux == VFP_MLS ? vfp_negated(product) : product, size);
+            break;
+        }
+    }
+    fp_put(bank + op->d, 0, size, result);
+}
+
+static inline void xxemul_arm32_vfp_copy(xxemul_arm_state *state, const xxemul_arm_block_op *op)
+{
+    uint8_t *bank = (uint8_t *)(void *)&state->v;
+    if (op->flags == 8) memmove(bank + op->d, bank + op->m, 8);
+    else memmove(bank + op->d, bank + op->m, 4);
+}
+
+static inline uint32_t xxemul_arm32_fpscr(xxemul_arm_state *state, const xxemul_arm32_run *run)
+{
+    if (run->fp_mode) arm_fp_accrue(state, fetestexcept(FE_ALL_EXCEPT));
+    return vfp_fpscr(state);
+}
 
 static inline uint32_t xxemul_arm32_r(const xxemul *emulator, unsigned index) { return (uint32_t)(index == 13u ? emulator->arm.sp : emulator->arm.gpr[index]); }
 static inline void xxemul_arm32_set(xxemul *emulator, unsigned index, uint32_t value)
@@ -815,6 +868,7 @@ enum {
     XXEMUL_A32_LOAD_REG, XXEMUL_A32_STORE_REG, XXEMUL_A32_LITERAL, XXEMUL_A32_BRANCH,
     XXEMUL_A32_EXCHANGE, XXEMUL_A32_CB, XXEMUL_A32_LOAD_INDEX, XXEMUL_A32_STORE_INDEX,
     XXEMUL_A32_MOVE_REG, XXEMUL_A32_MOVE_IMM, XXEMUL_A32_ADD_REG, XXEMUL_A32_ADD_IMM, XXEMUL_A32_SUB_REG, XXEMUL_A32_SUB_IMM, XXEMUL_A32_ALU_NO_FLAGS,
+    XXEMUL_A32_VFP_S, XXEMUL_A32_VFP_D, XXEMUL_A32_VFP_COPY,
     XXEMUL_A32_VFP, XXEMUL_A32_VFP_MEMORY, XXEMUL_A32_VFP_READ, XXEMUL_A32_VFP_WRITE, XXEMUL_A32_VMRS,
     XXEMUL_A32_VECTOR, XXEMUL_A32_STRUCTURE, XXEMUL_A32_NEON, XXEMUL_A32_MULTIPLE,
     XXEMUL_A32_MOVW, XXEMUL_A32_MOVT, XXEMUL_A32_UXTB, XXEMUL_A32_MUL, XXEMUL_A32_MLA,
@@ -1369,7 +1423,13 @@ static int xxemul_arm32_decode_vfp(xxemul_arm_block_op *op, uint32_t word, int t
     } else {
         const vfp_operation fp = vfp_decode(word);
         if (fp.kind && fp.kind != VFP_FIXED) {
-            op->kind = XXEMUL_A32_VFP;
+            switch (fp.kind) {
+                case VFP_MOV: op->kind = XXEMUL_A32_VFP_COPY; break;
+                case VFP_ADD: case VFP_SUB: case VFP_MUL: case VFP_DIV: case VFP_MLA: case VFP_MLS:
+                    op->kind = fp.size == 8 ? XXEMUL_A32_VFP_D : XXEMUL_A32_VFP_S;
+                    break;
+                default: op->kind = XXEMUL_A32_VFP; break;
+            }
             op->aux = fp.kind;
             op->d = fp.d;
             op->n = fp.n;
@@ -1966,7 +2026,6 @@ static XXEMUL_ARM_NOINLINE uint64_t xxemul_thumb_run_blocks(xxemul *emulator, xx
                     r[d] = (uint32_t)r[n] ^ imm; break;
                 case XXEMUL_T32_VFP_PAIR: {
                     uint8_t *const reg = (uint8_t *)(void *)&emulator->arm.v + m;
-                    if (emulator->arm.fpsr & ~UINT32_C(0xf800009f)) goto instruction_stopped;
                     if (flags) {
                         xxemul_arm32_set(emulator, d, (uint32_t)xxemul_arm64_load(reg, 4u));
                         xxemul_arm32_set(emulator, n, (uint32_t)xxemul_arm64_load(reg + 4, 4u));
@@ -2026,20 +2085,23 @@ static XXEMUL_ARM_NOINLINE uint64_t xxemul_thumb_run_blocks(xxemul *emulator, xx
                     break;
                 case XXEMUL_A32_VECTOR: {
                     const unsigned kind = flags >> 2u & 15u;
+                    if (kind == ARM_VEC_FLOAT || kind == ARM_VEC_CONVERT) xxemul_arm32_fp_enter(&emulator->arm, run, 1);
                     arm_vec_execute(vfp_d(emulator, d), vfp_d(emulator, n), vfp_d(emulator, m),
                                     kind, aux, 1u << (flags >> 6u), flags, op->immediate, 0);
                     break;
                 }
                 case XXEMUL_A32_NEON:
-                    if (emulator->arm.fpsr & ~UINT32_C(0xf800009f)) goto instruction_stopped;
+                    xxemul_arm32_fp_enter(&emulator->arm, run, 1);
                     if (!simd_data(emulator, imm)) goto instruction_stopped;
                     break;
                 case XXEMUL_A32_STRUCTURE:
                     if (!xxemul_arm_structure(emulator, &run->view, op, 0)) goto instruction_stopped;
                     goto written;
+                case XXEMUL_A32_VFP_S: xxemul_arm32_arithmetic(&emulator->arm, run, op, 4); break;
+                case XXEMUL_A32_VFP_D: xxemul_arm32_arithmetic(&emulator->arm, run, op, 8); break;
+                case XXEMUL_A32_VFP_COPY: xxemul_arm32_vfp_copy(&emulator->arm, op); break;
                 case XXEMUL_A32_VFP:
-                    /* FPSCR also holds status bits, which do not affect arithmetic. */
-                    if (emulator->arm.fpsr & ~UINT32_C(0xf800009f)) goto instruction_stopped;
+                    xxemul_arm32_fp_enter(&emulator->arm, run, 0);
                     vfp_execute(emulator, aux, d, n, m, flags);
                     break;
                 case XXEMUL_A32_VFP_MEMORY:
@@ -2055,7 +2117,7 @@ static XXEMUL_ARM_NOINLINE uint64_t xxemul_thumb_run_blocks(xxemul *emulator, xx
                     if (d == 15u) {
                         cmp.pending = 0;
                         emulator->arm.pstate = (emulator->arm.pstate & UINT32_C(0x0fffffff)) | (emulator->arm.fpsr & UINT32_C(0xf0000000));
-                    } else xxemul_arm32_set(emulator, d, emulator->arm.fpsr);
+                    } else xxemul_arm32_set(emulator, d, xxemul_arm32_fpscr(&emulator->arm, run));
                     break;
                 case XXEMUL_A32_MOVW: r[d] = imm; break;
                 case XXEMUL_A32_MOVT: r[d] = (uint32_t)(imm << 16u) | ((uint32_t)r[d] & 0xffffu); break;
@@ -2301,20 +2363,23 @@ static XXEMUL_ARM_NOINLINE uint64_t xxemul_a32_run_blocks(xxemul *emulator, xxem
             switch (op->kind) {
                 case XXEMUL_A32_VECTOR: {
                     const unsigned kind = flags >> 2u & 15u;
+                    if (kind == ARM_VEC_FLOAT || kind == ARM_VEC_CONVERT) xxemul_arm32_fp_enter(&emulator->arm, run, 1);
                     arm_vec_execute(vfp_d(emulator, d), vfp_d(emulator, n), vfp_d(emulator, m),
                                     kind, aux, 1u << (flags >> 6u), flags, op->immediate, 0);
                     break;
                 }
                 case XXEMUL_A32_NEON:
-                    if (emulator->arm.fpsr & ~UINT32_C(0xf800009f)) goto stopped;
+                    xxemul_arm32_fp_enter(&emulator->arm, run, 1);
                     if (!simd_data(emulator, imm)) goto stopped;
                     break;
                 case XXEMUL_A32_STRUCTURE:
                     if (!xxemul_arm_structure(emulator, &run->view, op, 0)) goto stopped;
                     goto written;
+                case XXEMUL_A32_VFP_S: xxemul_arm32_arithmetic(&emulator->arm, run, op, 4); break;
+                case XXEMUL_A32_VFP_D: xxemul_arm32_arithmetic(&emulator->arm, run, op, 8); break;
+                case XXEMUL_A32_VFP_COPY: xxemul_arm32_vfp_copy(&emulator->arm, op); break;
                 case XXEMUL_A32_VFP:
-                    /* FPSCR also holds status bits, which do not affect arithmetic. */
-                    if (emulator->arm.fpsr & ~UINT32_C(0xf800009f)) goto stopped;
+                    xxemul_arm32_fp_enter(&emulator->arm, run, 0);
                     vfp_execute(emulator, aux, d, n, m, flags);
                     break;
                 case XXEMUL_A32_VFP_MEMORY:
@@ -2330,7 +2395,7 @@ static XXEMUL_ARM_NOINLINE uint64_t xxemul_a32_run_blocks(xxemul *emulator, xxem
                     if (d == 15u) {
                         cmp.pending = 0;
                         emulator->arm.pstate = (emulator->arm.pstate & UINT32_C(0x0fffffff)) | (emulator->arm.fpsr & UINT32_C(0xf0000000));
-                    } else xxemul_arm32_set(emulator, d, emulator->arm.fpsr);
+                    } else xxemul_arm32_set(emulator, d, xxemul_arm32_fpscr(&emulator->arm, run));
                     break;
                 case XXEMUL_A32_MOVW: r[d] = imm; break;
                 case XXEMUL_A32_MOVT: r[d] = (uint32_t)(imm << 16u) | ((uint32_t)r[d] & 0xffffu); break;
@@ -2485,12 +2550,14 @@ stopped:
 static uint64_t xxemul_arm32_run_fast(xxemul *emulator, xxemul_arm32_run *run, uint64_t limit)
 {
     uint64_t done = 0u;
+    run->fp_mode = 0u;
     while (done < limit) {
         const xxemul_mode mode = emulator->mode;
         if (mode == XXEMUL_MODE_ARM_T32) done += xxemul_thumb_run_blocks(emulator, run, limit - done);
         else done += xxemul_a32_run_blocks(emulator, run, limit - done);
         if (emulator->mode == mode) break;
     }
+    if (run->fp_mode) arm_fp_end(&emulator->arm, &run->fp_saved);
     return done;
 }
 #undef XXEMUL_T32_IN_IT
