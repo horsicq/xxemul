@@ -115,6 +115,8 @@ typedef struct guest_options {
     uint64_t managed_limit; /* CIL instructions of a .NET program; 0 = library default */
     xxemul_windows_version windows_version;
     int windows_version_set; /* chosen on the command line, the default too */
+    xxemul_windows_analysis_profile windows_analysis;
+    int windows_analysis_configured;
 #endif
 #if defined(CX_NATIVE_WIN16) || defined(CX_RETRO_UNIVERSAL)
     xxemul_win16_profile win16_profile;
@@ -207,6 +209,8 @@ typedef enum guest_result {
 guest_machine *guest_open(const guest_options *options, guest_output output,
                           void *context, char *error, size_t error_size);
 void guest_close(guest_machine *guest);
+/* Saved UI reports include the selected Windows analysis profile. */
+xxemul_status guest_windows_analysis_profile(guest_machine *guest, xxemul_windows_analysis_profile *profile);
 guest_result guest_run(guest_machine *guest, size_t instructions, uint64_t *executed);
 int guest_exit_code(const guest_machine *guest);
 const char *guest_error(const guest_machine *guest);

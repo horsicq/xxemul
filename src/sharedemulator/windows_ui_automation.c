@@ -179,12 +179,26 @@ static void write_object(FILE *file, const xxemul_windows_gui_object *object)
             json_flag(object->flags, XXEMUL_WINDOWS_GUI_FOCUSED), json_flag(object->flags, XXEMUL_WINDOWS_GUI_ACTIVE));
 }
 
-static int write_tree(cxe_windows_ui *ui, size_t count, const char *state, unsigned width, unsigned height)
+static int write_tree(cxe_windows_ui *ui, guest_machine *guest, size_t count, const char *state, unsigned width, unsigned height)
 {
     ui_path *temporary = NULL;
     FILE *file = open_temporary(ui->tree_path, &temporary);
     if (!file) return 0;
-    fprintf(file, "{\n  \"schema\":1,\n  \"state\":\"%s\",\n  \"viewport\":{\"width\":%u,\"height\":%u},\n  \"last_event\":",
+    fputs("{\n  \"schema\":1,\n  \"analysis_profile\":", file);
+    if (guest) {
+        xxemul_windows_analysis_profile profile;
+        if (guest_windows_analysis_profile(guest, &profile) != XXEMUL_STATUS_OK) {
+            fclose(file);
+            (void)publish_file(temporary, ui->tree_path, 0);
+            free(temporary);
+            return 0;
+        }
+        fprintf(file, "{\"mode\":\"%s\",\"epoch_unix\":%" PRId64 ",\"timezone_bias_minutes\":%" PRId32
+                ",\"uuid_seed\":%" PRIu64 ",\"identity\":\"modeled\"}",
+                profile.deterministic ? "deterministic" : "host", profile.epoch_unix,
+                profile.timezone_bias_minutes, profile.uuid_seed);
+    } else fputs("null", file);
+    fprintf(file, ",\n  \"state\":\"%s\",\n  \"viewport\":{\"width\":%u,\"height\":%u},\n  \"last_event\":",
             state, width, height);
     if (ui->sequence) {
         fprintf(file, "{\"sequence\":%" PRIu64 ",\"status\":\"%s\"", ui->sequence, ui->event_error ? "error" : "ok");
@@ -394,7 +408,7 @@ int cxe_windows_ui_update(cxe_windows_ui *ui, guest_machine *guest, guest_result
         ui->published = published;
         ui->published_count = 0;
     }
-    if (!write_tree(ui, count, state_name, width, height)) return 0;
+    if (!write_tree(ui, guest, count, state_name, width, height)) return 0;
     if (count) memcpy(ui->published, ui->objects, count * sizeof(*ui->objects));
     ui->published_count = count;
     ui->published_state = state_name;

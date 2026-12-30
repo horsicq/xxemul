@@ -213,6 +213,10 @@ static void usage(void)
 #ifdef CX_NATIVE_WINDOWS
     puts("  --guest-admin     Use an administrator token in the Windows guest");
     puts("  --guest-native-amd64  Report an AMD64 system to x86 Windows guests");
+    puts("  --windows-analysis MODE  host (default) or deterministic clock and UUID profile");
+    puts("  --windows-epoch UNIX   Deterministic profile epoch (default 2024-01-01 UTC)");
+    puts("  --windows-timezone-bias MIN  Fixed UTC-minus-local bias (default 0)");
+    puts("  --windows-uuid-seed N  Seeded UUID sequence for the deterministic profile");
     puts("  --windows-version VERSION  Run under win95, win98, winxp, win7, win10 or win11, with only the system functions it has");
     puts("  --native-dll NAME  Execute a guest DLL from the guest filesystem. Repeat for more DLLs.");
     puts("  --registry-file PATH  Use a guest registry INI. UI scripts default to Registry.ini in --workdir.");
@@ -247,6 +251,10 @@ static void usage(void)
     puts("  --no-8087         DOS: run with no x87 math coprocessor");
     puts("  --guest-admin     Windows: use an administrator token in the guest");
     puts("  --guest-native-amd64  Windows: report an AMD64 system to x86 guests");
+    puts("  --windows-analysis MODE  Windows: host (default) or deterministic clock and UUID profile");
+    puts("  --windows-epoch UNIX   Windows: deterministic epoch (default 2024-01-01 UTC)");
+    puts("  --windows-timezone-bias MIN  Windows: fixed UTC-minus-local bias");
+    puts("  --windows-uuid-seed N  Windows: seeded UUID sequence");
     puts("  --windows-version VERSION  Windows: run under win95, win98, winxp, win7, win10 or win11, with only the system functions it has");
     puts("  --native-dll NAME  Windows: execute a guest DLL from the guest filesystem. Repeat for more DLLs.");
     puts("  --registry-file PATH  Windows: use a guest registry INI");
@@ -581,6 +589,48 @@ static int start(int argc, const char *const *argv)
         else if (strcmp(argument, "--root") == 0) options.guest.system_root = argv[index++];
 #endif
         else if (strcmp(argument, "--format") == 0) options.guest.format = argv[index++];
+#if defined(CX_NATIVE_WINDOWS) || defined(CX_RETRO_UNIVERSAL)
+        else if (strcmp(argument, "--windows-analysis") == 0) {
+            const char *mode = argv[index++];
+            if (!options.guest.windows_analysis_configured) {
+                xxemul_windows_analysis_profile_default(&options.guest.windows_analysis);
+                options.guest.windows_analysis_configured = 1;
+            }
+            if (strcmp(mode, "host") == 0) options.guest.windows_analysis.deterministic = 0;
+            else if (strcmp(mode, "deterministic") == 0) options.guest.windows_analysis.deterministic = 1;
+            else goto invalid;
+        }
+        else if (strcmp(argument, "--windows-epoch") == 0 || strcmp(argument, "--windows-uuid-seed") == 0) {
+            const int seed = strcmp(argument, "--windows-uuid-seed") == 0;
+            const char *text = argv[index++];
+            char *end = NULL;
+            unsigned long long value;
+            errno = 0;
+            value = strtoull(text, &end, 0);
+            if (!*text || *text == '-' || !end || *end || errno == ERANGE || (!seed && value > UINT64_C(253402300799))) goto invalid;
+            if (!options.guest.windows_analysis_configured) {
+                xxemul_windows_analysis_profile_default(&options.guest.windows_analysis);
+                options.guest.windows_analysis_configured = 1;
+            }
+            if (seed) options.guest.windows_analysis.uuid_seed = (uint64_t)value;
+            else options.guest.windows_analysis.epoch_unix = (int64_t)value;
+            options.guest.windows_analysis.deterministic = 1;
+        }
+        else if (strcmp(argument, "--windows-timezone-bias") == 0) {
+            const char *text = argv[index++];
+            char *end = NULL;
+            long value;
+            errno = 0;
+            value = strtol(text, &end, 10);
+            if (!*text || !end || *end || errno == ERANGE || value < -1440 || value > 1440) goto invalid;
+            if (!options.guest.windows_analysis_configured) {
+                xxemul_windows_analysis_profile_default(&options.guest.windows_analysis);
+                options.guest.windows_analysis_configured = 1;
+            }
+            options.guest.windows_analysis.timezone_bias_minutes = (int32_t)value;
+            options.guest.windows_analysis.deterministic = 1;
+        }
+#endif
         else if (strcmp(argument, "--script") == 0) {
             if (options.script_path || !argv[index][0]) goto invalid;
             options.script_path = argv[index++];

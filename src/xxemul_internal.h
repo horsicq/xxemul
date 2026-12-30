@@ -507,7 +507,12 @@ struct xxemul {
     uint8_t windows_native_policy_locked;
     uint8_t windows_default_actctx;
     uint8_t windows_api_set_compatibility;
+    xxemul_windows_analysis_profile windows_analysis_profile;
     char windows_native_dlls[XXEMUL_WINDOWS_NATIVE_DLL_MAX_NAMES][XXEMUL_WINDOWS_NATIVE_DLL_NAME_CAPACITY];
+    /* Immutable identity of the PE input, used by transactional state binding. */
+    uint8_t original_image_sha256[32];
+    uint64_t original_image_size;
+    uint8_t original_image_hash_valid;
     uint64_t fault_address;
     unsigned fault_access;
     int fault_address_valid;

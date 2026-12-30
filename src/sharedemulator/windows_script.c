@@ -45,7 +45,7 @@ typedef struct script_action {
     action_kind kind;
     char title[XXEMUL_WINDOWS_GUI_TITLE_SIZE];
     char control[XXEMUL_WINDOWS_GUI_TITLE_SIZE];
-    int x, y, exit_code, timeout;
+    int x, y, exit_code, timeout, total_timeout;
 } script_action;
 
 typedef struct action_method {
@@ -61,7 +61,7 @@ static const action_method methods[] = {
     {"waitExit", "[expectedCode[, timeoutMs]]", 0, 2, ACTION_WAIT_EXIT},
     {"clickUuid", "uuid[, timeoutMs]", 1, 2, ACTION_CLICK_UUID},
     {"clickAt", "x, y[, timeoutMs]", 2, 3, ACTION_CLICK_AT},
-    {"run", "callback[, timeoutMs]", 1, 2, ACTION_RUN}
+    {"run", "callback[, inactivityTimeoutMs[, totalTimeoutMs]]", 1, 3, ACTION_RUN}
 };
 
 typedef struct action_binding {
@@ -76,7 +76,7 @@ struct cxe_windows_script {
     int recording, action_started;
     int in_adaptive_callback;
     int registry_in_memory;
-    uint64_t started_ms;
+    uint64_t started_ms, total_started_ms;
     xxdebug_script *definition;
     JSVal adaptive_callback;
     xxemul_windows_gui_object *objects, *previous_objects;
@@ -152,7 +152,7 @@ static JSVal record_action(JSCtx *ctx, JSVal self, int argc, JSVal *argv, void *
     const action_binding *binding = user;
     const action_method *method = binding->method;
     cxe_windows_script *script = binding->script;
-    script_action action = {.kind = method->kind, .timeout = SCRIPT_TIMEOUT_DEFAULT};
+    script_action action = {.kind = method->kind, .timeout = SCRIPT_TIMEOUT_DEFAULT, .total_timeout = SCRIPT_TIMEOUT_DEFAULT};
     if (script->in_adaptive_callback && action.kind == ACTION_CLICK_AT) {
         char uuid[XXEMUL_WINDOWS_GUI_UUID_SIZE];
         if (argc < 2 || argc > 3 || !read_integer(ctx, argv[0], 0, INT_MAX, &action.x) ||
@@ -195,11 +195,25 @@ static JSVal record_action(JSCtx *ctx, JSVal self, int argc, JSVal *argv, void *
         return js_throw(ctx, "Unknown WINDOWS action");
     }
     if (!valid) return js_throw(ctx, "WINDOWS.%s expects %s", method->name, method->syntax);
-    int timeout_arg = method->maximum - 1;
+    int timeout_arg = action.kind == ACTION_RUN ? 1 : method->maximum - 1;
+    int minimum_timeout = action.kind == ACTION_RUN ? 0 : 1;
     if (argc > timeout_arg && !js_is_undefined(argv[timeout_arg]) &&
-        !read_integer(ctx, argv[timeout_arg], 1, SCRIPT_TIMEOUT_MAX, &action.timeout))
-        return js_throw(ctx, "WINDOWS.%s timeout must be between 1 and %u milliseconds", method->name,
-                        (unsigned)SCRIPT_TIMEOUT_MAX);
+        !read_integer(ctx, argv[timeout_arg], minimum_timeout, SCRIPT_TIMEOUT_MAX, &action.timeout))
+        return action.kind == ACTION_RUN ?
+            js_throw(ctx, "WINDOWS.run inactivity timeout must be 0 (disabled) or between 1 and %u milliseconds",
+                     (unsigned)SCRIPT_TIMEOUT_MAX) :
+            js_throw(ctx, "WINDOWS.%s timeout must be between 1 and %u milliseconds", method->name,
+                     (unsigned)SCRIPT_TIMEOUT_MAX);
+    if (action.kind == ACTION_RUN) {
+        /* A single legacy timeout remains both limits. Supplying the third
+         * argument makes the total deadline independent of UI changes. */
+        action.total_timeout = action.timeout;
+        if (argc > 2 && !js_is_undefined(argv[2]) &&
+            !read_integer(ctx, argv[2], 1, SCRIPT_TIMEOUT_MAX, &action.total_timeout))
+            return js_throw(ctx, "WINDOWS.run total timeout must be between 1 and %u milliseconds",
+                            (unsigned)SCRIPT_TIMEOUT_MAX);
+        if (!action.total_timeout) action.total_timeout = SCRIPT_TIMEOUT_DEFAULT;
+    }
     if (script->count == SCRIPT_ACTIONS_MAX) return js_throw(ctx, "Too many WINDOWS actions");
     if (script->count) {
         action_kind previous = script->actions[script->count - 1u].kind;
@@ -583,9 +597,86 @@ static cxe_windows_script_result time_out(cxe_windows_script *script, const scri
     return CXE_WINDOWS_SCRIPT_FAILED;
 }
 
+static const char *guest_state_name(guest_result state)
+{
+    static const char *const names[] = {"running", "waiting", "exited", "failed"};
+    return (unsigned)state < sizeof(names) / sizeof(names[0]) ? names[state] : "unknown";
+}
+
+static void json_text(char *output, size_t capacity, const char *text)
+{
+    size_t used = 0;
+    if (!capacity) return;
+    while (text && *text) {
+        unsigned char c = (unsigned char)*text;
+        char escaped[7];
+        const char *bytes = text;
+        size_t source_count = 1, count = 1;
+        if (c == '"' || c == '\\') {
+            escaped[0] = '\\';
+            escaped[1] = (char)c;
+            bytes = escaped;
+            count = 2;
+        } else if (c < 0x20u) {
+            snprintf(escaped, sizeof(escaped), "\\u%04x", (unsigned)c);
+            bytes = escaped;
+            count = 6;
+        } else if (c >= 0x80u) {
+            count = (c & 0xe0u) == 0xc0u ? 2u : (c & 0xf0u) == 0xe0u ? 3u : (c & 0xf8u) == 0xf0u ? 4u : 1u;
+            source_count = count;
+        }
+        if (used + count >= capacity) break;
+        memcpy(output + used, bytes, count);
+        used += count;
+        text += source_count;
+    }
+    output[used] = 0;
+}
+
+static cxe_windows_script_result run_time_out(cxe_windows_script *script, const char *reason, guest_result state,
+                                              uint64_t now, char *error, size_t error_size)
+{
+    const xxemul_windows_gui_object *objects = script->has_snapshot ? script->previous_objects : script->objects;
+    size_t count = script->has_snapshot ? script->previous_count : 0;
+    const xxemul_windows_gui_object *active = NULL;
+    for (size_t i = 0; i < count; ++i) {
+        const xxemul_windows_gui_object *object = &objects[i];
+        if ((object->flags & XXEMUL_WINDOWS_GUI_ACTIVE) &&
+            (object->role == XXEMUL_WINDOWS_GUI_ROLE_WINDOW || object->role == XXEMUL_WINDOWS_GUI_ROLE_DIALOG)) {
+            active = object;
+            break;
+        }
+    }
+    char title[160], uuid[XXEMUL_WINDOWS_GUI_UUID_SIZE * 2];
+    json_text(title, sizeof(title), active ? active->title : "");
+    json_text(uuid, sizeof(uuid), active ? active->uuid : "");
+    put_error(error, error_size,
+              "WINDOWS.run timeout: {\"reason\":\"%s\",\"action\":%zu,\"elapsedMs\":%llu,"
+              "\"inactivityMs\":%llu,\"guestState\":\"%s\",\"lastSnapshot\":{\"objects\":%zu,"
+              "\"activeUuid\":\"%s\",\"activeTitle\":\"%s\"}}",
+              reason, script->next + 1u, (unsigned long long)(now - script->total_started_ms),
+              (unsigned long long)(now - script->started_ms), guest_state_name(state), count, uuid, title);
+    return CXE_WINDOWS_SCRIPT_FAILED;
+}
+
+static cxe_windows_script_result run_guest_failure(cxe_windows_script *script, const char *detail,
+                                                   char *error, size_t error_size)
+{
+    char escaped[256];
+    json_text(escaped, sizeof(escaped), detail ? detail : "");
+    put_error(error, error_size,
+              "WINDOWS.run failure: {\"reason\":\"guestFailure\",\"action\":%zu,\"guestState\":\"failed\",\"detail\":\"%s\"}",
+              script->next + 1u, escaped);
+    return CXE_WINDOWS_SCRIPT_FAILED;
+}
+
 static cxe_windows_script_result run_adaptive(cxe_windows_script *script, guest_machine *guest, guest_result state,
                                               uint64_t now, int *redraw, char *error, size_t error_size)
 {
+    const script_action *deadline = &script->actions[script->next];
+    if (now - script->total_started_ms >= (unsigned)deadline->total_timeout)
+        return run_time_out(script, "total", state, now, error, error_size);
+
     size_t count = 0;
     int exited = state == GUEST_EXITED;
     int exit_code = exited ? guest_exit_code(guest) : 0;
@@ -596,8 +687,8 @@ static cxe_windows_script_result run_adaptive(cxe_windows_script *script, guest_
             return CXE_WINDOWS_SCRIPT_FAILED;
         }
         if (!snapshot_changed(script, count)) {
-            const script_action *action = &script->actions[script->next];
-            if (now - script->started_ms >= (unsigned)action->timeout) return time_out(script, action, error, error_size);
+            if (deadline->timeout && now - script->started_ms >= (unsigned)deadline->timeout)
+                return run_time_out(script, "inactivity", state, now, error, error_size);
             return CXE_WINDOWS_SCRIPT_PENDING;
         }
         script->started_ms = now;
@@ -755,8 +846,16 @@ cxe_windows_script_result cxe_windows_script_update(cxe_windows_script *script, 
 {
     if (redraw) *redraw = 0;
     if (error && error_size) error[0] = 0;
-    if (!script || !guest || state == GUEST_FAILED) {
+    if (!script || !guest) {
         const char *detail = guest ? guest_error(guest) : NULL;
+        put_error(error, error_size, "Guest UI script cannot continue%s%s", detail && *detail ? ": " : "",
+                  detail ? detail : "");
+        return CXE_WINDOWS_SCRIPT_FAILED;
+    }
+    if (state == GUEST_FAILED) {
+        const char *detail = guest_error(guest);
+        if (script->next < script->count && script->actions[script->next].kind == ACTION_RUN)
+            return run_guest_failure(script, detail, error, error_size);
         put_error(error, error_size, "Guest UI script cannot continue%s%s", detail && *detail ? ": " : "",
                   detail ? detail : "");
         return CXE_WINDOWS_SCRIPT_FAILED;
@@ -770,6 +869,7 @@ cxe_windows_script_result cxe_windows_script_update(cxe_windows_script *script, 
     }
     if (!script->action_started) {
         script->started_ms = now;
+        script->total_started_ms = now;
         script->action_started = 1;
     }
 

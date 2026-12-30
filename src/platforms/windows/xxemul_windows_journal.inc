@@ -1025,8 +1025,10 @@ static int win_scratch_flush(xxemul_windows *process)
         win_handle *handle = &process->handles[index];
         if (handle->in_use && handle->kind == WIN_HANDLE_FILE && handle->io && handle->file_path[0] &&
             !xx_io_file_flush(handle->io)) return 0;
-        if (handle->in_use && handle->kind == WIN_HANDLE_MAPPING && handle->view_address &&
-            !win_mapping_flush(process, handle, handle->view_address, 0u)) return 0;
+    }
+    for (index = 0u; index < WIN_MAX_HANDLES; ++index) {
+        win_mapped_view *view = &process->mapping_views[index];
+        if (view->active && !win_mapping_flush(process, view, view->address, 0u)) return 0;
     }
     for (index = 0u; index < WIN_MAX_CHILDREN; ++index)
         if (process->children[index].active && process->children[index].emulator &&

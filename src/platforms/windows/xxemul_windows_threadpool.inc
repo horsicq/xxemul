@@ -210,7 +210,7 @@ static int win_tp_deadline(xxemul_windows *process, uint64_t address, uint64_t *
     if (ticks >> 63u) ticks = 0u - ticks;
     else {
         uint64_t now;
-        if (!win_current_filetime(&now)) return 0;
+        if (!win_current_filetime(process, &now)) return 0;
         ticks = ticks > now ? ticks - now : 0u;
     }
     *deadline = win_tp_add_delay(process->scheduler_tick, ticks / 10000u + (uint64_t)(ticks % 10000u != 0u));

@@ -1,32 +1,129 @@
 /* Bounded process-local file sections. Included after the handle primitives.
- * One live view per section/backing file is supported; additional simultaneous
- * views fail explicitly rather than pretending independent copies are coherent.
- * The existing flat Windows memory model does not enforce page permissions. */
-static int win_mapping_flush(xxemul_windows *process, win_handle *mapping, uint64_t address, uint64_t length)
+ * Each live view owns its allocation, saved pages and mapping reference.
+ * Shared views publish writes immediately; copy-on-write views stay private. */
+static int win_mapping_related(const win_handle *first, const win_handle *second)
 {
-    uint64_t offset, count;
-    uint8_t *bytes;
-    if (!mapping->view_address || address < mapping->view_address ||
-        address - mapping->view_address >= mapping->view_size) { process->last_error = 487u; return 0; }
-    offset = address - mapping->view_address;
-    count = length ? length : mapping->view_size - offset;
-    if (count > mapping->view_size - offset) { process->last_error = 87u; return 0; }
-    if (!(mapping->view_access & 2u) || (mapping->view_access & 1u)) return 1;
-    bytes = process->emulator->region_data + (size_t)(address - process->emulator->region_address);
-    if (mapping->io && *mapping->file_path) {
-        if (win_scratch_at(process) && !memcmp(mapping->mapping_data + mapping->view_offset + offset, bytes, (size_t)count)) return 1;
-        if (!win_scratch_prepare(process)) return 0;
+    return first == second || (*first->file_path && !strcmp(first->file_path, second->file_path));
+}
+
+/* Commit bytes to every related section, then to every shared overlapping
+ * view. Destination buffers are written directly to avoid recursive notices. */
+static void win_mapping_publish(xxemul_windows *process, win_mapped_view *source,
+                                uint64_t offset, const uint8_t *bytes, size_t count)
+{
+    size_t index;
+    for (index = 0u; index < WIN_MAX_HANDLES; ++index) {
+        win_handle *mapping = &process->handles[index];
+        uint64_t start, end, destination;
+        if (!mapping->in_use || mapping->kind != WIN_HANDLE_MAPPING || !mapping->mapping_data ||
+            !win_mapping_related(source->mapping, mapping)) continue;
+        if (offset >= mapping->mapping_size || source->offset >= mapping->mapping_size) continue;
+        start = offset > source->offset ? offset : source->offset;
+        end = offset + count < source->offset + source->size ? offset + count : source->offset + source->size;
+        destination = start - source->offset;
+        if (start < end && destination < mapping->mapping_size) {
+            size_t available = (size_t)(end - start);
+            if (available > mapping->mapping_size - destination) available = (size_t)(mapping->mapping_size - destination);
+            memcpy(mapping->mapping_data + destination, bytes + (start - offset), available);
+        }
     }
-    if (mapping->io && (xx_io_seek64(mapping->io, (int64_t)(mapping->view_offset + offset), SEEK_SET) != 0 ||
+    for (index = 0u; index < WIN_MAX_HANDLES; ++index) {
+        win_mapped_view *view = &process->mapping_views[index];
+        uint64_t start, end, destination;
+        size_t available;
+        if (!view->active || view == source || (view->access & 1u) ||
+            !win_mapping_related(source->mapping, view->mapping)) continue;
+        start = offset > view->offset ? offset : view->offset;
+        end = offset + count < view->offset + view->size ? offset + count : view->offset + view->size;
+        if (start >= end) continue;
+        destination = start - view->offset;
+        available = (size_t)(end - start);
+        if (view->address >= process->emulator->region_address &&
+            view->address - process->emulator->region_address <= process->emulator->region_size &&
+            destination <= process->emulator->region_size - (view->address - process->emulator->region_address) &&
+            available <= process->emulator->region_size - (view->address - process->emulator->region_address) - destination) {
+            memcpy(process->emulator->region_data + (view->address - process->emulator->region_address) + destination,
+                   bytes + (start - offset), available);
+        }
+    }
+}
+
+void xxemul_windows_mapping_write(xxemul_windows *process, uint64_t address, const void *buffer, size_t size)
+{
+    size_t index;
+    if (!process || !process->mapping_view_count || !buffer) return;
+    for (index = 0u; index < WIN_MAX_HANDLES; ++index) {
+        win_mapped_view *view = &process->mapping_views[index];
+        uint64_t start, end;
+        if (!view->active || !(view->access & 2u) || (view->access & 1u)) continue;
+        start = address > view->address ? address : view->address;
+        end = address + size < view->address + view->size ? address + size : view->address + view->size;
+        if (start < end) {
+            size_t count = (size_t)(end - start);
+            win_mapping_publish(process, view, view->offset + (start - view->address),
+                                (const uint8_t *)buffer + (start - address), count);
+        }
+    }
+}
+
+static int win_mapping_host_restore(win_handle *mapping, uint64_t offset, const uint8_t *bytes, size_t count)
+{
+    return xx_io_seek64(mapping->io, (int64_t)offset, SEEK_SET) == 0 &&
+           xx_io_write(mapping->io, bytes, count) == (int64_t)count &&
+           xx_io_seek64(mapping->io, 0, SEEK_CUR) == 0 && xx_io_file_flush(mapping->io);
+}
+
+static int win_mapping_flush(xxemul_windows *process, win_mapped_view *view, uint64_t address, uint64_t length)
+{
+    win_handle *mapping = view->mapping;
+    uint64_t offset, count;
+    const uint8_t *bytes;
+    if (address < view->address || address - view->address >= view->size) { process->last_error = 487u; return 0; }
+    offset = view->offset + (address - view->address);
+    count = length ? length : view->size - (address - view->address);
+    if (count > view->size - (address - view->address)) { process->last_error = 87u; return 0; }
+    if (!(view->access & 2u) || (view->access & 1u)) return 1;
+    if (address < process->emulator->region_address || address - process->emulator->region_address > process->emulator->region_size ||
+        count > process->emulator->region_size - (address - process->emulator->region_address)) {
+        process->last_error = 487u;
+        return 0;
+    }
+    bytes = process->emulator->region_data + (size_t)(address - process->emulator->region_address);
+    /* The shared section cache already reflects guest writes. Compare against
+     * the backing file to avoid charging unchanged views to the journal. */
+    uint8_t *saved = NULL;
+    if (mapping->io && *mapping->file_path && win_scratch_at(process)) {
+        saved = (uint8_t *)malloc((size_t)count);
+        if (!saved) { process->last_error = 8u; return 0; }
+        if (!xx_io_read_at(mapping->io, (int64_t)offset, saved, (size_t)count)) {
+            free(saved);
+            win_scratch_fail(process, XXEMUL_STATUS_IO_ERROR);
+            process->last_error = 30u;
+            return 0;
+        }
+        if (!memcmp(saved, bytes, (size_t)count)) {
+            free(saved);
+            return 1;
+        }
+        if (!win_scratch_prepare(process)) { free(saved); return 0; }
+    }
+    if (mapping->io && (xx_io_seek64(mapping->io, (int64_t)offset, SEEK_SET) != 0 ||
                         xx_io_write(mapping->io, bytes, (size_t)count) != (int64_t)count ||
                         xx_io_seek64(mapping->io, 0, SEEK_CUR) != 0 || !xx_io_file_flush(mapping->io))) {
+        (void)win_mapping_host_restore(mapping, offset, saved ? saved : mapping->mapping_data + offset, (size_t)count);
+        free(saved);
         if (*mapping->file_path) win_scratch_fail(process, XXEMUL_STATUS_IO_ERROR);
-        process->last_error = 29u; return 0;
+        process->last_error = 29u;
+        return 0;
     }
-    memcpy(mapping->mapping_data + mapping->view_offset + offset, bytes, (size_t)count);
     if (mapping->io && *mapping->file_path && !win_scratch_record(process, mapping->file_path, XXEMUL_WINDOWS_SCRATCH_WRITE, NULL)) {
-        process->last_error = 112u; return 0;
+        (void)win_mapping_host_restore(mapping, offset, saved ? saved : mapping->mapping_data + offset, (size_t)count);
+        free(saved);
+        process->last_error = 112u;
+        return 0;
     }
+    free(saved);
+    win_mapping_publish(process, view, offset, bytes, (size_t)count);
     return 1;
 }
 
@@ -110,6 +207,19 @@ static uint64_t win_mapping_create(xxemul_windows *process, const char *api_name
             xx_io_close(backing); free(data); process->last_error = 30u; return 0;
         }
     }
+    if (file) {
+        /* An independently opened section joins the existing coherent file
+         * cache instead of resurrecting stale bytes from the host. */
+        for (index = 0u; index < WIN_MAX_HANDLES; ++index) {
+            win_handle *other = &process->handles[index];
+            if (other->in_use && other->kind == WIN_HANDLE_MAPPING && other->mapping_data &&
+                !strcmp(other->file_path, file->file_path)) {
+                size_t shared = (size_t)(size < other->mapping_size ? size : other->mapping_size);
+                memcpy(data, other->mapping_data, shared);
+                break;
+            }
+        }
+    }
     entry = &process->handles[slot];
     memset(entry, 0, sizeof(*entry));
     entry->kind = WIN_HANDLE_MAPPING;
@@ -126,13 +236,34 @@ static uint64_t win_mapping_create(xxemul_windows *process, const char *api_name
     return 0x100u + slot;
 }
 
+static uint32_t win_mapping_page_protect(const win_handle *entry, uint32_t access)
+{
+    int execute = entry->mapping_protect >= 0x20u;
+    if (access & 1u) return execute ? 0x80u : 0x08u; /* PAGE_[EXECUTE_]WRITECOPY */
+    if (access & 2u) return execute ? 0x40u : 0x04u; /* PAGE_[EXECUTE_]READWRITE */
+    if (access & 4u) return execute ? 0x20u : 0x02u; /* PAGE_[EXECUTE_]READ */
+    return 0u;
+}
+
+static void win_mapping_view_discard(xxemul_windows *process, win_mapped_view *view)
+{
+    win_allocation *record = win_find_allocation(process, view->allocation);
+    uint64_t reference = view->reference;
+    if (record) win_allocation_release(process, record);
+    free(view->pages);
+    if (view->active) --process->mapping_view_count;
+    memset(view, 0, sizeof(*view));
+    if (reference) (void)win_close_handle(process, reference);
+}
+
 static uint64_t win_mapping_view(xxemul_windows *process, const char *api_name, const uint64_t *arg)
 {
     win_handle *entry = win_handle_at(process, arg[0]);
     uint64_t offset = ((uint64_t)(uint32_t)arg[2] << 32u) | (uint32_t)arg[3];
-    uint64_t count = arg[4], allocation, address, reference;
-    uint32_t access = (uint32_t)arg[1];
-    size_t index;
+    uint64_t count = arg[4], allocation, address;
+    uint32_t access = (uint32_t)arg[1], protect;
+    size_t index, first, last, page_count, slot;
+    win_mapped_view *view = NULL;
     if (!entry || entry->kind != WIN_HANDLE_MAPPING) { process->last_error = 6u; return 0; }
     if (strcmp(api_name, "MapViewOfFileEx") == 0 && arg[5]) { process->last_error = 50u; return 0; }
     if (access == 0xf001fu) access = 2u;
@@ -143,32 +274,56 @@ static uint64_t win_mapping_view(xxemul_windows *process, const char *api_name, 
     if (offset >= entry->mapping_size) { process->last_error = 87u; return 0; }
     if (!count) count = entry->mapping_size - offset;
     if (count > entry->mapping_size - offset) { process->last_error = 87u; return 0; }
-    for (index = 0u; index < WIN_MAX_HANDLES; ++index) {
-        win_handle *other = &process->handles[index];
-        if (other->kind == WIN_HANDLE_MAPPING && other->view_address &&
-            (other == entry || (*entry->file_path && !strcmp(other->file_path, entry->file_path)))) {
-            process->last_error = 50u; return 0;
-        }
+    protect = win_mapping_page_protect(entry, access);
+    if (!protect) { process->last_error = 87u; return 0; }
+    if (process->mapping_view_count >= WIN_MAX_HANDLES) { process->last_error = 4u; return 0; }
+    for (slot = 0u; slot < WIN_MAX_HANDLES; ++slot) if (!process->mapping_views[slot].active) {
+        view = &process->mapping_views[slot];
+        break;
     }
-    reference = win_duplicate_handle(process, arg[0], 0);
-    if (!reference) { process->last_error = 4u; return 0; }
+    if (!view) { process->last_error = 4u; return 0; }
+    view->mapping = entry;
+    view->reference = win_duplicate_handle(process, arg[0], 0);
+    if (!view->reference) { memset(view, 0, sizeof(*view)); process->last_error = 4u; return 0; }
     allocation = win_heap_alloc(process, count + 0xffffu);
-    if (!allocation) { (void)win_close_handle(process, reference); process->last_error = 8u; return 0; }
+    if (!allocation) { win_mapping_view_discard(process, view); process->last_error = 8u; return 0; }
     address = (allocation + 0xffffu) & ~UINT64_C(0xffff);
-    if (entry->io && !xx_io_read_at(entry->io, (int64_t)offset, entry->mapping_data + offset, (size_t)count)) {
-        win_allocation_release(process, win_find_allocation(process, allocation));
-        (void)win_close_handle(process, reference); process->last_error = 30u; return 0;
+    view->allocation = allocation;
+    view->address = address;
+    view->size = count;
+    view->offset = offset;
+    view->access = access;
+    if (!win_memory_flat_span(process, address, count) || !process->memory_pages) {
+        win_mapping_view_discard(process, view);
+        process->last_error = 50u;
+        return 0;
     }
+    first = (size_t)((address - process->emulator->region_address) / 4096u);
+    last = (size_t)((address - process->emulator->region_address + count - 1u) / 4096u);
+    page_count = last - first + 1u;
+    view->pages = (xxemul_windows_page *)malloc(page_count * sizeof(*view->pages));
+    if (!view->pages) {
+        win_mapping_view_discard(process, view);
+        process->last_error = 8u;
+        return 0;
+    }
+    view->page_count = page_count;
+    memcpy(view->pages, process->memory_pages + first, page_count * sizeof(*view->pages));
+    /* mapping_data is the live section cache; never reread stale host bytes. */
     if (!win_write(process, address, entry->mapping_data + offset, (size_t)count)) {
-        win_allocation_release(process, win_find_allocation(process, allocation));
-        (void)win_close_handle(process, reference); process->last_error = 998u; return 0;
+        win_mapping_view_discard(process, view);
+        process->last_error = 998u;
+        return 0;
     }
-    entry->view_address = address;
-    entry->view_allocation = allocation;
-    entry->view_size = count;
-    entry->view_offset = offset;
-    entry->view_access = access;
-    entry->view_reference = reference;
+    for (index = first; index <= last; ++index) {
+        process->memory_pages[index].allocation = address;
+        process->memory_pages[index].initial_protect = protect;
+        process->memory_pages[index].protect = protect;
+        process->memory_pages[index].state = 0x1000u; /* MEM_COMMIT */
+        process->memory_pages[index].type = 0x40000u; /* MEM_MAPPED */
+    }
+    view->active = 1u;
+    ++process->mapping_view_count;
     process->last_error = 0u;
     return address;
 }
@@ -177,20 +332,31 @@ static int win_mapping_release(xxemul_windows *process, uint64_t address, uint64
 {
     size_t index;
     for (index = 0u; index < WIN_MAX_HANDLES; ++index) {
-        win_handle *entry = &process->handles[index];
-        if (entry->kind != WIN_HANDLE_MAPPING || !entry->view_address || address < entry->view_address ||
-            address - entry->view_address >= entry->view_size) continue;
-        if (unmap && address != entry->view_address) break;
-        if (!win_mapping_flush(process, entry, address, length)) return 0;
+        win_mapped_view *view = &process->mapping_views[index];
+        size_t first, page;
+        if (!view->active || address < view->address || address - view->address >= view->size) continue;
+        if (unmap && address != view->address) break;
+        if (!win_mapping_flush(process, view, address, length)) return 0;
         if (unmap) {
-            win_allocation *allocation = win_find_allocation(process, entry->view_allocation);
-            uint64_t reference = entry->view_reference;
-            if (allocation) win_allocation_release(process, allocation);
-            entry->view_address = entry->view_reference = entry->view_allocation = 0u;
-            (void)win_close_handle(process, reference);
+            first = (size_t)((view->address - process->emulator->region_address) / 4096u);
+            for (page = 0u; page < view->page_count; ++page)
+                process->memory_pages[first + page] = view->pages[page];
+            win_mapping_view_discard(process, view);
         }
         return 1;
     }
     process->last_error = 487u;
     return 0;
+}
+
+static void win_mapping_cleanup(xxemul_windows *process, int flush)
+{
+    size_t index;
+    for (index = 0u; index < WIN_MAX_HANDLES; ++index) {
+        win_mapped_view *view = &process->mapping_views[index];
+        if (!view->active) continue;
+        if (flush && !win_mapping_flush(process, view, view->address, 0u))
+            win_scratch_fail(process, XXEMUL_STATUS_IO_ERROR);
+        win_mapping_view_discard(process, view);
+    }
 }

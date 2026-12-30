@@ -142,6 +142,7 @@ static xxemul *xxemul_allocate_cpu(xxemul_arch arch, xxemul_mode mode, cdisasm_c
         return NULL;
     }
     xxemul_machine_profile_default(&emulator->machine_profile);
+    xxemul_windows_analysis_profile_default(&emulator->windows_analysis_profile);
     xxemul_volume_default(&emulator->volume);
     emulator->serial_ports = 2u; /* A typical PC/AT: COM1 + COM2. */
     emulator->parallel_ports = 1u;
@@ -1066,6 +1067,36 @@ xxemul_status xxemul_windows_set_version(xxemul *emulator, xxemul_windows_versio
     return XXEMUL_STATUS_OK;
 }
 
+void xxemul_windows_analysis_profile_default(xxemul_windows_analysis_profile *profile)
+{
+    if (!profile) return;
+    memset(profile, 0, sizeof(*profile));
+    profile->epoch_unix = INT64_C(1704067200); /* 2024-01-01 00:00:00 UTC. */
+    profile->uuid_seed = UINT64_C(0x4d595df4d0f33173);
+}
+
+xxemul_status xxemul_set_windows_analysis_profile(xxemul *emulator, const xxemul_windows_analysis_profile *profile)
+{
+    xxemul_windows_analysis_profile selected;
+    if (!emulator || emulator->in_step || emulator->windows) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!XXEMUL_ENABLE_WINDOWS) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    if (!profile) xxemul_windows_analysis_profile_default(&selected);
+    else selected = *profile;
+    if (selected.deterministic != 0 && selected.deterministic != 1) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (selected.deterministic && (selected.epoch_unix < 0 || selected.epoch_unix > INT64_C(253402300799) ||
+        selected.timezone_bias_minutes < -1440 || selected.timezone_bias_minutes > 1440)) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    emulator->windows_analysis_profile = selected;
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_get_windows_analysis_profile(const xxemul *emulator, xxemul_windows_analysis_profile *profile)
+{
+    if (!emulator || !profile) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!XXEMUL_ENABLE_WINDOWS) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    *profile = emulator->windows_analysis_profile;
+    return XXEMUL_STATUS_OK;
+}
+
 xxemul_status xxemul_windows_set_guest_administrator(xxemul *emulator, int enabled)
 {
     if (!emulator || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
@@ -1480,6 +1511,8 @@ xxemul_status xxemul_write_memory(xxemul *emulator, uint64_t address, const void
         return buffer == NULL ? XXEMUL_STATUS_INVALID_ARGUMENT : XXEMUL_STATUS_ADDRESS_FAULT;
     }
     xxemul_copy_small(emulator->region_data + offset, buffer, size);
+    if (XXEMUL_ENABLE_WINDOWS && emulator->windows)
+        xxemul_windows_mapping_write(emulator->windows, address, buffer, size);
     return XXEMUL_STATUS_OK;
 }
 

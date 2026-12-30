@@ -208,6 +208,16 @@ static inline char *xxemul_state_get_string(xxemul_state_cursor *cursor, size_t 
     } while (0)
 
 #ifdef XXEMUL_INTERNAL_H
+/* Shared with the recursive Windows process-tree serializer. These are internal
+ * format helpers, not public API; the containing state header authenticates the
+ * complete machine and its layout version. */
+void xxemul_state_clear_host_fields(xxemul *target);
+void xxemul_state_copy_host_fields(xxemul *target, const xxemul *source);
+void xxemul_state_scrub(xxemul *copy);
+void xxemul_state_normalize_x87(xxemul *emulator);
+void xxemul_state_put_memory(xxemul_state_buffer *out, const uint8_t *data, size_t total);
+int xxemul_state_get_ram(const uint8_t *payload, size_t payload_size, size_t region_size, uint8_t *target);
+
 static inline void xxemul_state_scrub_segments(xxemul_x86_segment_cache *segments, size_t count)
 {
     size_t index;
@@ -264,6 +274,14 @@ xxemul_status xxemul_linux_state_prepare(struct xxemul *emulator, const uint8_t 
                                          char *error, size_t error_size);
 void xxemul_linux_state_commit(struct xxemul *emulator, void *prepared);
 void xxemul_linux_state_discard(void *prepared);
+
+/* Windows process: fixed CPU/thread/scheduler state plus detached owned resources.
+ * Host files are reopened without truncation and verified before commit. */
+xxemul_status xxemul_windows_state_save(struct xxemul *emulator, xxemul_state_buffer *out, char *error, size_t error_size);
+xxemul_status xxemul_windows_state_prepare(struct xxemul *emulator, const uint8_t *data, size_t size, void **prepared,
+                                           char *error, size_t error_size);
+void xxemul_windows_state_commit(struct xxemul *emulator, void *prepared);
+void xxemul_windows_state_discard(void *prepared);
 
 /* EGA/VGA planar video memory (xxemul_display.c): its byte size, for the blob. */
 size_t xxemul_vga_planar_state_size(void);

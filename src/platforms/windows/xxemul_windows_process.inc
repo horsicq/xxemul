@@ -5,6 +5,12 @@ static win_child_process *win_child_at(xxemul_windows *process, const win_handle
     return process->children[handle->child_slot-1u].active ? &process->children[handle->child_slot-1u] : NULL;
 }
 
+xxemul *xxemul_windows_child_emulator(xxemul_windows *process, uint64_t handle)
+{
+    win_child_process *child = process ? win_child_at(process, win_handle_at(process, handle)) : NULL;
+    return child && child->emulator && child->emulator->windows && !child->finished ? child->emulator : NULL;
+}
+
 static int win_child_referenced(const xxemul_windows *process, size_t slot)
 {
     size_t i;
@@ -60,14 +66,9 @@ static void win_release_process_handles(xxemul_windows *process)
 {
     if (process->process_handles_closed) return;
     process->process_handles_closed = 1u;
-    /* A view can still write through its own handle after the file handle
-     * was closed. Drain all views before performing delete-on-close. */
-    for (size_t i = 0u; i < WIN_MAX_HANDLES; ++i) {
-        win_handle *entry = &process->handles[i];
-        if (entry->kind == WIN_HANDLE_MAPPING && entry->view_address &&
-            !win_mapping_flush(process, entry, entry->view_address, 0u))
-            win_scratch_fail(process, XXEMUL_STATUS_IO_ERROR);
-    }
+    /* Flush every view before closing the backing files and deleting paths. */
+    win_mapping_cleanup(process, 1);
+    win_pipe_release_process(process);
     for (size_t i = 0u; i < WIN_MAX_HANDLES; ++i) {
         win_handle *entry=&process->handles[i];
         if (entry->io && xx_io_close(entry->io) && entry->file_path[0]) win_scratch_fail(process, XXEMUL_STATUS_IO_ERROR);
@@ -297,6 +298,7 @@ static xxemul_status win_start_guest_process(xxemul_windows *process, const uint
     const char *argv[128];size_t argc=0u,slot,process_slot,thread_slot,i;
     uint8_t width=win_word_size(process->emulator);uint32_t process_inherit=0u,thread_inherit=0u;
     uint64_t startup_size,startup_flags=1u,value,flags=legacy?0u:(uint32_t)arg[5];
+    uint64_t startup_handles[3]={0x10u,0x11u,0x12u},inherited_handles[3];
     uint16_t startup_show=0u;
     xxemul *emulator=NULL;xxemul_windows *child_process;xxemul_status status;
     win_child_process *child;xxemul_image_format format=XXEMUL_IMAGE_PE32;
@@ -318,12 +320,9 @@ static xxemul_status win_start_guest_process(xxemul_windows *process, const uint
             startup_show=(uint16_t)value;
         }
         if(startup_flags&0x100u) for(i=0u;i<3u;++i) {
-            if(!win_load(process,arg[8]+(width==8u?80u:56u)+i*width,width,&value) || value!=0x10u+i) {
-                process->last_error=50u;return XXEMUL_STATUS_OK;
+            if(!win_load(process,arg[8]+(width==8u?80u:56u)+i*width,width,&startup_handles[i])) {
+                process->last_error=998u;return XXEMUL_STATUS_OK;
             }
-        }
-        if(arg[4]) for(i=0u;i<WIN_MAX_HANDLES;++i) if(process->handles[i].in_use && process->handles[i].flags&1u) {
-            process->last_error=50u;return XXEMUL_STATUS_OK;
         }
     }
     command[0]=application[0]=0;
@@ -380,13 +379,7 @@ static xxemul_status win_start_guest_process(xxemul_windows *process, const uint
     process_slot=thread_slot=WIN_MAX_HANDLES;
     if(!legacy) for(i=0u;i<WIN_MAX_HANDLES;++i)if(!process->handles[i].in_use) {if(process_slot==WIN_MAX_HANDLES)process_slot=i;else{thread_slot=i;break;}}
     if(slot==WIN_MAX_CHILDREN || (!legacy && thread_slot==WIN_MAX_HANDLES)) { process->last_error=4u;return XXEMUL_STATUS_OK; }
-    if(!process->process_tree) {
-        process->process_tree=(win_process_tree*)calloc(1,sizeof(*process->process_tree));
-        if(!process->process_tree) { process->last_error=8u;return XXEMUL_STATUS_OK; }
-        process->tree_owner=1u;process->process_tree->processes=1u;process->process_tree->root=process;
-        process->process_tree->memory=win_tree_memory(process->emulator);
-        process->process_tree->next_id=process->next_thread_id>0x1000u?process->next_thread_id:0x1000u;
-    }
+    if(!win_process_tree_prepare(process)) return XXEMUL_STATUS_OK;
     if(process->process_tree->processes>=8u || process->process_tree->next_id>UINT32_MAX-2u) {process->last_error=8u;return XXEMUL_STATUS_OK;}
     emulator=builtin_rundll32 ? win_rundll32_create_guest(command, argc>1u ? argv[1] : NULL, startup_flags&1u ? startup_show : 1u, &status) :
                                xxemul_create_image_file(format,host,&status);
@@ -395,6 +388,7 @@ static xxemul_status win_start_guest_process(xxemul_windows *process, const uint
                             builtin_rundll32 && status==XXEMUL_STATUS_INVALID_ARGUMENT ? 87u : 193u;
         return XXEMUL_STATUS_OK;
     }
+    emulator->windows_analysis_profile=process->emulator->windows_analysis_profile;
     if(process->emulator->windows_native_dll_count){
         const char *selected[XXEMUL_WINDOWS_NATIVE_DLL_MAX_NAMES];size_t policy_index;
         for(policy_index=0u;policy_index<process->emulator->windows_native_dll_count;++policy_index)selected[policy_index]=process->emulator->windows_native_dlls[policy_index];
@@ -447,6 +441,10 @@ static xxemul_status win_start_guest_process(xxemul_windows *process, const uint
             }
         }
     }
+    if(!win_pipe_inherit_standard(process,child_process,!legacy && arg[4]!=0u,startup_handles,inherited_handles)) {
+        win_pipe_release_process(child_process);xxemul_destroy(emulator);return XXEMUL_STATUS_OK;
+    }
+    for(i=0u;i<3u;++i) child_process->standard_handles[i]=inherited_handles[i];
     xxemul_set_output_callback(emulator,win_child_output,process);
     child=&process->children[slot];memset(child,0,sizeof(*child));
     process->children_started=1u;

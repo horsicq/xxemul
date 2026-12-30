@@ -437,6 +437,16 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
         }
     }
 #endif
+#ifdef CX_NATIVE_WINDOWS
+    if (options->windows_analysis_configured) {
+        status = xxemul_set_windows_analysis_profile(machine->emulator, &options->windows_analysis);
+        if (status != XXEMUL_STATUS_OK) {
+            snprintf(error, error_size, "Cannot configure the Windows analysis profile. %s", xxemul_status_string(status));
+            guest_close(machine);
+            return NULL;
+        }
+    }
+#endif
 #if defined(CX_NATIVE_WINDOWS) && XXEMUL_ENABLE_WINDOWS
     status = options->windows_version ? xxemul_windows_set_version(machine->emulator, options->windows_version) : XXEMUL_STATUS_OK;
     if (status != XXEMUL_STATUS_OK) {
@@ -968,6 +978,11 @@ int guest_insert_disk(guest_machine *machine, unsigned drive, const char *path)
 #endif
 
 #ifdef CX_NATIVE_WINDOWS
+xxemul_status guest_windows_analysis_profile(guest_machine *guest, xxemul_windows_analysis_profile *profile)
+{
+    return xxemul_get_windows_analysis_profile(guest->emulator, profile);
+}
+
 xxemul_status guest_windows_ui_snapshot(guest_machine *guest, xxemul_windows_gui_object *objects,
                                         size_t capacity, size_t *count)
 {

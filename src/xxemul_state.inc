@@ -129,19 +129,19 @@
 #define XXEMUL_STATE_CLEAR_FIELD(field) memset(&target->field, 0, sizeof(target->field));
 #define XXEMUL_STATE_COPY_FIELD(field) memcpy(&target->field, &source->field, sizeof(target->field));
 
-static void xxemul_state_clear_host_fields(xxemul *target)
+void xxemul_state_clear_host_fields(xxemul *target)
 {
     XXEMUL_STATE_HOST_FIELDS(XXEMUL_STATE_CLEAR_FIELD)
 }
 
-static void xxemul_state_copy_host_fields(xxemul *target, const xxemul *source)
+void xxemul_state_copy_host_fields(xxemul *target, const xxemul *source)
 {
     XXEMUL_STATE_HOST_FIELDS(XXEMUL_STATE_COPY_FIELD)
 }
 
 /* Padding of the raw CORE blob: see XXEMUL_STATE_SCRUB_BEGIN. These are the
  * members assigned as whole structures from stack temporaries. */
-static void xxemul_state_scrub(xxemul *copy)
+void xxemul_state_scrub(xxemul *copy)
 {
     size_t index;
     xxemul_state_scrub_x86(&copy->x86);
@@ -204,6 +204,12 @@ enum {
     XXEMUL_STATE_BACKEND_ATARIST
 };
 
+void xxemul_state_normalize_x87(xxemul *emulator)
+{
+    xxemul_x87_check_env_layout(emulator);
+    emulator->x87_status = xxemul_x87_summarize(emulator->x87_status, emulator->x87_control);
+}
+
 static uint32_t xxemul_state_backend(const xxemul *emulator)
 {
     if (emulator->windows) return XXEMUL_STATE_BACKEND_WINDOWS;
@@ -236,7 +242,8 @@ static const char *xxemul_state_backend_name(uint32_t backend)
 /* Backends a state can hold. */
 static int xxemul_state_backend_supported(uint32_t backend)
 {
-    return backend == XXEMUL_STATE_BACKEND_NONE || (XXEMUL_ENABLE_ELF && backend == XXEMUL_STATE_BACKEND_LINUX);
+    return backend == XXEMUL_STATE_BACKEND_NONE || (XXEMUL_ENABLE_WINDOWS && backend == XXEMUL_STATE_BACKEND_WINDOWS) ||
+           (XXEMUL_ENABLE_ELF && backend == XXEMUL_STATE_BACKEND_LINUX);
 }
 
 static uint32_t xxemul_state_mode_family(uint32_t mode)
@@ -286,7 +293,7 @@ static int xxemul_state_page_stored(const uint8_t *page, size_t size)
 }
 
 /* A block of guest memory: a bitmap of its pages, then the ones that are not all zero. */
-static void xxemul_state_put_memory(xxemul_state_buffer *out, const uint8_t *data, size_t total)
+void xxemul_state_put_memory(xxemul_state_buffer *out, const uint8_t *data, size_t total)
 {
     const size_t page = XXEMUL_STATE_PAGE;
     size_t pages = total / page + (total % page != 0u);
@@ -308,7 +315,7 @@ static void xxemul_state_put_memory(xxemul_state_buffer *out, const uint8_t *dat
 }
 
 /* Checks a "RAM " payload against the region; with `target` also expands it. */
-static int xxemul_state_get_ram(const uint8_t *payload, size_t payload_size, size_t region_size, uint8_t *target)
+int xxemul_state_get_ram(const uint8_t *payload, size_t payload_size, size_t region_size, uint8_t *target)
 {
     xxemul_state_cursor cursor = {payload, payload_size, 0u, 0};
     const size_t page = XXEMUL_STATE_PAGE;
@@ -608,6 +615,13 @@ xxemul_status xxemul_save_state_ex(xxemul *emulator, const char *path, const voi
         xxemul_state_chunk_end(&out, chunk);
     }
 #endif
+#if XXEMUL_ENABLE_WINDOWS
+    if (status == XXEMUL_STATUS_OK && backend == XXEMUL_STATE_BACKEND_WINDOWS) {
+        chunk = xxemul_state_chunk_begin(&out, "WIN ");
+        status = xxemul_windows_state_save(emulator, &out, error, error_size);
+        xxemul_state_chunk_end(&out, chunk);
+    }
+#endif
     if (status == XXEMUL_STATUS_OK && extra_size) {
         chunk = xxemul_state_chunk_begin(&out, "XTRA");
         xxemul_state_put(&out, extra, extra_size);
@@ -648,7 +662,7 @@ xxemul_status xxemul_load_state_ex(xxemul *emulator, const char *path, xxemul_st
     uint8_t *file = NULL;
     size_t file_size = 0u;
     xxemul_state_cursor cursor;
-    xxemul_state_chunk core = {0}, ram = {0}, vga = {0}, ems = {0}, xms = {0}, dos = {0}, lnx = {0}, extra = {0};
+    xxemul_state_chunk core = {0}, ram = {0}, vga = {0}, ems = {0}, xms = {0}, dos = {0}, lnx = {0}, win = {0}, extra = {0};
     xxemul_status status;
     xxemul *shadow = NULL;
     xxemul_vga_planar *new_vga = NULL;
@@ -656,12 +670,14 @@ xxemul_status xxemul_load_state_ex(xxemul *emulator, const char *path, xxemul_st
     xxemul_dos_xms *new_xms = NULL;
     void *dos_prepared = NULL;
     void *linux_prepared = NULL;
+    void *windows_prepared = NULL;
     uint32_t live_backend;
     uint32_t version, header_size, arch, mode, cpu_id, backend, struct_size, pointer_size, layout;
     uint64_t region_address, region_size;
     int ended = 0;
     (void)dos_prepared;
     (void)linux_prepared;
+    (void)windows_prepared;
 
     if (error && error_size) error[0] = '\0';
     if (!emulator || !path || !path[0]) {
@@ -788,6 +804,7 @@ xxemul_status xxemul_load_state_ex(xxemul *emulator, const char *path, xxemul_st
         else if (!memcmp(tag, "XMS ", 4u)) slot = &xms;
         else if (!memcmp(tag, "DOSS", 4u)) slot = &dos;
         else if (!memcmp(tag, "LNX ", 4u)) slot = &lnx;
+        else if (!memcmp(tag, "WIN ", 4u)) slot = &win;
         else if (!memcmp(tag, "XTRA", 4u)) slot = &extra;
         else {
             xxemul_state_message(error, error_size, "The state file has an unknown '%.4s' section", (const char *)tag);
@@ -806,7 +823,8 @@ xxemul_status xxemul_load_state_ex(xxemul *emulator, const char *path, xxemul_st
     if (!core.present || core.size != struct_size || !ram.present ||
         !xxemul_state_get_ram(ram.data, ram.size, emulator->region_size, NULL) ||
         (vga.present && vga.size != xxemul_vga_planar_state_size()) ||
-        !lnx.present != (backend != XXEMUL_STATE_BACKEND_LINUX) || (lnx.present && dos.present)) {
+        !lnx.present != (backend != XXEMUL_STATE_BACKEND_LINUX) || !win.present != (backend != XXEMUL_STATE_BACKEND_WINDOWS) ||
+        ((lnx.present || win.present) && dos.present)) {
         xxemul_state_message(error, error_size, "The state file is malformed");
         goto done;
     }
@@ -820,8 +838,7 @@ xxemul_status xxemul_load_state_ex(xxemul *emulator, const char *path, xxemul_st
     }
     xxemul_state_avx_core(shadow, core.data, core.size);
     if (shadow->arch == XXEMUL_ARCH_X86) {
-        xxemul_x87_check_env_layout(shadow);
-        shadow->x87_status = xxemul_x87_summarize(shadow->x87_status, shadow->x87_control);
+        xxemul_state_normalize_x87(shadow);
     }
     if (shadow->in_step) {
         xxemul_state_message(error, error_size, "The state file is malformed");
@@ -876,6 +893,13 @@ xxemul_status xxemul_load_state_ex(xxemul *emulator, const char *path, xxemul_st
         if (status != XXEMUL_STATUS_OK) goto done;
     }
 #endif
+#if XXEMUL_ENABLE_WINDOWS
+    /* Last: nothing after it can fail, so a prepared process is always committed. */
+    if (win.present) {
+        status = xxemul_windows_state_prepare(emulator, win.data, win.size, &windows_prepared, error, error_size);
+        if (status != XXEMUL_STATUS_OK) goto done;
+    }
+#endif
 
     /* 4. Commit. Pointer fix-up: take the saved structure, then put back every
      * host-owned field of the live emulator (XXEMUL_STATE_HOST_FIELDS). */
@@ -922,9 +946,24 @@ xxemul_status xxemul_load_state_ex(xxemul *emulator, const char *path, xxemul_st
         linux_prepared = NULL;
     }
 #endif
+#if XXEMUL_ENABLE_WINDOWS
+    if (windows_prepared) {
+        xxemul_windows_state_commit(emulator, windows_prepared);
+        windows_prepared = NULL;
+    }
+#endif
     status = XXEMUL_STATUS_OK;
 
 done:
+#if XXEMUL_ENABLE_MSDOS
+    if (dos_prepared) xxemul_dos_files_state_discard(dos_prepared);
+#endif
+#if XXEMUL_ENABLE_ELF
+    if (linux_prepared) xxemul_linux_state_discard(linux_prepared);
+#endif
+#if XXEMUL_ENABLE_WINDOWS
+    if (windows_prepared) xxemul_windows_state_discard(windows_prepared);
+#endif
     xx_mem_free(new_vga);
     xxemul_state_free_ems(new_ems);
     xxemul_state_free_xms(new_xms);

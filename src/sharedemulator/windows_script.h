@@ -13,7 +13,7 @@ typedef enum cxe_windows_script_result {
 } cxe_windows_script_result;
 
 /* Evaluate init() to record WINDOWS actions before guest execution.
- * Terminal WINDOWS.run(callback[, timeoutMs]) keeps the script context alive.
+ * Terminal WINDOWS.run(callback[, inactivityMs[, totalMs]]) keeps the script context alive.
  * It calls callback(objects, exitCode) on the first snapshot, each observable
  * change, and guest exit. Each object has uuid, parentUuid, title, className,
  * lowercase role, visible, active, enabled, focused, defaultButton, controlId,
@@ -23,7 +23,9 @@ typedef enum cxe_windows_script_result {
  * WINDOWS.setCheckState(uuid, state) to set a stock button's check state,
  * WINDOWS.clickAt(x, y[, uuid]) to click a point in the active guest UI,
  * undefined to wait for change, or true to complete. Throw to fail. The
- * timeout measures inactivity between different guest UI snapshots.
+ * Inactivity measures time between different guest UI snapshots; zero disables
+ * that check. Total bounds the whole action, including guest waits. Omitting
+ * total preserves the legacy behavior by using the inactivity value for both.
  * WINDOWS.exportRegistry(guestDirectory) can request a Registry.ini export
  * once from a callback at guest exit 0. The export runs if it returns true. */
 cxe_windows_script *cxe_windows_script_open(const char *script_path, const char *script_options, char *error, size_t error_size);

@@ -23,7 +23,7 @@ static int win_memory_flat_access(xxemul_windows *p,uint64_t address,uint64_t si
     if(first==end){
         /* The usual case: one committed page, one allowed protection bit, no guard. The loop decides the rest. */
         const win_memory_page *m=&p->memory_pages[first];const uint32_t base_prot=m->protect&0xffu;
-        const uint32_t mask=access==1u?0x44u:access==8u&&p->memory_dep?0x60u:0x66u;
+        const uint32_t mask=access==1u?0xccu:access==8u&&p->memory_dep?0xe0u:0xeeu;
         if(m->state==0x1000u&&!(m->protect&0x100u)&&(base_prot&mask)&&!(base_prot&(base_prot-1u)))return 1;
     }
     for(i=first;i<=end;i++){
@@ -41,9 +41,9 @@ static int win_memory_flat_access(xxemul_windows *p,uint64_t address,uint64_t si
             p->emulator->fault_access=(uint8_t)access;
             return 0;
         }
-        if(access==1u)allowed=base_prot==4u||base_prot==0x40u;
-        else if(access==8u)allowed=base_prot==0x20u||base_prot==0x40u||(!p->memory_dep&&(base_prot==2u||base_prot==4u));
-        else allowed=base_prot==2u||base_prot==4u||base_prot==0x20u||base_prot==0x40u;
+        if(access==1u)allowed=base_prot==4u||base_prot==8u||base_prot==0x40u||base_prot==0x80u;
+        else if(access==8u)allowed=base_prot==0x20u||base_prot==0x40u||base_prot==0x80u||(!p->memory_dep&&(base_prot==2u||base_prot==4u||base_prot==8u));
+        else allowed=base_prot==2u||base_prot==4u||base_prot==8u||base_prot==0x20u||base_prot==0x40u||base_prot==0x80u;
         if(m->state!=0x1000u||!allowed){first_bad=base+(uint64_t)i*4096u;if(first_bad<address)first_bad=address;goto denied;}
     }
     return 1;

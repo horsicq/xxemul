@@ -10,8 +10,27 @@
 enum { WIN_RPC_UUID_TEXT_LENGTH = 37, WIN_OLE_GUID_TEXT_LENGTH = 39 };
 static const uint8_t win_uuid_order[16] = {3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15};
 
-static int win_uuid_generate(uint8_t uuid[16])
+static uint64_t win_uuid_splitmix64(uint64_t *state)
 {
+    uint64_t value;
+    *state += UINT64_C(0x9e3779b97f4a7c15);
+    value = *state;
+    value = (value ^ (value >> 30u)) * UINT64_C(0xbf58476d1ce4e5b9);
+    value = (value ^ (value >> 27u)) * UINT64_C(0x94d049bb133111eb);
+    return value ^ (value >> 31u);
+}
+
+static int win_uuid_generate(xxemul_windows *process, uint8_t uuid[16])
+{
+    if (process->analysis_profile.deterministic) {
+        uint64_t first = win_uuid_splitmix64(&process->analysis_uuid_state);
+        uint64_t second = win_uuid_splitmix64(&process->analysis_uuid_state);
+        for (unsigned i = 0u; i < 8u; ++i) {
+            uuid[i] = (uint8_t)(first >> (i * 8u));
+            uuid[i + 8u] = (uint8_t)(second >> (i * 8u));
+        }
+        ++process->analysis_uuid_cursor;
+    } else {
 #if defined(_WIN32)
     if (BCryptGenRandom(NULL, uuid, 16u, BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) return 0;
 #else
@@ -21,6 +40,7 @@ static int win_uuid_generate(uint8_t uuid[16])
     fclose(source);
     if (read != 16u) return 0;
 #endif
+    }
     uuid[7] = (uint8_t)((uuid[7] & 0x0fu) | 0x40u);
     uuid[8] = (uint8_t)((uuid[8] & 0x3fu) | 0x80u);
     return 1;
@@ -260,7 +280,7 @@ static int win_uuid_api(xxemul_windows *process, const char *name, const uint64_
         uint8_t uuid[16];
         *status = XXEMUL_STATUS_OK;
         if (!args[0]) *result = 87u;
-        else if (!win_uuid_generate(uuid)) *result = 1739u; /* RPC_S_UUID_NO_ADDRESS */
+        else if (!win_uuid_generate(process, uuid)) *result = 1739u; /* RPC_S_UUID_NO_ADDRESS */
         else if (!win_write(process, args[0], uuid, sizeof(uuid))) *status = XXEMUL_STATUS_ADDRESS_FAULT;
     } else if (win_equal(name, "UuidToStringW")) *status = win_uuid_string(process, args[0], args[1], result);
     else if (win_equal(name, "RpcStringFreeW")) *status = win_rpc_string_free(process, args[0], result);

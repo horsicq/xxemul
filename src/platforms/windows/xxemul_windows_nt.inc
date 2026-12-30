@@ -237,10 +237,9 @@ static uint32_t win_nt_mapped_path(xxemul_windows *process, uint64_t address, ch
     size_t index;
     const char *path = NULL;
     for (index = 0u; index < WIN_MAX_HANDLES; ++index) {
-        const win_handle *mapping = &process->handles[index];
-        if (mapping->kind != WIN_HANDLE_MAPPING || !mapping->view_address || address < mapping->view_address ||
-            address - mapping->view_address >= mapping->view_size) continue;
-        path = mapping->file_path;
+        const win_mapped_view *view = &process->mapping_views[index];
+        if (!view->active || address < view->address || address - view->address >= view->size) continue;
+        path = view->mapping->file_path;
         break;
     }
     if (!path) {

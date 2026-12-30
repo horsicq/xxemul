@@ -2,6 +2,7 @@
 
 #include "xxemul_internal.h"
 #include "platforms/win16/xxemul_win16.h"
+#include <xxfclib/algo/sha/xx_sha.h>
 
 #if XXEMUL_ENABLE_M680X
 #include <cdisasm/cdisasm_m680x.h>
@@ -370,6 +371,17 @@ static xxemul *create_image_from_source(xxemul_image_format format, const void *
         default: *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE; emulator = NULL; break;
     }
     xx_io_close(io);
+#if XXEMUL_ENABLE_WINDOWS
+    if (emulator && (format == XXEMUL_IMAGE_PE32 || format == XXEMUL_IMAGE_PE64)) {
+        if (!xx_sha256_memory(image, image_size, emulator->original_image_sha256)) {
+            xxemul_destroy(emulator);
+            *status = XXEMUL_STATUS_OUT_OF_MEMORY;
+            return NULL;
+        }
+        emulator->original_image_size = image_size;
+        emulator->original_image_hash_valid = 1u;
+    }
+#endif
     return emulator;
 }
 

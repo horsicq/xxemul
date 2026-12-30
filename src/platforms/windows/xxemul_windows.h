@@ -81,6 +81,8 @@ int xxemul_windows_try_arm_exception(xxemul_windows *process, const xxemul_arm_s
 uint64_t xxemul_windows_segment_base(const xxemul_windows *process, uint8_t segment_index);
 uint64_t xxemul_windows_teb_address(const xxemul_windows *process);
 uint32_t xxemul_windows_exit_code(const xxemul_windows *process);
+/* Internal debugger/test access to a live child referenced by a process handle. */
+xxemul *xxemul_windows_child_emulator(xxemul_windows *process, uint64_t handle);
 void xxemul_windows_device_enable(xxemul_windows *process);
 xxemul_status xxemul_windows_device_frame(xxemul_windows *process, xxemul_devices *devices);
 xxemul_status xxemul_windows_device_event(xxemul_windows *process, const xxemul_input_event *event);
@@ -97,6 +99,8 @@ xxemul_status xxemul_windows_object_destroy(xxemul_windows *process, const char 
 /* Guest access policy; debugger/loader reads remain privileged. access is
  * Windows AV parameter 0(read),1(write),8(execute). */
 int xxemul_windows_memory_access(xxemul_windows *, uint64_t, uint64_t, unsigned, int);
+/* Publish completed writes through shared, non-copy-on-write mapped views. */
+void xxemul_windows_mapping_write(xxemul_windows *, uint64_t address, const void *buffer, size_t size);
 /* Copies to or from committed memory outside the flat region; 0 when not ours. */
 int xxemul_windows_sparse_copy(xxemul_windows *, uint64_t address, void *buffer, size_t size, int write);
 

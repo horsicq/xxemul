@@ -60,8 +60,16 @@ static int win_filetime_to_calendar(uint64_t ticks, uint8_t bytes[16])
     return 1;
 }
 
-static int win_current_filetime(uint64_t *ticks)
+static int win_current_filetime(xxemul_windows *process, uint64_t *ticks)
 {
+    if (process->analysis_profile.deterministic) {
+        const int64_t epoch_delta = INT64_C(11644473600);
+        const uint64_t base = (uint64_t)(process->analysis_profile.epoch_unix + epoch_delta) * UINT64_C(10000000);
+        const uint64_t elapsed = process->tick_clock / 1000u * UINT64_C(10000); /* One millisecond per 1000 instructions. */
+        if (elapsed > UINT64_MAX - base) return 0;
+        *ticks = base + elapsed;
+        return 1;
+    }
 #if defined(_WIN32)
     FILETIME now;
     GetSystemTimeAsFileTime(&now);

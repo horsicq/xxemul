@@ -745,6 +745,23 @@ XXEMUL_API xxemul_status xxemul_set_windows_activation_context(xxemul *emulator,
  * a diagnostic for every fallback. Enable before xxemul_start_process(). */
 XXEMUL_API xxemul_status xxemul_set_windows_api_set_compatibility(xxemul *emulator, int enabled);
 
+/** Guest-observable analysis values. The default profile is non-deterministic:
+ * wall-clock/calendar calls and UUID generation use the host. Deterministic
+ * mode derives FILETIME/SYSTEMTIME from epoch_unix plus the instruction clock,
+ * applies a fixed timezone bias to local time, and generates UUIDs from
+ * uuid_seed. Account names remain modeled values in both profiles. */
+typedef struct xxemul_windows_analysis_profile {
+    int deterministic;
+    int64_t epoch_unix;             /* Seconds since 1970-01-01 UTC. */
+    int32_t timezone_bias_minutes;  /* UTC = local + bias; zero selects UTC. */
+    uint64_t uuid_seed;
+} xxemul_windows_analysis_profile;
+XXEMUL_API void xxemul_windows_analysis_profile_default(xxemul_windows_analysis_profile *profile);
+/** Select before xxemul_start_process(). Child processes inherit the profile;
+ * each process has its own generator cursor. */
+XXEMUL_API xxemul_status xxemul_set_windows_analysis_profile(xxemul *emulator, const xxemul_windows_analysis_profile *profile);
+XXEMUL_API xxemul_status xxemul_get_windows_analysis_profile(const xxemul *emulator, xxemul_windows_analysis_profile *profile);
+
 /** Opt-in copy-on-write storage for a Windows process tree. The initial
  * snapshot and every guest mutation are confined to a private temporary
  * directory. Budgets include the initial files and bytes; zero selects the
