@@ -1,0 +1,91 @@
+/* The command-line parser retained UTF-8 before converting the narrow
+   vector to the guest code page. Build the wide vector from those originals. */
+static int win_crt_wide_startup(xxemul_windows *p)
+{
+    uint8_t width = win_word_size(p->emulator);
+    if (!p->crt_wargv) {
+        size_t vectors = (p->argc + 1u + WIN_ENV_MAX_ENTRIES + 1u) * width;
+        uint64_t address = win_heap_alloc(p, vectors + 2u * p->startup_arguments_used);
+        if (!address) return 0;
+        win_allocation *storage = win_find_allocation(p, address);
+        const char *argument = p->startup_arguments;
+        uint64_t cursor = address + vectors;
+        for (size_t i = 0u; i < p->argc; ++i) {
+            size_t units = win_path_to_utf16(argument, NULL, 0u);
+            if (units == SIZE_MAX || !win_write_path(p, cursor, argument, units + 1u, 1) ||
+                !win_store(p, address + i * width, width, cursor)) {
+                win_allocation_release(p, storage);
+                return 0;
+            }
+            cursor += 2u * (units + 1u);
+            argument += strlen(argument) + 1u;
+        }
+        if (!win_store(p, address + p->argc * width, width, 0u)) {
+            win_allocation_release(p, storage);
+            return 0;
+        }
+        storage->heap_owner = UINT64_MAX;
+        p->crt_wargv = address;
+        p->crt_wenvp = address + (p->argc + 1u) * width;
+    }
+    size_t index = 0u;
+    uint64_t cursor = p->runtime_base + 0x7c00u;
+    for (size_t offset = 0u; offset + 1u < p->environment_size && p->environment_data[offset];) {
+        const char *entry = p->environment_data + offset;
+        if (index >= WIN_ENV_MAX_ENTRIES || !win_store(p, p->crt_wenvp + index * width, width, cursor)) return 0;
+        cursor += (win_path_to_utf16(entry, NULL, 0u) + 1u) * 2u;
+        offset += strlen(entry) + 1u;
+        ++index;
+    }
+    return win_store(p, p->crt_wenvp + index * width, width, 0u);
+}
+
+static xxemul_status win_crt_dup_fd(xxemul_windows *p, uint32_t fd, uint64_t *result)
+{
+    uint64_t source = win_crt_handle(p, fd);
+    *result = UINT32_MAX;
+    if (!source) return win_crt_errno(p, 9u);
+    size_t dest;
+    for (dest = 3u; dest < WIN_MAX_CRT_FDS && p->crt_fd_handles[dest]; ++dest) {}
+    if (dest == WIN_MAX_CRT_FDS) return win_crt_errno(p, 24u);
+    uint64_t handle = win_duplicate_handle(p, source, 1);
+    if (!handle) return win_crt_errno(p, 24u);
+    p->crt_fd_handles[dest] = handle;
+    win_crt_fd_mode(p, dest, p->crt_file_state[fd].binary ? WIN_CRT_O_BINARY : WIN_CRT_O_TEXT, p->crt_file_state[fd].append);
+    *result = dest;
+    return XXEMUL_STATUS_OK;
+}
+
+static xxemul_status win_crt_fdopen(xxemul_windows *p, uint32_t fd, uint64_t mode_ptr, uint64_t *result)
+{
+    char mode[64];
+    if (!win_crt_handle(p, fd) || fd >= p->crt_max_stdio) return win_crt_errno(p, 9u);
+    if (!mode_ptr || win_guest_path_text(p, mode_ptr, mode, sizeof(mode), 0) != WIN_PATH_OK) return win_crt_errno(p, 22u);
+    const char *first = mode + strspn(mode, " ");
+    if (!*first || !strchr("rwa", *first)) return win_crt_errno(p, 22u);
+    /* An attached stream uses the existing descriptor and open file
+       position. In particular, "w" here must not truncate the file. */
+    uint64_t stream = win_crt_iob(p, fd);
+    uint8_t empty[20] = {0};
+    if (!win_write(p, stream, empty, 2u * win_word_size(p->emulator) + 4u)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    *result = stream;
+    return XXEMUL_STATUS_OK;
+}
+
+static xxemul_status win_crt_fatal_error(xxemul_windows *p, const uint64_t *a, int assertion)
+{
+    char message[768];
+    if (assertion) {
+        char expression[320] = {0}, file[320] = {0};
+        (void)win_guest_path_text(p, a[0], expression, sizeof(expression), 0);
+        (void)win_guest_path_text(p, a[1], file, sizeof(file), 0);
+        snprintf(message, sizeof(message), "Assertion failed: %s, file %s, line %u\n", expression, file, (unsigned)a[2]);
+    } else snprintf(message, sizeof(message), "Runtime error R60%02u\n", (unsigned)a[0]);
+    size_t length = strlen(message);
+    if (!xxemul_emit_output(p->emulator, 2, message, length)) {
+        if (p->emulator->output_callback) {
+            for (size_t i = 0u; i < length; ++i) p->emulator->output_callback(p->emulator->output_context, (uint8_t)message[i]);
+        } else (void)fwrite(message, 1u, length, stderr);
+    }
+    return win_onexit_halt(p, assertion ? 3u : 255u);
+}
