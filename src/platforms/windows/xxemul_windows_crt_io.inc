@@ -1,0 +1,244 @@
+/* Text translation is a property of the CRT descriptor. Win32 handle calls
+ * keep seeing the bytes in the file. */
+#define WIN_CRT_O_TEXT 0x4000u
+#define WIN_CRT_O_BINARY 0x8000u
+
+static uint64_t win_crt_fmode_address(const xxemul_windows *process)
+{
+    return process->runtime_base + WIN_CRT_DATA_OFFSET + 28u;
+}
+
+static int win_crt_console_channel(xxemul_windows *process, size_t fd)
+{
+    const uint64_t handle = win_crt_handle(process, fd);
+    return handle == 0x11u ? 1 : handle == 0x12u ? 2 : 0;
+}
+
+static void win_crt_fd_mode(xxemul_windows *process, size_t fd, uint32_t mode, int append)
+{
+    uint64_t default_mode = WIN_CRT_O_TEXT;
+    if (!mode) (void)win_load(process, win_crt_fmode_address(process), 4u, &default_mode);
+    free(process->crt_file_state[fd].scan_input);
+    process->crt_file_state[fd] = (win_crt_file_state){
+        .binary = (uint8_t)((mode ? mode : default_mode) == WIN_CRT_O_BINARY), .append = (uint8_t)append
+    };
+    process->crt_fd_eof[fd] = 0u;
+    process->crt_fd_pushback[fd] = 0u;
+}
+
+static int win_crt_stdin_pipe(xxemul_windows *process)
+{
+    const uint8_t mode = process->emulator->console_mode;
+    /* A frontend can end either a console session or redirected input. */
+    if (mode != XXEMUL_CONSOLE_ENDED) process->crt_stdin_redirected = mode == XXEMUL_CONSOLE_LIVE;
+    return process->crt_stdin_redirected;
+}
+
+static xxemul_status win_crt_input_raw(xxemul_windows *process, size_t fd, uint8_t *bytes, size_t size, size_t *count)
+{
+    xxemul *emulator = process->emulator;
+    const int binary = process->crt_file_state[fd].binary;
+    *count = 0u;
+    if (!size) return XXEMUL_STATUS_OK;
+
+    if (win_crt_stdin_pipe(process) && !emulator->console_size) {
+        const size_t capacity = sizeof(emulator->key_queue) / sizeof(emulator->key_queue[0]);
+        emulator->console_used = 1u;
+        /* Redirected input contains file bytes. The line editor would consume
+         * control characters and change the byte offsets of CRLF pairs. A
+         * line end arrives as Enter, with or without its line feed: deliver
+         * the pair at once, since the next key may never come. */
+        while (*count < size) {
+            if (process->crt_stdin_line == 1u) {
+                bytes[(*count)++] = '\n';
+                process->crt_stdin_line = 2u;
+                continue;
+            }
+            if (!emulator->key_count) break;
+            uint8_t key = (uint8_t)emulator->key_queue[emulator->key_head];
+            emulator->key_head = (uint8_t)((emulator->key_head + 1u) % capacity);
+            --emulator->key_count;
+            const int paired = key == '\n' && process->crt_stdin_line == 2u;
+            if (!key) continue;
+            process->crt_stdin_line = key == '\r';
+            if (!paired) bytes[(*count)++] = key;
+        }
+        return *count || emulator->console_mode == XXEMUL_CONSOLE_ENDED ? XXEMUL_STATUS_OK : XXEMUL_STATUS_INPUT_REQUIRED;
+    }
+
+    const int raw = !(process->console_input_mode & 2u);
+    const int echo = (process->console_input_mode & 4u) &&
+                     (emulator->console_mode == XXEMUL_CONSOLE_DEFAULT || xxemul_console_interactive(emulator));
+    const int first = !emulator->console_taken;
+    xxemul_status status = xxemul_console_read(emulator, bytes, size, binary ? "\r\n" : "\n", raw,
+                                               echo ? win_console_echo_line : NULL, process, count);
+    if (status == XXEMUL_STATUS_OK && !binary && first && *count && bytes[0] == 26u) {
+        emulator->console_ready = 0u;
+        emulator->console_size = emulator->console_taken = 0u;
+        *count = 0u;
+    }
+    return status;
+}
+
+static xxemul_status win_crt_read_raw(xxemul_windows *process, size_t fd, xx_io_device *opened,
+                                    uint8_t *bytes, size_t size, size_t *count)
+{
+    if (!size) {
+        *count = 0u;
+        return XXEMUL_STATUS_OK;
+    }
+    if (!opened) return win_crt_input_raw(process, fd, bytes, size, count);
+    const int64_t got = xx_io_read(opened, bytes, size);
+    *count = got > 0 ? (size_t)got : 0u;
+    return got < 0 ? XXEMUL_STATUS_IO_ERROR : XXEMUL_STATUS_OK;
+}
+
+static xxemul_status win_crt_lowio_read(xxemul_windows *process, size_t fd, xx_io_device *opened,
+                                      uint8_t *bytes, size_t size, size_t *count)
+{
+    win_crt_file_state *file = &process->crt_file_state[fd];
+    *count = 0u;
+    if (!size || file->dos_eof) return XXEMUL_STATUS_OK;
+    if (opened) {
+        const win_handle *entry = win_handle_at(process, win_crt_handle(process, fd));
+        if (entry && entry->file_path[0] && !(entry->file_access & 0x80000001u)) return XXEMUL_STATUS_IO_ERROR;
+    }
+    if (!opened && win_crt_handle(process, fd) != 0x10u) return XXEMUL_STATUS_IO_ERROR;
+    if (!opened && !win_crt_stdin_pipe(process)) return win_crt_input_raw(process, fd, bytes, size, count);
+
+    size_t prefix = 0u, got = 0u;
+    if (file->lookahead) {
+        bytes[prefix++] = (uint8_t)(file->lookahead - 1u);
+        file->lookahead = 0u;
+    }
+    xxemul_status status = win_crt_read_raw(process, fd, opened, bytes + prefix, size - prefix, &got);
+    if (status != XXEMUL_STATUS_OK && !prefix) return status;
+    got += prefix;
+    if (file->binary) {
+        *count = got;
+        return XXEMUL_STATUS_OK;
+    }
+
+    file->buffer_starts_lf = got && bytes[0] == '\n';
+    for (size_t i = 0u; i < got; ++i) {
+        const uint8_t ch = bytes[i];
+        if (ch == 26u) {
+            file->dos_eof = 1u;
+            break;
+        }
+        if (ch != '\r') {
+            bytes[(*count)++] = ch;
+        } else if (i + 1u < got) {
+            if (bytes[i + 1u] == '\n') bytes[(*count)++] = bytes[++i];
+            else bytes[(*count)++] = ch;
+        } else {
+            uint8_t peek;
+            size_t peeked;
+            status = win_crt_read_raw(process, fd, opened, &peek, 1u, &peeked);
+            if (status == XXEMUL_STATUS_INPUT_REQUIRED) {
+                file->lookahead = (uint16_t)ch + 1u;
+                return *count ? XXEMUL_STATUS_OK : status;
+            }
+            if (!peeked) bytes[(*count)++] = ch;
+            else if (peek == '\n' && (!opened || !*count)) bytes[(*count)++] = peek;
+            else {
+                /* If the buffer already contains text, a seekable read leaves
+                 * a newline straddling this boundary for the next read. */
+                if (opened) {
+                    if (xx_io_seek64(opened, -1, SEEK_CUR) != 0) return XXEMUL_STATUS_IO_ERROR;
+                } else file->lookahead = (uint16_t)peek + 1u;
+                if (peek != '\n') bytes[(*count)++] = ch;
+            }
+        }
+    }
+    return XXEMUL_STATUS_OK;
+}
+
+static int64_t win_crt_write_file(xxemul_windows *process, size_t fd, const uint8_t *bytes, size_t size)
+{
+    const uint64_t handle = win_crt_handle(process, fd);
+    win_handle *entry = win_handle_at(process, handle);
+    xx_io_device *opened = win_handle_io(process, handle);
+    const win_crt_file_state *file = &process->crt_file_state[fd];
+    if (opened && !size) return 0;
+    if (!opened || (file->append && !(entry->flags & WIN_FILE_NULL_DEVICE) && xx_io_seek64(opened, 0, SEEK_END) != 0)) return -1;
+
+    if (file->binary) return win_scratch_io_write(process, opened, entry->file_path, bytes, size);
+    size_t written = 0u;
+    uint8_t chunk[4096];
+    while (written < size) {
+        size_t used = 0u, next = written;
+        while (next < size && used < sizeof(chunk) - 1u) {
+            if (bytes[next] == '\n') chunk[used++] = '\r';
+            chunk[used++] = bytes[next++];
+        }
+        const int64_t count = win_scratch_io_write(process, opened, entry->file_path, chunk, used);
+        if (count < 0) return written ? (int64_t)written : -1;
+        if ((size_t)count != used) {
+            size_t offset = 0u;
+            while (written < next && offset < (size_t)count) {
+                offset += bytes[written] == '\n' ? 2u : 1u;
+                if (offset > (size_t)count) break;
+                ++written;
+            }
+            break;
+        }
+        written = next;
+    }
+    return (int64_t)written;
+}
+
+static int64_t win_crt_stream_position(const xxemul_windows *process, size_t fd, xx_io_device *opened)
+{
+    const win_crt_file_state *file = &process->crt_file_state[fd];
+    int64_t position = xx_io_tell(opened);
+    if (position < 0) return position;
+    if (file->next < file->count) {
+        int64_t span = file->count;
+        int64_t consumed = file->next;
+        if (!file->binary) {
+            for (size_t i = 0u; i < file->next; ++i) consumed += file->input[i] == '\n';
+            if (position == xx_io_size(opened)) {
+                /* At physical EOF MSVC counts each buffered LF as a CRLF,
+                 * including a bare LF and the omitted DOS EOF byte. */
+                for (size_t i = 0u; i < file->count; ++i) span += file->input[i] == '\n';
+                span += file->buffer_ctrl_z;
+            } else span = WIN_CRT_READ_BUFFER + file->buffer_starts_lf;
+        }
+        position += consumed - span;
+    }
+    for (size_t i = file->scan_begin; i < file->scan_end; ++i)
+        position -= !file->binary && file->scan_input[i] == '\n' ? 2 : 1;
+    if (process->crt_fd_pushback[fd]) position -= !file->binary && process->crt_fd_pushback[fd] == '\n' + 1u ? 2 : 1;
+    return position < 0 ? 0 : position;
+}
+
+static void win_crt_reposition(xxemul_windows *process, size_t fd)
+{
+    win_crt_file_state *file = &process->crt_file_state[fd];
+    file->next = file->count = file->lookahead = 0u;
+    file->dos_eof = 0u;
+    file->scan_ip = 0u;
+    file->scan_begin = file->scan_end = 0u;
+    process->crt_fd_eof[fd] = 0u;
+    process->crt_fd_pushback[fd] = 0u;
+}
+
+static int win_crt_trim_dos_eof(xxemul_windows *process, size_t fd, uint32_t access)
+{
+    if (access != 0xc0000000u || process->crt_file_state[fd].binary) return 1;
+    const uint64_t handle = win_crt_handle(process, fd);
+    xx_io_device *opened = win_handle_io(process, handle);
+    if (!opened || (win_handle_at(process, handle)->flags & WIN_FILE_NULL_DEVICE)) return 1;
+    const int64_t size = xx_io_size(opened);
+    if (size <= 0) return size == 0;
+    uint8_t last;
+    if (xx_io_seek64(opened, size - 1, SEEK_SET) != 0 || xx_io_read(opened, &last, 1u) != 1) return 0;
+    if (last == 26u) {
+        const char *path = win_handle_at(process, handle)->file_path;
+        const uint64_t before = win_scratch_footprint(process, path);
+        if (!win_scratch_resize_allowed(process, opened, size - 1) || xx_io_resize(opened, size - 1) != 0 ||
+            !win_scratch_record_change(process, path, XXEMUL_WINDOWS_SCRATCH_WRITE, NULL, before)) return 0;
+    }
+    return xx_io_seek64(opened, 0, SEEK_SET) == 0;
+}
