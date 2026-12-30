@@ -429,7 +429,7 @@ static int netbsd_file_ready(xxemul_linux_process *process, int fd, int writing)
     if (BSD_LOCAL_FILE(file)) return (bsd_local_ready(process, file) & (writing ? 4u : 1u)) != 0;
     if (file->kind >= TUX_EVENTFD) return (tux_device_ready(process, file) & (writing ? 4u : 1u)) != 0;
     if (file->kind == BSD_KQUEUE) return !writing && freebsd_kq_ready(process, process->fd_table[fd]);
-    if (file->pipe > 1) return bsd_pipe_ready(process, file, writing, &data);
+    if (file->pipe > 1) return bsd_pipe_ready(process, file, writing, &data) && (file->peer != TUX_FIFO_NEW || data);
     if (file->pipe && !writing && file->refs <= 1) return 1; /* the end of it */
     if (file->net_sock < 0 && file->comm_port < 0 && !file->pipe) return 1;
     memset(&event, 0, sizeof(event));
@@ -512,7 +512,7 @@ static uint64_t netbsd_poll(xxemul_linux_process *process, uint64_t list, uint64
                 if ((events & 0x41u) && netbsd_file_ready(process, fd, 0)) found |= events & 0x41u; /* IN, RDNORM */
                 if ((events & 4u) && netbsd_file_ready(process, fd, 1)) found |= 4u;                /* OUT */
                 if (file != NULL && BSD_LOCAL_FILE(file)) found |= bsd_local_ready(process, file) & (0x18u | (events & 0x2000u));
-                if (file != NULL && (file->pipe > 1 ? file->peer < 0 : file->pipe && file->refs <= 1)) found |= 0x10u; /* HUP */
+                if (file != NULL && (file->pipe > 1 ? file->peer == -1 : file->pipe && file->refs <= 1)) found |= 0x10u; /* HUP */
             }
         }
         if (!linux_guest_store(process, at + 6u, 2u, found)) return linux_error(LINUX_EFAULT);

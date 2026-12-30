@@ -35,7 +35,7 @@ static uint64_t mips_fp_integer(xxemul *e, double x, int wide, unsigned mode)
 {
     const double limit = wide ? 9223372036854775808.0 : 2147483648.0;
     double rounded;
-    const double fraction = modf(x, &rounded);
+    const double fraction = xxemul_fp_split(x, &rounded);
     if (fraction != 0.0 && fraction == fraction) {
         const double magnitude = fabs(fraction);
         /* Values with a fractional part always fit in int64_t. */

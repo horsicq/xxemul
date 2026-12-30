@@ -121,11 +121,11 @@ static int win_tls_thread_create(xxemul_windows *process, win_thread_context *th
         }
         if (!tls->present && !tls->data_size) continue;
         index = tls->index;
-        if (index >= WIN_STATIC_TLS_SLOTS || (seen & (UINT32_C(1) << index))) {
+        if (index >= WIN_STATIC_TLS_SLOTS || (seen & (UINT64_C(1) << index))) {
             process->last_error = 193u;
             goto failed;
         }
-        seen |= UINT32_C(1) << index;
+        seen |= UINT64_C(1) << index;
         if (!win_tls_allocate_block(process, tls, &allocations[index], &data)) goto failed;
         if (!win_store(process, vector + index * width, width, data)) {
             process->last_error = 193u;

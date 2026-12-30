@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
 #include "xxfclib/xml/xx_xml.h"
+#include "xxemul_dotnet_xml_names.inc"
 
 /* A document holds its root, and each element holds its first child in
  * source. The target field links siblings. Both are traced by the BCL heap.
@@ -35,6 +36,11 @@ static int xml_references(const char *data, size_t start, size_t end, int linq, 
     return 1;
 }
 
+static const char *xml_skip_space(const char *p)
+{
+    return p + strspn(p, " \t\r\n");
+}
+
 /* The cursor exposes the entire processing instruction between <? and ?>.
  * Only the initial lowercase xml target can introduce a declaration. */
 static int xml_instruction(const char *text, size_t offset)
@@ -42,12 +48,8 @@ static int xml_instruction(const char *text, size_t offset)
     const char *space = " \t\r\n";
     size_t i = 0;
     int stage = 0, invalid_version = 0;
-    for (; text[i] && !strchr(space, text[i]); ++i) {
-        unsigned char c = (unsigned char)text[i];
-        if (c >= 128 || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_') continue;
-        if (!i || !((c >= '0' && c <= '9') || c == '-' || c == '.')) return 0;
-    }
-    if (!i) return 0;
+    i = strcspn(text, space);
+    if (!xml_ncname(text, i)) return 0;
     if (i != 3 || (text[0] != 'x' && text[0] != 'X') || (text[1] != 'm' && text[1] != 'M') ||
         (text[2] != 'l' && text[2] != 'L')) return 1;
     if (offset || memcmp(text, "xml", 3)) return 0;
@@ -95,8 +97,8 @@ static int xml_instruction(const char *text, size_t offset)
 static size_t xml_dom_reference(uint32_t code, bool attribute, char bytes[6])
 {
     if (code > INT32_MAX) return 0;
-    /* Attributes are only used to recognize xml:space. An embedded NUL
-     * must not truncate an invalid value to a recognized prefix. */
+    /* An embedded NUL must not truncate a namespace or xml:space value
+     * to a recognized prefix. */
     if (!code && attribute) return utf8_write(bytes, 0xfffd);
     if (code <= 0x10ffff) return utf8_write(bytes, code);
     code -= 0x10000u;
@@ -104,29 +106,146 @@ static size_t xml_dom_reference(uint32_t code, bool attribute, char bytes[6])
     return n + utf8_write(bytes + n, 0xdc00u + (code & 1023u));
 }
 
+/* Prefix declarations apply to the entire start tag and its descendants.
+ * Keep copies only for the open scopes, since the cursor owns its strings. */
+typedef struct xml_binding {
+    struct xml_binding *previous;
+    size_t size, length;
+    char prefix[]; /* followed by the NUL-terminated URI */
+} xml_binding;
+
+typedef struct xml_frame {
+    bcl_object *parent, *last;
+    xml_binding *saved;
+    int preserve;
+} xml_frame;
+
+static void xml_restore(xxemul_dotnet_bcl_host *h, xml_binding **bindings, xml_binding *saved)
+{
+    while (*bindings != saved) {
+        xml_binding *binding = *bindings;
+        *bindings = binding->previous;
+        host_free(h, binding, binding->size);
+    }
+}
+
+static const char xml_uri[] = "http://www.w3.org/XML/1998/namespace";
+static const char xmlns_uri[] = "http://www.w3.org/2000/xmlns/";
+
+static const char *xml_namespace(const xml_binding *binding, const char *name)
+{
+    const char *colon = strchr(name, ':');
+    size_t length;
+    if (!colon) return "";
+    length = (size_t)(colon - name);
+    if (length == 3 && !memcmp(name, "xml", 3)) return xml_uri;
+    if (length == 5 && !memcmp(name, "xmlns", 5)) return xmlns_uri;
+    for (; binding; binding = binding->previous)
+        if (binding->length == length && !memcmp(binding->prefix, name, length)) return binding->prefix + length;
+    return NULL;
+}
+
+typedef struct xml_expanded {
+    const char *local, *uri;
+} xml_expanded;
+
+static int xml_compare_attributes(const void *a, const void *b)
+{
+    const xml_expanded *x = a, *y = b;
+    int order = strcmp(x->local, y->local);
+    return order ? order : strcmp(x->uri, y->uri);
+}
+
+static xxemul_status xml_namespaces(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, const xx_xml *cursor,
+                                    int linq, xml_binding **bindings, bcl_object *scratch)
+{
+    size_t i;
+    xml_expanded *names;
+    xxemul_status status;
+    if (!xml_qname(cursor->name, strlen(cursor->name))) return xml_invalid(vm);
+    for (i = 0; i < cursor->attribute_count; ++i) {
+        const char *name = cursor->attributes[i].name, *uri = cursor->attributes[i].value, *prefix;
+        xml_binding *binding;
+        size_t length, size;
+        if (!xml_qname(name, strlen(name))) return xml_invalid(vm);
+        if (!strcmp(name, "xmlns")) prefix = "";
+        else if (!strncmp(name, "xmlns:", 6)) prefix = name + 6;
+        else continue;
+        if (!strcmp(prefix, "xmlns") || !strcmp(uri, xmlns_uri) || (*prefix && !*uri)) return xml_invalid(vm);
+        if (!strcmp(prefix, "xml")) {
+            if (strcmp(uri, xml_uri)) return xml_invalid(vm);
+            continue;
+        }
+        /* Only the legacy XmlDocument reader permits another binding
+         * for the xml URI. Default namespaces never qualify attributes. */
+        if (linq && !strcmp(uri, xml_uri)) return xml_invalid(vm);
+        if (!*prefix) continue;
+        length = strlen(prefix);
+        size = sizeof(*binding) + length + strlen(uri) + 1;
+        binding = host_alloc(h, size);
+        if (!binding) return XXEMUL_STATUS_LIMIT_REACHED;
+        binding->size = size;
+        binding->length = length;
+        memcpy(binding->prefix, prefix, length);
+        memcpy(binding->prefix + length, uri, size - sizeof(*binding) - length);
+        binding->previous = *bindings;
+        *bindings = binding;
+    }
+    if (!xml_namespace(*bindings, cursor->name)) return xml_invalid(vm);
+    status = buffer_reserve(h, scratch, cursor->attribute_count * sizeof(*names));
+    if (status != XXEMUL_STATUS_OK) return status;
+    names = (xml_expanded *)scratch->bytes;
+    for (i = 0; i < cursor->attribute_count; ++i) {
+        const char *name = cursor->attributes[i].name, *colon = strchr(name, ':');
+        names[i].local = colon ? colon + 1 : name;
+        names[i].uri = xml_namespace(*bindings, name);
+        if (!names[i].uri) return xml_invalid(vm);
+    }
+    if (cursor->attribute_count > 1) qsort(names, cursor->attribute_count, sizeof(*names), xml_compare_attributes);
+    for (i = 1; i < cursor->attribute_count; ++i)
+        if (!xml_compare_attributes(names + i - 1, names + i)) return xml_invalid(vm);
+    return XXEMUL_STATUS_OK;
+}
+
+/* Literal XML characters must be well-formed UTF-16. Numeric references
+ * follow the individual readers' rules when they are decoded later. */
+static int xml_characters(const char *text, size_t length)
+{
+    utf16_reader reader = {(const unsigned char *)text, 0, length, 0};
+    uint16_t c;
+    int step;
+    while ((step = utf16_next(&reader, &c)) > 0) {
+        if ((c < 32 && c != '\t' && c != '\r' && c != '\n') || c >= 0xfffe) return 0;
+        if (c >= 0xd800 && c <= 0xdfff) {
+            if (c > 0xdbff || utf16_next(&reader, &c) != 1 || c < 0xdc00 || c > 0xdfff) return 0;
+        }
+    }
+    return step == 0;
+}
+
+#include "xxemul_dotnet_xml_dtd.inc"
+
 static xxemul_status xml_parse(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, xxemul_dotnet_value input,
                                int linq, xxemul_dotnet_value *out)
 {
     xx_xml cursor;
     xxemul_dotnet_root root;
-    bcl_object *parents[XX_XML_MAX_DEPTH], *last[XX_XML_MAX_DEPTH];
+    bcl_object stack = {0}, scratch = {0}, expanded = {0};
+    xml_frame *frames = NULL;
+    xml_binding *bindings = NULL;
     size_t size, depth = 0, i, j, start;
-    int preserve[XX_XML_MAX_DEPTH + 1] = {0};
+    int doctype = 0;
     char *normalized = NULL;
     size_t allocated = 0;
     const char *data = get_string(vm, input, &size);
     xxemul_status status = XXEMUL_STATUS_OK;
     if (!data) return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentNullException", "Value cannot be null.", linq ? "text" : "xml");
     if (size > h->config.max_image_bytes) return XXEMUL_STATUS_LIMIT_REACHED;
-    for (i = 0; i < size; ++i) {
-        if (i + 2 < size && (unsigned char)data[i] == 0xef && (unsigned char)data[i + 1] == 0xbf &&
-            (unsigned char)data[i + 2] >= 0xbe) return xml_invalid(vm);
-        if ((unsigned char)data[i] < 32 && data[i] != '\t' && data[i] != '\n' && data[i] != '\r') return xml_invalid(vm);
-    }
+    if (!xml_characters(data, size)) return xml_invalid(vm);
     /* LINQ to XML normalizes physical line endings before decoding entities.
      * XmlDocument.LoadXml retains them. */
     if (linq && memchr(data, '\r', size)) {
-        allocated = size;
+        allocated = size + 1;
         normalized = host_alloc(h, allocated);
         if (!normalized) return XXEMUL_STATUS_LIMIT_REACHED;
         for (i = j = 0; i < size; ++i) {
@@ -137,17 +256,30 @@ static xxemul_status xml_parse(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, 
         data = normalized;
     }
     xx_xml_init(&cursor, data, size);
+    /* Each open tag takes at least three input bytes. The VM bounds the
+     * input size, live nodes and dynamically grown frame stack. */
+    cursor.max_depth = (int)(size / 3);
     xxemul_dotnet_vm_push_root(vm, &root, object_value(0));
     for (;;) {
         bcl_object *node;
         const char *text, *type;
-        int element, decimal = 0;
+        xml_binding *saved = bindings;
+        int element, decimal = 0, preserve = depth && frames[depth - 1].preserve;
         size_t text_size;
         start = cursor.position;
+        if (size - start >= 9 && !memcmp(data + start, "<!DOCTYPE", 9)) {
+            if (doctype || root.value.bits) goto invalid;
+            doctype = 1;
+            status = xml_read_doctype(h, vm, &cursor, linq, &expanded);
+            if (status != XXEMUL_STATUS_OK) goto done;
+            data = (const char *)cursor.data;
+            size = cursor.size;
+            continue;
+        }
         if (!xx_xml_next_with_references(&cursor, linq ? NULL : xml_dom_reference, &text_size)) break;
         if (cursor.type == XX_XML_END) {
             if (!depth) goto invalid;
-            --depth;
+            xml_restore(h, &bindings, frames[--depth].saved);
             continue;
         }
         if (cursor.type == XX_XML_PI) {
@@ -163,19 +295,23 @@ static xxemul_status xml_parse(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, 
             if (strstr(cursor.text, "--") || (cursor.text[0] && data[cursor.position - 4] == '-')) goto invalid;
             continue;
         }
-        if (cursor.type == XX_XML_DOCTYPE) goto invalid;
         element = cursor.type == XX_XML_START;
         if ((element || (cursor.type == XX_XML_TEXT && data[start] != '<')) &&
             !xml_references(data, start, cursor.position, linq, &decimal)) goto invalid;
         if (element) {
             const char *space = xx_xml_attribute_value(&cursor, "xml:space");
             if (!depth && root.value.bits) goto invalid;
-            if (space && strcmp(space, "preserve") && strcmp(space, "default")) goto invalid;
-            if (!cursor.self_closing && depth < XX_XML_MAX_DEPTH)
-                preserve[depth + 1] = space ? !strcmp(space, "preserve") : preserve[depth];
-            for (i = 0; i < cursor.attribute_count; ++i)
-                for (j = 0; j < i; ++j)
-                    if (!strcmp(cursor.attributes[i].name, cursor.attributes[j].name)) goto invalid;
+            status = xml_namespaces(h, vm, &cursor, linq, &bindings, &scratch);
+            if (status != XXEMUL_STATUS_OK) goto done;
+            if (space) {
+                size_t length;
+                space = xml_skip_space(space);
+                length = strcspn(space, " \t\r\n");
+                if (*xml_skip_space(space + length)) goto invalid;
+                if (length == 8 && !memcmp(space, "preserve", 8)) preserve = 1;
+                else if (length == 7 && !memcmp(space, "default", 7)) preserve = 0;
+                else goto invalid;
+            }
             text = cursor.name;
             type = linq ? "System.Xml.Linq.XElement" : "System.Xml.XmlElement";
         } else {
@@ -185,7 +321,7 @@ static xxemul_status xml_parse(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, 
                 for (i = start; i + 2 < cursor.position; ++i)
                     if (data[i] == ']' && data[i + 1] == ']' && data[i + 2] == '>') goto invalid;
                 if (!depth && memchr(data + start, '&', cursor.position - start)) goto invalid;
-                if (!preserve[depth] && !decimal && strspn(text, " \t\r\n") == text_size) continue;
+                if (!preserve && !decimal && strspn(text, " \t\r\n") == text_size) continue;
             }
             if (!depth) goto invalid;
             type = linq ? "System.Xml.Linq.XText" : "System.Xml.XmlText";
@@ -204,15 +340,20 @@ static xxemul_status xml_parse(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, 
         }
         if (!depth) root.value = object_value(node->reference);
         else {
-            if (last[depth - 1]) last[depth - 1]->target = object_value(node->reference);
-            else parents[depth - 1]->source = node->reference;
-            last[depth - 1] = node;
+            xml_frame *frame = frames + depth - 1;
+            if (frame->last) frame->last->target = object_value(node->reference);
+            else frame->parent->source = node->reference;
+            frame->last = node;
         }
         if (element && !cursor.self_closing) {
-            if (depth == XX_XML_MAX_DEPTH) goto invalid;
-            parents[depth] = node;
-            last[depth++] = NULL;
-        }
+            status = buffer_reserve(h, &stack, (depth + 1) * sizeof(*frames));
+            if (status != XXEMUL_STATUS_OK) goto done;
+            frames = (xml_frame *)stack.bytes;
+            frames[depth].parent = node;
+            frames[depth].last = NULL;
+            frames[depth].saved = saved;
+            frames[depth++].preserve = preserve;
+        } else if (element) xml_restore(h, &bindings, saved);
     }
     if (xx_xml_failed(&cursor) || depth || !root.value.bits) goto invalid;
     *out = root.value;
@@ -222,32 +363,49 @@ invalid:
 done:
     xxemul_dotnet_vm_pop_root(vm, &root);
     xx_xml_cleanup(&cursor);
+    xml_restore(h, &bindings, NULL);
+    host_free(h, expanded.bytes, expanded.capacity);
+    host_free(h, scratch.bytes, scratch.capacity);
+    host_free(h, stack.bytes, stack.capacity);
     host_free(h, normalized, allocated);
     return status;
 }
 
+/* Visit children in document order without recursing on the native stack.
+ * A pending sibling only needs saving when its predecessor has children. */
 static xxemul_status xml_append_text(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, const bcl_object *node,
                                      bcl_object *buffer)
 {
-    uint32_t child = node->source;
-    if (node->channel == XML_TEXT) {
-        size_t length = node->length;
-        xxemul_status status;
-        if (length > SIZE_MAX - buffer->length) return XXEMUL_STATUS_LIMIT_REACHED;
-        status = buffer_reserve(h, buffer, buffer->length + length);
-        if (status != XXEMUL_STATUS_OK) return status;
-        if (length) memcpy(buffer->bytes + buffer->length, node->bytes, length);
-        buffer->length += length;
+    bcl_object pending = {0};
+    xxemul_status status = XXEMUL_STATUS_OK;
+    uint32_t next = 0;
+    for (;;) {
+        if (node->channel == XML_TEXT && node->length) {
+            if (node->length > SIZE_MAX - buffer->length) { status = XXEMUL_STATUS_LIMIT_REACHED; break; }
+            status = buffer_reserve(h, buffer, buffer->length + node->length);
+            if (status != XXEMUL_STATUS_OK) break;
+            memcpy(buffer->bytes + buffer->length, node->bytes, node->length);
+            buffer->length += node->length;
+        }
+        if (node->source) {
+            if (next) {
+                status = buffer_reserve(h, &pending, pending.length + sizeof(next));
+                if (status != XXEMUL_STATUS_OK) break;
+                memcpy(pending.bytes + pending.length, &next, sizeof(next));
+                pending.length += sizeof(next);
+            }
+            next = node->source;
+        } else if (!next) {
+            if (!pending.length) break;
+            pending.length -= sizeof(next);
+            memcpy(&next, pending.bytes + pending.length, sizeof(next));
+        }
+        node = lookup(h, vm, next);
+        if (!node || node->kind != BCL_XML) { status = XXEMUL_STATUS_DECODE_ERROR; break; }
+        next = (uint32_t)node->target.bits;
     }
-    while (child) {
-        bcl_object *part = lookup(h, vm, child);
-        xxemul_status status;
-        if (!part || part->kind != BCL_XML) return XXEMUL_STATUS_DECODE_ERROR;
-        status = xml_append_text(h, vm, part, buffer);
-        if (status != XXEMUL_STATUS_OK) return status;
-        child = (uint32_t)part->target.bits;
-    }
-    return XXEMUL_STATUS_OK;
+    host_free(h, pending.bytes, pending.capacity);
+    return status;
 }
 
 static xxemul_status bcl_xml_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, const xxemul_dotnet_method_info *m,

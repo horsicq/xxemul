@@ -258,7 +258,7 @@ static unsigned tux_epoll_events(xxemul_linux_process *process, const tux_intere
     else if (file->pipe > 1) {
         if (bsd_pipe_ready(process, file, 0, &n) && n) ready |= 1u;
         if (bsd_pipe_ready(process, file, 1, &n) && n) ready |= 4u;
-        if (file->peer < 0) ready |= (file->pipe == BSD_PIPE_READ || (file->pipe == TUX_FIFO && !file->writable)) ? 16u : 8u;
+        if (file->peer == -1) ready |= (file->pipe == BSD_PIPE_READ || (file->pipe == TUX_FIFO && !file->writable)) ? 16u : 8u;
     } else if (file->kind != TUX_EPOLL) {
         int fd = item->fd;
         if (process->fd_table[fd] != item->file)

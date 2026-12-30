@@ -270,10 +270,12 @@ static xxemul_status win_crt_environment_call(xxemul_windows *process, const win
                 return XXEMUL_STATUS_ADDRESS_FAULT;
             break;
         case WIN_FP_RESET:
+#if XXEMUL_ENABLE_X86
             if (x87) {
                 xxemul_x86_reset_x87(e);
                 e->x87_control = XXEMUL_WINDOWS_X87_CONTROL;
             }
+#endif
             e->x86_mxcsr = 0x1f80u;
             break;
         case WIN_FP_GETROUND:

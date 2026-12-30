@@ -40,19 +40,33 @@ static int win_crt_wide_startup(xxemul_windows *p)
     return win_store(p, p->crt_wenvp + index * width, width, 0u);
 }
 
-static xxemul_status win_crt_dup_fd(xxemul_windows *p, uint32_t fd, uint64_t *result)
+static xxemul_status win_crt_dup_fd(xxemul_windows *p, const char *module, uint32_t fd, int specified,
+                                      uint32_t dest, uint64_t *result)
 {
     uint64_t source = win_crt_handle(p, fd);
     *result = UINT32_MAX;
-    if (!source) return win_crt_errno(p, 9u);
-    size_t dest;
-    for (dest = 3u; dest < WIN_MAX_CRT_FDS && p->crt_fd_handles[dest]; ++dest) {}
-    if (dest == WIN_MAX_CRT_FDS) return win_crt_errno(p, 24u);
+    if (specified) {
+        if (!source || dest >= WIN_MAX_CRT_FDS) return win_crt_invalid_errno(p, module, 9u);
+        if (fd == dest) {
+            *result = 0u;
+            return XXEMUL_STATUS_OK;
+        }
+    } else {
+        if (!source) return win_crt_errno(p, 9u);
+        for (dest = 3u; dest < WIN_MAX_CRT_FDS && p->crt_fd_handles[dest]; ++dest) {}
+        if (dest == WIN_MAX_CRT_FDS) return win_crt_errno(p, 24u);
+    }
     uint64_t handle = win_duplicate_handle(p, source, 1);
     if (!handle) return win_crt_errno(p, 24u);
+    const uint8_t stream = p->crt_file_state[dest].stream;
+    if (win_crt_handle(p, dest) && !win_crt_close_fd(p, dest)) {
+        (void)win_close_handle(p, handle);
+        return win_crt_errno(p, 9u);
+    }
     p->crt_fd_handles[dest] = handle;
     win_crt_fd_mode(p, dest, p->crt_file_state[fd].binary ? WIN_CRT_O_BINARY : WIN_CRT_O_TEXT, p->crt_file_state[fd].append);
-    *result = dest;
+    p->crt_file_state[dest].stream = stream;
+    *result = specified ? 0u : dest;
     return XXEMUL_STATUS_OK;
 }
 
@@ -68,6 +82,7 @@ static xxemul_status win_crt_fdopen(xxemul_windows *p, uint32_t fd, uint64_t mod
     uint64_t stream = win_crt_iob(p, fd);
     uint8_t empty[20] = {0};
     if (!win_write(p, stream, empty, 2u * win_word_size(p->emulator) + 4u)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    p->crt_file_state[fd].stream = 1u;
     *result = stream;
     return XXEMUL_STATUS_OK;
 }

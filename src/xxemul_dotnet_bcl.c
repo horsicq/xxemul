@@ -71,7 +71,8 @@ typedef enum bcl_kind {
     BCL_REGEX,
     BCL_XML,
     BCL_DYNAMIC,
-    BCL_PROPERTY
+    BCL_PROPERTY,
+    BCL_FRAMEWORK_MEMBER
 } bcl_kind;
 enum { BCL_NOT_STARTED, BCL_RUNNABLE, BCL_RUNNING, BCL_FINISHED, BCL_DELAYED, BCL_SUSPENDED };
 struct bcl_object {
@@ -87,7 +88,7 @@ struct bcl_object {
     uint32_t source;
     char *name;
     xxemul_dotnet_value target;
-    uint32_t method_token;
+    uint32_t method_token, reflected_type;
     uint32_t monitor_depth, monitor_owner;
     uint8_t heap_traced;
     bcl_collection *collection;
@@ -1213,7 +1214,8 @@ static int bcl_collectible(bcl_kind kind)
            kind == BCL_THREAD || kind == BCL_WORK_ITEM || kind == BCL_WAIT_HANDLE || kind == BCL_TASK ||
            kind == BCL_TIMER || kind == BCL_SEMAPHORE || kind == BCL_PARALLEL_QUERY ||
            kind == BCL_FILE_INFO || kind == BCL_PROCESS || kind == BCL_REGEX || kind == BCL_XML ||
-           kind == BCL_DYNAMIC || kind == BCL_PROPERTY || kind == BCL_FIELD || kind == BCL_METHOD;
+           kind == BCL_DYNAMIC || kind == BCL_PROPERTY || kind == BCL_FIELD || kind == BCL_METHOD ||
+           kind == BCL_FRAMEWORK_MEMBER;
 }
 
 static void bcl_heap_roots(void *context, const xxemul_dotnet_vm *vm,
@@ -3594,6 +3596,7 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
             if (status == XXEMUL_STATUS_OK) {
                 o->module = owner;
                 o->index = entry;
+                if (owner->program == program) o->reflected_type = program->methods[entry].owner_token;
                 *out = object_value(o->reference);
             }
             return status;

@@ -4,6 +4,8 @@
 #define XXEMUL_FP_ENV_H
 
 #include <fenv.h>
+#include <stdint.h>
+#include <string.h>
 
 /* Execute guest arithmetic with exceptions masked and restore the caller's
  * environment, including any pending flags. The fast interpreters can share
@@ -28,6 +30,22 @@ static inline int xxemul_fp_end(const fenv_t *saved)
     const int flags = fetestexcept(FE_ALL_EXCEPT);
     (void)fesetenv(saved);
     return flags;
+}
+
+/* modf without exceptions: the one of MinGW raises invalid for a fraction.
+ * A NaN is made quiet and gives a NaN for both parts. */
+static inline double xxemul_fp_split(double value, double *integral)
+{
+    uint64_t bits;
+    memcpy(&bits, &value, 8u);
+    const unsigned exponent = (unsigned)(bits >> 52u) & 0x7ffu;
+    if (exponent >= 1023u + 52u) {
+        *integral = value == value ? value : value + value;
+        return value == value ? 0.0 : *integral;
+    }
+    bits &= exponent < 1023u ? UINT64_C(1) << 63u : ~(UINT64_C(0x000fffffffffffff) >> (exponent - 1023u));
+    memcpy(integral, &bits, 8u);
+    return value - *integral;
 }
 
 #endif

@@ -303,12 +303,13 @@ static xxemul *create_image_from_source(xxemul_image_format format, const void *
     }
     *status = XXEMUL_STATUS_INVALID_ARGUMENT;
     if (format == XXEMUL_IMAGE_DOS_EXE) {
-        if (!XXEMUL_ENABLE_MSDOS) {
-            *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
-            return NULL;
-        }
+#if !XXEMUL_ENABLE_MSDOS
+        *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+        return NULL;
+#else
         if (image == NULL || image_size == 0u || image_size > (size_t)LONG_MAX) return NULL;
         return xxemul_create_dos_at(XXEMUL_DOS_EXE, image, image_size, image_base, 0u, status);
+#endif
     }
     if (format < XXEMUL_IMAGE_COM || format > XXEMUL_IMAGE_MACHO_ARM64E || image == NULL || image_size == 0u || image_size > (size_t)LONG_MAX) {
         if (format == XXEMUL_IMAGE_AMIGA_HUNK && image != NULL && image_size == 0u) *status = XXEMUL_STATUS_INVALID_IMAGE;
@@ -326,9 +327,11 @@ static xxemul *create_image_from_source(xxemul_image_format format, const void *
 #if XXEMUL_ENABLE_MOS65XX
     if (format == XXEMUL_IMAGE_CBM_PRG) return load_cbm_prg((const uint8_t *)image, image_size, status);
 #endif
-    if (XXEMUL_ENABLE_MSDOS && (format == XXEMUL_IMAGE_COM || format == XXEMUL_IMAGE_MZ)) {
+#if XXEMUL_ENABLE_MSDOS
+    if (format == XXEMUL_IMAGE_COM || format == XXEMUL_IMAGE_MZ) {
         return xxemul_create_dos_at((xxemul_dos_format)format, image, image_size, image_base, 0u, status);
     }
+#endif
 #if XXEMUL_ENABLE_WIN16
     if (format == XXEMUL_IMAGE_WINDOWS_NE) return xxemul_load_win16_ne(image, image_size, status);
 #endif
@@ -451,6 +454,7 @@ xxemul *xxemul_create_image_file_at(xxemul_image_format format, const char *path
 xxemul *xxemul_create_dos_file_at(xxemul_dos_format format, const char *path, uint64_t image_base,
                                   uint16_t conventional_kib, xxemul_status *status)
 {
+#if XXEMUL_ENABLE_MSDOS
     xx_io_device *io;
     xxemul *emulator;
     uint8_t *image;
@@ -459,10 +463,6 @@ xxemul *xxemul_create_dos_file_at(xxemul_dos_format format, const char *path, ui
 
     if (status == NULL) status = &local_status;
     *status = XXEMUL_STATUS_INVALID_ARGUMENT;
-    if (!XXEMUL_ENABLE_MSDOS) {
-        *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
-        return NULL;
-    }
     if (path == NULL || (format != XXEMUL_DOS_COM && format != XXEMUL_DOS_MZ && format != XXEMUL_DOS_EXE)) return NULL;
     io = xx_io_file_open(path, "rb");
     if (io == NULL) {
@@ -491,6 +491,14 @@ xxemul *xxemul_create_dos_file_at(xxemul_dos_format format, const char *path, ui
     emulator = xxemul_create_dos_at(format, image, (size_t)size, image_base, conventional_kib, status);
     xx_mem_free(image);
     return emulator;
+#else
+    (void)format;
+    (void)path;
+    (void)image_base;
+    (void)conventional_kib;
+    if (status) *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    return NULL;
+#endif
 }
 
 uint32_t xxemul_dos_linear(uint16_t segment, uint16_t offset)

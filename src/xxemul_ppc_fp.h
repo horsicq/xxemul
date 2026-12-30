@@ -61,7 +61,7 @@ static uint64_t ppc_fp_to_int(xxemul *e, double x, int wide, int is_signed, int 
     const double min = is_signed ? -limit : 0.0, max = is_signed ? limit : 2 * limit;
     double v;
     if (use_rn) v = nearbyint(x);
-    else (void)modf(x, &v);
+    else (void)xxemul_fp_split(x, &v);
     if (!(v >= min && v < max)) {
         if (e) ppc_fp_raise(e, PPC_VXCVI | (ppc_fp_snan(ppc_fp_bits(x)) ? PPC_VXSNAN : 0));
         if (!is_signed) return v >= max ? (wide ? UINT64_MAX : UINT32_MAX) : 0;

@@ -215,6 +215,7 @@ struct xxemul_linux_process {
     int legacy_stat;
     int console_blocked;      /* read(0) has to wait for the keyboard: repeat the call */
     int stat_terminal;        /* linux_stat_buffer describes the terminal */
+    int stat_read_only;       /* linux_stat_buffer describes a read-only host file */
     int terminal_stored;      /* the guest has set console_termios */
     uint8_t console_termios[44];
     int argument_fault;
@@ -1585,6 +1586,8 @@ static void bsd_same_file(xxemul_linux_process *process, const linux_file *file,
 
 #include "xxemul_linux_proc.inc"
 
+static int linux_read_only(const xxemul_linux_process *process, const char *host);
+
 static uint64_t linux_open(xxemul_linux_process *process, const char *guest, uint64_t flags, int memfd)
 {
     linux_file *file;
@@ -1674,6 +1677,9 @@ static uint64_t linux_open(xxemul_linux_process *process, const char *guest, uin
 #endif
     if (!exists && (flags & 0x40u) == 0u) {
         return linux_open_failed(process, fd, LINUX_ENOENT);
+    }
+    if (exists && (flags & 0x203u) != 0u && linux_read_only(process, file->host_path)) {
+        return linux_open_failed(process, fd, LINUX_EACCES);
     }
     if (exists && (flags & 0x200u) == 0u) {
         file->data = linux_read_file(file->host_path, &file->size);
@@ -2591,7 +2597,7 @@ static int linux_stat_buffer(xxemul_linux_process *process, uint64_t address, ui
 {
     uint8_t data[144];
     size_t length;
-    uint32_t mode = process->stat_terminal ? 0020620u : 0100644u;
+    uint32_t mode = process->stat_terminal ? 0020620u : process->stat_read_only ? 0100444u : 0100644u;
     memset(data, 0, sizeof(data));
     if (process->emulator->arch == XXEMUL_ARCH_MIPS) {
         length = process->legacy_stat ? 144u : 104u;
@@ -2678,11 +2684,17 @@ static int linux_host_size(xxemul_linux_process *process, const char *guest, uin
     return 1;
 }
 
+static int linux_guest_read_only(xxemul_linux_process *process, const char *guest)
+{
+    char path[1024];
+    return linux_host_path(process, guest, path, sizeof(path)) && linux_read_only(process, path);
+}
+
 static uint64_t linux_fstat(xxemul_linux_process *process, int fd, uint64_t address)
 {
     linux_file *file;
+    int stored;
     if (linux_stdio(process, fd) >= 0) {
-        int stored;
         process->stat_terminal = xxemul_console_interactive(process->emulator);
         stored = linux_stat_buffer(process, address, 0);
         process->stat_terminal = 0;
@@ -2690,16 +2702,23 @@ static uint64_t linux_fstat(xxemul_linux_process *process, int fd, uint64_t addr
     }
     file = linux_fd(process, fd);
     if (file == NULL || !file->open) return linux_error(LINUX_EBADF);
-    return linux_stat_buffer(process, address, file->size) ? 0 : linux_error(LINUX_EFAULT);
+    process->stat_read_only = file->host_path[0] && !file->image_backed && linux_read_only(process, file->host_path);
+    stored = linux_stat_buffer(process, address, file->size);
+    process->stat_read_only = 0;
+    return stored ? 0 : linux_error(LINUX_EFAULT);
 }
 
 static uint64_t linux_stat(xxemul_linux_process *process, uint64_t path_address, uint64_t result_address)
 {
     char guest[1024];
     uint64_t size;
+    int stored;
     if (!linux_guest_string(process, path_address, guest, sizeof(guest))) return linux_error(LINUX_EFAULT);
     if (!linux_host_size(process, guest, &size)) return linux_error(LINUX_ENOENT);
-    return linux_stat_buffer(process, result_address, size) ? 0 : linux_error(LINUX_EFAULT);
+    process->stat_read_only = linux_guest_read_only(process, guest);
+    stored = linux_stat_buffer(process, result_address, size);
+    process->stat_read_only = 0;
+    return stored ? 0 : linux_error(LINUX_EFAULT);
 }
 
 static uint64_t linux_statx(xxemul_linux_process *process)
@@ -2709,19 +2728,23 @@ static uint64_t linux_statx(xxemul_linux_process *process)
     uint64_t size;
     uint64_t address = linux_arg(process, 4);
     int fd = (int)(int32_t)linux_arg(process, 0);
+    int read_only;
     if (!linux_guest_string(process, linux_arg(process, 1), guest, sizeof(guest))) return linux_error(LINUX_EFAULT);
     if (guest[0] == '\0' && (linux_arg(process, 2) & 0x1000u) != 0u) {
         linux_file *file = linux_fd(process, fd);
         if (file == NULL) return linux_error(LINUX_EBADF);
         size = file->size;
+        read_only = file->host_path[0] && !file->image_backed && linux_read_only(process, file->host_path);
     } else if (!linux_host_size(process, guest, &size)) {
         return linux_error(LINUX_ENOENT);
+    } else {
+        read_only = linux_guest_read_only(process, guest);
     }
     memset(data, 0, sizeof(data));
     linux_put_value(process, data, 0, 0x7ffu, 4);
     linux_put_value(process, data, 4, 4096u, 4);
     linux_put_value(process, data, 16, 1u, 4);
-    linux_put_value(process, data, 28, 0100644u, 2);
+    linux_put_value(process, data, 28, read_only ? 0100444u : 0100644u, 2);
     linux_put_value(process, data, 32, 1u, 8);
     linux_put_value(process, data, 40, size, 8);
     linux_put_value(process, data, 48, (size + 511u) / 512u, 8);
@@ -2892,6 +2915,19 @@ static unsigned linux_capture_exec_vector(xxemul_linux_process *process, uint64_
     return 7u;
 }
 
+static uint64_t bsd_follow_links(xxemul_linux_process *process, char *path);
+
+/* The host path of a program, also behind a link of the guest. */
+static uint64_t linux_program_path(xxemul_linux_process *process, const char *path, char *host, size_t capacity)
+{
+    char name[1100];
+    uint64_t error;
+    if (!linux_copy_string(name, sizeof(name), path)) return linux_error(36);
+    error = bsd_follow_links(process, name);
+    if (error) return error;
+    return linux_host_path(process, name, host, capacity) ? 0 : linux_error(LINUX_ENOENT);
+}
+
 static uint64_t linux_exec(xxemul_linux_process *process, int at, uint64_t path_address, uint64_t arguments, uint64_t environment, uint64_t flags)
 {
     int fd = -1;
@@ -2919,11 +2955,11 @@ static uint64_t linux_exec(xxemul_linux_process *process, int at, uint64_t path_
             if (owned_image == NULL) return linux_error(LINUX_ENOMEM);
             memcpy(owned_image, process->self_data, process->self_size);
             owned_size = process->self_size;
-        } else if (linux_host_path(process, path, host_path, sizeof(host_path))) {
+        } else {
+            const uint64_t failed = linux_program_path(process, path, host_path, sizeof(host_path));
+            if (failed) return failed;
             owned_image = linux_read_file(host_path, &owned_size);
             if (owned_image == NULL) return linux_error(LINUX_ENOENT);
-        } else {
-            return linux_error(LINUX_ENOENT);
         }
     }
     linux_clear_exec_vectors(process);

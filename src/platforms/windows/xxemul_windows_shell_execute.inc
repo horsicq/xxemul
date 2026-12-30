@@ -151,7 +151,7 @@ static xxemul_status win_shell_execute_ex_a(xxemul_windows *process, uint64_t in
                 (cwd && !win_write_path(process, cwd, directory, directory_units + 1u, 1)))
                 status = XXEMUL_STATUS_ADDRESS_FAULT;
             else {
-                status = win_start_guest_process(process, argv, 1, 0, &started);
+                status = win_start_guest_process(process, argv, 1, 0, NULL, &started);
                 if (!started) error = process->last_error;
                 else if (!win_load(process, storage, width, &child_process) ||
                          !win_load(process, storage + width, width, &child_thread)) status = XXEMUL_STATUS_ADDRESS_FAULT;

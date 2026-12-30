@@ -254,7 +254,7 @@ static uint64_t rv_to_integer(double x, unsigned kind, rv_rounding rm)
     const double top = kind & 1 ? (bits == 64 ? 18446744073709551616.0 : 4294967296.0) : (bits == 64 ? 9223372036854775808.0 : 2147483648.0);
     /* floor/ceil can raise host inexact even when the rounded result
      * is out of range. In that case RISC-V raises invalid alone. */
-    const double fraction = modf(x, &x);
+    const double fraction = xxemul_fp_split(x, &x);
     uint64_t r;
     if (fraction != 0.0 && fraction == fraction) {
         const double magnitude = fabs(fraction);

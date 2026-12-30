@@ -1946,6 +1946,14 @@ static const char *const win_api_set_names_387[] = {
 static const char *const win_api_set_names_388[] = {
     "GetWindowFromWindowId", "GetWindowIdFromWindow",
 };
+/* No forwarder DLL or import library of these two exists any more, only
+ * programs that import them: the names are the ones documented for them. */
+static const char *const win_api_set_names_389[] = {"ApiSetQueryApiSetPresence"};
+static const char *const win_api_set_names_390[] = {
+    "FormatMessageA", "FormatMessageW", "GlobalAlloc", "GlobalFree", "IsProcessInJob", "IsWow64Process", "LocalAlloc", "LocalFree", "LocalLock",
+    "LocalReAlloc", "LocalUnlock", "Sleep", "Wow64DisableWow64FsRedirection", "Wow64RevertWow64FsRedirection", "lstrcmpA", "lstrcmpW",
+    "lstrcmpiA", "lstrcmpiW", "lstrlenA", "lstrlenW",
+};
 static const struct win_api_set_contract {
     win_api_set_mapping mapping;
     const char *const *names;
@@ -1962,6 +1970,7 @@ static const struct win_api_set_contract {
     {{"api-ms-win-appmodel-runtime-l1-1-7.dll", "kernel32.dll", ""}, win_api_set_names_8, 6u},
     {{"api-ms-win-base-bootconfig-l1-1-0.dll", "advapi32.dll", ""}, win_api_set_names_9, 1u},
     {{"api-ms-win-base-util-l1-1-0.dll", "advapi32.dll", ""}, win_api_set_names_10, 1u},
+    {{"api-ms-win-core-apiquery-l1-1-0.dll", "ntdll.dll", ""}, win_api_set_names_389, 1u},
     {{"api-ms-win-core-apiquery-l2-1-0.dll", "kernel32.dll", ""}, win_api_set_names_11, 1u},
     {{"api-ms-win-core-apiquery-l2-1-1.dll", "kernel32.dll", ""}, win_api_set_names_12, 1u},
     {{"api-ms-win-core-atoms-l1-1-0.dll", "kernel32.dll", ""}, win_api_set_names_13, 17u},
@@ -2074,6 +2083,7 @@ static const struct win_api_set_contract {
     {{"api-ms-win-core-memory-l1-1-7.dll", "kernel32.dll", ""}, win_api_set_names_120, 2u},
     {{"api-ms-win-core-memory-l1-1-8.dll", "kernel32.dll", ""}, win_api_set_names_121, 3u},
     {{"api-ms-win-core-memory-l1-1-9.dll", "kernel32.dll", ""}, win_api_set_names_122, 2u},
+    {{"api-ms-win-core-misc-l1-1-0.dll", "kernel32.dll", ""}, win_api_set_names_390, 20u},
     {{"api-ms-win-core-namedpipe-ansi-l1-1-0.dll", "kernel32.dll", ""}, win_api_set_names_123, 3u},
     {{"api-ms-win-core-namedpipe-ansi-l1-1-1.dll", "kernel32.dll", ""}, win_api_set_names_124, 1u},
     {{"api-ms-win-core-namedpipe-l1-1-0.dll", "kernel32.dll", ""}, win_api_set_names_125, 10u},

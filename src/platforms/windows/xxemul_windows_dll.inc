@@ -115,14 +115,14 @@ static int win_dll_host_path(xxemul_windows *process,const char *name,char *host
      closedir(dir);return found;}
 #endif
 }
-static uint32_t win_dll_dependencies_release(xxemul_windows *process,size_t slot)
+static uint64_t win_dll_dependencies_release(xxemul_windows *process,size_t slot)
 {
-    win_module *module=&process->modules[slot];uint32_t mask=0u;size_t i;
+    win_module *module=&process->modules[slot];uint64_t mask=0u;size_t i;
     if(!module->live || !module->real || !module->references || module->references==UINT32_MAX)return 0u;
     if(--module->references)return 0u;
-    mask=UINT32_C(1)<<slot;
+    mask=UINT64_C(1)<<slot;
     for(i=0u;i<process->module_count;++i)
-        if(module->dependencies&(UINT32_C(1)<<i))mask|=win_dll_dependencies_release(process,i);
+        if(module->dependencies&(UINT64_C(1)<<i))mask|=win_dll_dependencies_release(process,i);
     return mask;
 }
 static void win_dll_discard(xxemul_windows *process,size_t slot)
@@ -146,8 +146,8 @@ static void win_dll_discard(xxemul_windows *process,size_t slot)
 }
 static void win_dll_rollback(xxemul_windows *process,size_t slot)
 {
-    uint32_t mask=win_dll_dependencies_release(process,slot);size_t i;
-    for(i=0u;i<process->module_count;++i)if(mask&(UINT32_C(1)<<i))win_dll_discard(process,i);
+    uint64_t mask=win_dll_dependencies_release(process,slot);size_t i;
+    for(i=0u;i<process->module_count;++i)if(mask&(UINT64_C(1)<<i))win_dll_discard(process,i);
 }
 static uint64_t win_dll_export(xxemul_windows *process,win_module *module,const char *name,unsigned depth,int by_ordinal);
 /* Delay-load imports belong to the guest linker helper, not the OS import
@@ -338,11 +338,11 @@ static uint64_t win_dll_load(xxemul_windows *process,const char *name,uint32_t f
                     if(win_loadable_module(process,dependency))dep=win_find_module(process,dependency,1);
                     else{uint64_t handle=win_dll_load(process,dependency,0u);dep=win_dll_at(process,handle);}}
                 else if(dep->real && !dep->init_order && !dep->data_only){process->last_error=120u;goto module_failed;}
-                else if(dep->real && !(module->dependencies&(UINT32_C(1)<<(size_t)(dep-process->modules)))){
+                else if(dep->real && !(module->dependencies&(UINT64_C(1)<<(size_t)(dep-process->modules)))){
                     if(dep->references==UINT32_MAX-1u)goto module_failed;
                     if(dep->references!=UINT32_MAX)++dep->references;}
                 if(!dep){if(win_trace_enabled())fprintf(stderr,"[xxemul native] %s dependency %s failed (loadable=%d native=%d modules=%u apis=%u)\n",module->name,dependency,win_loadable_module(process,dependency),win_native_required(process,dependency),(unsigned)process->module_count,(unsigned)process->api_count);goto module_failed;}
-                if(dep->real){size_t dependency_slot=(size_t)(dep-process->modules);if(dep==module)goto module_failed;module->dependencies|=UINT32_C(1)<<dependency_slot;}
+                if(dep->real){size_t dependency_slot=(size_t)(dep-process->modules);if(dep==module)goto module_failed;module->dependencies|=UINT64_C(1)<<dependency_slot;}
                 if(!lookup)lookup=iat;
                 for(symbol=0u;symbol<4096u;++symbol){const uint8_t *value;uint64_t raw_symbol,address;char function[4096];
                     uint8_t width=win_word_size(process->emulator);uint64_t source=(uint64_t)lookup+symbol*width,destination=(uint64_t)iat+symbol*width;
@@ -384,14 +384,14 @@ module_failed:
     if(mapped)xxemul_destroy(mapped);
     win_dll_rollback(process,slot);free(raw);return 0u;
 }
-static int win_dll_reaches(const xxemul_windows *process,size_t from,size_t target,uint32_t visited)
+static int win_dll_reaches(const xxemul_windows *process,size_t from,size_t target,uint64_t visited)
 {
     size_t i;
     if(from==target)return 1;
-    if(visited&(UINT32_C(1)<<from))return 0;
-    visited|=UINT32_C(1)<<from;
+    if(visited&(UINT64_C(1)<<from))return 0;
+    visited|=UINT64_C(1)<<from;
     for(i=0u;i<process->module_count;++i)
-        if((process->modules[from].dependencies&(UINT32_C(1)<<i))&&win_dll_reaches(process,i,target,visited))return 1;
+        if((process->modules[from].dependencies&(UINT64_C(1)<<i))&&win_dll_reaches(process,i,target,visited))return 1;
     return 0;
 }
 typedef struct win_dll_exports {
@@ -500,7 +500,7 @@ static uint64_t win_dll_export_bounded(xxemul_windows *process,win_module *modul
                 if(!existed)win_dll_rollback(process,slot);
                 process->last_error=120u;return 0u;
             }
-            if(!(module->dependencies&(UINT32_C(1)<<slot))){module->dependencies|=UINT32_C(1)<<slot;
+            if(!(module->dependencies&(UINT64_C(1)<<slot))){module->dependencies|=UINT64_C(1)<<slot;
                 /* Newly loaded forwarder modules already own the reference. */
                 if(existed && destination->references!=UINT32_MAX)++destination->references;}
             return win_dll_export_bounded(process,destination,function,depth+1u,function[0]=='#',budget);}

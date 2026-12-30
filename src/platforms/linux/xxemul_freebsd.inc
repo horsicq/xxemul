@@ -20,6 +20,7 @@
 #define BSD_VFORK_CHANNEL UINT64_C(10)
 #define TUX_FIFO_CHANNEL UINT64_C(11)
 #define TUX_FIFO 4
+#define TUX_FIFO_NEW (-2) /* peer of a reader that opened without waiting: no writer yet, so no hang-up */
 #define BSD_PIPE_READ 2
 #define BSD_PIPE_WRITE 3
 #define NETBSD_SUSPEND_CHANNEL(lid) ((uint64_t)(lid) | UINT64_C(1) << 41)
@@ -1033,7 +1034,8 @@ static uint64_t freebsd_fstat(xxemul_linux_process *process, int fd, uint64_t ad
     if (BSD_LOCAL_FILE(file)) return freebsd_stat(process, address, 0, file->kind >= BSD_PTY_MASTER ? 0020620u : 0140666u, 8u + process->fd_table[fd]);
     if (BSD_GUEST(process) && (file->host_path[0] || file->detached_mode)) {
         const unsigned mode = file->detached_mode ? file->detached_mode & 07777u : bsd_get_mode(process, file->host_path);
-        return freebsd_stat(process, address, file->size, mode | (file->directory ? 0040000u : 0100000u), bsd_file_inode(process, file->host_path));
+        const unsigned denied = !file->detached_mode && !file->image_backed && linux_read_only(process, file->host_path) ? 0222u : 0u;
+        return freebsd_stat(process, address, file->size, (mode & ~denied) | (file->directory ? 0040000u : 0100000u), bsd_file_inode(process, file->host_path));
     }
     return freebsd_stat(process, address, file->size, file->comm_port >= 0 ? 0020620u : file->net_sock >= 0 ? 0140666u : file->kind || file->pipe ? 0010600u : file->directory ? 0040755u : file->discard ? 0020666u : 0100755u, freebsd_inode(file->host_path));
 }

@@ -424,7 +424,7 @@ xxemul_status xxemul_linux_state_prepare(xxemul *emulator, const uint8_t *data, 
         else if (!xxemul_host_path_upgrade(file->host_path, sizeof(file->host_path))) goto failed;
         LINUX_STATE_TERMINATE(file->guest_path);
         if (!file->used || file->size > LINUX_MAX_FILE || file->refs < 0 || file->refs > LINUX_MAX_FDS || file->comm_port < -1 || file->comm_port > 3 ||
-            file->pipe < 0 || file->pipe > (process->tux ? TUX_FIFO : BSD_PIPE_WRITE) || (file->pipe > 1 && (file->peer < -1 || file->peer >= LINUX_MAX_FILES)) ||
+            file->pipe < 0 || file->pipe > (process->tux ? TUX_FIFO : BSD_PIPE_WRITE) || (file->pipe > 1 && (file->peer < (file->pipe == TUX_FIFO ? TUX_FIFO_NEW : -1) || file->peer >= LINUX_MAX_FILES)) ||
             ((file->pipe == BSD_PIPE_READ || file->pipe == TUX_FIFO) && file->offset > file->size) || (file->image_backed && !process->image_path[0]))
             goto failed;
         process->files[0].size = index + 1u;

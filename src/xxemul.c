@@ -21,10 +21,12 @@
 #include <xxemul/xxemul_audio.h>
 #include <xxemul/xxemul_file.h>
 
+#if XXEMUL_ENABLE_ELF
 static void xxemul_linux_output_bridge(void *context, int descriptor, const void *bytes, size_t size)
 {
     xxemul_emit_output((xxemul *)context, descriptor, bytes, size);
 }
+#endif
 
 int xxemul_emit_output(xxemul *emulator, int stream, const void *bytes, size_t size)
 {
@@ -439,25 +441,33 @@ void xxemul_destroy(xxemul *emulator)
         free(table->items);
         free(table);
     }
-    if (XXEMUL_ENABLE_AMIGAOS) xxemul_amigaos_destroy(emulator->amigaos);
+#if XXEMUL_ENABLE_AMIGAOS
+    xxemul_amigaos_destroy(emulator->amigaos);
+#endif
 #if XXEMUL_ENABLE_ATARIST
     xxemul_atari_destroy(emulator->atari);
 #endif
     if (XXEMUL_ENABLE_WINDOWS) xxemul_windows_destroy(emulator->windows);
-    if (XXEMUL_ENABLE_ELF) xxemul_elf_primary_destroy(emulator);
-    if (XXEMUL_ENABLE_ELF) xxemul_linux_destroy(emulator->linux_process);
+#if XXEMUL_ENABLE_ELF
+    xxemul_elf_primary_destroy(emulator);
+    xxemul_linux_destroy(emulator->linux_process);
+#endif
     free(emulator->linux_root);
-    if (XXEMUL_ENABLE_DARWIN) xxemul_darwin_destroy(emulator->darwin);
-    if (XXEMUL_ENABLE_OS2) xxemul_os2_destroy(emulator->os2);
+#if XXEMUL_ENABLE_DARWIN
+    xxemul_darwin_destroy(emulator->darwin);
+#endif
+#if XXEMUL_ENABLE_OS2
+    xxemul_os2_destroy(emulator->os2);
+#endif
 #if XXEMUL_ENABLE_WIN16
     xxemul_win16_destroy(emulator->win16);
 #endif
     for (size_t i = 0; i < emulator->pending_windows_image_count; ++i) free(emulator->pending_windows_images[i].path);
     for (size_t i = 0; i < 26u; ++i) free(emulator->pending_windows_drives[i]);
-    if (XXEMUL_ENABLE_MSDOS) {
-        xxemul_dos_files_stop(emulator);
-        for (size_t i = 0; i < 2u; ++i) if (emulator->dos_floppy[i]) xx_io_close(emulator->dos_floppy[i]);
-    }
+#if XXEMUL_ENABLE_MSDOS
+    xxemul_dos_files_stop(emulator);
+    for (size_t i = 0; i < 2u; ++i) if (emulator->dos_floppy[i]) xx_io_close(emulator->dos_floppy[i]);
+#endif
     if (emulator->dos_printer_file) { fclose((FILE *)emulator->dos_printer_file); emulator->dos_printer_file = NULL; }
     xxemul_net_destroy(emulator);
     if (emulator->dos_ems) { free(emulator->dos_ems->mem); free(emulator->dos_ems); }
@@ -810,12 +820,15 @@ xxemul_status xxemul_start_process(xxemul *emulator, xxemul_image_format format,
 #if XXEMUL_ENABLE_ATARIST
     if (format == XXEMUL_IMAGE_ATARI_PRG) return xxemul_atarist_start(emulator, program_path, working_directory, argc, argv);
 #endif
-    if (XXEMUL_ENABLE_AMIGAOS && format == XXEMUL_IMAGE_AMIGA_HUNK) return xxemul_amigaos_start(emulator, program_path, working_directory, argc, argv);
+#if XXEMUL_ENABLE_AMIGAOS
+    if (format == XXEMUL_IMAGE_AMIGA_HUNK) return xxemul_amigaos_start(emulator, program_path, working_directory, argc, argv);
+#endif
     if (format >= XXEMUL_IMAGE_MACHO_I386 && format <= XXEMUL_IMAGE_MACHO_ARM64E) {
         if (emulator->macho_selected_format != format) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
         format = format <= XXEMUL_IMAGE_MACHO_ARM ? XXEMUL_IMAGE_MACHO32 : XXEMUL_IMAGE_MACHO64;
     }
-    if (XXEMUL_ENABLE_DARWIN && (format == XXEMUL_IMAGE_MACHO32 || format == XXEMUL_IMAGE_MACHO64)) {
+#if XXEMUL_ENABLE_DARWIN
+    if (format == XXEMUL_IMAGE_MACHO32 || format == XXEMUL_IMAGE_MACHO64) {
         if (!emulator->darwin) {
             if (emulator->standalone_macho != format) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
             if (argc > 1) return XXEMUL_STATUS_INVALID_ARGUMENT;
@@ -828,7 +841,8 @@ xxemul_status xxemul_start_process(xxemul *emulator, xxemul_image_format format,
         }
         return xxemul_darwin_start(emulator->darwin, program_path, working_directory, argc, argv);
     }
-    if (XXEMUL_ENABLE_DARWIN && emulator->darwin != NULL) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (emulator->darwin != NULL) return XXEMUL_STATUS_INVALID_ARGUMENT;
+#endif
     if (XXEMUL_ENABLE_WINDOWS && (format == XXEMUL_IMAGE_PE32 || format == XXEMUL_IMAGE_PE64)) {
         size_t skip = argc > 0 ? 1u : 0u;
 #if XXEMUL_ENABLE_IA64
@@ -855,14 +869,15 @@ xxemul_status xxemul_start_process(xxemul *emulator, xxemul_image_format format,
         if (emulator->windows != NULL) xxemul_windows_apply_pending_images(emulator);
         return emulator->windows == NULL ? status : XXEMUL_STATUS_OK;
     }
-    if (XXEMUL_ENABLE_ELF && (format == XXEMUL_IMAGE_ELF32 || format == XXEMUL_IMAGE_ELF64)) {
+#if XXEMUL_ENABLE_ELF
+    if (format == XXEMUL_IMAGE_ELF32 || format == XXEMUL_IMAGE_ELF64) {
         /* Standalone SPU programs have no guest OS or Linux argv stack. */
         if (emulator->arch == XXEMUL_ARCH_SPU) {
             if (format != XXEMUL_IMAGE_ELF32) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
             return argc <= 1 ? XXEMUL_STATUS_OK : XXEMUL_STATUS_INVALID_ARGUMENT;
         }
         emulator->linux_process = xxemul_linux_create(emulator, program_path, working_directory, argc, argv);
-        if (XXEMUL_ENABLE_ELF && emulator->linux_process == NULL) return XXEMUL_STATUS_INVALID_IMAGE;
+        if (emulator->linux_process == NULL) return XXEMUL_STATUS_INVALID_IMAGE;
         xxemul_linux_set_output(emulator->linux_process, xxemul_linux_output_bridge, emulator);
         if (emulator->elf_primary != NULL) {
             status = xxemul_elf_primary_start(emulator);
@@ -874,37 +889,68 @@ xxemul_status xxemul_start_process(xxemul *emulator, xxemul_image_format format,
         }
         return XXEMUL_STATUS_OK;
     }
-    if (XXEMUL_ENABLE_MSDOS && (format == XXEMUL_IMAGE_COM || format == XXEMUL_IMAGE_MZ)) {
+#endif
+#if XXEMUL_ENABLE_MSDOS
+    if (format == XXEMUL_IMAGE_COM || format == XXEMUL_IMAGE_MZ) {
         return xxemul_dos_files_start(emulator, working_directory, program_path, (size_t)argc - (argc > 0 ? 1u : 0u), argc > 0 ? argv + 1 : NULL);
     }
+#endif
     return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
 }
 
 xxemul_status xxemul_dos_mount_floppy(xxemul *emulator, char drive, const char *path)
 {
-    if (!XXEMUL_ENABLE_MSDOS || !emulator || !emulator->dos_mode) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+#if XXEMUL_ENABLE_MSDOS
+    if (!emulator || !emulator->dos_mode) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
     return xxemul_dos_attach_floppy(emulator, drive, path);
+#else
+    (void)emulator;
+    (void)drive;
+    (void)path;
+    return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+#endif
 }
 
 xxemul_status xxemul_dos_mount_drive(xxemul *emulator, char drive, const char *host_directory)
 {
     if (!emulator || !host_directory || !*host_directory || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
-    if (!XXEMUL_ENABLE_MSDOS || !emulator->dos_mode) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+#if XXEMUL_ENABLE_MSDOS
+    if (!emulator->dos_mode) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
     return xxemul_dos_files_mount(emulator, drive, host_directory);
+#else
+    (void)drive;
+    return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+#endif
 }
 
 xxemul_status xxemul_dos_mount_image(xxemul *emulator, char drive, const char *image_path, int writable)
 {
     if (!emulator || !image_path || !*image_path || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
-    if (!XXEMUL_ENABLE_MSDOS || !emulator->dos_mode) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+#if XXEMUL_ENABLE_MSDOS
+    if (!emulator->dos_mode) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
     return xxemul_dos_files_mount_image(emulator, drive, image_path, writable);
+#else
+    (void)drive;
+    (void)writable;
+    return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+#endif
 }
 
 xxemul_status xxemul_console_set_mode(xxemul *emulator, xxemul_console_mode mode)
 {
     if (!emulator || emulator->in_step || (unsigned)mode > XXEMUL_CONSOLE_ENDED) return XXEMUL_STATUS_INVALID_ARGUMENT;
     if (!xxemul_console_program(emulator)) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    /* A short file can reach EOF before the guest's first read. */
+    if (mode != XXEMUL_CONSOLE_ENDED) emulator->console_redirected = mode == XXEMUL_CONSOLE_LIVE;
+    emulator->console_pending = 0u;
     emulator->console_mode = (uint8_t)mode;
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_console_set_output_redirected(xxemul *emulator, int out_redirected, int err_redirected)
+{
+    if (!emulator || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    emulator->output_redirected = (uint8_t)((out_redirected ? 1u : 0u) | (err_redirected ? 2u : 0u));
     return XXEMUL_STATUS_OK;
 }
 
@@ -1003,11 +1049,16 @@ xxemul_status xxemul_windows_push_console_key(xxemul *emulator, uint8_t ascii, u
 xxemul_status xxemul_console_push_key(xxemul *emulator, uint8_t ascii, uint8_t scan_code)
 {
     if (!emulator || emulator->in_step || (!ascii && !scan_code)) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    emulator->console_pending = 0u;
     if (emulator->key_count == sizeof(emulator->key_queue) / sizeof(emulator->key_queue[0])) {
         if ((ascii == 3u || ascii == 26u || ascii == 28u) && xxemul_console_signals(emulator)) {
             --emulator->key_count; /* a signal key gets through to a program that reads nothing */
             emulator->key_queue[(emulator->key_head + emulator->key_count++) % (sizeof(emulator->key_queue) / sizeof(emulator->key_queue[0]))] = ascii;
             return XXEMUL_STATUS_OK;
+        }
+        if (emulator->windows && emulator->console_redirected) {
+            emulator->console_pending = 1u;
+            return XXEMUL_STATUS_LIMIT_REACHED;
         }
         if (!emulator->windows || emulator->console_used) return XXEMUL_STATUS_LIMIT_REACHED;
         /* It has only read its windows so far: keep the latest keys. */
@@ -1134,8 +1185,12 @@ xxemul_status xxemul_set_guest_environment(xxemul *emulator, const char *name, c
     if (emulator == NULL || name == NULL || name[0] == '\0' || strchr(name, '=') != NULL || value == NULL) {
         return XXEMUL_STATUS_INVALID_ARGUMENT;
     }
-    if (XXEMUL_ENABLE_MSDOS && emulator->dos_mode) return xxemul_dos_set_guest_environment(emulator, name, value);
-    if (XXEMUL_ENABLE_OS2 && emulator->os2 != NULL) return xxemul_os2_set_environment(emulator->os2, name, value);
+#if XXEMUL_ENABLE_MSDOS
+    if (emulator->dos_mode) return xxemul_dos_set_guest_environment(emulator, name, value);
+#endif
+#if XXEMUL_ENABLE_OS2
+    if (emulator->os2 != NULL) return xxemul_os2_set_environment(emulator->os2, name, value);
+#endif
     if (!XXEMUL_ENABLE_WINDOWS || emulator->windows == NULL) {
         return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
     }
@@ -1161,9 +1216,15 @@ int xxemul_process_exit_code(const xxemul *emulator)
 {
     if (emulator == NULL) return -1;
     if (XXEMUL_ENABLE_WINDOWS && emulator->windows != NULL) return (int)xxemul_windows_exit_code(emulator->windows);
-    if (XXEMUL_ENABLE_ELF && emulator->linux_process != NULL) return xxemul_linux_exit_code(emulator->linux_process);
-    if (XXEMUL_ENABLE_DARWIN && emulator->darwin != NULL) return xxemul_darwin_exit_code(emulator->darwin);
-    if (XXEMUL_ENABLE_OS2 && emulator->os2 != NULL) return xxemul_os2_exit_code(emulator->os2);
+#if XXEMUL_ENABLE_ELF
+    if (emulator->linux_process != NULL) return xxemul_linux_exit_code(emulator->linux_process);
+#endif
+#if XXEMUL_ENABLE_DARWIN
+    if (emulator->darwin != NULL) return xxemul_darwin_exit_code(emulator->darwin);
+#endif
+#if XXEMUL_ENABLE_OS2
+    if (emulator->os2 != NULL) return xxemul_os2_exit_code(emulator->os2);
+#endif
 #if XXEMUL_ENABLE_WIN16
     if (emulator->win16) return emulator->win16->exit_code;
 #endif
@@ -1177,30 +1238,45 @@ int xxemul_process_exit_code(const xxemul *emulator)
 #if XXEMUL_ENABLE_ATARIST
     if (emulator->atari) return xxemul_atari_exit_code(emulator->atari);
 #endif
-    if (XXEMUL_ENABLE_AMIGAOS && emulator->amigaos != NULL) return xxemul_amigaos_exit_code(emulator->amigaos);
+#if XXEMUL_ENABLE_AMIGAOS
+    if (emulator->amigaos != NULL) return xxemul_amigaos_exit_code(emulator->amigaos);
+#endif
     if (XXEMUL_ENABLE_MSDOS && emulator->dos_mode) return (int)emulator->exit_code;
     return -1;
 }
 
 const char *xxemul_process_error(const xxemul *emulator)
 {
-    const char *elf_error = XXEMUL_ENABLE_ELF ? xxemul_elf_primary_error(emulator) : NULL;
+#if XXEMUL_ENABLE_ELF
+    const char *elf_error = xxemul_elf_primary_error(emulator);
+#endif
     if (XXEMUL_ENABLE_WINDOWS && emulator != NULL && emulator->windows_error[0]) return emulator->windows_error;
-    if (XXEMUL_ENABLE_AMIGAOS && emulator != NULL && emulator->amigaos != NULL) return xxemul_amigaos_error(emulator->amigaos);
+#if XXEMUL_ENABLE_AMIGAOS
+    if (emulator != NULL && emulator->amigaos != NULL) return xxemul_amigaos_error(emulator->amigaos);
+#endif
 #if XXEMUL_ENABLE_ATARIST
     if (emulator != NULL && emulator->atari) return xxemul_atari_error(emulator->atari);
 #endif
-    if (XXEMUL_ENABLE_OS2 && emulator != NULL && emulator->os2 != NULL) return xxemul_os2_error(emulator->os2);
+#if XXEMUL_ENABLE_OS2
+    if (emulator != NULL && emulator->os2 != NULL) return xxemul_os2_error(emulator->os2);
+#endif
 #if XXEMUL_ENABLE_WIN16
     if (emulator != NULL && emulator->win16 && emulator->win16->error[0]) return emulator->win16->error;
 #endif
+#if XXEMUL_ENABLE_ELF
     if (elf_error != NULL) return elf_error;
-    if (!XXEMUL_ENABLE_DARWIN || emulator == NULL || emulator->darwin == NULL) return NULL;
+#endif
+#if XXEMUL_ENABLE_DARWIN
+    if (emulator == NULL || emulator->darwin == NULL) return NULL;
     return xxemul_darwin_last_error(emulator->darwin);
+#else
+    return NULL;
+#endif
 }
 
 xxemul *xxemul_create_exec_successor(xxemul *emulator, xxemul_status *status)
 {
+#if XXEMUL_ENABLE_ELF
     xxemul_linux_process *previous;
     const uint8_t *image;
     const char *path;
@@ -1214,10 +1290,6 @@ xxemul *xxemul_create_exec_successor(xxemul *emulator, xxemul_status *status)
     size_t index;
 
     if (status != NULL) *status = XXEMUL_STATUS_INVALID_ARGUMENT;
-    if (!XXEMUL_ENABLE_ELF) {
-        if (status) *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
-        return NULL;
-    }
     if (emulator == NULL || emulator->linux_process == NULL) return NULL;
     previous = emulator->linux_process;
     image = xxemul_linux_exec_image(previous, &image_size);
@@ -1253,6 +1325,7 @@ xxemul *xxemul_create_exec_successor(xxemul *emulator, xxemul_status *status)
         successor->key_head = emulator->key_head;
         successor->key_count = emulator->key_count;
         successor->console_mode = emulator->console_mode;
+        successor->output_redirected = emulator->output_redirected;
         successor->console_ready = emulator->console_ready;
         successor->console_after_cr = emulator->console_after_cr;
         successor->console_size = emulator->console_size;
@@ -1277,6 +1350,11 @@ done:
     free(argv);
     free(envp);
     return successor;
+#else
+    (void)emulator;
+    if (status) *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    return NULL;
+#endif
 }
 
 xxemul_arch xxemul_get_arch(const xxemul *emulator)
@@ -1451,7 +1529,6 @@ size_t xxemul_get_region_size(const xxemul *emulator)
 xxemul_status xxemul_read_memory(xxemul *emulator, uint64_t address, void *buffer, size_t size)
 {
     size_t offset;
-    int mapped;
 
     if (size == 0) {
         return emulator == NULL ? XXEMUL_STATUS_INVALID_ARGUMENT : XXEMUL_STATUS_OK;
@@ -1462,10 +1539,12 @@ xxemul_status xxemul_read_memory(xxemul *emulator, uint64_t address, void *buffe
     }
     if (XXEMUL_ENABLE_WINDOWS && emulator && buffer && emulator->windows && emulator->in_step && !emulator->x86_fetching && !xxemul_windows_memory_access(emulator->windows, address, size, 0u, 1))
         return XXEMUL_STATUS_ADDRESS_FAULT;
-    if (XXEMUL_ENABLE_ELF && emulator != NULL && buffer != NULL && emulator->linux_process != NULL) {
-        mapped = xxemul_linux_mapping_read(emulator->linux_process, address, buffer, size);
+#if XXEMUL_ENABLE_ELF
+    if (emulator != NULL && buffer != NULL && emulator->linux_process != NULL) {
+        int mapped = xxemul_linux_mapping_read(emulator->linux_process, address, buffer, size);
         if (mapped != 0) return mapped > 0 ? XXEMUL_STATUS_OK : XXEMUL_STATUS_ADDRESS_FAULT;
     }
+#endif
     if (buffer == NULL || !xxemul_region_contains(emulator, address, size, &offset)) {
         if (XXEMUL_ENABLE_WINDOWS && emulator && buffer && emulator->windows && xxemul_windows_sparse_copy(emulator->windows, address, buffer, size, 0))
             return XXEMUL_STATUS_OK;
@@ -1483,7 +1562,6 @@ xxemul_status xxemul_read_memory(xxemul *emulator, uint64_t address, void *buffe
 xxemul_status xxemul_write_memory(xxemul *emulator, uint64_t address, const void *buffer, size_t size)
 {
     size_t offset;
-    int mapped;
 
     if (size == 0) {
         return emulator == NULL ? XXEMUL_STATUS_INVALID_ARGUMENT : XXEMUL_STATUS_OK;
@@ -1496,10 +1574,12 @@ xxemul_status xxemul_write_memory(xxemul *emulator, uint64_t address, const void
         emulator->mips_reservation_valid = 0;
         emulator->mips64_reservation_valid = 0;
     }
-    if (XXEMUL_ENABLE_ELF && emulator != NULL && buffer != NULL && emulator->linux_process != NULL) {
-        mapped = xxemul_linux_mapping_write(emulator->linux_process, address, buffer, size);
+#if XXEMUL_ENABLE_ELF
+    if (emulator != NULL && buffer != NULL && emulator->linux_process != NULL) {
+        int mapped = xxemul_linux_mapping_write(emulator->linux_process, address, buffer, size);
         if (mapped != 0) return mapped > 0 ? XXEMUL_STATUS_OK : XXEMUL_STATUS_ADDRESS_FAULT;
     }
+#endif
     if (buffer == NULL || !xxemul_region_contains(emulator, address, size, &offset)) {
         if (XXEMUL_ENABLE_WINDOWS && emulator && buffer && emulator->windows && xxemul_windows_sparse_copy(emulator->windows, address, (void *)buffer, size, 1))
             return XXEMUL_STATUS_OK;
@@ -1596,10 +1676,12 @@ xxemul_status xxemul_set_machine_profile(xxemul *emulator, const xxemul_machine_
         xxemul_machine_profile_default(&emulator->machine_profile);
     }
     /* Refresh the BIOS data area hard-disk count for a machine already in DOS mode. */
-    if (XXEMUL_ENABLE_MSDOS && emulator->dos_mode && emulator->region_size > 0x48au) {
+#if XXEMUL_ENABLE_MSDOS
+    if (emulator->dos_mode && emulator->region_size > 0x48au) {
         emulator->region_data[0x475u] = emulator->machine_profile.fixed_disk_count;
         xxemul_dos_store_video_switches(emulator);
     }
+#endif
     return XXEMUL_STATUS_OK;
 }
 
@@ -2021,19 +2103,24 @@ static xxemul_status xxemul_step_impl(xxemul *emulator, xxemul_step_info *info, 
         status = XXEMUL_STATUS_OK;
     } else {
         status = xxemul_step_inner(emulator, info, limit, retired);
-        if (XXEMUL_ENABLE_ELF && status == XXEMUL_STATUS_ADDRESS_FAULT && emulator->linux_process != NULL && xxemul_linux_memory_fault(emulator->linux_process))
+#if XXEMUL_ENABLE_ELF
+        if (status == XXEMUL_STATUS_ADDRESS_FAULT && emulator->linux_process != NULL && xxemul_linux_memory_fault(emulator->linux_process))
             status = XXEMUL_STATUS_OK;
+#endif
     }
     /* The history is recorded only when XXEMUL_STEP_TRACE is set. Dump it on
      * the instruction limit too: a stub that spins without APIs is otherwise
      * invisible (Upack 0.399 post-transfer loop). */
     if (status != XXEMUL_STATUS_OK && status != XXEMUL_STATUS_INPUT_REQUIRED)
         xxemul_step_ring_dump(emulator);
-    if (XXEMUL_ENABLE_ELF) status = xxemul_elf_primary_after_step(emulator, status);
+#if XXEMUL_ENABLE_ELF
+    status = xxemul_elf_primary_after_step(emulator, status);
+#endif
     if (XXEMUL_ENABLE_WINDOWS && emulator->windows != NULL && status == XXEMUL_STATUS_HALTED)
         status = xxemul_windows_after_exit(emulator->windows);
     emulator->x86_fetching = 0;
-    if (XXEMUL_ENABLE_MSDOS && status == XXEMUL_STATUS_OK && emulator->dos_mode && !emulator->win16) {
+#if XXEMUL_ENABLE_MSDOS
+    if (status == XXEMUL_STATUS_OK && emulator->dos_mode && !emulator->win16) {
         if (emulator->audio || emulator->pc_speaker.reload) xxemul_dos_audio_step(emulator);
         xxemul_bios_advance_clock(emulator);
         /* The dispatcher owns shared interrupt eligibility. Protected DPMI
@@ -2041,13 +2128,14 @@ static xxemul_status xxemul_step_impl(xxemul *emulator, xxemul_step_info *info, 
         int wake = hlt_waiting && xxemul_x86_dos_irq_ready(emulator), entered = 0;
         status = xxemul_x86_dos_dispatch_irqs(emulator, info, 1, &entered);
         if (hlt_waiting && (wake || entered)) emulator->dos_hlt_waiting = 0u;
-    } else if (XXEMUL_ENABLE_MSDOS && status == XXEMUL_STATUS_INPUT_REQUIRED && emulator->dos_mode && !emulator->win16 && emulator->dos_irq1_pending) {
+    } else if (status == XXEMUL_STATUS_INPUT_REQUIRED && emulator->dos_mode && !emulator->win16 && emulator->dos_irq1_pending) {
         /* A BIOS/DOS input call can block at its opcode while a guest INT09
          * hook is responsible for making the pending key visible to it. */
         int entered = 0;
         xxemul_status interrupt_status = xxemul_x86_dos_dispatch_irqs(emulator, info, 0, &entered);
         if (entered || interrupt_status != XXEMUL_STATUS_OK) status = interrupt_status;
     }
+#endif
     emulator->in_step = 0;
     return status;
 }
@@ -2105,8 +2193,10 @@ static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info,
     if (emulator->halted) {
         return XXEMUL_STATUS_HALTED;
     }
+#if XXEMUL_ENABLE_ELF
     /* Service synthetic ELF returns before architecture-specific fast paths. */
-    if (XXEMUL_ENABLE_ELF && emulator->elf_primary != NULL && xxemul_elf_primary_try_step(emulator, info, &status)) return status;
+    if (emulator->elf_primary != NULL && xxemul_elf_primary_try_step(emulator, info, &status)) return status;
+#endif
     switch (emulator->arch) {
 #if XXEMUL_ENABLE_IA64
         case XXEMUL_ARCH_IA64:
@@ -2143,10 +2233,12 @@ static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info,
         return status;
     }
 #endif
-    if (XXEMUL_ENABLE_OS2 && emulator->os2 != NULL && xxemul_os2_try_step(emulator->os2, info, &status)) {
+#if XXEMUL_ENABLE_OS2
+    if (emulator->os2 != NULL && xxemul_os2_try_step(emulator->os2, info, &status)) {
         if (status == XXEMUL_STATUS_HALTED) emulator->halted = 1;
         return status;
     }
+#endif
     if (XXEMUL_ENABLE_WINDOWS && emulator->windows) {
         if (emulator->arch == XXEMUL_ARCH_X86) api_before = emulator->x86;
         else api_before_arm = emulator->arm;
@@ -2193,10 +2285,12 @@ static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info,
         return status;
     }
 #if XXEMUL_ENABLE_X86
-    if (XXEMUL_ENABLE_DARWIN && emulator->arch == XXEMUL_ARCH_X86 && emulator->darwin != NULL && xxemul_darwin_try_step(emulator->darwin, info, &status)) {
+#if XXEMUL_ENABLE_DARWIN
+    if (emulator->arch == XXEMUL_ARCH_X86 && emulator->darwin != NULL && xxemul_darwin_try_step(emulator->darwin, info, &status)) {
         if (status == XXEMUL_STATUS_HALTED) emulator->halted = 1;
         return status;
     }
+#endif
     if (emulator->arch == XXEMUL_ARCH_X86) {
 #if XXEMUL_ENABLE_WINDOWS
         /* Periodic Windows service counted the first instruction already.
@@ -2206,21 +2300,30 @@ static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info,
             if (*retired != 0u) return XXEMUL_STATUS_OK;
         }
 #endif
+#if XXEMUL_ENABLE_MSDOS
         uint64_t fault_ip;
+#endif
         xxemul_x86_state before;
+#if XXEMUL_ENABLE_MSDOS
         xxemul_x86_segment_cache before_segments[6];
         xxemul_mode before_mode = emulator->mode;
+#endif
         /* Only a DPMI client with a #GP/#NP/#SS handler needs the instruction rolled back. */
         int segment_faults = XXEMUL_ENABLE_MSDOS && emulator->dos_mode && (emulator->dos_cr0 & 1u) && (emulator->dos_dpmi_exception_set & UINT32_C(0x3800));
+#if XXEMUL_ENABLE_MSDOS
         fault_ip = emulator->x86.ip;
+#endif
         const xxemul_x86_state *restart = quiet ? &api_before : &before;
         if ((XXEMUL_ENABLE_WINDOWS && emulator->windows && !quiet) || segment_faults) before = emulator->x86;
+#if XXEMUL_ENABLE_MSDOS
         if (segment_faults) memcpy(before_segments, emulator->dos_segments, sizeof(before_segments));
+#endif
         emulator->fault_address_valid = 0;
         emulator->windows_exception_code = 0;
         emulator->dos_pending_segment_fault = 0u;
         status = xxemul_x86_step(emulator, info);
-        if (XXEMUL_ENABLE_MSDOS && status == XXEMUL_STATUS_ADDRESS_FAULT && segment_faults && emulator->dos_pending_page_fault_error == UINT32_MAX &&
+#if XXEMUL_ENABLE_MSDOS
+        if (status == XXEMUL_STATUS_ADDRESS_FAULT && segment_faults && emulator->dos_pending_page_fault_error == UINT32_MAX &&
             xxemul_dpmi_wants_exception(emulator, emulator->dos_pending_segment_fault)) {
             uint32_t fault = emulator->dos_pending_segment_fault;
             /* A fault restarts the instruction: undo its register and segment changes. */
@@ -2230,9 +2333,10 @@ static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info,
             emulator->dos_pending_segment_fault = 0u;
             return xxemul_dpmi_dispatch_exception(emulator, fault, info);
         }
-        if (XXEMUL_ENABLE_MSDOS && status == XXEMUL_STATUS_ADDRESS_FAULT && emulator->dos_mode && !emulator->win16) {
+        if (status == XXEMUL_STATUS_ADDRESS_FAULT && emulator->dos_mode && !emulator->win16) {
             return xxemul_x86_dispatch_pending_page_fault(emulator, info, fault_ip);
         }
+#endif
         if (XXEMUL_ENABLE_WINDOWS && emulator->windows && emulator->windows_fault_dispatch &&
             xxemul_windows_fault_status(status) &&
             xxemul_windows_try_exception(emulator->windows, restart, status, info))
@@ -2254,17 +2358,23 @@ static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info,
         if (emulator->atari) return xxemul_atari_step(emulator, info);
 #endif
         status = xxemul_m68k_step(emulator, info);
-        return XXEMUL_ENABLE_AMIGAOS ? xxemul_amigaos_after_step(emulator->amigaos, status) : status;
+#if XXEMUL_ENABLE_AMIGAOS
+        return xxemul_amigaos_after_step(emulator->amigaos, status);
+#else
+        return status;
+#endif
     }
 #endif
 #if XXEMUL_ENABLE_MIPS
     if (emulator->arch == XXEMUL_ARCH_MIPS)
         return emulator->mode == XXEMUL_MODE_MIPS64 || emulator->mode == XXEMUL_MODE_MIPS64_BE ? xxemul_mips64_step(emulator, info) : xxemul_mips_step(emulator, info);
 #endif
-    if (XXEMUL_ENABLE_DARWIN && emulator->darwin != NULL && xxemul_darwin_try_step(emulator->darwin, info, &status)) {
+#if XXEMUL_ENABLE_DARWIN
+    if (emulator->darwin != NULL && xxemul_darwin_try_step(emulator->darwin, info, &status)) {
         if (status == XXEMUL_STATUS_HALTED) emulator->halted = 1;
         return status;
     }
+#endif
 #if XXEMUL_ENABLE_ARM
     if (XXEMUL_ENABLE_WINDOWS && emulator->windows && emulator->arch == XXEMUL_ARCH_ARM) {
         xxemul_arm_state before = emulator->arm;
@@ -2628,8 +2738,12 @@ xxemul_status xxemul_x86_linear_address(const xxemul *emulator, unsigned segment
         if (emulator->dos_segments[segment_index].valid) {
             *address = (uint64_t)emulator->dos_segments[segment_index].base + (offset & UINT32_MAX);
         } else {
-            if (!XXEMUL_ENABLE_MSDOS || emulator->win16 || emulator->x86_segmented) return XXEMUL_STATUS_ADDRESS_FAULT;
+#if XXEMUL_ENABLE_MSDOS
+            if (emulator->win16 || emulator->x86_segmented) return XXEMUL_STATUS_ADDRESS_FAULT;
             *address = xxemul_dos_physical(emulator, emulator->x86.segment[segment_index], (uint16_t)offset);
+#else
+            return XXEMUL_STATUS_ADDRESS_FAULT;
+#endif
         }
         return XXEMUL_STATUS_OK;
     }
@@ -2742,10 +2856,14 @@ xxemul_status xxemul_x86_get_segment_base(const xxemul *emulator, unsigned segme
     if (segment_index == XXEMUL_X86_FS || segment_index == XXEMUL_X86_GS) {
         if (XXEMUL_ENABLE_WINDOWS && emulator->windows != NULL) {
             *base = xxemul_windows_segment_base(emulator->windows, (uint8_t)segment_index);
-        } else if (XXEMUL_ENABLE_ELF && emulator->linux_process != NULL) {
+#if XXEMUL_ENABLE_ELF
+        } else if (emulator->linux_process != NULL) {
             *base = xxemul_linux_segment_base(emulator->linux_process, segment_index, emulator->x86.segment[segment_index]);
-        } else if (XXEMUL_ENABLE_OS2 && emulator->os2 != NULL && segment_index == XXEMUL_X86_FS) {
+#endif
+#if XXEMUL_ENABLE_OS2
+        } else if (emulator->os2 != NULL && segment_index == XXEMUL_X86_FS) {
             *base = xxemul_os2_tib(emulator->os2);
+#endif
         }
     }
     return XXEMUL_STATUS_OK;
@@ -2775,9 +2893,15 @@ const char *xxemul_symbol_name(const xxemul *emulator, uint64_t address)
         const char *label = m68k_label_at(emulator->m68k_labels, address);
         if (label) return strchr(label, '!') + 1;
     }
-    if (XXEMUL_ENABLE_AMIGAOS && emulator->amigaos != NULL) return xxemul_amigaos_symbol(emulator->amigaos, address);
-    if (XXEMUL_ENABLE_DARWIN && emulator->darwin != NULL) return xxemul_darwin_symbol(emulator->darwin, address);
-    if (XXEMUL_ENABLE_OS2 && emulator->os2 != NULL) return xxemul_os2_symbol(emulator->os2, address);
+#if XXEMUL_ENABLE_AMIGAOS
+    if (emulator->amigaos != NULL) return xxemul_amigaos_symbol(emulator->amigaos, address);
+#endif
+#if XXEMUL_ENABLE_DARWIN
+    if (emulator->darwin != NULL) return xxemul_darwin_symbol(emulator->darwin, address);
+#endif
+#if XXEMUL_ENABLE_OS2
+    if (emulator->os2 != NULL) return xxemul_os2_symbol(emulator->os2, address);
+#endif
 #if XXEMUL_ENABLE_WIN16
     if (emulator->win16) return xxemul_win16_symbol(emulator->win16, address);
 #endif
@@ -2815,6 +2939,7 @@ xxemul *xxemul_clone_machine(const xxemul *emulator)
     copy->memory_hook_context = emulator->memory_hook_context;
     copy->debug_traps = emulator->debug_traps;
     copy->console_mode = emulator->console_mode;
+    copy->output_redirected = emulator->output_redirected;
     if (emulator->region_data != NULL) {
         copy->region_data = xx_mem_alloc(emulator->region_size ? emulator->region_size : 1u);
         if (copy->region_data == NULL) goto failed;

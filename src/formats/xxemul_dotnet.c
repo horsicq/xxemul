@@ -1121,6 +1121,7 @@ static int dn_load_member_owners(dn_loader *loader)
     const xx_dotnet_inspect_cli *cli = loader->cli;
     xxemul_dotnet_program *program = loader->program;
     unsigned kind;
+    program->indirect_member_lists = cli->pRows[3] || cli->pRows[5];
     if (!dn_work(loader, ((size_t)cli->pRows[4] + cli->pRows[6]) * sizeof(uint32_t))) return 0;
     loader->field_owners = (uint32_t *)calloc(cli->pRows[4] ? cli->pRows[4] : 1, sizeof(uint32_t));
     loader->method_owners = (uint32_t *)calloc(cli->pRows[6] ? cli->pRows[6] : 1, sizeof(uint32_t));
@@ -1485,6 +1486,28 @@ static int dn_enum_member_order(const void *left, const void *right)
     return a->field_rid < b->field_rid ? -1 : a->field_rid != b->field_rid;
 }
 
+/* AttributeUsage(AttributeTargets) has a four-byte fixed argument and
+ * optional Boolean properties. Unrecognized blobs leave the defaults. */
+static uint8_t dn_attribute_usage(const uint8_t *blob, size_t length)
+{
+    uint8_t usage = 0;
+    unsigned count;
+    size_t at = 8;
+    if (length < at || xxemul_dotnet_u16(blob) != 1) return 0;
+    count = xxemul_dotnet_u16(blob + 6);
+    while (count--) {
+        uint32_t size;
+        if (length - at < 2 || blob[at++] != 0x54 || blob[at++] != 2 ||
+            !dn_compressed(blob, length, &at, &size) || size >= length - at) return 0;
+        if (size == 9 && !memcmp(blob + at, "Inherited", size) && !blob[at + size])
+            usage |= XXEMUL_DOTNET_ATTRIBUTE_NO_INHERIT;
+        if (size == 13 && !memcmp(blob + at, "AllowMultiple", size) && blob[at + size])
+            usage |= XXEMUL_DOTNET_ATTRIBUTE_MULTIPLE;
+        at += size + 1;
+    }
+    return at == length ? usage : 0;
+}
+
 static int dn_load_enum_names(dn_loader *loader)
 {
     const xx_dotnet_inspect_cli *cli = loader->cli;
@@ -1565,12 +1588,18 @@ static int dn_load_enum_names(dn_loader *loader)
             program->local_attribute_count = count + 1;
             continue;
         }
-        if ((parent >> 24) != 2 || !program->types[(parent & 0xffffff) - 1].enum_kind || (constructor >> 24) != 10) continue;
+        if ((parent >> 24) != 2 || (constructor >> 24) != 10) continue;
         method = program->memberref_map[(constructor & 0xffffff) - 1];
         if (method >= program->method_count) continue;
         info = &program->methods[method].info;
-        if (info->has_this && !strcmp(info->type_name, "System.FlagsAttribute") && !strcmp(info->name, ".ctor") &&
-            !strcmp(info->signature, "()System.Void") && xxemul_dotnet_is_core_assembly(info->assembly_name))
+        if (!info->has_this || strcmp(info->name, ".ctor") || !xxemul_dotnet_is_core_assembly(info->assembly_name)) continue;
+        if (!strcmp(info->type_name, "System.AttributeUsageAttribute") && !strcmp(info->signature, "(System.AttributeTargets)System.Void")) {
+            const uint8_t *blob;
+            size_t length;
+            if (!dn_blob(loader, dn_index(&row, cli->nBlobIndexSize), &blob, &length)) return 0;
+            program->types[(parent & 0xffffff) - 1].attribute_usage = dn_attribute_usage(blob, length);
+        } else if (program->types[(parent & 0xffffff) - 1].enum_kind &&
+                   !strcmp(info->type_name, "System.FlagsAttribute") && !strcmp(info->signature, "()System.Void"))
             program->types[(parent & 0xffffff) - 1].enum_flags = 1;
     }
     return 1;

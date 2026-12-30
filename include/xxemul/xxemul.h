@@ -839,6 +839,8 @@ typedef enum xxemul_console_mode {
     XXEMUL_CONSOLE_ENDED = 3        /* no more keys: queued text, then end of file */
 } xxemul_console_mode;
 XXEMUL_API xxemul_status xxemul_console_set_mode(xxemul *emulator, xxemul_console_mode mode);
+/** By default both output channels are consoles. Report redirection independently of keyboard input. */
+XXEMUL_API xxemul_status xxemul_console_set_output_redirected(xxemul *emulator, int out_redirected, int err_redirected);
 /** LIMIT_REACHED when the queue is full: offer the key again after a run. */
 XXEMUL_API xxemul_status xxemul_console_push_key(xxemul *emulator, uint8_t ascii, uint8_t scan_code);
 /** 0: takes no console keys, 1: takes nothing else, 2: may also open windows. */

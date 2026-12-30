@@ -343,6 +343,11 @@ int guest_raw_line_feed(const guest_machine *machine)
     return !strcmp(machine->vt->name, "dos") || !strcmp(machine->vt->name, "cpm");
 }
 
+int guest_windows_stdin(const guest_machine *machine)
+{
+    return !strcmp(machine->vt->name, "win32");
+}
+
 guest_pace_kind guest_pace(const guest_machine *machine)
 {
     const char *name = machine->vt->name;

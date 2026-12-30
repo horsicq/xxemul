@@ -72,34 +72,76 @@ static void bsd_list_links(const xxemul_linux_process *process, freebsd_listing 
     }
 }
 
-/* Resolve intermediate components even for operations on the link itself.
- * A relative target is interpreted from its containing directory. */
+/* What bsd_resolve_links does with a symbolic link as the last component. */
+enum {
+    BSD_NAME_ONLY = -2, /* keep it, also before a slash at the end */
+    BSD_NAME_FILE = -1, /* keep it; a slash at the end is an error */
+    BSD_NAME_KEEP = 0,  /* keep it; a slash at the end asks for the folder */
+    BSD_NAME_FOLLOW = 1
+};
+
+/* Walk the components as the system does: ".." after a link leaves the
+ * folder the link names, and a relative target starts beside the link. */
 static uint64_t bsd_resolve_links(xxemul_linux_process *process, char *path, int follow)
 {
+    char rest[2200], expanded[2200], done[1100], name[1100];
+    const char *p = rest;
     unsigned depth = 0;
-    bsd_link_entry *entry;
-    if (!freebsd_full_path(process, NULL, path, path, 1100u)) return linux_error(36);
+    uint64_t size;
+    int slash = 0;
+    if (!freebsd_full_path(process, NULL, ".", done, sizeof(done))) return linux_error(36);
+    strcpy(rest, path);
     for (;;) {
-        for (entry = process->family->links; entry; entry = entry->next) {
-            const size_t n = strlen(entry->name);
-            char folder[1100], expanded[2200];
-            if (entry->kind == BSD_LINK_FILE || strncmp(path, entry->name, n)) continue;
-            if (path[n] ? path[n] != '/' : !follow) continue;
-            if (entry->kind == TUX_LINK_FIFO) return path[n] ? linux_error(20) : 0;
-            if (++depth > 40u) return linux_error(40);
-            if (entry->kind == BSD_LINK_ALIAS) {
-                if (path[n]) return linux_error(20);
-                strcpy(path, entry->target);
-                return 0;
-            }
-            strcpy(folder, entry->name);
-            *strrchr(folder, '/') = '\0';
-            if (snprintf(expanded, sizeof(expanded), "%s%s", entry->target, path + n) >= (int)sizeof(expanded) ||
-                !freebsd_full_path(process, folder, expanded, path, 1100u)) return linux_error(36);
-            break;
+        const bsd_link_entry *entry;
+        size_t n;
+        int last;
+        if (p == rest && rest[0] == '/') {
+            const int home = !strncmp(rest, "//w", 3) && (rest[3] == '/' || !rest[3]);
+            strcpy(done, home ? "//w" : "/");
+            if (home) p += 3;
         }
-        if (!entry) return 0;
+        while (*p == '/') ++p;
+        n = strcspn(p, "/");
+        if (!n) break;
+        if (n >= 1024u) return linux_error(36);
+        memcpy(name, p, n);
+        name[n] = '\0';
+        p += n;
+        slash = *p == '/';
+        last = !p[strspn(p, "/")];
+        if (!strcmp(name, ".")) continue;
+        if (!freebsd_full_path(process, done[1] ? done : "", name, done, sizeof(done))) return linux_error(36);
+        if (!strcmp(name, "..")) continue;
+        for (entry = process->family->links; entry; entry = entry->next)
+            if (entry->kind != BSD_LINK_FILE && !strcmp(entry->name, done)) break;
+        if (!entry) continue;
+        if (entry->kind == BSD_LINK_SYMLINK) {
+            if (last && slash && follow == BSD_NAME_FILE) return linux_error(20);
+            if (last && follow != BSD_NAME_FOLLOW && (!slash || follow == BSD_NAME_ONLY)) break;
+            if (++depth > 40u) return linux_error(40);
+            if (snprintf(expanded, sizeof(expanded), "%s%s", entry->target, p) >= (int)sizeof(expanded)) return linux_error(36);
+            strcpy(rest, expanded);
+            p = rest;
+            if (!freebsd_full_path(process, done, "..", done, sizeof(done))) return linux_error(36);
+            continue;
+        }
+        if (slash) return linux_error(20);
+        if (entry->kind == BSD_LINK_ALIAS && follow == BSD_NAME_FOLLOW) strcpy(done, entry->target);
+        break;
     }
+    if (slash && freebsd_find(process, done, name, sizeof(name), &size) == 1) return linux_error(20);
+    strcpy(path, done);
+    return 0;
+}
+
+static int bsd_has_links(const xxemul_linux_process *process)
+{
+    return process->family && process->family->links;
+}
+
+static uint64_t bsd_follow_links(xxemul_linux_process *process, char *path)
+{
+    return bsd_has_links(process) ? bsd_resolve_links(process, path, BSD_NAME_FOLLOW) : 0;
 }
 
 static uint64_t bsd_open_links(xxemul_linux_process *process, char *path, uint64_t flags)
@@ -160,7 +202,7 @@ static uint64_t bsd_create_link(xxemul_linux_process *process, uint32_t number, 
     }
     error = freebsd_path_at(process, at == 1u ? here : args[at - 1u], args[at], name, sizeof(name));
     if (error) return error;
-    error = bsd_resolve_links(process, name, 0);
+    error = bsd_resolve_links(process, name, BSD_NAME_ONLY);
     if (error) return error;
     if (bsd_link_at(process, name) || freebsd_find(process, name, host, sizeof(host), &size)) return linux_error(17);
     error = bsd_link_parent(process, name);
@@ -255,7 +297,7 @@ static uint64_t bsd_rename_link(xxemul_linux_process *process, uint32_t number, 
     int kind, exists;
     error = freebsd_path_at(process, number == 501 ? args[2] : (uint32_t)-100, args[number == 501 ? 3 : 1], to, sizeof(to));
     if (error) return error;
-    error = bsd_resolve_links(process, to, 0);
+    error = bsd_resolve_links(process, to, BSD_NAME_FILE);
     if (error) return error;
     kind = freebsd_find(process, from, host, sizeof(host), &size);
     if (!kind && !entry) return linux_error(LINUX_ENOENT);
@@ -307,7 +349,7 @@ static int bsd_link_call(xxemul_linux_process *process, uint32_t number, const u
     const int nofollow = !process->tux && (number == 552 || number == 490 || number == 489) && (args[3] & (process->openbsd ? 2u : 0x200u));
     bsd_link_entry *entry;
     if (!process->family->links) return 0;
-    *result = bsd_resolve_links(process, path, !(readlink || rename || remove || mkdir || nofollow));
+    *result = bsd_resolve_links(process, path, mkdir ? BSD_NAME_ONLY : rename || remove ? BSD_NAME_FILE : readlink || nofollow ? BSD_NAME_KEEP : BSD_NAME_FOLLOW);
     if (*result) return 1;
     entry = bsd_link_at(process, path);
     if (rename) {

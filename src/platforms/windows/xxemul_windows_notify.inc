@@ -136,11 +136,11 @@ static xxemul_status win_dll_continue(xxemul_windows *process, int returned, xxe
             if (!module) frame->main_pending = 0u;
             else if (frame->reason == 1u) { module->initializing = 0u; module->initialized = 1u; ++process->module_lifecycle_generation; }
             else if (frame->reason == 0u) {
-                frame->unload_mask &= ~(UINT32_C(1) << frame->current_slot);
+                frame->unload_mask &= ~(UINT64_C(1) << frame->current_slot);
                 module->initialized = 0u;
                 ++process->module_lifecycle_generation;
                 if (!frame->exiting) win_dll_discard(process, frame->current_slot);
-            } else frame->notify_mask &= ~(UINT32_C(1) << frame->current_slot);
+            } else frame->notify_mask &= ~(UINT64_C(1) << frame->current_slot);
         }
         if (frame->mode == 1u) {
             /* Snapshot generations prevent a nested unload/reload from turning
@@ -149,9 +149,9 @@ static xxemul_status win_dll_continue(xxemul_windows *process, int returned, xxe
             order = frame->reason == 2u ? UINT64_MAX : 0u;
             for (i = 0u; i < process->module_count; ++i) {
                 win_module *module = &process->modules[i];
-                if (!(frame->notify_mask & (UINT32_C(1) << i))) continue;
+                if (!(frame->notify_mask & (UINT64_C(1) << i))) continue;
                 if (!module->live || !module->initialized || module->generation != frame->notify_generations[i]) {
-                    frame->notify_mask &= ~(UINT32_C(1) << i);
+                    frame->notify_mask &= ~(UINT64_C(1) << i);
                     continue;
                 }
                 if ((frame->reason == 2u && module->init_order < order) ||
@@ -165,11 +165,11 @@ static xxemul_status win_dll_continue(xxemul_windows *process, int returned, xxe
                 for (i = 0u; i < process->module_count; ++i) {
                     size_t parent;
                     int required = 0;
-                    if (!(frame->unload_mask & (UINT32_C(1) << i))) continue;
-                    if (!process->modules[i].live) { frame->unload_mask &= ~(UINT32_C(1) << i); continue; }
+                    if (!(frame->unload_mask & (UINT64_C(1) << i))) continue;
+                    if (!process->modules[i].live) { frame->unload_mask &= ~(UINT64_C(1) << i); continue; }
                     for (parent = 0u; parent < process->module_count; ++parent)
-                        if ((frame->unload_mask & (UINT32_C(1) << parent)) && process->modules[parent].live &&
-                            (process->modules[parent].dependencies & (UINT32_C(1) << i))) { required = 1; break; }
+                        if ((frame->unload_mask & (UINT64_C(1) << parent)) && process->modules[parent].live &&
+                            (process->modules[parent].dependencies & (UINT64_C(1) << i))) { required = 1; break; }
                     if (!required && process->modules[i].init_order >= order) { slot = i; order = process->modules[i].init_order; }
                 }
                 if (slot == WIN_MAX_MODULES) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
@@ -177,7 +177,7 @@ static xxemul_status win_dll_continue(xxemul_windows *process, int returned, xxe
                     win_dll_event(frame, process, slot, 0u);
                     break;
                 }
-                frame->unload_mask &= ~(UINT32_C(1) << slot);
+                frame->unload_mask &= ~(UINT64_C(1) << slot);
                 if (!frame->exiting) win_dll_discard(process, slot);
             }
             if (frame->notifying) continue;
@@ -386,7 +386,7 @@ static xxemul_status win_dll_thread_begin(xxemul_windows *process, unsigned reas
         win_module *module = &process->modules[i];
         if (module->real && module->live && module->initialized && !module->data_only &&
             (!module->thread_callbacks_disabled || module->tls.callbacks)) {
-            frame->notify_mask |= UINT32_C(1) << i;
+            frame->notify_mask |= UINT64_C(1) << i;
             frame->notify_generations[i] = module->generation;
         }
     }
@@ -430,7 +430,7 @@ static xxemul_status win_dll_exit(xxemul_windows *process, uint32_t code, xxemul
     ++process->module_lifecycle_generation;
     for (i = 0u; i < process->module_count; ++i) if (process->modules[i].real && process->modules[i].live) {
         process->modules[i].references = 0u;
-        frame->unload_mask |= UINT32_C(1) << i;
+        frame->unload_mask |= UINT64_C(1) << i;
     }
     return win_dll_continue(process, 0, info);
 }

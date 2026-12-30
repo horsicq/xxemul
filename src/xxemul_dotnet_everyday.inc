@@ -2172,7 +2172,15 @@ static xxemul_status bcl_everyday_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_
     else if (!strcmp(m->type_name, "System.Enum")) status = everyday_enum_call(h, vm, m, a, count, out);
     else if (!strcmp(m->type_name, "System.Globalization.CultureInfo")) status = everyday_culture(h, vm, m, a, count, out);
     else if (!strcmp(m->type_name, "System.Console")) status = everyday_console(h, vm, m, count, out);
-    else if (!strcmp(m->type_name, "System.Environment")) {
+    else if (!strcmp(m->type_name, "System.Double") && EVERYDAY_MATCH("IsNaN", "(System.Double)System.Boolean", 1, 0)) {
+        if (a[0].kind != XXEMUL_DOTNET_VALUE_F) status = XXEMUL_STATUS_DECODE_ERROR;
+        else {
+            /* In binary64 only NaNs have a magnitude encoding above infinity. */
+            uint64_t magnitude = a[0].bits & UINT64_C(0x7fffffffffffffff);
+            *out = value(XXEMUL_DOTNET_VALUE_I4, magnitude > UINT64_C(0x7ff0000000000000));
+            status = XXEMUL_STATUS_OK;
+        }
+    } else if (!strcmp(m->type_name, "System.Environment")) {
         if (EVERYDAY_MATCH("get_ProcessorCount", "()System.Int32", 0, 0))
             *out = value(XXEMUL_DOTNET_VALUE_I4, 1);
         else if (EVERYDAY_MATCH("get_Is64BitProcess", "()System.Boolean", 0, 0)) {

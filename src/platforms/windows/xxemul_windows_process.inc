@@ -310,7 +310,15 @@ static int win_child_program(xxemul_windows *process, const char *application, c
     return 0;
 }
 
-static xxemul_status win_start_guest_process(xxemul_windows *process, const uint64_t *arg, int wide, int legacy, uint64_t *result)
+typedef struct win_command_start {
+    const char *application, *line;
+    uint64_t handles[3];
+} win_command_start;
+
+/* legacy is WinExec. A CRT command comes with legacy and start, without arg,
+ * and gets the handle of the process as the result. */
+static xxemul_status win_start_guest_process(xxemul_windows *process, const uint64_t *arg, int wide, int legacy,
+                                             const win_command_start *start, uint64_t *result)
 {
     char command[2048],application[1024],storage[2048],host[2048],cwd[1024];
     const char *argv[128];size_t argc=0u,slot,process_slot,thread_slot,i;
@@ -322,7 +330,10 @@ static xxemul_status win_start_guest_process(xxemul_windows *process, const uint
     win_child_process *child;xxemul_image_format format=XXEMUL_IMAGE_PE32;
     *result=0u;
     if(process->emulator->arch!=XXEMUL_ARCH_X86 || process->process_depth>=4u) { process->last_error=50u;return XXEMUL_STATUS_OK; }
-    if(legacy) {
+    if(start) {
+        startup_flags=0x100u;
+        memcpy(startup_handles,start->handles,sizeof(startup_handles));
+    } else if(legacy) {
         startup_show=(uint16_t)arg[1];
     } else {
         if(!arg[9] || !win_memory_span(process,arg[9],width*2u+8u) || !arg[8] ||
@@ -344,7 +355,10 @@ static xxemul_status win_start_guest_process(xxemul_windows *process, const uint
         }
     }
     command[0]=application[0]=0;
-    value=legacy?arg[0]:arg[1];
+    value=start?0u:legacy?arg[0]:arg[1];
+    if(start && (!win_copy(command,sizeof(command),start->line) || !win_copy(application,sizeof(application),start->application))) {
+        process->last_error=206u;return XXEMUL_STATUS_OK;
+    }
     if (value) {
         win_path_read read = win_guest_path_text(process,value,command,sizeof(command),wide);
         if (read != WIN_PATH_OK) { process->last_error = win_path_error(read, 206u); return XXEMUL_STATUS_OK; }
@@ -394,8 +408,8 @@ static xxemul_status win_start_guest_process(xxemul_windows *process, const uint
         if (!process->children[i].active && slot == WIN_MAX_CHILDREN) slot = i;
     }
     process_slot=thread_slot=WIN_MAX_HANDLES;
-    if(!legacy) for(i=0u;i<WIN_MAX_HANDLES;++i)if(!process->handles[i].in_use) {if(process_slot==WIN_MAX_HANDLES)process_slot=i;else{thread_slot=i;break;}}
-    if(slot==WIN_MAX_CHILDREN || (!legacy && thread_slot==WIN_MAX_HANDLES)) { process->last_error=4u;return XXEMUL_STATUS_OK; }
+    if(!legacy || start) for(i=0u;i<WIN_MAX_HANDLES;++i)if(!process->handles[i].in_use) {if(process_slot==WIN_MAX_HANDLES)process_slot=i;else{thread_slot=i;break;}}
+    if(slot==WIN_MAX_CHILDREN || ((!legacy || start) && thread_slot==WIN_MAX_HANDLES)) { process->last_error=4u;return XXEMUL_STATUS_OK; }
     if(!win_process_tree_prepare(process)) return XXEMUL_STATUS_OK;
     if(process->process_tree->processes>=8u || process->process_tree->next_id>UINT32_MAX-2u) {process->last_error=8u;return XXEMUL_STATUS_OK;}
     emulator=builtin_rundll32 ? win_rundll32_create_guest(command, argc>1u ? argv[1] : NULL, startup_flags&1u ? startup_show : 1u, &status) :
@@ -458,7 +472,7 @@ static xxemul_status win_start_guest_process(xxemul_windows *process, const uint
             }
         }
     }
-    if(!win_pipe_inherit_standard(process,child_process,!legacy && arg[4]!=0u,startup_handles,inherited_handles)) {
+    if(!win_pipe_inherit_standard(process,child_process,start!=NULL || (!legacy && arg[4]!=0u),startup_handles,inherited_handles)) {
         win_pipe_release_process(child_process);xxemul_destroy(emulator);return XXEMUL_STATUS_OK;
     }
     for(i=0u;i<3u;++i) child_process->standard_handles[i]=inherited_handles[i];
@@ -476,15 +490,18 @@ static xxemul_status win_start_guest_process(xxemul_windows *process, const uint
     child_process->job_id = process->job_id;
     (void)win_store(child_process,child_process->runtime_base+(win_word_size(emulator)==8u?0x40u:0x20u),win_word_size(emulator),child->process_id);
     (void)win_store(child_process,child_process->runtime_base+(win_word_size(emulator)==8u?0x48u:0x24u),win_word_size(emulator),child->thread_id);
-    if(legacy) {
+    if(legacy && !start) {
         process->child_tick=1u;*result=33u;return XXEMUL_STATUS_OK;
     }
-    for(i=0u;i<2u;++i) {
+    for(i=0u;i<(start?1u:2u);++i) {
         size_t h=i?thread_slot:process_slot;win_handle *entry=&process->handles[h];
         memset(entry,0,sizeof(*entry));entry->in_use=1u;entry->references=1u;entry->root_slot=(uint16_t)h;
         entry->kind=i?WIN_HANDLE_THREAD:WIN_HANDLE_PROCESS;entry->child_slot=(uint16_t)(slot+1u);
         if(!i)entry->process_access=0x1fffffu;
         entry->flags=i?thread_inherit:process_inherit;
+    }
+    if(start) {
+        process->child_tick=1u;*result=0x100u+process_slot;return XXEMUL_STATUS_OK;
     }
     (void)win_store(process,arg[9],width,0x100u+process_slot);
     (void)win_store(process,arg[9]+width,width,0x100u+thread_slot);
@@ -495,7 +512,7 @@ static xxemul_status win_start_guest_process(xxemul_windows *process, const uint
 
 static xxemul_status win_exec(xxemul_windows *process, const uint64_t *arg, uint64_t *result)
 {
-    xxemul_status status=win_start_guest_process(process,arg,0,1,result);
+    xxemul_status status=win_start_guest_process(process,arg,0,1,NULL,result);
     if(status==XXEMUL_STATUS_OK && !*result) {
         switch(process->last_error) {
         case 2u: case 3u: *result=process->last_error; break;

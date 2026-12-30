@@ -58,7 +58,16 @@ static xxemul_status reflection_activate(xxemul_dotnet_bcl_host *h, xxemul_dotne
     return xxemul_dotnet_vm_raise_detail(vm, "System.MissingMethodException", "No parameterless constructor defined for this object.", NULL);
 }
 
-enum { REF_IGNORE_CASE = 1, REF_INSTANCE = 4, REF_STATIC = 8, REF_PUBLIC = 16, REF_NONPUBLIC = 32 };
+enum {
+    REF_IGNORE_CASE = 1, REF_DECLARED_ONLY = 2, REF_INSTANCE = 4, REF_STATIC = 8,
+    REF_PUBLIC = 16, REF_NONPUBLIC = 32, REF_FLATTEN_HIERARCHY = 64
+};
+
+static const xxemul_dotnet_class *reflection_type_def(const xxemul_dotnet_program *program, uint32_t token)
+{
+    size_t index = (token & 0xffffffu) - 1u;
+    return (token >> 24) == 2 && index < program->type_def_count ? program->types + index : NULL;
+}
 
 static int reflection_visible(unsigned flags, unsigned modifiers)
 {
@@ -66,20 +75,20 @@ static int reflection_visible(unsigned flags, unsigned modifiers)
            (flags & ((modifiers & 7) == 6 ? REF_PUBLIC : REF_NONPUBLIC));
 }
 
-/* RuntimeType lowercases the lookup key using invariant casing, then compares
- * it to the metadata name with OrdinalIgnoreCase. */
+/* Framework reflection requires matching lowercase keys as well as an
+ * ordinal match. Uppercase alone conflates final sigma with sigma and
+ * the micro sign with Greek mu. Keep the original scalars for both tests. */
 static int reflection_scalar_matches(uint32_t declared, uint32_t requested)
 {
     uint32_t a, b;
-    if ((declared | requested) < 128) return everyday_upper((uint16_t)declared) == everyday_upper((uint16_t)requested);
-    requested = xx_string_scalar_to_lower(requested);
     if (declared == requested) return 1;
-    /* Ordinal casing keeps dotless i and long s distinct from ASCII I and S. */
+    if ((declared | requested) < 128) return everyday_upper((uint16_t)declared) == everyday_upper((uint16_t)requested);
     if ((declared < 128) != (requested < 128)) return 0;
+    if (xx_string_scalar_to_lower(declared) != xx_string_scalar_to_lower(requested)) return 0;
     if (xx_string_scalar_upper_single(declared, &a)) return xx_string_scalar_upper_single(requested, &b) && a == b;
     /* Never expand a character into a sequence. Greek letters with iota
      * subscript and their titlecase forms expand but share a lowercase. */
-    return !xx_string_scalar_upper_single(requested, &b) && xx_string_scalar_to_lower(declared) == requested;
+    return !xx_string_scalar_upper_single(requested, &b);
 }
 
 static int reflection_matches(unsigned flags, const char *name, const char *requested)
@@ -128,6 +137,8 @@ static xxemul_status reflection_invoke(xxemul_dotnet_bcl_host *h, xxemul_dotnet_
     const xxemul_dotnet_signature *sig = &method->signature;
     size_t i, n = 0, offset = sig->has_this ? 1 : 0;
     xxemul_dotnet_value *arguments = NULL, result = {0};
+    xxemul_dotnet_root *roots = NULL;
+    size_t rooted = 0;
     xxemul_status status;
     if (!sig->supported || sig->generic) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     if (offset && !reflection_target(vm, receiver, method->info.type_name))
@@ -143,6 +154,7 @@ static xxemul_status reflection_invoke(xxemul_dotnet_bcl_host *h, xxemul_dotnet_
     for (i = 0; i < n; ++i) {
         const xxemul_dotnet_type *type = sig->parameters + i;
         xxemul_dotnet_value item, *arg = arguments + offset + i;
+        uint8_t from = 0, to = 0;
         status = xxemul_dotnet_vm_array_get(vm, (uint32_t)parameters.bits, i, &item);
         if (status != XXEMUL_STATUS_OK) goto done;
         if (type->element_type == 16) {
@@ -151,14 +163,43 @@ static xxemul_status reflection_invoke(xxemul_dotnet_bcl_host *h, xxemul_dotnet_
         }
         *arg = xxemul_dotnet_vm_default_value(vm, type);
         if (!item.bits) continue;
+        if (collection_nullable(type)) {
+            /* A nonempty Nullable<T> boxes as T. Invoke accepts that
+             * exact box, without the widening used for ordinary T. */
+            const char *name = xxemul_dotnet_vm_object_type(vm, (uint32_t)item.bits);
+            xxemul_dotnet_value unboxed, present = value(XXEMUL_DOTNET_VALUE_I4, 1);
+            if (!name || strcmp(name, type->arguments->name)) {
+                status = xxemul_dotnet_vm_raise_type(vm, "System.ArgumentException");
+                goto done;
+            }
+            if (!roots) {
+                roots = host_alloc(h, n * sizeof(*roots));
+                if (!roots) { status = XXEMUL_STATUS_LIMIT_REACHED; goto done; }
+            }
+            status = xxemul_dotnet_vm_unbox(vm, (uint32_t)item.bits, &unboxed);
+            if (status == XXEMUL_STATUS_OK)
+                status = xxemul_dotnet_vm_struct_field(vm, type, arg, type->arguments, 1, 1, &unboxed);
+            if (status != XXEMUL_STATUS_OK) goto done;
+            /* Later conversions may allocate before the call frame exists. */
+            xxemul_dotnet_vm_push_root(vm, roots + rooted++, *arg);
+            status = xxemul_dotnet_vm_struct_field(vm, type, arg, &collection_bool, 0, 1, &present);
+            if (status != XXEMUL_STATUS_OK) goto done;
+            continue;
+        }
         if (!reflection_target(vm, item, type->name)) {
-            status = xxemul_dotnet_vm_raise_type(vm, "System.ArgumentException");
-            goto done;
+            const char *name = xxemul_dotnet_vm_object_type(vm, (uint32_t)item.bits);
+            from = name ? everyday_number_kind(vm, name) : 0;
+            to = everyday_number_kind(vm, type->name);
+            if (!from || (from != to && !everyday_can_widen(from, to))) {
+                status = xxemul_dotnet_vm_raise_type(vm, "System.ArgumentException");
+                goto done;
+            }
         }
         if (arg->kind == XXEMUL_DOTNET_VALUE_OBJECT) *arg = item;
         else {
             status = xxemul_dotnet_vm_unbox(vm, (uint32_t)item.bits, arg);
             if (status != XXEMUL_STATUS_OK) goto done;
+            if (from != to) *arg = everyday_widen(vm, from, to, *arg);
         }
     }
     ++h->statistics.reflected_invocations;
@@ -177,154 +218,331 @@ static xxemul_status reflection_invoke(xxemul_dotnet_bcl_host *h, xxemul_dotnet_
         xxemul_dotnet_vm_pop_root(vm, &root);
     }
 done:
+    while (rooted) xxemul_dotnet_vm_pop_root(vm, roots + --rooted);
+    if (roots) host_free(h, roots, n * sizeof(*roots));
     if (arguments) host_free(h, arguments, (n + offset) * sizeof(*arguments));
     return status;
 }
 
-static xxemul_status reflection_members(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm,
-                                        const xxemul_dotnet_class *definition, const char *requested, unsigned flags,
-                                        int fields, xxemul_dotnet_value *out)
+/* Direct member lists occupy consecutive rows. With FieldPtr or MethodPtr
+ * indirection we have to use the owner tokens on the definitions instead. */
+static void reflection_range(const xxemul_dotnet_program *program, const xxemul_dotnet_class *type,
+                             bcl_kind kind, size_t *begin, size_t *end)
 {
-    const xxemul_dotnet_program *program = xxemul_dotnet_vm_get_program(vm);
-    const char *class_name = fields ? "System.Reflection.FieldInfo" : "System.Reflection.MethodInfo";
-    size_t limit = fields ? program->field_count : program->method_def_count;
-    size_t i, count = 0, selected = 0, at = 0;
-    xxemul_dotnet_root root;
-    uint32_t array = 0;
-    xxemul_status status = XXEMUL_STATUS_OK;
-    int pass;
-    if (!definition || definition->is_generic) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    /* Resolve ambiguity before allocating a handle, and count the
-     * matches before allocating a caller-visible array. */
-    for (pass = 0; pass < 2; ++pass) {
-        for (i = pass && requested ? selected : 0; i < limit; ++i) {
+    if (program->indirect_member_lists) {
+        *begin = 0;
+        *end = kind == BCL_FIELD ? program->field_count : program->method_def_count;
+    } else {
+        *begin = (kind == BCL_FIELD ? type->field_begin : type->method_begin) - 1u;
+        *end = (kind == BCL_FIELD ? type->field_end : type->method_end) - 1u;
+    }
+}
+
+/* Only a virtual override inherits its predecessor's slot (and attributes).
+ * A newslot with the same signature starts a fresh chain. */
+static const xxemul_dotnet_method *reflection_parent_method(const xxemul_dotnet_program *program,
+                                                            const xxemul_dotnet_method *method)
+{
+    const xxemul_dotnet_class *type = reflection_type_def(program, method->owner_token);
+    size_t i, depth;
+    if ((method->info.flags & 0x140) != 0x40) return NULL;
+    for (depth = 0; type && depth < program->type_def_count; ++depth) {
+        size_t end;
+        type = reflection_type_def(program, type->extends_token);
+        if (!type) break;
+        reflection_range(program, type, BCL_METHOD, &i, &end);
+        for (; i < end; ++i) {
+            const xxemul_dotnet_method *base = program->methods + i;
+            if (base->owner_token == type->token && (base->info.flags & 0x40) &&
+                !strcmp(base->info.name, method->info.name) && !strcmp(base->info.signature, method->info.signature))
+                return base;
+        }
+    }
+    return NULL;
+}
+
+typedef struct reflection_member {
+    const char *name;
+    size_t index, setter;
+    unsigned modifiers;
+    const xxemul_dotnet_method *overrides;
+} reflection_member;
+
+static const char *reflection_property_type(const xxemul_dotnet_program *program, size_t getter, size_t setter)
+{
+    return getter == SIZE_MAX ? program->methods[setter].signature.parameters[0].name :
+                                program->methods[getter].signature.return_type.name;
+}
+
+static int reflection_same_parameters(const xxemul_dotnet_signature *left, const xxemul_dotnet_signature *right)
+{
+    size_t i;
+    if (left->parameter_count != right->parameter_count || left->generic != right->generic) return 0;
+    for (i = 0; i < left->parameter_count; ++i)
+        if (strcmp(left->parameters[i].name, right->parameters[i].name)) return 0;
+    return 1;
+}
+
+/* Visit local types from most to least derived. Keep the actual definition
+ * indices so field access, invocation and attribute tokens use the owner. */
+static xxemul_status reflection_collect(const xxemul_dotnet_program *program, const xxemul_dotnet_class *definition,
+                                        const char *requested, unsigned flags, bcl_kind kind,
+                                        reflection_member *members, size_t *count)
+{
+    const xxemul_dotnet_class *type;
+    size_t i, j, used = 0;
+    for (type = definition; type; type = reflection_type_def(program, type->extends_token)) {
+        size_t first = used, end;
+        reflection_range(program, type, kind, &i, &end);
+        for (; i < end; ++i) {
+            const xxemul_dotnet_method *method = NULL;
             const char *name;
-            bcl_object *record;
-            if (fields) {
+            unsigned modifiers;
+            if (kind == BCL_FIELD) {
                 const xxemul_dotnet_field *field = program->fields + i;
-                if (field->owner_token != definition->token || !reflection_visible(flags, field->flags)) continue;
+                if (field->owner_token != type->token) continue;
                 name = field->name;
+                modifiers = field->flags;
             } else {
-                const xxemul_dotnet_method *method = program->methods + i;
-                if (method->owner_token != definition->token || !reflection_visible(flags, method->info.flags)) continue;
+                method = program->methods + i;
+                if (method->owner_token != type->token) continue;
                 name = method->info.name;
+                modifiers = method->info.flags;
                 if (!strcmp(name, ".ctor") || !strcmp(name, ".cctor")) continue;
             }
-            if (!reflection_matches(flags, name, requested)) continue;
-            if (!pass) {
-                selected = i;
-                ++count;
+            if (type != definition && ((modifiers & 7) <= 1 || ((modifiers & 0x10) && !(flags & REF_FLATTEN_HIERARCHY))))
+                continue;
+            if (kind == BCL_PROPERTY) {
+                int getter = !strncmp(name, "get_", 4);
+                const char *property_type;
+                if (!(modifiers & 0x800) || (!getter && strncmp(name, "set_", 4))) continue;
+                name += 4;
+                if (!reflection_matches(flags, name, requested)) continue;
+                if (method->signature.parameter_count != (getter ? 0u : 1u)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                property_type = getter ? method->signature.return_type.name : method->signature.parameters[0].name;
+                /* Hide a base property by name and signature, never combine
+                 * its accessors with those of the derived declaration. */
+                for (j = 0; j < used; ++j)
+                    if (!strcmp(members[j].name, name) && !((members[j].modifiers ^ modifiers) & 0x10) &&
+                        !strcmp(reflection_property_type(program, members[j].index, members[j].setter), property_type))
+                        break;
+                if (j < first) continue;
+                if (j == used) members[used++] = (reflection_member){name, SIZE_MAX, SIZE_MAX, modifiers, NULL};
+                if (getter) members[j].index = i;
+                else members[j].setter = i;
+                if ((modifiers & 7) == 6) members[j].modifiers = modifiers;
                 continue;
             }
-            status = new_host_object(h, vm, class_name, fields ? BCL_FIELD : BCL_METHOD, &record);
-            if (status != XXEMUL_STATUS_OK) break;
-            record->module = module_for(h, program);
-            record->index = i;
-            record->name = host_string(h, name, strlen(name));
-            if (!record->name) { status = XXEMUL_STATUS_LIMIT_REACHED; break; }
-            if (requested) {
-                *out = object_value(record->reference);
-                return XXEMUL_STATUS_OK;
+            if (!reflection_matches(flags, name, requested) || !reflection_visible(flags, modifiers)) continue;
+            if (kind == BCL_METHOD && (modifiers & 0x40)) {
+                for (j = 0; j < first; ++j) if (members[j].overrides == method) break;
+                if (j < first) {
+                    /* Keep the most derived method, but use the slot's origin
+                     * when deciding whether it overrides a framework method. */
+                    members[j].modifiers |= modifiers & 0x100u;
+                    members[j].overrides = reflection_parent_method(program, method);
+                    continue;
+                }
             }
-            status = xxemul_dotnet_vm_array_set(vm, array, at++, object_value(record->reference));
-            if (status != XXEMUL_STATUS_OK) break;
-        }
-        if (!pass) {
-            if (requested) {
-                if (count > 1) return xxemul_dotnet_vm_raise_type(vm, "System.Reflection.AmbiguousMatchException");
-                if (!count) { *out = object_value(0); return XXEMUL_STATUS_OK; }
-                limit = selected + 1;
-            } else {
-                status = xxemul_dotnet_vm_new_array(vm, class_name, count, &array);
-                if (status != XXEMUL_STATUS_OK) return status;
-                xxemul_dotnet_vm_push_root(vm, &root, object_value(array));
+            if (requested && first) {
+                /* A named field or same-parameter method resolves to the
+                 * nearest declaration. Other overloads are ambiguous. */
+                if (kind == BCL_FIELD || reflection_same_parameters(&program->methods[members[0].index].signature,
+                                                                   &method->signature)) continue;
             }
+            members[used++] = (reflection_member){name, i, SIZE_MAX, modifiers,
+                                                 method ? reflection_parent_method(program, method) : NULL};
         }
+        if (flags & REF_DECLARED_ONLY) break;
+    }
+    if (kind == BCL_PROPERTY) {
+        /* Visibility depends on both accessors. */
+        for (i = j = 0; i < used; ++i)
+            if (reflection_visible(flags, members[i].modifiers)) members[j++] = members[i];
+        used = j;
+    }
+    *count = used;
+    return XXEMUL_STATUS_OK;
+}
+
+/* External TypeRefs have no MethodDef rows in the guest. Keep declarations
+ * separate from guest tokens and walk their owners from derived to base. */
+typedef struct reflection_builtin {
+    const char *owner;
+    bcl_kind kind;
+    const char *name, *result, *parameter, *second;
+} reflection_builtin;
+
+static const reflection_builtin reflection_bases[] = {
+    {"System.Object", BCL_METHOD, "Equals", "System.Boolean", "System.Object", NULL},
+    {"System.Object", BCL_METHOD, "GetHashCode", "System.Int32", NULL, NULL},
+    {"System.Object", BCL_METHOD, "GetType", "System.Type", NULL, NULL},
+    {"System.Object", BCL_METHOD, "ToString", "System.String", NULL, NULL},
+    {"System.ValueType", BCL_METHOD, "Equals", "System.Boolean", "System.Object", NULL},
+    {"System.ValueType", BCL_METHOD, "GetHashCode", "System.Int32", NULL, NULL},
+    {"System.ValueType", BCL_METHOD, "ToString", "System.String", NULL, NULL},
+    {"System.Enum", BCL_METHOD, "Equals", "System.Boolean", "System.Object", NULL},
+    {"System.Enum", BCL_METHOD, "GetHashCode", "System.Int32", NULL, NULL},
+    {"System.Enum", BCL_METHOD, "ToString", "System.String", NULL, NULL},
+    {"System.Enum", BCL_METHOD, "ToString", "System.String", "System.String", NULL},
+    {"System.Enum", BCL_METHOD, "ToString", "System.String", "System.IFormatProvider", NULL},
+    {"System.Enum", BCL_METHOD, "ToString", "System.String", "System.String", "System.IFormatProvider"},
+    {"System.Enum", BCL_METHOD, "CompareTo", "System.Int32", "System.Object", NULL},
+    {"System.Enum", BCL_METHOD, "HasFlag", "System.Boolean", "System.Enum", NULL},
+    {"System.Enum", BCL_METHOD, "GetTypeCode", "System.TypeCode", NULL, NULL},
+    {"System.Attribute", BCL_METHOD, "Equals", "System.Boolean", "System.Object", NULL},
+    {"System.Attribute", BCL_METHOD, "GetHashCode", "System.Int32", NULL, NULL},
+    {"System.Attribute", BCL_METHOD, "get_TypeId", "System.Object", NULL, NULL},
+    {"System.Attribute", BCL_METHOD, "Match", "System.Boolean", "System.Object", NULL},
+    {"System.Attribute", BCL_METHOD, "IsDefaultAttribute", "System.Boolean", NULL, NULL},
+    {"System.Attribute", BCL_PROPERTY, "TypeId", "System.Object", NULL, NULL},
+    {"System.Exception", BCL_METHOD, "get_Data", "System.Collections.IDictionary", NULL, NULL},
+    {"System.Exception", BCL_METHOD, "GetBaseException", "System.Exception", NULL, NULL},
+    {"System.Exception", BCL_METHOD, "get_InnerException", "System.Exception", NULL, NULL},
+    {"System.Exception", BCL_METHOD, "get_TargetSite", "System.Reflection.MethodBase", NULL, NULL},
+    {"System.Exception", BCL_METHOD, "get_StackTrace", "System.String", NULL, NULL},
+    {"System.Exception", BCL_METHOD, "get_HelpLink", "System.String", NULL, NULL},
+    {"System.Exception", BCL_METHOD, "set_HelpLink", "System.Void", "System.String", NULL},
+    {"System.Exception", BCL_METHOD, "get_Source", "System.String", NULL, NULL},
+    {"System.Exception", BCL_METHOD, "set_Source", "System.Void", "System.String", NULL},
+    {"System.Exception", BCL_METHOD, "ToString", "System.String", NULL, NULL},
+    {"System.Exception", BCL_METHOD, "get_HResult", "System.Int32", NULL, NULL},
+    {"System.Exception", BCL_METHOD, "GetType", "System.Type", NULL, NULL},
+    {"System.Exception", BCL_METHOD, "get_Message", "System.String", NULL, NULL},
+    {"System.Exception", BCL_METHOD, "GetObjectData", "System.Void", "System.Runtime.Serialization.SerializationInfo", "System.Runtime.Serialization.StreamingContext"},
+    {"System.Exception", BCL_PROPERTY, "Message", "System.String", NULL, NULL},
+    {"System.Exception", BCL_PROPERTY, "Data", "System.Collections.IDictionary", NULL, NULL},
+    {"System.Exception", BCL_PROPERTY, "InnerException", "System.Exception", NULL, NULL},
+    {"System.Exception", BCL_PROPERTY, "TargetSite", "System.Reflection.MethodBase", NULL, NULL},
+    {"System.Exception", BCL_PROPERTY, "StackTrace", "System.String", NULL, NULL},
+    {"System.Exception", BCL_PROPERTY, "HelpLink", "System.String", NULL, NULL},
+    {"System.Exception", BCL_PROPERTY, "Source", "System.String", NULL, NULL},
+    {"System.Exception", BCL_PROPERTY, "HResult", "System.Int32", NULL, NULL},
+    {"System.ArgumentException", BCL_METHOD, "get_Message", "System.String", NULL, NULL},
+    {"System.ArgumentException", BCL_METHOD, "get_ParamName", "System.String", NULL, NULL},
+    {"System.ArgumentException", BCL_METHOD, "GetObjectData", "System.Void", "System.Runtime.Serialization.SerializationInfo", "System.Runtime.Serialization.StreamingContext"},
+    {"System.ArgumentException", BCL_PROPERTY, "Message", "System.String", NULL, NULL},
+    {"System.ArgumentException", BCL_PROPERTY, "ParamName", "System.String", NULL, NULL}
+};
+
+static const char *reflection_framework_parent(const char *owner)
+{
+    if (!strcmp(owner, "System.Enum")) return "System.ValueType";
+    if (!strcmp(owner, "System.ValueType") || !strcmp(owner, "System.Attribute") ||
+        !strcmp(owner, "System.EventArgs") || !strcmp(owner, "System.Exception")) return "System.Object";
+    return parent_type(owner);
+}
+
+static int reflection_builtin_hides(const reflection_builtin *nearer, const reflection_builtin *base, int named)
+{
+    if (strcmp(nearer->name, base->name)) return 0;
+    /* Exception.GetType introduces a new slot. Enumeration keeps both,
+     * but single-member lookup chooses the nearest declaration. */
+    if (!named && !strcmp(base->name, "GetType")) return 0;
+    if (base->kind == BCL_PROPERTY) return !strcmp(nearer->result, base->result);
+    if (!base->parameter || !nearer->parameter) return base->parameter == nearer->parameter;
+    if (strcmp(base->parameter, nearer->parameter)) return 0;
+    if (!base->second || !nearer->second) return base->second == nearer->second;
+    return !strcmp(base->second, nearer->second);
+}
+
+static int reflection_hides_builtin(const xxemul_dotnet_program *program, const reflection_member *local,
+                                    const reflection_builtin *base, int named)
+{
+    const xxemul_dotnet_signature *sig;
+    if (strcmp(local->name, base->name)) return 0;
+    if (base->kind == BCL_PROPERTY)
+        return !strcmp(reflection_property_type(program, local->index, local->setter), base->result);
+    if (!named && (local->modifiers & 0x140) != 0x40) return 0; /* virtual, reuse slot */
+    sig = &program->methods[local->index].signature;
+    if (!sig->supported || sig->generic) return 0;
+    if (!base->parameter) return !sig->parameter_count;
+    if (!sig->parameter_count || strcmp(sig->parameters[0].name, base->parameter)) return 0;
+    if (base->second)
+        return sig->parameter_count == 2 && !strcmp(sig->parameters[1].name, base->second);
+    return sig->parameter_count == 1;
+}
+
+static xxemul_status reflection_members(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm,
+                                        const xxemul_dotnet_class *definition, const char *requested, unsigned flags,
+                                        bcl_kind kind, xxemul_dotnet_value *out)
+{
+    const xxemul_dotnet_program *program = xxemul_dotnet_vm_get_program(vm);
+    const char *class_name = kind == BCL_FIELD ? "System.Reflection.FieldInfo" :
+                             kind == BCL_METHOD ? "System.Reflection.MethodInfo" : "System.Reflection.PropertyInfo";
+    const xxemul_dotnet_class *type;
+    reflection_member *members;
+    size_t capacity = 0, count = 0, depth = 0, i;
+    size_t local, extra = 0;
+    const char *owner = NULL;
+    xxemul_dotnet_root root;
+    uint32_t array = 0;
+    xxemul_status status;
+    if (!definition || definition->is_generic) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    /* Bound the walk even on cyclic metadata. The list ranges give the
+     * number of records, including when MethodPtr or FieldPtr is used. */
+    for (type = definition; type; type = reflection_type_def(program, type->extends_token)) {
+        size_t n = kind == BCL_FIELD ? type->field_end - type->field_begin : type->method_end - type->method_begin;
+        if (++depth > program->type_def_count || n > SIZE_MAX / sizeof(*members) - capacity)
+            return XXEMUL_STATUS_LIMIT_REACHED;
+        capacity += n;
+        if (flags & REF_DECLARED_ONLY) break;
+        if (kind != BCL_FIELD && reflection_visible(flags, 6) && (type->extends_token >> 24) == 1) {
+            owner = xxemul_dotnet_type_name(program, type->extends_token);
+            if (owner) extra = sizeof(reflection_bases) / sizeof(*reflection_bases);
+        }
+    }
+    if (extra > SIZE_MAX / sizeof(*members) - capacity) return XXEMUL_STATUS_LIMIT_REACHED;
+    capacity += extra;
+    members = host_alloc(h, capacity * sizeof(*members));
+    if (!members) return XXEMUL_STATUS_LIMIT_REACHED;
+    status = reflection_collect(program, definition, requested, flags, kind, members, &count);
+    if (status != XXEMUL_STATUS_OK) goto done;
+    local = count;
+    for (; owner; owner = reflection_framework_parent(owner)) {
+        for (i = 0; i < extra; ++i) {
+            const reflection_builtin *base = reflection_bases + i;
+            size_t j;
+            if (kind != base->kind || strcmp(owner, base->owner) || !reflection_matches(flags, base->name, requested)) continue;
+            for (j = 0; j < local; ++j)
+                if (reflection_hides_builtin(program, members + j, base, requested != NULL)) break;
+            if (j < local) continue;
+            for (; j < count; ++j)
+                if (reflection_builtin_hides(reflection_bases + members[j].index, base, requested != NULL)) break;
+            if (j == count) members[count++] = (reflection_member){base->name, i, SIZE_MAX, 6, NULL};
+        }
+    }
+    if (requested) {
+        if (count > 1) {
+            status = xxemul_dotnet_vm_raise_type(vm, "System.Reflection.AmbiguousMatchException");
+            goto done;
+        }
+        *out = object_value(0);
+    } else {
+        status = xxemul_dotnet_vm_new_array(vm, class_name, count, &array);
+        if (status != XXEMUL_STATUS_OK) goto done;
+        xxemul_dotnet_vm_push_root(vm, &root, object_value(array));
+    }
+    for (i = 0; status == XXEMUL_STATUS_OK && i < count; ++i) {
+        const reflection_member *member = members + i;
+        bcl_object *record;
+        status = new_host_object(h, vm, class_name, i < local ? kind : BCL_FRAMEWORK_MEMBER, &record);
+        if (status != XXEMUL_STATUS_OK) break;
+        record->module = module_for(h, program);
+        record->reflected_type = definition->token;
+        record->index = member->index;
+        record->position = member->setter;
+        record->name = host_string(h, member->name, strlen(member->name));
+        if (!record->name) { status = XXEMUL_STATUS_LIMIT_REACHED; break; }
+        if (requested) *out = object_value(record->reference);
+        else status = xxemul_dotnet_vm_array_set(vm, array, i, object_value(record->reference));
     }
     if (!requested) {
         if (status == XXEMUL_STATUS_OK) *out = object_value(array);
         xxemul_dotnet_vm_pop_root(vm, &root);
     }
-    return status;
-}
-
-typedef struct reflection_property {
-    const char *name;
-    size_t getter, setter;
-    unsigned modifiers;
-    int visible;
-} reflection_property;
-
-static xxemul_status reflection_new_property(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm,
-                                              const reflection_property *property, xxemul_dotnet_value *out)
-{
-    bcl_object *record;
-    xxemul_status status = new_host_object(h, vm, "System.Reflection.PropertyInfo", BCL_PROPERTY, &record);
-    if (status != XXEMUL_STATUS_OK) return status;
-    record->index = property->getter;
-    record->position = property->setter;
-    record->name = host_string(h, property->name, strlen(property->name));
-    if (!record->name) return XXEMUL_STATUS_LIMIT_REACHED;
-    *out = object_value(record->reference);
-    return XXEMUL_STATUS_OK;
-}
-
-static xxemul_status reflection_properties(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm,
-                                           const xxemul_dotnet_class *definition, const char *selected, unsigned flags,
-                                           xxemul_dotnet_value *out)
-{
-    const xxemul_dotnet_program *program = xxemul_dotnet_vm_get_program(vm);
-    reflection_property properties[128];
-    size_t i, j, count = 0, visible = 0;
-    uint32_t array;
-    xxemul_dotnet_root root;
-    xxemul_status status;
-    if (!definition || definition->is_generic) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    /* Simple C# properties are identified by their special-name accessors.
-     * Indexers and nonstandard property accessor signatures stop explicitly. */
-    for (i = 0; i < program->method_def_count; ++i) {
-        const xxemul_dotnet_method *method = program->methods + i;
-        const char *name = method->info.name;
-        int getter = !strncmp(name, "get_", 4), setter = !strncmp(name, "set_", 4);
-        if (method->owner_token != definition->token || !(method->info.flags & 0x800) || !(getter || setter)) continue;
-        if (method->signature.parameter_count != (getter ? 0u : 1u)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-        name += 4;
-        for (j = 0; j < count; ++j) if (!strcmp(properties[j].name, name)) break;
-        if (j == count) {
-            if (count == sizeof(properties) / sizeof(*properties)) return XXEMUL_STATUS_LIMIT_REACHED;
-            properties[count++] = (reflection_property){name, SIZE_MAX, SIZE_MAX, method->info.flags, 0};
-        }
-        if (getter) properties[j].getter = i;
-        else properties[j].setter = i;
-        if ((method->info.flags & 7) == 6) properties[j].modifiers = method->info.flags;
-    }
-    for (i = 0; i < count; ++i) {
-        properties[i].visible = reflection_visible(flags, properties[i].modifiers);
-        visible += properties[i].visible;
-    }
-    if (selected) {
-        const reflection_property *match = NULL;
-        for (i = 0; i < count; ++i) {
-            if (!properties[i].visible || !reflection_matches(flags, properties[i].name, selected)) continue;
-            if (match) return xxemul_dotnet_vm_raise_type(vm, "System.Reflection.AmbiguousMatchException");
-            match = properties + i;
-        }
-        if (match) return reflection_new_property(h, vm, match, out);
-        *out = object_value(0);
-        return XXEMUL_STATUS_OK;
-    }
-    status = xxemul_dotnet_vm_new_array(vm, "System.Reflection.PropertyInfo", visible, &array);
-    if (status != XXEMUL_STATUS_OK) return status;
-    xxemul_dotnet_vm_push_root(vm, &root, object_value(array));
-    for (i = 0, j = 0; status == XXEMUL_STATUS_OK && i < count; ++i) {
-        if (properties[i].visible) {
-            xxemul_dotnet_value property;
-            status = reflection_new_property(h, vm, properties + i, &property);
-            if (status == XXEMUL_STATUS_OK) status = xxemul_dotnet_vm_array_set(vm, array, j++, property);
-        }
-    }
-    if (status == XXEMUL_STATUS_OK) *out = object_value(array);
-    xxemul_dotnet_vm_pop_root(vm, &root);
+done:
+    host_free(h, members, capacity * sizeof(*members));
     return status;
 }
 
@@ -334,10 +552,9 @@ static xxemul_status reflection_property_call(xxemul_dotnet_bcl_host *h, xxemul_
 {
     const xxemul_dotnet_program *program = xxemul_dotnet_vm_get_program(vm);
     const char *name = m->name;
-    const xxemul_dotnet_method *accessor = program->methods + (property->index == SIZE_MAX ? property->position : property->index);
     if (count == 1 && !strcmp(name, "get_Name")) return text_result(vm, property->name, strlen(property->name), out);
     if (count == 1 && !strcmp(name, "get_PropertyType")) {
-        *type_name = property->index == SIZE_MAX ? accessor->signature.parameters[0].name : accessor->signature.return_type.name;
+        *type_name = reflection_property_type(program, property->index, property->position);
         return XXEMUL_STATUS_OK;
     }
     if (count == 1 && (!strcmp(name, "get_CanRead") || !strcmp(name, "get_CanWrite"))) {
@@ -353,9 +570,10 @@ static xxemul_status reflection_property_call(xxemul_dotnet_bcl_host *h, xxemul_
 }
 
 static xxemul_status reflection_attribute(xxemul_dotnet_vm *vm, const xxemul_dotnet_local_attribute *attribute,
-                                          size_t index, xxemul_dotnet_value *out)
+                                          xxemul_dotnet_value *out)
 {
     const xxemul_dotnet_program *program = xxemul_dotnet_vm_get_program(vm);
+    size_t index = (attribute->constructor & 0xffffffu) - 1u;
     const xxemul_dotnet_method *ctor = program->methods + index;
     const uint8_t *blob = attribute->data;
     xxemul_dotnet_value args[9];
@@ -400,49 +618,6 @@ done:
     return status;
 }
 
-static xxemul_status reflection_attributes(xxemul_dotnet_vm *vm, uint32_t owner,
-                                           const char *type, int defined, int single, xxemul_dotnet_value *out)
-{
-    const xxemul_dotnet_program *program = xxemul_dotnet_vm_get_program(vm);
-    size_t i, count = 0, match = 0;
-    uint32_t array;
-    xxemul_dotnet_root root;
-    xxemul_status status;
-    if (!owner || !reflection_local_type(program, type)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    for (i = 0; i < program->local_attribute_count; ++i) {
-        const xxemul_dotnet_local_attribute *attribute = program->local_attributes + i;
-        size_t method = (attribute->constructor & 0xffffffu) - 1u;
-        if (attribute->owner == owner && method < program->method_def_count &&
-            xxemul_dotnet_vm_type_is(vm, program->methods[method].info.type_name, type) == 1) { match = i; ++count; }
-    }
-    if (single) {
-        if (count > 1) return xxemul_dotnet_vm_raise_type(vm, "System.Reflection.AmbiguousMatchException");
-        if (!count) { *out = object_value(0); return XXEMUL_STATUS_OK; }
-        return reflection_attribute(vm, program->local_attributes + match,
-                                    (program->local_attributes[match].constructor & 0xffffffu) - 1u, out);
-    }
-    if (defined) {
-        *out = value(XXEMUL_DOTNET_VALUE_I4, count != 0);
-        return XXEMUL_STATUS_OK;
-    }
-    status = xxemul_dotnet_vm_new_array(vm, type, count, &array);
-    if (status != XXEMUL_STATUS_OK) return status;
-    xxemul_dotnet_vm_push_root(vm, &root, object_value(array));
-    for (i = 0, count = 0; status == XXEMUL_STATUS_OK && i < program->local_attribute_count; ++i) {
-        const xxemul_dotnet_local_attribute *attribute = program->local_attributes + i;
-        size_t method = (attribute->constructor & 0xffffffu) - 1u;
-        if (attribute->owner == owner && method < program->method_def_count &&
-            xxemul_dotnet_vm_type_is(vm, program->methods[method].info.type_name, type) == 1) {
-            xxemul_dotnet_value instance;
-            status = reflection_attribute(vm, attribute, method, &instance);
-            if (status == XXEMUL_STATUS_OK) status = xxemul_dotnet_vm_array_set(vm, array, count++, instance);
-        }
-    }
-    if (status == XXEMUL_STATUS_OK) *out = object_value(array);
-    xxemul_dotnet_vm_pop_root(vm, &root);
-    return status;
-}
-
 static uint32_t reflection_token(const xxemul_dotnet_program *program, const bcl_object *record)
 {
     if (!record) return 0;
@@ -456,6 +631,85 @@ static uint32_t reflection_token(const xxemul_dotnet_program *program, const bcl
     if (record->kind == BCL_FIELD) return program->fields[record->index].token;
     if (record->kind == BCL_METHOD) return program->methods[record->index].info.token;
     return 0;
+}
+
+static xxemul_status reflection_attributes(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm,
+                                           const bcl_object *record, const char *type, int inherit,
+                                           int defined, int single, xxemul_dotnet_value *out)
+{
+    const xxemul_dotnet_program *program = xxemul_dotnet_vm_get_program(vm);
+    const xxemul_dotnet_method *method = NULL;
+    const xxemul_dotnet_local_attribute **matches;
+    size_t i, j, count = 0, depth = 0;
+    uint32_t array, owner = reflection_token(program, record);
+    const xxemul_dotnet_class *declaring_type = reflection_type_def(program, owner);
+    xxemul_dotnet_root root;
+    xxemul_status status = XXEMUL_STATUS_OK;
+    /* Framework members have no guest metadata token and cannot carry
+     * a guest-defined attribute. Return the usual empty result for the
+     * requested API without looking at the reflected type's attributes. */
+    if (!record || (!owner && record->kind != BCL_FRAMEWORK_MEMBER) || !reflection_local_type(program, type))
+        return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if (record->kind == BCL_METHOD || record->kind == BCL_PROPERTY)
+        method = program->methods + (record->index == SIZE_MAX ? record->position : record->index);
+    matches = owner ? host_alloc(h, program->local_attribute_count * sizeof(*matches)) : NULL;
+    if (owner && !matches) return XXEMUL_STATUS_LIMIT_REACHED;
+    while (owner) {
+        size_t first = count;
+        if (++depth > program->type_def_count) { status = XXEMUL_STATUS_LIMIT_REACHED; goto done; }
+        for (i = 0; i < program->local_attribute_count; ++i) {
+            const xxemul_dotnet_local_attribute *attribute = program->local_attributes + i;
+            size_t index = (attribute->constructor & 0xffffffu) - 1u;
+            const xxemul_dotnet_method *ctor;
+            if (attribute->owner != owner || index >= program->method_def_count) continue;
+            ctor = program->methods + index;
+            if (xxemul_dotnet_vm_type_is(vm, ctor->info.type_name, type) != 1) continue;
+            if (depth > 1) {
+                const xxemul_dotnet_class *attribute_type = reflection_type_def(program, ctor->owner_token);
+                if (!attribute_type || (attribute_type->attribute_usage & XXEMUL_DOTNET_ATTRIBUTE_NO_INHERIT)) continue;
+                /* Suppress less-derived instances by actual attribute
+                 * type, even if different constructors were used. */
+                if (!(attribute_type->attribute_usage & XXEMUL_DOTNET_ATTRIBUTE_MULTIPLE)) {
+                    for (j = 0; j < first; ++j) {
+                        size_t previous = (matches[j]->constructor & 0xffffffu) - 1u;
+                        if (program->methods[previous].owner_token == ctor->owner_token) break;
+                    }
+                    if (j < first) continue;
+                }
+            }
+            if (count == program->local_attribute_count) { status = XXEMUL_STATUS_LIMIT_REACHED; goto done; }
+            matches[count++] = attribute;
+        }
+        if (!inherit) break;
+        if (declaring_type) {
+            declaring_type = reflection_type_def(program, declaring_type->extends_token);
+            owner = declaring_type ? declaring_type->token : 0;
+        } else if (method) {
+            method = reflection_parent_method(program, method);
+            if (!method) break;
+            owner = record->kind == BCL_PROPERTY ? method->property_token : method->info.token;
+        } else break;
+    }
+    if (defined) *out = value(XXEMUL_DOTNET_VALUE_I4, count != 0);
+    else if (single) {
+        if (count > 1) status = xxemul_dotnet_vm_raise_type(vm, "System.Reflection.AmbiguousMatchException");
+        else if (!count) *out = object_value(0);
+        else status = reflection_attribute(vm, matches[0], out);
+    } else {
+        status = xxemul_dotnet_vm_new_array(vm, type, count, &array);
+        if (status != XXEMUL_STATUS_OK) goto done;
+        xxemul_dotnet_vm_push_root(vm, &root, object_value(array));
+        for (i = 0; status == XXEMUL_STATUS_OK && i < count; ++i) {
+            xxemul_dotnet_value instance;
+            status = reflection_attribute(vm, matches[i], &instance);
+            if (status == XXEMUL_STATUS_OK) status = xxemul_dotnet_vm_array_set(vm, array, i, instance);
+        }
+        if (status == XXEMUL_STATUS_OK) *out = object_value(array);
+        xxemul_dotnet_vm_pop_root(vm, &root);
+    }
+done:
+    host_free(h, matches, program->local_attribute_count * sizeof(*matches));
+    return status;
 }
 
 static xxemul_status reflection_lookup(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm,
@@ -478,8 +732,8 @@ static xxemul_status reflection_lookup(xxemul_dotnet_bcl_host *h, xxemul_dotnet_
         if (!selected) return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentNullException", "Value cannot be null.", "name");
         if (memchr(selected, 0, length)) { *out = object_value(0); return XXEMUL_STATUS_OK; }
     }
-    if (m->name[3] == 'P') return reflection_properties(h, vm, definition, selected, flags, out);
-    return reflection_members(h, vm, definition, selected, flags, m->name[3] == 'F', out);
+    return reflection_members(h, vm, definition, selected, flags,
+                              m->name[3] == 'F' ? BCL_FIELD : m->name[3] == 'P' ? BCL_PROPERTY : BCL_METHOD, out);
 }
 
 static xxemul_status bcl_reflection_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm,
@@ -496,25 +750,51 @@ static xxemul_status bcl_reflection_call(xxemul_dotnet_bcl_host *h, xxemul_dotne
         (!strcmp(name, "op_Equality") || !strcmp(name, "op_Inequality"))) {
         int equal = a[0].bits == a[1].bits;
         if (!equal && a[0].bits && a[1].bits) {
-            uint32_t left = reflection_token(program, lookup(h, vm, (uint32_t)a[0].bits));
-            uint32_t right = reflection_token(program, lookup(h, vm, (uint32_t)a[1].bits));
-            equal = left && left == right;
+            const bcl_object *left = lookup(h, vm, (uint32_t)a[0].bits);
+            const bcl_object *right = lookup(h, vm, (uint32_t)a[1].bits);
+            uint32_t token = reflection_token(program, left);
+            equal = token && token == reflection_token(program, right) && left->reflected_type == right->reflected_type;
+            if (left && right && left->kind == BCL_FRAMEWORK_MEMBER && right->kind == BCL_FRAMEWORK_MEMBER)
+                equal = left->index == right->index && left->reflected_type == right->reflected_type && left->module == right->module;
         }
         *out = value(XXEMUL_DOTNET_VALUE_I4, (unsigned)(equal != !strcmp(name, "op_Inequality")));
         return XXEMUL_STATUS_OK;
     }
     if (!count) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     record = lookup(h, vm, (uint32_t)a[0].bits);
-    if ((count == 3 && m->has_this && (!strcmp(name, "GetCustomAttributes") || !strcmp(name, "IsDefined")) && !a[2].bits) ||
-        ((count == 2 || (count == 3 && !a[2].bits)) && !m->has_this && !strcmp(m->type_name, "System.Attribute") &&
-         !strcmp(name, "GetCustomAttribute"))) {
+    if ((count == 3 && m->has_this && (!strcmp(name, "GetCustomAttributes") || !strcmp(name, "IsDefined"))) ||
+        ((count == 2 || count == 3) && !m->has_this && !strcmp(m->type_name, "System.Attribute") &&
+         (!strcmp(name, "GetCustomAttribute") || !strcmp(name, "GetCustomAttributes") || !strcmp(name, "IsDefined")) &&
+         !strcmp(((const xxemul_dotnet_method *)m)->signature.parameters[1].name, "System.Type"))) {
         const bcl_object *attribute = lookup(h, vm, (uint32_t)a[1].bits);
+        int inherit = count == 2 || a[2].bits;
         if (!a[0].bits || !a[1].bits) return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentNullException");
         if (!attribute || attribute->kind != BCL_TYPE || !attribute->name) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-        return reflection_attributes(vm, reflection_token(program, record), attribute->name,
-                                     !strcmp(name, "IsDefined"), !m->has_this, out);
+        /* PropertyInfo ignores inherit. Attribute's static helpers follow overrides. */
+        if (m->has_this && record && record->kind == BCL_PROPERTY) inherit = 0;
+        return reflection_attributes(h, vm, record, attribute->name, inherit,
+                                     !strcmp(name, "IsDefined"), !strcmp(name, "GetCustomAttribute"), out);
     }
     if (!record || !m->has_this) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if (record->kind == BCL_FRAMEWORK_MEMBER) {
+        const reflection_builtin *base = reflection_bases + record->index;
+        if (count != 1) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        if (!strcmp(name, "get_Name")) return text_result(vm, base->name, strlen(base->name), out);
+        if (!strcmp(name, "get_DeclaringType"))
+            return bcl_type_object(h, vm, base->owner, out);
+        if (!strcmp(name, "get_ReflectedType"))
+            return bcl_type_object(h, vm, xxemul_dotnet_type_name(program, record->reflected_type), out);
+        if (!strcmp(name, "get_PropertyType") || !strcmp(name, "get_ReturnType"))
+            return bcl_type_object(h, vm, base->result, out);
+        return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    }
+    if (count == 1 && record->reflected_type && (!strcmp(name, "get_DeclaringType") || !strcmp(name, "get_ReflectedType"))) {
+        uint32_t token = record->reflected_type;
+        if (!strcmp(name, "get_DeclaringType"))
+            token = record->kind == BCL_FIELD ? program->fields[record->index].owner_token :
+                    program->methods[record->index == SIZE_MAX ? record->position : record->index].owner_token;
+        return bcl_type_object(h, vm, xxemul_dotnet_type_name(program, token), out);
+    }
     if (record->kind == BCL_FIELD || record->kind == BCL_METHOD) {
         if (count == 1 && !strcmp(name, "get_Name") && record->name)
             return text_result(vm, record->name, strlen(record->name), out);

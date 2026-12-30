@@ -315,24 +315,15 @@ static int win_stream_channel(xxemul_windows *process, const char *name, uint64_
     return 0;
 }
 
+/* The standard streams share the descriptors of the C runtime, so a text
+ * descriptor expands their line feeds as well. */
 static size_t win_stream_emit(xxemul_windows *process, int fd, const uint8_t *bytes, size_t count)
 {
-    const int channel = win_crt_console_channel(process, (size_t)fd);
     if (!count) return 0u;
-    if (channel) {
-        if (xxemul_emit_output(process->emulator, channel, bytes, count)) return count;
-        if (process->emulator->output_callback) {
-            for (size_t i = 0; i < count; ++i)
-                process->emulator->output_callback(process->emulator->output_context, bytes[i]);
-            return count;
-        }
-        FILE *file = channel == 1 ? stdout : stderr;
-        /* Sentries and flush() synchronize this stream explicitly. Let the
-         * host buffer ordinary stdout writes when there is no frontend. */
-        const size_t written = fwrite(bytes, 1u, count, file);
-        return channel == 2 && fflush(file) != 0 ? 0u : written;
-    }
     const int64_t written = win_crt_write_file(process, (size_t)fd, bytes, count);
+    /* Sentries and flush() synchronize stdout explicitly. Let the host
+     * buffer ordinary writes when there is no frontend. */
+    if (win_crt_console_channel(process, (size_t)fd) == 2 && !process->emulator->output_callback && fflush(stderr) != 0) return 0u;
     return written > 0 ? (size_t)written : 0u;
 }
 

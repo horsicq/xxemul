@@ -53,6 +53,15 @@ static double fp_fused(double a, double b, double c, unsigned size)
 {
     return size == 4 ? (double)fmaf((float)a, (float)b, (float)c) : fma(a, b, c);
 }
+/* The NAN macro of MSVC is an expression that overflows. With access to the
+ * floating-point environment it runs here and raises flags the guest sees. */
+static double fp_default_nan(void)
+{
+    const uint64_t bits = UINT64_C(0x7ff8000000000000);
+    double value;
+    memcpy(&value, &bits, 8);
+    return value;
+}
 /* A NaN operand gives itself, made quiet; an invalid operation the default. */
 static double fp_binary(unsigned op, double x, double y, unsigned size)
 {
@@ -77,7 +86,7 @@ static double fp_binary(unsigned op, double x, double y, unsigned size)
         default: r = -FP_DO(x * y); break;
     }
 #undef FP_DO
-    return r != r ? (double)NAN : r;
+    return r != r ? fp_default_nan() : r;
 }
 /* Cached scalar arithmetic has a known width and operation. Test only the
  * result on the common path. For a NaN, retain the same operand priority,
@@ -99,7 +108,7 @@ static inline double fp_arithmetic(unsigned op, double x, double y, unsigned siz
 static double fp_integral(double x, unsigned mode)
 {
     double integral;
-    const double fraction = modf(x, &integral);
+    const double fraction = xxemul_fp_split(x, &integral);
     if (fraction == 0.0 || fraction != fraction) return integral;
     const double magnitude = fabs(fraction);
     /* With a nonzero fraction the integral part fits in int64_t. */
@@ -150,7 +159,7 @@ static double fp_sqrt(double x, unsigned size)
 {
     if (x < 0) {
         (void)feraiseexcept(FE_INVALID);
-        return (double)NAN;
+        return fp_default_nan();
     }
     return size == 4 ? (double)sqrtf((float)x) : sqrt(x);
 }

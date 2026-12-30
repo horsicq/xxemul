@@ -298,6 +298,7 @@ void guest_audio_idle(guest_machine *guest, size_t instructions);
 #if defined(CX_RETRO_NATIVE) || defined(CX_RETRO_UNIVERSAL)
 #ifdef CX_RETRO_UNIVERSAL
 int guest_raw_line_feed(const guest_machine *machine); /* DOS and CP/M programs end a line with CR and LF */
+int guest_windows_stdin(const guest_machine *machine);
 guest_pace_kind guest_pace(const guest_machine *machine);
 int guest_has_sound(const guest_machine *machine);
 #endif

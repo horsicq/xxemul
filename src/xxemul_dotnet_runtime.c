@@ -937,6 +937,7 @@ static const char *net_framework_parent(xxemul_dotnet_vm *vm, const char *source
         {"System.Exception", "System.Object"},
         {"System.SystemException", "System.Exception"},
         {"System.ApplicationException", "System.Exception"},
+        {"Microsoft.CSharp.RuntimeBinder.RuntimeBinderException", "System.Exception"},
         {"System.Reflection.TargetInvocationException", "System.ApplicationException"},
         {"System.Reflection.TargetException", "System.ApplicationException"},
         {"System.Reflection.TargetParameterCountException", "System.ApplicationException"},
@@ -3428,7 +3429,8 @@ static int64_t net_signed(unsigned width, uint64_t bits)
 {
     return width == 32 ? net_s32((uint32_t)bits) : net_s64(bits);
 }
-static xxemul_status net_binary(xxemul_dotnet_vm *vm, uint32_t opcode, xxemul_dotnet_value a, xxemul_dotnet_value b, xxemul_dotnet_value *out)
+xxemul_status xxemul_dotnet_vm_binary(xxemul_dotnet_vm *vm, uint32_t opcode, xxemul_dotnet_value a,
+                                       xxemul_dotnet_value b, xxemul_dotnet_value *out)
 {
     unsigned width;
     uint64_t x, y, z = 0, mask;
@@ -3689,6 +3691,24 @@ static xxemul_status net_convert(xxemul_dotnet_vm *vm, uint32_t opcode, xxemul_d
     if (kind == XXEMUL_DOTNET_VALUE_I4 || width == 32) bits = (uint32_t)bits;
     *out = net_value(kind, bits);
     return XXEMUL_STATUS_OK;
+}
+
+/* Runtime-bound numeric casts use the same clipping, rounding and
+ * managed overflow behavior as the corresponding conv.* instructions. */
+xxemul_status xxemul_dotnet_vm_convert_integer(xxemul_dotnet_vm *vm, xxemul_dotnet_value input, uint8_t target,
+                                                int source_unsigned, int checked, xxemul_dotnet_value *out)
+{
+    static const uint8_t unchecked[] = {0x67, 0xd2, 0x68, 0xd1, 0x69, 0x6d, 0x6a, 0x6e};
+    uint32_t opcode;
+    if (target == 3) target = 7; /* Char */
+    if (target < 4 || target > 11) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (checked) {
+        opcode = source_unsigned ? 0x82u + (target - 4u) / 2u + (target & 1u) * 4u : 0xb3u + target - 4u;
+    } else if (target >= 10 && net_integer(input)) {
+        /* Extension to 64 bits depends on the source's signedness. */
+        opcode = source_unsigned ? 0x6e : 0x6a;
+    } else opcode = unchecked[target - 4];
+    return net_convert(vm, opcode, input, out);
 }
 
 static xxemul_dotnet_value *net_managed_slot(xxemul_dotnet_vm *vm, xxemul_dotnet_value address, const xxemul_dotnet_type **type);
@@ -7570,7 +7590,7 @@ next_frame:
             case 0x62: case 0x63: case 0x64: case 0xd6: case 0xd7:
             case 0xd8: case 0xd9: case 0xda: case 0xdb: {
                 if ((status = net_pop(vm, frame, &b)) == XXEMUL_STATUS_OK && (status = net_pop(vm, frame, &a)) == XXEMUL_STATUS_OK &&
-                    (status = net_binary(vm, opcode, a, b, &value)) == XXEMUL_STATUS_OK)
+                    (status = xxemul_dotnet_vm_binary(vm, opcode, a, b, &value)) == XXEMUL_STATUS_OK)
                     status = net_push(vm, frame, value);
                 break;
             }

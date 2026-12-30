@@ -14,6 +14,53 @@ static int win_crt_console_channel(xxemul_windows *process, size_t fd)
     return handle == 0x11u ? 1 : handle == 0x12u ? 2 : 0;
 }
 
+/* The pipe behind a descriptor, or NULL. */
+static win_handle *win_crt_pipe(xxemul_windows *process, uint64_t fd)
+{
+    win_handle *entry = win_handle_at(process, win_crt_handle(process, fd));
+    return entry && entry->kind == WIN_HANDLE_PIPE && process->emulator->arch == XXEMUL_ARCH_X86 ? entry : NULL;
+}
+
+static xxemul_status win_crt_pipe_read(xxemul_windows *process, size_t fd, uint8_t *bytes, size_t size, size_t *count)
+{
+    win_handle *entry = win_crt_pipe(process, fd);
+    win_pipe *pipe = win_pipe_at(process, entry);
+    *count = 0u;
+    if (!pipe || entry->pipe_write) return XXEMUL_STATUS_IO_ERROR;
+    if (win_pipe_pending(process, entry, 0)) {
+        process->crt_wait = WIN_CRT_WAIT_INPUT;
+        process->crt_wait_handle = win_crt_handle(process, fd);
+        return XXEMUL_STATUS_INPUT_REQUIRED;
+    }
+    while (*count < size && pipe->count) {
+        bytes[(*count)++] = pipe->bytes[pipe->head];
+        pipe->head = (pipe->head + 1u) % WIN_PIPE_CAPACITY;
+        --pipe->count;
+    }
+    return XXEMUL_STATUS_OK;
+}
+
+static int64_t win_crt_pipe_write(xxemul_windows *process, size_t fd, const uint8_t *bytes, size_t size)
+{
+    win_handle *entry = win_crt_pipe(process, fd);
+    win_pipe *pipe = win_pipe_at(process, entry);
+    size_t done = 0u;
+    if (!pipe || !entry->pipe_write || !pipe->readers) return -1;
+    while (done < size) {
+        if (pipe->count == WIN_PIPE_CAPACITY) {
+            /* One call can hold more than the pipe. A child that reads makes room. */
+            if (!win_children_runnable(process) || win_children_pump(process, 0x1000u) != XXEMUL_STATUS_OK || !pipe->readers) break;
+            continue;
+        }
+        pipe->bytes[(pipe->head + pipe->count++) % WIN_PIPE_CAPACITY] = bytes[done++];
+    }
+    if (win_pipe_full(process, entry, WIN_PIPE_CAPACITY / 2u)) {
+        process->crt_wait = WIN_CRT_WAIT_ROOM;
+        process->crt_wait_handle = win_crt_handle(process, fd);
+    }
+    return (int64_t)done;
+}
+
 static void win_crt_fd_mode(xxemul_windows *process, size_t fd, uint32_t mode, int append)
 {
     uint64_t default_mode = WIN_CRT_O_TEXT;
@@ -28,10 +75,7 @@ static void win_crt_fd_mode(xxemul_windows *process, size_t fd, uint32_t mode, i
 
 static int win_crt_stdin_pipe(xxemul_windows *process)
 {
-    const uint8_t mode = process->emulator->console_mode;
-    /* A frontend can end either a console session or redirected input. */
-    if (mode != XXEMUL_CONSOLE_ENDED) process->crt_stdin_redirected = mode == XXEMUL_CONSOLE_LIVE;
-    return process->crt_stdin_redirected;
+    return process->emulator->console_redirected;
 }
 
 static xxemul_status win_crt_input_raw(xxemul_windows *process, size_t fd, uint8_t *bytes, size_t size, size_t *count)
@@ -44,24 +88,13 @@ static xxemul_status win_crt_input_raw(xxemul_windows *process, size_t fd, uint8
     if (win_crt_stdin_pipe(process) && !emulator->console_size) {
         const size_t capacity = sizeof(emulator->key_queue) / sizeof(emulator->key_queue[0]);
         emulator->console_used = 1u;
-        /* Redirected input contains file bytes. The line editor would consume
-         * control characters and change the byte offsets of CRLF pairs. A
-         * line end arrives as Enter, with or without its line feed: deliver
-         * the pair at once, since the next key may never come. */
-        while (*count < size) {
-            if (process->crt_stdin_line == 1u) {
-                bytes[(*count)++] = '\n';
-                process->crt_stdin_line = 2u;
-                continue;
-            }
-            if (!emulator->key_count) break;
+        /* ReadFile and low I/O both need the original bytes. Only the CRT
+         * text reader translates CRLF and preserves a lone CR. */
+        while (*count < size && emulator->key_count) {
             uint8_t key = (uint8_t)emulator->key_queue[emulator->key_head];
             emulator->key_head = (uint8_t)((emulator->key_head + 1u) % capacity);
             --emulator->key_count;
-            const int paired = key == '\n' && process->crt_stdin_line == 2u;
-            if (!key) continue;
-            process->crt_stdin_line = key == '\r';
-            if (!paired) bytes[(*count)++] = key;
+            if (key) bytes[(*count)++] = key;
         }
         return *count || emulator->console_mode == XXEMUL_CONSOLE_ENDED ? XXEMUL_STATUS_OK : XXEMUL_STATUS_INPUT_REQUIRED;
     }
@@ -87,6 +120,7 @@ static xxemul_status win_crt_read_raw(xxemul_windows *process, size_t fd, xx_io_
         *count = 0u;
         return XXEMUL_STATUS_OK;
     }
+    if (!opened && win_crt_pipe(process, fd)) return win_crt_pipe_read(process, fd, bytes, size, count);
     if (!opened) return win_crt_input_raw(process, fd, bytes, size, count);
     const int64_t got = xx_io_read(opened, bytes, size);
     *count = got > 0 ? (size_t)got : 0u;
@@ -103,8 +137,9 @@ static xxemul_status win_crt_lowio_read(xxemul_windows *process, size_t fd, xx_i
         const win_handle *entry = win_handle_at(process, win_crt_handle(process, fd));
         if (entry && entry->file_path[0] && !(entry->file_access & 0x80000001u)) return XXEMUL_STATUS_IO_ERROR;
     }
-    if (!opened && win_crt_handle(process, fd) != 0x10u) return XXEMUL_STATUS_IO_ERROR;
-    if (!opened && !win_crt_stdin_pipe(process)) return win_crt_input_raw(process, fd, bytes, size, count);
+    const int piped = win_crt_pipe(process, fd) != NULL;
+    if (!opened && !piped && win_crt_handle(process, fd) != 0x10u) return XXEMUL_STATUS_IO_ERROR;
+    if (!opened && !piped && !win_crt_stdin_pipe(process)) return win_crt_input_raw(process, fd, bytes, size, count);
 
     size_t prefix = 0u, got = 0u;
     if (file->lookahead) {
@@ -154,9 +189,10 @@ static xxemul_status win_crt_lowio_read(xxemul_windows *process, size_t fd, xx_i
     return XXEMUL_STATUS_OK;
 }
 
-static int64_t win_crt_write_raw(xxemul_windows *process, int channel, win_handle *entry, xx_io_device *opened,
+static int64_t win_crt_write_raw(xxemul_windows *process, size_t fd, int channel, win_handle *entry, xx_io_device *opened,
                                  const uint8_t *bytes, size_t size)
 {
+    if (!channel && !opened) return win_crt_pipe_write(process, fd, bytes, size);
     if (!channel) return win_scratch_io_write(process, opened, entry->file_path, bytes, size);
     if (!xxemul_emit_output(process->emulator, channel, bytes, size)) {
         if (process->emulator->output_callback == NULL)
@@ -174,15 +210,15 @@ static int64_t win_crt_write_bytes(xxemul_windows *process, size_t fd, const uin
     xx_io_device *opened = win_handle_io(process, handle);
     const win_crt_file_state *file = &process->crt_file_state[fd];
     const int channel = win_crt_console_channel(process, fd);
-    if (!channel && !opened) return -1;
+    if (!channel && !opened && !win_crt_pipe(process, fd)) return -1;
     if (!size) return 0;
-    if (!channel && file->append && !(entry->flags & WIN_FILE_NULL_DEVICE) && xx_io_seek64(opened, 0, SEEK_END) != 0)
+    if (opened && file->append && !(entry->flags & WIN_FILE_NULL_DEVICE) && xx_io_seek64(opened, 0, SEEK_END) != 0)
         return -1;
 
     /* Redirected output also receives physical bytes. Keep the CRT return
      * value in source bytes, before expanding a text descriptor's LFs. */
     if (file->binary || (channel && !memchr(bytes, '\n', size)))
-        return win_crt_write_raw(process, channel, entry, opened, bytes, size);
+        return win_crt_write_raw(process, fd, channel, entry, opened, bytes, size);
     size_t written = 0u;
     uint8_t chunk[4096];
     while (written < size) {
@@ -191,7 +227,7 @@ static int64_t win_crt_write_bytes(xxemul_windows *process, size_t fd, const uin
             if (bytes[next] == '\n') chunk[used++] = '\r';
             chunk[used++] = bytes[next++];
         }
-        const int64_t count = win_crt_write_raw(process, channel, entry, opened, chunk, used);
+        const int64_t count = win_crt_write_raw(process, fd, channel, entry, opened, chunk, used);
         if (count < 0) return written ? (int64_t)written : -1;
         if ((size_t)count != used) {
             size_t offset = 0u;

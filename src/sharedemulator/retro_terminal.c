@@ -525,7 +525,12 @@ int retro_terminal_run(const retro_options *options)
 #endif
     if (!retro_trace_open(&trace, options->trace_limit, options->trace_path, error, sizeof(error))) goto done;
 #ifdef CX_RETRO_GUEST_CPU
-    if (guest_cpu(guest)) (void)xxemul_console_set_mode(guest_cpu(guest), input.tty ? XXEMUL_CONSOLE_INTERACTIVE : XXEMUL_CONSOLE_LIVE);
+    if (guest_cpu(guest)) {
+        const int out_fd = TERMINAL_FD(stdout), err_fd = TERMINAL_FD(stderr);
+        (void)xxemul_console_set_mode(guest_cpu(guest), input.tty ? XXEMUL_CONSOLE_INTERACTIVE : XXEMUL_CONSOLE_LIVE);
+        (void)xxemul_console_set_output_redirected(guest_cpu(guest), out_fd < 0 || !TERMINAL_ISATTY(out_fd),
+                                                  err_fd < 0 || !TERMINAL_ISATTY(err_fd));
+    }
     console_escapes = input.tty && guest_cpu(guest) && xxemul_console_signals(guest_cpu(guest));
 #ifdef _WIN32
     if (console_escapes) {
@@ -708,6 +713,21 @@ int retro_terminal_run(const retro_options *options)
 #ifdef CX_NATIVE_OS2
             pending = !retro_forward_key(guest, ascii, scan);
 #else
+            /* Redirected Windows input is a byte stream. Its CRT decides
+             * whether to translate CRLF, including across reads. */
+#if defined(CX_NATIVE_WINDOWS) || defined(CX_RETRO_UNIVERSAL)
+            if (!input.tty
+#ifdef CX_RETRO_UNIVERSAL
+                && guest_windows_stdin(guest)
+#endif
+            ) {
+                /* Fill the reader's queue with available bytes only.
+                 * A pipe writer may still be waiting for the guest's reply. */
+                do {
+                    pending = !retro_forward_key(guest, ascii, scan);
+                } while (!pending && input_key(&input, 0, &ascii, &scan) > 0);
+            } else
+#endif
             if (pending || ascii != '\n' || !previous_cr || input.tty) {
                 pending = !retro_forward_key(guest, ascii == '\n' ? '\r' : ascii, scan);
             }

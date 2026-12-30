@@ -19,7 +19,7 @@ static uint64_t tux_mkfifo(xxemul_linux_process *process, uint64_t directory, ui
     if ((mode & 0170000u) != 0010000u) return linux_error(LINUX_EPERM);
     error = freebsd_path_at(process, directory, address, path, sizeof(path));
     if (error) return error;
-    error = bsd_resolve_links(process, path, 0);
+    error = bsd_resolve_links(process, path, BSD_NAME_ONLY);
     if (error) return error;
     if (bsd_link_at(process, path) || freebsd_find(process, path, host, sizeof(host), &size)) return linux_error(17);
     error = bsd_link_parent(process, path);
@@ -74,7 +74,8 @@ static void tux_fifo_peers(xxemul_linux_process *process, uint64_t inode)
     for (int i = 3; i < LINUX_FILES_END(process); ++i) {
         linux_file *file = &process->files[i];
         if (file->open && file->pipe == TUX_FIFO && file->inode_hash == inode)
-            file->peer = (file->status & 3u) == 3u ? reader : writer;
+            if ((file->status & 3u) == 3u) file->peer = reader;
+            else if (writer >= 0 || file->peer != TUX_FIFO_NEW) file->peer = writer;
     }
 }
 
@@ -120,7 +121,7 @@ static int tux_open_fifo(xxemul_linux_process *process, const char *path, uint64
         } else if (file->writable) {
             (void)linux_close(process, fd);
             *result = linux_error(6); /* ENXIO */
-        }
+        } else file->peer = TUX_FIFO_NEW;
     } else {
         for (unsigned i = 0; i < process->family->count; ++i) {
             xxemul_linux_process *member = process->family->member[i];

@@ -25,6 +25,15 @@ static unsigned bsd_get_mode(const xxemul_linux_process *process, const char *pa
     return entry ? entry->mode : 0755u; /* the existing default for an imported file */
 }
 
+/* The host does not allow writing to this file, and the guest has not
+ * given itself the permission with chmod since then. */
+static int linux_read_only(const xxemul_linux_process *process, const char *host)
+{
+    const bsd_mode_entry *entry = process->family ? *bsd_mode_slot(process->family, host) : NULL;
+    uint16_t attributes = 0;
+    return !(entry && (entry->mode & 0200u)) && xxemul_host_file_dos_attributes(host, &attributes, 0) && (attributes & 0x11u) == 1u;
+}
+
 /* A Linux guest keeps the inferred type and permissions until chmod. */
 static unsigned tux_mode(const xxemul_linux_process *process, const char *path, unsigned fallback)
 {

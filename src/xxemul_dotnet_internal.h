@@ -53,6 +53,9 @@ xxemul_status xxemul_dotnet_debug_console_call(void *context, xxemul_dotnet_vm *
                                                const xxemul_dotnet_value *arguments, size_t count, xxemul_dotnet_value *result);
 typedef int (*xxemul_dotnet_intrinsic_filter)(void *context, const xxemul_dotnet_method_info *method);
 void xxemul_dotnet_vm_filter_intrinsics(xxemul_dotnet_vm *vm, xxemul_dotnet_intrinsic_filter filter);
+/* Evaluate a CIL binary opcode after any language-specific promotions. */
+xxemul_status xxemul_dotnet_vm_binary(xxemul_dotnet_vm *vm, uint32_t opcode, xxemul_dotnet_value a,
+                                       xxemul_dotnet_value b, xxemul_dotnet_value *out);
 xxemul_status xxemul_dotnet_vm_alloc_string(xxemul_dotnet_vm *vm, size_t bytes, uint32_t *reference, char **text);
 void xxemul_dotnet_vm_finish_string(xxemul_dotnet_vm *vm, uint32_t reference);
 size_t xxemul_dotnet_vm_string_units(const xxemul_dotnet_vm *vm, uint32_t reference, int *ascii);
@@ -95,6 +98,8 @@ xxemul_status xxemul_dotnet_vm_initialize_array(xxemul_dotnet_vm *vm, uint32_t r
 xxemul_status xxemul_dotnet_vm_boxed_array_item(xxemul_dotnet_vm *vm, uint32_t reference, size_t index, uint32_t *item);
 xxemul_status xxemul_dotnet_vm_compare_boxed(xxemul_dotnet_vm *vm, uint32_t left, uint32_t right, int32_t *order);
 uint8_t xxemul_dotnet_primitive_type(const char *name);
+xxemul_status xxemul_dotnet_vm_convert_integer(xxemul_dotnet_vm *vm, xxemul_dotnet_value input, uint8_t target,
+                                                int source_unsigned, int checked, xxemul_dotnet_value *out);
 int xxemul_dotnet_framework_struct(const char *name);
 int xxemul_dotnet_framework_generic_struct(const char *name);
 
@@ -205,11 +210,16 @@ typedef struct xxemul_dotnet_enum_member {
     uint32_t field_rid;
 } xxemul_dotnet_enum_member;
 
+enum {
+    XXEMUL_DOTNET_ATTRIBUTE_NO_INHERIT = 1,
+    XXEMUL_DOTNET_ATTRIBUTE_MULTIPLE = 2
+};
+
 typedef struct xxemul_dotnet_class {
     uint32_t token, flags, extends_token;
     uint32_t resolution_scope;
     unsigned is_generic; /* Number of generic parameters on the definition. */
-    uint8_t enum_kind, enum_flags, is_value_type;
+    uint8_t enum_kind, enum_flags, is_value_type, attribute_usage;
     char *name;
     uint32_t first_interface, first_method_impl;
     uint32_t first_generic_param;
@@ -270,7 +280,7 @@ struct xxemul_dotnet_program {
     size_t method_count, method_def_count;
     xxemul_dotnet_local_attribute *local_attributes;
     size_t local_attribute_count;
-    int initializers_indexed;
+    int initializers_indexed, indirect_member_lists;
     size_t *memberref_map;
     size_t memberref_count;
     size_t *methodspec_map;      /* MethodSpec rid-1 -> underlying method index (SIZE_MAX if none) */

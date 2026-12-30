@@ -20,7 +20,7 @@ static void win_mapping_publish(xxemul_windows *process, win_mapped_view *source
         if (offset >= mapping->mapping_size || source->offset >= mapping->mapping_size) continue;
         start = offset > source->offset ? offset : source->offset;
         end = offset + count < source->offset + source->size ? offset + count : source->offset + source->size;
-        destination = start - source->offset;
+        destination = start;
         if (start < end && destination < mapping->mapping_size) {
             size_t available = (size_t)(end - start);
             if (available > mapping->mapping_size - destination) available = (size_t)(mapping->mapping_size - destination);

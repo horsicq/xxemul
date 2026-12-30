@@ -45,6 +45,14 @@ static int win_pipe_pending(xxemul_windows *p, win_handle *entry, int connecting
     return !pipe->count && pipe->writers;
 }
 
+/* A writer of an anonymous pipe waits until the reader has made room again. */
+static int win_pipe_full(xxemul_windows *p, const win_handle *entry, uint64_t room)
+{
+    const win_pipe *pipe = win_pipe_at(p, entry);
+    if (room > WIN_PIPE_CAPACITY) room = WIN_PIPE_CAPACITY;
+    return pipe && entry->pipe_write && !entry->pipe_peer && pipe->readers && WIN_PIPE_CAPACITY - pipe->count < room;
+}
+
 static void win_pipe_acquire(xxemul_windows *process, const win_handle *entry)
 {
     win_pipe *pipe = win_pipe_at(process, entry);

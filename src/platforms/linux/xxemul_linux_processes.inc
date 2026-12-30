@@ -147,6 +147,7 @@ static uint64_t tux_by_descriptor(xxemul_linux_process *process, int fd, tux_fil
     found->inode = file->host_path[0] ? bsd_file_inode(process, file->host_path) :
                    file->inode_hash ? file->inode_hash : 8u + (uint64_t)process->fd_table[fd];
     if (file->host_path[0]) found->mode = tux_mode(process, file->host_path, found->mode);
+    if (file->host_path[0] && !file->image_backed && linux_read_only(process, file->host_path)) found->mode &= ~0222u;
     else if (file->detached_mode) found->mode = (found->mode & 0170000u) | (file->detached_mode & 07777u);
     return 0;
 }
@@ -226,6 +227,7 @@ static uint64_t tux_by_name(xxemul_linux_process *process, uint64_t directory, u
     }
     if (kind == 2) found->mode = 0040755u;
     found->mode = tux_mode(process, host, found->mode);
+    if (kind == 1 && on_host && linux_read_only(process, host)) found->mode &= ~0222u;
     found->inode = bsd_file_inode(process, host);
     return 0;
 }
@@ -344,7 +346,7 @@ static uint64_t tux_statx(xxemul_linux_process *process, const uint64_t *args)
 }
 
 /* The time of the last change: `unit` 1 for struct timespec, 1000 for timeval, 0 for whole seconds. */
-static uint64_t tux_utimes(xxemul_linux_process *process, uint64_t directory, uint64_t name, uint64_t times, unsigned unit)
+static uint64_t tux_utimes(xxemul_linux_process *process, uint64_t directory, uint64_t name, uint64_t times, unsigned unit, int nofollow)
 {
     const unsigned width = process->is_64 || process->wide_time ? 8u : 4u;
     uint64_t seconds, fraction = 0, value = tux_now(process), error;
@@ -365,10 +367,19 @@ static uint64_t tux_utimes(xxemul_linux_process *process, uint64_t directory, ui
             }
         }
     }
-    error = name ? tux_by_name(process, directory, name, 0, &found) : tux_by_descriptor(process, (int)(int32_t)directory, &found);
+    error = name ? tux_by_name(process, directory, name, nofollow ? 0x100u : 0u, &found) : tux_by_descriptor(process, (int)(int32_t)directory, &found);
     if (error || !value) return error;
     if (name) {
-        if (freebsd_path_at(process, directory, name, path, sizeof(path)) || !freebsd_find(process, path, host, sizeof(host), &seconds) || !tux_on_host(process, path, host)) return 0;
+        if (freebsd_path_at(process, directory, name, path, sizeof(path))) return 0;
+        if (bsd_has_links(process)) {
+            const bsd_link_entry *entry;
+            error = bsd_resolve_links(process, path, nofollow ? BSD_NAME_KEEP : BSD_NAME_FOLLOW);
+            if (error) return error;
+            entry = bsd_link_at(process, path);
+            if (entry && entry->kind == BSD_LINK_ALIAS) strcpy(path, entry->target);
+            else if (entry && entry->kind != BSD_LINK_FILE) return 0; /* the link itself and a FIFO keep no time */
+        }
+        if (!freebsd_find(process, path, host, sizeof(host), &seconds) || !tux_on_host(process, path, host)) return 0;
     } else {
         linux_file *file = linux_fd(process, (int)(int32_t)directory);
         if (file == NULL || !file->host_path[0] || file->image_backed) return 0;
@@ -571,8 +582,10 @@ static uint64_t tux_seek(xxemul_linux_process *process, int fd, int64_t position
 
 static uint64_t tux_truncate(xxemul_linux_process *process, uint64_t name, uint64_t size)
 {
-    const uint64_t fd = tux_open(process, TUX_HERE, name, 1);
-    uint64_t result;
+    tux_file found;
+    uint64_t fd, result;
+    if (!tux_by_name(process, TUX_HERE, name, 0, &found) && (found.mode & 0170000u) == 0010000u) return linux_error(LINUX_EINVAL); /* a FIFO: opening it would wait */
+    fd = tux_open(process, TUX_HERE, name, 1);
     if (fd >= LINUX_MAX_FDS) return fd;
     result = netbsd_truncate(process, (int)fd, size);
     (void)linux_close(process, (int)fd);
@@ -1472,11 +1485,11 @@ static uint64_t tux_dispatch(xxemul_linux_process *process, uint32_t number)
             return 0;
         case 91: { /* fchmod */
             linux_file *file = linux_fd(process, fd);
+            if (linux_stdio(process, fd) >= 0) return 0;
             if (!file || !file->open) return linux_error(LINUX_EBADF);
             if (file->host_path[0]) return bsd_set_mode(process, file->host_path, args[1]);
             if (file->pipe == TUX_FIFO) tux_fifo_chmod(process, file->inode_hash, (unsigned)args[1]);
-            else if (file->inode_hash || file->detached_mode) file->detached_mode = 010000u | ((unsigned)args[1] & 07777u);
-            else return linux_error(95);
+            else file->detached_mode = 010000u | ((unsigned)args[1] & 07777u);
             return 0;
         }
         case 74: case 75: case 93: /* fsync, fdatasync, fchown */
@@ -1520,9 +1533,9 @@ static uint64_t tux_dispatch(xxemul_linux_process *process, uint32_t number)
         case 92: case 94: return freebsd_extra(process, 16, args);
         case 268: return freebsd_extra(process, 490, args);
         case 260: return freebsd_extra(process, 491, args);
-        case 235: return args[0] ? tux_utimes(process, here, args[0], args[1], 1000u) : linux_error(LINUX_EFAULT);
-        case 280: return tux_utimes(process, args[0], args[1], args[2], 1u);         /* without a name, the descriptor */
-        case 132: return args[0] ? tux_utimes(process, here, args[0], args[1], 0u) : linux_error(LINUX_EFAULT);
+        case 235: return args[0] ? tux_utimes(process, here, args[0], args[1], 1000u, 0) : linux_error(LINUX_EFAULT);
+        case 280: return tux_utimes(process, args[0], args[1], args[2], 1u, (args[3] & 0x100u) != 0);         /* without a name, the descriptor */
+        case 132: return args[0] ? tux_utimes(process, here, args[0], args[1], 0u, 0) : linux_error(LINUX_EFAULT);
         case 86: /* Linux link, unlike BSD link, does not follow a final symlink. */
             call[0] = call[2] = here;
             call[1] = args[0];

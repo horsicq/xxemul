@@ -1035,7 +1035,7 @@ static unsigned bsd_exec_script(xxemul_linux_process *process)
     end = argument + strlen(argument);
     while (end > argument && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r')) *--end = '\0';
     if (!*interpreter) return 8u;
-    if (!linux_host_path(process, interpreter, host, sizeof(host))) return LINUX_ENOENT;
+    if (linux_program_path(process, interpreter, host, sizeof(host))) return LINUX_ENOENT;
     if (process->exec_argc + 2u > LINUX_MAX_EXEC_STRINGS) return 7u; /* E2BIG */
     program = linux_read_file(host, &size);
     if (program == NULL) return LINUX_ENOENT;

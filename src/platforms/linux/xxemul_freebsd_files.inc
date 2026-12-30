@@ -111,6 +111,8 @@ static int freebsd_find(xxemul_linux_process *process, const char *guest, char *
 }
 
 /* A guest path argument that may count from an open folder. */
+static int bsd_has_links(const xxemul_linux_process *process);
+
 static uint64_t freebsd_path_at(xxemul_linux_process *process, uint64_t directory, uint64_t address, char *path, size_t capacity)
 {
     char given[1024];
@@ -120,7 +122,9 @@ static uint64_t freebsd_path_at(xxemul_linux_process *process, uint64_t director
     if (given[0] == '/' || (int32_t)directory == -100) snprintf(path, capacity, "%s", given);
     else if (file == NULL) return linux_error(LINUX_EBADF);
     else if (!file->directory) return linux_error(20); /* ENOTDIR */
-    else if (!freebsd_full_path(process, file->guest_path, given, path, capacity)) return linux_error(36); /* ENAMETOOLONG */
+    else if (bsd_has_links(process)) { /* ".." depends on the links before it */
+        if (snprintf(path, capacity, "%s/%s", file->guest_path[1] ? file->guest_path : "", given) >= (int)capacity) return linux_error(36);
+    } else if (!freebsd_full_path(process, file->guest_path, given, path, capacity)) return linux_error(36); /* ENAMETOOLONG */
     return 0;
 }
 
@@ -365,7 +369,7 @@ static int freebsd_path_call(xxemul_linux_process *process, uint32_t number, con
     char path[1100], host[1100], other[1100];
     uint64_t size, directory = here, address = args[0];
     linux_file *file;
-    int kind, done = 1;
+    int kind, read_only, done = 1;
     switch (number) {
         case 9: case 57: case 495: case 502:
             if (!BSD_GUEST(process)) return 0;
@@ -406,9 +410,13 @@ static int freebsd_path_call(xxemul_linux_process *process, uint32_t number, con
         return 1;
     }
     *result = 0;
+    read_only = kind == 1 && freebsd_host_path(process, path, other, sizeof(other)) && !strcmp(other, host) && linux_read_only(process, host);
     switch (number) {
+        case 33: case 376: case 489: /* access, eaccess and faccessat: 2 is W_OK */
+            if (read_only && (args[number == 489 ? 2 : 1] & 2u)) *result = linux_error(LINUX_EACCES);
+            break;
         case 191: case 513: *result = freebsd_path_limit(args[1]); break; /* pathconf, lpathconf */
-        case 552: *result = freebsd_stat(process, args[2], size, (kind == 2 ? 0040000u : 0100000u) | bsd_get_mode(process, host), bsd_file_inode(process, host)); break;
+        case 552: *result = freebsd_stat(process, args[2], size, (kind == 2 ? 0040000u : 0100000u) | (bsd_get_mode(process, host) & ~(read_only ? 0222u : 0u)), bsd_file_inode(process, host)); break;
         case 15: case 490: /* chmod and fchmodat */
             *result = bsd_set_mode(process, host, args[number == 490 ? 2 : 1]);
             break;
@@ -422,8 +430,10 @@ static int freebsd_path_call(xxemul_linux_process *process, uint32_t number, con
             if (kind) *result = linux_error(17);
             else if (!freebsd_host_path(process, path, host, sizeof(host))) *result = linux_error(LINUX_ENOENT);
             else if (xxemul_host_directory_create(host)) *result = linux_error(LINUX_EACCES);
-            else if (process->tux) tux_notify(process, path, 0x40000100u, 0);
-            else *result = bsd_set_mode(process, host, args[number == 496 ? 2 : 1] & ~(process->bsd_umask ^ 022u));
+            else {
+                if (process->tux) tux_notify(process, path, 0x40000100u, 0);
+                *result = bsd_set_mode(process, host, args[number == 496 ? 2 : 1] & ~(process->bsd_umask ^ 022u));
+            }
             break;
         case 503: case 10: case 137: /* unlink, rmdir */
             if (number == 137 || (number == 503 && (args[2] & 0x800u))) {
@@ -452,7 +462,7 @@ static int freebsd_path_call(xxemul_linux_process *process, uint32_t number, con
             if (process->tux && !*result && strcmp(host, other)) tux_notify_move(process, source, path, kind == 2 ? 0x40000000u : 0);
             break;
         }
-        default: break; /* access, chown and utimes: nothing to refuse, nothing kept */
+        default: break; /* chown and utimes: nothing to refuse, nothing kept */
     }
     return done;
 }

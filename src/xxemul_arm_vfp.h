@@ -32,8 +32,8 @@ static double vfp_flush(double x)
 static double simd_get(const uint8_t *v, unsigned i) { return vfp_flush(fp_get(v, i, 4)); }
 static double simd_binary(unsigned op, double x, double y)
 {
-    const double r = x != x || y != y ? (double)NAN : fp_binary(op, x, y, 4);
-    return r != r ? (double)NAN : vfp_flush(r);
+    const double r = x != x || y != y ? fp_default_nan() : fp_binary(op, x, y, 4);
+    return r != r ? fp_default_nan() : vfp_flush(r);
 }
 static uint64_t simd_saturate(int64_t value, unsigned size, int is_signed)
 {
@@ -410,7 +410,7 @@ static int simd_data(xxemul *e, uint32_t w)
                 else if (op == 30) r = simd_binary(high ? 5 : 4, x, y);
                 else return 0;
                 if (compared >= 0) memset(out + i * 4, compared ? 255 : 0, 4);
-                else fp_put(out, i, 4, r != r ? (double)NAN : r);
+                else fp_put(out, i, 4, r != r ? fp_default_nan() : r);
             }
         } else if (op == 23 || op == 20 || op == 21) {
             if (total == 16 || size == 8 || (op == 23 && u)) return 0;

@@ -71,6 +71,7 @@ static void win_crt_raise_x87(xxemul *emulator, uint16_t flags)
     if (flags & (uint16_t)~emulator->x87_control & 0x3fu) emulator->x87_status |= 0x8080u;
 }
 
+#if XXEMUL_ENABLE_X86
 /* Use all 64 significand bits before truncating a value near an integer. */
 static xxemul_status win_crt_ftol(xxemul *emulator, uint64_t *result)
 {
@@ -79,6 +80,7 @@ static xxemul_status win_crt_ftol(xxemul *emulator, uint64_t *result)
     emulator->x86.gpr[XXEMUL_X86_RDX] = (uint32_t)(*result >> 32u);
     return XXEMUL_STATUS_OK;
 }
+#endif
 
 typedef enum win_math_type {
     WIN_MATH_END, WIN_MATH_I32, WIN_MATH_I64, WIN_MATH_F32, WIN_MATH_F64, WIN_MATH_PTR
@@ -222,10 +224,14 @@ static xxemul_status win_math_read(xxemul_windows *process, const win_crt_math *
         const int fp = win_math_is_fp(type);
         const int wide = type == WIN_MATH_F64 || type == WIN_MATH_I64;
         if (math->abi == WIN_MATH_X87) {
+#if XXEMUL_ENABLE_X86
             double value;
             const unsigned slot = signature->args[1] == WIN_MATH_END ? 0u : 1u - i;
             if (!xxemul_x87_read_double(e, slot, &value)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             args[i] = win_math_double_bits(value);
+#else
+            return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+#endif
         } else if (fp && (arm || word == 8u || math->abi == WIN_MATH_SSE)) {
             const uint8_t *bytes;
             if (!arm) bytes = e->x86.xmm[i];
@@ -270,11 +276,15 @@ static xxemul_status win_math_write(xxemul_windows *process, const win_api *api,
         value = hidden;
     } else if (win_math_is_fp(type)) {
         if (!arm && word == 4u && math->abi != WIN_MATH_SSE) {
+#if XXEMUL_ENABLE_X86
             /* The unary _CI routines replace ST(0). Binary _CI routines
              * consume both arguments and leave the result in the old ST(1). */
             if (math->abi == WIN_MATH_X87 && signature->args[1] == WIN_MATH_END)
                 e->x87_top = (uint8_t)((e->x87_top + 1u) & 7u);
             xxemul_x87_write_double(e, win_math_double(value), math->abi == WIN_MATH_X87 && signature->args[1] != WIN_MATH_END);
+#else
+            return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+#endif
         } else {
             uint8_t *bytes = arm ? e->arm.v[0] : e->x86.xmm[0];
             if (word == 8u && (arm || !win_math_preserves_xmm_upper(api))) memset(bytes, 0, 16u);
@@ -451,6 +461,7 @@ static int win_math_i386_nearest(const win_crt_math *math, int legacy)
         (math->abi != WIN_MATH_SSE && strcmp(name, "sqrt") == 0);
 }
 
+#if XXEMUL_ENABLE_X86
 static uint64_t win_math_round_pc24(uint64_t bits)
 {
     const unsigned exponent = (unsigned)(bits >> 52u) & 0x7ffu;
@@ -512,6 +523,7 @@ static void win_math_i386_pc24(const win_api *api, const uint64_t args[3], uint1
         out->bits = rounded;
     }
 }
+#endif
 
 static double win_math_x86_reduce(uint64_t bits)
 {
@@ -945,6 +957,7 @@ static xxemul_status win_crt_math_call(xxemul_windows *process, const win_api *a
     if (math->kind == WIN_MATH_REFUSE) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     if (math->kind == WIN_MATH_ENV) return win_crt_environment_call(process, api, result);
     if (math->kind == WIN_MATH_FTOL) {
+#if XXEMUL_ENABLE_X86
         if (e->x87_status & (uint16_t)~e->x87_control & 0x3fu) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         if (win_prefix(math->name, "_ftol2_sse")) {
             /* With SSE2 these are CVTTSD2SI: 32 bits in EAX, EDX stays. */
@@ -956,6 +969,9 @@ static xxemul_status win_crt_math_call(xxemul_windows *process, const win_api *a
         }
         /* The older helpers return EDX:EAX. */
         return win_crt_ftol(e, result);
+#else
+        return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+#endif
     }
 #if !defined(_WIN32) && !defined(__unix__) && !defined(__APPLE__)
     if (math->name[0] == '_' && (math->name[1] == 'j' || math->name[1] == 'y'))
@@ -1059,9 +1075,11 @@ static xxemul_status win_crt_math_call(xxemul_windows *process, const win_api *a
                          * Overflow in the conversion sets status without errno. */
                         double (*volatile power)(double, double) = pow;
                         out.bits = win_math_float_bits((float)power((double)win_math_float(args[0]), (double)win_math_float(args[1])));
+#if XXEMUL_ENABLE_X86
                     } else if (x87_sqrt && args[0] && args[0] < UINT64_C(0x7ff0000000000000) &&
                                ((control >> 8u) & 3u) != 2u) {
                         out.bits = xxemul_x87_sqrt_double(args[0], (uint16_t)control, &flags);
+#endif
                     } else {
                         const int x86_compat = !arm && word == 4 &&
                             (win_math_x86_large_trig(math, args[0], &out) || win_math_x86_large_bessel(math, args, mode, &out));
@@ -1071,9 +1089,11 @@ static xxemul_status win_crt_math_call(xxemul_windows *process, const win_api *a
                     flags |= win_math_host_flags();
                     if (!arm && word == 4) {
                         win_math_x86_compat(api, args, &flags, &out, &math_errno, x87_kernel);
+#if XXEMUL_ENABLE_X86
                         if (x87 && !mode && !(control & 0x300u) && signature->result == WIN_MATH_F64 &&
                             status == XXEMUL_STATUS_OK)
                             win_math_i386_pc24(api, args, (uint16_t)control, &flags, &out);
+#endif
                         flags |= win_math_host_flags();
                         if (precise_sqrt && !x87_kernel && (args[0] >> 63u) && win_math_class(args[0], 0) != 2)
                             flags &= 0x3eu;
