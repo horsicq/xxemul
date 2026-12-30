@@ -1,22 +1,44 @@
 /* Keep native strings at the OS boundary. The ordinary Win32 rules still
  * apply to guest paths, so do not add an extended-path prefix here. */
-#if defined(_WIN32)
-typedef struct _stat64 win_host_stat_info;
+enum { WIN_DEVICE_NUL = 1, WIN_DEVICE_CON, WIN_DEVICE_CONIN, WIN_DEVICE_CONOUT, WIN_DEVICE_PRN, WIN_DEVICE_AUX,
+       WIN_DEVICE_COM, WIN_DEVICE_LPT, WIN_DEVICE_MISSING };
 
+/* The DOS device that a whole name spells, or 0. A trailing colon, dots and
+ * spaces do not count: "NUL:", "nul." and "con " are devices, "NUL.txt" and
+ * "nulx" are not. number receives the port of COMn and LPTn. */
+static unsigned win_host_device_name(const char *text, size_t length, unsigned *number)
+{
+    static const char *const devices[] = {"NUL", "CON", "CONIN$", "CONOUT$", "PRN", "AUX"};
+    char name[8];
+    unsigned port = 0u;
+    while (length && (text[length - 1u] == ':' || text[length - 1u] == '.' || text[length - 1u] == ' ')) --length;
+    if (!length || length >= sizeof(name)) return 0u;
+    memcpy(name, text, length);
+    name[length] = 0;
+    for (size_t i = 0u; i < sizeof(devices) / sizeof(*devices); ++i)
+        if (win_equal(name, devices[i])) return (unsigned)i + 1u;
+    if (length == 4u && name[3] >= '1' && name[3] <= '9') port = (unsigned)(name[3] - '0');
+    /* Win32 recognizes these three superscripts as device-number digits. */
+    else if (length == 5u && (uint8_t)name[3] == 0xc2u)
+        port = (uint8_t)name[4] == 0xb9u ? 1u : (uint8_t)name[4] == 0xb2u ? 2u : (uint8_t)name[4] == 0xb3u ? 3u : 0u;
+    if (!port) return 0u;
+    name[3] = 0;
+    if (number) *number = port;
+    return win_equal(name, "COM") ? WIN_DEVICE_COM : win_equal(name, "LPT") ? WIN_DEVICE_LPT : 0u;
+}
+
+#if defined(_WIN32)
+/* The rule of Windows 10 and older: a component is a device if the part
+ * before its first dot is a device name, in any directory. Windows 11 opens
+ * NUL.txt, sub\aux and com1.txt as ordinary files. */
 static int win_host_device_component(const char *text, size_t length)
 {
-    static const char *const devices[] = {"CON", "PRN", "AUX", "CONIN$", "CONOUT$"};
     const char *dot = memchr(text, '.', length);
     if (dot) length = (size_t)(dot - text);
-    while (length && text[length - 1u] == ' ') --length;
-    for (size_t i = 0u; i < sizeof(devices) / sizeof(*devices); ++i)
-        if (length == strlen(devices[i]) && !_strnicmp(text, devices[i], length)) return 1;
-    if (length != 4u && length != 5u) return 0;
-    if (_strnicmp(text, "COM", 3u) && _strnicmp(text, "LPT", 3u)) return 0;
-    if (length == 4u) return text[3] >= '1' && text[3] <= '9';
-    /* Win32 recognizes these three superscripts as device-number digits. */
-    return (uint8_t)text[3] == 0xc2u && ((uint8_t)text[4] == 0xb9u || (uint8_t)text[4] == 0xb2u || (uint8_t)text[4] == 0xb3u);
+    return length && text[length - 1u] != ':' && win_host_device_name(text, length, NULL);
 }
+
+typedef struct _stat64 win_host_stat_info;
 
 static int win_host_wide_utf8(const wchar_t *wide, char *path, size_t capacity)
 {
@@ -84,6 +106,15 @@ static DWORD win_host_get_attributes(const char *path)
     return attributes;
 }
 
+static BOOL win_host_get_file_data(const char *path, WIN32_FILE_ATTRIBUTE_DATA *data)
+{
+    wchar_t buffer[MAX_PATH];
+    wchar_t *wide = win_host_native_long(path, buffer, MAX_PATH);
+    BOOL result = wide && GetFileAttributesExW(wide, GetFileExInfoStandard, data);
+    win_host_native_free(wide, buffer);
+    return result;
+}
+
 static BOOL win_host_set_attributes(const char *path, DWORD attributes)
 {
     wchar_t buffer[MAX_PATH];
@@ -132,13 +163,42 @@ static int win_host_missing(DWORD error)
     return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
 }
 
-/* Check the drive or share and every component below it. A missing suffix
- * is allowed for guest creates, but an existing reparse point is never OK. */
-static int win_host_no_reparse(const char *path, int creating)
+/* Ask the host how it reads a name that only the older rule makes a device. */
+static int win_host_legacy_devices(void)
 {
-    char name[2048], *part;
+    static int legacy = -1;
+    if (legacy < 0) {
+        wchar_t full[32];
+        DWORD length = GetFullPathNameW(L"C:\\x\\nul.txt", (DWORD)(sizeof(full) / sizeof(*full)), full, NULL);
+        legacy = !length || length >= sizeof(full) / sizeof(*full) || !wcsncmp(full, L"\\\\.\\", 4u);
+    }
+    return legacy;
+}
+
+/* A component that a Win32 call of this host would not take as the plain
+ * name it is: it would drop a final dot or space, or open a device. */
+static int win_host_unsafe_component(const char *part, size_t length)
+{
+    unsigned number;
+    if (!length) return 0;
+    return part[length - 1u] == '.' || part[length - 1u] == ' ' ||
+           win_host_device_name(part, length, &number) == WIN_DEVICE_NUL ||
+           (win_host_device_component(part, length) && win_host_legacy_devices());
+}
+
+/* Check the drive or share and every component below it. A missing suffix
+ * is allowed for guest creates, but an existing reparse point is never OK.
+ * The first trusted bytes are a directory that the caller keeps pinned with
+ * an open handle; only the components below it are examined. */
+static int win_host_no_reparse_below(const char *path, size_t trusted, int creating)
+{
+    char name[WIN_HOST_PATH_CAPACITY], *part;
     if (!win_copy(name, sizeof(name), path)) return 0;
-    if (name[0] && name[1] == ':' && name[2] == '/') part = name + 3u;
+    if (trusted) {
+        if (strlen(name) < trusted || (name[trusted] && name[trusted] != '/')) return 0;
+        if (!name[trusted]) return 1;
+        part = name + trusted;
+    } else if (name[0] && name[1] == ':' && name[2] == '/') part = name + 3u;
     else if (name[0] == '/' && name[1] == '/') {
         part = strchr(name + 2u, '/');
         if (!part || part == name + 2u || part[1] == '/' || !part[1]) return 0;
@@ -150,26 +210,32 @@ static int win_host_no_reparse(const char *path, int creating)
     for (char *end = part;; ++end) {
         char separator = *end;
         if (separator && separator != '/') continue;
-        if (end != part && (end[-1] == '.' || end[-1] == ' ' || win_host_device_component(part, (size_t)(end - part))))
-            return 0;
+        if (win_host_unsafe_component(part, (size_t)(end - part))) return 0;
         *end = 0;
         DWORD attributes = win_host_get_attributes(name);
         DWORD error = GetLastError();
         *end = separator;
         if (attributes == INVALID_FILE_ATTRIBUTES) {
             if (!creating || !win_host_missing(error)) return 0;
-        } else if ((attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)) ||
-                   (separator && !(attributes & FILE_ATTRIBUTE_DIRECTORY))) return 0;
+        } else if (attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)) return 0;
+        /* Nothing exists below a file. For a create that is a path the host
+         * call itself refuses, with the error Windows gives for it. */
+        else if (separator && !(attributes & FILE_ATTRIBUTE_DIRECTORY)) return creating;
         if (!separator) return 1;
         part = end + 1u;
     }
+}
+
+static int win_host_no_reparse(const char *path, int creating)
+{
+    return win_host_no_reparse_below(path, 0u, creating);
 }
 
 /* Use long names when testing whether a host-selected directory is inside
  * a mount. Its 8.3 alias must not make it appear to be a sibling. */
 static int win_host_long_name(const char *source, char *path, size_t capacity)
 {
-    wchar_t buffer[MAX_PATH], long_name[2048];
+    wchar_t buffer[MAX_PATH], long_name[WIN_HOST_PATH_CAPACITY];
     wchar_t *wide = win_host_native_long(source, buffer, MAX_PATH);
     DWORD length = wide ? GetLongPathNameW(wide, long_name, (DWORD)(sizeof(long_name) / sizeof(*long_name))) : 0u;
     win_host_native_free(wide, buffer);

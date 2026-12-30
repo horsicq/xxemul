@@ -58,7 +58,7 @@ static HRESULT win_storage_memory_resize(xxemul_windows *process, win_storage_me
     if (!replacement) return STG_E_MEDIUMFULL;
     if (win_crt_copy(process, replacement, allocation->address, old_size) != XXEMUL_STATUS_OK ||
         win_crt_fill(process, replacement + old_size, 0u, size - old_size) != XXEMUL_STATUS_OK) {
-        win_find_allocation(process, replacement)->active = 0u;
+        win_allocation_release(process, win_find_allocation(process, replacement));
         return STG_E_INVALIDPOINTER;
     }
     memory->handle = win_global_replace(process, allocation, replacement);

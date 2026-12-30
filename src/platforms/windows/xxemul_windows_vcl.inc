@@ -433,7 +433,7 @@ static int win_vcl_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
         win_put32(rect+8u,(uint32_t)right);
         win_put32(rect+12u,(uint32_t)bottom);
         if(!win_write(p,f->data,rect,sizeof(rect))){
-            win_find_allocation(p,f->data)->active=0;
+            win_allocation_release(p, win_find_allocation(p, f->data));
             memset(f,0,sizeof(*f));
             *status=XXEMUL_STATUS_ADDRESS_FAULT;
             return 1;

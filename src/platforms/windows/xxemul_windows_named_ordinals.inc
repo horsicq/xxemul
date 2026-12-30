@@ -79,8 +79,8 @@ static const win_named_ordinal *win_named_ordinal_find(const xxemul_windows *pro
         process->emulator->windows_version != XXEMUL_WINDOWS_VERSION_DEFAULT) return NULL;
     for (i = 0u; i < sizeof(win_named_ordinals) / sizeof(win_named_ordinals[0]); ++i) {
         const win_named_ordinal *identity = &win_named_ordinals[i];
-        if (win_profile_module_equal(module, identity->module) &&
-            (name ? !strcmp(name, identity->name) : ordinal == identity->ordinal)) return identity;
+        if ((name ? !strcmp(name, identity->name) : ordinal == identity->ordinal) &&
+            win_profile_module_equal(module, identity->module)) return identity;
     }
     return NULL;
 }

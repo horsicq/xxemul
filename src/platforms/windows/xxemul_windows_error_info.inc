@@ -30,7 +30,7 @@ static uint32_t win_error_info_drop(xxemul_windows *process, win_error_info *obj
     if (--object->references) return object->references;
     for (size_t i = 0u; i < sizeof(object->strings) / sizeof(*object->strings); ++i) win_bstr_free(process, object->strings[i]);
     win_allocation *entry = win_find_allocation(process, object->address);
-    if (entry) entry->active = 0u;
+    if (entry) win_allocation_release(process, entry);
     memset(object, 0, sizeof(*object));
     return 0u;
 }
@@ -76,7 +76,7 @@ static xxemul_status win_error_info_create(xxemul_windows *process, uint64_t out
     return XXEMUL_STATUS_OK;
 
 fault:
-    win_find_allocation(process, address)->active = 0u;
+    win_allocation_release(process, win_find_allocation(process, address));
     return XXEMUL_STATUS_ADDRESS_FAULT;
 out_of_memory:
     *result = 0x8007000eu; /* E_OUTOFMEMORY */

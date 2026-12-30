@@ -234,7 +234,7 @@ static HRESULT win_typeinfo_decode_parameters(xxemul_windows *process, ITypeInfo
         const uint8_t zero[24] = {0};
         if (!win_write(process, plan->retval, zero, sizeof(zero))) {
             win_allocation *entry = win_find_allocation(process, plan->retval);
-            if (entry) entry->active = 0u;
+            if (entry) win_allocation_release(process, entry);
             plan->retval = 0u;
             return E_POINTER;
         }

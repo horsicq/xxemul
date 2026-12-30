@@ -29,7 +29,7 @@ static xxemul_status win_gdiplus_startup(xxemul_windows *process, const uint64_t
     }
     win_allocation *entry = win_find_allocation(process, token);
     if (!win_store(process, args[0], width, token)) {
-        entry->active = 0u;
+        win_allocation_release(process, entry);
         return XXEMUL_STATUS_ADDRESS_FAULT;
     }
     entry->heap_owner = WIN_GDIPLUS_TOKEN_OWNER;
@@ -47,12 +47,12 @@ static int win_gdiplus_api(xxemul_windows *process, const char *name, const uint
         *status = win_gdiplus_startup(process, args, result);
     } else if (win_equal(name, "GdiplusShutdown")) {
         win_allocation *entry = win_find_allocation(process, args[0]);
-        if (entry && entry->heap_owner == WIN_GDIPLUS_TOKEN_OWNER) entry->active = 0u;
+        if (entry && entry->heap_owner == WIN_GDIPLUS_TOKEN_OWNER) win_allocation_release(process, entry);
     } else if (win_equal(name, "GdipFree")) {
         if (args[0]) {
             win_allocation *entry = win_find_allocation(process, args[0]);
             if (!entry || entry->heap_owner != WIN_GDIPLUS_ALLOCATION_OWNER) *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            else entry->active = 0u;
+            else win_allocation_release(process, entry);
         }
     } else if (win_equal(name, "GdipCreateBitmapFromStream") || win_equal(name, "GdipCreateHBITMAPFromBitmap")) {
         *result = args[0] && args[1] ? 6u : 2u; /* NotImplemented or InvalidParameter. */

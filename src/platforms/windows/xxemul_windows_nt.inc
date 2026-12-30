@@ -73,7 +73,7 @@ static uint32_t win_nt_object_name(xxemul_windows *process, uint64_t attributes,
  * root and containment checks, even after the guest changes current directory. */
 static int win_directory_open(xxemul_windows *process, const char *path, uint64_t *result)
 {
-    char host[2048], root[2048], absolute[2048], drive = 'C';
+    char host[WIN_HOST_PATH_CAPACITY], root[WIN_HOST_PATH_CAPACITY], absolute[2048], drive = 'C';
     const char *suffix, *mounted, *relative = NULL;
     struct xxemul_fat *image = win_drive_image(process, path, &relative);
     size_t slot;
@@ -85,7 +85,9 @@ static int win_directory_open(xxemul_windows *process, const char *path, uint64_
         suffix = relative;
     } else {
         if (!win_guest_path(process, path, host, sizeof(host)) || xxemul_host_path_kind(host) != 2) return 0;
-        mounted = win_mounted_root(process, path, &drive);
+        char private_drive = win_scratch_drive_root(process, host, root, sizeof(root));
+        if (private_drive) drive = private_drive;
+        mounted = private_drive ? root : win_mounted_root(process, path, &drive);
         if (!mounted && !win_working_root(process, root, sizeof(root))) return 0;
         suffix = xxemul_host_path_relative(mounted ? mounted : root, host);
         if (!suffix) return 0;
@@ -111,7 +113,7 @@ static int win_directory_open(xxemul_windows *process, const char *path, uint64_
 
 static uint32_t win_nt_directory_scan(xxemul_windows *process, win_handle *handle, uint64_t descriptor)
 {
-    char host[2048], pattern[1024] = "*";
+    char host[WIN_HOST_PATH_CAPACITY], pattern[1024] = "*";
     const char *relative = NULL;
     struct xxemul_fat *image;
     win_find_state *state;

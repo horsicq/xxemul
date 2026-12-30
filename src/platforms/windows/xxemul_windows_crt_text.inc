@@ -22,6 +22,8 @@ typedef struct win_text_input {
     uint64_t address, last, leading, remaining;
     uint8_t unit, data_unit;
     xxemul_status status;
+    int (*peek)(xxemul_windows *, struct win_text_input *);
+    void *context;
 } win_text_input;
 
 typedef struct win_text_parse {
@@ -64,6 +66,7 @@ static int win_text_peek(xxemul_windows *process, win_text_input *input)
     uint64_t value;
     if (input->status != XXEMUL_STATUS_OK) return 0;
     if (!input->remaining) return 0;
+    if (input->peek) return input->peek(process, input);
     if (!input->address || input->address > input->last - (input->unit - 1u)) {
         win_guest_memory_fault(process, input->address, input->unit, 0u);
         input->status = XXEMUL_STATUS_ADDRESS_FAULT;
@@ -164,20 +167,17 @@ static void win_text_legacy_terminator(xxemul_windows *process, win_text_input *
 
 /* Collect the grammar's lookahead as well as its accepted prefix. The host
  * conversion still decides where syntax ends and how to round the value. */
-static xxemul_status win_text_read(xxemul_windows *process, uint64_t address, int wide, int legacy,
-                                  uint64_t remaining, int scan, int store, win_text_input *input)
+static xxemul_status win_text_collect(xxemul_windows *process, int legacy, int scan, int store, win_text_input *input)
 {
     int c, hex = 0, have_digit = 0;
+    const uint64_t address = input->address;
+    const int wide = input->unit == 2u;
     input->data = &input->local;
     input->capacity = sizeof(input->local.narrow);
     input->length = 0u;
     input->limit = scan ? WIN_MAX_IO : WIN_TEXT_INPUT_LIMIT;
-    input->address = address;
-    input->last = win_word_size(process->emulator) == 4u ? UINT32_MAX : UINT64_MAX;
     input->leading = 0u;
-    input->unit = wide ? 2u : 1u;
     input->data_unit = scan ? 1u : input->unit;
-    input->remaining = remaining;
     input->status = XXEMUL_STATUS_OK;
     c = win_text_peek(process, input);
     while (win_text_space(c, wide, legacy, store)) {
@@ -236,6 +236,14 @@ complete:
     if (scan && !legacy && c) win_text_append(input, c < 128 ? c : '?');
     win_text_append(input, 0);
     return input->status;
+}
+
+static xxemul_status win_text_read(xxemul_windows *process, uint64_t address, int wide, int legacy,
+                                  uint64_t remaining, int scan, int store, win_text_input *input)
+{
+    *input = (win_text_input){.address = address, .remaining = remaining, .unit = wide ? 2u : 1u,
+                             .last = win_word_size(process->emulator) == 4u ? UINT32_MAX : UINT64_MAX};
+    return win_text_collect(process, legacy, scan, store, input);
 }
 
 #if defined(_WIN32)

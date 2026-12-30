@@ -1,7 +1,7 @@
 static int win_shell_executable_at(xxemul_windows *process, const char *directory, size_t directory_length,
                                    const char *file, char *candidate, size_t capacity)
 {
-    char host[2048];
+    char host[WIN_HOST_PATH_CAPACITY];
     if (directory_length) {
         size_t length = strlen(file);
         int separator = directory[directory_length - 1u] != '\\' && directory[directory_length - 1u] != '/';

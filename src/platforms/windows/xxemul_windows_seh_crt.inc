@@ -101,9 +101,7 @@ static xxemul_status win_seh_crt_transfer(xxemul_windows *process, win_seh_frame
     emulator->x86.ip = state->handler;
     emulator->halted = 0u;
     --process->seh_depth;
-    /* Any abandoned nested dispatcher below the selected frame must retire. */
-    while (process->seh_depth && saved_sp >= win_seh_saved_sp(process, &process->seh_frames[process->seh_depth - 1u]))
-        --process->seh_depth;
+    win_seh_abandon(process);
     return XXEMUL_STATUS_OK;
 }
 
@@ -136,6 +134,7 @@ static xxemul_status win_seh_crt_continue(xxemul_windows *process, win_seh_frame
     }
     for (;;) {
         if (state->action == WIN_CRT_LOCAL && state->level == state->goal) {
+            if (state->local_call) return win_seh_restore(process, frame);
             if (state->transferring) return win_seh_crt_cookies(process, frame, WIN_CRT_TRANSFER);
             if (frame->longjmp_buffer && state->registration == frame->target_frame) {
                 uint8_t jump[WIN_JUMP_DATA];
@@ -244,6 +243,43 @@ static xxemul_status win_seh_crt_longjmp(xxemul_windows *process, win_seh_frame 
     return win_seh_crt_continue(process, frame);
 }
 
+static xxemul_status win_seh_crt_local4(xxemul_windows *process, const xxemul_x86_state *caller, const uint64_t *arguments)
+{
+    uint64_t cookie, table, level, high, low, head;
+    const uint64_t registration = arguments[1];
+    if (!win_load(process, win_current_teb(process), 4u, &head) ||
+        !win_load(process, win_current_teb(process) + 4u, 4u, &high) ||
+        !win_load(process, win_current_teb(process) + 8u, 4u, &low) ||
+        registration < low || high < 16u || registration > high - 16u ||
+        !win_load(process, arguments[0], 4u, &cookie) || !win_load(process, registration + 8u, 4u, &table) ||
+        !win_load(process, registration + 12u, 4u, &level)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    win_seh_frame *frame = win_seh_new_frame(process);
+    if (!frame) return win_seh_terminate(process, 0xc00000fdu);
+    frame->saved = *caller;
+    frame->saved_mode = process->emulator->mode;
+    frame->original_registration = head;
+    frame->registration = registration;
+    frame->kind = WIN_SEH_UNWIND;
+    frame->flags = 2u;
+    if (!win_seh_arena(process, frame, win_seh_saved_sp(process, frame)) || !win_seh_capture(process, frame))
+        return XXEMUL_STATUS_ADDRESS_FAULT;
+    frame->crt = (win_seh_crt_state){
+        .registration = registration, .frame_pointer = registration + 16u, .table = (table ^ cookie) + 16u,
+        .level = (int32_t)level, .goal = (int32_t)arguments[2], .terminal = -2,
+        .action = WIN_CRT_LOCAL, .active = 1u, .version4 = 1u, .local_call = 1u
+    };
+    if (!win_seh_crt_level(&frame->crt, frame->crt.goal) || !win_seh_crt_level(&frame->crt, frame->crt.level))
+        return XXEMUL_STATUS_INVALID_IMAGE;
+    /* A finally can raise another exception. Retain the caller's chain and
+     * mark the local-cleanup frame for the nested dispatcher. */
+    if (!win_store(process, frame->dispatcher, 4u, head) ||
+        !win_store(process, frame->dispatcher + 4u, 4u, process->runtime_base + WIN_SEH_NESTED_OFFSET) ||
+        !win_store(process, frame->dispatcher + 8u, 4u, registration) ||
+        !win_store(process, win_current_teb(process), 4u, frame->dispatcher)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    ++process->seh_depth;
+    return win_seh_crt_continue(process, frame);
+}
+
 static int win_seh_crt_api(xxemul_windows *process, const char *name,
                            const uint64_t *arguments, xxemul_status *status)
 {
@@ -254,7 +290,7 @@ static int win_seh_crt_api(xxemul_windows *process, const char *name,
     int version4 = win_equal(name, "_except_handler4_common");
     if (win_equal(name, "_seh_longjmp_unwind4") || win_equal(name, "_seh_longjmp_unwind")) {
         if (process->emulator->arch != XXEMUL_ARCH_X86 || win_word_size(process->emulator) != 4u || !process->seh_depth) return 0;
-        frame = &process->seh_frames[process->seh_depth - 1u];
+        frame = win_seh_frame_at(process, process->seh_depth - 1u);
         if (frame->call_kind != WIN_SEH_CALL_LONGJMP) return 0;
         *status = win_seh_crt_longjmp(process, frame, win_equal(name, "_seh_longjmp_unwind4"));
         return 1;
@@ -263,7 +299,7 @@ static int win_seh_crt_api(xxemul_windows *process, const char *name,
     if (process->emulator->arch != XXEMUL_ARCH_X86 || win_word_size(process->emulator) != 4u || !process->seh_depth) {
         *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE; return 1;
     }
-    frame = &process->seh_frames[process->seh_depth - 1u];
+    frame = win_seh_frame_at(process, process->seh_depth - 1u);
     first = version4 ? 2u : 0u;
     if (frame->call_kind != WIN_SEH_CALL_FRAME || arguments[first] != frame->record ||
         arguments[first + 1u] != frame->registration || arguments[first + 2u] != frame->context) {

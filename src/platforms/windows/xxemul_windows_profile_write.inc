@@ -21,8 +21,9 @@ static int win_guest_file_replace(xxemul_windows *process, const char *path, con
         }
         int written = xx_io_write(output, data, size) == (ssize_t)size;
         if (xx_io_close(output) != 0) written = 0;
+        uint64_t before = written ? win_scratch_footprint(process, path) : 0u;
         if (written && xxemul_host_file_replace(stage, path, 1))
-            return win_scratch_record(process, path, XXEMUL_WINDOWS_SCRATCH_WRITE, NULL);
+            return win_scratch_record_change(process, path, XXEMUL_WINDOWS_SCRATCH_WRITE, NULL, before);
         if (!win_host_file_delete(stage)) win_scratch_fail(process, XXEMUL_STATUS_IO_ERROR);
         return 0;
     }
@@ -31,7 +32,7 @@ static int win_guest_file_replace(xxemul_windows *process, const char *path, con
 
 static xxemul_status win_private_profile_write(xxemul_windows *process, const uint64_t *arg, int wide, uint64_t *result)
 {
-    char guest[1024], path[2048];
+    char guest[1024], path[WIN_HOST_PATH_CAPACITY];
     char *section = NULL, *key = NULL;
     char *value = NULL, *contents = NULL, *output = NULL;
     size_t size;

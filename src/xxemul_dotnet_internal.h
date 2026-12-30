@@ -13,7 +13,7 @@ void xxemul_dotnet_vm_filter_intrinsics(xxemul_dotnet_vm *vm, xxemul_dotnet_intr
 xxemul_status xxemul_dotnet_vm_alloc_string(xxemul_dotnet_vm *vm, size_t bytes, uint32_t *reference, char **text);
 void xxemul_dotnet_vm_finish_string(xxemul_dotnet_vm *vm, uint32_t reference);
 size_t xxemul_dotnet_vm_string_units(const xxemul_dotnet_vm *vm, uint32_t reference, int *ascii);
-enum { XXEMUL_DOTNET_STRING_LENGTH = 1, XXEMUL_DOTNET_STRING_CHAR = 2 };
+enum { XXEMUL_DOTNET_STRING_LENGTH = 1, XXEMUL_DOTNET_STRING_CHAR = 2, XXEMUL_DOTNET_EXCEPTION_MESSAGE_CTOR = 3 };
 void xxemul_dotnet_vm_bind_bcl(xxemul_dotnet_vm *vm, uint64_t *calls, const size_t *native_bytes, size_t native_limit);
 typedef void (*xxemul_dotnet_heap_roots)(void *context, const xxemul_dotnet_vm *vm,
                                         void (*visit)(void *, uint32_t), void *visitor);
@@ -24,11 +24,27 @@ typedef int (*xxemul_dotnet_heap_marked)(void *visitor, uint32_t reference);
 typedef void (*xxemul_dotnet_heap_records)(void *context, const xxemul_dotnet_vm *vm, xxemul_dotnet_heap_marked marked,
                                           void (*visit)(void *, uint32_t), void *visitor);
 void xxemul_dotnet_vm_collect_heap(xxemul_dotnet_vm *vm, xxemul_dotnet_heap_roots roots, xxemul_dotnet_heap_records records);
+/* A native service that keeps all its references in roots can let the guest
+ * code it calls collect. The setting covers the calls made until it is put
+ * back, and guest code starts without it. Returns the previous setting. */
+unsigned xxemul_dotnet_vm_collect_callbacks(xxemul_dotnet_vm *vm, unsigned safe);
+/* Test facility: collect after every allocation and never reuse a handle. */
+void xxemul_dotnet_vm_collect_stress(xxemul_dotnet_vm *vm, unsigned enabled);
+typedef struct xxemul_dotnet_root {
+    struct xxemul_dotnet_root *previous;
+    xxemul_dotnet_value value;
+} xxemul_dotnet_root;
+void xxemul_dotnet_vm_push_root(xxemul_dotnet_vm *vm, xxemul_dotnet_root *root, xxemul_dotnet_value value);
+void xxemul_dotnet_vm_pop_root(xxemul_dotnet_vm *vm, const xxemul_dotnet_root *root);
 int xxemul_dotnet_vm_object_is(xxemul_dotnet_vm *vm, uint32_t reference, const char *type);
+int xxemul_dotnet_vm_type_is(xxemul_dotnet_vm *vm, const char *source, const char *destination);
 uint32_t *xxemul_dotnet_vm_bcl_binding(xxemul_dotnet_vm *vm, const xxemul_dotnet_method_info *method);
 uint32_t xxemul_dotnet_vm_exception_inner(const xxemul_dotnet_vm *vm, uint32_t reference);
 uint32_t xxemul_dotnet_vm_exception_message(const xxemul_dotnet_vm *vm, uint32_t reference);
 void xxemul_dotnet_vm_set_exception(xxemul_dotnet_vm *vm, uint32_t reference, uint32_t message, uint32_t inner);
+xxemul_status xxemul_dotnet_vm_raise_detail(xxemul_dotnet_vm *vm, const char *type_name, const char *message, const char *parameter);
+uint32_t xxemul_dotnet_vm_exception_parameter(const xxemul_dotnet_vm *vm, uint32_t reference);
+void xxemul_dotnet_vm_clear_exception(xxemul_dotnet_vm *vm);
 const char *xxemul_dotnet_vm_exception_initializer(const xxemul_dotnet_vm *vm, uint32_t reference);
 uint32_t xxemul_dotnet_vm_limit_exit_code(const xxemul_dotnet_vm *vm);
 uint32_t xxemul_dotnet_vm_exception_exit_code(const xxemul_dotnet_vm *vm, uint32_t reference);
@@ -37,11 +53,20 @@ xxemul_status xxemul_dotnet_vm_boxed_array_item(xxemul_dotnet_vm *vm, uint32_t r
 xxemul_status xxemul_dotnet_vm_compare_boxed(xxemul_dotnet_vm *vm, uint32_t left, uint32_t right, int32_t *order);
 uint8_t xxemul_dotnet_primitive_type(const char *name);
 int xxemul_dotnet_framework_struct(const char *name);
+int xxemul_dotnet_framework_generic_struct(const char *name);
 
 enum { XXEMUL_DOTNET_OBJECT_TOSTRING = 1, XXEMUL_DOTNET_OBJECT_EQUALS, XXEMUL_DOTNET_OBJECT_HASHCODE };
 xxemul_status xxemul_dotnet_vm_object_override(xxemul_dotnet_vm *vm, unsigned slot, const xxemul_dotnet_value *arguments,
                                                size_t count, xxemul_dotnet_value *result, int *handled);
+xxemul_status xxemul_dotnet_vm_format_guest(xxemul_dotnet_vm *vm, xxemul_dotnet_value receiver,
+    const char *format, size_t length, xxemul_dotnet_value provider, xxemul_dotnet_value *result, int *handled);
 int xxemul_dotnet_is_core_assembly(const char *name);
+struct xxemul_dotnet_bcl_host;
+/* A reader can return UTF-16 units, -1 for EOF, -2 for an I/O error, or
+ * tagged UTF-8 bytes that may continue from the host input stream. */
+enum { XXEMUL_DOTNET_BCL_INPUT_STDIN = -3, XXEMUL_DOTNET_BCL_INPUT_UTF8 = 0x10000 };
+void xxemul_dotnet_bcl_input(struct xxemul_dotnet_bcl_host *host, int (*read_unit)(void *), void *context);
+const char *xxemul_dotnet_vm_type_name(const xxemul_dotnet_vm *vm, uint32_t token);
 
 
 /* element_type uses the ECMA-335 ELEMENT_TYPE_* byte values. */
@@ -50,7 +75,41 @@ typedef struct xxemul_dotnet_type {
     uint32_t token;
     char *name;
     int supported;
+    struct xxemul_dotnet_type *arguments;
+    uint16_t argument_count;
+    uint8_t open, depth;
 } xxemul_dotnet_type;
+
+xxemul_status xxemul_dotnet_vm_async_start(xxemul_dotnet_vm *vm, const xxemul_dotnet_type *state_type, xxemul_dotnet_value address);
+const xxemul_dotnet_type *xxemul_dotnet_vm_closed_type(const xxemul_dotnet_vm *vm, const char *name);
+xxemul_status xxemul_dotnet_vm_compare_guest(xxemul_dotnet_vm *vm, const xxemul_dotnet_type *type,
+    xxemul_dotnet_value left, xxemul_dotnet_value right, int compare, xxemul_dotnet_value *result, int *handled);
+xxemul_status xxemul_dotnet_vm_comparer_guest(xxemul_dotnet_vm *vm, const xxemul_dotnet_type *element,
+    uint32_t comparer, const char *method, const xxemul_dotnet_value *arguments, size_t count,
+    xxemul_dotnet_value *result, int *handled);
+enum { XXEMUL_DOTNET_ENUM_GET, XXEMUL_DOTNET_ENUM_MOVE, XXEMUL_DOTNET_ENUM_CURRENT, XXEMUL_DOTNET_ENUM_DISPOSE };
+xxemul_status xxemul_dotnet_vm_enumeration_guest(xxemul_dotnet_vm *vm, uint32_t reference,
+    const xxemul_dotnet_type *element, unsigned operation, xxemul_dotnet_value *result);
+void *xxemul_dotnet_vm_bcl_context(const xxemul_dotnet_vm *vm);
+int xxemul_dotnet_vm_has_diagnostic(const xxemul_dotnet_vm *vm);
+const xxemul_dotnet_type *xxemul_dotnet_vm_array_shape(const xxemul_dotnet_vm *vm, uint32_t reference,
+                                                       unsigned *rank, int32_t *lower_bound);
+xxemul_status xxemul_dotnet_vm_clone_array(xxemul_dotnet_vm *vm, uint32_t reference, uint32_t *clone);
+xxemul_status xxemul_dotnet_vm_array_index(xxemul_dotnet_vm *vm, uint32_t reference,
+    const int32_t *indices, size_t count, size_t *index);
+xxemul_status xxemul_dotnet_vm_construct_type(xxemul_dotnet_vm *vm, const char *name, uint8_t kind,
+                                             const xxemul_dotnet_type *arguments, uint16_t count, const xxemul_dotnet_type **result);
+xxemul_dotnet_value xxemul_dotnet_vm_default_value(const xxemul_dotnet_vm *vm, const xxemul_dotnet_type *type);
+uint32_t xxemul_dotnet_vm_value_reference(xxemul_dotnet_value value);
+xxemul_status xxemul_dotnet_vm_write_reference(xxemul_dotnet_vm *vm, xxemul_dotnet_value address, xxemul_dotnet_value value);
+xxemul_status xxemul_dotnet_vm_read_reference(xxemul_dotnet_vm *vm, xxemul_dotnet_value address, const char *type_name,
+                                              xxemul_dotnet_value *value);
+xxemul_status xxemul_dotnet_vm_struct_field(xxemul_dotnet_vm *vm, const xxemul_dotnet_type *owner, xxemul_dotnet_value *receiver,
+                                          const xxemul_dotnet_type *type, size_t index, int store, xxemul_dotnet_value *value);
+xxemul_status xxemul_dotnet_vm_invoke_delegate(xxemul_dotnet_vm *vm, uint32_t reference, const xxemul_dotnet_value *arguments,
+                                              size_t count, xxemul_dotnet_value *result);
+xxemul_status xxemul_dotnet_vm_invoke_member(xxemul_dotnet_vm *vm, size_t index, const xxemul_dotnet_value *arguments,
+                                            size_t count, xxemul_dotnet_value *result);
 
 typedef struct xxemul_dotnet_signature {
     xxemul_dotnet_type return_type;
@@ -59,6 +118,18 @@ typedef struct xxemul_dotnet_signature {
     int has_this, explicit_this, generic, vararg, supported;
 } xxemul_dotnet_signature;
 
+typedef struct xxemul_dotnet_method_spec {
+    xxemul_dotnet_type *arguments;
+    size_t argument_count;
+} xxemul_dotnet_method_spec;
+typedef struct xxemul_dotnet_generic_param {
+    uint32_t next, first_constraint;
+    uint16_t number, flags;
+} xxemul_dotnet_generic_param;
+typedef struct xxemul_dotnet_generic_constraint {
+    uint32_t next, type_token;
+} xxemul_dotnet_generic_constraint;
+
 typedef struct xxemul_dotnet_method {
     xxemul_dotnet_method_info info;
     const uint8_t *code;
@@ -66,6 +137,7 @@ typedef struct xxemul_dotnet_method {
     xxemul_dotnet_type *locals;
     size_t local_count;
     uint32_t owner_token;
+    uint32_t first_generic_param;
     int local_reference;
     xxemul_dotnet_exception_clause *clauses;
     size_t clause_count;
@@ -80,10 +152,11 @@ typedef struct xxemul_dotnet_enum_member {
 typedef struct xxemul_dotnet_class {
     uint32_t token, flags, extends_token;
     uint32_t resolution_scope;
-    int is_generic;
+    unsigned is_generic; /* Number of generic parameters on the definition. */
     uint8_t enum_kind, enum_flags, is_value_type;
     char *name;
     uint32_t first_interface, first_method_impl;
+    uint32_t first_generic_param;
     uint32_t field_begin, field_end, method_begin, method_end; /* 1-based list slots (Ptr rows when present). */
     uint32_t initializer_rid;
     uint32_t enum_member_count;
@@ -91,6 +164,8 @@ typedef struct xxemul_dotnet_class {
 } xxemul_dotnet_class;
 
 const xxemul_dotnet_class *xxemul_dotnet_vm_enum_type(const xxemul_dotnet_vm *vm, uint32_t reference);
+/* The element type of the numbers under an enum of the program, 0 for another type. */
+uint8_t xxemul_dotnet_vm_enum_kind(const xxemul_dotnet_vm *vm, const char *type_name);
 
 typedef struct xxemul_dotnet_interface_impl {
     uint32_t next, interface_token;
@@ -99,6 +174,12 @@ typedef struct xxemul_dotnet_interface_impl {
 typedef struct xxemul_dotnet_method_impl {
     uint32_t next, body_token, declaration_token;
 } xxemul_dotnet_method_impl;
+
+typedef struct xxemul_dotnet_local_attribute {
+    uint32_t owner, constructor;
+    const uint8_t *data;
+    size_t size;
+} xxemul_dotnet_local_attribute;
 
 typedef struct xxemul_dotnet_field {
     xxemul_dotnet_field_info info;
@@ -130,16 +211,21 @@ struct xxemul_dotnet_program {
     uint32_t entry_point_token;
     xxemul_dotnet_method *methods;
     size_t method_count, method_def_count;
+    xxemul_dotnet_local_attribute *local_attributes;
+    size_t local_attribute_count;
     int initializers_indexed;
     size_t *memberref_map;
     size_t memberref_count;
     size_t *methodspec_map;      /* MethodSpec rid-1 -> underlying method index (SIZE_MAX if none) */
-    uint8_t *methodspec_element; /* MethodSpec rid-1 -> first generic-arg ELEMENT_TYPE byte (0 if none) */
+    xxemul_dotnet_method_spec *method_specs;
     size_t methodspec_count;
+    xxemul_dotnet_generic_param *generic_params;
+    xxemul_dotnet_generic_constraint *generic_constraints;
     xxemul_dotnet_class *types; /* TypeDef rows, followed by TypeRef rows. */
     const xxemul_dotnet_class **types_by_name;
     size_t type_count, type_def_count;
     size_t type_ref_count, type_spec_count;
+    xxemul_dotnet_type *type_specs;
     xxemul_dotnet_interface_impl *interfaces;
     xxemul_dotnet_method_impl *method_impls;
     xxemul_dotnet_field *fields;
@@ -149,6 +235,9 @@ struct xxemul_dotnet_program {
     size_t *fieldref_map;
     xxemul_dotnet_string *user_strings;
     size_t user_string_count;
+    /* [assembly: TargetFramework(".NETFramework,Version=v4.5")] gives 405;
+     * 0 without the attribute, UINT16_MAX for another framework. */
+    uint16_t target_framework;
 };
 
 static inline uint16_t xxemul_dotnet_u16(const uint8_t *p)

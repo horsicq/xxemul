@@ -29,6 +29,9 @@ typedef xxemul_status (*xxemul_dotnet_bcl_pinvoke_callback)(void *context, xxemu
  * stream interface. It uses xxfclib's checked zlib decoder; it never extracts a
  * managed application or skips its managed loader. */
 #define XXEMUL_DOTNET_BCL_SHARPZIP_STREAMS UINT32_C(1)
+/** Test facility: collect the managed heap after every allocation and never
+ * reuse an object handle. It is slow and changes no result. */
+#define XXEMUL_DOTNET_BCL_COLLECT_STRESS UINT32_C(2)
 
 typedef struct xxemul_dotnet_bcl_config {
     uint64_t max_instructions;    /* Default 1,000,000, including child VMs. */

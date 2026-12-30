@@ -71,12 +71,19 @@ static uint32_t win_move_error(int code)
 #endif
 static uint32_t win_move_file(xxemul_windows *process,const char *source,const char *destination,uint32_t flags)
 {
-    char from[2048],to[2048];int directory=0;
+    char from[WIN_HOST_PATH_CAPACITY],to[WIN_HOST_PATH_CAPACITY];int directory=0;
+    uint32_t device_error;
     if(!*source||!*destination)return 3u;
-    if(!win_guest_path(process,source,from,sizeof(from))||!win_guest_path(process,destination,to,sizeof(to)))return 5u;
+    /* Windows refuses a device as the new name first, then opens the
+     * source, and only then looks at the destination path. */
+    if(win_guest_device_call(process,destination,WIN_DEVICE_MOVE_TO,&device_error))return device_error;
+    if(win_guest_device_call(process,source,WIN_DEVICE_SOURCE,&device_error))return device_error;
+    if(!win_guest_path(process,source,from,sizeof(from)))return process->path_error?process->path_error:5u;
+    if(!xxemul_host_path_kind(from))return win_missing_error(from);
+    if(!win_guest_path(process,destination,to,sizeof(to)))return process->path_error?process->path_error:5u;
     if(win_equal(from,process->program_path)||win_equal(to,process->program_path))return 5u;
     if(win_scratch_at(process)){
-        char root[2048];
+        char root[WIN_HOST_PATH_CAPACITY];
 #if defined(_WIN32)
         xxemul_windows *owner=process->process_tree?process->process_tree->root:process;
         if(win_storage_journal_busy(owner,from,1)||win_storage_journal_busy(owner,to,1))return 32u;
@@ -85,6 +92,9 @@ static uint32_t win_move_file(xxemul_windows *process,const char *source,const c
            (win_scratch_drive_root(process,to,root,sizeof(root))&&win_scratch_same_path(to,root)))return 5u;
     }
     if(!win_scratch_prepare(process))return 112u;
+    int same=win_scratch_at(process)&&win_scratch_same_path(from,to);
+    uint64_t from_before=same?0u:win_scratch_footprint(process,from);
+    uint64_t to_before=win_scratch_footprint(process,to);
 #if defined(_WIN32)
     {
         DWORD attributes=win_host_get_attributes(from);
@@ -126,8 +136,7 @@ static uint32_t win_move_file(xxemul_windows *process,const char *source,const c
     }
 #endif
     win_move_paths_commit(process,from,to,directory);
-    if((!win_scratch_at(process) || !win_scratch_same_path(from,to)) &&
-       !win_scratch_record(process,from,XXEMUL_WINDOWS_SCRATCH_DELETE,to))return 112u;
-    if(!win_scratch_record(process,to,XXEMUL_WINDOWS_SCRATCH_RENAME,from))return 112u;
+    if(!same&&!win_scratch_record_change(process,from,XXEMUL_WINDOWS_SCRATCH_DELETE,to,from_before))return 112u;
+    if(!win_scratch_record_change(process,to,XXEMUL_WINDOWS_SCRATCH_RENAME,from,to_before))return 112u;
     return 0u;
 }

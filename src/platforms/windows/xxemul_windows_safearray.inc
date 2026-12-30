@@ -64,7 +64,7 @@ static uint64_t win_safearray_create_one(xxemul_windows *process, uint16_t type,
     win_allocation *descriptor_block = win_find_allocation(process, descriptor);
     uint64_t data = win_heap_alloc(process, size);
     if (!data) {
-        descriptor_block->active = 0u;
+        win_allocation_release(process, descriptor_block);
         return 0u;
     }
     win_allocation *data_block = win_find_allocation(process, data);
@@ -81,8 +81,8 @@ static uint64_t win_safearray_create_one(xxemul_windows *process, uint16_t type,
     win_put32(bytes + bound + 4u, (uint32_t)lower);
     if (!win_write(process, descriptor, hidden, sizeof(hidden)) || !win_write(process, descriptor + sizeof(hidden), bytes, bound + 8u) ||
         win_crt_fill(process, data, 0u, size) != XXEMUL_STATUS_OK) {
-        descriptor_block->active = 0u;
-        data_block->active = 0u;
+        win_allocation_release(process, descriptor_block);
+        win_allocation_release(process, data_block);
         return 0u;
     }
     descriptor_block->heap_owner = WIN_SAFEARRAY_DESCRIPTOR_OWNER;
@@ -146,8 +146,8 @@ static xxemul_status win_safearray_destroy(xxemul_windows *process, uint64_t add
     }
     xxemul_status status = win_safearray_release_elements(process, &view, 0u, result);
     if (status != XXEMUL_STATUS_OK || *result) return status;
-    win_find_allocation(process, view.data)->active = 0u;
-    win_find_allocation(process, address - WIN_SAFEARRAY_HEADER)->active = 0u;
+    win_allocation_release(process, win_find_allocation(process, view.data));
+    win_allocation_release(process, win_find_allocation(process, address - WIN_SAFEARRAY_HEADER));
     return XXEMUL_STATUS_OK;
 }
 
@@ -204,12 +204,12 @@ static xxemul_status win_safearray_redim(xxemul_windows *process, const win_safe
         else win_put32(new_bounds - width, (uint32_t)data);
         if (win_write(process, descriptor, header, length)) {
             buffer->heap_owner = WIN_SAFEARRAY_DATA_OWNER;
-            win_find_allocation(process, view->data)->active = 0u;
+            win_allocation_release(process, win_find_allocation(process, view->data));
             return XXEMUL_STATUS_OK;
         }
         status = XXEMUL_STATUS_ADDRESS_FAULT;
     }
-    buffer->active = 0u;
+    win_allocation_release(process, buffer);
     return status;
 }
 

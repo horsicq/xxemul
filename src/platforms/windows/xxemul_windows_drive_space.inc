@@ -32,7 +32,7 @@ static unsigned win_drive_root_status(xxemul_windows *process, uint16_t letter)
 static unsigned win_drive_query_status(xxemul_windows *process, uint64_t address, int wide,
                                        int drive_type, int extended)
 {
-    char path[1026], host[2048];
+    char path[1026], host[WIN_HOST_PATH_CAPACITY];
     char *guest = path + 2u, *suffix = guest;
     uint16_t drive = win_full_path_drive((uint8_t)process->guest_directory[0]);
     unsigned error;

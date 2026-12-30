@@ -22,7 +22,7 @@ static void win_storage_release_native(void *native)
 
 typedef struct win_storage_file {
     ILockBytes *bytes;
-    char path[2048];
+    char path[WIN_HOST_PATH_CAPACITY];
     size_t references;
     int transacted, delete_on_release;
 } win_storage_file;
@@ -45,10 +45,12 @@ static void win_storage_file_release(xxemul_windows *process, win_storage_file *
 {
     if (file && !--file->references) {
         win_scratch *journal = win_scratch_at(process);
-        if (file->delete_on_release && journal && !journal->committed && win_scratch_prepare(process) &&
-            (!win_host_no_reparse(file->path, 0) || !win_host_file_delete(file->path) ||
-             !win_scratch_record(process, file->path, XXEMUL_WINDOWS_SCRATCH_DELETE, NULL)))
-            win_scratch_fail(process, XXEMUL_STATUS_IO_ERROR);
+        if (file->delete_on_release && journal && !journal->committed && win_scratch_prepare(process)) {
+            uint64_t before = win_scratch_footprint(process, file->path);
+            if (!win_host_no_reparse(file->path, 0) || !win_host_file_delete(file->path) ||
+                !win_scratch_record_change(process, file->path, XXEMUL_WINDOWS_SCRATCH_DELETE, NULL, before))
+                win_scratch_fail(process, XXEMUL_STATUS_IO_ERROR);
+        }
         file->bytes->lpVtbl->Release(file->bytes);
         free(file);
     }
@@ -143,6 +145,8 @@ static void win_storage_destroy(xxemul_windows *process)
         win_storage_file_release(process, object->file);
     }
     free(process->storage_objects);
+    process->storage_objects = NULL;
+    process->storage_count = process->storage_capacity = 0u;
 }
 
 static win_storage_object *win_storage_at(xxemul_windows *process, uint64_t address, int stream)
@@ -190,7 +194,7 @@ static HRESULT win_storage_publish_object(xxemul_windows *process, void *native,
     return S_OK;
 
 fail:
-    if (address) win_find_allocation(process, address)->active = 0u;
+    if (address) win_allocation_release(process, win_find_allocation(process, address));
     win_storage_release_native(native);
     free(guest_name);
     return error;
@@ -219,7 +223,7 @@ static int win_storage_name(xxemul_windows *process, uint64_t address, WCHAR *na
 
 static HRESULT win_storage_file_call(xxemul_windows *process, const uint64_t *args, int create)
 {
-    char guest[1024], path[2048];
+    char guest[1024], path[WIN_HOST_PATH_CAPACITY];
     WCHAR native_path[MAX_PATH], guest_path[1024];
     IStorage *storage = NULL;
     uint8_t width = win_word_size(process->emulator);
@@ -400,7 +404,7 @@ static uint32_t win_storage_interface(xxemul_windows *process, win_storage_objec
         else win_storage_release_native(object->native);
         free(object->guest_name);
         win_storage_file_release(process, object->file);
-        win_find_allocation(process, object->address)->active = 0u;
+        win_allocation_release(process, win_find_allocation(process, object->address));
         memset(object, 0, sizeof(*object));
         return 0u;
     }

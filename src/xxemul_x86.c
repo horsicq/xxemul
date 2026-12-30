@@ -122,6 +122,17 @@ struct xxemul_x86_decode_cache_entry {
     cdisasm_x86_instruction instruction;
 };
 
+/* The memory of the decode cache starts with this table. The entries follow
+ * it, taken one after the other as instructions are first met: a short
+ * program then touches few pages. Entry 0 stays empty. */
+typedef struct xxemul_x86_decode_table {
+    uint64_t used;
+    uint16_t slot[XXEMUL_X86_DECODE_CACHE_SIZE];
+} xxemul_x86_decode_table;
+/* Rounded up to whole pages: what follows starts at a page like the table. */
+#define XXEMUL_X86_DECODE_ENTRIES_BYTES \
+    ((sizeof(xxemul_x86_decode_table) + (XXEMUL_X86_DECODE_CACHE_SIZE + 1u) * sizeof(xxemul_x86_decode_cache_entry) + 4095u) & ~(size_t)4095u)
+
 #if XXEMUL_ENABLE_WINDOWS || XXEMUL_ENABLE_ELF || XXEMUL_ENABLE_MSDOS || XXEMUL_ENABLE_WIN16 || XXEMUL_ENABLE_OS2 || XXEMUL_ENABLE_DARWIN
 /* Instructions that follow each other, for xxemul_x86_run_fast() and its DOS counterpart. */
 #define XXEMUL_X86_BLOCKS 4096u
@@ -140,9 +151,9 @@ typedef struct xxemul_x86_block {
     xxemul_x86_fast_operation operation[XXEMUL_X86_BLOCK_OPERATIONS];
 } xxemul_x86_block;
 /* The blocks lie behind the decode cache, and are dropped with it. */
-#define XXEMUL_X86_DECODE_CACHE_BYTES (XXEMUL_X86_DECODE_CACHE_SIZE * sizeof(xxemul_x86_decode_cache_entry) + XXEMUL_X86_BLOCKS * sizeof(xxemul_x86_block))
+#define XXEMUL_X86_DECODE_CACHE_BYTES (XXEMUL_X86_DECODE_ENTRIES_BYTES + XXEMUL_X86_BLOCKS * sizeof(xxemul_x86_block))
 #else
-#define XXEMUL_X86_DECODE_CACHE_BYTES (XXEMUL_X86_DECODE_CACHE_SIZE * sizeof(xxemul_x86_decode_cache_entry))
+#define XXEMUL_X86_DECODE_CACHE_BYTES XXEMUL_X86_DECODE_ENTRIES_BYTES
 #endif
 
 typedef struct xxemul_x86_register_view {
@@ -1775,12 +1786,39 @@ static inline size_t xxemul_x86_cache_slot(uint64_t address)
 }
 
 /* The entry of address, or the one of its second place, which then holds another. */
+/* The other place of an address. */
+static inline size_t xxemul_x86_cache_second_slot(uint64_t address)
+{
+    return ((uint32_t)(address ^ (address >> 32u)) * UINT32_C(0x9e3779b1)) >> 18u;
+}
+
+static inline xxemul_x86_decode_table *xxemul_x86_cache_table(const xxemul *emulator)
+{
+    return (xxemul_x86_decode_table *)(void *)emulator->x86_decode_cache;
+}
+
+static inline xxemul_x86_decode_cache_entry *xxemul_x86_cache_entries(const xxemul *emulator)
+{
+    return (xxemul_x86_decode_cache_entry *)(void *)(xxemul_x86_cache_table(emulator) + 1);
+}
+
+/* The entry of a slot for writing. */
+static xxemul_x86_decode_cache_entry *xxemul_x86_cache_claim(xxemul *emulator, size_t slot)
+{
+    xxemul_x86_decode_table *table = xxemul_x86_cache_table(emulator);
+    if (table->slot[slot] == 0u) table->slot[slot] = (uint16_t)++table->used;
+    return xxemul_x86_cache_entries(emulator) + table->slot[slot];
+}
+
+/* The entry holding the address, or that of its second slot; entry 0, which is not valid, when that slot is empty. */
 static inline xxemul_x86_decode_cache_entry *xxemul_x86_cached(const xxemul *emulator, uint64_t address, uint64_t ip)
 {
-    xxemul_x86_decode_cache_entry *entry = &emulator->x86_decode_cache[xxemul_x86_cache_slot(address)];
+    const uint16_t *slot = xxemul_x86_cache_table(emulator)->slot;
+    xxemul_x86_decode_cache_entry *entries = xxemul_x86_cache_entries(emulator);
+    xxemul_x86_decode_cache_entry *entry = entries + slot[xxemul_x86_cache_slot(address)];
 
     if (entry->fetch_address == address && entry->ip == ip && entry->valid) return entry;
-    return &emulator->x86_decode_cache[((uint32_t)(address ^ (address >> 32u)) * UINT32_C(0x9e3779b1)) >> 18u];
+    return entries + slot[xxemul_x86_cache_second_slot(address)];
 }
 
 #include "algo/packed128/xxemul_packed128.h"
@@ -1873,10 +1911,12 @@ fetched:
     }
     *plain = xxemul_x86_plain_instruction(storage);
     if (cache_entry != NULL) {
-        if (cache_entry->valid && (cache_entry->fetch_address != fetch_address || cache_entry->ip != emulator->x86.ip)) {
+        if (!cache_entry->valid) cache_entry = xxemul_x86_cache_claim(emulator, xxemul_x86_cache_second_slot(fetch_address));
+        else if ((cache_entry->fetch_address != fetch_address || cache_entry->ip != emulator->x86.ip)) {
             /* Neither place holds this address: take an empty one, or either. */
-            xxemul_x86_decode_cache_entry *first = &emulator->x86_decode_cache[xxemul_x86_cache_slot(fetch_address)];
-            if (!first->valid || (cache_entry->valid && ((emulator->x86_tsc * UINT64_C(0x9e3779b97f4a7c15)) >> 63u) != 0u)) cache_entry = first;
+            const size_t first = xxemul_x86_cache_slot(fetch_address);
+            if (xxemul_x86_cache_table(emulator)->slot[first] == 0u || ((emulator->x86_tsc * UINT64_C(0x9e3779b97f4a7c15)) >> 63u) != 0u)
+                cache_entry = xxemul_x86_cache_claim(emulator, first);
         }
         cache_entry->ip = emulator->x86.ip;
         cache_entry->fetch_address = fetch_address;

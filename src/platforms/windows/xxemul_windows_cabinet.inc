@@ -57,7 +57,7 @@ static void win_fdi_release_frame(xxemul_windows *process, win_fdi_frame **link)
 {
     win_fdi_frame *frame = *link;
     win_allocation *work = frame->work ? win_find_allocation(process, frame->work) : NULL;
-    if (work) work->active = 0u;
+    if (work) win_allocation_release(process, work);
     if (frame->context) frame->context->busy = 0u;
     free(frame->file);
     free(frame->cabinet);

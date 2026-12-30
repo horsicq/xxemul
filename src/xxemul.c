@@ -2151,6 +2151,12 @@ static xxemul_status xxemul_step_inner(xxemul *emulator, xxemul_step_info *info,
             xxemul_windows_try_arm_exception(emulator->windows, &api_before_arm, status, info))
             return XXEMUL_STATUS_OK;
         if (status == XXEMUL_STATUS_HALTED) emulator->halted = 1;
+        /* A front end runs on after LIMIT_REACHED. A Windows function that
+         * refused a size without advancing would be called again forever. */
+        if (status == XXEMUL_STATUS_LIMIT_REACHED && !emulator->windows_managed_limit &&
+            (emulator->arch == XXEMUL_ARCH_ARM ? emulator->arm.pc == api_before_arm.pc :
+                                                 emulator->arch == XXEMUL_ARCH_X86 && emulator->x86.ip == api_before.ip))
+            return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         return status;
     }
 #if XXEMUL_ENABLE_X86

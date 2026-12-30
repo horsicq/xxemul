@@ -106,7 +106,7 @@ static xxemul_status win_account_sid_allocate(xxemul_windows *process, const uin
     win_allocation *allocation = win_find_allocation(process, address);
     allocation->heap_owner = WIN_ALLOCATED_SID_OWNER;
     if (!win_write(process, address, sid, size) || !win_store(process, arg[10], width, address)) {
-        allocation->active = 0u;
+        win_allocation_release(process, allocation);
         return XXEMUL_STATUS_ADDRESS_FAULT;
     }
     *result = 1u;

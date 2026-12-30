@@ -75,6 +75,7 @@ static void win_longjmp_restore(xxemul *emulator, const uint8_t *jump, uint32_t 
 
 static xxemul_status win_longjmp_commit(xxemul_windows *process, win_seh_frame *frame, const uint8_t *jump)
 {
+    if (frame->invalid_longjmp) return win_seh_terminate(process, 0xc0000029u);
     if (!win_store(process, win_current_teb(process), 4u, win_le32(jump + WIN_JUMP_REGISTRATION))) return XXEMUL_STATUS_ADDRESS_FAULT;
     win_longjmp_restore(process->emulator, jump, (uint32_t)frame->return_value);
     --process->seh_depth;

@@ -319,7 +319,7 @@ static xxemul_status win_registry_file_save(const win_registry_file *file, const
 xxemul_status xxemul_windows_export_registry_file(xxemul_windows *process, const char *guest_directory)
 {
     static const char suffix[] = "/Registry.ini";
-    char guest[1024], host[2048];
+    char guest[1024], host[WIN_HOST_PATH_CAPACITY];
     if (!process->registry_shared || tolower((unsigned char)guest_directory[0]) != 'c' || guest_directory[1] != ':' ||
         (guest_directory[2] != '/' && guest_directory[2] != '\\'))
         return XXEMUL_STATUS_INVALID_ARGUMENT;
@@ -357,9 +357,10 @@ xxemul_status xxemul_windows_export_registry_file(xxemul_windows *process, const
         status = XXEMUL_STATUS_OK;
     else if (!win_scratch_prepare(process)) status = XXEMUL_STATUS_LIMIT_REACHED;
     else {
+        uint64_t before = win_scratch_footprint(process, host);
         status = win_registry_file_write(target, &process->registry, 0);
         if (status != XXEMUL_STATUS_OK) win_scratch_fail(process, status);
-        else if (!win_scratch_record(process, host, XXEMUL_WINDOWS_SCRATCH_WRITE, NULL))
+        else if (!win_scratch_record_change(process, host, XXEMUL_WINDOWS_SCRATCH_WRITE, NULL, before))
             status = XXEMUL_STATUS_LIMIT_REACHED;
     }
     free(target);

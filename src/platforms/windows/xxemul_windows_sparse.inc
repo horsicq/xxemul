@@ -1,5 +1,5 @@
 /* Reservations outside the flat guest region. The region holds the image, the
- * heaps, the stacks and every small VirtualAlloc. Runtimes such as Go also
+ * heaps, small stacks and small VirtualAlloc allocations. Runtimes such as Go also
  * reserve hundreds of megabytes that they barely touch, and reserve at fixed
  * addresses. Those live here: a page only costs host memory once it is written.
  * A DLL without relocations is also mapped here when its own address lies
@@ -18,7 +18,51 @@ struct win_sparse {
     uint16_t *pages; /* PAGE_* protection of a committed page, 0 when only reserved. */
     uint8_t **chunks;
     uint8_t *flat; /* Contiguous backing of a mapped DLL; the chunks point into it. */
+    size_t first_page; /* Large stacks allocate metadata for their upper pages as needed. */
 };
+static int win_stack_guard(xxemul_windows *p, win_sparse *s, uint64_t allocation, uint64_t page);
+static void win_stack_note_protection(xxemul_windows *p, uint64_t allocation, uint64_t end, uint32_t protect);
+static void win_stack_forget(xxemul_windows *p, uint64_t base);
+
+static int win_sparse_ensure(win_sparse *s, size_t first)
+{
+    size_t total = (size_t)(s->size / 4096u), count = total - s->first_page, needed, shift;
+    uint16_t *pages;
+    uint8_t **chunks;
+    if (first >= s->first_page) return 1;
+    needed = total - (first & ~(size_t)(WIN_SPARSE_CHUNK_PAGES - 1u));
+    if (needed < count * 2u) needed = count * 2u;
+    if (needed > total) needed = total;
+    pages = (uint16_t *)calloc(needed, sizeof(*pages));
+    chunks = (uint8_t **)calloc(needed / WIN_SPARSE_CHUNK_PAGES, sizeof(*chunks));
+    if (!pages || !chunks) {
+        free(pages);
+        free(chunks);
+        return 0;
+    }
+    shift = needed - count;
+    if (count) {
+        memcpy(pages + shift, s->pages, count * sizeof(*pages));
+        memcpy(chunks + shift / WIN_SPARSE_CHUNK_PAGES, s->chunks, count / WIN_SPARSE_CHUNK_PAGES * sizeof(*chunks));
+    }
+    free(s->pages);
+    free(s->chunks);
+    s->pages = pages;
+    s->chunks = chunks;
+    s->first_page = total - needed;
+    return 1;
+}
+
+static uint16_t *win_sparse_page(win_sparse *s, size_t index)
+{
+    return index < s->first_page ? NULL : &s->pages[index - s->first_page];
+}
+
+static uint16_t win_sparse_protection(win_sparse *s, size_t index)
+{
+    uint16_t *page = win_sparse_page(s, index);
+    return page ? *page : 0u;
+}
 static win_sparse *win_sparse_find(xxemul_windows *p, uint64_t address)
 {
     size_t i;
@@ -44,7 +88,8 @@ static void win_sparse_drop_chunk(xxemul_windows *p, win_sparse *s, size_t chunk
 }
 static void win_sparse_release(xxemul_windows *p, win_sparse *s)
 {
-    size_t i, count = (size_t)(s->size / WIN_SPARSE_CHUNK), index = (size_t)(s - p->sparse);
+    size_t i, count = ((size_t)(s->size / 4096u) - s->first_page) / WIN_SPARSE_CHUNK_PAGES, index = (size_t)(s - p->sparse);
+    win_stack_forget(p, s->base);
     for (i = 0u; !s->flat && i < count; ++i) win_sparse_drop_chunk(p, s, i);
     free(s->flat);
     free(s->chunks);
@@ -70,7 +115,7 @@ static uint64_t win_sparse_conflict(xxemul_windows *p, uint64_t base, uint64_t s
     return 0u;
 }
 /* MEM_RESERVE, optionally with MEM_COMMIT. wanted == 0 lets the system choose. */
-static uint64_t win_sparse_reserve(xxemul_windows *p, uint64_t wanted, uint64_t bytes, uint32_t protect, int commit)
+static uint64_t win_sparse_reserve_ex(xxemul_windows *p, uint64_t wanted, uint64_t bytes, uint32_t protect, int commit, int stack)
 {
     int wide = win_word_size(p->emulator) == 8u;
     uint64_t limit = wide ? WIN_SPARSE_LIMIT64 : WIN_SPARSE_LIMIT32, base = wanted & ~(WIN_SPARSE_CHUNK - 1u), size, next;
@@ -114,21 +159,23 @@ static uint64_t win_sparse_reserve(xxemul_windows *p, uint64_t wanted, uint64_t 
     s = &p->sparse[p->sparse_count];
     memset(s, 0, sizeof(*s));
     page_count = (size_t)(size / 4096u);
-    s->pages = (uint16_t *)calloc(page_count, sizeof(*s->pages));
-    s->chunks = (uint8_t **)calloc((size_t)(size / WIN_SPARSE_CHUNK), sizeof(*s->chunks));
-    if (!s->pages || !s->chunks) {
-        free(s->pages);
-        free(s->chunks);
-        p->last_error = 8u;
-        return 0u;
-    }
     s->base = base;
     s->size = size;
     s->initial_protect = protect;
+    s->first_page = page_count;
+    if (!stack && !win_sparse_ensure(s, 0u)) {
+        p->last_error = 8u;
+        return 0u;
+    }
     if (commit) for (i = 0u; i < page_count; ++i) s->pages[i] = (uint16_t)protect;
     ++p->sparse_count;
     p->sparse_reserved += size;
     return base;
+}
+
+static uint64_t win_sparse_reserve(xxemul_windows *p, uint64_t wanted, uint64_t bytes, uint32_t protect, int commit)
+{
+    return win_sparse_reserve_ex(p, wanted, bytes, protect, commit, 0);
 }
 /* Maps a DLL at its own address. Returns 0 when that range is not available. */
 static uint64_t win_sparse_map_image(xxemul_windows *p, uint64_t base, uint64_t bytes)
@@ -168,12 +215,19 @@ static int win_sparse_access(xxemul_windows *p, uint64_t address, uint64_t size,
     if (last < address) return 0;
     for (;; page += 4096u) {
         win_sparse *s = win_sparse_find(p, page);
-        uint16_t *protect = s ? &s->pages[(size_t)((page - s->base) / 4096u)] : NULL;
+        uint16_t *protect = s ? win_sparse_page(s, (size_t)((page - s->base) / 4096u)) : NULL;
         uint32_t base = protect ? *protect & 0xffu : 0u;
         int allowed;
         if (protect && (*protect & 0x100u) && fault) {
-            *protect = (uint16_t)(*protect & ~0x100u);
-            p->emulator->windows_exception_code = 0x80000001u;
+            int grown = access == 8u ? -1 : win_stack_guard(p, s, s->base, page);
+            if (grown > 0) {
+                if (last - page < 4096u) return 1;
+                continue;
+            }
+            if (grown < 0) {
+                *protect = (uint16_t)(*protect & ~0x100u);
+                p->emulator->windows_exception_code = 0x80000001u;
+            }
         } else {
             if (access == 1u) allowed = base == 4u || base == 0x40u;
             else if (access == 8u) allowed = base == 0x20u || base == 0x40u || (!p->memory_dep && (base == 2u || base == 4u));
@@ -199,14 +253,14 @@ int xxemul_windows_sparse_copy(xxemul_windows *p, uint64_t address, void *buffer
     if (!p->sparse_count || !size || (last = address + size - 1u) < address) return 0;
     for (page = address & ~UINT64_C(4095);; page += 4096u) {
         win_sparse *s = win_sparse_find(p, page);
-        if (!s || !s->pages[(size_t)((page - s->base) / 4096u)]) return 0;
+        if (!s || !win_sparse_protection(s, (size_t)((page - s->base) / 4096u))) return 0;
         if (last - page < 4096u) break;
     }
     while (size) {
         win_sparse *s = win_sparse_find(p, address);
         uint64_t offset = address - s->base;
         size_t within = (size_t)(offset % WIN_SPARSE_CHUNK), part = (size_t)WIN_SPARSE_CHUNK - within;
-        uint8_t **chunk = &s->chunks[(size_t)(offset / WIN_SPARSE_CHUNK)];
+        uint8_t **chunk = &s->chunks[(size_t)(offset / WIN_SPARSE_CHUNK) - s->first_page / WIN_SPARSE_CHUNK_PAGES];
         if (part > size) part = size;
         if (write && !*chunk) {
             if (p->sparse_host_chunks >= WIN_SPARSE_MAX_HOST_CHUNKS || !(*chunk = (uint8_t *)calloc(1u, (size_t)WIN_SPARSE_CHUNK))) return 0;
@@ -224,6 +278,9 @@ int xxemul_windows_sparse_copy(xxemul_windows *p, uint64_t address, void *buffer
 static void win_sparse_decommit(xxemul_windows *p, win_sparse *s, size_t first, size_t last)
 {
     size_t i, j;
+    if (last <= s->first_page) return;
+    first = first < s->first_page ? 0u : first - s->first_page;
+    last -= s->first_page;
     for (i = first; i < last; ++i) {
         size_t chunk = i / WIN_SPARSE_CHUNK_PAGES;
         s->pages[i] = 0u;
@@ -264,7 +321,11 @@ static int win_sparse_api(xxemul_windows *p, win_sparse *s, const char *name, co
             p->last_error = 487u; /* Already reserved. */
             return 1;
         }
-        for (i = first; i < last; ++i) s->pages[i] = (uint16_t)protect;
+        if (!win_sparse_ensure(s, first)) {
+            p->last_error = 8u;
+            return 1;
+        }
+        for (i = first; i < last; ++i) *win_sparse_page(s, i) = (uint16_t)protect;
         *result = s->base + (uint64_t)first * 4096u;
         return 1;
     }
@@ -291,23 +352,24 @@ static int win_sparse_api(xxemul_windows *p, win_sparse *s, const char *name, co
             return 1;
         }
         for (i = first; i < last; ++i) {
-            if (!s->pages[i]) {
+            if (!win_sparse_protection(s, i)) {
                 p->last_error = 487u;
                 return 1;
             }
         }
-        old = s->pages[first];
+        old = win_sparse_protection(s, first);
         if (!arg[3] || !xxemul_windows_memory_access(p, arg[3], 4u, 1u, 0) || !win_store(p, arg[3], 4u, old)) {
             p->last_error = 998u;
             return 1;
         }
-        for (i = first; i < last; ++i) s->pages[i] = (uint16_t)arg[2];
+        for (i = first; i < last; ++i) *win_sparse_page(s, i) = (uint16_t)arg[2];
+        win_stack_note_protection(p, s->base, s->base + (uint64_t)last * 4096u, (uint32_t)arg[2]);
         *result = 1u;
         return 1;
     }
     if (win_equal(name, "VirtualLock") || win_equal(name, "VirtualUnlock")) {
         for (i = first; i < last; ++i) {
-            if (!s->pages[i]) {
+            if (!win_sparse_protection(s, i)) {
                 p->last_error = 487u;
                 return 1;
             }
@@ -317,7 +379,7 @@ static int win_sparse_api(xxemul_windows *p, win_sparse *s, const char *name, co
     }
     if (query) {
         int wide = win_word_size(p->emulator) == 8u;
-        uint32_t n = wide ? 48u : 28u, protect = s->pages[first], state = protect ? 0x1000u : 0x2000u;
+        uint32_t n = wide ? 48u : 28u, protect = win_sparse_protection(s, first), state = protect ? 0x1000u : 0x2000u;
         uint64_t address = s->base + (uint64_t)first * 4096u, length;
         uint32_t type = s->flat ? 0x1000000u : 0x20000u;
         uint8_t out[48] = {0};
@@ -325,7 +387,8 @@ static int win_sparse_api(xxemul_windows *p, win_sparse *s, const char *name, co
             p->last_error = 24u; /* ERROR_BAD_LENGTH */
             return 1;
         }
-        for (i = first + 1u; i < (size_t)(s->size / 4096u) && s->pages[i] == s->pages[first]; ++i) {}
+        i = first < s->first_page ? s->first_page : first + 1u;
+        for (; i < (size_t)(s->size / 4096u) && win_sparse_protection(s, i) == protect; ++i) {}
         length = (uint64_t)(i - first) * 4096u;
         if (!xxemul_windows_memory_access(p, arg[1], n, 1u, 0)) {
             p->last_error = 998u;

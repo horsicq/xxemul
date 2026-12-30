@@ -15,7 +15,7 @@ static int win_seh_cxx_arm_api(xxemul_windows *process, int compressed, xxemul_s
     int32_t low = -1, high = INT32_MAX;
     unsigned budget = WIN_CXX_MAX_ENTRIES;
     if (!process->seh_depth) return 0;
-    win_seh_frame *frame = &process->seh_frames[process->seh_depth - 1u];
+    win_seh_frame *frame = win_seh_frame_at(process, process->seh_depth - 1u);
     if (frame->call_kind != WIN_SEH_CALL_FRAME || gpr[0] != frame->record || gpr[1] != frame->establisher_frame ||
         gpr[2] != frame->context || gpr[3] != frame->dispatcher || !frame->handler_data) return 0;
     if (compressed) {
@@ -67,7 +67,7 @@ static int win_seh_cxx_arm_api(xxemul_windows *process, int compressed, xxemul_s
             low = (int32_t)block[1];
             high = (int32_t)block[2];
             for (size_t n = process->seh_depth - 1u; n > 0u; --n) {
-                const win_seh_frame *owner = &process->seh_frames[n - 1u];
+                const win_seh_frame *owner = win_seh_frame_at(process, n - 1u);
                 /* A recursive function can have finished instances of this
                  * catch deeper in the stack. The owner is further out. */
                 if (owner->call_kind == WIN_SEH_CALL_CXX_CATCH && owner->cxx.catch_handler == frame->image_base + handler[3] &&
@@ -102,7 +102,7 @@ static int win_seh_cxx_arm_api(xxemul_windows *process, int compressed, xxemul_s
             uint32_t handler[5], catchable[7] = {0};
             int typed;
             if (!win_seh_cxx64_words(process, frame->image_base + block[4] + j * handler_words * 4u, handler, handler_words)) return 1;
-            if (!handler[3] || !win_seh_cxx64_match(process, frame, handler, catchable, &typed)) continue;
+            if (!handler[3] || !win_seh_cxx64_match(process, frame, handler, catchable, &typed, NULL)) continue;
             state->target_state = (int32_t)block[0];
             state->catch_handler = frame->image_base + handler[3];
             if (win_trace_apis())
@@ -193,7 +193,7 @@ static xxemul_status win_seh_cxx_arm_fh4(xxemul_windows *process, win_seh_frame 
 
     if (!try_rva) return win_seh_cxx_disposition(process, frame, 1u);
     tries = base + try_rva;
-    uint32_t blocks, budget = WIN_FH4_ENTRY_LIMIT;
+    uint32_t blocks, budget = WIN_FH4_ENTRY_LIMIT, type_budget = WIN_FH4_TYPE_READ_LIMIT;
     if (!win_fh4_unsigned(process, &tries, &blocks) || blocks > WIN_FH4_ENTRY_LIMIT) return XXEMUL_STATUS_INVALID_IMAGE;
     for (uint32_t i = 0u; i < blocks; ++i) {
         uint32_t low, high, catch_high, handlers_rva, count;
@@ -226,7 +226,10 @@ static xxemul_status win_seh_cxx_arm_fh4(xxemul_windows *process, win_seh_frame 
                 }
                 if (width == 4u) continuations[k] |= 1u;
             }
-            if (!handler[3] || !win_seh_cxx64_match(process, frame, handler, catchable, &typed)) continue;
+            if (!handler[3] || !win_seh_cxx64_match(process, frame, handler, catchable, &typed, &type_budget)) {
+                if (!type_budget) return XXEMUL_STATUS_INVALID_IMAGE;
+                continue;
+            }
             state->target_state = (int32_t)low;
             state->catch_handler = base + handler[3];
             state->continuation_count = (uint8_t)continuation_count;

@@ -46,7 +46,7 @@ static int win_version_root(const uint8_t *bytes, size_t size, win_version_node 
 
 static uint8_t *win_version_resource(xxemul_windows *process, const char *path, size_t *size)
 {
-    char host[2048];
+    char host[WIN_HOST_PATH_CAPACITY];
     process->last_error = 3u; /* ERROR_PATH_NOT_FOUND */
     if (!win_guest_path(process, path, host, sizeof(host))) return NULL;
     xx_io_device *file = xxemul_host_file_open(host, "rb");

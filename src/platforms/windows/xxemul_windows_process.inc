@@ -21,10 +21,16 @@ static void win_child_output(void *context, int stream, const void *bytes, size_
         (void)fwrite(bytes,1u,size,stream==2?stderr:stdout);
 }
 
+/* What a process counts against the limit of its tree; a large stack is hardly touched. */
+static uint64_t win_tree_memory(const xxemul *emulator)
+{
+    return emulator->region_size - emulator->image_stack_room;
+}
+
 static void win_child_discard(xxemul_windows *process, win_child_process *child)
 {
     if (child->emulator) {
-        uint64_t memory=child->emulator->region_size;
+        uint64_t memory=win_tree_memory(child->emulator);
         xxemul_destroy(child->emulator);
         if (process->process_tree) {
             process->process_tree->memory-=memory;
@@ -54,14 +60,25 @@ static void win_release_process_handles(xxemul_windows *process)
 {
     if (process->process_handles_closed) return;
     process->process_handles_closed = 1u;
+    /* A view can still write through its own handle after the file handle
+     * was closed. Drain all views before performing delete-on-close. */
+    for (size_t i = 0u; i < WIN_MAX_HANDLES; ++i) {
+        win_handle *entry = &process->handles[i];
+        if (entry->kind == WIN_HANDLE_MAPPING && entry->view_address &&
+            !win_mapping_flush(process, entry, entry->view_address, 0u))
+            win_scratch_fail(process, XXEMUL_STATUS_IO_ERROR);
+    }
     for (size_t i = 0u; i < WIN_MAX_HANDLES; ++i) {
         win_handle *entry=&process->handles[i];
-        if(entry->kind==WIN_HANDLE_MAPPING && entry->view_address)
-            (void)win_mapping_flush(process,entry,entry->view_address,0u);
-        if(entry->io)xx_io_close(entry->io);
+        if (entry->io && xx_io_close(entry->io) && entry->file_path[0]) win_scratch_fail(process, XXEMUL_STATUS_IO_ERROR);
         win_find_destroy(entry->find);free(entry->snapshot);free(entry->mapping_data);
     }
+    for (size_t i = 0u; i < WIN_MAX_HANDLES; ++i) win_file_delete_on_close(process, &process->handles[i]);
     memset(process->handles,0,sizeof(process->handles));
+    win_resource_updates_destroy(process);
+#if defined(_WIN32)
+    win_storage_destroy(process);
+#endif
 }
 
 static void win_child_finish(win_child_process *child, uint32_t code)
@@ -174,8 +191,9 @@ xxemul_status xxemul_windows_after_exit(xxemul_windows *process)
 {
     /* A launcher can exit as soon as it starts the installer. Keep the
      * session available to its guest descendants until they exit as well. */
-    if (!process->process_terminated || !process->tree_owner) return XXEMUL_STATUS_HALTED;
+    if (!process->process_terminated) return XXEMUL_STATUS_HALTED;
     win_release_process_handles(process);
+    if (!process->tree_owner) return XXEMUL_STATUS_HALTED;
     xxemul_status status = win_children_pump(process, 0x1000u);
     if (status != XXEMUL_STATUS_OK) return status;
     if (win_children_runnable(process)) return XXEMUL_STATUS_OK;
@@ -366,7 +384,7 @@ static xxemul_status win_start_guest_process(xxemul_windows *process, const uint
         process->process_tree=(win_process_tree*)calloc(1,sizeof(*process->process_tree));
         if(!process->process_tree) { process->last_error=8u;return XXEMUL_STATUS_OK; }
         process->tree_owner=1u;process->process_tree->processes=1u;process->process_tree->root=process;
-        process->process_tree->memory=process->emulator->region_size;
+        process->process_tree->memory=win_tree_memory(process->emulator);
         process->process_tree->next_id=process->next_thread_id>0x1000u?process->next_thread_id:0x1000u;
     }
     if(process->process_tree->processes>=8u || process->process_tree->next_id>UINT32_MAX-2u) {process->last_error=8u;return XXEMUL_STATUS_OK;}
@@ -387,7 +405,7 @@ static xxemul_status win_start_guest_process(xxemul_windows *process, const uint
         status=xxemul_set_windows_activation_context(emulator,1);
         if(status!=XXEMUL_STATUS_OK){xxemul_destroy(emulator);process->last_error=50u;return XXEMUL_STATUS_OK;}
     }
-    if(emulator->region_size>UINT64_C(0x10000000)-process->process_tree->memory) {
+    if(win_tree_memory(emulator)>UINT64_C(0x10000000)-process->process_tree->memory) {
         xxemul_destroy(emulator);process->last_error=8u;return XXEMUL_STATUS_OK;
     }
     if(process->emulator->windows_version && xxemul_windows_set_version(emulator,(xxemul_windows_version)process->emulator->windows_version)!=XXEMUL_STATUS_OK) {
@@ -438,7 +456,7 @@ static xxemul_status win_start_guest_process(xxemul_windows *process, const uint
     child_process->process_tree=process->process_tree;child_process->process_depth=process->process_depth+1u;
     child_process->process_id=child->process_id;child_process->threads[0].id=child->thread_id;
     child_process->next_thread_id=child->thread_id;
-    ++process->process_tree->processes;process->process_tree->memory+=emulator->region_size;
+    ++process->process_tree->processes;process->process_tree->memory+=win_tree_memory(emulator);
     child_process->parent_process_id = process->process_id;
     (void)win_store(child_process,child_process->runtime_base+(win_word_size(emulator)==8u?0x40u:0x20u),win_word_size(emulator),child->process_id);
     (void)win_store(child_process,child_process->runtime_base+(win_word_size(emulator)==8u?0x48u:0x24u),win_word_size(emulator),child->thread_id);

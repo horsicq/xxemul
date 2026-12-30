@@ -154,7 +154,7 @@ bad:
 }
 static void win_dialog_data_release(xxemul_windows *p,win_dialog_frame *f)
 {
-    win_allocation *a=win_find_allocation(p,f->data);if(a)a->active=0;f->data=0;
+    win_allocation *a=win_find_allocation(p,f->data);if(a)win_allocation_release(p, a);f->data=0;
 }
 static xxemul_status win_dialog_finish(xxemul_windows *p,win_dialog_frame *f,xxemul_step_info *info)
 {
@@ -174,7 +174,7 @@ static xxemul_status win_dialog_finish(xxemul_windows *p,win_dialog_frame *f,xxe
     }
     if(f->modeless&&!f->ended)result=f->handle;
     if(f->event)(void)win_close_handle(p,f->event);
-    win_dialog_data_release(p,f);{win_allocation *a=win_find_allocation(p,f->filter_data);if(a)a->active=0;}
+    win_dialog_data_release(p,f);{win_allocation *a=win_find_allocation(p,f->filter_data);if(a)win_allocation_release(p, a);}
     if(!retain){win_gui_discard_owned(p,f->handle,f->root_generation);}
     free(f->plan);memset(f,0,sizeof(*f));
     p->emulator->x86=caller;p->emulator->x86.gpr[0]=win_word_size(p->emulator)==8?result:(uint32_t)result;

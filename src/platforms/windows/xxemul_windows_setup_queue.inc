@@ -262,12 +262,13 @@ static uint32_t win_setup_queue_copy_one(xxemul_windows *process, const win_setu
 {
     uint32_t error = win_copy_file(process, copy->source, copy->target, 0);
     if (!error && (copy->style & WIN_SP_COPY_DELETESOURCE)) {
-        char source[2048];
+        char source[WIN_HOST_PATH_CAPACITY];
         if (win_guest_path(process, copy->source, source, sizeof(source)) && !win_equal(source, process->program_path)) {
             if (!win_scratch_prepare(process)) return 112u;
+            uint64_t before = win_scratch_footprint(process, source);
             if (win_host_file_delete(source)) {
                 win_forget_file_attributes(process, source);
-                if (!win_scratch_record(process, source, XXEMUL_WINDOWS_SCRATCH_DELETE, NULL)) return 112u;
+                if (!win_scratch_record_change(process, source, XXEMUL_WINDOWS_SCRATCH_DELETE, NULL, before)) return 112u;
             }
         }
     }
@@ -290,7 +291,7 @@ static int win_setup_queue_version(xxemul_windows *process, const char *path, ui
 
 static int win_setup_queue_should_copy(xxemul_windows *process, const win_setup_queue_copy *copy, uint32_t *conflict)
 {
-    char target[2048];
+    char target[WIN_HOST_PATH_CAPACITY];
     *conflict = 0u;
     if (!win_guest_path(process, copy->target, target, sizeof(target)) || !win_host_file_exists(target))
         return !(copy->style & WIN_SP_COPY_REPLACEONLY);
@@ -305,7 +306,7 @@ static int win_setup_queue_should_copy(xxemul_windows *process, const win_setup_
             }
         } else if (copy->style & WIN_SP_COPY_FORCE_NEWER) {
             win_host_stat_info source_info, target_info;
-            char source[2048];
+            char source[WIN_HOST_PATH_CAPACITY];
             if (win_guest_path(process, copy->source, source, sizeof(source)) && !win_host_stat(source, &source_info) &&
                 !win_host_stat(target, &target_info) && source_info.st_mtime < target_info.st_mtime) return 0;
         }

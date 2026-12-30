@@ -107,7 +107,16 @@ static xxemul_status win_ucrt_stdio(xxemul_windows *process, const char *module,
     if (win_word_size(process->emulator) == 4u) ++arg; /* options took two words */
     ++arg;
     options |= WIN_FORMAT_UCRT;
+    if (win_equal(module, "ucrtbased.dll") && win_suffix(name, "scanf")) options |= WIN_SCAN_DEBUG;
     if (win_suffix(name, "_s")) options |= WIN_FORMAT_VALIDATE;
+    if (win_equal(name, "vfscanf") || win_equal(name, "vfwscanf")) {
+        win_format_args arguments = {arg[3], 0u, 0, 0u};
+        if (!arg[0] || !arg[1]) {
+            *result = UINT32_MAX;
+            return win_crt_invalid_errno(process, module, 22u);
+        }
+        return win_scan_stream(process, arg[0], arg[1], arguments, name[2] == 'w', 0, (unsigned)options, result);
+    }
     if (win_prefix(name, "vf")) {
         int wide = win_prefix(name, "vfw");
         if (!arg[0] || !arg[1]) {

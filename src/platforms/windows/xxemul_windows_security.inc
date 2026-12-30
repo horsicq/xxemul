@@ -108,7 +108,7 @@ static xxemul_status win_security_new_acl(xxemul_windows *process, const uint64_
     else *result = 0u;
 
 done:
-    if (acl && status != XXEMUL_STATUS_OK) win_find_allocation(process, acl)->active = 0u;
+    if (acl && status != XXEMUL_STATUS_OK) win_allocation_release(process, win_find_allocation(process, acl));
     free(aces);
     return status;
 }

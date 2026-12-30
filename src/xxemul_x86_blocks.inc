@@ -151,7 +151,7 @@ static XXEMUL_ALWAYS_INLINE int xxemul_x86_pending_condition(xxemul *emulator, x
 
 static inline xxemul_x86_block *xxemul_x86_blocks(const xxemul *emulator)
 {
-    return emulator->x86_decode_cache == NULL ? NULL : (xxemul_x86_block *)(void *)(emulator->x86_decode_cache + XXEMUL_X86_DECODE_CACHE_SIZE);
+    return emulator->x86_decode_cache == NULL ? NULL : (xxemul_x86_block *)(void *)((uint8_t *)(void *)emulator->x86_decode_cache + XXEMUL_X86_DECODE_ENTRIES_BYTES);
 }
 static inline size_t xxemul_x86_block_slot(uint64_t ip) { return (size_t)((ip ^ (ip >> 12u)) & (XXEMUL_X86_BLOCKS - 1u)); }
 

@@ -4,6 +4,28 @@
  * emulator destruction. */
 static xxemul_status win_fls_continue(xxemul_windows *, int, xxemul_step_info *);
 static xxemul_status win_seh_terminate(xxemul_windows *, uint32_t);
+static xxemul_status win_onexit_halt(xxemul_windows *, uint32_t);
+static xxemul_status win_crt_debug_report_finish(xxemul_windows *, win_fls_frame *, uint64_t, uint64_t *);
+static xxemul_status win_ucrt_new_handler_finish(xxemul_windows *, win_fls_frame *, uint64_t, xxemul_step_info *);
+
+static int win_fls_crt_callback(const win_fls_frame *frame)
+{
+    return frame->kind == WIN_FLS_CRT_INVALID || frame->kind == WIN_FLS_CRT_NEW_HANDLER;
+}
+static int win_crt_debug_report_next(xxemul_windows *, win_fls_frame *);
+
+static int win_crt_terminate_reports_fault(xxemul_windows *process)
+{
+    /* The debug CRT's default abort action exits without reporting a fault. */
+    return win_find_module(process, "ucrtbased.dll", 0) ? ((process->crt_debug_abort_flags ^ 1u) & 2u) != 0u
+                                                          : ((process->crt_abort_flags ^ 2u) & 2u) != 0u;
+}
+
+static void win_fls_release_report(xxemul_windows *process, win_fls_frame *frame)
+{
+    win_allocation *allocation = frame->report ? win_find_allocation(process, frame->report) : NULL;
+    if (allocation) win_allocation_release(process, allocation);
+}
 
 static win_fls_frame *win_fls_current(xxemul_windows *process)
 {
@@ -31,9 +53,10 @@ static void win_fls_discard_crt_below(xxemul_windows *process, uint64_t sp, int 
     while (*link && *link <= WIN_FLS_FRAMES) {
         win_fls_frame *frame = &process->fls_frames[*link - 1u];
         if (!frame->active || frame->owner_id != thread->id) break;
-        if (frame->kind == WIN_FLS_CRT_INVALID && frame->invoking && (exiting || frame->call_sp < sp)) {
+        if (win_fls_crt_callback(frame) && frame->invoking && (exiting || frame->call_sp < sp)) {
             if (process->fls_pending == *link) process->fls_pending = 0u;
             *link = frame->previous;
+            win_fls_release_report(process, frame);
             memset(frame, 0, sizeof(*frame));
         } else link = &frame->previous;
     }
@@ -104,6 +127,7 @@ static void win_fls_abandon_thread(xxemul_windows *process, size_t slot)
             }
         }
         if (process->fls_pending == index + 1u) process->fls_pending = 0u;
+        win_fls_release_report(process, frame);
         memset(frame, 0, sizeof(*frame));
     }
     memset(thread->fls_values, 0, sizeof(thread->fls_values));
@@ -117,15 +141,17 @@ static xxemul_status win_fls_api(xxemul_windows *process, const char *name,
     win_thread_context *thread = &process->threads[process->thread_current];
     uint8_t width = win_word_size(process->emulator);
     uint32_t index = (uint32_t)arguments[0];
+    /* Windows 10 version 1903 expanded the FLS namespace from 128 slots. */
+    const unsigned limit = win_version(process)->build >= 18362u ? WIN_FLS_SLOTS : 128u;
     win_fls_slot *entry;
     unsigned owner;
     *result = 0u;
     if (process->emulator->arch != XXEMUL_ARCH_X86 && process->emulator->arch != XXEMUL_ARCH_ARM)
         return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     if (!strcmp(name, "FlsAlloc")) {
-        for (index = 1u; index < WIN_FLS_SLOTS; ++index)
+        for (index = 1u; index < limit; ++index)
             if (!process->fls_slots[index].allocated && process->fls_slots[index].generation != UINT64_MAX) break;
-        if (index == WIN_FLS_SLOTS) {
+        if (index == limit) {
             process->last_error = 8u;
             *result = UINT32_MAX;
             return XXEMUL_STATUS_OK;
@@ -139,16 +165,16 @@ static xxemul_status win_fls_api(xxemul_windows *process, const char *name,
         *result = index;
         return XXEMUL_STATUS_OK;
     }
-    if (!index || index >= WIN_FLS_SLOTS || !process->fls_slots[index].allocated) {
+    if (!index || index >= limit || !process->fls_slots[index].allocated) {
         process->last_error = 87u;
         return XXEMUL_STATUS_OK;
     }
     entry = &process->fls_slots[index];
     if (entry->retiring) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     if (!strcmp(name, "FlsGetValue") || !strcmp(name, "FlsGetValue2")) {
-        /* FlsGetValue2 is the newer apiset twin of FlsGetValue: same slot read. */
+        /* The newer entry reads the slot without clearing a pending error. */
         *result = thread->fls_values[index];
-        process->last_error = 0u;
+        if (!strcmp(name, "FlsGetValue")) process->last_error = 0u;
     } else if (!strcmp(name, "FlsSetValue")) {
         thread->fls_values[index] = width == 4u ? (uint32_t)arguments[1] : arguments[1];
         *result = 1u;
@@ -184,7 +210,7 @@ static xxemul_status win_fls_invoke(xxemul_windows *process, win_fls_frame *fram
                                    uint64_t callback, uint64_t value, xxemul_step_info *info)
 {
     xxemul *emulator = process->emulator;
-    const int crt = frame->kind == WIN_FLS_CRT_INVALID;
+    const int crt = win_fls_crt_callback(frame);
     uint8_t width = win_word_size(emulator), bytes[24] = {0};
     uint64_t stack = frame->caller.gpr[XXEMUL_X86_RSP], sp;
     if (emulator->arch == XXEMUL_ARCH_ARM) {
@@ -238,6 +264,7 @@ static xxemul_status win_fls_continue(xxemul_windows *process, int returned, xxe
     win_thread_context *thread = &process->threads[process->thread_current];
     xxemul *emulator = process->emulator;
     unsigned index;
+    uint64_t callback_result = emulator->arch == XXEMUL_ARCH_ARM ? emulator->arm.gpr[0] : emulator->x86.gpr[XXEMUL_X86_RAX];
     if (returned) {
         /* An inner handler may have jumped into the handler returning now. */
         const uint64_t sp = emulator->arch == XXEMUL_ARCH_ARM ? emulator->arm.sp :
@@ -256,11 +283,11 @@ static xxemul_status win_fls_continue(xxemul_windows *process, int returned, xxe
         static const unsigned nonvolatile32[] = {3u,5u,6u,7u};
         static const unsigned nonvolatile64[] = {3u,5u,6u,7u,12u,13u,14u,15u};
         uint8_t width = win_word_size(emulator);
-        const uint64_t returned_sp = frame->call_sp + (width == 4u && frame->kind == WIN_FLS_CRT_INVALID ? 4u : 8u);
+        const uint64_t returned_sp = frame->call_sp + (width == 4u && win_fls_crt_callback(frame) ? 4u : 8u);
         if (!frame->invoking || emulator->x86.gpr[XXEMUL_X86_RSP] != returned_sp ||
             (emulator->x86.flags & UINT64_C(0x400)) ||
-            /* An invalid-parameter handler may change the caller's modes. */
-            (frame->kind != WIN_FLS_CRT_INVALID && (emulator->x87_control != frame->control ||
+            /* A CRT handler may change the caller's modes. */
+            (!win_fls_crt_callback(frame) && (emulator->x87_control != frame->control ||
             ((emulator->x86_mxcsr ^ frame->mxcsr) & ~UINT32_C(0x3f))))) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         for (index = 0u; index < (width == 8u ? 8u : 4u); ++index) {
             unsigned reg = width == 8u ? nonvolatile64[index] : nonvolatile32[index];
@@ -272,13 +299,38 @@ static xxemul_status win_fls_continue(xxemul_windows *process, int returned, xxe
          * Preserve any callback-created replacement, including a new slot
          * generation, until an explicit free or the real context teardown. */
         emulator->x86 = frame->caller;
-        if (frame->kind != WIN_FLS_CRT_INVALID) {
+        if (!win_fls_crt_callback(frame)) {
             emulator->x87_control = frame->control;
             emulator->x86_mxcsr = frame->mxcsr;
         }
     }
+    if (!returned && win_fls_crt_callback(frame)) return win_fls_invoke(process, frame, frame->callback, 0u, info);
+    if (frame->kind == WIN_FLS_CRT_NEW_HANDLER)
+        return win_ucrt_new_handler_finish(process, frame, callback_result, info);
     if (frame->kind == WIN_FLS_CRT_INVALID) {
-        if (!returned) return win_fls_invoke(process, frame, frame->callback, 0u, info);
+        if (frame->report) {
+            uint64_t report_result = 0u;
+            xxemul_status status = win_crt_debug_report_finish(process, frame, callback_result, &report_result);
+            while (status == XXEMUL_STATUS_OK) {
+                const int next = win_crt_debug_report_next(process, frame);
+                if (next <= 0) {
+                    if (next < 0) status = XXEMUL_STATUS_ADDRESS_FAULT;
+                    break;
+                }
+                if (process->crt_report_hook) {
+                    frame->callback = process->crt_report_hook;
+                    return win_fls_invoke(process, frame, frame->callback, 0u, info);
+                }
+                status = win_crt_debug_report_finish(process, frame, 0u, &report_result);
+            }
+            if (frame->values[7]) report_result = frame->values[8];
+            win_fls_release_report(process, frame);
+            thread->fls_top = frame->previous;
+            memset(frame, 0, sizeof(*frame));
+            if (emulator->arch == XXEMUL_ARCH_ARM) emulator->arm.gpr[0] = report_result;
+            else emulator->x86.gpr[XXEMUL_X86_RAX] = report_result;
+            return status;
+        }
     } else if (frame->kind == WIN_FLS_FREE) {
         while (frame->cursor < WIN_MAX_THREADS) {
             uint64_t value = frame->values[frame->cursor++];
@@ -311,10 +363,12 @@ static xxemul_status win_fls_continue(xxemul_windows *process, int returned, xxe
     {
         unsigned kind = frame->kind;
         uint32_t code = frame->exit_code;
+        const int terminate_returned = frame->terminating;
         thread->fls_top = frame->previous;
         memset(frame, 0, sizeof(*frame));
         if (kind == WIN_FLS_THREAD_EXIT) return win_thread_finish(process, code, info);
         if (kind == WIN_FLS_PROCESS_EXIT) return win_dll_exit(process, code, info);
+        if (terminate_returned && !win_crt_terminate_reports_fault(process)) return win_onexit_halt(process, 3u);
         if (kind == WIN_FLS_CRT_INVALID && code) return win_seh_terminate(process, code);
     }
     return XXEMUL_STATUS_OK;

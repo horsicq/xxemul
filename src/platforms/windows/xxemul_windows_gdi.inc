@@ -170,7 +170,7 @@ static uint64_t win_gdi_dib_section(xxemul_windows *process, const uint64_t *arg
     if (!handle) return 0u;
     win_gui_object *object=win_gui_at(process,handle);
     if (!win_store(process,arg[3],width,object->resource)) {
-        win_find_allocation(process,object->resource)->active=0u;
+        win_allocation_release(process, win_find_allocation(process, object->resource));
         free(object->dib_section);
         memset(object,0,sizeof(*object));
         process->last_error=998u;
@@ -487,7 +487,7 @@ static uint64_t win_gdi_load_bitmap(xxemul_windows *p, uint64_t module, uint64_t
                 const unsigned bit = (uint32_t)x * depth;
                 const unsigned index = (row[bit / 8u] >> (8u - depth - (bit & 7u))) & ((1u << depth) - 1u);
                 if (index >= colors) {
-                    win_find_allocation(p, bitmap->resource)->active = 0u;
+                    win_allocation_release(p, win_find_allocation(p, bitmap->resource));
                     memset(bitmap, 0, sizeof(*bitmap));
                     goto malformed;
                 }
@@ -746,7 +746,7 @@ static uint64_t win_gdi_icon_resource(xxemul_windows *process, const uint64_t *a
     win_allocation *allocation = win_find_allocation(process, data);
     allocation->heap_owner = UINT64_MAX;
     if (!win_read(process, args[0], process->emulator->region_data + (size_t)(data - process->emulator->region_address), size)) {
-        allocation->active = 0u;
+        win_allocation_release(process, allocation);
         memset(icon, 0, sizeof(*icon));
         return 0u;
     }
@@ -1085,7 +1085,7 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
             return 1;
         }
         a=win_find_allocation(p,o->resource);
-        if(a)a->active=0;
+        if(a)win_allocation_release(p, a);
         memset(o,0,sizeof(*o));
         *result=1u;
         return 1;
@@ -1771,7 +1771,7 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
             return 1;
         }
         a=win_find_allocation(p,o->resource);
-        if(a)a->active=0;
+        if(a)win_allocation_release(p, a);
         free(o->dib_section);
         memset(o,0,sizeof(*o));
         *result=1u;

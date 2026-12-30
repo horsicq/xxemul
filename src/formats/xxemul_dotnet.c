@@ -472,8 +472,20 @@ static int dn_validate_pointers(dn_loader *loader)
 
 static void dn_type_free(xxemul_dotnet_type *type)
 {
+    size_t i;
+    for (i = 0; i < type->argument_count; ++i) dn_type_free(type->arguments + i);
+    free(type->arguments);
     free(type->name);
     memset(type, 0, sizeof(*type));
+}
+
+static int dn_type_arguments(dn_loader *loader, xxemul_dotnet_type *type, uint32_t count)
+{
+    if (!dn_work(loader, count * sizeof(*type->arguments))) return 0;
+    type->arguments = calloc(count, sizeof(*type->arguments));
+    if (!type->arguments) return dn_fail(loader, XXEMUL_STATUS_OUT_OF_MEMORY);
+    type->argument_count = (uint16_t)count;
+    return 1;
 }
 static void dn_signature_free(xxemul_dotnet_signature *signature)
 {
@@ -558,7 +570,9 @@ static uint8_t dn_framework_scalar(dn_loader *loader, uint32_t token, const char
     static const char *const enums[] = {"System.IO.SeekOrigin",    "System.IO.Compression.CompressionMode",
                                         "System.StringComparison", "System.Reflection.BindingFlags",
                                         "System.MidpointRounding", "System.StringSplitOptions",
-                                        "System.TypeCode"};
+                                        "System.TypeCode", "System.DateTimeKind", "System.DayOfWeek", "System.Globalization.NumberStyles",
+                                        "System.Globalization.UnicodeCategory", "System.Text.NormalizationForm",
+                                        "System.Text.RegularExpressions.RegexOptions"};
     static const char *const handles[] = {"System.RuntimeTypeHandle", "System.RuntimeFieldHandle", "System.RuntimeMethodHandle"};
     xxemul_dotnet_program *program = loader->program;
     uint32_t scope = token;
@@ -579,7 +593,8 @@ static uint8_t dn_framework_scalar(dn_loader *loader, uint32_t token, const char
     assembly = dn_heap_string_view(loader, dn_index(&row, loader->cli->nStringIndexSize), &assembly_size);
     if (!assembly || !dn_work(loader, assembly_size)) return 0;
     trusted = !strcmp(assembly, "mscorlib") || !strcmp(assembly, "System") || !strcmp(assembly, "System.Private.CoreLib") || !strcmp(assembly, "System.Runtime") ||
-              !strcmp(assembly, "netstandard") || !strcmp(assembly, "System.IO") || !strcmp(assembly, "System.IO.Compression") || !strcmp(assembly, "System.Reflection");
+              !strcmp(assembly, "netstandard") || !strcmp(assembly, "System.IO") || !strcmp(assembly, "System.IO.Compression") ||
+              !strcmp(assembly, "System.Reflection") || !strcmp(assembly, "System.Text.RegularExpressions");
     if (!trusted) return 0;
     for (i = 0; i < sizeof(enums) / sizeof(enums[0]); ++i)
         if (!strcmp(name, enums[i])) return 8;
@@ -587,6 +602,24 @@ static uint8_t dn_framework_scalar(dn_loader *loader, uint32_t token, const char
         if (!strcmp(name, handles[i])) return 24;
     if (xxemul_dotnet_is_core_assembly(assembly) && xxemul_dotnet_framework_struct(name)) return 17;
     return 0;
+}
+
+static unsigned dn_reference_arity(const char *name)
+{
+    unsigned arity = 0;
+    for (; *name; ++name) {
+        const char *end;
+        unsigned count = 0;
+        if (*name != '`') continue;
+        for (end = name + 1; *end >= '0' && *end <= '9'; ++end) {
+            if (count > DN_ARGUMENT_LIMIT) return (unsigned)DN_ARGUMENT_LIMIT + 1;
+            count = count * 10 + (unsigned)(*end - '0');
+        }
+        /* Nested TypeRefs carry the parameters of their enclosing types. */
+        if (!*end || *end == '+') arity += count;
+        if (arity > DN_ARGUMENT_LIMIT) return (unsigned)DN_ARGUMENT_LIMIT + 1;
+    }
+    return arity;
 }
 
 static int dn_parse_type(dn_signature_reader *reader, xxemul_dotnet_type *type, unsigned depth, int allow_void)
@@ -613,6 +646,11 @@ static int dn_parse_type(dn_signature_reader *reader, xxemul_dotnet_type *type, 
         if (!name) return 0;
         type->token = token;
         type->supported = kind == 0x12;
+        if ((token >> 24) == 27) {
+            const xxemul_dotnet_type *spec = &loader->program->type_specs[(token & 0x00ffffff) - 1];
+            type->open = spec->open;
+            type->supported = spec->supported;
+        }
         if (kind == 0x11) {
             uint8_t scalar = (token >> 24) == 2 ? loader->program->types[(token & 0x00ffffff) - 1].enum_kind
                                                 : dn_framework_scalar(loader, token, name);
@@ -630,23 +668,39 @@ static int dn_parse_type(dn_signature_reader *reader, xxemul_dotnet_type *type, 
         type->name = dn_copy(loader, name, strlen(name));
     } else if (kind == 0x0f || kind == 0x10 || kind == 0x1d || kind == 0x45 || kind == 0x1f || kind == 0x20) {
         const char *suffix = kind == 0x0f ? "*" : kind == 0x10 ? "&" : kind == 0x1d ? "[]" : "";
+        const char *modifier = NULL;
         if (kind == 0x1f || kind == 0x20) {
             if (!dn_sig_uint(reader, &value) || !dn_coded_token(loader, 1, value, &token) || !token) return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
+            modifier = dn_resolve_type_name(loader, token, depth + 1);
+            if (!modifier) return 0;
         }
-        if (!dn_parse_type(reader, &child, depth + 1, kind == 0x0f ? 1 : kind == 0x1d || kind == 0x10 || kind == 0x45 ? 0 : allow_void)) return 0;
+        if (!dn_parse_type(reader, &child, depth + 1, kind == 0x0f ? 1 : kind == 0x1d || kind == 0x10 || kind == 0x45 ? 0 : allow_void))
+            goto invalid_child;
+        if (modifier && (!strcmp(modifier, "System.Runtime.CompilerServices.IsVolatile") ||
+            (child.element_type == 0x10 && (!strcmp(modifier, "System.Runtime.InteropServices.InAttribute") ||
+             !strcmp(modifier, "System.Runtime.CompilerServices.IsReadOnlyAttribute"))))) {
+            *type = child;
+            return 1;
+        }
         type->token = child.token;
         type->array_element_type = child.element_type;
         /* SZARRAY (0x1d) and BYREF (0x10, a managed pointer the VM supports via
          * ldloca/ldarga + ldind/stind) of a supported, non-void element. */
         type->supported = (kind == 0x1d || kind == 0x10) && child.supported && child.element_type != 1;
         type->name = dn_join(loader, child.name, suffix, "");
-        dn_type_free(&child);
+        type->open = child.open;
+        if (type->supported) {
+            if (!dn_type_arguments(loader, type, 1)) goto invalid_child;
+            *type->arguments = child;
+        } else dn_type_free(&child);
     } else if (kind == 0x13 || kind == 0x1e) {
         char name[32];
-        if (!dn_sig_uint(reader, &value)) return 0;
+        if (!dn_sig_uint(reader, &value) || value >= DN_ARGUMENT_LIMIT)
+            return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
         snprintf(name, sizeof(name), kind == 0x13 ? "!%u" : "!!%u", value);
         type->name = dn_copy(loader, name, strlen(name));
-        type->supported = 0;
+        type->token = value;
+        type->open = 1;
     } else if (kind == 0x14) {
         uint32_t rank, count, i;
         char shape[35];
@@ -671,39 +725,46 @@ static int dn_parse_type(dn_signature_reader *reader, xxemul_dotnet_type *type, 
         type->supported = child.supported && child.element_type != 1;
         type->array_element_type = child.element_type;
         type->token = child.token;
-        dn_type_free(&child);
+        type->open = child.open;
+        if (!dn_type_arguments(loader, type, 1)) goto invalid_child;
+        *type->arguments = child;
     } else if (kind == 0x15) {
         uint8_t base_kind;
         uint32_t count, i;
         const char *name;
         char *rendered;
-        int supported;
         if (!dn_sig_byte(reader, &base_kind) || (base_kind != 0x11 && base_kind != 0x12) || !dn_sig_uint(reader, &value) || !dn_coded_token(loader, 1, value, &token) ||
-            !token || !dn_sig_uint(reader, &count) || !count || count > DN_ARGUMENT_LIMIT)
+            !token || (token >> 24) == 27 || !dn_sig_uint(reader, &count) || !count || count > DN_ARGUMENT_LIMIT)
+            return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
+        if ((token >> 24) == 2 && loader->program->types[(token & 0x00ffffff) - 1].is_generic != count)
             return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
         name = dn_resolve_type_name(loader, token, depth + 1);
         if (!name) return 0;
+        if ((token >> 24) == 1) {
+            unsigned arity = dn_reference_arity(name);
+            if (arity && arity != count) return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
+        }
+        if (!dn_type_arguments(loader, type, count)) return 0;
         rendered = dn_join(loader, name, "<", "");
         if (!rendered) return 0;
-        supported = base_kind == 0x12;
         for (i = 0; i < count; ++i) {
+            xxemul_dotnet_type *argument = type->arguments + i;
             char *next;
-            if (!dn_parse_type(reader, &child, depth + 1, 0)) {
+            if (!dn_parse_type(reader, argument, depth + 1, 0)) {
                 free(rendered);
                 return 0;
             }
-            if (!child.supported) supported = 0;
-            next = dn_join(loader, rendered, i ? "," : "", child.name);
+            if (!argument->supported || argument->element_type == 0x10) type->supported = 0;
+            if (argument->open) type->open = 1;
+            next = dn_join(loader, rendered, i ? "," : "", argument->name);
             free(rendered);
-            dn_type_free(&child);
             rendered = next;
             if (!rendered) return 0;
         }
         type->name = dn_join(loader, rendered, ">", "");
         free(rendered);
         type->token = token;
-        if (supported) type->element_type = 0x12;
-        type->supported = supported;
+        type->element_type = base_kind;
     } else if (kind == 0x1b) {
         xxemul_dotnet_signature signature;
         memset(&signature, 0, sizeof(signature));
@@ -725,7 +786,27 @@ static int dn_signature_slot_supported(const xxemul_dotnet_type *type)
 {
     /* Framework structs have zero-initialized storage for boxing. They do
      * not yet provide the value representation required at call boundaries. */
-    return type->supported && (type->element_type != 17 || (type->token >> 24) != 1);
+    return type->supported && (type->element_type != 17 || (type->token >> 24) != 1 ||
+                               (type->argument_count && xxemul_dotnet_framework_generic_struct(type->name)) ||
+                               !strcmp(type->name, "System.DateTime") || !strcmp(type->name, "System.TimeSpan") ||
+                               !strcmp(type->name, "System.ValueTuple") || !strcmp(type->name, "System.Decimal") ||
+                               !strcmp(type->name, "System.Guid"));
+}
+
+static int dn_check_variables(dn_loader *loader, const xxemul_dotnet_type *type, size_t type_arity, size_t method_arity, unsigned depth)
+{
+    size_t i;
+    if (!type->open) return 1;
+    if (depth > DN_DEPTH_LIMIT || !dn_work(loader, 1)) return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
+    if (type->element_type == 0x13 || type->element_type == 0x1e) {
+        size_t arity = type->element_type == 0x13 ? type_arity : method_arity;
+        return type->token < arity || dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
+    }
+    if (!type->argument_count && (type->element_type == 17 || type->element_type == 18) && (type->token >> 24) == 27)
+        return dn_check_variables(loader, &loader->program->type_specs[(type->token & 0x00ffffff) - 1], type_arity, method_arity, depth + 1);
+    for (i = 0; i < type->argument_count; ++i)
+        if (!dn_check_variables(loader, type->arguments + i, type_arity, method_arity, depth + 1)) return 0;
+    return 1;
 }
 
 static int dn_parse_signature(dn_signature_reader *reader, xxemul_dotnet_signature *signature, unsigned depth)
@@ -741,9 +822,10 @@ static int dn_parse_signature(dn_signature_reader *reader, xxemul_dotnet_signatu
     signature->explicit_this = (flags & 0x40) != 0;
     signature->generic = (flags & 0x10) != 0;
     signature->vararg = (flags & 0x0f) == 5;
-    signature->supported = !(flags & 0x5f);
+    signature->supported = !(flags & 0x4f);
     if (signature->generic && (!dn_sig_uint(reader, &generic_count) || !generic_count || generic_count > DN_ARGUMENT_LIMIT))
         return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
+    signature->generic = (int)generic_count;
     if (!dn_sig_uint(reader, &count) || count > DN_ARGUMENT_LIMIT) return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
     signature->parameter_count = count;
     if (count) {
@@ -797,8 +879,7 @@ static const char *dn_resolve_type_name(dn_loader *loader, uint32_t token, unsig
         size_t size;
         uint32_t blob_index;
         dn_signature_reader reader;
-        xxemul_dotnet_type signature_type;
-        memset(&signature_type, 0, sizeof(signature_type));
+        xxemul_dotnet_type *signature_type = &program->type_specs[(token & 0x00ffffff) - 1];
         if (!row) return NULL;
         blob_index = dn_index(&row, loader->cli->nBlobIndexSize);
         if (!dn_blob(loader, blob_index, &blob, &size) || !size || size > DN_SIGNATURE_LIMIT) return NULL;
@@ -807,14 +888,12 @@ static const char *dn_resolve_type_name(dn_loader *loader, uint32_t token, unsig
         reader.size = size;
         reader.position = 0;
         reader.budget = DN_SIGNATURE_LIMIT;
-        if (!dn_parse_type(&reader, &signature_type, depth + 1, 0) || reader.position != size) {
-            dn_type_free(&signature_type);
+        if (!dn_parse_type(&reader, signature_type, depth + 1, 0) || reader.position != size) {
+            dn_type_free(signature_type);
             dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
             return NULL;
         }
-        type->name = signature_type.name;
-        signature_type.name = NULL;
-        dn_type_free(&signature_type);
+        type->name = signature_type->name;
     } else {
         unsigned table = token >> 24;
         const uint8_t *row = dn_row(loader, table, token & 0xffffff);
@@ -858,6 +937,10 @@ static int dn_load_types(dn_loader *loader)
     program->type_count = program->type_def_count + program->type_ref_count + program->type_spec_count;
     if (!program->type_def_count || program->type_count > DN_COUNT_LIMIT) return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
     program->types = (xxemul_dotnet_class *)calloc(program->type_count, sizeof(*program->types));
+    if (program->type_spec_count) {
+        program->type_specs = calloc(program->type_spec_count, sizeof(*program->type_specs));
+        if (!program->type_specs) return dn_fail(loader, XXEMUL_STATUS_OUT_OF_MEMORY);
+    }
     loader->type_visiting = (uint8_t *)calloc(program->type_count, 1);
     if (!program->types || !loader->type_visiting) return dn_fail(loader, XXEMUL_STATUS_OUT_OF_MEMORY);
     for (rid = 1; rid <= program->type_def_count; ++rid) {
@@ -904,7 +987,8 @@ static int dn_load_types(dn_loader *loader)
         if (!row) return 0;
         row += 4;
         if (!dn_coded_token(loader, 12, dn_index(&row, (int)dn_coded_width(cli, 12)), &owner) || !owner) return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
-        if ((owner >> 24) == 2) program->types[(owner & 0xffffff) - 1].is_generic = 1;
+        if ((owner >> 24) == 2 && ++program->types[(owner & 0xffffff) - 1].is_generic > DN_ARGUMENT_LIMIT)
+            return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
     }
     if (cli->pRows[9] > DN_COUNT_LIMIT || cli->pRows[25] > DN_COUNT_LIMIT)
         return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
@@ -941,31 +1025,60 @@ static int dn_load_types(dn_loader *loader)
         impl->next = program->types[owner - 1].first_method_impl;
         program->types[owner - 1].first_method_impl = rid;
     }
-    for (i = 0; i < program->type_count; ++i)
+    for (i = 0; i < program->type_def_count + program->type_ref_count; ++i)
         if (!dn_resolve_type_name(loader, program->types[i].token, 0)) return 0;
     for (i = 0; i < program->type_def_count; ++i) {
         const char *parent = xxemul_dotnet_type_name(program, program->types[i].extends_token);
         program->types[i].is_value_type = (uint8_t)(parent && !strcmp(parent, "System.ValueType"));
     }
-    /* A local inheritance cycle is invalid even when no method uses it.
-     * Three colors make the walk linear for long shared base chains. */
+    return 1;
+}
+
+static size_t dn_base_definition(dn_loader *loader, size_t index)
+{
+    const xxemul_dotnet_program *program = loader->program;
+    uint32_t token = program->types[index].extends_token;
+    unsigned depth = 0;
+    while ((token >> 24) == 27) {
+        const xxemul_dotnet_type *type = &program->type_specs[(token & 0x00ffffff) - 1];
+        if (++depth > DN_DEPTH_LIMIT || (type->element_type != 0x11 && type->element_type != 0x12)) {
+            dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
+            return SIZE_MAX;
+        }
+        token = type->token;
+    }
+    return (token >> 24) == 2 ? (token & 0x00ffffff) - 1 : SIZE_MAX;
+}
+
+static int dn_load_type_specs(dn_loader *loader)
+{
+    const xxemul_dotnet_program *program = loader->program;
+    uint32_t rid;
+    size_t i;
+    /* A signature can contain a user enum or struct whose storage kind is
+     * only known after the definitions and their field ownership are read. */
+    for (rid = 1; rid <= program->type_spec_count; ++rid)
+        if (!dn_resolve_type_name(loader, DN_TOKEN(27, rid), 0)) return 0;
+    /* A local cycle can pass through instantiations such as A<T> : B<T>.
+     * Follow definitions so changing type arguments cannot mask the cycle. */
     memset(loader->type_visiting, 0, program->type_count);
     for (i = 0; i < program->type_def_count; ++i) {
         size_t current = i;
+        uint32_t base = program->types[i].extends_token;
+        if ((base >> 24) == 27 &&
+            !dn_check_variables(loader, &program->type_specs[(base & 0x00ffffff) - 1], program->types[i].is_generic, 0, 0)) return 0;
         while (current != SIZE_MAX && !loader->type_visiting[current]) {
-            uint32_t parent = program->types[current].extends_token;
             loader->type_visiting[current] = 1;
-            current = (parent >> 24) == 2 ? (parent & 0xffffff) - 1 : SIZE_MAX;
+            current = dn_base_definition(loader, current);
         }
         if (current != SIZE_MAX && loader->type_visiting[current] == 1) return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
         current = i;
         while (current != SIZE_MAX && loader->type_visiting[current] == 1) {
-            uint32_t parent = program->types[current].extends_token;
             loader->type_visiting[current] = 2;
-            current = (parent >> 24) == 2 ? (parent & 0xffffff) - 1 : SIZE_MAX;
+            current = dn_base_definition(loader, current);
         }
     }
-    return 1;
+    return loader->status == XXEMUL_STATUS_OK;
 }
 
 static int dn_class_name_order(const void *left, const void *right)
@@ -1078,7 +1191,8 @@ static int dn_load_fields(dn_loader *loader)
         reader.size = size;
         reader.position = 1;
         reader.budget = DN_SIGNATURE_LIMIT;
-        if (!dn_parse_type(&reader, &field->type, 0, 0) || reader.position != size) return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
+        if (!dn_parse_type(&reader, &field->type, 0, 0) || reader.position != size ||
+            !dn_check_variables(loader, &field->type, program->types[owner].is_generic, 0, 0)) return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
         field->info.token = field->token;
         field->info.owner_token = field->owner_token;
         field->info.flags = field->flags;
@@ -1258,8 +1372,13 @@ static const char *dn_scope_assembly(const xxemul_dotnet_program *program, uint3
             return rid && rid <= program->assembly_ref_count ? program->assembly_refs[rid - 1].name : NULL;
         }
         index = dn_type_index(program, scope);
-        if (index == SIZE_MAX || (scope >> 24) != 1) return NULL;
-        scope = program->types[index].resolution_scope;
+        if (index == SIZE_MAX) return NULL;
+        if ((scope >> 24) == 1) scope = program->types[index].resolution_scope;
+        else if ((scope >> 24) == 27) {
+            const xxemul_dotnet_type *type = &program->type_specs[(scope & 0x00ffffff) - 1];
+            if (!type->token || type->element_type == 0x13 || type->element_type == 0x1e) return NULL;
+            scope = type->token;
+        } else return NULL;
     }
     return NULL;
 }
@@ -1297,9 +1416,49 @@ static int dn_load_assembly_metadata(dn_loader *loader)
         xxemul_dotnet_method *method = program->methods + i;
         method->info.assembly_name = dn_scope_assembly(program, method->owner_token);
     }
+    for (i = 0; i < program->type_ref_count; ++i) {
+        xxemul_dotnet_class *type = &program->types[program->type_def_count + i];
+        uint8_t scalar = dn_framework_scalar(loader, type->token, type->name);
+        /* TypeRef operands such as box and constrained. have no signature
+         * byte from which to recover the enum's underlying type. */
+        if (scalar == 8) type->enum_kind = scalar;
+        if (scalar == 17) type->is_value_type = 1;
+    }
     for (i = 0; i < program->field_count; ++i) program->fields[i].info.assembly_name = program->assembly_name;
     for (i = 0; i < program->field_ref_count; ++i) program->field_refs[i].info.assembly_name = dn_scope_assembly(program, program->field_refs[i].owner_token);
     return 1;
+}
+
+/* [assembly: TargetFramework(".NETFramework,Version=v4.5")]. A value that
+ * cannot be read counts as no attribute. */
+static void dn_target_framework(dn_loader *loader, uint32_t constructor, uint32_t value)
+{
+    static const char prefix[] = ".NETFramework,Version=v";
+    xxemul_dotnet_program *program = loader->program;
+    size_t reference = (constructor & 0xffffff) - 1, method, size, i = sizeof(prefix) - 1;
+    const uint8_t *blob;
+    unsigned version[2] = {0, 0}, part = 0;
+    int64_t offset;
+    uint32_t length;
+    if (reference >= program->memberref_count) return;
+    method = program->memberref_map[reference];
+    if (method >= program->method_count ||
+        strcmp(program->methods[method].info.type_name, "System.Runtime.Versioning.TargetFrameworkAttribute") ||
+        !xx_dotnet_inspect_blob(&loader->inspection, value, &offset, &length) || offset < 0 || (uint64_t)offset > SIZE_MAX ||
+        !dn_range(program->size, (size_t)offset, length) || length < 3)
+        return;
+    blob = program->data + (size_t)offset;
+    size = blob[2];
+    if (blob[0] != 1 || blob[1] || size >= 0x80 || size > length - 3) return;
+    blob += 3;
+    program->target_framework = UINT16_MAX;
+    if (size < i || memcmp(blob, prefix, i)) return;
+    for (; i < size && part < 2; ++i) {
+        if (blob[i] == '.') ++part;
+        else if (blob[i] >= '0' && blob[i] <= '9' && version[part] < 99) version[part] = version[part] * 10 + (blob[i] - '0');
+        else break;
+    }
+    program->target_framework = (uint16_t)(version[0] * 100 + (version[1] > 99 ? 99 : version[1]));
 }
 
 static int dn_enum_member_order(const void *left, const void *right)
@@ -1357,7 +1516,26 @@ static int dn_load_enum_names(dn_loader *loader)
         const xxemul_dotnet_method_info *info;
         if (!row || !dn_coded_token(loader, 4, dn_index(&row, cli->nHasCustomAttributeSize), &parent) ||
             !dn_coded_token(loader, 5, dn_index(&row, cli->nCustomAttributeTypeSize), &constructor)) return 0;
-        if ((parent >> 24) != 2 || !program->types[(parent & 0xffffff) - 1].enum_kind || (constructor >> 24) != 10) continue;
+        if ((parent >> 24) == 32 && (constructor >> 24) == 10)
+            dn_target_framework(loader, constructor, dn_index(&row, cli->nBlobIndexSize));
+        if ((parent >> 24) != 2) continue;
+        if ((constructor >> 24) == 6) {
+            const uint8_t *blob;
+            size_t length, count = program->local_attribute_count;
+            xxemul_dotnet_local_attribute *attributes = program->local_attributes;
+            if (!dn_blob(loader, dn_index(&row, cli->nBlobIndexSize), &blob, &length)) return 0;
+            if (!count || !(count & (count - 1))) {
+                size_t capacity = count ? count * 2 : 1;
+                if (capacity > SIZE_MAX / sizeof(*attributes)) return dn_fail(loader, XXEMUL_STATUS_LIMIT_REACHED);
+                attributes = realloc(attributes, capacity * sizeof(*attributes));
+                if (!attributes) return dn_fail(loader, XXEMUL_STATUS_OUT_OF_MEMORY);
+                program->local_attributes = attributes;
+            }
+            attributes[count] = (xxemul_dotnet_local_attribute){parent, constructor, blob, length};
+            program->local_attribute_count = count + 1;
+            continue;
+        }
+        if (!program->types[(parent & 0xffffff) - 1].enum_kind || (constructor >> 24) != 10) continue;
         method = program->memberref_map[(constructor & 0xffffff) - 1];
         if (method >= program->method_count) continue;
         info = &program->methods[method].info;
@@ -1673,54 +1851,127 @@ static int dn_load_methods(dn_loader *loader)
         method->info.has_this = method->signature.has_this;
         if (defined && ((method->info.flags & 0x10) != 0) == method->signature.has_this) return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
         if (!dn_render_method(loader, method)) return 0;
-        if (defined && !dn_load_body(loader, method)) return 0;
+        if (defined) {
+            size_t i, type_arity = program->types[owner].is_generic, method_arity = (size_t)method->signature.generic;
+            if (!dn_load_body(loader, method) ||
+                !dn_check_variables(loader, &method->signature.return_type, type_arity, method_arity, 0)) return 0;
+            for (i = 0; i < method->signature.parameter_count; ++i)
+                if (!dn_check_variables(loader, method->signature.parameters + i, type_arity, method_arity, 0)) return 0;
+            for (i = 0; i < method->local_count; ++i)
+                if (!dn_check_variables(loader, method->locals + i, type_arity, method_arity, 0)) return 0;
+        }
         if (!defined) program->memberref_map[table_rid - 1] = count;
         ++count;
     }
     program->method_count = count;
     program->initializers_indexed = 1;
-    /* MethodSpec table (43): a generic method instantiation. Map each row to
-     * its underlying MethodDef/MemberRef and record the first type argument's
-     * element type, so a generic call (e.g. FSharp.Core Array.zeroCreate<T>)
-     * can resolve and know T without a full generics implementation. */
+    /* A MethodSpec supplies arguments in the caller's context. Its method
+     * signature uses the callee's context, which may have a different arity. */
     program->methodspec_count = loader->cli->pRows[43];
     if (program->methodspec_count) {
         unsigned method_width = dn_coded_width(loader->cli, 9); /* MethodDefOrRef */
-        size_t s;
+        if (program->methodspec_count > DN_COUNT_LIMIT) return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
         program->methodspec_map = (size_t *)malloc(program->methodspec_count * sizeof(*program->methodspec_map));
-        program->methodspec_element = (uint8_t *)calloc(program->methodspec_count, 1);
-        if (!program->methodspec_map || !program->methodspec_element) return dn_fail(loader, XXEMUL_STATUS_OUT_OF_MEMORY);
-        for (s = 0; s < program->methodspec_count; ++s) program->methodspec_map[s] = SIZE_MAX;
+        program->method_specs = calloc(program->methodspec_count, sizeof(*program->method_specs));
+        if (!program->methodspec_map || !program->method_specs) return dn_fail(loader, XXEMUL_STATUS_OUT_OF_MEMORY);
         for (rid = 1; rid <= program->methodspec_count; ++rid) {
             const uint8_t *row = dn_row(loader, 43, rid), *blob;
-            uint32_t method_value, blob_index, method_token = 0;
+            xxemul_dotnet_method_spec *spec = &program->method_specs[rid - 1];
+            uint32_t method_value, blob_index, method_token = 0, argc, i;
             size_t bsize, idx = SIZE_MAX;
+            dn_signature_reader reader;
             if (!row) return 0;
             method_value = dn_index(&row, method_width);
             blob_index = dn_index(&row, loader->cli->nBlobIndexSize);
-            if (!dn_coded_token(loader, 9, method_value, &method_token) || !method_token) continue;
+            if (!dn_coded_token(loader, 9, method_value, &method_token) || !method_token)
+                return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
             if ((method_token >> 24) == 6) {
                 if ((method_token & 0xffffff) <= program->method_def_count) idx = (method_token & 0xffffff) - 1;
             } else if ((method_token >> 24) == 10) {
                 uint32_t mr = method_token & 0xffffff;
                 if (mr && mr <= program->memberref_count) idx = program->memberref_map[mr - 1];
             }
+            if (idx >= program->method_count || !dn_blob(loader, blob_index, &blob, &bsize) ||
+                bsize < 2 || bsize > DN_SIGNATURE_LIMIT || blob[0] != 0x0a)
+                return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
+            reader = (dn_signature_reader){loader, blob, bsize, 1, DN_SIGNATURE_LIMIT};
+            if (!dn_sig_uint(&reader, &argc) || !argc || argc != (uint32_t)program->methods[idx].signature.generic)
+                return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
+            if (!dn_work(loader, argc * sizeof(*spec->arguments))) return 0;
+            spec->arguments = calloc(argc, sizeof(*spec->arguments));
+            if (!spec->arguments) return dn_fail(loader, XXEMUL_STATUS_OUT_OF_MEMORY);
+            spec->argument_count = argc;
+            for (i = 0; i < argc; ++i)
+                if (!dn_parse_type(&reader, spec->arguments + i, 0, 0)) return 0;
+            if (reader.position != bsize) return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
             program->methodspec_map[rid - 1] = idx;
-            if (dn_blob(loader, blob_index, &blob, &bsize) && bsize >= 2 && blob[0] == 0x0a) {
-                dn_signature_reader reader;
-                uint32_t argc = 0;
-                xxemul_dotnet_type child;
-                reader.loader = loader;
-                reader.data = blob;
-                reader.size = bsize;
-                reader.position = 1;
-                reader.budget = DN_SIGNATURE_LIMIT;
-                if (dn_sig_uint(&reader, &argc) && argc >= 1 && dn_parse_type(&reader, &child, 0, 0)) {
-                    program->methodspec_element[rid - 1] = child.element_type;
-                    dn_type_free(&child);
-                }
-            }
         }
+    }
+    return 1;
+}
+
+static int dn_check_generic_numbers(dn_loader *loader, uint32_t first, size_t count)
+{
+    uint8_t seen[DN_ARGUMENT_LIMIT] = {0};
+    size_t i = 0;
+    for (; first; first = loader->program->generic_params[first - 1].next) {
+        uint16_t number = loader->program->generic_params[first - 1].number;
+        if (number >= count || seen[number]) return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
+        seen[number] = 1;
+        ++i;
+    }
+    return i == count || dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
+}
+
+static int dn_load_generic_params(dn_loader *loader)
+{
+    const xx_dotnet_inspect_cli *cli = loader->cli;
+    xxemul_dotnet_program *program = loader->program;
+    uint32_t rid;
+    size_t i;
+    if (cli->pRows[42] > DN_COUNT_LIMIT || cli->pRows[44] > DN_COUNT_LIMIT) return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
+    if (cli->pRows[42]) {
+        program->generic_params = calloc(cli->pRows[42], sizeof(*program->generic_params));
+        if (!program->generic_params) return dn_fail(loader, XXEMUL_STATUS_OUT_OF_MEMORY);
+    }
+    if (cli->pRows[44]) {
+        program->generic_constraints = calloc(cli->pRows[44], sizeof(*program->generic_constraints));
+        if (!program->generic_constraints) return dn_fail(loader, XXEMUL_STATUS_OUT_OF_MEMORY);
+    }
+    for (rid = 1; rid <= cli->pRows[42]; ++rid) {
+        const uint8_t *row = dn_row(loader, 42, rid);
+        xxemul_dotnet_generic_param *param = &program->generic_params[rid - 1];
+        uint32_t owner, *first;
+        if (!row) return 0;
+        param->number = xxemul_dotnet_u16(row);
+        param->flags = xxemul_dotnet_u16(row + 2);
+        row += 4;
+        if ((param->flags & 3) == 3 || (param->flags & 0x0c) == 0x0c ||
+            !dn_coded_token(loader, 12, dn_index(&row, (int)dn_coded_width(cli, 12)), &owner) || !owner)
+            return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
+        if ((owner >> 24) == 2) first = &program->types[(owner & 0x00ffffff) - 1].first_generic_param;
+        else first = &program->methods[(owner & 0x00ffffff) - 1].first_generic_param;
+        param->next = *first;
+        *first = rid;
+    }
+    for (i = 0; i < program->type_def_count; ++i)
+        if (program->types[i].is_generic && !dn_check_generic_numbers(loader, program->types[i].first_generic_param, program->types[i].is_generic))
+            return 0;
+    for (i = 0; i < program->method_def_count; ++i)
+        if ((program->methods[i].first_generic_param || program->methods[i].signature.generic) &&
+            !dn_check_generic_numbers(loader, program->methods[i].first_generic_param, (size_t)program->methods[i].signature.generic))
+            return 0;
+    for (rid = 1; rid <= cli->pRows[44]; ++rid) {
+        const uint8_t *row = dn_row(loader, 44, rid);
+        xxemul_dotnet_generic_constraint *constraint = &program->generic_constraints[rid - 1];
+        uint32_t param;
+        if (!row) return 0;
+        param = dn_index(&row, cli->pIndexSize[42]);
+        if (!param || param > cli->pRows[42] ||
+            !dn_coded_token(loader, 1, dn_index(&row, cli->nTypeDefOrRefSize), &constraint->type_token) || !constraint->type_token)
+            return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
+        constraint->next = program->generic_params[param - 1].first_constraint;
+        program->generic_params[param - 1].first_constraint = rid;
     }
     return 1;
 }
@@ -2016,7 +2267,7 @@ void xxemul_dotnet_destroy(xxemul_dotnet_program *program)
         }
     if (program->types)
         for (i = 0; i < program->type_count; ++i) {
-            free(program->types[i].name);
+            if (i < program->type_def_count + program->type_ref_count) free(program->types[i].name);
             free(program->types[i].enum_members);
         }
     if (program->fields)
@@ -2039,9 +2290,21 @@ void xxemul_dotnet_destroy(xxemul_dotnet_program *program)
             free((char *)program->assembly_refs[i].culture);
         }
     free(program->methods);
+    free(program->local_attributes);
     free(program->memberref_map);
     free(program->methodspec_map);
-    free(program->methodspec_element);
+    if (program->method_specs)
+        for (i = 0; i < program->methodspec_count; ++i) {
+            for (j = 0; j < program->method_specs[i].argument_count; ++j)
+                dn_type_free(program->method_specs[i].arguments + j);
+            free(program->method_specs[i].arguments);
+        }
+    if (program->type_specs)
+        for (i = 0; i < program->type_spec_count; ++i) dn_type_free(program->type_specs + i);
+    free(program->method_specs);
+    free(program->generic_params);
+    free(program->generic_constraints);
+    free(program->type_specs);
     free(program->types_by_name);
     free(program->types);
     free(program->interfaces);
@@ -2106,8 +2369,9 @@ static xxemul_dotnet_program *dn_create(const void *data, uint8_t *owned_data, s
         goto done;
     }
     if (!dn_validate_image(&loader) || !dn_validate_tables(&loader) || !dn_validate_pointers(&loader) || !dn_load_types(&loader) || !dn_load_member_owners(&loader) ||
-        !dn_load_enum_kinds(&loader) || !dn_load_fields(&loader) || !dn_validate_value_types(&loader) || !dn_load_field_data(&loader) || !dn_load_methods(&loader) ||
-        !dn_load_pinvokes(&loader) || !dn_load_user_strings(&loader) ||
+        !dn_load_enum_kinds(&loader) || !dn_load_type_specs(&loader) || !dn_load_fields(&loader) || !dn_validate_value_types(&loader) ||
+        !dn_load_field_data(&loader) || !dn_load_methods(&loader) ||
+        !dn_load_generic_params(&loader) || !dn_load_pinvokes(&loader) || !dn_load_user_strings(&loader) ||
         !dn_load_assembly_metadata(&loader) || !dn_load_enum_names(&loader) || !dn_load_resources(&loader)) {
         if (loader.status == XXEMUL_STATUS_OK) loader.status = XXEMUL_STATUS_INVALID_IMAGE;
         goto done;

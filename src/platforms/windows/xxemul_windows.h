@@ -21,6 +21,9 @@ int xxemul_windows_ia64_try_step(xxemul_windows *process, xxemul_step_info *info
  * handled; 0 lets the caller fall through to the normal memory model. */
 int xxemul_windows_kuser_shared_read(const xxemul_windows *process, uint64_t address, void *buffer, size_t size);
 
+/* Largest stack that is kept in the flat region. */
+#define XXEMUL_WINDOWS_FLAT_STACK_MAX UINT64_C(0x4000000)
+
 /* Arguments exclude the executable name. The working directory confines
  * guest file I/O; both paths must remain valid until this call returns. */
 xxemul_windows *xxemul_windows_create(xxemul *emulator, const char *program_path, const char *working_directory, const char *const *arguments, size_t argument_count,

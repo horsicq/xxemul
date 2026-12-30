@@ -55,10 +55,11 @@ static uint64_t xxemul_image_pe_arena_size(void)
     return arena < XXEMUL_PE_ARENA_SIZE ? XXEMUL_PE_ARENA_SIZE : arena;
 }
 
-xxemul *xxemul_image_allocate(xxemul_arch arch, xxemul_mode mode, uint64_t base, uint64_t image_span, uint64_t entry, int unix_stack, xxemul_status *status)
+static xxemul *xxemul_image_allocate_sized(xxemul_arch arch, xxemul_mode mode, uint64_t base, uint64_t image_span, uint64_t entry, int unix_stack,
+                                           uint64_t stack_reserve, xxemul_status *status)
 {
     uint64_t total;
-    uint64_t extra = XXEMUL_IMAGE_STACK_SIZE;
+    uint64_t extra = XXEMUL_IMAGE_STACK_SIZE, stack_room = 0u;
     int ppc64 = mode == XXEMUL_MODE_PPC64_BE || mode == XXEMUL_MODE_PPC64_LE;
     int mips64 = mode == XXEMUL_MODE_MIPS64 || mode == XXEMUL_MODE_MIPS64_BE;
     uint64_t stack_top;
@@ -66,7 +67,14 @@ xxemul *xxemul_image_allocate(xxemul_arch arch, xxemul_mode mode, uint64_t base,
 
     uint64_t max_region = xxemul_image_max_region_size();
     uint64_t pe_arena = xxemul_image_pe_arena_size();
-    if (!unix_stack && pe_arena <= max_region && image_span <= max_region - pe_arena) extra = pe_arena;
+    if (!unix_stack && pe_arena <= max_region && image_span <= max_region - pe_arena) {
+        extra = pe_arena;
+        /* Room for a large main stack, where the address space has it. */
+        if (stack_reserve <= max_region - pe_arena - image_span && base <= UINT64_MAX - image_span - pe_arena - stack_reserve &&
+            (mode == XXEMUL_MODE_X86_64 || mode == XXEMUL_MODE_ARM_A64 || base + image_span + pe_arena + stack_reserve <= UINT32_MAX))
+            stack_room = stack_reserve;
+        extra += stack_room;
+    }
     if (image_span == 0u || image_span > max_region - extra || base > UINT64_MAX - image_span - extra) {
         *status = XXEMUL_STATUS_UNSUPPORTED_IMAGE;
         return NULL;
@@ -87,6 +95,7 @@ xxemul *xxemul_image_allocate(xxemul_arch arch, xxemul_mode mode, uint64_t base,
     if (emulator == NULL) {
         return NULL;
     }
+    emulator->image_stack_room = stack_room;
     stack_top = (base + total) & ~UINT64_C(15);
     if (unix_stack) {
         size_t word_size = (mode == XXEMUL_MODE_X86_64 || mode == XXEMUL_MODE_ARM_A64 || mode == XXEMUL_MODE_RISCV64 || mode == XXEMUL_MODE_SPARC64 || mips64 || ppc64) ? 8u : 4u;
@@ -124,6 +133,16 @@ xxemul *xxemul_image_allocate(xxemul_arch arch, xxemul_mode mode, uint64_t base,
     }
     *status = XXEMUL_STATUS_OK;
     return emulator;
+}
+
+xxemul *xxemul_image_allocate(xxemul_arch arch, xxemul_mode mode, uint64_t base, uint64_t image_span, uint64_t entry, int unix_stack, xxemul_status *status)
+{
+    return xxemul_image_allocate_sized(arch, mode, base, image_span, entry, unix_stack, 0u, status);
+}
+
+xxemul *xxemul_image_allocate_pe(xxemul_arch arch, xxemul_mode mode, uint64_t base, uint64_t image_span, uint64_t entry, uint64_t stack_reserve, xxemul_status *status)
+{
+    return xxemul_image_allocate_sized(arch, mode, base, image_span, entry, 0, stack_reserve, status);
 }
 
 #if XXEMUL_ENABLE_MOS65XX

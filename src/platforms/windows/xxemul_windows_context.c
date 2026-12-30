@@ -278,11 +278,45 @@ xxemul_status xxemul_x87_legacy_restore(xxemul *e, const uint8_t *bytes, size_t 
 }
 
 #if XXEMUL_ENABLE_WINDOWS
+static void capture_regs64(const xxemul_x86_state *cpu, uint8_t *bytes, uint32_t flags)
+{
+    static const unsigned segments[6] = {0x3cu, 0x38u, 0x42u, 0x3au, 0x3eu, 0x40u};
+    if (flags & 1u) {
+        put(bytes + 0x38u, 2u, cpu->segment[1]);
+        put(bytes + 0x42u, 2u, cpu->segment[2]);
+        put(bytes + 0x44u, 4u, cpu->flags);
+        put(bytes + 0x98u, 8u, cpu->gpr[4]);
+        put(bytes + 0xf8u, 8u, cpu->ip);
+    }
+    if (flags & 2u)
+        for (unsigned i = 0u; i < 16u; ++i)
+            if (i != 4u) put(bytes + 0x78u + i * 8u, 8u, cpu->gpr[i]);
+    if (flags & 4u)
+        for (unsigned i = 0u; i < 6u; ++i)
+            if (i != 1u && i != 2u) put(bytes + segments[i], 2u, cpu->segment[i]);
+}
+
+int xxemul_windows_context_overlay64(const uint8_t *saved, const xxemul_x86_state *cpu, uint8_t *bytes)
+{
+    const uint64_t ip = get(saved + 0xf8u, 8u) >> 47u;
+    const uint64_t sp = get(saved + 0x98u, 8u) >> 47u;
+    const uint16_t control = (uint16_t)get(saved + 0x100u, 2u) | 0x40u;
+    const uint16_t status = (uint16_t)get(saved + 0x102u, 2u);
+    const uint32_t mxcsr = (uint32_t)get(saved + 0x34u, 4u);
+    if ((ip != 0u && ip != 0x1ffffu) || (sp != 0u && sp != 0x1ffffu) || (mxcsr & UINT32_C(0xffff0000))) return 0;
+    memcpy(bytes, saved, 0x640u);
+    capture_regs64(cpu, bytes, 7u);
+    put(bytes + 0x100u, 2u, control);
+    put(bytes + 0x102u, 2u, xxemul_x87_summarize(status, control));
+    memcpy(bytes + 0x1a0u, cpu->xmm, sizeof(cpu->xmm));
+    memcpy(bytes + 0x540u, cpu->ymm_hi, sizeof(cpu->ymm_hi));
+    return 1;
+}
+
 xxemul_status xxemul_windows_context_capture(const xxemul *e, const xxemul_x86_state *override_cpu, uint8_t *bytes, size_t size, uint32_t flags)
 {
     static const uint8_t integer32[6] = {7, 6, 3, 2, 1, 0};
     static const unsigned segment32[6] = {0x94u, 0xbcu, 0xc8u, 0x98u, 0x90u, 0x8cu};
-    static const unsigned segment64[6] = {0x3cu, 0x38u, 0x42u, 0x3au, 0x3eu, 0x40u};
     const xxemul_x86_state *cpu;
     win_fp_context fp;
     unsigned i;
@@ -326,19 +360,7 @@ xxemul_status xxemul_windows_context_capture(const xxemul *e, const xxemul_x86_s
         if (flags & 0x20u) encode_fx(&fp, bytes + 0xccu, 8u);
     } else {
         put(bytes + 0x30u, 4u, flags);
-        if (flags & 1u) {
-            put(bytes + 0x38u, 2u, cpu->segment[1]);
-            put(bytes + 0x42u, 2u, cpu->segment[2]);
-            put(bytes + 0x44u, 4u, cpu->flags);
-            put(bytes + 0x98u, 8u, cpu->gpr[4]);
-            put(bytes + 0xf8u, 8u, cpu->ip);
-        }
-        if (flags & 2u)
-            for (i = 0; i < 16u; ++i)
-                if (i != 4u) put(bytes + 0x78u + i * 8u, 8u, cpu->gpr[i]);
-        if (flags & 4u)
-            for (i = 0; i < 6u; ++i)
-                if (i != 1u && i != 2u) put(bytes + segment64[i], 2u, cpu->segment[i]);
+        capture_regs64(cpu, bytes, flags);
         if (flags & 8u) {
             encode_fx(&fp, bytes + 0x100u, 16u);
             put(bytes + 0x34u, 4u, fp.mxcsr);

@@ -545,7 +545,7 @@ if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests AND (NOT _xxemul_f
 endif()
 
 if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests AND _xxemul_full_profile AND XXEMUL_CDISASM_EXTRA_OPCODES)
-    foreach(component seh seh_arm arm_callbacks restore_records process_structures process_structures_unit unwind64 unwind_arm context byte_compare fast_path call_paths export_startup named_ordinals)
+    foreach(component seh seh_arm arm_callbacks restore_records process_structures process_structures_unit unwind64 unwind_arm context byte_compare fast_path call_paths export_startup named_ordinals msvcp_stream)
         if((component STREQUAL "seh" OR component STREQUAL "seh_arm" OR component STREQUAL "arm_callbacks" OR component STREQUAL "restore_records" OR component STREQUAL "process_structures") OR NOT (WIN32 AND BUILD_SHARED_LIBS))
             add_executable(xxemul_windows_${component}_tests tests/test_windows_${component}.c)
             target_compile_features(xxemul_windows_${component}_tests PRIVATE c_std_11)
@@ -765,7 +765,7 @@ if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests AND _xxemul_full_p
     target_link_libraries(xxemul_windows_runtime_tests PRIVATE xxemul::xxemul)
     add_test(NAME xxemul_windows_runtime_tests COMMAND xxemul_windows_runtime_tests)
     set_tests_properties(xxemul_windows_runtime_tests PROPERTIES TIMEOUT 30)
-    foreach(component format version heap crt_startup crt_math crt_secure crt_onexit ucrt_stdio mapping memory_status locale startup_abi runtime_services cxx_exceptions fh4 longjmp unicode_paths)
+    foreach(component format version heap crt_startup crt_math crt_secure crt_onexit crt_new ucrt_stdio crt_paths mapping memory_status locale startup_abi runtime_services crt_exception cxx_exceptions fh4 longjmp unicode_paths rtti_names msvcp_sync msvcp_locale)
         add_executable(xxemul_windows_${component}_tests tests/test_windows_${component}.c)
         target_link_libraries(xxemul_windows_${component}_tests PRIVATE xxemul::xxemul)
         add_test(NAME xxemul_windows_${component}_tests COMMAND xxemul_windows_${component}_tests)
@@ -778,6 +778,21 @@ if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests AND _xxemul_full_p
     if(WIN32 AND CMAKE_C_COMPILER_ID STREQUAL "MSVC")
         find_package(Python3 COMPONENTS Interpreter QUIET)
         if(Python3_Interpreter_FOUND)
+            add_executable(xxemul_windows_unwind_regression_tests tests/test_windows_unwind_regression.c)
+            target_compile_features(xxemul_windows_unwind_regression_tests PRIVATE c_std_11)
+            target_link_libraries(xxemul_windows_unwind_regression_tests PRIVATE xxemul::xxemul)
+            foreach(point 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18)
+                add_test(NAME xxemul_windows_unwind_regression_${point}
+                    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_windows_unwind_regression.py"
+                        --test $<TARGET_FILE:xxemul_windows_unwind_regression_tests>
+                        --work "${CMAKE_CURRENT_BINARY_DIR}/windows-unwind-regression-${point}" --compiler "${CMAKE_C_COMPILER}" ${point})
+                set_tests_properties(xxemul_windows_unwind_regression_${point} PROPERTIES TIMEOUT 300)
+            endforeach()
+            add_test(NAME xxemul_windows_threadpool_tests
+                COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_windows_unwind_regression.py"
+                    --test $<TARGET_FILE:xxemul_windows_unwind_regression_tests>
+                    --work "${CMAKE_CURRENT_BINARY_DIR}/windows-threadpool-tests" --compiler "${CMAKE_C_COMPILER}" 19)
+            set_tests_properties(xxemul_windows_threadpool_tests PROPERTIES TIMEOUT 300)
             add_executable(xxemul_windows_scratch_tests tests/test_windows_scratch.c)
             target_compile_features(xxemul_windows_scratch_tests PRIVATE c_std_11)
             target_link_libraries(xxemul_windows_scratch_tests PRIVATE xxemul::xxemul)
@@ -786,6 +801,69 @@ if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests AND _xxemul_full_p
                     --test $<TARGET_FILE:xxemul_windows_scratch_tests>
                     --work "${CMAKE_CURRENT_BINARY_DIR}/windows-scratch-tests" --compiler "${CMAKE_C_COMPILER}")
             set_tests_properties(xxemul_windows_scratch_tests PROPERTIES TIMEOUT 300)
+            add_executable(xxemul_windows_scratch_round2_tests tests/test_windows_scratch_round2.c)
+            target_compile_features(xxemul_windows_scratch_round2_tests PRIVATE c_std_11)
+            target_link_libraries(xxemul_windows_scratch_round2_tests PRIVATE xxemul::xxemul oleaut32)
+            add_test(NAME xxemul_windows_scratch_round2_tests
+                COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_windows_scratch_round2.py"
+                    --test $<TARGET_FILE:xxemul_windows_scratch_round2_tests>
+                    --work "${CMAKE_CURRENT_BINARY_DIR}/windows-scratch-round2-tests" --compiler "${CMAKE_C_COMPILER}")
+            set_tests_properties(xxemul_windows_scratch_round2_tests PROPERTIES TIMEOUT 300)
+            add_executable(xxemul_windows_scratch_round3_tests tests/test_windows_scratch_round3.c)
+            target_compile_features(xxemul_windows_scratch_round3_tests PRIVATE c_std_11)
+            target_link_libraries(xxemul_windows_scratch_round3_tests PRIVATE xxemul::xxemul)
+            add_test(NAME xxemul_windows_scratch_round3_tests
+                COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_windows_scratch_round3.py"
+                    --test $<TARGET_FILE:xxemul_windows_scratch_round3_tests>
+                    --work "${CMAKE_CURRENT_BINARY_DIR}/windows-scratch-round3-tests" --compiler "${CMAKE_C_COMPILER}")
+            set_tests_properties(xxemul_windows_scratch_round3_tests PROPERTIES TIMEOUT 900)
+            add_test(NAME xxemul_windows_file_open_tests
+                COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_windows_file_open.py"
+                    --test $<TARGET_FILE:xxemul_windows_scratch_round3_tests>
+                    --work "${CMAKE_CURRENT_BINARY_DIR}/windows-file-open-tests" --compiler "${CMAKE_C_COMPILER}")
+            set_tests_properties(xxemul_windows_file_open_tests PROPERTIES TIMEOUT 300)
+            add_executable(xxemul_windows_crt_guest_tests tests/test_windows_crt_guest.c)
+            target_compile_features(xxemul_windows_crt_guest_tests PRIVATE c_std_11)
+            target_link_libraries(xxemul_windows_crt_guest_tests PRIVATE xxemul::xxemul)
+            add_test(NAME xxemul_windows_crt_guest_tests
+                COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_windows_crt_guests.py"
+                    --test $<TARGET_FILE:xxemul_windows_crt_guest_tests>
+                    --work "${CMAKE_CURRENT_BINARY_DIR}/windows-crt-guest-tests" --compiler "${CMAKE_C_COMPILER}")
+            set_tests_properties(xxemul_windows_crt_guest_tests PROPERTIES TIMEOUT 300)
+            add_test(NAME xxemul_windows_msvcp_filesystem
+                COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_windows_msvcp_filesystem.py"
+                    --test $<TARGET_FILE:xxemul_windows_crt_guest_tests>
+                    --work "${CMAKE_CURRENT_BINARY_DIR}/windows-msvcp-filesystem" --compiler "${CMAKE_C_COMPILER}")
+            set_tests_properties(xxemul_windows_msvcp_filesystem PROPERTIES TIMEOUT 300)
+            add_test(NAME xxemul_windows_msvcp_pmr
+                COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_windows_msvcp_filesystem.py"
+                    --test $<TARGET_FILE:xxemul_windows_crt_guest_tests>
+                    --work "${CMAKE_CURRENT_BINARY_DIR}/windows-msvcp-pmr" --compiler "${CMAKE_C_COMPILER}"
+                    --source "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_windows_msvcp_pmr_guest.cpp"
+                    --expect "msvcp memory resources ok")
+            set_tests_properties(xxemul_windows_msvcp_pmr PROPERTIES TIMEOUT 300)
+            add_test(NAME xxemul_windows_msvcp_locale_facets
+                COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_windows_msvcp_filesystem.py"
+                    --test $<TARGET_FILE:xxemul_windows_crt_guest_tests>
+                    --work "${CMAKE_CURRENT_BINARY_DIR}/windows-msvcp-locale-facets" --compiler "${CMAKE_C_COMPILER}"
+                    --source "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_windows_msvcp_locale_facets_guest.cpp"
+                    --expect [=[-...12_34_567 12_34_567,25 inventory-confirmed missing
+2024-02-29 17:06:09 12345]=])
+            set_tests_properties(xxemul_windows_msvcp_locale_facets PROPERTIES TIMEOUT 300)
+            add_test(NAME xxemul_windows_msvcp_round2_tests
+                COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_windows_msvcp_filesystem.py"
+                    --test $<TARGET_FILE:xxemul_windows_crt_guest_tests>
+                    --work "${CMAKE_CURRENT_BINARY_DIR}/windows-msvcp-round2" --compiler "${CMAKE_C_COMPILER}"
+                    --source "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_windows_msvcp_round2_guest.cpp"
+                    --expect "MSVC clock, once, errors, stream exceptions and file I/O passed")
+            set_tests_properties(xxemul_windows_msvcp_round2_tests PROPERTIES TIMEOUT 300)
+            add_test(NAME xxemul_windows_msvcp_file_lines
+                COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_windows_msvcp_filesystem.py"
+                    --test $<TARGET_FILE:xxemul_windows_crt_guest_tests>
+                    --work "${CMAKE_CURRENT_BINARY_DIR}/windows-msvcp-file-lines" --compiler "${CMAKE_C_COMPILER}"
+                    --source "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_windows_msvcp_file_lines_guest.cpp"
+                    --expect 200000 --bits 64 --crt MD --optimize --timeout 120)
+            set_tests_properties(xxemul_windows_msvcp_file_lines PROPERTIES TIMEOUT 240)
         endif()
     endif()
     if(UNIX)

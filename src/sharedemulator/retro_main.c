@@ -976,11 +976,55 @@ invalid:
 }
 
 #ifdef _WIN32
+/* CommandLineToArgvW() for a line without quotes behind the program's name;
+ * NULL for any other. That function brings SHELL32, USER32 and GDI32 into
+ * the process, which takes longer than the rest of a short run. */
+static wchar_t **split_simple_command(const wchar_t *line, int *count)
+{
+    const wchar_t *at = line, *rest;
+    const int quoted = *line == L'"';
+    size_t length;
+    wchar_t **list, *text;
+    if (quoted) {
+        for (at = ++line; *at != L'"'; ++at)
+            if (*at < L' ') return NULL;
+        rest = at + 1;
+        if (*rest && *rest != L' ' && *rest != L'\t') return NULL;
+    } else {
+        if (*line <= L' ') return NULL;
+        while (*at > L' ' && *at != L'"') ++at;
+        rest = at;
+    }
+    for (length = 0; rest[length]; ++length)
+        if (rest[length] == L'"' || (rest[length] < L' ' && rest[length] != L'\t')) return NULL;
+    /* No more arguments than every second character, and the program. */
+    list = LocalAlloc(LMEM_FIXED, (length / 2 + 3) * sizeof(*list) + ((size_t)(at - line) + length + 2) * sizeof(*text));
+    if (!list) return NULL;
+    text = (wchar_t *)(void *)(list + length / 2 + 3);
+    *count = 0;
+    list[(*count)++] = text;
+    memcpy(text, line, (size_t)(at - line) * sizeof(*text));
+    text += at - line;
+    *text++ = 0;
+    while (*rest) {
+        if (*rest == L' ' || *rest == L'\t') {
+            ++rest;
+            continue;
+        }
+        list[(*count)++] = text;
+        while (*rest && *rest != L' ' && *rest != L'\t') *text++ = *rest++;
+        *text++ = 0;
+    }
+    list[*count] = NULL;
+    return list;
+}
+
 static int windows_start(void)
 {
     int argc = 0;
     int result = 2;
-    wchar_t **wide = CommandLineToArgvW(GetCommandLineW(), &argc);
+    wchar_t **wide = split_simple_command(GetCommandLineW(), &argc);
+    if (!wide) wide = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (!wide) return result;
     char **argv = calloc((size_t)argc + 1, sizeof(*argv));
     if (argv) {

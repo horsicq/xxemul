@@ -6,7 +6,7 @@ struct win_resource_update {
     HANDLE editor, source;
     BY_HANDLE_FILE_INFORMATION identity;
     int64_t image_size, overlay_size;
-    char target[2048], stage[2144];
+    char target[WIN_HOST_PATH_CAPACITY], stage[WIN_HOST_PATH_CAPACITY + 96u];
 };
 
 static void win_resource_update_release(win_resource_update *update)
@@ -122,10 +122,11 @@ static uint32_t win_resource_update_commit(xxemul_windows *process, win_resource
      * only after staging and identity validation have completed. */
     if (!CloseHandle(update->source)) return (uint32_t)GetLastError();
     update->source = INVALID_HANDLE_VALUE;
+    uint64_t before = win_scratch_footprint(process, update->target);
     if (!win_host_transfer_file(update->stage, update->target,0, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         return (uint32_t)GetLastError();
     update->stage[0] = 0;
-    return win_scratch_record(process, update->target, XXEMUL_WINDOWS_SCRATCH_WRITE, NULL) ? 0u : ERROR_DISK_FULL;
+    return win_scratch_record_change(process, update->target, XXEMUL_WINDOWS_SCRATCH_WRITE, NULL, before) ? 0u : ERROR_DISK_FULL;
 }
 
 static LPCWSTR win_resource_update_name(xxemul_windows *process, uint64_t address, int wide, uint16_t *text, size_t capacity)
@@ -154,7 +155,7 @@ static xxemul_status win_resource_update_call(xxemul_windows *process, const cha
     int wide = win_suffix(name, "W");
     uint32_t error = 0u;
     if (win_prefix(name, "BeginUpdateResource")) {
-        char guest[1024], target[2048];
+        char guest[1024], target[WIN_HOST_PATH_CAPACITY];
         if (!args[0]) error = ERROR_INVALID_PARAMETER;
         else {
             win_path_read read = win_guest_path_text(process, args[0], guest, sizeof(guest), wide);

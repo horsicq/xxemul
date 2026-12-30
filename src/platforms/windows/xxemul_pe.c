@@ -1,6 +1,9 @@
 /* Copyright (c) 2026 hors<horsicq@gmail.com> */
 
 #include "xxemul_internal.h"
+#if XXEMUL_ENABLE_WINDOWS
+#include "xxemul_windows.h"
+#endif
 
 #include <xxfclib/formats/executable/pe/xx_pe.h>
 
@@ -168,6 +171,20 @@ static int xxemul_pe_machine_mode(uint16_t machine, xxemul_image_format format, 
     }
 }
 
+/* The flat region holds stacks of up to 1 MiB anyway. A larger one gets room
+ * of its own, because only flat memory is open to the fast loops. */
+static uint64_t xxemul_pe_stack_room(const uint8_t *image, size_t size, int is_64)
+{
+    uint64_t reserve = 0u;
+    size_t offset, i, width = is_64 ? 8u : 4u;
+    if (size < 64u) return 0u;
+    offset = (size_t)image[60] | (size_t)image[61] << 8 | (size_t)image[62] << 16 | (size_t)image[63] << 24;
+    if (offset > size || size - offset < 24u + 72u + 8u) return 0u;
+    for (i = 0u; i < width; ++i) reserve |= (uint64_t)image[offset + 24u + 72u + i] << (8u * i);
+    if (reserve <= UINT64_C(0x100000) || reserve > XXEMUL_WINDOWS_FLAT_STACK_MAX) return 0u;
+    return (reserve + 0xffffu) & ~UINT64_C(0xffff);
+}
+
 xxemul *xxemul_load_pe(xxemul_image_format format, const uint8_t *image, size_t image_size, xx_io_device *io, uint64_t image_base, xxemul_status *status)
 {
     xx_pe pe;
@@ -234,7 +251,8 @@ xxemul *xxemul_load_pe(xxemul_image_format format, const uint8_t *image, size_t 
     /* IA-64 AddressOfEntryPoint addresses a procedure-label descriptor,
      * not executable code. A placeholder aligned bundle address is used
      * until the image is copied and its base relocations have been applied. */
-    emulator = xxemul_image_allocate(arch, mode, base, mapped_size, arch == XXEMUL_ARCH_IA64 ? base : entry, 0, status);
+    emulator = xxemul_image_allocate_pe(arch, mode, base, mapped_size, arch == XXEMUL_ARCH_IA64 ? base : entry,
+                                        xxemul_pe_stack_room(image, image_size, format == XXEMUL_IMAGE_PE64), status);
     if (emulator == NULL) {
         goto done;
     }

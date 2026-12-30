@@ -36,7 +36,7 @@ static void win_tls_deallocate(xxemul_windows *process, uint64_t allocation)
     win_allocation *block;
     if (!allocation) return;
     block = win_find_allocation(process, allocation);
-    if (block) block->active = 0u;
+    if (block) win_allocation_release(process, block);
 }
 
 static int win_tls_clear(xxemul_windows *process, uint64_t address, size_t size)
@@ -93,6 +93,8 @@ static void win_tls_thread_release(xxemul_windows *process, win_thread_context *
     }
     win_tls_deallocate(process, thread->tls_allocation);
     thread->tls_allocation = thread->tls_array = 0u;
+    win_tls_deallocate(process, thread->tls_expansion_allocation);
+    thread->tls_expansion_allocation = 0u;
 }
 
 static int win_tls_thread_create(xxemul_windows *process, win_thread_context *thread)
@@ -257,10 +259,7 @@ static int win_tls_bind_image(xxemul_windows *process, win_tls_image *tls,
      * index without ever calling TlsAlloc, so reserve the bound index in the
      * dynamic bitmap too -- otherwise the APIs reject it and Delphi's per-thread
      * pointer reads back as NULL and the RTL faults. */
-    if (index < WIN_MAX_TLS_SLOTS) {
-        process->tls_allocated[index] = 1u;
-        if (process->tls_count <= index) process->tls_count = index + 1u;
-    }
+    process->tls_allocated[index] = 1u;
     return 1;
 invalid:
     process->last_error = 193u;

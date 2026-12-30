@@ -2,7 +2,7 @@
  * helpers; no host process environment or host chdir is used. */
 static int win_set_guest_directory(xxemul_windows *process, const char *guest)
 {
-    char host[2048], original[2048], root[2048], normalized[1024], drive = 'C';
+    char host[WIN_HOST_PATH_CAPACITY], original[2048], root[2048], normalized[1024], drive = 'C';
     const char *mounted, *suffix;
     size_t suffix_length, i, length;
     uint8_t width = win_word_size(process->emulator);

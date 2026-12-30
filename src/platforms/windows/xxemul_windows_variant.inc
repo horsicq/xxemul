@@ -31,7 +31,7 @@ static enum win_variant_kind win_variant_kind(uint16_t type)
 static void win_bstr_free(xxemul_windows *process, uint64_t bstr)
 {
     win_allocation *allocation = bstr >= 4u ? win_find_allocation(process, bstr - 4u) : NULL;
-    if (allocation) allocation->active = 0u;
+    if (allocation) win_allocation_release(process, allocation);
 }
 
 static xxemul_status win_variant_clear(xxemul_windows *process, uint64_t address, uint64_t *result)

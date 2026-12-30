@@ -94,13 +94,14 @@ static uint64_t win_mapping_create(xxemul_windows *process, const char *api_name
         backing = xxemul_host_file_open(file->file_path, writable ? "r+b" : "rb");
         if (!backing) { free(data); process->last_error = 5u; return 0; }
         if ((uint64_t)xx_io_total_size(backing) < size) {
+            uint64_t before = win_scratch_footprint(process, file->file_path);
             if (!win_scratch_resize_allowed(process, backing, (int64_t)size)) { xx_io_close(backing); free(data); return 0; }
             if (xx_io_resize(backing, (int64_t)size) != 0) {
                 win_scratch_fail(process, XXEMUL_STATUS_IO_ERROR);
                 xx_io_close(backing); free(data); process->last_error = 112u; return 0;
             }
             extended = 1;
-            if (!win_scratch_record(process, file->file_path, XXEMUL_WINDOWS_SCRATCH_WRITE, NULL)) {
+            if (!win_scratch_record_change(process, file->file_path, XXEMUL_WINDOWS_SCRATCH_WRITE, NULL, before)) {
                 xx_io_close(backing); free(data); process->last_error = 112u; return 0;
             }
         }
@@ -155,11 +156,11 @@ static uint64_t win_mapping_view(xxemul_windows *process, const char *api_name, 
     if (!allocation) { (void)win_close_handle(process, reference); process->last_error = 8u; return 0; }
     address = (allocation + 0xffffu) & ~UINT64_C(0xffff);
     if (entry->io && !xx_io_read_at(entry->io, (int64_t)offset, entry->mapping_data + offset, (size_t)count)) {
-        win_find_allocation(process, allocation)->active = 0u;
+        win_allocation_release(process, win_find_allocation(process, allocation));
         (void)win_close_handle(process, reference); process->last_error = 30u; return 0;
     }
     if (!win_write(process, address, entry->mapping_data + offset, (size_t)count)) {
-        win_find_allocation(process, allocation)->active = 0u;
+        win_allocation_release(process, win_find_allocation(process, allocation));
         (void)win_close_handle(process, reference); process->last_error = 998u; return 0;
     }
     entry->view_address = address;
@@ -184,7 +185,7 @@ static int win_mapping_release(xxemul_windows *process, uint64_t address, uint64
         if (unmap) {
             win_allocation *allocation = win_find_allocation(process, entry->view_allocation);
             uint64_t reference = entry->view_reference;
-            if (allocation) allocation->active = 0u;
+            if (allocation) win_allocation_release(process, allocation);
             entry->view_address = entry->view_reference = entry->view_allocation = 0u;
             (void)win_close_handle(process, reference);
         }

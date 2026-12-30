@@ -438,6 +438,7 @@ static xxemul_status win_dll_exit(xxemul_windows *process, uint32_t code, xxemul
 static int win_dll_last_thread(xxemul_windows *process)
 {
     unsigned i;
-    for (i = 0u; i < WIN_MAX_THREADS; ++i) if (i != process->thread_current && process->threads[i].active) return 0;
+    for (i = 0u; i < WIN_MAX_THREADS; ++i)
+        if (i != process->thread_current && process->threads[i].active && !process->threads[i].tp_pool) return 0;
     return 1;
 }

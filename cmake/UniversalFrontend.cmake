@@ -1,5 +1,6 @@
 include_guard(GLOBAL)
 include(GNUInstallDirs)
+include("${CMAKE_CURRENT_LIST_DIR}/DelayLoad.cmake")
 
 # cx_universal_frontends(<name> <console> <tui> <gui>) builds the universal
 # emulator: one binary per requested frontend (console/TUI/GUI) that links every
@@ -81,6 +82,7 @@ function(_cx_universal_finish target shared cpm frontend_upper)
         $<TARGET_NAME_IF_EXISTS:xxemul::cpm>)
     if(WIN32)
         target_link_libraries(${target} PRIVATE shell32)
+        cx_delay_system_libraries(${target})
     elseif(UNIX)
         target_compile_definitions(${target} PRIVATE _POSIX_C_SOURCE=200809L)
     endif()

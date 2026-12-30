@@ -67,9 +67,10 @@ static uint32_t win64_create_thread(xxemul_windows *process, const uint64_t *arg
     if (!xxemul_windows_memory_access(process, arg[0], 8u, 1u, 0)) return WIN_NT_ACCESS_VIOLATION;
     if (!xxemul_windows_memory_access(process, arg[4], 1u, 8u, 0)) return WIN_NT_ACCESS_VIOLATION;
 
-    const uint64_t arguments[] = {0u, arg[9] ? arg[9] : arg[8], arg[4], arg[5], arg[6] ? 4u : 0u, 0u};
+    const uint64_t arguments[] = {0u, arg[9] ? arg[9] : arg[8], arg[4], arg[5],
+                                  (arg[6] ? 4u : 0u) | (arg[9] ? 0x10000u : 0u), 0u};
     last_error = process->last_error;
-    status = win_thread_create(process, arguments, &handle);
+    status = win_thread_create(process, arguments, &handle, arg[8], 0);
     error = process->last_error;
     process->last_error = last_error;
     if (status != XXEMUL_STATUS_OK) return WIN_NT_NOT_SUPPORTED;

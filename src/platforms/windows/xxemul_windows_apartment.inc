@@ -25,7 +25,7 @@ static win_apartment_state *win_apartment_get(xxemul_windows *process)
 static void win_apartment_free_guest(xxemul_windows *process, uint64_t address)
 {
     win_allocation *entry = win_find_allocation(process, address);
-    if (entry) entry->active = 0u;
+    if (entry) win_allocation_release(process, entry);
 }
 
 static win_apartment_proxy *win_apartment_find_proxy(xxemul_windows *process, uint64_t address)

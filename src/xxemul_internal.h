@@ -680,6 +680,7 @@ struct xxemul {
     unsigned arm_exclusive_size;                            /* bytes, 0 for no reservation */
     uint8_t windows_version;                                /* xxemul_windows_version */
     char windows_error[256];                                /* why the chosen Windows cannot start the program */
+    uint64_t image_stack_room; /* Part of the region added only for a large PE stack. */
 };
 
 cdisasm_cpu_id xxemul_default_cpu(xxemul_arch arch);
@@ -723,6 +724,7 @@ size_t xxemul_m680x_format_current(xxemul *emulator, char *buffer, size_t size);
 xxemul *xxemul_create_empty(xxemul_arch arch, xxemul_mode mode, uint64_t region_address, size_t region_size, xxemul_status *status);
 
 xxemul *xxemul_image_allocate(xxemul_arch arch, xxemul_mode mode, uint64_t base, uint64_t image_span, uint64_t entry, int unix_stack, xxemul_status *status);
+xxemul *xxemul_image_allocate_pe(xxemul_arch arch, xxemul_mode mode, uint64_t base, uint64_t image_span, uint64_t entry, uint64_t stack_reserve, xxemul_status *status);
 xxemul *xxemul_load_atarist(const uint8_t *image, size_t size, xxemul_status *status);
 xxemul_status xxemul_atarist_start(xxemul *e, const char *program, const char *workdir, int argc, const char *const *argv);
 /* Optional, exact image labels. Finish sorting once after loading. */

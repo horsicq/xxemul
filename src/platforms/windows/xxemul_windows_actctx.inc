@@ -112,7 +112,7 @@ static int win_actctx_read_xml(const char *host, uint8_t **bytes, uint32_t *size
 
 static int win_actctx_read_document(xxemul_windows *p,const char *guest,win_actctx_document **out)
 {
-    char host[2048];
+    char host[WIN_HOST_PATH_CAPACITY];
     uint8_t *raw;
     uint32_t size;
     *out = NULL;
@@ -405,8 +405,8 @@ static void win_actctx_drop(xxemul_windows *p,win_actctx_state *c)
 {
     win_allocation *allocation;
     if(!c)return;
-    if(c->section&&(allocation=win_find_allocation(p,c->section))!=NULL)allocation->active=0u;
-    if(c->handle&&(allocation=win_find_allocation(p,c->handle))!=NULL)allocation->active=0u;
+    if(c->section&&(allocation=win_find_allocation(p,c->section))!=NULL)win_allocation_release(p, allocation);
+    if(c->handle&&(allocation=win_find_allocation(p,c->handle))!=NULL)win_allocation_release(p, allocation);
     free(c);
 }
 static void win_actctx_destroy(xxemul_windows *p)
@@ -517,7 +517,7 @@ static xxemul_status win_actctx_create(xxemul_windows *p,uint64_t pointer,int an
     flags=win_le32(raw+4u);
     if(flags&~UINT32_C(0xff)){p->last_error=87u;return XXEMUL_STATUS_OK;}
     if (!flags) {
-        char guest[WIN_ACTCTX_PATH], host[2048], root[2048], drive = 'C';
+        char guest[WIN_ACTCTX_PATH], host[WIN_HOST_PATH_CAPACITY], root[2048], drive = 'C';
         uint64_t source = width == 8u ? win_le64(raw + 8u) : win_le32(raw + 8u);
         win_path_read read = win_guest_path_text(p, source, guest, sizeof(guest), !ansi);
         if (read != WIN_PATH_OK) return win_path_fault_or_error(p, read, 206u);

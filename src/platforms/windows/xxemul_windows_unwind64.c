@@ -47,43 +47,87 @@ static int u64_nonvolatile(unsigned reg)
     return reg == 3u || reg == 5u || reg == 6u || reg == 7u || reg >= 12u;
 }
 
-static xxemul_status u64_function(xxemul_windows_unwind64_read read, void *context, uint64_t address, uint64_t base, xxemul_windows_runtime_function64 *function)
+static int u64_function_fields(const uint8_t *bytes, uint64_t address, uint64_t base, xxemul_windows_runtime_function64 *function)
 {
-    uint8_t bytes[12];
     uint64_t ignored;
-    if ((address & 3u) || !u64_read(read, context, address, bytes, sizeof(bytes))) return XXEMUL_STATUS_ADDRESS_FAULT;
     function->address = address;
     function->begin_address = u64_le32(bytes);
     function->end_address = u64_le32(bytes + 4u);
     function->unwind_data = u64_le32(bytes + 8u);
-    if (function->begin_address >= function->end_address || !function->unwind_data || !u64_add(base, function->end_address, &ignored) ||
-        !u64_add(base, function->unwind_data & ~1u, &ignored))
-        return XXEMUL_STATUS_INVALID_IMAGE;
-    return XXEMUL_STATUS_OK;
+    return function->begin_address < function->end_address && function->unwind_data && u64_add(base, function->end_address, &ignored) &&
+           u64_add(base, function->unwind_data & ~1u, &ignored);
+}
+
+static xxemul_status u64_function(xxemul_windows_unwind64_read read, void *context, uint64_t address, uint64_t base, xxemul_windows_runtime_function64 *function)
+{
+    uint8_t bytes[12];
+    if ((address & 3u) || !u64_read(read, context, address, bytes, sizeof(bytes))) return XXEMUL_STATUS_ADDRESS_FAULT;
+    return u64_function_fields(bytes, address, base, function) ? XXEMUL_STATUS_OK : XXEMUL_STATUS_INVALID_IMAGE;
 }
 
 /* Validate the ordering too: a malformed table must not silently become a
  * leaf because a binary search happened to miss its misplaced entries. */
 static xxemul_status u64_table(xxemul_windows_unwind64_read read, void *context, uint64_t table, uint32_t count, uint64_t base, uint64_t pc,
-                               xxemul_windows_runtime_function64 *found, uint64_t *minimum, uint64_t *maximum)
+                               xxemul_windows_runtime_function64 *found, uint64_t *minimum, uint64_t *maximum, uint64_t image_size,
+                               xxemul_windows_unwind64_image_cache *cache)
 {
+    enum { BATCH_ENTRIES = 64 };
     xxemul_windows_runtime_function64 result = {0}, item;
+    uint8_t bytes[BATCH_ENTRIES * 12];
     uint32_t index, previous_end = 0;
     uint64_t end, address;
-    xxemul_status status;
     if (!read || !table || (table & 3u) || count > U64_MAX_ENTRIES || !u64_add(table, (uint64_t)count * 12u, &end)) return XXEMUL_STATUS_INVALID_ARGUMENT;
     (void)end;
     if (minimum) *minimum = 0u;
     if (maximum) *maximum = 0u;
-    for (index = 0u; index < count; ++index) {
+    if (cache && count > sizeof(cache->entries) / 12u) cache = NULL;
+    if (cache && cache->table == table && cache->base == base && cache->size == image_size && cache->count == count) {
+        /* Verify that the validated table still matches guest memory. A guest
+         * can rewrite its own metadata through VirtualProtect or a debugger. */
+        for (index = 0u; index < count;) {
+            uint32_t batch = count - index < BATCH_ENTRIES ? count - index : BATCH_ENTRIES;
+            if (!u64_read(read, context, table + (uint64_t)index * 12u, bytes, batch * 12u)) return XXEMUL_STATUS_ADDRESS_FAULT;
+            if (memcmp(bytes, cache->entries + index * 12u, batch * 12u)) break;
+            index += batch;
+        }
+        if (index == count) {
+            uint32_t low = 0u, high = count;
+            while (low < high) {
+                uint32_t middle = low + (high - low) / 2u;
+                const uint8_t *entry = cache->entries + middle * 12u;
+                if (pc < base + u64_le32(entry)) high = middle;
+                else if (pc >= base + u64_le32(entry + 4u)) low = middle + 1u;
+                else {
+                    (void)u64_function_fields(entry, table + (uint64_t)middle * 12u, base, &result);
+                    break;
+                }
+            }
+            *found = result;
+            return XXEMUL_STATUS_OK;
+        }
+    }
+    if (cache) cache->count = 0u;
+    /* Validate live metadata without a memory translation for each entry. */
+    for (index = 0u; index < count;) {
+        uint32_t batch = count - index < BATCH_ENTRIES ? count - index : BATCH_ENTRIES;
         address = table + (uint64_t)index * 12u;
-        status = u64_function(read, context, address, base, &item);
-        if (status != XXEMUL_STATUS_OK) return status;
-        if (index && item.begin_address < previous_end) return XXEMUL_STATUS_INVALID_IMAGE;
-        previous_end = item.end_address;
-        if (!index && minimum) *minimum = base + item.begin_address;
-        if (maximum) *maximum = base + item.end_address;
-        if (pc >= base + item.begin_address && pc < base + item.end_address) result = item;
+        if (!u64_read(read, context, address, bytes, batch * 12u)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        if (cache) memcpy(cache->entries + index * 12u, bytes, batch * 12u);
+        for (uint32_t slot = 0u; slot < batch; ++slot, ++index, address += 12u) {
+            if (!u64_function_fields(bytes + slot * 12u, address, base, &item) || (index && item.begin_address < previous_end) ||
+                (image_size && (item.end_address > image_size || (item.unwind_data & ~1u) >= image_size)))
+                return XXEMUL_STATUS_INVALID_IMAGE;
+            previous_end = item.end_address;
+            if (!index && minimum) *minimum = base + item.begin_address;
+            if (maximum) *maximum = base + item.end_address;
+            if (pc >= base + item.begin_address && pc < base + item.end_address) result = item;
+        }
+    }
+    if (cache) {
+        cache->table = table;
+        cache->base = base;
+        cache->size = image_size;
+        cache->count = count;
     }
     if (found) *found = result;
     return XXEMUL_STATUS_OK;
@@ -93,19 +137,16 @@ xxemul_status xxemul_windows_unwind64_lookup_table(xxemul_windows_unwind64_read 
                                                    uint64_t control_pc, xxemul_windows_runtime_function64 *function)
 {
     if (!function) return XXEMUL_STATUS_INVALID_ARGUMENT;
-    return u64_table(read, context, table, count, image_base, control_pc, function, NULL, NULL);
+    return u64_table(read, context, table, count, image_base, control_pc, function, NULL, NULL, 0u, NULL);
 }
 
-xxemul_status xxemul_windows_unwind64_lookup_image(xxemul_windows_unwind64_read read, void *context, uint64_t base, uint64_t size, uint64_t pc,
-                                                   xxemul_windows_runtime_function64 *function)
+xxemul_status xxemul_windows_unwind64_lookup_image_cached(xxemul_windows_unwind64_read read, void *context, uint64_t base, uint64_t size, uint64_t pc,
+                                                         xxemul_windows_runtime_function64 *function, xxemul_windows_unwind64_image_cache *cache)
 {
     uint8_t dos[64], nt[24], optional[144];
     uint32_t pe, rva, bytes;
     uint64_t address, end;
     uint16_t optional_size;
-    xxemul_windows_runtime_function64 found, entry;
-    uint32_t index;
-    xxemul_status status;
     if (!function || !read || size < sizeof(dos) || !u64_add(base, size, &end)) return XXEMUL_STATUS_INVALID_ARGUMENT;
     if (pc < base || pc >= end) {
         memset(function, 0, sizeof(*function));
@@ -134,16 +175,13 @@ xxemul_status xxemul_windows_unwind64_lookup_image(xxemul_windows_unwind64_read 
     }
     if (!rva || !bytes || (rva & 3u) || bytes % 12u || rva > size || bytes > size - rva) return XXEMUL_STATUS_INVALID_IMAGE;
     if (bytes / 12u > U64_MAX_ENTRIES) return XXEMUL_STATUS_INVALID_IMAGE;
-    for (index = 0u; index < bytes / 12u; ++index) {
-        status = u64_function(read, context, base + rva + (uint64_t)index * 12u, base, &entry);
-        if (status != XXEMUL_STATUS_OK) return status;
-        if (entry.end_address > size || (entry.unwind_data & ~1u) >= size) return XXEMUL_STATUS_INVALID_IMAGE;
-    }
-    status = u64_table(read, context, base + rva, bytes / 12u, base, pc, &found, NULL, NULL);
-    if (status != XXEMUL_STATUS_OK) return status;
-    if (found.address && (found.end_address > size || (found.unwind_data & ~1u) >= size)) return XXEMUL_STATUS_INVALID_IMAGE;
-    *function = found;
-    return XXEMUL_STATUS_OK;
+    return u64_table(read, context, base + rva, bytes / 12u, base, pc, function, NULL, NULL, size, cache);
+}
+
+xxemul_status xxemul_windows_unwind64_lookup_image(xxemul_windows_unwind64_read read, void *context, uint64_t base, uint64_t size, uint64_t pc,
+                                                   xxemul_windows_runtime_function64 *function)
+{
+    return xxemul_windows_unwind64_lookup_image_cached(read, context, base, size, pc, function, NULL);
 }
 
 static int u64_code(xxemul_windows_unwind64_read read, void *context, uint64_t pc, uint64_t end, unsigned offset, uint8_t *byte)
@@ -349,8 +387,10 @@ xxemul_status xxemul_windows_unwind64_virtual_unwind(xxemul_windows_unwind64_rea
             if (opcode == 6u) continue; /* Version-2 epilogue descriptors. */
             if (code_offset > head[1] || code_offset > previous) return XXEMUL_STATUS_INVALID_IMAGE;
             previous = code_offset;
+            /* SET_FPREG takes its register and offset from the header.
+             * MASM can also put the offset in the unused OpInfo field. */
             if (((opcode == 0u || opcode == 4u || opcode == 5u) && !u64_nonvolatile(info)) || ((opcode == 8u || opcode == 9u) && info < 6u) ||
-                (opcode == 3u && (!frame_reg || info)) || (opcode == 10u && info > 1u))
+                (opcode == 3u && !frame_reg) || (opcode == 10u && info > 1u))
                 return XXEMUL_STATUS_INVALID_IMAGE;
             if (opcode == 3u && (!in_prologue || offset >= code_offset)) frame_seen = 1u;
         }
@@ -460,13 +500,14 @@ xxemul_status xxemul_windows_unwind64_add_table(xxemul_windows_unwind64_read rea
         if (!registry->tables[index].active && available == XXEMUL_WINDOWS_UNWIND64_MAX_TABLES) available = index;
     }
     if (available == XXEMUL_WINDOWS_UNWIND64_MAX_TABLES) return XXEMUL_STATUS_OUT_OF_MEMORY;
-    status = u64_table(read, context, table, count, base, 0u, NULL, &entry.begin_address, &entry.end_address);
+    status = u64_table(read, context, table, count, base, 0u, NULL, &entry.begin_address, &entry.end_address, 0u, NULL);
     if (status != XXEMUL_STATUS_OK) return status;
     entry.address = table;
     entry.image_base = base;
     entry.count = count;
     entry.active = 1u;
     registry->tables[available] = entry;
+    ++registry->active_count;
     return XXEMUL_STATUS_OK;
 }
 
@@ -477,6 +518,7 @@ int xxemul_windows_unwind64_delete_table(xxemul_windows_unwind64_registry *regis
     for (index = 0u; index < XXEMUL_WINDOWS_UNWIND64_MAX_TABLES; ++index)
         if (registry->tables[index].active && registry->tables[index].address == table) {
             memset(&registry->tables[index], 0, sizeof(registry->tables[index]));
+            --registry->active_count;
             return 1;
         }
     return 0;
@@ -492,7 +534,7 @@ xxemul_status xxemul_windows_unwind64_lookup_dynamic(xxemul_windows_unwind64_rea
     for (index = 0u; index < XXEMUL_WINDOWS_UNWIND64_MAX_TABLES; ++index) {
         const xxemul_windows_unwind64_table *table = &registry->tables[index];
         if (!table->active || pc < table->begin_address || pc >= table->end_address) continue;
-        status = u64_table(read, context, table->address, table->count, table->image_base, pc, &found, NULL, NULL);
+        status = u64_table(read, context, table->address, table->count, table->image_base, pc, &found, NULL, NULL, 0u, NULL);
         if (status != XXEMUL_STATUS_OK) return status;
         if (found.address) {
             *base = table->image_base;

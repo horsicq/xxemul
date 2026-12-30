@@ -25,10 +25,11 @@ static int win_arm_import_abi(const win_api *api, uint8_t width, win_arm_import_
         "GetSystemTime", "GetSystemTimeAsFileTime", "GetSystemTimePreciseAsFileTime", "GetLocalTime", "GetTickCount",
         "MultiByteToWideChar", "WideCharToMultiByte", "GetACP", "GetOEMCP", "GetCPInfo", "IsValidCodePage",
         "LCMapStringA", "LCMapStringW", "LCMapStringEx", "GetStringTypeW", "GetLocaleInfoA", "GetLocaleInfoW",
+        "EnumSystemLocalesA", "EnumSystemLocalesW",
         "CompareStringA", "CompareStringW", "RtlPcToFileHeader",
         "EncodePointer", "DecodePointer", "RtlEncodePointer", "RtlDecodePointer", "InitializeSListHead",
         "InterlockedPushEntrySList", "InterlockedPopEntrySList", "InterlockedFlushSList",
-        "FlsAlloc", "FlsFree", "FlsGetValue", "FlsSetValue", "RaiseFailFastException",
+        "FlsAlloc", "FlsFree", "FlsGetValue", "FlsGetValue2", "FlsSetValue", "RaiseFailFastException",
         "__getmainargs", "__wgetmainargs", "__p___argc", "__p___argv", "__p___wargv", "__p__environ", "__p__wenviron",
         "__p__fmode", "__p__commode", "__p__acmdln", "__p__wcmdln", "__iob_func", "__acrt_iob_func",
         "_get_initial_narrow_environment", "_get_initial_wide_environment", "_get_narrow_winmain_command_line",
@@ -58,6 +59,7 @@ static int win_arm_import_abi(const win_api *api, uint8_t width, win_arm_import_
     };
 
     signature->count = api->argument_count;
+    if (win_tp_export_of(name)) return 1;
     /* A 64-bit integer conversion begins with r0:r1, matching the first
      * two argument words expected by the common secure CRT handler. */
     if (api->print_flags || api->secure_call || win_crt_find_words(name) || win_ucrt_onexit_words(name)) return 1;

@@ -131,7 +131,7 @@ static int win_setup_inf_decode(char **data, size_t size)
 
 static win_setup_inf *win_setup_inf_load(xxemul_windows *process, const char *guest, unsigned *error_line)
 {
-    char path[2048];
+    char path[WIN_HOST_PATH_CAPACITY];
     char resolved_guest[2048];
     if (!win_copy(resolved_guest, sizeof(resolved_guest), guest)) { process->last_error = 206u; return NULL; }
     xx_io_device *file = NULL;
@@ -447,7 +447,7 @@ static xxemul_status win_setup_inf_set_directory(xxemul_windows *process, const 
         if (!slot && !item->id) slot = item;
     }
     if (args[2]) {
-        char path[2048];
+        char path[WIN_HOST_PATH_CAPACITY];
         if (!slot) { process->last_error = 8u; return XXEMUL_STATUS_OK; }
         win_path_read read = win_guest_path_text(process, args[2], path, sizeof(path), 0);
         if (read != WIN_PATH_OK) return win_path_fault_or_error(process, read, 206u);

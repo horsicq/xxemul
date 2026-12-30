@@ -53,9 +53,9 @@ static void win_window_release(xxemul_windows *p,uint64_t h)
 {
     win_gui_object *o=win_hwnd_at(p,h);win_allocation *a;size_t i;if(!o)return;
     if(o->menu)win_menu_release(p,o->menu,0u);
-    if(o->canvas){win_gui_object *b=win_gui_at(p,o->canvas);if(b&&b->kind==WIN_GUI_BITMAP){win_allocation *a=win_find_allocation(p,b->resource);if(a)a->active=0;memset(b,0,sizeof(*b));}}
+    if(o->canvas){win_gui_object *b=win_gui_at(p,o->canvas);if(b&&b->kind==WIN_GUI_BITMAP){win_allocation *a=win_find_allocation(p,b->resource);if(a)win_allocation_release(p, a);memset(b,0,sizeof(*b));}}
     if(o->window_region){win_gui_object *r=win_gui_at(p,o->window_region);if(r&&r->kind==WIN_GUI_REGION){free(r->region_rects);memset(r,0,sizeof(*r));}}
-    a=win_find_allocation(p,o->extra);if(a)a->active=0;
+    a=win_find_allocation(p,o->extra);if(a)win_allocation_release(p, a);
     win_gui_class *window_class = win_gui_object_class(p, o);
     if (window_class && window_class->client_dc) {
         win_gui_object *dc = win_gui_at(p, window_class->client_dc);
@@ -592,7 +592,7 @@ static xxemul_status win_window_finish_result(xxemul_windows *p,win_window_frame
     uint32_t sender_id = f->sender_id;
     uint64_t deferred = f->deferred_position;
     xxemul_status status = XXEMUL_STATUS_OK;
-    if(f->data){win_allocation *a=win_find_allocation(p,f->data);if(a)a->active=0;}
+    if(f->data){win_allocation *a=win_find_allocation(p,f->data);if(a)win_allocation_release(p, a);}
     memset(f,0,sizeof(*f));p->emulator->x86=caller;
     if (deferred) {
         win_window_frame *next = win_window_next_deferred(p, deferred, &result, &status);
@@ -1134,7 +1134,7 @@ static win_window_frame *win_window_request_position(xxemul_windows *p, const ui
     return frame;
 
 failed:
-    if (frame->data) win_find_allocation(p, frame->data)->active = 0u;
+    if (frame->data) win_allocation_release(p, win_find_allocation(p, frame->data));
     memset(frame, 0, sizeof(*frame));
     p->window_pending = 0u;
     return NULL;
@@ -1391,7 +1391,7 @@ static xxemul_status win_window_invoke(xxemul_windows *p,win_window_frame *f,xxe
         if(status!=XXEMUL_STATUS_OK&&f->active){
             xxemul_x86_state caller=f->caller;
             if(f->operation==1u&&win_window_frame_object(p,f))win_window_discard_tree(p,f->handle,0u);
-            if(f->data){win_allocation *a=win_find_allocation(p,f->data);if(a)a->active=0u;}
+            if(f->data){win_allocation *a=win_find_allocation(p,f->data);if(a)win_allocation_release(p, a);}
             memset(f,0,sizeof(*f));e->x86=caller;e->x86.gpr[0]=0u;
         }
         return status;
@@ -2322,7 +2322,7 @@ static int win_window_call(xxemul_windows *p,const char *name,const uint64_t *ar
         win_put32(cs+88,(uint32_t)o->width);win_put32(cs+92,(uint32_t)o->height);
         memcpy(f->create_initial,cs,width==8u?80u:48u);f->cbt_wide=(uint8_t)wide;
         if(width==8u)win_put64(cs+96u,f->data);else win_put32(cs+96u,(uint32_t)f->data);
-        if(!win_write(p,f->data,cs,sizeof(cs))){win_find_allocation(p,f->data)->active=0;memset(f,0,sizeof(*f));p->window_pending=0;win_window_release(p,h);*status=XXEMUL_STATUS_ADDRESS_FAULT;return 1;}*result=h;return 1;
+        if(!win_write(p,f->data,cs,sizeof(cs))){win_allocation_release(p, win_find_allocation(p, f->data));memset(f,0,sizeof(*f));p->window_pending=0;win_window_release(p,h);*status=XXEMUL_STATUS_ADDRESS_FAULT;return 1;}*result=h;return 1;
     }
     if(win_equal(name,"DestroyWindow")||(win_prefix(name,"DefWindowProc")&&(uint32_t)arg[1]==0x10u)){
         o=win_hwnd_at(p,arg[0]);if(!o||o->owner_id!=p->threads[p->thread_current].id){p->last_error=1400u;return 1;}

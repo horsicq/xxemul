@@ -48,7 +48,7 @@ static void win_shell_links_destroy(xxemul_windows *process)
     }
 }
 
-static int win_link_path(xxemul_windows *process, const char *input, char canonical[WIN_LINK_PATH * 3u], char host[2048])
+static int win_link_path(xxemul_windows *process, const char *input, char canonical[WIN_LINK_PATH * 3u], char host[WIN_HOST_PATH_CAPACITY])
 {
     uint8_t encoded[WIN_LINK_PATH * 2u];
     uint16_t wide[WIN_LINK_PATH], full[sizeof(process->guest_directory) + WIN_LINK_PATH];
@@ -58,7 +58,7 @@ static int win_link_path(xxemul_windows *process, const char *input, char canoni
     size_t length = win_full_path_normalize(process->guest_directory, wide, count, full, &part);
     if (length < 3u || length >= WIN_LINK_PATH || (full[0] != 'c' && full[0] != 'C') || full[1] != ':' || full[2] != '\\') return 0;
     return win_path_from_utf16(full, length, canonical, WIN_LINK_PATH * 3u) &&
-           win_guest_path(process, canonical, host, 2048u);
+           win_guest_path(process, canonical, host, WIN_HOST_PATH_CAPACITY);
 }
 
 static size_t win_link_encode(const win_shell_link *link, uint8_t *bytes)
@@ -109,7 +109,7 @@ static size_t win_link_encode(const win_shell_link *link, uint8_t *bytes)
 
 static uint32_t win_link_save(xxemul_windows *process, win_shell_link *link, uint64_t filename, int remember)
 {
-    char input[WIN_LINK_PATH * 3u], canonical[WIN_LINK_PATH * 3u], host[2048];
+    char input[WIN_LINK_PATH * 3u], canonical[WIN_LINK_PATH * 3u], host[WIN_HOST_PATH_CAPACITY];
     uint8_t bytes[256u + 11u * WIN_LINK_PATH + 2u * WIN_LINK_ARGUMENTS] = {0};
     if (!link->target[0]) return UINT32_C(0x800300fc); /* STG_E_INVALIDNAME */
     if (filename) {
@@ -148,7 +148,7 @@ static void win_link_drop(xxemul_windows *process, win_shell_link **slot)
 {
     win_shell_link *link = *slot;
     win_allocation *allocation = win_find_allocation(process, link->address);
-    if (allocation) allocation->active = 0u;
+    if (allocation) win_allocation_release(process, allocation);
     *slot = link->next;
     free(link);
 }
@@ -196,7 +196,7 @@ fault:
 
 static uint32_t win_link_primary_call(xxemul_windows *process, win_shell_link *link, unsigned method, const uint64_t *args)
 {
-    char input[WIN_LINK_ARGUMENTS * 3u], path[WIN_LINK_PATH * 3u], host[2048];
+    char input[WIN_LINK_ARGUMENTS * 3u], path[WIN_LINK_PATH * 3u], host[WIN_HOST_PATH_CAPACITY];
     int wide = args[0] != link->address;
     char *destination;
     switch (method) {

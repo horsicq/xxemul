@@ -168,7 +168,7 @@ static xxemul_status win_arm_callback_next(xxemul_windows *process, win_arm_call
         }
         case WIN_ARM_ONEXIT: {
             uint64_t target;
-            xxemul_status status = win_onexit_pop(process, frame->context, &target, &finish);
+            xxemul_status status = win_onexit_next(process, frame->context, &frame->data.exit.cursor, &target, &finish);
             if (status != XXEMUL_STATUS_OK) return status;
             if (target) return win_arm_invoke(process, frame->callback_sp, target, WIN_ARM_CALLBACK_RETURN_OFFSET, NULL, 0u);
             if (frame->data.exit.terminate) {

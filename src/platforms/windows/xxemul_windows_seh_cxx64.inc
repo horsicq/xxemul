@@ -30,13 +30,17 @@ static int win_seh_cxx64_is_cxx(const win_seh_frame *frame)
     return frame->code == 0xe06d7363u && frame->parameter_count == 4u && frame->information[0] >= 0x19930520u && frame->information[0] <= 0x19930522u;
 }
 
-static int win_seh_cxx64_same_type(xxemul_windows *process, uint64_t left, uint64_t right)
+static int win_seh_cxx64_same_type(xxemul_windows *process, uint64_t left, uint64_t right, uint32_t *budget)
 {
     unsigned index;
     const uint64_t header = 2u * win_word_size(process->emulator);
     if (left == right) return 1;
     for (index = 0; index < WIN_CXX_MAX_NAME; ++index) {
         uint8_t a, b;
+        if (budget) {
+            if (!*budget) return 0;
+            --*budget;
+        }
         if (!win_read(process, left + header + index, &a, 1u) || !win_read(process, right + header + index, &b, 1u) || a != b) return 0;
         if (!a) return 1;
     }
@@ -185,8 +189,7 @@ static xxemul_status win_seh_cxx64_resume(xxemul_windows *process, win_seh_frame
     if (process->emulator->arch == XXEMUL_ARCH_ARM && win_word_size(process->emulator) == 4u && !(frame->cxx.continuation & 1u))
         win_put32(frame->saved_context + 68u, win_le32(frame->saved_context + 68u) & ~UINT32_C(0x20));
     win_seh_set_context_pc(process, frame->saved_context, frame->cxx.continuation);
-    status = xxemul_windows_context_validate(process->emulator, frame->saved_context, size);
-    if (status == XXEMUL_STATUS_OK) status = xxemul_windows_context_restore(process->emulator, frame->saved_context, size);
+    status = xxemul_windows_context_restore(process->emulator, frame->saved_context, size);
     if (status != XXEMUL_STATUS_OK) return status;
     process->emulator->halted = 0u;
     frame->cxx.active = 0u;
@@ -202,7 +205,7 @@ static int win_seh_cxx64_object_shared(xxemul_windows *process, const win_seh_fr
 {
     size_t index;
     for (index = 0; index < process->seh_depth; ++index) {
-        const win_seh_frame *other = &process->seh_frames[index];
+        const win_seh_frame *other = win_seh_frame_at(process, index);
         if (other != frame && other->cxx.active && other->call_kind == WIN_SEH_CALL_CXX_CATCH && other->cxx.is_cxx && other->cxx.object == frame->cxx.object &&
             other->call_sp > frame->target_frame)
             return 1;
@@ -242,11 +245,11 @@ static int win_seh_cxx64_drop_left(xxemul_windows *process, win_seh_frame *frame
     uint32_t info[2];
     frame->cxx_left = 0u;
     if (!index--) return 0;
-    other = &process->seh_frames[index].cxx;
+    other = &win_seh_frame_at(process, index)->cxx;
     object = other->object;
     if (!object || (frame->cxx.is_cxx && frame->cxx.object == object)) return 0;
     for (owner = 0; owner < index; ++owner)
-        if (process->seh_frames[owner].cxx.active && process->seh_frames[owner].call_kind == WIN_SEH_CALL_CXX_CATCH && process->seh_frames[owner].cxx.object == object) return 0;
+        if (win_seh_frame_at(process, owner)->cxx.active && win_seh_frame_at(process, owner)->call_kind == WIN_SEH_CALL_CXX_CATCH && win_seh_frame_at(process, owner)->cxx.object == object) return 0;
     other->object = 0u;
     if (!win_seh_cxx64_words(process, other->throw_info, info, 2u) || !info[1]) return 0;
     *status = win_seh_invoke(process, frame, other->throw_base + info[1], WIN_SEH_CALL_CXX_DROP, &object, 1u);
@@ -273,6 +276,10 @@ static int win_seh_cxx64_build_object(xxemul_windows *process, win_seh_frame *fr
     win_seh_cxx_state *state = &frame->cxx;
     const uint8_t width = win_word_size(process->emulator);
     uint64_t destination = state->frame_pointer + (uint64_t)(int64_t)displacement, source, value;
+    if (!(adjectives & 8u) && (!catchable[5] || catchable[5] > WIN_MAX_IO)) {
+        *status = XXEMUL_STATUS_INVALID_IMAGE;
+        return 0;
+    }
     *status = XXEMUL_STATUS_ADDRESS_FAULT;
     if (adjectives & 8u) { /* by reference */
         if (!win_seh_cxx64_adjust(process, state->object, catchable + 2u, &source) || !win_store(process, destination, width, source)) return 0;
@@ -298,7 +305,8 @@ static int win_seh_cxx64_build_object(xxemul_windows *process, win_seh_frame *fr
     return 0;
 }
 
-static int win_seh_cxx64_match(xxemul_windows *process, const win_seh_frame *frame, const uint32_t *handler, uint32_t *catchable, int *typed)
+static int win_seh_cxx64_match(xxemul_windows *process, const win_seh_frame *frame, const uint32_t *handler, uint32_t *catchable,
+                               int *typed, uint32_t *budget)
 {
     const win_seh_cxx_state *state = &frame->cxx;
     uint32_t info[4], count, index;
@@ -315,10 +323,14 @@ static int win_seh_cxx64_match(xxemul_windows *process, const win_seh_frame *fra
     if (count > 64u) count = 64u;
     for (index = 0; index < count; ++index) {
         uint32_t pointer;
+        if (budget) {
+            if (!*budget) return 0;
+            --*budget;
+        }
         if (!win_seh_cxx64_words(process, state->throw_base + info[3] + 4u + index * 4u, &pointer, 1u) ||
             !win_seh_cxx64_words(process, state->throw_base + pointer, catchable, 7u))
             return 0;
-        if (!win_seh_cxx64_same_type(process, type, state->throw_base + catchable[1])) continue;
+        if (!win_seh_cxx64_same_type(process, type, state->throw_base + catchable[1], budget)) continue;
         if ((catchable[0] & 2u) && !(handler[0] & 8u)) continue; /* by reference only */
         if ((info[0] & 1u) && !(handler[0] & 1u)) continue;      /* const */
         if ((info[0] & 4u) && !(handler[0] & 4u)) continue;      /* unaligned */
@@ -337,10 +349,14 @@ static int win_seh_cxx64_api(xxemul_windows *process, int compressed, xxemul_sta
     uint32_t function[10], rva, begin = 0u, try_index, catch_index;
     int32_t low = -1, high = INT32_MAX; /* states of the running catch funclet */
     if (!process->seh_depth) return 0;
-    frame = &process->seh_frames[process->seh_depth - 1u];
+    frame = win_seh_frame_at(process, process->seh_depth - 1u);
     if (frame->call_kind != WIN_SEH_CALL_FRAME || gpr[XXEMUL_X86_RCX] != frame->record || gpr[XXEMUL_X86_RDX] != frame->establisher_frame ||
         gpr[XXEMUL_X86_R8] != frame->context || gpr[XXEMUL_X86_R9] != frame->dispatcher || !frame->handler_data)
         return 0;
+    if (win_seh_empty_rethrow(frame)) {
+        *status = win_seh_cxx_disposition(process, frame, 1u);
+        return 1;
+    }
     if (compressed) {
         *status = win_fh4_dispatch(process, frame);
         return 1;
@@ -403,11 +419,12 @@ static int win_seh_cxx64_api(xxemul_windows *process, int compressed, xxemul_sta
         if (state->level < (int32_t)block[0] || state->level > (int32_t)block[1] || block[3] > WIN_CXX_MAX_ENTRIES) continue;
         /* Enclosing try blocks belong to the parent's own frame. */
         if ((int32_t)block[0] <= low || (int32_t)block[1] > high) continue;
+        if (block[3] && win_seh_cxx_translate(process, frame, status)) return 1;
         for (catch_index = 0; catch_index < block[3]; ++catch_index) {
             uint32_t handler[5], catchable[7] = {0};
             int typed;
             if (!win_seh_cxx64_words(process, state->image_base + block[4] + (uint64_t)catch_index * 20u, handler, 5u)) return 1;
-            if (!handler[3] || !win_seh_cxx64_match(process, frame, handler, catchable, &typed)) continue;
+            if (!handler[3] || !win_seh_cxx64_match(process, frame, handler, catchable, &typed, NULL)) continue;
             state->target_state = (int32_t)block[0];
             state->catch_handler = state->image_base + handler[3];
             if (typed && handler[2]) {
@@ -418,7 +435,8 @@ static int win_seh_cxx64_api(xxemul_windows *process, int compressed, xxemul_sta
             return 1;
         }
     }
-    *status = win_seh_cxx_disposition(process, frame, 1u);
+    *status = state->is_cxx && low == -1 && (function[0] & 0x1fffffffu) >= 0x19930522u && (function[9] & 4u) ?
+        win_seh_cxx_terminate(process, frame) : win_seh_cxx_disposition(process, frame, 1u);
     return 1;
 }
 

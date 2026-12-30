@@ -2,6 +2,7 @@
  * whose low bits record its length. Image-relative relocations use four
  * bytes. Read exactly the encoded length so the tables may end at a page. */
 #define WIN_FH4_ENTRY_LIMIT 2048u
+#define WIN_FH4_TYPE_READ_LIMIT 65536u
 
 static int win_fh4_read(xxemul_windows *process, uint64_t *cursor, uint8_t bytes, uint32_t *value)
 {
@@ -166,7 +167,8 @@ static int win_fh4_handler_info(xxemul_windows *process, const win_fh4_function 
 }
 
 static int win_seh_cxx64_is_cxx(const win_seh_frame *frame);
-static int win_seh_cxx64_match(xxemul_windows *process, const win_seh_frame *frame, const uint32_t *handler, uint32_t *catchable, int *typed);
+static int win_seh_cxx64_match(xxemul_windows *process, const win_seh_frame *frame, const uint32_t *handler, uint32_t *catchable,
+                               int *typed, uint32_t *budget);
 static int win_seh_cxx64_build_object(xxemul_windows *process, win_seh_frame *frame, uint32_t adjectives, int32_t displacement,
                                       const uint32_t *catchable, xxemul_status *status);
 static int win_seh_cxx64_drop_left(xxemul_windows *process, win_seh_frame *frame, xxemul_status *status);
@@ -218,7 +220,9 @@ static xxemul_status win_fh4_dispatch(xxemul_windows *process, win_seh_frame *fr
     }
 
     uint64_t tries = function.try_map;
-    uint32_t blocks = 0u, budget = WIN_FH4_ENTRY_LIMIT;
+    /* A handler can compare a long name against every catchable type. Bound
+     * that work across the whole dispatch, as well as bounding the table. */
+    uint32_t blocks = 0u, budget = WIN_FH4_ENTRY_LIMIT, type_budget = WIN_FH4_TYPE_READ_LIMIT;
     if (tries && (!win_fh4_unsigned(process, &tries, &blocks) || blocks > WIN_FH4_ENTRY_LIMIT)) return XXEMUL_STATUS_INVALID_IMAGE;
     for (uint32_t i = 0; i < blocks; ++i) {
         uint32_t low, high, catch_high, rva;
@@ -228,13 +232,20 @@ static xxemul_status win_fh4_dispatch(xxemul_windows *process, win_seh_frame *fr
         if (state->level < (int32_t)low || state->level > (int32_t)high) continue;
         uint64_t cursor = base + rva;
         if (!rva || !win_fh4_unsigned(process, &cursor, &count) || count > budget) return XXEMUL_STATUS_INVALID_IMAGE;
+        if (count) {
+            xxemul_status status;
+            if (win_seh_cxx_translate(process, frame, &status)) return status;
+        }
         budget -= count;
         for (uint32_t j = 0; j < count; ++j) {
             win_fh4_handler handler;
             uint32_t catchable[7] = {0};
             int typed;
             if (!win_fh4_handler_info(process, &function, base, &cursor, &handler)) return XXEMUL_STATUS_INVALID_IMAGE;
-            if (!win_seh_cxx64_match(process, frame, handler.fields, catchable, &typed)) continue;
+            if (!win_seh_cxx64_match(process, frame, handler.fields, catchable, &typed, &type_budget)) {
+                if (!type_budget) return XXEMUL_STATUS_INVALID_IMAGE;
+                continue;
+            }
             state->target_state = (int32_t)low;
             state->try_high = (int32_t)catch_high;
             state->catch_handler = base + handler.fields[3];
@@ -242,7 +253,6 @@ static xxemul_status win_fh4_dispatch(xxemul_windows *process, win_seh_frame *fr
             memcpy(state->continuations, handler.continuations, sizeof(state->continuations));
             if (typed && handler.has_object) {
                 xxemul_status status;
-                if (!catchable[5] || catchable[5] > WIN_MAX_IO) return XXEMUL_STATUS_INVALID_IMAGE;
                 if (win_seh_cxx64_build_object(process, frame, handler.fields[0], (int32_t)handler.fields[2], catchable, &status) ||
                     status != XXEMUL_STATUS_OK) return status;
             }
@@ -250,6 +260,6 @@ static xxemul_status win_fh4_dispatch(xxemul_windows *process, win_seh_frame *fr
         }
     }
     if (state->is_cxx && (function.flags & (WIN_FH4_CATCH | WIN_FH4_NOEXCEPT)) == WIN_FH4_NOEXCEPT)
-        return win_seh_terminate(process, 0xc0000409u);
+        return win_seh_cxx_terminate(process, frame);
     return win_seh_cxx_disposition(process, frame, 1u);
 }

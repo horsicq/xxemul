@@ -176,7 +176,7 @@ static int win_region_call(xxemul_windows *p,const char *name,const uint64_t *ar
          * follows the effective BOOL. Presentation remains headless. */
         win_put32(pos+off+16u,0x37u|((uint32_t)arg[2]?0u:8u));
         if(!win_write(p,frame->data,pos,width==8u?40u:28u)){
-            win_find_allocation(p,frame->data)->active=0;memset(frame,0,sizeof(*frame));p->window_pending=0;
+            win_allocation_release(p, win_find_allocation(p, frame->data));memset(frame,0,sizeof(*frame));p->window_pending=0;
             *status=XXEMUL_STATUS_ADDRESS_FAULT;return 1;
         }
         old=win_gui_at(p,window->window_region);

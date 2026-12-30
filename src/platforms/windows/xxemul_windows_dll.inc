@@ -136,9 +136,9 @@ static void win_dll_discard(xxemul_windows *process,size_t slot)
         else memset(process->emulator->region_data+(size_t)(module->base-process->image_base),0,(size_t)module->image_size);
     }
     allocation=win_find_allocation(process,module->allocation);
-    if(allocation)allocation->active=0u;
+    if(allocation)win_allocation_release(process,allocation);
     allocation=win_find_allocation(process,module->ldr_name);
-    if(allocation)allocation->active=0u;
+    if(allocation)win_allocation_release(process,allocation);
     module->ldr_name=0u;module->ldr_name_capacity=0u;
     module->live=0u;module->initialized=0u;module->initializing=0u;module->references=0u;
     ++process->module_lifecycle_generation;
@@ -375,7 +375,7 @@ invalid:process->last_error=193u;
 failed:
     if(win_trace_enabled())fprintf(stderr,"[xxemul native] load %s failed early error=%u (redirected/early: size=%ld)\n",name,(unsigned)process->last_error,length);
     if(mapped)xxemul_destroy(mapped);
-    if(allocation){win_allocation *block=win_find_allocation(process,allocation);if(block)block->active=0u;}
+    if(allocation){win_allocation *block=win_find_allocation(process,allocation);if(block)win_allocation_release(process,block);}
     if(mapping)win_sparse_release(process,win_sparse_find(process,mapping));
     free(raw);return 0u;
 module_failed:

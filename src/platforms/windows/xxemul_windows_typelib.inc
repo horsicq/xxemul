@@ -152,7 +152,7 @@ static HRESULT win_typelib_reflect_resource(xxemul_windows *process, HMODULE mod
      * never passed to the executable loader or registered on the host. */
     win_scratch *journal = win_scratch_at(process);
     if (journal) {
-        char directory[2048], path[2048];
+        char directory[WIN_HOST_PATH_CAPACITY], path[WIN_HOST_PATH_CAPACITY];
         if (!win_scratch_prepare(process) || !win_scratch_make_directory(journal->root, directory, sizeof(directory)))
             return TYPE_E_IOERROR;
         HRESULT status = TYPE_E_IOERROR;
@@ -212,7 +212,7 @@ static HRESULT win_typelib_reflect(xxemul_windows *process, const WCHAR *path, I
 
 static HRESULT win_typelib_load(xxemul_windows *process, const uint64_t *args, int extended)
 {
-    char guest[1024], path[2048];
+    char guest[1024], path[WIN_HOST_PATH_CAPACITY];
     WCHAR native_path[MAX_PATH];
     uint64_t output = args[extended ? 2u : 1u];
     if (!output || !win_store(process, output, win_word_size(process->emulator), 0u)) return E_INVALIDARG;

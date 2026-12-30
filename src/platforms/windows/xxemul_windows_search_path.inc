@@ -23,10 +23,15 @@ static uint32_t win_file_name_error(const char *path, int wildcard)
 
 static uint32_t win_query_file_attributes(xxemul_windows *process, const char *guest, uint8_t data[36], int extended)
 {
-    char host[2048];
+    char host[WIN_HOST_PATH_CAPACITY];
     const char *relative = NULL;
     struct xxemul_fat *image;
-    uint32_t error = win_file_name_error(guest, 0);
+    uint32_t error;
+    if (win_guest_device_call(process, guest, WIN_DEVICE_ATTRIBUTES, &error)) {
+        if (!error) win_put32(data, 0x20u); /* what Windows reports for a device name */
+        return error;
+    }
+    error = win_file_name_error(guest, 0);
     if (error) return error;
     if (win_module_file_at(process, guest, NULL, 0u)) {
         win_put32(data, 1u); /* Modeled system files are read-only. */
@@ -52,7 +57,9 @@ static uint32_t win_query_file_attributes(xxemul_windows *process, const char *g
         }
         return 0u;
     }
-    if (!win_guest_path(process, guest, host, sizeof(host))) return 5u;
+    if (!win_guest_path(process, guest, host, sizeof(host))) return process->path_error ? process->path_error : 5u;
+    error = win_file_delete_pending(process, host);
+    if (error) return error;
 #if defined(_WIN32)
     if (!extended) {
         DWORD flags = win_host_get_attributes(host);

@@ -1,6 +1,7 @@
 include_guard(GLOBAL)
 include(GNUInstallDirs)
 include("${CMAKE_CURRENT_LIST_DIR}/DebugScript.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/DelayLoad.cmake")
 
 function(cx_retro_frontends name backend)
     # The shared retro front end and this glue now live inside xxemul
@@ -139,6 +140,7 @@ function(cx_retro_frontends name backend)
         target_link_libraries(${target} PRIVATE ${name}_guest)
         if(WIN32)
             target_link_libraries(${target} PRIVATE shell32)
+            cx_delay_system_libraries(${target})
         elseif(UNIX)
             target_compile_definitions(${target} PRIVATE _POSIX_C_SOURCE=200809L)
         endif()

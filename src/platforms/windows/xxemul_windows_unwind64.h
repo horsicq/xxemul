@@ -31,6 +31,15 @@ xxemul_status xxemul_windows_unwind64_lookup_table(xxemul_windows_unwind64_read 
 xxemul_status xxemul_windows_unwind64_lookup_image(xxemul_windows_unwind64_read read, void *context, uint64_t image_base, uint64_t image_size, uint64_t control_pc,
                                                    xxemul_windows_runtime_function64 *function);
 
+typedef struct xxemul_windows_unwind64_image_cache {
+    uint64_t table, base, size;
+    uint32_t count;
+    uint8_t entries[16384];
+} xxemul_windows_unwind64_image_cache;
+
+xxemul_status xxemul_windows_unwind64_lookup_image_cached(xxemul_windows_unwind64_read read, void *context, uint64_t base, uint64_t size, uint64_t pc,
+                                                         xxemul_windows_runtime_function64 *function, xxemul_windows_unwind64_image_cache *cache);
+
 /* function==NULL or function->address==0 performs the Windows leaf unwind.
  * handler_type uses UNW_FLAG_EHANDLER=1 / UNW_FLAG_UHANDLER=2 (or zero).
  * Native GPR/XMM/context updates commit only after a complete successful
@@ -48,6 +57,7 @@ typedef struct xxemul_windows_unwind64_table {
 } xxemul_windows_unwind64_table;
 typedef struct xxemul_windows_unwind64_registry {
     xxemul_windows_unwind64_table tables[XXEMUL_WINDOWS_UNWIND64_MAX_TABLES];
+    size_t active_count;
 } xxemul_windows_unwind64_registry;
 
 xxemul_status xxemul_windows_unwind64_add_table(xxemul_windows_unwind64_read read, void *context, xxemul_windows_unwind64_registry *registry, uint64_t table,

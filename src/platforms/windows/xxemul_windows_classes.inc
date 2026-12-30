@@ -245,7 +245,7 @@ static int win_gui_class_call(xxemul_windows *process, const char *api,
         { win_allocation *allocation = win_find_allocation(process, value.strings); if (allocation) allocation->heap_owner = UINT64_MAX; }
         if (!win_write(process, value.strings, strings, sizeof(strings))) {
             win_allocation *allocation = win_find_allocation(process, value.strings);
-            if (allocation) allocation->active = 0u;
+            if (allocation) win_allocation_release(process, allocation);
             process->last_error = 998u; return 1;
         }
         if (value.class_extra) memset(process->emulator->region_data + (size_t)(value.strings + sizeof(strings) - process->emulator->region_address), 0, value.class_extra);
@@ -301,7 +301,7 @@ static int win_gui_class_call(xxemul_windows *process, const char *api,
             if (process->gui_objects[i].active && process->gui_objects[i].class_ordinal == c->atom) {
                 process->last_error = 1412u; return 1;
             }
-        { win_allocation *allocation = win_find_allocation(process, c->strings); if (allocation) allocation->active = 0u; }
+        { win_allocation *allocation = win_find_allocation(process, c->strings); if (allocation) win_allocation_release(process, allocation); }
         memset(c, 0, sizeof(*c)); *result = 1u; return 1;
     }
     return 0;

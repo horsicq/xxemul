@@ -42,7 +42,7 @@ static win_gui_object *win_gdi_surface(xxemul_windows *p,win_gui_object *dc,xxem
     if(old&&old->kind==WIN_GUI_BITMAP){
         int32_t cx=old->width<bitmap->width?old->width:bitmap->width,cy=old->height<bitmap->height?old->height:bitmap->height;
         for(int32_t y=0;y<cy;y++)for(int32_t x=0;x<cx;x++)win_gdi_pixel_store(p,bitmap,x,y,win_gdi_pixel(p,old,x,y));
-        win_allocation *allocation=win_find_allocation(p,old->resource);if(allocation)allocation->active=0;
+        win_allocation *allocation=win_find_allocation(p,old->resource);if(allocation)win_allocation_release(p, allocation);
         memset(old,0,sizeof(*old));
     }
     window->canvas=h;return bitmap;

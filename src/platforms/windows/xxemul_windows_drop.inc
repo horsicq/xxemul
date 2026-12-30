@@ -41,20 +41,20 @@ static uint64_t win_drop_build(xxemul_windows *process, int32_t x, int32_t y,
         !win_store(process, hdrop + 8u, 4u, (uint32_t)y) ||       /* pt.y */
         !win_store(process, hdrop + 12u, 4u, 0u) ||               /* fNC: client area */
         !win_store(process, hdrop + 16u, 4u, 1u)) {               /* fWide: UTF-16 */
-        if (block) block->active = 0u;
+        if (block) win_allocation_release(process, block);
         return 0u;
     }
     cursor = hdrop + 20u;
     for (i = 0u; i < count; ++i) {
         size_t units = win_path_to_utf16(paths[i], NULL, 0u) + 1u;
         if (!win_write_path(process, cursor, paths[i], units, 1)) {
-            if (block) block->active = 0u;
+            if (block) win_allocation_release(process, block);
             return 0u;
         }
         cursor += units * 2u;
     }
     if (!win_store(process, cursor, 2u, 0u)) { /* double-null terminator */
-        if (block) block->active = 0u;
+        if (block) win_allocation_release(process, block);
         return 0u;
     }
     return hdrop;
@@ -130,7 +130,7 @@ xxemul_status xxemul_windows_drop_event(xxemul_windows *process, int32_t x, int3
     if (!hdrop) return XXEMUL_STATUS_LIMIT_REACHED;
     if (!win_window_post(display, handle, 0x0233u /* WM_DROPFILES */, hdrop, 0u)) {
         win_allocation *block = win_find_allocation(display, hdrop);
-        if (block) block->active = 0u;
+        if (block) win_allocation_release(process, block);
         return XXEMUL_STATUS_LIMIT_REACHED;
     }
     (void)win_child_resume_input(process, display);

@@ -54,7 +54,7 @@ static int win_onexit_valid(const win_onexit_table *table, uint8_t width)
 static void win_onexit_free(xxemul_windows *process, uint64_t address)
 {
     win_allocation *entry = win_find_allocation(process, address);
-    if (entry && !entry->virtual_memory) entry->active = 0u;
+    if (entry && !entry->virtual_memory) win_allocation_release(process, entry);
 }
 
 static xxemul_status win_onexit_register(xxemul_windows *process, uint64_t address, uint64_t target, uint64_t *result)
@@ -106,7 +106,8 @@ static xxemul_status win_onexit_initialize(xxemul_windows *process, uint64_t add
     return XXEMUL_STATUS_OK;
 }
 
-static xxemul_status win_onexit_pop(xxemul_windows *process, uint64_t address, uint64_t *target, uint64_t *result)
+static xxemul_status win_onexit_next(xxemul_windows *process, uint64_t address, win_onexit_cursor *cursor,
+                                    uint64_t *target, uint64_t *result)
 {
     const uint8_t width = win_word_size(process->emulator);
     const uint64_t sentinel = width == 8u ? UINT64_MAX : UINT32_MAX;
@@ -118,12 +119,17 @@ static xxemul_status win_onexit_pop(xxemul_windows *process, uint64_t address, u
     if (!table.first || table.first == sentinel) return XXEMUL_STATUS_OK;
     if (!win_onexit_valid(&table, width)) return XXEMUL_STATUS_ADDRESS_FAULT;
 
-    /* Update the registry before calling back. Registrations made by the
-     * callback then join the top of the same stack. */
-    while (table.last > table.first) {
-        table.last -= width;
-        if (!win_load(process, table.last, width, target)) return XXEMUL_STATUS_ADDRESS_FAULT;
-        if (*target) return win_onexit_store(process, address, &table) ? XXEMUL_STATUS_OK : XXEMUL_STATUS_ADDRESS_FAULT;
+    /* A callback may leave through SEH or longjmp. Mark its slot before
+     * calling it and keep the table bounds available for the next walk. */
+    if (cursor->first != table.first || cursor->last != table.last) {
+        cursor->first = table.first;
+        cursor->last = table.last;
+        cursor->next = table.last;
+    }
+    while (cursor->next > table.first) {
+        cursor->next -= width;
+        if (!win_load(process, cursor->next, width, target)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        if (*target) return win_store(process, cursor->next, width, 0u) ? XXEMUL_STATUS_OK : XXEMUL_STATUS_ADDRESS_FAULT;
     }
     if (!win_onexit_store(process, address, &(win_onexit_table){0})) return XXEMUL_STATUS_ADDRESS_FAULT;
     win_onexit_free(process, table.first);
@@ -171,7 +177,7 @@ static xxemul_status win_onexit_x86_continue(xxemul_windows *process, win_onexit
     const uint64_t ip = e->x86.ip;
     const uint8_t width = win_word_size(e);
     uint64_t target, result;
-    xxemul_status status = win_onexit_pop(process, frame->table, &target, &result);
+    xxemul_status status = win_onexit_next(process, frame->table, &frame->cursor, &target, &result);
     if (status != XXEMUL_STATUS_OK) return status;
     if (target) {
         if (!win_store(process, frame->callback_sp, width, process->runtime_base + WIN_ONEXIT_RETURN_OFFSET))
@@ -196,6 +202,30 @@ static xxemul_status win_onexit_x86_continue(xxemul_windows *process, win_onexit
         info->size = 1u;
     }
     return status;
+}
+
+static int win_onexit_x64_unwind(const xxemul_windows *process, xxemul_x86_state *state)
+{
+    const win_thread_context *thread = &process->threads[process->thread_current];
+    for (size_t i = thread->onexit_depth; i; --i) {
+        const win_onexit_frame *frame = &thread->onexit_frames[i - 1u];
+        if (state->gpr[XXEMUL_X86_RSP] != frame->callback_sp + 8u) continue;
+        /* The callback's unwind recovered the registers. Only the return slot
+         * and the stack pointer of the emulated CRT call are missing. */
+        state->ip = frame->return_ip;
+        state->gpr[XXEMUL_X86_RSP] = frame->call_sp + 8u;
+        return 1;
+    }
+    return 0;
+}
+
+static void win_onexit_x86_abandon(xxemul_windows *process, uint64_t sp)
+{
+    win_thread_context *thread = &process->threads[process->thread_current];
+    /* A search can continue execution inside the callback. Retire the frames
+     * only when a restored context has actually left them. */
+    while (thread->onexit_depth && sp >= thread->onexit_frames[thread->onexit_depth - 1u].call_sp)
+        --thread->onexit_depth;
 }
 
 static int win_onexit_x86_api(xxemul_windows *process, const char *name, uint64_t argument, uint64_t return_ip,
@@ -229,7 +259,7 @@ static int win_onexit_x86_step(xxemul_windows *process, uint64_t ip, xxemul_step
     win_thread_context *thread = &process->threads[process->thread_current];
     const uint64_t sp = process->emulator->x86.gpr[XXEMUL_X86_RSP];
     if (ip != process->runtime_base + WIN_ONEXIT_RETURN_OFFSET) {
-        while (thread->onexit_depth && sp >= thread->onexit_frames[thread->onexit_depth - 1u].call_sp) --thread->onexit_depth;
+        win_onexit_x86_abandon(process, sp);
         return 0;
     }
     *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;

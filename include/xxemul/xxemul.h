@@ -106,6 +106,8 @@ typedef uint32_t xxemul_status;
  * are enabled. The instruction pointer is already past the instruction. */
 #define XXEMUL_STATUS_BREAKPOINT UINT32_C(12)
 #define XXEMUL_STATUS_UNSUPPORTED_SEGMENTED_IMAGE UINT32_C(13)
+#define XXEMUL_STATUS_ALREADY_EXISTS UINT32_C(14)
+#define XXEMUL_STATUS_INVALID_PATH_ENCODING UINT32_C(15)
 
 #define XXEMUL_DISPLAY_WIDTH 640u
 #define XXEMUL_DISPLAY_HEIGHT 480u
@@ -749,7 +751,11 @@ XXEMUL_API xxemul_status xxemul_set_windows_api_set_compatibility(xxemul *emulat
  * defaults (256 MiB, 16384 files and 65536 operations). parent_directory is
  * an optional existing host directory outside every mounted guest root.
  * Paths passed to or reported by the scratch API are UTF-8 on Windows
- * hosts and native byte paths on other hosts. */
+ * hosts and native byte paths on other hosts. On Windows, enable returns
+ * XXEMUL_STATUS_INVALID_PATH_ENCODING if a source name has invalid UTF-16.
+ * Call xxemul_destroy or xxemul_windows_scratch_discard to remove the private
+ * directory if it was not committed. On Windows, enabling with the same
+ * parent also reclaims marked scratch directories of dead host processes. */
 typedef struct xxemul_windows_scratch_config {
     const char *parent_directory;
     uint64_t max_bytes;
@@ -769,7 +775,13 @@ typedef enum xxemul_windows_scratch_operation {
 
 /* Paths and operation names are borrowed for the duration of the callback.
  * A missing original/new file has exists=0 and an all-zero digest. metadata
- * contains the portable host mode bits or Windows file attributes. */
+ * contains the portable host mode bits or Windows file attributes. Digests
+ * are computed on demand. A new digest is available for the latest entry
+ * at a path when its file can still be read from the snapshot.
+ * It is the digest of the entry's own file, also after a directory above
+ * it was renamed; it stays zero when another file took the entry's path and
+ * the entry's file cannot be followed.
+ * Earlier versions retain their sizes and metadata. */
 typedef struct xxemul_windows_scratch_entry {
     const char *path;          /* Drive-qualified, for example C:/payload.bin. */
     const char *related_path;  /* Rename destination/source when applicable. */
@@ -784,7 +796,8 @@ typedef int (*xxemul_windows_scratch_visitor)(void *user, const xxemul_windows_s
 XXEMUL_API xxemul_status xxemul_windows_scratch_enable(xxemul *emulator, const xxemul_windows_scratch_config *config);
 XXEMUL_API xxemul_status xxemul_windows_scratch_visit(xxemul *emulator, xxemul_windows_scratch_visitor visitor, void *user);
 /* Commit publishes a complete drive-directory snapshot (C/, D/, ...) beneath
- * a fresh destination outside the mounted roots. */
+ * a fresh destination outside the mounted roots. If the destination already
+ * exists, commit returns XXEMUL_STATUS_ALREADY_EXISTS. */
 XXEMUL_API xxemul_status xxemul_windows_scratch_commit(xxemul *emulator, const char *destination);
 XXEMUL_API xxemul_status xxemul_windows_scratch_discard(xxemul *emulator);
 

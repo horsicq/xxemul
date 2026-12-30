@@ -44,7 +44,7 @@ static uint32_t win_rpc_guest_copy_dispatch_arguments(xxemul_windows *process, u
     if (!win_write(process, copy, header, header_size) || (count && !win_write(process, copy_values, values, value_bytes)) ||
         (named && !win_write(process, copy_names, names, name_bytes))) {
         win_allocation *entry = win_find_allocation(process, copy);
-        if (entry) entry->active = 0u;
+        if (entry) win_allocation_release(process, entry);
         return 0x80004003u;
     }
     *allocation = copy;

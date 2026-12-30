@@ -1,4 +1,28 @@
 # Reusable managed-runtime tests for the library and its standalone frontend.
+function(xxemul_dotnet_fixture_matrix _fixture _assemblies)
+    set(_outputs "")
+    file(TO_NATIVE_PATH "${_managed_root}/tests/dotnet/${_fixture}.cs" _source)
+    foreach(_platform IN ITEMS x86 x64 anycpu)
+        foreach(_optimization IN ITEMS + -)
+            set(_assembly "${CMAKE_CURRENT_BINARY_DIR}/dotnet-fixtures/${_fixture}-${_platform}${_optimization}.exe")
+            list(APPEND _outputs "${_assembly}")
+            file(TO_NATIVE_PATH "${_assembly}" _output)
+            if(_compiler_name MATCHES "^mcs(\\.exe)?$")
+                set(_options -nologo -target:exe "-optimize${_optimization}" -debug-
+                    "-platform:${_platform}" "-out:${_output}")
+            else()
+                set(_options /nologo /target:exe "/optimize${_optimization}" /debug-
+                    "/platform:${_platform}" "/out:${_output}")
+            endif()
+            add_custom_command(OUTPUT "${_assembly}"
+                COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/dotnet-fixtures"
+                COMMAND ${CMAKE_COMMAND} -E env --unset=LIB "${XXEMUL_DOTNET_CSC}" ${_options} ${ARGN} "${_source}"
+                DEPENDS "${_managed_root}/tests/dotnet/${_fixture}.cs" VERBATIM)
+        endforeach()
+    endforeach()
+    set(${_assemblies} "${_outputs}" PARENT_SCOPE)
+endfunction()
+
 function(xxemul_add_dotnet_tests)
     if(TARGET xxemul_dotnet_loader_service_tests)
         return()
@@ -54,6 +78,41 @@ function(xxemul_add_dotnet_tests)
     add_executable(xxemul_dotnet_pinvoke_host_tests "${_managed_root}/tests/test_dotnet_pinvoke_host.c")
     target_link_libraries(xxemul_dotnet_pinvoke_host_tests PRIVATE xxemul::xxemul)
     find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(WIN32 AND Python3_Interpreter_FOUND AND EXISTS "${_managed_root}/../review/everyday/run.py")
+        find_program(XXEMUL_DOTNET_ROSLYN NAMES csc.exe
+            HINTS "${CMAKE_VS_INSTALLATION_PATH}/MSBuild/Current/Bin/Roslyn"
+                  "$ENV{ProgramFiles}/Microsoft Visual Studio/2022/Community/MSBuild/Current/Bin/Roslyn"
+            NO_DEFAULT_PATH DOC "Roslyn C# compiler for CLR comparisons of the everyday programs")
+        if(XXEMUL_DOTNET_ROSLYN)
+            get_filename_component(_everyday_roslyn "${XXEMUL_DOTNET_ROSLYN}" DIRECTORY)
+            add_executable(xxemul_dotnet_everyday_program_tests "${_managed_root}/tests/test_dotnet_everyday_programs.c")
+            target_link_libraries(xxemul_dotnet_everyday_program_tests PRIVATE xxemul::xxemul)
+            add_test(NAME xxemul_dotnet_everyday_programs
+                COMMAND "${Python3_EXECUTABLE}" -B "${_managed_root}/../review/everyday/run.py"
+                    $<TARGET_FILE:xxemul_dotnet_everyday_program_tests>
+                    --roslyn "${_everyday_roslyn}" --build-dir "${CMAKE_CURRENT_BINARY_DIR}/everyday-programs"
+                    --variant x86-opt --variant x64-debug --check-small-heap
+                    --regression "${_managed_root}/tests/dotnet/FrameReuseCases.cs"
+                    --regression "${_managed_root}/tests/dotnet/LinqIteratorCases.cs"
+                    --regression "${_managed_root}/tests/dotnet/OrderedCollectionCases.cs"
+                    --regression "${_managed_root}/tests/dotnet/ScalarLibraryCases.cs"
+                    --regression "${_managed_root}/tests/dotnet/LibraryRuntimeCases.cs")
+            set_tests_properties(xxemul_dotnet_everyday_programs PROPERTIES TIMEOUT 60 PROCESSORS 2)
+            if(EXISTS "${_managed_root}/../review/round3/run.py")
+                add_test(NAME xxemul_dotnet_framework_round3
+                    COMMAND "${Python3_EXECUTABLE}" -B "${_managed_root}/../review/round3/run.py"
+                        $<TARGET_FILE:xxemul_dotnet_everyday_program_tests>
+                        "${_managed_root}/tests/dotnet/FrameworkExceptionMessages.cs"
+                        "${_managed_root}/tests/dotnet/FrameworkFormattingCases.cs"
+                        "${_managed_root}/tests/dotnet/FrameworkServicesCases.cs"
+                        --framework "$ENV{WINDIR}/Microsoft.NET/Framework/v4.0.30319/csc.exe"
+                        --roslyn "${XXEMUL_DOTNET_ROSLYN}"
+                        --build-dir "${CMAKE_CURRENT_BINARY_DIR}/framework-round3"
+                        --report "${CMAKE_CURRENT_BINARY_DIR}/framework-round3/results.json" --all-heaps)
+                set_tests_properties(xxemul_dotnet_framework_round3 PROPERTIES TIMEOUT 120)
+            endif()
+        endif()
+    endif()
     if(Python3_Interpreter_FOUND)
         add_test(NAME xxemul_dotnet_pinvoke_host
             COMMAND "${Python3_EXECUTABLE}" -B "${_managed_root}/tests/run_dotnet_pinvoke_host_tests.py"
@@ -146,6 +205,162 @@ function(xxemul_add_dotnet_tests)
         target_link_libraries(xxemul_dotnet_formatting_tests PRIVATE xxemul::xxemul xxfclib::xxfclib)
         add_dependencies(xxemul_dotnet_formatting_tests xxemul_dotnet_formatting_fixture)
         add_test(NAME xxemul_dotnet_formatting COMMAND xxemul_dotnet_formatting_tests ${_formatting_assemblies})
+
+        set(_generic_assemblies "")
+        file(TO_NATIVE_PATH "${_managed_root}/tests/dotnet/GenericCases.cs" _generic_source)
+        foreach(_platform IN ITEMS x86 x64 anycpu)
+            foreach(_optimization IN ITEMS + -)
+                set(_generic_assembly "${CMAKE_CURRENT_BINARY_DIR}/dotnet-fixtures/GenericCases-${_platform}${_optimization}.exe")
+                list(APPEND _generic_assemblies "${_generic_assembly}")
+                file(TO_NATIVE_PATH "${_generic_assembly}" _generic_native)
+                if(_compiler_name MATCHES "^mcs(\\.exe)?$")
+                    set(_generic_options -nologo -target:exe "-optimize${_optimization}" -debug-
+                        "-platform:${_platform}" "-out:${_generic_native}")
+                else()
+                    set(_generic_options /nologo /target:exe "/optimize${_optimization}" /debug-
+                        "/platform:${_platform}" "/out:${_generic_native}")
+                endif()
+                add_custom_command(OUTPUT "${_generic_assembly}"
+                    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/dotnet-fixtures"
+                    COMMAND ${CMAKE_COMMAND} -E env --unset=LIB "${XXEMUL_DOTNET_CSC}" ${_generic_options} "${_generic_source}"
+                    DEPENDS "${_managed_root}/tests/dotnet/GenericCases.cs" VERBATIM)
+            endforeach()
+        endforeach()
+        add_custom_target(xxemul_dotnet_generic_fixture DEPENDS ${_generic_assemblies})
+        add_executable(xxemul_dotnet_generic_tests "${_managed_root}/tests/test_dotnet_generic.c")
+        target_link_libraries(xxemul_dotnet_generic_tests PRIVATE xxemul::xxemul xxfclib::xxfclib)
+        add_dependencies(xxemul_dotnet_generic_tests xxemul_dotnet_generic_fixture)
+        add_test(NAME xxemul_dotnet_generic COMMAND xxemul_dotnet_generic_tests ${_generic_assemblies})
+
+        xxemul_dotnet_fixture_matrix(EverydayCases _everyday_assemblies)
+        xxemul_dotnet_fixture_matrix(UtilityCases _utility_assemblies)
+        add_custom_target(xxemul_dotnet_everyday_fixtures DEPENDS ${_everyday_assemblies} ${_utility_assemblies})
+        add_executable(xxemul_dotnet_everyday_tests "${_managed_root}/tests/test_dotnet_everyday.c")
+        target_include_directories(xxemul_dotnet_everyday_tests PRIVATE "${_managed_root}/src")
+        target_link_libraries(xxemul_dotnet_everyday_tests PRIVATE xxemul::xxemul xxfclib::xxfclib)
+        if(BUILD_SHARED_LIBS)
+            target_compile_definitions(xxemul_dotnet_everyday_tests PRIVATE XXEMUL_TEST_NO_INPUT_CALLBACK)
+        endif()
+        add_dependencies(xxemul_dotnet_everyday_tests xxemul_dotnet_everyday_fixtures)
+        add_test(NAME xxemul_dotnet_everyday COMMAND xxemul_dotnet_everyday_tests everyday ${_everyday_assemblies})
+        add_test(NAME xxemul_dotnet_utilities COMMAND xxemul_dotnet_everyday_tests utility ${_utility_assemblies})
+
+        set(_tuple_probe "${CMAKE_CURRENT_BINARY_DIR}/dotnet-fixtures/ValueTupleProbe.cs")
+        file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/dotnet-fixtures")
+        file(WRITE "${_tuple_probe}" "class ValueTupleProbe { public System.ValueTuple<int, int> Pair; }\n")
+        file(TO_NATIVE_PATH "${_tuple_probe}" _tuple_probe_source)
+        file(TO_NATIVE_PATH "${CMAKE_CURRENT_BINARY_DIR}/dotnet-fixtures/ValueTupleProbe.dll" _tuple_probe_dll)
+        if(_compiler_name MATCHES "^mcs(\\.exe)?$")
+            set(_tuple_probe_options -nologo -target:library "-out:${_tuple_probe_dll}")
+            set(_tuple_define "-define:XXEMUL_VALUE_TUPLE")
+        else()
+            set(_tuple_probe_options /nologo /target:library "/out:${_tuple_probe_dll}")
+            set(_tuple_define "/define:XXEMUL_VALUE_TUPLE")
+        endif()
+        execute_process(COMMAND ${CMAKE_COMMAND} -E env --unset=LIB "${XXEMUL_DOTNET_CSC}" ${_tuple_probe_options} "${_tuple_probe_source}"
+            RESULT_VARIABLE _tuple_probe_status OUTPUT_QUIET ERROR_QUIET TIMEOUT 30)
+        set(_tuple_mode value-tuples)
+        if(NOT _tuple_probe_status STREQUAL "0")
+            set(_tuple_define "")
+            set(_tuple_mode tuples)
+        endif()
+        xxemul_dotnet_fixture_matrix(LinqCases _linq_assemblies ${_tuple_define})
+        add_custom_target(xxemul_dotnet_linq_fixtures DEPENDS ${_linq_assemblies})
+        add_executable(xxemul_dotnet_linq_tests "${_managed_root}/tests/test_dotnet_linq.c")
+        target_link_libraries(xxemul_dotnet_linq_tests PRIVATE xxemul::xxemul xxfclib::xxfclib)
+        add_dependencies(xxemul_dotnet_linq_tests xxemul_dotnet_linq_fixtures)
+        add_test(NAME xxemul_dotnet_linq COMMAND xxemul_dotnet_linq_tests ${_tuple_mode} ${_linq_assemblies})
+
+        set(_language_probe "${CMAKE_CURRENT_BINARY_DIR}/dotnet-fixtures/ModernLanguageProbe.cs")
+        file(WRITE "${_language_probe}" "class ModernLanguageProbe { public static int Run() { static int Local() { return 1; } return Local(); } }\n")
+        file(TO_NATIVE_PATH "${_language_probe}" _language_probe_source)
+        file(TO_NATIVE_PATH "${CMAKE_CURRENT_BINARY_DIR}/dotnet-fixtures/ModernLanguageProbe.dll" _language_probe_dll)
+        if(_compiler_name MATCHES "^mcs(\\.exe)?$")
+            set(_language_probe_options -nologo -target:library "-out:${_language_probe_dll}")
+            set(_language_define "-define:XXEMUL_MODERN_CSHARP")
+        else()
+            set(_language_probe_options /nologo /target:library "/out:${_language_probe_dll}")
+            set(_language_define "/define:XXEMUL_MODERN_CSHARP")
+        endif()
+        execute_process(COMMAND ${CMAKE_COMMAND} -E env --unset=LIB "${XXEMUL_DOTNET_CSC}" ${_language_probe_options} "${_language_probe_source}"
+            RESULT_VARIABLE _language_probe_status OUTPUT_QUIET ERROR_QUIET TIMEOUT 30)
+        set(_language_mode modern)
+        if(NOT _language_probe_status STREQUAL "0")
+            set(_language_define "")
+            set(_language_mode legacy)
+        endif()
+        xxemul_dotnet_fixture_matrix(LoweringCases _lowering_assemblies ${_language_define})
+        add_custom_target(xxemul_dotnet_lowering_fixtures DEPENDS ${_lowering_assemblies})
+        add_executable(xxemul_dotnet_lowering_tests "${_managed_root}/tests/test_dotnet_lowering.c")
+        target_link_libraries(xxemul_dotnet_lowering_tests PRIVATE xxemul::xxemul xxfclib::xxfclib)
+        add_dependencies(xxemul_dotnet_lowering_tests xxemul_dotnet_lowering_fixtures)
+        add_test(NAME xxemul_dotnet_lowering COMMAND xxemul_dotnet_lowering_tests ${_language_mode} ${_lowering_assemblies})
+
+        xxemul_dotnet_fixture_matrix(DecimalCases _decimal_assemblies)
+        add_custom_target(xxemul_dotnet_decimal_fixtures DEPENDS ${_decimal_assemblies})
+        add_executable(xxemul_dotnet_decimal_tests "${_managed_root}/tests/test_dotnet_decimal.c")
+        target_link_libraries(xxemul_dotnet_decimal_tests PRIVATE xxemul::xxemul xxfclib::xxfclib)
+        add_dependencies(xxemul_dotnet_decimal_tests xxemul_dotnet_decimal_fixtures)
+        add_test(NAME xxemul_dotnet_decimal COMMAND xxemul_dotnet_decimal_tests ${_decimal_assemblies})
+
+        xxemul_dotnet_fixture_matrix(CollectorCases _collector_assemblies)
+        add_custom_target(xxemul_dotnet_collector_fixtures DEPENDS ${_collector_assemblies})
+        add_executable(xxemul_dotnet_collector_tests "${_managed_root}/tests/test_dotnet_collector.c")
+        target_link_libraries(xxemul_dotnet_collector_tests PRIVATE xxemul::xxemul xxfclib::xxfclib)
+        add_dependencies(xxemul_dotnet_collector_tests xxemul_dotnet_collector_fixtures)
+        add_test(NAME xxemul_dotnet_collector COMMAND xxemul_dotnet_collector_tests ${_collector_assemblies})
+
+        # Self-checking fixtures: guest code that changes native state from inside a native service.
+        add_executable(xxemul_dotnet_native_safety_tests "${_managed_root}/tests/test_dotnet_native_safety.c")
+        target_link_libraries(xxemul_dotnet_native_safety_tests PRIVATE xxemul::xxemul xxfclib::xxfclib)
+        foreach(_safety_fixture IN ITEMS NativeSafetyCases InterfaceStoreCases CallbackCollectCases
+                EverydayParityCases Framework45Cases ManyCollectionsCases)
+            xxemul_dotnet_fixture_matrix(${_safety_fixture} _safety_assemblies)
+            add_custom_target(xxemul_dotnet_${_safety_fixture}_fixtures DEPENDS ${_safety_assemblies})
+            add_dependencies(xxemul_dotnet_native_safety_tests xxemul_dotnet_${_safety_fixture}_fixtures)
+            set(_safety_options "")
+            if(_safety_fixture STREQUAL "CallbackCollectCases")
+                # Its callbacks make many times this much garbage.
+                set(_safety_options --heap=6000000)
+            endif()
+            add_test(NAME xxemul_dotnet_${_safety_fixture} COMMAND xxemul_dotnet_native_safety_tests ${_safety_options} ${_safety_assemblies})
+            set_tests_properties(xxemul_dotnet_${_safety_fixture} PROPERTIES TIMEOUT 120)
+        endforeach()
+        # A walk over all live collections on every call makes this one take minutes.
+        set_tests_properties(xxemul_dotnet_ManyCollectionsCases PROPERTIES TIMEOUT 60)
+        add_test(NAME xxemul_dotnet_linq_nesting_stop COMMAND xxemul_dotnet_native_safety_tests --stop
+            "${CMAKE_CURRENT_BINARY_DIR}/dotnet-fixtures/NativeSafetyCases-anycpu+.exe")
+        # Collect after every allocation, also inside the callbacks of native services.
+        add_test(NAME xxemul_dotnet_collect_stress COMMAND xxemul_dotnet_native_safety_tests --stress
+            "${CMAKE_CURRENT_BINARY_DIR}/dotnet-fixtures/NativeSafetyCases-anycpu+.exe"
+            "${CMAKE_CURRENT_BINARY_DIR}/dotnet-fixtures/EverydayParityCases-anycpu+.exe" --arg=150
+            "${CMAKE_CURRENT_BINARY_DIR}/dotnet-fixtures/CallbackCollectCases-anycpu+.exe")
+        set_tests_properties(xxemul_dotnet_collect_stress PROPERTIES TIMEOUT 300)
+
+        xxemul_dotnet_fixture_matrix(CollectionLoad _collection_load_assemblies)
+        set(_collection_load "${CMAKE_CURRENT_BINARY_DIR}/dotnet-fixtures/CollectionLoad-anycpu+.exe")
+        add_custom_target(xxemul_dotnet_collection_load_fixture DEPENDS "${_collection_load}")
+        add_executable(xxemul_dotnet_collection_load_tests "${_managed_root}/tests/test_dotnet_collection_load.c")
+        target_link_libraries(xxemul_dotnet_collection_load_tests PRIVATE xxemul::xxemul xxfclib::xxfclib)
+        add_dependencies(xxemul_dotnet_collection_load_tests xxemul_dotnet_collection_load_fixture)
+        add_test(NAME xxemul_dotnet_collection_load COMMAND xxemul_dotnet_collection_load_tests "${_collection_load}")
+        set_tests_properties(xxemul_dotnet_collection_load PROPERTIES TIMEOUT 120)
+
+        xxemul_dotnet_fixture_matrix(GenericMetadataCases _generic_metadata_assemblies)
+        set(_generic_metadata "${CMAKE_CURRENT_BINARY_DIR}/dotnet-fixtures/GenericMetadataCases-anycpu+.exe")
+        add_custom_target(xxemul_dotnet_generic_metadata_fixture DEPENDS "${_generic_metadata}")
+        add_executable(xxemul_dotnet_generic_metadata_tests "${_managed_root}/tests/test_dotnet_generic_metadata.c")
+        target_link_libraries(xxemul_dotnet_generic_metadata_tests PRIVATE xxemul::xxemul xxfclib::xxfclib)
+        add_dependencies(xxemul_dotnet_generic_metadata_tests xxemul_dotnet_generic_metadata_fixture)
+        add_test(NAME xxemul_dotnet_generic_metadata COMMAND xxemul_dotnet_generic_metadata_tests "${_generic_metadata}")
+        set_tests_properties(xxemul_dotnet_generic_metadata PROPERTIES TIMEOUT 60)
+
+        xxemul_dotnet_fixture_matrix(LibraryGapCases _library_gap_assemblies)
+        add_custom_target(xxemul_dotnet_library_gap_fixtures DEPENDS ${_library_gap_assemblies})
+        add_executable(xxemul_dotnet_library_gap_tests "${_managed_root}/tests/test_dotnet_library_gaps.c")
+        target_link_libraries(xxemul_dotnet_library_gap_tests PRIVATE xxemul::xxemul xxfclib::xxfclib)
+        add_dependencies(xxemul_dotnet_library_gap_tests xxemul_dotnet_library_gap_fixtures)
+        add_test(NAME xxemul_dotnet_library_gaps COMMAND xxemul_dotnet_library_gap_tests ${_library_gap_assemblies})
 
         set(_round_three_assemblies "")
         file(TO_NATIVE_PATH "${_managed_root}/tests/dotnet/RoundThree.cs" _round_three_source)

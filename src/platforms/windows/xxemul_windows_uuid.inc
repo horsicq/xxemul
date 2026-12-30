@@ -134,7 +134,7 @@ static uint64_t win_ole_task_alloc(xxemul_windows *process, uint64_t size)
 static void win_ole_task_free(xxemul_windows *process, uint64_t address)
 {
     win_allocation *entry = win_find_allocation(process, address);
-    if (entry && entry->heap_owner == WIN_OLE_TASK_MEM_OWNER) entry->active = 0u;
+    if (entry && entry->heap_owner == WIN_OLE_TASK_MEM_OWNER) win_allocation_release(process, entry);
 }
 
 static xxemul_status win_ole_guid_allocated(xxemul_windows *process, const uint64_t *args, uint64_t *result)
@@ -227,7 +227,7 @@ static xxemul_status win_uuid_string(xxemul_windows *process, uint64_t address, 
     }
     win_allocation *entry = win_find_allocation(process, string);
     if (!win_write_wide(process, string, text, sizeof(text)) || !win_store(process, output, win_word_size(process->emulator), string)) {
-        entry->active = 0u;
+        win_allocation_release(process, entry);
         return XXEMUL_STATUS_ADDRESS_FAULT;
     }
     entry->heap_owner = WIN_RPC_STRING_OWNER;
@@ -250,7 +250,7 @@ static xxemul_status win_rpc_string_free(xxemul_windows *process, uint64_t outpu
         return XXEMUL_STATUS_OK;
     }
     if (!win_store(process, output, width, 0u)) return XXEMUL_STATUS_ADDRESS_FAULT;
-    entry->active = 0u;
+    win_allocation_release(process, entry);
     return XXEMUL_STATUS_OK;
 }
 

@@ -42,7 +42,7 @@ static int win_picker_root(const char *path)
 
 static int win_picker_collect(xxemul_windows *p, const char *directory, const char *pattern, win_find_state *state)
 {
-    char guest[1024], host[2048];
+    char guest[1024], host[WIN_HOST_PATH_CAPACITY];
     const char *relative = NULL;
     if (!win_copy(guest, sizeof(guest), directory)) return 0;
     for (char *at = guest; *at; ++at)

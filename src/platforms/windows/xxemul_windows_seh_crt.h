@@ -14,7 +14,7 @@ typedef struct win_seh_crt_state {
     int32_t cookie_offsets[4];
     int32_t level, terminal, goal, selected_level, selected_parent, filter_result;
     unsigned action, resume_action, check_index, visited;
-    uint8_t active, version4, cookie_bad, transferring;
+    uint8_t active, version4, cookie_bad, transferring, local_call;
 } win_seh_crt_state;
 
 #define WIN_SEH_CALL_CRT_COOKIE 16u

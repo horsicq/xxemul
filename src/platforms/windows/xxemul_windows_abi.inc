@@ -34,7 +34,7 @@ static uint8_t win_import_argument_count(const char *name)
         {"CreateErrorInfo", 1u}, /* oleaut32.dll */
         {"CoMarshalInterThreadInterfaceInStream", 3u}, /* ole32.dll */
         {"CoGetInterfaceAndReleaseStream", 3u}, /* ole32.dll */
-        {"EnumSystemLocalesW", 2u}, /* kernel32.dll */
+        {"EnumSystemLocalesA", 2u}, {"EnumSystemLocalesW", 2u}, /* kernel32.dll */
         {"VariantCopyInd", 2u}, /* oleaut32.dll */
         {"SafeArrayDestroy", 1u}, /* oleaut32.dll */
         {"SafeArrayGetDim", 1u}, /* oleaut32.dll */
