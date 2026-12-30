@@ -26,8 +26,9 @@ typedef struct xxemul_darwin xxemul_darwin;
  * setlocale supports querying or selecting C/POSIX (including an empty
  * name with the empty guest environment), with ASCII case conversion.
  * Other locale names return NULL without changing the host process locale.
- * Exceptions, arbitrary dylibs, threads and general locale behavior remain
- * unsupported.
+ * The main image can use Mach-O thread-local variables. Joinable pthreads
+ * run as time-sliced guest contexts sharing this address space. Exceptions,
+ * arbitrary dylibs and general locale behavior remain unsupported.
  * Unknown functions and exception entry points bind named failure thunks.
  * On macOS, selected libarchive imports use bounded native in-memory TAR
  * services. Their file operations remain confined and callbacks execute in
@@ -46,6 +47,8 @@ xxemul_status xxemul_darwin_kernel_entry(xxemul_darwin *process, const void *ima
 xxemul_status xxemul_macho_bind_restored(xxemul *emulator, uint64_t header_address, uint64_t *main_address);
 void xxemul_darwin_destroy(xxemul_darwin *process);
 xxemul_status xxemul_darwin_resolve_import(xxemul_darwin *process, const char *name, uint64_t *address);
+/* Register main-image TLS sections only after their pointers have been bound. */
+xxemul_status xxemul_darwin_tls_section(xxemul_darwin *process, unsigned kind, uint64_t address, uint64_t size, unsigned align);
 /* A function to run before main, in the order of the calls; 0 when it is not in the program or there are too many. */
 int xxemul_darwin_add_initializer(xxemul_darwin *process, uint64_t address);
 xxemul_status xxemul_darwin_start(xxemul_darwin *process, const char *path, const char *workdir, int argc, const char *const *argv);

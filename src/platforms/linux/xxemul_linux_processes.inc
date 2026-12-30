@@ -144,7 +144,10 @@ static uint64_t tux_by_descriptor(xxemul_linux_process *process, int fd, tux_fil
     found->device = file->discard == 1 ? 0x103u : file->discard == 2 ? 0x105u : file->discard ? 0x109u : 0u;
     if (file->dirty && file->modified) found->modified = file->modified;
     else if (file->host_path[0] && !file->image_backed) (void)xxemul_host_file_modified(file->host_path, &found->modified, 0);
-    found->inode = file->host_path[0] ? freebsd_inode(file->host_path) : 8u + (uint64_t)process->fd_table[fd];
+    found->inode = file->host_path[0] ? bsd_file_inode(process, file->host_path) :
+                   file->inode_hash ? file->inode_hash : 8u + (uint64_t)process->fd_table[fd];
+    if (file->host_path[0]) found->mode = tux_mode(process, file->host_path, found->mode);
+    else if (file->detached_mode) found->mode = (found->mode & 0170000u) | (file->detached_mode & 07777u);
     return 0;
 }
 
@@ -162,6 +165,19 @@ static uint64_t tux_by_name(xxemul_linux_process *process, uint64_t directory, u
     }
     memset(found, 0, sizeof(*found));
     found->modified = freebsd_epoch(process) * 1000000000u;
+    if (process->family && process->family->links) {
+        const bsd_link_entry *entry;
+        error = bsd_resolve_links(process, path, !(flags & 0x100u)); /* AT_SYMLINK_NOFOLLOW */
+        if (error) return error;
+        entry = bsd_link_at(process, path);
+        if (entry && entry->kind == BSD_LINK_ALIAS) strcpy(path, entry->target);
+        else if (entry && (entry->kind == BSD_LINK_SYMLINK || entry->kind == TUX_LINK_FIFO)) {
+            found->inode = entry->inode;
+            found->mode = entry->kind == BSD_LINK_SYMLINK ? 0120777u : 0010000u | entry->fifo_mode;
+            found->size = entry->kind == BSD_LINK_SYMLINK ? strlen(entry->target) : 0;
+            return 0;
+        }
+    }
     if (linux_proc_path(path)) {
         found->mode = 0100444u;
         found->inode = freebsd_inode(path);
@@ -209,7 +225,8 @@ static uint64_t tux_by_name(xxemul_linux_process *process, uint64_t directory, u
         }
     }
     if (kind == 2) found->mode = 0040755u;
-    found->inode = freebsd_inode(host);
+    found->mode = tux_mode(process, host, found->mode);
+    found->inode = bsd_file_inode(process, host);
     return 0;
 }
 
@@ -227,6 +244,7 @@ static void tux_put_times(const xxemul_linux_process *process, uint8_t *data, un
 static uint64_t tux_put_stat(xxemul_linux_process *process, uint64_t address, const tux_file *found, int old)
 {
     const int generic = process->emulator->arch == XXEMUL_ARCH_ARM || process->emulator->arch == XXEMUL_ARCH_RISCV;
+    const unsigned links = bsd_link_count(process, found->inode);
     const uint64_t blocks = (found->size + 511u) / 512u;
     uint8_t data[144];
     size_t length;
@@ -237,13 +255,13 @@ static uint64_t tux_put_stat(xxemul_linux_process *process, uint64_t address, co
         linux_put_value(process, data, 8, found->inode, 8);
         if (generic) {
             linux_put_value(process, data, 16, found->mode, 4);
-            linux_put_value(process, data, 20, 1, 4);
+            linux_put_value(process, data, 20, links, 4);
             linux_put_value(process, data, 24, 1000, 4);
             linux_put_value(process, data, 28, 1000, 4);
             linux_put_value(process, data, 32, found->device, 8);
             linux_put_value(process, data, 56, 4096, 4);
         } else {
-            linux_put_value(process, data, 16, 1, 8);
+            linux_put_value(process, data, 16, links, 8);
             linux_put_value(process, data, 24, found->mode, 4);
             linux_put_value(process, data, 28, 1000, 4);
             linux_put_value(process, data, 32, 1000, 4);
@@ -258,7 +276,7 @@ static uint64_t tux_put_stat(xxemul_linux_process *process, uint64_t address, co
         linux_put_value(process, data, 0, 1, 4);
         linux_put_value(process, data, 4, found->inode, 4);
         linux_put_value(process, data, 8, found->mode, 2);
-        linux_put_value(process, data, 10, 1, 2);
+        linux_put_value(process, data, 10, links, 2);
         linux_put_value(process, data, 12, 1000, 2);
         linux_put_value(process, data, 14, 1000, 2);
         linux_put_value(process, data, 16, found->device, 4);
@@ -271,7 +289,7 @@ static uint64_t tux_put_stat(xxemul_linux_process *process, uint64_t address, co
         linux_put_value(process, data, 0, 1, 8);
         linux_put_value(process, data, 12, found->inode, 4);
         linux_put_value(process, data, 16, found->mode, 4);
-        linux_put_value(process, data, 20, 1, 4);
+        linux_put_value(process, data, 20, links, 4);
         linux_put_value(process, data, 24, 1000, 4);
         linux_put_value(process, data, 28, 1000, 4);
         linux_put_value(process, data, 32, found->device, 8);
@@ -308,7 +326,7 @@ static uint64_t tux_statx(xxemul_linux_process *process, const uint64_t *args)
     memset(data, 0, sizeof(data));
     linux_put_value(process, data, 0, 0x7ffu, 4);
     linux_put_value(process, data, 4, 4096u, 4);
-    linux_put_value(process, data, 16, 1u, 4);
+    linux_put_value(process, data, 16, bsd_link_count(process, found.inode), 4);
     linux_put_value(process, data, 20, 1000u, 4);
     linux_put_value(process, data, 24, 1000u, 4);
     linux_put_value(process, data, 28, found.mode, 2);
@@ -421,6 +439,7 @@ static uint64_t tux_open(xxemul_linux_process *process, uint64_t directory, uint
         if (flags & 0x200u) plain |= 0x400u;                  /* TRUNC */
         if (flags & 0x400u) plain |= 8u;                      /* APPEND */
         if (flags & 0x800u) plain |= 4u;                      /* NONBLOCK */
+        if (flags & (arm ? 0x8000u : 0x20000u)) plain |= 0x100u; /* NOFOLLOW */
         if (flags & (arm ? 0x4000u : 0x10000u)) plain |= 0x20000u; /* DIRECTORY */
         if (moved != address) result = linux_dup(process, atoi(path + 14), -1, 0, 0);
         else {
@@ -517,7 +536,15 @@ static uint64_t tux_readlink(xxemul_linux_process *process, uint64_t directory, 
             else snprintf(text, sizeof(text), "%s", file->guest_path);
         } else if (file->discard) snprintf(text, sizeof(text), "%s", file->discard == 1 ? "/dev/null" : file->discard == 2 ? "/dev/zero" : "/dev/urandom");
         else snprintf(text, sizeof(text), "%s:[%d]", file->pipe ? "pipe" : file->net_sock >= 0 ? "socket" : "file", 8 + process->fd_table[fd]);
-    } else return linux_error(freebsd_find(process, path, host, sizeof(host), &size) ? LINUX_EINVAL : LINUX_ENOENT); /* no symbolic links here */
+    } else {
+        const bsd_link_entry *entry;
+        error = bsd_resolve_links(process, path, 0);
+        if (error) return error;
+        entry = bsd_link_at(process, path);
+        if (!entry) return linux_error(freebsd_find(process, path, host, sizeof(host), &size) ? LINUX_EINVAL : LINUX_ENOENT);
+        if (entry->kind != BSD_LINK_SYMLINK) return linux_error(LINUX_EINVAL);
+        strcpy(text, entry->target);
+    }
     length = strlen(text);
     if ((int64_t)capacity <= 0) return linux_error(LINUX_EINVAL);
     if (capacity < length) length = (size_t)capacity;
@@ -1311,7 +1338,7 @@ static int tux_narrow(xxemul_linux_process *process, uint32_t number, uint64_t *
             *result = tux_statfs_of(process, number == (arm ? 266u : 268u), args[0], args[2], 1);
             return 1;
         case 102: if (arm) return 0; *result = linux_socketcall(process, args[0], args[1]); return 1;
-        case 106: case 107: *result = tux_stat(process, here, args[0], 0, args[1], 1); return 1;
+        case 106: case 107: *result = tux_stat(process, here, args[0], number == 107 ? 0x100u : 0, args[1], 1); return 1;
         case 108: *result = tux_fstat(process, fd, args[1], 1); return 1;
         case 119: *result = tux_sigreturn(process, 0); return 1;
         case 140: /* _llseek(fd, high, low, result *, from) */
@@ -1430,7 +1457,7 @@ static uint64_t tux_dispatch(xxemul_linux_process *process, uint32_t number)
         case 85: return tux_open(process, here, args[0], 0x241);      /* creat */
         case 257: return tux_open(process, args[0], args[1], args[2]);
         case 3: return linux_close(process, fd);
-        case 4: case 6: return tux_stat(process, here, args[0], 0, args[1], 0);
+        case 4: case 6: return tux_stat(process, here, args[0], service == 6 ? 0x100u : 0, args[1], 0);
         case 5: return tux_fstat(process, fd, args[1], 0);
         case 262: return tux_stat(process, args[0], args[1], args[3], args[2], 0);
         case 332: return tux_statx(process, args);
@@ -1443,7 +1470,16 @@ static uint64_t tux_dispatch(xxemul_linux_process *process, uint32_t number)
         case 10: case 26: case 28: case 149: case 150: case 151: case 152: case 221: /* protection, msync, madvise, mlock, fadvise */
         case 73: case 141: case 162: case 273:                                       /* flock, setpriority, sync, the robust list */
             return 0;
-        case 74: case 75: case 91: case 93:                                          /* fsync, fdatasync, fchmod, fchown */
+        case 91: { /* fchmod */
+            linux_file *file = linux_fd(process, fd);
+            if (!file || !file->open) return linux_error(LINUX_EBADF);
+            if (file->host_path[0]) return bsd_set_mode(process, file->host_path, args[1]);
+            if (file->pipe == TUX_FIFO) tux_fifo_chmod(process, file->inode_hash, (unsigned)args[1]);
+            else if (file->inode_hash || file->detached_mode) file->detached_mode = 010000u | ((unsigned)args[1] & 07777u);
+            else return linux_error(95);
+            return 0;
+        }
+        case 74: case 75: case 93: /* fsync, fdatasync, fchown */
             return linux_stdio(process, fd) >= 0 || linux_fd(process, fd) != NULL ? 0 : linux_error(LINUX_EBADF);
         case 16: return tux_ioctl(process, fd, args[1], args[2]);
         case 72: return tux_fcntl(process, fd, args[1], args[2], 0);
@@ -1487,10 +1523,22 @@ static uint64_t tux_dispatch(xxemul_linux_process *process, uint32_t number)
         case 235: return args[0] ? tux_utimes(process, here, args[0], args[1], 1000u) : linux_error(LINUX_EFAULT);
         case 280: return tux_utimes(process, args[0], args[1], args[2], 1u);         /* without a name, the descriptor */
         case 132: return args[0] ? tux_utimes(process, here, args[0], args[1], 0u) : linux_error(LINUX_EFAULT);
-        case 86: case 88: case 133: case 259: case 265: case 266: return linux_error(LINUX_EPERM); /* links and special files */
+        case 86: /* Linux link, unlike BSD link, does not follow a final symlink. */
+            call[0] = call[2] = here;
+            call[1] = args[0];
+            call[3] = args[1];
+            call[4] = 0;
+            return bsd_create_link(process, 495, call);
+        case 265: return bsd_create_link(process, 495, args);
+        case 88: case 266: return bsd_create_link(process, service == 88 ? 57 : 502, args);
+        case 133: return tux_mkfifo(process, here, args[0], (unsigned)args[1]);
+        case 259: return tux_mkfifo(process, args[0], args[1], (unsigned)args[2]);
         case 89: return tux_readlink(process, here, args[0], args[1], args[2]);
         case 267: return tux_readlink(process, args[0], args[1], args[2], args[3]);
-        case 95: return 022;                                                         /* umask */
+        case 95: /* umask */
+            value = process->bsd_umask ^ 022u;
+            process->bsd_umask = ((unsigned)args[0] & 0777u) ^ 022u;
+            return value;
         case 217: return freebsd_getdirentries(process, fd, args[1], args[2], 0);
         case 319:
             value = linux_open(process, "", 0, 1);

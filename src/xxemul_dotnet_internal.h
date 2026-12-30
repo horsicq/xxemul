@@ -154,6 +154,7 @@ uint32_t xxemul_dotnet_vm_value_reference(xxemul_dotnet_value value);
 xxemul_status xxemul_dotnet_vm_write_reference(xxemul_dotnet_vm *vm, xxemul_dotnet_value address, xxemul_dotnet_value value);
 xxemul_status xxemul_dotnet_vm_read_reference(xxemul_dotnet_vm *vm, xxemul_dotnet_value address, const char *type_name,
                                               xxemul_dotnet_value *value);
+xxemul_status xxemul_dotnet_vm_set_call_site_target(xxemul_dotnet_vm *vm, uint32_t site, const xxemul_dotnet_type *type, uint32_t target);
 xxemul_status xxemul_dotnet_vm_struct_field(xxemul_dotnet_vm *vm, const xxemul_dotnet_type *owner, xxemul_dotnet_value *receiver,
                                           const xxemul_dotnet_type *type, size_t index, int store, xxemul_dotnet_value *value);
 xxemul_status xxemul_dotnet_vm_invoke_delegate(xxemul_dotnet_vm *vm, uint32_t reference, const xxemul_dotnet_value *arguments,

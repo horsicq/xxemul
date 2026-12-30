@@ -237,6 +237,14 @@ static xxemul_status macho_initializers(xxemul *emulator, const uint8_t *image, 
                 const uint32_t kind = macho_u32(record + 64u) & 0xffu;
                 const unsigned width = kind == 9u ? 8u : 4u;
                 uint64_t address = macho_u64(record + 32u), size = macho_u64(record + 40u), value;
+                if (kind >= 0x11u && kind <= 0x15u && size) {
+                    const uint64_t base = macho_u64(image + offset + 24u), span = macho_u64(image + offset + 32u);
+                    xxemul_status status;
+                    if (address < base || address - base > span || size > span - (address - base)) return XXEMUL_STATUS_INVALID_IMAGE;
+                    status = xxemul_darwin_tls_section(emulator->darwin, kind, address, size, macho_u32(record + 52u));
+                    if (status != XXEMUL_STATUS_OK) return status;
+                    continue;
+                }
                 if (kind != 9u && kind != 0x16u) continue;
                 if (size % width) return XXEMUL_STATUS_INVALID_IMAGE;
                 for (; size; size -= width, address += width) {

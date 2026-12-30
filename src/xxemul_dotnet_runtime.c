@@ -958,6 +958,7 @@ static const char *net_framework_parent(xxemul_dotnet_vm *vm, const char *source
         {"System.Threading.ThreadStateException", "System.SystemException"},
         {"System.AggregateException", "System.Exception"},
         {"System.FormatException", "System.SystemException"},
+        {"System.Xml.XmlException", "System.SystemException"},
         {"System.TypeInitializationException", "System.SystemException"},
         {"System.NotSupportedException", "System.SystemException"},
         {"System.NotImplementedException", "System.SystemException"},
@@ -1857,6 +1858,17 @@ static net_property *net_new_property(xxemul_dotnet_vm *vm, net_object *object, 
         object->properties = property;
     }
     return property;
+}
+
+xxemul_status xxemul_dotnet_vm_set_call_site_target(xxemul_dotnet_vm *vm, uint32_t site, const xxemul_dotnet_type *type, uint32_t target)
+{
+    net_object *object = net_object_at(vm, site);
+    net_property *property;
+    if (!object || object->properties) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    property = net_new_property(vm, object, SIZE_MAX, type);
+    if (!property) return net_allocation_failure(vm, vm->allocation_status);
+    property->value = net_value(XXEMUL_DOTNET_VALUE_OBJECT, target);
+    return XXEMUL_STATUS_OK;
 }
 
 static net_object *net_struct_at(xxemul_dotnet_vm *vm, xxemul_dotnet_value value, const xxemul_dotnet_type *type)
@@ -3862,6 +3874,20 @@ static xxemul_status net_field(xxemul_dotnet_vm *vm, net_frame *frame, const net
     }
     if (!field && !is_static && (token >> 24) == 10) {
         const xxemul_dotnet_field_info *info = xxemul_dotnet_field_info_token(vm->program, token);
+        if (info && !store && !address && info->assembly_name && !strcmp(info->assembly_name, "System.Core") &&
+            !strncmp(info->type_name, "System.Runtime.CompilerServices.CallSite`1", sizeof("System.Runtime.CompilerServices.CallSite`1") - 1) &&
+            !strcmp(info->name, "Target")) {
+            xxemul_dotnet_type resolved;
+            status = net_close_token(vm, info->owner_token, net_frame_context(frame), &resolved);
+            if (status != XXEMUL_STATUS_OK) return status;
+            if ((status = net_pop(vm, frame, &receiver)) != XXEMUL_STATUS_OK ||
+                (status = net_require_object(vm, receiver, &object)) != XXEMUL_STATUS_OK) return status;
+            property = net_get_property(object, SIZE_MAX);
+            if (!property || resolved.argument_count != 1 || strcmp(object->type_name, resolved.name) ||
+                strcmp(property->type->name, resolved.arguments[0].name))
+                return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "invalid CallSite target");
+            return net_push(vm, frame, property->value);
+        }
         if (info && xxemul_dotnet_is_core_assembly(info->assembly_name) &&
             !strncmp(info->type_name, "System.ValueTuple`", sizeof("System.ValueTuple`") - 1)) {
             xxemul_dotnet_type resolved;

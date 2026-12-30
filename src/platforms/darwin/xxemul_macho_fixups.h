@@ -12,7 +12,7 @@ typedef struct xxemul_macho_linkedit {
         uint32_t offset, size;
     } streams[4]; /* LC_DYLD_INFO: rebase, bind, weak bind, lazy bind */
     int has_fixups, has_symbols, has_old_fixups, has_initializers;
-    int has_special_initializers; /* thread-local ones and LC_ROUTINES: not supported */
+    int has_special_initializers; /* LC_ROUTINES_64 remains unsupported. */
 } xxemul_macho_linkedit;
 
 static uint16_t macho_u16(const uint8_t *p)
@@ -86,9 +86,8 @@ static xxemul_status macho_linkedit(const uint8_t *image, size_t size, int is64,
             for (section = 0; section < section_count; ++section) {
                 const uint8_t *record = image + offset + 72u + (size_t)section * 80u;
                 uint32_t kind = macho_u32(record + 64u) & 0xffu;
-                /* Constructors, TLS constructors, compact constructor offsets. */
-                if (macho_u64(record + 40u) && (kind == 9u || kind == 0x16u)) result->has_initializers = 1;
-                if (macho_u64(record + 40u) && kind == 0x15u) result->has_special_initializers = 1;
+                /* Constructors, thread-local sections and compact constructor offsets. */
+                if (macho_u64(record + 40u) && (kind == 9u || (kind >= 0x11u && kind <= 0x16u))) result->has_initializers = 1;
             }
         } else if (command == 0x1au) { /* LC_ROUTINES_64 */
             if (length < 72u) return XXEMUL_STATUS_INVALID_IMAGE;

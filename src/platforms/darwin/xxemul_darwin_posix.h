@@ -10,6 +10,7 @@
 typedef struct xxemul_darwin_posix xxemul_darwin_posix;
 typedef uint64_t (*xxemul_darwin_posix_allocate)(void *context, uint64_t size);
 
+void xxemul_darwin_posix_set_errno_address(xxemul_darwin_posix *process, uint64_t address);
 xxemul_darwin_posix *xxemul_darwin_posix_create(xxemul *emulator, uint64_t runtime_base, const char *workdir, uint64_t errno_address,
                                                 xxemul_darwin_posix_allocate allocate, void *allocate_context);
 void xxemul_darwin_posix_destroy(xxemul_darwin_posix *process);

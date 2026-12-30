@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 
+#include <xxfclib/strings/xx_string_casefold.h>
+#include <xxfclib/strings/xx_string_uppercase.h>
+
 static const xxemul_dotnet_class *reflection_local_type(const xxemul_dotnet_program *program, const char *name)
 {
     size_t i;
@@ -63,17 +66,35 @@ static int reflection_visible(unsigned flags, unsigned modifiers)
            (flags & ((modifiers & 7) == 6 ? REF_PUBLIC : REF_NONPUBLIC));
 }
 
+/* RuntimeType lowercases the lookup key using invariant casing, then compares
+ * it to the metadata name with OrdinalIgnoreCase. */
+static int reflection_scalar_matches(uint32_t declared, uint32_t requested)
+{
+    uint32_t a, b;
+    if ((declared | requested) < 128) return everyday_upper((uint16_t)declared) == everyday_upper((uint16_t)requested);
+    requested = xx_string_scalar_to_lower(requested);
+    if (declared == requested) return 1;
+    /* Ordinal casing keeps dotless i and long s distinct from ASCII I and S. */
+    if ((declared < 128) != (requested < 128)) return 0;
+    if (xx_string_scalar_upper_single(declared, &a)) return xx_string_scalar_upper_single(requested, &b) && a == b;
+    /* Never expand a character into a sequence. Greek letters with iota
+     * subscript and their titlecase forms expand but share a lowercase. */
+    return !xx_string_scalar_upper_single(requested, &b) && xx_string_scalar_to_lower(declared) == requested;
+}
+
 static int reflection_matches(unsigned flags, const char *name, const char *requested)
 {
+    size_t i = 0, j = 0, n, m;
     if (!requested) return 1;
     if (!(flags & REF_IGNORE_CASE)) return !strcmp(name, requested);
-    while (*name && *requested) {
-        unsigned char a = (unsigned char)*name++, b = (unsigned char)*requested++;
-        if (a >= 'a' && a <= 'z') a -= 32;
-        if (b >= 'a' && b <= 'z') b -= 32;
-        if (a != b) return 0;
+    n = strlen(name);
+    m = strlen(requested);
+    while (i < n && j < m) {
+        uint32_t a = encoding_utf8_unit((const uint8_t *)name, n, &i);
+        uint32_t b = encoding_utf8_unit((const uint8_t *)requested, m, &j);
+        if (!reflection_scalar_matches(a, b)) return 0;
     }
-    return *name == *requested;
+    return i == n && j == m;
 }
 
 static xxemul_status reflection_box(xxemul_dotnet_vm *vm, const char *type, xxemul_dotnet_value result, xxemul_dotnet_value *out)
@@ -282,8 +303,13 @@ static xxemul_status reflection_properties(xxemul_dotnet_bcl_host *h, xxemul_dot
         visible += properties[i].visible;
     }
     if (selected) {
-        for (i = 0; i < count; ++i)
-            if (properties[i].visible && reflection_matches(flags, properties[i].name, selected)) return reflection_new_property(h, vm, properties + i, out);
+        const reflection_property *match = NULL;
+        for (i = 0; i < count; ++i) {
+            if (!properties[i].visible || !reflection_matches(flags, properties[i].name, selected)) continue;
+            if (match) return xxemul_dotnet_vm_raise_type(vm, "System.Reflection.AmbiguousMatchException");
+            match = properties + i;
+        }
+        if (match) return reflection_new_property(h, vm, match, out);
         *out = object_value(0);
         return XXEMUL_STATUS_OK;
     }

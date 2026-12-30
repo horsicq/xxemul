@@ -25,6 +25,13 @@ static unsigned bsd_get_mode(const xxemul_linux_process *process, const char *pa
     return entry ? entry->mode : 0755u; /* the existing default for an imported file */
 }
 
+/* A Linux guest keeps the inferred type and permissions until chmod. */
+static unsigned tux_mode(const xxemul_linux_process *process, const char *path, unsigned fallback)
+{
+    const bsd_mode_entry *entry = process->family ? *bsd_mode_slot(process->family, path) : NULL;
+    return entry ? (fallback ? fallback & 0170000u : 010000u) | entry->mode : fallback;
+}
+
 static uint64_t bsd_set_mode(xxemul_linux_process *process, const char *path, uint64_t mode)
 {
     bsd_mode_entry **slot;

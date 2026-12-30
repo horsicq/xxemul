@@ -110,7 +110,10 @@ typedef struct freebsd_thread {
     uint8_t in_signal;
     uint8_t awake;       /* thr_wake came before thr_suspend */
     uint8_t plain_error; /* NetBSD's clock_nanosleep: the error is the result, without the carry flag */
-    uint64_t departed;   /* NetBSD's _lwp_wait for any thread: where to say which one it was */
+    union {
+        uint64_t departed;   /* NetBSD _lwp_wait: which thread departed */
+        uint64_t fifo_fd;    /* Linux: reserved descriptor while open waits for the other end */
+    };
     uint32_t tid;
     uint32_t late;       /* the error when the deadline passes */
     uint64_t channel, deadline, retry_ip;

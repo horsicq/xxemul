@@ -594,6 +594,10 @@ static uint8_t dn_framework_scalar(dn_loader *loader, uint32_t token, const char
     if (!assembly || !dn_work(loader, assembly_size)) return 0;
     if (!strcmp(name, "System.Numerics.BigInteger") &&
         (!strcmp(assembly, "System.Numerics") || !strcmp(assembly, "System.Runtime.Numerics"))) return 17;
+    if (!strcmp(assembly, "Microsoft.CSharp") &&
+        (!strcmp(name, "Microsoft.CSharp.RuntimeBinder.CSharpArgumentInfoFlags") ||
+         !strcmp(name, "Microsoft.CSharp.RuntimeBinder.CSharpBinderFlags"))) return 8;
+    if (!strcmp(assembly, "System.Core") && !strcmp(name, "System.Linq.Expressions.ExpressionType")) return 8;
     trusted = !strcmp(assembly, "mscorlib") || !strcmp(assembly, "System") || !strcmp(assembly, "System.Private.CoreLib") || !strcmp(assembly, "System.Runtime") ||
               !strcmp(assembly, "netstandard") || !strcmp(assembly, "System.IO") || !strcmp(assembly, "System.IO.Compression") ||
               !strcmp(assembly, "System.Reflection") || !strcmp(assembly, "System.Text.RegularExpressions");

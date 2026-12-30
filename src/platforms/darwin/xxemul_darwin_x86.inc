@@ -18,7 +18,8 @@ static int darwin_is_x86(const xxemul_darwin *process)
 /* The guest arrived there by returning, not by a call. */
 static int darwin_is_return(enum darwin_call call)
 {
-    return call == CALL_RETURN || call == CALL_QSORT_RETURN || call == CALL_ARCHIVE_RETURN || call == CALL_INITIALIZER_RETURN || call == CALL_ATEXIT_RETURN;
+    return call == CALL_RETURN || call == CALL_QSORT_RETURN || call == CALL_ARCHIVE_RETURN || call == CALL_INITIALIZER_RETURN ||
+           call == CALL_ATEXIT_RETURN || call == CALL_THREAD_RETURN || call == CALL_TLV_RETURN || call == CALL_TLV_DTOR_RETURN;
 }
 
 static int darwin_x86_enter(xxemul_darwin *process, const struct darwin_thunk *thunk)

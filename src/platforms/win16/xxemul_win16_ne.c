@@ -144,25 +144,27 @@ static xxemul_status relocate_x87(uint8_t *data, size_t initialized, const uint8
 {
     enum { NE_X87_UNPREFIXED = 5, NE_X87_WAIT = 6 };
     static const uint8_t override_prefix[] = {0x3e, 0x36, 0x2e, 0x26}; /* DS, SS, CS, ES. */
-    const uint16_t fixup = win16_u16(record + 4u);
+    /* Watcom uses a three-bit patch number. With sign extension the ES
+       override (4) is -4. Validate its prefix and opcode as for positive 4. */
+    const uint32_t raw = win16_u32(record + 4u);
+    const uint32_t fixup = raw == UINT32_C(0xfffffffc) ? 4u : raw;
     const uint16_t source = win16_u16(record + 2u);
-    /* The Watcom linker numbers the last two kinds -3 and -2. Such a record asks
-       for no known change: the instructions stay as they are and run on the FPU. */
-    if ((record[0] & 0x7fu) == 5u && record[1] == 7u && win16_u16(record + 6u) == 0xffffu && (fixup == 0xfffdu || fixup == 0xfffeu)) {
+    if ((record[0] & 0x7fu) != 5u || record[1] != 7u) return XXEMUL_STATUS_UNSUPPORTED_SEGMENTED_IMAGE;
+    /* Preserve the native FPU instructions for the signed -3 and -2 forms. */
+    if (fixup == UINT32_C(0xfffffffd) || fixup == UINT32_C(0xfffffffe)) {
         if (!within(initialized, source, 2u)) return XXEMUL_STATUS_INVALID_IMAGE;
         const uint8_t *code = data + source;
-        return (fixup == 0xfffdu ? code[0] == 0x9bu && code[1] >= 0xd8u && code[1] <= 0xdfu : code[0] == 0x90u && code[1] == 0x9bu) ?
+        return (fixup == UINT32_C(0xfffffffd) ? code[0] == 0x9bu && code[1] >= 0xd8u && code[1] <= 0xdfu : code[0] == 0x90u && code[1] == 0x9bu) ?
                XXEMUL_STATUS_OK : XXEMUL_STATUS_INVALID_IMAGE;
     }
-    if ((record[0] & 0x7fu) != 5u || record[1] != 7u || win16_u16(record + 6u) ||
-        !fixup || fixup > NE_X87_WAIT) return XXEMUL_STATUS_UNSUPPORTED_SEGMENTED_IMAGE;
+    if (!fixup || fixup > NE_X87_WAIT) return XXEMUL_STATUS_UNSUPPORTED_SEGMENTED_IMAGE;
     const size_t width = fixup == NE_X87_WAIT ? 2u : fixup == NE_X87_UNPREFIXED ? 3u : 4u;
     if (!within(initialized, source, width)) return XXEMUL_STATUS_INVALID_IMAGE;
     uint8_t *place = data + source;
 
     /* A bootstrap can request the additive x87 adjustment in a data table.
        Its loader removes the high-word bias before applying the result to code. */
-    if (self_loading && source == 0x28u + 4u * fixup && within(initialized, source, 4u) &&
+    if (self_loading && raw == fixup && source == 0x28u + 4u * fixup && within(initialized, source, 4u) &&
         win16_u32(place) == UINT32_C(0x2fff0000)) {
         if (fixup == NE_X87_WAIT) win16_put16(place, (0x10000u + 0x3dcdu - 0x9b90u) & UINT16_MAX);
         return XXEMUL_STATUS_OK;

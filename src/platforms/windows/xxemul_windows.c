@@ -3215,12 +3215,21 @@ static const char *const win_crt_names[] = {"_mbscmp",
                                             "abort",
                                             "calloc",
     "_calloc_crt",
+                                            "_aligned_malloc", "_aligned_free", "_aligned_msize", "_aligned_realloc", "_aligned_recalloc",
+                                            "_o__aligned_malloc", "_o__aligned_free", "_o__aligned_msize", "_o__aligned_realloc", "_o__aligned_recalloc",
                                             "clock",
                                             "exit",
                                             "fflush",
                                             "fprintf",
                                             "fputc",
                                             "fputs",
+                                            "fgetwc", "getwc", "getwchar", "_fgetwchar", "_o_fgetwc", "_o__fgetwchar",
+                                            "fputwc", "putwc", "putwchar", "_fputwchar", "_o_fputwc", "_o__fputwchar",
+                                            "fputws", "_o_fputws",
+                                            "_strrev", "_wcsrev",
+                                            "system", "_wsystem", "_o_system",
+                                            "_popen", "_wpopen", "_pclose", "_o__popen", "_o__wpopen", "_o__pclose",
+                                            "_recalloc", "_recalloc_dbg", "_o__recalloc",
                                             "free",
     "_free_crt",
                                             "fwrite",
@@ -3511,6 +3520,11 @@ enum {
 static unsigned win_crt_integer_conversion(const char *name)
 {
     unsigned flags = WIN_INTEGER_CONVERSION;
+    if (strncmp(name, "_o_", 3u) == 0) name += 3u;
+    if (!strcmp(name, "_strtoi64")) return flags | WIN_INTEGER_64;
+    if (!strcmp(name, "_strtoui64")) return flags | WIN_INTEGER_UNSIGNED | WIN_INTEGER_64;
+    if (!strcmp(name, "_wcstoi64")) return flags | WIN_INTEGER_WIDE | WIN_INTEGER_64;
+    if (!strcmp(name, "_wcstoui64")) return flags | WIN_INTEGER_WIDE | WIN_INTEGER_UNSIGNED | WIN_INTEGER_64;
     if (strncmp(name, "strto", 5u)) {
         if (strncmp(name, "wcsto", 5u)) return 0u;
         flags |= WIN_INTEGER_WIDE;
@@ -3554,6 +3568,17 @@ static uint8_t win_crt_cdecl_words(const char *name)
         {"_CrtIsValidHeapPointer", 1u}, {"_CrtIsValidPointer", 3u}, {"_CrtIsMemoryBlock", 5u},
         {"_CrtReportBlockType", 1u}, {"_CrtMemCheckpoint", 1u}, {"_CrtMemDifference", 3u}, {"_CrtMemDumpStatistics", 1u},
         {"raise", 1u}, {"_o_raise", 1u}, {"signal", 2u}, {"_o_signal", 2u}, {"fgetws", 3u}, {"_o_fgetws", 3u},
+        {"_aligned_malloc", 2u}, {"_o__aligned_malloc", 2u}, {"_aligned_free", 1u}, {"_o__aligned_free", 1u},
+        {"_aligned_msize", 3u}, {"_o__aligned_msize", 3u}, {"_aligned_realloc", 3u}, {"_o__aligned_realloc", 3u},
+        {"_aligned_recalloc", 4u}, {"_o__aligned_recalloc", 4u},
+        {"fgetwc", 1u}, {"getwc", 1u}, {"_o_fgetwc", 1u},
+        {"fputwc", 2u}, {"putwc", 2u}, {"_o_fputwc", 2u}, {"putwchar", 1u}, {"_fputwchar", 1u}, {"_o__fputwchar", 1u},
+        {"fputws", 2u}, {"_o_fputws", 2u},
+        {"_strrev", 1u}, {"_wcsrev", 1u},
+        {"system", 1u}, {"_wsystem", 1u}, {"_o_system", 1u},
+        {"_popen", 2u}, {"_wpopen", 2u}, {"_o__popen", 2u}, {"_o__wpopen", 2u},
+        {"_pclose", 1u}, {"_o__pclose", 1u},
+        {"_recalloc", 3u}, {"_o__recalloc", 3u}, {"_recalloc_dbg", 6u},
         {"_CrtSetReportMode", 2u}, {"_CrtSetReportFile", 2u}, {"_CrtSetReportHook", 1u},
         {"_CrtDbgReport", 5u}, {"_CrtDbgReportW", 5u}, {"_CrtSetDbgFlag", 1u},
         {"_o___std_exception_copy", 2u}, {"_o___std_exception_destroy", 1u},
@@ -6351,6 +6376,7 @@ static uint64_t win_resolve_entry_mapped(xxemul_windows *process, const char *mo
     size_t bucket;
     const win_api *existing;
     const win_crt_math *math = known_math;
+    int api_set_unsupported = 0;
     if (!mapped) mapped = win_find_module(process, module, 0);
     if (mapped == NULL) {
         if (win_loadable_module(process, module)) mapped = win_find_module(process, module, 1);
@@ -6359,7 +6385,11 @@ static uint64_t win_resolve_entry_mapped(xxemul_windows *process, const char *mo
     if (mapped == NULL) return 0;
     if (mapped->real) return win_dll_export(process, mapped, name, 0u, explicit_export && !explicit_export->name);
     module = mapped->name;
-    if (win_api_set_name(module) && win_api_set_validate(process, module, name, NULL) != WIN_API_SET_OK) return 0u;
+    if (win_api_set_name(module)) {
+        win_api_set_status api_status = win_api_set_validate(process, module, name, NULL);
+        if (api_status == WIN_API_SET_UNIMPLEMENTED_EXPORT) api_set_unsupported = 1;
+        else if (api_status != WIN_API_SET_OK) return 0u;
+    }
     if (win_version_hides_export(process, module, name)) {
         win_version_missing(process, module, name);
         return 0u;
@@ -6399,16 +6429,16 @@ static uint64_t win_resolve_entry_mapped(xxemul_windows *process, const char *mo
      * rules. An unmodeled dependency (MSVBVM60.DLL, vbrun, a third-party
      * runtime) must still bind: its exports are not in our catalogue, and
      * refusing them makes the whole image unloadable (46 VB6 protectors). */
-    if (mapped->catalogue && win_catalogue_export_of(name) && !win_export_for_class(process, module, mapped->export_class, name)) return 0u;
+    if (!api_set_unsupported && mapped->catalogue && win_catalogue_export_of(name) && !win_export_for_class(process, module, mapped->export_class, name)) return 0u;
     if (!explicit_export) explicit_export = win_explicit_export(module, 0u, name);
-    if (mapped->strict && !explicit_export) return 0u;
+    if (!api_set_unsupported && mapped->strict && !explicit_export) return 0u;
     if (!explicit_export && mapped->modeled && name[0] == '#') return 0u;
     /* Known new names keep their actual DLL ownership; do not create a lazy
      * alias in another modeled module. Real DLL exports were handled above. */
     /* A modeled module may not claim another module's documented export. An
      * unmodeled dependency (olepro32, a vendor DLL) has no catalogue identity
      * to conflict with, so it must still get a lazy thunk. */
-    if (mapped->modeled) {
+    if (!api_set_unsupported && mapped->modeled) {
         const win_export_spec *other = win_export_from_other_module(module, name);
         if (other) {
             /* CE's coredll aggregates callable services without their NT ordinals. */
@@ -6454,6 +6484,7 @@ static uint64_t win_resolve_entry_mapped(xxemul_windows *process, const char *mo
         api->export_unnamed = (uint8_t)(explicit_export->name == NULL);
         api->unsupported = explicit_export->unsupported;
     }
+    if (api_set_unsupported) api->unsupported = 1u;
     address = mapped->base + WIN_MODULE_THUNK_RVA + mapped->api_count * WIN_THUNK_STRIDE;
     /* win_module_exports writes the thunk bytes together with the EAT. */
     api->address = address;
@@ -8610,9 +8641,9 @@ static win_api_set_status win_api_set_validate(xxemul_windows *process, const ch
         process->last_error = 127u;
         snprintf(process->emulator->windows_error, sizeof(process->emulator->windows_error), "Windows API-set contract '%s' does not export '%s'.", contract, name);
     } else if (status == WIN_API_SET_UNIMPLEMENTED_EXPORT) {
+        /* Known in the API-set contract but unimplemented: bind an unsupported
+         * thunk at load time so the guest stops only if it calls the export. */
         process->last_error = 127u;
-        snprintf(process->emulator->windows_error, sizeof(process->emulator->windows_error),
-                 "Windows API-set contract '%s' export '%s' is known but unimplemented in modeled host '%s'.", contract, name, selected);
     }
     if (status == WIN_API_SET_OK && host) *host = selected;
     return status;
@@ -19765,6 +19796,43 @@ call_putc:
         }
         return win_crt_fputc(process, (uint8_t)arg[0], stream, result);
     }
+    if (strcmp(name, "putwc") == 0 || strcmp(name, "fputwc") == 0 || strcmp(name, "_o_fputwc") == 0 ||
+        strcmp(name, "putwchar") == 0 || strcmp(name, "_fputwchar") == 0 || strcmp(name, "_o__fputwchar") == 0) {
+        const int is_char = strcmp(name, "putwchar") == 0 || strcmp(name, "_fputwchar") == 0 || strcmp(name, "_o__fputwchar") == 0;
+        const uint64_t stream = is_char ? win_crt_iob(process, 1u) : arg[1];
+        const uint16_t wc = (uint16_t)arg[0];
+        const size_t fd = win_crt_stream_fd(process, stream);
+        uint8_t utf8[4];
+        size_t ulen = 0u;
+        if (!stream) {
+            *result = 0xFFFFu;
+            return win_crt_invalid_errno(process, api->module, 22u);
+        }
+        if (fd >= WIN_MAX_CRT_FDS || win_crt_handle(process, fd) == 0x10u) {
+            *result = 0xFFFFu;
+            return win_crt_errno(process, 9u);
+        }
+        if (wc < 0x80u) {
+            utf8[ulen++] = (uint8_t)wc;
+        } else if (wc < 0x800u) {
+            utf8[ulen++] = (uint8_t)(0xC0u | (wc >> 6u));
+            utf8[ulen++] = (uint8_t)(0x80u | (wc & 0x3Fu));
+        } else {
+            utf8[ulen++] = (uint8_t)(0xE0u | (wc >> 12u));
+            utf8[ulen++] = (uint8_t)(0x80u | ((wc >> 6u) & 0x3Fu));
+            utf8[ulen++] = (uint8_t)(0x80u | (wc & 0x3Fu));
+        }
+        for (size_t ui = 0u; ui < ulen; ++ui) {
+            uint64_t ch_res = 0u;
+            xxemul_status st = win_crt_fputc(process, utf8[ui], stream, &ch_res);
+            if (st != XXEMUL_STATUS_OK || ch_res == UINT32_MAX) {
+                *result = 0xFFFFu;
+                return st;
+            }
+        }
+        *result = wc;
+        return XXEMUL_STATUS_OK;
+    }
     if (strcmp(name, "_putw") == 0) {
         if (!arg[1]) {
             *result = UINT32_MAX;
@@ -19945,6 +20013,25 @@ call_getc:
         size_t got;
         xxemul_status status = win_crt_read_bytes(process, fd, &byte, 1u, &got);
         *result = got ? byte : UINT32_MAX;
+        return status;
+    }
+    if (strcmp(name, "fgetwc") == 0 || strcmp(name, "getwc") == 0 || strcmp(name, "_o_fgetwc") == 0 ||
+        strcmp(name, "getwchar") == 0 || strcmp(name, "_fgetwchar") == 0 || strcmp(name, "_o__fgetwchar") == 0) {
+        const int is_char = strcmp(name, "getwchar") == 0 || strcmp(name, "_fgetwchar") == 0 || strcmp(name, "_o__fgetwchar") == 0;
+        const size_t fd = is_char ? 0u : win_crt_stream_fd(process, arg[0]);
+        uint8_t byte = 0u;
+        size_t got = 0u;
+        xxemul_status status = win_crt_read_bytes(process, fd, &byte, 1u, &got);
+        if (status == XXEMUL_STATUS_OK && got && byte == '\r') {
+            uint8_t next = 0u;
+            size_t following = 0u;
+            status = win_crt_read_bytes(process, fd, &next, 1u, &following);
+            if (status == XXEMUL_STATUS_OK && following) {
+                if (next == '\n') byte = next;
+                else process->crt_fd_pushback[fd] = (uint16_t)next + 1u;
+            }
+        }
+        *result = (status == XXEMUL_STATUS_OK && got && byte != 26u) ? byte : 0xFFFFu;
         return status;
     }
     if (strcmp(name, "fgets") == 0 || strcmp(name, "gets_s") == 0) {
@@ -20631,6 +20718,88 @@ call_random:
         free(str);
         *result = 0u;
         return XXEMUL_STATUS_OK;
+    }
+    if (strcmp(name, "fputws") == 0 || strcmp(name, "_o_fputws") == 0) {
+        const size_t fd = win_crt_stream_fd(process, arg[1]);
+        size_t wlen = 0u, ulen = 0u;
+        uint8_t *utf8 = NULL;
+        *result = 0xFFFFu;
+        if (!arg[0] || !arg[1]) return win_crt_invalid_errno(process, api->module, 22u);
+        if (fd >= WIN_MAX_CRT_FDS || win_crt_handle(process, fd) == 0x10u) return win_crt_errno(process, 9u);
+        while (wlen < 65536u) {
+            uint64_t ch = 0u;
+            if (!win_load(process, arg[0] + wlen * 2u, 2u, &ch)) return XXEMUL_STATUS_ADDRESS_FAULT;
+            if (ch == 0u) break;
+            ++wlen;
+        }
+        utf8 = (uint8_t *)malloc(wlen * 4u + 1u);
+        if (!utf8) return win_crt_errno(process, 12u);
+        for (size_t wi = 0u; wi < wlen; ++wi) {
+            uint64_t wc = 0u;
+            (void)win_load(process, arg[0] + wi * 2u, 2u, &wc);
+            if (wc >= 0xD800u && wc <= 0xDBFFu && wi + 1u < wlen) {
+                uint64_t lo = 0u;
+                (void)win_load(process, arg[0] + (wi + 1u) * 2u, 2u, &lo);
+                if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+                    uint32_t cp = 0x10000u + (((uint32_t)(wc - 0xD800u) << 10u) | (uint32_t)(lo - 0xDC00u));
+                    utf8[ulen++] = (uint8_t)(0xF0u | (cp >> 18u));
+                    utf8[ulen++] = (uint8_t)(0x80u | ((cp >> 12u) & 0x3Fu));
+                    utf8[ulen++] = (uint8_t)(0x80u | ((cp >> 6u) & 0x3Fu));
+                    utf8[ulen++] = (uint8_t)(0x80u | (cp & 0x3Fu));
+                    ++wi;
+                    continue;
+                }
+            }
+            if (wc < 0x80u) {
+                utf8[ulen++] = (uint8_t)wc;
+            } else if (wc < 0x800u) {
+                utf8[ulen++] = (uint8_t)(0xC0u | (wc >> 6u));
+                utf8[ulen++] = (uint8_t)(0x80u | (wc & 0x3Fu));
+            } else {
+                utf8[ulen++] = (uint8_t)(0xE0u | (wc >> 12u));
+                utf8[ulen++] = (uint8_t)(0x80u | ((wc >> 6u) & 0x3Fu));
+                utf8[ulen++] = (uint8_t)(0x80u | (wc & 0x3Fu));
+            }
+        }
+        const int channel = win_crt_console_channel(process, fd);
+        if (channel) {
+            FILE *target_file = channel == 2 ? stderr : stdout;
+            if (xxemul_emit_output(process->emulator, channel, (const char *)utf8, ulen)) {
+                /* a frontend took it */
+            } else if (process->emulator->output_callback != NULL) {
+                for (size_t k = 0u; k < ulen; ++k) process->emulator->output_callback(process->emulator->output_context, utf8[k]);
+            } else {
+                if (ulen && fwrite(utf8, 1u, ulen, target_file) != ulen) {
+                    free(utf8);
+                    return win_crt_errno(process, 5u);
+                }
+                fflush(target_file);
+            }
+        } else if (ulen && win_crt_write_file(process, fd, utf8, ulen) != (int64_t)ulen) {
+            free(utf8);
+            return win_crt_errno(process, 9u);
+        }
+        free(utf8);
+        *result = 0u;
+        return XXEMUL_STATUS_OK;
+    }
+    if (strcmp(name, "system") == 0 || strcmp(name, "_wsystem") == 0 || strcmp(name, "_o_system") == 0) {
+        if (arg[0] == 0u) {
+            *result = 0u;
+            return XXEMUL_STATUS_OK;
+        }
+        *result = UINT32_MAX;
+        return win_crt_errno(process, 2u);
+    }
+    if (strcmp(name, "_popen") == 0 || strcmp(name, "_wpopen") == 0 ||
+        strcmp(name, "_o__popen") == 0 || strcmp(name, "_o__wpopen") == 0) {
+        *result = 0u;
+        if (!arg[0] || !arg[1]) return win_crt_invalid_errno(process, api->module, 22u);
+        return win_crt_errno(process, 2u);
+    }
+    if (strcmp(name, "_pclose") == 0 || strcmp(name, "_o__pclose") == 0) {
+        *result = UINT32_MAX;
+        return win_crt_errno(process, 9u);
     }
     if (strcmp(name, "_lseek") == 0 || strcmp(name, "_lseeki64") == 0) {
         uint64_t handle = win_crt_handle(process, arg[0]);
@@ -23886,6 +24055,103 @@ call_free:
         *result = block.size;
         return win_crt_debug_reports(process, &reports, 1, result);
     }
+    if (strcmp(name, "_aligned_malloc") == 0 || strcmp(name, "_o__aligned_malloc") == 0) {
+        uint64_t align = arg[1] ? arg[1] : word_size;
+        uint64_t raw, aligned;
+        if ((align & (align - 1u)) != 0u) {
+            *result = 0u;
+            return win_crt_invalid_errno(process, api->module, 22u);
+        }
+        if (align < 16u) align = 16u;
+        raw = win_heap_alloc(process, arg[0] + align + 16u);
+        if (!raw) {
+            *result = 0u;
+            return win_crt_errno(process, 12u);
+        }
+        aligned = (raw + 16u + (align - 1u)) & ~(align - 1u);
+        if (!win_store(process, aligned - 8u, 8u, raw) || !win_store(process, aligned - 16u, 8u, arg[0])) {
+            win_allocation_release(process, win_find_allocation(process, raw));
+            return XXEMUL_STATUS_ADDRESS_FAULT;
+        }
+        *result = aligned;
+        return XXEMUL_STATUS_OK;
+    }
+    if (strcmp(name, "_aligned_free") == 0 || strcmp(name, "_o__aligned_free") == 0) {
+        uint64_t raw = 0u;
+        win_allocation *allocation;
+        if (arg[0] == 0u) return XXEMUL_STATUS_OK;
+        if (!win_load(process, arg[0] - 8u, 8u, &raw)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        allocation = win_find_allocation(process, raw);
+        if (!allocation) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        win_allocation_release(process, allocation);
+        return XXEMUL_STATUS_OK;
+    }
+    if (strcmp(name, "_aligned_msize") == 0 || strcmp(name, "_o__aligned_msize") == 0) {
+        uint64_t raw = 0u, user_size = 0u;
+        if (!arg[0]) {
+            *result = word_size == 8u ? UINT64_MAX : UINT32_MAX;
+            return win_crt_invalid_errno(process, api->module, 22u);
+        }
+        if (!win_load(process, arg[0] - 8u, 8u, &raw) || !win_load(process, arg[0] - 16u, 8u, &user_size))
+            return XXEMUL_STATUS_ADDRESS_FAULT;
+        if (!win_find_allocation(process, raw)) {
+            *result = word_size == 8u ? UINT64_MAX : UINT32_MAX;
+            return win_crt_errno(process, 22u);
+        }
+        *result = user_size;
+        return XXEMUL_STATUS_OK;
+    }
+    if (strcmp(name, "_aligned_realloc") == 0 || strcmp(name, "_o__aligned_realloc") == 0 ||
+        strcmp(name, "_aligned_recalloc") == 0 || strcmp(name, "_o__aligned_recalloc") == 0) {
+        const int is_recalloc = strstr(name, "recalloc") != NULL;
+        const uint64_t new_size = is_recalloc ? arg[1] * arg[2] : arg[1];
+        uint64_t align = is_recalloc ? arg[3] : arg[2];
+        uint64_t old_raw = 0u, old_size = 0u, raw, aligned;
+        if (!align) align = word_size;
+        if ((align & (align - 1u)) != 0u || (is_recalloc && arg[2] && new_size / arg[2] != arg[1])) {
+            *result = 0u;
+            return win_crt_invalid_errno(process, api->module, 22u);
+        }
+        if (align < 16u) align = 16u;
+        if (arg[0] && new_size == 0u) {
+            if (!win_load(process, arg[0] - 8u, 8u, &old_raw)) return XXEMUL_STATUS_ADDRESS_FAULT;
+            win_allocation *allocation = win_find_allocation(process, old_raw);
+            if (!allocation) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            win_allocation_release(process, allocation);
+            *result = 0u;
+            return XXEMUL_STATUS_OK;
+        }
+        if (arg[0]) {
+            if (!win_load(process, arg[0] - 8u, 8u, &old_raw) || !win_load(process, arg[0] - 16u, 8u, &old_size))
+                return XXEMUL_STATUS_ADDRESS_FAULT;
+            if (!win_find_allocation(process, old_raw)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        }
+        raw = win_heap_alloc(process, new_size + align + 16u);
+        if (!raw) {
+            *result = 0u;
+            return win_crt_errno(process, 12u);
+        }
+        aligned = (raw + 16u + (align - 1u)) & ~(align - 1u);
+        if (!win_store(process, aligned - 8u, 8u, raw) || !win_store(process, aligned - 16u, 8u, new_size)) {
+            win_allocation_release(process, win_find_allocation(process, raw));
+            return XXEMUL_STATUS_ADDRESS_FAULT;
+        }
+        if (arg[0] && old_size) {
+            uint64_t copy_size = old_size < new_size ? old_size : new_size;
+            for (uint64_t ci = 0u; ci < copy_size; ++ci) {
+                uint64_t b = 0u;
+                if (!win_load(process, arg[0] + ci, 1u, &b) || !win_store(process, aligned + ci, 1u, b))
+                    return XXEMUL_STATUS_ADDRESS_FAULT;
+            }
+            win_allocation_release(process, win_find_allocation(process, old_raw));
+        }
+        if (is_recalloc && new_size > old_size) {
+            xxemul_status fstatus = win_crt_fill(process, aligned + old_size, 0u, new_size - old_size);
+            if (fstatus != XXEMUL_STATUS_OK) return fstatus;
+        }
+        *result = aligned;
+        return XXEMUL_STATUS_OK;
+    }
 call_realloc:
     if (strcmp(name, "realloc") == 0 || strcmp(name, "_realloc_crt") == 0 || strcmp(name, "_realloc_dbg") == 0 ||
         strcmp(name, "_expand") == 0 || strcmp(name, "_expand_dbg") == 0) {
@@ -23938,6 +24204,65 @@ call_realloc:
         if (copy_status != XXEMUL_STATUS_OK) return copy_status;
         win_allocation_release(process, allocation);
         return XXEMUL_STATUS_OK;
+    }
+    if (strcmp(name, "_recalloc") == 0 || strcmp(name, "_recalloc_dbg") == 0 || strcmp(name, "_o__recalloc") == 0) {
+        const int explicit_debug = win_suffix(name, "_dbg");
+        const uint64_t new_size = arg[1] * arg[2];
+        if (arg[2] != 0u && new_size / arg[2] != arg[1]) {
+            *result = 0u;
+            return win_crt_errno(process, 12u);
+        }
+        win_allocation *allocation = arg[0] ? win_find_allocation(process, arg[0]) : NULL;
+        if (allocation && allocation->debug_block) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        win_allocation *debug_allocation = allocation ? NULL : win_crt_debug_find(process, arg[0]);
+        if (explicit_debug || (debug_allocation && debug_allocation->debug_block) ||
+            (!arg[0] && win_equal(api->module, "ucrtbased.dll"))) {
+            win_format_buffer reports = {0};
+            const uint32_t type = explicit_debug ? (uint32_t)arg[3] : WIN_CRT_NORMAL_BLOCK;
+            const uint64_t file = explicit_debug ? arg[4] : 0u;
+            const uint32_t line = explicit_debug ? (uint32_t)arg[5] : 0u;
+            uint64_t old_size = 0u;
+            xxemul_status status;
+            if (!arg[0]) {
+                status = win_crt_debug_alloc(process, new_size, type, file, line, 1, &reports, result);
+            } else if (!debug_allocation || !debug_allocation->debug_block) {
+                return win_crt_errno(process, 22u);
+            } else {
+                win_crt_block_header block;
+                if (!win_crt_debug_header_read(process, debug_allocation->address, &block)) return XXEMUL_STATUS_ADDRESS_FAULT;
+                old_size = block.size;
+                status = win_crt_debug_resize(process, debug_allocation, new_size, type, file, line, 0, &reports, result);
+                if (status == XXEMUL_STATUS_OK && *result && new_size > old_size) {
+                    status = win_crt_fill(process, *result + old_size, 0u, new_size - old_size);
+                }
+            }
+            if (status == XXEMUL_STATUS_OK) return win_crt_debug_reports(process, &reports, 1, result);
+            free(reports.bytes);
+            return status;
+        }
+        if (arg[0] == 0u) {
+            *result = win_heap_alloc(process, new_size);
+            if (*result == 0u) return win_crt_errno(process, 12u);
+            return win_crt_fill(process, *result, 0u, new_size);
+        }
+        if (allocation == NULL) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        if (new_size == 0u) {
+            win_allocation_release(process, allocation);
+            *result = 0u;
+            return XXEMUL_STATUS_OK;
+        }
+        if (new_size <= allocation->size) {
+            allocation->size = new_size;
+            *result = arg[0];
+            return XXEMUL_STATUS_OK;
+        }
+        const uint64_t old_size = allocation->size;
+        *result = win_heap_alloc(process, new_size);
+        if (*result == 0u) return win_crt_errno(process, 12u);
+        xxemul_status copy_status = win_crt_copy(process, *result, arg[0], old_size);
+        if (copy_status != XXEMUL_STATUS_OK) return copy_status;
+        win_allocation_release(process, allocation);
+        return win_crt_fill(process, *result + old_size, 0u, new_size - old_size);
     }
 call_copy:
     if (strcmp(name, "memcpy") == 0 || strcmp(name, "memmove") == 0) {
@@ -24155,6 +24480,30 @@ call_ctype:
         if ((integer_conversion & WIN_INTEGER_64) && api->abi_x86_32 && status == XXEMUL_STATUS_OK)
             process->emulator->x86.gpr[XXEMUL_X86_RDX] = (uint32_t)(*result >> 32u);
         return status;
+    }
+    if (strcmp(name, "_strrev") == 0 || strcmp(name, "_wcsrev") == 0) {
+        const uint8_t width = name[1] == 'w' ? 2u : 1u;
+        uint64_t count = 0u;
+        if (!arg[0]) {
+            *result = 0u;
+            return win_crt_invalid_errno(process, api->module, 22u);
+        }
+        while (count < 1048576u) {
+            uint64_t ch = 0u;
+            if (!win_load(process, arg[0] + count * width, width, &ch)) return XXEMUL_STATUS_ADDRESS_FAULT;
+            if (ch == 0u) break;
+            ++count;
+        }
+        for (uint64_t lo = 0u, hi = count ? count - 1u : 0u; lo < hi; ++lo, --hi) {
+            uint64_t a = 0u, b = 0u;
+            if (!win_load(process, arg[0] + lo * width, width, &a) ||
+                !win_load(process, arg[0] + hi * width, width, &b) ||
+                !win_store(process, arg[0] + lo * width, width, b) ||
+                !win_store(process, arg[0] + hi * width, width, a))
+                return XXEMUL_STATUS_ADDRESS_FAULT;
+        }
+        *result = arg[0];
+        return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "mbrlen") == 0) {
         *result = arg[0] != 0 ? 1u : 0u;
@@ -24493,8 +24842,12 @@ call_wcscmp:
     if (strcmp(name, "LCMapStringW") == 0 || strcmp(name, "LCMapStringEx") == 0) {
         /* LCMapStringEx(lpLocaleName, dwMapFlags, lpSrcStr, cchSrc, lpDestStr,
          * cchDest, ...): arguments 1..5 (flags, src, cchSrc, dest, cchDest)
-         * line up with LCMapStringW, so the same mapping body serves both. The
-         * UCRT locale start-up (VS2012+) faults if this returns failure. */
+         * line up with LCMapStringW, so the same mapping body serves both. */
+        uint32_t flags = (uint32_t)arg[1];
+        if ((flags & 0x00000400u) != 0u) {
+            *result = win_nls_sortkey(process, flags, arg[2], (int32_t)arg[3], arg[4], (int32_t)arg[5]);
+            return XXEMUL_STATUS_OK;
+        }
         int cch_src = (int)arg[3];
         int cch_dest = (int)arg[5];
         if (cch_src <= 0) {
@@ -24513,16 +24866,19 @@ call_wcscmp:
             *result = (uint32_t)cch_src;
             return XXEMUL_STATUS_OK;
         }
-        int count = cch_src < cch_dest ? cch_src : cch_dest;
-        int i;
-        for (i = 0; i < count; ++i) {
+        if (cch_dest < cch_src) {
+            process->last_error = 122u;
+            *result = 0u;
+            return XXEMUL_STATUS_OK;
+        }
+        for (int i = 0; i < cch_src; ++i) {
             uint64_t w = 0;
             if (!win_load(process, arg[2] + (uint64_t)i * 2u, 2u, &w)) break;
-            if ((arg[1] & 0x00000100u) != 0 && w >= 'A' && w <= 'Z') w += 32;
-            else if ((arg[1] & 0x00000200u) != 0 && w >= 'a' && w <= 'z') w -= 32;
+            if ((flags & 0x00000100u) != 0u) w = win_nls_towlower((uint16_t)w);
+            else if ((flags & 0x00000200u) != 0u) w = win_nls_towupper((uint16_t)w);
             win_store(process, arg[4] + (uint64_t)i * 2u, 2u, w);
         }
-        *result = (uint32_t)count;
+        *result = (uint32_t)cch_src;
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "GetStringTypeW") == 0) return win_string_type(process, (uint32_t)arg[0], arg[1], arg[2], arg[3], 2u, result);
@@ -24535,60 +24891,12 @@ call_wcscmp:
         *result = 1u;
         return XXEMUL_STATUS_OK;
     }
-    if (strcmp(name, "CompareStringW") == 0 || strcmp(name, "CompareStringA") == 0) {
-        int is_wide = strcmp(name, "CompareStringW") == 0;
-        int step = is_wide ? 2 : 1;
-        uint64_t i = 0;
-        int cmp = 0;
-        for (;; ++i) {
-            uint64_t c1 = 0, c2 = 0;
-            int has1 = (arg[3] == (uint64_t)(int64_t)-1) || (i < arg[3]);
-            int has2 = (arg[5] == (uint64_t)(int64_t)-1) || (i < arg[5]);
-            if (!has1 && !has2) {
-                cmp = 0;
-                break;
-            }
-            if (has1) win_load(process, arg[2] + i * (uint64_t)step, (uint8_t)step, &c1);
-            if (has2) win_load(process, arg[4] + i * (uint64_t)step, (uint8_t)step, &c2);
-            if (arg[1] & 1u) {
-                if (c1 >= 'A' && c1 <= 'Z') c1 += 32;
-                if (c2 >= 'A' && c2 <= 'Z') c2 += 32;
-            }
-            if (c1 != c2) {
-                cmp = c1 < c2 ? -1 : 1;
-                break;
-            }
-            if (c1 == 0) {
-                cmp = 0;
-                break;
-            }
-        }
-        *result = cmp < 0 ? 1u : cmp == 0 ? 2u : 3u;
+    if (strcmp(name, "CompareStringW") == 0 || strcmp(name, "CompareStringEx") == 0 || strcmp(name, "CompareStringA") == 0) {
+        *result = win_nls_compare(process, (uint32_t)arg[1], arg[2], (int32_t)arg[3], arg[4], (int32_t)arg[5], strcmp(name, "CompareStringA") != 0);
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "FoldStringW") == 0) {
-        int count = (int)arg[2];
-        if (count < 0) {
-            uint64_t len = 0;
-            for (;; ++len) {
-                uint64_t w = 0;
-                if (!win_load(process, arg[1] + len * 2u, 2u, &w) || w == 0) {
-                    ++len;
-                    break;
-                }
-            }
-            count = (int)len;
-        }
-        if (arg[3] != 0 && arg[4] > 0) {
-            int n = count < (int)arg[4] ? count : (int)arg[4];
-            int i;
-            for (i = 0; i < n; ++i) {
-                uint64_t w = 0;
-                win_load(process, arg[1] + (uint64_t)i * 2u, 2u, &w);
-                win_store(process, arg[3] + (uint64_t)i * 2u, 2u, w);
-            }
-        }
-        *result = (uint32_t)count;
+        *result = win_nls_fold(process, (uint32_t)arg[0], arg[1], (int32_t)arg[2], arg[3], (int32_t)arg[4]);
         return XXEMUL_STATUS_OK;
     }
     if (win_equal(name, "FormatMessageA") || win_equal(name, "FormatMessageW"))

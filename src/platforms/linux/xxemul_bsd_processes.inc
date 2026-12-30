@@ -24,10 +24,10 @@ typedef struct bsd_mode_entry {
     char path[1100];
 } bsd_mode_entry;
 
-enum { BSD_LINK_FILE, BSD_LINK_ALIAS, BSD_LINK_SYMLINK };
+enum { BSD_LINK_FILE, BSD_LINK_ALIAS, BSD_LINK_SYMLINK, TUX_LINK_FIFO };
 typedef struct bsd_link_entry {
     struct bsd_link_entry *next;
-    unsigned kind;
+    unsigned kind, fifo_mode;
     uint64_t inode;
     char name[1100], target[1100];
 } bsd_link_entry;
@@ -48,6 +48,7 @@ struct bsd_family {
 
 #include "xxemul_bsd_modes.inc"
 #include "xxemul_bsd_links.inc"
+#include "xxemul_linux_fifo.inc"
 
 static int bsd_family_new(xxemul_linux_process *process)
 {
@@ -459,26 +460,35 @@ static uint64_t bsd_pipe(xxemul_linux_process *process, uint64_t flags, uint64_t
 /* The last descriptor of one end is closed. */
 static void bsd_pipe_end(xxemul_linux_process *process, linux_file *file)
 {
-    if (file->peer >= 3 && file->peer < LINUX_MAX_FILES) process->files[file->peer].peer = -1;
+    if (file->pipe == TUX_FIFO) tux_close_fifo(process, file);
+    else if (file->peer >= 3 && file->peer < LINUX_MAX_FILES) process->files[file->peer].peer = -1;
     file->peer = -1;
     if (process->family) ++process->family->changes;
 }
 
 static int bsd_pipe_ready(const xxemul_linux_process *process, const linux_file *file, int writing, uint64_t *data)
 {
-    const linux_file *reader = file->pipe == BSD_PIPE_READ ? file : file->peer >= 0 ? &process->files[file->peer] : NULL;
+    const linux_file *reader = file->pipe == TUX_FIFO ? tux_fifo_buffer(process, file) :
+                               file->pipe == BSD_PIPE_READ ? file : file->peer >= 0 ? &process->files[file->peer] : NULL;
     const uint64_t held = reader == NULL ? 0u : reader->size - (size_t)reader->offset;
-    if (writing != (file->pipe == BSD_PIPE_WRITE)) return 0;
+    if (file->pipe == TUX_FIFO) {
+        if ((file->status & 3u) == (writing ? 2u : 3u)) return 0;
+    } else if (writing != (file->pipe == BSD_PIPE_WRITE)) return 0;
     *data = writing ? (held < BSD_PIPE_ROOM ? BSD_PIPE_ROOM - held : 0u) : held;
     return *data != 0u || file->peer < 0;
 }
 
 static uint64_t bsd_pipe_take(xxemul_linux_process *process, linux_file *file, uint64_t address, uint64_t count)
 {
-    size_t held = file->offset < file->size ? file->size - (size_t)file->offset : 0u;
-    if (file->pipe != BSD_PIPE_READ) return linux_error(LINUX_EBADF);
+    size_t held;
+    const int eof = file->peer < 0;
+    if (file->pipe == TUX_FIFO) {
+        if ((file->status & 3u) == 3u) return linux_error(LINUX_EBADF);
+        file = tux_fifo_buffer(process, file);
+    } else if (file->pipe != BSD_PIPE_READ) return linux_error(LINUX_EBADF);
+    held = file->offset < file->size ? file->size - (size_t)file->offset : 0u;
     if (!count) return 0;
-    if (!held) return file->peer < 0 ? 0 : linux_error(BSD_EAGAIN);
+    if (!held) return eof ? 0 : linux_error(BSD_EAGAIN);
     if (count < held) held = (size_t)count;
     if (!linux_guest_write(process, address, file->data + (size_t)file->offset, held)) return linux_error(LINUX_EFAULT);
     file->offset += held;
@@ -490,11 +500,11 @@ static uint64_t bsd_pipe_take(xxemul_linux_process *process, linux_file *file, u
 static uint64_t bsd_pipe_put(xxemul_linux_process *process, linux_file *file, uint64_t address, uint64_t count)
 {
     linux_file *reader;
-    if (file->pipe != BSD_PIPE_WRITE) return linux_error(LINUX_EBADF);
+    if (file->pipe != BSD_PIPE_WRITE && !(file->pipe == TUX_FIFO && (file->status & 3u) != 2u)) return linux_error(LINUX_EBADF);
     if (file->peer < 0) return linux_error(32); /* EPIPE */
     if (count > 16u * 1024u * 1024u) count = 16u * 1024u * 1024u;
     if (!count) return 0;
-    reader = &process->files[file->peer];
+    reader = file->pipe == TUX_FIFO ? tux_fifo_buffer(process, file) : &process->files[file->peer];
     if (reader->offset) {
         memmove(reader->data, reader->data + (size_t)reader->offset, reader->size - (size_t)reader->offset);
         reader->size -= (size_t)reader->offset;
@@ -535,7 +545,7 @@ static uint64_t bsd_write(xxemul_linux_process *process, int fd, uint64_t addres
     const linux_file *file = linux_fd(process, fd);
     uint64_t data;
     (void)netbsd_wait_again(process, &data);
-    if (file != NULL && file->pipe == BSD_PIPE_WRITE) {
+    if (file != NULL && (file->pipe == BSD_PIPE_WRITE || (file->pipe == TUX_FIFO && (file->status & 3u) != 2u))) {
         if (file->peer < 0) {
             (void)freebsd_signal(process, freebsd_self(process), 13u); /* SIGPIPE */
             return linux_error(32);

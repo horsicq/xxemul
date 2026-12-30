@@ -1,5 +1,6 @@
 /* UTF-16 at the ABI boundary, Unicode scalars for normalization and IDN. */
 #include "xxemul_windows_unicode_data.inc"
+#include "xxemul_windows_casemap.inc"
 
 typedef struct win_nls_scalars {
     uint32_t *data;
@@ -337,6 +338,299 @@ done:
     free(normalized.data);
     free(domain.data);
     p->last_error = error;
+    return result;
+}
+
+static uint16_t win_nls_towupper(uint16_t ch)
+{
+    size_t left = 0u, right = WIN_NLS_COUNT(win_bmp_upper_runs);
+    while (left < right) {
+        size_t mid = (left + right) / 2u;
+        if (win_bmp_upper_runs[mid].last < ch) left = mid + 1u;
+        else right = mid;
+    }
+    if (left < WIN_NLS_COUNT(win_bmp_upper_runs) && ch >= win_bmp_upper_runs[left].first && ch <= win_bmp_upper_runs[left].last)
+        return (uint16_t)((int32_t)ch + win_bmp_upper_runs[left].delta);
+    return ch;
+}
+
+static uint16_t win_nls_towlower(uint16_t ch)
+{
+    size_t left = 0u, right = WIN_NLS_COUNT(win_bmp_lower_runs);
+    while (left < right) {
+        size_t mid = (left + right) / 2u;
+        if (win_bmp_lower_runs[mid].last < ch) left = mid + 1u;
+        else right = mid;
+    }
+    if (left < WIN_NLS_COUNT(win_bmp_lower_runs) && ch >= win_bmp_lower_runs[left].first && ch <= win_bmp_lower_runs[left].last)
+        return (uint16_t)((int32_t)ch + win_bmp_lower_runs[left].delta);
+    return ch;
+}
+
+static int win_nls_word_punct(uint16_t ch, uint8_t *w0, uint8_t *w1)
+{
+    if (ch == 0x0027u) { if (w0) *w0 = 0x80u; if (w1) *w1 = 0x12u; return 1; }
+    if (ch == 0x002du || ch == 0x2010u || ch == 0x2011u || ch == 0x2212u) {
+        if (w0) *w0 = 0x82u;
+        if (w1) *w1 = 0x12u;
+        return 1;
+    }
+    return 0;
+}
+
+static uint32_t win_nls_read_utf16(xxemul_windows *p, uint64_t addr, int32_t count, uint16_t **out, int *terminated)
+{
+    size_t cap = count > 0 ? (size_t)count : 64u, len = 0u;
+    uint16_t *buf = (uint16_t *)malloc(cap * sizeof(uint16_t));
+    if (!buf) { p->last_error = 8u; return 0u; }
+    *terminated = 0;
+    size_t limit = count >= 0 ? (size_t)count : (WIN_MAX_IO / 2u);
+    for (size_t i = 0u; i < limit; ++i) {
+        uint64_t w = 0u;
+        if (!win_load(p, addr + i * 2u, 2u, &w)) { free(buf); p->last_error = 998u; return 0u; }
+        if (count < 0 && w == 0u) { *terminated = 1; break; }
+        if (len == cap) {
+            cap *= 2u;
+            uint16_t *nb = (uint16_t *)realloc(buf, cap * sizeof(uint16_t));
+            if (!nb) { free(buf); p->last_error = 8u; return 0u; }
+            buf = nb;
+        }
+        buf[len++] = (uint16_t)w;
+    }
+    *out = buf;
+    return (uint32_t)len;
+}
+
+static uint32_t win_nls_sortkey(xxemul_windows *p, uint32_t flags, uint64_t src, int32_t cch_src, uint64_t dst, int32_t cch_dst)
+{
+    uint16_t *units = NULL;
+    int terminated = 0;
+    size_t len = 0u;
+    if (!src || cch_src == 0 || cch_dst < 0 || (cch_dst > 0 && !dst)) { p->last_error = 87u; return 0u; }
+    len = win_nls_read_utf16(p, src, cch_src, &units, &terminated);
+    if (p->last_error && p->last_error != 0u && !units) return 0u;
+    while (len > 0u && units[len - 1u] == 0u) --len;
+
+    const int ignore_case = (flags & 1u) != 0u;
+    const int string_sort = (flags & 0x1000u) != 0u;
+    size_t max_bytes = len * 7u + 16u;
+    uint8_t *key = (uint8_t *)malloc(max_bytes);
+    if (!key) { free(units); p->last_error = 8u; return 0u; }
+    size_t k = 0u;
+
+    /* Primary weights */
+    for (size_t i = 0u; i < len; ++i) {
+        uint16_t ch = units[i];
+        if (!string_sort && win_nls_word_punct(ch, NULL, NULL)) continue;
+        uint16_t f = ignore_case ? win_nls_towlower(ch) : win_nls_towlower(ch);
+        if (f >= '0' && f <= '9') { key[k++] = 0x0du; key[k++] = (uint8_t)(0x19u + (f - '0')); }
+        else if (f >= 'a' && f <= 'z') { key[k++] = 0x0eu; key[k++] = (uint8_t)(0x02u + (f - 'a')); }
+        else if (f == ' ') { key[k++] = 0x07u; key[k++] = 0x02u; }
+        else if (string_sort && win_nls_word_punct(ch, NULL, NULL)) { key[k++] = 0x06u; key[k++] = (uint8_t)(ch == '\'' ? 0x02u : 0x03u); }
+        else { key[k++] = (uint8_t)(0x10u + (f >> 7u)); key[k++] = (uint8_t)(0x02u + (f & 0x7fu)); }
+    }
+    key[k++] = 0x01u;
+    /* Diacritic weights */
+    key[k++] = 0x01u;
+    /* Case weights */
+    if (!ignore_case) {
+        size_t case_start = k, last_upper = k;
+        for (size_t i = 0u; i < len; ++i) {
+            uint16_t ch = units[i];
+            if (!string_sort && win_nls_word_punct(ch, NULL, NULL)) continue;
+            if (win_nls_towlower(ch) != ch) {
+                key[k++] = 0x12u;
+                last_upper = k;
+            } else {
+                key[k++] = 0x02u;
+            }
+        }
+        k = last_upper > case_start ? last_upper : case_start;
+    }
+    key[k++] = 0x01u;
+    /* Extra weights */
+    key[k++] = 0x01u;
+    /* Word-sort punctuation weights */
+    if (!string_sort) {
+        size_t pos = 0u;
+        for (size_t i = 0u; i < len; ++i) {
+            uint8_t w0 = 0u, w1 = 0u;
+            if (win_nls_word_punct(units[i], &w0, &w1)) {
+                key[k++] = 0xffu;
+                key[k++] = (uint8_t)(0xffu - (pos & 0xffu));
+                key[k++] = w0;
+                key[k++] = w1;
+            } else {
+                ++pos;
+            }
+        }
+    }
+    key[k++] = 0x00u;
+
+    uint32_t ret = (uint32_t)k;
+    if (cch_dst == 0 || dst == 0u) {
+        p->last_error = 0u;
+    } else if ((size_t)cch_dst < k) {
+        p->last_error = 122u;
+        ret = 0u;
+    } else {
+        if (!win_write(p, dst, key, k)) ret = 0u;
+        else p->last_error = 0u;
+    }
+    free(key);
+    free(units);
+    return ret;
+}
+
+static uint32_t win_nls_compare(xxemul_windows *p, uint32_t flags, uint64_t s1, int32_t n1, uint64_t s2, int32_t n2, int is_wide)
+{
+    if (!s1 || !s2) { p->last_error = 87u; return 0u; }
+    const int ignore_case = (flags & 1u) != 0u;
+    const int string_sort = (flags & 0x1000u) != 0u;
+    size_t cap1 = n1 > 0 ? (size_t)n1 : 64u, cap2 = n2 > 0 ? (size_t)n2 : 64u;
+    uint16_t *u1 = (uint16_t *)malloc(cap1 * sizeof(uint16_t));
+    uint16_t *u2 = (uint16_t *)malloc(cap2 * sizeof(uint16_t));
+    size_t l1 = 0u, l2 = 0u;
+    if (!u1 || !u2) { free(u1); free(u2); p->last_error = 8u; return 0u; }
+    for (int side = 0; side < 2; ++side) {
+        uint64_t addr = side == 0 ? s1 : s2;
+        int32_t cnt = side == 0 ? n1 : n2;
+        size_t limit = cnt >= 0 ? (size_t)cnt : (WIN_MAX_IO / 2u);
+        uint16_t **arr = side == 0 ? &u1 : &u2;
+        size_t *cap = side == 0 ? &cap1 : &cap2;
+        size_t *len = side == 0 ? &l1 : &l2;
+        uint8_t step = is_wide ? 2u : 1u;
+        for (size_t i = 0u; i < limit; ++i) {
+            uint64_t c = 0u;
+            if (!win_load(p, addr + i * step, step, &c)) { free(u1); free(u2); p->last_error = 998u; return 0u; }
+            if (cnt < 0 && c == 0u) break;
+            if (*len == *cap) {
+                *cap *= 2u;
+                uint16_t *nb = (uint16_t *)realloc(*arr, *cap * sizeof(uint16_t));
+                if (!nb) { free(u1); free(u2); p->last_error = 8u; return 0u; }
+                *arr = nb;
+            }
+            (*arr)[(*len)++] = (uint16_t)c;
+        }
+    }
+
+    int cmp = 0;
+    /* Primary pass */
+    size_t i1 = 0u, i2 = 0u;
+    while (i1 < l1 || i2 < l2) {
+        while (i1 < l1 && !string_sort && win_nls_word_punct(u1[i1], NULL, NULL)) ++i1;
+        while (i2 < l2 && !string_sort && win_nls_word_punct(u2[i2], NULL, NULL)) ++i2;
+        if (i1 >= l1 && i2 >= l2) break;
+        if (i1 >= l1) { cmp = -1; break; }
+        if (i2 >= l2) { cmp = 1; break; }
+        uint16_t c1 = win_nls_towlower(u1[i1++]), c2 = win_nls_towlower(u2[i2++]);
+        if (c1 != c2) { cmp = c1 < c2 ? -1 : 1; break; }
+    }
+    /* Case pass */
+    if (cmp == 0 && !ignore_case) {
+        i1 = 0u; i2 = 0u;
+        while (i1 < l1 || i2 < l2) {
+            while (i1 < l1 && !string_sort && win_nls_word_punct(u1[i1], NULL, NULL)) ++i1;
+            while (i2 < l2 && !string_sort && win_nls_word_punct(u2[i2], NULL, NULL)) ++i2;
+            if (i1 >= l1 || i2 >= l2) break;
+            uint16_t c1 = u1[i1++], c2 = u2[i2++];
+            if (c1 != c2) {
+                int up1 = win_nls_towlower(c1) != c1, up2 = win_nls_towlower(c2) != c2;
+                if (up1 != up2) cmp = up1 ? 1 : -1;
+                else cmp = c1 < c2 ? -1 : 1;
+                break;
+            }
+        }
+    }
+    /* Word-sort punctuation pass */
+    if (cmp == 0 && !string_sort) {
+        size_t p1 = 0u, p2 = 0u;
+        i1 = 0u; i2 = 0u;
+        for (;;) {
+            uint8_t a0 = 0u, a1 = 0u, b0 = 0u, b1 = 0u;
+            while (i1 < l1 && !win_nls_word_punct(u1[i1], &a0, &a1)) { ++p1; ++i1; }
+            while (i2 < l2 && !win_nls_word_punct(u2[i2], &b0, &b1)) { ++p2; ++i2; }
+            if (i1 >= l1 && i2 >= l2) break;
+            if (i1 >= l1) { cmp = -1; break; }
+            if (i2 >= l2) { cmp = 1; break; }
+            if (p1 != p2) { cmp = p1 < p2 ? 1 : -1; break; }
+            if (a0 != b0) { cmp = a0 < b0 ? -1 : 1; break; }
+            if (a1 != b1) { cmp = a1 < b1 ? -1 : 1; break; }
+            ++i1; ++i2;
+        }
+    }
+    free(u1);
+    free(u2);
+    p->last_error = 0u;
+    return cmp < 0 ? 1u : cmp == 0 ? 2u : 3u;
+}
+
+static uint32_t win_nls_fold(xxemul_windows *p, uint32_t flags, uint64_t src, int32_t cch_src, uint64_t dst, int32_t cch_dst)
+{
+    if (!src || cch_src == 0 || cch_dst < 0 || (cch_dst > 0 && !dst)) { p->last_error = 87u; return 0u; }
+    win_nls_scalars input = {0}, normalized = {0};
+    int terminated = cch_src < 0;
+    size_t limit = cch_src >= 0 ? (size_t)cch_src : (WIN_MAX_IO / 2u);
+    uint32_t result = 0u;
+    for (size_t i = 0u; i < limit; ++i) {
+        uint64_t cp = 0u;
+        if (!win_load(p, src + i * 2u, 2u, &cp)) { p->last_error = 998u; goto done; }
+        if (terminated && cp == 0u) break;
+        if (cp >= 0xd800u && cp <= 0xdbffu && i + 1u < limit) {
+            uint64_t low = 0u;
+            if (win_load(p, src + (i + 1u) * 2u, 2u, &low) && low >= 0xdc00u && low <= 0xdfffu) {
+                cp = 0x10000u + ((cp - 0xd800u) << 10u) + (low - 0xdc00u);
+                ++i;
+            }
+        }
+        if (!win_nls_push(&input, (uint32_t)cp)) { p->last_error = 8u; goto done; }
+    }
+    uint32_t form = (flags & 0x40u) ? 2u : 1u;
+    if (flags & 0x10u) form |= 4u;
+    if ((flags & (0x10u | 0x20u | 0x40u)) != 0u) {
+        if (!win_nls_normalize(&input, &normalized, form)) { p->last_error = 8u; goto done; }
+    } else {
+        for (size_t i = 0u; i < input.count; ++i)
+            if (!win_nls_push(&normalized, input.data[i])) { p->last_error = 8u; goto done; }
+    }
+    if (flags & 0x80u) {
+        static const uint16_t digit_bases[] = {
+            0x0660u, 0x06f0u, 0x07c0u, 0x0966u, 0x09e6u, 0x0a66u, 0x0ae6u, 0x0b66u, 0x0be6u,
+            0x0c66u, 0x0ce6u, 0x0d66u, 0x0de6u, 0x0e50u, 0x0ed0u, 0x0f20u, 0x1040u, 0x1090u,
+            0x17e0u, 0x1810u, 0x1946u, 0x19d0u, 0x1a80u, 0x1a90u, 0x1b50u, 0x1bb0u, 0x1c40u,
+            0x1c50u, 0xa620u, 0xa8d0u, 0xa900u, 0xa9d0u, 0xa9f0u, 0xaa50u, 0xabf0u, 0xff10u
+        };
+        for (size_t i = 0u; i < normalized.count; ++i) {
+            uint32_t cp = normalized.data[i];
+            for (size_t b = 0u; b < WIN_NLS_COUNT(digit_bases); ++b) {
+                if (cp >= digit_bases[b] && cp < digit_bases[b] + 10u) {
+                    normalized.data[i] = (uint32_t)('0' + (cp - digit_bases[b]));
+                    break;
+                }
+            }
+        }
+    }
+    if (terminated && !win_nls_push(&normalized, 0u)) { p->last_error = 8u; goto done; }
+    uint32_t needed = 0u;
+    for (size_t i = 0u; i < normalized.count; ++i) needed += normalized.data[i] > 0xffffu ? 2u : 1u;
+    if (cch_dst > 0 && (uint32_t)cch_dst < needed) { p->last_error = 122u; goto done; }
+    if (cch_dst > 0) {
+        size_t pos = 0u;
+        for (size_t i = 0u; i < normalized.count; ++i) {
+            uint32_t cp = normalized.data[i];
+            if (cp > 0xffffu) {
+                cp -= 0x10000u;
+                win_store(p, dst + (pos++) * 2u, 2u, (uint16_t)(0xd800u + (cp >> 10u)));
+                cp = 0xdc00u + (cp & 0x3ffu);
+            }
+            win_store(p, dst + (pos++) * 2u, 2u, (uint16_t)cp);
+        }
+    }
+    result = needed;
+    p->last_error = 0u;
+done:
+    free(input.data);
+    free(normalized.data);
     return result;
 }
 

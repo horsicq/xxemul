@@ -69,6 +69,8 @@ typedef enum bcl_kind {
     BCL_TASK,
     BCL_PARALLEL_QUERY,
     BCL_REGEX,
+    BCL_XML,
+    BCL_DYNAMIC,
     BCL_PROPERTY
 } bcl_kind;
 enum { BCL_NOT_STARTED, BCL_RUNNABLE, BCL_RUNNING, BCL_FINISHED, BCL_DELAYED, BCL_SUSPENDED };
@@ -750,6 +752,8 @@ static xxemul_status assembly_object(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm
 }
 static const char *parent_type(const char *type)
 {
+    if (!strncmp(type, "System.Runtime.CompilerServices.CallSite`1<", sizeof("System.Runtime.CompilerServices.CallSite`1<") - 1))
+        return "System.Runtime.CompilerServices.CallSite";
     if (!strcmp(type, "System.Text.UTF8Encoding") || !strcmp(type, "System.Text.ASCIIEncoding") ||
         !strcmp(type, "System.Text.UnicodeEncoding")) return "System.Text.Encoding";
     if (!strcmp(type, "System.IO.MemoryStream") || !strcmp(type, "System.IO.FileStream") || !strcmp(type, "System.IO.UnmanagedMemoryStream") ||
@@ -779,6 +783,10 @@ static const char *parent_type(const char *type)
         !strcmp(type, "System.Type")) return "System.Reflection.MemberInfo";
     if (!strcmp(type, "System.ResolveEventHandler")) return "System.MulticastDelegate";
     if (!strcmp(type, "System.MulticastDelegate")) return "System.Delegate";
+    if (!strcmp(type, "System.Xml.XmlDocument") || !strcmp(type, "System.Xml.XmlElement")) return "System.Xml.XmlNode";
+    if (!strcmp(type, "System.Xml.XmlText")) return "System.Xml.XmlCharacterData";
+    if (!strcmp(type, "System.Xml.XmlCharacterData")) return "System.Xml.XmlNode";
+    if (!strcmp(type, "System.Xml.XmlException")) return "System.SystemException";
     if (!strcmp(type, "System.ObjectDisposedException")) return "System.InvalidOperationException";
     if (!strcmp(type, "System.FieldAccessException") || !strcmp(type, "System.MissingMethodException")) return "System.MemberAccessException";
     if (!strcmp(type, "System.MemberAccessException")) return "System.SystemException";
@@ -1204,7 +1212,8 @@ static int bcl_collectible(bcl_kind kind)
            kind == BCL_LINKED_NODE || kind == BCL_LAZY || kind == BCL_EXCEPTION_DETAILS ||
            kind == BCL_THREAD || kind == BCL_WORK_ITEM || kind == BCL_WAIT_HANDLE || kind == BCL_TASK ||
            kind == BCL_TIMER || kind == BCL_SEMAPHORE || kind == BCL_PARALLEL_QUERY ||
-           kind == BCL_FILE_INFO || kind == BCL_PROCESS || kind == BCL_REGEX || kind == BCL_PROPERTY || kind == BCL_FIELD || kind == BCL_METHOD;
+           kind == BCL_FILE_INFO || kind == BCL_PROCESS || kind == BCL_REGEX || kind == BCL_XML ||
+           kind == BCL_DYNAMIC || kind == BCL_PROPERTY || kind == BCL_FIELD || kind == BCL_METHOD;
 }
 
 static void bcl_heap_roots(void *context, const xxemul_dotnet_vm *vm,
@@ -2106,6 +2115,11 @@ static int framework_assembly(const char *assembly)
                                         "System.Console",
                                         "System",
                                         "System.Core",
+                                        "System.Xml",
+                                        "System.Xml.Linq",
+                                        "System.Xml.ReaderWriter",
+                                        "System.Xml.XDocument",
+                                        "System.Xml.XmlDocument",
                                         "System.Numerics",
                                         "System.Runtime.Numerics",
                                         "System.Text.Encoding",
@@ -2849,6 +2863,8 @@ static xxemul_status primitive_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm 
 #include "xxemul_dotnet_text_files.inc"
 #include "xxemul_dotnet_legacy_collections.inc"
 #include "xxemul_dotnet_regex.inc"
+#include "xxemul_dotnet_xml.inc"
+#include "xxemul_dotnet_dynamic.inc"
 #include "xxemul_dotnet_reflection.inc"
 
 static void bcl_roots_visit(const xxemul_dotnet_bcl_host *h, const xxemul_dotnet_vm *vm,
@@ -3012,6 +3028,17 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
             return host_fail(h, XXEMUL_STATUS_INVALID_ARGUMENT, "native provider returned an incompatible scalar: %s", m->selector);
         if (native_binding->flags & 0x40u) h->native_last_error = last_error;
         return XXEMUL_STATUS_OK;
+    }
+    if (m->assembly_name && !strcmp(m->assembly_name, "Microsoft.CSharp"))
+        return dynamic_binder(h, vm, m, a, count, out);
+    if (m->assembly_name && !strcmp(m->assembly_name, "System.Core") &&
+        collection_type_is(m->type_name, "System.Runtime.CompilerServices.CallSite`1"))
+        return dynamic_site(h, vm, m, a, count, out);
+    if (m->has_this && count && a[0].kind == XXEMUL_DOTNET_VALUE_OBJECT && !strcmp(m->name, "Invoke") &&
+        xxemul_dotnet_is_core_assembly(m->assembly_name)) {
+        const bcl_object *target = lookup(h, vm, (uint32_t)a[0].bits);
+        if (target && target->kind == BCL_DYNAMIC && target->channel == DYNAMIC_TARGET)
+            return dynamic_invoke(h, vm, target, m, a, count, out);
     }
     generic_owner = strchr(m->type_name, '`') != NULL;
     binding = generic_owner ? 1 : bcl_bound_method(h, vm, m);
@@ -4048,6 +4075,10 @@ unsupported:
         }
         if (!strcmp(m->type_name, "System.Guid")) {
             status = bcl_guid_call(vm, m, a, count, out);
+            if (status != XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION) return status;
+        }
+        if (!strncmp(m->type_name, "System.Xml.", sizeof("System.Xml.") - 1)) {
+            status = bcl_xml_call(h, vm, m, a, count, out);
             if (status != XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION) return status;
         }
         if (!strncmp(m->type_name, "System.Text.RegularExpressions.", sizeof("System.Text.RegularExpressions.") - 1)) {

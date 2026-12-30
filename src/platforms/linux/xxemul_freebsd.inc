@@ -18,6 +18,8 @@
 #define BSD_SLEEP_CHANNEL UINT64_C(8)
 #define BSD_CHANGE_CHANNEL UINT64_C(9) /* until a process does something: reads or writes a pipe, ends */
 #define BSD_VFORK_CHANNEL UINT64_C(10)
+#define TUX_FIFO_CHANNEL UINT64_C(11)
+#define TUX_FIFO 4
 #define BSD_PIPE_READ 2
 #define BSD_PIPE_WRITE 3
 #define NETBSD_SUSPEND_CHANNEL(lid) ((uint64_t)(lid) | UINT64_C(1) << 41)
@@ -165,6 +167,14 @@ static void freebsd_ready(xxemul_linux_process *process, freebsd_thread *thread,
     if (thread->state != BSD_THREAD_WAITING) return;
     if (error && process->netbsd && thread->channel == NETBSD_SUSPEND_CHANNEL(thread->tid)) return; /* only _lwp_continue starts it */
     if (error && thread->channel == BSD_VFORK_CHANNEL) return;
+    if (process->tux && thread->channel == TUX_FIFO_CHANNEL) {
+        if (!error) { /* open already left the reserved descriptor in the result register */
+            thread->state = BSD_THREAD_READY;
+            thread->channel = 0;
+            return;
+        }
+        (void)linux_close(process, (int)thread->fifo_fd);
+    }
     thread->state = BSD_THREAD_READY;
     thread->channel = 0;
     if (thread->retry && !error) {
@@ -1216,13 +1226,13 @@ static uint64_t bsd_read(xxemul_linux_process *process, int fd, uint64_t address
     (void)netbsd_wait_again(process, &forever);
     if (file != NULL && file->pipe > 1) {
         uint64_t data;
-        if (file->pipe != BSD_PIPE_READ) return linux_error(LINUX_EBADF);
+        if (file->pipe != BSD_PIPE_READ && !(file->pipe == TUX_FIFO && (file->status & 3u) != 3u)) return linux_error(LINUX_EBADF);
         if (count && !(file->status & 4u) && !bsd_pipe_ready(process, file, 0, &data)) return bsd_wait_change(process);
     }
     if (file != NULL && file->open && file->pipe == 1 && count && file->offset >= file->size && file->refs > 1 && !(file->status & 4u))
         return netbsd_wait_files(process, BSD_FOREVER);
     forever = vector ? linux_readv(process, fd, address, count) : linux_read(process, fd, address, count);
-    if (process->tux && file && file->pipe == BSD_PIPE_READ && file->offset == file->size)
+    if (process->tux && file && (file->pipe == BSD_PIPE_READ || file->pipe == TUX_FIFO) && file->offset == file->size)
         tux_epoll_reset(process, file, 1u);
     return process->family ? bsd_socket_wait(process, fd, 0, forever) : forever;
 }

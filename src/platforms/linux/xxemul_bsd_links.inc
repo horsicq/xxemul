@@ -21,17 +21,20 @@ static bsd_link_entry *bsd_link_at(const xxemul_linux_process *process, const ch
     return NULL;
 }
 
+static int tux_fifo_live(const xxemul_linux_process *process, uint64_t inode);
+
 /* A promoted hard link keeps its original inode, even when the guest
  * subsequently creates another file at the vacated path. */
 static uint64_t bsd_new_inode(const xxemul_linux_process *process, const char *path)
 {
     uint64_t inode = freebsd_inode(path);
-    const bsd_link_entry *entry;
-    do {
+    for (;;) {
+        const bsd_link_entry *entry;
         for (entry = process->family ? process->family->links : NULL; entry; entry = entry->next)
-            if (entry->inode == inode) { ++inode; break; }
-    } while (entry);
-    return inode;
+            if (entry->inode == inode) break;
+        if (!entry && (!process->tux || !tux_fifo_live(process, inode))) return inode;
+        ++inode;
+    }
 }
 
 static uint64_t bsd_file_inode(const xxemul_linux_process *process, const char *path)
@@ -63,6 +66,7 @@ static void bsd_list_links(const xxemul_linux_process *process, freebsd_listing 
     for (entry = process->family->links; entry; entry = entry->next) {
         if (entry->kind == BSD_LINK_FILE || !bsd_link_child(listing->file->guest_path, entry->name)) continue;
         listing->link_inode = entry->inode;
+        listing->fifo = entry->kind == TUX_LINK_FIFO;
         listing->symbolic = entry->kind == BSD_LINK_SYMLINK;
         freebsd_add_entry(listing, strrchr(entry->name, '/') + 1, 0);
     }
@@ -81,6 +85,7 @@ static uint64_t bsd_resolve_links(xxemul_linux_process *process, char *path, int
             char folder[1100], expanded[2200];
             if (entry->kind == BSD_LINK_FILE || strncmp(path, entry->name, n)) continue;
             if (path[n] ? path[n] != '/' : !follow) continue;
+            if (entry->kind == TUX_LINK_FIFO) return path[n] ? linux_error(20) : 0;
             if (++depth > 40u) return linux_error(40);
             if (entry->kind == BSD_LINK_ALIAS) {
                 if (path[n]) return linux_error(20);
@@ -178,11 +183,16 @@ static uint64_t bsd_create_link(xxemul_linux_process *process, uint32_t number, 
         process->family->links = source;
     }
     entry->kind = symbolic || source->kind == BSD_LINK_SYMLINK ? BSD_LINK_SYMLINK : BSD_LINK_ALIAS;
+    if (source && source->kind == TUX_LINK_FIFO) {
+        entry->kind = TUX_LINK_FIFO;
+        entry->fifo_mode = source->fifo_mode;
+    }
     entry->inode = symbolic ? bsd_new_inode(process, name) : source->inode;
     strcpy(entry->name, name);
     strcpy(entry->target, source && source->kind == BSD_LINK_SYMLINK ? source->target : target);
     entry->next = process->family->links;
     process->family->links = entry;
+    if (process->tux) tux_notify(process, name, 0x100u, 0);
     return 0;
 }
 
@@ -266,6 +276,7 @@ static uint64_t bsd_rename_link(xxemul_linux_process *process, uint32_t number, 
             freebsd_flush(process, other, 1);
             bsd_forget_mode(process, other);
         }
+        if (process->tux) tux_notify_move(process, from, to, 0);
         strcpy(entry->name, to);
         return 0;
     }
@@ -279,8 +290,11 @@ static uint64_t bsd_rename_link(xxemul_linux_process *process, uint32_t number, 
     if (dest) bsd_drop_link(process, dest);
     freebsd_flush(process, other, 1);
     bsd_move_links(process, from, to, host, other);
+    if (process->tux) tux_notify_move(process, from, to, kind == 2 ? 0x40000000u : 0);
     return 0;
 }
+
+static void tux_fifo_chmod(xxemul_linux_process *process, uint64_t inode, unsigned mode);
 
 /* Return 1 for an operation completed here, otherwise leave the resolved
  * name for the ordinary host-backed operation. */
@@ -290,7 +304,7 @@ static int bsd_link_call(xxemul_linux_process *process, uint32_t number, const u
     const int remove = number == 10 || number == 137 || number == 503;
     const int rmdir = number == 137 || (number == 503 && (args[2] & 0x800u));
     const int mkdir = number == 136 || number == 496;
-    const int nofollow = (number == 552 || number == 490 || number == 489) && (args[3] & (process->openbsd ? 2u : 0x200u));
+    const int nofollow = !process->tux && (number == 552 || number == 490 || number == 489) && (args[3] & (process->openbsd ? 2u : 0x200u));
     bsd_link_entry *entry;
     if (!process->family->links) return 0;
     *result = bsd_resolve_links(process, path, !(readlink || rename || remove || mkdir || nofollow));
@@ -308,13 +322,19 @@ static int bsd_link_call(xxemul_linux_process *process, uint32_t number, const u
         return 0;
     }
     if (mkdir) *result = linux_error(17);
-    else if (remove) *result = rmdir ? linux_error(20) : bsd_remove_link(process, entry);
-    else if (readlink) {
+    else if (remove) {
+        *result = rmdir ? linux_error(20) : bsd_remove_link(process, entry);
+        if (process->tux && !*result) tux_notify(process, path, 0x200u, 0);
+    } else if (readlink) {
         const uint64_t *a = args + (number == 500);
         size_t length = strlen(entry->target);
         if (a[2] < length) length = (size_t)a[2];
         if (entry->kind != BSD_LINK_SYMLINK) *result = linux_error(LINUX_EINVAL);
         else *result = linux_guest_write(process, a[1], entry->target, length) ? length : linux_error(LINUX_EFAULT);
+    } else if (entry->kind == TUX_LINK_FIFO) {
+        *result = 0;
+        if (number == 15 || number == 490) tux_fifo_chmod(process, entry->inode, (unsigned)args[number == 490 ? 2 : 1]);
+        else if (number == 12) *result = linux_error(20);
     } else if (entry->kind == BSD_LINK_SYMLINK) {
         *result = number == 552 ? freebsd_stat(process, args[2], strlen(entry->target), 0120777u, entry->inode) :
                   number == 489 ? 0 : linux_error(95);

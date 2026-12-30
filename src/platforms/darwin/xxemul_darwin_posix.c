@@ -22,10 +22,16 @@
 
 #define GUEST_STRING_MAX (1024u * 1024u)
 #define GUEST_PATH_MAX 4096
+#define POSIX_FILES 128
 #define POSIX_VIRTUAL_FILES 4
 #define POSIX_VIRTUAL_HANDLES 16
 #define POSIX_VIRTUAL_FD_BASE 0x40000000u
+#ifdef _WIN32
+/* Host files and image files share the descriptor table on Windows. */
+#define POSIX_FAT_HANDLES (POSIX_FILES - 3)
+#else
 #define POSIX_FAT_HANDLES 8
+#endif
 #define POSIX_FAT_FD_BASE 0x50000000u
 #define POSIX_COMM_HANDLES 4
 #define POSIX_COMM_FD_BASE 0x60000000u
@@ -47,7 +53,6 @@
 #include <sys/xattr.h>
 #endif
 
-#define POSIX_FILES 128
 #define POSIX_DIRS 32
 #define GUEST_AT_FDCWD (-2)
 
@@ -87,6 +92,7 @@ struct xxemul_darwin_posix {
 #ifdef _WIN32
     uint64_t streams[3];
     int open[3], stream_end[3], stream_error[3];
+    char root_path[GUEST_PATH_MAX];
     uint64_t read_progress; /* of a stdin call that waits for the keyboard */
     xxemul_darwin_posix_allocate allocate;
     void *allocate_context;
@@ -119,6 +125,11 @@ struct xxemul_darwin_posix {
         uint64_t offset;
         int active;
         int writable;
+#ifdef _WIN32
+        int write_only;
+        unsigned stream_flags;
+        uint64_t stream;
+#endif
     } fat_handles[POSIX_FAT_HANDLES];
     /* Serial ports backed by the shared UART, reached via /dev/cu.* // /dev/tty.*
      * device nodes; works on every host (no confined filesystem needed). */
@@ -130,6 +141,11 @@ struct xxemul_darwin_posix {
     uint64_t image_base, image_limit, map_base, map_size, map_next, sparse_limit, dyld_entry;
     unsigned char *image_pages, *map_pages;
 };
+
+void xxemul_darwin_posix_set_errno_address(xxemul_darwin_posix *process, uint64_t address)
+{
+    process->errno_address = address;
+}
 
 /* fat_handles serves both mount kinds: a FAT image file or a host folder file. */
 static int darwin_mounted_close(xxemul_darwin_posix *p, int slot)
@@ -1946,7 +1962,14 @@ static const char *darwin_image_relative(xxemul_darwin_posix *p, const char *gue
 
 static int darwin_fat_slot(xxemul_darwin_posix *p, uint64_t fd)
 {
+#ifdef _WIN32
+    /* Darwin FILE has a 16-bit descriptor field. The console owns 0..2. */
+    if (fd >= 3 && fd - 3 < POSIX_FAT_HANDLES && p->fat_handles[fd - 3].io) return (int)(fd - 3);
+#endif
     if (fd < POSIX_FAT_FD_BASE || fd - POSIX_FAT_FD_BASE >= POSIX_FAT_HANDLES) return -1;
+#ifdef _WIN32
+    if (p->fat_handles[fd - POSIX_FAT_FD_BASE].io) return -1;
+#endif
     return p->fat_handles[fd - POSIX_FAT_FD_BASE].active ? (int)(fd - POSIX_FAT_FD_BASE) : -1;
 }
 
@@ -1966,6 +1989,9 @@ static uint64_t darwin_fat_read(xxemul_darwin_posix *p, int slot, uint64_t addre
 {
     unsigned char buffer[16384];
     uint64_t total = 0;
+#ifdef _WIN32
+    if (p->fat_handles[slot].write_only) { *error = EBADF; return UINT64_MAX; }
+#endif
     if (!guest_range(p, address, count)) { *error = EFAULT; return UINT64_MAX; }
     if (!darwin_mounted_seek(p, slot, p->fat_handles[slot].offset)) {
         *error = EINVAL; return UINT64_MAX;
@@ -2046,6 +2072,9 @@ static uint64_t darwin_folder_open(xxemul_darwin_posix *p, const char *root, con
     char host[4096];
     unsigned slot, access = (unsigned)(flags & 3u);
     int kind;
+#ifdef _WIN32
+    if (access == 3u) { *error = EINVAL; return UINT64_MAX; }
+#endif
     uint16_t rc = xxemul_host_resolve(root, relative, host, sizeof(host), (flags & 0x200u) != 0u);
     if (rc) { *error = rc == 5u ? EACCES : ENOENT; return UINT64_MAX; }
     kind = xxemul_host_path_kind(host);
@@ -2065,8 +2094,25 @@ static uint64_t darwin_folder_open(xxemul_darwin_posix *p, const char *root, con
     p->fat_handles[slot].active = 1;
     p->fat_handles[slot].writable = access != 0u;
     p->fat_handles[slot].append = (flags & 8u) != 0u;
+#ifdef _WIN32
+    p->fat_handles[slot].write_only = access == 1u;
+    return 3u + slot;
+#else
     return POSIX_FAT_FD_BASE + slot;
+#endif
 }
+
+#ifdef _WIN32
+/* Only a registered mount may introduce an absolute guest path. */
+static const char *darwin_host_root(xxemul_darwin_posix *p, const char *path, const char **relative)
+{
+    const char *root = xxemul_host_mounts_unix(&p->mounts, path, relative);
+    if (root) return root;
+    if (*path == '/' || *path == '\\' || strchr(path, ':')) return NULL;
+    *relative = path;
+    return p->root_path;
+}
+#endif
 
 /* macOS serial device nodes: /dev/cu.* and /dev/tty.*; a trailing digit 0-3
  * selects the COM port (default 0). Returns the 0-based port or -1. */
@@ -2239,8 +2285,9 @@ int xxemul_darwin_posix_syscall(xxemul_darwin_posix *p, uint64_t number, xxemul_
             result = POSIX_VIRTUAL_FD_BASE + slot;
         } else {
 #ifdef _WIN32
-            /* The Windows console backend has no confined host filesystem. */
-            error = ENOSYS;
+            const char *relative, *root = darwin_host_root(p, path, &relative);
+            if (!root) error = EACCES;
+            else result = darwin_folder_open(p, root, relative, b, &error);
 #else
             int fd;
             int flags = (b & 3u) == 2u ? O_RDWR : (b & 3u) == 1u ? O_WRONLY : O_RDONLY;
@@ -2412,10 +2459,6 @@ finished:
 }
 
 #ifdef _WIN32
-#include "xxfclib/strings/xx_string.h"
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-
 enum darwin_console_error {
     DARWIN_CONSOLE_EIO = 5,
     DARWIN_CONSOLE_EBADF = 9,
@@ -2427,16 +2470,6 @@ enum darwin_console_error {
     DARWIN_CONSOLE_ENOSYS = 78,
     DARWIN_CONSOLE_EOVERFLOW = 84
 };
-
-static int darwin_directory(const char *workdir)
-{
-    wchar_t *path = xx_str_utf8_to_unicode(workdir);
-    DWORD attributes;
-    if (!path) return 0;
-    attributes = GetFileAttributesW(path);
-    xx_str_wfree(path);
-    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-}
 
 static void console_error(xxemul_darwin_posix *p, unsigned code)
 {
@@ -2454,6 +2487,81 @@ static int console_stream(const xxemul_darwin_posix *p, uint64_t stream)
     if (p) for (descriptor = 0; descriptor < 3; ++descriptor)
         if (p->open[descriptor] && stream == p->streams[descriptor]) return descriptor;
     return -1;
+}
+
+static int darwin_file_stream(const xxemul_darwin_posix *p, uint64_t stream)
+{
+    if (p && stream) {
+        for (int i = 0; i < POSIX_FAT_HANDLES; ++i)
+            if (p->fat_handles[i].stream == stream) return i;
+    }
+    return -1;
+}
+
+static void darwin_stream_flags(xxemul_darwin_posix *p, int slot, unsigned flags)
+{
+    p->fat_handles[slot].stream_flags = flags;
+    (void)put(p, p->fat_handles[slot].stream + 16u, 2u, flags);
+}
+
+static uint64_t darwin_windows_open(xxemul_darwin_posix *p, const char *name, const uint64_t *args, int *error)
+{
+    char path[GUEST_PATH_MAX], mode[16];
+    int stream = !strcmp(name, "_fopen") || !strcmp(name, "_fopen$DARWIN_EXTSN");
+    int at = !strcmp(name, "_openat");
+    uint64_t flags = args[at + 1], fd;
+    const char *root, *relative;
+    if (!guest_string(p, args[at], path, sizeof(path))) { *error = errno; return UINT64_MAX; }
+    if (at && (int32_t)args[0] != -2 && *path != '/') { *error = EBADF; return UINT64_MAX; }
+    if (stream) {
+        if (!guest_string(p, args[1], mode, sizeof(mode))) { *error = errno; return UINT64_MAX; }
+        if (!*mode || !strchr("rwa", *mode) || mode[1 + strspn(mode + 1, "b+ex")]) {
+            *error = EINVAL;
+            return UINT64_MAX;
+        }
+        flags = strchr(mode, '+') ? 2u : *mode == 'r' ? 0u : 1u;
+        if (*mode == 'w') flags |= 0x600u; /* O_CREAT | O_TRUNC */
+        if (*mode == 'a') flags |= 0x208u; /* O_CREAT | O_APPEND */
+        if (strchr(mode, 'x')) flags |= 0x800u;
+    }
+    root = darwin_host_root(p, path, &relative);
+    if (!root) { *error = EACCES; return UINT64_MAX; }
+    fd = darwin_folder_open(p, root, relative, flags, error);
+    if (*error || !stream) return fd;
+    int slot = (int)fd - 3;
+    /* A new FILE token must not revive a closed stream at the same fd. */
+    unsigned char object[160] = {0};
+    uint64_t guest = p->allocate ? p->allocate(p->allocate_context, sizeof(object)) : 0;
+    if (!guest || xxemul_write_memory(p->emulator, guest, object, sizeof(object)) != XXEMUL_STATUS_OK ||
+        !put(p, guest + 18u, 2u, fd)) {
+        (void)darwin_mounted_close(p, slot);
+        *error = guest ? EFAULT : ENOMEM;
+        return UINT64_MAX;
+    }
+    p->fat_handles[slot].stream = guest;
+    darwin_stream_flags(p, slot, (flags & 3u) == 2u ? 0x10u : (flags & 1u) ? 8u : 4u);
+    return guest;
+}
+
+static int darwin_windows_change_file(xxemul_darwin_posix *p, uint64_t from, uint64_t to, int rename_file)
+{
+    char path[GUEST_PATH_MAX], source[GUEST_PATH_MAX], destination[GUEST_PATH_MAX];
+    const char *root, *relative;
+    uint16_t rc;
+    if (!guest_string(p, from, path, sizeof(path))) return errno;
+    root = darwin_host_root(p, path, &relative);
+    if (!root) return EACCES;
+    rc = xxemul_host_resolve(root, relative, source, sizeof(source), 0);
+    if (rc) return rc == 5u ? EACCES : ENOENT;
+    if (!rename_file) return xxemul_host_file_remove(source) ? errno : 0;
+    if (!guest_string(p, to, path, sizeof(path))) return errno;
+    const char *target = darwin_host_root(p, path, &relative);
+    if (!target) return EACCES;
+    if (target != root) return EXDEV;
+    rc = xxemul_host_resolve(target, relative, destination, sizeof(destination), 1);
+    if (rc) return rc == 5u ? EACCES : ENOENT;
+    if (!strcmp(source, destination)) return 0;
+    return xxemul_host_file_replace(source, destination, 1) ? 0 : EACCES;
 }
 
 static const unsigned char *console_guest_bytes(const xxemul *emulator, uint64_t address, uint64_t size, size_t *available)
@@ -2534,9 +2642,13 @@ xxemul_darwin_posix *xxemul_darwin_posix_create(xxemul *emulator, uint64_t runti
 {
     xxemul_darwin_posix *p;
     unsigned descriptor;
-    if (!emulator || !workdir || !darwin_directory(workdir)) return NULL;
+    if (!emulator || !workdir) return NULL;
     p = calloc(1, sizeof(*p));
     if (!p) return NULL;
+    if (!xxemul_host_root_path(p->root_path, sizeof(p->root_path), workdir)) {
+        free(p);
+        return NULL;
+    }
     p->emulator = emulator;
     p->errno_address = errno_address;
     p->allocate = allocate;
@@ -2560,6 +2672,7 @@ xxemul_darwin_posix *xxemul_darwin_posix_create(xxemul *emulator, uint64_t runti
 int xxemul_darwin_posix_supports(const char *name)
 {
     static const char *const names[] = {"_read", "_write", "_close", "_puts", "_fputs", "_fflush", "_open", "_openat", "_fopen",
+                                        "_fopen$DARWIN_EXTSN", "_rename", "_remove", "_unlink",
                                         "_fgets", "_getc", "_fgetc", "_getchar", "_fread", "_fwrite", "_putc", "_fputc", "_putchar", "_feof", "_ferror", "_clearerr",
                                         "_fileno", "_fclose", "_setvbuf", "_isatty", "_strcspn", "_strdup", "_strtol"};
     size_t index;
@@ -2575,7 +2688,27 @@ int xxemul_darwin_posix_dispatch(xxemul_darwin_posix *p, const char *name, xxemu
     unsigned error = 0;
     if (!p || !status || !xxemul_darwin_posix_supports(name)) return 0;
     registers = p->emulator->arm.gpr;
-    if (!strcmp(name, "_read") && !registers[0] && console_descriptor(p, 0) && registers[2]) {
+    if (!strcmp(name, "_open") || !strcmp(name, "_openat") || !strcmp(name, "_fopen") || !strcmp(name, "_fopen$DARWIN_EXTSN")) {
+        int file_error = 0;
+        result = darwin_windows_open(p, name, registers, &file_error);
+        if (file_error) {
+            set_error(p, file_error);
+            if (name[1] == 'f') result = 0;
+        }
+    } else if (!strcmp(name, "_rename") || !strcmp(name, "_remove") || !strcmp(name, "_unlink")) {
+        error = guest_errno_value(darwin_windows_change_file(p, registers[0], registers[1], !strcmp(name, "_rename")));
+    } else if ((!strcmp(name, "_read") || !strcmp(name, "_write") || !strcmp(name, "_close")) &&
+               darwin_fat_slot(p, registers[0]) >= 0) {
+        const int slot = darwin_fat_slot(p, registers[0]);
+        int file_error = 0;
+        if (!strcmp(name, "_close")) {
+            if (!darwin_mounted_close(p, slot)) file_error = EIO;
+        } else if (registers[2]) {
+            result = !strcmp(name, "_read") ? darwin_fat_read(p, slot, registers[1], registers[2], &file_error)
+                                            : darwin_fat_write(p, slot, registers[1], registers[2], &file_error);
+        }
+        error = guest_errno_value(file_error);
+    } else if (!strcmp(name, "_read") && !registers[0] && console_descriptor(p, 0) && registers[2]) {
         unsigned char bytes[1024];
         size_t got, size = registers[2] < sizeof(bytes) ? (size_t)registers[2] : sizeof(bytes);
         *status = xxemul_console_read(p->emulator, bytes, size, "\n", 0,
@@ -2595,10 +2728,16 @@ int xxemul_darwin_posix_dispatch(xxemul_darwin_posix *p, const char *name, xxemu
         if (available > GUEST_STRING_MAX) available = GUEST_STRING_MAX;
         end = text ? memchr(text, '\0', available) : NULL;
         if (!end) error = DARWIN_CONSOLE_EFAULT;
-        else if (xxemul_darwin_posix_write_stream(p, stream, text, (size_t)(end - text)) < 0 ||
-                 (newline && xxemul_darwin_posix_write_stream(p, stream, "\n", 1) < 0)) result = UINT64_MAX;
+        else if (xxemul_darwin_posix_write_stream(p, stream, text, (size_t)(end - text)) != end - text ||
+                 (newline && xxemul_darwin_posix_write_stream(p, stream, "\n", 1) != 1)) result = UINT64_MAX;
     } else if (!strcmp(name, "_fflush")) {
-        if (registers[0] && xxemul_darwin_posix_flush_stream(p, registers[0]) != 0) result = UINT64_MAX;
+        if (registers[0]) {
+            if (xxemul_darwin_posix_flush_stream(p, registers[0]) != 0) result = UINT64_MAX;
+        } else {
+            for (int i = 0; i < POSIX_FAT_HANDLES; ++i)
+                if (p->fat_handles[i].stream && p->fat_handles[i].writable &&
+                    xxemul_darwin_posix_flush_stream(p, p->fat_handles[i].stream) != 0) result = UINT64_MAX;
+        }
     } else if (!strcmp(name, "_fgets") || !strcmp(name, "_getc") || !strcmp(name, "_fgetc") || !strcmp(name, "_getchar") || !strcmp(name, "_fread")) {
         const uint64_t address = registers[0], item = registers[1];
         const int line = !strcmp(name, "_fgets"), block = !strcmp(name, "_fread");
@@ -2609,9 +2748,32 @@ int xxemul_darwin_posix_dispatch(xxemul_darwin_posix *p, const char *name, xxemu
             if (item && registers[2] > INT64_MAX / item) error = DARWIN_CONSOLE_EOVERFLOW;
             wanted = item * registers[2];
         }
-        if (!error && (console_stream(p, stream) != 0)) error = DARWIN_CONSOLE_EBADF;
-        else if (!error && (line || block) && wanted && !console_guest_bytes(p->emulator, address, wanted + (unsigned)line, NULL)) error = DARWIN_CONSOLE_EFAULT;
-        if (error) p->stream_error[0] = 1;
+        const int slot = darwin_file_stream(p, stream);
+        if (!error && slot < 0 && console_stream(p, stream) != 0) error = DARWIN_CONSOLE_EBADF;
+        else if (!error && (line || block) && (wanted || line) && !console_guest_bytes(p->emulator, address, wanted + (unsigned)line, NULL)) error = DARWIN_CONSOLE_EFAULT;
+        if (error) {
+            if (slot >= 0) darwin_stream_flags(p, slot, p->fat_handles[slot].stream_flags | 0x40u);
+            else if (!console_stream(p, stream)) p->stream_error[0] = 1;
+        } else if (slot >= 0 && wanted) {
+            unsigned char bytes[4096];
+            uint64_t total = 0;
+            while (total < wanted) {
+                size_t size = line ? 1u : wanted - total > sizeof(bytes) ? sizeof(bytes) : (size_t)(wanted - total);
+                int64_t got = xxemul_darwin_posix_read_stream(p, stream, bytes, size);
+                if (got <= 0) break;
+                if ((line || block) && xxemul_write_memory(p->emulator, address + total, bytes, (size_t)got) != XXEMUL_STATUS_OK) {
+                    error = DARWIN_CONSOLE_EFAULT;
+                    break;
+                }
+                total += (size_t)got;
+                if ((size_t)got < size || (line && bytes[0] == '\n')) break;
+            }
+            if (line) {
+                if (total && !put(p, address + total, 1, 0)) error = DARWIN_CONSOLE_EFAULT;
+                result = total ? address : 0;
+            } else if (block) result = total / item;
+            else result = total ? bytes[0] : UINT32_MAX;
+        }
         else if (wanted) {
             unsigned char bytes[1024];
             size_t got;
@@ -2650,7 +2812,10 @@ int xxemul_darwin_posix_dispatch(xxemul_darwin_posix *p, const char *name, xxemu
         else if (item && count) {
             bytes = console_guest_bytes(p->emulator, registers[0], item * count, NULL);
             if (!bytes) error = DARWIN_CONSOLE_EFAULT;
-            else if (xxemul_darwin_posix_write_stream(p, registers[3], bytes, (size_t)(item * count)) >= 0) result = count;
+            else {
+                int64_t written = xxemul_darwin_posix_write_stream(p, registers[3], bytes, (size_t)(item * count));
+                if (written >= 0) result = (uint64_t)written / item;
+            }
         }
         if (error) {
             console_error(p, error);
@@ -2659,14 +2824,23 @@ int xxemul_darwin_posix_dispatch(xxemul_darwin_posix *p, const char *name, xxemu
     } else if (!strcmp(name, "_feof") || !strcmp(name, "_ferror") || !strcmp(name, "_clearerr") || !strcmp(name, "_fileno") || !strcmp(name, "_fclose") ||
                !strcmp(name, "_setvbuf")) {
         const int descriptor = console_stream(p, registers[0]);
-        if (descriptor < 0) error = DARWIN_CONSOLE_EBADF;
+        const int slot = darwin_file_stream(p, registers[0]);
+        if (slot >= 0) {
+            unsigned flags = p->fat_handles[slot].stream_flags;
+            if (!strcmp(name, "_feof")) result = (flags & 0x20u) != 0;
+            else if (!strcmp(name, "_ferror")) result = (flags & 0x40u) != 0;
+            else if (!strcmp(name, "_clearerr")) darwin_stream_flags(p, slot, flags & ~0x60u);
+            else if (!strcmp(name, "_fileno")) result = 3u + slot;
+            else if (!strcmp(name, "_fclose") && !darwin_mounted_close(p, slot)) error = DARWIN_CONSOLE_EIO;
+        } else if (descriptor < 0) error = DARWIN_CONSOLE_EBADF;
         else if (!strcmp(name, "_feof")) result = p->stream_end[descriptor];
         else if (!strcmp(name, "_ferror")) result = p->stream_error[descriptor];
         else if (!strcmp(name, "_clearerr")) p->stream_end[descriptor] = p->stream_error[descriptor] = 0;
         else if (!strcmp(name, "_fileno")) result = (uint64_t)descriptor;
         else if (!strcmp(name, "_fclose")) p->open[descriptor] = 0;
     } else if (!strcmp(name, "_isatty")) {
-        if (!console_descriptor(p, registers[0])) {
+        if (darwin_fat_slot(p, registers[0]) >= 0) console_error(p, DARWIN_CONSOLE_ENOTTY);
+        else if (!console_descriptor(p, registers[0])) {
             console_error(p, DARWIN_CONSOLE_EBADF);
         } else if (xxemul_console_interactive(p->emulator)) result = 1;
         else console_error(p, DARWIN_CONSOLE_ENOTTY);
@@ -2707,6 +2881,11 @@ int xxemul_darwin_posix_dispatch(xxemul_darwin_posix *p, const char *name, xxemu
 }
 int xxemul_darwin_posix_validate_stream(xxemul_darwin_posix *p, uint64_t stream, int writing)
 {
+    int slot = darwin_file_stream(p, stream);
+    if (slot >= 0) {
+        if (writing ? p->fat_handles[slot].writable : !p->fat_handles[slot].write_only) return 1;
+        darwin_stream_flags(p, slot, p->fat_handles[slot].stream_flags | 0x40u);
+    }
     int descriptor = console_stream(p, stream);
     if (descriptor >= 0 && (writing ? descriptor != 0 : descriptor == 0)) return 1;
     console_error(p, DARWIN_CONSOLE_EBADF);
@@ -2714,7 +2893,12 @@ int xxemul_darwin_posix_validate_stream(xxemul_darwin_posix *p, uint64_t stream,
 }
 int xxemul_darwin_posix_flush_stream(xxemul_darwin_posix *p, uint64_t stream)
 {
-    return xxemul_darwin_posix_validate_stream(p, stream, 1) ? 0 : -1;
+    int slot = darwin_file_stream(p, stream);
+    if (slot < 0) return xxemul_darwin_posix_validate_stream(p, stream, 1) ? 0 : -1;
+    if (!p->fat_handles[slot].writable || xx_io_file_flush(p->fat_handles[slot].io)) return 0;
+    darwin_stream_flags(p, slot, p->fat_handles[slot].stream_flags | 0x40u);
+    console_error(p, DARWIN_CONSOLE_EIO);
+    return -1;
 }
 int64_t xxemul_darwin_posix_read_stream(xxemul_darwin_posix *p, uint64_t stream, void *bytes, size_t size)
 {
@@ -2723,19 +2907,40 @@ int64_t xxemul_darwin_posix_read_stream(xxemul_darwin_posix *p, uint64_t stream,
         console_error(p, size > INT64_MAX ? DARWIN_CONSOLE_EOVERFLOW : DARWIN_CONSOLE_EFAULT);
         return -1;
     }
-    return 0;
+    const int slot = darwin_file_stream(p, stream);
+    if (slot < 0 || !size) return 0;
+    if (darwin_mounted_seek(p, slot, p->fat_handles[slot].offset)) {
+        ssize_t got = xx_io_read(p->fat_handles[slot].io, bytes, size);
+        if (got >= 0) {
+            p->fat_handles[slot].offset += (uint64_t)got;
+            if ((size_t)got < size) darwin_stream_flags(p, slot, p->fat_handles[slot].stream_flags | 0x20u);
+            return got;
+        }
+    }
+    darwin_stream_flags(p, slot, p->fat_handles[slot].stream_flags | 0x40u);
+    console_error(p, DARWIN_CONSOLE_EIO);
+    return -1;
 }
 int64_t xxemul_darwin_posix_write_stream(xxemul_darwin_posix *p, uint64_t stream, const void *bytes, size_t size)
 {
+    int slot = darwin_file_stream(p, stream);
     int descriptor = console_stream(p, stream);
     int64_t result;
-    if (descriptor < 1) {
-        console_error(p, DARWIN_CONSOLE_EBADF);
-        return -1;
-    }
+    if (!xxemul_darwin_posix_validate_stream(p, stream, 1)) return -1;
     if ((!bytes && size) || size > INT64_MAX) {
         console_error(p, size > INT64_MAX ? DARWIN_CONSOLE_EOVERFLOW : DARWIN_CONSOLE_EFAULT);
         return -1;
+    }
+    if (slot >= 0) {
+        int64_t offset = p->fat_handles[slot].append ? xx_io_total_size(p->fat_handles[slot].io) : (int64_t)p->fat_handles[slot].offset;
+        if (!size) return 0;
+        result = offset < 0 || !darwin_mounted_seek(p, slot, (uint64_t)offset) ? -1 : xx_io_write(p->fat_handles[slot].io, bytes, size);
+        if (result > 0) p->fat_handles[slot].offset = (uint64_t)offset + (uint64_t)result;
+        if (result != (int64_t)size) {
+            darwin_stream_flags(p, slot, p->fat_handles[slot].stream_flags | 0x40u);
+            console_error(p, DARWIN_CONSOLE_EIO);
+        }
+        return result;
     }
     result = console_write(p, descriptor, bytes, size);
     if (result < 0) console_error(p, DARWIN_CONSOLE_EIO);
