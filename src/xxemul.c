@@ -951,6 +951,8 @@ xxemul_status xxemul_console_set_output_redirected(xxemul *emulator, int out_red
 {
     if (!emulator || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
     emulator->output_redirected = (uint8_t)((out_redirected ? 1u : 0u) | (err_redirected ? 2u : 0u));
+    emulator->output_pipe = (uint8_t)((out_redirected == XXEMUL_OUTPUT_PIPE ? 1u : 0u) |
+                                      (err_redirected == XXEMUL_OUTPUT_PIPE ? 2u : 0u));
     return XXEMUL_STATUS_OK;
 }
 
@@ -1083,6 +1085,20 @@ xxemul_status xxemul_windows_scratch_visit(xxemul *emulator, xxemul_windows_scra
     if (!emulator || !visitor) return XXEMUL_STATUS_INVALID_ARGUMENT;
     if (!XXEMUL_ENABLE_WINDOWS || !emulator->windows) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
     return xxemul_windows_scratch_process_visit(emulator->windows, visitor, user);
+}
+
+xxemul_status xxemul_windows_scratch_validate_host_path(xxemul *emulator, const char *path)
+{
+    if (!emulator || !path || !*path || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!XXEMUL_ENABLE_WINDOWS || !emulator->windows) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    return xxemul_windows_scratch_process_validate_host_path(emulator->windows, path);
+}
+
+xxemul_status xxemul_windows_scratch_require_fresh(xxemul *emulator, const char *guest_directory)
+{
+    if (!emulator || !guest_directory || !*guest_directory || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!XXEMUL_ENABLE_WINDOWS || !emulator->windows) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    return xxemul_windows_scratch_process_require_fresh(emulator->windows, guest_directory);
 }
 
 xxemul_status xxemul_windows_scratch_commit(xxemul *emulator, const char *destination)
@@ -1326,6 +1342,7 @@ xxemul *xxemul_create_exec_successor(xxemul *emulator, xxemul_status *status)
         successor->key_count = emulator->key_count;
         successor->console_mode = emulator->console_mode;
         successor->output_redirected = emulator->output_redirected;
+        successor->output_pipe = emulator->output_pipe;
         successor->console_ready = emulator->console_ready;
         successor->console_after_cr = emulator->console_after_cr;
         successor->console_size = emulator->console_size;
@@ -2940,6 +2957,7 @@ xxemul *xxemul_clone_machine(const xxemul *emulator)
     copy->debug_traps = emulator->debug_traps;
     copy->console_mode = emulator->console_mode;
     copy->output_redirected = emulator->output_redirected;
+    copy->output_pipe = emulator->output_pipe;
     if (emulator->region_data != NULL) {
         copy->region_data = xx_mem_alloc(emulator->region_size ? emulator->region_size : 1u);
         if (copy->region_data == NULL) goto failed;

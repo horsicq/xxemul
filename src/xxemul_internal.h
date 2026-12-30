@@ -469,7 +469,7 @@ struct xxemul {
     uint8_t dos_key_hint, dos_hid_modifiers;
     /* The line editor of terminal guests (xxemul_console_read). */
     uint8_t console_mode, console_used, console_ready, console_after_cr;
-    uint8_t console_redirected, console_pending, output_redirected;
+    uint8_t console_redirected, console_pending, output_redirected, output_pipe;
     uint16_t console_size, console_taken;
     uint8_t console_line[1024];
     xxemul_dos_mouse dos_mouse;

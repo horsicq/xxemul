@@ -1044,6 +1044,31 @@ xxemul_status guest_windows_export_registry(guest_machine *guest, const char *gu
 {
     return xxemul_windows_export_registry(guest->emulator, guest_directory);
 }
+
+xxemul_status guest_windows_scratch_enable(guest_machine *guest, const xxemul_windows_scratch_config *config)
+{
+    return xxemul_windows_scratch_enable(guest->emulator, config);
+}
+
+xxemul_status guest_windows_scratch_visit(guest_machine *guest, xxemul_windows_scratch_visitor visitor, void *user)
+{
+    return xxemul_windows_scratch_visit(guest->emulator, visitor, user);
+}
+
+xxemul_status guest_windows_scratch_validate_host_path(guest_machine *guest, const char *path)
+{
+    return xxemul_windows_scratch_validate_host_path(guest->emulator, path);
+}
+
+xxemul_status guest_windows_scratch_require_fresh(guest_machine *guest, const char *guest_directory)
+{
+    return xxemul_windows_scratch_require_fresh(guest->emulator, guest_directory);
+}
+
+xxemul_status guest_windows_scratch_commit(guest_machine *guest, const char *destination)
+{
+    return xxemul_windows_scratch_commit(guest->emulator, destination);
+}
 #endif
 
 /* ---- machine save-state ----------------------------------------------------

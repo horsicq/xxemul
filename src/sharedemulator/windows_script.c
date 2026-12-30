@@ -5,6 +5,7 @@
 #endif
 #endif
 #include "windows_script.h"
+#include "windows_manifest.h"
 
 #include <xxdebugscript/xxdebugscript.h>
 #include <xxfclib/js/xx_js.h>
@@ -83,6 +84,9 @@ struct cxe_windows_script {
     size_t capacity, previous_capacity, previous_count;
     int has_snapshot;
     int allow_registry_export;
+    int allow_manifest_selection;
+    cxe_windows_manifest *manifest;
+    char script_name[256], script_version[128];
     char registry_directory[1024];
     int arguments_set, guest_argc;
     const char *guest_argv[SCRIPT_GUEST_ARGS_MAX + 1];
@@ -281,6 +285,96 @@ static JSVal record_registry_export(JSCtx *ctx, JSVal self, int argc, JSVal *arg
     return js_undefined();
 }
 
+static int manifest_js_strings(JSCtx *ctx, JSVal value, char ***items, size_t *count)
+{
+    *items = NULL;
+    *count = 0u;
+    if (!js_is_array(value)) return 0;
+    int64_t length = js_array_length(ctx, value);
+    if (length < 0 || length > 4096) return 0;
+    char **strings = length ? (char **)calloc((size_t)length, sizeof(*strings)) : NULL;
+    if (length && !strings) return 0;
+    for (int64_t i = 0; i < length; ++i) {
+        JSVal item = js_get_index(ctx, value, i);
+        if (item.tag == JT_STR && js_str_len(item) && js_str_len(item) < CXE_MANIFEST_GUEST_PATH_SIZE &&
+            js_str_len(item) == strlen(js_str_data(item))) {
+            size_t size = js_str_len(item) + 1u;
+            strings[i] = (char *)malloc(size);
+            if (strings[i]) memcpy(strings[i], js_str_data(item), size);
+        }
+        js_release(ctx, item);
+        if (!strings[i]) {
+            for (int64_t j = 0; j < i; ++j) free(strings[j]);
+            free(strings);
+            return 0;
+        }
+    }
+    *items = strings;
+    *count = (size_t)length;
+    return 1;
+}
+
+static void manifest_js_strings_free(char **items, size_t count)
+{
+    for (size_t i = 0; i < count; ++i) free(items[i]);
+    free(items);
+}
+
+static JSVal record_extraction_manifest(JSCtx *ctx, JSVal self, int argc, JSVal *argv, void *user)
+{
+    (void)self;
+    cxe_windows_script *script = user;
+    if (script->manifest) return js_throw(ctx, "WINDOWS.extractionManifest can only be configured once during initialization");
+    char report[CXE_MANIFEST_PATH_SIZE], output[CXE_MANIFEST_PATH_SIZE], guest[CXE_MANIFEST_GUEST_PATH_SIZE];
+    char **required = NULL;
+    size_t required_count = 0u;
+    char detail[512] = {0};
+    if (!script->recording || argc != 4 || !read_string(argv[0], report, sizeof(report)) ||
+        !read_string(argv[1], output, sizeof(output)) || !read_string(argv[2], guest, sizeof(guest)) ||
+        !manifest_js_strings(ctx, argv[3], &required, &required_count))
+        return js_throw(ctx, "WINDOWS.extractionManifest expects host report, fresh host output, fresh guest directory and required path array during initialization");
+    cxe_windows_manifest *manifest = (cxe_windows_manifest *)calloc(1u, sizeof(*manifest));
+    int ok = manifest && cxe_windows_manifest_configure(manifest, report, output, guest, (const char *const *)required, required_count,
+                                                        script->script_name, script->script_version, detail, sizeof(detail));
+    manifest_js_strings_free(required, required_count);
+    if (!ok) {
+        cxe_windows_manifest_clear(manifest);
+        return js_throw(ctx, "%s", detail[0] ? detail : "Cannot configure extraction manifest");
+    }
+    script->manifest = manifest;
+    return js_undefined();
+}
+
+static JSVal record_extraction_selection(JSCtx *ctx, JSVal self, int argc, JSVal *argv, void *user)
+{
+    (void)self;
+    cxe_windows_script *script = user;
+    if (!script->manifest) return js_undefined();
+    char directory[CXE_MANIFEST_GUEST_PATH_SIZE], detail[512] = {0};
+    char **components = NULL;
+    size_t component_count = 0u;
+    if (!script->allow_manifest_selection || argc != 2 || !read_string(argv[0], directory, sizeof(directory)) ||
+        !manifest_js_strings(ctx, argv[1], &components, &component_count))
+        return js_throw(ctx, "WINDOWS.extractionSelection expects the observed directory and component array at guest exit code 0");
+    int ok = cxe_windows_manifest_select(script->manifest, directory, (const char *const *)components, component_count, detail, sizeof(detail));
+    manifest_js_strings_free(components, component_count);
+    if (!ok) return js_throw(ctx, "%s", detail);
+    return js_undefined();
+}
+
+static int finish_extraction_manifest(cxe_windows_script *script, guest_machine *guest, guest_result state,
+                                      char *error, size_t error_size)
+{
+    if (!script->manifest) return 1;
+    if (state != GUEST_EXITED) {
+        put_error(error, error_size, "Extraction manifest requires the guest to exit before completion");
+        return 0;
+    }
+    if (!script->manifest->selected && script->actions[script->count - 1u].kind != ACTION_RUN &&
+        !cxe_windows_manifest_select(script->manifest, script->manifest->guest_directory, NULL, 0u, error, error_size)) return 0;
+    return cxe_windows_manifest_finish(script->manifest, guest, guest_exit_code(guest), error, error_size);
+}
+
 static JSVal make_close_action(JSCtx *ctx, JSVal self, int argc, JSVal *argv, void *user)
 {
     (void)self;
@@ -340,6 +434,14 @@ cxe_windows_script *cxe_windows_script_open(const char *script_path, const char 
     }
     script->definition = definition;
     script->adaptive_callback = js_undefined();
+    snprintf(script->script_name, sizeof(script->script_name), "unknown");
+    snprintf(script->script_version, sizeof(script->script_version), "unknown");
+    xxdebug_script_info info;
+    if (xxdebug_script_describe(script_path, &info, NULL, 0u)) {
+        snprintf(script->script_name, sizeof(script->script_name), "%s", info.name);
+        snprintf(script->script_version, sizeof(script->script_version), "%s", info.version);
+        xxdebug_script_info_free(&info);
+    }
     script->recording = 1;
     JSCtx *ctx = xxdebug_script_context(definition);
     JSVal global = js_global(ctx);
@@ -350,6 +452,8 @@ cxe_windows_script *cxe_windows_script_open(const char *script_path, const char 
     }
     js_def_method(ctx, windows, "useMemoryRegistry", use_memory_registry, 0, script);
     js_def_method(ctx, windows, "exportRegistry", record_registry_export, 1, script);
+    js_def_method(ctx, windows, "extractionManifest", record_extraction_manifest, 4, script);
+    js_def_method(ctx, windows, "extractionSelection", record_extraction_selection, 2, script);
     js_def_method(ctx, windows, "arguments", record_arguments, 1, script);
     js_def_method(ctx, windows, "setCheckState", make_check_state_action, 2, script);
     js_def_method(ctx, windows, "requestClose", make_close_action, 1, script);
@@ -699,10 +803,12 @@ static cxe_windows_script_result run_adaptive(cxe_windows_script *script, guest_
     JSVal args[] = {snapshot_value(ctx, script->objects, count), exited ? js_num(exit_code) : js_undefined()};
     script->registry_directory[0] = 0;
     script->allow_registry_export = exited && exit_code == 0;
+    script->allow_manifest_selection = script->allow_registry_export;
     script->in_adaptive_callback = !exited;
     JSVal action = js_call(ctx, script->adaptive_callback, global, 2, args);
     script->in_adaptive_callback = 0;
     script->allow_registry_export = 0;
+    script->allow_manifest_selection = 0;
     js_release(ctx, args[0]);
     js_release(ctx, global);
     if (js_has_exception(ctx)) {
@@ -763,6 +869,7 @@ static cxe_windows_script_result run_adaptive(cxe_windows_script *script, guest_
                 return CXE_WINDOWS_SCRIPT_FAILED;
             }
         }
+        if (!finish_extraction_manifest(script, guest, state, error, error_size)) return CXE_WINDOWS_SCRIPT_FAILED;
         script->next = script->count;
         return CXE_WINDOWS_SCRIPT_COMPLETE;
     }
@@ -852,6 +959,8 @@ cxe_windows_script_result cxe_windows_script_update(cxe_windows_script *script, 
                   detail ? detail : "");
         return CXE_WINDOWS_SCRIPT_FAILED;
     }
+    if (script->manifest && !cxe_windows_manifest_prepare(script->manifest, guest, error, error_size))
+        return CXE_WINDOWS_SCRIPT_FAILED;
     if (state == GUEST_FAILED) {
         const char *detail = guest_error(guest);
         if (script->next < script->count && script->actions[script->next].kind == ACTION_RUN)
@@ -931,7 +1040,10 @@ cxe_windows_script_result cxe_windows_script_update(cxe_windows_script *script, 
         ++script->next;
         script->action_started = 0;
         if (redraw && clicked) *redraw = 1;
-        if (!clicked && script->next == script->count) return CXE_WINDOWS_SCRIPT_COMPLETE;
+        if (!clicked && script->next == script->count) {
+            if (!finish_extraction_manifest(script, guest, state, error, error_size)) return CXE_WINDOWS_SCRIPT_FAILED;
+            return CXE_WINDOWS_SCRIPT_COMPLETE;
+        }
     } else if (now - script->started_ms >= (unsigned)action->timeout) {
         return time_out(script, action, error, error_size);
     }
@@ -947,5 +1059,6 @@ void cxe_windows_script_close(cxe_windows_script *script)
     }
     free(script->objects);
     free(script->previous_objects);
+    cxe_windows_manifest_clear(script->manifest);
     free(script);
 }

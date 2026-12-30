@@ -30,12 +30,29 @@
 #else
 #include <errno.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/select.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
 #define TERMINAL_FD(stream) fileno(stream)
 #define TERMINAL_ISATTY(fd) isatty(fd)
+#endif
+
+#ifdef CX_RETRO_GUEST_CPU
+static int terminal_output_kind(FILE *stream)
+{
+    const int fd = TERMINAL_FD(stream);
+    if (fd < 0) return XXEMUL_OUTPUT_FILE;
+    if (TERMINAL_ISATTY(fd)) return XXEMUL_OUTPUT_CONSOLE;
+#ifdef _WIN32
+    if (GetFileType((HANDLE)_get_osfhandle(fd)) == FILE_TYPE_PIPE) return XXEMUL_OUTPUT_PIPE;
+#else
+    struct stat status;
+    if (!fstat(fd, &status) && (S_ISFIFO(status.st_mode) || S_ISSOCK(status.st_mode))) return XXEMUL_OUTPUT_PIPE;
+#endif
+    return XXEMUL_OUTPUT_FILE;
+}
 #endif
 
 /* Monotonic millisecond clock and sleep, used for DOSBox-style cycle pacing.
@@ -526,10 +543,8 @@ int retro_terminal_run(const retro_options *options)
     if (!retro_trace_open(&trace, options->trace_limit, options->trace_path, error, sizeof(error))) goto done;
 #ifdef CX_RETRO_GUEST_CPU
     if (guest_cpu(guest)) {
-        const int out_fd = TERMINAL_FD(stdout), err_fd = TERMINAL_FD(stderr);
         (void)xxemul_console_set_mode(guest_cpu(guest), input.tty ? XXEMUL_CONSOLE_INTERACTIVE : XXEMUL_CONSOLE_LIVE);
-        (void)xxemul_console_set_output_redirected(guest_cpu(guest), out_fd < 0 || !TERMINAL_ISATTY(out_fd),
-                                                  err_fd < 0 || !TERMINAL_ISATTY(err_fd));
+        (void)xxemul_console_set_output_redirected(guest_cpu(guest), terminal_output_kind(stdout), terminal_output_kind(stderr));
     }
     console_escapes = input.tty && guest_cpu(guest) && xxemul_console_signals(guest_cpu(guest));
 #ifdef _WIN32

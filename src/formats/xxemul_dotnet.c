@@ -18,6 +18,7 @@
 #define DN_COUNT_LIMIT ((size_t)200000)
 #define DN_SIGNATURE_LIMIT ((size_t)65536)
 #define DN_ARGUMENT_LIMIT ((size_t)1024)
+#define DN_LOCAL_LIMIT ((size_t)65534)
 #define DN_NATIVE_ARGUMENT_LIMIT ((size_t)64)
 #define DN_DEPTH_LIMIT 32
 #define DN_WORK_LIMIT ((size_t)128 * 1024 * 1024)
@@ -1700,15 +1701,19 @@ static int dn_load_local_signature(dn_loader *loader, xxemul_dotnet_method *meth
     row = dn_row(loader, 17, token & 0xffffff);
     if (!row) return 0;
     index = dn_index(&row, loader->cli->nBlobIndexSize);
-    if (!dn_blob(loader, index, &blob, &size) || size < 2 || size > DN_SIGNATURE_LIMIT || blob[0] != 7) return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
+    /* A LocalVarSig can exceed the ordinary signature budget even when
+     * each slot uses one byte (count prefix plus 65,534 locals). */
+    if (!dn_blob(loader, index, &blob, &size) || size < 2 || size > DN_METADATA_LIMIT || blob[0] != 7) return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
     reader.loader = loader;
     reader.data = blob;
     reader.size = size;
     reader.position = 1;
-    reader.budget = DN_SIGNATURE_LIMIT;
-    if (!dn_sig_uint(&reader, &count) || count > DN_ARGUMENT_LIMIT) return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
+    reader.budget = size;
+    if (!dn_sig_uint(&reader, &count) || count > DN_LOCAL_LIMIT || count > size - reader.position)
+        return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
     method->local_count = count;
     if (count) {
+        if (!dn_work(loader, count * sizeof(*method->locals))) return 0;
         method->locals = (xxemul_dotnet_type *)calloc(count, sizeof(*method->locals));
         if (!method->locals) return dn_fail(loader, XXEMUL_STATUS_OUT_OF_MEMORY);
     }

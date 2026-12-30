@@ -1557,6 +1557,39 @@ static int win_scratch_host_path(xxemul_windows *process, const char *path, char
     return 0;
 }
 
+xxemul_status xxemul_windows_scratch_process_validate_host_path(xxemul_windows *process, const char *path)
+{
+    win_scratch *journal = win_scratch_at(process);
+    char output[WIN_HOST_PATH_CAPACITY];
+    win_host_stat_info info;
+    if (!journal || !path || !*path || !win_scratch_output_path(path, output, sizeof(output))) return XXEMUL_STATUS_INVALID_ARGUMENT;
+#if defined(_WIN32)
+    char parent[WIN_HOST_PATH_CAPACITY];
+    if (!win_host_no_reparse(output, 1) || !win_copy(parent, sizeof(parent), output)) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    char *leaf = strrchr(parent, '/');
+    if (!leaf || !leaf[1]) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    leaf[leaf == parent + 2u && parent[1] == ':' ? 1u : 0u] = 0;
+    if (!win_scratch_external_parent(journal, parent)) return XXEMUL_STATUS_INVALID_ARGUMENT;
+#else
+    for (size_t index = 0u; index < 26u; ++index)
+        if (journal->root_used[index] && win_scratch_inside(output, journal->original_roots[index])) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (win_scratch_inside(output, journal->root)) return XXEMUL_STATUS_INVALID_ARGUMENT;
+#endif
+    if (!win_host_stat(output, &info)) return XXEMUL_STATUS_LIMIT_REACHED;
+    return errno == ENOENT || errno == ENOTDIR ? XXEMUL_STATUS_OK : XXEMUL_STATUS_IO_ERROR;
+}
+
+xxemul_status xxemul_windows_scratch_process_require_fresh(xxemul_windows *process, const char *guest_directory)
+{
+    win_scratch *journal = win_scratch_at(process);
+    char original[WIN_HOST_PATH_CAPACITY];
+    win_host_stat_info info;
+    if (!journal || !guest_directory || !win_guest_path_original(process, guest_directory, original, sizeof(original)))
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!win_host_stat(original, &info)) return XXEMUL_STATUS_LIMIT_REACHED;
+    return errno == ENOENT || errno == ENOTDIR ? XXEMUL_STATUS_OK : XXEMUL_STATUS_IO_ERROR;
+}
+
 xxemul_status xxemul_windows_scratch_process_commit(xxemul_windows *process, const char *destination)
 {
     xxemul_windows *owner = process ? (process->process_tree ? process->process_tree->root : process) : NULL;

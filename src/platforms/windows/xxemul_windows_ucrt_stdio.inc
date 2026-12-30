@@ -22,6 +22,7 @@ static xxemul_status win_buffer_print(xxemul_windows *process, const char *modul
         return win_crt_errno(process, 22u);
     }
     *result = -1;
+    out.count_output = win_crt_count_output(process, module);
     status = win_format_guest(process, format, wide, arguments, &out);
     const int invalid = status == XXEMUL_STATUS_INVALID_ARGUMENT;
     if (invalid) status = XXEMUL_STATUS_OK;

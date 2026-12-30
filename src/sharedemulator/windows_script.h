@@ -27,7 +27,12 @@ typedef enum cxe_windows_script_result {
  * that check. Total bounds the whole action, including guest waits. Omitting
  * total preserves the legacy behavior by using the inactivity value for both.
  * WINDOWS.exportRegistry(guestDirectory) can request a Registry.ini export
- * once from a callback at guest exit 0. The export runs if it returns true. */
+ * once from a callback at guest exit 0. The export runs if it returns true.
+ * WINDOWS.extractionManifest(hostReport, freshHostOutput, freshGuestDirectory,
+ * requiredRelativePaths) opts into journaled extraction and a JSON report.
+ * Scripts pass their observed destination and selected component names to
+ * WINDOWS.extractionSelection(directory, components) at successful guest exit.
+ * Expected payloads are checked before the fresh output is published. */
 cxe_windows_script *cxe_windows_script_open(const char *script_path, const char *script_options, char *error, size_t error_size);
 void cxe_windows_script_configure_registry(const cxe_windows_script *script, guest_options *program, const char *default_file);
 int cxe_windows_script_configure_arguments(cxe_windows_script *script, guest_options *program, char *error, size_t error_size);

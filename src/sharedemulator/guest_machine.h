@@ -56,6 +56,11 @@ extern "C" {
 #define guest_windows_ui_request_close GUEST_SYM(_windows_ui_request_close)
 #define guest_windows_ui_set_check_state GUEST_SYM(_windows_ui_set_check_state)
 #define guest_windows_export_registry GUEST_SYM(_windows_export_registry)
+#define guest_windows_scratch_enable GUEST_SYM(_windows_scratch_enable)
+#define guest_windows_scratch_visit GUEST_SYM(_windows_scratch_visit)
+#define guest_windows_scratch_validate_host_path GUEST_SYM(_windows_scratch_validate_host_path)
+#define guest_windows_scratch_require_fresh GUEST_SYM(_windows_scratch_require_fresh)
+#define guest_windows_scratch_commit GUEST_SYM(_windows_scratch_commit)
 #define guest_android_view_geometry GUEST_SYM(_android_view_geometry)
 #define guest_android_view_count GUEST_SYM(_android_view_count)
 #define guest_android_view_info GUEST_SYM(_android_view_info)
@@ -330,6 +335,11 @@ xxemul_status guest_windows_ui_activate(guest_machine *guest, const char *uuid);
 xxemul_status guest_windows_ui_request_close(guest_machine *guest, const char *uuid);
 xxemul_status guest_windows_ui_set_check_state(guest_machine *guest, const char *uuid, unsigned state);
 xxemul_status guest_windows_export_registry(guest_machine *guest, const char *guest_directory);
+xxemul_status guest_windows_scratch_enable(guest_machine *guest, const xxemul_windows_scratch_config *config);
+xxemul_status guest_windows_scratch_visit(guest_machine *guest, xxemul_windows_scratch_visitor visitor, void *user);
+xxemul_status guest_windows_scratch_validate_host_path(guest_machine *guest, const char *path);
+xxemul_status guest_windows_scratch_require_fresh(guest_machine *guest, const char *guest_directory);
+xxemul_status guest_windows_scratch_commit(guest_machine *guest, const char *destination);
 #endif
 
 #if defined(CX_RETRO_UNIVERSAL)

@@ -80,17 +80,18 @@ static int win_locale_vtable(xxemul_windows *process, const win_module *module,
     return 1;
 }
 
-static int win_locale_numpunct(xxemul_windows *process, uint64_t data, unsigned offset, int wide, int classic)
+static int win_locale_numpunct(xxemul_windows *process, uint64_t data, unsigned offset, int wide,
+                               uint16_t decimal, uint16_t thousands)
 {
     const uint8_t width = win_word_size(process->emulator), unit = wide ? 2u : 1u;
     const uint64_t object = data + offset;
-    const uint64_t group_ptr = classic ? data + WIN_LOC_CNAME + 1u : object + 6u * width;
-    if (!classic && (!win_store(process, object + 6u * width, 1u, 3u) || !win_store(process, object + 6u * width + 1u, 1u, 0u)))
+    const uint64_t group_ptr = thousands ? object + 6u * width : data + WIN_LOC_CNAME + 1u;
+    if (thousands && (!win_store(process, object + 6u * width, 1u, 3u) || !win_store(process, object + 6u * width + 1u, 1u, 0u)))
         return 0;
     return win_locale_facet(process, object, data + (wide ? WIN_LOC_WNUM_TABLE : WIN_LOC_NUM_TABLE), 1u) &&
            win_store(process, object + 2u * width, width, group_ptr) &&
-           win_store(process, object + 3u * width, unit, '.') &&
-           win_store(process, object + 3u * width + unit, unit, classic ? 0u : ',') &&
+           win_store(process, object + 3u * width, unit, decimal) &&
+           win_store(process, object + 3u * width + unit, unit, thousands) &&
            win_store(process, object + 4u * width, width, data + (wide ? WIN_LOC_WFALSE : WIN_LOC_FALSE_TEXT)) &&
            win_store(process, object + 5u * width, width, data + (wide ? WIN_LOC_WTRUE : WIN_LOC_TRUE_TEXT));
 }
@@ -157,11 +158,14 @@ static int win_locale_init(xxemul_windows *process, const win_module *module)
         !win_store(process, data + WIN_LOC_ID_COUNT, 4u, WIN_LOC_FACET_COUNT - 1u)) return 0;
     for (size_t i = 0u; i < sizeof(facets) / sizeof(*facets); ++i) {
         const unsigned id = debug ? facets[i].debug_id : facets[i].id;
-        const unsigned named = facets[i].cell == WIN_LOC_ID_NUMPUNCT ? WIN_LOC_NAMED_NUM_PUNCT :
-                               facets[i].cell == WIN_LOC_ID_WNUMPUNCT ? WIN_LOC_NAMED_WNUM_PUNCT : facets[i].object;
+        const int narrow_punct = facets[i].cell == WIN_LOC_ID_NUMPUNCT;
+        const int wide_punct = facets[i].cell == WIN_LOC_ID_WNUMPUNCT;
+        const unsigned us = narrow_punct ? WIN_LOC_US_NUM_PUNCT : wide_punct ? WIN_LOC_US_WNUM_PUNCT : facets[i].object;
+        const unsigned de = narrow_punct ? WIN_LOC_DE_NUM_PUNCT : wide_punct ? WIN_LOC_DE_WNUM_PUNCT : facets[i].object;
         if (!win_store(process, data + facets[i].cell, width, id) ||
             !win_store(process, vector + id * width, width, data + facets[i].object) ||
-            !win_store(process, data + WIN_LOC_NAMED_VECTOR + id * width, width, data + named)) return 0;
+            !win_store(process, data + WIN_LOC_US_VECTOR + id * width, width, data + us) ||
+            !win_store(process, data + WIN_LOC_DE_VECTOR + id * width, width, data + de)) return 0;
     }
     for (size_t i = 0u; i < sizeof(tables) / sizeof(*tables); ++i) {
         const char *const names[] = {tables[i].destroy,
@@ -183,10 +187,12 @@ static int win_locale_init(xxemul_windows *process, const win_module *module)
            win_locale_facet(process, data + WIN_LOC_WTIME_PUT_FACET, data + WIN_LOC_FACET_VTABLE, 1u) &&
            win_locale_facet(process, data + WIN_LOC_TIME_GET_FACET, data + WIN_LOC_FACET_VTABLE, 1u) &&
            win_locale_facet(process, data + WIN_LOC_WTIME_GET_FACET, data + WIN_LOC_FACET_VTABLE, 1u) &&
-           win_locale_numpunct(process, data, WIN_LOC_NUM_PUNCT, 0, 1) &&
-           win_locale_numpunct(process, data, WIN_LOC_WNUM_PUNCT, 1, 1) &&
-           win_locale_numpunct(process, data, WIN_LOC_NAMED_NUM_PUNCT, 0, 0) &&
-           win_locale_numpunct(process, data, WIN_LOC_NAMED_WNUM_PUNCT, 1, 0) &&
+           win_locale_numpunct(process, data, WIN_LOC_NUM_PUNCT, 0, '.', 0u) &&
+           win_locale_numpunct(process, data, WIN_LOC_WNUM_PUNCT, 1, '.', 0u) &&
+           win_locale_numpunct(process, data, WIN_LOC_US_NUM_PUNCT, 0, '.', ',') &&
+           win_locale_numpunct(process, data, WIN_LOC_US_WNUM_PUNCT, 1, '.', ',') &&
+           win_locale_numpunct(process, data, WIN_LOC_DE_NUM_PUNCT, 0, ',', '.') &&
+           win_locale_numpunct(process, data, WIN_LOC_DE_WNUM_PUNCT, 1, ',', '.') &&
            win_locale_vtable(process, module, data + WIN_LOC_IO_CATEGORY_TABLE, category, 6u) &&
            win_store(process, data + WIN_LOC_IO_CATEGORY, width, data + WIN_LOC_IO_CATEGORY_TABLE) &&
            win_store(process, data + WIN_LOC_IO_CATEGORY + width, width, 5u) &&
@@ -360,15 +366,6 @@ static xxemul_status win_msvcp_locinfo(xxemul_windows *process, unsigned op, uin
                 !win_store(process, object + 11u * width, width, data + WIN_LOC_CNAME)) {
                 if (loc_id != WIN_LOCALE_C) win_locale_free(process, lconv_addr);
                 return XXEMUL_STATUS_ADDRESS_FAULT;
-            }
-            if (loc_id != WIN_LOCALE_C) {
-                const int is_de = loc_id == WIN_LOCALE_DE_DE || loc_id == WIN_LOCALE_DE_UTF8;
-                const uint16_t dec = is_de ? ',' : '.';
-                const uint16_t tho = is_de ? '.' : ',';
-                (void)win_store(process, data + WIN_LOC_NAMED_NUM_PUNCT + 3u * width, 1u, dec);
-                (void)win_store(process, data + WIN_LOC_NAMED_NUM_PUNCT + 3u * width + 1u, 1u, tho);
-                (void)win_store(process, data + WIN_LOC_NAMED_WNUM_PUNCT + 3u * width, 2u, dec);
-                (void)win_store(process, data + WIN_LOC_NAMED_WNUM_PUNCT + 3u * width + 2u, 2u, tho);
             }
             *result = object;
             break;
@@ -699,7 +696,7 @@ static xxemul_status win_locale_call(xxemul_windows *process, const win_api *api
         case WIN_LOC_IMP_DELETE:
             if (!win_load(process, object + name_offset, width, &value)) return XXEMUL_STATUS_ADDRESS_FAULT;
             win_locale_free(process, value);
-            /* Named C locales share the immortal classic vector. */
+            /* Named locales share the module's permanent facet vectors. */
             if (arg[0] & 1u) win_locale_free(process, object);
             *result = object;
             break;
@@ -726,12 +723,23 @@ static xxemul_status win_locale_call(xxemul_windows *process, const win_api *api
                 !win_store(process, object + name_offset, width, data + WIN_LOC_STAR)) return XXEMUL_STATUS_ADDRESS_FAULT;
             *result = object;
             break;
-        case WIN_LOC_MAKE:
+        case WIN_LOC_MAKE: {
             if (arg[3] || arg[1] != 63u || !arg[2]) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            if (!win_store(process, arg[2] + 2u * width, width, data + WIN_LOC_NAMED_VECTOR) ||
+            /* _Locinfo owns a temporary lconv. Choose permanent facets here so
+             * constructing another locale cannot change an existing stream. */
+            uint64_t lconv, point, decimal;
+            unsigned vector = WIN_LOC_CLASSIC_VECTOR;
+            if (!win_load(process, arg[0] + 10u * width, width, &lconv)) return XXEMUL_STATUS_ADDRESS_FAULT;
+            if (lconv != process->runtime_base + WIN_CRT_LOCALE_OFFSET) {
+                if (!win_load(process, lconv, width, &point) || !win_load(process, point, 1u, &decimal))
+                    return XXEMUL_STATUS_ADDRESS_FAULT;
+                vector = decimal == ',' ? WIN_LOC_DE_VECTOR : WIN_LOC_US_VECTOR;
+            }
+            if (!win_store(process, arg[2] + 2u * width, width, data + vector) ||
                 !win_store(process, arg[2] + 3u * width, width, WIN_LOC_FACET_COUNT)) return XXEMUL_STATUS_ADDRESS_FAULT;
             *result = arg[2];
             break;
+        }
         default: return win_locale_chars(process, api, op, wide, data, object, arg, result);
     }
     return XXEMUL_STATUS_OK;

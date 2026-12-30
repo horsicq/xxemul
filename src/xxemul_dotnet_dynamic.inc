@@ -7,10 +7,10 @@ enum { DYNAMIC_ARGUMENT, DYNAMIC_ADD, DYNAMIC_LEFT_SHIFT, DYNAMIC_RIGHT_SHIFT,
        DYNAMIC_SUBTRACT, DYNAMIC_MULTIPLY, DYNAMIC_DIVIDE, DYNAMIC_REMAINDER,
        DYNAMIC_AND, DYNAMIC_OR, DYNAMIC_XOR,
        DYNAMIC_EQUAL, DYNAMIC_NOT_EQUAL, DYNAMIC_LESS, DYNAMIC_GREATER, DYNAMIC_LESS_EQUAL, DYNAMIC_GREATER_EQUAL,
-       DYNAMIC_PLUS, DYNAMIC_NEGATE, DYNAMIC_NOT, DYNAMIC_COMPLEMENT, DYNAMIC_INCREMENT, DYNAMIC_DECREMENT, DYNAMIC_TRUE,
+       DYNAMIC_PLUS, DYNAMIC_NEGATE, DYNAMIC_NOT, DYNAMIC_COMPLEMENT, DYNAMIC_INCREMENT, DYNAMIC_DECREMENT, DYNAMIC_FALSE, DYNAMIC_TRUE,
        DYNAMIC_WRITE_LINE, DYNAMIC_CONVERT, DYNAMIC_SITE, DYNAMIC_TARGET };
 enum { DYNAMIC_TYPED = 1, DYNAMIC_CONSTANT = 2, DYNAMIC_STATIC = 32 };
-enum { DYNAMIC_CHECKED = 1, DYNAMIC_EXPLICIT = 16 };
+enum { DYNAMIC_CHECKED = 1, DYNAMIC_LOGICAL = 8, DYNAMIC_EXPLICIT = 16 };
 
 static int dynamic_arguments(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, xxemul_dotnet_value array, size_t expected, int invoke,
                              unsigned *flags)
@@ -27,7 +27,11 @@ static int dynamic_arguments(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, xx
         if (!info || info->kind != BCL_DYNAMIC || info->channel != DYNAMIC_ARGUMENT) return 0;
         /* IsStaticType applies to the receiver of Console.WriteLine only. */
         if (!!(info->codec & DYNAMIC_STATIC) != (invoke && !i)) return 0;
-        if (flags) *flags |= info->codec << (8 * i);
+        /* For WriteLine only the static types of the format and the
+         * potential params array affect overload selection. */
+        if (invoke) {
+            if (info->codec & DYNAMIC_TYPED) *flags |= 1u << i;
+        } else if (flags) *flags |= info->codec << (8 * i);
     }
     return 1;
 }
@@ -36,6 +40,7 @@ static xxemul_status dynamic_binder(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm 
                                     const xxemul_dotnet_value *a, size_t count, xxemul_dotnet_value *out)
 {
     unsigned operation, flags = 0;
+    size_t arity = 0;
     bcl_object *record;
     xxemul_status status;
     const char *type = "System.Runtime.CompilerServices.CallSiteBinder";
@@ -46,7 +51,8 @@ static xxemul_status dynamic_binder(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm 
         type = m->type_name;
         operation = DYNAMIC_ARGUMENT;
     } else if (strcmp(m->type_name, "Microsoft.CSharp.RuntimeBinder.Binder")) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    else if (!strcmp(m->name, "BinaryOperation") && count == 4 && a[0].bits <= 1 &&
+    else if (!strcmp(m->name, "BinaryOperation") && count == 4 &&
+             (a[0].bits <= 1 || ((a[0].bits & ~UINT64_C(1)) == DYNAMIC_LOGICAL && (a[1].bits == 2 || a[1].bits == 36))) &&
              a[1].kind == XXEMUL_DOTNET_VALUE_I4 && dynamic_arguments(h, vm, a[3], 2, 0, &flags)) {
         switch (a[1].bits) { /* System.Linq.Expressions.ExpressionType */
             /* Compound sites compute the same promoted value. Roslyn emits
@@ -79,9 +85,13 @@ static xxemul_status dynamic_binder(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm 
             case 54: operation = DYNAMIC_INCREMENT; break;
             case 82: operation = DYNAMIC_COMPLEMENT; break;
             case 83: operation = DYNAMIC_TRUE; break;
+            case 84: operation = DYNAMIC_FALSE; break;
             default: return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         }
-    } else if (!strcmp(m->name, "InvokeMember") && count == 5 && a[0].bits == 256 && !a[2].bits && dynamic_arguments(h, vm, a[4], 2, 1, NULL)) {
+    } else if (!strcmp(m->name, "InvokeMember") && count == 5 && a[0].bits == 256 && !a[2].bits &&
+               a[4].kind == XXEMUL_DOTNET_VALUE_OBJECT &&
+               xxemul_dotnet_vm_array_length(vm, (uint32_t)a[4].bits, &arity) == XXEMUL_STATUS_OK &&
+               arity >= 2 && arity <= 15 && dynamic_arguments(h, vm, a[4], arity, 1, &flags)) {
         size_t n;
         const char *name = get_string(vm, a[1], &n);
         if (!name || n != 9 || memcmp(name, "WriteLine", 9)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
@@ -97,6 +107,7 @@ static xxemul_status dynamic_binder(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm 
     record->codec = (unsigned)a[0].bits;
     /* One byte of CSharpArgumentInfoFlags per binary operand. */
     record->decoded = flags;
+    if (operation == DYNAMIC_WRITE_LINE) record->index = arity;
     if (operation == DYNAMIC_CONVERT) record->source = (uint32_t)a[1].bits;
     *out = object_value(record->reference);
     return XXEMUL_STATUS_OK;
@@ -122,11 +133,13 @@ static xxemul_status dynamic_site(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *v
             strcmp(delegate->arguments[3].name, "System.Object")) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     } else if (binder->channel >= DYNAMIC_PLUS && binder->channel <= DYNAMIC_TRUE) {
         if (delegate->argument_count != 3 || !collection_type_is(delegate->name, "System.Func`3") ||
-            strcmp(delegate->arguments[2].name, binder->channel == DYNAMIC_TRUE ? "System.Boolean" : "System.Object"))
+            strcmp(delegate->arguments[2].name, binder->channel >= DYNAMIC_FALSE ? "System.Boolean" : "System.Object"))
             return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     } else if (binder->channel == DYNAMIC_WRITE_LINE) {
-        if (delegate->argument_count != 3 || !collection_type_is(delegate->name, "System.Action`3") ||
-            strcmp(delegate->arguments[1].name, "System.Type") || strcmp(delegate->arguments[2].name, "System.Object"))
+        char action[32];
+        snprintf(action, sizeof(action), "System.Action`%u", (unsigned)binder->index + 1);
+        if (delegate->argument_count != binder->index + 1 || !collection_type_is(delegate->name, action) ||
+            strcmp(delegate->arguments[1].name, "System.Type"))
             return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     } else if (binder->channel == DYNAMIC_CONVERT) {
         const bcl_object *destination = lookup(h, vm, binder->source);
@@ -232,8 +245,12 @@ static xxemul_status dynamic_convert(xxemul_dotnet_vm *vm, const dynamic_operand
         *out = source->item;
         return XXEMUL_STATUS_OK;
     }
-    if (!strcmp(name, "System.Boolean") && source->name && !strcmp(source->name, name))
-        return xxemul_dotnet_vm_unbox(vm, (uint32_t)source->item.bits, out);
+    if (!strcmp(name, "System.Boolean") && source->name && !strcmp(source->name, name) && !source->nullable) {
+        if (source->item.kind == XXEMUL_DOTNET_VALUE_OBJECT)
+            return xxemul_dotnet_vm_unbox(vm, (uint32_t)source->item.bits, out);
+        *out = source->item;
+        return XXEMUL_STATUS_OK;
+    }
     if (!source->kind || to < 3 || (to > 13 && to != 17)) return dynamic_error(vm);
     if (!strcmp(name, source->name)) {
         *out = source->item;
@@ -454,13 +471,35 @@ static xxemul_status dynamic_binary(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm 
 {
     dynamic_operand left, right;
     xxemul_status status = dynamic_operand_read(vm, items[0], types, binder->decoded & 0xffu, &left);
-    if (status == XXEMUL_STATUS_OK) status = dynamic_operand_read(vm, items[1], types + 1, binder->decoded >> 8, &right);
     if (status != XXEMUL_STATUS_OK) return status;
+    status = dynamic_operand_read(vm, items[1], types + 1, binder->decoded >> 8, &right);
+    if (status != XXEMUL_STATUS_OK) return status;
+    if (binder->codec & DYNAMIC_LOGICAL) {
+        /* Roslyn branches on IsFalse / IsTrue before evaluating the RHS.
+         * Only the path where both operands are evaluated reaches here. */
+        xxemul_dotnet_value x, y;
+        uint32_t reference;
+        status = dynamic_convert(vm, &left, "System.Boolean", 0, &x);
+        if (status != XXEMUL_STATUS_OK) return status;
+        status = dynamic_convert(vm, &right, "System.Boolean", 0, &y);
+        if (status != XXEMUL_STATUS_OK) return status;
+        x.bits = binder->channel == DYNAMIC_AND ? x.bits && y.bits : x.bits || y.bits;
+        status = xxemul_dotnet_vm_box(vm, "System.Boolean", x, &reference);
+        if (status == XXEMUL_STATUS_OK) *out = object_value(reference);
+        return status;
+    }
     if (binder->channel == DYNAMIC_LEFT_SHIFT || binder->channel == DYNAMIC_RIGHT_SHIFT)
         return dynamic_shift(vm, &left, &right, binder->channel == DYNAMIC_LEFT_SHIFT, out);
     if (binder->channel >= DYNAMIC_EQUAL && binder->channel <= DYNAMIC_GREATER_EQUAL)
         return dynamic_compare(vm, &left, &right, binder->channel, out);
-    if (!left.name && !right.name) return dynamic_error(vm);
+    if (!left.name && !right.name) {
+        /* Two untyped nulls select lifted arithmetic. Addition and bitwise
+         * operators still have ambiguous string or Boolean candidates. */
+        if (binder->channel < DYNAMIC_SUBTRACT || binder->channel > DYNAMIC_REMAINDER)
+            return dynamic_error(vm);
+        *out = object_value(0);
+        return XXEMUL_STATUS_OK;
+    }
     /* An untyped null next to a number selects a lifted operator with
      * the underlying numeric type. A typed null string still concatenates. */
     if ((!left.name && right.kind) || (!right.name && left.kind)) {
@@ -497,7 +536,11 @@ static xxemul_status dynamic_unary(xxemul_dotnet_vm *vm, const bcl_object *binde
     xxemul_status status;
     xxemul_dotnet_root root;
     uint32_t reference;
-    if (op == DYNAMIC_TRUE) return dynamic_convert(vm, source, "System.Boolean", 0, out);
+    if (op == DYNAMIC_TRUE || op == DYNAMIC_FALSE) {
+        status = dynamic_convert(vm, source, "System.Boolean", 0, out);
+        if (status == XXEMUL_STATUS_OK && op == DYNAMIC_FALSE) out->bits = !out->bits;
+        return status;
+    }
     if (op == DYNAMIC_NOT) {
         status = dynamic_convert(vm, source, "System.Boolean", 0, &result);
         if (status != XXEMUL_STATUS_OK) return status;
@@ -553,6 +596,58 @@ static xxemul_status dynamic_unary(xxemul_dotnet_vm *vm, const bcl_object *binde
     return status;
 }
 
+/* System.Action has at most 16 inputs, including the site and receiver. */
+static xxemul_status dynamic_write_format(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, const bcl_object *binder,
+                                          const xxemul_dotnet_type *types, const xxemul_dotnet_value *items, size_t count)
+{
+    xxemul_dotnet_value args[14], formatted = object_value(0);
+    xxemul_dotnet_root roots[14];
+    size_t i, rooted = 0, size;
+    const char *text, *signature = "(System.String,System.Object)System.Void";
+    xxemul_status status = XXEMUL_STATUS_OK;
+    if (items[0].kind != XXEMUL_DOTNET_VALUE_OBJECT ||
+        ((binder->decoded & 2u) && strcmp(types[0].name, "System.String")) ||
+        (items[0].bits && !get_string(vm, items[0], NULL))) return dynamic_error(vm);
+    args[0] = items[0];
+    for (i = 1; i < count; ++i) {
+        const xxemul_dotnet_type *type = types + i;
+        args[i] = items[i];
+        if (collection_nullable(type)) {
+            int present;
+            status = collection_nullable_read(vm, type, items[i], &args[i], &present);
+            if (status != XXEMUL_STATUS_OK) break;
+            if (!present) args[i] = object_value(0);
+            type = type->arguments;
+        }
+        status = collection_box(vm, type, &args[i]);
+        if (status != XXEMUL_STATUS_OK) break;
+        xxemul_dotnet_vm_push_root(vm, &roots[rooted++], args[i]);
+    }
+    if (status == XXEMUL_STATUS_OK) {
+        /* An array passed as object is a single format value. As a dynamic
+         * value, a reference array selects the non-expanded params form. */
+        if (count == 2) {
+            const int typed = (binder->decoded & 4u) != 0;
+            const uint8_t element = types[1].array_element_type;
+            if (!args[1].bits && (!typed || (types[1].element_type == 0x1d &&
+                    (element == 14 || element == 18 || element == 28 || element == 29)))) {
+                /* Console.WriteLine(format, (object[])null) forwards to
+                 * the two-object overload with both values null. */
+                args[count++] = object_value(0);
+            } else if ((!typed || types[1].element_type == 0x1d) && args[1].bits &&
+                       xxemul_dotnet_vm_object_is(vm, (uint32_t)args[1].bits, "System.Object[]") == 1)
+                signature = "(System.String,System.Object[])System.Void";
+        }
+        status = composite_format(h, vm, signature, args, count, &formatted);
+    }
+    while (rooted) xxemul_dotnet_vm_pop_root(vm, &roots[--rooted]);
+    if (status != XXEMUL_STATUS_OK) return status;
+    text = get_string(vm, formatted, &size);
+    if (!text) return XXEMUL_STATUS_DECODE_ERROR;
+    status = emit(h, 1, text, size);
+    return status == XXEMUL_STATUS_OK ? emit(h, 1, console_newline, sizeof(console_newline) - 1) : status;
+}
+
 static xxemul_status dynamic_invoke(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, const bcl_object *target,
                                     const xxemul_dotnet_method_info *m, const xxemul_dotnet_value *a, size_t count,
                                     xxemul_dotnet_value *out)
@@ -565,12 +660,13 @@ static xxemul_status dynamic_invoke(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm 
         strcmp(m->type_name, xxemul_dotnet_vm_object_type(vm, target->reference))) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     binder = lookup(h, vm, site->source);
     if (!binder || binder->kind != BCL_DYNAMIC) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    if (binder->channel == DYNAMIC_WRITE_LINE && count == 4) {
+    if (binder->channel == DYNAMIC_WRITE_LINE && count == binder->index + 2 && count == delegate->argument_count + 1u) {
         const bcl_object *receiver = lookup(h, vm, (uint32_t)a[2].bits);
         size_t n;
         char *text;
         if (a[2].kind != XXEMUL_DOTNET_VALUE_OBJECT || !receiver || receiver->kind != BCL_TYPE || strcmp(receiver->name, "System.Console"))
             return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        if (count > 4) return dynamic_write_format(h, vm, binder, delegate->arguments + 2, a + 3, count - 3);
         status = stringify(h, vm, a[3], &text, &n);
         if (status != XXEMUL_STATUS_OK) return status;
         status = emit(h, 1, text, n);

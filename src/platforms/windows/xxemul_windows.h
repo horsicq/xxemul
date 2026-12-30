@@ -37,6 +37,8 @@ xxemul_status xxemul_windows_attach_registry_file(xxemul_windows *process, const
 xxemul_status xxemul_windows_export_registry_file(xxemul_windows *process, const char *guest_directory);
 xxemul_status xxemul_windows_scratch_process_enable(xxemul_windows *process, const xxemul_windows_scratch_config *config);
 xxemul_status xxemul_windows_scratch_process_visit(xxemul_windows *process, xxemul_windows_scratch_visitor visitor, void *user);
+xxemul_status xxemul_windows_scratch_process_validate_host_path(xxemul_windows *process, const char *path);
+xxemul_status xxemul_windows_scratch_process_require_fresh(xxemul_windows *process, const char *guest_directory);
 xxemul_status xxemul_windows_scratch_process_commit(xxemul_windows *process, const char *destination);
 xxemul_status xxemul_windows_scratch_process_discard(xxemul_windows *process);
 void xxemul_windows_destroy(xxemul_windows *process);

@@ -93,11 +93,6 @@ static int win_crt_print_fp(xxemul_windows *process, uint64_t options, char *buf
     } else {
         count = win_crt_host_printf(module, legacy, options, buffer, capacity, format, value);
     }
-    if (count > 0 && buffer && (size_t)count < capacity &&
-        (process->crt_locale_cats[4] == 3u || process->crt_locale_cats[4] == 4u)) {
-        char *dot = memchr(buffer, '.', (size_t)count);
-        if (dot) *dot = ',';
-    }
 #if WIN_MATH_NATIVE_MXCSR
     _mm_setcsr(mxcsr);
 #endif
@@ -108,6 +103,13 @@ static int win_crt_print_fp(xxemul_windows *process, uint64_t options, char *buf
 #else
     (void)process;
     (void)options;
-    return snprintf(buffer, capacity, format, value);
+    /* Match the Windows host formatter's C locale without changing the process locale. */
+    locale_t locale = win_text_c_locale();
+    if (!locale) return -1;
+    locale_t previous = uselocale(locale);
+    if (!previous) return -1;
+    const int count = snprintf(buffer, capacity, format, value);
+    (void)uselocale(previous);
+    return count;
 #endif
 }

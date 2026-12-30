@@ -812,6 +812,10 @@ typedef int (*xxemul_windows_scratch_visitor)(void *user, const xxemul_windows_s
 
 XXEMUL_API xxemul_status xxemul_windows_scratch_enable(xxemul *emulator, const xxemul_windows_scratch_config *config);
 XXEMUL_API xxemul_status xxemul_windows_scratch_visit(xxemul *emulator, xxemul_windows_scratch_visitor visitor, void *user);
+/* Extraction reporting validates that a host report/output path is fresh and
+ * outside every mounted input root, and that a guest destination is absent. */
+XXEMUL_API xxemul_status xxemul_windows_scratch_validate_host_path(xxemul *emulator, const char *path);
+XXEMUL_API xxemul_status xxemul_windows_scratch_require_fresh(xxemul *emulator, const char *guest_directory);
 /* Commit publishes a complete drive-directory snapshot (C/, D/, ...) beneath
  * a fresh destination outside the mounted roots. If the destination already
  * exists, commit returns XXEMUL_STATUS_ALREADY_EXISTS. */
@@ -839,7 +843,9 @@ typedef enum xxemul_console_mode {
     XXEMUL_CONSOLE_ENDED = 3        /* no more keys: queued text, then end of file */
 } xxemul_console_mode;
 XXEMUL_API xxemul_status xxemul_console_set_mode(xxemul *emulator, xxemul_console_mode mode);
-/** By default both output channels are consoles. Report redirection independently of keyboard input. */
+/** Report stdout and stderr independently of keyboard input. Zero keeps a
+ * console, one selects a redirected file, two selects a pipe. */
+enum { XXEMUL_OUTPUT_CONSOLE = 0, XXEMUL_OUTPUT_FILE = 1, XXEMUL_OUTPUT_PIPE = 2 };
 XXEMUL_API xxemul_status xxemul_console_set_output_redirected(xxemul *emulator, int out_redirected, int err_redirected);
 /** LIMIT_REACHED when the queue is full: offer the key again after a run. */
 XXEMUL_API xxemul_status xxemul_console_push_key(xxemul *emulator, uint8_t ascii, uint8_t scan_code);
