@@ -48,19 +48,11 @@ static const char *xml_reference_number(const char *p, const char *end, uint32_t
 {
     const char *name;
     int hex = p < end && *p == 'x';
-    uint32_t code = 0, base = hex ? 16 : 10;
+    uint32_t code = 0;
     if (hex) ++p;
     name = p;
     while (p < end && *p != ';') {
-        unsigned digit;
-        if (*p >= '0' && *p <= '9') digit = *p - '0';
-        else if (hex && *p >= 'a' && *p <= 'f') digit = *p - 'a' + 10;
-        else if (hex && *p >= 'A' && *p <= 'F') digit = *p - 'A' + 10;
-        else return NULL;
-        /* The Framework checks the addition before subtracting
-         * the character offset, including for hex digits. */
-        if (code > (INT32_MAX - (unsigned char)*p) / base) return NULL;
-        code = code * base + digit;
+        if (!xml_reference_digit(&code, *p, hex)) return NULL;
         ++p;
     }
     if (p == name || p == end) return NULL;

@@ -7,6 +7,10 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+/* _POSIX_C_SOURCE alone hides O_NOFOLLOW on macOS. */
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
 #endif
 #include "windows_manifest.h"
 

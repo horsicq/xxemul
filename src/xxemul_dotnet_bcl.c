@@ -3332,7 +3332,7 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
             left = get_string(vm, a[0], &left_size);
             right = get_string(vm, a[1], &right_size);
             if (left && right) equal = left_size == right_size && !memcmp(left, right, left_size);
-            else {
+            else if (!(equal = xxemul_dotnet_vm_delegates_equal(vm, (uint32_t)a[0].bits, (uint32_t)a[1].bits))) {
                 xxemul_dotnet_value boxed_left, boxed_right;
                 if (xxemul_dotnet_vm_unbox(vm, (uint32_t)a[0].bits, &boxed_left) == XXEMUL_STATUS_OK &&
                     xxemul_dotnet_vm_unbox(vm, (uint32_t)a[1].bits, &boxed_right) == XXEMUL_STATUS_OK &&
@@ -3356,11 +3356,16 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
     }
     if (t == TYPE_System_Object && name == METHOD_GetHashCode && count == 1) {
         xxemul_dotnet_value unboxed;
+        const char *type_name;
         uint32_t hash = (uint32_t)a[0].bits;
         s = get_string(vm, a[0], &n);
         if (s) {
             hash = 0;
             for (i = 0; i < n; ++i) hash = hash * 31 + (uint8_t)s[i];
+        } else if ((type_name = xxemul_dotnet_vm_object_type(vm, (uint32_t)a[0].bits)) != NULL &&
+                   xxemul_dotnet_vm_type_is(vm, type_name, "System.Delegate") == 1) {
+            /* Equal delegates are different objects; their type is the same. */
+            for (hash = 0; *type_name; ++type_name) hash = hash * 31 + (uint8_t)*type_name;
         } else if (xxemul_dotnet_vm_unbox(vm, (uint32_t)a[0].bits, &unboxed) == XXEMUL_STATUS_OK) {
             uint8_t primitive = xxemul_dotnet_primitive_type(xxemul_dotnet_vm_object_type(vm, (uint32_t)a[0].bits));
             if (primitive) hash = primitive_hash(primitive, unboxed.bits);

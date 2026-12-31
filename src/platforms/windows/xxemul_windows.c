@@ -4077,6 +4077,10 @@ static uint8_t win_argument_count(const char *name)
     if (win_equal(name, "SetEnvironmentVariableA") || win_equal(name, "SystemFunction036")) return 2u;
     if (win_equal(name, "SetCurrentDirectoryA")) return 1u;
     if (win_equal(name, "GetProcessId") || win_equal(name, "GetThreadId")) return 1u;
+    /* HRESULT SetThreadDescription(HANDLE hThread, PCWSTR lpThreadDescription).
+     * Thread names are optional diagnostic metadata; the offline API can accept
+     * and ignore them without changing execution-visible process state. */
+    if (win_equal(name, "SetThreadDescription")) return 2u;
     if (win_equal(name, "GetProcessWindowStation")) return 0u;
     if (win_equal(name, "GetUserObjectInformationA") || win_equal(name, "GetUserObjectInformationW")) return 5u;
     if (win_equal(name, "SetTimer")) return 4u;
@@ -11213,6 +11217,19 @@ static uint32_t win_file_delete_pending(xxemul_windows *process, const char *hos
     return error;
 }
 
+static xx_io_device *win_null_io_create(uint32_t access)
+{
+    xx_io_device *io = calloc(1u, sizeof(*io));
+    if (!io) return NULL;
+    if (access & 0x40000000u) io->write = win_null_write;
+    if (access & 0x80000000u) io->read = win_null_read;
+    io->close = win_null_close;
+    io->seek64 = win_null_seek;
+    io->tell = win_null_tell;
+    io->total_size = io->get_total_size = io->size = win_null_size;
+    return io;
+}
+
 static uint64_t win_file_open_flags(xxemul_windows *process, const char *guest_path, uint32_t access,
                                     uint32_t disposition, uint32_t flags, uint32_t share)
 {
@@ -11249,14 +11266,8 @@ static uint64_t win_file_open_flags(xxemul_windows *process, const char *guest_p
             for (i = 0u; i < WIN_MAX_HANDLES && process->handles[i].in_use; ++i) {}
             if (i == WIN_MAX_HANDLES) { process->last_error = 4u; return WIN_INVALID_HANDLE; }
             /* An empty path keeps the emulated sink out of filesystem I/O. */
-            io = calloc(1u, sizeof(*io));
+            io = win_null_io_create(access);
             if (!io) { process->last_error = 8u; return WIN_INVALID_HANDLE; }
-            if (writable) io->write = win_null_write;
-            if (readable) io->read = win_null_read;
-            io->close = win_null_close;
-            io->seek64 = win_null_seek;
-            io->tell = win_null_tell;
-            io->total_size = io->get_total_size = io->size = win_null_size;
             win_handle *entry = &process->handles[i];
             memset(entry, 0, sizeof(*entry));
             entry->io = io;
@@ -20898,6 +20909,12 @@ call_random:
     if (strcmp(name, "_isatty") == 0) {
         if (win_crt_pipe(process, arg[0])) {
             *result = 0u;
+            return XXEMUL_STATUS_OK;
+        }
+        const uint64_t handle = win_crt_handle(process, arg[0]);
+        const win_handle *entry = handle ? win_handle_at(process, handle) : NULL;
+        if (entry && entry->kind == WIN_HANDLE_FILE) {
+            *result = (entry->flags & WIN_FILE_NULL_DEVICE) ? 64u : 0u;
             return XXEMUL_STATUS_OK;
         }
         if (arg[0] < 3u) {

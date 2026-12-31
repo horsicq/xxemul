@@ -574,7 +574,7 @@ static void win_state_destroy_detached(xxemul *emulator)
     if (!emulator) return;
     if (emulator->windows) {
         win_state_release(emulator->windows, 1);
-        free(emulator->windows);
+        win_release_process(emulator->windows);
         emulator->windows = NULL;
     }
     xxemul_destroy(emulator);
@@ -591,7 +591,7 @@ static void win_state_release(xxemul_windows *p, int serialized)
             if (serialized) win_state_destroy_detached(child);
             else if (child->windows) {
                 win_state_release(child->windows, 0);
-                free(child->windows);
+                win_release_process(child->windows);
                 child->windows = NULL;
                 xxemul_destroy(child);
             } else xxemul_destroy(child);
@@ -887,12 +887,15 @@ xxemul_status xxemul_windows_state_save(xxemul *emulator, xxemul_state_buffer *o
      * pointers and callbacks are rebuilt only after every child validates. */
     xxemul_state_put_u8(out, p->tree_owner != 0u);
     if (p->tree_owner) {
-        win_process_tree plain;
+        win_process_tree *plain;
         if (!p->process_tree || p->process_tree->root != p || p->process_depth || !p->process_tree->processes ||
             p->process_tree->processes > 8u || !win_pipe_validate_tree(p)) goto malformed;
-        plain = *p->process_tree;
-        plain.root = NULL;
-        win_state_put_raw(out, &plain, sizeof(plain));
+        plain = (win_process_tree *)malloc(sizeof(*plain));
+        if (!plain) return XXEMUL_STATUS_OUT_OF_MEMORY;
+        *plain = *p->process_tree;
+        plain->root = NULL;
+        win_state_put_raw(out, plain, sizeof(*plain));
+        free(plain);
     } else if (p->process_depth > 4u) goto malformed;
     for (i = 0u; i < WIN_MAX_CHILDREN; ++i) {
         const win_child_process *child = &p->children[i];
@@ -947,7 +950,7 @@ void xxemul_windows_state_discard(void *opaque)
     if (prepared->process) {
         if (prepared->registry_file_reused) prepared->process->registry_file = NULL;
         win_state_release(prepared->process, 1);
-        free(prepared->process);
+        win_release_process(prepared->process);
     }
     free(prepared);
 }
@@ -1057,10 +1060,20 @@ static xxemul_status win_state_prepare_tree(xxemul *emulator, const uint8_t *dat
         return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
     }
     prepared = (win_state_prepared *)calloc(1u, sizeof(*prepared));
+#if defined(_WIN32)
+    p = (xxemul_windows *)VirtualAlloc(NULL, sizeof(*p), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
     p = (xxemul_windows *)malloc(sizeof(*p));
+#endif
     if (!prepared || !p) {
         free(prepared);
-        free(p);
+        if (p) {
+#if defined(_WIN32)
+            VirtualFree(p, 0u, MEM_RELEASE);
+#else
+            free(p);
+#endif
+        }
         xxemul_state_message(error, error_size, "Out of memory while loading the Windows process");
         return XXEMUL_STATUS_OUT_OF_MEMORY;
     }
@@ -1432,7 +1445,7 @@ void xxemul_windows_state_commit(xxemul *emulator, void *opaque)
         if (prepared->registry_file_reused) live->registry_file = NULL;
         win_state_release(live, 0);
         memcpy(live, replacement, sizeof(*live));
-        free(replacement);
+        win_release_process(replacement);
         installed = live;
     } else {
         emulator->windows = replacement;

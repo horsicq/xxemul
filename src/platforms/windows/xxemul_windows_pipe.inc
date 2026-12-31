@@ -337,6 +337,11 @@ static int win_pipe_inherit_one(xxemul_windows *parent, xxemul_windows *child, u
         target->pipe_generation = source->pipe_generation;
         target->file_access = source->file_access;
         win_pipe_acquire(child, target);
+    } else if (source->flags & WIN_FILE_NULL_DEVICE) {
+        target->flags |= WIN_FILE_NULL_DEVICE;
+        target->file_access = source->file_access;
+        target->io = win_null_io_create(source->file_access);
+        if (!target->io) goto no_memory;
     } else {
         int64_t position = source->io ? xx_io_tell(source->io) : -1;
         if (position < 0) goto unsupported;

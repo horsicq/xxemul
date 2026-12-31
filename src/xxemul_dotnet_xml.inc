@@ -13,25 +13,39 @@ static xxemul_status xml_invalid(xxemul_dotnet_vm *vm)
     return xxemul_dotnet_vm_raise_detail(vm, "System.Xml.XmlException", "Invalid XML document.", NULL);
 }
 
+/* Add one digit of a numeric reference. .NET Framework adds the character
+ * code, and 10 for a hex letter, before it subtracts the offset. The checked
+ * sum can therefore overflow before the value reaches INT32_MAX. */
+static int xml_reference_digit(uint32_t *number, char digit, int hex)
+{
+    unsigned base = hex ? 16u : 10u, sum = (unsigned char)digit, offset;
+    if (digit >= '0' && digit <= '9') offset = '0';
+    else if (hex && digit >= 'a' && digit <= 'f') { offset = 'a'; sum += 10u; }
+    else if (hex && digit >= 'A' && digit <= 'F') { offset = 'A'; sum += 10u; }
+    else return 0;
+    if (*number > (INT32_MAX - sum) / base) return 0;
+    *number = base * *number + sum - offset;
+    return 1;
+}
+
 /* The cursor has already checked the digits and terminator. LoadXml
  * treats a decimal reference as significant text even if it decodes to
- * whitespace. Its checked decimal accumulator adds the character code
- * before subtracting '0', so overflow can occur before INT32_MAX. */
+ * whitespace. */
 static int xml_references(const char *data, size_t start, size_t end, int linq, int *decimal)
 {
     size_t i;
     for (i = start; i + 2 < end; ++i) {
         uint32_t number = 0;
+        int hex;
         if (data[i] != '&' || data[i + 1] != '#') continue;
         i += 2;
         if (data[i] == 'X') return 0;
-        if (linq || data[i] == 'x') continue;
-        *decimal = 1;
-        while (i < end && data[i] >= '0' && data[i] <= '9') {
-            unsigned c = (unsigned char)data[i++];
-            if (number > (INT32_MAX - c) / 10u) return 0;
-            number = 10u * number + c - '0';
-        }
+        if (linq) continue;
+        hex = data[i] == 'x';
+        if (hex) ++i;
+        else *decimal = 1;
+        while (i < end && data[i] != ';')
+            if (!xml_reference_digit(&number, data[i++], hex)) return 0;
     }
     return 1;
 }
@@ -47,7 +61,7 @@ static int xml_instruction(const char *text, size_t offset)
 {
     const char *space = " \t\r\n";
     size_t i = 0;
-    int stage = 0, invalid_version = 0;
+    int stage = 0;
     i = strcspn(text, space);
     if (!xml_ncname(text, i)) return 0;
     if (i != 3 || (text[0] != 'x' && text[0] != 'X') || (text[1] != 'm' && text[1] != 'M') ||
@@ -82,14 +96,11 @@ static int xml_instruction(const char *text, size_t offset)
             unsigned char c = (unsigned char)text[i];
             if (c >= 0xf0 || (c == 0xed && i + 1 < n && (unsigned char)text[i + 1] >= 0xa0)) return 0;
         }
-        if (stage == 1) {
-            if (n < 3 || memcmp(text, "1.0", 3)) return 0;
-            invalid_version = strspn(text + 3, "0123456789") != n - 3;
-        }
+        if (stage == 1 && (n != 3 || memcmp(text, "1.0", 3))) return 0;
         if (stage == 3 && !(n == 3 && !memcmp(text, "yes", 3)) && !(n == 2 && !memcmp(text, "no", 2))) return 0;
         text = end + 1;
     }
-    return invalid_version ? -1 : stage != 0;
+    return stage != 0;
 }
 
 /* XmlDocument's legacy reader converts numeric references to UTF-16
@@ -283,12 +294,7 @@ static xxemul_status xml_parse(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, 
             continue;
         }
         if (cursor.type == XX_XML_PI) {
-            int instruction = xml_instruction(cursor.text, start);
-            if (!instruction) goto invalid;
-            if (instruction < 0 && !linq) {
-                status = xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentException", "Wrong XML version information.", NULL);
-                goto done;
-            }
+            if (!xml_instruction(cursor.text, start)) goto invalid;
             continue;
         }
         if (cursor.type == XX_XML_COMMENT) {

@@ -5179,6 +5179,31 @@ static xxemul_status net_delegate_combine_remove(xxemul_dotnet_vm *vm, net_frame
     return net_push(vm, frame, net_value(XXEMUL_DOTNET_VALUE_OBJECT, reference));
 }
 
+xxemul_status xxemul_dotnet_vm_delegate_combine(xxemul_dotnet_vm *vm, xxemul_dotnet_value left, xxemul_dotnet_value right,
+                                               int remove, xxemul_dotnet_value *result)
+{
+    xxemul_dotnet_value stack[2] = {left, right};
+    net_frame frame = {.stack = stack, .count = 2, .capacity = 2};
+    xxemul_status status = net_delegate_combine_remove(vm, &frame, remove);
+    if (status == XXEMUL_STATUS_OK) *result = stack[0];
+    return status;
+}
+
+/* Delegates of one type are equal when their invocation lists have the same targets and methods. */
+int xxemul_dotnet_vm_delegates_equal(xxemul_dotnet_vm *vm, uint32_t left, uint32_t right)
+{
+    const net_object *a = net_object_at(vm, left), *b = net_object_at(vm, right);
+    size_t i;
+    if (left == right) return 1;
+    if (!a || !b || a->kind != NET_OBJECT_DELEGATE || b->kind != NET_OBJECT_DELEGATE ||
+        strcmp(a->type_name, b->type_name) || a->length != b->length) return 0;
+    if (!a->length)
+        return net_delegate_items_equal(vm, net_value(XXEMUL_DOTNET_VALUE_OBJECT, left), net_value(XXEMUL_DOTNET_VALUE_OBJECT, right));
+    for (i = 0; i < a->length; ++i)
+        if (!net_delegate_items_equal(vm, a->elements[i], b->elements[i])) return 0;
+    return 1;
+}
+
 xxemul_status xxemul_dotnet_vm_exit_event(xxemul_dotnet_vm *vm, const xxemul_dotnet_value *arguments, int remove)
 {
     xxemul_dotnet_value stack[2] = {net_value(XXEMUL_DOTNET_VALUE_OBJECT, vm->exit_handler), arguments[1]};
@@ -5360,6 +5385,18 @@ static xxemul_status net_call(xxemul_dotnet_vm *vm, net_frame *frame, net_operat
         (!strcmp(method->info.name, "Combine") || !strcmp(method->info.name, "Remove")) &&
         !strcmp(method->info.signature, "(System.Delegate,System.Delegate)System.Delegate"))
         return net_delegate_combine_remove(vm, frame, !strcmp(method->info.name, "Remove"));
+    if (opcode == 0x28 && count == 2 && !method->signature.has_this && (method->owner_token >> 24) == 1 &&
+        (!strcmp(method->info.type_name, "System.Delegate") || !strcmp(method->info.type_name, "System.MulticastDelegate")) &&
+        (!strcmp(method->info.name, "op_Equality") || !strcmp(method->info.name, "op_Inequality"))) {
+        xxemul_dotnet_value left, right;
+        if ((status = net_pop(vm, frame, &right)) != XXEMUL_STATUS_OK ||
+            (status = net_pop(vm, frame, &left)) != XXEMUL_STATUS_OK) return status;
+        if (left.kind != XXEMUL_DOTNET_VALUE_OBJECT || right.kind != XXEMUL_DOTNET_VALUE_OBJECT)
+            return net_fail(vm, XXEMUL_STATUS_DECODE_ERROR, "delegate operation requires two references");
+        return net_push(vm, frame, net_value(XXEMUL_DOTNET_VALUE_I4,
+            (uint32_t)(xxemul_dotnet_vm_delegates_equal(vm, (uint32_t)left.bits, (uint32_t)right.bits) !=
+                       !strcmp(method->info.name, "op_Inequality"))));
+    }
     if (opcode == 0x73 && count == 3 && method->signature.has_this &&
         !strcmp(method->info.type_name, "System.String") && !strcmp(method->info.name, ".ctor") &&
         !strcmp(method->info.signature, "(System.Char,System.Int32)System.Void") &&

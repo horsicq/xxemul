@@ -164,6 +164,9 @@ xxemul_status xxemul_dotnet_vm_struct_field(xxemul_dotnet_vm *vm, const xxemul_d
                                           const xxemul_dotnet_type *type, size_t index, int store, xxemul_dotnet_value *value);
 xxemul_status xxemul_dotnet_vm_invoke_delegate(xxemul_dotnet_vm *vm, uint32_t reference, const xxemul_dotnet_value *arguments,
                                               size_t count, xxemul_dotnet_value *result);
+xxemul_status xxemul_dotnet_vm_delegate_combine(xxemul_dotnet_vm *vm, xxemul_dotnet_value left, xxemul_dotnet_value right,
+                                               int remove, xxemul_dotnet_value *result);
+int xxemul_dotnet_vm_delegates_equal(xxemul_dotnet_vm *vm, uint32_t left, uint32_t right);
 xxemul_status xxemul_dotnet_vm_write_field(xxemul_dotnet_vm *vm, size_t index, xxemul_dotnet_value receiver,
                                           xxemul_dotnet_value value);
 xxemul_status xxemul_dotnet_vm_read_field(xxemul_dotnet_vm *vm, size_t index, xxemul_dotnet_value receiver,
