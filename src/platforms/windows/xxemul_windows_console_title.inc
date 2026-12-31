@@ -91,3 +91,49 @@ static xxemul_status win_console_title(xxemul_windows *process, const uint64_t *
     *result = used;
     return XXEMUL_STATUS_OK;
 }
+
+/* The input executable name belongs to the process. Its ANSI form uses
+ * GetACP (1252), independently of the console input and output pages. */
+static xxemul_status win_console_input_exe(xxemul_windows *process, const uint64_t *arg, int set, int wide, uint64_t *result)
+{
+    uint8_t *name = process->console_input_exe;
+    const uint8_t width = wide ? 2u : 1u;
+    *result = 0u;
+    if (set) {
+        uint16_t replacement[WIN_CONSOLE_EXE_CAPACITY] = {0};
+        uint32_t error = win_reg_name(process, arg[0], wide, replacement, WIN_CONSOLE_EXE_CAPACITY, 0);
+        if (error == 998u) return XXEMUL_STATUS_ADDRESS_FAULT;
+        if (error || !replacement[0]) {
+            process->last_error = 87u; /* ERROR_INVALID_PARAMETER */
+            return XXEMUL_STATUS_OK;
+        }
+        /* Commit only after validating the entire name. */
+        for (size_t i = 0u; i < WIN_CONSOLE_EXE_CAPACITY; ++i) win_put16(name + i * 2u, replacement[i]);
+        *result = 1u;
+        return XXEMUL_STATUS_OK;
+    }
+
+    const uint32_t capacity = (uint32_t)arg[0];
+    uint8_t ansi[WIN_CONSOLE_EXE_CAPACITY];
+    size_t length = 0u;
+    if (capacity && !arg[1]) {
+        process->last_error = 87u;
+        return XXEMUL_STATUS_OK;
+    }
+    while (length < WIN_CONSOLE_EXE_CAPACITY - 1u && win_le16(name + length * 2u)) ++length;
+    *result = 1u;
+    if (capacity <= length) {
+        /* W reports the required capacity without writing. A returns 2
+         * and fits a terminated prefix into any nonempty buffer. */
+        process->last_error = 111u; /* ERROR_BUFFER_OVERFLOW */
+        *result = wide ? length + 1u : 2u;
+        if (wide || !capacity) return XXEMUL_STATUS_OK;
+        length = capacity - 1u;
+    }
+    if (!wide) {
+        for (size_t i = 0u; i < length; ++i) ansi[i] = win_reg_unansi(win_le16(name + i * 2u));
+        ansi[length] = 0u;
+    }
+    if (!win_write(process, arg[1], wide ? name : ansi, (length + 1u) * width)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    return XXEMUL_STATUS_OK;
+}

@@ -114,12 +114,17 @@ static void win_text_append(win_text_input *input, int character)
         ((char *)input->data)[input->length++] = (char)character;
 }
 
-static int win_text_take(xxemul_windows *process, win_text_input *input, int c)
+static int win_text_take_as(xxemul_windows *process, win_text_input *input, int out_char)
 {
-    win_text_append(input, c);
+    win_text_append(input, out_char);
     input->address += input->unit;
     --input->remaining;
     return win_text_peek(process, input);
+}
+
+static int win_text_take(xxemul_windows *process, win_text_input *input, int c)
+{
+    return win_text_take_as(process, input, c);
 }
 
 static int win_text_digit(int c)
@@ -170,6 +175,7 @@ static void win_text_legacy_terminator(xxemul_windows *process, win_text_input *
 static xxemul_status win_text_collect(xxemul_windows *process, int legacy, int scan, int store, win_text_input *input)
 {
     int c, hex = 0, have_digit = 0;
+    const char point = win_crt_decimal_point(process);
     const uint64_t address = input->address;
     const int wide = input->unit == 2u;
     input->data = &input->local;
@@ -218,8 +224,8 @@ static xxemul_status win_text_collect(xxemul_windows *process, int legacy, int s
         have_digit = 1;
         c = win_text_take(process, input, c);
     }
-    if (c == '.') {
-        c = win_text_take(process, input, c);
+    if (c == point) {
+        c = win_text_take_as(process, input, '.');
         while (hex ? win_text_hex_digit(c) : win_text_digit(c)) {
             have_digit = 1;
             c = win_text_take(process, input, c);
@@ -233,7 +239,11 @@ static xxemul_status win_text_collect(xxemul_windows *process, int legacy, int s
 complete:
     if (legacy && !scan && !store && c && input->status == XXEMUL_STATUS_OK) win_text_legacy_terminator(process, input);
     /* A rejected character distinguishes a scanf mismatch from end of input. */
-    if (scan && !legacy && c) win_text_append(input, c < 128 ? c : '?');
+    if (scan && !legacy && c) {
+        int rejected = c < 128 ? c : '?';
+        if (rejected == '.' && point != '.') rejected = '?';
+        win_text_append(input, rejected);
+    }
     win_text_append(input, 0);
     return input->status;
 }
@@ -749,6 +759,7 @@ static xxemul_status win_math_text_compute(xxemul_windows *process, const win_ap
         }
         if (out.code == ERANGE) *crt_errno = ERANGE;
         if (status == XXEMUL_STATUS_OK) {
+            if (general && out.written && !out.code) win_crt_localize_fp(process, out.bytes, out.written);
             *bits = secure ? (uint32_t)out.code : out.written && !out.code ? dest : 0u;
             if ((out.written && !win_text_write_format(process, dest, &out)) ||
                 (!general && out.decimal != INT_MIN && !win_store(process, dec, 4u, (uint32_t)out.decimal)) ||

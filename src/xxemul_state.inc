@@ -12,9 +12,9 @@
  *     u32      backend (0 self-contained: DOS, CP/M, bare CPU; 2 Linux/FreeBSD
  *              process; the other OS personalities are not saved yet)
  *     u64      region_address, region_size
- *     u32      sizeof(struct xxemul), sizeof(void *), layout id, flags (0)
+ *     u32      CORE size, sizeof(void *), layout id, flags (0)
  *   chunks, each: char[4] tag, u32 zero, u64 payload size, payload
- *     "CORE"   struct xxemul verbatim, host-owned fields zeroed (see the list below)
+ *     "CORE"   struct xxemul prefix, host-owned fields zeroed (see the list below)
  *     "RAM "   u32 page size, u64 page count, a bitmap with one bit per page
  *              (1 = stored), then the stored pages; absent pages are all zero
  *     "VGAP"   EGA/VGA planar video memory, when the machine has it
@@ -25,7 +25,7 @@
  *     "END "   u64 FNV-1a of every byte before this chunk
  *
  * The CORE blob and the DOS session are raw structures, so a state file belongs
- * to one build layout: the header carries the structure size, the pointer size
+ * to one build layout: the header carries the CORE size, the pointer size
  * and XXEMUL_STATE_LAYOUT, and a load refuses any mismatch. Bump
  * XXEMUL_STATE_LAYOUT whenever a serialized structure changes without changing
  * its size.
@@ -37,6 +37,10 @@
 
 #include "xxemul_state.h"
 #include "xxemul_state_avx.inc"
+
+/* The former last field ended on the machine's alignment boundary. */
+_Static_assert(XXEMUL_STATE_CORE_SIZE == offsetof(xxemul, image_stack_room) + sizeof(uint64_t) &&
+               XXEMUL_STATE_CORE_SIZE % _Alignof(xxemul) == 0u, "Keep the original CORE size including tail padding");
 
 #define XXEMUL_STATE_MAGIC "XXEMULST"
 #define XXEMUL_STATE_FORMAT_VERSION UINT32_C(1)
@@ -69,6 +73,7 @@
  *   output_callback/context,    frontend console callbacks
  *   stream_output/context
  *   memory_hook/context         debugger memory hook
+ *   memory_metrics              live counters outside the serialized prefix
  *   m68k_trap_hook/context      platform trap hook (Atari ST, AmigaOS)
  *   audio                       host PCM output queue of the PC speaker
  *   m68k_labels                 debug labels derived from the input image
@@ -110,6 +115,7 @@
     X(stream_output_context) \
     X(memory_hook) \
     X(memory_hook_context) \
+    X(memory_metrics) \
     X(m68k_trap_hook) \
     X(m68k_trap_context) \
     X(audio) \
@@ -559,7 +565,7 @@ xxemul_status xxemul_save_state_ex(xxemul *emulator, const char *path, const voi
     xxemul_state_put_u32(&out, backend);
     xxemul_state_put_u64(&out, emulator->region_address);
     xxemul_state_put_u64(&out, (uint64_t)emulator->region_size);
-    xxemul_state_put_u32(&out, (uint32_t)sizeof(*emulator));
+    xxemul_state_put_u32(&out, (uint32_t)XXEMUL_STATE_CORE_SIZE);
     xxemul_state_put_u32(&out, (uint32_t)sizeof(void *));
     xxemul_state_put_u32(&out, XXEMUL_STATE_LAYOUT);
     xxemul_state_put_u32(&out, 0u);
@@ -567,7 +573,7 @@ xxemul_status xxemul_save_state_ex(xxemul *emulator, const char *path, const voi
     chunk = xxemul_state_chunk_begin(&out, "CORE");
     {
         size_t offset = out.size;
-        if (xxemul_state_reserve(&out, sizeof(*emulator))) {
+        if (xxemul_state_reserve(&out, XXEMUL_STATE_CORE_SIZE)) {
             /* Copy to an aligned temporary so the field accesses stay well-defined. */
             xxemul *copy = (xxemul *)malloc(sizeof(*copy));
             if (!copy) out.failed = 1;
@@ -575,7 +581,7 @@ xxemul_status xxemul_save_state_ex(xxemul *emulator, const char *path, const voi
                 memcpy(copy, emulator, sizeof(*copy));
                 xxemul_state_clear_host_fields(copy);
                 xxemul_state_scrub(copy);
-                memcpy(out.data + offset, copy, sizeof(*copy));
+                memcpy(out.data + offset, copy, XXEMUL_STATE_CORE_SIZE);
                 free(copy);
             }
         }
@@ -747,9 +753,9 @@ xxemul_status xxemul_load_state_ex(xxemul *emulator, const char *path, xxemul_st
         goto done;
     }
     if (pointer_size != (uint32_t)sizeof(void *) ||
-        !(layout == XXEMUL_STATE_LAYOUT ? struct_size == sizeof(*emulator) :
-          layout == XXEMUL_STATE_LAYOUT_NO_YMM && struct_size != sizeof(*emulator) &&
-          xxemul_state_avx_size(struct_size, sizeof(*emulator), 1u + XXEMUL_DPMI_TRANSITIONS))) {
+        !(layout == XXEMUL_STATE_LAYOUT ? struct_size == XXEMUL_STATE_CORE_SIZE :
+          layout == XXEMUL_STATE_LAYOUT_NO_YMM && struct_size != XXEMUL_STATE_CORE_SIZE &&
+          xxemul_state_avx_size(struct_size, XXEMUL_STATE_CORE_SIZE, 1u + XXEMUL_DPMI_TRANSITIONS))) {
         xxemul_state_message(error, error_size, "The state file was written by a different emulator build");
         goto done;
     }

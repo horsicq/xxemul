@@ -7,5 +7,5 @@ static void xxemul_state_avx_core(xxemul *target, const void *source, size_t sto
     for (size_t i = 0; i < XXEMUL_DPMI_TRANSITIONS; ++i)
         offsets[1u + i] = offsetof(xxemul, dos_dpmi_transitions) + i * sizeof(xxemul_dpmi_transition) +
                            offsetof(xxemul_dpmi_transition, state) + offsetof(xxemul_x86_state, ymm_hi);
-    xxemul_state_avx_expand(target, sizeof(*target), source, stored, offsets, 1u + XXEMUL_DPMI_TRANSITIONS);
+    xxemul_state_avx_expand(target, XXEMUL_STATE_CORE_SIZE, source, stored, offsets, 1u + XXEMUL_DPMI_TRANSITIONS);
 }

@@ -1,5 +1,9 @@
 /* Copyright (c) 2026 hors<horsicq@gmail.com> */
 
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "xxemul_internal.h"
 #include "xxemul_x86_x87_env.h"
 #include "platforms/windows/xxemul_windows.h"
@@ -20,6 +24,9 @@
 #include <time.h>
 #include <xxemul/xxemul_audio.h>
 #include <xxemul/xxemul_file.h>
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 #if XXEMUL_ENABLE_ELF
 static void xxemul_linux_output_bridge(void *context, int descriptor, const void *bytes, size_t size)
@@ -938,10 +945,13 @@ xxemul_status xxemul_dos_mount_image(xxemul *emulator, char drive, const char *i
 
 xxemul_status xxemul_console_set_mode(xxemul *emulator, xxemul_console_mode mode)
 {
-    if (!emulator || emulator->in_step || (unsigned)mode > XXEMUL_CONSOLE_ENDED) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!emulator || emulator->in_step || (unsigned)mode > XXEMUL_CONSOLE_DEVICE) return XXEMUL_STATUS_INVALID_ARGUMENT;
     if (!xxemul_console_program(emulator)) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
     /* A short file can reach EOF before the guest's first read. */
-    if (mode != XXEMUL_CONSOLE_ENDED) emulator->console_redirected = mode == XXEMUL_CONSOLE_LIVE;
+    if (mode != XXEMUL_CONSOLE_ENDED) {
+        emulator->console_redirected = mode == XXEMUL_CONSOLE_INTERACTIVE ? 0u : (uint8_t)mode;
+        if (mode == XXEMUL_CONSOLE_FILE || mode == XXEMUL_CONSOLE_DEVICE) mode = XXEMUL_CONSOLE_LIVE;
+    }
     emulator->console_pending = 0u;
     emulator->console_mode = (uint8_t)mode;
     return XXEMUL_STATUS_OK;
@@ -950,9 +960,8 @@ xxemul_status xxemul_console_set_mode(xxemul *emulator, xxemul_console_mode mode
 xxemul_status xxemul_console_set_output_redirected(xxemul *emulator, int out_redirected, int err_redirected)
 {
     if (!emulator || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
-    emulator->output_redirected = (uint8_t)((out_redirected ? 1u : 0u) | (err_redirected ? 2u : 0u));
-    emulator->output_pipe = (uint8_t)((out_redirected == XXEMUL_OUTPUT_PIPE ? 1u : 0u) |
-                                      (err_redirected == XXEMUL_OUTPUT_PIPE ? 2u : 0u));
+    emulator->output_kind[0] = (unsigned)out_redirected <= XXEMUL_OUTPUT_DEVICE ? (uint8_t)out_redirected : XXEMUL_OUTPUT_FILE;
+    emulator->output_kind[1] = (unsigned)err_redirected <= XXEMUL_OUTPUT_DEVICE ? (uint8_t)err_redirected : XXEMUL_OUTPUT_FILE;
     return XXEMUL_STATUS_OK;
 }
 
@@ -1050,7 +1059,9 @@ xxemul_status xxemul_windows_push_console_key(xxemul *emulator, uint8_t ascii, u
 
 xxemul_status xxemul_console_push_key(xxemul *emulator, uint8_t ascii, uint8_t scan_code)
 {
-    if (!emulator || emulator->in_step || (!ascii && !scan_code)) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!emulator || emulator->in_step ||
+        (!ascii && !scan_code && !(emulator->windows && emulator->console_mode == XXEMUL_CONSOLE_LIVE)))
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
     emulator->console_pending = 0u;
     if (emulator->key_count == sizeof(emulator->key_queue) / sizeof(emulator->key_queue[0])) {
         if ((ascii == 3u || ascii == 26u || ascii == 28u) && xxemul_console_signals(emulator)) {
@@ -1341,8 +1352,7 @@ xxemul *xxemul_create_exec_successor(xxemul *emulator, xxemul_status *status)
         successor->key_head = emulator->key_head;
         successor->key_count = emulator->key_count;
         successor->console_mode = emulator->console_mode;
-        successor->output_redirected = emulator->output_redirected;
-        successor->output_pipe = emulator->output_pipe;
+        memcpy(successor->output_kind, emulator->output_kind, sizeof(emulator->output_kind));
         successor->console_ready = emulator->console_ready;
         successor->console_after_cr = emulator->console_after_cr;
         successor->console_size = emulator->console_size;
@@ -1543,7 +1553,45 @@ size_t xxemul_get_region_size(const xxemul *emulator)
     return emulator == NULL ? 0 : emulator->region_size;
 }
 
-xxemul_status xxemul_read_memory(xxemul *emulator, uint64_t address, void *buffer, size_t size)
+static uint64_t xxemul_memory_clock_ns(void)
+{
+#if defined(_WIN32)
+    LARGE_INTEGER ticks, frequency;
+    if (!QueryPerformanceCounter(&ticks) || !QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0) return 0u;
+    const uint64_t value = (uint64_t)ticks.QuadPart, rate = (uint64_t)frequency.QuadPart;
+    return value / rate * UINT64_C(1000000000) + value % rate * UINT64_C(1000000000) / rate;
+#elif defined(CLOCK_MONOTONIC)
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) return 0u;
+    return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
+#else
+    return 0u;
+#endif
+}
+
+static uint64_t xxemul_memory_elapsed_ns(uint64_t start)
+{
+    const uint64_t end = xxemul_memory_clock_ns();
+    return start && end >= start ? end - start : 0u;
+}
+
+/* Windows checks guest permissions before translating a flat offset.
+ * Charge one validation per operation, even when both checks run. */
+static inline int xxemul_data_check(xxemul *emulator, uint64_t address, size_t size, unsigned access,
+                                    size_t *offset, xxemul_memory_metrics *metrics)
+{
+    const uint64_t start = metrics ? xxemul_memory_clock_ns() : 0u;
+    const int valid = XXEMUL_ENABLE_WINDOWS && !offset
+        ? xxemul_windows_memory_access(emulator->windows, address, size, access, 1)
+        : xxemul_region_contains(emulator, address, size, offset);
+    if (metrics) {
+        metrics->validation_ns += xxemul_memory_elapsed_ns(start);
+        ++metrics->validation_count;
+    }
+    return valid;
+}
+
+static xxemul_status xxemul_read_memory_impl(xxemul *emulator, uint64_t address, void *buffer, size_t size, xxemul_memory_metrics *metrics)
 {
     size_t offset;
 
@@ -1554,15 +1602,17 @@ xxemul_status xxemul_read_memory(xxemul *emulator, uint64_t address, void *buffe
         xxemul_windows_kuser_shared_read(emulator->windows, address, buffer, size)) {
         return XXEMUL_STATUS_OK;
     }
-    if (XXEMUL_ENABLE_WINDOWS && emulator && buffer && emulator->windows && emulator->in_step && !emulator->x86_fetching && !xxemul_windows_memory_access(emulator->windows, address, size, 0u, 1))
-        return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (XXEMUL_ENABLE_WINDOWS && emulator && buffer && emulator->windows && emulator->in_step && !emulator->x86_fetching) {
+        if (!xxemul_data_check(emulator, address, size, 0u, NULL, metrics)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        metrics = NULL;
+    }
 #if XXEMUL_ENABLE_ELF
     if (emulator != NULL && buffer != NULL && emulator->linux_process != NULL) {
         int mapped = xxemul_linux_mapping_read(emulator->linux_process, address, buffer, size);
         if (mapped != 0) return mapped > 0 ? XXEMUL_STATUS_OK : XXEMUL_STATUS_ADDRESS_FAULT;
     }
 #endif
-    if (buffer == NULL || !xxemul_region_contains(emulator, address, size, &offset)) {
+    if (buffer == NULL || !xxemul_data_check(emulator, address, size, 0u, &offset, metrics)) {
         if (XXEMUL_ENABLE_WINDOWS && emulator && buffer && emulator->windows && xxemul_windows_sparse_copy(emulator->windows, address, buffer, size, 0))
             return XXEMUL_STATUS_OK;
         if (emulator && emulator->in_step && buffer) {
@@ -1576,15 +1626,17 @@ xxemul_status xxemul_read_memory(xxemul *emulator, uint64_t address, void *buffe
     return XXEMUL_STATUS_OK;
 }
 
-xxemul_status xxemul_write_memory(xxemul *emulator, uint64_t address, const void *buffer, size_t size)
+static xxemul_status xxemul_write_memory_impl(xxemul *emulator, uint64_t address, const void *buffer, size_t size, xxemul_memory_metrics *metrics)
 {
     size_t offset;
 
     if (size == 0) {
         return emulator == NULL ? XXEMUL_STATUS_INVALID_ARGUMENT : XXEMUL_STATUS_OK;
     }
-    if (XXEMUL_ENABLE_WINDOWS && emulator && buffer && emulator->windows && emulator->in_step && !xxemul_windows_memory_access(emulator->windows, address, size, 1u, 1))
-        return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (XXEMUL_ENABLE_WINDOWS && emulator && buffer && emulator->windows && emulator->in_step) {
+        if (!xxemul_data_check(emulator, address, size, 1u, NULL, metrics)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        metrics = NULL;
+    }
     /* Host/debugger writes and guest stores conservatively invalidate an
      * outstanding MIPS LL/SC reservation, including writes through mmap. */
     if (emulator != NULL && emulator->arch == XXEMUL_ARCH_MIPS) {
@@ -1597,7 +1649,7 @@ xxemul_status xxemul_write_memory(xxemul *emulator, uint64_t address, const void
         if (mapped != 0) return mapped > 0 ? XXEMUL_STATUS_OK : XXEMUL_STATUS_ADDRESS_FAULT;
     }
 #endif
-    if (buffer == NULL || !xxemul_region_contains(emulator, address, size, &offset)) {
+    if (buffer == NULL || !xxemul_data_check(emulator, address, size, 1u, &offset, metrics)) {
         if (XXEMUL_ENABLE_WINDOWS && emulator && buffer && emulator->windows && xxemul_windows_sparse_copy(emulator->windows, address, (void *)buffer, size, 1))
             return XXEMUL_STATUS_OK;
         if (emulator && emulator->in_step && buffer) {
@@ -1611,6 +1663,30 @@ xxemul_status xxemul_write_memory(xxemul *emulator, uint64_t address, const void
     if (XXEMUL_ENABLE_WINDOWS && emulator->windows)
         xxemul_windows_mapping_write(emulator->windows, address, buffer, size);
     return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_read_memory(xxemul *emulator, uint64_t address, void *buffer, size_t size)
+{
+    xxemul_memory_metrics *metrics = emulator ? emulator->memory_metrics : NULL;
+    if (!metrics || !emulator->in_step || emulator->x86_fetching || !size || !buffer)
+        return xxemul_read_memory_impl(emulator, address, buffer, size, NULL);
+    const uint64_t start = xxemul_memory_clock_ns();
+    const xxemul_status status = xxemul_read_memory_impl(emulator, address, buffer, size, metrics);
+    metrics->read_ns += xxemul_memory_elapsed_ns(start);
+    ++metrics->read_count;
+    return status;
+}
+
+xxemul_status xxemul_write_memory(xxemul *emulator, uint64_t address, const void *buffer, size_t size)
+{
+    xxemul_memory_metrics *metrics = emulator ? emulator->memory_metrics : NULL;
+    if (!metrics || !emulator->in_step || emulator->x86_fetching || !size || !buffer)
+        return xxemul_write_memory_impl(emulator, address, buffer, size, NULL);
+    const uint64_t start = xxemul_memory_clock_ns();
+    const xxemul_status status = xxemul_write_memory_impl(emulator, address, buffer, size, metrics);
+    metrics->write_ns += xxemul_memory_elapsed_ns(start);
+    ++metrics->write_count;
+    return status;
 }
 
 uint64_t xxemul_sign_extend(uint64_t value, uint8_t size)
@@ -2731,6 +2807,13 @@ xxemul_status xxemul_set_windows_fault_dispatch(xxemul *emulator, int enabled)
     return XXEMUL_STATUS_OK;
 }
 
+xxemul_status xxemul_set_memory_metrics(xxemul *emulator, xxemul_memory_metrics *metrics)
+{
+    if (!emulator || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    emulator->memory_metrics = metrics;
+    return XXEMUL_STATUS_OK;
+}
+
 xxemul_status xxemul_set_memory_hook(xxemul *emulator, xxemul_memory_hook hook, void *context)
 {
     if (emulator == NULL) return XXEMUL_STATUS_INVALID_ARGUMENT;
@@ -2956,8 +3039,7 @@ xxemul *xxemul_clone_machine(const xxemul *emulator)
     copy->memory_hook_context = emulator->memory_hook_context;
     copy->debug_traps = emulator->debug_traps;
     copy->console_mode = emulator->console_mode;
-    copy->output_redirected = emulator->output_redirected;
-    copy->output_pipe = emulator->output_pipe;
+    memcpy(copy->output_kind, emulator->output_kind, sizeof(emulator->output_kind));
     if (emulator->region_data != NULL) {
         copy->region_data = xx_mem_alloc(emulator->region_size ? emulator->region_size : 1u);
         if (copy->region_data == NULL) goto failed;

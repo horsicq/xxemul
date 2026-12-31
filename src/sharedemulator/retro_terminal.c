@@ -40,16 +40,41 @@
 #endif
 
 #ifdef CX_RETRO_GUEST_CPU
+static xxemul_console_mode terminal_input_mode(void)
+{
+    const int fd = TERMINAL_FD(stdin);
+    if (fd < 0) return XXEMUL_CONSOLE_LIVE;
+#ifdef _WIN32
+    DWORD type = GetFileType((HANDLE)_get_osfhandle(fd));
+    if (type == FILE_TYPE_DISK) return XXEMUL_CONSOLE_FILE;
+    if (type == FILE_TYPE_CHAR) return XXEMUL_CONSOLE_DEVICE;
+#else
+    struct stat status;
+    if (!fstat(fd, &status)) {
+        if (S_ISREG(status.st_mode)) return XXEMUL_CONSOLE_FILE;
+        if (S_ISCHR(status.st_mode)) return XXEMUL_CONSOLE_DEVICE;
+    }
+#endif
+    return XXEMUL_CONSOLE_LIVE;
+}
+
 static int terminal_output_kind(FILE *stream)
 {
     const int fd = TERMINAL_FD(stream);
     if (fd < 0) return XXEMUL_OUTPUT_FILE;
-    if (TERMINAL_ISATTY(fd)) return XXEMUL_OUTPUT_CONSOLE;
 #ifdef _WIN32
-    if (GetFileType((HANDLE)_get_osfhandle(fd)) == FILE_TYPE_PIPE) return XXEMUL_OUTPUT_PIPE;
+    HANDLE handle = (HANDLE)_get_osfhandle(fd);
+    DWORD type = GetFileType(handle), mode;
+    if (type == FILE_TYPE_PIPE) return XXEMUL_OUTPUT_PIPE;
+    /* _isatty also succeeds for NUL. Only a console has a mode. */
+    if (type == FILE_TYPE_CHAR) return GetConsoleMode(handle, &mode) ? XXEMUL_OUTPUT_CONSOLE : XXEMUL_OUTPUT_DEVICE;
 #else
+    if (TERMINAL_ISATTY(fd)) return XXEMUL_OUTPUT_CONSOLE;
     struct stat status;
-    if (!fstat(fd, &status) && (S_ISFIFO(status.st_mode) || S_ISSOCK(status.st_mode))) return XXEMUL_OUTPUT_PIPE;
+    if (!fstat(fd, &status)) {
+        if (S_ISFIFO(status.st_mode) || S_ISSOCK(status.st_mode)) return XXEMUL_OUTPUT_PIPE;
+        if (S_ISCHR(status.st_mode)) return XXEMUL_OUTPUT_DEVICE;
+    }
 #endif
     return XXEMUL_OUTPUT_FILE;
 }
@@ -543,7 +568,7 @@ int retro_terminal_run(const retro_options *options)
     if (!retro_trace_open(&trace, options->trace_limit, options->trace_path, error, sizeof(error))) goto done;
 #ifdef CX_RETRO_GUEST_CPU
     if (guest_cpu(guest)) {
-        (void)xxemul_console_set_mode(guest_cpu(guest), input.tty ? XXEMUL_CONSOLE_INTERACTIVE : XXEMUL_CONSOLE_LIVE);
+        (void)xxemul_console_set_mode(guest_cpu(guest), input.tty ? XXEMUL_CONSOLE_INTERACTIVE : terminal_input_mode());
         (void)xxemul_console_set_output_redirected(guest_cpu(guest), terminal_output_kind(stdout), terminal_output_kind(stderr));
     }
     console_escapes = input.tty && guest_cpu(guest) && xxemul_console_signals(guest_cpu(guest));
@@ -739,7 +764,8 @@ int retro_terminal_run(const retro_options *options)
                 /* Fill the reader's queue with available bytes only.
                  * A pipe writer may still be waiting for the guest's reply. */
                 do {
-                    pending = !retro_forward_key(guest, ascii, scan);
+                    /* Keyboard frontends discard an empty key. A redirected NUL is data. */
+                    pending = xxemul_console_push_key(guest_cpu(guest), ascii, 0) != XXEMUL_STATUS_OK;
                 } while (!pending && input_key(&input, 0, &ascii, &scan) > 0);
             } else
 #endif

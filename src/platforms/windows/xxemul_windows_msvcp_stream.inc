@@ -271,8 +271,9 @@ static xxemul_status win_stream_ios_initialize(xxemul_windows *process, const wi
 {
     const uint8_t word = api->abi_word_size;
     const win_stream_layout *layout = win_stream_layout_for(word);
-    uint64_t locale;
-    if (!win_stream_new_locale(process, word, win_locale_classic(process, api->module), &locale))
+    uint64_t locale, impl;
+    if (!win_load(process, win_stream_module_data(process, api->module) + WIN_LOC_GLOBAL_IMP, word, &impl) ||
+        !win_stream_new_locale(process, word, impl, &locale))
         return XXEMUL_STATUS_ADDRESS_FAULT;
     if (win_store(process, ios + layout->locale, word, locale) &&
         win_store(process, ios + layout->state, 4u, buffer ? 0u : WIN_IOS_BAD) &&
@@ -1357,9 +1358,10 @@ static xxemul_status win_stream_call(xxemul_windows *process, const win_api *api
         case WIN_STREAM_BUFFER_CTOR: {
             const uint8_t zero[104] = {0};
             const uint64_t data = win_stream_module_data(process, api->module);
-            uint64_t locale;
+            uint64_t locale, impl;
             if (!data || !win_write(process, self, zero, word == 8u ? sizeof(zero) : 56u) ||
-                !win_stream_new_locale(process, word, win_locale_classic(process, api->module), &locale))
+                !win_load(process, data + WIN_LOC_GLOBAL_IMP, word, &impl) ||
+                !win_stream_new_locale(process, word, impl, &locale))
                 return XXEMUL_STATUS_ADDRESS_FAULT;
             const uint64_t table = data + (element == 2u ? WIN_STREAM_WBASE_BUFFER_VFTABLE_OFFSET : WIN_STREAM_BASE_BUFFER_VFTABLE_OFFSET);
             if (!win_stream_init_buffer(process, word, self, table, locale)) {

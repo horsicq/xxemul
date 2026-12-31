@@ -5,6 +5,18 @@
 #include "guest_machine.h"
 
 typedef struct cxe_windows_script cxe_windows_script;
+struct xxdebug_script;
+
+/* The --script host owns the guest and keeps this binding alive through
+ * script teardown. A stopped guest needs an explicit extraction checkpoint. */
+typedef struct cxe_windows_debug_manifest {
+    guest_machine *guest;
+    struct cxe_windows_manifest *manifest;
+} cxe_windows_debug_manifest;
+
+void cxe_windows_debug_manifest_install(cxe_windows_debug_manifest *binding, struct xxdebug_script *script);
+int cxe_windows_debug_manifest_finish(cxe_windows_debug_manifest *binding, struct xxdebug_script *script,
+                                      char *error, size_t error_size);
 
 typedef enum cxe_windows_script_result {
     CXE_WINDOWS_SCRIPT_PENDING,

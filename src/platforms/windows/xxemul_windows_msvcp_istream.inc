@@ -107,6 +107,31 @@ static unsigned win_input_radix(unsigned flags)
     }
 }
 
+/* Punctuation and the current group span streambuf callbacks. The built-in
+ * named facets use one repeating size and single-byte ASCII separators. */
+enum {
+    WIN_INPUT_POINT = 7, WIN_INPUT_SEPARATOR, WIN_INPUT_GROUP_SIZE,
+    WIN_INPUT_GROUP_DIGITS, WIN_INPUT_GROUPED, WIN_INPUT_BAD_GROUP
+};
+
+static int win_input_punctuation(xxemul_windows *process, const win_api *api, win_variant_reference_frame *frame)
+{
+    const uint8_t word = api->abi_word_size, unit = frame->bytes[3];
+    uint64_t facet, grouping, size, point, separator;
+    if (!win_stream_numpunct_facet(process, api, unit, frame->retain_method, &facet)) return 0;
+    if (!facet) return 1;
+    const uint64_t data = win_stream_module_data(process, api->module);
+    if (facet != data + (unit == 2u ? WIN_LOC_DE_WNUM_PUNCT : WIN_LOC_DE_NUM_PUNCT) &&
+        facet != data + (unit == 2u ? WIN_LOC_US_WNUM_PUNCT : WIN_LOC_US_NUM_PUNCT)) return 1;
+    if (!win_load(process, facet + 2u * word, word, &grouping) || !win_load(process, grouping, 1u, &size) ||
+        !win_load(process, facet + 3u * word, unit, &point) ||
+        !win_load(process, facet + 3u * word + unit, unit, &separator)) return 0;
+    frame->bytes[WIN_INPUT_POINT] = (uint8_t)point;
+    frame->bytes[WIN_INPUT_SEPARATOR] = (uint8_t)separator;
+    frame->bytes[WIN_INPUT_GROUP_SIZE] = (uint8_t)size;
+    return 1;
+}
+
 static int win_input_numeric_char(unsigned op, unsigned flags, const char *token, size_t length, uint64_t ch)
 {
     if (ch > 127u) return 0;
@@ -294,6 +319,22 @@ static xxemul_status win_input_run(xxemul_windows *process, win_variant_referenc
             ++total;
             if (ignore && ch == delimiter) break;
         } else if (numeric) {
+            if (frame->bytes[WIN_INPUT_SEPARATOR]) {
+                const uint8_t size = frame->bytes[WIN_INPUT_GROUP_SIZE];
+                const uint8_t digits = frame->bytes[WIN_INPUT_GROUP_DIGITS];
+                const int integral = !strpbrk(token, ".eExX");
+                if (ch == frame->bytes[WIN_INPUT_SEPARATOR]) {
+                    if (!integral || !digits) break;
+                    if (digits > size || (frame->bytes[WIN_INPUT_GROUPED] && digits != size))
+                        frame->bytes[WIN_INPUT_BAD_GROUP] = 1u;
+                    frame->bytes[WIN_INPUT_GROUPED] = 1u;
+                    frame->bytes[WIN_INPUT_GROUP_DIGITS] = 0u;
+                    goto consume;
+                }
+                if (integral && ch >= '0' && ch <= '9' && digits <= size)
+                    ++frame->bytes[WIN_INPUT_GROUP_DIGITS];
+                if (ch == frame->bytes[WIN_INPUT_POINT]) ch = '.';
+            }
             if (!win_input_numeric_char(op, (unsigned)flags, token, (size_t)total, ch)) break;
             int64_t scale = (int64_t)delimiter;
             if (win_input_keep_character(op, token, (size_t)total, sizeof(token), ch, &scale)) {
@@ -311,6 +352,7 @@ static xxemul_status win_input_run(xxemul_windows *process, win_variant_referenc
             ++total;
         }
         if (!win_store(process, scratch + 8u, 8u, total)) goto fault;
+consume:
         if (!consuming) {
             status = win_input_load_character(process, frame, 1, WIN_INPUT_PENDING_LINE, &ch, &have, info);
             if (status != XXEMUL_STATUS_OK) return win_input_finish(process, frame, 0u, status, info);
@@ -323,6 +365,8 @@ static xxemul_status win_input_run(xxemul_windows *process, win_variant_referenc
 finish:
     if (base_read) return win_input_finish(process, frame, total, XXEMUL_STATUS_OK, info);
     if (numeric) {
+        if (frame->bytes[WIN_INPUT_BAD_GROUP] || (frame->bytes[WIN_INPUT_GROUPED] &&
+            frame->bytes[WIN_INPUT_GROUP_DIGITS] != frame->bytes[WIN_INPUT_GROUP_SIZE])) state |= WIN_IOS_FAIL;
         if (delimiter) win_input_scale_token(token, sizeof(token), (int64_t)delimiter);
         /* Sentry failure leaves the destination alone. */
         if (frame->bytes[5] && (state & WIN_IOS_EOF)) state |= WIN_IOS_FAIL;
@@ -652,6 +696,9 @@ static xxemul_status win_input_start(xxemul_windows *process, const win_api *api
                 return win_input_file_line(process, frame, fd, arg[0], (size_t)limit, (uint8_t)delimiter, info);
         }
     }
+    if ((op == WIN_INPUT_DOUBLE || op == WIN_INPUT_FLOAT ||
+         (op >= WIN_INPUT_I32 && op <= WIN_INPUT_U64 && op != WIN_INPUT_BOOL && win_input_radix((unsigned)flags) == 10u)) &&
+        !win_input_punctuation(process, api, frame)) goto fault;
     if (op <= WIN_INPUT_FLOAT) frame->bytes[5] = (flags & WIN_IOS_SKIPWS) != 0u;
     if (op == WIN_INPUT_GET_REF || (op >= WIN_INPUT_I32 && op <= WIN_INPUT_FLOAT) ||
         op == WIN_INPUT_LINE || op == WIN_INPUT_LINE_DEFAULT) frame->retain = arg[0];

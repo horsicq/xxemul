@@ -17,6 +17,9 @@
 #include <string.h>
 #include "xxemul_state_avx.h"
 
+/* Preserve the CORE layout across the addition of host profiling data. */
+#define XXEMUL_STATE_CORE_SIZE offsetof(xxemul, memory_metrics)
+
 typedef struct xxemul_state_buffer {
     uint8_t *data;
     size_t size, capacity;

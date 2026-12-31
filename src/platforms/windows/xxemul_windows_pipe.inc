@@ -377,10 +377,19 @@ unsupported:
 }
 
 static int win_pipe_inherit_standard(xxemul_windows *parent, xxemul_windows *child, int inherit_handles,
-                                     const uint64_t source[3], uint64_t mapped[3])
+                                     int explicit_handles, const uint64_t source[3], uint64_t mapped[3])
 {
-    for (size_t i = 0u; i < 3u; ++i)
-        if (!win_pipe_inherit_one(parent, child, source[i], inherit_handles, &mapped[i])) return 0;
+    for (size_t i = 0u; i < 3u; ++i) {
+        uint64_t h = source[i];
+        if (!explicit_handles && h >= 0x100u) {
+            size_t slot = (size_t)(h - 0x100u);
+            if (!inherit_handles || slot >= WIN_MAX_HANDLES || !win_handle_at(parent, h) || !(parent->handles[slot].flags & 1u)) {
+                mapped[i] = 0u;
+                continue;
+            }
+        }
+        if (!win_pipe_inherit_one(parent, child, h, inherit_handles, &mapped[i])) return 0;
+    }
     return 1;
 }
 

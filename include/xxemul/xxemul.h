@@ -701,6 +701,24 @@ typedef void (*xxemul_memory_hook)(void *context, uint64_t address, size_t size,
 
 XXEMUL_API xxemul_status xxemul_set_output_callback(xxemul *emulator, xxemul_output_callback callback, void *context);
 XXEMUL_API xxemul_status xxemul_set_memory_hook(xxemul *emulator, xxemul_memory_hook hook, void *context);
+
+/** Optional counters for nonempty xxemul_read_memory and xxemul_write_memory
+ * attempts during interpreter steps, including faults. Excludes x86 fetches
+ * and calls outside a step. Direct memory paths such as xxemul_run batches
+ * bypass these counters. Counts are per call, independent of byte length.
+ * Nanoseconds use the host monotonic clock (zero when unavailable). Read
+ * and write times include validation. Validation measures the Windows data
+ * permission check, or the flat region bounds check on other platforms. */
+typedef struct xxemul_memory_metrics {
+    uint64_t read_count, read_ns;
+    uint64_t write_count, write_ns;
+    uint64_t validation_count, validation_ns;
+} xxemul_memory_metrics;
+
+/** Attach between steps. The caller initializes the counters and keeps them
+ * alive until detaching with NULL or destroying this emulator. */
+XXEMUL_API xxemul_status xxemul_set_memory_metrics(xxemul *emulator, xxemul_memory_metrics *metrics);
+
 /** When enabled, a guest INT3 or INT 3 outside DOS returns
  * XXEMUL_STATUS_BREAKPOINT instead of halting the emulator; in DOS an installed vector 3 handler takes precedence. On M68K this
  * intercepts ILLEGAL (0x4AFC), advances PC by two, and leaves TRAP #15 alone. */
@@ -840,12 +858,14 @@ typedef enum xxemul_console_mode {
     XXEMUL_CONSOLE_DEFAULT = 0,
     XXEMUL_CONSOLE_LIVE = 1,        /* keys arrive through xxemul_console_push_key */
     XXEMUL_CONSOLE_INTERACTIVE = 2, /* the same, typed by a person: echo the keys, report a terminal */
-    XXEMUL_CONSOLE_ENDED = 3        /* no more keys: queued text, then end of file */
+    XXEMUL_CONSOLE_ENDED = 3,       /* no more keys: queued text, then end of file */
+    XXEMUL_CONSOLE_FILE = 4,        /* live bytes from a redirected file */
+    XXEMUL_CONSOLE_DEVICE = 5       /* live bytes from a character device such as NUL */
 } xxemul_console_mode;
 XXEMUL_API xxemul_status xxemul_console_set_mode(xxemul *emulator, xxemul_console_mode mode);
 /** Report stdout and stderr independently of keyboard input. Zero keeps a
- * console, one selects a redirected file, two selects a pipe. */
-enum { XXEMUL_OUTPUT_CONSOLE = 0, XXEMUL_OUTPUT_FILE = 1, XXEMUL_OUTPUT_PIPE = 2 };
+ * console. A character device such as NUL has no console screen. */
+enum { XXEMUL_OUTPUT_CONSOLE = 0, XXEMUL_OUTPUT_FILE = 1, XXEMUL_OUTPUT_PIPE = 2, XXEMUL_OUTPUT_DEVICE = 3 };
 XXEMUL_API xxemul_status xxemul_console_set_output_redirected(xxemul *emulator, int out_redirected, int err_redirected);
 /** LIMIT_REACHED when the queue is full: offer the key again after a run. */
 XXEMUL_API xxemul_status xxemul_console_push_key(xxemul *emulator, uint8_t ascii, uint8_t scan_code);

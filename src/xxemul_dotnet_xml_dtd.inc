@@ -320,7 +320,10 @@ static int xml_expand(xml_dtd *dtd, const char *p, const char *end, unsigned lev
                 tag = 0;
             }
         } else if (*p == '&' && end - p < 2) {
-            return 0;
+            /* The Framework DTD reader tolerates a trailing ampersand in
+             * replacement text while checking an attribute default. A raw
+             * default or an entity used by the document cursor is stricter. */
+            if (!level || !attribute || dtd->output) return 0;
         } else if (!dtd->output && *p == '&' && p[1] == '#') {
             /* A default has no cursor pass. A reference here may have
              * been formed by decoding &#38; in an entity declaration. */

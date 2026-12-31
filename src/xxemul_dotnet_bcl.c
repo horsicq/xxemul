@@ -3036,10 +3036,9 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
     if (m->assembly_name && !strcmp(m->assembly_name, "System.Core") &&
         collection_type_is(m->type_name, "System.Runtime.CompilerServices.CallSite`1"))
         return dynamic_site(h, vm, m, a, count, out);
-    /* .NET Framework also defines the higher-arity Action delegates in System.Core. */
-    if (m->has_this && count && a[0].kind == XXEMUL_DOTNET_VALUE_OBJECT && !strcmp(m->name, "Invoke") &&
-        (xxemul_dotnet_is_core_assembly(m->assembly_name) ||
-         (m->assembly_name && !strcmp(m->assembly_name, "System.Core") && !strncmp(m->type_name, "System.Action`", 14)))) {
+    /* A site may use a framework delegate or a compiler-generated one.
+     * Only targets created by dynamic_site are dispatched here. */
+    if (m->has_this && count && a[0].kind == XXEMUL_DOTNET_VALUE_OBJECT && !strcmp(m->name, "Invoke")) {
         const bcl_object *target = lookup(h, vm, (uint32_t)a[0].bits);
         if (target && target->kind == BCL_DYNAMIC && target->channel == DYNAMIC_TARGET)
             return dynamic_invoke(h, vm, target, m, a, count, out);

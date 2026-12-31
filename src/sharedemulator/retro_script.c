@@ -17,6 +17,7 @@
 #endif
 #ifdef CX_NATIVE_WINDOWS
 #include "windows_script.h"
+#include "windows_manifest.h"
 #endif
 
 #include <stdio.h>
@@ -313,6 +314,9 @@ int retro_script_run(const retro_options *options)
         fprintf(stderr, CX_RETRO_NAME ": %s\n", message);
         return 2;
     }
+#ifdef CX_NATIVE_WINDOWS
+    cxe_windows_debug_manifest reporting = {guest, NULL};
+#endif
 #ifdef CX_RETRO_DEBUG_TARGET
     xxemul_image_format format;
     uint64_t entry;
@@ -320,6 +324,9 @@ int retro_script_run(const retro_options *options)
     xxdebug_script *script = xxdebug_script_new_emul_process(emulator, options->guest.path, format, entry, options->max_steps);
     if (script) {
         xxdebug_script_set_launch(script, format, XXDEBUGSCRIPT_LAUNCH_CAPTURE_OUTPUT, 0, NULL, NULL);
+#ifdef CX_NATIVE_WINDOWS
+        cxe_windows_debug_manifest_install(&reporting, script);
+#endif
 #ifdef CX_RETRO_DOS
         install_dos_debugger_methods(script, guest);
 #endif
@@ -330,17 +337,29 @@ int retro_script_run(const retro_options *options)
 #endif
     int ok = script && (!options->script_options || xxdebug_script_set_options(script, options->script_options, &error)) &&
              xxdebug_script_run_file(script, options->script_path, &error);
+#ifdef CX_NATIVE_WINDOWS
+    if (ok && !cxe_windows_debug_manifest_finish(&reporting, script, message, sizeof(message))) {
+        error = message;
+        ok = 0;
+    }
+#endif
     if (!ok) {
         fprintf(stderr, CX_RETRO_NAME ": %s: %s\n", options->script_path, error ? error : "cannot initialize script");
     } else {
 #ifdef CX_RETRO_DEBUG_TARGET
         exit_code = xxdebug_script_exit_code(script);
+#ifdef CX_NATIVE_WINDOWS
+        if (reporting.manifest && reporting.manifest->checkpoint) exit_code = -1;
+#endif
 #else
         if (target.state == GUEST_EXITED) exit_code = guest_exit_code(guest);
 #endif
         if (exit_code >= 0) fprintf(stderr, "Guest exited with status %d\n", exit_code);
     }
     xxdebug_script_free(script);
+#ifdef CX_NATIVE_WINDOWS
+    cxe_windows_manifest_clear(reporting.manifest);
+#endif
     guest_close(guest);
     return ok ? 0 : 2;
 }

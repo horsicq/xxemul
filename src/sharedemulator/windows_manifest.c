@@ -1,5 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 #ifndef _WIN32
+/* glibc declares realpath with the X/Open interfaces enabled. */
+#if defined(__linux__) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 700
+#endif
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -96,7 +100,6 @@ static int manifest_ascii_equal(const char *left, const char *right)
 
 static int manifest_guest_path(char *output, size_t capacity, const char *input, int directory)
 {
-    size_t length;
     if (!input || strlen(input) >= capacity || (input[0] != 'C' && input[0] != 'c') || input[1] != ':' ||
         (input[2] != '/' && input[2] != '\\')) return 0;
     output[0] = 'C'; output[1] = ':'; output[2] = '/';
@@ -110,7 +113,7 @@ static int manifest_guest_path(char *output, size_t capacity, const char *input,
             }
             part = 0u;
         } else {
-            if ((unsigned char)c < 32u || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') return 0;
+            if ((unsigned char)c < 32u || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') return 0;
             if (used + 1u >= capacity) return 0;
             output[used++] = c;
             ++part;
@@ -120,9 +123,9 @@ static int manifest_guest_path(char *output, size_t capacity, const char *input,
             if (used && output[used - 1u] != '/') output[used++] = '/';
         }
     }
-    length = strlen(output);
-    while (length > 3u && output[length - 1u] == '/') output[--length] = 0;
-    return !directory || length > 3u;
+    while (used > 3u && output[used - 1u] == '/') --used;
+    output[used] = 0;
+    return !directory || used > 3u;
 }
 
 static int manifest_relative_path(char *output, size_t capacity, const char *input)
@@ -598,7 +601,8 @@ int cxe_windows_manifest_finish(cxe_windows_manifest *manifest, guest_machine *g
         }
         required_entries[i] = manifest_final_entry(&entries, full);
         if (!required_entries[i] || !required_entries[i]->view.new_exists || manifest_zero_digest(required_entries[i]->view.new_sha256)) {
-            manifest_error(error, error_size, "Required payload '%s' is missing despite guest exit code 0", manifest->required.items[i]);
+            manifest_error(error, error_size, "Required payload '%s' is missing %s", manifest->required.items[i],
+                           manifest->checkpoint ? "at the extraction checkpoint" : "despite guest exit code 0");
             complete = 0;
             break;
         }
@@ -609,10 +613,15 @@ int cxe_windows_manifest_finish(cxe_windows_manifest *manifest, guest_machine *g
     manifest_buffer json;
     memset(&json, 0, sizeof(json));
     manifest_append(&json, "{\n  \"schema\": \"xxemul.extraction-manifest\",\n  \"schemaVersion\": 1,\n");
-    manifest_append(&json, "  \"producer\": {\"name\": \"CXWindowsEmulator\", \"api\": \"WINDOWS.extractionManifest\"},\n");
+    manifest_append(&json, "  \"producer\": {\"name\": \"CXWindowsEmulator\", \"api\": \"%s.extractionManifest\"},\n",
+                    manifest->debugger ? "DEBUGGER" : "WINDOWS");
     manifest_append(&json, "  \"script\": {\"name\": "); manifest_json_string(&json, manifest->script_name);
     manifest_append(&json, ", \"version\": "); manifest_json_string(&json, manifest->script_version); manifest_append(&json, "},\n");
-    manifest_append(&json, "  \"guestExitCode\": %d,\n  \"guestDestination\": ", exit_code);
+    if (manifest->checkpoint)
+        manifest_append(&json, "  \"completion\": \"checkpoint\",\n  \"guestExitCode\": null,\n");
+    else
+        manifest_append(&json, "  \"guestExitCode\": %d,\n", exit_code);
+    manifest_append(&json, "  \"guestDestination\": ");
     manifest_json_string(&json, manifest->guest_directory);
     manifest_append(&json, ",\n  \"verification\": {\"freshGuestDestination\": true, \"requiredPayloadsComplete\": true, \"guestExitAloneVerifiesPayload\": false},\n");
     manifest_append(&json, "  \"selectedComponents\": [");

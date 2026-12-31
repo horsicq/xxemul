@@ -20,7 +20,7 @@ enum {
     WIN_LOC_CRT_NEW, WIN_LOC_CRT_DELETE,
     WIN_LOC_INFO_DAYS, WIN_LOC_INFO_MONTHS, WIN_LOC_INFO_TIMENAMES, WIN_LOC_INFO_DATEORDER,
     WIN_LOC_TIMEVEC_CTOR, WIN_LOC_TIMEVEC_COPY, WIN_LOC_TIMEVEC_ASSIGN, WIN_LOC_TIMEVEC_DTOR, WIN_LOC_TIMEVEC_PTR,
-    WIN_LOC_TIME_PUT_CAT, WIN_LOC_TIME_GET_CAT, WIN_LOC_TIME_PUT, WIN_LOC_TIME_GET,
+    WIN_LOC_TIME_PUT_CAT, WIN_LOC_TIME_GET_CAT, WIN_LOC_TIME_PUT, WIN_LOC_TIME_GET, WIN_LOC_SET_GLOBAL,
     WIN_LOC_WIDE = 0x100, WIN_LOC_VIRTUAL = 0x200, WIN_LOC_STATIC = 0x400
 };
 
@@ -29,7 +29,7 @@ enum {
     WIN_LOC_ID_WCOLLATE = 24, WIN_LOC_ID_WCTYPE = 32, WIN_LOC_ID_NUMPUNCT = 40,
     WIN_LOC_ID_WNUMPUNCT = 48, WIN_LOC_CLASSIC_OBJECT = 64,
     WIN_LOC_CNAME = 80, WIN_LOC_STAR = 82, WIN_LOC_TRUE_TEXT = 84, WIN_LOC_FALSE_TEXT = 89,
-    WIN_LOC_CLASSIC_IMP = 128, WIN_LOC_CLASSIC_VECTOR = 192,
+    WIN_LOC_GLOBAL_IMP = 96, WIN_LOC_CLASSIC_IMP = 128, WIN_LOC_CLASSIC_VECTOR = 192,
     WIN_LOC_CLASSIC_CHAR = 448, WIN_LOC_CLASSIC_WCHAR = 512,
     WIN_LOC_CLASSIC_COLLATE = 640, WIN_LOC_CLASSIC_WCOLLATE = 704,
     WIN_LOC_FACET_VTABLE = 800, WIN_LOC_IMP_VTABLE = 832,
@@ -86,6 +86,7 @@ static const win_msvcp_data win_locale_data[] = {
 static const win_msvcp_export win_locale_exports[] = {
     WIN_LOC_ENTRY("?_Init@locale@std@@CAPAV_Locimp@12@_N@Z", "?_Init@locale@std@@CAPEAV_Locimp@12@_N@Z", INIT, 1u, 0u),
     WIN_LOC_ENTRY("?_Getgloballocale@locale@std@@CAPAV_Locimp@12@XZ", "?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ", GLOBAL, 0u, 0u),
+    WIN_LOC_ENTRY("?global@locale@std@@SA?AV12@ABV12@@Z", "?global@locale@std@@SA?AV12@AEBV12@@Z", SET_GLOBAL, 2u, 0u),
     WIN_LOC_ENTRY("?classic@locale@std@@SAABV12@XZ", "?classic@locale@std@@SAAEBV12@XZ", CLASSIC, 0u, 0u),
     WIN_LOC_ENTRY("?_New_Locimp@_Locimp@locale@std@@CAPAV123@_N@Z", "?_New_Locimp@_Locimp@locale@std@@CAPEAV123@_N@Z", NEW, 1u, 0u),
     WIN_LOC_ENTRY("?_New_Locimp@_Locimp@locale@std@@CAPAV123@ABV123@@Z", "?_New_Locimp@_Locimp@locale@std@@CAPEAV123@AEBV123@@Z", COPY, 1u, 0u),

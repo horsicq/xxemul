@@ -90,11 +90,20 @@ static xxemul_status win_crt_input_raw(xxemul_windows *process, size_t fd, uint8
         emulator->console_used = 1u;
         /* ReadFile and low I/O both need the original bytes. Only the CRT
          * text reader translates CRLF and preserves a lone CR. */
+        if (process->stdin_unread) {
+            bytes[(*count)++] = (uint8_t)(process->stdin_unread - 1u);
+            process->stdin_unread = 0;
+        }
         while (*count < size && emulator->key_count) {
-            uint8_t key = (uint8_t)emulator->key_queue[emulator->key_head];
+            uint16_t key = emulator->key_queue[emulator->key_head];
             emulator->key_head = (uint8_t)((emulator->key_head + 1u) % capacity);
             --emulator->key_count;
-            if (key) bytes[(*count)++] = key;
+            /* Preserve a zero byte, but not a scan-only keyboard event. */
+            if (!key || (uint8_t)key) bytes[(*count)++] = (uint8_t)key;
+        }
+        if (*count && emulator->console_redirected == XXEMUL_CONSOLE_FILE) {
+            process->stdin_position += *count;
+            process->stdin_last = bytes[*count - 1u] + 1u;
         }
         return *count || emulator->console_mode == XXEMUL_CONSOLE_ENDED ? XXEMUL_STATUS_OK : XXEMUL_STATUS_INPUT_REQUIRED;
     }

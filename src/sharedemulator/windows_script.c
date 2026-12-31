@@ -320,29 +320,95 @@ static void manifest_js_strings_free(char **items, size_t count)
     free(items);
 }
 
-static JSVal record_extraction_manifest(JSCtx *ctx, JSVal self, int argc, JSVal *argv, void *user)
+static JSVal configure_manifest(JSCtx *ctx, JSVal *argv, cxe_windows_manifest **target, guest_machine *machine,
+                                const char *name, const char *version)
 {
-    (void)self;
-    cxe_windows_script *script = user;
-    if (script->manifest) return js_throw(ctx, "WINDOWS.extractionManifest can only be configured once during initialization");
+    if (*target) return js_throw(ctx, "An extraction manifest can only be configured once");
     char report[CXE_MANIFEST_PATH_SIZE], output[CXE_MANIFEST_PATH_SIZE], guest[CXE_MANIFEST_GUEST_PATH_SIZE];
     char **required = NULL;
     size_t required_count = 0u;
     char detail[512] = {0};
-    if (!script->recording || argc != 4 || !read_string(argv[0], report, sizeof(report)) ||
+    if (!read_string(argv[0], report, sizeof(report)) ||
         !read_string(argv[1], output, sizeof(output)) || !read_string(argv[2], guest, sizeof(guest)) ||
         !manifest_js_strings(ctx, argv[3], &required, &required_count))
-        return js_throw(ctx, "WINDOWS.extractionManifest expects host report, fresh host output, fresh guest directory and required path array during initialization");
+        return js_throw(ctx, "extractionManifest expects host report, fresh host output, fresh guest directory and required path array");
+    if (machine && !required_count)
+        return js_throw(ctx, "DEBUGGER.extractionManifest requires at least one expected payload");
     cxe_windows_manifest *manifest = (cxe_windows_manifest *)calloc(1u, sizeof(*manifest));
     int ok = manifest && cxe_windows_manifest_configure(manifest, report, output, guest, (const char *const *)required, required_count,
-                                                        script->script_name, script->script_version, detail, sizeof(detail));
+                                                        name, version, detail, sizeof(detail));
     manifest_js_strings_free(required, required_count);
+    if (ok && machine) {
+        /* Direct scripts have no UI component selection. A required journal
+         * entry must prove that the configured destination was used. */
+        manifest->debugger = 1;
+        ok = cxe_windows_manifest_prepare(manifest, machine, detail, sizeof(detail)) &&
+             cxe_windows_manifest_select(manifest, guest, NULL, 0u, detail, sizeof(detail));
+    }
     if (!ok) {
         cxe_windows_manifest_clear(manifest);
         return js_throw(ctx, "%s", detail[0] ? detail : "Cannot configure extraction manifest");
     }
-    script->manifest = manifest;
+    *target = manifest;
     return js_undefined();
+}
+
+static JSVal record_extraction_manifest(JSCtx *ctx, JSVal self, int argc, JSVal *argv, void *user)
+{
+    (void)self;
+    cxe_windows_script *script = user;
+    if (!script->recording || argc != 4)
+        return js_throw(ctx, "WINDOWS.extractionManifest expects four arguments during initialization");
+    return configure_manifest(ctx, argv, &script->manifest, NULL, script->script_name, script->script_version);
+}
+
+static JSVal debug_extraction_manifest(JSCtx *ctx, JSVal self, int argc, JSVal *argv, void *user)
+{
+    (void)self;
+    cxe_windows_debug_manifest *binding = user;
+    if (argc != 5 || argv[4].tag != JT_OBJ)
+        return js_throw(ctx, "DEBUGGER.extractionManifest expects report, output, directory, required paths and script info");
+    JSVal name = js_get(ctx, argv[4], "name"), version = js_get(ctx, argv[4], "version");
+    char script_name[256], script_version[128];
+    int ok = read_string(name, script_name, sizeof(script_name)) && read_string(version, script_version, sizeof(script_version));
+    js_release(ctx, name);
+    js_release(ctx, version);
+    if (!ok) return js_throw(ctx, "Expected script name and version for the extraction manifest");
+    return configure_manifest(ctx, argv, &binding->manifest, binding->guest, script_name, script_version);
+}
+
+static JSVal debug_extraction_checkpoint(JSCtx *ctx, JSVal self, int argc, JSVal *argv, void *user)
+{
+    (void)self;
+    (void)argv;
+    cxe_windows_debug_manifest *binding = user;
+    if (argc || !binding->manifest || binding->manifest->checkpoint)
+        return js_throw(ctx, "Expected a single checkpoint for the configured extraction manifest");
+    binding->manifest->checkpoint = 1;
+    return js_undefined();
+}
+
+void cxe_windows_debug_manifest_install(cxe_windows_debug_manifest *binding, xxdebug_script *script)
+{
+    JSCtx *ctx = xxdebug_script_context(script);
+    JSVal global = js_global(ctx), debugger = js_get(ctx, global, "DEBUGGER");
+    js_def_method(ctx, debugger, "extractionManifest", debug_extraction_manifest, 5, binding);
+    js_def_method(ctx, debugger, "extractionCheckpoint", debug_extraction_checkpoint, 0, binding);
+    js_release(ctx, debugger);
+    js_release(ctx, global);
+}
+
+int cxe_windows_debug_manifest_finish(cxe_windows_debug_manifest *binding, xxdebug_script *script,
+                                      char *error, size_t error_size)
+{
+    if (!binding->manifest) return 1;
+    /* DEBUGGER.stop() produces a synthetic termination status. Never
+     * interpret an ordinary stop (e.g. declined license) as success. */
+    if (binding->manifest->checkpoint != xxdebug_script_stopped(script)) {
+        put_error(error, error_size, "Extraction checkpoint and guest stop do not match");
+        return 0;
+    }
+    return cxe_windows_manifest_finish(binding->manifest, binding->guest, xxdebug_script_exit_code(script), error, error_size);
 }
 
 static JSVal record_extraction_selection(JSCtx *ctx, JSVal self, int argc, JSVal *argv, void *user)

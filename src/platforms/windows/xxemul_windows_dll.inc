@@ -133,7 +133,19 @@ static void win_dll_discard(xxemul_windows *process,size_t slot)
     if(!module->primary){
         win_sparse *mapping=win_sparse_find(process,module->base);
         if(mapping)win_sparse_release(process,mapping);
-        else memset(process->emulator->region_data+(size_t)(module->base-process->image_base),0,(size_t)module->image_size);
+        else{
+            memset(process->emulator->region_data+(size_t)(module->base-process->image_base),0,(size_t)module->image_size);
+            if(process->memory_pages && module->base>=process->emulator->region_address){
+                size_t first=(size_t)((module->base-process->emulator->region_address)/4096u);
+                size_t pages=((size_t)module->image_size+4095u)/4096u;
+                for(size_t i=0u;i<pages && first+i<process->memory_page_count;++i){
+                    win_memory_page *m=&process->memory_pages[first+i];
+                    m->protect=m->initial_protect=0x40u;
+                    m->state=0x1000u;
+                    m->type=0x20000u;
+                }
+            }
+        }
     }
     allocation=win_find_allocation(process,module->allocation);
     if(allocation)win_allocation_release(process,allocation);

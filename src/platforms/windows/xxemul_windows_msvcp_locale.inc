@@ -144,6 +144,7 @@ static int win_locale_init(xxemul_windows *process, const win_module *module)
     const uint64_t data = module->base + WIN_MSVCP_DATA_RVA;
     const uint64_t impl = data + WIN_LOC_CLASSIC_IMP, vector = data + WIN_LOC_CLASSIC_VECTOR;
     const uint64_t ctype_table = data + 0x600u;
+    uint64_t refs;
     uint8_t masks[512];
     for (unsigned i = 0u; i < 256u; ++i)
         win_put16(masks + i * 2u, (uint16_t)(win_crt_ctype_flags((int)i, 0) & 0x00ffu));
@@ -204,7 +205,9 @@ static int win_locale_init(xxemul_windows *process, const win_module *module)
            win_locale_facet(process, data + WIN_LOC_CLASSIC_WCOLLATE, data + WIN_LOC_WCOLLATE_VTABLE, 1u) &&
            win_locale_imp(process, data, impl, vector, WIN_LOC_FACET_COUNT, 63u, 0) &&
            win_store(process, impl + win_locale_name_offset(width), width, data + WIN_LOC_CNAME) &&
-           win_store(process, data + WIN_LOC_CLASSIC_OBJECT + width, width, impl);
+           win_store(process, data + WIN_LOC_CLASSIC_OBJECT + width, width, impl) &&
+           win_locale_ref(process, impl, 1, &refs) &&
+           win_store(process, data + WIN_LOC_GLOBAL_IMP, width, impl);
 }
 
 static int win_locale_mask(xxemul_windows *process, uint64_t facet, int wide, uint64_t ch, uint64_t *mask)
@@ -348,23 +351,35 @@ static xxemul_status win_msvcp_locinfo(xxemul_windows *process, unsigned op, uin
         case WIN_LOC_INFO_CAT: {
             char name[128];
             uint8_t bytes[96] = {0};
-            if (!win_guest_string(process, arg[op == WIN_LOC_INFO_CAT], name, sizeof(name), 0))
-                return XXEMUL_STATUS_ADDRESS_FAULT;
-            int loc_id = win_crt_locale_name(name);
-            if (loc_id < 0) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            const uint64_t address = arg[op == WIN_LOC_INFO_CAT];
+            uint64_t length;
+            xxemul_status status = win_crt_string_length(process, address, 1u, &length);
+            if (status != XXEMUL_STATUS_OK) return status;
+            int loc_id = -1;
+            if (length < sizeof(name)) {
+                if (!win_read(process, address, name, (size_t)length + 1u)) return XXEMUL_STATUS_ADDRESS_FAULT;
+                loc_id = win_crt_locale_name(name);
+            }
+            /* MSVC's locale::_Construct checks _Getname() for "*" and
+               throws runtime_error after releasing the temporary objects. */
+            uint64_t locale_name = data + (loc_id < 0 ? WIN_LOC_STAR : WIN_LOC_CNAME);
             uint64_t lconv_addr = process->runtime_base + WIN_CRT_LOCALE_OFFSET;
-            if (loc_id != WIN_LOCALE_C) {
+            if (loc_id >= 0 && loc_id != WIN_LOCALE_C) {
                 lconv_addr = win_heap_alloc(process, 0x340u);
                 if (!lconv_addr) return XXEMUL_STATUS_OUT_OF_MEMORY;
-                if (!win_crt_locale_write_lconv(process, lconv_addr, (uint8_t)loc_id, (uint8_t)loc_id)) {
+                /* _Getname supplies the name copied into the locale's _Yarn. */
+                const char *canonical = win_crt_locale_string((uint8_t)loc_id);
+                locale_name = lconv_addr + 0x100u;
+                if (!win_crt_locale_write_lconv(process, lconv_addr, (uint8_t)loc_id, (uint8_t)loc_id) ||
+                    !win_write(process, locale_name, canonical, strlen(canonical) + 1u)) {
                     win_locale_free(process, lconv_addr);
                     return XXEMUL_STATUS_ADDRESS_FAULT;
                 }
             }
             if (!win_write(process, object + width, bytes, 12u * width) ||
                 !win_store(process, object + 10u * width, width, lconv_addr) ||
-                !win_store(process, object + 11u * width, width, data + WIN_LOC_CNAME)) {
-                if (loc_id != WIN_LOCALE_C) win_locale_free(process, lconv_addr);
+                !win_store(process, object + 11u * width, width, locale_name)) {
+                if (lconv_addr != process->runtime_base + WIN_CRT_LOCALE_OFFSET) win_locale_free(process, lconv_addr);
                 return XXEMUL_STATUS_ADDRESS_FAULT;
             }
             *result = object;
@@ -667,10 +682,29 @@ static xxemul_status win_locale_call(xxemul_windows *process, const win_api *api
             return *result ? XXEMUL_STATUS_OK : XXEMUL_STATUS_OUT_OF_MEMORY;
         case WIN_LOC_CRT_DELETE: win_locale_free(process, arg[0]); break;
         case WIN_LOC_INIT:
-            if ((uint8_t)arg[0] && !win_locale_ref(process, classic, 1, &value)) return XXEMUL_STATUS_ADDRESS_FAULT;
-            *result = classic;
+        case WIN_LOC_GLOBAL:
+            if (!win_load(process, data + WIN_LOC_GLOBAL_IMP, width, result) ||
+                (op == WIN_LOC_INIT && (uint8_t)arg[0] && !win_locale_ref(process, *result, 1, &value)))
+                return XXEMUL_STATUS_ADDRESS_FAULT;
             break;
-        case WIN_LOC_GLOBAL: *result = classic; break;
+        case WIN_LOC_SET_GLOBAL: {
+            /* The hidden result takes over the old global reference. Streams
+             * and locale objects already using it retain their own references. */
+            uint64_t previous, replacement, name;
+            if (!win_load(process, data + WIN_LOC_GLOBAL_IMP, width, &previous) ||
+                !win_load(process, arg[1] + width, width, &replacement) ||
+                !win_load(process, replacement + name_offset, width, &name) ||
+                !win_store(process, arg[0], width, 0u) || !win_store(process, arg[0] + width, width, previous))
+                return XXEMUL_STATUS_ADDRESS_FAULT;
+            const uint64_t args[] = {WIN_CRT_LC_ALL, name};
+            const xxemul_status status = win_crt_setlocale(process, args, &value);
+            if (status != XXEMUL_STATUS_OK) return status;
+            if (!win_locale_ref(process, replacement, 1, &value) ||
+                !win_store(process, data + WIN_LOC_GLOBAL_IMP, width, replacement))
+                return XXEMUL_STATUS_ADDRESS_FAULT;
+            *result = arg[0];
+            break;
+        }
         case WIN_LOC_CLASSIC: *result = data + WIN_LOC_CLASSIC_OBJECT; break;
         case WIN_LOC_INC:
         case WIN_LOC_DEC:

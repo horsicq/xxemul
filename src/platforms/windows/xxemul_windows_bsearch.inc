@@ -22,14 +22,18 @@ static void win_bsearch_step_info(const xxemul *emulator, uint64_t ip, xxemul_st
 
 static uint64_t win_bsearch_element(win_bsearch_frame *frame)
 {
-    frame->middle = frame->first + (frame->last - frame->first) / 2u;
+    frame->middle = frame->linear ? frame->first : frame->first + (frame->last - frame->first) / 2u;
     return frame->base + frame->middle * frame->width;
 }
 
 static int win_bsearch_advance(win_bsearch_frame *frame, int32_t comparison)
 {
-    if (comparison < 0) frame->last = frame->middle;
-    else if (comparison > 0) frame->first = frame->middle + 1u;
+    if (frame->linear) {
+        if (comparison != 0) ++frame->first;
+    } else {
+        if (comparison < 0) frame->last = frame->middle;
+        else if (comparison > 0) frame->first = frame->middle + 1u;
+    }
     return comparison && frame->first < frame->last;
 }
 
@@ -72,12 +76,20 @@ static int win_bsearch_try_step(xxemul_windows *process, uint64_t ip, xxemul_ste
 static int win_bsearch_api(xxemul_windows *process, const win_api *api, const uint64_t *args, uint64_t return_ip,
                            xxemul_step_info *info, xxemul_status *status)
 {
-    if (strcmp(api->name, "bsearch") != 0) return 0;
+    const int linear = strcmp(api->name, "_lfind") == 0;
+    if (!linear && strcmp(api->name, "bsearch") != 0) return 0;
     xxemul *emulator = process->emulator;
     win_thread_context *thread = &process->threads[process->thread_current];
     const uint64_t ip = emulator->x86.ip;
-    const uint64_t count = args[2], width = args[3];
-    const int invalid = !args[0] || !width || !args[4] ||
+    uint64_t count = args[2], width = linear ? (uint32_t)args[3] : args[3];
+    if (linear) {
+        if (!args[2]) count = 0u;
+        else if (!win_load(process, args[2], 4u, &count)) {
+            *status = XXEMUL_STATUS_ADDRESS_FAULT;
+            return 1;
+        }
+    }
+    const int invalid = !args[0] || (linear && !args[2]) || !width || !args[4] ||
                         (count && (!args[1] || count > UINT64_MAX / width || !win_memory_span(process, args[1], count * width)));
     if (invalid || !count || thread->bsearch_depth == WIN_MAX_BSEARCH_DEPTH) {
         if (invalid) *status = win_crt_errno(process, 22u); /* EINVAL */
@@ -92,7 +104,8 @@ static int win_bsearch_api(xxemul_windows *process, const win_api *api, const ui
     const uint64_t caller_sp = emulator->x86.gpr[XXEMUL_X86_RSP];
     win_bsearch_frame *frame = &thread->bsearch_frames[thread->bsearch_depth];
     *frame = (win_bsearch_frame){.key = args[0], .base = args[1], .last = count, .width = width, .comparator = args[4],
-        .caller_sp = caller_sp, .callback_sp = win_crt_compare_stack(emulator, caller_sp), .return_ip = return_ip};
+        .caller_sp = caller_sp, .callback_sp = win_crt_compare_stack(emulator, caller_sp), .return_ip = return_ip,
+        .linear = (uint8_t)linear};
     *status = win_bsearch_compare(process, frame);
     if (*status == XXEMUL_STATUS_OK) ++thread->bsearch_depth;
     win_bsearch_step_info(emulator, ip, info);

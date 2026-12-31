@@ -907,7 +907,7 @@ xxemul_status xxemul_windows_state_save(xxemul *emulator, xxemul_state_buffer *o
         memcpy(core, child->emulator, sizeof(*core));
         xxemul_state_clear_host_fields(core);
         xxemul_state_scrub(core);
-        win_state_put_blob(out, core, sizeof(*core));
+        win_state_put_blob(out, core, XXEMUL_STATE_CORE_SIZE);
         free(core);
         core = NULL;
         xxemul_state_put_memory(&ram, child->emulator->region_data, child->emulator->region_size);
@@ -978,20 +978,19 @@ static xxemul_status win_state_load_child(xxemul_state_cursor *cursor, xxemul_wi
     int present = 0, ram_present = 0, windows_present = 0;
     if (xxemul_state_get_u8(cursor) != (slot->active != 0u)) return XXEMUL_STATUS_INVALID_IMAGE;
     if (!slot->active) return cursor->failed ? XXEMUL_STATUS_INVALID_IMAGE : XXEMUL_STATUS_OK;
-    core_bytes = (uint8_t *)win_state_get_blob(cursor, sizeof(xxemul), &present);
+    core_bytes = (uint8_t *)win_state_get_blob(cursor, XXEMUL_STATE_CORE_SIZE, &present);
     ram_size = win_state_next_blob_size(cursor);
     ram = (uint8_t *)win_state_get_blob(cursor, UINT64_MAX, &ram_present);
     windows_size = win_state_next_blob_size(cursor);
     windows = (uint8_t *)win_state_get_blob(cursor, UINT64_MAX, &windows_present);
     if (!present || !ram_present || !windows_present || cursor->failed || ram_size > SIZE_MAX || windows_size > SIZE_MAX) goto done;
     {
-        const xxemul *core = (const xxemul *)core_bytes;
-        if (core->in_step) goto done;
-        child = xxemul_create_empty(core->arch, core->mode, core->region_address, core->region_size, &status);
-        if (!child) goto done;
         shadow = (xxemul *)malloc(sizeof(*shadow));
         if (!shadow) { status = XXEMUL_STATUS_OUT_OF_MEMORY; goto done; }
-        memcpy(shadow, core_bytes, sizeof(*shadow));
+        memcpy(shadow, core_bytes, XXEMUL_STATE_CORE_SIZE);
+        if (shadow->in_step) goto done;
+        child = xxemul_create_empty(shadow->arch, shadow->mode, shadow->region_address, shadow->region_size, &status);
+        if (!child) goto done;
         if (shadow->arch == XXEMUL_ARCH_X86) {
             xxemul_state_normalize_x87(shadow);
         }
@@ -1068,6 +1067,7 @@ static xxemul_status win_state_prepare_tree(xxemul *emulator, const uint8_t *dat
     prepared->process = p;
     memcpy(p, raw, sizeof(*p));
     if (!memchr(p->console_title, 0, sizeof(p->console_title)) ||
+        win_le16(p->console_input_exe + sizeof(p->console_input_exe) - 2u) != 0u ||
         p->crt_max_stdio < 3u || p->crt_max_stdio > WIN_MAX_CRT_FDS ||
         p->module_count > WIN_MAX_MODULES || p->registry.value_count > WIN_REG_VALUES || p->registry.key_count > WIN_REG_KEYS ||
         p->process_tree || p->native_call_active || p->apartment || p->error_info_count > 65536u || p->tree_owner > 1u || depth > 4u || p->process_depth != depth ||

@@ -64,6 +64,9 @@ static xxemul_status win_crt_dup_fd(xxemul_windows *p, const char *module, uint3
         return win_crt_errno(p, 9u);
     }
     p->crt_fd_handles[dest] = handle;
+    /* Publish the duplicate, not the source: the caller may close the
+     * source immediately, and GetStdHandle must follow later restores. */
+    if (dest < 3u) p->standard_handles[dest] = handle;
     win_crt_fd_mode(p, dest, p->crt_file_state[fd].binary ? WIN_CRT_O_BINARY : WIN_CRT_O_TEXT, p->crt_file_state[fd].append);
     p->crt_file_state[dest].stream = stream;
     *result = specified ? 0u : dest;

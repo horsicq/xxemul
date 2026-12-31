@@ -324,7 +324,7 @@ static xxemul_status win_start_guest_process(xxemul_windows *process, const uint
     const char *argv[128];size_t argc=0u,slot,process_slot,thread_slot,i;
     uint8_t width=win_word_size(process->emulator);uint32_t process_inherit=0u,thread_inherit=0u;
     uint64_t startup_size,startup_flags=1u,value,flags=legacy?0u:(uint32_t)arg[5];
-    uint64_t startup_handles[3]={0x10u,0x11u,0x12u},inherited_handles[3];
+    uint64_t startup_handles[3]={process->standard_handles[0],process->standard_handles[1],process->standard_handles[2]},inherited_handles[3];
     uint16_t startup_show=0u;
     xxemul *emulator=NULL;xxemul_windows *child_process;xxemul_status status;
     win_child_process *child;xxemul_image_format format=XXEMUL_IMAGE_PE32;
@@ -472,10 +472,14 @@ static xxemul_status win_start_guest_process(xxemul_windows *process, const uint
             }
         }
     }
-    if(!win_pipe_inherit_standard(process,child_process,start!=NULL || (!legacy && arg[4]!=0u),startup_handles,inherited_handles)) {
+    if(!win_pipe_inherit_standard(process,child_process,start!=NULL || (!legacy && arg[4]!=0u),(startup_flags&0x100u)!=0u,startup_handles,inherited_handles)) {
         win_pipe_release_process(child_process);xxemul_destroy(emulator);return XXEMUL_STATUS_OK;
     }
     for(i=0u;i<3u;++i) child_process->standard_handles[i]=inherited_handles[i];
+    /* The child output callback forwards the underlying stdout/stderr
+     * channels. Preserve their file/pipe classification through nesting.
+     * Explicit guest pipe handles are resolved separately above. */
+    memcpy(emulator->output_kind, process->emulator->output_kind, sizeof(emulator->output_kind));
     xxemul_set_output_callback(emulator,win_child_output,process);
     child=&process->children[slot];memset(child,0,sizeof(*child));
     process->children_started=1u;

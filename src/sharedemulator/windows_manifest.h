@@ -16,6 +16,7 @@ typedef struct cxe_manifest_string_list {
 
 typedef struct cxe_windows_manifest {
     int enabled, prepared, selected;
+    int debugger, checkpoint;
     char report_path[CXE_MANIFEST_PATH_SIZE];
     char output_path[CXE_MANIFEST_PATH_SIZE];
     char guest_directory[CXE_MANIFEST_GUEST_PATH_SIZE];
