@@ -359,7 +359,7 @@ static xxemul_status win_stream_emit_unit(xxemul_windows *process, int fd, uint8
 static int win_stream_flush_channel(xxemul_windows *process, int fd)
 {
     const int channel = win_crt_console_channel(process, (size_t)fd);
-    if (fd == 1 && !win_crt_stdout_flush(process)) return -1;
+    if (fd >= 0 && !win_crt_out_flush(process, (size_t)fd)) return -1;
     if (channel && !process->emulator->output_callback) return fflush(channel == 1 ? stdout : stderr);
     return win_crt_handle(process, (uint64_t)fd) ? 0 : -1;
 }

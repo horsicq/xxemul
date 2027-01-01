@@ -72,7 +72,7 @@ static xxemul_status bcl_join_enumerable(xxemul_dotnet_bcl_host *h, xxemul_dotne
     if (!join.separator && a[0].bits) return XXEMUL_STATUS_DECODE_ERROR;
     status = linq_each(h, vm, (uint32_t)a[1].bits, join.element, bcl_join_append, &join);
     if (status == XXEMUL_STATUS_OK)
-        status = text_result(vm, (const char *)join.buffer.bytes, join.buffer.length, out);
+        status = text_result(vm, join.buffer.bytes ? (const char *)join.buffer.bytes : "", join.buffer.length, out);
     host_free(h, join.buffer.bytes, join.buffer.capacity);
     return status;
 }
@@ -178,6 +178,8 @@ static xxemul_status bcl_argument_exception(xxemul_dotnet_bcl_host *h, xxemul_do
     const xxemul_dotnet_method_info *m, const xxemul_dotnet_value *a, size_t count, xxemul_dotnet_value *out)
 {
     int plain = !strcmp(m->type_name, "System.ArgumentException");
+    const int actual = count == 4 && !plain;
+    const uint32_t inner = count == 4 && plain ? (uint32_t)a[3].bits : 0;
     bcl_object *details;
     uint32_t parameter, message;
     const char *name;
@@ -192,35 +194,55 @@ static xxemul_status bcl_argument_exception(xxemul_dotnet_bcl_host *h, xxemul_do
     }
     if (strcmp(m->name, ".ctor") ||
         (!(count == 3 && !strcmp(m->signature, "(System.String,System.String)System.Void")) &&
+         !(count == 4 && plain && !strcmp(m->signature, "(System.String,System.String,System.Exception)System.Void")) &&
+         !(count == 4 && !strcmp(m->signature, "(System.String,System.Object,System.String)System.Void")) &&
          !(count == 2 && !plain && !strcmp(m->signature, "(System.String)System.Void"))))
         return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     parameter = (uint32_t)a[plain ? 2 : 1].bits;
-    message = count == 3 ? (uint32_t)a[plain ? 1 : 2].bits : 0;
+    message = count >= 3 ? (uint32_t)a[plain ? 1 : count - 1].bits : 0;
     name = get_string(vm, object_value(parameter), &length);
-    if (name && length) {
-        static const char suffix[] = "\r\nParameter name: ";
+    if ((name && length) || (actual && a[2].bits)) {
+        static const char suffix[] = "\r\nParameter name: ", last[] = "\r\nActual value was ";
         const char *text = message ? get_string(vm, object_value(message), NULL) : exception_default(m->type_name);
         const char *type = xxemul_dotnet_vm_object_type(vm, (uint32_t)a[0].bits);
         size_t text_length;
         char *combined;
+        custom_output joined = {.host = h};
         xxemul_status status;
-        if (count == 3 && !message && type) {
+        if (count >= 3 && !message && type) {
             snprintf(general, sizeof(general), "Exception of type '%s' was thrown.", type);
             text = general;
         }
         if (!text) return XXEMUL_STATUS_DECODE_ERROR;
         if (message) get_string(vm, object_value(message), &text_length);
         else text_length = strlen(text);
-        if (text_length > SIZE_MAX - length - sizeof(suffix)) return XXEMUL_STATUS_LIMIT_REACHED;
-        status = xxemul_dotnet_vm_alloc_string(vm, text_length + sizeof(suffix) - 1 + length, &message, &combined);
+        custom_append(&joined, text, text_length);
+        if (name && length) {
+            custom_append(&joined, suffix, sizeof(suffix) - 1);
+            custom_append(&joined, name, length);
+        }
+        if (actual && a[2].bits) {
+            char *shown;
+            size_t size;
+            status = stringify(h, vm, a[2], &shown, &size);
+            if (status != XXEMUL_STATUS_OK) {
+                host_free(h, joined.buffer.bytes, joined.buffer.capacity);
+                return status;
+            }
+            custom_append(&joined, last, sizeof(last) - 1);
+            custom_append(&joined, shown, size);
+            custom_append(&joined, ".", 1);
+            host_free(h, shown, size + 1);
+        }
+        status = custom_finish(&joined, &combined, &text_length);
         if (status != XXEMUL_STATUS_OK) return status;
-        memcpy(combined, text, text_length);
-        memcpy(combined + text_length, suffix, sizeof(suffix) - 1);
-        memcpy(combined + text_length + sizeof(suffix) - 1, name, length);
-        xxemul_dotnet_vm_finish_string(vm, message);
+        status = xxemul_dotnet_vm_new_string(vm, combined, text_length, &message);
+        host_free(h, combined, text_length + 1);
+        if (status != XXEMUL_STATUS_OK) return status;
     }
     details = attach(h, vm, (uint32_t)a[0].bits, BCL_EXCEPTION_DETAILS);
     if (!details) return XXEMUL_STATUS_LIMIT_REACHED;
     details->source = parameter;
-    return exception_construct(vm, a[0], m->type_name, count == 3 || message, object_value(message), 0);
+    if (actual) details->target = a[2];
+    return exception_construct(vm, a[0], m->type_name, count >= 3 || message, object_value(message), inner);
 }

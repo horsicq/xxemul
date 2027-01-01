@@ -495,6 +495,8 @@ struct xxemul {
     void *output_context;
     xxemul_output_callback stream_output;
     void *stream_output_context;
+    xxemul_console_file_callback console_file;
+    void *console_file_context;
     xxemul_memory_hook memory_hook;
     void *memory_hook_context;
     int in_step;

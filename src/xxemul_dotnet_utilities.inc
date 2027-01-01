@@ -476,6 +476,7 @@ static xxemul_status clock_provider(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm 
     const char *name = "";
     clock_culture *cache = h->clock_culture;
     xxemul_status status;
+    if (!provider.bits && h->culture_vm == vm) provider = object_value(h->current_culture);
     if (provider.bits) {
         if (bcl_invariant_provider(h, vm, provider)) {
             *culture = &clock_invariant;
@@ -512,6 +513,11 @@ static int datetime_genitive(const char *format, size_t length, size_t begin, si
     return run == 1 || run == 2;
 }
 
+static xxemul_status clock_zone_text(xxemul_dotnet_bcl_host *, uint64_t, size_t, custom_output *);
+static xxemul_status clock_convert(xxemul_dotnet_bcl_host *, uint64_t, int, uint64_t *);
+static xxemul_status clock_zone_call(xxemul_dotnet_bcl_host *, xxemul_dotnet_vm *, const xxemul_dotnet_method_info *,
+                                     const xxemul_dotnet_value *, size_t, xxemul_dotnet_value *);
+
 static xxemul_status datetime_custom(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, uint64_t data, const clock_culture *culture,
                                      const char *format, size_t length, char **text, size_t *written)
 {
@@ -529,7 +535,7 @@ static xxemul_status datetime_custom(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm
         if (c == '%') {
             if (at == length || format[at] == '%') goto invalid;
             c = format[at++];
-        } else if (strchr("yMdHhmstfFg", c)) {
+        } else if (strchr("yMdHhmstfFgz", c)) {
             while (at < length && format[at] == c) { ++at; ++run; }
         }
         if (c == '\'' || c == '"') {
@@ -557,7 +563,10 @@ static xxemul_status datetime_custom(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm
                 datetime_genitive(format, length, begin, at) ? culture->genitive_months : culture->months)[month - 1];
             else if (c == 't') name = culture->period[hour >= 12];
             else if (c == 'g') name = culture->era;
-            else if (c == 'K') name = data >> 62 == 0 ? "" : data >> 62 == 1 ? "Z" : NULL; /* A local time needs its zone. */
+            else if (c == 'K' && data >> 62 >= 2) {
+                out.status = clock_zone_text(h, data, 3, &out);
+                continue;
+            } else if (c == 'K') name = data >> 62 ? "Z" : "";
             else name = c == '/' ? culture->date_separator : culture->time_separator;
             if (!name) {
                 out.status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
@@ -589,8 +598,8 @@ static xxemul_status datetime_custom(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm
             custom_append(&out, buffer, run);
             continue;
         } else if (c == 'z') {
-            out.status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            break;
+            out.status = clock_zone_text(h, data, run, &out);
+            continue;
         } else {
             custom_append(&out, &c, 1);
             continue;
@@ -630,7 +639,10 @@ static xxemul_status datetime_text(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *
         case 's': pattern = "yyyy'-'MM'-'dd'T'HH':'mm':'ss"; culture = &clock_invariant; break;
         case 'u': pattern = "yyyy'-'MM'-'dd HH':'mm':'ss'Z'"; culture = &clock_invariant; break;
         case 'U':
-            if (data >> 62 != 1) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION; /* Needs the time zone. */
+            if (data >> 62 != 1) {
+                xxemul_status status = clock_convert(h, data, 1, &data);
+                if (status != XXEMUL_STATUS_OK) return status;
+            }
             pattern = culture->long_date;
             second = culture->long_time;
             break;
@@ -714,7 +726,18 @@ static xxemul_status datetime_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *
     if (!count || (!m->has_this && (count != 2 || strncmp(sig, "(System.DateTime,", sizeof("(System.DateTime,") - 1))))
         return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     receiver = a[0];
+    status = clock_zone_call(h, vm, m, a, count, out);
+    if (status != XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION || h->diagnostic[0]) return status;
     if (m->has_this && !strcmp(name, ".ctor")) {
+        const char *kind_at = strstr(sig, ",System.DateTimeKind)");
+        char shorter[160];
+        uint64_t kind = 0;
+        if (kind_at && count > 2 && strlen(sig) < sizeof(shorter)) {
+            snprintf(shorter, sizeof(shorter), "%.*s)System.Void", (int)(kind_at - sig), sig);
+            sig = shorter;
+            kind = (uint32_t)a[--count].bits;
+            if (kind > 2) return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentException", "Invalid DateTimeKind value.", "kind");
+        }
         if (count == 2 && !strcmp(sig, "(System.Int64)System.Void") && a[1].kind == XXEMUL_DOTNET_VALUE_I8) {
             if (a[1].bits > max_ticks) return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentOutOfRangeException");
             ticks = a[1].bits;
@@ -734,7 +757,7 @@ static xxemul_status datetime_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *
                     "Millisecond must be between 0 and 999.", "millisecond");
             ticks += time_ticks + (uint64_t)millisecond * (datetime_second / 1000);
         } else return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-        data = value(XXEMUL_DOTNET_VALUE_I8, ticks);
+        data = value(XXEMUL_DOTNET_VALUE_I8, ticks | kind << 62);
         return xxemul_dotnet_vm_struct_field(vm, &clock_datetime, &receiver, &clock_i8, 0, 1, &data);
     }
     status = clock_read(vm, &clock_datetime, receiver, &data);
@@ -834,7 +857,7 @@ static xxemul_status datetime_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *
     if (!strcmp(name, "get_Date"))
         return clock_struct(vm, &clock_datetime, (data.bits & ~datetime_tick_mask) | (ticks / datetime_day * datetime_day), out);
     if (!strcmp(name, "get_TimeOfDay")) return clock_struct(vm, &clock_timespan, ticks % datetime_day, out);
-    if (!strcmp(name, "get_Kind")) number = data.bits >> 62;
+    if (!strcmp(name, "get_Kind")) number = data.bits >> 62 == 3 ? 2 : data.bits >> 62;
     else if (!strcmp(name, "get_Hour")) number = ticks / (datetime_second * 3600) % 24;
     else if (!strcmp(name, "get_Minute")) number = ticks / (datetime_second * 60) % 60;
     else if (!strcmp(name, "get_Second")) number = ticks / datetime_second % 60;

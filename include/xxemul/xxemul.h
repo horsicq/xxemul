@@ -904,6 +904,18 @@ XXEMUL_API xxemul_status xxemul_console_set_input_size(xxemul *emulator, uint64_
  * console. A character device such as NUL has no console screen. */
 enum { XXEMUL_OUTPUT_CONSOLE = 0, XXEMUL_OUTPUT_FILE = 1, XXEMUL_OUTPUT_PIPE = 2, XXEMUL_OUTPUT_DEVICE = 3 };
 XXEMUL_API xxemul_status xxemul_console_set_output_redirected(xxemul *emulator, int out_redirected, int err_redirected);
+/** Position and size of the files behind redirected standard streams. Channel 0
+ * is the input, 1 stdout, 2 stderr. The callback returns the position or the
+ * size, or -1 when the stream has none. After a SEEK of channel 0 the next
+ * pushed byte must come from the new position. It may run inside a step. */
+typedef enum xxemul_console_file_op {
+    XXEMUL_CONSOLE_FILE_TELL = 0,
+    XXEMUL_CONSOLE_FILE_SIZE = 1,
+    XXEMUL_CONSOLE_FILE_SEEK = 2,  /* to an absolute offset */
+    XXEMUL_CONSOLE_FILE_RESIZE = 3 /* the position does not change */
+} xxemul_console_file_op;
+typedef int64_t (*xxemul_console_file_callback)(void *context, int channel, xxemul_console_file_op op, int64_t offset);
+XXEMUL_API xxemul_status xxemul_console_set_file_callback(xxemul *emulator, xxemul_console_file_callback callback, void *context);
 /** LIMIT_REACHED when the queue is full: offer the key again after a run. */
 XXEMUL_API xxemul_status xxemul_console_push_key(xxemul *emulator, uint8_t ascii, uint8_t scan_code);
 /** 0: takes no console keys, 1: takes nothing else, 2: may also open windows. */

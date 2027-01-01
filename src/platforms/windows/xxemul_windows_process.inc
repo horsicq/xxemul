@@ -529,6 +529,8 @@ static xxemul_status win_start_guest_process(xxemul_windows *process, const uint
      * channels. Preserve their file/pipe classification through nesting.
      * Explicit guest pipe handles are resolved separately above. */
     memcpy(emulator->output_kind, process->emulator->output_kind, sizeof(emulator->output_kind));
+    emulator->console_file = process->emulator->console_file;
+    emulator->console_file_context = process->emulator->console_file_context;
     xxemul_set_output_callback(emulator,win_child_output,process);
     child=&process->children[slot];memset(child,0,sizeof(*child));
     process->children_started=1u;

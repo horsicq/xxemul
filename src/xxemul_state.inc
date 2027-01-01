@@ -72,6 +72,7 @@ _Static_assert(XXEMUL_STATE_CORE_SIZE == offsetof(xxemul, image_stack_room) + si
  *   vga_planar                  planar video memory; its content is "VGAP"
  *   output_callback/context,    frontend console callbacks
  *   stream_output/context
+ *   console_file/context        frontend access to redirected files
  *   memory_hook/context         debugger memory hook
  *   memory_metrics              live counters outside the serialized prefix
  *   m68k_trap_hook/context      platform trap hook (Atari ST, AmigaOS)
@@ -113,6 +114,8 @@ _Static_assert(XXEMUL_STATE_CORE_SIZE == offsetof(xxemul, image_stack_room) + si
     X(output_context) \
     X(stream_output) \
     X(stream_output_context) \
+    X(console_file) \
+    X(console_file_context) \
     X(memory_hook) \
     X(memory_hook_context) \
     X(memory_metrics) \

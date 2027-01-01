@@ -53,6 +53,10 @@ static uint32_t win_memory_page_protect(uint32_t type,uint32_t initial_protect,i
     if(!copied&&type==0x1000000u&&(base==4u||base==0x40u))return (protect&~0xffu)|base<<1u;
     return protect;
 }
+static void win_memory_set_dep(xxemul_windows *p,uint32_t flags)
+{
+    p->dep_flags=(uint8_t)(flags|0x30u);p->memory_dep=(flags&3u)==1u;
+}
 /* Windows applies DEP to every 64-bit program and, by default, to the 32-bit
  * ones that declare NX_COMPAT. Windows 95 and 98 do not have it. */
 static void win_memory_apply_dep(xxemul_windows *p)
@@ -60,6 +64,8 @@ static void win_memory_apply_dep(xxemul_windows *p)
     const unsigned mode=p->emulator->windows_dep,version=p->emulator->windows_version;
     if(mode!=XXEMUL_WINDOWS_DEP_AUTO)p->memory_dep=mode==XXEMUL_WINDOWS_DEP_ON;
     else p->memory_dep=p->memory_dep_image&&version!=XXEMUL_WINDOWS_VERSION_95&&version!=XXEMUL_WINDOWS_VERSION_98;
+    /* A 32-bit program without NX_COMPAT may still choose, see SetProcessDEPPolicy. */
+    p->dep_flags=p->memory_dep?0x0du:mode==XXEMUL_WINDOWS_DEP_OFF?0x3au:0x32u;
 }
 void xxemul_windows_apply_dep(xxemul_windows *process)
 {
@@ -80,13 +86,14 @@ static int win_memory_dep_blocks(xxemul_windows *p,uint64_t address)
     }
     return !(protect&0x100u)&&(protect&0xeu)!=0u;
 }
+/* Heap blocks are data. The emulator keeps its own code above them, from runtime_base on. */
 static int win_memory_init(xxemul_windows *p,int dep)
 {
     size_t i;uint64_t base=p->emulator->region_address,image_end=(p->image_size+4095u)&~UINT64_C(4095);
     p->memory_page_count=(p->emulator->region_size+4095u)/4096u;
     p->memory_pages=(win_memory_page*)calloc(p->memory_page_count,sizeof(*p->memory_pages));if(!p->memory_pages)return 0;
     p->memory_dep_image=(uint8_t)(dep!=0);win_memory_apply_dep(p);
-    for(i=0;i<p->memory_page_count;i++){win_memory_page *m=&p->memory_pages[i];m->allocation=i*4096u<image_end?base:base+image_end;m->protect=m->initial_protect=0x40u;m->state=0x1000u;m->type=i*4096u<image_end?0x1000000u:0x20000u;}
+    for(i=0;i<p->memory_page_count;i++){win_memory_page *m=&p->memory_pages[i];m->allocation=i*4096u<image_end?base:base+image_end;m->protect=m->initial_protect=i*4096u<image_end||base+i*4096u>=p->runtime_base?0x40u:4u;m->state=0x1000u;m->type=i*4096u<image_end?0x1000000u:0x20000u;}
     win_memory_map_image(p,base,p->image_size);
     for(i=0;i<p->module_count;i++){
         const win_module *m=&p->modules[i];
@@ -96,6 +103,13 @@ static int win_memory_init(xxemul_windows *p,int dep)
         if(m->real&&m->base!=base&&m->base-base<p->emulator->region_size)win_memory_map_image(p,m->base,m->image_size);
     }
     return 1;
+}
+/* Whole pages for the heaps made with HEAP_CREATE_ENABLE_EXECUTE. */
+static void win_memory_heap_execute(xxemul_windows *p,uint64_t address,uint64_t size)
+{
+    size_t i=(size_t)((address-p->emulator->region_address)/4096u);const size_t end=i+(size_t)(size/4096u);
+    if(!p->memory_pages)return;
+    for(;i<end&&i<p->memory_page_count;i++)if(p->memory_pages[i].protect==4u)p->memory_pages[i].protect=p->memory_pages[i].initial_protect=0x40u;
 }
 /* Flat region only: for callers that then index region_data themselves. */
 static int win_memory_flat_access(xxemul_windows *p,uint64_t address,uint64_t size,unsigned access,int fault)

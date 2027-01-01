@@ -72,8 +72,12 @@ static void win_crt_fd_mode(xxemul_windows *process, size_t fd, uint32_t mode, i
     uint64_t default_mode = WIN_CRT_O_TEXT;
     if (!mode) (void)win_load(process, win_crt_fmode_address(process), 4u, &default_mode);
     free(process->crt_file_state[fd].scan_input);
+    /* A FILE keeps its unwritten text when its descriptor gets another file. */
+    const win_crt_file_state previous = process->crt_file_state[fd];
     process->crt_file_state[fd] = (win_crt_file_state){
-        .binary = (uint8_t)((mode ? mode : default_mode) == WIN_CRT_O_BINARY), .append = (uint8_t)append
+        .binary = (uint8_t)((mode ? mode : default_mode) == WIN_CRT_O_BINARY), .append = (uint8_t)append,
+        .out = previous.out, .out_size = previous.out_size, .out_used = previous.out_used,
+        .out_capacity = previous.out_capacity, .out_guest = previous.out_guest
     };
     process->crt_fd_eof[fd] = 0u;
     process->crt_fd_pushback[fd] = 0u;
@@ -310,103 +314,137 @@ static int64_t win_crt_write_file(xxemul_windows *process, size_t fd, const uint
     return written;
 }
 
-/* stdout of the C runtime DLL. Windows keeps its text in a buffer until the
- * buffer is full, the stream is flushed or the process exits normally. Only a
- * console gets every call at once. Other streams write directly here. */
-static int win_crt_stdout_buffered(xxemul_windows *process)
+/* Output of a FILE of the C runtime DLL. Windows keeps the text in a buffer until
+ * the buffer is full, the stream is flushed or the process exits normally.
+ * Only a console and stderr get every call at once. */
+static int win_crt_out_buffered(xxemul_windows *process, size_t fd)
 {
-    const win_handle *entry = win_handle_at(process, win_crt_handle(process, 1u));
-    const int channel = win_crt_console_channel(process, 1u);
-    if (process->crt_stdout_size == 1u) return 0;
-    if (channel) {
-        const uint8_t kind = process->emulator->output_kind[channel - 1];
-        return kind == XXEMUL_OUTPUT_PIPE || kind == XXEMUL_OUTPUT_FILE;
-    }
-    if (win_crt_pipe(process, 1u)) return 1;
-    return entry && win_handle_io(process, win_crt_handle(process, 1u)) && !(entry->flags & WIN_FILE_NULL_DEVICE) &&
+    if (fd >= WIN_MAX_CRT_FDS) return 0;
+    const win_crt_file_state *file = &process->crt_file_state[fd];
+    const uint64_t handle = win_crt_handle(process, fd);
+    const win_handle *entry = win_handle_at(process, handle);
+    const int channel = win_crt_console_channel(process, fd);
+    if (file->out_size == 1u) return 0;
+    if (!file->out_size && (fd == 2u || (fd == 1u && win_standard_stream(process, handle) == WIN_STREAM_CONSOLE_OUT))) return 0;
+    if (channel) return process->emulator->output_kind[channel - 1] != XXEMUL_OUTPUT_DEVICE;
+    if (win_crt_pipe(process, fd) || win_crt_console_object(process, fd)) return 1;
+    return entry && win_handle_io(process, handle) && !(entry->flags & WIN_FILE_NULL_DEVICE) &&
            (entry->file_access & 0x50000006u);
 }
 
-static uint8_t *win_crt_stdout_bytes(xxemul_windows *process)
+static size_t win_crt_out_capacity(xxemul_windows *process, size_t fd)
 {
-    return process->crt_stdout_large ? process->crt_stdout_large : process->crt_stdout;
+    const size_t capacity = process->crt_file_state[fd].out_size ? process->crt_file_state[fd].out_size : WIN_CRT_OUT_BUFFER;
+    /* A flush must fit in the half of a pipe that win_crt_pipe_write leaves free,
+     * also when every byte is a line feed. */
+    return capacity > WIN_PIPE_CAPACITY / 4u && win_crt_pipe(process, fd) ? WIN_PIPE_CAPACITY / 4u : capacity;
 }
 
-static int win_crt_stdout_flush(xxemul_windows *process)
+static int win_crt_out_flush(xxemul_windows *process, size_t fd)
 {
-    const size_t used = process->crt_stdout_used;
-    process->crt_stdout_used = 0u;
-    return !used || win_crt_write_file(process, 1u, win_crt_stdout_bytes(process), used) == (int64_t)used;
+    if (fd >= WIN_MAX_CRT_FDS) return 1;
+    win_crt_file_state *file = &process->crt_file_state[fd];
+    const size_t used = file->out_used;
+    if (!used) return 1;
+    file->out_used = 0u;
+    --process->crt_out_pending;
+    /* The program can change its own buffer before it is written. */
+    if (file->out_guest) (void)win_read(process, file->out_guest, file->out, used);
+    return win_crt_write_file(process, fd, file->out, used) == (int64_t)used;
 }
 
-static void win_crt_stdout_resize(xxemul_windows *process, uint32_t size)
+static int win_crt_out_flush_all(xxemul_windows *process)
 {
-    (void)win_crt_stdout_flush(process);
-    free(process->crt_stdout_large);
-    process->crt_stdout_large = NULL;
-    process->crt_stdout_size = size;
+    int flushed = 1;
+    for (size_t fd = 0u; fd < WIN_MAX_CRT_FDS && process->crt_out_pending; ++fd)
+        if (!win_crt_out_flush(process, fd)) flushed = 0;
+    return flushed;
 }
 
-static void win_crt_stdout_close(xxemul_windows *process)
+/* Forget the buffer and its text. */
+static void win_crt_out_reset(xxemul_windows *process, size_t fd)
 {
-    win_crt_stdout_resize(process, 0u);
+    win_crt_file_state *file = &process->crt_file_state[fd];
+    if (file->out_used) --process->crt_out_pending;
+    free(file->out);
+    file->out = NULL;
+    file->out_size = file->out_used = file->out_capacity = 0u;
+    file->out_guest = 0u;
+}
+
+static void win_crt_out_resize(xxemul_windows *process, size_t fd, uint32_t size, uint64_t guest)
+{
+    if (fd >= WIN_MAX_CRT_FDS) return;
+    (void)win_crt_out_flush(process, fd);
+    win_crt_out_reset(process, fd);
+    process->crt_file_state[fd].out_size = size;
+    process->crt_file_state[fd].out_guest = guest;
 }
 
 /* The bytes in the buffer as they will be written. */
-static uint32_t win_crt_stdout_length(xxemul_windows *process)
+static uint32_t win_crt_out_length(xxemul_windows *process, size_t fd)
 {
-    const uint8_t *bytes = win_crt_stdout_bytes(process);
-    uint32_t length = process->crt_stdout_used;
-    if (!process->crt_file_state[1].binary)
-        for (uint32_t i = 0u; i < process->crt_stdout_used; ++i) length += bytes[i] == '\n';
+    const win_crt_file_state *file = &process->crt_file_state[fd];
+    uint32_t length = file->out_used;
+    if (!file->binary)
+        for (uint32_t i = 0u; i < file->out_used; ++i) length += file->out[i] == '\n';
     return length;
 }
 
-/* Output of a FILE. fwrite passes whole blocks by an empty buffer; functions
- * that print single characters always fill the buffer first. */
+/* fwrite passes whole blocks by an empty buffer; functions that print single
+ * characters always fill the buffer first. */
 static int64_t win_crt_stream_write(xxemul_windows *process, size_t fd, const uint8_t *bytes, size_t size, int characters)
 {
     size_t done = 0u;
-    if (fd != 1u) return win_crt_write_file(process, fd, bytes, size);
-    if (!win_crt_stdout_buffered(process))
-        return win_crt_stdout_flush(process) ? win_crt_write_file(process, fd, bytes, size) : -1;
-    size_t capacity = process->crt_stdout_size ? process->crt_stdout_size : WIN_CRT_STDOUT_BUFFER;
-    if (capacity > sizeof(process->crt_stdout) && !process->crt_stdout_large &&
-        !(process->crt_stdout_large = (uint8_t *)malloc(capacity))) capacity = process->crt_stdout_size = WIN_CRT_STDOUT_BUFFER;
-    /* A flush must fit in the half of a pipe that win_crt_pipe_write leaves free,
-     * also when every byte is a line feed. */
-    if (capacity > WIN_PIPE_CAPACITY / 4u && win_crt_pipe(process, 1u)) capacity = WIN_PIPE_CAPACITY / 4u;
+    if (!win_crt_out_buffered(process, fd))
+        return win_crt_out_flush(process, fd) ? win_crt_write_file(process, fd, bytes, size) : -1;
+    win_crt_file_state *file = &process->crt_file_state[fd];
+    size_t capacity = win_crt_out_capacity(process, fd);
+    if (file->out_capacity < capacity) {
+        uint8_t *buffer = (uint8_t *)realloc(file->out, capacity);
+        if (!buffer) return win_crt_out_flush(process, fd) ? win_crt_write_file(process, fd, bytes, size) : -1;
+        file->out = buffer;
+        file->out_capacity = (uint32_t)capacity;
+    }
     while (done < size) {
-        size_t room = process->crt_stdout_used < capacity ? capacity - process->crt_stdout_used : 0u, chunk = size - done;
+        size_t room = file->out_used < capacity ? capacity - file->out_used : 0u, chunk = size - done;
         if (!room) {
-            if (!win_crt_stdout_flush(process)) return done ? (int64_t)done : -1;
+            if (!win_crt_out_flush(process, fd)) return done ? (int64_t)done : -1;
             room = capacity;
         }
-        if (!characters && !process->crt_stdout_used && chunk >= capacity) {
+        if (!characters && !file->out_used && chunk >= capacity) {
             chunk -= chunk % capacity;
             const int64_t written = win_crt_write_file(process, fd, bytes + done, chunk);
             if (written != (int64_t)chunk) return written > 0 ? (int64_t)done + written : done ? (int64_t)done : -1;
         } else {
             if (chunk > room) chunk = room;
-            memcpy(win_crt_stdout_bytes(process) + process->crt_stdout_used, bytes + done, chunk);
-            process->crt_stdout_used += (uint32_t)chunk;
+            memcpy(file->out + file->out_used, bytes + done, chunk);
+            if (file->out_guest && !win_write(process, file->out_guest + file->out_used, bytes + done, chunk)) file->out_guest = 0u;
+            if (!file->out_used) {
+                ++process->crt_out_pending;
+                /* The position of an appending stream is the end of the file. */
+                if (file->append) (void)win_file_seek(process, win_crt_handle(process, fd), 0, SEEK_END);
+            }
+            file->out_used += (uint32_t)chunk;
         }
         done += chunk;
     }
     return (int64_t)size;
 }
 
-static int64_t win_crt_stream_position(xxemul_windows *process, size_t fd, xx_io_device *opened)
+static int64_t win_crt_stream_position(xxemul_windows *process, size_t fd)
 {
+    const uint64_t handle = win_crt_handle(process, fd);
+    xx_io_device *opened = win_handle_io(process, handle);
     const win_crt_file_state *file = &process->crt_file_state[fd];
-    int64_t position = xx_io_tell(opened);
+    int64_t position = win_file_seek(process, handle, 0, SEEK_CUR);
     if (position < 0) return position;
     if (file->next < file->count) {
         int64_t span = file->count;
         int64_t consumed = file->next;
         if (!file->binary) {
             for (size_t i = 0u; i < file->next; ++i) consumed += file->input[i] == '\n';
-            if (position == xx_io_size(opened)) {
+            if (opened && position == xx_io_size(opened)) {
                 /* At physical EOF MSVC counts each buffered LF as a CRLF,
                  * including a bare LF and the omitted DOS EOF byte. */
                 for (size_t i = 0u; i < file->count; ++i) span += file->input[i] == '\n';
@@ -418,7 +456,8 @@ static int64_t win_crt_stream_position(xxemul_windows *process, size_t fd, xx_io
     for (size_t i = file->scan_begin; i < file->scan_end; ++i)
         position -= !file->binary && file->scan_input[i] == '\n' ? 2 : 1;
     if (process->crt_fd_pushback[fd]) position -= !file->binary && process->crt_fd_pushback[fd] == '\n' + 1u ? 2 : 1;
-    if (fd == 1u && position >= 0) position += win_crt_stdout_length(process);
+    if (file->lookahead) --position;
+    if (position >= 0) position += win_crt_out_length(process, fd);
     return position < 0 ? 0 : position;
 }
 

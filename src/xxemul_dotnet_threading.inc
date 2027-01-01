@@ -40,18 +40,43 @@ static int bcl_runnable(const bcl_object *job)
             job->position == BCL_DELAYED || job->position == BCL_SUSPENDED);
 }
 
+/* Another thread starts with the culture of the user. */
+static void culture_enter(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, bcl_root *root, xxemul_dotnet_value cultures[2])
+{
+    cultures[0] = object_value(h->current_culture);
+    cultures[1] = object_value(h->current_ui_culture);
+    memset(root, 0, sizeof(*root));
+    root->values[0] = cultures;
+    root->values[1] = cultures + 1;
+    host_root(h, h->culture_vm ? h->culture_vm : vm, root);
+    h->current_culture = h->current_ui_culture = 0;
+    h->number_current = NULL;
+}
+
+static void culture_leave(xxemul_dotnet_bcl_host *h, bcl_root *root, const xxemul_dotnet_value cultures[2])
+{
+    host_unroot(h, root);
+    h->current_culture = (uint32_t)cultures[0].bits;
+    h->current_ui_culture = (uint32_t)cultures[1].bits;
+    h->number_current = NULL;
+}
+
 static xxemul_status bcl_run_job(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, bcl_object *job)
 {
     xxemul_dotnet_value result = {0}, argument = job->target;
     uint32_t previous_id = h->thread_id, previous_reference = h->thread_reference;
+    bcl_root culture_root;
+    xxemul_dotnet_value cultures[2];
     xxemul_status status;
     int resume = job->position == BCL_SUSPENDED;
     if (!resume && job->position != BCL_RUNNABLE) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     job->position = BCL_RUNNING;
     h->thread_id = (uint32_t)job->index;
     h->thread_reference = job->kind == BCL_THREAD ? job->reference : 0;
+    culture_enter(h, vm, &culture_root, cultures);
     if (resume) status = xxemul_dotnet_vm_async_resume(vm, (uint32_t)argument.bits);
     else status = xxemul_dotnet_vm_invoke_delegate(vm, job->source, &argument, job->codec, &result);
+    culture_leave(h, &culture_root, cultures);
     h->thread_id = previous_id;
     h->thread_reference = previous_reference;
     /* MoveNext completed or published its next continuation. */
@@ -87,6 +112,8 @@ static xxemul_status bcl_fire_timer(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm 
     xxemul_dotnet_value argument = timer->target, ignored;
     xxemul_status status;
     xxemul_dotnet_root root;
+    bcl_root culture_root;
+    xxemul_dotnet_value cultures[2];
     /* Schedule the next tick first so a callback can change or cancel it. */
     if (state->period) state->due = h->wait_milliseconds + state->period;
     else timer->position = BCL_FINISHED;
@@ -94,7 +121,9 @@ static xxemul_status bcl_fire_timer(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm 
     h->thread_id = ++h->next_thread_id;
     h->thread_reference = 0;
     xxemul_dotnet_vm_push_root(vm, &root, object_value(timer->reference));
+    culture_enter(h, vm, &culture_root, cultures);
     status = xxemul_dotnet_vm_invoke_delegate(vm, timer->source, &argument, 1, &ignored);
+    culture_leave(h, &culture_root, cultures);
     xxemul_dotnet_vm_pop_root(vm, &root);
     h->thread_id = old_id;
     h->thread_reference = old_reference;
@@ -339,6 +368,12 @@ static xxemul_status bcl_thread_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm
             return XXEMUL_STATUS_OK;
         }
         if (!count || !m->has_this || a[0].kind != XXEMUL_DOTNET_VALUE_OBJECT) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        if (strlen(name) > 4 && (!strcmp(name + 4, "CurrentCulture") || !strcmp(name + 4, "CurrentUICulture"))) {
+            o = lookup(h, vm, (uint32_t)a[0].bits);
+            if (!o || o->kind != BCL_THREAD || o->index != (h->thread_id ? h->thread_id : 1))
+                return host_fail(h, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "the culture of another thread is unsupported");
+            return culture_current(h, vm, !strcmp(name + 4, "CurrentUICulture"), count == 2 ? a + 1 : NULL, out);
+        }
         if (count == 2 && !strcmp(name, ".ctor") &&
             (!strcmp(sig, "(System.Threading.ThreadStart)System.Void") ||
              !strcmp(sig, "(System.Threading.ParameterizedThreadStart)System.Void"))) {

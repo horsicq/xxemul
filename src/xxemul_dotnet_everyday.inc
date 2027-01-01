@@ -4,6 +4,11 @@
 #define EVERYDAY_MATCH(method, sig, nargs, receiver) \
     (count == (nargs) && m->has_this == (receiver) && !strcmp(m->name, (method)) && !strcmp(m->signature, (sig)))
 
+static xxemul_status culture_call(xxemul_dotnet_bcl_host *, xxemul_dotnet_vm *, const xxemul_dotnet_method_info *,
+                                  const xxemul_dotnet_value *, size_t, xxemul_dotnet_value *);
+static xxemul_status time_zone_call(xxemul_dotnet_bcl_host *, xxemul_dotnet_vm *, const xxemul_dotnet_method_info *,
+                                    const xxemul_dotnet_value *, size_t, xxemul_dotnet_value *);
+
 static const char invariant_culture_key[] = "System.Globalization.CultureInfo.InvariantCulture";
 
 static int bcl_invariant_provider(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, xxemul_dotnet_value provider)
@@ -43,11 +48,17 @@ static xxemul_status everyday_named_culture(xxemul_dotnet_bcl_host *h, xxemul_do
         char text[96];
         if (!MultiByteToWideChar(CP_UTF8, 0, name, -1, wide, LOCALE_NAME_MAX_LENGTH) ||
             !GetLocaleInfoEx(wide, LOCALE_SNAME, exact, LOCALE_NAME_MAX_LENGTH) || !exact[0] ||
-            !WideCharToMultiByte(CP_UTF8, 0, exact, -1, text, (int)sizeof(text), NULL, NULL))
-            return host_fail(h, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "the culture '%s' is unsupported", name);
+            !WideCharToMultiByte(CP_UTF8, 0, exact, -1, text, (int)sizeof(text), NULL, NULL)) {
+            char message[256];
+            if (size > 96) return host_fail(h, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "the culture '%s' is unsupported", name);
+            snprintf(message, sizeof(message),
+                     "Culture is not supported.\r\nParameter name: name\r\n%s is an invalid culture identifier.", name);
+            return xxemul_dotnet_vm_raise_detail(vm, "System.Globalization.CultureNotFoundException", message, NULL);
+        }
         snprintf(full, sizeof(full), "System.Globalization.CultureInfo:%s", text);
 #else
-        return host_fail(h, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "the culture '%s' is unsupported", name);
+        if (strcmp(name, "en-US")) return host_fail(h, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "the culture '%s' is unsupported", name);
+        snprintf(full, sizeof(full), "System.Globalization.CultureInfo:%s", name);
 #endif
     }
     if (reference) {
@@ -57,6 +68,7 @@ static xxemul_status everyday_named_culture(xxemul_dotnet_bcl_host *h, xxemul_do
     if (status != XXEMUL_STATUS_OK) return status;
     o->name = host_string(h, full, strlen(full));
     if (!o->name) return XXEMUL_STATUS_LIMIT_REACHED;
+    o->insensitive = !reference; /* Read-only. */
     if (!reference) *out = object_value(o->reference);
     return XXEMUL_STATUS_OK;
 }
@@ -713,6 +725,9 @@ static xxemul_status everyday_parse_integer(xxemul_dotnet_bcl_host *h, xxemul_do
     char expected[152];
     int styled = strstr(sig, "System.Globalization.NumberStyles") != NULL;
     int provider = strstr(sig, "System.IFormatProvider") != NULL;
+    const number_culture *culture;
+    char *normalized;
+    xxemul_status status;
     everyday_number_status parsed;
     if (m->has_this || count != 1u + (unsigned)styled + (unsigned)provider + (unsigned)try_parse ||
         (try_parse && styled != provider)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
@@ -726,14 +741,26 @@ static xxemul_status everyday_parse_integer(xxemul_dotnet_bcl_host *h, xxemul_do
     if (styled && !integer(a[1], &styles)) return XXEMUL_STATUS_DECODE_ERROR;
     if (styles < 0 || styles > 1023 || ((styles & 512) && (styles & ~515)))
         return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentException", "An undefined NumberStyles value is being used.", "style");
-    if ((styles & (16 | 128 | 256)) ||
-        (provider && !bcl_invariant_provider(h, vm, a[count - 1])))
-        return host_fail(h, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "number style or format provider is unsupported: %s", m->selector);
+    status = number_provider(h, vm, provider ? a[count - 1] : object_value(0), &culture);
+    if (status != XXEMUL_STATUS_OK) return status;
     if (!text && !try_parse)
         return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentNullException", "Value cannot be null.", "String");
-    parsed = everyday_integer_text(text, size, (unsigned)styles, primitive_integer_width(kind, vm), primitive_integer_signed(kind), &bits);
+    normalized = NULL;
+    if (text && !(styles & 512)) {
+        int found = number_styled(culture, text, size, (unsigned)styles, 0, &normalized, &size);
+        if (found < 0) return XXEMUL_STATUS_LIMIT_REACHED;
+        if (!found) text = NULL;
+        styles = 36;
+    }
+    bits = 0;
+    parsed = !text ? EVERYDAY_NUMBER_FORMAT : everyday_integer_text(normalized ? normalized : text, size, (unsigned)styles, primitive_integer_width(kind, vm), primitive_integer_signed(kind), &bits);
+    /* A point keeps the sign of zero. */
+    if (normalized && parsed == EVERYDAY_NUMBER_OK && !primitive_integer_signed(kind) && normalized[0] == '-' && strchr(normalized, '.'))
+        parsed = EVERYDAY_NUMBER_OVERFLOW;
+    if (parsed != EVERYDAY_NUMBER_OK) bits = 0;
+    free(normalized);
     if (try_parse) {
-        xxemul_status status = xxemul_dotnet_vm_write_reference(vm, a[count], everyday_integer(kind, bits));
+        status = xxemul_dotnet_vm_write_reference(vm, a[count], everyday_integer(kind, bits));
         if (status != XXEMUL_STATUS_OK) return status;
         *out = value(XXEMUL_DOTNET_VALUE_I4, parsed == EVERYDAY_NUMBER_OK);
         return XXEMUL_STATUS_OK;
@@ -833,7 +860,8 @@ static xxemul_status everyday_char(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *
         else if (EVERYDAY_MATCH("IsUpper", "(System.Char)System.Boolean", 1, 0)) answer = category == 0;
         else if (EVERYDAY_MATCH("IsLower", "(System.Char)System.Boolean", 1, 0)) answer = category == 1;
         else if (EVERYDAY_MATCH("ToUpperInvariant", "(System.Char)System.Char", 1, 0) ||
-                 EVERYDAY_MATCH("ToLowerInvariant", "(System.Char)System.Char", 1, 0)) {
+                 EVERYDAY_MATCH("ToLowerInvariant", "(System.Char)System.Char", 1, 0) ||
+                 EVERYDAY_MATCH("ToUpper", "(System.Char)System.Char", 1, 0) || EVERYDAY_MATCH("ToLower", "(System.Char)System.Char", 1, 0)) {
             int upper = m->name[2] == 'U';
             if (ch >= 128 && category < 5) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             answer = upper ? everyday_upper(ch) : ch >= 'A' && ch <= 'Z' ? (unsigned)ch + ('a' - 'A') : ch;
@@ -850,16 +878,21 @@ static xxemul_status everyday_char(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *
 
 static const xxemul_dotnet_class *everyday_enum_class(const xxemul_dotnet_program *program, const char *name, size_t length)
 {
+    char text[256];
     size_t i;
     for (i = 0; i < program->type_def_count; ++i) {
         const xxemul_dotnet_class *type = &program->types[i];
         if (type->name && strlen(type->name) == length && !memcmp(type->name, name, length)) return type;
     }
+    if (length < sizeof(text)) {
+        memcpy(text, name, length);
+        text[length] = 0;
+        return xxemul_dotnet_library_enum(text);
+    }
     return NULL;
 }
 
-static everyday_number_status everyday_enum_text(const xxemul_dotnet_program *program, const xxemul_dotnet_class *type,
-                                                  const char *text, size_t length, int ignore_case, uint64_t *bits)
+static everyday_number_status everyday_enum_text(const xxemul_dotnet_class *type, const char *text, size_t length, int ignore_case, uint64_t *bits)
 {
     size_t first = 0;
     while (first < length && number_white_space(text[first])) ++first;
@@ -877,7 +910,7 @@ static everyday_number_status everyday_enum_text(const xxemul_dotnet_program *pr
         while (first < last && number_white_space(text[first])) ++first;
         while (last > first && number_white_space(text[last - 1])) --last;
         for (i = 0; i < type->enum_member_count; ++i) {
-            const char *name = program->fields[type->enum_members[i].field_rid - 1].name;
+            const char *name = type->enum_members[i].name;
             size_t j, size = last - first;
             if (strlen(name) != size) continue;
             for (j = 0; j < size; ++j) {
@@ -903,6 +936,7 @@ static xxemul_status everyday_enum_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet
     const char *type_name;
     size_t type_length, i;
     int try_parse = !strcmp(name, "TryParse"), parse = !strcmp(name, "Parse");
+    int get_type = EVERYDAY_MATCH("GetUnderlyingType", "(System.Type)System.Type", 1, 0);
     int get_names = EVERYDAY_MATCH("GetNames", "(System.Type)System.String[]", 1, 0);
     int get_values = EVERYDAY_MATCH("GetValues", "(System.Type)System.Array", 1, 0);
     int get_name = EVERYDAY_MATCH("GetName", "(System.Type,System.Object)System.String", 2, 0);
@@ -920,7 +954,7 @@ static xxemul_status everyday_enum_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet
         bcl_object *o;
         parse = EVERYDAY_MATCH("Parse", "(System.Type,System.String)System.Object", 2, 0) ||
                 EVERYDAY_MATCH("Parse", "(System.Type,System.String,System.Boolean)System.Object", 3, 0);
-        if (!parse && !get_names && !get_values && !get_name && !is_defined) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        if (!parse && !get_names && !get_values && !get_name && !is_defined && !get_type) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         if (!a[0].bits) return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentNullException");
         o = lookup(h, vm, (uint32_t)a[0].bits);
         if (!o || o->kind != BCL_TYPE || !o->name) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
@@ -931,6 +965,11 @@ static xxemul_status everyday_enum_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet
     if (!type) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     if (!type->enum_kind) return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentException");
 
+    if (get_type) {
+        static const char *const names[] = {"System.SByte", "System.Byte", "System.Int16", "System.UInt16",
+                                            "System.Int32", "System.UInt32", "System.Int64", "System.UInt64"};
+        return bcl_type_object(h, vm, names[type->enum_kind - 4], out);
+    }
     if (try_parse || parse) {
         uint64_t bits = 0;
         size_t length = 0;
@@ -943,7 +982,7 @@ static xxemul_status everyday_enum_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet
                 if ((unsigned char)text[i] >= 128) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         }
         if (!text && parse) return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentNullException");
-        parsed = text ? everyday_enum_text(program, type, text, length, ignore_case, &bits) : EVERYDAY_NUMBER_FORMAT;
+        parsed = text ? everyday_enum_text(type, text, length, ignore_case, &bits) : EVERYDAY_NUMBER_FORMAT;
         item = everyday_integer(type->enum_kind, parsed == EVERYDAY_NUMBER_OK ? bits : 0);
         if (try_parse) {
             xxemul_status status = xxemul_dotnet_vm_write_reference(vm, a[count - 1], item);
@@ -951,8 +990,19 @@ static xxemul_status everyday_enum_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet
             *out = value(XXEMUL_DOTNET_VALUE_I4, parsed == EVERYDAY_NUMBER_OK);
             return XXEMUL_STATUS_OK;
         }
-        if (parsed != EVERYDAY_NUMBER_OK)
-            return xxemul_dotnet_vm_raise_type(vm, parsed == EVERYDAY_NUMBER_OVERFLOW ? "System.OverflowException" : "System.ArgumentException");
+        if (parsed != EVERYDAY_NUMBER_OK) {
+            char message[256];
+            size_t first = 0, last;
+            if (parsed == EVERYDAY_NUMBER_OVERFLOW) return xxemul_dotnet_vm_raise_type(vm, "System.OverflowException");
+            while (first < length && number_white_space(text[first])) ++first;
+            last = first + strcspn(text + first, ",");
+            while (last > first && number_white_space(text[last - 1])) --last;
+            /* With several names the message has the one that is unknown. */
+            if (first == length) return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentException", "Must specify valid information for parsing in the string.", NULL);
+            if (strchr(text + first, ',') || last - first > 200) return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentException");
+            snprintf(message, sizeof(message), "Requested value '%.*s' was not found.", (int)(last - first), text + first);
+            return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentException", message, NULL);
+        }
         {
             uint32_t reference;
             xxemul_status status = xxemul_dotnet_vm_box(vm, type->name, item, &reference);
@@ -968,7 +1018,7 @@ static xxemul_status everyday_enum_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet
         for (i = 0; i < type->enum_member_count; ++i) {
             xxemul_dotnet_value item;
             if (get_names) {
-                const char *label = program->fields[type->enum_members[i].field_rid - 1].name;
+                const char *label = type->enum_members[i].name;
                 status = text_result(vm, label, strlen(label), &item);
                 if (status != XXEMUL_STATUS_OK) return status;
             } else item = everyday_integer(type->enum_kind, type->enum_members[i].bits);
@@ -984,7 +1034,7 @@ static xxemul_status everyday_enum_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet
         const char *text = get_string(vm, a[1], &length);
         if (text) {
             for (i = 0; i < type->enum_member_count; ++i) {
-                const char *label = program->fields[type->enum_members[i].field_rid - 1].name;
+                const char *label = type->enum_members[i].name;
                 if (strlen(label) == length && !memcmp(label, text, length)) break;
             }
             *out = value(XXEMUL_DOTNET_VALUE_I4, i < type->enum_member_count);
@@ -1011,7 +1061,7 @@ static xxemul_status everyday_enum_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet
                 size_t mid = i + (end - i - 1) / 2;
                 uint64_t bits = item.bits & mask;
                 if (type->enum_members[mid].bits == bits) {
-                    const char *label = program->fields[type->enum_members[mid].field_rid - 1].name;
+                    const char *label = type->enum_members[mid].name;
                     if (enum_ambiguous(type, bits)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
                     return text_result(vm, label, strlen(label), out);
                 }
@@ -1192,11 +1242,13 @@ static xxemul_status everyday_radix(xxemul_dotnet_vm *vm, const xxemul_dotnet_va
     }
 }
 
-static xxemul_status everyday_convert_text(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, xxemul_dotnet_value input,
+static xxemul_status everyday_convert_text(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, xxemul_dotnet_value input, xxemul_dotnet_value provider,
                                            uint8_t kind, xxemul_dotnet_value *out)
 {
     size_t size;
     const char *text = get_string(vm, input, &size);
+    const number_culture *culture = NULL;
+    char *normalized;
     if (!text && kind != 3) {
         *out = kind >= 12 ? everyday_float(0.0) : everyday_integer(kind, 0);
         return XXEMUL_STATUS_OK;
@@ -1227,10 +1279,16 @@ static xxemul_status everyday_convert_text(xxemul_dotnet_bcl_host *h, xxemul_dot
         return success ? XXEMUL_STATUS_OK : xxemul_dotnet_vm_raise_detail(vm, "System.FormatException",
             kind == 2 ? "String was not recognized as a valid Boolean." : "String must be exactly one character long.", NULL);
     }
+    {
+        xxemul_status status = number_provider(h, vm, provider, &culture);
+        if (status != XXEMUL_STATUS_OK) return status;
+    }
     if (kind < 12) {
         uint64_t bits;
-        everyday_number_status parsed = everyday_integer_text(text, size, 7, primitive_integer_width(kind, vm),
-                                                               primitive_integer_signed(kind), &bits);
+        everyday_number_status parsed;
+        if (number_styled(culture, text, size, 7, 0, &normalized, &size) < 0) return XXEMUL_STATUS_LIMIT_REACHED;
+        parsed = everyday_integer_text(normalized ? normalized : "", normalized ? size : 0, 7, primitive_integer_width(kind, vm), primitive_integer_signed(kind), &bits);
+        free(normalized);
         if (parsed != EVERYDAY_NUMBER_OK) return everyday_number_error(vm, parsed, kind);
         *out = everyday_integer(kind, bits);
         return XXEMUL_STATUS_OK;
@@ -1242,14 +1300,24 @@ static xxemul_status everyday_convert_text(xxemul_dotnet_bcl_host *h, xxemul_dot
         xxemul_status status;
         while (i < size && number_white_space(text[i])) ++i;
         while (size > i && number_white_space(text[size - 1])) --size;
-        if ((size - i == 3 && !memcmp(text + i, "NaN", 3)) ||
-            (size - i == 8 && !memcmp(text + i, "Infinity", 8)) ||
-            (size - i == 9 && !memcmp(text + i, "-Infinity", 9))) {
-            *out = everyday_float(text[i] == 'N' ? NAN : text[i] == '-' ? -INFINITY : INFINITY);
-            return XXEMUL_STATUS_OK;
+        {
+            const char *const names[] = {culture->infinity, culture->minus_infinity, culture->nan};
+            size_t j;
+            for (j = 0; j < 3; ++j) {
+                if (size - i != strlen(names[j]) || memcmp(text + i, names[j], size - i)) continue;
+                *out = everyday_float(j == 2 ? NAN : j ? -INFINITY : INFINITY);
+                return XXEMUL_STATUS_OK;
+            }
         }
+        if (number_styled(culture, text + i, size - i, 231, 1, &normalized, &size) < 0) return XXEMUL_STATUS_LIMIT_REACHED;
+        text = normalized ? normalized : "";
+        if (!normalized) size = 0;
+        i = 0;
         clean = host_alloc(h, size - i + 1);
-        if (!clean) return XXEMUL_STATUS_LIMIT_REACHED;
+        if (!clean) {
+            free(normalized);
+            return XXEMUL_STATUS_LIMIT_REACHED;
+        }
         {
             size_t bytes = size - i + 1;
             if (i < size && (text[i] == '+' || text[i] == '-')) clean[used++] = text[i++];
@@ -1282,8 +1350,67 @@ static xxemul_status everyday_convert_text(xxemul_dotnet_bcl_host *h, xxemul_dot
             }
             host_free(h, clean, bytes);
         }
+        free(normalized);
         return status;
     }
+}
+
+/* Parse and TryParse of Double and Single with every style. */
+static xxemul_status everyday_parse_real(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, const xxemul_dotnet_method_info *m,
+                                         const xxemul_dotnet_value *a, size_t count, uint8_t kind, xxemul_dotnet_value *out)
+{
+    const int attempt = !strcmp(m->name, "TryParse"), styled = strstr(m->signature, "System.Globalization.NumberStyles") != NULL;
+    const size_t inputs = count - (size_t)attempt;
+    const int provided = strstr(m->signature, "System.IFormatProvider") != NULL;
+    everyday_number_status parsed = EVERYDAY_NUMBER_FORMAT;
+    const number_culture *culture;
+    const char *text;
+    double result = 0;
+    size_t size = 0;
+    int64_t styles = 231;
+    xxemul_status status;
+    if (m->has_this || !inputs || inputs != 1u + (unsigned)styled + (unsigned)provided || strncmp(m->signature, "(System.String", 14))
+        return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if (styled && !integer(a[1], &styles)) return XXEMUL_STATUS_DECODE_ERROR;
+    if (styles & ~INT64_C(1023))
+        return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentException", "An undefined NumberStyles value is being used.", "style");
+    if (styles & 512) return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentException",
+        "The number style AllowHexSpecifier is not supported on floating point data types.", NULL);
+    status = number_provider(h, vm, provided ? a[inputs - 1] : object_value(0), &culture);
+    if (status != XXEMUL_STATUS_OK) return status;
+    text = a[0].bits ? get_string(vm, a[0], &size) : NULL;
+    if (!text && !attempt) return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentNullException", "Value cannot be null.", "value");
+    if (text) {
+        char *clean, *end;
+        size_t length;
+        int found = number_styled(culture, text, size, (unsigned)styles, 1, &clean, &length);
+        if (found < 0) return XXEMUL_STATUS_LIMIT_REACHED;
+        if (found) {
+            result = kind == 12 ? (double)strtof(clean, &end) : strtod(clean, &end);
+            found = end == clean + length;
+            free(clean);
+            if (!found) return host_fail(h, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "host decimal separator differs from the managed format");
+            parsed = isinf(result) ? EVERYDAY_NUMBER_OVERFLOW : EVERYDAY_NUMBER_OK;
+        } else {
+            const char *const names[] = {culture->infinity, culture->minus_infinity, culture->nan};
+            size_t i;
+            while (size && number_white_space(*text)) { ++text; --size; }
+            while (size && number_white_space(text[size - 1])) --size;
+            for (i = 0; i < 3 && parsed != EVERYDAY_NUMBER_OK; ++i) {
+                if (size != strlen(names[i]) || memcmp(text, names[i], size)) continue;
+                result = i == 2 ? NAN : i ? -INFINITY : INFINITY;
+                parsed = EVERYDAY_NUMBER_OK;
+            }
+        }
+    }
+    if (!attempt) {
+        if (parsed != EVERYDAY_NUMBER_OK) return everyday_number_error(vm, parsed, kind);
+        *out = everyday_float(result);
+        return XXEMUL_STATUS_OK;
+    }
+    status = xxemul_dotnet_vm_write_reference(vm, a[count - 1], everyday_float(parsed == EVERYDAY_NUMBER_OK ? result : 0));
+    *out = value(XXEMUL_DOTNET_VALUE_I4, parsed == EVERYDAY_NUMBER_OK);
+    return status;
 }
 
 static xxemul_status everyday_scalar_parse(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm,
@@ -1293,15 +1420,17 @@ static xxemul_status everyday_scalar_parse(xxemul_dotnet_bcl_host *h, xxemul_dot
     uint8_t kind = xxemul_dotnet_primitive_type(m->type_name);
     char signature[72];
     if (kind >= 4 && kind <= 11) return everyday_parse_integer(h, vm, m, a, count, kind, out);
+    if (kind == 12 || kind == 13) return everyday_parse_real(h, vm, m, a, count, kind, out);
     if ((kind != 2 && kind != 3 && kind != 12 && kind != 13) || m->has_this || strcmp(m->name, "Parse") ||
         (count != 1 && !(count == 2 && kind >= 12))) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     snprintf(signature, sizeof(signature), "(System.String%s)%s", count == 2 ? ",System.IFormatProvider" : "", m->type_name);
     if (strcmp(m->signature, signature)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     if (!a[0].bits)
         return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentNullException", "Value cannot be null.", kind < 4 ? "value" : "s");
-    if (count == 2 && !bcl_invariant_provider(h, vm, a[1])) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    return everyday_convert_text(h, vm, a[0], kind, out);
+    return everyday_convert_text(h, vm, a[0], count == 2 ? a[1] : object_value(0), kind, out);
 }
+
+static uint8_t everyday_number_kind(const xxemul_dotnet_vm *vm, const char *name);
 
 static xxemul_status everyday_convert(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm,
                                        const xxemul_dotnet_method_info *m, const xxemul_dotnet_value *a,
@@ -1332,8 +1461,6 @@ static xxemul_status everyday_convert(xxemul_dotnet_bcl_host *h, xxemul_dotnet_v
         return everyday_radix(vm, a, source, target, out);
     snprintf(expected, sizeof(expected), "(%s%s)%s", parameter, count == 2 ? ",System.IFormatProvider" : "", result_type);
     if (strcmp(expected, m->signature)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    if (count == 2 && !bcl_invariant_provider(h, vm, a[1]))
-        return host_fail(h, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "non-default format provider is unsupported: %s", m->selector);
     input = a[0];
     if (text_target) {
         char *text;
@@ -1345,10 +1472,13 @@ static xxemul_status everyday_convert(xxemul_dotnet_bcl_host *h, xxemul_dotnet_v
         }
         const char *type = object_source && input.bits ? xxemul_dotnet_vm_object_type(vm, (uint32_t)input.bits) : NULL;
         /* A provider reaches IConvertible and IFormattable objects. */
-        status = count == 2 && type && !strcmp(type, "System.DateTime") ?
-                     bcl_clock_format(h, vm, type, input, a[1], NULL, 0, &text, &size) :
-                 object_source ? stringify(h, vm, input, &text, &size) :
-                 primitive_string(h, vm, source, input, 0, NULL, 0, &text, &size);
+        if (count == 2 && type) status = format_item(h, vm, input, NULL, 0, a[1], &text, &size);
+        else if (object_source) status = stringify(h, vm, input, &text, &size);
+        else {
+            const number_culture *culture = NULL;
+            status = count == 2 ? number_provider(h, vm, a[1], &culture) : XXEMUL_STATUS_OK;
+            if (status == XXEMUL_STATUS_OK) status = primitive_string(h, vm, source, input, culture, NULL, 0, &text, &size);
+        }
         if (status != XXEMUL_STATUS_OK) return status;
         status = text_result(vm, text, size, out);
         host_free(h, text, size + 1);
@@ -1362,12 +1492,12 @@ static xxemul_status everyday_convert(xxemul_dotnet_bcl_host *h, xxemul_dotnet_v
         if (get_string(vm, input, NULL)) text_source = 1;
         else {
             const char *type = xxemul_dotnet_vm_object_type(vm, (uint32_t)input.bits);
-            source = type ? xxemul_dotnet_primitive_type(type) : 0;
+            source = type ? everyday_number_kind(vm, type) : 0;
             if (!source || source > 13 || xxemul_dotnet_vm_unbox(vm, (uint32_t)input.bits, &input) != XXEMUL_STATUS_OK)
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         }
     }
-    if (text_source) return everyday_convert_text(h, vm, input, target, out);
+    if (text_source) return everyday_convert_text(h, vm, input, count == 2 ? a[1] : object_value(0), target, out);
     if ((target == 3 && (source == 2 || source >= 12)) ||
         (source == 3 && (target == 2 || target >= 12))) return xxemul_dotnet_vm_raise_type(vm, "System.InvalidCastException");
     if (source < 12) magnitude = everyday_magnitude(source, vm, input.bits, &negative);
@@ -2189,6 +2319,16 @@ static xxemul_status everyday_string(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm
                  EVERYDAY_MATCH("Compare", "(System.String,System.String,System.StringComparison)System.Int32", 3, 0);
     }
     if (search && count >= 2 && count <= 5) return everyday_string_search(h, vm, m, a, count, out);
+    if (EVERYDAY_MATCH("CompareTo", "(System.String)System.Int32", 2, 1) || EVERYDAY_MATCH("CompareTo", "(System.Object)System.Int32", 2, 1)) {
+        xxemul_dotnet_method_info compare = *m;
+        if (!a[0].bits) return xxemul_dotnet_vm_raise_type(vm, "System.NullReferenceException");
+        if (a[1].bits && strcmp(xxemul_dotnet_vm_object_type(vm, (uint32_t)a[1].bits), "System.String"))
+            return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentException");
+        compare.name = "Compare";
+        compare.signature = "(System.String,System.String)System.Int32";
+        compare.has_this = 0;
+        return everyday_string_search(h, vm, &compare, a, count, out);
+    }
     split = EVERYDAY_MATCH("Split", "(System.Char[])System.String[]", 2, 1) ||
             EVERYDAY_MATCH("Split", "(System.Char[],System.Int32)System.String[]", 3, 1) ||
             EVERYDAY_MATCH("Split", "(System.Char[],System.StringSplitOptions)System.String[]", 3, 1) ||
@@ -2249,10 +2389,16 @@ static xxemul_status bcl_everyday_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_
     else if (!strcmp(m->type_name, "System.Convert")) status = everyday_convert(h, vm, m, a, count, out);
     else if (!strcmp(m->type_name, "System.Char")) status = everyday_char(h, vm, m, a, count, out);
     else if (!strcmp(m->type_name, "System.Enum")) status = everyday_enum_call(h, vm, m, a, count, out);
-    else if (!strcmp(m->type_name, "System.Globalization.CultureInfo")) status = everyday_culture(h, vm, m, a, count, out);
+    else if (!strcmp(m->type_name, "System.Globalization.CultureInfo")) {
+        status = everyday_culture(h, vm, m, a, count, out);
+        if (status == XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION && !h->diagnostic[0]) status = culture_call(h, vm, m, a, count, out);
+    } else if (!strcmp(m->type_name, "System.Globalization.NumberFormatInfo") || !strcmp(m->type_name, "System.Globalization.TextInfo"))
+        status = culture_call(h, vm, m, a, count, out);
+    else if (!strcmp(m->type_name, "System.TimeZoneInfo") || !strcmp(m->type_name, "System.TimeZone"))
+        status = time_zone_call(h, vm, m, a, count, out);
     else if (!strcmp(m->type_name, "System.Console")) status = everyday_console(h, vm, m, count, out);
     else if (!strcmp(m->type_name, "System.Double") || !strcmp(m->type_name, "System.Single"))
-        status = everyday_floating_classification(m, a, count, out);
+        status = !strcmp(m->name, "Parse") || !strcmp(m->name, "TryParse") ? everyday_scalar_parse(h, vm, m, a, count, out) : everyday_floating_classification(m, a, count, out);
     else if (!strcmp(m->type_name, "System.Environment")) {
         if (EVERYDAY_MATCH("get_ProcessorCount", "()System.Int32", 0, 0))
             *out = value(XXEMUL_DOTNET_VALUE_I4, 1);

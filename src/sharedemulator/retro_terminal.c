@@ -94,6 +94,33 @@ static int terminal_output_kind(FILE *stream)
 #endif
     return XXEMUL_OUTPUT_FILE;
 }
+
+/* Where a redirected standard stream is in its file. The context counts the
+ * moves of the input: the bytes read before one are out of date. */
+static int64_t terminal_file(void *context, int channel, xxemul_console_file_op op, int64_t offset)
+{
+    FILE *stream = channel == 0 ? stdin : channel == 1 ? stdout : stderr;
+    const int fd = TERMINAL_FD(stream);
+    if (fd < 0) return -1;
+    if (channel) fflush(stream);
+#ifdef _WIN32
+    if (GetFileType((HANDLE)_get_osfhandle(fd)) != FILE_TYPE_DISK) return -1;
+    if (op == XXEMUL_CONSOLE_FILE_SIZE) return _filelengthi64(fd);
+    if (op == XXEMUL_CONSOLE_FILE_RESIZE) return _chsize_s(fd, offset) ? -1 : offset;
+    const int64_t position = _lseeki64(fd, op == XXEMUL_CONSOLE_FILE_SEEK ? offset : 0,
+                                       op == XXEMUL_CONSOLE_FILE_SEEK ? SEEK_SET : SEEK_CUR);
+#else
+    struct stat status;
+    if (fstat(fd, &status) || !S_ISREG(status.st_mode)) return -1;
+    if (op == XXEMUL_CONSOLE_FILE_SIZE) return (int64_t)status.st_size;
+    if ((int64_t)(off_t)offset != offset) return -1;
+    if (op == XXEMUL_CONSOLE_FILE_RESIZE) return ftruncate(fd, (off_t)offset) ? -1 : offset;
+    const int64_t position = (int64_t)lseek(fd, op == XXEMUL_CONSOLE_FILE_SEEK ? (off_t)offset : 0,
+                                            op == XXEMUL_CONSOLE_FILE_SEEK ? SEEK_SET : SEEK_CUR);
+#endif
+    if (!channel && op == XXEMUL_CONSOLE_FILE_SEEK && position >= 0) ++*(unsigned *)context;
+    return position;
+}
 #endif
 
 /* Monotonic millisecond clock and sleep, used for DOSBox-style cycle pacing.
@@ -502,6 +529,9 @@ int retro_terminal_run(const retro_options *options)
 #endif
 #ifndef CX_NATIVE_OS2
     int previous_cr = 0;
+#ifdef CX_RETRO_GUEST_CPU
+    unsigned input_moves = 0;
+#endif
 #endif
     guest_result state = GUEST_RUNNING;
     retro_trace trace = {0};
@@ -588,6 +618,7 @@ int retro_terminal_run(const retro_options *options)
         if (xxemul_console_set_mode(guest_cpu(guest), input_mode) == XXEMUL_STATUS_OK && input_mode == XXEMUL_CONSOLE_FILE)
             terminal_input_size(guest_cpu(guest));
         (void)xxemul_console_set_output_redirected(guest_cpu(guest), terminal_output_kind(stdout), terminal_output_kind(stderr));
+        (void)xxemul_console_set_file_callback(guest_cpu(guest), terminal_file, &input_moves);
     }
     console_escapes = input.tty && guest_cpu(guest) && xxemul_console_signals(guest_cpu(guest));
 #ifdef _WIN32
@@ -687,6 +718,13 @@ int retro_terminal_run(const retro_options *options)
             pace_slice_start = retro_now_ms();
             pace_budget = options->cycles * pace_slice_ms;
         }
+#ifdef CX_RETRO_GUEST_CPU
+        if (input_moves) { /* the guest moved in its input file */
+            input_moves = 0;
+            pending = eof = previous_cr = 0;
+            ahead_count = 0;
+        }
+#endif
 #if defined(CX_NATIVE_WIN16) || defined(CX_RETRO_UNIVERSAL)
         if (state == GUEST_WAITING && eof && guest_answer_default(guest)) state = GUEST_RUNNING;
 #endif

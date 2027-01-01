@@ -270,6 +270,8 @@ static xxemul_status collection_box(xxemul_dotnet_vm *vm, const xxemul_dotnet_ty
     return status;
 }
 
+static xxemul_status guid_order(xxemul_dotnet_vm *vm, xxemul_dotnet_value left, xxemul_dotnet_value right, int32_t *order);
+
 static xxemul_status collection_struct_equal(xxemul_dotnet_vm *vm, const char *name, xxemul_dotnet_value left,
                                              xxemul_dotnet_value right, int *equal);
 
@@ -348,7 +350,10 @@ static xxemul_status collection_equal(xxemul_dotnet_vm *vm, const xxemul_dotnet_
             if (!primitive) return collection_struct_equal(vm, name, left, right, equal);
             *equal = !strcmp(name, xxemul_dotnet_vm_object_type(vm, (uint32_t)right.bits)) &&
                      primitive_compare(vm, primitive, l.bits, r.bits) == 0;
-        } else *equal = left.bits == right.bits;
+        } else {
+            const bcl_object *one = version_record(vm, left), *two = version_record(vm, right);
+            *equal = left.bits == right.bits || (one && two ? !version_compare(one, two) : culture_same(vm, left, right));
+        }
     }
     return XXEMUL_STATUS_OK;
 }
@@ -367,6 +372,12 @@ static xxemul_status collection_struct_equal(xxemul_dotnet_vm *vm, const char *n
         return XXEMUL_STATUS_OK;
     }
     if (!other || strcmp(name, other)) return XXEMUL_STATUS_OK;
+    if (!strcmp(name, "System.Guid")) {
+        int32_t order = 1;
+        xxemul_status status = guid_order(vm, left, right, &order);
+        *equal = !order;
+        return status;
+    }
     for (i = 0; i < program->type_def_count; ++i)
         if (!strcmp(program->types[i].name, name)) break;
     if (i == program->type_def_count || !program->types[i].is_value_type || program->types[i].is_generic)
@@ -443,9 +454,13 @@ static xxemul_status collection_hash(xxemul_dotnet_vm *vm, const xxemul_dotnet_t
         const xxemul_dotnet_class *enumeration = xxemul_dotnet_vm_enum_type(vm, (uint32_t)item.bits);
         if (for_table && !strcmp(name, "System.Decimal")) return bcl_decimal_table_hash(vm, item, hash);
         primitive = enumeration ? enumeration->enum_kind : xxemul_dotnet_primitive_type(name);
+        if (!primitive && !strcmp(name, "System.Guid")) return guid_hash(vm, item, hash);
         if (!primitive) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         *hash = primitive_hash(primitive, result.bits);
-    } else *hash = (uint32_t)item.bits;
+    } else {
+        const bcl_object *version = version_record(vm, item);
+        *hash = version ? version_hash(version) : (uint32_t)item.bits;
+    }
     return XXEMUL_STATUS_OK;
 }
 
@@ -929,8 +944,13 @@ static xxemul_status collection_compare(xxemul_dotnet_vm *vm, const xxemul_dotne
         *order = (int32_t)result.bits;
         return XXEMUL_STATUS_OK;
     }
+    if (!strcmp(type->name, "System.Guid")) return guid_order(vm, a, b, order);
     if (a.kind != XXEMUL_DOTNET_VALUE_OBJECT || b.kind != XXEMUL_DOTNET_VALUE_OBJECT)
         return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if (version_record(vm, a) && version_record(vm, b)) {
+        *order = version_compare(version_record(vm, a), version_record(vm, b));
+        return XXEMUL_STATUS_OK;
+    }
     return xxemul_dotnet_vm_compare_boxed(vm, (uint32_t)a.bits, (uint32_t)b.bits, order);
 }
 
@@ -2719,7 +2739,8 @@ static xxemul_status collection_readonly_call(xxemul_dotnet_bcl_host *h, xxemul_
         if (count == 2 && !strcmp(name, "get_Item")) {
             int64_t offset;
             if (!integer(a[1], &offset) || offset < 0 || (uint64_t)offset >= length)
-                return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentOutOfRangeException");
+                return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentOutOfRangeException",
+                    "Index was out of range. Must be non-negative and less than the size of the collection.", "index");
             return xxemul_dotnet_vm_array_get(vm, record->source, (size_t)offset, result);
         }
         if (count == 2 && (!strcmp(name, "Contains") || !strcmp(name, "IndexOf"))) {

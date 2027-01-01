@@ -74,9 +74,10 @@ static void win_state_clear_pointers(xxemul_windows *p)
     memset(p->seh_blocks, 0, sizeof(p->seh_blocks));
     p->stdin_ahead = NULL;
     p->stdin_ahead_capacity = 0u;
-    p->crt_stdout_large = NULL;
     for (i = 0u; i < WIN_MAX_CRT_FDS; ++i) {
         p->crt_file_state[i].scan_input = NULL;
+        p->crt_file_state[i].out = NULL;
+        p->crt_file_state[i].out_capacity = 0u;
         p->crt_file_state[i].scan_begin = p->crt_file_state[i].scan_end = p->crt_file_state[i].scan_capacity = 0u;
     }
     for (i = 0u; i < WIN_MAX_THREADS; ++i) {
@@ -238,10 +239,6 @@ static int win_state_unsupported_resource(const xxemul_windows *p, char *error, 
             xxemul_state_message(error, error_size, "Windows states cannot include pending formatted file input");
             return 1;
         }
-    }
-    if (p->crt_stdout_large && p->crt_stdout_used) {
-        xxemul_state_message(error, error_size, "Windows states cannot include a large pending stdout buffer");
-        return 1;
     }
     if (p->native_call_active) {
         xxemul_state_message(error, error_size, "A Windows state cannot be saved during a native API call");
@@ -696,7 +693,7 @@ static void win_state_release(xxemul_windows *p, int serialized)
     }
     free(p->clipboard_text);
     free(p->stdin_ahead);
-    free(p->crt_stdout_large);
+    for (i = 0u; i < WIN_MAX_CRT_FDS; ++i) free(p->crt_file_state[i].out);
     memset(p, 0, sizeof(*p));
 }
 
@@ -729,6 +726,8 @@ xxemul_status xxemul_windows_state_save(xxemul *emulator, xxemul_state_buffer *o
     for (i = 0u; i < p->registry.value_count; ++i) win_state_put_blob(out, p->registry.values[i].data, p->registry.values[i].size);
     win_state_put_blob(out, p->clipboard_text, p->clipboard_size);
     win_state_put_blob(out, p->stdin_ahead, p->stdin_ahead_size);
+    for (i = 0u; i < WIN_MAX_CRT_FDS; ++i)
+        if (p->crt_file_state[i].out_used) win_state_put_blob(out, p->crt_file_state[i].out, p->crt_file_state[i].out_used);
     for (i = 0u; i < WIN_MAX_HANDLES; ++i) {
         const win_handle *h = &p->handles[i];
         int64_t size = 0u, position = 0u;
@@ -1091,8 +1090,6 @@ static xxemul_status win_state_prepare_tree(xxemul *emulator, const uint8_t *dat
     memcpy(p, raw, sizeof(*p));
     if (!memchr(p->console_title, 0, sizeof(p->console_title)) ||
         win_le16(p->console_input_exe + sizeof(p->console_input_exe) - 2u) != 0u ||
-        p->crt_stdout_size > INT32_MAX || p->crt_stdout_used > (p->crt_stdout_size > sizeof(p->crt_stdout) ? 0u :
-                                p->crt_stdout_size ? p->crt_stdout_size : sizeof(p->crt_stdout)) ||
         p->crt_max_stdio < 3u || p->crt_max_stdio > WIN_MAX_CRT_FDS ||
         p->module_count > WIN_MAX_MODULES || p->registry.value_count > WIN_REG_VALUES || p->registry.key_count > WIN_REG_KEYS ||
         p->process_tree || p->native_call_active || p->apartment || p->error_info_count > 65536u || p->tree_owner > 1u || depth > 4u || p->process_depth != depth ||
@@ -1129,6 +1126,19 @@ static xxemul_status win_state_prepare_tree(xxemul *emulator, const uint8_t *dat
     p->stdin_ahead = (uint8_t *)win_state_get_blob(&cursor, p->stdin_ahead_size, NULL);
     p->stdin_ahead_capacity = p->stdin_ahead ? p->stdin_ahead_size : 0u;
     if (p->stdin_ahead_next > p->stdin_ahead_size) cursor.failed = 1;
+    uint32_t unwritten = 0u, aliases = 0u;
+    for (i = 0u; i < WIN_MAX_CRT_FDS; ++i) {
+        win_crt_file_state *file = &p->crt_file_state[i];
+        aliases += file->alias != 0u;
+        if (file->alias > WIN_MAX_CRT_FDS || (file->alias && p->crt_file_state[file->alias - 1u].alias)) cursor.failed = 1;
+        if (!file->out_used) continue;
+        int present = 0;
+        ++unwritten;
+        file->out = (uint8_t *)win_state_get_blob(&cursor, file->out_used, &present);
+        file->out_capacity = file->out_used;
+        if (!present) goto failed;
+    }
+    if (unwritten != p->crt_out_pending || aliases != p->crt_aliases) cursor.failed = 1;
 
     for (i = 0u; i < WIN_MAX_HANDLES; ++i) {
         win_handle *h = &p->handles[i];
@@ -1442,6 +1452,8 @@ static void win_state_rebind_children(xxemul_windows *process)
         xxemul *child = process->children[i].emulator;
         child->stream_output = win_child_output;
         child->stream_output_context = process;
+        child->console_file = process->emulator->console_file;
+        child->console_file_context = process->emulator->console_file_context;
         child->windows->emulator = child;
         child->windows->process_tree = process->process_tree;
         win_state_rebind_children(child->windows);

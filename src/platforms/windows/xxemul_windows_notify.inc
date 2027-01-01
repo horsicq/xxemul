@@ -236,7 +236,7 @@ static xxemul_status win_dll_continue(xxemul_windows *process, int returned, xxe
          * also returned. Those callbacks may still call DLL code. */
         for (i = 0u; i < process->module_count; ++i)
             if (process->modules[i].real && process->modules[i].live) win_dll_discard(process, i);
-        (void)win_crt_stdout_flush(process);
+        (void)win_crt_out_flush_all(process);
         win_runtime_abandon_process(process);
         process->process_terminated = 1u;
         process->exit_code = frame->exit_code;

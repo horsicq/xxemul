@@ -99,9 +99,7 @@ static xxemul_status win_crt_wide_character(xxemul_windows *process, uint64_t de
     } else if (locale && !win_crt_locale_utf8_id(locale)) {
         int substituted = 0;
         bytes[0] = win_cp1252_byte(unit, '?', &substituted);
-        if (substituted && !((unit >= 0x80u && unit < 0xa0u) || (unit >= 0x2e80u && unit < 0xfb00u) || unit == 0xfffdu))
-            return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION; /* Windows may have a similar letter for it. */
-        if (substituted) {
+        if (substituted && !win_cp1252_best_fit(unit, bytes)) {
             *result = failure;
             return win_store(process, destination, 1u, '?') ? win_crt_errno(process, 42u) : XXEMUL_STATUS_ADDRESS_FAULT;
         }

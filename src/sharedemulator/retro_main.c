@@ -712,11 +712,8 @@ static int start(int argc, const char *const *argv)
             if (!windows_version_parse(argv[index++], &options.guest.windows_version)) goto invalid;
             options.guest.windows_version_set = 1;
         } else if (strcmp(argument, "--windows-dep") == 0) {
-            const char *mode = argv[index++];
-            if (strcmp(mode, "auto") == 0) options.guest.windows_dep = XXEMUL_WINDOWS_DEP_AUTO;
-            else if (strcmp(mode, "off") == 0) options.guest.windows_dep = XXEMUL_WINDOWS_DEP_OFF;
-            else if (strcmp(mode, "on") == 0) options.guest.windows_dep = XXEMUL_WINDOWS_DEP_ON;
-            else goto invalid;
+            if (!windows_dep_parse(argv[index++], &options.guest.windows_dep)) goto invalid;
+            options.guest.windows_dep_set = 1;
         }
 #endif
 #if defined(CX_NATIVE_WIN16) || defined(CX_RETRO_UNIVERSAL)

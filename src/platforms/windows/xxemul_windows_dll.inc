@@ -141,7 +141,7 @@ static void win_dll_discard(xxemul_windows *process,size_t slot)
                 for(size_t i=0u;i<pages && first+i<process->memory_page_count;++i){
                     win_memory_page *m=&process->memory_pages[first+i];
                     m->allocation=process->emulator->region_address+((process->image_size+4095u)&~UINT64_C(4095));
-                    m->protect=m->initial_protect=0x40u;
+                    m->protect=m->initial_protect=4u;
                     m->copied=0u;
                     m->state=0x1000u;
                     m->type=0x20000u;

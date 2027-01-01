@@ -48,7 +48,7 @@ struct bcl_linq {
 
 /* Host recursion of nested sequences and enumerators, counted host-wide:
  * a guest sequence can hand out a native enumerator at every level. */
-enum { LINQ_NESTING = 192 };
+enum { LINQ_NESTING = 32768 };
 
 static const char linq_enumerable[] = "System.Collections.Generic.IEnumerable`1";
 static const char linq_ordered[] = "System.Linq.IOrderedEnumerable`1";
@@ -296,6 +296,19 @@ static xxemul_status linq_next(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, 
 static xxemul_status linq_enumeration(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, bcl_object *record,
                                       const xxemul_dotnet_method_info *m, xxemul_dotnet_value *result);
 
+/* One step of a nested enumerator, for xxemul_dotnet_vm_with_stack(). */
+typedef struct linq_step {
+    xxemul_dotnet_bcl_host *h;
+    xxemul_dotnet_vm *vm;
+    linq_cursor *cursor;
+    bcl_object *record;
+    const xxemul_dotnet_method_info *method;
+    xxemul_dotnet_value *item;
+    int *available;
+} linq_step;
+
+static xxemul_status linq_step_run(void *context);
+
 static xxemul_status linq_enumerator_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, linq_cursor *c,
                                           unsigned operation, xxemul_dotnet_value *item)
 {
@@ -312,7 +325,8 @@ static xxemul_status linq_enumerator_call(xxemul_dotnet_bcl_host *h, xxemul_dotn
         if (h->linq_depth >= LINQ_NESTING)
             return host_fail(h, XXEMUL_STATUS_LIMIT_REACHED, "LINQ enumerator nesting limit reached");
         ++h->linq_depth;
-        status = linq_enumeration(h, vm, record, &method, item);
+        linq_step step = {.h = h, .vm = vm, .record = record, .method = &method, .item = item};
+        status = xxemul_dotnet_vm_with_stack(vm, linq_step_run, &step);
         --h->linq_depth;
         return status;
     }
@@ -348,7 +362,7 @@ static xxemul_status linq_input(xxemul_dotnet_bcl_host *h, linq_cursor *c, linq_
                                 const xxemul_dotnet_type *element)
 {
     if (*input) return XXEMUL_STATUS_OK;
-    if (c->depth >= 64) return XXEMUL_STATUS_LIMIT_REACHED;
+    if (c->depth >= LINQ_NESTING) return XXEMUL_STATUS_LIMIT_REACHED;
     *input = host_alloc(h, sizeof(**input));
     if (!*input) return XXEMUL_STATUS_LIMIT_REACHED;
     (*input)->source = source;
@@ -611,9 +625,17 @@ static xxemul_status linq_next(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, 
     if (h->linq_depth >= LINQ_NESTING)
         return host_fail(h, XXEMUL_STATUS_LIMIT_REACHED, "LINQ enumerator nesting limit reached");
     ++h->linq_depth;
-    status = linq_next_checked(h, vm, c, item, available);
+    linq_step step = {.h = h, .vm = vm, .cursor = c, .item = item, .available = available};
+    status = xxemul_dotnet_vm_with_stack(vm, linq_step_run, &step);
     --h->linq_depth;
     return status;
+}
+
+static xxemul_status linq_step_run(void *context)
+{
+    const linq_step *step = (const linq_step *)context;
+    return step->cursor ? linq_next_checked(step->h, step->vm, step->cursor, step->item, step->available) :
+                          linq_enumeration(step->h, step->vm, step->record, step->method, step->item);
 }
 
 static xxemul_status linq_next_checked(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, linq_cursor *c,

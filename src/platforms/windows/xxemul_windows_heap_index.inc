@@ -89,18 +89,24 @@ static void win_heap_map_remove(win_heap_map *map, uint64_t key)
     map->entries[hole].key = 0u;
 }
 
-/* The reusable blocks form a treap ordered by capacity, then record number. */
-static int win_heap_before(const xxemul_windows *process, size_t node, uint64_t capacity, size_t index)
+/* Free executable blocks sort after all ordinary ones. */
+static uint64_t win_heap_key(const win_allocation *entry)
 {
-    const uint64_t own = win_allocation_at(process, node - 1u)->capacity;
-    return own < capacity || (own == capacity && node - 1u < index);
+    return entry->capacity | (uint64_t)entry->executable << 63;
+}
+
+/* The reusable blocks form a treap ordered by this key, then record number. */
+static int win_heap_before(const xxemul_windows *process, size_t node, uint64_t key, size_t index)
+{
+    const uint64_t own = win_heap_key(win_allocation_at(process, node - 1u));
+    return own < key || (own == key && node - 1u < index);
 }
 
 static void win_heap_split(const xxemul_windows *process, win_heap_node *nodes, size_t root,
-                           uint64_t capacity, size_t index, size_t *lower, size_t *upper)
+                           uint64_t key, size_t index, size_t *lower, size_t *upper)
 {
     while (root) {
-        if (win_heap_before(process, root, capacity, index)) {
+        if (win_heap_before(process, root, key, index)) {
             *lower = root;
             lower = &nodes[root - 1u].right;
             root = *lower;
@@ -115,22 +121,22 @@ static void win_heap_split(const xxemul_windows *process, win_heap_node *nodes, 
 
 static void win_heap_tree_insert(xxemul_windows *process, struct win_heap_index *heap, size_t index)
 {
-    const uint64_t capacity = win_allocation_at(process, index)->capacity;
+    const uint64_t key = win_heap_key(win_allocation_at(process, index));
     win_heap_node *node = &heap->nodes[index];
     size_t *link = &heap->root;
     node->priority = win_heap_mix(index);
     while (*link && heap->nodes[*link - 1u].priority >= node->priority)
-        link = win_heap_before(process, *link, capacity, index) ? &heap->nodes[*link - 1u].right : &heap->nodes[*link - 1u].left;
-    win_heap_split(process, heap->nodes, *link, capacity, index, &node->left, &node->right);
+        link = win_heap_before(process, *link, key, index) ? &heap->nodes[*link - 1u].right : &heap->nodes[*link - 1u].left;
+    win_heap_split(process, heap->nodes, *link, key, index, &node->left, &node->right);
     *link = index + 1u;
 }
 
 static void win_heap_tree_remove(xxemul_windows *process, struct win_heap_index *heap, size_t index)
 {
-    const uint64_t capacity = win_allocation_at(process, index)->capacity;
+    const uint64_t key = win_heap_key(win_allocation_at(process, index));
     size_t *link = &heap->root;
     while (*link && *link != index + 1u)
-        link = win_heap_before(process, *link, capacity, index) ? &heap->nodes[*link - 1u].right : &heap->nodes[*link - 1u].left;
+        link = win_heap_before(process, *link, key, index) ? &heap->nodes[*link - 1u].right : &heap->nodes[*link - 1u].left;
     if (!*link) return;
     size_t left = heap->nodes[index].left, right = heap->nodes[index].right;
     while (left && right) {
@@ -309,8 +315,10 @@ static int win_heap_coalesce(xxemul_windows *process, struct win_heap_index *hea
         if (entry->live || entry->virtual_memory || !entry->capacity || !entry->address) continue;
         for (;;) {
             size_t lower = index;
-            if (!win_heap_map_get(&heap->start, entry->address + entry->capacity, &other)) {
-                if (!win_heap_map_get(&heap->end, entry->address, &lower)) break;
+            if (!win_heap_map_get(&heap->start, entry->address + entry->capacity, &other) ||
+                win_allocation_at(process, other)->executable != entry->executable) {
+                if (!win_heap_map_get(&heap->end, entry->address, &lower) ||
+                    win_allocation_at(process, lower)->executable != entry->executable) break;
                 other = index;
             }
             win_allocation *low = win_allocation_at(process, lower), *high = win_allocation_at(process, other);
@@ -318,6 +326,7 @@ static int win_heap_coalesce(xxemul_windows *process, struct win_heap_index *hea
             win_heap_free_remove(process, heap, other);
             low->capacity += high->capacity;
             high->address = high->capacity = high->size = high->heap_owner = 0u;
+            high->executable = 0u;
             if (!win_heap_free_insert(process, heap, lower) || !win_heap_neutral_push(heap, other)) return 0;
             index = lower;
             entry = low;
@@ -326,35 +335,62 @@ static int win_heap_coalesce(xxemul_windows *process, struct win_heap_index *hea
     return 1;
 }
 
-static uint64_t win_heap_alloc(xxemul_windows *process, uint64_t size)
+static int win_heap_add_free(xxemul_windows *process, struct win_heap_index *heap, uint64_t address, uint64_t capacity, int executable)
+{
+    size_t slot = process->allocation_count;
+    win_allocation *entry;
+    if (!capacity) return 1;
+    if (heap->neutral_count) {
+        slot = heap->neutral[0];
+        entry = win_allocation_at(process, slot);
+        win_heap_neutral_pop(heap);
+    } else if (!(entry = win_allocation_append(process))) return 0;
+    *entry = (win_allocation){.address = address, .capacity = capacity, .executable = executable != 0};
+    return win_heap_free_insert(process, heap, slot) &&
+           win_heap_list_push(&heap->fresh, &heap->fresh_count, &heap->fresh_capacity, slot);
+}
+
+static int win_heap_executable_chunk(xxemul_windows *process, uint64_t rounded);
+
+static uint64_t win_heap_alloc_from(xxemul_windows *process, uint64_t size, int executable)
 {
     if (size == 0u) size = 1u;
     if (size > UINT64_MAX - 15u) return 0u;
     const uint64_t rounded = (size + 15u) & ~UINT64_C(15);
     struct win_heap_index *heap = win_heap_index_sync(process);
     if (!heap) return 0u;
+retry:;
     int neutral = heap->neutral_count != 0u;
     size_t slot = neutral ? heap->neutral[0] : 0u;
     for (unsigned attempt = 0u; attempt < 2u; ++attempt) {
         size_t node = heap->root, best = 0u;
         while (node) {
-            if (win_allocation_at(process, node - 1u)->capacity >= rounded) {
+            if (win_heap_key(win_allocation_at(process, node - 1u)) >= (rounded | (uint64_t)(executable != 0) << 63)) {
                 best = node;
                 node = heap->nodes[node - 1u].left;
             } else node = heap->nodes[node - 1u].right;
         }
-        if (best) {
+        if (best && win_allocation_at(process, best - 1u)->executable == (executable != 0)) {
             win_allocation *entry = win_allocation_at(process, best - 1u);
             win_heap_free_remove(process, heap, best - 1u);
             *entry = (win_allocation){.address = entry->address, .size = size, .capacity = entry->capacity,
-                                      .heap_owner = 0x400u, .live = 1u};
+                                      .heap_owner = 0x400u, .live = 1u, .executable = executable != 0};
             if (!win_heap_map_put(&heap->live, entry->address, best - 1u)) heap->valid = 0;
+            if (executable) { /* Its blocks come from larger pieces. */
+                const uint64_t rest = entry->capacity - rounded;
+                entry->capacity = rounded;
+                if (!win_heap_add_free(process, heap, entry->address + rounded, rest, 1)) heap->valid = 0;
+            }
             return entry->address;
         }
         if (attempt == 0u && !win_heap_coalesce(process, heap)) {
             heap->valid = 0;
             return 0u;
         }
+    }
+    if (executable) {
+        if (!win_heap_executable_chunk(process, rounded) || !(heap = win_heap_index_sync(process))) return 0u;
+        goto retry;
     }
     if (rounded > process->heap_limit - process->heap_cursor) return 0u;
     if (!neutral && heap->neutral_count) {
@@ -377,19 +413,48 @@ static uint64_t win_heap_alloc(xxemul_windows *process, uint64_t size)
     return entry->address;
 }
 
+static uint64_t win_heap_alloc(xxemul_windows *process, uint64_t size)
+{
+    return win_heap_alloc_from(process, size, 0);
+}
+
+/* Moves whole pages from the ordinary heap to the executable one. They stay
+ * there, as the free memory of an executable heap does on Windows. */
+static int win_heap_executable_chunk(xxemul_windows *process, uint64_t rounded)
+{
+    if (rounded > process->emulator->region_size) return 0;
+    const uint64_t need = (rounded + 4095u) & ~UINT64_C(4095);
+    uint64_t size = need < 0x10000u ? 0x10000u : need, address = win_heap_alloc(process, size + 4096u);
+    size_t index;
+    if (!address && size != need) address = win_heap_alloc(process, (size = need) + 4096u);
+    struct win_heap_index *heap = address ? win_heap_index_sync(process) : NULL;
+    if (!heap || !win_heap_map_get(&heap->live, address, &index)) return 0;
+    win_allocation *entry = win_allocation_at(process, index);
+    const uint64_t base = (address + 4095u) & ~UINT64_C(4095), end = address + entry->capacity;
+    win_heap_map_remove(&heap->live, address);
+    *entry = (win_allocation){0};
+    if (!win_heap_neutral_push(heap, index) || !win_heap_add_free(process, heap, address, base - address, 0) ||
+        !win_heap_add_free(process, heap, base, size, 1) || !win_heap_add_free(process, heap, base + size, end - base - size, 0)) {
+        heap->valid = 0;
+        return 0;
+    }
+    win_memory_heap_execute(process, base, size);
+    return 1;
+}
+
 /* Memory that the program itself asks for. Windows takes large heap blocks from
  * VirtualAlloc. Here that is the way out when the flat region has no room for a
  * block: it then lives outside region_data and starts zeroed. */
-static uint64_t win_program_heap_alloc(xxemul_windows *process, uint64_t size)
+static uint64_t win_program_heap_alloc(xxemul_windows *process, uint64_t size, int executable)
 {
     if (!size) size = 1u;
-    const uint64_t address = win_heap_alloc(process, size);
+    const uint64_t address = win_heap_alloc_from(process, size, executable);
     if (address || size > UINT64_MAX - 4095u || !win_heap_index_sync(process)) return address;
     if (size < WIN_HEAP_LARGE_BLOCK && process->sparse_count >= WIN_HEAP_SMALL_OUTSIDE) return 0u;
     win_allocation *entry = win_allocation_append(process);
     if (!entry) return 0u;
     const uint32_t error = process->last_error;
-    const uint64_t base = win_sparse_reserve(process, 0u, size, 4u, 1);
+    const uint64_t base = win_sparse_reserve(process, 0u, size, executable ? 0x40u : 4u, 1);
     process->last_error = error;
     if (!base) {
         win_heap_index_drop(process); /* The empty record is neutral. */
@@ -399,6 +464,12 @@ static uint64_t win_program_heap_alloc(xxemul_windows *process, uint64_t size)
                               .heap_owner = 0x400u, .live = 1u, .outside = 1u};
     win_heap_index_note(process, process->allocation_count - 1u);
     return base;
+}
+
+/* Made with HEAP_CREATE_ENABLE_EXECUTE. */
+static int win_heap_executable(const xxemul_windows *process, uint64_t owner)
+{
+    return owner != 0x400u && process->handles[owner - 0x100u].mapping_protect == 0x40u;
 }
 
 static win_allocation *win_find_allocation(xxemul_windows *process, uint64_t address)

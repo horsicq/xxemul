@@ -287,6 +287,8 @@ static const struct { uint16_t cp, last; char kind; } win_collate_classes[] = {
 typedef struct win_collate_weight {
     uint32_t primary;
     uint8_t accent, form, mark;
+    uint8_t digit, script; /* a digit: 1 + its value, and its accent before others follow */
+    uint8_t joined;        /* directly after another digit */
 } win_collate_weight;
 
 typedef struct win_collate_list {
@@ -303,7 +305,7 @@ static int win_collate_push(win_collate_list *list, uint32_t primary, unsigned a
         list->capacity = capacity;
         list->data = data;
     }
-    list->data[list->count++] = (win_collate_weight){primary, (uint8_t)accent, (uint8_t)form, (uint8_t)mark};
+    list->data[list->count++] = (win_collate_weight){primary, (uint8_t)accent, (uint8_t)form, (uint8_t)mark, 0u, 0u, 0u};
     return 1;
 }
 
@@ -385,12 +387,34 @@ static int win_collate_add(win_collate_list *list, uint32_t cp, unsigned form)
            (!win_collate_basic[i].second || win_collate_push(list, win_collate_basic[i].second, win_collate_basic[i].accent, form, 0u));
 }
 
+static void win_collate_mark_digit(win_collate_list *list, size_t at, int digit, int joined)
+{
+    if (list->count != at + 1u) return;
+    list->data[at].digit = (uint8_t)(digit + 1);
+    list->data[at].script = list->data[at].accent;
+    list->data[at].joined = (uint8_t)joined;
+}
+
+/* A decimal digit of a script that Windows counts with, or -1. */
+static int win_collate_digit(uint32_t cp)
+{
+    size_t i;
+    if (cp < 0x80u) return cp >= '0' && cp <= '9' ? (int)(cp - '0') : -1;
+    if ((cp & 0xfff0u) == 0x7c0u || (cp & 0xfff0u) == 0x19d0u || (cp & 0xffe0u) == 0x1a80u || (cp & 0xfff0u) == 0x1b50u ||
+        (cp & 0xfff0u) == 0xa9d0u || (cp & 0xfff0u) == 0xabf0u) return -1;
+    WIN_NLS_SEARCH(win_collate_classes, last, cp, i);
+    if (i == WIN_NLS_COUNT(win_collate_classes) || win_collate_classes[i].cp > cp || win_collate_classes[i].kind != 'D') return -1;
+    return (int)(cp - win_collate_classes[i].cp);
+}
+
 static int win_collate_weights(win_collate_list *list, const uint16_t *units, size_t count)
 {
     win_nls_scalars parts = {0};
     int ok = 1;
     for (size_t i = 0u; ok && i < count; ++i) {
         const uint32_t cp = units[i];
+        const size_t before = list->count;
+        const int digit = win_collate_digit(cp), joined = i && win_collate_digit(units[i - 1u]) >= 0;
         size_t basic;
         unsigned form = 2u;
         parts.count = 0u;
@@ -399,6 +423,7 @@ static int win_collate_weights(win_collate_list *list, const uint16_t *units, si
         if ((basic < WIN_NLS_COUNT(win_collate_basic) && win_collate_basic[basic].cp == lower) || (cp >= 0xac00u && cp < 0xd7a4u) ||
             cp == 0x2011u) {
             ok = win_collate_add(list, cp, form);
+            if (ok && digit >= 0) win_collate_mark_digit(list, before, digit, joined);
             continue;
         }
         ok = win_nls_decompose(&parts, cp, 0);
@@ -413,9 +438,33 @@ static int win_collate_weights(win_collate_list *list, const uint16_t *units, si
             }
         }
         for (size_t j = 0u; ok && j < parts.count; ++j) ok = win_collate_add(list, parts.data[j], form);
+        if (ok && digit >= 0) win_collate_mark_digit(list, before, digit, joined);
     }
     free(parts.data);
     return ok;
+}
+
+/* SORT_DIGITSASNUMBERS: the number of digits without the zeros in front, the
+ * digits, the number of these zeros. At most 19 digits of one script make a
+ * number. It gets the accent of its last digit, and *used is its digit count. */
+static size_t win_collate_number(win_collate_weight *digits, size_t count, size_t *used, uint8_t *key)
+{
+    size_t n = 0u, zeros = 0u, end = 1u;
+    while (end < count && end < 19u && digits[end].digit && digits[end].joined && digits[end].script == digits[0].script && digits[end].form == digits[0].form &&
+           digits[end - 1u].accent == digits[end - 1u].script) ++end;
+    while (zeros < end && digits[zeros].digit == 1u) ++zeros;
+    key[n++] = 0xdu;
+    key[n++] = 2u;
+    key[n++] = (uint8_t)(2u + end - zeros);
+    for (size_t i = zeros, half = (end - zeros) & 1u; i < end; ++i, half ^= 1u) {
+        const uint8_t value = (uint8_t)(digits[i].digit + 1u);
+        if (half && i == zeros) key[n++] = (uint8_t)(0x20u | value);
+        else if (half) key[n - 1u] |= value;
+        else key[n++] = (uint8_t)(value << 4u);
+    }
+    key[n++] = (uint8_t)(0xfeu - zeros);
+    *used = end;
+    return n;
 }
 
 /* The key of LCMapString: words, accents, forms, nothing, hyphens. Comparing
@@ -431,6 +480,16 @@ static uint8_t *win_collate_key(const uint16_t *units, size_t count, uint32_t fl
     }
     for (size_t i = 0u; i < list.count; ++i) {
         win_collate_weight *w = &list.data[i];
+        uint8_t bytes[16];
+        size_t length = 0u;
+        if (w->digit && flags & 8u) {
+            size_t used;
+            length = win_collate_number(w, list.count - i, &used, bytes);
+            w->accent = w[used - 1u].accent;
+            for (size_t j = 1u; j < used; ++j) w[j].form = 0u;
+            i += used - 1u;
+
+        } else w->digit = 0u;
         if (w->mark && flags & 0x1000u) { /* SORT_STRINGSORT */
             w->primary = 0x600u | w->mark;
             w->mark = 0u;
@@ -445,6 +504,11 @@ static uint8_t *win_collate_key(const uint16_t *units, size_t count, uint32_t fl
         if (flags & 0x20000u) w->form &= 0xfeu;  /* NORM_IGNOREWIDTH */
         if (flags & 0x10000u) w->form &= 0xdfu;  /* NORM_IGNOREKANATYPE */
         if (flags & 0x10u) w->form = 2u;         /* LINGUISTIC_IGNORECASE */
+        if (length) {
+            memcpy(key + n, bytes, length);
+            n += length;
+            continue;
+        }
         if (w->primary >> 16u) key[n++] = (uint8_t)(w->primary >> 16u);
         if (w->primary) {
             key[n++] = (uint8_t)(w->primary >> 8u);
@@ -468,7 +532,7 @@ static uint8_t *win_collate_key(const uint16_t *units, size_t count, uint32_t fl
         const win_collate_weight *w = &list.data[i];
         if (!w->form) continue;
         if (!w->mark) {
-            ++place;
+            place += w->digit ? 2u : 1u;
             continue;
         }
         key[n++] = (uint8_t)((0xffffu - place) >> 8u);

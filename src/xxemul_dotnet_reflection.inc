@@ -47,7 +47,7 @@ static xxemul_status reflection_activate(xxemul_dotnet_bcl_host *h, xxemul_dotne
             return reflection_construct(vm, definition->name, i, &receiver, 1, out);
         }
     }
-    if (definition->is_value_type) {
+    if (definition->is_value_type || definition->enum_kind) {
         xxemul_dotnet_type value_type = {.element_type = definition->enum_kind ? definition->enum_kind : 17,
                                         .name = definition->name, .supported = 1};
         uint32_t reference;
@@ -159,95 +159,14 @@ static xxemul_status reflection_wrap(xxemul_dotnet_vm *vm, xxemul_status status)
     return status;
 }
 
-/* Invoke methods declared in this assembly in the current VM. The caller
- * keeps the receiver and parameter array alive through the managed call. */
 static xxemul_status reflection_invoke(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, const char *owner, size_t index,
-                                      xxemul_dotnet_value receiver, xxemul_dotnet_value parameters, xxemul_dotnet_value *out)
-{
-    const xxemul_dotnet_method *method;
-    const xxemul_dotnet_signature *sig;
-    size_t i, n = 0, offset;
-    xxemul_dotnet_value *arguments = NULL, result = {0};
-    xxemul_dotnet_root *roots = NULL;
-    size_t rooted = 0;
-    xxemul_status status = xxemul_dotnet_vm_member_method(vm, owner, index, &method);
-    if (status != XXEMUL_STATUS_OK) return status;
-    sig = &method->signature;
-    offset = sig->has_this ? 1 : 0;
-    if (!sig->supported || sig->generic) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    if (offset && !reflection_target(vm, receiver, method->info.type_name))
-        return xxemul_dotnet_vm_raise_detail(vm, "System.Reflection.TargetException", receiver.bits ?
-            "Object does not match target type." : "Non-static method requires a target.", NULL);
-    if (parameters.bits && xxemul_dotnet_vm_array_length(vm, (uint32_t)parameters.bits, &n) != XXEMUL_STATUS_OK)
-        return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentException");
-    if (n != sig->parameter_count)
-        return xxemul_dotnet_vm_raise_detail(vm, "System.Reflection.TargetParameterCountException", "Parameter count mismatch.", NULL);
-    if (n + offset) {
-        arguments = host_alloc(h, (n + offset) * sizeof(*arguments));
-        if (!arguments) return XXEMUL_STATUS_LIMIT_REACHED;
-        if (offset) arguments[0] = receiver;
-    }
-    for (i = 0; i < n; ++i) {
-        const xxemul_dotnet_type *type = sig->parameters + i;
-        xxemul_dotnet_value item, *arg = arguments + offset + i;
-        uint8_t from = 0, to = 0;
-        status = xxemul_dotnet_vm_array_get(vm, (uint32_t)parameters.bits, i, &item);
-        if (status != XXEMUL_STATUS_OK) goto done;
-        if (type->element_type == 16) {
-            status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            goto done;
-        }
-        *arg = xxemul_dotnet_vm_default_value(vm, type);
-        if (!item.bits) continue;
-        if (collection_nullable(type)) {
-            /* A nonempty Nullable<T> boxes as T. Invoke accepts that
-             * exact box, without the widening used for ordinary T. */
-            const char *name = xxemul_dotnet_vm_object_type(vm, (uint32_t)item.bits);
-            xxemul_dotnet_value unboxed, present = value(XXEMUL_DOTNET_VALUE_I4, 1);
-            if (!name || strcmp(name, type->arguments->name)) {
-                status = reflection_argument_error(vm, name, type->name);
-                goto done;
-            }
-            if (!roots) {
-                roots = host_alloc(h, n * sizeof(*roots));
-                if (!roots) { status = XXEMUL_STATUS_LIMIT_REACHED; goto done; }
-            }
-            status = xxemul_dotnet_vm_unbox(vm, (uint32_t)item.bits, &unboxed);
-            if (status == XXEMUL_STATUS_OK)
-                status = xxemul_dotnet_vm_struct_field(vm, type, arg, type->arguments, 1, 1, &unboxed);
-            if (status != XXEMUL_STATUS_OK) goto done;
-            /* Later conversions may allocate before the call frame exists. */
-            xxemul_dotnet_vm_push_root(vm, roots + rooted++, *arg);
-            status = xxemul_dotnet_vm_struct_field(vm, type, arg, &collection_bool, 0, 1, &present);
-            if (status != XXEMUL_STATUS_OK) goto done;
-            continue;
-        }
-        if (!reflection_target(vm, item, type->name)) {
-            const char *name = xxemul_dotnet_vm_object_type(vm, (uint32_t)item.bits);
-            from = name ? everyday_number_kind(vm, name) : 0;
-            to = everyday_number_kind(vm, type->name);
-            if (!from || (from != to && !everyday_can_widen(from, to))) {
-                status = reflection_argument_error(vm, name, type->name);
-                goto done;
-            }
-        }
-        if (arg->kind == XXEMUL_DOTNET_VALUE_OBJECT) *arg = item;
-        else {
-            status = xxemul_dotnet_vm_unbox(vm, (uint32_t)item.bits, arg);
-            if (status != XXEMUL_STATUS_OK) goto done;
-            if (from != to) *arg = everyday_widen(vm, from, to, *arg);
-        }
-    }
-    ++h->statistics.reflected_invocations;
-    status = xxemul_dotnet_vm_invoke_member_of(vm, owner, index, arguments, n + offset, &result);
-    if (status == XXEMUL_STATUS_OK) status = reflection_box(vm, sig->return_type.name, result, out);
-    else status = reflection_wrap(vm, status);
-done:
-    while (rooted) xxemul_dotnet_vm_pop_root(vm, roots + --rooted);
-    if (roots) host_free(h, roots, n * sizeof(*roots));
-    if (arguments) host_free(h, arguments, (n + offset) * sizeof(*arguments));
-    return status;
-}
+                                      xxemul_dotnet_value receiver, xxemul_dotnet_value parameters, const xxemul_dotnet_value *last,
+                                      xxemul_dotnet_value *out);
+static xxemul_status reflection_method_text(xxemul_dotnet_vm *vm, const bcl_object *record, custom_output *out);
+static const char *reflection_closed(xxemul_dotnet_vm *vm, const char *pattern, const char *owner);
+struct reflection_filter;
+struct reflection_member;
+static xxemul_status reflection_filter_members(xxemul_dotnet_vm *vm, const struct reflection_filter *filter, struct reflection_member *members, size_t *count);
 
 /* Direct member lists occupy consecutive rows. With FieldPtr or MethodPtr
  * indirection we have to use the owner tokens on the definitions instead. */
@@ -262,6 +181,14 @@ static void reflection_range(const xxemul_dotnet_program *program, const xxemul_
         *end = (kind == BCL_FIELD ? type->field_end : type->method_end) - 1u;
     }
 }
+
+/* The argument types of GetMethod and the type of GetProperty. */
+typedef struct reflection_filter {
+    const char *const *types;
+    size_t count;
+    int has_types;
+    const char *result;
+} reflection_filter;
 
 typedef struct reflection_member {
     const char *name, *owner;
@@ -375,7 +302,7 @@ static int reflection_overridden(xxemul_dotnet_vm *vm, const char **owner, size_
 
 static size_t reflection_parameters(const reflection_member *member, const char **text)
 {
-    if (member->library) {
+    if (member->library && !member->signature) {
         *text = member->library->parameters;
         return strlen(*text);
     }
@@ -396,7 +323,7 @@ static int reflection_same_parameters(xxemul_dotnet_vm *vm, const reflection_mem
 
 static const char *reflection_result(const reflection_member *member)
 {
-    return member->library ? member->library->result : strrchr(member->signature, ')') + 1;
+    return member->library && !member->signature ? member->library->result : strrchr(member->signature, ')') + 1;
 }
 
 static int reflection_same_result(xxemul_dotnet_vm *vm, const reflection_member *left, const reflection_member *right)
@@ -578,13 +505,14 @@ static xxemul_status reflection_collect(xxemul_dotnet_bcl_host *h, xxemul_dotnet
 
 static xxemul_status reflection_members(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm,
                                         const char *reflected, const char *requested, unsigned flags,
-                                        bcl_kind kind, xxemul_dotnet_value *out)
+                                        bcl_kind kind, const reflection_filter *filter, int all, xxemul_dotnet_value *out)
 {
     const xxemul_dotnet_program *program = xxemul_dotnet_vm_get_program(vm);
     const char *class_name = kind == BCL_FIELD ? "System.Reflection.FieldInfo" :
                              kind == BCL_METHOD ? "System.Reflection.MethodInfo" : "System.Reflection.PropertyInfo";
     const xxemul_dotnet_class *type = reflection_class(vm, reflected);
     const library_type *library = NULL, *base;
+    const xxemul_dotnet_library_generic *generic = NULL;
     const char *owner = reflected;
     reflection_member *members;
     size_t capacity = 0, count = 0, depth, i;
@@ -605,11 +533,17 @@ static xxemul_status reflection_members(xxemul_dotnet_bcl_host *h, xxemul_dotnet
         if (status != XXEMUL_STATUS_OK) return status;
     }
     if (owner) {
-        library = library_find(owner);
+        /* The bases of the generic types in the table are not generic. */
+        generic = xxemul_dotnet_library_find_generic(owner);
+        if (generic && !(generic->flags & LIBRARY_MEMBERS)) generic = NULL;
+        if (generic) capacity += generic->member_count;
+        library = library_find(generic ? generic->parent ? generic->parent : "System.Object" : owner);
         /* An inherited private member stays out, but the class itself has it. */
         if (!library || !(library->flags & LIBRARY_MEMBERS) || (!depth && (flags & REF_NONPUBLIC)))
             return host_fail(h, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "the members of %s are unknown", owner);
         for (base = library; base; base = (flags & REF_DECLARED_ONLY) ? NULL : library_parent(base)) capacity += base->member_count;
+        owner = xxemul_dotnet_vm_keep_name(vm, owner);
+        if (!owner) return XXEMUL_STATUS_LIMIT_REACHED;
     }
     members = host_alloc(h, (capacity + 1) * sizeof(*members));
     if (!members) return XXEMUL_STATUS_LIMIT_REACHED;
@@ -620,6 +554,26 @@ static xxemul_status reflection_members(xxemul_dotnet_bcl_host *h, xxemul_dotnet
         inherited = 1;
     }
     if (status != XXEMUL_STATUS_OK) goto done;
+    if (generic) {
+        size_t first = count;
+        for (i = 0; i < generic->member_count; ++i) {
+            const library_member *item = library_members + generic->member_begin + i;
+            char pattern[1024];
+            reflection_member member = {.name = item->name, .owner = owner, .library = item, .index = generic->member_begin + i, .setter = SIZE_MAX,
+                                        .modifiers = item->flags & 0xfffu, .generic = (item->flags & LIBRARY_GENERIC) != 0};
+            if (item->kind != (kind == BCL_FIELD ? 'F' : kind == BCL_METHOD ? 'M' : 'P') ||
+                (inherited && !reflection_inherited(member.modifiers, flags, kind)) ||
+                !reflection_matches(flags, member.name, requested) || !reflection_visible(flags, member.modifiers)) continue;
+            snprintf(pattern, sizeof(pattern), "(%s)%s", item->parameters, item->result);
+            member.signature = reflection_closed(vm, pattern, owner);
+            member.type = reflection_closed(vm, item->result, owner);
+            if (member.signature == pattern) member.signature = xxemul_dotnet_vm_keep_name(vm, pattern);
+            if (!member.signature || !member.type) { status = XXEMUL_STATUS_LIMIT_REACHED; goto done; }
+            reflection_add(vm, members, first, &count, &member, kind, requested != NULL);
+        }
+        inherited = 1;
+    }
+    if (generic && ((flags & REF_DECLARED_ONLY) || !generic->parent)) library = NULL;
     for (base = library; base; base = (flags & REF_DECLARED_ONLY) ? NULL : library_parent(base)) {
         size_t first = count;
         for (i = 0; i < base->member_count; ++i) {
@@ -634,6 +588,11 @@ static xxemul_status reflection_members(xxemul_dotnet_bcl_host *h, xxemul_dotnet
         }
         inherited = 1;
     }
+    if (filter && status == XXEMUL_STATUS_OK) {
+        status = reflection_filter_members(vm, filter, members, &count);
+        if (status != XXEMUL_STATUS_OK) goto done;
+    }
+    if (all) requested = NULL;
     if (requested) {
         if (count > 1) {
             status = xxemul_dotnet_vm_raise_type(vm, "System.Reflection.AmbiguousMatchException");
@@ -652,7 +611,7 @@ static xxemul_status reflection_members(xxemul_dotnet_bcl_host *h, xxemul_dotnet
         /* The runtime keeps one object for each member, so programs compare the references. */
         for (record = h->objects; record; record = record->next)
             if (record->vm == vm && record->kind == record_kind && record->index == member->index && record->position == member->setter &&
-                record->name && record->reflected_type && record->declaring_type && record->module == module_for(h, program) &&
+                record->name && record->reflected_type && record->declaring_type && !record->bytes && record->module == module_for(h, program) &&
                 !strcmp(record->reflected_type, reflected) && !strcmp(record->declaring_type, member->owner)) break;
         if (record) {
             if (requested) *out = object_value(record->reference);
@@ -704,9 +663,43 @@ static xxemul_status reflection_property_call(xxemul_dotnet_bcl_host *h, xxemul_
     if (!strcmp(name, "GetValue") && (count == 2 || (count == 3 && !a[2].bits))) {
         if (property->index == SIZE_MAX)
             return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentException", "Property Get method was not found.", NULL);
-        return reflection_invoke(h, vm, property->declaring_type, property->index, a[1], object_value(0), out);
+        return reflection_invoke(h, vm, property->declaring_type, property->index, a[1], object_value(0), NULL, out);
     }
     return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+}
+
+/* The constants of the numbers: the compiler leaves no field access. */
+static int reflection_literal(xxemul_dotnet_vm *vm, const char *owner, const char *name, xxemul_dotnet_value *out)
+{
+    const xxemul_dotnet_class *enumeration = xxemul_dotnet_library_enum(owner);
+    uint8_t kind = xxemul_dotnet_primitive_type(owner);
+    int largest = !strcmp(name, "MaxValue");
+    unsigned width;
+    uint64_t sign;
+    size_t i;
+    if (enumeration) {
+        for (i = 0; i < enumeration->enum_member_count && strcmp(enumeration->enum_members[i].name, name); ++i) {}
+        if (i == enumeration->enum_member_count) return 0;
+        *out = everyday_integer(enumeration->enum_kind, enumeration->enum_members[i].bits);
+        return 1;
+    }
+    if (kind == 12 || kind == 13) {
+        double number = largest || !strcmp(name, "MinValue") ? kind == 12 ? 3.40282346638528859e+38 : 1.7976931348623157e+308 :
+                        !strcmp(name, "Epsilon") ? kind == 12 ? 1.40129846432481707e-45 : 4.9406564584124654e-324 :
+                        !strcmp(name, "PositiveInfinity") || !strcmp(name, "NegativeInfinity") ? HUGE_VAL : 0.0;
+        if (number == 0.0) return 0;
+        *out = everyday_float(!strncmp(name, "Min", 3) || !strncmp(name, "Neg", 3) ? -number : number);
+        return 1;
+    }
+    if (kind < 3 || kind > 11 || (!largest && strcmp(name, "MinValue"))) return 0;
+    if (kind == 3) {
+        *out = value(XXEMUL_DOTNET_VALUE_I4, largest ? 0xffff : 0);
+        return 1;
+    }
+    width = primitive_integer_width(kind, vm);
+    sign = UINT64_C(1) << (width - 1);
+    *out = everyday_integer(kind, primitive_integer_signed(kind) ? largest ? sign - 1 : sign : largest ? sign | (sign - 1) : 0);
+    return 1;
 }
 
 /* The value of a field or of a property of a library class. */
@@ -729,6 +722,7 @@ static xxemul_status reflection_library_value(xxemul_dotnet_bcl_host *h, xxemul_
     if (member->kind == 'F') {
         xxemul_dotnet_field_info field = {.type_name = owner, .name = member->name, .signature = member->result, .assembly_name = "mscorlib"};
         if (!is_static) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        if (reflection_literal(vm, owner, member->name, &result)) return reflection_box(vm, member->result, result, out);
         status = field_callback(h, vm, &field, 0, &result, &handled);
         if (status == XXEMUL_STATUS_OK && !handled) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         return status == XXEMUL_STATUS_OK ? reflection_box(vm, member->result, result, out) : status;
@@ -805,8 +799,12 @@ static xxemul_status bcl_member_text(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm
     char kind = library ? library->kind : record->kind == BCL_METHOD ? 'M' : record->kind == BCL_PROPERTY ? 'P' : 'F';
     if (library) {
         const char *at = library->parameters;
-        if ((library->flags & 0x1000) || strchr(library->result, '!') || strchr(at, '!')) goto generic;
-        reflection_type_text(&out, library->result);
+        const char *result = reflection_closed(vm, library->result, record->declaring_type);
+        at = reflection_closed(vm, at, record->declaring_type);
+        if (!at || !result) return XXEMUL_STATUS_LIMIT_REACHED;
+        if ((library->flags & 0x1000) || strchr(result, '!') || strchr(at, '!')) goto generic;
+        if (kind == 'C') kind = 'M';
+        reflection_type_text(&out, result);
         custom_append(&out, " ", 1);
         custom_append(&out, name, strlen(name));
         if (kind == 'M' || *at) custom_append(&out, kind == 'M' ? "(" : " [", kind == 'M' ? 1 : 2);
@@ -840,6 +838,10 @@ static xxemul_status bcl_member_text(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm
         const xxemul_dotnet_method *method;
         const xxemul_dotnet_signature *signature;
         int setter = kind == 'P' && record->index == SIZE_MAX;
+        if (kind == 'M' && program->methods[record->index].signature.generic) {
+            xxemul_status status = reflection_method_text(vm, record, &out);
+            return status == XXEMUL_STATUS_OK ? custom_finish(&out, text, size) : status;
+        }
         size_t index = setter ? record->position : record->index, count, i;
         const char *owner = record->declaring_type ? record->declaring_type : program->methods[index].info.type_name;
         xxemul_status status = xxemul_dotnet_vm_member_method(vm, owner, index, &method);
@@ -1009,19 +1011,57 @@ done:
     return status;
 }
 
+/* An object that has the field. */
+static xxemul_status reflection_field_target(xxemul_dotnet_vm *vm, const bcl_object *record, xxemul_dotnet_value target)
+{
+    char text[1024];
+    if (reflection_target(vm, target, record->declaring_type)) return XXEMUL_STATUS_OK;
+    if (!target.bits)
+        return xxemul_dotnet_vm_raise_detail(vm, "System.Reflection.TargetException", "Non-static field requires a target.", NULL);
+    snprintf(text, sizeof(text), "Field '%s' defined on type '%s' is not a field on the target object which is of type '%s'.",
+             record->name, record->declaring_type, xxemul_dotnet_vm_object_type(vm, (uint32_t)target.bits));
+    closed_type_brackets(text, strlen(text));
+    return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentException", text, NULL);
+}
+
 static xxemul_status reflection_lookup(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm,
                                       const char *type, const xxemul_dotnet_method_info *m,
                                       const xxemul_dotnet_value *a, size_t count, xxemul_dotnet_value *out)
 {
     const xxemul_dotnet_signature *sig = &((const xxemul_dotnet_method *)m)->signature;
     unsigned flags = REF_PUBLIC | REF_STATIC | REF_INSTANCE;
-    const char *selected = NULL;
+    const char *selected = NULL, *types[16];
+    reflection_filter filter = {.types = types};
+    size_t i;
     int single = !strcmp(m->name, "GetField") || !strcmp(m->name, "GetMethod") || !strcmp(m->name, "GetProperty");
     if (!single && strcmp(m->name, "GetFields") && strcmp(m->name, "GetMethods") && strcmp(m->name, "GetProperties"))
         return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    if (count == 2u + single && !strcmp(sig->parameters[single].name, "System.Reflection.BindingFlags"))
-        flags = (unsigned)a[count - 1].bits;
-    else if (count != 1u + single) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    for (i = 1u + single; i < count; ++i) {
+        const char *parameter = sig->parameters[i - 1].name;
+        if (!strcmp(parameter, "System.Reflection.BindingFlags")) flags = (unsigned)a[i].bits;
+        else if (!strcmp(parameter, "System.Type")) {
+            const bcl_object *result = lookup(h, vm, (uint32_t)a[i].bits);
+            if (!a[i].bits) continue;
+            if (!result || result->kind != BCL_TYPE || !result->name) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            filter.result = result->name;
+        } else if (!strcmp(parameter, "System.Type[]")) {
+            size_t j;
+            if (!a[i].bits) return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentNullException", "Value cannot be null.", "types");
+            if (xxemul_dotnet_vm_array_length(vm, (uint32_t)a[i].bits, &filter.count) != XXEMUL_STATUS_OK ||
+                filter.count > sizeof(types) / sizeof(*types)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            for (j = 0; j < filter.count; ++j) {
+                xxemul_dotnet_value item;
+                const bcl_object *argument;
+                xxemul_status status = xxemul_dotnet_vm_array_get(vm, (uint32_t)a[i].bits, j, &item);
+                if (status != XXEMUL_STATUS_OK) return status;
+                if (!item.bits) return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentNullException", "Value cannot be null.", "types");
+                argument = lookup(h, vm, (uint32_t)item.bits);
+                if (!argument || argument->kind != BCL_TYPE || !argument->name) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                types[j] = argument->name;
+            }
+            filter.has_types = 1;
+        } else if (a[i].bits) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION; /* A binder or modifiers. */
+    }
     if (single) {
         size_t length;
         if (strcmp(sig->parameters[0].name, "System.String")) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
@@ -1031,7 +1071,8 @@ static xxemul_status reflection_lookup(xxemul_dotnet_bcl_host *h, xxemul_dotnet_
         if (memchr(selected, 0, length)) { *out = object_value(0); return XXEMUL_STATUS_OK; }
     }
     return reflection_members(h, vm, type, selected, flags,
-                              m->name[3] == 'F' ? BCL_FIELD : m->name[3] == 'P' ? BCL_PROPERTY : BCL_METHOD, out);
+                              m->name[3] == 'F' ? BCL_FIELD : m->name[3] == 'P' ? BCL_PROPERTY : BCL_METHOD,
+                              filter.has_types || filter.result ? &filter : NULL, 0, out);
 }
 
 static xxemul_status bcl_reflection_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm,
@@ -1085,7 +1126,10 @@ static xxemul_status bcl_reflection_call(xxemul_dotnet_bcl_host *h, xxemul_dotne
         if (!strcmp(name, "get_ReflectedType"))
             return bcl_type_object(h, vm, record->reflected_type, out);
         if (!strcmp(name, "get_PropertyType") || !strcmp(name, "get_ReturnType") || !strcmp(name, "get_FieldType"))
-            return strchr(base->result, '!') ? XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION : bcl_type_object(h, vm, base->result, out);
+        {
+            const char *result = reflection_closed(vm, base->result, record->declaring_type);
+            return !result || strchr(result, '!') ? XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION : bcl_type_object(h, vm, result, out);
+        }
         if (base->kind == 'P' && (!strcmp(name, "get_CanRead") || !strcmp(name, "get_CanWrite"))) {
             *out = value(XXEMUL_DOTNET_VALUE_I4, (base->flags & (name[7] == 'R' ? LIBRARY_READABLE : LIBRARY_WRITABLE)) != 0);
             return XXEMUL_STATUS_OK;
@@ -1107,16 +1151,7 @@ static xxemul_status bcl_reflection_call(xxemul_dotnet_bcl_host *h, xxemul_dotne
             if (count == 2 && !strcmp(name, "GetValue")) {
                 xxemul_dotnet_value result = {0};
                 xxemul_status status;
-                if (!(field->flags & 0x10) && !reflection_target(vm, a[1], record->declaring_type))
-                {
-                    char text[1024];
-                    if (!a[1].bits)
-                        return xxemul_dotnet_vm_raise_detail(vm, "System.Reflection.TargetException", "Non-static field requires a target.", NULL);
-                    snprintf(text, sizeof(text), "Field '%s' defined on type '%s' is not a field on the target object which is of type '%s'.",
-                             field->name, record->declaring_type, xxemul_dotnet_vm_object_type(vm, (uint32_t)a[1].bits));
-                    closed_type_brackets(text, strlen(text));
-                    return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentException", text, NULL);
-                }
+                if (!(field->flags & 0x10) && (status = reflection_field_target(vm, record, a[1])) != XXEMUL_STATUS_OK) return status;
                 xxemul_dotnet_type type;
                 status = xxemul_dotnet_vm_member_type(vm, record->declaring_type, &field->type, &type);
                 if (status == XXEMUL_STATUS_OK)

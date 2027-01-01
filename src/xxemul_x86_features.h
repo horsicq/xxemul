@@ -41,7 +41,7 @@ static inline void xxemul_x86_avx_cpuid(xxemul_mode mode, uint32_t leaf, uint32_
 static inline unsigned xxemul_x86_windows_feature(xxemul_mode mode, unsigned feature)
 {
     switch (feature) {
-        case 2u: case 3u: case 6u: case 8u: case 9u: case 10u: case 11u: case 13u: case 36u: return 1u;
+        case 2u: case 3u: case 6u: case 8u: case 9u: case 10u: case 11u: case 12u: case 13u: case 36u: return 1u; /* 12: NX */
         case 14u: return mode == XXEMUL_MODE_X86_64 && USE_EXTRA_OPCODES; /* CMPXCHG16B */
         case 17u: case 37u: case 38u: case 39u: case 40u: return xxemul_x86_has_avx(mode);
         default: return 0u;

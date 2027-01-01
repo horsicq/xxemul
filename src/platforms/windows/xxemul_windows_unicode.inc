@@ -406,6 +406,26 @@ static uint32_t win_nls_read_utf16(xxemul_windows *p, uint64_t addr, int32_t cou
     return (uint32_t)len;
 }
 
+/* The same for a text in code page 1252. */
+static uint32_t win_nls_read_ansi(xxemul_windows *p, uint64_t address, int32_t count, uint16_t **out, int *terminated)
+{
+    size_t length = 0u;
+    uint64_t c;
+    *terminated = 0;
+    for (; length < (count < 0 ? WIN_MAX_IO / 2u : (size_t)count); ++length) {
+        if (!win_load(p, address + length, 1u, &c)) { p->last_error = 998u; return 0u; }
+        if (count < 0 && !c) { *terminated = 1; break; }
+    }
+    uint16_t *units = (uint16_t *)malloc((length + 1u) * sizeof(*units));
+    if (!units) { p->last_error = 8u; return 0u; }
+    for (size_t i = 0u; i < length; ++i) {
+        (void)win_load(p, address + i, 1u, &c);
+        units[i] = win_reg_ansi((uint8_t)c);
+    }
+    *out = units;
+    return (uint32_t)length;
+}
+
 static uint32_t win_nls_sortkey(xxemul_windows *p, uint32_t flags, uint64_t src, int32_t cch_src, uint64_t dst, int32_t cch_dst)
 {
     uint16_t *units = NULL;
@@ -432,32 +452,11 @@ static uint32_t win_nls_sortkey(xxemul_windows *p, uint32_t flags, uint64_t src,
 static uint32_t win_nls_compare(xxemul_windows *p, uint32_t flags, uint64_t s1, int32_t n1, uint64_t s2, int32_t n2, int is_wide)
 {
     if (!s1 || !s2) { p->last_error = 87u; return 0u; }
-    size_t cap1 = n1 > 0 ? (size_t)n1 : 64u, cap2 = n2 > 0 ? (size_t)n2 : 64u;
-    uint16_t *u1 = (uint16_t *)malloc(cap1 * sizeof(uint16_t));
-    uint16_t *u2 = (uint16_t *)malloc(cap2 * sizeof(uint16_t));
-    size_t l1 = 0u, l2 = 0u;
-    if (!u1 || !u2) { free(u1); free(u2); p->last_error = 8u; return 0u; }
-    for (int side = 0; side < 2; ++side) {
-        uint64_t addr = side == 0 ? s1 : s2;
-        int32_t cnt = side == 0 ? n1 : n2;
-        size_t limit = cnt >= 0 ? (size_t)cnt : (WIN_MAX_IO / 2u);
-        uint16_t **arr = side == 0 ? &u1 : &u2;
-        size_t *cap = side == 0 ? &cap1 : &cap2;
-        size_t *len = side == 0 ? &l1 : &l2;
-        uint8_t step = is_wide ? 2u : 1u;
-        for (size_t i = 0u; i < limit; ++i) {
-            uint64_t c = 0u;
-            if (!win_load(p, addr + i * step, step, &c)) { free(u1); free(u2); p->last_error = 998u; return 0u; }
-            if (cnt < 0 && c == 0u) break;
-            if (*len == *cap) {
-                *cap *= 2u;
-                uint16_t *nb = (uint16_t *)realloc(*arr, *cap * sizeof(uint16_t));
-                if (!nb) { free(u1); free(u2); p->last_error = 8u; return 0u; }
-                *arr = nb;
-            }
-            (*arr)[(*len)++] = (uint16_t)c;
-        }
-    }
+    uint16_t *u1 = NULL, *u2 = NULL;
+    int terminated;
+    const uint32_t l1 = is_wide ? win_nls_read_utf16(p, s1, n1, &u1, &terminated) : win_nls_read_ansi(p, s1, n1, &u1, &terminated);
+    const uint32_t l2 = !u1 ? 0u : is_wide ? win_nls_read_utf16(p, s2, n2, &u2, &terminated) : win_nls_read_ansi(p, s2, n2, &u2, &terminated);
+    if (!u1 || !u2) { free(u1); free(u2); return 0u; }
 
     size_t size1 = 0u, size2 = 0u;
     uint8_t *key1 = win_collate_key(u1, l1, flags, &size1), *key2 = win_collate_key(u2, l2, flags, &size2);

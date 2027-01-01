@@ -123,6 +123,7 @@ typedef struct guest_options {
     xxemul_windows_version windows_version;
     int windows_version_set; /* chosen on the command line, the default too */
     xxemul_windows_dep windows_dep;
+    int windows_dep_set; /* chosen on the command line, auto too */
     xxemul_windows_analysis_profile windows_analysis;
     int windows_analysis_configured;
 #endif

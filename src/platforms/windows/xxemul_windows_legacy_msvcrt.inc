@@ -40,6 +40,16 @@ static int win_crt_wide_startup(xxemul_windows *p)
     return win_store(p, p->crt_wenvp + index * width, width, 0u);
 }
 
+static uint32_t win_crt_free_fd(const xxemul_windows *p)
+{
+    uint32_t fd = 0u;
+    /* A closed standard descriptor is the first one that is free. */
+    while (fd < 3u && p->crt_fd_handles[fd] != UINT64_MAX) ++fd;
+    if (fd < 3u) return fd;
+    while (fd < WIN_MAX_CRT_FDS && p->crt_fd_handles[fd]) ++fd;
+    return fd;
+}
+
 static xxemul_status win_crt_dup_fd(xxemul_windows *p, const char *module, uint32_t fd, int specified,
                                       uint32_t dest, uint64_t *result)
 {
@@ -53,7 +63,7 @@ static xxemul_status win_crt_dup_fd(xxemul_windows *p, const char *module, uint3
         }
     } else {
         if (!source) return win_crt_errno(p, 9u);
-        for (dest = 3u; dest < WIN_MAX_CRT_FDS && p->crt_fd_handles[dest]; ++dest) {}
+        dest = win_crt_free_fd(p);
         if (dest == WIN_MAX_CRT_FDS) return win_crt_errno(p, 24u);
     }
     uint64_t handle = win_duplicate_handle(p, source, 1);
@@ -71,13 +81,6 @@ static xxemul_status win_crt_dup_fd(xxemul_windows *p, const char *module, uint3
     p->crt_file_state[dest].stream = stream;
     *result = specified ? 0u : dest;
     return XXEMUL_STATUS_OK;
-}
-
-static uint32_t win_crt_free_fd(const xxemul_windows *p)
-{
-    uint32_t fd = 3u;
-    while (fd < WIN_MAX_CRT_FDS && p->crt_fd_handles[fd]) ++fd;
-    return fd;
 }
 
 /* _open_osfhandle: the descriptor takes the handle over. Without _O_TEXT it is binary. */
@@ -128,10 +131,24 @@ static xxemul_status win_crt_fdopen(xxemul_windows *p, uint32_t fd, uint64_t mod
     if (!*first || !strchr("rwa", *first)) return win_crt_errno(p, 22u);
     /* An attached stream uses the existing descriptor and open file
        position. In particular, "w" here must not truncate the file. */
-    uint64_t stream = win_crt_iob(p, fd);
+    size_t slot = fd;
+    if (fd < 3u || p->crt_file_state[fd].stream) {
+        /* A second FILE of the descriptor has its own buffer. */
+        for (slot = WIN_MAX_CRT_FDS - 1u; slot >= p->crt_max_stdio && p->crt_fd_handles[slot]; --slot) {}
+        if (slot < p->crt_max_stdio) return win_crt_errno(p, 24u);
+    }
+    uint64_t stream = win_crt_iob(p, slot);
     uint8_t empty[20] = {0};
     if (!win_write(p, stream, empty, 2u * win_word_size(p->emulator) + 4u)) return XXEMUL_STATUS_ADDRESS_FAULT;
-    p->crt_file_state[fd].stream = 1u;
+    if (slot != fd) {
+        const size_t base = win_crt_descriptor(p, fd);
+        win_crt_fd_mode(p, slot, p->crt_file_state[base].binary ? WIN_CRT_O_BINARY : WIN_CRT_O_TEXT, p->crt_file_state[base].append);
+        p->crt_fd_handles[slot] = UINT64_MAX; /* in use; the handle comes from the descriptor */
+        p->crt_file_state[slot].alias = (uint16_t)(base + 1u);
+        ++p->crt_aliases;
+    }
+    win_crt_out_reset(p, slot);
+    p->crt_file_state[slot].stream = 1u;
     *result = stream;
     return XXEMUL_STATUS_OK;
 }

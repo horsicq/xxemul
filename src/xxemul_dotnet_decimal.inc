@@ -413,22 +413,23 @@ static void decimal_round(decimal_number *number, unsigned scale, int mode)
         (mode == 3 && number->negative && (digit || sticky))) decimal_words_add(&number->coefficient, &one);
 }
 
-static xxemul_status bcl_decimal_text(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, xxemul_dotnet_value input,
+static xxemul_status bcl_decimal_text(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, xxemul_dotnet_value input, const number_culture *culture,
                                       char **text, size_t *length)
 {
     decimal_number number;
     xxemul_status status = decimal_load(vm, input, &number);
-    char digits[29], buffer[32], *out = buffer;
+    char digits[29], buffer[80], *out = buffer;
     size_t count = 0, i;
     if (status != XXEMUL_STATUS_OK) return status;
-    if (number.negative && !decimal_words_zero(&number.coefficient)) *out++ = '-';
+    if (!culture) culture = number_current(h);
+    if (number.negative && !decimal_words_zero(&number.coefficient)) out = primitive_mark(out, culture->negative);
     do {
         digits[count++] = (char)('0' + decimal_words_divide10(&number.coefficient));
     } while (!decimal_words_zero(&number.coefficient));
     if (count <= number.scale) *out++ = '0';
     while (count > number.scale) *out++ = digits[--count];
     if (number.scale) {
-        *out++ = '.';
+        out = primitive_mark(out, culture->point);
         for (i = count; i < number.scale; ++i) *out++ = '0';
         while (count) *out++ = digits[--count];
     }
@@ -438,15 +439,16 @@ static xxemul_status bcl_decimal_text(xxemul_dotnet_bcl_host *h, xxemul_dotnet_v
 }
 
 static xxemul_status bcl_decimal_format(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, xxemul_dotnet_value input,
-                                        int current, const char *format, size_t length, char **text, size_t *size)
+                                        const number_culture *culture, const char *format, size_t length, char **text, size_t *size)
 {
     decimal_number number;
     primitive_digits digits = {{0}, 0, 0, 0};
-    char reversed[29], buffer[640], *out = buffer;
+    char reversed[29], buffer[8192], *out = buffer;
     int code, precision, i;
     xxemul_status status;
     if (!length || (length == 1 && (format[0] == 'G' || format[0] == 'g')))
-        return bcl_decimal_text(h, vm, input, text, size);
+        return bcl_decimal_text(h, vm, input, culture, text, size);
+    if (!culture) culture = number_current(h);
     status = decimal_load(vm, input, &number);
     if (status != XXEMUL_STATUS_OK) return status;
     while (!decimal_words_zero(&number.coefficient))
@@ -455,12 +457,12 @@ static xxemul_status bcl_decimal_format(xxemul_dotnet_bcl_host *h, xxemul_dotnet
     digits.scale = digits.count ? digits.count - (int)number.scale : 0;
     digits.negative = number.negative && digits.count != 0;
     code = primitive_format_code(format, length, &precision);
-    if (!code) return primitive_custom_format(h, format, length, digits, text, size);
+    if (!code) return primitive_custom_format(h, culture, format, length, digits, text, size);
     /* Unlike G, a precision drops the trailing zeros. G0 has 29 digits. */
     if (code == 'G' && precision <= 0) precision = 29;
     if (!strchr("CEFGNP", code))
         return xxemul_dotnet_vm_raise_detail(vm, "System.FormatException", "Format specifier was invalid.", NULL);
-    out = primitive_standard_digits(out, sizeof(buffer), &digits, code, format[0] >= 'a', precision, current);
+    out = primitive_standard_digits(out, sizeof(buffer), &digits, code, format[0] >= 'a', precision, culture);
     *size = (size_t)(out - buffer);
     *text = host_string(h, buffer, *size);
     return *text ? XXEMUL_STATUS_OK : XXEMUL_STATUS_LIMIT_REACHED;
@@ -552,6 +554,9 @@ static xxemul_status decimal_parse(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *
     size_t length = 0;
     int64_t styles = 111;
     const char *text;
+    char *normalized;
+    const number_culture *culture;
+    xxemul_status status;
     decimal_number number = {0};
     everyday_number_status parsed;
     if (try_parse) {
@@ -566,15 +571,22 @@ static xxemul_status decimal_parse(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *
         return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     if (strstr(sig, "System.Globalization.NumberStyles") && !integer(a[1], &styles)) return XXEMUL_STATUS_DECODE_ERROR;
     if (styles < 0 || styles > 511) return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentException");
-    if ((styles & (16 | 128 | 256)) || (strstr(sig, "System.IFormatProvider") && !bcl_invariant_provider(h, vm, a[count - 1])))
-        return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    status = number_provider(h, vm, strstr(sig, "System.IFormatProvider") ? a[count - 1] : object_value(0), &culture);
+    if (status != XXEMUL_STATUS_OK) return status;
     text = get_string(vm, a[0], &length);
     if (!text && !try_parse)
-        return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentNullException", "Value cannot be null.", "s");
-    parsed = decimal_parse_text(text, length, (unsigned)styles, &number);
+        return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentNullException", "Value cannot be null.", "String");
+    normalized = NULL;
+    if (text) {
+        int found = number_styled(culture, text, length, (unsigned)styles, 0, &normalized, &length);
+        if (found < 0) return XXEMUL_STATUS_LIMIT_REACHED;
+        if (!found) text = NULL;
+        styles = 36;
+    }
+    parsed = !text ? EVERYDAY_NUMBER_FORMAT : decimal_parse_text(normalized ? normalized : text, length, (unsigned)styles, &number);
+    free(normalized);
     if (try_parse) {
         xxemul_dotnet_value item;
-        xxemul_status status;
         if (parsed != EVERYDAY_NUMBER_OK) number = (decimal_number){0};
         status = decimal_result(vm, &number, &item);
         if (status != XXEMUL_STATUS_OK) return status;
@@ -711,7 +723,7 @@ static xxemul_status decimal_to_string(xxemul_dotnet_bcl_host *h, xxemul_dotnet_
 {
     char *text;
     const char *format = NULL;
-    int current = 1;
+    const number_culture *culture = NULL;
     size_t format_length = 0, length, i;
     xxemul_status status;
     for (i = 1; i < count; ++i) {
@@ -721,11 +733,10 @@ static xxemul_status decimal_to_string(xxemul_dotnet_bcl_host *h, xxemul_dotnet_
                 format = get_string(vm, a[i], &format_length);
                 if (!format) return XXEMUL_STATUS_DECODE_ERROR;
             }
-        } else if (strcmp(type, "System.IFormatProvider") || !bcl_invariant_provider(h, vm, a[i]))
-            return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-        else current = !a[i].bits;
+        } else if (strcmp(type, "System.IFormatProvider")) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        else if ((status = number_provider(h, vm, a[i], &culture)) != XXEMUL_STATUS_OK) return status;
     }
-    status = bcl_decimal_format(h, vm, a[0], current, format, format_length, &text, &length);
+    status = bcl_decimal_format(h, vm, a[0], culture, format, format_length, &text, &length);
     if (status != XXEMUL_STATUS_OK) return status;
     status = text_result(vm, text, length, result);
     host_free(h, text, length + 1);
@@ -754,6 +765,10 @@ static xxemul_status bcl_decimal_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_v
     if (count != signature->parameter_count + (size_t)m->has_this || !count) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     if (!m->has_this && (!strcmp(name, "Parse") || !strcmp(name, "TryParse"))) return decimal_parse(h, vm, m, a, count, result);
     if (!strcmp(name, ".ctor") && m->has_this) return decimal_constructor(vm, signature, a, count);
+    if (!strcmp(name, "ToString") && !m->has_this && count <= 2) {
+        const xxemul_dotnet_signature rest = {.parameters = signature->parameters + 1, .parameter_count = count - 1};
+        return decimal_to_string(h, vm, &rest, a, count, result);
+    }
     if (!strcmp(name, "ToString") && m->has_this) return decimal_to_string(h, vm, signature, a, count, result);
     if ((!strcmp(name, "op_Implicit") || !strcmp(name, "op_Explicit")) && count == 1 &&
         !strcmp(signature->return_type.name, decimal_type.name)) {

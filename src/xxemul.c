@@ -976,6 +976,14 @@ xxemul_status xxemul_console_set_output_redirected(xxemul *emulator, int out_red
     return XXEMUL_STATUS_OK;
 }
 
+xxemul_status xxemul_console_set_file_callback(xxemul *emulator, xxemul_console_file_callback callback, void *context)
+{
+    if (!emulator || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    emulator->console_file = callback;
+    emulator->console_file_context = context;
+    return XXEMUL_STATUS_OK;
+}
+
 int xxemul_console_program(const xxemul *emulator)
 {
     if (!emulator) return 0;
@@ -3079,6 +3087,8 @@ xxemul *xxemul_clone_machine(const xxemul *emulator)
     copy->output_context = emulator->output_context;
     copy->stream_output = emulator->stream_output;
     copy->stream_output_context = emulator->stream_output_context;
+    copy->console_file = emulator->console_file;
+    copy->console_file_context = emulator->console_file_context;
     copy->memory_hook = emulator->memory_hook;
     copy->memory_hook_context = emulator->memory_hook_context;
     copy->debug_traps = emulator->debug_traps;

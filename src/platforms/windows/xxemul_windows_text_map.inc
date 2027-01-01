@@ -185,7 +185,8 @@ static void win_map_title(win_nls_scalars *text, uint32_t flags, int turkish)
     }
 }
 
-static xxemul_status win_map_wide_string(xxemul_windows *p, const uint64_t *arg, int turkish, uint64_t *result)
+/* ansi: the texts are in code page 1252 */
+static xxemul_status win_map_string(xxemul_windows *p, const uint64_t *arg, int turkish, int ansi, uint64_t *result)
 {
     const uint32_t flags = (uint32_t)arg[1], action = flags & 0x07f00b00u;
     const int32_t capacity = (int32_t)arg[5];
@@ -203,7 +204,8 @@ static xxemul_status win_map_wide_string(xxemul_windows *p, const uint64_t *arg,
         p->last_error = 1004u; /* ERROR_INVALID_FLAGS */
         return XXEMUL_STATUS_OK;
     }
-    const uint32_t count = win_nls_read_utf16(p, arg[2], (int32_t)arg[3] < 0 ? -1 : (int32_t)arg[3], &units, &terminated);
+    const uint32_t count = ansi ? win_nls_read_ansi(p, arg[2], (int32_t)arg[3] < 0 ? -1 : (int32_t)arg[3], &units, &terminated)
+                                : win_nls_read_utf16(p, arg[2], (int32_t)arg[3] < 0 ? -1 : (int32_t)arg[3], &units, &terminated);
     if (!units) return XXEMUL_STATUS_OK;
     for (uint32_t i = 0u; ok && i < count; ++i) {
         uint16_t ch = units[i];
@@ -240,8 +242,15 @@ static xxemul_status win_map_wide_string(xxemul_windows *p, const uint64_t *arg,
     else if (capacity && (size_t)capacity < text.count) p->last_error = 122u;
     else {
         *result = text.count;
-        for (size_t i = 0u; capacity && i < text.count; ++i)
-            if (!win_store(p, arg[4] + i * 2u, 2u, text.data[i])) ok = 0;
+        for (size_t i = 0u; capacity && i < text.count; ++i) {
+            if (ansi) {
+                int substituted = 0;
+                uint8_t byte = win_cp1252_byte((uint16_t)text.data[i], '?', &substituted);
+                if (substituted) (void)win_cp1252_best_fit((uint16_t)text.data[i], &byte);
+                text.data[i] = byte;
+            }
+            if (!win_store(p, arg[4] + i * (ansi ? 1u : 2u), ansi ? 1u : 2u, text.data[i])) ok = 0;
+        }
     }
     free(text.data);
     return ok || p->last_error == 8u ? XXEMUL_STATUS_OK : XXEMUL_STATUS_ADDRESS_FAULT;

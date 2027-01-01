@@ -114,6 +114,27 @@ static int win_crt_locale_write_lconv(xxemul_windows *process, uint64_t block, u
     return win_write(process, block + 10u * width, mon_de ? de_money : mon_en ? us_money : c_money, sizeof(us_money));
 }
 
+/* Makes this the locale of the running thread, with its tables in guest memory. */
+static int win_crt_locale_apply(xxemul_windows *process, const uint8_t *cats)
+{
+    const uint64_t base = process->runtime_base;
+    if (!memcmp(cats, process->crt_locale_cats, sizeof(process->crt_locale_cats))) return 1;
+    if (cats[WIN_CRT_LC_CTYPE] != process->crt_locale_cats[WIN_CRT_LC_CTYPE]) {
+        uint8_t table[257u * 2u] = {0};
+        for (unsigned index = 0; index <= 255u; ++index) win_put16(table + (index + 1u) * 2u, win_crt_ctype_flags((int)index, cats[WIN_CRT_LC_CTYPE]));
+        if (!win_write(process, base + WIN_CRT_CTYPE_TABLE_OFFSET, table, sizeof(table))) return 0;
+    }
+    if ((cats[WIN_CRT_LC_NUMERIC] != process->crt_locale_cats[WIN_CRT_LC_NUMERIC] ||
+         cats[WIN_CRT_LC_MONETARY] != process->crt_locale_cats[WIN_CRT_LC_MONETARY]) &&
+        !win_crt_locale_write_lconv(process, base + WIN_CRT_LOCALE_OFFSET, cats[WIN_CRT_LC_NUMERIC], cats[WIN_CRT_LC_MONETARY]))
+        return 0;
+    process->crt_locale_mask = 0u;
+    for (unsigned i = 1u; i < WIN_CRT_LC_COUNT; ++i)
+        if (cats[i]) process->crt_locale_mask |= (uint8_t)(1u << i);
+    memcpy(process->crt_locale_cats, cats, sizeof(process->crt_locale_cats));
+    return 1;
+}
+
 static xxemul_status win_crt_setlocale(xxemul_windows *process, const uint64_t *args, uint64_t *result)
 {
     const uint32_t category = (uint32_t)args[0];
@@ -138,21 +159,8 @@ static xxemul_status win_crt_setlocale(xxemul_windows *process, const uint64_t *
         }
     }
 
-    uint8_t mask = 0u;
-    for (unsigned i = 1u; i < WIN_CRT_LC_COUNT; ++i) {
-        if (cats[i]) mask |= (uint8_t)(1u << i);
-    }
-
-    if (cats[WIN_CRT_LC_CTYPE] != process->crt_locale_cats[WIN_CRT_LC_CTYPE]) {
-        uint8_t table[257u * 2u] = {0};
-        for (unsigned index = 0; index <= 255u; ++index) win_put16(table + (index + 1u) * 2u, win_crt_ctype_flags((int)index, cats[WIN_CRT_LC_CTYPE]));
-        if (!win_write(process, base + WIN_CRT_CTYPE_TABLE_OFFSET, table, sizeof(table))) return XXEMUL_STATUS_ADDRESS_FAULT;
-    }
-    if (cats[WIN_CRT_LC_NUMERIC] != process->crt_locale_cats[WIN_CRT_LC_NUMERIC] ||
-        cats[WIN_CRT_LC_MONETARY] != process->crt_locale_cats[WIN_CRT_LC_MONETARY]) {
-        if (!win_crt_locale_write_lconv(process, block, cats[WIN_CRT_LC_NUMERIC], cats[WIN_CRT_LC_MONETARY]))
-            return XXEMUL_STATUS_ADDRESS_FAULT;
-    }
+    if (!win_crt_locale_apply(process, cats)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (!process->threads[process->thread_current].crt_own_locale) memcpy(process->crt_shared_locale, cats, sizeof(cats));
     int uniform = 1;
     for (unsigned i = 2u; i < WIN_CRT_LC_COUNT; ++i) {
         if (cats[i] != cats[1]) uniform = 0;
@@ -179,7 +187,5 @@ static xxemul_status win_crt_setlocale(xxemul_windows *process, const uint64_t *
             *result = block + 0x100u;
         }
     }
-    process->crt_locale_mask = mask;
-    memcpy(process->crt_locale_cats, cats, sizeof(cats));
     return XXEMUL_STATUS_OK;
 }

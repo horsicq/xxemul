@@ -162,6 +162,7 @@ static xxemul_status win_crt_popen(xxemul_windows *process, const char *module, 
     }
     process->crt_fd_handles[fd] = ends[1u - theirs];
     win_crt_fd_mode(process, fd, *at == 'b' ? WIN_CRT_O_BINARY : *at == 't' ? WIN_CRT_O_TEXT : 0u, 0);
+    win_crt_out_reset(process, fd);
     process->crt_file_state[fd].stream = 1u;
     process->crt_file_state[fd].command = child;
     const uint8_t empty[20] = {0};
@@ -179,6 +180,6 @@ static xxemul_status win_crt_pclose(xxemul_windows *process, const char *module,
     if (fd >= WIN_MAX_CRT_FDS || !process->crt_file_state[fd].command) return win_crt_errno(process, 9u);
     const uint64_t child = process->crt_file_state[fd].command;
     process->crt_file_state[fd].command = 0u;
-    (void)win_crt_close_fd(process, fd);
+    (void)win_crt_close_stream(process, fd);
     return win_crt_command_wait(process, child);
 }

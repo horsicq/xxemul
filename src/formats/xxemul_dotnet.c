@@ -568,12 +568,6 @@ static const char *dn_primitive_name(uint8_t kind)
  * Do not turn arbitrary value types into executable scalar signatures. */
 static uint8_t dn_framework_scalar(dn_loader *loader, uint32_t token, const char *name)
 {
-    static const char *const enums[] = {"System.IO.SeekOrigin",    "System.IO.Compression.CompressionMode",
-                                        "System.StringComparison", "System.Reflection.BindingFlags",
-                                        "System.MidpointRounding", "System.StringSplitOptions",
-                                        "System.TypeCode", "System.DateTimeKind", "System.DayOfWeek", "System.Globalization.NumberStyles",
-                                        "System.Globalization.UnicodeCategory", "System.Text.NormalizationForm",
-                                        "System.Text.RegularExpressions.RegexOptions"};
     static const char *const handles[] = {"System.RuntimeTypeHandle", "System.RuntimeFieldHandle", "System.RuntimeMethodHandle"};
     xxemul_dotnet_program *program = loader->program;
     uint32_t scope = token;
@@ -598,13 +592,15 @@ static uint8_t dn_framework_scalar(dn_loader *loader, uint32_t token, const char
     if (!strcmp(assembly, "Microsoft.CSharp") &&
         (!strcmp(name, "Microsoft.CSharp.RuntimeBinder.CSharpArgumentInfoFlags") ||
          !strcmp(name, "Microsoft.CSharp.RuntimeBinder.CSharpBinderFlags"))) return 8;
-    if (!strcmp(assembly, "System.Core") && !strcmp(name, "System.Linq.Expressions.ExpressionType")) return 8;
+    /* The facades of other framework versions name the same enumerations. */
+    if (!strncmp(assembly, "System", 6) || !strcmp(assembly, "mscorlib") || !strcmp(assembly, "netstandard")) {
+        const xxemul_dotnet_class *enumeration = xxemul_dotnet_library_enum(name);
+        if (enumeration) return enumeration->enum_kind;
+    }
     trusted = !strcmp(assembly, "mscorlib") || !strcmp(assembly, "System") || !strcmp(assembly, "System.Private.CoreLib") || !strcmp(assembly, "System.Runtime") ||
               !strcmp(assembly, "netstandard") || !strcmp(assembly, "System.IO") || !strcmp(assembly, "System.IO.Compression") ||
               !strcmp(assembly, "System.Reflection") || !strcmp(assembly, "System.Text.RegularExpressions");
     if (!trusted) return 0;
-    for (i = 0; i < sizeof(enums) / sizeof(enums[0]); ++i)
-        if (!strcmp(name, enums[i])) return 8;
     for (i = 0; i < sizeof(handles) / sizeof(handles[0]); ++i)
         if (!strcmp(name, handles[i])) return 24;
     if (xxemul_dotnet_is_core_assembly(assembly) && xxemul_dotnet_framework_struct(name)) return 17;
@@ -1440,7 +1436,16 @@ static int dn_load_assembly_metadata(dn_loader *loader)
         uint8_t scalar = dn_framework_scalar(loader, type->token, type->name);
         /* TypeRef operands such as box and constrained. have no signature
          * byte from which to recover the enum's underlying type. */
-        if (scalar == 8) type->enum_kind = scalar;
+        if (scalar >= 4 && scalar <= 11) {
+            const xxemul_dotnet_class *enumeration = xxemul_dotnet_library_enum(type->name);
+            type->enum_kind = scalar;
+            if (enumeration) {
+                /* These belong to the table of the library. */
+                type->enum_flags = enumeration->enum_flags;
+                type->enum_members = enumeration->enum_members;
+                type->enum_member_count = enumeration->enum_member_count;
+            }
+        }
         if (scalar == 17) type->is_value_type = 1;
     }
     for (i = 0; i < program->field_count; ++i) program->fields[i].info.assembly_name = program->assembly_name;
@@ -1521,12 +1526,35 @@ static xxemul_dotnet_method *dn_param_method(dn_loader *loader, uint32_t rid)
     return low ? loader->program->methods + low - 1 : NULL;
 }
 
+static int dn_load_parameters(dn_loader *loader)
+{
+    const xx_dotnet_inspect_cli *cli = loader->cli;
+    xxemul_dotnet_program *program = loader->program;
+    uint32_t rid, rows = cli->pRows[7] ? 0 : cli->pRows[8];
+    if (!rows) return 1;
+    if (!dn_work(loader, (size_t)rows * sizeof(*program->parameters))) return 0;
+    program->parameters = calloc(rows, sizeof(*program->parameters));
+    if (!program->parameters) return dn_fail(loader, XXEMUL_STATUS_OUT_OF_MEMORY);
+    program->parameter_count = rows;
+    for (rid = 1; rid <= rows; ++rid) {
+        const uint8_t *row = dn_row(loader, 8, rid);
+        xxemul_dotnet_parameter *parameter = program->parameters + rid - 1;
+        if (!row) return 0;
+        parameter->flags = xxemul_dotnet_u16(row);
+        parameter->sequence = xxemul_dotnet_u16(row + 2);
+        row += 4;
+        if (!(parameter->name = dn_heap_string(loader, dn_index(&row, cli->nStringIndexSize)))) return 0;
+    }
+    return 1;
+}
+
 static int dn_load_enum_names(dn_loader *loader)
 {
     const xx_dotnet_inspect_cli *cli = loader->cli;
     xxemul_dotnet_program *program = loader->program;
     size_t i;
     uint32_t rid;
+    if (!dn_load_parameters(loader)) return 0;
     for (rid = 1; rid <= cli->pRows[11]; ++rid) {
         const uint8_t *row = dn_row(loader, 11, rid), *blob;
         uint32_t parent;
@@ -1540,6 +1568,12 @@ static int dn_load_enum_names(dn_loader *loader)
         kind = xxemul_dotnet_u16(row);
         row += 2;
         if (!dn_coded_token(loader, 3, dn_index(&row, (int)dn_coded_width(cli, 3)), &parent)) return 0;
+        if ((parent >> 24) == 8 && (parent & 0xffffff) && (parent & 0xffffff) <= program->parameter_count) {
+            xxemul_dotnet_parameter *parameter = program->parameters + (parent & 0xffffff) - 1;
+            cursor = row;
+            if (!dn_blob(loader, dn_index(&cursor, cli->nBlobIndexSize), &parameter->constant_data, &parameter->constant_size)) return 0;
+            parameter->constant = (uint8_t)kind;
+        }
         if ((parent >> 24) != 4) continue;
         field = &program->fields[(parent & 0xffffff) - 1];
         type = &program->types[(field->owner_token & 0xffffff) - 1];
@@ -1562,6 +1596,7 @@ static int dn_load_enum_names(dn_loader *loader)
         }
         member = &type->enum_members[type->enum_member_count++];
         member->field_rid = parent & 0xffffff;
+        member->name = field->name;
         member->bits = 0;
         for (byte_index = 0; byte_index < width; ++byte_index) member->bits |= (uint64_t)blob[byte_index] << (8 * byte_index);
     }
@@ -2032,6 +2067,7 @@ static int dn_load_generic_params(dn_loader *loader)
     if (cli->pRows[42]) {
         program->generic_params = calloc(cli->pRows[42], sizeof(*program->generic_params));
         if (!program->generic_params) return dn_fail(loader, XXEMUL_STATUS_OUT_OF_MEMORY);
+        program->generic_param_count = cli->pRows[42];
     }
     if (cli->pRows[44]) {
         program->generic_constraints = calloc(cli->pRows[44], sizeof(*program->generic_constraints));
@@ -2052,6 +2088,7 @@ static int dn_load_generic_params(dn_loader *loader)
         else first = &program->methods[(owner & 0x00ffffff) - 1].first_generic_param;
         param->next = *first;
         *first = rid;
+        if (!(param->name = dn_heap_string(loader, dn_index(&row, cli->nStringIndexSize)))) return 0;
     }
     for (i = 0; i < program->type_def_count; ++i)
         if (program->types[i].is_generic && !dn_check_generic_numbers(loader, program->types[i].first_generic_param, program->types[i].is_generic))
@@ -2390,7 +2427,7 @@ void xxemul_dotnet_destroy(xxemul_dotnet_program *program)
     if (program->types)
         for (i = 0; i < program->type_count; ++i) {
             if (i < program->type_def_count + program->type_ref_count) free(program->types[i].name);
-            free(program->types[i].enum_members);
+            if (i < program->type_def_count) free(program->types[i].enum_members);
         }
     if (program->fields)
         for (i = 0; i < program->field_count; ++i) {
@@ -2424,6 +2461,10 @@ void xxemul_dotnet_destroy(xxemul_dotnet_program *program)
     if (program->type_specs)
         for (i = 0; i < program->type_spec_count; ++i) dn_type_free(program->type_specs + i);
     free(program->method_specs);
+    for (i = 0; i < program->parameter_count; ++i) free(program->parameters[i].name);
+    free(program->parameters);
+    if (program->generic_params)
+        for (i = 0; i < program->generic_param_count; ++i) free(program->generic_params[i].name);
     free(program->generic_params);
     free(program->generic_constraints);
     free(program->type_specs);

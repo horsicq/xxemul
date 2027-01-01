@@ -17,7 +17,6 @@ static uint8_t win_import_argument_count(const char *name)
         {"SetSecurityDescriptorOwner", 3u}, /* advapi32.dll */
         {"SetSecurityDescriptorGroup", 3u}, /* advapi32.dll */
         {"CoInitializeSecurity", 9u}, /* ole32.dll */
-        {"SetProcessDEPPolicy", 1u}, /* kernel32.dll */
         {"SetSearchPathMode", 1u}, /* kernel32.dll */
         {"DisableProcessWindowsGhosting", 0u}, /* user32.dll */
         {"CreateMutexA", 3u}, /* kernel32.dll */

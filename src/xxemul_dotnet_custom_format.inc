@@ -70,14 +70,14 @@ typedef struct numeric_section {
     int whole, required_whole, fraction, required_fraction, scale, commas, group, scientific;
 } numeric_section;
 
-static void numeric_whole_digit(custom_output *out, const primitive_digits *number, int place, int group)
+static void numeric_whole_digit(custom_output *out, const primitive_digits *number, int place, int group, const number_culture *culture)
 {
     char digit = primitive_digit(number, number->scale - place);
     custom_append(out, &digit, 1);
-    if (group && place > 1 && (place - 1) % 3 == 0) custom_append(out, ",", 1);
+    if (group && place > 1 && number_boundary(&culture->sizes, place - 1)) custom_append(out, culture->group, strlen(culture->group));
 }
 
-static xxemul_status primitive_custom_format(xxemul_dotnet_bcl_host *h, const char *format, size_t length,
+static xxemul_status primitive_custom_format(xxemul_dotnet_bcl_host *h, const number_culture *culture, const char *format, size_t length,
                                             primitive_digits number, char **text, size_t *size)
 {
     numeric_section sections[3] = {{0}}, *section = sections;
@@ -117,7 +117,7 @@ static xxemul_status primitive_custom_format(xxemul_dotnet_bcl_host *h, const ch
     primitive_round_digits(&number, (section->scientific ? section->whole : number.scale) + section->fraction);
     /* Rounding to zero can select a different section from the original sign. */
     if (!number.count) section = sections[2].end > sections[2].begin ? sections + 2 : sections;
-    if (section == sections && number.negative) custom_append(&out, "-", 1);
+    if (section == sections && number.negative) custom_append(&out, culture->negative, strlen(culture->negative));
     if (number.count && section->scientific) {
         exponent = number.scale - section->whole;
         number.scale = section->whole;
@@ -135,7 +135,7 @@ static xxemul_status primitive_custom_format(xxemul_dotnet_bcl_host *h, const ch
         if (first && (c == '#' || c == '0' || c == '.')) {
             int extra;
             for (extra = number.scale; extra > place && out.status == XXEMUL_STATUS_OK; --extra)
-                numeric_whole_digit(&out, &number, extra, section->group);
+                numeric_whole_digit(&out, &number, extra, section->group, culture);
             first = 0;
         }
         if (c == '0' || c == '#') {
@@ -145,20 +145,22 @@ static xxemul_status primitive_custom_format(xxemul_dotnet_bcl_host *h, const ch
                     custom_append(&out, &digit, 1);
                 }
             } else if (place <= number.scale || place <= section->required_whole)
-                numeric_whole_digit(&out, &number, place, section->group);
+                numeric_whole_digit(&out, &number, place, section->group, culture);
             --place;
         } else if (c == '.') {
-            if (!point && fraction) custom_append(&out, ".", 1);
+            if (!point && fraction) custom_append(&out, culture->point, strlen(culture->point));
             point = 1;
         } else if (c == NUMERIC_EXPONENT) {
-            char power[24];
+            char power[48];
             int width = (int)bytes - 1 - (literal[1] == '+' || literal[1] == '-');
             int written = snprintf(power, sizeof(power), "%c%s%0*d", literal[0],
-                                   exponent < 0 ? "-" : literal[1] == '+' ? "+" : "",
+                                   exponent < 0 ? culture->negative : literal[1] == '+' ? culture->positive : "",
                                    width > 10 ? 10 : width, abs(exponent));
             if (written < 0 || (size_t)written >= sizeof(power)) out.status = XXEMUL_STATUS_DECODE_ERROR;
             else custom_append(&out, power, (size_t)written);
-        } else if (c != ',') custom_append(&out, literal, bytes);
+        } else if (c == '%') custom_append(&out, culture->percent, strlen(culture->percent));
+        else if (c == NUMERIC_PER_MILLE) custom_append(&out, culture->per_mille, strlen(culture->per_mille));
+        else if (c != ',') custom_append(&out, literal, bytes);
     }
     return custom_finish(&out, text, size);
 }

@@ -9,9 +9,9 @@ enum { DYNAMIC_ARGUMENT, DYNAMIC_ADD, DYNAMIC_LEFT_SHIFT, DYNAMIC_RIGHT_SHIFT,
        DYNAMIC_EQUAL, DYNAMIC_NOT_EQUAL, DYNAMIC_LESS, DYNAMIC_GREATER, DYNAMIC_LESS_EQUAL, DYNAMIC_GREATER_EQUAL,
        DYNAMIC_PLUS, DYNAMIC_NEGATE, DYNAMIC_NOT, DYNAMIC_COMPLEMENT, DYNAMIC_INCREMENT, DYNAMIC_DECREMENT, DYNAMIC_FALSE, DYNAMIC_TRUE,
        DYNAMIC_WRITE, DYNAMIC_WRITE_LINE, DYNAMIC_FORMAT, DYNAMIC_CONVERT,
-       DYNAMIC_INVOKE, DYNAMIC_GET, DYNAMIC_SET, DYNAMIC_EVENT, DYNAMIC_SITE, DYNAMIC_TARGET };
+       DYNAMIC_INVOKE, DYNAMIC_GET, DYNAMIC_SET, DYNAMIC_GET_INDEX, DYNAMIC_SET_INDEX, DYNAMIC_DELEGATE, DYNAMIC_NEW, DYNAMIC_EVENT, DYNAMIC_SITE, DYNAMIC_TARGET };
 enum { DYNAMIC_TYPED = 1, DYNAMIC_CONSTANT = 2, DYNAMIC_STATIC = 32 };
-enum { DYNAMIC_CHECKED = 1, DYNAMIC_LOGICAL = 8, DYNAMIC_EXPLICIT = 16,
+enum { DYNAMIC_CHECKED = 1, DYNAMIC_LOGICAL = 8, DYNAMIC_EXPLICIT = 16, DYNAMIC_ARRAY_INDEX = 32,
        DYNAMIC_STANDARD = 1 << 16 }; /* Without conversion operators, not a flag of the binder. */
 
 static int dynamic_arguments(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, xxemul_dotnet_value array, size_t expected, int invoke,
@@ -38,6 +38,46 @@ static int dynamic_arguments(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, xx
     return 1;
 }
 
+/* The flags of the arguments, the name of the member, the names of the named
+ * arguments and the type arguments, as one text. */
+static xxemul_status dynamic_describe(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, const char *codes, size_t arity, const char *name,
+                                      xxemul_dotnet_value infos, xxemul_dotnet_value types, char **result)
+{
+    size_t size = arity + strlen(name) + 2, used, i, count = 0, pass;
+    char *full = NULL;
+    *result = NULL;
+    if (types.bits && xxemul_dotnet_vm_array_length(vm, (uint32_t)types.bits, &count) != XXEMUL_STATUS_OK) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    for (pass = 0; pass < 2; ++pass) {
+        used = arity + strlen(name) + 1;
+        if (pass) {
+            if (!(full = host_alloc(h, size))) return XXEMUL_STATUS_LIMIT_REACHED;
+            memcpy(full, codes, arity);
+            full[arity] = ':';
+            memcpy(full + arity + 1, name, strlen(name));
+        }
+        for (i = 0; i < (infos.bits ? arity : 0) + count; ++i) {
+            int is_type = !infos.bits || i >= arity;
+            size_t index = is_type && infos.bits ? i - arity : i;
+            xxemul_dotnet_value item;
+            const bcl_object *record;
+            int length;
+            if (xxemul_dotnet_vm_array_get(vm, (uint32_t)(is_type ? types : infos).bits, index, &item) != XXEMUL_STATUS_OK ||
+                !(record = lookup(h, vm, (uint32_t)item.bits)) || (is_type && record->kind != BCL_TYPE)) {
+                if (full) host_free(h, full, size);
+                return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            }
+            if (!record->name) continue;
+            length = is_type ? snprintf(pass ? full + used : NULL, pass ? size - used : 0, "\tT%s", record->name) :
+                               snprintf(pass ? full + used : NULL, pass ? size - used : 0, "\tN%u:%s", (unsigned)index, record->name);
+            if (length < 0) return XXEMUL_STATUS_DECODE_ERROR;
+            used += (size_t)length;
+        }
+        size = used + 1;
+    }
+    *result = full;
+    return XXEMUL_STATUS_OK;
+}
+
 static xxemul_status dynamic_binder(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, const xxemul_dotnet_method_info *m,
                                     const xxemul_dotnet_value *a, size_t count, xxemul_dotnet_value *out)
 {
@@ -49,9 +89,11 @@ static xxemul_status dynamic_binder(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm 
     char codes[1024];
     if (m->has_this || !count || a[0].kind != XXEMUL_DOTNET_VALUE_I4) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     if (!strcmp(m->type_name, "Microsoft.CSharp.RuntimeBinder.CSharpArgumentInfo")) {
-        if (strcmp(m->name, "Create") || count != 2 || a[1].bits ||
-            (a[0].bits > 3 && a[0].bits != 33)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        /* Typed, constant, named, ref, out and static. */
+        if (strcmp(m->name, "Create") || count != 2 || (a[0].bits > 31 && a[0].bits != 33) || !(a[0].bits & 4) != !a[1].bits)
+            return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         type = m->type_name;
+        if (a[1].bits && !(name = get_string(vm, a[1], NULL))) return XXEMUL_STATUS_DECODE_ERROR;
         operation = DYNAMIC_ARGUMENT;
     } else if (strcmp(m->type_name, "Microsoft.CSharp.RuntimeBinder.Binder")) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     else if (!strcmp(m->name, "BinaryOperation") && count == 4 &&
@@ -91,7 +133,7 @@ static xxemul_status dynamic_binder(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm 
             case 84: operation = DYNAMIC_FALSE; break;
             default: return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         }
-    } else if (!strcmp(m->name, "InvokeMember") && count == 5 && !(a[0].bits & ~UINT64_C(262)) && !a[2].bits &&
+    } else if (!strcmp(m->name, "InvokeMember") && count == 5 && !(a[0].bits & ~UINT64_C(262)) &&
                a[4].kind == XXEMUL_DOTNET_VALUE_OBJECT &&
                xxemul_dotnet_vm_array_length(vm, (uint32_t)a[4].bits, &arity) == XXEMUL_STATUS_OK &&
                arity && arity < sizeof(codes) && dynamic_arguments(h, vm, a[4], arity, 1, &flags, codes)) {
@@ -100,7 +142,7 @@ static xxemul_status dynamic_binder(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm 
         operation = DYNAMIC_INVOKE;
         /* A site has a static receiver type. dynamic_invoke uses these
          * operations for Console and String only. */
-        if (name && codes[0] == 'S' && arity >= 2) {
+        if (name && codes[0] == 'S' && arity >= 2 && !a[2].bits && strspn(codes + 1, "0123") >= arity - 1) {
             if (!strcmp(name, "Format")) operation = DYNAMIC_FORMAT;
             else if (a[0].bits && !strcmp(name, "WriteLine")) operation = DYNAMIC_WRITE_LINE;
             else if (a[0].bits && !strcmp(name, "Write")) operation = DYNAMIC_WRITE;
@@ -109,12 +151,23 @@ static xxemul_status dynamic_binder(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm 
                dynamic_arguments(h, vm, a[3], arity = m->name[0] == 'G' ? 1 : 2, 1, &flags, codes) && codes[0] != 'S') {
         name = get_string(vm, a[1], NULL);
         operation = arity == 1 ? DYNAMIC_GET : DYNAMIC_SET;
+    } else if (((((!strcmp(m->name, "GetIndex") || !strcmp(m->name, "SetIndex")) && !(a[0].bits & ~UINT64_C(193))) ||
+                 (!strcmp(m->name, "Invoke") && !(a[0].bits & ~UINT64_C(256))) || (!strcmp(m->name, "InvokeConstructor") && !a[0].bits)) &&
+                count == 3) && a[2].kind == XXEMUL_DOTNET_VALUE_OBJECT &&
+               xxemul_dotnet_vm_array_length(vm, (uint32_t)a[2].bits, &arity) == XXEMUL_STATUS_OK &&
+               arity && arity < sizeof(codes) && dynamic_arguments(h, vm, a[2], arity, 1, &flags, codes)) {
+        operation = m->name[0] == 'G' ? DYNAMIC_GET_INDEX : m->name[0] == 'S' ? DYNAMIC_SET_INDEX :
+                    m->name[6] ? DYNAMIC_NEW : DYNAMIC_DELEGATE;
+        if ((codes[0] == 'S') != (operation == DYNAMIC_NEW) || (arity < 3 && operation == DYNAMIC_SET_INDEX) ||
+            (arity < 2 && operation == DYNAMIC_GET_INDEX)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        name = operation == DYNAMIC_NEW ? ".ctor" : "Invoke";
     } else if (!strcmp(m->name, "IsEvent") && count == 3 && !a[0].bits) {
         name = get_string(vm, a[1], NULL);
         operation = DYNAMIC_EVENT;
         codes[0] = '0';
         arity = 1;
-    } else if (!strcmp(m->name, "Convert") && count == 3 && !(a[0].bits & ~UINT64_C(17))) {
+    } else if (!strcmp(m->name, "Convert") && count == 3 &&
+               (!(a[0].bits & ~UINT64_C(17)) || a[0].bits == DYNAMIC_ARRAY_INDEX)) {
         record = lookup(h, vm, (uint32_t)a[1].bits);
         if (!record || record->kind != BCL_TYPE) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         operation = DYNAMIC_CONVERT;
@@ -125,13 +178,17 @@ static xxemul_status dynamic_binder(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm 
     record->codec = (unsigned)a[0].bits;
     /* One byte of CSharpArgumentInfoFlags per binary operand. */
     record->decoded = flags;
-    if (name) {
-        size_t length = strlen(name), context = operation == DYNAMIC_EVENT || operation == DYNAMIC_GET || operation == DYNAMIC_SET ? 2 : 3;
-        char *full = host_alloc(h, arity + length + 2);
-        if (!full) return XXEMUL_STATUS_LIMIT_REACHED;
-        memcpy(full, codes, arity);
-        full[arity] = ':';
-        memcpy(full + arity + 1, name, length + 1);
+    if (operation == DYNAMIC_ARGUMENT) {
+        if (name && !(record->name = host_string(h, name, strlen(name)))) return XXEMUL_STATUS_LIMIT_REACHED;
+    } else if (name) {
+        size_t context = operation == DYNAMIC_EVENT || operation == DYNAMIC_GET || operation == DYNAMIC_SET ? 2 :
+                         operation >= DYNAMIC_GET_INDEX && operation <= DYNAMIC_NEW ? 1 : 3;
+        xxemul_dotnet_value infos = a[count - 1], types = object_value(0);
+        char *full;
+        if (operation == DYNAMIC_EVENT) infos = object_value(0);
+        else if (context == 3) types = a[2];
+        status = dynamic_describe(h, vm, codes, arity, name, infos, types, &full);
+        if (status != XXEMUL_STATUS_OK) return status;
         record->name = full;
         record->index = arity;
         record->source = (uint32_t)a[context].bits;
@@ -176,7 +233,8 @@ typedef struct dynamic_signature {
     size_t count;
 } dynamic_signature;
 
-static int dynamic_shape(xxemul_dotnet_vm *vm, const char *name, dynamic_signature *shape)
+/* The signature of a delegate type of the program, of Func or of Action. */
+static int dynamic_signature_of(xxemul_dotnet_vm *vm, const char *name, dynamic_signature *shape)
 {
     const xxemul_dotnet_program *program = xxemul_dotnet_vm_get_program(vm);
     const xxemul_dotnet_class *type = dynamic_class(vm, name);
@@ -200,10 +258,13 @@ static int dynamic_shape(xxemul_dotnet_vm *vm, const char *name, dynamic_signatu
         shape->parameters = closed->arguments;
         shape->count = closed->argument_count - (size_t)returns;
         if (returns) shape->result = closed->arguments + shape->count;
-    }
-    if (!shape->count || strcmp(shape->parameters->name, "System.Runtime.CompilerServices.CallSite")) return 0;
-    for (i = 0; i < shape->count; ++i)
-        if (shape->parameters[i].element_type == 16) return 0;
+    } else return 0;
+    return 1;
+}
+
+static int dynamic_shape(xxemul_dotnet_vm *vm, const char *name, dynamic_signature *shape)
+{
+    if (!dynamic_signature_of(vm, name, shape) || !shape->count || strcmp(shape->parameters->name, "System.Runtime.CompilerServices.CallSite")) return 0;
     return 1;
 }
 
@@ -214,6 +275,7 @@ static xxemul_status dynamic_site(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *v
     const xxemul_dotnet_type *delegate;
     dynamic_signature shape;
     bcl_object *site, *target, *binder;
+    size_t i;
     xxemul_dotnet_root root;
     xxemul_status status;
     if (!type || type->argument_count != 1 || m->has_this || strcmp(m->name, "Create") ||
@@ -234,9 +296,11 @@ static xxemul_status dynamic_site(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *v
             destination->kind != BCL_TYPE || strcmp(shape.result->name, destination->name)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     } else if (binder->name && binder->index) {
         if (shape.count != binder->index + 1 || (binder->name[0] == 'S' && strcmp(shape.parameters[1].name, "System.Type")) ||
-            (shape.result && strcmp(shape.result->name, binder->channel == DYNAMIC_EVENT ? "System.Boolean" : "System.Object")))
+            (shape.result && binder->channel != DYNAMIC_NEW && strcmp(shape.result->name, binder->channel == DYNAMIC_EVENT ? "System.Boolean" : "System.Object")))
             return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     } else return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    for (i = 0; i < shape.count; ++i)
+        if (shape.parameters[i].element_type == 16 && !binder->name) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     status = new_host_object(h, vm, type->name, BCL_DYNAMIC, &site);
     if (status != XXEMUL_STATUS_OK) return status;
     site->channel = DYNAMIC_SITE;
@@ -1575,422 +1639,7 @@ static int dynamic_visible(xxemul_dotnet_vm *vm, const bcl_object *binder, const
     return 0;
 }
 
-enum { DYNAMIC_SIMPLE_NAME = 2, DYNAMIC_COMPOUND = 128, DYNAMIC_DISCARD = 256 };
-
-typedef struct dynamic_method {
-    const char *owner;
-    size_t index;
-    const xxemul_dotnet_method *method;
-    int expanded;
-} dynamic_method;
-
-/* The parameter for an argument. The expanded form repeats the last one. */
-static const xxemul_dotnet_type *dynamic_parameter(const dynamic_method *candidate, size_t i, xxemul_dotnet_type *element)
-{
-    const xxemul_dotnet_signature *signature = &candidate->method->signature;
-    if (!candidate->expanded || i + 1 < signature->parameter_count) return signature->parameters + i;
-    return element;
-}
-
-/* The element type of the parameter array. */
-static int dynamic_params_element(xxemul_dotnet_vm *vm, const dynamic_method *candidate, xxemul_dotnet_type *element)
-{
-    const xxemul_dotnet_type *type = candidate->method->signature.parameters + candidate->method->signature.parameter_count - 1;
-    const xxemul_dotnet_type *closed;
-    size_t length = strlen(type->name);
-    if (length < 3 || strcmp(type->name + length - 2, "[]")) return 0;
-    memset(element, 0, sizeof(*element));
-    element->name = malloc(length - 1);
-    if (!element->name) return 0;
-    memcpy(element->name, type->name, length - 2);
-    element->name[length - 2] = 0;
-    closed = xxemul_dotnet_vm_closed_type(vm, element->name);
-    if (closed) {
-        free(element->name);
-        *element = *closed;
-        return 2;
-    }
-    element->element_type = xxemul_dotnet_primitive_type(element->name);
-    return 1;
-}
-
-/* A better function member: no argument prefers the other one and at least
- * one argument prefers this one. */
-static int dynamic_better_method(xxemul_dotnet_vm *vm, const dynamic_method *a, const dynamic_method *b, const dynamic_operand *operands,
-                                 size_t count, xxemul_dotnet_type *element_a, xxemul_dotnet_type *element_b)
-{
-    size_t i;
-    int better = 0, same = 1;
-    for (i = 0; i < count; ++i) {
-        const xxemul_dotnet_type *left = dynamic_parameter(a, i, element_a), *right = dynamic_parameter(b, i, element_b);
-        int order = dynamic_prefers(vm, operands + i, left, right);
-        if (order < 0) return 0;
-        if (order) better = 1;
-        if (strcmp(left->name, right->name)) same = 0;
-    }
-    if (better || !same) return better;
-    if (a->expanded != b->expanded) return !a->expanded;
-    return a->expanded && a->method->signature.parameter_count > b->method->signature.parameter_count;
-}
-
-/* The runtime binder of C#: choose a method of the program with this name
- * and call it. args are the operands after the receiver. A setter call
- * returns no result. */
-static xxemul_status dynamic_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, const bcl_object *binder, const char *owner,
-                                  int is_type, xxemul_dotnet_value receiver, const char *name, const dynamic_operand *operands,
-                                  const xxemul_dotnet_value *boxed, size_t count, xxemul_dotnet_value *out)
-{
-    const xxemul_dotnet_program *program = xxemul_dotnet_vm_get_program(vm);
-    dynamic_method *candidates, *best = NULL;
-    int accessor = 0;
-    xxemul_dotnet_type *elements;
-    size_t limit = 1;
-    int *owned, simple = (binder->codec & DYNAMIC_SIMPLE_NAME) != 0;
-    size_t found = 0, i, j, k, rooted = 0, passed, fixed, capacity = count + 2;
-    xxemul_dotnet_value *args = NULL;
-    xxemul_dotnet_root *roots = NULL;
-    const xxemul_dotnet_signature *signature;
-    const char *start = owner;
-    xxemul_status status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    for (i = 0; i < program->method_def_count; ++i) limit += !strcmp(program->methods[i].info.name, name);
-    candidates = host_alloc(h, limit * sizeof(*candidates));
-    elements = host_alloc(h, limit * sizeof(*elements));
-    owned = host_alloc(h, limit * sizeof(*owned));
-    if (owned) memset(owned, 0, limit * sizeof(*owned));
-    if (!candidates || !elements || !owned) {
-        status = XXEMUL_STATUS_LIMIT_REACHED;
-        goto done;
-    }
-    while (owner && !found) {
-        const xxemul_dotnet_class *type = dynamic_class(vm, owner);
-        if (!type) break;
-        for (i = 0; i < program->method_def_count; ++i) {
-            dynamic_method candidate = {owner, i, program->methods + i, 0};
-            size_t parameters;
-            if (candidate.method->owner_token != type->token || strcmp(candidate.method->info.name, name) ||
-                !dynamic_visible(vm, binder, type, is_type || simple || !candidate.method->signature.has_this ? NULL : start,
-                                 candidate.method->info.flags)) continue;
-            /* An override belongs to the type that declares the method. */
-            {
-                const char *base = owner;
-                size_t index = i;
-                if (reflection_overridden(vm, &base, &index)) continue;
-            }
-            /* C# cannot call the accessors in another way. */
-            if ((candidate.method->info.flags & 0x800) && (!strncmp(name, "add_", 4) || !strncmp(name, "remove_", 7))) accessor = 1;
-            status = xxemul_dotnet_vm_member_method(vm, owner, i, &candidate.method);
-            if (status != XXEMUL_STATUS_OK) goto done;
-            parameters = candidate.method->signature.parameter_count;
-            for (j = 0; j < 2; ++j) {
-                int accepts = 1;
-                candidate.expanded = (int)j;
-                if (j && !program->methods[i].params_array) break;
-                if (j ? count + 1 < parameters : count != parameters) {
-                    if (!j && program->methods[i].optional && count < parameters) goto unknown;
-                    continue;
-                }
-                /* The type arguments have to be inferred. */
-                if (candidate.method->signature.generic || !candidate.method->signature.supported ||
-                    found == limit) goto unknown;
-                if (j && !(owned[found] = dynamic_params_element(vm, &candidate, elements + found))) goto unknown;
-                for (k = 0; k < count && accepts == 1; ++k) {
-                    const xxemul_dotnet_type *parameter = dynamic_parameter(&candidate, k, elements + found);
-                    if (parameter->element_type == 16) goto unknown;
-                    accepts = dynamic_argument_accepts(vm, operands + k, parameter);
-                }
-                if (accepts < 0) goto unknown;
-                if (accepts) {
-                    candidates[found++] = candidate;
-                    break;
-                }
-                if (owned[found] == 1) free(elements[found].name);
-                owned[found] = 0;
-            }
-        }
-        if (!found) {
-            /* An event hides those of the base classes, also with another type of the handler. */
-            if (accessor) {
-                status = dynamic_error(vm);
-                goto done;
-            }
-            status = xxemul_dotnet_vm_base_type(vm, owner, &owner);
-            if (status != XXEMUL_STATUS_OK) goto done;
-        }
-    }
-    if (!found) {
-        /* A call of the delegate in a field or a property is unsupported. */
-        const char *holder = start;
-        const xxemul_dotnet_class *type;
-        while (holder && (type = dynamic_class(vm, holder)) != NULL) {
-            for (i = 0; i < program->field_count; ++i)
-                if (program->fields[i].owner_token == type->token && !strcmp(program->fields[i].name, name) &&
-                    !xxemul_dotnet_primitive_type(program->fields[i].type.name) &&
-                    dynamic_visible(vm, binder, type, NULL, program->fields[i].flags)) goto unknown;
-            for (i = 0; i < program->method_def_count; ++i)
-                if (program->methods[i].owner_token == type->token && program->methods[i].property_token &&
-                    !strncmp(program->methods[i].info.name, "get_", 4) && !strcmp(program->methods[i].info.name + 4, name) &&
-                    !xxemul_dotnet_primitive_type(program->methods[i].signature.return_type.name) &&
-                    dynamic_visible(vm, binder, type, NULL, program->methods[i].info.flags)) goto unknown;
-            status = xxemul_dotnet_vm_base_type(vm, holder, &holder);
-            if (status != XXEMUL_STATUS_OK) goto done;
-        }
-        /* The members of a library class are not known in general. */
-        const library_type *library = owner ? library_find(owner) : NULL;
-        int object = owner && !strcmp(owner, "System.Object");
-        /* Every type has these two without parameters. */
-        if (object || (owner && !is_type && !count && (!strcmp(name, "ToString") || !strcmp(name, "GetType")))) {
-            static const struct { const char *name, *signature; size_t count; } members[] = {
-                {"ToString", "()System.String", 0}, {"GetHashCode", "()System.Int32", 0}, {"GetType", "()System.Type", 0}};
-            for (i = 0; !is_type && i < sizeof(members) / sizeof(*members); ++i)
-                if (!strcmp(name, members[i].name) && count == members[i].count) {
-                    xxemul_dotnet_method_info info = {.assembly_name = "mscorlib", .type_name = "System.Object", .name = members[i].name,
-                                                      .signature = members[i].signature, .selector = members[i].name, .has_this = 1};
-                    const xxemul_dotnet_type number = {.element_type = 8, .name = "System.Int32"};
-                    status = bcl_dispatch(h, vm, &info, &receiver, 1, out);
-                    if (status == XXEMUL_STATUS_OK) status = dynamic_box_result(vm, &number, out);
-                    goto done;
-                }
-            if (!strcmp(name, "Equals") || !strcmp(name, "ReferenceEquals")) goto unknown;
-            status = dynamic_error(vm);
-            goto done;
-        }
-        while (library && (library->flags & LIBRARY_MEMBERS)) {
-            for (i = 0; i < library->member_count; ++i)
-                if (!strcmp(library_members[library->member_begin + i].name, name)) goto unknown;
-            library = library_parent(library);
-        }
-        if (library || (owner && !library_find(owner))) goto unknown;
-        status = dynamic_error(vm);
-        goto done;
-    }
-    for (i = 0; i < found; ++i) {
-        for (j = 0; j < found; ++j)
-            if (j != i && !dynamic_better_method(vm, candidates + i, candidates + j, operands, count, elements + i, elements + j)) break;
-        if (j == found) best = candidates + i;
-    }
-    if (!best) {
-        status = dynamic_error(vm);
-        goto done;
-    }
-    signature = &best->method->signature;
-    /* A type calls static methods, an object the other ones. A simple name can call both. */
-    if ((is_type && signature->has_this) || (!is_type && !signature->has_this && !simple) ||
-        (!(binder->codec & (DYNAMIC_DISCARD | DYNAMIC_COMPOUND)) && !strcmp(signature->return_type.name, "System.Void"))) {
-        status = dynamic_error(vm);
-        goto done;
-    }
-    args = host_alloc(h, capacity * sizeof(*args));
-    roots = host_alloc(h, capacity * sizeof(*roots));
-    if (!args || !roots) {
-        status = XXEMUL_STATUS_LIMIT_REACHED;
-        goto done;
-    }
-    passed = signature->has_this != 0;
-    if (passed) args[0] = receiver;
-    fixed = best->expanded ? signature->parameter_count - 1 : count;
-    status = XXEMUL_STATUS_OK;
-    if (best->expanded) {
-        uint32_t array;
-        status = xxemul_dotnet_vm_new_array(vm, elements[best - candidates].name, count - fixed, &array);
-        if (status != XXEMUL_STATUS_OK) goto done;
-        args[passed + fixed] = object_value(array);
-        xxemul_dotnet_vm_push_root(vm, &roots[rooted++], args[passed + fixed]);
-    }
-    for (i = 0; i < count && status == XXEMUL_STATUS_OK; ++i) {
-        xxemul_dotnet_value item;
-        status = dynamic_coerce(vm, operands + i, boxed[i], dynamic_parameter(best, i, elements + (best - candidates)), 0, &item);
-        if (status != XXEMUL_STATUS_OK) break;
-        if (i >= fixed) status = xxemul_dotnet_vm_array_set(vm, (uint32_t)args[passed + fixed].bits, i - fixed, item);
-        else {
-            args[passed + i] = item;
-            xxemul_dotnet_vm_push_root(vm, &roots[rooted++], item);
-        }
-    }
-    if (status != XXEMUL_STATUS_OK) goto done;
-    *out = object_value(0);
-    status = xxemul_dotnet_vm_invoke_member_of(vm, best->owner, best->index, args, passed + signature->parameter_count, out);
-    if (status != XXEMUL_STATUS_OK) goto done;
-    if (!strcmp(signature->return_type.name, "System.Void")) *out = object_value(0);
-    else status = dynamic_member_result(vm, &signature->return_type, out);
-    goto done;
-unknown:
-    status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-done:
-    while (rooted) xxemul_dotnet_vm_pop_root(vm, &roots[--rooted]);
-    if (args) host_free(h, args, capacity * sizeof(*args));
-    if (roots) host_free(h, roots, capacity * sizeof(*roots));
-    for (i = 0; owned && elements && i < limit; ++i)
-        if (owned[i] == 1) free(elements[i].name);
-    if (candidates) host_free(h, candidates, limit * sizeof(*candidates));
-    if (elements) host_free(h, elements, limit * sizeof(*elements));
-    if (owned) host_free(h, owned, limit * sizeof(*owned));
-    return status;
-}
-
-/* Read or write a field or a property of an object of the program. */
-static xxemul_status dynamic_member(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, const bcl_object *binder, const char *owner,
-                                    xxemul_dotnet_value receiver, const char *name, const dynamic_operand *operand,
-                                    xxemul_dotnet_value boxed, xxemul_dotnet_value *out)
-{
-    const xxemul_dotnet_program *program = xxemul_dotnet_vm_get_program(vm);
-    unsigned flags = (binder->codec & DYNAMIC_COMPOUND ? DYNAMIC_EXPLICIT : 0) | (binder->codec & DYNAMIC_CHECKED);
-    const char *start = owner;
-    xxemul_status status;
-    size_t i;
-    while (owner) {
-        const xxemul_dotnet_class *type = dynamic_class(vm, owner);
-        int declared = 0;
-        if (!type) break;
-        for (i = 0; i < program->field_count; ++i) {
-            const xxemul_dotnet_field *field = program->fields + i;
-            xxemul_dotnet_type closed;
-            if (field->owner_token != type->token || strcmp(field->name, name) ||
-                !dynamic_visible(vm, binder, type, field->flags & 0x10 ? NULL : start, field->flags)) continue;
-            /* A static, constant or readonly field. */
-            if (field->flags & 0x10 || (operand && (field->flags & 0x60))) return dynamic_error(vm);
-            status = xxemul_dotnet_vm_member_type(vm, owner, &field->type, &closed);
-            if (status != XXEMUL_STATUS_OK) return status;
-            if (!operand) {
-                status = xxemul_dotnet_vm_read_field_of(vm, owner, i, receiver, out);
-                return status == XXEMUL_STATUS_OK ? dynamic_member_result(vm, &closed, out) : status;
-            } else {
-                xxemul_dotnet_value item;
-                xxemul_dotnet_root root;
-                status = dynamic_coerce(vm, operand, boxed, &closed, flags, &item);
-                if (status != XXEMUL_STATUS_OK) return status;
-                xxemul_dotnet_vm_push_root(vm, &root, item);
-                status = xxemul_dotnet_vm_write_field(vm, owner, i, receiver, item);
-                if (status == XXEMUL_STATUS_OK) {
-                    *out = item;
-                    status = dynamic_member_result(vm, &closed, out);
-                }
-                xxemul_dotnet_vm_pop_root(vm, &root);
-                return status;
-            }
-        }
-        for (i = 0; i < program->method_def_count; ++i) {
-            const xxemul_dotnet_method *method = program->methods + i;
-            int setter;
-            if (method->owner_token != type->token) continue;
-            if (!method->property_token) {
-                /* A method group. */
-                if (!strcmp(method->info.name, name) && dynamic_visible(vm, binder, type, start, method->info.flags)) return dynamic_error(vm);
-                continue;
-            }
-            setter = !strncmp(method->info.name, "set_", 4);
-            if (strcmp(method->info.name + 4, name) || (!setter && strncmp(method->info.name, "get_", 4)) ||
-                method->signature.parameter_count != (size_t)setter) continue;
-            if (!dynamic_visible(vm, binder, type, method->signature.has_this ? start : NULL, method->info.flags)) continue;
-            if (!method->signature.has_this) return dynamic_error(vm);
-            declared = 1;
-            if (setter != (operand != NULL)) continue;
-            status = xxemul_dotnet_vm_member_method(vm, owner, i, &method);
-            if (status != XXEMUL_STATUS_OK) return status;
-            if (setter) {
-                xxemul_dotnet_value args[2] = {receiver, {0}}, ignored;
-                xxemul_dotnet_root root;
-                status = dynamic_coerce(vm, operand, boxed, method->signature.parameters, flags, args + 1);
-                if (status != XXEMUL_STATUS_OK) return status;
-                xxemul_dotnet_vm_push_root(vm, &root, args[1]);
-                status = xxemul_dotnet_vm_invoke_member_of(vm, owner, i, args, 2, &ignored);
-                if (status == XXEMUL_STATUS_OK) {
-                    *out = args[1];
-                    status = dynamic_member_result(vm, method->signature.parameters, out);
-                }
-                xxemul_dotnet_vm_pop_root(vm, &root);
-            } else {
-                status = xxemul_dotnet_vm_invoke_member_of(vm, owner, i, &receiver, 1, out);
-                if (status == XXEMUL_STATUS_OK) status = dynamic_member_result(vm, &method->signature.return_type, out);
-            }
-            return status;
-        }
-        /* An override can declare one accessor and inherit the other one. */
-        if (declared) {
-            size_t overriding = 0;
-            for (i = 0; i < program->method_def_count; ++i) {
-                const char *base = owner;
-                size_t index = i;
-                if (program->methods[i].owner_token == type->token && program->methods[i].property_token &&
-                    !strcmp(program->methods[i].info.name + 4, name) && reflection_overridden(vm, &base, &index)) ++overriding;
-            }
-            if (!overriding) return dynamic_error(vm);
-        }
-        status = xxemul_dotnet_vm_base_type(vm, owner, &owner);
-        if (status != XXEMUL_STATUS_OK) return status;
-    }
-    if (!operand && owner && library_find(owner) && xxemul_dotnet_vm_type_is(vm, start, "System.Exception") == 1) {
-        static const struct { const char *name, *selector, *signature; } members[] = {
-            {"Message", "get_Message", "()System.String"}, {"InnerException", "get_InnerException", "()System.Exception"}};
-        for (i = 0; i < sizeof(members) / sizeof(*members); ++i)
-            if (!strcmp(name, members[i].name)) {
-                xxemul_dotnet_method_info info = {.assembly_name = "mscorlib", .type_name = "System.Exception", .name = members[i].selector,
-                                                  .signature = members[i].signature, .selector = members[i].selector, .has_this = 1};
-                return bcl_dispatch(h, vm, &info, &receiver, 1, out);
-            }
-    }
-    return owner && strcmp(owner, "System.Object") && strcmp(owner, "System.ValueType") ? XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION : dynamic_error(vm);
-}
-
-static xxemul_status dynamic_member_site(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, const bcl_object *binder,
-                                         const dynamic_signature *shape, const xxemul_dotnet_value *items, xxemul_dotnet_value *out)
-{
-    size_t count = binder->index, i, rooted = 0;
-    const char *name = binder->name + count + 1, *owner;
-    dynamic_operand *operands = host_alloc(h, count * sizeof(*operands));
-    xxemul_dotnet_value *boxed = host_alloc(h, count * sizeof(*boxed));
-    xxemul_dotnet_root *roots = host_alloc(h, count * sizeof(*roots));
-    int is_type = binder->name[0] == 'S';
-    xxemul_status status = operands && boxed && roots ? XXEMUL_STATUS_OK : XXEMUL_STATUS_LIMIT_REACHED;
-    for (i = 0; i < count && status == XXEMUL_STATUS_OK; ++i) {
-        status = dynamic_argument(vm, items[i], shape->parameters + 1 + i, dynamic_flags(binder, i), operands + i, boxed + i, roots + i);
-        if (status == XXEMUL_STATUS_OK) ++rooted;
-    }
-    if (status != XXEMUL_STATUS_OK) goto done;
-    owner = operands[0].name;
-    if (is_type) {
-        const bcl_object *type = lookup(h, vm, (uint32_t)boxed[0].bits);
-        owner = type && type->kind == BCL_TYPE ? type->name : NULL;
-        if (!owner) {
-            status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            goto done;
-        }
-    } else if (!boxed[0].bits) {
-        status = dynamic_error(vm);
-        goto done;
-    }
-    if (binder->channel == DYNAMIC_EVENT) {
-        char adder[256];
-        const xxemul_dotnet_program *program = xxemul_dotnet_vm_get_program(vm);
-        const char *start = owner;
-        int hidden = 0;
-        *out = value(XXEMUL_DOTNET_VALUE_I4, 0);
-        snprintf(adder, sizeof(adder), "add_%s", name);
-        while (owner && status == XXEMUL_STATUS_OK && !out->bits && !hidden) {
-            const xxemul_dotnet_class *type = dynamic_class(vm, owner);
-            if (!type) break;
-            /* The nearest accessible member with the name decides. */
-            for (i = 0; i < program->method_def_count; ++i) {
-                const xxemul_dotnet_method *method = program->methods + i;
-                if (method->owner_token != type->token || !dynamic_visible(vm, binder, type, start, method->info.flags)) continue;
-                if (!strcmp(method->info.name, adder)) out->bits = 1;
-                else if (!strcmp(method->info.name, name) || (method->property_token && !strcmp(method->info.name + 4, name))) hidden = 1;
-            }
-            for (i = 0; i < program->field_count; ++i)
-                if (program->fields[i].owner_token == type->token && !strcmp(program->fields[i].name, name) &&
-                    dynamic_visible(vm, binder, type, start, program->fields[i].flags)) hidden = 1;
-            status = xxemul_dotnet_vm_base_type(vm, owner, &owner);
-        }
-    } else if (binder->channel == DYNAMIC_INVOKE)
-        status = dynamic_call(h, vm, binder, owner, is_type, boxed[0], name, operands + 1, boxed + 1, count - 1, out);
-    else status = dynamic_member(h, vm, binder, owner, boxed[0], name, count > 1 ? operands + 1 : NULL,
-                                 count > 1 ? boxed[1] : object_value(0), out);
-done:
-    while (rooted) xxemul_dotnet_vm_pop_root(vm, &roots[--rooted]);
-    if (operands) host_free(h, operands, count * sizeof(*operands));
-    if (boxed) host_free(h, boxed, count * sizeof(*boxed));
-    if (roots) host_free(h, roots, count * sizeof(*roots));
-    return status;
-}
+#include "xxemul_dotnet_dynamic_members.inc"
 
 static xxemul_status dynamic_invoke(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, const bcl_object *target,
                                     const xxemul_dotnet_method_info *m, const xxemul_dotnet_value *a, size_t count,
@@ -2016,6 +1665,9 @@ static xxemul_status dynamic_invoke(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm 
         xxemul_dotnet_value result;
         if (general) call.channel = DYNAMIC_INVOKE;
         status = dynamic_member_site(h, vm, &call, &shape, a + 2, &result);
+        /* new S(d) gives the structure itself. */
+        if (status == XXEMUL_STATUS_OK && binder->channel == DYNAMIC_NEW && shape.result && dynamic_value_type(vm, shape.result))
+            return xxemul_dotnet_vm_unbox(vm, (uint32_t)result.bits, out);
         if (status == XXEMUL_STATUS_OK && shape.result) *out = result;
         return status;
     }
@@ -2075,6 +1727,13 @@ static xxemul_status dynamic_invoke(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm 
         dynamic_operand source;
         status = dynamic_operand_read(vm, a[2], shape.parameters + 1, 0, &source);
         if (status != XXEMUL_STATUS_OK) return status;
+        if (binder->codec & DYNAMIC_ARRAY_INDEX) {
+            /* int, uint, long or ulong, then a checked conversion. */
+            if (!source.kind || source.enumeration ||
+                (!dynamic_implicit(&source, 8) && !dynamic_implicit(&source, 9) && !dynamic_implicit(&source, 10) && !dynamic_implicit(&source, 11)))
+                return dynamic_error(vm);
+            return dynamic_convert(vm, &source, type->name, DYNAMIC_EXPLICIT | DYNAMIC_CHECKED, out);
+        }
         if (collection_nullable(type)) {
             xxemul_dotnet_root root;
             xxemul_dotnet_value boxed;
