@@ -103,7 +103,8 @@ xxemul_status xxemul_dotnet_vm_convert_integer(xxemul_dotnet_vm *vm, xxemul_dotn
 int xxemul_dotnet_framework_struct(const char *name);
 int xxemul_dotnet_framework_generic_struct(const char *name);
 
-enum { XXEMUL_DOTNET_OBJECT_TOSTRING = 1, XXEMUL_DOTNET_OBJECT_EQUALS, XXEMUL_DOTNET_OBJECT_HASHCODE };
+enum { XXEMUL_DOTNET_OBJECT_TOSTRING = 1, XXEMUL_DOTNET_OBJECT_EQUALS, XXEMUL_DOTNET_OBJECT_HASHCODE,
+       XXEMUL_DOTNET_OBJECT_MESSAGE /* Exception.Message */ };
 xxemul_status xxemul_dotnet_vm_object_override(xxemul_dotnet_vm *vm, unsigned slot, const xxemul_dotnet_value *arguments,
                                                size_t count, xxemul_dotnet_value *result, int *handled);
 xxemul_status xxemul_dotnet_vm_format_guest(xxemul_dotnet_vm *vm, xxemul_dotnet_value receiver,
@@ -167,7 +168,31 @@ xxemul_status xxemul_dotnet_vm_invoke_delegate(xxemul_dotnet_vm *vm, uint32_t re
 xxemul_status xxemul_dotnet_vm_delegate_combine(xxemul_dotnet_vm *vm, xxemul_dotnet_value left, xxemul_dotnet_value right,
                                                int remove, xxemul_dotnet_value *result);
 int xxemul_dotnet_vm_delegates_equal(xxemul_dotnet_vm *vm, uint32_t left, uint32_t right);
-xxemul_status xxemul_dotnet_vm_write_field(xxemul_dotnet_vm *vm, size_t index, xxemul_dotnet_value receiver,
+struct xxemul_dotnet_method;
+/* The base type of a type of the program. A closed generic type passes its
+ * arguments on. *base is NULL without a base. */
+xxemul_status xxemul_dotnet_vm_base_type(xxemul_dotnet_vm *vm, const char *name, const char **base);
+xxemul_status xxemul_dotnet_vm_member_method(xxemul_dotnet_vm *vm, const char *owner, size_t index,
+                                             const struct xxemul_dotnet_method **method);
+xxemul_status xxemul_dotnet_vm_member_type(xxemul_dotnet_vm *vm, const char *owner, const xxemul_dotnet_type *type,
+                                           xxemul_dotnet_type *result);
+xxemul_status xxemul_dotnet_vm_invoke_member_of(xxemul_dotnet_vm *vm, const char *owner, size_t index,
+                                                const xxemul_dotnet_value *arguments, size_t count, xxemul_dotnet_value *result);
+xxemul_status xxemul_dotnet_vm_read_field_of(xxemul_dotnet_vm *vm, const char *owner, size_t index,
+                                             xxemul_dotnet_value receiver, xxemul_dotnet_value *result);
+/* 1 yes, 0 no, -1 unknown. With is_base the source is a base class of the
+ * object. Otherwise an object of an abstract class has an unknown type. */
+int xxemul_dotnet_library_is(const char *source, const char *destination, int is_base);
+/* A public generic type of .NET Framework. The names have !0, !1, ... for its arguments. */
+typedef struct xxemul_dotnet_library_generic {
+    const char *name, *variance; /* One character of "+-=" per argument: out, in, none. */
+    const char *parent;          /* NULL for an interface. */
+    const char *const *interfaces;
+    uint16_t interface_count, flags;
+} xxemul_dotnet_library_generic;
+/* The definition of a closed type such as "System.Lazy`1<System.String>". */
+const xxemul_dotnet_library_generic *xxemul_dotnet_library_find_generic(const char *name);
+xxemul_status xxemul_dotnet_vm_write_field(xxemul_dotnet_vm *vm, const char *owner, size_t index, xxemul_dotnet_value receiver,
                                           xxemul_dotnet_value value);
 xxemul_status xxemul_dotnet_vm_read_field(xxemul_dotnet_vm *vm, size_t index, xxemul_dotnet_value receiver,
                                          xxemul_dotnet_value *result);
@@ -201,6 +226,8 @@ typedef struct xxemul_dotnet_method {
     size_t local_count;
     uint32_t owner_token, property_token;
     uint32_t first_generic_param;
+    uint32_t first_param; /* The row of the first parameter. */
+    uint8_t params_array, optional;
     int local_reference;
     xxemul_dotnet_exception_clause *clauses;
     size_t clause_count;
@@ -259,6 +286,9 @@ typedef struct xxemul_dotnet_field {
     uint32_t initial_data_rva;
     const uint8_t *initial_data;
     size_t initial_data_size;
+    uint8_t constant; /* The element type of the value of a literal, or 0. */
+    const uint8_t *constant_data;
+    size_t constant_size;
 } xxemul_dotnet_field;
 
 typedef struct xxemul_dotnet_string {

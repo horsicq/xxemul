@@ -88,7 +88,8 @@ struct bcl_object {
     uint32_t source;
     char *name;
     xxemul_dotnet_value target;
-    uint32_t method_token, reflected_type;
+    uint32_t method_token;
+    const char *reflected_type, *declaring_type; /* Names of the metadata, the VM or the library table. */
     uint32_t monitor_depth, monitor_owner;
     uint8_t heap_traced;
     bcl_collection *collection;
@@ -348,6 +349,7 @@ struct xxemul_dotnet_bcl_host {
     void *input_context;
     int input_skip_lf;
     int input_pending;
+    struct clock_culture *clock_culture; /* The last culture that formatted a date. */
     char *entry_path, *filesystem_root;
     uint32_t process_id;
     int argc;
@@ -401,15 +403,16 @@ static xxemul_status bcl_keyvalue_text(xxemul_dotnet_bcl_host *, xxemul_dotnet_v
     xxemul_dotnet_value, char **, size_t *);
 static xxemul_status bcl_builder_string(xxemul_dotnet_bcl_host *, xxemul_dotnet_vm *, uint32_t, char **, size_t *);
 static xxemul_status bcl_big_text(xxemul_dotnet_bcl_host *, xxemul_dotnet_vm *, xxemul_dotnet_value, char **, size_t *);
+static xxemul_status bcl_member_text(xxemul_dotnet_bcl_host *, xxemul_dotnet_vm *, const bcl_object *, char **, size_t *);
 static xxemul_status bcl_decimal_text(xxemul_dotnet_bcl_host *, xxemul_dotnet_vm *, xxemul_dotnet_value, char **, size_t *);
 static xxemul_status bcl_decimal_format(xxemul_dotnet_bcl_host *, xxemul_dotnet_vm *, xxemul_dotnet_value,
-    const char *, size_t, char **, size_t *);
+    int, const char *, size_t, char **, size_t *);
 static xxemul_status bcl_decimal_field(xxemul_dotnet_vm *, const char *, int, xxemul_dotnet_value *, int *);
 static xxemul_status bcl_clock_field(xxemul_dotnet_vm *, const char *, const char *, int, xxemul_dotnet_value *, int *);
 static xxemul_status bcl_guid_format(xxemul_dotnet_bcl_host *, xxemul_dotnet_vm *, xxemul_dotnet_value,
                                      const char *, size_t, char **, size_t *);
 static xxemul_status bcl_clock_format(xxemul_dotnet_bcl_host *, xxemul_dotnet_vm *, const char *, xxemul_dotnet_value,
-    int, const char *, size_t, char **, size_t *);
+                                      xxemul_dotnet_value, const char *, size_t, char **, size_t *);
 static xxemul_status bcl_clock_order(xxemul_dotnet_vm *, const xxemul_dotnet_type *, xxemul_dotnet_value,
     xxemul_dotnet_value, int32_t *);
 static xxemul_status bcl_decimal_order(xxemul_dotnet_vm *, xxemul_dotnet_value, xxemul_dotnet_value, int32_t *);
@@ -419,6 +422,7 @@ static xxemul_status bcl_linguistic_compare(xxemul_dotnet_bcl_host *, xxemul_dot
     xxemul_dotnet_value, xxemul_dotnet_value, int32_t *);
 #endif
 static int bcl_invariant_provider(xxemul_dotnet_bcl_host *, xxemul_dotnet_vm *, xxemul_dotnet_value);
+static const char *bcl_culture_name(xxemul_dotnet_bcl_host *, xxemul_dotnet_vm *, xxemul_dotnet_value);
 static uint64_t stopwatch_frequency(void);
 static xxemul_dotnet_value value(xxemul_dotnet_value_kind kind, uint64_t bits)
 {
@@ -807,9 +811,87 @@ static const char *parent_type(const char *type)
         return "System.SystemException";
     return NULL;
 }
+/* The types of .NET Framework 4.8. An interface list has only those that
+ * the base class does not implement. */
+typedef struct library_type {
+    const char *name;
+    int16_t parent;
+    uint16_t flags; /* 1 value type, 2 members listed, 0x20 interface, 0x80 abstract, 0x100 sealed */
+    uint16_t interface_begin, interface_count, member_begin, member_count;
+} library_type;
+typedef struct library_member {
+    const char *name, *result, *parameters;
+    uint16_t flags; /* Method attributes, 0x1000 generic, 0x2000 readable, 0x4000 writable. */
+    char kind;      /* M, P or F */
+} library_member;
+enum { LIBRARY_MEMBERS = 2, LIBRARY_INTERFACE = 0x20, LIBRARY_ABSTRACT = 0x80, LIBRARY_SEALED = 0x100,
+       LIBRARY_GENERIC = 0x1000, LIBRARY_READABLE = 0x2000, LIBRARY_WRITABLE = 0x4000 };
+#include "xxemul_dotnet_library.inc"
+
+static const library_type *library_find(const char *name)
+{
+    size_t low = 0, high = sizeof(library_types) / sizeof(*library_types);
+    while (low < high) {
+        size_t middle = (low + high) / 2;
+        int order = strcmp(name, library_types[middle].name);
+        if (!order) return library_types + middle;
+        if (order < 0) high = middle;
+        else low = middle + 1;
+    }
+    return NULL;
+}
+
+static const library_type *library_parent(const library_type *type)
+{
+    return type->parent < 0 ? NULL : library_types + type->parent;
+}
+
+const xxemul_dotnet_library_generic *xxemul_dotnet_library_find_generic(const char *name)
+{
+    size_t low = 0, high = sizeof(library_generics) / sizeof(*library_generics), length = strcspn(name, "<");
+    if (!name[length] || !memchr(name, '`', length) || name[strlen(name) - 1] != '>') return NULL;
+    while (low < high) {
+        size_t middle = (low + high) / 2;
+        int order = strncmp(name, library_generics[middle].name, length);
+        if (!order) order = library_generics[middle].name[length] ? -1 : 0;
+        if (!order) return library_generics + middle;
+        if (order < 0) high = middle;
+        else low = middle + 1;
+    }
+    return NULL;
+}
+
+int xxemul_dotnet_library_is(const char *source, const char *destination, int is_base)
+{
+    const library_type *start = library_find(source), *type, *last = start;
+    const char *arguments = strchr(destination, '<');
+    size_t i, definition = arguments ? (size_t)(arguments - destination) + 1 : 0;
+    int unknown = 0;
+    if (!start) return -1;
+    if (!strcmp(destination, "System.Object")) return 1;
+    for (type = start; type; last = type, type = library_parent(type)) {
+        if (!strcmp(type->name, destination)) return 1;
+        for (i = 0; i < type->interface_count; ++i) {
+            const char *name = library_interfaces[type->interface_begin + i];
+            if (!strcmp(name, destination)) return 1;
+            /* Another argument can be compatible by variance. */
+            if (definition && !strncmp(name, destination, definition)) unknown = 1;
+        }
+    }
+    if (unknown || last->parent == -2) return -1;
+    if (!is_base && (start->flags & (LIBRARY_ABSTRACT | LIBRARY_INTERFACE)) == LIBRARY_ABSTRACT) {
+        const library_type *target = library_find(destination);
+        /* The host gives some objects the name of their public base class. */
+        if (definition || (target && (target->flags & LIBRARY_INTERFACE))) return -1;
+        for (; target; target = library_parent(target)) if (target == start) return -1;
+    }
+    return 0;
+}
+
 static int bcl_assignable(void *context, const char *source, const char *destination)
 {
     unsigned i;
+    int answer;
     (void)context;
     if (!strcmp(source, destination) || !strcmp(destination, "System.Object")) return 1;
     if (!strcmp(source, "System.StringComparer"))
@@ -817,14 +899,13 @@ static int bcl_assignable(void *context, const char *source, const char *destina
                !strcmp(destination, "System.Collections.IEqualityComparer") ||
                !strcmp(destination, "System.Collections.Generic.IComparer`1<System.String>") ||
                !strcmp(destination, "System.Collections.Generic.IEqualityComparer`1<System.String>");
-    if (!strcmp(source, "System.Globalization.CultureInfo")) return !strcmp(destination, "System.IFormatProvider");
-    if (!strcmp(source, "System.Collections.ArrayList") || !strcmp(source, "System.Collections.Hashtable"))
-        return !strcmp(destination, "System.Collections.ICollection") || !strcmp(destination, "System.Collections.IEnumerable") ||
-               !strcmp(destination, "System.ICloneable") ||
-               !strcmp(destination, source[19] == 'A' ? "System.Collections.IList" : "System.Collections.IDictionary");
-    if (!strcmp(source, "System.Collections.BitArray"))
-        return !strcmp(destination, "System.Collections.IEnumerable") ||
-               !strcmp(destination, "System.Collections.ICollection") || !strcmp(destination, "System.ICloneable");
+    if (!strcmp(source, "System.Type")) {
+        /* The object is a RuntimeType, which is not public. */
+        static const char *const names[] = {
+            "System.Reflection.TypeInfo", "System.Reflection.IReflectableType", "System.Runtime.Serialization.ISerializable", "System.ICloneable"};
+        for (i = 0; i < sizeof(names) / sizeof(*names); ++i) if (!strcmp(destination, names[i])) return 1;
+        return xxemul_dotnet_library_is(source, destination, 1) > 0;
+    }
     if (!strcmp(source, "System.Collections.BitArray+BitArrayEnumeratorSimple"))
         return !strcmp(destination, "System.Collections.IEnumerator") || !strcmp(destination, "System.ICloneable");
     if (!strcmp(source, "System.Array+SZArrayEnumerator") || !strcmp(source, "System.Array+ArrayEnumerator"))
@@ -832,6 +913,7 @@ static int bcl_assignable(void *context, const char *source, const char *destina
     if (!strcmp(source, "System.CharEnumerator"))
         return !strcmp(destination, "System.Collections.IEnumerator") || !strcmp(destination, "System.ICloneable") ||
                !strcmp(destination, "System.IDisposable") || !strcmp(destination, "System.Collections.Generic.IEnumerator`1<System.Char>");
+    if ((answer = xxemul_dotnet_library_is(source, destination, 0)) >= 0) return answer;
     for (i = 0; i < 32 && source; ++i) {
         if (!strcmp(source, destination)) return 1;
         source = parent_type(source);
@@ -1413,7 +1495,8 @@ static xxemul_status enum_string(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm
     const char *name = NULL;
     bits &= mask;
     if (format_size > 1 || (spec != 'g' && spec != 'f' && spec != 'd' && spec != 'x'))
-        return xxemul_dotnet_vm_raise_type(vm, "System.FormatException");
+        return xxemul_dotnet_vm_raise_detail(vm, "System.FormatException",
+            "Format String can be only \"G\", \"g\", \"X\", \"x\", \"F\", \"f\", \"D\" or \"d\".", NULL);
     if ((type->token >> 24) == 1 && (spec == 'g' || spec == 'f')) {
         static const char *const days[] = {
             "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"
@@ -1635,13 +1718,71 @@ static xxemul_status enum_compare(xxemul_dotnet_vm *vm, uint32_t left, uint32_t 
 
 #include "xxemul_dotnet_custom_format.inc"
 
+/* Split a standard numeric format into an upper-case letter and a
+ * precision. A custom format gives zero. */
+static int primitive_format_code(const char *format, size_t length, int *precision)
+{
+    size_t i = 1;
+    int code = (unsigned char)format[0];
+    *precision = -1;
+    while (i < length && format[i] >= '0' && format[i] <= '9' && *precision < 10)
+        *precision = 10 * (*precision < 0 ? 0 : *precision) + format[i++] - '0';
+    if (code >= 'a' && code <= 'z') code -= 'a' - 'A';
+    return (i < length && format[i]) || code < 'A' || code > 'Z' ? 0 : code;
+}
+
+/* The formats G with a precision, E, F, N, P and C. The current culture is
+ * en-US, which differs from the invariant one in percent and currency. */
+static char *primitive_standard_digits(char *at, size_t capacity, primitive_digits *number, int format_code, int lower, int precision, int current)
+{
+    int fraction, whole;
+    if (format_code == 'G' || format_code == 'E') {
+        int general = format_code == 'G';
+        if (general) primitive_round_digits(number, precision);
+        else {
+            if (precision < 0) precision = 6;
+            primitive_round_digits(number, precision + 1);
+        }
+        if (number->negative) *at++ = '-';
+        if (!general || number->scale > precision || number->scale <= -4) {
+            int exponent = number->count ? number->scale - 1 : 0;
+            fraction = general ? (number->count ? number->count - 1 : 0) : precision;
+            number->scale = 1;
+            at = primitive_fixed_digits(at, number, 1, fraction, 0);
+            *at++ = lower ? 'e' : 'E';
+            at += snprintf(at, capacity - 512, "%+0*d", general ? 3 : 4, exponent);
+        } else {
+            fraction = number->count > number->scale ? number->count - number->scale : 0;
+            at = primitive_fixed_digits(at, number, number->scale > 0 ? number->scale : 1, fraction, 0);
+        }
+        return at;
+    }
+    fraction = precision < 0 ? 2 : precision;
+    if (format_code == 'P') number->scale += 2;
+    primitive_round_digits(number, number->scale + fraction);
+    whole = number->scale > 1 ? number->scale : 1;
+    if (number->negative) *at++ = format_code == 'C' ? '(' : '-';
+    if (format_code == 'C') {
+        const char *sign = current ? "$" : "\xc2\xa4";
+        memcpy(at, sign, strlen(sign));
+        at += strlen(sign);
+    }
+    at = primitive_fixed_digits(at, number, whole, fraction, format_code != 'F');
+    if (format_code == 'C' && number->negative) *at++ = ')';
+    if (format_code == 'P') {
+        if (!current) *at++ = ' ';
+        *at++ = '%';
+    }
+    return at;
+}
+
 static xxemul_status primitive_string(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, uint8_t kind, xxemul_dotnet_value input,
-                                     const char *format, size_t length, char **text, size_t *size)
+                                     int current, const char *format, size_t length, char **text, size_t *size)
 {
     primitive_digits number = {{0}, 0, 0, 0};
     char buffer[640], *at = buffer;
     const char *result = buffer;
-    int precision = -1, format_code = 'G', lower = 0, fraction = 0, whole = 0;
+    int precision = -1, format_code = 'G', lower = 0;
     int floating = kind == 12 || kind == 13;
     uint64_t bits = input.bits, magnitude = 0;
     double absolute = 0.0;
@@ -1655,14 +1796,8 @@ static xxemul_status primitive_string(xxemul_dotnet_bcl_host *h, xxemul_dotnet_v
         goto copy;
     }
     if (length && format[0]) {
-        size_t i = 1;
-        while (i < length && format[i] && format[i] >= '0' && format[i] <= '9' && precision < 10) {
-            precision = 10 * (precision < 0 ? 0 : precision) + format[i++] - '0';
-        }
-        format_code = format[0];
-        lower = format_code >= 'a' && format_code <= 'z';
-        if (lower) format_code -= 'a' - 'A';
-        if ((i < length && format[i]) || format_code < 'A' || format_code > 'Z') format_code = 0;
+        format_code = primitive_format_code(format, length, &precision);
+        lower = format[0] >= 'a' && format[0] <= 'z';
     }
     if (floating) {
         double input_float;
@@ -1724,50 +1859,83 @@ static xxemul_status primitive_string(xxemul_dotnet_bcl_host *h, xxemul_dotnet_v
         if (number.negative) *at++ = '-';
         memcpy(at, number.text, (size_t)number.count);
         at += number.count;
-    } else if (format_code == 'G' || format_code == 'E') {
-        int general = format_code == 'G';
-        if (general) primitive_round_digits(&number, precision);
-        else {
-            if (precision < 0) precision = 6;
-            primitive_round_digits(&number, precision + 1);
-        }
-        if (number.negative) *at++ = '-';
-        if (!general || number.scale > precision || number.scale <= -4) {
-            int exponent = number.count ? number.scale - 1 : 0;
-            fraction = general ? (number.count ? number.count - 1 : 0) : precision;
-            number.scale = 1;
-            at = primitive_fixed_digits(at, &number, 1, fraction, 0);
-            *at++ = lower ? 'e' : 'E';
-            at += snprintf(at, sizeof(buffer) - (size_t)(at - buffer), "%+0*d", general ? 3 : 4, exponent);
-        } else {
-            fraction = number.count > number.scale ? number.count - number.scale : 0;
-            at = primitive_fixed_digits(at, &number, number.scale > 0 ? number.scale : 1, fraction, 0);
-        }
-    } else {
-        if (!format_code) return primitive_custom_format(h, format, length, number, text, size);
-        fraction = precision < 0 ? 2 : precision;
-        if (format_code == 'P') number.scale += 2;
-        primitive_round_digits(&number, number.scale + fraction);
-        whole = 1;
-        if (number.scale > whole) whole = number.scale;
-        if (number.negative) *at++ = format_code == 'C' ? '(' : '-';
-        if (format_code == 'C') {
-            memcpy(at, "\xc2\xa4", 2);
-            at += 2;
-        }
-        at = primitive_fixed_digits(at, &number, whole, fraction, format_code == 'N' || format_code == 'C' || format_code == 'P');
-        if (format_code == 'C' && number.negative) *at++ = ')';
-        if (format_code == 'P') {
-            *at++ = ' ';
-            *at++ = '%';
-        }
-    }
+    } else if (!format_code) return primitive_custom_format(h, format, length, number, text, size);
+    else at = primitive_standard_digits(at, sizeof(buffer), &number, format_code, lower, precision, current);
 copy:
     *size = (size_t)(at - buffer);
     *text = host_string(h, result, *size);
     return *text ? XXEMUL_STATUS_OK : XXEMUL_STATUS_LIMIT_REACHED;
 invalid:
-    return xxemul_dotnet_vm_raise_type(vm, "System.FormatException");
+    return xxemul_dotnet_vm_raise_detail(vm, "System.FormatException", "Format specifier was invalid.", NULL);
+}
+
+static const char *exception_message(xxemul_dotnet_vm *vm, uint32_t reference, char *buffer, size_t capacity);
+
+static void closed_type_brackets(char *text, size_t size)
+{
+    size_t i;
+    for (i = 0; i < size; ++i) {
+        if (text[i] == '<') text[i] = '[';
+        else if (text[i] == '>') text[i] = ']';
+    }
+}
+static xxemul_status format_append(xxemul_dotnet_bcl_host *h, bcl_object *buffer, const char *part, size_t size, size_t padding, int left);
+static xxemul_status stringify(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, xxemul_dotnet_value in, char **text, size_t *size);
+
+/* The VM uses angle brackets in signatures. Type.ToString uses square
+ * brackets for the corresponding closed type display. */
+/* Exception.ToString: the class, the message and the inner exceptions. The
+ * emulator keeps no stack trace, so the text has none. */
+static xxemul_status exception_string(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, xxemul_dotnet_value in,
+                                      const char *type, char **text, size_t *size)
+{
+    static const char arrow[] = " ---> ", end[] = "\r\n   --- End of inner exception stack trace ---";
+    custom_output out = {.host = h};
+    size_t nested = 0;
+    if (!strcmp(type, "System.AggregateException"))
+        return host_fail(h, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "ToString on %s is unsupported", type);
+    /* The inner exceptions are written here even if their classes override ToString. */
+    for (;;) {
+        char standard[512];
+        const char *message;
+        size_t length = 0;
+        xxemul_dotnet_value own;
+        int handled;
+        xxemul_status status = xxemul_dotnet_vm_object_override(vm, XXEMUL_DOTNET_OBJECT_MESSAGE, &in, 1, &own, &handled);
+        if (status != XXEMUL_STATUS_OK) {
+            host_free(h, out.buffer.bytes, out.buffer.capacity);
+            return status;
+        }
+        if (handled) message = own.bits ? get_string(vm, own, &length) : "";
+        else {
+            uint32_t reference = xxemul_dotnet_vm_exception_message(vm, (uint32_t)in.bits);
+            if (reference) message = get_string(vm, object_value(reference), &length);
+            else {
+                message = exception_message(vm, (uint32_t)in.bits, standard, sizeof(standard));
+                length = message ? strlen(message) : 0;
+            }
+        }
+        if (!message) out.status = XXEMUL_STATUS_DECODE_ERROR;
+        else {
+            size_t begin = out.buffer.length;
+            custom_append(&out, type, strlen(type));
+            /* As Type.ToString, write the type arguments in square brackets. */
+            if (out.status == XXEMUL_STATUS_OK && xxemul_dotnet_vm_closed_type(vm, type))
+                closed_type_brackets((char *)out.buffer.bytes + begin, out.buffer.length - begin);
+            if (length) {
+                custom_append(&out, ": ", 2);
+                custom_append(&out, message, length);
+            }
+        }
+        in = object_value(xxemul_dotnet_vm_exception_inner(vm, (uint32_t)in.bits));
+        if (!in.bits || out.status != XXEMUL_STATUS_OK) break;
+        type = xxemul_dotnet_vm_object_type(vm, (uint32_t)in.bits);
+        if (!type) out.status = XXEMUL_STATUS_DECODE_ERROR;
+        custom_append(&out, arrow, sizeof(arrow) - 1);
+        ++nested;
+    }
+    while (nested--) custom_append(&out, end, sizeof(end) - 1);
+    return custom_finish(&out, text, size);
 }
 
 static xxemul_status stringify_core(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, xxemul_dotnet_value in,
@@ -1798,7 +1966,7 @@ static xxemul_status stringify_core(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm 
         if (!strcmp(type, "System.Numerics.BigInteger")) return bcl_big_text(h, vm, in, text, size);
         if (!strcmp(type, "System.Decimal")) return bcl_decimal_text(h, vm, in, text, size);
         if (!strcmp(type, "System.DateTime") || !strcmp(type, "System.TimeSpan"))
-            return bcl_clock_format(h, vm, type, in, 0, NULL, 0, text, size);
+            return bcl_clock_format(h, vm, type, in, object_value(0), NULL, 0, text, size);
         if (!strncmp(type, "System.Collections.Generic.KeyValuePair`2<", sizeof("System.Collections.Generic.KeyValuePair`2<") - 1)) {
             const xxemul_dotnet_type *pair = xxemul_dotnet_vm_closed_type(vm, type);
             if (!pair || xxemul_dotnet_vm_unbox(vm, (uint32_t)in.bits, &unboxed) != XXEMUL_STATUS_OK)
@@ -1827,25 +1995,21 @@ static xxemul_status stringify_core(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm 
             const xxemul_dotnet_class *enumeration = xxemul_dotnet_vm_enum_type(vm, (uint32_t)in.bits);
             uint8_t primitive = xxemul_dotnet_primitive_type(type);
             if (enumeration) return enum_string(h, vm, enumeration, unboxed.bits, NULL, 0, text, size);
-            if (primitive) return primitive_string(h, vm, primitive, unboxed, NULL, 0, text, size);
+            if (primitive) return primitive_string(h, vm, primitive, unboxed, 0, NULL, 0, text, size);
             if (xxemul_dotnet_framework_struct(type) || xxemul_dotnet_framework_generic_struct(type))
                 return host_fail(h, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "ToString on %s is unsupported", type);
             if (integer(unboxed, &integer_value) || unboxed.kind == XXEMUL_DOTNET_VALUE_F)
                 return stringify_core(h, vm, unboxed, 0, text, size);
         }
+        if (xxemul_dotnet_vm_object_is(vm, (uint32_t)in.bits, "System.Exception") == 1)
+            return exception_string(h, vm, in, type, text, size);
         o = lookup(h, vm, (uint32_t)in.bits);
+        if (o && (o->kind == BCL_METHOD || o->kind == BCL_PROPERTY || o->kind == BCL_FIELD || o->kind == BCL_FRAMEWORK_MEMBER))
+            return bcl_member_text(h, vm, o, text, size);
         s = o && o->kind == BCL_TYPE && o->name ? o->name : type;
         *size = strlen(s);
         *text = host_string(h, s, *size);
-        if (*text && o && o->kind == BCL_TYPE && xxemul_dotnet_vm_closed_type(vm, s)) {
-            size_t i;
-            /* The VM uses angle brackets in signatures. Type.ToString uses
-             * square brackets for the corresponding closed type display. */
-            for (i = 0; i < *size; ++i) {
-                if ((*text)[i] == '<') (*text)[i] = '[';
-                else if ((*text)[i] == '>') (*text)[i] = ']';
-            }
-        }
+        if (*text && (s == type || (o && o->kind == BCL_TYPE)) && xxemul_dotnet_vm_closed_type(vm, s)) closed_type_brackets(*text, *size);
         return *text ? XXEMUL_STATUS_OK : XXEMUL_STATUS_LIMIT_REACHED;
     }
     if (integer(in, &integer_value)) snprintf(number, sizeof(number), "%" PRId64, integer_value);
@@ -1907,16 +2071,22 @@ static xxemul_status format_item(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm
     const char *name;
     uint8_t primitive;
     if (argument.kind != XXEMUL_DOTNET_VALUE_OBJECT) return XXEMUL_STATUS_DECODE_ERROR;
+    /* An empty format is the default one, as is a missing one. */
     if (!argument.bits) return stringify(h, vm, argument, text, size);
     type = xxemul_dotnet_vm_enum_type(vm, (uint32_t)argument.bits);
     name = xxemul_dotnet_vm_object_type(vm, (uint32_t)argument.bits);
     primitive = name ? xxemul_dotnet_primitive_type(name) : 0;
     if (name && !strcmp(name, "System.Guid"))
         return bcl_guid_format(h, vm, argument, spec, spec_size, text, size);
-    if (name && !strcmp(name, "System.Decimal") && spec_size)
-        return bcl_decimal_format(h, vm, argument, spec, spec_size, text, size);
     if (name && (!strcmp(name, "System.DateTime") || !strcmp(name, "System.TimeSpan")))
-        return bcl_clock_format(h, vm, name, argument, provider.bits != 0, spec, spec_size, text, size);
+        return bcl_clock_format(h, vm, name, argument, provider, spec, spec_size, text, size);
+    /* The numbers of a named culture can have other signs and separators. */
+    if (!type && ((primitive >= 4 && primitive <= 13) || (name && !strcmp(name, "System.Decimal"))) &&
+        !bcl_invariant_provider(h, vm, provider))
+        return host_fail(h, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "numbers of the culture '%s' are unsupported",
+                         bcl_culture_name(h, vm, provider));
+    if (name && !strcmp(name, "System.Decimal") && spec_size)
+        return bcl_decimal_format(h, vm, argument, !provider.bits, spec, spec_size, text, size);
     if (spec_size) {
         if (type) {
             xxemul_dotnet_value unboxed;
@@ -1926,7 +2096,7 @@ static xxemul_status format_item(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm
         if (primitive >= 4 && primitive <= 13) {
             xxemul_dotnet_value unboxed;
             xxemul_status status = xxemul_dotnet_vm_unbox(vm, (uint32_t)argument.bits, &unboxed);
-            return status == XXEMUL_STATUS_OK ? primitive_string(h, vm, primitive, unboxed, spec, spec_size, text, size) : status;
+            return status == XXEMUL_STATUS_OK ? primitive_string(h, vm, primitive, unboxed, !provider.bits, spec, spec_size, text, size) : status;
         }
     }
     if (!type && !primitive) {
@@ -1956,21 +2126,25 @@ static xxemul_status composite_format(xxemul_dotnet_bcl_host *h, xxemul_dotnet_v
     uint32_t array = 0;
     size_t size, at = 0;
     xxemul_status status = XXEMUL_STATUS_OK;
+    char *unescaped = NULL;
+    const char *message = "Input string was not in a correct format.";
     if (!strncmp(signature, "(System.IFormatProvider,", sizeof("(System.IFormatProvider,") - 1)) {
         if (arguments[0].kind != XXEMUL_DOTNET_VALUE_OBJECT) return XXEMUL_STATUS_DECODE_ERROR;
-        if (!bcl_invariant_provider(h, vm, arguments[0]))
+        if (!bcl_invariant_provider(h, vm, arguments[0]) && !bcl_culture_name(h, vm, arguments[0]))
             return host_fail(h, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "custom composite format providers are unsupported");
         provider = arguments[0];
         ++arguments;
         --count;
     }
     format = get_string(vm, *arguments++, &size);
-    if (!format) return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentNullException");
+    if (!format)
+        return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentNullException", "Value cannot be null.",
+                                             "format");
     --count;
     if (strstr(signature, "System.Object[])")) {
         if (arguments[0].kind != XXEMUL_DOTNET_VALUE_OBJECT || arguments[0].bits > UINT32_MAX) return XXEMUL_STATUS_DECODE_ERROR;
         array = (uint32_t)arguments[0].bits;
-        if (!array) return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentNullException");
+        if (!array) return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentNullException", "Value cannot be null.", "args");
         status = xxemul_dotnet_vm_array_length(vm, array, &count);
         if (status != XXEMUL_STATUS_OK) return status;
     }
@@ -1987,7 +2161,11 @@ static xxemul_status composite_format(xxemul_dotnet_bcl_host *h, xxemul_dotnet_v
             const char *spec = NULL;
             char *part;
             xxemul_dotnet_value argument;
-            if (format[at++] != '{' || !format_number(format, size, &at, &index) || index >= count) goto invalid;
+            if (format[at++] != '{' || !format_number(format, size, &at, &index)) goto invalid;
+            if (index >= count) {
+                message = "Index (zero based) must be greater than or equal to zero and less than the size of the argument list.";
+                goto invalid;
+            }
             if (at < size && format[at] == ',') {
                 ++at;
                 while (at < size && format[at] == ' ') ++at;
@@ -1998,8 +2176,12 @@ static xxemul_status composite_format(xxemul_dotnet_bcl_host *h, xxemul_dotnet_v
                 if (!format_number(format, size, &at, &alignment)) goto invalid;
             }
             if (at < size && format[at] == ':') {
-                begin = ++at;
-                while (at < size) {
+                /* Doubled braces stand for one brace also in the item's format. */
+                if (!unescaped && !(unescaped = host_alloc(h, size))) {
+                    status = XXEMUL_STATUS_LIMIT_REACHED;
+                    break;
+                }
+                for (++at; at < size; ++at) {
                     if (format[at] == '{' || format[at] == '}') {
                         if (at + 1 == size || format[at] != format[at + 1]) {
                             if (format[at] == '{') goto invalid;
@@ -2007,10 +2189,9 @@ static xxemul_status composite_format(xxemul_dotnet_bcl_host *h, xxemul_dotnet_v
                         }
                         ++at;
                     }
-                    ++at;
+                    unescaped[spec_size++] = format[at];
                 }
-                spec = format + begin;
-                spec_size = at - begin;
+                spec = unescaped;
             }
             if (at == size || format[at++] != '}') goto invalid;
             if (array) {
@@ -2030,11 +2211,13 @@ static xxemul_status composite_format(xxemul_dotnet_bcl_host *h, xxemul_dotnet_v
         if (status != XXEMUL_STATUS_OK) break;
     }
     if (status == XXEMUL_STATUS_OK) status = text_result(vm, buffer.length ? (const char *)buffer.bytes : "", buffer.length, out);
+    goto done;
+invalid:
+    status = xxemul_dotnet_vm_raise_detail(vm, "System.FormatException", message, NULL);
+done:
+    if (unescaped) host_free(h, unescaped, size);
     host_free(h, buffer.bytes, buffer.capacity);
     return status;
-invalid:
-    host_free(h, buffer.bytes, buffer.capacity);
-    return xxemul_dotnet_vm_raise_type(vm, "System.FormatException");
 }
 
 static const char console_newline[] = "\r\n";
@@ -2105,7 +2288,30 @@ static const char *exception_message(xxemul_dotnet_vm *vm, uint32_t reference, c
     message = exception_default(type);
     if (message) return message;
     snprintf(buffer, capacity, "Exception of type '%s' was thrown.", type);
+    if (strchr(type, '<')) closed_type_brackets(buffer, strlen(buffer));
     return buffer;
+}
+
+/* A constructor of a library exception. Without a message argument it stores
+ * the text of its own class, also for a derived class. A null argument
+ * selects the general text. */
+static xxemul_status exception_construct(xxemul_dotnet_vm *vm, xxemul_dotnet_value object, const char *base, int given,
+                                         xxemul_dotnet_value message, uint32_t inner)
+{
+    const char *type = xxemul_dotnet_vm_object_type(vm, (uint32_t)object.bits), *text = exception_default(base);
+    char general[512];
+    uint32_t reference = given ? (uint32_t)message.bits : 0;
+    if (type && !reference && (given ? exception_default(type) != NULL : text && strcmp(type, base))) {
+        xxemul_status status;
+        if (given) {
+            snprintf(general, sizeof(general), "Exception of type '%s' was thrown.", type);
+            text = general;
+        }
+        status = xxemul_dotnet_vm_new_string(vm, text, strlen(text), &reference);
+        if (status != XXEMUL_STATUS_OK) return status;
+    }
+    xxemul_dotnet_vm_set_exception(vm, (uint32_t)object.bits, reference, inner);
+    return XXEMUL_STATUS_OK;
 }
 
 static int framework_assembly(const char *assembly)
@@ -2283,7 +2489,9 @@ static int supported_signature(const xxemul_dotnet_method_info *method)
         S("System.Exception", ".ctor", "(System.String,System.Exception)System.Void"),
         S("System.Exception", "GetType", "()System.Type"),
         S("System.Exception", "get_Message", "()System.String"),
+        S("System.Exception", "ToString", "()System.String"),
         S("System.Exception", "get_InnerException", "()System.Exception"),
+        S("System.Exception", "get_HelpLink", "()System.String"),
         S("System.Type", "ToString", "()System.String"),
         S("System.Type", "get_FullName", "()System.String"),
         S("System.Type", "GetTypeFromHandle", "(System.RuntimeTypeHandle)System.Type"),
@@ -2821,7 +3029,8 @@ static xxemul_status primitive_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm 
             if (!bcl_invariant_provider(h, vm, args[count - 1]))
                 return host_fail(h, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "custom primitive format providers are unsupported");
         }
-        status = primitive_string(h, vm, kind, receiver, format, length, &text, &size);
+        status = primitive_string(h, vm, kind, receiver, !strstr(method->signature, "System.IFormatProvider") || !args[count - 1].bits,
+                                  format, length, &text, &size);
         if (status != XXEMUL_STATUS_OK) return status;
         status = text_result(vm, text, size, out);
         host_free(h, text, size + 1);
@@ -2866,8 +3075,8 @@ static xxemul_status primitive_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm 
 #include "xxemul_dotnet_legacy_collections.inc"
 #include "xxemul_dotnet_regex.inc"
 #include "xxemul_dotnet_xml.inc"
-#include "xxemul_dotnet_dynamic.inc"
 #include "xxemul_dotnet_reflection.inc"
+#include "xxemul_dotnet_dynamic.inc"
 
 static void bcl_roots_visit(const xxemul_dotnet_bcl_host *h, const xxemul_dotnet_vm *vm,
                             void (*visit)(void *, uint32_t), void *visitor)
@@ -2961,8 +3170,16 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
     bcl_object *o;
     xxemul_status status = XXEMUL_STATUS_OK;
     const xxemul_dotnet_program *program = xxemul_dotnet_vm_get_program(vm);
+    xxemul_dotnet_method_info inherited;
     *out = value(XXEMUL_DOTNET_VALUE_VOID, 0);
     ++h->statistics.service_calls;
+    /* base.Message in a class that extends ArgumentException and others. */
+    if (count == 1 && m->has_this && !strcmp(m->name, "get_Message") && strcmp(m->type_name, "System.Exception") &&
+        framework_assembly(m->assembly_name) && exception_default(m->type_name)) {
+        inherited = *m;
+        inherited.type_name = "System.Exception";
+        m = &inherited;
+    }
     if (m->flags & UINT32_C(0x2000)) {
         const xxemul_dotnet_pinvoke_info *native_binding = m->pinvoke;
         uint64_t before = h->remaining_native_instructions;
@@ -3113,15 +3330,27 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
             o = lookup(h, vm, (uint32_t)a[0].bits);
             if (o && o->kind == BCL_TYPE && o->name) {
                 const xxemul_dotnet_type *type = xxemul_dotnet_vm_closed_type(vm, o->name);
-                const char *nested, *dot;
+                const char *arguments = strchr(o->name, '<'), *end = arguments ? strrchr(o->name, '>') : NULL;
+                char *text;
+                size_t length, suffix;
                 s = type && type->argument_count && (type->element_type == 17 || type->element_type == 18) ?
                     xxemul_dotnet_type_name(program, type->token) : o->name;
-                if (!s || (type && (type->element_type == 20 || type->element_type == 29) && strchr(s, '<'))) goto unsupported;
-                nested = strrchr(s, '+');
-                dot = strrchr(s, '.');
-                if (nested) s = nested + 1;
-                else if (dot) s = dot + 1;
-                return text_result(vm, s, strlen(s), out);
+                if (!s) goto unsupported;
+                /* The name of List<Int32>[] is List`1[]. A compiler name such as <Main>b__0 has no arity. */
+                if (s != o->name || !end || !strchr(o->name, '`') || strchr(o->name, '`') > arguments) end = NULL;
+                length = end ? (size_t)(arguments - s) : strlen(s);
+                for (i = length; i && s[i - 1] != '+' && (s[i - 1] != '.' || memchr(s, '+', length)); --i) {}
+                s += i;
+                length -= i;
+                suffix = end ? strlen(++end) : 0;
+                if (!suffix) return text_result(vm, s, length, out);
+                text = host_alloc(h, length + suffix);
+                if (!text) return XXEMUL_STATUS_LIMIT_REACHED;
+                memcpy(text, s, length);
+                memcpy(text + length, end, suffix);
+                status = text_result(vm, text, length + suffix, out);
+                host_free(h, text, length + suffix);
+                return status;
             }
         }
         if (!strcmp(m->type_name, "System.Type")) {
@@ -3210,17 +3439,14 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
             if (status != XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION) return status;
         }
         if (!strcmp(m->name, ".ctor") && exception_default(m->type_name)) {
-            if (count == 1 && !strcmp(m->signature, "()System.Void")) return XXEMUL_STATUS_OK;
-            if (count == 3 && !strcmp(m->signature, "(System.String,System.Exception)System.Void")) {
-                xxemul_dotnet_vm_set_exception(vm, (uint32_t)a[0].bits, (uint32_t)a[1].bits, (uint32_t)a[2].bits);
-                return XXEMUL_STATUS_OK;
-            }
+            if (count == 1 && !strcmp(m->signature, "()System.Void"))
+                return exception_construct(vm, a[0], m->type_name, 0, object_value(0), 0);
+            if (count == 3 && !strcmp(m->signature, "(System.String,System.Exception)System.Void"))
+                return exception_construct(vm, a[0], m->type_name, 1, a[1], (uint32_t)a[2].bits);
             if (count == 2 && !strcmp(m->signature, "(System.String)System.Void") &&
                 strcmp(m->type_name, "System.ArgumentNullException") && strcmp(m->type_name, "System.ArgumentOutOfRangeException") &&
-                strcmp(m->type_name, "System.ObjectDisposedException")) {
-                xxemul_dotnet_vm_set_exception(vm, (uint32_t)a[0].bits, (uint32_t)a[1].bits, 0);
-                return XXEMUL_STATUS_OK;
-            }
+                strcmp(m->type_name, "System.ObjectDisposedException"))
+                return exception_construct(vm, a[0], m->type_name, 1, a[1], 0);
         }
         if (!count && !strcmp(m->type_name, "System.IntPtr") && !strcmp(m->name, "get_Size") &&
             !strcmp(m->signature, "()System.Int32")) {
@@ -3396,7 +3622,8 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
         host_free(h, text, n + 1);
         return status;
     }
-    if ((t == TYPE_System_Object || t == TYPE_System_ValueType || t == TYPE_System_Type || t == TYPE_System_Version) && name == METHOD_ToString && count == 1) {
+    if ((t == TYPE_System_Object || t == TYPE_System_ValueType || t == TYPE_System_Type || t == TYPE_System_Version ||
+         t == TYPE_System_Exception) && name == METHOD_ToString && count == 1) {
         char *text;
         status = stringify_core(h, vm, a[0], 0, &text, &n);
         if (status != XXEMUL_STATUS_OK) return status;
@@ -3419,6 +3646,11 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
             }
             s = exception_message(vm, (uint32_t)a[0].bits, buffer, sizeof(buffer));
             return text_result(vm, s, strlen(s), out);
+        }
+        /* Its setter is unsupported, so there is never a link. */
+        if (count == 1 && !strcmp(m->name, "get_HelpLink")) {
+            *out = object_value(0);
+            return XXEMUL_STATUS_OK;
         }
         if (name == METHOD_get_InnerException && count == 1) {
             *out = object_value(xxemul_dotnet_vm_exception_inner(vm, (uint32_t)a[0].bits));
@@ -3514,7 +3746,14 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
         }
         if (count > begin + 1) {
             xxemul_dotnet_value formatted;
-            status = composite_format(h, vm, m->signature, a + begin, count - begin, &formatted);
+            const char *signature = m->signature;
+            xxemul_dotnet_value absent[3] = {a[begin]};
+            /* Console, unlike TextWriter, takes a null array as two null values. */
+            if (t == TYPE_System_Console && count == 2 && !a[1].bits && a[1].kind == XXEMUL_DOTNET_VALUE_OBJECT &&
+                strstr(signature, "System.Object[])")) {
+                absent[1] = absent[2] = object_value(0);
+                status = composite_format(h, vm, "(System.String,System.Object,System.Object)System.Void", absent, 3, &formatted);
+            } else status = composite_format(h, vm, signature, a + begin, count - begin, &formatted);
             if (status != XXEMUL_STATUS_OK) return status;
             s = get_string(vm, formatted, &n);
             if (!s) return XXEMUL_STATUS_DECODE_ERROR;
@@ -3540,7 +3779,7 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
                 status = text ? XXEMUL_STATUS_OK : XXEMUL_STATUS_LIMIT_REACHED;
             } else if (!strcmp(m->signature, "(System.Single)System.Void") || !strcmp(m->signature, "(System.Double)System.Void")) {
                 uint8_t primitive = !strcmp(m->signature, "(System.Single)System.Void") ? 12 : 13;
-                status = primitive_string(h, vm, primitive, a[begin], NULL, 0, &text, &n);
+                status = primitive_string(h, vm, primitive, a[begin], 0, NULL, 0, &text, &n);
             } else status = stringify(h, vm, a[begin], &text, &n);
             if (status != XXEMUL_STATUS_OK) return status;
             status = emit(h, channel, text, n);
@@ -3602,7 +3841,8 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
             if (status == XXEMUL_STATUS_OK) {
                 o->module = owner;
                 o->index = entry;
-                if (owner->program == program) o->reflected_type = program->methods[entry].owner_token;
+                if (owner->program == program)
+                    o->reflected_type = o->declaring_type = xxemul_dotnet_type_name(program, program->methods[entry].owner_token);
                 *out = object_value(o->reference);
             }
             return status;
@@ -3625,7 +3865,7 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
             return XXEMUL_STATUS_OK;
         }
         if (name == METHOD_Invoke && count == 3 && o->module && o->module->program == program)
-            return reflection_invoke(h, vm, o->index, a[1], a[2], out);
+            return reflection_invoke(h, vm, o->declaring_type, o->index, a[1], a[2], out);
         if (name == METHOD_Invoke) return reflected_invoke(h, vm, o, a, count, out);
     }
     if (t == TYPE_System_Resources_ResourceManager) {
@@ -4205,6 +4445,7 @@ void xxemul_dotnet_bcl_host_destroy(xxemul_dotnet_bcl_host *h)
         host_free(h, m, sizeof(*m));
     }
     vfs_clear(h);
+    free(h->clock_culture);
     host_free(h, h->entry_path, strlen(h->entry_path) + 1);
     free(h);
 }

@@ -182,6 +182,7 @@ static xxemul_status bcl_argument_exception(xxemul_dotnet_bcl_host *h, xxemul_do
     uint32_t parameter, message;
     const char *name;
     size_t length;
+    char general[512];
     if (count == 1 && !strcmp(m->name, "get_ParamName") && !strcmp(m->signature, "()System.String")) {
         parameter = xxemul_dotnet_vm_exception_parameter(vm, (uint32_t)a[0].bits);
         details = lookup(h, vm, (uint32_t)a[0].bits);
@@ -199,9 +200,14 @@ static xxemul_status bcl_argument_exception(xxemul_dotnet_bcl_host *h, xxemul_do
     if (name && length) {
         static const char suffix[] = "\r\nParameter name: ";
         const char *text = message ? get_string(vm, object_value(message), NULL) : exception_default(m->type_name);
+        const char *type = xxemul_dotnet_vm_object_type(vm, (uint32_t)a[0].bits);
         size_t text_length;
         char *combined;
         xxemul_status status;
+        if (count == 3 && !message && type) {
+            snprintf(general, sizeof(general), "Exception of type '%s' was thrown.", type);
+            text = general;
+        }
         if (!text) return XXEMUL_STATUS_DECODE_ERROR;
         if (message) get_string(vm, object_value(message), &text_length);
         else text_length = strlen(text);
@@ -216,6 +222,5 @@ static xxemul_status bcl_argument_exception(xxemul_dotnet_bcl_host *h, xxemul_do
     details = attach(h, vm, (uint32_t)a[0].bits, BCL_EXCEPTION_DETAILS);
     if (!details) return XXEMUL_STATUS_LIMIT_REACHED;
     details->source = parameter;
-    xxemul_dotnet_vm_set_exception(vm, (uint32_t)a[0].bits, message, 0);
-    return XXEMUL_STATUS_OK;
+    return exception_construct(vm, a[0], m->type_name, count == 3 || message, object_value(message), 0);
 }

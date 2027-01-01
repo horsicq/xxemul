@@ -102,7 +102,7 @@ static xxemul_status win_managed_structure(xxemul_dotnet_vm *vm, win_managed_buf
             if (unpack) {
                 for (i = 0; i < width; ++i) item.bits |= (uint64_t)bytes[offset + i] << (8 * i);
                 if (kind == 2) item.bits = !!item.bits;
-                status = xxemul_dotnet_vm_write_field(vm, rid - 1u, argument, item);
+                status = xxemul_dotnet_vm_write_field(vm, NULL, rid - 1u, argument, item);
             } else {
                 status = xxemul_dotnet_vm_read_field(vm, rid - 1u, argument, &item);
                 if (status != XXEMUL_STATUS_OK) return status;

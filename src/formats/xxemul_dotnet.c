@@ -20,7 +20,7 @@
 #define DN_ARGUMENT_LIMIT ((size_t)1024)
 #define DN_LOCAL_LIMIT ((size_t)65534)
 #define DN_NATIVE_ARGUMENT_LIMIT ((size_t)64)
-#define DN_DEPTH_LIMIT 32
+#define DN_DEPTH_LIMIT 100
 #define DN_WORK_LIMIT ((size_t)128 * 1024 * 1024)
 #define DN_TOKEN(table, rid) (((uint32_t)(table) << 24) | (uint32_t)(rid))
 
@@ -1509,6 +1509,18 @@ static uint8_t dn_attribute_usage(const uint8_t *blob, size_t length)
     return at == length ? usage : 0;
 }
 
+/* The method with this row of the Param table. */
+static xxemul_dotnet_method *dn_param_method(dn_loader *loader, uint32_t rid)
+{
+    size_t low = 0, high = loader->program->method_def_count;
+    while (low < high) {
+        size_t middle = (low + high) / 2;
+        if (loader->program->methods[middle].first_param <= rid) low = middle + 1;
+        else high = middle;
+    }
+    return low ? loader->program->methods + low - 1 : NULL;
+}
+
 static int dn_load_enum_names(dn_loader *loader)
 {
     const xx_dotnet_inspect_cli *cli = loader->cli;
@@ -1520,7 +1532,8 @@ static int dn_load_enum_names(dn_loader *loader)
         uint32_t parent;
         unsigned kind, width, byte_index;
         size_t size, capacity;
-        const xxemul_dotnet_field *field;
+        const uint8_t *cursor;
+        xxemul_dotnet_field *field;
         xxemul_dotnet_class *type;
         xxemul_dotnet_enum_member *member;
         if (!row) return 0;
@@ -1530,6 +1543,12 @@ static int dn_load_enum_names(dn_loader *loader)
         if ((parent >> 24) != 4) continue;
         field = &program->fields[(parent & 0xffffff) - 1];
         type = &program->types[(field->owner_token & 0xffffff) - 1];
+        if ((field->flags & 0x50) == 0x50) {
+            cursor = row;
+            /* The blob stays in the image data of the program. */
+            if (dn_blob(loader, dn_index(&cursor, cli->nBlobIndexSize), &field->constant_data, &field->constant_size)) field->constant = (uint8_t)kind;
+            else return 0;
+        }
         if (!type->enum_kind || (field->flags & 0x50) != 0x50) continue;
         width = 1u << ((type->enum_kind - 4u) / 2u);
         capacity = type->field_end - type->field_begin;
@@ -1563,6 +1582,12 @@ static int dn_load_enum_names(dn_loader *loader)
             method && method <= program->method_def_count)
             program->methods[method - 1].property_token = DN_TOKEN(23, association >> 1);
     }
+    for (rid = 1; !cli->pRows[7] && rid <= cli->pRows[8]; ++rid) {
+        const uint8_t *row = dn_row(loader, 8, rid);
+        xxemul_dotnet_method *method = dn_param_method(loader, rid);
+        if (!row) return 0;
+        if (method && (xxemul_dotnet_u16(row) & 0x10)) method->optional = 1;
+    }
     for (rid = 1; rid <= cli->pRows[12]; ++rid) {
         const uint8_t *row = dn_row(loader, 12, rid);
         uint32_t parent, constructor;
@@ -1572,6 +1597,12 @@ static int dn_load_enum_names(dn_loader *loader)
             !dn_coded_token(loader, 5, dn_index(&row, cli->nCustomAttributeTypeSize), &constructor)) return 0;
         if ((parent >> 24) == 32 && (constructor >> 24) == 10)
             dn_target_framework(loader, constructor, dn_index(&row, cli->nBlobIndexSize));
+        if ((parent >> 24) == 8 && (constructor >> 24) == 10 && !cli->pRows[7]) {
+            method = program->memberref_map[(constructor & 0xffffff) - 1];
+            if (method < program->method_count && !strcmp(program->methods[method].info.type_name, "System.ParamArrayAttribute") &&
+                dn_param_method(loader, parent & 0xffffff))
+                dn_param_method(loader, parent & 0xffffff)->params_array = 1;
+        }
         if ((parent >> 24) != 2 && (parent >> 24) != 4 && (parent >> 24) != 6 && (parent >> 24) != 23) continue;
         if ((constructor >> 24) == 6) {
             const uint8_t *blob;
@@ -1861,6 +1892,7 @@ static int dn_load_methods(dn_loader *loader)
             param = dn_index(&row, cli->pIndexSize[cli->pRows[7] ? 7 : 8]);
             if (param < previous_param || param > cli->pRows[cli->pRows[7] ? 7 : 8] + 1) return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
             previous_param = param;
+            method->first_param = param;
         } else {
             if (!dn_coded_token(loader, 2, dn_index(&row, cli->nMemberRefParentSize), &parent) || !parent) return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
             name_index = dn_index(&row, cli->nStringIndexSize);

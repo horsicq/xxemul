@@ -789,7 +789,18 @@ static xxemul_status linq_query(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm,
     int64_t number, limit;
     xxemul_status status;
     if (operation == LINQ_EMPTY) {
+        /* .NET Framework returns one empty array for each type. */
+        xxemul_dotnet_method_info info = {0};
+        size_t length = strlen(p.element->name) + 5;
+        char *text;
         if (count) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        text = host_alloc(h, length);
+        if (!text) return XXEMUL_STATUS_LIMIT_REACHED;
+        snprintf(text, length, "()%s[]", p.element->name);
+        info.signature = text;
+        status = everyday_array_empty(h, vm, &info, result);
+        host_free(h, text, length);
+        return status;
     } else if (operation == LINQ_RANGE || operation == LINQ_REPEAT) {
         if (count != 2 || !integer(a[1], &limit) || limit > INT32_MAX) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         if (limit < 0) return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentOutOfRangeException");
@@ -1640,7 +1651,7 @@ static xxemul_status tuple_format(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *v
             continue;
         }
         primitive = collection_primitive(field_type);
-        if (primitive) status = primitive_string(h, vm, primitive, item, NULL, 0, &text, &length);
+        if (primitive) status = primitive_string(h, vm, primitive, item, 0, NULL, 0, &text, &length);
         else {
             if (item.kind != XXEMUL_DOTNET_VALUE_OBJECT) {
                 uint32_t reference;

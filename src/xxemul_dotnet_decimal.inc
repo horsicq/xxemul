@@ -438,12 +438,12 @@ static xxemul_status bcl_decimal_text(xxemul_dotnet_bcl_host *h, xxemul_dotnet_v
 }
 
 static xxemul_status bcl_decimal_format(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, xxemul_dotnet_value input,
-                                        const char *format, size_t length, char **text, size_t *size)
+                                        int current, const char *format, size_t length, char **text, size_t *size)
 {
     decimal_number number;
     primitive_digits digits = {{0}, 0, 0, 0};
-    char reversed[29], buffer[240], *out = buffer;
-    int whole = 0, fraction = 0, use_grouping = 0, i;
+    char reversed[29], buffer[640], *out = buffer;
+    int code, precision, i;
     xxemul_status status;
     if (!length || (length == 1 && (format[0] == 'G' || format[0] == 'g')))
         return bcl_decimal_text(h, vm, input, text, size);
@@ -454,20 +454,13 @@ static xxemul_status bcl_decimal_format(xxemul_dotnet_bcl_host *h, xxemul_dotnet
     for (i = 0; i < digits.count; ++i) digits.text[i] = reversed[digits.count - i - 1];
     digits.scale = digits.count ? digits.count - (int)number.scale : 0;
     digits.negative = number.negative && digits.count != 0;
-    if (format[0] == 'F' || format[0] == 'f' || format[0] == 'N' || format[0] == 'n') {
-        size_t at;
-        use_grouping = format[0] == 'N' || format[0] == 'n';
-        for (at = 1; at < length; ++at) {
-            if (format[at] < '0' || format[at] > '9' || fraction > 9) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            fraction = fraction * 10 + format[at] - '0';
-        }
-        if (length == 1) fraction = 2;
-        primitive_round_digits(&digits, digits.scale + fraction);
-        whole = 1;
-    } else return primitive_custom_format(h, format, length, digits, text, size);
-    if (digits.scale > whole) whole = digits.scale;
-    if (digits.negative) *out++ = '-';
-    out = primitive_fixed_digits(out, &digits, whole, fraction, use_grouping);
+    code = primitive_format_code(format, length, &precision);
+    if (!code) return primitive_custom_format(h, format, length, digits, text, size);
+    /* Unlike G, a precision drops the trailing zeros. G0 has 29 digits. */
+    if (code == 'G' && precision <= 0) precision = 29;
+    if (!strchr("CEFGNP", code))
+        return xxemul_dotnet_vm_raise_detail(vm, "System.FormatException", "Format specifier was invalid.", NULL);
+    out = primitive_standard_digits(out, sizeof(buffer), &digits, code, format[0] >= 'a', precision, current);
     *size = (size_t)(out - buffer);
     *text = host_string(h, buffer, *size);
     return *text ? XXEMUL_STATUS_OK : XXEMUL_STATUS_LIMIT_REACHED;
@@ -718,6 +711,7 @@ static xxemul_status decimal_to_string(xxemul_dotnet_bcl_host *h, xxemul_dotnet_
 {
     char *text;
     const char *format = NULL;
+    int current = 1;
     size_t format_length = 0, length, i;
     xxemul_status status;
     for (i = 1; i < count; ++i) {
@@ -729,8 +723,9 @@ static xxemul_status decimal_to_string(xxemul_dotnet_bcl_host *h, xxemul_dotnet_
             }
         } else if (strcmp(type, "System.IFormatProvider") || !bcl_invariant_provider(h, vm, a[i]))
             return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        else current = !a[i].bits;
     }
-    status = bcl_decimal_format(h, vm, a[0], format, format_length, &text, &length);
+    status = bcl_decimal_format(h, vm, a[0], current, format, format_length, &text, &length);
     if (status != XXEMUL_STATUS_OK) return status;
     status = text_result(vm, text, length, result);
     host_free(h, text, length + 1);

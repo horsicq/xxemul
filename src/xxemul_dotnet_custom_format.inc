@@ -122,6 +122,8 @@ static xxemul_status primitive_custom_format(xxemul_dotnet_bcl_host *h, const ch
         exponent = number.scale - section->whole;
         number.scale = section->whole;
     }
+    /* A zero with an exponent fills all places before the point. */
+    if (!number.count && section->scientific) section->required_whole = section->whole;
     fraction = number.count - number.scale;
     if (fraction < section->required_fraction) fraction = section->required_fraction;
     if (fraction > section->fraction) fraction = section->fraction;

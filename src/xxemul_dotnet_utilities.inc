@@ -380,49 +380,150 @@ static xxemul_status datetime_parse_exact(xxemul_dotnet_bcl_host *h, xxemul_dotn
     } else return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     if (length != expected || text[4] != '-' || text[7] != '-' || !clock_digits(text, 4, &year) ||
         !clock_digits(text + 5, 2, &month) || !clock_digits(text + 8, 2, &day) || !datetime_date(year, month, day, &ticks))
-        return xxemul_dotnet_vm_raise_type(vm, "System.FormatException");
+        return xxemul_dotnet_vm_raise_detail(vm, "System.FormatException", "String was not recognized as a valid DateTime.", NULL);
     if ((expected > 10 && (text[10] != separator || text[13] != ':' || !clock_digits(text + 11, 2, &hours) ||
                            !clock_digits(text + 14, 2, &minutes))) ||
         (expected == 19 && (text[16] != ':' || !clock_digits(text + 17, 2, &seconds))) ||
         !datetime_time(hours, minutes, seconds, &time_ticks))
-        return xxemul_dotnet_vm_raise_type(vm, "System.FormatException");
+        return xxemul_dotnet_vm_raise_detail(vm, "System.FormatException", "String was not recognized as a valid DateTime.", NULL);
     return clock_struct(vm, &clock_datetime, ticks + time_ticks, out);
 }
 
-static int datetime_default_english(void)
+/* The names and patterns of a culture. NULL is unknown. */
+typedef struct clock_culture {
+    const char *days[7], *short_days[7], *months[12], *genitive_months[12], *short_months[12];
+    const char *period[2], *date_separator, *time_separator, *decimal, *era;
+    const char *short_date, *long_date, *short_time, *long_time, *month_day, *year_month;
+    char name[96]; /* Then the storage of a Windows locale. */
+    char pool[8192];
+} clock_culture;
+
+#define CLOCK_ENGLISH_NAMES \
+    .days = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"}, \
+    .short_days = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"}, \
+    .months = {"January", "February", "March", "April", "May", "June", "July", "August", "September", "October", \
+               "November", "December"}, \
+    .genitive_months = {"January", "February", "March", "April", "May", "June", "July", "August", "September", "October", \
+                        "November", "December"}, \
+    .short_months = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"}, \
+    .period = {"AM", "PM"}, .date_separator = "/", .time_separator = ":", .decimal = "."
+
+static const clock_culture clock_invariant = {
+    CLOCK_ENGLISH_NAMES, .era = "A.D.",
+    .short_date = "MM/dd/yyyy", .long_date = "dddd, dd MMMM yyyy", .short_time = "HH:mm", .long_time = "HH:mm:ss",
+    .month_day = "MMMM dd", .year_month = "yyyy MMMM"
+};
+
+#ifdef _WIN32
+static size_t clock_locale_text(const wchar_t *name, LCTYPE type, char *text, size_t capacity)
+{
+    wchar_t wide[128];
+    int length = type & 0x80000000u ?
+        GetCalendarInfoEx(name, CAL_GREGORIAN, NULL, type & 0x7fffffffu, wide, 128, NULL) :
+        GetLocaleInfoEx(name, type, wide, 128);
+    if (length <= 0) return 0;
+    length = WideCharToMultiByte(CP_UTF8, 0, wide, -1, text, (int)capacity, NULL, NULL);
+    return length > 0 ? (size_t)length : 0;
+}
+#endif
+
+/* The current culture has an empty name on Windows. Elsewhere it is unknown,
+ * so only numeric fields and literal text can be written. */
+static xxemul_status clock_culture_load(const char *name, clock_culture *culture)
 {
 #ifdef _WIN32
-    static const struct { LCTYPE type; const char *value; } patterns[] = {
-        {LOCALE_ICALENDARTYPE, "1"}, {LOCALE_SSHORTDATE, "M/d/yyyy"},
-        {LOCALE_STIMEFORMAT, "h:mm:ss tt"}, {LOCALE_SSHORTTIME, "h:mm tt"},
-        {LOCALE_S1159, "AM"}, {LOCALE_S2359, "PM"}
+    static const struct { size_t offset; LCTYPE type; unsigned count; } fields[] = {
+        {offsetof(clock_culture, days[1]), LOCALE_SDAYNAME1, 6}, {offsetof(clock_culture, days), LOCALE_SDAYNAME7, 1},
+        {offsetof(clock_culture, short_days[1]), LOCALE_SABBREVDAYNAME1, 6},
+        {offsetof(clock_culture, short_days), LOCALE_SABBREVDAYNAME7, 1},
+        {offsetof(clock_culture, months), LOCALE_SMONTHNAME1, 12},
+        {offsetof(clock_culture, genitive_months), LOCALE_SMONTHNAME1 | 0x10000000, 12},
+        {offsetof(clock_culture, short_months), LOCALE_SABBREVMONTHNAME1, 12},
+        {offsetof(clock_culture, period), LOCALE_S1159, 2}, {offsetof(clock_culture, date_separator), LOCALE_SDATE, 1},
+        {offsetof(clock_culture, time_separator), LOCALE_STIME, 1}, {offsetof(clock_culture, decimal), LOCALE_SDECIMAL, 1},
+        {offsetof(clock_culture, era), 0x80000000u | CAL_SERASTRING, 1},
+        {offsetof(clock_culture, short_date), LOCALE_SSHORTDATE, 1}, {offsetof(clock_culture, long_date), LOCALE_SLONGDATE, 1},
+        {offsetof(clock_culture, short_time), 0x79 /* LOCALE_SSHORTTIME */, 1},
+        {offsetof(clock_culture, long_time), LOCALE_STIMEFORMAT, 1},
+        {offsetof(clock_culture, month_day), 0x78 /* LOCALE_SMONTHDAY */, 1},
+        {offsetof(clock_culture, year_month), LOCALE_SYEARMONTH, 1}
     };
-    char buffer[64];
-    size_t i;
-    if (GetUserDefaultLCID() != MAKELCID(MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US), SORT_DEFAULT)) return 0;
-    for (i = 0; i < sizeof(patterns) / sizeof(*patterns); ++i) {
-        if (!GetLocaleInfoA(LOCALE_USER_DEFAULT, patterns[i].type, buffer, (int)sizeof(buffer)) || strcmp(buffer, patterns[i].value))
-            return 0;
+    wchar_t wide[LOCALE_NAME_MAX_LENGTH];
+    char calendar[16];
+    size_t used = 0, i, size;
+    unsigned j;
+    memset(culture, 0, sizeof(*culture));
+    if (*name && !MultiByteToWideChar(CP_UTF8, 0, name, -1, wide, LOCALE_NAME_MAX_LENGTH)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    size = clock_locale_text(*name ? wide : NULL, LOCALE_ICALENDARTYPE, calendar, sizeof(calendar));
+    if (!size || strcmp(calendar, "1")) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION; /* Another calendar. */
+    for (i = 0; i < sizeof(fields) / sizeof(*fields); ++i) for (j = 0; j < fields[i].count; ++j) {
+        size = clock_locale_text(*name ? wide : NULL, fields[i].type + j, culture->pool + used, sizeof(culture->pool) - used);
+        if (!size) continue;
+        ((const char **)((char *)culture + fields[i].offset))[j] = culture->pool + used;
+        used += size;
     }
-    return 1;
 #else
-    return 0;
+    (void)name;
+    memset(culture, 0, sizeof(*culture));
 #endif
+    return XXEMUL_STATUS_OK;
 }
 
-static xxemul_status datetime_custom(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, uint64_t ticks,
-                                     int numeric_only, const char *format, size_t length, char **text, size_t *written)
+/* The culture of a format provider. The host keeps the last one. */
+static xxemul_status clock_provider(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, xxemul_dotnet_value provider,
+                                    const clock_culture **culture)
 {
-    static const char *const weekdays[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
-    static const char *const months[] = {"January", "February", "March", "April", "May", "June", "July", "August",
-                                         "September", "October", "November", "December"};
+    const char *name = "";
+    clock_culture *cache = h->clock_culture;
+    xxemul_status status;
+    if (provider.bits) {
+        if (bcl_invariant_provider(h, vm, provider)) {
+            *culture = &clock_invariant;
+            return XXEMUL_STATUS_OK;
+        }
+        name = bcl_culture_name(h, vm, provider);
+        if (!name) return host_fail(h, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "custom date format providers are unsupported");
+    }
+    if (!cache || strcmp(cache->name, name)) {
+        if (!cache && !(cache = h->clock_culture = calloc(1, sizeof(*cache)))) return XXEMUL_STATUS_OUT_OF_MEMORY;
+        status = clock_culture_load(name, cache);
+        if (status != XXEMUL_STATUS_OK) {
+            free(cache);
+            h->clock_culture = NULL;
+            return host_fail(h, status, "dates of the culture '%s' are unsupported", *name ? name : "current");
+        }
+        snprintf(cache->name, sizeof(cache->name), "%s", name);
+    }
+    *culture = cache;
+    return XXEMUL_STATUS_OK;
+}
+
+/* The month name after or before a day number has the genitive form. */
+static int datetime_genitive(const char *format, size_t length, size_t begin, size_t end)
+{
+    size_t at = begin, run;
+    while (at && format[at - 1] != 'd') --at;
+    if (at) {
+        for (run = 0; at > run && format[at - run - 1] == 'd'; ++run) {}
+        if (run <= 2) return 1;
+    }
+    for (at = end; at < length && format[at] != 'd'; ++at) {}
+    for (run = 0; at + run < length && format[at + run] == 'd'; ++run) {}
+    return run == 1 || run == 2;
+}
+
+static xxemul_status datetime_custom(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, uint64_t data, const clock_culture *culture,
+                                     const char *format, size_t length, char **text, size_t *written)
+{
+    char message[80] = "Input string was not in a correct format.";
+    const uint64_t ticks = data & datetime_tick_mask;
     unsigned year, month, day, hour = (unsigned)(ticks / (datetime_second * 3600) % 24);
     custom_output out = {.host = h};
     size_t at = 0;
     datetime_parts(ticks, &year, &month, &day);
     while (at < length && out.status == XXEMUL_STATUS_OK) {
         char c = format[at++], buffer[32];
-        size_t run = 1;
+        size_t run = 1, begin = at - 1;
         unsigned field;
         int n;
         if (c == '%') {
@@ -436,7 +537,10 @@ static xxemul_status datetime_custom(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm
                 if (format[at] == '\\' && ++at == length) goto invalid;
                 custom_append(&out, format + at++, 1);
             }
-            if (at == length) goto invalid;
+            if (at == length) {
+                snprintf(message, sizeof(message), "Cannot find a matching quote character for the character '%c'.", c);
+                goto invalid;
+            }
             ++at;
             continue;
         }
@@ -445,12 +549,25 @@ static xxemul_status datetime_custom(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm
             custom_append(&out, format + at++, 1);
             continue;
         }
-        /* Numeric Gregorian fields and literal separators need no localized
-         * strings. Quoting and escaping above make even '/' and ':' literal. */
-        if (numeric_only && (c == '/' || c == ':' || c == 'g' || c == 't' ||
-                             ((c == 'M' || c == 'd') && run >= 3))) {
-            out.status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            break;
+        if (((c == 'd' || c == 'M') && run >= 3) || c == 't' || c == 'g' || c == '/' || c == ':' || c == 'K') {
+            const char *name;
+            size_t size;
+            if (c == 'd') name = (run == 3 ? culture->short_days : culture->days)[(ticks / datetime_day + 1) % 7];
+            else if (c == 'M') name = (run == 3 ? culture->short_months :
+                datetime_genitive(format, length, begin, at) ? culture->genitive_months : culture->months)[month - 1];
+            else if (c == 't') name = culture->period[hour >= 12];
+            else if (c == 'g') name = culture->era;
+            else if (c == 'K') name = data >> 62 == 0 ? "" : data >> 62 == 1 ? "Z" : NULL; /* A local time needs its zone. */
+            else name = c == '/' ? culture->date_separator : culture->time_separator;
+            if (!name) {
+                out.status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                break;
+            }
+            size = strlen(name);
+            if (c == 't' && run == 1 && size)
+                for (size = 1; ((unsigned char)name[size] & 0xc0) == 0x80; ++size) {}
+            custom_append(&out, name, size);
+            continue;
         }
         if (c == 'y') {
             field = run <= 2 ? year % 100 : year;
@@ -458,10 +575,6 @@ static xxemul_status datetime_custom(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm
                 custom_append(&out, "0", 1);
                 --run;
             }
-        } else if ((c == 'd' || c == 'M') && run >= 3) {
-            const char *name = c == 'd' ? weekdays[(ticks / datetime_day + 1) % 7] : months[month - 1];
-            custom_append(&out, name, run == 3 ? 3 : strlen(name));
-            continue;
         } else if (c == 'd') field = day;
         else if (c == 'M') field = month;
         else if (c == 'H') field = hour;
@@ -475,13 +588,7 @@ static xxemul_status datetime_custom(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm
             if (!run && out.buffer.length && out.buffer.bytes[out.buffer.length - 1] == '.') --out.buffer.length;
             custom_append(&out, buffer, run);
             continue;
-        } else if (c == 't') {
-            custom_append(&out, hour < 12 ? "AM" : "PM", run == 1 ? 1 : 2);
-            continue;
-        } else if (c == 'g') {
-            custom_append(&out, "A.D.", 4);
-            continue;
-        } else if (c == 'z' || c == 'K') {
+        } else if (c == 'z') {
             out.status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             break;
         } else {
@@ -496,54 +603,43 @@ static xxemul_status datetime_custom(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm
     return custom_finish(&out, text, written);
 invalid:
     host_free(h, out.buffer.bytes, out.buffer.capacity);
-    return xxemul_dotnet_vm_raise_type(vm, "System.FormatException");
+    return xxemul_dotnet_vm_raise_detail(vm, "System.FormatException", message, NULL);
 }
 
-static xxemul_status datetime_text(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, uint64_t ticks, int invariant,
-                                   const char *format, size_t format_length, char **result, size_t *written)
+/* A standard format stands for a pattern of the culture. */
+static xxemul_status datetime_text(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, uint64_t data, const clock_culture *culture,
+                                   const char *format, size_t length, char **result, size_t *written)
 {
-    char text[64];
-    size_t capacity = sizeof(text);
-    unsigned year, month, day, hours, minutes, seconds;
-    char standard = format_length == 1 ? format[0] : format_length ? 0 : 'G';
-    unsigned clock_hour;
-    const char *period;
-    int length;
-    const int numeric_only = !invariant && standard != 's' && !datetime_default_english();
-#ifdef _WIN32
-    /* Keep using the Windows locale and calendar check for the current culture. */
-    if (numeric_only) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-#endif
-    if (!standard) return datetime_custom(h, vm, ticks, numeric_only, format, format_length, result, written);
-    if (numeric_only) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    datetime_parts(ticks, &year, &month, &day);
-    hours = (unsigned)(ticks / (datetime_second * 3600) % 24);
-    minutes = (unsigned)(ticks / (datetime_second * 60) % 60);
-    seconds = (unsigned)(ticks / datetime_second % 60);
-    clock_hour = (hours + 11) % 12 + 1;
-    period = hours < 12 ? "AM" : "PM";
-    if (standard == 's')
-        length = snprintf(text, capacity, "%04u-%02u-%02uT%02u:%02u:%02u", year, month, day, hours, minutes, seconds);
-    else if (standard == 'G') {
-        if (invariant) length = snprintf(text, capacity, "%02u/%02u/%04u %02u:%02u:%02u", month, day, year, hours, minutes, seconds);
-        else length = snprintf(text, capacity, "%u/%u/%04u %u:%02u:%02u %s", month, day, year, clock_hour, minutes, seconds, period);
-    } else if (standard == 'g') {
-        if (invariant) length = snprintf(text, capacity, "%02u/%02u/%04u %02u:%02u", month, day, year, hours, minutes);
-        else length = snprintf(text, capacity, "%u/%u/%04u %u:%02u %s", month, day, year, clock_hour, minutes, period);
-    } else if (standard == 'd')
-        length = snprintf(text, capacity, invariant ? "%02u/%02u/%04u" : "%u/%u/%04u", month, day, year);
-    else if (standard == 'T') {
-        if (invariant) length = snprintf(text, capacity, "%02u:%02u:%02u", hours, minutes, seconds);
-        else length = snprintf(text, capacity, "%u:%02u:%02u %s", clock_hour, minutes, seconds, period);
-    } else if (standard == 't') {
-        if (invariant) length = snprintf(text, capacity, "%02u:%02u", hours, minutes);
-        else length = snprintf(text, capacity, "%u:%02u %s", clock_hour, minutes, period);
+    const char *pattern = NULL, *second = NULL;
+    char joined[256];
+    int size;
+    if (length > 1) return datetime_custom(h, vm, data, culture, format, length, result, written);
+    switch (length ? format[0] : 'G') {
+        case 'd': pattern = culture->short_date; break;
+        case 'D': pattern = culture->long_date; break;
+        case 't': pattern = culture->short_time; break;
+        case 'T': pattern = culture->long_time; break;
+        case 'f': pattern = culture->long_date; second = culture->short_time; break;
+        case 'F': pattern = culture->long_date; second = culture->long_time; break;
+        case 'g': pattern = culture->short_date; second = culture->short_time; break;
+        case 'G': pattern = culture->short_date; second = culture->long_time; break;
+        case 'm': case 'M': pattern = culture->month_day; break;
+        case 'y': case 'Y': pattern = culture->year_month; break;
+        case 'o': case 'O': pattern = "yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'fffffffK"; culture = &clock_invariant; break;
+        case 'r': case 'R': pattern = "ddd, dd MMM yyyy HH':'mm':'ss 'GMT'"; culture = &clock_invariant; break;
+        case 's': pattern = "yyyy'-'MM'-'dd'T'HH':'mm':'ss"; culture = &clock_invariant; break;
+        case 'u': pattern = "yyyy'-'MM'-'dd HH':'mm':'ss'Z'"; culture = &clock_invariant; break;
+        case 'U':
+            if (data >> 62 != 1) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION; /* Needs the time zone. */
+            pattern = culture->long_date;
+            second = culture->long_time;
+            break;
+        default: return xxemul_dotnet_vm_raise_detail(vm, "System.FormatException", "Input string was not in a correct format.", NULL);
     }
-    else return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    if (length < 0 || (size_t)length >= capacity) return XXEMUL_STATUS_DECODE_ERROR;
-    *written = (size_t)length;
-    *result = host_string(h, text, *written);
-    return *result ? XXEMUL_STATUS_OK : XXEMUL_STATUS_LIMIT_REACHED;
+    if (!pattern || (length ? strchr("fFgGU", format[0]) && !second : !second)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    size = snprintf(joined, sizeof(joined), "%s%s%s", pattern, second ? " " : "", second ? second : "");
+    if (size < 0 || (size_t)size >= sizeof(joined)) return XXEMUL_STATUS_DECODE_ERROR;
+    return datetime_custom(h, vm, data, culture, joined, (size_t)size, result, written);
 }
 
 static xxemul_status clock_read(xxemul_dotnet_vm *vm, const xxemul_dotnet_type *type, xxemul_dotnet_value receiver,
@@ -661,20 +757,29 @@ static xxemul_status datetime_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *
         if (!datetime_date(year, month, day, &adjusted)) return XXEMUL_STATUS_DECODE_ERROR;
         return clock_struct(vm, &clock_datetime, (data.bits & ~datetime_tick_mask) | (adjusted + ticks % datetime_day), out);
     }
-    if (m->has_this && !strcmp(name, "ToString")) {
+    if (m->has_this && (!strcmp(name, "ToString") || (count == 1 && !strcmp(sig, "()System.String")))) {
+        static const char *const forms[][2] = {{"ToLongDateString", "D"}, {"ToShortDateString", "d"},
+                                               {"ToLongTimeString", "T"}, {"ToShortTimeString", "t"}};
         const char *format = NULL;
         char *text;
-        size_t length = 0, written;
-        int invariant = 0;
-        if ((count == 2 && !strcmp(sig, "(System.String)System.String")) ||
-            (count == 3 && !strcmp(sig, "(System.String,System.IFormatProvider)System.String") && bcl_invariant_provider(h, vm, a[2]))) {
-            format = get_string(vm, a[1], &length);
-            invariant = count == 3 && a[2].bits != 0;
-        } else if (count == 2 && !strcmp(sig, "(System.IFormatProvider)System.String") && bcl_invariant_provider(h, vm, a[1]))
-            invariant = a[1].bits != 0;
-        else if (!(count == 1 && !strcmp(sig, "()System.String")))
-            return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-        status = datetime_text(h, vm, ticks, invariant, format, length, &text, &written);
+        size_t length = 0, written, form;
+        const clock_culture *culture;
+        xxemul_dotnet_value provider = object_value(0);
+        if (!(count == 1 && !strcmp(sig, "()System.String"))) {
+            if (count == 3 && !strcmp(sig, "(System.String,System.IFormatProvider)System.String")) provider = a[2];
+            else if (count == 2 && !strcmp(sig, "(System.IFormatProvider)System.String")) provider = a[1];
+            else if (count != 2 || strcmp(sig, "(System.String)System.String")) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (strncmp(sig, "(System.IF", 10)) format = get_string(vm, a[1], &length);
+        }
+        if (strcmp(name, "ToString")) {
+            for (form = 0; form < 4 && strcmp(name, forms[form][0]); ++form) {}
+            if (form == 4) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            format = forms[form][1];
+            length = 1;
+        }
+        status = clock_provider(h, vm, provider, &culture);
+        if (status != XXEMUL_STATUS_OK) return status;
+        status = datetime_text(h, vm, data.bits, culture, format, length, &text, &written);
         if (status != XXEMUL_STATUS_OK) return status;
         status = text_result(vm, text, written, out);
         host_free(h, text, written + 1);
@@ -763,47 +868,98 @@ static xxemul_status timespan_parse_exact(xxemul_dotnet_bcl_host *h, xxemul_dotn
     if (length != (with_seconds ? 8u : 5u) || text[2] != ':' || !clock_digits(text, 2, &hours) ||
         !clock_digits(text + 3, 2, &minutes) ||
         (with_seconds && (text[5] != ':' || !clock_digits(text + 6, 2, &seconds))))
-        return xxemul_dotnet_vm_raise_type(vm, "System.FormatException");
+        return xxemul_dotnet_vm_raise_detail(vm, "System.FormatException", "Input string was not in a correct format.", NULL);
     if (hours > 23 || minutes > 59 || seconds > 59) return xxemul_dotnet_vm_raise_type(vm, "System.OverflowException");
     return clock_struct(vm, &clock_timespan, (hours * 3600u + minutes * 60u + seconds) * datetime_second, out);
 }
 
-static xxemul_status timespan_text(xxemul_dotnet_vm *vm, int64_t ticks, const char *specifier, size_t specifier_length,
-                                  char *text, size_t capacity, size_t *written)
+static xxemul_status timespan_custom(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, uint64_t magnitude,
+                                     const char *format, size_t length, char **text, size_t *written)
 {
-    const char *sign = ticks < 0 ? "-" : "";
-    char format = specifier_length ? specifier[0] : 'c';
+    char message[80] = "Input string was not in a correct format.";
+    custom_output out = {.host = h};
+    size_t at = 0;
+    while (at < length && out.status == XXEMUL_STATUS_OK) {
+        char c = format[at++], buffer[32];
+        size_t run = 1, limit = 2;
+        unsigned field;
+        if (c == '%') {
+            if (at == length || format[at] == '%') goto invalid;
+            c = format[at++];
+        } else while (at < length && format[at] == c && strchr("dhmsfF", c)) { ++at; ++run; }
+        if (c == '\'' || c == '"') {
+            while (at < length && format[at] != c) {
+                if (format[at] == '\\' && ++at == length) goto invalid;
+                custom_append(&out, format + at++, 1);
+            }
+            if (at == length) {
+                snprintf(message, sizeof(message), "Cannot find a matching quote character for the character '%c'.", c);
+                goto invalid;
+            }
+            ++at;
+            continue;
+        }
+        if (c == '\\') {
+            if (at == length) goto invalid;
+            custom_append(&out, format + at++, 1);
+            continue;
+        }
+        if (c == 'f' || c == 'F') {
+            if (run > 7) goto invalid;
+            snprintf(buffer, sizeof(buffer), "%07u", (unsigned)(magnitude % datetime_second));
+            if (c == 'F') while (run && buffer[run - 1] == '0') --run;
+            custom_append(&out, buffer, run);
+            continue;
+        }
+        if (c == 'd') {
+            field = (unsigned)(magnitude / datetime_day);
+            limit = 8;
+        } else if (c == 'h') field = (unsigned)(magnitude / (datetime_second * 3600) % 24);
+        else if (c == 'm') field = (unsigned)(magnitude / (datetime_second * 60) % 60);
+        else if (c == 's') field = (unsigned)(magnitude / datetime_second % 60);
+        else goto invalid;
+        if (run > limit) goto invalid;
+        snprintf(buffer, sizeof(buffer), "%0*u", (int)run, field);
+        custom_append(&out, buffer, strlen(buffer));
+    }
+    return custom_finish(&out, text, written);
+invalid:
+    host_free(h, out.buffer.bytes, out.buffer.capacity);
+    return xxemul_dotnet_vm_raise_detail(vm, "System.FormatException", message, NULL);
+}
+
+static xxemul_status timespan_text(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, int64_t ticks, const clock_culture *culture,
+                                  const char *specifier, size_t specifier_length, char **result, size_t *written)
+{
+    const char *sign = ticks < 0 ? "-" : "", *decimal = ".";
+    char format = specifier_length ? specifier[0] : 'c', text[96];
+    const size_t capacity = sizeof(text);
     uint64_t magnitude = ticks < 0 ? 0 - (uint64_t)ticks : (uint64_t)ticks;
     unsigned days = (unsigned)(magnitude / datetime_day), hours = (unsigned)(magnitude / (datetime_second * 3600) % 24);
     unsigned minutes = (unsigned)(magnitude / (datetime_second * 60) % 60), seconds = (unsigned)(magnitude / datetime_second % 60);
     unsigned fraction = (unsigned)(magnitude % datetime_second);
     int length, tail;
-    if (specifier_length > 1) {
-        if (specifier_length == 10 && !memcmp(specifier, "hh\\:mm\\:ss", 10))
-            length = snprintf(text, capacity, "%02u:%02u:%02u", hours, minutes, seconds);
-        else if (specifier_length == 6 && !memcmp(specifier, "hh\\:mm", 6))
-            length = snprintf(text, capacity, "%02u:%02u", hours, minutes);
-        else if (specifier_length == 5 && !memcmp(specifier, "h\\:mm", 5))
-            length = snprintf(text, capacity, "%u:%02u", hours, minutes);
-        else return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-        fraction = 0;
-    } else if (format == 'c' || format == 't' || format == 'T') {
+    if (specifier_length > 1) return timespan_custom(h, vm, magnitude, specifier, specifier_length, result, written);
+    if (format == 'c' || format == 't' || format == 'T') {
         if (days) length = snprintf(text, capacity, "%s%u.%02u:%02u:%02u", sign, days, hours, minutes, seconds);
         else length = snprintf(text, capacity, "%s%02u:%02u:%02u", sign, hours, minutes, seconds);
-    } else if (format == 'g') {
-        if (days) length = snprintf(text, capacity, "%s%u:%u:%02u:%02u", sign, days, hours, minutes, seconds);
+    } else if (format == 'g' || format == 'G') {
+        if (format == 'G') length = snprintf(text, capacity, "%s%u:%02u:%02u:%02u", sign, days, hours, minutes, seconds);
+        else if (days) length = snprintf(text, capacity, "%s%u:%u:%02u:%02u", sign, days, hours, minutes, seconds);
         else length = snprintf(text, capacity, "%s%u:%02u:%02u", sign, hours, minutes, seconds);
-    } else if (format == 'G') length = snprintf(text, capacity, "%s%u:%02u:%02u:%02u", sign, days, hours, minutes, seconds);
-    else return xxemul_dotnet_vm_raise_type(vm, "System.FormatException");
+        decimal = culture->decimal;
+        if (!decimal && (format == 'G' || fraction)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    } else return xxemul_dotnet_vm_raise_detail(vm, "System.FormatException", "Input string was not in a correct format.", NULL);
     if (length < 0 || (size_t)length >= capacity) return XXEMUL_STATUS_DECODE_ERROR;
     if (format == 'G' || fraction) {
-        tail = snprintf(text + length, capacity - (size_t)length, ".%07u", fraction);
+        tail = snprintf(text + length, capacity - (size_t)length, "%s%07u", decimal, fraction);
         if (tail < 0 || (size_t)tail >= capacity - (size_t)length) return XXEMUL_STATUS_DECODE_ERROR;
         length += tail;
         if (format == 'g') while (text[length - 1] == '0') --length;
     }
     *written = (size_t)length;
-    return XXEMUL_STATUS_OK;
+    *result = host_string(h, text, *written);
+    return *result ? XXEMUL_STATUS_OK : XXEMUL_STATUS_LIMIT_REACHED;
 }
 
 static xxemul_status timespan_constructor(xxemul_dotnet_vm *vm, xxemul_dotnet_value receiver, const char *sig,
@@ -964,15 +1120,23 @@ static xxemul_status timespan_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *
     }
     if (m->has_this && !strcmp(name, "ToString")) {
         const char *format = NULL;
-        char text[64];
+        char *text;
         size_t length = 0, written;
-        if ((count == 2 && !strcmp(sig, "(System.String)System.String")) ||
-            (count == 3 && !strcmp(sig, "(System.String,System.IFormatProvider)System.String") && bcl_invariant_provider(h, vm, a[2])))
-            format = get_string(vm, a[1], &length);
-        else if (!(count == 1 && !strcmp(sig, "()System.String")))
-            return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-        status = timespan_text(vm, ticks, format, length, text, sizeof(text), &written);
-        return status == XXEMUL_STATUS_OK ? text_result(vm, text, written, out) : status;
+        const clock_culture *culture;
+        xxemul_dotnet_value provider = object_value(0);
+        if (!(count == 1 && !strcmp(sig, "()System.String"))) {
+            if (count == 3 && !strcmp(sig, "(System.String,System.IFormatProvider)System.String")) provider = a[2];
+            else if (count == 2 && !strcmp(sig, "(System.IFormatProvider)System.String")) provider = a[1];
+            else if (count != 2 || strcmp(sig, "(System.String)System.String")) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (strncmp(sig, "(System.IF", 10)) format = get_string(vm, a[1], &length);
+        }
+        status = clock_provider(h, vm, provider, &culture);
+        if (status != XXEMUL_STATUS_OK) return status;
+        status = timespan_text(h, vm, ticks, culture, format, length, &text, &written);
+        if (status != XXEMUL_STATUS_OK) return status;
+        status = text_result(vm, text, written, out);
+        host_free(h, text, written + 1);
+        return status;
     }
     if (count != 1 || !m->has_this) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     if (!strcmp(name, "get_Ticks")) {
@@ -1005,26 +1169,19 @@ static xxemul_status timespan_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *
 }
 
 static xxemul_status bcl_clock_format(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, const char *type_name,
-                                      xxemul_dotnet_value item, int invariant, const char *specifier, size_t length,
+                                      xxemul_dotnet_value item, xxemul_dotnet_value provider, const char *specifier, size_t length,
                                       char **text, size_t *size)
 {
-    char buffer[64];
+    int date = !strcmp(type_name, "System.DateTime");
+    const clock_culture *culture;
     xxemul_dotnet_value data;
-    xxemul_status status;
-    if (!strcmp(type_name, "System.DateTime")) {
-        status = clock_read(vm, &clock_datetime, item, &data);
-        if (status != XXEMUL_STATUS_OK) return status;
-        return datetime_text(h, vm, data.bits & datetime_tick_mask, invariant, specifier, length, text, size);
-    } else if (!strcmp(type_name, "System.TimeSpan")) {
-        int64_t ticks;
-        status = clock_read(vm, &clock_timespan, item, &data);
-        if (status != XXEMUL_STATUS_OK) return status;
-        if (!integer(data, &ticks)) return XXEMUL_STATUS_DECODE_ERROR;
-        status = timespan_text(vm, ticks, specifier, length, buffer, sizeof(buffer), size);
-    } else return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    int64_t ticks;
+    xxemul_status status = clock_provider(h, vm, provider, &culture);
+    if (status == XXEMUL_STATUS_OK) status = clock_read(vm, date ? &clock_datetime : &clock_timespan, item, &data);
     if (status != XXEMUL_STATUS_OK) return status;
-    *text = host_string(h, buffer, *size);
-    return *text ? XXEMUL_STATUS_OK : XXEMUL_STATUS_LIMIT_REACHED;
+    if (date) return datetime_text(h, vm, data.bits, culture, specifier, length, text, size);
+    if (!integer(data, &ticks)) return XXEMUL_STATUS_DECODE_ERROR;
+    return timespan_text(h, vm, ticks, culture, specifier, length, text, size);
 }
 
 static xxemul_status bcl_clock_field(xxemul_dotnet_vm *vm, const char *type_name, const char *name, int store,
@@ -1431,7 +1588,7 @@ static xxemul_status builder_append(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm 
             type[size - 1] = 0;
             primitive = xxemul_dotnet_primitive_type(type);
             if (!primitive) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            status = primitive_string(h, vm, primitive, a[1], NULL, 0, &owned, &length);
+            status = primitive_string(h, vm, primitive, a[1], 0, NULL, 0, &owned, &length);
         }
         if (status == XXEMUL_STATUS_OK) status = builder_insert_text(h, vm, o, o->length, owned ? owned : text, length);
         if (owned) host_free(h, owned, length + 1);

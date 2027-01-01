@@ -15,6 +15,52 @@ static int bcl_invariant_provider(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *v
     return o && o->kind == BCL_CONSTANT && o->name && !strcmp(o->name, invariant_culture_key);
 }
 
+/* The locale name of a culture made by name, NULL for another provider. */
+static const char *bcl_culture_name(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, xxemul_dotnet_value provider)
+{
+    const size_t prefix = sizeof("System.Globalization.CultureInfo:") - 1;
+    const bcl_object *o = provider.bits <= UINT32_MAX ? lookup(h, vm, (uint32_t)provider.bits) : NULL;
+    return o && o->kind == BCL_CONSTANT && o->name && !strncmp(o->name, "System.Globalization.CultureInfo:", prefix) ?
+        o->name + prefix : NULL;
+}
+
+/* CultureInfo.GetCultureInfo(name) and new CultureInfo(name). */
+static xxemul_status everyday_named_culture(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, xxemul_dotnet_value requested,
+                                            uint32_t reference, xxemul_dotnet_value *out)
+{
+    const char *name;
+    char full[160];
+    size_t size;
+    bcl_object *o;
+    xxemul_status status;
+    if (!requested.bits) return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentNullException");
+    name = get_string(vm, requested, &size);
+    if (!name) return XXEMUL_STATUS_DECODE_ERROR;
+    if (!size) snprintf(full, sizeof(full), "%s", invariant_culture_key);
+    else {
+#ifdef _WIN32
+        wchar_t wide[LOCALE_NAME_MAX_LENGTH], exact[LOCALE_NAME_MAX_LENGTH];
+        char text[96];
+        if (!MultiByteToWideChar(CP_UTF8, 0, name, -1, wide, LOCALE_NAME_MAX_LENGTH) ||
+            !GetLocaleInfoEx(wide, LOCALE_SNAME, exact, LOCALE_NAME_MAX_LENGTH) || !exact[0] ||
+            !WideCharToMultiByte(CP_UTF8, 0, exact, -1, text, (int)sizeof(text), NULL, NULL))
+            return host_fail(h, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "the culture '%s' is unsupported", name);
+        snprintf(full, sizeof(full), "System.Globalization.CultureInfo:%s", text);
+#else
+        return host_fail(h, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "the culture '%s' is unsupported", name);
+#endif
+    }
+    if (reference) {
+        o = attach(h, vm, reference, BCL_CONSTANT);
+        status = o ? XXEMUL_STATUS_OK : XXEMUL_STATUS_LIMIT_REACHED;
+    } else status = new_host_object(h, vm, "System.Globalization.CultureInfo", BCL_CONSTANT, &o);
+    if (status != XXEMUL_STATUS_OK) return status;
+    o->name = host_string(h, full, strlen(full));
+    if (!o->name) return XXEMUL_STATUS_LIMIT_REACHED;
+    if (!reference) *out = object_value(o->reference);
+    return XXEMUL_STATUS_OK;
+}
+
 static xxemul_status everyday_culture(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, const xxemul_dotnet_method_info *m,
                                        const xxemul_dotnet_value *a, size_t count, xxemul_dotnet_value *out)
 {
@@ -33,6 +79,14 @@ static xxemul_status everyday_culture(xxemul_dotnet_bcl_host *h, xxemul_dotnet_v
         if (!o->name) return XXEMUL_STATUS_LIMIT_REACHED;
         *out = object_value(o->reference);
         return XXEMUL_STATUS_OK;
+    }
+    if (EVERYDAY_MATCH("GetCultureInfo", "(System.String)System.Globalization.CultureInfo", 1, 0))
+        return everyday_named_culture(h, vm, a[0], 0, out);
+    if (EVERYDAY_MATCH(".ctor", "(System.String)System.Void", 2, 1))
+        return everyday_named_culture(h, vm, a[1], (uint32_t)a[0].bits, out);
+    if (EVERYDAY_MATCH("get_Name", "()System.String", 1, 1) && bcl_culture_name(h, vm, a[0])) {
+        const char *name = bcl_culture_name(h, vm, a[0]);
+        return text_result(vm, name, strlen(name), out);
     }
     if (count != 1 || !m->has_this || !a[0].bits || !bcl_invariant_provider(h, vm, a[0]))
         return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
@@ -1289,8 +1343,12 @@ static xxemul_status everyday_convert(xxemul_dotnet_bcl_host *h, xxemul_dotnet_v
             *out = input;
             return XXEMUL_STATUS_OK;
         }
-        status = object_source ? stringify(h, vm, input, &text, &size) :
-                 primitive_string(h, vm, source, input, NULL, 0, &text, &size);
+        const char *type = object_source && input.bits ? xxemul_dotnet_vm_object_type(vm, (uint32_t)input.bits) : NULL;
+        /* A provider reaches IConvertible and IFormattable objects. */
+        status = count == 2 && type && !strcmp(type, "System.DateTime") ?
+                     bcl_clock_format(h, vm, type, input, a[1], NULL, 0, &text, &size) :
+                 object_source ? stringify(h, vm, input, &text, &size) :
+                 primitive_string(h, vm, source, input, 0, NULL, 0, &text, &size);
         if (status != XXEMUL_STATUS_OK) return status;
         status = text_result(vm, text, size, out);
         host_free(h, text, size + 1);
