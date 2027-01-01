@@ -6963,11 +6963,19 @@ xxemul_status xxemul_x86_step(xxemul *emulator, xxemul_step_info *info)
                 if (status != XXEMUL_STATUS_OK) return status;
                 selector = (uint32_t)(right & 0xffffu);
                 table_index = selector & 0xfff8u;
-                valid = table_index != 0u && table_index <= 0x38u;
+                /* WOW64 TEB selector is fs=0x53 (GDT slot 0x50), with a
+                 * byte-granular TEB limit measured as 0x3fc00 and LAR rights
+                 * 0x43f300 on Windows 11; user CS=0x23 carries 0xcffb00. */
+                valid = table_index != 0u && table_index <= 0x50u;
                 if (valid && !verify) {
-                    if (instruction->name_id == CDISASM_X86_NAME_LSL) value = 0xffffffffu;
-                    else if (table_index == 0x18u) value = 0x00cffb00u;
-                    else value = 0x00cff300u;
+                    if (instruction->name_id == CDISASM_X86_NAME_LSL)
+                        value = table_index == 0x50u ? 0x0003fc00u : 0xffffffffu;
+                    else if (table_index == 0x18u || table_index == 0x20u)
+                        value = 0x00cffb00u;
+                    else if (table_index == 0x50u)
+                        value = 0x0043f300u;
+                    else
+                        value = 0x00cff300u;
                     status = xxemul_x86_write_operand(emulator, instruction, &instruction->opcode[0], next_ip, value);
                     if (status != XXEMUL_STATUS_OK) return status;
                 }

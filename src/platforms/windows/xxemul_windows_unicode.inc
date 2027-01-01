@@ -40,6 +40,12 @@ static unsigned win_nls_order(uint32_t cp)
     return i < WIN_NLS_COUNT(win_nls_combining) && win_nls_combining[i].cp == cp ? win_nls_combining[i].order : 0u;
 }
 
+/* A lone surrogate or a noncharacter. */
+static int win_nls_invalid(uint32_t cp)
+{
+    return (cp >= 0xd800u && cp < 0xe000u) || (cp >= 0xfdd0u && cp < 0xfdf0u) || (cp & 0xfffeu) == 0xfffeu;
+}
+
 static int win_nls_decompose(win_nls_scalars *s, uint32_t cp, int compatibility)
 {
     if (cp >= 0xac00u && cp <= 0xd7a3u) {
@@ -50,7 +56,9 @@ static int win_nls_decompose(win_nls_scalars *s, uint32_t cp, int compatibility)
     size_t i;
     WIN_NLS_SEARCH(win_nls_decomposition, cp, cp, i);
     if (i == WIN_NLS_COUNT(win_nls_decomposition) || win_nls_decomposition[i].cp != cp ||
-        (!compatibility && win_nls_decomposition[i].compat)) return win_nls_push(s, cp);
+        (!compatibility && win_nls_decomposition[i].compat) ||
+        /* Newer than the Unicode tables of Windows 11. */
+        cp == 0x32ffu || (cp >= 0xa7f2u && cp <= 0xa7f4u) || cp == 0xab69u) return win_nls_push(s, cp);
     for (unsigned j = 0u; j < win_nls_decomposition[i].count; ++j)
         if (!win_nls_decompose(s, win_nls_parts[win_nls_decomposition[i].start + j], compatibility)) return 0;
     return 1;
@@ -289,8 +297,14 @@ static uint32_t win_nls_unicode(xxemul_windows *p, const uint64_t *a, const char
         if (cp >= 0xd800u && cp <= 0xdfffu) {
             uint64_t low;
             if (cp >= 0xdc00u || ++i >= limit || !win_load(p, a[1] + i * 2u, 2u, &low) ||
-                low < 0xdc00u || low > 0xdfffu) { error = 1113u; goto done; }
+                low < 0xdc00u || low > 0xdfffu) goto untranslated;
             cp = 0x10000u + (cp - 0xd800u) * 1024u + low - 0xdc00u;
+        }
+        if (win_nls_invalid((uint32_t)cp)) {
+        untranslated:
+            error = 1113u; /* ERROR_NO_UNICODE_TRANSLATION, with the place */
+            if (!idn && !check) result = 0u - i;
+            goto done;
         }
         if (!win_nls_push(&input, (uint32_t)cp)) { error = 8u; goto done; }
     }
@@ -367,16 +381,7 @@ static uint16_t win_nls_towlower(uint16_t ch)
     return ch;
 }
 
-static int win_nls_word_punct(uint16_t ch, uint8_t *w0, uint8_t *w1)
-{
-    if (ch == 0x0027u) { if (w0) *w0 = 0x80u; if (w1) *w1 = 0x12u; return 1; }
-    if (ch == 0x002du || ch == 0x2010u || ch == 0x2011u || ch == 0x2212u) {
-        if (w0) *w0 = 0x82u;
-        if (w1) *w1 = 0x12u;
-        return 1;
-    }
-    return 0;
-}
+#include "xxemul_windows_collate.inc"
 
 static uint32_t win_nls_read_utf16(xxemul_windows *p, uint64_t addr, int32_t count, uint16_t **out, int *terminated)
 {
@@ -405,88 +410,28 @@ static uint32_t win_nls_sortkey(xxemul_windows *p, uint32_t flags, uint64_t src,
 {
     uint16_t *units = NULL;
     int terminated = 0;
-    size_t len = 0u;
+    size_t size = 0u;
     if (!src || cch_src == 0 || cch_dst < 0 || (cch_dst > 0 && !dst)) { p->last_error = 87u; return 0u; }
-    len = win_nls_read_utf16(p, src, cch_src, &units, &terminated);
-    if (p->last_error && p->last_error != 0u && !units) return 0u;
-    while (len > 0u && units[len - 1u] == 0u) --len;
-
-    const int ignore_case = (flags & 1u) != 0u;
-    const int string_sort = (flags & 0x1000u) != 0u;
-    size_t max_bytes = len * 7u + 16u;
-    uint8_t *key = (uint8_t *)malloc(max_bytes);
-    if (!key) { free(units); p->last_error = 8u; return 0u; }
-    size_t k = 0u;
-
-    /* Primary weights */
-    for (size_t i = 0u; i < len; ++i) {
-        uint16_t ch = units[i];
-        if (!string_sort && win_nls_word_punct(ch, NULL, NULL)) continue;
-        uint16_t f = ignore_case ? win_nls_towlower(ch) : win_nls_towlower(ch);
-        if (f >= '0' && f <= '9') { key[k++] = 0x0du; key[k++] = (uint8_t)(0x19u + (f - '0')); }
-        else if (f >= 'a' && f <= 'z') { key[k++] = 0x0eu; key[k++] = (uint8_t)(0x02u + (f - 'a')); }
-        else if (f == ' ') { key[k++] = 0x07u; key[k++] = 0x02u; }
-        else if (string_sort && win_nls_word_punct(ch, NULL, NULL)) { key[k++] = 0x06u; key[k++] = (uint8_t)(ch == '\'' ? 0x02u : 0x03u); }
-        else { key[k++] = (uint8_t)(0x10u + (f >> 7u)); key[k++] = (uint8_t)(0x02u + (f & 0x7fu)); }
-    }
-    key[k++] = 0x01u;
-    /* Diacritic weights */
-    key[k++] = 0x01u;
-    /* Case weights */
-    if (!ignore_case) {
-        size_t case_start = k, last_upper = k;
-        for (size_t i = 0u; i < len; ++i) {
-            uint16_t ch = units[i];
-            if (!string_sort && win_nls_word_punct(ch, NULL, NULL)) continue;
-            if (win_nls_towlower(ch) != ch) {
-                key[k++] = 0x12u;
-                last_upper = k;
-            } else {
-                key[k++] = 0x02u;
-            }
-        }
-        k = last_upper > case_start ? last_upper : case_start;
-    }
-    key[k++] = 0x01u;
-    /* Extra weights */
-    key[k++] = 0x01u;
-    /* Word-sort punctuation weights */
-    if (!string_sort) {
-        size_t pos = 0u;
-        for (size_t i = 0u; i < len; ++i) {
-            uint8_t w0 = 0u, w1 = 0u;
-            if (win_nls_word_punct(units[i], &w0, &w1)) {
-                key[k++] = 0xffu;
-                key[k++] = (uint8_t)(0xffu - (pos & 0xffu));
-                key[k++] = w0;
-                key[k++] = w1;
-            } else {
-                ++pos;
-            }
-        }
-    }
-    key[k++] = 0x00u;
-
-    uint32_t ret = (uint32_t)k;
-    if (cch_dst == 0 || dst == 0u) {
-        p->last_error = 0u;
-    } else if ((size_t)cch_dst < k) {
-        p->last_error = 122u;
-        ret = 0u;
-    } else {
-        if (!win_write(p, dst, key, k)) ret = 0u;
-        else p->last_error = 0u;
-    }
-    free(key);
+    const uint32_t count = win_nls_read_utf16(p, src, cch_src, &units, &terminated);
+    if (!units) return 0u;
+    uint8_t *key = win_collate_key(units, count, flags, &size);
     free(units);
-    return ret;
+    if (!key) { p->last_error = 8u; return 0u; }
+    uint32_t result = (uint32_t)size;
+    if (cch_dst && (size_t)cch_dst < size) {
+        p->last_error = 122u;
+        result = 0u;
+    } else if (cch_dst && !win_write(p, dst, key, size)) {
+        p->last_error = 998u;
+        result = 0u;
+    } else p->last_error = 0u;
+    free(key);
+    return result;
 }
 
 static uint32_t win_nls_compare(xxemul_windows *p, uint32_t flags, uint64_t s1, int32_t n1, uint64_t s2, int32_t n2, int is_wide)
 {
     if (!s1 || !s2) { p->last_error = 87u; return 0u; }
-    const int ignore_case = (flags & 1u) != 0u;
-    const int string_sort = (flags & 0x1000u) != 0u;
     size_t cap1 = n1 > 0 ? (size_t)n1 : 64u, cap2 = n2 > 0 ? (size_t)n2 : 64u;
     uint16_t *u1 = (uint16_t *)malloc(cap1 * sizeof(uint16_t));
     uint16_t *u2 = (uint16_t *)malloc(cap2 * sizeof(uint16_t));
@@ -514,60 +459,67 @@ static uint32_t win_nls_compare(xxemul_windows *p, uint32_t flags, uint64_t s1, 
         }
     }
 
-    int cmp = 0;
-    /* Primary pass */
-    size_t i1 = 0u, i2 = 0u;
-    while (i1 < l1 || i2 < l2) {
-        while (i1 < l1 && !string_sort && win_nls_word_punct(u1[i1], NULL, NULL)) ++i1;
-        while (i2 < l2 && !string_sort && win_nls_word_punct(u2[i2], NULL, NULL)) ++i2;
-        if (i1 >= l1 && i2 >= l2) break;
-        if (i1 >= l1) { cmp = -1; break; }
-        if (i2 >= l2) { cmp = 1; break; }
-        uint16_t c1 = win_nls_towlower(u1[i1++]), c2 = win_nls_towlower(u2[i2++]);
-        if (c1 != c2) { cmp = c1 < c2 ? -1 : 1; break; }
-    }
-    /* Case pass */
-    if (cmp == 0 && !ignore_case) {
-        i1 = 0u; i2 = 0u;
-        while (i1 < l1 || i2 < l2) {
-            while (i1 < l1 && !string_sort && win_nls_word_punct(u1[i1], NULL, NULL)) ++i1;
-            while (i2 < l2 && !string_sort && win_nls_word_punct(u2[i2], NULL, NULL)) ++i2;
-            if (i1 >= l1 || i2 >= l2) break;
-            uint16_t c1 = u1[i1++], c2 = u2[i2++];
-            if (c1 != c2) {
-                int up1 = win_nls_towlower(c1) != c1, up2 = win_nls_towlower(c2) != c2;
-                if (up1 != up2) cmp = up1 ? 1 : -1;
-                else cmp = c1 < c2 ? -1 : 1;
-                break;
-            }
-        }
-    }
-    /* Word-sort punctuation pass */
-    if (cmp == 0 && !string_sort) {
-        size_t p1 = 0u, p2 = 0u;
-        i1 = 0u; i2 = 0u;
-        for (;;) {
-            uint8_t a0 = 0u, a1 = 0u, b0 = 0u, b1 = 0u;
-            while (i1 < l1 && !win_nls_word_punct(u1[i1], &a0, &a1)) { ++p1; ++i1; }
-            while (i2 < l2 && !win_nls_word_punct(u2[i2], &b0, &b1)) { ++p2; ++i2; }
-            if (i1 >= l1 && i2 >= l2) break;
-            if (i1 >= l1) { cmp = -1; break; }
-            if (i2 >= l2) { cmp = 1; break; }
-            if (p1 != p2) { cmp = p1 < p2 ? 1 : -1; break; }
-            if (a0 != b0) { cmp = a0 < b0 ? -1 : 1; break; }
-            if (a1 != b1) { cmp = a1 < b1 ? -1 : 1; break; }
-            ++i1; ++i2;
-        }
-    }
+    size_t size1 = 0u, size2 = 0u;
+    uint8_t *key1 = win_collate_key(u1, l1, flags, &size1), *key2 = win_collate_key(u2, l2, flags, &size2);
+    /* Both keys end with their only zero byte of the same place. */
+    const int cmp = key1 && key2 ? memcmp(key1, key2, size1 < size2 ? size1 : size2) : 0;
+    const int done = key1 && key2;
+    free(key1);
+    free(key2);
     free(u1);
     free(u2);
-    p->last_error = 0u;
+    p->last_error = done ? 0u : 8u;
+    if (!done) return 0u;
     return cmp < 0 ? 1u : cmp == 0 ? 2u : 3u;
 }
+
+/* CompareStringOrdinal(first, count, second, count, ignore case): UTF-16 units
+ * in binary order, after the upper-case mapping when case is ignored. */
+static xxemul_status win_nls_compare_ordinal(xxemul_windows *p, const uint64_t *arg, uint64_t *result)
+{
+    int32_t counts[2] = {(int32_t)arg[1], (int32_t)arg[3]};
+    uint32_t ignore_case = (uint32_t)arg[4];
+    uint16_t *text[2] = {NULL, NULL};
+    uint32_t length[2] = {0u, 0u}, at = 0u, error = p->last_error;
+    int terminated;
+    *result = 0u;
+    if (!arg[0] || !arg[2] || counts[0] < -1 || counts[1] < -1 || ignore_case > 1u) {
+        p->last_error = 87u;
+        return XXEMUL_STATUS_OK;
+    }
+    for (size_t i = 0u; i < 2u; ++i) {
+        length[i] = win_nls_read_utf16(p, arg[i * 2u], counts[i], &text[i], &terminated);
+        if (!text[i]) {
+            free(text[0]);
+            return XXEMUL_STATUS_ADDRESS_FAULT;
+        }
+    }
+    p->last_error = error;
+    *result = length[0] == length[1] ? 2u : length[0] < length[1] ? 1u : 3u; /* CSTR_EQUAL, LESS_THAN, GREATER_THAN */
+    for (; at < length[0] && at < length[1]; ++at) {
+        uint16_t a = text[0][at], b = text[1][at];
+        if (ignore_case) {
+            a = win_nls_towupper(a);
+            b = win_nls_towupper(b);
+        }
+        if (a == b) continue;
+        *result = a < b ? 1u : 3u;
+        break;
+    }
+    free(text[0]);
+    free(text[1]);
+    return XXEMUL_STATUS_OK;
+}
+
+#include "xxemul_windows_text_map.inc"
 
 static uint32_t win_nls_fold(xxemul_windows *p, uint32_t flags, uint64_t src, int32_t cch_src, uint64_t dst, int32_t cch_dst)
 {
     if (!src || cch_src == 0 || cch_dst < 0 || (cch_dst > 0 && !dst)) { p->last_error = 87u; return 0u; }
+    if (!(flags & 0x20f0u) || flags & ~0x20f0u || (flags & 0x60u) == 0x60u || (flags & 0x2020u) == 0x2020u) {
+        p->last_error = 1004u; /* ERROR_INVALID_FLAGS */
+        return 0u;
+    }
     win_nls_scalars input = {0}, normalized = {0};
     int terminated = cch_src < 0;
     size_t limit = cch_src >= 0 ? (size_t)cch_src : (WIN_MAX_IO / 2u);
@@ -583,6 +535,7 @@ static uint32_t win_nls_fold(xxemul_windows *p, uint32_t flags, uint64_t src, in
                 ++i;
             }
         }
+        if (flags & 0x70u && win_nls_invalid((uint32_t)cp)) { p->last_error = 1113u; goto done; }
         if (!win_nls_push(&input, (uint32_t)cp)) { p->last_error = 8u; goto done; }
     }
     uint32_t form = (flags & 0x40u) ? 2u : 1u;
@@ -594,21 +547,15 @@ static uint32_t win_nls_fold(xxemul_windows *p, uint32_t flags, uint64_t src, in
             if (!win_nls_push(&normalized, input.data[i])) { p->last_error = 8u; goto done; }
     }
     if (flags & 0x80u) {
-        static const uint16_t digit_bases[] = {
-            0x0660u, 0x06f0u, 0x07c0u, 0x0966u, 0x09e6u, 0x0a66u, 0x0ae6u, 0x0b66u, 0x0be6u,
-            0x0c66u, 0x0ce6u, 0x0d66u, 0x0de6u, 0x0e50u, 0x0ed0u, 0x0f20u, 0x1040u, 0x1090u,
-            0x17e0u, 0x1810u, 0x1946u, 0x19d0u, 0x1a80u, 0x1a90u, 0x1b50u, 0x1bb0u, 0x1c40u,
-            0x1c50u, 0xa620u, 0xa8d0u, 0xa900u, 0xa9d0u, 0xa9f0u, 0xaa50u, 0xabf0u, 0xff10u
-        };
-        for (size_t i = 0u; i < normalized.count; ++i) {
-            uint32_t cp = normalized.data[i];
-            for (size_t b = 0u; b < WIN_NLS_COUNT(digit_bases); ++b) {
-                if (cp >= digit_bases[b] && cp < digit_bases[b] + 10u) {
-                    normalized.data[i] = (uint32_t)('0' + (cp - digit_bases[b]));
-                    break;
-                }
-            }
-        }
+        for (size_t i = 0u; i < normalized.count; ++i) normalized.data[i] = win_fold_digit(normalized.data[i]);
+    }
+    if (flags & 0x2000u) { /* MAP_EXPAND_LIGATURES */
+        input.count = 0u;
+        for (size_t i = 0u; i < normalized.count; ++i)
+            if (!win_fold_ligature(&input, normalized.data[i])) { p->last_error = 8u; goto done; }
+        const win_nls_scalars swap = input;
+        input = normalized;
+        normalized = swap;
     }
     if (terminated && !win_nls_push(&normalized, 0u)) { p->last_error = 8u; goto done; }
     uint32_t needed = 0u;
@@ -636,3 +583,102 @@ done:
 
 #undef WIN_NLS_SEARCH
 #undef WIN_NLS_COUNT
+
+static int win_crt_coll_name(const char *name)
+{
+    static const char *const names[] = {"strcoll", "_stricoll", "_strncoll", "_strnicoll", "wcscoll", "_wcsicoll", "_wcsncoll", "_wcsnicoll"};
+    if (win_prefix(name, "_o_")) name += 3u;
+    for (unsigned i = 0u; i < sizeof(names) / sizeof(*names); ++i)
+        if (win_equal(name, names[i])) return (int)i + 1;
+    return 0;
+}
+
+/* The C locale compares the code units, the others the words of a dictionary. */
+static xxemul_status win_crt_collate(xxemul_windows *process, int kind, const uint64_t *arg, uint64_t *result)
+{
+    const int fold = (kind - 1) & 1, counted = (kind - 1) & 2, wide = kind > 4;
+    const uint64_t limit = counted ? (win_word_size(process->emulator) == 8u ? arg[2] : (uint32_t)arg[2]) : WIN_MAX_IO;
+    const unsigned unit = wide ? 2u : 1u;
+    uint32_t length[2] = {0u, 0u};
+    *result = 0u;
+    if (!arg[0] || !arg[1] || limit > INT32_MAX) {
+        *result = INT32_MAX;
+        return win_crt_errno(process, 22u);
+    }
+    if (process->crt_locale_cats[WIN_CRT_LC_COLLATE] == WIN_LOCALE_C) {
+        for (uint64_t i = 0u; i < limit; ++i) {
+            uint64_t a, b;
+            if (!win_load(process, arg[0] + i * unit, unit, &a) || !win_load(process, arg[1] + i * unit, unit, &b)) return XXEMUL_STATUS_ADDRESS_FAULT;
+            if (fold && a >= 'A' && a <= 'Z') a += 32u;
+            if (fold && b >= 'A' && b <= 'Z') b += 32u;
+            if (a != b) {
+                /* Only the plain forms, and every narrow form with the case, return the sign. */
+                const int sign = !fold && (!wide || !counted);
+                *result = (uint32_t)(sign ? (a < b ? -1 : 1) : (int)a - (int)b);
+                return XXEMUL_STATUS_OK;
+            }
+            if (!a) break;
+        }
+        return XXEMUL_STATUS_OK;
+    }
+    for (unsigned side = 0u; side < 2u; ++side) {
+        uint64_t value;
+        while (length[side] < limit) {
+            if (!win_load(process, arg[side] + (uint64_t)length[side] * unit, unit, &value)) return XXEMUL_STATUS_ADDRESS_FAULT;
+            if (!value) break;
+            ++length[side];
+        }
+    }
+    if (!length[0] || !length[1]) {
+        *result = (uint32_t)((length[0] != 0u) - (length[1] != 0u));
+        return XXEMUL_STATUS_OK;
+    }
+    const uint32_t saved = process->last_error;
+    const uint32_t order = win_nls_compare(process, 0x1000u | (fold ? 1u : 0u), arg[0], (int32_t)length[0], arg[1], (int32_t)length[1], wide);
+    process->last_error = saved;
+    *result = order ? (uint32_t)((int)order - 2) : INT32_MAX;
+    return XXEMUL_STATUS_OK;
+}
+
+/* IsTextUnicode looks at the first 256 units. The steps between neighbours are
+ * small in the high bytes of UTF-16 text and large in its low bytes. */
+static xxemul_status win_is_text_unicode(xxemul_windows *process, const uint64_t *arg, uint64_t *result)
+{
+    const uint32_t bytes = (uint32_t)arg[1];
+    const uint32_t units = bytes / 2u < 256u ? bytes / 2u : 256u;
+    uint32_t found = 0u, steps_low = 0u, steps_high = 0u, last_low = 0u, last_high = 0u, ascii = 0u, reverse = 0u;
+    uint64_t asked = UINT32_MAX, unit;
+    if (arg[2] && !win_load(process, arg[2], 4u, &asked)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    for (uint32_t i = 0u; i < units; ++i) {
+        if (!win_load(process, arg[0] + i * 2u, 2u, &unit)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        const uint32_t low = (uint32_t)unit & 0xffu, high = (uint32_t)unit >> 8u;
+        if (!i && unit == 0xfeffu) found |= 8u;
+        if (!i && unit == 0xfffeu) found |= 0x80u;
+        if (!unit || unit == 0xfffeu || unit == 0xffffu || unit == 0x0a0du || unit == 0x0a0au || unit == 0x0d0du) found |= 0x100u;
+        if (unit == 9u || unit == 10u || unit == 13u || unit == 0x20u || unit == 0x3000u) found |= 4u;
+        if (unit == 0x0900u || unit == 0x0a00u || unit == 0x0d00u || unit == 0x2000u) found |= 0x40u;
+        if ((!low || !high) && !(bytes & 1u && i + 1u == units)) found |= 0x1000u;
+        ascii += unit > 0x20u && unit < 0x7fu;
+        reverse += !low && high < 0x7fu;
+        steps_low += low > last_low ? low - last_low : last_low - low;
+        steps_high += high > last_high ? high - last_high : last_high - high;
+        last_low = low;
+        last_high = high;
+    }
+    if (units > 1u) {
+        if (steps_high * 3u < steps_low) found |= 2u;
+        if (steps_low * 3u < steps_high) found |= 0x20u;
+        if (ascii == units && bytes / 2u <= 256u) found = 3u;
+        if (reverse == units) found |= 0x10u;
+    }
+    if (bytes & 1u) found |= 0x200u;
+    if (units && found & 8u) found = 8u; /* the signature decides alone */
+    if (bytes < 2u || (bytes == 2u && found & 0x1000u)) {
+        found = 5u;
+        *result = 0u;
+    } else {
+        found &= (uint32_t)asked;
+        *result = (found & 0x100fu) && !(found & 0xff0u);
+    }
+    return !arg[2] || win_store(process, arg[2], 4u, found) ? XXEMUL_STATUS_OK : XXEMUL_STATUS_ADDRESS_FAULT;
+}

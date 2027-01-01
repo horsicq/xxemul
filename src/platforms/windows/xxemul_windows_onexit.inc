@@ -174,6 +174,7 @@ static xxemul_status win_onexit_halt(xxemul_windows *process, uint32_t code)
     process->exit_code = code;
     process->emulator->exit_code = (uint8_t)code;
     process->emulator->halted = 1u;
+    (void)win_crt_stdout_flush(process); /* the C runtime DLL does it when it is detached */
     win_runtime_abandon_process(process);
     process->process_terminated = 1u;
     return XXEMUL_STATUS_HALTED;

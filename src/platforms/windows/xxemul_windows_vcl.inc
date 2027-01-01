@@ -333,6 +333,15 @@ static int win_vcl_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
             *result = UINT64_C(0x40000001);
         return 1;
     }
+    if (win_equal(name, "MonitorFromPoint")) { /* (POINT, flags): a 64-bit register or two stack words */
+        const int packed = win_word_size(p->emulator) == 8u;
+        const int32_t x = (int32_t)(uint32_t)arg[0], y = packed ? (int32_t)(uint32_t)(arg[0] >> 32u) : (int32_t)(uint32_t)arg[1];
+        const uint32_t flags = (uint32_t)arg[packed ? 1u : 2u];
+        if (flags > 2u) p->last_error = 87u;
+        else if (flags || (x >= 0 && y >= 0 && x < 640 && y < 480)) *result = UINT64_C(0x40000001);
+        return 1;
+    }
+    if (win_equal(name, "GetMessageExtraInfo")) return 1; /* no input driver adds any */
     if(win_equal(name,"MonitorFromWindow")){
         o=win_hwnd_at(p,arg[0]);
         if((uint32_t)arg[1]>2u){
@@ -488,6 +497,9 @@ static int win_vcl_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
             case 2:case 3:case 9:case 10:case 20:case 21:*result=17u;
             break;
             case 19:case 75:*result=0u;
+            break;
+            /* No remote session, shutdown, remote control, slate mode or dock. */
+            case 0x1000:case 0x2000:case 0x2001:case 0x2003:case 0x2004:*result=0u;
             break;
             /* SM_DBCSENABLED: this fixed en-US/ACP1252 User32 profile
              * does not provide DBCS text support. Preserve last_error. */

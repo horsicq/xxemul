@@ -157,7 +157,8 @@ static xxemul_status win_crt_popen(xxemul_windows *process, const char *module, 
     (void)win_close_handle(process, ends[theirs]);
     if (status != XXEMUL_STATUS_OK || !child) {
         (void)win_close_handle(process, ends[1u - theirs]);
-        return status;
+        /* The UCRT closes its descriptor twice when the command does not start. */
+        return status == XXEMUL_STATUS_OK && win_math_ucrt(module) ? win_crt_invalid_errno(process, module, 9u) : status;
     }
     process->crt_fd_handles[fd] = ends[1u - theirs];
     win_crt_fd_mode(process, fd, *at == 'b' ? WIN_CRT_O_BINARY : *at == 't' ? WIN_CRT_O_TEXT : 0u, 0);

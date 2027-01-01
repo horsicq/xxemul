@@ -313,7 +313,8 @@ static int win_pipe_inherit_one(xxemul_windows *parent, xxemul_windows *child, u
         parent->last_error = 6u;
         return 0;
     }
-    if (source->kind != WIN_HANDLE_PIPE && source->kind != WIN_HANDLE_FILE) {
+    const int console = source->kind == WIN_HANDLE_SCREEN && !source->mapping_data;
+    if (source->kind != WIN_HANDLE_PIPE && source->kind != WIN_HANDLE_FILE && !console) {
         parent->last_error = 50u;
         return 0;
     }
@@ -337,6 +338,8 @@ static int win_pipe_inherit_one(xxemul_windows *parent, xxemul_windows *child, u
         target->pipe_generation = source->pipe_generation;
         target->file_access = source->file_access;
         win_pipe_acquire(child, target);
+    } else if (console) {
+        target->file_access = source->file_access;
     } else if (source->flags & WIN_FILE_NULL_DEVICE) {
         target->flags |= WIN_FILE_NULL_DEVICE;
         target->file_access = source->file_access;

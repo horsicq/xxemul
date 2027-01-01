@@ -360,6 +360,9 @@ int retro_script_run(const retro_options *options)
 #ifdef CX_NATIVE_WINDOWS
     cxe_windows_manifest_clear(reporting.manifest);
 #endif
+#ifdef CX_RETRO_GUEST_CPU
+    if (guest && guest_cpu(guest)) (void)xxemul_flush_output(guest_cpu(guest));
+#endif
     guest_close(guest);
     return ok ? 0 : 2;
 }
@@ -446,6 +449,9 @@ int retro_windows_script_run(const retro_options *options)
     }
     if (result) fprintf(stderr, CX_RETRO_NAME ": %s\n", *error ? error : "Windows UI script failed");
     xxemul_devices_destroy(devices);
+#ifdef CX_RETRO_GUEST_CPU
+    if (guest && guest_cpu(guest)) (void)xxemul_flush_output(guest_cpu(guest));
+#endif
     if (guest) guest_close(guest);
     cxe_windows_script_close(script);
     return result;

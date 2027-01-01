@@ -29,6 +29,8 @@ typedef enum win_path_read {
     WIN_PATH_OK,
     WIN_PATH_BAD_POINTER,
     WIN_PATH_INVALID_TEXT,
+    WIN_PATH_BAD_NAME,
+    WIN_PATH_NO_DRIVE,
     WIN_PATH_TOO_LONG
 } win_path_read;
 
@@ -71,9 +73,35 @@ static win_path_read win_guest_path_text(xxemul_windows *process, uint64_t addre
     return win_guest_path_read(process, address, output, capacity, wide, 0);
 }
 
+/* \\?\C:\name is the same file as C:\name, but Windows takes the text as it
+ * is: a slash, "." or ".." in it is a bad name. Other names stay unchanged. */
+static int win_path_drop_prefix(char *path)
+{
+    if (strncmp(path, "\\\\?\\", 4u) || !isalpha((unsigned char)path[4]) || path[5] != ':' || path[6] != '\\') return 1;
+    for (const char *part = path + 6u; part; part = strchr(part + 1u, '\\')) {
+        const size_t length = strcspn(part + 1u, "\\");
+        if (memchr(part + 1u, '/', length) || (length && length <= 2u && strspn(part + 1u, ".") >= length)) return 0;
+    }
+    memmove(path, path + 4u, strlen(path + 4u) + 1u);
+    return 1;
+}
+
+static unsigned win_drive_root_status(xxemul_windows *process, uint16_t letter);
+static unsigned win_guest_device(const char *guest, unsigned *number, size_t *directory);
+
+/* The text of a file name for the calls that open, change or list files. */
+static win_path_read win_guest_file_text(xxemul_windows *process, uint64_t address, char *output, size_t capacity, int wide)
+{
+    win_path_read read = win_guest_path_text(process, address, output, capacity, wide);
+    if (read != WIN_PATH_OK) return read;
+    if (!win_path_drop_prefix(output)) return WIN_PATH_BAD_NAME;
+    const int letter = isalpha((unsigned char)output[0]) && output[1] == ':' ? toupper((unsigned char)output[0]) : 'C';
+    return letter != 'C' && win_drive_root_status(process, (uint16_t)letter) && !win_guest_device(output, NULL, NULL) ? WIN_PATH_NO_DRIVE : read;
+}
+
 static uint32_t win_path_error(win_path_read status, uint32_t too_long)
 {
-    return status == WIN_PATH_BAD_POINTER ? 998u : status == WIN_PATH_INVALID_TEXT ? 123u : too_long;
+    return status == WIN_PATH_BAD_POINTER ? 998u : status == WIN_PATH_NO_DRIVE ? 3u : status == WIN_PATH_INVALID_TEXT || status == WIN_PATH_BAD_NAME ? 123u : too_long;
 }
 
 static xxemul_status win_path_fault_or_error(xxemul_windows *process, win_path_read status, uint32_t too_long)

@@ -58,6 +58,22 @@ static xxemul_console_mode terminal_input_mode(void)
     return XXEMUL_CONSOLE_LIVE;
 }
 
+/* A guest can ask for the size of a redirected input file. */
+static void terminal_input_size(xxemul *emulator)
+{
+    const int fd = TERMINAL_FD(stdin);
+#ifdef _WIN32
+    const __int64 size = _filelengthi64(fd), position = _telli64(fd);
+#else
+    struct stat status;
+    const off_t position = lseek(fd, 0, SEEK_CUR);
+    /* The files of /proc report no size and still have data. */
+    const off_t size = fstat(fd, &status) || !status.st_size ? -1 : status.st_size;
+#endif
+    if (size >= 0 && position >= 0 && position <= size)
+        (void)xxemul_console_set_input_size(emulator, (uint64_t)size, (uint64_t)position);
+}
+
 static int terminal_output_kind(FILE *stream)
 {
     const int fd = TERMINAL_FD(stream);
@@ -568,7 +584,9 @@ int retro_terminal_run(const retro_options *options)
     if (!retro_trace_open(&trace, options->trace_limit, options->trace_path, error, sizeof(error))) goto done;
 #ifdef CX_RETRO_GUEST_CPU
     if (guest_cpu(guest)) {
-        (void)xxemul_console_set_mode(guest_cpu(guest), input.tty ? XXEMUL_CONSOLE_INTERACTIVE : terminal_input_mode());
+        const xxemul_console_mode input_mode = input.tty ? XXEMUL_CONSOLE_INTERACTIVE : terminal_input_mode();
+        if (xxemul_console_set_mode(guest_cpu(guest), input_mode) == XXEMUL_STATUS_OK && input_mode == XXEMUL_CONSOLE_FILE)
+            terminal_input_size(guest_cpu(guest));
         (void)xxemul_console_set_output_redirected(guest_cpu(guest), terminal_output_kind(stdout), terminal_output_kind(stderr));
     }
     console_escapes = input.tty && guest_cpu(guest) && xxemul_console_signals(guest_cpu(guest));
@@ -970,6 +988,9 @@ done:
             if (!result) result = 2;
         }
     }
+#endif
+#ifdef CX_RETRO_GUEST_CPU
+    if (guest && guest_cpu(guest)) (void)xxemul_flush_output(guest_cpu(guest));
 #endif
 #ifdef CX_RETRO_SAVE_STATE
     if (guest && state_ready && options->save_state_path) {

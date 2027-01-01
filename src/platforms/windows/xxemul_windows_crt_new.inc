@@ -34,7 +34,7 @@ static xxemul_status win_ucrt_allocate(xxemul_windows *process, unsigned runtime
 {
     *result = 0u;
     if (!runtime) {
-        *result = win_heap_alloc(process, size);
+        *result = win_program_heap_alloc(process, size);
         return XXEMUL_STATUS_OK;
     }
     win_format_buffer reports = {0};

@@ -674,6 +674,12 @@ static xxemul_status win_math_text_compute(xxemul_windows *process, const win_ap
     int computed_errno;
     xxemul_status status = XXEMUL_STATUS_OK;
 
+    if (!format && !args[store ? 1 : 0]) {
+        *bits = 0u;
+        if (store ? !(flags & WIN_TEXT_EXTENDED) && !win_store(process, args[0], flags & WIN_TEXT_FLOAT ? 4u : 8u, 0u) :
+            (flags & WIN_TEXT_END) && args[1] && !win_store(process, args[1], word, 0u)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        return win_crt_invalid_errno(process, api->module, 22u);
+    }
     if (!win_load(process, win_errno_address(process), 4u, &guest_errno)) return XXEMUL_STATUS_ADDRESS_FAULT;
 #if defined(_WIN32)
     const DWORD last_error = GetLastError();

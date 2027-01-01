@@ -7,13 +7,13 @@
 #define WIN_CNG_NOT_FOUND UINT32_C(0xc0000225)
 #define WIN_CNG_REUSABLE 0x20u
 
-enum { WIN_CNG_MD5, WIN_CNG_SHA1, WIN_CNG_SHA256, WIN_CNG_SHA384, WIN_CNG_SHA512, WIN_CNG_COUNT };
+enum { WIN_CNG_MD5, WIN_CNG_SHA1, WIN_CNG_SHA256, WIN_CNG_SHA384, WIN_CNG_SHA512, WIN_CNG_RNG, WIN_CNG_COUNT };
 static const struct {
     const char *name;
     uint32_t size;
 } win_cng_algorithms[WIN_CNG_COUNT] = {
     {"MD5", XX_MD5_DIGEST_SIZE}, {"SHA1", XX_SHA1_DIGEST_SIZE}, {"SHA256", XX_SHA256_DIGEST_SIZE},
-    {"SHA384", XX_SHA384_DIGEST_SIZE}, {"SHA512", XX_SHA512_DIGEST_SIZE}
+    {"SHA384", XX_SHA384_DIGEST_SIZE}, {"SHA512", XX_SHA512_DIGEST_SIZE}, {"RNG", 0u}
 };
 
 static int win_cng_init(win_bcrypt_object *hash)
@@ -79,6 +79,39 @@ static uint32_t win_cng_publish(xxemul_windows *process, win_bcrypt_object objec
     return WIN_CNG_NO_MEMORY;
 }
 
+/* Returns 1 on success, 0 without a random source and -1 for a bad address. */
+static int win_random_fill(xxemul_windows *process, uint64_t address, uint64_t size)
+{
+    uint8_t bytes[256];
+    for (uint64_t done = 0u; done < size;) {
+        const size_t count = (size_t)(size - done > sizeof(bytes) ? sizeof(bytes) : size - done);
+#if defined(_WIN32)
+        if (BCryptGenRandom(NULL, bytes, (ULONG)count, BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) return 0;
+#else
+        for (size_t i = 0u; i < count; ++i) {
+            process->random_state = process->random_state * UINT32_C(1664525) + UINT32_C(1013904223);
+            bytes[i] = (uint8_t)(process->random_state >> 24u);
+        }
+#endif
+        if (!win_write(process, address + done, bytes, count)) return -1;
+        done += count;
+    }
+    return 1;
+}
+
+static uint32_t win_cng_random(xxemul_windows *process, const uint64_t *a)
+{
+    const uint32_t size = (uint32_t)a[2], flags = (uint32_t)a[3];
+    if (!(flags & 2u)) { /* BCRYPT_USE_SYSTEM_PREFERRED_RNG needs no provider */
+        const win_bcrypt_object *slot = &process->bcrypt[a[0] & 63u];
+        const int pseudo = a[0] == 0x81u; /* BCRYPT_RNG_ALG_HANDLE */
+        if (!pseudo && (!a[0] || slot->handle != a[0] || !slot->provider || slot->algorithm != WIN_CNG_RNG)) return WIN_CNG_INVALID_HANDLE;
+    } else if (a[0]) return WIN_CNG_INVALID_PARAMETER;
+    if (!a[1] || (flags & ~3u)) return WIN_CNG_INVALID_PARAMETER;
+    const int filled = win_random_fill(process, a[1], size);
+    return filled > 0 ? 0u : filled ? WIN_CNG_INVALID_PARAMETER : UINT32_C(0xc0000001);
+}
+
 static uint32_t win_bcrypt_call(xxemul_windows *process, const char *name, const uint64_t *a)
 {
     char text[96];
@@ -96,6 +129,7 @@ static uint32_t win_bcrypt_call(xxemul_windows *process, const char *name, const
         return win_cng_publish(process, object, a[0]);
     }
 
+    if (win_equal(name, "BCryptGenRandom")) return win_cng_random(process, a);
     if (!win_equal(name, "BCryptCloseAlgorithmProvider") && !win_equal(name, "BCryptDestroyHash") &&
         !win_equal(name, "BCryptGetProperty") && !win_equal(name, "BCryptCreateHash") &&
         !win_equal(name, "BCryptHash") && !win_equal(name, "BCryptDuplicateHash") &&
@@ -110,6 +144,7 @@ static uint32_t win_bcrypt_call(xxemul_windows *process, const char *name, const
     }
     if (win_equal(name, "BCryptGetProperty")) {
         uint32_t value;
+        if (slot->algorithm == WIN_CNG_RNG) return WIN_CNG_NOT_SUPPORTED;
         if (!a[4] || (uint32_t)a[5] || !win_guest_string(process, a[1], text, sizeof(text), 1)) return WIN_CNG_INVALID_PARAMETER;
         if (win_equal(text, "HashDigestLength")) value = win_cng_algorithms[slot->algorithm].size;
         else if (win_equal(text, "ObjectLength")) value = (uint32_t)sizeof(object);

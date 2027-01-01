@@ -19,6 +19,7 @@ static uint8_t win_import_argument_count(const char *name)
         {"CoInitializeSecurity", 9u}, /* ole32.dll */
         {"SetProcessDEPPolicy", 1u}, /* kernel32.dll */
         {"SetSearchPathMode", 1u}, /* kernel32.dll */
+        {"DisableProcessWindowsGhosting", 0u}, /* user32.dll */
         {"CreateMutexA", 3u}, /* kernel32.dll */
         {"CreateMutexW", 3u}, /* kernel32.dll */
         {"ReleaseMutex", 1u}, /* kernel32.dll */
@@ -134,7 +135,6 @@ static uint8_t win_import_argument_count(const char *name)
         {"EnumChildWindows", 3u}, /* user32.dll:468 */
         {"EnumThreadWindows", 3u}, /* user32.dll:486 */
         {"FillRect", 3u}, /* user32.dll:495 */
-        {"FindWindowExW", 4u}, /* user32.dll:498 */
         {"FrameRect", 3u}, /* user32.dll:502 */
         {"FrameRgn", 5u}, /* gdi32.dll:200 */
         {"GetBitmapBits", 3u}, /* gdi32.dll:330 */
@@ -262,6 +262,11 @@ static uint8_t win_import_argument_count(const char *name)
         {"CreatePen", 3u}, /* gdi32.dll:90 */
         {"CreatePenIndirect", 1u}, /* gdi32.dll:91 */
         {"CreateSolidBrush", 1u}, /* gdi32.dll:101 */
+        {"CreatePatternBrush", 1u}, /* gdi32.dll */
+        {"GetObjectType", 1u}, /* gdi32.dll */
+        {"SetBitmapBits", 3u}, /* gdi32.dll */
+        {"CreateDIBPatternBrush", 2u}, /* gdi32.dll */
+        {"CreateDIBPatternBrushPt", 2u}, /* gdi32.dll */
         {"CreateStreamOnHGlobal", 3u}, /* ole32.dll:110 */
         {"CreateWindowExA", 12u}, /* user32.dll:340 */
         {"DPtoLP", 3u}, /* gdi32.dll:151 */
@@ -539,7 +544,28 @@ static int win_unmodelled_stack_words(const char *module, const char *name, uint
         {"WSACreateEvent", 0u}, {"WSACloseEvent", 1u}, {"WSAEventSelect", 3u}, {"WSAEnumNetworkEvents", 3u},
         {"WSAWaitForMultipleEvents", 5u}, {"getaddrinfo", 4u}, {"freeaddrinfo", 1u}, {"getnameinfo", 7u},
     };
+    /* Zero is a true answer here: the guest has the classic look, so there is
+     * no theme to open and no paint buffer to begin, no input method, and no session ever changes. */
+    static const struct { const char *module, *name; uint8_t words; } others[] = {
+        {"uxtheme.dll", "IsAppThemed", 0u}, {"uxtheme.dll", "IsThemeActive", 0u},
+        {"uxtheme.dll", "OpenThemeData", 2u}, {"uxtheme.dll", "OpenThemeDataForDpi", 3u}, {"uxtheme.dll", "GetWindowTheme", 1u},
+        {"uxtheme.dll", "SetWindowTheme", 3u}, {"uxtheme.dll", "BufferedPaintInit", 0u}, {"uxtheme.dll", "BufferedPaintUnInit", 0u},
+        {"uxtheme.dll", "BeginBufferedPaint", 5u},
+        {"dwmapi.dll", "DwmIsCompositionEnabled", 1u}, {"dwmapi.dll", "DwmSetWindowAttribute", 4u}, {"dwmapi.dll", "DwmGetWindowAttribute", 4u},
+        {"dwmapi.dll", "DwmExtendFrameIntoClientArea", 2u}, {"dwmapi.dll", "DwmEnableBlurBehindWindow", 2u}, {"dwmapi.dll", "DwmDefWindowProc", 5u},
+        {"imm32.dll", "ImmAssociateContext", 2u}, {"imm32.dll", "ImmAssociateContextEx", 3u}, {"imm32.dll", "ImmGetContext", 1u},
+        {"imm32.dll", "ImmReleaseContext", 2u}, {"imm32.dll", "ImmIsIME", 1u}, {"imm32.dll", "ImmGetCompositionStringW", 4u},
+        {"imm32.dll", "ImmNotifyIME", 4u}, {"imm32.dll", "ImmSetOpenStatus", 2u}, {"imm32.dll", "ImmGetOpenStatus", 1u},
+        {"imm32.dll", "ImmGetConversionStatus", 3u}, {"imm32.dll", "ImmSetConversionStatus", 3u}, {"imm32.dll", "ImmSetCompositionWindow", 2u},
+        {"imm32.dll", "ImmSetCompositionFontW", 2u}, {"imm32.dll", "ImmGetDefaultIMEWnd", 1u}, {"imm32.dll", "ImmDisableIME", 1u},
+        {"wtsapi32.dll", "WTSRegisterSessionNotification", 2u}, {"wtsapi32.dll", "WTSUnRegisterSessionNotification", 1u},
+    };
     size_t i;
+    for (i = 0u; i < sizeof(others) / sizeof(others[0]); ++i)
+        if (strcmp(name, others[i].name) == 0 && win_equal(module, others[i].module)) {
+            *words = others[i].words;
+            return 1;
+        }
     if (win_prefix(module, "api-ms-win-appmodel-runtime-") && strncmp(name, "AppPolicyGet", 12u) == 0) {
         *words = 2u; /* Every AppPolicyGet* query is (HANDLE token, enum *policy). */
         return 1;

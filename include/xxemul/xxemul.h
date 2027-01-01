@@ -699,6 +699,9 @@ typedef void (*xxemul_output_callback)(void *context, int stream, const void *by
  * not reported). is_write is nonzero for stores. */
 typedef void (*xxemul_memory_hook)(void *context, uint64_t address, size_t size, int is_write);
 
+/** Writes the output that the C runtime of a running guest still holds in its
+ * buffers. Call it when the run stops before the guest has ended. */
+XXEMUL_API xxemul_status xxemul_flush_output(xxemul *emulator);
 XXEMUL_API xxemul_status xxemul_set_output_callback(xxemul *emulator, xxemul_output_callback callback, void *context);
 XXEMUL_API xxemul_status xxemul_set_memory_hook(xxemul *emulator, xxemul_memory_hook hook, void *context);
 
@@ -790,7 +793,10 @@ XXEMUL_API xxemul_status xxemul_get_windows_analysis_profile(const xxemul *emula
  * XXEMUL_STATUS_INVALID_PATH_ENCODING if a source name has invalid UTF-16.
  * Call xxemul_destroy or xxemul_windows_scratch_discard to remove the private
  * directory if it was not committed. On Windows, enabling with the same
- * parent also reclaims marked scratch directories of dead host processes. */
+ * parent also reclaims marked scratch directories of dead host processes.
+ * A registry file attached before this call moves into the snapshot when it is
+ * inside a mounted guest root: later changes go to the snapshot's copy. With a
+ * registry file elsewhere the call returns XXEMUL_STATUS_INVALID_ARGUMENT. */
 typedef struct xxemul_windows_scratch_config {
     const char *parent_directory;
     uint64_t max_bytes;
@@ -828,8 +834,35 @@ typedef struct xxemul_windows_scratch_entry {
 } xxemul_windows_scratch_entry;
 typedef int (*xxemul_windows_scratch_visitor)(void *user, const xxemul_windows_scratch_entry *entry);
 
+/* A regular file as it is in the snapshot now, however it got there. */
+typedef struct xxemul_windows_scratch_file {
+    const char *path; /* Drive-qualified, borrowed for the callback. */
+    uint64_t size;
+    uint32_t metadata;
+    uint8_t sha256[32];
+} xxemul_windows_scratch_file;
+typedef int (*xxemul_windows_scratch_file_visitor)(void *user, const xxemul_windows_scratch_file *file);
+
+/* A key (name is NULL) or one of its values (an empty name is the default
+ * value). key and name are UTF-16 with a final zero, as the guest wrote
+ * them; the key path starts with a root such as HKEY_CURRENT_USER. Roots
+ * themselves are not visited. All pointers are borrowed for the callback. */
+typedef struct xxemul_windows_registry_entry {
+    const uint16_t *key, *name;
+    uint32_t type;
+    const uint8_t *data;
+    size_t size;
+} xxemul_windows_registry_entry;
+typedef int (*xxemul_windows_registry_visitor)(void *user, const xxemul_windows_registry_entry *entry);
+
 XXEMUL_API xxemul_status xxemul_windows_scratch_enable(xxemul *emulator, const xxemul_windows_scratch_config *config);
 XXEMUL_API xxemul_status xxemul_windows_scratch_visit(xxemul *emulator, xxemul_windows_scratch_visitor visitor, void *user);
+/* Visit every file now under an absolute guest directory, in no particular
+ * order. A directory that does not exist has no files. */
+XXEMUL_API xxemul_status xxemul_windows_scratch_list(xxemul *emulator, const char *guest_directory,
+                                                     xxemul_windows_scratch_file_visitor visitor, void *user);
+/* Visit the keys and values of the session's registry, in no particular order. */
+XXEMUL_API xxemul_status xxemul_windows_registry_visit(xxemul *emulator, xxemul_windows_registry_visitor visitor, void *user);
 /* Extraction reporting validates that a host report/output path is fresh and
  * outside every mounted input root, and that a guest destination is absent. */
 XXEMUL_API xxemul_status xxemul_windows_scratch_validate_host_path(xxemul *emulator, const char *path);
@@ -863,6 +896,10 @@ typedef enum xxemul_console_mode {
     XXEMUL_CONSOLE_DEVICE = 5       /* live bytes from a character device such as NUL */
 } xxemul_console_mode;
 XXEMUL_API xxemul_status xxemul_console_set_mode(xxemul *emulator, xxemul_console_mode mode);
+/** Size of the file behind XXEMUL_CONSOLE_FILE and the offset of its first
+ * pushed byte. With it a Windows guest can ask for the size of its standard
+ * input and gets complete reads. Call after xxemul_console_set_mode. */
+XXEMUL_API xxemul_status xxemul_console_set_input_size(xxemul *emulator, uint64_t size, uint64_t position);
 /** Report stdout and stderr independently of keyboard input. Zero keeps a
  * console. A character device such as NUL has no console screen. */
 enum { XXEMUL_OUTPUT_CONSOLE = 0, XXEMUL_OUTPUT_FILE = 1, XXEMUL_OUTPUT_PIPE = 2, XXEMUL_OUTPUT_DEVICE = 3 };
@@ -917,6 +954,19 @@ typedef enum xxemul_windows_version {
     XXEMUL_WINDOWS_VERSION_11 = 6
 } xxemul_windows_version;
 XXEMUL_API xxemul_status xxemul_windows_set_version(xxemul *emulator, xxemul_windows_version version);
+
+/* Data Execution Prevention: whether a PE guest can run code from data pages.
+ * AUTO does what Windows does: always on for 64-bit programs, for 32-bit ones
+ * on when the header has NX_COMPAT, and off on Windows 95 and 98. OFF lets
+ * packers run that need it although their header says otherwise, such as FSG
+ * 1.33; ON also protects old programs. Call before the first step, before or
+ * after xxemul_start_process(). Child processes inherit it. */
+typedef enum xxemul_windows_dep {
+    XXEMUL_WINDOWS_DEP_AUTO = 0,
+    XXEMUL_WINDOWS_DEP_OFF = 1,
+    XXEMUL_WINDOWS_DEP_ON = 2
+} xxemul_windows_dep;
+XXEMUL_API xxemul_status xxemul_windows_set_dep(xxemul *emulator, xxemul_windows_dep dep);
 
 XXEMUL_API xxemul_status xxemul_windows_set_guest_administrator(xxemul *emulator, int enabled);
 /** Model an AMD64 system for Windows guest architecture queries. A 32-bit

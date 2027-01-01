@@ -97,7 +97,7 @@ static xxemul_status win_file_version_info(xxemul_windows *process, const uint64
     char path[1024];
     *result = 0u;
     if (!args[0] || (!size_only && (!args[2] || !args[3]))) { process->last_error = 87u; return XXEMUL_STATUS_OK; }
-    win_path_read read = win_guest_path_text(process, args[0], path, sizeof(path), wide);
+    win_path_read read = win_guest_file_text(process, args[0], path, sizeof(path), wide);
     if (read != WIN_PATH_OK) return win_path_fault_or_error(process, read, 206u);
     if (size_only && args[1] && !win_store(process, args[1], 4u, 0u)) return XXEMUL_STATUS_ADDRESS_FAULT;
     size_t size;

@@ -52,7 +52,7 @@ static uint8_t *xxemul_x86_fast_string_span(const xxemul *emulator, void *memory
     if (emulator->windows != NULL) {
         const xxemul_x86_flat_view *view = memory_view;
         const uint64_t shared = XXEMUL_WINDOWS_KUSER_SHARED_ADDRESS;
-        const uint32_t allowed = writing ? 0x44u : 0x66u;
+        const uint32_t allowed = writing ? 0x44u : 0xfeu;
         size_t at = (size_t)(offset >> 12u);
         const size_t last = (size_t)((offset + bytes - 1u) >> 12u);
         if (address < shared + XXEMUL_WINDOWS_KUSER_SHARED_SIZE && (address >= shared || bytes > shared - address)) return NULL;

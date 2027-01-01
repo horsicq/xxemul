@@ -525,7 +525,9 @@ static xxemul_status win_actctx_create(xxemul_windows *p,uint64_t pointer,int an
             p->last_error = 3u;
             return XXEMUL_STATUS_OK;
         }
-        const char *base = win_mounted_root(p, guest, &drive);
+        const char private_drive = win_scratch_drive_root(p, host, root, sizeof(root));
+        const char *base = private_drive ? root : win_mounted_root(p, guest, &drive);
+        if (private_drive) drive = private_drive;
         if (!base && win_working_root(p, root, sizeof(root))) base = root;
         const char *relative = base ? xxemul_host_path_relative(base, host) : NULL;
         int length = relative ? snprintf(directory, sizeof(directory), "%c:\\%s", drive, relative) : -1;

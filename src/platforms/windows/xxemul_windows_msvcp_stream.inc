@@ -316,21 +316,50 @@ static int win_stream_channel(xxemul_windows *process, const char *name, uint64_
     return 0;
 }
 
+static int win_stream_units(const xxemul_windows *process, int fd, uint8_t element)
+{
+    return element == 2u && process->crt_file_state[fd].binary;
+}
+
 /* The standard streams share the descriptors of the C runtime, so a text
  * descriptor expands their line feeds as well. */
-static size_t win_stream_emit(xxemul_windows *process, int fd, const uint8_t *bytes, size_t count)
+static size_t win_stream_emit(xxemul_windows *process, int fd, uint8_t element, const uint8_t *bytes, size_t count)
 {
     if (!count) return 0u;
-    const int64_t written = win_crt_write_file(process, (size_t)fd, bytes, count);
+    if (win_stream_units(process, fd, element)) {
+        /* A binary descriptor receives the UTF-16 units of a wide stream. */
+        size_t done = 0u;
+        while (done < count) {
+            uint8_t units[512];
+            const size_t chunk = count - done < sizeof(units) / 2u ? count - done : sizeof(units) / 2u;
+            for (size_t i = 0u; i < chunk; ++i) win_put16(units + 2u * i, bytes[done + i]);
+            const size_t written = win_stream_emit(process, fd, 1u, units, 2u * chunk) / 2u;
+            done += written;
+            if (written != chunk) break;
+        }
+        return done;
+    }
+    const int64_t written = win_crt_stream_write(process, (size_t)fd, bytes, count, 0);
     /* Sentries and flush() synchronize stdout explicitly. Let the host
      * buffer ordinary writes when there is no frontend. */
     if (win_crt_console_channel(process, (size_t)fd) == 2 && !process->emulator->output_callback && fflush(stderr) != 0) return 0u;
     return written > 0 ? (size_t)written : 0u;
 }
 
+static xxemul_status win_stream_emit_unit(xxemul_windows *process, int fd, uint8_t element, uint16_t value, int *written)
+{
+    uint8_t bytes[2];
+    win_put16(bytes, value);
+    const size_t size = win_stream_units(process, fd, element) ? 2u : 1u;
+    if (element == 2u && size == 1u && value > 0x7fu) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    *written = win_stream_emit(process, fd, 1u, bytes, size) == size;
+    return XXEMUL_STATUS_OK;
+}
+
 static int win_stream_flush_channel(xxemul_windows *process, int fd)
 {
     const int channel = win_crt_console_channel(process, (size_t)fd);
+    if (fd == 1 && !win_crt_stdout_flush(process)) return -1;
     if (channel && !process->emulator->output_callback) return fflush(channel == 1 ? stdout : stderr);
     return win_crt_handle(process, (uint64_t)fd) ? 0 : -1;
 }
@@ -346,6 +375,12 @@ static xxemul_status win_stream_emit_guest(xxemul_windows *process, int fd, uint
         const size_t capacity = sizeof(bytes) / element;
         const size_t chunk = remaining < capacity ? (size_t)remaining : capacity;
         if (!win_read(process, data + *written * element, bytes, chunk * element)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        if (win_stream_units(process, fd, element)) {
+            const size_t done = win_stream_emit(process, fd, 1u, bytes, chunk * 2u) / 2u;
+            *written += done;
+            if (done != chunk) break;
+            continue;
+        }
         if (element == 2u) {
             for (size_t i = 0u; i < chunk; ++i) {
                 const uint16_t value = win_le16(bytes + i * 2u);
@@ -353,7 +388,7 @@ static xxemul_status win_stream_emit_guest(xxemul_windows *process, int fd, uint
                 bytes[i] = (uint8_t)value;
             }
         }
-        const size_t done = win_stream_emit(process, fd, bytes, chunk);
+        const size_t done = win_stream_emit(process, fd, 1u, bytes, chunk);
         *written += done;
         if (done != chunk) break;
     }
@@ -394,13 +429,13 @@ static xxemul_status win_stream_standard_input(xxemul_windows *process, const wi
     return XXEMUL_STATUS_OK;
 }
 
-static int win_stream_emit_padding(xxemul_windows *process, int fd, uint8_t fill, uint64_t count)
+static int win_stream_emit_padding(xxemul_windows *process, int fd, uint8_t element, uint8_t fill, uint64_t count)
 {
     uint8_t bytes[128];
     memset(bytes, fill, sizeof(bytes));
     while (count) {
         const size_t chunk = count < sizeof(bytes) ? (size_t)count : sizeof(bytes);
-        if (win_stream_emit(process, fd, bytes, chunk) != chunk) return 0;
+        if (win_stream_emit(process, fd, element, bytes, chunk) != chunk) return 0;
         count -= chunk;
     }
     return 1;
@@ -1039,7 +1074,7 @@ static xxemul_status win_stream_render(xxemul_windows *process, const win_stream
     const uint8_t *text = (const uint8_t *)field.text;
     uint8_t padded[256];
     if (!field.padding)
-        return win_stream_emit(process, fd, text, field.length) == field.length ? XXEMUL_STATUS_OK :
+        return win_stream_emit(process, fd, element, text, field.length) == field.length ? XXEMUL_STATUS_OK :
             win_stream_state_set(process, layout, ios, WIN_IOS_BAD);
     if (field.length <= sizeof(padded) && field.padding <= sizeof(padded) - field.length) {
         const size_t padding = (size_t)field.padding;
@@ -1048,13 +1083,13 @@ static xxemul_status win_stream_render(xxemul_windows *process, const win_stream
         memcpy(padded, text, offset);
         memset(padded + offset, (uint8_t)field.fill, padding);
         memcpy(padded + offset + padding, text + offset, field.length - offset);
-        return win_stream_emit(process, fd, padded, length) == length ? XXEMUL_STATUS_OK :
+        return win_stream_emit(process, fd, element, padded, length) == length ? XXEMUL_STATUS_OK :
             win_stream_state_set(process, layout, ios, WIN_IOS_BAD);
     }
-    if (win_stream_emit(process, fd, text, field.prefix) != field.prefix ||
-        (field.adjust != WIN_IOS_LEFT && !win_stream_emit_padding(process, fd, (uint8_t)field.fill, field.padding)) ||
-        win_stream_emit(process, fd, text + field.prefix, field.length - field.prefix) != field.length - field.prefix ||
-        (field.adjust == WIN_IOS_LEFT && !win_stream_emit_padding(process, fd, (uint8_t)field.fill, field.padding)))
+    if (win_stream_emit(process, fd, element, text, field.prefix) != field.prefix ||
+        (field.adjust != WIN_IOS_LEFT && !win_stream_emit_padding(process, fd, element, (uint8_t)field.fill, field.padding)) ||
+        win_stream_emit(process, fd, element, text + field.prefix, field.length - field.prefix) != field.length - field.prefix ||
+        (field.adjust == WIN_IOS_LEFT && !win_stream_emit_padding(process, fd, element, (uint8_t)field.fill, field.padding)))
         return win_stream_state_set(process, layout, ios, WIN_IOS_BAD);
     return XXEMUL_STATUS_OK;
 }
@@ -1261,9 +1296,9 @@ static xxemul_status win_stream_ostream(xxemul_windows *process, const win_api *
     if (operation == WIN_STREAM_FLUSH || operation == WIN_STREAM_OSFX) {
         success = win_stream_flush_channel(process, fd) == 0;
     } else if (operation == WIN_STREAM_PUT) {
-        const uint8_t character = (uint8_t)arg[0];
-        if (element == 2u && (uint16_t)arg[0] > 0x7fu) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-        success = win_stream_emit(process, fd, &character, 1u) == 1u;
+        success = 0;
+        const xxemul_status status = win_stream_emit_unit(process, fd, element, (uint16_t)arg[0], &success);
+        if (status != XXEMUL_STATUS_OK) return status;
     } else if (operation == WIN_STREAM_WRITE) {
         const uint64_t size = win_stream_argument64(word, arg + 1u);
         const uint64_t count = (int64_t)size > 0 ? size : 0u;
@@ -1518,11 +1553,14 @@ static xxemul_status win_stream_call(xxemul_windows *process, const win_api *api
             if (!fd) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             if (operation == WIN_STREAM_STD_SYNC) *result = (uint32_t)win_stream_flush_channel(process, fd);
             else if (operation == WIN_STREAM_STD_OVERFLOW) {
-                const uint8_t character = (uint8_t)arg[0];
                 const uint32_t eof = element == 2u ? UINT16_MAX : UINT32_MAX;
                 const uint32_t value = element == 2u ? (uint16_t)arg[0] : (uint32_t)arg[0];
-                if (element == 2u && value != eof && value > 0x7fu) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-                *result = value == eof ? 0u : win_stream_emit(process, fd, &character, 1u) == 1u ? character : eof;
+                int written = 0;
+                if (value != eof) {
+                    const xxemul_status status = win_stream_emit_unit(process, fd, element, (uint16_t)value, &written);
+                    if (status != XXEMUL_STATUS_OK) return status;
+                }
+                *result = value == eof ? 0u : written ? element == 2u ? value : (uint8_t)value : eof;
             } else {
                 const xxemul_status status = win_stream_emit_guest(process, fd, element, arg[0], win_stream_argument64(word, arg + 1u), &number);
                 if (status != XXEMUL_STATUS_OK) return status;

@@ -950,10 +950,21 @@ xxemul_status xxemul_console_set_mode(xxemul *emulator, xxemul_console_mode mode
     /* A short file can reach EOF before the guest's first read. */
     if (mode != XXEMUL_CONSOLE_ENDED) {
         emulator->console_redirected = mode == XXEMUL_CONSOLE_INTERACTIVE ? 0u : (uint8_t)mode;
+        emulator->console_input_sized = 0u;
         if (mode == XXEMUL_CONSOLE_FILE || mode == XXEMUL_CONSOLE_DEVICE) mode = XXEMUL_CONSOLE_LIVE;
     }
     emulator->console_pending = 0u;
     emulator->console_mode = (uint8_t)mode;
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_console_set_input_size(xxemul *emulator, uint64_t size, uint64_t position)
+{
+    if (!emulator || emulator->in_step || emulator->console_redirected != XXEMUL_CONSOLE_FILE || position > size)
+        return XXEMUL_STATUS_INVALID_ARGUMENT;
+    emulator->console_input_sized = 1u;
+    emulator->console_input_size = size;
+    emulator->console_input_base = position;
     return XXEMUL_STATUS_OK;
 }
 
@@ -1098,6 +1109,21 @@ xxemul_status xxemul_windows_scratch_visit(xxemul *emulator, xxemul_windows_scra
     return xxemul_windows_scratch_process_visit(emulator->windows, visitor, user);
 }
 
+xxemul_status xxemul_windows_scratch_list(xxemul *emulator, const char *guest_directory,
+                                          xxemul_windows_scratch_file_visitor visitor, void *user)
+{
+    if (!emulator || !guest_directory || !*guest_directory || !visitor || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!XXEMUL_ENABLE_WINDOWS || !emulator->windows) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    return xxemul_windows_scratch_process_list(emulator->windows, guest_directory, visitor, user);
+}
+
+xxemul_status xxemul_windows_registry_visit(xxemul *emulator, xxemul_windows_registry_visitor visitor, void *user)
+{
+    if (!emulator || !visitor || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!XXEMUL_ENABLE_WINDOWS || !emulator->windows) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    return xxemul_windows_registry_process_visit(emulator->windows, visitor, user);
+}
+
 xxemul_status xxemul_windows_scratch_validate_host_path(xxemul *emulator, const char *path)
 {
     if (!emulator || !path || !*path || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
@@ -1142,6 +1168,15 @@ xxemul_status xxemul_windows_set_version(xxemul *emulator, xxemul_windows_versio
     if ((version == XXEMUL_WINDOWS_VERSION_XP || version == XXEMUL_WINDOWS_VERSION_7) && emulator->arch == XXEMUL_ARCH_ARM) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
     emulator->windows_version = (uint8_t)version;
     emulator->windows_error[0] = '\0';
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_windows_set_dep(xxemul *emulator, xxemul_windows_dep dep)
+{
+    if (!emulator || emulator->in_step || (unsigned)dep > (unsigned)XXEMUL_WINDOWS_DEP_ON) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!XXEMUL_ENABLE_WINDOWS) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+    emulator->windows_dep = (uint8_t)dep;
+    if (emulator->windows) xxemul_windows_apply_dep(emulator->windows);
     return XXEMUL_STATUS_OK;
 }
 
@@ -2796,6 +2831,15 @@ xxemul_status xxemul_set_output_callback(xxemul *emulator, xxemul_output_callbac
     if (emulator == NULL) return XXEMUL_STATUS_INVALID_ARGUMENT;
     emulator->stream_output = callback;
     emulator->stream_output_context = context;
+    return XXEMUL_STATUS_OK;
+}
+
+xxemul_status xxemul_flush_output(xxemul *emulator)
+{
+    if (!emulator || emulator->in_step) return XXEMUL_STATUS_INVALID_ARGUMENT;
+#if XXEMUL_ENABLE_WINDOWS
+    if (emulator->windows) xxemul_windows_flush_output(emulator->windows);
+#endif
     return XXEMUL_STATUS_OK;
 }
 

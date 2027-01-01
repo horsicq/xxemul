@@ -72,6 +72,9 @@ static void win_state_clear_pointers(xxemul_windows *p)
     p->threadpool = NULL;
     p->syncstream_mutexes = NULL;
     memset(p->seh_blocks, 0, sizeof(p->seh_blocks));
+    p->stdin_ahead = NULL;
+    p->stdin_ahead_capacity = 0u;
+    p->crt_stdout_large = NULL;
     for (i = 0u; i < WIN_MAX_CRT_FDS; ++i) {
         p->crt_file_state[i].scan_input = NULL;
         p->crt_file_state[i].scan_begin = p->crt_file_state[i].scan_end = p->crt_file_state[i].scan_capacity = 0u;
@@ -194,7 +197,7 @@ static int win_state_sha_device(xx_io_device *io, uint8_t digest[32], int64_t *s
 static void win_state_make_binding(const xxemul *e, win_state_binding *binding)
 {
     memset(binding, 0, sizeof(*binding));
-    binding->windows_version = e->windows_version;
+    binding->windows_version = e->windows_version | (uint32_t)e->windows_dep << 8;
     binding->native_amd64 = e->windows_native_amd64 != 0;
     binding->default_actctx = e->windows_default_actctx != 0;
     binding->api_set_compatibility = e->windows_api_set_compatibility != 0;
@@ -235,6 +238,10 @@ static int win_state_unsupported_resource(const xxemul_windows *p, char *error, 
             xxemul_state_message(error, error_size, "Windows states cannot include pending formatted file input");
             return 1;
         }
+    }
+    if (p->crt_stdout_large && p->crt_stdout_used) {
+        xxemul_state_message(error, error_size, "Windows states cannot include a large pending stdout buffer");
+        return 1;
     }
     if (p->native_call_active) {
         xxemul_state_message(error, error_size, "A Windows state cannot be saved during a native API call");
@@ -688,6 +695,8 @@ static void win_state_release(xxemul_windows *p, int serialized)
         free(p->scratch);
     }
     free(p->clipboard_text);
+    free(p->stdin_ahead);
+    free(p->crt_stdout_large);
     memset(p, 0, sizeof(*p));
 }
 
@@ -719,6 +728,7 @@ xxemul_status xxemul_windows_state_save(xxemul *emulator, xxemul_state_buffer *o
     win_state_put_blob(out, p->main_tls.template_data, p->main_tls.data_size);
     for (i = 0u; i < p->registry.value_count; ++i) win_state_put_blob(out, p->registry.values[i].data, p->registry.values[i].size);
     win_state_put_blob(out, p->clipboard_text, p->clipboard_size);
+    win_state_put_blob(out, p->stdin_ahead, p->stdin_ahead_size);
     for (i = 0u; i < WIN_MAX_HANDLES; ++i) {
         const win_handle *h = &p->handles[i];
         int64_t size = 0u, position = 0u;
@@ -1081,6 +1091,8 @@ static xxemul_status win_state_prepare_tree(xxemul *emulator, const uint8_t *dat
     memcpy(p, raw, sizeof(*p));
     if (!memchr(p->console_title, 0, sizeof(p->console_title)) ||
         win_le16(p->console_input_exe + sizeof(p->console_input_exe) - 2u) != 0u ||
+        p->crt_stdout_size > INT32_MAX || p->crt_stdout_used > (p->crt_stdout_size > sizeof(p->crt_stdout) ? 0u :
+                                p->crt_stdout_size ? p->crt_stdout_size : sizeof(p->crt_stdout)) ||
         p->crt_max_stdio < 3u || p->crt_max_stdio > WIN_MAX_CRT_FDS ||
         p->module_count > WIN_MAX_MODULES || p->registry.value_count > WIN_REG_VALUES || p->registry.key_count > WIN_REG_KEYS ||
         p->process_tree || p->native_call_active || p->apartment || p->error_info_count > 65536u || p->tree_owner > 1u || depth > 4u || p->process_depth != depth ||
@@ -1114,6 +1126,9 @@ static xxemul_status win_state_prepare_tree(xxemul *emulator, const uint8_t *dat
         if (p->registry.values[i].size && !present) goto failed;
     }
     p->clipboard_text = (uint8_t *)win_state_get_blob(&cursor, p->clipboard_size, NULL);
+    p->stdin_ahead = (uint8_t *)win_state_get_blob(&cursor, p->stdin_ahead_size, NULL);
+    p->stdin_ahead_capacity = p->stdin_ahead ? p->stdin_ahead_size : 0u;
+    if (p->stdin_ahead_next > p->stdin_ahead_size) cursor.failed = 1;
 
     for (i = 0u; i < WIN_MAX_HANDLES; ++i) {
         win_handle *h = &p->handles[i];

@@ -158,10 +158,34 @@ static uint64_t win_sh_format_size(xxemul_windows *p, const char *name, const ui
     return win_write_truncated_path(p, arg[next], output, (uint32_t)arg[next + 1u], wide) == SIZE_MAX ? 0u : arg[next];
 }
 
+/* IsOS. The profiles are client editions without a domain. */
+static int win_sh_is_os(const xxemul_windows *p, uint32_t question)
+{
+    const win_version_profile *version = win_version(p);
+    unsigned number = version->major * 100u + version->minor;
+    int old = win_version_9x(p);
+    switch (question) {
+    case 0u: return old; /* OS_WINDOWS */
+    case 1u: case 3u: return !old; /* OS_NT, OS_NT4ORGREATER */
+    case 2u: return old; /* OS_WIN95ORGREATER: only for the 9x line */
+    case 5u: case 6u: return old && number >= 410u; /* OS_WIN98ORGREATER, OS_WIN98_GOLD */
+    case 4u: case 7u: return !old && number >= 500u; /* OS_WIN2000ORGREATER */
+    case 18u: case 26u: return !old && number >= 501u; /* OS_XPORGREATER, OS_FASTUSERSWITCHING */
+    case 20u: case 25u: return !old && number >= 501u; /* OS_PROFESSIONAL, OS_PERSONALTERMINALSERVER */
+    case 30u: return p->emulator->windows_native_amd64 && p->emulator->mode == XXEMUL_MODE_X86_32; /* OS_WOW6432 */
+    case 37u: case 40u: case 41u: case 43u: return number >= 1000u; /* undocumented, as on Windows 11 */
+    default: return 0;
+    }
+}
+
 static int win_sh_call(xxemul_windows *p, const char *name, const uint64_t *arg, uint64_t *result)
 {
     int wide = win_suffix(name, "W");
-    if (win_equal(name, "PathCombineA") || win_equal(name, "PathCombineW") ||
+    if (win_equal(name, "IsOS")) {
+        *result = (uint64_t)win_sh_is_os(p, (uint32_t)arg[0]);
+    } else if (win_equal(name, "IsUserAnAdmin")) {
+        *result = 1u; /* as CheckTokenMembership */
+    } else if (win_equal(name, "PathCombineA") || win_equal(name, "PathCombineW") ||
         win_equal(name, "PathCanonicalizeA") || win_equal(name, "PathCanonicalizeW")) {
         *result = win_sh_combine(p, arg, wide, win_prefix(name, "PathCombine"));
     } else if (win_equal(name, "PathRemoveFileSpecA") || win_equal(name, "PathRemoveFileSpecW")) {

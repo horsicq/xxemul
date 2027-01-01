@@ -61,13 +61,13 @@ static uint32_t win_extended_file_call(xxemul_windows *p, const char *name, cons
 {
     char first[1024], second[1024], backup[1024];
     int wide = win_suffix(name, "W");
-    win_path_read read = win_guest_path_text(p, a[0], first, sizeof(first), wide);
-    if (read == WIN_PATH_OK) read = win_guest_path_text(p, a[1], second, sizeof(second), wide);
+    win_path_read read = win_guest_file_text(p, a[0], first, sizeof(first), wide);
+    if (read == WIN_PATH_OK) read = win_guest_file_text(p, a[1], second, sizeof(second), wide);
     if (read != WIN_PATH_OK) return win_path_error(read, 206u);
     if (win_prefix(name, "CreateHardLink")) return win_hard_link(p, first, second);
     if (win_prefix(name, "ReplaceFile")) {
         if (a[4] || a[5] || ((uint32_t)a[3] & ~7u)) return 87u;
-        if (a[2] && (read = win_guest_path_text(p, a[2], backup, sizeof(backup), wide)) != WIN_PATH_OK)
+        if (a[2] && (read = win_guest_file_text(p, a[2], backup, sizeof(backup), wide)) != WIN_PATH_OK)
             return win_path_error(read, 206u);
         return win_replace_file(p, first, second, a[2] ? backup : NULL);
     }
@@ -123,8 +123,8 @@ static xxemul_status win_copy_start(xxemul_windows *p, const uint64_t *a, int wi
     char from[1024], to[1024];
     uint32_t error = win_copy_cancelled(p, a[4]);
     if (error) return win_copy_finish(p, copy, error);
-    win_path_read read = win_guest_path_text(p, a[0], from, sizeof(from), wide);
-    if (read == WIN_PATH_OK) read = win_guest_path_text(p, a[1], to, sizeof(to), wide);
+    win_path_read read = win_guest_file_text(p, a[0], from, sizeof(from), wide);
+    if (read == WIN_PATH_OK) read = win_guest_file_text(p, a[1], to, sizeof(to), wide);
     if (read != WIN_PATH_OK) return win_copy_finish(p, copy, win_path_error(read, 206u));
     copy->source = win_file_open_flags(p, from, 0x80000000u, 3u, 0u, 1u);
     if (copy->source == WIN_INVALID_HANDLE) return win_copy_finish(p, copy, p->last_error);

@@ -73,6 +73,52 @@ static xxemul_status win_crt_dup_fd(xxemul_windows *p, const char *module, uint3
     return XXEMUL_STATUS_OK;
 }
 
+static uint32_t win_crt_free_fd(const xxemul_windows *p)
+{
+    uint32_t fd = 3u;
+    while (fd < WIN_MAX_CRT_FDS && p->crt_fd_handles[fd]) ++fd;
+    return fd;
+}
+
+/* _open_osfhandle: the descriptor takes the handle over. Without _O_TEXT it is binary. */
+static xxemul_status win_crt_open_handle_fd(xxemul_windows *p, uint64_t handle, uint32_t flags, uint64_t *result)
+{
+    *result = UINT32_MAX;
+    if (!win_handle_at(p, handle) && win_standard_stream(p, handle) == WIN_STREAM_NONE) return win_crt_errno(p, 9u);
+    const uint32_t fd = win_crt_free_fd(p);
+    if (fd == WIN_MAX_CRT_FDS) return win_crt_errno(p, 24u);
+    p->crt_fd_handles[fd] = handle;
+    win_crt_fd_mode(p, fd, flags & WIN_CRT_O_TEXT ? WIN_CRT_O_TEXT : WIN_CRT_O_BINARY, (flags & 8u) != 0u);
+    *result = fd;
+    return XXEMUL_STATUS_OK;
+}
+
+static xxemul_status win_crt_create_pipe(xxemul_windows *p, const char *module, uint64_t output, uint32_t flags, uint64_t *result)
+{
+    const uint32_t mode = flags & (WIN_CRT_O_TEXT | WIN_CRT_O_BINARY);
+    uint64_t ends[2];
+    uint32_t fds[2] = {UINT32_MAX, UINT32_MAX};
+    *result = UINT32_MAX;
+    if (!output) return win_crt_invalid_errno(p, module, 22u);
+    if (!win_store(p, output, 4u, UINT32_MAX) || !win_store(p, output + 4u, 4u, UINT32_MAX)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (mode == (WIN_CRT_O_TEXT | WIN_CRT_O_BINARY)) return win_crt_invalid_errno(p, module, 22u);
+    if (!win_pipe_create(p, flags & 0x80u ? 0u : 1u, &ends[0], &ends[1])) return win_crt_errno(p, 24u);
+    for (size_t i = 0u; i < 2u; ++i) {
+        fds[i] = win_crt_free_fd(p);
+        if (fds[i] == WIN_MAX_CRT_FDS) {
+            if (i) p->crt_fd_handles[fds[0]] = 0u;
+            (void)win_close_handle(p, ends[0]);
+            (void)win_close_handle(p, ends[1]);
+            return win_crt_errno(p, 24u);
+        }
+        p->crt_fd_handles[fds[i]] = ends[i];
+        win_crt_fd_mode(p, fds[i], mode, 0);
+    }
+    if (!win_store(p, output, 4u, fds[0]) || !win_store(p, output + 4u, 4u, fds[1])) return XXEMUL_STATUS_ADDRESS_FAULT;
+    *result = 0u;
+    return XXEMUL_STATUS_OK;
+}
+
 static xxemul_status win_crt_fdopen(xxemul_windows *p, uint32_t fd, uint64_t mode_ptr, uint64_t *result)
 {
     char mode[64];

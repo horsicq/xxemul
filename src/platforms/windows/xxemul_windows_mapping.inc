@@ -1,13 +1,14 @@
 /* Bounded process-local file sections. Included after the handle primitives.
  * Each live view owns its allocation, saved pages and mapping reference.
- * Shared views publish writes immediately; copy-on-write views stay private. */
+ * Views share each page until its first copy-on-write store. */
 static int win_mapping_related(const win_handle *first, const win_handle *second)
 {
     return first == second || (*first->file_path && !strcmp(first->file_path, second->file_path));
 }
 
 /* Commit bytes to every related section, then to every shared overlapping
- * view. Destination buffers are written directly to avoid recursive notices. */
+ * view. Both view addresses and section offsets are page-aligned, so a
+ * single-page source span also fits one destination page. */
 static void win_mapping_publish(xxemul_windows *process, win_mapped_view *source,
                                 uint64_t offset, const uint8_t *bytes, size_t count)
 {
@@ -31,7 +32,7 @@ static void win_mapping_publish(xxemul_windows *process, win_mapped_view *source
         win_mapped_view *view = &process->mapping_views[index];
         uint64_t start, end, destination;
         size_t available;
-        if (!view->active || view == source || (view->access & 1u) ||
+        if (!view->active || view == source ||
             !win_mapping_related(source->mapping, view->mapping)) continue;
         start = offset > view->offset ? offset : view->offset;
         end = offset + count < view->offset + view->size ? offset + count : view->offset + view->size;
@@ -42,8 +43,9 @@ static void win_mapping_publish(xxemul_windows *process, win_mapped_view *source
             view->address - process->emulator->region_address <= process->emulator->region_size &&
             destination <= process->emulator->region_size - (view->address - process->emulator->region_address) &&
             available <= process->emulator->region_size - (view->address - process->emulator->region_address) - destination) {
-            memcpy(process->emulator->region_data + (view->address - process->emulator->region_address) + destination,
-                   bytes + (start - offset), available);
+            size_t at = (size_t)(view->address - process->emulator->region_address + destination);
+            if (!process->memory_pages[at / 4096u].copied)
+                memcpy(process->emulator->region_data + at, bytes + (start - offset), available);
         }
     }
 }
@@ -55,13 +57,22 @@ void xxemul_windows_mapping_write(xxemul_windows *process, uint64_t address, con
     for (index = 0u; index < WIN_MAX_HANDLES; ++index) {
         win_mapped_view *view = &process->mapping_views[index];
         uint64_t start, end;
-        if (!view->active || !(view->access & 2u) || (view->access & 1u)) continue;
+        if (!view->active) continue;
         start = address > view->address ? address : view->address;
         end = address + size < view->address + view->size ? address + size : view->address + view->size;
-        if (start < end) {
-            size_t count = (size_t)(end - start);
-            win_mapping_publish(process, view, view->offset + (start - view->address),
-                                (const uint8_t *)buffer + (start - address), count);
+        while (start < end) {
+            size_t at = (size_t)(start - process->emulator->region_address);
+            win_memory_page *page = &process->memory_pages[at / 4096u];
+            size_t count = 4096u - (at % 4096u);
+            if (count > end - start) count = (size_t)(end - start);
+            /* Host writes bypass guest permission checks. They still
+             * make a copy, just like an instruction in the guest. */
+            if (page->protect & 0x88u)
+                (void)win_memory_flat_access(process, start, count, 1u, 0);
+            if ((view->access & 2u) && !page->copied)
+                win_mapping_publish(process, view, view->offset + (start - view->address),
+                                    (const uint8_t *)buffer + (start - address), count);
+            start += count;
         }
     }
 }
@@ -88,7 +99,9 @@ static int win_mapping_flush(xxemul_windows *process, win_mapped_view *view, uin
         process->last_error = 487u;
         return 0;
     }
-    bytes = process->emulator->region_data + (size_t)(address - process->emulator->region_address);
+    /* A writable view can now contain private pages. Flush the shared
+     * section, never the private bytes that replaced them in this view. */
+    bytes = mapping->mapping_data + offset;
     /* The shared section cache already reflects guest writes. Compare against
      * the backing file to avoid charging unchanged views to the journal. */
     uint8_t *saved = NULL;
@@ -123,7 +136,6 @@ static int win_mapping_flush(xxemul_windows *process, win_mapped_view *view, uin
         return 0;
     }
     free(saved);
-    win_mapping_publish(process, view, offset, bytes, (size_t)count);
     return 1;
 }
 
@@ -238,7 +250,7 @@ static uint64_t win_mapping_create(xxemul_windows *process, const char *api_name
 
 static uint32_t win_mapping_page_protect(const win_handle *entry, uint32_t access)
 {
-    int execute = entry->mapping_protect >= 0x20u;
+    int execute = entry->mapping_protect >= 0x20u && (access & 0x20u) != 0u;
     if (access & 1u) return execute ? 0x80u : 0x08u; /* PAGE_[EXECUTE_]WRITECOPY */
     if (access & 2u) return execute ? 0x40u : 0x04u; /* PAGE_[EXECUTE_]READWRITE */
     if (access & 4u) return execute ? 0x20u : 0x02u; /* PAGE_[EXECUTE_]READ */
@@ -285,7 +297,7 @@ static uint64_t win_mapping_view(xxemul_windows *process, const char *api_name, 
     view->mapping = entry;
     view->reference = win_duplicate_handle(process, arg[0], 0);
     if (!view->reference) { memset(view, 0, sizeof(*view)); process->last_error = 4u; return 0; }
-    allocation = win_heap_alloc(process, count + 0xffffu);
+    allocation = win_heap_alloc(process, ((count + 4095u) & ~UINT64_C(4095)) + 0xffffu);
     if (!allocation) { win_mapping_view_discard(process, view); process->last_error = 8u; return 0; }
     address = (allocation + 0xffffu) & ~UINT64_C(0xffff);
     view->allocation = allocation;
@@ -317,7 +329,8 @@ static uint64_t win_mapping_view(xxemul_windows *process, const char *api_name, 
     }
     for (index = first; index <= last; ++index) {
         process->memory_pages[index].allocation = address;
-        process->memory_pages[index].initial_protect = protect;
+        process->memory_pages[index].initial_protect = (uint16_t)protect;
+        process->memory_pages[index].copied = 0u;
         process->memory_pages[index].protect = protect;
         process->memory_pages[index].state = 0x1000u; /* MEM_COMMIT */
         process->memory_pages[index].type = 0x40000u; /* MEM_MAPPED */

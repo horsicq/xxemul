@@ -10,6 +10,7 @@
 #endif
 
 #include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -398,6 +399,87 @@ xxemul *xxemul_create_image_file(xxemul_image_format format, const char *path, x
     return xxemul_create_image_file_at(format, path, 0, status);
 }
 
+
+static uint16_t xxemul_image_u16le(const uint8_t *data)
+{
+    return (uint16_t)((uint16_t)data[0] | ((uint16_t)data[1] << 8));
+}
+
+static uint32_t xxemul_image_u32le(const uint8_t *data)
+{
+    return (uint32_t)data[0] | ((uint32_t)data[1] << 8) | ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
+}
+
+/* Windows maps a PE image from section raw ranges and SizeOfHeaders; trailing
+ * overlay never participates in mapping. Packers such as CryptRes extend the
+ * host file to 1.4-2.9 GB without adding mapped data. Compute the shortest
+ * prefix that makes the in-memory PE loader read and validate the exact same
+ * header and section bytes as the whole file, leaving all header checks in
+ * xxemul_load_pe unchanged. */
+static int xxemul_pe_overlay_prefix_size(xx_io_device *io, uint64_t file_size, uint64_t max_file,
+                                         xxemul_image_format format, size_t *out_size)
+{
+    uint8_t dos[64], nt_fixed[24], *headers = NULL;
+    uint32_t pe_offset, size_of_image, size_of_headers, section_alignment, file_alignment;
+    uint16_t number_of_sections, optional_size, magic;
+    uint64_t table_end, prefix, mapped_size;
+    size_t index;
+
+    if (file_size < 64u || !xx_io_read_at(io, 0, dos, sizeof(dos)) || dos[0] != 'M' || dos[1] != 'Z') return 0;
+    pe_offset = xxemul_image_u32le(dos + 0x3cu);
+    if ((uint64_t)pe_offset > file_size - 24u || (uint64_t)pe_offset > max_file - 24u) return 0;
+    if (!xx_io_read_at(io, pe_offset, nt_fixed, sizeof(nt_fixed)) || memcmp(nt_fixed, "PE\0\0", 4u) != 0) return 0;
+    number_of_sections = xxemul_image_u16le(nt_fixed + 6u);
+    optional_size = xxemul_image_u16le(nt_fixed + 20u);
+    table_end = (uint64_t)pe_offset + 24u + optional_size + (uint64_t)number_of_sections * 40u;
+    if (optional_size < 64u || number_of_sections > 4096u || table_end > file_size || table_end > max_file) return 0;
+    headers = (uint8_t *)xx_mem_alloc((size_t)(table_end - pe_offset));
+    if (!headers || !xx_io_read_at(io, pe_offset, headers, (size_t)(table_end - pe_offset))) {
+        xx_mem_free(headers);
+        return 0;
+    }
+    magic = xxemul_image_u16le(headers + 24u);
+    if ((format == XXEMUL_IMAGE_PE32 && magic != 0x10bu) || (format == XXEMUL_IMAGE_PE64 && magic != 0x20bu)) {
+        xx_mem_free(headers);
+        return 0;
+    }
+    section_alignment = xxemul_image_u32le(headers + 24u + 32u);
+    file_alignment = xxemul_image_u32le(headers + 24u + 36u);
+    size_of_image = xxemul_image_u32le(headers + 24u + 56u);
+    size_of_headers = xxemul_image_u32le(headers + 24u + 60u);
+    mapped_size = ((uint64_t)size_of_image + 0xfffu) & ~UINT64_C(0xfff);
+    prefix = size_of_headers < file_size ? size_of_headers : file_size;
+    if (prefix < table_end) prefix = table_end;
+    for (index = 0u; index < number_of_sections; ++index) {
+        const uint8_t *section = headers + 24u + optional_size + index * 40u;
+        uint32_t virtual_size = xxemul_image_u32le(section + 8u);
+        uint32_t virtual_address = xxemul_image_u32le(section + 12u);
+        uint32_t raw_size = xxemul_image_u32le(section + 16u);
+        uint32_t raw_offset = xxemul_image_u32le(section + 20u);
+        uint64_t section_size = virtual_size ? virtual_size : raw_size;
+        uint64_t map_size = (section_size + 0xfffu) & ~UINT64_C(0xfff);
+        uint64_t raw_start, copy_size;
+        if (!raw_size) continue;
+        if (virtual_address > mapped_size || section_size > mapped_size - virtual_address) continue;
+        if ((uint64_t)raw_offset >= file_size) continue;
+        raw_start = raw_offset;
+        copy_size = raw_size;
+        if (section_alignment >= 0x1000u && file_alignment >= 0x200u) {
+            raw_start = raw_offset & ~UINT64_C(0x1ff);
+            copy_size = (copy_size + (raw_offset & 0x1ffu) + 0x1ffu) & ~UINT64_C(0x1ff);
+            if (copy_size > map_size) copy_size = map_size;
+        }
+        if (copy_size > file_size - raw_start) copy_size = file_size - raw_start;
+        if (copy_size > mapped_size - virtual_address) copy_size = mapped_size - virtual_address;
+        if (prefix < raw_start + copy_size) prefix = raw_start + copy_size;
+        if (prefix < (uint64_t)raw_offset + 1u) prefix = (uint64_t)raw_offset + 1u;
+    }
+    xx_mem_free(headers);
+    if (!prefix || prefix > max_file || prefix > file_size) return 0;
+    *out_size = (size_t)prefix;
+    return 1;
+}
+
 xxemul *xxemul_create_image_file_at(xxemul_image_format format, const char *path, uint64_t image_base, xxemul_status *status)
 {
     xx_io_device *io;
@@ -428,25 +510,37 @@ xxemul *xxemul_create_image_file_at(xxemul_image_format format, const char *path
         return NULL;
     }
     size = xx_io_total_size(io);
-    if (size <= 0 || size > (int64_t)xxemul_image_max_file_size()) {
+    {
+        uint64_t max_file = xxemul_image_max_file_size();
+        size_t input_size = 0u;
+        if (size <= 0) {
+            xx_io_close(io);
+            *status = format == XXEMUL_IMAGE_AMIGA_HUNK ? XXEMUL_STATUS_INVALID_IMAGE : XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+            return NULL;
+        }
+        if ((uint64_t)size <= max_file) {
+            input_size = (size_t)size;
+        } else if ((format != XXEMUL_IMAGE_PE32 && format != XXEMUL_IMAGE_PE64) ||
+                   !xxemul_pe_overlay_prefix_size(io, (uint64_t)size, max_file, format, &input_size)) {
+            xx_io_close(io);
+            *status = format == XXEMUL_IMAGE_AMIGA_HUNK ? XXEMUL_STATUS_INVALID_IMAGE : XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+            return NULL;
+        }
+        image = (uint8_t *)xx_mem_alloc(input_size);
+        if (image == NULL) {
+            xx_io_close(io);
+            *status = XXEMUL_STATUS_OUT_OF_MEMORY;
+            return NULL;
+        }
+        if (xx_io_seek64(io, 0, SEEK_SET) != 0 || xx_io_read(io, image, input_size) != (ssize_t)input_size) {
+            xx_mem_free(image);
+            xx_io_close(io);
+            *status = XXEMUL_STATUS_IO_ERROR;
+            return NULL;
+        }
         xx_io_close(io);
-        *status = format == XXEMUL_IMAGE_AMIGA_HUNK ? XXEMUL_STATUS_INVALID_IMAGE : XXEMUL_STATUS_UNSUPPORTED_IMAGE;
-        return NULL;
+        emulator = create_image_from_source(format, image, input_size, image_base, path, status);
     }
-    image = (uint8_t *)xx_mem_alloc((size_t)size);
-    if (image == NULL) {
-        xx_io_close(io);
-        *status = XXEMUL_STATUS_OUT_OF_MEMORY;
-        return NULL;
-    }
-    if (xx_io_read(io, image, (size_t)size) != (ssize_t)size) {
-        xx_mem_free(image);
-        xx_io_close(io);
-        *status = XXEMUL_STATUS_IO_ERROR;
-        return NULL;
-    }
-    xx_io_close(io);
-    emulator = create_image_from_source(format, image, (size_t)size, image_base, path, status);
     xx_mem_free(image);
     return emulator;
 }

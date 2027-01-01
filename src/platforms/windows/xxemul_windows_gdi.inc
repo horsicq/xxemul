@@ -234,6 +234,102 @@ static uint64_t win_gdi_brush(xxemul_windows *p, uint32_t color, unsigned stock)
     return handle;
 }
 
+static int win_gdi_call(xxemul_windows *, const char *, const uint64_t *, uint64_t *, xxemul_status *);
+
+/* A pattern brush owns a private bitmap, whose handle is its resource. */
+static uint64_t win_gdi_pattern_brush(xxemul_windows *p, uint64_t bitmap, unsigned type)
+{
+    uint64_t handle = bitmap ? win_gdi_brush(p, 0u, 0u) : 0u, ignored;
+    xxemul_status status = XXEMUL_STATUS_OK;
+    if (handle) {
+        win_gui_object *brush = win_gui_at(p, handle);
+        brush->resource = bitmap;
+        brush->class_style = type;
+    } else if (bitmap) (void)win_gdi_call(p, "DeleteObject", &bitmap, &ignored, &status);
+    return handle;
+}
+
+/* CreatePatternBrush copies the bitmap, which the program may delete afterwards. */
+static uint64_t win_gdi_bitmap_brush(xxemul_windows *p, uint64_t source)
+{
+    const win_gui_object *object = win_gui_at(p, source);
+    uint64_t copy;
+    if (!object || object->kind != WIN_GUI_BITMAP) {
+        p->last_error = 6u;
+        return 0u;
+    }
+    copy = object->dib_section ? win_gdi_dib_bitmap(p, object->width, (int32_t)win_le32(object->dib_section->header + 8u), object->dib_section) :
+                                 win_gdi_bitmap(p, object->width, object->height, object->style);
+    if (!copy) return 0u;
+    if (win_crt_copy(p, win_gui_at(p, copy)->resource, object->resource, object->resource_size) != XXEMUL_STATUS_OK) {
+        p->last_error = 8u;
+        return 0u;
+    }
+    return win_gdi_pattern_brush(p, copy, 3u); /* BS_PATTERN */
+}
+
+/* A packed DIB: header, colors and pixels in one block. */
+static uint64_t win_gdi_dib_brush(xxemul_windows *p, uint64_t address, uint32_t usage, xxemul_status *status)
+{
+    uint8_t header[40], table[1024];
+    win_dib_section info = {0};
+    uint64_t bitmap;
+    if (usage > 2u) p->last_error = 87u;
+    if (!address || usage > 2u) return 0u;
+    if (!win_read(p, address, header, sizeof(header))) {
+        *status = XXEMUL_STATUS_ADDRESS_FAULT;
+        return 0u;
+    }
+    const int32_t cx = (int32_t)win_le32(header + 4u), cy = (int32_t)win_le32(header + 8u);
+    const unsigned bits = win_le16(header + 14u);
+    if (usage || win_le32(header) != 40u || win_le32(header + 16u) ||
+        (bits != 1u && bits != 4u && bits != 8u && bits != 16u && bits != 24u && bits != 32u)) {
+        *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION; /* Palette indices, other headers, compression. */
+        return 0u;
+    }
+    uint32_t colors = win_le32(header + 32u);
+    if (bits <= 8u && (!colors || colors > (1u << bits))) colors = 1u << bits;
+    if (cx <= 0 || cx > 8192 || !cy || cy > 8192 || cy < -8192) {
+        p->last_error = 87u;
+        return 0u;
+    }
+    memcpy(info.header, header, sizeof(info.header));
+    if (bits <= 8u) {
+        info.color_count = colors;
+        if (!win_read(p, address + sizeof(header), table, colors * 4u)) {
+            *status = XXEMUL_STATUS_ADDRESS_FAULT;
+            return 0u;
+        }
+        for (uint32_t i = 0u; i < colors; ++i) info.colors[i] = win_le32(table + i * 4u) & 0xffffffu;
+    }
+    bitmap = win_gdi_dib_bitmap(p, cx, cy, &info);
+    if (!bitmap) return 0u;
+    const win_gui_object *object = win_gui_at(p, bitmap);
+    if (win_crt_copy(p, object->resource, address + sizeof(header) + (uint64_t)colors * 4u, object->resource_size) != XXEMUL_STATUS_OK) {
+        uint64_t ignored;
+        xxemul_status cleanup = XXEMUL_STATUS_OK;
+        (void)win_gdi_call(p, "DeleteObject", &bitmap, &ignored, &cleanup);
+        *status = XXEMUL_STATUS_ADDRESS_FAULT;
+        return 0u;
+    }
+    return win_gdi_pattern_brush(p, bitmap, 5u); /* BS_DIBPATTERN */
+}
+
+/* The color that a brush gives to one device pixel. */
+static uint32_t win_gdi_brush_pixel(xxemul_windows *p, const win_gui_object *dc, const win_gui_object *brush, int32_t x, int32_t y)
+{
+    win_gui_object *bitmap = brush && brush->resource ? win_gui_at(p, brush->resource) : NULL;
+    if (!bitmap) return brush ? win_gdi_rgb(brush->id) : 0x00ffffffu;
+    int64_t column = ((int64_t)x - dc->mapping.brush_origin[0]) % bitmap->width;
+    int64_t row = ((int64_t)y - dc->mapping.brush_origin[1]) % bitmap->height;
+    if (column < 0) column += bitmap->width;
+    if (row < 0) row += bitmap->height;
+    const uint32_t pixel = win_gdi_pixel(p, bitmap, (int32_t)column, (int32_t)row) & 0x00ffffffu;
+    /* A monochrome bitmap takes the text color for 0 and the background color for 1. */
+    if (bitmap->style == 1u && !bitmap->dib_section) return win_gdi_rgb((uint32_t)(pixel ? dc->icon[0] : dc->icon[1]));
+    return pixel;
+}
+
 enum {
     WIN_GDI_WHITE_BRUSH = 0u,
     WIN_GDI_BLACK_BRUSH = 4u,
@@ -267,8 +363,24 @@ static uint64_t win_gdi_stock_pen(xxemul_windows *p, unsigned id)
 }
 static uint8_t *win_gdi_bitmap_row(xxemul_windows *p,win_gui_object *o,int32_t y)
 {
-    int32_t row=o->dib_section && (int32_t)win_le32(o->dib_section->header+8u)<0 ? y : o->height-1-y;
+    /* Device bitmaps keep their top row first. Only a DIB can be bottom-up. */
+    int32_t row=!o->dib_section || (int32_t)win_le32(o->dib_section->header+8u)<0 ? y : o->height-1-y;
     return p->emulator->region_data+(size_t)(o->resource-p->emulator->region_address)+(size_t)row*(uint32_t)o->increment;
+}
+
+/* The source pixel under the centre of a stretched one. GDI does not stretch
+ * when both sizes differ by at most one pixel: it repeats or drops the last. */
+static int32_t win_gdi_stretched(int32_t at,int32_t source,int32_t target,int near_size)
+{
+    if(near_size)return at<source?at:source-1;
+    return (int32_t)((2*(int64_t)at+1)*source/(2*(int64_t)target));
+}
+
+/* Five colour bits as eight: the high bits fill the low ones, as GDI does. */
+static uint32_t win_gdi_five(uint32_t value)
+{
+    value&=31u;
+    return value<<3u|value>>2u;
 }
 
 static uint32_t win_gdi_pixel(xxemul_windows *p,win_gui_object *o,int32_t x,int32_t y)
@@ -283,7 +395,7 @@ static uint32_t win_gdi_pixel(xxemul_windows *p,win_gui_object *o,int32_t x,int3
     const uint8_t *pixel=row+(size_t)x*(o->style/8u);
     if (o->style==16u) {
         value=win_le16(pixel);
-        return (((value>>10u)&31u)*255u/31u<<16u) | (((value>>5u)&31u)*255u/31u<<8u) | ((value&31u)*255u/31u);
+        return win_gdi_five(value>>10u)<<16u | win_gdi_five(value>>5u)<<8u | win_gdi_five(value);
     }
     if (o->style==24u) return ((uint32_t)pixel[2]<<16u)|((uint32_t)pixel[1]<<8u)|pixel[0];
     return win_gdi_u32(pixel);
@@ -496,7 +608,7 @@ static uint64_t win_gdi_load_bitmap(xxemul_windows *p, uint64_t module, uint64_t
             } else if (depth == 16u) {
                 const uint16_t rgb = win_le16(row + (size_t)x * 2u);
                 const unsigned red = (rgb >> 10u) & 31u, green = (rgb >> 5u) & 31u, blue = rgb & 31u;
-                pixel = ((red * 255u / 31u) << 16u) | ((green * 255u / 31u) << 8u) | (blue * 255u / 31u);
+                pixel = (win_gdi_five(red) << 16u) | (win_gdi_five(green) << 8u) | win_gdi_five(blue);
             } else {
                 const uint8_t *rgb = row + (size_t)x * (depth / 8u);
                 pixel = rgb[0] | ((uint32_t)rgb[1] << 8u) | ((uint32_t)rgb[2] << 16u);
@@ -864,12 +976,14 @@ static uint64_t win_gdi_pat_blt(xxemul_windows *process, const uint64_t *arg, xx
 
     uint32_t pattern = brush ? win_gdi_rgb(brush->id) : 0x00ffffffu;
     int monochrome = dest->style == 1u && !dest->dib_section;
-    if (monochrome) pattern = pattern ? UINT32_MAX : 0u;
-    uint32_t dest_zero = (truth & 0x01u ? ~pattern : 0u) | (truth & 0x10u ? pattern : 0u);
-    uint32_t dest_one = (truth & 0x02u ? ~pattern : 0u) | (truth & 0x20u ? pattern : 0u);
+    const int tiled = brush && brush->resource;
     for (int32_t y = start_y; y < end_y; ++y) {
         for (int32_t x = start_x; x < end_x; ++x) {
             if (!win_gdi_clip(process, dc, x, y)) continue;
+            if (tiled) pattern = win_gdi_brush_pixel(process, dc, brush, x, y);
+            if (monochrome) pattern = pattern ? UINT32_MAX : 0u;
+            uint32_t dest_zero = (truth & 0x01u ? ~pattern : 0u) | (truth & 0x10u ? pattern : 0u);
+            uint32_t dest_one = (truth & 0x02u ? ~pattern : 0u) | (truth & 0x20u ? pattern : 0u);
             uint32_t before = win_gdi_pixel(process, dest, x, y);
             uint32_t after = (dest_zero & ~before) | (dest_one & before);
             win_gdi_pixel_store(process, dest, x, y, monochrome ? (after & 0x00ffffffu) != 0u : after);
@@ -1006,6 +1120,55 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
         *result = win_gdi_brush(p, (uint32_t)arg[0], 0u);
         return 1;
     }
+    if (win_equal(name, "GetObjectType")) {
+        o = win_gui_at(p, arg[0]);
+        switch (o ? o->kind : 0u) {
+            case WIN_GUI_PEN: *result = 1u; break;
+            case WIN_GUI_BRUSH: *result = 2u; break;
+            case WIN_GUI_DC: *result = o->style == 1u ? 10u : 3u; break; /* OBJ_MEMDC, OBJ_DC */
+            case WIN_GUI_PALETTE: *result = 5u; break;
+            case WIN_GUI_FONT: *result = 6u; break;
+            case WIN_GUI_BITMAP: *result = 7u; break;
+            case WIN_GUI_REGION: *result = 8u; break;
+            default: if (!arg[0]) p->last_error = 6u; break;
+        }
+        return 1;
+    }
+    if (win_equal(name, "CreatePatternBrush")) {
+        *result = win_gdi_bitmap_brush(p, arg[0]);
+        return 1;
+    }
+    if (win_equal(name, "CreateDIBPatternBrushPt")) {
+        *result = win_gdi_dib_brush(p, arg[0], (uint32_t)arg[1], status);
+        return 1;
+    }
+    if (win_equal(name, "CreateDIBPatternBrush")) {
+        const win_allocation *block = arg[0] ? win_global_block(p, arg[0]) : NULL;
+        *result = win_gdi_dib_brush(p, block ? block->address : 0u, (uint32_t)arg[1], status);
+        return 1;
+    }
+    if (win_equal(name, "SetBrushOrgEx") || win_equal(name, "GetBrushOrgEx")) {
+        const int set = win_equal(name, "SetBrushOrgEx");
+        const uint64_t output = arg[set ? 3 : 1];
+        uint8_t point[8];
+        o = win_gui_at(p, arg[0]);
+        if (!o || o->kind != WIN_GUI_DC) {
+            p->last_error = 6u;
+            return 1;
+        }
+        win_put32(point, (uint32_t)o->mapping.brush_origin[0]);
+        win_put32(point + 4u, (uint32_t)o->mapping.brush_origin[1]);
+        if (output && !win_write(p, output, point, sizeof(point))) {
+            *status = XXEMUL_STATUS_ADDRESS_FAULT;
+            return 1;
+        }
+        if (set) {
+            o->mapping.brush_origin[0] = (int32_t)arg[1];
+            o->mapping.brush_origin[1] = (int32_t)arg[2];
+        }
+        *result = set || output;
+        return 1;
+    }
     if (win_equal(name, "FillRect")) {
         uint8_t bytes[16];
         win_gui_object *brush = win_gui_at(p, arg[2]), *dst;
@@ -1042,9 +1205,10 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
         if (right > dst->width) right = dst->width;
         if (bottom > dst->height) bottom = dst->height;
         color = win_gdi_rgb(color);
+        const int tiled = brush && brush->kind == WIN_GUI_BRUSH && brush->resource;
         for (int32_t y = top; y < bottom; ++y)
             for (int32_t x = left; x < right; ++x)
-                if (win_gdi_clip(p, o, x, y)) win_gdi_pixel_store(p, dst, x, y, color);
+                if (win_gdi_clip(p, o, x, y)) win_gdi_pixel_store(p, dst, x, y, tiled ? win_gdi_brush_pixel(p, o, brush, x, y) : color);
         *result = 1u;
         return 1;
     }
@@ -1413,6 +1577,18 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
         *result = win_gdi_pat_blt(p, arg, status);
         return 1;
     }
+    if (win_equal(name, "SetBitmapBits")) {
+        uint32_t amount = (uint32_t)arg[1];
+        o = win_gui_at(p, arg[0]);
+        if (!o || o->kind != WIN_GUI_BITMAP || !amount) {
+            if (!o || o->kind != WIN_GUI_BITMAP) p->last_error = 6u;
+            return 1;
+        }
+        if (amount > o->resource_size) amount = o->resource_size;
+        if (win_crt_copy(p, o->resource, arg[2], amount) != XXEMUL_STATUS_OK) *status = XXEMUL_STATUS_ADDRESS_FAULT;
+        else *result = amount;
+        return 1;
+    }
     if(win_equal(name,"GetBitmapBits")){
         uint32_t amount=(uint32_t)arg[1];
         o=win_gui_at(p,arg[0]);
@@ -1446,6 +1622,7 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
         win_gui_object *source_dc,*src,*dst;
         int stretch=blend||win_equal(name,"StretchBlt");
         uint32_t rop=blend?0xcc0020u:(uint32_t)arg[stretch?10u:8u],*copy,pattern=0u;
+        const win_gui_object *tiled = NULL;
         int32_t x=(int32_t)arg[1],y=(int32_t)arg[2],cx=(int32_t)arg[3],cy=(int32_t)arg[4],sx=(int32_t)arg[6],sy=(int32_t)arg[7];
         int32_t source_width=stretch?(int32_t)arg[8]:cx,source_height=stretch?(int32_t)arg[9]:cy;
         o=win_gui_at(p,arg[0]);
@@ -1472,13 +1649,13 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
         if (rop == 0xe20746u || rop == 0xca0749u) {
             const win_gui_object *brush = win_gui_at(p, o->brush);
             pattern = brush ? win_gdi_rgb(brush->id) : 0x00ffffffu;
+            if (brush && brush->resource) tiled = brush;
         }
         if(!dst||!src||dst->kind!=WIN_GUI_BITMAP||src->kind!=WIN_GUI_BITMAP){
             p->last_error=6u;
             return 1;
         }
-        if(cx<=0||cy<=0||source_width<=0||source_height<=0||x<0||y<0||sx<0||sy<0||x>dst->width||cx>dst->width-x||
-           y>dst->height||cy>dst->height-y||sx>src->width||source_width>src->width-sx||sy>src->height||source_height>src->height-sy){
+        if(cx<=0||cy<=0||source_width<=0||source_height<=0||sx<0||sy<0||sx>src->width||source_width>src->width-sx||sy>src->height||source_height>src->height-sy){
             p->last_error=87u;
             return 1;
         }
@@ -1489,6 +1666,14 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
         }
         if((uint64_t)(uint32_t)cx*(uint32_t)cy>4u*1024u*1024u){
             p->last_error=8u;
+            return 1;
+        }
+        /* Pixels outside the destination are left out; the rest keeps its scale. */
+        const int near_size=abs(source_width-cx)<=1&&abs(source_height-cy)<=1;
+        const int32_t first_row=y<0?(y<-cy?cy:-y):0,first_col=x<0?(x<-cx?cx:-x):0;
+        const int32_t end_row=(int64_t)y+cy>dst->height?dst->height-y:cy,end_col=(int64_t)x+cx>dst->width?dst->width-x:cx;
+        if(first_row>=end_row||first_col>=end_col){
+            *result=1u;
             return 1;
         }
         const uint32_t *screen = NULL;
@@ -1504,10 +1689,10 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
             p->last_error=8u;
             return 1;
         }
-        for(int32_t row=0;row<cy;row++){
-            int32_t source_y=sy+(source_height==cy?row:(int32_t)((int64_t)row*source_height/cy));
-            for(int32_t col=0;col<cx;col++){
-                int32_t source_x=sx+(source_width==cx?col:(int32_t)((int64_t)col*source_width/cx));
+        for(int32_t row=first_row;row<end_row;row++){
+            int32_t source_y=sy+win_gdi_stretched(row,source_height,cy,near_size);
+            for(int32_t col=first_col;col<end_col;col++){
+                int32_t source_x=sx+win_gdi_stretched(col,source_width,cx,near_size);
                 uint32_t pixel = screen ? screen[(size_t)source_y * WIN_DESKTOP_WIDTH + (size_t)source_x] & UINT32_C(0x00ffffff) :
                                           win_gdi_pixel(p,src,source_x,source_y);
                 if(src->style==1u&&!src->dib_section&&dst->style>1u)pixel=win_gdi_rgb((uint32_t)(pixel?o->icon[0]:o->icon[1]));
@@ -1515,8 +1700,9 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
                 copy[(size_t)row*(uint32_t)cx+col]=pixel;
             }
         }
-        for(int32_t row=0;row<cy;row++)for(int32_t col=0;col<cx;col++){
+        for(int32_t row=first_row;row<end_row;row++)for(int32_t col=first_col;col<end_col;col++){
             uint32_t a=copy[(size_t)row*(uint32_t)cx+col],b=win_gdi_pixel(p,dst,x+col,y+row),v;
+            if (tiled) pattern = win_gdi_brush_pixel(p, o, tiled, x + col, y + row);
             if (blend) v = win_gdi_blend(a, b, (uint32_t)arg[10]);
             else switch(rop){
                 case 0xcc0020u:v=a;
@@ -1623,7 +1809,7 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
             }else if(bpp<=8u){
                 uint8_t table[1024];
                 uint32_t colors=win_gdi_u32(info+32u);
-                unsigned entry_size=arg[5]?2u:4u;
+                unsigned entry_size=(uint32_t)arg[5]?2u:4u;
                 if(!colors)colors=1u<<bpp;
                 if(colors>(1u<<bpp)){
                     p->last_error=87u;
@@ -1633,7 +1819,7 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
                     *status=XXEMUL_STATUS_ADDRESS_FAULT;
                     return 1;
                 }
-                if(arg[5]){
+                if((uint32_t)arg[5]){
                     uint64_t selected=o->palette?o->palette:win_gdi_default_palette(p);
                     const win_gui_object *logical=win_gui_at(p,selected);
                     if(!logical){
@@ -1688,11 +1874,10 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
         }
         o=win_gui_at(p,h);
         if(pixels){
-            /* Canonical private rows are bottom-up like a positive-height DIB. */
             size_t row=(size_t)cx*4u;
             const int top_down=cy<0;
             for(int32_t y=0;y<o->height;y++){
-                const int32_t source_y=top_down?o->height-1-y:y;
+                const int32_t source_y=top_down?y:o->height-1-y;
                 const uint8_t *src=pixels+(size_t)source_y*source_stride;
                 uint8_t *dst=p->emulator->region_data+(size_t)(o->resource-p->emulator->region_address)+(size_t)y*row;
                 if(bpp==32u && !format){
@@ -1732,7 +1917,7 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
             const int brush = o->kind == WIN_GUI_BRUSH;
             amount = brush && width == 4u ? 12u : sizeof(object);
             if (brush) {
-                win_put32(object, o->style == WIN_GDI_NULL_BRUSH + 1u ? 1u : 0u); /* BS_NULL, BS_SOLID */
+                win_put32(object, o->resource ? o->class_style : o->style == WIN_GDI_NULL_BRUSH + 1u ? 1u : 0u); /* BS_NULL, BS_SOLID */
                 win_put32(object + 4u, o->id);
             } else {
                 win_put32(object, o->style ? o->style - 1u : o->id == WIN_GDI_NULL_PEN ? 5u : 0u);
@@ -1806,6 +1991,11 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
                     p->last_error = 170u;
                     return 1;
                 }
+            if (o->kind == WIN_GUI_BRUSH && o->resource) {
+                const uint64_t bitmap = o->resource;
+                uint64_t ignored;
+                (void)win_gdi_call(p, "DeleteObject", &bitmap, &ignored, status);
+            }
             memset(o, 0, sizeof(*o));
             *result = 1u;
             return 1;

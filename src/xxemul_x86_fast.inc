@@ -1099,6 +1099,7 @@ static XXEMUL_ALWAYS_INLINE uint8_t *xxemul_x86_fast_windows_data(const xxemul *
     }
     if ((offset & 4095u) + size > 4096u) return NULL;
     page = &view->windows.pages[offset >> 12u];
+    if (allowed & 0x22u) allowed |= 0x98u; /* Copy-on-write and execute-only pages can be read here, but not written. */
     protect = page->protect & 0x1ffu; /* bit 8 is PAGE_GUARD */
     if (page->state != 0x1000u || !(protect & allowed) || (protect & (protect - 1u))) return NULL;
     if (address - (XXEMUL_WINDOWS_KUSER_SHARED_ADDRESS - 15u) < (uint64_t)XXEMUL_WINDOWS_KUSER_SHARED_SIZE + 15u) return NULL;

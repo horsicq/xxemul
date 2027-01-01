@@ -200,8 +200,12 @@ static int win_tls_bind_image(xxemul_windows *process, win_tls_image *tls,
         end = width == 8u ? win_le64(directory + 8u) : win_le32(directory + 4u);
         index_address = width == 8u ? win_le64(directory + 16u) : win_le32(directory + 8u);
         candidate.callbacks = width == 8u ? win_le64(directory + 24u) : win_le32(directory + 12u);
-        zero_fill = win_le32(directory + (width == 8u ? 32u : 16u));
-        alignment_bits = (win_le32(directory + (width == 8u ? 36u : 20u)) >> 20u) & 15u;
+        /* Fields whose bytes fall outside a smaller declared DataDirectory
+         * size belong to the following structure (Borland emits 16 bytes). */
+        zero_fill = (dirsize && dirsize < (width == 8u ? 36u : 20u))
+            ? 0u : win_le32(directory + (width == 8u ? 32u : 16u));
+        alignment_bits = (dirsize && dirsize < (width == 8u ? 40u : 24u))
+            ? 0u : (win_le32(directory + (width == 8u ? 36u : 20u)) >> 20u) & 15u;
         if (end < start || alignment_bits == 15u) goto invalid;
         raw_size = end - start;
         if (raw_size > WIN_MAX_IO || zero_fill > WIN_MAX_IO - raw_size) goto invalid;

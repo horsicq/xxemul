@@ -3,7 +3,8 @@
 static uint32_t win_nt_status(uint32_t error)
 {
     switch (error) {
-        case 2u: case 3u: case 126u: return UINT32_C(0xc000003a); /* OBJECT_NAME_NOT_FOUND */
+        case 2u: return UINT32_C(0xc0000034); /* STATUS_OBJECT_NAME_NOT_FOUND */
+        case 3u: case 126u: return UINT32_C(0xc000003a); /* STATUS_OBJECT_PATH_NOT_FOUND */
         case 4u: return UINT32_C(0xc0000008); /* STATUS_INVALID_HANDLE */
         case 5u: return UINT32_C(0xc0000022); /* STATUS_ACCESS_DENIED */
         case 6u: return UINT32_C(0xc0000008);

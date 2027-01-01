@@ -217,6 +217,7 @@ static void usage(void)
     puts("  --windows-epoch UNIX   Deterministic profile epoch (default 2024-01-01 UTC)");
     puts("  --windows-timezone-bias MIN  Fixed UTC-minus-local bias (default 0)");
     puts("  --windows-uuid-seed N  Seeded UUID sequence for the deterministic profile");
+    puts("  --windows-dep MODE  Run code from data pages: auto (default, as Windows does), off (always) or on (never)");
     puts("  --windows-version VERSION  Run under win95, win98, winxp, win7, win10 or win11, with only the system functions it has");
     puts("  --native-dll NAME  Execute a guest DLL from the guest filesystem. Repeat for more DLLs.");
     puts("  --registry-file PATH  Use a guest registry INI. UI scripts default to Registry.ini in --workdir.");
@@ -255,6 +256,7 @@ static void usage(void)
     puts("  --windows-epoch UNIX   Windows: deterministic epoch (default 2024-01-01 UTC)");
     puts("  --windows-timezone-bias MIN  Windows: fixed UTC-minus-local bias");
     puts("  --windows-uuid-seed N  Windows: seeded UUID sequence");
+    puts("  --windows-dep MODE  Windows: run code from data pages: auto (default, as Windows does), off (always) or on (never)");
     puts("  --windows-version VERSION  Windows: run under win95, win98, winxp, win7, win10 or win11, with only the system functions it has");
     puts("  --native-dll NAME  Windows: execute a guest DLL from the guest filesystem. Repeat for more DLLs.");
     puts("  --registry-file PATH  Windows: use a guest registry INI");
@@ -709,6 +711,12 @@ static int start(int argc, const char *const *argv)
         else if (strcmp(argument, "--windows-version") == 0) {
             if (!windows_version_parse(argv[index++], &options.guest.windows_version)) goto invalid;
             options.guest.windows_version_set = 1;
+        } else if (strcmp(argument, "--windows-dep") == 0) {
+            const char *mode = argv[index++];
+            if (strcmp(mode, "auto") == 0) options.guest.windows_dep = XXEMUL_WINDOWS_DEP_AUTO;
+            else if (strcmp(mode, "off") == 0) options.guest.windows_dep = XXEMUL_WINDOWS_DEP_OFF;
+            else if (strcmp(mode, "on") == 0) options.guest.windows_dep = XXEMUL_WINDOWS_DEP_ON;
+            else goto invalid;
         }
 #endif
 #if defined(CX_NATIVE_WIN16) || defined(CX_RETRO_UNIVERSAL)

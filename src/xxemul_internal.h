@@ -470,6 +470,8 @@ struct xxemul {
     /* The line editor of terminal guests (xxemul_console_read). */
     uint8_t console_mode, console_used, console_ready, console_after_cr;
     uint8_t console_redirected, console_pending, output_kind[2];
+    uint8_t console_input_sized;  /* the two values below are known */
+    uint64_t console_input_size, console_input_base;
     uint16_t console_size, console_taken;
     uint8_t console_line[1024];
     xxemul_dos_mouse dos_mouse;
@@ -687,6 +689,7 @@ struct xxemul {
     uint64_t arm_exclusive_address, arm_exclusive_value[2]; /* A64 load-exclusive */
     unsigned arm_exclusive_size;                            /* bytes, 0 for no reservation */
     uint8_t windows_version;                                /* xxemul_windows_version */
+    uint8_t windows_dep;                                    /* xxemul_windows_dep */
     char windows_error[256];                                /* why the chosen Windows cannot start the program */
     uint64_t image_stack_room; /* Part of the region added only for a large PE stack. */
     /* Keep machine fields above this host-only tail (XXEMUL_STATE_CORE_SIZE). */

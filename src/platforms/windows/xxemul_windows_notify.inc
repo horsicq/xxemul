@@ -236,6 +236,7 @@ static xxemul_status win_dll_continue(xxemul_windows *process, int returned, xxe
          * also returned. Those callbacks may still call DLL code. */
         for (i = 0u; i < process->module_count; ++i)
             if (process->modules[i].real && process->modules[i].live) win_dll_discard(process, i);
+        (void)win_crt_stdout_flush(process);
         win_runtime_abandon_process(process);
         process->process_terminated = 1u;
         process->exit_code = frame->exit_code;
@@ -247,10 +248,19 @@ static xxemul_status win_dll_continue(xxemul_windows *process, int returned, xxe
     if (frame->mode == 1u && frame->reason == 3u) {
         uint32_t code = frame->exit_code;
         --process->dll_depth;
+        if (win_dll_last_thread(process) && win_dll_exit_needed(process)) return win_dll_exit(process, code, info);
         return win_thread_finish_raw(process, code, info);
     }
     --process->dll_depth;
     return XXEMUL_STATUS_OK;
+}
+
+static int win_dll_last_thread(xxemul_windows *process)
+{
+    unsigned i;
+    for (i = 0u; i < WIN_MAX_THREADS; ++i)
+        if (i != process->thread_current && process->threads[i].active && !process->threads[i].tp_pool) return 0;
+    return 1;
 }
 
 static win_dll_frame *win_dll_frame_begin(xxemul_windows *process)
@@ -425,7 +435,9 @@ static xxemul_status win_dll_exit(xxemul_windows *process, uint32_t code, xxemul
     frame->exiting = 1u;
     frame->exit_code = code;
     frame->reason = 0u;
-    frame->main_pending = (uint8_t)(process->tls_started && process->main_tls.callbacks != 0u);
+    /* After a thread detach the TLS callbacks of the program are not called again. */
+    frame->main_pending = (uint8_t)(process->tls_started && process->main_tls.callbacks != 0u &&
+                                    !process->threads[process->thread_current].detaching);
     process->dll_exiting = 1u;
     ++process->module_lifecycle_generation;
     for (i = 0u; i < process->module_count; ++i) if (process->modules[i].real && process->modules[i].live) {
@@ -433,12 +445,4 @@ static xxemul_status win_dll_exit(xxemul_windows *process, uint32_t code, xxemul
         frame->unload_mask |= UINT64_C(1) << i;
     }
     return win_dll_continue(process, 0, info);
-}
-
-static int win_dll_last_thread(xxemul_windows *process)
-{
-    unsigned i;
-    for (i = 0u; i < WIN_MAX_THREADS; ++i)
-        if (i != process->thread_current && process->threads[i].active && !process->threads[i].tp_pool) return 0;
-    return 1;
 }

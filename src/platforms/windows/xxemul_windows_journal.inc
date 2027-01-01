@@ -12,6 +12,8 @@
 #define WIN_SCRATCH_DEFAULT_FILES UINT64_C(16384)
 #define WIN_SCRATCH_DEFAULT_OPERATIONS UINT64_C(65536)
 
+static int win_scratch_output_path(const char *source, char *output, size_t capacity);
+
 typedef struct win_scratch_entry {
     xxemul_windows_scratch_entry view;
     char *path, *related_path;
@@ -1307,6 +1309,60 @@ static int win_scratch_absolute(const char *source, char *path, size_t capacity)
            win_host_full_path(source, path, capacity);
 }
 
+/* The local path of an open directory. A share of this computer, a
+ * substituted drive and a short name are other spellings of one directory,
+ * so ask the volume of "beside" for the directory with the same file id. */
+static wchar_t *win_scratch_final_path(HANDLE directory, HANDLE beside)
+{
+    BY_HANDLE_FILE_INFORMATION info, beside_info;
+    HANDLE local = INVALID_HANDLE_VALUE;
+    wchar_t *path = NULL;
+    if (beside && GetFileInformationByHandle(directory, &info) && GetFileInformationByHandle(beside, &beside_info) &&
+        info.dwVolumeSerialNumber == beside_info.dwVolumeSerialNumber) {
+        FILE_ID_DESCRIPTOR id;
+        memset(&id, 0, sizeof(id));
+        id.dwSize = sizeof(id);
+        id.Type = FileIdType;
+        id.FileId.LowPart = info.nFileIndexLow;
+        id.FileId.HighPart = (LONG)info.nFileIndexHigh;
+        local = OpenFileById(beside, &id, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                             FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    HANDLE target = local != INVALID_HANDLE_VALUE ? local : directory;
+    DWORD length = GetFinalPathNameByHandleW(target, NULL, 0u, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (length && (path = malloc(((size_t)length + 1u) * sizeof(*path))) != NULL) {
+        DWORD used = GetFinalPathNameByHandleW(target, path, length + 1u, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+        if (!used || used > length) { free(path); path = NULL; }
+    }
+    if (local != INVALID_HANDLE_VALUE) CloseHandle(local);
+    return path;
+}
+
+/* 1: path is root or below it, 0: it is not, -1: cannot tell. */
+static int win_scratch_really_inside(const char *path, const char *root)
+{
+    DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    HANDLE path_handle = win_host_create_file(path, FILE_READ_ATTRIBUTES, share, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+    HANDLE root_handle = win_host_create_file(root, FILE_READ_ATTRIBUTES, share, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+    wchar_t *path_name = NULL, *root_name = NULL;
+    int inside = -1;
+    if (path_handle != INVALID_HANDLE_VALUE && root_handle != INVALID_HANDLE_VALUE) {
+        path_name = win_scratch_final_path(path_handle, root_handle);
+        root_name = win_scratch_final_path(root_handle, root_handle);
+    }
+    if (path_name && root_name) {
+        size_t length = wcslen(root_name);
+        while (length && root_name[length - 1u] == L'\\') --length;
+        inside = wcslen(path_name) >= length && (!path_name[length] || path_name[length] == L'\\') &&
+                 CompareStringOrdinal(path_name, (int)length, root_name, (int)length, TRUE) == CSTR_EQUAL;
+    }
+    free(path_name);
+    free(root_name);
+    if (path_handle != INVALID_HANDLE_VALUE) CloseHandle(path_handle);
+    if (root_handle != INVALID_HANDLE_VALUE) CloseHandle(root_handle);
+    return inside;
+}
+
 static int win_scratch_external_parent(win_scratch *journal, const char *parent)
 {
     char canonical[WIN_HOST_PATH_CAPACITY], root[WIN_HOST_PATH_CAPACITY];
@@ -1314,10 +1370,36 @@ static int win_scratch_external_parent(win_scratch *journal, const char *parent)
     if (win_scratch_inside(canonical, journal->root)) return 0;
     for (size_t i = 0u; i < 26u; ++i) if (journal->root_used[i]) {
         if (!win_host_long_name(journal->original_roots[i], root, sizeof(root)) || win_scratch_inside(canonical, root)) return 0;
+        if (win_scratch_really_inside(canonical, root)) return 0;
     }
     return 1;
 }
 #endif
+
+/* The attached registry file can follow the guest into the snapshot only
+ * when it is inside a mounted root. */
+static int win_scratch_registry_allowed(xxemul_windows *process, const win_scratch *journal)
+{
+    char path[WIN_HOST_PATH_CAPACITY];
+    if (!process->registry_file) return 1;
+    if (!process->registry_file->host_path || !win_scratch_output_path(process->registry_file->host_path, path, sizeof(path))) return 0;
+    for (size_t i = 0u; i < 26u; ++i)
+        if (journal->root_used[i] && win_scratch_inside(path, journal->original_roots[i])) return 1;
+    return 0;
+}
+
+/* Attach the file again; the registry itself stays as it is in memory. */
+static xxemul_status win_scratch_registry_reopen(xxemul_windows *process, const char *path, int scratch)
+{
+    if (!path) return XXEMUL_STATUS_OK;
+    win_registry *loaded = (win_registry *)calloc(1u, sizeof(*loaded));
+    if (!loaded) return XXEMUL_STATUS_OUT_OF_MEMORY;
+    loaded->key_count = WIN_REG_ROOTS;
+    xxemul_status status = win_registry_file_open(path, loaded, &process->registry_file, scratch);
+    for (size_t i = 0u; i < loaded->value_count; ++i) free(loaded->values[i].data);
+    free(loaded);
+    return status;
+}
 
 xxemul_status xxemul_windows_scratch_process_enable(xxemul_windows *process, const xxemul_windows_scratch_config *config)
 {
@@ -1327,7 +1409,6 @@ xxemul_status xxemul_windows_scratch_process_enable(xxemul_windows *process, con
     if (!process || !config || process->scratch ||
         (process->process_tree && process->process_tree->root != process)) return XXEMUL_STATUS_INVALID_ARGUMENT;
     /* Existing host-backed handles would bypass the new path mapping. */
-    if (process->registry_file) return XXEMUL_STATUS_INVALID_ARGUMENT;
     for (index = 0u; index < 26u; ++index)
         if (process->drive_image_writable[index]) return XXEMUL_STATUS_INVALID_ARGUMENT;
     for (index = 0u; index < WIN_MAX_HANDLES; ++index)
@@ -1362,6 +1443,7 @@ xxemul_status xxemul_windows_scratch_process_enable(xxemul_windows *process, con
     if (!source || !win_scratch_absolute(source, parent, sizeof(parent)) || !win_scratch_external_parent(journal, parent)) {
         free(journal); return XXEMUL_STATUS_INVALID_ARGUMENT;
     }
+    if (!win_scratch_registry_allowed(process, journal)) { free(journal); return XXEMUL_STATUS_INVALID_ARGUMENT; }
     win_scratch_reap(parent);
     HANDLE root = win_scratch_create_directory(parent, temporary, sizeof(temporary), 1);
     if (root == INVALID_HANDLE_VALUE) { free(journal); return XXEMUL_STATUS_IO_ERROR; }
@@ -1374,23 +1456,55 @@ xxemul_status xxemul_windows_scratch_process_enable(xxemul_windows *process, con
     for (index = 0u; index < 26u; ++index) if (journal->root_used[index] && win_scratch_inside(parent, journal->original_roots[index])) {
         free(journal); return XXEMUL_STATUS_INVALID_ARGUMENT;
     }
+    if (!win_scratch_registry_allowed(process, journal)) { free(journal); return XXEMUL_STATUS_INVALID_ARGUMENT; }
     if (!win_scratch_join(temporary, sizeof(temporary), parent, ".xxemul-scratch-XXXXXX") || !mkdtemp(temporary)) { free(journal); return XXEMUL_STATUS_IO_ERROR; }
 #endif
     /* Both buffers have the same size, so the copy cannot be cut short. */
     (void)win_copy(journal->root, sizeof(journal->root), temporary);
     win_scratch_usage usage = {0};
+    /* The registry is in memory. Release its host file and the lock beside
+     * it, which are in the tree to copy. */
+    char *registry_path = process->registry_file ? process->registry_file->host_path : NULL;
+    if (registry_path) {
+        process->registry_file->host_path = NULL;
+        win_registry_file_close(process->registry_file);
+        process->registry_file = NULL;
+    }
     for (index = 0u; index < 26u; ++index) if (journal->root_used[index]) {
         char drive[2] = {(char)('A' + index), 0};
         char destination[WIN_HOST_PATH_CAPACITY];
         if (!win_scratch_join(destination, sizeof(destination), journal->root, drive) || !win_scratch_copy_tree(journal, journal->original_roots[index], destination, &usage)) {
             xxemul_status status = journal->failed ? journal->failure : XXEMUL_STATUS_IO_ERROR;
             win_scratch_free(journal, 1);
+            win_scratch_registry_reopen(process, registry_path, 0);
+            free(registry_path);
             return status;
         }
     }
     journal->bytes = usage.bytes;
     journal->files = usage.files;
     process->scratch = journal;
+    if (registry_path) {
+        char redirected[WIN_HOST_PATH_CAPACITY];
+        xxemul_status status = win_scratch_host_path(process, registry_path, redirected, sizeof(redirected)) ?
+            XXEMUL_STATUS_OK : XXEMUL_STATUS_INVALID_ARGUMENT;
+#if !defined(_WIN32)
+        /* The emulator's own lock file stays on the host and is not a guest file. */
+        char lock[WIN_HOST_PATH_CAPACITY];
+        struct stat info;
+        if (status == XXEMUL_STATUS_OK && snprintf(lock, sizeof(lock), "%s.lock", redirected) < (int)sizeof(lock) &&
+            !lstat(lock, &info) && S_ISREG(info.st_mode) && !info.st_size && !unlink(lock)) --journal->files;
+#endif
+        if (status == XXEMUL_STATUS_OK) status = win_scratch_registry_reopen(process, redirected, 1);
+        if (status != XXEMUL_STATUS_OK) {
+            process->scratch = NULL;
+            win_scratch_free(journal, 1);
+            win_scratch_registry_reopen(process, registry_path, 0);
+            free(registry_path);
+            return status;
+        }
+        free(registry_path);
+    }
     return XXEMUL_STATUS_OK;
 }
 
@@ -1555,6 +1669,98 @@ static int win_scratch_host_path(xxemul_windows *process, const char *path, char
         }
     }
     return 0;
+}
+
+typedef struct win_scratch_listing {
+    xxemul_windows *process;
+    win_scratch *journal;
+    xxemul_windows_scratch_file_visitor visitor;
+    void *user;
+    int stopped;
+} win_scratch_listing;
+
+static int win_scratch_list_file(win_scratch_listing *list, const char *host)
+{
+    char original[WIN_HOST_PATH_CAPACITY], guest[WIN_HOST_PATH_CAPACITY];
+    xxemul_windows_scratch_file file;
+    uint8_t exists, kind;
+    memset(&file, 0, sizeof(file));
+    if (!win_scratch_names(list->process, host, original, sizeof(original), guest, sizeof(guest)) ||
+        !win_scratch_info_at(list->journal, host, file.sha256, &file.size, &file.metadata, &exists, &kind) || kind != 1u) return 0;
+    file.path = guest;
+    if (list->visitor(list->user, &file)) list->stopped = 1;
+    return 1;
+}
+
+/* One path buffer for all levels, as in win_scratch_copy_tree. */
+static int win_scratch_list_tree(win_scratch_listing *list, char *path)
+{
+    size_t used = strlen(path);
+    int ok = 1;
+#if defined(_WIN32)
+    WIN32_FIND_DATAW found;
+    if (used + 3u > WIN_HOST_PATH_CAPACITY || !win_scratch_no_reparse(list->journal, path, 0)) return 0;
+    memcpy(path + used, "/*", 3u);
+    HANDLE search = win_host_find_first(path, &found);
+    path[used] = 0;
+    if (search == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
+    do {
+        char name[1040];
+        if (!wcscmp(found.cFileName, L".") || !wcscmp(found.cFileName, L"..")) continue;
+        size_t length = win_host_wide_utf8(found.cFileName, name, sizeof(name)) ? strlen(name) : 0u;
+        if (!length || used + length + 2u > WIN_HOST_PATH_CAPACITY || (found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            ok = 0;
+            break;
+        }
+        path[used] = '/';
+        memcpy(path + used + 1u, name, length + 1u);
+        ok = found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ? win_scratch_list_tree(list, path) : win_scratch_list_file(list, path);
+        path[used] = 0;
+        SetLastError(ERROR_NO_MORE_FILES);
+    } while (ok && !list->stopped && FindNextFileW(search, &found));
+    if (ok && !list->stopped && GetLastError() != ERROR_NO_MORE_FILES) ok = 0;
+    FindClose(search);
+#else
+    DIR *directory = opendir(path);
+    struct dirent *entry;
+    if (!directory) return 0;
+    while (ok && !list->stopped && (errno = 0, entry = readdir(directory)) != NULL) {
+        struct stat info;
+        size_t length = strlen(entry->d_name);
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        if (used + length + 2u > WIN_HOST_PATH_CAPACITY) { ok = 0; break; }
+        path[used] = '/';
+        memcpy(path + used + 1u, entry->d_name, length + 1u);
+        ok = !win_scratch_stat(path, &info) && (S_ISDIR(info.st_mode) ? win_scratch_list_tree(list, path) : win_scratch_list_file(list, path));
+        path[used] = 0;
+    }
+    if (ok && !list->stopped && errno) ok = 0;
+    closedir(directory);
+#endif
+    return ok;
+}
+
+xxemul_status xxemul_windows_scratch_process_list(xxemul_windows *process, const char *guest_directory,
+                                                 xxemul_windows_scratch_file_visitor visitor, void *user)
+{
+    xxemul_windows *owner = process->process_tree ? process->process_tree->root : process;
+    win_scratch *journal = win_scratch_at(process);
+    char host[WIN_HOST_PATH_CAPACITY];
+    uint64_t size;
+    uint32_t metadata;
+    uint8_t exists, kind;
+    if (!journal || journal->committed) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (journal->failed) return journal->failure;
+    if (!win_scratch_flush(owner)) {
+        win_scratch_fail(owner, XXEMUL_STATUS_IO_ERROR);
+        return journal->failure;
+    }
+    if (!win_guest_path(owner, guest_directory, host, sizeof(host))) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (!win_scratch_info_at(journal, host, NULL, &size, &metadata, &exists, &kind)) return XXEMUL_STATUS_IO_ERROR;
+    if (!exists) return XXEMUL_STATUS_OK;
+    if (kind != 2u) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    win_scratch_listing list = {owner, journal, visitor, user, 0};
+    return win_scratch_list_tree(&list, host) ? XXEMUL_STATUS_OK : XXEMUL_STATUS_IO_ERROR;
 }
 
 xxemul_status xxemul_windows_scratch_process_validate_host_path(xxemul_windows *process, const char *path)

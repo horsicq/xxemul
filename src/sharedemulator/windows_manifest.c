@@ -49,6 +49,33 @@ typedef struct manifest_entries {
     int failed;
 } manifest_entries;
 
+/* A regular file as the guest left it. */
+typedef struct manifest_file {
+    char *path;
+    uint64_t size;
+    uint8_t sha256[32];
+} manifest_file;
+
+typedef struct manifest_files {
+    manifest_file *items;
+    size_t count, capacity;
+    int failed;
+} manifest_files;
+
+/* A registry key (name is NULL) or a value, in one allocation. */
+typedef struct manifest_registry_entry {
+    uint16_t *key, *name;
+    uint8_t *data;
+    size_t size;
+    uint32_t type;
+} manifest_registry_entry;
+
+struct cxe_manifest_registry {
+    manifest_registry_entry *items;
+    size_t count, capacity;
+    int failed;
+};
+
 typedef struct manifest_buffer {
     char *bytes;
     size_t length, capacity;
@@ -160,10 +187,19 @@ static int manifest_relative_path(char *output, size_t capacity, const char *inp
     return used != 0u;
 }
 
+#ifdef _WIN32
+/* Paths are UTF-8 here; the "A" functions would read them in the code page. */
+static int manifest_wide(const char *path, wchar_t *wide, size_t capacity)
+{
+    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, (int)capacity) > 0;
+}
+#endif
+
 static int manifest_host_exists(const char *path)
 {
 #ifdef _WIN32
-    return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
+    wchar_t wide[CXE_MANIFEST_PATH_SIZE];
+    return !manifest_wide(path, wide, CXE_MANIFEST_PATH_SIZE) || GetFileAttributesW(wide) != INVALID_FILE_ATTRIBUTES;
 #else
     struct stat info;
     return lstat(path, &info) == 0;
@@ -196,11 +232,16 @@ static int manifest_canonical_fresh(char *output, size_t capacity, const char *i
         if (parent_length > sizeof(parent)) return 0;
         memcpy(parent, copy, parent_length);
     }
-    if (!*name || !strcmp(name, ".") || !strcmp(name, "..") || !GetFullPathNameA(parent, (DWORD)sizeof(canonical), canonical, NULL))
+    if (!*name || !strcmp(name, ".") || !strcmp(name, "..") )
         return 0;
-    DWORD attributes = GetFileAttributesA(canonical);
+    wchar_t wide[CXE_MANIFEST_PATH_SIZE], full[CXE_MANIFEST_PATH_SIZE];
+    DWORD full_length = manifest_wide(parent, wide, CXE_MANIFEST_PATH_SIZE) ?
+        GetFullPathNameW(wide, CXE_MANIFEST_PATH_SIZE, full, NULL) : 0u;
+    if (!full_length || full_length >= CXE_MANIFEST_PATH_SIZE ||
+        WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, full, -1, canonical, (int)sizeof(canonical), NULL, NULL) <= 0) return 0;
+    DWORD attributes = GetFileAttributesW(full);
     if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY) || (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return 0;
-    int written = snprintf(output, capacity, "%s\\%s", canonical, name);
+    int written = snprintf(output, capacity, "%s%s%s", canonical, canonical[strlen(canonical) - 1u] == '\\' ? "" : "\\", name);
     if (written < 0 || (size_t)written >= capacity) return 0;
     for (char *p = output; *p; ++p) if (*p == '\\') *p = '/';
 #else
@@ -248,9 +289,18 @@ static int manifest_path_inside(const char *path, const char *directory)
     return !path[length] || path[length] == '/';
 }
 
+static void manifest_registry_free(cxe_manifest_registry *registry)
+{
+    if (!registry) return;
+    for (size_t i = 0; i < registry->count; ++i) free(registry->items[i].key);
+    free(registry->items);
+    free(registry);
+}
+
 void cxe_windows_manifest_clear(cxe_windows_manifest *manifest)
 {
     if (!manifest) return;
+    manifest_registry_free(manifest->registry);
     manifest_list_free(&manifest->required);
     manifest_list_free(&manifest->components);
     free(manifest);
@@ -338,6 +388,66 @@ int cxe_windows_manifest_select(cxe_windows_manifest *manifest, const char *gues
     return 1;
 }
 
+static int manifest_compare_wide(const uint16_t *left, const uint16_t *right)
+{
+    while (*left && *left == *right) { ++left; ++right; }
+    return (*left > *right) - (*left < *right);
+}
+
+/* A key comes before its values. */
+static int manifest_compare_registry(const void *left, const void *right)
+{
+    const manifest_registry_entry *a = (const manifest_registry_entry *)left, *b = (const manifest_registry_entry *)right;
+    int order = manifest_compare_wide(a->key, b->key);
+    if (order) return order;
+    if (!a->name || !b->name) return (a->name != NULL) - (b->name != NULL);
+    return manifest_compare_wide(a->name, b->name);
+}
+
+static size_t manifest_wide_size(const uint16_t *text)
+{
+    size_t length = 0u;
+    while (text[length]) ++length;
+    return (length + 1u) * sizeof(*text);
+}
+
+static int manifest_collect_registry(void *user, const xxemul_windows_registry_entry *entry)
+{
+    cxe_manifest_registry *registry = (cxe_manifest_registry *)user;
+    if (registry->count == registry->capacity) {
+        size_t capacity = registry->capacity ? registry->capacity * 2u : MANIFEST_ENTRIES_INITIAL;
+        manifest_registry_entry *items = (manifest_registry_entry *)realloc(registry->items, capacity * sizeof(*items));
+        if (!items) { registry->failed = 1; return 1; }
+        registry->items = items;
+        registry->capacity = capacity;
+    }
+    size_t key_size = manifest_wide_size(entry->key), name_size = entry->name ? manifest_wide_size(entry->name) : 0u;
+    uint8_t *bytes = (uint8_t *)malloc(key_size + name_size + entry->size);
+    if (!bytes) { registry->failed = 1; return 1; }
+    manifest_registry_entry *copy = &registry->items[registry->count++];
+    copy->key = (uint16_t *)(void *)bytes;
+    memcpy(bytes, entry->key, key_size);
+    copy->name = name_size ? (uint16_t *)(void *)(bytes + key_size) : NULL;
+    if (name_size) memcpy(bytes + key_size, entry->name, name_size);
+    copy->data = bytes + key_size + name_size;
+    if (entry->size) memcpy(copy->data, entry->data, entry->size);
+    copy->size = entry->size;
+    copy->type = entry->type;
+    return 0;
+}
+
+static cxe_manifest_registry *manifest_read_registry(guest_machine *guest)
+{
+    cxe_manifest_registry *registry = (cxe_manifest_registry *)calloc(1u, sizeof(*registry));
+    if (!registry) return NULL;
+    if (guest_windows_registry_visit(guest, manifest_collect_registry, registry) != XXEMUL_STATUS_OK || registry->failed) {
+        manifest_registry_free(registry);
+        return NULL;
+    }
+    if (registry->count) qsort(registry->items, registry->count, sizeof(*registry->items), manifest_compare_registry);
+    return registry;
+}
+
 int cxe_windows_manifest_prepare(cxe_windows_manifest *manifest, guest_machine *guest, char *error, size_t error_size)
 {
     if (!manifest || !manifest->enabled || manifest->prepared) return 1;
@@ -349,6 +459,11 @@ int cxe_windows_manifest_prepare(cxe_windows_manifest *manifest, guest_machine *
     if (status == XXEMUL_STATUS_OK) status = guest_windows_scratch_require_fresh(guest, manifest->guest_directory);
     if (status != XXEMUL_STATUS_OK) {
         manifest_error(error, error_size, "Cannot prepare safe extraction reporting: %s", xxemul_status_string(status));
+        return 0;
+    }
+    manifest->registry = manifest_read_registry(guest);
+    if (!manifest->registry) {
+        manifest_error(error, error_size, "Cannot record the registry before the extraction");
         return 0;
     }
     manifest->prepared = 1;
@@ -392,19 +507,80 @@ static int manifest_collect_entry(void *user, const xxemul_windows_scratch_entry
     return 0;
 }
 
-static const manifest_entry *manifest_final_entry(const manifest_entries *entries, const char *path)
+static void manifest_files_free(manifest_files *files)
 {
-    for (size_t i = entries->count; i; --i) {
-        if (manifest_ascii_equal(entries->items[i - 1u].view.path, path)) return &entries->items[i - 1u];
+    for (size_t i = 0; i < files->count; ++i) free(files->items[i].path);
+    free(files->items);
+    memset(files, 0, sizeof(*files));
+}
+
+static int manifest_collect_file(void *user, const xxemul_windows_scratch_file *file)
+{
+    manifest_files *files = (manifest_files *)user;
+    if (files->count == files->capacity) {
+        size_t capacity = files->capacity ? files->capacity * 2u : MANIFEST_ENTRIES_INITIAL;
+        manifest_file *items = (manifest_file *)realloc(files->items, capacity * sizeof(*items));
+        if (!items) { files->failed = 1; return 1; }
+        files->items = items;
+        files->capacity = capacity;
+    }
+    manifest_file *copy = &files->items[files->count];
+    copy->path = manifest_strdup(file->path);
+    if (!copy->path) { files->failed = 1; return 1; }
+    copy->size = file->size;
+    memcpy(copy->sha256, file->sha256, sizeof(copy->sha256));
+    ++files->count;
+    return 0;
+}
+
+static int manifest_compare_files(const void *left, const void *right)
+{
+    return strcmp(((const manifest_file *)left)->path, ((const manifest_file *)right)->path);
+}
+
+/* The part of a listed path below the guest directory. Count components:
+ * the two may spell the directory in different case. */
+static const char *manifest_below(const cxe_windows_manifest *manifest, const char *path)
+{
+    for (const char *p = manifest->guest_directory; *p && path; ++p) if (*p == '/') {
+        path = strchr(path, '/');
+        if (path) ++path;
+    }
+    path = path ? strchr(path, '/') : NULL;
+    return path ? path + 1u : NULL;
+}
+
+static const manifest_file *manifest_find_file(const cxe_windows_manifest *manifest, const manifest_files *files, const char *relative)
+{
+    for (size_t i = 0; i < files->count; ++i) {
+        const char *below = manifest_below(manifest, files->items[i].path);
+        if (below && manifest_ascii_equal(below, relative)) return &files->items[i];
     }
     return NULL;
 }
 
-static int manifest_zero_digest(const uint8_t digest[32])
+/* Follow the renames back, of the file or of a directory above it. Returns
+ * 1 and the first path of a moved file, 0 if it did not move, -1 on failure. */
+static int manifest_moved_from(const manifest_entries *entries, const char *path, char *from, size_t capacity)
 {
-    uint8_t value = 0;
-    for (size_t i = 0; i < 32u; ++i) value |= digest[i];
-    return value == 0;
+    int moved = 0;
+    if (strlen(path) >= capacity) return -1;
+    memcpy(from, path, strlen(path) + 1u);
+    for (size_t i = entries->count; i; --i) {
+        const xxemul_windows_scratch_entry *entry = &entries->items[i - 1u].view;
+        size_t length = strlen(entry->path);
+        if (!manifest_path_inside(from, entry->path)) continue;
+        /* Nothing was here before the file or its directory was made. */
+        if (entry->operation == XXEMUL_WINDOWS_SCRATCH_MKDIR || (entry->operation == XXEMUL_WINDOWS_SCRATCH_CREATE && !from[length])) break;
+        if (entry->operation != XXEMUL_WINDOWS_SCRATCH_RENAME || !entry->related_path) continue;
+        char tail[CXE_MANIFEST_PATH_SIZE];
+        int written = snprintf(tail, sizeof(tail), "%s", from + length);
+        if (written < 0 || (size_t)written >= sizeof(tail)) return -1;
+        written = snprintf(from, capacity, "%s%s", entry->related_path, tail);
+        if (written < 0 || (size_t)written >= capacity) return -1;
+        moved = 1;
+    }
+    return moved && strcmp(from, path) != 0;
 }
 
 static const char *manifest_relative(const cxe_windows_manifest *manifest, const char *path)
@@ -513,16 +689,62 @@ static void manifest_json_entry(manifest_buffer *buffer, const cxe_windows_manif
     manifest_append(buffer, ",\"metadata\":%u}}", (unsigned)entry->new_metadata);
 }
 
-static int manifest_registry_file(const char *path)
+/* Names may hold any 16-bit unit, so write all but plain ASCII as escapes. */
+static void manifest_json_wide(manifest_buffer *buffer, const uint16_t *text)
 {
-    const char *name = strrchr(path, '/');
-    return manifest_ascii_equal(name ? name + 1u : path, "Registry.ini");
+    manifest_append(buffer, "\"");
+    for (; *text; ++text) {
+        if (*text == '"' || *text == '\\') manifest_append(buffer, "\\%c", (int)*text);
+        else if (*text < 32u || *text > 126u) manifest_append(buffer, "\\u%04x", (unsigned)*text);
+        else manifest_append(buffer, "%c", (int)*text);
+    }
+    manifest_append(buffer, "\"");
+}
+
+static void manifest_json_registry_value(manifest_buffer *buffer, const manifest_registry_entry *entry)
+{
+    if (!entry || !entry->name) {
+        manifest_append(buffer, "null");
+        return;
+    }
+    manifest_append(buffer, "{\"type\":%u,\"data\":\"", (unsigned)entry->type);
+    for (size_t i = 0; i < entry->size; ++i) manifest_append(buffer, "%02x", (unsigned)entry->data[i]);
+    manifest_append(buffer, "\"}");
+}
+
+/* Both lists are sorted. Keys have a null name and no value. */
+static void manifest_json_registry(manifest_buffer *buffer, const cxe_manifest_registry *before, const cxe_manifest_registry *after)
+{
+    size_t old = 0u, now = 0u;
+    int first = 1;
+    while (old < before->count || now < after->count) {
+        const manifest_registry_entry *a = old < before->count ? &before->items[old] : NULL;
+        const manifest_registry_entry *b = now < after->count ? &after->items[now] : NULL;
+        int order = !a ? 1 : !b ? -1 : manifest_compare_registry(a, b);
+        if (order <= 0) ++old; else a = NULL;
+        if (order >= 0) ++now; else b = NULL;
+        if (a && b && a->type == b->type && a->size == b->size && !memcmp(a->data, b->data, a->size)) continue;
+        const manifest_registry_entry *entry = b ? b : a;
+        manifest_append(buffer, "%s\n    {\"key\":", first ? "" : ",");
+        manifest_json_wide(buffer, entry->key);
+        manifest_append(buffer, ",\"name\":");
+        if (entry->name) manifest_json_wide(buffer, entry->name); else manifest_append(buffer, "null");
+        manifest_append(buffer, ",\"change\":\"%s\",\"original\":", !a ? "created" : !b ? "deleted" : "changed");
+        manifest_json_registry_value(buffer, a);
+        manifest_append(buffer, ",\"new\":");
+        manifest_json_registry_value(buffer, b);
+        manifest_append(buffer, "}");
+        first = 0;
+    }
+    if (!first) manifest_append(buffer, "\n  ");
 }
 
 static int manifest_write_new(const char *path, const char *bytes, size_t size)
 {
 #ifdef _WIN32
-    HANDLE file = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    wchar_t wide[CXE_MANIFEST_PATH_SIZE];
+    if (!manifest_wide(path, wide, CXE_MANIFEST_PATH_SIZE)) return 0;
+    HANDLE file = CreateFileW(wide, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
     if (file == INVALID_HANDLE_VALUE) return 0;
     size_t offset = 0u;
     int ok = 1;
@@ -532,7 +754,7 @@ static int manifest_write_new(const char *path, const char *bytes, size_t size)
         offset += written;
     }
     if (!CloseHandle(file)) ok = 0;
-    if (!ok) DeleteFileA(path);
+    if (!ok) DeleteFileW(wide);
     return ok;
 #else
     int file = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
@@ -549,16 +771,6 @@ static int manifest_write_new(const char *path, const char *bytes, size_t size)
     if (!ok) unlink(path);
     return ok;
 #endif
-}
-
-static int manifest_join_guest(char *output, size_t capacity, const char *directory, const char *relative)
-{
-    size_t left = strlen(directory), right = strlen(relative);
-    if (left + right + 2u > capacity) return 0;
-    memcpy(output, directory, left);
-    output[left] = '/';
-    memcpy(output + left + 1u, relative, right + 1u);
-    return 1;
 }
 
 int cxe_windows_manifest_finish(cxe_windows_manifest *manifest, guest_machine *guest, int exit_code,
@@ -581,42 +793,39 @@ int cxe_windows_manifest_finish(cxe_windows_manifest *manifest, guest_machine *g
         return 0;
     }
 
+    /* The journal tells what the guest did. What it left behind comes from
+     * the directory itself: a renamed or moved directory brings files that no
+     * journal entry names. */
     manifest_entries entries;
+    manifest_files files;
     memset(&entries, 0, sizeof(entries));
+    memset(&files, 0, sizeof(files));
     xxemul_status status = guest_windows_scratch_visit(guest, manifest_collect_entry, &entries);
-    if (status != XXEMUL_STATUS_OK || entries.failed) {
-        manifest_error(error, error_size, "Cannot collect extraction journal entries");
+    if (status == XXEMUL_STATUS_OK && !entries.failed)
+        status = guest_windows_scratch_list(guest, manifest->guest_directory, manifest_collect_file, &files);
+    cxe_manifest_registry *registry = status == XXEMUL_STATUS_OK ? manifest_read_registry(guest) : NULL;
+    if (status != XXEMUL_STATUS_OK || entries.failed || files.failed || !registry) {
+        manifest_error(error, error_size, "Cannot collect the extraction result");
         manifest_entries_free(&entries);
+        manifest_files_free(&files);
+        manifest_registry_free(registry);
         return 0;
     }
+    if (files.count) qsort(files.items, files.count, sizeof(*files.items), manifest_compare_files);
 
-    const manifest_entry **required_entries = manifest->required.count ?
-        (const manifest_entry **)calloc(manifest->required.count, sizeof(*required_entries)) : NULL;
-    if (manifest->required.count && !required_entries) {
+    for (size_t i = 0; i < manifest->required.count; ++i) {
+        if (manifest_find_file(manifest, &files, manifest->required.items[i])) continue;
+        manifest_error(error, error_size, "Required payload '%s' is missing %s", manifest->required.items[i],
+                       manifest->checkpoint ? "at the extraction checkpoint" : "despite guest exit code 0");
         manifest_entries_free(&entries);
+        manifest_files_free(&files);
+        manifest_registry_free(registry);
         return 0;
     }
-    int complete = 1;
-    for (size_t i = 0; i < manifest->required.count; ++i) {
-        char full[CXE_MANIFEST_GUEST_PATH_SIZE];
-        if (!manifest_join_guest(full, sizeof(full), manifest->guest_directory, manifest->required.items[i])) {
-            complete = 0;
-            break;
-        }
-        required_entries[i] = manifest_final_entry(&entries, full);
-        if (!required_entries[i] || !required_entries[i]->view.new_exists || manifest_zero_digest(required_entries[i]->view.new_sha256)) {
-            manifest_error(error, error_size, "Required payload '%s' is missing %s", manifest->required.items[i],
-                           manifest->checkpoint ? "at the extraction checkpoint" : "despite guest exit code 0");
-            complete = 0;
-            break;
-        }
-    }
-    free(required_entries);
-    if (!complete) { manifest_entries_free(&entries); return 0; }
 
     manifest_buffer json;
     memset(&json, 0, sizeof(json));
-    manifest_append(&json, "{\n  \"schema\": \"xxemul.extraction-manifest\",\n  \"schemaVersion\": 1,\n");
+    manifest_append(&json, "{\n  \"schema\": \"xxemul.extraction-manifest\",\n  \"schemaVersion\": 2,\n");
     manifest_append(&json, "  \"producer\": {\"name\": \"CXWindowsEmulator\", \"api\": \"%s.extractionManifest\"},\n",
                     manifest->debugger ? "DEBUGGER" : "WINDOWS");
     manifest_append(&json, "  \"script\": {\"name\": "); manifest_json_string(&json, manifest->script_name);
@@ -635,31 +844,26 @@ int cxe_windows_manifest_finish(cxe_windows_manifest *manifest, guest_machine *g
     }
     manifest_append(&json, "],\n  \"requiredPayloads\": [");
     for (size_t i = 0; i < manifest->required.count; ++i) {
-        char full[CXE_MANIFEST_GUEST_PATH_SIZE];
-        (void)manifest_join_guest(full, sizeof(full), manifest->guest_directory, manifest->required.items[i]);
-        const manifest_entry *entry = manifest_final_entry(&entries, full);
+        const manifest_file *file = manifest_find_file(manifest, &files, manifest->required.items[i]);
         if (i) manifest_append(&json, ", ");
         manifest_append(&json, "{\"path\":"); manifest_json_string(&json, manifest->required.items[i]);
-        manifest_append(&json, ",\"present\":true,\"size\":%llu,\"sha256\":", (unsigned long long)entry->view.new_size);
-        manifest_json_digest(&json, entry->view.new_sha256); manifest_append(&json, "}");
+        manifest_append(&json, ",\"present\":true,\"size\":%llu,\"sha256\":", (unsigned long long)file->size);
+        manifest_json_digest(&json, file->sha256); manifest_append(&json, "}");
     }
     manifest_append(&json, "],\n  \"files\": [");
-    int first = 1;
-    for (size_t i = 0; i < entries.count; ++i) {
-        const manifest_entry *entry = &entries.items[i];
-        const char *relative = manifest_relative(manifest, entry->view.path);
-        if (!relative || !*relative || manifest_final_entry(&entries, entry->view.path) != entry ||
-            !entry->view.new_exists || manifest_zero_digest(entry->view.new_sha256)) continue;
-        if (!first) manifest_append(&json, ",");
-        manifest_append(&json, "\n    {\"path\":"); manifest_json_string(&json, relative);
-        manifest_append(&json, ",\"guestPath\":"); manifest_json_string(&json, entry->view.path);
-        manifest_append(&json, ",\"size\":%llu,\"sha256\":", (unsigned long long)entry->view.new_size);
-        manifest_json_digest(&json, entry->view.new_sha256);
-        manifest_append(&json, ",\"originalExists\":%s,\"change\":", entry->view.original_exists ? "true" : "false");
-        manifest_json_string(&json, manifest_change_kind(&entry->view)); manifest_append(&json, "}");
-        first = 0;
+    for (size_t i = 0; i < files.count; ++i) {
+        const manifest_file *file = &files.items[i];
+        const char *relative = manifest_below(manifest, file->path);
+        char from[CXE_MANIFEST_PATH_SIZE];
+        int moved = manifest_moved_from(&entries, file->path, from, sizeof(from));
+        if (!relative || moved < 0) { json.failed = 1; break; }
+        manifest_append(&json, "%s\n    {\"path\":", i ? "," : ""); manifest_json_string(&json, relative);
+        manifest_append(&json, ",\"guestPath\":"); manifest_json_string(&json, file->path);
+        manifest_append(&json, ",\"movedFrom\":"); if (moved) manifest_json_string(&json, from); else manifest_append(&json, "null");
+        manifest_append(&json, ",\"size\":%llu,\"sha256\":", (unsigned long long)file->size);
+        manifest_json_digest(&json, file->sha256); manifest_append(&json, "}");
     }
-    if (!first) manifest_append(&json, "\n  ");
+    if (files.count) manifest_append(&json, "\n  ");
     manifest_append(&json, "],\n  \"changes\": [");
     for (size_t i = 0; i < entries.count; ++i) {
         if (i) manifest_append(&json, ",");
@@ -667,16 +871,11 @@ int cxe_windows_manifest_finish(cxe_windows_manifest *manifest, guest_machine *g
     }
     if (entries.count) manifest_append(&json, "\n  ");
     manifest_append(&json, "],\n  \"registryChanges\": [");
-    first = 1;
-    for (size_t i = 0; i < entries.count; ++i) {
-        if (!manifest_registry_file(entries.items[i].view.path)) continue;
-        if (!first) manifest_append(&json, ",");
-        manifest_append(&json, "\n    "); manifest_json_entry(&json, manifest, &entries.items[i].view);
-        first = 0;
-    }
-    if (!first) manifest_append(&json, "\n  ");
+    manifest_json_registry(&json, manifest->registry, registry);
     manifest_append(&json, "]\n}\n");
     manifest_entries_free(&entries);
+    manifest_files_free(&files);
+    manifest_registry_free(registry);
     if (json.failed) {
         manifest_error(error, error_size, "Cannot serialize extraction manifest");
         manifest_buffer_free(&json);

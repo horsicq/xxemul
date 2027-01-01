@@ -2,6 +2,7 @@
 typedef struct win_gdi_shape {
     xxemul_windows *process;
     win_gui_object *dc, *surface;
+    const win_gui_object *brush;
     uint32_t color;
     int fill, stroke;
     uint32_t ink, pen_style;
@@ -13,7 +14,7 @@ static win_gdi_shape win_gdi_shape_state(xxemul_windows *p, win_gui_object *dc, 
     const win_gui_object *brush = win_gui_at(p, dc->brush), *pen = win_gui_at(p, dc->pen);
     uint32_t style = !pen ? 0u : pen->style ? pen->style - 1u : pen->id == WIN_GDI_NULL_PEN ? 5u : 0u;
     uint32_t ink = !pen ? 0u : pen->style ? win_gdi_rgb(pen->id) : pen->id == WIN_GDI_WHITE_PEN ? 0xffffffu : 0u;
-    return (win_gdi_shape){p, dc, surface, brush ? win_gdi_rgb(brush->id) : 0xffffffu,
+    return (win_gdi_shape){p, dc, surface, brush, brush ? win_gdi_rgb(brush->id) : 0xffffffu,
                            !brush || brush->style != WIN_GDI_NULL_BRUSH + 1u, style != 5u,
                            ink, style, pen && pen->width > 0 ? pen->width : 1};
 }
@@ -21,7 +22,8 @@ static win_gdi_shape win_gdi_shape_state(xxemul_windows *p, win_gui_object *dc, 
 static void win_gdi_shape_pixel(const win_gdi_shape *s, int32_t x, int32_t y, int outline)
 {
     if ((outline ? !s->stroke : !s->fill) || !win_gdi_clip(s->process, s->dc, x, y)) return;
-    uint32_t color = outline ? s->ink : s->color;
+    uint32_t color = outline ? s->ink :
+                     s->brush && s->brush->resource ? win_gdi_brush_pixel(s->process, s->dc, s->brush, x, y) : s->color;
     /* ROP2 - 1 is the four-bit truth table indexed by pen and destination. */
     if (s->dc->rop2 && s->dc->rop2 != 13u) {
         uint32_t mask = s->dc->rop2 - 1u;

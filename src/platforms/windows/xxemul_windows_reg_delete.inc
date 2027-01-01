@@ -69,7 +69,7 @@ static uint32_t win_registry_delete_key(xxemul_windows *process, xxemul_windows 
             if (entry->key == target || map[entry->key] == UINT32_MAX) free(entry->data);
         }
         *registry = *updated;
-        win_registry_remap_handles(owner, map, owner->registry_shared);
+        win_registry_remap_handles(owner, map, win_registry_one(owner));
     }
     free(updated);
     return error;

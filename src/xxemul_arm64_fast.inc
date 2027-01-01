@@ -57,7 +57,7 @@ static inline uint8_t *xxemul_arm64_page_data(const xxemul *emulator, const xxem
     if (offset >= view->windows.span || (offset & 4095u) + size > 4096u) return NULL;
     page = &view->windows.pages[offset >> 12u];
     protect = page->protect & 0x1ffu; /* bit 8 is PAGE_GUARD */
-    if (page->state != 0x1000u || !(protect & (writing ? 0x44u : 0x66u)) || (protect & (protect - 1u))) return NULL;
+    if (page->state != 0x1000u || !(protect & (writing ? 0x44u : 0xfeu)) || (protect & (protect - 1u))) return NULL;
     if (address - (XXEMUL_WINDOWS_KUSER_SHARED_ADDRESS - 15u) < (uint64_t)XXEMUL_WINDOWS_KUSER_SHARED_SIZE + 15u) return NULL;
     return emulator->region_data + (size_t)offset;
 }

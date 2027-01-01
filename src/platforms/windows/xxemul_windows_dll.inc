@@ -140,7 +140,9 @@ static void win_dll_discard(xxemul_windows *process,size_t slot)
                 size_t pages=((size_t)module->image_size+4095u)/4096u;
                 for(size_t i=0u;i<pages && first+i<process->memory_page_count;++i){
                     win_memory_page *m=&process->memory_pages[first+i];
+                    m->allocation=process->emulator->region_address+((process->image_size+4095u)&~UINT64_C(4095));
                     m->protect=m->initial_protect=0x40u;
+                    m->copied=0u;
                     m->state=0x1000u;
                     m->type=0x20000u;
                 }
@@ -296,7 +298,7 @@ static uint64_t win_dll_load(xxemul_windows *process,const char *name,uint32_t f
         base=win_sparse_map_image(process,win_word_size(process->emulator)==8u?win_le64(raw+optional+24u):win_le32(raw+optional+28u),image_size);
     if(base)mapping=base;
     else{
-        allocation=win_heap_alloc(process,(uint64_t)image_size+0xffffu);if(!allocation){process->last_error=8u;goto failed;}
+        allocation=win_heap_alloc(process,(((uint64_t)image_size+4095u)&~UINT64_C(4095))+0xffffu);if(!allocation){process->last_error=8u;goto failed;}
         base=(allocation+0xffffu)&~UINT64_C(0xffff);
     }
     mapped=xxemul_create_image_at(win_word_size(process->emulator)==8u?XXEMUL_IMAGE_PE64:XXEMUL_IMAGE_PE32,raw,(size_t)length,base,&status);
@@ -382,6 +384,7 @@ static uint64_t win_dll_load(xxemul_windows *process,const char *name,uint32_t f
         ++process->module_lifecycle_generation;
     }
     if(!win_loader_lists(process)){if(win_trace_enabled())fprintf(stderr,"[xxemul native] %s loader lists failed\n",module->name);goto module_failed;}
+    win_memory_map_image(process,base,image_size);
     free(raw);return base;
 invalid:process->last_error=193u;
 failed:

@@ -42,6 +42,7 @@ static unsigned win_drive_query_status(xxemul_windows *process, uint64_t address
     if (!address) return win_drive_root_status(process, drive);
     if (!win_environment_text(process, address, wide, guest, sizeof(path) - 2u)) return process->last_error;
     if (!guest[0]) return 3u; /* ERROR_PATH_NOT_FOUND */
+    if (!win_path_drop_prefix(guest)) return 123u;
     if (guest[1] == ':') {
         drive = win_full_path_drive((uint8_t)guest[0]);
         if (!drive) return 123u; /* ERROR_INVALID_NAME */

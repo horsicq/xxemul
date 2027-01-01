@@ -1,13 +1,100 @@
 /* Explicit current-backed Windows page profile, independent of host permissions. */
 #define WIN_MEMORY_PAGE_SIZE UINT64_C(4096)
+/* Protection of an image page before the first write, from the section table. */
+static uint32_t win_image_page_protect(const uint8_t *image,uint64_t size,uint64_t rva)
+{
+    static const uint8_t protection[8]={1u,0x10u,2u,0x20u,8u,0x80u,8u,0x80u}; /* execute 1, read 2, write 4 */
+    uint32_t nt,sections,table,i;
+    if(size<0x40u||(nt=win_le32(image+0x3cu))>size||size-nt<24u+40u)return 0x80u;
+    /* Sections closer than a page share pages: Windows maps such an image as one piece. */
+    if(win_le32(image+nt+24u+32u)<4096u)return 0x80u;
+    sections=win_le16(image+nt+6u);table=nt+24u+win_le16(image+nt+20u);
+    for(i=0u;i<sections&&(uint64_t)table+(i+1u)*40u<=size;++i){
+        const uint8_t *section=image+table+i*40u;
+        uint64_t start=win_le32(section+12u),length=win_le32(section+8u);
+        if(!length)length=win_le32(section+16u);
+        if(rva>=start&&rva<start+((length+4095u)&~UINT64_C(4095))){
+            const uint32_t flags=win_le32(section+36u);
+            /* A writable shared section is not copied on write. */
+            return (flags&0x90000000u)==0x90000000u?protection[flags>>29u]>>1u:protection[flags>>29u];
+        }
+    }
+    return 2u;
+}
+static void win_memory_map_image(xxemul_windows *p,uint64_t base,uint64_t size)
+{
+    const uint8_t *image=win_host_bytes(p,base,size);
+    win_sparse *s=win_sparse_find(p,base);
+    size_t i,first,pages=(size_t)((size+4095u)/4096u);
+    if(!image)return;
+    if(s){
+        s->initial_protect=0x80u;
+        for(i=0u;i<(size_t)(s->size/4096u);++i)*win_sparse_page(s,i)=(uint16_t)(i<pages?win_image_page_protect(image,size,(uint64_t)i*4096u):0u);
+        return;
+    }
+    if(!p->memory_pages)return;
+    first=(size_t)((base-p->emulator->region_address)/4096u);
+    for(i=0u;i<pages&&first+i<p->memory_page_count;++i){
+        win_memory_page *m=&p->memory_pages[first+i];
+        m->allocation=base;m->state=0x1000u;m->type=0x1000000u;m->initial_protect=0x80u;m->copied=0u;
+        m->protect=win_image_page_protect(image,size,(uint64_t)i*4096u);
+    }
+}
+/* What a page gets for a protection that VirtualProtect accepted. */
+static uint32_t win_memory_page_protect(uint32_t type,uint32_t initial_protect,int copied,uint32_t protect)
+{
+    uint32_t base=protect&0xffu;
+    if(type==0x20000u){
+        /* The cache attribute belongs to the allocation, and a page with one loses PAGE_GUARD. */
+        uint32_t cache=initial_protect&0x600u;
+        return cache&&base!=1u?base|cache:protect&0x1ffu;
+    }
+    if(copied&&(base==8u||base==0x80u))return (protect&~0xffu)|base>>1u;
+    if(!copied&&type==0x1000000u&&(base==4u||base==0x40u))return (protect&~0xffu)|base<<1u;
+    return protect;
+}
+/* Windows applies DEP to every 64-bit program and, by default, to the 32-bit
+ * ones that declare NX_COMPAT. Windows 95 and 98 do not have it. */
+static void win_memory_apply_dep(xxemul_windows *p)
+{
+    const unsigned mode=p->emulator->windows_dep,version=p->emulator->windows_version;
+    if(mode!=XXEMUL_WINDOWS_DEP_AUTO)p->memory_dep=mode==XXEMUL_WINDOWS_DEP_ON;
+    else p->memory_dep=p->memory_dep_image&&version!=XXEMUL_WINDOWS_VERSION_95&&version!=XXEMUL_WINDOWS_VERSION_98;
+}
+void xxemul_windows_apply_dep(xxemul_windows *process)
+{
+    win_memory_apply_dep(process);
+}
+/* Only DEP keeps the page at address from running code. */
+static int win_memory_dep_blocks(xxemul_windows *p,uint64_t address)
+{
+    const uint64_t offset=address-p->emulator->region_address;uint32_t protect;
+    if(!p->memory_dep||!p->memory_pages)return 0;
+    if(offset<p->emulator->region_size){
+        const win_memory_page *m=&p->memory_pages[(size_t)(offset/4096u)];
+        protect=m->state==0x1000u?m->protect:0u;
+    }else{
+        win_sparse *s=p->sparse_count?win_sparse_find(p,address):NULL;
+        const uint16_t *page=s?win_sparse_page(s,(size_t)((address-s->base)/4096u)):NULL;
+        protect=page?*page:0u;
+    }
+    return !(protect&0x100u)&&(protect&0xeu)!=0u;
+}
 static int win_memory_init(xxemul_windows *p,int dep)
 {
     size_t i;uint64_t base=p->emulator->region_address,image_end=(p->image_size+4095u)&~UINT64_C(4095);
     p->memory_page_count=(p->emulator->region_size+4095u)/4096u;
     p->memory_pages=(win_memory_page*)calloc(p->memory_page_count,sizeof(*p->memory_pages));if(!p->memory_pages)return 0;
-    p->memory_dep=(uint8_t)dep;
+    p->memory_dep_image=(uint8_t)(dep!=0);win_memory_apply_dep(p);
     for(i=0;i<p->memory_page_count;i++){win_memory_page *m=&p->memory_pages[i];m->allocation=i*4096u<image_end?base:base+image_end;m->protect=m->initial_protect=0x40u;m->state=0x1000u;m->type=i*4096u<image_end?0x1000000u:0x20000u;}
-    for(i=0;i<p->module_count;i++)if(p->modules[i].live)win_module_mark_image(p,&p->modules[i]);
+    win_memory_map_image(p,base,p->image_size);
+    for(i=0;i<p->module_count;i++){
+        const win_module *m=&p->modules[i];
+        if(!m->live)continue;
+        win_module_mark_image(p,m);
+        /* The imported DLLs were loaded before the page table existed. */
+        if(m->real&&m->base!=base&&m->base-base<p->emulator->region_size)win_memory_map_image(p,m->base,m->image_size);
+    }
     return 1;
 }
 /* Flat region only: for callers that then index region_data themselves. */
@@ -24,7 +111,7 @@ static int win_memory_flat_access(xxemul_windows *p,uint64_t address,uint64_t si
     if(first==end){
         /* The usual case: one committed page, one allowed protection bit, no guard. The loop decides the rest. */
         const win_memory_page *m=&p->memory_pages[first];const uint32_t base_prot=m->protect&0xffu;
-        const uint32_t mask=access==1u?0xccu:access==8u&&p->memory_dep?0xe0u:0xeeu;
+        const uint32_t mask=access==1u?0x44u:access==8u&&p->memory_dep?0xf0u:0xfeu;
         if(m->state==0x1000u&&!(m->protect&0x100u)&&(base_prot&mask)&&!(base_prot&(base_prot-1u)))return 1;
     }
     for(i=first;i<=end;i++){
@@ -43,8 +130,10 @@ static int win_memory_flat_access(xxemul_windows *p,uint64_t address,uint64_t si
             return 0;
         }
         if(access==1u)allowed=base_prot==4u||base_prot==8u||base_prot==0x40u||base_prot==0x80u;
-        else if(access==8u)allowed=base_prot==0x20u||base_prot==0x40u||base_prot==0x80u||(!p->memory_dep&&(base_prot==2u||base_prot==4u||base_prot==8u));
-        else allowed=base_prot==2u||base_prot==4u||base_prot==8u||base_prot==0x20u||base_prot==0x40u||base_prot==0x80u;
+        else if(access==8u)allowed=base_prot==0x10u||base_prot==0x20u||base_prot==0x40u||base_prot==0x80u||
+            (!p->memory_dep&&(base_prot==2u||base_prot==4u||base_prot==8u));
+        else allowed=base_prot==2u||base_prot==4u||base_prot==8u||base_prot==0x10u||base_prot==0x20u||base_prot==0x40u||base_prot==0x80u;
+        if(access==1u&&m->state==0x1000u&&(base_prot==8u||base_prot==0x80u)){m->protect=(prot&~0xffu)|base_prot>>1u;m->copied=1u;}
         if(m->state!=0x1000u||!allowed){first_bad=base+(uint64_t)i*4096u;if(first_bad<address)first_bad=address;goto denied;}
     }
     return 1;
@@ -57,13 +146,44 @@ int xxemul_windows_memory_access(xxemul_windows *p,uint64_t address,uint64_t siz
     if(p&&p->sparse_count&&size&&address-p->emulator->region_address>=p->emulator->region_size&&win_sparse_find(p,address))return win_sparse_access(p,address,size,access,fault);
     return win_memory_flat_access(p,address,size,access,fault);
 }
+/* WriteProcessMemory on the calling process. Windows opens code pages for the
+ * copy and puts their protection back. What the first page allows decides:
+ * code stops with success at the first page that is not code, data with error
+ * 299 at the first page that is not writable. */
+static uint32_t win_memory_patch(xxemul_windows *p,uint64_t address,uint64_t source,uint64_t size,uint64_t *done)
+{
+    const uint64_t region=p->emulator->region_address;
+    int code=0;
+    *done=0u;
+    while(*done<size){
+        uint8_t bytes[4096];
+        const uint64_t at=address+*done;
+        const size_t left=(size_t)(4096u-(at&4095u)),take=size-*done<left?(size_t)(size-*done):left;
+        win_sparse *s=at-region<p->emulator->region_size?NULL:win_sparse_find(p,at);
+        uint16_t *sparse=s?win_sparse_page(s,(size_t)((at-s->base)/4096u)):NULL;
+        win_memory_page *page=!s&&p->memory_pages&&at-region<p->emulator->region_size?&p->memory_pages[(size_t)((at-region)/4096u)]:NULL;
+        const uint32_t protect=sparse?*sparse:page&&page->state==0x1000u?page->protect:0u;
+        const int executable=(protect&0x1ffu)==0x10u||(protect&0x1ffu)==0x20u;
+        int written;
+        if(!*done)code=executable;
+        if(code!=executable&&!(protect&0xccu))return code?0u:*done?299u:998u;
+        if(!win_read(p,source+*done,bytes,take))return 998u;
+        if(executable){if(sparse)*sparse=(uint16_t)((protect&~0xffu)|0x40u);else page->protect=0x40u;}
+        written=win_write(p,at,bytes,take);
+        if(executable){if(sparse)*sparse=(uint16_t)protect;else page->protect=protect;}
+        if(!written)return code?0u:*done?299u:998u;
+        *done+=take;
+    }
+    return 0u;
+}
 /* Protection values accepted by VirtualProtect/VirtualAlloc for a page of the
  * given MEM_* type. A base value cannot be combined with another base, and at
  * most one modifier may be present. PAGE_GUARD cannot accompany PAGE_NOACCESS.
  * PAGE_NOCACHE and PAGE_WRITECOMBINE are private-memory only, and
  * PAGE_WRITECOMBINE only accompanies PAGE_READONLY or PAGE_READWRITE.
- * Copy-on-write bases are unavailable to private memory; a mapped view also
- * accepts execute bases only when its section is execution-capable. */
+ * Copy-on-write bases are unavailable to private memory. A mapped view accepts
+ * PAGE_READWRITE only when mapped for writing and execute bases only when
+ * mapped for execution. PAGE_WRITECOMBINE memory never becomes executable. */
 static int win_memory_protect_valid(uint32_t protect,uint32_t type,uint32_t initial_protect)
 {
     uint32_t base=protect&0xffu,extra=protect&~0xffu;
@@ -74,9 +194,27 @@ static int win_memory_protect_valid(uint32_t protect,uint32_t type,uint32_t init
         if(extra!=0x100u&&type!=0x20000u)return 0;
         if(extra==0x400u&&base!=2u&&base!=4u)return 0;
     }
-    if(type==0x20000u)return base!=8u&&base!=0x80u;
-    if(type==0x40000u&&(initial_protect&0xffu)<0x20u)return base<=8u;
+    if(type==0x20000u)return base!=8u&&base!=0x80u&&(base<0x10u||!(initial_protect&0x400u));
+    if(type==0x40000u){
+        uint32_t initial=initial_protect&0xffu;
+        if(initial<0x20u&&base>8u)return 0;
+        if((base==4u||base==0x40u)&&initial!=4u&&initial!=0x40u)return 0;
+    }
     return 1;
+}
+/* VirtualProtect of pages in the flat region. Returns a Win32 error code. */
+static uint32_t win_memory_protect(xxemul_windows *p,uint64_t address,uint64_t size,uint32_t protect,uint32_t *old)
+{
+    uint64_t base=p->emulator->region_address;size_t first,last,i;win_memory_page *pages=p->memory_pages;
+    if(!size||!win_memory_span(p,address,size))return 487u;
+    first=(size_t)((address-base)/4096u);last=(size_t)((address-base+size-1u)/4096u);
+    if(!win_memory_protect_valid(protect,pages[first].type,pages[first].initial_protect))return 87u;
+    for(i=first;i<=last;i++)if(pages[i].state!=0x1000u||pages[i].allocation!=pages[first].allocation)return 487u;
+    if(!old){
+        for(i=first;i<=last;i++)pages[i].protect=win_memory_page_protect(pages[i].type,pages[i].initial_protect,pages[i].copied,protect);
+        win_stack_note_protection(p,pages[first].allocation,base+(uint64_t)(last+1u)*4096u,protect);
+    }else *old=pages[first].protect;
+    return 0u;
 }
 static int win_memory_api(xxemul_windows *p,const char *name,const uint64_t *arg,uint64_t *result,xxemul_status *status)
 {
@@ -101,7 +239,8 @@ static int win_memory_api(xxemul_windows *p,const char *name,const uint64_t *arg
             if(arg[0]<address||arg[1]>capacity||arg[0]-address>capacity-arg[1]){p->last_error=487u;return 1;}
             for(i=first;i<last;i++)if(p->memory_pages[i].allocation!=address||(p->memory_pages[i].state!=0x1000u&&p->memory_pages[i].state!=0x2000u)){p->last_error=487u;return 1;}
             for(i=first;i<last;i++)if(p->memory_pages[i].state==0x2000u){
-                memset(p->emulator->region_data+i*4096u,0,4096u);p->memory_pages[i].state=0x1000u;p->memory_pages[i].protect=protect;
+                memset(p->emulator->region_data+i*4096u,0,4096u);p->memory_pages[i].state=0x1000u;
+                p->memory_pages[i].protect=win_memory_page_protect(0x20000u,p->memory_pages[i].initial_protect,0,protect);
             }
             *result=base+(uint64_t)first*4096u;return 1;
         }
@@ -129,7 +268,7 @@ static int win_memory_api(xxemul_windows *p,const char *name,const uint64_t *arg
                 win_allocation *tail=win_allocation_append(p);
                 if(tail)*tail=(win_allocation){.address=address+rounded,.capacity=old_capacity-rounded,.live=0u,.virtual_memory=2u};
             }
-            for(i=first;i<last;i++){win_memory_page*m=&p->memory_pages[i];m->allocation=address;m->initial_protect=protect;m->state=(flags&0x1000u)?0x1000u:0x2000u;m->protect=(flags&0x1000u)?protect:0u;m->type=0x20000u;}
+            for(i=first;i<last;i++){win_memory_page*m=&p->memory_pages[i];m->allocation=address;m->initial_protect=(uint16_t)protect;m->copied=0u;m->state=(flags&0x1000u)?0x1000u:0x2000u;m->protect=(flags&0x1000u)?protect:0u;m->type=0x20000u;}
             *result=address;return 1;
         }
         entry=win_allocation_append(p);if(!entry){p->last_error=8u;return 1;}
@@ -137,7 +276,7 @@ static int win_memory_api(xxemul_windows *p,const char *name,const uint64_t *arg
         if(flags&0x1000u)memset(p->emulator->region_data+(size_t)(address-base),0,(size_t)rounded);
         entry->address=address;entry->size=arg[1];entry->capacity=rounded;entry->heap_owner=UINT64_MAX;entry->live=1u;entry->virtual_memory=1u;win_heap_index_note(p,p->allocation_count-1u);
         p->heap_cursor=address+rounded;
-        for(i=first;i<last;i++){win_memory_page*m=&p->memory_pages[i];m->allocation=address;m->initial_protect=protect;m->state=(flags&0x1000u)?0x1000u:0x2000u;m->protect=(flags&0x1000u)?protect:0u;m->type=0x20000u;}
+        for(i=first;i<last;i++){win_memory_page*m=&p->memory_pages[i];m->allocation=address;m->initial_protect=(uint16_t)protect;m->copied=0u;m->state=(flags&0x1000u)?0x1000u:0x2000u;m->protect=(flags&0x1000u)?protect:0u;m->type=0x20000u;}
         *result=address;return 1;
     }
     if(win_equal(name,"VirtualFree")){
@@ -164,16 +303,13 @@ static int win_memory_api(xxemul_windows *p,const char *name,const uint64_t *arg
         *result=1u;return 1;
     }
     if(win_equal(name,"VirtualProtect")){
-        size_t first,last,i;uint32_t protect=(uint32_t)arg[2],old;
-        if(!arg[1]||!win_memory_span(p,arg[0],arg[1])){p->last_error=487u;return 1;}
-        first=(size_t)((arg[0]-base)/4096u);last=(size_t)((arg[0]-base+arg[1]-1u)/4096u);
-        if(!win_memory_protect_valid(protect,p->memory_pages[first].type,p->memory_pages[first].initial_protect)){p->last_error=87u;return 1;}
-        for(i=first;i<=last;i++)if(p->memory_pages[i].state!=0x1000u||p->memory_pages[i].allocation!=p->memory_pages[first].allocation){p->last_error=487u;return 1;}
-        if(!arg[3]||!xxemul_windows_memory_access(p,arg[3],4u,1u,0)){p->last_error=998u;return 1;}
-        old=p->memory_pages[first].protect;
-        if(!win_store(p,arg[3],4u,old)){p->last_error=998u;return 1;}
-        for(i=first;i<=last;i++)p->memory_pages[i].protect=protect;
-        win_stack_note_protection(p, p->memory_pages[first].allocation, base + (uint64_t)(last + 1u) * 4096u, protect);
+        uint32_t old=0u,error;
+        /* The result may lie on a changed page, whose first write makes a copy. */
+        if(arg[3])(void)xxemul_windows_memory_access(p,arg[3],4u,1u,0);
+        error=win_memory_protect(p,arg[0],arg[1],(uint32_t)arg[2],&old);
+        if(error){p->last_error=error;return 1;}
+        if(!arg[3]||!xxemul_windows_memory_access(p,arg[3],4u,1u,0)||!win_store(p,arg[3],4u,old)){p->last_error=998u;return 1;}
+        (void)win_memory_protect(p,arg[0],arg[1],(uint32_t)arg[2],NULL);
         *result=1u;return 1;
     }
     if(win_equal(name,"VirtualLock")||win_equal(name,"VirtualUnlock")){
@@ -189,7 +325,8 @@ static int win_memory_api(xxemul_windows *p,const char *name,const uint64_t *arg
         if(!win_memory_span(p,arg[0],1u)||arg[2]<n){p->last_error=87u;return 1;}
         if(!xxemul_windows_memory_access(p,arg[1],n,1u,0)){p->last_error=998u;return 1;}
         index=(size_t)((arg[0]-base)/4096u);m=&p->memory_pages[index];end=index+1u;
-        while(end<p->memory_page_count&&!memcmp(m,&p->memory_pages[end],sizeof(*m)))++end;
+        while(end<p->memory_page_count&&m->allocation==p->memory_pages[end].allocation&&m->protect==p->memory_pages[end].protect&&
+              m->initial_protect==p->memory_pages[end].initial_protect&&m->state==p->memory_pages[end].state&&m->type==p->memory_pages[end].type)++end;
         if(width==8u){win_put64(out,base+(uint64_t)index*4096u);win_put64(out+8,m->allocation);win_put32(out+16,m->initial_protect);win_put64(out+24,(uint64_t)(end-index)*4096u);win_put32(out+32,m->state);win_put32(out+36,m->protect);win_put32(out+40,m->type);}
         else{win_put32(out,(uint32_t)(base+(uint64_t)index*4096u));win_put32(out+4,(uint32_t)m->allocation);win_put32(out+8,m->initial_protect);win_put32(out+12,(uint32_t)((end-index)*4096u));win_put32(out+16,m->state);win_put32(out+20,m->protect);win_put32(out+24,m->type);}
         if(!win_write(p,arg[1],out,n)){*status=XXEMUL_STATUS_ADDRESS_FAULT;return 1;}*result=n;return 1;

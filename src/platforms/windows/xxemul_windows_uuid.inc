@@ -88,7 +88,7 @@ static int win_ole_registered_guid(xxemul_windows *process, uint16_t path[WIN_RE
     if (!length || path[length] || length >= WIN_REG_NAME) return 0;
     memcpy(path + length, suffix, sizeof(suffix));
     xxemul_windows *owner = process->process_tree ? process->process_tree->root : process;
-    win_registry *registry = &(owner->registry_shared ? owner : process)->registry;
+    win_registry *registry = &(win_registry_one(owner) ? owner : process)->registry;
     int key = 0; /* HKEY_CLASSES_ROOT */
     if (win_registry_find_path(registry, path, 0, 0, &key)) return 0;
     for (size_t i = 0u; i < registry->value_count; ++i) {
@@ -199,7 +199,7 @@ static xxemul_status win_ole_progid_from_clsid(xxemul_windows *process, const ui
     for (size_t i = 0u; i <= (size_t)length; ++i) path[i] = (uint8_t)key_text[i];
 
     xxemul_windows *owner = process->process_tree ? process->process_tree->root : process;
-    win_registry *registry = &(owner->registry_shared ? owner : process)->registry;
+    win_registry *registry = &(win_registry_one(owner) ? owner : process)->registry;
     for (int root = 0; root <= 2; ++root) { /* HKCR, HKCU, HKLM */
         const uint16_t *subkey = root == 0 ? path + sizeof("Software\\Classes\\") - 1u : path;
         int key = root;

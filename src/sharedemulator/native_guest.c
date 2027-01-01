@@ -448,6 +448,7 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
     }
 #endif
 #if defined(CX_NATIVE_WINDOWS) && XXEMUL_ENABLE_WINDOWS
+    if (options->windows_dep) (void)xxemul_windows_set_dep(machine->emulator, options->windows_dep);
     status = options->windows_version ? xxemul_windows_set_version(machine->emulator, options->windows_version) : XXEMUL_STATUS_OK;
     if (status != XXEMUL_STATUS_OK) {
         snprintf(error, error_size, options->windows_version >= XXEMUL_WINDOWS_VERSION_XP ? "This Windows version does not run programs for this processor" :
@@ -1018,6 +1019,12 @@ xxemul_status guest_windows_ui_type_text(guest_machine *guest, const char *uuid,
         xxemul_input_event event = {.type = XXEMUL_INPUT_TEXT};
         if (xx_codepage_decode(utf8, bytes + offset, length - offset, &used, &event.codepoint) != XX_CODEPAGE_OK)
             return XXEMUL_STATUS_INVALID_ARGUMENT;
+        if (event.codepoint == '\b') { /* Backspace is a key: it lets a caller replace the text that is there. */
+            event = (xxemul_input_event){.type = XXEMUL_INPUT_KEY, .key = 0x2au, .pressed = 1};
+            const xxemul_status pressed = guest_windows_ui_input(guest, uuid, &event);
+            if (pressed != XXEMUL_STATUS_OK) return pressed;
+            event.pressed = 0;
+        }
         xxemul_status status = guest_windows_ui_input(guest, uuid, &event);
         if (status != XXEMUL_STATUS_OK) return status;
         offset += used;
@@ -1053,6 +1060,17 @@ xxemul_status guest_windows_scratch_enable(guest_machine *guest, const xxemul_wi
 xxemul_status guest_windows_scratch_visit(guest_machine *guest, xxemul_windows_scratch_visitor visitor, void *user)
 {
     return xxemul_windows_scratch_visit(guest->emulator, visitor, user);
+}
+
+xxemul_status guest_windows_scratch_list(guest_machine *guest, const char *guest_directory,
+                                         xxemul_windows_scratch_file_visitor visitor, void *user)
+{
+    return xxemul_windows_scratch_list(guest->emulator, guest_directory, visitor, user);
+}
+
+xxemul_status guest_windows_registry_visit(guest_machine *guest, xxemul_windows_registry_visitor visitor, void *user)
+{
+    return xxemul_windows_registry_visit(guest->emulator, visitor, user);
 }
 
 xxemul_status guest_windows_scratch_validate_host_path(guest_machine *guest, const char *path)

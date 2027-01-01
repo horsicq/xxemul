@@ -33,15 +33,21 @@ void xxemul_windows_apply_pending_images(xxemul *emulator);
 /* Names and values are borrowed for this call; the process owns any stored
  * guest environment data. */
 xxemul_status xxemul_windows_set_environment(xxemul_windows *process, const char *name, const char *value);
+/* Use the emulator's DEP setting for a process that already exists. */
+void xxemul_windows_apply_dep(xxemul_windows *process);
 xxemul_status xxemul_windows_attach_registry_file(xxemul_windows *process, const char *path);
 xxemul_status xxemul_windows_export_registry_file(xxemul_windows *process, const char *guest_directory);
 xxemul_status xxemul_windows_scratch_process_enable(xxemul_windows *process, const xxemul_windows_scratch_config *config);
 xxemul_status xxemul_windows_scratch_process_visit(xxemul_windows *process, xxemul_windows_scratch_visitor visitor, void *user);
+xxemul_status xxemul_windows_scratch_process_list(xxemul_windows *process, const char *guest_directory,
+                                                 xxemul_windows_scratch_file_visitor visitor, void *user);
+xxemul_status xxemul_windows_registry_process_visit(xxemul_windows *process, xxemul_windows_registry_visitor visitor, void *user);
 xxemul_status xxemul_windows_scratch_process_validate_host_path(xxemul_windows *process, const char *path);
 xxemul_status xxemul_windows_scratch_process_require_fresh(xxemul_windows *process, const char *guest_directory);
 xxemul_status xxemul_windows_scratch_process_commit(xxemul_windows *process, const char *destination);
 xxemul_status xxemul_windows_scratch_process_discard(xxemul_windows *process);
 void xxemul_windows_destroy(xxemul_windows *process);
+void xxemul_windows_flush_output(xxemul_windows *process);
 
 /* Call before normal x86/ARM instruction decoding. A nonzero return means
  * the guest PC was a synthetic Windows API thunk and status is authoritative. */
@@ -50,7 +56,10 @@ int xxemul_windows_try_crt_return(xxemul_windows *process, xxemul_status *status
 
 typedef struct xxemul_windows_page {
     uint64_t allocation;
-    uint32_t protect, initial_protect, state, type;
+    uint32_t protect;
+    uint16_t initial_protect;
+    uint16_t copied; /* A write gave the process its own copy of this image or view page. */
+    uint32_t state, type;
 } xxemul_windows_page;
 
 /* Services of the x86 fast path (xxemul_x86_fast.inc). */

@@ -5,14 +5,6 @@ enum {
 };
 #define WIN_CRT_LC_MASK ((1u << WIN_CRT_LC_COUNT) - 2u)
 
-enum {
-    WIN_LOCALE_C = 0,
-    WIN_LOCALE_EN_US = 1,
-    WIN_LOCALE_UTF8 = 2,
-    WIN_LOCALE_DE_DE = 3,
-    WIN_LOCALE_DE_UTF8 = 4
-};
-
 static const char win_crt_locale_en_us[] = "English_United States.1252";
 static const char win_crt_locale_utf8[] = "English_United States.utf8";
 static const char win_crt_locale_de_de[] = "German_Germany.1252";
@@ -151,10 +143,9 @@ static xxemul_status win_crt_setlocale(xxemul_windows *process, const uint64_t *
         if (cats[i]) mask |= (uint8_t)(1u << i);
     }
 
-    if ((mask ^ process->crt_locale_mask) & (1u << WIN_CRT_LC_CTYPE)) {
+    if (cats[WIN_CRT_LC_CTYPE] != process->crt_locale_cats[WIN_CRT_LC_CTYPE]) {
         uint8_t table[257u * 2u] = {0};
-        const int native = !!(mask & (1u << WIN_CRT_LC_CTYPE));
-        for (unsigned index = 0; index <= 255u; ++index) win_put16(table + (index + 1u) * 2u, win_crt_ctype_flags((int)index, native));
+        for (unsigned index = 0; index <= 255u; ++index) win_put16(table + (index + 1u) * 2u, win_crt_ctype_flags((int)index, cats[WIN_CRT_LC_CTYPE]));
         if (!win_write(process, base + WIN_CRT_CTYPE_TABLE_OFFSET, table, sizeof(table))) return XXEMUL_STATUS_ADDRESS_FAULT;
     }
     if (cats[WIN_CRT_LC_NUMERIC] != process->crt_locale_cats[WIN_CRT_LC_NUMERIC] ||

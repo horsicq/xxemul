@@ -11,6 +11,7 @@ typedef char win_registry_native_path;
 struct win_registry_file {
     win_registry_native_path *path;
     char *journal_path;
+    char *host_path; /* as given by the caller; NULL for a file in the journal */
 #if defined(_WIN32)
     HANDLE lock;
 #else
@@ -169,6 +170,7 @@ static void win_registry_file_close(win_registry_file *file)
 #endif
     free(file->path);
     free(file->journal_path);
+    free(file->host_path);
     free(file);
 }
 
@@ -226,6 +228,10 @@ static xxemul_status win_registry_file_open(const char *utf8_path, win_registry 
         if (!file->journal_path) { status = XXEMUL_STATUS_OUT_OF_MEMORY; goto failed; }
         memcpy(file->journal_path, utf8_path, length);
     } else {
+        size_t length = strlen(utf8_path) + 1u;
+        file->host_path = malloc(length);
+        if (!file->host_path) { status = XXEMUL_STATUS_OUT_OF_MEMORY; goto failed; }
+        memcpy(file->host_path, utf8_path, length);
         win_registry_native_path *lock_path = win_registry_file_suffix(file->path, ".lock");
         status = XXEMUL_STATUS_OUT_OF_MEMORY;
         if (!lock_path) goto failed;
@@ -360,9 +366,64 @@ xxemul_status xxemul_windows_export_registry_file(xxemul_windows *process, const
         uint64_t before = win_scratch_footprint(process, host);
         status = win_registry_file_write(target, &process->registry, 0);
         if (status != XXEMUL_STATUS_OK) win_scratch_fail(process, status);
-        else if (!win_scratch_record_change(process, host, XXEMUL_WINDOWS_SCRATCH_WRITE, NULL, before))
+        else if (!win_scratch_record_change(process, host, before ? XXEMUL_WINDOWS_SCRATCH_WRITE : XXEMUL_WINDOWS_SCRATCH_CREATE, NULL, before))
             status = XXEMUL_STATUS_LIMIT_REACHED;
     }
     free(target);
+    return status;
+}
+
+xxemul_status xxemul_windows_registry_process_visit(xxemul_windows *process, xxemul_windows_registry_visitor visitor, void *user)
+{
+    static const char *const roots[WIN_REG_ROOTS] = {
+        "HKEY_CLASSES_ROOT", "HKEY_CURRENT_USER", "HKEY_LOCAL_MACHINE", "HKEY_USERS",
+        "HKEY_PERFORMANCE_DATA", "HKEY_CURRENT_CONFIG", "HKEY_DYN_DATA"
+    };
+    xxemul_windows *owner = process->process_tree ? process->process_tree->root : process;
+    win_registry *registry = &owner->registry;
+    /* The version values appear with the first registry call of a guest.
+     * They are not a change made by it. */
+    win_version_registry(owner, registry);
+    size_t capacity = (size_t)WIN_REG_KEYS * (WIN_REG_NAME + 1u) + 32u;
+    uint16_t *buffer = malloc(capacity * sizeof(*buffer));
+    if (!buffer) return XXEMUL_STATUS_OUT_OF_MEMORY;
+    xxemul_status status = XXEMUL_STATUS_OK;
+    int stop = 0;
+    for (size_t index = 0u; index < registry->key_count && !stop; ++index) {
+        /* Built from the leaf to the root, at the end of the buffer. */
+        size_t at = capacity - 1u, key = index;
+        buffer[at] = 0u;
+        for (size_t depth = 0u; key >= WIN_REG_ROOTS; ++depth) {
+            const uint16_t *name = registry->keys[key].name;
+            size_t length = 0u;
+            while (length < WIN_REG_NAME && name[length]) ++length;
+            if (depth == WIN_REG_KEYS || registry->keys[key].parent >= registry->key_count) {
+                status = XXEMUL_STATUS_IO_ERROR;
+                break;
+            }
+            at -= length;
+            memcpy(buffer + at, name, length * sizeof(*name));
+            buffer[--at] = '\\';
+            key = registry->keys[key].parent;
+        }
+        if (status != XXEMUL_STATUS_OK) break;
+        size_t root_length = strlen(roots[key]);
+        at -= root_length;
+        for (size_t i = 0u; i < root_length; ++i) buffer[at + i] = (uint8_t)roots[key][i];
+        xxemul_windows_registry_entry entry;
+        memset(&entry, 0, sizeof(entry));
+        entry.key = buffer + at;
+        if (index >= WIN_REG_ROOTS) stop = visitor(user, &entry);
+        for (size_t i = 0u; i < registry->value_count && !stop; ++i) {
+            const win_reg_value *value = &registry->values[i];
+            if (value->key != index) continue;
+            entry.name = value->name;
+            entry.type = value->type;
+            entry.data = value->data;
+            entry.size = value->size;
+            stop = visitor(user, &entry);
+        }
+    }
+    free(buffer);
     return status;
 }

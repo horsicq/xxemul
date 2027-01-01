@@ -6,6 +6,7 @@
  * outside the region. Nothing in this file is reachable through region_data. */
 #define WIN_SPARSE_CHUNK UINT64_C(0x10000)
 #define WIN_SPARSE_CHUNK_PAGES 16u
+#define WIN_SPARSE_COPIED 0x8000u /* As xxemul_windows_page.copied. */
 #define WIN_SPARSE_LIMIT32 UINT64_C(0x7ffe0000) /* KUSER_SHARED_DATA and the kernel start here. */
 #define WIN_SPARSE_LIMIT64 UINT64_C(0x7ffffffe0000)
 #define WIN_SPARSE_FIRST32 UINT64_C(0x10000000)
@@ -15,13 +16,14 @@
 struct win_sparse {
     uint64_t base, size;
     uint32_t initial_protect;
-    uint16_t *pages; /* PAGE_* protection of a committed page, 0 when only reserved. */
+    uint16_t *pages; /* PAGE_* protection of a committed page, 0 when only reserved; WIN_SPARSE_COPIED. */
     uint8_t **chunks;
     uint8_t *flat; /* Contiguous backing of a mapped DLL; the chunks point into it. */
     size_t first_page; /* Large stacks allocate metadata for their upper pages as needed. */
 };
 static int win_stack_guard(xxemul_windows *p, win_sparse *s, uint64_t allocation, uint64_t page);
 static void win_stack_note_protection(xxemul_windows *p, uint64_t allocation, uint64_t end, uint32_t protect);
+static uint32_t win_memory_page_protect(uint32_t type, uint32_t initial_protect, int copied, uint32_t protect);
 static void win_stack_forget(xxemul_windows *p, uint64_t base);
 
 static int win_sparse_ensure(win_sparse *s, size_t first)
@@ -61,7 +63,7 @@ static uint16_t *win_sparse_page(win_sparse *s, size_t index)
 static uint16_t win_sparse_protection(win_sparse *s, size_t index)
 {
     uint16_t *page = win_sparse_page(s, index);
-    return page ? *page : 0u;
+    return page ? (uint16_t)(*page & ~WIN_SPARSE_COPIED) : 0u;
 }
 static win_sparse *win_sparse_find(xxemul_windows *p, uint64_t address)
 {
@@ -229,9 +231,11 @@ static int win_sparse_access(xxemul_windows *p, uint64_t address, uint64_t size,
                 p->emulator->windows_exception_code = 0x80000001u;
             }
         } else {
-            if (access == 1u) allowed = base == 4u || base == 0x40u;
-            else if (access == 8u) allowed = base == 0x20u || base == 0x40u || (!p->memory_dep && (base == 2u || base == 4u));
-            else allowed = base == 2u || base == 4u || base == 0x20u || base == 0x40u;
+            if (access == 1u && (base == 8u || base == 0x80u)) {
+                base >>= 1u;
+                *protect = (uint16_t)((*protect & ~0xffu) | base | WIN_SPARSE_COPIED);
+            }
+            allowed = (base & (access == 1u ? 0x44u : access == 8u && p->memory_dep ? 0xf0u : 0xfeu)) != 0u;
             if (allowed) {
                 if (last - page < 4096u) return 1;
                 continue;
@@ -324,7 +328,8 @@ static int win_sparse_api(xxemul_windows *p, win_sparse *s, const char *name, co
             p->last_error = 8u;
             return 1;
         }
-        for (i = first; i < last; ++i) *win_sparse_page(s, i) = (uint16_t)protect;
+        for (i = first; i < last; ++i)
+            *win_sparse_page(s, i) = (uint16_t)win_memory_page_protect(0x20000u, s->initial_protect, 0, protect);
         *result = s->base + (uint64_t)first * 4096u;
         return 1;
     }
@@ -356,12 +361,17 @@ static int win_sparse_api(xxemul_windows *p, win_sparse *s, const char *name, co
                 return 1;
             }
         }
+        if (arg[3]) (void)xxemul_windows_memory_access(p, arg[3], 4u, 1u, 0);
         old = win_sparse_protection(s, first);
         if (!arg[3] || !xxemul_windows_memory_access(p, arg[3], 4u, 1u, 0) || !win_store(p, arg[3], 4u, old)) {
             p->last_error = 998u;
             return 1;
         }
-        for (i = first; i < last; ++i) *win_sparse_page(s, i) = (uint16_t)arg[2];
+        for (i = first; i < last; ++i) {
+            uint16_t *page = win_sparse_page(s, i);
+            uint16_t copied = *page & WIN_SPARSE_COPIED;
+            *page = (uint16_t)(win_memory_page_protect(s->flat ? 0x1000000u : 0x20000u, s->initial_protect, copied != 0u, (uint32_t)arg[2]) | copied);
+        }
         win_stack_note_protection(p, s->base, s->base + (uint64_t)last * 4096u, (uint32_t)arg[2]);
         *result = 1u;
         return 1;
@@ -381,23 +391,31 @@ static int win_sparse_api(xxemul_windows *p, win_sparse *s, const char *name, co
         uint32_t n = wide ? 48u : 28u, protect = win_sparse_protection(s, first), state = protect ? 0x1000u : 0x2000u;
         uint64_t address = s->base + (uint64_t)first * 4096u, length;
         uint32_t type = s->flat ? 0x1000000u : 0x20000u;
+        uint64_t allocation = s->base;
+        uint32_t initial = s->initial_protect;
         uint8_t out[48] = {0};
+        if (s->flat && !protect) { /* The mapping is rounded up; the rest does not belong to the DLL. */
+            state = 0x10000u;
+            protect = 1u;
+            type = initial = 0u;
+            allocation = 0u;
+        }
         if (arg[2] < n) {
             p->last_error = 24u; /* ERROR_BAD_LENGTH */
             return 1;
         }
         i = first < s->first_page ? s->first_page : first + 1u;
-        for (; i < (size_t)(s->size / 4096u) && win_sparse_protection(s, i) == protect; ++i) {}
+        for (; i < (size_t)(s->size / 4096u) && win_sparse_protection(s, i) == win_sparse_protection(s, first); ++i) {}
         length = (uint64_t)(i - first) * 4096u;
         if (!xxemul_windows_memory_access(p, arg[1], n, 1u, 0)) {
             p->last_error = 998u;
             return 1;
         }
         if (wide) {
-            win_put64(out, address); win_put64(out + 8, s->base); win_put32(out + 16, s->initial_protect); win_put64(out + 24, length);
+            win_put64(out, address); win_put64(out + 8, allocation); win_put32(out + 16, initial); win_put64(out + 24, length);
             win_put32(out + 32, state); win_put32(out + 36, protect); win_put32(out + 40, type);
         } else {
-            win_put32(out, (uint32_t)address); win_put32(out + 4, (uint32_t)s->base); win_put32(out + 8, s->initial_protect);
+            win_put32(out, (uint32_t)address); win_put32(out + 4, (uint32_t)allocation); win_put32(out + 8, initial);
             win_put32(out + 12, (uint32_t)length); win_put32(out + 16, state); win_put32(out + 20, protect); win_put32(out + 24, type);
         }
         if (!win_write(p, arg[1], out, n)) *status = XXEMUL_STATUS_ADDRESS_FAULT;

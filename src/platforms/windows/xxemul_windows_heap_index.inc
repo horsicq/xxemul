@@ -2,6 +2,9 @@
  * is rebuilt from them whenever "valid" is zero. It holds the live records by
  * address, the reusable blocks by (capacity, record number), by start and by
  * end, and the numbers of neutral records. */
+#define WIN_HEAP_LARGE_BLOCK 0x7f000u
+#define WIN_HEAP_SMALL_OUTSIDE 4096u /* Each takes 64 KiB of addresses. */
+
 typedef struct win_heap_map_entry {
     uint64_t key; /* zero marks an unused entry */
     size_t value;
@@ -268,6 +271,19 @@ static void win_allocation_release(xxemul_windows *process, win_allocation *entr
     size_t index;
     if (!entry->live) return;
     entry->live = 0u;
+    if (entry->outside) { /* Gives its address range back; the record becomes neutral. */
+        win_sparse *range = win_sparse_find(process, entry->address);
+        if (range) win_sparse_release(process, range);
+        if (heap && heap->valid) {
+            if (win_heap_map_get(&heap->live, entry->address, &index) && win_allocation_at(process, index) == entry) {
+                win_heap_map_remove(&heap->live, entry->address);
+                if (!win_heap_neutral_push(heap, index)) heap->valid = 0;
+            } else heap->valid = 0;
+        }
+        entry->address = entry->size = entry->capacity = entry->heap_owner = 0u;
+        entry->outside = 0u;
+        return;
+    }
     if (!heap || !heap->valid) return;
     if (!win_heap_map_get(&heap->live, entry->address, &index) || win_allocation_at(process, index) != entry) {
         heap->valid = 0;
@@ -359,6 +375,30 @@ static uint64_t win_heap_alloc(xxemul_windows *process, uint64_t size)
     process->heap_cursor += rounded;
     if (!win_heap_map_put(&heap->live, entry->address, slot)) heap->valid = 0;
     return entry->address;
+}
+
+/* Memory that the program itself asks for. Windows takes large heap blocks from
+ * VirtualAlloc. Here that is the way out when the flat region has no room for a
+ * block: it then lives outside region_data and starts zeroed. */
+static uint64_t win_program_heap_alloc(xxemul_windows *process, uint64_t size)
+{
+    if (!size) size = 1u;
+    const uint64_t address = win_heap_alloc(process, size);
+    if (address || size > UINT64_MAX - 4095u || !win_heap_index_sync(process)) return address;
+    if (size < WIN_HEAP_LARGE_BLOCK && process->sparse_count >= WIN_HEAP_SMALL_OUTSIDE) return 0u;
+    win_allocation *entry = win_allocation_append(process);
+    if (!entry) return 0u;
+    const uint32_t error = process->last_error;
+    const uint64_t base = win_sparse_reserve(process, 0u, size, 4u, 1);
+    process->last_error = error;
+    if (!base) {
+        win_heap_index_drop(process); /* The empty record is neutral. */
+        return 0u;
+    }
+    *entry = (win_allocation){.address = base, .size = size, .capacity = (size + 4095u) & ~UINT64_C(4095),
+                              .heap_owner = 0x400u, .live = 1u, .outside = 1u};
+    win_heap_index_note(process, process->allocation_count - 1u);
+    return base;
 }
 
 static win_allocation *win_find_allocation(xxemul_windows *process, uint64_t address)

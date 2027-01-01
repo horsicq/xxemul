@@ -119,7 +119,7 @@ static xxemul_status win_attributes_call(xxemul_windows *process, const char *na
         process->last_error = 87u;
         return XXEMUL_STATUS_OK;
     }
-    win_path_read read = win_guest_path_text(process, arg[0], guest, sizeof(guest), win_suffix(name, "W"));
+    win_path_read read = win_guest_file_text(process, arg[0], guest, sizeof(guest), win_suffix(name, "W"));
     uint32_t error = read == WIN_PATH_OK ? win_query_file_attributes(process, guest, data, extended) : read == WIN_PATH_INVALID_TEXT ? 2u : win_path_error(read, 3u);
     if (error) process->last_error = error;
     else if (!extended) *result = win_le32(data);

@@ -496,6 +496,14 @@ if(XXEMUL_BUILD_TESTS AND BUILD_TESTING AND _xxemul_has_tests)
                     --test "$<TARGET_FILE:xxemul_windows_tls_exceptions_tests>"
                     --work "${CMAKE_CURRENT_BINARY_DIR}/windows-tls-exceptions")
             set_tests_properties(xxemul_windows_tls_exceptions PROPERTIES TIMEOUT 30)
+            add_executable(xxemul_packed_loader_tests tests/test_packed_loader.c)
+            target_compile_features(xxemul_packed_loader_tests PRIVATE c_std_11)
+            target_link_libraries(xxemul_packed_loader_tests PRIVATE xxemul::xxemul)
+            add_test(NAME xxemul_packed_loader
+                COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/owned_pe_packer_loader.py"
+                    --test "$<TARGET_FILE:xxemul_packed_loader_tests>"
+                    --work "${CMAKE_CURRENT_BINARY_DIR}/packed-loader-fixtures")
+            set_tests_properties(xxemul_packed_loader PROPERTIES TIMEOUT 60)
         endif()
         add_executable(xxemul_x86_rare_fast_path_tests tests/test_x86_rare_fast_path.c)
         target_compile_features(xxemul_x86_rare_fast_path_tests PRIVATE c_std_11)

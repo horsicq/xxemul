@@ -58,6 +58,8 @@ extern "C" {
 #define guest_windows_export_registry GUEST_SYM(_windows_export_registry)
 #define guest_windows_scratch_enable GUEST_SYM(_windows_scratch_enable)
 #define guest_windows_scratch_visit GUEST_SYM(_windows_scratch_visit)
+#define guest_windows_scratch_list GUEST_SYM(_windows_scratch_list)
+#define guest_windows_registry_visit GUEST_SYM(_windows_registry_visit)
 #define guest_windows_scratch_validate_host_path GUEST_SYM(_windows_scratch_validate_host_path)
 #define guest_windows_scratch_require_fresh GUEST_SYM(_windows_scratch_require_fresh)
 #define guest_windows_scratch_commit GUEST_SYM(_windows_scratch_commit)
@@ -120,6 +122,7 @@ typedef struct guest_options {
     uint64_t managed_limit; /* CIL instructions of a .NET program; 0 = library default */
     xxemul_windows_version windows_version;
     int windows_version_set; /* chosen on the command line, the default too */
+    xxemul_windows_dep windows_dep;
     xxemul_windows_analysis_profile windows_analysis;
     int windows_analysis_configured;
 #endif
@@ -337,6 +340,9 @@ xxemul_status guest_windows_ui_set_check_state(guest_machine *guest, const char 
 xxemul_status guest_windows_export_registry(guest_machine *guest, const char *guest_directory);
 xxemul_status guest_windows_scratch_enable(guest_machine *guest, const xxemul_windows_scratch_config *config);
 xxemul_status guest_windows_scratch_visit(guest_machine *guest, xxemul_windows_scratch_visitor visitor, void *user);
+xxemul_status guest_windows_scratch_list(guest_machine *guest, const char *guest_directory,
+                                         xxemul_windows_scratch_file_visitor visitor, void *user);
+xxemul_status guest_windows_registry_visit(guest_machine *guest, xxemul_windows_registry_visitor visitor, void *user);
 xxemul_status guest_windows_scratch_validate_host_path(guest_machine *guest, const char *path);
 xxemul_status guest_windows_scratch_require_fresh(guest_machine *guest, const char *guest_directory);
 xxemul_status guest_windows_scratch_commit(guest_machine *guest, const char *destination);

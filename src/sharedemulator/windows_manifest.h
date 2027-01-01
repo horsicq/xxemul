@@ -14,6 +14,8 @@ typedef struct cxe_manifest_string_list {
     size_t count;
 } cxe_manifest_string_list;
 
+typedef struct cxe_manifest_registry cxe_manifest_registry;
+
 typedef struct cxe_windows_manifest {
     int enabled, prepared, selected;
     int debugger, checkpoint;
@@ -24,6 +26,7 @@ typedef struct cxe_windows_manifest {
     char script_version[128];
     cxe_manifest_string_list required;
     cxe_manifest_string_list components;
+    cxe_manifest_registry *registry; /* as it was before the guest ran */
 } cxe_windows_manifest;
 
 void cxe_windows_manifest_clear(cxe_windows_manifest *manifest);
