@@ -1,6 +1,7 @@
 /* The guest scheduler owns pools and their workers. Queueing a callback never
  * runs guest code synchronously on the submitting thread. */
 enum { WIN_TP_IDLE = WIN_WINDOWS_ONCE_WAIT + 1u, WIN_TP_CALLBACK_WAIT };
+enum { WIN_MULTIMEDIA_CALLBACK = 1, WIN_MULTIMEDIA_EVENT = 2, WIN_MULTIMEDIA_SYNCHRONOUS = 4 };
 typedef enum win_tp_kind { WIN_TP_WORK, WIN_TP_TIMER, WIN_TP_WAIT, WIN_TP_SIMPLE, WIN_TP_QUEUE } win_tp_kind;
 
 struct win_tp_pool {
@@ -28,6 +29,7 @@ struct win_tp_object {
     size_t pending, running, in_flight, waiters;
     uint32_t period;
     uint8_t armed, closed, priority, flags, timer_set, legacy;
+    uint8_t multimedia; /* timeSetEvent: WIN_MULTIMEDIA_* */
 };
 
 struct win_tp_job {
@@ -240,7 +242,11 @@ static xxemul_status win_threadpool_schedule(xxemul_windows *process, uint64_t *
         win_handle *handle = object->wait_handle ? win_handle_at(process, object->wait_handle) : NULL;
         const int signaled = handle && win_sync_ready(process, handle, 0u);
         if (signaled || object->deadline <= process->scheduler_tick) {
-            if (!win_tp_enqueue(process, object, object->kind == WIN_TP_TIMER || signaled ? 0u : 0x102u))
+            if (object->multimedia & WIN_MULTIMEDIA_EVENT) {
+                win_handle *event = win_handle_at(process, object->context);
+                if (event && event->kind == WIN_HANDLE_EVENT) event->signaled = 1u;
+                object->closed = !object->period;
+            } else if (!win_tp_enqueue(process, object, object->kind == WIN_TP_TIMER || signaled ? 0u : 0x102u))
                 return XXEMUL_STATUS_OUT_OF_MEMORY;
             if (signaled) (void)win_sync_consume(handle, 0u);
             if (object->period) object->deadline = win_tp_add_delay(process->scheduler_tick, object->period);
@@ -316,7 +322,7 @@ static void win_tp_finish_job(xxemul_windows *process, win_thread_context *threa
         }
     }
     --job->object->pool->working;
-    if (job->object->kind == WIN_TP_SIMPLE) {
+    if (job->object->kind == WIN_TP_SIMPLE || (job->object->multimedia && !job->object->period)) {
         job->object->closed = 1u;
         job->object->group = NULL;
     }
@@ -353,13 +359,16 @@ static xxemul_status win_tp_invoke(xxemul_windows *process, uint64_t sp, uint64_
         return win_arm_invoke(process, sp & ~(uint64_t)(width * 2u - 1u), target, trap, args, count);
     /* A Win64 callee needs its four home slots and arrives eight bytes off the
      * 16-byte boundary. Keep x86 arguments in the ordinary stdcall frame. */
-    const uint64_t frame = width == 8u ? 40u : (uint64_t)(count + 1u) * width;
+    const uint64_t frame = width == 8u ? (count > 4u ? 56u : 40u) : (uint64_t)(count + 1u) * width;
     sp &= ~(uint64_t)(width == 8u ? 15u : 3u);
     if (sp < frame || !win_store(process, sp - frame, width, process->runtime_base + trap)) return XXEMUL_STATUS_ADDRESS_FAULT;
     sp -= frame;
     if (width == 8u) {
         static const unsigned registers[] = {XXEMUL_X86_RCX, XXEMUL_X86_RDX, XXEMUL_X86_R8, XXEMUL_X86_R9};
-        for (unsigned i = 0u; i < count; ++i) emulator->x86.gpr[registers[i]] = args[i];
+        for (unsigned i = 0u; i < count; ++i) {
+            if (i < 4u) emulator->x86.gpr[registers[i]] = args[i];
+            else if (!win_store(process, sp + (uint64_t)(i + 1u) * width, width, args[i])) return XXEMUL_STATUS_ADDRESS_FAULT;
+        }
     } else {
         for (unsigned i = 0u; i < count; ++i)
             if (!win_store(process, sp + (uint64_t)(i + 1u) * width, width, args[i])) return XXEMUL_STATUS_ADDRESS_FAULT;
@@ -428,6 +437,12 @@ static xxemul_status win_tp_dispatch_job(xxemul_windows *process, win_thread_con
     const uint64_t args[] = {job->id, object->context, object->id, job->wait_status};
     const unsigned count = object->kind == WIN_TP_SIMPLE ? 2u : object->kind == WIN_TP_WAIT ? 4u : 3u;
     const uint64_t anchor = thread->stack_base - 64u;
+    if (object->multimedia) {
+        /* TimeProc(timer, 0, user, 0, 0); the last argument is reserved and left out on ARM, where it is on the stack. */
+        const uint64_t timer[] = {object->id, 0u, object->context, 0u, 0u};
+        return win_tp_invoke(process, anchor, object->callback, WIN_TP_CALLBACK_RETURN_OFFSET, timer,
+                             process->emulator->arch == XXEMUL_ARCH_ARM ? 4u : 5u);
+    }
     if (object->legacy) {
         const uint64_t legacy[] = {object->context, 1u}; /* TimerOrWaitFired */
         return win_tp_invoke(process, anchor, object->callback, WIN_TP_CALLBACK_RETURN_OFFSET, legacy,
@@ -725,7 +740,8 @@ static int win_threadpool_api(xxemul_windows *process, const win_api *api, const
     const win_tp_export *entry = win_tp_export_of(api->name);
     if (!entry || entry->op == WIN_TP_IO_UNSUPPORTED ||
         !(win_equal(api->module, "kernel32.dll") || win_equal(api->module, "kernelbase.dll") ||
-                    win_prefix(api->module, "api-ms-win-core-threadpool-"))) return 0;
+                    win_prefix(api->module, "api-ms-win-core-threadpool-") ||
+          (win_equal(api->module, "winmm.dll") && (entry->op == WIN_TP_MULTIMEDIA_SET || entry->op == WIN_TP_MULTIMEDIA_KILL)))) return 0;
     xxemul *emulator = process->emulator;
     win_thread_context *thread = &process->threads[process->thread_current];
     const uint64_t ip = win_seh_ip(process);
@@ -733,7 +749,12 @@ static int win_threadpool_api(xxemul_windows *process, const win_api *api, const
     uint64_t result = 0u;
     uint32_t error;
     const win_tp_operation op = entry->op;
+    if (op == WIN_TP_MULTIMEDIA_SET && ((uint32_t)args[4] & ~UINT32_C(0x111))) { /* TIME_CALLBACK_EVENT_PULSE */
+        *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        return 1;
+    }
     if (!win_threadpool_state(process)) error = 8u;
+    else if (op == WIN_TP_MULTIMEDIA_SET || op == WIN_TP_MULTIMEDIA_KILL) error = win_multimedia_timer(process, op, args, &result);
     else if (op >= WIN_TP_LEGACY_WORK) error = win_timer_queue_call(process, op, args, &result);
     else if (op <= WIN_TP_MAXIMUM) error = win_tp_pool_call(process, op, args, &result);
     else if (op <= WIN_TP_CLOSE_MEMBERS) error = win_tp_group_call(process, op, args, &result);

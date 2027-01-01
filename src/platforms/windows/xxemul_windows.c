@@ -47,6 +47,7 @@
 #include <errno.h>
 #include <fenv.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <locale.h>
 #if defined(__APPLE__)
@@ -1077,6 +1078,8 @@ typedef struct win_syncstream_mutex {
 enum { WIN_COPY_DEPTH = 4u, WIN_FILE_RANGES = 256u };
 typedef struct win_copy_request {
     uint64_t sp, return_ip, source, destination, callback, parameter, cancel, size, done;
+    uint32_t error;
+    uint8_t message; /* the last message of CopyFile2, 0 for CopyFileEx */
 } win_copy_request;
 
 typedef struct win_file_range {
@@ -1100,7 +1103,7 @@ typedef struct win_thread_context {
     uint64_t fls_values[WIN_FLS_SLOTS];
     uint16_t fiber;
     uint64_t crt_exception_signals[3];
-    uint64_t invalid_parameter_handler, strtok_next;
+    uint64_t invalid_parameter_handler, strtok_next, wcstok_next;
     uint8_t crt_own_locale; /* _configthreadlocale */
     uint8_t crt_locale_cats[6]; /* of a thread with its own locale that does not run now */
     uint64_t terminate_handler, se_translator;
@@ -2511,6 +2514,16 @@ static const char *const win_extra_export_names[] = {
     "NtQueryWnfStateData",
     "NtUpdateWnfStateData",
     "RtlNtStatusToDosErrorNoTeb",
+    "RtlUnicodeToOemN",
+    "RtlIsTextUnicode",
+    "RtlVerifyVersionInfo",
+    "VerSetConditionMask",
+    "RtlSetLastWin32ErrorAndNtStatusFromNtStatus",
+    "RtlUnicodeToMultiByteN",
+    "RtlOemToUnicodeN",
+    "RtlMultiByteToUnicodeN",
+    "RtlUnicodeToMultiByteSize",
+    "RtlMultiByteToUnicodeSize",
     "RtlDosPathNameToNtPathName_U",
     "RtlDosPathNameToNtPathName_U_WithStatus",
     "RtlDosPathNameToRelativeNtPathName_U",
@@ -2884,6 +2897,10 @@ static const char *const win_extra_export_names[] = {
     "GetFileInformationByHandle",
     "GetFileInformationByHandleEx",
     "GetFileVersionInfoA",
+    "GetFileVersionInfoExA",
+    "GetFileVersionInfoExW",
+    "GetFileVersionInfoSizeExA",
+    "GetFileVersionInfoSizeExW",
     "GetFileVersionInfoSizeA",
     "GetFileVersionInfoSizeW",
     "GetFileVersionInfoW",
@@ -2970,6 +2987,10 @@ static const char *const win_extra_export_names[] = {
     "TlsFree",
     "VariantChangeTypeEx",
     "CompareStringOrdinal",
+    "FindStringOrdinal",
+    "StrTrimA",
+    "StrTrimW",
+    "wcstok",
     "IsApiSetImplemented",
     "ApiSetQueryApiSetPresence",
     "VarBstrFromBool",
@@ -3126,6 +3147,7 @@ static const char *const win_extra_export_names[] = {
     "ftell",
     "fwrite",
     "getc",
+    "_wgetenv",
     "getenv",
     "gmtime",
     "isalpha",
@@ -3164,6 +3186,7 @@ static const char *const win_extra_export_names[] = {
     "_realloc_crt",
     "remove",
     "rewind",
+    "_wsetlocale",
     "setlocale",
     "setvbuf",
     "srand",
@@ -3367,6 +3390,7 @@ static const char *const win_crt_names[] = {"_mbscmp",
                                             "fwrite",
                                             "getc",
                                             "getchar",
+                                            "_wgetenv",
                                             "getenv",
                                             "islower",
                                             "isspace",
@@ -3398,6 +3422,7 @@ static const char *const win_crt_names[] = {"_mbscmp",
                                             "realloc",
     "_realloc_crt",
                                             "rename",
+                                            "_wsetlocale",
                                             "setlocale",
                                             "signal",
                                             "srand",
@@ -3848,7 +3873,10 @@ static uint8_t win_argument_count(const char *name)
         win_equal(name, "PathFileExistsA") || win_equal(name, "PathFileExistsW") ||
         win_equal(name, "StrToIntA") || win_equal(name, "StrToIntW")) return 1u;
     if (win_equal(name, "PathCanonicalizeA") || win_equal(name, "PathCanonicalizeW") ||
-        win_equal(name, "StrStrIA") || win_equal(name, "StrStrIW") || win_equal(name, "StrCmpLogicalW")) return 2u;
+        win_equal(name, "StrStrIA") || win_equal(name, "StrStrIW") || win_equal(name, "StrCmpLogicalW") ||
+        win_equal(name, "StrTrimA") || win_equal(name, "StrTrimW") || win_equal(name, "StrStrA") || win_equal(name, "StrStrW") ||
+        win_equal(name, "StrPBrkA") || win_equal(name, "StrPBrkW") || win_equal(name, "StrChrA") || win_equal(name, "StrChrW") ||
+        win_equal(name, "StrRChrA") || win_equal(name, "StrRChrW")) return win_prefix(name, "StrRChr") ? 3u : 2u;
     if (win_equal(name, "PathCombineA") || win_equal(name, "PathCombineW") ||
         win_equal(name, "StrFormatByteSizeA") || win_equal(name, "StrFormatByteSizeW") || win_equal(name, "StrFormatByteSize64A") ||
         win_equal(name, "SHCreateDirectoryExA") || win_equal(name, "SHCreateDirectoryExW")) return 3u;
@@ -3925,6 +3953,7 @@ static uint8_t win_argument_count(const char *name)
     if (win_equal(name, "acmStreamOpen")) return 8u;
     if (win_equal(name, "mixerOpen")) return 5u;
     if (win_equal(name, "timeBeginPeriod") || win_equal(name, "timeEndPeriod")) return 1u;
+    if (win_equal(name, "timeGetDevCaps")) return 2u;
     if (win_equal(name, "_isctype") || win_equal(name, "_putw") || win_equal(name, "sscanf") ||
         win_equal(name, "swscanf") || win_equal(name, "sscanf_s") || win_equal(name, "swscanf_s")) return 2u;
     if (win_equal(name, "_snscanf") || win_equal(name, "_snscanf_s")) return 3u;
@@ -4066,7 +4095,8 @@ static uint8_t win_argument_count(const char *name)
     if (win_equal(name, "DestroyIcon")) return 1u;
     if (win_equal(name, "MonitorFromWindow") || win_equal(name, "MonitorFromRect") ||
         win_equal(name, "GetMonitorInfoA") || win_equal(name, "GetMonitorInfoW")) return 2u;
-    if (win_equal(name, "VerSetConditionMask") || win_equal(name, "VerifyVersionInfoA") || win_equal(name, "VerifyVersionInfoW")) return 3u;
+    if (win_equal(name, "VerSetConditionMask") || win_equal(name, "VerifyVersionInfoA") || win_equal(name, "VerifyVersionInfoW") ||
+        win_equal(name, "RtlVerifyVersionInfo")) return 3u;
     if (win_equal(name, "GlobalAddAtomW")) return 1u;
     if (win_equal(name, "LoadCursorW")) return 2u;
     if (win_equal(name, "VirtualQueryEx")) return 4u;
@@ -4185,6 +4215,8 @@ static uint8_t win_argument_count(const char *name)
     if (win_equal(name, "AdjustWindowRectExForDpi") || win_equal(name, "SystemParametersInfoForDpi")) return 5u;
     if (win_equal(name, "VarBstrFromBool")) return 4u;
     if (win_equal(name, "CompareStringOrdinal")) return 5u;
+    if (win_equal(name, "FindStringOrdinal")) return 6u;
+    if (win_equal(name, "wcstok")) return 3u; /* two in msvcrt.dll */
     if (win_equal(name, "IsOS")) return 1u;
     if (win_equal(name, "IsUserAnAdmin")) return 0u;
     if (win_equal(name, "SysAllocString") || win_equal(name, "SysStringByteLen") || win_equal(name, "SysStringLen")) return 1u;
@@ -4209,7 +4241,8 @@ static uint8_t win_argument_count(const char *name)
     if (win_equal(name, "CreateMutexExA") || win_equal(name, "CreateMutexExW") || win_equal(name, "CreateEventExA")) return 4u;
     if (win_equal(name, "CreateSemaphoreExA")) return 6u;
     if (win_equal(name, "OpenSemaphoreA") || win_equal(name, "OpenSemaphoreW") || win_equal(name, "LogStagedFeatureUsage") ||
-        win_equal(name, "IsTextUnicode")) return 3u;
+        win_equal(name, "IsTextUnicode") || win_equal(name, "RtlIsTextUnicode") || win_equal(name, "CopyFile2")) return 3u;
+    if (win_equal(name, "RtlSetLastWin32ErrorAndNtStatusFromNtStatus")) return 1u;
     if (win_prefix(name, "MoveFileWithProgress")) return 5u;
     if (win_equal(name, "InitializeProcThreadAttributeList") || win_equal(name, "NtOpenThreadToken") ||
         win_equal(name, "RtlRegisterFeatureConfigurationChangeNotification")) return 4u;
@@ -4272,7 +4305,9 @@ static uint8_t win_argument_count(const char *name)
     if (win_equal(name, "FindFirstFileA") || win_equal(name, "FindFirstFileW") || win_equal(name, "FindNextFileA") || win_equal(name, "FindNextFileW")) return 2u;
     if (win_equal(name, "SetupOpenInfFileW")) return 4u;
     if (win_equal(name, "SetupOpenAppendInfFileW")) return 3u;
-    if (win_equal(name, "GetFileAttributesExA") || win_equal(name, "GetFileAttributesExW")) return 3u;
+    if (win_equal(name, "GetFileAttributesExA") || win_equal(name, "GetFileAttributesExW") ||
+        win_prefix(name, "GetFileVersionInfoSizeEx")) return 3u;
+    if (win_prefix(name, "GetFileVersionInfoEx")) return 5u;
     if (win_equal(name, "SetFileInformationByHandle") || win_equal(name, "GetFileInformationByHandleEx")) return 4u;
     if (win_equal(name, "SearchPathA") || win_equal(name, "SearchPathW")) return 6u;
     if (win_equal(name, "FindFirstFileExA") || win_equal(name, "FindFirstFileExW")) return 6u;
@@ -4344,6 +4379,9 @@ static uint8_t win_argument_count(const char *name)
     if (win_equal(name, "printf")) return 1u;
     if (win_equal(name, "NtClose") || win_equal(name, "ZwClose")) return 1u;
     if (win_prefix(name, "RtlDosPathNameTo")) return 4u;
+    if (win_equal(name, "RtlUnicodeToOemN") || win_equal(name, "RtlUnicodeToMultiByteN") || win_equal(name, "RtlOemToUnicodeN") ||
+        win_equal(name, "RtlMultiByteToUnicodeN")) return 5u;
+    if (win_equal(name, "RtlUnicodeToMultiByteSize") || win_equal(name, "RtlMultiByteToUnicodeSize")) return 3u;
     if (win_equal(name, "NtQueryWnfStateData")) return 6u;
     if (win_equal(name, "NtUpdateWnfStateData")) return 7u;
     if (win_equal(name, "RtlUnregisterFeatureConfigurationChangeNotification") || win_equal(name, "RtlNtStatusToDosErrorNoTeb")) return 1u;
@@ -4482,7 +4520,7 @@ static uint8_t win_argument_count(const char *name)
         win_equal(name, "SetConsoleTextAttribute") || win_equal(name, "GetHandleInformation") || win_equal(name, "SetProcessAffinityMask") ||
         win_equal(name, "SetThreadAffinityMask") ||
         win_equal(name, "SetThreadPriority") || win_equal(name, "GetThreadContext") || win_equal(name, "SetThreadContext") || win_equal(name, "IsDBCSLeadByteEx") ||
-        win_equal(name, "_initterm") || win_equal(name, "_initterm_e") || win_equal(name, "setlocale") || win_equal(name, "calloc") || win_equal(name, "realloc") ||
+        win_equal(name, "_initterm") || win_equal(name, "_initterm_e") || win_equal(name, "setlocale") || win_equal(name, "_wsetlocale") || win_equal(name, "calloc") || win_equal(name, "realloc") ||
         win_equal(name, "strchr") || win_equal(name, "strrchr") || win_equal(name, "strstr") || win_equal(name, "strcspn") || win_equal(name, "strcmp") ||
         win_equal(name, "_stricmp") || win_equal(name, "strcpy") || win_equal(name, "_stati64") || win_equal(name, "_stat64") || win_equal(name, "_fstati64") ||
         win_equal(name, "_wstati64") || win_equal(name, "_wstat64") || win_equal(name, "fgetpos") || win_equal(name, "fsetpos") ||
@@ -4535,7 +4573,7 @@ static uint8_t win_argument_count(const char *name)
         win_equal(name, "_localtime64") || win_equal(name, "_gmtime64") ||
         win_equal(name, "_get_osfhandle") || win_equal(name, "_isatty") || win_equal(name, "_fileno") || win_equal(name, "_close") || win_equal(name, "_unlink") ||
         win_equal(name, "fflush") || win_equal(name, "ftell") || win_equal(name, "_ftelli64") || win_equal(name, "feof") || win_equal(name, "clearerr") ||
-        win_equal(name, "ferror") || win_equal(name, "getenv") || win_equal(name, "tolower") || win_equal(name, "islower") || win_equal(name, "isspace") ||
+        win_equal(name, "ferror") || win_equal(name, "getenv") || win_equal(name, "_wgetenv") || win_equal(name, "tolower") || win_equal(name, "islower") || win_equal(name, "isspace") ||
         win_equal(name, "isupper") || win_equal(name, "isxdigit") || win_equal(name, "LocalFree") || win_equal(name, "GlobalFree") || win_equal(name, "GlobalLock") || win_equal(name, "GlobalSize") ||
         win_equal(name, "GlobalUnlock") || win_equal(name, "GlobalHandle") || win_equal(name, "TlsFree") || win_equal(name, "IsProcessorFeaturePresent") ||
         win_equal(name, "CharUpperW") || win_equal(name, "GetFileAttributesA") || win_equal(name, "GetFileAttributesW") || win_equal(name, "FindClose") ||
@@ -4571,12 +4609,19 @@ static int win_actctx_host_path(xxemul_windows *process, const char *name, char 
 static int win_actctx_api_name(const char *name);
 static int win_actctx_unsupported_name(const char *name);
 static xxemul_status win_actctx_api(xxemul_windows *process, const char *name, const uint64_t *arg, uint64_t *result);
+static int win_dll_host_path(xxemul_windows *process, const char *name, char *host, size_t capacity);
 static int win_native_required(xxemul_windows *process, const char *name)
 {
     const char *base = name, *p;
     char normalized[XXEMUL_WINDOWS_NATIVE_DLL_NAME_CAPACITY];
     size_t i, length;
     if (win_actctx_selected(process, name)) return 1;
+    /* The library of find.exe, chcp.com and others has no built-in model:
+     * the real file is used when it lies next to the program. */
+    if (name && (win_equal(name, "ulib.dll") || win_equal(name, "ulib"))) {
+        char host[2048];
+        if (win_dll_host_path(process, "ulib.dll", host, sizeof(host))) return 1;
+    }
     if (!process->emulator->windows_native_dll_count || !name || !*name) return 0;
     for (p = name; *p; ++p)
         if (*p == '/' || *p == '\\') base = p + 1;
@@ -5304,6 +5349,23 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"advapi32.dll", "SetSecurityDescriptorDacl"},
     {"advapi32.dll", "SetSecurityDescriptorOwner"},
     {"advapi32.dll", "SetSecurityDescriptorGroup"},
+    {"advapi32.dll", "ConvertStringSidToSidA"},
+    {"advapi32.dll", "ConvertSidToStringSidA"},
+    {"advapi32.dll", "ConvertSecurityDescriptorToStringSecurityDescriptorA"},
+    {"advapi32.dll", "ConvertSecurityDescriptorToStringSecurityDescriptorW"},
+    {"advapi32.dll", "GetSecurityDescriptorControl"},
+    {"advapi32.dll", "SetSecurityDescriptorControl"},
+    {"advapi32.dll", "GetSecurityDescriptorSacl"},
+    {"advapi32.dll", "GetSecurityDescriptorOwner"},
+    {"advapi32.dll", "GetSecurityDescriptorGroup"},
+    {"advapi32.dll", "GetSecurityDescriptorLength"},
+    {"advapi32.dll", "IsValidSecurityDescriptor"},
+    {"advapi32.dll", "IsValidSid"},
+    {"advapi32.dll", "CopySid"},
+    {"advapi32.dll", "GetSidSubAuthority"},
+    {"advapi32.dll", "GetSidSubAuthorityCount"},
+    {"advapi32.dll", "GetSidIdentifierAuthority"},
+    {"advapi32.dll", "GetAce"},
     {"advapi32.dll", "RegCloseKey"},
     {"advapi32.dll", "RegCreateKeyA"},
     {"advapi32.dll", "RegCreateKeyW"},
@@ -5456,6 +5518,7 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"kernel32.dll", "CompareStringA"},
     {"kernel32.dll", "CompareStringW"},
     {"kernel32.dll", "CompareStringOrdinal"},
+    {"kernel32.dll", "FindStringOrdinal"},
     {"kernel32.dll", "IsApiSetImplemented"},
     {"ntdll.dll", "ApiSetQueryApiSetPresence"},
     {"kernel32.dll", "CopyFileA"},
@@ -5684,6 +5747,7 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"kernel32.dll", "GetFinalPathNameByHandleW"},
     {"kernel32.dll", "CopyFileExA"},
     {"kernel32.dll", "CopyFileExW"},
+    {"kernel32.dll", "CopyFile2"},
     {"kernel32.dll", "ReplaceFileA"},
     {"kernel32.dll", "ReplaceFileW"},
     {"kernel32.dll", "LockFile"},
@@ -5805,6 +5869,16 @@ static const win_catalogue_export win_catalogue_exports[] = {
     {"shlwapi.dll", "StrToIntW"},
     {"shlwapi.dll", "StrStrIA"},
     {"shlwapi.dll", "StrStrIW"},
+    {"shlwapi.dll", "StrStrA"},
+    {"shlwapi.dll", "StrStrW"},
+    {"shlwapi.dll", "StrChrA"},
+    {"shlwapi.dll", "StrChrW"},
+    {"shlwapi.dll", "StrRChrA"},
+    {"shlwapi.dll", "StrRChrW"},
+    {"shlwapi.dll", "StrPBrkA"},
+    {"shlwapi.dll", "StrPBrkW"},
+    {"shlwapi.dll", "StrTrimA"},
+    {"shlwapi.dll", "StrTrimW"},
     {"shlwapi.dll", "StrFormatByteSizeA"},
     {"shlwapi.dll", "StrFormatByteSizeW"},
     {"shlwapi.dll", "PathMatchSpecA"},
@@ -6597,7 +6671,8 @@ static void win_api_prepare_call(win_api *api)
              (crt_exports && (win_equal(name, "qsort_s") || win_equal(name, "_itoa") || win_equal(name, "_wcsnicmp")));
     /* Lazy binding permits unknown imports even when they are never called.
      * Defer the decision to stop until a call really reaches a stub. */
-    const int unknown_module = !api->modeled && !win_equal(module, "shfolder.dll") && !win_equal(module, "shlwapi.dll");
+    const int unknown_module = !api->modeled && !win_equal(module, "shfolder.dll") && !win_equal(module, "shlwapi.dll") &&
+                               !win_equal(module, "version.dll");
     api->argument_count = win_argument_count(name);
     if (win_prefix(module, "msvcp") && (win_prefix(name, "??0_Lockit@std@@") || win_prefix(name, "??1_Lockit@std@@"))) {
         /* The Win32 member ABI carries this in ECX and pops the lock kind. */
@@ -6628,7 +6703,8 @@ static void win_api_prepare_call(win_api *api)
     if (api->abi_word_size == 4u && win_equal(name, "PtInRect")) api->argument_count = 3u;
     if (api->abi_x86_32 && strcmp(name, "SetFilePointerEx") == 0) api->argument_count = 5u;
     if (api->abi_x86_32 &&
-        (win_equal(name, "VerSetConditionMask") || win_equal(name, "VerifyVersionInfoA") || win_equal(name, "VerifyVersionInfoW")))
+        (win_equal(name, "VerSetConditionMask") || win_equal(name, "VerifyVersionInfoA") || win_equal(name, "VerifyVersionInfoW") ||
+         win_equal(name, "RtlVerifyVersionInfo")))
         api->argument_count = 4u; /* The 64-bit condition mask occupies two stack words. */
     if (api->abi_x86_32 && win_equal(name, "EventUnregister")) api->argument_count = 2u;
     if (api->abi_x86_32 && (win_equal(name, "EventSetInformation") || win_equal(name, "EventWrite")))
@@ -7533,6 +7609,7 @@ int xxemul_windows_kuser_shared_read(const xxemul_windows *process, uint64_t add
     return 1;
 }
 
+static int win_child_arguments(const char *command, char *storage, size_t capacity, const char **argv, size_t *argc);
 static int win_set_startup_command_line(xxemul_windows *process, const char *command)
 {
     uint8_t width = win_word_size(process->emulator);
@@ -7561,6 +7638,26 @@ static int win_write_startup_argument(xxemul_windows *process, size_t index, uin
     process->startup_arguments_used += bytes;
     *cursor += length + 1u;
     return 1;
+}
+
+/* Replace the arguments with this text, which follows the program name as it is. */
+int xxemul_windows_command_line(xxemul_windows *process, const char *text)
+{
+    const uint8_t width = win_word_size(process->emulator);
+    char command[2048], storage[4096];
+    const char *argv[128];
+    size_t length = 0u, argc = 0u;
+    uint64_t cursor = process->runtime_base + WIN_CRT_STRINGS_OFFSET;
+    command[0] = '\0';
+    if (!win_append_quoted(command, sizeof(command), &length, process->guest_program_path) || strlen(text) + 2u > sizeof(command) - length) return 0;
+    command[length++] = ' ';
+    memcpy(command + length, text, strlen(text) + 1u);
+    if (!win_child_arguments(command, storage, sizeof(storage), argv, &argc) || !win_set_startup_command_line(process, command)) return 0;
+    for (size_t i = 0u; i < argc; ++i)
+        if (!win_write_startup_argument(process, i, &cursor, i ? argv[i] : process->guest_program_path)) return 0;
+    process->argc = (uint32_t)argc;
+    return win_store(process, process->argv_address + argc * width, width, 0u) &&
+           win_store(process, process->runtime_base + WIN_CRT_DATA_OFFSET + 40u, 4u, argc);
 }
 
 static int win_prepare_runtime(xxemul_windows *process, const char *const *arguments, size_t argument_count)
@@ -8754,7 +8851,8 @@ static const char *win_export_owner_search(const char *name)
     if (win_equal(name, "LoadBitmapA") || win_equal(name, "LoadBitmapW") || win_equal(name, "DialogBoxParamA")) return "user32.dll";
     if (win_equal(name, "KillTimer") || win_equal(name, "wsprintfA") || win_equal(name, "wsprintfW") || win_equal(name, "wvsprintfA") || win_equal(name, "wvsprintfW"))
         return "user32.dll";
-    if (win_equal(name, "timeBeginPeriod") || win_equal(name, "timeEndPeriod") || win_equal(name, "timeGetTime")) return "winmm.dll";
+    if (win_equal(name, "timeBeginPeriod") || win_equal(name, "timeEndPeriod") || win_equal(name, "timeGetTime") || win_equal(name, "timeGetDevCaps") ||
+        win_equal(name, "timeSetEvent") || win_equal(name, "timeKillEvent")) return "winmm.dll";
     if (win_equal(name, "__C_specific_handler")) return "ntdll.dll";
     if (win_crt_api(name) || name[0] == '_' || (islower((unsigned char)name[0]) && !win_prefix(name, "lstr"))) return "msvcrt.dll";
     if (win_prefix(name, "Rtl") || win_prefix(name, "Nt") || win_prefix(name, "Zw") || win_equal(name, "__C_specific_handler")) return "ntdll.dll";
@@ -8775,7 +8873,10 @@ static const char *win_export_owner_search(const char *name)
         win_prefix(name, "StartServiceCtrlDispatcher") || win_prefix(name, "NotifyServiceStatusChange"))
         return "advapi32.dll";
     if (win_prefix(name, "Reg") || win_prefix(name, "Lsa") || win_prefix(name, "LookupPrivilege") || win_prefix(name, "LookupAccountSid") || win_prefix(name, "ConvertSid") ||
-        win_prefix(name, "ConvertStringSid") || win_prefix(name, "ConvertStringSecurityDescriptor") ||
+        win_prefix(name, "ConvertStringSid") || win_prefix(name, "ConvertStringSecurityDescriptor") || win_prefix(name, "ConvertSecurityDescriptor") ||
+        win_prefix(name, "GetSecurityDescriptor") || win_equal(name, "SetSecurityDescriptorControl") || win_prefix(name, "GetSidSubAuthority") ||
+        win_equal(name, "GetSidIdentifierAuthority") || win_equal(name, "IsValidSid") || win_equal(name, "IsValidSecurityDescriptor") ||
+        win_equal(name, "CopySid") || win_equal(name, "GetAce") ||
         strcmp(name, "GetLengthSid") == 0 || strcmp(name, "GetSecurityDescriptorDacl") == 0 ||
         strcmp(name, "OpenProcessToken") == 0 || strcmp(name, "GetTokenInformation") == 0 || strcmp(name, "IsTextUnicode") == 0 ||
         strcmp(name, "AdjustTokenPrivileges") == 0 || strcmp(name, "CheckTokenMembership") == 0 || strcmp(name, "AllocateAndInitializeSid") == 0 ||
@@ -8854,6 +8955,7 @@ static int win_export_matches_module(xxemul_windows *process, const char *module
     /* Normaliz imports and the Kernel32/KernelBase aliases share the same implementation. */
     if ((flags & (WIN_EXPORT_KERNEL32 | WIN_EXPORT_KERNELBASE)) && win_equal(owner, "normaliz.dll")) return 1;
     if ((flags & WIN_EXPORT_KERNEL32) && win_equal(name, "RtlUnwind")) return 1;
+    if ((flags & WIN_EXPORT_NTDLL) && win_equal(name, "VerSetConditionMask")) return 1; /* kernel32 forwards it here */
     if ((flags & WIN_EXPORT_C_HANDLER) && win_equal(name, "__C_specific_handler")) return 1;
     if (strncmp(name, "_o_", 3u) == 0 && win_math_find(name + 3u)) return (flags & WIN_EXPORT_UCRT) != 0u;
     if (strcmp(name, "_get_output_format") == 0 || strcmp(name, "_set_output_format") == 0) return (flags & WIN_EXPORT_MSVCRT) != 0u;
@@ -12624,8 +12726,18 @@ static uint64_t win_create_sync(xxemul_windows *process, uint8_t kind, uint64_t 
 #include "xxemul_windows_waitable_timer.inc"
 
 static int win_iocp_ready(const xxemul_windows *process, const win_handle *port);
+/* The object of a handle for a wait. Files, pipes and the standard streams are
+ * ready at any time, since no transfer stays pending on them. */
+static win_handle *win_wait_entry(xxemul_windows *process, uint64_t handle)
+{
+    static win_handle streams[3] = {{.kind = WIN_HANDLE_FILE}, {.kind = WIN_HANDLE_FILE}, {.kind = WIN_HANDLE_FILE}};
+    win_handle *entry = win_handle_at(process, handle);
+    if (entry || handle < 0x10u || handle > 0x12u) return entry;
+    return &streams[handle - 0x10u];
+}
 static int win_sync_ready(xxemul_windows *process, const win_handle *entry, uint32_t waiter)
 {
+    if (entry->kind == WIN_HANDLE_FILE || entry->kind == WIN_HANDLE_PIPE) return 1;
     if (entry->kind == WIN_HANDLE_IOCP) return win_iocp_ready(process, entry);
     win_child_process *child = win_child_at(process, entry);
     if (child) return entry->kind == WIN_HANDLE_THREAD ? !child->emulator->windows->threads[0].active : child->finished != 0u;
@@ -18099,6 +18211,7 @@ static uint32_t win_safearray_element_size(uint16_t, uint8_t);
 #include "xxemul_windows_safearray.inc"
 #include "xxemul_windows_account.inc"
 #include "xxemul_windows_security.inc"
+#include "xxemul_windows_sddl.inc"
 #include "xxemul_windows_com_registration.inc"
 #include "xxemul_windows_shell_link.inc"
 #include "xxemul_windows_picture.inc"
@@ -22168,6 +22281,7 @@ call_errno:
         return XXEMUL_STATUS_OK;
     }
     if (strcmp(name, "setlocale") == 0) return win_crt_setlocale(process, arg, result);
+    if (strcmp(name, "_wsetlocale") == 0) return win_crt_wide_setlocale(process, arg, result);
     if (strcmp(name, "_create_locale") == 0 || strcmp(name, "_wcreate_locale") == 0) {
         const uint32_t category = (uint32_t)arg[0];
         const int wide = name[1] == 'w';
@@ -23222,7 +23336,8 @@ call_pointer:
         if (*result && arg[1]) process->handles[*result - 0x100u].flags |= 1u;
         return XXEMUL_STATUS_OK;
     }
-    if (win_equal(name, "IsTextUnicode")) return win_is_text_unicode(process, arg, result);
+    if (win_equal(name, "IsTextUnicode") || win_equal(name, "RtlIsTextUnicode")) return win_is_text_unicode(process, arg, result);
+    if (win_equal(name, "CopyFile2")) return win_copy_file2(process, arg, result);
     if (win_equal(name, "LogStagedFeatureUsage")) return XXEMUL_STATUS_OK; /* telemetry of Windows itself */
     if (win_equal(name, "OpenSemaphoreA") || win_equal(name, "OpenSemaphoreW") || win_equal(name, "OpenMutexA") || win_equal(name, "OpenMutexW")) {
         *result = win_sync_named(process, win_prefix(name, "OpenMutex") ? WIN_HANDLE_MUTEX : WIN_HANDLE_SEMAPHORE, 0u, 0u, arg[2], win_suffix(name, "W"), 1);
@@ -23306,11 +23421,11 @@ call_pointer:
         /* WaitForSingleObjectEx reaches here only when not alertable, or when
          * no serial APC was deliverable (win_apc_api handled that case). The
          * third (bAlertable) argument is ignored for the wait result itself. */
-        win_handle *entry = win_handle_at(process, arg[0]);
+        win_handle *entry = win_wait_entry(process, arg[0]);
         uint32_t waiter = process->threads[process->thread_current].id;
         if (win_wait_on_self(process, arg[0])) {
             *result = 0x102u; /* The caller blocks the thread for the timeout. */
-        } else if (entry == NULL || entry->kind == WIN_HANDLE_FILE) {
+        } else if (entry == NULL) {
             *result = UINT32_MAX;
             process->last_error = 6u;
         } else if (win_sync_ready(process, entry, waiter)) {
@@ -23342,8 +23457,8 @@ call_pointer:
         for (uint32_t i = 0u; i < count; ++i) {
             uint64_t handle;
             if (!win_load(process, arg[1] + (uint64_t)i * word_size, word_size, &handle)) return XXEMUL_STATUS_ADDRESS_FAULT;
-            entries[i] = win_handle_at(process, handle);
-            if (!entries[i] || entries[i]->kind == WIN_HANDLE_FILE) {
+            entries[i] = win_wait_entry(process, handle);
+            if (!entries[i]) {
                 *result = UINT32_MAX;
                 process->last_error = 6u;
                 return XXEMUL_STATUS_OK;
@@ -23577,7 +23692,7 @@ call_pointer:
     if (win_equal(name, "CopyFileExA") || win_equal(name, "CopyFileExW") || win_equal(name, "ReplaceFileA") ||
         win_equal(name, "ReplaceFileW") || win_equal(name, "CreateHardLinkA") || win_equal(name, "CreateHardLinkW")) {
         uint32_t error = win_extended_file_call(process, name, arg);
-        if (error) process->last_error = error;
+        if (error || win_prefix(name, "CopyFile")) process->last_error = error;
         *result = !error;
         return XXEMUL_STATUS_OK;
     }
@@ -23592,8 +23707,8 @@ call_pointer:
             return XXEMUL_STATUS_OK;
         }
         error = win_copy_file(process, text, destination, arg[2] != 0u);
-        if (error) process->last_error = error;
-        else *result = 1u;
+        process->last_error = error; /* 0 after a copy */
+        *result = !error;
         return XXEMUL_STATUS_OK;
     }
     if (!strcmp(name, "SetFileInformationByHandle") && ((uint32_t)arg[1] == 4u || (uint32_t)arg[1] == 21u))
@@ -24603,6 +24718,16 @@ call_heap_free:
         return XXEMUL_STATUS_OK;
     }
 call_tick:
+    if (strcmp(name, "timeGetDevCaps") == 0) {
+        uint8_t caps[8];
+        win_put32(caps, 1u);
+        win_put32(caps + 4u, 1000000u);
+        *result = 97u; /* TIMERR_NOCANDO */
+        if (!arg[0] || (uint32_t)arg[1] < sizeof(caps)) return XXEMUL_STATUS_OK;
+        if (!win_write(process, arg[0], caps, sizeof(caps))) return XXEMUL_STATUS_ADDRESS_FAULT;
+        *result = 0u;
+        return XXEMUL_STATUS_OK;
+    }
     if (strcmp(name, "GetTickCount") == 0 || strcmp(name, "GetTickCount64") == 0 || strcmp(name, "timeGetTime") == 0) {
         /* Windows exposes a coarse (~10-16 ms) wall clock: two calls issued
          * back to back return the same value, and protectors rely on that
@@ -24671,6 +24796,10 @@ call_id:
         *result = ((uint32_t)target->image_subsystem_major << 16u) | target->image_subsystem_minor;
         return XXEMUL_STATUS_OK;
     }
+    /* The flags choose between the file and its .mui file for the strings;
+     * the version of the file itself is read here. */
+    if (win_prefix(name, "GetFileVersionInfoSizeEx") || win_prefix(name, "GetFileVersionInfoEx"))
+        return win_file_version_info(process, arg + 1, win_prefix(name, "GetFileVersionInfoSizeEx"), win_suffix(name, "W"), result);
     if (win_equal(name, "GetFileVersionInfoSizeA") || win_equal(name, "GetFileVersionInfoSizeW"))
         return win_file_version_info(process, arg, 1, win_suffix(name, "W"), result);
     if (win_equal(name, "GetFileVersionInfoA") || win_equal(name, "GetFileVersionInfoW"))
@@ -24886,6 +25015,15 @@ call_id:
         if (x86_stack) process->emulator->x86.gpr[XXEMUL_X86_RDX] = (uint32_t)(mask >> 32u);
         *result = mask;
         return XXEMUL_STATUS_OK;
+    }
+    if (win_equal(name, "RtlVerifyVersionInfo")) {
+        const uint32_t before = process->last_error;
+        uint64_t mask = arg[2];
+        if (process->emulator->mode == XXEMUL_MODE_X86_32) mask |= arg[3] << 32u;
+        const xxemul_status status = win_verify_version(process, arg[0], (uint32_t)arg[1], mask, 1, result);
+        *result = *result ? 0u : process->last_error == 1150u ? UINT32_C(0xc0000059) : UINT32_C(0xc000000d);
+        process->last_error = before;
+        return status;
     }
     if (win_equal(name, "VerifyVersionInfoA") || win_equal(name, "VerifyVersionInfoW")) {
         uint64_t mask = arg[2];
@@ -25798,13 +25936,17 @@ call_memcmp:
         return win_crt_convert_string(process, arg, name[0] == 'm', result);
     if (strcmp(name, "wcstombs_s") == 0 || strcmp(name, "mbstowcs_s") == 0)
         return win_crt_convert_string_s(process, api, arg, result);
-    if (strcmp(name, "strtok") == 0) {
+    /* wcstok of the UCRT takes a third argument, the context. */
+    const int wide_token = strcmp(name, "wcstok") == 0;
+    if (wide_token && arg[2] && win_ucrt_host(api->module)) return win_secure_token(process, api->module, arg, 2u, result);
+    if (strcmp(name, "strtok") == 0 || wide_token) {
         win_thread_context *thread = &process->threads[process->thread_current];
-        uint64_t cursor = arg[0] ? arg[0] : thread->strtok_next;
+        uint64_t *const next = wide_token ? &thread->wcstok_next : &thread->strtok_next;
+        uint64_t cursor = arg[0] ? arg[0] : *next;
         if (!arg[1]) return win_crt_invalid_errno(process, api->module, 22u);
         if (!cursor) return XXEMUL_STATUS_OK;
-        xxemul_status status = win_crt_token_scan(process, &cursor, arg[1], 1u, result);
-        if (status == XXEMUL_STATUS_OK) thread->strtok_next = cursor;
+        xxemul_status status = win_crt_token_scan(process, &cursor, arg[1], wide_token ? 2u : 1u, result);
+        if (status == XXEMUL_STATUS_OK) *next = cursor;
         return status;
     }
     if (strcmp(name, "_itoa") == 0 || strcmp(name, "_ltoa") == 0 || strcmp(name, "_ultoa") == 0 ||
@@ -26143,6 +26285,22 @@ call_strstr:
         *result = 0u;
         return XXEMUL_STATUS_OK;
     }
+    if (strcmp(name, "_wgetenv") == 0) {
+        char key[WIN_ENV_MAX_BYTES];
+        size_t offset = 0u, units = 0u;
+        if (!arg[0]) return win_crt_errno(process, 22u);
+        if (!win_guest_string(process, arg[0], key, sizeof(key), 1)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        while (offset + 1u < process->environment_size && process->environment_data[offset] != '\0') {
+            const char *entry = process->environment_data + offset;
+            if (win_environment_match(entry, key)) {
+                *result = process->runtime_base + 0x7c00u + 2u * (units + win_path_to_utf16(key, NULL, 0u) + 1u);
+                break;
+            }
+            units += win_path_to_utf16(entry, NULL, 0u) + 1u;
+            offset += strlen(entry) + 1u;
+        }
+        return XXEMUL_STATUS_OK;
+    }
     if (strcmp(name, "getenv") == 0 || strcmp(name, "getenv_s") == 0 || strcmp(name, "_dupenv_s") == 0) {
         const int secure = name[6] != '\0', duplicate = name[0] == '_';
         const uint64_t key_address = duplicate ? arg[2] : secure ? arg[3] : arg[0];
@@ -26421,6 +26579,8 @@ call_wcscmp:
     if (strcmp(name, "IsApiSetImplemented") == 0 || strcmp(name, "ApiSetQueryApiSetPresence") == 0)
         return win_api_set_presence(process, arg, *name == 'A', result);
     if (strcmp(name, "CompareStringOrdinal") == 0) return win_nls_compare_ordinal(process, arg, result);
+    if (strcmp(name, "FindStringOrdinal") == 0) return win_nls_find_ordinal(process, arg, result);
+    if (strcmp(name, "StrTrimA") == 0 || strcmp(name, "StrTrimW") == 0) return win_shell_trim(process, arg, win_suffix(name, "W") ? 2u : 1u, result);
     if (strcmp(name, "FoldStringW") == 0) {
         *result = win_nls_fold(process, (uint32_t)arg[0], arg[1], (int32_t)arg[2], arg[3], (int32_t)arg[4]);
         return XXEMUL_STATUS_OK;
@@ -26678,17 +26838,16 @@ call_wcscmp:
         *result = 0u;
         return XXEMUL_STATUS_OK;
     }
-    if (strcmp(name, "ConvertStringSidToSidW") == 0 || strcmp(name, "ConvertSidToStringSidW") == 0) {
-        *result = 1u;
-        return XXEMUL_STATUS_OK;
+    if (win_equal(api->module, "advapi32.dll")) {
+        const int wide_text = win_suffix(name, "W");
+        xxemul_status security_status;
+        if (win_prefix(name, "ConvertStringSidToSid")) return win_security_sid_from_text(process, arg, wide_text, result);
+        if (win_prefix(name, "ConvertSidToStringSid")) return win_security_sid_to_text(process, arg, wide_text, result);
+        if (win_prefix(name, "ConvertStringSecurityDescriptorToSecurityDescriptor")) return win_security_from_sddl(process, arg, wide_text, result);
+        if (win_prefix(name, "ConvertSecurityDescriptorToStringSecurityDescriptor")) return win_security_to_sddl(process, arg, wide_text, result);
+        if (win_security_query(process, name, arg, result, &security_status)) return security_status;
     }
-    if (win_equal(api->module, "advapi32.dll") &&
-        (win_equal(name, "ConvertStringSecurityDescriptorToSecurityDescriptorW") ||
-         win_equal(name, "ConvertStringSecurityDescriptorToSecurityDescriptorA")))
-        return win_security_from_sddl(process, arg, win_suffix(name, "W"), result);
     if (win_equal(name, "GetLengthSid")) return win_security_sid_length(process, arg, result);
-    if (win_equal(api->module, "advapi32.dll") && strcmp(name, "GetSecurityDescriptorDacl") == 0)
-        return win_security_get_dacl(process, arg, result);
     /* Both APIs use the same arguments and guest thread callback convention.
      * The CRT import retains caller cleanup through its module ABI. */
     if (win_equal(name, "CreateThread") || win_equal(name, "_beginthreadex"))
@@ -30113,8 +30272,8 @@ static int win_thread_wait_ready(xxemul_windows *process, size_t slot, uint64_t 
     const win_thread_context *thread = &process->threads[slot];
     win_handle *entries[WIN_MAX_WAIT_HANDLES];
     for (size_t i = 0u; i < thread->wait_count; ++i) {
-        entries[i] = win_handle_at(process, thread->wait_handles[i]);
-        if (!entries[i] || entries[i]->kind == WIN_HANDLE_FILE) {
+        entries[i] = win_wait_entry(process, thread->wait_handles[i]);
+        if (!entries[i]) {
             *value = UINT32_MAX;
             return 1;
         }
@@ -31985,7 +32144,12 @@ static int win_try_step(xxemul_windows *process, xxemul_step_info *info, xxemul_
     if (win_iocp_api(process, api, arguments, return_address, info, status)) return 1;
     if (win_msvcp_sync_api(process, api, arguments, return_address, info, status)) return 1;
     if (arguments[2] && (win_equal(api->name, "CopyFileExA") || win_equal(api->name, "CopyFileExW"))) {
-        *status = win_copy_start(process, arguments, win_suffix(api->name, "W"), return_address);
+        *status = win_copy_start(process, arguments, win_suffix(api->name, "W"), return_address, 1u);
+        if (*status == XXEMUL_STATUS_OK) win_seh_step_info(process, info, ip);
+        return 1;
+    }
+    if (win_equal(api->name, "CopyFile2") && process->emulator->arch == XXEMUL_ARCH_X86 && win_copy2_routine(process, arguments[2])) {
+        *status = win_copy2_start(process, arguments, return_address);
         if (*status == XXEMUL_STATUS_OK) win_seh_step_info(process, info, ip);
         return 1;
     }

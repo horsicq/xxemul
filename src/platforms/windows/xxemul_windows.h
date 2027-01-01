@@ -35,6 +35,7 @@ void xxemul_windows_apply_pending_images(xxemul *emulator);
 xxemul_status xxemul_windows_set_environment(xxemul_windows *process, const char *name, const char *value);
 /* Use the emulator's DEP setting for a process that already exists. */
 void xxemul_windows_apply_dep(xxemul_windows *process);
+int xxemul_windows_command_line(xxemul_windows *process, const char *text);
 xxemul_status xxemul_windows_attach_registry_file(xxemul_windows *process, const char *path);
 xxemul_status xxemul_windows_export_registry_file(xxemul_windows *process, const char *guest_directory);
 xxemul_status xxemul_windows_scratch_process_enable(xxemul_windows *process, const xxemul_windows_scratch_config *config);

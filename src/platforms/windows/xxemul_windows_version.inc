@@ -265,6 +265,26 @@ static void win_registry_drop(win_registry *registry, int key, const char *name)
     }
 }
 
+/* more.com and other system programs take no switches and files at all unless
+ * the command extensions are on, as setup leaves them. */
+static void win_command_registry(xxemul_windows *process, win_registry *registry)
+{
+    static const char path[] = "Software\\Microsoft\\Command Processor";
+    uint16_t wide[sizeof(path)];
+    int key = 2; /* HKEY_LOCAL_MACHINE */
+    if ((process->version_registry_ready & 2u) || win_version_9x(process)) return;
+    for (size_t i = 0u; i < sizeof(path); ++i) wide[i] = (uint8_t)path[i];
+    if (win_registry_find_path(registry, wide, 0, 0, &key)) { /* a registry file may have its own */
+        key = 2;
+        if (win_registry_find_path(registry, wide, 1, 0, &key) ||
+            !win_registry_put(registry, key, "EnableExtensions", 4u, NULL, 1u) ||
+            !win_registry_put(registry, key, "CompletionChar", 4u, NULL, 9u) ||
+            !win_registry_put(registry, key, "PathCompletionChar", 4u, NULL, 9u) ||
+            !win_registry_put(registry, key, "DefaultColor", 4u, NULL, 0u)) return;
+    }
+    process->version_registry_ready |= 2u;
+}
+
 /* Programs also read the version from HKEY_LOCAL_MACHINE. A chosen version
  * replaces what a registry file has there. */
 static void win_version_registry(xxemul_windows *process, win_registry *registry)
@@ -275,7 +295,8 @@ static void win_version_registry(xxemul_windows *process, win_registry *registry
     const char *path = old ? old_path : nt_path, *pack = old ? "SubVersionNumber" : "CSDVersion";
     uint16_t wide[64] = {0};
     char number[32];
-    if (!process->emulator->windows_version || process->version_registry_ready) return;
+    win_command_registry(process, registry);
+    if (!process->emulator->windows_version || (process->version_registry_ready & 1u)) return;
     for (size_t i = 0u; path[i]; ++i) wide[i] = (uint8_t)path[i];
     if (win_registry_find_path(registry, wide, 1, 0, &key)) return;
     done = win_registry_put(registry, key, "ProductName", 1u, version->product, 0u) && win_registry_put(registry, key, "SystemRoot", 1u, "C:\\Windows", 0u);
@@ -299,5 +320,5 @@ static void win_version_registry(xxemul_windows *process, win_registry *registry
         snprintf(number, sizeof(number), "%u", (unsigned)version->build);
         done = win_registry_put(registry, key, "CurrentBuild", 1u, number, 0u) && win_registry_put(registry, key, "CurrentBuildNumber", 1u, number, 0u) && done;
     }
-    process->version_registry_ready = (uint8_t)done;
+    if (done) process->version_registry_ready |= 1u;
 }

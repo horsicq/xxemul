@@ -2401,7 +2401,12 @@ static int win_window_call(xxemul_windows *p,const char *name,const uint64_t *ar
         else procedure = win_resolve_entry(p, "user32.dll", wide ? "DefWindowProcW" : "DefWindowProcA", NULL);
         if (!procedure) {p->last_error=8u;return 1;}
         h=win_gui_new(p,stock && child ? WIN_GUI_CONTROL : WIN_GUI_WINDOW,arg[8]);if(!h){p->last_error=8u;return 1;}o=win_hwnd_at(p,h);
-        if(!win_gui_text(p,arg[2],wide,o->text)){memset(o,0,sizeof(*o));*status=XXEMUL_STATUS_ADDRESS_FAULT;return 1;}
+        /* As in WM_SETTEXT, text past the first 255 characters is accepted but not kept. */
+        *status = win_gui_read_text_value(p, arg[2], wide, 32768u, o->text);
+        if (*status != XXEMUL_STATUS_OK) {
+            memset(o, 0, sizeof(*o));
+            return 1;
+        }
         if (c) {
             memcpy(o->class_name, c->name, sizeof(c->name));
             o->class_ordinal = c->atom;

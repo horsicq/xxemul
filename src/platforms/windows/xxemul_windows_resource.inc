@@ -139,7 +139,7 @@ static int win_resource_child(xxemul_windows *process,const win_resource_image *
 malformed:
     process->last_error=193u;return 0;
 }
-static int win_resource_lookup(xxemul_windows *process,uint64_t module,const win_resource_key *type,const win_resource_key *name,
+static int win_resource_lookup_image(xxemul_windows *process,uint64_t module,const win_resource_key *type,const win_resource_key *name,
                                int explicit_language,uint16_t language,win_resource_image *image,uint32_t *entry,uint64_t *address,uint32_t *size)
 {
     uint32_t type_dir,name_dir,data_entry;uint64_t payload,amount,reserved;
@@ -159,6 +159,42 @@ static int win_resource_lookup(xxemul_windows *process,uint64_t module,const win
     *entry=data_entry;*address=image->base+payload;*size=(uint32_t)amount;return 1;
 malformed:
     process->last_error=193u;return 0;
+}
+
+/* The texts of Windows 11 programs are in en-US\\<file>.mui next to the file.
+ * The file itself says so with a resource of the type "MUI". */
+static uint64_t win_resource_language_module(xxemul_windows *process,uint64_t module)
+{
+    const win_resource_key type={.text={'M','U','I'},.length=3u,.named=1u},name={.id=1u};
+    win_resource_image image;uint64_t address,base;uint32_t entry,size;
+    char path[2048];const char *file=process->program_path,*leaf,*p;win_module *loaded;
+    if(!win_resource_lookup_image(process,module,&type,&name,0,0u,&image,&entry,&address,&size))return 0u;
+    if(image.base!=process->image_base){
+        const win_module *owner=win_dll_at(process,image.base);
+        if(!owner)return 0u;
+        file=owner->file_path;
+    }
+    for(leaf=p=file;*p;++p)if(*p=='/'||*p=='\\')leaf=p+1;
+    if(!*leaf||snprintf(path,sizeof(path),"%.*sen-US/%s.mui",(int)(leaf-file),file,leaf)>=(int)sizeof(path))return 0u;
+    base=win_dll_load(process,path,WIN_DLL_HOST_PATH|1u);
+    loaded=base?win_dll_at(process,base):NULL;
+    if(!loaded)return 0u;
+    loaded->references=UINT32_MAX; /* stays with the process */
+    return base;
+}
+static int win_resource_lookup(xxemul_windows *process,uint64_t module,const win_resource_key *type,const win_resource_key *name,
+                               int explicit_language,uint16_t language,win_resource_image *image,uint32_t *entry,uint64_t *address,uint32_t *size)
+{
+    const uint32_t before=process->last_error;
+    uint32_t error;uint64_t texts;
+    if(win_resource_lookup_image(process,module,type,name,explicit_language,language,image,entry,address,size))return 1;
+    error=process->last_error;
+    if(error<1813u||error>1815u||(type->named&&type->length==3u&&type->text[0]=='M'))return 0;
+    texts=win_resource_language_module(process,module);
+    if(texts&&win_resource_lookup_image(process,texts,type,name,explicit_language,language,image,entry,address,size)){
+        process->last_error=before;return 1;
+    }
+    process->last_error=error;return 0;
 }
 
 static int win_load_string(xxemul_windows *process, uint64_t module, uint32_t uid, uint64_t buffer,
@@ -257,7 +293,8 @@ static int win_resource_call(xxemul_windows *process,const char *api,const uint6
     }
     if(!strcmp(api,"LoadResource")||!strcmp(api,"SizeofResource")){
         win_resource_record *record=win_resource_at(process,arg[1],0);uint64_t base,image_size;uint32_t generation;
-        if(!record||!win_guest_module_span(process,arg[0],&base,&image_size,&generation)||base!=record->module||generation!=record->generation){
+        if(!record||!win_guest_module_span(process,arg[0],&base,&image_size,&generation)||
+           ((base!=record->module||generation!=record->generation)&&win_resource_language_module(process,base)!=record->module)){
             process->last_error=6u;return 1;
         }
         if(!strcmp(api,"SizeofResource"))*result=record->size;

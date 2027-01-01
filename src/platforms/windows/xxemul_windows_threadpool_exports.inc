@@ -9,6 +9,7 @@ typedef enum win_tp_operation {
     WIN_TP_RETURN_EVENT, WIN_TP_RETURN_MUTEX, WIN_TP_RETURN_SEMAPHORE, WIN_TP_RETURN_CRITICAL, WIN_TP_RETURN_LIBRARY,
     WIN_TP_LEGACY_WORK, WIN_TP_LEGACY_CREATE_QUEUE, WIN_TP_LEGACY_DELETE_QUEUE, WIN_TP_LEGACY_DELETE_QUEUE_EX,
     WIN_TP_LEGACY_CREATE_TIMER, WIN_TP_LEGACY_CHANGE_TIMER, WIN_TP_LEGACY_DELETE_TIMER,
+    WIN_TP_MULTIMEDIA_SET, WIN_TP_MULTIMEDIA_KILL,
     WIN_TP_IO_UNSUPPORTED
 } win_tp_operation;
 
@@ -28,6 +29,8 @@ static const win_tp_export *win_tp_export_of(const char *name)
         {"CreateTimerQueueTimer", WIN_TP_LEGACY_CREATE_TIMER, 7u},
         {"ChangeTimerQueueTimer", WIN_TP_LEGACY_CHANGE_TIMER, 4u},
         {"DeleteTimerQueueTimer", WIN_TP_LEGACY_DELETE_TIMER, 3u},
+        {"timeSetEvent", WIN_TP_MULTIMEDIA_SET, 5u},
+        {"timeKillEvent", WIN_TP_MULTIMEDIA_KILL, 1u},
         {"CallbackMayRunLong", WIN_TP_MAY_RUN_LONG, 1u},
         {"CancelThreadpoolIo", WIN_TP_IO_UNSUPPORTED, 1u},
         {"CloseThreadpool", WIN_TP_CLOSE_POOL, 1u},
@@ -67,7 +70,8 @@ static const win_tp_export *win_tp_export_of(const char *name)
         {"WaitForThreadpoolWorkCallbacks", WIN_TP_WAIT_WORK, 2u},
     };
     if (!strstr(name, "Threadpool") && !strstr(name, "Callback") &&
-        !strstr(name, "TimerQueue") && !win_equal(name, "QueueUserWorkItem")) return NULL;
+        !strstr(name, "TimerQueue") && !win_equal(name, "QueueUserWorkItem") &&
+        !win_equal(name, "timeSetEvent") && !win_equal(name, "timeKillEvent")) return NULL;
     for (size_t i = 0u; i < sizeof(exports) / sizeof(exports[0]); ++i)
         if (win_equal(name, exports[i].name)) return &exports[i];
     return NULL;

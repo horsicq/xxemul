@@ -415,7 +415,7 @@ static xxemul_status win_object_event_local(xxemul_windows *process, win_gui_obj
 
     if (event->type == XXEMUL_INPUT_RESET) process->gui_pressed_control = 0;
     win_object_origin origin = win_object_raster_origin(process, NULL, root);
-    if (win_device_stock_edit(object)) {
+    if (win_device_stock_edit(object) || win_device_stock_combo(object)) {
         return event->type == XXEMUL_INPUT_RESET ? XXEMUL_STATUS_OK : win_device_edit_event(process, object, event);
     }
     if (win_device_stock_control(object) || (!object->procedure && !object->dialog_proc)) {

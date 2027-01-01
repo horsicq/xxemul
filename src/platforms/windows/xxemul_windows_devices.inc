@@ -313,6 +313,13 @@ static int win_device_stock_edit(const win_gui_object *object)
     return win_device_stock_control(object) && win_device_role(object) == XXEMUL_WINDOWS_GUI_ROLE_EDIT;
 }
 
+/* A combo box with an edit field: CBS_SIMPLE or CBS_DROPDOWN. */
+static int win_device_stock_combo(const win_gui_object *object)
+{
+    return win_device_stock_control(object) && win_device_role(object) == XXEMUL_WINDOWS_GUI_ROLE_COMBO &&
+        ((object->style & 3u) == 1u || (object->style & 3u) == 2u);
+}
+
 static xxemul_status win_device_edit_event(xxemul_windows *process, win_gui_object *object, const xxemul_input_event *event)
 {
     if (event->type == XXEMUL_INPUT_POINTER_ABSOLUTE) {
@@ -325,7 +332,8 @@ static xxemul_status win_device_edit_event(xxemul_windows *process, win_gui_obje
         return XXEMUL_STATUS_OK;
     }
     int backspace = event->type == XXEMUL_INPUT_KEY && event->key == 0x2au && event->pressed;
-    if ((!backspace && event->type != XXEMUL_INPUT_TEXT) || (object->style & 0x0800u)) return XXEMUL_STATUS_OK;
+    const int combo = win_device_stock_combo(object);
+    if ((!backspace && event->type != XXEMUL_INPUT_TEXT) || (!combo && (object->style & 0x0800u))) return XXEMUL_STATUS_OK;
     size_t length = 0;
     const size_t capacity = sizeof(object->text) / sizeof(*object->text);
     while (length < capacity && object->text[length]) ++length;
@@ -341,7 +349,7 @@ static xxemul_status win_device_edit_event(xxemul_windows *process, win_gui_obje
         const uint32_t scalar = event->codepoint;
         if (scalar < 32u || scalar == 127u || scalar > 0x10ffffu || (scalar >= 0xd800u && scalar < 0xe000u))
             return XXEMUL_STATUS_INVALID_ARGUMENT;
-        if ((object->style & 0x2000u) && (scalar < '0' || scalar > '9')) return XXEMUL_STATUS_OK;
+        if (!combo && (object->style & 0x2000u) && (scalar < '0' || scalar > '9')) return XXEMUL_STATUS_OK;
         if (scalar <= 0xffffu) {
             text[0] = (uint16_t)scalar;
             units = 1u;
@@ -355,13 +363,16 @@ static xxemul_status win_device_edit_event(xxemul_windows *process, win_gui_obje
     }
     win_gui_object *parent = win_hwnd_at(process, object->parent);
     if (parent && (parent->dialog_proc || parent->procedure)) {
-        if (process->window_message_count == WIN_WINDOW_MESSAGES) return XXEMUL_STATUS_LIMIT_REACHED;
-        uint32_t command = 0x03000000u | (object->id & 0xffffu); /* EN_CHANGE */
+        if (process->window_message_count > WIN_WINDOW_MESSAGES - (combo ? 2u : 1u)) return XXEMUL_STATUS_LIMIT_REACHED;
+        uint32_t command = (combo ? 0x00050000u : 0x03000000u) | (object->id & 0xffffu); /* CBN_EDITCHANGE or EN_CHANGE */
+        if (combo) (void)win_window_post(process, object->parent, 0x0111u, 0x00060000u | (object->id & 0xffffu), /* CBN_EDITUPDATE */
+                                         win_window_handle(process, object));
         if (!win_window_post(process, object->parent, 0x0111u, command, win_window_handle(process, object)))
             return XXEMUL_STATUS_INVALID_ARGUMENT;
     }
     if (units) memcpy(&object->text[start], text, units * sizeof(*text));
     object->text[start + units] = 0;
+    if (combo) object->combo_selection = 0u;
     win_object_set_focus(process, object);
     return XXEMUL_STATUS_OK;
 }

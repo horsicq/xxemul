@@ -189,3 +189,26 @@ static xxemul_status win_crt_setlocale(xxemul_windows *process, const uint64_t *
     }
     return XXEMUL_STATUS_OK;
 }
+
+/* The names are ASCII. The block keeps the narrow name and the wide result. */
+static xxemul_status win_crt_wide_setlocale(xxemul_windows *process, const uint64_t *args, uint64_t *result)
+{
+    const uint64_t block = process->runtime_base + WIN_CRT_LOCALE_OFFSET;
+    uint64_t narrow[2] = {args[0], 0u};
+    char text[0x3f0];
+    xxemul_status status;
+    if (args[1]) {
+        if (!win_guest_string(process, args[1], text, sizeof(text), 1)) return XXEMUL_STATUS_ADDRESS_FAULT;
+        narrow[1] = block + 0xc00u;
+        if (!win_write(process, narrow[1], text, strlen(text) + 1u)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    }
+    status = win_crt_setlocale(process, narrow, result);
+    if (status != XXEMUL_STATUS_OK || !*result) return status;
+    if (!win_guest_string(process, *result, text, 0x1ffu, 0)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    for (size_t i = 0u; ; ++i) {
+        if (!win_store(process, block + 0x800u + 2u * i, 2u, (uint8_t)text[i])) return XXEMUL_STATUS_ADDRESS_FAULT;
+        if (!text[i]) break;
+    }
+    *result = block + 0x800u;
+    return XXEMUL_STATUS_OK;
+}

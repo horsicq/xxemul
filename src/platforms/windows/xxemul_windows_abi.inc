@@ -16,6 +16,23 @@ static uint8_t win_import_argument_count(const char *name)
         {"SetSecurityDescriptorDacl", 4u}, /* advapi32.dll */
         {"SetSecurityDescriptorOwner", 3u}, /* advapi32.dll */
         {"SetSecurityDescriptorGroup", 3u}, /* advapi32.dll */
+        {"ConvertStringSidToSidA", 2u}, /* advapi32.dll */
+        {"ConvertSidToStringSidA", 2u}, /* advapi32.dll */
+        {"ConvertSecurityDescriptorToStringSecurityDescriptorA", 5u}, /* advapi32.dll */
+        {"ConvertSecurityDescriptorToStringSecurityDescriptorW", 5u}, /* advapi32.dll */
+        {"GetSecurityDescriptorControl", 3u}, /* advapi32.dll */
+        {"SetSecurityDescriptorControl", 3u}, /* advapi32.dll */
+        {"GetSecurityDescriptorSacl", 4u}, /* advapi32.dll */
+        {"GetSecurityDescriptorOwner", 3u}, /* advapi32.dll */
+        {"GetSecurityDescriptorGroup", 3u}, /* advapi32.dll */
+        {"GetSecurityDescriptorLength", 1u}, /* advapi32.dll */
+        {"IsValidSecurityDescriptor", 1u}, /* advapi32.dll */
+        {"IsValidSid", 1u}, /* advapi32.dll */
+        {"CopySid", 3u}, /* advapi32.dll */
+        {"GetSidSubAuthority", 2u}, /* advapi32.dll */
+        {"GetSidSubAuthorityCount", 1u}, /* advapi32.dll */
+        {"GetSidIdentifierAuthority", 1u}, /* advapi32.dll */
+        {"GetAce", 3u}, /* advapi32.dll */
         {"CoInitializeSecurity", 9u}, /* ole32.dll */
         {"SetSearchPathMode", 1u}, /* kernel32.dll */
         {"DisableProcessWindowsGhosting", 0u}, /* user32.dll */
@@ -397,6 +414,7 @@ static uint8_t win_import_argument_count(const char *name)
         {"LineTo", 3u}, /* gdi32.dll:481 */
         {"LoadAcceleratorsA", 2u}, /* user32.dll:815 */
         {"LoadCursorA", 2u}, /* user32.dll:819 */
+        {"CopyImage", 5u}, /* user32.dll */
         {"LoadImageA", 6u}, /* user32.dll:825 */
         {"LoadImageW", 6u}, /* user32.dll */
         {"LoadMenuA", 2u}, /* user32.dll:831 */

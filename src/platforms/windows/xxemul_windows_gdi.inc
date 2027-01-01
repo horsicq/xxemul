@@ -996,6 +996,87 @@ static uint64_t win_gdi_pat_blt(xxemul_windows *process, const uint64_t *arg, xx
 #include "xxemul_windows_gdi_shapes.inc"
 #include "xxemul_windows_gdi_text.inc"
 
+/* CopyImage(image, type, width, height, flags) */
+static uint64_t win_gdi_copy_image(xxemul_windows *p, const uint64_t *arg, xxemul_status *status)
+{
+    const uint32_t type = (uint32_t)arg[1], flags = (uint32_t)arg[4];
+    win_gui_object *source = win_gui_at(p, arg[0]), *copy;
+    int32_t cx = (int32_t)arg[2], cy = (int32_t)arg[3];
+    uint64_t handle;
+    if (type > 2u) {
+        p->last_error = 87u;
+        return 0u;
+    }
+    if (!source || (type ? source->kind != WIN_GUI_ICON && source->kind != WIN_GUI_CURSOR : source->kind != WIN_GUI_BITMAP)) {
+        p->last_error = type ? 1402u : 6u; /* ERROR_INVALID_CURSOR_HANDLE, ERROR_INVALID_HANDLE */
+        return 0u;
+    }
+    if (type) {
+        /* A size, a mask or a deleted original is not supported for icons. */
+        win_allocation *image = win_find_allocation(p, source->resource);
+        uint64_t data = 0u;
+        uint8_t *bytes;
+        if (cx || cy || (flags & ~UINT32_C(0x40))) {
+            *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            return 0u;
+        }
+        if (image && image->heap_owner == UINT64_MAX) { /* an image of its own, not one in a module */
+            bytes = (uint8_t *)malloc(source->resource_size ? source->resource_size : 1u);
+            data = bytes ? win_heap_alloc(p, source->resource_size) : 0u;
+            if (!data || !win_read(p, source->resource, bytes, source->resource_size) || !win_write(p, data, bytes, source->resource_size)) {
+                free(bytes);
+                p->last_error = 8u;
+                return 0u;
+            }
+            free(bytes);
+            win_find_allocation(p, data)->heap_owner = UINT64_MAX;
+        }
+        handle = win_gui_new(p, source->kind, 0u);
+        if (!handle) {
+            if (data) win_allocation_release(p, win_find_allocation(p, data));
+            p->last_error = 8u;
+            return 0u;
+        }
+        copy = win_gui_at(p, handle);
+        const uint32_t generation = copy->generation;
+        *copy = *source;
+        copy->generation = generation;
+        copy->style = 0u; /* DestroyIcon may free it, unlike a shared icon */
+        if (data) copy->resource = data;
+        return handle;
+    }
+    if ((flags & ~UINT32_C(0x600c)) || ((flags & 0x2000u) && !source->dib_section && source->style != 1u)) {
+        /* LR_MONOCHROME, or a section made from a color device bitmap */
+        *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        return 0u;
+    }
+    if (!cx) cx = source->width;
+    if (!cy) cy = source->height;
+    if (cx <= 0 || cy <= 0 || cx > 8192 || cy > 8192) {
+        *status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        return 0u;
+    }
+    const int scaled = cx != source->width || cy != source->height;
+    win_dib_section mono = {.colors = {0u, 0xffffffu}, .color_count = 2u};
+    win_put16(mono.header + 12u, 1u);
+    win_put16(mono.header + 14u, 1u);
+    handle = flags & 0x2000u ? win_gdi_dib_bitmap(p, cx, cy, source->dib_section ? source->dib_section : &mono) :
+        win_gdi_bitmap(p, cx, cy, source->style == 1u && !source->dib_section ? 1u : 32u);
+    if (!handle) return 0u;
+    copy = win_gui_at(p, handle);
+    source = win_gui_at(p, arg[0]);
+    for (int32_t y = 0; y < cy; ++y)
+        for (int32_t x = 0; x < cx; ++x)
+            win_gdi_pixel_store(p, copy, x, y, win_gdi_pixel(p, source, win_gdi_stretched(x, source->width, cx, 0),
+                                                              win_gdi_stretched(y, source->height, cy, 0)));
+    if (flags & 8u) { /* LR_COPYDELETEORG */
+        uint64_t deleted;
+        (void)win_gdi_call(p, "DeleteObject", arg, &deleted, status);
+    }
+    if (scaled) p->last_error = 6u; /* as in Windows, which still succeeds */
+    return handle;
+}
+
 static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,uint64_t *result,xxemul_status *status)
 {
     win_gui_object *o;
@@ -1214,6 +1295,10 @@ static int win_gdi_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
     }
     if (win_equal(name, "LoadBitmapA") || win_equal(name, "LoadBitmapW")) {
         *result = win_gdi_load_bitmap(p, arg[0], arg[1], win_suffix(name, "W"));
+        return 1;
+    }
+    if (win_equal(name, "CopyImage")) {
+        *result = win_gdi_copy_image(p, arg, status);
         return 1;
     }
     if(win_equal(name,"StretchDIBits"))return win_stretch_dib(p,arg,result,status);

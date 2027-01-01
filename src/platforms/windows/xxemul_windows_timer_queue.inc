@@ -88,3 +88,42 @@ static uint32_t win_timer_queue_call(xxemul_windows *p, win_tp_operation op, con
     *result = 1u;
     return 0u;
 }
+
+/* timeSetEvent(delay, resolution, procedure, user, flags) and timeKillEvent(timer).
+ * Neither changes the last error. */
+static uint32_t win_multimedia_timer(xxemul_windows *p, win_tp_operation op, const uint64_t *a, uint64_t *result)
+{
+    win_tp_state *state = p->threadpool;
+    if (op == WIN_TP_MULTIMEDIA_KILL) {
+        win_tp_object *timer = win_tp_object_at(state, (uint32_t)a[0], WIN_TP_TIMER);
+        win_thread_context *thread = &p->threads[p->thread_current];
+        *result = 0u;
+        if (!(uint32_t)a[0]) return 0u;
+        if (!timer || !timer->multimedia) {
+            *result = 97u; /* TIMERR_NOCANDO */
+            return 0u;
+        }
+        win_timer_queue_stop(state, timer);
+        if ((timer->multimedia & WIN_MULTIMEDIA_SYNCHRONOUS) && timer->running && !(thread->tp_job && thread->tp_job->object == timer)) {
+            ++timer->waiters;
+            thread->tp_wait = timer;
+            thread->blocked = WIN_TP_CALLBACK_WAIT;
+            thread->deadline = UINT64_MAX;
+        }
+        win_tp_reap(state);
+        return 0u;
+    }
+    const uint32_t delay = (uint32_t)a[0], flags = (uint32_t)a[4];
+    /* Windows accepts a null procedure; nothing is called then. */
+    const int event = (flags & 0x10u) || !a[2];
+    const uint64_t request[] = {event ? 1u : a[2], event ? a[2] : a[3], 0u};
+    uint64_t id;
+    *result = 0u;
+    if (!delay || delay > 1000000u || win_tp_create_object(p, WIN_TP_TIMER, request, &id)) return 0u;
+    win_tp_object *timer = state->objects;
+    timer->multimedia = (uint8_t)((event ? WIN_MULTIMEDIA_EVENT : WIN_MULTIMEDIA_CALLBACK) |
+                                  ((flags & 0x100u) ? WIN_MULTIMEDIA_SYNCHRONOUS : 0));
+    win_timer_queue_arm(p, timer, delay, (flags & 1u) ? delay : 0u);
+    *result = id;
+    return 0u;
+}

@@ -473,6 +473,10 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
         status = xxemul_start_process(machine->emulator, format, options->path, workdir, argc, argv);
     }
 #if defined(CX_NATIVE_WINDOWS)
+#if XXEMUL_ENABLE_WINDOWS
+    if (status == XXEMUL_STATUS_OK && options->windows_command_line)
+        status = xxemul_windows_set_command_line(machine->emulator, options->windows_command_line);
+#endif
     if (status == XXEMUL_STATUS_OK && options->administrator)
         status = xxemul_windows_set_guest_administrator(machine->emulator, 1);
     if (status == XXEMUL_STATUS_OK && options->native_amd64)

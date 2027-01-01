@@ -245,16 +245,18 @@ static int win_dll_machine_matches(xxemul_windows *process, uint16_t machine)
     return process->emulator->arch == XXEMUL_ARCH_X86 && machine == (wide ? 0x8664u : 0x14cu);
 }
 
+#define WIN_DLL_HOST_PATH UINT32_C(0x80000000) /* the name is a host path: a language file */
 static uint64_t win_dll_load(xxemul_windows *process,const char *name,uint32_t flags)
 {
-    char host[2048];FILE *file;long length;uint8_t *raw=NULL;xxemul *mapped=NULL;
+    char host[2048];FILE *file;const int resources=(flags&1u)!=0u;int pe64=win_word_size(process->emulator)==8u;long length;uint8_t *raw=NULL;xxemul *mapped=NULL;
     uint32_t nt,optional,image_size,entry,dir_offset,headers,section_count;uint16_t optional_size;
     uint64_t allocation=0u,mapping=0u,base;size_t i,slot;win_module *module;xxemul_status status;uint32_t generation;
     process->last_error=0u;
     if(process->emulator->arch!=XXEMUL_ARCH_X86 && process->emulator->arch!=XXEMUL_ARCH_ARM){process->last_error=120u;return 0u;}
     if(process->dll_exiting){process->last_error=1115u;return 0u;}
-    if(flags&~UINT32_C(1)){process->last_error=120u;return 0u;}
-    {
+    if(flags&~(WIN_DLL_HOST_PATH|1u)){process->last_error=120u;return 0u;}
+    if(flags&WIN_DLL_HOST_PATH){if(!win_copy(host,sizeof(host),name)){process->last_error=206u;return 0u;}}
+    else{
         int redirected=win_actctx_host_path(process,name,host,sizeof(host));
         if(redirected<0)return 0u;
         if(!redirected&&!win_dll_host_path(process,name,host,sizeof(host))){process->last_error=126u;return 0u;}
@@ -271,21 +273,24 @@ static uint64_t win_dll_load(xxemul_windows *process,const char *name,uint32_t f
     if(fseek(file,0,SEEK_END)!=0||(length=ftell(file))<0 || length>WIN_MAX_IO || fseek(file,0,SEEK_SET)!=0){fclose(file);process->last_error=193u;return 0u;}
     if(length<64 || !(raw=(uint8_t*)malloc((size_t)length))){fclose(file);process->last_error=length<64?193u:8u;return 0u;}
     if(fread(raw,1,(size_t)length,file)!=(size_t)length){fclose(file);free(raw);process->last_error=193u;return 0u;}fclose(file);
-    nt=win_le32(raw+0x3c);optional=nt+24u;dir_offset=win_word_size(process->emulator)==8u?112u:96u;
+    nt=win_le32(raw+0x3c);optional=nt+24u;
+    /* The resources of a data file are read whatever its machine is. */
+    if(resources&&nt<=(uint32_t)length-26u)pe64=win_le16(raw+optional)==0x20bu;
+    dir_offset=pe64?112u:96u;
     if(raw[0]!='M'||raw[1]!='Z'||nt>(uint32_t)length-24u||memcmp(raw+nt,"PE\0\0",4u) ||
-       !win_dll_machine_matches(process,win_le16(raw+nt+4u))||!(win_le16(raw+nt+22u)&0x2000u))goto invalid;
+       (!resources&&(!win_dll_machine_matches(process,win_le16(raw+nt+4u))||!(win_le16(raw+nt+22u)&0x2000u))))goto invalid;
     optional_size=win_le16(raw+nt+20u);
     if(optional_size<dir_offset+16u*8u || optional_size>(uint32_t)length || optional>(uint32_t)length-optional_size ||
-       win_le16(raw+optional)!=(win_word_size(process->emulator)==8u?0x20bu:0x10bu))goto invalid;
+       win_le16(raw+optional)!=(pe64?0x20bu:0x10bu))goto invalid;
     if(win_trace_enabled())fprintf(stderr,"[xxemul native] header machine=%x optsz=%u magic=%x\n",(unsigned)win_le16(raw+nt+4u),(unsigned)optional_size,(unsigned)win_le16(raw+optional));
     image_size=win_le32(raw+optional+56u);entry=win_le32(raw+optional+16u);headers=win_le32(raw+optional+60u);section_count=win_le16(raw+nt+6u);
     if(!image_size || image_size>WIN_MAX_IO || entry>=image_size || headers>image_size || headers>(uint32_t)length ||
        !section_count || section_count>96u || section_count*40u>(uint32_t)length || optional+optional_size>(uint32_t)length-section_count*40u)goto invalid;
     /* Native delay imports remain owned by the guest's linker helper. CLR
      * initialization still requires a separate managed-runtime contract. */
-    if(win_le32(raw+optional+dir_offset+14u*8u)||win_le32(raw+optional+dir_offset+14u*8u+4u)){
+    if(!resources&&(win_le32(raw+optional+dir_offset+14u*8u)||win_le32(raw+optional+dir_offset+14u*8u+4u))){
         process->last_error=120u;goto failed;}
-    {uint32_t delay_error=win_dll_delay_validate(raw,(size_t)length,optional,optional_size,image_size,dir_offset,win_word_size(process->emulator));
+    {uint32_t delay_error=resources?0u:win_dll_delay_validate(raw,(size_t)length,optional,optional_size,image_size,dir_offset,win_word_size(process->emulator));
      /* Delay-load imports stay with the guest linker helper; a real vendor DLL
       * (MFC80) may carry a descriptor form this bounded validator does not
       * recognise. Loading it with delay imports ignored is safer than
@@ -301,7 +306,8 @@ static uint64_t win_dll_load(xxemul_windows *process,const char *name,uint32_t f
         allocation=win_heap_alloc(process,(((uint64_t)image_size+4095u)&~UINT64_C(4095))+0xffffu);if(!allocation){process->last_error=8u;goto failed;}
         base=(allocation+0xffffu)&~UINT64_C(0xffff);
     }
-    mapped=xxemul_create_image_at(win_word_size(process->emulator)==8u?XXEMUL_IMAGE_PE64:XXEMUL_IMAGE_PE32,raw,(size_t)length,base,&status);
+    mapped=xxemul_create_image_at(pe64?XXEMUL_IMAGE_PE64:XXEMUL_IMAGE_PE32,raw,(size_t)length,
+                                  pe64||win_word_size(process->emulator)==4u?base:0u,&status);
     if(!mapped){process->last_error=status==XXEMUL_STATUS_OUT_OF_MEMORY?8u:193u;goto failed;}
     mapping=0u; /* Owned by the module from here on. */
     module=&process->modules[slot];generation=++process->dll_generation;

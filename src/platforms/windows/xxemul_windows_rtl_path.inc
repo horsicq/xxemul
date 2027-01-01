@@ -109,9 +109,62 @@ static xxemul_status win_rtl_dos_path(xxemul_windows *process, const char *name,
     return XXEMUL_STATUS_OK;
 }
 
+static int win_rtl_text_names(const char *name)
+{
+    return win_equal(name, "RtlUnicodeToOemN") || win_equal(name, "RtlUnicodeToMultiByteN") || win_equal(name, "RtlOemToUnicodeN") ||
+           win_equal(name, "RtlMultiByteToUnicodeN") || win_equal(name, "RtlUnicodeToMultiByteSize") || win_equal(name, "RtlMultiByteToUnicodeSize");
+}
+
+/* (destination, bytes, *written, source, bytes) and (*bytes, source, bytes).
+ * Text that does not fit is cut. Only the OEM functions report it. */
+static xxemul_status win_rtl_text(xxemul_windows *process, const char *name, const uint64_t *arg, uint64_t *result)
+{
+    const int oem = strstr(name, "Oem") != NULL, narrow = win_prefix(name, "RtlUnicode"), size_only = win_suffix(name, "Size");
+    /* RtlUnicodeToOemN of Windows 11 24H2 writes the ANSI code page. */
+    const int oem_page = oem && (!narrow || win_version(process)->build < 26100u);
+    const uint64_t source = arg[size_only ? 1 : 3];
+    const size_t from = narrow ? 2u : 1u, to = narrow ? 1u : 2u;
+    size_t units = (size_t)(uint32_t)arg[size_only ? 2 : 4] / from, room = (size_t)(uint32_t)arg[1] / to;
+    uint8_t *input;
+    int cut = 0;
+    *result = 0u;
+    if (size_only) return win_store(process, arg[0], 4u, units * to) ? XXEMUL_STATUS_OK : XXEMUL_STATUS_ADDRESS_FAULT;
+    if (units > room) {
+        cut = 1;
+        units = room;
+    }
+    if (units > WIN_MAX_IO / 4u) return XXEMUL_STATUS_LIMIT_REACHED;
+    input = (uint8_t *)malloc(units * 2u + 1u);
+    if (!input) return XXEMUL_STATUS_OUT_OF_MEMORY;
+    if (units && !win_read(process, source, input, units * from)) {
+        free(input);
+        return XXEMUL_STATUS_ADDRESS_FAULT;
+    }
+    for (size_t step = 0u; step < units; ++step) {
+        const size_t i = narrow ? step : units - 1u - step; /* in place */
+        int substituted = 0;
+        if (narrow) {
+            const uint16_t unit = win_le16(input + 2u * i);
+            uint8_t byte = oem_page ? win_cp437_byte(unit, '?', &substituted) : win_cp1252_byte(unit, '?', &substituted);
+            if (substituted && !oem_page) (void)win_cp1252_best_fit(unit, &byte);
+            input[i] = byte;
+        } else {
+            const uint8_t byte = input[i];
+            win_put16(input + 2u * i, oem_page ? win_cp437_unit(byte) : byte >= 0x80u && byte < 0xa0u ? win_cp1252_upper[byte - 0x80u] : byte);
+        }
+    }
+    if ((units && !win_write(process, arg[0], input, units * to)) || (arg[2] && !win_store(process, arg[2], 4u, units * to))) {
+        free(input);
+        return XXEMUL_STATUS_ADDRESS_FAULT;
+    }
+    free(input);
+    if (cut && oem) *result = UINT32_C(0x80000005);
+    return XXEMUL_STATUS_OK;
+}
+
 static int win_rtl_path_names(const char *name)
 {
-    return win_prefix(name, "RtlDosPathNameTo") || win_equal(name, "RtlReleaseRelativeName") || win_equal(name, "RtlFreeUnicodeString") ||
+    return win_rtl_text_names(name) || win_equal(name, "RtlSetLastWin32ErrorAndNtStatusFromNtStatus") || win_prefix(name, "RtlDosPathNameTo") || win_equal(name, "RtlReleaseRelativeName") || win_equal(name, "RtlFreeUnicodeString") ||
            win_equal(name, "RtlCreateUnicodeStringFromAsciiz") || win_prefix(name, "RtlNtStatusToDosError") ||
            win_equal(name, "RtlDisownModuleHeapAllocation") || win_equal(name, "RtlFindLeastSignificantBit") ||
            win_equal(name, "NtSetInformationFile") || win_equal(name, "NtQueryVolumeInformationFile");
@@ -126,6 +179,11 @@ static xxemul_status win_rtl_path_call(xxemul_windows *process, const char *name
     uint64_t value = 0u;
     uint32_t status;
 
+    if (win_equal(name, "RtlSetLastWin32ErrorAndNtStatusFromNtStatus")) {
+        *result = process->last_error = win_rtl_dos_error((uint32_t)arg[0]);
+        return XXEMUL_STATUS_OK;
+    }
+    if (win_rtl_text_names(name)) return win_rtl_text(process, name, arg, result);
     if (win_prefix(name, "RtlDosPathNameTo")) return win_rtl_dos_path(process, name, arg, result);
     if (win_equal(name, "RtlReleaseRelativeName")) return XXEMUL_STATUS_OK;
     if (win_equal(name, "RtlDisownModuleHeapAllocation")) { *result = 0u; return XXEMUL_STATUS_OK; }

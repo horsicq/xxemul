@@ -122,6 +122,7 @@ typedef struct guest_options {
     uint64_t managed_limit; /* CIL instructions of a .NET program; 0 = library default */
     xxemul_windows_version windows_version;
     int windows_version_set; /* chosen on the command line, the default too */
+    const char *windows_command_line; /* exact text after the program name, instead of argv */
     xxemul_windows_dep windows_dep;
     int windows_dep_set; /* chosen on the command line, auto too */
     xxemul_windows_analysis_profile windows_analysis;

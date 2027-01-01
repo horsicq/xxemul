@@ -980,6 +980,12 @@ typedef enum xxemul_windows_dep {
 } xxemul_windows_dep;
 XXEMUL_API xxemul_status xxemul_windows_set_dep(xxemul *emulator, xxemul_windows_dep dep);
 
+/* The exact text after the program name on the command line of a Windows
+ * guest (UTF-8). xxemul_start_process() quotes its arguments; programs such as
+ * find.exe read the quotes themselves. The text is also split into argv. Call
+ * it after xxemul_start_process() and before the first step. */
+XXEMUL_API xxemul_status xxemul_windows_set_command_line(xxemul *emulator, const char *arguments);
+
 XXEMUL_API xxemul_status xxemul_windows_set_guest_administrator(xxemul *emulator, int enabled);
 /** Model an AMD64 system for Windows guest architecture queries. A 32-bit
  * x86 process still executes x86 code. Windows child processes inherit the

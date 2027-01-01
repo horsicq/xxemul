@@ -198,6 +198,17 @@ static int win_sh_call(xxemul_windows *p, const char *name, const uint64_t *arg,
     } else if (win_equal(name, "StrFormatByteSizeA") || win_equal(name, "StrFormatByteSizeW") ||
                win_equal(name, "StrFormatByteSize64A")) {
         *result = win_sh_format_size(p, name, arg, wide);
+    } else if (win_equal(name, "StrChrA") || win_equal(name, "StrChrW") || win_equal(name, "StrRChrA") || win_equal(name, "StrRChrW")) {
+        /* StrChr(text, character), StrRChr(text, end or NULL, character) */
+        const int last = win_prefix(name, "StrR");
+        const uint8_t width = wide ? 2u : 1u;
+        const uint64_t wanted = arg[last ? 2 : 1] & (wide ? 0xffffu : 0xffu);
+        uint64_t ch;
+        for (uint64_t at = arg[0]; at && !(last && arg[1] && at >= arg[1]) && win_load(p, at, width, &ch) && ch; at += width)
+            if (ch == wanted) {
+                *result = at;
+                if (!last) break;
+            }
     } else if (win_equal(name, "StrToIntA") || win_equal(name, "StrToIntW")) {
         uint64_t ch, cursor = arg[0];
         uint8_t width = wide ? 2u : 1u;
@@ -213,7 +224,9 @@ static int win_sh_call(xxemul_windows *p, const char *name, const uint64_t *arg,
     } else {
         int match = win_equal(name, "PathMatchSpecA") || win_equal(name, "PathMatchSpecW");
         int logical = win_equal(name, "StrCmpLogicalW");
-        if (!match && !logical && !win_equal(name, "StrStrIA") && !win_equal(name, "StrStrIW")) return 0;
+        int any = win_equal(name, "StrPBrkA") || win_equal(name, "StrPBrkW"); /* one of the characters */
+        int exact = any || win_equal(name, "StrStrA") || win_equal(name, "StrStrW");
+        if (!match && !logical && !exact && !win_equal(name, "StrStrIA") && !win_equal(name, "StrStrIW")) return 0;
         uint16_t *a = malloc(2u * WIN_FULL_PATH_CAPACITY * sizeof(*a));
         if (!a) { p->last_error = 8u; return 1; }
         uint16_t *b = a + WIN_FULL_PATH_CAPACITY;
@@ -223,8 +236,9 @@ static int win_sh_call(xxemul_windows *p, const char *name, const uint64_t *arg,
             else if (logical) *result = (uint32_t)win_sh_logical(a, b);
             else for (size_t i = 0u; a[i] && b[0]; ++i) {
                 size_t j = 0u;
-                while (b[j] && win_reg_fold(a[i + j]) == win_reg_fold(b[j])) ++j;
-                if (!b[j]) { *result = arg[0] + i * (wide ? 2u : 1u); break; }
+                if (any) while (b[j] && a[i] != b[j]) ++j;
+                else while (b[j] && (exact ? a[i + j] == b[j] : win_reg_fold(a[i + j]) == win_reg_fold(b[j]))) ++j;
+                if (any ? b[j] != 0u : !b[j]) { *result = arg[0] + i * (wide ? 2u : 1u); break; }
             }
         }
         free(a);

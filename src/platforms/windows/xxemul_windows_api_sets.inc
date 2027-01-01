@@ -1,6 +1,7 @@
 /* Generated from the forwarder DLLs in System32\\downlevel and SysWOW64\\downlevel of Windows 10.0.26100
  * and from the import libraries of the Windows SDK, hosts from apisetschema.dll (kernelbase as kernel32, combase as
- * ole32, sechost as advapi32, which this library models). Complete export lists, sorted for binary search. */
+ * ole32, sechost as advapi32, which this library models), and from the contracts that the programs of System32 import.
+ * Complete export lists, sorted for binary search. */
 static const char *const win_api_set_names_0[] = {
     "CreateNewAdvertisingId", "EnableAdvertisingId", "EnableAdvertisingIdForUser", "QueryAdvertisingId", "QueryAdvertisingIdStatus",
     "QueryAdvertisingIdStatusForUser",
@@ -114,8 +115,12 @@ static const char *const win_api_set_names_21[] = {
     "ObjectStublessClient7", "ObjectStublessClient8", "ObjectStublessClient9",
 };
 static const char *const win_api_set_names_22[] = {
-    "CoGetInstanceFromFile", "CoGetInstanceFromIStorage", "CoGetSystemSecurityPermissions", "CoRegisterInitializeSpy", "CoRegisterMallocSpy",
-    "CoRegisterMessageFilter", "CoRevokeInitializeSpy", "CoRevokeMallocSpy",
+    "CLSIDFromOle1Class", "CoDeactivateObject", "CoGetActivationState", "CoGetApartmentID", "CoGetCallState", "CoGetErrorInfo",
+    "CoGetInstanceFromFile", "CoGetInstanceFromIStorage", "CoGetModuleArchitecture", "CoGetModuleType", "CoGetProcessIdentifier",
+    "CoGetSystemSecurityPermissions", "CoPopServiceDomain", "CoPushServiceDomain", "CoReactivateObject", "CoRegisterInitializeSpy",
+    "CoRegisterMallocSpy", "CoRegisterMessageFilter", "CoRegisterRacActivationToken", "CoRegisterSurrogateEx", "CoRetireServer",
+    "CoRevokeInitializeSpy", "CoRevokeMallocSpy", "CoRevokeRacActivationToken", "CoSetErrorInfo", "FreePropVariantArrayWorker",
+    "InternalCoStdMarshalObject", "InternalServerExceptionFilter", "InternalTlsAllocData", "UpdateDCOMSettings",
 };
 static const char *const win_api_set_names_23[] = {
     "ClearCommBreak", "ClearCommError", "EscapeCommFunction", "GetCommConfig", "GetCommMask", "GetCommModemStatus", "GetCommProperties",
@@ -175,7 +180,8 @@ static const char *const win_api_set_names_36[] = {
     "DebugBreak", "IsDebuggerPresent", "OutputDebugStringA", "OutputDebugStringW",
 };
 static const char *const win_api_set_names_37[] = {
-    "CheckRemoteDebuggerPresent", "ContinueDebugEvent", "DebugActiveProcess", "DebugActiveProcessStop", "WaitForDebugEvent",
+    "CheckRemoteDebuggerPresent", "ContinueDebugEvent", "DebugActiveProcess", "DebugActiveProcessStop", "DebugBreak",
+    "IsDebuggerPresent", "WaitForDebugEvent",
 };
 static const char *const win_api_set_names_38[] = {
     "WaitForDebugEventEx",
@@ -199,8 +205,8 @@ static const char *const win_api_set_names_44[] = {
     "GetErrorMode", "GetLastError", "RaiseException", "SetErrorMode", "SetLastError", "SetUnhandledExceptionFilter", "UnhandledExceptionFilter",
 };
 static const char *const win_api_set_names_45[] = {
-    "AddVectoredContinueHandler", "AddVectoredExceptionHandler", "RemoveVectoredContinueHandler", "RemoveVectoredExceptionHandler",
-    "RestoreLastError",
+    "AddVectoredContinueHandler", "AddVectoredExceptionHandler", "GetLastError", "RaiseException", "RemoveVectoredContinueHandler",
+    "RemoveVectoredExceptionHandler", "RestoreLastError", "SetLastError", "SetUnhandledExceptionFilter", "UnhandledExceptionFilter",
 };
 static const char *const win_api_set_names_46[] = {
     "RaiseFailFastException",
@@ -245,21 +251,23 @@ static const char *const win_api_set_names_58[] = {
     "GetFileAttributesExFromAppW", "MoveFileFromAppW", "RemoveDirectoryFromAppW", "ReplaceFileFromAppW", "SetFileAttributesFromAppW",
 };
 static const char *const win_api_set_names_59[] = {
-    "CompareFileTime", "CreateDirectoryA", "CreateDirectoryW", "CreateFileA", "CreateFileW", "DefineDosDeviceW", "DeleteFileA", "DeleteFileW",
-    "DeleteVolumeMountPointW", "FileTimeToLocalFileTime", "FindClose", "FindCloseChangeNotification", "FindFirstChangeNotificationA",
-    "FindFirstChangeNotificationW", "FindFirstFileA", "FindFirstFileExA", "FindFirstFileExW", "FindFirstFileNameW", "FindFirstFileW",
-    "FindFirstVolumeW", "FindNextChangeNotification", "FindNextFileA", "FindNextFileNameW", "FindNextFileW", "FindNextVolumeW", "FindVolumeClose",
-    "FlushFileBuffers", "GetDiskFreeSpaceA", "GetDiskFreeSpaceExA", "GetDiskFreeSpaceExW", "GetDiskFreeSpaceW", "GetDriveTypeA", "GetDriveTypeW",
-    "GetFileAttributesA", "GetFileAttributesExA", "GetFileAttributesExW", "GetFileAttributesW", "GetFileInformationByHandle", "GetFileSize",
-    "GetFileSizeEx", "GetFileTime", "GetFileType", "GetFinalPathNameByHandleA", "GetFinalPathNameByHandleW", "GetFullPathNameA", "GetFullPathNameW",
+    "CompareFileTime", "CreateDirectoryA", "CreateDirectoryW", "CreateFileA", "CreateFileW", "DefineDosDeviceW", "DeleteFileA",
+    "DeleteFileW", "DeleteVolumeMountPointW", "FileTimeToLocalFileTime", "FileTimeToSystemTime", "FindClose",
+    "FindCloseChangeNotification", "FindFirstChangeNotificationA", "FindFirstChangeNotificationW", "FindFirstFileA", "FindFirstFileExA",
+    "FindFirstFileExW", "FindFirstFileNameW", "FindFirstFileW", "FindFirstVolumeW", "FindNextChangeNotification", "FindNextFileA",
+    "FindNextFileNameW", "FindNextFileW", "FindNextVolumeW", "FindVolumeClose", "FlushFileBuffers", "GetDiskFreeSpaceA",
+    "GetDiskFreeSpaceExA", "GetDiskFreeSpaceExW", "GetDiskFreeSpaceW", "GetDriveTypeA", "GetDriveTypeW", "GetFileAttributesA",
+    "GetFileAttributesExA", "GetFileAttributesExW", "GetFileAttributesW", "GetFileInformationByHandle", "GetFileSize", "GetFileSizeEx",
+    "GetFileTime", "GetFileType", "GetFinalPathNameByHandleA", "GetFinalPathNameByHandleW", "GetFullPathNameA", "GetFullPathNameW",
     "GetLogicalDriveStringsW", "GetLogicalDrives", "GetLongPathNameA", "GetLongPathNameW", "GetShortPathNameW", "GetTempFileNameW",
     "GetVolumeInformationByHandleW", "GetVolumeInformationW", "GetVolumePathNameW", "LocalFileTimeToFileTime", "LockFile", "LockFileEx",
-    "QueryDosDeviceW", "ReadFile", "ReadFileEx", "ReadFileScatter", "RemoveDirectoryA", "RemoveDirectoryW", "SetEndOfFile", "SetFileAttributesA",
-    "SetFileAttributesW", "SetFileInformationByHandle", "SetFilePointer", "SetFilePointerEx", "SetFileTime", "SetFileValidData", "UnlockFile",
-    "UnlockFileEx", "WriteFile", "WriteFileEx", "WriteFileGather",
+    "QueryDosDeviceW", "ReadFile", "ReadFileEx", "ReadFileScatter", "RemoveDirectoryA", "RemoveDirectoryW", "SetEndOfFile",
+    "SetFileAttributesA", "SetFileAttributesW", "SetFileInformationByHandle", "SetFilePointer", "SetFilePointerEx", "SetFileTime",
+    "SetFileValidData", "UnlockFile", "UnlockFileEx", "WriteFile", "WriteFileEx", "WriteFileGather",
 };
 static const char *const win_api_set_names_60[] = {
-    "CreateFile2", "GetTempPathW", "GetVolumeNameForVolumeMountPointW", "GetVolumePathNamesForVolumeNameW",
+    "CreateFile2", "CreateFileW", "GetFileAttributesExW", "GetTempPathW", "GetVolumeNameForVolumeMountPointW",
+    "GetVolumePathNamesForVolumeNameW", "ReadFile", "SetFilePointer", "WriteFile",
 };
 static const char *const win_api_set_names_61[] = {
     "GetCompressedFileSizeA", "GetCompressedFileSizeW", "SetFileIoOverlappedRange",
@@ -272,7 +280,7 @@ static const char *const win_api_set_names_63[] = {
     "GetDiskSpaceInformationA", "GetDiskSpaceInformationW", "GetTempPath2A", "GetTempPath2W",
 };
 static const char *const win_api_set_names_64[] = {
-    "AreShortNamesEnabled",
+    "AreShortNamesEnabled", "GetTempPath2A", "GetTempPath2W",
 };
 static const char *const win_api_set_names_65[] = {
     "CreateDirectory2A", "CreateDirectory2W", "CreateFile3", "DeleteFile2A", "DeleteFile2W", "RemoveDirectory2A", "RemoveDirectory2W",
@@ -317,7 +325,7 @@ static const char *const win_api_set_names_76[] = {
     "InterlockedPushListSList", "QueryDepthSList",
 };
 static const char *const win_api_set_names_77[] = {
-    "InterlockedPushListSListEx",
+    "InitializeSListHead", "InterlockedFlushSList", "InterlockedPushListSListEx",
 };
 static const char *const win_api_set_names_78[] = {
     "CancelIoEx", "CreateIoCompletionPort", "DeviceIoControl", "GetOverlappedResult", "GetQueuedCompletionStatus", "GetQueuedCompletionStatusEx",
@@ -361,13 +369,14 @@ static const char *const win_api_set_names_87[] = {
     "SetMailslotInfo", "SetSystemPowerState", "SetVolumeLabelW", "UnregisterWait", "WTSGetActiveConsoleSessionId", "WaitForMultipleObjects",
 };
 static const char *const win_api_set_names_88[] = {
-    "FindFirstVolumeMountPointW", "FindNextVolumeMountPointW", "FindVolumeMountPointClose", "GetFileAttributesTransactedW", "GetFirmwareType",
-    "GetNumaAvailableMemoryNodeEx", "GetNumaNodeProcessorMask", "GetNumaProcessorNodeEx", "PowerClearRequest", "PowerCreateRequest",
-    "PowerSetRequest", "SetDllDirectoryW", "SetThreadIdealProcessor", "SetVolumeMountPointW", "VerifyVersionInfoW",
+    "CreateSemaphoreW", "FindFirstVolumeMountPointW", "FindNextVolumeMountPointW", "FindVolumeMountPointClose",
+    "GetFileAttributesTransactedW", "GetFirmwareType", "GetNumaAvailableMemoryNodeEx", "GetNumaNodeProcessorMask",
+    "GetNumaProcessorNodeEx", "PowerClearRequest", "PowerCreateRequest", "PowerSetRequest", "SetDllDirectoryW",
+    "SetThreadIdealProcessor", "SetVolumeMountPointW", "VerifyVersionInfoW",
 };
 static const char *const win_api_set_names_89[] = {
-    "GetBinaryTypeW", "Module32First", "Module32Next", "OpenFileMappingA", "Process32First", "Process32Next", "SetTermsrvAppInstallMode",
-    "VerifyVersionInfoA",
+    "GetBinaryTypeW", "Module32First", "Module32Next", "OpenFileMappingA", "OpenMutexA", "Process32First", "Process32Next",
+    "SetTermsrvAppInstallMode", "VerifyVersionInfoA",
 };
 static const char *const win_api_set_names_90[] = {
     "CopyFileTransactedW", "CreateDirectoryTransactedW", "CreateHardLinkTransactedW", "CreateMailslotW", "CreateSymbolicLinkTransactedW",
@@ -402,7 +411,7 @@ static const char *const win_api_set_names_97[] = {
 };
 static const char *const win_api_set_names_98[] = {
     "EnumResourceLanguagesExA", "EnumResourceLanguagesExW", "EnumResourceNamesExA", "EnumResourceNamesExW", "EnumResourceTypesExA",
-    "EnumResourceTypesExW",
+    "EnumResourceTypesExW", "FreeLibrary", "GetModuleHandleW", "GetProcAddress", "LoadLibraryExW",
 };
 static const char *const win_api_set_names_99[] = {
     "AddDllDirectory", "DisableThreadLibraryCalls", "EnumResourceLanguagesExA", "EnumResourceLanguagesExW", "EnumResourceNamesExA",
@@ -483,10 +492,11 @@ static const char *const win_api_set_names_113[] = {
     "WriteProcessMemory",
 };
 static const char *const win_api_set_names_114[] = {
-    "CreateFileMappingFromApp", "CreateFileMappingNumaW", "CreateMemoryResourceNotification", "GetLargePageMinimum", "GetProcessWorkingSetSize",
-    "GetProcessWorkingSetSizeEx", "GetSystemFileCacheSize", "GetWriteWatch", "MapViewOfFileFromApp", "PrefetchVirtualMemory",
-    "QueryMemoryResourceNotification", "ResetWriteWatch", "SetProcessWorkingSetSize", "SetProcessWorkingSetSizeEx", "SetSystemFileCacheSize",
-    "UnmapViewOfFileEx", "VirtualLock", "VirtualUnlock",
+    "CreateFileMappingFromApp", "CreateFileMappingNumaW", "CreateFileMappingW", "CreateMemoryResourceNotification",
+    "GetLargePageMinimum", "GetProcessWorkingSetSize", "GetProcessWorkingSetSizeEx", "GetSystemFileCacheSize", "GetWriteWatch",
+    "MapViewOfFile", "MapViewOfFileFromApp", "PrefetchVirtualMemory", "QueryMemoryResourceNotification", "ResetWriteWatch",
+    "SetProcessWorkingSetSize", "SetProcessWorkingSetSizeEx", "SetSystemFileCacheSize", "UnmapViewOfFile", "UnmapViewOfFileEx",
+    "VirtualAlloc", "VirtualFree", "VirtualLock", "VirtualProtect", "VirtualQuery", "VirtualUnlock",
 };
 static const char *const win_api_set_names_115[] = {
     "AllocateUserPhysicalPages", "AllocateUserPhysicalPagesNuma", "DiscardVirtualMemory", "FreeUserPhysicalPages",
@@ -569,7 +579,7 @@ static const char *const win_api_set_names_136[] = {
     "SetEnvironmentVariableA", "SetEnvironmentVariableW", "SetStdHandle", "SetStdHandleEx",
 };
 static const char *const win_api_set_names_137[] = {
-    "NeedCurrentDirectoryForExePathA", "NeedCurrentDirectoryForExePathW", "SearchPathA",
+    "GetEnvironmentVariableW", "NeedCurrentDirectoryForExePathA", "NeedCurrentDirectoryForExePathW", "SearchPathA",
 };
 static const char *const win_api_set_names_138[] = {
     "PssCaptureSnapshot", "PssDuplicateSnapshot", "PssFreeSnapshot", "PssQuerySnapshot", "PssWalkMarkerCreate", "PssWalkMarkerFree",
@@ -586,9 +596,11 @@ static const char *const win_api_set_names_139[] = {
     "SwitchToThread", "TerminateProcess", "TerminateThread", "TlsAlloc", "TlsFree", "TlsGetValue", "TlsSetValue", "UpdateProcThreadAttribute",
 };
 static const char *const win_api_set_names_140[] = {
-    "FlushInstructionCache", "GetCurrentProcessorNumber", "GetCurrentProcessorNumberEx", "GetCurrentThreadStackLimits", "GetProcessHandleCount",
-    "GetProcessMitigationPolicy", "GetThreadContext", "GetThreadIdealProcessorEx", "GetThreadTimes", "IsProcessorFeaturePresent", "OpenProcess",
-    "SetProcessMitigationPolicy", "SetThreadContext", "SetThreadIdealProcessorEx",
+    "FlushInstructionCache", "GetCurrentProcess", "GetCurrentProcessId", "GetCurrentProcessorNumber", "GetCurrentProcessorNumberEx",
+    "GetCurrentThreadId", "GetCurrentThreadStackLimits", "GetProcessHandleCount", "GetProcessMitigationPolicy", "GetThreadContext",
+    "GetThreadIdealProcessorEx", "GetThreadTimes", "IsProcessorFeaturePresent", "OpenProcess", "SetProcessMitigationPolicy",
+    "SetThreadContext", "SetThreadIdealProcessorEx", "SwitchToThread", "TerminateProcess", "TlsAlloc", "TlsFree", "TlsGetValue",
+    "TlsSetValue",
 };
 static const char *const win_api_set_names_141[] = {
     "GetProcessPriorityBoost", "GetSystemTimes", "GetThreadIOPendingFlag", "GetThreadInformation", "IsProcessCritical", "QueryProtectedPolicy",
@@ -686,8 +698,8 @@ static const char *const win_api_set_names_165[] = {
     "RtlUnwind", "RtlUnwindEx", "RtlVirtualUnwind",
 };
 static const char *const win_api_set_names_166[] = {
-    "RtlAddGrowableFunctionTable", "RtlCompareMemory", "RtlDeleteGrowableFunctionTable", "RtlGrowFunctionTable", "RtlPcToFileHeader",
-    "RtlRaiseException",
+    "RtlAddGrowableFunctionTable", "RtlCaptureContext", "RtlCompareMemory", "RtlDeleteGrowableFunctionTable", "RtlGrowFunctionTable",
+    "RtlLookupFunctionEntry", "RtlPcToFileHeader", "RtlRaiseException", "RtlUnwindEx", "RtlVirtualUnwind",
 };
 static const char *const win_api_set_names_167[] = {
     "RtlCaptureContext2",
@@ -769,32 +781,36 @@ static const char *const win_api_set_names_185[] = {
     "CreateSemaphoreA", "CreateSemaphoreExA", "CreateWaitableTimerA", "CreateWaitableTimerExA", "OpenMutexA", "OpenSemaphoreA", "OpenWaitableTimerA",
 };
 static const char *const win_api_set_names_186[] = {
-    "AcquireSRWLockExclusive", "AcquireSRWLockShared", "CancelWaitableTimer", "CreateEventA", "CreateEventExA", "CreateEventExW", "CreateEventW",
-    "CreateMutexA", "CreateMutexExA", "CreateMutexExW", "CreateMutexW", "CreateSemaphoreExW", "CreateWaitableTimerExW", "DeleteCriticalSection",
-    "EnterCriticalSection", "InitializeCriticalSection", "InitializeCriticalSectionAndSpinCount", "InitializeCriticalSectionEx", "InitializeSRWLock",
-    "LeaveCriticalSection", "OpenEventA", "OpenEventW", "OpenMutexW", "OpenSemaphoreW", "OpenWaitableTimerW", "ReleaseMutex",
-    "ReleaseSRWLockExclusive", "ReleaseSRWLockShared", "ReleaseSemaphore", "ResetEvent", "SetCriticalSectionSpinCount", "SetEvent",
-    "SetWaitableTimer", "SetWaitableTimerEx", "SleepEx", "TryAcquireSRWLockExclusive", "TryAcquireSRWLockShared", "TryEnterCriticalSection",
-    "WaitForMultipleObjectsEx", "WaitForSingleObject", "WaitForSingleObjectEx",
+    "AcquireSRWLockExclusive", "AcquireSRWLockShared", "CancelWaitableTimer", "CreateEventA", "CreateEventExA", "CreateEventExW",
+    "CreateEventW", "CreateMutexA", "CreateMutexExA", "CreateMutexExW", "CreateMutexW", "CreateSemaphoreExW", "CreateWaitableTimerExW",
+    "DeleteCriticalSection", "EnterCriticalSection", "InitializeCriticalSection", "InitializeCriticalSectionAndSpinCount",
+    "InitializeCriticalSectionEx", "InitializeSRWLock", "LeaveCriticalSection", "OpenEventA", "OpenEventW", "OpenMutexW", "OpenProcess",
+    "OpenSemaphoreW", "OpenWaitableTimerW", "ReleaseMutex", "ReleaseSRWLockExclusive", "ReleaseSRWLockShared", "ReleaseSemaphore",
+    "ResetEvent", "SetCriticalSectionSpinCount", "SetEvent", "SetWaitableTimer", "SetWaitableTimerEx", "SleepEx",
+    "TryAcquireSRWLockExclusive", "TryAcquireSRWLockShared", "TryEnterCriticalSection", "WaitForMultipleObjectsEx",
+    "WaitForSingleObject", "WaitForSingleObjectEx",
 };
 static const char *const win_api_set_names_187[] = {
-    "DeleteSynchronizationBarrier", "EnterSynchronizationBarrier", "InitOnceBeginInitialize", "InitOnceComplete", "InitOnceExecuteOnce",
-    "InitOnceInitialize", "InitializeConditionVariable", "InitializeSynchronizationBarrier", "SignalObjectAndWait", "Sleep",
-    "SleepConditionVariableCS", "SleepConditionVariableSRW", "WaitOnAddress", "WakeAllConditionVariable", "WakeByAddressAll", "WakeByAddressSingle",
-    "WakeConditionVariable",
+    "CreateEventW", "CreateMutexW", "DeleteCriticalSection", "DeleteSynchronizationBarrier", "EnterCriticalSection",
+    "EnterSynchronizationBarrier", "InitOnceBeginInitialize", "InitOnceComplete", "InitOnceExecuteOnce", "InitOnceInitialize",
+    "InitializeConditionVariable", "InitializeCriticalSection", "InitializeCriticalSectionAndSpinCount",
+    "InitializeSynchronizationBarrier", "LeaveCriticalSection", "ReleaseMutex", "ReleaseSemaphore", "ResetEvent", "SetEvent",
+    "SignalObjectAndWait", "Sleep", "SleepConditionVariableCS", "SleepConditionVariableSRW", "SleepEx", "WaitForSingleObjectEx",
+    "WaitOnAddress", "WakeAllConditionVariable", "WakeByAddressAll", "WakeByAddressSingle", "WakeConditionVariable",
 };
 static const char *const win_api_set_names_188[] = {
     "CreateSemaphoreW", "CreateWaitableTimerW", "WaitForMultipleObjects",
 };
 static const char *const win_api_set_names_189[] = {
     "GetComputerNameExA", "GetComputerNameExW", "GetLocalTime", "GetLogicalProcessorInformation", "GetLogicalProcessorInformationEx",
-    "GetSystemDirectoryA", "GetSystemDirectoryW", "GetSystemInfo", "GetSystemTime", "GetSystemTimeAdjustment", "GetSystemTimeAsFileTime",
-    "GetSystemWindowsDirectoryA", "GetSystemWindowsDirectoryW", "GetTickCount", "GetTickCount64", "GetVersion", "GetVersionExA", "GetVersionExW",
-    "GetWindowsDirectoryA", "GetWindowsDirectoryW", "GlobalMemoryStatusEx", "SetLocalTime",
+    "GetSystemDirectoryA", "GetSystemDirectoryW", "GetSystemInfo", "GetSystemTime", "GetSystemTimeAdjustment",
+    "GetSystemTimeAsFileTime", "GetSystemWindowsDirectoryA", "GetSystemWindowsDirectoryW", "GetTickCount", "GetTickCount64",
+    "GetTimeZoneInformation", "GetVersion", "GetVersionExA", "GetVersionExW", "GetWindowsDirectoryA", "GetWindowsDirectoryW",
+    "GlobalMemoryStatusEx", "SetLocalTime", "SystemTimeToFileTime", "SystemTimeToTzSpecificLocalTime",
 };
 static const char *const win_api_set_names_190[] = {
-    "EnumSystemFirmwareTables", "GetNativeSystemInfo", "GetOsSafeBootMode", "GetProductInfo", "GetSystemFirmwareTable",
-    "GetSystemTimePreciseAsFileTime", "SetComputerNameExW", "SetSystemTime", "VerSetConditionMask",
+    "EnumSystemFirmwareTables", "GetNativeSystemInfo", "GetOsSafeBootMode", "GetProductInfo", "GetSystemFirmwareTable", "GetSystemInfo",
+    "GetSystemTimeAsFileTime", "GetSystemTimePreciseAsFileTime", "SetComputerNameExW", "SetSystemTime", "VerSetConditionMask",
 };
 static const char *const win_api_set_names_191[] = {
     "DnsHostnameToComputerNameExW", "GetPhysicallyInstalledSystemMemory", "InstallELAMCertificateInfo", "SetComputerNameEx2W",
@@ -905,7 +921,7 @@ static const char *const win_api_set_names_220[] = {
     "WerRegisterAppLocalDump", "WerUnregisterAppLocalDump",
 };
 static const char *const win_api_set_names_221[] = {
-    "RegisterApplicationRestart", "UnregisterApplicationRestart",
+    "RegisterApplicationRestart", "UnregisterApplicationRestart", "WerSetMaxProcessHoldMilliseconds",
 };
 static const char *const win_api_set_names_222[] = {
     "GetRestrictedErrorInfo", "RoCaptureErrorContext", "RoFailFastWithErrorContext", "RoGetErrorReportingFlags", "RoOriginateError",
@@ -1982,7 +1998,7 @@ static const struct win_api_set_contract {
     {{"api-ms-win-core-com-l1-1-3.dll", "ole32.dll", ""}, win_api_set_names_19, 2u},
     {{"api-ms-win-core-com-l2-1-1.dll", "coml2.dll", ""}, win_api_set_names_20, 21u},
     {{"api-ms-win-core-com-midlproxystub-l1-1-0.dll", "ole32.dll", ""}, win_api_set_names_21, 73u},
-    {{"api-ms-win-core-com-private-l1-1-0.dll", "ole32.dll", ""}, win_api_set_names_22, 8u},
+    {{"api-ms-win-core-com-private-l1-1-0.dll", "ole32.dll", ""}, win_api_set_names_22, 30u},
     {{"api-ms-win-core-comm-l1-1-0.dll", "kernel32.dll", ""}, win_api_set_names_23, 18u},
     {{"api-ms-win-core-comm-l1-1-1.dll", "kernel32.dll", ""}, win_api_set_names_24, 1u},
     {{"api-ms-win-core-comm-l1-1-2.dll", "kernel32.dll", ""}, win_api_set_names_25, 1u},
@@ -1997,7 +2013,7 @@ static const struct win_api_set_contract {
     {{"api-ms-win-core-datetime-l1-1-1.dll", "kernel32.dll", ""}, win_api_set_names_34, 2u},
     {{"api-ms-win-core-datetime-l1-1-2.dll", "kernel32.dll", ""}, win_api_set_names_35, 1u},
     {{"api-ms-win-core-debug-l1-1-0.dll", "kernel32.dll", ""}, win_api_set_names_36, 4u},
-    {{"api-ms-win-core-debug-l1-1-1.dll", "kernel32.dll", ""}, win_api_set_names_37, 5u},
+    {{"api-ms-win-core-debug-l1-1-1.dll", "kernel32.dll", ""}, win_api_set_names_37, 7u},
     {{"api-ms-win-core-debug-l1-1-2.dll", "kernel32.dll", ""}, win_api_set_names_38, 1u},
     {{"api-ms-win-core-debug-minidump-l1-1-0.dll", "dbgcore.dll", ""}, win_api_set_names_39, 2u},
     {{"api-ms-win-core-delayload-l1-1-0.dll", "kernel32.dll", ""}, win_api_set_names_40, 1u},
@@ -2005,7 +2021,7 @@ static const struct win_api_set_contract {
     {{"api-ms-win-core-enclave-l1-1-0.dll", "kernel32.dll", ""}, win_api_set_names_42, 4u},
     {{"api-ms-win-core-enclave-l1-1-1.dll", "kernel32.dll", ""}, win_api_set_names_43, 5u},
     {{"api-ms-win-core-errorhandling-l1-1-0.dll", "kernel32.dll", ""}, win_api_set_names_44, 7u},
-    {{"api-ms-win-core-errorhandling-l1-1-1.dll", "kernel32.dll", ""}, win_api_set_names_45, 5u},
+    {{"api-ms-win-core-errorhandling-l1-1-1.dll", "kernel32.dll", ""}, win_api_set_names_45, 10u},
     {{"api-ms-win-core-errorhandling-l1-1-2.dll", "kernel32.dll", ""}, win_api_set_names_46, 1u},
     {{"api-ms-win-core-errorhandling-l1-1-3.dll", "kernel32.dll", ""}, win_api_set_names_47, 5u},
     {{"api-ms-win-core-featurestaging-l1-1-0.dll", "shcore.dll", ""}, win_api_set_names_48, 5u},
@@ -2019,12 +2035,12 @@ static const struct win_api_set_contract {
     {{"api-ms-win-core-file-ansi-l1-1-0.dll", "kernel32.dll", ""}, win_api_set_names_56, 9u},
     {{"api-ms-win-core-file-ansi-l2-1-0.dll", "kernel32.dll", ""}, win_api_set_names_57, 5u},
     {{"api-ms-win-core-file-fromapp-l1-1-0.dll", "kernel32.dll", ""}, win_api_set_names_58, 11u},
-    {{"api-ms-win-core-file-l1-1-0.dll", "kernel32.dll", ""}, win_api_set_names_59, 77u},
-    {{"api-ms-win-core-file-l1-2-0.dll", "kernel32.dll", ""}, win_api_set_names_60, 4u},
+    {{"api-ms-win-core-file-l1-1-0.dll", "kernel32.dll", ""}, win_api_set_names_59, 78u},
+    {{"api-ms-win-core-file-l1-2-0.dll", "kernel32.dll", ""}, win_api_set_names_60, 9u},
     {{"api-ms-win-core-file-l1-2-1.dll", "kernel32.dll", ""}, win_api_set_names_61, 3u},
     {{"api-ms-win-core-file-l1-2-2.dll", "kernel32.dll", ""}, win_api_set_names_62, 8u},
     {{"api-ms-win-core-file-l1-2-3.dll", "kernel32.dll", ""}, win_api_set_names_63, 4u},
-    {{"api-ms-win-core-file-l1-2-4.dll", "kernel32.dll", ""}, win_api_set_names_64, 1u},
+    {{"api-ms-win-core-file-l1-2-4.dll", "kernel32.dll", ""}, win_api_set_names_64, 3u},
     {{"api-ms-win-core-file-l1-2-5.dll", "kernel32.dll", ""}, win_api_set_names_65, 7u},
     {{"api-ms-win-core-file-l2-1-0.dll", "kernel32.dll", ""}, win_api_set_names_66, 11u},
     {{"api-ms-win-core-file-l2-1-1.dll", "kernel32.dll", ""}, win_api_set_names_67, 1u},
@@ -2037,7 +2053,7 @@ static const struct win_api_set_contract {
     {{"api-ms-win-core-heap-l2-1-0.dll", "kernel32.dll", ""}, win_api_set_names_74, 7u},
     {{"api-ms-win-core-heap-obsolete-l1-1-0.dll", "kernel32.dll", ""}, win_api_set_names_75, 15u},
     {{"api-ms-win-core-interlocked-l1-1-0.dll", "kernel32.dll", ""}, win_api_set_names_76, 12u},
-    {{"api-ms-win-core-interlocked-l1-2-0.dll", "kernel32.dll", ""}, win_api_set_names_77, 1u},
+    {{"api-ms-win-core-interlocked-l1-2-0.dll", "kernel32.dll", ""}, win_api_set_names_77, 3u},
     {{"api-ms-win-core-io-l1-1-0.dll", "kernel32.dll", ""}, win_api_set_names_78, 7u},
     {{"api-ms-win-core-io-l1-1-1.dll", "kernel32.dll", ""}, win_api_set_names_79, 3u},
     {{"api-ms-win-core-ioring-l1-1-0.dll", "kernel32.dll", ""}, win_api_set_names_80, 12u},
@@ -2048,8 +2064,8 @@ static const struct win_api_set_contract {
     {{"api-ms-win-core-job-l2-1-1.dll", "kernel32.dll", ""}, win_api_set_names_85, 3u},
     {{"api-ms-win-core-kernel32-legacy-ansi-l1-1-0.dll", "kernel32.dll", ""}, win_api_set_names_86, 11u},
     {{"api-ms-win-core-kernel32-legacy-l1-1-0.dll", "kernel32.dll", ""}, win_api_set_names_87, 58u},
-    {{"api-ms-win-core-kernel32-legacy-l1-1-1.dll", "kernel32.dll", ""}, win_api_set_names_88, 15u},
-    {{"api-ms-win-core-kernel32-legacy-l1-1-2.dll", "kernel32.dll", ""}, win_api_set_names_89, 8u},
+    {{"api-ms-win-core-kernel32-legacy-l1-1-1.dll", "kernel32.dll", ""}, win_api_set_names_88, 16u},
+    {{"api-ms-win-core-kernel32-legacy-l1-1-2.dll", "kernel32.dll", ""}, win_api_set_names_89, 9u},
     {{"api-ms-win-core-kernel32-legacy-l1-1-3.dll", "kernel32.dll", ""}, win_api_set_names_90, 14u},
     {{"api-ms-win-core-kernel32-legacy-l1-1-4.dll", "kernel32.dll", ""}, win_api_set_names_91, 1u},
     {{"api-ms-win-core-kernel32-legacy-l1-1-5.dll", "kernel32.dll", ""}, win_api_set_names_92, 2u},
@@ -2058,7 +2074,7 @@ static const struct win_api_set_contract {
     {{"api-ms-win-core-kernel32-private-l1-1-1.dll", "kernel32.dll", ""}, win_api_set_names_95, 1u},
     {{"api-ms-win-core-largeinteger-l1-1-0.dll", "kernel32.dll", ""}, win_api_set_names_96, 1u},
     {{"api-ms-win-core-libraryloader-l1-1-0.dll", "kernel32.dll", ""}, win_api_set_names_97, 23u},
-    {{"api-ms-win-core-libraryloader-l1-1-1.dll", "kernel32.dll", ""}, win_api_set_names_98, 6u},
+    {{"api-ms-win-core-libraryloader-l1-1-1.dll", "kernel32.dll", ""}, win_api_set_names_98, 10u},
     {{"api-ms-win-core-libraryloader-l1-2-0.dll", "kernel32.dll", ""}, win_api_set_names_99, 29u},
     {{"api-ms-win-core-libraryloader-l1-2-1.dll", "kernel32.dll", ""}, win_api_set_names_100, 3u},
     {{"api-ms-win-core-libraryloader-l1-2-2.dll", "kernel32.dll", ""}, win_api_set_names_101, 1u},
@@ -2074,7 +2090,7 @@ static const struct win_api_set_contract {
     {{"api-ms-win-core-localization-obsolete-l1-2-0.dll", "kernel32.dll", ""}, win_api_set_names_111, 10u},
     {{"api-ms-win-core-marshal-l1-1-0.dll", "ole32.dll", ""}, win_api_set_names_112, 96u},
     {{"api-ms-win-core-memory-l1-1-0.dll", "kernel32.dll", ""}, win_api_set_names_113, 16u},
-    {{"api-ms-win-core-memory-l1-1-1.dll", "kernel32.dll", ""}, win_api_set_names_114, 18u},
+    {{"api-ms-win-core-memory-l1-1-1.dll", "kernel32.dll", ""}, win_api_set_names_114, 25u},
     {{"api-ms-win-core-memory-l1-1-2.dll", "kernel32.dll", ""}, win_api_set_names_115, 11u},
     {{"api-ms-win-core-memory-l1-1-3.dll", "kernel32.dll", ""}, win_api_set_names_116, 4u},
     {{"api-ms-win-core-memory-l1-1-4.dll", "kernel32.dll", ""}, win_api_set_names_117, 1u},
@@ -2098,10 +2114,10 @@ static const struct win_api_set_contract {
     {{"api-ms-win-core-privateprofile-l1-1-1.dll", "kernel32.dll", ""}, win_api_set_names_134, 2u},
     {{"api-ms-win-core-processenvironment-ansi-l1-1-0.dll", "kernel32.dll", ""}, win_api_set_names_135, 1u},
     {{"api-ms-win-core-processenvironment-l1-1-0.dll", "kernel32.dll", ""}, win_api_set_names_136, 21u},
-    {{"api-ms-win-core-processenvironment-l1-2-0.dll", "kernel32.dll", ""}, win_api_set_names_137, 3u},
+    {{"api-ms-win-core-processenvironment-l1-2-0.dll", "kernel32.dll", ""}, win_api_set_names_137, 4u},
     {{"api-ms-win-core-processsnapshot-l1-1-0.dll", "kernel32.dll", ""}, win_api_set_names_138, 10u},
     {{"api-ms-win-core-processthreads-l1-1-0.dll", "kernel32.dll", ""}, win_api_set_names_139, 49u},
-    {{"api-ms-win-core-processthreads-l1-1-1.dll", "kernel32.dll", ""}, win_api_set_names_140, 14u},
+    {{"api-ms-win-core-processthreads-l1-1-1.dll", "kernel32.dll", ""}, win_api_set_names_140, 23u},
     {{"api-ms-win-core-processthreads-l1-1-2.dll", "kernel32.dll", ""}, win_api_set_names_141, 9u},
     {{"api-ms-win-core-processthreads-l1-1-3.dll", "kernel32.dll", ""}, win_api_set_names_142, 12u},
     {{"api-ms-win-core-processthreads-l1-1-4.dll", "kernel32.dll", ""}, win_api_set_names_143, 1u},
@@ -2127,7 +2143,7 @@ static const struct win_api_set_contract {
     {{"api-ms-win-core-registry-l1-1-2.dll", "kernel32.dll", ""}, win_api_set_names_163, 2u},
     {{"api-ms-win-core-registry-l2-1-0.dll", "advapi32.dll", ""}, win_api_set_names_164, 33u},
     {{"api-ms-win-core-rtlsupport-l1-1-0.dll", "ntdll.dll", ""}, win_api_set_names_165, 14u},
-    {{"api-ms-win-core-rtlsupport-l1-2-0.dll", "ntdll.dll", ""}, win_api_set_names_166, 6u},
+    {{"api-ms-win-core-rtlsupport-l1-2-0.dll", "ntdll.dll", ""}, win_api_set_names_166, 10u},
     {{"api-ms-win-core-rtlsupport-l1-2-1.dll", "ntdll.dll", ""}, win_api_set_names_167, 1u},
     {{"api-ms-win-core-rtlsupport-l1-2-2.dll", "ntdll.dll", ""}, win_api_set_names_168, 2u},
     {{"api-ms-win-core-shlwapi-legacy-l1-1-0.dll", "shlwapi.dll", ""}, win_api_set_names_169, 88u},
@@ -2147,11 +2163,11 @@ static const struct win_api_set_contract {
     {{"api-ms-win-core-stringansi-l1-1-0.dll", "user32.dll", ""}, win_api_set_names_183, 12u},
     {{"api-ms-win-core-stringloader-l1-1-1.dll", "user32.dll", ""}, win_api_set_names_184, 2u},
     {{"api-ms-win-core-synch-ansi-l1-1-0.dll", "kernel32.dll", ""}, win_api_set_names_185, 7u},
-    {{"api-ms-win-core-synch-l1-1-0.dll", "kernel32.dll", ""}, win_api_set_names_186, 41u},
-    {{"api-ms-win-core-synch-l1-2-0.dll", "kernel32.dll", ""}, win_api_set_names_187, 17u},
+    {{"api-ms-win-core-synch-l1-1-0.dll", "kernel32.dll", ""}, win_api_set_names_186, 42u},
+    {{"api-ms-win-core-synch-l1-2-0.dll", "kernel32.dll", ""}, win_api_set_names_187, 30u},
     {{"api-ms-win-core-synch-l1-2-1.dll", "kernel32.dll", ""}, win_api_set_names_188, 3u},
-    {{"api-ms-win-core-sysinfo-l1-1-0.dll", "kernel32.dll", ""}, win_api_set_names_189, 22u},
-    {{"api-ms-win-core-sysinfo-l1-2-0.dll", "kernel32.dll", ""}, win_api_set_names_190, 9u},
+    {{"api-ms-win-core-sysinfo-l1-1-0.dll", "kernel32.dll", ""}, win_api_set_names_189, 25u},
+    {{"api-ms-win-core-sysinfo-l1-2-0.dll", "kernel32.dll", ""}, win_api_set_names_190, 11u},
     {{"api-ms-win-core-sysinfo-l1-2-1.dll", "kernel32.dll", ""}, win_api_set_names_191, 5u},
     {{"api-ms-win-core-sysinfo-l1-2-2.dll", "kernel32.dll", ""}, win_api_set_names_192, 1u},
     {{"api-ms-win-core-sysinfo-l1-2-3.dll", "kernel32.dll", ""}, win_api_set_names_193, 5u},
@@ -2183,7 +2199,7 @@ static const struct win_api_set_contract {
     {{"api-ms-win-core-windowserrorreporting-l1-1-0.dll", "kernel32.dll", ""}, win_api_set_names_218, 12u},
     {{"api-ms-win-core-windowserrorreporting-l1-1-1.dll", "kernel32.dll", ""}, win_api_set_names_219, 6u},
     {{"api-ms-win-core-windowserrorreporting-l1-1-2.dll", "kernel32.dll", ""}, win_api_set_names_220, 2u},
-    {{"api-ms-win-core-windowserrorreporting-l1-1-3.dll", "kernel32.dll", ""}, win_api_set_names_221, 2u},
+    {{"api-ms-win-core-windowserrorreporting-l1-1-3.dll", "kernel32.dll", ""}, win_api_set_names_221, 3u},
     {{"api-ms-win-core-winrt-error-l1-1-0.dll", "ole32.dll", ""}, win_api_set_names_222, 11u},
     {{"api-ms-win-core-winrt-error-l1-1-1.dll", "ole32.dll", ""}, win_api_set_names_223, 8u},
     {{"api-ms-win-core-winrt-l1-1-0.dll", "ole32.dll", ""}, win_api_set_names_224, 9u},

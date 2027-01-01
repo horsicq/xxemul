@@ -510,6 +510,71 @@ static xxemul_status win_nls_compare_ordinal(xxemul_windows *p, const uint64_t *
     return XXEMUL_STATUS_OK;
 }
 
+/* FindStringOrdinal(flags, text, count, value, count, ignore case) */
+static xxemul_status win_nls_find_ordinal(xxemul_windows *p, const uint64_t *arg, uint64_t *result)
+{
+    const uint32_t flags = (uint32_t)arg[0], ignore_case = (uint32_t)arg[5];
+    const int32_t counts[2] = {(int32_t)arg[2], (int32_t)arg[4]};
+    uint16_t *text[2] = {NULL, NULL};
+    uint32_t length[2] = {0u, 0u};
+    int terminated;
+    *result = UINT32_MAX;
+    p->last_error = 0u;
+    if (flags && flags != 0x100000u && flags != 0x200000u && flags != 0x400000u && flags != 0x800000u) p->last_error = 1004u;
+    else if (!arg[1] || !arg[3] || counts[0] < -1 || counts[1] < -1 || ignore_case > 1u) p->last_error = 87u;
+    if (p->last_error) return XXEMUL_STATUS_OK;
+    for (size_t i = 0u; i < 2u; ++i) {
+        length[i] = win_nls_read_utf16(p, arg[i * 2u + 1u], counts[i], &text[i], &terminated);
+        if (!text[i]) {
+            free(text[0]);
+            return XXEMUL_STATUS_ADDRESS_FAULT;
+        }
+        for (uint32_t at = 0u; ignore_case && at < length[i]; ++at) text[i][at] = win_nls_towupper(text[i][at]);
+    }
+    p->last_error = 0u;
+    if (length[1] <= length[0]) {
+        const uint32_t last = length[0] - length[1];
+        const int backward = (flags & 0xa00000u) != 0u; /* ENDSWITH, FROMEND */
+        const uint32_t tries = flags & 0x300000u ? 1u : last + 1u;
+        for (uint32_t i = 0u; i < tries; ++i) {
+            const uint32_t at = backward ? last - i : i;
+            if (memcmp(text[0] + at, text[1], (size_t)length[1] * 2u)) continue;
+            *result = at;
+            break;
+        }
+    }
+    free(text[0]);
+    free(text[1]);
+    return XXEMUL_STATUS_OK;
+}
+
+/* StrTrimA/W(text, characters): cuts them from both ends in place. */
+static xxemul_status win_shell_trim(xxemul_windows *p, const uint64_t *arg, unsigned unit, uint64_t *result)
+{
+    uint64_t length, count, first = 0u, end, ch, other;
+    *result = 0u;
+    if (!arg[0] || !arg[1]) return XXEMUL_STATUS_OK;
+    if (win_crt_string_length(p, arg[0], (uint8_t)unit, &length) != XXEMUL_STATUS_OK ||
+        win_crt_string_length(p, arg[1], (uint8_t)unit, &count) != XXEMUL_STATUS_OK) return XXEMUL_STATUS_ADDRESS_FAULT;
+    end = length;
+    for (int side = 0; side < 2; ++side)
+        while (first < end) {
+            uint64_t i;
+            if (!win_load(p, arg[0] + (side ? end - 1u : first) * unit, (uint8_t)unit, &ch)) return XXEMUL_STATUS_ADDRESS_FAULT;
+            for (i = 0u; i < count; ++i) {
+                if (!win_load(p, arg[1] + i * unit, (uint8_t)unit, &other)) return XXEMUL_STATUS_ADDRESS_FAULT;
+                if (ch == other) break;
+            }
+            if (i == count) break;
+            if (side) --end; else ++first;
+        }
+    if (first == 0u && end == length) return XXEMUL_STATUS_OK;
+    for (uint64_t i = first; i < end && first; ++i)
+        if (!win_load(p, arg[0] + i * unit, (uint8_t)unit, &ch) || !win_store(p, arg[0] + (i - first) * unit, (uint8_t)unit, ch)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    *result = 1u;
+    return win_store(p, arg[0] + (end - first) * unit, (uint8_t)unit, 0u) ? XXEMUL_STATUS_OK : XXEMUL_STATUS_ADDRESS_FAULT;
+}
+
 #include "xxemul_windows_text_map.inc"
 
 static uint32_t win_nls_fold(xxemul_windows *p, uint32_t flags, uint64_t src, int32_t cch_src, uint64_t dst, int32_t cch_dst)
@@ -645,7 +710,7 @@ static xxemul_status win_is_text_unicode(xxemul_windows *process, const uint64_t
 {
     const uint32_t bytes = (uint32_t)arg[1];
     const uint32_t units = bytes / 2u < 256u ? bytes / 2u : 256u;
-    uint32_t found = 0u, steps_low = 0u, steps_high = 0u, last_low = 0u, last_high = 0u, ascii = 0u, reverse = 0u;
+    uint32_t found = 0u, steps_low = 0u, steps_high = 0u, steps_before = 0u, last_low = 0u, last_high = 0u, ascii = 0u, reverse = 0u;
     uint64_t asked = UINT32_MAX, unit;
     if (arg[2] && !win_load(process, arg[2], 4u, &asked)) return XXEMUL_STATUS_ADDRESS_FAULT;
     for (uint32_t i = 0u; i < units; ++i) {
@@ -659,6 +724,7 @@ static xxemul_status win_is_text_unicode(xxemul_windows *process, const uint64_t
         if ((!low || !high) && !(bytes & 1u && i + 1u == units)) found |= 0x1000u;
         ascii += unit > 0x20u && unit < 0x7fu;
         reverse += !low && high < 0x7fu;
+        steps_before = steps_low;
         steps_low += low > last_low ? low - last_low : last_low - low;
         steps_high += high > last_high ? high - last_high : last_high - high;
         last_low = low;
@@ -667,7 +733,7 @@ static xxemul_status win_is_text_unicode(xxemul_windows *process, const uint64_t
     if (units > 1u) {
         if (steps_high * 3u < steps_low) found |= 2u;
         if (steps_low * 3u < steps_high) found |= 0x20u;
-        if (ascii == units && bytes / 2u <= 256u) found = 3u;
+        if (ascii == units) found = 2u | (steps_before < 127u) | (units > 2u ? 0x1000u : 0u);
         if (reverse == units) found |= 0x10u;
     }
     if (bytes & 1u) found |= 0x200u;

@@ -217,6 +217,7 @@ static void usage(void)
     puts("  --windows-epoch UNIX   Deterministic profile epoch (default 2024-01-01 UTC)");
     puts("  --windows-timezone-bias MIN  Fixed UTC-minus-local bias (default 0)");
     puts("  --windows-uuid-seed N  Seeded UUID sequence for the deterministic profile");
+    puts("  --windows-command-line TEXT  Pass TEXT to the program unchanged, with its quotes, instead of arguments");
     puts("  --windows-dep MODE  Run code from data pages: auto (default, as Windows does), off (always) or on (never)");
     puts("  --windows-version VERSION  Run under win95, win98, winxp, win7, win10 or win11, with only the system functions it has");
     puts("  --native-dll NAME  Execute a guest DLL from the guest filesystem. Repeat for more DLLs.");
@@ -256,6 +257,7 @@ static void usage(void)
     puts("  --windows-epoch UNIX   Windows: deterministic epoch (default 2024-01-01 UTC)");
     puts("  --windows-timezone-bias MIN  Windows: fixed UTC-minus-local bias");
     puts("  --windows-uuid-seed N  Windows: seeded UUID sequence");
+    puts("  --windows-command-line TEXT  Windows: pass TEXT to the program unchanged, with its quotes, instead of arguments");
     puts("  --windows-dep MODE  Windows: run code from data pages: auto (default, as Windows does), off (always) or on (never)");
     puts("  --windows-version VERSION  Windows: run under win95, win98, winxp, win7, win10 or win11, with only the system functions it has");
     puts("  --native-dll NAME  Windows: execute a guest DLL from the guest filesystem. Repeat for more DLLs.");
@@ -711,6 +713,9 @@ static int start(int argc, const char *const *argv)
         else if (strcmp(argument, "--windows-version") == 0) {
             if (!windows_version_parse(argv[index++], &options.guest.windows_version)) goto invalid;
             options.guest.windows_version_set = 1;
+        } else if (strcmp(argument, "--windows-command-line") == 0) {
+            if (options.guest.windows_command_line) goto invalid;
+            options.guest.windows_command_line = argv[index++];
         } else if (strcmp(argument, "--windows-dep") == 0) {
             if (!windows_dep_parse(argv[index++], &options.guest.windows_dep)) goto invalid;
             options.guest.windows_dep_set = 1;
@@ -907,6 +912,9 @@ static int start(int argc, const char *const *argv)
         options.guest.path = argv[index];
         options.guest.argc = argc - index;
         options.guest.argv = argv + index;
+#if defined(CX_NATIVE_WINDOWS) || defined(CX_RETRO_UNIVERSAL)
+        if (options.guest.windows_command_line && options.guest.argc > 1) goto invalid;
+#endif
 #if defined(CX_RETRO_CPM) || defined(CX_RETRO_UNIVERSAL)
         program = program_with_extension(options.guest.path);
         if (program) options.guest.path = program;

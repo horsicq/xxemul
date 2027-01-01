@@ -1179,6 +1179,17 @@ xxemul_status xxemul_windows_set_version(xxemul *emulator, xxemul_windows_versio
     return XXEMUL_STATUS_OK;
 }
 
+xxemul_status xxemul_windows_set_command_line(xxemul *emulator, const char *arguments)
+{
+    if (!emulator || emulator->in_step || !arguments) return XXEMUL_STATUS_INVALID_ARGUMENT;
+#if XXEMUL_ENABLE_WINDOWS
+    if (!emulator->windows) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    return xxemul_windows_command_line(emulator->windows, arguments) ? XXEMUL_STATUS_OK : XXEMUL_STATUS_LIMIT_REACHED;
+#else
+    return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
+#endif
+}
+
 xxemul_status xxemul_windows_set_dep(xxemul *emulator, xxemul_windows_dep dep)
 {
     if (!emulator || emulator->in_step || (unsigned)dep > (unsigned)XXEMUL_WINDOWS_DEP_ON) return XXEMUL_STATUS_INVALID_ARGUMENT;
