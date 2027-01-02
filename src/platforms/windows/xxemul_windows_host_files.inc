@@ -350,3 +350,21 @@ static int win_host_access(const char *path, int mode)
     return access(path, mode);
 #endif
 }
+
+/* The name of an existing file as its folder spells it. */
+static int win_host_real_name(const char *path, char *name, size_t capacity)
+{
+#if defined(_WIN32)
+    WIN32_FIND_DATAW entry;
+    HANDLE search = win_host_find_first(path, &entry);
+    if (search == INVALID_HANDLE_VALUE) return 0;
+    FindClose(search);
+    return win_host_wide_utf8(entry.cFileName, name, capacity);
+#else
+    const char *leaf = strrchr(path, '/');
+    leaf = leaf ? leaf + 1 : path;
+    if (!*leaf || strlen(leaf) >= capacity) return 0;
+    memcpy(name, leaf, strlen(leaf) + 1u);
+    return 1;
+#endif
+}

@@ -469,12 +469,11 @@ static size_t win_collate_number(win_collate_weight *digits, size_t count, size_
 
 /* The key of LCMapString: words, accents, forms, nothing, hyphens. Comparing
  * two keys as bytes compares the strings. Returns NULL without memory. */
-static uint8_t *win_collate_key(const uint16_t *units, size_t count, uint32_t flags, size_t *size)
+static uint8_t *win_collate_list_key(win_collate_list list, uint32_t flags, size_t *size)
 {
-    win_collate_list list = {0};
     size_t end, place = 0u, n = 0u;
-    uint8_t *key = NULL;
-    if (!win_collate_weights(&list, units, count) || !(key = malloc(list.count * 9u + 16u))) {
+    uint8_t *key = malloc(list.count * 9u + 16u);
+    if (!key) {
         free(list.data);
         return NULL;
     }
@@ -544,4 +543,62 @@ static uint8_t *win_collate_key(const uint16_t *units, size_t count, uint32_t fl
     free(list.data);
     *size = n;
     return key;
+}
+
+static uint8_t *win_collate_key(const uint16_t *units, size_t count, uint32_t flags, size_t *size)
+{
+    win_collate_list list = {0};
+    if (win_collate_weights(&list, units, count)) return win_collate_list_key(list, flags, size);
+    free(list.data);
+    return NULL;
+}
+
+/* CompareString with SORT_DIGITSASNUMBERS: unlike in the keys, digits are a
+ * number only where the other string has digits too. */
+static void win_collate_numbers(win_collate_list *left, win_collate_list *right)
+{
+    size_t i = 0u, j = 0u;
+    while (i < left->count && j < right->count) {
+        win_collate_weight *a = &left->data[i], *b = &right->data[j];
+        uint8_t key1[16], key2[16];
+        size_t used1, used2, size;
+        if (!a->primary || !a->form) {
+            ++i;
+            continue;
+        }
+        if (!b->primary || !b->form) {
+            ++j;
+            continue;
+        }
+        if (a->digit && b->digit) {
+            size = win_collate_number(a, left->count - i, &used1, key1);
+            if (size != win_collate_number(b, right->count - j, &used2, key2) || memcmp(key1, key2, size)) break;
+            i += used1;
+            j += used2;
+            continue;
+        }
+        a->digit = b->digit = 0u;
+        if (a->primary != b->primary) break;
+        ++i;
+        ++j;
+    }
+}
+
+static int win_collate_compare(const uint16_t *first, size_t count1, const uint16_t *second, size_t count2, uint32_t flags, int *order)
+{
+    win_collate_list left = {0}, right = {0};
+    size_t size1 = 0u, size2 = 0u;
+    if (!win_collate_weights(&left, first, count1) || !win_collate_weights(&right, second, count2)) {
+        free(left.data);
+        free(right.data);
+        return 0;
+    }
+    if (flags & 8u) win_collate_numbers(&left, &right);
+    uint8_t *key1 = win_collate_list_key(left, flags, &size1), *key2 = win_collate_list_key(right, flags, &size2);
+    const int done = key1 && key2;
+    /* Both keys end with their only zero byte of the same place. */
+    if (done) *order = memcmp(key1, key2, size1 < size2 ? size1 : size2);
+    free(key1);
+    free(key2);
+    return done;
 }

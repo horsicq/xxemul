@@ -2,6 +2,7 @@
  * Text services for both kinds of strings. Programs for Windows 95 and 98 use
  * the ANSI ones, because the wide ones fail there. */
 
+typedef struct { uint16_t last, flags; } win_ctype_range;
 #include "xxemul_windows_ctype.inc"
 
 /* GetStringType as Windows answers it: 0..255 are the characters U+0000..U+00FF,
@@ -66,14 +67,16 @@ static uint16_t win_character_type(uint32_t kind, uint32_t c, int wide)
         0x8, 0x0, 0x0, 0x8000, 0x0, 0x0, 0x0, 0x0, 0xa, 0x0, 0x8002, 0x0, 0x8000, 0x0, 0x8002, 0x0,
         0x0, 0x80, 0x80, 0x80, 0x80, 0x0, 0x400, 0x400, 0x40a, 0x8, 0x8002, 0x0, 0x8000, 0x0, 0x8002, 0x8002};
     if (c >= 0x100u) {
-        if (kind != 1u || c > 0xffffu) return 0u;
-        size_t lo = 0, hi = sizeof(win_ctype1_ranges) / sizeof(win_ctype1_ranges[0]) - 1;
+        if (c > 0xffffu) return 0u;
+        const win_ctype_range *ranges = kind == 1u ? win_ctype1_ranges : kind == 2u ? win_ctype2_ranges : win_ctype3_ranges;
+        size_t lo = 0u, hi = (kind == 1u ? sizeof(win_ctype1_ranges) : kind == 2u ? sizeof(win_ctype2_ranges) : sizeof(win_ctype3_ranges)) /
+                             sizeof(*ranges) - 1u;
         while (lo < hi) {
-            size_t mid = lo + (hi - lo) / 2;
-            if (win_ctype1_ranges[mid].last < c) lo = mid + 1;
+            const size_t mid = lo + (hi - lo) / 2u;
+            if (ranges[mid].last < c) lo = mid + 1u;
             else hi = mid;
         }
-        return win_ctype1_ranges[lo].flags;
+        return ranges[lo].flags;
     }
     if (!wide && c >= 0x80u && c < 0xa0u) c += 0x80u; /* 256.. */
     return kind == 1u ? type1[c] : kind == 2u ? type2[c] : type3[c];

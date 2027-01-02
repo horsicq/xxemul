@@ -185,22 +185,65 @@ static void win_map_title(win_nls_scalars *text, uint32_t flags, int turkish)
     }
 }
 
+/* LCMAP_SIMPLIFIED_CHINESE and LCMAP_TRADITIONAL_CHINESE, unit by unit. There
+ * is no table of our own: Windows converts, other systems do not know. */
+static int win_map_chinese(win_nls_scalars *text, uint32_t flags)
+{
+    for (size_t i = 0u; i < text->count; ++i) {
+        const uint32_t ch = text->data[i];
+        if (ch < 0x2e80u || (ch > 0x9fffu && ch < 0xf900u) || ch > 0xfaffu) continue;
+#if defined(_WIN32)
+        const WCHAR from = (WCHAR)ch;
+        WCHAR to = 0;
+        if (LCMapStringW(0x0409u, flags & 0x06000000u, &from, 1, &to, 1) == 1) text->data[i] = to;
+#else
+        (void)flags;
+        return 0;
+#endif
+    }
+    return 1;
+}
+
+/* NORM_IGNORENONSPACE (2) and NORM_IGNORESYMBOLS (4) without another mapping:
+ * the text without its accents, without its symbols. */
+static int win_map_remove(win_nls_scalars *text, uint32_t flags)
+{
+    win_nls_scalars result = {0};
+    int ok = 1;
+    for (size_t i = 0u; ok && i < text->count; ++i) {
+        const uint32_t cp = text->data[i];
+        const uint16_t kind = win_character_type(4u, cp, 1);
+        if (flags & 4u && (kind & 8u || win_character_type(1u, cp, 1) & 0x10u)) continue;
+        if (!(flags & 2u) || !(kind & 3u)) {
+            ok = win_nls_push(&result, cp);
+        } else if (kind & 0x8000u) { /* a letter: only its marks go */
+            win_nls_scalars parts = {0};
+            ok = win_nls_decompose(&parts, cp, 0) && win_nls_push(&result, parts.data[0]);
+            free(parts.data);
+        }
+    }
+    free(text->data);
+    *text = result;
+    return ok;
+}
+
 /* ansi: the texts are in code page 1252 */
 static xxemul_status win_map_string(xxemul_windows *p, const uint64_t *arg, int turkish, int ansi, uint64_t *result)
 {
     const uint32_t flags = (uint32_t)arg[1], action = flags & 0x07f00b00u;
+    const int removes = (flags & 6u) && !(flags & ~UINT32_C(0x08000806));
     const int32_t capacity = (int32_t)arg[5];
     win_nls_scalars text = {0};
     uint16_t *units = NULL;
     int terminated = 0, ok = 1;
     *result = 0u;
     if (!arg[2] || !(int32_t)arg[3] || capacity < 0 || (capacity && !arg[4]) ||
-        (arg[2] == arg[4] && flags & 0x06f00000u)) {
+        (arg[2] == arg[4] && flags & 0x06f00000u) || flags & 0x20040000u) {
         p->last_error = 87u;
         return XXEMUL_STATUS_OK;
     }
-    if (!(action & ~0x01000000u) || (flags & 0x300000u) == 0x300000u || (flags & 0xc00000u) == 0xc00000u ||
-        (flags & 0x06000000u) == 0x06000000u || flags & 0x000300ffu || (flags & 0x01000000u && !(flags & 0x300u))) {
+    if (!removes && (!(action & ~0x01000000u) || (flags & 0x300000u) == 0x300000u || (flags & 0xc00000u) == 0xc00000u ||
+        (flags & 0x06000000u) == 0x06000000u || (flags & 0x06000000u && flags & 0x00f00000u) || flags & 0x000300ffu || (flags & 0x01000000u && !(flags & 0x300u)))) {
         p->last_error = 1004u; /* ERROR_INVALID_FLAGS */
         return XXEMUL_STATUS_OK;
     }
@@ -230,6 +273,12 @@ static xxemul_status win_map_string(xxemul_windows *p, const uint64_t *arg, int 
         }
         if (flags & 0x400000u) ch = win_map_narrow(ch);
         ok = win_nls_push(&text, ch);
+    }
+    if (ok && removes) ok = win_map_remove(&text, flags);
+    if (ok && flags & 0x06000000u && !win_map_chinese(&text, flags)) {
+        free(units);
+        free(text.data);
+        return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     }
     if ((flags & 0x300u) == 0x300u) win_map_title(&text, flags, turkish);
     else if (flags & 0x300u)

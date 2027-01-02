@@ -1088,14 +1088,17 @@ xxemul_status xxemul_console_push_key(xxemul *emulator, uint8_t ascii, uint8_t s
             emulator->key_queue[(emulator->key_head + emulator->key_count++) % (sizeof(emulator->key_queue) / sizeof(emulator->key_queue[0]))] = ascii;
             return XXEMUL_STATUS_OK;
         }
-        if (emulator->windows && emulator->console_redirected) {
+        if (emulator->windows && emulator->console_redirected &&
+            !(XXEMUL_ENABLE_WINDOWS && xxemul_windows_take_input(emulator->windows))) {
             emulator->console_pending = 1u;
             return XXEMUL_STATUS_LIMIT_REACHED;
         }
-        if (!emulator->windows || emulator->console_used) return XXEMUL_STATUS_LIMIT_REACHED;
-        /* It has only read its windows so far: keep the latest keys. */
-        emulator->key_head = (uint8_t)((emulator->key_head + 1u) % (sizeof(emulator->key_queue) / sizeof(emulator->key_queue[0])));
-        --emulator->key_count;
+        if (!emulator->console_redirected && (!emulator->windows || emulator->console_used)) return XXEMUL_STATUS_LIMIT_REACHED;
+        if (emulator->key_count) {
+            /* It has only read its windows so far: keep the latest keys. */
+            emulator->key_head = (uint8_t)((emulator->key_head + 1u) % (sizeof(emulator->key_queue) / sizeof(emulator->key_queue[0])));
+            --emulator->key_count;
+        }
     }
     size_t tail = (emulator->key_head + emulator->key_count) % (sizeof(emulator->key_queue) / sizeof(emulator->key_queue[0]));
     emulator->key_queue[tail] = (uint16_t)(ascii | ((uint16_t)scan_code << 8u));

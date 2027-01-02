@@ -322,7 +322,7 @@ static xxemul_status aggregate_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm 
     }
     if (count == 1 && !strcmp(name, "get_InnerExceptions")) {
         const xxemul_dotnet_type element = {.element_type = 18, .name = "System.Exception", .supported = 1};
-        const xxemul_dotnet_type *type;
+        const xxemul_dotnet_type *type = NULL;
         bcl_object *view;
         array = object_value(aggregate_inner(h, vm, self));
         host_root(h, vm, &root);

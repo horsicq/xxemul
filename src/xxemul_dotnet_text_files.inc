@@ -72,6 +72,19 @@ static bcl_virtual_file **vfs_find(xxemul_dotnet_bcl_host *h, const char *key, s
     return link;
 }
 
+static int vfs_folder_missing(xxemul_dotnet_bcl_host *h, const char *key)
+{
+    const char *slash = strrchr(key, '/');
+    const bcl_virtual_file *parent = slash ? *vfs_find(h, key, (size_t)(slash - key)) : NULL;
+    return slash && (!parent || !parent->directory);
+}
+
+static xxemul_status vfs_missing(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, const char *key)
+{
+    return xxemul_dotnet_vm_raise_type(vm, vfs_folder_missing(h, key) ? "System.IO.DirectoryNotFoundException" :
+                                                                        "System.IO.FileNotFoundException");
+}
+
 static xxemul_status vfs_create(xxemul_dotnet_bcl_host *h, const char *key, size_t length, int directory,
                                 bcl_virtual_file **out)
 {
@@ -393,7 +406,7 @@ static xxemul_status bcl_text_file_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet
         record->name = host_string(h, key, strlen(key));
         status = record->name ? XXEMUL_STATUS_OK : XXEMUL_STATUS_LIMIT_REACHED;
     } else if (file && count == 1 && !strcmp(name, "ReadAllBytes")) {
-        if (!entry || entry->directory) status = xxemul_dotnet_vm_raise_type(vm, "System.IO.FileNotFoundException");
+        if (!entry || entry->directory) status = vfs_missing(h, vm, key);
         else status = bytes_result(vm, (const uint8_t *)entry->text, entry->length, out);
     } else if (file && count == 2 && !strcmp(name, "WriteAllBytes")) {
         uint8_t *bytes;
@@ -433,7 +446,9 @@ static xxemul_status bcl_text_file_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet
     } else if ((file || directory) && !strcmp(name, "Delete") && count == 1) {
         if (!entry || entry->directory != directory) {
             status = directory ? xxemul_dotnet_vm_raise_type(vm, "System.IO.DirectoryNotFoundException") :
-                entry ? xxemul_dotnet_vm_raise_type(vm, "System.UnauthorizedAccessException") : XXEMUL_STATUS_OK;
+                entry ? xxemul_dotnet_vm_raise_type(vm, "System.UnauthorizedAccessException") :
+                /* Deleting a file that does not exist is an error only if its folder does not exist either. */
+                vfs_folder_missing(h, key) ? vfs_missing(h, vm, key) : XXEMUL_STATUS_OK;
         } else {
             const bcl_virtual_file *child;
             size_t prefix = strlen(key);
@@ -447,7 +462,7 @@ static xxemul_status bcl_text_file_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet
             }
         }
     } else if (file && (!strcmp(name, "ReadAllText") || !strcmp(name, "ReadAllLines")) && count == 1) {
-        if (!entry || entry->directory) status = xxemul_dotnet_vm_raise_type(vm, "System.IO.FileNotFoundException");
+        if (!entry || entry->directory) status = vfs_missing(h, vm, key);
         else if (name[7] == 'T') status = vfs_read_text(h, vm, entry, out);
         else {
             xxemul_dotnet_value text;
@@ -471,7 +486,7 @@ static xxemul_status bcl_text_file_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet
         const char *target = get_string(vm, a[1], &target_length);
         char *destination;
         if (!target) { status = xxemul_dotnet_vm_raise_type(vm, "System.ArgumentNullException"); goto done; }
-        if (!entry || entry->directory) { status = xxemul_dotnet_vm_raise_type(vm, "System.IO.FileNotFoundException"); goto done; }
+        if (!entry || entry->directory) { status = vfs_missing(h, vm, key); goto done; }
         destination = host_alloc(h, target_length + 1);
         if (!destination) { status = XXEMUL_STATUS_LIMIT_REACHED; goto done; }
         if (vfs_key(destination, target, target_length)) {
@@ -481,7 +496,7 @@ static xxemul_status bcl_text_file_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet
         }
         host_free(h, destination, target_length + 1);
     } else if (reader) {
-        if (!entry || entry->directory) status = xxemul_dotnet_vm_raise_type(vm, "System.IO.FileNotFoundException");
+        if (!entry || entry->directory) status = vfs_missing(h, vm, key);
         else {
             xxemul_dotnet_value arguments[2] = {a[0]};
             record = attach(h, vm, (uint32_t)a[0].bits, BCL_UTILITY);

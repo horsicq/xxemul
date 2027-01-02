@@ -160,7 +160,7 @@ static xxemul_status bcl_base64(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm,
         }
         if (i == length && !digit_count) status = bytes_result(vm, buffer, used, out);
         else status = xxemul_dotnet_vm_raise_detail(vm, "System.FormatException",
-            "The input is not a valid Base-64 string as it contains a non-base 64 character, more than two padding characters, or an illegal character among the padding characters.", NULL);
+            i == length ? "Invalid length for a Base-64 char array or string." : "The input is not a valid Base-64 string as it contains a non-base 64 character, more than two padding characters, or an illegal character among the padding characters.", NULL);
         host_free(h, buffer, capacity);
         return status;
     }

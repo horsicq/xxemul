@@ -38,7 +38,8 @@ static xxemul_status win_richedit_find(xxemul_windows *process, const win_gui_ob
                                        uint32_t flags, uint64_t address, uint64_t *result)
 {
     const unsigned width = win_word_size(process->emulator);
-    const unsigned length = win_richedit_text_size(editor->text);
+    unsigned length;
+    const uint16_t *text = win_gui_whole_text(editor, &length);
     const int extended = message == 0x44fu || message == 0x47cu;
     const int wide = message == 0x47bu || message == 0x47cu;
     uint64_t first, last, needle_address;
@@ -55,10 +56,10 @@ static xxemul_status win_richedit_find(xxemul_windows *process, const win_gui_ob
     if (needle_length && end >= start && needle_length <= end - start) {
         for (unsigned at = start; at <= end - needle_length; ++at) {
             unsigned after = at + needle_length;
-            if ((flags & 2u) && ((at && win_richedit_word(editor->text[at - 1u])) || win_richedit_word(editor->text[after]))) continue;
+            if ((flags & 2u) && ((at && win_richedit_word(text[at - 1u])) || win_richedit_word(text[after]))) continue;
             unsigned i = 0u;
             for (; i < needle_length; ++i) {
-                uint16_t actual = editor->text[at + i], expected = needle[i];
+                uint16_t actual = text[at + i], expected = needle[i];
                 if (flags & 4u ? actual != expected : win_reg_fold(actual) != win_reg_fold(expected)) break;
             }
             if (i != needle_length) continue;
@@ -77,7 +78,8 @@ static int win_richedit_message(xxemul_windows *process, win_gui_object *editor,
                                 int wide, uint64_t *result, xxemul_status *status)
 {
     const uint32_t message = (uint32_t)args[1];
-    const unsigned length = win_richedit_text_size(editor->text);
+    unsigned length;
+    const uint16_t *text = win_gui_whole_text(editor, &length);
     unsigned start = win_richedit_clamp(editor->rich_selection_start, length);
     unsigned end = win_richedit_clamp(editor->rich_selection_end, length);
     if (message == 0x438u || message == 0x44fu || message == 0x47bu || message == 0x47cu) {
@@ -87,7 +89,7 @@ static int win_richedit_message(xxemul_windows *process, win_gui_object *editor,
         uint64_t last = message == 0xb0u ? args[3] : args[3] + 4u;
         if ((first && !win_store(process, first, 4u, start)) || (last && !win_store(process, last, 4u, end)))
             *status = XXEMUL_STATUS_ADDRESS_FAULT;
-        if (message == 0xb0u) *result = start | (end << 16u);
+        if (message == 0xb0u) *result = start > 65535u || end > 65535u ? UINT64_C(0xffffffff) : start | (end << 16u);
     } else if (message == 0xb1u || message == 0x437u) { /* EM_SETSEL / EM_EXSETSEL */
         uint64_t first = args[2], last = args[3];
         if (message == 0x437u && (!win_load(process, args[3], 4u, &first) || !win_load(process, args[3] + 4u, 4u, &last))) {
@@ -96,20 +98,25 @@ static int win_richedit_message(xxemul_windows *process, win_gui_object *editor,
         }
         start = (int32_t)first == -1 ? end : win_richedit_clamp((int32_t)first, length);
         end = (int32_t)first == -1 ? start : ((int32_t)last == -1 ? length : win_richedit_clamp((int32_t)last, length));
-        editor->rich_selection_start = (uint16_t)(start < end ? start : end);
-        editor->rich_selection_end = (uint16_t)(end < start ? start : end);
+        editor->rich_selection_start = start < end ? start : end;
+        editor->rich_selection_end = end < start ? start : end;
         if (message == 0x437u) *result = editor->rich_selection_end;
     } else if (message == 0xc2u) { /* EM_REPLACESEL */
-        uint16_t inserted[256];
-        *status = win_gui_read_text_value(process, args[3], wide, 32768u, inserted);
+        uint16_t *inserted, *joined;
+        uint32_t count;
+        *status = win_gui_read_whole_text(process, args[3], wide, &inserted, &count);
         if (*status != XXEMUL_STATUS_OK) return 1;
-        unsigned count = win_richedit_text_size(inserted), tail = length - end;
-        if (count > 255u - start) count = 255u - start;
-        if (tail > 255u - start - count) tail = 255u - start - count;
-        memmove(editor->text + start + count, editor->text + end, tail * sizeof(*editor->text));
-        memcpy(editor->text + start, inserted, count * sizeof(*editor->text));
-        editor->text[start + count + tail] = 0;
-        editor->rich_selection_start = editor->rich_selection_end = (uint16_t)(start + count);
+        const unsigned tail = length - end;
+        joined = (uint16_t *)malloc(((size_t)start + count + tail + 1u) * sizeof(*joined));
+        if (joined) {
+            memcpy(joined, text, start * sizeof(*joined));
+            memcpy(joined + start, inserted, count * sizeof(*joined));
+            memcpy(joined + start + count, text + end, tail * sizeof(*joined));
+        }
+        if (!joined || !win_gui_store_text(editor, joined, start + count + tail)) *status = XXEMUL_STATUS_OUT_OF_MEMORY;
+        else editor->rich_selection_start = editor->rich_selection_end = start + count;
+        free(joined);
+        free(inserted);
     } else if (message == 0xcu) { /* WM_SETTEXT */
         *status = win_gui_message(process, args[0], message, args[2], args[3], wide, result);
         if (*status == XXEMUL_STATUS_OK && *result) editor->rich_selection_start = editor->rich_selection_end = 0u;
@@ -127,9 +134,10 @@ static int win_edit_line_message(const win_gui_object *editor, uint32_t message,
     unsigned line = 0u, start = 0u;
     unsigned position = index == -1 ? editor->rich_selection_start : (unsigned)index;
     if (editor->style & 4u) {
-        for (unsigned i = 0u; i < 255u && editor->text[i]; ++i) {
-            if (editor->text[i] != '\r' && editor->text[i] != '\n') continue;
-            if (editor->text[i] == '\r' && editor->text[i + 1u] == '\n') ++i;
+        const uint16_t *text = win_gui_whole_text(editor, NULL);
+        for (unsigned i = 0u; text[i]; ++i) {
+            if (text[i] != '\r' && text[i] != '\n') continue;
+            if (text[i] == '\r' && text[i + 1u] == '\n') ++i;
             if (message == LINE_INDEX && index != -1) {
                 if (line == (unsigned)index) break;
             } else if (message != LINE_COUNT && i >= position) break;

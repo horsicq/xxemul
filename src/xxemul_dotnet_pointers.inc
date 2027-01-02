@@ -223,3 +223,84 @@ static xxemul_status net_pointer_receiver(xxemul_dotnet_vm *vm, uint8_t primitiv
     if (!opcode) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     return net_pointer_indirect(vm, opcode, value->bits, value);
 }
+
+static unsigned net_native_width(const xxemul_dotnet_vm *vm, const xxemul_dotnet_type *type)
+{
+    return net_pointer_width(vm, type->element_type == 17 ? xxemul_dotnet_vm_enum_kind(vm, type->name) : type->element_type);
+}
+/* The bytes behind an argument of a native function: an array, a reference or a pointer to numbers. A call without
+ * bytes sets *size to what there is from that address on, 0 if the address is not known. */
+xxemul_status xxemul_dotnet_vm_native_bytes(xxemul_dotnet_vm *vm, xxemul_dotnet_value argument, uint8_t *bytes, size_t *size, int write)
+{
+    xxemul_dotnet_value *slots = NULL;
+    const xxemul_dotnet_type *type = NULL;
+    size_t offset = 0, length = 0, i;
+    unsigned width = 0;
+    int single;
+    if (argument.kind == XXEMUL_DOTNET_VALUE_NATIVE) {
+        net_frame *frame;
+        net_pointer_range *range = NULL;
+        for (frame = vm->frame; frame && !range; frame = frame->caller)
+            for (range = frame->ranges; range; range = range->next)
+                if (argument.bits >= range->base && argument.bits - range->base < range->length) break;
+        if (!range) {
+            *size = 0;
+            return bytes ? XXEMUL_STATUS_ADDRESS_FAULT : XXEMUL_STATUS_OK;
+        }
+        offset = (size_t)(argument.bits - range->base);
+        length = range->length;
+        if (!range->slots) {
+            if (!bytes) *size = length - offset;
+            else if (*size > length - offset) return XXEMUL_STATUS_ADDRESS_FAULT;
+            else if (!write) memcpy(bytes, range->data + offset, *size);
+            else if (!range->owner) memcpy(range->data + offset, bytes, *size);
+            return XXEMUL_STATUS_OK;
+        }
+        slots = range->slots;
+        type = range->type;
+        width = range->width;
+    } else {
+        net_object *object = NULL;
+        if (argument.kind == XXEMUL_DOTNET_VALUE_OBJECT) object = net_object_at(vm, argument.bits);
+        else {
+            const net_heap_slot *heap;
+            slots = net_managed_slot(vm, argument, &type);
+            if (!slots) return XXEMUL_STATUS_ADDRESS_FAULT;
+            heap = net_find_heap_slot(vm, (uintptr_t)slots);
+            if (heap && heap->owner && heap->owner->kind == 2) object = heap->owner;
+            width = net_native_width(vm, type);
+            length = width;
+        }
+        if (object) {
+            if (object->kind != 2) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            type = &object->element_type;
+            width = net_native_width(vm, type);
+            if (!width || object->length > SIZE_MAX / width) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (slots) offset = (size_t)(slots - object->elements) * width;
+            slots = object->elements;
+            length = object->length * width;
+        }
+        if (!width) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    }
+    if (!bytes) {
+        *size = length - offset;
+        return XXEMUL_STATUS_OK;
+    }
+    if (*size > length - offset) return XXEMUL_STATUS_ADDRESS_FAULT;
+    single = type->element_type == 12;
+    for (i = 0; i < *size;) {
+        xxemul_dotnet_value *slot = slots + (offset + i) / width;
+        unsigned byte = (unsigned)((offset + i) % width);
+        uint64_t raw = net_pointer_bits(*slot, single);
+        for (; byte < width && i < *size; ++byte, ++i) {
+            if (write) raw = (raw & ~(UINT64_C(255) << (byte * 8))) | (uint64_t)bytes[i] << (byte * 8);
+            else bytes[i] = (uint8_t)(raw >> (byte * 8));
+        }
+        if (!write) continue;
+        if (single) raw = net_pointer_single((uint32_t)raw);
+        else if (width < 4)
+            raw = net_coerce_i4(type->element_type == 17 ? xxemul_dotnet_vm_enum_kind(vm, type->name) : type->element_type, (uint32_t)raw);
+        slot->bits = raw;
+    }
+    return XXEMUL_STATUS_OK;
+}

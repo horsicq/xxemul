@@ -328,7 +328,7 @@ function(xxemul_add_dotnet_tests)
         endforeach()
         # A walk over all live collections on every call makes this one take minutes.
         set_tests_properties(xxemul_dotnet_ManyCollectionsCases PROPERTIES TIMEOUT 60)
-        add_test(NAME xxemul_dotnet_linq_nesting_stop COMMAND xxemul_dotnet_native_safety_tests --stop
+        add_test(NAME xxemul_dotnet_linq_nesting COMMAND xxemul_dotnet_native_safety_tests --deep
             "${CMAKE_CURRENT_BINARY_DIR}/dotnet-fixtures/NativeSafetyCases-anycpu+.exe")
         # Collect after every allocation, also inside the callbacks of native services.
         add_test(NAME xxemul_dotnet_collect_stress COMMAND xxemul_dotnet_native_safety_tests --stress

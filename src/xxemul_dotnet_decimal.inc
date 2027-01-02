@@ -601,6 +601,9 @@ static xxemul_status decimal_parse(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *
     return decimal_result(vm, &number, out);
 }
 
+static const double decimal_double_powers[] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19,
+                                               1e20, 1e21, 1e22, 1e23, 1e24, 1e25, 1e26, 1e27, 1e28};
+
 static xxemul_status decimal_from_numeric(xxemul_dotnet_vm *vm, const xxemul_dotnet_type *type,
                                          xxemul_dotnet_value input, decimal_number *number)
 {
@@ -608,25 +611,40 @@ static xxemul_status decimal_from_numeric(xxemul_dotnet_vm *vm, const xxemul_dot
     int64_t signed_value;
     if (type->element_type == 12 || type->element_type == 13) {
         double scalar = everyday_number(input);
-        primitive_digits digits = {{0}, 0, 0, 0};
-        int i, scale;
+        /* VarDecFromR8 and VarDecFromR4 scale the number as a Double to 15 or 7
+         * digits and round that to even: the last digit can differ from the
+         * digits of the text. */
+        const int digits = type->element_type == 12 ? 7 : 15;
+        const double limit = type->element_type == 12 ? 1e6 : 1e14;
+        double scaled = fabs(scalar), rest;
+        int exponent, scale;
         *number = (decimal_number){0};
-        if (!isfinite(scalar) || fabs(scalar) >= 0x1p96)
+        if (!isfinite(scalar) || scaled >= 0x1p96)
             return xxemul_dotnet_vm_raise_detail(vm, "System.OverflowException",
                 "Value was either too large or too small for a Decimal.", NULL);
-        if (scalar == 0.0) return XXEMUL_STATUS_OK;
-        primitive_float_digits(&digits, fabs(scalar), type->element_type == 12 ? 7 : 15);
+        frexp(scaled, &exponent);
+        if (scaled == 0.0 || exponent < -94) return XXEMUL_STATUS_OK;
+        /* Not more than one below the number of digits after the point. */
+        scale = digits - 1 - (int)floor(exponent * 19728 / 65536.0);
+        if (scale > 28) scale = 28;
+        if (scale >= 0) scaled *= decimal_double_powers[scale];
+        else if (scale != -1 || scaled >= limit * 10) scaled /= decimal_double_powers[-scale];
+        else scale = 0;
+        if (scaled < limit && scale < 28) {
+            scaled *= 10;
+            ++scale;
+        }
+        magnitude = (uint64_t)scaled;
+        rest = scaled - (double)magnitude;
+        if (rest > 0.5 || (rest == 0.5 && (magnitude & 1))) ++magnitude;
+        if (!magnitude) return XXEMUL_STATUS_OK;
+        while (scale > 0 && magnitude % 10 == 0) {
+            magnitude /= 10;
+            --scale;
+        }
         number->negative = scalar < 0;
-        for (i = 0; i < digits.count; ++i) {
-            const decimal_words digit = {{(uint32_t)(digits.text[i] - '0')}};
-            decimal_words_scale(&number->coefficient, 1);
-            decimal_words_add(&number->coefficient, &digit);
-        }
-        scale = digits.count - digits.scale;
-        if (scale > 58) {
-            *number = (decimal_number){0};
-            return XXEMUL_STATUS_OK;
-        }
+        number->coefficient.limb[0] = (uint32_t)magnitude;
+        number->coefficient.limb[1] = (uint32_t)(magnitude >> 32);
         if (scale < 0) decimal_words_scale(&number->coefficient, (unsigned)-scale);
         else number->scale = (unsigned)scale;
         if (!decimal_fit_words(number, 0))
@@ -644,6 +662,18 @@ static xxemul_status decimal_from_numeric(xxemul_dotnet_vm *vm, const xxemul_dot
     number->coefficient.limb[0] = (uint32_t)magnitude;
     number->coefficient.limb[1] = (uint32_t)(magnitude >> 32);
     return XXEMUL_STATUS_OK;
+}
+
+/* The bits of the number as VarR8FromDec gives it: one division, not the nearest value. */
+static uint64_t decimal_to_double(const decimal_number *number, int single)
+{
+    double result = ((double)((uint64_t)number->coefficient.limb[1] << 32 | number->coefficient.limb[0]) +
+                     (double)number->coefficient.limb[2] * 18446744073709551616.0) / decimal_double_powers[number->scale <= 28 ? number->scale : 28];
+    uint64_t bits;
+    if (number->negative) result = -result;
+    if (single) result = (float)result;
+    memcpy(&bits, &result, sizeof(bits));
+    return bits;
 }
 
 static xxemul_status decimal_to_integer(xxemul_dotnet_vm *vm, decimal_number number, const xxemul_dotnet_type *type,
@@ -775,7 +805,6 @@ static xxemul_status bcl_decimal_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_v
         status = decimal_from_numeric(vm, signature->parameters, a[0], &left);
         return status == XXEMUL_STATUS_OK ? decimal_result(vm, &left, result) : status;
     }
-    if (!strcmp(name, "GetHashCode")) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     status = decimal_load(vm, a[0], &left);
     if (status != XXEMUL_STATUS_OK) return status;
     if (!strcmp(name, "Round")) {
@@ -796,6 +825,15 @@ static xxemul_status bcl_decimal_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_v
         return decimal_result(vm, &left, result);
     }
     if (count == 1) {
+        if (!strcmp(signature->return_type.name, "System.Double") || !strcmp(signature->return_type.name, "System.Single")) {
+            *result = value(XXEMUL_DOTNET_VALUE_F, decimal_to_double(&left, signature->return_type.name[7] == 'S'));
+            return XXEMUL_STATUS_OK;
+        }
+        if (!strcmp(name, "GetHashCode")) {
+            const uint64_t bits = decimal_to_double(&left, 0);
+            *result = value(XXEMUL_DOTNET_VALUE_I4, bits << 1 ? ((uint32_t)bits & UINT32_C(0xfffffff0)) ^ (uint32_t)(bits >> 32) : 0u);
+            return XXEMUL_STATUS_OK;
+        }
         if (!strcmp(name, "GetBits")) return decimal_get_bits(vm, &left, result);
         if (!strcmp(name, "Negate") || !strcmp(name, "op_UnaryNegation")) left.negative = !left.negative;
         else if (!strcmp(name, "Abs")) left.negative = 0;

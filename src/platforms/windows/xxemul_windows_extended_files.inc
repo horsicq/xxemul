@@ -39,8 +39,10 @@ static uint32_t win_replace_file(xxemul_windows *p, const char *name, const char
     if (error || (attributes[0] & 0x11u)) return error ? error : 5u;
     error = win_query_file_attributes(p, replacement, attributes, 0);
     if (error || (attributes[0] & 0x10u)) return error ? error : 5u;
-    if (win_equal(name, replacement)) return 87u;
+    if (win_equal(name, replacement)) return 32u;
     if (backup) {
+        if (win_equal(backup, name)) return 1176u;
+        if (win_equal(backup, replacement)) return 1175u;
         char from[WIN_HOST_PATH_CAPACITY], to[WIN_HOST_PATH_CAPACITY];
         if (!win_guest_path(p, replacement, from, sizeof(from)) || !win_guest_path(p, backup, to, sizeof(to))) return 3u;
         if (win_scratch_same_path(from, to)) return 87u;
@@ -61,6 +63,7 @@ static uint32_t win_extended_file_call(xxemul_windows *p, const char *name, cons
 {
     char first[1024], second[1024], backup[1024];
     int wide = win_suffix(name, "W");
+    if (win_prefix(name, "ReplaceFile") && (!a[0] || !a[1])) return 87u;
     win_path_read read = win_guest_file_text(p, a[0], first, sizeof(first), wide);
     if (read == WIN_PATH_OK) read = win_guest_file_text(p, a[1], second, sizeof(second), wide);
     if (read != WIN_PATH_OK) return win_path_error(read, 206u);
@@ -178,7 +181,8 @@ static xxemul_status win_copy_finish(xxemul_windows *p, win_copy_request *copy, 
     return win_set_last_error(p, width, error); /* 0 after a copy, too */
 }
 
-enum { WIN_COPY2_CHUNK_STARTED = 1, WIN_COPY2_CHUNK_FINISHED, WIN_COPY2_STREAM_STARTED, WIN_COPY2_STREAM_FINISHED };
+enum { WIN_COPY2_CHUNK_STARTED = 1, WIN_COPY2_CHUNK_FINISHED, WIN_COPY2_STREAM_STARTED, WIN_COPY2_STREAM_FINISHED,
+       WIN_COPY2_ERROR = 6 };
 #define WIN_COPY2_CHUNK UINT64_C(0x100000)
 
 /* COPYFILE2_MESSAGE: every kind starts with the stream and both files. */
@@ -187,12 +191,12 @@ static xxemul_status win_copy2_notify(xxemul_windows *p, win_copy_request *copy,
     xxemul *emulator = p->emulator;
     const uint8_t width = win_word_size(emulator);
     const uint64_t sp = (copy->sp & ~UINT64_C(15)) - 152u, message = sp + 48u;
-    const uint64_t chunk = type == WIN_COPY2_CHUNK_FINISHED ? (copy->done - 1u) / WIN_COPY2_CHUNK : copy->done / WIN_COPY2_CHUNK;
+    const uint64_t chunk = type == WIN_COPY2_CHUNK_FINISHED ? (copy->done - 1u) / WIN_COPY2_CHUNK : copy->started;
     const uint64_t finished = copy->done - chunk * WIN_COPY2_CHUNK;
     const uint64_t values[][6] = {
         {0u}, {chunk, WIN_COPY2_CHUNK < copy->size ? WIN_COPY2_CHUNK : copy->size, copy->size, copy->size},
         {chunk, finished, copy->size, copy->done, copy->size, copy->done}, {copy->size, copy->size},
-        {copy->size, copy->done, copy->size, copy->done}};
+        {copy->size, copy->done, copy->size, copy->done}, {0u}, {0u}};
     uint8_t zero[80] = {0};
     copy->message = (uint8_t)type;
     if (!win_write(p, message, zero, 64u + 2u * width) || !win_store(p, message, 4u, type) || !win_store(p, message + 8u, 4u, 1u) ||
@@ -209,6 +213,23 @@ static xxemul_status win_copy2_notify(xxemul_windows *p, win_copy_request *copy,
     return XXEMUL_STATUS_OK;
 }
 
+/* COPYFILE2_CALLBACK_ERROR: 1 opening the source, 2 the target, 4 copying. */
+static xxemul_status win_copy_error(xxemul_windows *p, win_copy_request *copy, unsigned phase, uint32_t error)
+{
+    if (!copy->message || !error) return win_copy_finish(p, copy, error);
+    const uint64_t size = copy->size, done = phase == 4u ? copy->done / WIN_COPY2_CHUNK * WIN_COPY2_CHUNK : 0u;
+    const uint64_t values[5] = {done / WIN_COPY2_CHUNK, size, done, size, done};
+    const uint64_t message = (copy->sp & ~UINT64_C(15)) - 152u + 48u;
+    copy->error = error;
+    xxemul_status status = win_copy2_notify(p, copy, WIN_COPY2_ERROR);
+    if (status != XXEMUL_STATUS_OK) return status;
+    if (!win_store(p, message + 8u, 4u, phase) || !win_store(p, message + 12u, 4u, phase != 1u) ||
+        !win_store(p, message + 16u, 8u, UINT32_C(0x80070000) | error)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    for (unsigned i = 0u; i < 5u; ++i)
+        if (!win_store(p, message + 24u + 8u * i, 8u, values[i])) return XXEMUL_STATUS_ADDRESS_FAULT;
+    return win_store(p, message + 64u, 8u, 0u) ? XXEMUL_STATUS_OK : XXEMUL_STATUS_ADDRESS_FAULT;
+}
+
 static xxemul_status win_copy_start(xxemul_windows *p, const uint64_t *a, int wide, uint64_t return_ip, unsigned version)
 {
     win_thread_context *thread = &p->threads[p->thread_current];
@@ -223,8 +244,10 @@ static xxemul_status win_copy_start(xxemul_windows *p, const uint64_t *a, int wi
     win_path_read read = win_guest_file_text(p, a[0], from, sizeof(from), wide);
     if (read == WIN_PATH_OK) read = win_guest_file_text(p, a[1], to, sizeof(to), wide);
     if (read != WIN_PATH_OK) return win_copy_finish(p, copy, win_path_error(read, 206u));
+    /* Only when somebody has the file open for writing Windows shares it. */
     copy->source = win_file_open_flags(p, from, 0x80000000u, 3u, 0u, 1u);
-    if (copy->source == WIN_INVALID_HANDLE) return win_copy_finish(p, copy, p->last_error);
+    if (copy->source == WIN_INVALID_HANDLE && p->last_error == 32u) copy->source = win_file_open_flags(p, from, 0x80000000u, 3u, 0u, 7u);
+    if (copy->source == WIN_INVALID_HANDLE) return win_copy_error(p, copy, 1u, p->last_error);
     win_handle *source = win_handle_at(p, copy->source);
     if (!source || !source->io || !source->file_path[0]) return win_copy_finish(p, copy, 5u);
     int64_t size = xx_io_total_size(source->io);
@@ -232,9 +255,15 @@ static xxemul_status win_copy_start(xxemul_windows *p, const uint64_t *a, int wi
     copy->size = (uint64_t)size;
     /* OPEN_ALWAYS defers truncation until distinct source and target files have been verified. */
     copy->destination = win_file_open_flags(p, to, 0x40000000u, a[5] & 1u ? 1u : 4u, 0u, 1u);
-    if (copy->destination == WIN_INVALID_HANDLE) return win_copy_finish(p, copy, p->last_error);
+    if (copy->destination == WIN_INVALID_HANDLE && p->last_error == 32u)
+        copy->destination = win_file_open_flags(p, to, 0x40000000u, a[5] & 1u ? 1u : 4u, 0u, 7u);
+    if (copy->destination == WIN_INVALID_HANDLE) return win_copy_error(p, copy, 2u, p->last_error);
     win_handle *target = win_handle_at(p, copy->destination);
     if (!target || !target->io || !target->file_path[0]) return win_copy_finish(p, copy, 5u);
+    if (win_scratch_same_path(source->file_path, target->file_path)) {
+        /* Another handle let both of them open: the file stays as it is. */
+        return version == 2u ? win_copy2_notify(p, copy, WIN_COPY2_STREAM_STARTED) : win_copy_notify(p, copy, 1);
+    }
 #if !defined(_WIN32)
     struct stat left, right;
     if (!stat(source->file_path, &left) && !stat(target->file_path, &right) &&
@@ -270,7 +299,9 @@ static uint32_t win_copy_block(xxemul_windows *p, win_copy_request *copy, win_ha
     uint8_t buffer[32768];
     const uint64_t remaining = copy->size - copy->done;
     const size_t length = remaining > sizeof(buffer) ? sizeof(buffer) : (size_t)remaining;
-    if (xx_io_seek64(source->io, (int64_t)copy->done, SEEK_SET) || xx_io_read(source->io, buffer, length) != (ssize_t)length) return 30u;
+    if (xx_io_seek64(source->io, (int64_t)copy->done, SEEK_SET)) return 30u;
+    if (!win_range_allowed(p, source, 0, length)) return 33u;
+    if (xx_io_read(source->io, buffer, length) != (ssize_t)length) return 30u;
     if (xx_io_seek64(target->io, (int64_t)copy->done, SEEK_SET) ||
         win_scratch_io_write(p, target->io, target->file_path, buffer, length) != (ssize_t)length) return 29u;
     copy->done += length;
@@ -282,7 +313,8 @@ static xxemul_status win_copy2_continue(xxemul_windows *p, win_copy_request *cop
     const unsigned sent = copy->message;
     const uint32_t action = (uint32_t)p->emulator->x86.gpr[XXEMUL_X86_RAX];
     uint32_t error = 0u;
-    if (sent == WIN_COPY2_STREAM_FINISHED) return win_copy_finish(p, copy, copy->error);
+    if (sent == WIN_COPY2_ERROR) return win_copy_finish(p, copy, action == 1u || action == 2u ? 1235u : copy->error);
+    if (sent == WIN_COPY2_STREAM_FINISHED) return copy->error && copy->error != 1235u ? win_copy_error(p, copy, 4u, copy->error) : win_copy_finish(p, copy, copy->error);
     if (action > 3u) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION; /* COPYFILE2_PROGRESS_PAUSE */
     if (action == 1u || action == 2u || win_copy_cancelled(p, copy->cancel)) {
         copy->error = 1235u;
@@ -292,13 +324,26 @@ static xxemul_status win_copy2_continue(xxemul_windows *p, win_copy_request *cop
         } else target->flags |= WIN_FILE_DELETE_ON_CLOSE;
         return win_copy2_notify(p, copy, WIN_COPY2_STREAM_FINISHED);
     }
-    if (action == 3u || sent == WIN_COPY2_CHUNK_STARTED) {
+    /* Three chunks are on their way at once. */
+    const uint64_t chunks = copy->size / WIN_COPY2_CHUNK + (copy->size % WIN_COPY2_CHUNK != 0u);
+    const uint64_t finished = copy->done / WIN_COPY2_CHUNK + (copy->done % WIN_COPY2_CHUNK != 0u);
+    if (action != 3u && copy->started < chunks && copy->started - finished < 3u) {
+        const xxemul_status status = win_copy2_notify(p, copy, WIN_COPY2_CHUNK_STARTED);
+        ++copy->started;
+        return status;
+    }
+    if (action == 3u || finished < chunks) {
         const uint64_t end = action != 3u && copy->size - copy->done > WIN_COPY2_CHUNK ? copy->done + WIN_COPY2_CHUNK : copy->size;
         while (!error && copy->done < end) error = win_copy_block(p, copy, source, target);
+        if (error && action != 3u) {
+            copy->error = error;
+            target->flags |= WIN_FILE_DELETE_ON_CLOSE;
+            return win_copy2_notify(p, copy, WIN_COPY2_STREAM_FINISHED);
+        }
         if (error || action == 3u) return win_copy_finish(p, copy, error);
         return win_copy2_notify(p, copy, WIN_COPY2_CHUNK_FINISHED);
     }
-    return win_copy2_notify(p, copy, copy->done < copy->size ? WIN_COPY2_CHUNK_STARTED : WIN_COPY2_STREAM_FINISHED);
+    return win_copy2_notify(p, copy, WIN_COPY2_STREAM_FINISHED);
 }
 
 static xxemul_status win_copy_continue(xxemul_windows *p)
@@ -307,7 +352,7 @@ static xxemul_status win_copy_continue(xxemul_windows *p)
     if (!thread->copy_depth || thread->copy_depth > WIN_COPY_DEPTH) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     win_copy_request *copy = thread->copies + thread->copy_depth - 1u;
     win_handle *source = win_handle_at(p, copy->source), *target = win_handle_at(p, copy->destination);
-    if (!source || !target || !source->io || !target->io) return win_copy_finish(p, copy, 6u);
+    if (copy->message != WIN_COPY2_ERROR && (!source || !target || !source->io || !target->io)) return win_copy_finish(p, copy, 6u);
     if (copy->message) return win_copy2_continue(p, copy, source, target);
     uint32_t action = (uint32_t)p->emulator->x86.gpr[XXEMUL_X86_RAX];
     uint32_t error = win_copy_cancelled(p, copy->cancel);
@@ -317,8 +362,12 @@ static xxemul_status win_copy_continue(xxemul_windows *p)
     }
     while (copy->done < copy->size) {
         error = win_copy_block(p, copy, source, target);
-        if (error) return win_copy_finish(p, copy, error);
-        if (action != 3u) return win_copy_notify(p, copy, 0);
+        if (error) {
+            target->flags |= WIN_FILE_DELETE_ON_CLOSE;
+            return win_copy_finish(p, copy, error);
+        }
+        /* The routine hears of every megabyte. */
+        if (action != 3u && (!(copy->done % WIN_COPY2_CHUNK) || copy->done == copy->size)) return win_copy_notify(p, copy, 0);
     }
     return win_copy_finish(p, copy, 0u);
 }

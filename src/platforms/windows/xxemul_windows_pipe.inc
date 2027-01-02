@@ -50,7 +50,55 @@ static int win_pipe_full(xxemul_windows *p, const win_handle *entry, uint64_t ro
 {
     const win_pipe *pipe = win_pipe_at(p, entry);
     if (room > WIN_PIPE_CAPACITY) room = WIN_PIPE_CAPACITY;
-    return pipe && entry->pipe_write && !entry->pipe_peer && pipe->readers && WIN_PIPE_CAPACITY - pipe->count < room;
+    if (!pipe || pipe->nowait) return 0;
+    if (entry->pipe_peer) {
+        if (!(entry->file_access & 2u) || win_pipe_disconnected(p, entry) || (entry->pipe_server && (!pipe->connected || !pipe->clients))) return 0;
+        pipe = win_pipe_peer(p, entry);
+    } else if (!entry->pipe_write) return 0;
+    return pipe && pipe->readers && (pipe->extra || WIN_PIPE_CAPACITY - pipe->count < room);
+}
+
+/* Whether another thread or process could take the other end of a pipe. */
+static int win_pipe_shared(const xxemul_windows *p)
+{
+    unsigned threads = 0u;
+    if (p->process_tree && p->process_tree->processes > 1u) return 1;
+    for (size_t i = 0u; i < WIN_MAX_THREADS; ++i) threads += p->threads[i].active != 0u;
+    return threads > 1u;
+}
+
+static void win_pipe_clear(win_pipe *pipe)
+{
+    free(pipe->extra);
+    memset(pipe, 0, sizeof(*pipe));
+}
+
+/* Keep what does not fit. The writer waits for win_pipe_full. */
+static int win_pipe_overflow(xxemul_windows *p, win_pipe *pipe, uint64_t handle, const uint8_t *bytes, size_t size)
+{
+    const size_t held = pipe->extra_size - pipe->extra_next;
+    uint8_t *extra = size <= WIN_MAX_IO && held <= WIN_MAX_IO ? (uint8_t *)malloc(held + size) : NULL;
+    if (!extra) return 0;
+    if (held) memcpy(extra, pipe->extra + pipe->extra_next, held);
+    memcpy(extra + held, bytes, size);
+    free(pipe->extra);
+    pipe->extra = extra;
+    pipe->extra_next = 0u;
+    pipe->extra_size = (uint32_t)(held + size);
+    p->crt_wait = WIN_CRT_WAIT_ROOM;
+    p->crt_wait_handle = handle;
+    return 1;
+}
+
+static void win_pipe_taken(win_pipe *pipe)
+{
+    while (pipe->extra && pipe->count < WIN_PIPE_CAPACITY) {
+        pipe->bytes[(pipe->head + pipe->count++) % WIN_PIPE_CAPACITY] = pipe->extra[pipe->extra_next++];
+        if (pipe->extra_next < pipe->extra_size) continue;
+        free(pipe->extra);
+        pipe->extra = NULL;
+        pipe->extra_next = pipe->extra_size = 0u;
+    }
 }
 
 static void win_pipe_acquire(xxemul_windows *process, const win_handle *entry)
@@ -76,12 +124,12 @@ static void win_pipe_release(xxemul_windows *process, const win_handle *entry, u
         if (!entry->pipe_server && peer->generation == entry->pipe_generation && peer->clients >= references)
             peer->clients -= references;
         if (peer->writers >= references) peer->writers -= references;
-        if (!peer->writers && !peer->readers) memset(peer, 0, sizeof(*peer));
+        if (!peer->writers && !peer->readers) win_pipe_clear(peer);
     }
     count = entry->pipe_write ? &pipe->writers : &pipe->readers;
     if (*count >= references) *count -= references;
     else *count = 0u;
-    if (!pipe->readers && !pipe->writers) memset(pipe, 0, sizeof(*pipe));
+    if (!pipe->readers && !pipe->writers) win_pipe_clear(pipe);
 }
 
 static void win_pipe_release_process(xxemul_windows *process)
@@ -194,6 +242,7 @@ static uint64_t win_pipe_read(xxemul_windows *process, uint64_t handle, uint64_t
     pipe->head = (pipe->head + (uint32_t)take) % WIN_PIPE_CAPACITY;
     pipe->count -= (uint32_t)take;
     if (!pipe->count) pipe->head = 0u;
+    win_pipe_taken(pipe);
     process->last_error = 0u;
     return 1u;
 }
@@ -222,15 +271,14 @@ static uint64_t win_pipe_write(xxemul_windows *process, uint64_t handle, uint64_
         process->last_error = 8u;
         return 0u;
     }
-    if (!count) {
-        process->last_error = 0u;
-        return 1u;
-    }
     if (!pipe->readers) {
-        process->last_error = 109u;
+        process->last_error = 232u; /* ERROR_NO_DATA */
         return 0u;
     }
-    take = (size_t)(count < WIN_PIPE_CAPACITY - pipe->count ? count : WIN_PIPE_CAPACITY - pipe->count);
+    if (!count) return 1u;
+    const int whole = !pipe->nowait && win_pipe_shared(process);
+    const size_t room = pipe->extra ? 0u : WIN_PIPE_CAPACITY - pipe->count;
+    take = (size_t)(whole || count < room ? count : room);
     if (!take) {
         process->last_error = 232u;
         return 0u;
@@ -250,14 +298,16 @@ static uint64_t win_pipe_write(xxemul_windows *process, uint64_t handle, uint64_
         return 0u;
     }
     tail = (pipe->head + pipe->count) % WIN_PIPE_CAPACITY;
-    for (size_t i = 0u; i < take; ++i) pipe->bytes[(tail + i) % WIN_PIPE_CAPACITY] = bytes[i];
-    free(bytes);
-    pipe->count += (uint32_t)take;
-    if (bytes_written && !win_store(process, bytes_written, 4u, (uint32_t)take)) {
-        pipe->count -= (uint32_t)take;
-        process->last_error = 998u;
+    const size_t fits = take < room ? take : room;
+    if ((bytes_written && !win_store(process, bytes_written, 4u, (uint32_t)take)) ||
+        (take > fits && !win_pipe_overflow(process, pipe, handle, bytes + fits, take - fits))) {
+        free(bytes);
+        process->last_error = take > fits ? 8u : 998u;
         return 0u;
     }
+    for (size_t i = 0u; i < fits; ++i) pipe->bytes[(tail + i) % WIN_PIPE_CAPACITY] = bytes[i];
+    free(bytes);
+    pipe->count += (uint32_t)fits;
     process->last_error = 0u;
     return 1u;
 }

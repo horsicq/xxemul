@@ -69,6 +69,14 @@ static xxemul_x87_wide xxemul_x87_just_below(xxemul_x87_finite value)
     return wide;
 }
 
+static xxemul_x87_wide xxemul_x87_from_pair(xm_pair value)
+{
+    xxemul_x87_wide wide = {0u, 0u, 0, value.high < 0.0 ? 0x8000u : 0u};
+    if (wide.sign) value = xm_negative(value);
+    wide.exponent = xm_bits(value, &wide.high, &wide.low) + XXEMUL_X87_BIAS;
+    return wide;
+}
+
 static xxemul_x87_finite xxemul_x87_trig(xxemul_x87_finite x, cdisasm_x86_name_id name,
                                          unsigned rounding, unsigned *flags, xxemul_x87_finite *pushed)
 {
@@ -80,7 +88,7 @@ static xxemul_x87_finite xxemul_x87_trig(xxemul_x87_finite x, cdisasm_x86_name_i
     *pushed = unit;
     if (!x.significand) return cosine ? unit : x;
     *flags |= XXEMUL_X87_PE;
-    if (exponent < XXEMUL_X87_BIAS - 1022u) {
+    if (exponent < XXEMUL_X87_BIAS - 34u) {
         if (cosine || pair) {
             unsigned cosine_flags = 0u;
             *pushed = xxemul_x87_round(xxemul_x87_just_below(unit), 64u, rounding, 0x7fffu, &cosine_flags);
@@ -95,14 +103,19 @@ static xxemul_x87_finite xxemul_x87_trig(xxemul_x87_finite x, cdisasm_x86_name_i
         const int denormal = normalized < 1;
         /* FPTAN returns the tiny normal argument itself. Denormal results
          * also signal underflow, even when rounding restores the argument. */
-        const xxemul_x87_wide wide = {x.significand, denormal && original > 1u ? 1u : 0u,
+        const xxemul_x87_wide wide = {x.significand, (denormal && original > 1u) || exponent >= XXEMUL_X87_BIAS - 1022u ? 1u : 0u,
                                      normalized, x.se & 0x8000u};
         if (denormal) *flags |= XXEMUL_X87_UE;
         return xxemul_x87_round(wide, 64u, rounding, 0x7fffu, flags);
     }
-    const double input = xxemul_x87_to_double(x);
-    if (pair) *pushed = xxemul_x87_from_double(cos(input));
-    return xxemul_x87_from_double(tangent ? tan(input) : cosine ? cos(input) : sin(input));
+    {
+        xm_pair sine, cosine_value;
+        unsigned pushed_flags = 0u;
+        xm_sine_cosine(x.significand, (int)exponent - XXEMUL_X87_BIAS - 63, &sine, &cosine_value);
+        if (x.se & 0x8000u) sine = xm_negative(sine);
+        if (pair) *pushed = xxemul_x87_round(xxemul_x87_from_pair(cosine_value), 64u, rounding, 0x7fffu, &pushed_flags);
+        return xxemul_x87_round(xxemul_x87_from_pair(tangent ? xm_divide(sine, cosine_value) : cosine ? cosine_value : sine), 64u, rounding, 0x7fffu, flags);
+    }
 }
 
 static xxemul_x87_wide xxemul_x87_scale_transcendental(xxemul_x87_finite x, xxemul_x87_wide factor)
@@ -133,14 +146,21 @@ static xxemul_x87_finite xxemul_x87_exp2_minus_one(xxemul_x87_finite x, xxemul_x
     }
     *flags |= XXEMUL_X87_PE;
     if (x.se == XXEMUL_X87_BIAS && x.significand == XXEMUL_X87_ONE_BIT) *flags |= XXEMUL_X87_C1;
-    if ((x.se & 0x7fffu) < XXEMUL_X87_BIAS - 1022u) {
+    if ((x.se & 0x7fffu) < XXEMUL_X87_BIAS - 70u) {
         /* For very small x, x * ln(2) gives the extended-precision result
          * without losing the input to binary64 underflow. */
         const xxemul_x87_wide ln2 = {UINT64_C(0xb17217f7d1cf79ab), UINT64_C(0xc9e3b39803f2f6af),
                                      XXEMUL_X87_BIAS - 1, 0u};
         return xxemul_x87_round(xxemul_x87_scale_transcendental(x, ln2), 64u, rounding, 0x7fffu, flags);
     }
-    return xxemul_x87_from_double(expm1(xxemul_x87_to_double(x) * 0.69314718055994530942));
+    {
+        xm_pair power = xm_integer(x.significand, (int)(x.se & 0x7fffu) - XXEMUL_X87_BIAS - 63);
+        if (x.se & 0x8000u) power = xm_negative(power);
+        if (x.significand == XXEMUL_X87_ONE_BIT && (x.se & 0x7fffu) == XXEMUL_X87_BIAS) /* exactly 1 and -1/2 */
+            return xxemul_x87_from_double(x.se & 0x8000u ? -0.5 : 1.0);
+        if (power.high > 64.0 || power.high < -64.0) return xxemul_x87_from_double(expm1(power.high * 0.69314718055994530942));
+        return xxemul_x87_round(xxemul_x87_from_pair(xm_exp_minus_one(xm_multiply(power, xm_ln2))), 64u, rounding, 0x7fffu, flags);
+    }
 }
 
 static xxemul_x87_finite xxemul_x87_pi_fraction(unsigned quarters, unsigned sign, unsigned rounding, unsigned *flags)
@@ -170,10 +190,6 @@ static xxemul_x87_finite xxemul_x87_atan(xxemul_x87_finite x, xxemul_x87_class x
         return xxemul_x87_pi_fraction(2u, sign, rounding, flags);
 
     *flags |= XXEMUL_X87_PE;
-    const unsigned x_exponent = x.se & 0x7fffu, y_exponent = y.se & 0x7fffu;
-    if (x_exponent >= XXEMUL_X87_BIAS - 1022u && x_exponent <= XXEMUL_X87_BIAS + 1023u &&
-        y_exponent >= XXEMUL_X87_BIAS - 1022u && y_exponent <= XXEMUL_X87_BIAS + 1023u)
-        return xxemul_x87_from_double(atan2(xxemul_x87_to_double(y), xxemul_x87_to_double(x)));
     const int xe = xxemul_x87_normalize(&x), ye = xxemul_x87_normalize(&y);
     if (ye - xe > 64) return xxemul_x87_pi_fraction(2u, sign, rounding, flags);
     if (xe - ye > 64) {
@@ -193,13 +209,16 @@ static xxemul_x87_finite xxemul_x87_atan(xxemul_x87_finite x, xxemul_x87_class x
         }
         return xxemul_x87_round(quotient, 64u, rounding, 0x7fffu, flags);
     }
-    /* A common power-of-two scale preserves the quadrant even if both
-     * operands would convert to zeros or infinities. */
     if (xe == ye && x.significand == y.significand)
         return xxemul_x87_pi_fraction(negative_x ? 3u : 1u, sign, rounding, flags);
-    x.se = (x.se & 0x8000u) | XXEMUL_X87_BIAS;
-    y.se = sign | (unsigned)(XXEMUL_X87_BIAS + ye - xe);
-    return xxemul_x87_from_double(atan2(xxemul_x87_to_double(y), xxemul_x87_to_double(x)));
+    {
+        xm_pair angle = xm_arctangent(xm_integer(y.significand, ye - xe - 63), xm_integer(x.significand, -63));
+        xxemul_x87_wide wide;
+        if (negative_x) angle = xm_add(xm_pi, xm_negative(angle));
+        wide = xxemul_x87_from_pair(angle);
+        wide.sign = sign;
+        return xxemul_x87_round(wide, 64u, rounding, 0x7fffu, flags);
+    }
 }
 
 static xxemul_x87_finite xxemul_x87_log(xxemul_x87_finite x, xxemul_x87_class xc,
@@ -229,7 +248,7 @@ static xxemul_x87_finite xxemul_x87_log(xxemul_x87_finite x, xxemul_x87_class xc
 
     *flags |= XXEMUL_X87_PE;
     if (plus_one && negative_x && exponent >= XXEMUL_X87_BIAS) return x;
-    if (plus_one && exponent < XXEMUL_X87_BIAS - 1022u) {
+    if (plus_one && exponent < XXEMUL_X87_BIAS - 70u) {
         const xxemul_x87_wide log2e = {UINT64_C(0xb8aa3b295c17f0bb), UINT64_C(0xbe87fed0691d3e88),
                                        XXEMUL_X87_BIAS, 0u};
         xxemul_x87_wide factor = xxemul_x87_scale_transcendental(x, log2e);
@@ -237,31 +256,35 @@ static xxemul_x87_finite xxemul_x87_log(xxemul_x87_finite x, xxemul_x87_class xc
         factor.sign = sign;
         return xxemul_x87_round(factor, 64u, rounding, 0x7fffu, flags);
     }
-    const unsigned y_exponent = y.se & 0x7fffu;
-    const int ordinary_x = exponent >= XXEMUL_X87_BIAS - 1022u && exponent <= XXEMUL_X87_BIAS + 1023u;
-    const int ordinary_y = y_exponent >= XXEMUL_X87_BIAS - 1022u && y_exponent <= XXEMUL_X87_BIAS + 1023u;
-    double logarithm;
-    if (!ordinary_x || (plus_one && !ordinary_y && exponent >= XXEMUL_X87_BIAS + 63u)) {
-        const int xe = xxemul_x87_normalize(&x);
-        logarithm = log2(ldexp((double)x.significand, -63)) + (double)(xe - XXEMUL_X87_BIAS);
-    } else {
-        const double input = xxemul_x87_to_double(x);
-        if (plus_one && !ordinary_y && input == -1.0) {
-            /* The raw argument is above -1, but conversion hid the gap.
-             * Recover 1+x at its original binary exponent. */
-            logarithm = log2(ldexp((double)(0u - x.significand), -64));
-        } else logarithm = plus_one ? log1p(input) * 1.44269504088896340736 : log2(input);
+    {
+        xm_pair logarithm;
+        xxemul_x87_wide wide;
+        xxemul_x87_finite result;
+        if (plus_one && exponent < XXEMUL_X87_BIAS + 200u) {
+            logarithm = xm_integer(x.significand, (int)exponent - XXEMUL_X87_BIAS - 63);
+            if (negative_x) logarithm = xm_negative(logarithm);
+            logarithm = xm_divide(xm_log_plus_one(logarithm), xm_ln2);
+        } else {
+            int xe = xxemul_x87_normalize(&x) - XXEMUL_X87_BIAS, down = x.significand > UINT64_C(0xb504f333f9de6484);
+            xe += down;
+            logarithm = xm_log_plus_one(xm_add(xm_integer(x.significand, -63 - down), xm_number(-1.0)));
+            logarithm = xm_add(xm_divide(logarithm, xm_ln2), xm_number((double)xe));
+            if (x.significand == XXEMUL_X87_ONE_BIT) { /* a power of two: exact */
+                const xxemul_x87_finite power = xxemul_x87_from_double((double)xe);
+                const int ye = xxemul_x87_normalize(&y);
+                wide = xxemul_x87_calculate(y.significand, ye, y.se & 0x8000u, power.significand, (int)(power.se & 0x7fffu), power.se & 0x8000u,
+                                            XXEMUL_X87_MUL, rounding);
+                result = xxemul_x87_round(wide, 64u, rounding, 0x7fffu, flags);
+                if (wide.high && !(result.se & 0x7fffu)) *flags |= XXEMUL_X87_UE;
+                return result;
+            }
+        }
+        wide = xxemul_x87_scale_transcendental(y, xxemul_x87_from_pair(logarithm));
+        wide.sign = sign;
+        result = xxemul_x87_round(wide, 64u, rounding, 0x7fffu, flags);
+        if (wide.high && !(result.se & 0x7fffu)) *flags |= XXEMUL_X87_UE;
+        return result;
     }
-    if (ordinary_x && ordinary_y)
-        return xxemul_x87_from_double(xxemul_x87_to_double(y) * logarithm);
-    const xxemul_x87_finite log_value = xxemul_x87_from_double(logarithm);
-    const int ye = xxemul_x87_normalize(&y);
-    const xxemul_x87_wide wide = xxemul_x87_calculate(y.significand, ye, y.se & 0x8000u, log_value.significand,
-                                                     (int)(log_value.se & 0x7fffu), log_value.se & 0x8000u,
-                                                     XXEMUL_X87_MUL, rounding);
-    const xxemul_x87_finite result = xxemul_x87_round(wide, 64u, rounding, 0x7fffu, flags);
-    if (wide.high && !(result.se & 0x7fffu)) *flags |= XXEMUL_X87_UE;
-    return result;
 }
 
 static xxemul_status xxemul_x87_transcendental(xxemul *emulator, cdisasm_x86_name_id name)

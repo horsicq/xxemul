@@ -7,7 +7,7 @@ static const xxemul_dotnet_class *reflection_local_type(const xxemul_dotnet_prog
 {
     size_t i;
     for (i = 0; i < program->type_def_count; ++i)
-        if (!strcmp(program->types[i].name, name)) return program->types + i;
+        if (!strcmp(program->types[i].name, name)) return library_linked(program, i) ? NULL : program->types + i;
     return NULL;
 }
 
@@ -406,7 +406,7 @@ static xxemul_status reflection_collect(xxemul_dotnet_bcl_host *h, xxemul_dotnet
 {
     const xxemul_dotnet_program *program = xxemul_dotnet_vm_get_program(vm);
     size_t first = *count, used = first, i, j, begin, end;
-    unsigned pass, passes = kind == BCL_FIELD ? 2 : 1;
+    unsigned pass, passes = kind == BCL_FIELD ? 3 : 1;
     reflection_range(program, type, kind, &begin, &end);
     for (pass = 0; pass < passes; ++pass) for (i = begin; i < end; ++i) {
         reflection_member member = {.owner = owner, .index = i, .setter = SIZE_MAX};
@@ -419,7 +419,8 @@ static xxemul_status reflection_collect(xxemul_dotnet_bcl_host *h, xxemul_dotnet
             if (field->owner_token != type->token) continue;
             member.name = field->name;
             member.modifiers = field->flags;
-            if (pass != ((field->flags >> 4) & 1)) continue; /* The runtime lists static fields last. */
+            /* The runtime lists static fields after the others and constants last. */
+            if (pass != (field->flags & 0x40 ? 2u : (field->flags >> 4) & 1)) continue;
             if ((inherited && !reflection_inherited(member.modifiers, flags, kind)) ||
                 !reflection_matches(flags, member.name, requested) || !reflection_visible(flags, member.modifiers)) continue;
             status = xxemul_dotnet_vm_member_type(vm, owner, &field->type, &closed);
@@ -745,6 +746,8 @@ static xxemul_status reflection_library_value(xxemul_dotnet_bcl_host *h, xxemul_
             if (xxemul_dotnet_vm_base_type(vm, type, &type) != XXEMUL_STATUS_OK) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         }
     }
+    /* The managed library can have the accessor. */
+    if (!handled && program->library_method_begin) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     if (!handled) {
         xxemul_dotnet_method_info info = {.assembly_name = "mscorlib", .type_name = owner, .name = name, .signature = signature,
                                           .selector = name, .has_this = !is_static};

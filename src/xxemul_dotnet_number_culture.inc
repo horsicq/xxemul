@@ -10,7 +10,7 @@ typedef struct number_culture {
     struct number_culture *next;
     char name[96];
     char negative[16], positive[16], point[16], group[16], money_point[16], money_group[16];
-    char percent_point[16], percent_group[16], percent[16], per_mille[16], currency[32], nan[32], infinity[32], minus_infinity[32];
+    char percent_point[16], percent_group[16], percent[16], per_mille[16], currency[32], nan[96], infinity[32], minus_infinity[32];
     number_sizes sizes, money_sizes, percent_sizes;
     int digits, money_digits, percent_digits, negative_pattern, money_positive, money_negative, percent_positive, percent_negative;
 } number_culture;
@@ -30,6 +30,18 @@ static const number_culture number_english = {
 
 #ifdef _WIN32
 static size_t clock_locale_text(const wchar_t *name, LCTYPE type, char *text, size_t capacity);
+
+/* Names of .NET Framework that Windows does not know: 1 for zh-CHS, 2 for zh-CHT. */
+static int clock_old_chinese(const wchar_t *name)
+{
+    return !name ? 0 : !_wcsicmp(name, L"zh-CHS") ? 1 : !_wcsicmp(name, L"zh-CHT") ? 2 : 0;
+}
+static const wchar_t *clock_windows_name(const wchar_t *name)
+{
+    static const wchar_t *const names[] = {L"zh-Hans", L"zh-Hant"};
+    const int old = clock_old_chinese(name);
+    return old ? names[old - 1] : name;
+}
 
 /* "3;2;0" is 3, 2 and then always 2; "3" is one group of 3. */
 static void number_locale_sizes(const wchar_t *name, LCTYPE type, number_sizes *sizes)
@@ -57,7 +69,7 @@ static int number_locale_load(const char *name, number_culture *culture)
         {offsetof(number_culture, point), LOCALE_SDECIMAL, 16}, {offsetof(number_culture, group), LOCALE_STHOUSAND, 16},
         {offsetof(number_culture, money_point), LOCALE_SMONDECIMALSEP, 16}, {offsetof(number_culture, money_group), LOCALE_SMONTHOUSANDSEP, 16},
         {offsetof(number_culture, percent), 0x76 /* LOCALE_SPERCENT */, 16}, {offsetof(number_culture, per_mille), 0x77 /* LOCALE_SPERMILLE */, 16},
-        {offsetof(number_culture, currency), LOCALE_SCURRENCY, 32}, {offsetof(number_culture, nan), 0x69 /* LOCALE_SNAN */, 32},
+        {offsetof(number_culture, currency), LOCALE_SCURRENCY, 32}, {offsetof(number_culture, nan), 0x69 /* LOCALE_SNAN */, 96},
         {offsetof(number_culture, infinity), 0x6a /* LOCALE_SPOSINFINITY */, 32},
         {offsetof(number_culture, minus_infinity), 0x6b /* LOCALE_SNEGINFINITY */, 32}
     };

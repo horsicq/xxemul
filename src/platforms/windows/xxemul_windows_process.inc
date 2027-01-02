@@ -62,11 +62,17 @@ static void win_child_collect(xxemul_windows *process, size_t slot)
     win_child_discard(process, child);
 }
 
+static void win_process_tree_free(win_process_tree *tree)
+{
+    for (size_t i = 0u; tree && i < WIN_MAX_PIPES; ++i) free(tree->pipes[i].extra);
+    free(tree);
+}
+
 static void win_children_destroy(xxemul_windows *process)
 {
     size_t i;
     for(i=0u;i<WIN_MAX_CHILDREN;++i) if(process->children[i].active) win_child_discard(process,&process->children[i]);
-    if(process->tree_owner) free(process->process_tree);
+    if(process->tree_owner) win_process_tree_free(process->process_tree);
 }
 
 static int win_child_threads_runnable(const win_child_process *child)
@@ -542,6 +548,13 @@ static xxemul_status win_start_guest_process(xxemul_windows *process, const uint
     child_process->next_thread_id=child->thread_id;
     ++process->process_tree->processes;process->process_tree->memory+=win_tree_memory(emulator);
     child_process->parent_process_id = process->process_id;
+    if (flags & 0x08000000u) { /* CREATE_NO_WINDOW: a console of its own */
+        child_process->console_id = child->process_id;
+        child_process->console_input_page = child_process->console_output_page = WIN_OEM_CODE_PAGE;
+    } else {
+        child_process->console_id = process->console_id;
+        win_console_share(process, child_process);
+    }
     child_process->job_id = process->job_id;
     (void)win_store(child_process,child_process->runtime_base+(win_word_size(emulator)==8u?0x40u:0x20u),win_word_size(emulator),child->process_id);
     (void)win_store(child_process,child_process->runtime_base+(win_word_size(emulator)==8u?0x48u:0x24u),win_word_size(emulator),child->thread_id);

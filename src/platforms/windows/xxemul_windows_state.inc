@@ -77,6 +77,7 @@ static void win_state_clear_pointers(xxemul_windows *p)
     for (i = 0u; i < WIN_MAX_CRT_FDS; ++i) {
         p->crt_file_state[i].scan_input = NULL;
         p->crt_file_state[i].out = NULL;
+        p->crt_file_state[i].large = NULL;
         p->crt_file_state[i].out_capacity = 0u;
         p->crt_file_state[i].scan_begin = p->crt_file_state[i].scan_end = p->crt_file_state[i].scan_capacity = 0u;
     }
@@ -231,6 +232,12 @@ static int win_state_unsupported_resource(const xxemul_windows *p, char *error, 
     for (i = 0u; i < WIN_MAX_THREADS; ++i) {
         if (p->threads[i].stl_exit_notifications || (i == p->thread_current ? p->seh_depth : p->threads[i].seh_depth)) {
             xxemul_state_message(error, error_size, "Windows states cannot include pending thread notifications or exception frames");
+            return 1;
+        }
+    }
+    for (i = 0u; p->process_tree && i < WIN_MAX_PIPES; ++i) {
+        if (p->process_tree->pipes[i].extra) {
+            xxemul_state_message(error, error_size, "Windows states cannot include a write that waits for a pipe");
             return 1;
         }
     }
@@ -391,8 +398,11 @@ static void win_state_save_gui_object(xxemul_state_buffer *out, const win_gui_ob
     size_t tree_size = object->tree_view ? sizeof(*object->tree_view) + (size_t)object->tree_view->capacity * sizeof(*object->tree_view->items) : 0u;
     size_t deferred_size = object->deferred_window_batch ? sizeof(*object->deferred_window_batch) +
                          object->deferred_window_batch->capacity * sizeof(*object->deferred_window_batch->positions) : 0u;
+    win_state_put_blob(out, object->long_text, object->long_text ? ((uint64_t)object->long_length + 1u) * sizeof(*object->long_text) : 0u);
     win_state_put_blob(out, object->menu_items, (uint64_t)object->menu_count * sizeof(*object->menu_items));
     win_state_put_blob(out, object->listbox_items, (uint64_t)object->listbox_count * sizeof(*object->listbox_items));
+    for (uint32_t i = 0u; i < object->listbox_count; ++i)
+        win_state_put_blob(out, object->listbox_items[i].text, object->listbox_items[i].text ? ((uint64_t)object->listbox_items[i].length + 1u) * sizeof(uint16_t) : 0u);
     win_state_put_blob(out, object->tab_items, (uint64_t)object->tab_count * sizeof(*object->tab_items));
     win_state_put_blob(out, object->tree_view, tree_size);
     xxemul_state_put_u8(out, object->dib_section != NULL);
@@ -420,8 +430,16 @@ static int win_state_load_gui_object(xxemul_state_cursor *cursor, win_gui_object
         object->listbox_count > WIN_STATE_BLOB_LIMIT / sizeof(*object->listbox_items) ||
         object->tab_count > WIN_STATE_BLOB_LIMIT / sizeof(*object->tab_items) ||
         object->region_count > WIN_STATE_BLOB_LIMIT / sizeof(*object->region_rects)) return 0;
+    object->long_text = (uint16_t *)win_state_get_blob(cursor, object->long_length ? ((uint64_t)object->long_length + 1u) * sizeof(*object->long_text) : 0u, &present);
+    if (present ? object->long_length <= 255u || object->long_text[object->long_length] : object->long_length != 0u) return 0;
     object->menu_items = (win_menu_item *)win_state_get_blob(cursor, (uint64_t)object->menu_count * sizeof(*object->menu_items), NULL);
     object->listbox_items = (win_listbox_item *)win_state_get_blob(cursor, (uint64_t)object->listbox_count * sizeof(*object->listbox_items), NULL);
+    for (uint32_t i = 0u; object->listbox_items && i < object->listbox_count; ++i) object->listbox_items[i].text = NULL;
+    for (uint32_t i = 0u; object->listbox_items && i < object->listbox_count; ++i) {
+        win_listbox_item *item = &object->listbox_items[i];
+        item->text = (uint16_t *)win_state_get_blob(cursor, win_state_next_blob_size(cursor) ? ((uint64_t)item->length + 1u) * sizeof(*item->text) : 0u, &present);
+        if (present ? item->text[item->length] != 0u : item->length != 0u) return 0;
+    }
     object->tab_items = (win_tab_item *)win_state_get_blob(cursor, (uint64_t)object->tab_count * sizeof(*object->tab_items), NULL);
     {
         uint64_t stored_size = win_state_next_blob_size(cursor);
@@ -544,7 +562,8 @@ static void win_state_release_gui(win_gui_object *object)
     free(object->dc_states);
     win_gdi_release_clip(object->clip_region);
     free(object->menu_items);
-    free(object->listbox_items);
+    free(object->long_text);
+    win_listbox_release(object);
     free(object->tab_items);
     free(object->tree_view);
     free(object->dib_section);
@@ -601,7 +620,7 @@ static void win_state_release(xxemul_windows *p, int serialized)
             } else xxemul_destroy(child);
         }
     }
-    if (p->tree_owner) free(p->process_tree);
+    if (p->tree_owner) win_process_tree_free(p->process_tree);
     p->process_tree = NULL;
     if (p->fdi) {
         while (p->fdi->frames) {
@@ -693,7 +712,10 @@ static void win_state_release(xxemul_windows *p, int serialized)
     }
     free(p->clipboard_text);
     free(p->stdin_ahead);
-    for (i = 0u; i < WIN_MAX_CRT_FDS; ++i) free(p->crt_file_state[i].out);
+    for (i = 0u; i < WIN_MAX_CRT_FDS; ++i) {
+        free(p->crt_file_state[i].out);
+        free(p->crt_file_state[i].large);
+    }
     memset(p, 0, sizeof(*p));
 }
 
@@ -726,8 +748,10 @@ xxemul_status xxemul_windows_state_save(xxemul *emulator, xxemul_state_buffer *o
     for (i = 0u; i < p->registry.value_count; ++i) win_state_put_blob(out, p->registry.values[i].data, p->registry.values[i].size);
     win_state_put_blob(out, p->clipboard_text, p->clipboard_size);
     win_state_put_blob(out, p->stdin_ahead, p->stdin_ahead_size);
-    for (i = 0u; i < WIN_MAX_CRT_FDS; ++i)
+    for (i = 0u; i < WIN_MAX_CRT_FDS; ++i) {
         if (p->crt_file_state[i].out_used) win_state_put_blob(out, p->crt_file_state[i].out, p->crt_file_state[i].out_used);
+        if (p->crt_file_state[i].large_capacity) win_state_put_blob(out, p->crt_file_state[i].large, p->crt_file_state[i].large_capacity);
+    }
     for (i = 0u; i < WIN_MAX_HANDLES; ++i) {
         const win_handle *h = &p->handles[i];
         int64_t size = 0u, position = 0u;
@@ -1131,12 +1155,18 @@ static xxemul_status win_state_prepare_tree(xxemul *emulator, const uint8_t *dat
         win_crt_file_state *file = &p->crt_file_state[i];
         aliases += file->alias != 0u;
         if (file->alias > WIN_MAX_CRT_FDS || (file->alias && p->crt_file_state[file->alias - 1u].alias)) cursor.failed = 1;
-        if (!file->out_used) continue;
         int present = 0;
-        ++unwritten;
-        file->out = (uint8_t *)win_state_get_blob(&cursor, file->out_used, &present);
-        file->out_capacity = file->out_used;
-        if (!present) goto failed;
+        if (file->out_used) {
+            ++unwritten;
+            file->out = (uint8_t *)win_state_get_blob(&cursor, file->out_used, &present);
+            file->out_capacity = file->out_used;
+            if (!present) goto failed;
+        }
+        if (file->large_capacity) {
+            file->large = (uint8_t *)win_state_get_blob(&cursor, file->large_capacity, &present);
+            if (!present) goto failed;
+        }
+        if (file->next > file->count || file->count > (file->large ? file->large_capacity : sizeof(file->input))) goto failed;
     }
     if (unwritten != p->crt_out_pending || aliases != p->crt_aliases) cursor.failed = 1;
 
@@ -1398,6 +1428,7 @@ static xxemul_status win_state_prepare_tree(xxemul *emulator, const uint8_t *dat
             if (!win_state_get_raw(&cursor, p->process_tree, sizeof(*p->process_tree)) || p->process_tree->root ||
                 !p->process_tree->processes || p->process_tree->processes > 8u || p->process_tree->memory > UINT64_C(0x10000000)) goto failed;
             p->process_tree->root = p;
+            for (size_t pipe = 0u; pipe < WIN_MAX_PIPES; ++pipe) p->process_tree->pipes[pipe].extra = NULL;
         } else {
             if (p->tree_owner) goto failed;
             p->process_tree = shared_tree;

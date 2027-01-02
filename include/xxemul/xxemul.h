@@ -912,7 +912,12 @@ typedef enum xxemul_console_file_op {
     XXEMUL_CONSOLE_FILE_TELL = 0,
     XXEMUL_CONSOLE_FILE_SIZE = 1,
     XXEMUL_CONSOLE_FILE_SEEK = 2,  /* to an absolute offset */
-    XXEMUL_CONSOLE_FILE_RESIZE = 3 /* the position does not change */
+    XXEMUL_CONSOLE_FILE_RESIZE = 3, /* the position does not change */
+    /* Times in units of 100 ns since 1601, and a number that tells files apart. */
+    XXEMUL_CONSOLE_FILE_CREATED = 4,
+    XXEMUL_CONSOLE_FILE_ACCESSED = 5,
+    XXEMUL_CONSOLE_FILE_MODIFIED = 6,
+    XXEMUL_CONSOLE_FILE_INDEX = 7
 } xxemul_console_file_op;
 typedef int64_t (*xxemul_console_file_callback)(void *context, int channel, xxemul_console_file_op op, int64_t offset);
 XXEMUL_API xxemul_status xxemul_console_set_file_callback(xxemul *emulator, xxemul_console_file_callback callback, void *context);

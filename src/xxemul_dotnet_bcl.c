@@ -251,7 +251,7 @@ enum {
     METHOD_OpenRead = 66,
     METHOD_Format = 67,
     METHOD_GetHashCode = 68,
-    METHOD_ReadByte, METHOD_WriteByte, METHOD_set_Position, METHOD_CopyTo,
+    METHOD_ReadByte, METHOD_WriteByte, METHOD_set_Position, METHOD_CopyTo, METHOD_MemberwiseClone,
 };
 static const char *const bcl_name_names[] = {
     NULL,
@@ -327,6 +327,7 @@ static const char *const bcl_name_names[] = {
     [METHOD_WriteByte] = "WriteByte",
     [METHOD_set_Position] = "set_Position",
     [METHOD_CopyTo] = "CopyTo",
+    [METHOD_MemberwiseClone] = "MemberwiseClone",
 };
 
 struct xxemul_dotnet_bcl_host {
@@ -348,6 +349,8 @@ struct xxemul_dotnet_bcl_host {
     struct bcl_monitor_waiter *waiters;
     unsigned executing, invoke_depth, exit_requested, native_address_fault, linq_depth;
     struct bcl_root *roots;
+    struct dynamic_library_operator *library_operators; /* For the runtime binder, built on first use. */
+    size_t library_operator_count;
     int (*input_callback)(void *);
     void *input_context;
     int input_skip_lf;
@@ -411,7 +414,6 @@ static xxemul_status bcl_tuple_string(xxemul_dotnet_bcl_host *, xxemul_dotnet_vm
 static xxemul_status bcl_keyvalue_text(xxemul_dotnet_bcl_host *, xxemul_dotnet_vm *, const xxemul_dotnet_type *,
     xxemul_dotnet_value, char **, size_t *);
 static xxemul_status bcl_builder_string(xxemul_dotnet_bcl_host *, xxemul_dotnet_vm *, uint32_t, char **, size_t *);
-static xxemul_status bcl_big_text(xxemul_dotnet_bcl_host *, xxemul_dotnet_vm *, xxemul_dotnet_value, char **, size_t *);
 static xxemul_status bcl_member_text(xxemul_dotnet_bcl_host *, xxemul_dotnet_vm *, const bcl_object *, char **, size_t *);
 struct number_culture;
 /* NULL is the current culture. */
@@ -838,17 +840,18 @@ static const char *parent_type(const char *type)
 typedef struct library_type {
     const char *name;
     int16_t parent;
-    uint16_t flags; /* 1 value type, 2 members listed, 0x20 interface, 0x80 abstract, 0x100 sealed */
+    uint32_t flags; /* TypeAttributes, but 1 value type and 2 members listed */
     uint16_t interface_begin, interface_count, member_begin, member_count;
 } library_type;
 typedef struct library_member {
     const char *name, *result, *parameters;
     uint16_t flags; /* Method attributes, 0x1000 generic, 0x2000 readable, 0x4000 writable,
-                     * 0x8000 params array, for a property 0x200 default indexer. */
+                     * 0x8000 params array, for a property 0x200 default indexer, 0x800 a set accessor that is not public. */
     char kind;      /* M, P, F or C */
+    const char *names; /* Of the type arguments up to a bar, then of the parameters; & marks out. */
 } library_member;
 enum { LIBRARY_MEMBERS = 2, LIBRARY_INTERFACE = 0x20, LIBRARY_ABSTRACT = 0x80, LIBRARY_SEALED = 0x100,
-       LIBRARY_GENERIC = 0x1000, LIBRARY_READABLE = 0x2000, LIBRARY_WRITABLE = 0x4000 };
+       LIBRARY_GENERIC = 0x1000, LIBRARY_READABLE = 0x2000, LIBRARY_WRITABLE = 0x4000, LIBRARY_CLOSED_SETTER = 0x800 };
 #include "xxemul_dotnet_library.inc"
 
 const xxemul_dotnet_class *xxemul_dotnet_library_enum(const char *name)
@@ -875,6 +878,13 @@ static const library_type *library_find(const char *name)
         else low = middle + 1;
     }
     return NULL;
+}
+
+/* A class of the managed library that the table describes too: its members are those of the table. */
+static int library_linked(const xxemul_dotnet_program *program, size_t type)
+{
+    return program->library_type_begin && type >= program->library_type_begin && type < program->type_def_count &&
+           (library_find(program->types[type].name) || xxemul_dotnet_library_find_generic(program->types[type].name));
 }
 
 static const library_type *library_parent(const library_type *type)
@@ -942,6 +952,11 @@ static int bcl_assignable(void *context, const char *source, const char *destina
         for (i = 0; i < sizeof(names) / sizeof(*names); ++i) if (!strcmp(destination, names[i])) return 1;
         return xxemul_dotnet_library_is(source, destination, 1) > 0;
     }
+    if (!strcmp(source, "System.Reflection.MethodInfo") || !strcmp(source, "System.Reflection.ConstructorInfo") ||
+        !strcmp(source, "System.Reflection.PropertyInfo") || !strcmp(source, "System.Reflection.FieldInfo") ||
+        !strcmp(source, "System.Reflection.EventInfo") || !strcmp(source, "System.Reflection.Assembly") || !strcmp(source, "System.Reflection.Module"))
+        /* The hidden classes of these objects add one interface. */
+        return !strcmp(destination, "System.Runtime.Serialization.ISerializable") || xxemul_dotnet_library_is(source, destination, 1) > 0;
     if (!strcmp(source, "System.Collections.BitArray+BitArrayEnumeratorSimple"))
         return !strcmp(destination, "System.Collections.IEnumerator") || !strcmp(destination, "System.ICloneable");
     if (!strcmp(source, "System.Array+SZArrayEnumerator") || !strcmp(source, "System.Array+ArrayEnumerator"))
@@ -1562,11 +1577,12 @@ static xxemul_status enum_string(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm
         size_t lengths[64], used = 0, total = 0;
         uint64_t remaining = bits;
         /* The CLR's loop also names all but the first of several zeros. */
-        if (bits && count > 1 && !members[1].bits)
-            return host_fail(h, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "formatting of an enum with several zero names is unsupported");
-        while (count && remaining) {
+        const int zeros = bits && count > 1 && !members[1].bits;
+        while (count && (remaining || zeros)) {
             const xxemul_dotnet_enum_member *member = &members[--count];
-            if (member->bits && (remaining & member->bits) == member->bits) {
+            if (!count && !member->bits) break;
+            if (used == sizeof(parts) / sizeof(*parts)) return XXEMUL_STATUS_LIMIT_REACHED;
+            if ((member->bits || zeros) && (remaining & member->bits) == member->bits) {
                 if (enum_ambiguous(type, member->bits)) goto ambiguous;
                 parts[used] = member->name;
                 lengths[used] = strlen(parts[used]);
@@ -1648,10 +1664,20 @@ static int primitive_float_midpoint(double magnitude, int decimal_shift)
     return 1;
 }
 
-static void primitive_float_digits(primitive_digits *number, double magnitude, int precision)
+static void primitive_round_digits(primitive_digits *, int);
+
+#include "xxemul_dotnet_x87_digits.inc"
+
+static void primitive_float_digits(const xxemul_dotnet_vm *vm, primitive_digits *number, double magnitude, int precision)
 {
     char scientific[32];
     const char *at;
+    if (magnitude > 0 && xxemul_dotnet_vm_get_program(vm)->pointer_size == 4) {
+        number->count = x87_digits(magnitude, number->text, &number->scale);
+        primitive_round_digits(number, precision);
+        while (number->count < precision) number->text[number->count++] = '0';
+        return;
+    }
     snprintf(scientific, sizeof(scientific), "%.*e", precision - 1, magnitude);
     number->count = 0;
     for (at = scientific; *at != 'e' && *at; ++at)
@@ -1901,7 +1927,7 @@ static xxemul_status primitive_string(xxemul_dotnet_bcl_host *h, xxemul_dotnet_v
                 char candidate[32];
                 int normal = kind == 12 ? 7 : 15;
                 double parsed;
-                primitive_float_digits(&number, absolute, normal);
+                primitive_float_digits(vm, &number, absolute, normal);
                 snprintf(candidate, sizeof(candidate), "%.*se%d", number.count, number.text, number.scale - number.count);
                 parsed = strtod(candidate, NULL);
                 precision = (kind == 12 ? (double)(float)parsed : parsed) == absolute ? normal : normal + 2;
@@ -1918,7 +1944,7 @@ static xxemul_status primitive_string(xxemul_dotnet_bcl_host *h, xxemul_dotnet_v
         int normal = kind == 12 ? 7 : 15;
         int significant = precision + (format_code == 'E');
         if (significant > normal && (format_code == 'G' || format_code == 'E')) normal += 2;
-        primitive_float_digits(&number, absolute, normal);
+        primitive_float_digits(vm, &number, absolute, normal);
         if (format_code == 'G' && precision <= 0) precision = normal;
     }
     if (format_code == 'G' && precision <= 0) {
@@ -1950,8 +1976,8 @@ static xxemul_status stringify(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, 
 
 /* The VM uses angle brackets in signatures. Type.ToString uses square
  * brackets for the corresponding closed type display. */
-/* Exception.ToString: the class, the message and the inner exceptions. The
- * emulator keeps no stack trace, so the text has none. */
+static size_t exception_trace(custom_output *out, xxemul_dotnet_vm *vm, uint32_t reference, int separate);
+/* Exception.ToString: the class, the message, the inner exceptions and the stack traces. */
 static xxemul_status exception_string(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, xxemul_dotnet_value in,
                                       const char *type, char **text, size_t *size)
 {
@@ -1959,7 +1985,9 @@ static xxemul_status exception_string(xxemul_dotnet_bcl_host *h, xxemul_dotnet_v
     custom_output out = {.host = h};
     size_t nested = 0;
     const uint32_t outer = (uint32_t)in.bits;
-    const int file = xxemul_dotnet_vm_object_is(vm, outer, "System.IO.FileNotFoundException") == 1;
+    const int external = xxemul_dotnet_vm_object_is(vm, outer, "System.Runtime.InteropServices.ExternalException") == 1;
+    /* These classes write ToString of the inner exception. */
+    const int file = external || xxemul_dotnet_vm_object_is(vm, outer, "System.IO.FileNotFoundException") == 1;
     /* The inner exceptions are written here even if their classes override ToString. */
     for (;;) {
         char standard[512];
@@ -1988,6 +2016,11 @@ static xxemul_status exception_string(xxemul_dotnet_bcl_host *h, xxemul_dotnet_v
             /* As Type.ToString, write the type arguments in square brackets. */
             if (out.status == XXEMUL_STATUS_OK && xxemul_dotnet_vm_closed_type(vm, type))
                 closed_type_brackets((char *)out.buffer.bytes + begin, out.buffer.length - begin);
+            if (external && (uint32_t)in.bits == outer) {
+                char code[16];
+                snprintf(code, sizeof(code), " (0x%08X)", (unsigned)*xxemul_dotnet_vm_exception_value(vm, outer, 'R'));
+                custom_append(&out, code, strlen(code));
+            }
             if (length) {
                 custom_append(&out, ": ", 2);
                 custom_append(&out, message, length);
@@ -2019,7 +2052,14 @@ static xxemul_status exception_string(xxemul_dotnet_bcl_host *h, xxemul_dotnet_v
         custom_append(&out, arrow, sizeof(arrow) - 1);
         ++nested;
     }
-    while (nested--) custom_append(&out, end, sizeof(end) - 1);
+    for (;; --nested) {
+        uint32_t item = outer;
+        size_t i;
+        for (i = 0; i < nested; ++i) item = xxemul_dotnet_vm_exception_inner(vm, item);
+        if (item) exception_trace(&out, vm, item, 1);
+        if (!nested) break;
+        custom_append(&out, end, sizeof(end) - 1);
+    }
     if (out.status == XXEMUL_STATUS_OK && xxemul_dotnet_vm_object_is(vm, outer, "System.AggregateException") == 1) {
         size_t count = 0, i, length;
         out.status = aggregate_length(h, vm, outer, &count);
@@ -2060,10 +2100,13 @@ static xxemul_status stringify_core(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm 
         }
         type = xxemul_dotnet_vm_object_type(vm, (uint32_t)in.bits);
         if (!type) return XXEMUL_STATUS_ADDRESS_FAULT;
+        if (!strcmp(type, "System.DBNull")) {
+            *text = host_string(h, "", 0);
+            return *text ? XXEMUL_STATUS_OK : XXEMUL_STATUS_LIMIT_REACHED;
+        }
         if (!strcmp(type, "System.Text.StringBuilder") || !strcmp(type, "System.IO.StringWriter"))
             return bcl_builder_string(h, vm, (uint32_t)in.bits, text, size);
         if (!strcmp(type, "System.Guid")) return bcl_guid_format(h, vm, in, NULL, 0, text, size);
-        if (!strcmp(type, "System.Numerics.BigInteger")) return bcl_big_text(h, vm, in, text, size);
         if (!strcmp(type, "System.Decimal")) return bcl_decimal_text(h, vm, in, NULL, text, size);
         if (!strcmp(type, "System.DateTime") || !strcmp(type, "System.TimeSpan"))
             return bcl_clock_format(h, vm, type, in, object_value(0), NULL, 0, text, size);
@@ -2096,7 +2139,7 @@ static xxemul_status stringify_core(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm 
             uint8_t primitive = xxemul_dotnet_primitive_type(type);
             if (enumeration) return enum_string(h, vm, enumeration, unboxed.bits, NULL, 0, text, size);
             if (primitive) return primitive_string(h, vm, primitive, unboxed, NULL, NULL, 0, text, size);
-            if (xxemul_dotnet_framework_struct(type) || xxemul_dotnet_framework_generic_struct(type))
+            if ((xxemul_dotnet_framework_struct(type) || xxemul_dotnet_framework_generic_struct(type)) && !strstr(type, "Enumerator"))
                 return host_fail(h, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "ToString on %s is unsupported", type);
             if (integer(unboxed, &integer_value) || unboxed.kind == XXEMUL_DOTNET_VALUE_F)
                 return stringify_core(h, vm, unboxed, 0, text, size);
@@ -2371,127 +2414,134 @@ static xxemul_status emit(xxemul_dotnet_bcl_host *h, unsigned stream, const char
     return XXEMUL_STATUS_OK;
 }
 
-static const char *exception_default(const char *type)
+static const char *exception_known(const char *type, uint32_t *result)
 {
-    static const struct { const char *name, *message; } defaults[] = {
-        {"System.SystemException", "System error."},
-        {"System.ApplicationException", "Error in the application."},
-        {"System.Reflection.TargetInvocationException", "Exception has been thrown by the target of an invocation."},
-        {"System.Reflection.TargetParameterCountException", "Number of parameters specified does not match the expected number."},
-        {"System.Reflection.AmbiguousMatchException", "Ambiguous match found."},
-        {"System.ArithmeticException", "Overflow or underflow in the arithmetic operation."},
-        {"System.DivideByZeroException", "Attempted to divide by zero."},
-        {"System.OverflowException", "Arithmetic operation resulted in an overflow."},
-        {"System.NullReferenceException", "Object reference not set to an instance of an object."},
-        {"System.IndexOutOfRangeException", "Index was outside the bounds of the array."},
-        {"System.InvalidCastException", "Specified cast is not valid."},
-        {"System.ArrayTypeMismatchException", "Attempted to access an element as a type incompatible with the array."},
-        {"System.ArgumentException", "Value does not fall within the expected range."},
-        {"System.ArgumentNullException", "Value cannot be null."},
-        {"System.ArgumentOutOfRangeException", "Specified argument was out of the range of valid values."},
-        {"System.InvalidOperationException", "Operation is not valid due to the current state of the object."},
-        {"System.AggregateException", "One or more errors occurred."},
-        {"System.FormatException", "One of the identified items was in an invalid format."},
-        {"System.NotSupportedException", "Specified method is not supported."},
-        {"System.NotImplementedException", "The method or operation is not implemented."},
-        {"System.IO.IOException", "I/O error occurred."},
-        {"System.IO.InvalidDataException", "Found invalid data while decoding."},
-        {"System.IO.FileNotFoundException", "Unable to find the specified file."},
-        {"System.IO.DirectoryNotFoundException", "Attempted to access a path that is not on the disk."},
-        {"System.IO.EndOfStreamException", "Attempted to read past the end of the stream."},
-        {"System.UnauthorizedAccessException", "Attempted to perform an unauthorized operation."},
-        {"System.ObjectDisposedException", "Cannot access a disposed object."},
-        {"System.OutOfMemoryException", "Insufficient memory to continue the execution of the program."},
-        {"System.StackOverflowException", "Operation caused a stack overflow."},
-        {"System.BadImageFormatException", "Format of the executable (.exe) or library (.dll) is invalid."},
-        {"System.FieldAccessException", "Attempted to access a field that is not accessible by the caller."},
-        {"System.Resources.MissingManifestResourceException", "Unable to find manifest resource."},
-        {"System.AccessViolationException", "Attempted to read or write protected memory. This is often an indication that other memory is corrupt."},
-        {"System.AppDomainUnloadedException", "Attempted to access an unloaded AppDomain."},
-        {"System.CannotUnloadAppDomainException", "Attempt to unload the AppDomain failed."},
-        {"System.ContextMarshalException", "Attempted to marshal an object across a context boundary."},
-        {"System.DataMisalignedException", "A datatype misalignment was detected in a load or store instruction."},
-        {"System.Diagnostics.Tracing.EventSourceException", "An error occurred when writing to a listener."},
-        {"System.ExecutionEngineException", "Internal error in the runtime."},
-        {"System.Globalization.CultureNotFoundException", "Culture is not supported."},
-        {"System.IO.DriveNotFoundException", "Attempted to access a drive that is not available."},
-        {"System.IO.IsolatedStorage.IsolatedStorageException", "An error occurred while accessing IsolatedStorage."},
-        {"System.IO.PathTooLongException", "The specified path, file name, or both are too long. The fully qualified file name must be less than 260 characters, and the directory name must be less than 248 characters."},
-        {"System.InsufficientExecutionStackException", "Insufficient stack to continue executing the program safely. This can happen from having too many functions on the call stack or function on the stack using too much stack space."},
-        {"System.InsufficientMemoryException", "Insufficient memory to continue the execution of the program."},
-        {"System.InvalidProgramException", "Common Language Runtime detected an invalid program."},
-        {"System.InvalidTimeZoneException", "Exception of type 'System.InvalidTimeZoneException' was thrown."},
-        {"System.MemberAccessException", "Cannot access member."},
-        {"System.MethodAccessException", "Attempt to access the method failed."},
-        {"System.MissingFieldException", "Attempted to access a non-existing field."},
-        {"System.MissingMemberException", "Attempted to access a missing member."},
-        {"System.MissingMethodException", "Attempted to access a missing method."},
-        {"System.MulticastNotSupportedException", "Attempted to add multiple callbacks to a delegate that does not support multicast."},
-        {"System.NotFiniteNumberException", "Number encountered was not a finite quantity."},
-        {"System.OperationCanceledException", "The operation was canceled."},
-        {"System.PlatformNotSupportedException", "Operation is not supported on this platform."},
-        {"System.RankException", "Attempted to operate on an array with the incorrect number of dimensions."},
-        {"System.Reflection.CustomAttributeFormatException", "Binary format of the specified custom attribute was invalid."},
-        {"System.Reflection.InvalidFilterCriteriaException", "Specified filter criteria was invalid."},
-        {"System.Reflection.TargetException", "Error in the application."},
-        {"System.Resources.MissingSatelliteAssemblyException", "Resource lookup fell back to the ultimate fallback resources in a satellite assembly, but that satellite either was not found or could not be loaded. Please consider reinstalling or repairing the application."},
-        {"System.Runtime.InteropServices.COMException", "Error HRESULT E_FAIL has been returned from a call to a COM component."},
-        {"System.Runtime.InteropServices.ExternalException", "External component has thrown an exception."},
-        {"System.Runtime.InteropServices.InvalidComObjectException", "Attempt has been made to use a COM object that does not have a backing class factory."},
-        {"System.Runtime.InteropServices.InvalidOleVariantTypeException", "Specified OLE variant was invalid."},
-        {"System.Runtime.InteropServices.MarshalDirectiveException", "Marshaling directives are invalid."},
-        {"System.Runtime.InteropServices.SEHException", "External component has thrown an exception."},
-        {"System.Runtime.InteropServices.SafeArrayRankMismatchException", "Specified array was not of the expected rank."},
-        {"System.Runtime.InteropServices.SafeArrayTypeMismatchException", "Specified array was not of the expected type."},
-        {"System.Runtime.Remoting.RemotingException", "Unknown remoting error."},
-        {"System.Runtime.Remoting.RemotingTimeoutException", "Unknown remoting error."},
-        {"System.Runtime.Remoting.ServerException", "Unknown remoting error."},
-        {"System.Runtime.Serialization.SerializationException", "Serialization error."},
-        {"System.Security.Cryptography.CryptographicException", "Error occurred during a cryptographic operation."},
-        {"System.Security.Cryptography.CryptographicUnexpectedOperationException", "Error occurred during a cryptographic operation."},
-        {"System.Security.HostProtectionException", "System error."},
-        {"System.Security.Policy.PolicyException", "Error occurred while performing a policy operation."},
-        {"System.Security.Principal.IdentityNotMappedException", "Some or all identity references could not be translated."},
-        {"System.Security.SecurityException", "Security error."},
-        {"System.Security.VerificationException", "Operation could destabilize the runtime."},
-        {"System.Security.XmlSyntaxException", "Invalid syntax."},
-        {"System.Text.DecoderFallbackException", "Value does not fall within the expected range."},
-        {"System.Text.EncoderFallbackException", "Value does not fall within the expected range."},
-        {"System.Threading.AbandonedMutexException", "The wait completed due to an abandoned mutex."},
-        {"System.Threading.LockRecursionException", "Exception of type 'System.Threading.LockRecursionException' was thrown."},
-        {"System.Threading.SemaphoreFullException", "Adding the specified count to the semaphore would cause it to exceed its maximum count."},
-        {"System.Threading.SynchronizationLockException", "Object synchronization method was called from an unsynchronized block of code."},
-        {"System.Threading.Tasks.TaskCanceledException", "A task was canceled."},
-        {"System.Threading.Tasks.TaskSchedulerException", "An exception was thrown by a TaskScheduler."},
-        {"System.Threading.ThreadInterruptedException", "Thread was interrupted from a waiting state."},
-        {"System.Threading.ThreadStateException", "Thread was in an invalid state for the operation being executed."},
-        {"System.Threading.WaitHandleCannotBeOpenedException", "No handle of the given name exists."},
-        {"System.TimeZoneNotFoundException", "Exception of type 'System.TimeZoneNotFoundException' was thrown."},
-        {"System.TimeoutException", "The operation has timed out."},
-        {"System.TypeUnloadedException", "Type had been unloaded."},
-        {"System.ComponentModel.Design.CheckoutException", "External component has thrown an exception."},
-        {"System.ComponentModel.InvalidAsynchronousStateException", "Exception of type 'System.ComponentModel.InvalidAsynchronousStateException' was thrown."},
-        {"System.ComponentModel.InvalidEnumArgumentException", "Exception of type 'System.ComponentModel.InvalidEnumArgumentException' was thrown."},
-        {"System.ComponentModel.WarningException", "Exception of type 'System.ComponentModel.WarningException' was thrown."},
-        {"System.Configuration.ConfigurationException", "Exception of type 'System.Configuration.ConfigurationException' was thrown."},
-        {"System.Configuration.SettingsPropertyIsReadOnlyException", "Exception of type 'System.Configuration.SettingsPropertyIsReadOnlyException' was thrown."},
-        {"System.Configuration.SettingsPropertyNotFoundException", "Exception of type 'System.Configuration.SettingsPropertyNotFoundException' was thrown."},
-        {"System.Configuration.SettingsPropertyWrongTypeException", "Exception of type 'System.Configuration.SettingsPropertyWrongTypeException' was thrown."},
-        {"System.IO.InternalBufferOverflowException", "System error."},
-        {"System.Net.WebException", "Operation is not valid due to the current state of the object."},
-        {"System.Security.Authentication.AuthenticationException", "System error."},
-        {"System.Security.Authentication.InvalidCredentialException", "System error."},
-        {"System.Text.RegularExpressions.RegexMatchTimeoutException", "The operation has timed out."},
-        {"System.UriFormatException", "One of the identified items was in an invalid format."},
-        {"System.Management.Instrumentation.InstanceNotFoundException", "Exception of type 'System.Management.Instrumentation.InstanceNotFoundException' was thrown."},
-        {"System.Management.Instrumentation.InstrumentationBaseException", "Exception of type 'System.Management.Instrumentation.InstrumentationBaseException' was thrown."},
-        {"System.Management.Instrumentation.InstrumentationException", "Exception of type 'System.Management.Instrumentation.InstrumentationException' was thrown."},
-        {"System.Collections.Generic.KeyNotFoundException", "The given key was not present in the dictionary."}
+    static const struct { const char *name, *message; uint32_t result; } defaults[] = {
+        {"System.SystemException", "System error.", 0x80131501u},
+        {"System.ApplicationException", "Error in the application.", 0x80131600u},
+        {"System.Reflection.TargetInvocationException", "Exception has been thrown by the target of an invocation.", 0x80131604u},
+        {"System.Reflection.TargetParameterCountException", "Number of parameters specified does not match the expected number.", 0x8002000eu},
+        {"System.Reflection.AmbiguousMatchException", "Ambiguous match found.", 0x8000211du},
+        {"System.ArithmeticException", "Overflow or underflow in the arithmetic operation.", 0x80070216u},
+        {"System.DivideByZeroException", "Attempted to divide by zero.", 0x80020012u},
+        {"System.OverflowException", "Arithmetic operation resulted in an overflow.", 0x80131516u},
+        {"System.NullReferenceException", "Object reference not set to an instance of an object.", 0x80004003u},
+        {"System.IndexOutOfRangeException", "Index was outside the bounds of the array.", 0x80131508u},
+        {"System.InvalidCastException", "Specified cast is not valid.", 0x80004002u},
+        {"System.ArrayTypeMismatchException", "Attempted to access an element as a type incompatible with the array.", 0x80131503u},
+        {"System.ArgumentException", "Value does not fall within the expected range.", 0x80070057u},
+        {"System.ArgumentNullException", "Value cannot be null.", 0x80004003u},
+        {"System.ArgumentOutOfRangeException", "Specified argument was out of the range of valid values.", 0x80131502u},
+        {"System.InvalidOperationException", "Operation is not valid due to the current state of the object.", 0x80131509u},
+        {"System.AggregateException", "One or more errors occurred.", 0x80131500u},
+        {"System.FormatException", "One of the identified items was in an invalid format.", 0x80131537u},
+        {"System.NotSupportedException", "Specified method is not supported.", 0x80131515u},
+        {"System.NotImplementedException", "The method or operation is not implemented.", 0x80004001u},
+        {"System.IO.IOException", "I/O error occurred.", 0x80131620u},
+        {"System.IO.InvalidDataException", "Found invalid data while decoding.", 0x80131501u},
+        {"System.IO.FileNotFoundException", "Unable to find the specified file.", 0x80070002u},
+        {"System.IO.DirectoryNotFoundException", "Attempted to access a path that is not on the disk.", 0x80070003u},
+        {"System.IO.EndOfStreamException", "Attempted to read past the end of the stream.", 0x80070026u},
+        {"System.UnauthorizedAccessException", "Attempted to perform an unauthorized operation.", 0x80070005u},
+        {"System.ObjectDisposedException", "Cannot access a disposed object.", 0x80131622u},
+        {"System.OutOfMemoryException", "Insufficient memory to continue the execution of the program.", 0x8007000eu},
+        {"System.StackOverflowException", "Operation caused a stack overflow.", 0x800703e9u},
+        {"System.BadImageFormatException", "Format of the executable (.exe) or library (.dll) is invalid.", 0x8007000bu},
+        {"System.FieldAccessException", "Attempted to access a field that is not accessible by the caller.", 0x80131507u},
+        {"System.Resources.MissingManifestResourceException", "Unable to find manifest resource.", 0x80131532u},
+        {"System.AccessViolationException", "Attempted to read or write protected memory. This is often an indication that other memory is corrupt.", 0x80004003u},
+        {"System.AppDomainUnloadedException", "Attempted to access an unloaded AppDomain.", 0x80131014u},
+        {"System.CannotUnloadAppDomainException", "Attempt to unload the AppDomain failed.", 0x80131015u},
+        {"System.ContextMarshalException", "Attempted to marshal an object across a context boundary.", 0x80131504u},
+        {"System.DataMisalignedException", "A datatype misalignment was detected in a load or store instruction.", 0x80131541u},
+        {"System.Diagnostics.Tracing.EventSourceException", "An error occurred when writing to a listener.", 0x80131500u},
+        {"System.ExecutionEngineException", "Internal error in the runtime.", 0x80131506u},
+        {"System.Globalization.CultureNotFoundException", "Culture is not supported.", 0x80070057u},
+        {"System.IO.DriveNotFoundException", "Attempted to access a drive that is not available.", 0x80070003u},
+        {"System.IO.IsolatedStorage.IsolatedStorageException", "An error occurred while accessing IsolatedStorage.", 0x80131450u},
+        {"System.IO.PathTooLongException", "The specified path, file name, or both are too long. The fully qualified file name must be less than 260 characters, and the directory name must be less than 248 characters.", 0x800700ceu},
+        {"System.InsufficientExecutionStackException", "Insufficient stack to continue executing the program safely. This can happen from having too many functions on the call stack or function on the stack using too much stack space.", 0x80131578u},
+        {"System.InsufficientMemoryException", "Insufficient memory to continue the execution of the program.", 0x8013153du},
+        {"System.InvalidProgramException", "Common Language Runtime detected an invalid program.", 0x8013153au},
+        {"System.InvalidTimeZoneException", "Exception of type 'System.InvalidTimeZoneException' was thrown.", 0x80131500u},
+        {"System.MemberAccessException", "Cannot access member.", 0x8013151au},
+        {"System.MethodAccessException", "Attempt to access the method failed.", 0x80131510u},
+        {"System.MissingFieldException", "Attempted to access a non-existing field.", 0x80131511u},
+        {"System.MissingMemberException", "Attempted to access a missing member.", 0x80131512u},
+        {"System.MissingMethodException", "Attempted to access a missing method.", 0x80131513u},
+        {"System.MulticastNotSupportedException", "Attempted to add multiple callbacks to a delegate that does not support multicast.", 0x80131514u},
+        {"System.NotFiniteNumberException", "Number encountered was not a finite quantity.", 0x80131528u},
+        {"System.OperationCanceledException", "The operation was canceled.", 0x8013153bu},
+        {"System.PlatformNotSupportedException", "Operation is not supported on this platform.", 0x80131539u},
+        {"System.RankException", "Attempted to operate on an array with the incorrect number of dimensions.", 0x80131517u},
+        {"System.Reflection.CustomAttributeFormatException", "Binary format of the specified custom attribute was invalid.", 0x80131605u},
+        {"System.Reflection.InvalidFilterCriteriaException", "Specified filter criteria was invalid.", 0x80131601u},
+        {"System.Reflection.TargetException", "Error in the application.", 0x80131603u},
+        {"System.Resources.MissingSatelliteAssemblyException", "Resource lookup fell back to the ultimate fallback resources in a satellite assembly, but that satellite either was not found or could not be loaded. Please consider reinstalling or repairing the application.", 0x80131536u},
+        {"System.Runtime.InteropServices.COMException", "Error HRESULT E_FAIL has been returned from a call to a COM component.", 0x80004005u},
+        {"System.Runtime.InteropServices.ExternalException", "External component has thrown an exception.", 0x80004005u},
+        {"System.Runtime.InteropServices.InvalidComObjectException", "Attempt has been made to use a COM object that does not have a backing class factory.", 0x80131527u},
+        {"System.Runtime.InteropServices.InvalidOleVariantTypeException", "Specified OLE variant was invalid.", 0x80131531u},
+        {"System.Runtime.InteropServices.MarshalDirectiveException", "Marshaling directives are invalid.", 0x80131535u},
+        {"System.Runtime.InteropServices.SEHException", "External component has thrown an exception.", 0x80004005u},
+        {"System.Runtime.InteropServices.SafeArrayRankMismatchException", "Specified array was not of the expected rank.", 0x80131538u},
+        {"System.Runtime.InteropServices.SafeArrayTypeMismatchException", "Specified array was not of the expected type.", 0x80131533u},
+        {"System.Runtime.Remoting.RemotingException", "Unknown remoting error.", 0x8013150bu},
+        {"System.Runtime.Remoting.RemotingTimeoutException", "Unknown remoting error.", 0x8013150bu},
+        {"System.Runtime.Remoting.ServerException", "Unknown remoting error.", 0x8013150eu},
+        {"System.Runtime.Serialization.SerializationException", "Serialization error.", 0x8013150cu},
+        {"System.Security.Cryptography.CryptographicException", "Error occurred during a cryptographic operation.", 0x80131430u},
+        {"System.Security.Cryptography.CryptographicUnexpectedOperationException", "Error occurred during a cryptographic operation.", 0x80131431u},
+        {"System.Security.HostProtectionException", "System error.", 0x80131501u},
+        {"System.Security.Policy.PolicyException", "Error occurred while performing a policy operation.", 0x80131416u},
+        {"System.Security.Principal.IdentityNotMappedException", "Some or all identity references could not be translated.", 0x80131501u},
+        {"System.Security.SecurityException", "Security error.", 0x8013150au},
+        {"System.Security.VerificationException", "Operation could destabilize the runtime.", 0x8013150du},
+        {"System.Security.XmlSyntaxException", "Invalid syntax.", 0x80131418u},
+        {"System.Text.DecoderFallbackException", "Value does not fall within the expected range.", 0x80070057u},
+        {"System.Text.EncoderFallbackException", "Value does not fall within the expected range.", 0x80070057u},
+        {"System.Threading.AbandonedMutexException", "The wait completed due to an abandoned mutex.", 0x8013152du},
+        {"System.Threading.LockRecursionException", "Exception of type 'System.Threading.LockRecursionException' was thrown.", 0x80131500u},
+        {"System.Threading.SemaphoreFullException", "Adding the specified count to the semaphore would cause it to exceed its maximum count.", 0x80131501u},
+        {"System.Threading.SynchronizationLockException", "Object synchronization method was called from an unsynchronized block of code.", 0x80131518u},
+        {"System.Threading.Tasks.TaskCanceledException", "A task was canceled.", 0x8013153bu},
+        {"System.Threading.Tasks.TaskSchedulerException", "An exception was thrown by a TaskScheduler.", 0x80131500u},
+        {"System.Threading.ThreadInterruptedException", "Thread was interrupted from a waiting state.", 0x80131519u},
+        {"System.Threading.ThreadStateException", "Thread was in an invalid state for the operation being executed.", 0x80131520u},
+        {"System.Threading.WaitHandleCannotBeOpenedException", "No handle of the given name exists.", 0x8013152cu},
+        {"System.TimeZoneNotFoundException", "Exception of type 'System.TimeZoneNotFoundException' was thrown.", 0x80131500u},
+        {"System.TimeoutException", "The operation has timed out.", 0x80131505u},
+        {"System.TypeUnloadedException", "Type had been unloaded.", 0x80131013u},
+        {"System.ComponentModel.Design.CheckoutException", "External component has thrown an exception.", 0x80004005u},
+        {"System.ComponentModel.InvalidAsynchronousStateException", "Exception of type 'System.ComponentModel.InvalidAsynchronousStateException' was thrown.", 0x80070057u},
+        {"System.ComponentModel.InvalidEnumArgumentException", "Exception of type 'System.ComponentModel.InvalidEnumArgumentException' was thrown.", 0x80070057u},
+        {"System.ComponentModel.WarningException", "Exception of type 'System.ComponentModel.WarningException' was thrown.", 0x80131501u},
+        {"System.Configuration.ConfigurationException", "Exception of type 'System.Configuration.ConfigurationException' was thrown.", 0x80131902u},
+        {"System.Configuration.SettingsPropertyIsReadOnlyException", "Exception of type 'System.Configuration.SettingsPropertyIsReadOnlyException' was thrown.", 0x80131500u},
+        {"System.Configuration.SettingsPropertyNotFoundException", "Exception of type 'System.Configuration.SettingsPropertyNotFoundException' was thrown.", 0x80131500u},
+        {"System.Configuration.SettingsPropertyWrongTypeException", "Exception of type 'System.Configuration.SettingsPropertyWrongTypeException' was thrown.", 0x80131500u},
+        {"System.IO.InternalBufferOverflowException", "System error.", 0x80131905u},
+        {"System.Net.WebException", "Operation is not valid due to the current state of the object.", 0x80131509u},
+        {"System.Security.Authentication.AuthenticationException", "System error.", 0x80131501u},
+        {"System.Security.Authentication.InvalidCredentialException", "System error.", 0x80131501u},
+        {"System.Text.RegularExpressions.RegexMatchTimeoutException", "The operation has timed out.", 0x80131505u},
+        {"System.UriFormatException", "One of the identified items was in an invalid format.", 0x80131537u},
+        {"System.Management.Instrumentation.InstanceNotFoundException", "Exception of type 'System.Management.Instrumentation.InstanceNotFoundException' was thrown.", 0x80131500u},
+        {"System.Management.Instrumentation.InstrumentationBaseException", "Exception of type 'System.Management.Instrumentation.InstrumentationBaseException' was thrown.", 0x80131500u},
+        {"System.Management.Instrumentation.InstrumentationException", "Exception of type 'System.Management.Instrumentation.InstrumentationException' was thrown.", 0x80131500u},
+        {"System.Collections.Generic.KeyNotFoundException", "The given key was not present in the dictionary.", 0x80131577u}
     };
     size_t i;
     for (i = 0; i < sizeof(defaults) / sizeof(*defaults); ++i)
-        if (!strcmp(type, defaults[i].name)) return defaults[i].message;
+        if (!strcmp(type, defaults[i].name)) {
+            if (result) *result = defaults[i].result;
+            return defaults[i].message;
+        }
     return NULL;
+}
+static const char *exception_default(const char *type)
+{
+    return exception_known(type, NULL);
 }
 
 static const char *exception_message(xxemul_dotnet_vm *vm, uint32_t reference, char *buffer, size_t capacity)
@@ -2532,6 +2582,10 @@ static xxemul_status exception_construct(xxemul_dotnet_vm *vm, xxemul_dotnet_val
         if (status != XXEMUL_STATUS_OK) return status;
     }
     xxemul_dotnet_vm_set_exception(vm, (uint32_t)object.bits, reference, inner);
+    {
+        uint32_t *result = xxemul_dotnet_vm_exception_value(vm, (uint32_t)object.bits, 'R');
+        if (result) (void)exception_known(base, result);
+    }
     return XXEMUL_STATUS_OK;
 }
 
@@ -2618,6 +2672,7 @@ static int supported_signature(const xxemul_dotnet_method_info *method)
 #define S(t, n, s) {t, n, s}
         S("System.Object", ".ctor", "()System.Void"),
         S("System.Object", "GetType", "()System.Type"),
+        S("System.Object", "MemberwiseClone", "()System.Object"),
         S("System.Object", "ToString", "()System.String"),
         S("System.Object", "Equals", "(System.Object)System.Boolean"),
         S("System.Object", "Equals", "(System.Object,System.Object)System.Boolean"),
@@ -2713,6 +2768,12 @@ static int supported_signature(const xxemul_dotnet_method_info *method)
         S("System.Exception", "ToString", "()System.String"),
         S("System.Exception", "get_InnerException", "()System.Exception"),
         S("System.Exception", "get_HelpLink", "()System.String"),
+        S("System.Exception", "set_HelpLink", "(System.String)System.Void"),
+        S("System.Exception", "set_Source", "(System.String)System.Void"),
+        S("System.Exception", "get_HResult", "()System.Int32"),
+        S("System.Exception", "set_HResult", "(System.Int32)System.Void"),
+        S("System.Exception", "get_Source", "()System.String"),
+        S("System.Exception", "get_TargetSite", "()System.Reflection.MethodBase"),
         S("System.Type", "ToString", "()System.String"),
         S("System.Type", "get_FullName", "()System.String"),
         S("System.Type", "GetTypeFromHandle", "(System.RuntimeTypeHandle)System.Type"),
@@ -3025,21 +3086,6 @@ static xxemul_status string_dispatch(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm
         host_free(h, buffer, total + 1);
         return status;
     }
-    if ((name == METHOD_ToLower || name == METHOD_ToLowerInvariant || name == METHOD_ToUpperInvariant) && count == 1) {
-        char *copy = host_string(h, s, n);
-        if (!copy) return XXEMUL_STATUS_LIMIT_REACHED;
-        for (i = 0; i < n; ++i) {
-            unsigned char ch = (unsigned char)copy[i];
-            if (ch < 0x80) copy[i] = (char)(name == METHOD_ToUpperInvariant ? toupper(ch) : tolower(ch));
-            else {
-                host_free(h, copy, n + 1);
-                return host_fail(h, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "non-ASCII invariant case conversion is unsupported");
-            }
-        }
-        status = text_result(vm, copy, n, out);
-        host_free(h, copy, n + 1);
-        return status;
-    }
     if (name == METHOD_StartsWith && count == 2) {
         size_t length;
         const char *prefix = get_string(vm, a[1], &length);
@@ -3147,7 +3193,8 @@ static xxemul_status bcl_enumerator_call(xxemul_dotnet_vm *vm, bcl_object *o, co
         uint32_t item;
         xxemul_status status;
         if (!o->position || o->position > o->length || o->closed)
-            return xxemul_dotnet_vm_raise_type(vm, "System.InvalidOperationException");
+            return xxemul_dotnet_vm_raise_detail(vm, "System.InvalidOperationException",
+                o->position ? "Enumeration already finished." : "Enumeration has not started. Call MoveNext.", NULL);
         if (o->bytes) {
             xxemul_dotnet_value character = value(XXEMUL_DOTNET_VALUE_I4, ((const uint16_t *)o->bytes)[o->position - 1]);
             if (!strcmp(signature, "()System.Char")) {
@@ -3282,25 +3329,30 @@ static xxemul_status primitive_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm 
     }
 }
 
+static const number_culture *number_of(xxemul_dotnet_bcl_host *h, const bcl_object *o);
+#include "xxemul_dotnet_unicode.inc"
+#include "xxemul_dotnet_math.inc"
 #include "xxemul_dotnet_collections.inc"
 #include "xxemul_dotnet_everyday.inc"
+#include "xxemul_dotnet_list_members.inc"
 #include "xxemul_dotnet_binary.inc"
 #include "xxemul_dotnet_decimal.inc"
 #include "xxemul_dotnet_linq.inc"
 #include "xxemul_dotnet_utilities.inc"
 #include "xxemul_dotnet_cultures.inc"
+#include "xxemul_dotnet_culture_data.inc"
 #include "xxemul_dotnet_exceptions.inc"
 #include "xxemul_dotnet_guid.inc"
-#include "xxemul_dotnet_big_integer.inc"
 #include "xxemul_dotnet_generic_services.inc"
 #include "xxemul_dotnet_threading.inc"
 #include "xxemul_dotnet_text_files.inc"
-#include "xxemul_dotnet_legacy_collections.inc"
 #include "xxemul_dotnet_regex.inc"
 #include "xxemul_dotnet_xml.inc"
 #include "xxemul_dotnet_reflection.inc"
 #include "xxemul_dotnet_dynamic.inc"
 #include "xxemul_dotnet_reflection_invoke.inc"
+#include "xxemul_dotnet_failures.inc"
+#include "xxemul_dotnet_stack_trace.inc"
 
 static void bcl_roots_visit(const xxemul_dotnet_bcl_host *h, const xxemul_dotnet_vm *vm,
                             void (*visit)(void *, uint32_t), void *visitor)
@@ -3397,6 +3449,7 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
     xxemul_dotnet_method_info inherited;
     *out = value(XXEMUL_DOTNET_VALUE_VOID, 0);
     ++h->statistics.service_calls;
+    if (count == 1 && m->name[0] == '.' && !strcmp(m->type_name, "System.MarshalByRefObject")) return XXEMUL_STATUS_OK;
     /* base.Message in a class that extends ArgumentException and others. */
     if (count == 1 && m->has_this && !strcmp(m->name, "get_Message") && strcmp(m->type_name, "System.Exception") &&
         framework_assembly(m->assembly_name) && exception_default(m->type_name)) {
@@ -3440,6 +3493,9 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
             *out = value(XXEMUL_DOTNET_VALUE_I4, 1u); /* IDOK */
             return XXEMUL_STATUS_OK;
         }
+        if (native_binding && native_binding->module_name && native_binding->entry_point && !strcmp(native_binding->module_name, "xxemul") &&
+            (status = culture_library_call(h, vm, native_binding->entry_point, a, count, out)) != XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION)
+            return status;
         if (!native_binding || count != native_binding->parameter_count || !h->pinvoke_callback ||
             (!native_binding->supported && !(h->windows_marshalling && ((const xxemul_dotnet_method *)m)->windows_marshalling)))
             return host_fail(h, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "unsupported native P/Invoke: %s", m->selector);
@@ -3466,7 +3522,7 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
             default: expected = XXEMUL_DOTNET_VALUE_I4; break;
         }
         if (out->kind != expected || (expected == XXEMUL_DOTNET_VALUE_I4 && out->bits > UINT32_MAX) ||
-            (expected == XXEMUL_DOTNET_VALUE_NATIVE && xxemul_dotnet_pointer_size(program) == 4u && out->bits > UINT32_MAX) ||
+            (expected == XXEMUL_DOTNET_VALUE_NATIVE && xxemul_dotnet_vm_pointer_size(vm) == 4u && out->bits > UINT32_MAX) ||
             (native_binding->return_type == 0x02 && out->bits > 1u))
             return host_fail(h, XXEMUL_STATUS_INVALID_ARGUMENT, "native provider returned an incompatible scalar: %s", m->selector);
         if (native_binding->flags & 0x40u) h->native_last_error = last_error;
@@ -3487,13 +3543,6 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
     generic_owner = strchr(m->type_name, '`') != NULL;
     binding = generic_owner ? 1 : bcl_bound_method(h, vm, m);
     t = (uint8_t)(binding >> 8);
-    if (binding == 1 && !generic_owner && !strncmp(m->type_name, "System.Collections.", sizeof("System.Collections.") - 1) &&
-        framework_assembly(m->assembly_name)) {
-        int legacy;
-        status = legacy_collection_call(h, vm, m, a, count, out, &legacy);
-        if (legacy && status != XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION) return status;
-        if (legacy) goto unsupported;
-    }
     if ((binding == 1 || t == TYPE_System_Object || t == TYPE_System_ValueType || t == TYPE_System_IDisposable) &&
         (generic_owner ||
         !strncmp(m->type_name, "System.Collections.I", sizeof("System.Collections.I") - 1) ||
@@ -3510,6 +3559,8 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
             status = bcl_generic_collection_call(h, vm, m, a, count, out, &handled);
             if (handled) return status;
         }
+        status = everyday_vector_call(h, vm, m, a, count, out, &handled);
+        if (handled) return status;
         status = bcl_linq_call(h, vm, m, a, count, out, &handled);
         if (handled) {
             if (status == XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION) goto unsupported;
@@ -3545,7 +3596,8 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
             !strcmp(m->name, ".ctor") && !strcmp(m->signature, "()System.Void")) return XXEMUL_STATUS_OK;
         if (m->has_this && count && (!strcmp(m->type_name, "System.ArgumentException") ||
                                    !strcmp(m->type_name, "System.ArgumentNullException") ||
-                                   !strcmp(m->type_name, "System.ArgumentOutOfRangeException"))) {
+                                   !strcmp(m->type_name, "System.ArgumentOutOfRangeException") ||
+                                   !strcmp(m->type_name, "System.Globalization.CultureNotFoundException"))) {
             status = bcl_argument_exception(h, vm, m, a, count, out);
             if (status != XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION) return status;
         }
@@ -3558,11 +3610,14 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
         if (m->has_this && count == 1 && !strcmp(m->name, "GetBaseException") &&
             (!strcmp(m->type_name, "System.Exception") || !strcmp(m->type_name, "System.AggregateException")))
             return exception_base(h, vm, (uint32_t)a[0].bits, out);
-        /* The trace of an exception that was thrown stays unsupported. */
-        if (m->has_this && count == 1 && !strcmp(m->name, "get_StackTrace") && !strcmp(m->type_name, "System.Exception") &&
-            !xxemul_dotnet_vm_exception_thrown(vm, (uint32_t)a[0].bits)) {
+        if (m->has_this && count == 1 && !strcmp(m->name, "get_StackTrace") && !strcmp(m->type_name, "System.Exception")) {
+            custom_output trace = {.host = h};
+            size_t frames = exception_trace(&trace, vm, (uint32_t)a[0].bits, 0);
+            status = trace.status;
             *out = object_value(0);
-            return XXEMUL_STATUS_OK;
+            if (status == XXEMUL_STATUS_OK && frames) status = text_result(vm, (const char *)trace.buffer.bytes, trace.buffer.length, out);
+            host_free(h, trace.buffer.bytes, trace.buffer.capacity);
+            return status;
         }
         if (!strcmp(m->type_name, "System.Version")) {
             status = bcl_version_call(h, vm, m, a, count, out);
@@ -3690,6 +3745,14 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
                 return exception_construct(vm, a[0], m->type_name, 0, object_value(0), 0);
             if (count == 3 && !strcmp(m->signature, "(System.String,System.Exception)System.Void"))
                 return exception_construct(vm, a[0], m->type_name, 1, a[1], (uint32_t)a[2].bits);
+            if (count == 3 && !strcmp(m->signature, "(System.String,System.Int32)System.Void") &&
+                (!strcmp(m->type_name, "System.IO.IOException") || !strncmp(m->type_name, "System.Runtime.InteropServices.", 30))) {
+                uint32_t *result;
+                status = exception_construct(vm, a[0], m->type_name, 1, a[1], 0);
+                result = xxemul_dotnet_vm_exception_value(vm, (uint32_t)a[0].bits, 'R');
+                if (result) *result = (uint32_t)a[2].bits;
+                return status;
+            }
             if (count == 2 && !strcmp(m->signature, "(System.String)System.Void") &&
                 strcmp(m->type_name, "System.ArgumentNullException") && strcmp(m->type_name, "System.ArgumentOutOfRangeException") &&
                 strcmp(m->type_name, "System.ObjectDisposedException"))
@@ -3712,14 +3775,25 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
             *out = value(XXEMUL_DOTNET_VALUE_I4, width + 4);
             return XXEMUL_STATUS_OK;
         }
+        if (count == 1 && !strcmp(m->type_name, "System.Runtime.CompilerServices.RuntimeHelpers") && !strcmp(m->name, "GetHashCode")) {
+            /* The same number as Object.GetHashCode of an object without its own one. */
+            *out = value(XXEMUL_DOTNET_VALUE_I4, (uint32_t)a[0].bits);
+            return XXEMUL_STATUS_OK;
+        }
         if (count == 2 && !strcmp(m->type_name, "System.Runtime.CompilerServices.RuntimeHelpers") &&
             !strcmp(m->name, "InitializeArray") && !strcmp(m->signature, "(System.Array,System.RuntimeFieldHandle)System.Void"))
             return xxemul_dotnet_vm_initialize_array(vm, (uint32_t)a[0].bits, (uint32_t)a[1].bits);
         if (count == 2 && !strcmp(m->type_name, "System.IComparable") && !strcmp(m->name, "CompareTo") &&
             !strcmp(m->signature, "(System.Object)System.Int32")) {
             int32_t order;
+            const char *type = xxemul_dotnet_vm_object_type(vm, (uint32_t)a[0].bits);
             if (xxemul_dotnet_vm_enum_type(vm, (uint32_t)a[0].bits))
                 return enum_compare(vm, (uint32_t)a[0].bits, (uint32_t)a[1].bits, 0, out);
+            if (type && (!strcmp(type, "System.DateTime") || !strcmp(type, "System.TimeSpan"))) {
+                int handled;
+                status = xxemul_dotnet_vm_library_call(vm, "DateParser::Order(System.Object,System.Object)System.Int32", a, 2, out, &handled);
+                if (status != XXEMUL_STATUS_OK || handled) return status;
+            }
             status = xxemul_dotnet_vm_compare_boxed(vm, (uint32_t)a[0].bits, (uint32_t)a[1].bits, &order);
             if (status == XXEMUL_STATUS_OK) *out = value(XXEMUL_DOTNET_VALUE_I4, (uint32_t)order);
             return status;
@@ -3733,9 +3807,17 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
         if (count == 3 && !strcmp(m->type_name, "System.IFormattable") && !strcmp(m->name, "ToString") &&
             !strcmp(m->signature, "(System.String,System.IFormatProvider)System.String")) {
             const char *type = xxemul_dotnet_vm_object_type(vm, (uint32_t)a[0].bits);
-            uint8_t primitive = type ? xxemul_dotnet_primitive_type(type) : 0;
             if (type && !strcmp(type, "System.Guid")) return bcl_guid_call(vm, m, a, count, out);
-            if (primitive >= 4 && primitive <= 13) return primitive_call(h, vm, m, primitive, a, count, out);
+            if (type && strcmp(type, "System.String") && a[1].kind == XXEMUL_DOTNET_VALUE_OBJECT) {
+                size_t length = 0, size = 0;
+                const char *format = a[1].bits ? xxemul_dotnet_vm_get_string(vm, (uint32_t)a[1].bits, &length) : NULL;
+                char *text = NULL;
+                if (a[1].bits && !format) return XXEMUL_STATUS_DECODE_ERROR;
+                status = format_item(h, vm, a[0], format, length, a[2], &text, &size);
+                if (status == XXEMUL_STATUS_OK) status = text_result(vm, text, size, out);
+                free(text);
+                return status;
+            }
         }
         if (count == 1 && (!strcmp(m->type_name, "System.Collections.IEnumerable") || !strcmp(m->type_name, "System.Array") ||
                            !strcmp(m->type_name, "System.String")) && !strcmp(m->name, "GetEnumerator") &&
@@ -3787,6 +3869,16 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
         if (!type) return xxemul_dotnet_vm_raise_type(vm, "System.NullReferenceException");
         return bcl_type_object(h, vm, type, out);
     }
+    if (t == TYPE_System_Object && name == METHOD_MemberwiseClone && count == 1) {
+        uint32_t copy;
+        if (!a[0].bits) return xxemul_dotnet_vm_raise_type(vm, "System.NullReferenceException");
+        /* The state of a base class of the library is not a field here. */
+        if (o) goto unsupported;
+        status = xxemul_dotnet_vm_clone(vm, (uint32_t)a[0].bits, &copy);
+        if (status == XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION) goto unsupported;
+        *out = object_value(copy);
+        return status;
+    }
     if (t == TYPE_System_Object && name == METHOD_ReferenceEquals && count == 2) {
         *out = value(XXEMUL_DOTNET_VALUE_I4, a[0].kind == a[1].kind && a[0].bits == a[1].bits);
         return XXEMUL_STATUS_OK;
@@ -3836,15 +3928,19 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
         uint32_t hash = (uint32_t)a[0].bits;
         s = get_string(vm, a[0], &n);
         if (s) {
-            hash = 0;
-            for (i = 0; i < n; ++i) hash = hash * 31 + (uint8_t)s[i];
+            status = string_hash(vm, s, n, &hash);
+            if (status != XXEMUL_STATUS_OK) return status;
         } else if ((type_name = xxemul_dotnet_vm_object_type(vm, (uint32_t)a[0].bits)) != NULL &&
                    xxemul_dotnet_vm_type_is(vm, type_name, "System.Delegate") == 1) {
             /* Equal delegates are different objects; their type is the same. */
             for (hash = 0; *type_name; ++type_name) hash = hash * 31 + (uint8_t)*type_name;
         } else if (xxemul_dotnet_vm_unbox(vm, (uint32_t)a[0].bits, &unboxed) == XXEMUL_STATUS_OK) {
             uint8_t primitive = xxemul_dotnet_primitive_type(xxemul_dotnet_vm_object_type(vm, (uint32_t)a[0].bits));
-            if (primitive) hash = primitive_hash(primitive, unboxed.bits);
+            int handled;
+            status = bcl_clock_hash(vm, xxemul_dotnet_vm_object_type(vm, (uint32_t)a[0].bits), a[0], &hash, &handled);
+            if (status != XXEMUL_STATUS_OK) return status;
+            if (handled) {}
+            else if (primitive) hash = primitive_hash(primitive, unboxed.bits);
             else if (!strcmp(xxemul_dotnet_vm_object_type(vm, (uint32_t)a[0].bits), "System.Guid")) {
                 status = guid_hash(vm, a[0], &hash);
                 if (status != XXEMUL_STATUS_OK) return status;
@@ -3855,9 +3951,10 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
                 if (!f) unboxed.bits = 0;
                 else if (isnan(f)) unboxed.bits = UINT64_C(0x7ff8000000000000);
                 hash = (uint32_t)unboxed.bits ^ (uint32_t)(unboxed.bits >> 32);
-            } else if (unboxed.kind != XXEMUL_DOTNET_VALUE_I4 && unboxed.kind != XXEMUL_DOTNET_VALUE_I8 && unboxed.kind != XXEMUL_DOTNET_VALUE_NATIVE)
-                goto unsupported;
-            else hash = (uint32_t)unboxed.bits ^ (uint32_t)(unboxed.bits >> 32);
+            } else if (unboxed.kind != XXEMUL_DOTNET_VALUE_I4 && unboxed.kind != XXEMUL_DOTNET_VALUE_I8 && unboxed.kind != XXEMUL_DOTNET_VALUE_NATIVE) {
+                status = collection_struct_hash(vm, xxemul_dotnet_vm_object_type(vm, (uint32_t)a[0].bits), a[0], &hash);
+                if (status != XXEMUL_STATUS_OK) return status;
+            } else hash = (uint32_t)unboxed.bits ^ (uint32_t)(unboxed.bits >> 32);
         } else if (version_record(vm, a[0])) hash = version_hash(version_record(vm, a[0]));
         *out = value(XXEMUL_DOTNET_VALUE_I4, hash);
         return XXEMUL_STATUS_OK;
@@ -3886,6 +3983,29 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
         return status;
     }
     if (t == TYPE_System_Exception) {
+        if ((m->name[0] == 's' || m->name[0] == 'g') && m->name[3] == '_' && count <= 2 &&
+            (!strcmp(m->name + 4, "HResult") || !strcmp(m->name + 4, "HelpLink") || !strcmp(m->name + 4, "Source"))) {
+            const char which = m->name[4] == 'S' ? 'S' : m->name[5] == 'R' ? 'R' : 'L';
+            uint32_t *kept = xxemul_dotnet_vm_exception_value(vm, (uint32_t)a[0].bits, which);
+            if (!kept) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            if (count == 2) {
+                *kept = (uint32_t)a[1].bits;
+                return XXEMUL_STATUS_OK;
+            }
+            if (which == 'R') {
+                uint32_t result = *kept;
+                if (!result) {
+                    result = UINT32_C(0x80131500);
+                    (void)exception_known(xxemul_dotnet_vm_object_type(vm, (uint32_t)a[0].bits), &result);
+                }
+                *out = value(XXEMUL_DOTNET_VALUE_I4, result);
+                return XXEMUL_STATUS_OK;
+            }
+            if (*kept || which == 'L') {
+                *out = object_value(*kept);
+                return XXEMUL_STATUS_OK;
+            }
+        }
         if (name == METHOD__ctor && (count == 1 || count == 2 || count == 3)) {
             xxemul_dotnet_vm_set_exception(vm, (uint32_t)a[0].bits, count >= 2 ? (uint32_t)a[1].bits : 0,
                                             count == 3 ? (uint32_t)a[2].bits : 0);
@@ -3901,10 +4021,20 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
             s = exception_message(vm, (uint32_t)a[0].bits, buffer, sizeof(buffer));
             return text_result(vm, s, strlen(s), out);
         }
-        /* Its setter is unsupported, so there is never a link. */
-        if (count == 1 && !strcmp(m->name, "get_HelpLink")) {
+        /* The assembly and the method that raised the exception. */
+        if (count == 1 && (!strcmp(m->name, "get_Source") || !strcmp(m->name, "get_TargetSite"))) {
+            uint32_t library;
+            const xxemul_dotnet_method *raised = xxemul_dotnet_vm_exception_frame(vm, (uint32_t)a[0].bits, 0, &library);
+            const xxemul_dotnet_program *program = xxemul_dotnet_vm_get_program(vm);
             *out = object_value(0);
-            return XXEMUL_STATUS_OK;
+            if (!raised) return XXEMUL_STATUS_OK;
+            if (m->name[4] == 'S') {
+                const char *assembly = raised->info.is_defined ? xxemul_dotnet_assembly_name(program) : raised->info.assembly_name;
+                return text_result(vm, assembly, strcspn(assembly, ","), out);
+            }
+            if (!raised->info.is_defined)
+                return host_fail(h, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "Exception.TargetSite of a library method is unsupported");
+            return reflection_method_object(h, vm, raised->info.type_name, raised->info.type_name, (size_t)(raised - program->methods), NULL, out);
         }
         if (name == METHOD_get_InnerException && count == 1) {
             *out = object_value(xxemul_dotnet_vm_exception_inner(vm, (uint32_t)a[0].bits));
@@ -3918,8 +4048,7 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
             return bcl_type_object(h, vm, s, out);
         }
         if (name == METHOD_get_FullName && o && o->kind == BCL_TYPE) {
-            if (strchr(o->name, '<') && xxemul_dotnet_vm_closed_type(vm, o->name))
-                return host_fail(h, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "assembly-qualified generic type names are unsupported");
+            if (strchr(o->name, '<') && xxemul_dotnet_vm_closed_type(vm, o->name)) return reflection_type_name_text(h, vm, o->name, 0, out);
             return text_result(vm, o->name, strlen(o->name), out);
         }
     }
@@ -3942,7 +4071,7 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
         else if (name == METHOD_Pow && count == 2 && a[1].kind == XXEMUL_DOTNET_VALUE_F) {
             double exponent;
             memcpy(&exponent, &a[1].bits, sizeof(exponent));
-            r = pow(number, exponent);
+            r = math_pow(number, exponent);
         } else done = 0;
         if (done) {
             memcpy(&packed, &r, sizeof(packed));
@@ -4057,6 +4186,12 @@ static xxemul_status bcl_dispatch(void *context, xxemul_dotnet_vm *vm, const xxe
             loaded = xxemul_dotnet_create(bytes, size, &status);
             host_free(h, bytes, size);
             if (!loaded) return status == XXEMUL_STATUS_INVALID_IMAGE ? xxemul_dotnet_vm_raise_type(vm, "System.BadImageFormatException") : status;
+            {
+                xxemul_dotnet_program *linked = xxemul_dotnet_with_library(loaded, h->pinvoke_callback != NULL, &status);
+                if (status != XXEMUL_STATUS_OK || linked) xxemul_dotnet_destroy(loaded);
+                if (status != XXEMUL_STATUS_OK) return status;
+                if (linked) loaded = linked;
+            }
             new_module = register_module(h, loaded, 1, "");
             if (!new_module) {
                 xxemul_dotnet_destroy(loaded);
@@ -4558,10 +4693,6 @@ unsupported:
             status = bcl_monitor_call(h, vm, m, a, count, out);
             if (status != XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION) return status;
         }
-        if (!strcmp(m->type_name, "System.Numerics.BigInteger")) {
-            status = bcl_big_call(h, vm, m, a, count, out);
-            if (status != XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION) return status;
-        }
         if (!strcmp(m->type_name, "System.Guid")) {
             status = bcl_guid_call(vm, m, a, count, out);
             if (status != XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION) return status;
@@ -4688,6 +4819,7 @@ void xxemul_dotnet_bcl_host_destroy(xxemul_dotnet_bcl_host *h)
     }
     vfs_clear(h);
     free(h->clock_culture);
+    free(h->library_operators);
     while (h->number_cultures) {
         struct number_culture *next = h->number_cultures->next;
         free(h->number_cultures);
@@ -4748,8 +4880,16 @@ static xxemul_status bcl_execute_impl(xxemul_dotnet_bcl_host *h, const xxemul_do
         if (size > h->config.max_image_bytes) return host_fail(h, XXEMUL_STATUS_LIMIT_REACHED, "root image exceeds configured bound");
     }
     if (h->entry_module) return host_fail(h, XXEMUL_STATUS_INVALID_ARGUMENT, "host already executed an entry; create a fresh host for a new process");
-    module = register_module(h, program, 0, h->entry_path);
-    if (!module) return XXEMUL_STATUS_LIMIT_REACHED;
+    {
+        xxemul_dotnet_program *linked = xxemul_dotnet_with_library(program, h->pinvoke_callback != NULL, &status);
+        if (status != XXEMUL_STATUS_OK) return host_fail(h, status, "the managed library of the emulator cannot be added to the program");
+        if (linked) program = linked;
+        module = register_module(h, program, linked != NULL, h->entry_path);
+        if (!module) {
+            xxemul_dotnet_destroy(linked);
+            return XXEMUL_STATUS_LIMIT_REACHED;
+        }
+    }
     h->entry_module = module;
     entry = xxemul_dotnet_entry_point(program);
     if (entry == SIZE_MAX) return host_fail(h, XXEMUL_STATUS_INVALID_IMAGE, "managed entry point is missing");
@@ -4792,6 +4932,7 @@ static xxemul_status bcl_execute_impl(xxemul_dotnet_bcl_host *h, const xxemul_do
     } else if (status == XXEMUL_STATUS_ADDRESS_FAULT && xxemul_dotnet_vm_exception(module->vm)) {
         uint32_t reference = xxemul_dotnet_vm_exception(module->vm);
         uint32_t exit_code = xxemul_dotnet_vm_exception_exit_code(module->vm, reference);
+        uint32_t chain[128];
         unsigned depth;
         /* Executable entry invocations report uncaught CLR exceptions as
          * process exits. Direct VM invocations still expose the exception. */
@@ -4800,11 +4941,20 @@ static xxemul_status bcl_execute_impl(xxemul_dotnet_bcl_host *h, const xxemul_do
             char buffer[512];
             const char *type = xxemul_dotnet_vm_object_type(module->vm, reference);
             const char *message = exception_message(module->vm, reference, buffer, sizeof(buffer));
+            chain[depth] = reference;
             if (depth) status = emit(h, 2, " ---> ", 6);
             if (status == XXEMUL_STATUS_OK) status = emit(h, 2, type, strlen(type));
             if (status == XXEMUL_STATUS_OK) status = emit(h, 2, ": ", 2);
             if (status == XXEMUL_STATUS_OK) status = emit(h, 2, message, strlen(message));
             reference = xxemul_dotnet_vm_exception_inner(module->vm, reference);
+        }
+        while (depth && status == XXEMUL_STATUS_OK) {
+            custom_output trace = {.host = h};
+            exception_trace(&trace, module->vm, chain[--depth], 1);
+            if (depth) custom_append(&trace, "\r\n   --- End of inner exception stack trace ---", 47);
+            status = trace.status;
+            if (status == XXEMUL_STATUS_OK) status = emit(h, 2, (const char *)trace.buffer.bytes, trace.buffer.length);
+            host_free(h, trace.buffer.bytes, trace.buffer.capacity);
         }
         if (status == XXEMUL_STATUS_OK) status = emit(h, 2, "\n", 1);
         if (status == XXEMUL_STATUS_OK) {

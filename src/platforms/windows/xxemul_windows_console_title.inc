@@ -1,3 +1,16 @@
+/* Every process of a console sees its code pages and its title. */
+static void win_console_share(const xxemul_windows *from, xxemul_windows *to)
+{
+    if (to != from && to->console_id == from->console_id) {
+        to->console_input_page = from->console_input_page;
+        to->console_output_page = from->console_output_page;
+        memcpy(to->console_title, from->console_title, sizeof(to->console_title));
+    }
+    for (size_t i = 0u; i < sizeof(to->children) / sizeof(*to->children); ++i)
+        if (to->children[i].active && to->children[i].emulator && to->children[i].emulator->windows)
+            win_console_share(from, to->children[i].emulator->windows);
+}
+
 /* Console titles are independent of the system ACP. Store Unicode, so
  * changing the output code page only affects later ANSI conversions. */
 static xxemul_status win_console_title(xxemul_windows *process, const uint64_t *arg, int set, int wide, uint64_t *result)
@@ -52,6 +65,7 @@ static xxemul_status win_console_title(xxemul_windows *process, const uint64_t *
         }
         if (win_path_to_utf16(title, NULL, 0u) < 32768u) {
             memcpy(process->console_title, title, used + 1u);
+            win_console_share(process, win_input_owner(process));
             *result = 1u;
         } else process->last_error = 87u;
         free(title);

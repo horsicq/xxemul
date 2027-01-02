@@ -46,14 +46,20 @@ static xxemul_status everyday_named_culture(xxemul_dotnet_bcl_host *h, xxemul_do
 #ifdef _WIN32
         wchar_t wide[LOCALE_NAME_MAX_LENGTH], exact[LOCALE_NAME_MAX_LENGTH];
         char text[96];
-        if (!MultiByteToWideChar(CP_UTF8, 0, name, -1, wide, LOCALE_NAME_MAX_LENGTH) ||
+        if (!_stricmp(name, "zh-CHS") || !_stricmp(name, "zh-CHT"))
+            snprintf(text, sizeof(text), "zh-CH%c", name[5] == 's' || name[5] == 'S' ? 'S' : 'T');
+        else if (!MultiByteToWideChar(CP_UTF8, 0, name, -1, wide, LOCALE_NAME_MAX_LENGTH) ||
             !GetLocaleInfoEx(wide, LOCALE_SNAME, exact, LOCALE_NAME_MAX_LENGTH) || !exact[0] ||
             !WideCharToMultiByte(CP_UTF8, 0, exact, -1, text, (int)sizeof(text), NULL, NULL)) {
             char message[256];
             if (size > 96) return host_fail(h, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "the culture '%s' is unsupported", name);
             snprintf(message, sizeof(message),
                      "Culture is not supported.\r\nParameter name: name\r\n%s is an invalid culture identifier.", name);
-            return xxemul_dotnet_vm_raise_detail(vm, "System.Globalization.CultureNotFoundException", message, NULL);
+            {
+                const xxemul_status status = xxemul_dotnet_vm_raise_detail(vm, "System.Globalization.CultureNotFoundException", message, NULL);
+                if (xxemul_dotnet_vm_exception(vm)) (void)xxemul_dotnet_vm_describe_exception(vm, xxemul_dotnet_vm_exception(vm), NULL, "name");
+                return status;
+            }
         }
         snprintf(full, sizeof(full), "System.Globalization.CultureInfo:%s", text);
 #else
@@ -180,27 +186,15 @@ static xxemul_status everyday_char_array(xxemul_dotnet_bcl_host *h, xxemul_dotne
 
 static uint16_t everyday_upper(uint16_t ch)
 {
-    return ch >= 'a' && ch <= 'z' ? (uint16_t)(ch - ('a' - 'A')) : ch;
+    return unicode_upper(ch, LETTERS_INVARIANT);
 }
 
 static int everyday_ordinal(const uint16_t *a, const uint16_t *b, size_t n, int ignore_case)
 {
     size_t i;
-    if (!ignore_case) {
-        for (i = 0; i < n; ++i)
-            if (a[i] != b[i]) return (int)a[i] - (int)b[i];
-    } else {
-        for (i = 0; i < n; ++i) {
-#ifdef _WIN32
-            if ((a[i] | b[i]) >= 128 && n - i <= INT_MAX) {
-                int order = CompareStringOrdinal((const wchar_t *)a + i, (int)(n - i),
-                    (const wchar_t *)b + i, (int)(n - i), TRUE);
-                if (order) return order - CSTR_EQUAL;
-            }
-#endif
-            int order = (int)everyday_upper(a[i]) - (int)everyday_upper(b[i]);
-            if (order) return order;
-        }
+    for (i = 0; i < n; ++i) {
+        int order = ignore_case ? (int)everyday_upper(a[i]) - (int)everyday_upper(b[i]) : (int)a[i] - (int)b[i];
+        if (order) return order;
     }
     return 0;
 }
@@ -211,15 +205,10 @@ static int everyday_ordinal(const uint16_t *a, const uint16_t *b, size_t n, int 
 static int everyday_search_text_supported(const everyday_text *text, int comparison)
 {
     size_t i;
-    if (comparison == 4) return 1; /* Ordinal */
-#ifdef _WIN32
-    if (comparison == 5 && text->length <= INT_MAX) return 1;
-#endif
+    if (comparison >= 4) return 1; /* Ordinal, OrdinalIgnoreCase */
     for (i = 0; i < text->length; ++i) {
         uint16_t ch = text->units[i];
-        if (comparison == 5) { /* OrdinalIgnoreCase */
-            if (ch >= 128) return 0;
-        } else if (ch < 32 || ch > 126) return 0;
+        if (ch < 32 || ch > 126) return 0;
     }
     return 1;
 }
@@ -563,12 +552,13 @@ static xxemul_status everyday_string_edit(xxemul_dotnet_bcl_host *h, xxemul_dotn
         if (strcmp(m->name, "TrimStart"))
             while (length > start && everyday_matches_chars(part.units, part.length, text->units[length - 1])) --length;
         length -= start;
-    } else if (!strcmp(m->name, "ToUpper")) {
-        for (i = 0; i < length; ++i) {
-            if (text->units[i] >= 128)
-                return host_fail(h, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "non-ASCII case conversion is unsupported: %s", m->selector);
-            text->units[i] = everyday_upper(text->units[i]);
-        }
+    } else if (!strncmp(m->name, "ToUpper", 7) || !strncmp(m->name, "ToLower", 7)) {
+        dotnet_letters letters = LETTERS_INVARIANT;
+        if (count == 2 && !a[1].bits)
+            return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentNullException", "Value cannot be null.", "culture");
+        if (!m->name[7]) letters = unicode_letters(h, vm, count == 2 ? (uint32_t)a[1].bits : 0);
+        for (i = 0; i < length; ++i)
+            text->units[i] = m->name[2] == 'U' ? unicode_upper(text->units[i], letters) : unicode_lower(text->units[i], letters);
     } else if (!strcmp(m->name, "Replace")) {
         for (i = 0; i < length; ++i)
             if (text->units[i] == (uint16_t)a[1].bits) text->units[i] = (uint16_t)a[2].bits;
@@ -822,57 +812,60 @@ static xxemul_dotnet_value everyday_integer(uint8_t kind, uint64_t bits)
 static xxemul_status everyday_char(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, const xxemul_dotnet_method_info *m,
                                     const xxemul_dotnet_value *a, size_t count, xxemul_dotnet_value *out)
 {
-    uint16_t ch;
-    int category = -1;
-    unsigned answer;
-    if (m->has_this || count != 1 || a[0].kind != XXEMUL_DOTNET_VALUE_I4) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    ch = (uint16_t)a[0].bits;
-    if (EVERYDAY_MATCH("IsWhiteSpace", "(System.Char)System.Boolean", 1, 0))
-        answer = (unsigned)everyday_space(ch);
-    else {
-        if ((ch >= 'A' && ch <= 'Z') || (ch >= 0xc0 && ch <= 0xde && ch != 0xd7) ||
-            (ch >= 0x391 && ch <= 0x3a9 && ch != 0x3a2)) category = 0;
-        else if ((ch >= 'a' && ch <= 'z') || (ch >= 0xdf && ch <= 0xff && ch != 0xf7) ||
-            (ch >= 0x3b1 && ch <= 0x3c9)) category = 1;
-        else if (ch >= '0' && ch <= '9') category = 8;
-        else if (ch < 32 || (ch >= 127 && ch <= 159)) category = 14;
-        else if (ch == 0x2028) category = 12;
-        else if (ch == 0x2029) category = 13;
-        else if (everyday_space(ch)) category = 11;
-        else if (ch >= 0xd800 && ch <= 0xdfff) category = 16;
-        else if (ch && ch < 128) {
-            if (ch == '_') category = 18;
-            else if (ch == '-') category = 19;
-            else if (strchr("([{", ch)) category = 20;
-            else if (strchr(")]}", ch)) category = 21;
-            else if (strchr("+<=>|~", ch)) category = 25;
-            else if (ch == '$') category = 26;
-            else if (ch == '^' || ch == 0x60) category = 27;
-            else category = 24;
-        }
-        if (category < 0)
-            return host_fail(h, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "Unicode character data is unsupported: %s", m->selector);
-        if (EVERYDAY_MATCH("GetUnicodeCategory", "(System.Char)System.Globalization.UnicodeCategory", 1, 0)) answer = (unsigned)category;
-        else if (EVERYDAY_MATCH("IsLetter", "(System.Char)System.Boolean", 1, 0)) answer = category < 5;
-        else if (EVERYDAY_MATCH("IsDigit", "(System.Char)System.Boolean", 1, 0) ||
-                 EVERYDAY_MATCH("IsNumber", "(System.Char)System.Boolean", 1, 0)) answer = category == 8;
-        else if (EVERYDAY_MATCH("IsLetterOrDigit", "(System.Char)System.Boolean", 1, 0)) answer = category < 5 || category == 8;
-        else if (EVERYDAY_MATCH("IsUpper", "(System.Char)System.Boolean", 1, 0)) answer = category == 0;
-        else if (EVERYDAY_MATCH("IsLower", "(System.Char)System.Boolean", 1, 0)) answer = category == 1;
-        else if (EVERYDAY_MATCH("ToUpperInvariant", "(System.Char)System.Char", 1, 0) ||
-                 EVERYDAY_MATCH("ToLowerInvariant", "(System.Char)System.Char", 1, 0) ||
-                 EVERYDAY_MATCH("ToUpper", "(System.Char)System.Char", 1, 0) || EVERYDAY_MATCH("ToLower", "(System.Char)System.Char", 1, 0)) {
-            int upper = m->name[2] == 'U';
-            if (ch >= 128 && category < 5) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            answer = upper ? everyday_upper(ch) : ch >= 'A' && ch <= 'Z' ? (unsigned)ch + ('a' - 'A') : ch;
-        }
-        else if (EVERYDAY_MATCH("GetNumericValue", "(System.Char)System.Double", 1, 0)) {
-            *out = everyday_float(category == 8 ? (double)(ch - '0') : -1.0);
-            return XXEMUL_STATUS_OK;
-        } else return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    }
+    uint32_t ch;
+    unsigned answer, category;
+    double number;
+    int information = strcmp(m->type_name, "System.Char") != 0, kind;
+    if (m->has_this) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if (count == 2 && !strncmp(m->signature, "(System.String,System.Int32)", 28)) {
+        everyday_text text;
+        int32_t index = (int32_t)a[1].bits;
+        int pair;
+        xxemul_status status;
+        if (!a[0].bits) return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentNullException", "Value cannot be null.", "s");
+        status = everyday_read_text(h, vm, a[0], &text);
+        if (status != XXEMUL_STATUS_OK) return status;
+        pair = index >= 0 && (size_t)index < text.length;
+        ch = pair ? text.units[index] : 0;
+        /* A pair of surrogates is one character, except for the questions about surrogates. */
+        if (pair && (size_t)index + 1 < text.length && ch >= 0xd800 && ch < 0xdc00 && text.units[index + 1] >= 0xdc00 && text.units[index + 1] < 0xe000 &&
+            strcmp(m->name, "IsSurrogate"))
+            ch = 0x10000 + ((ch - 0xd800) << 10) + (text.units[index + 1] - 0xdc00u);
+        host_free(h, text.units, text.bytes);
+        if (!pair)
+            return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentOutOfRangeException", information && strcmp(m->name, "GetUnicodeCategory") ?
+                "Index was out of range. Must be non-negative and less than the size of the collection." :
+                "Specified argument was out of the range of valid values.", "index");
+    } else if (count == 1 && a[0].kind == XXEMUL_DOTNET_VALUE_I4 && !strncmp(m->signature, "(System.Char)", 13)) ch = (uint16_t)a[0].bits;
+    else return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    category = information ? unicode_category(ch) : unicode_char_category(ch);
+    if (!strcmp(m->name, "GetUnicodeCategory")) answer = category;
+    else if (!strcmp(m->name, "GetNumericValue")) {
+        unicode_number(ch, &number);
+        *out = everyday_float(number);
+        return XXEMUL_STATUS_OK;
+    } else if (information && (!strcmp(m->name, "GetDecimalDigitValue") || !strcmp(m->name, "GetDigitValue"))) {
+        kind = unicode_number(ch, &number);
+        answer = kind >= (m->name[4] == 'c' ? 2 : 1) ? (unsigned)number : UINT32_MAX;
+    } else if (information) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    else if (!strcmp(m->name, "IsWhiteSpace")) answer = ch < 0x10000 && everyday_space((uint16_t)ch);
+    else if (!strcmp(m->name, "IsLetter")) answer = category < 5;
+    else if (!strcmp(m->name, "IsDigit")) answer = category == 8;
+    else if (!strcmp(m->name, "IsNumber")) answer = category >= 8 && category <= 10;
+    else if (!strcmp(m->name, "IsLetterOrDigit")) answer = category < 5 || category == 8;
+    else if (!strcmp(m->name, "IsUpper")) answer = category == 0;
+    else if (!strcmp(m->name, "IsLower")) answer = category == 1;
+    else if (!strcmp(m->name, "IsControl")) answer = category == 14;
+    else if (!strcmp(m->name, "IsSurrogate")) answer = category == 16;
+    else if (!strcmp(m->name, "IsPunctuation")) answer = category >= 18 && category <= 24;
+    else if (!strcmp(m->name, "IsSeparator")) answer = category >= 11 && category <= 13;
+    else if (!strcmp(m->name, "IsSymbol")) answer = category >= 25 && category <= 28;
+    else if (!strcmp(m->name, "ToUpperInvariant")) answer = unicode_upper((uint16_t)ch, LETTERS_INVARIANT);
+    else if (!strcmp(m->name, "ToLowerInvariant")) answer = unicode_lower((uint16_t)ch, LETTERS_INVARIANT);
+    else if (!strcmp(m->name, "ToUpper")) answer = unicode_upper((uint16_t)ch, unicode_letters(h, vm, 0));
+    else if (!strcmp(m->name, "ToLower")) answer = unicode_lower((uint16_t)ch, unicode_letters(h, vm, 0));
+    else return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     *out = value(XXEMUL_DOTNET_VALUE_I4, answer);
-    (void)vm;
     return XXEMUL_STATUS_OK;
 }
 
@@ -927,6 +920,101 @@ static everyday_number_status everyday_enum_text(const xxemul_dotnet_class *type
     return EVERYDAY_NUMBER_FORMAT;
 }
 
+static int everyday_int32_list(xxemul_dotnet_vm *vm, uint32_t reference, int32_t *items, size_t *count)
+{
+    size_t i;
+    if (xxemul_dotnet_vm_array_length(vm, reference, count) != XXEMUL_STATUS_OK) return 0;
+    for (i = 0; i < *count && i < 32; ++i) {
+        xxemul_dotnet_value item;
+        if (xxemul_dotnet_vm_array_get(vm, reference, i, &item) != XXEMUL_STATUS_OK) return 0;
+        items[i] = (int32_t)(uint32_t)item.bits;
+    }
+    return 1;
+}
+/* Array.CreateInstance: the other members of Array are elsewhere. */
+static xxemul_status everyday_array_create(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, const xxemul_dotnet_method_info *m,
+                                           const xxemul_dotnet_value *a, size_t count, xxemul_dotnet_value *out)
+{
+    static const char *const parameters[] = {"length1", "length2", "length3"};
+    int32_t lengths[32] = {0}, lowers[32] = {0};
+    size_t rank = count - 1, i;
+    bcl_object *o;
+    uint32_t array;
+    xxemul_status status;
+    const int lists = !strncmp(m->signature, "(System.Type,System.Int32[]", 27);
+    if (m->has_this || count < 2 || strcmp(m->name, "CreateInstance") || strstr(m->signature, "Int64")) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if (!a[0].bits) return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentNullException", NULL, "elementType");
+    if (lists) {
+        if (!a[1].bits) return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentNullException", NULL, "lengths");
+        if (count == 3 && !a[2].bits) return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentNullException", NULL, "lowerBounds");
+        if (!everyday_int32_list(vm, (uint32_t)a[1].bits, lengths, &rank)) return XXEMUL_STATUS_DECODE_ERROR;
+        if (count == 3) {
+            if (!everyday_int32_list(vm, (uint32_t)a[2].bits, lowers, &i)) return XXEMUL_STATUS_DECODE_ERROR;
+            if (i != rank) return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentException", "Number of lengths and lowerBounds must match.", NULL);
+        }
+        if (!rank) return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentException", "Must provide at least one rank.", NULL);
+        if (rank > 32) return xxemul_dotnet_vm_raise_detail(vm, "System.TypeLoadException", NULL, NULL);
+    } else
+        for (i = 0; i < rank; ++i) lengths[i] = (int32_t)(uint32_t)a[i + 1].bits;
+    for (i = 0; i < rank; ++i)
+        if (lengths[i] < 0) {
+            char name[16];
+            if (lists) snprintf(name, sizeof(name), "lengths[%u]", (unsigned)i);
+            else snprintf(name, sizeof(name), "%s", rank == 1 ? "length" : parameters[i]);
+            return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentOutOfRangeException", "Non-negative number required.", name);
+        }
+    o = lookup(h, vm, (uint32_t)a[0].bits);
+    if (!o || o->kind != BCL_TYPE || !o->name) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if (!strcmp(o->name, "System.Void")) return xxemul_dotnet_vm_raise_detail(vm, "System.NotSupportedException", "Arrays of System.Void are not supported.", NULL);
+    status = xxemul_dotnet_vm_create_array(vm, o->name, (unsigned)rank, lengths, lowers, &array);
+    if (status == XXEMUL_STATUS_OK) *out = object_value(array);
+    return status;
+}
+static xxemul_status everyday_buffer(xxemul_dotnet_vm *vm, const xxemul_dotnet_method_info *m, const xxemul_dotnet_value *a, size_t count,
+                                     xxemul_dotnet_value *out)
+{
+    const int copy = EVERYDAY_MATCH("BlockCopy", "(System.Array,System.Int32,System.Array,System.Int32,System.Int32)System.Void", 5, 0);
+    const int length = EVERYDAY_MATCH("ByteLength", "(System.Array)System.Int32", 1, 0), get = EVERYDAY_MATCH("GetByte", "(System.Array,System.Int32)System.Byte", 2, 0);
+    const int set = EVERYDAY_MATCH("SetByte", "(System.Array,System.Int32,System.Byte)System.Void", 3, 0);
+    size_t sizes[2] = {0}, i;
+    if (!copy && !length && !get && !set) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    for (i = 0; i < (copy ? 2u : 1u); ++i)
+        if (!a[i * 2].bits) return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentNullException", NULL, copy ? i ? "dst" : "src" : "array");
+    for (i = 0; i < (copy ? 2u : 1u); ++i) {
+        unsigned width = xxemul_dotnet_vm_array_item_size(vm, (uint32_t)a[i * 2].bits);
+        if (!width || xxemul_dotnet_vm_array_length(vm, (uint32_t)a[i * 2].bits, &sizes[i]) != XXEMUL_STATUS_OK)
+            return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentException", "Object must be an array of primitives.", copy ? i ? "dest" : "src" : "array");
+        sizes[i] *= width;
+    }
+    if (length) {
+        *out = value(XXEMUL_DOTNET_VALUE_I4, (uint32_t)sizes[0]);
+        return XXEMUL_STATUS_OK;
+    }
+    if (copy) {
+        static const char *const names[] = {"srcOffset", "dstOffset", "count"};
+        static const uint8_t order[] = {1, 3, 4};
+        for (i = 0; i < 3; ++i)
+            if ((int32_t)(uint32_t)a[order[i]].bits < 0)
+                return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentOutOfRangeException", "Non-negative number required.", names[i]);
+        if (a[1].bits + a[4].bits > sizes[0] || a[3].bits + a[4].bits > sizes[1])
+            return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentException", "Offset and length were out of bounds for the array or count is greater than "
+                                                 "the number of elements from index to the end of the source collection.", NULL);
+        return xxemul_dotnet_vm_copy_bytes(vm, (uint32_t)a[0].bits, (size_t)a[1].bits, (uint32_t)a[2].bits, (size_t)a[3].bits, (size_t)a[4].bits);
+    }
+    if (a[1].bits >= sizes[0]) return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentOutOfRangeException", NULL, "index");
+    {
+        uint32_t bytes;
+        xxemul_status status = xxemul_dotnet_vm_new_array(vm, "System.Byte", 1, &bytes);
+        if (status == XXEMUL_STATUS_OK && set) status = xxemul_dotnet_vm_array_set(vm, bytes, 0, a[2]);
+        if (status == XXEMUL_STATUS_OK)
+            status = set ? xxemul_dotnet_vm_copy_bytes(vm, bytes, 0, (uint32_t)a[0].bits, (size_t)a[1].bits, 1)
+                         : xxemul_dotnet_vm_copy_bytes(vm, (uint32_t)a[0].bits, (size_t)a[1].bits, bytes, 0, 1);
+        if (status == XXEMUL_STATUS_OK && get) status = xxemul_dotnet_vm_array_get(vm, bytes, 0, out);
+        return status;
+    }
+}
+
+static uint8_t everyday_number_kind(const xxemul_dotnet_vm *vm, const char *name);
 static xxemul_status everyday_enum_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, const xxemul_dotnet_method_info *m,
                                         const xxemul_dotnet_value *a, size_t count, xxemul_dotnet_value *out)
 {
@@ -941,6 +1029,16 @@ static xxemul_status everyday_enum_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet
     int get_values = EVERYDAY_MATCH("GetValues", "(System.Type)System.Array", 1, 0);
     int get_name = EVERYDAY_MATCH("GetName", "(System.Type,System.Object)System.String", 2, 0);
     int is_defined = EVERYDAY_MATCH("IsDefined", "(System.Type,System.Object)System.Boolean", 2, 0);
+    int to_object = count == 2 && !m->has_this && !strcmp(name, "ToObject");
+    if (m->has_this && count == 1 && !strcmp(name, "GetTypeCode")) {
+        /* The element types from Boolean to Double and the type codes have the same order. */
+        const char *own = a[0].bits ? xxemul_dotnet_vm_object_type(vm, (uint32_t)a[0].bits) : NULL;
+        unsigned kind = own ? everyday_number_kind(vm, own) : 0;
+        if (!a[0].bits) return xxemul_dotnet_vm_raise_type(vm, "System.NullReferenceException");
+        if (!kind || kind > 13) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        *out = value(XXEMUL_DOTNET_VALUE_I4, kind + 1);
+        return XXEMUL_STATUS_OK;
+    }
     if (try_parse) {
         const char *prefix = count == 2 ? "(System.String," : "(System.String,System.Boolean,";
         size_t prefix_size = strlen(prefix);
@@ -954,16 +1052,41 @@ static xxemul_status everyday_enum_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet
         bcl_object *o;
         parse = EVERYDAY_MATCH("Parse", "(System.Type,System.String)System.Object", 2, 0) ||
                 EVERYDAY_MATCH("Parse", "(System.Type,System.String,System.Boolean)System.Object", 3, 0);
-        if (!parse && !get_names && !get_values && !get_name && !is_defined && !get_type) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-        if (!a[0].bits) return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentNullException");
+        if (!parse && !get_names && !get_values && !get_name && !is_defined && !get_type && !to_object) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        if (!a[0].bits) return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentNullException", NULL, "enumType");
+        if (parse && !a[1].bits) return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentNullException", NULL, "value");
         o = lookup(h, vm, (uint32_t)a[0].bits);
         if (!o || o->kind != BCL_TYPE || !o->name) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         type_name = o->name;
         type_length = strlen(type_name);
     }
     type = everyday_enum_class(program, type_name, type_length);
-    if (!type) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    if (!type->enum_kind) return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentException");
+    if (!type || !type->enum_kind) {
+        if (is_defined && a[1].bits)
+            return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentException", "Exception of type 'System.ArgumentException' was thrown.", NULL);
+        if (to_object && !strcmp(sig, "(System.Type,System.Object)System.Object") && !a[1].bits)
+            return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentNullException", NULL, "value");
+        return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentException", "Type provided must be an Enum.", try_parse || get_name ? NULL : "enumType");
+    }
+    if (to_object) {
+        xxemul_dotnet_value number = a[1];
+        uint32_t reference;
+        xxemul_status status;
+        if (!strcmp(sig, "(System.Type,System.Object)System.Object")) {
+            const xxemul_dotnet_class *other = xxemul_dotnet_vm_enum_type(vm, (uint32_t)a[1].bits);
+            const char *other_name = xxemul_dotnet_vm_object_type(vm, (uint32_t)a[1].bits);
+            uint8_t kind = other ? other->enum_kind : other_name ? xxemul_dotnet_primitive_type(other_name) : 0;
+            if (!a[1].bits) return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentNullException", NULL, "value");
+            if (kind < 2 || kind > 11 || xxemul_dotnet_vm_unbox(vm, (uint32_t)a[1].bits, &number) != XXEMUL_STATUS_OK)
+                return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentException", "The value passed in must be an enum base or an underlying type for an enum, "
+                                                     "such as an Int32.", "value");
+            if (number.kind == XXEMUL_DOTNET_VALUE_I4 && (kind == 4 || kind == 6 || kind == 8)) number.bits = (uint64_t)(int64_t)(int32_t)(uint32_t)number.bits;
+        } else if (!strcmp(sig, "(System.Type,System.SByte)System.Object") || !strcmp(sig, "(System.Type,System.Int16)System.Object") ||
+                   !strcmp(sig, "(System.Type,System.Int32)System.Object")) number.bits = (uint64_t)(int64_t)(int32_t)(uint32_t)number.bits;
+        status = xxemul_dotnet_vm_box(vm, type->name, everyday_integer(type->enum_kind, number.bits), &reference);
+        if (status == XXEMUL_STATUS_OK) *out = object_value(reference);
+        return status;
+    }
 
     if (get_type) {
         static const char *const names[] = {"System.SByte", "System.Byte", "System.Int16", "System.UInt16",
@@ -1028,7 +1151,7 @@ static xxemul_status everyday_enum_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet
         *out = object_value(array);
         return XXEMUL_STATUS_OK;
     }
-    if (!a[1].bits) return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentNullException");
+    if (!a[1].bits) return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentNullException", NULL, "value");
     if (is_defined) {
         size_t length;
         const char *text = get_string(vm, a[1], &length);
@@ -1049,10 +1172,29 @@ static xxemul_status everyday_enum_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet
         uint64_t mask = UINT64_MAX >> (64u - width);
         xxemul_dotnet_value item;
         xxemul_status status;
+        if (is_defined && !other && kind >= 4 && kind <= 11 && kind != type->enum_kind) {
+            static const char *const names[] = {"System.SByte", "System.Byte", "System.Int16", "System.UInt16",
+                                                "System.Int32", "System.UInt32", "System.Int64", "System.UInt64"};
+            char message[256];
+            snprintf(message, sizeof(message), "Enum underlying type and the object must be same type or object must be a String. Type passed in "
+                     "was '%s'; the enum underlying type was '%s'.", other_name, names[type->enum_kind - 4]);
+            return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentException", message, NULL);
+        }
         if (kind < 4 || kind > 11 || (is_defined && (kind != type->enum_kind || (other && other != type))))
             return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentException");
-        if (kind != type->enum_kind) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         status = xxemul_dotnet_vm_unbox(vm, (uint32_t)a[1].bits, &item);
+        /* A number of another type is compared with its sign: -1 is no member of an enum of bytes. */
+        if (kind != type->enum_kind && status == XXEMUL_STATUS_OK) {
+            uint64_t bits = item.bits, wide;
+            if (item.kind == XXEMUL_DOTNET_VALUE_I4 && primitive_integer_signed(kind)) bits = (uint64_t)(int64_t)(int32_t)(uint32_t)bits;
+            wide = everyday_integer(type->enum_kind, bits).bits & mask;
+            if (primitive_integer_signed(type->enum_kind) && width < 64 && (wide >> (width - 1) & 1)) wide |= ~mask;
+            if (wide != bits) {
+                *out = object_value(0);
+                return XXEMUL_STATUS_OK;
+            }
+            item.bits = bits;
+        }
         if (status != XXEMUL_STATUS_OK) return status;
         if (get_name) {
             size_t end = type->enum_member_count;
@@ -1160,29 +1302,31 @@ static xxemul_status everyday_math(xxemul_dotnet_vm *vm, const xxemul_dotnet_met
         return XXEMUL_STATUS_OK;
     }
     if (count == 1 && !strcmp(m->signature, "(System.Double)System.Double")) {
-        static const struct { const char *name; double (*call)(double); } unary[] = {
-            {"Sin", sin}, {"Cos", cos}, {"Tan", tan}, {"Asin", asin}, {"Acos", acos}, {"Atan", atan},
-            {"Sinh", sinh}, {"Cosh", cosh}, {"Tanh", tanh}, {"Exp", exp}, {"Log", log}, {"Log10", log10},
-            {"Round", everyday_round_even}
+        static const struct { const char *name; double (*call)(double), (*x86)(double); } unary[] = {
+            {"Sin", math_sin, math_sin}, {"Cos", math_cos, math_cos}, {"Tan", math_tan, math_tan},
+            {"Asin", asin, math_asin}, {"Acos", acos, math_acos}, {"Atan", atan, math_atan},
+            {"Sinh", sinh, sinh}, {"Cosh", cosh, cosh}, {"Tanh", tanh, tanh}, {"Exp", exp, math_exponential},
+            {"Log", log, math_log}, {"Log10", log10, math_log10}, {"Round", everyday_round_even, everyday_round_even}
         };
+        const int x86 = xxemul_dotnet_vm_get_program(vm)->pointer_size == 4;
         size_t i;
         for (i = 0; i < sizeof(unary) / sizeof(*unary); ++i) {
             if (strcmp(unary[i].name, name)) continue;
-            *out = everyday_float(unary[i].call(x));
+            *out = everyday_float(math_nan((x86 ? unary[i].x86 : unary[i].call)(x), x, 0));
             return XXEMUL_STATUS_OK;
         }
     }
     if (count != 2 || strcmp(m->signature, "(System.Double,System.Double)System.Double")) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     y = everyday_number(a[1]);
-    if (!strcmp(name, "Atan2")) answer = atan2(x, y);
+    if (!strcmp(name, "Atan2")) answer = isinf(x) && isinf(y) ? NAN : xxemul_dotnet_vm_get_program(vm)->pointer_size == 4 ? math_atan2(x, y) : atan2(x, y);
     else if (!strcmp(name, "IEEERemainder")) answer = remainder(x, y);
     else if (!strcmp(name, "Log")) {
         if (isnan(x)) answer = x;
         else if (isnan(y)) answer = y;
         else if (y == 1.0 || (x != 1.0 && (y == 0.0 || y == INFINITY))) answer = NAN;
-        else answer = log(x) / log(y);
+        else answer = xxemul_dotnet_vm_get_program(vm)->pointer_size == 4 ? math_log(x) / math_log(y) : log(x) / log(y);
     } else return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    *out = everyday_float(answer);
+    *out = everyday_float(math_nan(answer, x, y));
     return XXEMUL_STATUS_OK;
 }
 
@@ -1493,6 +1637,8 @@ static xxemul_status everyday_convert(xxemul_dotnet_bcl_host *h, xxemul_dotnet_v
         else {
             const char *type = xxemul_dotnet_vm_object_type(vm, (uint32_t)input.bits);
             source = type ? everyday_number_kind(vm, type) : 0;
+            if (type && xxemul_dotnet_vm_type_is(vm, type, "System.IConvertible") == 0)
+                return xxemul_dotnet_vm_invalid_cast(vm, type, "System.IConvertible");
             if (!source || source > 13 || xxemul_dotnet_vm_unbox(vm, (uint32_t)input.bits, &input) != XXEMUL_STATUS_OK)
                 return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         }
@@ -1523,6 +1669,11 @@ static xxemul_status everyday_convert(xxemul_dotnet_bcl_host *h, xxemul_dotnet_v
     if (source >= 12) {
         double number = everyday_round_even(everyday_number(input));
         negative = number < 0.0;
+        /* The small types come from an Int32, the 64-bit ones from a checked conversion. */
+        if (width < 32 && !(number >= -2147483648.0 && number <= 2147483647.0)) return everyday_number_error(vm, EVERYDAY_NUMBER_OVERFLOW, 8);
+        if (width == 64 && (primitive_integer_signed(target) ? !(number >= -9223372036854775808.0 && number < 9223372036854775808.0) :
+                                                               !(number >= 0.0 && number < 18446744073709551616.0)))
+            return xxemul_dotnet_vm_raise_type(vm, "System.OverflowException");
         if (!(fabs(number) < ldexp(1.0, (int)width)))
             return everyday_number_error(vm, EVERYDAY_NUMBER_OVERFLOW, target);
         magnitude = (uint64_t)fabs(number);
@@ -1576,18 +1727,27 @@ static uint8_t everyday_number_kind(const xxemul_dotnet_vm *vm, const char *name
     return kind ? kind : xxemul_dotnet_vm_enum_kind(vm, name);
 }
 
+/* bad_type: what Array.Copy raises; SetValue has none. */
+static xxemul_status everyday_bad_element(xxemul_dotnet_vm *vm, const char *bad_type)
+{
+    if (bad_type && strcmp(bad_type, "System.InvalidCastException"))
+        return xxemul_dotnet_vm_raise_detail(vm, bad_type, "Source array type cannot be assigned to destination array type.", NULL);
+    return xxemul_dotnet_vm_raise_detail(vm, "System.InvalidCastException", bad_type ?
+        "At least one element in the source array could not be cast down to the destination array type." :
+        "Object cannot be stored in an array of this type.", NULL);
+}
+
 static xxemul_status everyday_array_set_object(xxemul_dotnet_vm *vm, const everyday_array *array,
                                                   size_t index, xxemul_dotnet_value input, const char *bad_type)
 {
-    const char *other_type = bad_type ? bad_type : "System.InvalidCastException";
     if (everyday_array_reference(array->type)) {
         if (input.bits && xxemul_dotnet_vm_object_is(vm, (uint32_t)input.bits, array->type->name) != 1)
-            return xxemul_dotnet_vm_raise_type(vm, other_type);
+            return everyday_bad_element(vm, bad_type);
     } else if (!input.bits) input = xxemul_dotnet_vm_default_value(vm, array->type);
     else {
         const char *name = xxemul_dotnet_vm_object_type(vm, (uint32_t)input.bits);
         if (!name || xxemul_dotnet_vm_unbox(vm, (uint32_t)input.bits, &input) != XXEMUL_STATUS_OK)
-            return xxemul_dotnet_vm_raise_type(vm, other_type);
+            return everyday_bad_element(vm, bad_type);
         if (strcmp(name, array->type->name)) {
             uint8_t from = everyday_number_kind(vm, name);
             uint8_t to = xxemul_dotnet_primitive_type(array->type->name); /* an enum takes its own type only */
@@ -1603,8 +1763,9 @@ static xxemul_status everyday_array_set_object(xxemul_dotnet_vm *vm, const every
             } else if (from != to || !from) {
                 /* SetValue (no bad_type): numbers that do not widen are a bad argument. */
                 if (!everyday_can_widen(from, to))
-                    return xxemul_dotnet_vm_raise_type(vm, bad_type ? bad_type : from && to ? "System.ArgumentException" :
-                                                                                           "System.InvalidCastException");
+                    return !bad_type && from && to ? xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentException",
+                        "Cannot widen from source type to target type either because the source type is a not a primitive type or the conversion cannot be accomplished.", NULL) :
+                        everyday_bad_element(vm, bad_type);
                 input = everyday_widen(vm, from, to, input);
             }
         }
@@ -1640,6 +1801,107 @@ static xxemul_dotnet_value everyday_widen(xxemul_dotnet_vm *vm, uint8_t from, ui
     return everyday_float(negative ? -number : number);
 }
 
+/* CopyTo of the generic collections. Each class of .NET Framework checks in its own order and has its own texts.
+ * readonly: a ReadOnlyCollection, over the list or (without one) over the array with this reference. */
+static xxemul_status collection_copy_to(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, bcl_collection *c, unsigned view,
+                                        uint32_t readonly, int untyped, xxemul_dotnet_value array, xxemul_dotnet_value index)
+{
+    static const char small[] = "Destination array is not long enough to copy all the items in the collection. Check array index and length.";
+    static const char low[] = "Index is less than zero.", positive[] = "Non-negative number required.";
+    enum { ARRAY, HASHED, SET, TREE, SORTED, LINKED, GUARDED, QUEUE, STACK } rules;
+    const int kind = c ? (int)c->kind : -1;
+    const char *message = NULL, *parameter = "index";
+    const xxemul_dotnet_type *element;
+    everyday_array target;
+    int64_t at, room;
+    size_t count, i;
+    uint32_t next = 0;
+    int outside;
+    xxemul_status status;
+    if (readonly) rules = untyped ? GUARDED : ARRAY;
+    else if (kind == COLLECTION_LIST || (kind == COLLECTION_SORTED_LIST && view)) rules = ARRAY;
+    else if (kind == COLLECTION_DICTIONARY) rules = HASHED;
+    else if (kind == COLLECTION_SET) rules = SET;
+    else if (kind == COLLECTION_SORTED_LIST) rules = SORTED;
+    else if (kind == COLLECTION_LINKED_LIST) rules = LINKED;
+    else if (kind == COLLECTION_QUEUE) rules = QUEUE;
+    else if (kind == COLLECTION_STACK) rules = STACK;
+    else rules = TREE;
+    if (c) count = c->count;
+    else if (xxemul_dotnet_vm_array_length(vm, readonly, &count) != XXEMUL_STATUS_OK) return XXEMUL_STATUS_INVALID_IMAGE;
+    if (!array.bits) return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentNullException", NULL, rules == ARRAY ? "dest" : "array");
+    status = everyday_read_array(vm, array, &target, "System.ArgumentNullException");
+    if (status != XXEMUL_STATUS_OK) return status;
+    if (!integer(index, &at)) return XXEMUL_STATUS_DECODE_ERROR;
+    if (untyped && target.rank != 1)
+        return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentException",
+            kind == COLLECTION_LIST || rules == HASHED || rules == GUARDED ? "Only single dimensional arrays are supported for the requested action." :
+                                                                            "Multi dimension array is not supported on this operation.", NULL);
+    if (untyped && target.lower && rules != ARRAY)
+        return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentException", "The lower bound of target array must be zero.", NULL);
+    outside = at < 0 || at > (int64_t)target.length;
+    if (rules == ARRAY) {
+        if (at < target.lower)
+            return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentOutOfRangeException",
+                "Number was less than the array's lower bound in the first dimension.", "dstIndex");
+        at -= target.lower;
+        outside = 0;
+    } else if (rules == HASHED) message = positive;
+    else if (rules == SET || rules == TREE || rules == GUARDED) {
+        outside = at < 0;
+        message = rules == SET ? "Non negative number is required." : rules == GUARDED ? positive : untyped ? low : NULL;
+        if (message) parameter = "arrayIndex";
+    } else if (rules == SORTED || rules == STACK) {
+        message = low;
+        parameter = "arrayIndex";
+    } else if (rules == QUEUE) {
+        message = "Index was out of range. Must be non-negative and less than the size of the collection.";
+        if (!untyped) parameter = "arrayIndex";
+    } else {
+        if (untyped) outside = at < 0;
+        if (outside) {
+            char text[64];
+            snprintf(text, sizeof(text), "Index %lld is out of range.", (long long)at);
+            return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentOutOfRangeException", text, parameter);
+        }
+    }
+    if (outside) return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentOutOfRangeException", message, parameter);
+    room = (int64_t)target.length - at;
+    if (room < (int64_t)count)
+        return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentException",
+            rules == ARRAY ? "Destination array was not long enough. Check destIndex and length, and the array's lower bounds." :
+            rules == LINKED ? "Insufficient space in the target location to copy the information." :
+            rules == QUEUE || rules == STACK ? "Offset and length were out of bounds for the array or count is greater than the number of elements from index to the end of the source collection." :
+                                               small, NULL);
+    if (c) status = collection_element_type(vm, c, view, &element);
+    else {
+        unsigned rank;
+        int32_t lower;
+        element = xxemul_dotnet_vm_array_shape(vm, readonly, &rank, &lower);
+    }
+    if (status != XXEMUL_STATUS_OK || !element) return status != XXEMUL_STATUS_OK ? status : XXEMUL_STATUS_INVALID_IMAGE;
+    if (untyped && strcmp(element->name, target.type->name) &&
+        (!everyday_array_reference(target.type) || xxemul_dotnet_vm_type_is(vm, element->name, target.type->name) == 0)) {
+        if (rules == TREE && view && !everyday_array_reference(target.type)) {
+            char text[512];
+            snprintf(text, sizeof(text), "Unable to cast object of type '%s[]' to type 'System.Object[]'.", target.type->name);
+            return xxemul_dotnet_vm_raise_detail(vm, "System.InvalidCastException", text, NULL);
+        }
+        return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentException",
+            "Target array type is not compatible with the type of items in the collection.", NULL);
+    }
+    for (i = 0; i < count; ++i) {
+        xxemul_dotnet_value item;
+        status = c ? collection_next(h, vm, c, view, element, &next, &item) : xxemul_dotnet_vm_array_get(vm, readonly, i, &item);
+        if (status == XXEMUL_STATUS_OK && strcmp(element->name, target.type->name)) {
+            status = collection_box(vm, element, &item);
+            if (status == XXEMUL_STATUS_OK) status = everyday_array_set_object(vm, &target, (size_t)at + i, item, "System.ArrayTypeMismatchException");
+        } else if (status == XXEMUL_STATUS_OK) status = xxemul_dotnet_vm_array_set(vm, target.reference, (size_t)at + i, item);
+        if (status != XXEMUL_STATUS_OK) return status;
+    }
+    return XXEMUL_STATUS_OK;
+}
+
 static xxemul_status everyday_array_copy(xxemul_dotnet_vm *vm, const everyday_array *source, int64_t first,
                                            const everyday_array *target, int64_t destination, int64_t amount)
 {
@@ -1649,20 +1911,31 @@ static xxemul_status everyday_array_copy(xxemul_dotnet_vm *vm, const everyday_ar
     uint8_t source_kind = everyday_number_kind(vm, source->type->name);
     uint8_t target_kind = everyday_number_kind(vm, target->type->name);
     int widening = !same && source_kind && (source_kind == target_kind || everyday_can_widen(source_kind, target_kind));
-    if (source->rank != target->rank) return xxemul_dotnet_vm_raise_type(vm, "System.RankException");
-    if (amount < 0 || first < source->lower || destination < target->lower || first > INT32_MAX || destination > INT32_MAX ||
-        amount > INT32_MAX) return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentOutOfRangeException");
-    if (!everyday_array_range(source, first, amount, &from) || !everyday_array_range(target, destination, amount, &to))
-        return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentException");
+    if (source->rank != target->rank)
+        return xxemul_dotnet_vm_raise_detail(vm, "System.RankException", "The specified arrays must have the same number of dimensions.", NULL);
+    if (amount < 0) return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentOutOfRangeException", "Non-negative number required.", "length");
+    if (first < source->lower || destination < target->lower)
+        return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentOutOfRangeException",
+            "Number was less than the array's lower bound in the first dimension.", first < source->lower ? "srcIndex" : "dstIndex");
+    if (first > INT32_MAX || destination > INT32_MAX || amount > INT32_MAX)
+        return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentOutOfRangeException");
+    if (!everyday_array_range(source, first, amount, &from))
+        return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentException",
+            "Source array was not long enough. Check srcIndex and length, and the array's lower bounds.", NULL);
+    if (!everyday_array_range(target, destination, amount, &to))
+        return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentException",
+            "Destination array was not long enough. Check destIndex and length, and the array's lower bounds.", NULL);
     if (!same && !widening && ((!reference_source && !reference_target) ||
                                (!reference_target && !strcmp(source->type->name, "System.String"))))
-        return xxemul_dotnet_vm_raise_type(vm, "System.ArrayTypeMismatchException");
+        return xxemul_dotnet_vm_raise_detail(vm, "System.ArrayTypeMismatchException",
+                "Source array type cannot be assigned to destination array type.", NULL);
     if (!same && reference_source && reference_target) {
         const char *source_name = xxemul_dotnet_vm_object_type(vm, source->reference);
         const char *target_name = xxemul_dotnet_vm_object_type(vm, target->reference);
         if (xxemul_dotnet_vm_object_is(vm, source->reference, target_name) == 0 &&
             xxemul_dotnet_vm_object_is(vm, target->reference, source_name) == 0)
-            return xxemul_dotnet_vm_raise_type(vm, "System.ArrayTypeMismatchException");
+            return xxemul_dotnet_vm_raise_detail(vm, "System.ArrayTypeMismatchException",
+                "Source array type cannot be assigned to destination array type.", NULL);
     }
     length = (size_t)amount;
     for (i = 0; i < length; ++i) {
@@ -1679,8 +1952,10 @@ static xxemul_status everyday_array_copy(xxemul_dotnet_vm *vm, const everyday_ar
             status = xxemul_dotnet_vm_boxed_array_item(vm, source->reference, from + delta, &boxed);
             if (status != XXEMUL_STATUS_OK) return status;
             if (!boxed && !reference_target && !collection_type_is(target->type->name, "System.Nullable`1"))
-                return xxemul_dotnet_vm_raise_type(vm, "System.InvalidCastException");
-            status = everyday_array_set_object(vm, target, to + delta, object_value(boxed), "System.InvalidCastException");
+                return everyday_bad_element(vm, "System.InvalidCastException");
+            /* Values of a type that the target cannot hold do not get as far as the cast. */
+            status = everyday_array_set_object(vm, target, to + delta, object_value(boxed),
+                                               reference_source ? "System.InvalidCastException" : "System.ArrayTypeMismatchException");
         }
         if (status != XXEMUL_STATUS_OK) return status;
     }
@@ -1714,99 +1989,134 @@ static xxemul_status everyday_array_empty(xxemul_dotnet_bcl_host *h, xxemul_dotn
     return XXEMUL_STATUS_OK;
 }
 
-static xxemul_status everyday_array_sort(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, const everyday_array *array,
-                                           size_t start, size_t length, uint32_t comparison, uint32_t comparer, int generic)
+/* Sorts a range of keys and, with items, the same range of these. A comparer of
+ * objects gets boxed keys. After an exception the arrays keep the order they had then. */
+static xxemul_status everyday_array_sort(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, const everyday_array *keys,
+                                         const everyday_array *items, size_t start, size_t length, uint32_t comparison,
+                                         uint32_t comparer, int generic)
 {
-    xxemul_dotnet_type element = *array->type;
-    xxemul_dotnet_type type = {.arguments = &element};
+    static const xxemul_dotnet_type object_type = {.element_type = 28, .name = "System.Object", .supported = 1};
+    everyday_array copies[2] = {*keys, items ? *items : *keys};
+    const everyday_array *arrays[2] = {keys, items};
+    xxemul_dotnet_root roots[3];
+    unsigned rooted = 0, which, used = items ? 2 : 1;
+    uint32_t boxes = 0;
+    size_t i, *order;
+    xxemul_dotnet_type element = *keys->type, type = {.arguments = &element};
     bcl_collection view = {.type = &type};
-    size_t i, bytes;
-    uint32_t scratch = 0;
-    bcl_root root = {.reference = &scratch};
     xxemul_status status = XXEMUL_STATUS_OK;
     if (length < 2) return XXEMUL_STATUS_OK;
     if (length > UINT32_MAX || length > SIZE_MAX / sizeof(*view.items)) return XXEMUL_STATUS_LIMIT_REACHED;
+    for (which = 0; which < used; ++which) {
+        status = xxemul_dotnet_vm_new_array(vm, arrays[which]->type->name, length, &copies[which].reference);
+        if (status != XXEMUL_STATUS_OK) goto unroot;
+        xxemul_dotnet_vm_push_root(vm, &roots[rooted++], object_value(copies[which].reference));
+        copies[which].lower = 0;
+        copies[which].length = length;
+        status = everyday_array_copy(vm, arrays[which], arrays[which]->lower + (int64_t)start, &copies[which], 0, (int64_t)length);
+        if (status != XXEMUL_STATUS_OK) goto unroot;
+    }
+    if (!generic && comparer && !everyday_array_reference(keys->type)) {
+        status = xxemul_dotnet_vm_new_array(vm, "System.Object", length, &boxes);
+        if (status != XXEMUL_STATUS_OK) goto unroot;
+        xxemul_dotnet_vm_push_root(vm, &roots[rooted++], object_value(boxes));
+        element = object_type;
+        for (i = 0; i < length; ++i) {
+            uint32_t box;
+            status = xxemul_dotnet_vm_boxed_array_item(vm, copies[0].reference, i, &box);
+            if (status == XXEMUL_STATUS_OK) status = xxemul_dotnet_vm_array_set(vm, boxes, i, object_value(box));
+            if (status != XXEMUL_STATUS_OK) goto unroot;
+        }
+    }
     view.count = (uint32_t)length;
-    bytes = length * sizeof(*view.items);
-    view.items = host_alloc(h, bytes);
-    if (!view.items) return XXEMUL_STATUS_LIMIT_REACHED;
-    if (element.element_type == 17) {
-        status = xxemul_dotnet_vm_new_array(vm, element.name, length, &scratch);
-        if (status != XXEMUL_STATUS_OK) goto done;
+    order = host_alloc(h, length * sizeof(*order));
+    view.items = host_alloc(h, length * sizeof(*view.items));
+    if (!order || !view.items) status = XXEMUL_STATUS_LIMIT_REACHED;
+    for (i = 0; status == XXEMUL_STATUS_OK && i < length; ++i) {
+        order[i] = i;
+        status = xxemul_dotnet_vm_array_get(vm, boxes ? boxes : copies[0].reference, i, view.items + i);
     }
-    for (i = 0; i < length; ++i) {
-        status = xxemul_dotnet_vm_array_get(vm, array->reference, start + i, &view.items[i]);
-        if (status != XXEMUL_STATUS_OK) goto done;
-        if (scratch) {
-            status = xxemul_dotnet_vm_array_set(vm, scratch, i, view.items[i]);
-            if (status == XXEMUL_STATUS_OK) status = xxemul_dotnet_vm_array_get(vm, scratch, i, &view.items[i]);
-            if (status != XXEMUL_STATUS_OK) goto done;
-        }
+    if (status == XXEMUL_STATUS_OK) {
+        status = collection_sort(h, vm, &view, comparison, comparer, keys->length,
+                                 items && strcmp(items->type->name, keys->type->name) ? generic - 2 : generic, order);
+        for (which = 0; which < used && (status == XXEMUL_STATUS_OK || status == XXEMUL_STATUS_ADDRESS_FAULT); ++which)
+            for (i = 0; i < length; ++i) {
+                xxemul_dotnet_value item;
+                xxemul_status stored = xxemul_dotnet_vm_array_get(vm, copies[which].reference, order[i], &item);
+                if (stored == XXEMUL_STATUS_OK)
+                    stored = xxemul_dotnet_vm_array_set(vm, arrays[which]->reference, start + i, item);
+                if (stored != XXEMUL_STATUS_OK) {
+                    status = stored;
+                    break;
+                }
+            }
     }
-    /* Struct elements live in the scratch array while they are compared. */
-    host_root(h, vm, &root);
-    status = collection_sort(h, vm, &view, comparison, comparer, array->length, generic, NULL);
-    host_unroot(h, &root);
-    /* After an exception the array keeps the order it had then. */
-    for (i = 0; i < length; ++i) {
-        xxemul_status stored = xxemul_dotnet_vm_array_set(vm, array->reference, start + i, view.items[i]);
-        if (stored != XXEMUL_STATUS_OK) {
-            if (status == XXEMUL_STATUS_OK) status = stored;
-            break;
-        }
+    host_free(h, order, length * sizeof(*order));
+    host_free(h, view.items, length * sizeof(*view.items));
+unroot:
+    while (rooted) {
+        --rooted;
+        xxemul_dotnet_vm_pop_root(vm, &roots[rooted]);
     }
-done:
-    host_free(h, view.items, bytes);
     return status;
 }
 
-static xxemul_status everyday_paired_sort(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm,
-                                         const everyday_array *keys, const everyday_array *items)
+static int everyday_range_error(xxemul_dotnet_vm *vm, const everyday_array *array, int64_t first, int64_t amount, xxemul_status *status)
 {
-    uint32_t key_copy, item_copy;
-    xxemul_dotnet_root key_root, item_root;
-    everyday_array source_keys = *keys, source_items = *items;
-    size_t i, length = keys->length;
+    if (first < array->lower || amount < 0)
+        *status = xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentOutOfRangeException", "Non-negative number required.",
+                                                amount < 0 ? "length" : "index");
+    else if (amount > (int64_t)array->length - (first - array->lower))
+        *status = xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentException",
+            "Offset and length were out of bounds for the array or count is greater than the number of elements from index to the end of the source collection.", NULL);
+    else return 0;
+    return 1;
+}
+
+/* Every Array.Sort: keys, then perhaps items, a range, and a comparer or comparison. */
+static xxemul_status everyday_sort_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, const xxemul_dotnet_method_info *m,
+                                        const everyday_array *keys, const xxemul_dotnet_value *a, size_t count)
+{
+    const xxemul_dotnet_signature *signature = &((const xxemul_dotnet_method *)m)->signature;
+    int boxed = !strcmp(signature->parameters[0].name, "System.Array");
+    everyday_array items;
+    int64_t first = keys->lower, amount = (int64_t)keys->length;
+    size_t at = 1;
+    int paired = 0;
+    uint32_t comparison = 0, comparer = 0;
     xxemul_status status;
-    if (keys->rank != 1 || items->rank != 1 || keys->lower != items->lower)
-        return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    if (length > items->length) return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentException");
-    if (length > UINT32_MAX || length > SIZE_MAX / sizeof(xxemul_dotnet_value)) return XXEMUL_STATUS_LIMIT_REACHED;
-    if (length < 2) return XXEMUL_STATUS_OK;
-    status = xxemul_dotnet_vm_new_array(vm, keys->type->name, length, &key_copy);
-    if (status != XXEMUL_STATUS_OK) return status;
-    xxemul_dotnet_vm_push_root(vm, &key_root, object_value(key_copy));
-    status = xxemul_dotnet_vm_new_array(vm, items->type->name, length, &item_copy);
-    if (status != XXEMUL_STATUS_OK) goto done;
-    xxemul_dotnet_vm_push_root(vm, &item_root, object_value(item_copy));
-    source_keys.reference = key_copy;
-    source_items.reference = item_copy;
-    status = everyday_array_copy(vm, keys, keys->lower, &source_keys, source_keys.lower, (int64_t)length);
-    if (status == XXEMUL_STATUS_OK)
-        status = everyday_array_copy(vm, items, items->lower, &source_items, source_items.lower, (int64_t)length);
-    if (status == XXEMUL_STATUS_OK) {
-        xxemul_dotnet_type element = *keys->type, type = {.arguments = &element};
-        bcl_collection view = {.type = &type, .count = (uint32_t)length};
-        size_t *order = host_alloc(h, length * sizeof(*order));
-        view.items = host_alloc(h, length * sizeof(*view.items));
-        if (!order || !view.items) status = XXEMUL_STATUS_LIMIT_REACHED;
-        for (i = 0; status == XXEMUL_STATUS_OK && i < length; ++i) {
-            order[i] = i;
-            status = xxemul_dotnet_vm_array_get(vm, key_copy, i, view.items + i);
+    if (m->has_this || signature->parameter_count != count) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if (at < count && (signature->parameters[at].element_type == 29 || !strcmp(signature->parameters[at].name, "System.Array"))) {
+        if (a[at].bits) {
+            status = everyday_read_array(vm, a[at], &items, "System.ArgumentNullException");
+            if (status != XXEMUL_STATUS_OK) return status;
+            paired = 1;
         }
-        if (status == XXEMUL_STATUS_OK) status = collection_sort(h, vm, &view, 0, 0, length, 1, order);
-        for (i = 0; status == XXEMUL_STATUS_OK && i < length; ++i) {
-            status = everyday_array_copy(vm, &source_keys, source_keys.lower + (int64_t)order[i], keys, keys->lower + (int64_t)i, 1);
-            if (status == XXEMUL_STATUS_OK)
-                status = everyday_array_copy(vm, &source_items, source_items.lower + (int64_t)order[i], items, items->lower + (int64_t)i, 1);
-        }
-        host_free(h, order, length * sizeof(*order));
-        host_free(h, view.items, length * sizeof(*view.items));
+        ++at;
     }
-    xxemul_dotnet_vm_pop_root(vm, &item_root);
-done:
-    xxemul_dotnet_vm_pop_root(vm, &key_root);
-    return status;
+    if (at + 1 < count && !strcmp(signature->parameters[at].name, "System.Int32")) {
+        if (!integer(a[at], &first) || !integer(a[at + 1], &amount)) return XXEMUL_STATUS_DECODE_ERROR;
+        at += 2;
+    }
+    if (at < count) {
+        if (collection_type_is(signature->parameters[at].name, "System.Comparison`1")) {
+            comparison = (uint32_t)a[at].bits;
+            if (!comparison) return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentNullException", "Value cannot be null.", "comparison");
+        } else if (collection_type_is(signature->parameters[at].name, "System.Collections.Generic.IComparer`1") ||
+                   !strcmp(signature->parameters[at].name, "System.Collections.IComparer")) comparer = (uint32_t)a[at].bits;
+        else return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        ++at;
+    }
+    if (at != count) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if (keys->rank != 1 || (paired && items.rank != 1))
+        return xxemul_dotnet_vm_raise_detail(vm, "System.RankException", "Only single dimension arrays are supported here.", NULL);
+    if (paired && keys->lower != items.lower)
+        return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentException", "The arrays' lower bounds must be identical.", NULL);
+    if (everyday_range_error(vm, keys, first, amount, &status)) return status;
+    if (paired && first - keys->lower > (int64_t)items.length - amount)
+        return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentException",
+            "Offset and length were out of bounds for the array or count is greater than the number of elements from index to the end of the source collection.", NULL);
+    return everyday_array_sort(h, vm, keys, paired ? &items : NULL, (size_t)(first - keys->lower), (size_t)amount, comparison, comparer, !boxed);
 }
 
 static xxemul_status everyday_array_delegate(xxemul_dotnet_vm *vm, const xxemul_dotnet_method_info *m,
@@ -1856,7 +2166,7 @@ static xxemul_status everyday_array_delegate(xxemul_dotnet_vm *vm, const xxemul_
     return status;
 }
 
-static xxemul_status everyday_array_search(xxemul_dotnet_vm *vm, const everyday_array *array,
+static xxemul_status everyday_array_search(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, const everyday_array *array, uint32_t comparer,
                                              xxemul_dotnet_value needle, int boxed, size_t start, size_t length,
                                              int operation, xxemul_dotnet_value *out)
 {
@@ -1866,7 +2176,10 @@ static xxemul_status everyday_array_search(xxemul_dotnet_vm *vm, const everyday_
     size_t i;
     int64_t result = (int64_t)array->lower - 1;
     int boxed_items = 0;
-    if (boxed && !everyday_array_reference(type)) {
+    if (boxed && comparer && !everyday_array_reference(type)) {
+        boxed_items = 1;
+        type = &object_type;
+    } else if (boxed && !everyday_array_reference(type)) {
         const char *name = xxemul_dotnet_vm_object_type(vm, (uint32_t)needle.bits);
         xxemul_dotnet_value raw;
         if (name && !strcmp(name, type->name) && xxemul_dotnet_vm_unbox(vm, (uint32_t)needle.bits, &raw) == XXEMUL_STATUS_OK)
@@ -1890,7 +2203,7 @@ static xxemul_status everyday_array_search(xxemul_dotnet_vm *vm, const everyday_
                 item = object_value(reference);
             } else status = xxemul_dotnet_vm_array_get(vm, array->reference, middle, &item);
             if (status != XXEMUL_STATUS_OK) return status;
-            status = collection_compare(vm, type, item, needle, &order);
+            status = collection_order_by(h, vm, type, comparer, item, needle, &order);
             if (status != XXEMUL_STATUS_OK) return collection_compare_failed(vm, status);
             if (!order) {
                 result = (int64_t)middle + array->lower;
@@ -1933,6 +2246,13 @@ static xxemul_status everyday_array_call(xxemul_dotnet_bcl_host *h, xxemul_dotne
     if (!count && !m->has_this && !strcmp(name, "Empty") && !strncmp(sig, "()", 2))
         return everyday_array_empty(h, vm, m, out);
     if (!count || a[0].kind != XXEMUL_DOTNET_VALUE_OBJECT) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if (!m->has_this && !a[0].bits) {
+        const xxemul_dotnet_signature *signature = &((const xxemul_dotnet_method *)m)->signature;
+        const char *parameter = !strcmp(name, "Copy") || !strcmp(name, "ConstrainedCopy") ? "sourceArray" : "array";
+        if (!strcmp(name, "Sort") && signature->parameter_count > 1 &&
+            (signature->parameters[1].element_type == 29 || !strcmp(signature->parameters[1].name, "System.Array"))) parameter = "keys";
+        return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentNullException", "Value cannot be null.", parameter);
+    }
     reverse = !strcmp(name, "Reverse");
     sort = !strcmp(name, "Sort");
     delegate = !m->has_this && count == 2 &&
@@ -1945,16 +2265,21 @@ static xxemul_status everyday_array_call(xxemul_dotnet_bcl_host *h, xxemul_dotne
     status = everyday_read_array(vm, a[0], &source, m->has_this ? "System.NullReferenceException" : "System.ArgumentNullException");
     if (status != XXEMUL_STATUS_OK) return status;
     if (delegate) return everyday_array_delegate(vm, m, &source, a[1], out);
+    if (sort) return everyday_sort_call(h, vm, m, &source, a, count);
     if (EVERYDAY_MATCH("Copy", "(System.Array,System.Array,System.Int32)System.Void", 3, 0) ||
         EVERYDAY_MATCH("Copy", "(System.Array,System.Array,System.Int64)System.Void", 3, 0) ||
         EVERYDAY_MATCH("Copy", "(System.Array,System.Int32,System.Array,System.Int32,System.Int32)System.Void", 5, 0) ||
         EVERYDAY_MATCH("Copy", "(System.Array,System.Int64,System.Array,System.Int64,System.Int64)System.Void", 5, 0) ||
         EVERYDAY_MATCH("CopyTo", "(System.Array,System.Int32)System.Void", 3, 1) ||
         EVERYDAY_MATCH("CopyTo", "(System.Array,System.Int64)System.Void", 3, 1)) {
+        if (!a[count == 5 ? 2 : 1].bits)
+            return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentNullException", NULL, m->has_this ? "dest" : "destinationArray");
         status = everyday_read_array(vm, a[count == 5 ? 2 : 1], &target, "System.ArgumentNullException");
         if (status != XXEMUL_STATUS_OK) return status;
         if (m->has_this) {
-            if (source.rank != 1 || target.rank != 1) return xxemul_dotnet_vm_raise_type(vm, "System.RankException");
+            if (target.rank != 1)
+                return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentException",
+                    "Only single dimensional arrays are supported for the requested action.", NULL);
             if (!integer(a[2], &destination)) return XXEMUL_STATUS_DECODE_ERROR;
             first = source.lower;
             amount = (int64_t)source.length;
@@ -1997,7 +2322,8 @@ static xxemul_status everyday_array_call(xxemul_dotnet_bcl_host *h, xxemul_dotne
         EVERYDAY_MATCH("GetValue", "(System.Int64)System.Object", 2, 1) ||
         EVERYDAY_MATCH("SetValue", "(System.Object,System.Int32)System.Void", 3, 1) ||
         EVERYDAY_MATCH("SetValue", "(System.Object,System.Int64)System.Void", 3, 1)) {
-        if (source.rank != 1) return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentException");
+        if (source.rank != 1)
+            return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentException", "Array was not a one-dimensional array.", NULL);
         if (!integer(a[count - 1], &first)) return XXEMUL_STATUS_DECODE_ERROR;
         if (first < INT32_MIN || first > INT32_MAX) return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentOutOfRangeException");
         if (!everyday_array_range(&source, first, 1, &index)) return xxemul_dotnet_vm_raise_type(vm, "System.IndexOutOfRangeException");
@@ -2010,24 +2336,28 @@ static xxemul_status everyday_array_call(xxemul_dotnet_bcl_host *h, xxemul_dotne
         return everyday_array_set_object(vm, &source, index, a[1], NULL);
     }
     boxed = !strncmp(sig, "(System.Array,", sizeof("(System.Array,") - 1) || !strncmp(sig, "(System.Array)", sizeof("(System.Array)") - 1);
-    if (m->has_this || (!reverse && !sort && !search)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-    if (source.rank != 1) return xxemul_dotnet_vm_raise_type(vm, "System.RankException");
+    if (m->has_this || (!reverse && !search)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if (source.rank != 1)
+        return xxemul_dotnet_vm_raise_detail(vm, "System.RankException", "Only single dimension arrays are supported here.", NULL);
     first = source.lower;
     amount = (int64_t)source.length;
     if (search) {
-        char expected[384];
-        size_t arg_count = search == 3 && count == 4 ? 2 : count;
-        const char *array_name = boxed ? "System.Array" : xxemul_dotnet_vm_object_type(vm, source.reference);
-        const char *key_name = boxed ? "System.Object" : source.type->name;
-        if (count < 2 || count > 4 || (search == 3 && count == 3)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-        if (search == 3 && count == 4)
-            snprintf(expected, sizeof(expected), "(%s,System.Int32,System.Int32,%s)System.Int32", array_name, key_name);
-        else
-            snprintf(expected, sizeof(expected), "(%s,%s%s%s)System.Int32", array_name, key_name,
-                     arg_count > 2 ? ",System.Int32" : "", arg_count > 3 ? ",System.Int32" : "");
-        if (strcmp(sig, expected)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-        if (search == 3 && count == 4) {
+        const xxemul_dotnet_signature *signature = &((const xxemul_dotnet_method *)m)->signature;
+        size_t arg_count = count;
+        int ranged = search == 3 && count >= 4;
+        uint32_t comparer = 0;
+        if (signature->parameter_count != count || count < 2) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        if (search == 3 && (count == 3 || count == 5)) {
+            if (strcmp(signature->parameters[count - 1].name, "System.Collections.IComparer") &&
+                !collection_type_is(signature->parameters[count - 1].name, "System.Collections.Generic.IComparer`1"))
+                return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            comparer = (uint32_t)a[count - 1].bits;
+            --arg_count;
+        }
+        if (arg_count > 4) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        if (ranged) {
             if (!integer(a[1], &first) || !integer(a[2], &amount)) return XXEMUL_STATUS_DECODE_ERROR;
+            if (everyday_range_error(vm, &source, first, amount, &status)) return status;
         } else if (search == 2) {
             int64_t last = first + amount - 1;
             if (count >= 3 && !integer(a[2], &last)) return XXEMUL_STATUS_DECODE_ERROR;
@@ -2037,47 +2367,37 @@ static xxemul_status everyday_array_call(xxemul_dotnet_bcl_host *h, xxemul_dotne
                 return XXEMUL_STATUS_OK;
             }
             if (count < 4) amount = last - first + 1;
-            if (last < source.lower || last >= first + (int64_t)source.length || amount < 0 || amount > last - first + 1)
-                return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentOutOfRangeException");
+            if (last < source.lower || last >= first + (int64_t)source.length)
+                return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentOutOfRangeException",
+                    "Index was out of range. Must be non-negative and less than the size of the collection.", "startIndex");
+            if (amount < 0 || amount > last - first + 1)
+                return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentOutOfRangeException",
+                    "Count must be positive and count must refer to a location within the string/array/collection.", "count");
             first = last - amount + 1;
-        } else if (count >= 3) {
+        } else if (search == 1 && count >= 3) {
             if (!integer(a[2], &first)) return XXEMUL_STATUS_DECODE_ERROR;
+            if (first < source.lower || first > source.lower + (int64_t)source.length)
+                return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentOutOfRangeException",
+                    "Index was out of range. Must be non-negative and less than the size of the collection.", "startIndex");
             if (count == 4) {
                 if (!integer(a[3], &amount)) return XXEMUL_STATUS_DECODE_ERROR;
             } else amount = (int64_t)source.lower + (int64_t)source.length - first;
+            if (amount < 0 || amount > source.lower + (int64_t)source.length - first)
+                return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentOutOfRangeException",
+                    "Count must be positive and count must refer to a location within the string/array/collection.", "count");
         }
-        if (!everyday_array_range(&source, first, amount, &index))
-            return xxemul_dotnet_vm_raise_type(vm, search == 3 && first >= source.lower && amount >= 0 ? "System.ArgumentException" :
-                                                                                                    "System.ArgumentOutOfRangeException");
-        return everyday_array_search(vm, &source, a[search == 3 && count == 4 ? 3 : 1], boxed, index, (size_t)amount, search - 1, out);
+        if (!everyday_array_range(&source, first, amount, &index)) return XXEMUL_STATUS_INVALID_IMAGE;
+        return everyday_array_search(h, vm, &source, comparer, a[ranged ? 3 : 1], boxed, index, (size_t)amount, search - 1, out);
     } else {
         char expected[384];
         const char *array_name = boxed ? "System.Array" : xxemul_dotnet_vm_object_type(vm, source.reference);
-        uint32_t comparison = 0, comparer = 0, scratch = 0;
-        if (count == 1 || count == 3) {
-            snprintf(expected, sizeof(expected), "(%s%s)System.Void", array_name, count == 3 ? ",System.Int32,System.Int32" : "");
-            if (strcmp(sig, expected)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-            if (count == 3 && (!integer(a[1], &first) || !integer(a[2], &amount))) return XXEMUL_STATUS_DECODE_ERROR;
-        } else if (sort && count == 2 && !boxed) {
-            const xxemul_dotnet_signature *signature = &((const xxemul_dotnet_method *)m)->signature;
-            if (signature->parameters[1].element_type == 29) {
-                if (!a[1].bits) return everyday_array_sort(h, vm, &source, 0, source.length, 0, 0, !boxed);
-                status = everyday_read_array(vm, a[1], &target, "System.ArgumentNullException");
-                return status == XXEMUL_STATUS_OK ? everyday_paired_sort(h, vm, &source, &target) : status;
-            }
-            snprintf(expected, sizeof(expected), "(%s,System.Comparison`1<%s>)System.Void", array_name, source.type->name);
-            if (!strcmp(sig, expected)) {
-                comparison = (uint32_t)a[1].bits;
-                if (!comparison) return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentNullException");
-            } else {
-                if (!collection_type_is(signature->parameters[1].name, "System.Collections.Generic.IComparer`1"))
-                    return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-                comparer = (uint32_t)a[1].bits;
-            }
-        } else return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
-        if (first < source.lower || amount < 0) return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentOutOfRangeException");
-        if (!everyday_array_range(&source, first, amount, &index)) return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentException");
-        if (sort) return everyday_array_sort(h, vm, &source, index, (size_t)amount, comparison, comparer, !boxed);
+        uint32_t scratch = 0;
+        if (count != 1 && count != 3) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        snprintf(expected, sizeof(expected), "(%s%s)System.Void", array_name, count == 3 ? ",System.Int32,System.Int32" : "");
+        if (strcmp(sig, expected)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        if (count == 3 && (!integer(a[1], &first) || !integer(a[2], &amount))) return XXEMUL_STATUS_DECODE_ERROR;
+        if (everyday_range_error(vm, &source, first, amount, &status)) return status;
+        if (!everyday_array_range(&source, first, amount, &index)) return XXEMUL_STATUS_INVALID_IMAGE;
         if (amount > 1 && source.type->element_type == 17) {
             status = xxemul_dotnet_vm_new_array(vm, source.type->name, 1, &scratch);
             if (status != XXEMUL_STATUS_OK) return status;
@@ -2102,6 +2422,56 @@ static xxemul_status everyday_array_call(xxemul_dotnet_bcl_host *h, xxemul_dotne
         }
         return XXEMUL_STATUS_OK;
     }
+}
+
+/* An array as IList<T> and the interfaces that this one has. */
+static xxemul_status everyday_vector_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, const xxemul_dotnet_method_info *m,
+                                          const xxemul_dotnet_value *a, size_t count, xxemul_dotnet_value *out, int *handled)
+{
+    static const char *const interfaces[] = {"IList`1", "ICollection`1", "IReadOnlyList`1", "IReadOnlyCollection`1"};
+    static const char prefix[] = "System.Collections.Generic.";
+    static const char range[] = "Index was out of range. Must be non-negative and less than the size of the collection.";
+    const char *name = m->name;
+    everyday_array array, target;
+    xxemul_status status;
+    int64_t index;
+    size_t i;
+    unsigned rank;
+    int32_t lower;
+    *handled = 0;
+    if (!m->has_this || !count || a[0].kind != XXEMUL_DOTNET_VALUE_OBJECT || !a[0].bits || strncmp(m->type_name, prefix, sizeof(prefix) - 1))
+        return XXEMUL_STATUS_OK;
+    for (i = 0; i < sizeof(interfaces) / sizeof(*interfaces); ++i)
+        if (collection_type_is(m->type_name + sizeof(prefix) - 1, interfaces[i])) break;
+    if (i == sizeof(interfaces) / sizeof(*interfaces) || !xxemul_dotnet_vm_array_shape(vm, (uint32_t)a[0].bits, &rank, &lower) ||
+        rank != 1 || lower) return XXEMUL_STATUS_OK;
+    *handled = 1;
+    status = everyday_read_array(vm, a[0], &array, "System.NullReferenceException");
+    if (status != XXEMUL_STATUS_OK) return status;
+    if (count == 1 && !strcmp(name, "get_Count")) *out = value(XXEMUL_DOTNET_VALUE_I4, array.length);
+    else if (count == 1 && !strcmp(name, "get_IsReadOnly")) *out = value(XXEMUL_DOTNET_VALUE_I4, 1);
+    else if (!strcmp(name, "Clear"))
+        return xxemul_dotnet_vm_raise_detail(vm, "System.NotSupportedException", "Collection is read-only.", NULL);
+    else if (!strcmp(name, "Add") || !strcmp(name, "Insert") || !strcmp(name, "Remove") || !strcmp(name, "RemoveAt"))
+        return xxemul_dotnet_vm_raise_detail(vm, "System.NotSupportedException", "Collection was of a fixed size.", NULL);
+    else if ((count == 2 && !strcmp(name, "get_Item")) || (count == 3 && !strcmp(name, "set_Item"))) {
+        if (!integer(a[1], &index)) return XXEMUL_STATUS_DECODE_ERROR;
+        if (index < 0 || (uint64_t)index >= array.length)
+            return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentOutOfRangeException", range, "index");
+        return count == 2 ? xxemul_dotnet_vm_array_get(vm, array.reference, (size_t)index, out) :
+                            xxemul_dotnet_vm_array_set(vm, array.reference, (size_t)index, a[2]);
+    } else if (count == 2 && (!strcmp(name, "IndexOf") || !strcmp(name, "Contains"))) {
+        status = everyday_array_search(h, vm, &array, 0, a[1], 0, 0, array.length, 0, out);
+        if (status == XXEMUL_STATUS_OK && name[0] == 'C') *out = value(XXEMUL_DOTNET_VALUE_I4, (int32_t)out->bits >= 0);
+        return status;
+    } else if (count == 3 && !strcmp(name, "CopyTo")) {
+        if (!a[1].bits) return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentNullException", NULL, "dest");
+        status = everyday_read_array(vm, a[1], &target, "System.ArgumentNullException");
+        if (status != XXEMUL_STATUS_OK) return status;
+        if (!integer(a[2], &index)) return XXEMUL_STATUS_DECODE_ERROR;
+        return everyday_array_copy(vm, &array, 0, &target, index, (int64_t)array.length);
+    } else *handled = 0;
+    return XXEMUL_STATUS_OK;
 }
 
 static int everyday_input_source(xxemul_dotnet_bcl_host *h)
@@ -2337,7 +2707,10 @@ static xxemul_status everyday_string(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm
             EVERYDAY_MATCH("Split", "(System.String[],System.Int32,System.StringSplitOptions)System.String[]", 4, 1) ||
             EVERYDAY_MATCH("Split", "(System.Char,System.StringSplitOptions)System.String[]", 3, 1) ||
             EVERYDAY_MATCH("Split", "(System.Char,System.Int32,System.StringSplitOptions)System.String[]", 4, 1);
-    edit = EVERYDAY_MATCH("ToUpper", "()System.String", 1, 1) ||
+    edit = EVERYDAY_MATCH("ToUpper", "()System.String", 1, 1) || EVERYDAY_MATCH("ToUpperInvariant", "()System.String", 1, 1) ||
+           EVERYDAY_MATCH("ToLower", "()System.String", 1, 1) || EVERYDAY_MATCH("ToLowerInvariant", "()System.String", 1, 1) ||
+           EVERYDAY_MATCH("ToUpper", "(System.Globalization.CultureInfo)System.String", 2, 1) ||
+           EVERYDAY_MATCH("ToLower", "(System.Globalization.CultureInfo)System.String", 2, 1) ||
            EVERYDAY_MATCH("ToCharArray", "()System.Char[]", 1, 1) ||
            EVERYDAY_MATCH("ToCharArray", "(System.Int32,System.Int32)System.Char[]", 3, 1) ||
            EVERYDAY_MATCH("Insert", "(System.Int32,System.String)System.String", 3, 1) ||
@@ -2384,11 +2757,15 @@ static xxemul_status bcl_everyday_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_
 {
     xxemul_status status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     if (!strcmp(m->type_name, "System.String")) status = everyday_string(h, vm, m, a, count, out);
-    else if (!strcmp(m->type_name, "System.Array")) status = everyday_array_call(h, vm, m, a, count, out);
+    else if (!strcmp(m->type_name, "System.Array")) {
+        status = everyday_array_call(h, vm, m, a, count, out);
+        if (status == XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION) status = everyday_array_create(h, vm, m, a, count, out);
+    }
     else if (!strcmp(m->type_name, "System.Math")) status = everyday_math(vm, m, a, count, out);
     else if (!strcmp(m->type_name, "System.Convert")) status = everyday_convert(h, vm, m, a, count, out);
-    else if (!strcmp(m->type_name, "System.Char")) status = everyday_char(h, vm, m, a, count, out);
+    else if (!strcmp(m->type_name, "System.Char") || !strcmp(m->type_name, "System.Globalization.CharUnicodeInfo")) status = everyday_char(h, vm, m, a, count, out);
     else if (!strcmp(m->type_name, "System.Enum")) status = everyday_enum_call(h, vm, m, a, count, out);
+    else if (!strcmp(m->type_name, "System.Buffer")) status = everyday_buffer(vm, m, a, count, out);
     else if (!strcmp(m->type_name, "System.Globalization.CultureInfo")) {
         status = everyday_culture(h, vm, m, a, count, out);
         if (status == XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION && !h->diagnostic[0]) status = culture_call(h, vm, m, a, count, out);

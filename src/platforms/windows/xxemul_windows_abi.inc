@@ -126,6 +126,9 @@ static uint8_t win_import_argument_count(const char *name)
         {"CallWindowProcW", 5u}, /* user32.dll:253 */
         {"CharToOemW", 2u}, /* user32.dll:281 */
         {"CreateBrushIndirect", 1u}, /* gdi32.dll:57 */
+        {"CreateHatchBrush", 2u}, /* gdi32.dll */
+        {"CopyIcon", 1u}, /* user32.dll */
+        {"CreateCursor", 7u}, /* user32.dll */
         {"CreateDIBSection", 6u}, /* gdi32.dll:66 */
         {"CreateDIBitmap", 6u}, /* gdi32.dll:67 */
         {"CreateHalftonePalette", 1u}, /* gdi32.dll:80 */
@@ -358,6 +361,7 @@ static uint8_t win_import_argument_count(const char *name)
         {"GetNextDlgTabItem", 3u}, /* user32.dll:623 */
         {"GetOpenFileNameA", 1u}, /* comdlg32.dll:13 */
         {"GetOpenFileNameW", 1u}, /* comdlg32.dll:14 */
+        {"GetAncestor", 2u}, /* user32.dll */
         {"GetParent", 1u}, /* user32.dll:625 */
         {"GetPixel", 3u}, /* gdi32.dll:432 */
         {"GetPropA", 2u}, /* user32.dll:655 */
@@ -482,6 +486,7 @@ static uint8_t win_import_argument_count(const char *name)
         {"SetScrollPos", 4u}, /* user32.dll:1086 */
         {"SetScrollRange", 5u}, /* user32.dll:1087 */
         {"SetStretchBltMode", 2u}, /* gdi32.dll:624 */
+        {"GetStretchBltMode", 1u}, /* gdi32.dll */
         {"SetTextAlign", 2u}, /* gdi32.dll:626 */
         {"SetTextColor", 2u}, /* gdi32.dll:628 */
         {"SetViewportExtEx", 4u}, /* gdi32.dll:630 */
@@ -503,6 +508,8 @@ static uint8_t win_import_argument_count(const char *name)
         {"StgOpenStorageOnILockBytes", 6u}, /* ole32.dll:285 */
         {"StgOpenStorage", 6u}, /* ole32.dll */
         {"StretchDIBits", 13u}, /* gdi32.dll:642 */
+        {"SetDIBits", 7u}, /* gdi32.dll */
+        {"SetDIBitsToDevice", 12u}, /* gdi32.dll */
         {"SystemParametersInfoA", 4u}, /* user32.dll:1150 */
         {"TabbedTextOutA", 8u}, /* user32.dll:1153 */
         {"TextOutA", 5u}, /* gdi32.dll:646 */

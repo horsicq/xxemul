@@ -95,10 +95,13 @@ static xxemul_status bcl_array_extended(xxemul_dotnet_vm *vm, const xxemul_dotne
     if (count == first + 1 && (!strcmp(m->signature, set ? "(System.Object,System.Int32[])System.Void" : "(System.Int32[])System.Object") ||
                                !strcmp(m->signature, set ? "(System.Object,System.Int64[])System.Void" : "(System.Int64[])System.Object"))) {
         uint32_t vector = (uint32_t)a[first].bits;
-        if (!vector) return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentNullException");
+        uint32_t dimensions;
+        int32_t from;
+        if (!vector) return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentNullException", NULL, "indices");
         status = xxemul_dotnet_vm_array_length(vm, vector, &rank);
         if (status != XXEMUL_STATUS_OK) return status;
-        if (rank > sizeof(indices) / sizeof(*indices)) return xxemul_dotnet_vm_raise_type(vm, "System.ArgumentException");
+        if (rank > sizeof(indices) / sizeof(*indices) || !rank || !xxemul_dotnet_vm_array_shape(vm, reference, &dimensions, &from) || rank != dimensions)
+            return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentException", "Indices length does not match the array rank.", NULL);
         for (i = 0; i < rank; ++i) {
             int64_t number;
             xxemul_dotnet_value item;
@@ -109,8 +112,14 @@ static xxemul_status bcl_array_extended(xxemul_dotnet_vm *vm, const xxemul_dotne
             indices[i] = (int32_t)number;
         }
     } else {
+        static const char *const texts[] = {"Array was not a one-dimensional array.", "Array was not a two-dimensional array.",
+                                            "Array was not a three-dimensional array."};
+        uint32_t dimensions;
+        int32_t from;
         rank = count - first;
         if (rank > 3) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        if (!xxemul_dotnet_vm_array_shape(vm, reference, &dimensions, &from) || rank != dimensions)
+            return xxemul_dotnet_vm_raise_detail(vm, "System.ArgumentException", texts[rank - 1], NULL);
         for (i = 0; i < rank; ++i) {
             int64_t number;
             if (!integer(a[first + i], &number)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
@@ -178,6 +187,8 @@ static xxemul_status bcl_argument_exception(xxemul_dotnet_bcl_host *h, xxemul_do
     const xxemul_dotnet_method_info *m, const xxemul_dotnet_value *a, size_t count, xxemul_dotnet_value *out)
 {
     int plain = !strcmp(m->type_name, "System.ArgumentException");
+    /* The name or the number of the culture stands in the place of the actual value. */
+    const int culture = !strcmp(m->type_name, "System.Globalization.CultureNotFoundException");
     const int actual = count == 4 && !plain;
     const uint32_t inner = count == 4 && plain ? (uint32_t)a[3].bits : 0;
     bcl_object *details;
@@ -196,13 +207,16 @@ static xxemul_status bcl_argument_exception(xxemul_dotnet_bcl_host *h, xxemul_do
         (!(count == 3 && !strcmp(m->signature, "(System.String,System.String)System.Void")) &&
          !(count == 4 && plain && !strcmp(m->signature, "(System.String,System.String,System.Exception)System.Void")) &&
          !(count == 4 && !strcmp(m->signature, "(System.String,System.Object,System.String)System.Void")) &&
-         !(count == 2 && !plain && !strcmp(m->signature, "(System.String)System.Void"))))
+         !(count == 4 && culture && (!strcmp(m->signature, "(System.String,System.Int32,System.String)System.Void") ||
+                                     !strcmp(m->signature, "(System.String,System.String,System.String)System.Void"))) &&
+         !(count == 2 && !plain && !culture && !strcmp(m->signature, "(System.String)System.Void"))))
         return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     parameter = (uint32_t)a[plain ? 2 : 1].bits;
     message = count >= 3 ? (uint32_t)a[plain ? 1 : count - 1].bits : 0;
     name = get_string(vm, object_value(parameter), &length);
-    if ((name && length) || (actual && a[2].bits)) {
+    if ((name && length) || (actual && (culture || a[2].bits))) {
         static const char suffix[] = "\r\nParameter name: ", last[] = "\r\nActual value was ";
+        const int number = culture && actual && strstr(m->signature, "System.Int32") != NULL;
         const char *text = message ? get_string(vm, object_value(message), NULL) : exception_default(m->type_name);
         const char *type = xxemul_dotnet_vm_object_type(vm, (uint32_t)a[0].bits);
         size_t text_length;
@@ -221,7 +235,11 @@ static xxemul_status bcl_argument_exception(xxemul_dotnet_bcl_host *h, xxemul_do
             custom_append(&joined, suffix, sizeof(suffix) - 1);
             custom_append(&joined, name, length);
         }
-        if (actual && a[2].bits) {
+        if (number) {
+            char shown[80];
+            int size = snprintf(shown, sizeof(shown), "\r\n%d (0x%04x) is an invalid culture identifier.", (int)(int32_t)a[2].bits, (unsigned)a[2].bits);
+            custom_append(&joined, shown, (size_t)size);
+        } else if (actual && a[2].bits) {
             char *shown;
             size_t size;
             status = stringify(h, vm, a[2], &shown, &size);
@@ -229,9 +247,11 @@ static xxemul_status bcl_argument_exception(xxemul_dotnet_bcl_host *h, xxemul_do
                 host_free(h, joined.buffer.bytes, joined.buffer.capacity);
                 return status;
             }
-            custom_append(&joined, last, sizeof(last) - 1);
+            if (culture) custom_append(&joined, "\r\n", 2);
+            else custom_append(&joined, last, sizeof(last) - 1);
             custom_append(&joined, shown, size);
-            custom_append(&joined, ".", 1);
+            if (culture) custom_append(&joined, " is an invalid culture identifier.", 34);
+            else custom_append(&joined, ".", 1);
             host_free(h, shown, size + 1);
         }
         status = custom_finish(&joined, &combined, &text_length);
@@ -243,6 +263,6 @@ static xxemul_status bcl_argument_exception(xxemul_dotnet_bcl_host *h, xxemul_do
     details = attach(h, vm, (uint32_t)a[0].bits, BCL_EXCEPTION_DETAILS);
     if (!details) return XXEMUL_STATUS_LIMIT_REACHED;
     details->source = parameter;
-    if (actual) details->target = a[2];
+    if (actual && !culture) details->target = a[2];
     return exception_construct(vm, a[0], m->type_name, count >= 3 || message, object_value(message), inner);
 }

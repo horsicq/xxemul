@@ -81,7 +81,7 @@ static uint64_t win_gdi_draw_text(xxemul_windows *p, const uint64_t *a, int draw
     if (!text) { p->last_error = 8u; return 0u; }
     if (wide) {
         for (int32_t i = 0; i < count; ++i) text[i] = win_le16(raw + 2 * i);
-    } else count = (int32_t)win_ansi_to_utf16(raw, (size_t)count, text, (size_t)count);
+    } else count = (int32_t)win_ansi_to_utf16(p, raw, (size_t)count, text, (size_t)count);
     int32_t length = 0;
     for (int32_t i = 0; i < count; ++i) {
         if (draw && !(flags & 0x800u) && text[i] == '&' && i + 1 < count) ++i;

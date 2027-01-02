@@ -331,7 +331,12 @@ static xxemul_status culture_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *v
         for (i = 0; i < sizeof(texts) / sizeof(*texts); ++i) {
             if (strcmp(name, texts[i].name)) continue;
             if (!*culture) return text_result(vm, texts[i].invariant, strlen(texts[i].invariant), out);
-            size = clock_locale_text(wide, texts[i].type, text, sizeof(text));
+            size = clock_locale_text(wide, texts[i].type, text, sizeof(text) - 16);
+            if (size && clock_old_chinese(wide) && strstr(name, "Name") && !strstr(name, "ISO")) {
+                strcpy(text + size - 1, strcmp(name, "get_NativeName") ? " Legacy" :
+                    clock_old_chinese(wide) == 1 ? " \xe6\x97\xa7\xe7\x89\x88" : " \xe8\x88\x8a\xe7\x89\x88");
+                size = strlen(text) + 1;
+            }
             return size ? text_result(vm, text, size - 1, out) : XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         }
         if (!strcmp(name, "get_LCID")) {
@@ -344,8 +349,14 @@ static xxemul_status culture_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *v
         }
         if (!strcmp(name, "get_Parent")) {
             uint32_t reference;
+            char neutral[4];
             text[0] = 0;
-            if (*culture) clock_locale_text(wide, 0x6d /* LOCALE_SPARENT */, text, sizeof(text));
+            if (clock_old_chinese(wide)) strcpy(text, clock_old_chinese(wide) == 1 ? "zh-Hans" : "zh-Hant");
+            else if (*culture) clock_locale_text(wide, 0x6d /* LOCALE_SPARENT */, text, sizeof(text));
+            if (!clock_old_chinese(wide) && !strncmp(text, "zh-Han", 6) && clock_locale_text(wide, 0x71, neutral, sizeof(neutral)) && *neutral == '0') { /* zh-CN and the other countries. */
+                if (!strcmp(text, "zh-Hans")) strcpy(text, "zh-CHS");
+                else if (!strcmp(text, "zh-Hant")) strcpy(text, "zh-CHT");
+            }
             status = xxemul_dotnet_vm_new_string(vm, text, strlen(text), &reference);
             return status == XXEMUL_STATUS_OK ? everyday_named_culture(h, vm, object_value(reference), 0, out) : status;
         }

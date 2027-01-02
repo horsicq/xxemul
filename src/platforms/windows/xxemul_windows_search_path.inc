@@ -21,7 +21,7 @@ static uint32_t win_file_name_error(const char *path, int wildcard)
     return 0u;
 }
 
-static uint32_t win_query_file_attributes(xxemul_windows *process, const char *guest, uint8_t data[36], int extended)
+static uint32_t win_query_host_attributes(xxemul_windows *process, const char *guest, uint8_t data[36], int extended)
 {
     char host[WIN_HOST_PATH_CAPACITY];
     const char *relative = NULL;
@@ -106,6 +106,33 @@ static uint32_t win_query_file_attributes(xxemul_windows *process, const char *g
         win_put32(data + 32u, (uint32_t)size);
     }
 #endif
+    return 0u;
+}
+
+/* The folders that GetWindowsDirectory and GetSystemDirectory name. They need
+ * not exist on the host: what the guest sees in them are modeled files. */
+static int win_modeled_folder(xxemul_windows *process, const char *guest)
+{
+    char path[64];
+    size_t length = strlen(guest);
+    if (length > 4u && guest[0] == '\\' && guest[1] == '\\' && guest[2] == '?' && guest[3] == '\\') {
+        guest += 4;
+        length -= 4u;
+    }
+    if (length > 3u && (guest[length - 1u] == '\\' || guest[length - 1u] == '/')) --length;
+    if (length >= sizeof(path)) return 0;
+    for (size_t i = 0u; i < length; ++i) path[i] = guest[i] == '/' ? '\\' : guest[i];
+    path[length] = 0;
+    return win_equal(path, "C:\\Windows") || win_equal(path, win_system_directory(process)) ||
+           (!win_version_9x(process) && win_equal(path, "C:\\Windows\\SysWOW64"));
+}
+
+static uint32_t win_query_file_attributes(xxemul_windows *process, const char *guest, uint8_t data[36], int extended)
+{
+    const uint32_t error = win_query_host_attributes(process, guest, data, extended);
+    if (!error || !win_modeled_folder(process, guest)) return error;
+    memset(data, 0, 36u);
+    win_put32(data, 0x10u);
     return 0u;
 }
 

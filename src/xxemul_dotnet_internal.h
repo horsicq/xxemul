@@ -90,12 +90,34 @@ uint32_t xxemul_dotnet_vm_exception_message(const xxemul_dotnet_vm *vm, uint32_t
 void xxemul_dotnet_vm_set_exception(xxemul_dotnet_vm *vm, uint32_t reference, uint32_t message, uint32_t inner);
 xxemul_status xxemul_dotnet_vm_raise_detail(xxemul_dotnet_vm *vm, const char *type_name, const char *message, const char *parameter);
 uint32_t xxemul_dotnet_vm_exception_parameter(const xxemul_dotnet_vm *vm, uint32_t reference);
+const struct xxemul_dotnet_class *xxemul_dotnet_vm_class_named(const xxemul_dotnet_vm *vm, const char *name);
+const struct xxemul_dotnet_method *xxemul_dotnet_vm_exception_frame(const xxemul_dotnet_vm *vm, uint32_t reference, size_t position, uint32_t *library);
+xxemul_status xxemul_dotnet_vm_describe_exception(xxemul_dotnet_vm *vm, uint32_t reference, const char *message, const char *parameter);
+/* The failures of a library method that were recorded on the .NET Framework: its first row plus 1, or UINT32_MAX. */
+uint32_t xxemul_dotnet_library_failures(const xxemul_dotnet_method_info *method);
+/* Raise the exception if an argument is not valid. library receives the row plus 1. */
+xxemul_status xxemul_dotnet_library_check(void *host, xxemul_dotnet_vm *vm, uint32_t first, const xxemul_dotnet_value *arguments, size_t count,
+                                          uint32_t *library);
+/* Complete the exception that the service raised. */
+uint32_t xxemul_dotnet_library_failed(void *host, xxemul_dotnet_vm *vm, uint32_t first, uint32_t reference,
+                                      const xxemul_dotnet_value *arguments, size_t count);
 int xxemul_dotnet_vm_exception_thrown(const xxemul_dotnet_vm *vm, uint32_t reference);
 void xxemul_dotnet_vm_clear_exception(xxemul_dotnet_vm *vm);
 const char *xxemul_dotnet_vm_exception_initializer(const xxemul_dotnet_vm *vm, uint32_t reference);
 uint32_t xxemul_dotnet_vm_limit_exit_code(const xxemul_dotnet_vm *vm);
 uint32_t xxemul_dotnet_vm_exception_exit_code(const xxemul_dotnet_vm *vm, uint32_t reference);
 xxemul_status xxemul_dotnet_vm_initialize_array(xxemul_dotnet_vm *vm, uint32_t reference, uint32_t token);
+/* A shallow copy of an object of the program, for Object.MemberwiseClone. */
+xxemul_status xxemul_dotnet_vm_clone(xxemul_dotnet_vm *vm, uint32_t source, uint32_t *copy);
+/* The bytes of an array, a reference or a pointer. Without bytes, *size becomes the number of them. */
+xxemul_status xxemul_dotnet_vm_native_bytes(xxemul_dotnet_vm *vm, xxemul_dotnet_value argument, uint8_t *bytes, size_t *size, int write);
+/* Where HResult ('R'), HelpLink ('L') or Source ('S') of an exception is kept; 0: not set. */
+uint32_t *xxemul_dotnet_vm_exception_value(xxemul_dotnet_vm *vm, uint32_t reference, char which);
+unsigned xxemul_dotnet_vm_pointer_size(const xxemul_dotnet_vm *vm);
+xxemul_status xxemul_dotnet_vm_create_array(xxemul_dotnet_vm *vm, const char *element, unsigned rank, const int32_t *lengths, const int32_t *lowers,
+                                            uint32_t *reference);
+unsigned xxemul_dotnet_vm_array_item_size(const xxemul_dotnet_vm *vm, uint32_t reference);
+xxemul_status xxemul_dotnet_vm_copy_bytes(xxemul_dotnet_vm *vm, uint32_t source, size_t from, uint32_t target, size_t to, size_t count);
 xxemul_status xxemul_dotnet_vm_boxed_array_item(xxemul_dotnet_vm *vm, uint32_t reference, size_t index, uint32_t *item);
 xxemul_status xxemul_dotnet_vm_compare_boxed(xxemul_dotnet_vm *vm, uint32_t left, uint32_t right, int32_t *order);
 uint8_t xxemul_dotnet_primitive_type(const char *name);
@@ -108,6 +130,9 @@ enum { XXEMUL_DOTNET_OBJECT_TOSTRING = 1, XXEMUL_DOTNET_OBJECT_EQUALS, XXEMUL_DO
        XXEMUL_DOTNET_OBJECT_MESSAGE /* Exception.Message */ };
 xxemul_status xxemul_dotnet_vm_object_override(xxemul_dotnet_vm *vm, unsigned slot, const xxemul_dotnet_value *arguments,
                                                size_t count, xxemul_dotnet_value *result, int *handled);
+/* Calls a static method of the managed library. */
+xxemul_status xxemul_dotnet_vm_library_call(xxemul_dotnet_vm *vm, const char *selector, const xxemul_dotnet_value *arguments, size_t count,
+                                            xxemul_dotnet_value *result, int *handled);
 xxemul_status xxemul_dotnet_vm_interface_guest(xxemul_dotnet_vm *vm, const char *interface, const char *name, const char *signature,
     const xxemul_dotnet_value *arguments, size_t count, xxemul_dotnet_value *result, int *handled);
 xxemul_status xxemul_dotnet_vm_format_guest(xxemul_dotnet_vm *vm, xxemul_dotnet_value receiver,
@@ -201,7 +226,8 @@ typedef struct xxemul_dotnet_library_generic {
     const char *name, *variance; /* One character of "+-=" per argument: out, in, none. */
     const char *parent;          /* NULL for an interface. */
     const char *const *interfaces;
-    uint16_t interface_count, flags; /* 2: members listed. */
+    uint16_t interface_count;
+    uint32_t flags; /* TypeAttributes, but 2: members listed. */
     uint16_t member_begin, member_count;
     const char *parameters;      /* "TKey,TValue" */
 } xxemul_dotnet_library_generic;
@@ -221,6 +247,12 @@ int xxemul_dotnet_vm_array_bounds(const xxemul_dotnet_vm *vm, uint32_t reference
 /* The interface with this number that a class of the program declares itself, NULL after the last one. */
 xxemul_status xxemul_dotnet_vm_interface(xxemul_dotnet_vm *vm, const char *owner, size_t number, const char **name);
 /* A generic method with its type arguments. *method is NULL if they break a constraint. */
+/* Raise InvalidCastException with the names of both types. */
+xxemul_status xxemul_dotnet_vm_invalid_cast(xxemul_dotnet_vm *vm, const char *source, const char *destination);
+/* The first constraint of a generic method that the type arguments break: c class, s structure, n constructor,
+ * r reference or b boxing conversion to bound, 0 none. number is the position of the type parameter. */
+int xxemul_dotnet_vm_broken_constraint(xxemul_dotnet_vm *vm, const char *owner, size_t index, const xxemul_dotnet_type *types, size_t count,
+                                       size_t *number, const char **bound);
 xxemul_status xxemul_dotnet_vm_generic_method(xxemul_dotnet_vm *vm, const char *owner, size_t index, const xxemul_dotnet_type *types,
                                               size_t type_count, const struct xxemul_dotnet_method **method);
 xxemul_status xxemul_dotnet_vm_invoke_generic(xxemul_dotnet_vm *vm, const struct xxemul_dotnet_method *method,
@@ -325,6 +357,7 @@ typedef struct xxemul_dotnet_field {
     char *name;
     xxemul_dotnet_type type;
     uint32_t initial_data_rva;
+    uint32_t layout_offset; /* in a type with an explicit layout */
     const uint8_t *initial_data;
     size_t initial_data_size;
     uint8_t constant; /* The element type of the value of a literal, or 0. */
@@ -392,7 +425,11 @@ struct xxemul_dotnet_program {
     /* [assembly: TargetFramework(".NETFramework,Version=v4.5")] gives 405;
      * 0 without the attribute, UINT16_MAX for another framework. */
     uint16_t target_framework;
+    /* The rows from here are of the library of the emulator; 0 without one. */
+    size_t library_type_begin, library_method_begin;
 };
+/* The program with the library types and methods that the host lacks; NULL with XXEMUL_STATUS_OK if it needs none. */
+xxemul_dotnet_program *xxemul_dotnet_with_library(const xxemul_dotnet_program *program, int files, xxemul_status *status);
 
 static inline uint16_t xxemul_dotnet_u16(const uint8_t *p)
 {

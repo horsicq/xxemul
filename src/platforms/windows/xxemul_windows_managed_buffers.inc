@@ -8,6 +8,7 @@ typedef struct win_managed_buffer {
     size_t bytes, capacity, *length;
     uint16_t *builder;
     const xxemul_dotnet_class *layout;
+    int numbers; /* An array, a reference or a pointer to numbers; 2: to a Boolean, which has four bytes outside. */
 } win_managed_buffer;
 
 static uint8_t *win_managed_bytes(xxemul_windows *process, const win_managed_buffer *buffer, int write)
@@ -118,6 +119,46 @@ static xxemul_status win_managed_structure(xxemul_dotnet_vm *vm, win_managed_buf
     return XXEMUL_STATUS_OK;
 }
 
+static xxemul_status win_managed_numbers(xxemul_windows *process, xxemul_dotnet_vm *vm, win_managed_buffer *buffer,
+                                         const xxemul_dotnet_type *type, xxemul_dotnet_value argument, int wide)
+{
+    const xxemul_dotnet_type *item = type->argument_count == 1 ? type->arguments : NULL;
+    size_t size = 0;
+    uint8_t *bytes;
+    xxemul_status status;
+    if (type->element_type != 15 && item && ((item->element_type == 3 && !wide) || (item->element_type == 2 && type->element_type == 29)))
+        return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    status = xxemul_dotnet_vm_native_bytes(vm, argument, NULL, &size, 0);
+    if (status != XXEMUL_STATUS_OK) return status;
+    if (!size && type->element_type == 15) {
+        buffer->address = 0;
+        return XXEMUL_STATUS_OK;
+    }
+    buffer->numbers = type->element_type == 16 && item && item->element_type == 2 ? 2 : 1;
+    buffer->bytes = size;
+    buffer->capacity = buffer->numbers == 2 ? 4 : size ? size : 1;
+    buffer->address = win_heap_alloc(process, buffer->capacity);
+    if (!buffer->address) return XXEMUL_STATUS_OUT_OF_MEMORY;
+    size = buffer->bytes;
+    buffer->bytes = buffer->capacity;
+    bytes = win_managed_bytes(process, buffer, 1);
+    buffer->bytes = size;
+    if (!bytes) return XXEMUL_STATUS_ADDRESS_FAULT;
+    memset(bytes, 0, buffer->capacity);
+    if (buffer->numbers == 2) buffer->bytes = size = 1;
+    return size ? xxemul_dotnet_vm_native_bytes(vm, argument, bytes, &size, 0) : XXEMUL_STATUS_OK;
+}
+/* The element type of a number outside, 0 for something else. */
+static uint8_t win_managed_number(const xxemul_dotnet_vm *vm, const xxemul_dotnet_type *type)
+{
+    uint8_t kind;
+    if (type->element_type == 15) return 0x18;
+    if (!type->token) return type->element_type;
+    kind = xxemul_dotnet_vm_enum_kind(vm, type->name);
+    if (!kind && (!strcmp(type->name, "System.IntPtr") || !strcmp(type->name, "System.UIntPtr"))) kind = 0x18;
+    return kind;
+}
+
 static xxemul_status win_managed_native(void *context, xxemul_dotnet_vm *vm, const xxemul_dotnet_method_info *method,
                                         const xxemul_dotnet_value *arguments, size_t count, xxemul_dotnet_value *value,
                                         uint32_t *last_error, uint64_t *remaining_budget)
@@ -145,7 +186,25 @@ static xxemul_status win_managed_native(void *context, xxemul_dotnet_vm *vm, con
         if (type->element_type == 14 || type->element_type == 18) {
             status = win_managed_text(process, vm, buffer, (uint32_t)arguments[i].bits, type->element_type == 18, wide);
             if (status != XXEMUL_STATUS_OK) goto done;
+        } else if (type->element_type == 15 || type->element_type == 29 ||
+                   (type->element_type == 16 && type->argument_count == 1 && win_managed_number(vm, type->arguments))) {
+            if (!arguments[i].bits) native[i].bits = 0;
+            else {
+                status = win_managed_numbers(process, vm, buffer, type, arguments[i], wide);
+                if (status != XXEMUL_STATUS_OK) goto done;
+            }
+            types[i] = 0x18;
+            native[i].kind = XXEMUL_DOTNET_VALUE_NATIVE;
+            if (buffer->address) native[i].bits = buffer->address;
+            continue;
+        } else if (type->token && win_managed_number(vm, type)) {
+            types[i] = win_managed_number(vm, type);
+            continue;
         } else if (type->element_type == 16 || type->element_type == 17) {
+            if (((type->element_type == 16 ? type->arguments : type)->token >> 24) != 2) {
+                status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+                goto done;
+            }
             uint8_t *bytes;
             int byref = type->element_type == 16;
             if (byref) type = type->arguments;
@@ -178,11 +237,32 @@ static xxemul_status win_managed_native(void *context, xxemul_dotnet_vm *vm, con
     mapped.pinvoke = &binding;
     binding.supported = 1;
     binding.parameter_types = types;
+    if (binding.return_type == 15 || definition->signature.return_type.token) {
+        binding.return_type = win_managed_number(vm, &definition->signature.return_type);
+        if (!binding.return_type) {
+            status = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+            goto done;
+        }
+    }
     status = win_managed_scalar(context, vm, &mapped, native, count, value, last_error, remaining_budget);
     if (status != XXEMUL_STATUS_OK) goto done;
     for (i = 0; i < count; ++i) {
         win_managed_buffer *buffer = buffers + i;
         uint8_t *bytes;
+        if (buffer->numbers) {
+            size_t size = buffer->bytes;
+            uint8_t flag;
+            if (!size) continue;
+            bytes = win_managed_bytes(process, buffer, 0);
+            if (!bytes) { status = XXEMUL_STATUS_ADDRESS_FAULT; goto done; }
+            if (buffer->numbers == 2) {
+                flag = xxemul_dotnet_u32(bytes) != 0;
+                bytes = &flag;
+            }
+            status = xxemul_dotnet_vm_native_bytes(vm, arguments[i], bytes, &size, 1);
+            if (status != XXEMUL_STATUS_OK) goto done;
+            continue;
+        }
         if (!buffer->builder && !(buffer->layout && definition->signature.parameters[i].element_type == 16)) continue;
         bytes = win_managed_bytes(process, buffer, 0);
         if (!bytes) { status = XXEMUL_STATUS_ADDRESS_FAULT; goto done; }

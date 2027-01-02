@@ -106,6 +106,14 @@ static int64_t terminal_file(void *context, int channel, xxemul_console_file_op 
 #ifdef _WIN32
     if (GetFileType((HANDLE)_get_osfhandle(fd)) != FILE_TYPE_DISK) return -1;
     if (op == XXEMUL_CONSOLE_FILE_SIZE) return _filelengthi64(fd);
+    if (op >= XXEMUL_CONSOLE_FILE_CREATED) {
+        BY_HANDLE_FILE_INFORMATION info;
+        if (!GetFileInformationByHandle((HANDLE)_get_osfhandle(fd), &info)) return -1;
+        const FILETIME time = op == XXEMUL_CONSOLE_FILE_CREATED ? info.ftCreationTime :
+                              op == XXEMUL_CONSOLE_FILE_ACCESSED ? info.ftLastAccessTime : info.ftLastWriteTime;
+        if (op == XXEMUL_CONSOLE_FILE_INDEX) return (int64_t)((uint64_t)info.nFileIndexHigh << 32 | info.nFileIndexLow);
+        return (int64_t)((uint64_t)time.dwHighDateTime << 32 | time.dwLowDateTime);
+    }
     if (op == XXEMUL_CONSOLE_FILE_RESIZE) return _chsize_s(fd, offset) ? -1 : offset;
     const int64_t position = _lseeki64(fd, op == XXEMUL_CONSOLE_FILE_SEEK ? offset : 0,
                                        op == XXEMUL_CONSOLE_FILE_SEEK ? SEEK_SET : SEEK_CUR);
@@ -113,6 +121,11 @@ static int64_t terminal_file(void *context, int channel, xxemul_console_file_op 
     struct stat status;
     if (fstat(fd, &status) || !S_ISREG(status.st_mode)) return -1;
     if (op == XXEMUL_CONSOLE_FILE_SIZE) return (int64_t)status.st_size;
+    if (op >= XXEMUL_CONSOLE_FILE_CREATED) {
+        /* POSIX has no time of creation. */
+        if (op == XXEMUL_CONSOLE_FILE_INDEX) return (int64_t)((uint64_t)status.st_ino & INT64_MAX);
+        return ((int64_t)(op == XXEMUL_CONSOLE_FILE_ACCESSED ? status.st_atime : status.st_mtime) + INT64_C(11644473600)) * 10000000;
+    }
     if ((int64_t)(off_t)offset != offset) return -1;
     if (op == XXEMUL_CONSOLE_FILE_RESIZE) return ftruncate(fd, (off_t)offset) ? -1 : offset;
     const int64_t position = (int64_t)lseek(fd, op == XXEMUL_CONSOLE_FILE_SEEK ? (off_t)offset : 0,

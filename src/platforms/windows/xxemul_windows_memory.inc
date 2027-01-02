@@ -40,6 +40,17 @@ static void win_memory_map_image(xxemul_windows *p,uint64_t base,uint64_t size)
         m->protect=win_image_page_protect(image,size,(uint64_t)i*4096u);
     }
 }
+/* A file mapped as it is, for reading. */
+static void win_memory_map_file(xxemul_windows *p,uint64_t base,uint64_t size)
+{
+    const size_t pages=(size_t)((size+4095u)/4096u);
+    if(!p->memory_pages||win_sparse_find(p,base))return;
+    const size_t first=(size_t)((base-p->emulator->region_address)/4096u);
+    for(size_t i=0u;i<pages&&first+i<p->memory_page_count;++i){
+        win_memory_page *m=&p->memory_pages[first+i];
+        m->allocation=base;m->state=0x1000u;m->type=0x40000u;m->protect=m->initial_protect=2u;m->copied=0u;
+    }
+}
 /* What a page gets for a protection that VirtualProtect accepted. */
 static uint32_t win_memory_page_protect(uint32_t type,uint32_t initial_protect,int copied,uint32_t protect)
 {

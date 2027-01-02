@@ -88,7 +88,8 @@ static xxemul_status win_fs_final_path(xxemul_windows *process, const uint64_t *
     } else {
         const int fits = (uint32_t)arg[2] > units;
         if (fits && !win_write_path(process, arg[1], text, units + 1u, wide)) return XXEMUL_STATUS_ADDRESS_FAULT;
-        *length = fits ? units : units + 1u;
+        *length = units + (!fits && wide); /* only the W function counts the zero and has an error */
+        if (!fits && wide) *error = 8u;
     }
     return XXEMUL_STATUS_OK;
 }

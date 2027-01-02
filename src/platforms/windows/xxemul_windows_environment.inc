@@ -370,3 +370,102 @@ done:
     return status;
 }
 
+/* A name that could be an alternate one: 8.3, without spaces. */
+static int win_path_name_short(const char *name, size_t length)
+{
+    size_t stem = 0u, extension = 0u;
+    int dot = 0;
+    if (!length || name[0] == '.') return 0;
+    for (size_t i = 0u; i < length; ++i) {
+        if (name[i] == '.' ? dot++ : name[i] == ' ' || (uint8_t)name[i] >= 0x80u) return 0;
+        if (name[i] != '.') ++*(dot ? &extension : &stem);
+    }
+    return stem <= 8u && extension <= 3u;
+}
+
+static uint32_t win_query_file_attributes(xxemul_windows *process, const char *guest, uint8_t data[36], int extended);
+
+/* GetLongPathName and GetShortPathName. Windows keeps the spelling, and only
+ * the long name of an entry that has a short name replaces what might be one. */
+static xxemul_status win_path_name_call(xxemul_windows *process, const uint64_t *arg, int longer, int wide, uint64_t *result)
+{
+    const unsigned width = wide ? 2u : 1u;
+    const uint32_t before = process->last_error;
+    char text[2048], output[4096], host[WIN_HOST_PATH_CAPACITY];
+    uint8_t attributes[36];
+    size_t used = 0u, start = 0u;
+    unsigned port;
+    *result = 0u;
+    if (!arg[0]) {
+        process->last_error = 87u;
+        return XXEMUL_STATUS_OK;
+    }
+    const win_path_read read = win_guest_path_text(process, arg[0], text, sizeof(text), wide);
+    const int bare = !strncmp(text, "\\\\?\\", 4u);
+    uint32_t error = read != WIN_PATH_OK ? win_path_error(read, 206u) : !text[0] ? 3u : strpbrk(text + (bare ? 4 : 0), "*?<>|\"") ? 123u : 0u;
+    if (!error && !win_module_file_at(process, text, NULL, 0u) && !win_guest_device_at(process, text, &port))
+        error = win_query_file_attributes(process, text, attributes, 0);
+    if (error) {
+        process->last_error = error;
+        return XXEMUL_STATUS_OK;
+    }
+    if (bare) start = 4u;
+    memcpy(output, text, start);
+    used = start;
+    for (size_t at = start;; ++at) {
+        const char separator = text[at];
+        if (separator && separator != '\\' && separator != '/') continue;
+        const char *name = text + start;
+        size_t length = at - start;
+        char found[1024];
+        if (longer && win_path_name_short(name, length)) {
+            text[at] = 0;
+            if (!strchr(name, ':') && win_guest_path(process, text, host, sizeof(host)) && win_host_real_name(host, found, sizeof(found))) {
+                name = found;
+                length = strlen(found);
+            }
+            text[at] = separator;
+        }
+        if (used + length + 2u > sizeof(output)) {
+            process->last_error = 206u;
+            return XXEMUL_STATUS_OK;
+        }
+        memcpy(output + used, name, length);
+        used += length;
+        output[used] = separator;
+        if (!separator) break;
+        ++used;
+        start = at + 1u;
+    }
+    process->last_error = before;
+    /* Count and store in the units of the caller. */
+    size_t count = 0u;
+    for (int store = 0; store < 2; ++store) {
+        count = 0u;
+        for (size_t i = 0u; i < used;) {
+            uint32_t scalar;
+            const size_t size = win_path_decode_scalar(output + i, used - i, &scalar);
+            uint16_t units[2] = {(uint16_t)scalar, 0u};
+            i += size ? size : 1u;
+            const unsigned parts = wide && scalar > 0xffffu ? 2u : 1u;
+            if (parts == 2u) {
+                units[0] = (uint16_t)(0xd7c0u + (scalar >> 10u));
+                units[1] = (uint16_t)(0xdc00u | (scalar & 0x3ffu));
+            } else if (!wide) units[0] = scalar <= 0xffffu ? win_reg_unansi((uint16_t)scalar) : '?';
+            for (unsigned part = 0u; part < parts; ++part, ++count)
+                if (store && !win_store(process, arg[1] + count * width, width, units[part])) return XXEMUL_STATUS_ADDRESS_FAULT;
+        }
+        if (store) break;
+        if ((uint32_t)arg[2] <= count) {
+            *result = count + 1u;
+            return XXEMUL_STATUS_OK;
+        }
+        if (!arg[1]) {
+            process->last_error = 998u;
+            return XXEMUL_STATUS_OK;
+        }
+    }
+    if (!win_store(process, arg[1] + count * width, width, 0u)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    *result = count;
+    return XXEMUL_STATUS_OK;
+}

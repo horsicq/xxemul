@@ -458,13 +458,8 @@ static uint32_t win_nls_compare(xxemul_windows *p, uint32_t flags, uint64_t s1, 
     const uint32_t l2 = !u1 ? 0u : is_wide ? win_nls_read_utf16(p, s2, n2, &u2, &terminated) : win_nls_read_ansi(p, s2, n2, &u2, &terminated);
     if (!u1 || !u2) { free(u1); free(u2); return 0u; }
 
-    size_t size1 = 0u, size2 = 0u;
-    uint8_t *key1 = win_collate_key(u1, l1, flags, &size1), *key2 = win_collate_key(u2, l2, flags, &size2);
-    /* Both keys end with their only zero byte of the same place. */
-    const int cmp = key1 && key2 ? memcmp(key1, key2, size1 < size2 ? size1 : size2) : 0;
-    const int done = key1 && key2;
-    free(key1);
-    free(key2);
+    int cmp = 0;
+    const int done = win_collate_compare(u1, l1, u2, l2, flags, &cmp);
     free(u1);
     free(u2);
     p->last_error = done ? 0u : 8u;
@@ -542,6 +537,148 @@ static xxemul_status win_nls_find_ordinal(xxemul_windows *p, const uint64_t *arg
             *result = at;
             break;
         }
+    }
+    free(text[0]);
+    free(text[1]);
+    return XXEMUL_STATUS_OK;
+}
+
+enum { WIN_UNIT_PLAIN, WIN_UNIT_EMPTY, WIN_UNIT_IGNORED, WIN_UNIT_ACCENT };
+
+/* What a search sees in a character: nothing at all, something that the flags
+ * ignore, or a part of the character before it. */
+static int win_nls_unit_kind(uint16_t unit, uint32_t flags)
+{
+    win_collate_list list = {0};
+    int kind = WIN_UNIT_PLAIN;
+    if (!win_collate_weights(&list, &unit, 1u)) kind = WIN_UNIT_PLAIN;
+    else if (!list.count) kind = WIN_UNIT_EMPTY;
+    else if (list.count == 1u) {
+        const win_collate_weight *w = &list.data[0];
+        if (!w->primary && !w->mark) kind = WIN_UNIT_ACCENT;
+        else if (flags & 4u && (w->mark || (w->primary >= 0x600u && w->primary < 0xd00u) || w->primary >> 16u == 0xbu)) kind = WIN_UNIT_IGNORED;
+    }
+    free(list.data);
+    return unit >= 0xdc00u && unit < 0xe000u ? WIN_UNIT_ACCENT : kind;
+}
+
+static int win_nls_unit_skipped(uint16_t unit, uint32_t flags)
+{
+    const int kind = win_nls_unit_kind(unit, flags);
+    return kind == WIN_UNIT_EMPTY || kind == WIN_UNIT_IGNORED || (kind == WIN_UNIT_ACCENT && flags & 0x22u);
+}
+
+/* The end of the text from `first` that equals the value, or 0 if there is none. */
+static size_t win_nls_match(const uint16_t *text, size_t length, size_t first, const uint16_t *value, size_t count, size_t weights, uint32_t flags, int whole)
+{
+    size_t end, found = 0u;
+    for (end = whole ? length : first + 1u; end <= length; ++end) {
+        win_collate_list list = {0};
+        int order = 1;
+        size_t used = 0u;
+        if (!win_collate_weights(&list, text + first, end - first)) return 0u;
+        for (size_t i = 0u; i < list.count; ++i) used += list.data[i].primary != 0u;
+        free(list.data);
+        if (used > weights) break;
+        if (!whole && !(flags & 0x22u) && end < length && win_nls_unit_kind(text[end], flags) == WIN_UNIT_ACCENT) continue;
+        if (win_collate_compare(text + first, end - first, value, count, flags, &order) && !order) {
+            /* Skipped characters at the end belong to it as far as the value has them too. */
+            while (end > first + 1u && win_nls_unit_skipped(text[end - 1u], flags)) --end;
+            while (count && end < length && win_nls_unit_skipped(value[count - 1u], flags) && win_nls_unit_skipped(text[end], flags)) --count, ++end;
+            found = end;
+            break;
+        }
+    }
+    return found;
+}
+
+/* CharUpper and CharLower; the A functions work in the code page 1252. */
+static uint16_t win_user_case(uint16_t unit, int wide, int lower)
+{
+    const uint16_t from = wide ? unit : win_reg_ansi((uint8_t)unit);
+    const uint16_t to = lower ? win_nls_towlower(from) : win_nls_towupper(from);
+    if (wide) return to;
+    return to == from || win_reg_ansi(win_reg_unansi(to)) != to ? unit : win_reg_unansi(to);
+}
+
+/* Windows takes every name of the right form, known or not: a language of 2
+ * to 8 characters, then parts of up to 8. */
+static int win_nls_name_valid(xxemul_windows *p, uint64_t address)
+{
+    unsigned part = 0u, parts = 0u;
+    if (!address) return 1;
+    for (unsigned i = 0u; i < 85u; ++i) {
+        uint64_t unit;
+        if (!win_load(p, address + i * 2u, 2u, &unit)) return 0;
+        if (!i && (!unit || unit == '!')) return 1;
+        if (!unit || unit == '-' || unit == '_') {
+            if (part < (parts ? 1u : 2u) || part > 8u) return 0;
+            if (!unit) return 1;
+            part = 0u;
+            ++parts;
+        } else if ((unit >= '0' && unit <= '9') || ((unit | 32u) >= 'a' && (unit | 32u) <= 'z')) ++part;
+        else return 0;
+    }
+    return 0;
+}
+
+/* FindNLSString(locale, flags, text, count, value, count, found length). */
+static xxemul_status win_nls_find(xxemul_windows *p, const uint64_t *arg, uint64_t *result)
+{
+    const uint32_t flags = (uint32_t)arg[1], mode = flags & 0xf00000u, compare = flags & 0x08031037u;
+    const int32_t counts[2] = {(int32_t)arg[3], (int32_t)arg[5]};
+    uint16_t *text[2] = {NULL, NULL};
+    uint32_t length[2] = {0u, 0u};
+    size_t weights = 0u, size = 0u;
+    int terminated, simple = 1;
+    *result = UINT32_MAX;
+    p->last_error = 0u;
+    if (mode & (mode - 1u) || flags & ~(0xf00000u | 0x08030037u | 0x10000000u)) p->last_error = 1004u;
+    else if (!arg[2] || !arg[4] || counts[0] < -1 || counts[1] < -1) p->last_error = 87u;
+    if (p->last_error) return XXEMUL_STATUS_OK;
+    for (size_t i = 0u; i < 2u; ++i) {
+        length[i] = win_nls_read_utf16(p, arg[i * 2u + 2u], counts[i], &text[i], &terminated);
+        if (!text[i]) {
+            free(text[0]);
+            return XXEMUL_STATUS_ADDRESS_FAULT;
+        }
+        for (uint32_t at = 0u; at < length[i]; ++at) simple &= text[i][at] < 0x7fu && text[i][at] >= 0x20u && text[i][at] != '-' && text[i][at] != '\'';
+    }
+    p->last_error = 0u;
+    simple &= !(compare & ~0x08000001u);
+    {
+        win_collate_list list = {0};
+        if (!win_collate_weights(&list, text[1], length[1])) p->last_error = 8u;
+        for (size_t i = 0u; i < list.count; ++i) weights += list.data[i].primary != 0u;
+        free(list.data);
+    }
+    while (size < length[1] && win_nls_unit_skipped(text[1][size], compare)) ++size;
+    if (size == length[1]) { /* nothing to look for */
+        *result = mode & 0xa00000u ? length[0] : 0u;
+        if (arg[6] && !win_store(p, arg[6], 4u, 0u)) p->last_error = 998u;
+    }
+    for (uint32_t i = 0u; i < length[0] && *result == UINT32_MAX && !p->last_error; ++i) {
+        const uint32_t at = mode == 0x800000u ? length[0] - 1u - i : i;
+        size_t end = 0u;
+        if (simple) {
+            if (mode == 0x200000u && length[0] - at != length[1]) continue;
+            if (length[0] - at < length[1]) {
+                if (mode == 0x800000u) continue;
+                break;
+            }
+            for (size = 0u; size < length[1]; ++size) {
+                const uint16_t a = text[0][at + size], b = text[1][size];
+                if (compare & 1u ? win_nls_towupper(a) != win_nls_towupper(b) : a != b) break;
+            }
+            if (size == length[1]) end = at + size;
+        } else if (win_nls_unit_skipped(text[0][at], compare)) continue;
+        else if (!at || win_nls_unit_kind(text[0][at], compare) != WIN_UNIT_ACCENT || win_nls_unit_kind(text[1][0], compare) == WIN_UNIT_ACCENT)
+            end = win_nls_match(text[0], length[0], at, text[1], length[1], weights, compare, mode == 0x200000u);
+        if (end) {
+            *result = at;
+            if (arg[6] && !win_store(p, arg[6], 4u, end - at)) p->last_error = 998u;
+        }
+        if (mode == 0x100000u) break;
     }
     free(text[0]);
     free(text[1]);

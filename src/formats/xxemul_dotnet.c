@@ -2241,11 +2241,6 @@ static int dn_load_pinvokes(dn_loader *loader)
     uint8_t *marshaled = NULL;
     uint32_t rid;
     int ok = 0;
-    if (!cli->pRows[28]) {
-        for (rid = 0u; rid < program->method_def_count; ++rid)
-            if (program->methods[rid].info.flags & 0x2000u) return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
-        return 1;
-    }
     for (rid = 1u; rid <= cli->pRows[15]; ++rid) {
         const uint8_t *row = dn_row(loader, 15, rid);
         uint32_t owner, size;
@@ -2258,6 +2253,21 @@ static int dn_load_pinvokes(dn_loader *loader)
         if (!owner || owner > program->type_def_count) return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
         program->types[owner - 1].layout_pack = pack;
         program->types[owner - 1].layout_size = size;
+    }
+    for (rid = 1u; rid <= cli->pRows[16]; ++rid) {
+        const uint8_t *row = dn_row(loader, 16, rid);
+        uint32_t offset, field;
+        if (!row) return 0;
+        offset = xxemul_dotnet_u32(row);
+        row += 4;
+        field = dn_index(&row, cli->pIndexSize[4]);
+        if (!field || field > cli->pRows[4]) return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
+        program->fields[field - 1].layout_offset = offset;
+    }
+    if (!cli->pRows[28]) {
+        for (rid = 0u; rid < program->method_def_count; ++rid)
+            if (program->methods[rid].info.flags & 0x2000u) return dn_fail(loader, XXEMUL_STATUS_INVALID_IMAGE);
+        return 1;
     }
     if (program->method_def_count) {
         marshaled = (uint8_t *)calloc(program->method_def_count, 1u);
@@ -2310,11 +2320,15 @@ static int dn_load_pinvokes(dn_loader *loader)
         method->pinvoke.supported = method->signature.parameter_count <= DN_NATIVE_ARGUMENT_LIMIT && method->signature.supported && !method->signature.has_this &&
                                     !method->signature.generic && !method->signature.vararg && !method->signature.explicit_this &&
                                     !marshaled[(member & 0xffffffu) - 1u] && (method->info.impl_flags & 0x87u) == 0x80u &&
-                                    (convention == 0x0100u || convention == 0x0200u || convention == 0x0300u) && dn_native_scalar(&method->signature.return_type, 1);
+                                    (convention == 0x0100u || convention == 0x0200u || convention == 0x0300u);
         if ((method->owner_token >> 24) == 2u && program->types[(method->owner_token & 0xffffffu) - 1u].is_generic) method->pinvoke.supported = 0;
         /* Keep the public provider contract scalar-only. The Windows
          * provider additionally marshals these default-layout arguments. */
         method->windows_marshalling = method->pinvoke.supported;
+        if (!dn_native_scalar(&method->signature.return_type, 1)) {
+            method->pinvoke.supported = 0;
+            if (method->signature.return_type.element_type != 15 && !method->signature.return_type.token) method->windows_marshalling = 0;
+        }
         for (i = 0u; i < method->signature.parameter_count; ++i) {
             const xxemul_dotnet_type *type = method->signature.parameters + i;
             types[i] = dn_native_type(type);
@@ -2322,7 +2336,10 @@ static int dn_load_pinvokes(dn_loader *loader)
             method->pinvoke.supported = 0;
             if (type->element_type == 14 ||
                 (type->element_type == 18 && (type->token >> 24) == 1 && !strcmp(type->name, "System.Text.StringBuilder"))) continue;
+            /* Enumerations, pointers, arrays and references to numbers are checked by the call. */
+            if (type->element_type == 15 || type->element_type == 29 || (type->token >> 24) == 1) continue;
             if (type->element_type == 16 && type->argument_count == 1) type = type->arguments;
+            if (!type->token || (type->token >> 24) == 1) continue;
             if (type->element_type != 17 || (type->token >> 24) != 2 || cli->pRows[3])
                 method->windows_marshalling = 0;
         }
@@ -2593,6 +2610,16 @@ xxemul_dotnet_program *xxemul_dotnet_create_file(const char *path, xxemul_status
     xx_io_close(file);
     /* The file buffer is already private and can back parsed IL directly. */
     return dn_create(NULL, data, (size_t)length, status);
+}
+
+#include "xxemul_dotnet_link.inc"
+
+static const uint8_t dn_managed_library[] = {
+#include "xxemul_dotnet_managed.inc"
+};
+xxemul_dotnet_program *xxemul_dotnet_with_library(const xxemul_dotnet_program *program, int files, xxemul_status *status)
+{
+    return xxemul_dotnet_link(program, files, dn_managed_library, sizeof(dn_managed_library), status);
 }
 
 const char *xxemul_dotnet_assembly_name(const xxemul_dotnet_program *program)

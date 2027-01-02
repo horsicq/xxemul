@@ -76,6 +76,7 @@ void xxemul_windows_fast_commit(xxemul_windows *process, uint64_t count);
 int xxemul_windows_fast_begin_arm(const xxemul_windows *process, xxemul_windows_fast_view *view);
 void xxemul_windows_fast_commit_arm(xxemul_windows *process, uint64_t count);
 int xxemul_windows_loop_head(const uint8_t *code);
+int xxemul_windows_take_input(xxemul_windows *owner);
 int xxemul_windows_try_step(xxemul_windows *process, xxemul_step_info *info, xxemul_status *status);
 uint64_t xxemul_windows_run_byte_loop(xxemul_windows *process, uint64_t budget);
 xxemul_status xxemul_windows_syscall(xxemul_windows *process, uint64_t *next_ip, xxemul_step_info *info);

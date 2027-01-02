@@ -22,8 +22,11 @@ static win_gdi_shape win_gdi_shape_state(xxemul_windows *p, win_gui_object *dc, 
 static void win_gdi_shape_pixel(const win_gdi_shape *s, int32_t x, int32_t y, int outline)
 {
     if ((outline ? !s->stroke : !s->fill) || !win_gdi_clip(s->process, s->dc, x, y)) return;
+    const int hatched = s->brush && s->brush->class_style == WIN_GDI_HATCHED;
+    /* Only shapes honor the TRANSPARENT mode; FillRect and PatBlt paint the gaps. */
+    if (!outline && hatched && s->dc->id == 1u && !win_gdi_hatch_bit(s->dc, s->brush, x, y)) return;
     uint32_t color = outline ? s->ink :
-                     s->brush && s->brush->resource ? win_gdi_brush_pixel(s->process, s->dc, s->brush, x, y) : s->color;
+                     s->brush && (s->brush->resource || hatched) ? win_gdi_brush_pixel(s->process, s->dc, s->brush, x, y) : s->color;
     /* ROP2 - 1 is the four-bit truth table indexed by pen and destination. */
     if (s->dc->rop2 && s->dc->rop2 != 13u) {
         uint32_t mask = s->dc->rop2 - 1u;
@@ -34,24 +37,124 @@ static void win_gdi_shape_pixel(const win_gdi_shape *s, int32_t x, int32_t y, in
     win_gdi_pixel_store(s->process, s->surface, x, y, color);
 }
 
-static void win_gdi_ellipse(const win_gdi_shape *s, int32_t left, int32_t top, int32_t right, int32_t bottom)
+/* The outline of an ellipse, row by row: first and last pixel of each half. */
+typedef struct win_gdi_ellipse_row { int32_t left[2], right[2]; } win_gdi_ellipse_row;
+
+static void win_gdi_ellipse_mark(win_gdi_ellipse_row *rows, int32_t height, double x, double y, int right_half)
+{
+    if (y < 0.0 || y >= height) return;
+    int32_t *span = right_half ? rows[(int32_t)y].right : rows[(int32_t)y].left;
+    if (x < span[0]) span[0] = (int32_t)x;
+    if (x > span[1]) span[1] = (int32_t)x;
+}
+
+/* A line between two points of the curve: every pixel center on its longer axis. */
+static void win_gdi_ellipse_line(win_gdi_ellipse_row *rows, int32_t height, const double a[2], const double b[2], int right_half, int stroke)
+{
+    if (!stroke) { /* only the area */
+        if (a[1] == b[1]) return;
+        const double first = ceil(fmin(a[1], b[1])), end = ceil(fmax(a[1], b[1]));
+        for (double y = first; y < end; y += 1.0) {
+            const double x = ceil(a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1]));
+            win_gdi_ellipse_mark(rows, height, right_half ? x - 1.0 : x, y, right_half);
+        }
+        return;
+    }
+    const int major = fabs(b[0] - a[0]) < fabs(b[1] - a[1]);
+    if (a[major] == b[major]) return;
+    const double slope = (b[1 - major] - a[1 - major]) / (b[major] - a[major]);
+    const double last = floor(fmax(a[major], b[major]));
+    for (double at = ceil(fmin(a[major], b[major])); at <= last; at += 1.0) {
+        const double other = ceil(a[1 - major] + (at - a[major]) * slope - 0.5);
+        win_gdi_ellipse_mark(rows, height, major ? other : at, major ? at : other, right_half);
+    }
+}
+
+/* One quarter as a Bezier curve. Windows flattens it by forward differences
+ * and doubles or halves the step when the second difference leaves [1, 4]. */
+static void win_gdi_ellipse_quarter(win_gdi_ellipse_row *rows, int32_t width, int32_t height, int right_half, int lower, int stroke)
+{
+    /* Without an outline the curve runs a quarter pixel outside a box that is one pixel smaller. */
+    const double origin = stroke ? 0.0 : -0.25, less = stroke ? 1.0 : 1.5;
+    const double size[2] = {width - less, height - less};
+    const int far_side[2] = {right_half, lower};
+    double d[2][4], from[2], to[2], end[2];
+    unsigned steps = 1u;
+    for (int i = 0; i < 2; ++i) {
+        const double edge = origin + (far_side[i] ? size[i] : 0.0), middle = origin + size[i] * 0.5;
+        const double inset = floor(size[i] * 0.5 * (1.0 - 0.5522847498) * 16.0) / 16.0;
+        const double inner = far_side[i] ? edge - inset : edge + inset;
+        /* x leaves the edge late, y early */
+        const double p[4] = {i ? middle : edge, i ? inner : edge, i ? edge : inner, i ? edge : middle};
+        d[i][0] = from[i] = p[0];
+        d[i][1] = p[3] - p[0];
+        d[i][2] = 6.0 * (p[1] - 2.0 * p[2] + p[3]);
+        d[i][3] = 6.0 * (p[0] - 2.0 * p[1] + p[2]);
+        end[i] = p[3];
+    }
+    for (;;) {
+        while (fmax(fmax(fabs(d[0][2]), fabs(d[0][3])), fmax(fabs(d[1][2]), fabs(d[1][3]))) > 4.0) {
+            for (int i = 0; i < 2; ++i) {
+                d[i][2] = (d[i][2] + d[i][3]) / 8.0;
+                d[i][1] = (d[i][1] - d[i][2]) / 2.0;
+                d[i][3] /= 4.0;
+            }
+            steps *= 2u;
+        }
+        while (steps > 1u && !(steps & 1u) &&
+               fmax(fmax(fabs(d[0][3]), fabs(2.0 * d[0][2] - d[0][3])), fmax(fabs(d[1][3]), fabs(2.0 * d[1][2] - d[1][3]))) <= 1.0) {
+            for (int i = 0; i < 2; ++i) {
+                d[i][1] = 2.0 * d[i][1] + d[i][2];
+                d[i][3] *= 4.0;
+                d[i][2] = 8.0 * d[i][2] - d[i][3];
+            }
+            steps /= 2u;
+        }
+        if (steps <= 1u) break;
+        for (int i = 0; i < 2; ++i) {
+            const double second = d[i][2];
+            d[i][0] += d[i][1];
+            d[i][1] += second;
+            d[i][2] = 2.0 * second - d[i][3];
+            d[i][3] = second;
+            to[i] = floor(d[i][0] * 16.0 + 0.5) / 16.0; /* 28.4 coordinates */
+        }
+        --steps;
+        win_gdi_ellipse_line(rows, height, from, to, right_half, stroke);
+        memcpy(from, to, sizeof(from));
+    }
+    win_gdi_ellipse_line(rows, height, from, end, right_half, stroke);
+}
+
+static int win_gdi_ellipse(const win_gdi_shape *s, int32_t left, int32_t top, int32_t right, int32_t bottom)
 {
     if (left > right) { int32_t t = left; left = right; right = t; }
     if (top > bottom) { int32_t t = top; top = bottom; bottom = t; }
-    if (left == right || top == bottom) return;
-    double rx = ((double)right - left) * 0.5, ry = ((double)bottom - top) * 0.5;
-    double cx = left + rx, cy = top + ry;
-    if (right > s->surface->width) right = s->surface->width;
-    if (bottom > s->surface->height) bottom = s->surface->height;
-    for (int32_t y = top < 0 ? 0 : top; y < bottom; ++y) {
-        double dy = fabs(y + 0.5 - cy) / ry, outer_y = dy + 1.0 / ry;
-        for (int32_t x = left < 0 ? 0 : left; x < right; ++x) {
-            double dx = fabs(x + 0.5 - cx) / rx, outer_x = dx + 1.0 / rx;
-            if (dx * dx + dy * dy > 1.0) continue;
-            int edge = outer_x * outer_x + dy * dy > 1.0 || dx * dx + outer_y * outer_y > 1.0;
-            win_gdi_shape_pixel(s, x, y, s->stroke && edge);
+    if (left == right || top == bottom) return 1;
+    const int64_t width = (int64_t)right - left, height = (int64_t)bottom - top;
+    if (width > 32767 || height > 32767) return 0;
+    win_gdi_ellipse_row *rows = (win_gdi_ellipse_row *)malloc((size_t)height * sizeof(*rows));
+    if (!rows) return 0;
+    for (int64_t y = 0; y < height; ++y) rows[y] = (win_gdi_ellipse_row){{INT32_MAX, -1}, {INT32_MAX, -1}};
+    if (s->stroke && (width < 3 || height < 3)) {
+        for (int64_t y = 0; y < height; ++y) rows[y] = (win_gdi_ellipse_row){{0, (int32_t)width - 1}, {0, (int32_t)width - 1}};
+    } else for (int quarter = 0; quarter < 4; ++quarter)
+        win_gdi_ellipse_quarter(rows, (int32_t)width, (int32_t)height, quarter & 1, quarter >> 1, s->stroke);
+    for (int64_t y = 0; y < height; ++y) {
+        win_gdi_ellipse_row *row = &rows[y];
+        if (!s->stroke && (row->left[1] < 0 || row->right[1] < 0)) continue;
+        if (row->left[1] < 0 && y) row->left[0] = row->left[1] = rows[y - 1].left[y * 2 < height ? 0 : 1];
+        if (row->right[1] < 0 && y) row->right[0] = row->right[1] = rows[y - 1].right[y * 2 < height ? 1 : 0];
+        const int64_t device = top + y;
+        if (device < 0 || device >= s->surface->height) continue;
+        for (int64_t x = left < 0 ? -(int64_t)left : 0; x < width && left + x < s->surface->width; ++x) {
+            if (x < row->left[0] || x > row->right[1]) continue;
+            const int edge = x <= row->left[1] || x >= row->right[0];
+            win_gdi_shape_pixel(s, (int32_t)(left + x), (int32_t)device, s->stroke && edge);
         }
     }
+    free(rows);
+    return 1;
 }
 
 typedef struct win_gdi_vertex { int32_t x, y; } win_gdi_vertex;
@@ -163,6 +266,10 @@ static void win_gdi_rectangle(const win_gdi_shape *s, const uint64_t *a, int rou
     int32_t right = win_gdi_dx(s->dc, (int32_t)a[3]), bottom = win_gdi_dy(s->dc, (int32_t)a[4]);
     if (right < left) { int32_t t = left; left = right; right = t; }
     if (bottom < top) { int32_t t = top; top = bottom; bottom = t; }
+    if (!s->stroke) { /* the null pen leaves the right and bottom border out */
+        --right;
+        --bottom;
+    }
     double w = (double)right - left, h = (double)bottom - top;
     double rx = rounded ? fmin(w, fabs((double)(int32_t)a[5])) * 0.5 : 0.0;
     double ry = rounded ? fmin(h, fabs((double)(int32_t)a[6])) * 0.5 : 0.0;

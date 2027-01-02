@@ -418,7 +418,9 @@ static const clock_culture clock_invariant = {
 static size_t clock_locale_text(const wchar_t *name, LCTYPE type, char *text, size_t capacity)
 {
     wchar_t wide[128];
-    int length = type & 0x80000000u ?
+    int length;
+    name = clock_windows_name(name);
+    length = type & 0x80000000u ?
         GetCalendarInfoEx(name, CAL_GREGORIAN, NULL, type & 0x7fffffffu, wide, 128, NULL) :
         GetLocaleInfoEx(name, type, wide, 128);
     if (length <= 0) return 0;
@@ -654,6 +656,50 @@ static xxemul_status datetime_text(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *
     return datetime_custom(h, vm, data, culture, joined, (size_t)size, result, written);
 }
 
+/* Changed date formats, other calendars and providers of the program are the business of the managed library. */
+static xxemul_status clock_library_text(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, xxemul_dotnet_value provider, uint64_t data,
+                                        const char *format, size_t length, char **text, size_t *written, int *handled)
+{
+    xxemul_dotnet_value arguments[3], result = {0};
+    const bcl_object *o;
+    const char *made;
+    uint32_t string;
+    size_t size;
+    xxemul_dotnet_root root, date;
+    xxemul_status status;
+    *handled = 0;
+    o = lookup(h, vm, (uint32_t)(provider.bits ? provider.bits : h->culture_vm == vm ? h->current_culture : 0));
+    if ((!o && !provider.bits) || (o && o->kind == BCL_CONSTANT && o->target.kind != XXEMUL_DOTNET_VALUE_OBJECT)) {
+#ifdef _WIN32
+        wchar_t wide[LOCALE_NAME_MAX_LENGTH];
+        char calendar[16];
+        const char *name = o ? bcl_culture_name(h, vm, object_value(o->reference)) : NULL;
+        if (!name || !*name || !MultiByteToWideChar(CP_UTF8, 0, name, -1, wide, LOCALE_NAME_MAX_LENGTH) ||
+            !clock_locale_text(wide, LOCALE_ICALENDARTYPE, calendar, sizeof(calendar)) || !strcmp(calendar, "1")) return XXEMUL_STATUS_OK;
+#else
+        return XXEMUL_STATUS_OK;
+#endif
+    }
+    status = clock_struct(vm, &clock_datetime, data, &arguments[0]);
+    if (status != XXEMUL_STATUS_OK) return status;
+    xxemul_dotnet_vm_push_root(vm, &date, arguments[0]);
+    status = xxemul_dotnet_vm_new_string(vm, format ? format : "", length, &string);
+    arguments[1] = object_value(string);
+    arguments[2] = provider;
+    xxemul_dotnet_vm_push_root(vm, &root, arguments[1]);
+    if (status == XXEMUL_STATUS_OK)
+        status = xxemul_dotnet_vm_library_call(vm, "DateFormatter::Format(System.DateTime,System.String,System.IFormatProvider)System.String",
+                                               arguments, 3, &result, handled);
+    xxemul_dotnet_vm_pop_root(vm, &root);
+    xxemul_dotnet_vm_pop_root(vm, &date);
+    if (status != XXEMUL_STATUS_OK || !*handled) return status;
+    made = get_string(vm, result, &size);
+    if (!made) return XXEMUL_STATUS_DECODE_ERROR;
+    *written = size;
+    *text = host_string(h, made, size);
+    return *text ? XXEMUL_STATUS_OK : XXEMUL_STATUS_LIMIT_REACHED;
+}
+
 static xxemul_status clock_read(xxemul_dotnet_vm *vm, const xxemul_dotnet_type *type, xxemul_dotnet_value receiver,
                                xxemul_dotnet_value *data)
 {
@@ -679,6 +725,20 @@ static xxemul_status bcl_clock_order(xxemul_dotnet_vm *vm, const xxemul_dotnet_t
     }
     if (!integer(a, &x) || !integer(b, &y)) return XXEMUL_STATUS_DECODE_ERROR;
     *order = (x > y) - (x < y);
+    return XXEMUL_STATUS_OK;
+}
+
+static xxemul_status bcl_clock_hash(xxemul_dotnet_vm *vm, const char *type_name, xxemul_dotnet_value item, uint32_t *hash, int *handled)
+{
+    int date = !strcmp(type_name, "System.DateTime");
+    xxemul_dotnet_value data;
+    xxemul_status status;
+    *handled = date || !strcmp(type_name, "System.TimeSpan");
+    if (!*handled) return XXEMUL_STATUS_OK;
+    status = clock_read(vm, date ? &clock_datetime : &clock_timespan, item, &data);
+    if (status != XXEMUL_STATUS_OK) return status;
+    if (date) data.bits &= datetime_tick_mask;
+    *hash = (uint32_t)data.bits ^ (uint32_t)(data.bits >> 32);
     return XXEMUL_STATUS_OK;
 }
 
@@ -800,9 +860,14 @@ static xxemul_status datetime_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *
             format = forms[form][1];
             length = 1;
         }
-        status = clock_provider(h, vm, provider, &culture);
-        if (status != XXEMUL_STATUS_OK) return status;
-        status = datetime_text(h, vm, data.bits, culture, format, length, &text, &written);
+        {
+            int handled;
+            status = clock_library_text(h, vm, provider, data.bits, format, length, &text, &written, &handled);
+            if (status == XXEMUL_STATUS_OK && !handled) {
+                status = clock_provider(h, vm, provider, &culture);
+                if (status == XXEMUL_STATUS_OK) status = datetime_text(h, vm, data.bits, culture, format, length, &text, &written);
+            }
+        }
         if (status != XXEMUL_STATUS_OK) return status;
         status = text_result(vm, text, written, out);
         host_free(h, text, written + 1);
@@ -985,6 +1050,37 @@ static xxemul_status timespan_text(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *
     return *result ? XXEMUL_STATUS_OK : XXEMUL_STATUS_LIMIT_REACHED;
 }
 
+/* Only the decimal separator depends on the culture, and only for g and G. */
+static xxemul_status timespan_provider(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *vm, xxemul_dotnet_value provider, const char *format,
+                                       size_t length, clock_culture *culture)
+{
+    const number_culture *numbers = NULL;
+    const bcl_object *o;
+    const char *name = "";
+    xxemul_dotnet_value result = {0};
+    size_t size;
+    int handled;
+    culture->decimal = ".";
+    if (length != 1 || (format[0] != 'g' && format[0] != 'G')) return XXEMUL_STATUS_OK;
+    if (!provider.bits && h->culture_vm == vm) provider = object_value(h->current_culture);
+    o = provider.bits ? lookup(h, vm, (uint32_t)provider.bits) : NULL;
+    if (!provider.bits) name = number_user_culture(h);
+    else if (bcl_invariant_provider(h, vm, provider)) return XXEMUL_STATUS_OK;
+    else if (!(name = bcl_culture_name(h, vm, provider))) {
+        xxemul_status status = o ? XXEMUL_STATUS_OK : xxemul_dotnet_vm_library_call(vm,
+            "DateFormatter::CultureOf(System.IFormatProvider)System.String", &provider, 1, &result, &handled);
+        if (status != XXEMUL_STATUS_OK) return status;
+        if (o || !handled || !(name = get_string(vm, result, &size)))
+            return host_fail(h, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "custom date format providers are unsupported");
+    }
+    if (!*name) return XXEMUL_STATUS_OK;
+    numbers = number_named(h, name);
+    if (!numbers) return host_fail(h, XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION, "the culture '%s' is unsupported", name);
+    snprintf(culture->pool, sizeof(culture->pool), "%s", numbers->point);
+    culture->decimal = culture->pool;
+    return XXEMUL_STATUS_OK;
+}
+
 static xxemul_status timespan_constructor(xxemul_dotnet_vm *vm, xxemul_dotnet_value receiver, const char *sig,
                                           const xxemul_dotnet_value *a, size_t count)
 {
@@ -1145,7 +1241,7 @@ static xxemul_status timespan_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *
         const char *format = NULL;
         char *text;
         size_t length = 0, written;
-        const clock_culture *culture;
+        clock_culture decimal;
         xxemul_dotnet_value provider = object_value(0);
         if (!(count == 1 && !strcmp(sig, "()System.String"))) {
             if (count == 3 && !strcmp(sig, "(System.String,System.IFormatProvider)System.String")) provider = a[2];
@@ -1153,9 +1249,9 @@ static xxemul_status timespan_call(xxemul_dotnet_bcl_host *h, xxemul_dotnet_vm *
             else if (count != 2 || strcmp(sig, "(System.String)System.String")) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
             if (strncmp(sig, "(System.IF", 10)) format = get_string(vm, a[1], &length);
         }
-        status = clock_provider(h, vm, provider, &culture);
+        status = timespan_provider(h, vm, provider, format, length, &decimal);
         if (status != XXEMUL_STATUS_OK) return status;
-        status = timespan_text(h, vm, ticks, culture, format, length, &text, &written);
+        status = timespan_text(h, vm, ticks, &decimal, format, length, &text, &written);
         if (status != XXEMUL_STATUS_OK) return status;
         status = text_result(vm, text, written, out);
         host_free(h, text, written + 1);
@@ -1197,14 +1293,21 @@ static xxemul_status bcl_clock_format(xxemul_dotnet_bcl_host *h, xxemul_dotnet_v
 {
     int date = !strcmp(type_name, "System.DateTime");
     const clock_culture *culture;
+    clock_culture decimal;
     xxemul_dotnet_value data;
     int64_t ticks;
-    xxemul_status status = clock_provider(h, vm, provider, &culture);
-    if (status == XXEMUL_STATUS_OK) status = clock_read(vm, date ? &clock_datetime : &clock_timespan, item, &data);
+    int handled;
+    xxemul_status status = clock_read(vm, date ? &clock_datetime : &clock_timespan, item, &data);
     if (status != XXEMUL_STATUS_OK) return status;
-    if (date) return datetime_text(h, vm, data.bits, culture, specifier, length, text, size);
+    if (date) {
+        status = clock_library_text(h, vm, provider, data.bits, specifier, length, text, size, &handled);
+        if (status != XXEMUL_STATUS_OK || handled) return status;
+        status = clock_provider(h, vm, provider, &culture);
+        return status == XXEMUL_STATUS_OK ? datetime_text(h, vm, data.bits, culture, specifier, length, text, size) : status;
+    }
     if (!integer(data, &ticks)) return XXEMUL_STATUS_DECODE_ERROR;
-    return timespan_text(h, vm, ticks, culture, specifier, length, text, size);
+    status = timespan_provider(h, vm, provider, specifier, length, &decimal);
+    return status == XXEMUL_STATUS_OK ? timespan_text(h, vm, ticks, &decimal, specifier, length, text, size) : status;
 }
 
 static xxemul_status bcl_clock_field(xxemul_dotnet_vm *vm, const char *type_name, const char *name, int store,

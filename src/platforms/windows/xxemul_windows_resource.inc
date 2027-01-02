@@ -1,6 +1,4 @@
 /* PE resources are already mapped guest bytes. No host resource loading occurs. */
-#define WIN_RESOURCE_TOKEN_BASE UINT64_C(0x70000000)
-#define WIN_RESOURCE_TOKEN_STRIDE UINT64_C(0x10)
 #define WIN_RESOURCE_NAME_UNITS 255u
 #define WIN_RESOURCE_DIRECTORY_ENTRIES 4096u
 
@@ -11,6 +9,7 @@ typedef struct win_resource_key {
 } win_resource_key;
 typedef struct win_resource_image {
     uint64_t base, size, root;
+    uint8_t flat;
     uint32_t directory_size, generation;
 } win_resource_image;
 
@@ -59,6 +58,19 @@ static int win_resource_key_read(xxemul_windows *process,uint64_t pointer,int wi
     }
     return 1;
 }
+/* Where the data of an address is: a plain file has its sections at other places. */
+static uint64_t win_resource_place(xxemul_windows *process,const win_resource_image *image,uint64_t rva)
+{
+    uint64_t pe,count,size;
+    if(!image->flat||!win_load(process,image->base+0x3cu,4u,&pe)||!win_load(process,image->base+pe+6u,2u,&count)||
+       !win_load(process,image->base+pe+20u,2u,&size))return rva;
+    for(uint64_t i=0u;i<count;++i){
+        uint64_t section=image->base+pe+24u+size+40u*i,start,raw_size,raw;
+        if(!win_load(process,section+12u,4u,&start)||!win_load(process,section+16u,4u,&raw_size)||!win_load(process,section+20u,4u,&raw))break;
+        if(rva>=start&&rva-start<raw_size)return rva-start+raw;
+    }
+    return UINT64_MAX;
+}
 static int win_resource_image_open(xxemul_windows *process,uint64_t module,win_resource_image *image)
 {
     uint64_t pe,optional,magic,optional_size,resource_rva,resource_size,directories;
@@ -82,7 +94,12 @@ static int win_resource_image_open(xxemul_windows *process,uint64_t module,win_r
     if(!win_load(process,image->base+optional+directories+16u,4u,&resource_rva)||
        !win_load(process,image->base+optional+directories+20u,4u,&resource_size))goto malformed;
     if(!resource_rva&&!resource_size){process->last_error=1812u;return 0;}
-    if(!resource_rva||resource_size<16u||!win_resource_span(image,resource_rva,resource_size))goto malformed;
+    image->flat=0u;
+    for(size_t i=0u;i<process->module_count;++i)
+        if(process->modules[i].live&&process->modules[i].base==image->base&&process->modules[i].data_file==1u)image->flat=1u;
+    if(!resource_rva||resource_size<16u)goto malformed;
+    resource_rva=win_resource_place(process,image,resource_rva);
+    if(!win_resource_span(image,resource_rva,resource_size))goto malformed;
     image->root=image->base+resource_rva;image->directory_size=(uint32_t)resource_size;return 1;
 malformed:
     process->last_error=193u;return 0;
@@ -154,15 +171,51 @@ static int win_resource_lookup_image(xxemul_windows *process,uint64_t module,con
     if(data_entry&UINT32_C(0x80000000)||
        !win_resource_read(process,image,data_entry,4u,&payload)||
        !win_resource_read(process,image,(uint64_t)data_entry+4u,4u,&amount)||
-       !win_resource_read(process,image,(uint64_t)data_entry+12u,4u,&reserved)||reserved||
-       !win_resource_span(image,payload,amount))goto malformed;
+       !win_resource_read(process,image,(uint64_t)data_entry+12u,4u,&reserved)||reserved)goto malformed;
+    payload=win_resource_place(process,image,payload);
+    if(!win_resource_span(image,payload,amount))goto malformed;
     *entry=data_entry;*address=image->base+payload;*size=(uint32_t)amount;return 1;
 malformed:
     process->last_error=193u;return 0;
 }
 
-/* The texts of Windows 11 programs are in en-US\\<file>.mui next to the file.
- * The file itself says so with a resource of the type "MUI". */
+/* A program with a resource in Chinese, which expects a Chinese Windows. */
+static int win_chinese_program(xxemul_windows *process)
+{
+    win_resource_image image;
+    const uint32_t before = process->last_error;
+    if (process->chinese) return process->chinese == 2u;
+    process->chinese = 1u;
+    if (win_resource_image_open(process, process->image_base, &image)) {
+        uint32_t stack[3] = {0u}, at[3] = {0u};
+        unsigned level = 0u;
+        for (size_t steps = 0u; steps < 65536u; ++steps) {
+            uint64_t named, ids, id, value;
+            if (!win_resource_read(process, &image, (uint64_t)stack[level] + 12u, 2u, &named) ||
+                !win_resource_read(process, &image, (uint64_t)stack[level] + 14u, 2u, &ids)) break;
+            if (at[level] >= named + ids) {
+                if (!level--) break;
+                continue;
+            }
+            const uint64_t entry = (uint64_t)stack[level] + 16u + 8u * at[level]++;
+            if (!win_resource_read(process, &image, entry, 4u, &id) || !win_resource_read(process, &image, entry + 4u, 4u, &value)) break;
+            if (level == 2u) {
+                if ((id & 0x800003ffu) != 4u) continue; /* LANG_CHINESE */
+                process->chinese = 2u;
+                break;
+            }
+            if (!(value & 0x80000000u)) continue;
+            stack[++level] = (uint32_t)value & 0x7fffffffu;
+            at[level] = 0u;
+        }
+    }
+    process->last_error = before;
+    return process->chinese == 2u;
+}
+
+/* The texts of Windows 11 programs are in en-US\\<file>.mui next to the file,
+ * or in the folder of the language that its resource of the type "MUI" names
+ * for the case that the language of the system is missing. */
 static uint64_t win_resource_language_module(xxemul_windows *process,uint64_t module)
 {
     const win_resource_key type={.text={'M','U','I'},.length=3u,.named=1u},name={.id=1u};
@@ -170,13 +223,23 @@ static uint64_t win_resource_language_module(xxemul_windows *process,uint64_t mo
     char path[2048];const char *file=process->program_path,*leaf,*p;win_module *loaded;
     if(!win_resource_lookup_image(process,module,&type,&name,0,0u,&image,&entry,&address,&size))return 0u;
     if(image.base!=process->image_base){
-        const win_module *owner=win_dll_at(process,image.base);
-        if(!owner)return 0u;
+        const win_module *owner=win_dll_at(process,module);
+        if(!owner||owner->data_file==2u&&strstr(owner->name,".mui"))return 0u;
         file=owner->file_path;
     }
     for(leaf=p=file;*p;++p)if(*p=='/'||*p=='\\')leaf=p+1;
-    if(!*leaf||snprintf(path,sizeof(path),"%.*sen-US/%s.mui",(int)(leaf-file),file,leaf)>=(int)sizeof(path))return 0u;
-    base=win_dll_load(process,path,WIN_DLL_HOST_PATH|1u);
+    if(!*leaf)return 0u;
+    char language[32]={0};
+    uint64_t offset,length,unit;
+    if(size>=0x84u&&win_load(process,address+0x7cu,4u,&offset)&&win_load(process,address+0x80u,4u,&length)&&length<=size&&offset<=size-length)
+        for(unsigned i=0u;i<sizeof(language)-1u&&2u*i+2u<=length&&win_load(process,address+offset+2u*i,2u,&unit)&&
+            (unit=='-'||(unit>='0'&&unit<='9')||((unit|32u)>='a'&&(unit|32u)<='z'));++i)language[i]=(char)unit;
+    const char *const folders[]={"en-US","en",language};
+    base=0u;
+    for(unsigned i=0u;!base&&i<3u&&*folders[i];++i){
+        if(snprintf(path,sizeof(path),"%.*s%s/%s.mui",(int)(leaf-file),file,folders[i],leaf)>=(int)sizeof(path))return 0u;
+        base=win_dll_load(process,path,WIN_DLL_HOST_PATH);
+    }
     loaded=base?win_dll_at(process,base):NULL;
     if(!loaded)return 0u;
     loaded->references=UINT32_MAX; /* stays with the process */
@@ -244,68 +307,45 @@ static int win_load_string(xxemul_windows *process, uint64_t module, uint32_t ui
     return 1;
 }
 
-static win_resource_record *win_resource_at(xxemul_windows *process,uint64_t token,int loaded)
+/* As in Windows, a resource handle is the address of its data entry. */
+static int win_resource_entry(xxemul_windows *process,uint64_t module,uint64_t handle,uint64_t *address,uint64_t *size)
 {
-    uint64_t difference,index,base,size;uint32_t generation;
-    if(loaded){
-        for(index=0u;index<WIN_RESOURCE_RECORDS;++index){
-            win_resource_record *record=&process->resource_records[index];
-            if(!record->used||!record->loaded||record->address!=token)continue;
-            if(win_guest_module_span(process,record->module,&base,&size,&generation)&&
-               generation==record->generation&&base==record->module)return record;
-        }
-        return NULL;
+    win_resource_image image;uint64_t payload;
+    if(!win_resource_image_open(process,module,&image)){
+        if(process->last_error==6u)process->last_error=1812u;
+        return 0;
     }
-    if(token<WIN_RESOURCE_TOKEN_BASE)return NULL;
-    difference=token-WIN_RESOURCE_TOKEN_BASE;
-    if(difference%WIN_RESOURCE_TOKEN_STRIDE!=(loaded?1u:0u))return NULL;
-    index=difference/WIN_RESOURCE_TOKEN_STRIDE;
-    if(index>=WIN_RESOURCE_RECORDS||!process->resource_records[index].used)return NULL;
-    if(loaded&&!process->resource_records[index].loaded)return NULL;
-    if(!win_guest_module_span(process,process->resource_records[index].module,&base,&size,&generation)||
-       generation!=process->resource_records[index].generation||base!=process->resource_records[index].module)return NULL;
-    return &process->resource_records[index];
+    if(handle<image.root||!win_resource_read(process,&image,handle-image.root,4u,&payload)||
+       !win_resource_read(process,&image,handle-image.root+4u,4u,size)){process->last_error=193u;return 0;}
+    payload=win_resource_place(process,&image,payload);
+    if(!win_resource_span(&image,payload,*size)){process->last_error=193u;return 0;}
+    *address=image.base+payload;return 1;
 }
 static int win_resource_call(xxemul_windows *process,const char *api,const uint64_t *arg,uint64_t *result)
 {
     if(!strcmp(api,"FindResourceA")||!strcmp(api,"FindResourceW")||!strcmp(api,"FindResourceExA")||!strcmp(api,"FindResourceExW")){
-        win_resource_key type,name;win_resource_image image;uint32_t entry,size;uint64_t address;size_t index;
+        win_resource_key type,name;win_resource_image image;uint32_t entry,size;uint64_t address;
         int extended=strstr(api,"Ex")!=NULL,wide=api[strlen(api)-1u]=='W';
         if(!win_resource_key_read(process,arg[extended?1u:2u],wide,&type)||
            !win_resource_key_read(process,arg[extended?2u:1u],wide,&name)){
             process->last_error=998u;return 1;
         }
         if(!win_resource_lookup(process,arg[0],&type,&name,extended,(uint16_t)arg[3],&image,&entry,&address,&size))return 1;
-        for(index=0u;index<WIN_RESOURCE_RECORDS;++index){
-            win_resource_record *record=&process->resource_records[index];
-            if(record->used&&record->module==image.base&&record->generation==image.generation&&record->entry==entry){
-                *result=WIN_RESOURCE_TOKEN_BASE+index*WIN_RESOURCE_TOKEN_STRIDE;return 1;
-            }
-        }
-        for(index=0u;index<WIN_RESOURCE_RECORDS;++index){
-            win_resource_record *record=&process->resource_records[index];
-            if(record->used)continue;
-            memset(record,0,sizeof(*record));record->module=image.base;record->generation=image.generation;
-            record->entry=entry;record->address=address;record->size=size;record->used=1u;
-            *result=WIN_RESOURCE_TOKEN_BASE+index*WIN_RESOURCE_TOKEN_STRIDE;return 1;
-        }
-        process->last_error=8u;return 1;
+        *result=image.root+entry;return 1;
     }
     if(!strcmp(api,"LoadResource")||!strcmp(api,"SizeofResource")){
-        win_resource_record *record=win_resource_at(process,arg[1],0);uint64_t base,image_size;uint32_t generation;
-        if(!record||!win_guest_module_span(process,arg[0],&base,&image_size,&generation)||
-           ((base!=record->module||generation!=record->generation)&&win_resource_language_module(process,base)!=record->module)){
-            process->last_error=6u;return 1;
+        const uint32_t before=process->last_error;uint64_t address,size,texts;
+        if(!arg[1]){process->last_error=87u;return 1;}
+        if(!win_resource_entry(process,arg[0],arg[1],&address,&size)){
+            /* The resource may come from the language file of the module. */
+            const uint32_t error=process->last_error;
+            texts=win_resource_language_module(process,arg[0]);
+            if(!texts||!win_resource_entry(process,texts,arg[1],&address,&size)){process->last_error=error;return 1;}
+            process->last_error=before;
         }
-        if(!strcmp(api,"SizeofResource"))*result=record->size;
-        else{record->loaded=1u;*result=record->address;}
-        return 1;
+        *result=!strcmp(api,"SizeofResource")?size:address;return 1;
     }
-    if(!strcmp(api,"LockResource")){
-        win_resource_record *record=win_resource_at(process,arg[0],1);
-        if(record)*result=record->address;else process->last_error=6u;
-        return 1;
-    }
+    if(!strcmp(api,"LockResource")){*result=arg[0];return 1;}
     if(!strcmp(api,"FreeResource")){
         /* Obsolete Win32 API always returns FALSE; mapped data stays valid. */
         *result=0u;return 1;

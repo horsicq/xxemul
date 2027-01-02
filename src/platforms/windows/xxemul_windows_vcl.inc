@@ -178,6 +178,29 @@ static int win_vcl_call(xxemul_windows *p,const char *name,const uint64_t *arg,u
         }
         return 1;
     }
+    if (win_equal(name, "GetAncestor")) {
+        o = win_hwnd_at(p, arg[0]);
+        if (!o) {
+            p->last_error = 1400u;
+            return 1;
+        }
+        if ((uint32_t)arg[1] == 1u) { /* GA_PARENT */
+            *result = (o->style & 0x40000000u) && o->parent ? o->parent : WIN_DESKTOP_HWND;
+            return 1;
+        }
+        if ((uint32_t)arg[1] != 2u && (uint32_t)arg[1] != 3u) { /* GA_ROOT, GA_ROOTOWNER */
+            p->last_error = 87u;
+            return 1;
+        }
+        *result = arg[0];
+        for (size_t depth = 0u; o->parent && depth < WIN_GUI_OBJECTS && ((uint32_t)arg[1] == 3u || (o->style & 0x40000000u)); ++depth) {
+            win_gui_object *above = win_hwnd_at(p, o->parent);
+            if (!above) break;
+            *result = o->parent;
+            o = above;
+        }
+        return 1;
+    }
     if(win_equal(name,"GetParent")){
         o=win_hwnd_at(p,arg[0]);
         if(!o){

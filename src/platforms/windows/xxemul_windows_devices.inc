@@ -334,17 +334,16 @@ static xxemul_status win_device_edit_event(xxemul_windows *process, win_gui_obje
     int backspace = event->type == XXEMUL_INPUT_KEY && event->key == 0x2au && event->pressed;
     const int combo = win_device_stock_combo(object);
     if ((!backspace && event->type != XXEMUL_INPUT_TEXT) || (!combo && (object->style & 0x0800u))) return XXEMUL_STATUS_OK;
-    size_t length = 0;
-    const size_t capacity = sizeof(object->text) / sizeof(*object->text);
-    while (length < capacity && object->text[length]) ++length;
+    uint32_t length = 0u;
+    const uint16_t *whole = win_gui_whole_text(object, &length);
     size_t start = length;
     uint16_t text[2] = {0};
     size_t units = 0;
     if (backspace) {
         if (!length) return XXEMUL_STATUS_OK;
         --start;
-        if (start && object->text[start] >= 0xdc00u && object->text[start] <= 0xdfffu &&
-            object->text[start - 1u] >= 0xd800u && object->text[start - 1u] <= 0xdbffu) --start;
+        if (start && whole[start] >= 0xdc00u && whole[start] <= 0xdfffu &&
+            whole[start - 1u] >= 0xd800u && whole[start - 1u] <= 0xdbffu) --start;
     } else {
         const uint32_t scalar = event->codepoint;
         if (scalar < 32u || scalar == 127u || scalar > 0x10ffffu || (scalar >= 0xd800u && scalar < 0xe000u))
@@ -359,7 +358,7 @@ static xxemul_status win_device_edit_event(xxemul_windows *process, win_gui_obje
             units = 2u;
         }
         if (object->edit_limit && start + units > object->edit_limit) return XXEMUL_STATUS_OK;
-        if (start >= capacity - units) return XXEMUL_STATUS_INVALID_ARGUMENT;
+        if (start >= WIN_GUI_TEXT_LIMIT - units) return XXEMUL_STATUS_INVALID_ARGUMENT;
     }
     win_gui_object *parent = win_hwnd_at(process, object->parent);
     if (parent && (parent->dialog_proc || parent->procedure)) {
@@ -370,8 +369,13 @@ static xxemul_status win_device_edit_event(xxemul_windows *process, win_gui_obje
         if (!win_window_post(process, object->parent, 0x0111u, command, win_window_handle(process, object)))
             return XXEMUL_STATUS_INVALID_ARGUMENT;
     }
-    if (units) memcpy(&object->text[start], text, units * sizeof(*text));
-    object->text[start + units] = 0;
+    uint16_t *changed = (uint16_t *)malloc((start + units + 1u) * sizeof(*changed));
+    if (!changed) return XXEMUL_STATUS_OUT_OF_MEMORY;
+    memcpy(changed, whole, start * sizeof(*changed));
+    memcpy(changed + start, text, units * sizeof(*changed));
+    const int stored = win_gui_store_text(object, changed, (uint32_t)(start + units));
+    free(changed);
+    if (!stored) return XXEMUL_STATUS_OUT_OF_MEMORY;
     if (combo) object->combo_selection = 0u;
     win_object_set_focus(process, object);
     return XXEMUL_STATUS_OK;

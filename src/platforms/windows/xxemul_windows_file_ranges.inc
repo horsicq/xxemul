@@ -17,6 +17,19 @@ static void win_range_close(xxemul_windows *p, const win_handle *file)
         }
 }
 
+/* CopyFile reads through a handle of its own, which every exclusive lock stops. */
+static int win_range_stops_copy(xxemul_windows *p, const char *host)
+{
+    for (size_t i = 0u; p->file_range_count && i < WIN_FILE_RANGES; ++i) {
+        const win_file_range *lock = &p->file_ranges[i];
+        if (!lock->owner || lock->owner > WIN_MAX_HANDLES || !lock->exclusive) continue;
+        const win_handle *file = &p->handles[lock->owner - 1u];
+        const int64_t size = file->io ? xx_io_size(file->io) : 0;
+        if (size > 0 && win_range_intersects(lock, 0u, (uint64_t)size) && win_scratch_same_path(host, file->file_path)) return 1;
+    }
+    return 0;
+}
+
 static int win_range_allowed(xxemul_windows *p, const win_handle *file, int writing, uint64_t length)
 {
     if (!p->file_range_count || !file || file->kind != WIN_HANDLE_FILE || !file->file_path[0] || !file->io || !length) return 1;
@@ -51,12 +64,12 @@ static uint32_t win_range_call(xxemul_windows *p, const char *name, const uint64
         if (!overlap || (unlock ? (uint32_t)a[1] : (uint32_t)a[2] || ((uint32_t)a[1] & ~3u))) return 87u;
         if (!win_load(p, overlap + 2u * width, 8u, &start) ||
             !win_load(p, overlap + 2u * width + 8u, width, &handle)) return 998u;
-        if (handle) {
+        if (handle && !unlock) { /* an unlock does not use the event */
             /* Guest handles are consecutive. Only interpret bit zero as an
              * OVERLAPPED tag when the exact handle has no live object. */
             event = win_handle_at(p, handle);
             if (!event && (handle & 1u)) event = win_handle_at(p, handle & ~UINT64_C(1));
-            if (!event || event->kind != WIN_HANDLE_EVENT) return 6u;
+            if (event && event->kind != WIN_HANDLE_EVENT) event = NULL; /* Windows takes any value */
         }
     } else start = (uint32_t)a[1] | (a[2] << 32u);
     if (length && length - 1u > UINT64_MAX - start) return 87u;

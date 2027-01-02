@@ -3866,6 +3866,7 @@ static xxemul_status xxemul_x87_move_register(xxemul *emulator, cdisasm_x86_name
                                    XXEMUL_X87_C1, name == CDISASM_X86_NAME_FSTP);
 }
 
+#include "xxemul_extended_math.inc"
 #include "xxemul_x86_x87_transcendental.inc"
 
 /* Used by the Windows CRT after checking that the operand is positive and

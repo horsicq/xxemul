@@ -547,13 +547,13 @@ static xxemul_status win_input_file_line(xxemul_windows *process, win_variant_re
         if (file->next < file->count && !process->crt_fd_pushback[fd] && file->scan_begin == file->scan_end) {
             /* The CRT already translated the text and owns the buffered file
              * position. Stop within this span so subsequent APIs see it too. */
-            const uint8_t *start = file->input + file->next;
+            const uint8_t *start = (file->large ? file->large : file->input) + file->next;
             size_t span = (size_t)file->count - file->next;
             if (span > capacity - length) span = capacity - length;
             const uint8_t *end = memchr(start, delimiter, span);
             const size_t bytes = end ? (size_t)(end - start) : span - (span == capacity - length);
             if (bytes && !win_write(process, target + length, start, bytes)) goto fault;
-            file->next += (uint16_t)bytes;
+            file->next += (uint32_t)bytes;
             length += bytes;
             if (end) {
                 ++file->next;

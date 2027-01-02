@@ -5,6 +5,8 @@ struct win_dialog_plan {
     uint64_t instance, parent;
     unsigned count, next;
     uint32_t creation_offset[65], creation_size[65], creation_used;
+    uint64_t text_address[65]; /* in the template, for texts longer than 255 */
+    uint32_t text_length[65];
     uint8_t creation[0x10000];
     uint8_t has_font;
 };
@@ -66,6 +68,19 @@ static int win_dialog_rect(win_dialog_reader *r,win_gui_object *o)
     o->height = win_dialog_units(o->height, WIN_DIALOG_BASE_Y, 8);
     return 1;
 }
+/* The object holds the first 255 characters, the plan finds the whole text. */
+static int win_dialog_text(win_dialog_reader *r, uint16_t *text, win_dialog_plan *plan, unsigned item)
+{
+    const uint64_t start = r->at;
+    uint16_t ordinal;
+    if (!win_dialog_string(r, text, 256, &ordinal, 1)) return 0;
+    const uint64_t length = (r->at - start) / 2u - 1u;
+    if (!ordinal && length > 255u) {
+        plan->text_address[item] = start;
+        plan->text_length[item] = (uint32_t)length;
+    }
+    return 1;
+}
 static win_dialog_plan *win_dialog_parse(xxemul_windows *p,uint64_t address,uint32_t size,uint64_t instance,xxemul_status *status)
 {
     win_dialog_reader r={p,address,address+size,XXEMUL_STATUS_OK};
@@ -88,7 +103,7 @@ static win_dialog_plan *win_dialog_parse(xxemul_windows *p,uint64_t address,uint
     }
     o->style=(uint32_t)style;plan->count=(unsigned)count+1u;
     if(count>64||!win_dialog_rect(&r,o)||!win_dialog_string(&r,menu,256,&ordinal,0)||menu[0]||ordinal||
-       !win_dialog_string(&r,class_name,256,&ordinal,0)||class_name[0]||ordinal||!win_dialog_string(&r,o->text,256,NULL,1))goto bad;
+       !win_dialog_string(&r,class_name,256,&ordinal,0)||class_name[0]||ordinal||!win_dialog_text(&r,o->text,plan,0u))goto bad;
     o->class_ordinal=0x8002;{static const uint16_t name[]={'#','3','2','7','7','0',0};memcpy(o->class_name,name,sizeof(name));}
     if (o->style & 0x0800u) { /* DS_CENTER */
         o->x = (640 - o->width) / 2;
@@ -115,7 +130,7 @@ static win_dialog_plan *win_dialog_parse(xxemul_windows *p,uint64_t address,uint
         o->style=(uint32_t)style;
         if(!win_dialog_rect(&r,o)||!win_dialog_value(&r,extended?4:2,&v))goto bad;
         o->id=(uint32_t)v;
-        if(!win_dialog_string(&r,o->class_name,256,&o->class_ordinal,0)||!win_dialog_string(&r,o->text,256,NULL,1)||!win_dialog_value(&r,2,&v))goto bad;
+        if(!win_dialog_string(&r,o->class_name,256,&o->class_ordinal,0)||!win_dialog_text(&r,o->text,plan,i)||!win_dialog_value(&r,2,&v))goto bad;
         if(v){
             uint64_t payload=v,total,limit=win_word_size(p->emulator)==4?UINT32_MAX:UINT64_MAX;
             if(!extended){if(v<2)goto bad;payload-=2;}
@@ -194,6 +209,17 @@ static xxemul_status win_dialog_cs(xxemul_windows *p,win_dialog_frame *f,win_gui
     for(i=0;i<256;i++){
         if(o->wide){win_put16(raw+128+i*2,o->class_name[i]);win_put16(raw+640+i*2,o->text[i]);}
         else{raw[128+i]=win_reg_unansi(o->class_name[i]);raw[640+i]=win_reg_unansi(o->text[i]);}
+    }
+    if (f->plan->text_length[f->plan->next]) {
+        const uint32_t length = f->plan->text_length[f->plan->next];
+        title = f->data + 1536u + f->plan->creation_size[f->plan->next];
+        title += title & 1u;
+        for (uint32_t at = 0u; at <= length; ++at) {
+            uint64_t unit = 0u;
+            if (at < length && !win_load(p, f->plan->text_address[f->plan->next] + 2u * at, 2u, &unit)) return XXEMUL_STATUS_ADDRESS_FAULT;
+            if (!(o->wide ? win_store(p, title + 2u * at, 2u, unit) : win_store(p, title + at, 1u, win_reg_unansi((uint16_t)unit)))) return XXEMUL_STATUS_ADDRESS_FAULT;
+        }
+        if (w == 8) win_put64(raw + 56, title); else win_put32(raw + 36, (uint32_t)title);
     }
     memcpy(f->create_initial,raw,w==8?80:48);
     if(!win_write(p,f->data,raw,sizeof(raw)))return XXEMUL_STATUS_ADDRESS_FAULT;
@@ -305,7 +331,7 @@ static xxemul_status win_dialog_create_next(xxemul_windows *p,win_dialog_frame *
     }
     if(!o->procedure)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
     f->current_handle=h;f->current_generation=o->generation;f->phase=0;f->create_phase=0;
-    f->data=win_heap_alloc(p,1536+plan->creation_size[plan->next]);if(!f->data)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;win_find_allocation(p,f->data)->heap_owner=UINT64_MAX;
+    f->data=win_heap_alloc(p,1536+plan->creation_size[plan->next]+(plan->text_length[plan->next]?2u*plan->text_length[plan->next]+4u:0u));if(!f->data)return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;win_find_allocation(p,f->data)->heap_owner=UINT64_MAX;
     status=win_dialog_cs(p,f,o);if(status!=XXEMUL_STATUS_OK)return status;
     return win_cbt_begin(p,3,h,f->data+96,o->wide,2,(unsigned)(f-p->dialogs),f->sequence,info);
 }
@@ -454,14 +480,6 @@ static int win_dialog_api(xxemul_windows *p,const char *name,const uint64_t *arg
         }
         if (!win_resource_lookup(p, arg[0], &type, &template_name, 0, 0u, &image, &entry, &address, &size)) return 1;
         instance = image.base;
-    } else {
-        /* Win32 callers can use a LoadResource result in place of its
-         * template pointer. Resolve only live, loaded guest resources. */
-        const win_resource_record *resource = win_resource_at(p, address, 1);
-        if (resource) {
-            address = resource->address;
-            size = resource->size;
-        }
     }
     *status = win_cbt_event_supported(p, 3, wide);
     if (*status != XXEMUL_STATUS_OK) return 1;

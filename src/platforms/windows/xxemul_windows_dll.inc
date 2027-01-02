@@ -3,7 +3,7 @@ static win_module *win_dll_at(xxemul_windows *process, uint64_t handle)
 {
     size_t i;
     for (i=0u;i<process->module_count;++i)
-        if (process->modules[i].live && process->modules[i].base==handle) return &process->modules[i];
+        if (process->modules[i].live && (process->modules[i].base==handle || process->modules[i].base+process->modules[i].data_file==handle)) return &process->modules[i];
     return NULL;
 }
 static int win_guest_module_span(xxemul_windows *process,uint64_t handle,uint64_t *base,uint64_t *size,uint32_t *generation)
@@ -39,6 +39,10 @@ static int win_dll_host_path(xxemul_windows *process,const char *name,char *host
     length=strlen(guest);
     {const char *base=guest,*p;for(p=guest;*p;++p)if(*p=='/'||*p=='\\')base=p+1;
      if (!strchr(base,'.')) {if(length+5u>sizeof(guest))return 0;memcpy(guest+length,".dll",5u);}}
+    if (process->dll_directory && !strpbrk(guest,"/\\:")) {
+        win_host_stat_info found;
+        if (snprintf(host,capacity,"%s/%s",process->dll_directory,guest)<(int)capacity && win_host_stat(host,&found)==0) return 1;
+    }
     /* Windows searches the application directory before anything else for
      * dependent-DLL names. Bare names must also resolve beside the image. */
     {int bare=1;const char *bp;
@@ -245,25 +249,61 @@ static int win_dll_machine_matches(xxemul_windows *process, uint16_t machine)
     return process->emulator->arch == XXEMUL_ARCH_X86 && machine == (wide ? 0x8664u : 0x14cu);
 }
 
+/* No code: Windows loads such a DLL into a process of any machine. */
+static int win_dll_without_code(const uint8_t *raw,uint32_t optional,uint32_t optional_size,uint32_t count)
+{
+    if(win_le32(raw+optional+16u)||win_le32(raw+optional+4u))return 0;
+    for(uint32_t i=0u;i<count;++i)if(win_le32(raw+optional+optional_size+40u*i+36u)&0x20000020u)return 0;
+    return 1;
+}
+static uint64_t win_dll_load_file(xxemul_windows *process,const char *name,uint32_t flags);
+static void win_memory_map_file(xxemul_windows *p,uint64_t base,uint64_t size);
+static int win_dll_leaf(win_module *module,const char *host)
+{
+    const char *leaf=host,*p;
+    for(p=host;*p;++p)if(*p=='/'||*p=='\\')leaf=p+1;
+    if(!win_copy(module->name,sizeof(module->name),leaf))return 0;
+    for(size_t i=0u;module->name[i];++i)module->name[i]=(char)tolower((unsigned char)module->name[i]);
+    return 1;
+}
 #define WIN_DLL_HOST_PATH UINT32_C(0x80000000) /* the name is a host path: a language file */
 static uint64_t win_dll_load(xxemul_windows *process,const char *name,uint32_t flags)
 {
-    char host[2048];FILE *file;const int resources=(flags&1u)!=0u;int pe64=win_word_size(process->emulator)==8u;long length;uint8_t *raw=NULL;xxemul *mapped=NULL;
+    const char *const before=process->dll_directory;
+    char directory[2048];
+    if(flags&~(WIN_DLL_HOST_PATH|0xfffbu)){process->last_error=87u;return 0u;}
+    if(!(flags&WIN_DLL_HOST_PATH)&&!(flags&0x62u)&&strpbrk(name,"/\\:")&&flags&0x108u&&win_dll_host_path(process,name,directory,sizeof(directory))){
+        char *leaf=strrchr(directory,'/'),*other=strrchr(directory,'\\');
+        if(!leaf||(other&&other>leaf))leaf=other;
+        if(leaf){*leaf=0;process->dll_directory=directory;}
+    }
+    /* LOAD_LIBRARY_SEARCH_SYSTEM32 and the added folders, without the folder of the program. */
+    if(!strpbrk(name,"/\\:")&&flags&0xd00u&&!(flags&0x1200u)){process->last_error=126u;return 0u;}
+    const uint64_t base=win_dll_load_file(process,name,flags);
+    process->dll_directory=before;
+    if(!base)return 0u;
+    for(size_t i=0u;i<process->module_count;++i)
+        if(process->modules[i].live&&process->modules[i].base==base)return base+process->modules[i].data_file;
+    return base;
+}
+static uint64_t win_dll_load_file(xxemul_windows *process,const char *name,uint32_t flags)
+{
+    char host[2048];FILE *file;const uint8_t data_file=(uint8_t)(flags&(WIN_DLL_HOST_PATH|0x20u)?2u:flags&0x42u?1u:0u);const int resources=data_file||(flags&1u)!=0u;int pe64=win_word_size(process->emulator)==8u;long length;uint8_t *raw=NULL;xxemul *mapped=NULL;
     uint32_t nt,optional,image_size,entry,dir_offset,headers,section_count;uint16_t optional_size;
     uint64_t allocation=0u,mapping=0u,base;size_t i,slot;win_module *module;xxemul_status status;uint32_t generation;
     process->last_error=0u;
     if(process->emulator->arch!=XXEMUL_ARCH_X86 && process->emulator->arch!=XXEMUL_ARCH_ARM){process->last_error=120u;return 0u;}
     if(process->dll_exiting){process->last_error=1115u;return 0u;}
-    if(flags&~(WIN_DLL_HOST_PATH|1u)){process->last_error=120u;return 0u;}
     if(flags&WIN_DLL_HOST_PATH){if(!win_copy(host,sizeof(host),name)){process->last_error=206u;return 0u;}}
     else{
         int redirected=win_actctx_host_path(process,name,host,sizeof(host));
         if(redirected<0)return 0u;
-        if(!redirected&&!win_dll_host_path(process,name,host,sizeof(host))){process->last_error=126u;return 0u;}
+        if(!redirected&&!win_dll_host_path(process,name,host,sizeof(host))){process->last_error=data_file?2u:126u;return 0u;}
+    {char full[2048];if(win_host_full_path(host,full,sizeof(full)))(void)win_copy(host,sizeof(host),full);}
     }
     if(win_trace_enabled())fprintf(stderr,"[xxemul native] load %s host=%s\n",name,host);
     for(i=0u;i<process->module_count;++i){module=&process->modules[i];
-        if(module->real&&module->live&&win_equal(module->file_path,host)){
+        if(module->real&&module->live&&(!module->data_file||flags&WIN_DLL_HOST_PATH)&&win_equal(module->file_path,host)){
             if(module->references!=UINT32_MAX){if(module->references==UINT32_MAX-1u){process->last_error=8u;return 0u;}++module->references;}
             return module->base;}}
     slot=process->module_count;
@@ -275,10 +315,10 @@ static uint64_t win_dll_load(xxemul_windows *process,const char *name,uint32_t f
     if(fread(raw,1,(size_t)length,file)!=(size_t)length){fclose(file);free(raw);process->last_error=193u;return 0u;}fclose(file);
     nt=win_le32(raw+0x3c);optional=nt+24u;
     /* The resources of a data file are read whatever its machine is. */
-    if(resources&&nt<=(uint32_t)length-26u)pe64=win_le16(raw+optional)==0x20bu;
+    if(nt<=(uint32_t)length-26u)pe64=win_le16(raw+optional)==0x20bu;
     dir_offset=pe64?112u:96u;
     if(raw[0]!='M'||raw[1]!='Z'||nt>(uint32_t)length-24u||memcmp(raw+nt,"PE\0\0",4u) ||
-       (!resources&&(!win_dll_machine_matches(process,win_le16(raw+nt+4u))||!(win_le16(raw+nt+22u)&0x2000u))))goto invalid;
+       (!resources&&!(win_le16(raw+nt+22u)&0x2000u)))goto invalid;
     optional_size=win_le16(raw+nt+20u);
     if(optional_size<dir_offset+16u*8u || optional_size>(uint32_t)length || optional>(uint32_t)length-optional_size ||
        win_le16(raw+optional)!=(pe64?0x20bu:0x10bu))goto invalid;
@@ -286,6 +326,20 @@ static uint64_t win_dll_load(xxemul_windows *process,const char *name,uint32_t f
     image_size=win_le32(raw+optional+56u);entry=win_le32(raw+optional+16u);headers=win_le32(raw+optional+60u);section_count=win_le16(raw+nt+6u);
     if(!image_size || image_size>WIN_MAX_IO || entry>=image_size || headers>image_size || headers>(uint32_t)length ||
        !section_count || section_count>96u || section_count*40u>(uint32_t)length || optional+optional_size>(uint32_t)length-section_count*40u)goto invalid;
+    if(!data_file&&!win_dll_machine_matches(process,win_le16(raw+nt+4u))&&!win_dll_without_code(raw,optional,optional_size,section_count))goto invalid;
+    if(flags&0x80u&&!data_file){process->last_error=577u;goto failed;} /* TRUST_E_NOSIGNATURE: signatures are not read */
+    if(data_file==1u){
+        if(process->dll_generation==UINT32_MAX||!(allocation=win_heap_alloc(process,(((uint64_t)length+4095u)&~UINT64_C(4095))+0xffffu))){process->last_error=8u;goto failed;}
+        base=(allocation+0xffffu)&~UINT64_C(0xffff);
+        module=&process->modules[slot];memset(module,0,sizeof(*module));
+        module->generation=++process->dll_generation;module->base=base;module->allocation=allocation;module->image_size=(uint64_t)length;
+        module->references=1u;module->real=module->live=module->initialized=module->data_only=module->data_file=1u;
+        if(slot==process->module_count)++process->module_count;
+        ++process->module_lifecycle_generation;
+        if(!win_copy(module->file_path,sizeof(module->file_path),host)||!win_dll_leaf(module,host)||!win_write(process,base,raw,(size_t)length))goto module_failed;
+        win_memory_map_file(process,base,(uint64_t)length);
+        free(raw);process->last_error=0u;return base;
+    }
     /* Native delay imports remain owned by the guest's linker helper. CLR
      * initialization still requires a separate managed-runtime contract. */
     if(!resources&&(win_le32(raw+optional+dir_offset+14u*8u)||win_le32(raw+optional+dir_offset+14u*8u+4u))){
@@ -299,7 +353,7 @@ static uint64_t win_dll_load(xxemul_windows *process,const char *name,uint32_t f
     if(process->dll_generation==UINT32_MAX){process->last_error=8u;goto failed;}
     /* Without relocations the code only works at the address it was linked for. */
     base=0u;
-    if(!(flags&1u)&&((win_le16(raw+nt+22u)&1u)||!win_le32(raw+optional+dir_offset+5u*8u)))
+    if(!resources&&((win_le16(raw+nt+22u)&1u)||!win_le32(raw+optional+dir_offset+5u*8u)))
         base=win_sparse_map_image(process,win_word_size(process->emulator)==8u?win_le64(raw+optional+24u):win_le32(raw+optional+28u),image_size);
     if(base)mapping=base;
     else{
@@ -315,7 +369,7 @@ static uint64_t win_dll_load(xxemul_windows *process,const char *name,uint32_t f
     module->image_size=image_size;module->entry_rva=entry;module->references=1u;module->real=1u;module->live=1u;
     /* Preserve the DLL's own instruction set, independently of its caller. */
     if(entry && mapped->arch==XXEMUL_ARCH_ARM && mapped->mode==XXEMUL_MODE_ARM_T32)module->entry_rva|=1u;
-    module->data_only=(uint8_t)(flags&1u);module->initialized=module->data_only;
+    module->data_file=data_file;module->data_only=(uint8_t)resources;module->initialized=module->data_only;
     ++process->module_lifecycle_generation;
     /* A DLL built without DllMain can still export executable code. */
     if (!module->data_only) {
@@ -330,9 +384,7 @@ static uint64_t win_dll_load(xxemul_windows *process,const char *name,uint32_t f
     module->export_rva=win_le32(raw+optional+dir_offset);module->export_size=win_le32(raw+optional+dir_offset+4u);
     module->resource_rva=win_le32(raw+optional+dir_offset+16u);module->resource_size=win_le32(raw+optional+dir_offset+20u);
     if(!win_copy(module->file_path,sizeof(module->file_path),host))goto module_failed;
-    {const char *leaf=host,*p;for(p=host;*p;++p)if(*p=='/'||*p=='\\')leaf=p+1;
-     if(!win_copy(module->name,sizeof(module->name),leaf))goto module_failed;
-     for(i=0u;module->name[i];++i)module->name[i]=(char)tolower((unsigned char)module->name[i]);}
+    if(!win_dll_leaf(module,host))goto module_failed;
     if(!win_write(process,base,mapped->region_data,image_size))goto module_failed;
     xxemul_destroy(mapped);mapped=NULL;
     if(!module->data_only){
